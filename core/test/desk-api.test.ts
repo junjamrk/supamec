@@ -12,7 +12,7 @@ import type { ChatScope } from '../derive/chat-intake.ts'
 import { ChatReplies } from '../derive/chat-replies.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import { signSessionToken } from '../security/session-token.ts'
 import { classifyReplyEvent, isImageOnlyReply } from '../storage/reply-waits.ts'
@@ -229,7 +229,7 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
       seedStore.close()
     }
 
-    const res = await request(`${url}/api/desk`, { headers: { 'X-AIU-Token': token } })
+    const res = await request(`${url}/api/desk`, { headers: { 'X-SupaMec-Token': token } })
     assert.equal(res.status, 200)
     const rawJson = await res.text()
     const body = deskResponse.parse(JSON.parse(rawJson))
@@ -347,13 +347,13 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
       { label: 'body untrusted', headers: {}, provenance: { source: 'owner_local', untrusted: true } },
       { label: 'agent_run', headers: {}, provenance: { source: 'agent_run' } },
       { label: 'im_inferred', headers: {}, provenance: { source: 'im_inferred' } },
-      { label: 'session_token ignoring spoofed owner provenance', headers: { Authorization: `Bearer ${agentSessionTok}`, 'X-AIU-Source': 'owner_local' }, useSessionToken: true, provenance: { source: 'owner_local', untrusted: false } },
-      { label: 'untrusted header overriding body', headers: { 'X-AIU-Untrusted': 'true' }, provenance: { source: 'owner_local', untrusted: false } },
+      { label: 'session_token ignoring spoofed owner provenance', headers: { Authorization: `Bearer ${agentSessionTok}`, 'X-SupaMec-Source': 'owner_local' }, useSessionToken: true, provenance: { source: 'owner_local', untrusted: false } },
+      { label: 'untrusted header overriding body', headers: { 'X-SupaMec-Untrusted': 'true' }, provenance: { source: 'owner_local', untrusted: false } },
     ]
     for (const caseSpec of untrustedCases) {
       const authHeaders: Record<string, string> = caseSpec.useSessionToken
         ? caseSpec.headers
-        : { 'X-AIU-Token': token, ...caseSpec.headers }
+        : { 'X-SupaMec-Token': token, ...caseSpec.headers }
       const res = await request(`${url}/api/memory`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -371,31 +371,31 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
     }
 
     // Active owner_memory must still be empty!
-    const memListRes = await request(`${url}/api/memory`, { headers: { 'X-AIU-Token': token } })
+    const memListRes = await request(`${url}/api/memory`, { headers: { 'X-SupaMec-Token': token } })
     const memList = await memListRes.json() as { items: unknown[] }
     assert.equal(memList.items.length, 0)
 
     // 2. Chief ask with agent_run provenance also isolates manage_memory to review_learnings!
     const askRes = await request(`${url}/api/chief/ask`, {
       method: 'POST',
-      headers: { 'X-AIU-Token': token, 'Content-Type': 'application/json' },
+      headers: { 'X-SupaMec-Token': token, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         question: '记住这条规则',
         provenance: { source: 'agent_run', untrusted: true },
       }),
     })
     assert.equal(askRes.status, 200)
-    const memAfterChief = await (await request(`${url}/api/memory`, { headers: { 'X-AIU-Token': token } })).json() as { items: unknown[] }
+    const memAfterChief = await (await request(`${url}/api/memory`, { headers: { 'X-SupaMec-Token': token } })).json() as { items: unknown[] }
     assert.equal(memAfterChief.items.length, 0)
 
-    const learnings = await (await request(`${url}/api/learnings?status=pending`, { headers: { 'X-AIU-Token': token } })).json() as { items: Array<{ key: string }> }
+    const learnings = await (await request(`${url}/api/learnings?status=pending`, { headers: { 'X-SupaMec-Token': token } })).json() as { items: Array<{ key: string }> }
     assert.equal(learnings.items.length, 6)
     assert.ok(learnings.items.some(l => l.key === 'injected_rule'))
 
     // 3. Genuine authenticated owner_local write applies directly!
     const ownerWriteRes = await request(`${url}/api/memory`, {
       method: 'POST',
-      headers: { 'X-AIU-Token': token, 'Content-Type': 'application/json' },
+      headers: { 'X-SupaMec-Token': token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ section: 'user', key: 'brief_format', value: '先给结论' }),
     })
     assert.equal(ownerWriteRes.status, 200)

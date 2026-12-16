@@ -193,12 +193,12 @@ async function scenario(t: TestContext, request: typeof fetch, hours: number, li
     await clock.advanceBy(0)
   }
   async function inbox() {
-    const res = await request(url+'/api/notifications',{headers:{'X-Aiu-Token':token}})
+    const res = await request(url+'/api/notifications',{headers:{'X-SupaMec-Token':token}})
     assert.equal(res.status,200)
     return personalInboxResponse.parse(await res.json()).items
   }
   async function decision(id: number) {
-    const res = await request(url+'/api/decisions/'+id,{headers:{'X-Aiu-Token':token}})
+    const res = await request(url+'/api/decisions/'+id,{headers:{'X-SupaMec-Token':token}})
     assert.equal(res.status,200)
     return personalDecisionResponse.parse(await res.json())
   }
@@ -264,7 +264,7 @@ it('accepts strict scalar presentation fields and discards everything outside th
 for (const business of ['approval','deployment'] as const) {
   it('opens the cited historical '+business+' evidence and hides its derived decisions upon revocation',async t=>{
     const request=await loopbackClient(t), s=await scenario(t,request,48,false,{business})
-    const headers={'X-Aiu-Token':s.token}, store=new Store(s.dbPath)
+    const headers={'X-SupaMec-Token':s.token}, store=new Store(s.dbPath)
     t.after(()=>store.close())
     const [watch]=store.personal.watches.affected(owner,project,'entity',s.entity)
     const earlier=await s.decision(store.personal.watches.decisionAt(watch!,s.now)!.id)
@@ -383,7 +383,7 @@ for (const hours of [48,72]) {
     assert.ok(result.evidenceRefs.includes(s.first.id))
     assert.match(result.evidenceRefs[1]!,/^observation\/private\/\d+$/u)
     const path = s.url+'/api/entities/'+encodeURIComponent(entity)
-    const headers = {'X-Aiu-Token': s.token}
+    const headers = {'X-SupaMec-Token': s.token}
     assert.equal((await request(path)).status,403)
     assert.equal((await request(path,{headers})).status,404)
     assert.equal((await request(path+'/observations')).status,403)
@@ -393,11 +393,11 @@ for (const hours of [48,72]) {
   })
 }
 
-const gallery = process.env.PACHAT_CARD_GALLERY, pictures = process.env.PACHAT_CARD_PICTURES
+const gallery = process.env.SUPAMEC_CARD_GALLERY, pictures = process.env.SUPAMEC_CARD_PICTURES
 it('reads a selected Git agreement, replaces a waiting deadline on committed revision, and reopens the exact historical passage', async t => {
   const file=fixtureDocument(t,48,true), request=await loopbackClient(t)
   const s=await scenario(t,request,48,false,{document:file.source})
-  const headers={'X-Aiu-Token':s.token}
+  const headers={'X-SupaMec-Token':s.token}
   const route=()=>s.url+'/api/knowledge/'+encodeURIComponent(file.source.claimId)
   const get=(version:number)=>request(route()+'?revision='+version,{headers})
   const read=async(version:number)=>personalKnowledgeResponse.parse(await (await get(version)).json())
@@ -459,7 +459,7 @@ it('opens an off-page card by exact ID and alias, reverses to the same visible d
   assert.deepEqual(decision.messageAnchors,[{event:s.first.id,stream:binding.stream}])
   const route=(room:string,event:string,d?:number)=>s.url+'/api/conversations/'+encodeURIComponent(room)+'/context?'+
     new URLSearchParams({event,...(d===undefined?{}:{decision:String(d)})})
-  const headers={'X-Aiu-Token':s.token}
+  const headers={'X-SupaMec-Token':s.token}
   const url=route(alias,s.first.id,decision.id)
   const messagesUrl=s.url+'/api/conversations/'+encodeURIComponent(binding.stream)+'/messages?limit=50'
   assert.equal((await request(messagesUrl)).status,403)
@@ -526,7 +526,7 @@ it('withdraws a queued notice on last-moment access loss and rechecks after a bo
 })
 
 if (gallery && pictures) {
-  it('opens the connector-created reminder in original Pachat and returns to the original draft', async t => {
+  it('opens the connector-created reminder in original SupaMec and returns to the original draft', async t => {
     const file=fixtureDocument(t,48,true), commit72=file.commit(file.contents(72))
     const shorter=file.atVersion(file.version), longer=file.atVersion(commit72)
     const body=(commit:string)=>file.git('show',commit+':发布约定.md')
@@ -537,11 +537,11 @@ if (gallery && pictures) {
     assert.ok(notice)
     const detail = await s.decision(notice.decisionId)
     const knowledge=personalKnowledgeResponse.parse(await (await fetch(s.url+'/api/knowledge/'+encodeURIComponent(file.source.claimId)+'?revision=1',
-      {headers:{'X-Aiu-Token':s.token}})).json())
+      {headers:{'X-SupaMec-Token':s.token}})).json())
     assert.equal(knowledge.version.source.version,file.version)
     assert.equal(knowledge.excerpt?.text,'- 观察期：48 小时')
     const endpoint=s.url+'/api/conversations/'+encodeURIComponent(binding.stream)
-    const headers={'X-Aiu-Token':s.token}
+    const headers={'X-SupaMec-Token':s.token}
     const latest=messagesResponse.parse(await (await fetch(endpoint+'/messages?limit=50')).json())
     const url=endpoint+'/context?'+new URLSearchParams({event:s.first.id,decision:String(detail.id)})
     const original=messageContextResponse.parse(await (await fetch(url,{headers})).json())
@@ -557,15 +557,15 @@ if (gallery && pictures) {
     assert.deepEqual(original.related,next.related)
     mkdirSync(pictures,{recursive:true})
     await promisify(execFile)(gallery,[pictures,'--card-source',s.url],{
-      env:{...process.env,PACHAT_FIXTURE_TOKEN:s.token,PACHAT_GALLERY_BUSINESS_ID:businessFixture('approval').id},timeout:75_000,
+      env:{...process.env,SUPAMEC_FIXTURE_TOKEN:s.token,SUPAMEC_GALLERY_BUSINESS_ID:businessFixture('approval').id},timeout:75_000,
     })
     const deployment = await scenario(t,fetch,48,false,{contextHistory:true,document:shorter,business:'deployment'})
     await deployment.tick(start+48*hour-deployment.now)
     const releaseFolder=join(pictures,'deployment')
     mkdirSync(releaseFolder,{recursive:true})
     const run=promisify(execFile)(gallery,[releaseFolder,'--card-source',deployment.url],{
-      env:{...process.env,PACHAT_FIXTURE_TOKEN:deployment.token,PACHAT_GALLERY_BUSINESS_ID:businessFixture('deployment').id,
-        PACHAT_GALLERY_REVOKE:'1'},timeout:90_000,
+      env:{...process.env,SUPAMEC_FIXTURE_TOKEN:deployment.token,SUPAMEC_GALLERY_BUSINESS_ID:businessFixture('deployment').id,
+        SUPAMEC_GALLERY_REVOKE:'1'},timeout:90_000,
     })
     let output=''
     run.child.stdout?.on('data',chunk=>{
@@ -584,7 +584,7 @@ if (gallery && pictures) {
     assert.deepEqual(counts.period48h,[1,1,1])
     assert.deepEqual(counts.period72h,[0,0,1])
     assert.deepEqual(counts.knowledgeDisabled,[0,0,0])
-    writeFileSync(join(pictures,'card-source.json'),JSON.stringify({fixture:true,client:'Pachat 0.4.0 AppKit',eventsSHA256:s.eventsSHA256,counts,
+    writeFileSync(join(pictures,'card-source.json'),JSON.stringify({fixture:true,client:'SupaMec 0.4.0 AppKit',eventsSHA256:s.eventsSHA256,counts,
       eventRef:s.first.id,sourceReads:s.reads.map(ms=>new Date(ms).toISOString()),decision:detail,
       receipt:notice,sourceAnchor:detail.messageAnchors?.[0],openedSourceInNativeConversation:true,
       document:{source:knowledge.version.source,excerpt:knowledge.excerpt,commit48:file.version,commit72,sameSigner:true},

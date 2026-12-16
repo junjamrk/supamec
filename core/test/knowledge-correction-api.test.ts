@@ -15,7 +15,7 @@ import { loopbackClient } from './loopback.ts'
 
 it('owner-corrected historical evidence retires the 48h wake and delivers once at 72h across restart', async t => {
   const fetch = await loopbackClient(t)
-  const dir = mkdtempSync(join(tmpdir(),'pachat-correction-'))
+  const dir = mkdtempSync(join(tmpdir(),'supamec-correction-'))
   const dbPath = join(dir,'core.sqlite'), hour = 3_600_000, owner = 'alice', project = 'release-A'
   const id = '约定/发布@A#灰度', subject = 'observation-period'
   const watch: Watch = { id:'watch-A', owner,project,subject,entity:'deployment-A',goalRef:'owner/watch-A',
@@ -50,7 +50,7 @@ it('owner-corrected historical evidence retires the 48h wake and delivers once a
     old.personal.drafts.approve(owner,'draft-A',1,45*hour)
   } finally { old.close() }
   let url = await engine.start()
-  const headers = {'X-AIU-Token':'test-owner','Content-Type':'application/json'}
+  const headers = {'X-SupaMec-Token':'test-owner','Content-Type':'application/json'}
   const endpoint = '/api/knowledge/'+encodeURIComponent(id)
   const edit = {baseRevision:1,value:String(72*hour),requestId:randomUUID()}
   const post = (data: unknown, extra: Record<string,string> = {}) => fetch(url+endpoint+'/revisions',

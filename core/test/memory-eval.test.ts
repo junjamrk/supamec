@@ -139,7 +139,7 @@ it('feeds each adapter only the current inputs, preserves the same paired config
 })
 
 it('CLI returns failure status and supplies the per-case report for empty traces', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'aiu-memory-eval-'))
+  const dir = mkdtempSync(join(tmpdir(), 'smc-memory-eval-'))
   try {
     const path = join(dir, 'trace.json')
     writeFileSync(path, JSON.stringify({ inputDigest, cases: [] }))

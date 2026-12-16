@@ -374,7 +374,7 @@ export function useSessionView(
         {
           id: `wt_${Date.now()}`,
           role: 'twin',
-          text: `已按你的耳语「${text}」刷新右侧拍板草稿与本群口径，此条仅你本人可见。`,
+          text: `已按你的耳语「${text}」刷新右侧回复草稿与本群口径，此条仅你本人可见。`,
         },
       ]);
     },

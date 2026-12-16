@@ -9,8 +9,8 @@ import { DatabaseSync } from 'node:sqlite'
 export function takeFeedLease(identity: string) {
   const user = userInfo()
   // Core workspaces may launch with different TMPDIRs. Use a single per-OS-user location.
-  const directory = process.platform === 'win32' ? join(user.homedir,'AppData','Local','AIU Spy','Feed leases') :
-    join('/tmp','aiu-feishu-feeds-' + user.uid)
+  const directory = process.platform === 'win32' ? join(user.homedir,'AppData','Local','SupaMec Spy','Feed leases') :
+    join('/tmp','smc-feishu-feeds-' + user.uid)
   mkdirSync(directory, { recursive:true, mode:0o700 })
   const stat = lstatSync(directory)
   if (!stat.isDirectory() || (process.platform !== 'win32' && (stat.uid !== user.uid || (stat.mode & 0o077) !== 0))) {

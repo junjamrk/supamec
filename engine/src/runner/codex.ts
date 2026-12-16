@@ -45,7 +45,7 @@ export function expandHomePath(p: string): string {
 
 /**
  * Walks upward from `dir` looking for a `.git` entry (directory or worktree file).
- * Returns false for non-Git directories such as `~/.aiu-spy/ctx` or `os.tmpdir()`.
+ * Returns false for non-Git directories such as `~/.supamec/ctx` or `os.tmpdir()`.
  */
 export function isInsideGitRepo(dir: string): boolean {
   let current = resolve(dir);
@@ -299,7 +299,7 @@ export interface CodexRunnerOptions {
   skillsDir?: string;
   defaultModel?: string;
   defaultStallTimeoutMs?: number;
-  /** Isolated CODEX_HOME directory (e.g. `~/.aiu-spy/codex-home`) so internal runs never pollute `~/.codex/sessions/`. */
+  /** Isolated CODEX_HOME directory (e.g. `~/.supamec/codex-home`) so internal runs never pollute `~/.codex/sessions/`. */
   codexHomeDir?: string;
   /** When true, `exec()` defaults to `--ephemeral` unless explicitly overridden with `ephemeral: false`. */
   defaultEphemeral?: boolean;

@@ -58,7 +58,7 @@ const USER_3: Ref = 'ref:feishu/t1/participant/u3'
 const USER_EXT: Ref = 'ref:feishu/t2-external/participant/u9'
 
 function withTempDbPath(run: (dbPath: string) => void | Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'aiu-outbound-'))
+  const dir = mkdtempSync(join(tmpdir(), 'smc-outbound-'))
   const dbPath = join(dir, 'outbound.sqlite')
   return Promise.resolve()
     .then(() => run(dbPath))
@@ -579,7 +579,7 @@ describe('PR E1 outbound gate', () => {
         await withHttpServer(gate1, access, async port => {
           const headers = {
             host: `127.0.0.1:${port}`,
-            'x-aiu-token': access.token,
+            'x-supamec-token': access.token,
             'content-type': 'application/json',
           }
           const created = await sendLoopbackRequest(port, {
@@ -990,7 +990,7 @@ describe('PR E1 outbound gate', () => {
         await withHttpServer(gate, access, async port => {
           const validHeaders = {
             host: `127.0.0.1:${port}`,
-            'x-aiu-token': access.token,
+            'x-supamec-token': access.token,
             'content-type': 'application/json',
           }
 
@@ -998,14 +998,14 @@ describe('PR E1 outbound gate', () => {
           const badToken = await sendLoopbackRequest(port, {
             method: 'GET',
             path: '/api/stop',
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': 'wrong' },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': 'wrong' },
           })
           assert.equal(badToken.status, 403)
 
           const badHost = await sendLoopbackRequest(port, {
             method: 'GET',
             path: '/api/stop',
-            headers: { host: `evil.example:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `evil.example:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(badHost.status, 403)
 
@@ -1093,7 +1093,7 @@ describe('PR E1 outbound gate', () => {
           const fetched = await sendLoopbackRequest(port, {
             method: 'GET',
             path: `/api/intents/${key1}`,
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(fetched.status, 200)
           assert.equal(fetched.json.state, 'draft')
@@ -1176,7 +1176,7 @@ describe('PR E1 outbound gate', () => {
           const stopGet = await sendLoopbackRequest(port, {
             method: 'GET',
             path: '/api/stop',
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(stopGet.status, 200)
           assert.equal(stopGet.json.stopped, false)
@@ -1184,7 +1184,7 @@ describe('PR E1 outbound gate', () => {
           const wrongMethod = await sendLoopbackRequest(port, {
             method: 'DELETE',
             path: '/api/stop',
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(wrongMethod.status, 405)
         })
@@ -1195,7 +1195,7 @@ describe('PR E1 outbound gate', () => {
           const otherGet = await sendLoopbackRequest(port, {
             method: 'GET',
             path: `/api/intents/${yesterdayDraft.idempotencyKey}`,
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': otherAccess.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': otherAccess.token },
           })
           assert.equal(otherGet.status, 404)
         })
@@ -1477,7 +1477,7 @@ describe('PR E1 outbound gate', () => {
   })
 
   it('M1-B: AgentSpecSyncService syncs YAML+Markdown <-> agent_specs with sandbox validation, LWW conflict preservation, fs.watch, and clean deletion', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'aiu-spec-sync-'))
+    const dir = mkdtempSync(join(tmpdir(), 'smc-spec-sync-'))
     const agentsDir = join(dir, 'agents')
     const db = new DatabaseSync(join(dir, 'harness.sqlite'))
     ensureDynamicHarnessSchema(db)
@@ -1636,7 +1636,7 @@ describe('PR E1 outbound gate', () => {
   })
 
   it('M1-B: DiffService inspects isolated git worktree diffs, sends line-range notes without clobbering concurrent pending notes, and verifies push snapshots', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'aiu-diff-svc-'))
+    const dir = mkdtempSync(join(tmpdir(), 'smc-diff-svc-'))
     const repoDir = join(dir, 'repo')
     const db = new DatabaseSync(join(dir, 'harness.sqlite'))
     const git = (args: string[]) =>
@@ -1646,6 +1646,7 @@ describe('PR E1 outbound gate', () => {
           ...process.env,
           GIT_CONFIG_GLOBAL: '/dev/null',
           GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
           GIT_AUTHOR_NAME: 'Test',
           GIT_AUTHOR_EMAIL: 'test@example.com',
           GIT_COMMITTER_NAME: 'Test',

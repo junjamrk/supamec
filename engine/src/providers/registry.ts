@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { AiuGatewayProviderAdapter, type AiuGatewayAdapterOptions } from './adapters/aiu-gateway.js';
+import { LocalGatewayProviderAdapter, type LocalGatewayAdapterOptions } from './adapters/local-gateway.js';
 import { CodexNativeProviderAdapter } from './adapters/codex-native.js';
 import { CustomResponsesProviderAdapter } from './adapters/custom-responses.js';
 import { materializeIsolatedCodexConfig } from './codex-materializer.js';
@@ -63,9 +63,9 @@ export interface ProviderManagerOptions {
   /** Default provider when `providers.json` has not been created yet. */
   defaultProviderId?: string;
   defaultModel?: string;
-  /** Optional auto-prefer `aiu-gateway` when live gateway PID is detected and user has no saved choice yet. */
-  autoPreferRunningAiuGateway?: boolean;
-  aiuGatewayOptions?: AiuGatewayAdapterOptions;
+  /** Optional auto-prefer `local-gateway` when live gateway PID is detected and user has no saved choice yet. */
+  autoPreferRunningLocalGateway?: boolean;
+  localGatewayOptions?: LocalGatewayAdapterOptions;
   fetchImpl?: typeof fetch;
   onLog?: (level: 'info' | 'warn' | 'error', msg: string, meta?: Record<string, unknown>) => void;
 }
@@ -99,17 +99,17 @@ export class ProviderManager {
       sourceCodexHomeDir: opts.sourceCodexHomeDir,
       defaultModel: opts.defaultProviderId === 'codex-native' ? opts.defaultModel : undefined,
     });
-    const aiuAdapter = new AiuGatewayProviderAdapter({
-      ...opts.aiuGatewayOptions,
-      ...(opts.fetchImpl && !opts.aiuGatewayOptions?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+    const localGatewayAdapter = new LocalGatewayProviderAdapter({
+      ...opts.localGatewayOptions,
+      ...(opts.fetchImpl && !opts.localGatewayOptions?.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
       config: {
-        ...opts.aiuGatewayOptions?.config,
-        ...(opts.defaultProviderId === 'aiu-gateway' && opts.defaultModel
+        ...opts.localGatewayOptions?.config,
+        ...(opts.defaultProviderId === 'local-gateway' && opts.defaultModel
           ? { defaultModel: opts.defaultModel }
           : {}),
       },
     });
-    this.registry.register(aiuAdapter);
+    this.registry.register(localGatewayAdapter);
     this.registry.register(nativeAdapter);
 
     // Load persisted store (or synthesize initial state without side effects)
@@ -126,10 +126,10 @@ export class ProviderManager {
       }
     } else {
       let initialProviderId = opts.defaultProviderId || 'codex-native';
-      if (opts.autoPreferRunningAiuGateway && !opts.defaultProviderId) {
-        const { alive } = aiuAdapter.readPidState();
+      if (opts.autoPreferRunningLocalGateway && !opts.defaultProviderId) {
+        const { alive } = localGatewayAdapter.readPidState();
         if (alive) {
-          initialProviderId = 'aiu-gateway';
+          initialProviderId = 'local-gateway';
         }
       }
       const chosen = this.registry.get(initialProviderId) ?? nativeAdapter;
@@ -254,7 +254,7 @@ export class ProviderManager {
 
   async removeCustomProvider(id: string): Promise<{ removed: boolean; fallbackPlan?: CodexLaunchPlan }> {
     const targetId = normalizeId(id);
-    if (targetId === 'codex-native' || targetId === 'aiu-gateway') {
+    if (targetId === 'codex-native' || targetId === 'local-gateway') {
       throw new Error(`Cannot remove built-in provider: ${id}`);
     }
     const before = this.store.customProviders.length;

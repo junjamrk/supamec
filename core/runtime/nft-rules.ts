@@ -1,16 +1,14 @@
-/*
- * Egress nftables ruleset generator for isolated microVM / container execution.
+/**
+ * @deprecated Legacy compatibility helper superseded by Gondolin `httpHooks` + `virtio-vsock` + `EgressBroker`.
+ * Kept only for existing compatibility callers until retired.
  *
+ * Egress nftables ruleset generator for isolated microVM / container execution.
  * Adapted from Rakazo's Apache-2.0 egress firewall design:
  *   Repository: https://github.com/elie222/rakazo
  *   License: Apache License, Version 2.0 (see upstream LICENSE and NOTICE)
- *   Modifications for AIU-SPY: TypeScript nftables ruleset generator with
- *   IPv4/IPv6 RFC1918/link-local/cloud-metadata guards, Feishu internal domain
- *   isolation, and fail-closed allowlist validation.
  */
 
 import { isIP } from 'node:net'
-import { ALL_ISOLATED_DOMAIN_EXCLUSIONS } from './sandbox.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
 
 export const RFC1918_CIDRS_V4: readonly string[] = [
@@ -43,9 +41,8 @@ export const BLOCKED_CIDRS_V6: readonly string[] = [
   '::ffff:224.0.0.0/100',
 ]
 
-export const ISOLATED_FEISHU_DOMAINS: readonly string[] = [
-  ...ALL_ISOLATED_DOMAIN_EXCLUSIONS,
-]
+/** @deprecated Pass `isolatedDomainExclusions` in `NftEgressPolicyOptions` from enabled extension packs instead. */
+export const ISOLATED_DOMAIN_EXCLUSIONS_DEFAULT: readonly string[] = []
 
 export interface NftEgressPolicyOptions {
   tableName?: string
@@ -60,6 +57,7 @@ export interface NftEgressPolicyOptions {
   allowedDomains?: readonly string[]
   extraBlockedCidrsV4?: readonly string[]
   extraBlockedCidrsV6?: readonly string[]
+  isolatedDomainExclusions?: readonly string[]
   extraBlockedDomains?: readonly string[]
   resolvedDomainIps?: Readonly<Record<string, readonly string[]>>
   runtimeId?: string
@@ -230,9 +228,12 @@ function sanitizeNftComment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._:/ -]/g, '_')
 }
 
+/**
+ * @deprecated Superseded by Gondolin `httpHooks` + `virtio-vsock` + `EgressBroker`.
+ */
 export function buildRakazoNftEgressRuleset(options: NftEgressPolicyOptions = {}): NftRulesetSpec {
   const runtimeId = options.runtimeId ?? 'microvm'
-  const tableName = normalizeTableIdentifier(options.tableName ?? 'aiu_egress', 'aiu_egress')
+  const tableName = normalizeTableIdentifier(options.tableName ?? 'supamec_egress', 'supamec_egress')
   const chainName = normalizeTableIdentifier(options.chainName ?? 'egress_filter', 'egress_filter')
   const isolated = options.isolated ?? true
   const allowLoopback = options.allowLoopback ?? true
@@ -256,7 +257,7 @@ export function buildRakazoNftEgressRuleset(options: NftEgressPolicyOptions = {}
 
   const blockedDomains = [
     ...new Set([
-      ...(isolated ? ISOLATED_FEISHU_DOMAINS : []),
+      ...(isolated ? (options.isolatedDomainExclusions ?? []) : []),
       ...(options.extraBlockedDomains ?? []),
     ].map(d => d.trim().toLowerCase()).filter(Boolean)),
   ]

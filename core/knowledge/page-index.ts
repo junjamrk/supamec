@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { segmentForCjkFts, splitCodeIdentifier } from './cjk-fts.ts'
+import { assertContainedPath } from './memfs.ts'
 
 export interface PageIndexAnchor {
   file_path: string
@@ -94,8 +95,11 @@ function parseListField(raw: string | undefined): string[] {
 function extractWikilinksFromText(text: string): string[] {
   const links = new Set<string>()
   for (const m of text.matchAll(/\[\[([^\]\r\n]+)\]\]/gu)) {
-    const target = (m[1] ?? '').split('|')[0]?.trim().replace(/\.md$/iu, '') ?? ''
-    if (target) links.add(target)
+    const target = (m[1] ?? '').split('|')[0]?.trim().replace(/\\/g, '/').replace(/^\/+/u, '').replace(/\.md$/iu, '') ?? ''
+    if (!target || target.includes('..') || target.startsWith('.')) continue
+    const parts = target.split('/').filter(Boolean)
+    if (parts.length === 0 || parts.some(p => p === '.' || p === '..' || p.startsWith('.'))) continue
+    links.add(parts.join('/'))
   }
   return [...links]
 }
@@ -115,6 +119,12 @@ const CJK_STOPWORDS = new Set([
   '什么', '多少', '怎么', '怎样', '是谁', '目前', '现在', '之前', '之后', '哪个', '哪些', '是否',
 ])
 
+const PRESERVED_2CHAR_TECH = new Set([
+  'db', 'mr', 'pr', 'ci', 'cd', 'ui', 'go', 'ts', 'js', 'ai', 'ml',
+  'l0', 'l1', 'l2', 'l3', 'l4', 'p0', 'p1', 'p2', 'id', 'ip', 'io',
+  'os', 'vm', 'qa', 'hr', 'v1', 'v2', 'v3', 'v4',
+])
+
 const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
 
 function isStopwordOrTooShort(tok: string): boolean {
@@ -123,15 +133,22 @@ function isStopwordOrTooShort(tok: string): boolean {
   if (CJK_CHAR_RE.test(lower)) {
     return CJK_STOPWORDS.has(lower) || [...lower].length < 2
   }
+  if (PRESERVED_2CHAR_TECH.has(lower)) return false
   if (lower.length < 3) return true
   return EN_STOPWORDS.has(lower)
 }
 
 function extractKeywordsFromText(title: string, bodyText: string): string[] {
-  const kw = new Set<string>()
+  const cjkKw = new Set<string>()
+  const asciiKw = new Set<string>()
   const addToken = (raw: string) => {
     const clean = raw.trim().toLowerCase()
-    if (!isStopwordOrTooShort(clean)) kw.add(clean)
+    if (isStopwordOrTooShort(clean)) return
+    if (CJK_CHAR_RE.test(clean)) {
+      if (cjkKw.size < 32) cjkKw.add(clean)
+    } else {
+      if (asciiKw.size < 32) asciiKw.add(clean)
+    }
   }
 
   const titleTokens = segmentForCjkFts(title, { forQuery: true }).split(/\s+/u).filter(Boolean)
@@ -144,16 +161,17 @@ function extractKeywordsFromText(title: string, bodyText: string): string[] {
       addToken(sub)
     }
   }
-  for (const m of bodyText.matchAll(/\b[A-Za-z_][A-Za-z0-9_./:-]{2,64}\b/gu)) {
+  for (const m of bodyText.matchAll(/\b[A-Za-z_][A-Za-z0-9_./:-]{1,64}\b/gu)) {
     for (const sub of splitCodeIdentifier(m[0]!)) {
       addToken(sub)
     }
   }
-  const cjkTokens = segmentForCjkFts(bodyText.slice(0, 1500), { forQuery: true }).split(/\s+/u).filter(Boolean)
-  for (const tok of cjkTokens.slice(0, 48)) {
+  const cjkTokens = segmentForCjkFts(bodyText.slice(0, 2000), { forQuery: true }).split(/\s+/u).filter(Boolean)
+  for (const tok of cjkTokens) {
     addToken(tok)
+    if (cjkKw.size >= 32 && asciiKw.size >= 32) break
   }
-  return [...kw].slice(0, 48)
+  return [...cjkKw, ...asciiKw]
 }
 
 function summarizeSection(lines: readonly string[]): string {
@@ -386,7 +404,13 @@ export function extractMarkdownSection(
 ): string {
   const full = join(repoDir, filePath)
   if (!existsSync(full)) return ''
-  const lines = readFileSync(full, 'utf8').split(/\r?\n/u)
+  let safeFull: string
+  try {
+    safeFull = assertContainedPath(repoDir, full)
+  } catch {
+    return ''
+  }
+  const lines = readFileSync(safeFull, 'utf8').split(/\r?\n/u)
   const s = Math.max(1, startLine) - 1
   const e = Math.min(lines.length, Math.max(startLine, endLine))
   return lines.slice(s, e).join('\n').trim()
@@ -395,6 +419,7 @@ export function extractMarkdownSection(
 export class PageIndex {
   readonly repoDir: string
   readonly indexDir: string
+  private readonly treeCache = new Map<string, { mtimeMs: number, tree: PageIndexTree }>()
 
   constructor(repoDir: string) {
     this.repoDir = repoDir
@@ -403,23 +428,63 @@ export class PageIndex {
 
   treePathForSlug(slug: string): string {
     const normalized = slug.trim().replace(/^\/+/u, '').replace(/\.md$/iu, '')
+    if (!normalized || normalized.includes('..') || normalized.startsWith('.')) {
+      throw new Error(`Invalid PageIndex slug: '${slug}'`)
+    }
     return join(this.indexDir, `${normalized}.tree.json`)
   }
 
+  readSection(slug: string, startLine: number, endLine: number): string {
+    const normalized = slug.trim().replace(/^\/+/u, '').replace(/\.md$/iu, '')
+    if (!normalized || normalized.includes('..') || normalized.startsWith('.')) {
+      return ''
+    }
+    return extractMarkdownSection(this.repoDir, `${normalized}.md`, startLine, endLine)
+  }
+
   readSignposts(): MemorySignpost[] {
+    const signposts: MemorySignpost[] = []
     const memPath = join(this.repoDir, 'MEMORY.md')
-    if (!existsSync(memPath)) return []
-    return parseMemorySignposts(readFileSync(memPath, 'utf8'))
+    if (existsSync(memPath)) {
+      const memSignposts = parseMemorySignposts(readFileSync(memPath, 'utf8'))
+      signposts.push(...memSignposts)
+      // Traverse domain INDEX.md signposts (MEMORY.md -> topics/<domain>/INDEX.md)
+      for (const sp of memSignposts) {
+        if (/^topics\/[^/]+\/INDEX$/iu.test(sp.slug)) {
+          const idxFile = join(this.repoDir, `${sp.slug}.md`)
+          if (existsSync(idxFile)) {
+            try {
+              const safeIdx = assertContainedPath(this.repoDir, idxFile)
+              signposts.push(...parseMemorySignposts(readFileSync(safeIdx, 'utf8')))
+            } catch {
+              // ignore uncontained signpost
+            }
+          }
+        }
+      }
+    }
+    return signposts
+  }
+
+  private readTreeFileCached(fullPath: string): PageIndexTree | null {
+    if (!existsSync(fullPath)) return null
+    try {
+      const st = statSync(fullPath)
+      const cached = this.treeCache.get(fullPath)
+      if (cached && cached.mtimeMs === st.mtimeMs) {
+        return cached.tree
+      }
+      const tree = JSON.parse(readFileSync(fullPath, 'utf8')) as PageIndexTree
+      this.treeCache.set(fullPath, { mtimeMs: st.mtimeMs, tree })
+      return tree
+    } catch {
+      return null
+    }
   }
 
   readTree(slug: string): PageIndexTree | null {
     const p = this.treePathForSlug(slug)
-    if (!existsSync(p)) return null
-    try {
-      return JSON.parse(readFileSync(p, 'utf8')) as PageIndexTree
-    } catch {
-      return null
-    }
+    return this.readTreeFileCached(p)
   }
 
   /**
@@ -440,11 +505,18 @@ export class PageIndex {
     const outPath = this.treePathForSlug(slug)
     mkdirSync(dirname(outPath), { recursive: true })
     writeFileSync(outPath, `${JSON.stringify(tree, null, 2)}\n`, 'utf8')
+    try {
+      const st = statSync(outPath)
+      this.treeCache.set(outPath, { mtimeMs: st.mtimeMs, tree })
+    } catch {
+      this.treeCache.delete(outPath)
+    }
     return { tree, updated: true }
   }
 
   removeTree(slug: string): void {
     const p = this.treePathForSlug(slug)
+    this.treeCache.delete(p)
     if (existsSync(p)) {
       rmSync(p, { force: true })
     }
@@ -460,11 +532,8 @@ export class PageIndex {
         if (entry.isDirectory()) {
           walk(full)
         } else if (entry.isFile() && entry.name.endsWith('.tree.json')) {
-          try {
-            trees.push(JSON.parse(readFileSync(full, 'utf8')) as PageIndexTree)
-          } catch {
-            // skip corrupt tree cache
-          }
+          const tree = this.readTreeFileCached(full)
+          if (tree) trees.push(tree)
         }
       }
     }

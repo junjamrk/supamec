@@ -1,8 +1,54 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { sendModes, type SendMode } from '../domain.ts'
-import type { RuntimeSensitivity, SandboxTier } from '../runtime/adapter.ts'
+import type { RuntimeSensitivity } from '../runtime/types.ts'
 import type { Migration } from '../storage/migrations.ts'
+import {
+  AGENT_EFFORTS,
+  PROVIDER_CEILINGS,
+  SANDBOX_TIERS,
+  WORKSPACE_MODES as WORKSPACE_MODES_V4,
+  agentEffortSchema,
+  agentSpecBudgetSchema,
+  agentSpecEgressSchema,
+  agentSpecSchema,
+  providerCeilingSchema,
+  sandboxTierSchema,
+  workspaceModeSchema as workspaceModeV4Schema,
+  type AgentEffort,
+  type AgentSpec as AgentSpecV4,
+  type AgentSpecBudget,
+  type AgentSpecEgress,
+  type ProviderCeiling,
+  type SandboxTier,
+  type WorkspaceMode as WorkspaceModeV4,
+} from './agent-spec.ts'
+
+export {
+  AGENT_EFFORTS,
+  PROVIDER_CEILINGS,
+  SANDBOX_TIERS,
+  WORKSPACE_MODES_V4,
+  agentEffortSchema,
+  agentSpecBudgetSchema,
+  agentSpecEgressSchema,
+  agentSpecSchema,
+  providerCeilingSchema,
+  sandboxTierSchema,
+  workspaceModeV4Schema,
+  type AgentEffort,
+  type AgentSpecV4,
+  type AgentSpecBudget,
+  type AgentSpecEgress,
+  type ProviderCeiling,
+  type SandboxTier,
+  type WorkspaceModeV4,
+}
+
+export const WORKSPACE_MODES = ['inherit', 'worktree', 'remote'] as const
+export type WorkspaceMode = (typeof WORKSPACE_MODES)[number]
+export const workspaceModeSchema = z.enum(WORKSPACE_MODES)
+export type AgentSpec = Omit<AgentSpecV4, 'workspaceMode'> & { workspaceMode?: WorkspaceMode }
 
 /**
  * Exact 4 states for runs and sessions (`running | waiting | blocked | stopped`).
@@ -10,17 +56,6 @@ import type { Migration } from '../storage/migrations.ts'
 export const HARNESS_STATES = ['running', 'waiting', 'blocked', 'stopped'] as const
 export type HarnessState = (typeof HARNESS_STATES)[number]
 export const harnessStateSchema = z.enum(HARNESS_STATES)
-
-export const PROVIDER_CEILINGS = ['normal', 'l4', 'unknown'] as const
-export type ProviderCeiling = (typeof PROVIDER_CEILINGS)[number]
-export const providerCeilingSchema = z.enum(PROVIDER_CEILINGS)
-
-export const WORKSPACE_MODES = ['inherit', 'worktree', 'remote'] as const
-export type WorkspaceMode = (typeof WORKSPACE_MODES)[number]
-export const workspaceModeSchema = z.enum(WORKSPACE_MODES)
-
-export const SANDBOX_TIERS = ['seatbelt_ro', 'seatbelt_rw', 'srt', 'microvm', 'ssh_remote'] as const
-export const sandboxTierSchema = z.enum(SANDBOX_TIERS)
 
 export const TASK_STATUSES = ['open', 'claimed', 'done', 'blocked', 'cancelled'] as const
 export type TaskStatus = (typeof TASK_STATUSES)[number]
@@ -63,7 +98,7 @@ export const FORK_MODES = ['native', 'transcript_clone', 'summary_snapshot'] as 
 export type ForkMode = (typeof FORK_MODES)[number]
 export const forkModeSchema = z.enum(FORK_MODES)
 
-export const SESSION_KINDS = ['coordinator', 'worker', 'helper'] as const
+export const SESSION_KINDS = ['chief', 'coordinator', 'worker', 'helper'] as const
 export type SessionKind = (typeof SESSION_KINDS)[number]
 export const sessionKindSchema = z.enum(SESSION_KINDS)
 
@@ -197,8 +232,8 @@ export function resolveProviderSensitivityCeiling(
 
   const isFirstPartyModel =
     lowerModel.startsWith('aiden/') ||
-    lowerModel.startsWith('aiu-gateway/') ||
-    lowerModel.startsWith('aiu/') ||
+    lowerModel.startsWith('local-gateway/') ||
+    lowerModel.startsWith('supamec/') ||
     lowerModel.startsWith('internal/') ||
     lowerModel.startsWith('local/') ||
     lowerModel.startsWith('first-party/')
@@ -306,6 +341,11 @@ export const harnessSessionSchema = z.object({
   sendMode: z.enum(sendModes),
   budgetTokens: z.number().int().min(0),
   usedTokens: z.number().int().min(0),
+  turns: z.number().int().min(0).optional(),
+  inputTokens: z.number().int().min(0).optional(),
+  cachedInputTokens: z.number().int().min(0).optional(),
+  outputTokens: z.number().int().min(0).optional(),
+  costUsd: z.number().min(0).optional(),
   state: harnessStateSchema,
   blockedReason: z.string().nullable(),
   stopRequestedAt: z.number().int().nullable(),
@@ -389,47 +429,6 @@ export const diffNoteSchema = z.object({
   sentAt: z.number().int().nullable(),
 })
 export type DiffNote = z.infer<typeof diffNoteSchema>
-
-export const agentSpecBudgetSchema = z.object({
-  maxTokens: z.number().int().min(0).optional(),
-  maxTurns: z.number().int().min(1).optional(),
-  timeoutMs: z.number().int().min(1).optional(),
-}).passthrough()
-export type AgentSpecBudget = z.infer<typeof agentSpecBudgetSchema>
-
-export const agentSpecSchema = z.object({
-  specId: z.string().min(1),
-  owner: z.string().min(1),
-  name: z.string().min(1),
-  role: z.string().min(1),
-  runtimeId: z.string().min(1),
-  model: z.string(),
-  sandboxTier: sandboxTierSchema,
-  maxSensitivity: providerCeilingSchema,
-  systemPrompt: z.string(),
-  tools: z.array(z.string()),
-  avatar: z.string().nullable().optional(),
-  description: z.string().nullable().optional(),
-  command: z.string().nullable().optional(),
-  args: z.array(z.string()).optional(),
-  workspaceMode: workspaceModeSchema.optional(),
-  defaultCwd: z.string().nullable().optional(),
-  workspacePermission: z.string().optional(),
-  memoryScope: z.string().optional(),
-  sendMode: z.enum(sendModes).optional(),
-  budget: agentSpecBudgetSchema.nullable().optional(),
-  toolsDeny: z.array(z.string()).optional(),
-  mcpServers: z.array(z.unknown()).optional(),
-  skills: z.array(z.string()).optional(),
-  triggers: z.array(z.unknown()).optional(),
-  dailyCheckins: z.boolean().optional(),
-  contentSha256: z.string().nullable().optional(),
-  sourcePath: z.string().nullable().optional(),
-  deletedAt: z.number().int().nullable().optional(),
-  createdAt: z.number().int(),
-  updatedAt: z.number().int(),
-})
-export type AgentSpec = z.infer<typeof agentSpecSchema>
 
 export const DYNAMIC_HARNESS_SQL = `
   CREATE TABLE IF NOT EXISTS runs (
@@ -926,4 +925,178 @@ export function ensureDynamicHarnessSchema(db: DatabaseSync | { exec(sql: string
   db.exec(DURABLE_AGENT_LOOP_SQL)
   ensureDurableRequestBootEpochColumn(db)
   ensureHarnessV3Schema(db)
+  ensureHarnessV4Schema(db)
+}
+
+export const AGENT_SPEC_V4_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['effort', "TEXT NOT NULL DEFAULT 'medium'"],
+  ['egress_json', "TEXT NOT NULL DEFAULT '{}'"],
+]
+
+export const SESSIONS_V4_TABLE_SQL = `
+  CREATE TABLE sessions_v4 (
+    session_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    parent_session_id TEXT REFERENCES sessions(session_id),
+    depth INTEGER NOT NULL DEFAULT 0 CHECK (depth >= 0),
+    agent_spec_id TEXT REFERENCES agent_specs(spec_id) ON DELETE SET NULL,
+    kind TEXT NOT NULL DEFAULT 'worker' CHECK (kind IN ('chief','coordinator','worker','helper')),
+    runtime_id TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    provider_ceiling TEXT NOT NULL DEFAULT 'normal' CHECK (provider_ceiling IN ('normal','l4','unknown')),
+    role TEXT NOT NULL,
+    workspace_mode TEXT NOT NULL DEFAULT 'inherit' CHECK (workspace_mode IN ('inherit','worktree','microvm','remote')),
+    cwd TEXT NOT NULL,
+    worktree_path TEXT,
+    sandbox_tier TEXT NOT NULL CHECK (sandbox_tier IN ('seatbelt_ro','seatbelt_rw','srt','microvm','ssh_remote')),
+    native_session_id TEXT,
+    boot_epoch TEXT NOT NULL,
+    pid INTEGER,
+    pgid INTEGER,
+    taint_tags_json TEXT NOT NULL DEFAULT '[]',
+    max_sensitivity TEXT NOT NULL DEFAULT 'normal' CHECK (max_sensitivity IN ('normal','l4','unknown')),
+    send_mode TEXT NOT NULL DEFAULT 'default' CHECK (send_mode IN ('strict','default','auto-60s','auto-silent')),
+    budget_tokens INTEGER NOT NULL DEFAULT 0 CHECK (budget_tokens >= 0),
+    used_tokens INTEGER NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
+    turns INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK (state IN ('running','waiting','blocked','stopped')),
+    blocked_reason TEXT,
+    stop_requested_at INTEGER,
+    exit_code INTEGER,
+    summary TEXT,
+    abort_intent TEXT CHECK (abort_intent IN ('interrupt','kill','stop_run')),
+    has_live_exec INTEGER NOT NULL DEFAULT 0 CHECK (has_live_exec IN (0,1)),
+    desired_model TEXT,
+    applied_model TEXT,
+    desired_permission TEXT,
+    applied_permission TEXT,
+    applied_evidence TEXT,
+    fork_mode TEXT CHECK (fork_mode IN ('native','transcript_clone','summary_snapshot')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`
+
+export function ensureHarnessV4Schema(db: DatabaseSync | { exec(sql: string): unknown }): void {
+  if (!('prepare' in db && typeof db.prepare === 'function')) {
+    for (const [col, def] of AGENT_SPEC_V4_COLUMNS) {
+      try {
+        db.exec(`ALTER TABLE agent_specs ADD COLUMN ${col} ${def};`)
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        if (!/duplicate column name/iu.test(msg)) throw error
+      }
+    }
+    return
+  }
+
+  const sqliteDb = db as DatabaseSync
+  const hasSpecs = Boolean(
+    sqliteDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_specs'").get(),
+  )
+  if (hasSpecs) {
+    const existingSpecCols = new Set(
+      sqliteDb.prepare('PRAGMA table_info(agent_specs)').all().map((r) => String(r.name)),
+    )
+    for (const [col, def] of AGENT_SPEC_V4_COLUMNS) {
+      if (!existingSpecCols.has(col)) {
+        sqliteDb.exec(`ALTER TABLE agent_specs ADD COLUMN ${col} ${def};`)
+      }
+    }
+  }
+
+  const hasSessions = Boolean(
+    sqliteDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get(),
+  )
+  if (!hasSessions) return
+
+  const sessionCols = new Set(
+    sqliteDb.prepare('PRAGMA table_info(sessions)').all().map((r) => String(r.name)),
+  )
+  const sessionsTableRow = sqliteDb
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'")
+    .get() as { sql?: string } | undefined
+  const sessionsSql = String(sessionsTableRow?.sql ?? '')
+  const needsV4Rebuild =
+    !sessionCols.has('turns') ||
+    !sessionCols.has('input_tokens') ||
+    !sessionCols.has('cached_input_tokens') ||
+    !sessionCols.has('output_tokens') ||
+    !sessionCols.has('cost_usd') ||
+    !/'chief'/u.test(sessionsSql) ||
+    !/'microvm'/u.test(sessionsSql)
+
+  if (!needsV4Rebuild) return
+
+  const colExpr = (col: string, fallback: string) => (sessionCols.has(col) ? col : fallback)
+  const rebuildSql = `
+    ${SESSIONS_V4_TABLE_SQL}
+    INSERT INTO sessions_v4 (
+      session_id, run_id, parent_session_id, depth, agent_spec_id, kind,
+      runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
+      sandbox_tier, native_session_id, boot_epoch, pid, pgid,
+      taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+      turns, input_tokens, cached_input_tokens, output_tokens, cost_usd,
+      state, blocked_reason, stop_requested_at, exit_code, summary,
+      abort_intent, has_live_exec, desired_model, applied_model,
+      desired_permission, applied_permission, applied_evidence, fork_mode,
+      created_at, updated_at
+    )
+    SELECT
+      session_id, run_id, parent_session_id, depth, agent_spec_id,
+      ${colExpr('kind', "'worker'")},
+      runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
+      sandbox_tier, native_session_id, boot_epoch, pid, pgid,
+      taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+      ${colExpr('turns', '0')},
+      ${colExpr('input_tokens', '0')},
+      ${colExpr('cached_input_tokens', '0')},
+      ${colExpr('output_tokens', '0')},
+      ${colExpr('cost_usd', '0')},
+      state, blocked_reason, stop_requested_at, exit_code, summary,
+      ${colExpr('abort_intent', 'NULL')},
+      ${colExpr('has_live_exec', '0')},
+      ${colExpr('desired_model', "NULLIF(model, '')")},
+      ${colExpr('applied_model', 'NULL')},
+      ${colExpr('desired_permission', 'NULL')},
+      ${colExpr('applied_permission', 'NULL')},
+      ${colExpr('applied_evidence', 'NULL')},
+      ${colExpr('fork_mode', 'NULL')},
+      created_at, updated_at
+    FROM sessions;
+    DROP TABLE sessions;
+    ALTER TABLE sessions_v4 RENAME TO sessions;
+    CREATE INDEX IF NOT EXISTS harness_sessions_run_state ON sessions(run_id, state, depth);
+    CREATE INDEX IF NOT EXISTS harness_sessions_parent ON sessions(parent_session_id);
+    CREATE INDEX IF NOT EXISTS harness_sessions_state_global ON sessions(state);
+    CREATE INDEX IF NOT EXISTS harness_sessions_live_exec ON sessions(state, has_live_exec);
+  `
+
+  const fkWasOn = Number(sqliteDb.prepare('PRAGMA foreign_keys').get()?.foreign_keys) === 1
+  const inTx = sqliteDb.isTransaction
+  if (!inTx && fkWasOn) {
+    sqliteDb.exec('PRAGMA foreign_keys=OFF')
+  }
+  try {
+    if (!inTx) sqliteDb.exec('BEGIN IMMEDIATE')
+    try {
+      sqliteDb.exec(rebuildSql)
+      const violations = sqliteDb.prepare('PRAGMA foreign_key_check').all()
+      if (violations.length > 0) {
+        throw new Error(`Foreign key check failed during ensureHarnessV4Schema: ${JSON.stringify(violations[0])}`)
+      }
+      if (!inTx) sqliteDb.exec('COMMIT')
+    } catch (err) {
+      if (!inTx) sqliteDb.exec('ROLLBACK')
+      throw err
+    }
+  } finally {
+    if (!inTx && fkWasOn) {
+      sqliteDb.exec('PRAGMA foreign_keys=ON')
+    }
+  }
 }

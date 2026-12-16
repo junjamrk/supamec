@@ -154,8 +154,8 @@ describe('Module B: Dual-Substrate Live Epistemic Memory (4-Table JTMS + Vectori
         chatType: 'group',
         triggerMsgId: 'om_soc_bug_1',
         isSocBug: true,
-        bugTicketUrl: 'https://meego.feishu.cn/aiu/issue/detail/88001',
-        summary: '@张三 请确认收到并修复此安全缺陷 https://meego.feishu.cn/aiu/issue/detail/88001',
+        bugTicketUrl: 'https://meego.feishu.cn/supamec/issue/detail/88001',
+        summary: '@张三 请确认收到并修复此安全缺陷 https://meego.feishu.cn/supamec/issue/detail/88001',
       });
 
       const initialObs = engine.registerClueObligations(clue, { nowMs: 1_000 });
@@ -481,7 +481,7 @@ describe('Module B: Dual-Substrate Live Epistemic Memory (4-Table JTMS + Vectori
       const clueBugOnly = makeClue({
         id: 'clue_rev_meego',
         triggerMsgId: '',
-        bugTicketUrl: 'https://meego.feishu.cn/aiu/issue/detail/77701',
+        bugTicketUrl: 'https://meego.feishu.cn/supamec/issue/detail/77701',
         summary: '修复核心崩溃工单',
         messages: [],
         createdAt: 10_000,
@@ -1017,7 +1017,7 @@ describe('Module B: Dual-Substrate Live Epistemic Memory (4-Table JTMS + Vectori
         id: 'clue_mr_1',
         triggerMsgId: '',
         messages: [],
-        summary: '请帮忙合入 https://code.byted.org/aiu/spy-engine/merge_requests/821',
+        summary: '请帮忙合入 https://code.byted.org/supamec/engine-repo/merge_requests/821',
       });
       const approvalClue = makeClue({
         id: 'clue_approval_1',
@@ -1120,7 +1120,7 @@ describe('Module B: Dual-Substrate Live Epistemic Memory (4-Table JTMS + Vectori
           id: `clue_conc_meego_${i}`,
           triggerMsgId: '',
           messages: [],
-          bugTicketUrl: `https://meego.feishu.cn/aiu/issue/detail/5000${i}`,
+          bugTicketUrl: `https://meego.feishu.cn/supamec/issue/detail/5000${i}`,
         });
         meegoClueIds.push(c.id);
         engine.registerClueObligations(c, { nowMs: 1_000 });
@@ -1150,7 +1150,7 @@ describe('Module B: Dual-Substrate Live Epistemic Memory (4-Table JTMS + Vectori
       const obs = engine.registerClueObligations(gitAndThreadClue, {
         nowMs: 1_000,
         gitRef: {
-          repoPath: '/repo/aiu-spy',
+          repoPath: '/repo/supamec',
           commitSha: 'deadbeef1234',
           targetBranch: 'origin/main',
         },

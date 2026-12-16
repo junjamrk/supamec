@@ -126,7 +126,7 @@ it('loads the installed MR contract into the personal host and opens evidence un
   assert.throws(()=>createPersonalHost({...config,capabilities:[{...config.capabilities[0],version:'other'}]},{token}),/Unknown installed/)
   let engine=open(),url=await engine.start()
   t.after(async()=>{await engine.stop();rmSync(root,{recursive:true,force:true})})
-  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const get=(path:string)=>request(url+path,{headers:{'X-SupaMec-Token':token}})
   const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json())
   assert.equal((await inbox()).items.length,0)
   signed.commit(contents(72));await engine.personalInputs.refreshDocuments()
@@ -145,9 +145,9 @@ it('loads the installed MR contract into the personal host and opens evidence un
   assert.equal(detail.capability,'codebase-mr')
   assert.deepEqual(detail.fields.filter(f=>f.key==='identifier' || f.key==='myReview').map(f=>f.value),['demo/work!17',true])
   assert.ok(!JSON.stringify(detail).includes('private excluded title'))
-  const gallery=process.env.PACHAT_MR_GALLERY,pictures=process.env.PACHAT_MR_PICTURES
+  const gallery=process.env.SUPAMEC_MR_GALLERY,pictures=process.env.SUPAMEC_MR_PICTURES
   if(gallery && pictures) await promisify(execFile)(gallery,[pictures,'--mr-source',url],
-    {env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+    {env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
   state.visible=false
   assert.equal((await get(endpoint)).status,404);assert.deepEqual((await inbox()).items,[])
   state.visible=true;approvalListed=true
@@ -180,7 +180,7 @@ it('changes the actual MR reminder only when the normal installed host reads the
     let clock=new VirtualClock(start+47*hour)
     const open=()=>createPersonalHost(config,{clock,token,evaluation:disableReads?{knowledgeReads:'off'}:undefined})
     let engine=open(),url=await engine.start()
-    const headers={'X-AIU-Token':token},counts:number[]=[]
+    const headers={'X-SupaMec-Token':token},counts:number[]=[]
     try{
       const db=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'),{readOnly:true})
       try{
@@ -215,7 +215,7 @@ it('changes the actual MR reminder only when the normal installed host reads the
   const before=await run(false,false),after=await run(true,false),disabled=await run(false,true),disabledCorrection=await run(true,true)
   assert.deepEqual(before,[1,1,1]);assert.deepEqual(after,[0,0,1])
   assert.deepEqual(disabled,[0,0,0]);assert.deepEqual(disabledCorrection,disabled);assert.equal(initial.size,1)
-  if(process.env.PACHAT_MR_PAIR)writeFileSync(process.env.PACHAT_MR_PAIR,JSON.stringify({source:'installed codebase-mr with synthetic CLI executable',
+  if(process.env.SUPAMEC_MR_PAIR)writeFileSync(process.env.SUPAMEC_MR_PAIR,JSON.stringify({source:'installed codebase-mr with synthetic CLI executable',
     hours:[48,50,72],before,after,disabled,disabledCorrection,initialEvidenceDigest:[...initial][0],
     initialEvidenceDigestsMatched:4,terminalKnowledgeRevisions:[1,2,1,2],externalWrites:0},null,2)+'\n')
 })
@@ -291,7 +291,7 @@ for(const arrival of ['card first','discovery first','summary with role','summar
     assert.throws(()=>createPersonalHost(invalid,{token,registry:[codebaseSource(read)]}),/configured Feishu room/)
     let engine=open(),url=await engine.start()
     t.after(async()=>{await engine.stop();rmSync(root,{recursive:true,force:true})})
-    const headers={'X-AIU-Token':token}
+    const headers={'X-SupaMec-Token':token}
     const get=(path:string)=>request(url+path,{headers})
     const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json())
     async function settle(){
@@ -347,9 +347,9 @@ for(const arrival of ['card first','discovery first','summary with role','summar
       }
       assert.equal(db.prepare('SELECT count(*) AS n FROM watch_owner_outputs').get()?.n,1)
     }finally{db.close()}
-    const gallery=process.env.PACHAT_ARGUS_GALLERY,pictures=process.env.PACHAT_ARGUS_PICTURES
+    const gallery=process.env.SUPAMEC_ARGUS_GALLERY,pictures=process.env.SUPAMEC_ARGUS_PICTURES
     if(!authored && cardFirst && gallery && pictures)await promisify(execFile)(gallery,[pictures,'--argus-card',url],{
-      env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+      env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
     if(cardFirst){
       const item=(await ledger())[group][0]
       assert.ok(item)
@@ -385,7 +385,7 @@ it('keeps one private MR across review handoff, disappearance, failed verificati
   const open=()=>createPersonalHost(config,{token,clock,registry:[codebaseSource(read)]})
   let engine=open(),url=await engine.start()
   t.after(async()=>{await engine.stop();rmSync(root,{recursive:true,force:true})})
-  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const get=(path:string)=>request(url+path,{headers:{'X-SupaMec-Token':token}})
   const ledger=async()=>ledgerResponse.parse(await (await get('/api/ledger')).json())
   const checkDb=()=>{
     const db=new DatabaseSync(join(root,readdirSync(root)[0]!,'approvals.sqlite'),{readOnly:true})
@@ -429,8 +429,8 @@ it('keeps one private MR across review handoff, disappearance, failed verificati
     return proof.fields.filter(f=>f.key==='myReview' || f.key==='waitingForReviewer').map(f=>f.value)
   }))
   assert.deepEqual(reviewReceipt,[true,false]);assert.deepEqual(authorReceipt,[false,true])
-  const gallery=process.env.PACHAT_LEDGER_GALLERY,pictures=process.env.PACHAT_LEDGER_PICTURES
-  if(gallery && pictures)await promisify(execFile)(gallery,[pictures,'--ledger',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90000})
+  const gallery=process.env.SUPAMEC_LEDGER_GALLERY,pictures=process.env.SUPAMEC_LEDGER_PICTURES
+  if(gallery && pictures)await promisify(execFile)(gallery,[pictures,'--ledger',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90000})
   await engine.personalInputs.refreshDiscovery()
   state.timeout=true;state.listed=false
   await engine.personalInputs.refreshDiscovery()
@@ -456,7 +456,7 @@ it('keeps one private MR across review handoff, disappearance, failed verificati
   assert.equal((await ledger()).pending_me[0]?.history.length,4)
   const privatePage=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
   const postpone=async (baseVersion:string,requestId:string)=>(await request(url+detail+'/actions',{
-    method:'POST',headers:{'X-AIU-Token':token,'Content-Type':'application/json'},
+    method:'POST',headers:{'X-SupaMec-Token':token,'Content-Type':'application/json'},
     body:JSON.stringify({baseVersion,requestId,action:'snooze',until:{condition:'system_complete'}})})).status
   assert.equal(await postpone((await privatePage()).pending_me[0]!.actionVersion!,'00000000-0000-4000-8000-000000000090'),200)
   const reviewPause=(await privatePage()).snoozed[0]
@@ -508,7 +508,7 @@ it('fences overlapping MR reads and retains the observed release and return of a
 })
 
 it('delivers scheduled private briefings from the same SQLite seed only when the applicable memory supports the watch',async t=>{
-  const request=await loopbackClient(t),signed=fixtureDocument(t,48,true),token='synthetic',headers={'X-AIU-Token':token}
+  const request=await loopbackClient(t),signed=fixtureDocument(t,48,true),token='synthetic',headers={'X-SupaMec-Token':token}
   const root=mkdtempSync(join(tmpdir(),'briefing-clones-')),seed=join(root,'seed')
   t.after(()=>rmSync(root,{recursive:true,force:true}))
   const agreement={repository:signed.repository,path:'发布约定.md',refspec:'refs/heads/project',ref:'reviews',heading:'灰度观察',field:'观察期',signers:signed.publicKeys}
@@ -547,8 +547,8 @@ it('delivers scheduled private briefings from the same SQLite seed only when the
         counts.push(Number(db.prepare("SELECT COUNT(*) AS n FROM briefing_watches").get()!.n))
         assert.equal(watches.length,counts.at(-1))
         refs.push(watches.flatMap(w=>w.knowledgeRefs))
-        if(h===48 && !corrected && !disabled && process.env.PACHAT_BRIEFING_GALLERY && process.env.PACHAT_BRIEFING_PICTURES)
-          await promisify(execFile)(process.env.PACHAT_BRIEFING_GALLERY,[process.env.PACHAT_BRIEFING_PICTURES,'--briefing',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+        if(h===48 && !corrected && !disabled && process.env.SUPAMEC_BRIEFING_GALLERY && process.env.SUPAMEC_BRIEFING_PICTURES)
+          await promisify(execFile)(process.env.SUPAMEC_BRIEFING_GALLERY,[process.env.SUPAMEC_BRIEFING_PICTURES,'--briefing',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
       }
       assert.deepEqual(counts,disabled?[0,0,0]:corrected?[0,0,1]:[1,1,1])
       assert.ok(refs.flat().every(s=>s.endsWith(corrected?'@2':'@1')))
@@ -558,5 +558,5 @@ it('delivers scheduled private briefings from the same SQLite seed only when the
       cases.push({corrected,knowledgeReads:disabled?'off':'on',counts,knowledgeRefs:refs})
     }finally{db.close();await engine.stop()}
   }
-  if(process.env.PACHAT_BRIEFING_REPORT)writeFileSync(process.env.PACHAT_BRIEFING_REPORT,JSON.stringify({hours:[48,50,72],clonedSeed:true,cases},null,2)+'\n')
+  if(process.env.SUPAMEC_BRIEFING_REPORT)writeFileSync(process.env.SUPAMEC_BRIEFING_REPORT,JSON.stringify({hours:[48,50,72],clonedSeed:true,cases},null,2)+'\n')
 })

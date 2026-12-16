@@ -5,7 +5,7 @@ description: Deeply study code repositories (Codebase/GitHub/local Git), Feishu 
 
 # Memory Ingest Skill (`DeepWiki × PageIndex × Karpathy LLM Wiki`)
 
-You are executing the AIU-SPY **Deep Memory Ingest Skill**. Your mission is to turn engineering repositories, documents, MRs, and technical specs into **high-signal, architecture-first, troubleshooting-ready long-term memory** stored under `~/.aiu-spy/memory/` (updating `~/.aiu-spy/memory/KNOWLEDGE_INDEX.md`, `~/.aiu-spy/memory/index/<source_id>.tree.json`, and `~/.aiu-spy/memory/wiki/<slug>.md`).
+You are executing the SupaMec **Deep Memory Ingest Skill**. Your mission is to turn engineering repositories, documents, MRs, and technical specs into **high-signal, architecture-first, troubleshooting-ready long-term memory** stored under `~/.supamec/memory/` (updating `~/.supamec/memory/KNOWLEDGE_INDEX.md`, `~/.supamec/memory/index/<source_id>.tree.json`, and `~/.supamec/memory/wiki/<slug>.md`).
 
 ## Strict Safety & Tooling Rules
 - **Reads only**: NEVER modify user repositories, NEVER push git branches, NEVER send external messages.

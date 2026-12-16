@@ -513,7 +513,7 @@ export class TwinV1Service {
 
     const mergedRepos: Record<string, string> = { ...(opts.authorizedRepos ?? {}) };
     if (Object.keys(mergedRepos).length === 0 && opts.workspaceRoot) {
-      mergedRepos['aiu-spy'] = resolve(opts.workspaceRoot);
+      mergedRepos['supamec'] = resolve(opts.workspaceRoot);
     }
 
     this.devPartner = new DevPartnerEngineV1({
@@ -2266,7 +2266,7 @@ export class TwinV1Service {
     // 4. Secondary Read-Only Deep Code/CLI Investigation Fallback (only when Control Plane did not produce replyText)
     if (!replyText && this.appServer && opts.useLlm !== false) {
       const chiefSystemInstructions = [
-        '你是用户本人的高执行力数字分身（幕僚长）。',
+        '你是用户本人的高执行力个人 AI 助手（Mec）。',
         '说话风格：直接、干脆、有判断力、结构清晰，绝不打官腔。',
         '提到飞书群或私聊时严格保留 `[会话名 · HH:mm ↗](session://<sessionKey>?msgId=<triggerMsgId>)` 格式；严禁伪造未执行的发送承诺；过滤 VPN/机器人通知噪音。',
       ].join('\n');

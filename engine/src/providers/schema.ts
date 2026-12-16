@@ -25,7 +25,7 @@ export const CustomResponsesProviderSchema = z.object({
     .max(48)
     .regex(/^[a-z0-9][a-z0-9_-]*$/i, 'Provider id must be alphanumeric/dash/underscore')
     .refine(
-      (v) => !['openai', 'ollama', 'lmstudio', 'codex-native', 'aiu-gateway'].includes(v.toLowerCase()),
+      (v) => !['openai', 'ollama', 'lmstudio', 'codex-native', 'local-gateway'].includes(v.toLowerCase()),
       'Reserved provider id',
     ),
   kind: z.literal('custom-responses'),
@@ -64,7 +64,7 @@ export const DeclarativeSdkProviderSchema = z.object({
     .min(2)
     .max(48)
     .regex(/^[a-z0-9][a-z0-9_-]*$/i, 'Provider id must be alphanumeric/dash/underscore'),
-  kind: z.enum(['aiu-gateway', 'openai', 'openai-compatible', 'anthropic']),
+  kind: z.enum(['local-gateway', 'openai', 'openai-compatible', 'anthropic']),
   name: z.string().min(1).max(80),
   enabled: z.boolean().default(true),
   baseUrl: z

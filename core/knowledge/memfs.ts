@@ -1,17 +1,92 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import type { BrainKind } from './trust.ts'
 
 export const MEMFS_LIMITS = {
   maxCoreMemoryChars: 16_000,
   defaultInjectedCoreChars: 4_000,
   maxFileChars: 20_000,
-  maxMemoryIndexLines: 200,
+  maxMemoryIndexLines: 120,
   maxMemoryIndexBytes: 25 * 1024,
   maxDepth: 2,
 } as const
+
+export class AsyncMutex {
+  private chain: Promise<void> = Promise.resolve()
+
+  async runExclusive<T>(fn: () => Promise<T> | T): Promise<T> {
+    let release!: () => void
+    const prev = this.chain
+    this.chain = new Promise<void>((res) => {
+      release = res
+    })
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+}
+
+const brainGitLocks = new Map<string, AsyncMutex>()
+
+export function withBrainGitLock<T>(
+  brain: BrainKind | string,
+  fn: () => Promise<T> | T,
+  repoDir?: string,
+): Promise<T> {
+  const key = repoDir ? `${brain}:${resolve(repoDir)}` : String(brain)
+  let mutex = brainGitLocks.get(key)
+  if (!mutex) {
+    mutex = new AsyncMutex()
+    brainGitLocks.set(key, mutex)
+  }
+  return mutex.runExclusive(fn)
+}
+
+/**
+ * Verifies `targetPath` is strictly contained within `realpathSync(rootDir)`,
+ * defending against `..` traversal and symlink escapes.
+ */
+export function assertContainedPath(rootDir: string, targetPath: string, opts: { allowRoot?: boolean } = {}): string {
+  const realRoot = existsSync(rootDir) ? realpathSync(rootDir) : resolve(rootDir)
+  const resolved = resolve(targetPath)
+  if (existsSync(resolved)) {
+    const realTarget = realpathSync(resolved)
+    const allowed = opts.allowRoot
+      ? (realTarget === realRoot || realTarget.startsWith(realRoot + sep))
+      : realTarget.startsWith(realRoot + sep)
+    if (!allowed) {
+      throw new Error(`Path traversal blocked: '${targetPath}' escapes root '${rootDir}'`)
+    }
+    return realTarget
+  }
+
+  // Non-existent leaf: walk up to nearest existing ancestor and verify realpath containment,
+  // also rejecting any intermediate symlink pointing outside realRoot.
+  const rel = relative(resolve(rootDir), resolved)
+  if (!rel || rel.startsWith('..') || rel.includes(`..${sep}`) || resolved === resolve(rootDir)) {
+    if (!(opts.allowRoot && rel === '')) {
+      throw new Error(`Path traversal blocked: '${targetPath}' escapes root '${rootDir}'`)
+    }
+  }
+  let cur = dirname(resolved)
+  while (cur && cur !== dirname(cur)) {
+    if (existsSync(cur)) {
+      const st = lstatSync(cur)
+      const realAnc = st.isSymbolicLink() ? realpathSync(cur) : realpathSync(cur)
+      if (realAnc !== realRoot && !realAnc.startsWith(realRoot + sep)) {
+        throw new Error(`Path traversal blocked: ancestor '${cur}' escapes root '${rootDir}'`)
+      }
+      break
+    }
+    cur = dirname(cur)
+  }
+  return resolved
+}
 
 export const PRIVATE_SYSTEM_FILES = [
   'system/soul.md',
@@ -39,15 +114,20 @@ const SECRET_PATTERNS: ReadonlyArray<{ label: string, re: RegExp }> = [
   { label: 'OpenAI/Anthropic API key', re: /\b(?:sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,})\b/u },
   { label: 'GitHub/GitLab token', re: /\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,}|glpat-[A-Za-z0-9_-]{20,})\b/u },
   { label: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/u },
-  { label: 'Bearer/AIU token', re: /\b(?:AIU_CORE_TOKEN\s*[:=]\s*\S+|Bearer\s+[A-Za-z0-9._-]{24,})\b/iu },
+  { label: 'Bearer/SupaMec token', re: /\b(?:SUPAMEC_CORE_TOKEN\s*[:=]\s*\S+|Bearer\s+[A-Za-z0-9._-]{24,})\b/iu },
   { label: 'Explicit password/secret assignment', re: /\b(?:password|passwd|secret_key|api_secret|private_token)\s*[:=]\s*["']?[^\s"']{6,}/iu },
   { label: 'L4 sensitivity marker in work-brain', re: /(?:^|\n)sensitivity:\s*l4\b/imu },
   { label: 'private-brain cross-reference', re: /\bprivate[-_]brain\b/iu },
 ]
 
 export function memfsGitEnv(): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith('GIT_')) continue
+    clean[k] = v
+  }
   return {
-    ...process.env,
+    ...clean,
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
@@ -325,7 +405,7 @@ function defaultSystemBlockContent(brain: BrainKind, relPath: string): string {
 function renderGitPreCommitHook(brain: BrainKind): string {
   // Portable sh pre-commit hook enforcing line/size/depth/secret checks on staged files.
   return `#!/bin/sh
-# Auto-generated AIU-SPY MemFS pre-commit guard (${brain}-brain)
+# Auto-generated SupaMec MemFS pre-commit guard (${brain}-brain)
 set -e
 STAGED=$(git diff --cached --name-only --diff-filter=ACM)
 for f in $STAGED; do
@@ -376,9 +456,10 @@ export class MemFS {
   readonly baseDir: string
   readonly privateBrainDir: string
   readonly workBrainDir: string
+  private readonly initializedBrains = new Set<BrainKind>()
 
   constructor(baseDir?: string) {
-    this.baseDir = resolve(baseDir ?? join(homedir(), '.aiu-spy', 'brains'))
+    this.baseDir = resolve(baseDir ?? join(homedir(), '.supamec', 'brains'))
     this.privateBrainDir = join(this.baseDir, 'private-brain')
     this.workBrainDir = join(this.baseDir, 'work-brain')
   }
@@ -389,6 +470,13 @@ export class MemFS {
 
   ensureInitialized(brain: BrainKind): void {
     const repoDir = this.repoDirFor(brain)
+    if (
+      this.initializedBrains.has(brain)
+      && existsSync(join(repoDir, '.git'))
+      && existsSync(join(repoDir, 'MEMORY.md'))
+    ) {
+      return
+    }
     mkdirSync(repoDir, { recursive: true, mode: brain === 'private' ? 0o700 : 0o755 })
     const gitDir = join(repoDir, '.git')
     if (!existsSync(gitDir)) {
@@ -402,12 +490,12 @@ export class MemFS {
     try {
       runMemfsGit(repoDir, ['config', 'user.name'])
     } catch {
-      runMemfsGit(repoDir, ['config', 'user.name', 'AIU Local Agent'])
+      runMemfsGit(repoDir, ['config', 'user.name', 'SupaMec Local Agent'])
     }
     try {
       runMemfsGit(repoDir, ['config', 'user.email'])
     } catch {
-      runMemfsGit(repoDir, ['config', 'user.email', 'agent@local.aiu-spy'])
+      runMemfsGit(repoDir, ['config', 'user.email', 'agent@local.supamec'])
     }
 
     // Install pre-commit hook
@@ -483,6 +571,7 @@ export class MemFS {
       runMemfsGit(repoDir, ['add', ...createdFiles])
       runMemfsGit(repoDir, ['commit', '-m', `chore(memfs): initialize ${brain}-brain`])
     }
+    this.initializedBrains.add(brain)
   }
 
   /**
@@ -502,7 +591,7 @@ export class MemFS {
     if (!relPath || relPath.includes('..') || relPath.startsWith('.')) {
       throw new Error(`Invalid MemFS relative path: '${input.relPath}'`)
     }
-    const filePath = join(repoDir, relPath)
+    const filePath = assertContainedPath(repoDir, join(repoDir, relPath))
     const previousContent = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null
 
     const violations = validateMemfsWrite({
@@ -528,12 +617,24 @@ export class MemFS {
     return { filePath, commitSha }
   }
 
+  writeAndCommitAsync(input: {
+    brain: BrainKind
+    relPath: string
+    content: string
+    writer?: MemfsWriterKind
+    commitMessage?: string
+  }): Promise<{ filePath: string, commitSha: string }> {
+    return withBrainGitLock(input.brain, () => this.writeAndCommit(input), this.repoDirFor(input.brain))
+  }
+
   readFile(brain: BrainKind, relPath: string): string | null {
     const repoDir = this.repoDirFor(brain)
     const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/u, '')
+    if (!cleanRel || cleanRel.includes('..')) return null
     const full = join(repoDir, cleanRel)
     if (!existsSync(full)) return null
-    return readFileSync(full, 'utf8')
+    const safeFull = assertContainedPath(repoDir, full)
+    return readFileSync(safeFull, 'utf8')
   }
 
   /**
@@ -679,5 +780,9 @@ export class MemFS {
       commitSha = runMemfsGit(repoDir, ['rev-parse', 'HEAD'])
     }
     return { archivedFiles, archivedEntries, commitSha }
+  }
+
+  sweepExpiredToArchiveAsync(brain: BrainKind, nowIso = new Date().toISOString()): Promise<ArchiveSweepResult> {
+    return withBrainGitLock(brain, () => this.sweepExpiredToArchive(brain, nowIso), this.repoDirFor(brain))
   }
 }

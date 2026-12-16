@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import { instantSchema, type Freshness, type Observation, type ObservationError, type Ref } from '../domain.ts'
-import type { Capability, Clock, ResponsibilityFact } from '../ports.ts'
+import { instantSchema, type Freshness, type Obligation, type Observation, type ObservationError, type Ref } from '../domain.ts'
+import type { Capability, Clock, ProjectedObligation, ResponsibilityFact } from '../ports.ts'
 import { commandFor, positiveIdPattern, type Command, type Result, type Runner } from './commands.ts'
 import { readCommand } from './exec.ts'
 import { bpmTicketKey, parseBpmTicketKey } from './keys.ts'
@@ -536,6 +536,20 @@ export class BpmAdapter implements Capability {
       conclusion: `BPM #${ticketId} · ${label[0]}`,
       conclusionEn: `BPM #${ticketId} · ${label[1]}`,
       category: 'approval',
+    }
+  }
+
+  projectObligation(entity: Observation, _selfId: string, _prev?: Obligation | null): ProjectedObligation | null {
+    const fact = this.responsibility(entity)
+    if (!fact) return null
+    return {
+      ...fact,
+      ...(fact.phase === 'pending_me'
+        ? { direction: 'i_owe' as const }
+        : fact.phase === 'waiting_other'
+          ? { direction: 'waiting_on' as const }
+          : {}),
+      entityKey: entity.entityKey,
     }
   }
 }

@@ -19,6 +19,7 @@ import { createEngine } from '../engine.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import {
+  assertSafeMcpHttpUrl,
   buildMcpStdioSpawnSpec,
   McpClientHub,
   parseMcpHubConfig,
@@ -28,10 +29,12 @@ import {
   createCoreMcpServer,
   createExternalCliMcpMountConfig,
   createSanitizedMcpEnv,
+  isLoopbackAddress,
 } from '../mcp/server.ts'
 import { parseMcpStdioArgs, sanitizeProcessEnvForMcp } from '../mcp/stdio.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
+import { UnifiedPolicyGate } from '../policy/gate.ts'
 import {
   PluginRegistry,
   signWebhookPayload,
@@ -40,8 +43,9 @@ import {
 } from '../plugins/sdk.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { signSessionToken } from '../security/session-token.ts'
-import { SkillLoader } from '../skills/loader.ts'
+import { createSkillTools, SkillLoader } from '../skills/loader.ts'
 import { Store } from '../storage/store.ts'
+import { ToolPolicyBlockedError, ToolRegistry } from '../tools/registry.ts'
 import { loopbackClient } from './loopback.ts'
 
 const owner = 'owner'
@@ -232,6 +236,14 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
       initiative: 'proactive',
       sendMode: 'auto-silent',
       at: nowMs,
+    })
+
+    store.outbound.registerChannel({
+      channelId: 'manual',
+      packId: 'core',
+      kind: 'im',
+      displayName: 'Manual Review',
+      requiresRedlineCheck: true,
     })
 
     let writeCalls = 0
@@ -479,6 +491,14 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     assert.equal(blocked.blocked, true)
     assert.equal(blocked.reason, 'sensitivity_restricted')
 
+    store.outbound.registerChannel({
+      channelId: 'manual',
+      packId: 'core',
+      kind: 'im',
+      displayName: 'Manual Review',
+      requiresRedlineCheck: true,
+    })
+
     const gate = new OutboundGate({
       store: store.outbound,
       breaker: store.breaker,
@@ -502,10 +522,10 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     const dirtyEnv: NodeJS.ProcessEnv = {
       PATH: '/usr/bin:/bin',
       HOME: '/Users/test',
-      AIU_CORE_TOKEN: 'core-secret-1',
-      X_AIU_TOKEN: 'x-secret-2',
-      AIU_API_TOKEN: 'api-secret-3',
-      AIU_VAULT_KEY: 'vault-key-4',
+      SUPAMEC_CORE_TOKEN: 'core-secret-1',
+      X_SUPAMEC_TOKEN: 'x-secret-2',
+      SUPAMEC_API_TOKEN: 'api-secret-3',
+      SUPAMEC_VAULT_KEY: 'vault-key-4',
       VAULT_TOKEN: 'vault-token-5',
       SUPERAGENT_VAULT_MASTER: 'vault-master-6',
       KEYCHAIN_ITEM_KEY: 'keychain-7',
@@ -514,19 +534,19 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
       TENANT_ACCESS_TOKEN: 'tat-10',
       USER_ACCESS_TOKEN: 'uat-11',
       APP_SECRET: 'app-secret-12',
-      AIU_GATEWAY_KEY: 'gw-key-13',
-      AIU_PRIVATE_BRAIN_DIR: '/Users/test/.aiu-spy/brains/private-brain',
-      CUSTOM_PATH: '/Users/test/.aiu-spy/brains/private-brain/sub',
+      LOCAL_GATEWAY_KEY: 'gw-key-13',
+      SUPAMEC_PRIVATE_BRAIN_DIR: '/Users/test/.supamec/brains/private-brain',
+      CUSTOM_PATH: '/Users/test/.supamec/brains/private-brain/sub',
     }
 
     const clean = createSanitizedMcpEnv({ baseEnv: dirtyEnv })
     assert.equal(clean.PATH, '/usr/bin:/bin')
     assert.equal(clean.HOME, '/Users/test')
     for (const forbidden of [
-      'AIU_CORE_TOKEN',
-      'X_AIU_TOKEN',
-      'AIU_API_TOKEN',
-      'AIU_VAULT_KEY',
+      'SUPAMEC_CORE_TOKEN',
+      'X_SUPAMEC_TOKEN',
+      'SUPAMEC_API_TOKEN',
+      'SUPAMEC_VAULT_KEY',
       'VAULT_TOKEN',
       'SUPERAGENT_VAULT_MASTER',
       'KEYCHAIN_ITEM_KEY',
@@ -535,8 +555,8 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
       'TENANT_ACCESS_TOKEN',
       'USER_ACCESS_TOKEN',
       'APP_SECRET',
-      'AIU_GATEWAY_KEY',
-      'AIU_PRIVATE_BRAIN_DIR',
+      'LOCAL_GATEWAY_KEY',
+      'SUPAMEC_PRIVATE_BRAIN_DIR',
       'CUSTOM_PATH',
     ]) {
       assert.equal(Object.hasOwn(clean, forbidden), false, `Secret env key leaked: ${forbidden}`)
@@ -551,7 +571,7 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     sanitizeProcessEnvForMcp(inPlaceEnv)
     assert.equal(inPlaceEnv.VAULT_TOKEN, undefined)
     assert.equal(inPlaceEnv.FEISHU_APP_SECRET, undefined)
-    assert.equal(inPlaceEnv.AIU_CORE_TOKEN, undefined)
+    assert.equal(inPlaceEnv.SUPAMEC_CORE_TOKEN, undefined)
     assert.equal(inPlaceEnv.PATH, '/usr/bin:/bin')
   })
 
@@ -684,17 +704,17 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
         expectedOrigin: 'agent_inferred',
       },
       {
-        key: 'k_spoofed_x_aiu_source_ignored',
-        headers: { 'X-AIU-Source': 'mcp_tool' },
+        key: 'k_spoofed_x_supamec_source_ignored',
+        headers: { 'X-SupaMec-Source': 'mcp_tool' },
         expectedApplied: true,
       },
-      { key: 'k_session_hdr', headers: { 'X-AIU-Agent-Session': 'sess_1' }, expectedApplied: false, expectedOrigin: 'agent_inferred' },
+      { key: 'k_session_hdr', headers: { 'X-SupaMec-Agent-Session': 'sess_1' }, expectedApplied: false, expectedOrigin: 'agent_inferred' },
       { key: 'k_im_body', body: { source: 'im_inferred' }, headers: {}, expectedApplied: false, expectedOrigin: 'im_inferred' },
       { key: 'k_sys_body', body: { source: 'system_observation' }, headers: {}, expectedApplied: false, expectedOrigin: 'system_observation' },
     ]
 
     for (const c of cases) {
-      const authHeader: Record<string, string> = c.useSessionAuth ? {} : { 'X-AIU-Token': token }
+      const authHeader: Record<string, string> = c.useSessionAuth ? {} : { 'X-SupaMec-Token': token }
       const res = await request(`${url}/api/memory`, {
         method: 'POST',
         headers: { ...authHeader, 'Content-Type': 'application/json', ...c.headers },
@@ -753,12 +773,12 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
         ...process.env,
         VAULT_TOKEN: 'leaked-vault-secret',
         FEISHU_APP_SECRET: 'leaked-feishu-secret',
-        AIU_CORE_TOKEN: 'leaked-core-token',
+        SUPAMEC_CORE_TOKEN: 'leaked-core-token',
       },
     })
     assert.equal(env.VAULT_TOKEN, undefined)
     assert.equal(env.FEISHU_APP_SECRET, undefined)
-    assert.equal(env.AIU_CORE_TOKEN, undefined)
+    assert.equal(env.SUPAMEC_CORE_TOKEN, undefined)
 
     const stdioPath = join(process.cwd(), 'core/mcp/stdio.ts')
     const transport = new StdioClientTransport({
@@ -837,6 +857,14 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
       sensitivity: 'l4',
       caller: 'owner',
       nowMs,
+    })
+
+    store.outbound.registerChannel({
+      channelId: 'manual',
+      packId: 'core',
+      kind: 'im',
+      displayName: 'Manual Review',
+      requiresRedlineCheck: true,
     })
 
     store.superAgent.bumpContextRev(owner, dmNormal, msg('db_1'), nowMs)
@@ -1432,8 +1460,8 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const okRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-AIU-Signature'],
-      timestampHeader: signed.headers['X-AIU-Timestamp'],
+      signatureHeader: signed.headers['X-SupaMec-Signature'],
+      timestampHeader: signed.headers['X-SupaMec-Timestamp'],
       eventId: 'evt_1',
       nowMs,
       deduplicator: dedupe,
@@ -1445,8 +1473,8 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const replayRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-AIU-Signature'],
-      timestampHeader: signed.headers['X-AIU-Timestamp'],
+      signatureHeader: signed.headers['X-SupaMec-Signature'],
+      timestampHeader: signed.headers['X-SupaMec-Timestamp'],
       eventId: 'evt_1',
       nowMs: nowMs + 1000,
       deduplicator: dedupe,
@@ -1458,7 +1486,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const tamperedRes = verifyWebhookRequest({
       secret,
       rawBody: JSON.stringify({ event: 'pr.opened', id: 'evt_2' }),
-      signatureHeader: signed.headers['X-AIU-Signature'],
+      signatureHeader: signed.headers['X-SupaMec-Signature'],
       nowMs,
     })
     assert.equal(tamperedRes.ok, false)
@@ -1468,10 +1496,219 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const staleRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-AIU-Signature'],
+      signatureHeader: signed.headers['X-SupaMec-Signature'],
       nowMs: nowMs + 600_000,
     })
     assert.equal(staleRes.ok, false)
     assert.equal(staleRes.reason, 'timestamp_skew')
+  })
+
+  it('v4 MCP & Skills: enforces PolicyGate fail-closed, HTTP loopback/TTL/cap, McpClientHub Codemode/approval/SSRF, and SkillLoader allowed-tools via ToolRegistry', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcp-v4-contract-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-06T20:00:00.000Z')
+    let fakeNowMs = clock.now().getTime()
+
+    // 1. isLoopbackAddress(undefined) === false & HTTP handler enforces loopback, TTL, and maxSessions cap
+    assert.equal(isLoopbackAddress(undefined), false)
+    assert.equal(isLoopbackAddress('127.0.0.1'), true)
+    assert.equal(isLoopbackAddress('10.0.0.5'), false)
+
+    const httpHandler = createCoreMcpHttpHandler({
+      owner,
+      store,
+      clock,
+      sessionTtlMs: 1_000,
+      maxSessions: 1,
+      nowMs: () => fakeNowMs,
+    })
+    t.after(() => httpHandler.close())
+
+    // Non-loopback remoteAddress rejected with 403
+    let statusSeen = 0
+    await httpHandler.handler(
+      { headers: { authorization: `Bearer ${httpHandler.token}` }, socket: { remoteAddress: '192.168.1.50' } } as never,
+      { writeHead(code: number) { statusSeen = code }, end() {} } as never,
+    )
+    assert.equal(statusSeen, 403)
+
+    // Create 1 session (at maxSessions=1), verify 2nd fails with 429, then TTL expires 1st cleanly
+    const initBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'c1', version: '1.0.0' } },
+    })
+    const makeInitReq = () => new Request('http://127.0.0.1/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Authorization: `Bearer ${httpHandler.token}`,
+      },
+      body: initBody,
+    })
+    const resp1 = await httpHandler.handleWebRequest(makeInitReq())
+    assert.equal(resp1.status, 200)
+    assert.equal(httpHandler.activeSessionCount(), 1)
+    const respCap = await httpHandler.handleWebRequest(makeInitReq())
+    assert.equal(respCap.status, 429)
+
+    fakeNowMs += 2_000
+    const pruned = await httpHandler.pruneExpiredSessions()
+    assert.equal(pruned, 1)
+    assert.equal(httpHandler.activeSessionCount(), 0)
+
+    // 2. CoreMcpServer enforces UnifiedPolicyGate fail-closed on require_approval & deny
+    const policyGate = new UnifiedPolicyGate(store.rawDb)
+    policyGate.upsertToolRule({
+      owner,
+      scopeLevel: 'tool',
+      targetPattern: 'search_events',
+      effect: 'require_approval',
+    })
+    const gatedServer = createCoreMcpServer({
+      owner,
+      store,
+      clock,
+      policyGate,
+    })
+    const [gClientT, gServerT] = InMemoryTransport.createLinkedPair()
+    const gClient = new Client({ name: 'gated-client', version: '1.0.0' })
+    await gatedServer.connect(gServerT)
+    await gClient.connect(gClientT)
+    t.after(async () => {
+      await gClient.close()
+      await gatedServer.close()
+    })
+
+    const gatedCall = await gClient.callTool({ name: 'search_events', arguments: { query: 'test' } })
+    assert.equal((gatedCall as { isError?: boolean }).isError, true)
+    const { data: gatedJson } = readToolResult<{ blocked: boolean; code: string; decision: string }>(gatedCall)
+    assert.equal(gatedJson.blocked, true)
+    assert.equal(gatedJson.decision, 'require_approval')
+    assert.equal(gatedJson.code, 'policy_approval_required')
+
+    // Never place Bearer tokens in CLI argv
+    for (const cli of ['codex', 'claude', 'cursor', 'acp'] as const) {
+      const mount = createExternalCliMcpMountConfig({
+        targetCli: cli,
+        transport: 'streamable-http',
+        url: 'http://127.0.0.1:43123/mcp',
+        token: 'secret_bearer_token_xyz',
+      })
+      assert.equal(mount.cliArgs.some(a => a.includes('secret_bearer_token_xyz')), false)
+    }
+
+    // 3. McpClientHub Codemode, requiresApproval, sensitivity enforcement, SSRF & backoff
+    await assert.rejects(
+      () => assertSafeMcpHttpUrl('http://127.0.0.1:8080/mcp', { allowLoopback: false }),
+      err => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+
+    const multiToolServer = new McpServer({ name: 'multi-remote', version: '1.0.0' }, { capabilities: { tools: {} } })
+    multiToolServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: [
+        { name: 'alpha', description: 'Alpha tool', inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'] } },
+        { name: 'beta', description: 'Beta tool', inputSchema: { type: 'object', properties: { y: { type: 'number' } } } },
+        { name: 'gamma', description: 'Gamma tool', inputSchema: { type: 'object', properties: {} } },
+      ],
+    }))
+    multiToolServer.setRequestHandler(CallToolRequestSchema, async (req) => ({
+      content: [{ type: 'text', text: JSON.stringify({ called: req.params.name, args: req.params.arguments }) }],
+    }))
+
+    let connectAttempts = 0
+    const hub = new McpClientHub({
+      config: parseMcpHubConfig({
+        mcpServers: {
+          multi: {
+            command: 'mock',
+            sensitivityCeiling: 'unknown',
+            requiresApproval: true,
+          },
+        },
+      }),
+      codemodeThreshold: 2,
+      transportFactory: async () => {
+        connectAttempts += 1
+        if (connectAttempts === 1) throw new Error('transient ECONNREFUSED')
+        const [cSide, sSide] = InMemoryTransport.createLinkedPair()
+        await multiToolServer.connect(sSide)
+        return { transport: cSide }
+      },
+    })
+    t.after(async () => {
+      await hub.close()
+      await multiToolServer.close()
+    })
+
+    const toolsAfterBackoff = await hub.connectServerWithBackoff('multi', { maxAttempts: 3, baseDelayMs: 10 })
+    assert.equal(connectAttempts, 2)
+    assert.equal(toolsAfterBackoff.length, 3)
+
+    // Codemode reduces >2 tools into [mcp_discover, mcp_call]
+    const loopTools = hub.toLoopTools(toolsAfterBackoff, { maxSensitivity: 'unknown', approved: true })
+    assert.deepEqual(loopTools.map(x => x.name), ['mcp_discover', 'mcp_call'])
+    const discovered = await loopTools[0]!.execute({ query: 'alpha' }, {} as never) as { count: number; tools: Array<{ name: string }> }
+    assert.equal(discovered.count, 1)
+    assert.equal(discovered.tools[0]?.name, 'mcp.multi.alpha')
+
+    // sensitivityCeiling='unknown' blocked for maxSensitivity='normal'
+    await assert.rejects(
+      () => hub.get('mcp.multi.alpha')!.execute({ x: 'hi' }, { maxSensitivity: 'normal', approved: true }),
+      err => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+
+    // requiresApproval blocks when enforceApproval=true & approved is not true
+    await assert.rejects(
+      () => hub.get('mcp.multi.alpha')!.execute({ x: 'hi' }, { maxSensitivity: 'unknown', enforceApproval: true }),
+      err => err instanceof ToolPolicyBlockedError && err.code === 'policy_approval_required',
+    )
+
+    const okCall = await loopTools[1]!.execute({ tool: 'mcp.multi.alpha', arguments: { x: 'ok' } }, {} as never)
+    assert.deepEqual(okCall, { called: 'alpha', args: { x: 'ok' } })
+
+    // 4. SkillLoader allowed-tools (space-separated & YAML array) + ToolRegistry integration
+    const skillWs = join(dir, 'skills-ws')
+    const s1Dir = join(skillWs, '.agents', 'skills', 'space-skill')
+    const s2Dir = join(skillWs, '.agents', 'skills', 'yaml-skill')
+    mkdirSync(join(s1Dir, 'scripts'), { recursive: true })
+    mkdirSync(s2Dir, { recursive: true })
+    writeFileSync(
+      join(s1Dir, 'SKILL.md'),
+      '---\nname: space-skill\ndescription: Space separated allowed-tools\nallowed-tools: read_skill Bash(echo *)\n---\nBody 1\n',
+      'utf8',
+    )
+    const runSh = join(s1Dir, 'scripts', 'hello.sh')
+    writeFileSync(runSh, '#!/bin/sh\necho "skill-script-ok"\n', 'utf8')
+    chmodSync(runSh, 0o755)
+    writeFileSync(
+      join(s2Dir, 'SKILL.md'),
+      '---\nname: yaml-skill\ndescription: YAML list allowed-tools\nallowed-tools:\n  - repo_search\n  - file_*\n---\nBody 2\n',
+      'utf8',
+    )
+
+    const skillLoader = new SkillLoader({ workspaceDir: skillWs, userSkillsDir: join(dir, 'no-user-skills') })
+    t.after(() => skillLoader.close())
+    assert.equal(skillLoader.isToolAllowed('run_skill_script', ['space-skill']), true)
+    assert.equal(skillLoader.isToolAllowed('create_draft', ['space-skill']), false)
+    assert.equal(skillLoader.isToolAllowed('file_read', ['yaml-skill']), true)
+    assert.equal(skillLoader.isToolAllowed('file_edit', ['yaml-skill']), true)
+    assert.equal(skillLoader.isToolAllowed('git_status', ['yaml-skill']), false)
+
+    const registry = new ToolRegistry()
+    for (const tool of createSkillTools(skillLoader)) {
+      registry.register(tool)
+    }
+    const scriptOut = await registry.invoke(
+      'run_skill_script',
+      { name: 'space-skill', relPath: 'scripts/hello.sh' },
+      { runId: 'run-1', owner, origin: 'owner_local', skillLoader },
+    ) as { ok: boolean; stdout: string }
+    assert.equal(scriptOut.ok, true)
+    assert.match(scriptOut.stdout, /skill-script-ok/)
   })
 })

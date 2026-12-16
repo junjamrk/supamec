@@ -1,10 +1,28 @@
 import type { ApiEvent } from './api-schemas.ts'
 import { formatRef, freshnessSchema, observationErrorSchema, observationSchema, parseRef } from './domain.ts'
-import type { Freshness, Observation, ObservationError } from './domain.ts'
+import type { Freshness, Obligation, Observation, ObservationError } from './domain.ts'
 import { entityLookupRouteSchema } from './ports.ts'
-import type { Capability, Clock, DiscoveryQuery, EntityLookupRoute } from './ports.ts'
+import type { Capability, Clock, DiscoveryQuery, EntityLookupRoute, ProjectedObligation } from './ports.ts'
 import type { ReadScope, Recorded, Store } from './storage/store.ts'
 import { contractDigest, evidenceContract, grantDigest, projectFields, type EvidenceContract, type EvidenceReceipt, type EvidenceSubject } from './capability-evidence.ts'
+
+/**
+ * Clones a capability descriptor while preserving property descriptors (including
+ * getter-backed `lookupRoutes` such as `ScmAdapter.descriptor.lookupRoutes`).
+ */
+export function cloneCapabilityDescriptor<T extends Capability['descriptor']>(
+  descriptor: T,
+  overrides: Partial<T> = {},
+): T {
+  const clone = Object.defineProperties({}, Object.getOwnPropertyDescriptors(descriptor)) as T
+  for (const key of Reflect.ownKeys(overrides)) {
+    const desc = Object.getOwnPropertyDescriptor(overrides, key)
+    if (desc && desc.value !== undefined) {
+      Object.defineProperty(clone, key, desc)
+    }
+  }
+  return clone
+}
 
 export function freshnessOf(entity: { last_confirmed_at: string, freshness: Freshness }, now: Date) {
   const age = (now.getTime() - Date.parse(entity.last_confirmed_at)) / 1000
@@ -39,8 +57,28 @@ export class Capabilities {
   private privateNames: Set<string>
   private schedulableNames: Set<string>
   private contracts = new Map<string, Map<string, EvidenceContract>>()
+  private projectionSelfId?: string
+  private onProjectedObligation?: (event: {
+    capability: string
+    observation: Observation
+    projection: ProjectedObligation
+  }) => void
 
-  constructor(shared: Capability[], clock: Clock, store: Store, publish: (event: ApiEvent) => void, personal: Capability[] = []) {
+  constructor(
+    shared: Capability[],
+    clock: Clock,
+    store: Store,
+    publish: (event: ApiEvent) => void,
+    personal: Capability[] = [],
+    projectionOptions?: {
+      selfId?: string
+      onProjectedObligation?: (event: {
+        capability: string
+        observation: Observation
+        projection: ProjectedObligation
+      }) => void
+    },
+  ) {
     const personalSet = new Set(personal)
     const adapters = [...shared,...personal]
     this.privateNames = new Set(
@@ -94,6 +132,33 @@ export class Capabilities {
     this.clock = clock
     this.store = store
     this.publish = publish
+    this.projectionSelfId = projectionOptions?.selfId
+    this.onProjectedObligation = projectionOptions?.onProjectedObligation
+  }
+
+  setProjectionHandler(
+    selfId: string | undefined,
+    handler?: (event: {
+      capability: string
+      observation: Observation
+      projection: ProjectedObligation
+    }) => void,
+  ): void {
+    this.projectionSelfId = selfId
+    this.onProjectedObligation = handler
+  }
+
+  private emitProjectionIfSupported(cap: Capability, observation: Observation, selfId?: string): void {
+    if (!cap.projectObligation || observation.status !== 'ok') return
+    const targetSelf = selfId ?? this.projectionSelfId
+    if (!targetSelf) return
+    const projection = cap.projectObligation(observation, targetSelf, null)
+    if (!projection) return
+    this.onProjectedObligation?.({
+      capability: cap.descriptor.name,
+      observation,
+      projection,
+    })
   }
   private async run(cap: Capability, query: string, load: () => Promise<Observation[]>,
     fallback: EntityTarget, args: string[], scope?: ReadScope) {
@@ -136,6 +201,7 @@ export class Capabilities {
       const saved=this.store.recordPrivateRead(scope,record,at,receipt)
       const fact=receipt && cap.responsibility?.(record)
       if (fact && receipt && ticket!==undefined) this.store.responsibilities.record(scope,saved,receipt,fact,ticket)
+      this.emitProjectionIfSupported(cap, record, scope.owner)
       return saved
     }))
     const failed = records.find(obs => obs.status === 'error')
@@ -145,7 +211,10 @@ export class Capabilities {
       return added
     })
     for (const data of events) {
-      if (!this.privateNames.has(name)) this.publish({ type: 'observation.recorded', data })
+      if (!this.privateNames.has(name)) {
+        this.publish({ type: 'observation.recorded', data })
+        this.emitProjectionIfSupported(cap, data)
+      }
     }
     return events
   }
@@ -171,11 +240,23 @@ export class Capabilities {
   sharedObservations(key: string) {
     return this.store.observations(key).filter(obs => !this.privateNames.has(obs.source.capability))
   }
-  private route(key: string) {
+  private route(key: string): RegisteredRoute | undefined {
     try {
       const ref = parseRef(key)
       if (ref.kind !== 'entity' || formatRef(ref) !== key) return
-      return this.routes.find(r => r.platform === ref.platform && r.tenant === ref.tenant && ref.nativeId.startsWith(r.nativeIdPrefix))
+      const staticMatch = this.routes.find(
+        r => r.platform === ref.platform && r.tenant === ref.tenant && ref.nativeId.startsWith(r.nativeIdPrefix),
+      )
+      if (staticMatch) return staticMatch
+      for (const cap of this.routedAdapters) {
+        const dynamicRoutes = cap.descriptor.lookupRoutes
+        if (!dynamicRoutes) continue
+        const match = dynamicRoutes.find(
+          r => r.platform === ref.platform && r.tenant === ref.tenant && ref.nativeId.startsWith(r.nativeIdPrefix),
+        )
+        if (match) return { ...match, capability: cap }
+      }
+      return undefined
     } catch { return }
   }
   private async loadOne(cap: Capability, target: EntityTarget, route?: RegisteredRoute, scope?: ReadScope): Promise<Recorded> {

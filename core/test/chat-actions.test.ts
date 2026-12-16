@@ -23,7 +23,7 @@ import { loopbackClient } from './loopback.ts'
 
 const hour=3_600_000,start=Date.parse('2031-03-10T01:00:00Z'),at=(hours:number)=>start+hours*hour
 const me='100000',peer='200000',room='300000',rootId='300001',followId='300002',project='发布 A'
-const token='synthetic-chat-actions',headers={'X-AIU-Token':token},claim=project+'/聊天请求提醒时限'
+const token='synthetic-chat-actions',headers={'X-SupaMec-Token':token},claim=project+'/聊天请求提醒时限'
 const ref=(kind:'participant'|'message',nativeId:string)=>formatRef({platform:'feishu',tenant:'demo',kind,nativeId})
 type Row=HistoryMessage & {create_time:number,parent_id?:string,sender_name:string}
 function row(id:string,pos:number,author:string,text:string,when:number,parent?:string):Row {
@@ -97,10 +97,10 @@ async function fixture(t:TestContext) {
     return r
   }
   async function native(mode:string){
-    const binary=process.env.PACHAT_CHAT_ACTION_GALLERY,pics=process.env.PACHAT_CHAT_ACTION_PICTURES
+    const binary=process.env.SUPAMEC_CHAT_ACTION_GALLERY,pics=process.env.SUPAMEC_CHAT_ACTION_PICTURES
     if(!binary || !pics)return false
     mkdirSync(pics,{recursive:true})
-    await promisify(execFile)(binary,[pics,mode,url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+    await promisify(execFile)(binary,[pics,mode,url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
     return true
   }
   return {id,detail,get,act,ledger,inbox,db,emit,restart,native,advance:(ms:number)=>clock.advanceBy(ms),time:()=>clock.now().getTime(),
@@ -108,7 +108,7 @@ async function fixture(t:TestContext) {
     agreements:(v:boolean)=>{agreements=v},grant:(v:boolean)=>{allowed=v},withAliases:(v:string[])=>{aliases=v},recallFollowUp:()=>{rows[1]!.msg_type_name='RECALL'},onHistory:(cb?:(position?:number,count?:number)=>Promise<void>)=>{hook=cb}}
 }
 function report(name:string,data:object) {
-  const dir=process.env.PACHAT_CHAT_ACTION_REPORTS
+  const dir=process.env.SUPAMEC_CHAT_ACTION_REPORTS
   if(dir){mkdirSync(dir,{recursive:true});writeFileSync(join(dir,name+'.json'),JSON.stringify(data,null,2)+'\n')}
 }
 

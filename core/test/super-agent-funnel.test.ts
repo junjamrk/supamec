@@ -77,7 +77,7 @@ it('fixes all 6 recall killers: paraphrase summary, multi-verdict, @all, group s
     { kind: 'request', anchor: multi.id, refersTo: null, summary: '补齐周报统计', quote: '把周报数据补齐', counterparty: peer, dueAt: null, confidence: 'high', urgency: 'soon' },
     { kind: 'request', anchor: multi.id, refersTo: null, summary: '幻觉事项', quote: '原文里没有这句话', counterparty: peer, dueAt: null },
   ]
-  const out = accepted(scope, 'v1', 'Aiden/aiu-gpt-6-astra', 'group', [multi], [], [], verdicts)
+  const out = accepted(scope, 'v1', 'Aiden/pro-gpt-6-astra', 'group', [multi], [], [], verdicts)
   // 3. Multiple distinct verdicts from a single anchor message both survive!
   assert.equal(out.length, 2)
   assert.notEqual(out[0]!.item, out[1]!.item)
@@ -376,7 +376,7 @@ it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and ex
   const url = await engine.start()
   t.after(() => engine.stop())
 
-  const funnelRes = await request(`${url}/api/funnel`, { headers: { 'X-AIU-Token': token } })
+  const funnelRes = await request(`${url}/api/funnel`, { headers: { 'X-SupaMec-Token': token } })
   assert.equal(funnelRes.status, 200)
   const funnelBody = await funnelRes.json() as { pureRead: boolean, counts: { total_open: number } }
   assert.equal(funnelBody.pureRead, true)
@@ -384,7 +384,7 @@ it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and ex
 
   const draftRes = await request(`${url}/api/drafts`, {
     method: 'POST',
-    headers: { 'X-AIU-Token': token, 'Content-Type': 'application/json' },
+    headers: { 'X-SupaMec-Token': token, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       project: 'P', sourceRef: 'ev1', target: dm, targetKind: 'dm',
       op: { kind: 'send', text: '测试草稿' }, knowledgeRevisions: [],

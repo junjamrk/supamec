@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import type { ScenarioPackRegistry } from '../packs/types.ts'
+import type { VoicePackService, VoiceMeetingTranscript } from '../packs/voice/index.ts'
 import {
   harnessAddAgentRequest,
   harnessBoardPostRequest,
@@ -20,9 +21,14 @@ import {
   memoryDreamRevertRequest,
   memoryPagePutRequest,
   memoryPauseRequest,
+  normalizeApiPresenceSnapshot,
+  openLoopActionRequest,
+  pluginActionRequest,
   presenceUpdateRequest,
+  proposalActionRequest,
   routineCreateRequest,
   routinePatchRequest,
+  unifiedPolicyDialSetRequest,
 } from './api-schemas.ts'
 import type { Capabilities } from './capabilities.ts'
 import type { ChiefAgent } from './chief/agent.ts'
@@ -33,28 +39,37 @@ import { buildFunnelView } from './derive/funnel.ts'
 import type { Ref } from './domain.ts'
 import type { DiffService } from './harness/diff-service.ts'
 import { HarnessEngine, HarnessPolicyError } from './harness/engine.ts'
-import type { AgentSpecSyncService } from './harness/spec-sync.ts'
+import { normalizeEgressInput, type AgentEffort, type AgentSpecEgress } from './harness/agent-spec.ts'
+import type { WorkspaceMode } from './harness/schema.ts'
+import { parseSpecMarkdown, serializeSpecMarkdown, type AgentSpecSyncService } from './harness/spec-sync.ts'
 import type { HarnessToolset } from './harness/tools.ts'
 import type { ClaimPredicate } from './knowledge/claims-store.ts'
 import type { DualBrainKB } from './knowledge/dual-brain.ts'
-import { DreamEngine, formatDreamBriefSummary, type DreamPageConsolidation } from './knowledge/dream.ts'
+import { applyProposal, DreamEngine, formatDreamBriefSummary, type DreamPageConsolidation } from './knowledge/dream.ts'
 import type { MemoryRouter } from './knowledge/memory-router.ts'
+import { proposalKindSchema, proposalStatusSchema, type ProposalRecord } from './knowledge/signals.ts'
 import type { BrainKind } from './knowledge/trust.ts'
 import type { McpClientHub } from './mcp/client-hub.ts'
 import type { UnifiedBriefingService } from './notifications/briefings.ts'
 import type { OutboundGate } from './outbound/gate.ts'
 import { handleOutboundRoute } from './outbound/http.ts'
+import { OutboundError } from './outbound/intents.ts'
 import type { PersonalAccess } from './personal-api.ts'
 import { buildDeskView, type PersonalLedger } from './personal-ledger.ts'
-import { PluginRegistry, verifyWebhookRequest, WebhookDeduplicator } from './plugins/sdk.ts'
+import { DynamicPluginLoader, PluginRegistry, verifyWebhookRequest, WebhookDeduplicator } from './plugins/sdk.ts'
 import type { UnifiedPolicyGate } from './policy/gate.ts'
-import type { AmbientJudge } from './proactivity/ambient-judge.ts'
+import { AmbientJudge } from './proactivity/ambient-judge.ts'
+
+const groupListeningPolicySchema = z.enum(['inherit', 'every_message', 'mentions_only'])
+const botPolicySchema = z.enum(['ignore', 'group_updates', 'always_act', 'treat_like_person'])
 import type { AttentionEngine } from './proactivity/attention.ts'
 import { buildGradedDigest, type DigestSlot } from './proactivity/engine.ts'
 import { getPresenceSnapshot, updatePresenceSnapshot, type FrontAppTracker } from './proactivity/live.ts'
+import { OpenLoopsEngine, type OpenLoopState } from './proactivity/open-loops.ts'
 import type { RoutineMatchConfig, RoutineRecord, RoutineScheduler } from './proactivity/routines.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities, type RuntimeRegistry } from './runtime/adapter.ts'
 import { RuntimeSandboxError } from './runtime/sandbox-error.ts'
+import { isL4Record, isValidCsrfOrigin, isValidLocalHostHeader } from './security/http-csrf.ts'
 import {
   extractSessionTokenFromHeaders,
   verifySessionToken,
@@ -90,10 +105,15 @@ export interface SuperAgentApiDeps {
   readonly attentionEngine?: AttentionEngine
   readonly frontAppTracker?: FrontAppTracker
   readonly pluginRegistry?: PluginRegistry
+  readonly pluginLoader?: DynamicPluginLoader
   readonly packRegistry?: ScenarioPackRegistry
   readonly skillLoader?: SkillLoader
   readonly mcpClientHub?: McpClientHub
   readonly ambientJudge?: AmbientJudge
+  readonly openLoops?: OpenLoopsEngine
+  readonly voiceService?: VoicePackService
+  readonly skillsDir?: string
+  readonly mcpToken?: string
   readonly briefingService?: UnifiedBriefingService
   readonly onTriggerRoutine?: (routine: RoutineRecord, opts?: { nowMs?: number }) => Promise<unknown> | unknown
   readonly webhookSecrets?: Readonly<Record<string, string>>
@@ -195,14 +215,14 @@ function resolveRequestProvenance(
     }
   }
 
-  // Owner token path: NEVER trust `x-aiu-source` header; only explicit untrusted/agent markers downgrade.
-  const rawUntrustedHeader = headerValue(req.headers['x-aiu-untrusted'])?.toLowerCase()
+  // Owner token path: NEVER trust `x-supamec-source` header; only explicit untrusted/agent markers downgrade.
+  const rawUntrustedHeader = headerValue(req.headers['x-supamec-untrusted'])?.toLowerCase()
   const headerUntrusted = rawUntrustedHeader === '1' || rawUntrustedHeader === 'true'
-  const agentSessionHeader = headerValue(req.headers['x-aiu-agent-session'])
+  const agentSessionHeader = headerValue(req.headers['x-supamec-agent-session'])
 
   let headerProv: ProvenanceContext | undefined
   let headerProvMalformed = false
-  const rawProvHeader = headerValue(req.headers['x-aiu-provenance'])
+  const rawProvHeader = headerValue(req.headers['x-supamec-provenance'])
   if (rawProvHeader) {
     try {
       const parsed = provenanceSchema.safeParse(JSON.parse(rawProvHeader))
@@ -347,7 +367,7 @@ async function readJsonOptional(req: IncomingMessage): Promise<unknown> {
 }
 
 function extractRequestToken(req: IncomingMessage): string | undefined {
-  const direct = headerValue(req.headers['x-aiu-token'])
+  const direct = headerValue(req.headers['x-supamec-token'])
   if (direct) return direct
   const auth = headerValue(req.headers.authorization)
   if (auth && /^bearer\s+/i.test(auth)) {
@@ -368,13 +388,11 @@ function authenticateRequest(
     respond(res, 404, { error: 'Not found' })
     return null
   }
-  const port = req.socket.localPort
-  const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
-  if (!localHost || (port && Number(localHost[1] ?? 80) !== port)) {
+  if (!isValidLocalHostHeader(req)) {
     respond(res, 403, { error: 'Forbidden' })
     return null
   }
-  if (req.method === 'POST' && req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`) {
+  if (!isValidCsrfOrigin(req)) {
     respond(res, 403, { error: 'Forbidden' })
     return null
   }
@@ -387,7 +405,7 @@ function authenticateRequest(
   if (deps.sessionTokenSecret) {
     const rawSessionTok = extractSessionTokenFromHeaders(req.headers)
     if (rawSessionTok) {
-      const verified = verifySessionToken(rawSessionTok, deps.sessionTokenSecret)
+      const verified = verifySessionToken(rawSessionTok, deps.sessionTokenSecret, { db: deps.store.rawDb })
       if (verified.ok && (!expectedOwner || verified.claims.owner === expectedOwner)) {
         return { owner: verified.claims.owner, isOwnerToken: false, sessionClaims: verified.claims }
       }
@@ -437,7 +455,118 @@ const OWNED_RESOURCES = new Set([
   'webhooks',
   'kb',
   'packs',
+  'plugins',
+  'proposals',
+  'ambient',
+  'open-loops',
+  'voice',
 ])
+
+function hasSessionToolPermission(auth: RequestAuthResult, requiredAny: readonly string[]): boolean {
+  if (auth.isOwnerToken) return true
+  const allowed = auth.sessionClaims?.allowedTools ?? []
+  return allowed.some(t => t === '*' || requiredAny.includes(t))
+}
+
+function readAgentSpecV4Fields(
+  deps: SuperAgentApiDeps,
+  specId: string,
+): { effort?: AgentEffort; egress?: AgentSpecEgress } {
+  try {
+    const cols = new Set(
+      deps.store.rawDb.prepare('PRAGMA table_info(agent_specs)').all().map(r => String(r.name)),
+    )
+    if (!cols.has('effort') && !cols.has('egress_json')) return {}
+    const row = deps.store.rawDb
+      .prepare('SELECT effort, egress_json FROM agent_specs WHERE spec_id = ?')
+      .get(specId) as { effort?: string; egress_json?: string } | undefined
+    if (!row) return {}
+    let egress: AgentSpecEgress | undefined
+    if (typeof row.egress_json === 'string' && row.egress_json.trim() && row.egress_json.trim() !== '{}') {
+      try {
+        const parsed = JSON.parse(row.egress_json) as { allowedDomains?: string[]; secrets?: string[] }
+        egress = {
+          allowedDomains: Array.isArray(parsed.allowedDomains) ? parsed.allowedDomains : [],
+          secrets: Array.isArray(parsed.secrets) ? parsed.secrets : [],
+        }
+      } catch {
+        egress = undefined
+      }
+    }
+    const effort = (row.effort === 'low' || row.effort === 'medium' || row.effort === 'high' || row.effort === 'max')
+      ? row.effort
+      : undefined
+    return { ...(effort ? { effort } : {}), ...(egress ? { egress } : {}) }
+  } catch {
+    return {}
+  }
+}
+
+function writeAgentSpecV4Fields(
+  deps: SuperAgentApiDeps,
+  specId: string,
+  effort: AgentEffort | undefined,
+  egress: AgentSpecEgress | null | undefined,
+): void {
+  if (effort === undefined && egress === undefined) return
+  try {
+    const cols = new Set(
+      deps.store.rawDb.prepare('PRAGMA table_info(agent_specs)').all().map(r => String(r.name)),
+    )
+    if (effort !== undefined && cols.has('effort')) {
+      deps.store.rawDb.prepare('UPDATE agent_specs SET effort = ? WHERE spec_id = ?').run(effort, specId)
+    }
+    if (egress !== undefined && cols.has('egress_json')) {
+      const json = egress === null ? '{}' : JSON.stringify(egress)
+      deps.store.rawDb.prepare('UPDATE agent_specs SET egress_json = ? WHERE spec_id = ?').run(json, specId)
+    }
+  } catch {
+    // ignore if pre-v4 schema
+  }
+}
+
+function upsertPresenceCurrentRow(
+  deps: SuperAgentApiDeps,
+  snap: ReturnType<typeof normalizeApiPresenceSnapshot>,
+): void {
+  try {
+    const hasTable = Boolean(
+      deps.store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'presence_current'").get(),
+    )
+    if (!hasTable) return
+    deps.store.rawDb.prepare(`
+      INSERT INTO presence_current (
+        owner, front_app, focus, in_meeting, mic_active, charging,
+        locked, idle_seconds, can_notify, source, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(owner) DO UPDATE SET
+        front_app = excluded.front_app,
+        focus = excluded.focus,
+        in_meeting = excluded.in_meeting,
+        mic_active = excluded.mic_active,
+        charging = excluded.charging,
+        locked = excluded.locked,
+        idle_seconds = excluded.idle_seconds,
+        can_notify = excluded.can_notify,
+        source = excluded.source,
+        updated_at = excluded.updated_at
+    `).run(
+      snap.owner,
+      snap.frontApp,
+      snap.focus,
+      snap.inMeeting ? 1 : 0,
+      snap.micActive ? 1 : 0,
+      snap.charging === null ? null : (snap.charging ? 1 : 0),
+      snap.locked ? 1 : 0,
+      snap.idleSeconds,
+      snap.canNotify ? 1 : 0,
+      snap.source,
+      snap.updatedAt,
+    )
+  } catch {
+    // non-fatal if table absent
+  }
+}
 
 export async function handleSuperAgentRoute(
   req: IncomingMessage,
@@ -448,6 +577,107 @@ export async function handleSuperAgentRoute(
   deps: SuperAgentApiDeps,
 ): Promise<boolean> {
   if (path[1] !== 'api') return false
+  if (
+    deps.outboundGate
+    && path[2] === 'intents'
+    && path.length === 5
+    && path[4] === 'reject'
+  ) {
+    const auth = authenticateRequest(req, res, access, deps)
+    if (!auth) return true
+    if (!auth.isOwnerToken) {
+      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+      return true
+    }
+    if (req.method !== 'POST') {
+      respond(res, 405, { error: 'Method not allowed' })
+      return true
+    }
+    const intentKey = path[3]
+    if (!intentKey || intentKey.length > 256) {
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+    try {
+      const body = await readJsonOptional(req)
+      const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
+        ? String((body as { reason: string }).reason).trim() || 'rejected_explicit'
+        : 'rejected_explicit'
+      const intent = deps.outboundGate.rejectDraft(auth.owner, intentKey, reason)
+      respond(res, 200, { intent, state: intent.state })
+    } catch (error) {
+      if (error instanceof OutboundError) {
+        respond(res, error.status, { error: error.message, code: error.code })
+        return true
+      }
+      if (error instanceof ApiError) {
+        respond(res, error.status, { error: error.message })
+        return true
+      }
+      throw error
+    }
+    return true
+  }
+  if (
+    path[2] === 'policy'
+    && path[3] === 'dials'
+    && path.length === 4
+    && req.method === 'PATCH'
+  ) {
+    const auth = authenticateRequest(req, res, access, deps)
+    if (!auth) return true
+    if (!auth.isOwnerToken) {
+      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+      return true
+    }
+    const policyGate = deps.outboundGate?.getPolicyGate() ?? deps.policyGate
+    if (!policyGate) {
+      respond(res, 409, { error: 'UnifiedPolicyGate requires migration 035-policy-and-channels', code: 'invalid_state' })
+      return true
+    }
+    try {
+      const raw = await readJson(req)
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new ApiError(400, 'Invalid policy dial patch payload')
+      }
+      const obj = raw as Record<string, unknown>
+      const scopeKeyRaw = typeof obj.scopeKey === 'string' ? obj.scopeKey.trim() : typeof obj.scope_key === 'string' ? obj.scope_key.trim() : 'owner'
+      const scopeKey = scopeKeyRaw || 'owner'
+      const field = typeof obj.field === 'string' ? obj.field.trim() : ''
+      if (!field) throw new ApiError(400, 'Missing policy dial field')
+      if (obj.value === null) {
+        const deleted = policyGate.resetDial(auth.owner, scopeKey, field)
+        respond(res, 200, {
+          reset: true,
+          deleted,
+          resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
+          dials: policyGate.listDials(auth.owner, scopeKey),
+        })
+        return true
+      }
+      const parsed = unifiedPolicyDialSetRequest.safeParse({ scopeKey, field, value: obj.value })
+      if (!parsed.success) {
+        throw new ApiError(400, 'Invalid policy dial value')
+      }
+      const dial = policyGate.setDial(auth.owner, scopeKey, parsed.data.field, parsed.data.value, deps.clock.now().getTime())
+      respond(res, 200, {
+        dial,
+        resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
+        dials: policyGate.listDials(auth.owner, scopeKey),
+      })
+    } catch (error) {
+      if (error instanceof OutboundError) {
+        respond(res, error.status, { error: error.message, code: error.code })
+        return true
+      }
+      if (error instanceof ApiError) {
+        respond(res, error.status, { error: error.message })
+        return true
+      }
+      throw error
+    }
+    return true
+  }
   if (
     deps.outboundGate
     && (
@@ -462,8 +692,8 @@ export async function handleSuperAgentRoute(
     const outboundOwner = access?.owner ?? deps.owner
     const outboundToken = deps.authToken ?? access?.token
     const requestTok = extractRequestToken(req)
-    if (outboundToken && requestTok && authenticated(requestTok, outboundToken) && req.headers['x-aiu-token'] === undefined) {
-      req.headers['x-aiu-token'] = outboundToken
+    if (outboundToken && requestTok && authenticated(requestTok, outboundToken) && req.headers['x-supamec-token'] === undefined) {
+      req.headers['x-supamec-token'] = outboundToken
     }
     return handleOutboundRoute(
       req,
@@ -495,9 +725,9 @@ export async function handleSuperAgentRoute(
     }
     try {
       const rawBody = await readRawBody(req)
-      const sigHeader = headerValue(req.headers['x-aiu-signature']) ?? headerValue(req.headers['x-webhook-signature'])
-      const tsHeader = headerValue(req.headers['x-aiu-timestamp']) ?? headerValue(req.headers['x-webhook-timestamp'])
-      const eventId = headerValue(req.headers['x-aiu-event-id']) ?? headerValue(req.headers['x-webhook-id'])
+      const sigHeader = headerValue(req.headers['x-supamec-signature']) ?? headerValue(req.headers['x-webhook-signature'])
+      const tsHeader = headerValue(req.headers['x-supamec-timestamp']) ?? headerValue(req.headers['x-webhook-timestamp'])
+      const eventId = headerValue(req.headers['x-supamec-event-id']) ?? headerValue(req.headers['x-webhook-id'])
       const verified = verifyWebhookRequest({
         secret,
         rawBody,
@@ -650,7 +880,453 @@ export async function handleSuperAgentRoute(
       return true
     }
 
+    if (resource === 'plugins') {
+      if (!auth.isOwnerToken) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      const loader = deps.pluginLoader
+      if (path.length === 3 && req.method === 'GET') {
+        const items = loader
+          ? loader.listPlugins()
+          : (deps.pluginRegistry?.list() ?? []).map(p => ({
+              id: p.manifest.id,
+              name: p.manifest.name,
+              version: p.manifest.version,
+              kind: p.manifest.kind,
+              enabled: true,
+              loaded: true,
+              trust: 'trusted' as const,
+              permissions: [...p.manifest.permissions],
+              sourceDir: '',
+            }))
+        respond(res, 200, { items })
+        return true
+      }
+      if (!loader) {
+        respond(res, 503, { error: 'Plugin loader is not configured on this host' })
+        return true
+      }
+      if (path.length === 3 && req.method === 'POST') {
+        const raw = await readJsonOptional(req)
+        const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+        const action = typeof obj.action === 'string' ? obj.action.trim() : undefined
+        const parsed = pluginActionRequest.safeParse({
+          ...(obj.id !== undefined ? { id: obj.id } : {}),
+          ...(obj.enabled !== undefined ? { enabled: obj.enabled } : {}),
+        })
+        if (!parsed.success) throw new ApiError(400, 'Invalid plugin action payload')
+        if (action === 'reload' && !parsed.data.id) {
+          const reloaded = await loader.loadAll()
+          respond(res, 200, { ok: true, reloaded, items: loader.listPlugins() })
+          return true
+        }
+        const id = parsed.data.id
+        if (!id) {
+          const reloaded = await loader.loadAll()
+          respond(res, 200, { ok: true, reloaded, items: loader.listPlugins() })
+          return true
+        }
+        let plugin = null
+        if (action === 'disable' || parsed.data.enabled === false) {
+          plugin = await loader.disablePlugin(id)
+        } else if (action === 'enable' || parsed.data.enabled === true) {
+          plugin = await loader.enablePlugin(id)
+        } else if (action === 'reload') {
+          const current = loader.listPlugins().find(p => p.id === id)
+          if (current?.sourceDir) {
+            await loader.loadPlugin(current.sourceDir)
+            plugin = loader.listPlugins().find(p => p.id === id) ?? null
+          }
+        } else {
+          throw new ApiError(400, 'Expected action (enable|disable|reload) or enabled boolean')
+        }
+        if (!plugin) {
+          respond(res, 404, { error: `Plugin not found: ${id}` })
+          return true
+        }
+        respond(res, 200, { ok: true, plugin, items: loader.listPlugins() })
+        return true
+      }
+      if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
+        const pluginId = path[3]
+        const action = path[4]
+        if (action === 'enable') {
+          const plugin = await loader.enablePlugin(pluginId)
+          if (!plugin) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
+          respond(res, 200, { ok: true, plugin, items: loader.listPlugins() })
+          return true
+        }
+        if (action === 'disable') {
+          const plugin = await loader.disablePlugin(pluginId)
+          if (!plugin) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
+          respond(res, 200, { ok: true, plugin, items: loader.listPlugins() })
+          return true
+        }
+        if (action === 'reload') {
+          const current = loader.listPlugins().find(p => p.id === pluginId)
+          if (!current?.sourceDir) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
+          await loader.loadPlugin(current.sourceDir)
+          const plugin = loader.listPlugins().find(p => p.id === pluginId) ?? null
+          respond(res, 200, { ok: true, plugin, items: loader.listPlugins() })
+          return true
+        }
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'proposals') {
+      if (!auth.isOwnerToken) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      const policyGate = deps.outboundGate?.getPolicyGate() ?? deps.policyGate
+      if (path.length === 6 && path[3] === 'dream' && path[4] && (path[5] === 'keep' || path[5] === 'undo')) {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const dreamId = path[4]
+        if (path[5] === 'keep') {
+          const run = deps.store.superAgent.getDreamRun(owner, dreamId)
+          if (!run) { respond(res, 404, { error: `Dream run not found: ${dreamId}` }); return true }
+          try {
+            deps.store.rawDb.prepare(`
+              INSERT INTO kb_settings(owner, key, value, updated_at)
+              VALUES (?, ?, 'kept', ?)
+              ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            `).run(owner, `dream_decision:${dreamId}`, nowMs)
+          } catch {
+            // kb_settings optional
+          }
+          respond(res, 200, { ok: true, dream_id: dreamId, decision: 'keep', status: run.status })
+          return true
+        }
+        if (!deps.dreamEngine) {
+          respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+          return true
+        }
+        const body = await readJsonOptional(req)
+        const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
+          ? String((body as { reason: string }).reason).trim()
+          : 'morning_note_undo'
+        const revertRes = await deps.dreamEngine.revertDreamRun(owner, dreamId, { reason, nowMs })
+        respond(res, 200, {
+          ok: true,
+          dream_id: revertRes.run.dreamId,
+          decision: 'undo',
+          status: revertRes.run.status,
+          regression_sample_path: revertRes.regressionSamplePath,
+          revert_commit_sha: revertRes.revertCommitSha,
+        })
+        return true
+      }
+      if (!policyGate) {
+        respond(res, 409, { error: 'UnifiedPolicyGate requires migration 035-policy-and-channels', code: 'invalid_state' })
+        return true
+      }
+      const listAllProposals = (opts: { status?: string; kind?: string; scopeKey?: string }) => {
+        const rows = deps.store.rawDb.prepare(`
+          SELECT * FROM learning_proposals
+          WHERE owner = ?
+            AND (? IS NULL OR status = ?)
+            AND (? IS NULL OR kind = ?)
+            AND (? IS NULL OR scope_key = ?)
+          ORDER BY created_at DESC, proposal_id ASC
+        `).all(
+          owner,
+          opts.status ?? null,
+          opts.status ?? null,
+          opts.kind ?? null,
+          opts.kind ?? null,
+          opts.scopeKey ?? null,
+          opts.scopeKey ?? null,
+        ) as Array<Record<string, unknown>>
+        return rows.map((r) => ({
+          proposalId: String(r.proposal_id),
+          owner: String(r.owner),
+          kind: String(r.kind) as ProposalRecord['kind'],
+          scopeKey: String(r.scope_key),
+          payload: JSON.parse(String(r.payload_json ?? '{}')) as Record<string, unknown>,
+          status: String(r.status) as ProposalRecord['status'],
+          createdAt: Number(r.created_at),
+          resolvedAt: r.resolved_at == null ? null : Number(r.resolved_at),
+        }))
+      }
+      if (path.length === 3 && req.method === 'GET') {
+        const statusParam = url.searchParams.get('status') ?? undefined
+        const kindParam = url.searchParams.get('kind') ?? undefined
+        const scopeParam = url.searchParams.get('scopeKey') ?? url.searchParams.get('scope_key') ?? undefined
+        const statusParsed = statusParam ? proposalStatusSchema.safeParse(statusParam) : null
+        if (statusParsed && !statusParsed.success) throw new ApiError(400, 'Invalid proposal status filter')
+        const kindParsed = kindParam ? proposalKindSchema.safeParse(kindParam) : null
+        if (kindParsed && !kindParsed.success) throw new ApiError(400, 'Invalid proposal kind filter')
+        const items = listAllProposals({ status: statusParam, kind: kindParam, scopeKey: scopeParam })
+        respond(res, 200, { items })
+        return true
+      }
+      const applyAndConfirmProposal = async (proposalId: string) => {
+        const row = deps.store.rawDb.prepare('SELECT * FROM learning_proposals WHERE proposal_id = ?').get(proposalId) as Record<string, unknown> | undefined
+        if (!row || String(row.owner) !== owner) {
+          respond(res, 404, { error: `Learning proposal not found: ${proposalId}` })
+          return null
+        }
+        const proposal: ProposalRecord = {
+          proposalId: String(row.proposal_id),
+          owner: String(row.owner),
+          kind: String(row.kind) as ProposalRecord['kind'],
+          scopeKey: String(row.scope_key),
+          payload: JSON.parse(String(row.payload_json ?? '{}')) as Record<string, unknown>,
+          status: String(row.status) as ProposalRecord['status'],
+          createdAt: Number(row.created_at),
+          resolvedAt: row.resolved_at == null ? null : Number(row.resolved_at),
+        }
+        try {
+          const confirmed = policyGate.confirmLearningProposal(owner, proposalId, nowMs)
+          const activeDualBrain = deps.memoryRouter?.dualBrain ?? deps.dualBrain
+          let execution = null
+          if (
+            activeDualBrain
+            && proposal.kind !== 'send_mode_promotion'
+            && proposal.kind !== 'initiative_demotion'
+          ) {
+            execution = await applyProposal(
+              { ...proposal, status: 'accepted' },
+              { store: deps.store, dualBrain: activeDualBrain, ...(deps.skillsDir ? { skillsDir: deps.skillsDir } : {}) },
+              { nowMs },
+            )
+          }
+          return { proposal: confirmed, execution }
+        } catch (err) {
+          if (err instanceof OutboundError) {
+            respond(res, err.status, { error: err.message, code: err.code })
+            return null
+          }
+          throw err
+        }
+      }
+      if (path.length === 3 && req.method === 'POST') {
+        const raw = await readJson(req)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ApiError(400, 'Invalid proposal payload')
+        }
+        const obj = raw as Record<string, unknown>
+        if (typeof obj.proposalId === 'string' && typeof obj.action === 'string') {
+          const parsedAction = proposalActionRequest.safeParse({ action: obj.action, ...(obj.reason !== undefined ? { reason: obj.reason } : {}) })
+          if (!parsedAction.success) throw new ApiError(400, 'Invalid proposal action payload')
+          if (parsedAction.data.action === 'confirm') {
+            const out = await applyAndConfirmProposal(obj.proposalId)
+            if (out) respond(res, 200, out)
+            return true
+          }
+          if (parsedAction.data.action === 'dismiss') {
+            const dismissed = policyGate.dismissLearningProposal(owner, obj.proposalId, nowMs)
+            respond(res, 200, { proposal: dismissed })
+            return true
+          }
+          throw new ApiError(400, 'Unsupported proposal action')
+        }
+        const kindParsed = proposalKindSchema.safeParse(obj.kind)
+        if (!kindParsed.success) throw new ApiError(400, 'Invalid proposal kind')
+        const scopeKey = typeof obj.scopeKey === 'string' ? obj.scopeKey.trim() : typeof obj.scope_key === 'string' ? obj.scope_key.trim() : 'owner'
+        const payloadObj = obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)
+          ? obj.payload as Record<string, unknown>
+          : {}
+        const proposalId = typeof obj.proposalId === 'string' && obj.proposalId.trim() ? obj.proposalId.trim() : `prop_${crypto.randomUUID()}`
+        deps.store.rawDb.prepare(`
+          INSERT INTO learning_proposals (proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
+          VALUES (?, ?, ?, ?, ?, 'open', ?, NULL)
+        `).run(proposalId, owner, kindParsed.data, scopeKey || 'owner', JSON.stringify(payloadObj), nowMs)
+        const created = listAllProposals({ scopeKey: scopeKey || 'owner' }).find(p => p.proposalId === proposalId)
+        respond(res, 201, { proposal: created })
+        return true
+      }
+      if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
+        const proposalId = path[3]
+        const action = path[4]
+        if (action === 'confirm') {
+          const out = await applyAndConfirmProposal(proposalId)
+          if (out) respond(res, 200, out)
+          return true
+        }
+        if (action === 'reject' || action === 'dismiss') {
+          try {
+            const dismissed = policyGate.dismissLearningProposal(owner, proposalId, nowMs)
+            respond(res, 200, { proposal: dismissed })
+          } catch (err) {
+            if (err instanceof OutboundError) {
+              respond(res, err.status, { error: err.message, code: err.code })
+              return true
+            }
+            throw err
+          }
+          return true
+        }
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'ambient') {
+      if (!auth.isOwnerToken) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      if (path.length !== 4 || path[3] !== 'policies') {
+        respond(res, 404, { error: 'Not found' })
+        return true
+      }
+      const judge = deps.ambientJudge ?? new AmbientJudge(deps.store.rawDb, { nowMs: () => nowMs })
+      if (req.method === 'GET') {
+        const stream = url.searchParams.get('stream')?.trim() || undefined
+        const rows = deps.store.rawDb.prepare(
+          `SELECT stream, group_policy, bot_policy, updated_at FROM ambient_policies
+           WHERE owner = ? AND (? IS NULL OR stream = ?) ORDER BY stream ASC`,
+        ).all(owner, stream ?? null, stream ?? null) as Array<Record<string, unknown>>
+        const items = rows.map(r => ({
+          stream: String(r.stream),
+          groupPolicy: String(r.group_policy),
+          botPolicy: String(r.bot_policy),
+          updatedAt: Number(r.updated_at),
+        }))
+        respond(res, 200, {
+          ...(stream ? { stream, policy: judge.getStreamPolicy(owner, stream) } : {}),
+          items,
+        })
+        return true
+      }
+      if (req.method === 'PATCH' || req.method === 'PUT' || req.method === 'POST') {
+        const raw = await readJson(req)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ApiError(400, 'Invalid ambient policy payload')
+        }
+        const obj = raw as Record<string, unknown>
+        const stream = typeof obj.stream === 'string' ? obj.stream.trim() : ''
+        if (!stream) throw new ApiError(400, 'Missing stream')
+        const groupRaw = obj.groupPolicy ?? obj.group_policy
+        const botRaw = obj.botPolicy ?? obj.bot_policy
+        const parsedGroup = groupRaw !== undefined ? groupListeningPolicySchema.safeParse(groupRaw) : null
+        if (parsedGroup && !parsedGroup.success) throw new ApiError(400, 'Invalid groupPolicy')
+        const parsedBot = botRaw !== undefined ? botPolicySchema.safeParse(botRaw) : null
+        if (parsedBot && !parsedBot.success) throw new ApiError(400, 'Invalid botPolicy')
+        const saved = judge.setGroupPolicy(owner, stream, {
+          ...(parsedGroup?.success ? { groupPolicy: parsedGroup.data } : {}),
+          ...(parsedBot?.success ? { botPolicy: parsedBot.data } : {}),
+          nowMs,
+        })
+        respond(res, 200, {
+          stream,
+          policy: judge.getStreamPolicy(owner, stream),
+          saved,
+        })
+        return true
+      }
+      respond(res, 405, { error: 'Method not allowed' })
+      return true
+    }
+
+    if (resource === 'open-loops') {
+      if (!auth.isOwnerToken) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      const loopsEngine = deps.openLoops ?? new OpenLoopsEngine(deps.store.rawDb, {
+        nowMs: () => nowMs,
+        claims: deps.memoryRouter?.claims,
+      })
+      if (path.length === 3 && req.method === 'GET') {
+        const stream = url.searchParams.get('stream')?.trim() || undefined
+        const rawStates = url.searchParams.get('state')?.split(',').map(s => s.trim()).filter(Boolean) as OpenLoopState[] | undefined
+        const items = loopsEngine.listLoops(owner, {
+          ...(stream ? { stream } : {}),
+          ...(rawStates && rawStates.length > 0 ? { states: rawStates } : {}),
+        })
+        const cards = loopsEngine.listActiveCards(owner, stream ? { stream } : {})
+        respond(res, 200, { items, cards })
+        return true
+      }
+      if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
+        const loopId = path[3]
+        const loop = loopsEngine.getLoop(loopId)
+        if (!loop || loop.owner !== owner) {
+          respond(res, 404, { error: `Open loop not found: ${loopId}` })
+          return true
+        }
+        const subAction = path[4]
+        const body = await readJsonOptional(req)
+        let action: 'done' | 'snooze' | 'ignore' | 'reopen'
+        if (subAction === 'action') {
+          const parsed = openLoopActionRequest.safeParse(body ?? {})
+          if (!parsed.success) throw new ApiError(400, 'Invalid open-loop action payload')
+          action = parsed.data.action
+        } else if (subAction === 'done' || subAction === 'snooze' || subAction === 'ignore' || subAction === 'reopen') {
+          action = subAction
+        } else {
+          respond(res, 404, { error: 'Not found' })
+          return true
+        }
+        const nextState: OpenLoopState =
+          action === 'done'
+            ? 'done'
+            : action === 'snooze'
+              ? 'snoozed'
+              : action === 'ignore'
+                ? 'ignored'
+                : (loop.direction === 'i_owe' ? 'pending_me' : 'waiting_other')
+        const closedAt = nextState === 'done' || nextState === 'ignored' ? nowMs : null
+        deps.store.rawDb.prepare(
+          'UPDATE open_loops SET state = ?, closed_at = ?, updated_at = ? WHERE loop_id = ?',
+        ).run(nextState, closedAt, nowMs, loopId)
+        const updated = loopsEngine.getLoop(loopId)
+        respond(res, 200, { loop: updated })
+        return true
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
+    if (resource === 'voice') {
+      if (!auth.isOwnerToken) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      const voiceEnabled = Boolean(deps.packRegistry?.get('voice')) || Boolean(deps.voiceService)
+      if (!voiceEnabled) {
+        respond(res, 404, { error: 'Voice pack is not enabled' })
+        return true
+      }
+      if (path.length === 4 && path[3] === 'ingest') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!deps.voiceService) {
+          respond(res, 503, { error: 'VoicePackService is not configured on this host' })
+          return true
+        }
+        const raw = await readJson(req)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ApiError(400, 'Invalid voice transcript payload')
+        }
+        const obj = raw as Record<string, unknown>
+        if (typeof obj.meetingId !== 'string' || typeof obj.title !== 'string' || !Array.isArray(obj.segments)) {
+          throw new ApiError(400, 'Expected meetingId, title, and segments array')
+        }
+        const transcript: VoiceMeetingTranscript = {
+          ...(obj as unknown as VoiceMeetingTranscript),
+          owner: typeof obj.owner === 'string' && obj.owner.trim() ? obj.owner : owner,
+          startedAtIso: typeof obj.startedAtIso === 'string' && obj.startedAtIso.trim()
+            ? obj.startedAtIso
+            : now.toISOString(),
+        }
+        const result = await deps.voiceService.ingestTranscript(transcript, { nowMs })
+        respond(res, 200, { result })
+        return true
+      }
+      respond(res, 404, { error: 'Not found' })
+      return true
+    }
+
     if (resource === 'observe') {
+      if (!auth.isOwnerToken) {
+        respond(res, 403, { error: 'Owner token required for observe panel', code: 'owner_token_required' })
+        return true
+      }
       if (path.length !== 3) { respond(res, 404, { error: 'Not found' }); return true }
       if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const rawTier = url.searchParams.get('tier')
@@ -698,6 +1374,23 @@ export async function handleSuperAgentRoute(
             throw err
           }
         }
+        return true
+      }
+      if (dreamSubPath.length === 2 && dreamSubPath[1] === 'keep') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const dreamId = dreamSubPath[0]!
+        const run = deps.store.superAgent.getDreamRun(owner, dreamId)
+        if (!run) { respond(res, 404, { error: `Dream run not found: ${dreamId}` }); return true }
+        try {
+          deps.store.rawDb.prepare(`
+            INSERT INTO kb_settings(owner, key, value, updated_at)
+            VALUES (?, ?, 'kept', ?)
+            ON CONFLICT(owner, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+          `).run(owner, `dream_decision:${dreamId}`, nowMs)
+        } catch {
+          // kb_settings optional
+        }
+        respond(res, 200, { dream_id: dreamId, decision: 'keep', status: run.status })
         return true
       }
       if (dreamSubPath.length === 2 && dreamSubPath[1] === 'revert') {
@@ -760,7 +1453,8 @@ export async function handleSuperAgentRoute(
         const items = deps.memoryRouter
           ? deps.memoryRouter.listCompatMemory(owner, { section, project, includeReverted })
           : deps.store.superAgent.listMemory(owner, { section, project, includeReverted })
-        respond(res, 200, { items })
+        const safeItems = auth.isOwnerToken ? items : items.filter(item => !isL4Record(item))
+        respond(res, 200, { items: safeItems })
         return true
       }
       if (path.length === 3 && req.method === 'POST') {
@@ -1083,11 +1777,21 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 4 && path[3] === 'runs') {
         if (req.method === 'GET') {
-          const runs = deps.harness.store.listRuns({ owner })
-          const sessions = runs.flatMap(r => deps.harness!.store.listSessions({ runId: r.runId }))
-          const boardMessages = runs.flatMap(r => deps.harness!.store.readBoardMessages(r.runId, { limit: 500 }))
+          if (!hasSessionToolPermission(auth, ['list_runs', 'harness_control', 'read_board', 'wait', 'harness_read'])) {
+            respond(res, 403, { error: 'Session token lacks harness read permission', code: 'tool_not_allowed' })
+            return true
+          }
+          const allRuns = deps.harness.store.listRuns({ owner })
+          const runs = auth.isOwnerToken
+            ? allRuns
+            : allRuns.filter(r => r.runId === auth.sessionClaims?.runId)
+          const allSessions = runs.flatMap(r => deps.harness!.store.listSessions({ runId: r.runId }))
+          const allBoardMessages = runs.flatMap(r => deps.harness!.store.readBoardMessages(r.runId, { limit: 500 }))
           const sharedTasks = runs.flatMap(r => deps.harness!.store.listTasks(r.runId))
-          const specs = deps.harness.store.listAgentSpecs(owner)
+          const allSpecs = deps.harness.store.listAgentSpecs(owner)
+          const sessions = auth.isOwnerToken ? allSessions : allSessions.filter(s => !isL4Record(s))
+          const boardMessages = auth.isOwnerToken ? allBoardMessages : allBoardMessages.filter(m => !isL4Record(m))
+          const specs = auth.isOwnerToken ? allSpecs : allSpecs.filter(sp => !isL4Record(sp))
           respond(res, 200, {
             runs,
             sessions,
@@ -1099,6 +1803,10 @@ export async function handleSuperAgentRoute(
           return true
         }
         if (req.method === 'POST') {
+          if (!auth.isOwnerToken) {
+            respond(res, 403, { error: 'Owner token required to create harness runs', code: 'owner_token_required' })
+            return true
+          }
           const parsed = harnessCreateRunRequest.safeParse(await readJson(req))
           if (!parsed.success) throw new ApiError(400, 'Invalid harness run payload')
           if (parsed.data.owner && parsed.data.owner !== owner) {
@@ -1123,14 +1831,24 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 5 && path[3] === 'runs' && path[4]) {
         if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['list_runs', 'harness_control', 'read_board', 'wait', 'harness_read'])) {
+          respond(res, 403, { error: 'Session token lacks harness read permission', code: 'tool_not_allowed' })
+          return true
+        }
         const run = deps.harness.store.getRun(path[4])
         if (!run || run.owner !== owner) {
           respond(res, 404, { error: 'Harness run not found' })
           return true
         }
-        const sessions = deps.harness.store.listSessions({ runId: run.runId })
-        const boardMessages = deps.harness.store.readBoardMessages(run.runId, { limit: 500 })
+        if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
+          respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
+          return true
+        }
+        const allSessions = deps.harness.store.listSessions({ runId: run.runId })
+        const allBoardMessages = deps.harness.store.readBoardMessages(run.runId, { limit: 500 })
         const sharedTasks = deps.harness.store.listTasks(run.runId)
+        const sessions = auth.isOwnerToken ? allSessions : allSessions.filter(s => !isL4Record(s))
+        const boardMessages = auth.isOwnerToken ? allBoardMessages : allBoardMessages.filter(m => !isL4Record(m))
         respond(res, 200, {
           run,
           sessions,
@@ -1143,13 +1861,21 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 4 && path[3] === 'specs') {
         if (req.method === 'GET') {
-          respond(res, 200, { specs: deps.harness.store.listAgentSpecs(owner) })
+          const allSpecs = deps.harness.store.listAgentSpecs(owner)
+          const visibleSpecs = (auth.isOwnerToken ? allSpecs : allSpecs.filter(s => !isL4Record(s)))
+            .map(s => ({ ...s, ...readAgentSpecV4Fields(deps, s.specId) }))
+          respond(res, 200, { specs: visibleSpecs })
           return true
         }
         if (req.method === 'POST') {
+          if (!auth.isOwnerToken) {
+            respond(res, 403, { error: 'Owner token required to write agent specs', code: 'owner_token_required' })
+            return true
+          }
           const parsed = harnessUpsertSpecRequest.safeParse(await readJson(req))
           if (!parsed.success) throw new ApiError(400, 'Invalid agent spec payload')
           const d = parsed.data
+          const normalizedEgress = normalizeEgressInput(d.egress)
           const spec = deps.harness.defineAgent({
             specId: d.spec_id ?? d.specId,
             owner,
@@ -1161,6 +1887,26 @@ export async function handleSuperAgentRoute(
             maxSensitivity: d.max_sensitivity ?? d.maxSensitivity ?? 'normal',
             systemPrompt: d.system_prompt ?? d.systemPrompt ?? '',
             tools: d.tools ?? [],
+            ...(d.avatar !== undefined ? { avatar: d.avatar } : {}),
+            ...(d.description !== undefined ? { description: d.description } : {}),
+            ...(d.command !== undefined ? { command: d.command } : {}),
+            ...(d.args !== undefined ? { args: d.args } : {}),
+            ...((d.workspace_mode ?? d.workspaceMode) !== undefined
+              ? { workspaceMode: (d.workspace_mode ?? d.workspaceMode) as WorkspaceMode }
+              : {}),
+            ...((d.default_cwd ?? d.defaultCwd) !== undefined
+              ? { defaultCwd: d.default_cwd ?? d.defaultCwd }
+              : {}),
+            ...((d.workspace_permission ?? d.workspacePermission) !== undefined
+              ? { workspacePermission: d.workspace_permission ?? d.workspacePermission }
+              : {}),
+            ...((d.memory_scope ?? d.memoryScope) !== undefined
+              ? { memoryScope: d.memory_scope ?? d.memoryScope }
+              : {}),
+            ...((d.send_mode ?? d.sendMode) !== undefined
+              ? { sendMode: d.send_mode ?? d.sendMode }
+              : {}),
+            ...(d.budget !== undefined ? { budget: d.budget } : {}),
             ...(d.tools_deny ?? d.toolsDeny ? { toolsDeny: d.tools_deny ?? d.toolsDeny } : {}),
             ...(d.mcp_servers ?? d.mcpServers ? { mcpServers: d.mcp_servers ?? d.mcpServers } : {}),
             ...(d.skills ? { skills: d.skills } : {}),
@@ -1169,11 +1915,77 @@ export async function handleSuperAgentRoute(
               ? { dailyCheckins: d.daily_checkins ?? d.dailyCheckins }
               : {}),
           })
+          writeAgentSpecV4Fields(deps, spec.specId, d.effort, normalizedEgress)
           const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
-          respond(res, 200, { spec: synced })
+          respond(res, 200, { spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) } })
           return true
         }
         respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+
+      if (path.length === 5 && path[3] === 'specs' && path[4] === 'import') {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required to import agent specs', code: 'owner_token_required' })
+          return true
+        }
+        const raw = await readJson(req)
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ApiError(400, 'Invalid agent spec import payload')
+        }
+        const obj = raw as Record<string, unknown>
+        const markdown = typeof obj.markdown === 'string' ? obj.markdown : ''
+        if (!markdown.trim()) throw new ApiError(400, 'Missing markdown content')
+        const fallbackSpecId = typeof obj.specId === 'string' ? obj.specId.trim() : typeof obj.spec_id === 'string' ? obj.spec_id.trim() : undefined
+        const parsed = parseSpecMarkdown(markdown, { fallbackSpecId, defaultOwner: owner })
+        const spec = deps.harness.defineAgent({
+          specId: parsed.specId,
+          owner,
+          name: parsed.name,
+          role: parsed.role,
+          runtimeId: parsed.runtimeId,
+          model: parsed.model,
+          sandboxTier: parsed.sandboxTier,
+          maxSensitivity: parsed.maxSensitivity,
+          systemPrompt: parsed.systemPrompt,
+          tools: parsed.tools,
+          avatar: parsed.avatar,
+          description: parsed.description,
+          command: parsed.command,
+          args: parsed.args,
+          workspaceMode: parsed.workspaceMode as WorkspaceMode,
+          defaultCwd: parsed.defaultCwd,
+          workspacePermission: parsed.workspacePermission,
+          memoryScope: parsed.memoryScope,
+          sendMode: parsed.sendMode,
+          budget: parsed.budget,
+          toolsDeny: parsed.toolsDeny,
+          mcpServers: parsed.mcpServers,
+          skills: parsed.skills,
+          triggers: parsed.triggers,
+          dailyCheckins: parsed.dailyCheckins,
+        })
+        writeAgentSpecV4Fields(deps, spec.specId, parsed.effort, parsed.egress)
+        const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
+        respond(res, 201, { imported: true, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) } })
+        return true
+      }
+
+      if (path.length === 6 && path[3] === 'specs' && path[4] && path[5] === 'export') {
+        if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        const existing = deps.harness.store.getAgentSpec(path[4])
+        if (!existing || existing.owner !== owner) {
+          respond(res, 404, { error: 'Agent spec not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && isL4Record(existing)) {
+          respond(res, 403, { error: 'L4 agent spec cannot be accessed with session_token', code: 'sensitivity_exceeded' })
+          return true
+        }
+        const merged = { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) }
+        const markdown = serializeSpecMarkdown(merged)
+        respond(res, 200, { spec_id: merged.specId, markdown, spec: merged })
         return true
       }
 
@@ -1185,13 +1997,26 @@ export async function handleSuperAgentRoute(
           return true
         }
         if (req.method === 'GET') {
-          respond(res, 200, { spec: existing })
+          if (!auth.isOwnerToken && isL4Record(existing)) {
+            respond(res, 403, { error: 'L4 agent spec cannot be accessed with session_token', code: 'sensitivity_exceeded' })
+            return true
+          }
+          respond(res, 200, { spec: { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) } })
           return true
         }
         if (req.method === 'PATCH') {
+          if (!auth.isOwnerToken) {
+            respond(res, 403, { error: 'Owner token required to update agent specs', code: 'owner_token_required' })
+            return true
+          }
           const parsed = harnessPatchSpecRequest.safeParse(await readJson(req))
           if (!parsed.success) throw new ApiError(400, 'Invalid agent spec patch payload')
           const d = parsed.data
+          const bodySpecId = d.spec_id ?? d.specId
+          if (bodySpecId !== undefined && bodySpecId !== specId) {
+            throw new ApiError(400, `spec_id '${bodySpecId}' does not match URL spec id '${specId}'`)
+          }
+          const normalizedEgress = normalizeEgressInput(d.egress)
           const spec = deps.harness.defineAgent({
             specId,
             owner,
@@ -1203,17 +2028,32 @@ export async function handleSuperAgentRoute(
             maxSensitivity: d.max_sensitivity ?? d.maxSensitivity ?? existing.maxSensitivity,
             systemPrompt: d.system_prompt ?? d.systemPrompt ?? existing.systemPrompt,
             tools: d.tools ?? existing.tools,
+            avatar: d.avatar !== undefined ? d.avatar : existing.avatar,
+            description: d.description !== undefined ? d.description : existing.description,
+            command: d.command !== undefined ? d.command : existing.command,
+            args: d.args ?? existing.args,
+            workspaceMode: (d.workspace_mode ?? d.workspaceMode ?? existing.workspaceMode) as WorkspaceMode | undefined,
+            defaultCwd: (d.default_cwd ?? d.defaultCwd) !== undefined ? (d.default_cwd ?? d.defaultCwd) : existing.defaultCwd,
+            workspacePermission: d.workspace_permission ?? d.workspacePermission ?? existing.workspacePermission,
+            memoryScope: d.memory_scope ?? d.memoryScope ?? existing.memoryScope,
+            sendMode: d.send_mode ?? d.sendMode ?? existing.sendMode,
+            budget: d.budget !== undefined ? d.budget : existing.budget,
             toolsDeny: d.tools_deny ?? d.toolsDeny ?? existing.toolsDeny,
             mcpServers: d.mcp_servers ?? d.mcpServers ?? existing.mcpServers,
             skills: d.skills ?? existing.skills,
             triggers: d.triggers ?? existing.triggers,
             dailyCheckins: d.daily_checkins ?? d.dailyCheckins ?? existing.dailyCheckins,
           })
+          writeAgentSpecV4Fields(deps, spec.specId, d.effort, normalizedEgress)
           const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
-          respond(res, 200, { spec: synced })
+          respond(res, 200, { spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) } })
           return true
         }
         if (req.method === 'DELETE') {
+          if (!auth.isOwnerToken) {
+            respond(res, 403, { error: 'Owner token required to delete agent specs', code: 'owner_token_required' })
+            return true
+          }
           const deleted = deps.specSync
             ? deps.specSync.deleteSpec(specId, { soft: true, nowMs })
             : deps.harness.store.deleteAgentSpec(specId, { soft: true, nowMs })
@@ -1230,16 +2070,25 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'events') {
         if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['list_runs', 'harness_control', 'read_board', 'wait', 'harness_read'])) {
+          respond(res, 403, { error: 'Session token lacks harness events permission', code: 'tool_not_allowed' })
+          return true
+        }
         const run = deps.harness.store.getRun(path[4])
         if (!run || run.owner !== owner) {
           respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
+          respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
           return true
         }
         const rawLastId = headerValue(req.headers['last-event-id']) ?? url.searchParams.get('afterSeq')
         const parsedAfterSeq = rawLastId !== undefined ? Number(rawLastId) : 0
         const afterSeq = Number.isFinite(parsedAfterSeq) && parsedAfterSeq > 0 ? Math.floor(parsedAfterSeq) : 0
         if (url.searchParams.get('format') === 'json') {
-          const events = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 500 })
+          const allEvents = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 500 })
+          const events = auth.isOwnerToken ? allEvents : allEvents.filter(ev => !isL4Record(ev))
           respond(res, 200, { events })
           return true
         }
@@ -1252,6 +2101,7 @@ export async function handleSuperAgentRoute(
         let lastSentSeq = afterSeq
         const backlog = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 1000 })
         for (const ev of backlog) {
+          if (!auth.isOwnerToken && isL4Record(ev)) continue
           lastSentSeq = Math.max(lastSentSeq, ev.seq)
           res.write(`id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`)
         }
@@ -1261,6 +2111,7 @@ export async function handleSuperAgentRoute(
         }
         const unsubscribe = deps.harness.subscribeEvents((ev) => {
           if (ev.runId !== run.runId || ev.seq <= lastSentSeq) return
+          if (!auth.isOwnerToken && isL4Record(ev)) return
           lastSentSeq = ev.seq
           if (!res.writableEnded) {
             res.write(`id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`)
@@ -1279,14 +2130,27 @@ export async function handleSuperAgentRoute(
           respond(res, 404, { error: 'Harness run not found' })
           return true
         }
+        if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
+          respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
+          return true
+        }
         if (req.method === 'GET') {
+          if (!hasSessionToolPermission(auth, ['read_board', 'post_board', 'harness_control', 'harness_read'])) {
+            respond(res, 403, { error: 'Session token lacks read_board permission', code: 'tool_not_allowed' })
+            return true
+          }
           const limitRaw = Number(url.searchParams.get('limit') ?? 200)
           const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, Math.floor(limitRaw))) : 200
-          const messages = deps.harness.store.readBoardMessages(run.runId, { limit })
+          const allMessages = deps.harness.store.readBoardMessages(run.runId, { limit })
+          const messages = auth.isOwnerToken ? allMessages : allMessages.filter(m => !isL4Record(m))
           respond(res, 200, { messages })
           return true
         }
         if (req.method === 'POST') {
+          if (!hasSessionToolPermission(auth, ['post_board', 'harness_control'])) {
+            respond(res, 403, { error: 'Session token lacks post_board permission', code: 'tool_not_allowed' })
+            return true
+          }
           const parsed = harnessBoardPostRequest.safeParse(await readJson(req))
           if (!parsed.success) throw new ApiError(400, 'Invalid board message payload')
           const prov = resolveRequestProvenance(req, auth)
@@ -1302,7 +2166,7 @@ export async function handleSuperAgentRoute(
               depth: 0,
               kind: 'coordinator',
               runtimeId: 'internal',
-              model: 'Aiden/aiu-gpt-6-astra',
+              model: 'Aiden/pro-gpt-6-astra',
               providerCeiling: 'l4',
               role: 'owner_ui',
               workspaceMode: 'inherit',
@@ -1339,9 +2203,17 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'agents') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['spawn'])) {
+          respond(res, 403, { error: 'Session token lacks spawn permission', code: 'tool_not_allowed' })
+          return true
+        }
         const run = deps.harness.store.getRun(path[4])
         if (!run || run.owner !== owner) {
           respond(res, 404, { error: 'Harness run not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
+          respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
           return true
         }
         const parsed = harnessAddAgentRequest.safeParse(await readJson(req))
@@ -1354,7 +2226,7 @@ export async function handleSuperAgentRoute(
           runtimeId: parsed.data.runtime_id ?? parsed.data.runtimeId,
           model: parsed.data.model,
           role: parsed.data.role,
-          workspaceMode: parsed.data.workspace_mode ?? parsed.data.workspaceMode ?? 'inherit',
+          workspaceMode: (parsed.data.workspace_mode ?? parsed.data.workspaceMode ?? 'inherit') as WorkspaceMode,
           cwd: parsed.data.cwd,
           sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier,
           maxSensitivity: parsed.data.max_sensitivity ?? parsed.data.maxSensitivity,
@@ -1377,6 +2249,10 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'stop') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required to stop runs', code: 'owner_token_required' })
+          return true
+        }
         const run = deps.harness.store.getRun(path[4])
         if (!run || run.owner !== owner) {
           respond(res, 404, { error: 'Harness run not found' })
@@ -1395,6 +2271,10 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'steer') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required to steer sessions via HTTP', code: 'owner_token_required' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
@@ -1417,10 +2297,18 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'model') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['harness_control'])) {
+          respond(res, 403, { error: 'Session token lacks harness_control permission', code: 'tool_not_allowed' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
           respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && auth.sessionClaims?.runId !== existingSess.runId) {
+          respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
           return true
         }
         const parsed = harnessSwitchModelRequest.safeParse(await readJson(req))
@@ -1441,10 +2329,18 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'resume') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['harness_control'])) {
+          respond(res, 403, { error: 'Session token lacks harness_control permission', code: 'tool_not_allowed' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
           respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && auth.sessionClaims?.runId !== existingSess.runId) {
+          respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
           return true
         }
         const session = await deps.harness.resumeSession(existingSess.sessionId)
@@ -1454,6 +2350,10 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'kill') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required to kill sessions', code: 'owner_token_required' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
@@ -1472,10 +2372,18 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'transcript') {
         if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['harness_control', 'harness_read', 'read_board'])) {
+          respond(res, 403, { error: 'Session token lacks transcript read permission', code: 'tool_not_allowed' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
           respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && (auth.sessionClaims?.runId !== existingSess.runId || isL4Record(existingSess))) {
+          respond(res, 403, { error: 'Forbidden for L4 or foreign session', code: 'sensitivity_exceeded' })
           return true
         }
         const transcript = deps.harness.store.loadTranscript(existingSess.sessionId)
@@ -1486,10 +2394,18 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'diff') {
         if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!hasSessionToolPermission(auth, ['harness_control', 'harness_read', 'diff_read'])) {
+          respond(res, 403, { error: 'Session token lacks diff read permission', code: 'tool_not_allowed' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
           respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && (auth.sessionClaims?.runId !== existingSess.runId || isL4Record(existingSess))) {
+          respond(res, 403, { error: 'Forbidden for L4 or foreign session', code: 'sensitivity_exceeded' })
           return true
         }
         if (!deps.diffService) {
@@ -1503,10 +2419,18 @@ export async function handleSuperAgentRoute(
       }
 
       if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'diff-notes') {
+        if (!hasSessionToolPermission(auth, ['harness_control', 'harness_read', 'diff_read', 'diff_note'])) {
+          respond(res, 403, { error: 'Session token lacks diff-notes permission', code: 'tool_not_allowed' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
           respond(res, 404, { error: 'Harness session not found' })
+          return true
+        }
+        if (!auth.isOwnerToken && (auth.sessionClaims?.runId !== existingSess.runId || isL4Record(existingSess))) {
+          respond(res, 403, { error: 'Forbidden for L4 or foreign session', code: 'sensitivity_exceeded' })
           return true
         }
         if (!deps.diffService) {
@@ -1523,6 +2447,10 @@ export async function handleSuperAgentRoute(
           return true
         }
         if (req.method === 'POST') {
+          if (!auth.isOwnerToken) {
+            respond(res, 403, { error: 'Owner token required to create diff-notes', code: 'owner_token_required' })
+            return true
+          }
           const parsed = harnessDiffNoteCreateRequest.safeParse(await readJson(req))
           if (!parsed.success) throw new ApiError(400, 'Invalid diff-note payload')
           const d = parsed.data
@@ -1547,6 +2475,10 @@ export async function handleSuperAgentRoute(
 
       if (path.length === 7 && path[3] === 'sessions' && path[4] && path[5] === 'diff-notes' && path[6] === 'send') {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required to send diff-notes', code: 'owner_token_required' })
+          return true
+        }
         const existingSess = deps.harness.store.getSession(path[4])
         const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
         if (!existingSess || !parentRun || parentRun.owner !== owner) {
@@ -1606,6 +2538,10 @@ export async function handleSuperAgentRoute(
         const d = parsed.data
         const proposalId = d.proposal_id ?? d.proposalId
         if (proposalId && d.action) {
+          if (!auth.isOwnerToken) {
+            respond(res, 403, { error: 'Owner token required to confirm or dismiss proposals', code: 'owner_token_required' })
+            return true
+          }
           if (!deps.policyGate) {
             respond(res, 503, { error: 'UnifiedPolicyGate is not configured on this host' })
             return true
@@ -1652,6 +2588,10 @@ export async function handleSuperAgentRoute(
       }
       if (path.length === 5 && path[4] === 'decide' && path[3]) {
         if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required to decide learnings', code: 'owner_token_required' })
+          return true
+        }
         const parsed = learningDecisionSchema.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid learning decision')
         const result = deps.store.superAgent.decideLearning(owner, path[3], parsed.data.decision, nowMs)
@@ -1760,7 +2700,15 @@ export async function handleSuperAgentRoute(
         }
         if (wantsStream && typeof deps.chief.askStream === 'function') {
           let closed = false
-          req.on('close', () => { closed = true })
+          const abortController = new AbortController()
+          const cancelDisconnect = () => {
+            closed = true
+            abortController.abort()
+          }
+          req.on('aborted', cancelDisconnect)
+          res.on('close', () => {
+            if (!res.writableFinished) cancelDisconnect()
+          })
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache',
@@ -1768,7 +2716,7 @@ export async function handleSuperAgentRoute(
           })
           res.write(': connected\n\n')
           try {
-            for await (const chunk of deps.chief.askStream(askInput, askCtx)) {
+            for await (const chunk of deps.chief.askStream({ ...askInput, abortSignal: abortController.signal }, askCtx)) {
               if (closed || res.writableEnded) break
               res.write(`event: ${chunk.type}\ndata: ${JSON.stringify(chunk)}\n\n`)
             }
@@ -1784,6 +2732,48 @@ export async function handleSuperAgentRoute(
         }
         const answer = await deps.chief.ask(askInput, askCtx)
         respond(res, 200, answer)
+        return true
+      }
+      if (path.length === 6 && path[3] === 'sessions' && path[4] && (path[5] === 'steer' || path[5] === 'interrupt' || path[5] === 'abort')) {
+        if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+        if (!auth.isOwnerToken) {
+          respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+          return true
+        }
+        if (!deps.chief) {
+          respond(res, 503, { error: 'Chief model is not configured on this host' })
+          return true
+        }
+        const sessionId = path[4]
+        const action = path[5]
+        if (action === 'steer') {
+          const parsed = harnessSteerRequest.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid steer payload')
+          try {
+            await deps.chief.steerSession(sessionId, parsed.data.message, parsed.data.action)
+          } catch (err) {
+            if (deps.harness) {
+              await deps.harness.steerSession(sessionId, parsed.data.message, parsed.data.action)
+            } else {
+              throw err
+            }
+          }
+          respond(res, 200, { ok: true, session_id: sessionId, action: parsed.data.action ?? 'steer' })
+          return true
+        }
+        const body = await readJsonOptional(req)
+        const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
+          ? String((body as { reason: string }).reason).trim()
+          : (action === 'abort' ? 'Aborted by owner' : 'Interrupted by owner')
+        if (action === 'interrupt') {
+          await deps.chief.interruptSession(sessionId, reason)
+          await deps.harness?.interruptSession(sessionId, reason).catch(() => {})
+          respond(res, 200, { ok: true, session_id: sessionId, action: 'interrupt' })
+          return true
+        }
+        await deps.chief.abortSession(sessionId, reason)
+        await deps.harness?.interruptSession(sessionId, reason).catch(() => {})
+        respond(res, 200, { ok: true, session_id: sessionId, action: 'abort' })
         return true
       }
       respond(res, 404, { error: 'Not found' })
@@ -1948,29 +2938,36 @@ export async function handleSuperAgentRoute(
       if (req.method === 'POST') {
         const parsed = presenceUpdateRequest.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid presence payload')
-        const d = parsed.data
-        const source = d.source === 'osascript' || d.source === 'manual' ? d.source : 'state_probe'
+        const normalized = normalizeApiPresenceSnapshot(owner, parsed.data, nowMs)
+        upsertPresenceCurrentRow(deps, normalized)
         const snapshot = updatePresenceSnapshot(
           owner,
           {
-            frontApp: d.frontApp ?? d.front_app,
-            idleSeconds: d.idleSeconds ?? d.idle_seconds,
-            locked: d.locked,
-            inMeeting: d.inMeeting ?? d.in_meeting,
-            micActive: d.micActive ?? d.mic_active,
-            canNotify: d.canNotify ?? d.can_notify,
-            canNotifyAt: d.canNotifyAt ?? d.can_notify_at,
-            updatedAt: d.ts ?? nowMs,
-            source,
+            frontApp: normalized.frontApp,
+            focus: normalized.focus,
+            idleSeconds: normalized.idleSeconds,
+            locked: normalized.locked,
+            inMeeting: normalized.inMeeting,
+            micActive: normalized.micActive,
+            canNotify: normalized.canNotify,
+            canNotifyAt: normalized.canNotifyAt,
+            updatedAt: normalized.updatedAt,
+            source: normalized.source,
           },
           {
-            nowMs: d.ts ?? nowMs,
+            nowMs: normalized.updatedAt,
             attentionEngine: deps.attentionEngine,
             tracker: deps.frontAppTracker,
           },
         )
-        const deliveryTarget = deps.attentionEngine?.selectDeliveryTarget(owner, snapshot, d.ts ?? nowMs) ?? 'remote'
-        respond(res, 200, { snapshot, delivery_target: deliveryTarget })
+        const deliveryTarget = deps.attentionEngine?.selectDeliveryTarget(owner, snapshot, normalized.updatedAt) ?? 'remote'
+        respond(res, 200, {
+          snapshot: {
+            ...snapshot,
+            ...(normalized.charging !== null ? { charging: normalized.charging } : {}),
+          },
+          delivery_target: deliveryTarget,
+        })
         return true
       }
       respond(res, 405, { error: 'Method not allowed' })

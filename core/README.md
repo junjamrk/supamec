@@ -7,16 +7,16 @@ npm run core:typecheck
 npm run core:test
 ```
 
-## 用 Pachat 查看一条合成私人提醒
+## 用 SupaMec 查看一条合成私人提醒
 
-让启动器将同一个临时 `AIU_CORE_TOKEN` 注入 Core 与 Pachat 的进程环境。先在仓库根目录启动 Core，再将它输出的回环 URL 交给 Pachat。`PACHAT_SOURCE` 指向本机 0.4.0 原工程，首次构建后直接使用生成的应用。以下示例使用固定端口，省略 `--port` 或指定 `--port 0` 可自动分配端口。
+让启动器将同一个临时 `SUPAMEC_CORE_TOKEN` 注入 Core 与 SupaMec 的进程环境。先在仓库根目录启动 Core，再将它输出的回环 URL 交给 SupaMec。`SUPAMEC_SOURCE` 指向本机 0.4.0 原工程，首次构建后直接使用生成的应用。以下示例使用固定端口，省略 `--port` 或指定 `--port 0` 可自动分配端口。
 
 ```sh
 npm --silent run core:personal-fixture -- --port 8765
 # 在另一个具有相同环境的终端，从仓库根目录启动客户端
-cd clients/pachat-lark
-bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
-"./build-host/Pachat Core.app/Contents/MacOS/PachatCore" --core http://127.0.0.1:8765
+cd clients/supamec-mac
+bash host/build-host.sh "$SUPAMEC_SOURCE" ./build-host
+"./build-host/SupaMec.app/Contents/MacOS/SupaMecCore" --core http://127.0.0.1:8765
 ```
 
 示例通过 PersonalAgent 写入一份交接责任约定、本人关注和一条质检签字观测。Core 的私人收件箱会出现一条提醒，打开后可核对 Decision 的知识版本和证据引用。此模式固定使用合成账号 `fixture-engineer`，数据写入临时 SQLite。直接启动 `node core/tools/personal-fixture.ts --port 0` 时，父进程可读取 stdout 的单行 URL，在联测结束后向该子进程发送 SIGTERM。Ctrl-C 或 SIGTERM 会关闭监听并清理临时数据。
@@ -32,7 +32,7 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
       "endpoint": "https://model.example.invalid/v1/chat/completions",
       "model": "approved-model-name",
       "firstParty": true,
-      "tokenEnv": "AIU_CLASSIFY_TOKEN"
+      "tokenEnv": "SUPAMEC_CLASSIFY_TOKEN"
     },
     "rooms": [
       {"roomId": "300000", "project": "发布 A", "sensitivity": "unknown", "aliases": []}
@@ -41,7 +41,7 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 }
 ```
 
-打开 Pachat 的「事项账本」，从「需要我」进入聊天事项，点历史记录的「查看消息原文」。同一页显示本人承诺和明确交付。未知密级与 L4 会话只能发往已批准的一方路由。合成验收运行 `node --test core/test/chat-intake.test.ts`。
+打开 SupaMec 的「事项账本」，从「需要我」进入聊天事项，点历史记录的「查看消息原文」。同一页显示本人承诺和明确交付。未知密级与 L4 会话只能发往已批准的一方路由。合成验收运行 `node --test core/test/chat-intake.test.ts`。
 
 ### 让项目约定触发聊天提醒
 
@@ -64,23 +64,23 @@ bash host/build-host.sh "$PACHAT_SOURCE" ./build-host
 }
 ```
 
-到期时 Core 重新读取原会话，已办结的请求保持安静。Pachat 的「个人提醒 → 查看判断依据」可打开原话及所用知识版本。本人把 48 小时更正为 72 小时后，尚未投递的提醒会改期。运行 `node --test core/test/chat-watch.test.ts` 验证同一 SQLite 快照的四组实际投递。
+到期时 Core 重新读取原会话，已办结的请求保持安静。SupaMec 的「个人提醒 → 查看判断依据」可打开原话及所用知识版本。本人把 48 小时更正为 72 小时后，尚未投递的提醒会改期。运行 `node --test core/test/chat-watch.test.ts` 验证同一 SQLite 快照的四组实际投递。
 
 ### 在原会话中推迟或恢复提醒
 
-在 Pachat 的「事项账本 → 需要我」打开一条聊天请求，使用右栏「推迟提醒」选「1 小时」「明早 9:30」或「等这件事办结」。有本人发出的可核验追问时，菜单也会显示「等小林回复」一类带姓名的选项。选中后，事项进入「已推迟」，可在原右栏恢复或在五秒内撤销。选择等待回复时，对方须直接回答被选的那条消息。提醒里的回复证据可以打开原话，再返回判断依据。
+在 SupaMec 的「事项账本 → 需要我」打开一条聊天请求，使用右栏「推迟提醒」选「1 小时」「明早 9:30」或「等这件事办结」。有本人发出的可核验追问时，菜单也会显示「等小林回复」一类带姓名的选项。选中后，事项进入「已推迟」，可在原右栏恢复或在五秒内撤销。选择等待回复时，对方须直接回答被选的那条消息。提醒里的回复证据可以打开原话，再返回判断依据。
 
 项目约定和本人推迟独立生效。例如第 47 小时推迟到第 50 小时，其间把时限从 48 改为 72 小时，事项在第 50 小时回到待办，第 72 小时才收到私人提醒。仅启用聊天分类的会话可以操作账本。启用该项目的提醒约定后才会产生收件。迁移 021 保留原有业务事项、等待与回复证据。
 
-运行 `node --test core/test/chat-actions.test.ts` 复验合成账号、真实 SQLite 重启、授权切换、回复撤回和实际收件。设置 `PACHAT_CHAT_ACTION_GALLERY` 为原生验收宿主的可执行文件、`PACHAT_CHAT_ACTION_PICTURES` 为截图目录，即可复现菜单与原文路径。设置 `PACHAT_CHAT_ACTION_REPORTS` 输出逐场景的收件计数。
+运行 `node --test core/test/chat-actions.test.ts` 复验合成账号、真实 SQLite 重启、授权切换、回复撤回和实际收件。设置 `SUPAMEC_CHAT_ACTION_GALLERY` 为原生验收宿主的可执行文件、`SUPAMEC_CHAT_ACTION_PICTURES` 为截图目录，即可复现菜单与原文路径。设置 `SUPAMEC_CHAT_ACTION_REPORTS` 输出逐场景的收件计数。
 
 ### 从同一事项打开两个会话
 
 在 `chatIntake.rooms` 中将私聊和群聊配置到同一项目。本人或原对话方把单条原请求转发到群里，群内有人引用这份转发跟进时，Core 会核验原消息和回复关系。在「事项账本」打开原请求，右栏按会话标明原文入口，Esc 返回原事项。来源不可复核时，依赖该来源的提醒延后查证。撤权后只能查看仍有权限的原文与关联。
 
-运行 `node --test core/test/chat-cross-room.test.ts`，覆盖不同项目、明确转发、后续回复链、部分撤权、迁移与四组记忆对照。用 `PACHAT_CROSS_GALLERY` 指向验收宿主可执行文件，`PACHAT_CROSS_PICTURES` 指向截图目录，`PACHAT_CROSS_REPORTS` 指向验收数据目录即可复现。
+运行 `node --test core/test/chat-cross-room.test.ts`，覆盖不同项目、明确转发、后续回复链、部分撤权、迁移与四组记忆对照。用 `SUPAMEC_CROSS_GALLERY` 指向验收宿主可执行文件，`SUPAMEC_CROSS_PICTURES` 指向截图目录，`SUPAMEC_CROSS_REPORTS` 指向验收数据目录即可复现。
 
-### 在 Pachat 看分时简报
+### 在 SupaMec 看分时简报
 
 从「事项账本」点顶栏「简报」。列表按期显示新增、升级、已了结以及本人关注。点事项看历史，点关注看判断、来源与知识版本，Esc 收起右栏。应用只展示目前还能核验的条目。
 
@@ -180,14 +180,14 @@ Core 对实际修改该文件的提交运行 `git verify-commit`，使用本次�
 }
 ```
 
-本机 Git 文档在 `## 审批` 下写 `- 提醒时限：48 小时`，由配置中的项目决策人签名提交。Core 会在实例发起时间加上该时限时重新查证。系统默认每 15 分钟扫描本人待办，每 5 分钟检查约定。可选的 `discoveryIntervalMs` 控制业务扫描周期。本人在 Pachat 更正时限会写入私人的知识修订。
+本机 Git 文档在 `## 审批` 下写 `- 提醒时限：48 小时`，由配置中的项目决策人签名提交。Core 会在实例发起时间加上该时限时重新查证。系统默认每 15 分钟扫描本人待办，每 5 分钟检查约定。可选的 `discoveryIntervalMs` 控制业务扫描周期。本人在 SupaMec 更正时限会写入私人的知识修订。
 
 ```sh
 npm run core:approvals -- --check-profile work
 npm run core:approvals -- --config /absolute/path/to/approvals.json
 ```
 
-启动器给 Core 与 Pachat 传入同一 `AIU_CORE_TOKEN`。第二条命令输出实际的回环地址，使用 Pachat Core 的 `--core` 参数连接。默认端口 7477，可在配置中设 `port`。程序按账号隔离 SQLite 工作区，展现已声明的字段；表单、评论和其他人的身份不进入私人查证。权限检查只返回用户可用性和两个读取权限的布尔值。Pachat 权限提示中的 `approval:task:read` 对应列表，`approval:instance:read` 对应实例。每次投递都复核当前的业务条件，历史抽屉另按当前账号与对象权限读取已有快照。
+启动器给 Core 与 SupaMec 传入同一 `SUPAMEC_CORE_TOKEN`。第二条命令输出实际的回环地址，使用 SupaMec Core 的 `--core` 参数连接。默认端口 7477，可在配置中设 `port`。程序按账号隔离 SQLite 工作区，展现已声明的字段；表单、评论和其他人的身份不进入私人查证。权限检查只返回用户可用性和两个读取权限的布尔值。SupaMec 权限提示中的 `approval:task:read` 对应列表，`approval:instance:read` 对应实例。每次投递都复核当前的业务条件，历史抽屉另按当前账号与对象权限读取已有快照。
 
 ### 注册其他私人能力
 
@@ -214,7 +214,7 @@ const evidence: EvidenceContract = {
 
 ### 让新能力进入个人账本
 
-在已有只读能力上实现 `Capability.responsibility(observation): ResponsibilityFact | null`，契约位于 `core/ports.ts`。适配器提供业务状态和双语结论，宿主负责合并同一事项、保存当次证据、读取前复核当前授权。飞书审批与 Codebase MR 共用这条路径及 Pachat 历史查证侧栏。
+在已有只读能力上实现 `Capability.responsibility(observation): ResponsibilityFact | null`，契约位于 `core/ports.ts`。适配器提供业务状态和双语结论，宿主负责合并同一事项、保存当次证据、读取前复核当前授权。飞书审批与 Codebase MR 共用这条路径及 SupaMec 历史查证侧栏。
 
 | 输入 | 含义 |
 |---|---|
@@ -245,9 +245,9 @@ const evidence: EvidenceContract = {
 
 这段 JSON 是 `larkx` 字段的值。需要审批卡片主动关注时，在对应 `projects[]` 项加入 `card`。例如 `{"roomId":"200001","authorId":"300001","origin":"https://cases.example.test","pathname":"/approval/detail","parameter":"instance_code"}`。将地址换成真实卡片打开的 HTTPS 来源及路径，保留项目审批定义和签名约定。当前一个项目可绑定一个卡片入口。业务列表发现和卡片收取共用同一项目、实体与提醒策略。
 
-启动 `npm run core:approvals -- --config FILE` 后，带本人令牌的 `GET /api/account/feed` 可查询连接与覆盖缺口。后台独立运行，可同时启用 `accountChats` 供 Pachat 按需阅读官方会话。启用私有感知会持久关闭该数据库的共享目录、归档与事件流，按归属和当前授权读取的个人入口继续提供提醒、历史证据及收件箱中的来源状态。后台监听与历史读取只调用只读 SDK 接口。本地缓存中有记录、服务端无法证实时会出现待核验区间。Core 只保存区间和待核验状态，缓存正文不会产生主动提醒。
+启动 `npm run core:approvals -- --config FILE` 后，带本人令牌的 `GET /api/account/feed` 可查询连接与覆盖缺口。后台独立运行，可同时启用 `accountChats` 供 SupaMec 按需阅读官方会话。启用私有感知会持久关闭该数据库的共享目录、归档与事件流，按归属和当前授权读取的个人入口继续提供提醒、历史证据及收件箱中的来源状态。后台监听与历史读取只调用只读 SDK 接口。本地缓存中有记录、服务端无法证实时会出现待核验区间。Core 只保存区间和待核验状态，缓存正文不会产生主动提醒。
 
-真实账号只读验收可运行 `node core/tools/eval/feishu-feed.ts ACCOUNT SDK_HOME SDK_PYTHON 30 REPORT.json`。它选一个近期的小会话，中断本进程的 SDK 流 60 秒再恢复，全程保留其他应用的网络连接。结束后清除临时归档，报告只有本地／服务端新增 ID 数、缺失数、缺口和时延样本数。运行期间无需打开 Pachat。
+真实账号只读验收可运行 `node core/tools/eval/feishu-feed.ts ACCOUNT SDK_HOME SDK_PYTHON 30 REPORT.json`。它选一个近期的小会话，中断本进程的 SDK 流 60 秒再恢复，全程保留其他应用的网络连接。结束后清除临时归档，报告只有本地／服务端新增 ID 数、缺失数、缺口和时延样本数。运行期间无需打开 SupaMec。
 
 使用 `node core/tools/eval/feishu-alias.ts CLI_PROFILE SDK_ACCOUNT SDK_HOME SDK_PYTHON REPORT.json` 可复核两个已授权读取接口的时间与 ID 差异。程序最多选择一个小会话候选，在两端各读一页。官方原始历史给出毫秒时间，同一官方 ID 的展示记录可补充正数位置。仅统计同秒、同文字、两端各出现一次的未编辑普通消息，并单列位置吻合、冲突和重复。目录截断与历史截断在报告中各有字段。没有匹配文本也会如实输出；同名会话、局部吻合和旧 Spy 的同名私聊元数据均不能用于写入永久别名。
 
@@ -261,7 +261,7 @@ const evidence: EvidenceContract = {
 
 ## Codebase 合并请求
 
-`npm run core:personal -- --config FILE` 是个人宿主入口。原审批配置可继续使用 `core:approvals`。只使用 Codebase 时，准备已登录本机个人账号的 `bytedcli`，用 `bytedcli --json codebase user get` 确认 `data.User.Id` 与 `TenantId`，用 `bytedcli --json codebase mr get -R REPO IID` 确认 `data.repository` 的路径与 ID。将示例替换为本人项目，Core 与 Pachat 进程使用同一个 `AIU_CORE_TOKEN`。
+`npm run core:personal -- --config FILE` 是个人宿主入口。原审批配置可继续使用 `core:approvals`。只使用 Codebase 时，准备已登录本机个人账号的 `bytedcli`，用 `bytedcli --json codebase user get` 确认 `data.User.Id` 与 `TenantId`，用 `bytedcli --json codebase mr get -R REPO IID` 确认 `data.repository` 的路径与 ID。将示例替换为本人项目，Core 与 SupaMec 进程使用同一个 `SUPAMEC_CORE_TOKEN`。
 
 ```json
 {
@@ -290,7 +290,7 @@ const evidence: EvidenceContract = {
 
 在签名 Git 版本的「评审跟进」标题下写入一行 `- 提醒时限：48 小时`。该约定从 MR 创建时计时，到点再确认本人是否仍待评审。需要跟进自己创建的 MR 时，在同个项目加上 `authored` 并指定该角色的约定。已启用审批的配置可在原根对象追加同样的 `capabilities`。将条目的 `enabled` 设为 `false` 并重启 Core 即停用。
 
-打开 Pachat 的「个人提醒 → 查看判断依据 → 查看业务查证」阅读 MR，再按 Esc 打开决定引用的知识版本。复验 `node --test core/test/codebase-mr.test.ts` 会执行合成 CLI、切换授权、重启和四组记忆对照；有本机验收宿主时，设置 `PACHAT_MR_GALLERY` 为宿主可执行文件，`PACHAT_MR_PICTURES` 为已有空目录即可截图。
+打开 SupaMec 的「个人提醒 → 查看判断依据 → 查看业务查证」阅读 MR，再按 Esc 打开决定引用的知识版本。复验 `node --test core/test/codebase-mr.test.ts` 会执行合成 CLI、切换授权、重启和四组记忆对照；有本机验收宿主时，设置 `SUPAMEC_MR_GALLERY` 为宿主可执行文件，`SUPAMEC_MR_PICTURES` 为已有空目录即可截图。
 
 默认每 15 分钟发现待本人评审的 MR，每 30 分钟发现本人正在等评审的 MR。扫描超过 20 秒时，该项目仓库的这一条查询将下一轮间隔加倍；恢复正常后回到原周期。
 
@@ -319,4 +319,4 @@ npm run core:record-mr -- replay --config config.json --file private/review.json
 }
 ```
 
-已授权卡片给出唯一直链时，Core 按项目与角色复核当前 MR，使用同一份评审时限约定。从 Pachat「个人提醒 → 查看判断依据」可打开有权限的原卡，再进入「查看业务查证」。服务端只返回标题时，Core 会提前查询本项目已经启用的角色队列；本人无需跟进时收件箱保持安静。
+已授权卡片给出唯一直链时，Core 按项目与角色复核当前 MR，使用同一份评审时限约定。从 SupaMec「个人提醒 → 查看判断依据」可打开有权限的原卡，再进入「查看业务查证」。服务端只返回标题时，Core 会提前查询本项目已经启用的角色队列；本人无需跟进时收件箱保持安静。

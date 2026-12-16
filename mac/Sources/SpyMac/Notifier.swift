@@ -73,7 +73,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let center = UNUserNotificationCenter.current()
 
         let primaryButton = card.buttons.first(where: { $0.isPrimary }) ?? card.buttons.first
-        let categoryId = "AIU_SPY_INT_\(primaryButton?.id ?? "default")"
+        let categoryId = "SUPAMEC_INT_\(primaryButton?.id ?? "default")"
 
         var actions: [UNNotificationAction] = []
         if let primary = primaryButton {
@@ -104,7 +104,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories(registeredCategories)
 
         let content = UNMutableNotificationContent()
-        content.title = "\(card.typeIcon) \(card.lines.first ?? "AIU-SPY 需要你拍板")"
+        content.title = "\(card.typeIcon) \(card.lines.first ?? "SupaMec 需要你拍板")"
         if card.lines.count > 1 {
             content.body = card.lines.dropFirst().prefix(2).joined(separator: "\n")
         }
@@ -127,7 +127,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func notifyInterrupt(matter: Matter) {
         guard canNotify else { return }
         let center = UNUserNotificationCenter.current()
-        let categoryId = "AIU_SPY_MATTER_INT"
+        let categoryId = "SUPAMEC_MATTER_INT"
 
         let actions: [UNNotificationAction] = [
             UNNotificationAction(identifier: "MATTER::approve", title: "批准发出", options: []),

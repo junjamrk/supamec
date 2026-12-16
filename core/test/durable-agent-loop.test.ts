@@ -11,7 +11,7 @@ import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createSuperAgentDaemon } from '../main.ts'
-import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../model/local-gateway.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import {
   AsyncEventQueue,
@@ -23,7 +23,7 @@ import {
 import { Store } from '../storage/store.ts'
 
 function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'aiu-durable-loop-'))
+  const dir = mkdtempSync(join(tmpdir(), 'smc-durable-loop-'))
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => rmSync(dir, { recursive: true, force: true }))
@@ -1002,12 +1002,12 @@ test('M0-B: HarnessAgentLoop forwards streamTurn chunks + request.model and comp
     let seenCompactedReq: ChatTurnRequest | undefined
     const compactLoop = new HarnessAgentLoop({
       sessionId: sid,
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       contextWindowTokens: 2_000,
       keepRecentMessages: 2,
       durableStore: store.harness,
       modelPort: {
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         async turn(req) {
           seenCompactedReq = req
           return makeResponse('Finished after compaction.')

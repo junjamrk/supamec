@@ -58,7 +58,7 @@ function makeSampleRepos(): ReposConfig {
     version: 1,
     defaults: {
       base_branch: 'main',
-      worktree_root: '~/.aiu-spy/worktrees',
+      worktree_root: '~/.supamec/worktrees',
       max_fix_rounds: 2,
       stall_timeout_s: 300,
       pr_create: 'gh pr create --draft --title {{title}} --body-file {{body_file}}',
@@ -280,7 +280,7 @@ describe('SpyDb schema, P2-01 txDepth recovery & Config/Router (P0-02, P0-05)', 
     );
 
     assert.ok(!expandHome('~/test-dir').startsWith('~'));
-    const dir = mkdtempSync(join(tmpdir(), 'aiu-spy-cfg-'));
+    const dir = mkdtempSync(join(tmpdir(), 'supamec-cfg-'));
     try {
       const missingRepos = loadReposConfig(join(dir, 'nonexistent-repos.yaml'));
       assert.equal(missingRepos.version, 1);
@@ -901,7 +901,7 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
   });
 
   it('enforces P1-01/02/03/05/06/08/10/16: multiword PR argv, candidate SHA check, push receipt persistence, revert PR isolation, freshness unavailable, wait anchor, Meego/dispatch checks', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-exec-p1-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-exec-p1-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -1151,7 +1151,7 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
       assert.equal(badMeegoRes.ok, false);
       assert.match(badMeegoRes.error ?? '', /explicit comment/i);
 
-      // P1-10: aiu.dispatch verifies plan_sha and rejects outcome='blocked'
+      // P1-10: task.dispatch verifies plan_sha and rejects outcome='blocked'
       const planFile = join(tmpDir, 'plan.json');
       writeFileSync(planFile, JSON.stringify({ tasks: [] }), 'utf8');
       const planSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
@@ -1165,7 +1165,7 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
             id: 'apply',
             label: '确认委派',
             primary: true,
-            ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }],
+            ops: [{ op: 'task.dispatch', params: { plan_file: planFile, plan_sha: planSha } }],
           },
         ],
       });
@@ -1202,8 +1202,8 @@ describe('ActionExecutor: P0-01 revision binding, P0-02 grants, P0-09 UUID, P1-0
 
 describe('HTTP REST + SSE Server round-trip (P0-01 HTTP 409, P0-02 grant streak, P1-14 ear ended)', () => {
   it('serves static files safely, streams SSE events, enforces 409 on stale execute, and handles /api/ear/status ended:true', async () => {
-    const webDir = mkdtempSync(join(tmpdir(), 'aiu-spy-web-'));
-    writeFileSync(join(webDir, 'index.html'), '<!doctype html><title>AIU-SPY</title>', 'utf8');
+    const webDir = mkdtempSync(join(tmpdir(), 'supamec-web-'));
+    writeFileSync(join(webDir, 'index.html'), '<!doctype html><title>SupaMec</title>', 'utf8');
 
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
@@ -1254,7 +1254,7 @@ describe('HTTP REST + SSE Server round-trip (P0-01 HTTP 409, P0-02 grant streak,
 
       const indexRes = await fetch(`${url}/`);
       assert.equal(indexRes.status, 200);
-      assert.match(await indexRes.text(), /AIU-SPY/);
+      assert.match(await indexRes.text(), /SupaMec/);
 
       const travRes = await fetch(`${url}/%2e%2e/package.json`);
       assert.ok(travRes.status === 403 || travRes.status === 404);
@@ -1741,7 +1741,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
   });
 
   it('enforces P1-01 (refspec push + remote SHA verify), P1-03 (plain PR URL), P1-06 (--user-id & canonical chat_id), P1-08 (meego_mutate.py), P1-10 (dispatch strict JSON/uncertain), P1-11 (mergeJobResult + onChoice failure), P1-12 (concurrent undo + unknown batch undo), P1-16 (Taipei TZ + assignee + preflight), P1-18 & P1-19', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r2-p1-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r2-p1-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -2060,7 +2060,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
       const goodUndo = await executor.undo(meegoRes.ledger_id);
       assert.equal(goodUndo.ok, true);
 
-      // P1-10: aiu.dispatch `uncertain` -> `unknown`, malformed stdout -> `failed`, `applied` -> `ok`
+      // P1-10: task.dispatch `uncertain` -> `unknown`, malformed stdout -> `failed`, `applied` -> `ok`
       const planFile = join(tmpDir, 'plan-r2.json');
       writeFileSync(planFile, JSON.stringify({ requestId: 'r1' }), 'utf8');
       const planSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
@@ -2070,7 +2070,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
         type: 'ready',
         channel: 'decide',
         lines: ['委派1'],
-        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'task.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
       });
       dispatchStdout = JSON.stringify({ outcome: 'uncertain' });
       assert.equal((await executor.execute({ thread_key: d1.thread_key, choice: 'go', payload_sha: d1.payload_sha })).outcome, 'unknown');
@@ -2080,7 +2080,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
         type: 'ready',
         channel: 'decide',
         lines: ['委派2'],
-        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'task.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
       });
       dispatchStdout = '   ';
       assert.equal((await executor.execute({ thread_key: d2.thread_key, choice: 'go', payload_sha: d2.payload_sha })).outcome, 'unknown');
@@ -2090,7 +2090,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
         type: 'ready',
         channel: 'decide',
         lines: ['委派3'],
-        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+        buttons: [{ id: 'go', label: '确认', primary: true, ops: [{ op: 'task.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
       });
       dispatchStdout = JSON.stringify({ outcome: 'applied' });
       assert.equal((await executor.execute({ thread_key: d3.thread_key, choice: 'go', payload_sha: d3.payload_sha })).outcome, 'ok');
@@ -2222,7 +2222,7 @@ describe('Round 2 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R3-04 (atomic upsertIfFingerprintOwned), R3-07 (thrown git freshness -> unavailable + pending release + requireOpen collapse + cancelStalePendingDecisions), R3-22 (legacy calibration migration backfill), R3-23 (verbatim whitespace edit breaks grant streak), R3-31 (can_notify_at freshness & legacy heartbeat downgrade), and R3-32 (serialized canonical Feishu patch queue)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-core1-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r3-core1-'));
     const dbPath = join(tmpDir, 'r3-mig.db');
 
     // R3-22: Build a legacy DB with a calibration.vote-only row wrongly marked record_kind='decision'
@@ -2616,8 +2616,8 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
     }
   });
 
-  it('enforces R3-08 (Meego non-zero uncertain -> unknown), R3-09 (aiu.dispatch non-zero uncertain & exit-0 malformed -> unknown), R3-10 & R3-25 (strict remote verification, explicit --head/--base, strict PR URL/ref parsing), R3-16 (unresolved wait chat_id="" + resolveWaitChatId), R3-21 (409 on executing undo + upsertUndoDescriptor merge), and R3-29 (DST wall-time offset, lark-cli 1.0.50 due formats, structured todo ID)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-core2-'));
+  it('enforces R3-08 (Meego non-zero uncertain -> unknown), R3-09 (task.dispatch non-zero uncertain & exit-0 malformed -> unknown), R3-10 & R3-25 (strict remote verification, explicit --head/--base, strict PR URL/ref parsing), R3-16 (unresolved wait chat_id="" + resolveWaitChatId), R3-21 (409 on executing undo + upsertUndoDescriptor merge), and R3-29 (DST wall-time offset, lark-cli 1.0.50 due formats, structured todo ID)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r3-core2-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -2823,7 +2823,7 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
       meegoBehavior = 'transition_uncertain';
       assert.equal((await executor.execute({ thread_key: m3.thread_key, choice: 'go', payload_sha: m3.payload_sha })).outcome, 'unknown');
 
-      // R3-09: aiu.dispatch non-zero uncertain -> unknown; non-zero failed -> failed; exit 0 malformed -> unknown
+      // R3-09: task.dispatch non-zero uncertain -> unknown; non-zero failed -> failed; exit 0 malformed -> unknown
       const planFile = join(tmpDir, 'plan-r3.json');
       writeFileSync(planFile, JSON.stringify({ tasks: [] }), 'utf8');
       const planSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
@@ -2835,7 +2835,7 @@ describe('Round 3 Codex Review Regression Suite (Core & Server)', () => {
           type: 'ready',
           channel: 'decide',
           lines: [key],
-          buttons: [{ id: 'go', label: '委派', primary: true, ops: [{ op: 'aiu.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
+          buttons: [{ id: 'go', label: '委派', primary: true, ops: [{ op: 'task.dispatch', params: { plan_file: planFile, plan_sha: planSha } }] }],
         });
         return executor.execute({ thread_key: c.thread_key, choice: 'go', payload_sha: c.payload_sha });
       };
@@ -3304,7 +3304,7 @@ describe('Round 4 Codex Review Regression Suite (Core & Server)', () => {
   });
 
   it('enforces R4-07 (Meego status:uncertain vs error), R4-08 (worktree prevalidation, conflicting --head/--base sanitization, thrown remoteHeadSha -> unknown, URL-only gh pr view readback mismatch -> unknown), R4-09 (contradictory JSON vs URL PR number -> unknown), R4-12 (+messages-mget & legacy ou_ waits), R4-20 (impossible date 2026-02-31 rejected before first op), and R4-25 (verbatim untrimmed todo/meego text)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r4-core2-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r4-core2-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -3729,7 +3729,7 @@ describe('Round 5 Codex Review Regression Suite (Core & Server)', () => {
   });
 
   it('enforces R4-07 (uncertain Meego undo persisted & reconciled via check-comment), R4-08 (/usr/local/bin/gh ref stripping, pre-supplied pr_id verification, timed-out push readback), R4-12 (strict message_id equality & anchor-conditioned wait update), and R4-20 (single due normalizer rejecting 2026-11-28T09:30.5Z & keeping 2027-05-06T09:30:00.123Z)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r5-core2-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r5-core2-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -3983,7 +3983,7 @@ describe('Round 5 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 6 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-07 (incomplete check-comment listing keeps undo uncertain), R4-08 (rejects fork head repo bob/shop:fix on acme/shop#7, fails closed on missing origin slug, retains verified PR URL for pr_ready), R4-13 (db.hasQueuedWaitContinuation), R4-18 (db.upsertMeeting persists partial_capture monotonically), and R4-20 (明天16时 normalized in both arg orders & todo.create)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r6-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r6-core-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -4234,7 +4234,7 @@ describe('Round 6 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 7 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (cross-host PR git.corp.example vs github.com rejected with unknown; same enterprise host succeeds & retains host-qualified URL/--repo) and R4-13 (claimWaitContinuation blocks competing continuation while retry job is queued, while allowing same retrying job to reclaim)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r7-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r7-core-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -4374,7 +4374,7 @@ describe('Round 7 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 8 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (full nested namespace path, scheme-relative non-default port preservation, explicit repo_slug conflict rejection against origin) and R4-19 (findPendingMeetingForCapture recovers >2h old active open meetings)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r8-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r8-core-'));
     const db = new SpyDb(':memory:');
     const bus = new EventBus();
     const triggers = defaultTriggersConfig();
@@ -4588,7 +4588,7 @@ describe('Round 8 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 9 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (pre-push repo_slug conflict rejection with 0 push calls, contradictory headRepository.url vs headRepositoryOwner.login rejection, and single-label forge host https://forge/acme/shop/pull/7 verification) and R4-17 (executor fails closed on unverified shared-repo s5_spec PR card with 0 push calls)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r9-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r9-core-'));
     const sharedRepoDir = join(tmpDir, 'shared-repo');
     mkdirSync(sharedRepoDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -4941,7 +4941,7 @@ describe('Round 9 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 10 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08a (fetch vs push origin mismatch & unreadable origin with explicit repo_slug fail before push with 0 pushCalls; single-label repo_slug="forge/acme/shop" matches origin), R4-08b (REST API url vs html_url conflict rejected & GHE /api/v3/repos/acme/shop accepted), and R4-17a (routing drift on shared repo still blocks unverified push with 0 pushCalls)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r10-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r10-core-'));
     const sharedRepoDir = join(tmpDir, 'shared-repo');
     const movedRepoDir = join(tmpDir, 'other-repo');
     mkdirSync(sharedRepoDir, { recursive: true });
@@ -5367,7 +5367,7 @@ describe('Round 10 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 11 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08a (multi-URL --push --all mismatch & unreadable worktree with readable parent fail before push with 0 pushCalls), R4-08b (GHE top-level REST url + html_url succeeds using browser URL; real forge.example/repos/acme/shop namespace preserved), and R4-08c (head.repo.clone_url conflict & headRefOid vs head.sha conflict rejected as unknown)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r11-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r11-core-'));
     const parentRepoDir = join(tmpDir, 'parent-repo');
     const worktreeDir = join(tmpDir, 'worktree-dir');
     mkdirSync(parentRepoDir, { recursive: true });
@@ -5750,7 +5750,7 @@ describe('Round 11 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 12 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08a (real Git subdirectory without own .git fails closed via --show-toplevel BEFORE push), R4-08b (svn_url mismatch, unparseable 1-segment clone_url, head.label branch/owner conflict, and conflicting PR number aliases fail closed), and R4-08c (API-only readback preserves browser URL and NEVER passes REST API URL to gh pr view/ready)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r12-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r12-core-'));
     const realParentRepo = join(tmpDir, 'real-parent-repo');
     const ordinarySubdir = join(realParentRepo, 'sub-no-git');
     const mockWorktreeDir = join(tmpDir, 'mock-worktree');
@@ -6243,7 +6243,7 @@ describe('Round 12 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 13 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08a (supplied fork browser URL and fork API URL fail closed BEFORE push/view/ready), R4-08b (base.label owner mismatch without base.repo object, array-valued head.repo.clone_url, and outer number vs nested data.number fail closed), and R4-08c (custom pr-adapter ready --url {{pr_url}} receives full verified API URL instead of bare "7")', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r13-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r13-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -6657,7 +6657,7 @@ describe('Round 13 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 14 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08a (1-segment browser html_url + valid API url rejected; baseRepositoryOwner.login="fork" without base.repo rejected), R4-08b (conflicting outer pr_id="PR-A" vs data.pr_id="PR-B" rejected; supplied "PR-A" vs readback pr_id="PR-B" rejected), and R4-08c (number-only PR 7 with custom pr-adapter ready --url {{pr_url}} passes ["ready","--url","7"] instead of empty string)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r14-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r14-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -7019,7 +7019,7 @@ describe('Round 14 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 15 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08a (opaque PR-A readback still rejects number=7 vs /pull/8 AND supplied /pull/8 vs readback number=7) and R4-08b (GitLab global merge_request_id=813 + project-local merge_request_iid=7 succeeds with pr_id="7", while merge_request_id=813 alone without iid/url fails closed as unknown)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r15-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r15-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -7285,7 +7285,7 @@ describe('Round 15 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 16 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (supplied PR URL .../pull/8 with opaque PR-A readback lacking number/url fails closed as unknown while pure opaque PR-A without URL and bound PR-A+number=8 succeed; GitLab { merge_request_id: 813, iid: 7 } without URL succeeds with ready --url 7 while bare Issue { id: 900, iid: 7 } and { merge_request_id: 813 } alone fail closed)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r16-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r16-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -7600,7 +7600,7 @@ describe('Round 16 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 17 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (plain Issue { id: 900, iid: 7 } fails closed on readback too; Issue creation payload with object_kind/issue_type/single target_branch fails closed; valid GitLab MR { merge_request_id: 813, iid: 7 } and { id: 813, iid: 7, source_branch, target_branch } succeed with ready --url 7)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r17-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r17-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -7933,7 +7933,7 @@ describe('Round 17 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 18 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (__typename="Issue" fails closed on BOTH creation and readback even alongside number=7; object_kind="merge_request" and __typename="MergeRequest" with id=813, iid=7 succeed on BOTH creation and readback with ready --url 7)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r18-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r18-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -8162,7 +8162,7 @@ describe('Round 18 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 19 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (separator-free kind normalization rejects type="TestCase" and "WorkItem" even with number=7; GraphQL Query envelope wrapping merge_request succeeds on BOTH creation and readback while wrapper __typename="Issue" and unwrapped data.__typename="Query" fail closed)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r19-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r19-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -8433,7 +8433,7 @@ describe('Round 19 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 20 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 (strict entity allowlist rejects type="TestSuite" and kind="Deployment" on creation & readback; wrapper-only iid on Query envelope wrapping merge_request fails closed on creation & readback; valid nested merge_request iid and entity type="MergeRequest" succeed with ready --url 7)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r20-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r20-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -8722,7 +8722,7 @@ describe('Round 20 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 21 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 single-entity binding (wrapper-only URL on Query envelope, sibling merge_request + pull_request entities, and wrapper-only verification metadata all fail closed on creation & readback; URL + metadata co-located on data.merge_request succeeds)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r21-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r21-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -8967,7 +8967,7 @@ describe('Round 21 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 22 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces unified R4-08 single-entity binding (sibling data.url beside root merge_request AND reverse split root MergeRequest + data.url fail closed on creation & readback; sibling data.__typename="Query" + complete root merge_request succeeds)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r22-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r22-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -9184,7 +9184,7 @@ describe('Round 22 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 23 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 entity-origin provider ID binding (sibling data.node_id rejected, entity merge_request.node_id accepted) AND corroborating Query wrapper repo alongside complete data MR (matching repo accepted, conflicting repo rejected)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r23-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r23-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -9473,7 +9473,7 @@ describe('Round 23 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 24 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces symmetric R4-08 entity resolution (rejects two explicitly typed MRs on root+data or root+merge_request and distinct-ID untyped dual metadata; accepts complete root MR + corroborating data Query repo while rejecting conflicting data repo)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r24-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r24-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -9742,7 +9742,7 @@ describe('Round 24 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 25 Codex Review Regression Suite (Core & Server)', () => {
   it('enforces R4-08 distinct-ID guard across mixed typed/untyped root+data and nested merge_request objects while preserving same-ID / explicit-wrapper Query controls', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r25-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r25-core-'));
     const worktreeDir = join(tmpDir, 'worktree');
     mkdirSync(worktreeDir, { recursive: true });
     const db = new SpyDb(':memory:');
@@ -9965,7 +9965,7 @@ describe('Round 25 Codex Review Regression Suite (Core & Server)', () => {
 
 describe('Round 27 Codex Review Regression Suite (Core, DB, Server & LaunchAgent)', () => {
   it('enforces R27 P1-8 (startup recovery reconciles stranded undoing descriptors to uncertain/unknown and unblocks subsequent undo), P1-13 (/api/health exposes configured meeting.apps), P1-14 (listCards keeps open decision cards ahead of >200 done cards), and P1-15 (renderLaunchAgentPlist generates portable paths)', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r27-core-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-r27-core-'));
     const db = new SpyDb(join(tmpDir, 'state.db'));
     try {
       const bus = new EventBus();
@@ -10136,13 +10136,13 @@ describe('Round 27 Codex Review Regression Suite (Core, DB, Server & LaunchAgent
         }) => { xml: string };
       };
       const rendered = renderLaunchAgentPlist({
-        repoRoot: '/opt/alice/aiu-spy-checkout',
-        stateDir: '/Users/alice/.aiu-spy',
+        repoRoot: '/opt/alice/supamec-checkout',
+        stateDir: '/Users/alice/.supamec',
         nodeBin: '/Users/alice/.fnm/node-v24/bin/node',
       });
       assert.equal(rendered.xml.includes('/Users/bytedance'), false, 'R27 P1-15: rendered plist MUST NOT contain hardcoded author paths');
-      assert.match(rendered.xml, /\/opt\/alice\/aiu-spy-checkout\/engine\/dist\/src\/main\.js/);
-      assert.match(rendered.xml, /\/Users\/alice\/\.aiu-spy\/logs\/engine\.stdout\.log/);
+      assert.match(rendered.xml, /\/opt\/alice\/supamec-checkout\/engine\/dist\/src\/main\.js/);
+      assert.match(rendered.xml, /\/Users\/alice\/\.supamec\/logs\/engine\.stdout\.log/);
       assert.match(rendered.xml, /\/Users\/alice\/\.fnm\/node-v24\/bin\/node/);
 
       // 5. Operational Readiness: `initStateDir` & `runDoctorSync` non-destructive bootstrap & validation
@@ -10185,7 +10185,7 @@ describe('Round 27 Codex Review Regression Suite (Core, DB, Server & LaunchAgent
         'warn',
         'seeded example triggers.yaml surfaces warn for human placeholder IDs (ou_xxx / oc_alert_xxx)',
       );
-      assert.match(formatDoctorReport(postInitReport), /AIU-SPY Doctor/);
+      assert.match(formatDoctorReport(postInitReport), /SupaMec Doctor/);
 
       // Corrupt YAML -> `runDoctorSync` reports hard `fail` (`ok === false`)
       writeFileSync(join(docHome, 'repos.yaml'), 'version: "not-a-number"\n', 'utf8');

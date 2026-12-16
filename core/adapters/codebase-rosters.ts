@@ -23,7 +23,7 @@ async function openSession():Promise<RosterSession> {
     import('@modelcontextprotocol/sdk/client/index.js'),import('@modelcontextprotocol/sdk/client/stdio.js'),import('@modelcontextprotocol/sdk/types.js')])
   const classify=(error:unknown)=>error instanceof McpError && error.code===ErrorCode.RequestTimeout ?
     {kind:'timeout' as const,message:'Codebase request timed out'} : unavailable()
-  const client=new Client({name:'aiu-spy-codebase-read',version:'1'})
+  const client=new Client({name:'supamec-codebase-read',version:'1'})
   const env=buildCodebaseRosterChildEnv(process.env)
   const transport=new StdioClientTransport({command:'bytedcli',
     args:['--no-auto-upgrade','mcp','--allow-domains','codebase','--load-mode','lazy','--max-response-buffer-mib','8'],

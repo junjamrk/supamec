@@ -4,7 +4,7 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import type { LanguageModelV4, ProviderV4 } from '@ai-sdk/provider';
 import { createProviderRegistry, customProvider, wrapLanguageModel } from 'ai';
-import { AiuGatewayProviderAdapter } from './adapters/aiu-gateway.js';
+import { LocalGatewayProviderAdapter } from './adapters/local-gateway.js';
 import type {
   DeclarativeSdkProviderConfig,
   LogicalModelRole,
@@ -81,7 +81,7 @@ function readDynamicSecret(
 
 /**
  * Transparently aggregates an SSE `/v1/responses` payload into a standard OpenAI Responses JSON
- * body when an upstream gateway (like `aiu-gateway`) streams SSE even for non-streaming requests.
+ * body when an upstream gateway (like `local-gateway`) streams SSE even for non-streaming requests.
  */
 async function aggregateSseResponsesBodyIfNeeded(
   response: Response,
@@ -162,7 +162,7 @@ async function aggregateSseResponsesBodyIfNeeded(
 }
 
 export interface LanguageModelHubOptions {
-  aiuGateway?: AiuGatewayProviderAdapter;
+  localGateway?: LocalGatewayProviderAdapter;
   declarativeProviders?: DeclarativeSdkProviderConfig[];
   fetchImpl?: typeof fetch;
   budgetLimits?: Partial<ModelBudgetLimits>;
@@ -173,13 +173,13 @@ export interface LanguageModelHubOptions {
 /**
  * Extensible Model Plane built on Vercel AI SDK (`ai` + `@ai-sdk/*`, OpenCode `provider.ts` pattern).
  *
- * - Supports `aiu-gateway` as a standard plug-in provider (dynamic PID discovery + `0600` key rotation).
+ * - Supports `local-gateway` as a standard plug-in provider (dynamic PID discovery + `0600` key rotation).
  * - Supports zero-code declarative providers (`openai`, `openai-compatible` for Ark/DeepSeek/OpenRouter/Ollama, `anthropic`).
  * - Supports programmatic registration of any `@ai-sdk/provider` `ProviderV4` or custom `LanguageModelV4`.
  * - Wraps every resolved model with budget circuit-breaker + telemetry middleware.
  */
 export class LanguageModelHub {
-  private readonly aiuGateway: AiuGatewayProviderAdapter;
+  private readonly localGateway: LocalGatewayProviderAdapter;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly onTelemetry?: (event: ModelCallTelemetryEvent) => void;
@@ -193,7 +193,7 @@ export class LanguageModelHub {
   private outputTokensToday = 0;
 
   constructor(opts: LanguageModelHubOptions = {}) {
-    this.aiuGateway = opts.aiuGateway ?? new AiuGatewayProviderAdapter({ fetchImpl: opts.fetchImpl });
+    this.localGateway = opts.localGateway ?? new LocalGatewayProviderAdapter({ fetchImpl: opts.fetchImpl });
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.now = opts.now ?? (() => Date.now());
     this.onTelemetry = opts.onTelemetry;
@@ -210,8 +210,8 @@ export class LanguageModelHub {
     }
   }
 
-  getAiuGatewayAdapter(): AiuGatewayProviderAdapter {
-    return this.aiuGateway;
+  getLocalGatewayAdapter(): LocalGatewayProviderAdapter {
+    return this.localGateway;
   }
 
   setBudgetLimits(limits: Partial<ModelBudgetLimits>): void {
@@ -281,7 +281,7 @@ export class LanguageModelHub {
     });
   }
 
-  /** Register a declarative AI SDK provider (`openai`, `openai-compatible`, `anthropic`, `aiu-gateway`). */
+  /** Register a declarative AI SDK provider (`openai`, `openai-compatible`, `anthropic`, `local-gateway`). */
   registerDeclarativeProvider(config: DeclarativeSdkProviderConfig): void {
     if (!config.enabled) {
       this.declarativeConfigs.delete(config.id.toLowerCase());
@@ -296,30 +296,30 @@ export class LanguageModelHub {
   }
 
   listRegisteredProviderIds(): string[] {
-    const ids = new Set<string>(['aiu-gateway', 'openai', 'anthropic']);
+    const ids = new Set<string>(['local-gateway', 'openai', 'anthropic']);
     for (const k of this.declarativeConfigs.keys()) ids.add(k);
     for (const k of this.customProviders.keys()) ids.add(k);
     return [...ids];
   }
 
-  private buildAiuGatewayProvider(): ProviderV4 {
+  private buildLocalGatewayProvider(): ProviderV4 {
     const gwFetch: typeof fetch = async (input, init) => {
-      const dynamicKey = this.aiuGateway.readRuntimeApiKey() ?? '';
+      const dynamicKey = this.localGateway.readRuntimeApiKey() ?? '';
       const headers = new Headers(init?.headers);
       if (dynamicKey) {
         headers.set('Authorization', `Bearer ${dynamicKey}`);
       }
       if (!headers.has('x-openai-actor-authorization')) {
-        headers.set('x-openai-actor-authorization', 'aiu');
+        headers.set('x-openai-actor-authorization', 'supamec');
       }
       const res = await this.fetchImpl(input, { ...init, headers });
       return aggregateSseResponsesBodyIfNeeded(res, init?.body);
     };
 
-    const baseURL = this.aiuGateway.resolveBaseUrl();
+    const baseURL = this.localGateway.resolveBaseUrl();
     const openai = createOpenAI({
       baseURL,
-      apiKey: 'aiu-dynamic-runtime-key',
+      apiKey: 'smc-dynamic-runtime-key',
       fetch: gwFetch,
     });
 
@@ -335,8 +335,8 @@ export class LanguageModelHub {
   }
 
   private buildDeclarativeProvider(cfg: DeclarativeSdkProviderConfig): ProviderV4 {
-    if (cfg.kind === 'aiu-gateway') {
-      return this.buildAiuGatewayProvider();
+    if (cfg.kind === 'local-gateway') {
+      return this.buildLocalGatewayProvider();
     }
 
     const dynamicFetch: typeof fetch = async (input, init) => {
@@ -399,7 +399,7 @@ export class LanguageModelHub {
   /** Build a live Vercel AI SDK `ProviderRegistry` combining built-in, declarative, and custom providers. */
   buildRegistry() {
     const providers: Record<string, ProviderV4> = {
-      'aiu-gateway': this.buildAiuGatewayProvider(),
+      'local-gateway': this.buildLocalGatewayProvider(),
       openai: createOpenAI({ fetch: this.fetchImpl }),
       anthropic: createAnthropic({ fetch: this.fetchImpl }),
     };

@@ -1497,7 +1497,7 @@ rl.on('line', (line) => {
         assert.equal(list.status, 200);
         const sessList = list.json.sessions as Array<{ session_key: string }>;
         assert.equal(sessList[0]?.session_key, 'chief');
-        // AIU-SPY 3.0: default /api/sessions returns Agent Sessions only; raw lark:* requires include_channels=1
+        // SupaMec 3.0: default /api/sessions returns Agent Sessions only; raw lark:* requires include_channels=1
         assert.ok(!sessList.some((s) => s.session_key === 'lark:oc_api_test'));
 
         const listWithChannels = await dispatchHttp('GET', '/api/sessions?filter=all&include_channels=1');

@@ -76,7 +76,7 @@ export const OP_WHITELIST: ReadonlySet<OpType> = new Set<OpType>([
   'memory.apply_style',
   'memory.update',
   'grant.offer',
-  'aiu.dispatch',
+  'task.dispatch',
   'job.choose',
   'job.resume',
   'card.dismiss',
@@ -2832,7 +2832,7 @@ export class ActionExecutor {
     this.repos = deps.repos;
     this.reposConfigPath = deps.reposConfigPath;
     this.stateDir = expandHome(deps.stateDir ?? getDefaultStateDir());
-    this.vendorDir = deps.vendorDir ?? join(process.cwd(), 'vendor', 'aiu');
+    this.vendorDir = deps.vendorDir ?? join(process.cwd(), 'vendor', 'integrations');
     this.meegoMutateScriptPath = deps.meegoMutateScriptPath ?? resolveDefaultMeegoMutateScript();
     this.runner = deps.runner;
     this.worktree = deps.worktree;
@@ -3030,7 +3030,7 @@ export class ActionExecutor {
       }
       case 'git.draft_pr':
       case 'git.push_pr': {
-        const pinnedTitle = String(p.title ?? card.lines[0] ?? `AIU-SPY: ${card.thread_key}`);
+        const pinnedTitle = String(p.title ?? card.lines[0] ?? `SupaMec: ${card.thread_key}`);
         const effectiveTitle = editedTitle !== undefined && editedTitle.length > 0 ? editedTitle : pinnedTitle;
         const pinnedBody = String(p.body ?? card.detail.spec_markdown ?? card.lines.join('\n'));
         const effectiveBody = editedDraft !== undefined ? editedDraft : pinnedBody;
@@ -3196,18 +3196,18 @@ export class ActionExecutor {
           }
           break;
         }
-        case 'aiu.dispatch': {
+        case 'task.dispatch': {
           const planFile = String(p.plan_file ?? card.detail.dispatch_plan_file ?? '').trim();
           const planSha = String(p.plan_sha ?? card.detail.dispatch_plan_sha ?? '').trim();
           if (!planFile || !planSha) {
-            throw new Error('aiu.dispatch requires plan_file and plan_sha');
+            throw new Error('task.dispatch requires plan_file and plan_sha');
           }
           if (!existsSync(planFile)) {
-            throw new Error(`aiu.dispatch plan_file not found: ${planFile}`);
+            throw new Error(`task.dispatch plan_file not found: ${planFile}`);
           }
           const actualSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
           if (actualSha !== planSha) {
-            throw new Error(`aiu.dispatch plan_sha mismatch: expected ${planSha}, got ${actualSha}`);
+            throw new Error(`task.dispatch plan_sha mismatch: expected ${planSha}, got ${actualSha}`);
           }
           break;
         }
@@ -5183,7 +5183,7 @@ export class ActionExecutor {
         const expectedHeadSha = String(
           p.head_sha ?? card.detail.candidate_sha ?? card.detail.freshness?.candidate_sha ?? '',
         );
-        const title = resolvedStrs.title?.effective ?? String(p.title ?? card.lines[0] ?? `AIU-SPY: ${card.thread_key}`);
+        const title = resolvedStrs.title?.effective ?? String(p.title ?? card.lines[0] ?? `SupaMec: ${card.thread_key}`);
         const body = resolvedStrs.body?.effective ?? String(p.body ?? card.detail.spec_markdown ?? card.lines.join('\n'));
 
         if (!branch || !expectedHeadSha) {
@@ -5357,7 +5357,7 @@ export class ActionExecutor {
           claim_status: 'executing',
         });
 
-        const tempDir = mkdtempSync(join(tmpdir(), 'aiu-spy-pr-'));
+        const tempDir = mkdtempSync(join(tmpdir(), 'supamec-pr-'));
         const bodyFile = join(tempDir, 'pr-body.md');
 
         try {
@@ -5672,7 +5672,7 @@ export class ActionExecutor {
           p.base_branch ?? card.detail.base_branch ?? this.repos.defaults.base_branch,
         );
         const revertBranch = `spy/revert-${commit.slice(0, 8)}-${this.now() % 100000}`;
-        const tempRoot = mkdtempSync(join(tmpdir(), 'aiu-spy-revert-'));
+        const tempRoot = mkdtempSync(join(tmpdir(), 'supamec-revert-'));
         const tempWtPath = join(tempRoot, 'wt');
         const bodyFile = join(tempRoot, 'revert-pr-body.md');
 
@@ -6121,27 +6121,27 @@ export class ActionExecutor {
         };
       }
 
-      case 'aiu.dispatch': {
+      case 'task.dispatch': {
         // P1-10 & R3-09: ALWAYS decode stdout JSON BEFORE checking `exitCode === 0`!
         // Preserve `{ outcome: 'uncertain' }` as `unknown` at ANY exit code; treat exit 0 with
         // malformed/missing authoritative receipt as `unknown` (post-write ambiguity, NOT `ok` or `failed`)!
         const planFile = String(p.plan_file ?? card.detail.dispatch_plan_file ?? '').trim();
         const planSha = String(p.plan_sha ?? card.detail.dispatch_plan_sha ?? '').trim();
         if (!planFile || !planSha) {
-          throw new Error('aiu.dispatch requires plan_file and plan_sha');
+          throw new Error('task.dispatch requires plan_file and plan_sha');
         }
         if (!existsSync(planFile)) {
-          throw new Error(`aiu.dispatch plan_file not found: ${planFile}`);
+          throw new Error(`task.dispatch plan_file not found: ${planFile}`);
         }
         const actualSha = createHash('sha256').update(readFileSync(planFile)).digest('hex');
         if (actualSha !== planSha) {
-          throw new Error(`aiu.dispatch plan_sha mismatch: expected ${planSha}, got ${actualSha}`);
+          throw new Error(`task.dispatch plan_sha mismatch: expected ${planSha}, got ${actualSha}`);
         }
         const script = join(
           this.vendorDir,
           'task-ops',
           'skills',
-          'aiu-task-operations',
+          'task-operations',
           'scripts',
           'dispatch.mjs',
         );
@@ -6150,7 +6150,7 @@ export class ActionExecutor {
           cwd: typeof p.cwd === 'string' ? p.cwd : undefined,
         });
         if (res.timedOut) {
-          throw new UnknownOutcomeError('aiu.dispatch timed out', {
+          throw new UnknownOutcomeError('task.dispatch timed out', {
             plan_file: planFile,
             plan_sha: planSha,
             timedOut: true,
@@ -6159,7 +6159,7 @@ export class ActionExecutor {
         const parsed = parseStrictJsonObject(res.stdout);
         const outcome = typeof parsed?.outcome === 'string' ? parsed.outcome.trim().toLowerCase() : '';
         if (outcome === 'uncertain' || parsed?.uncertain === true) {
-          throw new UnknownOutcomeError('aiu.dispatch returned uncertain outcome', {
+          throw new UnknownOutcomeError('task.dispatch returned uncertain outcome', {
             plan_file: planFile,
             plan_sha: planSha,
             exit_code: res.code,
@@ -6169,19 +6169,19 @@ export class ActionExecutor {
         }
         if (res.code !== 0) {
           throw new Error(
-            `aiu.dispatch failed (exit ${res.code}${outcome ? `, outcome=${outcome}` : ''}): ${
+            `task.dispatch failed (exit ${res.code}${outcome ? `, outcome=${outcome}` : ''}): ${
               parsed?.summary ? String(parsed.summary) : (res.stderr || res.stdout).trim().slice(0, 300)
             }`,
           );
         }
         if (DISPATCH_EXPLICIT_FAILURE_OUTCOMES.has(outcome)) {
           throw new Error(
-            `aiu.dispatch rejected with outcome=${outcome}${parsed?.summary ? `: ${String(parsed.summary)}` : ''}`,
+            `task.dispatch rejected with outcome=${outcome}${parsed?.summary ? `: ${String(parsed.summary)}` : ''}`,
           );
         }
         if (!parsed || !DISPATCH_SUCCESS_OUTCOMES.has(outcome)) {
           throw new UnknownOutcomeError(
-            `aiu.dispatch exited 0 without an authoritative success receipt (outcome=${outcome || '(missing)'})`,
+            `task.dispatch exited 0 without an authoritative success receipt (outcome=${outcome || '(missing)'})`,
             {
               plan_file: planFile,
               plan_sha: planSha,

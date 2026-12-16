@@ -165,10 +165,10 @@ final class StateProbe {
         return minIdle.isFinite && minIdle < 1e9 ? minIdle : 0
     }
 
-    /// Reads `~/.aiu-spy/state/focus` (trimmed, defaults to empty string).
+    /// Reads `~/.supamec/state/focus` (trimmed, defaults to empty string).
     private static func readFocusFile() -> String {
         let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".aiu-spy/state/focus")
+            .appendingPathComponent(".supamec/state/focus")
         guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
             return ""
         }

@@ -25,7 +25,7 @@ export function readTransport(settings: {account:string, home:string, python:str
 
 export function acquireAccountFeed(identity:string) {
   if (process.platform==='darwin' && process.getuid) {
-    const result=spawnSync('/bin/launchctl',['print','gui/'+process.getuid()+'/com.aiu-spy.engine'],{stdio:'ignore',timeout:2000})
+    const result=spawnSync('/bin/launchctl',['print','gui/'+process.getuid()+'/com.supamec.engine'],{stdio:'ignore',timeout:2000})
     if (result.error || result.status===null) throw Error('Unable to check the original Spy listener')
     if (result.status===0) throw Error('The original Spy listener is configured')
   }

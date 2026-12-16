@@ -203,8 +203,8 @@ function sensitiveBlockedRoots(): string[] {
     resolve(home, '.aws'),
     resolve(home, '.config', 'gh'),
     resolve(home, '.superagent'),
-    resolve(home, '.codex', 'aiu-app-home'),
-    resolve(home, '.local', 'share', 'aiu', 'data', 'gateway'),
+    resolve(home, '.codex', 'gateway-home'),
+    resolve(home, '.local', 'share', 'local-gateway', 'data', 'gateway'),
   ]
 }
 

@@ -20,9 +20,9 @@ export function renderLaunchAgentPlist(opts = {}) {
   const repoRoot = resolve(opts.repoRoot ?? REPO_ROOT);
   const stateDir = resolve(
     opts.stateDir ??
-      (process.env.AIU_SPY_HOME?.trim()
-        ? process.env.AIU_SPY_HOME.trim().replace(/^~(?=\/|$)/, homedir())
-        : join(homedir(), '.aiu-spy')),
+      (process.env.SUPAMEC_HOME?.trim()
+        ? process.env.SUPAMEC_HOME.trim().replace(/^~(?=\/|$)/, homedir())
+        : join(homedir(), '.supamec')),
   );
   const nodeBin = resolve(opts.nodeBin ?? process.execPath);
   const nodeDir = dirname(nodeBin);
@@ -48,7 +48,7 @@ export function renderLaunchAgentPlist(opts = {}) {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.aiu-spy.engine</string>
+  <string>com.supamec.engine</string>
   <key>ProgramArguments</key>
   <array>
     <string>${xmlEscape(nodeBin)}</string>
@@ -66,7 +66,7 @@ export function renderLaunchAgentPlist(opts = {}) {
   <string>${xmlEscape(stderrLog)}</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>AIU_SPY_HOME</key>
+    <key>SUPAMEC_HOME</key>
     <string>${xmlEscape(stateDir)}</string>
     <key>PATH</key>
     <string>${xmlEscape(pathEnv)}</string>
@@ -82,7 +82,7 @@ const isDirect =
   Boolean(process.argv[1]) && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
 
 if (isDirect) {
-  let outPath = join(REPO_ROOT, 'launchd', 'com.aiu-spy.engine.plist');
+  let outPath = join(REPO_ROOT, 'launchd', 'com.supamec.engine.plist');
   let stateDir;
   let noMkdir = false;
   const argv = process.argv.slice(2);
@@ -106,6 +106,6 @@ if (isDirect) {
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, rendered.xml, 'utf8');
   if (!noMkdir) {
-    process.stdout.write(`[launchd:render] wrote ${outPath} (AIU_SPY_HOME=${rendered.stateDir})\n`);
+    process.stdout.write(`[launchd:render] wrote ${outPath} (SUPAMEC_HOME=${rendered.stateDir})\n`);
   }
 }

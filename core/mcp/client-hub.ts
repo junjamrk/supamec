@@ -1,4 +1,6 @@
+import { lookup as dnsLookupCallback } from 'node:dns'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -7,7 +9,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { ToolListChangedNotificationSchema, type Tool as McpRemoteTool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
-import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../chief/tools.ts'
+import type { ChiefToolContext, McpShapeTool } from '../chief/tools.ts'
 import type { HarnessLoopTool } from '../harness/agent-loop.ts'
 import {
   isSensitivityPermitted,
@@ -16,6 +18,7 @@ import {
   type ToolReplayPolicy,
 } from '../harness/schema.ts'
 import type { HarnessTool, HarnessToolContext, HarnessToolset } from '../harness/tools.ts'
+import type { PolicyGatePort } from '../ports.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import {
   buildSeatbeltProfile,
@@ -23,8 +26,15 @@ import {
   sanitizeChildEnv,
   type SandboxBinaryResolver,
 } from '../runtime/sandbox.ts'
+import type { SecretVault } from '../security/vault.ts'
+import {
+  ToolPolicyBlockedError,
+  type RegisteredTool,
+  type SensitivityLevel,
+  type ToolExecutionContext,
+} from '../tools/registry.ts'
 
-export const DEFAULT_MCP_HUB_CONFIG_PATH = join(homedir(), '.aiu-spy', 'v2', 'mcp.json')
+export const DEFAULT_MCP_HUB_CONFIG_PATH = join(homedir(), '.supamec', 'v2', 'mcp.json')
 
 const sensitivitySchema = z.enum(['normal', 'unknown', 'l4'])
 const replaySchema = z.enum(['safe', 'unsafe'])
@@ -36,9 +46,11 @@ export const mcpStdioServerConfigSchema = z.object({
   args: z.array(z.string()).default([]),
   cwd: z.string().trim().min(1).optional(),
   env: z.record(z.string(), z.string()).default({}),
+  envSecretRefs: z.record(z.string(), z.string()).optional(),
   proxyEnv: z.record(z.string(), z.string()).optional(),
-  sandbox: sandboxModeSchema.default('none'),
+  sandbox: sandboxModeSchema.default('seatbelt'),
   readOnly: z.boolean().default(true),
+  allowNetwork: z.boolean().default(false),
   workBrainDir: z.string().trim().min(1).optional(),
   homeDir: z.string().trim().min(1).optional(),
   enabled: z.boolean().default(true),
@@ -56,11 +68,23 @@ export const mcpStdioServerConfigSchema = z.object({
   ).optional(),
 }).strict()
 
+export const mcpOAuthConfigSchema = z.object({
+  tokenUrl: z.string().url(),
+  clientId: z.string().trim().min(1),
+  clientSecretRef: z.string().trim().min(1).optional(),
+  scopes: z.array(z.string().trim().min(1)).default([]),
+}).strict()
+
+export type McpOAuthConfig = z.infer<typeof mcpOAuthConfigSchema>
+
 export const mcpHttpServerConfigSchema = z.object({
   transport: z.literal('streamable-http').optional(),
   url: z.string().url(),
   headers: z.record(z.string(), z.string()).default({}),
   bearerToken: z.string().min(1).optional(),
+  vaultSecretRef: z.string().trim().min(1).optional(),
+  oauth: mcpOAuthConfigSchema.optional(),
+  allowLoopback: z.boolean().default(false),
   enabled: z.boolean().default(true),
   sensitivityCeiling: sensitivitySchema.default('normal'),
   replay: replaySchema.default('unsafe'),
@@ -90,9 +114,11 @@ export interface NormalizedMcpStdioServerConfig {
   args: string[]
   cwd?: string
   env: Record<string, string>
+  envSecretRefs?: Record<string, string>
   proxyEnv?: Record<string, string>
   sandbox: 'none' | 'seatbelt' | 'srt'
   readOnly: boolean
+  allowNetwork?: boolean
   workBrainDir?: string
   homeDir?: string
   enabled: boolean
@@ -113,6 +139,9 @@ export interface NormalizedMcpHttpServerConfig {
   url: string
   headers: Record<string, string>
   bearerToken?: string
+  vaultSecretRef?: string
+  oauth?: McpOAuthConfig
+  allowLoopback?: boolean
   enabled: boolean
   sensitivityCeiling: SensitivityLevel
   replay: ToolReplayPolicy
@@ -161,6 +190,9 @@ function normalizeServerEntry(id: string, raw: unknown): NormalizedMcpServerConf
       url: parsed.url,
       headers: parsed.headers,
       ...(parsed.bearerToken ? { bearerToken: parsed.bearerToken } : {}),
+      ...(parsed.vaultSecretRef ? { vaultSecretRef: parsed.vaultSecretRef } : {}),
+      ...(parsed.oauth ? { oauth: parsed.oauth } : {}),
+      allowLoopback: parsed.allowLoopback,
       enabled: parsed.enabled,
       sensitivityCeiling: parsed.sensitivityCeiling,
       replay: parsed.replay,
@@ -177,9 +209,11 @@ function normalizeServerEntry(id: string, raw: unknown): NormalizedMcpServerConf
     args: parsed.args,
     ...(parsed.cwd ? { cwd: parsed.cwd } : {}),
     env: parsed.env,
+    ...(parsed.envSecretRefs ? { envSecretRefs: parsed.envSecretRefs } : {}),
     ...(parsed.proxyEnv ? { proxyEnv: parsed.proxyEnv } : {}),
     sandbox: parsed.sandbox,
     readOnly: parsed.readOnly,
+    allowNetwork: parsed.allowNetwork,
     ...(parsed.workBrainDir ? { workBrainDir: parsed.workBrainDir } : {}),
     ...(parsed.homeDir ? { homeDir: parsed.homeDir } : {}),
     enabled: parsed.enabled,
@@ -229,6 +263,7 @@ export function buildMcpStdioSpawnSpec(
   opts: {
     baseEnv?: NodeJS.ProcessEnv
     binaryResolver?: SandboxBinaryResolver
+    vault?: SecretVault
   } = {},
 ): McpStdioSpawnSpec {
   const cwd = resolve(config.cwd ?? process.cwd())
@@ -241,20 +276,29 @@ export function buildMcpStdioSpawnSpec(
     }
   }
 
+  const resolvedEnvSecrets: Record<string, string> = {}
+  if (config.envSecretRefs && opts.vault) {
+    for (const [envKey, vaultKey] of Object.entries(config.envSecretRefs)) {
+      const secret = opts.vault.getSecret(vaultKey)
+      if (secret !== null) resolvedEnvSecrets[envKey] = secret
+    }
+  }
+
   const cleanupDirs: string[] = []
 
   if (config.sandbox === 'srt') {
-    const tempDir = mkdtempSync(join(tmpdir(), `aiu-mcp-srt-${config.id}-`))
+    const tempDir = mkdtempSync(join(tmpdir(), `smc-mcp-srt-${config.id}-`))
     cleanupDirs.push(tempDir)
     const srtSpec = buildSrtSandboxSpec({
       cwd,
       homeDir: config.homeDir,
       workBrainDir: config.workBrainDir,
       allowWrite: !config.readOnly,
+      ...(config.allowNetwork ? {} : { extraDeniedDomains: ['*'] }),
       sandboxTier: 'srt',
       sessionTmpDir: tempDir,
       runtimeId: `mcp:${config.id}`,
-      envAllowlist: { ...config.env, ...proxyOverlay },
+      envAllowlist: { ...config.env, ...resolvedEnvSecrets, ...proxyOverlay },
       baseEnv,
       binaryResolver: opts.binaryResolver,
     })
@@ -271,7 +315,7 @@ export function buildMcpStdioSpawnSpec(
 
   const env = sanitizeChildEnv({
     baseEnv,
-    envAllowlist: { ...config.env, ...proxyOverlay },
+    envAllowlist: { ...config.env, ...resolvedEnvSecrets, ...proxyOverlay },
     runtimeId: `mcp:${config.id}`,
     tier: config.readOnly ? 'seatbelt_ro' : 'seatbelt_rw',
   })
@@ -285,7 +329,7 @@ export function buildMcpStdioSpawnSpec(
         detail: '/usr/bin/sandbox-exec not available for MCP stdio seatbelt wrapper',
       })
     }
-    const tempDir = mkdtempSync(join(tmpdir(), `aiu-mcp-sb-${config.id}-`))
+    const tempDir = mkdtempSync(join(tmpdir(), `smc-mcp-sb-${config.id}-`))
     cleanupDirs.push(tempDir)
     const profile = buildSeatbeltProfile({
       homeDir: config.homeDir,
@@ -294,7 +338,7 @@ export function buildMcpStdioSpawnSpec(
       readOnly: config.readOnly,
       writableRoots: config.readOnly ? [] : [cwd],
       sessionTmpDir: tempDir,
-      allowNetwork: true,
+      allowNetwork: config.allowNetwork ?? false,
     })
     const profilePath = join(tempDir, 'mcp.sb')
     writeFileSync(profilePath, profile, 'utf8')
@@ -316,6 +360,15 @@ export function buildMcpStdioSpawnSpec(
   }
 }
 
+export interface McpToolExecuteContext {
+  maxSensitivity?: SensitivityLevel
+  taintTags?: readonly string[]
+  policyGate?: PolicyGatePort
+  owner?: string
+  approved?: boolean
+  enforceApproval?: boolean
+}
+
 export interface RegisteredMcpTool {
   readonly name: string
   readonly serverId: string
@@ -329,8 +382,19 @@ export interface RegisteredMcpTool {
   readonly requiresApproval: boolean
   execute(
     args: Record<string, unknown>,
-    ctx?: { maxSensitivity?: SensitivityLevel; taintTags?: readonly string[] },
+    ctx?: McpToolExecuteContext,
   ): Promise<unknown>
+}
+
+export interface McpToolLoopOptions {
+  maxSensitivity?: SensitivityLevel
+  taintTags?: readonly string[]
+  getContext?: () => McpToolExecuteContext
+  policyGate?: PolicyGatePort
+  owner?: string
+  approved?: boolean
+  enforceApproval?: boolean
+  codemodeThreshold?: number
 }
 
 export interface McpToolRegistry {
@@ -339,7 +403,8 @@ export interface McpToolRegistry {
   forAgentSpec(spec: Pick<AgentSpec, 'mcpServers' | 'toolsDeny' | 'maxSensitivity'>): RegisteredMcpTool[]
   toChiefTools(filter?: readonly RegisteredMcpTool[]): McpShapeTool[]
   toHarnessTools(filter?: readonly RegisteredMcpTool[]): HarnessTool[]
-  toLoopTools(filter?: readonly RegisteredMcpTool[]): HarnessLoopTool[]
+  toLoopTools(filter?: readonly RegisteredMcpTool[], opts?: McpToolLoopOptions): HarnessLoopTool[]
+  toRegisteredTools?(filter?: readonly RegisteredMcpTool[]): RegisteredTool[]
 }
 
 export type McpTransportFactory = (
@@ -353,6 +418,17 @@ export interface McpClientHubOptions {
   binaryResolver?: SandboxBinaryResolver
   transportFactory?: McpTransportFactory
   onListChanged?: (serverId: string, tools: readonly RegisteredMcpTool[]) => void
+  vault?: SecretVault
+  oauthTokenProvider?: (server: NormalizedMcpHttpServerConfig, clientSecret: string | null) => Promise<string>
+  dnsResolver?: (hostname: string) => Promise<string[]>
+  allowLoopbackHttp?: boolean
+  codemodeThreshold?: number
+  reconnect?: {
+    enabled?: boolean
+    maxAttempts?: number
+    baseDelayMs?: number
+    maxDelayMs?: number
+  }
 }
 
 interface ServerConnection {
@@ -364,25 +440,220 @@ interface ServerConnection {
   customCleanup?: () => void
 }
 
-const permissiveObjectSchema = z.record(z.string(), z.unknown())
+function isPrivateMcpIp(rawIp: string): boolean {
+  const clean = rawIp.replace(/^\[|\]$/g, '').split('%')[0]?.toLowerCase() ?? ''
+  if (!clean) return true
+  if (clean === '::1' || clean === '::' || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80')) {
+    return true
+  }
+  const v4 = clean.startsWith('::ffff:') ? clean.slice(7) : clean
+  const parts = v4.split('.')
+  if (parts.length === 4 && parts.every(p => /^\d{1,3}$/.test(p))) {
+    const [b0, b1] = parts.map(Number)
+    if (b0 === undefined || b1 === undefined) return true
+    if (b0 === 0 || b0 === 10 || b0 === 127) return true
+    if (b0 === 100 && b1 >= 64 && b1 <= 127) return true
+    if (b0 === 169 && b1 === 254) return true
+    if (b0 === 172 && b1 >= 16 && b1 <= 31) return true
+    if (b0 === 192 && b1 === 168) return true
+    if (b0 >= 224) return true
+  }
+  return false
+}
+
+async function defaultMcpDnsResolver(hostname: string): Promise<string[]> {
+  return new Promise((resolvePromise, reject) => {
+    dnsLookupCallback(hostname, { all: true }, (err, records) => {
+      if (err) return reject(err)
+      resolvePromise(records.map(r => r.address))
+    })
+  })
+}
+
+export async function assertSafeMcpHttpUrl(
+  rawUrl: string,
+  opts: { allowLoopback?: boolean; dnsResolver?: (hostname: string) => Promise<string[]> } = {},
+): Promise<URL> {
+  const parsed = new URL(rawUrl)
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new RuntimeSandboxError('policy_violation', {
+      runtimeId: 'mcp-http',
+      detail: `Unsupported MCP HTTP protocol '${parsed.protocol}'`,
+    })
+  }
+  if (parsed.username || parsed.password) {
+    throw new RuntimeSandboxError('policy_violation', {
+      runtimeId: 'mcp-http',
+      detail: 'MCP HTTP URL must not contain embedded credentials',
+    })
+  }
+  const host = parsed.hostname.toLowerCase()
+  if (!opts.allowLoopback) {
+    if (host === 'localhost' || host === 'localhost.localdomain' || host.endsWith('.local') || host.endsWith('.internal')) {
+      throw new RuntimeSandboxError('policy_violation', {
+        runtimeId: 'mcp-http',
+        detail: `SSRF guard blocked private/local MCP HTTP host '${host}'`,
+      })
+    }
+    if (isIP(host) !== 0 && isPrivateMcpIp(host)) {
+      throw new RuntimeSandboxError('policy_violation', {
+        runtimeId: 'mcp-http',
+        detail: `SSRF guard blocked private IP MCP HTTP host '${host}'`,
+      })
+    }
+    if (isIP(host) === 0) {
+      const resolver = opts.dnsResolver ?? defaultMcpDnsResolver
+      try {
+        const ips = await resolver(host)
+        if (ips.length === 0 || ips.some(ip => isPrivateMcpIp(ip))) {
+          throw new RuntimeSandboxError('policy_violation', {
+            runtimeId: 'mcp-http',
+            detail: `SSRF guard blocked MCP HTTP host '${host}' resolving to private IP`,
+          })
+        }
+      } catch (err) {
+        if (err instanceof RuntimeSandboxError) throw err
+        throw new RuntimeSandboxError('policy_violation', {
+          runtimeId: 'mcp-http',
+          detail: `SSRF guard DNS check failed for MCP HTTP host '${host}'`,
+        })
+      }
+    }
+  }
+  return parsed
+}
+
+function jsonSchemaNodeToZod(node: unknown): z.ZodTypeAny {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) {
+    return z.unknown()
+  }
+  const schema = node as Record<string, unknown>
+  const desc = typeof schema.description === 'string' ? schema.description : undefined
+  const withDesc = <T extends z.ZodTypeAny>(s: T): T => (desc ? s.describe(desc) : s)
+
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const vals = schema.enum
+    if (vals.every((v): v is string => typeof v === 'string')) {
+      return withDesc(z.enum(vals as [string, ...string[]]))
+    }
+    const literals = vals.map(v => z.literal(v as string | number | boolean | null))
+    if (literals.length === 1) return withDesc(literals[0]!)
+    return withDesc(z.union(literals as unknown as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]))
+  }
+
+  const unions = (Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : null)
+  if (unions && unions.length > 0) {
+    const members = unions.map(jsonSchemaNodeToZod)
+    if (members.length === 1) return withDesc(members[0]!)
+    return withDesc(z.union(members as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]))
+  }
+
+  const typeVal = Array.isArray(schema.type)
+    ? schema.type.find(t => t !== 'null') ?? schema.type[0]
+    : schema.type
+
+  if (typeVal === 'string') {
+    let s = z.string()
+    if (typeof schema.minLength === 'number') s = s.min(schema.minLength)
+    if (typeof schema.maxLength === 'number') s = s.max(schema.maxLength)
+    return withDesc(s)
+  }
+  if (typeVal === 'integer') {
+    let n = z.number().int()
+    if (typeof schema.minimum === 'number') n = n.min(schema.minimum)
+    if (typeof schema.maximum === 'number') n = n.max(schema.maximum)
+    return withDesc(n)
+  }
+  if (typeVal === 'number') {
+    let n = z.number()
+    if (typeof schema.minimum === 'number') n = n.min(schema.minimum)
+    if (typeof schema.maximum === 'number') n = n.max(schema.maximum)
+    return withDesc(n)
+  }
+  if (typeVal === 'boolean') {
+    return withDesc(z.boolean())
+  }
+  if (typeVal === 'array') {
+    return withDesc(z.array(jsonSchemaNodeToZod(schema.items)))
+  }
+  if (typeVal === 'object' || (schema.properties && typeof schema.properties === 'object')) {
+    const props = (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties))
+      ? (schema.properties as Record<string, unknown>)
+      : {}
+    const requiredSet = new Set(Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === 'string') : [])
+    const shape: Record<string, z.ZodTypeAny> = {}
+    for (const [key, propSchema] of Object.entries(props)) {
+      const child = jsonSchemaNodeToZod(propSchema)
+      shape[key] = requiredSet.has(key) ? child : child.optional()
+    }
+    const baseObj = z.object(shape)
+    return withDesc(schema.additionalProperties === false ? baseObj.strict() : baseObj.passthrough())
+  }
+
+  return withDesc(z.unknown())
+}
+
+export function jsonSchemaToZod(
+  schema: Record<string, unknown> | undefined,
+): z.ZodType<Record<string, unknown>, z.ZodTypeDef, unknown> {
+  if (!schema || typeof schema !== 'object') {
+    return z.record(z.string(), z.unknown())
+  }
+  if (schema.type === 'object' || schema.properties) {
+    return jsonSchemaNodeToZod(schema) as z.ZodType<Record<string, unknown>, z.ZodTypeDef, unknown>
+  }
+  return z.record(z.string(), z.unknown())
+}
 
 function assertSensitivityAllowedForTool(
   tool: Pick<RegisteredMcpTool, 'name' | 'sensitivityCeiling'>,
-  ctx?: { maxSensitivity?: SensitivityLevel; taintTags?: readonly string[] },
+  ctx?: McpToolExecuteContext,
 ): void {
   if (!ctx) return
   const taintSens = ctx.taintTags && ctx.taintTags.length > 0
     ? sensitivityFromTaintTags(ctx.taintTags, 'normal')
     : 'normal'
-  const effectiveRequired = taintSens
-  if (!isSensitivityPermitted(effectiveRequired, tool.sensitivityCeiling)) {
+  if (!isSensitivityPermitted(taintSens, tool.sensitivityCeiling)) {
     throw new RuntimeSandboxError('policy_violation', {
       runtimeId: tool.name,
-      detail: `MCP tool '${tool.name}' sensitivityCeiling '${tool.sensitivityCeiling}' forbids caller taint '${effectiveRequired}'`,
+      detail: `MCP tool '${tool.name}' sensitivityCeiling '${tool.sensitivityCeiling}' forbids caller taint '${taintSens}'`,
     })
   }
   if (ctx.maxSensitivity && !isSensitivityPermitted(tool.sensitivityCeiling, ctx.maxSensitivity)) {
-    // Allow when tool ceiling is normal and ctx is l4/unknown; block if ctx ceiling is lower than tool requirement
+    throw new RuntimeSandboxError('policy_violation', {
+      runtimeId: tool.name,
+      detail: `MCP tool '${tool.name}' sensitivityCeiling '${tool.sensitivityCeiling}' exceeds caller maxSensitivity '${ctx.maxSensitivity}'`,
+    })
+  }
+}
+
+function assertApprovalForTool(
+  tool: Pick<RegisteredMcpTool, 'name' | 'serverId' | 'readOnly' | 'requiresApproval'>,
+  args: Record<string, unknown>,
+  ctx?: McpToolExecuteContext,
+): void {
+  if (!ctx) return
+  if (ctx.policyGate) {
+    const verdict = ctx.policyGate.evaluateToolCall({
+      owner: ctx.owner ?? 'owner',
+      tool: tool.name,
+      args,
+      toolKind: tool.readOnly ? 'read' : 'write',
+      connector: tool.serverId,
+      taintTags: ctx.taintTags,
+    })
+    if (verdict.decision !== 'always_allow') {
+      const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
+      throw new ToolPolicyBlockedError(code, tool.name, verdict.reason)
+    }
+    return
+  }
+  if (tool.requiresApproval && (ctx.enforceApproval || ctx.approved === false) && ctx.approved !== true) {
+    throw new ToolPolicyBlockedError(
+      'policy_approval_required',
+      tool.name,
+      `MCP tool '${tool.name}' requires explicit approval before execution`,
+    )
   }
 }
 
@@ -455,8 +726,20 @@ export class McpClientHub implements McpToolRegistry {
   private readonly binaryResolver?: SandboxBinaryResolver
   private readonly transportFactory?: McpTransportFactory
   private readonly onListChanged?: (serverId: string, tools: readonly RegisteredMcpTool[]) => void
+  private readonly vault?: SecretVault
+  private readonly oauthTokenProvider?: McpClientHubOptions['oauthTokenProvider']
+  private readonly dnsResolver?: (hostname: string) => Promise<string[]>
+  private readonly allowLoopbackHttp: boolean
+  private readonly defaultCodemodeThreshold?: number
+  private readonly reconnectDefaults: {
+    enabled: boolean
+    maxAttempts: number
+    baseDelayMs: number
+    maxDelayMs: number
+  }
   private readonly connections = new Map<string, ServerConnection>()
   private readonly toolsByName = new Map<string, RegisteredMcpTool>()
+  private closed = false
 
   constructor(options: McpClientHubOptions = {}) {
     this.config = options.config ?? loadMcpHubConfig(options.configPath)
@@ -464,6 +747,17 @@ export class McpClientHub implements McpToolRegistry {
     this.binaryResolver = options.binaryResolver
     this.transportFactory = options.transportFactory
     this.onListChanged = options.onListChanged
+    this.vault = options.vault
+    this.oauthTokenProvider = options.oauthTokenProvider
+    this.dnsResolver = options.dnsResolver
+    this.allowLoopbackHttp = options.allowLoopbackHttp ?? false
+    this.defaultCodemodeThreshold = options.codemodeThreshold
+    this.reconnectDefaults = {
+      enabled: options.reconnect?.enabled ?? false,
+      maxAttempts: options.reconnect?.maxAttempts ?? 4,
+      baseDelayMs: options.reconnect?.baseDelayMs ?? 150,
+      maxDelayMs: options.reconnect?.maxDelayMs ?? 5_000,
+    }
   }
 
   get configuredServers(): readonly NormalizedMcpServerConfig[] {
@@ -476,7 +770,11 @@ export class McpClientHub implements McpToolRegistry {
     for (const server of Object.values(this.config.servers)) {
       if (!server.enabled) continue
       try {
-        await this.connectServer(server.id)
+        if (this.reconnectDefaults.enabled) {
+          await this.connectServerWithBackoff(server.id)
+        } else {
+          await this.connectServer(server.id)
+        }
         connected.push(server.id)
       } catch (err) {
         failed.push({
@@ -488,7 +786,52 @@ export class McpClientHub implements McpToolRegistry {
     return { connected, failed }
   }
 
+  async connectServerWithBackoff(
+    serverId: string,
+    opts: {
+      maxAttempts?: number
+      baseDelayMs?: number
+      maxDelayMs?: number
+      signal?: AbortSignal
+    } = {},
+  ): Promise<RegisteredMcpTool[]> {
+    const maxAttempts = Math.max(1, Math.floor(opts.maxAttempts ?? this.reconnectDefaults.maxAttempts))
+    const baseDelayMs = Math.max(10, Math.floor(opts.baseDelayMs ?? this.reconnectDefaults.baseDelayMs))
+    const maxDelayMs = Math.max(baseDelayMs, Math.floor(opts.maxDelayMs ?? this.reconnectDefaults.maxDelayMs))
+    let lastErr: unknown
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (this.closed || opts.signal?.aborted) {
+        throw new Error(`MCP reconnect aborted for '${serverId}'`)
+      }
+      try {
+        return await this.connectServer(serverId)
+      } catch (err) {
+        lastErr = err
+        if (err instanceof RuntimeSandboxError && err.code === 'policy_violation') {
+          throw err
+        }
+        if (attempt + 1 >= maxAttempts) break
+        const expDelay = Math.min(maxDelayMs, baseDelayMs * (2 ** attempt))
+        const jitter = Math.floor(expDelay * 0.2 * Math.random())
+        await new Promise<void>((resolvePromise, rejectPromise) => {
+          const timer = setTimeout(() => {
+            opts.signal?.removeEventListener('abort', onAbort)
+            resolvePromise()
+          }, expDelay + jitter)
+          timer.unref?.()
+          const onAbort = () => {
+            clearTimeout(timer)
+            rejectPromise(new Error(`MCP reconnect aborted for '${serverId}'`))
+          }
+          opts.signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+  }
+
   async connectServer(serverId: string): Promise<RegisteredMcpTool[]> {
+    this.closed = false
     const server = this.config.servers[sanitizeServerId(serverId)]
     if (!server) {
       throw new Error(`Unknown MCP server in hub config: ${serverId}`)
@@ -510,6 +853,7 @@ export class McpClientHub implements McpToolRegistry {
       const spawnSpec = buildMcpStdioSpawnSpec(server, {
         baseEnv: this.baseEnv,
         binaryResolver: this.binaryResolver,
+        vault: this.vault,
       })
       cleanupDirs = spawnSpec.cleanupDirs
       transport = new StdioClientTransport({
@@ -520,17 +864,31 @@ export class McpClientHub implements McpToolRegistry {
         stderr: 'pipe',
       })
     } else {
+      const safeUrl = await assertSafeMcpHttpUrl(server.url, {
+        allowLoopback: server.allowLoopback || this.allowLoopbackHttp,
+        dnsResolver: this.dnsResolver,
+      })
       const headers: Record<string, string> = { ...server.headers }
-      if (server.bearerToken && !headers.Authorization && !headers.authorization) {
-        headers.Authorization = `Bearer ${server.bearerToken}`
+      let resolvedToken = server.bearerToken
+      if (!resolvedToken && server.vaultSecretRef && this.vault) {
+        resolvedToken = this.vault.getSecret(server.vaultSecretRef) ?? undefined
       }
-      transport = new StreamableHTTPClientTransport(new URL(server.url), {
+      if (!resolvedToken && server.oauth && this.oauthTokenProvider) {
+        const clientSecret = server.oauth.clientSecretRef && this.vault
+          ? this.vault.getSecret(server.oauth.clientSecretRef)
+          : null
+        resolvedToken = await this.oauthTokenProvider(server, clientSecret)
+      }
+      if (resolvedToken && !headers.Authorization && !headers.authorization) {
+        headers.Authorization = `Bearer ${resolvedToken}`
+      }
+      transport = new StreamableHTTPClientTransport(safeUrl, {
         requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
       })
     }
 
     const client = new Client(
-      { name: `aiu-spy-hub-${server.id}`, version: '2.0.0' },
+      { name: `supamec-hub-${server.id}`, version: '2.0.0' },
       { capabilities: {} },
     )
 
@@ -590,21 +948,24 @@ export class McpClientHub implements McpToolRegistry {
       const readOnly = override?.readOnly ?? remote.annotations?.readOnlyHint ?? false
       const sensitivityCeiling = override?.sensitivityCeiling ?? conn.config.sensitivityCeiling
       const replay: ToolReplayPolicy = override?.replay ?? (readOnly ? conn.config.replay : 'unsafe')
-      const requiresApproval = override?.requiresApproval ?? (readOnly ? false : conn.config.requiresApproval)
+      // Do NOT blindly trust remote readOnlyHint to bypass host requiresApproval policy
+      const requiresApproval = override?.requiresApproval ?? conn.config.requiresApproval
+      const inputJsonSchema = (remote.inputSchema as Record<string, unknown>) ?? { type: 'object', properties: {} }
 
       const entry: RegisteredMcpTool = {
         name: qualifiedName,
         serverId: conn.config.id,
         remoteName: remote.name,
         description: remote.description ?? `Remote MCP tool ${remote.name} on ${conn.config.id}`,
-        inputJsonSchema: (remote.inputSchema as Record<string, unknown>) ?? { type: 'object', properties: {} },
-        inputSchema: permissiveObjectSchema,
+        inputJsonSchema,
+        inputSchema: jsonSchemaToZod(inputJsonSchema),
         readOnly,
         sensitivityCeiling,
         replay,
         requiresApproval,
         execute: async (args, ctx) => {
           assertSensitivityAllowedForTool(entry, ctx)
+          assertApprovalForTool(entry, args ?? {}, ctx)
           const result = await conn.client.callTool({
             name: remote.name,
             arguments: args ?? {},
@@ -640,6 +1001,7 @@ export class McpClientHub implements McpToolRegistry {
   }
 
   async close(): Promise<void> {
+    this.closed = true
     const ids = [...this.connections.keys()]
     await Promise.all(ids.map(id => this.disconnectServer(id)))
   }
@@ -678,7 +1040,7 @@ export class McpClientHub implements McpToolRegistry {
         continue
       }
       const effCeiling = match.maxSensitivity ?? spec.maxSensitivity
-      if (!isSensitivityPermitted(tool.sensitivityCeiling, effCeiling) && effCeiling === 'normal' && tool.sensitivityCeiling === 'l4') {
+      if (!isSensitivityPermitted(tool.sensitivityCeiling, effCeiling)) {
         continue
       }
       out.push(tool)
@@ -695,10 +1057,19 @@ export class McpClientHub implements McpToolRegistry {
       readOnly: tool.readOnly,
       replay: tool.replay,
       execute: (input: unknown, ctx: ChiefToolContext) => {
-        const turnTaint = ctx.getTurnTaint?.()
+        const turnTaint = ctx?.getTurnTaint?.()
+        const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as {
+          policyGate?: PolicyGatePort
+          owner?: string
+          approved?: boolean
+        }
         return tool.execute((input ?? {}) as Record<string, unknown>, {
-          maxSensitivity: ctx.maxSensitivity,
+          maxSensitivity: ctx?.maxSensitivity,
           taintTags: turnTaint?.taintTags,
+          policyGate: rec.policyGate,
+          owner: rec.owner,
+          approved: rec.approved,
+          enforceApproval: tool.requiresApproval,
         })
       },
     }))
@@ -712,21 +1083,149 @@ export class McpClientHub implements McpToolRegistry {
       inputSchema: tool.inputSchema,
       readOnly: tool.readOnly,
       replay: tool.replay,
-      execute: (input: unknown, _ctx: HarnessToolContext) => {
-        return tool.execute((input ?? {}) as Record<string, unknown>)
+      execute: (input: unknown, ctx: HarnessToolContext) => {
+        const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as {
+          maxSensitivity?: SensitivityLevel
+          taintTags?: readonly string[]
+          policyGate?: PolicyGatePort
+          owner?: string
+          approved?: boolean
+        }
+        return tool.execute((input ?? {}) as Record<string, unknown>, {
+          maxSensitivity: rec.maxSensitivity,
+          taintTags: rec.taintTags,
+          policyGate: rec.policyGate,
+          owner: rec.owner,
+          approved: rec.approved,
+          enforceApproval: tool.requiresApproval,
+        })
       },
     }))
   }
 
-  toLoopTools(filter?: readonly RegisteredMcpTool[]): HarnessLoopTool[] {
+  toRegisteredTools(filter?: readonly RegisteredMcpTool[]): RegisteredTool[] {
     const source = filter ?? this.list()
+    return source.map(tool => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      readOnly: tool.readOnly,
+      replay: tool.replay,
+      toolKind: tool.readOnly ? 'read' : 'write',
+      connector: tool.serverId,
+      source: 'mcp',
+      execute: (input: unknown, ctx: ToolExecutionContext) => {
+        return tool.execute((input ?? {}) as Record<string, unknown>, {
+          maxSensitivity: ctx.maxSensitivity,
+          taintTags: ctx.taintTags,
+          policyGate: ctx.policyGate,
+          owner: ctx.owner,
+          enforceApproval: tool.requiresApproval,
+        })
+      },
+    }))
+  }
+
+  toCodemodeLoopTools(
+    source: readonly RegisteredMcpTool[],
+    opts: McpToolLoopOptions = {},
+  ): HarnessLoopTool[] {
+    const byName = new Map(source.map(t => [t.name, t]))
+    const resolveExecCtx = (): McpToolExecuteContext => {
+      const dynamic = opts.getContext?.()
+      return {
+        maxSensitivity: dynamic?.maxSensitivity ?? opts.maxSensitivity,
+        taintTags: dynamic?.taintTags ?? opts.taintTags,
+        policyGate: dynamic?.policyGate ?? opts.policyGate,
+        owner: dynamic?.owner ?? opts.owner,
+        approved: dynamic?.approved ?? opts.approved,
+        enforceApproval: opts.enforceApproval ?? true,
+      }
+    }
+
+    const discoverTool: HarnessLoopTool = {
+      name: 'mcp_discover',
+      description: `Discover available remote MCP tools (${source.length} registered) by keyword or serverId before calling mcp_call.`,
+      replay: 'safe',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional substring filter over tool name/description' },
+          serverId: { type: 'string', description: 'Optional MCP serverId filter' },
+        },
+      },
+      execute: async (params) => {
+        const q = typeof params?.query === 'string' ? params.query.trim().toLowerCase() : ''
+        const sid = typeof params?.serverId === 'string' ? params.serverId.trim() : ''
+        const matches = source
+          .filter(t => (!sid || t.serverId === sid) && (!q || t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)))
+          .map(t => ({
+            name: t.name,
+            serverId: t.serverId,
+            description: t.description,
+            readOnly: t.readOnly,
+            requiresApproval: t.requiresApproval,
+            sensitivityCeiling: t.sensitivityCeiling,
+            inputSchema: t.inputJsonSchema,
+          }))
+        return { count: matches.length, tools: matches }
+      },
+    }
+
+    const callTool: HarnessLoopTool = {
+      name: 'mcp_call',
+      description: 'Invoke a discovered MCP tool by qualified name (e.g. mcp.<server>.<tool>) with validated arguments.',
+      replay: 'unsafe',
+      parameters: {
+        type: 'object',
+        properties: {
+          tool: { type: 'string', description: 'Qualified MCP tool name' },
+          arguments: { type: 'object', description: 'Arguments matching the tool inputSchema' },
+        },
+        required: ['tool'],
+      },
+      execute: async (params) => {
+        const name = typeof params?.tool === 'string' ? params.tool.trim() : ''
+        const target = byName.get(name)
+        if (!target) {
+          throw new Error(`Unknown MCP tool in codemode: ${name}`)
+        }
+        const args = (params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments))
+          ? (params.arguments as Record<string, unknown>)
+          : {}
+        const parsed = target.inputSchema.parse(args)
+        const execCtx = resolveExecCtx()
+        return target.execute(parsed, {
+          ...execCtx,
+          enforceApproval: execCtx.enforceApproval ?? target.requiresApproval,
+        })
+      },
+    }
+
+    return [discoverTool, callTool]
+  }
+
+  toLoopTools(filter?: readonly RegisteredMcpTool[], opts?: McpToolLoopOptions): HarnessLoopTool[] {
+    const source = filter ?? this.list()
+    const threshold = opts?.codemodeThreshold ?? this.defaultCodemodeThreshold
+    if (threshold !== undefined && threshold >= 0 && source.length > threshold) {
+      return this.toCodemodeLoopTools(source, opts)
+    }
     return source.map(tool => ({
       name: tool.name,
       description: tool.description,
       parameters: tool.inputJsonSchema,
       replay: tool.replay,
       execute: async (params: Record<string, unknown>) => {
-        return tool.execute(params ?? {})
+        const dynamic = opts?.getContext?.()
+        return tool.execute(params ?? {}, {
+          maxSensitivity: dynamic?.maxSensitivity ?? opts?.maxSensitivity,
+          taintTags: dynamic?.taintTags ?? opts?.taintTags,
+          policyGate: dynamic?.policyGate ?? opts?.policyGate,
+          owner: dynamic?.owner ?? opts?.owner,
+          approved: dynamic?.approved ?? opts?.approved,
+          enforceApproval: opts?.enforceApproval ?? tool.requiresApproval,
+        })
       },
     }))
   }
@@ -737,10 +1236,10 @@ export function registerMcpToolsIntoToolset(
   existingTools: readonly HarnessTool[],
   spec?: Pick<AgentSpec, 'mcpServers' | 'toolsDeny' | 'maxSensitivity'>,
 ): HarnessToolset {
-  const mcpTools = hub.toHarnessTools(spec ? hub.forAgentSpec(spec) : hub.list())
+  const selected = spec ? hub.forAgentSpec(spec) : hub.list()
+  const mcpTools = hub.toHarnessTools(selected)
   const merged: HarnessTool[] = [...existingTools, ...mcpTools]
   const byName = new Map<string, HarnessTool>(merged.map(t => [t.name, t]))
-  const loopTools = hub.toLoopTools(spec ? hub.forAgentSpec(spec) : hub.list())
   return {
     tools: merged,
     byName,
@@ -750,8 +1249,19 @@ export function registerMcpToolsIntoToolset(
       const parsed = found.inputSchema.parse(rawArgs ?? {})
       return found.execute(parsed, ctx)
     },
-    toLoopTools() {
-      return loopTools
+    toLoopTools(ctx) {
+      const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as {
+        maxSensitivity?: SensitivityLevel
+        taintTags?: readonly string[]
+        policyGate?: PolicyGatePort
+        owner?: string
+      }
+      return hub.toLoopTools(selected, {
+        maxSensitivity: rec.maxSensitivity ?? spec?.maxSensitivity,
+        taintTags: rec.taintTags,
+        policyGate: rec.policyGate,
+        owner: rec.owner,
+      })
     },
   }
 }

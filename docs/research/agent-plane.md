@@ -101,7 +101,7 @@ export interface AliasAttestation {
 
 无需共同平台即可完成双人建队：
 1. 小林点击【生成跨平台协作邀请】，本机生成一次性密钥对 `ephemeral_x25519`、专属该关系的 `delivery_token`（192-bit 随机令牌，其 `HMAC` 哈希注册到小林的 Blind Relay 收件箱），拼出短链接或二维码：
-   `aiu-invite://v1#<base64url({ aid, genesis_and_rotations, kem_pub, inbox_relays, one_time_prekey, delivery_token, expires_at, sig })>`
+   `smc-invite://v1#<base64url({ aid, genesis_and_rotations, kem_pub, inbox_relays, one_time_prekey, delivery_token, expires_at, sig })>`
 2. 小林通过任意带外渠道（当面扫码、Signal、邮件、电话核对 4 词 SAS 短指纹）发给外部公司 Slack 用户 Bob。
 3. Bob 的 Agent 校验 `sig` 与 `expires_at`，生成自己的专属回程 `delivery_token_for_xiaolin`，连同 Bob 的 `IdentityLog` 与创世事件 `team.created(members=[aid:xiaolin, aid:bob])` 加密投递进小林的 `inbox_relays[0]`。**此刻，一条 2-Agent Team Stream 即告成立，全程零中心协调服**。
 
@@ -161,7 +161,7 @@ export interface HLC { wall_ms: number; counter: number; aid: string }
 
 /** 内层明文事件（经 NIP-44 2^k 字节填充后用发送者当前纪元 SenderKey 加密） */
 export interface TeamEvent<P = unknown> {
-  spec: "aiu-team/1.0";
+  spec: "smc-team/1.0";
   id: string;                         // sha256(jcs(unsigned_event))
   team_id: string;                    // 创世 team.created 事件哈希
   epoch: number;                      // 发送者当前密钥纪元
@@ -287,7 +287,7 @@ flowchart TD
 ## 4. 三大跨平台 / 跨公司场景全链路推演
 
 ### 场景 (a)：我的飞书 Agent（ByteDance）+ 合作方同事 Bob 的 Slack Agent（Acme Corp）组建 2-Agent 团队排查联调故障
-1. **建队与身份**：双方无任何共同 IM 平台。我在桌面端生成 `aiu-invite://` 链接发给 Bob；Bob 的 Agent（挂着 `conn:slack` + `cap:gh`）向我的盲中继 `relay.xiaolin.example` 投递创世 `team.created`。2-Agent Team Stream `team:01JEC...` 建立，跨企关系默认 `egress_gate = 'default'`（自动挂上预设规则：`cross_org` 默认拦截 `internal_url`）。
+1. **建队与身份**：双方无任何共同 IM 平台。我在桌面端生成 `smc-invite://` 链接发给 Bob；Bob 的 Agent（挂着 `conn:slack` + `cap:gh`）向我的盲中继 `relay.xiaolin.example` 投递创世 `team.created`。2-Agent Team Stream `team:01JEC...` 建立，跨企关系默认 `egress_gate = 'default'`（自动挂上预设规则：`cross_org` 默认拦截 `internal_url`）。
 2. **异构端各自摄取与本地查证**：
    - Bob 在自家 Slack 里对他的 Agent 说：*“Webhook 签名偶发 401，把我刚抓到的请求 request-id 和时间戳发给字节那边核对。”* Bob 的 AI 拟定 `observation.reported({ request_id: "req_77", ts: "..." })`，Bob 在 Slack 点确认后，密文经我的 Blind Relay 推入我本机。
    - 我的 Agent 解密验签，结合我刚关联到该团队的内部 `ec.webhook.gw` 服务，自动用字节专属 `Capability Pack`（`bytedcli log`）查出根因是“网关对毫秒时间戳小数位解析不一致”，并拉起本机 `Codex` 在隔离 `worktree` 写出修复补丁通过单测，顺手在内部关联了 `ByteOncall #8812`。
@@ -322,7 +322,7 @@ flowchart TD
 |---|---|---|---|
 | **身份与事件模型** | 本地生成 `aid:` 微型 Sigchain（`Ed25519 + X25519`）；SQLite `event` 原生存 `parents + hlc`（单流时 `parents` 仅指向上一条，退化为单链表，零额外复杂度！） | 启用多分支 DAG 追赶同步（`dag.want`）、完整密钥轮换广播与跨平台 `AliasAttestation` 核验 | 硬件密钥（Passkey / Secure Enclave）托管 `recovery_key`；`N > 50` 大群引入 BeeKEM / DMLS |
 | **Carrier 与 Capability 包** | 内核零飞书硬编码；首装 `ByteDance Pack`（`conn:feishu` + `conn:codex` + `cap:lark_approval/codebase/scm/oncall`） | 新增 `Generic Pack`（`conn:slack`、`conn:github`、`conn:wecom`、`cap:gh/jira`） | 邮件深度线索与更多垂直 SaaS Capability 包 |
-| **Agent 传输与加密** | 飞书同群 Overlay 签名传输（预留标准 `InboxTransport` 接口） | 上线 `<300` 行自包含开源 **Blind Mailbox Relay**（Docker / CF Worker 一键自部署）+ `XChaCha20` 填充盲封套 + `aiu-invite://` 扫码建队 | 多中继自动故障切换与局域网/Tailscale 直连加速 |
+| **Agent 传输与加密** | 飞书同群 Overlay 签名传输（预留标准 `InboxTransport` 接口） | 上线 `<300` 行自包含开源 **Blind Mailbox Relay**（Docker / CF Worker 一键自部署）+ `XChaCha20` 填充盲封套 + `smc-invite://` 扫码建队 | 多中继自动故障切换与局域网/Tailscale 直连加速 |
 | **出站披露与纠偏** | 落地 **Stage 0 输入隔离 + Stage 1A/1B 代码红线与溯源污点校验 + AI `PublishPlanner` + 人类纠偏编译 `disclosure_rule` + `publication_audit`** | 跨公司组织边界标签精细化与团队共享脱敏模板 | 基于个人评测集自动回归审计历史披露规则漂移 |
 
 ---

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
+import { withBrainGitLock } from './memfs.ts'
 import type { DocumentAuthority, ProjectDocument } from './project-document.ts'
 
 const execute=promisify(execFile)
@@ -26,8 +27,10 @@ export function gitProjectDocument(options:GitDocumentOptions):ProjectDocument {
   const env={...inherited,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'}
   const base=['--no-replace-objects','--literal-pathspecs','-C',repository,'-c','log.showSignature=false','-c','protocol.allow=never']
   async function git(...args:string[]) {
-    const result=await execute('git',[...base,...args],{encoding:'buffer',maxBuffer:maxBytes+4096,timeout:10_000,env})
-    return result.stdout
+    return withBrainGitLock(`git-doc:${repository}`, async () => {
+      const result=await execute('git',[...base,...args],{encoding:'buffer',maxBuffer:maxBytes+4096,timeout:10_000,env})
+      return result.stdout
+    }, repository)
   }
   let previousKeys=''
   const signatures=new Map<string,DocumentAuthority>()
@@ -42,7 +45,7 @@ export function gitProjectDocument(options:GitDocumentOptions):ProjectDocument {
     const cached=signatures.get(version)
     if (cached) return cached
     if (!objectId.test(version)) return 'inferred'
-    const dir=mkdtempSync(join(tmpdir(),'aiu-document-trust-'))
+    const dir=mkdtempSync(join(tmpdir(),'smc-document-trust-'))
     try {
       const signers=join(dir,'allowed_signers')
       writeFileSync(signers,list,{mode:0o600})

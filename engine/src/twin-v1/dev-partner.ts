@@ -598,7 +598,7 @@ export class DevPartnerEngineV1 {
     nowMs?: number;
   }): Promise<DevPartnerTaskV1> {
     const now = opts.nowMs ?? Date.now();
-    const repoId = opts.repoId ?? ([...this.authorizedRepos.keys()][0] || 'aiu-spy');
+    const repoId = opts.repoId ?? ([...this.authorizedRepos.keys()][0] || 'supamec');
     const repoPath = this.authorizedRepos.get(repoId);
     const id = `ptask_${randomUUID().slice(0, 10)}`;
     const slug =
@@ -968,7 +968,7 @@ export class DevPartnerEngineV1 {
   }> {
     const now = opts.nowMs ?? Date.now();
     const clean = text.trim();
-    const repoId = opts.repoId ?? ([...this.authorizedRepos.keys()][0] || 'aiu-spy');
+    const repoId = opts.repoId ?? ([...this.authorizedRepos.keys()][0] || 'supamec');
     const repoDir = this.authorizedRepos.get(repoId);
 
     const userMsg = this.appendPartnerMessage({

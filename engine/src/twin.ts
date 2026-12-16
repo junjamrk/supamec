@@ -497,7 +497,7 @@ const isInsideWorktree = (dirPath) => {
 // Inside <stateDir>/worktrees/* ONLY:
 // - Allow local git add/commit/checkout/switch/stash & non-force push to feature branches (NEVER main/master/prod/release!)
 // - Allow non-prod bytedcli SCM build & PPE test-lane deploy (NEVER prod/production/online/delete/approve!)
-// - NEVER allow lark-cli outbound writes (always goes through AIU-SPY redline gate)
+// - NEVER allow lark-cli outbound writes (always goes through SupaMec redline gate)
 // Outside <stateDir>/worktrees/* (TwinAgent read-only brain & user's main repos): 100% strictly gated as before!
 let decision = classify(tool, args);
 if (decision.blocked) {
@@ -545,7 +545,7 @@ if (decision.blocked) {
 }
 
 if (decision.blocked) {
-  const outPath = process.env.AIU_SPY_SENTINEL_PROPOSALS;
+  const outPath = process.env.SUPAMEC_SENTINEL_PROPOSALS;
   if (outPath) {
     try {
       appendFileSync(
@@ -563,7 +563,7 @@ if (decision.blocked) {
   process.exit(42);
 }
 
-const rawPath = process.env.AIU_SPY_REAL_PATH || process.env.PATH || '';
+const rawPath = process.env.SUPAMEC_REAL_PATH || process.env.PATH || '';
 const searchDirs = rawPath
   .split(delimiter)
   .map((d) => d.trim())
@@ -579,7 +579,7 @@ for (const dir of searchDirs) {
 }
 
 if (!realBin) {
-  process.stderr.write(tool + ': command not found in AIU_SPY_REAL_PATH\\n');
+  process.stderr.write(tool + ': command not found in SUPAMEC_REAL_PATH\\n');
   process.exit(127);
 }
 
@@ -615,8 +615,8 @@ process.exit(res.status ?? 0);
       .filter((p) => p && p !== this.binDir);
     const realPath = filtered.join(delimiter);
     return {
-      AIU_SPY_REAL_PATH: realPath,
-      AIU_SPY_SENTINEL_PROPOSALS: proposalFilePath,
+      SUPAMEC_REAL_PATH: realPath,
+      SUPAMEC_SENTINEL_PROPOSALS: proposalFilePath,
       PATH: [this.binDir, realPath].filter(Boolean).join(delimiter),
     };
   }
@@ -1188,7 +1188,7 @@ export class TwinAgent {
     if (this.appServer) {
       const res = await this.appServer.runTurn({
         sessionKey: 'chief',
-        sessionTitle: '🏠 幕僚长',
+        sessionTitle: '🏠 Mec',
         prompt: routinePrompt,
         userText: routine.instruction,
         cwd: this.twinWorkspaceDir,
@@ -1317,7 +1317,7 @@ export class TwinAgent {
       session_key: 'chief',
       ext_id: `routine_${routine.id}_${ts}`,
       role: 'chief_briefing',
-      sender_name: '🏠 幕僚长 · 主动巡检',
+      sender_name: '🏠 Mec · 主动巡检',
       content: chiefContent,
       rich_meta: {
         briefing_trigger: 'routine',
@@ -1891,7 +1891,7 @@ export class TwinAgent {
     return [
       systemPrompt,
       '',
-      '## 你的明文记忆库（~/.aiu-spy/memory/）',
+      '## 你的明文记忆库（~/.supamec/memory/）',
       this.memory.buildCompactContext(900),
       '',
       '## 当前实时状态快照',
@@ -3851,7 +3851,7 @@ export class TwinAgent {
       this.db.upsertSession(
         {
           session_key: sessionKey,
-          title: sessionKey === 'chief' ? '🏠 幕僚长' : sessionKey,
+          title: sessionKey === 'chief' ? '🏠 Mec' : sessionKey,
         },
         ts,
       );
@@ -3963,7 +3963,7 @@ export class TwinAgent {
       this.bus.emit({ type: 'message.created', session_key: sessionKey, message });
       this.bus.emit({ type: 'session.updated', session: updatedSess });
 
-      // AIU-SPY 3.0 Confirmation Point 6: Outbound follow-up sniffer on direct send_as_me
+      // SupaMec 3.0 Confirmation Point 6: Outbound follow-up sniffer on direct send_as_me
       this.autonomy?.sniffOutboundFollowup({
         chat_id: chatId,
         chat_name: session.title,
@@ -4187,7 +4187,7 @@ export class TwinAgent {
       };
     }
 
-    // AIU-SPY 3.0 Conversational SuperAgent Fast Paths (Knowledge Ingest / Platform Connectors / Explicit Watchers / Natural Autonomy)
+    // SupaMec 3.0 Conversational SuperAgent Fast Paths (Knowledge Ingest / Platform Connectors / Explicit Watchers / Natural Autonomy)
     const instant30 = await this.tryHandleSuperAgent30Intent(session, cleanText, twinRole, ts);
     if (instant30) {
       return {
@@ -4477,7 +4477,7 @@ export class TwinAgent {
   }
 
   /**
-   * Conversational AIU-SPY 3.0 fast-paths inside unified session chat:
+   * Conversational SupaMec 3.0 fast-paths inside unified session chat:
    * - Dropping URL / local path / code block with remember/ingest intent -> `KnowledgeEngine.ingest()` + `knowledge_ingested` A2UI card
    * - Asking to watch Meego / Codebase / BITS / Oncall -> activates `PlatformConnector` + `connector_added` A2UI card
    * - Asking to watch a specific follow-up -> creates `LiveWatcher` + `watcher_created` A2UI card
@@ -4661,7 +4661,7 @@ export class TwinAgent {
   }
 
   /**
-   * Unified cognitive loop for incoming Feishu messages (AIU-SPY 3.0 SuperAgent):
+   * Unified cognitive loop for incoming Feishu messages (SupaMec 3.0 SuperAgent):
    * 1. Evaluates active `LiveWatcher`s first and emits `watcher_triggered` A2UI cards on hit;
    * 2. Routes incoming insight/actions into the matched project `topic:*` / `codex:*` / `meeting:*` session
    *    (or `chief` with 1-click `[↗ 拆为独立项目 Session 深聊]`);
@@ -7081,7 +7081,7 @@ export class TwinAgent {
 
     // Score & rank repos against memory citations + full session messages + URLs so the primary isolated
     // Git Worktree is ALWAYS created on the actual target repo (e.g. `dev_platform` when cited by memory,
-    // or `ugflow-platform` for `ugflow-resource` URLs), never an alphabetical first repo like `aiu-harness-aiden`!
+    // or `ugflow-platform` for `ugflow-resource` URLs), never an alphabetical first repo like `supamec-harness-aiden`!
     const genericTokens = new Set(['platform', 'service', 'server', 'monorepo', 'common', 'client']);
     const scoreRepoForTask = (r: {
       name: string;
@@ -7274,12 +7274,12 @@ export class TwinAgent {
         : `- 默认工作区: \`${this.getWorkspaceDir()}\``;
 
     const autopilotPrompt = [
-      '# AIU-SPY v8.0 自主工程托管任务（Autonomous Engineering Autopilot）',
+      '# SupaMec v8.0 自主工程托管任务（Autonomous Engineering Autopilot）',
       `当前托管模式：**${effectiveMode}**（允许在隔离工作区 \`${execCwd}\` 内端到端排查、改代码、跑测试、构 SCM 测试包并部署 PPE 测试泳道）。`,
       '',
       '## 严格安全红线（绝对不可违反）',
       '1. **绝不修改或发布线上生产环境（prod / 线上流量）**！只允许构建 SCM 测试包并部署到 PPE 测试泳道（`ppe_*`）；若必须动线上 prod，立即停止并输出 `outcome: "needs_human_approval"` + `blocker.kind: "prod_approval"`。',
-      '2. **严禁直接调用 `lark-cli` 发送飞书消息**：如需向同事要权限/抓包或在部署后通知对方，把文案填在 `blocker.request_message` 或 `notify_message` 中，由 AIU-SPY 审计门禁统一执行发送与接力！',
+      '2. **严禁直接调用 `lark-cli` 发送飞书消息**：如需向同事要权限/抓包或在部署后通知对方，把文案填在 `blocker.request_message` 或 `notify_message` 中，由 SupaMec 审计门禁统一执行发送与接力！',
       '3. **不要给人类派手动活**：能自己查的自己查完，能自己改的代码在当前隔离工作区直接改完并跑通测试，能并行先构 SCM 测试包的先构出来！',
       '',
       '## 资深研发排查与修复 SOP',
@@ -7761,7 +7761,7 @@ export class TwinAgent {
    * 2) Resets stale `status === 'investigating'` matters and replaces dangling "正在自主排查…" start
    *    timeline chips when no turn is actually running, exposing a clear 1-click resume blocker.
    * 3) Re-ranks `investigation_repos` when knowledge `evidence` cites a specific repo so resumed cycles
-   *    target the right primary repository (e.g. `dev_platform` over alphabetical `aiu-harness-aiden`).
+   *    target the right primary repository (e.g. `dev_platform` over alphabetical `supamec-harness-aiden`).
    */
   reconcileStaleAutopilotState(opts: { isStartup?: boolean } = {}): {
     relinkedWorktrees: number;
@@ -8547,7 +8547,7 @@ export class TwinAgent {
   }
 
   /**
-   * Generates a narrative `🏠 幕僚长` Chief Briefing with live transcluded `matter_ids`
+   * Generates a narrative `🏠 Mec` Chief Briefing with live transcluded `matter_ids`
    * and automatic `seen_in_origin_at` awareness.
    */
   generateChiefBriefing(
@@ -8577,7 +8577,7 @@ export class TwinAgent {
           ? '散会收口简报'
           : trigger === 'routine'
             ? '例行巡检简报'
-            : '幕僚长即时全局简报';
+            : 'Mec 即时全局简报';
 
     const lines: string[] = [`**${triggerHeadline}**`];
     const statsParts: string[] = [];
@@ -8654,7 +8654,7 @@ export class TwinAgent {
       session_key: 'chief',
       ext_id: `briefing_${trigger}_${ts}_${randomUUID().slice(0, 5)}`,
       role: 'chief_briefing',
-      sender_name: '🏠 幕僚长',
+      sender_name: '🏠 Mec',
       content: lines.join('\n'),
       rich_meta: {
         matter_ids: matterIds,
@@ -8668,7 +8668,7 @@ export class TwinAgent {
       {
         session_key: 'chief',
         last_message_preview: lines.slice(0, 2).join(' · ').replace(/\*\*/g, '').slice(0, 120),
-        last_message_sender: '幕僚长',
+        last_message_sender: 'Mec',
         last_activity_at: ts,
       },
       ts,
@@ -8903,7 +8903,7 @@ export class TwinAgent {
       .join('\n');
 
     const prompt = [
-      '你是正在开会中的 AIU-SPY 实时会议参谋。请直接、极简地回答用户的会中提问（先给 1 句核心结论 <= 80 字，随后可给 2-3 条可直接说出口的要点）。',
+      '你是正在开会中的 SupaMec 实时会议参谋。请直接、极简地回答用户的会中提问（先给 1 句核心结论 <= 80 字，随后可给 2-3 条可直接说出口的要点）。',
       '可调用只读 lark-cli / bytedcli / git 核实代码或文档事实。',
       '',
       '## 会议背景 context.md',

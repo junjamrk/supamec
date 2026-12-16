@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spy-ear"
 version = "0.1.0"
-description = "AIU-SPY local dual-track meeting audio capture, ASR, and NO_OP-default Grill pipeline"
+description = "SupaMec local dual-track meeting audio capture, ASR, and NO_OP-default Grill pipeline"
 requires-python = ">=3.11"
 dependencies = [
   "numpy>=1.26.0",

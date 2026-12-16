@@ -2326,7 +2326,7 @@ export async function handleTwinV1HttpRequest(opts: {
 
     if (method === 'POST' && pathname === '/api/v1/partner/dev/context-pack') {
       const body = await readJsonBody(req);
-      const repoId = String(body.repoId ?? 'aiu-spy');
+      const repoId = String(body.repoId ?? 'supamec');
       const taskPrompt = String(body.taskPrompt ?? 'sync context pack');
       const pack = twinV1.devPartner.buildCodingContextPack({ repoId, taskPrompt });
       sendJson(res, 200, {

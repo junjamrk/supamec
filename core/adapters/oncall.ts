@@ -5,10 +5,11 @@ import {
   instantSchema,
   observationErrorSchema,
   type Freshness,
+  type Obligation,
   type Observation,
   type ObservationError,
 } from '../domain.ts'
-import type { Capability, Clock, DiscoveryQuery, ResponsibilityFact } from '../ports.ts'
+import type { Capability, Clock, DiscoveryQuery, ProjectedObligation, ResponsibilityFact } from '../ports.ts'
 import {
   commandFor,
   positiveIdPattern,
@@ -838,6 +839,20 @@ export class OncallAdapter implements Capability {
       category: 'oncall',
       conclusion: `${flowId} · 当前未指派给我`,
       conclusionEn: `${flowId} · Not currently assigned to me`,
+    }
+  }
+
+  projectObligation(entity: Observation, _selfId: string, _prev?: Obligation | null): ProjectedObligation | null {
+    const fact = this.responsibility(entity)
+    if (!fact) return null
+    return {
+      ...fact,
+      ...(fact.phase === 'pending_me'
+        ? { direction: 'i_owe' as const }
+        : fact.phase === 'waiting_other'
+          ? { direction: 'waiting_on' as const }
+          : {}),
+      entityKey: entity.entityKey,
     }
   }
 }

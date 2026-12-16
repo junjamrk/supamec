@@ -25,7 +25,7 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { CjkFtsIndex } from '../knowledge/cjk-fts.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { createSuperAgentDaemon, parseCoreCliArgs } from '../main.ts'
-import type { ChatModelPort, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnResponse } from '../model/local-gateway.ts'
 import { ProactiveDecisionDispatcher, sanitizeNotificationText } from '../proactivity/live.ts'
 import {
   AsyncEventQueue,
@@ -37,7 +37,7 @@ import {
 import { Store } from '../storage/store.ts'
 
 function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'aiu-live-wiring-'))
+  const dir = mkdtempSync(join(tmpdir(), 'smc-live-wiring-'))
   return Promise.resolve()
     .then(() => fn(dir))
     .finally(() => rmSync(dir, { recursive: true, force: true }))
@@ -634,7 +634,7 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
       // Untrusted provenance cannot trigger POST /api/memory/dream
       const untrustedDream = await request(`${url}/api/memory/dream`, {
         method: 'POST',
-        headers: { ...headers, 'x-aiu-untrusted': '1' },
+        headers: { ...headers, 'x-supamec-untrusted': '1' },
         body: JSON.stringify({ brain: 'work', pages: [{ slug: 'ops/ok', compiledTruth: 'note' }] }),
       })
       assert.equal(untrustedDream.status, 403)
@@ -844,19 +844,19 @@ test('M0-INT: ChiefAgent unified validation preserves KB citations via createEng
       assert.equal(discoverCalls, 1)
       const unauthStatus = await request(`${url}/api/status`)
       assert.equal(unauthStatus.status, 403)
-      const statusRes = await request(`${url}/api/status`, { headers: { 'X-Aiu-Token': token } })
+      const statusRes = await request(`${url}/api/status`, { headers: { 'X-SupaMec-Token': token } })
       assert.equal(statusRes.status, 200)
       const statusBody = await statusRes.json() as { capabilities: unknown[] }
       assert.deepEqual(statusBody.capabilities, [])
       const entRes = await request(`${url}/api/entities/${encodeURIComponent(privateCapKey)}`, {
-        headers: { 'X-Aiu-Token': token },
+        headers: { 'X-SupaMec-Token': token },
       })
       assert.equal(entRes.status, 404)
 
       // 2. ChiefAgent unified validation preserves KB citations & >40 char KB answer (no wrapValidatedChief degradation!)
       const askRes = await request(`${url}/api/chief/ask`, {
         method: 'POST',
-        headers: { 'X-Aiu-Token': token, 'Content-Type': 'application/json' },
+        headers: { 'X-SupaMec-Token': token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: '我们的发布窗口是什么时候？' }),
       })
       assert.equal(askRes.status, 200)

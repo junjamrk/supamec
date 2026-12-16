@@ -132,7 +132,7 @@ export const ClueTray: React.FC<ClueTrayProps> = ({
           </span>
           <span className="inline-flex items-center justify-center px-1.5 py-0.5 rounded-full bg-mint-ink/12 dark:bg-calibrated-mint/15 border border-mint-ink/30 dark:border-calibrated-mint/30 font-mono tabular-nums text-[10px] font-semibold text-mint-ink dark:text-calibrated-mint">
             {pendingClues.length > 0
-              ? `${pendingClues.length} 项待拍板`
+              ? `${pendingClues.length} 项待处理`
               : `${processingCount} 项处理中`}
           </span>
         </div>
@@ -166,7 +166,7 @@ export const ClueTray: React.FC<ClueTrayProps> = ({
                   : isCollision
                     ? '碰撞 · '
                     : needsDecision
-                      ? '待拍板 · '
+                      ? '待处理 · '
                       : '';
 
                 const hoverTone =

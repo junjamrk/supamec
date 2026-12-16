@@ -141,7 +141,7 @@ it('withdraws a pending reminder when the approval is settled between the decisi
   const clock=new VirtualClock(start+49*h),engine=approvalEngine(input,'fixture',clock,query)
   const url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const inbox=async()=>personalInboxResponse.parse(await (await request(url+'/api/notifications',{headers:{'X-AIU-Token':'fixture'}})).json())
+  const inbox=async()=>personalInboxResponse.parse(await (await request(url+'/api/notifications',{headers:{'X-SupaMec-Token':'fixture'}})).json())
   assert.equal(calls.filter(c=>c.kind==='instance').length,2)
   assert.deepEqual((await inbox()).items,[])
   await clock.advanceBy(300_000)
@@ -152,7 +152,7 @@ it('discovers an approval with no chat, applies the signed deadline, and display
   const request=await loopbackClient(t), {state,query,calls}=fixture(), {file,input,cleanup}=hostConfig(t),token='synthetic-local-token'
   let clock=new VirtualClock(start+47*h), engine=approvalEngine(input,token,clock,query), url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const read=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const read=(path:string)=>request(url+path,{headers:{'X-SupaMec-Token':token}})
   const inbox=async()=>personalInboxResponse.parse(await (await read('/api/notifications')).json())
   assert.deepEqual((await inbox()).items,[])
   assert.ok(calls.some(c=>c.kind==='instance'))
@@ -189,12 +189,12 @@ it('discovers an approval with no chat, applies the signed deadline, and display
   assert.equal(sharedUnauth.status,403)
   const shared=await read('/api/entities/'+encodeURIComponent(key))
   assert.equal(shared.status,404)
-  const pics=process.env.PACHAT_APPROVAL_PICTURES, gallery=process.env.PACHAT_APPROVAL_GALLERY
+  const pics=process.env.SUPAMEC_APPROVAL_PICTURES, gallery=process.env.SUPAMEC_APPROVAL_GALLERY
   if (pics) {
     mkdirSync(pics,{recursive:true})
     writeFileSync(join(pics,'approval-discovery.json'),JSON.stringify({fixture:true,chatEvents:0,atHours:[48,50,72],
       inbox:[count48,count50,notices.length],decision,observation:detail},null,2))
-    if (gallery) await promisify(execFile)(gallery,[pics,'--approval-source',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    if (gallery) await promisify(execFile)(gallery,[pics,'--approval-source',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})
   }
   state.objectVisible=false
   assert.equal((await read(endpoint)).status,404)
@@ -233,7 +233,7 @@ it('changes actual delivery time through the configured background Feishu card f
     const open=()=>approvalEngine(configured,token,clock,query,undefined,sdk,()=>()=>{},
       withoutReads ? {knowledgeReads:'off'} : undefined)
     let engine=open(),url=await engine.start()
-    const headers={'X-AIU-Token':token}
+    const headers={'X-SupaMec-Token':token}
     const get=async(path:string)=>(await request(url+path,{headers})).json()
     const inbox=async()=>personalInboxResponse.parse(await get('/api/notifications'))
     async function settle() {
@@ -285,13 +285,13 @@ it('changes actual delivery time through the configured background Feishu card f
       assert.ok(decision.messageAnchors?.some(a=>a.event.endsWith('/444444')))
       assert.deepEqual(decision.knowledgeRefs,['发布 A/审批提醒时限@'+(corrected?2:1)])
       assert.equal(decision.asOf,start+(corrected?72:48)*h)
-      if(corrected && process.env.PACHAT_FEED_GALLERY){
-        const destination=process.env.PACHAT_FEED_PICTURES ?? tmpdir()
+      if(corrected && process.env.SUPAMEC_FEED_GALLERY){
+        const destination=process.env.SUPAMEC_FEED_PICTURES ?? tmpdir()
         mkdirSync(destination,{recursive:true})
         const pictures=mkdtempSync(join(destination,'card-'))
-        await promisify(execFile)(process.env.PACHAT_FEED_GALLERY,[pictures,'--feed-card',url],
-          {env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
-        t.diagnostic('Pachat background card: '+pictures)
+        await promisify(execFile)(process.env.SUPAMEC_FEED_GALLERY,[pictures,'--feed-card',url],
+          {env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})
+        t.diagnostic('SupaMec background card: '+pictures)
       }
       const anchor=decision.messageAnchors![0]!
       const route='/api/conversations/'+encodeURIComponent(anchor.stream)+'/context?'+new URLSearchParams({event:anchor.event,decision:String(receipt.decisionId)})
@@ -334,7 +334,7 @@ it('keeps the original private proof across approval transfer, return, final clo
   const open=()=>approvalEngine(input,token,clock,readBoth)
   let engine=open(),url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const get=(path:string)=>request(url+path,{headers:{'X-SupaMec-Token':token}})
   const groups=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
   const initial=await groups()
   const mine=initial.pending_me.find(row=>row.entityKey===key)!, other=initial.pending_me.find(row=>row.entityKey!==key)!
@@ -363,12 +363,12 @@ it('keeps the original private proof across approval transfer, return, final clo
   assert.equal(before.transitionAt,start+4*h);assert.equal(after.transitionAt,current())
   assert.equal('decisionId' in after,false);assert.equal('freshUntil' in after,false)
   assert.ok(!JSON.stringify(after).includes('ou_other') && !JSON.stringify(after).includes('DO NOT PROJECT'))
-  const gallery=process.env.PACHAT_APPROVAL_LEDGER_GALLERY,pictures=process.env.PACHAT_APPROVAL_LEDGER_PICTURES
+  const gallery=process.env.SUPAMEC_APPROVAL_LEDGER_GALLERY,pictures=process.env.SUPAMEC_APPROVAL_LEDGER_PICTURES
   if(gallery && pictures){
     const marker=join(pictures,'proof-open')
     assert.equal(existsSync(marker),false,'Use a fresh gallery output directory')
     let finished=false
-    const child=promisify(execFile)(gallery,[pictures,'--approval-ledger',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+    const child=promisify(execFile)(gallery,[pictures,'--approval-ledger',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
       .finally(()=>{finished=true})
     await Promise.all([child,(async()=>{
       while(!finished && !existsSync(marker))await new Promise(r=>setTimeout(r,50))
@@ -409,7 +409,7 @@ it('re-enrolls an unchanged pending approval after a grant rotation without carr
   const token='renewal-fixture',open=()=>approvalEngine(input,token,clock,query)
   let engine=open(),url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const get=(path:string)=>request(url+path,{headers:{'X-SupaMec-Token':token}})
   const items=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json()).pending_me
   const old=(await items())[0]!
   const ref=old.history[0]!.evidence[0]!.ref.split('/').at(-1),endpoint='/api/obligations/'+old.id+'/observations/'+ref
@@ -435,7 +435,7 @@ it('honors a personal snooze across restart, rechecks the current agreement, and
   const token='snooze-test',clock=new VirtualClock(start+47*h),open=()=>approvalEngine(input,token,clock,query)
   let engine=open(),url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const headers={'X-SupaMec-Token':token,'Content-Type':'application/json'}
   const get=(path:string)=>request(url+path,{headers})
   const groups=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
   const receipts=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json()).items
@@ -444,7 +444,7 @@ it('honors a personal snooze across restart, rechecks the current agreement, and
   const payload=(baseVersion:string,action:string,extra={})=>({requestId:randomUUID(),baseVersion,action,...extra})
   const first=payload(item.actionVersion!,'snooze',{until:{time:new Date(start+50*h).toISOString()}})
   assert.equal((await post(first,{Origin:'https://elsewhere.example'})).status,403)
-  assert.equal((await post(first,{'X-AIU-Token':'wrong'})).status,404)
+  assert.equal((await post(first,{'X-SupaMec-Token':'wrong'})).status,404)
   const competing={...first,requestId:randomUUID()}
   const outcomes=await Promise.all([post(first),post(competing)])
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409])
@@ -493,16 +493,16 @@ it('restores an owner snooze on undo, and source completion wins before the next
   const {state,query}=fixture(),{input,cleanup}=hostConfig(t),request=await loopbackClient(t)
   const token='owner-snooze-fixture',clock=new VirtualClock(start+47*h),engine=approvalEngine(input,token,clock,query),url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const headers={'X-SupaMec-Token':token,'Content-Type':'application/json'}
   const get=(path:string)=>request(url+path,{headers})
   const groups=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
   const item=(await groups()).pending_me[0]!
   const act=(action:string,baseVersion:string,more={})=>request(url+'/api/obligations/'+item.id+'/actions',{
     method:'POST',headers,body:JSON.stringify({action,baseVersion,requestId:randomUUID(),...more})})
-  const gallery=process.env.PACHAT_SNOOZE_GALLERY,pictures=process.env.PACHAT_SNOOZE_PICTURES
+  const gallery=process.env.SUPAMEC_SNOOZE_GALLERY,pictures=process.env.SUPAMEC_SNOOZE_PICTURES
   if(gallery && pictures){
     mkdirSync(pictures,{recursive:true})
-    await promisify(execFile)(gallery,[pictures,'--snooze',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    await promisify(execFile)(gallery,[pictures,'--snooze',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})
     const revised=(await groups()).pending_me[0]!
     assert.equal(revised.history.filter(e=>e.state==='snoozed').length,1)
     assert.equal(revised.history.at(-1)?.reason,'本人恢复了这项提醒。')
@@ -548,7 +548,7 @@ it('withdraws an already queued delivery on snooze and isolates the next busines
   }
   const engine=approvalEngine(input,token,clock,pausedRead),url=await engine.start()
   t.after(async()=>{release.resolve();await engine.stop();cleanup()})
-  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const headers={'X-SupaMec-Token':token,'Content-Type':'application/json'}
   const get=(p:string)=>request(url+p,{headers})
   const ledger=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
   const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json())
@@ -632,7 +632,7 @@ it('waits for the selected human reply in the original private chat and uses cur
   const open=()=>approvalEngine(configured,token,clock,guardedQuery,undefined,sdk,()=>()=>{})
   let engine=open(),url=await engine.start()
   t.after(async()=>{await engine.stop();cleanup()})
-  const headers={'X-AIU-Token':token,'Content-Type':'application/json'}
+  const headers={'X-SupaMec-Token':token,'Content-Type':'application/json'}
   const get=async(p:string)=>request(url+p,{headers})
   const ledger=async()=>personalLedgerResponse.parse(await (await get('/api/ledger')).json())
   const inbox=async()=>personalInboxResponse.parse(await (await get('/api/notifications')).json()).items
@@ -685,10 +685,10 @@ it('waits for the selected human reply in the original private chat and uses cur
   assert.deepEqual(afterFirst.replyTargets?.map(r=>r.label),['小林'])
   assert.equal((await act({...answered,baseVersion:afterFirst.actionVersion,requestId:randomUUID()})).status,409)
   body.baseVersion=afterFirst.actionVersion
-  const gallery=process.env.PACHAT_REPLY_GALLERY,pictures=process.env.PACHAT_REPLY_PICTURES
+  const gallery=process.env.SUPAMEC_REPLY_GALLERY,pictures=process.env.SUPAMEC_REPLY_PICTURES
   if(gallery && pictures){
     mkdirSync(pictures,{recursive:true})
-    await promisify(execFile)(gallery,[pictures,'--reply-wait',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    await promisify(execFile)(gallery,[pictures,'--reply-wait',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})
   } else {
     assert.equal((await act(body)).status,200);assert.equal((await act(body)).status,200)
   }
@@ -742,8 +742,8 @@ it('waits for the selected human reply in the original private chat and uses cur
   if(gallery && pictures){
     const labels=JSON.parse(readFileSync(join(pictures,'reply-menu.json'),'utf8')) as string[]
     assert.ok(labels.includes('等小林回复') && !labels.includes('等小周回复'))
-    await promisify(execFile)(gallery,[pictures,'--reply-arrived',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
-    await promisify(execFile)(gallery,[pictures,'--reply-source',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})
+    await promisify(execFile)(gallery,[pictures,'--reply-arrived',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})
+    await promisify(execFile)(gallery,[pictures,'--reply-source',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})
     writeFileSync(join(pictures,'reply-outcome.json'),JSON.stringify({source:opened.focus,sourceRows:opened.items.length,menu:labels,knowledge:finalReceipts[0]!.knowledgeRefs,
       receiptsAfterRestart:finalReceipts.length,repliesVerified:history.filter(e=>e.reason==='已核验到指定回复。').length,
       withdrawals:history.filter(e=>e.reason.startsWith('暂时无法复核指定回复')).length,

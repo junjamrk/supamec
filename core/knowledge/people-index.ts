@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { Store } from '../storage/store.ts'
 import type { KbPersonAliasRecord } from '../storage/super-agent.ts'
 import { ensureMemoryV3Schema } from './claims-store.ts'
@@ -54,6 +55,8 @@ export interface UpsertPersonInput {
   openId: string
   canonicalName: string
   aliases?: readonly string[]
+  email?: string
+  pinyin?: string
   role?: string
   team?: string
   vipWeight?: number
@@ -64,6 +67,80 @@ export interface UpsertPersonInput {
   note?: string
   wikilinks?: readonly string[]
   at?: number
+}
+
+interface TrieNode {
+  children: Map<string, TrieNode>
+  fail: TrieNode | null
+  outputs: Set<string>
+}
+
+/**
+ * In-memory Aho-Corasick multi-pattern matcher over display_name, aliases, open_id, email, pinyin.
+ * Scans raw unsegmented queries (e.g. "王小明昨天发的PR", "Alice Chen") in O(n) time.
+ */
+export class AhoCorasickPersonMatcher {
+  private readonly root: TrieNode = { children: new Map(), fail: null, outputs: new Set() }
+  private built = false
+
+  addPattern(pattern: string, openId: string): void {
+    const clean = pattern.trim().toLowerCase()
+    if (clean.length < 2) return
+    let node = this.root
+    for (const ch of clean) {
+      let next = node.children.get(ch)
+      if (!next) {
+        next = { children: new Map(), fail: null, outputs: new Set() }
+        node.children.set(ch, next)
+      }
+      node = next
+    }
+    node.outputs.add(openId)
+    this.built = false
+  }
+
+  build(): void {
+    if (this.built) return
+    const queue: TrieNode[] = []
+    this.root.fail = this.root
+    for (const child of this.root.children.values()) {
+      child.fail = this.root
+      queue.push(child)
+    }
+    while (queue.length > 0) {
+      const curr = queue.shift()!
+      for (const [ch, child] of curr.children.entries()) {
+        let f = curr.fail
+        while (f && f !== this.root && !f.children.has(ch)) {
+          f = f.fail
+        }
+        child.fail = f?.children.get(ch) ?? this.root
+        if (child.fail === child) child.fail = this.root
+        for (const outId of child.fail.outputs) {
+          child.outputs.add(outId)
+        }
+        queue.push(child)
+      }
+    }
+    this.built = true
+  }
+
+  scan(text: string): string[] {
+    if (!text.trim()) return []
+    this.build()
+    const matched = new Set<string>()
+    let node = this.root
+    for (const ch of text.toLowerCase()) {
+      while (node !== this.root && !node.children.has(ch)) {
+        node = node.fail ?? this.root
+      }
+      node = node.children.get(ch) ?? this.root
+      for (const id of node.outputs) {
+        matched.add(id)
+      }
+    }
+    return [...matched]
+  }
 }
 
 export interface IndexedPersonEntry {
@@ -87,6 +164,7 @@ export class PeopleIndex {
   private readonly db: DatabaseSync | null
   private readonly dualBrain: DualBrainKB
   private readonly nowMs: () => number
+  private readonly matcherByOwner = new Map<string, AhoCorasickPersonMatcher>()
 
   constructor(options: {
     store: Store
@@ -101,6 +179,46 @@ export class PeopleIndex {
     if (this.db) {
       ensureMemoryV3Schema(this.db)
     }
+  }
+
+  invalidateMatcher(owner?: string): void {
+    if (owner) this.matcherByOwner.delete(owner)
+    else this.matcherByOwner.clear()
+  }
+
+  private getMatcher(owner: string): AhoCorasickPersonMatcher {
+    const existing = this.matcherByOwner.get(owner)
+    if (existing) return existing
+    const matcher = new AhoCorasickPersonMatcher()
+    if (this.db) {
+      const peopleRows = this.db.prepare(`
+        SELECT person_id, display_name, page_slug FROM kb_people_v2 WHERE owner = ?
+      `).all(owner) as Array<{ person_id: string, display_name: string, page_slug: string }>
+      for (const p of peopleRows) {
+        const openId = p.page_slug.replace(/^people\//u, '')
+        if (!isValidFeishuOpenId(openId)) continue
+        matcher.addPattern(openId, openId)
+        matcher.addPattern(p.display_name, openId)
+        const idRows = this.db.prepare(`
+          SELECT external_id FROM kb_person_identities WHERE person_id = ?
+        `).all(p.person_id) as Array<{ external_id: string }>
+        for (const idr of idRows) {
+          matcher.addPattern(idr.external_id, openId)
+        }
+      }
+      const aliasRows = this.db.prepare(`
+        SELECT open_id, canonical_name, alias FROM kb_people_aliases WHERE owner = ?
+      `).all(owner) as Array<{ open_id: string, canonical_name: string, alias: string }>
+      for (const ar of aliasRows) {
+        if (!isValidFeishuOpenId(ar.open_id)) continue
+        matcher.addPattern(ar.open_id, ar.open_id)
+        matcher.addPattern(ar.canonical_name, ar.open_id)
+        matcher.addPattern(ar.alias, ar.open_id)
+      }
+    }
+    matcher.build()
+    this.matcherByOwner.set(owner, matcher)
+    return matcher
   }
 
   private mapPersonV2(r: Record<string, unknown>): PersonV2Record {
@@ -177,6 +295,7 @@ export class PeopleIndex {
         person_id = excluded.person_id,
         verified_source = excluded.verified_source
     `).run(network, externalId, input.personId, input.verifiedSource)
+    this.invalidateMatcher()
     return {
       network,
       externalId,
@@ -244,6 +363,7 @@ export class PeopleIndex {
    * NEVER auto-merges, and caps open suggestions at `MAX_OPEN_MERGE_SUGGESTIONS` (5).
    */
   proposeMergeSuggestion(input: {
+    owner?: string
     personA: string
     personB: string
     evidenceDiff: Record<string, unknown>
@@ -253,6 +373,15 @@ export class PeopleIndex {
     ensureMemoryV3Schema(this.db)
     const [a, b] = [input.personA.trim(), input.personB.trim()].sort()
     if (!a || !b || a === b) return null
+
+    // Permanently respect prior 'distinct' rejections!
+    const distinctRow = this.db.prepare(`
+      SELECT 1 FROM kb_person_merge_suggestions
+      WHERE person_a = ? AND person_b = ? AND status = 'distinct'
+    `).get(a, b)
+    if (distinctRow) {
+      return null
+    }
 
     const existing = this.db.prepare(`
       SELECT * FROM kb_person_merge_suggestions
@@ -268,7 +397,8 @@ export class PeopleIndex {
     }
 
     const id = `mrg_${createHash('sha256').update(`${a}|${b}`).digest('hex').slice(0, 16)}`
-    const createdAt = new Date(input.at ?? this.nowMs()).toISOString()
+    const nowMs = input.at ?? this.nowMs()
+    const createdAt = new Date(nowMs).toISOString()
     this.db.prepare(`
       INSERT INTO kb_person_merge_suggestions(id, person_a, person_b, evidence_diff_json, status, created_at)
       VALUES (?, ?, ?, ?, 'open', ?)
@@ -277,6 +407,36 @@ export class PeopleIndex {
         status = 'open',
         created_at = excluded.created_at
     `).run(id, a, b, JSON.stringify(input.evidenceDiff), createdAt)
+
+    // Emit unified learning_proposals(kind='person_merge')
+    try {
+      ensurePolicyAndChannelsSchema(this.db)
+      const owner = input.owner ?? 'owner'
+      const scopeKey = `person_merge:${a}|${b}`
+      const alreadyDismissed = this.db.prepare(`
+        SELECT 1 FROM learning_proposals
+        WHERE owner = ? AND kind = 'person_merge' AND scope_key = ? AND status = 'dismissed'
+      `).get(owner, scopeKey)
+      const alreadyOpen = this.db.prepare(`
+        SELECT 1 FROM learning_proposals
+        WHERE owner = ? AND kind = 'person_merge' AND scope_key = ? AND status = 'open'
+      `).get(owner, scopeKey)
+      if (!alreadyDismissed && !alreadyOpen) {
+        this.db.prepare(`
+          INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
+          VALUES (?, ?, 'person_merge', ?, ?, 'open', ?, NULL)
+        `).run(
+          `prop_${randomUUID()}`,
+          owner,
+          scopeKey,
+          JSON.stringify({ suggestionId: id, personA: a, personB: b, evidenceDiff: input.evidenceDiff }),
+          nowMs,
+        )
+      }
+    } catch {
+      // learning_proposals optional in minimal test DBs
+    }
+
     const row = this.db.prepare('SELECT * FROM kb_person_merge_suggestions WHERE id = ?').get(id)!
     return this.mapMergeSuggestion(row)
   }
@@ -305,6 +465,18 @@ export class PeopleIndex {
       const personB = String(existing.person_b)
       this.db.prepare("UPDATE kb_person_identities SET person_id = ?, verified_source = 'owner_confirmed' WHERE person_id = ?")
         .run(personA, personB)
+      this.invalidateMatcher()
+    }
+    try {
+      const pair = [String(existing.person_a), String(existing.person_b)].sort()
+      const scopeKey = `person_merge:${pair[0]}|${pair[1]}`
+      this.db.prepare(`
+        UPDATE learning_proposals
+        SET status = ?, resolved_at = ?
+        WHERE kind = 'person_merge' AND scope_key = ?
+      `).run(decision === 'merged' ? 'accepted' : 'dismissed', this.nowMs(), scopeKey)
+    } catch {
+      // learning_proposals optional
     }
     const updated = this.db.prepare('SELECT * FROM kb_person_merge_suggestions WHERE id = ?').get(id)!
     return this.mapMergeSuggestion(updated)
@@ -341,7 +513,12 @@ export class PeopleIndex {
     const at = input.at ?? this.nowMs()
     const atIso = new Date(at).toISOString()
     const confidence = input.confidence ?? 1.0
-    const allAliases = [...new Set([canonicalName, ...(input.aliases ?? []).map(a => a.trim()).filter(Boolean)])]
+    const allAliases = [...new Set([
+      canonicalName,
+      ...(input.aliases ?? []),
+      ...(input.email ? [input.email] : []),
+      ...(input.pinyin ? [input.pinyin] : []),
+    ].map(a => a.trim()).filter(Boolean))]
 
     for (const alias of allAliases) {
       this.store.superAgent.upsertPersonAlias({
@@ -377,7 +554,16 @@ export class PeopleIndex {
         personId,
         verifiedSource: input.verifiedSource ?? 'api_exact',
       })
+      if (input.email?.trim()) {
+        this.linkIdentity({
+          network: 'email',
+          externalId: input.email.trim().toLowerCase(),
+          personId,
+          verifiedSource: input.verifiedSource ?? 'api_exact',
+        })
+      }
     }
+    this.invalidateMatcher(input.owner)
 
     const truthLines = [
       `- open_id: \`${openId}\``,
@@ -447,6 +633,69 @@ export class PeopleIndex {
   }
 
   /**
+   * Scans `kb_people_v2` for ambiguous duplicate display names and emits `person_merge` proposals
+   * (never auto-merging, and permanently respecting `'distinct'` rejections).
+   */
+  detectAmbiguousPersonMerges(owner: string, at?: number): PersonMergeSuggestionRecord[] {
+    if (!this.db) return []
+    const rows = this.db.prepare(`
+      SELECT person_id, display_name, role_summary FROM kb_people_v2 WHERE owner = ? ORDER BY person_id ASC
+    `).all(owner) as Array<{ person_id: string, display_name: string, role_summary: string | null }>
+    const byName = new Map<string, Array<{ person_id: string, display_name: string, role_summary: string | null }>>()
+    for (const r of rows) {
+      const key = r.display_name.trim().toLowerCase()
+      if (!key) continue
+      const list = byName.get(key) ?? []
+      list.push(r)
+      byName.set(key, list)
+    }
+    const created: PersonMergeSuggestionRecord[] = []
+    for (const group of byName.values()) {
+      if (group.length < 2) continue
+      for (let i = 0; i < group.length; i += 1) {
+        for (let j = i + 1; j < group.length; j += 1) {
+          const sug = this.proposeMergeSuggestion({
+            owner,
+            personA: group[i]!.person_id,
+            personB: group[j]!.person_id,
+            evidenceDiff: {
+              reason: 'ambiguous_display_name',
+              displayName: group[i]!.display_name,
+              roleA: group[i]!.role_summary,
+              roleB: group[j]!.role_summary,
+            },
+            at,
+          })
+          if (sug) created.push(sug)
+        }
+      }
+    }
+    return created
+  }
+
+  /**
+   * Gear 1 Aho-Corasick / Trie scan over raw unsegmented query (`"王小明"`, `"Alice Chen"`, email, pinyin, `ou_*`).
+   * Never auto-merges ambiguous names; returns all distinct matching `IndexedPersonEntry` records.
+   */
+  scanQuery(owner: string, rawQuery: string): IndexedPersonEntry[] {
+    const matcher = this.getMatcher(owner)
+    const matchedIds = new Set(matcher.scan(rawQuery))
+    for (const m of rawQuery.matchAll(/\bou_[a-zA-Z0-9_-]{2,}\b/gu)) {
+      matchedIds.add(m[0]!)
+    }
+    const entries: IndexedPersonEntry[] = []
+    for (const openId of matchedIds) {
+      try {
+        const resolved = this.resolveByOpenId(owner, openId)
+        if (resolved) entries.push(resolved)
+      } catch {
+        // skip invalid openId
+      }
+    }
+    return entries
+  }
+
+  /**
    * Returns all distinct `open_id` entries matching a name or alias WITHOUT merging them.
    * Callers receive an array so ambiguous display names remain explicitly disambiguated.
    */
@@ -465,6 +714,9 @@ export class PeopleIndex {
           if (isValidFeishuOpenId(slugId)) distinctOpenIds.add(slugId)
         }
       }
+    }
+    for (const acMatch of this.scanQuery(owner, query)) {
+      distinctOpenIds.add(acMatch.openId)
     }
     const entries: IndexedPersonEntry[] = []
     for (const openId of distinctOpenIds) {

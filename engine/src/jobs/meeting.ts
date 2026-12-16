@@ -260,7 +260,7 @@ export class MeetingJobRunner {
     this.notifier = opts.notifier;
     this.ports = opts.ports;
     this.cmd = opts.cmd;
-    this.meetingsDir = expandHomePath(opts.meetingsDir ?? '~/.aiu-spy/meetings');
+    this.meetingsDir = expandHomePath(opts.meetingsDir ?? '~/.supamec/meetings');
     this.earScriptPath = opts.earScriptPath ?? join(ENGINE_ROOT, '..', 'ear', 'ear.py');
     this.engineUrl = opts.engineUrl ?? `http://${opts.triggers.server.bind}`;
     this.promptsDir = opts.promptsDir ?? join(ENGINE_ROOT, 'prompts');
@@ -637,9 +637,9 @@ export class MeetingJobRunner {
 
     const earDir = dirname(this.earScriptPath);
     const candidatePythons = [
-      process.env.AIU_SPY_EAR_PYTHON?.trim(),
+      process.env.SUPAMEC_EAR_PYTHON?.trim(),
       join(earDir, '.venv', 'bin', 'python3'),
-      expandHomePath('~/.aiu-spy/venv/bin/python3'),
+      expandHomePath('~/.supamec/venv/bin/python3'),
     ].filter((p): p is string => Boolean(p));
     const earPython = candidatePythons.find((p) => existsSync(p));
     if (!earPython) {
@@ -1494,7 +1494,7 @@ export class MeetingRoomCoordinator {
     this.bus = opts.bus;
     this.meetingRunner = opts.meetingRunner;
     this.delegation = opts.delegation;
-    this.meetingsDir = expandHomePath(opts.meetingsDir ?? '~/.aiu-spy/meetings');
+    this.meetingsDir = expandHomePath(opts.meetingsDir ?? '~/.supamec/meetings');
     this.onAskQuestion = opts.onAskQuestion;
     this.onMeetingClosedOut = opts.onMeetingClosedOut;
     this.onBadgeChanged = opts.onBadgeChanged;
@@ -1827,7 +1827,7 @@ export class MeetingRoomCoordinator {
       session_key: sessionKey,
       ext_id: `meeting_summary:${canonicalId}`,
       role: 'meeting_summary',
-      sender_name: '👻 幕僚长 · 会后收口',
+      sender_name: 'Mec · 会后总结',
       content: summaryContent,
       rich_meta: {
         decisions: digest.decisions,

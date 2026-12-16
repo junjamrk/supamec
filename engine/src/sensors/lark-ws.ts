@@ -415,7 +415,7 @@ export function extractWsDirectMessage(payload: Record<string, unknown>): LarkWs
 }
 
 /**
- * Single `@larksuiteoapi/node-sdk` WSClient consumer for AIU-SPY.
+ * Single `@larksuiteoapi/node-sdk` WSClient consumer for SupaMec.
  * NEVER spawns `lark-cli event` (prevents Feishu random multi-connection event splits).
  */
 export class LarkWsSensor {

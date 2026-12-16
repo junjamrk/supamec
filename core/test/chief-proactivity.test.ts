@@ -8,7 +8,7 @@ import { createChiefTools, toModelToolSpecs } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
 import { buildFunnelView } from '../derive/funnel.ts'
 import { formatRef, type Change } from '../domain.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../model/local-gateway.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -157,14 +157,14 @@ it('runs Chief loop with append-only tail meter, anti-injection memory queue, WA
   const seenRequests: ChatTurnRequest[] = []
   let step = 0
   const mockModel: ChatModelPort = {
-    model: 'Aiden/aiu-gpt-6-astra',
+    model: 'Aiden/pro-gpt-6-astra',
     async turn(req) {
       seenRequests.push({ ...req, messages: [...req.messages] })
       step += 1
       if (step === 1) {
         return {
           text: '',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 5,
           usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 25, totalTokens: 125 },
           toolCalls: [
@@ -182,7 +182,7 @@ it('runs Chief loop with append-only tail meter, anti-injection memory queue, WA
       }
       return {
         text: '已查到小林关于周报的请求，并生成待审批回复草稿（等待你确认后才会发送）。',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         latencyMs: 5,
         usage: { inputTokens: 200, cachedInputTokens: 90, outputTokens: 30, totalTokens: 230 },
         toolCalls: [],
@@ -262,10 +262,10 @@ it('caps proactivity at Level 2, coalesces bursts in 10m window, respects quiet 
   const p0 = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'p0-svc', ref: 'r4', title: 'P0 告警', isP0: true, nowMs: nightMs }, { quietHours: '22:00-08:30', frontApp: 'Cursor' })
   assert.equal(p0.action, 'notify_now')
 
-  // 10-min burst cooldown coalesces repeated L1 triggers for same groupKey.
-  const first = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e1', title: '告警 1', nowMs: dayMs })
-  const burst = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e2', title: '告警 2', nowMs: dayMs + 60_000 })
-  const after = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e3', title: '告警 3', nowMs: dayMs + 11 * 60_000 })
+  // 10-min burst cooldown coalesces repeated L1 triggers for same groupKey (when calibration passed/bypassed).
+  const first = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e1', title: '告警 1', nowMs: dayMs }, { enforceCalibration: false })
+  const burst = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e2', title: '告警 2', nowMs: dayMs + 60_000 }, { enforceCalibration: false })
+  const after = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e3', title: '告警 3', nowMs: dayMs + 11 * 60_000 }, { enforceCalibration: false })
   assert.equal(first.action, 'notify_now')
   assert.equal(burst.action, 'coalesced')
   assert.equal(burst.burstCount, 2)
@@ -383,7 +383,7 @@ it('initializes 028-proactivity-and-desk idempotently, reuses proactive_cooldown
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'suppress', groupKey: 's1', ref: 'r1', title: 'x', nowMs: dayMs }).action, 'silent')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'brief', groupKey: 's2', ref: 'r2', title: 'x', nowMs: dayMs }).action, 'drawer_only')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'ledger', groupKey: 's3', ref: 'r3', title: 'x', nowMs: dayMs }).action, 'defer_to_digest')
-  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's4', ref: 'r4', title: 'x', nowMs: dayMs }).action, 'notify_now')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's4', ref: 'r4', title: 'x', nowMs: dayMs }, { enforceCalibration: false }).action, 'notify_now')
 })
 
 it('runs migration 036 and RoutineScheduler 5 triggers (cron overlap, watch_diff zero-wake, sla_due 3-step, daily_checkin 14d park, outbound followup sniff)', async t => {
@@ -690,19 +690,30 @@ it('enforces AmbientJudge policies, quiescence batching, atomic observed->receiv
   })
   assert.equal(tooEarly.evaluated, false)
 
-  // After quiescence: SoR evidence absent -> fails silent, remains 'observed'
+  // After quiescence: SoR evidence absent -> fails silent & atomically collapses (zero row leak)
   const noSorRes = await judge.evaluateRoom(owner, room, {
     nowMs: nowMs + 15_000,
     judge: () => ({ engage: true, reason: 'alert', triggerEventId: 'ev_no_sor' }),
   })
   assert.equal(noSorRes.engaged, false)
   assert.equal(noSorRes.reason, 'missing_sor_evidence_fail_silent')
-  assert.equal(judge.getObservation(owner, room, 'ev_no_sor')?.status, 'observed')
+  assert.equal(judge.getObservation(owner, room, 'ev_no_sor')?.status, 'collapsed')
 
-  // Judge unavailable -> fails silent
+  // Judge unavailable -> fails silent & atomically collapses pending observation
+  nowMs += 16_000
+  judge.observeMessage({
+    owner,
+    stream: room,
+    eventId: 'ev_no_judge',
+    senderId: peer,
+    text: 'OnCall 单 #41 需要确认',
+    sorEvidenceRefs: ['sor:oncall:41'],
+    nowMs,
+  })
   const noJudgeRes = await judge.evaluateRoom(owner, room, { nowMs: nowMs + 15_000 })
   assert.equal(noJudgeRes.engaged, false)
   assert.equal(noJudgeRes.reason, 'judge_unavailable_fail_silent')
+  assert.equal(judge.getObservation(owner, room, 'ev_no_judge')?.status, 'collapsed')
 
   // Add message with valid SoR evidence -> atomically flips observed -> received
   nowMs += 20_000

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { SystemClock, type Clock } from '../clock.ts'
-import type { Freshness, Observation, ObservationError } from '../domain.ts'
-import type { Capability, ResponsibilityFact } from '../ports.ts'
+import type { Freshness, Obligation, Observation, ObservationError } from '../domain.ts'
+import type { Capability, ProjectedObligation, ResponsibilityFact } from '../ports.ts'
 import { commandFor, type Operands, type Operation, type Result, type Runner } from './commands.ts'
 import { readCommand } from './exec.ts'
 import { parseSecurityFdeRiskKey, securityFdeRiskKey } from './keys.ts'
@@ -712,6 +712,20 @@ export class SecurityFdeAdapter implements Capability {
       conclusion: `${heading} · ${zh}`,
       conclusionEn: `${heading} · ${en}`,
       category: 'security',
+    }
+  }
+
+  projectObligation(entity: Observation, _selfId: string, _prev?: Obligation | null): ProjectedObligation | null {
+    const fact = this.responsibility(entity)
+    if (!fact) return null
+    return {
+      ...fact,
+      ...(fact.phase === 'pending_me'
+        ? { direction: 'i_owe' as const }
+        : fact.phase === 'waiting_other'
+          ? { direction: 'waiting_on' as const }
+          : {}),
+      entityKey: entity.entityKey,
     }
   }
 }

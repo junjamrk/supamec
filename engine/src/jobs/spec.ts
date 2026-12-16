@@ -308,10 +308,10 @@ export class SpecJobRunner {
     this.worktree = opts.worktree;
     this.cmd = opts.cmd;
     this.ports = opts.ports;
-    this.vendorDir = opts.vendorDir ?? join(process.cwd(), 'vendor', 'aiu');
+    this.vendorDir = opts.vendorDir ?? join(process.cwd(), 'vendor', 'integrations');
     this.promptsDir = opts.promptsDir ?? join(ENGINE_ROOT, 'prompts');
     this.schemasDir = opts.schemasDir ?? join(ENGINE_ROOT, 'schemas');
-    this.ctxDir = expandHomePath(opts.ctxDir ?? '~/.aiu-spy/ctx');
+    this.ctxDir = expandHomePath(opts.ctxDir ?? '~/.supamec/ctx');
     this.now = opts.now ?? (() => Date.now());
 
     this.fixRunner =
@@ -876,7 +876,7 @@ export class SpecJobRunner {
           type: 'ready',
           channel: 'decide',
           lines: [
-            `【AIU 委派·${truncate(spec.title, 14)}】建议委派团队协同`,
+            `【SupaMec 委派·${truncate(spec.title, 14)}】建议委派团队协同`,
             `证据：${truncate(spec.dispatch_reason || preview.summary, 68)}`,
             `已做：已通过 dispatch.mjs 预览校验（outcome=${preview.outcome}）`,
             `清单：${preview.planFile} (sha:${preview.planSha.slice(0, 12)})`,
@@ -889,7 +889,7 @@ export class SpecJobRunner {
               primary: true,
               ops: [
                 {
-                  op: 'aiu.dispatch',
+                  op: 'task.dispatch',
                   params: {
                     plan_file: preview.planFile,
                     plan_sha: preview.planSha,
@@ -991,8 +991,8 @@ export class SpecJobRunner {
 
   /**
    * P1-10 / R3-09: Generates the EXACT validated plan shape accepted by pinned
-   * `vendor/aiu/task-ops/skills/aiu-task-operations/scripts/dispatch.mjs` (NO `task.summary`!).
-   * NEVER falls back to hard-coded `'spy-default-group'` or `'aiu-spy-owner'` — only surfaces
+   * `vendor/integrations/task-ops/skills/task-operations/scripts/dispatch.mjs` (NO `task.summary`!).
+   * NEVER falls back to hard-coded `'spy-default-group'` or `'supamec-owner'` — only surfaces
    * the optional dispatch preview when explicit `groupId` AND `assignees` are resolved!
    */
   private async buildDispatchPreview(
@@ -1002,7 +1002,7 @@ export class SpecJobRunner {
     const groupId = (
       session.dispatchGroupId ??
       spec.dispatch_group_id ??
-      process.env.AIU_DISPATCH_GROUP_ID ??
+      process.env.SUPAMEC_DISPATCH_GROUP_ID ??
       ''
     ).trim();
 
@@ -1074,7 +1074,7 @@ export class SpecJobRunner {
       this.vendorDir,
       'task-ops',
       'skills',
-      'aiu-task-operations',
+      'task-operations',
       'scripts',
       'dispatch.mjs',
     );

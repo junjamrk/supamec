@@ -160,7 +160,7 @@ export class StewardJobRunner {
       const erdFile = join(jobCtxDir, 'erd.md');
       writeFileSync(erdFile, plan.erd_markdown || `# ${req.title}\n`, 'utf8');
 
-      // Build task-ops preview plan file (pinned SHA for `aiu.dispatch` or batch `todo.create`)
+      // Build task-ops preview plan file (pinned SHA for `task.dispatch` or batch `todo.create`)
       const planPayload = {
         title: req.title,
         source_url: req.source_url ?? null,

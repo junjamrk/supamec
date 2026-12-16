@@ -102,6 +102,46 @@ export class OutboundEchoRegistry {
     }
     this.db = db
     this.defaultTtlMs = defaultTtlMs
+    this.ensureFlexibleChannelColumn()
+  }
+
+  private ensureFlexibleChannelColumn(): void {
+    const row = this.db
+      .prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='outbound_echo_registry'")
+      .get() as { sql?: string } | undefined
+    if (!row?.sql || !/CHECK\s*\(\s*send_channel\s+IN\s*\(/iu.test(row.sql)) return
+    const nested = this.db.isTransaction
+    this.db.exec(nested ? 'SAVEPOINT echo_registry_flex' : 'BEGIN IMMEDIATE')
+    try {
+      this.db.exec(`
+        CREATE TABLE outbound_echo_registry_flex (
+          owner TEXT NOT NULL,
+          message_id TEXT PRIMARY KEY,
+          stream TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          reply_prefix_hash TEXT NOT NULL,
+          source_intent_id TEXT,
+          send_channel TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        INSERT INTO outbound_echo_registry_flex (
+          owner, message_id, stream, content_hash, reply_prefix_hash,
+          source_intent_id, send_channel, expires_at, created_at
+        )
+        SELECT
+          owner, message_id, stream, content_hash, reply_prefix_hash,
+          source_intent_id, send_channel, expires_at, created_at
+        FROM outbound_echo_registry;
+        DROP TABLE outbound_echo_registry;
+        ALTER TABLE outbound_echo_registry_flex RENAME TO outbound_echo_registry;
+        CREATE INDEX outbound_echo_registry_lookup ON outbound_echo_registry(owner, stream, expires_at);
+      `)
+      this.db.exec(nested ? 'RELEASE echo_registry_flex' : 'COMMIT')
+    } catch (error) {
+      this.db.exec(nested ? 'ROLLBACK TO echo_registry_flex; RELEASE echo_registry_flex' : 'ROLLBACK')
+      throw error
+    }
   }
 
   record(input: RecordEchoInput): EchoRecord {

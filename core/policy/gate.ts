@@ -1,6 +1,19 @@
+import { resolve as resolvePath, relative as relativePath, isAbsolute as isAbsolutePath, sep as pathSep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { Initiative, SendMode } from '../domain.ts'
+import {
+  legacyInitiativeFromLevel,
+  normalizeInitiative,
+  type Initiative,
+  type InitiativeLevel,
+  type SendMode,
+} from '../domain.ts'
+import { ensureMemoryV3Schema } from '../knowledge/claims-store.ts'
+import type {
+  EvaluateToolCallInput as PortEvaluateToolCallInput,
+  PolicyGatePort,
+  ToolGateVerdict as PortToolGateVerdict,
+} from '../ports.ts'
 import {
   ensurePolicyAndChannelsSchema,
   evaluateRedLines,
@@ -11,7 +24,7 @@ import {
 } from '../outbound/intents.ts'
 
 export type ScopeKey = string
-export type InitiativeLevel = 0 | 1 | 2
+export type { InitiativeLevel }
 export type ToolRuleScopeLevel = 'deny' | 'site' | 'tool' | 'connector' | 'category'
 export type ToolRuleEffect = 'deny' | 'require_approval' | 'always_allow'
 export type DisclosureRuleAction = 'hard_block' | 'redact'
@@ -64,19 +77,24 @@ export interface ToolRuleRecord {
   updatedAt: number
 }
 
-export interface EvaluateToolCallInput {
+export interface EvaluateToolCallInput extends PortEvaluateToolCallInput {
   owner: string
   tool: string
+  args?: Record<string, unknown>
+  toolKind?: string
+  cwd?: string
+  targetUrl?: string
+  allowedRoots?: readonly string[]
+  trustedSites?: readonly string[]
+  autoReview?: boolean
   connector?: string
   category?: string
   site?: string
   scopeChain?: readonly ScopeKey[]
   taintTags?: readonly string[]
-  redLines?: readonly RedLineHit[]
-  redLineInput?: RedLineInput
 }
 
-export interface ToolGateVerdict {
+export interface ToolGateVerdict extends PortToolGateVerdict {
   decision: ToolRuleEffect
   reason: string
   matchedRules: ToolRuleRecord[]
@@ -147,52 +165,12 @@ const UNTRUSTED_TAINT_TAGS = new Set([
   'third_party_untrusted',
 ])
 
-const LEARNING_AND_DISCLOSURE_TABLES_SQL = `
-  CREATE TABLE IF NOT EXISTS learning_signals (
-    signal_id TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN (
-      'draft_approved_unmodified',
-      'draft_edited',
-      'draft_rejected_explicit',
-      'draft_expired_unattended',
-      'funnel_feedback',
-      'claim_corrected',
-      'dream_reverted',
-      'harness_trajectory',
-      'verdict_violation',
-      'disclosure_corrected'
-    )),
-    scope_key TEXT,
-    brain TEXT NOT NULL DEFAULT 'work' CHECK (brain IN ('private','work')),
-    sensitivity TEXT NOT NULL DEFAULT 'normal' CHECK (sensitivity IN ('normal','l4','unknown')),
-    payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    processed_by_dream_id TEXT,
-    created_at TEXT NOT NULL
-  ) STRICT;
-  CREATE INDEX IF NOT EXISTS idx_signals_unprocessed ON learning_signals(owner, brain, processed_by_dream_id, created_at);
-
-  CREATE TABLE IF NOT EXISTS disclosure_rules (
-    rule_id TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    scope_key TEXT NOT NULL,
-    pattern TEXT NOT NULL,
-    label TEXT NOT NULL,
-    action TEXT NOT NULL CHECK (action IN ('hard_block','redact')),
-    created_at TEXT NOT NULL
-  ) STRICT;
-`
-
 export function initiativeToLevel(initiative: Initiative | InitiativeLevel): InitiativeLevel {
-  if (initiative === 0 || initiative === 'strict') return 0
-  if (initiative === 2 || initiative === 'proactive') return 2
-  return 1
+  return normalizeInitiative(initiative)
 }
 
 export function levelToInitiative(level: InitiativeLevel): Initiative {
-  if (level <= 0) return 'strict'
-  if (level >= 2) return 'proactive'
-  return 'normal'
+  return legacyInitiativeFromLevel(level)
 }
 
 export function normalizeDialSendMode(raw: unknown): SendMode {
@@ -204,9 +182,12 @@ export function normalizeDialSendMode(raw: unknown): SendMode {
 }
 
 export function normalizeDialInitiative(raw: unknown): InitiativeLevel {
-  if (raw === 0 || raw === 'strict') return 0
-  if (raw === 1 || raw === 'normal') return 1
-  if (raw === 2 || raw === 'proactive') return 2
+  if (
+    raw === 0 || raw === 1 || raw === 2 || raw === 3 || raw === 4
+    || raw === 'strict' || raw === 'normal' || raw === 'proactive'
+  ) {
+    return normalizeInitiative(raw)
+  }
   throw new OutboundError(400, 'invalid_state', `Unsupported initiative dial value: ${String(raw)}`)
 }
 
@@ -228,19 +209,178 @@ function matchesPattern(pattern: string, target: string | undefined): boolean {
   return new RegExp(`^${escaped}$`, 'u').test(target)
 }
 
+function isSafeDisclosurePattern(pattern: string): boolean {
+  if (!pattern || pattern.length > 500) return false
+  // Reject classic nested quantifiers that can cause catastrophic ReDoS backtracking
+  if (/\([^)]*[+*][^)]*\)[+*{]/u.test(pattern)) return false
+  return true
+}
+
 function compileDisclosureRegex(pattern: string): RegExp {
+  if (!isSafeDisclosurePattern(pattern)) {
+    const escaped = pattern.slice(0, 200).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    return new RegExp(escaped, 'giu')
+  }
   const literalMatch = /^\/(.+)\/([a-z]*)$/u.exec(pattern)
   if (literalMatch) {
     const body = literalMatch[1] ?? ''
     const rawFlags = literalMatch[2] ?? ''
     const flags = rawFlags.includes('g') ? rawFlags : `${rawFlags}g`
-    return new RegExp(body, flags)
+    try {
+      return new RegExp(body, flags)
+    } catch {
+      const escaped = body.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+      return new RegExp(escaped, 'giu')
+    }
   }
   const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   return new RegExp(escaped, 'giu')
 }
 
-export class UnifiedPolicyGate {
+const SENSITIVE_PATH_PATTERNS = [
+  /(?:^|[/\\])private-brain(?:[/\\]|$)/iu,
+  /(?:^|[/\\])\.(?:ssh|aws|gnupg|kube|docker|npmrc|netrc|git-credentials)(?:[/\\]|$)/iu,
+  /(?:^|[/\\])\.env(?:\.[^/\\]+)?$/iu,
+  /(?:^|[/\\])keychains?(?:[/\\]|$)/iu,
+  /^\/etc\/(?:passwd|shadow|sudoers)$/iu,
+]
+
+const BLOCKED_SHELL_PATTERNS = [
+  /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:\/|~|\$HOME|\*)\s*(?:$|;|&|\|)/iu,
+  /\bmkfs(?:\.[a-z0-9]+)?\b/iu,
+  /\bdd\s+if=.*\bof=\/dev\//iu,
+  /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/u,
+  /\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sh|bash|zsh)\b/iu,
+  /\bsecurity\s+find-generic-password\b/iu,
+  /\bcat\s+[^|;\n]*(?:\.ssh\/|\.aws\/|private-brain\/)/iu,
+]
+
+const RISKY_SHELL_PATTERNS = [
+  /\bsudo\b/iu,
+  /\bgit\s+push\b/iu,
+  /\bnpm\s+publish\b/iu,
+  /\brm\s+-[a-z]*r[a-z]*f\b/iu,
+  /\b(?:chmod|chown)\b/iu,
+  /\bkill\s+-9\b|\bpkill\b/iu,
+]
+
+const SHELL_TOOL_NAMES = new Set(['bash', 'sh', 'zsh', 'exec', 'shell', 'run_command', 'run_in_sandbox', 'run_shell'])
+const PATH_ARG_KEYS = ['path', 'filePath', 'file_path', 'targetPath', 'target_path', 'workspaceRoot', 'workspace_root', 'cwd', 'dir', 'source', 'dest'] as const
+const URL_ARG_KEYS = ['targetUrl', 'target_url', 'url', 'endpoint', 'href'] as const
+
+function isInsideDir(target: string, root: string): boolean {
+  const rel = relativePath(root, target)
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(`..${pathSep}`) && !isAbsolutePath(rel))
+}
+
+function inspectToolArgs(input: EvaluateToolCallInput): {
+  blockReason?: string
+  askReason?: string
+  untrustedReason?: string
+  derivedSite?: string
+} {
+  const args = input.args ?? {}
+  const paths: string[] = []
+  if (typeof input.cwd === 'string' && input.cwd.trim()) paths.push(input.cwd.trim())
+  for (const k of PATH_ARG_KEYS) {
+    const v = args[k]
+    if (typeof v === 'string' && v.trim()) paths.push(v.trim())
+  }
+
+  for (const p of paths) {
+    if (SENSITIVE_PATH_PATTERNS.some(re => re.test(p))) {
+      return { blockReason: 'sensitive_path_blocked' }
+    }
+  }
+
+  const roots = [...(input.allowedRoots ?? []), ...(input.cwd ? [input.cwd] : [])].map(r => resolvePath(r))
+  let untrustedPath = false
+  if (roots.length > 0) {
+    for (const k of PATH_ARG_KEYS) {
+      if (k === 'cwd') continue
+      const raw = args[k]
+      if (typeof raw !== 'string' || !raw.trim()) continue
+      const candidate = raw.trim()
+      const base = input.cwd ? resolvePath(input.cwd) : roots[0]!
+      const resolved = isAbsolutePath(candidate) ? resolvePath(candidate) : resolvePath(base, candidate)
+      if (SENSITIVE_PATH_PATTERNS.some(re => re.test(resolved))) {
+        return { blockReason: 'sensitive_path_blocked' }
+      }
+      if (!roots.some(r => isInsideDir(resolved, r))) {
+        if (candidate.includes('..') || !isAbsolutePath(candidate)) {
+          return { blockReason: 'path_outside_workspace_denied' }
+        }
+        untrustedPath = true
+      }
+    }
+  }
+
+  let askReason: string | undefined
+  const toolLower = input.tool.trim().toLowerCase()
+  if (input.toolKind === 'shell' || SHELL_TOOL_NAMES.has(toolLower)) {
+    const cmdParts: string[] = []
+    for (const k of ['command', 'cmd', 'script'] as const) {
+      if (typeof args[k] === 'string') cmdParts.push(args[k] as string)
+    }
+    if (Array.isArray(args.argv)) {
+      cmdParts.push(args.argv.map(x => String(x)).join(' '))
+    }
+    const cmd = cmdParts.join(' ').trim()
+    if (cmd) {
+      if (SENSITIVE_PATH_PATTERNS.some(re => re.test(cmd)) || BLOCKED_SHELL_PATTERNS.some(re => re.test(cmd))) {
+        return { blockReason: 'dangerous_shell_command_blocked' }
+      }
+      if (RISKY_SHELL_PATTERNS.some(re => re.test(cmd))) {
+        askReason = 'shell_mutation_requires_approval'
+      }
+    }
+  }
+
+  let rawUrl = typeof input.targetUrl === 'string' && input.targetUrl.trim() ? input.targetUrl.trim() : undefined
+  if (!rawUrl) {
+    for (const k of URL_ARG_KEYS) {
+      const v = args[k]
+      if (typeof v === 'string' && v.trim()) {
+        rawUrl = v.trim()
+        break
+      }
+    }
+  }
+
+  let derivedSite = input.site
+  let hasExplicitUrl = false
+  if (rawUrl) {
+    hasExplicitUrl = true
+    try {
+      const parsed = new URL(rawUrl)
+      const proto = parsed.protocol.toLowerCase()
+      if (proto === 'file:' || proto === 'javascript:' || proto === 'data:') {
+        return { blockReason: 'blocked_target_url' }
+      }
+      const host = parsed.hostname.toLowerCase()
+      if (host === '169.254.169.254' || host === 'metadata.google.internal') {
+        return { blockReason: 'blocked_target_url' }
+      }
+      derivedSite = derivedSite ?? host
+    } catch {
+      return { blockReason: 'blocked_target_url' }
+    }
+  }
+
+  const untrustedReason = hasExplicitUrl
+    ? 'untrusted_site_requires_approval'
+    : untrustedPath
+      ? 'untrusted_path_requires_approval'
+      : undefined
+
+  return {
+    ...(askReason ? { askReason } : {}),
+    ...(untrustedReason ? { untrustedReason } : {}),
+    ...(derivedSite ? { derivedSite } : {}),
+  }
+}
+
+export class UnifiedPolicyGate implements PolicyGatePort {
   private readonly db: DatabaseSync
   private readonly nowMs: () => number
 
@@ -248,7 +388,15 @@ export class UnifiedPolicyGate {
     this.db = db
     this.nowMs = opts.nowMs ?? (() => Date.now())
     ensurePolicyAndChannelsSchema(this.db)
-    this.db.exec(LEARNING_AND_DISCLOSURE_TABLES_SQL)
+    const hasSignals = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='learning_signals'").get(),
+    )
+    const hasDisclosure = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='disclosure_rules'").get(),
+    )
+    if (!hasSignals || !hasDisclosure) {
+      ensureMemoryV3Schema(this.db)
+    }
   }
 
   private write<T>(work: () => T): T {
@@ -274,6 +422,9 @@ export class UnifiedPolicyGate {
       if (!trimmed || trimmed === 'factory' || seen.has(trimmed)) continue
       seen.add(trimmed)
       out.push(trimmed)
+    }
+    if (!seen.has('global')) {
+      out.push('global')
     }
     if (!seen.has('owner')) {
       out.push('owner')
@@ -309,7 +460,8 @@ export class UnifiedPolicyGate {
     const pickField = <T>(field: string, fallback: T, coerce?: (v: unknown) => T): Chosen<T> => {
       for (const scope of chain) {
         const entry = byScope.get(scope)?.get(field)
-        if (entry !== undefined) {
+        // Sparse inheritance: `null` / `undefined` inherits from parent scope, whereas `0` / `false` overrides!
+        if (entry !== undefined && entry.value !== null && entry.value !== undefined) {
           return {
             value: coerce ? coerce(entry.value) : (entry.value as T),
             source: scope,
@@ -327,6 +479,7 @@ export class UnifiedPolicyGate {
       if (!scopeMap) continue
       for (const [field, entry] of scopeMap.entries()) {
         if (field === 'sendMode' || field === 'initiative' || field === 'allowAuto60s') continue
+        if (entry.value === null || entry.value === undefined) continue
         if (!(field in extra)) {
           extra[field] = { value: entry.value, source: scope, revision: entry.revision, updatedAt: entry.updatedAt }
         }
@@ -357,7 +510,9 @@ export class UnifiedPolicyGate {
     const timestamp = at ?? this.nowMs()
 
     let sanitizedValue = value
-    if (normalizedField === 'sendMode') {
+    if (value === null) {
+      sanitizedValue = null
+    } else if (normalizedField === 'sendMode') {
       sanitizedValue = normalizeDialSendMode(value)
     } else if (normalizedField === 'initiative') {
       sanitizedValue = normalizeDialInitiative(value)
@@ -520,6 +675,10 @@ export class UnifiedPolicyGate {
     const owner = requireNonEmpty(input.owner, 'owner')
     const dials = this.resolveDials(owner, input.scopeChain ?? [])
     const allRules = this.listToolRules(owner)
+    const argScan = inspectToolArgs(input)
+    const effectiveInput: EvaluateToolCallInput = argScan.derivedSite
+      ? { ...input, site: argScan.derivedSite }
+      : input
 
     const taintSet = new Set((input.taintTags ?? []).map(t => t.trim().toLowerCase()))
     const hasUntrustedTaint = [...taintSet].some(t => UNTRUSTED_TAINT_TAGS.has(t))
@@ -530,20 +689,20 @@ export class UnifiedPolicyGate {
         : dials.sendMode.value
 
     const redLines: RedLineHit[] = [
-      ...(input.redLines ?? []),
-      ...(input.redLineInput ? evaluateRedLines(input.redLineInput) : []),
+      ...((input.redLines ?? []) as readonly RedLineHit[]),
+      ...(input.redLineInput ? evaluateRedLines(input.redLineInput as unknown as RedLineInput) : []),
     ]
 
-    // 1. Deny precedence (any scope_level='deny' or effect='deny' matching)
+    // 1. Block precedence: explicit deny rules OR argument-level blocked path/shell/URL
     const denyMatches = allRules.filter(
-      r => (r.scopeLevel === 'deny' || r.effect === 'deny') && this.ruleMatchesInput(r, input),
+      r => (r.scopeLevel === 'deny' || r.effect === 'deny') && this.ruleMatchesInput(r, effectiveInput),
     )
-    if (denyMatches.length > 0) {
+    if (denyMatches.length > 0 || argScan.blockReason) {
       return {
         decision: 'deny',
-        reason: 'explicit_deny_rule',
+        reason: denyMatches.length > 0 ? 'explicit_deny_rule' : argScan.blockReason!,
         matchedRules: denyMatches,
-        winningScopeLevel: denyMatches[0]?.scopeLevel,
+        winningScopeLevel: denyMatches[0]?.scopeLevel ?? (argScan.blockReason ? 'deny' : undefined),
         redLines,
         taintNarrowed,
         effectiveSendMode,
@@ -564,7 +723,7 @@ export class UnifiedPolicyGate {
       }
     }
 
-    // 3. Taint narrowing (external_untrusted / agent_dreamed / third_party_untrusted forces auto-silent -> default)
+    // 3. Ask precedence: taint narrowing OR risky shell mutation
     if (taintNarrowed) {
       return {
         decision: 'require_approval',
@@ -576,13 +735,59 @@ export class UnifiedPolicyGate {
         dials,
       }
     }
+    if (argScan.askReason) {
+      return {
+        decision: 'require_approval',
+        reason: argScan.askReason,
+        matchedRules: [],
+        redLines: [],
+        taintNarrowed: false,
+        effectiveSendMode,
+        dials,
+      }
+    }
+
+    // Check explicit site allow / trustedSites before untrusted new site/path gate
+    const siteMatches = allRules.filter(
+      r => r.scopeLevel === 'site' && this.ruleMatchesInput(r, effectiveInput),
+    )
+    const siteTrusted =
+      siteMatches.some(r => r.effect === 'always_allow') && !siteMatches.some(r => r.effect === 'require_approval')
+      || Boolean(
+        effectiveInput.site
+        && input.trustedSites?.some(s => matchesPattern(s, effectiveInput.site)),
+      )
+
+    if (argScan.untrustedReason === 'untrusted_site_requires_approval' && !siteTrusted) {
+      return {
+        decision: 'require_approval',
+        reason: 'untrusted_site_requires_approval',
+        matchedRules: siteMatches,
+        ...(siteMatches.length > 0 ? { winningScopeLevel: 'site' as const } : {}),
+        redLines: [],
+        taintNarrowed: false,
+        effectiveSendMode,
+        dials,
+      }
+    }
 
     // 4. Scope hierarchy: site > tool > connector > category; within level: require_approval > always_allow
     const scopeOrder: readonly ToolRuleScopeLevel[] = ['site', 'tool', 'connector', 'category']
     for (const level of scopeOrder) {
-      const matched = allRules.filter(r => r.scopeLevel === level && this.ruleMatchesInput(r, input))
+      const matched = allRules.filter(r => r.scopeLevel === level && this.ruleMatchesInput(r, effectiveInput))
       if (matched.length === 0) continue
       const requiresApproval = matched.some(r => r.effect === 'require_approval')
+      if (!requiresApproval && argScan.untrustedReason === 'untrusted_path_requires_approval' && level !== 'site' && level !== 'tool') {
+        return {
+          decision: 'require_approval',
+          reason: 'untrusted_path_requires_approval',
+          matchedRules: [],
+          redLines: [],
+          taintNarrowed: false,
+          effectiveSendMode,
+          dials,
+        }
+      }
       return {
         decision: requiresApproval ? 'require_approval' : 'always_allow',
         reason: requiresApproval ? `${level}_require_approval` : `${level}_always_allow`,
@@ -595,7 +800,35 @@ export class UnifiedPolicyGate {
       }
     }
 
-    // Default fail-closed fallback when no always_allow rule matches
+    if (argScan.untrustedReason) {
+      return {
+        decision: 'require_approval',
+        reason: argScan.untrustedReason,
+        matchedRules: [],
+        redLines: [],
+        taintNarrowed: false,
+        effectiveSendMode,
+        dials,
+      }
+    }
+
+    // 5. Auto Review for explicitly read-only tools when initiative >= 3 or autoReview enabled
+    if (
+      (input.toolKind === 'read_only' || input.args?.readOnly === true)
+      && (dials.initiative.value >= 3 || input.autoReview === true)
+    ) {
+      return {
+        decision: 'always_allow',
+        reason: 'auto_review_read_only',
+        matchedRules: [],
+        redLines: [],
+        taintNarrowed: false,
+        effectiveSendMode,
+        dials,
+      }
+    }
+
+    // 6. Default fail-closed fallback when no always_allow rule matches
     return {
       decision: 'require_approval',
       reason: 'default_require_approval',
@@ -644,6 +877,9 @@ export class UnifiedPolicyGate {
     const ruleId = input.ruleId?.trim() || `dr_${randomUUID()}`
     const scopeKey = input.scopeKey?.trim() || 'owner'
     const pattern = requireNonEmpty(input.pattern, 'pattern')
+    if (!isSafeDisclosurePattern(pattern)) {
+      throw new OutboundError(400, 'invalid_state', 'Disclosure rule pattern failed ReDoS safety check')
+    }
     const label = requireNonEmpty(input.label, 'label')
     const createdAt = input.createdAt ?? new Date(this.nowMs()).toISOString()
 

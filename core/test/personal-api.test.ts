@@ -31,7 +31,7 @@ it('restores a real private notification and its decision over the native API wi
   const engine = createEngine({ connectors:{},capabilities:[],dbPath:path,apiPort:0,clock:new VirtualClock(new Date(1500)),
     personalAccess:{owner,token,canView:()=>sourceVisible} })
   const url = await engine.start(); t.after(()=>engine.stop())
-  const headers = {'X-AIU-Token':token}
+  const headers = {'X-SupaMec-Token':token}
   assert.equal((await fetch(url+'/api/notifications')).status,403)
   const response = await fetch(url+'/api/notifications',{headers}); assert.equal(response.status,200)
   const page = personalInboxResponse.parse(await response.json())

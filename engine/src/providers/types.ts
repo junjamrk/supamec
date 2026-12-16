@@ -1,14 +1,14 @@
 /**
  * Standalone Pluggable Provider Module — Core Types
  *
- * Strictly zero reverse dependencies on AIU-SPY's `twin.ts`, `db.ts`, `sensors/`, or `jobs/`.
+ * Strictly zero reverse dependencies on SupaMec's `twin.ts`, `db.ts`, `sensors/`, or `jobs/`.
  * Designed to wrap Codex CLI / `codex app-server` across heterogeneous model backends:
  * - `codex-native`: Local OpenAI/ChatGPT Codex login (`~/.codex/auth.json`)
- * - `aiu-gateway`: Local AIU Unified Codex Responses Gateway (`aiu gateway`, aggregating Aiden/AIU/Traex)
+ * - `local-gateway`: Local SupaMec Unified Codex Responses Gateway (`supamec gateway`, aggregating Aiden/Gateway/Traex)
  * - `custom-responses`: Any custom OpenAI Responses API compatible gateway (`wire_api = "responses"`)
  */
 
-export type BuiltinProviderKind = 'codex-native' | 'aiu-gateway' | 'custom-responses';
+export type BuiltinProviderKind = 'codex-native' | 'local-gateway' | 'custom-responses';
 
 export interface ProviderCapabilities {
   /** True when Codex CLI/app-server executes tools natively against this provider. */
@@ -24,11 +24,11 @@ export interface ProviderCapabilities {
 }
 
 export interface ModelDescriptor {
-  /** Exact wire model ID sent to Codex / gateway (e.g. `Aiden/aiu-gpt-6-astra` or `gpt-5.4`). */
+  /** Exact wire model ID sent to Codex / gateway (e.g. `Aiden/pro-gpt-6-astra` or `gpt-5.4`). */
   id: string;
-  /** Human-friendly display label (e.g. `Aiden · Aiu-GPT-6-Astra`). */
+  /** Human-friendly display label (e.g. `Aiden · Pro-GPT-6-Astra`). */
   displayName: string;
-  /** Owning sub-provider / upstream namespace (e.g. `aiden`, `traex`, `aiu`, `openai`). */
+  /** Owning sub-provider / upstream namespace (e.g. `aiden`, `traex`, `supamec`, `openai`). */
   upstream?: string;
   contextWindow?: number;
   supportedEfforts?: string[];
@@ -80,17 +80,17 @@ export interface CodexNativeProviderConfig {
   defaultModel?: string;
 }
 
-export interface AiuGatewayProviderConfig {
-  id: 'aiu-gateway';
-  kind: 'aiu-gateway';
+export interface LocalGatewayProviderConfig {
+  id: 'local-gateway';
+  kind: 'local-gateway';
   name: string;
   enabled: boolean;
   /** Override base URL (normally auto-discovered from `gateway.pid.json`, default `http://127.0.0.1:8788/v1`). */
   baseUrl?: string;
-  /** Override AIU gateway data dir (default `~/.local/share/aiu/data/gateway`). */
+  /** Override SupaMec gateway data dir (default `~/.local/share/local-gateway/data/gateway`). */
   gatewayDataDir?: string;
-  /** Override AIU Codex app-home dir (default `~/.codex/aiu-app-home`). */
-  aiuAppHomeDir?: string;
+  /** Override SupaMec Codex app-home dir (default `~/.config/supamec/gateway-home`). */
+  gatewayHomeDir?: string;
   defaultModel?: string;
 }
 
@@ -121,7 +121,7 @@ export interface CustomResponsesProviderConfig {
 
 export type ProviderConfig =
   | CodexNativeProviderConfig
-  | AiuGatewayProviderConfig
+  | LocalGatewayProviderConfig
   | CustomResponsesProviderConfig;
 
 /** Logical cognitive roles decouple business callers from concrete vendors/models. */
@@ -147,7 +147,7 @@ export type RoleModelOverrides = Partial<
 
 /** Declarative configuration for extensible Vercel AI SDK providers (`@ai-sdk/*`). */
 export type SdkProviderDriverKind =
-  | 'aiu-gateway'
+  | 'local-gateway'
   | 'openai'
   | 'openai-compatible'
   | 'anthropic';

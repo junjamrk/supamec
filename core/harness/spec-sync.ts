@@ -16,11 +16,16 @@ import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import type { SendMode } from '../domain.ts'
 import type { RuntimeSensitivity, SandboxTier } from '../runtime/adapter.ts'
 import {
-  agentSpecBudgetSchema,
+  normalizeAgentSpecFrontmatter,
+  toAgentSpecFrontmatter,
+  type AgentEffort,
+  type AgentSpecEgress,
+  type AgentSpecSeed,
+  type WorkspaceMode as WorkspaceModeV4,
+} from './agent-spec.ts'
+import {
   extractCanonicalRuntimeId,
-  providerCeilingSchema,
   sandboxTierSchema,
-  workspaceModeSchema,
   type AgentSpec,
   type AgentSpecBudget,
   type ProviderCeiling,
@@ -53,7 +58,7 @@ export interface ParsedAgentSpecFile {
   description: string | null
   command: string | null
   args: string[]
-  workspaceMode: WorkspaceMode
+  workspaceMode: WorkspaceMode | WorkspaceModeV4
   defaultCwd: string | null
   workspacePermission: string
   memoryScope: string
@@ -64,6 +69,8 @@ export interface ParsedAgentSpecFile {
   skills: string[]
   triggers: unknown[]
   dailyCheckins: boolean
+  effort: AgentEffort
+  egress: AgentSpecEgress | null
   deletedAt: number | null
   updatedAt: number
   contentSha256: string
@@ -71,7 +78,7 @@ export interface ParsedAgentSpecFile {
 
 export interface AgentSpecSyncItemResult {
   specId: string
-  action: 'unchanged' | 'file_to_db' | 'db_to_file' | 'deleted_db' | 'deleted_file' | 'skipped'
+  action: 'unchanged' | 'file_to_db' | 'db_to_file' | 'deleted_db' | 'deleted_file' | 'preset_seeded' | 'skipped'
   conflict: boolean
   conflictPath?: string
   winner?: 'file' | 'db'
@@ -87,8 +94,11 @@ export interface AgentSpecSyncReport {
 export interface AgentSpecSyncOptions {
   store: HarnessStore
   agentsDir?: string
+  workspaceDir?: string
+  packPresets?: readonly AgentSpecSeed[]
   defaultOwner?: string
   debounceMs?: number
+  /** Legacy option retained for signature compatibility; polling timer is no longer used (pure fs.watch + debounce). */
   pollIntervalMs?: number
   nowMs?: () => number
   onConflict?: (info: { specId: string; conflictPath: string; winner: 'file' | 'db' }) => void
@@ -99,7 +109,11 @@ const CONFLICT_FILE_RE = /\.conflict-\d+\.md$/iu
 const SAFE_SPEC_ID_RE = /^[a-zA-Z0-9._-]+$/u
 
 export function defaultAgentsDir(): string {
-  return join(homedir(), '.aiu-spy', 'agents')
+  return join(homedir(), '.supamec', 'agents')
+}
+
+export function workspaceAgentsDirFor(workspaceDir: string): string {
+  return join(resolve(workspaceDir), '.supamec', 'agents')
 }
 
 export function isAgentSpecConflictFilename(name: string): boolean {
@@ -152,7 +166,7 @@ export function computeAgentSpecContentSha256(spec: {
   description?: string | null
   command?: string | null
   args?: readonly string[]
-  workspaceMode?: WorkspaceMode
+  workspaceMode?: WorkspaceMode | WorkspaceModeV4
   defaultCwd?: string | null
   workspacePermission?: string
   memoryScope?: string
@@ -163,6 +177,8 @@ export function computeAgentSpecContentSha256(spec: {
   skills?: readonly string[]
   triggers?: readonly unknown[]
   dailyCheckins?: boolean
+  effort?: AgentEffort
+  egress?: AgentSpecEgress | null
   deletedAt?: number | null
 }): string {
   const canonical = {
@@ -191,56 +207,11 @@ export function computeAgentSpecContentSha256(spec: {
     skills: [...(spec.skills ?? [])],
     triggers: [...(spec.triggers ?? [])],
     dailyCheckins: Boolean(spec.dailyCheckins),
+    effort: spec.effort ?? 'medium',
+    egress: spec.egress ?? { allowedDomains: [], secrets: [] },
     deletedAt: spec.deletedAt ?? null,
   }
   return createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex')
-}
-
-function readString(fm: Record<string, unknown>, ...keys: string[]): string | undefined {
-  for (const key of keys) {
-    const val = fm[key]
-    if (typeof val === 'string' && val.trim().length > 0) return val.trim()
-  }
-  return undefined
-}
-
-function readOptionalNullableString(fm: Record<string, unknown>, ...keys: string[]): string | null | undefined {
-  for (const key of keys) {
-    if (!(key in fm)) continue
-    const val = fm[key]
-    if (val === null) return null
-    if (typeof val === 'string') return val.trim() || null
-  }
-  return undefined
-}
-
-function readStringArray(fm: Record<string, unknown>, ...keys: string[]): string[] {
-  for (const key of keys) {
-    const val = fm[key]
-    if (Array.isArray(val)) {
-      return val.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim())
-    }
-  }
-  return []
-}
-
-function readUnknownArray(fm: Record<string, unknown>, ...keys: string[]): unknown[] {
-  for (const key of keys) {
-    const val = fm[key]
-    if (Array.isArray(val)) return val
-  }
-  return []
-}
-
-function parseTimestampMs(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return raw
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    const num = Number(raw)
-    if (Number.isSafeInteger(num) && num > 0) return num
-    const parsed = Date.parse(raw)
-    if (Number.isFinite(parsed)) return Math.floor(parsed)
-  }
-  return null
 }
 
 function splitFrontmatter(markdown: string): { frontmatter: Record<string, unknown>; body: string } {
@@ -263,150 +234,126 @@ export function parseSpecMarkdown(
   opts: { fallbackSpecId?: string; defaultOwner?: string; mtimeMs?: number } = {},
 ): ParsedAgentSpecFile {
   const { frontmatter: fm, body } = splitFrontmatter(markdown)
-  const specId = readString(fm, 'spec_id', 'specId', 'id') ?? opts.fallbackSpecId?.trim() ?? ''
-  if (!specId || !SAFE_SPEC_ID_RE.test(specId)) {
-    throw new AgentSpecValidationError(specId || '<unknown>', `Invalid or missing spec_id '${specId}'`)
+  const rawSpecId =
+    (typeof fm.spec_id === 'string' ? fm.spec_id.trim() : '') ||
+    (typeof fm.specId === 'string' ? fm.specId.trim() : '') ||
+    (typeof fm.id === 'string' ? fm.id.trim() : '') ||
+    opts.fallbackSpecId?.trim() ||
+    ''
+  if (!rawSpecId || !SAFE_SPEC_ID_RE.test(rawSpecId)) {
+    throw new AgentSpecValidationError(rawSpecId || '<unknown>', `Invalid or missing spec_id '${rawSpecId}'`)
   }
-  const owner = readString(fm, 'owner') ?? opts.defaultOwner ?? 'owner'
-  const name = readString(fm, 'name') ?? specId
-  const role = readString(fm, 'role') ?? 'worker'
-  const runtimeId = readString(fm, 'runtime_id', 'runtimeId') ?? 'internal'
-  const model = readString(fm, 'model') ?? ''
-  const rawSandboxTier = readString(fm, 'sandbox_tier', 'sandboxTier')
-  const sandboxTier: SandboxTier = rawSandboxTier
-    ? sandboxTierSchema.parse(rawSandboxTier)
-    : defaultSandboxTierForRuntime(runtimeId)
 
-  validateAgentSpecSandboxTier(specId, runtimeId, sandboxTier)
+  const runtimeId =
+    (typeof fm.runtime_id === 'string' && fm.runtime_id.trim()) ||
+    (typeof fm.runtimeId === 'string' && fm.runtimeId.trim()) ||
+    'internal'
 
-  const rawSens = readString(fm, 'max_sensitivity', 'maxSensitivity')
-  const maxSensitivity: ProviderCeiling = rawSens ? providerCeilingSchema.parse(rawSens) : 'normal'
-  const rawWsMode = readString(fm, 'workspace_mode', 'workspaceMode')
-  const workspaceMode: WorkspaceMode = rawWsMode ? workspaceModeSchema.parse(rawWsMode) : 'inherit'
+  const hasExplicitTier =
+    (typeof fm.sandbox_tier === 'string' && fm.sandbox_tier.trim().length > 0) ||
+    (typeof fm.sandboxTier === 'string' && fm.sandboxTier.trim().length > 0)
 
-  const rawSendMode = readString(fm, 'send_mode', 'sendMode')
-  const sendMode: SendMode =
-    rawSendMode === 'strict' || rawSendMode === 'default' || rawSendMode === 'auto-60s' || rawSendMode === 'auto-silent'
-      ? rawSendMode
-      : 'default'
+  const augmentedFm: Record<string, unknown> = {
+    ...fm,
+    spec_id: rawSpecId,
+    ...(typeof fm.name !== 'string' || !fm.name.trim() ? { name: rawSpecId } : {}),
+    ...(!hasExplicitTier ? { sandbox_tier: defaultSandboxTierForRuntime(runtimeId) } : {}),
+  }
 
-  const rawBudget = fm.budget
-  const budget: AgentSpecBudget | null =
-    rawBudget && typeof rawBudget === 'object' && !Array.isArray(rawBudget)
-      ? agentSpecBudgetSchema.parse(rawBudget)
-      : null
+  const nowFallback = opts.mtimeMs !== undefined ? Math.floor(opts.mtimeMs) : Date.now()
+  let normalizedSpec
+  try {
+    normalizedSpec = normalizeAgentSpecFrontmatter(augmentedFm, body, {
+      fallbackSpecId: rawSpecId,
+      defaultOwner: opts.defaultOwner ?? 'owner',
+      nowMs: nowFallback,
+    })
+  } catch (err) {
+    throw new AgentSpecValidationError(
+      rawSpecId,
+      err instanceof Error ? err.message : String(err),
+    )
+  }
 
-  const dailyCheckins = Boolean(fm.daily_checkins ?? fm.dailyCheckins ?? false)
-  const deletedAt = parseTimestampMs(fm.deleted_at ?? fm.deletedAt)
-  const updatedAt =
-    parseTimestampMs(fm.updated_at ?? fm.updatedAt)
-    ?? (opts.mtimeMs !== undefined ? Math.floor(opts.mtimeMs) : Date.now())
+  validateAgentSpecSandboxTier(normalizedSpec.specId, normalizedSpec.runtimeId, normalizedSpec.sandboxTier)
 
-  const tools = readStringArray(fm, 'tools')
-  const toolsDeny = readStringArray(fm, 'tools_deny', 'toolsDeny')
-  const args = readStringArray(fm, 'args')
-  const mcpServers = readUnknownArray(fm, 'mcp_servers', 'mcpServers')
-  const skills = readStringArray(fm, 'skills')
-  const triggers = readUnknownArray(fm, 'triggers')
-
-  const avatar = readOptionalNullableString(fm, 'avatar') ?? null
-  const description = readOptionalNullableString(fm, 'description') ?? null
-  const command = readOptionalNullableString(fm, 'command') ?? null
-  const defaultCwd = readOptionalNullableString(fm, 'default_cwd', 'defaultCwd') ?? null
-  const workspacePermission = readString(fm, 'workspace_permission', 'workspacePermission') ?? 'ask'
-  const memoryScope = readString(fm, 'memory_scope', 'memoryScope') ?? 'isolated'
+  const egress: AgentSpecEgress | null =
+    normalizedSpec.egress !== undefined
+      ? (normalizedSpec.egress ?? null)
+      : { allowedDomains: [], secrets: [] }
 
   const contentSha256 = computeAgentSpecContentSha256({
-    specId,
-    owner,
-    name,
-    role,
-    runtimeId,
-    model,
-    sandboxTier,
-    maxSensitivity,
-    systemPrompt: body,
-    tools,
-    avatar,
-    description,
-    command,
-    args,
-    workspaceMode,
-    defaultCwd,
-    workspacePermission,
-    memoryScope,
-    sendMode,
-    budget,
-    toolsDeny,
-    mcpServers,
-    skills,
-    triggers,
-    dailyCheckins,
-    deletedAt,
+    specId: normalizedSpec.specId,
+    owner: normalizedSpec.owner,
+    name: normalizedSpec.name,
+    role: normalizedSpec.role,
+    runtimeId: normalizedSpec.runtimeId,
+    model: normalizedSpec.model,
+    sandboxTier: normalizedSpec.sandboxTier,
+    maxSensitivity: normalizedSpec.maxSensitivity,
+    systemPrompt: normalizedSpec.systemPrompt,
+    tools: normalizedSpec.tools,
+    avatar: normalizedSpec.avatar ?? null,
+    description: normalizedSpec.description ?? null,
+    command: normalizedSpec.command ?? null,
+    args: normalizedSpec.args ?? [],
+    workspaceMode: normalizedSpec.workspaceMode ?? 'inherit',
+    defaultCwd: normalizedSpec.defaultCwd ?? null,
+    workspacePermission: normalizedSpec.workspacePermission ?? 'ask',
+    memoryScope: normalizedSpec.memoryScope ?? 'isolated',
+    sendMode: normalizedSpec.sendMode ?? 'default',
+    budget: normalizedSpec.budget ?? null,
+    toolsDeny: normalizedSpec.toolsDeny ?? [],
+    mcpServers: normalizedSpec.mcpServers ?? [],
+    skills: normalizedSpec.skills ?? [],
+    triggers: normalizedSpec.triggers ?? [],
+    dailyCheckins: Boolean(normalizedSpec.dailyCheckins),
+    effort: normalizedSpec.effort ?? 'medium',
+    egress,
+    deletedAt: normalizedSpec.deletedAt ?? null,
   })
 
   return {
-    specId,
-    owner,
-    name,
-    role,
-    runtimeId,
-    model,
-    sandboxTier,
-    maxSensitivity,
-    systemPrompt: body,
-    tools,
-    avatar,
-    description,
-    command,
-    args,
-    workspaceMode,
-    defaultCwd,
-    workspacePermission,
-    memoryScope,
-    sendMode,
-    budget,
-    toolsDeny,
-    mcpServers,
-    skills,
-    triggers,
-    dailyCheckins,
-    deletedAt,
-    updatedAt,
+    specId: normalizedSpec.specId,
+    owner: normalizedSpec.owner,
+    name: normalizedSpec.name,
+    role: normalizedSpec.role,
+    runtimeId: normalizedSpec.runtimeId,
+    model: normalizedSpec.model,
+    sandboxTier: normalizedSpec.sandboxTier,
+    maxSensitivity: normalizedSpec.maxSensitivity,
+    systemPrompt: normalizedSpec.systemPrompt,
+    tools: [...normalizedSpec.tools],
+    avatar: normalizedSpec.avatar ?? null,
+    description: normalizedSpec.description ?? null,
+    command: normalizedSpec.command ?? null,
+    args: [...(normalizedSpec.args ?? [])],
+    workspaceMode: (normalizedSpec.workspaceMode ?? 'inherit') as WorkspaceMode | WorkspaceModeV4,
+    defaultCwd: normalizedSpec.defaultCwd ?? null,
+    workspacePermission: normalizedSpec.workspacePermission ?? 'ask',
+    memoryScope: normalizedSpec.memoryScope ?? 'isolated',
+    sendMode: (normalizedSpec.sendMode ?? 'default') as SendMode,
+    budget: normalizedSpec.budget ?? null,
+    toolsDeny: [...(normalizedSpec.toolsDeny ?? [])],
+    mcpServers: [...(normalizedSpec.mcpServers ?? [])],
+    skills: [...(normalizedSpec.skills ?? [])],
+    triggers: [...(normalizedSpec.triggers ?? [])],
+    dailyCheckins: Boolean(normalizedSpec.dailyCheckins),
+    effort: normalizedSpec.effort ?? 'medium',
+    egress,
+    deletedAt: normalizedSpec.deletedAt ?? null,
+    updatedAt: normalizedSpec.updatedAt,
     contentSha256,
   }
 }
 
 export function serializeSpecMarkdown(spec: AgentSpec): string {
-  const frontmatter: Record<string, unknown> = {
-    spec_id: spec.specId,
-    owner: spec.owner,
-    name: spec.name,
-    role: spec.role,
-    runtime_id: spec.runtimeId,
-    model: spec.model,
-    sandbox_tier: spec.sandboxTier,
-    max_sensitivity: spec.maxSensitivity,
-    tools: spec.tools,
-    workspace_mode: spec.workspaceMode ?? 'inherit',
-    workspace_permission: spec.workspacePermission ?? 'ask',
-    memory_scope: spec.memoryScope ?? 'isolated',
-    send_mode: spec.sendMode ?? 'default',
-    daily_checkins: Boolean(spec.dailyCheckins),
-    updated_at: new Date(spec.updatedAt).toISOString(),
-  }
-  if (spec.avatar) frontmatter.avatar = spec.avatar
-  if (spec.description) frontmatter.description = spec.description
-  if (spec.command) frontmatter.command = spec.command
-  if (spec.args && spec.args.length > 0) frontmatter.args = spec.args
-  if (spec.defaultCwd) frontmatter.default_cwd = spec.defaultCwd
-  if (spec.budget) frontmatter.budget = spec.budget
-  if (spec.toolsDeny && spec.toolsDeny.length > 0) frontmatter.tools_deny = spec.toolsDeny
-  if (spec.mcpServers && spec.mcpServers.length > 0) frontmatter.mcp_servers = spec.mcpServers
-  if (spec.skills && spec.skills.length > 0) frontmatter.skills = spec.skills
-  if (spec.triggers && spec.triggers.length > 0) frontmatter.triggers = spec.triggers
-  if (spec.deletedAt != null) frontmatter.deleted_at = new Date(spec.deletedAt).toISOString()
-
+  const frontmatter = toAgentSpecFrontmatter({
+    ...spec,
+    workspaceMode: (spec.workspaceMode ?? 'inherit') as WorkspaceModeV4,
+    effort: spec.effort ?? 'medium',
+    egress: spec.egress ?? undefined,
+  })
   const yamlText = stringifyYaml(frontmatter, { lineWidth: 0 }).trimEnd()
   const prompt = spec.systemPrompt.trim()
   return prompt.length > 0 ? `---\n${yamlText}\n---\n\n${prompt}\n` : `---\n${yamlText}\n---\n`
@@ -414,45 +361,77 @@ export function serializeSpecMarkdown(spec: AgentSpec): string {
 
 export class AgentSpecSyncService {
   readonly agentsDir: string
+  readonly workspaceAgentsDir: string | null
   private readonly store: HarnessStore
   private readonly defaultOwner: string
   private readonly debounceMs: number
-  private readonly pollIntervalMs: number
+  private readonly packPresets: readonly AgentSpecSeed[]
   private readonly nowMs: () => number
   private readonly onConflict?: (info: { specId: string; conflictPath: string; winner: 'file' | 'db' }) => void
   private readonly onError?: (error: unknown) => void
 
-  private watcher: FSWatcher | null = null
-  private pollTimer: NodeJS.Timeout | null = null
+  private watchers: FSWatcher[] = []
+  private readonly fileWatchers = new Map<string, FSWatcher>()
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>()
   private readonly suppressedWriteHashes = new Map<string, string>()
-  private readonly watchedFileSignatures = new Map<string, string>()
 
   constructor(opts: AgentSpecSyncOptions) {
     this.store = opts.store
     this.agentsDir = resolve(opts.agentsDir ?? defaultAgentsDir())
+    this.workspaceAgentsDir = opts.workspaceDir ? workspaceAgentsDirFor(opts.workspaceDir) : null
+    this.packPresets = opts.packPresets ?? []
     this.defaultOwner = opts.defaultOwner ?? 'owner'
-    this.debounceMs = Math.max(10, opts.debounceMs ?? 50)
-    this.pollIntervalMs = Math.max(25, opts.pollIntervalMs ?? 80)
+    this.debounceMs = Math.max(10, opts.debounceMs ?? 300)
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.onConflict = opts.onConflict
     this.onError = opts.onError
   }
 
-  private ensureDir(): void {
-    mkdirSync(this.agentsDir, { recursive: true })
+  private ensureDir(dir = this.agentsDir): void {
+    mkdirSync(dir, { recursive: true })
   }
 
-  specFilePath(specId: string): string {
+  specFilePath(specId: string, layer: 'global' | 'workspace' = 'global'): string {
     if (!SAFE_SPEC_ID_RE.test(specId)) {
       throw new AgentSpecValidationError(specId, `Unsafe specId '${specId}'`)
+    }
+    if (layer === 'workspace' && this.workspaceAgentsDir) {
+      return join(this.workspaceAgentsDir, `${specId}.md`)
     }
     return join(this.agentsDir, `${specId}.md`)
   }
 
+  exportSpecMarkdown(specId: string): string | null {
+    const spec = this.store.getAgentSpec(specId, { includeDeleted: false })
+    return spec ? serializeSpecMarkdown(spec) : null
+  }
+
+  importSpecMarkdown(
+    markdown: string,
+    opts: { fallbackSpecId?: string; writeToFile?: boolean; targetLayer?: 'global' | 'workspace' } = {},
+  ): AgentSpecSyncItemResult {
+    const parsed = parseSpecMarkdown(markdown, {
+      fallbackSpecId: opts.fallbackSpecId,
+      defaultOwner: this.defaultOwner,
+      mtimeMs: this.nowMs(),
+    })
+    const layer = opts.targetLayer ?? 'global'
+    const filePath = this.specFilePath(parsed.specId, layer)
+    const saved = this.upsertParsedFileToDb(parsed, opts.writeToFile ? filePath : null)
+    if (opts.writeToFile) {
+      this.writeSpecFile(saved, filePath)
+    }
+    return {
+      specId: saved.specId,
+      action: 'file_to_db',
+      conflict: false,
+      spec: saved,
+    }
+  }
+
   private upsertParsedFileToDb(
     parsed: ParsedAgentSpecFile,
-    filePath: string,
+    filePath: string | null,
     opts?: { deletedAt?: number | null },
   ): AgentSpec {
     const input: UpsertAgentSpecInput = {
@@ -481,6 +460,8 @@ export class AgentSpecSyncService {
       skills: parsed.skills,
       triggers: parsed.triggers,
       dailyCheckins: parsed.dailyCheckins,
+      effort: parsed.effort,
+      egress: parsed.egress,
       contentSha256: parsed.contentSha256,
       sourcePath: filePath,
       deletedAt: opts?.deletedAt !== undefined ? opts.deletedAt : parsed.deletedAt,
@@ -490,7 +471,8 @@ export class AgentSpecSyncService {
   }
 
   private writeSpecFile(spec: AgentSpec, filePath: string): AgentSpec {
-    this.ensureDir()
+    const dir = resolve(filePath, '..')
+    this.ensureDir(dir)
     validateAgentSpecSandboxTier(spec.specId, spec.runtimeId, spec.sandboxTier)
     const contentSha256 = computeAgentSpecContentSha256(spec)
     const rendered = serializeSpecMarkdown(spec)
@@ -523,6 +505,8 @@ export class AgentSpecSyncService {
       skills: spec.skills ?? [],
       triggers: spec.triggers ?? [],
       dailyCheckins: spec.dailyCheckins ?? false,
+      effort: spec.effort ?? 'medium',
+      egress: spec.egress ?? null,
       contentSha256,
       sourcePath: filePath,
       deletedAt: spec.deletedAt ?? null,
@@ -530,11 +514,16 @@ export class AgentSpecSyncService {
     })
   }
 
-  private writeConflictFile(specId: string, content: string, ts: number): string {
-    this.ensureDir()
-    const conflictPath = join(this.agentsDir, `${specId}.conflict-${ts}.md`)
+  private writeConflictFile(specId: string, content: string, ts: number, dir = this.agentsDir): string {
+    this.ensureDir(dir)
+    const conflictPath = join(dir, `${specId}.conflict-${ts}.md`)
     writeFileSync(conflictPath, content, 'utf8')
     return conflictPath
+  }
+
+  private hasWorkspaceShadow(specId: string): boolean {
+    if (!this.workspaceAgentsDir) return false
+    return existsSync(join(this.workspaceAgentsDir, `${specId}.md`))
   }
 
   syncFileToDb(filePath: string): AgentSpecSyncItemResult {
@@ -544,8 +533,12 @@ export class AgentSpecSyncService {
       return { specId: fileName, action: 'skipped', conflict: false }
     }
     const fallbackSpecId = fileName.slice(0, -3)
+    const inGlobalLayer = absPath.startsWith(`${this.agentsDir}/`) || absPath === join(this.agentsDir, fileName)
 
     if (!existsSync(absPath)) {
+      if (inGlobalLayer && this.hasWorkspaceShadow(fallbackSpecId)) {
+        return { specId: fallbackSpecId, action: 'skipped', conflict: false }
+      }
       const existing = this.store.getAgentSpec(fallbackSpecId, { includeDeleted: true })
       if (existing && existing.deletedAt == null) {
         const now = this.nowMs()
@@ -573,6 +566,11 @@ export class AgentSpecSyncService {
       mtimeMs: stat.mtimeMs,
     })
 
+    if (inGlobalLayer && this.hasWorkspaceShadow(parsed.specId)) {
+      const existing = this.store.getAgentSpec(parsed.specId, { includeDeleted: false })
+      return { specId: parsed.specId, action: 'skipped', conflict: false, spec: existing }
+    }
+
     const existing = this.store.getAgentSpec(parsed.specId, { includeDeleted: true })
     if (!existing) {
       if (parsed.deletedAt != null) {
@@ -583,7 +581,6 @@ export class AgentSpecSyncService {
       return { specId: parsed.specId, action: 'file_to_db', conflict: false, spec: saved }
     }
 
-    // Handle soft-deleted DB record vs file
     if (existing.deletedAt != null) {
       if (parsed.deletedAt == null && parsed.updatedAt > existing.deletedAt) {
         const saved = this.upsertParsedFileToDb(parsed, absPath, { deletedAt: null })
@@ -617,6 +614,8 @@ export class AgentSpecSyncService {
           maxSensitivity: existing.maxSensitivity,
           systemPrompt: existing.systemPrompt,
           tools: existing.tools,
+          effort: existing.effort,
+          egress: existing.egress,
           contentSha256: parsed.contentSha256,
           sourcePath: absPath,
           nowMs: existing.updatedAt,
@@ -629,17 +628,17 @@ export class AgentSpecSyncService {
     const lastSynced = existing.contentSha256
     const dbDirty = lastSynced === null || lastSynced === undefined || dbHash !== lastSynced
     const fileDirty = lastSynced === null || lastSynced === undefined || parsed.contentSha256 !== lastSynced
+    const parentDir = resolve(absPath, '..')
 
     if (dbDirty && fileDirty) {
-      // Both sides diverged: LWW + conflict preservation (never silently clobber)
       const conflictTs = this.nowMs()
       if (parsed.updatedAt >= existing.updatedAt) {
-        const conflictPath = this.writeConflictFile(parsed.specId, serializeSpecMarkdown(existing), conflictTs)
+        const conflictPath = this.writeConflictFile(parsed.specId, serializeSpecMarkdown(existing), conflictTs, parentDir)
         const saved = this.upsertParsedFileToDb(parsed, absPath)
         this.onConflict?.({ specId: parsed.specId, conflictPath, winner: 'file' })
         return { specId: parsed.specId, action: 'file_to_db', conflict: true, conflictPath, winner: 'file', spec: saved }
       }
-      const conflictPath = this.writeConflictFile(parsed.specId, raw, conflictTs)
+      const conflictPath = this.writeConflictFile(parsed.specId, raw, conflictTs, parentDir)
       const written = this.writeSpecFile(existing, absPath)
       this.onConflict?.({ specId: parsed.specId, conflictPath, winner: 'db' })
       return { specId: parsed.specId, action: 'db_to_file', conflict: true, conflictPath, winner: 'db', spec: written }
@@ -656,7 +655,7 @@ export class AgentSpecSyncService {
 
   syncDbToFile(specId: string): AgentSpecSyncItemResult {
     const spec = this.store.getAgentSpec(specId, { includeDeleted: true })
-    const filePath = this.specFilePath(specId)
+    const filePath = spec?.sourcePath && spec.sourcePath.endsWith('.md') ? spec.sourcePath : this.specFilePath(specId)
     if (!spec) {
       if (existsSync(filePath)) {
         unlinkSync(filePath)
@@ -674,7 +673,6 @@ export class AgentSpecSyncService {
     validateAgentSpecSandboxTier(spec.specId, spec.runtimeId, spec.sandboxTier)
 
     if (existsSync(filePath)) {
-      // Delegate to syncFileToDb which handles both-dirty conflicts & clean DB->file updates!
       const raw = readFileSync(filePath, 'utf8')
       const stat = statSync(filePath)
       const parsed = parseSpecMarkdown(raw, {
@@ -700,26 +698,35 @@ export class AgentSpecSyncService {
 
   deleteSpec(specId: string, opts: { soft?: boolean; nowMs?: number } = {}): boolean {
     const now = opts.nowMs ?? this.nowMs()
-    const filePath = this.specFilePath(specId)
-    if (existsSync(filePath)) {
-      unlinkSync(filePath)
+    const existing = this.store.getAgentSpec(specId, { includeDeleted: true })
+    for (const candidate of [
+      existing?.sourcePath ?? null,
+      this.specFilePath(specId, 'global'),
+      this.workspaceAgentsDir ? this.specFilePath(specId, 'workspace') : null,
+    ]) {
+      if (candidate && existsSync(candidate)) {
+        unlinkSync(candidate)
+      }
     }
     return this.store.deleteAgentSpec(specId, { soft: opts.soft ?? true, nowMs: now })
   }
 
-  syncAll(): AgentSpecSyncReport {
-    this.ensureDir()
-    const synced: AgentSpecSyncItemResult[] = []
-    const conflicts: Array<{ specId: string; conflictPath: string; winner: 'file' | 'db' }> = []
-    const errors: Array<{ filePath: string; error: string }> = []
-    const seenSpecIds = new Set<string>()
-
-    const entries = readdirSync(this.agentsDir, { withFileTypes: true })
+  private syncDirectoryLayer(
+    dir: string,
+    seenSpecIds: Set<string>,
+    synced: AgentSpecSyncItemResult[],
+    conflicts: Array<{ specId: string; conflictPath: string; winner: 'file' | 'db' }>,
+    errors: Array<{ filePath: string; error: string }>,
+  ): void {
+    if (!existsSync(dir)) return
+    const entries = readdirSync(dir, { withFileTypes: true })
     for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.md') || entry.name.startsWith('.') || isAgentSpecConflictFilename(entry.name)) {
+      if (!entry.isFile() || !this.isWatchableSpecName(entry.name)) continue
+      const fullPath = join(dir, entry.name)
+      const stemId = entry.name.slice(0, -3)
+      if (seenSpecIds.has(stemId)) {
         continue
       }
-      const fullPath = join(this.agentsDir, entry.name)
       try {
         const res = this.syncFileToDb(fullPath)
         seenSpecIds.add(res.specId)
@@ -731,17 +738,89 @@ export class AgentSpecSyncService {
         errors.push({ filePath: fullPath, error: err instanceof Error ? err.message : String(err) })
       }
     }
+  }
+
+  /**
+   * 3-layer `.md` discovery & bi-directional sync:
+   * Layer 1 (highest priority): `<workspace>/.supamec/agents/*.md`
+   * Layer 2 (user global): `this.agentsDir` (`~/.supamec/agents/*.md`)
+   * Layer 3 (lowest priority): enabled pack `agentPresets`
+   */
+  syncAll(): AgentSpecSyncReport {
+    this.ensureDir(this.agentsDir)
+    const synced: AgentSpecSyncItemResult[] = []
+    const conflicts: Array<{ specId: string; conflictPath: string; winner: 'file' | 'db' }> = []
+    const errors: Array<{ filePath: string; error: string }> = []
+    const seenSpecIds = new Set<string>()
+    const seededPresetIds = new Set<string>()
+
+    // Layer 1: project workspace overrides
+    if (this.workspaceAgentsDir) {
+      this.syncDirectoryLayer(this.workspaceAgentsDir, seenSpecIds, synced, conflicts, errors)
+    }
+
+    // Layer 2: user global ~/.supamec/agents
+    this.syncDirectoryLayer(this.agentsDir, seenSpecIds, synced, conflicts, errors)
+
+    // Layer 3: packPresets fallback (seeded if not shadowed by files or already in DB)
+    for (const preset of this.packPresets) {
+      if (seenSpecIds.has(preset.specId)) continue
+      const existing = this.store.getAgentSpec(preset.specId, { includeDeleted: true })
+      if (existing) {
+        seenSpecIds.add(preset.specId)
+        continue
+      }
+      try {
+        validateAgentSpecSandboxTier(preset.specId, preset.runtimeId, preset.sandboxTier)
+        const now = preset.updatedAt ?? this.nowMs()
+        const saved = this.store.upsertAgentSpec({
+          specId: preset.specId,
+          owner: preset.owner ?? this.defaultOwner,
+          name: preset.name,
+          role: preset.role,
+          runtimeId: preset.runtimeId,
+          model: preset.model,
+          sandboxTier: preset.sandboxTier,
+          maxSensitivity: preset.maxSensitivity,
+          systemPrompt: preset.systemPrompt,
+          tools: preset.tools,
+          avatar: preset.avatar ?? null,
+          description: preset.description ?? null,
+          command: preset.command ?? null,
+          args: preset.args ?? [],
+          workspaceMode: preset.workspaceMode ?? 'inherit',
+          defaultCwd: preset.defaultCwd ?? null,
+          workspacePermission: preset.workspacePermission ?? 'ask',
+          memoryScope: preset.memoryScope ?? 'isolated',
+          sendMode: preset.sendMode ?? 'default',
+          budget: preset.budget ?? null,
+          toolsDeny: preset.toolsDeny ?? [],
+          mcpServers: preset.mcpServers ?? [],
+          skills: preset.skills ?? [],
+          triggers: preset.triggers ?? [],
+          dailyCheckins: preset.dailyCheckins ?? false,
+          effort: preset.effort ?? 'medium',
+          egress: preset.egress ?? null,
+          sourcePath: null,
+          nowMs: now,
+        })
+        seenSpecIds.add(saved.specId)
+        seededPresetIds.add(saved.specId)
+        synced.push({ specId: saved.specId, action: 'preset_seeded', conflict: false, spec: saved })
+      } catch (err) {
+        errors.push({ filePath: `preset:${preset.specId}`, error: err instanceof Error ? err.message : String(err) })
+      }
+    }
 
     const dbSpecs = this.store.listAgentSpecs(undefined, { includeDeleted: false })
     for (const spec of dbSpecs) {
       if (seenSpecIds.has(spec.specId)) continue
       try {
-        const filePath = this.specFilePath(spec.specId)
-        if (spec.sourcePath && !existsSync(filePath)) {
-          // Previously synced file was removed from disk while offline -> soft-delete in DB cleanly.
+        const expectedPath = spec.sourcePath ?? this.specFilePath(spec.specId)
+        if (spec.sourcePath && !existsSync(expectedPath)) {
           this.store.deleteAgentSpec(spec.specId, { soft: true, nowMs: this.nowMs() })
           synced.push({ specId: spec.specId, action: 'deleted_db', conflict: false, spec: null })
-        } else {
+        } else if (!seededPresetIds.has(spec.specId)) {
           const res = this.syncDbToFile(spec.specId)
           synced.push(res)
         }
@@ -754,59 +833,20 @@ export class AgentSpecSyncService {
   }
 
   listConflictFiles(): string[] {
-    if (!existsSync(this.agentsDir)) return []
-    return readdirSync(this.agentsDir, { withFileTypes: true })
-      .filter(e => e.isFile() && isAgentSpecConflictFilename(e.name))
-      .map(e => join(this.agentsDir, e.name))
-      .sort()
-  }
-
-  private readFileSignature(absPath: string): string | null {
-    if (!existsSync(absPath)) return null
-    try {
-      const st = statSync(absPath, { bigint: true })
-      return `${st.mtimeNs}:${st.size}`
-    } catch {
-      return null
+    const out: string[] = []
+    for (const dir of [this.workspaceAgentsDir, this.agentsDir]) {
+      if (!dir || !existsSync(dir)) continue
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (e.isFile() && isAgentSpecConflictFilename(e.name)) {
+          out.push(join(dir, e.name))
+        }
+      }
     }
+    return out.sort()
   }
 
   private isWatchableSpecName(name: string): boolean {
     return name.endsWith('.md') && !name.startsWith('.') && !isAgentSpecConflictFilename(name)
-  }
-
-  private pollDirectoryChanges(): void {
-    if (!existsSync(this.agentsDir)) return
-    const currentFiles = new Set<string>()
-    for (const entry of readdirSync(this.agentsDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !this.isWatchableSpecName(entry.name)) continue
-      const fullPath = join(this.agentsDir, entry.name)
-      currentFiles.add(fullPath)
-      const sig = this.readFileSignature(fullPath)
-      if (!sig) continue
-      const prevSig = this.watchedFileSignatures.get(fullPath)
-      if (prevSig !== sig) {
-        this.watchedFileSignatures.set(fullPath, sig)
-        try {
-          this.syncFileToDb(fullPath)
-          const postSig = this.readFileSignature(fullPath)
-          if (postSig) this.watchedFileSignatures.set(fullPath, postSig)
-          else this.watchedFileSignatures.delete(fullPath)
-        } catch (err) {
-          this.onError?.(err)
-        }
-      }
-    }
-    for (const prevPath of [...this.watchedFileSignatures.keys()]) {
-      if (!currentFiles.has(prevPath)) {
-        this.watchedFileSignatures.delete(prevPath)
-        try {
-          this.syncFileToDb(prevPath)
-        } catch (err) {
-          this.onError?.(err)
-        }
-      }
-    }
   }
 
   private scheduleWatchSync(key: string, work: () => void): void {
@@ -820,58 +860,102 @@ export class AgentSpecSyncService {
     this.debounceTimers.set(key, timer)
   }
 
-  startWatch(): void {
-    if (this.watcher) return
-    this.ensureDir()
-    this.watchedFileSignatures.clear()
-    for (const entry of readdirSync(this.agentsDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !this.isWatchableSpecName(entry.name)) continue
-      const fullPath = join(this.agentsDir, entry.name)
-      const sig = this.readFileSignature(fullPath)
-      if (sig) this.watchedFileSignatures.set(fullPath, sig)
+  private attachFileWatch(fullPath: string): void {
+    if (this.fileWatchers.has(fullPath) || !existsSync(fullPath)) return
+    try {
+      const w = watch(fullPath, () => {
+        this.scheduleWatchSync(fullPath, () => {
+          try {
+            this.syncFileToDb(fullPath)
+            if (!existsSync(fullPath)) {
+              w.close()
+              this.fileWatchers.delete(fullPath)
+            }
+          } catch (err) {
+            this.onError?.(err)
+          }
+        })
+      })
+      this.fileWatchers.set(fullPath, w)
+    } catch {
+      // Ignore transient unlink races during file watcher attachment
     }
+  }
 
-    this.watcher = watch(this.agentsDir, (_eventType, filename) => {
+  private attachDirWatch(dir: string): void {
+    this.ensureDir(dir)
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile() && this.isWatchableSpecName(entry.name)) {
+        this.attachFileWatch(join(dir, entry.name))
+      }
+    }
+    const onFsEvent = (_eventType: string, filename: string | Buffer | null) => {
       if (!filename) {
-        this.scheduleWatchSync('__dir_scan__', () => this.pollDirectoryChanges())
+        this.scheduleWatchSync(`__dir_scan__:${dir}`, () => {
+          try {
+            if (!existsSync(dir)) return
+            for (const entry of readdirSync(dir, { withFileTypes: true })) {
+              if (entry.isFile() && this.isWatchableSpecName(entry.name)) {
+                const full = join(dir, entry.name)
+                this.attachFileWatch(full)
+                this.syncFileToDb(full)
+              }
+            }
+          } catch (err) {
+            this.onError?.(err)
+          }
+        })
         return
       }
-      const name = String(filename)
+      const name = basename(String(filename))
       if (!this.isWatchableSpecName(name)) {
         return
       }
-      const fullPath = join(this.agentsDir, name)
-      this.scheduleWatchSync(name, () => {
+      const fullPath = join(dir, name)
+      this.attachFileWatch(fullPath)
+      this.scheduleWatchSync(fullPath, () => {
         try {
           this.syncFileToDb(fullPath)
-          const postSig = this.readFileSignature(fullPath)
-          if (postSig) this.watchedFileSignatures.set(fullPath, postSig)
-          else this.watchedFileSignatures.delete(fullPath)
+          if (existsSync(fullPath)) {
+            this.attachFileWatch(fullPath)
+          }
         } catch (err) {
           this.onError?.(err)
         }
       })
-    })
+    }
+    let watcher: FSWatcher
+    try {
+      watcher = watch(dir, { recursive: true }, onFsEvent)
+    } catch {
+      watcher = watch(dir, onFsEvent)
+    }
+    this.watchers.push(watcher)
+  }
 
-    this.pollTimer = setInterval(() => {
-      this.pollDirectoryChanges()
-    }, this.pollIntervalMs)
-    this.pollTimer.unref?.()
+  /**
+   * Starts pure `fs.watch` + debounce synchronization (no 80ms polling intervals).
+   */
+  startWatch(): void {
+    if (this.watchers.length > 0) return
+    this.attachDirWatch(this.agentsDir)
+    if (this.workspaceAgentsDir && existsSync(this.workspaceAgentsDir)) {
+      this.attachDirWatch(this.workspaceAgentsDir)
+    }
   }
 
   close(): void {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer)
-      this.pollTimer = null
-    }
     for (const timer of this.debounceTimers.values()) {
       clearTimeout(timer)
     }
     this.debounceTimers.clear()
-    this.watchedFileSignatures.clear()
-    if (this.watcher) {
-      this.watcher.close()
-      this.watcher = null
+    for (const w of this.fileWatchers.values()) {
+      w.close()
     }
+    this.fileWatchers.clear()
+    for (const w of this.watchers) {
+      w.close()
+    }
+    this.watchers = []
   }
 }

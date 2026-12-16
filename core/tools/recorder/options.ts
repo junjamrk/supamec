@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isoPattern } from './commands.ts';
 
 export const gold = fileURLToPath(new URL('../../../.gold', import.meta.url));
-export const defaultDatabase = join(homedir(), '.aiu-spy/lark-chat-home/accounts/work/messages.db');
+export const defaultDatabase = join(homedir(), '.supamec/lark-chat-home/accounts/work/messages.db');
 
 function validTime(value: string | undefined): value is string {
   if (!value || !isoPattern.test(value) || !Number.isFinite(Date.parse(value))) return false;

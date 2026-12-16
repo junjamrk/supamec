@@ -56,7 +56,7 @@ type Migration = { id: string, dependsOn?: readonly string[], sql: string }
 const apply: (db: DatabaseSync, additional?: readonly Migration[]) => void = migrate
 
 function openFile(t: TestContext) {
-  const directory = mkdtempSync(join(tmpdir(), 'aiu-core-migration-'))
+  const directory = mkdtempSync(join(tmpdir(), 'smc-core-migration-'))
   const path = join(directory, 'state.sqlite')
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   return path

@@ -171,8 +171,8 @@ export class ReplyJobRunner {
     this.codex = opts.codex;
     this.ports = opts.ports;
     this.cmd = opts.cmd;
-    this.ctxDir = expandHomePath(opts.ctxDir ?? '~/.aiu-spy/ctx');
-    this.memoryUserPath = expandHomePath(opts.memoryUserPath ?? '~/.aiu-spy/memory/USER.md');
+    this.ctxDir = expandHomePath(opts.ctxDir ?? '~/.supamec/ctx');
+    this.memoryUserPath = expandHomePath(opts.memoryUserPath ?? '~/.supamec/memory/USER.md');
     this.promptsDir = opts.promptsDir ?? join(ENGINE_ROOT, 'prompts');
     this.schemasDir = opts.schemasDir ?? join(ENGINE_ROOT, 'schemas');
     this.now = opts.now ?? (() => Date.now());

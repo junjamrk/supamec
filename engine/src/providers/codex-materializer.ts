@@ -71,10 +71,10 @@ export interface MaterializedCodexHome {
 
 /**
  * Generates a self-contained, isolated `$CODEX_HOME/config.toml` for the selected Provider
- * inside `<stateDir>/codex-home` (default `~/.aiu-spy/codex-home`).
+ * inside `<stateDir>/codex-home` (default `~/.supamec/codex-home`).
  *
  * CRITICAL INVARIANTS:
- * 1. NEVER mutates the user's real `~/.codex/config.toml` or `~/.codex/aiu-app-home/config.toml`.
+ * 1. NEVER mutates the user's real `~/.codex/config.toml` or `~/.config/supamec/gateway-home/config.toml`.
  * 2. Replaces any legacy symlink at `<codexHomeDir>/config.toml` with a real isolated file so
  *    Codex `config/value/write` or provider switches can NEVER leak into `~/.codex/config.toml`.
  * 3. Writes ZERO plaintext API keys into `config.toml` (uses `auth.command` or `env_key` only).
@@ -132,7 +132,7 @@ export function materializeIsolatedCodexConfig(opts: {
     '';
 
   const lines: string[] = [
-    '# Managed by AIU-SPY Provider Module (isolated CODEX_HOME; ~/.codex/config.toml is never modified)',
+    '# Managed by SupaMec Provider Module (isolated CODEX_HOME; ~/.codex/config.toml is never modified)',
   ];
 
   if (opts.spec.modelCatalogJsonPath && existsSync(opts.spec.modelCatalogJsonPath)) {

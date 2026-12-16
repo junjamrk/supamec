@@ -1,6 +1,12 @@
 import { DatabaseSync } from 'node:sqlite'
 
-export type Migration = { id: string, dependsOn?: readonly string[], sql: string, disableForeignKeys?: boolean }
+export type Migration = {
+  id: string
+  dependsOn?: readonly string[]
+  sql: string
+  disableForeignKeys?: boolean
+  run?: (db: DatabaseSync) => void
+}
 const baseId = '001-core'
 
 function atomic<T>(db: DatabaseSync, body: () => T): T {
@@ -102,7 +108,8 @@ export function runMigrations(db: DatabaseSync, baseSql: string, additions: read
       try {
         atomic(db, () => {
           if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) return
-          db.exec(spec.sql)
+          if (spec.sql.trim()) db.exec(spec.sql)
+          spec.run?.(db)
           const violations = db.prepare('PRAGMA foreign_key_check').all()
           if (violations.length > 0) {
             throw Error(`Foreign key check failed in migration ${spec.id}: ${JSON.stringify(violations[0])}`)
@@ -118,7 +125,8 @@ export function runMigrations(db: DatabaseSync, baseSql: string, additions: read
     } else {
       atomic(db, () => {
         if (db.prepare('SELECT 1 FROM main.schema_migrations WHERE id=?').get(spec.id)) return
-        db.exec(spec.sql)
+        if (spec.sql.trim()) db.exec(spec.sql)
+        spec.run?.(db)
         db.prepare("INSERT INTO main.schema_migrations VALUES (?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(spec.id)
       })
     }

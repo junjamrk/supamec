@@ -103,7 +103,7 @@ export function usePartnerSession(
   isOnline: boolean,
 ): PartnerSessionHookState {
   const [repos, setRepos] = useState<readonly ApiAuthorizedRepo[]>([]);
-  const [selectedRepoId, setSelectedRepoId] = useState<string>('aiu-spy');
+  const [selectedRepoId, setSelectedRepoId] = useState<string>('supamec');
   const [devActionMode, setDevActionMode] = useState<'ask' | 'worktree'>('ask');
   const [devTasks, setDevTasks] = useState<readonly WorktreeTaskItem[]>([]);
   const [meetingTasks, setMeetingTasks] = useState<readonly WorktreeTaskItem[]>([]);

@@ -1,12 +1,12 @@
-# AIU-SPY Product & Interaction Design Research Specification
+# SupaMec Product & Interaction Design Research Specification
 
-> **Document Scope**: Deep comparative product & interaction design study across modern Unified IM clients, AI-native Triage Inboxes, Personal Digital Twins, and Bug-to-Coding-Agent workflows—grounded directly in AIU-SPY's `web-src/` T3 Obsidian design system and `twin-v1` engine architecture.
+> **Document Scope**: Deep comparative product & interaction design study across modern Unified IM clients, AI-native Triage Inboxes, Personal Digital Twins, and Bug-to-Coding-Agent workflows—grounded directly in SupaMec's `web-src/` T3 Obsidian design system and `twin-v1` engine architecture.
 
 ---
 
 ## 1. Executive Summary & Strategic Diagnosis
 
-AIU-SPY occupies a rare intersection of three high-frequency daily workflows for a software engineer:
+SupaMec occupies a rare intersection of three high-frequency daily workflows for a software engineer:
 1. **Personal Digital Twin (`分身`)**: High-agency chief-of-staff operating with a sharp internal persona and zero-watermark external delegation.
 2. **Feishu (`飞书`) Signal-First AI Inbox**: Real-time triage across DMs, project groups, and oncall/SOC channels without storage bloat or notification fatigue.
 3. **Resident Coding Partner (`研发搭档`)**: Local repository root-cause investigator and isolated Git Worktree patch author.
@@ -20,7 +20,7 @@ Inspecting `web-src/` (`SessionTrackingPage.tsx`, `SidebarRail.tsx`, `ClueTray.t
 
 ### Top 8 Immediate UX Patterns Adopted Across the Stack
 
-| # | Pattern | Primary Inspiration | Target Surface in AIU-SPY | User-Perceived Impact |
+| # | Pattern | Primary Inspiration | Target Surface in SupaMec | User-Perceived Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | **1** | **Cross-Transport Contact Canonicalization** | `Beeper`, `Texts.com` | `http-handler.ts`, `SidebarRail.tsx` | Merges `lark:<numeric>` + `lark:oc_...` siblings into one canonical thread with unified timeline & `±180s` message dedup. |
 | **2** | **3-Minute Speaker Burst Grouping & Asymmetric Bubbles** | `Telegram Desktop`, `Beeper` | `SessionTrackingPage.tsx`, `ChatBubbleItem.tsx` | Collapses consecutive speaker avatars/headers within `180s`; pairs left `slate-pill` peer bubbles with right `calibrated-mint/14` self/twin bubbles. |
@@ -37,7 +37,7 @@ Inspecting `web-src/` (`SessionTrackingPage.tsx`, `SidebarRail.tsx`, `ClueTray.t
 
 ### 2.1 Benchmark Tear-Down (`Beeper`, `Texts.com`, `Telegram Desktop`, `Raycast Chat`, `Linear Comments`)
 
-| Product | Identity & Thread Architecture | Bubble & Grouping Mechanics | Media, Quotes & Unfurls | Key Lesson for AIU-SPY |
+| Product | Identity & Thread Architecture | Bubble & Grouping Mechanics | Media, Quotes & Unfurls | Key Lesson for SupaMec |
 | :--- | :--- | :--- | :--- | :--- |
 | **Beeper** | "Master Contact" merges multi-bridge threads; unifies unread badges and search while keeping subtle transport provenance. | 3-minute burst grouping; collapses repeated avatars into a fixed gutter; `Cmd+E` archives thread until next inbound message. | Inline quote blocks with vertical accent bar; crisp lightbox overlay with zero route change. | Canonicalize `lark:numeric` + `lark:oc_...` at the data layer so the UI sees **one** person (`陈祺悦`) and **one** unified timeline. |
 | **Texts.com** | Dense desktop split-view; treats IM like Superhuman email (`Inbox` vs `Archive`, `Cmd+;` toggle). | Minimalist monochrome/desaturated bubbles in dark mode; avoids consumer-IM visual clutter (no cartoon tails). | Instant keyboard media preview; compact link chips instead of tall OpenGraph cards that push messages off-screen. | Keep bubble chrome whisper-quiet so code snippets, technical prose, and ghost annotations remain scannable. |
@@ -81,7 +81,7 @@ isContinuation(prev, curr) =
     - Self/Twin head bubble: `rounded-2xl rounded-tr-xs`; continuation bubbles: `rounded-2xl rounded-r-md`.
 
 ### 2.4 Dark Mode Surface Calibration on `#09090b` Obsidian
-Consumer chat apps often use bright saturated green/blue bubbles that cause halation and eye fatigue against dark backgrounds during 8-hour engineering days. AIU-SPY strictly enforces **tonal elevation** using semantic tokens from `web-src/styles.css`:
+Consumer chat apps often use bright saturated green/blue bubbles that cause halation and eye fatigue against dark backgrounds during 8-hour engineering days. SupaMec strictly enforces **tonal elevation** using semantic tokens from `web-src/styles.css`:
 
 | UI Layer | Light Token (`paper-*`) | Dark Token (`obsidian-*`) | Contrast & Border Treatment |
 | :--- | :--- | :--- | :--- |
@@ -99,7 +99,7 @@ Feishu messages frequently carry screenshots of stack traces, architecture diagr
 sequenceDiagram
     participant UI as ChatBubbleItem / Lightbox
     participant API as GET /api/v1/feishu/image/:imageKey
-    participant Disk as ~/.aiu-spy/media/ Cache
+    participant Disk as ~/.supamec/media/ Cache
     participant CLI as lark-cli resources-download
 
     UI->>API: <img src="/api/v1/feishu/image/img_v3_xxx?msgId=om_yyy" />
@@ -134,7 +134,7 @@ sequenceDiagram
 | **Spark Mail** | **Priority** vs **Notifications/Newsletters** split + **Gatekeeper** screening unknown senders before they pollute the rail. | **Done (`E`)** + **Sweep** clears historical clutter while auto-resurfacing threads if a human explicitly replies/@mentions you later. | Fast `E` archive and `Pin` (`重点盯防`) separation so pinned watchlists never mix with ephemeral chatter. |
 
 ### 3.2 Personal-Signal Activity Ranking (`myActivityAt`) & 10-Day Decay Window
-Traditional IM clients sort by `lastMessageAt`, allowing a 500-person announcement group to constantly push down a colleague's `@我` question from two hours ago. AIU-SPY replaces chronological group sorting with **Personal-Signal Activity (`myActivityAt`)**:
+Traditional IM clients sort by `lastMessageAt`, allowing a 500-person announcement group to constantly push down a colleague's `@我` question from two hours ago. SupaMec replaces chronological group sorting with **Personal-Signal Activity (`myActivityAt`)**:
 
 ```
 myActivityAt(session) = max(
@@ -180,7 +180,7 @@ Drawing from **Linear Inbox** (`J`/`K`/`E`), **Superhuman** (`Cmd+Enter`), and *
 | **Linear for Agents (`Cursor` / `Devin`)** | Incoming Slack/Sentry bugs enter `Triage` with structured severity/type pills and deduplicated ticket links. | **Dual-Ownership**: Human remains accountable owner while `@Cursor` / `Devin` attaches as delegated agent worker with live status steps. | Syncs plan steps & unified diff / PR link back onto the originating issue thread. |
 | **Granola + Lindy** | Synthesizes raw multi-party chatter into structured action cards with source citations ("Why this surfaced"). | Stages downstream tool execution behind a 1-click contextual CTA rather than an open-ended blank prompt box. | Closes the loop by staging the follow-up reply in the original communication channel once work finishes. |
 
-### 4.2 End-to-End SOC / Bug Workflow in AIU-SPY
+### 4.2 End-to-End SOC / Bug Workflow in SupaMec
 
 In ByteDance R&D workflows, security/oncall/Meego bots frequently spin up ad-hoc incident chats (`oc_59cb3ca05295ad28820479f40fd8136c`) whose session metadata initially lacks a human-edited group name, or post bug cards inside `triggers.soc.chats`.
 
@@ -214,7 +214,7 @@ flowchart LR
 
 ## 5. Next-Horizon UX Roadmap (P1 / P2 Recommendations)
 
-Beyond the four foundational overhauls shipping in this iteration, our comparative research highlights four high-leverage P1/P2 upgrades that compound AIU-SPY's speed without adding UI clutter:
+Beyond the four foundational overhauls shipping in this iteration, our comparative research highlights four high-leverage P1/P2 upgrades that compound SupaMec's speed without adding UI clutter:
 
 1. **`Cmd+K` Universal Command & Konnect Palette (`Superhuman` × `Raycast` × `Beeper`)**:
    - A lightweight modal palette (`Cmd+K`) to jump instantly to any canonicalized Feishu contact/group (including muted `More` sessions), switch global autonomy tiers, trigger `Sync Feishu Now`, or dispatch the current session into `/partner` without touching the sidebar search input.
@@ -229,7 +229,7 @@ Beyond the four foundational overhauls shipping in this iteration, our comparati
 
 ## 6. Design Guardrails Checklist (Verification Standard for `web-src/`)
 
-Every UI component implementing this specification adheres to AIU-SPY's strict craft invariants:
+Every UI component implementing this specification adheres to SupaMec's strict craft invariants:
 - **Semantic Tokens Only**: Zero raw `#hex` colors in JSX `className`; exclusively use `styles.css` tokens (`obsidian-canvas`, `frosted-carbon`, `slate-pill`, `graphite-hover`, `calibrated-mint`, `safety-amber`, `muted-vermilion` paired with light `paper-*` / `*-ink` tokens).
 - **Zero Emoji Strings in UI Chrome**: All directional, status, and action affordances use `1.5px`-stroke `lucide-react` icons (`Bug`, `Terminal`, `CornerUpLeft`, `ExternalLink`, `ZoomIn`, `X`, `Trash2`, `Check`).
 - **Tabular Metrics & Clean Links**: All timestamps, countdowns, and badge counters apply `font-mono tabular-nums`; zero placeholder `href="#"` anchors; all React component props marked `readonly`.

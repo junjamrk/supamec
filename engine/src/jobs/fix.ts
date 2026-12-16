@@ -882,18 +882,18 @@ function buildNodeShimScript(
     '  return REAL_NODE;',
     '}',
     'const childEnv = { ...process.env };',
-    'const planOnly = childEnv.AIU_SPY_PLAN_ONLY === "1";',
-    'const savedNodeOpts = childEnv.AIU_SPY_SAVED_NODE_OPTIONS;',
-    'const hasNodeOpts = childEnv.AIU_SPY_HAS_NODE_OPTIONS === "1";',
-    'const savedChannelFd = childEnv.AIU_SPY_SAVED_CHANNEL_FD;',
-    'const savedChannelSer = childEnv.AIU_SPY_SAVED_CHANNEL_SER;',
-    'const savedInheritedFdsRaw = childEnv.AIU_SPY_INHERITED_FDS ?? "";',
-    'delete childEnv.AIU_SPY_PLAN_ONLY;',
-    'delete childEnv.AIU_SPY_SAVED_NODE_OPTIONS;',
-    'delete childEnv.AIU_SPY_HAS_NODE_OPTIONS;',
-    'delete childEnv.AIU_SPY_SAVED_CHANNEL_FD;',
-    'delete childEnv.AIU_SPY_SAVED_CHANNEL_SER;',
-    'delete childEnv.AIU_SPY_INHERITED_FDS;',
+    'const planOnly = childEnv.SUPAMEC_PLAN_ONLY === "1";',
+    'const savedNodeOpts = childEnv.SUPAMEC_SAVED_NODE_OPTIONS;',
+    'const hasNodeOpts = childEnv.SUPAMEC_HAS_NODE_OPTIONS === "1";',
+    'const savedChannelFd = childEnv.SUPAMEC_SAVED_CHANNEL_FD;',
+    'const savedChannelSer = childEnv.SUPAMEC_SAVED_CHANNEL_SER;',
+    'const savedInheritedFdsRaw = childEnv.SUPAMEC_INHERITED_FDS ?? "";',
+    'delete childEnv.SUPAMEC_PLAN_ONLY;',
+    'delete childEnv.SUPAMEC_SAVED_NODE_OPTIONS;',
+    'delete childEnv.SUPAMEC_HAS_NODE_OPTIONS;',
+    'delete childEnv.SUPAMEC_SAVED_CHANNEL_FD;',
+    'delete childEnv.SUPAMEC_SAVED_CHANNEL_SER;',
+    'delete childEnv.SUPAMEC_INHERITED_FDS;',
     'delete childEnv.NODE_CHANNEL_FD;',
     'delete childEnv.NODE_CHANNEL_SERIALIZATION_MODE;',
     'if (hasNodeOpts) {',
@@ -1123,7 +1123,7 @@ export async function executeParameterizedCommand(
   // EVERY `node --test` / `node --run` spawned anywhere in the command tree (including subshells,
   // `sh -c`, `env -S`, `$NODE_OPTIONS` expansion, `npm test`, `for` loops, `| cat`, `| sed 1d`)
   // is intercepted at actual OS `execve` time with exact runtime argv & `NODE_OPTIONS`!
-  const tapDir = mkdtempSync(join(tmpdir(), 'aiu-spy-tap-'));
+  const tapDir = mkdtempSync(join(tmpdir(), 'supamec-tap-'));
   const reportsDir = join(tapDir, 'reports');
   const binDir = join(tapDir, 'bin');
   let tapFileCounter = 0;
@@ -1171,15 +1171,15 @@ export async function executeParameterizedCommand(
         '        pass',
         'plan_env = dict(os.environ)',
         'if "NODE_OPTIONS" in plan_env:',
-        '    plan_env["AIU_SPY_SAVED_NODE_OPTIONS"] = plan_env.pop("NODE_OPTIONS")',
-        '    plan_env["AIU_SPY_HAS_NODE_OPTIONS"] = "1"',
+        '    plan_env["SUPAMEC_SAVED_NODE_OPTIONS"] = plan_env.pop("NODE_OPTIONS")',
+        '    plan_env["SUPAMEC_HAS_NODE_OPTIONS"] = "1"',
         'else:',
-        '    plan_env.pop("AIU_SPY_SAVED_NODE_OPTIONS", None)',
-        '    plan_env["AIU_SPY_HAS_NODE_OPTIONS"] = ""',
-        'plan_env["AIU_SPY_SAVED_CHANNEL_FD"] = plan_env.pop("NODE_CHANNEL_FD", "")',
-        'plan_env["AIU_SPY_SAVED_CHANNEL_SER"] = plan_env.pop("NODE_CHANNEL_SERIALIZATION_MODE", "")',
-        'plan_env["AIU_SPY_INHERITED_FDS"] = ",".join(str(x) for x in inherited)',
-        'plan_env["AIU_SPY_PLAN_ONLY"] = "1"',
+        '    plan_env.pop("SUPAMEC_SAVED_NODE_OPTIONS", None)',
+        '    plan_env["SUPAMEC_HAS_NODE_OPTIONS"] = ""',
+        'plan_env["SUPAMEC_SAVED_CHANNEL_FD"] = plan_env.pop("NODE_CHANNEL_FD", "")',
+        'plan_env["SUPAMEC_SAVED_CHANNEL_SER"] = plan_env.pop("NODE_CHANNEL_SERIALIZATION_MODE", "")',
+        'plan_env["SUPAMEC_INHERITED_FDS"] = ",".join(str(x) for x in inherited)',
+        'plan_env["SUPAMEC_PLAN_ONLY"] = "1"',
         'res = subprocess.run([REAL_NODE, SHIM_PATH, *sys.argv[1:]], env=plan_env, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)',
         'plan = json.loads(res.stdout.decode("utf-8"))',
         'target_node = plan["targetNode"]',
@@ -4997,7 +4997,7 @@ export class FixJobRunner {
     this.worktree = opts.worktree;
     this.cmd = opts.cmd;
     this.ports = opts.ports;
-    this.vendorDir = opts.vendorDir ?? join(process.cwd(), 'vendor', 'aiu');
+    this.vendorDir = opts.vendorDir ?? join(process.cwd(), 'vendor', 'integrations');
     this.promptsDir = opts.promptsDir ?? join(ENGINE_ROOT, 'prompts');
     this.schemasDir = opts.schemasDir ?? join(ENGINE_ROOT, 'schemas');
     this.selfUserId = opts.selfUserId;
@@ -5196,7 +5196,7 @@ export class FixJobRunner {
 
     // Write complete patch to an external temp file (outside worktree so working tree stays clean)
     // AND inline the COMPLETE patch in prompts (NO 12,000-char silent truncation!).
-    const patchTmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-review-patch-'));
+    const patchTmpDir = mkdtempSync(join(tmpdir(), 'supamec-review-patch-'));
     const patchFilePath = join(patchTmpDir, 'candidate.patch');
     writeFileSync(patchFilePath, currentDiff.diff, 'utf8');
 

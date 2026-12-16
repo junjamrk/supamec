@@ -1,3 +1,5 @@
+import type { DatabaseSync } from 'node:sqlite'
+import type { HookBus } from './hooks/bus.ts'
 import { withdrawal } from './storage/message-context.ts'
 import type { Clock, Gap, Link, UserSessionConnector } from './ports.ts'
 import { WatchCursorExpired, unverifiedLocalGap } from './ports.ts'
@@ -6,7 +8,7 @@ import type { ApiEvent } from './api-schemas.ts'
 import { changeSchema, parseRef } from './domain.ts'
 import type { Change, Ref } from './domain.ts'
 import type { Store } from './storage/store.ts'
-import { reconcileBeforeIngest } from './connectors/feishu-cli/dedupe.ts'
+import { reconcileBeforeIngest, type StreamAliasMap } from './connectors/feishu-cli/dedupe.ts'
 
 const overlapMs = 60_000
 const pollMs = 5_000
@@ -50,10 +52,11 @@ export class SourceRunner {
       !this.error && this.link==='online' && !this.store.gaps(this.cursorSource).some(g=>(!g.stream || g.stream===stream) && g.to>=from)
   }
   private onArchived?: OnArchivedChange
+  private hookBus?: HookBus
 
   constructor(name: string, connector: UserSessionConnector, clock: Clock, store: Store,
     publish: (event: ApiEvent) => void, onArchived?: OnArchivedChange, onRegistered?:SourceRunner['onRegistered'],
-    privateEvents?:SourceRunner['privateEvents']) {
+    privateEvents?:SourceRunner['privateEvents'], hookBus?: HookBus) {
     this.name = name
     this.cursorSource = name
     this.connector = connector
@@ -63,6 +66,31 @@ export class SourceRunner {
     this.onArchived = onArchived
     this.onRegistered = onRegistered
     this.privateEvents=privateEvents
+    this.hookBus = hookBus
+  }
+  setHookBus(hookBus?: HookBus) {
+    this.hookBus = hookBus
+  }
+  private persistCursorV2(streamKey: Ref, cursor: { watermark: string, cursor?: string }, updatedAtMs: number) {
+    const db = (this.store as unknown as { db?: DatabaseSync }).db
+    if (!db) return
+    const hasTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_cursors_v2'").get())
+    if (!hasTable) return
+    db.prepare(`
+      INSERT OR REPLACE INTO sync_cursors_v2(connector_id, stream_key, cursor_json, updated_at)
+      VALUES (?, ?, ?, ?)
+    `).run(this.cursorSource, streamKey, JSON.stringify(cursor), updatedAtMs)
+  }
+  private emitIngestedHook(change: Change, receivedAtMs: number) {
+    if (!this.hookBus) return
+    void this.hookBus
+      .emit('onEventIngested', {
+        source: this.name,
+        stream: change.stream,
+        change,
+        receivedAt: receivedAtMs,
+      })
+      .catch(() => {})
   }
   private ingest(row: Change, canonical: Ref, live: boolean, at: string) {
     const owner=this.sessionOwner
@@ -198,8 +226,10 @@ export class SourceRunner {
     const duplicates = this.duplicateOfficialIdsForBatch([row], [stream])
     if (duplicates.has(row.id)) return
     const at = this.clock.now().toISOString()
+    const canonicalChange = { ...row, stream }
     if (this.store.transaction(() => this.ingest(row, stream, true, at))) {
-      this.publish({ type: 'change.ingested', data: { ...row, stream } })
+      this.publish({ type: 'change.ingested', data: canonicalChange })
+      this.emitIngestedHook(canonicalChange, Date.parse(at))
     }
   }
   private async consume(session: Session) {
@@ -286,14 +316,20 @@ export class SourceRunner {
         const completedFrom = result.next ? undefined : from
         if (forward) {
           // Until the last page succeeds only the previous window is known complete.
-          this.store.finishPage(this.cursorSource, canonical, gaps, result.next ? forward.watermark : until, cursor, at, completedFrom)
+          const nextWatermark = result.next ? forward.watermark : until
+          this.store.finishPage(this.cursorSource, canonical, gaps, nextWatermark, cursor, at, completedFrom)
+          this.persistCursorV2(canonical, { watermark: nextWatermark, ...(cursor !== undefined ? { cursor } : {}) }, Date.parse(at))
         } else {
           // A historical row's opaque cursor cannot supersede the forward checkpoint.
           this.store.recordPageGaps(this.cursorSource, canonical, gaps, until, at, completedFrom)
         }
         return events
       })
-      for (const data of added) this.publish({ type: 'change.ingested', data })
+      const receivedAtMs = Date.parse(at)
+      for (const data of added) {
+        this.publish({ type: 'change.ingested', data })
+        this.emitIngestedHook(data, receivedAtMs)
+      }
       page = result.next
     } while (page && !this.stopped)
   }
@@ -448,5 +484,215 @@ export class SourceRunner {
     this.session?.abort.abort()
     await this.checking
     await this.disconnect()
+  }
+}
+
+export const DEFAULT_INBOUND_DEBOUNCE_MS = 2_500
+export const DEFAULT_BIDIRECTIONAL_DEDUPE_TOLERANCE_MS = 2_000
+
+export interface VerificationRetryItem {
+  id: string
+  connectorId: string
+  stream: Ref
+  change: Change
+  attempts: number
+  lastError?: string
+  enqueuedAt: number
+}
+
+export interface SensorBusOptions {
+  inboundDebounceMs?: number
+  bidirectionalDedupeToleranceMs?: number
+  hookBus?: HookBus
+  clock?: Pick<Clock, 'now' | 'schedule'>
+  onFlush?: (stream: Ref, batch: readonly Change[], source: string) => void | Promise<void>
+}
+
+interface PendingInboundStream {
+  source: string
+  changes: Map<Ref, Change>
+  cancelTimer?: () => void
+  onFlush?: (stream: Ref, batch: readonly Change[], source: string) => void | Promise<void>
+}
+
+export class SensorBus {
+  readonly inboundDebounceMs: number
+  readonly bidirectionalDedupeToleranceMs: number
+  private readonly hookBus?: HookBus
+  private readonly nowMs: () => number
+  private readonly scheduleTimer: (delayMs: number, run: () => void) => () => void
+  private readonly onFlush?: (stream: Ref, batch: readonly Change[], source: string) => void | Promise<void>
+  private readonly pendingByStream = new Map<Ref, PendingInboundStream>()
+  private readonly retryQueue = new Map<string, VerificationRetryItem>()
+
+  constructor(opts: SensorBusOptions = {}) {
+    this.inboundDebounceMs = Math.max(0, Math.floor(opts.inboundDebounceMs ?? DEFAULT_INBOUND_DEBOUNCE_MS))
+    this.bidirectionalDedupeToleranceMs = Math.max(
+      0,
+      Math.floor(opts.bidirectionalDedupeToleranceMs ?? DEFAULT_BIDIRECTIONAL_DEDUPE_TOLERANCE_MS),
+    )
+    this.hookBus = opts.hookBus
+    this.onFlush = opts.onFlush
+    this.nowMs = opts.clock ? () => opts.clock!.now().getTime() : () => Date.now()
+    this.scheduleTimer = opts.clock
+      ? (delayMs, run) => opts.clock!.schedule(delayMs, run)
+      : (delayMs, run) => {
+          const handle = setTimeout(run, delayMs)
+          return () => clearTimeout(handle)
+        }
+  }
+
+  enqueueInbound(
+    stream: Ref,
+    change: Change,
+    source: string,
+    onFlush?: (stream: Ref, batch: readonly Change[], source: string) => void | Promise<void>,
+  ): void {
+    let entry = this.pendingByStream.get(stream)
+    if (!entry) {
+      entry = { source, changes: new Map(), onFlush: onFlush ?? this.onFlush }
+      this.pendingByStream.set(stream, entry)
+    } else {
+      entry.source = source
+      if (onFlush) entry.onFlush = onFlush
+    }
+    entry.changes.set(change.id, change)
+    entry.cancelTimer?.()
+    if (this.inboundDebounceMs === 0) {
+      void this.flush(stream)
+      return
+    }
+    entry.cancelTimer = this.scheduleTimer(this.inboundDebounceMs, () => {
+      void this.flush(stream)
+    })
+  }
+
+  pendingCount(stream?: Ref): number {
+    if (stream !== undefined) {
+      return this.pendingByStream.get(stream)?.changes.size ?? 0
+    }
+    let total = 0
+    for (const entry of this.pendingByStream.values()) total += entry.changes.size
+    return total
+  }
+
+  async flush(stream?: Ref): Promise<Array<{ stream: Ref, count: number }>> {
+    const targets = stream !== undefined
+      ? (this.pendingByStream.has(stream) ? [stream] : [])
+      : [...this.pendingByStream.keys()]
+    const flushed: Array<{ stream: Ref, count: number }> = []
+    for (const target of targets) {
+      const entry = this.pendingByStream.get(target)
+      if (!entry) continue
+      entry.cancelTimer?.()
+      this.pendingByStream.delete(target)
+      const batch = [...entry.changes.values()]
+      if (batch.length === 0) continue
+      const handler = entry.onFlush ?? this.onFlush
+      if (handler) {
+        await handler(target, batch, entry.source)
+      }
+      const receivedAt = this.nowMs()
+      if (this.hookBus) {
+        for (const change of batch) {
+          await this.hookBus
+            .emit('onEventIngested', {
+              source: entry.source,
+              stream: target,
+              change,
+              receivedAt,
+            })
+            .catch(() => {})
+        }
+      }
+      flushed.push({ stream: target, count: batch.length })
+    }
+    return flushed
+  }
+
+  dedupeBidirectional(
+    nativeChanges: readonly Change[],
+    incomingChanges: readonly Change[],
+    confirmedAliases: StreamAliasMap,
+    toleranceMs = this.bidirectionalDedupeToleranceMs,
+  ) {
+    return reconcileBeforeIngest(nativeChanges, incomingChanges, confirmedAliases, { toleranceMs })
+  }
+
+  enqueueVerificationRetry(input: {
+    connectorId: string
+    stream: Ref
+    change: Change
+    error?: string
+  }): VerificationRetryItem {
+    const key = `${input.connectorId}::${input.stream}::${input.change.id}`
+    const existing = this.retryQueue.get(key)
+    const item: VerificationRetryItem = existing
+      ? {
+          ...existing,
+          attempts: existing.attempts + 1,
+          ...(input.error !== undefined ? { lastError: input.error } : {}),
+        }
+      : {
+          id: key,
+          connectorId: input.connectorId,
+          stream: input.stream,
+          change: input.change,
+          attempts: 0,
+          ...(input.error !== undefined ? { lastError: input.error } : {}),
+          enqueuedAt: this.nowMs(),
+        }
+    this.retryQueue.set(key, item)
+    return item
+  }
+
+  listVerificationRetries(): VerificationRetryItem[] {
+    return [...this.retryQueue.values()]
+  }
+
+  async runVerificationRetries(
+    verifyItem: (item: VerificationRetryItem) => Promise<boolean>,
+    options: { maxAttempts?: number } = {},
+  ): Promise<{ succeeded: string[], requeued: string[], dropped: string[] }> {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? 3)
+    const snapshot = [...this.retryQueue.values()]
+    const succeeded: string[] = []
+    const requeued: string[] = []
+    const dropped: string[] = []
+    for (const item of snapshot) {
+      let ok = false
+      let errText: string | undefined
+      try {
+        ok = await verifyItem(item)
+      } catch (err) {
+        errText = err instanceof Error ? err.message : String(err)
+      }
+      if (ok) {
+        this.retryQueue.delete(item.id)
+        succeeded.push(item.id)
+        continue
+      }
+      const nextAttempts = item.attempts + 1
+      if (nextAttempts >= maxAttempts) {
+        this.retryQueue.delete(item.id)
+        dropped.push(item.id)
+      } else {
+        this.retryQueue.set(item.id, {
+          ...item,
+          attempts: nextAttempts,
+          ...(errText !== undefined ? { lastError: errText } : {}),
+        })
+        requeued.push(item.id)
+      }
+    }
+    return { succeeded, requeued, dropped }
+  }
+
+  close(): void {
+    for (const entry of this.pendingByStream.values()) {
+      entry.cancelTimer?.()
+    }
+    this.pendingByStream.clear()
+    this.retryQueue.clear()
   }
 }

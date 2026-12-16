@@ -1,4 +1,4 @@
-# AIU-SPY 2.0 · Ghost Lark Digital Twin — Authoritative Architecture & API Contract
+# SupaMec 2.0 · Ghost Lark Digital Twin — Authoritative Architecture & API Contract
 
 ## 1. Product Essence & Non-Negotiable Principles
 

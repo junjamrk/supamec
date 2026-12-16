@@ -3,28 +3,32 @@ import {
   type RuntimeSandboxErrorCode,
   type RuntimeSandboxErrorOptions,
 } from './sandbox-error.ts'
+import type {
+  ComputerProviderKind,
+  RuntimeBudgetPolicy,
+  RuntimeCapabilities,
+  RuntimeEgressPolicy,
+  RuntimeForkResult,
+  RuntimeSensitivity,
+  RuntimeStartInput,
+  SandboxBuildOptions,
+  SandboxTier,
+  WorkspaceMode,
+  WorkspacePermission,
+} from './types.ts'
 
-export type SandboxTier = 'seatbelt_ro' | 'seatbelt_rw' | 'srt' | 'microvm' | 'ssh_remote'
-
-export type RuntimeSensitivity = 'normal' | 'l4' | 'unknown'
-
-export type WorkspacePermission = 'read_only' | 'accept_edits' | 'auto_review' | 'ask'
-
-export type ComputerProviderKind =
-  | 'local_seatbelt'
-  | 'local_srt'
-  | 'apple_container'
-  | 'ssh_remote'
-
-export interface RuntimeCapabilities {
-  supportsHotModelSwitch: boolean
-  supportsNativeFork: boolean
-  supportedWorkspacePermissions: readonly WorkspacePermission[]
-  defaultSandboxTier: SandboxTier
-  supportedSandboxTiers?: readonly SandboxTier[]
-  supportsStreaming?: boolean
-  supportsSteer?: boolean
-  supportsPendingOnIdleModelSwitch?: boolean
+export type {
+  ComputerProviderKind,
+  RuntimeBudgetPolicy,
+  RuntimeCapabilities,
+  RuntimeEgressPolicy,
+  RuntimeForkResult,
+  RuntimeSensitivity,
+  RuntimeStartInput,
+  SandboxBuildOptions,
+  SandboxTier,
+  WorkspaceMode,
+  WorkspacePermission,
 }
 
 export interface RuntimeSwitchModelResult {
@@ -32,11 +36,6 @@ export interface RuntimeSwitchModelResult {
   desiredModel: string
   appliedModel?: string
   evidence?: string
-}
-
-export interface RuntimeForkResult {
-  nativeSessionId: string
-  forkMode: 'native' | 'summary_snapshot'
 }
 
 export interface ComputerProvider {
@@ -59,13 +58,16 @@ export const EXTERNAL_CLI_RUNTIME_IDS: readonly string[] = [
 
 export const DEFAULT_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   supportsHotModelSwitch: false,
+  supportsPendingOnIdleModelSwitch: false,
   supportsNativeFork: false,
+  supportsLiveSteer: true,
+  supportsSteer: true,
+  supportsAskMode: false,
+  supportsTokenUsage: false,
   supportedWorkspacePermissions: ['read_only', 'ask'],
   defaultSandboxTier: 'seatbelt_ro',
   supportedSandboxTiers: ['seatbelt_ro'],
   supportsStreaming: true,
-  supportsSteer: true,
-  supportsPendingOnIdleModelSwitch: false,
 }
 
 export const COMPUTER_PROVIDERS: Readonly<Record<ComputerProviderKind, ComputerProvider>> = {
@@ -220,36 +222,6 @@ export interface RuntimeProbeResult {
   supportedTiers: SandboxTier[]
 }
 
-export interface RuntimeStartInput {
-  sessionId: string
-  runId: string
-  cwd: string
-  worktreePath?: string
-  workBrainDir?: string
-  model?: string
-  prompt: string
-  systemPrompt?: string
-  sandboxTier: SandboxTier
-  maxSensitivity?: RuntimeSensitivity
-  nativeSessionId?: string
-  envAllowlist?: Record<string, string>
-  codexHomeDir?: string
-  extraReadAllowlist?: string[]
-  extraArgs?: string[]
-  command?: string
-  commandArgs?: string[]
-  homeDir?: string
-  baseEnv?: NodeJS.ProcessEnv
-  timeoutMs?: number
-  skipCanary?: boolean
-  udsProxySocketPath?: string
-  isolatedHomeDir?: string
-  sessionTmpDir?: string
-  cpus?: number
-  memoryMb?: number
-  workspacePermission?: WorkspacePermission
-}
-
 export interface RuntimeSessionHandle {
   sessionId: string
   runId: string
@@ -258,6 +230,12 @@ export interface RuntimeSessionHandle {
   pgid?: number
   nativeSessionId?: string
   sandboxTier: SandboxTier
+  desiredSandboxTier?: SandboxTier
+  appliedSandboxTier?: SandboxTier
+  desiredModel?: string
+  appliedModel?: string
+  appliedEvidence?: string
+  usedTokens?: number
   worktreePath?: string
 }
 
@@ -323,6 +301,13 @@ export type RuntimeEvent =
       ts: string
       text?: string
       nativeSessionId?: string
+      usage?: {
+        inputTokens: number
+        cachedInputTokens: number
+        outputTokens: number
+        totalTokens: number
+      }
+      usedTokens?: number
     }
   | {
       type: 'aborted'
@@ -371,6 +356,7 @@ export interface RuntimeAdapter {
   events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent>
   switchModel?(handle: RuntimeSessionHandle, model: string): Promise<RuntimeSwitchModelResult>
   fork?(handle: RuntimeSessionHandle, opts?: { prompt?: string }): Promise<RuntimeForkResult>
+  resize?(handle: RuntimeSessionHandle, cols: number, rows: number): Promise<void>
   abort(handle: RuntimeSessionHandle, reason?: string): Promise<void>
   dispose(handle: RuntimeSessionHandle): Promise<void>
 }
@@ -569,7 +555,7 @@ export async function terminateProcessGroup(
       return
     }
     await new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, 25)
+      const t = setTimeout(resolve, 10)
       t.unref?.()
     })
   }

@@ -18,15 +18,30 @@ import {
   resolveToolReplayPolicy,
   type HarnessLoopTool,
 } from '../harness/agent-loop.ts'
+import { HarnessFacade } from '../harness/facade.ts'
+import { extractSafetyMetadata, LcmContextManager } from '../harness/lcm.ts'
 import {
   maxSensitivityLevel,
+  sensitivityFromTaintTags,
   type DurableToolCheckpoint,
   type DurableTranscriptMessage,
 } from '../harness/schema.ts'
+import type { HookBus } from '../hooks/bus.ts'
+import { learningSignalSchema, type LearningSignal } from '../knowledge/signals.ts'
 import { extractMemoryTrustTags, normalizeTrustTag, TRUST_TAGS, type TrustTag } from '../knowledge/trust.ts'
-import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../model/local-gateway.ts'
+import { estimateTokens, truncateToTokenBudget } from '../model/tokens.ts'
+import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { OwnerMemoryRecord } from '../storage/super-agent.ts'
-import { createChiefTools, toModelToolSpecs, type ChiefToolContext, type McpShapeTool, type SensitivityLevel } from './tools.ts'
+import { ToolRegistry } from '../tools/registry.ts'
+import {
+  createChiefTools,
+  registerChiefToolsInRegistry,
+  toModelToolSpecs,
+  type ChiefToolContext,
+  type McpShapeTool,
+  type SensitivityLevel,
+} from './tools.ts'
 
 export interface ChiefLimits {
   maxTurns?: number
@@ -73,7 +88,9 @@ export interface ChiefAskResult {
   model: string
   validation?: ChiefAnswerValidation
   sessionId?: string
+  runId?: string
   requestId?: string
+  blockedReason?: string
   deduplicated?: boolean
   resumed?: boolean
   replayedTools?: string[]
@@ -94,8 +111,20 @@ export interface ChiefAskInput {
   requestId?: string
   /** Optional durable transcript session ID for resuming an interrupted Chief turn. */
   sessionId?: string
+  /** Optional harness run ID to bind the root Chief session (`kind: 'chief', depth: 0`). */
+  runId?: string
+  /** Cancel-on-disconnect abort signal (`SSE` / `POST /api/chief/ask` client close). */
+  abortSignal?: AbortSignal
   /** Optional incremental streaming callback receiving `StreamChunk` events in real time. */
   onChunk?: (chunk: ChiefStreamChunk) => void | Promise<void>
+}
+
+export interface ChiefAgentOptions {
+  policyGate?: UnifiedPolicyGate
+  hookBus?: HookBus
+  harness?: HarnessFacade
+  toolRegistry?: ToolRegistry
+  onLearningSignal?: (signal: LearningSignal) => void | Promise<void>
 }
 
 const DEFAULT_MAX_TURNS = 8
@@ -126,22 +155,8 @@ export interface ScoreMemoryOptions {
 }
 
 export function estimateMemoryTokens(text: string): number {
-  let cjk = 0
-  let other = 0
-  for (const ch of text) {
-    const cp = ch.codePointAt(0) ?? 0
-    if (
-      (cp >= 0x4e00 && cp <= 0x9fff)
-      || (cp >= 0x3400 && cp <= 0x4dbf)
-      || (cp >= 0x3000 && cp <= 0x303f)
-      || (cp >= 0xff00 && cp <= 0xffef)
-    ) {
-      cjk += 1
-    } else {
-      other += 1
-    }
-  }
-  return Math.max(1, Math.ceil(cjk * 1.1 + other / 3.5))
+  if (!text) return 1
+  return Math.max(1, estimateTokens(text))
 }
 
 export function inferMemorySensitivity(
@@ -230,7 +245,7 @@ export function scoreMemoryRelevance(
   let droppedByBudget = 0
   for (const item of candidates) {
     const line = `[${item.record.section}/${item.record.project}] ${item.record.key}: ${item.record.value.slice(0, 160)}`
-    const lineTokens = estimateMemoryTokens(line)
+    const lineTokens = estimateTokens(line)
     if (totalTokens + lineTokens > maxTokens) {
       droppedByBudget += 1
       continue
@@ -244,15 +259,20 @@ export function scoreMemoryRelevance(
 
 /**
  * Concise (~180-word) environment prompt.
- * Stable prefix preserves KV-cache hits across turns; runtime telemetry is appended at the tail via `[meter ...]`.
+ * Core instructions + skill index prefix preserve KV-cache hits across turns;
+ * retrieved memory context is placed at the **tail** with per-item/per-line budget filling (P0-10).
  */
 export function buildChiefInstructions(
   memoryLines: readonly string[],
   maxMemoryTokens = DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
   toolNames?: readonly string[],
+  skillIndexBlock?: string,
 ): string {
-  const listedTools = toolNames && toolNames.length > 0
-    ? toolNames.join('、')
+  const dedupedToolNames = toolNames
+    ? [...new Set(toolNames.filter((n) => !(n === 'query_knowledge_base' && toolNames.includes('query_kb'))))]
+    : []
+  const listedTools = dedupedToolNames.length > 0
+    ? dedupedToolNames.join('、')
     : 'search_events、get_thread、list_obligations、get_entity_status、manage_memory、create_draft'
   const base = [
     '你是用户的个人工作大脑（Chief）。请用简洁、直接的中文回答，不堆砌术语。',
@@ -264,15 +284,50 @@ export function buildChiefInstructions(
     '5. 无证据的推测归类为待核（L3）；优先先给结论和下一步建议。',
     `可用工具：${listedTools}。`,
   ]
+  if (skillIndexBlock && skillIndexBlock.trim().length > 0) {
+    base.push(skillIndexBlock.trim())
+  }
   if (memoryLines.length > 0) {
     const budget = Math.max(1, Math.min(DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, maxMemoryTokens))
     const included: string[] = []
     let usedTokens = 0
-    for (const line of memoryLines) {
-      const t = estimateMemoryTokens(line)
-      if (usedTokens + t > budget) break
-      usedTokens += t
-      included.push(line)
+    // P0-10: Fill per-item / per-line up to budget using unified estimateTokens(), never discarding the entire v3 block on one large item
+    for (const rawItem of memoryLines) {
+      const remaining = budget - usedTokens
+      if (remaining <= 0) break
+      const itemTokens = estimateTokens(rawItem)
+      if (itemTokens <= remaining) {
+        usedTokens += itemTokens
+        included.push(rawItem)
+        continue
+      }
+      // Try splitting multi-line blocks (like v3 assemblePromptContext output) line by line
+      const subLines = rawItem.split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
+      if (subLines.length > 1) {
+        for (const sub of subLines) {
+          const left = budget - usedTokens
+          if (left <= 0) break
+          const t = estimateTokens(sub)
+          if (t <= left) {
+            usedTokens += t
+            included.push(sub)
+          } else if (left >= 12) {
+            const clipped = truncateToTokenBudget(sub, left).trim()
+            if (clipped) {
+              usedTokens += estimateTokens(clipped)
+              included.push(clipped)
+            }
+            break
+          }
+        }
+      } else if (remaining >= 12) {
+        const clipped = truncateToTokenBudget(rawItem, remaining).trim()
+        if (clipped) {
+          usedTokens += estimateTokens(clipped)
+          included.push(clipped)
+        }
+        break
+      }
     }
     if (included.length > 0) {
       base.push('已确认的本人长期记忆（只作偏好与背景参考）：')
@@ -432,8 +487,58 @@ function rehydrateChiefStateFromPersistedTools(
     citedKbPageShas: Set<string>
     toolCalls: ChiefToolTrace[]
     recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
+    summaryNodes?: readonly { metadata?: Record<string, unknown> }[]
   },
 ): void {
+  // Restore pre-truncation safety metadata persisted on LCM summary_nodes
+  for (const node of opts.summaryNodes ?? []) {
+    const meta = node.metadata
+    if (!meta || typeof meta !== 'object') continue
+    if (Array.isArray(meta.taintTags)) {
+      const tags = meta.taintTags.filter((t): t is string => typeof t === 'string')
+      const sens = sensitivityFromTaintTags(tags, 'normal')
+      if (sens !== 'normal' || tags.length > 0) opts.recordTurnTaint(sens, tags)
+    }
+    if (opts.includeGroundingAndDrafts && Array.isArray(meta.draftKeys)) {
+      for (const dk of meta.draftKeys) {
+        if (typeof dk === 'string' && dk && !opts.draftKeys.includes(dk)) opts.draftKeys.push(dk)
+      }
+    }
+    if (opts.includeGroundingAndDrafts && Array.isArray(meta.citations)) {
+      for (const c of meta.citations) {
+        if (typeof c === 'string' && c) opts.citations.add(c)
+        else if (c && typeof c === 'object') {
+          const claimId = (c as { claimId?: unknown }).claimId
+          if (typeof claimId === 'string' && claimId) {
+            opts.citations.add(`claim:${claimId}`)
+            opts.citedClaimRevisions.add(claimId)
+          }
+        }
+      }
+    }
+  }
+
+  // Always extract persisted safety metadata from tool checkpoints (even when rows contain truncated output)
+  for (const ckpt of checkpoints) {
+    if (!ckpt.resultJson) continue
+    const ckptMeta = extractSafetyMetadata(ckpt.resultJson, ckpt.toolName)
+    if (ckptMeta.taintTags.length > 0) {
+      opts.recordTurnTaint(sensitivityFromTaintTags(ckptMeta.taintTags, 'normal'), ckptMeta.taintTags)
+    }
+    if (opts.includeGroundingAndDrafts) {
+      for (const dk of ckptMeta.draftKeys) {
+        if (!opts.draftKeys.includes(dk)) opts.draftKeys.push(dk)
+      }
+      for (const c of ckptMeta.citations) {
+        if (typeof c === 'string') opts.citations.add(c)
+        else if (c.claimId) {
+          opts.citations.add(`claim:${c.claimId}`)
+          opts.citedClaimRevisions.add(c.claimId)
+        }
+      }
+    }
+  }
+
   const entries: Array<{ callId: string; toolName: string; content: string; isError: boolean }> = []
   const seenInRows = new Set<string>()
   for (const row of rows) {
@@ -473,8 +578,23 @@ function rehydrateChiefStateFromPersistedTools(
     }
 
     if (!parsed) continue
+    if (parsed._safetyMetadata && typeof parsed._safetyMetadata === 'object') {
+      const meta = extractSafetyMetadata(parsed._safetyMetadata, entry.toolName)
+      if (meta.taintTags.length > 0) {
+        opts.recordTurnTaint(sensitivityFromTaintTags(meta.taintTags, 'normal'), meta.taintTags)
+      }
+      if (opts.includeGroundingAndDrafts) {
+        for (const dk of meta.draftKeys) {
+          if (!opts.draftKeys.includes(dk)) opts.draftKeys.push(dk)
+        }
+        for (const c of meta.citations) {
+          if (typeof c === 'string') opts.citations.add(c)
+          else if (c.claimId) opts.citations.add(`claim:${c.claimId}`)
+        }
+      }
+    }
 
-    if (entry.toolName === 'query_knowledge_base' || entry.toolName === 'query_kb') {
+    if (entry.toolName === 'query_knowledge_base' || entry.toolName === 'query_kb' || entry.toolName === 'memory_search') {
       const hits = Array.isArray(parsed.hits) ? parsed.hits : []
       for (const rawHit of hits) {
         if (!rawHit || typeof rawHit !== 'object') continue
@@ -710,19 +830,84 @@ export class ChiefAgent {
   private readonly tools: readonly McpShapeTool[]
   private readonly toolSpecs: ReturnType<typeof toModelToolSpecs>
   private readonly now: () => number
+  private readonly options: ChiefAgentOptions
   private readonly inflightRequests = new Map<string, Promise<ChiefAskResult>>()
+  private readonly activeSessions = new Map<
+    string,
+    { loop: HarnessAgentLoop; harness: HarnessFacade; runId: string; aborted: boolean }
+  >()
 
   constructor(
     model: ChatModelPort,
     tools: readonly McpShapeTool[] = createChiefTools(),
     now: () => number = () => Date.now(),
     bootEpoch?: string,
+    options: ChiefAgentOptions = {},
   ) {
     this.model = model
     this.tools = tools
     this.toolSpecs = toModelToolSpecs(this.tools)
     this.now = now
     this.bootEpoch = bootEpoch ?? `chief_boot_${randomUUID()}`
+    this.options = options
+  }
+
+  async steerSession(
+    sessionId: string,
+    message: string,
+    action: 'steer' | 'conclude_now' | 'rethink' | 'interrupt' = 'steer',
+  ): Promise<void> {
+    const active = this.activeSessions.get(sessionId)
+    if (!active) {
+      throw new Error(`No active Chief session '${sessionId}'`)
+    }
+    await active.harness.steerSession(sessionId, message, action)
+  }
+
+  async interruptSession(sessionId: string, reason = 'Interrupted by owner'): Promise<void> {
+    const active = this.activeSessions.get(sessionId)
+    if (!active) return
+    active.aborted = true
+    await active.harness.interruptSession(sessionId, reason)
+  }
+
+  async abortSession(sessionId: string, reason = 'Cancelled on disconnect'): Promise<void> {
+    const active = this.activeSessions.get(sessionId)
+    if (!active) return
+    active.aborted = true
+    active.loop.abort()
+    await active.harness.interruptSession(sessionId, reason).catch(() => {})
+  }
+
+  private emitLearningSignal(
+    baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
+    rawSignal: unknown,
+  ): void {
+    const parsed = learningSignalSchema.safeParse(rawSignal)
+    if (!parsed.success) return
+    const sig = parsed.data
+    try {
+      void this.options.onLearningSignal?.(sig)
+    } catch {
+      // ignore signal listener errors
+    }
+    const routerClaims = (
+      baseCtx.memoryRouter as
+        | { claims?: { recordLearningSignal?: (s: LearningSignal) => unknown } }
+        | undefined
+    )?.claims
+    const sink = baseCtx.claimsStore?.recordLearningSignal
+      ? baseCtx.claimsStore
+      : routerClaims?.recordLearningSignal
+        ? routerClaims
+        : undefined
+    if (sink?.recordLearningSignal) {
+      try {
+        (sink.recordLearningSignal as (input: unknown) => unknown)(sig)
+      } catch {
+        // Best-effort telemetry; never fail Chief answer
+      }
+    }
   }
 
   async ask(input: ChiefAskInput, baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>): Promise<ChiefAskResult> {
@@ -1040,8 +1225,75 @@ export class ChiefAgent {
         memoryLines,
         DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
         turnTools.map(t => t.name),
+        skillIndexBlock,
       )
-      const instructions = skillIndexBlock ? `${baseInstructions}\n\n${skillIndexBlock}` : baseInstructions
+      const instructions = baseInstructions
+
+      // Bind unified HarnessFacade + root session (`kind: 'chief'`, `depth: 0`) + ToolRegistry
+      const policyGate = baseCtx.policyGate ?? this.options.policyGate
+      const hookBus = baseCtx.hookBus ?? this.options.hookBus
+      const toolRegistry = baseCtx.toolRegistry ?? this.options.toolRegistry ?? new ToolRegistry()
+      const harness =
+        (baseCtx.harness as HarnessFacade | undefined) ??
+        this.options.harness ??
+        new HarnessFacade({
+          store: durableStore,
+          bootEpoch: currentBootEpoch,
+          modelPort: this.model,
+          policyGate,
+          hookBus,
+          toolRegistry,
+          nowMs: this.now,
+        })
+
+      let runId = input.runId?.trim() || ''
+      const existingSession = durableStore.getSession(sessionId)
+      if (existingSession) {
+        runId = existingSession.runId
+      } else {
+        if (!runId) {
+          runId = `chief_run_${sessionId}`
+        }
+        if (!durableStore.getRun(runId)) {
+          durableStore.createRun({
+            runId,
+            owner: baseCtx.owner,
+            title: `Chief: ${question.slice(0, 80) || 'ask'}`,
+            goal: question.slice(0, 240),
+            state: 'running',
+            maxDepth: 2,
+            maxChildren: 6,
+            budgetTokens: maxTotalTokens,
+            nowMs: startedAt,
+          })
+        }
+        durableStore.createSession({
+          sessionId,
+          runId,
+          parentSessionId: null,
+          depth: 0,
+          kind: 'chief',
+          runtimeId: 'internal',
+          model: input.model?.trim() || this.model.model,
+          role: 'chief',
+          workspaceMode: 'inherit',
+          cwd: process.cwd(),
+          sandboxTier: 'seatbelt_rw',
+          bootEpoch: currentBootEpoch,
+          taintTags: [...turnTaintTags],
+          maxSensitivity: turnSensitivity,
+          budgetTokens: maxTotalTokens,
+          state: 'running',
+          hasLiveExec: true,
+          nowMs: startedAt,
+        })
+      }
+
+      const lcm = new LcmContextManager({
+        store: durableStore,
+        sessionId,
+        now: this.now,
+      })
 
       const citedObligations: ChiefObligationSummary[] = []
       const citedEntityKeys = new Set<string>()
@@ -1051,7 +1303,8 @@ export class ChiefAgent {
 
       const priorTranscript = durableStore.loadTranscript(sessionId)
       const priorCheckpoints = priorTranscript.length > 0 ? durableStore.listToolCheckpoints(sessionId) : []
-      if (priorTranscript.length > 0 || priorCheckpoints.length > 0) {
+      const priorSummaries = durableStore.listSummaryNodes(sessionId)
+      if (priorTranscript.length > 0 || priorCheckpoints.length > 0 || priorSummaries.length > 0) {
         rehydrateChiefStateFromPersistedTools(priorTranscript, priorCheckpoints, {
           includeGroundingAndDrafts: shouldResume,
           processedCallIds: rehydratedCallIds,
@@ -1068,11 +1321,18 @@ export class ChiefAgent {
           citedKbPageShas,
           toolCalls,
           recordTurnTaint,
+          summaryNodes: priorSummaries,
         })
       }
 
-      const ctx: ChiefToolContext = {
+      const resolvedCtx: ChiefToolContext = {
         ...baseCtx,
+        runId,
+        sessionId,
+        harness,
+        policyGate,
+        hookBus,
+        toolRegistry,
         onMemoryCitation: citation => {
           citedTrustTags.add(citation.trustTag)
           if (citation.brain && citation.slug) {
@@ -1125,6 +1385,9 @@ export class ChiefAgent {
         onDraftCreated: key => { if (key && !draftKeys.includes(key)) draftKeys.push(key) },
       }
 
+      const ctx: ChiefToolContext = resolvedCtx
+      registerChiefToolsInRegistry(toolRegistry, turnTools, () => ctx)
+
       const makeMeter = (turns: number): ChiefMeterSnapshot => ({
         turns,
         maxTurns,
@@ -1137,11 +1400,13 @@ export class ChiefAgent {
         timeoutMs,
       })
 
+      const hasCanonicalQueryKb = turnTools.some((t) => t.name === 'query_kb')
       const loopTools: HarnessLoopTool[] = turnTools.map((tool, idx) => ({
         name: tool.name,
         description: tool.description,
         parameters: turnToolSpecs[idx]!.parameters,
         replay: resolveToolReplayPolicy(tool),
+        ...(tool.name === 'query_knowledge_base' && hasCanonicalQueryKb ? { hiddenFromModel: true } : {}),
         execute: async (params, toolCtx) => {
           const t0 = this.now()
           const validated = tool.inputSchema.safeParse(params ?? {})
@@ -1215,9 +1480,12 @@ export class ChiefAgent {
           }
         : this.model
       const thisModel = this.model
+      const persistedSess = durableStore.getSession(sessionId)
+      let approvalBlockedReason: string | undefined
 
       const loop = new HarnessAgentLoop({
         sessionId,
+        runId,
         model: effectiveModel,
         systemPrompt: instructions,
         sensitivity: baseCtx.maxSensitivity === 'normal'
@@ -1227,11 +1495,81 @@ export class ChiefAgent {
         tools: loopTools,
         initialMessages: input.history,
         durableStore,
+        lcm,
+        initialCounters: persistedSess
+          ? {
+              turns: persistedSess.turns ?? 0,
+              inputTokens: persistedSess.inputTokens ?? 0,
+              cachedInputTokens: persistedSess.cachedInputTokens ?? 0,
+              outputTokens: persistedSess.outputTokens ?? 0,
+              totalTokens: persistedSess.usedTokens ?? 0,
+              costUsd: persistedSess.costUsd ?? 0,
+            }
+          : undefined,
         maxTurns,
         budgetTokens: maxTotalTokens,
         timeoutMs,
         nowMs: this.now,
         formatToolOutput: (raw, meta) => `${truncateOutput(raw, maxToolChars)}\n${formatTailMeter(makeMeter(meta.turn))}`,
+        onSafetyMetadataExtracted: (meta) => {
+          if (meta.taintTags.length > 0) {
+            recordTurnTaint(sensitivityFromTaintTags(meta.taintTags, 'normal'), meta.taintTags)
+            durableStore.addSessionTaint(sessionId, meta.taintTags, this.now())
+          }
+          for (const dk of meta.draftKeys) {
+            if (!draftKeys.includes(dk)) draftKeys.push(dk)
+          }
+          for (const c of meta.citations) {
+            if (typeof c === 'string') citations.add(c)
+            else if (c.claimId) citations.add(`claim:${c.claimId}`)
+          }
+        },
+        beforeToolCall: async (toolName, args) => {
+          const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
+          if (policyGate) {
+            const verdict = policyGate.evaluateToolCall({
+              owner: baseCtx.owner,
+              tool: toolName,
+              args: safeArgs,
+              scopeChain: ['chief', 'owner'],
+              taintTags: [...turnTaintTags],
+            })
+            if (verdict.decision !== 'always_allow') {
+              if (verdict.decision === 'require_approval') {
+                approvalBlockedReason = 'policy_approval_required'
+                durableStore.updateSession(
+                  sessionId,
+                  { state: 'blocked', blockedReason: 'policy_approval_required', hasLiveExec: false },
+                  this.now(),
+                )
+                durableStore.appendEvent({
+                  runId,
+                  sessionId,
+                  kind: 'approval.required',
+                  taintTags: [...turnTaintTags],
+                  payload: { toolName, reason: verdict.reason, blockedReason: 'policy_approval_required' },
+                  nowMs: this.now(),
+                })
+                queueMicrotask(() => loop.abort())
+                return { block: true, reason: `policy_approval_required: ${verdict.reason}` }
+              }
+              return { block: true, reason: verdict.reason }
+            }
+          }
+          if (hookBus) {
+            const hookRes = await hookBus.emitBeforeToolCall({
+              toolName,
+              args: safeArgs,
+              owner: baseCtx.owner,
+              sessionId,
+              runId,
+            })
+            if (hookRes.blocked) {
+              return { block: true, reason: hookRes.reason }
+            }
+          }
+          return undefined
+        },
         onEvent: async (ev) => {
           if (ev.type === 'turn_start') {
             activeTurn = ev.turn
@@ -1253,6 +1591,17 @@ export class ChiefAgent {
             usage.cachedInputTokens += ev.usage.cachedInput
             usage.outputTokens += ev.usage.output
             usage.totalTokens += ev.usage.total
+            durableStore.recordSessionTurnUsage(
+              sessionId,
+              {
+                turnsDelta: 1,
+                inputTokens: ev.usage.input,
+                cachedInputTokens: ev.usage.cachedInput,
+                outputTokens: ev.usage.output,
+                totalTokens: ev.usage.total,
+              },
+              this.now(),
+            )
             await onChunk?.({
               type: 'usage',
               usage: {
@@ -1263,6 +1612,18 @@ export class ChiefAgent {
               },
             })
           } else if (ev.type === 'tool_end') {
+            if (hookBus) {
+              void hookBus.emit('afterToolCall', {
+                toolName: ev.toolName,
+                args: {},
+                result: ev.result,
+                error: ev.isError ? 'tool_error' : undefined,
+                durationMs: ev.elapsedMs,
+                owner: baseCtx.owner,
+                sessionId,
+                runId,
+              })
+            }
             if (!recordedCallIds.has(ev.toolCallId)) {
               recordedCallIds.add(ev.toolCallId)
               rehydratedCallIds.add(ev.toolCallId)
@@ -1286,7 +1647,29 @@ export class ChiefAgent {
         },
       })
 
-      const loopRes = shouldResume ? await loop.resume() : await loop.run(question)
+      harness.attachLoop(sessionId, loop)
+      const sessionEntry = { loop, harness, runId, aborted: false }
+      this.activeSessions.set(sessionId, sessionEntry)
+
+      const onClientAbort = () => {
+        sessionEntry.aborted = true
+        loop.abort()
+      }
+      if (input.abortSignal?.aborted) {
+        onClientAbort()
+      } else {
+        input.abortSignal?.addEventListener('abort', onClientAbort, { once: true })
+      }
+
+      let loopRes
+      try {
+        loopRes = shouldResume ? await loop.resume() : await loop.run(question)
+      } finally {
+        input.abortSignal?.removeEventListener('abort', onClientAbort)
+        if (this.activeSessions.get(sessionId) === sessionEntry) {
+          this.activeSessions.delete(sessionId)
+        }
+      }
       if (shouldResume) {
         rehydrateChiefStateFromPersistedTools(
           durableStore.loadTranscript(sessionId),
@@ -1384,6 +1767,61 @@ export class ChiefAgent {
           )
         : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] } }
 
+      // Emit LearningSignals for degraded verdicts and completed trajectories
+      const finalSens = turnSensitivity as SensitivityLevel
+      const signalBrain = finalSens === 'l4' ? 'private' : 'work'
+      const signalSensitivity = finalSens === 'l4' ? 'l4' : finalSens === 'unknown' ? 'unknown' : 'normal'
+      if (validated.validation.outcome === 'degraded' && validated.validation.violations.length > 0) {
+        this.emitLearningSignal(baseCtx, {
+          kind: 'verdict_violation',
+          owner: baseCtx.owner,
+          scopeKey: sessionId,
+          brain: signalBrain,
+          sensitivity: signalSensitivity,
+          createdAt: new Date(this.now()).toISOString(),
+          payload: {
+            codes: validated.validation.violations.map((v) => v.code),
+            conclusion: rawAnswer.slice(0, 240),
+            degraded: true,
+            sourceRef: `chief:${sessionId}`,
+          },
+        })
+      }
+      const outcomeValue: 'success' | 'failed' | 'stopped' =
+        approvalBlockedReason || (stoppedReason as string) === 'model_error'
+          ? 'failed'
+          : sessionEntry.aborted
+            ? 'stopped'
+            : 'success'
+      this.emitLearningSignal(baseCtx, {
+        kind: 'harness_trajectory',
+        owner: baseCtx.owner,
+        scopeKey: runId,
+        brain: signalBrain,
+        sensitivity: signalSensitivity,
+        createdAt: new Date(this.now()).toISOString(),
+        payload: {
+          runId,
+          sessionId,
+          role: 'chief',
+          runtimeId: 'internal',
+          toolsUsed: [...new Set(toolCalls.map((t) => t.name))],
+          outcome: outcomeValue,
+          summary: validated.answer.slice(0, 300),
+        },
+      })
+
+      durableStore.updateSession(
+        sessionId,
+        {
+          state: approvalBlockedReason ? 'blocked' : 'waiting',
+          blockedReason: approvalBlockedReason ?? null,
+          hasLiveExec: false,
+          summary: validated.answer.slice(0, 600),
+        },
+        this.now(),
+      )
+
       const finalResult: ChiefAskResult = {
         answer: validated.answer,
         citations: [...citations],
@@ -1394,6 +1832,8 @@ export class ChiefAgent {
         model: effectiveModel,
         validation: validated.validation,
         sessionId,
+        runId,
+        ...(approvalBlockedReason ? { blockedReason: approvalBlockedReason } : {}),
         ...(requestId ? { requestId } : {}),
         ...(loopRes.resumed ? { resumed: true } : {}),
         ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),

@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { sanitizeChildEnv } from '../../core/runtime/sandbox.ts'
 
 export interface WorktreeFileStat {
   path: string
@@ -69,13 +70,26 @@ export interface GcOrphanWorktreesResult {
   pruned: boolean
 }
 
-export function isolatedGitEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
+export function isolatedGitEnv(extra?: Record<string, string>): Record<string, string> {
+  const safeExtra: Record<string, string> = {}
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      if (typeof value !== 'string') continue
+      if (/(?:token|secret|key|password|auth|cookie|credential)/iu.test(key)) continue
+      safeExtra[key] = value
+    }
+  }
+  const clean = sanitizeChildEnv({
+    baseEnv: process.env,
+    envAllowlist: safeExtra,
+    runtimeId: 'git-worktree',
+    tier: 'seatbelt_rw',
+  })
   return {
-    ...process.env,
+    ...clean,
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_TERMINAL_PROMPT: '0',
-    ...extra,
   }
 }
 
@@ -85,7 +99,7 @@ export function runIsolatedGit(
   opts: { allowExit1?: boolean; extraEnv?: Record<string, string> } = {},
 ): string {
   try {
-    return execFileSync('git', ['-C', cwd, ...args], {
+    return execFileSync('git', ['-C', cwd, '-c', 'core.hooksPath=/dev/null', ...args], {
       encoding: 'utf8',
       env: isolatedGitEnv(opts.extraEnv),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -112,12 +126,31 @@ function sanitizeBranchSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._/-]/g, '-').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '') || 'work'
 }
 
+function assertSafePathComponent(value: string, label: string): string {
+  const trimmed = value.trim()
+  if (
+    !trimmed
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.includes('/')
+    || trimmed.includes('\\')
+    || trimmed.includes('\0')
+    || trimmed.startsWith('-')
+    || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u.test(trimmed)
+  ) {
+    throw new Error(`Invalid ${label} path component: '${value}'`)
+  }
+  return trimmed
+}
+
 /**
  * Fail-closed git worktree preparation:
  * - Requires a valid git repository with a resolvable baseRef (`HEAD` by default).
  * - NEVER creates an empty fallback directory if `git worktree add` fails.
  */
 export function prepareWorktree(input: PrepareWorktreeInput): PreparedWorktree {
+  const safeRunId = assertSafePathComponent(input.runId, 'runId')
+  const safeSessionId = assertSafePathComponent(input.sessionId, 'sessionId')
   const repoDir = resolve(input.repoDir)
   if (!existsSync(repoDir)) {
     throw new Error(`prepareWorktree failed-closed: repoDir does not exist: ${repoDir}`)
@@ -129,6 +162,9 @@ export function prepareWorktree(input: PrepareWorktreeInput): PreparedWorktree {
   }
 
   const baseRef = input.baseRef?.trim() || 'HEAD'
+  if (baseRef.startsWith('-') || /[\s\0]/u.test(baseRef)) {
+    throw new Error(`prepareWorktree failed-closed: invalid baseRef '${baseRef}'`)
+  }
   let baseSha: string
   try {
     baseSha = runIsolatedGit(repoDir, ['rev-parse', '--verify', `${baseRef}^{commit}`]).trim()
@@ -138,8 +174,20 @@ export function prepareWorktree(input: PrepareWorktreeInput): PreparedWorktree {
     )
   }
 
-  const worktreesRoot = resolve(input.worktreesRoot ?? join(dirname(repoDir), '.aiu-worktrees'))
-  const worktreePath = resolve(input.worktreePath ?? join(worktreesRoot, input.runId, input.sessionId))
+  const worktreesRoot = resolve(input.worktreesRoot ?? join(dirname(repoDir), '.supamec-worktrees'))
+  let worktreePath: string
+  if (input.worktreePath) {
+    if (input.worktreePath.includes('\0') || input.worktreePath.replace(/\\/g, '/').split('/').includes('..')) {
+      throw new Error(`prepareWorktree failed-closed: unsafe worktreePath '${input.worktreePath}'`)
+    }
+    worktreePath = resolve(input.worktreePath)
+  } else {
+    worktreePath = resolve(worktreesRoot, safeRunId, safeSessionId)
+    const rel = relative(worktreesRoot, worktreePath)
+    if (!rel || rel.startsWith('..') || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new Error(`prepareWorktree failed-closed: resolved worktreePath escapes worktreesRoot`)
+    }
+  }
   if (existsSync(worktreePath)) {
     throw new Error(`prepareWorktree failed-closed: target worktreePath already exists: ${worktreePath}`)
   }
@@ -147,7 +195,7 @@ export function prepareWorktree(input: PrepareWorktreeInput): PreparedWorktree {
   mkdirSync(dirname(worktreePath), { recursive: true })
   const branchName = input.branchName?.trim()
     ? sanitizeBranchSegment(input.branchName)
-    : `coding/${sanitizeBranchSegment(input.runId)}/${sanitizeBranchSegment(input.sessionId)}`
+    : `coding/${sanitizeBranchSegment(safeRunId)}/${sanitizeBranchSegment(safeSessionId)}`
 
   try {
     runIsolatedGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
@@ -311,8 +359,8 @@ export function commitWorktree(input: CommitWorktreeInput): CommitWorktreeResult
     throw new Error(`commitWorktree aborted: no staged changes in ${worktreePath}`)
   }
 
-  const authorName = input.authorName?.trim() || 'aiu-spy-coding'
-  const authorEmail = input.authorEmail?.trim() || 'coding@aiu-spy.local'
+  const authorName = input.authorName?.trim() || 'supamec-coding'
+  const authorEmail = input.authorEmail?.trim() || 'coding@supamec.local'
 
   const commitArgs = [
     '-c',

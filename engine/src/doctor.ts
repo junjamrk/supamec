@@ -287,7 +287,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
           category: 'cli',
           status: 'warn',
           summary: 'gh CLI not found in PATH (Draft PR operations require gh or custom pr_create)',
-          remediation: 'Install GitHub CLI (`brew install gh && gh auth login`) or customize `defaults.pr_create` in `~/.aiu-spy/repos.yaml`.',
+          remediation: 'Install GitHub CLI (`brew install gh && gh auth login`) or customize `defaults.pr_create` in `~/.supamec/repos.yaml`.',
         },
   );
 
@@ -420,7 +420,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
       category: 'config',
       status: 'warn',
       summary: `Missing ${reposPath}`,
-      remediation: 'Run `npm run init` and map your real repositories in `~/.aiu-spy/repos.yaml`.',
+      remediation: 'Run `npm run init` and map your real repositories in `~/.supamec/repos.yaml`.',
     });
   } else {
     try {
@@ -438,7 +438,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
             parsed.services.length === 0
               ? `repos.yaml valid but has 0 configured services`
               : `repos.yaml valid (${parsed.services.length} services), ${missingRepos.length} repo path(s) do not exist locally (${missingRepos.map((m) => `${m.id}:${m.repo}`).join(', ')})`,
-          remediation: 'Update `services[].repo` in `~/.aiu-spy/repos.yaml` to point to your real local Git checkouts.',
+          remediation: 'Update `services[].repo` in `~/.supamec/repos.yaml` to point to your real local Git checkouts.',
         });
       } else {
         checks.push({
@@ -454,7 +454,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
         category: 'config',
         status: 'fail',
         summary: `Invalid YAML/schema in ${reposPath}: ${err instanceof Error ? err.message : String(err)}`,
-        remediation: 'Fix syntax/schema errors in `~/.aiu-spy/repos.yaml` (compare against `config/repos.example.yaml`).',
+        remediation: 'Fix syntax/schema errors in `~/.supamec/repos.yaml` (compare against `config/repos.example.yaml`).',
       });
     }
   }
@@ -467,7 +467,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
       category: 'config',
       status: 'warn',
       summary: `Missing ${triggersPath}`,
-      remediation: 'Run `npm run init` and fill in your real Feishu/SOC/Meego IDs in `~/.aiu-spy/triggers.yaml`.',
+      remediation: 'Run `npm run init` and fill in your real Feishu/SOC/Meego IDs in `~/.supamec/triggers.yaml`.',
     });
   } else {
     try {
@@ -500,7 +500,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
               category: 'config',
               status: 'warn',
               summary: `triggers.yaml schema valid, pending human identity fields: ${placeholders.join(', ')}`,
-              remediation: 'Edit `~/.aiu-spy/triggers.yaml` to replace example placeholders with your real OpenID, SOC chat IDs, and Meego user key.',
+              remediation: 'Edit `~/.supamec/triggers.yaml` to replace example placeholders with your real OpenID, SOC chat IDs, and Meego user key.',
             },
       );
     } catch (err) {
@@ -509,7 +509,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
         category: 'config',
         status: 'fail',
         summary: `Invalid YAML/schema in ${triggersPath}: ${err instanceof Error ? err.message : String(err)}`,
-        remediation: 'Fix syntax/schema errors in `~/.aiu-spy/triggers.yaml` (compare against `config/triggers.example.yaml`).',
+        remediation: 'Fix syntax/schema errors in `~/.supamec/triggers.yaml` (compare against `config/triggers.example.yaml`).',
       });
     }
   }
@@ -549,12 +549,12 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
           category: 'skills',
           status: 'warn',
           summary: `Missing ${missingSkills.length} optional skill file(s): ${missingSkills.join(', ')}`,
-          remediation: 'Install `mattpocock-skills` or configure `codex.skills_dir` in `~/.aiu-spy/triggers.yaml`.',
+          remediation: 'Install `mattpocock-skills` or configure `codex.skills_dir` in `~/.supamec/triggers.yaml`.',
         },
   );
 
   // 7. LaunchAgent plist & SpyMac.app bundle
-  const launchdPlist = join(repoRoot, 'launchd', 'com.aiu-spy.engine.plist');
+  const launchdPlist = join(repoRoot, 'launchd', 'com.supamec.engine.plist');
   checks.push(
     existsSync(launchdPlist)
       ? {
@@ -568,7 +568,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
           category: 'packaging',
           status: 'warn',
           summary: `LaunchAgent plist not yet rendered (${launchdPlist})`,
-          remediation: 'Run `npm run launchd:render` to generate `launchd/com.aiu-spy.engine.plist`.',
+          remediation: 'Run `npm run launchd:render` to generate `launchd/com.supamec.engine.plist`.',
         },
   );
 
@@ -608,7 +608,7 @@ export function runDoctorSync(opts: DoctorOptions = {}): DoctorReport {
 
 export function formatDoctorReport(report: DoctorReport): string {
   const lines: string[] = [];
-  lines.push(`AIU-SPY Doctor (stateDir=${report.stateDir})`);
+  lines.push(`SupaMec Doctor (stateDir=${report.stateDir})`);
   if (report.initResult) {
     const ir = report.initResult;
     lines.push(

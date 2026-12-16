@@ -86,7 +86,7 @@ async function invokeHttp(
 
 describe('Chief V2 Redesign — Single-Session Thread Cards, Exact Citation Snapshots, Zero-Boilerplate Draft Gate & Collision Guard', () => {
   it('1. Zero cross-session mixing & zero substring false positives: 3 cited chats produce separate single-session threadCards ONLY for actionable chats and ZERO card for informational chat', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-chief-v2-isolation-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-chief-v2-isolation-'));
     const spyDb = new SpyDb(':memory:');
     const twin = new TwinV1Service({
       stateDir: tmp,
@@ -230,7 +230,7 @@ describe('Chief V2 Redesign — Single-Session Thread Cards, Exact Citation Snap
   });
 
   it('2. Zero-boilerplate draft gate & Q8 Step 1 two-step decision synthesis: choice question starts in needs_decision with draftText === undefined, then synthesize-draft transitions to draft_ready without sending', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-chief-v2-decision-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-chief-v2-decision-'));
     const sentExternal: Array<{ sessionKey: string; text: string }> = [];
     const twin = new TwinV1Service({
       stateDir: tmp,
@@ -334,7 +334,7 @@ describe('Chief V2 Redesign — Single-Session Thread Cards, Exact Citation Snap
   });
 
   it('3. Pre-send history() collision guard: blocks stale send when newer chat message arrived, transitions card to collision_paused, and allows explicit forceAfterCollision send', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-chief-v2-collision-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-chief-v2-collision-'));
     const sentExternal: Array<{ sessionKey: string; text: string }> = [];
     const twin = new TwinV1Service({
       stateDir: tmp,
@@ -464,7 +464,7 @@ describe('Chief V2 Redesign — Single-Session Thread Cards, Exact Citation Snap
   });
 
   it('4. Exact Anchor Jump + Recall-Proof Quote Snapshot Fallback + Single-Source Reconnect & Legacy oc_ Wipe', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-chief-v2-anchor-recall-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-chief-v2-anchor-recall-'));
     const spyDb = new SpyDb(':memory:');
     const twin = new TwinV1Service({
       stateDir: tmp,

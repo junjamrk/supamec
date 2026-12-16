@@ -1,4 +1,4 @@
-# AIU-SPY 3.0 · Personal SuperAgent — Authoritative Architecture & API Contract
+# SupaMec 3.0 · Personal SuperAgent — Authoritative Architecture & API Contract
 
 ## 1. Paradigm Shift (From "Feishu Mirror Client" to "Personal SuperAgent")
 
@@ -32,13 +32,13 @@
 
 3. **AB-Fused Natural Autonomy + 100% White-Box `🔭 Live Watchers` (`engine/src/autonomy.ts`)**:
    - **Replaces the rigid 4-tier × 5-category CRUD table!**
-   - **Layer 1 — Natural Executive Autonomy (`~/.aiu-spy/memory/AUTONOMY.md` + `autonomy_rules`)**:
+   - **Layer 1 — Natural Executive Autonomy (`~/.supamec/memory/AUTONOMY.md` + `autonomy_rules`)**:
      - Day-1 smart default:
        - **Auto-Execute & Report (`auto_handled`)**: When `fact_certainty >= 0.85` (grounded in cited doc/code/calendar/history evidence), `reversible === true`, target is NOT in `ask_first_contacts` (Boss / external tenant / >=100-member broadcast), and zero hard redlines (no schedule/resource commitment, no approval/prod sign-off, no cross-chat private leak) -> Executes directly as user (zero watermark!) and posts a **SuperAgent Receipt Bubble** to `chief` (or matched `topic:*` session) with `[👀 看原现场]` `[↩ 撤回]` `[✋ 下次这类先问我]`.
        - **Proactive Ask with 1-Click Options (`needs_approval`)**: Otherwise surfaces a concise SuperAgent Decision Card with 1–3 concrete 1-click option buttons + `[⚡ 以后这类你自己定]`.
      - Clicking `[✋ 下次这类先问我]` or `[⚡ 以后这类你自己定]` or telling Twin in natural language appends/updates a human-readable rule in `AUTONOMY.md` + `autonomy_rules` and shows a transparent confirmation chip.
      - Single global emergency switch: `⏸ 暂停自动代办` (`POST /api/autonomy/pause`).
-   - **Layer 2 — Stateful `🔭 Live Watchers` (`live_watchers` table + `~/.aiu-spy/memory/WATCHERS.md`)**:
+   - **Layer 2 — Stateful `🔭 Live Watchers` (`live_watchers` table + `~/.supamec/memory/WATCHERS.md`)**:
      - Created **explicitly** via chat (*"盯着刚跟张三说的接口改动，他回消息就通知我"*) OR **implicitly via Outbound Message Sniffing** (when user sends an outbound Feishu message containing follow-up/expectation intent such as `"发我" / "好了叫我" / "确认下" / "等你" / "几点"`, silently creates a read-only `auto_sniffed` watcher, updates top-bar `🔭 盯盘雷达 (N)`, and posts a quiet 1-line whisper pill with `[取消盯盘]`, zero popup interruption!).
      - Schema:
        ```ts
@@ -67,10 +67,10 @@
 4. **Codex Memory Skill: `PageIndex` × Karpathy `LLM Wiki` (`engine/skills/memory-ingest/SKILL.md` + `engine/src/knowledge.ts`)**:
    - Triggered via `POST /api/knowledge/ingest` (`{ input: string, note?: string, session_key?: string }`) OR automatically when user drops a URL / repo path / code block to remember in chat!
    - **Pipeline**:
-     1. Detects source type (`feishu_doc` / `feishu_wiki` / `feishu_base` / `codebase_repo_or_mr` / `github` / `local_code` / `web_url` / `raw_snippet`) and fetches clean content into `~/.aiu-spy/memory/sources/<id>.md`.
+     1. Detects source type (`feishu_doc` / `feishu_wiki` / `feishu_base` / `codebase_repo_or_mr` / `github` / `local_code` / `web_url` / `raw_snippet`) and fetches clean content into `~/.supamec/memory/sources/<id>.md`.
      2. Invokes Codex with `engine/skills/memory-ingest/SKILL.md` (with deterministic AST/heading fallback parser so offline/hermetic environments also build clean trees!) to produce:
-        - **`PageIndex` Hierarchical Reasoning Tree** (`~/.aiu-spy/memory/index/<id>.tree.json` + SQLite `knowledge_sources` & `knowledge_nodes`): nested `{ node_id, title, summary, anchor: { url?, file_path?, start_line?, end_line?, section? }, children[] }`.
-        - **Karpathy `LLM Wiki` Synthesis** (`~/.aiu-spy/memory/wiki/<slug>.md` + master `~/.aiu-spy/memory/KNOWLEDGE_INDEX.md` with `[[wiki-links]]` and project tags).
+        - **`PageIndex` Hierarchical Reasoning Tree** (`~/.supamec/memory/index/<id>.tree.json` + SQLite `knowledge_sources` & `knowledge_nodes`): nested `{ node_id, title, summary, anchor: { url?, file_path?, start_line?, end_line?, section? }, children[] }`.
+        - **Karpathy `LLM Wiki` Synthesis** (`~/.supamec/memory/wiki/<slug>.md` + master `~/.supamec/memory/KNOWLEDGE_INDEX.md` with `[[wiki-links]]` and project tags).
      3. Streams live indexing steps (`trace.event`) and posts an interactive **`🧠 记忆树入库卡`** into the session with clickable tree nodes & 1-click follow-ups!
 
 5. **Persona-Inspired Bubbles + SuperAgent `A2UI` Protocol + Real Feishu Avatars (`web/` & `mac/`)**:

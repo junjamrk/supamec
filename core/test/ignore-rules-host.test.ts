@@ -21,7 +21,7 @@ import { loopbackClient } from './loopback.ts'
 // Synthetic accounts only: two direct chats in one project, both under a signed 48 hour request agreement.
 const hour=3_600_000,start=Date.parse('2031-03-10T01:00:00Z'),at=(hours:number)=>start+hours*hour
 const me='100000',lin='200000',zhou='210000',linRoom='300000',zhouRoom='400000',project='发布 A'
-const token='synthetic-ignore-rules',headers={'X-AIU-Token':token}
+const token='synthetic-ignore-rules',headers={'X-SupaMec-Token':token}
 const ref=(kind:'participant'|'message',nativeId:string)=>formatRef({platform:'feishu',tenant:'demo',kind,nativeId})
 type Row=HistoryMessage & {create_time:number,sender_name:string}
 const names:Record<string,string>={[me]:'本人',[lin]:'小林',[zhou]:'小周'}
@@ -114,17 +114,17 @@ async function fixture(t:TestContext) {
     return row ? JSON.parse(String(row.data)) as {choice:string,evidenceRefs:string[],reason:string} : undefined
   }
   async function native(mode:string){
-    const binary=process.env.PACHAT_RULE_GALLERY,pics=process.env.PACHAT_RULE_PICTURES
+    const binary=process.env.SUPAMEC_RULE_GALLERY,pics=process.env.SUPAMEC_RULE_PICTURES
     if(!binary || !pics)return false
     mkdirSync(pics,{recursive:true})
-    await promisify(execFile)(binary,[pics,mode,url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+    await promisify(execFile)(binary,[pics,mode,url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
     return true
   }
   return {get,post,ledger,inbox,db,emit,restart,item,chatItem,watchDecision,native,known,
     advance:(ms:number)=>clock.advanceBy(ms),time:()=>clock.now().getTime()}
 }
 function report(name:string,data:object) {
-  const dir=process.env.PACHAT_RULE_REPORTS
+  const dir=process.env.SUPAMEC_RULE_REPORTS
   if(dir){mkdirSync(dir,{recursive:true});writeFileSync(join(dir,name+'.json'),JSON.stringify(data,null,2)+'\n')}
 }
 type Proposal={origin:string,project:string,conditions:{leaf:Record<string,unknown>,label:string,selected:boolean}[]}
@@ -225,8 +225,8 @@ it('reminds every request at +48h when no rule exists',async t=>{
   report('ignore-rule-control',{remindersAt48h:2})
 })
 
-it('enables, inspects and disables a rule by clicking through the native Pachat inspector',async t=>{
-  if(!process.env.PACHAT_RULE_GALLERY || !process.env.PACHAT_RULE_PICTURES){t.skip('Set PACHAT_RULE_GALLERY and PACHAT_RULE_PICTURES');return}
+it('enables, inspects and disables a rule by clicking through the native SupaMec inspector',async t=>{
+  if(!process.env.SUPAMEC_RULE_GALLERY || !process.env.SUPAMEC_RULE_PICTURES){t.skip('Set SUPAMEC_RULE_GALLERY and SUPAMEC_RULE_PICTURES');return}
   const f=await fixture(t)
   const weekly=await f.item('核对周报'), release=await f.item('看下发布单')
   assert.ok(weekly && release)

@@ -34,7 +34,7 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { SqliteVecStore } from '../knowledge/sqlite-vec-store.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/local-gateway.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { ensurePolicyAndChannelsSchema, OutboundError, OutboundStore } from '../outbound/intents.ts'
@@ -169,7 +169,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
   describe('1. Sandbox & Security Boundary Probes', () => {
     it('buildSeatbeltProfile(readOnly: false) enforces default-deny writes, network deny, and blocks ~/.ssh & private-brain', () => {
       const homeDir = '/tmp/probe-home-sb'
-      const workBrainDir = `${homeDir}/.aiu-spy/brains/work-brain`
+      const workBrainDir = `${homeDir}/.supamec/brains/work-brain`
       const profile = buildSeatbeltProfile({
         homeDir,
         workBrainDir,
@@ -187,7 +187,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       const allowWtIdx = profile.indexOf('(allow file-write* (subpath "')
       const denySshWrite = `(deny file-write* (subpath "${homeDir}/.ssh"))`
-      const denyPrivateBrainWrite = `(deny file-write* (subpath "${homeDir}/.aiu-spy/brains/private-brain"))`
+      const denyPrivateBrainWrite = `(deny file-write* (subpath "${homeDir}/.supamec/brains/private-brain"))`
       assert.ok(profile.includes(denySshWrite), 'missing write deny for ~/.ssh')
       assert.ok(profile.includes(denyPrivateBrainWrite), 'missing write deny for private-brain')
       assert.ok(profile.lastIndexOf(denySshWrite) > allowWtIdx, '~/.ssh write deny must appear after allow rules')
@@ -210,20 +210,20 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         () => buildSeatbeltProfile({
           homeDir,
           readOnly: false,
-          writableRoots: [`${homeDir}/.aiu-spy/brains/private-brain`],
+          writableRoots: [`${homeDir}/.supamec/brains/private-brain`],
         }),
         (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
       )
     })
 
-    it('sanitizeChildEnv strips AIU_CORE_TOKEN, API keys, SSH_AUTH_SOCK, GITHUB_TOKEN, FEISHU_*, LARK_*', () => {
+    it('sanitizeChildEnv strips SUPAMEC_CORE_TOKEN, API keys, SSH_AUTH_SOCK, GITHUB_TOKEN, FEISHU_*, LARK_*', () => {
       const sanitized = sanitizeChildEnv({
         baseEnv: {
           PATH: '/usr/bin:/bin',
           HOME: '/tmp/isolated-home',
           LANG: 'en_US.UTF-8',
           TERM: 'xterm-256color',
-          AIU_CORE_TOKEN: 'secret-core',
+          SUPAMEC_CORE_TOKEN: 'secret-core',
           OPENAI_API_KEY: 'sk-openai-secret',
           ANTHROPIC_API_KEY: 'sk-ant-secret',
           SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
@@ -239,7 +239,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       })
 
       for (const forbidden of [
-        'AIU_CORE_TOKEN',
+        'SUPAMEC_CORE_TOKEN',
         'OPENAI_API_KEY',
         'ANTHROPIC_API_KEY',
         'SSH_AUTH_SOCK',
@@ -257,7 +257,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.equal(sanitized.GIT_CONFIG_NOSYSTEM, '1')
 
       // Attempting to smuggle secrets via extraEnv or envAllowlist must throw policy_violation
-      for (const key of ['AIU_CORE_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'GITHUB_TOKEN', 'FEISHU_API_TOKEN', 'LARK_APP_SECRET']) {
+      for (const key of ['SUPAMEC_CORE_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'GITHUB_TOKEN', 'FEISHU_API_TOKEN', 'LARK_APP_SECRET']) {
         assert.throws(
           () => sanitizeChildEnv({ extraEnv: { [key]: 'injected' }, runtimeId: 'codex', tier: 'seatbelt_ro' }),
           (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
@@ -357,7 +357,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       const vault = new InMemoryTestVault()
       const REAL_SECRET = 'ghp_REAL_SUPER_SECRET_TOKEN_999'
-      const PLACEHOLDER = 'aiu-placeholder-github-1'
+      const PLACEHOLDER = 'smc-placeholder-github-1'
       await vault.setSecret('github_pat', REAL_SECRET)
 
       const seenUpstream: Array<{ url: string; headers: Record<string, string | string[]> }> = []
@@ -426,7 +426,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           path: target,
           headers: {
             Host: u.host,
-            'x-aiu-session-token': sessionTok,
+            'x-supamec-session-token': sessionTok,
             Authorization: `Bearer ${PLACEHOLDER}`,
           },
         })
@@ -444,15 +444,15 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         path: 'http://api.github.com/user',
         headers: {
           Host: 'api.github.com',
-          'x-aiu-session-token': sessionTok,
+          'x-supamec-session-token': sessionTok,
           Authorization: `Bearer ${PLACEHOLDER}`,
-          'x-aiu-credential-placeholder': PLACEHOLDER,
+          'x-supamec-credential-placeholder': PLACEHOLDER,
         },
       })
       assert.equal(okRes.statusCode, 200)
       assert.equal(seenUpstream.length, 1)
       assert.equal(seenUpstream[0]!.headers.authorization, `Bearer ${REAL_SECRET}`)
-      assert.equal(seenUpstream[0]!.headers['x-aiu-credential-placeholder'], undefined)
+      assert.equal(seenUpstream[0]!.headers['x-supamec-credential-placeholder'], undefined)
       assert.equal(JSON.stringify(seenUpstream[0]!.headers).includes(PLACEHOLDER), false)
 
       // Upstream throws error containing real secret -> scrubbed from 502 error body
@@ -463,7 +463,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         path: 'http://api.github.com/echo-secret-error',
         headers: {
           Host: 'api.github.com',
-          'x-aiu-session-token': sessionTok,
+          'x-supamec-session-token': sessionTok,
           Authorization: `Bearer ${PLACEHOLDER}`,
         },
       })
@@ -479,7 +479,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         path: 'http://api.github.com/echo-secret-body',
         headers: {
           Host: 'api.github.com',
-          'x-aiu-session-token': sessionTok,
+          'x-supamec-session-token': sessionTok,
           Authorization: `Bearer ${PLACEHOLDER}`,
         },
       })
@@ -488,7 +488,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.ok(bodyLeakRes.body.includes('[REDACTED]'))
     })
 
-    it('HTTP x-aiu-source header spoofing on super-agent-api.ts cannot elevate provenance to owner_local AND createApi rejects forged tokens', async (t) => {
+    it('HTTP x-supamec-source header spoofing on super-agent-api.ts cannot elevate provenance to owner_local AND createApi rejects forged tokens', async (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'challenger-http-spoof-'))
       t.after(() => rmSync(dir, { recursive: true, force: true }))
       const store = new Store(join(dir, 'state.sqlite'))
@@ -542,14 +542,14 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         TEST_SESSION_SECRET,
       )
 
-      // 1. Session token + spoofed `x-aiu-source: owner_local` on POST /api/memory must NOT apply as owner_local
+      // 1. Session token + spoofed `x-supamec-source: owner_local` on POST /api/memory must NOT apply as owner_local
       const spoofMemRes = await fetch(`${baseUrl}/api/memory`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-aiu-token': sessionTok,
-          'x-aiu-source': 'owner_local',
-          'x-aiu-provenance': JSON.stringify({ source: 'owner_local', untrusted: false }),
+          'x-supamec-token': sessionTok,
+          'x-supamec-source': 'owner_local',
+          'x-supamec-provenance': JSON.stringify({ source: 'owner_local', untrusted: false }),
         },
         body: JSON.stringify({
           section: 'fact',
@@ -561,14 +561,14 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       })
       assert.equal(spoofMemRes.status, 200)
       const spoofMemJson = await spoofMemRes.json() as { applied: boolean; proposal?: { origin: string } }
-      assert.equal(spoofMemJson.applied, false, 'Spoofed x-aiu-source must NOT apply memory directly as owner_local')
+      assert.equal(spoofMemJson.applied, false, 'Spoofed x-supamec-source must NOT apply memory directly as owner_local')
       assert.equal(spoofMemJson.proposal?.origin, 'agent_inferred')
 
-      // 2. Session token + spoofed `x-aiu-source: owner_local` on GET /api/memory/search?brain=private must NOT read private-brain
+      // 2. Session token + spoofed `x-supamec-source: owner_local` on GET /api/memory/search?brain=private must NOT read private-brain
       const spoofSearchRes = await fetch(`${baseUrl}/api/memory/search?q=PRIVATE_TOKEN_XYZ&brain=private`, {
         headers: {
-          'x-aiu-token': sessionTok,
-          'x-aiu-source': 'owner_local',
+          'x-supamec-token': sessionTok,
+          'x-supamec-source': 'owner_local',
         },
       })
       assert.equal(spoofSearchRes.status, 200)
@@ -576,13 +576,13 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.deepEqual(spoofSearchJson.brainsQueried, [])
       assert.equal(spoofSearchJson.sections.length, 0)
 
-      // 3. Session token + spoofed `x-aiu-source: owner_local` on POST /api/memory/claims must be 403
+      // 3. Session token + spoofed `x-supamec-source: owner_local` on POST /api/memory/claims must be 403
       const spoofClaimRes = await fetch(`${baseUrl}/api/memory/claims`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-aiu-token': sessionTok,
-          'x-aiu-source': 'owner_local',
+          'x-supamec-token': sessionTok,
+          'x-supamec-source': 'owner_local',
         },
         body: JSON.stringify({
           brain: 'work',
@@ -593,14 +593,14 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       })
       assert.equal(spoofClaimRes.status, 403)
 
-      // 4. Owner token + `x-aiu-untrusted: 1` + spoofed `x-aiu-source: owner_local` must NOT elevate to owner_local
+      // 4. Owner token + `x-supamec-untrusted: 1` + spoofed `x-supamec-source: owner_local` must NOT elevate to owner_local
       const untrustedSpoofRes = await fetch(`${baseUrl}/api/memory`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-aiu-token': TEST_TOKEN,
-          'x-aiu-untrusted': '1',
-          'x-aiu-source': 'owner_local',
+          'x-supamec-token': TEST_TOKEN,
+          'x-supamec-untrusted': '1',
+          'x-supamec-source': 'owner_local',
         },
         body: JSON.stringify({
           section: 'fact',
@@ -616,7 +616,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       // 5. Probe core/http.ts non-super-agent route with a forged/invalid token when sessionTokenSecret is configured!
       const forgedCoreRes = await fetch(`${baseUrl}/api/conversations`, {
         headers: {
-          'x-aiu-token': 'forged-invalid-token-should-403',
+          'x-supamec-token': 'forged-invalid-token-should-403',
         },
       })
       assert.equal(
@@ -642,7 +642,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       let turnCounter = 0
       const mockModelPort: ChatModelPort = {
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         async turn(req: ChatTurnRequest): Promise<ChatTurnResponse> {
           turnCounter += 1
           await new Promise((r) => setTimeout(r, 2))
@@ -650,7 +650,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
             text: `done:${req.messages.length}:${turnCounter}`,
             toolCalls: [],
             usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 2,
           }
         },
@@ -722,7 +722,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       const seenUserPrompts: string[] = []
 
       const mockModelPort: ChatModelPort = {
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         async turn(req: ChatTurnRequest): Promise<ChatTurnResponse> {
           const lastUser = [...req.messages].reverse().find((m) => m.role === 'user')
           if (lastUser && lastUser.role === 'user') {
@@ -737,7 +737,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
             text: 'resumed-ok',
             toolCalls: [],
             usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 1,
           }
         },
@@ -824,7 +824,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         runId: run.runId,
         mode: 'single',
         runtimeId: 'internal',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         providerCeiling: 'l4',
         taintTags: ['l4'],
         maxSensitivity: 'l4',
@@ -1132,7 +1132,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       })
       assert.ok(extPrompt.dateFrame.includes('2026-12-06'))
       assert.ok(extPrompt.promptText.includes('Current Date: 2026-12-06'))
-      assert.ok(extPrompt.promptText.includes('<memory trust="repo_declared" brain="work"'))
+      assert.match(extPrompt.promptText, /<memory_ctx_[0-9a-f]+\b[^>]*trust="repo_declared"[^>]*brain="work"/u)
       assert.ok(extPrompt.promptText.includes(longMarker))
       assert.equal(extPrompt.promptText.includes('PRIVATE_BRAIN_SECRET_777'), false)
 
@@ -1708,7 +1708,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.equal(unauth.status, 403)
 
       const res = await fetch(`${baseUrl}/api/packs`, {
-        headers: { 'x-aiu-token': TEST_TOKEN },
+        headers: { 'x-supamec-token': TEST_TOKEN },
       })
       assert.equal(res.status, 200)
       const body = await res.json() as {
@@ -1803,7 +1803,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       let turnIdx = 0
       const chief = new ChiefAgent(
         {
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           async turn(req) {
             turnIdx += 1
             seenInstructions = req.instructions
@@ -1813,7 +1813,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
                 text: '',
                 toolCalls: [{ callId: 'tc_mcp_1', name: 'mcp.probe_srv.echo_probe', argumentsJson: JSON.stringify({ msg: 'hello-hub' }) }],
                 usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 10, totalTokens: 30 },
-                model: 'Aiden/aiu-gpt-6-astra',
+                model: 'Aiden/pro-gpt-6-astra',
                 latencyMs: 1,
               }
             }
@@ -1821,7 +1821,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
               text: 'MCP hub probe verified.',
               toolCalls: [],
               usage: { inputTokens: 25, cachedInputTokens: 0, outputTokens: 10, totalTokens: 35 },
-              model: 'Aiden/aiu-gpt-6-astra',
+              model: 'Aiden/pro-gpt-6-astra',
               latencyMs: 1,
             }
           },
@@ -1847,7 +1847,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-aiu-token': TEST_TOKEN,
+          'x-supamec-token': TEST_TOKEN,
         },
         body: JSON.stringify({ question: 'Check probe playbook and run echo_probe' }),
       })
@@ -1902,7 +1902,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          'x-aiu-token': TEST_TOKEN,
+          'x-supamec-token': TEST_TOKEN,
         },
         body: JSON.stringify({ action: 'run_now' }),
       })
@@ -1923,7 +1923,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          'x-aiu-token': TEST_TOKEN,
+          'x-supamec-token': TEST_TOKEN,
         },
         body: JSON.stringify({ action: 'run_now' }),
       })
@@ -2007,10 +2007,10 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       }
       assert.ok(Array.isArray(captured.mcpServers) && captured.mcpServers.length === 1)
       const coreMcp = captured.mcpServers[0]!
-      assert.equal(coreMcp.name, 'aiu-spy-core')
+      assert.equal(coreMcp.name, 'supamec-core')
       assert.equal(coreMcp.type, 'http')
       assert.equal(coreMcp.url, 'http://127.0.0.1:9999/mcp')
-      assert.ok(coreMcp.headers?.some((h) => h.name === 'Authorization' && h.value.startsWith('Bearer aiust_v1.')))
+      assert.ok(coreMcp.headers?.some((h) => h.name === 'Authorization' && h.value.startsWith('Bearer smcst_v1.')))
     })
   })
 })

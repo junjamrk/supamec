@@ -6,11 +6,14 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { bytedancePack } from '../../packs/bytedance/index.ts'
 import {
+  applyPatch,
   CodebaseForgeProvider,
   codingPack,
   commitWorktree,
   createCodingPack,
+  createCodingTools,
   diffWorktree,
+  fileEdit,
   fileRead,
   gcOrphanWorktrees,
   GitHubForgeProvider,
@@ -20,20 +23,25 @@ import {
   prepareWorktree,
   repoMap,
   repoSearch,
+  runInSandbox,
   verifyPushSnapshot,
 } from '../../packs/coding/index.ts'
 import { feishuPack } from '../../packs/feishu/index.ts'
 import {
   createResearchPack,
+  createResearchTools,
   researchPack,
   ResearchPackService,
+  runWatchDiffRoutine,
 } from '../../packs/research/index.ts'
 import { ScenarioPackRegistry } from '../../packs/types.ts'
 import { VirtualClock } from '../clock.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { bindingOf, ensurePolicyAndChannelsSchema, OutboundError } from '../outbound/intents.ts'
+import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { Store } from '../storage/store.ts'
+import { ToolPolicyBlockedError } from '../tools/registry.ts'
 
 function isolatedGit(cwd: string, args: readonly string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -360,7 +368,7 @@ describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs',
     })
     const mrDraft = cbProvider.createMergeIntent({
       owner: 'owner',
-      repo: 'byted/aiu',
+      repo: 'byted/supamec',
       number: 7,
       worktreePath: wt1.worktreePath,
       expectedHeadSha: drifted.commitSha,
@@ -492,5 +500,214 @@ describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs',
     ) as { ok: boolean; count: number }
     assert.equal(listed.ok, true)
     assert.equal(listed.count, 1)
+  })
+
+  it('P0-1: packs/coding enforces allowedWorkspaceRoots, private-brain rejection, git ref guards, file_edit, apply_patch, and run_in_sandbox', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'coding-p01-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const allowedRepo = join(dir, 'allowed-repo')
+    const outsideRepo = join(dir, 'outside-repo')
+    const privateBrainDir = join(dir, 'brains', 'private-brain', 'secret-repo')
+    initGitRepo(allowedRepo)
+    initGitRepo(outsideRepo)
+    initGitRepo(privateBrainDir)
+
+    const tools = createCodingTools({
+      defaultWorkspaceRoot: allowedRepo,
+      allowedWorkspaceRoots: [allowedRepo],
+    })
+    const fileReadTool = tools.find(x => x.name === 'file_read')!
+    const gitDiffTool = tools.find(x => x.name === 'git_diff')!
+    const fileEditTool = tools.find(x => x.name === 'file_edit')!
+    const applyPatchTool = tools.find(x => x.name === 'apply_patch')!
+    const sandboxTool = tools.find(x => x.name === 'run_in_sandbox')!
+
+    // Rejects workspaceRoot outside allowedWorkspaceRoots
+    await assert.rejects(
+      async () => fileReadTool.execute({ workspaceRoot: outsideRepo, path: 'src/app.ts' }, {} as never),
+      /outside allowedWorkspaceRoots/,
+    )
+
+    // Rejects private-brain even if passed inside allowedWorkspaceRoots
+    const privateTools = createCodingTools({ allowedWorkspaceRoots: [privateBrainDir] })
+    await assert.rejects(
+      async () => privateTools.find(x => x.name === 'file_read')!.execute(
+        { workspaceRoot: privateBrainDir, path: 'src/app.ts' },
+        {} as never,
+      ),
+      /private-brain|outside allowedWorkspaceRoots/i,
+    )
+    assert.throws(() => gitStatus(privateBrainDir), /private-brain/i)
+
+    // Rejects ancestor traversal in workspaceRoot
+    await assert.rejects(
+      async () => fileReadTool.execute({ workspaceRoot: `${allowedRepo}/../outside-repo`, path: 'src/app.ts' }, {} as never),
+      /Ancestor traversal/i,
+    )
+
+    // Rejects leading '-' git option injection on gitDiff / gitLog
+    assert.throws(() => gitDiff(allowedRepo, { baseRef: '--output=/tmp/pwn' }), /Invalid git baseRef/)
+    assert.throws(() => gitLog(allowedRepo, { ref: '-n100' }), /Invalid git ref/)
+    await assert.rejects(
+      async () => gitDiffTool.execute({ baseRef: '--stat' }, {} as never),
+      /Invalid git baseRef/,
+    )
+
+    // file_edit & apply_patch work inside allowedRepo
+    const edited = await fileEditTool.execute(
+      { path: 'src/helper.ts', oldText: 'return `hello:${name}`', newText: 'return `edited:${name}`' },
+      {} as never,
+    ) as { ok: boolean; replacements: number }
+    assert.equal(edited.ok, true)
+    assert.equal(edited.replacements, 1)
+
+    const patched = await applyPatchTool.execute({
+      patch: [
+        '--- a/src/helper.ts',
+        '+++ b/src/helper.ts',
+        '@@ -1,3 +1,3 @@',
+        ' export function helper(name: string): string {',
+        '-  return `edited:${name}`',
+        '+  return `patched:${name}`',
+        ' }',
+        '',
+      ].join('\n'),
+    }, {} as never) as { ok: boolean; modified: string[] }
+    assert.equal(patched.ok, true)
+    assert.deepEqual(patched.modified, ['src/helper.ts'])
+
+    // run_in_sandbox executes command confined to workspaceRoot
+    const sbOut = await sandboxTool.execute({
+      command: process.execPath,
+      args: ['-e', 'console.log("p0-1-sandbox-ok")'],
+    }, {} as never) as { ok: boolean; passed: boolean; stdout: string }
+    assert.equal(sbOut.ok, true)
+    assert.equal(sbOut.passed, true)
+    assert.match(sbOut.stdout, /p0-1-sandbox-ok/)
+
+    // PolicyGate fail-closed on require_approval / deny for coding writes
+    const store = new Store(join(dir, 'policy.sqlite'))
+    t.after(() => store.close())
+    const policyGate = new UnifiedPolicyGate(store.rawDb)
+    policyGate.upsertToolRule({
+      owner: 'owner',
+      scopeLevel: 'tool',
+      targetPattern: 'file_edit',
+      effect: 'require_approval',
+    })
+    await assert.rejects(
+      async () => fileEditTool.execute(
+        { path: 'src/helper.ts', oldText: 'patched', newText: 'denied' },
+        { owner: 'owner', policyGate } as never,
+      ),
+      err => err instanceof ToolPolicyBlockedError && err.code === 'policy_approval_required',
+    )
+    assert.equal(runInSandbox(allowedRepo, { command: process.execPath, args: ['-e', 'process.exit(0)'] }).passed, true)
+    assert.equal(fileEdit(allowedRepo, { path: 'src/helper.ts', oldText: 'patched', newText: 'direct' }).ok, true)
+    assert.equal(applyPatch(allowedRepo, {
+      patch: '--- a/src/helper.ts\n+++ b/src/helper.ts\n@@ -1,3 +1,3 @@\n export function helper(name: string): string {\n-  return `direct:${name}`\n+  return `final:${name}`\n }\n',
+    }).ok, true)
+  })
+
+  it('P0-11: createResearchTools lazily instantiates SQLite-backed ResearchPackService and handles HTML/RSS/PDF/watch_diff', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'research-p011-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => store.close())
+    const clock = new VirtualClock('2026-12-06T18:00:00.000Z')
+    const nowMs = clock.now().getTime()
+    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store, nowMs: () => nowMs })
+    t.after(() => dualBrain.close())
+
+    // Call createResearchTools() WITHOUT passing service -> must NOT throw service=undefined
+    const tools = createResearchTools()
+    const watchTool = tools.find(tool => tool.name === 'research_watch')!
+    const webFetchTool = tools.find(tool => tool.name === 'web_fetch')!
+
+    const added = await watchTool.execute(
+      { action: 'add', sourceRef: 'https://example.com/feed.xml', slug: 'example-feed', title: 'Example Feed' },
+      { owner: 'owner', store, dualBrain, clock } as never,
+    ) as { ok: boolean; source: { id: string; slug: string } }
+    assert.equal(added.ok, true)
+    assert.equal(added.source.slug, 'research/example-feed')
+
+    // Persisted into SQLite watched_research_sources
+    const dbRow = store.rawDb
+      .prepare('SELECT id, slug FROM watched_research_sources WHERE id = ?')
+      .get(added.source.id) as { id: string; slug: string } | undefined
+    assert.equal(dbRow?.slug, 'research/example-feed')
+
+    const listed = await watchTool.execute(
+      { action: 'list' },
+      { owner: 'owner', store, dualBrain, clock } as never,
+    ) as { ok: boolean; count: number }
+    assert.equal(listed.ok, true)
+    assert.equal(listed.count, 1)
+
+    // HTML -> Markdown, RSS -> Markdown, and PDF extraction via web_fetch + EgressBroker-style fetchImpl
+    const htmlFetched = await webFetchTool.execute(
+      { url: 'https://example.com/article.html', saveSlug: 'html-doc' },
+      {
+        owner: 'owner',
+        store,
+        dualBrain,
+        clock,
+        allowLoopbackForTest: true,
+        fetchImpl: async () => new Response('<html><head><title>HTML Title</title></head><body><h1>Hello</h1><p>World</p></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      } as never,
+    ) as { ok: boolean; title: string; content: string; page?: { slug: string } }
+    assert.equal(htmlFetched.ok, true)
+    assert.equal(htmlFetched.title, 'HTML Title')
+    assert.match(htmlFetched.content, /# Hello/)
+    assert.equal(htmlFetched.page?.slug, 'research/html-doc')
+
+    const rssFetched = await webFetchTool.execute(
+      { url: 'https://example.com/rss.xml' },
+      {
+        allowLoopbackForTest: true,
+        fetchImpl: async () => new Response(
+          '<?xml version="1.0"?><rss><channel><title>Feed</title><item><title>Item 1</title><link>https://example.com/1</link><description>Summary 1</description></item></channel></rss>',
+          { status: 200, headers: { 'content-type': 'application/rss+xml' } },
+        ),
+      } as never,
+    ) as { ok: boolean; content: string }
+    assert.match(rssFetched.content, /## \[Item 1\]/)
+
+    const pdfBytes = Buffer.from('%PDF-1.4\nBT (Hello PDF World) Tj ET\n%%EOF', 'latin1')
+    const pdfFetched = await webFetchTool.execute(
+      { url: 'https://example.com/paper.pdf' },
+      {
+        allowLoopbackForTest: true,
+        fetchImpl: async () => new Response(pdfBytes, {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        }),
+      } as never,
+    ) as { ok: boolean; content: string; contentType: string }
+    assert.equal(pdfFetched.contentType, 'application/pdf')
+    assert.match(pdfFetched.content, /Hello PDF World/)
+
+    // SSRF guard rejects private IP
+    await assert.rejects(
+      async () => webFetchTool.execute({ url: 'http://169.254.169.254/latest/meta-data/' }, {} as never),
+      /Blocked private/i,
+    )
+
+    // runWatchDiffRoutine reports changed=true on first fetch then changed=false on unchanged poll
+    let feedRev = 'v1'
+    const watchSvc = new ResearchPackService({
+      dualBrain,
+      store,
+      nowMs: () => nowMs,
+      fetcher: async () => ({ title: 'Feed', content: `Feed content ${feedRev}` }),
+    })
+    watchSvc.watchSource({ sourceRef: 'https://example.com/feed.xml', slug: 'example-feed' })
+    const diff1 = await runWatchDiffRoutine(watchSvc, { nowMs: nowMs + 100 })
+    assert.equal(diff1.changed, true)
+    const diff2 = await runWatchDiffRoutine(watchSvc, { nowMs: nowMs + 200 })
+    assert.equal(diff2.changed, false)
   })
 })

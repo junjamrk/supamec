@@ -194,7 +194,7 @@ export const PartnerWorkspacePage: React.FC<PartnerWorkspacePageProps> = ({
       <footer className="h-8 shrink-0 px-3 border-t border-hairline-light dark:border-white/7 flex items-center justify-between font-mono text-[10.5px] text-ink-muted dark:text-muted-pewter">
         <span>{isDev ? 'WORKTREE ISOLATION' : 'EAR_HUD READONLY'}</span>
         <span className="truncate max-w-44">
-          {activeRepo ? `REPO: ${activeRepo.id}@${activeRepo.branch}` : 'REPO: aiu-spy'}
+          {activeRepo ? `REPO: ${activeRepo.id}@${activeRepo.branch}` : 'REPO: supamec'}
         </span>
       </footer>
     </>
@@ -278,7 +278,7 @@ export const PartnerWorkspacePage: React.FC<PartnerWorkspacePageProps> = ({
                     </div>
                   ) : (
                     <span className="font-mono text-[11px] text-ink-strong dark:text-chalk-ink">
-                      aiu-spy
+                      supamec
                     </span>
                   )}
 

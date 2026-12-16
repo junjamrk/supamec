@@ -110,7 +110,7 @@ function materializeIsolatedCodexConfig(codexHomeDir: string): string {
   const base =
     existing.trim().length > 0
       ? existing
-      : '# Managed by AIU-SPY (isolated CODEX_HOME; ~/.codex/config.toml is never symlinked or modified)\n';
+      : '# Managed by SupaMec (isolated CODEX_HOME; ~/.codex/config.toml is never symlinked or modified)\n';
   const withFeatures = upsertTomlSection(base, 'features', [['memories', 'false']]);
   const next = upsertTomlSection(withFeatures, 'memories', [
     ['generate_memories', 'false'],
@@ -143,7 +143,7 @@ function purgeIsolatedShadowMemory(codexHomeDir: string): string[] {
 }
 
 /**
- * Ensures `aiu-spy` runs Codex inside an isolated `CODEX_HOME` (default `~/.aiu-spy/codex-home`)
+ * Ensures `supamec` runs Codex inside an isolated `CODEX_HOME` (default `~/.supamec/codex-home`)
  * that symlinks ONLY `auth.json` from `~/.codex` and materializes an isolated `0600` `config.toml`
  * with shadow memory disabled (`memories = false`, `generate_memories = false`, `use_memories = false`),
  * so internal background turns NEVER write rollout files or shadow memories into `~/.codex`.
@@ -155,7 +155,7 @@ export function ensureIsolatedCodexHome(opts: {
 } = {}): IsolatedCodexHomeResult {
   const sourceCodexHomeDir = resolve(opts.sourceCodexHomeDir ?? join(homedir(), '.codex'));
   const codexHomeDir = resolve(
-    opts.isolatedHomeDir ?? join(opts.stateDir ?? join(homedir(), '.aiu-spy'), 'codex-home'),
+    opts.isolatedHomeDir ?? join(opts.stateDir ?? join(homedir(), '.supamec'), 'codex-home'),
   );
   mkdirSync(codexHomeDir, { recursive: true, mode: 0o700 });
   mkdirSync(join(codexHomeDir, 'sessions'), { recursive: true, mode: 0o700 });
@@ -237,10 +237,10 @@ export interface CodexCleanupReport {
 }
 
 const POLLUTION_PATTERNS: Array<{ re: RegExp; reason: string }> = [
-  { re: /[\\/]\.aiu-spy[\\/]/i, reason: 'cwd/environment_context 指向 ~/.aiu-spy/' },
-  { re: /<cwd>[^<]*\.aiu-spy[^<]*<\/cwd>/i, reason: 'Codex environment_context 为 aiu-spy 内部目录' },
-  { re: /你是\s*AIU-SPY|aiu-spy-engine|AIU_SPY_SENTINEL/i, reason: 'AIU-SPY 内部推理会话' },
-  { re: /只负责为飞书(?:私聊|群聊)草拟|你是用户的工程数字分身/i, reason: 'AIU-SPY 自动分身后台草拟会话' },
+  { re: /[\\/]\.supamec[\\/]/i, reason: 'cwd/environment_context 指向 ~/.supamec/' },
+  { re: /<cwd>[^<]*\.supamec[^<]*<\/cwd>/i, reason: 'Codex environment_context 为 supamec 内部目录' },
+  { re: /你是\s*SupaMec|supamec-engine|SUPAMEC_SENTINEL/i, reason: 'SupaMec 内部推理会话' },
+  { re: /只负责为飞书(?:私聊|群聊)草拟|你是用户的工程数字分身/i, reason: 'SupaMec 自动分身后台草拟会话' },
 ];
 
 function readHeadUtf8(filePath: string, maxBytes = 24_576): string {
@@ -289,7 +289,7 @@ function walkRolloutJsonl(dir: string, out: Array<{ path: string; sizeBytes: num
 
 /**
  * Surgically identifies rollout JSONL files in `~/.codex/sessions/` that were produced by
- * internal `aiu-spy` background runs (never touches real user coding sessions).
+ * internal `supamec` background runs (never touches real user coding sessions).
  */
 export function scanPollutedCodexSessions(
   sourceCodexHomeDir: string = join(homedir(), '.codex'),
@@ -330,7 +330,7 @@ export function scanPollutedCodexSessions(
 }
 
 /**
- * Cleans ONLY verified `aiu-spy`-generated rollout JSONL files from `~/.codex/sessions/`
+ * Cleans ONLY verified `supamec`-generated rollout JSONL files from `~/.codex/sessions/`
  * and removes legacy mirrored `local_codex` sessions from `spy.db`.
  */
 export function cleanupPollutedCodexSessions(opts: {

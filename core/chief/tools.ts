@@ -8,17 +8,19 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import { isDreamConsolidationAllowed } from '../knowledge/dream.ts'
 import type { HarnessEngine } from '../harness/engine.ts'
+import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../harness/lcm.ts'
 import {
   isExternalCliRuntime,
   isSensitivityPermitted,
   providerCeilingSchema,
   sandboxTierSchema,
   sensitivityFromTaintTags,
-  workspaceModeSchema,
+  workspaceModeV4Schema,
   type AgentSpec,
   type ToolReplayPolicy,
 } from '../harness/schema.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
 import {
   extractMemoryTrustTags,
   normalizeTrustTag,
@@ -27,7 +29,7 @@ import {
   type MemoryCitationLike,
   type TrustTag,
 } from '../knowledge/trust.ts'
-import type { ToolDefinitionSpec } from '../model/aiu-gateway.ts'
+import type { ToolDefinitionSpec } from '../model/local-gateway.ts'
 import type { CreateDraftInput, OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import type { PersonalLedger } from '../personal-ledger.ts'
@@ -167,6 +169,12 @@ export interface ChiefToolContext {
   readonly store: Store
   readonly clock: Clock
   readonly origin: MemoryOrigin
+  readonly runId?: string
+  readonly sessionId?: string
+  readonly policyGate?: import('../policy/gate.ts').UnifiedPolicyGate
+  readonly hookBus?: import('../hooks/bus.ts').HookBus
+  readonly toolRegistry?: ToolRegistry
+  readonly claimsStore?: { recordLearningSignal?(input: Record<string, unknown>): unknown }
   readonly ledger?: PersonalLedger
   readonly caps?: Capabilities
   readonly outboundGate?: OutboundGate
@@ -1154,7 +1162,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
 
   const listAgentSpecs: McpShapeTool<{ includeDeleted?: boolean }> = {
     name: 'list_agent_specs',
-    description: 'List configured reusable AgentSpec definitions for the current owner (synced with ~/.aiu-spy/agents/*.md).',
+    description: 'List configured reusable AgentSpec definitions for the current owner (synced with ~/.supamec/agents/*.md).',
     readOnly: true,
     inputSchema: z.object({
       includeDeleted: z.boolean().optional(),
@@ -1184,7 +1192,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     toolsDeny?: string[]
     avatar?: string | null
     description?: string | null
-    workspaceMode?: 'inherit' | 'worktree' | 'remote'
+    workspaceMode?: 'inherit' | 'worktree' | 'microvm' | 'remote'
     defaultCwd?: string | null
     sendMode?: 'strict' | 'default' | 'auto-60s' | 'auto-silent'
     skills?: string[]
@@ -1207,7 +1215,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
       toolsDeny: z.array(z.string().trim().min(1)).optional(),
       avatar: z.string().nullable().optional(),
       description: z.string().nullable().optional(),
-      workspaceMode: workspaceModeSchema.optional(),
+      workspaceMode: workspaceModeV4Schema.optional(),
       defaultCwd: z.string().nullable().optional(),
       sendMode: z.enum(sendModes).optional(),
       skills: z.array(z.string().trim().min(1)).optional(),
@@ -1347,6 +1355,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     name: 'read_skill',
     description: 'List or read installed SKILL.md playbooks from the SkillLoader registry.',
     readOnly: true,
+    replay: 'safe',
     inputSchema: z.object({
       name: z.string().trim().min(1).max(160).optional(),
       action: z.enum(['read', 'list']).optional(),
@@ -1370,6 +1379,133 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     },
   }
 
+  const memorySearch: McpShapeTool<{
+    query: string
+    brain?: 'work' | 'private' | 'both'
+    limit?: number
+  }> = {
+    name: 'memory_search',
+    description: 'Search owner long-term memory, Knowledge Pages, and Claims via MemoryRouter / DualBrainKB (read-only).',
+    readOnly: true,
+    replay: 'safe',
+    inputSchema: kbQuerySchema,
+    execute: (input, ctx) => executeKbQuery(input, ctx),
+  }
+
+  const memoryRead: McpShapeTool<{
+    brain?: 'work' | 'private'
+    slug?: string
+    claimId?: string
+  }> = {
+    name: 'memory_read',
+    description: 'Read a specific Knowledge Page by brain+slug from DualBrainKB with sensitivity & trust enforcement (read-only).',
+    readOnly: true,
+    replay: 'safe',
+    inputSchema: z.object({
+      brain: z.enum(['work', 'private']).default('work'),
+      slug: z.string().trim().min(1).max(160).optional(),
+      claimId: z.string().trim().min(1).max(160).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      const caller = ctx.origin === 'owner_local' ? 'owner' : 'external'
+      if (input.brain === 'private' && (caller === 'external' || ctx.maxSensitivity === 'normal')) {
+        return { ok: false, blocked: true, invariant: 'I3', reason: 'cannot_read_private_brain_from_normal_scope' }
+      }
+      if (input.slug && ctx.dualBrain) {
+        const page = ctx.dualBrain.readPage(input.brain ?? 'work', input.slug, caller)
+        if (!page) return { ok: false, error: `Page not found: ${input.brain}:${input.slug}` }
+        if (page.brain === 'private' || page.sensitivity === 'l4') {
+          ctx.onTaintObserved?.('l4', ['kb:private', `kb:${page.brain}:${page.slug}`])
+        }
+        ctx.onCitation?.(`${page.brain}:${page.slug}`)
+        return { ok: true, page }
+      }
+      if (input.slug || input.claimId) {
+        return executeKbQuery({ query: input.slug ?? input.claimId ?? '', brain: input.brain, limit: 5 }, ctx)
+      }
+      return { ok: false, error: 'memory_read requires slug or claimId' }
+    },
+  }
+
+  const lcmGrepTool: McpShapeTool<z.infer<typeof lcmGrepSchema>> = {
+    name: 'lcm_grep',
+    description: 'Search across lossless durable_transcript and LCM summary_nodes without losing compacted details.',
+    readOnly: true,
+    replay: 'safe',
+    inputSchema: lcmGrepSchema,
+    execute(input, ctx) {
+      const harnessStore = ctx.harness?.store ?? ctx.store.harness
+      const [grepSpec] = createLcmTools(harnessStore)
+      return grepSpec!.execute(input as Record<string, unknown>, ctx.sessionId)
+    },
+  }
+
+  const lcmDescribeTool: McpShapeTool<z.infer<typeof lcmDescribeSchema>> = {
+    name: 'lcm_describe',
+    description: 'Inspect metadata, seq bounds, DAG links, and safety metadata of an LCM summary node.',
+    readOnly: true,
+    replay: 'safe',
+    inputSchema: lcmDescribeSchema,
+    execute(input, ctx) {
+      const harnessStore = ctx.harness?.store ?? ctx.store.harness
+      const [, descSpec] = createLcmTools(harnessStore)
+      return descSpec!.execute(input as Record<string, unknown>, ctx.sessionId)
+    },
+  }
+
+  const lcmExpandTool: McpShapeTool<z.infer<typeof lcmExpandSchema>> = {
+    name: 'lcm_expand',
+    description: 'Expand an LCM summary node or seq range back into child summary nodes and original durable_transcript turns.',
+    readOnly: true,
+    replay: 'safe',
+    inputSchema: lcmExpandSchema,
+    execute(input, ctx) {
+      const harnessStore = ctx.harness?.store ?? ctx.store.harness
+      const [, , expandSpec] = createLcmTools(harnessStore)
+      return expandSpec!.execute(input as Record<string, unknown>, ctx.sessionId)
+    },
+  }
+
+  const waitTool: McpShapeTool<{
+    runId: string
+    waitFor: 'board_message' | 'task_done' | 'task_update' | 'session_state' | 'any_event'
+    targetSessionId?: string
+    targetTaskId?: string
+    targetState?: 'running' | 'waiting' | 'blocked' | 'stopped'
+    topic?: string
+    afterSeq?: number
+    timeoutMs?: number
+  }> = {
+    name: 'wait',
+    description: 'Zero-token event-driven wait for board_message, task_done, task_update, session_state, or any_event.',
+    readOnly: true,
+    replay: 'safe',
+    inputSchema: z.object({
+      runId: z.string().trim().min(1),
+      waitFor: z.enum(['board_message', 'task_done', 'task_update', 'session_state', 'any_event']),
+      targetSessionId: z.string().trim().min(1).optional(),
+      targetTaskId: z.string().trim().min(1).optional(),
+      targetState: z.enum(['running', 'waiting', 'blocked', 'stopped']).optional(),
+      topic: z.string().trim().min(1).optional(),
+      afterSeq: z.number().int().min(0).optional(),
+      timeoutMs: z.number().int().min(0).max(30_000).default(5_000),
+    }).strict(),
+    execute(input, ctx) {
+      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      return ctx.harness.wait({
+        runId: input.runId,
+        forSessionId: ctx.sessionId,
+        waitFor: input.waitFor,
+        targetSessionId: input.targetSessionId,
+        targetTaskId: input.targetTaskId,
+        targetState: input.targetState,
+        topic: input.topic,
+        afterSeq: input.afterSeq,
+        timeoutMs: input.timeoutMs,
+      })
+    },
+  }
+
   const harnessSpawn: McpShapeTool<{
     runId?: string
     runTitle?: string
@@ -1381,7 +1517,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     mode?: 'single' | 'n' | 'tasks' | 'fork'
     count?: number
     tasks?: Array<{ title: string, description?: string, requiredRole?: string }>
-    workspaceMode?: 'inherit' | 'worktree' | 'remote'
+    workspaceMode?: 'inherit' | 'worktree' | 'microvm' | 'remote'
     cwd?: string
     sandboxTier?: 'seatbelt_ro' | 'seatbelt_rw' | 'srt' | 'microvm' | 'ssh_remote'
     prompt?: string
@@ -1407,7 +1543,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         description: z.string().optional(),
         requiredRole: z.string().trim().min(1).optional(),
       }).strict()).max(8).optional(),
-      workspaceMode: z.enum(['inherit', 'worktree', 'remote']).default('inherit'),
+      workspaceMode: workspaceModeV4Schema.optional(),
       cwd: z.string().trim().min(1).optional(),
       sandboxTier: z.enum(['seatbelt_ro', 'seatbelt_rw', 'srt', 'microvm', 'ssh_remote']).optional(),
       prompt: z.string().min(1).max(8_000).optional(),
@@ -1429,7 +1565,11 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
         return { ok: false, error: 'role or specId is required' }
       }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
-      const existingRun = input.runId ? ctx.harness.store.getRun(input.runId) : null
+      const targetRunId =
+        input.runId ??
+        ctx.runId ??
+        (ctx.sessionId ? ctx.harness.store.getSession(ctx.sessionId)?.runId : undefined)
+      const existingRun = targetRunId ? ctx.harness.store.getRun(targetRunId) : null
       let runId: string
       let parentSessionId: string | null = null
       if (existingRun) {
@@ -1735,10 +1875,48 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     deleteAgentSpec as McpShapeTool,
     handoffToAgent as McpShapeTool,
     readSkill as McpShapeTool,
+    memorySearch as McpShapeTool,
+    memoryRead as McpShapeTool,
+    lcmGrepTool as McpShapeTool,
+    lcmDescribeTool as McpShapeTool,
+    lcmExpandTool as McpShapeTool,
+    waitTool as McpShapeTool,
     harnessSpawn as McpShapeTool,
     harnessBoard as McpShapeTool,
     harnessControl as McpShapeTool,
   ]
+}
+
+export function registerChiefToolsInRegistry(
+  registry: ToolRegistry,
+  tools: readonly McpShapeTool[] = createExtendedChiefTools(),
+  resolveCtx?: () => ChiefToolContext,
+): void {
+  const hasCanonicalKb = tools.some((t) => t.name === 'query_kb')
+  for (const tool of tools) {
+    // Deduplicate query_knowledge_base when canonical query_kb is registered
+    if (tool.name === 'query_knowledge_base' && hasCanonicalKb) continue
+    if (registry.get(tool.name)) continue
+    registry.register({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      readOnly: tool.readOnly,
+      replay: tool.replay ?? (tool.readOnly ? 'safe' : 'unsafe'),
+      toolKind: tool.readOnly ? 'read' : 'chief',
+      execute: (args, ctx) => {
+        const parsed = tool.inputSchema.parse(args ?? {})
+        const resolved = resolveCtx?.()
+        if (!resolved) {
+          throw new Error(`ChiefToolContext resolver required to invoke '${tool.name}'`)
+        }
+        return tool.execute(parsed, {
+          ...resolved,
+          ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
+        })
+      },
+    })
+  }
 }
 
 export function toModelToolSpecs(tools: readonly McpShapeTool[]): ToolDefinitionSpec[] {

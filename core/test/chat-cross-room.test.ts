@@ -60,7 +60,7 @@ async function fixture(t:TestContext,opts:{projectB?:string,reversed?:boolean,co
     })
     return Response.json({choices:[{message:{content:JSON.stringify({items})}}]})
   })
-  const token='cross-room-fixture',headers={'X-AIU-Token':token}
+  const token='cross-room-fixture',headers={'X-SupaMec-Token':token}
   const agreement={repository:signed.repository,path:'发布约定.md',refspec:'refs/heads/project',ref:'handbook',heading:'灰度观察',field:'观察期',signers:signed.publicKeys}
   let clock=new VirtualClock(start+3*hour),activeDirectory=directory,disableKnowledge=false
   const open=()=>createPersonalHost({owner:'alice',tenant:'demo',profile:'fixture',appId:'app',openId:'ou_owner',stateDirectory:activeDirectory,port:0,
@@ -81,8 +81,8 @@ async function fixture(t:TestContext,opts:{projectB?:string,reversed?:boolean,co
   const ledger=async()=>personalLedgerResponse.parse(await(await get('/api/ledger')).json())
   const inbox=async()=>personalInboxResponse.parse(await(await get('/api/notifications')).json()).items
   const native=async()=>{
-    const exe=process.env.PACHAT_CROSS_GALLERY,pics=process.env.PACHAT_CROSS_PICTURES
-    if(exe && pics){mkdirSync(pics,{recursive:true});await promisify(execFile)(exe,[pics,'--chat-cross-room',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})}
+    const exe=process.env.SUPAMEC_CROSS_GALLERY,pics=process.env.SUPAMEC_CROSS_PICTURES
+    if(exe && pics){mkdirSync(pics,{recursive:true});await promisify(execFile)(exe,[pics,'--chat-cross-room',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})}
   }
   async function restart(ms:number){await engine.stop();clock=new VirtualClock(ms);engine=open();url=await engine.start();await settle();await clock.advanceBy(0)}
   async function upgradeFromV21(){
@@ -123,7 +123,7 @@ async function fixture(t:TestContext,opts:{projectB?:string,reversed?:boolean,co
     add:(room:string,r:Row)=>rooms.get(room)!.push(r),onHistory:(fn?:typeof historyHook)=>{historyHook=fn}}
 }
 function report(name:string,value:object){
-  const dir=process.env.PACHAT_CROSS_REPORTS
+  const dir=process.env.SUPAMEC_CROSS_REPORTS
   if(dir){mkdirSync(dir,{recursive:true});writeFileSync(join(dir,name+'.json'),JSON.stringify(value,null,2)+'\n')}
 }
 it('merges a forwarded request into a single private reminder, verifies both originals and retracts stale evidence',async t=>{

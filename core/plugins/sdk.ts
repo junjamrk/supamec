@@ -1,6 +1,13 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
+import type { ScenarioPack, ScenarioPackRegistry } from '../../packs/types.ts'
 import type { Change } from '../domain.ts'
+import { bridgePluginRegistryToHookBus, type HookBus, type HookRegistration } from '../hooks/bus.ts'
+import { McpClientHub, parseMcpHubConfig, type McpTransportFactory } from '../mcp/client-hub.ts'
 import type { OutboundIntentRecord } from '../outbound/intents.ts'
 
 export const pluginKinds = [
@@ -13,6 +20,20 @@ export const pluginKinds = [
 ] as const
 
 export type PluginKind = (typeof pluginKinds)[number]
+
+export const CURRENT_PLUGIN_ENGINE_VERSION = '4.0.0'
+
+export const PLUGIN_PERMISSION_SCOPES = [
+  'tools',
+  'network',
+  'fs',
+  'memory',
+  'outbound',
+  'hooks:read',
+  'hooks:write',
+] as const
+
+export type PluginPermissionScope = (typeof PLUGIN_PERMISSION_SCOPES)[number]
 
 export const pluginManifestSchema = z.object({
   id: z.string().trim().min(1).regex(/^[a-zA-Z0-9._-]+$/u),
@@ -30,6 +51,18 @@ export const pluginManifestSchema = z.object({
     'beforeDraftSubmit',
   ])).optional(),
   entrypoint: z.string().optional(),
+  engineVersion: z.string().trim().min(1).optional(),
+  engines: z.object({
+    supamec: z.string().trim().min(1).optional(),
+  }).strict().optional(),
+  integrity: z.string().trim().min(1).optional(),
+  trust: z.enum(['trusted', 'untrusted']).optional(),
+  enabled: z.boolean().optional(),
+  mcp: z.object({
+    command: z.string().trim().min(1),
+    args: z.array(z.string()).default([]),
+    sandbox: z.enum(['seatbelt', 'srt']).optional(),
+  }).strict().optional(),
 }).strict()
 
 export type PluginManifest = z.infer<typeof pluginManifestSchema>
@@ -281,9 +314,9 @@ export interface SignedWebhookHeaders {
   timestampSec: number
   bodySha256: string
   headers: {
-    'X-AIU-Timestamp': string
-    'X-AIU-Signature': string
-    'X-AIU-Body-SHA256': string
+    'X-SupaMec-Timestamp': string
+    'X-SupaMec-Signature': string
+    'X-SupaMec-Body-SHA256': string
   }
 }
 
@@ -306,9 +339,9 @@ export function signWebhookPayload(input: SignWebhookPayloadInput): SignedWebhoo
     timestampSec,
     bodySha256,
     headers: {
-      'X-AIU-Timestamp': String(timestampSec),
-      'X-AIU-Signature': signature,
-      'X-AIU-Body-SHA256': bodySha256,
+      'X-SupaMec-Timestamp': String(timestampSec),
+      'X-SupaMec-Signature': signature,
+      'X-SupaMec-Body-SHA256': bodySha256,
     },
   }
 }
@@ -466,5 +499,502 @@ export function verifyWebhookRequest(input: VerifyWebhookRequestInput): VerifyWe
     bodyHash,
     timestampSec: parsed.timestampSec,
     duplicate: false,
+  }
+}
+
+// ---- Dynamic ExtensionPack & Plugin Loader (v4) ----
+
+interface ParsedSemver {
+  major: number
+  minor: number
+  patch: number
+}
+
+function parseSemver(raw: string): ParsedSemver | null {
+  const cleaned = raw.trim().replace(/^v/i, '').split('-')[0]?.split('+')[0] ?? ''
+  const m = /^(\d+)\.(\d+)\.(\d+)$/u.exec(cleaned)
+  if (!m) return null
+  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) }
+}
+
+function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major
+  if (a.minor !== b.minor) return a.minor - b.minor
+  return a.patch - b.patch
+}
+
+export function isSemverCompatible(hostVersion: string, rangeExpr: string): boolean {
+  const host = parseSemver(hostVersion)
+  if (!host) return false
+  const expr = rangeExpr.trim()
+  if (!expr || expr === '*') return true
+
+  const clauses = expr.split(/\s+/u).filter(Boolean)
+  for (const clause of clauses) {
+    if (clause.startsWith('^')) {
+      const base = parseSemver(clause.slice(1))
+      if (!base) return false
+      if (compareSemver(host, base) < 0) return false
+      const upper: ParsedSemver = base.major > 0
+        ? { major: base.major + 1, minor: 0, patch: 0 }
+        : base.minor > 0
+          ? { major: 0, minor: base.minor + 1, patch: 0 }
+          : { major: 0, minor: 0, patch: base.patch + 1 }
+      if (compareSemver(host, upper) >= 0) return false
+    } else if (clause.startsWith('~')) {
+      const base = parseSemver(clause.slice(1))
+      if (!base) return false
+      if (compareSemver(host, base) < 0) return false
+      const upper: ParsedSemver = { major: base.major, minor: base.minor + 1, patch: 0 }
+      if (compareSemver(host, upper) >= 0) return false
+    } else if (clause.startsWith('>=')) {
+      const base = parseSemver(clause.slice(2))
+      if (!base || compareSemver(host, base) < 0) return false
+    } else if (clause.startsWith('<=')) {
+      const base = parseSemver(clause.slice(2))
+      if (!base || compareSemver(host, base) > 0) return false
+    } else if (clause.startsWith('>')) {
+      const base = parseSemver(clause.slice(1))
+      if (!base || compareSemver(host, base) <= 0) return false
+    } else if (clause.startsWith('<')) {
+      const base = parseSemver(clause.slice(1))
+      if (!base || compareSemver(host, base) >= 0) return false
+    } else {
+      const exact = parseSemver(clause)
+      if (!exact || compareSemver(host, exact) !== 0) return false
+    }
+  }
+  return true
+}
+
+export function verifyFileIntegrity(filePath: string, expectedIntegrity: string): boolean {
+  const trimmed = expectedIntegrity.trim().toLowerCase()
+  const hex = trimmed.startsWith('sha256-')
+    ? trimmed.slice(7)
+    : trimmed.startsWith('sha256:')
+      ? trimmed.slice(7)
+      : trimmed
+  if (!/^[a-f0-9]{64}$/u.test(hex)) {
+    throw new Error(`Invalid SHA-256 integrity format: '${expectedIntegrity}'`)
+  }
+  const actualHex = sha256Hex(readFileSync(filePath))
+  return timingSafeEqual(Buffer.from(actualHex, 'hex'), Buffer.from(hex, 'hex'))
+}
+
+const KNOWN_PERMISSION_SET = new Set<string>(PLUGIN_PERMISSION_SCOPES)
+
+export function validateDeclaredPermissions(
+  manifest: Pick<PluginManifest, 'id' | 'permissions'>,
+  required: readonly PluginPermissionScope[] = [],
+): void {
+  for (const perm of manifest.permissions) {
+    if (!KNOWN_PERMISSION_SET.has(perm)) {
+      throw new Error(`Plugin '${manifest.id}' declares unknown permission '${perm}'`)
+    }
+  }
+  const declared = new Set(manifest.permissions)
+  for (const req of required) {
+    if (!declared.has(req)) {
+      throw new Error(`Plugin '${manifest.id}' lacks required declared permission '${req}'`)
+    }
+  }
+}
+
+function resolveContainedPluginFile(pluginDir: string, relEntry: string): string {
+  if (!relEntry || relEntry.includes('\0') || isAbsolute(relEntry)) {
+    throw new Error(`Unsafe plugin entrypoint path: '${relEntry}'`)
+  }
+  const normalized = relEntry.replace(/\\/g, '/')
+  if (normalized.split('/').some(seg => seg === '..')) {
+    throw new Error(`Path traversal rejected in plugin entrypoint: '${relEntry}'`)
+  }
+  const dirReal = realpathSync(resolve(pluginDir))
+  const candidate = resolve(dirReal, normalized)
+  if (!existsSync(candidate)) {
+    throw new Error(`Plugin entrypoint not found: '${relEntry}'`)
+  }
+  const entryReal = realpathSync(candidate)
+  const rel = relative(dirReal, entryReal)
+  if (!rel || rel.startsWith('..') || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Plugin entrypoint symlink escapes plugin directory: '${relEntry}'`)
+  }
+  return entryReal
+}
+
+export interface PluginApiContext {
+  readonly manifest: PluginManifest
+  registerHook<H extends HookRegistration>(hook: H): void
+  registerPack(pack: ScenarioPack): void
+  registerHooks(hooks: PluginHooks): void
+}
+
+export interface PluginStatusEntry {
+  readonly id: string
+  readonly name: string
+  readonly version: string
+  readonly kind: PluginKind
+  readonly enabled: boolean
+  readonly loaded: boolean
+  readonly trust: 'trusted' | 'untrusted'
+  readonly permissions: readonly string[]
+  readonly sourceDir: string
+  readonly mcpServerId?: string
+  readonly error?: string
+}
+
+export interface DynamicPluginLoaderOptions {
+  pluginsDir?: string
+  hostVersion?: string
+  trustedPluginIds?: readonly string[]
+  registry?: PluginRegistry
+  hookBus?: HookBus
+  packRegistry?: ScenarioPackRegistry
+  requireIntegrity?: boolean
+  mcpTransportFactory?: McpTransportFactory
+}
+
+interface LoadedPluginRecord {
+  manifest: PluginManifest
+  sourceDir: string
+  trust: 'trusted' | 'untrusted'
+  enabled: boolean
+  loaded: boolean
+  mcpServerId?: string
+  error?: string
+  cleanupFns: Array<() => Promise<void> | void>
+}
+
+export class DynamicPluginLoader {
+  readonly pluginsDir: string
+  readonly hostVersion: string
+  readonly registry: PluginRegistry
+  readonly hookBus?: HookBus
+  readonly packRegistry?: ScenarioPackRegistry
+  private readonly trustedPluginIds: Set<string>
+  private readonly requireIntegrity: boolean
+  private readonly mcpTransportFactory?: McpTransportFactory
+  private readonly states = new Map<string, LoadedPluginRecord>()
+  private readonly disabledIds = new Set<string>()
+  private importNonce = 0
+
+  constructor(options: DynamicPluginLoaderOptions = {}) {
+    this.pluginsDir = resolve(options.pluginsDir ?? join(homedir(), '.supamec', 'plugins'))
+    this.hostVersion = options.hostVersion ?? CURRENT_PLUGIN_ENGINE_VERSION
+    this.trustedPluginIds = new Set(options.trustedPluginIds ?? [])
+    this.registry = options.registry ?? new PluginRegistry()
+    this.hookBus = options.hookBus
+    this.packRegistry = options.packRegistry
+    this.requireIntegrity = options.requireIntegrity ?? false
+    this.mcpTransportFactory = options.mcpTransportFactory
+    if (this.hookBus) {
+      bridgePluginRegistryToHookBus(this.registry, this.hookBus)
+    }
+  }
+
+  async loadAll(): Promise<{ loaded: string[]; failed: Array<{ id: string; error: string }> }> {
+    const loaded: string[] = []
+    const failed: Array<{ id: string; error: string }> = []
+    if (!existsSync(this.pluginsDir)) {
+      return { loaded, failed }
+    }
+    const entries = readdirSync(this.pluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      const pluginDir = join(this.pluginsDir, entry.name)
+      const manifestPath = join(pluginDir, 'plugin.json')
+      if (!existsSync(manifestPath)) continue
+      try {
+        const record = await this.loadPlugin(pluginDir)
+        if (record.loaded) loaded.push(record.manifest.id)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        failed.push({ id: entry.name, error: msg })
+      }
+    }
+    return { loaded, failed }
+  }
+
+  async loadPlugin(pluginDirInput: string): Promise<LoadedPluginRecord> {
+    const pluginDir = resolve(pluginDirInput)
+    const manifestPath = join(pluginDir, 'plugin.json')
+    if (!existsSync(manifestPath)) {
+      throw new Error(`Missing plugin.json in ${pluginDir}`)
+    }
+    const rawJson = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown
+    const manifest = pluginManifestSchema.parse(rawJson)
+
+    const engineConstraint = manifest.engineVersion ?? manifest.engines?.supamec
+    if (engineConstraint && !isSemverCompatible(this.hostVersion, engineConstraint)) {
+      throw new Error(
+        `Plugin '${manifest.id}' requires engine '${engineConstraint}', incompatible with host '${this.hostVersion}'`,
+      )
+    }
+
+    validateDeclaredPermissions(manifest, [])
+
+    const isDisabled = this.disabledIds.has(manifest.id) || manifest.enabled === false
+    const trust: 'trusted' | 'untrusted' =
+      this.trustedPluginIds.has(manifest.id)
+        ? 'trusted'
+        : (manifest.trust === 'trusted' && Boolean(manifest.integrity) ? 'trusted' : 'untrusted')
+
+    await this.unloadPlugin(manifest.id)
+
+    const cleanupFns: Array<() => Promise<void> | void> = []
+
+    if (isDisabled) {
+      const disabledRecord: LoadedPluginRecord = {
+        manifest,
+        sourceDir: pluginDir,
+        trust,
+        enabled: false,
+        loaded: false,
+        cleanupFns,
+      }
+      this.states.set(manifest.id, disabledRecord)
+      return disabledRecord
+    }
+
+    const entrypointName = manifest.entrypoint ?? (
+      existsSync(join(pluginDir, 'index.ts'))
+        ? 'index.ts'
+        : existsSync(join(pluginDir, 'index.mjs'))
+          ? 'index.mjs'
+          : 'index.js'
+    )
+
+    if (trust === 'untrusted') {
+      // Untrusted external plugins are sandboxed to an isolated MCP subprocess (never imported in-process).
+      let entryReal: string | undefined
+      if (!manifest.mcp) {
+        entryReal = resolveContainedPluginFile(pluginDir, entrypointName)
+        if (manifest.integrity) {
+          if (!verifyFileIntegrity(entryReal, manifest.integrity)) {
+            throw new Error(`SHA-256 integrity mismatch for plugin '${manifest.id}'`)
+          }
+        } else if (this.requireIntegrity) {
+          throw new Error(`Plugin '${manifest.id}' missing required SHA-256 integrity hash`)
+        }
+      }
+
+      const cmd = manifest.mcp?.command ?? process.execPath
+      const args = manifest.mcp?.args ?? (entryReal ? [entryReal] : [])
+      const sandboxMode = manifest.mcp?.sandbox ?? 'seatbelt'
+      const allowNetwork = manifest.permissions.includes('network')
+      const serverId = `plugin_${manifest.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      const hubConfig = parseMcpHubConfig({
+        mcpServers: {
+          [serverId]: {
+            command: cmd,
+            args,
+            cwd: pluginDir,
+            sandbox: sandboxMode,
+            readOnly: !manifest.permissions.includes('fs'),
+            allowNetwork,
+            sensitivityCeiling: 'normal',
+            requiresApproval: !manifest.permissions.includes('tools'),
+          },
+        },
+      })
+      const hub = new McpClientHub({
+        config: hubConfig,
+        ...(this.mcpTransportFactory ? { transportFactory: this.mcpTransportFactory } : {}),
+      })
+      await hub.connectServer(serverId)
+      cleanupFns.push(async () => {
+        await hub.close()
+      })
+
+      this.registry.register({
+        manifest,
+        dispose: async () => {
+          await hub.close()
+        },
+      })
+      cleanupFns.push(async () => {
+        await this.registry.unregister(manifest.id)
+      })
+
+      const record: LoadedPluginRecord = {
+        manifest,
+        sourceDir: pluginDir,
+        trust,
+        enabled: true,
+        loaded: true,
+        mcpServerId: serverId,
+        cleanupFns,
+      }
+      this.states.set(manifest.id, record)
+      return record
+    }
+
+    // Trusted plugin: verify containment + SHA-256 integrity before dynamic import()
+    const entryReal = resolveContainedPluginFile(pluginDir, entrypointName)
+    if (manifest.integrity) {
+      if (!verifyFileIntegrity(entryReal, manifest.integrity)) {
+        throw new Error(`SHA-256 integrity mismatch for plugin '${manifest.id}'`)
+      }
+    } else if (this.requireIntegrity) {
+      throw new Error(`Plugin '${manifest.id}' missing required SHA-256 integrity hash`)
+    }
+
+    this.importNonce += 1
+    const modUrl = `${pathToFileURL(entryReal).href}?v=${this.importNonce}`
+    const imported = await import(modUrl) as Record<string, unknown>
+
+    let registeredHooks: PluginHooks | undefined
+    let registeredDispose: (() => Promise<void> | void) | undefined
+
+    const candidatePack = (imported.pack ?? (
+      imported.default && typeof imported.default === 'object' && 'id' in (imported.default as object) && 'channels' in (imported.default as object)
+        ? imported.default
+        : undefined
+    )) as ScenarioPack | undefined
+
+    if (candidatePack) {
+      if (candidatePack.tools.length > 0) {
+        validateDeclaredPermissions(manifest, ['tools'])
+      }
+      if ((candidatePack.channelWriters?.length ?? 0) > 0) {
+        validateDeclaredPermissions(manifest, ['outbound'])
+      }
+      this.packRegistry?.register(candidatePack)
+    }
+
+    const exportedPlugin = (imported.plugin ?? (
+      imported.default && typeof imported.default === 'object' && 'hooks' in (imported.default as object)
+        ? imported.default
+        : undefined
+    )) as { hooks?: PluginHooks; dispose?: () => Promise<void> | void } | undefined
+
+    if (exportedPlugin?.hooks) {
+      registeredHooks = exportedPlugin.hooks
+      registeredDispose = exportedPlugin.dispose
+    }
+
+    const registerFn = (typeof imported.register === 'function'
+      ? imported.register
+      : typeof imported.default === 'function'
+        ? imported.default
+        : undefined) as ((api: PluginApiContext) => Promise<void> | void) | undefined
+
+    if (registerFn) {
+      const api: PluginApiContext = {
+        manifest,
+        registerHook: (hook) => {
+          if (hook.event === 'beforeMemoryWrite' || hook.event === 'onMemoryRead') {
+            validateDeclaredPermissions(manifest, ['memory'])
+          }
+          if (hook.event === 'beforeDraftCreate' || hook.event === 'beforeOutboundSubmit') {
+            validateDeclaredPermissions(manifest, ['outbound'])
+          }
+          if (hook.kind === 'http') {
+            validateDeclaredPermissions(manifest, ['network'])
+          }
+          if (!this.hookBus) return
+          const unreg = this.hookBus.register({ ...hook, id: `${manifest.id}:${hook.id}` } as HookRegistration)
+          cleanupFns.push(unreg)
+        },
+        registerPack: (pack) => {
+          if (pack.tools.length > 0) validateDeclaredPermissions(manifest, ['tools'])
+          if ((pack.channelWriters?.length ?? 0) > 0) validateDeclaredPermissions(manifest, ['outbound'])
+          this.packRegistry?.register(pack)
+        },
+        registerHooks: (hooks) => {
+          registeredHooks = { ...(registeredHooks ?? {}), ...hooks }
+        },
+      }
+      await registerFn(api)
+    }
+
+    if (registeredHooks?.beforeDraftSubmit) {
+      validateDeclaredPermissions(manifest, ['outbound'])
+    }
+    if (registeredHooks?.beforeToolCall) {
+      validateDeclaredPermissions(manifest, ['tools'])
+    }
+
+    this.registry.register({
+      manifest,
+      ...(registeredHooks ? { hooks: registeredHooks } : {}),
+      ...(registeredDispose ? { dispose: registeredDispose } : {}),
+    })
+    cleanupFns.push(async () => {
+      await this.registry.unregister(manifest.id)
+    })
+
+    const record: LoadedPluginRecord = {
+      manifest,
+      sourceDir: pluginDir,
+      trust,
+      enabled: true,
+      loaded: true,
+      cleanupFns,
+    }
+    this.states.set(manifest.id, record)
+    return record
+  }
+
+  async unloadPlugin(pluginId: string): Promise<boolean> {
+    const existing = this.states.get(pluginId)
+    if (!existing) {
+      return await this.registry.unregister(pluginId)
+    }
+    for (const fn of [...existing.cleanupFns].reverse()) {
+      await fn()
+    }
+    existing.loaded = false
+    this.states.delete(pluginId)
+    return true
+  }
+
+  async enablePlugin(pluginId: string): Promise<PluginStatusEntry | null> {
+    this.disabledIds.delete(pluginId)
+    const existing = this.states.get(pluginId)
+    if (!existing) return null
+    const reloaded = await this.loadPlugin(existing.sourceDir)
+    return this.toStatusEntry(reloaded)
+  }
+
+  async disablePlugin(pluginId: string): Promise<PluginStatusEntry | null> {
+    this.disabledIds.add(pluginId)
+    const existing = this.states.get(pluginId)
+    if (!existing) return null
+    for (const fn of [...existing.cleanupFns].reverse()) {
+      await fn()
+    }
+    existing.cleanupFns = []
+    existing.enabled = false
+    existing.loaded = false
+    return this.toStatusEntry(existing)
+  }
+
+  private toStatusEntry(r: LoadedPluginRecord): PluginStatusEntry {
+    return {
+      id: r.manifest.id,
+      name: r.manifest.name,
+      version: r.manifest.version,
+      kind: r.manifest.kind,
+      enabled: r.enabled,
+      loaded: r.loaded,
+      trust: r.trust,
+      permissions: [...r.manifest.permissions],
+      sourceDir: r.sourceDir,
+      ...(r.mcpServerId ? { mcpServerId: r.mcpServerId } : {}),
+      ...(r.error ? { error: r.error } : {}),
+    }
+  }
+
+  listPlugins(): PluginStatusEntry[] {
+    return [...this.states.values()]
+      .map(r => this.toStatusEntry(r))
+      .sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  async closeAll(): Promise<void> {
+    for (const id of [...this.states.keys()]) {
+      await this.unloadPlugin(id)
+    }
+    await this.registry.closeAll()
   }
 }

@@ -794,7 +794,7 @@ export const ChiefThreadCardItem: React.FC<ChiefThreadCardItemProps> = ({
             <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-mint-ink dark:text-calibrated-mint">
               <Check className="w-3 h-3 shrink-0" strokeWidth={1.5} />
               <span className="truncate">
-                已按你的拍板「{card.selectedDecision}」生成预览草稿，请确认后发出
+                已按你的确认「{card.selectedDecision}」生成预览草稿，请确认后发出
               </span>
             </div>
           ) : null}
@@ -913,7 +913,7 @@ export const ChiefThreadCardItem: React.FC<ChiefThreadCardItemProps> = ({
                 strokeWidth={1.5}
               />
               <span>
-                {card.decisionPrompt || '需要你拍板确认（点选后生成预览草稿，确认再发）：'}
+                {card.decisionPrompt || '需要你确认确认（点选后生成预览草稿，确认再发）：'}
               </span>
             </span>
             <span className="font-mono text-[10.5px] text-ink-muted dark:text-muted-pewter shrink-0">
@@ -964,7 +964,7 @@ export const ChiefThreadCardItem: React.FC<ChiefThreadCardItemProps> = ({
                   void handleSynthesize(customDecision);
                 }
               }}
-              placeholder="输入自定义拍板结论或补充叮嘱，按 Enter 生成预览草稿..."
+              placeholder="输入自定义确认结论或补充叮嘱，按 Enter 生成预览草稿..."
               className="flex-1 h-8 px-2.5 rounded-lg bg-paper-canvas/85 dark:bg-obsidian-canvas/70 border border-hairline-light dark:border-white/8 text-[12.5px] text-ink-strong dark:text-chalk-ink placeholder:text-ink-muted/75 dark:placeholder:text-muted-pewter/75 focus:outline-none focus:border-mint-ink/40 dark:focus:border-calibrated-mint/40"
             />
             {customDecision.trim() ? (

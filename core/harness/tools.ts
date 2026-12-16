@@ -14,8 +14,10 @@ import {
 import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord } from '../outbound/intents.ts'
 import type { SuperAgentStore } from '../storage/super-agent.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
 import { resolveToolReplayPolicy, type HarnessLoopTool, type ToolReplayPolicy } from './agent-loop.ts'
 import { HarnessPolicyError, type HarnessEngine, type RegisteredEngineTool } from './engine.ts'
+import { lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema, createLcmTools } from './lcm.ts'
 import {
   harnessStateSchema,
   isExternalCliRuntime,
@@ -30,7 +32,7 @@ import {
   taskStatusSchema,
   trustTagSchema,
   workflowModeSchema,
-  workspaceModeSchema,
+  workspaceModeV4Schema,
   type HarnessSession,
   type SpawnSource,
 } from './schema.ts'
@@ -94,7 +96,7 @@ const spawnSchema = z.object({
   model: z.string().trim().optional(),
   providerCeiling: providerCeilingSchema.optional(),
   role: z.string().trim().min(1).optional(),
-  workspaceMode: workspaceModeSchema.default('inherit'),
+  workspaceMode: workspaceModeV4Schema.optional(),
   cwd: z.string().trim().min(1).optional(),
   sandboxTier: sandboxTierSchema.optional(),
   nativeSessionId: z.string().trim().min(1).nullable().optional(),
@@ -341,6 +343,37 @@ function assertControlAuthorization(
     )
   }
   return { target, caller }
+}
+
+function enforceSteerTaintPolicy(
+  engine: HarnessEngine,
+  caller: HarnessSession | null,
+  target: HarnessSession,
+): void {
+  if (!caller) return
+  const callerSens = sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity)
+  if (callerSens === 'l4' && isExternalCliRuntime(target.runtimeId)) {
+    throw new HarnessPolicyError(
+      'taint_violation',
+      'I3',
+      `Loophole 2 blocked: L4-tainted session '${caller.sessionId}' cannot steer external CLI session '${target.sessionId}'`,
+      'L2',
+    )
+  }
+  if (!isSensitivityPermitted(callerSens, target.providerCeiling)) {
+    throw new HarnessPolicyError(
+      'taint_violation',
+      'I3',
+      `Loophole 2 blocked: caller sensitivity '${callerSens}' exceeds target ceiling '${target.providerCeiling}'`,
+      'L2',
+    )
+  }
+  if (caller.taintTags.length > 0 || callerSens !== 'normal') {
+    engine.store.addSessionTaint(
+      target.sessionId,
+      [...caller.taintTags, ...(callerSens === 'l4' ? ['l4'] : callerSens === 'unknown' ? ['unknown'] : [])],
+    )
+  }
 }
 
 export function createHarnessTools(
@@ -646,30 +679,8 @@ export function createHarnessTools(
     readOnly: false,
     execute(input, ctx) {
       const { target, caller } = assertControlAuthorization(engine, ctx, input.sessionId, 'steer')
-      if (caller && input.action !== 'interrupt') {
-        const callerSens = sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity)
-        if (callerSens === 'l4' && isExternalCliRuntime(target.runtimeId)) {
-          throw new HarnessPolicyError(
-            'taint_violation',
-            'I3',
-            `Loophole 2 blocked: L4-tainted session '${caller.sessionId}' cannot steer external CLI session '${target.sessionId}'`,
-            'L2',
-          )
-        }
-        if (!isSensitivityPermitted(callerSens, target.providerCeiling)) {
-          throw new HarnessPolicyError(
-            'taint_violation',
-            'I3',
-            `Loophole 2 blocked: caller sensitivity '${callerSens}' exceeds target ceiling '${target.providerCeiling}'`,
-            'L2',
-          )
-        }
-        if (caller.taintTags.length > 0 || callerSens !== 'normal') {
-          engine.store.addSessionTaint(
-            target.sessionId,
-            [...caller.taintTags, ...(callerSens === 'l4' ? ['l4'] : callerSens === 'unknown' ? ['unknown'] : [])],
-          )
-        }
+      if (input.action !== 'interrupt') {
+        enforceSteerTaintPolicy(engine, caller, target)
       }
       return engine.steerSession(input.sessionId, input.message, input.action)
     },
@@ -985,7 +996,8 @@ export function createHarnessTools(
       }
       if (input.action === 'steer') {
         if (!input.message) throw new Error('harness_control steer requires message')
-        assertControlAuthorization(engine, ctx, targetSessionId, 'steer')
+        const { target, caller } = assertControlAuthorization(engine, ctx, targetSessionId, 'steer')
+        enforceSteerTaintPolicy(engine, caller, target)
         const session = await engine.steerSession(targetSessionId, input.message, 'steer')
         return { ok: true, session }
       }
@@ -1019,6 +1031,38 @@ export function createHarnessTools(
     },
   }
 
+  const lcmToolsRaw = createLcmTools(engine.store)
+  const lcmGrepTool: HarnessTool<z.infer<typeof lcmGrepSchema>> = {
+    name: 'lcm_grep',
+    description: lcmToolsRaw[0]!.description,
+    inputSchema: lcmGrepSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      return lcmToolsRaw[0]!.execute(input as Record<string, unknown>, ctx.sessionId)
+    },
+  }
+  const lcmDescribeTool: HarnessTool<z.infer<typeof lcmDescribeSchema>> = {
+    name: 'lcm_describe',
+    description: lcmToolsRaw[1]!.description,
+    inputSchema: lcmDescribeSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      return lcmToolsRaw[1]!.execute(input as Record<string, unknown>, ctx.sessionId)
+    },
+  }
+  const lcmExpandTool: HarnessTool<z.infer<typeof lcmExpandSchema>> = {
+    name: 'lcm_expand',
+    description: lcmToolsRaw[2]!.description,
+    inputSchema: lcmExpandSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      return lcmToolsRaw[2]!.execute(input as Record<string, unknown>, ctx.sessionId)
+    },
+  }
+
   const tools: readonly HarnessTool[] = [
     defineAgent as HarnessTool,
     spawnTool as HarnessTool,
@@ -1038,6 +1082,9 @@ export function createHarnessTools(
     createDraftTool as HarnessTool,
     handoffToAgentTool as HarnessTool,
     harnessControlTool as HarnessTool,
+    lcmGrepTool as HarnessTool,
+    lcmDescribeTool as HarnessTool,
+    lcmExpandTool as HarnessTool,
   ]
 
   const byName = new Map<string, HarnessTool>()
@@ -1092,4 +1139,47 @@ export function createHarnessTools(
         })
     },
   }
+}
+
+export function registerHarnessToolsInRegistry(
+  registry: ToolRegistry,
+  engine: HarnessEngine,
+  opts: {
+    defaultOwner?: string
+    runId?: string
+    dualBrain?: DualBrainKB
+    memoryRouter?: MemoryRouter
+    outboundGate?: OutboundGate
+    superAgentStore?: SuperAgentStore
+    streamSensitivity?: (stream: Ref) => SensitivityLevel
+  } = {},
+): HarnessToolset {
+  const toolset = createHarnessTools(engine, opts)
+  for (const tool of toolset.tools) {
+    if (registry.get(tool.name)) continue
+    registry.register({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      readOnly: tool.readOnly,
+      replay: resolveToolReplayPolicy(tool),
+      toolKind: tool.readOnly ? 'read' : 'harness',
+      execute(args, ctx) {
+        const parsed = tool.inputSchema.parse(args ?? {})
+        return tool.execute(parsed, {
+          runId: ctx.runId ?? opts.runId ?? 'default',
+          owner: ctx.owner ?? opts.defaultOwner ?? 'owner',
+          sessionId: ctx.sessionId,
+          source: (ctx.source === 'owner_ui' || ctx.source === 'system' || ctx.source === 'agent' ? ctx.source : 'agent') as SpawnSource,
+          isAgentTurn: ctx.source !== 'owner_ui',
+          dualBrain: opts.dualBrain,
+          memoryRouter: opts.memoryRouter,
+          outboundGate: opts.outboundGate,
+          superAgentStore: opts.superAgentStore,
+          streamSensitivity: opts.streamSensitivity,
+        })
+      },
+    })
+  }
+  return toolset
 }

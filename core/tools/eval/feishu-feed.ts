@@ -65,7 +65,7 @@ try {
     formatRef({platform:'feishu',tenant:'evaluation',kind:'message',nativeId:id})))
   const readyBy=Date.now()+120_000
   while(Date.now()<readyBy){
-    const status=personalFeedStatusResponse.parse(await (await fetch(url+'/api/account/feed',{headers:{'X-AIU-Token':token}})).json())
+    const status=personalFeedStatusResponse.parse(await (await fetch(url+'/api/account/feed',{headers:{'X-SupaMec-Token':token}})).json())
     if(status.sources.some(source=>source.ready)) break
     await pause(250)
   }

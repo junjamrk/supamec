@@ -1,7 +1,7 @@
 version: 1
 defaults:
   base_branch: main
-  worktree_root: ~/.aiu-spy/worktrees
+  worktree_root: ~/.supamec/worktrees
   max_fix_rounds: 2
   stall_timeout_s: 300
   pr_create: "gh pr create --draft --head {{branch}} --base {{base_branch}} --title {{title}} --body-file {{body_file}}"
@@ -19,7 +19,7 @@ services:
     focused_test_cmd: "go test -v ./{{pkg}} -run '^{{test_name}}$' -count=1"
     lint_cmd: "golangci-lint run ./..."
     log_query: "logcli --psm risk.gateway.api --since 15m --grep '{{signature}}'"
-    runbook: ~/.aiu-spy/runbooks/risk-gateway.md
+    runbook: ~/.supamec/runbooks/risk-gateway.md
     mitigations:
       - id: revert
         label: "回滚 {{commit}}"

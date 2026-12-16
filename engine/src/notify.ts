@@ -8,7 +8,7 @@ export function buildDeterministicInterruptUuid(
   episodeGen: number = 0,
 ): string {
   const hex = createHash('sha256')
-    .update(`aiu-spy:interrupt:${threadKey}:ep:${bindingEpoch}:gen:${episodeGen}`)
+    .update(`supamec:interrupt:${threadKey}:ep:${bindingEpoch}:gen:${episodeGen}`)
     .digest('hex');
   const v = ((parseInt(hex.slice(12, 14), 16) & 0x0f) | 0x40).toString(16).padStart(2, '0');
   const w = ((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, '0');
@@ -391,7 +391,7 @@ export class FeishuNotifier implements NotifierPort {
 
   constructor(opts: FeishuNotifierOptions = {}) {
     this.userOpenId = opts.userOpenId ?? process.env.FEISHU_USER_OPEN_ID ?? null;
-    this.publicBaseUrl = opts.publicBaseUrl ?? process.env.AIU_SPY_PUBLIC_URL;
+    this.publicBaseUrl = opts.publicBaseUrl ?? process.env.SUPAMEC_PUBLIC_URL;
     if (opts.client) {
       this.client = opts.client;
     } else {

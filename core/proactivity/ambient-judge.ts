@@ -319,6 +319,32 @@ export class AmbientJudge {
     }
   }
 
+  /**
+   * Fixes the inverted `every_message` room check:
+   * Returns `true` when the room is configured for `every_message` ambient observation
+   * (either via explicit `scopeListening` or persisted `ambient_policies`).
+   */
+  shouldObserveRoom(owner: string, stream: string, scopeListening?: string): boolean {
+    if (scopeListening !== undefined) {
+      return scopeListening === 'every_message'
+    }
+    return this.getStreamPolicy(owner, stream).effectiveGroupPolicy === 'every_message'
+  }
+
+  private collapseBatch(owner: string, stream: string, batch: readonly ObservedAmbientMessage[], reason: string): void {
+    if (batch.length === 0) return
+    this.write(() => {
+      const stmt = this.db.prepare(
+        `UPDATE ambient_observations
+         SET status = 'collapsed', reason = ?
+         WHERE owner = ? AND stream = ? AND event_id = ? AND status = 'observed'`,
+      )
+      for (const msg of batch) {
+        stmt.run(reason, owner, stream, msg.eventId)
+      }
+    })
+  }
+
   private isDirectedToOwner(input: ObserveAmbientMessageInput): boolean {
     if (input.replyToIsOwner) return true
     const ownerRefs = new Set([ownerKey(input.owner), ...(input.ownerRefs ?? [])])
@@ -528,7 +554,8 @@ export class AmbientJudge {
 
     const judgeFn = opts.judge ?? this.judge
     if (!judgeFn) {
-      // Fail-silent when judge is unavailable
+      // Fail-silent when judge is unavailable and collapse observed rows so zero uncollapsed leak remains.
+      this.collapseBatch(owner, stream, batch, 'judge_unavailable_fail_silent')
       return {
         stream,
         evaluated: false,
@@ -558,16 +585,7 @@ export class AmbientJudge {
     if (!verdict || verdict.engage !== true) {
       const noResp = collapseNoResponse(verdict?.replyText)
       const reason = verdict?.reason?.trim() || (noResp.suppressed ? 'no_response_collapsed' : 'judge_declined')
-      this.write(() => {
-        const stmt = this.db.prepare(
-          `UPDATE ambient_observations
-           SET status = 'collapsed', reason = ?
-           WHERE owner = ? AND stream = ? AND event_id = ? AND status = 'observed'`,
-        )
-        for (const msg of batch) {
-          stmt.run(reason, owner, stream, msg.eventId)
-        }
-      })
+      this.collapseBatch(owner, stream, batch, reason)
       return {
         stream,
         evaluated: true,
@@ -582,7 +600,8 @@ export class AmbientJudge {
     const triggerId = verdict.triggerEventId?.trim() ?? ''
     const triggerMsg = batch.find((m) => m.eventId === triggerId)
     if (!triggerMsg) {
-      // Trigger event absent from batch -> fail silent
+      // Trigger event absent from batch -> collapse atomically (zero row leak)
+      this.collapseBatch(owner, stream, batch, 'missing_trigger_event_fail_silent')
       return {
         stream,
         evaluated: true,
@@ -598,7 +617,8 @@ export class AmbientJudge {
       triggerMsg.sorEvidenceRefs.length > 0 ||
       Boolean(verdict.sorEvidenceRefs && verdict.sorEvidenceRefs.length > 0)
     if (this.requireSorEvidence && !hasSorEvidence) {
-      // SoR evidence absent -> fail silent (do NOT flip observed -> received)
+      // SoR evidence absent -> collapse atomically so batch isn't re-evaluated forever
+      this.collapseBatch(owner, stream, batch, 'missing_sor_evidence_fail_silent')
       return {
         stream,
         evaluated: true,
@@ -612,6 +632,7 @@ export class AmbientJudge {
 
     const collapsedReply = verdict.replyText !== undefined ? collapseNoResponse(verdict.replyText) : null
     if (collapsedReply && collapsedReply.suppressed) {
+      this.collapseBatch(owner, stream, batch, 'no_response_collapsed')
       return {
         stream,
         evaluated: true,

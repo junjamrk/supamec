@@ -2,6 +2,22 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Migration } from './migrations.ts'
 
+export interface SuperAgentMemoryRouterPort {
+  write(input: {
+    owner: string
+    brain: 'private' | 'work'
+    subjectId: string
+    predicate: string
+    qualifier?: string
+    value: unknown
+    sourceRef: string
+    sourceQuote?: string
+    trustTag?: string
+    sensitivity?: string
+    at?: number
+  }): unknown
+}
+
 export type FunnelTier = 'L0' | 'L1' | 'L2' | 'L3'
 export type ConfidenceLevel = 'high' | 'medium' | 'low'
 export type UrgencyLevel = 'immediate' | 'today' | 'soon' | 'fyi'
@@ -456,9 +472,32 @@ function stableId(prefix: string, parts: unknown): string {
 
 export class SuperAgentStore {
   private readonly db: DatabaseSync
+  private memoryRouter: SuperAgentMemoryRouterPort | null = null
+  private ownerMemoryWritesRetired = false
 
   constructor(db: DatabaseSync) {
     this.db = db
+  }
+
+  attachMemoryRouter(router: SuperAgentMemoryRouterPort | null, options: { retireOwnerMemoryWrites?: boolean } = {}): void {
+    this.memoryRouter = router
+    if (options.retireOwnerMemoryWrites !== undefined) {
+      this.ownerMemoryWritesRetired = options.retireOwnerMemoryWrites
+    } else if (router) {
+      this.ownerMemoryWritesRetired = true
+    }
+  }
+
+  retireOwnerMemoryWrites(retired = true): void {
+    this.ownerMemoryWritesRetired = retired
+  }
+
+  isOwnerMemoryWritesRetired(): boolean {
+    return this.ownerMemoryWritesRetired
+  }
+
+  private hasTable(tableName: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName))
   }
 
   private withSavepoint<T>(work: () => T): T {
@@ -649,6 +688,28 @@ export class SuperAgentStore {
       } else if (action === 'mute_template' && existing.template) {
         mute = this.addMute(owner, 'template', existing.template, `静音卡片模板 ${existing.template}`, at)
       }
+      if (this.hasTable('learning_signals')) {
+        const signalId = stableId('sig', [owner, 'funnel_feedback', id, action, at])
+        this.db.prepare(`
+          INSERT OR REPLACE INTO learning_signals(
+            signal_id, owner, kind, scope_key, brain, sensitivity, payload_json, processed_by_dream_id, created_at
+          ) VALUES (?, ?, 'funnel_feedback', ?, 'work', 'normal', ?, NULL, ?)
+        `).run(
+          signalId,
+          owner,
+          existing.stream,
+          JSON.stringify({
+            candidateId: id,
+            action,
+            tier: nextTier,
+            state: nextState,
+            sourceKind: existing.sourceKind,
+            sender: existing.sender,
+            template: existing.template,
+          }),
+          new Date(at).toISOString(),
+        )
+      }
       return { candidate: this.getCandidate(owner, id)!, ...(mute ? { mute } : {}) }
     })
   }
@@ -829,6 +890,78 @@ export class SuperAgentStore {
         at: input.at,
       })
       return { applied: false, proposal }
+    }
+    if (this.ownerMemoryWritesRetired || this.memoryRouter) {
+      const id = stableId('mem', [input.owner, input.section, project, key])
+      const sourceRef = input.sourceRef ?? 'owner:local'
+      const claimSubject = `${project}:${input.section}:${key}`
+      if (this.memoryRouter) {
+        void this.memoryRouter.write({
+          owner: input.owner,
+          brain: input.section === 'user' || input.section === 'soul' ? 'private' : 'work',
+          subjectId: claimSubject,
+          predicate: input.section === 'fact' ? 'status_note' : 'preference',
+          qualifier: key,
+          value,
+          sourceRef,
+          sourceQuote: input.reason ?? value,
+          trustTag: 'owner_verified',
+          sensitivity: input.section === 'user' || input.section === 'soul' ? 'l4' : 'normal',
+          at: input.at,
+        })
+      } else if (this.hasTable('kb_claims')) {
+        const claimId = `claim_${id}`
+        const tsIso = new Date(input.at).toISOString()
+        const brain = input.section === 'user' || input.section === 'soul' ? 'private' : 'work'
+        const predicate = input.section === 'fact' ? 'status_note' : 'preference'
+        const existingClaim = this.db.prepare(`
+          SELECT claim_id FROM kb_claims
+          WHERE owner = ? AND brain = ? AND subject_id = ? AND predicate = ? AND qualifier = ? AND status = 'active'
+          LIMIT 1
+        `).get(input.owner, brain, claimSubject, predicate, key) as { claim_id: string } | undefined
+        if (existingClaim) {
+          this.db.prepare(`
+            UPDATE kb_claims SET status = 'superseded', t_expired_at = ? WHERE claim_id = ?
+          `).run(tsIso, existingClaim.claim_id)
+        }
+        const nextClaimId = existingClaim ? `${claimId}_${input.at}` : claimId
+        this.db.prepare(`
+          INSERT OR REPLACE INTO kb_claims (
+            claim_id, owner, brain, subject_id, predicate, qualifier, value_json,
+            cardinality, decay_tier, trust_tag, sensitivity, status, supersedes_id,
+            t_valid_from, t_valid_to, t_recorded_at, t_expired_at, source_ref, source_quote, confidence
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'single', 'durable_1y', 'owner_verified', ?, 'active', ?, ?, NULL, ?, NULL, ?, ?, 0.92)
+        `).run(
+          nextClaimId,
+          input.owner,
+          brain,
+          claimSubject,
+          predicate,
+          key,
+          JSON.stringify(value),
+          brain === 'private' ? 'l4' : 'normal',
+          existingClaim?.claim_id ?? null,
+          tsIso,
+          tsIso,
+          sourceRef,
+          input.reason ?? value,
+        )
+      }
+      return {
+        applied: true as const,
+        record: {
+          id,
+          owner: input.owner,
+          section: input.section,
+          project,
+          key,
+          value,
+          revision: 1,
+          status: 'active',
+          sourceRef,
+          updatedAt: input.at,
+        },
+      }
     }
     return this.withSavepoint(() => {
       const existing = this.db.prepare('SELECT * FROM owner_memory WHERE owner=? AND section=? AND project=? AND key=?')
@@ -1025,10 +1158,6 @@ export class SuperAgentStore {
       WHERE scope=? AND version=? AND (? IS NULL OR item=?)
       ORDER BY signal_id
     `).all(scope, version, item ?? null, item ?? null).map(r => JSON.parse(String(r.data)))
-  }
-
-  private hasTable(tableName: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName)
   }
 
   // ---- Living Knowledge Base pause settings & dream queries ----

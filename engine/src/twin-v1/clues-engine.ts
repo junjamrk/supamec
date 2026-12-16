@@ -457,7 +457,7 @@ export function evaluateInterruptionChannel(opts: {
     return 'suppress_until_after_meeting';
   }
   if (opts.isUserAtDesk) {
-    // Q9: When user is actively coding in IDE (AIU-SPY window unfocused), emit crisp macOS notification!
+    // Q9: When user is actively coding in IDE (SupaMec window unfocused), emit crisp macOS notification!
     if (opts.isAppWindowFocused === true) {
       return 'silent_tray';
     }

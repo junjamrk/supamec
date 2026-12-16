@@ -12,7 +12,7 @@ import {
 } from '../domain.ts'
 import type { OutboundGate } from './gate.ts'
 import { OutboundError } from './intents.ts'
-import { LARKX_AUTO_BAN_RISK_WARNING } from './send-mode.ts'
+import { DEFAULT_RISK_AUTO_BAN_WARNING } from './send-mode.ts'
 
 const MAX_BODY_BYTES = 64 * 1024
 
@@ -81,8 +81,12 @@ const sendModeConfigSchema = z.object({
 }).strict()
 
 const outboundSettingsSchema = z.object({
-  allowLarkxAutoSend: z.boolean(),
-}).strict()
+  allowRiskAutoSend: z.boolean().optional(),
+  allowLarkxAutoSend: z.boolean().optional(),
+}).strict().refine(
+  data => data.allowRiskAutoSend !== undefined || data.allowLarkxAutoSend !== undefined,
+  { message: 'Expected allowRiskAutoSend or allowLarkxAutoSend boolean' },
+)
 
 const approveRequestSchema = z.object({
   draftRevision: z.number().int().min(1).safe(),
@@ -195,7 +199,7 @@ export async function handleOutboundRoute(
   }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
-  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-aiu-token'], access.token)) {
+  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-supamec-token'], access.token)) {
     respond(res, 403, { error: 'Forbidden' })
     return true
   }
@@ -304,17 +308,19 @@ export async function handleOutboundRoute(
     if (resource === 'outbound') {
       if (path.length === 4 && path[3] === 'settings') {
         if (req.method === 'GET') {
-          const allowLarkxAutoSend = gate.getAllowLarkxAutoSend(access.owner)
+          const allowRiskAutoSend = gate.getAllowLarkxAutoSend(access.owner)
           respond(res, 200, {
             owner: access.owner,
-            allowLarkxAutoSend,
-            ...(allowLarkxAutoSend ? { warning: LARKX_AUTO_BAN_RISK_WARNING } : {}),
+            allowRiskAutoSend,
+            allowLarkxAutoSend: allowRiskAutoSend,
+            ...(allowRiskAutoSend ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
           })
           return true
         }
         if (req.method === 'POST') {
           const body = await parseBody(req, outboundSettingsSchema, 'Invalid outbound settings request')
-          const saved = gate.setAllowLarkxAutoSend(access.owner, body.allowLarkxAutoSend)
+          const allow = body.allowRiskAutoSend ?? body.allowLarkxAutoSend ?? false
+          const saved = gate.setAllowLarkxAutoSend(access.owner, allow)
           respond(res, 200, saved)
           return true
         }

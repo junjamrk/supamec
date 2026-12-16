@@ -588,7 +588,7 @@ final class MenuPopoverController: NSObject {
             symbolName = "sparkles"
         }
 
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "AIU-SPY SuperAgent") {
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SupaMec SuperAgent") {
             img.isTemplate = !(isAlert || inMeeting)
             button.image = img
         }
@@ -614,28 +614,28 @@ final class MenuPopoverController: NSObject {
                 string: " \(needsCount)",
                 attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)]
             )
-            button.toolTip = "AIU-SPY SuperAgent · \(needsCount) 项待你通过\(watcherNote)"
+            button.toolTip = "SupaMec SuperAgent · \(needsCount) 项待你通过\(watcherNote)"
         } else if delayedCount > 0 {
             button.attributedTitle = NSAttributedString(
                 string: " ⏱\(delayedCount)",
                 attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)]
             )
-            button.toolTip = "AIU-SPY SuperAgent · \(delayedCount) 项倒计时中\(watcherNote)"
+            button.toolTip = "SupaMec SuperAgent · \(delayedCount) 项倒计时中\(watcherNote)"
         } else if inMeeting {
             button.attributedTitle = NSAttributedString(
                 string: store.effectiveMeetingPaused ? " 暂停" : " 听会",
                 attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .semibold)]
             )
-            button.toolTip = store.effectiveMeetingPaused ? "AIU-SPY SuperAgent · 本场听会已暂停" : "AIU-SPY SuperAgent · 正在静默听会"
+            button.toolTip = store.effectiveMeetingPaused ? "SupaMec SuperAgent · 本场听会已暂停" : "SupaMec SuperAgent · 正在静默听会"
         } else if paused {
             button.attributedTitle = NSAttributedString(
                 string: " 已暂停",
                 attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]
             )
-            button.toolTip = "AIU-SPY SuperAgent · 自动代办已暂停（全部动作将先问你）\(watcherNote)"
+            button.toolTip = "SupaMec SuperAgent · 自动代办已暂停（全部动作将先问你）\(watcherNote)"
         } else {
             button.title = ""
-            button.toolTip = "AIU-SPY SuperAgent · 随身值守中（⌘⇧L 打开主窗）\(watcherNote)"
+            button.toolTip = "SupaMec SuperAgent · 随身值守中（⌘⇧L 打开主窗）\(watcherNote)"
         }
     }
 

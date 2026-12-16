@@ -1,10 +1,10 @@
-# AIU-SPY Clean-Room Conceptual Lineage
+# SupaMec Clean-Room Conceptual Lineage
 
-AIU-SPY is an independent, clean-room implementation. No source code, assets, UI layouts, API schemas, or extension bundles from `nwverse/persona` are copied, forked, or vendored in this repository.
+SupaMec is an independent, clean-room implementation. No source code, assets, UI layouts, API schemas, or extension bundles from `nwverse/persona` are copied, forked, or vendored in this repository.
 
 ## Conceptual Inspirations & Independent Re-Designs
 
-| Concept | Public Inspiration | What AIU-SPY Dropped | AIU-SPY Original Implementation |
+| Concept | Public Inspiration | What SupaMec Dropped | SupaMec Original Implementation |
 | --- | --- | --- | --- |
 | Multi-state Inbox | `nwverse/persona` public README concept of unified AI Inbox (`Needs you` / `FYI` / `Collapsed`) | Knowledge-base subsystem, hierarchical inbox rule DSL | Four deterministic channels (`interrupt` / `decide` / `digest` / `silent`), zero-LLM deterministic scoring, workday interrupt cap (`<=3`, excluding P0), single-device delivery, freshness auto-collapse, 3-day calibration, and 18:00 attention ledger |
 | Decision Cards | Human confirmation before external writes | Per-tool granular approval prompts | Strict `<=5` lines / `<=3` buttons Card schema (`ready` / `choose` / `ask` / `report`), one-click batched writes with freshness CAS and SHA idempotency key across all renderers |
@@ -21,4 +21,4 @@ AIU-SPY is an independent, clean-room implementation. No source code, assets, UI
 - **Codex CLI**: `codex-cli 0.172.0` (`codex exec`, `codex exec resume`, `codex resume`, `codex app-server`).
 - **Matt Skills**: `mattpocock-skills` (`diagnosing-bugs`, `tdd`, `code-review`, `pr`, `grill-with-docs`, `to-spec`, `to-tickets`, `implement-spec`, `handoff`) loaded unmodified by inlining `SKILL.md` in headless runs.
 - **Local macOS Audio**: `audiotee` (Core Audio Process Taps), `sherpa-onnx` (Silero VAD + SenseVoiceSmall), `smart-turn`, optional `mlx-whisper`.
-- **Vendored Standalone Scripts (`vendor/aiu/`)**: Unmodified pinned copy of 3 standalone script groups from `/Users/bytedance/Documents/aiu-harness` (see `vendor/aiu/SOURCE.md`).
+- **Vendored Standalone Scripts (`vendor/integrations/`)**: Unmodified pinned copy of 3 standalone script groups from `/Users/bytedance/Documents/supamec-harness` (see `vendor/integrations/SOURCE.md`).

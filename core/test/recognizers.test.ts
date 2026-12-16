@@ -446,7 +446,7 @@ describe('argus.autofix-mr-card@1', () => {
       stream: boundStream,
       author: argusBot.ref,
       origin: 'https://code.byted.org',
-      repositories: ['aiu/spy-core'],
+      repositories: ['supamec/core-repo'],
     }],
   }
 
@@ -455,8 +455,8 @@ describe('argus.autofix-mr-card@1', () => {
       makeCard(argusCardTitle, {
         links: [
           { label: '关联工单', url: 'https://oncall.bytedance.net/flow/999' },
-          { label: '查看 MR', url: 'https://code.byted.org/aiu/spy-core/merge_requests/42' },
-          { label: '重复链接', url: 'https://code.byted.org/aiu/spy-core/merge_requests/42' },
+          { label: '查看 MR', url: 'https://code.byted.org/supamec/core-repo/merge_requests/42' },
+          { label: '重复链接', url: 'https://code.byted.org/supamec/core-repo/merge_requests/42' },
         ],
       }),
     ], { stream: boundStream })
@@ -467,7 +467,7 @@ describe('argus.autofix-mr-card@1', () => {
     assert.ok(signal)
     assert.equal(signal.kind, 'notification')
     assert.equal(signal.category, 'mr')
-    assert.equal(signal.entityKey, codebaseMrKey('aiu/spy-core', '42'))
+    assert.equal(signal.entityKey, codebaseMrKey('supamec/core-repo', '42'))
     assert.equal(signal.via.recognizer, 'argus.autofix-mr-card@1')
   })
 
@@ -490,8 +490,8 @@ describe('argus.autofix-mr-card@1', () => {
     const change = makeChange('argus-conflict', argusBot, [
       makeCard(argusCardTitle, {
         links: [
-          { label: 'MR 1', url: 'https://code.byted.org/aiu/spy-core/merge_requests/42' },
-          { label: 'MR 2', url: 'https://code.byted.org/aiu/spy-core/merge_requests/43' },
+          { label: 'MR 1', url: 'https://code.byted.org/supamec/core-repo/merge_requests/42' },
+          { label: 'MR 2', url: 'https://code.byted.org/supamec/core-repo/merge_requests/43' },
         ],
       }),
     ], { stream: boundStream })
@@ -503,7 +503,7 @@ describe('argus.autofix-mr-card@1', () => {
   })
 
   it('enforces bound stream, author, HTTPS origin and repositories, without falling through to codebase.mr-card@1', () => {
-    const mrUrl = 'https://code.byted.org/aiu/spy-core/merge_requests/42'
+    const mrUrl = 'https://code.byted.org/supamec/core-repo/merge_requests/42'
     const wrongStream = makeChange('argus-bad-stream', argusBot, [
       makeCard(argusCardTitle, { links: [{ label: 'MR', url: mrUrl }] }),
     ], { stream: otherStream })
@@ -542,47 +542,47 @@ describe('codebase.mr-card@1', () => {
     const activeChange = makeChange('mr-active', bot, [
       makeCard('MR 评审请求', {
         fields: [{ label: '作者', value: '赵六' }],
-        links: [{ label: '查看 Diff', url: 'https://code.byted.org/aiu/spy-core/-/merge_requests/108/diffs' }],
+        links: [{ label: '查看 Diff', url: 'https://code.byted.org/supamec/core-repo/-/merge_requests/108/diffs' }],
       }),
     ])
     const active = recognizeBotEvent(activeChange, bot, defaultContext)
     assert.equal(active.matched, true)
     assert.equal(active.signals[0]?.category, 'mr')
-    assert.equal(active.signals[0]?.entityKey, codebaseMrKey('aiu/spy-core', '108'))
+    assert.equal(active.signals[0]?.entityKey, codebaseMrKey('supamec/core-repo', '108'))
     assert.equal(active.signals[0]?.lifecycleHint, 'active')
     assert.equal(active.signals[0]?.counterparty, '赵六')
     assert.equal(active.signals[0]?.via.recognizer, 'codebase.mr-card@1')
 
     const mergedChange = makeChange('mr-merged', bot, [
       makeCard('合并请求已合入', {
-        body: ['aiu/spy-core MR 已合入'],
-        links: [{ label: 'MR', url: 'https://code-tx.byted.org/aiu/spy-core/merge_requests/108' }],
+        body: ['supamec/core-repo MR 已合入'],
+        links: [{ label: 'MR', url: 'https://code-tx.byted.org/supamec/core-repo/merge_requests/108' }],
       }),
     ])
     const merged = recognizeBotEvent(mergedChange, bot, defaultContext)
     assert.equal(merged.matched, true)
-    assert.equal(merged.signals[0]?.entityKey, codebaseMrKey('aiu/spy-core', '108'))
+    assert.equal(merged.signals[0]?.entityKey, codebaseMrKey('supamec/core-repo', '108'))
     assert.equal(merged.signals[0]?.lifecycleHint, 'terminal')
   })
 
   it('excludes argusCardTitle, path traversal and conflicting MR links', () => {
     const argus = makeChange('mr-neg-argus', bot, [
       makeCard(argusCardTitle, {
-        links: [{ label: 'MR', url: 'https://code.byted.org/aiu/spy-core/merge_requests/108' }],
+        links: [{ label: 'MR', url: 'https://code.byted.org/supamec/core-repo/merge_requests/108' }],
       }),
     ])
     assert.equal(recognizer.match(argus, bot, defaultContext), false)
 
     const traversal = makeChange('mr-neg-trav', bot, [
       makeCard('MR 评审请求', {
-        links: [{ label: 'MR', url: 'https://code.byted.org/aiu/../evil/merge_requests/108' }],
+        links: [{ label: 'MR', url: 'https://code.byted.org/supamec/../evil/merge_requests/108' }],
       }),
     ])
     assert.deepEqual(recognizer.extract(traversal, defaultContext), [])
 
     const conflict = makeChange('mr-neg-conflict', bot, [
       makeCard('MR 评审请求', {
-        body: ['请评审 aiu/spy-core!10 和 aiu/spy-core!11'],
+        body: ['请评审 supamec/core-repo!10 和 supamec/core-repo!11'],
       }),
     ])
     assert.deepEqual(recognizer.extract(conflict, defaultContext), [])
@@ -597,7 +597,7 @@ describe('scm.build-card@1', () => {
     const failed = makeChange('scm-fail', bot, [
       makeCard('SCM 构建失败', {
         fields: [
-          { label: '仓库', value: 'aiu/spy-core.git' },
+          { label: '仓库', value: 'supamec/core-repo.git' },
           { label: '版本', value: '1.2.3-rc.1' },
         ],
       }),
@@ -608,27 +608,27 @@ describe('scm.build-card@1', () => {
     assert.ok(failSignal)
     assert.equal(failSignal.kind, 'notification')
     assert.equal(failSignal.category, 'build')
-    assert.equal(failSignal.entityKey, scmVersionKey('aiu/spy-core', '1.2.3-rc.1'))
+    assert.equal(failSignal.entityKey, scmVersionKey('supamec/core-repo', '1.2.3-rc.1'))
     assert.equal(failSignal.lifecycleHint, 'terminal')
-    assert.equal(failSignal.watchRepo, 'aiu/spy-core')
+    assert.equal(failSignal.watchRepo, 'supamec/core-repo')
     assert.equal(failSignal.via.recognizer, 'scm.build-card@1')
 
     const running = makeChange('scm-run', bot, [
       makeCard('SCM 构建中', {
-        links: [{ label: '构建详情', url: 'https://scm.bytedance.net/repo/aiu/spy-core/version/2.0.0+build.5' }],
+        links: [{ label: '构建详情', url: 'https://scm.bytedance.net/repo/supamec/core-repo/version/2.0.0+build.5' }],
       }),
     ])
     const runResult = recognizeBotEvent(running, bot, defaultContext)
     assert.equal(runResult.matched, true)
-    assert.equal(runResult.signals[0]?.entityKey, scmVersionKey('aiu/spy-core', '2.0.0+build.5'))
+    assert.equal(runResult.signals[0]?.entityKey, scmVersionKey('supamec/core-repo', '2.0.0+build.5'))
     assert.equal(runResult.signals[0]?.lifecycleHint, 'active')
-    assert.equal(runResult.signals[0]?.watchRepo, 'aiu/spy-core')
+    assert.equal(runResult.signals[0]?.watchRepo, 'supamec/core-repo')
   })
 
   it('rejects missing version, single-segment repo, traversal and unrelated card', () => {
     const noVersion = makeChange('scm-neg-1', bot, [
       makeCard('SCM 构建失败', {
-        fields: [{ label: '仓库', value: 'aiu/spy-core' }],
+        fields: [{ label: '仓库', value: 'supamec/core-repo' }],
       }),
     ])
     assert.deepEqual(recognizer.extract(noVersion, defaultContext), [])
@@ -646,7 +646,7 @@ describe('scm.build-card@1', () => {
     const traversal = makeChange('scm-neg-3', bot, [
       makeCard('SCM 构建失败', {
         fields: [
-          { label: '仓库', value: 'aiu/../evil' },
+          { label: '仓库', value: 'supamec/../evil' },
           { label: '版本', value: '1.0.0' },
         ],
       }),

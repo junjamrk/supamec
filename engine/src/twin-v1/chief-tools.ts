@@ -493,7 +493,7 @@ function stripHallucinatedActionPromises(rawText: string, mutatedState: boolean)
  * 1. Handles explicit quick-action commands (`继续由分身托管`, `切全托管 bypass`, `我已接手`, rule teaching) deterministically.
  * 2. Pre-resolves any colleague/group mentioned in `userText` (including Pinyin like `wangqixuan` -> `王绮璇`)
  *    and injects their genuine latest 28 messages from `spy.db`.
- * 3. Runs in-process AI SDK tool loop (`Aiden/aiu-gpt-6-astra` @ 6ms local gateway with Vision image inspection)
+ * 3. Runs in-process AI SDK tool loop (`Aiden/pro-gpt-6-astra` @ 6ms local gateway with Vision image inspection)
  *    with 7 typed control-plane tools — zero sandbox DNS errors, zero `lark-cli` shell failures, real receipts!
  */
 export async function executeChiefControlPlaneTurn(opts: {
@@ -868,7 +868,7 @@ export async function executeChiefControlPlaneTurn(opts: {
   }
 
   // --------------------------------------------------------------------------
-  // Primary Mode: In-Process AI SDK Tool Loop (`Aiden/aiu-gpt-6-astra` + Vision)
+  // Primary Mode: In-Process AI SDK Tool Loop (`Aiden/pro-gpt-6-astra` + Vision)
   // --------------------------------------------------------------------------
   if (deps.router && opts.useLlm !== false) {
     try {
@@ -1159,7 +1159,7 @@ export async function executeChiefControlPlaneTurn(opts: {
         };
 
         const systemPrompt = [
-          '你是用户本人的高执行力数字分身（幕僚长），直接运行在拥有完整本地飞书会话库与实时收发能力的进程内工具控制面上。',
+          '你是用户本人的高执行力个人 AI 助手（Mec），直接运行在拥有完整本地飞书会话库与实时收发能力的进程内工具控制面上。',
           '铁律：',
           '1. 【绝不空口接单 · 严禁擅自复生历史委托】：仅当【用户当前指令】明确让你负责对话/盯群时调用工具落库；若用户当前只是问“现在什么情况/理一下待办”，严禁根据【主分身近期对话】里的历史指令重新发起委托或自动代发消息！',
           '2. 【严禁翻旧账 · 识别已闭环结论】：读取 `read_session_context` 时必须看清 `segmentedTranscript` 的话题分段！凡标注为 `[历史话题段 ... 已翻篇]` 的旧讨论（例如下午聊过、晚上已切到新话题），绝不要当成未结 P1 待办汇报！凡 `latestHasConclusion=true` 或最新话题段双方已明确查清根因/达成处理结论（如“应该还是…的问题”“改成异步了”“给…提了”且最后由我收尾），只需一笔带过“已定位根因并处理闭环”或直接不列为阻塞待办！',

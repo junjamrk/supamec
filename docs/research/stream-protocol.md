@@ -1,7 +1,7 @@
 # 工作关系即事件流：统一输入输出流协议与无中心团队涌现设计
 
 - **研究日期**：2026-12-03
-- **定位**：基于“单一输入协议 = 工作关系（Work Relationship）、双 Agent 相连即成团队、无 Team 实体/Owner/Server、Capability 留作本地私有工具”的修正模型，对工作假说 H1–H5 做对抗性压测，并给出可落地的 `aiu-stream/1.0` 事件信封、流语义、双旋钮挂载代数与 SQLite 增量 Schema。
+- **定位**：基于“单一输入协议 = 工作关系（Work Relationship）、双 Agent 相连即成团队、无 Team 实体/Owner/Server、Capability 留作本地私有工具”的修正模型，对工作假说 H1–H5 做对抗性压测，并给出可落地的 `supamec-stream/1.0` 事件信封、流语义、双旋钮挂载代数与 SQLite 增量 Schema。
 - **核验声明**：所有外部协议先例均已对照官方一手规范核实并附 URL；涉及字节内部租户运维策略或未实测跨网拓扑处显式标 **[UNVERIFIED]**；本报告内设计推演标 **[inference]**。
 
 ---
@@ -63,7 +63,7 @@
 
 ## 2. 统一事件信封（Event Envelope）与流语义规范
 
-### 2.1 TypeScript 信封契约（`aiu-stream/1.0`）
+### 2.1 TypeScript 信封契约（`supamec-stream/1.0`）
 
 信封借鉴 CloudEvents 1.0 的“薄头 + 强类型 `data`”结构，融入 Nostr NIP-01 的三态持久化语义与 Matrix/Kafka 的单流定序键：
 
@@ -129,7 +129,7 @@ export type StreamPayload =
       worktree_head_sha?: string; tests_passed?: boolean; diff_artifact_ref?: string };
 
 export interface StreamEvent<P extends StreamPayload = StreamPayload> {
-  spec: "aiu-stream/1.0";
+  spec: "supamec-stream/1.0";
   id: ID;                        // 本地/签名事件用 ULID；载体事件用确定性键如 'ev:feishu:om_xxx'
   stream: StreamRef;
   seq_key: string;               // 单流全序比较键：如 '1796281200000:om_h1' 或 '000000000042'
@@ -155,7 +155,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 #### (1) 飞书群内人类同事点名消息（Feishu Human Message）
 ```json
 {
-  "spec": "aiu-stream/1.0",
+  "spec": "supamec-stream/1.0",
   "id": "ev:feishu:om_h1",
   "stream": { "connector_id": "conn:feishu", "stream_id": "chat:oc_boe_team", "thread_id": "omt_901" },
   "seq_key": "1796259600000:om_h1",
@@ -179,7 +179,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 #### (2) 审批机器人通知卡片 / 用户态审批事件（Approval-Bot Card）
 ```json
 {
-  "spec": "aiu-stream/1.0",
+  "spec": "supamec-stream/1.0",
   "id": "ev:feishu:apv_99201",
   "stream": { "connector_id": "conn:feishu", "stream_id": "event:approval.task.status_changed_v4" },
   "seq_key": "1796259630000:apv_99201",
@@ -206,7 +206,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 #### (3) 对端同事 Agent 在群话题发布的观测（Peer-Agent Observation）
 ```json
 {
-  "spec": "aiu-stream/1.0",
+  "spec": "supamec-stream/1.0",
   "id": "01JEB8P9Q2K4X7R1V5M8N3Z0A1",
   "stream": { "connector_id": "conn:feishu", "stream_id": "chat:oc_boe_team", "thread_id": "omt_901" },
   "seq_key": "1796259660000:om_p2",
@@ -242,7 +242,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 ```json
 [
   {
-    "spec": "aiu-stream/1.0",
+    "spec": "supamec-stream/1.0",
     "id": "01JEB8Q4M0W9C2T6Y8B1N4V7K2",
     "stream": { "connector_id": "conn:feishu", "stream_id": "chat:oc_boe_team", "thread_id": "omt_901" },
     "seq_key": "1796259690000:om_req3",
@@ -278,7 +278,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
     }
   },
   {
-    "spec": "aiu-stream/1.0",
+    "spec": "supamec-stream/1.0",
     "id": "01JEB8T1Z7H3P5L9D2F4G6J8M0",
     "stream": { "connector_id": "conn:feishu", "stream_id": "chat:oc_boe_team", "thread_id": "omt_901" },
     "seq_key": "1796259840000:om_resp4",
@@ -318,7 +318,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 #### (5) 共享群话题内的认领事件（Addressable Claim in a Shared Group）
 ```json
 {
-  "spec": "aiu-stream/1.0",
+  "spec": "supamec-stream/1.0",
   "id": "01JEB8V0R5A2S8D4F6G7H9J1K3",
   "stream": { "connector_id": "conn:feishu", "stream_id": "chat:oc_boe_team", "thread_id": "omt_901" },
   "seq_key": "1796259860000:om_claim5",
@@ -354,7 +354,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 > 发往已授权对端（例如 TL 的 Agent `rel:agent:tl`）的 `state.published` 事件**完全符合同一 `StreamEvent` 规范**；对端无需任何“团队专用解析器”，直接按普通入站流消费并写入其 `shared_slot` 投影即可：
 ```json
 {
-  "spec": "aiu-stream/1.0",
+  "spec": "supamec-stream/1.0",
   "id": "01JEB92K8M1N3B5V7C9X2Z4L6Q",
   "stream": { "connector_id": "conn:agent_link", "stream_id": "pipe:self_to_tl" },
   "seq_key": "000000000108",
@@ -403,7 +403,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 7. **受众与可见性（Audience & Visibility）**：`local_only` 永不出机；`direct` 仅对端一人/一 Agent 可见；`stream` 对当前房间全体成员可见。照抄 ActivityPub 盲抄剥离律：从私密流（如 `local_only` 或 1:1 `direct`）派生群回复时，**自动剥离上游私密原文与未授权关联键**；发送前若检测到房间人数突破阈值（`>= 100`）或新增外部租户，挂起草稿要求重审。
 8. **出处证明（Provenance：Carrier-Attested vs Signed）**：人类聊天与飞书原生通知采用 `carrier_attested`（信任本机 TLS/WebSocket 连接与平台鉴权）；**Agent↔Agent 结构化协议载荷统一附带 `ed25519_signed`（对 RFC 8785 JCS 规范化 JSON 签名）**[inference]。这样即使载荷经由飞书群卡片/折叠代码块、Slack 消息或第三方中继转发，接收端也能用本地绑定的 `ed25519_pubkey` 离线验真，人类复制粘贴伪造文本一律验签失败降级为普通文字。
 9. **可寻址状态折叠（Addressable Compaction）**：`persistence = "addressable"` 的事件（`coord.claim`、`state.published`）在保留追加写历史供审计的同时，按 `(connector_id, stream_id, slot_key)` 折叠进 `shared_slot` 表：同一作者按 `revision` 递增覆盖（`data = null` 为 Kafka Tombstone 撤下该槽）；共享群内不同作者竞争同一 `claim:<work_key>` 时：**首个有效 `claim` 胜出，除非原请求发起人或当前持有者发出 `assign / handoff`**（零锁确定性规则）。
-10. **版本演进（Versioning）**：外层 `spec` 固定主版本 `"aiu-stream/1.0"`；同一主版本忽略未知可选扩展头；遇到高小版本未知的 `data.kind` 时，保留外层信封推进游标并展示可读兜底摘要，不阻塞流消费。
+10. **版本演进（Versioning）**：外层 `spec` 固定主版本 `"supamec-stream/1.0"`；同一主版本忽略未知可选扩展头；遇到高小版本未知的 `data.kind` 时，保留外层信封推进游标并展示可读兜底摘要，不阻塞流消费。
 
 ---
 
@@ -414,7 +414,7 @@ export interface StreamEvent<P extends StreamPayload = StreamPayload> {
 1. **普通人际关系（被动懒加载）**：在飞书/Slack 首次收到某同事 `@我`、私聊或同话题互动时，自动建 `Relationship(counterparty_kind='human', trust='colleague', initiative=1, egress_gate='default')`，零额外握手成本。
 2. **Agent↔Agent 协作关系（一次性双向绑定）**：
    - 双方各自在初始化时生成本机唯一 `Ed25519` 密钥对。
-   - 绑定方式：交换短配对串 `aiu-peer://v1?pub=<ed25519_pub>&owner=<feishu_union_id>&bot=<bot_open_id>`（Phase 1 可直接写入本地配置或在同一测试群互发一条带签名的握手卡，由主人在本地点一次【确认绑定小周的 Agent】）。
+   - 绑定方式：交换短配对串 `smc-peer://v1?pub=<ed25519_pub>&owner=<feishu_union_id>&bot=<bot_open_id>`（Phase 1 可直接写入本地配置或在同一测试群互发一条带签名的握手卡，由主人在本地点一次【确认绑定小周的 Agent】）。
    - 绑定落库后，`trust` 升为 `'paired_peer'`，关联 `represented_human_id = 'rel:human:zhou'`。此后无论双方在飞书群、Slack 还是直连 `agent-link` 相遇，均凭签名归属到同一 `Relationship`。
 3. **单方即时撤销（Revocation）**：
    - 本机随时可将某 `Relationship.revoked_at` 置为当前 UTC 时间（若是直连 `agent-link` 则同时吊销连接凭据，并可选发一条 `state.published = null` tombstone）。

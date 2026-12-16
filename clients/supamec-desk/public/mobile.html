@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <title>SupaMec Mobile · 随身 AI 助手</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/mobile.css" />
+</head>
+<body>
+  <!-- Desktop Studio Toolbar (auto-hidden on real <=520px mobile viewports or bare mode) -->
+  <header id="m-studio-bar" class="m-studio-bar">
+    <div class="m-studio-left">
+      <a href="/" class="m-back-desk" id="m-back-desk-link" title="返回桌面工作台">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        <span id="m-back-desk-lbl">桌面端</span>
+      </a>
+      <span class="m-studio-sep"></span>
+      <span id="m-studio-title" class="m-studio-title">SupaMec 手机版</span>
+      <span id="m-studio-badge" class="m-studio-badge">实时同步</span>
+    </div>
+    <div class="m-studio-right">
+      <div id="m-studio-themes" class="m-studio-themes" aria-label="快捷切换主题"></div>
+      <button type="button" id="m-studio-lang" class="m-studio-btn" title="切换语言 / Switch Language">EN</button>
+      <button type="button" id="m-toggle-frame" class="m-studio-btn">纯全屏视口</button>
+    </div>
+  </header>
+
+  <main id="m-stage-host" class="m-stage-host framed">
+    <!-- iPhone 16 Pro Hardware Shell (transparent wrapper in bare/mobile viewport) -->
+    <div id="m-phone-frame" class="m-phone-frame">
+      <div class="m-hardware-btn m-btn-action" aria-hidden="true"></div>
+      <div class="m-hardware-btn m-btn-vol-up" aria-hidden="true"></div>
+      <div class="m-hardware-btn m-btn-vol-dn" aria-hidden="true"></div>
+      <div class="m-hardware-btn m-btn-power" aria-hidden="true"></div>
+
+      <div id="m-screen" class="m-screen">
+        <!-- iOS Status Bar + Dynamic Island -->
+        <div class="m-ios-statusbar">
+          <span id="m-ios-clock" class="m-ios-time">12:03</span>
+          <div id="m-dynamic-island" class="m-dynamic-island" role="button" tabindex="0" title="点击快速查看运行中沙箱态">
+            <span id="m-di-dot" class="m-di-dot"></span>
+            <span id="m-di-label" class="m-di-label">Core 在线</span>
+          </div>
+          <div class="m-ios-right" aria-hidden="true">
+            <svg width="15" height="11" viewBox="0 0 17 12" fill="currentColor"><rect x="0" y="7.5" width="2.6" height="4.5" rx="0.8"/><rect x="4.2" y="5.5" width="2.6" height="6.5" rx="0.8"/><rect x="8.4" y="3" width="2.6" height="9" rx="0.8"/><rect x="12.6" y="0.5" width="2.6" height="11.5" rx="0.8"/></svg>
+            <span class="m-5g">5G</span>
+            <span class="m-battery"><i></i></span>
+          </div>
+        </div>
+
+        <!-- Emergency Outbound Stop Banner (if frozen) -->
+        <div id="m-frozen-banner" class="m-frozen-banner hidden">
+          <span id="m-frozen-text">已暂停对外发送 · 仅支持查看与修改草稿</span>
+          <button type="button" id="m-btn-unfreeze">恢复发送</button>
+        </div>
+
+        <!-- Contextual Native Mobile Navigation Header (Mec Stage Header on Tab 1; Workspace Header on Tabs 2-4) -->
+        <header id="m-top-nav" class="m-top-nav"></header>
+
+        <!-- Slim Edge-to-Edge Situational HUD & CLI Runtime Strip (Pinned Chrome, NOT a card in chat) -->
+        <section id="m-hud-strip" class="m-hud-strip" aria-label="实时态势与运行时速览"></section>
+
+        <!-- Active Tab Viewport -->
+        <div id="m-viewport" class="m-viewport"></div>
+
+        <!-- Slide-Over Left Directory Drawer (iOS ChatGPT/Claude/Lark style 276px Inbox & Session Switcher) -->
+        <div id="m-drawer-backdrop" class="m-drawer-backdrop hidden">
+          <aside id="m-drawer" class="m-drawer" aria-label="全局导航与飞书会话目录"></aside>
+        </div>
+
+        <!-- Sticky Super Omnibar (visible on Tab 1 Mec) -->
+        <div id="m-omnibar-dock" class="m-omnibar-dock"></div>
+
+        <!-- 5-Second Outbound Undo Toast -->
+        <div id="m-undo-toast" class="m-undo-toast hidden">
+          <div class="m-undo-row">
+            <span id="m-undo-text" class="m-undo-text"></span>
+            <button type="button" id="m-undo-btn" class="m-undo-btn">撤回</button>
+          </div>
+          <div class="m-undo-track"><div id="m-undo-bar" class="m-undo-fill"></div></div>
+        </div>
+
+        <!-- Micro Toast -->
+        <div id="m-toast" class="m-toast hidden"></div>
+
+        <!-- Slide-Up Bottom Sheet Container (Episode Detail / Newspaper / PTY / Theme Picker / Brain) -->
+        <div id="m-sheet-backdrop" class="m-sheet-backdrop hidden">
+          <div id="m-sheet" class="m-sheet" role="dialog" aria-modal="true"></div>
+        </div>
+
+        <!-- Thumb-Zone 4-Tab Bar (#1 Mec, #2 待办/Tasks, #3 运行环境/Runtimes, #4 我/Me) -->
+        <nav id="m-tabbar" class="m-tabbar" aria-label="主导航">
+          <button type="button" data-mtab="chief" class="m-tab active">
+            <span class="m-tab-ico" id="m-tab-mec-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>
+            </span>
+            <span class="m-tab-lbl" id="m-tab-mec-lbl">Mec</span>
+          </button>
+          <button type="button" data-mtab="desk" class="m-tab">
+            <span class="m-tab-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 12h6l2 3h2l2-3h6"/></svg>
+              <span id="m-badge-desk" class="m-tab-badge hidden"></span>
+            </span>
+            <span class="m-tab-lbl" id="m-tab-desk-lbl">待办</span>
+          </button>
+          <button type="button" data-mtab="runtime" class="m-tab">
+            <span class="m-tab-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <span id="m-badge-rt" class="m-tab-badge warn hidden"></span>
+            </span>
+            <span class="m-tab-lbl" id="m-tab-rt-lbl">运行环境</span>
+          </button>
+          <button type="button" data-mtab="me" class="m-tab">
+            <span class="m-tab-ico">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+            </span>
+            <span class="m-tab-lbl" id="m-tab-me-lbl">我</span>
+          </button>
+        </nav>
+
+        <div class="m-home-indicator" aria-hidden="true"></div>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="/mobile.js"></script>
+</body>
+</html>

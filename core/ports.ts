@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
-import type { Change, Conversation, Freshness, Obligation, Observation, Op, Participant, Ref } from './domain.ts'
+import type { Change, Conversation, Freshness, Initiative, Obligation, Observation, Op, Participant, Ref, SendMode } from './domain.ts'
 import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
 
 export type { Clock } from './clock.ts'
@@ -63,10 +63,26 @@ export type ResponsibilityFact = {
   category: Obligation['category']
 }
 
+export interface ProjectedObligation {
+  readonly phase: 'pending_me' | 'waiting_other' | 'released' | 'done'
+  readonly direction?: 'i_owe' | 'owed_to_me' | 'waiting_on'
+  readonly revision: number
+  readonly reopenAt?: number
+  readonly policy: string
+  readonly conclusion: string
+  readonly conclusionEn?: string
+  readonly resolutionScope?: 'personal-step' | 'final-instance'
+  readonly category: Obligation['category']
+  readonly entityKey?: string
+  readonly stream?: string
+  readonly staleAfterMs?: number
+}
+
 export interface Capability {
   /** Reads labels from archives created before responsibilities had bilingual conclusions. */
   legacyConclusionEn?(value:string):string | undefined
   responsibility?(item: Observation): ResponsibilityFact | null
+  projectObligation?(entity: Observation, selfId: string, prev?: Obligation | null): ProjectedObligation | null
   descriptor: { name: string, entityTypes: string[], queries: DiscoveryQuery[], enabled?: boolean, lookupRoutes?: EntityLookupRoute[],
     evidence?: EvidenceContract[], aclScope?: 'shared' | 'owner', schedulable?: boolean }
   authorizeEvidence?(subject: EvidenceSubject): Promise<BusinessGrant | null>
@@ -77,6 +93,41 @@ export interface Capability {
   discoverKeys?(query:string,scope:{owner:string,project:string,nativeIdPrefix?:string}):Promise<string[]>
   discover(queryName: string): Promise<Observation[]>
   get(entityKey: string): Promise<Observation>
+}
+
+export interface EvaluateToolCallInput {
+  owner: string
+  tool: string
+  args?: Record<string, unknown>
+  toolKind?: string
+  cwd?: string
+  targetUrl?: string
+  connector?: string
+  category?: string
+  site?: string
+  scopeChain?: readonly string[]
+  taintTags?: readonly string[]
+  redLines?: readonly { code: string; reason?: string; refs?: readonly string[] }[]
+  redLineInput?: Record<string, unknown>
+}
+
+export interface ToolGateVerdict {
+  decision: 'deny' | 'require_approval' | 'always_allow'
+  reason: string
+  matchedRules: readonly unknown[]
+  winningScopeLevel?: 'deny' | 'site' | 'tool' | 'connector' | 'category'
+  redLines: readonly { code: string; reason?: string; refs?: readonly string[] }[]
+  taintNarrowed: boolean
+  effectiveSendMode: SendMode
+  dials?: {
+    sendMode: { value: SendMode; source: string; revision: number }
+    initiative: { value: Initiative; source: string; revision: number }
+    allowAuto60s: { value: boolean; source: string; revision: number }
+  }
+}
+
+export interface PolicyGatePort {
+  evaluateToolCall(input: EvaluateToolCallInput): ToolGateVerdict
 }
 export interface ModelRequest<T> {
   purpose:'classify'|'knowledge'|'chief'|'draft'|'rule'

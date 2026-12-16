@@ -14,11 +14,11 @@ export function expandHome(inputPath: string): string {
 }
 
 export function getDefaultStateDir(): string {
-  const fromEnv = process.env.AIU_SPY_HOME;
+  const fromEnv = process.env.SUPAMEC_HOME;
   if (fromEnv && fromEnv.trim().length > 0) {
     return expandHome(fromEnv.trim());
   }
-  return join(homedir(), '.aiu-spy');
+  return join(homedir(), '.supamec');
 }
 
 const MitigationSchema = z.object({
@@ -64,7 +64,7 @@ export const ReposConfigSchema = z.object({
   defaults: z
     .object({
       base_branch: z.string().default('main'),
-      worktree_root: z.string().default('~/.aiu-spy/worktrees'),
+      worktree_root: z.string().default('~/.supamec/worktrees'),
       // P0-05: hard maximum of 2 repair rounds per master plan reliability invariant
       max_fix_rounds: z.number().int().min(1).max(2).default(2),
       stall_timeout_s: z.number().int().positive().default(300),
@@ -95,7 +95,7 @@ export const TriggersConfigSchema = z.object({
     .default({}),
   feishu: z
     .object({
-      app_profile: z.string().default('aiu-spy'),
+      app_profile: z.string().default('supamec'),
       self_user_id: z.string().optional(),
       poll_interval_s: z.number().positive().default(20),
       at_me_sweep_s: z.number().positive().default(120),

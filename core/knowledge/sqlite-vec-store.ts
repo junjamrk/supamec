@@ -15,6 +15,14 @@ import {
 
 export const DEFAULT_EMBEDDING_DIMS = 128
 
+export type WikilinkRelation = 'supersedes' | 'owns' | 'depends_on' | 'decided_by' | 'related'
+
+export interface TypedWikilink {
+  slug: string
+  relationType: WikilinkRelation
+  weight: number
+}
+
 export interface KBIndexDocument {
   slug: string
   title: string
@@ -25,6 +33,7 @@ export interface KBIndexDocument {
   sensitivity: SensitivityLevel
   sourceRef: string
   wikilinks: readonly string[]
+  typedWikilinks?: readonly TypedWikilink[]
   frontmatter?: Record<string, unknown>
   updatedAt: number
 }
@@ -90,9 +99,62 @@ function makeExcerpt(compiledTruth: string, body: string, query: string): string
   return lines.slice(0, 3).join(' ').slice(0, 260)
 }
 
+function extractFrontmatterStringList(frontmatter: Record<string, unknown> | undefined, keys: readonly string[]): string[] {
+  if (!frontmatter) return []
+  const out: string[] = []
+  for (const k of keys) {
+    const raw = frontmatter[k]
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const s = String(item ?? '').trim()
+        if (s) out.push(s)
+      }
+    } else if (typeof raw === 'string' && raw.trim()) {
+      const cleaned = raw.trim().replace(/^\[|\]$/gu, '')
+      for (const part of cleaned.split(/[,;\n]+/u)) {
+        const s = part.trim().replace(/^["']|["']$/gu, '')
+        if (s) out.push(s)
+      }
+    }
+  }
+  return [...new Set(out)]
+}
+
+function extractAliasesQueriesText(frontmatter: Record<string, unknown> | undefined): string {
+  return extractFrontmatterStringList(frontmatter, [
+    'aliases',
+    'bilingual_terms',
+    'bilingualTerms',
+    'queries',
+    'tags',
+  ]).join(' ')
+}
+
+function extractFactsTableText(compiledTruth: string): string {
+  const lines = compiledTruth.split(/\r?\n/u)
+  const factLines: string[] = []
+  let inFencedFacts = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (/^```(?:facts|takes|table)/iu.test(trimmed)) {
+      inFencedFacts = true
+      continue
+    }
+    if (inFencedFacts && trimmed.startsWith('```')) {
+      inFencedFacts = false
+      continue
+    }
+    if (inFencedFacts || (/^\|.*\|$/u.test(trimmed) && !/^\|[\s:-]+\|$/u.test(trimmed))) {
+      factLines.push(trimmed)
+    }
+  }
+  return factLines.join(' ')
+}
+
 function computeDocHash(doc: KBIndexDocument, trustTag: TrustTag, sensitivity: SensitivityLevel, wikilinks: readonly string[]): string {
+  const aliasesQueries = extractAliasesQueriesText(doc.frontmatter)
   return createHash('sha256')
-    .update(JSON.stringify([doc.slug.trim(), doc.title, doc.compiledTruth, doc.timeline, doc.body, trustTag, sensitivity, wikilinks]))
+    .update(JSON.stringify([doc.slug.trim(), doc.title, aliasesQueries, doc.compiledTruth, doc.timeline, doc.body, trustTag, sensitivity, wikilinks]))
     .digest('hex')
 }
 
@@ -163,10 +225,19 @@ export class SqliteVecStore {
       CREATE TABLE IF NOT EXISTS kb_links (
         from_slug TEXT NOT NULL,
         to_slug TEXT NOT NULL,
+        relation_type TEXT NOT NULL DEFAULT 'related',
+        weight REAL NOT NULL DEFAULT 0.4,
         PRIMARY KEY (from_slug, to_slug)
       );
       CREATE INDEX IF NOT EXISTS kb_links_to ON kb_links(to_slug);
     `)
+    const linkCols = new Set(this.db.prepare('PRAGMA table_info(kb_links)').all().map(r => String(r.name)))
+    if (!linkCols.has('relation_type')) {
+      this.db.exec("ALTER TABLE kb_links ADD COLUMN relation_type TEXT NOT NULL DEFAULT 'related'")
+    }
+    if (!linkCols.has('weight')) {
+      this.db.exec('ALTER TABLE kb_links ADD COLUMN weight REAL NOT NULL DEFAULT 0.4')
+    }
     this.db.exec('PRAGMA foreign_keys=ON')
 
     const existingBrain = this.db.prepare("SELECT value FROM kb_meta WHERE key = 'brain'").get() as { value?: string } | undefined
@@ -243,19 +314,37 @@ export class SqliteVecStore {
         doc.updatedAt,
       )
 
+      const aliasesQueries = extractAliasesQueriesText(frontmatter)
+      const factsTable = extractFactsTableText(doc.compiledTruth)
       this.fts.indexDocument({
         docId,
         slug,
         title: doc.title,
+        aliasesQueries,
         compiledTruth: doc.compiledTruth,
+        factsTable,
+        bodyTimeline: doc.timeline || doc.body,
         body: doc.body,
+        contentHash,
         updatedAt: doc.updatedAt,
       })
 
       this.db.prepare('DELETE FROM kb_links WHERE from_slug = ?').run(slug)
-      const insertLink = this.db.prepare('INSERT OR IGNORE INTO kb_links(from_slug, to_slug) VALUES (?, ?)')
-      for (const target of wikilinks) {
-        insertLink.run(slug, target)
+      const insertLink = this.db.prepare(`
+        INSERT INTO kb_links(from_slug, to_slug, relation_type, weight)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(from_slug, to_slug) DO UPDATE SET
+          relation_type = excluded.relation_type,
+          weight = GREATEST_OR_MAX
+      `.replace('GREATEST_OR_MAX', 'MAX(kb_links.weight, excluded.weight)'))
+      if (doc.typedWikilinks && doc.typedWikilinks.length > 0) {
+        for (const tl of doc.typedWikilinks) {
+          insertLink.run(slug, tl.slug, tl.relationType, tl.weight)
+        }
+      } else {
+        for (const target of wikilinks) {
+          insertLink.run(slug, target, 'related', 0.4)
+        }
       }
     })
   }
@@ -302,17 +391,16 @@ export class SqliteVecStore {
     return this.rowToHit(row, { score: 1, lexicalScore: 1, vectorScore: 0, graphBoost: 0 }, '')
   }
 
-  list(opts: { maxSensitivity?: SensitivityLevel, isExternalCaller?: boolean } = {}): KBSearchHit[] {
-    const rows = this.db.prepare('SELECT * FROM kb_docs ORDER BY updated_at DESC, slug ASC').all()
-    const out: KBSearchHit[] = []
-    for (const row of rows) {
-      const sens = normalizeSensitivity(row.sensitivity)
-      if (!canAccessBrainSensitivity(sens, opts.maxSensitivity ?? 'l4', opts.isExternalCaller ?? false)) {
-        continue
-      }
-      out.push(this.rowToHit(row, { score: 1, lexicalScore: 0, vectorScore: 0, graphBoost: 0 }, ''))
-    }
-    return out
+  list(opts: { maxSensitivity?: SensitivityLevel, isExternalCaller?: boolean, limit?: number } = {}): KBSearchHit[] {
+    const maxSens = opts.isExternalCaller ? 'normal' : (opts.maxSensitivity ?? 'l4')
+    const sensClause = maxSens === 'normal'
+      ? "sensitivity = 'normal'"
+      : maxSens === 'unknown'
+        ? "sensitivity != 'l4'"
+        : '1=1'
+    const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit ?? 500)))
+    const rows = this.db.prepare(`SELECT * FROM kb_docs WHERE ${sensClause} ORDER BY updated_at DESC, slug ASC LIMIT ?`).all(limit)
+    return rows.map(row => this.rowToHit(row, { score: 1, lexicalScore: 0, vectorScore: 0, graphBoost: 0 }, ''))
   }
 
   search(queryInput: KBSearchQuery, _precomputedQueryEmbedding?: Float32Array | number[]): KBSearchHit[] {
@@ -323,27 +411,66 @@ export class SqliteVecStore {
     const allowedTags = queryInput.includeTrustTags ? new Set(queryInput.includeTrustTags) : null
     if (!query) return []
 
-    const allRows = this.db.prepare('SELECT * FROM kb_docs').all()
+    const sensClause = isExternalCaller || maxSensitivity === 'normal'
+      ? "sensitivity = 'normal'"
+      : maxSensitivity === 'unknown'
+        ? "sensitivity != 'l4'"
+        : '1=1'
+
+    // Indexed FTS5 BM25F search (NO `SELECT * FROM kb_docs` full-table scan!)
+    const ftsOrHits = this.fts.search(query, { limit: Math.max(limit * 4, 48), mode: 'OR' })
+    const ftsAndHits = this.fts.search(query, { limit: Math.max(limit * 2, 24), mode: 'AND' })
+    const ftsScores = new Map<string, number>()
+    for (const hit of ftsOrHits) {
+      ftsScores.set(hit.docId, hit.rankScore)
+    }
+    for (const hit of ftsAndHits) {
+      ftsScores.set(hit.docId, Math.max(ftsScores.get(hit.docId) ?? 0, hit.rankScore * 1.25))
+    }
+
     const rowById = new Map<string, Record<string, unknown>>()
     const rowBySlug = new Map<string, Record<string, unknown>>()
-    for (const row of allRows) {
-      const sens = normalizeSensitivity(row.sensitivity)
-      if (!canAccessBrainSensitivity(sens, maxSensitivity, isExternalCaller)) continue
-      const trust = normalizeTrustTag(row.trust_tag)
-      if (allowedTags && !allowedTags.has(trust)) continue
-      const docId = String(row.doc_id)
-      const slug = String(row.slug)
-      rowById.set(docId, row)
-      rowBySlug.set(slug, row)
-    }
-    if (rowById.size === 0) return []
 
-    const ftsScores = new Map<string, number>()
-    for (const hit of this.fts.search(query, { limit: 50, mode: 'OR' })) {
-      if (rowById.has(hit.docId)) {
-        ftsScores.set(hit.docId, hit.rankScore)
+    const fetchRowsByDocIds = (docIds: readonly string[]) => {
+      if (docIds.length === 0) return
+      const placeholders = docIds.map(() => '?').join(', ')
+      const rows = this.db.prepare(`
+        SELECT * FROM kb_docs
+        WHERE doc_id IN (${placeholders}) AND ${sensClause}
+      `).all(...docIds)
+      for (const row of rows) {
+        const trust = normalizeTrustTag(row.trust_tag)
+        if (allowedTags && !allowedTags.has(trust)) continue
+        const docId = String(row.doc_id)
+        const slug = String(row.slug)
+        rowById.set(docId, row)
+        rowBySlug.set(slug, row)
       }
     }
+
+    fetchRowsByDocIds([...ftsScores.keys()])
+
+    // Targeted SQL fallback ONLY when FTS yields fewer than `limit` candidates (e.g., exact slug or short substring)
+    if (rowById.size < limit) {
+      const likePattern = `%${query.toLowerCase()}%`
+      const fallbackRows = this.db.prepare(`
+        SELECT * FROM kb_docs
+        WHERE ${sensClause}
+          AND (lower(slug) LIKE ? OR lower(title) LIKE ?)
+        ORDER BY updated_at DESC
+        LIMIT ?
+      `).all(likePattern, likePattern, Math.max(limit, 12))
+      for (const row of fallbackRows) {
+        const trust = normalizeTrustTag(row.trust_tag)
+        if (allowedTags && !allowedTags.has(trust)) continue
+        const docId = String(row.doc_id)
+        const slug = String(row.slug)
+        rowById.set(docId, row)
+        rowBySlug.set(slug, row)
+      }
+    }
+
+    if (rowById.size === 0) return []
 
     const lexicalScores = new Map<string, number>()
     const queryTokens = [...new Set(
@@ -357,15 +484,17 @@ export class SqliteVecStore {
       const title = String(row.title).toLowerCase()
       const truth = String(row.compiled_truth).toLowerCase()
       const body = String(row.body).toLowerCase()
+      const fmRaw = String(row.frontmatter_json ?? '{}').toLowerCase()
       let bonus = 0
       if (slug.includes(lowerQuery)) bonus += 1.5
       if (title.includes(lowerQuery)) bonus += 1.2
+      if (fmRaw.includes(lowerQuery)) bonus += 1.1
       if (truth.includes(lowerQuery)) bonus += 1.0
       if (body.includes(lowerQuery)) bonus += 0.6
       if (queryTokens.length > 0) {
         let matchedTokens = 0
         for (const tok of queryTokens) {
-          if (title.includes(tok) || truth.includes(tok) || slug.includes(tok)) {
+          if (title.includes(tok) || truth.includes(tok) || slug.includes(tok) || fmRaw.includes(tok)) {
             matchedTokens += 1.2
           } else if (body.includes(tok)) {
             matchedTokens += 0.7
@@ -380,8 +509,8 @@ export class SqliteVecStore {
       }
     }
 
-    // RRF (k = 60) across FTS5 BM25 and exact/CJK lexical rankings
-    const ftsRanked = [...ftsScores.entries()].sort((a, b) => b[1] - a[1])
+    // RRF (k = 60) across FTS5 BM25F and exact/CJK lexical rankings
+    const ftsRanked = [...ftsScores.entries()].filter(([id]) => rowById.has(id)).sort((a, b) => b[1] - a[1])
     const lexRanked = [...lexicalScores.entries()].sort((a, b) => b[1] - a[1])
     const rrfK = 60
     const rrfScores = new Map<string, number>()
@@ -392,29 +521,52 @@ export class SqliteVecStore {
       rrfScores.set(docId, (rrfScores.get(docId) ?? 0) + 1 / (rrfK + idx + 1))
     })
 
-    // 1-hop [[wikilink]] graph expansion from top-3 seeds
+    // Typed [[wikilink]] graph expansion from top-5 seeds (fetching linked docs by slug in SQL)
     const graphBoosts = new Map<string, number>()
     if (queryInput.includeGraphExpansion !== false) {
       const seeds = [...rrfScores.entries()]
         .sort((a, b) => b[1] - a[1])
-        .slice(0, 3)
+        .slice(0, 5)
         .map(([docId]) => String(rowById.get(docId)?.slug ?? ''))
         .filter(Boolean)
 
-      const linkStmt = this.db.prepare(`
-        SELECT to_slug AS linked FROM kb_links WHERE from_slug = ?
-        UNION
-        SELECT from_slug AS linked FROM kb_links WHERE to_slug = ?
-      `)
-      for (const seedSlug of seeds) {
-        const linkedRows = linkStmt.all(seedSlug, seedSlug)
-        for (const lr of linkedRows) {
-          const targetSlug = String(lr.linked)
+      if (seeds.length > 0) {
+        const linkStmt = this.db.prepare(`
+          SELECT to_slug AS linked, weight FROM kb_links WHERE from_slug = ?
+          UNION ALL
+          SELECT from_slug AS linked, weight * 0.75 AS weight FROM kb_links WHERE to_slug = ?
+        `)
+        const candidateLinkedWeights = new Map<string, number>()
+        for (const seedSlug of seeds) {
+          const linkedRows = linkStmt.all(seedSlug, seedSlug) as Array<{ linked: string, weight?: number }>
+          for (const lr of linkedRows) {
+            const targetSlug = String(lr.linked)
+            const w = Number(lr.weight ?? 0.4)
+            candidateLinkedWeights.set(targetSlug, Math.max(candidateLinkedWeights.get(targetSlug) ?? 0, w))
+          }
+        }
+
+        const missingSlugs = [...candidateLinkedWeights.keys()].filter(s => !rowBySlug.has(s))
+        if (missingSlugs.length > 0) {
+          const placeholders = missingSlugs.map(() => '?').join(', ')
+          const linkedDocRows = this.db.prepare(`
+            SELECT * FROM kb_docs
+            WHERE slug IN (${placeholders}) AND ${sensClause}
+          `).all(...missingSlugs)
+          for (const row of linkedDocRows) {
+            const trust = normalizeTrustTag(row.trust_tag)
+            if (allowedTags && !allowedTags.has(trust)) continue
+            rowById.set(String(row.doc_id), row)
+            rowBySlug.set(String(row.slug), row)
+          }
+        }
+
+        for (const [targetSlug, w] of candidateLinkedWeights.entries()) {
           const targetRow = rowBySlug.get(targetSlug)
           if (!targetRow) continue
           const targetId = String(targetRow.doc_id)
-          const currentBoost = graphBoosts.get(targetId) ?? 0
-          graphBoosts.set(targetId, Math.max(currentBoost, 0.015))
+          const boost = 0.015 * Math.max(0.4, w)
+          graphBoosts.set(targetId, Math.max(graphBoosts.get(targetId) ?? 0, boost))
         }
       }
     }

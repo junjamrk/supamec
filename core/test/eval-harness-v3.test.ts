@@ -21,7 +21,7 @@ import {
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { Store } from '../storage/store.ts'
 import {
   computeLexicalSimilarityV3,
@@ -307,7 +307,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.ok(bundle.obligations.some(o => o.id === 'ob_dream_1'))
     assert.ok(bundle.harnessTrajectories.length >= 2)
 
-    const prevEnvDisabled = process.env.AIU_NETWORK_DISABLED
+    const prevEnvDisabled = process.env.SUPAMEC_NETWORK_DISABLED
     const dream = new DreamEngine({
       store,
       dualBrain: router.dualBrain,
@@ -330,7 +330,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     // L1 Session-end: lightweight Reflector emits 1-3 atomic deltas + session->commit anchor
     nowMs += 60_000
     const l1Model: ChatModelPort & { firstParty?: boolean } = {
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       firstParty: true,
       async turn(req) {
         assert.equal(req.tools.length, 0)
@@ -345,7 +345,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
           }),
           toolCalls: [],
           usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 20, totalTokens: 40 },
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 2,
         }
       },
@@ -380,7 +380,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
 
     const seenBrains: string[] = []
     const dualModel: ChatModelPort & { firstParty?: boolean } = {
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       firstParty: true,
       async turn(req) {
         const firstMsg = req.messages[0]!
@@ -397,7 +397,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
             }),
             toolCalls: [],
             usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 1,
           }
         }
@@ -409,7 +409,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
           }),
           toolCalls: [],
           usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 1,
         }
       },
@@ -426,7 +426,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.equal(nightRes.private.run?.status, 'committed')
     assert.match(nightRes.morningNote, /^昨晚更新 \d+ 页 · \[看 diff\] \[逐项保留\/一键撤销\]$/)
     assert.equal(formatMorningNoteSummary({ pagesUpdated: 2 }), '昨晚更新 2 页 · [看 diff] [逐项保留/一键撤销]')
-    assert.equal(process.env.AIU_NETWORK_DISABLED, prevEnvDisabled)
+    assert.equal(process.env.SUPAMEC_NETWORK_DISABLED, prevEnvDisabled)
 
     // L3 Weekly: Orca Tidy-up (merge/retire/demote) + decay_tier expiration + ARCHIVE.md + SKILL.md candidate distillation
     await router.dualBrain.writePage({
@@ -590,7 +590,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       owner: OWNER,
       brain: 'work',
       pageSlug: 'arch/canary-gate',
-      codeAnchor: 'aiu-spy@main:src/limiter.ts#enforceRateLimit:L1-L3',
+      codeAnchor: 'supamec@main:src/limiter.ts#enforceRateLimit:L1-L3',
       discourseRef: 'feishu:msg/om_lim_1',
       quote: 'enforceRateLimit caps tenant traffic at 250 req/min',
       workspaceRoot: repoRoot,

@@ -120,7 +120,7 @@ describe('Delegation Control Plane, Causal Settlement & Local-First Session View
   });
 
   it('never settles a newer clue when an older historical self-reply is replayed out-of-order, and reopens on self-recall', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-causal-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-causal-'));
     const twin = new TwinV1Service({ stateDir });
     try {
       const sessionKey = 'lark:7135069600095010820';
@@ -218,7 +218,7 @@ describe('Delegation Control Plane, Causal Settlement & Local-First Session View
   });
 
   it('auto-heals time-inverted clues on startup', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-heal-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-heal-'));
     const now = Date.now();
     const twin1 = new TwinV1Service({ stateDir });
     const out = await twin1.ingestInboundFeishu({
@@ -258,7 +258,7 @@ describe('Delegation Control Plane, Causal Settlement & Local-First Session View
   });
 
   it('delegates wangqixuan via Pinyin, pins to rail with AUTO/BYPASS, stages 15s proactive reply, and pauses on human intervention', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-delegate-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-delegate-'));
     const spyDb = new SpyDb(':memory:');
     const sessionKey = 'lark:7135069600095010820';
     const now = Date.now();
@@ -400,7 +400,7 @@ describe('Delegation Control Plane, Causal Settlement & Local-First Session View
   });
 
   it('serves GET /api/v1/sessions/:key from local SQLite in <50ms without waiting on slow network sync and with zero 张三 data', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-localfirst-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-localfirst-'));
     const spyDb = new SpyDb(':memory:');
     const sessionKey = 'lark:7135069600095010820';
     const now = Date.now();

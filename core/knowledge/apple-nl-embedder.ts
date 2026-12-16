@@ -30,7 +30,7 @@ export interface AppleNlEmbedderOptions {
 }
 
 export function defaultNlEmbedBinaryPath(stateDir?: string): string {
-  const root = stateDir ?? join(homedir(), '.aiu-spy', 'v2')
+  const root = stateDir ?? join(homedir(), '.supamec', 'v2')
   return join(root, 'bin', 'nl-embed')
 }
 

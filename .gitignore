@@ -1,11 +1,11 @@
 node_modules/
 /dist/
-clients/pachat-lark/dist/
+clients/supamec-mac/dist/
 engine/dist/
 mac/.build/
 mac/.swiftpm/
 mac/dist/
-launchd/com.aiu-spy.engine.plist
+launchd/com.supamec.engine.plist
 ear/.venv/
 ear/__pycache__/
 ear/tests/__pycache__/

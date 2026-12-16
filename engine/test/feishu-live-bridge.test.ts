@@ -139,7 +139,7 @@ async function callRuntimeV1Raw(
 
 describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtime)', () => {
   it('routes real incoming Feishu messages (DM & @me) into TwinV1 Clues, exposes real sessions via /api/v1/bootstrap, sends outbound Feishu replies, and auto-clears on self reply', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-live-feishu-bridge-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-live-feishu-bridge-'));
     const sentCommands: Array<{ bin: string; args: string[] }> = [];
 
     const mockCmd: CommandRunner = {
@@ -398,7 +398,7 @@ describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtim
       const devRes = await callRuntimeV1(runtime, 'GET', '/api/v1/partner/dev');
       assert.equal(devRes.status, 200);
       const repos = (devRes.json.repos as Array<{ id: string }>) ?? [];
-      assert.ok(repos.some((r) => r.id === 'aiu-spy'), 'aiu-spy workspace repo must be pre-registered');
+      assert.ok(repos.some((r) => r.id === 'supamec'), 'supamec workspace repo must be pre-registered');
     } finally {
       await runtime.stop();
       rmSync(tmp, { recursive: true, force: true });
@@ -406,7 +406,7 @@ describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtim
   });
 
   it('unifies duplicate 陈祺悦 sessions, serves Feishu images via /api/v1/feishu/image/:key, surfaces oc_59cb3ca05295ad28820479f40fd8136c SOC bugs, and enforces 10-day myActivityAt sorting + More cleanup', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-feishu-canonical-soc-img-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-feishu-canonical-soc-img-'));
     const fixedNow = 1_796_200_000_000;
     const downloadCalls: Array<{ args: string[]; cwd?: string }> = [];
 
@@ -538,7 +538,7 @@ describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtim
           sender_id: 'cli_soc_bot',
           sender_name: 'SOC漏洞工单机器人',
           sender_type: 'bot',
-          text: '【SOC漏洞工单】接口鉴权绕过缺陷待修复 https://meego.feishu.cn/aiu/issue/detail/998877 [Image: img_v3_jpeg_soc_01]',
+          text: '【SOC漏洞工单】接口鉴权绕过缺陷待修复 https://meego.feishu.cn/supamec/issue/detail/998877 [Image: img_v3_jpeg_soc_01]',
           create_time: socBugTime,
           is_at_me: false,
         },
@@ -669,7 +669,7 @@ describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtim
       );
       assert.ok(socClue, 'SOC bug message must trigger a first-class Clue even from bot in unnamed oc_ chat');
       assert.equal(socClue!.isSocBug, true);
-      assert.equal(socClue!.bugTicketUrl, 'https://meego.feishu.cn/aiu/issue/detail/998877');
+      assert.equal(socClue!.bugTicketUrl, 'https://meego.feishu.cn/supamec/issue/detail/998877');
 
       // Check ④: Strict `myActivityAt DESC` ordering in `recentFeishuSessions` (<=10d) vs `moreFeishuSessions`!
       assert.deepEqual(
@@ -833,7 +833,7 @@ describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtim
   });
 
   it('quarantines corporate bot P2P notifications (飞连 VPN / Database Alarm / 任务创建提醒 / @Oncall助手), syncs cold oc_ chats on demand, and attaches sourceRefs + recommendedActions to Chief stream', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-bot-quarantine-chief-refs-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-bot-quarantine-chief-refs-'));
     const fixedNow = 1_796_210_000_000;
 
     const mockCmd: CommandRunner = {
@@ -1069,7 +1069,7 @@ describe('Live Feishu -> Spy Digital Twin v1 End-to-End Bridge (`main.ts` Runtim
   });
 
   it('Module D Adversarial E2E: blocks phantom 分身代发 without receipt + retries cleanly, resolves group member roster without merging same-title groups, and auto-reconciles 👌 reactions + external DM follow-ups via Live Epistemic Probes', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-module-d-adversarial-e2e-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-module-d-adversarial-e2e-'));
     const fixedNow = 1_796_250_000_000;
     let allowOutboundSend = false;
 

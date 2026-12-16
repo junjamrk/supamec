@@ -191,7 +191,7 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
           <span className="flex items-center gap-1.5 shrink-0">
             {hasUnread ? (
               <span
-                title={`${session.badgeLabel} 条待你拍板事项`}
+                title={`${session.badgeLabel} 条待你确认事项`}
                 className="font-mono text-[10px] tabular-nums px-1.5 py-0.2 rounded-full bg-mint-ink/14 dark:bg-calibrated-mint/16 text-mint-ink dark:text-calibrated-mint font-medium"
               >
                 {session.badgeLabel}
@@ -411,7 +411,7 @@ export const SidebarRail: React.FC<SidebarRailProps> = ({
                               key={mission?.leaseState}
                               className="badge-flip-enter font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-amber-ink/14 dark:bg-safety-amber/18 border border-amber-ink/30 dark:border-safety-amber/35 text-amber-ink dark:text-safety-amber shrink-0"
                             >
-                              {mission?.leaseState === 'paused_by_self' ? '本人接手' : '待拍板'}
+                              {mission?.leaseState === 'paused_by_self' ? '本人接手' : '待处理'}
                             </span>
                           ) : resolvedTier === 'bypass' ? (
                             <span

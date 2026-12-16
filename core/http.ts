@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { ChatWorker } from './derive/chat-worker.ts'
 import { PersonalLedger } from './personal-ledger.ts'
@@ -14,14 +14,16 @@ import type { Capabilities } from './capabilities.ts'
 import type { SourceRunner } from './sources.ts'
 import type { Store } from './storage/store.ts'
 import type { Clock } from './clock.ts'
+import { createCoreMcpHttpHandler, isLoopbackAddress, type CoreMcpHttpHandler } from './mcp/server.ts'
 import { MessageContextAPI } from './message-context-api.ts'
 import type { CardSource } from './watch/card-source.ts'
 import { InboxEvents } from './notifications/events.ts'
+import { isValidCsrfOrigin, isValidLocalHostHeader } from './security/http-csrf.ts'
 import { verifySessionToken } from './security/session-token.ts'
 import { handleSuperAgentRoute, type SuperAgentApiDeps } from './super-agent-api.ts'
 
 function extractHttpToken(req: IncomingMessage): string | undefined {
-  const direct = req.headers['x-aiu-token']
+  const direct = req.headers['x-supamec-token']
   if (typeof direct === 'string' && direct.trim()) return direct.trim()
   if (Array.isArray(direct) && direct[0]?.trim()) return direct[0].trim()
   const auth = req.headers.authorization
@@ -68,15 +70,73 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
   const clients = new Set<ServerResponse>()
   const inboxEvents = new InboxEvents()
   const active = new Set<Promise<void>>()
+  const mcpToken = superDeps.mcpToken?.trim() || superDeps.authToken?.trim() || personal?.token?.trim() || randomBytes(24).toString('hex')
+  let mcpHandler: CoreMcpHttpHandler | null = null
+  const getMcpHandler = (): CoreMcpHttpHandler => {
+    if (!mcpHandler) {
+      mcpHandler = createCoreMcpHttpHandler({
+        owner: superDeps.owner ?? personal?.owner ?? 'owner',
+        store,
+        clock,
+        ledger,
+        caps,
+        outboundGate: superDeps.outboundGate,
+        defaultProject: superDeps.defaultProject,
+        grantVersion: superDeps.grantVersion,
+        dualBrain: superDeps.memoryRouter?.dualBrain ?? superDeps.dualBrain,
+        memoryRouter: superDeps.memoryRouter,
+        harness: superDeps.harness,
+        skillLoader: superDeps.skillLoader,
+        policyGate: superDeps.policyGate,
+        extendedTools: Boolean(superDeps.harness),
+        token: mcpToken,
+        allowNonLoopback: true,
+        nowMs: () => clock.now().getTime(),
+      })
+    }
+    return mcpHandler
+  }
   async function route(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const path = url.pathname.split('/').map(decode)
+    if (path[1] === 'mcp' && path.length === 2) {
+      if (!isValidLocalHostHeader(req) || !isValidCsrfOrigin(req)) {
+        return json(res, schema.error, { error: 'Forbidden' }, 403)
+      }
+      const remoteAddr = req.socket?.remoteAddress
+      if (remoteAddr !== undefined && !isLoopbackAddress(remoteAddr)) {
+        return json(res, schema.error, { error: 'Loopback address required' }, 403)
+      }
+      if (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'DELETE') {
+        return json(res, schema.error, { error: 'Method not allowed' }, 405)
+      }
+      const expectedOwnerToken = superDeps.authToken ?? personal?.token
+      const headerMcpTok = typeof req.headers['x-supamec-mcp-token'] === 'string'
+        ? req.headers['x-supamec-mcp-token'].trim()
+        : Array.isArray(req.headers['x-supamec-mcp-token'])
+          ? req.headers['x-supamec-mcp-token'][0]?.trim()
+          : undefined
+      const presentedToken = extractHttpToken(req) ?? headerMcpTok
+      const ownerMatched = timingSafeTokenEqual(presentedToken, expectedOwnerToken)
+      const mcpMatched = timingSafeTokenEqual(presentedToken, mcpToken)
+      const sessionResult = (!ownerMatched && !mcpMatched && superDeps.sessionTokenSecret && presentedToken)
+        ? verifySessionToken(presentedToken, superDeps.sessionTokenSecret, { nowSeconds: Math.floor(clock.now().getTime() / 1000) })
+        : { ok: false as const }
+      if (!ownerMatched && !mcpMatched && !sessionResult.ok) {
+        return json(res, schema.error, { error: 'Unauthorized MCP request' }, 401)
+      }
+      if ((ownerMatched || sessionResult.ok) && !mcpMatched) {
+        req.headers['x-supamec-mcp-token'] = mcpToken
+      }
+      await getMcpHandler().handler(req, res)
+      return
+    }
     if (path[1] !== 'api') return json(res, schema.error, { error: 'Not found' }, 404)
     const expectedOwnerToken = superDeps.authToken ?? personal?.token
     const requestToken = extractHttpToken(req)
     const ownerTokenMatched = timingSafeTokenEqual(requestToken, expectedOwnerToken)
-    if (ownerTokenMatched && expectedOwnerToken && req.headers['x-aiu-token'] === undefined) {
-      req.headers['x-aiu-token'] = expectedOwnerToken
+    if (ownerTokenMatched && expectedOwnerToken && req.headers['x-supamec-token'] === undefined) {
+      req.headers['x-supamec-token'] = expectedOwnerToken
     }
     const isHealth = req.method === 'GET' && url.pathname === '/api/health'
     const isWebhook = req.method === 'POST' && path[2] === 'webhooks' && path.length === 4
@@ -89,18 +149,16 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     if (authRequired && !isHealth && !isWebhook) {
       const expectedOwner = personal?.owner ?? superDeps.owner
       const sessionClaims = !ownerTokenMatched && superDeps.sessionTokenSecret && requestToken
-        ? verifySessionToken(requestToken, superDeps.sessionTokenSecret)
+        ? verifySessionToken(requestToken, superDeps.sessionTokenSecret, { db: store.rawDb })
         : null
       const sessionOk = Boolean(
         sessionClaims?.ok
         && (!expectedOwner || sessionClaims.claims.owner === expectedOwner),
       )
-      const port = req.socket.localPort
-      const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
-      if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || (!ownerTokenMatched && !sessionOk)) {
+      if (!isValidLocalHostHeader(req) || (!ownerTokenMatched && !sessionOk)) {
         return json(res, schema.error, { error: 'Forbidden' }, 403)
       }
-      if (req.method === 'POST' && req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`) {
+      if (!isValidCsrfOrigin(req)) {
         return json(res, schema.error, { error: 'Forbidden' }, 403)
       }
     }
@@ -168,7 +226,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     active.add(work)
   })
   return {
-    ledger,checkBriefing,inboxEvents,
+    ledger,checkBriefing,inboxEvents,mcpToken,
     async listen(port: number) {
       await new Promise<void>((resolve, reject) => {
         const failed = (e: Error) => { server.off('listening', ready); reject(e) }
@@ -201,6 +259,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     },
     async close() {
       inboxEvents.close()
+      if (mcpHandler) await mcpHandler.close().catch(() => {})
       for (const res of clients) res.end()
       clients.clear()
       if (server.listening) {

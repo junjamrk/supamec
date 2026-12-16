@@ -7,7 +7,7 @@ import type {
 } from '../types';
 
 export const UI_COPY = {
-  appBrand: 'AIU-SPY',
+  appBrand: 'SupaMec',
   appVersion: 'v1.0-twin',
   twinDefaultName: '分身',
   nav: {
@@ -30,11 +30,11 @@ export const UI_COPY = {
     defaultConnected: '飞书消息接入已就绪 · 私聊与 @你 消息将实时进入线索托盘',
     upgradeHintPrefix: '实时升级命令:',
     emptyTrayTitle: '飞书消息监听中',
-    emptyTrayDesc: '当前没有待你拍板的未读飞书线索；新私聊或群内 @你 会自动切出线索流到这里。',
+    emptyTrayDesc: '当前没有待你确认的未读飞书线索；新私聊或群内 @你 会自动切出线索流到这里。',
   },
   clueTray: {
     title: '待办雷达',
-    needsYouPrefix: '待拍板',
+    needsYouPrefix: '待确认',
     processingPrefix: '处理中',
     expandAll: '全部',
     collapse: '收起',
@@ -73,7 +73,7 @@ export const UI_COPY = {
     keyEnter: 'Enter',
     keyCmdEnter: '⌘↵ 发送',
     contextBudgetTag: 'Context Pack · <=2.5k tokens',
-    repoBadge: '当前仓库: aiu-spy',
+    repoBadge: '当前仓库: supamec',
   },
   session: {
     backToChief: '分身',
@@ -85,7 +85,7 @@ export const UI_COPY = {
     deltaTitle: '你上次看过之后',
     deltaDefaultWindow: 'DELTA · 14m',
     topicStateLabel: '议题状态',
-    needsDecisionTag: '待你拍板',
+    needsDecisionTag: '待你确认',
     delegatedDoneTag: '已代回',
     unfulfilledLabel: '未履约',
     countdownLabel: '代发缓冲',
@@ -95,7 +95,7 @@ export const UI_COPY = {
     amendConfirmBtn: '补发',
     cancelBtn: '取消',
     filterAll: '全部',
-    filterPendingPrefix: '待拍板 · ',
+    filterPendingPrefix: '待确认 · ',
     filterHandledPrefix: '已结清 · ',
     searchPlaceholder: '搜本会话',
     loadOlderBtn: '拉取更早飞书上下文',
@@ -113,7 +113,7 @@ export const UI_COPY = {
   },
   partner: {
     devTitle: '研发搭档',
-    devSubtitle: 'aiu-spy · codex isolated runtime',
+    devSubtitle: 'supamec · codex isolated runtime',
     shadowDisabledBadge: '影子记忆已关闭',
     worktreeCountBadge: 'main + 2 worktrees',
     trayTitle: '后台执行任务',
@@ -157,7 +157,7 @@ export const UI_COPY = {
     stage1Name: 'deepseek-v3',
     stage1Latency: '~340ms',
     stage2Tag: 'L2',
-    stage2Name: 'aiu-gpt-6.1-sol',
+    stage2Name: 'pro-gpt-6.1-sol',
     stage2Latency: '~2.1s',
     pipelineContextNote: '主动注入上下文包上限：<= 2.5k tokens（双时态有效槽位裁剪）',
     pipelinePolicyNote: '策略：fast-deep-judge 分工路由',
@@ -169,23 +169,23 @@ export const UI_COPY = {
     presenceSubtitle: '若触发百人以上大群、跨团队排期变动等红线，自动降级为手机端飞书卡片推送由你兜底决策',
     redlinesTitle: '不可逾越的四项硬性红线 (HARD-INTERCEPT)',
     redlinesBody:
-      '系统级硬红线拦截：(1) 百人以上大群或外部群禁止全自主回复；(2) 涉及资金、生产变更、线上切流比例确认必须手动拍板；(3) 跨部门新排期承诺必须确认；(4) 敏感凭证与机密材料绝不外发。',
+      '系统级硬红线拦截：(1) 百人以上大群或外部群禁止全自主回复；(2) 涉及资金、生产变更、线上切流比例确认必须手动确认；(3) 跨部门新排期承诺必须确认；(4) 敏感凭证与机密材料绝不外发。',
     groupRules: '在对话中习得的局部规则',
     rulesPrecedence: 'PRECEDENCE: 7-LEVEL_SPECIFICITY',
     rulesCountSuffix: ' 条有效规则',
     deleteRuleBtn: '删除',
     emptyRulesText: '暂无局部习得规则 · 可直接在分身对话中说「张三问进度直接回」自动生成',
     gitFootnotePrefix: '记忆实体与长期规则映射存储于本地 Git 仓库 (',
-    gitRulesPath: '~/.aiu-spy/memory/rules.md',
+    gitRulesPath: '~/.supamec/memory/rules.md',
     gitMidText: ' 与 ',
-    gitEntitiesPath: '~/.aiu-spy/memory/entities/',
+    gitEntitiesPath: '~/.supamec/memory/entities/',
     gitFootnoteSuffix: ')，可通过本地编辑器直接检视与版本回滚，不在应用内堆砌多余文件编辑器。',
   },
 } as const;
 
 export const TIER_DESCRIPTIONS: Readonly<Record<AutonomyTier, string>> = {
-  strict: '所有推断草稿均强制置于线索托盘手动拍板，不触发任何自动代发。适合重大变更与敏感上线窗口。',
-  default: '待拍板事项先生成草稿放入线索托盘待确认；常规已习得应答走 60s 缓冲倒计时自动发出。',
+  strict: '所有推断草稿均强制置于线索托盘手动确认，不触发任何自动代发。适合重大变更与敏感上线窗口。',
+  default: '待确认事项先生成草稿放入线索托盘待确认；常规已习得应答走 60s 缓冲倒计时自动发出。',
   auto: '高置信度匹配应答走 60s 可撤回缓冲直接代发；仅硬红线命中与新排期承诺降级为托盘草稿。',
   bypass: '常规低风险应答无缓冲执行，但四项系统级硬红线（大群/线上变更/新承诺/外部敏感）依然强制拦截。',
 };
@@ -388,11 +388,11 @@ export const FALLBACK_BOOTSTRAP: BootstrapPayload = {
       category: 'schedule_commitment',
       status: 'needs_you',
       summary: '询问断连修复是跟今晚热修还是随明天中午例行版本发布',
-      decisionPrompt: '需要你拍板确认（点选后生成预览草稿，确认再发）：',
+      decisionPrompt: '需要你确认确认（点选后生成预览草稿，确认再发）：',
       decisionOptions: ['今天随热修发', '排入明天中午例行版本'],
       draftUpdatedCount: 0,
       effectiveTier: 'default',
-      redlineReasons: ['跨窗口排期承诺需本人拍板'],
+      redlineReasons: ['跨窗口排期承诺需本人确认'],
       usedMemories: [],
       messages: [
         {
@@ -513,8 +513,8 @@ export const FALLBACK_BOOTSTRAP: BootstrapPayload = {
             '刚才那个断连修复是跟今晚热修发，还是随明天中午例行版本走？',
           state: 'needs_decision',
           summary: '询问断连修复是跟今晚热修还是随明天中午例行版本发布',
-          basisLabel: '两步拍板保护',
-          decisionPrompt: '需要你拍板确认（点选后生成预览草稿，确认再发）：',
+          basisLabel: '两步确认保护',
+          decisionPrompt: '需要你确认确认（点选后生成预览草稿，确认再发）：',
           decisionOptions: ['今天随热修发', '排入明天中午例行版本'],
         },
       ],
@@ -571,11 +571,11 @@ export const FALLBACK_BOOTSTRAP: BootstrapPayload = {
     },
   ],
   providers: {
-    activeProviderId: 'aiu-gateway',
-    activeModel: 'aiu-gpt-6.1-sol',
+    activeProviderId: 'local-gateway',
+    activeModel: 'pro-gpt-6.1-sol',
     providers: [
       { id: 'deepseek', name: 'deepseek-v3', health: { status: 'ok', detail: 'L1 Fast Router' } },
-      { id: 'aiu-gateway', name: 'aiu-gpt-6.1-sol', health: { status: 'ok', detail: 'L2 Deep Reasoning' } },
+      { id: 'local-gateway', name: 'pro-gpt-6.1-sol', health: { status: 'ok', detail: 'L2 Deep Reasoning' } },
     ],
   },
   connections: {
@@ -733,10 +733,10 @@ export const FALLBACK_SESSION_VIEW: SessionTrackingViewData = {
       senderName: '张三',
       senderRole: 'peer',
       topicTag: '#v2-灰度',
-      text: '@你 支付核心链路压测刚过，今晚 8 点准备切 v2 灰度。首轮比例你是倾向 5% 还是直接 10%？需要你拍板。',
+      text: '@你 支付核心链路压测刚过，今晚 8 点准备切 v2 灰度。首轮比例你是倾向 5% 还是直接 10%？需要你确认。',
       occurredAt: BASE_TS - 120_000,
       position: 102,
-      ghostAnnotation: '对方请你拍板灰度比例 · 出处: 11/27 周会纪要',
+      ghostAnnotation: '对方请你确认灰度比例 · 出处: 11/27 周会纪要',
       ghostCitation: 'mem_payment_canary_5pct',
     },
     {
@@ -840,7 +840,7 @@ export const INITIAL_PARTNER_MESSAGES: readonly ChiefMessage[] = [
   {
     id: 'partner_a1',
     role: 'twin',
-    authorLabel: '研发搭档 · AIU',
+    authorLabel: '研发搭档 · SupaMec',
     modelTag: 'codex-isolated',
     content:
       '经比对双时态有效区间逻辑，当接收到跨天的历史溯源回填时，若当前槽位中已有更早的后续记录，原先直接取最新记录 newestActive.validFrom 会在多版本乱序插入时导致有效区间重叠（Overlap Inversion）。已用最早后续生效点截断并通过单测验证。',

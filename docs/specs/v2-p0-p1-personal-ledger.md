@@ -415,7 +415,7 @@ snoozed --(时间到 或 条件满足，先到者)--> 回到原状态
 - **自主权**：Initiative 高于 0、自动外发，以及自动外发要不要加「AI 分身」标记。
 - **应用内代办**：应用内代点审批（审批一律走 deeplink）；飞书卡片按钮回调。
 - **其他推迟事项**：
-  - 从 PRD 开始的大功能开发、ACP 和 Claude Code 运行时、AIU Harness / ezflow 集成
+  - 从 PRD 开始的大功能开发、ACP 和 Claude Code 运行时、SupaMec Harness / ezflow 集成
   - 会议参谋（ear、voice、HUD），P2 之后作为一个 Source 接回
   - 跨租户协作；Meego（gold set 中未出现）
   - 旧数据迁移：v2 从零开始，不导入旧的 memory、knowledge、brain 数据

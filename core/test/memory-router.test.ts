@@ -177,7 +177,7 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
         '## 鉴权与白名单机制',
         '<!-- applies_to: backend,gateway -->',
         '所有外部流量必须经过 GatewayAuthVerifier 校验 HMAC 签名，内部健康检查路径 `/api/health` 豁免。',
-        '完整排查步骤：1) 检查 X-AIU-Token 请求头；2) 核对 session-token HMAC 秘钥轮转窗口；3) 查看 [[runbook/hmac-rotation]]。',
+        '完整排查步骤：1) 检查 X-SupaMec-Token 请求头；2) 核对 session-token HMAC 秘钥轮转窗口；3) 查看 [[runbook/hmac-rotation]]。',
         '',
         '## 前端路由配置',
         '<!-- applies_to: frontend -->',
@@ -220,7 +220,7 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
     const pageIdx = new PageIndex(join(dir, 'brains', 'work-brain'))
     const backendNav = pageIdx.navigate('GatewayAuthVerifier HMAC 签名', { appliesTo: ['backend'] })
     assert.equal(backendNav[0]?.slug, 'arch/gateway-auth')
-    assert.ok(backendNav[0]?.sectionContent.includes('完整排查步骤：1) 检查 X-AIU-Token 请求头；2) 核对 session-token HMAC 秘钥轮转窗口'))
+    assert.ok(backendNav[0]?.sectionContent.includes('完整排查步骤：1) 检查 X-SupaMec-Token 请求头；2) 核对 session-token HMAC 秘钥轮转窗口'))
     assert.equal(backendNav.some(n => n.sectionTitle.includes('前端路由配置')), false)
 
     // MemoryRouter 4-stage retrieval returns full section AND 1-hop wikilink neighbor
@@ -285,7 +285,7 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
       (err: unknown) => err instanceof MemfsPreCommitError && err.violations.some(v => v.code === 'max_file_chars'),
     )
 
-    // 3. MEMORY.md > 200 lines blocked
+    // 3. MEMORY.md > 120 lines (e.g. 205 lines) blocked
     assert.throws(
       () => memfs.writeAndCommit({
         brain: 'work',
@@ -493,7 +493,9 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
     assert.equal(claims.listSlotClaims(OWNER, 'work', 'person:alice', 'owner_of', 'repo:payments', false).length, 0)
     assert.equal(claims.listSlotClaims(OWNER, 'work', 'person:alice', 'oncall_for', 'tier1', false).length, 0)
 
-    // 2. Conflict flagging (`third_party_untrusted` vs `owner_verified`) -> both marked `contested`
+    // 2. Untrusted isolation & conflict flagging:
+    //    - `third_party_untrusted` becomes a `Take` (with `holderId`) and NEVER downgrades `owner_verified`
+    //    - `agent_dreamed` vs `owner_verified` marks both `contested`, resolvable back to `active`
     const sla1 = claims.reconcileClaim({
       owner: OWNER,
       brain: 'work',
@@ -505,7 +507,7 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
       occurredAt: '2026-12-01T00:00:00.000Z',
       sourceRef: 'owner:policy',
     })
-    const slaConflict = claims.reconcileClaim({
+    const untrustedTake = claims.reconcileClaim({
       owner: OWNER,
       brain: 'work',
       subjectId: 'svc:checkout',
@@ -515,6 +517,22 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
       sensitivity: 'normal',
       occurredAt: '2026-12-02T00:00:00.000Z',
       sourceRef: 'ext:chat/1',
+    })
+    assert.equal(untrustedTake.action, 'ADD')
+    assert.ok(untrustedTake.reason.includes('Take'))
+    assert.ok(untrustedTake.claim?.holderId)
+    assert.equal(claims.getClaim(OWNER, sla1.claim!.claimId)?.status, 'active')
+
+    const slaConflict = claims.reconcileClaim({
+      owner: OWNER,
+      brain: 'work',
+      subjectId: 'svc:checkout',
+      predicate: 'policy_sla',
+      value: '99.9%',
+      trustTag: 'agent_dreamed',
+      sensitivity: 'normal',
+      occurredAt: '2026-12-02T01:00:00.000Z',
+      sourceRef: 'dream:run_1',
     })
     assert.equal(slaConflict.action, 'CONTEST')
     assert.equal(slaConflict.contestedIds.length, 2)
@@ -604,7 +622,7 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
       owner: OWNER,
       brain: 'work',
       pageSlug: 'arch/quota',
-      codeAnchor: 'aiu-spy@main:src/quota.ts#checkQuota:L1-L3',
+      codeAnchor: 'supamec@main:src/quota.ts#checkQuota:L1-L3',
       discourseRef: 'feishu:msg/om_q1',
       speakerId: 'ou_alice_1',
       quote: 'Quota checks inclusive upper bound',
@@ -807,7 +825,7 @@ describe('M1-C Embedding-Free Memory Router, PageIndex, CJK FTS5 & Claims/Anchor
     assert.ok(extCtx.dateFrame.includes('2026-12-06'))
     assert.equal(extCtx.obligations.pendingMe.length, 1)
     assert.ok(extCtx.promptText.includes('批准 Phoenix v3 灰度发布申请'))
-    assert.ok(extCtx.promptText.includes('<memory trust='))
+    assert.match(extCtx.promptText, /<memory_ctx_[a-f0-9]+\s+trust=/)
     assert.ok(extCtx.warnings.some(w => w.includes('stale anchor')))
     assert.ok(extCtx.warnings.some(w => w.includes('partial-source') && w.includes('feishu-cli')))
     assert.ok(extCtx.budget.totalUsedTokens <= DEFAULT_PROMPT_BUDGET_TOKENS)

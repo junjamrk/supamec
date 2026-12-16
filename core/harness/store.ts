@@ -4,8 +4,10 @@ import type { SendMode } from '../domain.ts'
 import { isProcessAlive, type RuntimeSensitivity, type SandboxTier } from '../runtime/adapter.ts'
 import {
   type AbortIntent,
+  type AgentEffort,
   type AgentSpec,
   type AgentSpecBudget,
+  type AgentSpecEgress,
   type BoardMessage,
   type BoardMessageAck,
   type DiffNote,
@@ -18,6 +20,7 @@ import {
   type DurableTranscriptMessage,
   type DurableTranscriptToolCall,
   ensureHarnessV3Schema,
+  ensureHarnessV4Schema,
   type ForkMode,
   type HarnessEvent,
   type HarnessRun,
@@ -34,6 +37,7 @@ import {
   type TaskStatus,
   type ToolReplayPolicy,
   type WorkspaceMode,
+  type WorkspaceModeV4,
 } from './schema.ts'
 
 export interface CreateRunInput {
@@ -64,7 +68,7 @@ export interface CreateSessionInput {
   model?: string
   providerCeiling?: ProviderCeiling
   role: string
-  workspaceMode?: WorkspaceMode
+  workspaceMode?: WorkspaceMode | WorkspaceModeV4
   cwd: string
   worktreePath?: string | null
   sandboxTier: SandboxTier
@@ -77,6 +81,11 @@ export interface CreateSessionInput {
   sendMode?: SendMode
   budgetTokens?: number
   usedTokens?: number
+  turns?: number
+  inputTokens?: number
+  cachedInputTokens?: number
+  outputTokens?: number
+  costUsd?: number
   state?: HarnessState
   blockedReason?: string | null
   summary?: string | null
@@ -151,7 +160,7 @@ export interface UpsertAgentSpecInput {
   description?: string | null
   command?: string | null
   args?: readonly string[]
-  workspaceMode?: WorkspaceMode
+  workspaceMode?: WorkspaceMode | WorkspaceModeV4
   defaultCwd?: string | null
   workspacePermission?: string
   memoryScope?: string
@@ -162,10 +171,38 @@ export interface UpsertAgentSpecInput {
   skills?: readonly string[]
   triggers?: readonly unknown[]
   dailyCheckins?: boolean
+  effort?: AgentEffort
+  egress?: AgentSpecEgress | null
   contentSha256?: string | null
   sourcePath?: string | null
   deletedAt?: number | null
   nowMs?: number
+}
+
+export interface SummaryNodeRecord {
+  nodeId: string
+  sessionId: string
+  level: number
+  parentId: string | null
+  childIds: string[]
+  summaryText: string
+  tokenCount: number
+  metadata: Record<string, unknown>
+  startSeq: number
+  endSeq: number
+  createdAt: number
+}
+
+export interface WakeupQueueItem {
+  id: string
+  targetSessionId: string
+  priority: number
+  sourceSessionId: string | null
+  kind: string
+  payload: Record<string, unknown>
+  dedupeKey: string | null
+  createdAt: number
+  deliveredAt: number | null
 }
 
 export interface CreateDiffNoteInput {
@@ -228,6 +265,7 @@ export class HarnessStore {
   constructor(db: DatabaseSync) {
     this.db = db
     this.ensureV3SchemaIfNeeded()
+    this.ensureV4SchemaIfNeeded()
   }
 
   private ensureV3SchemaIfNeeded(): void {
@@ -247,6 +285,48 @@ export class HarnessStore {
     if (!hasAcks || !hasDiffNotes || !sessionCols.has('abort_intent') || !sessionCols.has('has_live_exec')) {
       ensureHarnessV3Schema(this.db)
     }
+  }
+
+  private ensureV4SchemaIfNeeded(): void {
+    const hasSpecs = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_specs'").get(),
+    )
+    const hasSessions = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sessions'").get(),
+    )
+    if (hasSpecs || hasSessions) {
+      ensureHarnessV4Schema(this.db)
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS summary_nodes (
+        node_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        level INTEGER NOT NULL,
+        parent_id TEXT,
+        child_ids_json TEXT NOT NULL,
+        summary_text TEXT NOT NULL,
+        token_count INTEGER NOT NULL,
+        metadata_json TEXT NOT NULL,
+        start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS summary_nodes_session_level_idx
+        ON summary_nodes(session_id, level, start_seq);
+      CREATE TABLE IF NOT EXISTS wakeup_queue (
+        id TEXT PRIMARY KEY,
+        target_session_id TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        source_session_id TEXT,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        dedupe_key TEXT,
+        created_at INTEGER NOT NULL,
+        delivered_at INTEGER
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS wakeup_queue_pending_idx
+        ON wakeup_queue(target_session_id, delivered_at, priority DESC, created_at ASC);
+    `)
   }
 
   runInTransaction<T>(work: () => T): T {
@@ -430,6 +510,13 @@ export class HarnessStore {
       input.dailyCheckins !== undefined
         ? (input.dailyCheckins ? 1 : 0)
         : (existing?.dailyCheckins ? 1 : 0)
+    const effort: AgentEffort = input.effort ?? existing?.effort ?? 'medium'
+    const egressJson =
+      input.egress !== undefined
+        ? JSON.stringify(input.egress ?? { allowedDomains: [], secrets: [] })
+        : existing?.egress !== undefined
+          ? JSON.stringify(existing.egress ?? { allowedDomains: [], secrets: [] })
+          : '{}'
     const contentSha256 =
       input.contentSha256 !== undefined ? input.contentSha256 : (existing?.contentSha256 ?? null)
     const sourcePath = input.sourcePath !== undefined ? input.sourcePath : (existing?.sourcePath ?? null)
@@ -442,9 +529,9 @@ export class HarnessStore {
         avatar, description, command, args_json, workspace_mode, default_cwd,
         workspace_permission, memory_scope, send_mode, budget_json,
         tools_deny_json, mcp_servers_json, skills_json, triggers_json,
-        daily_checkins, content_sha256, source_path, deleted_at,
+        daily_checkins, effort, egress_json, content_sha256, source_path, deleted_at,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(spec_id) DO UPDATE SET
         name = excluded.name,
         role = excluded.role,
@@ -469,6 +556,8 @@ export class HarnessStore {
         skills_json = excluded.skills_json,
         triggers_json = excluded.triggers_json,
         daily_checkins = excluded.daily_checkins,
+        effort = excluded.effort,
+        egress_json = excluded.egress_json,
         content_sha256 = excluded.content_sha256,
         source_path = excluded.source_path,
         deleted_at = excluded.deleted_at,
@@ -499,6 +588,8 @@ export class HarnessStore {
       skillsJson,
       triggersJson,
       dailyCheckins,
+      effort,
+      egressJson,
       contentSha256,
       sourcePath,
       deletedAt,
@@ -542,6 +633,20 @@ export class HarnessStore {
     const rawBudget = typeof row.budget_json === 'string' && row.budget_json ? parseJsonSafe(row.budget_json) : null
     const rawMcp = typeof row.mcp_servers_json === 'string' && row.mcp_servers_json ? parseJsonSafe(row.mcp_servers_json) : null
     const rawTriggers = typeof row.triggers_json === 'string' && row.triggers_json ? parseJsonSafe(row.triggers_json) : null
+    const rawEgress = typeof row.egress_json === 'string' && row.egress_json ? parseJsonSafe(row.egress_json) : null
+    const egressObj = rawEgress && typeof rawEgress === 'object' && !Array.isArray(rawEgress)
+      ? (rawEgress as Record<string, unknown>)
+      : null
+    const egress: AgentSpecEgress | null = egressObj
+      ? {
+          allowedDomains: Array.isArray(egressObj.allowedDomains)
+            ? egressObj.allowedDomains.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            : [],
+          secrets: Array.isArray(egressObj.secrets)
+            ? egressObj.secrets.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            : [],
+        }
+      : null
     return {
       specId: String(row.spec_id),
       owner: String(row.owner),
@@ -568,6 +673,8 @@ export class HarnessStore {
       skills: row.skills_json == null ? [] : parseStringArray(row.skills_json),
       triggers: Array.isArray(rawTriggers) ? rawTriggers : [],
       dailyCheckins: Number(row.daily_checkins ?? 0) === 1,
+      effort: (row.effort == null ? 'medium' : String(row.effort)) as AgentEffort,
+      egress,
       contentSha256: row.content_sha256 == null ? null : String(row.content_sha256),
       sourcePath: row.source_path == null ? null : String(row.source_path),
       deletedAt: row.deleted_at == null ? null : Number(row.deleted_at),
@@ -598,11 +705,12 @@ export class HarnessStore {
         runtime_id, model, provider_ceiling, role, workspace_mode, cwd, worktree_path,
         sandbox_tier, native_session_id, boot_epoch, pid, pgid,
         taint_tags_json, max_sensitivity, send_mode, budget_tokens, used_tokens,
+        turns, input_tokens, cached_input_tokens, output_tokens, cost_usd,
         state, blocked_reason, stop_requested_at, exit_code, summary,
         abort_intent, has_live_exec, desired_model, applied_model,
         desired_permission, applied_permission, applied_evidence, fork_mode,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       sessionId,
       input.runId,
@@ -627,6 +735,11 @@ export class HarnessStore {
       input.sendMode ?? 'default',
       input.budgetTokens ?? 0,
       input.usedTokens ?? 0,
+      input.turns ?? 0,
+      input.inputTokens ?? 0,
+      input.cachedInputTokens ?? 0,
+      input.outputTokens ?? 0,
+      input.costUsd ?? 0,
       state,
       input.blockedReason ?? null,
       state === 'stopped' ? now : null,
@@ -722,6 +835,11 @@ export class HarnessStore {
       maxSensitivity: RuntimeSensitivity
       budgetTokens: number
       usedTokens: number
+      turns: number
+      inputTokens: number
+      cachedInputTokens: number
+      outputTokens: number
+      costUsd: number
       state: HarnessState
       blockedReason: string | null
       stopRequestedAt: number | null
@@ -767,6 +885,11 @@ export class HarnessStore {
         max_sensitivity = ?,
         budget_tokens = ?,
         used_tokens = ?,
+        turns = ?,
+        input_tokens = ?,
+        cached_input_tokens = ?,
+        output_tokens = ?,
+        cost_usd = ?,
         state = ?,
         blocked_reason = ?,
         stop_requested_at = ?,
@@ -795,6 +918,11 @@ export class HarnessStore {
       patch.maxSensitivity ?? current.maxSensitivity,
       patch.budgetTokens ?? current.budgetTokens,
       patch.usedTokens ?? current.usedTokens,
+      patch.turns ?? current.turns ?? 0,
+      patch.inputTokens ?? current.inputTokens ?? 0,
+      patch.cachedInputTokens ?? current.cachedInputTokens ?? 0,
+      patch.outputTokens ?? current.outputTokens ?? 0,
+      patch.costUsd ?? current.costUsd ?? 0,
       nextState,
       patch.blockedReason !== undefined ? patch.blockedReason : current.blockedReason,
       nextStopRequested,
@@ -846,6 +974,48 @@ export class HarnessStore {
     })
   }
 
+  recordSessionTurnUsage(
+    sessionId: string,
+    usage: {
+      turnsDelta?: number
+      inputTokens?: number
+      cachedInputTokens?: number
+      outputTokens?: number
+      totalTokens?: number
+      costUsd?: number
+    },
+    nowMs = Date.now(),
+  ): HarnessSession | null {
+    return this.withSavepoint(() => {
+      const current = this.getSession(sessionId)
+      if (!current) return null
+      const turnsDelta = Math.max(0, Math.floor(usage.turnsDelta ?? 0))
+      const inDelta = Math.max(0, Math.floor(usage.inputTokens ?? 0))
+      const cachedDelta = Math.max(0, Math.floor(usage.cachedInputTokens ?? 0))
+      const outDelta = Math.max(0, Math.floor(usage.outputTokens ?? 0))
+      const totalDelta = Math.max(
+        0,
+        Math.floor(usage.totalTokens ?? (inDelta + cachedDelta + outDelta)),
+      )
+      const costDelta = Math.max(0, Number(usage.costUsd ?? 0))
+      this.db.prepare(`
+        UPDATE sessions
+        SET used_tokens = used_tokens + ?,
+            turns = turns + ?,
+            input_tokens = input_tokens + ?,
+            cached_input_tokens = cached_input_tokens + ?,
+            output_tokens = output_tokens + ?,
+            cost_usd = cost_usd + ?,
+            updated_at = ?
+        WHERE session_id = ?
+      `).run(totalDelta, turnsDelta, inDelta, cachedDelta, outDelta, costDelta, nowMs, sessionId)
+      if (totalDelta > 0) {
+        this.addRunTokens(current.runId, totalDelta, nowMs)
+      }
+      return this.getSession(sessionId)
+    })
+  }
+
   private mapSession(row: Record<string, unknown>): HarnessSession {
     return {
       sessionId: String(row.session_id),
@@ -871,6 +1041,11 @@ export class HarnessStore {
       sendMode: String(row.send_mode) as SendMode,
       budgetTokens: Number(row.budget_tokens),
       usedTokens: Number(row.used_tokens),
+      turns: Number(row.turns ?? 0),
+      inputTokens: Number(row.input_tokens ?? 0),
+      cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+      outputTokens: Number(row.output_tokens ?? 0),
+      costUsd: Number(row.cost_usd ?? 0),
       state: String(row.state) as HarnessState,
       blockedReason: row.blocked_reason == null ? null : String(row.blocked_reason),
       stopRequestedAt: row.stop_requested_at == null ? null : Number(row.stop_requested_at),
@@ -1845,6 +2020,258 @@ export class HarnessStore {
       status: String(row.status) as DiffNoteStatus,
       createdAt: Number(row.created_at),
       sentAt: row.sent_at == null ? null : Number(row.sent_at),
+    }
+  }
+
+  // ---- LCM Summary Nodes & Transcript Slice/Search ----
+
+  insertSummaryNode(input: {
+    nodeId?: string
+    sessionId: string
+    level: number
+    parentId?: string | null
+    childIds?: readonly string[]
+    summaryText: string
+    tokenCount: number
+    metadata?: Record<string, unknown>
+    startSeq: number
+    endSeq: number
+    nowMs?: number
+  }): SummaryNodeRecord {
+    const nodeId = input.nodeId?.trim() || `sum_${randomUUID()}`
+    const createdAt = input.nowMs ?? Date.now()
+    this.db.prepare(`
+      INSERT INTO summary_nodes (
+        node_id, session_id, level, parent_id, child_ids_json,
+        summary_text, token_count, metadata_json, start_seq, end_seq, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      nodeId,
+      input.sessionId,
+      Math.max(0, Math.floor(input.level)),
+      input.parentId ?? null,
+      JSON.stringify(input.childIds ?? []),
+      input.summaryText,
+      Math.max(0, Math.floor(input.tokenCount)),
+      JSON.stringify(input.metadata ?? {}),
+      Math.max(0, Math.floor(input.startSeq)),
+      Math.max(0, Math.floor(input.endSeq)),
+      createdAt,
+    )
+    return this.getSummaryNode(nodeId)!
+  }
+
+  getSummaryNode(nodeId: string): SummaryNodeRecord | null {
+    const row = this.db.prepare('SELECT * FROM summary_nodes WHERE node_id = ?').get(nodeId)
+    return row ? this.mapSummaryNode(row) : null
+  }
+
+  listSummaryNodes(
+    sessionId: string,
+    opts: { level?: number; unparentedOnly?: boolean } = {},
+  ): SummaryNodeRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM summary_nodes
+      WHERE session_id = ?
+        AND (? IS NULL OR level = ?)
+        AND (? = 0 OR parent_id IS NULL)
+      ORDER BY level ASC, start_seq ASC, created_at ASC, node_id ASC
+    `).all(
+      sessionId,
+      opts.level ?? null,
+      opts.level ?? null,
+      opts.unparentedOnly ? 1 : 0,
+    )
+    return rows.map((r) => this.mapSummaryNode(r))
+  }
+
+  linkSummaryChildren(childIds: readonly string[], parentId: string): number {
+    if (childIds.length === 0) return 0
+    return this.withSavepoint(() => {
+      const stmt = this.db.prepare('UPDATE summary_nodes SET parent_id = ? WHERE node_id = ?')
+      let count = 0
+      for (const id of childIds) {
+        count += Number(stmt.run(parentId, id).changes)
+      }
+      return count
+    })
+  }
+
+  listTranscriptRange(sessionId: string, startSeq: number, endSeq: number): DurableTranscriptMessage[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM durable_transcript
+      WHERE session_id = ? AND seq >= ? AND seq <= ?
+      ORDER BY seq ASC
+    `).all(sessionId, Math.max(0, Math.floor(startSeq)), Math.max(0, Math.floor(endSeq)))
+    return rows.map((r) => {
+      let toolCalls: DurableTranscriptToolCall[] | undefined
+      if (typeof r.tool_calls_json === 'string' && r.tool_calls_json) {
+        const parsed = parseJsonSafe(r.tool_calls_json)
+        if (Array.isArray(parsed)) {
+          toolCalls = parsed as DurableTranscriptToolCall[]
+        }
+      }
+      return {
+        sessionId: String(r.session_id),
+        seq: Number(r.seq),
+        role: String(r.role) as DurableTranscriptMessage['role'],
+        content: String(r.content ?? ''),
+        ...(toolCalls ? { toolCalls } : {}),
+        ...(typeof r.tool_call_id === 'string' ? { toolCallId: r.tool_call_id } : {}),
+        ...(typeof r.tool_name === 'string' ? { toolName: r.tool_name } : {}),
+        ...(Number(r.is_error ?? 0) === 1 ? { isError: true } : {}),
+        createdAt: Number(r.created_at),
+      }
+    })
+  }
+
+  grepTranscriptAndSummaries(
+    sessionId: string,
+    query: string,
+    opts: { limit?: number } = {},
+  ): {
+    transcriptMatches: DurableTranscriptMessage[]
+    summaryMatches: SummaryNodeRecord[]
+  } {
+    const q = query.trim().toLowerCase()
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 30)))
+    if (!q) {
+      return { transcriptMatches: [], summaryMatches: [] }
+    }
+    const like = `%${q.replace(/[%_\\]/gu, '\\$&')}%`
+    const txRows = this.db.prepare(`
+      SELECT * FROM durable_transcript
+      WHERE session_id = ?
+        AND (
+          LOWER(content) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(tool_name, '')) LIKE ? ESCAPE '\\'
+          OR LOWER(COALESCE(tool_calls_json, '')) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY seq DESC
+      LIMIT ?
+    `).all(sessionId, like, like, like, limit)
+    const sumRows = this.db.prepare(`
+      SELECT * FROM summary_nodes
+      WHERE session_id = ?
+        AND (
+          LOWER(summary_text) LIKE ? ESCAPE '\\'
+          OR LOWER(metadata_json) LIKE ? ESCAPE '\\'
+        )
+      ORDER BY level DESC, end_seq DESC
+      LIMIT ?
+    `).all(sessionId, like, like, limit)
+    return {
+      transcriptMatches: txRows.map((r) => {
+        let toolCalls: DurableTranscriptToolCall[] | undefined
+        if (typeof r.tool_calls_json === 'string' && r.tool_calls_json) {
+          const parsed = parseJsonSafe(r.tool_calls_json)
+          if (Array.isArray(parsed)) toolCalls = parsed as DurableTranscriptToolCall[]
+        }
+        return {
+          sessionId: String(r.session_id),
+          seq: Number(r.seq),
+          role: String(r.role) as DurableTranscriptMessage['role'],
+          content: String(r.content ?? ''),
+          ...(toolCalls ? { toolCalls } : {}),
+          ...(typeof r.tool_call_id === 'string' ? { toolCallId: r.tool_call_id } : {}),
+          ...(typeof r.tool_name === 'string' ? { toolName: r.tool_name } : {}),
+          ...(Number(r.is_error ?? 0) === 1 ? { isError: true } : {}),
+          createdAt: Number(r.created_at),
+        }
+      }),
+      summaryMatches: sumRows.map((r) => this.mapSummaryNode(r)),
+    }
+  }
+
+  private mapSummaryNode(row: Record<string, unknown>): SummaryNodeRecord {
+    const parsedMeta = parseJsonSafe(row.metadata_json)
+    return {
+      nodeId: String(row.node_id),
+      sessionId: String(row.session_id),
+      level: Number(row.level),
+      parentId: row.parent_id == null ? null : String(row.parent_id),
+      childIds: parseStringArray(row.child_ids_json),
+      summaryText: String(row.summary_text),
+      tokenCount: Number(row.token_count),
+      metadata: parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)
+        ? (parsedMeta as Record<string, unknown>)
+        : {},
+      startSeq: Number(row.start_seq),
+      endSeq: Number(row.end_seq),
+      createdAt: Number(row.created_at),
+    }
+  }
+
+  // ---- Durable Wakeup Queue (MailboxRouter) ----
+
+  enqueueWakeup(input: {
+    id?: string
+    targetSessionId: string
+    priority?: number
+    sourceSessionId?: string | null
+    kind: string
+    payload?: Record<string, unknown>
+    dedupeKey?: string | null
+    nowMs?: number
+  }): WakeupQueueItem {
+    const id = input.id?.trim() || `wu_${randomUUID()}`
+    const createdAt = input.nowMs ?? Date.now()
+    this.db.prepare(`
+      INSERT INTO wakeup_queue (
+        id, target_session_id, priority, source_session_id, kind, payload_json, dedupe_key, created_at, delivered_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+    `).run(
+      id,
+      input.targetSessionId,
+      Math.floor(input.priority ?? 0),
+      input.sourceSessionId ?? null,
+      input.kind,
+      JSON.stringify(input.payload ?? {}),
+      input.dedupeKey ?? null,
+      createdAt,
+    )
+    const row = this.db.prepare('SELECT * FROM wakeup_queue WHERE id = ?').get(id)!
+    return this.mapWakeupQueueItem(row)
+  }
+
+  listPendingWakeups(targetSessionId?: string, opts: { limit?: number } = {}): WakeupQueueItem[] {
+    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)))
+    const rows = this.db.prepare(`
+      SELECT * FROM wakeup_queue
+      WHERE delivered_at IS NULL
+        AND (? IS NULL OR target_session_id = ?)
+      ORDER BY priority DESC, created_at ASC, id ASC
+      LIMIT ?
+    `).all(targetSessionId ?? null, targetSessionId ?? null, limit)
+    return rows.map((r) => this.mapWakeupQueueItem(r))
+  }
+
+  markWakeupsDelivered(ids: readonly string[], nowMs = Date.now()): number {
+    if (ids.length === 0) return 0
+    return this.withSavepoint(() => {
+      const stmt = this.db.prepare('UPDATE wakeup_queue SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL')
+      let count = 0
+      for (const id of ids) {
+        count += Number(stmt.run(nowMs, id).changes)
+      }
+      return count
+    })
+  }
+
+  private mapWakeupQueueItem(row: Record<string, unknown>): WakeupQueueItem {
+    const parsedPayload = parseJsonSafe(row.payload_json)
+    return {
+      id: String(row.id),
+      targetSessionId: String(row.target_session_id),
+      priority: Number(row.priority),
+      sourceSessionId: row.source_session_id == null ? null : String(row.source_session_id),
+      kind: String(row.kind),
+      payload: parsedPayload && typeof parsedPayload === 'object' && !Array.isArray(parsedPayload)
+        ? (parsedPayload as Record<string, unknown>)
+        : {},
+      dedupeKey: row.dedupe_key == null ? null : String(row.dedupe_key),
+      createdAt: Number(row.created_at),
+      deliveredAt: row.delivered_at == null ? null : Number(row.delivered_at),
     }
   }
 }

@@ -134,7 +134,7 @@ describe('Personal Digital Twin: Zero-Config Memory, Sentinel Write-Gate, TwinAg
 
       const report = await mem.bootstrap({ triggers, repos });
       assert.equal(report.identity.userReady, true);
-      assert.equal(report.identity.activeProfile, '', 'falls back from unconfigured aiu-spy profile to default profile');
+      assert.equal(report.identity.activeProfile, '', 'falls back from unconfigured supamec profile to default profile');
       assert.equal(triggers.feishu.app_profile, '');
       assert.equal(triggers.feishu.self_user_id, 'ou_owner_real_id');
       assert.equal(triggers.meego.requester_email, 'majunjie@bytedance.com');

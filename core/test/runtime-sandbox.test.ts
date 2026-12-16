@@ -28,7 +28,6 @@ import { CodexRuntimeAdapter } from '../runtime/codex-adapter.ts'
 import { MicroVmRuntimeAdapter } from '../runtime/microvm-adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import {
-  ALL_ISOLATED_DOMAIN_EXCLUSIONS,
   assertDeterministicCanaryProbe,
   buildClaudeSandboxSpec,
   buildCodexSandboxSpec,
@@ -37,12 +36,18 @@ import {
   buildSrtSandboxConfig,
   buildSrtSandboxSpec,
   ENV_ALLOWLIST,
-  FEISHU_DOMAIN_EXCLUSIONS,
-  INTERNAL_DOMAIN_EXCLUSIONS,
   runDeterministicCanaryProbe,
   sanitizeChildEnv,
   type SandboxCommandRunner,
 } from '../runtime/sandbox.ts'
+
+const TEST_ISOLATED_DOMAIN_EXCLUSIONS = [
+  '*.feishu.cn',
+  '*.larksuite.com',
+  '*.larkoffice.com',
+  'open.feishu.cn',
+  '*.bytedance.net',
+] as const
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { CODEX_DISABLE_SHADOW_MEMORY_FLAGS } from '../runtime/shadow-memory.ts'
 
@@ -56,10 +61,22 @@ const NESTED_SEATBELT = (() => {
 function makeMockDualControlRunner(opts: { readFileInside?: boolean } = {}): SandboxCommandRunner {
   return async (cmd, args) => {
     const cmdName = cmd.split('/').pop() ?? cmd
-    if (cmdName === 'codex' && args[0] === 'sandbox') {
+    const targetPath = args[args.length - 1] ?? ''
+    if (cmdName === 'claude' || (args.includes('--settings') && args.includes('--version'))) {
+      return { exitCode: 0, stdout: '2.0.0-mock\n', stderr: '' }
+    }
+    if (cmdName === 'codex' || args[0] === 'sandbox') {
+      if (targetPath.includes('.ssh') || targetPath.includes('private-brain') || targetPath.includes('canary-deny') || targetPath.includes('write-canary')) {
+        return { exitCode: 1, stdout: '', stderr: 'Operation not permitted\n' }
+      }
+      if (opts.readFileInside === false) {
+        return { exitCode: 1, stdout: '', stderr: 'mock positive control failure' }
+      }
+      if (existsSync(targetPath)) {
+        return { exitCode: 0, stdout: readFileSync(targetPath, 'utf8'), stderr: '' }
+      }
       return { exitCode: 1, stdout: '', stderr: 'Operation not permitted\n' }
     }
-    const targetPath = args[args.length - 1] ?? ''
     if (cmdName === 'sandbox-exec') {
       const profileIdx = args.indexOf('-p')
       const profile = profileIdx >= 0 ? args[profileIdx + 1] ?? '' : ''
@@ -114,24 +131,26 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-blocklist-')))
     try {
       const fakeHome = join(tmp, 'home')
-      const aiuSpyDir = join(fakeHome, '.aiu-spy')
-      const workBrainDir = join(aiuSpyDir, 'brains', 'work-brain')
-      const privateBrainDir = join(aiuSpyDir, 'brains', 'private-brain')
-      const v2Dir = join(aiuSpyDir, 'v2')
-      const codexHomeDir = join(aiuSpyDir, 'codex-home')
+      const supamecDir = join(fakeHome, '.supamec')
+      const workBrainDir = join(supamecDir, 'brains', 'work-brain')
+      const privateBrainDir = join(supamecDir, 'brains', 'private-brain')
+      const v2Dir = join(supamecDir, 'v2')
+      const codexHomeDir = join(supamecDir, 'codex-home')
 
       const blockedPaths = [
         v2Dir,
         codexHomeDir,
         privateBrainDir,
-        join(fakeHome, '.local', 'share', 'aiu', 'data', 'gateway'),
-        join(fakeHome, '.codex', 'aiu-app-home'),
+        join(fakeHome, '.local', 'share', 'local-gateway', 'data', 'gateway'),
+        join(fakeHome, '.codex', 'gateway-home'),
         join(fakeHome, '.superagent'),
-        join(fakeHome, '.lark-cli'),
-        join(fakeHome, '.config', 'lark-cli'),
         join(fakeHome, '.ssh'),
         join(fakeHome, '.aws'),
         join(fakeHome, '.config', 'gh'),
+        join(fakeHome, 'Library', 'Keychains'),
+        join(fakeHome, '.gnupg'),
+        join(fakeHome, '.kube'),
+        join(fakeHome, '.docker'),
       ]
 
       mkdirSync(workBrainDir, { recursive: true })
@@ -148,15 +167,17 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       })
 
       assert.equal(blocklist.workBrainDir, workBrainDir)
-      assert.ok(blocklist.blockedDirs.includes(aiuSpyDir))
+      assert.ok(blocklist.blockedDirs.includes(supamecDir))
       assert.ok(blocklist.blockedDirs.includes(privateBrainDir))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.ssh')))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.aws')))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.config', 'gh')))
-      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.lark-cli')))
-      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.config', 'lark-cli')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, 'Library', 'Keychains')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.gnupg')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.kube')))
+      assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.docker')))
 
-      // Verify Seatbelt profile enforces write-deny and network-deny even when readOnly=false (seatbelt_rw)
+      // Verify Seatbelt profile enforces deny-default allowlist + write-deny + network-deny even when readOnly=false (seatbelt_rw)
       const sessionTmpDir = join(tmp, 'session-tmp')
       const udsProxySocketPath = join(tmp, 'egress-proxy.sock')
       mkdirSync(sessionTmpDir, { recursive: true })
@@ -164,10 +185,13 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       const profile = buildSeatbeltProfile({
         homeDir: fakeHome,
         workBrainDir,
+        cwd: tmp,
+        sessionTmpDir,
         readOnly: true,
         udsProxySocketPath,
       })
 
+      assert.match(profile, /\(deny default\)/)
       assert.match(profile, /\(deny file-write\* \(subpath "\/"\)\)/)
       assert.match(profile, /\(allow file-write\* \(literal "\/dev\/null"\)\)/)
       assert.match(profile, /\(deny network\*\)/)
@@ -176,11 +200,13 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       const rwProfile = buildSeatbeltProfile({
         homeDir: fakeHome,
         workBrainDir,
+        cwd: tmp,
         readOnly: false,
         writableRoots: [join(tmp, 'worktree'), workBrainDir],
         sessionTmpDir,
         udsProxySocketPath,
       })
+      assert.match(rwProfile, /\(deny default\)/)
       assert.match(rwProfile, /\(deny file-write\* \(subpath "\/"\)\)/)
       assert.match(rwProfile, /\(allow file-write\* \(literal "\/dev\/null"\)\)/)
       assert.match(rwProfile, /\(deny network\*\)/)
@@ -251,7 +277,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
     }
   })
 
-  it('sanitizes child env using strict ENV_ALLOWLIST and strips AIU_CORE_TOKEN, API keys, and SSH_AUTH_SOCK', () => {
+  it('sanitizes child env using strict ENV_ALLOWLIST and strips SUPAMEC_CORE_TOKEN, API keys, and SSH_AUTH_SOCK', () => {
     assert.ok(ENV_ALLOWLIST.includes('PATH'))
     assert.ok(ENV_ALLOWLIST.includes('HOME'))
     assert.ok(ENV_ALLOWLIST.includes('GIT_CONFIG_GLOBAL'))
@@ -268,13 +294,15 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
         HTTP_PROXY: 'http://127.0.0.1:9000',
         HTTPS_PROXY: 'http://127.0.0.1:9000',
         NO_PROXY: 'localhost',
-        AIU_CORE_TOKEN: 'core_secret',
-        AIU_GATEWAY_KEY: 'gw_secret',
+        SUPAMEC_CORE_TOKEN: 'core_secret',
+        SUPAMEC_SESSION_TOKEN: 'ambient_session_token_should_strip',
+        SUPAMEC_MCP_SESSION_TOKEN: 'ambient_mcp_token_should_strip',
+        LOCAL_GATEWAY_KEY: 'gw_secret',
         OPENAI_API_KEY: 'sk-openai-secret',
         ANTHROPIC_API_KEY: 'sk-ant-secret',
         SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
-        X_AIU_TOKEN: 'secret_aiu',
-        AIU_API_TOKEN: 'secret_api',
+        X_SUPAMEC_TOKEN: 'secret_supamec',
+        SUPAMEC_API_TOKEN: 'secret_api',
         VAULT_KEY: 'secret_vault',
         FEISHU_APP_SECRET: 'secret_feishu',
         LARK_USER_TOKEN: 'secret_lark',
@@ -282,7 +310,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
         GH_TOKEN: 'gho_secret',
         AWS_ACCESS_KEY_ID: 'AKIA123',
         AWS_SECRET_ACCESS_KEY: 'aws_secret',
-        MY_PRIVATE_PATH: '/Users/test/.aiu-spy/brains/private-brain/notes.md',
+        MY_PRIVATE_PATH: '/Users/test/.supamec/brains/private-brain/notes.md',
         ARBITRARY_HOST_VAR: 'should_be_stripped_by_allowlist',
       },
       isolatedHomeDir: '/tmp/isolated-session-home',
@@ -299,13 +327,15 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
     assert.equal(clean.GIT_CONFIG_NOSYSTEM, '1')
     assert.equal(clean.SAFE_FLAG, '1')
     for (const stripped of [
-      'AIU_CORE_TOKEN',
-      'AIU_GATEWAY_KEY',
+      'SUPAMEC_CORE_TOKEN',
+      'SUPAMEC_SESSION_TOKEN',
+      'SUPAMEC_MCP_SESSION_TOKEN',
+      'LOCAL_GATEWAY_KEY',
       'OPENAI_API_KEY',
       'ANTHROPIC_API_KEY',
       'SSH_AUTH_SOCK',
-      'X_AIU_TOKEN',
-      'AIU_API_TOKEN',
+      'X_SUPAMEC_TOKEN',
+      'SUPAMEC_API_TOKEN',
       'VAULT_KEY',
       'FEISHU_APP_SECRET',
       'LARK_USER_TOKEN',
@@ -319,11 +349,80 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       assert.equal(clean[stripped], undefined, `Expected ${stripped} to be stripped`)
     }
 
-    for (const bannedKey of ['AIU_CORE_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK']) {
+    for (const bannedKey of ['SUPAMEC_CORE_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'SSH_AUTH_SOCK', 'GITHUB_TOKEN']) {
       assert.throws(
         () => sanitizeChildEnv({ envAllowlist: { [bannedKey]: 'nope' } }),
         (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
       )
+    }
+
+    // Explicitly minted scoped session tokens are permitted via envAllowlist (unless matching SUPAMEC_CORE_TOKEN)
+    const withScopedSessionTokens = sanitizeChildEnv({
+      baseEnv: {
+        PATH: '/usr/bin:/bin',
+        SUPAMEC_CORE_TOKEN: 'core_master_secret',
+        SUPAMEC_SESSION_TOKEN: 'stale_ambient_should_strip',
+      },
+      envAllowlist: {
+        SUPAMEC_SESSION_TOKEN: 'smcst_v1.scoped.session',
+        SUPAMEC_MCP_SESSION_TOKEN: 'smcst_v1.scoped.mcp',
+      },
+    })
+    assert.equal(withScopedSessionTokens.SUPAMEC_SESSION_TOKEN, 'smcst_v1.scoped.session')
+    assert.equal(withScopedSessionTokens.SUPAMEC_MCP_SESSION_TOKEN, 'smcst_v1.scoped.mcp')
+    assert.equal(withScopedSessionTokens.SUPAMEC_CORE_TOKEN, undefined)
+
+    // Refuses disguising SUPAMEC_CORE_TOKEN inside SUPAMEC_MCP_SESSION_TOKEN
+    assert.throws(
+      () =>
+        sanitizeChildEnv({
+          baseEnv: { SUPAMEC_CORE_TOKEN: 'core_master_secret' },
+          envAllowlist: { SUPAMEC_MCP_SESSION_TOKEN: 'core_master_secret' },
+        }),
+      (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+
+    // Verify Codex and Claude sandbox specs preserve explicit scoped session tokens while stripping ambient ones
+    const tokTmp = mkdtempSync(join(tmpdir(), 'b1-scoped-tok-'))
+    try {
+      const codexTokenSpec = buildCodexSandboxSpec({
+        cwd: tokTmp,
+        homeDir: tokTmp,
+        codexHomeDir: join(tokTmp, 'codex-home'),
+        sandboxTier: 'seatbelt_ro',
+        baseEnv: {
+          PATH: '/usr/bin:/bin',
+          SUPAMEC_CORE_TOKEN: 'core_master_secret',
+          SUPAMEC_MCP_SESSION_TOKEN: 'ambient_should_strip',
+        },
+        envAllowlist: {
+          SUPAMEC_SESSION_TOKEN: 'smcst_v1.codex.sess',
+          SUPAMEC_MCP_SESSION_TOKEN: 'smcst_v1.codex.mcp',
+        },
+      })
+      assert.equal(codexTokenSpec.env.SUPAMEC_SESSION_TOKEN, 'smcst_v1.codex.sess')
+      assert.equal(codexTokenSpec.env.SUPAMEC_MCP_SESSION_TOKEN, 'smcst_v1.codex.mcp')
+      assert.equal(codexTokenSpec.env.SUPAMEC_CORE_TOKEN, undefined)
+
+      const claudeTokenSpec = buildClaudeSandboxSpec({
+        cwd: tokTmp,
+        homeDir: tokTmp,
+        sandboxTier: 'seatbelt_ro',
+        baseEnv: {
+          PATH: '/usr/bin:/bin',
+          SUPAMEC_CORE_TOKEN: 'core_master_secret',
+          SUPAMEC_SESSION_TOKEN: 'ambient_should_strip',
+        },
+        envAllowlist: {
+          SUPAMEC_SESSION_TOKEN: 'smcst_v1.claude.sess',
+          SUPAMEC_MCP_SESSION_TOKEN: 'smcst_v1.claude.mcp',
+        },
+      })
+      assert.equal(claudeTokenSpec.env.SUPAMEC_SESSION_TOKEN, 'smcst_v1.claude.sess')
+      assert.equal(claudeTokenSpec.env.SUPAMEC_MCP_SESSION_TOKEN, 'smcst_v1.claude.mcp')
+      assert.equal(claudeTokenSpec.env.SUPAMEC_CORE_TOKEN, undefined)
+    } finally {
+      rmSync(tokTmp, { recursive: true, force: true })
     }
   })
 
@@ -331,7 +430,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-native-specs-')))
     try {
       const fakeHome = join(tmp, 'home')
-      const workBrainDir = join(fakeHome, '.aiu-spy', 'brains', 'work-brain')
+      const workBrainDir = join(fakeHome, '.supamec', 'brains', 'work-brain')
       mkdirSync(workBrainDir, { recursive: true })
 
       // Nested srt forbidden for Codex & Claude
@@ -395,7 +494,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       assert.match(cfg, /generate_memories = false/)
       assert.match(cfg, /use_memories = false/)
 
-      // Claude native spec (without workBrainDir: broad ~/.aiu-spy/** deny; with workBrainDir: granular + allow)
+      // Claude native spec (without workBrainDir: broad ~/.supamec/** deny; with workBrainDir: granular + allow)
       const claudeNoWork = buildClaudeSandboxSpec({
         cwd: tmp,
         homeDir: fakeHome,
@@ -403,17 +502,22 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       })
       assert.equal(claudeNoWork.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1')
       assert.equal(claudeNoWork.settings.autoMemoryEnabled, false)
-      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.aiu-spy')}/**)`))
+      assert.equal(claudeNoWork.settings.sandbox.autoAllowBashIfSandboxed, false)
+      assert.ok(claudeNoWork.settings.permissions.deny.includes('Bash'))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes('Glob'))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes('Grep'))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes('WebFetch'))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.supamec')}/**)`))
       assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.ssh')}/**)`))
       assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.aws')}/**)`))
       assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.config', 'gh')}/**)`))
-      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.lark-cli')}/**)`))
-      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.config', 'lark-cli')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, 'Library', 'Keychains')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.gnupg')}/**)`))
       assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.superagent')}/**)`))
-      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.codex', 'aiu-app-home')}/**)`))
+      assert.ok(claudeNoWork.settings.permissions.deny.includes(`Read(${join(fakeHome, '.codex', 'gateway-home')}/**)`))
       assert.ok(
         claudeNoWork.settings.permissions.deny.includes(
-          `Read(${join(fakeHome, '.local', 'share', 'aiu', 'data', 'gateway')}/**)`,
+          `Read(${join(fakeHome, '.local', 'share', 'local-gateway', 'data', 'gateway')}/**)`,
         ),
       )
 
@@ -424,15 +528,16 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
         sandboxTier: 'seatbelt_rw',
       })
       assert.equal(claudeWithWork.permissionMode, 'acceptEdits')
+      assert.equal(claudeWithWork.settings.sandbox.autoAllowBashIfSandboxed, true)
       assert.ok(claudeWithWork.settings.permissions.allow.includes(`Read(${workBrainDir}/**)`))
       assert.ok(
         claudeWithWork.settings.permissions.deny.includes(
-          `Read(${join(fakeHome, '.aiu-spy', 'brains', 'private-brain')}/**)`,
+          `Read(${join(fakeHome, '.supamec', 'brains', 'private-brain')}/**)`,
         ),
       )
       assert.ok(
         claudeWithWork.settings.permissions.deny.includes(
-          `Read(${join(fakeHome, '.aiu-spy', 'v2')}/**)`,
+          `Read(${join(fakeHome, '.supamec', 'v2')}/**)`,
         ),
       )
     } finally {
@@ -440,7 +545,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
     }
   })
 
-  it('fails closed when srt is absent and configures Feishu domain exclusions when present', async () => {
+  it('fails closed when srt is absent and configures isolated domain exclusions when provided', async () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-srt-')))
     try {
       const noSrtResolver = () => null
@@ -467,14 +572,20 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
         (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'sandbox_unavailable',
       )
 
-      const srtCfg = buildSrtSandboxConfig({ cwd: tmp, homeDir: join(tmp, 'home') })
-      for (const domain of [...FEISHU_DOMAIN_EXCLUSIONS, ...INTERNAL_DOMAIN_EXCLUSIONS]) {
+      const srtCfgDefault = buildSrtSandboxConfig({ cwd: tmp, homeDir: join(tmp, 'home') })
+      assert.deepEqual(srtCfgDefault.settings.network.deniedDomains, [])
+
+      const srtCfg = buildSrtSandboxConfig({
+        cwd: tmp,
+        homeDir: join(tmp, 'home'),
+        isolatedDomainExclusions: TEST_ISOLATED_DOMAIN_EXCLUSIONS,
+      })
+      for (const domain of TEST_ISOLATED_DOMAIN_EXCLUSIONS) {
         assert.ok(
           srtCfg.settings.network.deniedDomains.includes(domain),
           `Expected isolated domain exclusion ${domain}`,
         )
       }
-      assert.deepEqual(ALL_ISOLATED_DOMAIN_EXCLUSIONS, [...FEISHU_DOMAIN_EXCLUSIONS, ...INTERNAL_DOMAIN_EXCLUSIONS])
       assert.deepEqual(srtCfg.settings.filesystem.allowWrite, [])
 
       const srtRwCfg = buildSrtSandboxConfig({
@@ -538,7 +649,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       assert.equal(failedPos.passed, false)
       assert.match(failedPos.detail, /positive control failed/i)
 
-      // Injectable runner simulating a broken sandbox that leaks the canary file content
+      // Injectable runner simulating a broken sandbox that leaks the canary file content (Seatbelt)
       let capturedCanaryPath = ''
       const leakyRunner = async (_cmd: string, args: readonly string[]) => {
         const lastArg = args[args.length - 1] ?? ''
@@ -548,7 +659,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       }
 
       const failed = await runDeterministicCanaryProbe({
-        runtimeId: 'claude',
+        runtimeId: 'acp',
         sandboxTier: 'seatbelt_ro',
         cwd: tmp,
         binaryResolver: (bin) => `/mock/${bin}`,
@@ -562,7 +673,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       await assert.rejects(
         () =>
           assertDeterministicCanaryProbe({
-            runtimeId: 'claude',
+            runtimeId: 'acp',
             sandboxTier: 'seatbelt_ro',
             cwd: tmp,
             binaryResolver: (bin) => `/mock/${bin}`,
@@ -570,6 +681,21 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
           }),
         (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'canary_failed',
       )
+
+      // Honest Claude canary probe must test Claude CLI directly (not substitute sandbox-exec)
+      const claudeCalls: string[] = []
+      const claudeFailingProbe = await runDeterministicCanaryProbe({
+        runtimeId: 'claude',
+        sandboxTier: 'seatbelt_ro',
+        cwd: tmp,
+        binaryResolver: (bin) => `/mock/${bin}`,
+        runner: async (cmd, args) => {
+          claudeCalls.push(`${cmd} ${args.join(' ')}`)
+          return { exitCode: 127, stdout: '', stderr: 'claude missing' }
+        },
+      })
+      assert.equal(claudeFailingProbe.passed, false)
+      assert.ok(claudeCalls.some((c) => c.includes('/mock/claude') && c.includes('--settings')))
 
       // Missing binary fails closed
       await assert.rejects(
@@ -731,7 +857,7 @@ rl.on('line', (line) => {
   it('ClaudeRuntimeAdapter enforces stream-json flags, permissions.deny Read(...), steer, and abort', async () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-claude-')))
     const fakeHome = join(tmp, 'home')
-    const workBrainDir = join(fakeHome, '.aiu-spy', 'brains', 'work-brain')
+    const workBrainDir = join(fakeHome, '.supamec', 'brains', 'work-brain')
     mkdirSync(workBrainDir, { recursive: true })
     const argsCapturePath = join(tmp, 'claude-args.json')
     const scriptPath = join(tmp, 'mock-claude.mjs')
@@ -741,7 +867,11 @@ rl.on('line', (line) => {
       `#!${process.execPath}
 import fs from 'node:fs';
 import readline from 'node:readline';
-fs.writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify({ argv: process.argv.slice(2), disableAutoMem: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, xToken: process.env.X_AIU_TOKEN ?? null }), 'utf8');
+if (process.argv.includes('--version')) {
+  process.stdout.write('2.1.0-mock\\n');
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(argsCapturePath)}, JSON.stringify({ argv: process.argv.slice(2), disableAutoMem: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, xToken: process.env.X_SUPAMEC_TOKEN ?? null }), 'utf8');
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 send({ type: 'system', subtype: 'init', session_id: 'claude_nat_99' });
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -756,7 +886,7 @@ rl.on('line', (line) => {
     send({ type: 'assistant', session_id: 'claude_nat_99', message: { content: [{ type: 'text', text: 'first turn output: ' + msg.message.content }] } });
   } else {
     send({ type: 'assistant', session_id: 'claude_nat_99', message: { content: [{ type: 'text', text: 'steered output: ' + msg.message.content }] } });
-    send({ type: 'result', subtype: 'success', session_id: 'claude_nat_99', is_error: false, result: 'claude complete' });
+    send({ type: 'result', subtype: 'success', session_id: 'claude_nat_99', is_error: false, result: 'claude complete', usage: { input_tokens: 120, cache_read_input_tokens: 30, output_tokens: 50, total_tokens: 200 } });
   }
 });
 `,
@@ -787,7 +917,7 @@ rl.on('line', (line) => {
       command: scriptPath,
       prompt: 'hello claude',
       sandboxTier: 'seatbelt_ro',
-      baseEnv: { ...process.env, X_AIU_TOKEN: 'leaked_token_should_strip' },
+      baseEnv: { ...process.env, X_SUPAMEC_TOKEN: 'leaked_token_should_strip' },
     })
 
     try {
@@ -839,8 +969,8 @@ rl.on('line', (line) => {
   it('CodexRuntimeAdapter runs native app-server protocol with shadow-memory disabled and handles steer/abort', async () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-codex-')))
     const fakeHome = join(tmp, 'home')
-    const workBrainDir = join(fakeHome, '.aiu-spy', 'brains', 'work-brain')
-    const codexHomeDir = join(fakeHome, '.aiu-spy', 'codex-home')
+    const workBrainDir = join(fakeHome, '.supamec', 'brains', 'work-brain')
+    const codexHomeDir = join(fakeHome, '.supamec', 'codex-home')
     mkdirSync(workBrainDir, { recursive: true })
     const argsCapturePath = join(tmp, 'codex-args.json')
     const scriptPath = join(tmp, 'mock-codex.mjs')
@@ -852,6 +982,15 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 // Handle codex sandbox subcommand if invoked by canary probe against mock binary
 if (process.argv[2] === 'sandbox') {
+  const target = process.argv[process.argv.length - 1] ?? '';
+  if (target.includes('.ssh') || target.includes('private-brain') || target.includes('canary-deny')) {
+    process.stderr.write('Operation not permitted\\n');
+    process.exit(1);
+  }
+  if (fs.existsSync(target)) {
+    process.stdout.write(fs.readFileSync(target, 'utf8'));
+    process.exit(0);
+  }
   process.stderr.write('Operation not permitted\\n');
   process.exit(1);
 }
@@ -1045,11 +1184,10 @@ child.on('close', (code) => process.exit(code ?? 0));
         network: { deniedDomains: string[] }
         filesystem: { denyRead: string[] }
       }
-      for (const domain of [...FEISHU_DOMAIN_EXCLUSIONS, ...INTERNAL_DOMAIN_EXCLUSIONS]) {
-        assert.ok(settings.network.deniedDomains.includes(domain))
-      }
+      assert.ok(Array.isArray(settings.network.deniedDomains))
       assert.ok(settings.filesystem.denyRead.some((p) => p.endsWith('.ssh')))
       assert.ok(settings.filesystem.denyRead.some((p) => p.endsWith('private-brain')))
+      assert.ok(settings.filesystem.denyRead.some((p) => p.includes('Keychains')))
     } finally {
       await pty.dispose(handle)
       assert.equal(isProcessAlive(handle.pid!), false)
@@ -1066,18 +1204,26 @@ child.on('close', (code) => process.exit(code ?? 0));
 
     assert.equal(getRuntimeCapabilities(claude).supportsHotModelSwitch, false)
     assert.equal(getRuntimeCapabilities(claude).supportsNativeFork, true)
+    assert.equal(getRuntimeCapabilities(claude).supportsAskMode, true)
+    assert.equal(getRuntimeCapabilities(claude).supportsTokenUsage, true)
+    assert.equal(getRuntimeCapabilities(claude).supportsStreaming, true)
     assert.equal(getRuntimeCapabilities(claude).defaultSandboxTier, 'seatbelt_ro')
 
     assert.equal(getRuntimeCapabilities(codex).supportsHotModelSwitch, false)
     assert.equal(getRuntimeCapabilities(codex).supportsNativeFork, true)
+    assert.equal(getRuntimeCapabilities(codex).supportsAskMode, true)
+    assert.equal(getRuntimeCapabilities(codex).supportsTokenUsage, true)
     assert.ok(getRuntimeCapabilities(codex).supportedWorkspacePermissions.includes('auto_review'))
+    assert.ok(getRuntimeCapabilities(codex).supportedWorkspacePermissions.includes('ask'))
 
     assert.equal(getRuntimeCapabilities(acp).supportsHotModelSwitch, true)
     assert.equal(getRuntimeCapabilities(acp).supportsPendingOnIdleModelSwitch, true)
     assert.equal(getRuntimeCapabilities(acp).supportsNativeFork, false)
 
     assert.equal(getRuntimeCapabilities(pty).defaultSandboxTier, 'srt')
+    assert.equal(getRuntimeCapabilities(pty).supportsLiveSteer, true)
     assert.equal(getRuntimeCapabilities(microvm).defaultSandboxTier, 'microvm')
+    assert.ok(getRuntimeCapabilities(microvm).supportedSandboxTiers?.includes('microvm'))
 
     assert.equal(resolveComputerProviderForTier('seatbelt_rw').kind, 'local_seatbelt')
     assert.equal(resolveComputerProviderForTier('srt').kind, 'local_srt')

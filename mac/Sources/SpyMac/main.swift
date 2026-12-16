@@ -146,13 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(
-            withTitle: "打开/隐藏 AIU-SPY SuperAgent",
+            withTitle: "打开/隐藏 SupaMec SuperAgent",
             action: #selector(menuToggleGhostLark),
             keyEquivalent: "L"
         )
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: "退出 AIU-SPY",
+            withTitle: "退出 SupaMec",
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )

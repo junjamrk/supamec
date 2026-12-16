@@ -1,4 +1,4 @@
-// AIU-SPY · Personal Digital Twin Web Workspace
+// SupaMec · Personal Digital Twin Web Workspace
 // Calm, high-signal desktop UI (Linear × Things 3 × Raycast)
 // Zero build step · Live SSE observability · Unified Focus Drawer
 
@@ -104,8 +104,8 @@ const state = {
   engineLogs: {
     loading: false,
     entries: [],
-    log_file: '~/.aiu-spy/logs/engine.log',
-    crash_file: '~/.aiu-spy/logs/crash.log',
+    log_file: '~/.supamec/logs/engine.log',
+    crash_file: '~/.supamec/logs/crash.log',
     crash_tail: '',
     level: 'all',
     scope: '',
@@ -238,7 +238,7 @@ async function apiJson(path, opts = {}) {
     const raw = err instanceof Error ? err.message : String(err);
     if (/load failed|failed to fetch|networkerror|fetch failed|econnrefused/i.test(raw)) {
       throw new Error(
-        `本地分身引擎未连接（请先在终端启动 npm start，排查日志：~/.aiu-spy/logs/engine.log）`,
+        `本地分身引擎未连接（请先在终端启动 npm start，排查日志：~/.supamec/logs/engine.log）`,
       );
     }
     throw err;
@@ -3854,7 +3854,7 @@ function renderEngineLogsSection() {
       </div>
       <div class="v5-info-card">
         <div style="font-size:12px;color:var(--ink-3);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <span>持久化日志文件：<code>${esc(lg.log_file || '~/.aiu-spy/logs/engine.log')}</code>（自动轮转，含崩溃堆栈 <code>crash.log</code>）</span>
+          <span>持久化日志文件：<code>${esc(lg.log_file || '~/.supamec/logs/engine.log')}</code>（自动轮转，含崩溃堆栈 <code>crash.log</code>）</span>
           <span>共 ${entries.length} 条</span>
         </div>
         ${
@@ -3895,7 +3895,7 @@ function renderProvidersSection() {
   return `
     <section class="section-block" id="providers-section">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-        <h2 class="section-title" style="margin:0;">🔌 模型 Provider 与 AIU Gateway Codex</h2>
+        <h2 class="section-title" style="margin:0;">🔌 模型 Provider 与 SupaMec Gateway Codex</h2>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <button type="button" class="btn btn-secondary btn-xs" data-provider-refresh="1" ${ps.loading ? 'disabled' : ''}>${ps.loading ? '探测中…' : '↻ 刷新模型目录'}</button>
           <button type="button" class="btn btn-ghost btn-xs" data-provider-toggle-custom="1">${ps.showCustomForm ? '收起表单' : '+ 添加自定义 Responses 网关'}</button>
@@ -3951,7 +3951,7 @@ function renderProvidersSection() {
       <div class="provider-grid">
         ${
           list.length === 0
-            ? `<div class="v5-info-card" style="color:var(--ink-3);font-size:12.5px;">${ps.loading ? '正在探测本地 AIU Gateway 与 Codex Provider…' : '点击上方「刷新模型目录」加载可用 Provider。'}</div>`
+            ? `<div class="v5-info-card" style="color:var(--ink-3);font-size:12.5px;">${ps.loading ? '正在探测本地 SupaMec Gateway 与 Codex Provider…' : '点击上方「刷新模型目录」加载可用 Provider。'}</div>`
             : list
                 .map((p) => {
                   const isActive = p.id === ps.activeProviderId || p.active;
@@ -4033,7 +4033,7 @@ function renderSettingsView() {
     <div class="page-header">
       <div>
         <h1 class="page-title">设置与审计</h1>
-        <p class="page-sub">管理模型 Provider / AIU Gateway Codex、默契边界与实时诊断日志</p>
+        <p class="page-sub">管理模型 Provider / SupaMec Gateway Codex、默契边界与实时诊断日志</p>
       </div>
     </div>
 
@@ -4049,7 +4049,7 @@ function renderSettingsView() {
           <div>
             <strong>🟢 已开启独立 CODEX_HOME 隔离（绝不污染你的 Codex App 侧边栏）</strong>
             <div style="font-size:12px;color:var(--ink-3);margin-top:2px;">
-              后台推理隔离目录：<code>${esc(state.isolatedCodexHomeDir || '~/.aiu-spy/codex-home')}</code> · 默认 <code>--ephemeral</code>
+              后台推理隔离目录：<code>${esc(state.isolatedCodexHomeDir || '~/.supamec/codex-home')}</code> · 默认 <code>--ephemeral</code>
             </div>
           </div>
           <div style="display:flex;gap:8px;">
@@ -4062,7 +4062,7 @@ function renderSettingsView() {
             ? `<div style="font-size:12px;color:var(--ink-2);padding-top:6px;border-top:1px solid var(--border);">
                 ${
                   state.codexCleanupReport.dryRun
-                    ? `扫描结果：发现 <strong>${state.codexCleanupReport.matchedFiles}</strong> 个由旧版 aiu-spy 写入 ~/.codex/sessions 的污染文件（约 ${Math.round((state.codexCleanupReport.freedBytes || 0) / 1024)} KB），你的正常个人研发会话不会被触碰。`
+                    ? `扫描结果：发现 <strong>${state.codexCleanupReport.matchedFiles}</strong> 个由旧版 supamec 写入 ~/.codex/sessions 的污染文件（约 ${Math.round((state.codexCleanupReport.freedBytes || 0) / 1024)} KB），你的正常个人研发会话不会被触碰。`
                     : `清理完成：已安全移除 <strong>${state.codexCleanupReport.deletedFiles}</strong> 个污染会话文件（释放 ${Math.round((state.codexCleanupReport.freedBytes || 0) / 1024)} KB）与 ${state.codexCleanupReport.deletedDbSessions} 条镜像记录。`
                 }
               </div>`
@@ -6150,10 +6150,10 @@ function bindEvents() {
         .map((e) => `${e.ts} [${String(e.level || 'info').toUpperCase()}] [${e.scope}] ${e.msg}${e.meta ? ' | ' + JSON.stringify(e.meta) : ''}`)
         .join('\n');
       try {
-        await navigator.clipboard.writeText(text || state.engineLogs.log_file || '~/.aiu-spy/logs/engine.log');
+        await navigator.clipboard.writeText(text || state.engineLogs.log_file || '~/.supamec/logs/engine.log');
         toast(`已复制 ${(state.engineLogs.entries || []).length} 条诊断日志`, 'success');
       } catch {
-        toast(`日志路径：${state.engineLogs.log_file || '~/.aiu-spy/logs/engine.log'}`);
+        toast(`日志路径：${state.engineLogs.log_file || '~/.supamec/logs/engine.log'}`);
       }
       return;
     }
@@ -6832,7 +6832,7 @@ function bindEvents() {
       const next = state.theme === 'dark' ? 'light' : 'dark';
       state.theme = next;
       document.documentElement.dataset.theme = next;
-      localStorage.setItem('aiu_spy_theme', next);
+      localStorage.setItem('supamec_theme', next);
       toast(next === 'dark' ? '已切换深色主题' : '已切换浅色主题');
       return;
     }
@@ -7316,7 +7316,7 @@ async function init() {
   if (window.webkit?.messageHandlers?.spyMac) {
     document.body.classList.add('is-mac-embedded');
   }
-  const savedTheme = localStorage.getItem('aiu_spy_theme');
+  const savedTheme = localStorage.getItem('supamec_theme');
   if (savedTheme === 'light' || savedTheme === 'dark') {
     state.theme = savedTheme;
     document.documentElement.dataset.theme = savedTheme;

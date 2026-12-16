@@ -185,7 +185,7 @@ export function useTwinWorkspace(): TwinWorkspaceState {
     }
   }, []);
 
-  // Report live browser/app window focus so desktop alerts suppress when actively viewing AIU-SPY
+  // Report live browser/app window focus so desktop alerts suppress when actively viewing SupaMec
   useEffect(() => {
     if (!isOnline) return;
     const report = () => {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Engine-owned Meego OpenAPI mutation CLI adapter.
 
-Reuses the pinned `vendor/aiu/meego/meego_openapi.py` Client and credential
+Reuses the pinned `vendor/integrations/meego/meego_openapi.py` Client and credential
 resolution verbatim without modifying vendored files. Always emits a single
 structured JSON object to stdout and exits 0 only on verified mutation receipts.
 """
@@ -16,7 +16,7 @@ import urllib.error
 from pathlib import Path
 from typing import Any, Callable
 
-VENDOR_MEEGO_DIR = Path(__file__).resolve().parents[2] / "vendor" / "aiu" / "meego"
+VENDOR_MEEGO_DIR = Path(__file__).resolve().parents[2] / "vendor" / "integrations" / "meego"
 if str(VENDOR_MEEGO_DIR) not in sys.path:
     sys.path.insert(0, str(VENDOR_MEEGO_DIR))
 

@@ -231,7 +231,7 @@ describe('Session-Scoped HMAC Tokens (M2-C)', () => {
     assert.throws(() => assertValidSessionToken(tampered, secret, { nowSeconds: now + 5 }))
   })
 
-  it('derives ProvenanceFromToken strictly from verified HMAC claims and ignores x-aiu-source spoofing', () => {
+  it('derives ProvenanceFromToken strictly from verified HMAC claims and ignores x-supamec-source spoofing', () => {
     const now = 1_700_000_000
     const token = signSessionToken(
       {
@@ -245,19 +245,19 @@ describe('Session-Scoped HMAC Tokens (M2-C)', () => {
       secret,
     )
 
-    // Spoofed x-aiu-source: owner_local without valid token -> rejected fail-closed
+    // Spoofed x-supamec-source: owner_local without valid token -> rejected fail-closed
     const spoofedNoToken = provenanceFromToken(
-      { 'x-aiu-source': 'owner_local' },
+      { 'x-supamec-source': 'owner_local' },
       secret,
       { nowSeconds: now + 1 },
     )
     assert.equal(spoofedNoToken.ok, false)
 
-    // With valid token + spoofed x-aiu-source -> provenance comes strictly from token
+    // With valid token + spoofed x-supamec-source -> provenance comes strictly from token
     const verified = provenanceFromToken(
       {
-        'x-aiu-source': 'owner_local',
-        'x-aiu-session-token': token,
+        'x-supamec-source': 'owner_local',
+        'x-supamec-session-token': token,
       },
       secret,
       { nowSeconds: now + 1 },
@@ -307,11 +307,11 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
   })
 
   it('proxies allowlisted requests over 0600 UDS, injects Vault secrets host-side, strips placeholders, and rejects 403/401', async (t) => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-egress-broker-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-egress-broker-'))
     const socketPath = join(tmp, 'egress.sock')
     const tokenSecret = 'broker-hmac-secret-123456'
     const realOpenAiKey = 'sk-real-openai-host-secret-9999'
-    const placeholder = 'aiu-placeholder-openai'
+    const placeholder = 'smc-placeholder-openai'
 
     const vault = new InMemoryTestVault()
     vault.setSecret('openai/api-key', realOpenAiKey)
@@ -385,8 +385,8 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
         path: 'https://api.openai.com/v1/responses',
         headers: {
           Host: 'api.openai.com',
-          'x-aiu-session-token': validToken,
-          'x-aiu-source': 'owner_local',
+          'x-supamec-session-token': validToken,
+          'x-supamec-source': 'owner_local',
           Authorization: `Bearer ${placeholder}`,
           'Content-Type': 'application/json',
         },
@@ -396,8 +396,8 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
       assert.equal(okRes.body.includes(realOpenAiKey), false)
       assert.equal(upstreamCalls.length, 1)
       assert.equal(upstreamCalls[0]!.headers.authorization, `Bearer ${realOpenAiKey}`)
-      assert.equal(upstreamCalls[0]!.headers['x-aiu-session-token'], undefined)
-      assert.equal(upstreamCalls[0]!.headers['x-aiu-source'], undefined)
+      assert.equal(upstreamCalls[0]!.headers['x-supamec-session-token'], undefined)
+      assert.equal(upstreamCalls[0]!.headers['x-supamec-source'], undefined)
 
       // 2. Upstream error scrubbing never exposes real secret back to child
       const errRes = await brokerHttpRequest({
@@ -408,7 +408,7 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
         path: 'https://api.openai.com/leak-error',
         headers: {
           Host: 'api.openai.com',
-          'x-aiu-session-token': validToken,
+          'x-supamec-session-token': validToken,
           Authorization: `Bearer ${placeholder}`,
         },
       })
@@ -426,7 +426,7 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
         path: 'https://api.github.com/user',
         headers: {
           Host: 'api.github.com',
-          'x-aiu-session-token': validToken,
+          'x-supamec-session-token': validToken,
           Authorization: `Bearer ${placeholder}`,
         },
       })
@@ -454,7 +454,7 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
         path: 'https://api.openai.com/v1/models',
         headers: {
           Host: 'api.openai.com',
-          'x-aiu-session-token': noToolToken,
+          'x-supamec-session-token': noToolToken,
           Authorization: `Bearer ${placeholder}`,
         },
       })
@@ -485,7 +485,7 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
           method: 'GET',
           path: blockedUrl,
           headers: {
-            'x-aiu-session-token': validToken,
+            'x-supamec-session-token': validToken,
           },
         })
         assert.equal(res.statusCode, 403, `Expected 403 for ${blockedUrl}, got ${res.statusCode}`)
@@ -514,7 +514,7 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
               }),
           method: 'CONNECT',
           path: 'open.feishu.cn:443',
-          headers: { 'x-aiu-session-token': validToken },
+          headers: { 'x-supamec-session-token': validToken },
         })
         req.on('connect', (res, sock) => {
           sock.destroy()
@@ -540,7 +540,7 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
               }),
           method: 'CONNECT',
           path: 'api.openai.com:443',
-          headers: { 'x-aiu-session-token': validToken },
+          headers: { 'x-supamec-session-token': validToken },
         })
         req.on('connect', (res, sock) => {
           sock.once('data', (chunk: Buffer) => {
@@ -569,13 +569,21 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
   })
 
   it('enforces Feishu pack authorization & DNS private-IP rebinding protection', async (t) => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-egress-pack-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-egress-pack-'))
     const socketPath = join(tmp, 'egress-pack.sock')
 
     const broker = new EgressBroker({
       socketPath,
       allowedDomains: ['*', 'rebind.example.com'],
       packAuthorizedDomains: ['open.feishu.cn'],
+      isolatedDomainExclusions: [
+        '*.feishu.cn',
+        '*.larksuite.com',
+        '*.larkoffice.com',
+        'open.feishu.cn',
+        '*.feishu-boe.cn',
+        '*.bytedance.net',
+      ],
       requireSessionToken: false,
       checkDnsPrivateIp: true,
       dnsResolver: async (host) => {
@@ -635,27 +643,34 @@ describe('Host Egress Proxy & Credential Broker over UDS (M2-C)', () => {
 })
 
 describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
-  it('persists AES-256-GCM 0600 secrets in HeadlessFileVault and detects tampering', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-headless-vault-'))
+  it('persists AES-256-GCM 0600 secrets in HeadlessFileVault with explicit masterKey and fails closed without key material', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-headless-vault-'))
     try {
       const filePath = join(tmp, 'vault.enc.json')
-      const vault = new HeadlessFileVault({ filePath })
+      const masterKey = 'test-ephemeral-master-key-01'
+      const vault = new HeadlessFileVault({ filePath, masterKey })
       vault.setSecret(VAULT_KEY_API_TOKEN, 'tok_core_1234567890')
       vault.setSecret(VAULT_KEY_GATEWAY_API_KEY, 'gw_key_abcdef')
 
       assert.equal(statSync(filePath).mode & 0o777, 0o600)
-      assert.equal(statSync(vault.keyFilePath).mode & 0o777, 0o600)
+      // P0-12: plaintext .key file must NEVER be created beside ciphertext
+      assert.equal(existsSync(vault.keyFilePath), false)
       const diskRaw = readFileSync(filePath, 'utf8')
       assert.equal(diskRaw.includes('tok_core_1234567890'), false)
       assert.equal(diskRaw.includes('gw_key_abcdef'), false)
 
       // Reopen fresh instance from disk
-      const reopened = new HeadlessFileVault({ filePath })
+      const reopened = new HeadlessFileVault({ filePath, masterKey })
       assert.equal(reopened.getSecret(VAULT_KEY_API_TOKEN), 'tok_core_1234567890')
       assert.equal(reopened.getSecret(VAULT_KEY_GATEWAY_API_KEY), 'gw_key_abcdef')
       assert.deepEqual(reopened.listKeys(), [VAULT_KEY_API_TOKEN, VAULT_KEY_GATEWAY_API_KEY])
       assert.equal(reopened.deleteSecret(VAULT_KEY_GATEWAY_API_KEY), true)
       assert.equal(reopened.hasSecret(VAULT_KEY_GATEWAY_API_KEY), false)
+
+      // Fail-closed when no masterKey / passphrase / keyring is provided
+      const keyless = new HeadlessFileVault({ filePath: join(tmp, 'keyless.enc.json') })
+      assert.throws(() => keyless.setSecret('k', 'v'), /requires masterKey/i)
+      assert.equal(existsSync(join(tmp, 'keyless.enc.json.key')), false)
 
       // Tampering with ciphertext fails closed
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { ciphertext: string }
@@ -668,7 +683,7 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
   })
 
   it('falls back cleanly from restricted MacKeychainVault to HeadlessFileVault', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-fallback-vault-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-fallback-vault-'))
     try {
       const restrictedRunner: KeychainCommandRunner = {
         run() {
@@ -676,7 +691,10 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
         },
       }
       const primary = new MacKeychainVault({ runner: restrictedRunner })
-      const fallback = new HeadlessFileVault({ filePath: join(tmp, 'fallback.enc.json') })
+      const fallback = new HeadlessFileVault({
+        filePath: join(tmp, 'fallback.enc.json'),
+        masterKey: 'fallback-ephemeral-key',
+      })
       const vault = new FallbackSecretVault(primary, fallback)
 
       vault.setSecret(VAULT_KEY_API_TOKEN, 'headless-api-token-value')
@@ -689,6 +707,7 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
       const autoFile = createSecretVault({
         backend: 'file',
         fallbackFilePath: join(tmp, 'auto.enc.json'),
+        masterKey: 'auto-file-ephemeral-key',
       })
       autoFile.setSecret('test/key', 'auto-secret')
       assert.equal(autoFile.getSecret('test/key'), 'auto-secret')
@@ -698,29 +717,32 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
   })
 
   it('migrates api-token and gateway keys into Vault and securely wipes plaintext sources', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-migrate-secrets-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-migrate-secrets-'))
     try {
       const stateDir = join(tmp, 'state')
       const gatewayRuntimeDir = join(tmp, 'gateway', 'runtime')
-      const aiuAppHomeDir = join(tmp, 'aiu-app-home')
+      const gatewayHomeDir = join(tmp, 'gateway-home')
       mkdirSync(stateDir, { recursive: true })
       mkdirSync(gatewayRuntimeDir, { recursive: true })
-      mkdirSync(aiuAppHomeDir, { recursive: true })
+      mkdirSync(gatewayHomeDir, { recursive: true })
 
       const apiTokenPath = join(stateDir, 'api-token')
       const gatewayKeyPath = join(gatewayRuntimeDir, 'api-key')
-      const bridgeKeyPath = join(aiuAppHomeDir, 'modelhub-bridge-api-key')
+      const bridgeKeyPath = join(gatewayHomeDir, 'modelhub-bridge-api-key')
 
       writeFileSync(apiTokenPath, 'core_api_token_abc123\n', { mode: 0o600 })
       writeFileSync(gatewayKeyPath, 'gw_runtime_key_def456\n', { mode: 0o600 })
       writeFileSync(bridgeKeyPath, 'bridge_key_ghi789\n', { mode: 0o600 })
 
-      const vault = new HeadlessFileVault({ filePath: join(tmp, 'vault.enc.json') })
+      const vault = new HeadlessFileVault({
+        filePath: join(tmp, 'vault.enc.json'),
+        masterKey: 'migrate-ephemeral-key',
+      })
       const result = migratePlaintextSecretsToVault({
         vault,
         stateDir,
         gatewayDataDir: join(tmp, 'gateway'),
-        aiuAppHomeDir,
+        gatewayHomeDir,
       })
 
       assert.equal(result.migratedCount, 3)
@@ -743,7 +765,7 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
 })
 
 describe('Adapter Subprocess Env Sanitization (M2-C)', () => {
-  it('strips AIU_CORE_TOKEN, LLM keys, SSH_AUTH_SOCK, and unrelated secrets in exec & codebase-rosters', async () => {
+  it('strips SUPAMEC_CORE_TOKEN, LLM keys, SSH_AUTH_SOCK, and unrelated secrets in exec & codebase-rosters', async () => {
     const dirtyEnv: NodeJS.ProcessEnv = {
       PATH: '/usr/bin:/bin',
       HOME: '/tmp/home',
@@ -751,7 +773,7 @@ describe('Adapter Subprocess Env Sanitization (M2-C)', () => {
       LC_ALL: 'en_US.UTF-8',
       TERM: 'xterm-256color',
       TMPDIR: '/tmp',
-      AIU_CORE_TOKEN: 'secret-core-token',
+      SUPAMEC_CORE_TOKEN: 'secret-core-token',
       OPENAI_API_KEY: 'sk-openai-secret',
       ANTHROPIC_API_KEY: 'sk-ant-secret',
       SSH_AUTH_SOCK: '/tmp/ssh.sock',
@@ -767,7 +789,7 @@ describe('Adapter Subprocess Env Sanitization (M2-C)', () => {
       assert.equal(env.GIT_CONFIG_GLOBAL, '/dev/null')
       assert.equal(env.GIT_CONFIG_NOSYSTEM, '1')
       assert.equal(env.BYTEDCLI_NO_AUTO_UPGRADE, '1')
-      assert.equal(env.AIU_CORE_TOKEN, undefined)
+      assert.equal(env.SUPAMEC_CORE_TOKEN, undefined)
       assert.equal(env.OPENAI_API_KEY, undefined)
       assert.equal(env.ANTHROPIC_API_KEY, undefined)
       assert.equal(env.SSH_AUTH_SOCK, undefined)
@@ -778,9 +800,9 @@ describe('Adapter Subprocess Env Sanitization (M2-C)', () => {
     }
 
     // End-to-end spawn verification via readCommand with a temporary mock `bytedcli` on PATH
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-exec-env-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-exec-env-'))
     const prevPath = process.env.PATH
-    const prevCoreToken = process.env.AIU_CORE_TOKEN
+    const prevCoreToken = process.env.SUPAMEC_CORE_TOKEN
     const prevOpenAi = process.env.OPENAI_API_KEY
     const prevSshSock = process.env.SSH_AUTH_SOCK
     const prevExtra = process.env.UNRELATED_HOST_SECRET
@@ -796,7 +818,7 @@ process.stdout.write(JSON.stringify(process.env));
       chmodSync(mockBin, 0o755)
 
       process.env.PATH = `${tmp}:${prevPath ?? ''}`
-      process.env.AIU_CORE_TOKEN = 'live-core-token-leak-test'
+      process.env.SUPAMEC_CORE_TOKEN = 'live-core-token-leak-test'
       process.env.OPENAI_API_KEY = 'sk-live-openai-leak-test'
       process.env.SSH_AUTH_SOCK = '/tmp/live-ssh.sock'
       process.env.UNRELATED_HOST_SECRET = 'live-extra-secret'
@@ -810,15 +832,15 @@ process.stdout.write(JSON.stringify(process.env));
       assert.equal(childEnv.BYTEDCLI_NO_AUTO_UPGRADE, '1')
       assert.equal(childEnv.GIT_CONFIG_GLOBAL, '/dev/null')
       assert.equal(childEnv.GIT_CONFIG_NOSYSTEM, '1')
-      assert.equal(childEnv.AIU_CORE_TOKEN, undefined)
+      assert.equal(childEnv.SUPAMEC_CORE_TOKEN, undefined)
       assert.equal(childEnv.OPENAI_API_KEY, undefined)
       assert.equal(childEnv.SSH_AUTH_SOCK, undefined)
       assert.equal(childEnv.UNRELATED_HOST_SECRET, undefined)
     } finally {
       if (prevPath === undefined) delete process.env.PATH
       else process.env.PATH = prevPath
-      if (prevCoreToken === undefined) delete process.env.AIU_CORE_TOKEN
-      else process.env.AIU_CORE_TOKEN = prevCoreToken
+      if (prevCoreToken === undefined) delete process.env.SUPAMEC_CORE_TOKEN
+      else process.env.SUPAMEC_CORE_TOKEN = prevCoreToken
       if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY
       else process.env.OPENAI_API_KEY = prevOpenAi
       if (prevSshSock === undefined) delete process.env.SSH_AUTH_SOCK

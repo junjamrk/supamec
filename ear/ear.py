@@ -1446,10 +1446,10 @@ class DualTrackPipeline:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="AIU-SPY local dual-track meeting audio & Grill pipeline")
+    parser = argparse.ArgumentParser(description="SupaMec local dual-track meeting audio & Grill pipeline")
     parser.add_argument("--meeting-id", required=True, help="Meeting identifier")
     parser.add_argument("--meeting-dir", required=True, help="Directory for transcript.jsonl & artifacts")
-    parser.add_argument("--engine-url", default=os.environ.get("AIU_SPY_URL", "http://127.0.0.1:7788"))
+    parser.add_argument("--engine-url", default=os.environ.get("SUPAMEC_URL", "http://127.0.0.1:7788"))
     parser.add_argument(
         "--context",
         "--context-file",

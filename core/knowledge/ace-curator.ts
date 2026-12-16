@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { Store } from '../storage/store.ts'
 import { segmentForCjkFts } from './cjk-fts.ts'
@@ -342,6 +342,129 @@ export function appendReaddTombstone(
   return tomb
 }
 
+export function readSqliteTombstones(
+  db: DatabaseSync | undefined,
+  brain: BrainKind,
+  nowIso: string,
+): ReaddTombstone[] {
+  if (!db) return []
+  const out: ReaddTombstone[] = []
+  try {
+    const claimRows = db.prepare(`
+      SELECT claim_id, subject_id, value_json, source_ref, t_recorded_at, readd_blocked_until
+      FROM kb_claims
+      WHERE brain = ? AND status = 'retracted' AND readd_blocked_until IS NOT NULL AND readd_blocked_until > ?
+    `).all(brain, nowIso) as Array<Record<string, unknown>>
+    for (const r of claimRows) {
+      let text = String(r.value_json ?? '')
+      try {
+        const parsed = JSON.parse(text) as unknown
+        if (typeof parsed === 'string') text = parsed
+      } catch {
+        // keep raw
+      }
+      if (!text.trim()) continue
+      out.push({
+        tombstoneId: String(r.claim_id),
+        brain,
+        slug: String(r.subject_id),
+        text: text.trim(),
+        tokens: tokenizeForLexicalMatch(text),
+        reason: String(r.source_ref ?? 'sqlite_retracted_claim'),
+        createdAtIso: String(r.t_recorded_at ?? nowIso),
+        readdBlockedUntil: String(r.readd_blocked_until),
+      })
+    }
+  } catch {
+    // kb_claims optional
+  }
+  try {
+    const undoRows = db.prepare(`
+      SELECT regression_id, dream_id, tombstone_text, blocked_until, created_at
+      FROM dream_undo_regressions
+      WHERE brain = ? AND blocked_until > ?
+    `).all(brain, nowIso) as Array<Record<string, unknown>>
+    for (const r of undoRows) {
+      const lines = String(r.tombstone_text ?? '').split(/\r?\n/u).map(l => l.trim()).filter(Boolean)
+      for (const line of lines) {
+        out.push({
+          tombstoneId: String(r.regression_id),
+          brain,
+          text: line,
+          tokens: tokenizeForLexicalMatch(line),
+          reason: `dream_undo_regression:${String(r.dream_id)}`,
+          createdAtIso: String(r.created_at ?? nowIso),
+          readdBlockedUntil: String(r.blocked_until),
+        })
+      }
+    }
+  } catch {
+    // dream_undo_regressions optional
+  }
+  return out
+}
+
+export function recordSqliteTombstone(
+  db: DatabaseSync | undefined,
+  input: {
+    owner: string
+    brain: BrainKind
+    slug?: string
+    text: string
+    reason: string
+    nowMs: number
+    blockedDays?: number
+  },
+): ReaddTombstone | null {
+  if (!db) return null
+  const text = input.text.trim()
+  if (!text) return null
+  const blockedDays = input.blockedDays ?? READD_BLOCK_DAYS
+  const createdAtIso = new Date(input.nowMs).toISOString()
+  const readdBlockedUntil = new Date(input.nowMs + blockedDays * 86_400_000).toISOString()
+  const hash = createHash('sha256').update(`${input.brain}:${input.slug ?? ''}:${text}`).digest('hex').slice(0, 16)
+  const claimId = `tomb_${hash}`
+  try {
+    db.prepare(`
+      INSERT INTO kb_claims(
+        claim_id, owner, brain, subject_id, predicate, qualifier, value_json,
+        cardinality, decay_tier, trust_tag, sensitivity, status, supersedes_id,
+        t_valid_from, t_valid_to, t_recorded_at, t_expired_at,
+        source_ref, source_quote, confidence, upvote_count, last_upvoted_at, readd_blocked_until
+      ) VALUES (?, ?, ?, ?, 'status_note', ?, ?, 'multi', 'event_1w', 'agent_dreamed', ?, 'retracted', NULL, ?, ?, ?, ?, ?, NULL, 0.5, 0, NULL, ?)
+      ON CONFLICT(claim_id) DO UPDATE SET
+        t_expired_at = excluded.t_expired_at,
+        readd_blocked_until = excluded.readd_blocked_until
+    `).run(
+      claimId,
+      input.owner,
+      input.brain,
+      input.slug ?? 'dream:tombstone',
+      `tomb:${hash}`,
+      JSON.stringify(text),
+      input.brain === 'private' ? 'l4' : 'normal',
+      createdAtIso,
+      createdAtIso,
+      createdAtIso,
+      createdAtIso,
+      input.reason,
+      readdBlockedUntil,
+    )
+    return {
+      tombstoneId: claimId,
+      brain: input.brain,
+      ...(input.slug ? { slug: input.slug } : {}),
+      text,
+      tokens: tokenizeForLexicalMatch(text),
+      reason: input.reason,
+      createdAtIso,
+      readdBlockedUntil,
+    }
+  } catch {
+    return null
+  }
+}
+
 export function findBlockingTombstone(
   tombstones: readonly ReaddTombstone[],
   brain: BrainKind,
@@ -367,13 +490,43 @@ export function findBlockingTombstone(
 
 // ---- Page Protection & Line Lookup Helpers ----
 
+export function stripInjectedMemoryBlocks(text: string): string {
+  return text
+    .replace(/<memory_ctx_[a-f0-9]+\b[^>]*>[\s\S]*?<\/memory_ctx_[a-f0-9]+>/giu, '')
+    .replace(/<memory\b[^>]*>[\s\S]*?<\/memory>/giu, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * ReDoS-safe regex validation for `disclosure_rules` (L0).
+ * Rejects invalid syntax, >256 chars, nested quantifiers (`(a+)+`, `(a*)*`, `([a-z]+)+`), and overlapping alternations.
+ */
+export function isSafeDisclosureRegex(pattern: string): boolean {
+  const trimmed = pattern.trim()
+  if (!trimmed || trimmed.length > 256) return false
+  // Detect nested quantifiers like (...+)+, (...*)+, (...+)*, (...{n,})+
+  if (/\((?:[^()\\]|\\.)*[+*?}\]]\s*\)\s*[+*{]/u.test(trimmed)) return false
+  // Detect repeated quantified groups
+  if (/([+*]|\{\d+,\d*\})\s*\)\s*([+*]|\{\d+,\d*\})/u.test(trimmed)) return false
+  // Detect catastrophic alternation inside quantified group like (a|aa)+
+  if (/\([^)]*\|[^)]*\)\s*[+*{]/u.test(trimmed)) return false
+  try {
+    new RegExp(trimmed, 'iu')
+    return true
+  } catch {
+    return false
+  }
+}
+
 function isOwnerLockedContent(rawMarkdown: string, frontmatter?: Record<string, string>): boolean {
   if (OWNER_LOCKED_START_RE.test(rawMarkdown)) return true
   if (!frontmatter) return false
   if (frontmatter.owner_locked === 'true' || frontmatter.ownerLocked === 'true' || frontmatter.locked === 'true') {
     return true
   }
-  return frontmatter.trust === 'owner_verified'
+  const tag = (frontmatter.trust_tag ?? frontmatter.trustTag ?? '').trim()
+  return tag === 'owner_verified'
 }
 
 function getLockedLineSet(lines: readonly string[]): Set<number> {
@@ -498,7 +651,10 @@ export function applyAceDeltas(opts: {
   claims?: ClaimsStore
 }): AceApplyResult {
   const nowIso = new Date(opts.nowMs).toISOString()
-  const tombstones = opts.tombstoneFilePath ? readTombstones(opts.tombstoneFilePath) : []
+  const tombstones = [
+    ...(opts.tombstoneFilePath ? readTombstones(opts.tombstoneFilePath) : []),
+    ...readSqliteTombstones(opts.db, opts.brain, nowIso),
+  ]
   const outcomes: AceAppliedOpOutcome[] = []
   const changedFilesSet = new Set<string>()
   const tombstonesAdded: ReaddTombstone[] = []
@@ -788,6 +944,18 @@ export function applyAceDeltas(opts: {
           tombstones.push(tomb)
           tombstonesAdded.push(tomb)
         }
+        const sqlTomb = recordSqliteTombstone(opts.db, {
+          owner: opts.owner,
+          brain: opts.brain,
+          slug,
+          text: removedBody,
+          reason: op.reason ?? 'expel_score_pruned_at_zero',
+          nowMs: opts.nowMs,
+        })
+        if (sqlTomb) {
+          tombstones.push(sqlTomb)
+          if (!opts.tombstoneFilePath) tombstonesAdded.push(sqlTomb)
+        }
         opStatus = 'pruned'
         opReason = 'score_reached_zero'
         prunedCount += 1
@@ -809,7 +977,7 @@ export function applyAceDeltas(opts: {
       slug,
       title,
       brain: opts.brain,
-      trustTag: existing?.trustTag === 'owner_verified' ? 'owner_verified' : 'agent_dreamed',
+      trustTag: 'agent_dreamed',
       sensitivity,
       sourceRef: (op.op === 'ADD_BULLET' || op.op === 'UPDATE_BULLET' || op.op === 'APPEND_TIMELINE' ? op.sourceRef : undefined)
         ?? existing?.sourceRef
@@ -895,6 +1063,8 @@ export function runOrcaTidyUp(opts: {
   dreamId: string
   nowMs: number
   tombstoneFilePath?: string
+  db?: DatabaseSync
+  owner?: string
   truthLossCap?: number
   mergeSimilarityThreshold?: number
 }): OrcaTidyUpReport {
@@ -1093,6 +1263,18 @@ export function runOrcaTidyUp(opts: {
           })
           tombstonesWritten.push(tomb)
         }
+        const sqlTomb = recordSqliteTombstone(opts.db, {
+          owner: opts.owner ?? 'owner',
+          brain: opts.brain,
+          slug,
+          text: b.parsed.body,
+          reason: b.reason,
+          nowMs: opts.nowMs,
+          blockedDays: READD_BLOCK_DAYS,
+        })
+        if (sqlTomb && !opts.tombstoneFilePath) {
+          tombstonesWritten.push(sqlTomb)
+        }
       }
     }
 
@@ -1108,7 +1290,7 @@ export function runOrcaTidyUp(opts: {
       slug,
       title: state.parsedPage.title,
       brain: opts.brain,
-      trustTag: state.parsedPage.trustTag === 'owner_verified' ? 'owner_verified' : 'agent_dreamed',
+      trustTag: 'agent_dreamed',
       sensitivity: state.parsedPage.sensitivity,
       sourceRef: state.parsedPage.sourceRef,
       updatedAtIso: nowIso,
@@ -1177,7 +1359,7 @@ interface TrajectoryEntry {
 
 /**
  * Distills draft `SKILL.md` candidates into `<skillsDir>/candidates/<slug>/SKILL.md`
- * (default `~/.aiu-spy/skills/candidates/<slug>/SKILL.md`) whenever `learning_signals` (`harness_trajectory`)
+ * (default `~/.supamec/skills/candidates/<slug>/SKILL.md`) whenever `learning_signals` (`harness_trajectory`)
  * shows `>= 2` satisfied multi-step runs for a task pattern.
  */
 export function distillSkillCandidates(opts: {
@@ -1186,9 +1368,10 @@ export function distillSkillCandidates(opts: {
   brain?: BrainKind
   skillsDir?: string
   minSatisfiedRuns?: number
+  db?: DatabaseSync
   nowMs?: number
 }): SkillCandidateResult[] {
-  const skillsRoot = opts.skillsDir ?? join(homedir(), '.aiu-spy', 'skills')
+  const skillsRoot = opts.skillsDir ?? join(homedir(), '.supamec', 'skills')
   const candidatesRoot = join(skillsRoot, 'candidates')
   const minRuns = Math.max(2, opts.minSatisfiedRuns ?? SKILL_CANDIDATE_MIN_RUNS)
   const signals = opts.claims.queryLearningSignals({
@@ -1288,6 +1471,37 @@ export function distillSkillCandidates(opts: {
     ].join('\n')
 
     writeFileSync(skillPath, content, 'utf8')
+    if (opts.db) {
+      try {
+        ensurePolicyAndChannelsSchema(opts.db)
+        const scopeKey = `skill:${slug}`
+        const existingProp = opts.db.prepare(`
+          SELECT 1 FROM learning_proposals
+          WHERE owner = ? AND kind = 'skill_promote' AND scope_key = ? AND status IN ('open', 'accepted', 'dismissed')
+        `).get(opts.owner, scopeKey)
+        if (!existingProp) {
+          opts.db.prepare(`
+            INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
+            VALUES (?, ?, 'skill_promote', ?, ?, 'open', ?, NULL)
+          `).run(
+            `prop_${randomUUID()}`,
+            opts.owner,
+            scopeKey,
+            JSON.stringify({
+              slug,
+              title: primary.title,
+              candidatePath: skillPath,
+              targetPath: join(skillsRoot, slug, 'SKILL.md'),
+              runCount: runs.length,
+              brain,
+            }),
+            opts.nowMs ?? Date.now(),
+          )
+        }
+      } catch {
+        // learning_proposals optional
+      }
+    }
     results.push({
       slug,
       filePath: skillPath,
@@ -1342,7 +1556,9 @@ export function collectReflectorInputs(opts: {
         const stream = String(r.stream)
         const sens = opts.streamSensitivity ? opts.streamSensitivity(stream) : 'normal'
         if (!isPrivate && sens === 'l4') continue
-        const text = String(r.plain_text ?? '').slice(0, 400)
+        const rawText = String(r.plain_text ?? '')
+        const text = stripInjectedMemoryBlocks(rawText).slice(0, 400)
+        if (!text) continue
         if (!isPrivate && detectL4OrSecretLeak(text).leaked) continue
         recentEvents.push({
           id: String(r.id),
@@ -1390,7 +1606,7 @@ export function collectReflectorInputs(opts: {
       patternSlug: String(p.patternSlug ?? p.taskPattern ?? sig.scopeKey ?? 'workflow'),
       satisfied: p.satisfied === true || p.outcome === 'satisfied' || p.outcome === 'success',
       steps,
-      summary: String(p.summary ?? p.goal ?? '').slice(0, 240),
+      summary: stripInjectedMemoryBlocks(String(p.summary ?? p.goal ?? '')).slice(0, 240),
     })
   }
   if (db) {
@@ -1599,7 +1815,12 @@ export async function reflectWithModelToDeltas(opts: {
       slug: p.slug,
       title: p.title,
       trustTag: p.trustTag,
-      compiledTruth: p.compiledTruth.slice(0, 320),
+      anchoredTruth: p.compiledTruth
+        .split(/\r?\n/u)
+        .slice(0, 16)
+        .map((line, i) => `${formatLineAnchor(i + 1, line)} ${line}`)
+        .join('\n')
+        .slice(0, 640),
     })),
     learningSignals: opts.bundle.learningSignals.slice(0, 20),
     recentEvents: opts.bundle.recentEvents.slice(0, 20),

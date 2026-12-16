@@ -1,8 +1,9 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
+import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 
-export const SESSION_TOKEN_PREFIX = 'aiust_v1'
+export const SESSION_TOKEN_PREFIX = 'smcst_v1'
 export const DEFAULT_SESSION_TOKEN_TTL_SECONDS = 900
 
 export type TokenSensitivity = 'normal' | 'l4' | 'unknown'
@@ -47,6 +48,7 @@ export type SessionTokenFailureReason =
   | 'invalid_signature'
   | 'invalid_claims'
   | 'expired'
+  | 'revoked'
   | 'session_mismatch'
   | 'run_mismatch'
   | 'tool_not_allowed'
@@ -60,6 +62,72 @@ export interface VerifySessionTokenOptions {
   requiredTool?: string
   requiredScope?: string
   maxAllowedSensitivity?: TokenSensitivity
+  requireJti?: boolean
+  db?: DatabaseSync
+  isRevoked?: (claims: SessionTokenClaims) => boolean
+}
+
+export const REVOKED_TOKENS_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti TEXT PRIMARY KEY,
+    session_id TEXT,
+    run_id TEXT,
+    revoked_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens(expires_at);
+`
+
+export function ensureRevokedTokensSchema(db: DatabaseSync): void {
+  db.exec(REVOKED_TOKENS_TABLE_SQL)
+}
+
+function hasRevokedTokensTable(db: DatabaseSync): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'revoked_tokens'").get(),
+  )
+}
+
+export function revokeToken(
+  db: DatabaseSync,
+  input: {
+    jti: string
+    sessionId?: string | null
+    runId?: string | null
+    revokedAt?: number
+    expiresAt?: number
+  },
+): void {
+  const jti = input.jti.trim()
+  if (!jti) throw new Error('jti must be non-empty')
+  ensureRevokedTokensSchema(db)
+  const nowSec = Math.floor(Date.now() / 1000)
+  const revokedAt = input.revokedAt ?? nowSec
+  const expiresAt = input.expiresAt ?? (revokedAt + DEFAULT_SESSION_TOKEN_TTL_SECONDS)
+  db.prepare(`
+    INSERT INTO revoked_tokens (jti, session_id, run_id, revoked_at, expires_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(jti) DO UPDATE SET
+      revoked_at = excluded.revoked_at,
+      expires_at = MAX(revoked_tokens.expires_at, excluded.expires_at)
+  `).run(jti, input.sessionId ?? null, input.runId ?? null, revokedAt, expiresAt)
+}
+
+export function isTokenRevoked(
+  db: DatabaseSync,
+  jti: string,
+): boolean {
+  if (!jti || !hasRevokedTokensTable(db)) return false
+  return Boolean(db.prepare('SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1').get(jti))
+}
+
+export function pruneExpiredRevokedTokens(
+  db: DatabaseSync,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): number {
+  if (!hasRevokedTokensTable(db)) return 0
+  const res = db.prepare('DELETE FROM revoked_tokens WHERE expires_at <= ?').run(nowSeconds)
+  return Number(res.changes)
 }
 
 export type VerifySessionTokenResult =
@@ -121,15 +189,28 @@ export function signSessionToken(
   return `${signingInput}.${sigB64}`
 }
 
+export type SessionTokenSecretInput = string | readonly string[] | undefined | null
+
+function normalizeSecrets(secretOrSecrets: SessionTokenSecretInput): string[] {
+  if (typeof secretOrSecrets === 'string') {
+    return secretOrSecrets.length > 0 ? [secretOrSecrets] : []
+  }
+  if (Array.isArray(secretOrSecrets)) {
+    return secretOrSecrets.filter((s): s is string => typeof s === 'string' && s.length > 0)
+  }
+  return []
+}
+
 export function verifySessionToken(
   token: string | undefined | null,
-  secret: string | undefined | null,
+  secret: SessionTokenSecretInput,
   opts: VerifySessionTokenOptions = {},
 ): VerifySessionTokenResult {
   if (typeof token !== 'string' || token.trim().length === 0) {
     return { ok: false, reason: 'missing_token', error: 'Missing session token' }
   }
-  if (typeof secret !== 'string' || secret.length === 0) {
+  const secrets = normalizeSecrets(secret)
+  if (secrets.length === 0) {
     return { ok: false, reason: 'missing_secret', error: 'Missing session token verification secret' }
   }
 
@@ -155,8 +236,16 @@ export function verifySessionToken(
     return { ok: false, reason: 'malformed', error: 'Malformed session token signature encoding' }
   }
 
-  const expectedSig = computeHmacSignature(`${prefix}.${payloadB64}`, secret)
-  if (!timingSafeEqual(providedSig, expectedSig)) {
+  const signingInput = `${prefix}.${payloadB64}`
+  let signatureMatched = false
+  for (const candidateSecret of secrets) {
+    const expectedSig = computeHmacSignature(signingInput, candidateSecret)
+    if (timingSafeEqual(providedSig, expectedSig)) {
+      signatureMatched = true
+      break
+    }
+  }
+  if (!signatureMatched) {
     return { ok: false, reason: 'invalid_signature', error: 'Invalid session token signature' }
   }
 
@@ -180,6 +269,14 @@ export function verifySessionToken(
   const nowSeconds = opts.nowSeconds ?? Math.floor(Date.now() / 1000)
   if (!Number.isFinite(nowSeconds) || nowSeconds >= claims.exp) {
     return { ok: false, reason: 'expired', error: 'Session token expired' }
+  }
+
+  if (opts.requireJti && !claims.jti) {
+    return { ok: false, reason: 'invalid_claims', error: 'Session token missing jti claim' }
+  }
+
+  if (opts.isRevoked?.(claims) || (opts.db && claims.jti && isTokenRevoked(opts.db, claims.jti))) {
+    return { ok: false, reason: 'revoked', error: 'Session token has been revoked' }
   }
 
   if (opts.requiredSessionId !== undefined && claims.sessionId !== opts.requiredSessionId) {
@@ -222,7 +319,7 @@ export function verifySessionToken(
 
 export function assertValidSessionToken(
   token: string | undefined | null,
-  secret: string | undefined | null,
+  secret: SessionTokenSecretInput,
   opts: VerifySessionTokenOptions = {},
 ): SessionTokenClaims {
   const result = verifySessionToken(token, secret, opts)
@@ -245,7 +342,7 @@ function firstHeaderValue(value: string | string[] | undefined): string | undefi
 }
 
 export function extractSessionTokenFromHeaders(headers: IncomingHttpHeaders): string | undefined {
-  const direct = firstHeaderValue(headers['x-aiu-session-token'])
+  const direct = firstHeaderValue(headers['x-supamec-session-token'])
   if (direct) return direct
 
   const proxyAuth = firstHeaderValue(headers['proxy-authorization'])
@@ -256,9 +353,9 @@ export function extractSessionTokenFromHeaders(headers: IncomingHttpHeaders): st
     }
   }
 
-  const xAiuToken = firstHeaderValue(headers['x-aiu-token'])
-  if (xAiuToken && xAiuToken.startsWith(`${SESSION_TOKEN_PREFIX}.`)) {
-    return xAiuToken
+  const xSupaMecToken = firstHeaderValue(headers['x-supamec-token'])
+  if (xSupaMecToken && xSupaMecToken.startsWith(`${SESSION_TOKEN_PREFIX}.`)) {
+    return xSupaMecToken
   }
 
   const auth = firstHeaderValue(headers.authorization)
@@ -274,11 +371,11 @@ export function extractSessionTokenFromHeaders(headers: IncomingHttpHeaders): st
 
 /**
  * Derives caller provenance strictly from a verified HMAC session token.
- * Deliberately ignores spoofable headers like `x-aiu-source`.
+ * Deliberately ignores spoofable headers like `x-supamec-source`.
  */
 export function provenanceFromToken(
   tokenOrHeaders: string | IncomingHttpHeaders | undefined | null,
-  secret: string | undefined | null,
+  secret: SessionTokenSecretInput,
   opts: VerifySessionTokenOptions = {},
 ): { ok: true; provenance: ProvenanceFromToken } | { ok: false; reason: SessionTokenFailureReason; error: string } {
   const token = typeof tokenOrHeaders === 'string' || tokenOrHeaders == null

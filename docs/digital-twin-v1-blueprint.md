@@ -1,4 +1,4 @@
-# AIU-SPY 数字分身重构总蓝图（v1）
+# SupaMec 数字分身重构总蓝图（v1）
 
 > [!IMPORTANT]
 > **核心转向**：彻底砍掉「多面板、多 Tab、多概念暴露」的 Agent 指挥工作台，回归**只服务你一人、常驻本机、有独立犀利人格、以深度世界与代码记忆驱动主动处理的数字分身**。
@@ -116,7 +116,7 @@ flowchart TD
     Router -->|"fast（L1 快筛/切线索/微梦抽取/折叠）"| AISDK["通用模型平面：Vercel AI SDK（ai + @ai-sdk/* + wrapLanguageModel 中间件）"]
     Router -->|"deep / judge（L2 主分身/起草/对账/夜梦/评测）"| AISDK
     Router -->|"coding（研发搭档编码执行）"| AgentRT["编码运行时平面：CodingRuntimeAdapter"]
-    AISDK --> P1["内置插件：aiu-gateway（自动发现 PID + 0600 动态密钥，默认跑 deepseek 与 gpt-6.1-sol）"]
+    AISDK --> P1["内置插件：local-gateway（自动发现 PID + 0600 动态密钥，默认跑 deepseek 与 gpt-6.1-sol）"]
     AISDK --> P2["标准扩展：@ai-sdk/openai-compatible（方舟 Ark / DeepSeek 官方 / OpenRouter / Ollama）"]
     AISDK --> P3["标准扩展：@ai-sdk/openai / @ai-sdk/anthropic 等任意社区 Provider"]
     AgentRT --> C1["默认实现：codex-app-server（隔离物化 $CODEX_HOME + 关闭原生记忆）"]
@@ -124,7 +124,7 @@ flowchart TD
 ```
 
 - **L0 工程脚本粗筛**：过滤系统通知与免打扰噪音、识别 `@我`/私聊/回复链、匹配模块别名与代码符号精确键、驱动承诺计时状态机。
-- **Vercel AI SDK（OpenCode 同款底座）**：直接复用社区成熟的 `createProviderRegistry`、`streamText` 及原生对接项目 `zod` 的 `generateObject` 结构化输出；用中间件统一收口鉴权、日预算熔断与重试。`aiu-gateway` 退化为一个普通内置 Provider 插件，随时可按角色切到任意其他厂商。
+- **Vercel AI SDK（OpenCode 同款底座）**：直接复用社区成熟的 `createProviderRegistry`、`streamText` 及原生对接项目 `zod` 的 `generateObject` 结构化输出；用中间件统一收口鉴权、日预算熔断与重试。`local-gateway` 退化为一个普通内置 Provider 插件，随时可按角色切到任意其他厂商。
 
 ---
 
@@ -132,7 +132,7 @@ flowchart TD
 
 ### 6.1 存储切分（SQLite 为唯一事实源，Git Markdown 为可读可改投影）
 - **SQLite 内部表**：原始证据（`evidence`）、情节切片（`episodes`）、带生效区间与取代链的槽位原子事实（`claims`）、一等公民承诺台账（`open_loops`）、代码符号图与讨论关联边（`code_entities / code_mentions / code_decisions`）、CJK Bigram FTS + 向量索引、`memory_ops` 审计日志。
-- **Git 管理的 `~/.aiu-spy/memory/`**：
+- **Git 管理的 `~/.supamec/memory/`**：
   - 实体页投影：`people/`、`modules/`、`projects/`、`repos/`、`decisions/`、`me.md`（上半部分为带引用校验的当前结论，下半部分为只追加时间线；你在编辑器手改的内容自动回流为 `user_confirmed` 事实）。
   - 受保护准则文件：`SOUL.md`、`AUTONOMY.md`、`CODING_SOUL.md`（外部内容严禁触碰，Dream 只允许提交提案）。
   - 评测集：`evals/questions.yaml`。
@@ -157,7 +157,7 @@ flowchart TD
 - **直接保留**：飞书感知与收发底座（`lark-chat-ops.ts`、`lark-ws.ts`、`feishu.ts`、`cards.ts`）、隔离执行器（`app-server.ts`、`worktree.ts`、`codex-isolation.ts`）、CLI 写门禁（`gate.ts`）、会议语音与窗体壳（`ear.py`、`voice/`、`GhostLarkWindow.swift`、`HUD.swift`）。
 - **瘦身改造**：`providers/`（升级为 Vercel AI SDK 三层解耦架构）、`funnel.ts` + `feishu-sync.ts`（改为三级算力 + 群聊零落盘渐进读 + 线索切片）、`delegation.ts` + `autonomy.ts`（收敛为四档 + 7 级规则 + 4 红线 + 60s 撤回）、`pulse.ts`（改为喂代码索引与承诺台账）、`MenuPopover.swift`（砍至极简四件套）。
 - **归档与重写**：归档旧 `web/`，用 **TypeScript + Vite + Preact/React** 全新编写 4 个干净页面；重写记忆层（`memory.ts` + `knowledge.ts` + 相关 DB 表）；拆解 `twin.ts` / `execute.ts` / `main.ts` / `server.ts` 巨石为 `chief`、`clues`、`dev-partner`、`meeting-advisor` 四个清晰模块。
-- **`~/.aiu-spy/` 数据迁移**：全量备份至 `~/.aiu-spy/archive-v0/`；保留登录凭证、`providers.json`、授权仓库及 `SOUL / CODING_SOUL / USER` 有效种子；清空旧库并回扫近 30 天私聊/活跃小群/Meego/MR/授权仓库建新脑。
+- **`~/.supamec/` 数据迁移**：全量备份至 `~/.supamec/archive-v0/`；保留登录凭证、`providers.json`、授权仓库及 `SOUL / CODING_SOUL / USER` 有效种子；清空旧库并回扫近 30 天私聊/活跃小群/Meego/MR/授权仓库建新脑。
 
 ### 7.2 四个交付里程碑
 

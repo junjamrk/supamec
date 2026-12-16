@@ -73,7 +73,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         id: 'nav_chief',
         group: '工作区跳转',
         title: '分身主页',
-        subtitle: '查看待拍板线索与实时态势对话',
+        subtitle: '查看待处理事项与实时对话',
         icon: 'sparkle',
         run: () => navigate('/'),
       },

@@ -287,9 +287,9 @@ export class CodexAppServerRuntime {
     this.baseEnv = opts.baseEnv;
     this.sentinelProposalPath =
       opts.sentinelProposalPath ??
-      (typeof opts.baseEnv?.AIU_SPY_SENTINEL_PROPOSALS === 'string' &&
-      opts.baseEnv.AIU_SPY_SENTINEL_PROPOSALS.trim()
-        ? opts.baseEnv.AIU_SPY_SENTINEL_PROPOSALS.trim()
+      (typeof opts.baseEnv?.SUPAMEC_SENTINEL_PROPOSALS === 'string' &&
+      opts.baseEnv.SUPAMEC_SENTINEL_PROPOSALS.trim()
+        ? opts.baseEnv.SUPAMEC_SENTINEL_PROPOSALS.trim()
         : null);
     this.fallbackRunner = opts.fallbackRunner;
     this.preferAppServer = opts.preferAppServer ?? !opts.fallbackRunner;
@@ -515,7 +515,7 @@ export class CodexAppServerRuntime {
         // Persistent app-server MUST always write intercepted proposals to its shared cursor-tracked file
         // rather than a per-turn ephemeral path passed via `envOverride`.
         if (this.sentinelProposalPath) {
-          mergedEnv.AIU_SPY_SENTINEL_PROPOSALS = this.sentinelProposalPath;
+          mergedEnv.SUPAMEC_SENTINEL_PROPOSALS = this.sentinelProposalPath;
         }
 
         const child = this.spawnFn(this.codexBin, args, {
@@ -570,7 +570,7 @@ export class CodexAppServerRuntime {
 
         // Full JSON-RPC 2.0 initialize -> response -> initialized handshake
         await this.sendRpc('initialize', {
-          clientInfo: { name: 'aiu-spy-engine', version: '2.0.0' },
+          clientInfo: { name: 'supamec-engine', version: '2.0.0' },
           capabilities: null,
         });
         this.sendNotification('initialized', {});

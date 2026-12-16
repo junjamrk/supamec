@@ -142,7 +142,7 @@ function dispatchHttp(
   });
 }
 
-describe('AIU-SPY 3.0 · Personal SuperAgent Engine', () => {
+describe('SupaMec 3.0 · Personal SuperAgent Engine', () => {
   it('1. Feishu backgrounding + Agent Sessions sidebar filtering + topic:<slug> smart routing + /api/channels/lark/:chatId/context', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'spy-v3-sessions-'));
     try {

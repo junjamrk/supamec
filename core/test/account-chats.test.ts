@@ -58,11 +58,11 @@ it('uses user-only official chat reads and binds each continuation to its scope,
   await assert.rejects(source.read('owner',null,null,null),e=>e instanceof ChatReadError && e.status===403)
   await assert.rejects(source.read('foreign',null,null,null),e=>e instanceof ChatReadError && e.status===403)
 })
-it('serves account messages only to the private client and opens them in the original Pachat shell', {timeout:120_000},async t=>{
+it('serves account messages only to the private client and opens them in the original SupaMec shell', {timeout:120_000},async t=>{
   const fetch=await loopbackClient(t),f=fixture(),dir=mkdtempSync(join(tmpdir(),'core-account-'))
   const engine=approvalEngine({...config,stateDirectory:dir,port:0},'fixture-only',new VirtualClock(),undefined,f.query)
   t.after(async()=>{await engine.stop();rmSync(dir,{recursive:true,force:true})})
-  const url=await engine.start(),headers={'X-AIU-Token':'fixture-only'}
+  const url=await engine.start(),headers={'X-SupaMec-Token':'fixture-only'}
   assert.equal((await fetch(url+'/api/account/chats')).status,403)
   assert.equal((await fetch(url+'/api/account/chats',{method:'POST',headers})).status,405)
   const page=z.object({session:z.string()}).parse(await (await fetch(url+'/api/account/chats',{headers})).json())
@@ -70,12 +70,12 @@ it('serves account messages only to the private client and opens them in the ori
   assert.equal((await fetch(history,{headers})).status,200)
   assert.equal((await fetch(url+'/api/conversations')).status,403)
   assert.deepEqual(await (await fetch(url+'/api/conversations',{headers})).json(),{items:[]})
-  const gallery=process.env.PACHAT_ACCOUNT_GALLERY
+  const gallery=process.env.SUPAMEC_ACCOUNT_GALLERY
   if (gallery) {
-    const root=process.env.PACHAT_ACCOUNT_PICTURES ?? tmpdir()
+    const root=process.env.SUPAMEC_ACCOUNT_PICTURES ?? tmpdir()
     mkdirSync(root,{recursive:true})
     const shots=mkdtempSync(join(root,'account-history-'))
-    const child=spawn(gallery,[shots,'--account-chats',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:'fixture-only'},stdio:['ignore','pipe','pipe']})
+    const child=spawn(gallery,[shots,'--account-chats',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:'fixture-only'},stdio:['ignore','pipe','pipe']})
     let stderr=''
     child.stderr.on('data',chunk=>{stderr+=chunk})
     const exit=new Promise<void>((resolve,reject)=>{
@@ -90,7 +90,7 @@ it('serves account messages only to the private client and opens them in the ori
     f.revoke()
     writeFileSync(join(shots,'revoked'),'')
     await exit
-    t.diagnostic('Pachat account chat captures: '+shots)
+    t.diagnostic('SupaMec account chat captures: '+shots)
   }
   f.revoke()
   assert.equal((await fetch(history,{headers})).status,403)

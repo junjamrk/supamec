@@ -9,7 +9,7 @@
 | Orca | Stably 的 Agent Development Environment。官网从产品文档指向源码，仓库反链 orca.dev。[官方仓库](https://github.com/stablyai/orca) · [官网设置说明](https://orca.dev/docs/settings) | [f619ee8a22780bec389c802495f4919f4431bd73](https://github.com/stablyai/orca/commit/f619ee8a22780bec389c802495f4919f4431bd73) |
 | Rakazo | Elie Steinbock（Inbox Zero 作者）的 self-hosted AI teammates 项目。官网源码常量指向 elie222/rakazo，自托管安装包含 API、worker、Postgres 与 computer provider。[官方仓库](https://github.com/elie222/rakazo) · [作者介绍两项目](https://www.youtube.com/watch?v=xk-aLMQRYfk) · [site.ts L9–16](https://github.com/elie222/rakazo/blob/70459759bdf4d4584d3084d72b68929131bb2760/apps/www/src/site.ts#L9-L16 "apps/www/src/site.ts:9–16") · [self-host.md L1–8](https://github.com/elie222/rakazo/blob/70459759bdf4d4584d3084d72b68929131bb2760/docs/self-host.md#L1-L8 "docs/self-host.md:1–8") | [70459759bdf4d4584d3084d72b68929131bb2760](https://github.com/elie222/rakazo/commit/70459759bdf4d4584d3084d72b68929131bb2760) |
 
-2026-12-03 在线搜索并查阅官方文档，用 `git clone --depth 1` 分别检出到 `/tmp/aiuspy-teardown-orca-dec03`、`/tmp/aiuspy-teardown-rakazo-dec03`，读取启动参数、设置写入、HTTP 路由、worker、数据库模型和前端。下文点击文件名可定位完整路径与行号，源码链接固定到表中 SHA。官网链接会随发布更新。
+2026-12-03 在线搜索并查阅官方文档，用 `git clone --depth 1` 分别检出到 `/tmp/supamec-teardown-orca-dec03`、`/tmp/supamec-teardown-rakazo-dec03`，读取启动参数、设置写入、HTTP 路由、worker、数据库模型和前端。下文点击文件名可定位完整路径与行号，源码链接固定到表中 SHA。官网链接会随发布更新。
 “源码”表示静态调用链，“官方文档”表示产品声明，“提案”表示本项目设计。未启动两个产品、未连接真实账户、未测已发布安装包。因此涉及展示差异、provider 实际拦截和线上成功率的地方以相应证据为限。
 
 ## 先看同一个场景

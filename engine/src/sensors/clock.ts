@@ -195,7 +195,7 @@ export class ClockSensor {
     this.triggers = opts.triggers;
     this.ports = opts.ports;
     this.cmd = opts.cmd;
-    this.vendorDir = opts.vendorDir ?? join(process.cwd(), 'vendor', 'aiu');
+    this.vendorDir = opts.vendorDir ?? join(process.cwd(), 'vendor', 'integrations');
     this.larkCliBin = opts.larkCliBin ?? 'lark-cli';
     this.now = opts.now ?? (() => Date.now());
   }

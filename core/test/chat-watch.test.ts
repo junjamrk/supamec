@@ -35,7 +35,7 @@ it('waits for a later quoted or estimated promise and keeps the signed waiting p
 it('delivers a chat request from the same classified archive at 48h or 72h only with readable agreement memory',async t=>{
   const request=await loopbackClient(t),signed=fixtureDocument(t,48,true),root=mkdtempSync(join(tmpdir(),'chat-watch-replay-'))
   const hour=3_600_000,start=Date.parse('2031-03-10T01:00:00Z'),room='300000',me='100000',peer='200000'
-  const tenant='demo',owner='alice',project='发布 A',token='private-chat-test',headers={'X-AIU-Token':token}
+  const tenant='demo',owner='alice',project='发布 A',token='private-chat-test',headers={'X-SupaMec-Token':token}
   const ref=(kind:'participant'|'conversation'|'message',nativeId:string)=>formatRef({platform:'feishu',tenant,kind,nativeId})
   const claim=project+'/聊天请求提醒时限',anchor=ref('message','300001')
   const agreement={repository:signed.repository,path:'发布约定.md',refspec:'refs/heads/project',ref:'handbook',heading:'灰度观察',field:'观察期',signers:signed.publicKeys}
@@ -118,10 +118,10 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
       assert.equal(context.focus,anchor)
       assert.ok(JSON.stringify(context.items).includes(original.content))
       assert.ok(context.related.knowledge.includes(d.knowledgeRefs[0]!))
-      const gallery=process.env.PACHAT_CHAT_WATCH_GALLERY,pics=process.env.PACHAT_CHAT_WATCH_PICTURES
+      const gallery=process.env.SUPAMEC_CHAT_WATCH_GALLERY,pics=process.env.SUPAMEC_CHAT_WATCH_PICTURES
       if(corrected && h===72 && gallery && pics){
         mkdirSync(pics,{recursive:true})
-        await promisify(execFile)(gallery,[pics,'--chat-reminder',url],{env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:90_000})
+        await promisify(execFile)(gallery,[pics,'--chat-reminder',url],{env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:90_000})
       }
       allowed=false
       assert.deepEqual(await inbox(),[]);assert.equal((await get('/api/decisions/'+d.id)).status,404)
@@ -196,7 +196,7 @@ it('delivers a chat request from the same classified archive at 48h or 72h only 
     assert.equal(resumed.prepare('SELECT count(*) AS n FROM chat_signals').get()?.n,2)
     assert.equal(resumed.prepare('SELECT count(*) AS n FROM push_log').get()?.n,0)
   }finally{resumed.close()}
-  if(process.env.PACHAT_CHAT_WATCH_PAIR)writeFileSync(process.env.PACHAT_CHAT_WATCH_PAIR,JSON.stringify({
+  if(process.env.SUPAMEC_CHAT_WATCH_PAIR)writeFileSync(process.env.SUPAMEC_CHAT_WATCH_PAIR,JSON.stringify({
     hours:[48,50,72],before,after,disabled,disabledCorrection,initialSQLiteSHA256:initial,identicalSeedCopies:4,
     evidence:'private-inbox receipt, original message, signed agreement or owner revision',source:'synthetic Feishu account history',
     lateCompletionReceipts:0,changedTailReceipts:0,changedEarlierMessageReceipts:0,recoveredAfterFiveMinutes:1,revokedDuringDeliveryReceipts:0,completedWhileIntakePausedReceipts:0,classificationCallsForSharedSeed:1,externalWrites:0},null,2)+'\n')

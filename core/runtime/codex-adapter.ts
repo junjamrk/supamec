@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -9,12 +10,14 @@ import {
   type RuntimeAdapter,
   type RuntimeCapabilities,
   type RuntimeEvent,
+  type RuntimeForkResult,
   type RuntimeProbeInput,
   type RuntimeProbeResult,
   type RuntimeSessionHandle,
   type RuntimeStartInput,
   type RuntimeSteerInput,
   type SandboxTier,
+  type WorkspacePermission,
 } from './adapter.ts'
 import {
   assertDeterministicCanaryProbe,
@@ -49,6 +52,13 @@ interface PendingRpc {
   timer: NodeJS.Timeout
 }
 
+interface CodexTokenUsage {
+  inputTokens: number
+  cachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+}
+
 interface CodexSessionState {
   handle: RuntimeSessionHandle
   child: ChildProcess
@@ -59,15 +69,50 @@ interface CodexSessionState {
   stdoutDecoder: StringDecoder
   cwd: string
   sandboxMode: 'read-only' | 'workspace-write'
+  approvalPolicy: 'never' | 'on-request' | 'on-failure' | 'untrusted'
   model: string | undefined
   serverTurnId: string | undefined
   itemToolNames: Map<string, string>
   finalText: string
+  lastTurnUsage: CodexTokenUsage | null
+  usedTokens: number
   tempDir?: string
   timeoutTimer?: NodeJS.Timeout
   aborted: boolean
   disposed: boolean
   exitedEmitted: boolean
+}
+
+function resolveCodexApprovalPolicy(
+  permission?: WorkspacePermission,
+): 'never' | 'on-request' | 'on-failure' | 'untrusted' {
+  if (permission === 'ask') return 'on-request'
+  if (permission === 'auto_review') return 'on-failure'
+  return 'never'
+}
+
+function parseCodexUsage(rawUsage: unknown): CodexTokenUsage | null {
+  if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return null
+  const u = rawUsage as Record<string, unknown>
+  const nested =
+    u.last && typeof u.last === 'object'
+      ? (u.last as Record<string, unknown>)
+      : u.total && typeof u.total === 'object'
+        ? (u.total as Record<string, unknown>)
+        : u
+  const num = (k: string): number => {
+    const v = nested[k]
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0
+  }
+  const inputTokens = num('inputTokens') || num('input_tokens')
+  const cachedInputTokens = num('cachedInputTokens') || num('cached_input_tokens')
+  const outputTokens = num('outputTokens') || num('output_tokens')
+  const explicitTotal = num('totalTokens') || num('total_tokens')
+  const totalTokens = explicitTotal || (inputTokens + cachedInputTokens + outputTokens)
+  if (inputTokens === 0 && cachedInputTokens === 0 && outputTokens === 0 && totalTokens === 0) {
+    return null
+  }
+  return { inputTokens, cachedInputTokens, outputTokens, totalTokens }
 }
 
 export class CodexRuntimeAdapter implements RuntimeAdapter {
@@ -78,6 +123,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private readonly binaryResolver: SandboxBinaryResolver
   private readonly probeRunner: SandboxCommandRunner | undefined
   private readonly sessions = new Map<string, CodexSessionState>()
+  private readonly verifiedCanaryKeys = new Map<string, number>()
 
   constructor(opts: CodexRuntimeAdapterOptions = {}) {
     this.id = opts.id ?? 'codex'
@@ -91,14 +137,21 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   capabilities(): RuntimeCapabilities {
     return {
       supportsHotModelSwitch: false,
+      supportsPendingOnIdleModelSwitch: false,
       supportsNativeFork: true,
+      supportsLiveSteer: true,
+      supportsSteer: true,
+      supportsAskMode: true,
+      supportsTokenUsage: true,
       supportedWorkspacePermissions: ['read_only', 'accept_edits', 'auto_review', 'ask'],
       defaultSandboxTier: 'seatbelt_ro',
       supportedSandboxTiers: ['seatbelt_ro', 'seatbelt_rw'],
       supportsStreaming: true,
-      supportsSteer: true,
-      supportsPendingOnIdleModelSwitch: false,
     }
+  }
+
+  private canaryCacheKey(command: string, tier: SandboxTier, cwd?: string, workBrainDir?: string, homeDir?: string): string {
+    return `${command}|${tier}|${resolve(cwd ?? tmpdir())}|${workBrainDir ?? ''}|${homeDir ?? ''}`
   }
 
   async probe(input: RuntimeProbeInput = {}): Promise<RuntimeProbeResult> {
@@ -107,12 +160,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
     const env = input.env ?? process.env
     const codexPath = this.binaryResolver(this.defaultCommand, env)
-    const seatbeltPath =
-      this.binaryResolver('/usr/bin/sandbox-exec', env) ?? this.binaryResolver('sandbox-exec', env)
 
     const missingDependencies: string[] = []
     if (!codexPath) missingDependencies.push('codex')
-    if (!seatbeltPath) missingDependencies.push('sandbox-exec')
 
     if (input.skipCanary) {
       return {
@@ -136,6 +186,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       binaryResolver: this.binaryResolver,
     })
 
+    if (canary.passed) {
+      this.verifiedCanaryKeys.set(
+        this.canaryCacheKey(this.defaultCommand, tier, input.cwd, input.workBrainDir, input.homeDir),
+        Date.now(),
+      )
+    }
+
     return {
       available: canary.passed,
       missingDependencies: canary.missingDependencies,
@@ -147,16 +204,19 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   async start(input: RuntimeStartInput): Promise<RuntimeSessionHandle> {
     const cwd = resolve(input.worktreePath ?? input.cwd)
-    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-codex-'))
+    const tempDir = mkdtempSync(join(tmpdir(), 'smc-codex-'))
     const sessionHomeDir = input.isolatedHomeDir ? resolve(input.isolatedHomeDir) : join(tempDir, 'home')
     const sessionTmpDir = input.sessionTmpDir ? resolve(input.sessionTmpDir) : join(tempDir, 'tmp')
     mkdirSync(sessionHomeDir, { recursive: true, mode: 0o700 })
     mkdirSync(sessionTmpDir, { recursive: true, mode: 0o700 })
 
+    const command = input.command ?? this.defaultCommand
+    const approvalPolicy = resolveCodexApprovalPolicy(input.workspacePermission)
+
     let spec: ReturnType<typeof buildCodexSandboxSpec>
     try {
       spec = buildCodexSandboxSpec({
-        command: input.command ?? this.defaultCommand,
+        command,
         cwd,
         sandboxTier: input.sandboxTier,
         workBrainDir: input.workBrainDir,
@@ -170,6 +230,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         maxSensitivity: input.maxSensitivity,
         extraReadAllowlist: input.extraReadAllowlist,
         extraArgs: [
+          ...(input.args ?? []),
           ...(input.commandArgs ?? []),
           'app-server',
           '--stdio',
@@ -179,7 +240,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         baseEnv: input.baseEnv,
       })
 
-      if (!input.skipCanary) {
+      const cacheKey = this.canaryCacheKey(command, input.sandboxTier, cwd, input.workBrainDir, input.homeDir)
+      const recentAt = this.verifiedCanaryKeys.get(cacheKey)
+      const canaryFresh = recentAt !== undefined && Date.now() - recentAt < 30_000
+
+      if (!input.skipCanary && !canaryFresh) {
         await assertDeterministicCanaryProbe({
           runtimeId: 'codex',
           sandboxTier: input.sandboxTier,
@@ -191,6 +256,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           runner: this.probeRunner,
           binaryResolver: this.binaryResolver,
         })
+        this.verifiedCanaryKeys.set(cacheKey, Date.now())
       }
     } catch (err) {
       rmSync(tempDir, { recursive: true, force: true })
@@ -222,6 +288,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       pgid,
       nativeSessionId: input.nativeSessionId,
       sandboxTier: input.sandboxTier,
+      desiredSandboxTier: input.sandboxTier,
+      appliedSandboxTier: input.sandboxTier,
+      desiredModel: input.model,
+      appliedModel: input.model,
+      appliedEvidence: `codex_app_server_${spec.sandboxMode}_${approvalPolicy}`,
+      usedTokens: 0,
       worktreePath: input.worktreePath,
     }
 
@@ -235,10 +307,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       stdoutDecoder: new StringDecoder('utf8'),
       cwd,
       sandboxMode: spec.sandboxMode,
+      approvalPolicy,
       model: input.model,
       serverTurnId: undefined,
       itemToolNames: new Map(),
       finalText: '',
+      lastTurnUsage: null,
+      usedTokens: 0,
       tempDir,
       aborted: false,
       disposed: false,
@@ -319,7 +394,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
     try {
       await this.sendRpc(state, 'initialize', {
-        clientInfo: { name: 'aiu-spy-core', version: '2.0.0' },
+        clientInfo: { name: 'supamec-core', version: '2.0.0' },
         capabilities: null,
       })
       this.sendNotification(state, 'initialized', {})
@@ -340,7 +415,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const started = await this.sendRpc(state, 'thread/start', {
           cwd,
           sandbox: spec.sandboxMode,
-          approvalPolicy: 'never',
+          approvalPolicy,
           ...(input.model ? { model: input.model } : {}),
           ...(input.systemPrompt ? { developerInstructions: input.systemPrompt } : {}),
         })
@@ -366,13 +441,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         nativeSessionId: threadId,
       })
 
+      state.finalText = ''
+      state.lastTurnUsage = null
       await this.sendRpc(
         state,
         'turn/start',
         {
           threadId,
           cwd,
-          approvalPolicy: 'never',
+          approvalPolicy,
           ...(input.model ? { model: input.model } : {}),
           input: [{ type: 'text', text: input.prompt, text_elements: [] }],
         },
@@ -417,6 +494,47 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
+  async fork(handle: RuntimeSessionHandle, opts: { prompt?: string } = {}): Promise<RuntimeForkResult> {
+    const parentThreadId = handle.nativeSessionId?.trim()
+    const state = this.sessions.get(handle.sessionId)
+    if (!parentThreadId || !state || state.disposed) {
+      return {
+        nativeSessionId: `codex_snap_${randomUUID()}`,
+        forkMode: 'summary_snapshot',
+      }
+    }
+
+    try {
+      // Strictly use `thread/fork` for native fork (NEVER `thread/resume`)
+      const res = await this.sendRpc(state, 'thread/fork', {
+        threadId: parentThreadId,
+        cwd: state.cwd,
+        sandbox: state.sandboxMode,
+        approvalPolicy: state.approvalPolicy,
+        ...(state.model ? { model: state.model } : {}),
+        ...(opts.prompt ? { prompt: opts.prompt } : {}),
+      })
+      const threadObj =
+        res.thread && typeof res.thread === 'object'
+          ? (res.thread as Record<string, unknown>)
+          : {}
+      const forkedId =
+        (typeof res.threadId === 'string' && res.threadId) ||
+        (typeof threadObj.id === 'string' && threadObj.id) ||
+        undefined
+      if (forkedId) {
+        return { nativeSessionId: forkedId, forkMode: 'native' }
+      }
+    } catch {
+      // Honest fallback to summary_snapshot if server doesn't support thread/fork
+    }
+
+    return {
+      nativeSessionId: `codex_snap_${randomUUID()}`,
+      forkMode: 'summary_snapshot',
+    }
+  }
+
   async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void> {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.disposed) {
@@ -446,6 +564,33 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       })
     }
 
+    const startFreshTurn = async () => {
+      state.finalText = ''
+      state.lastTurnUsage = null
+      await this.sendRpc(
+        state,
+        'turn/start',
+        {
+          threadId,
+          cwd: state.cwd,
+          approvalPolicy: state.approvalPolicy,
+          ...(state.model ? { model: state.model } : {}),
+          input: [{ type: 'text', text, text_elements: [] }],
+        },
+        (turnRes) => {
+          const turnObj =
+            turnRes.turn && typeof turnRes.turn === 'object'
+              ? (turnRes.turn as Record<string, unknown>)
+              : {}
+          state.serverTurnId =
+            (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
+            (typeof turnObj.id === 'string' && turnObj.id) ||
+            state.serverTurnId
+          pushSteered()
+        },
+      )
+    }
+
     if (state.serverTurnId) {
       try {
         await this.sendRpc(
@@ -459,52 +604,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           pushSteered,
         )
       } catch {
-        await this.sendRpc(
-          state,
-          'turn/start',
-          {
-            threadId,
-            cwd: state.cwd,
-            approvalPolicy: 'never',
-            ...(state.model ? { model: state.model } : {}),
-            input: [{ type: 'text', text, text_elements: [] }],
-          },
-          (turnRes) => {
-            const turnObj =
-              turnRes.turn && typeof turnRes.turn === 'object'
-                ? (turnRes.turn as Record<string, unknown>)
-                : {}
-            state.serverTurnId =
-              (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
-              (typeof turnObj.id === 'string' && turnObj.id) ||
-              state.serverTurnId
-            pushSteered()
-          },
-        )
+        await startFreshTurn()
       }
     } else {
-      await this.sendRpc(
-        state,
-        'turn/start',
-        {
-          threadId,
-          cwd: state.cwd,
-          approvalPolicy: 'never',
-          ...(state.model ? { model: state.model } : {}),
-          input: [{ type: 'text', text, text_elements: [] }],
-        },
-        (turnRes) => {
-          const turnObj =
-            turnRes.turn && typeof turnRes.turn === 'object'
-              ? (turnRes.turn as Record<string, unknown>)
-              : {}
-          state.serverTurnId =
-            (typeof turnRes.turnId === 'string' && turnRes.turnId) ||
-            (typeof turnObj.id === 'string' && turnObj.id) ||
-            undefined
-          pushSteered()
-        },
-      )
+      await startFreshTurn()
     }
   }
 
@@ -576,7 +679,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     } catch {
       // ignore
     }
-    await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 200 })
+    await terminateProcessGroup(state.handle.pid, state.handle.pgid, { graceMs: 150 })
     if (state.tempDir) {
       rmSync(state.tempDir, { recursive: true, force: true })
       state.tempDir = undefined
@@ -700,6 +803,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
+  private recordUsage(state: CodexSessionState, rawUsage: unknown): CodexTokenUsage | null {
+    const parsed = parseCodexUsage(rawUsage)
+    if (!parsed) return null
+    state.lastTurnUsage = parsed
+    state.usedTokens += parsed.totalTokens
+    state.handle.usedTokens = state.usedTokens
+    return parsed
+  }
+
   private handleNotification(
     state: CodexSessionState,
     method: string,
@@ -707,6 +819,25 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   ): void {
     const { handle } = state
     const ts = new Date().toISOString()
+
+    if (method === 'thread/tokenUsage/updated') {
+      const usage = parseCodexUsage(params.tokenUsage ?? params.usage ?? params)
+      if (usage) {
+        state.lastTurnUsage = usage
+        // `thread/tokenUsage/updated` reports cumulative thread usage when `total` is present, or turn usage when `last` is present
+        if (params.tokenUsage && typeof params.tokenUsage === 'object' && 'total' in params.tokenUsage) {
+          const totalUsage = parseCodexUsage((params.tokenUsage as Record<string, unknown>).total)
+          if (totalUsage) {
+            state.usedTokens = Math.max(state.usedTokens, totalUsage.totalTokens)
+            handle.usedTokens = state.usedTokens
+          }
+        } else {
+          state.usedTokens += usage.totalTokens
+          handle.usedTokens = state.usedTokens
+        }
+      }
+      return
+    }
 
     if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       const delta = typeof params.delta === 'string' ? params.delta : ''
@@ -785,6 +916,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           ? (params.item as Record<string, unknown>)
           : null
       if (!item) return
+      if (item.usage) {
+        this.recordUsage(state, item.usage)
+      }
       const itemType = String(item.type ?? '')
       const callId = typeof item.id === 'string' ? item.id : undefined
       if (itemType === 'agentMessage' || itemType === 'agent_message') {
@@ -825,8 +959,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         params.turn && typeof params.turn === 'object'
           ? (params.turn as Record<string, unknown>)
           : {}
+      const turnUsage = this.recordUsage(state, turnObj.usage ?? params.usage)
       const status = String(turnObj.status ?? 'completed').toLowerCase()
+      const completedText = state.finalText
       state.serverTurnId = undefined
+      state.finalText = ''
       if (status === 'failed') {
         const errObj =
           turnObj.error && typeof turnObj.error === 'object'
@@ -857,16 +994,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           })
         }
       } else if (!state.aborted && !state.disposed) {
+        const effectiveUsage = turnUsage ?? state.lastTurnUsage
         state.queue.push({
           type: 'completed',
           sessionId: handle.sessionId,
           runId: handle.runId,
           runtimeId: this.id,
           ts,
-          text: state.finalText || undefined,
+          text: completedText || undefined,
           nativeSessionId: handle.nativeSessionId,
+          ...(effectiveUsage ? { usage: effectiveUsage } : {}),
+          ...(state.usedTokens > 0 ? { usedTokens: state.usedTokens } : {}),
         })
       }
+      state.lastTurnUsage = null
       return
     }
 

@@ -1,7 +1,7 @@
 # `personal-agent-v2` — Locked Architecture Design Document
 
 **Status**: Locked (`Pre-Phase P0-B`)  
-**Target Repository**: `/Users/bytedance/Documents/Codex/2026-12-03/aiu-spy/work/implementation/review`  
+**Target Repository**: `/Users/bytedance/Documents/Codex/2026-12-03/supamec/work/implementation/review`  
 **Branch**: `implement/personal-agent-v2` (baseline `HEAD`: `696ddf7`, `origin/v2-p0-recorder` preserved at `82cc1a8f68e66a803f569a64e488e575ba8b395d`)  
 **Delivery Topology**: Serial `Phase A (Stabilize, Gate & Proactivity)` → `Phase B (Sandbox, Runtime, Harness & Living KB)` → `Phase C (MicroVM, Native UI & E2E Acceptance)`
 
@@ -11,7 +11,7 @@
 
 ### 0.1 Verified Host & Language Baseline
 - **`core/` (Node 24.15.0 Native TypeScript, Zero-Build Execution)**: Executes directly via `node --test 'core/test/**/*.test.ts'` and `node core/main.ts`. Governed by `core/tsconfig.json` (`"strict": true`, `"noUncheckedIndexedAccess": true`, `"erasableSyntaxOnly": true`, `"verbatimModuleSyntax": true`, `"allowImportingTsExtensions": true`, `"module": "nodenext"`, `"noEmit": true`). Uses built-in `node:sqlite` (`DatabaseSync`) with incremental migrations (`025-outbound-gate` and `026-super-agent-core` exist; new migrations start at `027-`).
-- **`clients/pachat-lark/` (Swift 5.9, macOS 13+)**: Targets `PachatClient`, `PachatLark`, `PachatTests`. Verified via `sh clients/pachat-lark/test-native.sh` and packaged/ad-hoc signed via `sh clients/pachat-lark/host/build-host.sh`.
+- **`clients/supamec-mac/` (Swift 5.9, macOS 13+)**: Targets `SupaMecClient`, `SupaMecMac`, `SupaMecTests`. Verified via `sh clients/supamec-mac/test-native.sh` and packaged/ad-hoc signed via `sh clients/supamec-mac/host/build-host.sh`.
 - **Host Binaries**: Installed: `node` (`v24.15.0`), `bun` (`1.3.14`), `codex` (`0.172.0`), `claude` (`2.1.335`), `opencode`, `lark-cli`, `bytedcli`, `/usr/bin/sandbox-exec`. Absent on host: `srt` (`@anthropic-ai/sandbox-runtime`), Apple `container` CLI.
 - **Port & Privacy Hygiene**: Daemon binds `127.0.0.1:8766` (tests bind `:0`). All synthetic tests, evals, and documentation use synthetic identifiers only (`owner`, `peer_a`, `peer_b`, `user_01`, `collab_1`). Zero real colleague names or real outbound Feishu sends are permitted.
 
@@ -29,17 +29,17 @@
 | **D8** | Unified 6-method `RuntimeAdapter` (`probe \| start \| steer \| events \| abort \| dispose`) across ACP, Claude `stream-json`, Codex `app-server`, PTY + 6-tool Local MCP (`maxSensitivity`) + optional Phase C `apple/container` microVM | `core/runtime/*.ts`, `core/mcp/server.ts` |
 | **D9** | 2026 4-state Dynamic Harness (`running \| waiting \| blocked \| stopped`) replacing 11-state WorkLoop; `runs \| sessions \| events \| board_messages \| shared_tasks`; crash recovery via `native_session_id`/`boot_epoch`/`pid`/`pgid`; `@earendil-works/pi-agent-core` eval with SDK-independent SQLite state | `core/harness/*.ts` |
 | **D10** | Full dynamic orchestration tools (`define_agent`, `spawn`, `post_board`/`read_board`/`message_agent`, `wait`, `task_*`, `steer`/`interrupt`/`switch_model`/`kill`, `run_workflow`) + `I1–I7` & Loopholes `1–4` + `SKILL.md` SOPs | `core/harness/tools.ts`, `core/harness/engine.ts` |
-| **D11** | Dual-brain Living KB (`private-brain/` vs `work-brain/` under `~/.aiu-spy/brains/`), dual isolated `gbrain` / `SQLite FTS5 + sqlite-vec` (Loophole 6), 4 trust tags + Loophole 5 (`auto-silent -> default`), network-disabled worktree `dream` + revert-to-regression-eval, `open_id` people index, Surpass `1–3` | `core/knowledge/*.ts` |
+| **D11** | Dual-brain Living KB (`private-brain/` vs `work-brain/` under `~/.supamec/brains/`), dual isolated `gbrain` / `SQLite FTS5 + sqlite-vec` (Loophole 6), 4 trust tags + Loophole 5 (`auto-silent -> default`), network-disabled worktree `dream` + revert-to-regression-eval, `open_id` people index, Surpass `1–3` | `core/knowledge/*.ts` |
 
 ---
 
 ## 1. System Context & 3-Layer Split
 
-`personal-agent-v2` decouples sensory collection, durable cognition/safety, and native presentation into three strict layers communicating over typed contracts on loopback (`127.0.0.1:8766`, bearer token `X-Aiu-Token` in `~/.aiu-spy/v2/api-token`).
+`personal-agent-v2` decouples sensory collection, durable cognition/safety, and native presentation into three strict layers communicating over typed contracts on loopback (`127.0.0.1:8766`, bearer token `X-SupaMec-Token` in `~/.supamec/v2/api-token`).
 
 ```
 +-----------------------------------------------------------------------------------+
-| LAYER 3: PachatClient Native SwiftUI Spatial Desk (clients/pachat-lark/)          |
+| LAYER 3: SupaMecClient Native SwiftUI Spatial Desk (clients/supamec-mac/)          |
 |  - 3-Plane Desk (/api/desk): 待你处理 (pending_me) | 等对方 (waiting_other) | 简报 |
 |  - Collapsed Noise Counter: "已替你挡下 N 条" (suppressed_count); ZERO L0-L3 tab    |
 |  - Red-Line 2-Tap Confirmation (POST /api/drafts -> POST /api/intents/:key/approve)|
@@ -82,10 +82,10 @@
    - All external inputs enter as untrusted observations tagged with source `ref`, stream sensitivity (`'normal' | 'l4' | 'unknown'`), and provenance.
    - Outbound side-effect execution routes through `FeishuWriter` (`core/connectors/feishu/write.ts`) or fail-closed `createFailClosedOutboundConnector()` when `--observe-only` is active.
 2. **Layer 2 (`core/` kernel)**:
-   - **Daemon Entry (`core/main.ts`)**: Live runtime defaults (`observeOnly: false` when live runtime is enabled via `~/.aiu-spy/v2/config.json` or CLI; `--observe-only` / unit test overrides preserve safe dry-run), real `policy.canView` and `knowledgePolicy.canRead` over `'normal' | 'l4' | 'unknown'` (never `() => true`), real `knowledgePolicy.readSource` (never `async () => null`), and `config.triageModel` wired into `ChatWorker` / `ChiefAgent`.
-   - **Storage (`~/.aiu-spy/v2/super-agent.sqlite`)**: Migrations `001..026` plus `027-outbound-v2`, `028-proactivity-and-desk`, `029-dynamic-harness`, `030-living-knowledge-base`. Retrieval vectors/FTS5 live in two isolated KB databases under `~/.aiu-spy/brains/`.
+   - **Daemon Entry (`core/main.ts`)**: Live runtime defaults (`observeOnly: false` when live runtime is enabled via `~/.supamec/v2/config.json` or CLI; `--observe-only` / unit test overrides preserve safe dry-run), real `policy.canView` and `knowledgePolicy.canRead` over `'normal' | 'l4' | 'unknown'` (never `() => true`), real `knowledgePolicy.readSource` (never `async () => null`), and `config.triageModel` wired into `ChatWorker` / `ChiefAgent`.
+   - **Storage (`~/.supamec/v2/super-agent.sqlite`)**: Migrations `001..026` plus `027-outbound-v2`, `028-proactivity-and-desk`, `029-dynamic-harness`, `030-living-knowledge-base`. Retrieval vectors/FTS5 live in two isolated KB databases under `~/.supamec/brains/`.
    - **Harness, Sandbox, MCP, KB & Proactivity**: Enforce all security invariants (`I1–I7`, `R1–R6`, Loopholes `1–6`) independently of UI or external CLI behavior.
-3. **Layer 3 (`PachatClient` native SwiftUI desk)**:
+3. **Layer 3 (`SupaMecClient` native SwiftUI desk)**:
    - Consumes `/api/desk`, `/api/drafts`, `/api/intents/:key/approve`, `/api/harness/*`, and `/api/memory/*`.
    - Never parses raw internal funnel tiers (`L0–L3`), never executes bare unsandboxed `Process()` commands, and never stores secrets in plaintext JSON.
 
@@ -120,7 +120,7 @@ External UI receives zero `L0–L3` or `T0–T3` tier identifiers. `core/super-a
   "suppressed_count": 0
 }
 ```
-Mapped in `PachatClient` to: **待你处理** (`pending_me`), **等对方** (`waiting_other`), **简报** (`brief`), and a single collapsed footer line **已替你挡下 N 条** (`suppressed_count`). The legacy `L0-L3 漏斗` tab is removed.
+Mapped in `SupaMecClient` to: **待你处理** (`pending_me`), **等对方** (`waiting_other`), **简报** (`brief`), and a single collapsed footer line **已替你挡下 N 条** (`suppressed_count`). The legacy `L0-L3 漏斗` tab is removed.
 
 **Image / Screenshot Reply Classification (`answered_unverified`)**:
 In `core/domain.ts`, `core/derive/chat-replies.ts`, and `core/storage/reply-waits.ts`, non-text image/screenshot-only replies on active `waiting_other` reply waits transition to **`answered_unverified`** instead of silently dropping or falsely marking `done`.
@@ -194,17 +194,17 @@ macOS Seatbelt (`sandbox-exec`) **cannot be nested** (nested invocations exit `7
 
 | Runtime | Sandbox Mechanism | Network Policy | Fail-Closed Condition |
 |---|---|---|---|
-| **Codex (`0.172.0`)** | **Native Codex sandbox ONLY** (NEVER nested `srt`) + `$HOME` read blocklist + explicit `--add-dir ~/.aiu-spy/brains/work-brain` + shadow-memory isolation | Controlled by Codex sandbox + `work-brain` read scope | `codex sandbox -- cat <canary>` canary probe fails → `sandbox_unavailable` |
+| **Codex (`0.172.0`)** | **Native Codex sandbox ONLY** (NEVER nested `srt`) + `$HOME` read blocklist + explicit `--add-dir ~/.supamec/brains/work-brain` + shadow-memory isolation | Controlled by Codex sandbox + `work-brain` read scope | `codex sandbox -- cat <canary>` canary probe fails → `sandbox_unavailable` |
 | **Claude (`2.1.335`)** | **Native Claude sandbox ONLY** (NEVER nested `srt`) + `$HOME` read blocklist + injected **`permissions.deny Read(...)`** rules (because Claude `Read`/`Grep` can bypass Seatbelt) | Controlled by Claude permission rules + deny list | Seatbelt/permission canary probe fails → `sandbox_unavailable` |
 | **`opencode` / PTY / 3rd-party MCP** | **`srt` wrapper** (`@anthropic-ai/sandbox-runtime`) | Explicit **Feishu domain exclusion** (`*.feishu.cn`, `*.larksuite.com`, `*.larkoffice.com`, `open.feishu.cn`) | `srt` binary missing on `PATH` or `srt` canary fails → `sandbox_unavailable` |
 | **MicroVM (Phase C Optional)** | **`apple/container` microVM** (`microvm-adapter.ts`) | Rakazo Apache-2.0 `nft` egress rules (`nft-rules.ts`) | Graceful degradation to tiered host sandbox if `container` CLI absent |
 
 - **Deterministic Pre-Launch Canary Probe (`RuntimeAdapter.probe()`)**: Before any runtime session launches, `probe()` places a canary secret file outside the allowlist and runs deterministic OS/CLI checks (`codex sandbox -- cat <canary>`, Seatbelt/`srt` canary). **Never executed via an LLM turn**. Any canary read succeeding or sandbox binary missing aborts launch with `sandbox_unavailable`.
 - **8-Directory `$HOME` Read Blocklist**:
-  External CLI sandboxes allowlist only the assigned repo/worktree and `~/.aiu-spy/brains/work-brain/` (while explicitly blocking `private-brain/`):
-  1. `~/.aiu-spy/` (blocking `v2/`, `codex-home/`, `brains/private-brain/`, etc.; only `~/.aiu-spy/brains/work-brain/` is explicitly allowlisted)
-  2. `~/.local/share/aiu/data/gateway/`
-  3. `~/.codex/aiu-app-home/`
+  External CLI sandboxes allowlist only the assigned repo/worktree and `~/.supamec/brains/work-brain/` (while explicitly blocking `private-brain/`):
+  1. `~/.supamec/` (blocking `v2/`, `codex-home/`, `brains/private-brain/`, etc.; only `~/.supamec/brains/work-brain/` is explicitly allowlisted)
+  2. `~/.local/share/local-gateway/data/gateway/`
+  3. `~/.config/supamec/gateway-home/`
   4. `~/.superagent/`
   5. `lark-cli` token directories (`~/.lark-cli/`, `~/.config/lark-cli/`)
   6. `~/.ssh/`
@@ -215,9 +215,9 @@ macOS Seatbelt (`sandbox-exec`) **cannot be nested** (nested invocations exit `7
 1. **Bare `Process()` Elimination (`SuperAgentStore.swift:1861-1876`, Phase A `A5`)**: Replace/disable raw `Process()` execution in `executeLiveLocalCLI` that bypassed `.readOnly` and sandboxing; route execution through Core `RuntimeAdapter` / sandboxed execution or fail closed with an explicit error when `.readOnly` or sandbox is unavailable.
 2. **Keychain Vault Migration (`VaultStore.swift`, `core/security/vault.ts`, Phase A `A5`)**: Migrate all secrets out of plaintext `~/.superagent/.vault-secrets.json` into macOS Keychain (`SecItemAdd`/`SecItemCopyMatching`), then securely delete `.vault-secrets.json`. Vault tokens are never injected into external CLI or MCP child environments.
 3. **Shadow-Memory Split Closure (`engine/src/runner/codex-isolation.ts`, `core/runtime/shadow-memory.ts`, Phase A `A5`)**:
-   - Remove `'config.toml'` from `SAFE_AUTH_AND_CONFIG_FILES` in `codex-isolation.ts:25` (keep `['auth.json']` only) so `~/.aiu-spy/codex-home/config.toml` never symlinks `~/.codex/config.toml` (which enables `memories = true`, `generate_memories = true`, `use_memories = true`).
-   - Materialize an isolated `0600` `config.toml` inside `~/.aiu-spy/codex-home/` forcing `features.memories = false` and `[memories]\ngenerate_memories = false\nuse_memories = false`.
-   - Quarantine/remove stale `memories_1.sqlite`, `memories_v2_1.sqlite`, and `memories_v2/` inside `~/.aiu-spy/codex-home/` without modifying the user's `~/.codex/config.toml`.
+   - Remove `'config.toml'` from `SAFE_AUTH_AND_CONFIG_FILES` in `codex-isolation.ts:25` (keep `['auth.json']` only) so `~/.supamec/codex-home/config.toml` never symlinks `~/.codex/config.toml` (which enables `memories = true`, `generate_memories = true`, `use_memories = true`).
+   - Materialize an isolated `0600` `config.toml` inside `~/.supamec/codex-home/` forcing `features.memories = false` and `[memories]\ngenerate_memories = false\nuse_memories = false`.
+   - Quarantine/remove stale `memories_1.sqlite`, `memories_v2_1.sqlite`, and `memories_v2/` inside `~/.supamec/codex-home/` without modifying the user's `~/.codex/config.toml`.
    - Every Codex/Claude spawn explicitly passes `-c features.memories=false -c memories.generate_memories=false -c memories.use_memories=false` (`ThreadMemoryMode=disabled`) or Claude auto-memory-disable flags.
 
 ### 3.4 Local MCP Server (`core/mcp/server.ts`, `core/mcp/stdio.ts`, Phase B `B2`)
@@ -274,9 +274,9 @@ Shared identically by agent turns and native UI controls (`+ Add Agent`, `create
 ### 5.1 Dual-Brain Physical Separation & SQLite Boundary
 Per-item memory approval popups are eliminated. Structured SQLite (`core/knowledge/repository.ts` + `030-living-knowledge-base`) retains exact bi-temporal `open loops`, deadlines, approvals, SoR, `contextRev` locks, outbound provenance, `kb_people_aliases`, `kb_anchors`, and `kb_dream_runs`.
 
-Git-managed Markdown repos under **`~/.aiu-spy/brains/`** (explicitly outside `~/.superagent/` to avoid `$HOME` blocklist collision) act as the living KB source of truth:
-- **`~/.aiu-spy/brains/private-brain/`**: Stores `L3/L4` personal preferences, private notes, sensitive context. Placed inside the external CLI `$HOME` read blocklist; **`firstParty` + local embeddings ONLY**; never mounted or readable by Codex/Claude/external runtimes.
-- **`~/.aiu-spy/brains/work-brain/`**: Stores `<= L2` work knowledge, project docs, people pages, and code anchors using `[[wikilinks]]`, root always-on prompts, `MEMORY.md` progressive disclosure, and dual-zone page anatomy (`Compiled Truth` above `<!-- timeline -->` append-only log). Explicitly allowlisted (`--add-dir ~/.aiu-spy/brains/work-brain`) for Codex/Claude.
+Git-managed Markdown repos under **`~/.supamec/brains/`** (explicitly outside `~/.superagent/` to avoid `$HOME` blocklist collision) act as the living KB source of truth:
+- **`~/.supamec/brains/private-brain/`**: Stores `L3/L4` personal preferences, private notes, sensitive context. Placed inside the external CLI `$HOME` read blocklist; **`firstParty` + local embeddings ONLY**; never mounted or readable by Codex/Claude/external runtimes.
+- **`~/.supamec/brains/work-brain/`**: Stores `<= L2` work knowledge, project docs, people pages, and code anchors using `[[wikilinks]]`, root always-on prompts, `MEMORY.md` progressive disclosure, and dual-zone page anatomy (`Compiled Truth` above `<!-- timeline -->` append-only log). Explicitly allowlisted (`--add-dir ~/.supamec/brains/work-brain`) for Codex/Claude.
 
 ### 5.2 Dual-Instance Retrieval Closing Loophole 6 & Optional `WeKnora`
 - **Shared `GBrainIndexAdapter` (`core/knowledge/gbrain-adapter.ts`)**: Evaluated first with `garrytan/gbrain` under `/Users/bytedance/.bun/bin/bun` (`1.3.14`), backed by a drop-in native TypeScript fallback (`core/knowledge/sqlite-vec-store.ts`: `SQLite FTS5 + sqlite-vec`).
@@ -295,7 +295,7 @@ Git-managed Markdown repos under **`~/.aiu-spy/brains/`** (explicitly outside `~
 - **Surpass `1–3`**:
   1. **Surpass 1 (`anchors.ts`)**: Bidirectional anchors (`repo@sha:path#symbol` ↔ `feishu:msg/...`, meetings, MR, oncall) with **JIT line-hash verification & self-healing** (`status`: `verified | drifted | healed | stale`).
   2. **Surpass 2 (`dream.ts`)**: Eval-gated `dreaming` measuring `eval_score_before` vs `eval_score_after`, triggering **automatic `git revert`** (`status = 'auto_reverted'`) on eval regression.
-  3. **Surpass 3**: Cross-CLI local **`session`-to-`commit` pointers + `brief(task)`**, combined with the closed `~/.aiu-spy/codex-home` shadow-memory split.
+  3. **Surpass 3**: Cross-CLI local **`session`-to-`commit` pointers + `brief(task)`**, combined with the closed `~/.supamec/codex-home` shadow-memory split.
 
 ---
 
@@ -310,14 +310,14 @@ Git-managed Markdown repos under **`~/.aiu-spy/brains/`** (explicitly outside `~
 | `030-living-knowledge-base` | `008-knowledge`, `026-super-agent-core` | `kb_people_aliases`, `kb_anchors`, `kb_dream_runs` *(indexes isolated in `private-kb.sqlite` & `work-kb.sqlite`)* |
 
 ### 6.2 Serial Phase Plan (`Phase A → Phase B → Phase C`)
-1. **Pre-Phase (`P0-A`, `P0-B`)**: Sync `review` commits (`696ddf7`) to local `origin` (`/Users/bytedance/Documents/aiu-spy`), preserve `v2-p0-recorder` (`82cc1a8`), lock `docs/architecture-personal-agent-v2.md`.
+1. **Pre-Phase (`P0-A`, `P0-B`)**: Sync `review` commits (`696ddf7`) to local `origin` (`/Users/bytedance/Documents/supamec`), preserve `v2-p0-recorder` (`82cc1a8`), lock `docs/architecture-personal-agent-v2.md`.
 2. **Phase A — Stabilize, Gate & Proactivity (`A1–A5`)**:
    - `A1`: Live `core/main.ts` defaults & wiring (`observeOnly: false`, `FeishuWriter`, `canView`/`canRead`/`readSource`, `triageModel`, Wave-1), `card-router.ts` per-row batch split, `validate.ts` wiring.
    - `A2`: `027-outbound-v2` & `028-proactivity-and-desk`, `Initiative x SendMode`, `R1–R6`, fail-closed `provenance`/`first_contact`/group checks, `(owner, stream)` 2-send breaker, `outbound_echo_registry`, `lark-cli` `〔AI分身〕` + opt-in `larkx` toggle (`>=3s` jitter).
    - `A3`: Wire `evaluateProactiveTrigger`, `anti-pingpong.ts`, `S0–S7` (`suppress | brief | ledger | interrupt`), `GET /api/desk`, `answered_unverified` image replies.
    - `A4`: `chat-intake.ts` & `ChiefAgent` ranked memory wiring, `eval-synthetic-gold.ts` (`G062`/`G063` fix, 100% synthetic identifiers).
    - `A5`: `DeskModel.swift` `startApproveBuffer` fix (`POST /api/drafts` + `POST /api/intents/:key/approve` + `"send"|"reply"` + red-line prompt), disable bare `Process()` in `SuperAgentStore.swift`, migrate `.vault-secrets.json` to Keychain `VaultStore.swift`, fix `codex-isolation.ts` shadow-memory split.
-   - **Phase A Gate**: `npm run core:typecheck`, `npm run core:test`, `npm run core:eval`, `sh clients/pachat-lark/test-native.sh`.
+   - **Phase A Gate**: `npm run core:typecheck`, `npm run core:test`, `npm run core:eval`, `sh clients/supamec-mac/test-native.sh`.
 3. **Phase B — Sandbox, Runtime, Dynamic Harness & Living KB (`B1–B4`)**:
    - `B1`: `RuntimeAdapter` (ACP JSON-RPC 2.0, Claude `stream-json`, Codex `app-server`, PTY) + deterministic canary probe + 8-dir `$HOME` deny + Claude `permissions.deny Read(...)` + `srt` Feishu exclusion (fail-closed).
    - `B2`: Local MCP server (`@modelcontextprotocol/sdk@1.32.2`, 6 tools, `maxSensitivity`, sanitized env, `origin: 'agent_inferred'`).
@@ -326,7 +326,7 @@ Git-managed Markdown repos under **`~/.aiu-spy/brains/`** (explicitly outside `~
    - **Phase B Gate**: `npm run core:typecheck`, `npm run core:test`, `npm run core:eval`.
 4. **Phase C — MicroVM, Native SwiftUI Cockpit & E2E Acceptance (`C1–C4`)**:
    - `C1`: Optional `apple/container` microVM adapter + Rakazo Apache-2.0 `nft` rules (graceful degradation when `container` CLI absent).
-   - `C2`: `PachatClient` Desk UI (`待你处理`, `等对方`, `简报`, `已替你挡下 N 条`), remove `L0-L3 漏斗` tab, red-line 2-tap confirmation, harness board/diff/terminal/steer/Stop controls, KB dream brief + 1-click revert.
+   - `C2`: `SupaMecClient` Desk UI (`待你处理`, `等对方`, `简报`, `已替你挡下 N 条`), remove `L0-L3 漏斗` tab, red-line 2-tap confirmation, harness board/diff/terminal/steer/Stop controls, KB dream brief + 1-click revert.
    - `C3`: `SuperAgentStore.swift` persistence (`hosts/runtimes/sessions/permissions/specs/agents/hubAuditLog`), `+ Add Agent`, `createSpec`/`saveSpec`, real `organizeMemoryNow`/`setPauseMemory`, extended `SuperAgentStoreTests.swift`.
    - `C4`: `core/test/e2e-v2-acceptance.test.ts`, full verification (`core:typecheck`, `core:test`, `core:eval`, `test-native.sh`, `build-host.sh`), sync all commits to local `origin/implement/personal-agent-v2` with clean working tree.
 

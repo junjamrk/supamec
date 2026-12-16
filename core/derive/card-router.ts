@@ -234,8 +234,8 @@ export function extractBatchDigestEntries(row: Change, tenant: string): BatchDig
         anchor: makeSubAnchor(row.id, `bpm-${tid}`),
         sender,
         cardKind: parsedTable ? 'table' : 'digest',
-        tier: 'L1',
-        urgency: 'immediate',
+        tier: 'L2',
+        urgency: 'today',
         reason: 'BPM 每日待办汇总卡片拆解',
         template: 'bpm.digest-card@1',
       })
@@ -289,7 +289,7 @@ export function extractBatchDigestEntries(row: Change, tenant: string): BatchDig
         sender,
         cardKind: parsedTable ? 'table' : 'digest',
         tier: overdue ? 'L1' : 'L2',
-        urgency: overdue ? 'immediate' : 'today',
+        urgency: 'today',
         reason: '审批中心每日待办汇总卡片拆解',
         template: 'lark-approval.digest-card@1',
       })
@@ -341,7 +341,7 @@ export function extractBatchDigestEntries(row: Change, tenant: string): BatchDig
           sender,
           cardKind: 'table',
           tier: urgent ? 'L1' : 'L2',
-          urgency: urgent ? 'immediate' : 'today',
+          urgency: 'today',
           reason: '多行待办表格卡片拆解',
           template: 'card.table-digest@1',
         })
@@ -399,7 +399,7 @@ export function extractBatchDigestEntries(row: Change, tenant: string): BatchDig
         sender,
         cardKind: 'digest',
         tier: urgent ? 'L1' : 'L2',
-        urgency: urgent ? 'immediate' : 'today',
+        urgency: 'today',
         reason: '多事项汇总卡片逐条拆解',
         template: 'card.digest@1',
       })

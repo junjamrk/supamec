@@ -50,7 +50,7 @@ const PEER_B: Ref = 'ref:feishu/t1/participant/peer_b'
 const PEER_EXT: Ref = 'ref:feishu/t2-external/participant/ext_1'
 
 function withTempDir(run: (dir: string) => void | Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'aiu-send-mode-'))
+  const dir = mkdtempSync(join(tmpdir(), 'smc-send-mode-'))
   return Promise.resolve()
     .then(() => run(dir))
     .finally(() => {
@@ -452,13 +452,10 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           category: 'checkin',
         })
         assert.equal(auto1.executed, true)
-        assert.equal(auto1.transportPlan.channel, 'lark_cli_auto')
-        assert.equal(auto1.transportPlan.command, 'lark-cli')
+        assert.equal(auto1.transportPlan.channel, 'auto')
+        assert.equal(auto1.transportPlan.command, 'pack')
         assert.equal(auto1.transportPlan.jitterMs, 0)
         assert.equal(sleepCalls.length, 0)
-        assert.ok(auto1.transportPlan.cliArgs?.includes('--as'))
-        assert.ok(auto1.transportPlan.cliArgs?.includes('user'))
-        assert.ok(auto1.transportPlan.cliArgs?.includes('--idempotency-key'))
         assert.equal(autoCalls.length, 1)
         assert.ok(autoCalls[0]!.key.length > 0)
         const dispatchedText1 = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
@@ -532,8 +529,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           requestedJitterMs: 500,
         })
         assert.equal(auto2.executed, true)
-        assert.equal(auto2.transportPlan.channel, 'larkx_auto_risk')
-        assert.equal(auto2.transportPlan.command, 'larkx')
+        assert.equal(auto2.transportPlan.channel, 'auto_risk')
+        assert.equal(auto2.transportPlan.command, 'pack')
         assert.ok(auto2.transportPlan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
         assert.ok(auto2.transportPlan.banRiskWarning)
         assert.equal(autoCalls.length, 2)
@@ -720,7 +717,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         await withHttpServer(gate, access, async port => {
           const headers = {
             host: `127.0.0.1:${port}`,
-            'x-aiu-token': access.token,
+            'x-supamec-token': access.token,
             'content-type': 'application/json',
           }
 
@@ -743,7 +740,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           const settingsGet = await sendLoopbackRequest(port, {
             method: 'GET',
             path: '/api/outbound/settings',
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(settingsGet.status, 200)
           assert.equal(settingsGet.json.allowLarkxAutoSend, false)
@@ -787,7 +784,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           const breakerGet = await sendLoopbackRequest(port, {
             method: 'GET',
             path: `/api/outbound/breaker?stream=${encodeURIComponent(DM_CHAT_A)}`,
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(breakerGet.status, 200)
           assert.equal((breakerGet.json.breaker as Record<string, unknown>).stream, DM_CHAT_A)
@@ -889,9 +886,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           category: 'checkin',
         })
         assert.equal(cliRes.executed, true)
-        assert.equal(cliRes.transportPlan.command, 'lark-cli')
-        assert.ok(cliRes.transportPlan.cliArgs?.includes('--as'))
-        assert.ok(cliRes.transportPlan.cliArgs?.includes('--idempotency-key'))
+        assert.equal(cliRes.transportPlan.command, 'pack')
+        assert.equal(cliRes.transportPlan.channel, 'auto')
         assert.equal(cli.writes.length, 1)
         assert.equal(larkx.writes.length, 0)
         assert.equal(sleepSpy.length, 0)
@@ -916,7 +912,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           category: 'checkin',
         })
         assert.equal(larkxRes.executed, true)
-        assert.equal(larkxRes.transportPlan.command, 'larkx')
+        assert.equal(larkxRes.transportPlan.command, 'pack')
+        assert.equal(larkxRes.transportPlan.channel, 'auto_risk')
         assert.equal(larkx.writes.length, 1)
         assert.equal(sleepSpy.length, 1)
         assert.ok(sleepSpy[0]! >= LARKX_AUTO_MIN_JITTER_MS)
@@ -1028,7 +1025,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         chatId: DM_CHAT_A,
         text: 'ping',
       })
-      assert.equal(plan.channel, 'larkx_auto_risk')
+      assert.equal(plan.channel, 'auto_risk')
       assert.equal(Number.isFinite(plan.jitterMs), true)
       assert.ok(plan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
     }
@@ -1081,7 +1078,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           requestedJitterMs: Number.NaN,
         })
         assert.equal(res.executed, true)
-        assert.equal(res.transportPlan.channel, 'larkx_auto_risk')
+        assert.equal(res.transportPlan.channel, 'auto_risk')
         assert.equal(Number.isFinite(res.transportPlan.jitterMs), true)
         assert.ok(res.transportPlan.jitterMs >= LARKX_AUTO_MIN_JITTER_MS)
         assert.deepEqual(sleepCalls, [LARKX_AUTO_MIN_JITTER_MS])
@@ -1288,7 +1285,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         await withHttpServer(gate, access, async port => {
           const headers = {
             host: `127.0.0.1:${port}`,
-            'x-aiu-token': access.token,
+            'x-supamec-token': access.token,
             'content-type': 'application/json',
           }
 
@@ -1304,7 +1301,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           const getDials = await sendLoopbackRequest(port, {
             method: 'GET',
             path: '/api/policy/dials?scopeChain=owner',
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(getDials.status, 200)
           assert.equal(((getDials.json.resolved as Record<string, { value: unknown }>).allowAuto60s)?.value, true)
@@ -1386,7 +1383,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           const delDial = await sendLoopbackRequest(port, {
             method: 'DELETE',
             path: '/api/policy/dials?scopeKey=owner&field=allowAuto60s',
-            headers: { host: `127.0.0.1:${port}`, 'x-aiu-token': access.token },
+            headers: { host: `127.0.0.1:${port}`, 'x-supamec-token': access.token },
           })
           assert.equal(delDial.status, 200)
           assert.equal(delDial.json.deleted, true)

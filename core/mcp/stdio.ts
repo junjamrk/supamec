@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import type { SensitivityLevel } from '../chief/tools.ts'
+import type { SensitivityLevel } from '../tools/registry.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { Ref } from '../domain.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
@@ -37,7 +37,7 @@ function expandHome(input: string): string {
 
 export function parseMcpStdioArgs(argv: readonly string[]): McpStdioCliOptions {
   const out: McpStdioCliOptions = {
-    dbPath: join(homedir(), '.aiu-spy', 'v2', 'super-agent.sqlite'),
+    dbPath: join(homedir(), '.supamec', 'v2', 'super-agent.sqlite'),
     owner: 'owner',
     defaultProject: 'default',
     maxSensitivity: 'normal',
@@ -113,7 +113,7 @@ function createFailClosedMcpConnector(): OutboundConnector {
 }
 
 function loadMcpConfigSnapshot(configPath?: string): McpConfigSnapshot {
-  const target = configPath ?? join(homedir(), '.aiu-spy', 'v2', 'config.json')
+  const target = configPath ?? join(homedir(), '.supamec', 'v2', 'config.json')
   if (!existsSync(target)) return {}
   try {
     const raw = JSON.parse(readFileSync(target, 'utf8')) as unknown
@@ -142,7 +142,7 @@ export async function startMcpStdioServer(
   sanitizeProcessEnvForMcp(process.env)
 
   const cfg = loadMcpConfigSnapshot(options.configPath)
-  const dbPath = resolve(expandHome(options.dbPath ?? join(homedir(), '.aiu-spy', 'v2', 'super-agent.sqlite')))
+  const dbPath = resolve(expandHome(options.dbPath ?? join(homedir(), '.supamec', 'v2', 'super-agent.sqlite')))
   const owner = options.owner ?? cfg.owner ?? 'owner'
   const defaultProject = options.defaultProject ?? cfg.defaultProject ?? 'default'
   const maxSensitivity: SensitivityLevel = options.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
@@ -155,8 +155,17 @@ export async function startMcpStdioServer(
     ((stream: Ref): SensitivityLevel => streamSensitivityMap[stream] ?? defaultSensitivity)
 
   const store = new Store(dbPath)
+  if (store.outbound.hasV3Schema() && !store.outbound.getChannel('manual')) {
+    store.outbound.registerChannel({
+      channelId: 'manual',
+      packId: 'core',
+      kind: 'im',
+      displayName: 'Manual Review',
+      requiresRedlineCheck: true,
+    })
+  }
   const configuredBrainsDir = options.brainsDir ?? cfg.knowledge?.brainsDir
-  const defaultBrainsDir = join(homedir(), '.aiu-spy', 'brains')
+  const defaultBrainsDir = join(homedir(), '.supamec', 'brains')
   const resolvedBrainsDir = configuredBrainsDir
     ? resolve(expandHome(configuredBrainsDir))
     : existsSync(join(defaultBrainsDir, 'work-brain'))

@@ -35,7 +35,7 @@ describe('Shadow Memory Isolation (R2.8)', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'shadow-mem-iso-'))
     try {
       const sourceHome = join(tmp, 'user-codex')
-      const stateDir = join(tmp, 'aiu-spy')
+      const stateDir = join(tmp, 'supamec')
       const isolatedHome = join(stateDir, 'codex-home')
       mkdirSync(sourceHome, { recursive: true })
       mkdirSync(isolatedHome, { recursive: true })
@@ -45,17 +45,19 @@ describe('Shadow Memory Isolation (R2.8)', () => {
       writeFileSync(join(sourceHome, 'auth.json'), sourceAuth, 'utf8')
       writeFileSync(join(sourceHome, 'config.toml'), sourceConfig, 'utf8')
 
-      // Simulate the old broken symlinked config.toml
+      // Simulate old broken symlinked config.toml and legacy auth.json symlink
       symlinkSync(join(sourceHome, 'config.toml'), join(isolatedHome, 'config.toml'))
+      symlinkSync(join(sourceHome, 'auth.json'), join(isolatedHome, 'auth.json'))
       assert.equal(lstatSync(join(isolatedHome, 'config.toml')).isSymbolicLink(), true)
+      assert.equal(lstatSync(join(isolatedHome, 'auth.json')).isSymbolicLink(), true)
 
       const result = materializeIsolatedCodexHome({
         stateDir,
         sourceCodexHomeDir: sourceHome,
       })
 
-      assert.deepEqual(result.linkedFiles, ['auth.json'])
-      assert.equal(lstatSync(join(isolatedHome, 'auth.json')).isSymbolicLink(), true)
+      assert.deepEqual(result.linkedFiles, [])
+      assert.equal(existsSync(join(isolatedHome, 'auth.json')), false)
       assert.equal(result.configIsSymlink, false)
       assert.equal(result.configMode, 0o600)
 
@@ -81,22 +83,22 @@ describe('Shadow Memory Isolation (R2.8)', () => {
 
   it('preserves existing isolated non-memory config settings while forcing shadow memory off', () => {
     const existing = [
-      'model = "Aiden/aiu-gpt-6-astra"',
-      'model_provider = "aiu"',
+      'model = "Aiden/pro-gpt-6-astra"',
+      'model_provider = "local_gateway"',
       '',
       '[features]',
       'image_generation = true',
       'memories = true',
       '',
-      '[model_providers.aiu]',
-      'name = "AIU"',
+      '[model_providers.local_gateway]',
+      'name = "SupaMec"',
       '',
     ].join('\n')
 
     const next = buildIsolatedCodexConfigToml(existing)
-    assert.match(next, /model = "Aiden\/aiu-gpt-6-astra"/)
+    assert.match(next, /model = "Aiden\/pro-gpt-6-astra"/)
     assert.match(next, /image_generation = true/)
-    assert.match(next, /\[model_providers\.aiu\]/)
+    assert.match(next, /\[model_providers\.local_gateway\]/)
     assert.match(next, /^memories = false$/m)
     assert.doesNotMatch(next, /^memories = true$/m)
     assert.match(next, /^\[memories\]$/m)
@@ -165,7 +167,7 @@ describe('Shadow Memory Isolation (R2.8)', () => {
     const clean = buildSanitizedEnv({
       PATH: '/usr/bin',
       HOME: '/tmp/session-home',
-      AIU_CORE_TOKEN: 'leaked_core',
+      SUPAMEC_CORE_TOKEN: 'leaked_core',
       OPENAI_API_KEY: 'leaked_openai',
       ANTHROPIC_API_KEY: 'leaked_anthropic',
       SSH_AUTH_SOCK: '/tmp/ssh.sock',
@@ -176,7 +178,7 @@ describe('Shadow Memory Isolation (R2.8)', () => {
     assert.equal(clean.HOME, '/tmp/session-home')
     assert.equal(clean.GIT_CONFIG_GLOBAL, '/dev/null')
     assert.equal(clean.GIT_CONFIG_NOSYSTEM, '1')
-    assert.equal(clean.AIU_CORE_TOKEN, undefined)
+    assert.equal(clean.SUPAMEC_CORE_TOKEN, undefined)
     assert.equal(clean.OPENAI_API_KEY, undefined)
     assert.equal(clean.ANTHROPIC_API_KEY, undefined)
     assert.equal(clean.SSH_AUTH_SOCK, undefined)

@@ -27,7 +27,7 @@ import {
   type EvalQuestion,
 } from '../src/brain/index.js';
 import {
-  AiuGatewayProviderAdapter,
+  LocalGatewayProviderAdapter,
   CodexAppServerCodingRuntime,
   L0ScriptSieve,
   LanguageModelHub,
@@ -38,7 +38,7 @@ import {
 
 describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing Code Anchors & Eval Gate', () => {
   it('1. Three-layer Provider Plane (Vercel AI SDK + RoleRouter + L0 Sieve + CodingRuntime disabling Codex shadow memories)', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m1-providers-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m1-providers-'));
     try {
       const gwDir = join(tmp, 'gw');
       mkdirSync(join(gwDir, 'runtime'), { recursive: true });
@@ -64,8 +64,8 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
               object: 'list',
               data: [
                 { id: 'Aiden/deepseek-v3-fast', owned_by: 'aiden' },
-                { id: 'Aiden/aiu-gpt-6.1-sol', owned_by: 'aiden' },
-                { id: 'Aiden/aiu-gpt-6-astra', owned_by: 'aiden' },
+                { id: 'Aiden/pro-gpt-6.1-sol', owned_by: 'aiden' },
+                { id: 'Aiden/pro-gpt-6-astra', owned_by: 'aiden' },
               ],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -77,13 +77,13 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
           const model = body.model ?? 'unknown';
           calls.push({ url, model, auth });
 
-          // Simulate SSE response stream from AIU Gateway with keepalive comment
+          // Simulate SSE response stream from SupaMec Gateway with keepalive comment
           const jsonAnswer =
             model.includes('deepseek')
               ? JSON.stringify({ involvesUser: true, clueSummary: '讨论结算模块灰度比例' })
               : JSON.stringify({ verdict: 'approved', draft: '先按 5% 灰度观察两天' });
           const sse = [
-            ': aiu-queue-keepalive',
+            ': smc-queue-keepalive',
             `data: ${JSON.stringify({ type: 'response.created', response: { id: 'r1', model } })}`,
             `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: jsonAnswer })}`,
             `data: ${JSON.stringify({
@@ -137,22 +137,22 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
         return new Response('Not Found', { status: 404 });
       }) as unknown as typeof fetch;
 
-      const aiuAdapter = new AiuGatewayProviderAdapter({
+      const localGatewayAdapter = new LocalGatewayProviderAdapter({
         fetchImpl: mockFetch,
-        config: { gatewayDataDir: gwDir, aiuAppHomeDir: join(tmp, 'no-catalog') },
+        config: { gatewayDataDir: gwDir, gatewayHomeDir: join(tmp, 'no-catalog') },
       });
       const hub = new LanguageModelHub({
-        aiuGateway: aiuAdapter,
+        localGateway: localGatewayAdapter,
         fetchImpl: mockFetch,
         budgetLimits: { maxDailyCalls: 5, maxDailyTokens: 100_000 },
       });
       const router = new RoleRouter({ hub });
 
-      // Auto-discovers `Aiden/deepseek-v3-fast` for `fast` and `Aiden/aiu-gpt-6.1-sol` for `deep`!
+      // Auto-discovers `Aiden/deepseek-v3-fast` for `fast` and `Aiden/pro-gpt-6.1-sol` for `deep`!
       const fastChain = await router.resolveRouteChain('fast');
       const deepChain = await router.resolveRouteChain('deep');
       assert.equal(fastChain[0]?.model, 'Aiden/deepseek-v3-fast');
-      assert.equal(deepChain[0]?.model, 'Aiden/aiu-gpt-6.1-sol');
+      assert.equal(deepChain[0]?.model, 'Aiden/pro-gpt-6.1-sol');
 
       const fastRes = await router.generateStructured('fast', {
         schema: z.object({ involvesUser: z.boolean(), clueSummary: z.string() }),
@@ -168,7 +168,7 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
         schema: z.object({ verdict: z.string(), draft: z.string() }),
         prompt: '起草回复',
       });
-      assert.equal(deepRes.model, 'Aiden/aiu-gpt-6.1-sol');
+      assert.equal(deepRes.model, 'Aiden/pro-gpt-6.1-sol');
       assert.equal(calls[1]?.auth, 'Bearer rotating-key-v2');
 
       // Zero-code hot-switch `fast` role to an external `openai-compatible` provider (e.g. Ark direct)
@@ -256,7 +256,7 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
       const pm = new ProviderManager({
         stateDir: join(tmp, 'state'),
         sourceCodexHomeDir: fakeUserCodex,
-        aiuGatewayOptions: { fetchImpl: mockFetch, config: { gatewayDataDir: gwDir } },
+        localGatewayOptions: { fetchImpl: mockFetch, config: { gatewayDataDir: gwDir } },
       });
       const codingRt = new CodexAppServerCodingRuntime(pm);
       const prepared = await codingRt.prepareLaunch({ worktreePath: tmp });
@@ -483,7 +483,7 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
   });
 
   it('3. Self-Healing Code Anchors, Git Entity Projector (quote_verify + human edit sync) & 3-Baseline Eval Gate', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m1-brain-eval-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m1-brain-eval-'));
     try {
       // Create a mini authorized repo to test code anchor creation, line shift healing, file move healing, and deletion staleness
       const repoDir = join(tmp, 'payment-core');
@@ -507,7 +507,7 @@ describe('M1 Foundation: Vercel AI SDK Providers, Brain v1 Memory, Self-Healing 
       // Seed legacy stateDir (`spy.db` + `memory/SOUL.md` + `USER.md`) to test `StateDirMigrator`
       const stateDir = join(tmp, 'state');
       mkdirSync(join(stateDir, 'memory'), { recursive: true });
-      writeFileSync(join(stateDir, 'providers.json'), '{"version":1,"activeProviderId":"aiu-gateway","activeModel":"Aiden/aiu-gpt-6.1-sol","customProviders":[],"updatedAt":1}\n');
+      writeFileSync(join(stateDir, 'providers.json'), '{"version":1,"activeProviderId":"local-gateway","activeModel":"Aiden/pro-gpt-6.1-sol","customProviders":[],"updatedAt":1}\n');
       writeFileSync(join(stateDir, 'memory', 'SOUL.md'), '# SOUL\n- 回复结论先行，附带 MR 链接\n');
       writeFileSync(join(stateDir, 'memory', 'USER.md'), '# USER\n- 严禁未经确认替我承诺排期\n');
 

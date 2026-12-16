@@ -1,0 +1,142 @@
+<svg width="1200" height="620" viewBox="0 0 1200 620" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="1200" height="620" rx="28" fill="#FFF8F0"/>
+  <rect x="16" y="16" width="1168" height="588" rx="20" stroke="#18181B" stroke-opacity="0.10" stroke-width="2"/>
+
+  <!-- Sheet Header -->
+  <text x="44" y="56" fill="#18181B" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="800" letter-spacing="-0.5">SUPAMEC · CHARACTER &amp; STATE SHEET (LIGNE CLAIRE EDITION)</text>
+  <text x="44" y="78" fill="#666A73" font-family="monospace" font-size="12">CONTOUR #18181B · CAPE #E04F33 · HOODIE #264673 · RADAR #2DD4BF · STAR #EAA825</text>
+
+  <!-- Reusable 6-Card Grid (3 columns x 2 rows) -->
+  <!-- CARD 1: 01 IDLE / SALUT MEC -->
+  <g transform="translate(44, 102)">
+    <rect width="356" height="228" rx="20" fill="#FFFDF9" stroke="#18181B" stroke-opacity="0.12" stroke-width="1.5"/>
+    <text x="20" y="30" fill="#E04F33" font-family="monospace" font-size="11" font-weight="700">01 · IDLE / SALUT MEC</text>
+    <g transform="translate(114, 34)">
+      <path d="M28 84C14 92 8 106 7 126H116C114 106 106 92 92 84Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5" stroke-linejoin="round"/>
+      <rect x="30" y="78" width="62" height="58" rx="22" fill="#264673" stroke="#18181B" stroke-width="4.8"/>
+      <polygon points="61,96 65,105 75,106.5 68,113 69.8,123 61,118 52.2,123 54,113 47,106.5 57,105" fill="#EAA825" stroke="#18181B" stroke-width="3.4" stroke-linejoin="round"/>
+      <rect x="32" y="30" width="58" height="50" rx="23" fill="#FFE8D1" stroke="#18181B" stroke-width="4.8"/>
+      <path d="M29 40C31 22 48 15 67 17C84 18 95 26 93 38C77 34 46 34 29 40Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5" stroke-linejoin="round"/>
+      <rect x="35" y="30" width="24" height="16" rx="8" fill="#2DD4BF" stroke="#18181B" stroke-width="4.2"/>
+      <rect x="63" y="30" width="24" height="16" rx="8" fill="#2DD4BF" stroke="#18181B" stroke-width="4.2"/>
+      <circle cx="49" cy="58" r="4.2" fill="#18181B"/><circle cx="73" cy="58" r="4.2" fill="#18181B"/>
+      <path d="M53 67C57 72 65 72 69 67" stroke="#18181B" stroke-width="3.6" stroke-linecap="round"/>
+      <path d="M93 88H98V78C98 73 107 73 107 78V86H112C117 86 120 89 120 94V102C120 107 117 110 112 110H97C93 110 90 107 90 102V91C90 89 91.4 88 93 88Z" fill="#FFE8D1" stroke="#18181B" stroke-width="4.2" stroke-linejoin="round"/>
+    </g>
+    <text x="20" y="208" fill="#666A73" font-family="system-ui, sans-serif" font-size="12">默认待命 · 额戴风镜与默契大拇指</text>
+  </g>
+
+  <!-- CARD 2: 02 SENSING / RADAR ON -->
+  <g transform="translate(422, 102)">
+    <rect width="356" height="228" rx="20" fill="#FFFDF9" stroke="#18181B" stroke-opacity="0.12" stroke-width="1.5"/>
+    <text x="20" y="30" fill="#14B8A6" font-family="monospace" font-size="11" font-weight="700">02 · SENSING / RADAR VISOR</text>
+    <g transform="translate(114, 34)">
+      <!-- Concentric Radar Arcs -->
+      <circle cx="61" cy="56" r="56" stroke="#14B8A6" stroke-opacity="0.28" stroke-width="3" stroke-dasharray="6 6"/>
+      <circle cx="61" cy="56" r="44" stroke="#14B8A6" stroke-opacity="0.50" stroke-width="3"/>
+      <path d="M28 84C14 92 8 106 7 126H116C114 106 106 92 92 84Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="30" y="78" width="62" height="58" rx="22" fill="#264673" stroke="#18181B" stroke-width="4.8"/>
+      <polygon points="61,96 65,105 75,106.5 68,113 69.8,123 61,118 52.2,123 54,113 47,106.5 57,105" fill="#EAA825" stroke="#18181B" stroke-width="3.4"/>
+      <rect x="32" y="30" width="58" height="50" rx="23" fill="#FFE8D1" stroke="#18181B" stroke-width="4.8"/>
+      <path d="M29 40C31 22 48 15 67 17C84 18 95 26 93 38C77 34 46 34 29 40Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <!-- Goggles Pulled DOWN Over Eyes (Active HUD Scan!) -->
+      <rect x="33" y="46" width="26" height="19" rx="9.5" fill="#2DD4BF" stroke="#18181B" stroke-width="4.4"/>
+      <rect x="63" y="46" width="26" height="19" rx="9.5" fill="#2DD4BF" stroke="#18181B" stroke-width="4.4"/>
+      <path d="M39 52H49M69 52H79" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+      <path d="M55 71H67" stroke="#18181B" stroke-width="3.4" stroke-linecap="round"/>
+    </g>
+    <text x="20" y="208" fill="#666A73" font-family="system-ui, sans-serif" font-size="12">主动感知 · 拉下全息风镜过滤群聊噪音</text>
+  </g>
+
+  <!-- CARD 3: 03 THINKING / REASONING -->
+  <g transform="translate(800, 102)">
+    <rect width="356" height="228" rx="20" fill="#FFFDF9" stroke="#18181B" stroke-opacity="0.12" stroke-width="1.5"/>
+    <text x="20" y="30" fill="#264673" font-family="monospace" font-size="11" font-weight="700">03 · THINKING / DUAL-BRAIN</text>
+    <g transform="translate(104, 34)">
+      <path d="M28 84C14 92 8 106 7 126H116C114 106 106 92 92 84Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="30" y="78" width="62" height="58" rx="22" fill="#264673" stroke="#18181B" stroke-width="4.8"/>
+      <rect x="32" y="30" width="58" height="50" rx="23" fill="#FFE8D1" stroke="#18181B" stroke-width="4.8"/>
+      <path d="M29 40C31 22 48 15 67 17C84 18 95 26 93 38C77 34 46 34 29 40Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="35" y="30" width="24" height="16" rx="8" fill="#2DD4BF" stroke="#18181B" stroke-width="4.2"/>
+      <rect x="63" y="30" width="24" height="16" rx="8" fill="#2DD4BF" stroke="#18181B" stroke-width="4.2"/>
+      <!-- Looking Up-Right Thoughtfully + Hand on Chin -->
+      <circle cx="52" cy="56" r="4" fill="#18181B"/><circle cx="75" cy="56" r="4" fill="#18181B"/>
+      <path d="M57 68C60 66 64 66 67 68" stroke="#18181B" stroke-width="3.4" stroke-linecap="round"/>
+      <circle cx="68" cy="80" r="9" fill="#FFE8D1" stroke="#18181B" stroke-width="4"/>
+      <!-- Thought Cloud with Knowledge Graph Nodes -->
+      <circle cx="104" cy="36" r="4.5" fill="#FFFDF9" stroke="#18181B" stroke-width="3"/>
+      <rect x="114" y="6" width="54" height="36" rx="14" fill="#FEF6E0" stroke="#18181B" stroke-width="3.6"/>
+      <circle cx="130" cy="24" r="4.5" fill="#E04F33"/><circle cx="152" cy="18" r="4.5" fill="#14B8A6"/><circle cx="148" cy="31" r="4.5" fill="#264673"/>
+      <path d="M134 23L148 19M134 25L144 30" stroke="#18181B" stroke-width="2.2"/>
+    </g>
+    <text x="20" y="208" fill="#666A73" font-family="system-ui, sans-serif" font-size="12">推理查证 · 检索无向量记忆图谱与源码锚点</text>
+  </g>
+
+  <!-- CARD 4: 04 DISPATCHING / PETITS MECS -->
+  <g transform="translate(44, 354)">
+    <rect width="356" height="228" rx="20" fill="#FFFDF9" stroke="#18181B" stroke-opacity="0.12" stroke-width="1.5"/>
+    <text x="20" y="30" fill="#E04F33" font-family="monospace" font-size="11" font-weight="700">04 · DISPATCH / PETITS MECS</text>
+    <g transform="translate(64, 34)">
+      <!-- Wide Flying Cape -->
+      <path d="M36 82C10 86 -4 102 -6 124C14 121 26 125 36 132H112L96 82Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5" stroke-linejoin="round"/>
+      <rect x="42" y="78" width="58" height="56" rx="20" fill="#264673" stroke="#18181B" stroke-width="4.8"/>
+      <rect x="44" y="32" width="54" height="48" rx="22" fill="#FFE8D1" stroke="#18181B" stroke-width="4.8"/>
+      <path d="M41 41C43 24 58 18 76 20C91 21 101 28 99 39C84 35 56 35 41 41Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="47" y="32" width="22" height="15" rx="7.5" fill="#2DD4BF" stroke="#18181B" stroke-width="4"/>
+      <rect x="73" y="32" width="22" height="15" rx="7.5" fill="#2DD4BF" stroke="#18181B" stroke-width="4"/>
+      <circle cx="60" cy="58" r="4" fill="#18181B"/><circle cx="82" cy="58" r="4" fill="#18181B"/>
+      <path d="M65 67C69 71 75 71 79 67" stroke="#18181B" stroke-width="3.5" stroke-linecap="round"/>
+      <!-- Forward Command Arm + Launching 2 Petits Mecs! -->
+      <path d="M98 86H132" stroke="#264673" stroke-width="14" stroke-linecap="round"/>
+      <circle cx="136" cy="86" r="8" fill="#FFE8D1" stroke="#18181B" stroke-width="4"/>
+      <!-- Coder Mec & Shield Mec Flying Out -->
+      <rect x="164" y="24" width="38" height="34" rx="11" fill="#14B8A6" stroke="#18181B" stroke-width="4"/>
+      <path d="M174 37L181 41L174 45M186 45H194" stroke="#FFFDF9" stroke-width="3" stroke-linecap="round"/>
+      <path d="M188 86C199 86 206 93 206 104C206 116 197 125 188 129C179 125 170 116 170 104C170 93 177 86 188 86Z" fill="#EAA825" stroke="#18181B" stroke-width="4"/>
+      <path d="M142 62L160 48M148 94L165 101" stroke="#E04F33" stroke-width="3" stroke-dasharray="5 5" stroke-linecap="round"/>
+    </g>
+    <text x="20" y="208" fill="#666A73" font-family="system-ui, sans-serif" font-size="12">实时派兵 · 并行调度沙箱 Subagent 小弟团</text>
+  </g>
+
+  <!-- CARD 5: 05 CELEBRATING / ÇA MARCHE! -->
+  <g transform="translate(422, 354)">
+    <rect width="356" height="228" rx="20" fill="#FFFDF9" stroke="#18181B" stroke-opacity="0.12" stroke-width="1.5"/>
+    <text x="20" y="30" fill="#EAA825" font-family="monospace" font-size="11" font-weight="700">05 · DONE / ÇA MARCHE !</text>
+    <g transform="translate(114, 34)">
+      <path d="M18 20L22 29L31 33L22 37L18 46L14 37L5 33L14 29Z" fill="#EAA825" stroke="#18181B" stroke-width="3"/>
+      <path d="M108 16L111 23L118 26L111 29L108 36L105 29L98 26L105 23Z" fill="#14B8A6" stroke="#18181B" stroke-width="3"/>
+      <path d="M28 84C14 92 8 106 7 126H116C114 106 106 92 92 84Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="30" y="78" width="62" height="58" rx="22" fill="#264673" stroke="#18181B" stroke-width="4.8"/>
+      <polygon points="61,96 65,105 75,106.5 68,113 69.8,123 61,118 52.2,123 54,113 47,106.5 57,105" fill="#EAA825" stroke="#18181B" stroke-width="3.4"/>
+      <rect x="32" y="30" width="58" height="50" rx="23" fill="#FFE8D1" stroke="#18181B" stroke-width="4.8"/>
+      <path d="M29 40C31 22 48 15 67 17C84 18 95 26 93 38C77 34 46 34 29 40Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="35" y="30" width="24" height="16" rx="8" fill="#2DD4BF" stroke="#18181B" stroke-width="4.2"/>
+      <rect x="63" y="30" width="24" height="16" rx="8" fill="#2DD4BF" stroke="#18181B" stroke-width="4.2"/>
+      <!-- Happy Arc Eyes ^ ^ & Big Smile + Raised Victory Arms -->
+      <path d="M43 58C46 53 52 53 55 58M67 58C70 53 76 53 79 58" stroke="#18181B" stroke-width="4" stroke-linecap="round"/>
+      <path d="M51 66C56 73 66 73 71 66" stroke="#18181B" stroke-width="3.8" stroke-linecap="round"/>
+      <circle cx="20" cy="70" r="9.5" fill="#FFE8D1" stroke="#18181B" stroke-width="4.2"/>
+      <circle cx="102" cy="70" r="9.5" fill="#FFE8D1" stroke="#18181B" stroke-width="4.2"/>
+    </g>
+    <text x="20" y="208" fill="#666A73" font-family="system-ui, sans-serif" font-size="12">交付达成 · 双手击掌汇报验证回执</text>
+  </g>
+
+  <!-- CARD 6: 06 DREAM / NIGHTTIME ATELIER -->
+  <g transform="translate(800, 354)">
+    <rect width="356" height="228" rx="20" fill="#13161F" stroke="#F5F2EB" stroke-opacity="0.16" stroke-width="1.5"/>
+    <text x="20" y="30" fill="#EAA825" font-family="monospace" font-size="11" font-weight="700">06 · DREAM / MEMORY CONSOLIDATION</text>
+    <g transform="translate(114, 34)">
+      <ellipse cx="61" cy="36" rx="48" ry="14" stroke="#EAA825" stroke-opacity="0.55" stroke-width="2.5" stroke-dasharray="5 5"/>
+      <circle cx="18" cy="34" r="5" fill="#EAA825"/><circle cx="104" cy="38" r="4" fill="#2DD4BF"/>
+      <path d="M28 84C14 92 8 106 7 126H116C114 106 106 92 92 84Z" fill="#B8371E" stroke="#18181B" stroke-width="4.5"/>
+      <rect x="30" y="78" width="62" height="58" rx="22" fill="#264673" stroke="#18181B" stroke-width="4.8"/>
+      <rect x="32" y="34" width="58" height="48" rx="23" fill="#FFE8D1" stroke="#18181B" stroke-width="4.8"/>
+      <path d="M29 44C31 26 48 19 67 21C84 22 95 30 93 42C77 38 46 38 29 44Z" fill="#E04F33" stroke="#18181B" stroke-width="4.5"/>
+      <!-- Peaceful Sleeping Closed Eyes -->
+      <path d="M43 58C46 62 52 62 55 58M67 58C70 62 76 62 79 58" stroke="#18181B" stroke-width="3.8" stroke-linecap="round"/>
+      <path d="M57 68C60 70 63 70 66 68" stroke="#18181B" stroke-width="3.2" stroke-linecap="round"/>
+      <text x="98" y="24" fill="#F5F2EB" font-family="monospace" font-size="14" font-weight="700">Zzz</text>
+    </g>
+    <text x="20" y="208" fill="#9499A6" font-family="system-ui, sans-serif" font-size="12">夜间沉淀 · Dream 引擎去重归纳记忆星环</text>
+  </g>
+</svg>

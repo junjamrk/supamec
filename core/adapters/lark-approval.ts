@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { formatRef,parseRef,type Observation } from '../domain.ts'
-import type { BusinessGrant,Capability,Clock,ResponsibilityFact,EvidenceContract,EvidenceSubject } from '../ports.ts'
+import { formatRef,parseRef,type Obligation,type Observation } from '../domain.ts'
+import type { BusinessGrant,Capability,Clock,ProjectedObligation,ResponsibilityFact,EvidenceContract,EvidenceSubject } from '../ports.ts'
 import { approvalCLI,approvalCode,instanceScope,missingScope,notFound,taskScope,unavailable,type ApprovalTransport } from './approval-cli.ts'
 
 const text=z.string().trim().min(1)
@@ -137,6 +137,15 @@ export class LarkApproval implements Capability {
     const label=terminal ?? settled ?? (phase==='pending_me'?['待我审批','My approval is due']:['当前没有本人审批节点','No current approval step'])
     return {phase,policy,revision,reopenAt:typeof pendingSince==='number'?pendingSince:0,category:'approval',conclusion:instanceCode+' · '+label[0],conclusionEn:instanceCode+' · '+label[1],
       resolutionScope:terminal?'final-instance':settled?'personal-step':undefined}
+  }
+  projectObligation(entity:Observation,_selfId:string,_prev?:Obligation|null):ProjectedObligation|null {
+    const fact=this.responsibility(entity)
+    if (!fact)return null
+    return {
+      ...fact,
+      ...(fact.phase==='pending_me'?{direction:'i_owe' as const}:fact.phase==='waiting_other'?{direction:'waiting_on' as const}:{}),
+      entityKey:entity.entityKey,
+    }
   }
   async get(key:string) { return (await this.read(key)).observation }
   async getAuthorized(s:EvidenceSubject) {

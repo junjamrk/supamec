@@ -52,9 +52,9 @@ function portArgument(args: string[]) {
 
 async function main() {
   const port = portArgument(process.argv.slice(2))
-  const token = process.env.AIU_CORE_TOKEN
-  if (!token?.trim()) throw Error('The launcher must supply AIU_CORE_TOKEN in the environment')
-  const dir = mkdtempSync(join(tmpdir(), 'aiu-personal-fixture-'))
+  const token = process.env.SUPAMEC_CORE_TOKEN
+  if (!token?.trim()) throw Error('The launcher must supply SUPAMEC_CORE_TOKEN in the environment')
+  const dir = mkdtempSync(join(tmpdir(), 'smc-personal-fixture-'))
   const path = join(dir, 'core.sqlite')
   const wall = new SystemClock(), started = performance.now()
   const clock: Clock = {

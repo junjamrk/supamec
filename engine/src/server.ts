@@ -373,7 +373,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
       const inferredStateDir =
         dbPath && dbPath !== ':memory:' ? dirname(resolve(dbPath)) : resolve(process.cwd(), '.tmp-v1-state');
       const hub = deps.providerManager
-        ? new LanguageModelHub({ aiuGateway: deps.providerManager.registry.get('aiu-gateway') as never })
+        ? new LanguageModelHub({ localGateway: deps.providerManager.registry.get('local-gateway') as never })
         : new LanguageModelHub();
       const router = new RoleRouter({ hub });
       ownedTwinV1 = new TwinV1Service({
@@ -1152,7 +1152,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // ─── AIU-SPY 3.0 SuperAgent Core Endpoints ───
+      // ─── SupaMec 3.0 SuperAgent Core Endpoints ───
 
       const promoteLegacyOpenReplyCardsToMatters = (): void => {
         try {
@@ -1355,7 +1355,7 @@ export function createSpyServer(deps: SpyServerDeps): SpyHttpServer {
         return;
       }
 
-      // ─── AIU-SPY v5 Overhaul Endpoints (Opt-In Repo Learning, Codex Cleanup, LarkChatOps, Voice & Feishu Minutes) ───
+      // ─── SupaMec v5 Overhaul Endpoints (Opt-In Repo Learning, Codex Cleanup, LarkChatOps, Voice & Feishu Minutes) ───
 
       if (pathname === '/api/v5/status' && method === 'GET') {
         sendJson(res, 200, {

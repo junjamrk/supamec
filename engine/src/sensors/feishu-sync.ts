@@ -168,7 +168,7 @@ export interface FeishuMirrorSyncOptions {
   selfUserId?: string;
   selfUserName?: string;
   larkCliBin?: string;
-  /** v8.0: Local cache directory for downloaded Feishu image attachments (`~/.aiu-spy/media`). */
+  /** v8.0: Local cache directory for downloaded Feishu image attachments (`~/.supamec/media`). */
   mediaDir?: string;
   downloadNumericImage?: (
     imageKey: string,
@@ -263,7 +263,7 @@ export class FeishuMirrorSync {
     this.selfUserId = (opts.selfUserId ?? opts.triggers.feishu.self_user_id ?? '').trim();
     this.selfUserName = (opts.selfUserName ?? '').trim();
     this.larkCliBin = opts.larkCliBin ?? 'lark-cli';
-    this.mediaDir = opts.mediaDir ?? join(homedir(), '.aiu-spy', 'media');
+    this.mediaDir = opts.mediaDir ?? join(homedir(), '.supamec', 'media');
     this.downloadNumericImage = opts.downloadNumericImage;
     this.getContactTiers = opts.getContactTiers;
     this.onNewPeerMessage = opts.onNewPeerMessage;
@@ -388,7 +388,7 @@ export class FeishuMirrorSync {
       this.triggers.feishu.app_profile?.trim() &&
       /profile\s+"[^"]+"\s+not\s+found/i.test(`${res.stderr}\n${res.stdout}`)
     ) {
-      // Self-heal stale/nonexistent `--profile aiu-spy` by falling back to lark-cli's default profile
+      // Self-heal stale/nonexistent `--profile supamec` by falling back to lark-cli's default profile
       this.triggers.feishu.app_profile = '';
       return this.cmd.run(this.larkCliBin, args, opts);
     }
@@ -1221,7 +1221,7 @@ export class FeishuMirrorSync {
       created_at: ts,
     };
 
-    // AIU-SPY 3.0 Anti-Explosion Funnel:
+    // SupaMec 3.0 Anti-Explosion Funnel:
     // Every raw Feishu message goes into `channel_ring_buffer` (strictly capped at 80 rows/channel).
     // If PerceptionFunnel is active, Tier 0 zero-LLM sieve decides whether this message warrants
     // persisting into `session_messages`, unpacking docs/base/calendar, and waking cognition!

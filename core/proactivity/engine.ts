@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { DEFAULT_TIME_ZONE } from '../derive/chat-intake.ts'
 import {
@@ -14,14 +13,36 @@ import type { FunnelTier } from '../storage/super-agent.ts'
 import {
   AttentionEngine,
   isDeepCodingApp,
+  isStrictP0Whitelisted,
   type AttentionConfidence,
   type AttentionDecision,
   type AttentionIntentKind,
   type PresenceSnapshot,
 } from './attention.ts'
+import {
+  DeferredAgency,
+  DeferredAgencyCoordinator,
+  isReadOnlyPreResearchTool,
+  READ_ONLY_PRE_RESEARCH_TOOLS,
+  stableCardId,
+  type BoundedResearchResult,
+  type BoundedResearchWorkerContext,
+  type DeferredAgencyCard,
+  type RunDeferredAgencyInput,
+} from './deferred-agency.ts'
 import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 
-export { isDeepCodingApp }
+export {
+  DeferredAgency,
+  DeferredAgencyCoordinator,
+  isDeepCodingApp,
+  isReadOnlyPreResearchTool,
+  READ_ONLY_PRE_RESEARCH_TOOLS,
+  type BoundedResearchResult,
+  type BoundedResearchWorkerContext,
+  type DeferredAgencyCard,
+  type RunDeferredAgencyInput,
+}
 
 const PROACTIVITY_DESK_SQL = `
   CREATE TABLE IF NOT EXISTS triage_checkpoints (
@@ -152,6 +173,10 @@ export interface ProactiveCandidateInput {
   conversationKey?: string
   ref: string
   title: string
+  category?: string
+  template?: string
+  sourceKind?: string
+  severity?: string
   isP0?: boolean
   requestedLevel?: AutonomyLevel
   senderId?: string
@@ -246,10 +271,6 @@ function resolveAttentionEngine(
   })
 }
 
-function stableCardId(owner: string, conversationKey: string): string {
-  return `da_${createHash('sha256').update(`${owner}|${conversationKey}`).digest('hex').slice(0, 20)}`
-}
-
 /**
  * Evaluates whether a proactive trigger should notify, coalesce, defer to digest,
  * stay in drawer, require owner approval (Level 3), or execute Deferred Agency (Level 4:
@@ -303,20 +324,31 @@ export function evaluateProactiveTrigger(
         }
       : undefined
 
-  const enforceCalibration = policy.enforceCalibration === true || Boolean(policy.attentionEngine)
+  const enforceCalibration = policy.enforceCalibration !== false
   const effectiveIntent: AttentionIntentKind =
     input.intent ?? (disposition === 'interrupt' ? 'decision' : disposition === 'ledger' ? 'question' : 'inform')
+  const whitelistedP0 = isStrictP0Whitelisted({
+    isP0: input.isP0,
+    category: input.category,
+    template: input.template,
+    sourceKind: input.sourceKind,
+    severity: input.severity,
+  })
 
   const attentionDecision = attention?.evaluate(
     {
       owner: input.owner,
       senderId: input.senderId,
+      category: input.category,
+      template: input.template,
+      sourceKind: input.sourceKind,
+      severity: input.severity,
       isBoss: input.isBoss ?? disposition === 'interrupt',
       isVip: input.isVip,
       isBot: input.isBot,
       vipWeight: input.vipWeight,
       intent: effectiveIntent,
-      isP0: input.isP0,
+      isP0: whitelistedP0,
       ddlHours: input.ddlHours,
       confidence: input.confidence,
       scopeKey: input.groupKey,
@@ -368,7 +400,7 @@ export function evaluateProactiveTrigger(
 
   const tz = policy.timeZone ?? DEFAULT_TIME_ZONE
   const allowP0 = policy.allowP0Breakthrough !== false
-  const p0Breakthrough = input.isP0 === true && allowP0
+  const p0Breakthrough = whitelistedP0 && allowP0
 
   const recordCoalesced = (reason: string): string | undefined =>
     attention?.recordCoalescedDigest(input.owner, {
@@ -459,162 +491,6 @@ export function evaluateProactiveTrigger(
     reason: p0Breakthrough ? 'P0 紧急告警穿透提醒' : '高置信度紧急事项立即提醒',
     ...(input.preDraftText ? { preDraft: input.preDraftText } : {}),
     ...(attentionDecision ? { attention: attentionDecision } : {}),
-  }
-}
-
-export interface DeferredAgencyCard {
-  cardId: string
-  owner: string
-  conversationKey: string
-  title: string
-  initiativeLevel: AutonomyLevel
-  evidence: string[]
-  draftText: string | null
-  preResearchDispatched: boolean
-  autoSent: false
-  status: 'open' | 'approved' | 'dismissed'
-  updatedAt: number
-}
-
-export interface RunDeferredAgencyInput {
-  owner: string
-  conversationKey: string
-  stream: string
-  project?: string
-  title: string
-  initiativeLevel: AutonomyLevel
-  sourceRef: string
-  preDraftText?: string
-  nowMs?: number
-  runReadOnlyHelper?: (ctx: {
-    owner: string
-    conversationKey: string
-    allowedTools: readonly string[]
-    readOnly: true
-  }) => Promise<{ evidence: string[]; draftSuggestion?: string }> | { evidence: string[]; draftSuggestion?: string }
-}
-
-export const READ_ONLY_PRE_RESEARCH_TOOLS = [
-  'search_events',
-  'get_thread',
-  'query_kb',
-  'list_obligations',
-  'get_entity_status',
-  'read_skill',
-] as const
-
-/**
- * Deferred Agency coordinator for Initiative 0..4:
- * - Level 2: pre-drafts onto <=1 active card per conversation (no helper dispatch).
- * - Level 4: dispatches read-only pre-research helper + attaches evidence & pre-draft
- *   onto <=1 active card per conversation, NEVER auto-sending without OutboundGate approval.
- */
-export class DeferredAgencyCoordinator {
-  private readonly store: Store
-  private readonly cardsByConversation = new Map<string, DeferredAgencyCard>()
-
-  constructor(store: Store) {
-    this.store = store
-  }
-
-  private convKey(owner: string, conversationKey: string): string {
-    return `${owner}\0${conversationKey}`
-  }
-
-  getActiveCard(owner: string, conversationKey: string): DeferredAgencyCard | null {
-    const card = this.cardsByConversation.get(this.convKey(owner, conversationKey))
-    if (!card || card.status !== 'open') return null
-    return card
-  }
-
-  listActiveCardsForConversation(owner: string, conversationKey: string): DeferredAgencyCard[] {
-    const active = this.getActiveCard(owner, conversationKey)
-    if (active) return [active]
-    const dbCards = this.store.superAgent
-      .listCandidates(owner, { state: 'open' })
-      .filter((c) => c.stream === conversationKey && c.template === 'deferred_agency')
-    return dbCards.map((c) => ({
-      cardId: c.id,
-      owner: c.owner,
-      conversationKey,
-      title: c.title,
-      initiativeLevel: 4,
-      evidence: c.evidence.map((e) => e.ref),
-      draftText: c.quote || null,
-      preResearchDispatched: true,
-      autoSent: false,
-      status: 'open',
-      updatedAt: c.updatedAt,
-    }))
-  }
-
-  async process(input: RunDeferredAgencyInput): Promise<DeferredAgencyCard | null> {
-    const now = input.nowMs ?? Date.now()
-    if (input.initiativeLevel <= 0) {
-      return null
-    }
-
-    const key = this.convKey(input.owner, input.conversationKey)
-    const existing = this.cardsByConversation.get(key)
-    const cardId = existing?.status === 'open' ? existing.cardId : stableCardId(input.owner, input.conversationKey)
-
-    let evidence = [...new Set([...(existing?.status === 'open' ? existing.evidence : []), input.sourceRef])]
-    let draftText = input.preDraftText ?? (existing?.status === 'open' ? existing.draftText : null)
-    let preResearchDispatched = existing?.status === 'open' ? existing.preResearchDispatched : false
-
-    if (input.initiativeLevel >= 4 && input.runReadOnlyHelper) {
-      preResearchDispatched = true
-      const research = await input.runReadOnlyHelper({
-        owner: input.owner,
-        conversationKey: input.conversationKey,
-        allowedTools: READ_ONLY_PRE_RESEARCH_TOOLS,
-        readOnly: true,
-      })
-      evidence = [...new Set([...evidence, ...research.evidence])]
-      if (research.draftSuggestion && !input.preDraftText) {
-        draftText = research.draftSuggestion
-      }
-    }
-
-    const card: DeferredAgencyCard = {
-      cardId,
-      owner: input.owner,
-      conversationKey: input.conversationKey,
-      title: input.title,
-      initiativeLevel: input.initiativeLevel,
-      evidence,
-      draftText: draftText ?? null,
-      preResearchDispatched,
-      autoSent: false,
-      status: 'open',
-      updatedAt: now,
-    }
-
-    // Persist on funnel_candidates using deterministic stable `cardId` so DB ALSO keeps <= 1 active card per conversation!
-    this.store.superAgent.upsertCandidate({
-      id: cardId,
-      owner: input.owner,
-      project: input.project ?? 'default',
-      tier: input.initiativeLevel >= 2 ? 'L2' : 'L3',
-      sourceKind: 'recognized_card',
-      stream: input.stream,
-      anchor: input.sourceRef,
-      entityKey: `conv:${input.conversationKey}`,
-      sender: null,
-      template: 'deferred_agency',
-      title: input.title,
-      quote: draftText ?? '',
-      reason: `Deferred Agency (Initiative=${input.initiativeLevel}, autoSent=false)`,
-      confidence: 'high',
-      urgency: 'today',
-      dueAt: null,
-      evidence: evidence.map((ref) => ({ kind: 'event', ref })),
-      occurredAt: new Date(now).toISOString(),
-      updatedAt: now,
-    })
-
-    this.cardsByConversation.set(key, card)
-    return card
   }
 }
 

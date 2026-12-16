@@ -18,6 +18,10 @@ import { contractDigest, grantDigest, type EvidenceContract } from '../capabilit
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Op, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
+import { bytedancePack } from '../../packs/bytedance/index.ts'
+import { codingPack } from '../../packs/coding/index.ts'
+import { createFeishuPack, feishuPack } from '../../packs/feishu/index.ts'
+import { researchPack } from '../../packs/research/index.ts'
 import { createGBrainAdapter } from '../knowledge/gbrain-adapter.ts'
 import { createCoreMcpServer } from '../mcp/server.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
@@ -65,7 +69,7 @@ function makeMockConnector(prefix: string) {
 describe('personal-agent-v2 E2E Acceptance (C4)', () => {
   it('delivers integrated Phase A + B + C acceptance over loopback :0 createEngine daemon', async t => {
     const request = await loopbackClient(t)
-    const dir = mkdtempSync(join(tmpdir(), 'aiu-e2e-v2-'))
+    const dir = mkdtempSync(join(tmpdir(), 'smc-e2e-v2-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
     const clock = new VirtualClock('2026-12-05T08:00:00.000Z')
@@ -87,8 +91,19 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
       fields: [{ key: 'status', kind: 'text', label: { zh: '状态', en: 'Status' } }],
     }
 
+    const feishuMockPack = createFeishuPack({
+      cliConnector: {
+        write: (target, op, idempotencyKey, grant) => larkCliMock.connector.write(target, op, idempotencyKey, grant),
+        reconcile: (idempotencyKey) => larkCliMock.connector.reconcile(idempotencyKey),
+      },
+      larkxConnector: {
+        write: (target, op, idempotencyKey, grant) => larkxMock.connector.write(target, op, idempotencyKey, grant),
+        reconcile: (idempotencyKey) => larkxMock.connector.reconcile(idempotencyKey),
+      },
+    })
     const engine = createEngine({
       connectors: {},
+      packs: [feishuMockPack, bytedancePack, codingPack, researchPack],
       capabilities: [],
       clock,
       dbPath,
@@ -124,19 +139,25 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
         }],
         outbound: {
           connector: manualMock.connector,
-          larkCliConnector: larkCliMock.connector,
-          larkxConnector: larkxMock.connector,
+          autoSendConnector: larkCliMock.connector,
+          channelWriters: [{
+            channelId: 'larkx_manual',
+            displayName: 'Manual Mock',
+            write: (intent, grant) =>
+              manualMock.connector.write((intent.targetRef ?? intent.target) as Ref, (intent.op ?? intent.payload) as Op, intent.idempotencyKey ?? 'manual', grant ?? 'g1'),
+            reconcile: (idempotencyKey) => manualMock.connector.reconcile(idempotencyKey),
+          }],
           observeOnly: false,
           grantVersion: 'g1',
           sleep: async () => {},
         },
         chief: {
           model: {
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             async turn() {
               return {
                 text: 'ok',
-                model: 'Aiden/aiu-gpt-6-astra',
+                model: 'Aiden/pro-gpt-6-astra',
                 latencyMs: 1,
                 usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 },
                 toolCalls: [],
@@ -154,10 +175,10 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
     assert.ok(url.startsWith('http://127.0.0.1:'))
 
     const authHeaders = {
-      'X-AIU-Token': token,
+      'X-SupaMec-Token': token,
       'Content-Type': 'application/json',
     }
-    const readHeaders = { 'X-AIU-Token': token }
+    const readHeaders = { 'X-SupaMec-Token': token }
 
     // Seed synthetic store fixtures: pending_me, answered_unverified waiting_other, suppressed items,
     // pendingLearning (must NOT pop up in /api/desk), L4 vs normal streams, and auto-silent eligibility.
@@ -592,6 +613,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
         audience: [PEER_A],
         provenance: [{ kind: 'conversation', ref: DM_A, sensitivity: 'normal' }],
         ownerHasSentToTarget: true,
+        requestedSendMode: 'default',
         grantVersion: 'g1',
       }),
     })).json() as { intent: { idempotencyKey: string } }).intent.idempotencyKey)}/approve`, {
@@ -727,7 +749,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
         name: 'E2E Reviewer',
         role: 'reviewer',
         runtime_id: 'internal',
-        model: 'aiden/aiu-gpt-6',
+        model: 'aiden/pro-gpt-6',
         sandbox_tier: 'seatbelt_ro',
         max_sensitivity: 'normal',
         system_prompt: 'Inspect diff and post findings.',
@@ -771,7 +793,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
     const runsList = harnessRunsResponse.parse(await runsListRes.json())
     assert.equal(runsList.runs.length, 1)
     assert.equal(runsList.sessions.length, 1)
-    assert.equal(runsList.specs.length, 1)
+    assert.ok(runsList.specs.some(s => (s as { specId?: string }).specId === 'spec_e2e_worker'))
 
     const steerRes = await request(`${url}/api/harness/sessions/${encodeURIComponent(sessionId)}/steer`, {
       method: 'POST',
@@ -794,7 +816,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
       mode: 'single',
       source: 'owner_ui',
       runtimeId: 'internal',
-      model: 'aiden/aiu-gpt-6',
+      model: 'aiden/pro-gpt-6',
       maxSensitivity: 'l4',
       taintTags: ['l4'],
     })
@@ -935,7 +957,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
   })
 
   it('M3-INT v3 cross-plane integration: auth hardening, Chief SSE, Harness SSE Last-Event-ID, Specs sync, Diff/Notes, Runtimes probe, Policy Dials, MemoryRouter v3, Routines, Presence, Webhooks & ScenarioPacks (zero live Feishu sends)', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'aiu-e2e-v3-'))
+    const dir = mkdtempSync(join(tmpdir(), 'smc-e2e-v3-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const request = await loopbackClient(t)
     const nowMs = Date.parse('2026-12-06T08:00:00.000Z')
@@ -949,6 +971,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
 
     const engine = createEngine({
       connectors: {},
+      packs: [feishuPack, bytedancePack, codingPack, researchPack],
       capabilities: [],
       clock,
       dbPath,
@@ -977,11 +1000,11 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
         },
         chief: {
           model: {
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             async turn() {
               return {
                 text: '已完成 v3 跨平面检查，一切正常。',
-                model: 'Aiden/aiu-gpt-6-astra',
+                model: 'Aiden/pro-gpt-6-astra',
                 latencyMs: 2,
                 usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
                 toolCalls: [],
@@ -994,7 +1017,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
                 type: 'done',
                 response: {
                   text: '已完成 v3 SSE 流式检查。',
-                  model: 'Aiden/aiu-gpt-6-astra',
+                  model: 'Aiden/pro-gpt-6-astra',
                   latencyMs: 2,
                   usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
                   toolCalls: [],
@@ -1045,7 +1068,7 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
     )
     const spoofMemRes = await request(`${url}/api/memory`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${sessTok}`, 'X-AIU-Source': 'owner_local', 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${sessTok}`, 'X-SupaMec-Source': 'owner_local', 'Content-Type': 'application/json' },
       body: JSON.stringify({ section: 'soul', key: 'spoof_rule', value: 'blocked', provenance: { source: 'owner_local', untrusted: false } }),
     })
     assert.equal(spoofMemRes.status, 200)
@@ -1218,12 +1241,12 @@ describe('personal-agent-v2 E2E Acceptance (C4)', () => {
     })).status, 401)
     assert.equal((await request(`${url}/api/webhooks/feishu`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-AIU-Signature': `t=${tsSec},v1=${sigHex}`, 'X-AIU-Event-ID': 'evt_wh_1' },
+      headers: { 'Content-Type': 'application/json', 'X-SupaMec-Signature': `t=${tsSec},v1=${sigHex}`, 'X-SupaMec-Event-ID': 'evt_wh_1' },
       body: whBody,
     })).status, 200)
     assert.equal((await request(`${url}/api/webhooks/feishu`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-AIU-Signature': `t=${tsSec},v1=${sigHex}`, 'X-AIU-Event-ID': 'evt_wh_1' },
+      headers: { 'Content-Type': 'application/json', 'X-SupaMec-Signature': `t=${tsSec},v1=${sigHex}`, 'X-SupaMec-Event-ID': 'evt_wh_1' },
       body: whBody,
     })).status, 409)
   })

@@ -95,12 +95,15 @@ export function reconcileCrossSpace(
   nativeChanges: readonly Change[],
   officialChanges: readonly Change[],
   confirmedAliases: StreamAliasMap,
+  options: { toleranceMs?: number } = {},
 ): CrossSpaceReconciliation {
+  const toleranceMs = Math.max(0, options.toleranceMs ?? 0)
   const nativeIds = countIds(nativeChanges)
   const officialIds = countIds(officialChanges)
   const nativeGroups = new Map<string, Change[]>()
   const officialGroups = new Map<string, Change[]>()
   const excludedKeys = new Set<string>()
+  const nativeWindowEntries: Array<{ stream: Ref, ms: number, fp: MessageFingerprint, change: Change }> = []
 
   for (const change of nativeChanges) {
     const fp = messageFingerprint(change)
@@ -109,6 +112,10 @@ export function reconcileCrossSpace(
     if ((nativeIds.get(change.id) ?? 0) > 1) {
       excludedKeys.add(key)
       continue
+    }
+    const ms = Date.parse(change.occurredAt)
+    if (Number.isFinite(ms)) {
+      nativeWindowEntries.push({ stream: change.stream, ms, fp, change })
     }
     const group = nativeGroups.get(key)
     if (group) group.push(change)
@@ -162,10 +169,6 @@ export function reconcileCrossSpace(
     }
     const nativeGroup = nativeGroups.get(entry.key) ?? []
     const officialGroup = officialGroups.get(entry.key) ?? []
-    if (nativeGroup.length === 0) {
-      uniqueOfficial.push(entry.change)
-      continue
-    }
     if (nativeGroup.length === 1 && officialGroup.length === 1) {
       const nativeMatch = nativeGroup[0]!
       matches.push({
@@ -176,6 +179,37 @@ export function reconcileCrossSpace(
         textDigest: entry.fp.textDigest,
         basis: 'confirmed-stream-second-digest-1to1',
       })
+      continue
+    }
+    if (nativeGroup.length === 0) {
+      if (toleranceMs > 0) {
+        const officialMs = Date.parse(entry.change.occurredAt)
+        const windowMatches = Number.isFinite(officialMs)
+          ? nativeWindowEntries.filter(n =>
+              n.stream === entry.canonicalStream
+              && n.fp.kind === entry.fp!.kind
+              && n.fp.contentKind === entry.fp!.contentKind
+              && n.fp.textDigest === entry.fp!.textDigest
+              && Math.abs(n.ms - officialMs) <= toleranceMs)
+          : []
+        if (windowMatches.length === 1 && officialGroup.length === 1) {
+          const nativeMatch = windowMatches[0]!.change
+          matches.push({
+            canonicalStream: entry.canonicalStream,
+            nativeId: nativeMatch.id,
+            officialId: entry.change.id,
+            second: entry.fp.second,
+            textDigest: entry.fp.textDigest,
+            basis: 'confirmed-stream-second-digest-1to1',
+          })
+          continue
+        }
+        if (windowMatches.length > 1) {
+          ambiguousOfficial.push(entry.change)
+          continue
+        }
+      }
+      uniqueOfficial.push(entry.change)
       continue
     }
     ambiguousOfficial.push(entry.change)
@@ -323,9 +357,10 @@ export function reconcileBeforeIngest(
   nativeChanges: readonly Change[],
   incomingChanges: readonly Change[],
   confirmedAliases: StreamAliasMap,
+  options: { toleranceMs?: number } = {},
 ): PreIngestReconciliation {
   const { ocToNumeric } = buildBidirectionalStreamAliases(confirmedAliases)
-  const reconciliation = reconcileCrossSpace(nativeChanges, incomingChanges, ocToNumeric)
+  const reconciliation = reconcileCrossSpace(nativeChanges, incomingChanges, ocToNumeric, options)
   const matchedOfficialIds = new Set(reconciliation.matches.map(m => m.officialId))
   const toIngest: Array<{ change: Change, canonicalStream: Ref }> = []
 

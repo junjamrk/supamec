@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { upsertPresenceCurrent } from '../storage/retention.ts'
 import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 
 export type AttentionChannel = 'silent' | 'digest' | 'decide' | 'interrupt'
@@ -100,6 +101,7 @@ export interface PresenceSnapshot {
   focus: string
   inMeeting: boolean
   micActive: boolean
+  charging: boolean | null
   locked: boolean
   idleSeconds: number
   canNotify: boolean
@@ -117,6 +119,9 @@ export interface PresenceSnapshotInput {
   in_meeting?: boolean
   micActive?: boolean
   mic_active?: boolean
+  charging?: boolean | null
+  onAcPower?: boolean | null
+  on_ac_power?: boolean | null
   locked?: boolean
   idleSeconds?: number
   idle?: number
@@ -147,6 +152,11 @@ export interface AttentionEngineConfig {
 export interface AttentionInput {
   owner: string
   senderId?: string
+  category?: string
+  template?: string
+  sourceKind?: string
+  severity?: string
+  appContext?: string
   isBoss?: boolean
   isVip?: boolean
   isBot?: boolean
@@ -189,6 +199,15 @@ export interface CalibrationStatus {
   minSamples: number
   positiveSamples: number
   positiveRate: number
+  bayesianPositiveRate: number
+}
+
+export interface AttentionFeedbackPosterior {
+  total: number
+  positive: number
+  alpha: number
+  beta: number
+  posteriorMean: number
 }
 
 export interface CoalescedDigestEntry {
@@ -232,6 +251,50 @@ function normalizeConfidence(raw: AttentionConfidence | undefined): number {
   }
 }
 
+export function isStrictP0Whitelisted(input: {
+  isP0?: boolean
+  category?: string
+  template?: string
+  sourceKind?: string
+  severity?: string
+}): boolean {
+  if (input.isP0 !== true) return false
+  const cat = input.category?.trim().toLowerCase() ?? ''
+  const tpl = input.template?.trim().toLowerCase() ?? ''
+  const src = input.sourceKind?.trim().toLowerCase() ?? ''
+  const sev = input.severity?.trim().toLowerCase() ?? ''
+
+  // Batch BPM / approval / digest cards NEVER qualify for P0 interrupt breakthrough
+  if (
+    cat === 'bpm'
+    || cat === 'approval'
+    || cat === 'digest'
+    || cat === 'batch_digest'
+    || tpl.includes('digest-card')
+    || tpl.includes('table-digest')
+    || tpl.startsWith('bpm.digest')
+    || tpl.startsWith('lark-approval.digest')
+  ) {
+    return false
+  }
+
+  // If no source metadata is supplied, honor explicit caller `isP0: true`
+  if (!cat && !tpl && !src && !sev) {
+    return true
+  }
+
+  if (cat === 'oncall' || tpl.startsWith('oncall.')) {
+    return !sev || sev === 'p0' || sev === 's0' || sev === 'sev0' || sev === 'critical'
+  }
+  if (cat === 'security' || tpl.startsWith('security.') || tpl.startsWith('bytesoc.')) {
+    return !sev || sev === 'critical' || sev === 'p0' || sev === 's0' || tpl === 'security.high-risk-card@1'
+  }
+  if (cat === 'sla_urgent' || cat === 'sla_breach' || src === 'explicit_urgent_sla') {
+    return true
+  }
+  return false
+}
+
 export function normalizePresenceSnapshot(
   owner: string,
   raw: PresenceSnapshotInput,
@@ -240,12 +303,14 @@ export function normalizePresenceSnapshot(
   const updatedAt = raw.updatedAt ?? raw.updated_at ?? nowMs
   const canNotify = raw.canNotify ?? raw.can_notify ?? true
   const canNotifyAt = raw.canNotifyAt ?? raw.can_notify_at ?? (canNotify ? updatedAt : 0)
+  const rawCharging = raw.charging ?? raw.onAcPower ?? raw.on_ac_power
   return {
     owner,
     frontApp: String(raw.frontApp ?? raw.front_app ?? '').trim(),
     focus: String(raw.focus ?? '').trim(),
     inMeeting: Boolean(raw.inMeeting ?? raw.in_meeting ?? false),
     micActive: Boolean(raw.micActive ?? raw.mic_active ?? false),
+    charging: rawCharging == null ? null : Boolean(rawCharging),
     locked: Boolean(raw.locked ?? false),
     idleSeconds: Math.max(0, Number(raw.idleSeconds ?? raw.idle ?? 0) || 0),
     canNotify: Boolean(canNotify),
@@ -371,14 +436,41 @@ export class AttentionEngine {
     return minuteOfDay >= startMin && minuteOfDay < endMin
   }
 
-  // ---- 7-Day Calibration Gate ----
+  // ---- 7-Day Calibration Gate & Beta-Bernoulli Feedback ----
+
+  private ensureAttentionFeedbackTable(): void {
+    if (this.hasTable('attention_feedback')) return
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS attention_feedback (
+        feedback_id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        category TEXT NOT NULL,
+        sender_id TEXT,
+        app_context TEXT,
+        action TEXT NOT NULL,
+        positive INTEGER NOT NULL CHECK (positive IN (0,1)),
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS idx_attention_feedback_owner ON attention_feedback(owner, category, created_at DESC);
+    `)
+  }
 
   recordCalibrationSample(
     owner: string,
     positive: boolean,
-    opts: { scopeKey?: string; ref?: string; note?: string; nowMs?: number } = {},
+    opts: {
+      scopeKey?: string
+      ref?: string
+      note?: string
+      category?: string
+      senderId?: string
+      appContext?: string
+      action?: string
+      nowMs?: number
+    } = {},
   ): string {
     ensureRoutinesAndAttentionSchema(this.db)
+    this.ensureAttentionFeedbackTable()
     const now = opts.nowMs ?? this.nowMs()
     const day = formatAttentionDay(now, this.config.timeZone)
     const entryId = `cal_${randomUUID()}`
@@ -400,28 +492,109 @@ export class AttentionEngine {
         }),
         now,
       )
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO attention_feedback (
+          feedback_id, owner, category, sender_id, app_context, action, positive, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entryId,
+        owner,
+        opts.category?.trim() || 'general',
+        opts.senderId ?? null,
+        opts.appContext ?? null,
+        opts.action?.trim() || (positive ? 'useful' : 'dismiss'),
+        positive ? 1 : 0,
+        now,
+      )
     return entryId
+  }
+
+  getFeedbackPosterior(
+    owner: string,
+    opts: {
+      category?: string
+      senderId?: string
+      appContext?: string
+      priorAlpha?: number
+      priorBeta?: number
+      cutoffMs?: number
+      nowMs?: number
+    } = {},
+  ): AttentionFeedbackPosterior {
+    this.ensureAttentionFeedbackTable()
+    const now = opts.nowMs ?? this.nowMs()
+    const cutoff = opts.cutoffMs ?? (this.config.calibrateDays > 0 ? now - this.config.calibrateDays * 86_400_000 : 0)
+    const priorAlpha = opts.priorAlpha ?? 2
+    const priorBeta = opts.priorBeta ?? 2
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(positive), 0) AS positive
+         FROM attention_feedback
+         WHERE owner = ?
+           AND (? IS NULL OR category = ?)
+           AND (? IS NULL OR sender_id = ?)
+           AND (? IS NULL OR app_context = ?)
+           AND created_at >= ? AND created_at <= ?`,
+      )
+      .get(
+        owner,
+        opts.category ?? null,
+        opts.category ?? null,
+        opts.senderId ?? null,
+        opts.senderId ?? null,
+        opts.appContext ?? null,
+        opts.appContext ?? null,
+        cutoff,
+        now,
+      ) as { total?: number; positive?: number } | undefined
+    const total = Number(row?.total ?? 0)
+    const positive = Number(row?.positive ?? 0)
+    const alpha = priorAlpha + positive
+    const beta = priorBeta + Math.max(0, total - positive)
+    const posteriorMean = Number((alpha / (alpha + beta)).toFixed(4))
+    return { total, positive, alpha, beta, posteriorMean }
   }
 
   getCalibrationStatus(owner: string, nowMs: number = this.nowMs()): CalibrationStatus {
     ensureRoutinesAndAttentionSchema(this.db)
+    this.ensureAttentionFeedbackTable()
     const cutoff =
       this.config.calibrateDays > 0 ? nowMs - this.config.calibrateDays * 86_400_000 : 0
-    const row = this.db
+    const fbRow = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN positive = 1 THEN 1 ELSE 0 END) AS positive,
+           MIN(created_at) AS started_at
+         FROM attention_feedback
+         WHERE owner = ? AND created_at >= ? AND created_at <= ?`,
+      )
+      .get(owner, cutoff, nowMs) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
+
+    const ledgerRow = this.db
       .prepare(
         `SELECT
            COUNT(*) AS total,
            SUM(CASE WHEN json_extract(payload_json, '$.positive') = 1 THEN 1 ELSE 0 END) AS positive,
            MIN(created_at) AS started_at
          FROM attention_ledger
-         WHERE owner = ? AND kind = 'calibration_sample' AND created_at >= ? AND created_at <= ?`,
+         WHERE owner = ? AND kind = 'calibration_sample' AND created_at >= ? AND created_at <= ?
+           AND entry_id NOT IN (SELECT feedback_id FROM attention_feedback WHERE owner = ?)`,
       )
-      .get(owner, cutoff, nowMs) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
+      .get(owner, cutoff, nowMs, owner) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
 
-    const totalSamples = Number(row?.total ?? 0)
-    const positiveSamples = Number(row?.positive ?? 0)
+    const totalSamples = Number(fbRow?.total ?? 0) + Number(ledgerRow?.total ?? 0)
+    const positiveSamples = Number(fbRow?.positive ?? 0) + Number(ledgerRow?.positive ?? 0)
     const positiveRate = totalSamples > 0 ? positiveSamples / totalSamples : 0
-    const startedAt = row?.started_at != null ? Number(row.started_at) : nowMs
+    const bayesianPositiveRate = Number(((positiveSamples + 2) / (totalSamples + 4)).toFixed(4))
+    const startedCandidates = [fbRow?.started_at, ledgerRow?.started_at]
+      .filter((v): v is number => v != null)
+      .map(Number)
+    const startedAt = startedCandidates.length > 0 ? Math.min(...startedCandidates) : nowMs
     const elapsedDays = Math.max(0, (nowMs - startedAt) / 86_400_000)
 
     const unlocked =
@@ -437,6 +610,7 @@ export class AttentionEngine {
       minSamples: this.config.calibrateMinSamples,
       positiveSamples,
       positiveRate,
+      bayesianPositiveRate,
     }
   }
 
@@ -448,18 +622,46 @@ export class AttentionEngine {
     nowMs: number = this.nowMs(),
   ): PresenceSnapshot {
     ensureRoutinesAndAttentionSchema(this.db)
+    const prev = this.getLatestPresenceSnapshot(owner)
     const snapshot = normalizePresenceSnapshot(owner, rawSnapshot, nowMs)
     this.presenceCache.set(owner, snapshot)
 
-    const day = formatAttentionDay(snapshot.updatedAt, this.config.timeZone)
-    const entryId = `pres_${randomUUID()}`
-    this.db
-      .prepare(
-        `INSERT INTO attention_ledger (
-          entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at
-        ) VALUES (?, ?, ?, 'presence_snapshot', ?, NULL, NULL, NULL, ?, ?)`,
-      )
-      .run(entryId, owner, day, snapshot.source, JSON.stringify(snapshot), snapshot.updatedAt)
+    upsertPresenceCurrent(this.db, {
+      owner: snapshot.owner,
+      frontApp: snapshot.frontApp,
+      focus: snapshot.focus,
+      inMeeting: snapshot.inMeeting,
+      micActive: snapshot.micActive,
+      charging: snapshot.charging,
+      locked: snapshot.locked,
+      idleSeconds: snapshot.idleSeconds,
+      canNotify: snapshot.canNotify,
+      source: snapshot.source,
+      updatedAt: snapshot.updatedAt,
+    })
+
+    const transitioned =
+      !prev
+      || prev.frontApp !== snapshot.frontApp
+      || prev.focus !== snapshot.focus
+      || prev.inMeeting !== snapshot.inMeeting
+      || prev.micActive !== snapshot.micActive
+      || prev.charging !== snapshot.charging
+      || prev.locked !== snapshot.locked
+      || prev.canNotify !== snapshot.canNotify
+      || (prev.idleSeconds >= this.config.macIdleSeconds) !== (snapshot.idleSeconds >= this.config.macIdleSeconds)
+
+    if (transitioned) {
+      const day = formatAttentionDay(snapshot.updatedAt, this.config.timeZone)
+      const entryId = `pres_${randomUUID()}`
+      this.db
+        .prepare(
+          `INSERT INTO attention_ledger (
+            entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at
+          ) VALUES (?, ?, ?, 'presence_snapshot', ?, NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(entryId, owner, day, snapshot.source, JSON.stringify(snapshot), snapshot.updatedAt)
+    }
 
     return snapshot
   }
@@ -467,6 +669,31 @@ export class AttentionEngine {
   getLatestPresenceSnapshot(owner: string): PresenceSnapshot | null {
     const cached = this.presenceCache.get(owner)
     if (cached) return cached
+    if (this.hasTable('presence_current')) {
+      const curr = this.db
+        .prepare('SELECT * FROM presence_current WHERE owner = ? LIMIT 1')
+        .get(owner) as Record<string, unknown> | undefined
+      if (curr) {
+        const snap = normalizePresenceSnapshot(
+          owner,
+          {
+            frontApp: String(curr.front_app ?? ''),
+            focus: String(curr.focus ?? ''),
+            inMeeting: Number(curr.in_meeting ?? 0) === 1,
+            micActive: Number(curr.mic_active ?? 0) === 1,
+            charging: curr.charging == null ? null : Number(curr.charging) === 1,
+            locked: Number(curr.locked ?? 0) === 1,
+            idleSeconds: Number(curr.idle_seconds ?? 0),
+            canNotify: Number(curr.can_notify ?? 1) === 1,
+            source: (String(curr.source ?? 'state_probe') as PresenceSnapshot['source']),
+            updatedAt: Number(curr.updated_at ?? 0),
+          },
+          Number(curr.updated_at ?? 0),
+        )
+        this.presenceCache.set(owner, snap)
+        return snap
+      }
+    }
     if (!this.hasTable('attention_ledger')) return null
     const row = this.db
       .prepare(
@@ -477,7 +704,7 @@ export class AttentionEngine {
       .get(owner) as { payload_json?: string } | undefined
     if (!row?.payload_json) return null
     try {
-      const parsed = JSON.parse(row.payload_json) as PresenceSnapshot
+      const parsed = normalizePresenceSnapshot(owner, JSON.parse(row.payload_json) as PresenceSnapshotInput, 0)
       this.presenceCache.set(owner, parsed)
       return parsed
     } catch {
@@ -701,12 +928,27 @@ export class AttentionEngine {
     opts: { recordLedger?: boolean; enforceCalibration?: boolean } = {},
   ): AttentionDecision {
     const now = input.now ?? this.nowMs()
-    const isP0 = Boolean(input.isP0)
+    const isP0 = isStrictP0Whitelisted(input)
     const vipWeight = this.lookupVipWeight(input.owner, input)
     const intentWeight = this.computeIntentWeight(input.intent)
-    const urgency = this.computeUrgency(input)
+    const urgency = this.computeUrgency({ ...input, isP0 })
     const confidence = normalizeConfidence(input.confidence)
-    const score = Number((vipWeight * intentWeight * urgency * confidence).toFixed(4))
+    const baseScore = vipWeight * intentWeight * urgency * confidence
+    let score = Number(baseScore.toFixed(4))
+
+    // Apply contextual Beta-Bernoulli smoothing when category/sender/app feedback exists
+    if (!isP0 && (input.category || input.senderId || input.appContext)) {
+      const posterior = this.getFeedbackPosterior(input.owner, {
+        category: input.category,
+        senderId: input.senderId,
+        appContext: input.appContext,
+        nowMs: now,
+      })
+      if (posterior.total >= 3) {
+        const multiplier = 0.5 + posterior.posteriorMean // [0.5 .. 1.5]
+        score = Number((baseScore * multiplier).toFixed(4))
+      }
+    }
 
     const rawChannel: AttentionChannel = isP0 ? 'interrupt' : this.scoreToChannel(score)
     let channel: AttentionChannel = rawChannel

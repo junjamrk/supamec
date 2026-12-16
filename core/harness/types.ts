@@ -1,0 +1,617 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import type { SendMode } from '../domain.ts'
+import type { HookBus } from '../hooks/bus.ts'
+import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { McpClientHub } from '../mcp/client-hub.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
+import type { OutboundGate } from '../outbound/gate.ts'
+import type { PluginRegistry } from '../plugins/sdk.ts'
+import type { UnifiedPolicyGate } from '../policy/gate.ts'
+import type { RuntimeAdapter, RuntimeRegistry, RuntimeSessionHandle, SandboxTier } from '../runtime/adapter.ts'
+import type { SkillLoader } from '../skills/loader.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
+import type { HarnessAgentLoop, HarnessLoopTool } from './agent-loop.ts'
+import type { AgentEffort, AgentSpecEgress, WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
+import type { LcmContextManager } from './lcm.ts'
+import {
+  type AgentSpec,
+  type ForkMode,
+  type HardWriteGateKind,
+  type HarnessEvent,
+  type HarnessRun,
+  type HarnessSession,
+  type HarnessState,
+  type HarnessTrustTag,
+  type ProviderCeiling,
+  type SessionKind,
+  type SharedTask,
+  type SpawnMode,
+  type SpawnSource,
+  type WorkflowMode,
+  type WorkspaceMode,
+} from './schema.ts'
+import type { AgentSpecSyncService } from './spec-sync.ts'
+import type { HarnessStore } from './store.ts'
+
+export type HarnessPolicyErrorCode =
+  | 'depth_exceeded'
+  | 'children_exceeded'
+  | 'concurrency_exceeded'
+  | 'budget_exceeded'
+  | 'taint_violation'
+  | 'privilege_escalation'
+  | 'outbox_frozen'
+  | 'write_gate_blocked'
+  | 'sandbox_violation'
+  | 'workflow_shell_forbidden'
+  | 'tool_not_registered'
+  | 'invalid_state'
+  | 'not_found'
+
+export class HarnessPolicyError extends Error {
+  readonly code: HarnessPolicyErrorCode
+  readonly invariant: 'I1' | 'I2' | 'I3' | 'I4' | 'I5' | 'I6' | 'I7'
+  readonly loophole?: 'L1' | 'L2' | 'L3' | 'L4'
+
+  constructor(
+    code: HarnessPolicyErrorCode,
+    invariant: HarnessPolicyError['invariant'],
+    message: string,
+    loophole?: 'L1' | 'L2' | 'L3' | 'L4',
+  ) {
+    super(message)
+    this.name = 'HarnessPolicyError'
+    this.code = code
+    this.invariant = invariant
+    this.loophole = loophole
+  }
+}
+
+export const FORBIDDEN_SHELL_TOOLS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'dash',
+  'ksh',
+  'csh',
+  'tcsh',
+  'cmd',
+  'powershell',
+  'pwsh',
+  'shell',
+  'exec',
+  'eval',
+  'spawn_shell',
+  'run_shell',
+  'run_command',
+  'child_process',
+  'system',
+])
+
+export type CanonicalSseEventName =
+  | 'session.created'
+  | 'session.state'
+  | 'session.delta'
+  | 'tool.start'
+  | 'tool.end'
+  | 'board.posted'
+  | 'task.updated'
+  | 'run.state'
+
+export interface CanonicalSseEvent {
+  event: CanonicalSseEventName
+  runId: string
+  sessionId: string | null
+  seq?: number
+  ephemeral?: boolean
+  ts: number
+  payload: Record<string, unknown>
+}
+
+export interface PendingPolicyApproval {
+  approvalId: string
+  runId: string
+  sessionId: string
+  owner: string
+  toolName: string
+  args: Record<string, unknown>
+  reason: string
+  createdAt: number
+}
+
+export interface RegisteredEngineTool<I = Record<string, unknown>, O = unknown> {
+  readonly name: string
+  readonly description: string
+  readonly readOnly?: boolean
+  readonly acceptsPreviousResult?: boolean
+  execute(input: I, ctx: EngineToolInvocationContext): Promise<O> | O
+}
+
+export interface EngineToolInvocationContext {
+  readonly engine: HarnessEngineLike
+  readonly runId: string
+  readonly sessionId?: string
+  readonly source: SpawnSource
+  readonly isAgentTurn?: boolean
+  readonly previousResult?: unknown
+}
+
+export interface HarnessEngineLike {
+  readonly store: HarnessStore
+  spawn(input: SpawnInput): Promise<SpawnResult>
+  postBoard(input: {
+    runId: string
+    fromSessionId: string
+    toSessionId?: string | null
+    topic?: string
+    body: string
+    trustTag?: HarnessTrustTag
+    taintTags?: readonly string[]
+  }): ReturnType<HarnessStore['postBoardMessage']>
+  readBoard(input: {
+    runId: string
+    sessionId: string
+    topic?: string
+    sinceMs?: number
+    unackedOnly?: boolean
+    ack?: boolean
+    limit?: number
+  }): ReadBoardResult
+  createTask(input: {
+    taskId?: string
+    runId: string
+    sessionId?: string
+    title: string
+    description?: string
+    requiredRole?: string | null
+    dependsOn?: readonly string[]
+  }): SharedTask
+  claimTask(input: {
+    runId: string
+    taskId: string
+    sessionId: string
+    expectedVersion?: number
+  }): ReturnType<HarnessStore['claimTask']>
+  updateTask(input: {
+    runId: string
+    taskId: string
+    sessionId?: string
+    expectedVersion: number
+    status?: SharedTask['status']
+    resultSummary?: string | null
+    claimedBySessionId?: string | null
+  }): ReturnType<HarnessStore['updateTask']>
+  switchModel(input: {
+    sessionId: string
+    targetModel: string
+    targetProviderCeiling?: ProviderCeiling
+  }): HarnessSession
+  steerSession(
+    sessionId: string,
+    message: string,
+    action?: 'steer' | 'conclude_now' | 'rethink' | 'interrupt',
+  ): Promise<HarnessSession>
+  resumeSession(
+    sessionId: string,
+    opts?: { prompt?: string; systemPrompt?: string; maxTurns?: number; postResultToBoard?: boolean; timeoutMs?: number },
+  ): Promise<HarnessSession>
+  interruptSession(sessionId: string, reason?: string): Promise<HarnessSession>
+  killSession(sessionId: string, opts?: { reason?: string; cascadeChildren?: boolean }): Promise<HarnessSession[]>
+  wait(input: WaitConditionInput): Promise<WaitResult>
+  runWorkflow(input: RunWorkflowInput): Promise<{ mode: WorkflowMode; results: WorkflowStepOutcome[] }>
+  handoffToAgent(input: HandoffInput): Promise<HandoffResult>
+  defineAgent(input: Parameters<HarnessStore['upsertAgentSpec']>[0] & { runId?: string; sessionId?: string }): AgentSpec
+  executeExternalAction(input: {
+    runId: string
+    sessionId: string
+    actionKey: string
+    payload: unknown
+    idempotencyKey?: string
+  }): Promise<OutboundDispatchResult>
+  recordReversibleWrite(input: {
+    runId: string
+    sessionId?: string
+    targetPath: string
+    content: string
+    previousSha256?: string | null
+    gateKind?: HardWriteGateKind
+    sourceTrustTag?: HarnessTrustTag
+    ownerApproved?: boolean
+  }): HarnessEvent
+}
+
+export interface OutboundDispatchRequest {
+  runId: string
+  sessionId: string
+  actionKey: string
+  idempotencyKey: string
+  payload: unknown
+}
+
+export interface OutboundDispatchResult {
+  dispatched: boolean
+  idempotencyKey: string
+  receipt?: string
+  requiresHumanApproval?: boolean
+  detail?: string
+}
+
+export type OutboundExecutor = (
+  request: OutboundDispatchRequest,
+  run: HarnessRun,
+  session: HarnessSession,
+) => Promise<OutboundDispatchResult> | OutboundDispatchResult
+
+export interface WorktreePreparationInput {
+  repoCwd: string
+  sessionId: string
+  runId: string
+  branchName?: string
+  baseRef?: string
+}
+
+export interface WorktreePreparationResult {
+  worktreePath: string
+  usedGitWorktree: boolean
+  branchName?: string
+}
+
+export type WorktreePreparer = (input: WorktreePreparationInput) => WorktreePreparationResult
+
+export interface HarnessEngineOptions {
+  store: HarnessStore
+  bootEpoch?: string
+  maxConcurrentSessions?: number
+  stallThresholdMs?: number
+  maxNoProgressPolls?: number
+  wakeupCoalesceMs?: number
+  deltaThrottleMs?: number
+  nowMs?: () => number
+  runtimeRegistry?: RuntimeRegistry
+  modelPort?: ChatModelPort
+  workBrainDir?: string
+  defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
+  outboundGate?: OutboundGate
+  outboundExecutor?: OutboundExecutor
+  freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
+  cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
+  worktreePreparer?: WorktreePreparer
+  remoteWorkspacePreparer?: WorktreePreparer
+  terminateProcess?: (pid?: number, pgid?: number) => Promise<void>
+  runCanaryProbeOnSpawn?: boolean
+  memoryRouter?: MemoryRouter
+  specSync?: AgentSpecSyncService
+  policyGate?: UnifiedPolicyGate
+  hookBus?: HookBus
+  toolRegistry?: ToolRegistry
+  skillLoader?: SkillLoader
+  mcpClientHub?: McpClientHub
+  pluginRegistry?: PluginRegistry
+  egressBrokerSocketPath?: string
+  sessionTokenSecret?: string
+  coreMcpServerUrl?: string
+  enableStdioMcpMount?: boolean
+  mcpDbPath?: string
+  mcpBrainsDir?: string
+}
+
+export interface LaunchSessionInput {
+  prompt: string
+  systemPrompt?: string
+  maxTurns?: number
+  postResultToBoard?: boolean
+  skipCanaryProbe?: boolean
+  timeoutMs?: number
+  onEvent?: (event: unknown) => void | Promise<void>
+}
+
+export interface StartRunInput {
+  runId?: string
+  owner: string
+  title: string
+  goal?: string
+  originStream?: string | null
+  originRef?: string | null
+  maxDepth?: number
+  maxChildren?: number
+  budgetTokens?: number
+  rootSession?: {
+    sessionId?: string
+    agentSpecId?: string | null
+    kind?: SessionKind
+    runtimeId?: string
+    model?: string
+    providerCeiling?: ProviderCeiling
+    role?: string
+    workspaceMode?: WorkspaceMode | WorkspaceModeV4
+    cwd?: string
+    sandboxTier?: SandboxTier
+    nativeSessionId?: string | null
+    taintTags?: readonly string[]
+    maxSensitivity?: ProviderCeiling
+    sendMode?: SendMode
+    budgetTokens?: number
+  }
+}
+
+export interface SpawnInput {
+  runId: string
+  parentSessionId?: string | null
+  source?: SpawnSource
+  mode: SpawnMode
+  count?: number
+  tasks?: Array<{
+    taskId?: string
+    title: string
+    description?: string
+    requiredRole?: string
+    dependsOn?: readonly string[]
+  }>
+  agentSpecId?: string
+  kind?: SessionKind
+  runtimeId?: string
+  model?: string
+  providerCeiling?: ProviderCeiling
+  role?: string
+  workspaceMode?: WorkspaceMode | WorkspaceModeV4
+  cwd?: string
+  sandboxTier?: SandboxTier
+  nativeSessionId?: string | null
+  forkUpToSeq?: number
+  taintTags?: readonly string[]
+  maxSensitivity?: ProviderCeiling
+  sendMode?: SendMode
+  budgetTokens?: number
+  summary?: string
+  prompt?: string
+  systemPrompt?: string
+  autoStart?: boolean
+  maxTurns?: number
+  postResultToBoard?: boolean
+  timeoutMs?: number
+  skipCanaryProbe?: boolean
+  requestId?: string
+}
+
+export interface SpawnResult {
+  sessions: HarnessSession[]
+  tasks: SharedTask[]
+  deduplicated?: boolean
+}
+
+export interface AddressingResolution {
+  tier: 1 | 2 | 3 | 4 | 5
+  session?: HarnessSession
+  spec?: AgentSpec
+  broadcast?: boolean
+}
+
+export interface HandoffInput {
+  runId: string
+  fromSessionId: string
+  target: string
+  reason: string
+  payload?: unknown
+  crossAvatar?: boolean
+  deliveryKey?: string
+  autoStart?: boolean
+}
+
+export interface HandoffResult {
+  ok: true
+  deduplicated: boolean
+  tier: 1 | 2 | 3 | 4 | 5
+  hop: number
+  crossAvatar: boolean
+  fromSessionId: string
+  toSessionId: string
+  deliveryKey: string
+  boardMessageId?: string
+}
+
+export interface WaitConditionInput {
+  runId: string
+  forSessionId?: string
+  waitFor: 'board_message' | 'task_done' | 'task_update' | 'session_state' | 'any_event'
+  targetSessionId?: string
+  targetTaskId?: string
+  targetState?: HarnessState
+  topic?: string
+  afterSeq?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export interface ReadBoardResult {
+  messages: ReturnType<HarnessStore['readBoardMessages']>
+  redactedCount: number
+  session: HarnessSession
+  mergedTaintTags: string[]
+}
+
+export interface WaitResult {
+  matched: boolean
+  timedOut: boolean
+  tokensConsumed: 0
+  event?: HarnessEvent
+  boardMessages?: ReturnType<HarnessStore['readBoardMessages']>
+  redactedCount?: number
+  task?: SharedTask | null
+  session?: HarnessSession | null
+}
+
+export interface WorkflowStepInput {
+  id?: string
+  tool: string
+  args?: Record<string, unknown>
+}
+
+export interface RunWorkflowInput {
+  runId: string
+  sessionId?: string
+  source?: SpawnSource
+  isAgentTurn?: boolean
+  mode: WorkflowMode
+  steps: readonly WorkflowStepInput[]
+}
+
+export interface WorkflowStepOutcome {
+  id: string
+  tool: string
+  output: unknown
+}
+
+export interface StallDetectionReport {
+  checked: number
+  blockedSessions: HarnessSession[]
+}
+
+export interface SessionProgressTracker {
+  lastProgressAt: number
+  lastSignature: string
+  noProgressPolls: number
+}
+
+export function isolatedGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+  }
+}
+
+export function defaultWorktreePreparer(input: WorktreePreparationInput): WorktreePreparationResult {
+  const baseCwd = resolve(input.repoCwd)
+  const worktreesRoot = join(dirname(baseCwd), '.supamec-worktrees', input.runId)
+  const worktreePath = join(worktreesRoot, input.sessionId)
+  mkdirSync(worktreesRoot, { recursive: true })
+  const gitEnv = isolatedGitEnv()
+
+  let isGitRepo = false
+  try {
+    const out = execFileSync('git', ['-C', baseCwd, 'rev-parse', '--is-inside-work-tree'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      env: gitEnv,
+    }).trim()
+    isGitRepo = out === 'true'
+  } catch {
+    isGitRepo = false
+  }
+
+  if (isGitRepo) {
+    const branchName = input.branchName ?? `harness/${input.runId}/${input.sessionId}`.replace(/[^a-zA-Z0-9/_-]/g, '-')
+    if (!existsSync(worktreePath)) {
+      try {
+        execFileSync(
+          'git',
+          ['-C', baseCwd, 'worktree', 'add', '-b', branchName, worktreePath, input.baseRef ?? 'HEAD'],
+          { stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv },
+        )
+        return { worktreePath, usedGitWorktree: true, branchName }
+      } catch {
+        // Fall back to clean directory if HEAD is unborn or worktree creation fails
+      }
+    }
+  }
+
+  mkdirSync(worktreePath, { recursive: true })
+  return { worktreePath, usedGitWorktree: false }
+}
+
+export interface SpecEnforcementOverrides {
+  effort?: AgentEffort
+  egress?: AgentSpecEgress | null
+  command?: string | null
+  args?: string[]
+  workspacePermission?: string
+  memoryScope?: string
+  budget?: {
+    maxTokens?: number
+    maxTurns?: number
+    timeoutMs?: number
+    maxCostUsd?: number
+  } | null
+}
+
+export interface HarnessCoreState {
+  readonly store: HarnessStore
+  readonly bootEpoch: string
+  readonly maxConcurrentSessions: number
+  readonly stallThresholdMs: number
+  readonly maxNoProgressPolls: number
+  readonly wakeupCoalesceMs: number
+  readonly deltaThrottleMs: number
+  readonly nowMs: () => number
+  readonly runtimeRegistry?: RuntimeRegistry
+  readonly modelPort?: ChatModelPort
+  readonly workBrainDir?: string
+  readonly defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
+  readonly outboundGate?: OutboundGate
+  readonly outboundExecutor?: OutboundExecutor
+  readonly freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
+  readonly cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
+  readonly worktreePreparer: WorktreePreparer
+  readonly remoteWorkspacePreparer?: WorktreePreparer
+  readonly terminateProcess: (pid?: number, pgid?: number) => Promise<void>
+  readonly runCanaryProbeOnSpawn: boolean
+  readonly memoryRouter?: MemoryRouter
+  readonly specSync?: AgentSpecSyncService
+  readonly policyGate?: UnifiedPolicyGate
+  readonly hookBus?: HookBus
+  readonly toolRegistry?: ToolRegistry
+  readonly skillLoader?: SkillLoader
+  readonly mcpClientHub?: McpClientHub
+  readonly pluginRegistry?: PluginRegistry
+  readonly egressBrokerSocketPath?: string
+  readonly sessionTokenSecret?: string
+  readonly coreMcpServerUrl?: string
+  readonly enableStdioMcpMount: boolean
+  readonly mcpDbPath?: string
+  readonly mcpBrainsDir?: string
+
+  readonly listeners: Set<(event: HarnessEvent) => void>
+  readonly sseListeners: Set<(event: CanonicalSseEvent) => void>
+  readonly progress: Map<string, SessionProgressTracker>
+  readonly tools: Map<string, RegisteredEngineTool>
+  readonly executions: Map<string, Promise<void>>
+  readonly loops: Map<string, HarnessAgentLoop>
+  readonly lcmManagers: Map<string, LcmContextManager>
+  readonly runtimeHandles: Map<string, RuntimeSessionHandle>
+  readonly launchingSessions: Set<string>
+  readonly pendingApprovals: Map<string, PendingPolicyApproval>
+  readonly approvedToolGrants: Set<string>
+  readonly inflightSpawns: Map<string, Promise<SpawnResult>>
+  readonly inflightHandoffs: Map<string, Promise<HandoffResult>>
+
+  closed: boolean
+
+  emitAndRecordEvent(input: {
+    runId: string
+    sessionId?: string | null
+    kind: string
+    taintTags?: readonly string[]
+    payload?: unknown
+    artifactSha256?: string | null
+    nowMs?: number
+    canonicalSse?: { event: CanonicalSseEventName; payload?: Record<string, unknown> }
+  }): HarnessEvent
+  emitSseEvent(event: CanonicalSseEvent): void
+  emitTransientDelta(runId: string, sessionId: string, channel: 'text' | 'reasoning', delta: string): void
+  flushDeltaBuffer(sessionId?: string): void
+  maybeTransitionRunToWaiting(runId: string, nowMs?: number): void
+  recordProgress(sessionId: string, signature?: string): void
+  assertKnownRuntimeId(runtimeId: string): void
+  validateWorkspaceMode(workspaceMode: WorkspaceMode | WorkspaceModeV4): void
+  validateSandboxFloor(runtimeId: string, sandboxTier: SandboxTier): void
+  resolveRuntimeAdapter(runtimeId: string): RuntimeAdapter | undefined
+  resolveSessionAllowedTools(
+    session: HarnessSession | null,
+    candidateToolNames: readonly string[],
+    parentAllowedTools?: readonly string[],
+  ): Set<string>
+}

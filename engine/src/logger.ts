@@ -72,7 +72,7 @@ export function formatErrorMeta(err: unknown): Record<string, unknown> {
 }
 
 /**
- * Lightweight, zero-dependency, crash-safe rotating file logger for AIU-SPY.
+ * Lightweight, zero-dependency, crash-safe rotating file logger for SupaMec.
  * Writes human-readable lines to `<logsDir>/engine.log`, JSONL events to `<logsDir>/engine.jsonl`,
  * crash reports to `<logsDir>/crash.log`, and keeps an in-memory ring buffer for instant `GET /api/logs`.
  */

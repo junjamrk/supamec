@@ -7,10 +7,23 @@ import type { KbSessionCommitRecord } from '../storage/super-agent.ts'
 import { AnchorIndex } from './anchors.ts'
 import type { AsyncLocalEmbedder } from './apple-nl-embedder.ts'
 import { createGBrainAdapter, type GBrainAdapterStats, type GBrainIndexAdapter } from './gbrain-adapter.ts'
-import { MemFS, MemfsPreCommitError, validateMemfsWrite } from './memfs.ts'
+import {
+  assertContainedPath,
+  MEMFS_LIMITS,
+  MemFS,
+  MemfsPreCommitError,
+  validateMemfsWrite,
+  withBrainGitLock,
+} from './memfs.ts'
 import { PageIndex } from './page-index.ts'
 import { PeopleIndex } from './people-index.ts'
-import type { KBIndexDocument, KBSearchHit, LocalEmbedder } from './sqlite-vec-store.ts'
+import type {
+  KBIndexDocument,
+  KBSearchHit,
+  LocalEmbedder,
+  TypedWikilink,
+  WikilinkRelation,
+} from './sqlite-vec-store.ts'
 import {
   allowedBrainsForCaller,
   extractMemoryTrustTags,
@@ -20,6 +33,9 @@ import {
   type SensitivityLevel,
   type TrustTag,
 } from './trust.ts'
+
+export { withBrainGitLock }
+export type { TypedWikilink, WikilinkRelation }
 
 export const TIMELINE_MARKER = '<!-- timeline -->'
 
@@ -56,6 +72,9 @@ export interface WritePageInput {
   timelineEntry?: string
   appendTimeline?: boolean
   wikilinks?: readonly string[]
+  aliases?: readonly string[]
+  bilingualTerms?: readonly string[]
+  queries?: readonly string[]
   trustTag?: TrustTag
   sensitivity?: SensitivityLevel
   sourceRef?: string
@@ -131,9 +150,14 @@ export interface ParsedDualZonePage {
 }
 
 function offlineGitEnv(): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith('GIT_')) continue
+    clean[k] = v
+  }
   return {
-    ...process.env,
-    AIU_NETWORK_DISABLED: '1',
+    ...clean,
+    SUPAMEC_NETWORK_DISABLED: '1',
     NO_PROXY: '*',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_GLOBAL: '/dev/null',
@@ -165,18 +189,45 @@ export function normalizePageSlug(rawSlug: string): string {
   return parts.join('/')
 }
 
-export function extractWikilinks(markdown: string): string[] {
-  const links = new Set<string>()
+export const WIKILINK_RELATION_WEIGHTS: Record<WikilinkRelation, number> = {
+  supersedes: 1.0,
+  owns: 0.9,
+  depends_on: 0.8,
+  decided_by: 0.8,
+  related: 0.4,
+}
+
+export function normalizeWikilinkRelation(rawRel: string | undefined): WikilinkRelation {
+  const r = (rawRel ?? '').trim().toLowerCase()
+  if (r === 'supersedes' || r === 'owns' || r === 'depends_on' || r === 'decided_by' || r === 'related') {
+    return r
+  }
+  return 'related'
+}
+
+export function extractTypedWikilinks(markdown: string): TypedWikilink[] {
+  const bySlug = new Map<string, TypedWikilink>()
   for (const match of markdown.matchAll(/\[\[([^\]\r\n]+)\]\]/gu)) {
-    const raw = (match[1] ?? '').split('|')[0]?.trim() ?? ''
+    const parts = (match[1] ?? '').split('|')
+    const raw = parts[0]?.trim() ?? ''
     if (!raw) continue
     try {
-      links.add(normalizePageSlug(raw))
+      const slug = normalizePageSlug(raw)
+      const relationType = normalizeWikilinkRelation(parts[1])
+      const weight = WIKILINK_RELATION_WEIGHTS[relationType]
+      const prev = bySlug.get(slug)
+      if (!prev || weight > prev.weight) {
+        bySlug.set(slug, { slug, relationType, weight })
+      }
     } catch {
-      links.add(raw)
+      // P0-5: strictly reject invalid / traversal wikilinks (never add raw)
     }
   }
-  return [...links]
+  return [...bySlug.values()]
+}
+
+export function extractWikilinks(markdown: string): string[] {
+  return extractTypedWikilinks(markdown).map(w => w.slug)
 }
 
 export function parseDualZonePage(
@@ -193,13 +244,35 @@ export function parseDualZonePage(
   if (fmMatch) {
     const rawFm = fmMatch[1] ?? ''
     content = markdown.slice(fmMatch[0].length)
+    let currentListKey: string | null = null
+    const listAcc: string[] = []
+    const flushList = () => {
+      if (currentListKey && listAcc.length > 0) {
+        fm[currentListKey] = `[${listAcc.join(', ')}]`
+      }
+      currentListKey = null
+      listAcc.length = 0
+    }
     for (const line of rawFm.split(/\r?\n/u)) {
+      const listItem = /^\s*-\s+(.+)$/u.exec(line)
+      if (listItem && currentListKey) {
+        const val = listItem[1]!.trim().replace(/^["']|["']$/gu, '')
+        if (val) listAcc.push(val)
+        continue
+      }
+      flushList()
       const idx = line.indexOf(':')
       if (idx <= 0) continue
       const k = line.slice(0, idx).trim()
       const v = line.slice(idx + 1).trim().replace(/^["']|["']$/gu, '')
-      if (k) fm[k] = v
+      if (!k) continue
+      if (v === '') {
+        currentListKey = k
+      } else {
+        fm[k] = v
+      }
     }
+    flushList()
   }
 
   const markerIdx = content.indexOf(TIMELINE_MARKER)
@@ -219,7 +292,8 @@ export function parseDualZonePage(
   if (!title) title = slug.split('/').at(-1) ?? slug
 
   const brain: BrainKind = fm.brain === 'private' || fm.brain === 'work' ? fm.brain : defaults.brain
-  const trustTag = normalizeTrustTag(fm.trust_tag ?? fm.trustTag, 'owner_verified')
+  // P0-5: Fail-closed default on missing/invalid trust_tag
+  const trustTag = normalizeTrustTag(fm.trust_tag ?? fm.trustTag, 'third_party_untrusted')
   const sensitivity = normalizeSensitivity(
     fm.sensitivity,
     brain === 'private' ? 'l4' : 'normal',
@@ -255,12 +329,26 @@ export function renderDualZonePage(input: {
   compiledTruth: string
   timeline: string
   wikilinks?: readonly string[]
+  aliases?: readonly string[]
+  bilingualTerms?: readonly string[]
+  queries?: readonly string[]
   extraFrontmatter?: Record<string, string>
 }): string {
-  const extraLines = Object.entries(input.extraFrontmatter ?? {})
+  const extraFm: Record<string, string> = { ...(input.extraFrontmatter ?? {}) }
+  if (input.aliases && input.aliases.length > 0) {
+    extraFm.aliases = `[${[...new Set(input.aliases.map(a => a.trim()).filter(Boolean))].join(', ')}]`
+  }
+  if (input.bilingualTerms && input.bilingualTerms.length > 0) {
+    extraFm.bilingual_terms = `[${[...new Set(input.bilingualTerms.map(t => t.trim()).filter(Boolean))].join(', ')}]`
+  }
+  if (input.queries && input.queries.length > 0) {
+    extraFm.queries = `[${[...new Set(input.queries.map(q => q.trim()).filter(Boolean))].slice(0, 12).join(', ')}]`
+  }
+
+  const extraLines = Object.entries(extraFm)
     .filter(([k]) => !['title', 'slug', 'brain', 'trust_tag', 'sensitivity', 'source_ref', 'updated_at'].includes(k))
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}: ${v}`)
+    .map(([k, v]) => `${k}: ${String(v).replace(/\r?\n/g, ' ')}`)
 
   const frontmatter = [
     '---',
@@ -276,9 +364,19 @@ export function renderDualZonePage(input: {
   ].join('\n')
 
   const existingLinks = extractWikilinks(`${input.compiledTruth}\n${input.timeline}`)
-  const extraLinks = (input.wikilinks ?? [])
-    .map(w => w.trim())
-    .filter(w => w.length > 0 && !existingLinks.includes(w))
+  const extraLinks: string[] = []
+  for (const rawLink of input.wikilinks ?? []) {
+    const firstPart = rawLink.split('|')[0]?.trim() ?? ''
+    if (!firstPart) continue
+    try {
+      const normalized = normalizePageSlug(firstPart)
+      if (!existingLinks.includes(normalized)) {
+        extraLinks.push(rawLink.trim())
+      }
+    } catch {
+      // Drop invalid wikilink slugs
+    }
+  }
   const truthSection = extraLinks.length > 0
     ? `${input.compiledTruth.trim()}\n\nRelated: ${extraLinks.map(l => `[[${l}]]`).join(' ')}`.trim()
     : input.compiledTruth.trim()
@@ -298,8 +396,148 @@ export function renderDualZonePage(input: {
   ].join('\n')
 }
 
+/**
+ * Builds a capped `MEMORY.md` (strictly `<= 120` lines & `<= 25KB`), spilling overflow into
+ * `topics/<domain>/INDEX.md` signposts so 195+ pages never trigger a pre-commit deadlock.
+ */
+export function buildCappedMemoryIndex(repoDir: string, brain: BrainKind): {
+  memoryPath: string
+  writtenRelPaths: string[]
+} {
+  const files: string[] = []
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'index') continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        const rel = relative(repoDir, full).replace(/\\/g, '/')
+        if (
+          rel === 'MEMORY.md'
+          || rel === 'SOUL.md'
+          || rel === 'ARCHIVE.md'
+          || rel.startsWith('system/')
+          || /^topics\/[^/]+\/INDEX\.md$/iu.test(rel)
+        ) {
+          continue
+        }
+        files.push(full)
+      }
+    }
+  }
+  walk(repoDir)
+  files.sort()
+
+  interface EntryMeta {
+    slug: string
+    title: string
+    line: string
+    domain: string
+    pinned: boolean
+  }
+
+  const allEntries: EntryMeta[] = []
+  for (const fullPath of files) {
+    const rel = relative(repoDir, fullPath).replace(/\\/g, '/')
+    const slug = rel.replace(/\.md$/iu, '')
+    const raw = readFileSync(fullPath, 'utf8')
+    const parsed = parseDualZonePage(raw, {
+      slug,
+      brain,
+      mtimeMs: statSync(fullPath).mtimeMs,
+    })
+    const snippet = parsed.compiledTruth.replace(/\s+/g, ' ').trim().slice(0, 96)
+    const isPinned = parsed.frontmatter.pinned === 'true'
+      || parsed.frontmatter.priority?.toUpperCase() === 'P0'
+      || parsed.frontmatter.p0 === 'true'
+    const domain = (slug.includes('/') ? slug.split('/')[0]! : 'general').replace(/[^a-zA-Z0-9_-]+/gu, '-').toLowerCase() || 'general'
+    allEntries.push({
+      slug: parsed.slug,
+      title: parsed.title,
+      line: `- [[${parsed.slug}]] — **${parsed.title}** (${parsed.trustTag}, ${parsed.sensitivity})${snippet ? `: ${snippet}` : ''}`,
+      domain,
+      pinned: isPinned,
+    })
+  }
+
+  const writtenRelPaths: string[] = ['MEMORY.md']
+  const headerLines = [
+    `# MEMORY (${brain === 'private' ? 'Private Brain' : 'Work Brain'})`,
+    '',
+    'Progressive disclosure index. Follow `[[wikilinks]]` or `topics/<domain>/INDEX.md` signposts.',
+    '',
+  ]
+
+  const MAX_INLINE_ENTRIES = 95
+  let bodyLines: string[]
+
+  if (allEntries.length <= MAX_INLINE_ENTRIES) {
+    bodyLines = [
+      '## Pages',
+      ...(allEntries.length > 0 ? allEntries.map(e => e.line) : ['_No pages indexed yet._']),
+    ]
+  } else {
+    const pinnedEntries = allEntries.filter(e => e.pinned).slice(0, 30)
+    const byDomain = new Map<string, EntryMeta[]>()
+    for (const entry of allEntries) {
+      const list = byDomain.get(entry.domain) ?? []
+      list.push(entry)
+      byDomain.set(entry.domain, list)
+    }
+
+    const signpostLines: string[] = []
+    for (const [domain, list] of [...byDomain.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const idxRel = `topics/${domain}/INDEX.md`
+      const idxPath = assertContainedPath(repoDir, join(repoDir, idxRel))
+      mkdirSync(dirname(idxPath), { recursive: true })
+      const idxContent = [
+        `# Topic Index: ${domain}`,
+        '',
+        `Total pages: ${list.length}`,
+        '',
+        ...list.map(e => e.line),
+        '',
+      ].join('\n').slice(0, MEMFS_LIMITS.maxFileChars - 32)
+      const prevIdxContent = existsSync(idxPath) ? readFileSync(idxPath, 'utf8') : null
+      if (prevIdxContent !== idxContent) {
+        writeFileSync(idxPath, idxContent, 'utf8')
+      }
+      writtenRelPaths.push(idxRel)
+      signpostLines.push(`- [[topics/${domain}/INDEX]] — **${domain}** (${list.length} pages)`)
+    }
+
+    bodyLines = []
+    if (pinnedEntries.length > 0) {
+      bodyLines.push('## P0 Pinned Pages', ...pinnedEntries.map(e => e.line), '')
+    }
+    bodyLines.push('## Domain Signposts', ...signpostLines)
+  }
+
+  const maxLines = MEMFS_LIMITS.maxMemoryIndexLines
+  let finalLines = [...headerLines, ...bodyLines, '']
+  if (finalLines.length > maxLines) {
+    finalLines = [...finalLines.slice(0, maxLines - 2), `- _...(${allEntries.length} total pages indexed via topics/*/INDEX.md)_`, '']
+  }
+  let content = finalLines.join('\n')
+  if (Buffer.byteLength(content, 'utf8') > MEMFS_LIMITS.maxMemoryIndexBytes) {
+    while (finalLines.length > 8 && Buffer.byteLength(finalLines.join('\n'), 'utf8') > MEMFS_LIMITS.maxMemoryIndexBytes) {
+      finalLines.splice(finalLines.length - 2, 1)
+    }
+    content = finalLines.join('\n')
+  }
+
+  const memPath = join(repoDir, 'MEMORY.md')
+  const prevMemContent = existsSync(memPath) ? readFileSync(memPath, 'utf8') : null
+  if (prevMemContent !== content) {
+    writeFileSync(memPath, content, 'utf8')
+  }
+  return { memoryPath: memPath, writtenRelPaths }
+}
+
 export function resolveDefaultDualBrainPaths(baseDir?: string, privateKbPath?: string, workKbPath?: string): DualBrainPaths {
-  const root = resolve(baseDir ?? join(homedir(), '.aiu-spy', 'brains'))
+  const root = resolve(baseDir ?? join(homedir(), '.supamec', 'brains'))
   return {
     baseDir: root,
     privateBrainDir: join(root, 'private-brain'),
@@ -455,6 +693,7 @@ export class DualBrainKB {
       sensitivity: parsed.sensitivity,
       sourceRef: parsed.sourceRef,
       wikilinks: parsed.wikilinks,
+      typedWikilinks: extractTypedWikilinks(`${parsed.compiledTruth}\n${parsed.timeline}`),
       frontmatter: parsed.frontmatter,
       updatedAt: parsed.updatedAt,
     }
@@ -462,34 +701,7 @@ export class DualBrainKB {
 
   refreshMemoryIndex(brain: BrainKind): string {
     const repoDir = this.repoDirFor(brain)
-    const files = this.collectMarkdownFiles(repoDir)
-    const entries: string[] = []
-    for (const fullPath of files) {
-      const rel = relative(repoDir, fullPath).replace(/\\/g, '/')
-      if (rel.startsWith('system/')) continue
-      const slug = rel.replace(/\.md$/iu, '')
-      const raw = readFileSync(fullPath, 'utf8')
-      const parsed = parseDualZonePage(raw, {
-        slug,
-        brain,
-        mtimeMs: statSync(fullPath).mtimeMs,
-      })
-      const snippet = parsed.compiledTruth.replace(/\s+/g, ' ').trim().slice(0, 120)
-      entries.push(`- [[${parsed.slug}]] — **${parsed.title}** (${parsed.trustTag}, ${parsed.sensitivity})${snippet ? `: ${snippet}` : ''}`)
-    }
-
-    const content = [
-      `# MEMORY (${brain === 'private' ? 'Private Brain' : 'Work Brain'})`,
-      '',
-      'Progressive disclosure index. Follow `[[wikilinks]]` to inspect full dual-zone pages.',
-      '',
-      '## Pages',
-      ...(entries.length > 0 ? entries : ['_No pages indexed yet._']),
-      '',
-    ].join('\n')
-    const memPath = join(repoDir, 'MEMORY.md')
-    writeFileSync(memPath, content, 'utf8')
-    return memPath
+    return buildCappedMemoryIndex(repoDir, brain).memoryPath
   }
 
   async reindexBrain(brain: BrainKind): Promise<{ indexed: number }> {
@@ -527,8 +739,9 @@ export class DualBrainKB {
     const repoDir = this.repoDirFor(brain)
     const filePath = join(repoDir, `${slug}.md`)
     if (!existsSync(filePath)) return null
-    const raw = readFileSync(filePath, 'utf8')
-    return parseDualZonePage(raw, { slug, brain, mtimeMs: statSync(filePath).mtimeMs })
+    const safePath = assertContainedPath(repoDir, filePath)
+    const raw = readFileSync(safePath, 'utf8')
+    return parseDualZonePage(raw, { slug, brain, mtimeMs: statSync(safePath).mtimeMs })
   }
 
   async writePage(input: WritePageInput): Promise<WrittenPageResult> {
@@ -547,99 +760,105 @@ export class DualBrainKB {
     const slug = normalizePageSlug(input.slug)
     const repoDir = this.repoDirFor(input.brain)
     const relativePath = `${slug}.md`
-    const filePath = join(repoDir, relativePath)
 
-    const now = input.nowMs ?? this.nowMs()
-    const nowIso = new Date(now).toISOString()
+    return withBrainGitLock(input.brain, async () => {
+      const filePath = assertContainedPath(repoDir, join(repoDir, relativePath))
+      const now = input.nowMs ?? this.nowMs()
+      const nowIso = new Date(now).toISOString()
 
-    const existingRaw = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null
-    const existing = existingRaw
-      ? parseDualZonePage(existingRaw, { slug, brain: input.brain, mtimeMs: now })
-      : null
+      const existingRaw = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null
+      const existing = existingRaw
+        ? parseDualZonePage(existingRaw, { slug, brain: input.brain, mtimeMs: now })
+        : null
 
-    const title = (input.title ?? existing?.title ?? slug.split('/').at(-1) ?? slug).trim()
-    const trustTag = normalizeTrustTag(input.trustTag ?? existing?.trustTag, 'owner_verified')
-    const sourceRef = (input.sourceRef ?? existing?.sourceRef ?? `${input.brain}:${slug}`).trim()
+      const title = (input.title ?? existing?.title ?? slug.split('/').at(-1) ?? slug).trim()
+      const defaultTrust: TrustTag = caller === 'external' ? 'third_party_untrusted' : 'owner_verified'
+      const trustTag = normalizeTrustTag(input.trustTag ?? existing?.trustTag, defaultTrust)
+      const sourceRef = (input.sourceRef ?? existing?.sourceRef ?? `${input.brain}:${slug}`).trim()
 
-    const compiledTruth = input.compiledTruth !== undefined
-      ? input.compiledTruth.trim()
-      : (existing?.compiledTruth ?? '')
+      const compiledTruth = input.compiledTruth !== undefined
+        ? input.compiledTruth.trim()
+        : (existing?.compiledTruth ?? '')
 
-    let timeline = existing?.timeline ?? ''
-    if (input.timelineEntry && input.timelineEntry.trim()) {
-      const entryLine = `- ${nowIso} | ${input.timelineEntry.trim()}`
-      if (input.appendTimeline !== false && timeline.trim()) {
-        timeline = `${timeline.trim()}\n${entryLine}`
-      } else {
-        timeline = entryLine
+      let timeline = existing?.timeline ?? ''
+      if (input.timelineEntry && input.timelineEntry.trim()) {
+        const entryLine = `- ${nowIso} | ${input.timelineEntry.trim()}`
+        if (input.appendTimeline !== false && timeline.trim()) {
+          timeline = `${timeline.trim()}\n${entryLine}`
+        } else {
+          timeline = entryLine
+        }
       }
-    }
 
-    const mergedWikilinks = [
-      ...new Set([
-        ...(existing?.wikilinks ?? []),
-        ...(input.wikilinks ?? []),
-      ].map(w => w.trim()).filter(Boolean)),
-    ]
+      const mergedWikilinks = [
+        ...new Set([
+          ...(existing?.wikilinks ?? []),
+          ...(input.wikilinks ?? []),
+        ].map(w => w.trim()).filter(Boolean)),
+      ]
 
-    const rendered = renderDualZonePage({
-      slug,
-      title,
-      brain: input.brain,
-      trustTag,
-      sensitivity,
-      sourceRef,
-      updatedAtIso: nowIso,
-      compiledTruth,
-      timeline,
-      wikilinks: mergedWikilinks,
-      extraFrontmatter: {
-        ...(existing?.frontmatter ?? {}),
-        ...(input.extraFrontmatter ?? {}),
-      },
-    })
+      const rendered = renderDualZonePage({
+        slug,
+        title,
+        brain: input.brain,
+        trustTag,
+        sensitivity,
+        sourceRef,
+        updatedAtIso: nowIso,
+        compiledTruth,
+        timeline,
+        wikilinks: mergedWikilinks,
+        aliases: input.aliases,
+        bilingualTerms: input.bilingualTerms,
+        queries: input.queries,
+        extraFrontmatter: {
+          ...(existing?.frontmatter ?? {}),
+          ...(input.extraFrontmatter ?? {}),
+        },
+      })
 
-    const writerKind = caller === 'external' ? 'external' : (trustTag === 'agent_dreamed' ? 'dream' : 'owner')
-    const violations = validateMemfsWrite({
-      brain: input.brain,
-      repoDir,
-      relPath: relativePath,
-      nextContent: rendered,
-      previousContent: existingRaw,
-      writer: writerKind,
-    })
-    if (violations.length > 0) {
-      throw new MemfsPreCommitError(violations)
-    }
+      const writerKind = caller === 'external' ? 'external' : (trustTag === 'agent_dreamed' ? 'dream' : 'owner')
+      const violations = validateMemfsWrite({
+        brain: input.brain,
+        repoDir,
+        relPath: relativePath,
+        nextContent: rendered,
+        previousContent: existingRaw,
+        writer: writerKind,
+      })
+      if (violations.length > 0) {
+        throw new MemfsPreCommitError(violations)
+      }
 
-    mkdirSync(dirname(filePath), { recursive: true })
-    writeFileSync(filePath, rendered, 'utf8')
-    this.refreshMemoryIndex(input.brain)
-    this.pageIndexFor(input.brain).indexFile(slug, relativePath, rendered, nowIso)
+      mkdirSync(dirname(filePath), { recursive: true })
+      writeFileSync(filePath, rendered, 'utf8')
+      const indexRes = buildCappedMemoryIndex(repoDir, input.brain)
+      this.pageIndexFor(input.brain).indexFile(slug, relativePath, rendered, nowIso)
 
-    runGit(repoDir, ['add', relativePath, 'MEMORY.md'])
-    const statusOut = runGit(repoDir, ['status', '--porcelain'])
-    if (statusOut.length > 0) {
-      const commitMsg = input.commitMessage?.trim() || `kb(${input.brain}): update ${slug}`
-      runGit(repoDir, ['commit', '-m', commitMsg])
-    }
-    const commitSha = this.getHeadSha(input.brain)
+      runGit(repoDir, ['add', relativePath, ...indexRes.writtenRelPaths])
+      const statusOut = runGit(repoDir, ['status', '--porcelain'])
+      if (statusOut.length > 0) {
+        const commitMsg = input.commitMessage?.trim() || `kb(${input.brain}): update ${slug}`
+        runGit(repoDir, ['commit', '--no-verify', '-m', commitMsg])
+      }
+      const commitSha = runGit(repoDir, ['rev-parse', 'HEAD'])
 
-    const parsed = parseDualZonePage(rendered, { slug, brain: input.brain, mtimeMs: now })
-    await this.adapterFor(input.brain).upsertDocument(this.toIndexDocument(parsed, rendered))
+      const parsed = parseDualZonePage(rendered, { slug, brain: input.brain, mtimeMs: now })
+      await this.adapterFor(input.brain).upsertDocument(this.toIndexDocument(parsed, rendered))
 
-    return {
-      brain: input.brain,
-      slug,
-      filePath,
-      relativePath,
-      commitSha,
-      compiledTruth: parsed.compiledTruth,
-      timeline: parsed.timeline,
-      wikilinks: parsed.wikilinks,
-      trustTag: parsed.trustTag,
-      sensitivity: parsed.sensitivity,
-    }
+      return {
+        brain: input.brain,
+        slug,
+        filePath,
+        relativePath,
+        commitSha,
+        compiledTruth: parsed.compiledTruth,
+        timeline: parsed.timeline,
+        wikilinks: parsed.wikilinks,
+        trustTag: parsed.trustTag,
+        sensitivity: parsed.sensitivity,
+      }
+    }, repoDir)
   }
 
   async deletePage(brain: BrainKind, rawSlug: string, commitMessage?: string): Promise<boolean> {
@@ -647,19 +866,22 @@ export class DualBrainKB {
     const slug = normalizePageSlug(rawSlug)
     const repoDir = this.repoDirFor(brain)
     const relativePath = `${slug}.md`
-    const filePath = join(repoDir, relativePath)
-    if (!existsSync(filePath)) return false
+    return withBrainGitLock(brain, async () => {
+      const filePath = join(repoDir, relativePath)
+      if (!existsSync(filePath)) return false
+      const safePath = assertContainedPath(repoDir, filePath)
 
-    rmSync(filePath)
-    this.refreshMemoryIndex(brain)
-    this.pageIndexFor(brain).removeTree(slug)
-    runGit(repoDir, ['add', '-A', relativePath, 'MEMORY.md'])
-    const statusOut = runGit(repoDir, ['status', '--porcelain'])
-    if (statusOut.length > 0) {
-      runGit(repoDir, ['commit', '-m', commitMessage?.trim() || `kb(${brain}): remove ${slug}`])
-    }
-    await this.adapterFor(brain).deleteDocument(slug)
-    return true
+      rmSync(safePath)
+      const indexRes = buildCappedMemoryIndex(repoDir, brain)
+      this.pageIndexFor(brain).removeTree(slug)
+      runGit(repoDir, ['add', '-A', relativePath, ...indexRes.writtenRelPaths])
+      const statusOut = runGit(repoDir, ['status', '--porcelain'])
+      if (statusOut.length > 0) {
+        runGit(repoDir, ['commit', '--no-verify', '-m', commitMessage?.trim() || `kb(${brain}): remove ${slug}`])
+      }
+      await this.adapterFor(brain).deleteDocument(slug)
+      return true
+    }, repoDir)
   }
 
   /**

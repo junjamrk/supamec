@@ -9,21 +9,21 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const dryRun = args.includes('--dry-run');
   const targetStateDir = dryRun
-    ? mkdtempSync(join(tmpdir(), 'aiu-spy-m1-verify-'))
+    ? mkdtempSync(join(tmpdir(), 'supamec-m1-verify-'))
     : getDefaultStateDir();
 
   try {
-    console.log(`\n=== AIU-SPY M1 Foundation Verification (${dryRun ? 'sandboxed dry-run' : targetStateDir}) ===`);
+    console.log(`\n=== SupaMec M1 Foundation Verification (${dryRun ? 'sandboxed dry-run' : targetStateDir}) ===`);
 
     // 1. Probe Three-Layer Provider Plane & RoleRouter
     const hub = new LanguageModelHub();
     const router = new RoleRouter({ hub });
-    const gwHealth = await hub.getAiuGatewayAdapter().checkHealth();
+    const gwHealth = await hub.getLocalGatewayAdapter().checkHealth();
     const fastChain = await router.resolveRouteChain('fast');
     const deepChain = await router.resolveRouteChain('deep');
 
     console.log(`[Providers] Registered SDK drivers: ${hub.listRegisteredProviderIds().join(', ')}`);
-    console.log(`[Providers] AIU Gateway status: ${gwHealth.status} (${gwHealth.detail})`);
+    console.log(`[Providers] SupaMec Gateway status: ${gwHealth.status} (${gwHealth.detail})`);
     console.log(`[RoleRouter] L1 fast route: ${fastChain.map((t) => `${t.providerId}:${t.model}`).join(' -> ')}`);
     console.log(`[RoleRouter] L2 deep route: ${deepChain.map((t) => `${t.providerId}:${t.model}`).join(' -> ')}`);
 
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
     const { report, store, harness } = migrator.migrateAndBootstrap({
       stateDir: targetStateDir,
       authorizedRepos: {
-        'aiu-spy': resolve(process.cwd()),
+        'supamec': resolve(process.cwd()),
       },
     });
 

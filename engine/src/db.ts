@@ -6586,7 +6586,7 @@ export class SpyDb {
     return byTurn;
   }
 
-  // ─── AIU-SPY 3.0: A2UI Message State, Ring Buffer, Connectors, Live Watchers, Autonomy & Knowledge ───
+  // ─── SupaMec 3.0: A2UI Message State, Ring Buffer, Connectors, Live Watchers, Autonomy & Knowledge ───
 
   updateSessionMessageRichMeta(
     messageId: string,

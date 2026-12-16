@@ -1,4 +1,4 @@
-# AIU-SPY v5 深度调研报告：Personal Agent 交互范式 × GBrain 记忆架构 × 实时语音识别与 macOS 双轨采集
+# SupaMec v5 深度调研报告：Personal Agent 交互范式 × GBrain 记忆架构 × 实时语音识别与 macOS 双轨采集
 
 > 调研日期：2026-11-30  
 > 调研范围：一手官方文档、开源源码、技术论文与本机环境实测（macOS 26.4.1 Apple Silicon）。  
@@ -28,7 +28,7 @@
 - **Fyxer**：开启「Archive threads once I reply」后，在任何原生客户端回复即刻移出待办箱，转入 `Awaiting Reply`，仅当对方再度回复时才重开 ([help.fyxer.com/hc/en-us/articles/24823126420509-Why-are-my-sent-emails-appearing-in-my-inbox](https://help.fyxer.com/hc/en-us/articles/24823126420509-Why-are-my-sent-emails-appearing-in-my-inbox))。
 - **Superhuman Remind Me**：默认只要线程出现回复立即取消提醒 ([help.superhuman.com/hc/en-us/articles/48575440245005-Remind-Me](https://help.superhuman.com/hc/en-us/articles/48575440245005-Remind-Me))。
 - **Beeper**：区分「已读」与「已回复」；隐身模式不发原生已读回执，但已归档会话仅在有新消息时重弹 ([help.beeper.com/en_US/quick-references/inbox-tips-and-tricks](https://help.beeper.com/en_US/quick-references/inbox-tips-and-tricks), [help.beeper.com/en_US/beeper-plus/incognito-mode-getting-started-guide](https://help.beeper.com/en_US/beeper-plus/incognito-mode-getting-started-guide))。
-- **落地到 `aiu-spy` 的 4 道防线**：
+- **落地到 `supamec` 的 4 道防线**：
   1. **外发回显秒清（主通道）**：通过 `@byted/lark-chat-ops` 监听 `direction === 'out'`，一旦本人发消息且 `ts > card.trigger_msg_ts`，立刻终止在途推理、丢弃过时草稿并将该会话卡片置为 `resolved_externally` 从工作台移除。
   2. **展示与发送前新鲜度强校验**：渲染卡片或执行发送前，二次校验最新消息非本人发出；否则自动清理。
   3. **已读 ≠ 已回**：仅查看不自动吞掉待回复私聊，但 FYI/纯通知类可随已读清除。
@@ -63,11 +63,11 @@
 5. **多路混合检索 + RRF 按页 Max-Pooling + 来源加权**：
    - 精确实体/符号直达 + 全文 BM25 + 零 LLM 提取的 `[[wikilink]]` 1 跳图谱边扩展（+ 可选向量），通过 RRF 按 source 粒度融合，并对人工精选工作仓/Compiled Truth 加权 ([docs/architecture/RETRIEVAL.md](https://github.com/garrytan/gbrain/blob/master/docs/architecture/RETRIEVAL.md), [src/core/search/hybrid.ts](https://github.com/garrytan/gbrain/blob/master/src/core/search/hybrid.ts), [src/core/search/sql-ranking.ts](https://github.com/garrytan/gbrain/blob/master/src/core/search/sql-ranking.ts))。
 
-### 2.2 直接落地到 `aiu-spy`（本地 SQLite + Markdown）的改造点
+### 2.2 直接落地到 `supamec`（本地 SQLite + Markdown）的改造点
 
-- **砍掉 [pulse.ts](file:///Users/bytedance/Documents/aiu-spy/engine/src/pulse.ts) 的 `auto_repo` 静默扫盘入库**：改为只读发现本地仓库 → 展示候选清单（标注是否公司 `code.byted.org`、预估文件数、`scope: work/personal`）→ 用户勾选点击「开始学习」→ 通过 SSE 实时推送阶段与文件进度条（loading）→ 写入 `knowledge_sources (scope='work', trust_tier='operator_curated')`。
+- **砍掉 [pulse.ts](file:///Users/bytedance/Documents/supamec/engine/src/pulse.ts) 的 `auto_repo` 静默扫盘入库**：改为只读发现本地仓库 → 展示候选清单（标注是否公司 `code.byted.org`、预估文件数、`scope: work/personal`）→ 用户勾选点击「开始学习」→ 通过 SSE 实时推送阶段与文件进度条（loading）→ 写入 `knowledge_sources (scope='work', trust_tier='operator_curated')`。
 - **自动记忆严格收口**：仅在实时工作会话与分身帮你解决问题的闭环结果（根因/修复/方案决策/工作文档/会议纪要）中触发异步提炼，加 Write Gate 与脱敏。
-- **升级检索**：用 SQLite FTS5 `bm25()` + 精确符号/实体直达 + `knowledge_links` 零 LLM 图谱边 + RRF 替换当前 [db.ts](file:///Users/bytedance/Documents/aiu-spy/engine/src/db.ts) 的 JS 线性扫描。
+- **升级检索**：用 SQLite FTS5 `bm25()` + 精确符号/实体直达 + `knowledge_links` 零 LLM 图谱边 + RRF 替换当前 [db.ts](file:///Users/bytedance/Documents/supamec/engine/src/db.ts) 的 JS 线性扫描。
 
 ---
 
@@ -76,7 +76,7 @@
 ### 3.1 当前 `spy-ear 意外退出 (code=2)` 的本机实测根因
 
 1. 本机压根不存在 `ear/.venv`，系统 `python3`（3.14.5）内未安装任何语音依赖（`sounddevice` / `sherpa_onnx` / `mlx_whisper` 全空），也未安装 `audiotee` 二进制；
-2. [ear.py](file:///Users/bytedance/Documents/aiu-spy/ear/ear.py#L1813) 启动采集失败后置 `partial_shutdown = True` 并 `return 2`，同时 [meeting.ts](file:///Users/bytedance/Documents/aiu-spy/engine/src/jobs/meeting.ts#L601) 以 `stdio: 'ignore'` 启动子进程导致真实错误不可见；
+2. [ear.py](file:///Users/bytedance/Documents/supamec/ear/ear.py#L1813) 启动采集失败后置 `partial_shutdown = True` 并 `return 2`，同时 [meeting.ts](file:///Users/bytedance/Documents/supamec/engine/src/jobs/meeting.ts#L601) 以 `stdio: 'ignore'` 启动子进程导致真实错误不可见；
 3. `mac/build-app.sh` 既未声明 `NSAudioCaptureUsageDescription`，又使用 ad-hoc 签名（`codesign --sign -`），在 macOS 26 上每次重编都会改变 `cdhash` 导致系统音频权限失效。
 
 ### 3.2 四大语音方案一手对比（针对 macOS 26.4.1 Apple Silicon + 中英研发会议）

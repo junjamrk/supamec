@@ -69,7 +69,7 @@ async function invokeV1Api(
 
 describe('M2 End-to-End Verification: Zero-Disk Progressive Group Read, Clues, 4-Tier Autonomy & Session Tracking', () => {
   it('1. Unpinned group chatter leaves ZERO bytes on disk; @me triggers 3-step progressive read, Clue slice, and Session Tracking View', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m2-clues-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m2-clues-'));
     const sentMessages: Array<{ sessionKey: string; text: string }> = [];
     const recalledIds: string[] = [];
     const pushedMobileCards: string[] = [];
@@ -256,7 +256,7 @@ describe('M2 End-to-End Verification: Zero-Disk Progressive Group Read, Clues, 4
   });
 
   it('2. 7-Level Specificity Autonomy Rules, Conversational Rule Teaching, 7x Proposal & 4 Eternal Hard Redlines (beating bypass)', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m2-autonomy-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m2-autonomy-'));
     const twin = new TwinV1Service({ stateDir: tmp });
 
     try {

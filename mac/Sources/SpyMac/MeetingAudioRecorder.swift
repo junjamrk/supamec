@@ -247,7 +247,7 @@ final class NativeMeetingAudioRecorder: @unchecked Sendable {
         }
 
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludeList)
-        tapDesc.name = "AIU-SPY Meeting System Audio Tap"
+        tapDesc.name = "SupaMec Meeting System Audio Tap"
         tapDesc.isPrivate = true
         tapDesc.muteBehavior = .unmuted
 
@@ -255,7 +255,7 @@ final class NativeMeetingAudioRecorder: @unchecked Sendable {
         let tapStatus = AudioHardwareCreateProcessTap(tapDesc, &createdTapId)
         guard tapStatus == noErr, createdTapId != kAudioObjectUnknown else {
             stateLock.lock()
-            tapError = "Process Tap 创建失败 (OSStatus=\(tapStatus))，请在系统设置→隐私与安全性→系统音频录制中允许 AIU-SPY"
+            tapError = "Process Tap 创建失败 (OSStatus=\(tapStatus))，请在系统设置→隐私与安全性→系统音频录制中允许 SupaMec"
             stateLock.unlock()
             return
         }
@@ -291,9 +291,9 @@ final class NativeMeetingAudioRecorder: @unchecked Sendable {
         let tapChannels = max(1, Int(tapFormat.mChannelsPerFrame))
 
         // Create private aggregate device containing the process tap
-        let aggUid = "com.aiu-spy.tap.agg.\(UUID().uuidString)"
+        let aggUid = "com.supamec.tap.agg.\(UUID().uuidString)"
         let aggDict: [String: Any] = [
-            kAudioAggregateDeviceNameKey as String: "AIU-SPY Tap Aggregate",
+            kAudioAggregateDeviceNameKey as String: "SupaMec Tap Aggregate",
             kAudioAggregateDeviceUIDKey as String: aggUid,
             kAudioAggregateDeviceIsPrivateKey as String: true,
             kAudioAggregateDeviceIsStackedKey as String: false,
@@ -318,7 +318,7 @@ final class NativeMeetingAudioRecorder: @unchecked Sendable {
         }
         self.aggregateDeviceId = aggId
 
-        let ioQueue = DispatchQueue(label: "com.aiu-spy.tap.io", qos: .userInitiated)
+        let ioQueue = DispatchQueue(label: "com.supamec.tap.io", qos: .userInitiated)
         var procId: AudioDeviceIOProcID?
         let createStatus = AudioDeviceCreateIOProcIDWithBlock(&procId, aggId, ioQueue) { [weak self] _, inInputData, _, _, _ in
             guard let self else { return }
@@ -562,7 +562,7 @@ enum NativeAudioCaptureCLI {
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
         let stopSem = DispatchSemaphore(value: 0)
-        let sigQueue = DispatchQueue(label: "com.aiu-spy.audio.signals")
+        let sigQueue = DispatchQueue(label: "com.supamec.audio.signals")
         let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
         let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
         termSrc.setEventHandler { stopSem.signal() }

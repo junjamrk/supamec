@@ -1,29 +1,96 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   existsSync,
+  mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
 } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { McpShapeTool } from '../../core/chief/tools.ts'
-import { defaultBinaryResolver } from '../../core/runtime/sandbox.ts'
+import type { PolicyGatePort } from '../../core/ports.ts'
+import {
+  buildSeatbeltProfile,
+  defaultBinaryResolver,
+  sanitizeChildEnv,
+} from '../../core/runtime/sandbox.ts'
+import { ToolPolicyBlockedError } from '../../core/tools/registry.ts'
 import { runIsolatedGit } from './worktree-manager.ts'
 
 const MAX_READ_BYTES = 1024 * 1024
-const IGNORED_DIRS = new Set(['.git', 'node_modules', '.aiu-worktrees', 'dist', 'build', '.next'])
+const IGNORED_DIRS = new Set(['.git', 'node_modules', '.supamec-worktrees', 'dist', 'build', '.next'])
+
+function containsPrivateBrainSegment(value: string): boolean {
+  return /(?:^|[/\\])private-brain(?:[/\\]|$)/iu.test(value)
+}
+
+function isPathInsideOrEqual(candidateReal: string, rootReal: string): boolean {
+  const rel = relative(rootReal, candidateReal)
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+export function assertAllowedWorkspaceRoot(
+  workspaceRoot: string,
+  allowedWorkspaceRoots: readonly string[],
+): string {
+  if (!workspaceRoot || workspaceRoot.includes('\0')) {
+    throw new Error(`Invalid workspaceRoot: '${workspaceRoot}'`)
+  }
+  const normalizedRaw = workspaceRoot.replace(/\\/g, '/')
+  if (normalizedRaw.split('/').some(seg => seg === '..')) {
+    throw new Error(`Ancestor traversal rejected in workspaceRoot: '${workspaceRoot}'`)
+  }
+  if (containsPrivateBrainSegment(normalizedRaw)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
+  if (!allowedWorkspaceRoots || allowedWorkspaceRoots.length === 0) {
+    throw new Error('allowedWorkspaceRoots must contain at least one directory')
+  }
+  const resolvedCandidate = resolve(workspaceRoot)
+  if (!existsSync(resolvedCandidate)) {
+    throw new Error(`workspaceRoot does not exist: '${workspaceRoot}'`)
+  }
+  const candidateReal = realpathSync(resolvedCandidate)
+  if (containsPrivateBrainSegment(candidateReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${candidateReal}'`)
+  }
+  for (const allowed of allowedWorkspaceRoots) {
+    if (!allowed || allowed.includes('\0')) continue
+    const resolvedAllowed = resolve(allowed)
+    if (!existsSync(resolvedAllowed)) continue
+    const allowedReal = realpathSync(resolvedAllowed)
+    if (containsPrivateBrainSegment(allowedReal)) continue
+    if (isPathInsideOrEqual(candidateReal, allowedReal)) {
+      return candidateReal
+    }
+  }
+  throw new Error(`workspaceRoot '${workspaceRoot}' is outside allowedWorkspaceRoots`)
+}
 
 export function resolveSafeRepoPath(workspaceRoot: string, candidatePath: string): string {
   if (!candidatePath || candidatePath.includes('\0')) {
     throw new Error(`Invalid repository path: '${candidatePath}'`)
   }
   const rootReal = realpathSync(resolve(workspaceRoot))
+  if (containsPrivateBrainSegment(rootReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
   if (isAbsolute(candidatePath)) {
+    if (containsPrivateBrainSegment(candidatePath)) {
+      throw new Error(`Access to private-brain is strictly forbidden: '${candidatePath}'`)
+    }
     const absReal = realpathSync(candidatePath)
-    const rel = relative(rootReal, absReal)
-    if (rel === '' || (!rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+    if (containsPrivateBrainSegment(absReal)) {
+      throw new Error(`Access to private-brain is strictly forbidden: '${candidatePath}'`)
+    }
+    if (isPathInsideOrEqual(absReal, rootReal)) {
       return absReal
     }
     throw new Error(`Path escapes workspaceRoot: '${candidatePath}'`)
@@ -32,16 +99,74 @@ export function resolveSafeRepoPath(workspaceRoot: string, candidatePath: string
   if (normalized.split('/').some(seg => seg === '..')) {
     throw new Error(`Path traversal rejected: '${candidatePath}'`)
   }
+  if (containsPrivateBrainSegment(normalized)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${candidatePath}'`)
+  }
   const joined = resolve(rootReal, normalized)
   if (!existsSync(joined)) {
     throw new Error(`Path does not exist in workspace: '${candidatePath}'`)
   }
   const targetReal = realpathSync(joined)
-  const rel = relative(rootReal, targetReal)
-  if (rel !== '' && (rel.startsWith('..') || rel.startsWith(`..${sep}`) || isAbsolute(rel))) {
+  if (containsPrivateBrainSegment(targetReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${candidatePath}'`)
+  }
+  if (!isPathInsideOrEqual(targetReal, rootReal)) {
     throw new Error(`Symlink escapes workspaceRoot: '${candidatePath}'`)
   }
   return targetReal
+}
+
+function resolveSafeWritableRepoPath(
+  workspaceRoot: string,
+  candidatePath: string,
+  opts: { allowCreate?: boolean } = {},
+): string {
+  if (!candidatePath || candidatePath.includes('\0') || isAbsolute(candidatePath)) {
+    throw new Error(`Invalid writable repository path: '${candidatePath}'`)
+  }
+  const normalized = candidatePath.replace(/\\/g, '/')
+  const segments = normalized.split('/').filter(Boolean)
+  if (segments.length === 0 || segments.some(seg => seg === '..' || seg === '.git')) {
+    throw new Error(`Path traversal or protected .git target rejected: '${candidatePath}'`)
+  }
+  if (containsPrivateBrainSegment(normalized)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${candidatePath}'`)
+  }
+  const rootReal = realpathSync(resolve(workspaceRoot))
+  if (containsPrivateBrainSegment(rootReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
+  const target = resolve(rootReal, normalized)
+  if (existsSync(target)) {
+    const targetReal = realpathSync(target)
+    if (containsPrivateBrainSegment(targetReal) || !isPathInsideOrEqual(targetReal, rootReal)) {
+      throw new Error(`Symlink escapes workspaceRoot: '${candidatePath}'`)
+    }
+    return targetReal
+  }
+  if (!opts.allowCreate) {
+    throw new Error(`Path does not exist in workspace: '${candidatePath}'`)
+  }
+  // Walk existing ancestor to guard against symlinked parent directories escaping rootReal.
+  let probe = dirname(target)
+  while (!existsSync(probe)) {
+    const parent = dirname(probe)
+    if (parent === probe) break
+    probe = parent
+  }
+  const ancestorReal = realpathSync(probe)
+  if (!isPathInsideOrEqual(ancestorReal, rootReal)) {
+    throw new Error(`Parent symlink escapes workspaceRoot: '${candidatePath}'`)
+  }
+  return target
+}
+
+function validateGitRef(ref: string, label = 'ref'): string {
+  const trimmed = ref.trim()
+  if (!trimmed || trimmed.startsWith('-') || /[\s\0\r\n]/u.test(trimmed)) {
+    throw new Error(`Invalid git ${label}: '${ref}'`)
+  }
+  return trimmed
 }
 
 export interface RepoSearchMatch {
@@ -87,6 +212,9 @@ export function repoSearch(
   opts: { query: string; path?: string; maxMatches?: number; caseSensitive?: boolean; regex?: boolean },
 ): RepoSearchResult {
   const rootReal = realpathSync(resolve(workspaceRoot))
+  if (containsPrivateBrainSegment(rootReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
   const searchBase = opts.path ? resolveSafeRepoPath(rootReal, opts.path) : rootReal
   const maxMatches = Math.max(1, Math.min(200, Math.floor(opts.maxMatches ?? 50)))
 
@@ -226,6 +354,9 @@ export function gitStatus(workspaceRoot: string): {
   entries: Array<{ code: string; path: string }>
 } {
   const root = resolve(workspaceRoot)
+  if (containsPrivateBrainSegment(root) || (existsSync(root) && containsPrivateBrainSegment(realpathSync(root)))) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
   const raw = runIsolatedGit(root, ['status', '--porcelain=v1', '-b'])
   const lines = raw.split(/\r?\n/u).filter(Boolean)
   let branch = ''
@@ -247,12 +378,16 @@ export function gitDiff(
   opts: { staged?: boolean; baseRef?: string; path?: string } = {},
 ): { diff: string } {
   const root = resolve(workspaceRoot)
+  if (containsPrivateBrainSegment(root) || (existsSync(root) && containsPrivateBrainSegment(realpathSync(root)))) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
   const args = ['diff', '--no-ext-diff']
   if (opts.staged) args.push('--cached')
-  if (opts.baseRef) args.push(opts.baseRef)
+  if (opts.baseRef) args.push(validateGitRef(opts.baseRef, 'baseRef'))
+  args.push('--')
   if (opts.path) {
     const safe = resolveSafeRepoPath(root, opts.path)
-    args.push('--', relative(realpathSync(root), safe))
+    args.push(relative(realpathSync(root), safe))
   }
   return { diff: runIsolatedGit(root, args) }
 }
@@ -266,14 +401,19 @@ export interface GitLogEntry {
 
 export function gitLog(
   workspaceRoot: string,
-  opts: { limit?: number; path?: string } = {},
+  opts: { limit?: number; ref?: string; path?: string } = {},
 ): { commits: GitLogEntry[] } {
   const root = resolve(workspaceRoot)
+  if (containsPrivateBrainSegment(root) || (existsSync(root) && containsPrivateBrainSegment(realpathSync(root)))) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
   const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 20)))
-  const args = ['log', `-n`, String(limit), '--format=%H%x09%an%x09%aI%x09%s']
+  const args = ['log', '-n', String(limit), '--format=%H%x09%an%x09%aI%x09%s']
+  if (opts.ref) args.push(validateGitRef(opts.ref, 'ref'))
+  args.push('--')
   if (opts.path) {
     const safe = resolveSafeRepoPath(root, opts.path)
-    args.push('--', relative(realpathSync(root), safe))
+    args.push(relative(realpathSync(root), safe))
   }
   const raw = runIsolatedGit(root, args).trim()
   const commits: GitLogEntry[] = []
@@ -305,6 +445,9 @@ export function repoMap(
   opts: { maxFiles?: number } = {},
 ): { files: RepoMapEntry[] } {
   const rootReal = realpathSync(resolve(workspaceRoot))
+  if (containsPrivateBrainSegment(rootReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
   const maxFiles = Math.max(1, Math.min(500, Math.floor(opts.maxFiles ?? 200)))
   const allFiles = collectFilesRecursive(rootReal, rootReal)
   const out: RepoMapEntry[] = []
@@ -348,8 +491,445 @@ export function repoMap(
   return { files: out }
 }
 
-export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpShapeTool[] {
-  const rootOf = (inputRoot?: string) => inputRoot ?? defaultWorkspaceRoot ?? process.cwd()
+export interface FileEditResult {
+  ok: true
+  path: string
+  replacements: number
+  bytesWritten: number
+}
+
+export function fileEdit(
+  workspaceRoot: string,
+  opts: { path: string; oldText: string; newText: string; replaceAll?: boolean },
+): FileEditResult {
+  const rootReal = realpathSync(resolve(workspaceRoot))
+  const target = resolveSafeWritableRepoPath(rootReal, opts.path, { allowCreate: false })
+  const st = statSync(target)
+  if (!st.isFile()) {
+    throw new Error(`Target is not a file: ${opts.path}`)
+  }
+  if (st.size > MAX_READ_BYTES) {
+    throw new Error(`File exceeds max edit limit (${MAX_READ_BYTES} bytes): ${opts.path}`)
+  }
+  const raw = readFileSync(target, 'utf8')
+  if (raw.includes('\0')) {
+    throw new Error(`Binary file cannot be edited as UTF-8 text: ${opts.path}`)
+  }
+  if (!opts.oldText) {
+    throw new Error('file_edit requires non-empty oldText')
+  }
+  const parts = raw.split(opts.oldText)
+  const occurrences = parts.length - 1
+  if (occurrences === 0) {
+    throw new Error(`oldText not found in ${opts.path}`)
+  }
+  if (occurrences > 1 && !opts.replaceAll) {
+    throw new Error(`oldText matched ${occurrences} times in ${opts.path}; pass replaceAll=true or provide more context`)
+  }
+  const next = opts.replaceAll ? parts.join(opts.newText) : raw.replace(opts.oldText, opts.newText)
+  const replacements = opts.replaceAll ? occurrences : 1
+  writeFileSync(target, next, 'utf8')
+  return {
+    ok: true,
+    path: relative(rootReal, target).replace(/\\/g, '/'),
+    replacements,
+    bytesWritten: Buffer.byteLength(next, 'utf8'),
+  }
+}
+
+interface ParsedPatchHunk {
+  oldStart: number
+  oldCount: number
+  newStart: number
+  newCount: number
+  lines: string[]
+}
+
+interface ParsedFilePatch {
+  oldPath: string | null
+  newPath: string | null
+  hunks: ParsedPatchHunk[]
+}
+
+function stripDiffPrefix(raw: string): string {
+  const trimmed = raw.trim().split('\t')[0]?.trim() ?? ''
+  if (trimmed === '/dev/null') return '/dev/null'
+  if (trimmed.startsWith('a/') || trimmed.startsWith('b/')) return trimmed.slice(2)
+  return trimmed
+}
+
+function parseUnifiedDiff(patchText: string): ParsedFilePatch[] {
+  const lines = patchText.replace(/\r\n/g, '\n').split('\n')
+  const files: ParsedFilePatch[] = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
+    if (!line.startsWith('--- ')) {
+      i += 1
+      continue
+    }
+    const oldRaw = stripDiffPrefix(line.slice(4))
+    const nextLine = lines[i + 1] ?? ''
+    if (!nextLine.startsWith('+++ ')) {
+      throw new Error(`Malformed unified diff: missing +++ header after --- ${oldRaw}`)
+    }
+    const newRaw = stripDiffPrefix(nextLine.slice(4))
+    const oldPath = oldRaw === '/dev/null' ? null : oldRaw
+    const newPath = newRaw === '/dev/null' ? null : newRaw
+    i += 2
+    const hunks: ParsedPatchHunk[] = []
+    while (i < lines.length) {
+      const cur = lines[i]!
+      if (cur.startsWith('--- ') || cur.startsWith('diff --git ')) break
+      if (cur.startsWith('@@ ')) {
+        const m = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/u.exec(cur)
+        if (!m) throw new Error(`Malformed hunk header: ${cur}`)
+        const oldStart = Number(m[1])
+        const oldCount = m[2] !== undefined ? Number(m[2]) : 1
+        const newStart = Number(m[3])
+        const newCount = m[4] !== undefined ? Number(m[4]) : 1
+        i += 1
+        const hunkLines: string[] = []
+        let oldSeen = 0
+        let newSeen = 0
+        while (i < lines.length) {
+          const hl = lines[i]!
+          if (hl.startsWith('@@ ') || hl.startsWith('--- ') || hl.startsWith('diff --git ')) break
+          if (hl.startsWith('\\ No newline at end of file')) {
+            i += 1
+            continue
+          }
+          if (oldSeen >= oldCount && newSeen >= newCount && hl === '') {
+            i += 1
+            break
+          }
+          const prefix = hl[0]
+          if (prefix !== ' ' && prefix !== '+' && prefix !== '-') {
+            throw new Error(`Malformed diff line in hunk: '${hl}'`)
+          }
+          if (prefix === ' ' || prefix === '-') oldSeen += 1
+          if (prefix === ' ' || prefix === '+') newSeen += 1
+          hunkLines.push(hl)
+          i += 1
+        }
+        hunks.push({ oldStart, oldCount, newStart, newCount, lines: hunkLines })
+        continue
+      }
+      i += 1
+    }
+    files.push({ oldPath, newPath, hunks })
+  }
+  if (files.length === 0) {
+    throw new Error('No file patches found in unified diff')
+  }
+  return files
+}
+
+function applyHunksToText(original: string | null, hunks: readonly ParsedPatchHunk[], fileLabel: string): string {
+  const hadTrailingNewline = original ? original.endsWith('\n') : true
+  const sourceLines = original === null || original === ''
+    ? []
+    : (hadTrailingNewline ? original.slice(0, -1).split('\n') : original.split('\n'))
+  const out: string[] = []
+  let srcIdx = 0
+
+  for (const hunk of hunks) {
+    const targetStartIdx = hunk.oldStart === 0 ? 0 : Math.max(0, hunk.oldStart - 1)
+    if (targetStartIdx < srcIdx || targetStartIdx > sourceLines.length) {
+      throw new Error(`Patch hunk out of range for ${fileLabel} at line ${hunk.oldStart}`)
+    }
+    while (srcIdx < targetStartIdx) {
+      out.push(sourceLines[srcIdx]!)
+      srcIdx += 1
+    }
+    for (const hl of hunk.lines) {
+      const kind = hl[0]
+      const text = hl.slice(1)
+      if (kind === ' ') {
+        if (sourceLines[srcIdx] !== text) {
+          throw new Error(`Patch context mismatch in ${fileLabel} near line ${srcIdx + 1}`)
+        }
+        out.push(text)
+        srcIdx += 1
+      } else if (kind === '-') {
+        if (sourceLines[srcIdx] !== text) {
+          throw new Error(`Patch removal mismatch in ${fileLabel} near line ${srcIdx + 1}`)
+        }
+        srcIdx += 1
+      } else if (kind === '+') {
+        out.push(text)
+      }
+    }
+  }
+  while (srcIdx < sourceLines.length) {
+    out.push(sourceLines[srcIdx]!)
+    srcIdx += 1
+  }
+  if (out.length === 0) return ''
+  return `${out.join('\n')}${hadTrailingNewline ? '\n' : ''}`
+}
+
+export interface ApplyPatchResult {
+  ok: true
+  appliedFiles: string[]
+  created: string[]
+  modified: string[]
+  deleted: string[]
+}
+
+export function applyPatch(
+  workspaceRoot: string,
+  opts: { patch: string },
+): ApplyPatchResult {
+  const rootReal = realpathSync(resolve(workspaceRoot))
+  if (containsPrivateBrainSegment(rootReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
+  const parsed = parseUnifiedDiff(opts.patch)
+  const planned: Array<{
+    action: 'create' | 'modify' | 'delete'
+    relPath: string
+    fullPath: string
+    nextContent?: string
+  }> = []
+
+  for (const filePatch of parsed) {
+    if (filePatch.oldPath === null && filePatch.newPath !== null) {
+      const fullPath = resolveSafeWritableRepoPath(rootReal, filePatch.newPath, { allowCreate: true })
+      if (existsSync(fullPath)) {
+        throw new Error(`Cannot create file that already exists: ${filePatch.newPath}`)
+      }
+      const nextContent = applyHunksToText(null, filePatch.hunks, filePatch.newPath)
+      planned.push({
+        action: 'create',
+        relPath: relative(rootReal, fullPath).replace(/\\/g, '/'),
+        fullPath,
+        nextContent,
+      })
+    } else if (filePatch.oldPath !== null && filePatch.newPath === null) {
+      const fullPath = resolveSafeWritableRepoPath(rootReal, filePatch.oldPath, { allowCreate: false })
+      const current = readFileSync(fullPath, 'utf8')
+      applyHunksToText(current, filePatch.hunks, filePatch.oldPath)
+      planned.push({
+        action: 'delete',
+        relPath: relative(rootReal, fullPath).replace(/\\/g, '/'),
+        fullPath,
+      })
+    } else if (filePatch.oldPath !== null && filePatch.newPath !== null) {
+      const rel = filePatch.newPath
+      const fullPath = resolveSafeWritableRepoPath(rootReal, rel, { allowCreate: false })
+      const current = readFileSync(fullPath, 'utf8')
+      if (current.includes('\0')) {
+        throw new Error(`Binary file cannot be patched: ${rel}`)
+      }
+      const nextContent = applyHunksToText(current, filePatch.hunks, rel)
+      planned.push({
+        action: 'modify',
+        relPath: relative(rootReal, fullPath).replace(/\\/g, '/'),
+        fullPath,
+        nextContent,
+      })
+    } else {
+      throw new Error('Invalid patch entry with both /dev/null paths')
+    }
+  }
+
+  const created: string[] = []
+  const modified: string[] = []
+  const deleted: string[] = []
+  for (const item of planned) {
+    if (item.action === 'create') {
+      mkdirSync(dirname(item.fullPath), { recursive: true })
+      writeFileSync(item.fullPath, item.nextContent ?? '', 'utf8')
+      created.push(item.relPath)
+    } else if (item.action === 'modify') {
+      writeFileSync(item.fullPath, item.nextContent ?? '', 'utf8')
+      modified.push(item.relPath)
+    } else {
+      unlinkSync(item.fullPath)
+      deleted.push(item.relPath)
+    }
+  }
+
+  return {
+    ok: true,
+    appliedFiles: planned.map(p => p.relPath),
+    created,
+    modified,
+    deleted,
+  }
+}
+
+export interface RunInSandboxResult {
+  ok: boolean
+  exitCode: number
+  passed: boolean
+  stdout: string
+  stderr: string
+  sandbox: 'seatbelt' | 'env_only'
+}
+
+let cachedCodingSeatbeltUsable: boolean | null = null
+
+function isCodingSeatbeltUsable(sandboxExecPath: string | null): sandboxExecPath is string {
+  if (!sandboxExecPath) return false
+  if (cachedCodingSeatbeltUsable !== null) return cachedCodingSeatbeltUsable
+  const probe = spawnSync(sandboxExecPath, ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (probe.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(probe.stderr ?? '')) {
+    cachedCodingSeatbeltUsable = false
+    return false
+  }
+  cachedCodingSeatbeltUsable = probe.status === 0
+  return cachedCodingSeatbeltUsable
+}
+
+export function runInSandbox(
+  workspaceRoot: string,
+  opts: {
+    command: string
+    args?: readonly string[]
+    timeoutMs?: number
+    readOnly?: boolean
+    allowNetwork?: boolean
+  },
+): RunInSandboxResult {
+  if (!opts.command || opts.command.includes('\0')) {
+    throw new Error('Invalid command for run_in_sandbox')
+  }
+  const rootReal = realpathSync(resolve(workspaceRoot))
+  if (containsPrivateBrainSegment(rootReal)) {
+    throw new Error(`Access to private-brain is strictly forbidden: '${workspaceRoot}'`)
+  }
+  const timeoutMs = Math.max(500, Math.min(120_000, Math.floor(opts.timeoutMs ?? 30_000)))
+  const readOnly = opts.readOnly === true
+  const allowNetwork = opts.allowNetwork === true
+  const sandboxTmp = mkdtempSync(join(tmpdir(), 'smc-coding-sb-'))
+  try {
+    const env = {
+      ...sanitizeChildEnv({
+        baseEnv: process.env,
+        sessionTmpDir: sandboxTmp,
+        runtimeId: 'coding-sandbox',
+        tier: readOnly ? 'seatbelt_ro' : 'seatbelt_rw',
+      }),
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    }
+
+    const sandboxExec = defaultBinaryResolver('/usr/bin/sandbox-exec')
+    let execCmd = opts.command
+    let execArgs = opts.args ? [...opts.args] : []
+    let sandboxMode: 'seatbelt' | 'env_only' = 'env_only'
+
+    if (isCodingSeatbeltUsable(sandboxExec)) {
+      const execRealDir = (() => {
+        try {
+          return dirname(realpathSync(process.execPath))
+        } catch {
+          return dirname(process.execPath)
+        }
+      })()
+      const profile = buildSeatbeltProfile({
+        extraAllowRead: [rootReal, dirname(process.execPath), execRealDir],
+        readOnly,
+        writableRoots: readOnly ? [] : [rootReal],
+        sessionTmpDir: sandboxTmp,
+        allowNetwork,
+      })
+      const profilePath = join(sandboxTmp, 'coding.sb')
+      writeFileSync(profilePath, profile, 'utf8')
+      execCmd = sandboxExec
+      execArgs = ['-f', profilePath, opts.command, ...execArgs]
+      sandboxMode = 'seatbelt'
+    }
+
+    const res = spawnSync(execCmd, execArgs, {
+      cwd: rootReal,
+      env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const exitCode = res.status ?? (res.error ? 1 : 0)
+    const stderrText = res.error ? `${res.stderr ?? ''}\n${res.error.message}`.trim() : (res.stderr ?? '')
+    return {
+      ok: exitCode === 0 && !res.error,
+      exitCode,
+      passed: exitCode === 0 && !res.error,
+      stdout: res.stdout ?? '',
+      stderr: stderrText,
+      sandbox: sandboxMode,
+    }
+  } finally {
+    rmSync(sandboxTmp, { recursive: true, force: true })
+  }
+}
+
+export interface CreateCodingToolsOptions {
+  defaultWorkspaceRoot?: string
+  allowedWorkspaceRoots?: readonly string[]
+  requireWorktree?: boolean
+}
+
+function enforceCodingPolicyGate(
+  toolName: string,
+  toolKind: 'read' | 'write' | 'exec',
+  workspaceRoot: string,
+  args: Record<string, unknown>,
+  ctx: unknown,
+): void {
+  if (!ctx || typeof ctx !== 'object') return
+  const rec = ctx as {
+    owner?: string
+    policyGate?: PolicyGatePort
+    taintTags?: readonly string[]
+    site?: string
+    scopeChain?: readonly string[]
+  }
+  if (!rec.policyGate) return
+  const verdict = rec.policyGate.evaluateToolCall({
+    owner: rec.owner ?? 'owner',
+    tool: toolName,
+    args,
+    toolKind,
+    cwd: workspaceRoot,
+    site: rec.site,
+    scopeChain: rec.scopeChain,
+    taintTags: rec.taintTags,
+  })
+  if (verdict.decision !== 'always_allow') {
+    const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
+    throw new ToolPolicyBlockedError(code, toolName, verdict.reason)
+  }
+}
+
+function assertWorktreeIfRequired(workspaceRoot: string, requireWorktree?: boolean): void {
+  if (!requireWorktree) return
+  if (!existsSync(join(workspaceRoot, '.git'))) {
+    throw new Error(`Coding write/exec requires an initialized git worktree at '${workspaceRoot}'`)
+  }
+}
+
+export function createCodingTools(
+  optsOrDefaultRoot?: string | CreateCodingToolsOptions,
+): readonly McpShapeTool[] {
+  const opts: CreateCodingToolsOptions = typeof optsOrDefaultRoot === 'string'
+    ? { defaultWorkspaceRoot: optsOrDefaultRoot, allowedWorkspaceRoots: [optsOrDefaultRoot] }
+    : (optsOrDefaultRoot ?? {})
+  const defaultWorkspaceRoot = opts.defaultWorkspaceRoot
+  const allowedWorkspaceRoots = opts.allowedWorkspaceRoots && opts.allowedWorkspaceRoots.length > 0
+    ? opts.allowedWorkspaceRoots
+    : [defaultWorkspaceRoot ?? process.cwd()]
+
+  const rootOf = (inputRoot?: string) => {
+    const candidate = inputRoot ?? defaultWorkspaceRoot ?? allowedWorkspaceRoots[0] ?? process.cwd()
+    return assertAllowedWorkspaceRoot(candidate, allowedWorkspaceRoots)
+  }
 
   const repoSearchTool: McpShapeTool<{
     workspaceRoot?: string
@@ -360,7 +940,7 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
     regex?: boolean
   }> = {
     name: 'repo_search',
-    description: 'Read-only repository text/regex search (ripgrep or safe JS fallback) confined to workspaceRoot.',
+    description: 'Read-only repository text/regex search (ripgrep or safe JS fallback) confined to allowedWorkspaceRoots.',
     readOnly: true,
     replay: 'safe',
     inputSchema: z.object({
@@ -371,8 +951,10 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
       caseSensitive: z.boolean().optional(),
       regex: z.boolean().optional(),
     }).strict(),
-    execute(input) {
-      return repoSearch(rootOf(input.workspaceRoot), input)
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      enforceCodingPolicyGate('repo_search', 'read', root, input as unknown as Record<string, unknown>, ctx)
+      return repoSearch(root, input)
     },
   }
 
@@ -384,7 +966,7 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
     maxLines?: number
   }> = {
     name: 'file_read',
-    description: 'Read-only line-sliced file reader confined to workspaceRoot.',
+    description: 'Read-only line-sliced file reader confined to allowedWorkspaceRoots.',
     readOnly: true,
     replay: 'safe',
     inputSchema: z.object({
@@ -394,8 +976,10 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
       endLine: z.number().int().min(1).optional(),
       maxLines: z.number().int().min(1).max(400).optional(),
     }).strict(),
-    execute(input) {
-      return fileRead(rootOf(input.workspaceRoot), input)
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      enforceCodingPolicyGate('file_read', 'read', root, input as unknown as Record<string, unknown>, ctx)
+      return fileRead(root, input)
     },
   }
 
@@ -407,8 +991,10 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
     inputSchema: z.object({
       workspaceRoot: z.string().trim().min(1).optional(),
     }).strict(),
-    execute(input) {
-      return gitStatus(rootOf(input.workspaceRoot))
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      enforceCodingPolicyGate('git_status', 'read', root, input as unknown as Record<string, unknown>, ctx)
+      return gitStatus(root)
     },
   }
 
@@ -428,14 +1014,17 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
       baseRef: z.string().trim().min(1).optional(),
       path: z.string().trim().min(1).optional(),
     }).strict(),
-    execute(input) {
-      return gitDiff(rootOf(input.workspaceRoot), input)
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      enforceCodingPolicyGate('git_diff', 'read', root, input as unknown as Record<string, unknown>, ctx)
+      return gitDiff(root, input)
     },
   }
 
   const gitLogTool: McpShapeTool<{
     workspaceRoot?: string
     limit?: number
+    ref?: string
     path?: string
   }> = {
     name: 'git_log',
@@ -445,10 +1034,13 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
     inputSchema: z.object({
       workspaceRoot: z.string().trim().min(1).optional(),
       limit: z.number().int().min(1).max(100).optional(),
+      ref: z.string().trim().min(1).optional(),
       path: z.string().trim().min(1).optional(),
     }).strict(),
-    execute(input) {
-      return gitLog(rootOf(input.workspaceRoot), input)
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      enforceCodingPolicyGate('git_log', 'read', root, input as unknown as Record<string, unknown>, ctx)
+      return gitLog(root, input)
     },
   }
 
@@ -464,8 +1056,84 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
       workspaceRoot: z.string().trim().min(1).optional(),
       maxFiles: z.number().int().min(1).max(500).optional(),
     }).strict(),
-    execute(input) {
-      return repoMap(rootOf(input.workspaceRoot), input)
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      enforceCodingPolicyGate('repo_map', 'read', root, input as unknown as Record<string, unknown>, ctx)
+      return repoMap(root, input)
+    },
+  }
+
+  const fileEditTool: McpShapeTool<{
+    workspaceRoot?: string
+    path: string
+    oldText: string
+    newText: string
+    replaceAll?: boolean
+  }> = {
+    name: 'file_edit',
+    description: 'Edit an existing text file inside allowedWorkspaceRoots (routed through PolicyGate).',
+    readOnly: false,
+    replay: 'unsafe',
+    inputSchema: z.object({
+      workspaceRoot: z.string().trim().min(1).optional(),
+      path: z.string().trim().min(1),
+      oldText: z.string().min(1),
+      newText: z.string(),
+      replaceAll: z.boolean().optional(),
+    }).strict(),
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      assertWorktreeIfRequired(root, opts.requireWorktree)
+      enforceCodingPolicyGate('file_edit', 'write', root, input as unknown as Record<string, unknown>, ctx)
+      return fileEdit(root, input)
+    },
+  }
+
+  const applyPatchTool: McpShapeTool<{
+    workspaceRoot?: string
+    patch: string
+  }> = {
+    name: 'apply_patch',
+    description: 'Apply a unified diff patch atomically inside allowedWorkspaceRoots (routed through PolicyGate).',
+    readOnly: false,
+    replay: 'unsafe',
+    inputSchema: z.object({
+      workspaceRoot: z.string().trim().min(1).optional(),
+      patch: z.string().min(1).max(512_000),
+    }).strict(),
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      assertWorktreeIfRequired(root, opts.requireWorktree)
+      enforceCodingPolicyGate('apply_patch', 'write', root, input as unknown as Record<string, unknown>, ctx)
+      return applyPatch(root, input)
+    },
+  }
+
+  const runInSandboxTool: McpShapeTool<{
+    workspaceRoot?: string
+    command: string
+    args?: string[]
+    timeoutMs?: number
+    readOnly?: boolean
+    allowNetwork?: boolean
+  }> = {
+    name: 'run_in_sandbox',
+    description: 'Run a build/test command inside a Seatbelt/sanitized sandbox confined to allowedWorkspaceRoots (routed through PolicyGate).',
+    readOnly: false,
+    replay: 'unsafe',
+    inputSchema: z.object({
+      workspaceRoot: z.string().trim().min(1).optional(),
+      command: z.string().trim().min(1).max(300),
+      args: z.array(z.string()).max(64).optional(),
+      timeoutMs: z.number().int().min(500).max(120_000).optional(),
+      readOnly: z.boolean().optional(),
+      allowNetwork: z.boolean().optional(),
+    }).strict(),
+    execute(input, ctx) {
+      const root = rootOf(input.workspaceRoot)
+      assertWorktreeIfRequired(root, opts.requireWorktree)
+      enforceCodingPolicyGate('run_in_sandbox', 'exec', root, input as unknown as Record<string, unknown>, ctx)
+      return runInSandbox(root, input)
     },
   }
 
@@ -476,5 +1144,8 @@ export function createCodingTools(defaultWorkspaceRoot?: string): readonly McpSh
     gitDiffTool as McpShapeTool,
     gitLogTool as McpShapeTool,
     repoMapTool as McpShapeTool,
+    fileEditTool as McpShapeTool,
+    applyPatchTool as McpShapeTool,
+    runInSandboxTool as McpShapeTool,
   ]
 }

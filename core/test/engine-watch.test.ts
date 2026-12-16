@@ -40,7 +40,7 @@ async function setup(t: TestContext, clock: Clock, readSource: PersonalPolicy['r
   const engine = createEngine(options)
   t.after(async () => { try { await engine.stop() } finally { rmSync(dir, { recursive: true, force: true }) } })
   async function inbox(url: string) {
-    const res = await fetch(url + '/api/notifications', { headers: { 'X-Aiu-Token': 'fixture-only' } })
+    const res = await fetch(url + '/api/notifications', { headers: { 'X-SupaMec-Token': 'fixture-only' } })
     assert.equal(res.status, 200)
     return personalInboxResponse.parse(await res.json()).items
   }
@@ -51,7 +51,7 @@ it('publishes only private wakeups for committed owner receipts and checks acces
   let visible = true
   const clock = new VirtualClock()
   const { engine, fetch, inbox } = await setup(t,clock,async () => null,() => visible)
-  const url = await engine.start(), headers = { 'X-Aiu-Token':'fixture-only' }
+  const url = await engine.start(), headers = { 'X-SupaMec-Token':'fixture-only' }
   const path = url + '/api/notifications/events'
   assert.equal((await fetch(path)).status,403)
   const forged = {...headers,Host:'different.invalid'}
@@ -90,32 +90,32 @@ it('publishes only private wakeups for committed owner receipts and checks acces
   assert.equal((await publicReader.read()).done,true)
 })
 
-it('preserves the native draft on arrival and catches up once across two Pachat processes',
-  { skip:!process.env.PACHAT_RECEIPT_GALLERY,timeout:100_000 }, async t => {
+it('preserves the native draft on arrival and catches up once across two SupaMec processes',
+  { skip:!process.env.SUPAMEC_RECEIPT_GALLERY,timeout:100_000 }, async t => {
   let visible = true
   const clock = new VirtualClock()
   const { engine, options, inbox } = await setup(t,clock,async () => null,() => visible)
   const url = await engine.start()
   options.apiPort = Number(new URL(url).port)
-  const root = process.env.PACHAT_RECEIPT_PICTURES ?? tmpdir()
+  const root = process.env.SUPAMEC_RECEIPT_PICTURES ?? tmpdir()
   mkdirSync(root,{recursive:true})
-  const dir = mkdtempSync(join(root,'pachat-receipt-'))
-  t.diagnostic('Pachat native captures: '+dir)
-  const env = {...process.env,PACHAT_FIXTURE_TOKEN:'fixture-only',PACHAT_RECEIPT_PROFILE:randomUUID()}
+  const dir = mkdtempSync(join(root,'supamec-receipt-'))
+  t.diagnostic('SupaMec native captures: '+dir)
+  const env = {...process.env,SUPAMEC_FIXTURE_TOKEN:'fixture-only',SUPAMEC_RECEIPT_PROFILE:randomUUID()}
   function gallery(mode:string) {
-    const child = spawn(process.env.PACHAT_RECEIPT_GALLERY!,[dir,mode,url],{env,stdio:['ignore','ignore','pipe']})
+    const child = spawn(process.env.SUPAMEC_RECEIPT_GALLERY!,[dir,mode,url],{env,stdio:['ignore','ignore','pipe']})
     let errors=''
     child.stderr.on('data',chunk=>{ errors += chunk })
     t.after(()=>{ if (child.exitCode === null && !child.killed) child.kill() })
     return new Promise<void>((resolve,reject)=>{
       child.once('error',reject)
-      child.once('close',code=>code===0?resolve():reject(Error('Pachat gallery '+mode+' '+code+' '+errors)))
+      child.once('close',code=>code===0?resolve():reject(Error('SupaMec gallery '+mode+' '+code+' '+errors)))
     })
   }
   async function waitFile(name:string, exit:Promise<void>) {
     for (let n=0;n<240;n++) {
       if (existsSync(join(dir,name))) return
-      await Promise.race([delay(100),exit.then(()=>{throw Error('Pachat exited before '+name)})])
+      await Promise.race([delay(100),exit.then(()=>{throw Error('SupaMec exited before '+name)})])
     }
     throw Error('Timed out waiting for '+name)
   }

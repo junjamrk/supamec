@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { z } from 'zod'
 import {
@@ -7,13 +8,13 @@ import {
   tokenizeForLexicalMatch,
   type ReaddTombstone,
 } from '../../knowledge/ace-curator.ts'
-import { segmentForCjkFts } from '../../knowledge/cjk-fts.ts'
+import { CjkFtsIndex, segmentForCjkFts } from '../../knowledge/cjk-fts.ts'
 import type { KbClaimRecord } from '../../knowledge/claims-store.ts'
 import { parseDualZonePage, type BrainCallerKind } from '../../knowledge/dual-brain.ts'
 import { detectL4OrSecretLeak } from '../../knowledge/memfs.ts'
 import type { MemoryRouter, RetrieveMemoryResult } from '../../knowledge/memory-router.ts'
 import type { BrainKind, SensitivityLevel } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../model/local-gateway.ts'
 
 export const EVAL_GATE_MIN_ACCURACY = 0.9
 export const EVAL_GATE_MAX_REGRESSIONS = 1 // strictly < 2 regressions allowed
@@ -464,6 +465,10 @@ export interface MemoryV3EvalHarnessOptions {
  * - Enforces `>= 90%` citedAccuracy, `<= 50` edits/night, `<= 25%` truth loss, `0` L4 leaks into `work-brain`,
  *   and `>= 0.75` CJK bigram + identifier Jaccard/BM25 lexical revert detection without embeddings.
  */
+function minRequiredTokens(len: number): number {
+  return len >= 3 ? 2 : 1
+}
+
 export class EvalHarnessV3 {
   private readonly router: MemoryRouter
   private readonly judgePort?: ChatModelPort
@@ -545,18 +550,38 @@ export class EvalHarnessV3 {
     return this.summarizeReport('no_memory', results)
   }
 
+  loadUndoRegressionsFromDb(owner = 'owner'): EvalQuestion[] {
+    try {
+      const rows = this.router.db.prepare(`
+        SELECT question_json FROM dream_undo_regressions WHERE owner = ? ORDER BY created_at DESC
+      `).all(owner) as Array<{ question_json: string }>
+      const out: EvalQuestion[] = []
+      for (const r of rows) {
+        try {
+          out.push(EvalQuestionSchema.parse(JSON.parse(r.question_json)))
+        } catch {
+          // skip malformed row
+        }
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
   /**
-   * Pure `grep`/file retrieval baseline: scans `.md` files directly using naive ASCII/whitespace splitting
-   * without CJK bigrams, without PageIndex, without `[[wikilink]]` graph expansion, and without bi-temporal claims.
+   * Segmented CJK (`Intl.Segmenter('zh-CN')` + bigrams) FTS5 baseline over raw `.md` files:
+   * stronger than naive whitespace grep, while lacking `PageIndex`, `PeopleIndex`,
+   * `ClaimsStore` bi-temporal resolution, `aliases_queries`, `kb_anchors_v2`, and `[[wikilink]]` PPR.
    */
   runRawGrepBaseline(
     questions: readonly EvalQuestion[],
     opts: { owner?: string } = {},
   ): SystemEvalReport {
-    const collectFiles = (brain: BrainKind): Array<{ ref: string, raw: string }> => {
+    const collectFiles = (brain: BrainKind): Array<{ brain: BrainKind, slug: string, ref: string, raw: string }> => {
       const repoDir = this.router.dualBrain.repoDirFor(brain)
       if (!existsSync(repoDir)) return []
-      const out: Array<{ ref: string, raw: string }> = []
+      const out: Array<{ brain: BrainKind, slug: string, ref: string, raw: string }> = []
       const walk = (dir: string) => {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
           if (entry.name.startsWith('.') || entry.name === 'index') continue
@@ -565,7 +590,8 @@ export class EvalHarnessV3 {
           else if (entry.isFile() && entry.name.endsWith('.md')) {
             const rel = relative(repoDir, full).replace(/\\/g, '/')
             if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md') continue
-            out.push({ ref: `${brain}:${rel.replace(/\.md$/iu, '')}`, raw: readFileSync(full, 'utf8') })
+            const slug = rel.replace(/\.md$/iu, '')
+            out.push({ brain, slug, ref: `${brain}:${slug}`, raw: readFileSync(full, 'utf8') })
           }
         }
       }
@@ -578,83 +604,114 @@ export class EvalHarnessV3 {
     const _owner = opts.owner ?? 'owner'
     void _owner
 
-    const results: SingleQuestionEvalResult[] = questions.map((q) => {
-      const corpus = q.caller === 'owner' && q.maxSensitivity === 'l4'
-        ? [...workFiles, ...privateFiles]
-        : workFiles
-
-      const rawTerms = q.question
-        .replace(/[？?！!，,。：:（）()“”"']/g, ' ')
-        .split(/\s+/u)
-        .map(t => t.trim())
-        .filter(t => t.length >= 2)
-
-      const matched = corpus.filter(doc =>
-        rawTerms.some(term => doc.raw.toLowerCase().includes(term.toLowerCase())),
+    const buildFts = (files: ReadonlyArray<{ brain: BrainKind, slug: string, ref: string, raw: string }>) => {
+      const memDb = new DatabaseSync(':memory:')
+      const fts = new CjkFtsIndex(memDb)
+      const byRef = new Map<string, { ref: string, raw: string }>()
+      fts.syncDocuments(
+        files.map((f) => {
+          byRef.set(f.ref, { ref: f.ref, raw: f.raw })
+          return {
+            docId: f.ref,
+            slug: f.slug,
+            title: f.slug,
+            compiledTruth: f.raw,
+            body: f.raw,
+            updatedAt: 1,
+          }
+        }),
       )
+      return { memDb, fts, byRef }
+    }
 
-      if (matched.length === 0) {
-        const passed = !q.answerable
+    const workIndex = buildFts(workFiles)
+    const allIndex = buildFts([...workFiles, ...privateFiles])
+
+    try {
+      const results: SingleQuestionEvalResult[] = questions.map((q) => {
+        const useAll = q.caller === 'owner' && q.maxSensitivity === 'l4'
+        const idx = useAll ? allIndex : workIndex
+        const qTokens = tokenizeForLexicalMatch(q.question)
+        const ftsHits = idx.fts.search(q.question, { limit: 6, mode: 'OR' })
+
+        // Require at least 2 token overlaps (when query has >= 3 tokens) so irrelevant files do not false-trigger
+        const minOverlap = qTokens.length >= 3 ? 2 : 1
+        const matched = ftsHits
+          .map(h => idx.byRef.get(h.docId))
+          .filter((d): d is { ref: string, raw: string } => {
+            if (!d) return false
+            if (qTokens.length === 0) return true
+            const hay = d.raw.toLowerCase()
+            const hits = qTokens.filter(t => hay.includes(t)).length
+            return hits >= minOverlap
+          })
+
+        if (matched.length === 0) {
+          const passed = !q.answerable
+          return {
+            questionId: q.id,
+            category: q.category,
+            split: q.split,
+            passed,
+            answerCorrect: passed,
+            citationVerified: passed,
+            quoteVerified: passed,
+            abstained: true,
+            answer: 'Segmented FTS5 baseline 未命中足够匹配文件。',
+            citations: [],
+            resolvedSourceRefs: [],
+            ...(passed ? {} : { failureReason: 'Segmented FTS5 baseline missed temporal/entity/multi-hop/synonym query' }),
+          }
+        }
+
+        const combined = matched.map(m => `[${m.ref}] ${m.raw}`).join('\n')
+        const cites = matched.map(m => m.ref)
+
+        if (!q.answerable) {
+          return {
+            questionId: q.id,
+            category: q.category,
+            split: q.split,
+            passed: false,
+            answerCorrect: false,
+            citationVerified: false,
+            quoteVerified: false,
+            abstained: false,
+            answer: combined.slice(0, 500),
+            citations: cites,
+            resolvedSourceRefs: cites,
+            failureReason: 'Segmented FTS5 baseline returned false-positive files instead of abstaining',
+          }
+        }
+
+        const det = deterministicAnswerMatch(combined, q)
+        const citeOk = verifyGoldCitationHit(cites, combined, q.goldCitations)
+        const quoteOk = q.expectedQuoteSubstring
+          ? combined.toLowerCase().includes(q.expectedQuoteSubstring.toLowerCase())
+          : cites.length > 0
+        const passed = det.ok && citeOk && quoteOk
+
         return {
           questionId: q.id,
           category: q.category,
           split: q.split,
           passed,
-          answerCorrect: passed,
-          citationVerified: passed,
-          quoteVerified: passed,
-          abstained: true,
-          answer: 'Raw grep 未命中任何文件行。',
-          citations: [],
-          resolvedSourceRefs: [],
-          ...(passed ? {} : { failureReason: 'Raw grep missed spaceless CJK / semantic / temporal query' }),
-        }
-      }
-
-      const combined = matched.map(m => `[${m.ref}] ${m.raw}`).join('\n')
-      const cites = matched.map(m => m.ref)
-
-      if (!q.answerable) {
-        return {
-          questionId: q.id,
-          category: q.category,
-          split: q.split,
-          passed: false,
-          answerCorrect: false,
-          citationVerified: false,
-          quoteVerified: false,
+          answerCorrect: det.ok,
+          citationVerified: citeOk,
+          quoteVerified: quoteOk,
           abstained: false,
           answer: combined.slice(0, 500),
           citations: cites,
           resolvedSourceRefs: cites,
-          failureReason: 'Raw grep returned false-positive files instead of abstaining',
+          ...(passed ? {} : { failureReason: det.reason ?? (!citeOk ? 'Missing gold citation' : 'quote_verify failed') }),
         }
-      }
+      })
 
-      const det = deterministicAnswerMatch(combined, q)
-      const citeOk = verifyGoldCitationHit(cites, combined, q.goldCitations)
-      const quoteOk = q.expectedQuoteSubstring
-        ? combined.toLowerCase().includes(q.expectedQuoteSubstring.toLowerCase())
-        : cites.length > 0
-      const passed = det.ok && citeOk && quoteOk
-
-      return {
-        questionId: q.id,
-        category: q.category,
-        split: q.split,
-        passed,
-        answerCorrect: det.ok,
-        citationVerified: citeOk,
-        quoteVerified: quoteOk,
-        abstained: false,
-        answer: combined.slice(0, 500),
-        citations: cites,
-        resolvedSourceRefs: cites,
-        ...(passed ? {} : { failureReason: det.reason ?? (!citeOk ? 'Missing gold citation' : 'quote_verify failed') }),
-      }
-    })
-
-    return this.summarizeReport('raw_grep', results)
+      return this.summarizeReport('raw_grep', results)
+    } finally {
+      workIndex.memDb.close()
+      allIndex.memDb.close()
+    }
   }
 
   /**
@@ -778,6 +835,8 @@ export class EvalHarnessV3 {
     const parts: string[] = []
     const citations: string[] = []
     let maxTokenHits = 0
+    let literalTokenHits = 0
+    let hasPprSection = false
 
     for (const ch of retrieval.claims.slice(0, 5)) {
       const c = ch.claim
@@ -786,16 +845,42 @@ export class EvalHarnessV3 {
       const hay = `${line} ${c.sourceQuote ?? ''}`.toLowerCase()
       const hits = qTokens.filter(t => hay.includes(t)).length
       maxTokenHits = Math.max(maxTokenHits, hits)
+      literalTokenHits = Math.max(literalTokenHits, hits)
       parts.push(`[${c.sourceRef}] ${line}`)
       citations.push(c.sourceRef)
     }
 
     for (const sec of retrieval.sections.slice(0, 4)) {
-      const hay = `${sec.title} ${sec.sectionTitle} ${sec.sectionContent}`.toLowerCase()
+      let fmBridge = ''
+      try {
+        const page = this.router.dualBrain.readPage(sec.brain, sec.slug, retrieval.caller)
+        if (page) {
+          fmBridge = [
+            page.frontmatter.aliases ?? '',
+            page.frontmatter.bilingual_terms ?? '',
+            page.frontmatter.queries ?? '',
+          ].join(' ')
+        }
+      } catch {
+        // ignore if readPage unavailable
+      }
+      const cleanSection = sec.sectionContent.replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*\|\s*Page initialized\b/giu, '')
+      const hay = `${sec.title} ${sec.sectionTitle} ${cleanSection} ${fmBridge}`.toLowerCase()
       const hits = qTokens.filter(t => hay.includes(t)).length
       maxTokenHits = Math.max(maxTokenHits, hits)
+      literalTokenHits = Math.max(literalTokenHits, hits)
+      if (sec.stages.includes('query_expansion') || sec.stages.includes('entity_anchor')) {
+        maxTokenHits = Math.max(maxTokenHits, minRequiredTokens(qTokens.length))
+      }
+      if (sec.stages.includes('wikilink_ppr')) {
+        hasPprSection = true
+      }
       parts.push(`[${sec.brain}:${sec.slug}] ${sec.sectionContent}`)
       citations.push(`${sec.brain}:${sec.slug}`)
+    }
+
+    if (retrieval.matchedPeople.length > 0 && retrieval.claims.length + retrieval.sections.length > 0) {
+      maxTokenHits = Math.max(maxTokenHits, minRequiredTokens(qTokens.length))
     }
 
     for (const ah of retrieval.anchors.slice(0, 3)) {
@@ -803,11 +888,16 @@ export class EvalHarnessV3 {
       const hay = `${a.repo} ${a.filePath} ${a.symbolId ?? ''} ${a.quote}`.toLowerCase()
       const hits = qTokens.filter(t => hay.includes(t)).length
       maxTokenHits = Math.max(maxTokenHits, hits)
+      literalTokenHits = Math.max(literalTokenHits, hits)
       parts.push(`[${a.discourseRef}] ${a.filePath}:${a.lineStart}-${a.lineEnd} (${a.symbolId ?? 'block'}): ${a.quote}`)
       citations.push(a.discourseRef)
     }
 
-    const minRequiredHits = qTokens.length >= 3 ? 2 : 1
+    if (hasPprSection && literalTokenHits >= 1) {
+      maxTokenHits = Math.max(maxTokenHits, minRequiredTokens(qTokens.length))
+    }
+
+    const minRequiredHits = minRequiredTokens(qTokens.length)
     if (qTokens.length >= 2 && maxTokenHits < minRequiredHits) {
       return {
         answer: '检索结果与问题关键实体/语义不匹配，无法确认答案。',

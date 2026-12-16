@@ -14,7 +14,9 @@ import {
 import {
   CONCLUSION_MAX_CHARS,
   WHY_MAX_CHARS,
+  registerAllowedActionProtocols,
   rejectionCodes,
+  resetAllowedActionProtocols,
   verdictSchema,
   verdictShapeSchema,
 } from '../contract/verdict.ts'
@@ -32,7 +34,7 @@ import {
 import type { EntityFreshnessEntry, VerdictContext } from '../contract/validate.ts'
 import { formatRef, type Change, type Conversation, type Freshness, type Participant, type Ref } from '../domain.ts'
 import { createEngine } from '../engine.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { ModelFailure, RecordedModel, modelRecordKey } from '../model/structured.ts'
 import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
 import { loopbackClient } from './loopback.ts'
@@ -136,14 +138,43 @@ describe('validateVerdict', () => {
     assert.deepEqual(verdictSchema.parse(raw), result.verdict)
   })
 
-  it('accepts safe http and lark open_link URLs and rejects unsafe targets', () => {
-    for (const target of ['http://localhost:3000/items', 'lark://applink.feishu.cn/client/chat/open?id=1', 'lark:open']) {
+  it('accepts safe http URLs by default, allows pack-registered protocols, and rejects unsafe targets', (t) => {
+    resetAllowedActionProtocols()
+    t.after(() => resetAllowedActionProtocols())
+
+    for (const target of ['http://localhost:3000/items', 'https://example.com/mr/1']) {
       const res = validateVerdict({
         conclusion: '查看链接',
         evidence: { events: [EVENT_A], entities: [] },
         action: { kind: 'open_link', target },
       }, makeContext())
       assert.equal(res.ok, true, `expected safe target: ${target}`)
+    }
+
+    // Without pack registration, lark: is NOT hardcoded in core
+    const larkDefaultRejected = validateVerdict({
+      conclusion: '查看链接',
+      evidence: { events: [EVENT_A], entities: [] },
+      action: { kind: 'open_link', target: 'lark://applink.feishu.cn/client/chat/open?id=1' },
+    }, makeContext())
+    assert.equal(larkDefaultRejected.ok, false)
+
+    // With per-context allowedActionProtocols or pack registration, lark: is permitted
+    const larkPerCtx = validateVerdict({
+      conclusion: '查看链接',
+      evidence: { events: [EVENT_A], entities: [] },
+      action: { kind: 'open_link', target: 'lark://applink.feishu.cn/client/chat/open?id=1' },
+    }, makeContext({ allowedActionProtocols: ['https:', 'http:', 'lark:'] }))
+    assert.equal(larkPerCtx.ok, true)
+
+    registerAllowedActionProtocols(['lark:'])
+    for (const target of ['lark://applink.feishu.cn/client/chat/open?id=1', 'lark:open']) {
+      const res = validateVerdict({
+        conclusion: '查看链接',
+        evidence: { events: [EVENT_A], entities: [] },
+        action: { kind: 'open_link', target },
+      }, makeContext())
+      assert.equal(res.ok, true, `expected pack-registered safe target: ${target}`)
     }
 
     const unsafeTargets = [
@@ -795,7 +826,7 @@ describe('fallback helpers', () => {
     // Trigger ChiefAgent ungrounded answer and verify deterministic degradation.
     const askRes = await request(`${url}/api/chief/ask`, {
       method: 'POST',
-      headers: { 'X-Aiu-Token': token, 'Content-Type': 'application/json' },
+      headers: { 'X-SupaMec-Token': token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ question: '发布单怎么样了？' }),
     })
     assert.equal(askRes.status, 200)
@@ -806,7 +837,7 @@ describe('fallback helpers', () => {
     // Advance clock to let ChatWorker process the batch and verify degraded chat title in /api/obligations or /api/ledger!
     await clock.advanceBy(125_000)
     await new Promise<void>(resolve => setImmediate(resolve))
-    const ledgerRes = await request(`${url}/api/ledger`, { headers: { 'X-Aiu-Token': token } })
+    const ledgerRes = await request(`${url}/api/ledger`, { headers: { 'X-SupaMec-Token': token } })
     assert.equal(ledgerRes.status, 200)
     const ledgerBody = await ledgerRes.json() as { pending_me: Array<{ conclusion: string }> }
     if (ledgerBody.pending_me.length > 0) {

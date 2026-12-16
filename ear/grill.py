@@ -1,4 +1,4 @@
-"""NO_OP-default real-time meeting Grill engine for AIU-SPY (S4).
+"""NO_OP-default real-time meeting Grill engine for SupaMec (S4).
 
 Pure Python standard-library implementation with a persistent `codex app-server`
 JSON-RPC 2.0 stdio client (proper initialize/initialized handshake, ack-first turn/start
@@ -74,7 +74,7 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
 _NORM_TOPIC_RE = re.compile(r"[^\w\u4e00-\u9fff]+", re.UNICODE)
 
 DEFAULT_GRILL_INSTRUCTIONS = (
-    "你是 AIU-SPY 2.0 实时会议 Runtime 参谋。默认输出 {\"action\":\"NO_OP\"}（>=85% 场景保持静默，拒绝废话）。"
+    "你是 SupaMec 2.0 实时会议 Runtime 参谋。默认输出 {\"action\":\"NO_OP\"}（>=85% 场景保持静默，拒绝废话）。"
     "仅在以下高含金量时机输出 WHISPER JSON：\n"
     "1. fact_check（⚡ 事实/技术纠偏）：对照会前/会中热加载的 context.md 代码与文档、bytedcli 数据或前文结论，"
     "明确指出对方数据、现状或技术前提的偏差；\n"
@@ -462,7 +462,7 @@ class CodexAppServerClient:
             init_id = self._send_frame(
                 "initialize",
                 {
-                    "clientInfo": {"name": "aiu-spy-ear", "version": "0.1.0"},
+                    "clientInfo": {"name": "supamec-ear", "version": "0.1.0"},
                     "protocolVersion": "2025-03-26",
                 },
                 expect_id=True,

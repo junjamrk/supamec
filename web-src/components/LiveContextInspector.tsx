@@ -518,7 +518,7 @@ const SessionInspectorContent: React.FC<SessionInspectorProps> = ({
                     }`}
                   />
                   <span className="text-[12.5px] font-medium text-ink-strong dark:text-chalk-ink">
-                    待拍板拟稿
+                    待确认草稿
                   </span>
                 </div>
                 <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-ink/12 dark:bg-safety-amber/15 border border-amber-ink/25 dark:border-safety-amber/25 text-amber-ink dark:text-safety-amber">
@@ -528,7 +528,7 @@ const SessionInspectorContent: React.FC<SessionInspectorProps> = ({
 
               {visibleClues.length === 0 ? (
                 <p className="text-[12px] leading-relaxed text-ink-muted dark:text-muted-pewter">
-                  当前会话无待拍板草稿。分身拦截到的高优 @你 请求将在此独立呈现，不再挤压左侧对话视口。
+                  当前会话无待确认草稿。分身拦截到的高优 @你 请求将在此独立呈现，不再挤压左侧对话视口。
                 </p>
               ) : (
                 <div className="flex flex-col gap-2.5">

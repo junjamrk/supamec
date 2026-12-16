@@ -69,7 +69,7 @@ export interface GBrainAdapterOptions {
   embedderMode?: string
 }
 
-const SENSITIVE_ENV_PREFIXES = ['AIU_CORE_TOKEN', 'OPENAI_', 'ANTHROPIC_', 'FEISHU_', 'LARK_', 'GITHUB_TOKEN', 'AWS_']
+const SENSITIVE_ENV_PREFIXES = ['SUPAMEC_CORE_TOKEN', 'OPENAI_', 'ANTHROPIC_', 'FEISHU_', 'LARK_', 'GITHUB_TOKEN', 'AWS_']
 
 function sanitizedOfflineChildEnv(extra: Record<string, string> = {}): Record<string, string> {
   const clean: Record<string, string> = {}
@@ -81,7 +81,7 @@ function sanitizedOfflineChildEnv(extra: Record<string, string> = {}): Record<st
   return {
     ...clean,
     ...extra,
-    AIU_NETWORK_DISABLED: '1',
+    SUPAMEC_NETWORK_DISABLED: '1',
     NO_PROXY: '*',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_GLOBAL: '/dev/null',

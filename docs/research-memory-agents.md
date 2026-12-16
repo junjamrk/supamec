@@ -1,9 +1,9 @@
-# AIU-SPY 记忆系统深度调研：Letta × Dream × GBrain × Zep/Mem0/Honcho… → 融合超越设计
+# SupaMec 记忆系统深度调研：Letta × Dream × GBrain × Zep/Mem0/Honcho… → 融合超越设计
 
-> 调研日期：2026-12-01　｜　对象：一位字节跳动工程师的本地优先"数字分身"（TypeScript 引擎 + SQLite + `~/.aiu-spy/memory/` Markdown + Codex）
+> 调研日期：2026-12-01　｜　对象：一位字节跳动工程师的本地优先"数字分身"（TypeScript 引擎 + SQLite + `~/.supamec/memory/` Markdown + Codex）
 > 范围：通用 agent / 个人记忆（**不含**代码工具记忆，那部分由另一份调研负责）；GBrain 只写 `research-v5-ux-gbrain-voice.md` 第二节之外的新内容。
 > 方法：一手来源（官方仓库源码、官方文档、arXiv 论文）。Letta、GBrain、Dream 部分由本人直接阅读源码/文档；框架、产品、基准三部分由并行子调研阅读一手来源后汇总，其中关键结论（Mem0 v3 ADD-only、Honcho `DreamSettings`、Anthropic Dreams、Claude.ai 背景审阅、Orca tidy-up 常量、OpenClaw dreaming 阶段/权重/护栏、LongMemEval-V2/MEMTRACK/LoCoMo-Plus 的存在与定位）已由本人二次抽查。
-> **标记约定**：正文中带链接的陈述默认为【事实】（来自所链接的一手来源）；**【推断】**= 本人分析或外推；**【设计】**= 对 aiu-spy 的提案。所有评测数字均为来源方**自报**，口径不同、不可直接横比。
+> **标记约定**：正文中带链接的陈述默认为【事实】（来自所链接的一手来源）；**【推断】**= 本人分析或外推；**【设计】**= 对 supamec 的提案。所有评测数字均为来源方**自报**，口径不同、不可直接横比。
 
 ---
 
@@ -20,9 +20,9 @@
 
 ---
 
-## 一、aiu-spy 记忆现状（基线，≤10 行）
+## 一、supamec 记忆现状（基线，≤10 行）
 
-1. `engine/src/memory.ts`：`~/.aiu-spy/memory/` 下 10 个固定 Markdown 文件（`SOUL / CODING_SOUL / USER / CONTACTS / REPOS / ROUTINES / MEMORY / AUTONOMY / WATCHERS / KNOWLEDGE_INDEX.md`），`appendBullet` 追加式写入；`search()` 是对全部行的 JS 子串打分线性扫描；`buildCompactContext(900)` 把每个文件**截断前 900 字**拼进 twin 提示词（`twin.ts:1895/3560`）。
+1. `engine/src/memory.ts`：`~/.supamec/memory/` 下 10 个固定 Markdown 文件（`SOUL / CODING_SOUL / USER / CONTACTS / REPOS / ROUTINES / MEMORY / AUTONOMY / WATCHERS / KNOWLEDGE_INDEX.md`），`appendBullet` 追加式写入；`search()` 是对全部行的 JS 子串打分线性扫描；`buildCompactContext(900)` 把每个文件**截断前 900 字**拼进 twin 提示词（`twin.ts:1895/3560`）。
 2. `engine/src/knowledge.ts` + `db.ts`：`knowledge_sources / knowledge_nodes(PageIndex 树) / knowledge_facts(valid_from, expired_at, superseded_by, trust_tier) / knowledge_links / knowledge_nodes_fts(fts5, tokenize='unicode61')`；`checkMemoryWriteGate` 只拦"external_untrusted 写受保护行为文件 / 覆盖 user_confirmed 事实"两条。
 3. `engine/skills/memory-ingest/SKILL.md`：DeepWiki × PageIndex × Karpathy LLM Wiki 风格的"文档/仓库 → 结构化 wiki"提炼技能（含 Anti-Boilerplate、锚点输出格式）。
 4. **缺口**：没有实体页（人/模块/决策），没有事件时间线，没有承诺/open-loop 台账（`commitment` 仅是外发红线类别 + 18:00 例程里让 LLM 临时检查），没有离线整理（dream），没有评测；`unicode61` 分词对无空格中文基本按整段成词，中文召回差【推断，基于 SQLite FTS5 分词规则】。
@@ -62,7 +62,7 @@
 - **Core memory 写作哲学（与 GBrain 截然不同，值得注意）**：core 是"agent 的工作模型/原则"，不是规则日志——"纠正是证据，去锐化已有原则而非追加新规则"；"多条规则同因时合并为一条原则并删除旧条"；**core 里不写出处（名字、日期、引用），出处放 commit message**；"只从模式或明确指令更新，不从单个模糊事件更新"；"能廉价重新推导的内容（文件内容、当前状态、近期活动）不写"。Deferred memory 也**不存对话历史里能查到的东西**，只存"从经验中派生的知识"。
 - **Context Constitution**（<https://github.com/letta-ai/context-constitution>）三条原则：System Prompt Learning（token 空间学习、增量且审慎）、Progressive Disclosure（常驻索引、按需加载、用后释放）、Efficiency（频繁更新的记忆放 system prompt 末尾以减少 cache 失效；"3 月 3 日我和 Sarah 写文档"这种能从消息检索得到的不要存，但可以存"3 月 3 日 2–3pm 的交互是排查线上崩溃的参考"这种**索引型指针**）。
 
-### 2.4 对 aiu-spy 的取舍
+### 2.4 对 supamec 的取舍
 - **偷**：①主对话路径不写记忆、由后台更强模型整理（sleep-time 分工）；②core / deferred 二分 + 根索引路标（progressive disclosure）；③git 版本化所有记忆改动 + worktree 隔离 dream；④行为类记忆写成"原则 + 对比例子"，出处进提交日志；⑤"能从原始证据检索到的就不复制成记忆"。
 - **不足**【推断】：Letta 的 dream **直接改记忆、不经用户、不做引文校验**（"Agent reviews before applying" 仍是 agent 自审）；无双时态事实、无实体解析、无承诺台账；核心面向编码 agent 的"如何做事"学习，而不是"世界状态"（谁负责什么、何时承诺了什么）。对工作分身而言，**世界状态记忆**比 Letta 擅长的**行为记忆**更关键。
 
@@ -84,7 +84,7 @@
 | **Orca Tidy-up** | 本地 03:00–08:00，仅在有新聊天的日子后；≤10 分钟 | 带稳定行引用的 MEMORY.md + 主题文件 + 近期聊天 | 只有 merge / retire / demote（**无新增、无改写**） | MEMORY.md + archive | 本人规则/"always/never"/无日期行受保护；≤25% 损失；14 天回加防护；Undo |
 | **ChatGPT** | 未公开 | 记忆 + 历史 | top-of-mind / background 分层；2026-06 起自动更新以减少过时/矛盾 | 记忆 | pin/unpin、版本恢复；Pulse 夜间只产出简报卡 |
 
-**从这些设计中提炼的"好 dream"六要素**【推断】：①**有触发阈值与最小间隔**（Honcho 50/60min/8h、Letta step-count、OpenClaw 03:00）；②**模型提议操作、代码执行**（OpenClaw、Orca、Zep）；③**损失上限 + 受保护内容**（Orca/OpenClaw 25%、本人规则不可动）；④**写前溯源闸门 + 写后引文校验**（OpenClaw taint、GBrain quote_verify、Honcho source_ids 必填）；⑤**可回滚**（Letta git、Anthropic copy-on-write、OpenClaw 旧版快照、GBrain/Orca undo）；⑥**人看得到昨晚改了什么**（GBrain morning note、OpenClaw DREAMS.md）。**没有一个系统把 dream 与评测门控挂钩**——这是 aiu-spy 可以超越的点。
+**从这些设计中提炼的"好 dream"六要素**【推断】：①**有触发阈值与最小间隔**（Honcho 50/60min/8h、Letta step-count、OpenClaw 03:00）；②**模型提议操作、代码执行**（OpenClaw、Orca、Zep）；③**损失上限 + 受保护内容**（Orca/OpenClaw 25%、本人规则不可动）；④**写前溯源闸门 + 写后引文校验**（OpenClaw taint、GBrain quote_verify、Honcho source_ids 必填）；⑤**可回滚**（Letta git、Anthropic copy-on-write、OpenClaw 旧版快照、GBrain/Orca undo）；⑥**人看得到昨晚改了什么**（GBrain morning note、OpenClaw DREAMS.md）。**没有一个系统把 dream 与评测门控挂钩**——这是 supamec 可以超越的点。
 
 ---
 
@@ -110,7 +110,7 @@
 ### 4.4 实体解析：人名永不自动合并
 - 2026-11-20 预注册对比（2,106 个合成页、含"回收的登录名 / 贴错人的 LinkedIn / 声明 ID 拼写错误"等难例）：GBrain 自动层把 **7.38%** 的"不同人"对合并了（公司为 0%）；LLM 匹配器 claude-opus-5-5 / particle-1 / gpt-6.2-sol 误合并人为 **30.7% / 47.5% / 48.8%**；"每一个被测记忆系统在每个设置下都误合并了不同实体（人 44%–80%）"；调好的 Splink 概率匹配做"建议"最好。决定：**人的自动合并层保持为空，只出建议、逐条由人确认并展示差异（雇主/城市/日期）**（<https://github.com/garrytan/gbrain/blob/master/docs/research/2026-11-20-entity-dedupe-head-to-head.md>）。
 
-### 4.5 Open-Loop Engine（承诺/待回复台账）——与 aiu-spy 的"主动发现"最相关
+### 4.5 Open-Loop Engine（承诺/待回复台账）——与 supamec 的"主动发现"最相关
 来源 <https://github.com/garrytan/gbrain/blob/master/docs/guides/open-loops.md>：
 - 目标原话："Here are the three people waiting on you, what you promised, and the context needed to respond."（`gbrain waiting`）
 - **两个检测器**：①**确定性线程状态机**（零 LLM、常开）：最后一条实质消息是对方的、你在收件人、≥24h 未回 → `unanswered_inbound`；最后是你的且含问题、≥72h 未回 → `unanswered_outbound`；**回复落地即自动关闭**（"Thanks!/Got it" 这类纯致谢**不算回答**，"Will do" 算）；计时从"上次轮转后最早未答消息"起算，催促不重置时钟；窗口内用 **grace hold** 到点复查。②**LLM 承诺抽取器**：每线程一次调用，抽取带方向（`commitment_owed_by_me` 等）、对手方、截止日期、**原文引用**的承诺和待决事项；**一次抽取三种投影**：`open_loops` 行 + `facts(kind=commitment)` 行 + 线程页→人物页的类型边（`owes_to / awaiting_reply_from`）。
@@ -288,7 +288,7 @@
 
 ---
 
-## 九、融合超越设计：aiu-spy 记忆系统 v1（"Evidence-first, Slot-keyed, Loop-driven, Eval-gated"）
+## 九、融合超越设计：supamec 记忆系统 v1（"Evidence-first, Slot-keyed, Loop-driven, Eval-gated"）
 
 > 本节全部是**设计提案**（【推断/设计】），每个思想标注"来自谁"和"我们超越在哪"。依据的事实见前文各节。
 
@@ -308,11 +308,11 @@
 
 | 类型 | 例子 | 真源（source of truth） | 人可浏览？ | 索引 | 如何进入 prompt | 谁能写 |
 |---|---|---|---|---|---|---|
-| **E 原始证据**（episodic raw / Letta 的 recall memory） | 飞书消息（含 `root_id/parent_id/thread_id`）、文档版本快照、会议转写、MR/Meego 事件、本地 git、`~/.codex` 会话摘要 | **SQLite `evidence`**（append-only，`(source_kind, external_id)` 幂等）；大正文存 `~/.aiu-spy/blobs/<sha>` | 否（UI 只显示引用卡 + 飞书深链） | FTS5（CJK bigram 影子列）+ 可选 `sqlite-vec` | 仅 Q&A 检索命中时，以**整段线程/整场会议片段**注入（GBrain：片段包比全会话差 8pt） | 仅 sensors（确定性） |
+| **E 原始证据**（episodic raw / Letta 的 recall memory） | 飞书消息（含 `root_id/parent_id/thread_id`）、文档版本快照、会议转写、MR/Meego 事件、本地 git、`~/.codex` 会话摘要 | **SQLite `evidence`**（append-only，`(source_kind, external_id)` 幂等）；大正文存 `~/.supamec/blobs/<sha>` | 否（UI 只显示引用卡 + 飞书深链） | FTS5（CJK bigram 影子列）+ 可选 `sqlite-vec` | 仅 Q&A 检索命中时，以**整段线程/整场会议片段**注入（GBrain：片段包比全会话差 8pt） | 仅 sensors（确定性） |
 | **P 指针证据**（大群 T2 未被引用的消息） | 300 人群里的闲聊 | SQLite `evidence_stub`（只存 msg_id、chat、时间、发送者、64 字预览、关键词命中） | 否 | 关键词/模块别名 | 不注入；被引用时用 `lark-cli` 回源拉全文升级为 E | sensors |
 | **Ep 情节** | 一个话题串 / 一场会议的一个议题段 / 一个 MR 评审回合 | SQLite `episodes`（证据分组 + 参与者 + 时间范围 + 一句摘要） | 作为实体页时间线条目 | FTS + vec（摘要 + **fact-augmented key**，LongMemEval +9.4% recall） | Q&A 检索单元 | extractor |
 | **C 原子声明**（semantic, bi-temporal） | "张三 负责 `payment-sdk`（自 2026-09-03）"、"v2.3 发布日=12-15"、"我答应周五前给方案" | **SQLite `claims`** | 经实体页 Facts 表投影 | 槽位键 `(subject, predicate, qualifier)` + FTS | Q&A：按 as-of 过滤后的有效声明；主动：实体卡里的关键声明 | extractor → reconciler；用户确认 |
-| **Ent 实体页** | `people/` `modules/` `projects/` `repos/` `decisions/` `me.md` | **Markdown（git 仓库 `~/.aiu-spy/memory/`）**：frontmatter + compiled truth（LLM 写、逐句引用 claim）+ Facts 表 + Open threads + Timeline（确定性投影） | **是**（Obsidian 兼容，用户可改） | 不单独索引（由 C/Ep 支撑） | **实体卡** = compiled truth 首段 ≤400 字 + 关键声明 + 未结 loop | dream 渲染；用户编辑 → 回流为 `user_confirmed` claims |
+| **Ent 实体页** | `people/` `modules/` `projects/` `repos/` `decisions/` `me.md` | **Markdown（git 仓库 `~/.supamec/memory/`）**：frontmatter + compiled truth（LLM 写、逐句引用 claim）+ Facts 表 + Open threads + Timeline（确定性投影） | **是**（Obsidian 兼容，用户可改） | 不单独索引（由 C/Ep 支撑） | **实体卡** = compiled truth 首段 ≤400 字 + 关键声明 + 未结 loop | dream 渲染；用户编辑 → 回流为 `user_confirmed` claims |
 | **L 承诺 / 开环**（prospective） | 我欠 A 的方案、等 B 回复、MR 等我 review、会议 action item、别人答应我的 | **SQLite `loops`**（状态机） | 工作台"追踪中" + 早报 + 实体页 Open threads 段 | `(status, due_at)`、`counterparty` | **主动处理必带**（按紧迫度 Top-K） | 确定性检测器 + LLM 抽取器 + 用户 |
 | **R 程序性 / 行为** | SOUL、AUTONOMY、回复风格、委派红线、"周报怎么写" | **Markdown（git）**，Letta 式"原则 + 对比例子"，出处写在提交日志 | 是 | 无 | **常驻 core**（硬预算） | **只有用户批准的 proposal**；外部内容永不可写 |
 | **U 用户模型 / 他人模型**（ToM） | 我的模块所有权、我的偏好；"李四喜欢先给结论" | claims（`kind=preference/trait/ownership`，带 `holder`）→ 摘要投影到 `me.md` / `people/*.md` 的"如何协作"段 | 是 | — | core（我）+ 实体卡（对方） | dream 提议；用户确认后升权 |
@@ -467,7 +467,7 @@ sensors ──► ①准入分级 ──► ②证据落库(幂等) ──► �
 
 ### 9.7 评测工具（Eval harness）
 
-- **题库**：`~/.aiu-spy/memory/evals/questions.yaml`，30–50 题，字段：`id, question, as_of, gold_answer, alt_answers, gold_evidence_ids[], category, answerable, split(dev|heldout)`。
+- **题库**：`~/.supamec/memory/evals/questions.yaml`，30–50 题，字段：`id, question, as_of, gold_answer, alt_answers, gold_evidence_ids[], category, answerable, split(dev|heldout)`。
 - **类别配比**（依据基准调研的失败模式排序）：知识更新 15%、跨源聚合 15%、时间推理 15%、单点事实 15%、弃答/错误前提 12%、归属（谁说的/谁承诺的）10%、偏好/流程 10%、"分身自己做过什么" 8%；另设 **主动发现子集**：回放过去某一天的证据流，检查应出现的 loops/模块讨论是否被发现（MEMTRACK 式，查全率+查准率）。
 - **判分**：答对 = 严格判官判对 **且** 至少一个引用 ∈ gold_evidence（或引用片段被校验支持答案）**且** 无引用与答案矛盾；弃答题：只有弃答才算对、可答题弃答算错；判官提示按类别写死，并用"故意错但沾边"的答案做判官校准（LoCoMo 审计：宽松判官接受了 62.81% 的错误答案）。
 - **分层指标**（HaluMem 教训：问答错误常源于抽取/更新阶段）：抽取召回（gold 声明是否被抽出）、对账正确率（应取代是否取代）、检索 recall@k（gold evidence 是否被召回）、端到端答对率、主动发现查全/查准。

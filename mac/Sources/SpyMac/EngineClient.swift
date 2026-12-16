@@ -2511,7 +2511,7 @@ final class EngineClient: Sendable {
 
     init(baseURLString: String? = nil) {
         let raw = baseURLString
-            ?? ProcessInfo.processInfo.environment["AIU_SPY_URL"]
+            ?? ProcessInfo.processInfo.environment["SUPAMEC_URL"]
             ?? "http://127.0.0.1:7788"
         self.baseURL = URL(string: raw) ?? URL(string: "http://127.0.0.1:7788")!
         let config = URLSessionConfiguration.default

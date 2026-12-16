@@ -1,11 +1,11 @@
 #!/bin/bash
 # One-command monorepo launcher: starts Super Agent Core v2 daemon (if not already healthy)
-# and launches the native SwiftUI `Pachat Core.app` connected over loopback HTTP.
+# and launches the native SwiftUI `SupaMec.app` connected over loopback HTTP.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PORT="${AIU_CORE_PORT:-8766}"
-STATE_DIR="${AIU_STATE_DIR:-$HOME/.aiu-spy/v2}"
+PORT="${SUPAMEC_CORE_PORT:-8766}"
+STATE_DIR="${SUPAMEC_STATE_DIR:-$HOME/.supamec/v2}"
 MODE_FLAG="--observe-only"
 REBUILD=0
 BUILD_CONFIG="--debug"
@@ -44,7 +44,7 @@ while [[ $# -gt 0 ]]; do
 Usage: dev-desktop.sh [--port <port>] [--state-dir <dir>] [--observe-only|--live] [--rebuild] [--release]
 
 Default port: 8766
-Default state dir: ~/.aiu-spy/v2
+Default state dir: ~/.supamec/v2
 Default outbound mode: --observe-only (fail-closed)
 EOF
       exit 0
@@ -56,10 +56,10 @@ EOF
   esac
 done
 
-APP_BIN="$REPO_ROOT/dist/Pachat Core.app/Contents/MacOS/PachatCore"
+APP_BIN="$REPO_ROOT/dist/SupaMec.app/Contents/MacOS/SupaMecCore"
 if [[ "$REBUILD" -eq 1 || ! -x "$APP_BIN" ]]; then
-  echo "[dev-desktop] Building native Pachat Core.app ($BUILD_CONFIG)..."
-  bash "$REPO_ROOT/clients/pachat-lark/scripts/build-app.sh" "$BUILD_CONFIG" --out "$REPO_ROOT/dist"
+  echo "[dev-desktop] Building native SupaMec.app ($BUILD_CONFIG)..."
+  bash "$REPO_ROOT/clients/supamec-mac/scripts/build-app.sh" "$BUILD_CONFIG" --out "$REPO_ROOT/dist"
 fi
 
 CORE_URL="http://127.0.0.1:${PORT}"
@@ -103,14 +103,14 @@ else
   echo "[dev-desktop] Reusing healthy Core daemon at ${CORE_URL}."
 fi
 
-TOKEN="${AIU_CORE_TOKEN:-}"
+TOKEN="${SUPAMEC_CORE_TOKEN:-}"
 if [[ -z "$TOKEN" && -f "$STATE_DIR/api-token" ]]; then
   TOKEN=$(tr -d '\r\n' < "$STATE_DIR/api-token")
 fi
 if [[ -z "$TOKEN" ]]; then
-  echo "[dev-desktop] ERROR: AIU_CORE_TOKEN is unset and $STATE_DIR/api-token was not found." >&2
+  echo "[dev-desktop] ERROR: SUPAMEC_CORE_TOKEN is unset and $STATE_DIR/api-token was not found." >&2
   exit 1
 fi
 
-echo "[dev-desktop] Launching Pachat Core.app connected to ${CORE_URL}..."
-AIU_CORE_TOKEN="$TOKEN" "$APP_BIN" --core "$CORE_URL"
+echo "[dev-desktop] Launching SupaMec.app connected to ${CORE_URL}..."
+SUPAMEC_CORE_TOKEN="$TOKEN" "$APP_BIN" --core "$CORE_URL"

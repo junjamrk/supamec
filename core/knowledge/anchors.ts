@@ -1,12 +1,15 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { promisify } from 'node:util'
 import type { Store } from '../storage/store.ts'
 import type { KbAnchorRecord, KbAnchorStatus } from '../storage/super-agent.ts'
 import { ensureMemoryV3Schema } from './claims-store.ts'
 import type { BrainKind } from './trust.ts'
+
+const execFileAsync = promisify(execFile)
 
 export interface ParsedCodeAnchor {
   repo: string
@@ -162,18 +165,59 @@ function findSymbolLineWindow(lines: readonly string[], symbol: string, expected
   return null
 }
 
-/**
- * Attempts to resolve a moved/renamed file path via `git log -M --diff-filter=R` & `--follow` with strict Git env isolation.
- */
-function findRenamedPathViaGit(workspaceRoot: string, oldRelPath: string): string | null {
-  if (!existsSync(resolve(workspaceRoot, '.git'))) return null
-  const gitEnv = {
-    ...process.env,
+function anchorGitEnv(): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith('GIT_')) continue
+    clean[k] = v
+  }
+  return {
+    ...clean,
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
     NO_PROXY: '*',
   }
+}
+
+function parseRenameMapFromLog(renameOut: string): Map<string, string> {
+  const renameLines = renameOut.split(/\r?\n/u).map(l => l.trim()).filter(Boolean)
+  const forwardMap = new Map<string, string>()
+  for (const line of renameLines.reverse()) {
+    const parts = line.split(/\t+/u)
+    if (parts.length >= 3 && parts[0]!.startsWith('R')) {
+      const fromPath = parts[1]!.trim()
+      const toPath = parts[2]!.trim()
+      forwardMap.set(fromPath, toPath)
+    }
+  }
+  return forwardMap
+}
+
+function resolveFromRenameMap(forwardMap: ReadonlyMap<string, string>, workspaceRoot: string, oldRelPath: string): string | null {
+  let cur = oldRelPath
+  const visited = new Set<string>([cur])
+  while (forwardMap.has(cur)) {
+    const next = forwardMap.get(cur)!
+    if (visited.has(next)) break
+    visited.add(next)
+    cur = next
+  }
+  if (cur !== oldRelPath) {
+    const resolved = safeWorkspaceFile(workspaceRoot, cur)
+    if (resolved && existsSync(resolved)) {
+      return cur
+    }
+  }
+  return null
+}
+
+/**
+ * Attempts to resolve a moved/renamed file path via `git log -M --diff-filter=R` & `--follow` with strict Git env isolation.
+ */
+function findRenamedPathViaGit(workspaceRoot: string, oldRelPath: string): string | null {
+  if (!existsSync(resolve(workspaceRoot, '.git'))) return null
+  const gitEnv = anchorGitEnv()
   try {
     // Walk rename history from newest commit to oldest to follow oldRelPath -> current path
     const renameOut = execFileSync(
@@ -181,31 +225,9 @@ function findRenamedPathViaGit(workspaceRoot: string, oldRelPath: string): strin
       ['-C', workspaceRoot, 'log', '-M', '--diff-filter=R', '--name-status', '--pretty=format:', '-n', '100'],
       { encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] },
     )
-    const renameLines = renameOut.split(/\r?\n/u).map(l => l.trim()).filter(Boolean)
-    // Reverse so we follow chronological renames forward: old -> intermediate -> current
-    const forwardMap = new Map<string, string>()
-    for (const line of renameLines.reverse()) {
-      const parts = line.split(/\t+/u)
-      if (parts.length >= 3 && parts[0]!.startsWith('R')) {
-        const fromPath = parts[1]!.trim()
-        const toPath = parts[2]!.trim()
-        forwardMap.set(fromPath, toPath)
-      }
-    }
-    let cur = oldRelPath
-    const visited = new Set<string>([cur])
-    while (forwardMap.has(cur)) {
-      const next = forwardMap.get(cur)!
-      if (visited.has(next)) break
-      visited.add(next)
-      cur = next
-    }
-    if (cur !== oldRelPath) {
-      const resolved = safeWorkspaceFile(workspaceRoot, cur)
-      if (resolved && existsSync(resolved)) {
-        return cur
-      }
-    }
+    const forwardMap = parseRenameMapFromLog(renameOut)
+    const mapped = resolveFromRenameMap(forwardMap, workspaceRoot, oldRelPath)
+    if (mapped) return mapped
 
     const out = execFileSync(
       'git',
@@ -224,6 +246,33 @@ function findRenamedPathViaGit(workspaceRoot: string, oldRelPath: string): strin
     }
   } catch {
     // Fallback cleanly if repo has no commit history for that file
+  }
+  return null
+}
+
+async function findRenamedPathViaGitAsync(workspaceRoot: string, oldRelPath: string): Promise<string | null> {
+  if (!existsSync(resolve(workspaceRoot, '.git'))) return null
+  const gitEnv = anchorGitEnv()
+  try {
+    const { stdout: renameOut } = await execFileAsync(
+      'git',
+      ['-C', workspaceRoot, 'log', '-M', '--diff-filter=R', '--name-status', '--pretty=format:', '-n', '100'],
+      { encoding: 'utf8', env: gitEnv, timeout: 5_000 },
+    )
+    const mapped = resolveFromRenameMap(parseRenameMapFromLog(renameOut), workspaceRoot, oldRelPath)
+    if (mapped) return mapped
+
+    const { stdout: followOut } = await execFileAsync(
+      'git',
+      ['-C', workspaceRoot, 'log', '--follow', '--name-only', '--pretty=format:', '-n', '5', '--', oldRelPath],
+      { encoding: 'utf8', env: gitEnv, timeout: 5_000 },
+    )
+    for (const candidate of followOut.split(/\r?\n/u).map(s => s.trim()).filter(Boolean)) {
+      const resolved = safeWorkspaceFile(workspaceRoot, candidate)
+      if (resolved && existsSync(resolved)) return candidate
+    }
+  } catch {
+    // Fallback cleanly
   }
   return null
 }
@@ -457,6 +506,56 @@ export class AnchorIndex {
   }
 
   /**
+   * Fast query-path check (<1ms) reading cached SQLite `kb_anchors_v2` without spawning `git log -M`.
+   * Checks `existsSync` + line hash when `workspaceRoot` is supplied; defers git rename healing to background L1/watcher.
+   */
+  verifyFastCached(
+    owner: string,
+    anchorId: string,
+    opts: { workspaceRoot?: string, nowMs?: number } = {},
+  ): VerifyAnchorResult | null {
+    if (!opts.workspaceRoot) {
+      const v2 = this.getV2Anchor(owner, anchorId)
+      const legacy = this.store.superAgent.getKbAnchor(owner, anchorId)
+      if (!legacy) return null
+      return {
+        anchor: legacy,
+        ...(v2 ? { v2Anchor: v2 } : {}),
+        status: v2?.verifyStatus ?? legacy.status,
+        reason: 'cached_sqlite_v2',
+      }
+    }
+    return this.verifyAndHeal(owner, anchorId, {
+      workspaceRoot: opts.workspaceRoot,
+      nowMs: opts.nowMs,
+      allowGitRenameHeal: false,
+    })
+  }
+
+  /**
+   * Background / L1 / watcher asynchronous rename healing via `git log -M --diff-filter=R`.
+   */
+  async healStaleAnchorsAsync(
+    owner: string,
+    opts: { workspaceRoot: string, brain?: BrainKind, nowMs?: number },
+  ): Promise<VerifyAnchorResult[]> {
+    const candidates = this.listV2Anchors(owner, opts.brain ? { brain: opts.brain } : {})
+    const results: VerifyAnchorResult[] = []
+    for (const v2 of candidates) {
+      const fullPath = safeWorkspaceFile(opts.workspaceRoot, v2.filePath)
+      if (!fullPath || !existsSync(fullPath)) {
+        await findRenamedPathViaGitAsync(opts.workspaceRoot, v2.filePath)
+      }
+      results.push(this.verifyAndHeal(owner, v2.anchorId, {
+        workspaceRoot: opts.workspaceRoot,
+        nowMs: opts.nowMs,
+        allowGitRenameHeal: true,
+      }))
+    }
+    return results
+  }
+
+  /**
    * JIT `body_hash` verification and self-healing against live workspace files (`kb_anchors_v2` + `kb_anchors`):
    * - `verified`: hash matches at target line range
    * - `healed`: lines shifted or file renamed (`git log --follow`), matching hash or symbol_id located; anchor auto-heals
@@ -466,7 +565,7 @@ export class AnchorIndex {
   verifyAndHeal(
     owner: string,
     anchorId: string,
-    opts: { workspaceRoot: string, nowMs?: number },
+    opts: { workspaceRoot: string, nowMs?: number, allowGitRenameHeal?: boolean },
   ): VerifyAnchorResult {
     const anchor = this.store.superAgent.getKbAnchor(owner, anchorId)
     if (!anchor) {
@@ -489,7 +588,7 @@ export class AnchorIndex {
     let fullPath = safeWorkspaceFile(opts.workspaceRoot, activeFilePath)
     let renamedFromMissing = false
 
-    if (!fullPath || !existsSync(fullPath)) {
+    if ((!fullPath || !existsSync(fullPath)) && opts.allowGitRenameHeal !== false) {
       const followed = findRenamedPathViaGit(opts.workspaceRoot, parsed.filePath)
       if (followed) {
         activeFilePath = followed

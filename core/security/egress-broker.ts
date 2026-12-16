@@ -1,16 +1,16 @@
+import { createSign, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto'
 import { lookup as dnsLookupCallback } from 'node:dns'
-import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import http, { type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import https from 'node:https'
 import net, { isIP, type Socket } from 'node:net'
-import { dirname, resolve } from 'node:path'
-import { duplexPair, type Duplex } from 'node:stream'
-import {
-  FEISHU_DOMAIN_EXCLUSIONS,
-  INTERNAL_DOMAIN_EXCLUSIONS,
-} from '../runtime/sandbox.ts'
+import { dirname, join, resolve } from 'node:path'
+import { duplexPair, type Duplex, type Readable } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
+import tls from 'node:tls'
 import {
   extractSessionTokenFromHeaders,
+  SESSION_TOKEN_PREFIX,
   verifySessionToken,
   type SessionTokenClaims,
 } from './session-token.ts'
@@ -49,16 +49,19 @@ export interface UpstreamForwardRequest {
   headers: Record<string, string | string[]>
   body: Buffer
   claims?: SessionTokenClaims
+  pinnedIps?: readonly string[]
+  pinnedIp?: string
 }
 
 export interface UpstreamForwardResponse {
   statusCode: number
   headers?: Record<string, string | string[]>
   body: Buffer | string
+  stream?: Readable
 }
 
 export type UpstreamHandler = (req: UpstreamForwardRequest) => Promise<UpstreamForwardResponse>
-export type ConnectTunnelHandler = (host: string, port: number) => Promise<Duplex>
+export type ConnectTunnelHandler = (host: string, port: number, pinnedIps?: readonly string[]) => Promise<Duplex>
 export type DnsResolver = (hostname: string) => Promise<string[]>
 
 export interface EgressAuditEntry {
@@ -75,13 +78,21 @@ export interface EgressAuditEntry {
   owner?: string
   credentialInjected: boolean
   credentialRuleId?: string
+  pinnedIp?: string
 }
 
 export interface EgressBrokerOptions {
   socketPath: string
   allowedDomains: readonly string[]
   packAuthorizedDomains?: readonly string[]
+  isolatedDomainExclusions?: readonly string[]
   deniedDomains?: readonly string[]
+  allowedConnectPorts?: readonly number[]
+  listenHost?: string
+  listenPort?: number
+  tlsMitm?: boolean | 'credentials_only'
+  requireSniMatch?: boolean
+  caCertDir?: string
   vault?: SecretVault
   credentialProvider?: CredentialProvider
   credentialRules?: readonly CredentialRule[]
@@ -94,22 +105,25 @@ export interface EgressBrokerOptions {
   checkDnsPrivateIp?: boolean
   requestTimeoutMs?: number
   maxBodyBytes?: number
+  maxResponseBytes?: number
   maxAuditEntries?: number
 }
 
 const DEFAULT_MAX_BODY_BYTES = 8 * 1024 * 1024
+const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_AUDIT_ENTRIES = 1_000
+const MAX_LEAF_CERT_CACHE = 256
 
 const ALWAYS_STRIPPED_PROXY_HEADERS = new Set<string>([
   'proxy-authorization',
   'proxy-connection',
-  'x-aiu-session-token',
-  'x-aiu-credential-placeholder',
-  'x-aiu-source',
-  'x-aiu-provenance',
-  'x-aiu-untrusted',
-  'x-aiu-agent-session',
+  'x-supamec-session-token',
+  'x-supamec-credential-placeholder',
+  'x-supamec-source',
+  'x-supamec-provenance',
+  'x-supamec-untrusted',
+  'x-supamec-agent-session',
   'connection',
   'keep-alive',
   'transfer-encoding',
@@ -387,6 +401,310 @@ function scrubSecrets(text: string, secrets: readonly string[]): string {
   return out
 }
 
+function scrubHeaderRecord(
+  headers: Record<string, string | string[]>,
+  secrets: readonly string[],
+): Record<string, string | string[]> {
+  if (secrets.length === 0) return headers
+  const out: Record<string, string | string[]> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (Array.isArray(v)) {
+      out[k] = v.map((item) => scrubSecrets(item, secrets))
+    } else {
+      out[k] = scrubSecrets(v, secrets)
+    }
+  }
+  return out
+}
+
+function isBinaryOrCompressedResponse(
+  headers: Record<string, string | string[]> | undefined,
+): boolean {
+  if (!headers) return false
+  const rawEncoding = headerAsString(headers['content-encoding'] ?? headers['Content-Encoding'])
+  if (rawEncoding && rawEncoding.trim().toLowerCase() !== 'identity' && rawEncoding.trim() !== '') {
+    return true
+  }
+  const rawCt = headerAsString(headers['content-type'] ?? headers['Content-Type'])
+  if (!rawCt) return false
+  const mime = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? ''
+  if (!mime) return false
+  if (mime.startsWith('text/')) return false
+  if (
+    mime === 'application/json'
+    || mime.endsWith('+json')
+    || mime === 'application/xml'
+    || mime.endsWith('+xml')
+    || mime === 'application/javascript'
+    || mime === 'application/ecmascript'
+    || mime === 'application/x-www-form-urlencoded'
+    || mime === 'application/graphql'
+  ) {
+    return false
+  }
+  if (
+    mime.startsWith('image/')
+    || mime.startsWith('video/')
+    || mime.startsWith('audio/')
+    || mime.startsWith('font/')
+    || mime === 'application/octet-stream'
+    || mime === 'application/pdf'
+    || mime === 'application/zip'
+    || mime === 'application/gzip'
+    || mime === 'application/x-gzip'
+    || mime === 'application/x-tar'
+    || mime === 'application/zstd'
+    || mime === 'application/wasm'
+    || mime === 'application/protobuf'
+    || mime === 'application/x-protobuf'
+    || mime === 'application/msgpack'
+  ) {
+    return true
+  }
+  return false
+}
+
+function extractSessionTokenFlexible(headers: IncomingHttpHeaders): string | undefined {
+  const fromStandard = extractSessionTokenFromHeaders(headers)
+  if (fromStandard) return fromStandard
+
+  const proxyAuth = headerAsString(headers['proxy-authorization'])?.trim()
+  if (!proxyAuth) return undefined
+  if (proxyAuth.startsWith(`${SESSION_TOKEN_PREFIX}.`)) {
+    return proxyAuth
+  }
+  if (/^basic\s+/i.test(proxyAuth)) {
+    const encoded = proxyAuth.replace(/^basic\s+/i, '').trim()
+    try {
+      const decoded = Buffer.from(encoded, 'base64').toString('utf8')
+      const colonIdx = decoded.indexOf(':')
+      if (colonIdx !== -1) {
+        const user = decoded.slice(0, colonIdx).trim()
+        const pass = decoded.slice(colonIdx + 1).trim()
+        if (pass.startsWith(`${SESSION_TOKEN_PREFIX}.`)) return pass
+        if (user.startsWith(`${SESSION_TOKEN_PREFIX}.`)) return user
+      }
+    } catch {
+      // ignore malformed Basic header
+    }
+  }
+  return undefined
+}
+
+// ---- Pure-Node In-Memory Ephemeral CA & Leaf Cert Generator ----
+
+function derLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len])
+  const bytes: number[] = []
+  let n = len
+  while (n > 0) {
+    bytes.unshift(n & 0xff)
+    n >>= 8
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes])
+}
+
+function derTag(tag: number, ...parts: Buffer[]): Buffer {
+  const body = Buffer.concat(parts)
+  return Buffer.concat([Buffer.from([tag]), derLen(body.length), body])
+}
+
+function derSeq(...parts: Buffer[]): Buffer {
+  return derTag(0x30, ...parts)
+}
+
+function derSet(...parts: Buffer[]): Buffer {
+  return derTag(0x31, ...parts)
+}
+
+function derInt(buf: Buffer): Buffer {
+  let b = buf.length === 0 ? Buffer.from([0]) : buf
+  if ((b[0]! & 0x80) !== 0) {
+    b = Buffer.concat([Buffer.from([0]), b])
+  }
+  return derTag(0x02, b)
+}
+
+function derBitStr(buf: Buffer): Buffer {
+  return derTag(0x03, Buffer.from([0]), buf)
+}
+
+function derOctet(buf: Buffer): Buffer {
+  return derTag(0x04, buf)
+}
+
+function derOid(oid: string): Buffer {
+  const parts = oid.split('.').map(Number)
+  const out = [parts[0]! * 40 + parts[1]!]
+  for (let i = 2; i < parts.length; i++) {
+    let v = parts[i]!
+    const enc = [v & 0x7f]
+    v >>= 7
+    while (v > 0) {
+      enc.unshift((v & 0x7f) | 0x80)
+      v >>= 7
+    }
+    out.push(...enc)
+  }
+  return derTag(0x06, Buffer.from(out))
+}
+
+function derUtf8(s: string): Buffer {
+  return derTag(0x0c, Buffer.from(s, 'utf8'))
+}
+
+function derUtcTime(d: Date): Buffer {
+  const p = (n: number) => String(n).padStart(2, '0')
+  const s = `${String(d.getUTCFullYear()).slice(-2)}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`
+  return derTag(0x17, Buffer.from(s, 'ascii'))
+}
+
+function derExplicit(num: number, inner: Buffer): Buffer {
+  return derTag(0xa0 | num, inner)
+}
+
+function derName(cn: string): Buffer {
+  return derSeq(derSet(derSeq(derOid('2.5.4.3'), derUtf8(cn))))
+}
+
+function toPem(der: Buffer, label: string): string {
+  const b64 = der.toString('base64').match(/.{1,64}/g)?.join('\n') ?? ''
+  return `-----BEGIN ${label}-----\n${b64}\n-----END ${label}-----\n`
+}
+
+function signX509Certificate(opts: {
+  subjectCn: string
+  issuerCn: string
+  pubKey: KeyObject
+  issuerPrivKey: KeyObject
+  isCa: boolean
+  sanHost?: string
+  validDays?: number
+}): string {
+  const spki = opts.pubKey.export({ type: 'spki', format: 'der' }) as Buffer
+  const serial = randomBytes(8)
+  serial[0] = serial[0]! & 0x7f
+  if (serial[0] === 0) serial[0] = 1
+  const now = new Date(Date.now() - 60_000)
+  const exp = new Date(Date.now() + (opts.validDays ?? 7) * 86_400_000)
+  const sigAlg = derSeq(derOid('1.2.840.10045.4.3.2')) // ecdsa-with-SHA256
+  const exts: Buffer[] = []
+  if (opts.isCa) {
+    exts.push(derSeq(derOid('2.5.29.19'), Buffer.from([0x01, 0x01, 0xff]), derOctet(derSeq(Buffer.from([0x01, 0x01, 0xff])))))
+    exts.push(derSeq(derOid('2.5.29.15'), Buffer.from([0x01, 0x01, 0xff]), derOctet(derTag(0x03, Buffer.from([1, 0x06])))))
+  } else {
+    exts.push(derSeq(derOid('2.5.29.19'), Buffer.from([0x01, 0x01, 0xff]), derOctet(derSeq())))
+    if (opts.sanHost) {
+      const ipKind = isIP(opts.sanHost)
+      const sanEntry =
+        ipKind === 4
+          ? derTag(0x87, Buffer.from(opts.sanHost.split('.').map(Number)))
+          : derTag(0x82, Buffer.from(opts.sanHost, 'ascii'))
+      exts.push(derSeq(derOid('2.5.29.17'), derOctet(derSeq(sanEntry))))
+    }
+  }
+  const tbs = derSeq(
+    derExplicit(0, derInt(Buffer.from([2]))),
+    derInt(serial),
+    sigAlg,
+    derName(opts.issuerCn),
+    derSeq(derUtcTime(now), derUtcTime(exp)),
+    derName(opts.subjectCn),
+    spki,
+    derExplicit(3, derSeq(...exts)),
+  )
+  const sig = createSign('sha256').update(tbs).sign(opts.issuerPrivKey)
+  return toPem(derSeq(tbs, sigAlg, derBitStr(sig)), 'CERTIFICATE')
+}
+
+interface EphemeralCertMaterial {
+  keyPem: string
+  certPem: string
+}
+
+class EphemeralCaAuthority {
+  readonly caCertPem: string
+  private readonly caCn = 'SupaMec Ephemeral Sandbox CA'
+  private readonly caPrivateKey: KeyObject
+  private readonly leafCache = new Map<string, EphemeralCertMaterial>()
+
+  constructor() {
+    const caKeys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    this.caPrivateKey = caKeys.privateKey
+    this.caCertPem = signX509Certificate({
+      subjectCn: this.caCn,
+      issuerCn: this.caCn,
+      pubKey: caKeys.publicKey,
+      issuerPrivKey: caKeys.privateKey,
+      isCa: true,
+      validDays: 30,
+    })
+  }
+
+  getLeafMaterial(host: string): EphemeralCertMaterial {
+    const cached = this.leafCache.get(host)
+    if (cached) {
+      // Refresh LRU ordering
+      this.leafCache.delete(host)
+      this.leafCache.set(host, cached)
+      return cached
+    }
+    const leafKeys = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const keyPem = leafKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
+    const certPem = signX509Certificate({
+      subjectCn: host.slice(0, 64),
+      issuerCn: this.caCn,
+      pubKey: leafKeys.publicKey,
+      issuerPrivKey: this.caPrivateKey,
+      isCa: false,
+      sanHost: host,
+      validDays: 7,
+    })
+    const material = { keyPem, certPem }
+    if (this.leafCache.size >= MAX_LEAF_CERT_CACHE) {
+      const oldest = this.leafCache.keys().next().value
+      if (oldest) this.leafCache.delete(oldest)
+    }
+    this.leafCache.set(host, material)
+    return material
+  }
+}
+
+function buildPinnedLookup(pinnedIps: readonly string[]) {
+  return (
+    _hostname: string,
+    lookupOpts: unknown,
+    cb?: (...args: unknown[]) => void,
+  ) => {
+    const callback = (typeof lookupOpts === 'function' ? lookupOpts : cb) as
+      | ((err: Error | null, address: unknown, family?: number) => void)
+      | undefined
+    if (!callback) return
+    const optsObj = (typeof lookupOpts === 'object' && lookupOpts !== null ? lookupOpts : {}) as {
+      all?: boolean
+      family?: number
+    }
+    const candidates =
+      optsObj.family === 4 || optsObj.family === 6
+        ? pinnedIps.filter((ip) => isIP(ip) === optsObj.family)
+        : pinnedIps
+    const chosen = candidates.length > 0 ? candidates : pinnedIps
+    if (chosen.length === 0) {
+      callback(new Error('No pinned IP available for outbound connection'), undefined)
+      return
+    }
+    if (optsObj.all) {
+      callback(
+        null,
+        chosen.map((ip) => ({ address: ip, family: isIP(ip) === 6 ? 6 : 4 })),
+      )
+      return
+    }
+    const first = chosen[0]!
+    callback(null, first, isIP(first) === 6 ? 6 : 4)
+  }
+}
+
 function extractPlaceholderCandidate(rawHeaderValue: string): string {
   const trimmed = rawHeaderValue.trim()
   if (/^bearer\s+/i.test(trimmed)) {
@@ -410,6 +728,9 @@ function defaultDnsResolver(hostname: string): Promise<string[]> {
 async function defaultUpstreamRequest(req: UpstreamForwardRequest, timeoutMs: number): Promise<UpstreamForwardResponse> {
   const parsedUrl = new URL(req.url)
   const transport = parsedUrl.protocol === 'https:' ? https : http
+  const pinnedLookup = req.pinnedIps && req.pinnedIps.length > 0
+    ? buildPinnedLookup(req.pinnedIps)
+    : undefined
   return new Promise((resolvePromise, rejectPromise) => {
     const outReq = transport.request(
       parsedUrl,
@@ -417,24 +738,19 @@ async function defaultUpstreamRequest(req: UpstreamForwardRequest, timeoutMs: nu
         method: req.method,
         headers: req.headers,
         timeout: timeoutMs,
+        ...(pinnedLookup ? { lookup: pinnedLookup as never } : {}),
       },
       (upRes) => {
-        const chunks: Buffer[] = []
-        upRes.on('data', (chunk: Buffer | string) => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        const headers: Record<string, string | string[]> = {}
+        for (const [k, v] of Object.entries(upRes.headers)) {
+          if (v !== undefined) headers[k] = v
+        }
+        resolvePromise({
+          statusCode: upRes.statusCode ?? 502,
+          headers,
+          body: Buffer.alloc(0),
+          stream: upRes,
         })
-        upRes.on('end', () => {
-          const headers: Record<string, string | string[]> = {}
-          for (const [k, v] of Object.entries(upRes.headers)) {
-            if (v !== undefined) headers[k] = v
-          }
-          resolvePromise({
-            statusCode: upRes.statusCode ?? 502,
-            headers,
-            body: Buffer.concat(chunks),
-          })
-        })
-        upRes.on('error', rejectPromise)
       },
     )
     outReq.on('timeout', () => {
@@ -448,9 +764,21 @@ async function defaultUpstreamRequest(req: UpstreamForwardRequest, timeoutMs: nu
   })
 }
 
-function defaultConnectHandler(host: string, port: number, timeoutMs: number): Promise<Duplex> {
+function defaultConnectHandler(
+  host: string,
+  port: number,
+  timeoutMs: number,
+  pinnedIps?: readonly string[],
+): Promise<Duplex> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const socket = net.connect({ host, port })
+    const pinnedLookup = pinnedIps && pinnedIps.length > 0
+      ? buildPinnedLookup(pinnedIps)
+      : undefined
+    const socket = net.connect({
+      host,
+      port,
+      ...(pinnedLookup ? { lookup: pinnedLookup as never } : {}),
+    })
     const timer = setTimeout(() => {
       socket.destroy(new Error('Upstream CONNECT timed out'))
     }, timeoutMs)
@@ -484,7 +812,15 @@ export class EgressBroker {
   readonly socketPath: string
   private readonly allowedDomains: readonly string[]
   private readonly packAuthorizedDomains: readonly string[]
+  private readonly isolatedDomainExclusions: readonly string[]
   private readonly deniedDomains: readonly string[]
+  private readonly allowedConnectPorts: ReadonlySet<number>
+  private readonly listenHost: string
+  private readonly requestedListenPort: number | undefined
+  private readonly tlsMitmMode: boolean | 'credentials_only'
+  private readonly requireSniMatch: boolean
+  private readonly caCertDir: string | undefined
+  private readonly ephemeralCa: EphemeralCaAuthority
   private readonly credentialProvider: CredentialProvider | null
   private readonly credentialRules: readonly CredentialRule[]
   private readonly sessionTokenSecret: string | undefined
@@ -496,17 +832,34 @@ export class EgressBroker {
   private readonly checkDnsPrivateIp: boolean
   private readonly requestTimeoutMs: number
   private readonly maxBodyBytes: number
+  private readonly maxResponseBytes: number
   private readonly maxAuditEntries: number
   private readonly auditLog: EgressAuditEntry[] = []
   private readonly openSockets = new Set<Duplex>()
   private readonly openUpstreamSockets = new Set<Duplex>()
+  private readonly tlsSocketMeta = new WeakMap<
+    object,
+    { host: string; port: number; claims?: SessionTokenClaims; pinnedIps?: readonly string[] }
+  >()
   private server: Server | null = null
+  private loopbackServer: Server | null = null
+  private mitmHttpServer: Server | null = null
+  private loopbackBoundPort: number | null = null
+  private writtenCaCertPath: string | null = null
 
   constructor(opts: EgressBrokerOptions) {
     this.socketPath = resolve(opts.socketPath)
     this.allowedDomains = [...opts.allowedDomains]
     this.packAuthorizedDomains = [...(opts.packAuthorizedDomains ?? [])]
+    this.isolatedDomainExclusions = [...(opts.isolatedDomainExclusions ?? [])]
     this.deniedDomains = [...(opts.deniedDomains ?? [])]
+    this.allowedConnectPorts = new Set<number>([443, ...(opts.allowedConnectPorts ?? [])])
+    this.listenHost = opts.listenHost ?? '127.0.0.1'
+    this.requestedListenPort = opts.listenPort
+    this.tlsMitmMode = opts.tlsMitm ?? (opts.connectHandler ? false : true)
+    this.requireSniMatch = opts.requireSniMatch ?? true
+    this.caCertDir = opts.caCertDir ? resolve(opts.caCertDir) : undefined
+    this.ephemeralCa = new EphemeralCaAuthority()
     this.credentialRules = [...(opts.credentialRules ?? [])]
     this.sessionTokenSecret = opts.sessionTokenSecret
     this.requireSessionToken =
@@ -515,15 +868,18 @@ export class EgressBroker {
     this.nowSeconds = opts.nowSeconds ?? (() => Math.floor(Date.now() / 1000))
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+    this.maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
     this.maxAuditEntries = opts.maxAuditEntries ?? DEFAULT_MAX_AUDIT_ENTRIES
-    this.checkDnsPrivateIp = opts.checkDnsPrivateIp ?? false
+    this.checkDnsPrivateIp =
+      opts.checkDnsPrivateIp
+      ?? (opts.upstreamHandler === undefined || opts.dnsResolver !== undefined)
     this.dnsResolver = opts.dnsResolver ?? defaultDnsResolver
     this.upstreamHandler =
       opts.upstreamHandler
       ?? ((req) => defaultUpstreamRequest(req, this.requestTimeoutMs))
     this.connectHandler =
       opts.connectHandler
-      ?? ((host, port) => defaultConnectHandler(host, port, this.requestTimeoutMs))
+      ?? ((host, port, pinnedIps) => defaultConnectHandler(host, port, this.requestTimeoutMs, pinnedIps))
 
     if (opts.credentialProvider) {
       this.credentialProvider = opts.credentialProvider
@@ -537,6 +893,55 @@ export class EgressBroker {
     } else {
       this.credentialProvider = null
     }
+  }
+
+  getCaCertPem(): string {
+    return this.ephemeralCa.caCertPem
+  }
+
+  get caCertPath(): string | null {
+    return this.writtenCaCertPath
+  }
+
+  get loopbackPort(): number | null {
+    return this.loopbackBoundPort
+  }
+
+  get proxyUrl(): string | null {
+    if (this.loopbackBoundPort !== null) {
+      return `http://${this.listenHost}:${this.loopbackBoundPort}`
+    }
+    return null
+  }
+
+  writeCaCertFile(dirPath: string, fileName = 'smc-egress-ca.pem'): string {
+    const absDir = resolve(dirPath)
+    mkdirSync(absDir, { recursive: true, mode: 0o700 })
+    const certPath = join(absDir, fileName)
+    writeFileSync(certPath, this.ephemeralCa.caCertPem, { encoding: 'utf8', mode: 0o644 })
+    chmodSync(certPath, 0o644)
+    this.writtenCaCertPath = certPath
+    return certPath
+  }
+
+  getProxyEnv(opts: { sessionToken?: string; caCertDir?: string } = {}): Record<string, string> {
+    const env: Record<string, string> = {}
+    const certPath = opts.caCertDir
+      ? this.writeCaCertFile(opts.caCertDir)
+      : this.writtenCaCertPath
+    if (certPath) {
+      env.SSL_CERT_FILE = certPath
+      env.NODE_EXTRA_CA_CERTS = certPath
+    }
+    if (this.loopbackBoundPort !== null) {
+      const authPart = opts.sessionToken ? `supamec:${encodeURIComponent(opts.sessionToken)}@` : ''
+      const url = `http://${authPart}${this.listenHost}:${this.loopbackBoundPort}`
+      env.HTTP_PROXY = url
+      env.HTTPS_PROXY = url
+      env.SUPAMEC_EGRESS_PROXY_URL = `http://${this.listenHost}:${this.loopbackBoundPort}`
+    }
+    env.SUPAMEC_EGRESS_PROXY_SOCKET = this.socketPath
+    return env
   }
 
   getAuditLog(): readonly EgressAuditEntry[] {
@@ -554,7 +959,12 @@ export class EgressBroker {
     }
   }
 
-  async evaluateDomainPolicy(host: string): Promise<{ allowed: boolean; reason: string; normalizedHost: string | null }> {
+  async evaluateDomainPolicy(host: string): Promise<{
+    allowed: boolean
+    reason: string
+    normalizedHost: string | null
+    pinnedIps?: string[]
+  }> {
     const normalizedHost = normalizeTargetHost(host)
     if (!normalizedHost) {
       return { allowed: false, reason: 'invalid_host', normalizedHost: null }
@@ -572,11 +982,11 @@ export class EgressBroker {
       matchesAllowlistPattern(normalizedHost, p),
     )
 
-    const isFeishuOrInternalExcluded =
-      FEISHU_DOMAIN_EXCLUSIONS.some((p) => matchesDomainPattern(normalizedHost, p))
-      || INTERNAL_DOMAIN_EXCLUSIONS.some((p) => matchesDomainPattern(normalizedHost, p))
+    const isExcluded = this.isolatedDomainExclusions.some((p) =>
+      matchesDomainPattern(normalizedHost, p),
+    )
 
-    if (isFeishuOrInternalExcluded && !isPackAuthorized) {
+    if (isExcluded && !isPackAuthorized) {
       return { allowed: false, reason: 'excluded_domain_blocked', normalizedHost }
     }
 
@@ -588,27 +998,37 @@ export class EgressBroker {
       return { allowed: false, reason: 'domain_not_allowlisted', normalizedHost }
     }
 
+    let pinnedIps: string[] | undefined
     if (this.checkDnsPrivateIp && isIP(normalizedHost) === 0) {
       try {
         const resolvedIps = await this.dnsResolver(normalizedHost)
         if (resolvedIps.length === 0 || resolvedIps.some((ip) => isPrivateOrLoopbackHost(ip))) {
           return { allowed: false, reason: 'dns_resolved_private_ip_blocked', normalizedHost }
         }
+        pinnedIps = [...resolvedIps]
       } catch {
         return { allowed: false, reason: 'dns_resolution_failed', normalizedHost }
       }
     }
 
-    return { allowed: true, reason: 'allowed', normalizedHost }
+    return {
+      allowed: true,
+      reason: 'allowed',
+      normalizedHost,
+      ...(pinnedIps ? { pinnedIps } : {}),
+    }
   }
 
-  private authenticateRequest(headers: IncomingHttpHeaders):
+  private authenticateRequest(
+    headers: IncomingHttpHeaders,
+    fallbackClaims?: SessionTokenClaims,
+  ):
     | { ok: true; claims?: SessionTokenClaims }
     | { ok: false; statusCode: number; reason: string } {
     if (!this.requireSessionToken) {
-      const token = extractSessionTokenFromHeaders(headers)
+      const token = extractSessionTokenFlexible(headers)
       if (!token || !this.sessionTokenSecret) {
-        return { ok: true }
+        return { ok: true, ...(fallbackClaims ? { claims: fallbackClaims } : {}) }
       }
       const verified = verifySessionToken(token, this.sessionTokenSecret, {
         nowSeconds: this.nowSeconds(),
@@ -622,7 +1042,10 @@ export class EgressBroker {
     if (!this.sessionTokenSecret) {
       return { ok: false, statusCode: 401, reason: 'session_token_missing_secret' }
     }
-    const token = extractSessionTokenFromHeaders(headers)
+    const token = extractSessionTokenFlexible(headers)
+    if (!token && fallbackClaims) {
+      return { ok: true, claims: fallbackClaims }
+    }
     const verified = verifySessionToken(token, this.sessionTokenSecret, {
       nowSeconds: this.nowSeconds(),
     })
@@ -654,7 +1077,7 @@ export class EgressBroker {
     let credentialInjected = false
     let credentialRuleId: string | undefined
 
-    const explicitPlaceholderHeader = headerAsString(headers['x-aiu-credential-placeholder'])?.trim()
+    const explicitPlaceholderHeader = headerAsString(headers['x-supamec-credential-placeholder'])?.trim()
     const authHeader = headerAsString(headers.authorization)
     const authCandidate = authHeader ? extractPlaceholderCandidate(authHeader) : undefined
 
@@ -677,10 +1100,10 @@ export class EgressBroker {
       return { ok: false, statusCode: 403, reason: 'credential_host_mismatch' }
     }
 
-    // Fail closed if child sent an `aiu-placeholder-*` or `aiu-vault:*` token with no matching rule.
+    // Fail closed if child sent an `smc-placeholder-*` or `smc-vault:*` token with no matching rule.
     const genericPlaceholderPresent =
       Boolean(explicitPlaceholderHeader)
-      || Boolean(authCandidate && (authCandidate.startsWith('aiu-placeholder-') || authCandidate.startsWith('aiu-vault:')))
+      || Boolean(authCandidate && (authCandidate.startsWith('smc-placeholder-') || authCandidate.startsWith('smc-vault:')))
 
     let matchedRule: CredentialRule | undefined
     for (const rule of matchingHostRules) {
@@ -768,9 +1191,42 @@ export class EgressBroker {
     }
   }
 
-  private parseHttpTarget(req: IncomingMessage): { url: URL; host: string; port: number } | null {
+  private parseHttpTarget(
+    req: IncomingMessage,
+    forced?: { scheme: 'http' | 'https'; host: string; port: number },
+  ): { url: URL; host: string; port: number } | null {
     const rawUrl = req.url ?? '/'
     const hostHeader = headerAsString(req.headers.host)
+    if (forced) {
+      if (hostHeader) {
+        const parsedHeader = parseAuthorityHostPort(hostHeader, forced.port)
+        if (!parsedHeader || parsedHeader.host !== forced.host) {
+          return null
+        }
+      }
+      try {
+        if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+          const parsed = new URL(rawUrl)
+          if (parsed.username || parsed.password) return null
+          const normHost = normalizeTargetHost(parsed.hostname)
+          if (!normHost || normHost !== forced.host) return null
+          const port = parsed.port ? Number(parsed.port) : forced.port
+          if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+          return { url: parsed, host: forced.host, port }
+        }
+        const pathPart = rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`
+        const portSuffix =
+          (forced.scheme === 'https' && forced.port === 443) || (forced.scheme === 'http' && forced.port === 80)
+            ? ''
+            : `:${forced.port}`
+        const url = new URL(pathPart, `${forced.scheme}://${forced.host}${portSuffix}`)
+        if (url.username || url.password) return null
+        return { url, host: forced.host, port: forced.port }
+      } catch {
+        return null
+      }
+    }
+
     if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
       try {
         const parsed = new URL(rawUrl)
@@ -818,14 +1274,126 @@ export class EgressBroker {
     res.end(JSON.stringify({ error: reason }))
   }
 
-  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async pipeStreamingResponse(
+    stream: Readable,
+    res: ServerResponse,
+    statusCode: number,
+    outHeaders: Record<string, string | string[]>,
+    secretsToRedact: readonly string[],
+    skipBodyRedaction: boolean,
+  ): Promise<void> {
+    const activeSecrets = skipBodyRedaction
+      ? []
+      : secretsToRedact.filter((s) => s.length > 0)
+    const maxSecretLen = activeSecrets.reduce((max, s) => Math.max(max, s.length), 0)
+    const keepTailLen = maxSecretLen > 1 ? maxSecretLen - 1 : 0
+
+    if (activeSecrets.length > 0) {
+      // Remove Content-Length and let Node emit Transfer-Encoding: chunked cleanly
+      for (const k of Object.keys(outHeaders)) {
+        if (k.toLowerCase() === 'content-length') {
+          delete outHeaders[k]
+        }
+      }
+    }
+
+    let headersSent = false
+    let totalBytes = 0
+    const decoder = activeSecrets.length > 0 ? new StringDecoder('utf8') : null
+    let carry = ''
+
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      const failTooLarge = () => {
+        stream.destroy()
+        if (!headersSent && !res.headersSent) {
+          this.sendJsonError(res, 502, 'response_too_large')
+          resolvePromise()
+          return
+        }
+        if (!res.destroyed) {
+          res.destroy(new Error('Response exceeds maxResponseBytes'))
+        }
+        rejectPromise(new Error('Response exceeds maxResponseBytes'))
+      }
+
+      stream.on('data', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        totalBytes += buf.length
+        if (totalBytes > this.maxResponseBytes) {
+          failTooLarge()
+          return
+        }
+        if (!headersSent) {
+          headersSent = true
+          res.writeHead(statusCode, outHeaders)
+        }
+        if (!decoder || activeSecrets.length === 0) {
+          res.write(buf)
+          return
+        }
+        const combined = carry + decoder.write(buf)
+        const scrubbed = scrubSecrets(combined, activeSecrets)
+        if (keepTailLen > 0 && scrubbed.length > keepTailLen) {
+          const emitLen = scrubbed.length - keepTailLen
+          res.write(scrubbed.slice(0, emitLen), 'utf8')
+          carry = scrubbed.slice(emitLen)
+        } else if (keepTailLen === 0) {
+          if (scrubbed.length > 0) res.write(scrubbed, 'utf8')
+          carry = ''
+        } else {
+          carry = scrubbed
+        }
+      })
+
+      stream.on('end', () => {
+        if (!headersSent) {
+          headersSent = true
+          res.writeHead(statusCode, outHeaders)
+        }
+        if (decoder && activeSecrets.length > 0) {
+          const tail = scrubSecrets(carry + decoder.end(), activeSecrets)
+          if (tail.length > 0) {
+            res.write(tail, 'utf8')
+          }
+        }
+        res.end()
+        resolvePromise()
+      })
+
+      stream.on('error', (err) => {
+        if (!headersSent && !res.headersSent) {
+          rejectPromise(err)
+        } else {
+          if (!res.destroyed) res.destroy(err)
+          resolvePromise()
+        }
+      })
+    })
+  }
+
+  private async handleHttpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    tunnelCtx?: {
+      forcedScheme: 'http' | 'https'
+      forcedHost: string
+      forcedPort: number
+      fallbackClaims?: SessionTokenClaims
+      preResolvedPinnedIps?: readonly string[]
+    },
+  ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase()
-    const target = this.parseHttpTarget(req)
-    const targetHost = target?.host ?? (headerAsString(req.headers.host) ?? 'unknown')
-    const targetPort = target?.port ?? 80
+    const target = this.parseHttpTarget(
+      req,
+      tunnelCtx
+        ? { scheme: tunnelCtx.forcedScheme, host: tunnelCtx.forcedHost, port: tunnelCtx.forcedPort }
+        : undefined,
+    )
+    const targetHost = target?.host ?? (tunnelCtx?.forcedHost ?? headerAsString(req.headers.host) ?? 'unknown')
+    const targetPort = target?.port ?? (tunnelCtx?.forcedPort ?? 80)
     const targetPath = target ? `${target.url.pathname}${target.url.search}` : req.url
 
-    const auth = this.authenticateRequest(req.headers)
+    const auth = this.authenticateRequest(req.headers, tunnelCtx?.fallbackClaims)
     if (!auth.ok) {
       this.recordAudit({
         timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
@@ -844,6 +1412,8 @@ export class EgressBroker {
 
     const claims = auth.claims
     if (!target) {
+      const reason = tunnelCtx ? 'host_sni_mismatch' : 'invalid_target_url'
+      const statusCode = tunnelCtx ? 403 : 400
       this.recordAudit({
         timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
         method,
@@ -851,14 +1421,14 @@ export class EgressBroker {
         targetPort,
         path: targetPath,
         decision: 'deny',
-        statusCode: 400,
-        reason: 'invalid_target_url',
+        statusCode,
+        reason,
         sessionId: claims?.sessionId,
         runId: claims?.runId,
         owner: claims?.owner,
         credentialInjected: false,
       })
-      this.sendJsonError(res, 400, 'invalid_target_url')
+      this.sendJsonError(res, statusCode, reason)
       return
     }
 
@@ -881,6 +1451,8 @@ export class EgressBroker {
       this.sendJsonError(res, 403, policy.reason)
       return
     }
+
+    const pinnedIps = policy.pinnedIps ?? tunnelCtx?.preResolvedPinnedIps
 
     const cred = await this.resolveCredentialInjection(policy.normalizedHost, req.headers, claims)
     if (!cred.ok) {
@@ -939,7 +1511,83 @@ export class EgressBroker {
         headers: upstreamHeaders,
         body,
         claims,
+        ...(pinnedIps ? { pinnedIps, pinnedIp: pinnedIps[0] } : {}),
       })
+
+      const outHeaders: Record<string, string | string[]> = {}
+      if (upstreamRes.headers) {
+        for (const [k, v] of Object.entries(upstreamRes.headers)) {
+          if (k.toLowerCase() === 'transfer-encoding') continue
+          outHeaders[k] = v
+        }
+      }
+      const scrubbedHeaders = scrubHeaderRecord(outHeaders, cred.injectedSecrets)
+      const skipBodyRedaction = isBinaryOrCompressedResponse(scrubbedHeaders)
+
+      if (upstreamRes.stream) {
+        this.recordAudit({
+          timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
+          method,
+          targetHost: policy.normalizedHost,
+          targetPort: target.port,
+          path: targetPath,
+          decision: 'allow',
+          statusCode: upstreamRes.statusCode,
+          reason: 'allowed',
+          sessionId: claims?.sessionId,
+          runId: claims?.runId,
+          owner: claims?.owner,
+          credentialInjected: cred.credentialInjected,
+          ...(cred.credentialRuleId !== undefined ? { credentialRuleId: cred.credentialRuleId } : {}),
+          ...(pinnedIps?.[0] ? { pinnedIp: pinnedIps[0] } : {}),
+        })
+        await this.pipeStreamingResponse(
+          upstreamRes.stream,
+          res,
+          upstreamRes.statusCode,
+          scrubbedHeaders,
+          cred.injectedSecrets,
+          skipBodyRedaction,
+        )
+        return
+      }
+
+      const rawBody = Buffer.isBuffer(upstreamRes.body)
+        ? upstreamRes.body
+        : Buffer.from(upstreamRes.body, 'utf8')
+      if (rawBody.length > this.maxResponseBytes) {
+        this.recordAudit({
+          timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
+          method,
+          targetHost: policy.normalizedHost,
+          targetPort: target.port,
+          path: targetPath,
+          decision: 'deny',
+          statusCode: 502,
+          reason: 'response_too_large',
+          sessionId: claims?.sessionId,
+          runId: claims?.runId,
+          owner: claims?.owner,
+          credentialInjected: cred.credentialInjected,
+          ...(cred.credentialRuleId !== undefined ? { credentialRuleId: cred.credentialRuleId } : {}),
+        })
+        this.sendJsonError(res, 502, 'response_too_large')
+        return
+      }
+
+      const shouldRedactBody = cred.injectedSecrets.length > 0 && !skipBodyRedaction
+      const safeBody = shouldRedactBody
+        ? Buffer.from(scrubSecrets(rawBody.toString('utf8'), cred.injectedSecrets), 'utf8')
+        : rawBody
+
+      if (shouldRedactBody) {
+        // Strip Content-Length so Node emits Transfer-Encoding: chunked without mismatched length
+        for (const k of Object.keys(scrubbedHeaders)) {
+          if (k.toLowerCase() === 'content-length') {
+            delete scrubbedHeaders[k]
+          }
+        }
+      }
 
       this.recordAudit({
         timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
@@ -955,24 +1603,16 @@ export class EgressBroker {
         owner: claims?.owner,
         credentialInjected: cred.credentialInjected,
         ...(cred.credentialRuleId !== undefined ? { credentialRuleId: cred.credentialRuleId } : {}),
+        ...(pinnedIps?.[0] ? { pinnedIp: pinnedIps[0] } : {}),
       })
 
-      const outHeaders: Record<string, string | string[]> = {}
-      if (upstreamRes.headers) {
-        for (const [k, v] of Object.entries(upstreamRes.headers)) {
-          if (k.toLowerCase() === 'transfer-encoding') continue
-          outHeaders[k] = v
-        }
+      res.writeHead(upstreamRes.statusCode, scrubbedHeaders)
+      if (shouldRedactBody) {
+        res.write(safeBody)
+        res.end()
+      } else {
+        res.end(safeBody)
       }
-      const rawBody = Buffer.isBuffer(upstreamRes.body)
-        ? upstreamRes.body
-        : Buffer.from(upstreamRes.body, 'utf8')
-      const safeBody = cred.injectedSecrets.length > 0
-        ? Buffer.from(scrubSecrets(rawBody.toString('utf8'), cred.injectedSecrets), 'utf8')
-        : rawBody
-
-      res.writeHead(upstreamRes.statusCode, outHeaders)
-      res.end(safeBody)
     } catch (err) {
       const msg = scrubSecrets(
         err instanceof Error ? err.message : 'upstream_error',
@@ -995,6 +1635,36 @@ export class EgressBroker {
       })
       this.sendJsonError(res, 502, `upstream_error: ${msg}`)
     }
+  }
+
+  private ensureMitmHttpServer(): Server {
+    if (this.mitmHttpServer) return this.mitmHttpServer
+    const mitmServer = http.createServer((req, res) => {
+      const meta = this.tlsSocketMeta.get(req.socket)
+      void this.handleHttpRequest(
+        req,
+        res,
+        meta
+          ? {
+              forcedScheme: 'https',
+              forcedHost: meta.host,
+              forcedPort: meta.port,
+              fallbackClaims: meta.claims,
+              preResolvedPinnedIps: meta.pinnedIps,
+            }
+          : undefined,
+      ).catch(() => {
+        this.sendJsonError(res, 500, 'broker_internal_error')
+      })
+    })
+    this.mitmHttpServer = mitmServer
+    return mitmServer
+  }
+
+  private shouldUseTlsMitm(host: string): boolean {
+    if (this.tlsMitmMode === true) return true
+    if (this.tlsMitmMode === false) return false
+    return this.credentialRules.some((r) => matchesAllowlistPattern(host, r.hostPattern))
   }
 
   private async handleConnectRequest(
@@ -1056,6 +1726,24 @@ export class EgressBroker {
       return
     }
 
+    if (!this.allowedConnectPorts.has(parsed.port)) {
+      this.recordAudit({
+        timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
+        method: 'CONNECT',
+        targetHost: parsed.host,
+        targetPort: parsed.port,
+        decision: 'deny',
+        statusCode: 403,
+        reason: 'connect_port_not_allowed',
+        sessionId: claims?.sessionId,
+        runId: claims?.runId,
+        owner: claims?.owner,
+        credentialInjected: false,
+      })
+      rejectConnect(403, 'connect_port_not_allowed')
+      return
+    }
+
     const policy = await this.evaluateDomainPolicy(parsed.host)
     if (!policy.allowed || !policy.normalizedHost) {
       this.recordAudit({
@@ -1075,8 +1763,86 @@ export class EgressBroker {
       return
     }
 
+    if (this.shouldUseTlsMitm(policy.normalizedHost)) {
+      const normalizedHost = policy.normalizedHost
+      this.recordAudit({
+        timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
+        method: 'CONNECT',
+        targetHost: normalizedHost,
+        targetPort: parsed.port,
+        decision: 'allow',
+        statusCode: 200,
+        reason: 'allowed_tls_mitm',
+        sessionId: claims?.sessionId,
+        runId: claims?.runId,
+        owner: claims?.owner,
+        credentialInjected: false,
+        ...(policy.pinnedIps?.[0] ? { pinnedIp: policy.pinnedIps[0] } : {}),
+      })
+
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head.length > 0 && typeof clientSocket.unshift === 'function') {
+        clientSocket.unshift(head)
+      }
+
+      const defaultLeaf = this.ephemeralCa.getLeafMaterial(normalizedHost)
+      const tlsSocket = new tls.TLSSocket(clientSocket, {
+        isServer: true,
+        key: defaultLeaf.keyPem,
+        cert: defaultLeaf.certPem,
+        SNICallback: (servername, cb) => {
+          const normSni = servername ? normalizeTargetHost(servername) : null
+          if (this.requireSniMatch && (!normSni || normSni !== normalizedHost)) {
+            this.recordAudit({
+              timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
+              method: 'CONNECT',
+              targetHost: normalizedHost,
+              targetPort: parsed.port,
+              decision: 'deny',
+              statusCode: 403,
+              reason: 'sni_host_mismatch',
+              sessionId: claims?.sessionId,
+              runId: claims?.runId,
+              owner: claims?.owner,
+              credentialInjected: false,
+            })
+            cb(new Error(`SNI '${servername ?? ''}' does not match CONNECT host '${normalizedHost}'`), undefined)
+            return
+          }
+          const leaf = this.ephemeralCa.getLeafMaterial(normalizedHost)
+          cb(null, tls.createSecureContext({ key: leaf.keyPem, cert: leaf.certPem }))
+        },
+      })
+
+      this.openSockets.add(tlsSocket)
+      this.tlsSocketMeta.set(tlsSocket, {
+        host: normalizedHost,
+        port: parsed.port,
+        claims,
+        pinnedIps: policy.pinnedIps,
+      })
+
+      tlsSocket.on('error', () => {
+        this.openSockets.delete(tlsSocket)
+        if (!tlsSocket.destroyed) tlsSocket.destroy()
+        if (!clientSocket.destroyed) clientSocket.destroy()
+      })
+      tlsSocket.on('close', () => {
+        this.openSockets.delete(tlsSocket)
+        if (!clientSocket.destroyed) clientSocket.destroy()
+      })
+
+      const mitmServer = this.ensureMitmHttpServer()
+      mitmServer.emit('connection', tlsSocket as unknown as Socket)
+      return
+    }
+
     try {
-      const upstreamSocket = await this.connectHandler(policy.normalizedHost, parsed.port)
+      const upstreamSocket = await this.connectHandler(
+        policy.normalizedHost,
+        parsed.port,
+        policy.pinnedIps,
+      )
       this.openUpstreamSockets.add(upstreamSocket)
       this.recordAudit({
         timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
@@ -1090,6 +1856,7 @@ export class EgressBroker {
         runId: claims?.runId,
         owner: claims?.owner,
         credentialInjected: false,
+        ...(policy.pinnedIps?.[0] ? { pinnedIp: policy.pinnedIps[0] } : {}),
       })
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
       if (head.length > 0) {
@@ -1124,7 +1891,36 @@ export class EgressBroker {
     }
   }
 
+  private createBrokerHttpServer(): Server {
+    const server = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res).catch(() => {
+        this.sendJsonError(res, 500, 'broker_internal_error')
+      })
+    })
+
+    server.on('connection', (socket) => {
+      this.openSockets.add(socket)
+      socket.on('close', () => {
+        this.openSockets.delete(socket)
+      })
+    })
+
+    server.on('connect', (req, socket, head) => {
+      void this.handleConnectRequest(req, socket, head).catch(() => {
+        if (!socket.destroyed) socket.destroy()
+      })
+    })
+
+    return server
+  }
+
   async listen(): Promise<string> {
+    if (this.caCertDir) {
+      this.writeCaCertFile(this.caCertDir)
+    }
+    if (this.requestedListenPort !== undefined && !this.loopbackServer) {
+      await this.listenLoopback(this.requestedListenPort, this.listenHost)
+    }
     if (this.server) {
       return this.socketPath
     }
@@ -1144,24 +1940,7 @@ export class EgressBroker {
       unlinkSync(this.socketPath)
     }
 
-    const server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res).catch(() => {
-        this.sendJsonError(res, 500, 'broker_internal_error')
-      })
-    })
-
-    server.on('connection', (socket) => {
-      this.openSockets.add(socket)
-      socket.on('close', () => {
-        this.openSockets.delete(socket)
-      })
-    })
-
-    server.on('connect', (req, socket, head) => {
-      void this.handleConnectRequest(req, socket, head).catch(() => {
-        if (!socket.destroyed) socket.destroy()
-      })
-    })
+    const server = this.createBrokerHttpServer()
 
     await new Promise<void>((resolvePromise, rejectPromise) => {
       const onError = (err: Error) => {
@@ -1182,22 +1961,79 @@ export class EgressBroker {
     return this.socketPath
   }
 
+  async listenLoopback(
+    port = 0,
+    host = this.listenHost,
+  ): Promise<{ host: string; port: number; url: string }> {
+    if (this.caCertDir && !this.writtenCaCertPath) {
+      this.writeCaCertFile(this.caCertDir)
+    }
+    if (this.loopbackServer && this.loopbackBoundPort !== null) {
+      return {
+        host,
+        port: this.loopbackBoundPort,
+        url: `http://${host}:${this.loopbackBoundPort}`,
+      }
+    }
+
+    const server = this.createBrokerHttpServer()
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      const onError = (err: Error) => {
+        server.off('listening', onListening)
+        rejectPromise(err)
+      }
+      const onListening = () => {
+        server.off('error', onError)
+        resolvePromise()
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(port, host)
+    })
+
+    const addr = server.address()
+    const boundPort = typeof addr === 'object' && addr ? addr.port : port
+    this.loopbackServer = server
+    this.loopbackBoundPort = boundPort
+    return {
+      host,
+      port: boundPort,
+      url: `http://${host}:${boundPort}`,
+    }
+  }
+
   /**
    * Opens an in-process duplex stream connected directly to the listening HTTP server.
-   * Useful on sandboxed test runners where `connect(2)` to AF_UNIX sockets fails with EPERM.
+   * Useful on sandboxed test runners where `connect(2)` to AF_UNIX/loopback sockets fails with EPERM.
    */
   createInProcessSocket(): Duplex {
-    if (!this.server) {
+    const targetServer = this.server ?? this.loopbackServer
+    if (!targetServer) {
       throw new Error('EgressBroker is not listening')
     }
     const [client, serverSide] = duplexPair()
-    this.server.emit('connection', serverSide as unknown as Socket)
+    serverSide.on('close', () => {
+      if (!client.destroyed) client.destroy()
+    })
+    serverSide.on('error', (err) => {
+      if (!client.destroyed) client.destroy(err)
+    })
+    client.on('close', () => {
+      if (!serverSide.destroyed) serverSide.destroy()
+    })
+    targetServer.emit('connection', serverSide as unknown as Socket)
     return client
   }
 
   async close(): Promise<void> {
     const server = this.server
+    const loopbackServer = this.loopbackServer
+    const mitmHttpServer = this.mitmHttpServer
     this.server = null
+    this.loopbackServer = null
+    this.mitmHttpServer = null
+    this.loopbackBoundPort = null
+
     for (const sock of this.openUpstreamSockets) {
       try {
         sock.destroy()
@@ -1215,12 +2051,19 @@ export class EgressBroker {
     }
     this.openSockets.clear()
 
-    if (server) {
-      server.closeAllConnections?.()
+    const closeServer = async (srv: Server | null) => {
+      if (!srv) return
+      srv.closeAllConnections?.()
       await new Promise<void>((resolvePromise) => {
-        server.close(() => resolvePromise())
+        srv.close(() => resolvePromise())
       })
     }
+
+    await Promise.all([
+      closeServer(server),
+      closeServer(loopbackServer),
+      closeServer(mitmHttpServer),
+    ])
 
     if (existsSync(this.socketPath)) {
       try {

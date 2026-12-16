@@ -117,10 +117,10 @@ const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1'
 const INTERNAL_RESERVED_PORTS = new Set([8787, 8318])
 
 const PREFERRED_STRONG_MODELS = [
-  'Aiden/aiu-gpt-6.1-sol',
-  'Aiden/aiu-gpt-6-astra',
-  'Aiden/AIU-GPT-6-Astra',
-  'Aiden/AIU-GPT-5.6-SOL',
+  'Aiden/pro-gpt-6.1-sol',
+  'Aiden/pro-gpt-6-astra',
+  'Aiden/PRO-GPT-6-Astra',
+  'Aiden/PRO-GPT-5.6-SOL',
   'Aiden/gpt-6-astra',
 ] as const
 
@@ -132,7 +132,7 @@ const PREFERRED_FAST_MODELS = [
 
 export type LogicalRole = 'triage' | 'chief' | 'deep' | 'fast' | 'judge' | 'coding'
 
-export type ProviderDriverKind = 'aiu-gateway' | 'openai' | 'openai-compatible' | 'anthropic'
+export type ProviderDriverKind = 'local-gateway' | 'openai' | 'openai-compatible' | 'anthropic'
 
 const providerCommandAuthSchema = z.object({
   command: z.string().min(1),
@@ -152,12 +152,12 @@ const roleBindingSchema = z.object({
 
 const customProviderConfigSchema = z.object({
   id: z.string().min(1),
-  kind: z.enum(['aiu-gateway', 'openai', 'openai-compatible', 'anthropic', 'custom-responses']).optional(),
+  kind: z.enum(['local-gateway', 'openai', 'openai-compatible', 'anthropic', 'custom-responses']).optional(),
   name: z.string().optional(),
   enabled: z.boolean().optional(),
   baseUrl: z.string().url().optional(),
-  wireApi: z.enum(['responses', 'chat']).optional(),
-  wireMode: z.enum(['responses', 'chat']).optional(),
+  wireApi: z.enum(['responses', 'chat', 'anthropic']).optional(),
+  wireMode: z.enum(['responses', 'chat', 'anthropic']).optional(),
   envKey: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
   apiKey: z.string().optional(),
   authCommand: providerCommandAuthSchema.optional(),
@@ -171,7 +171,7 @@ const customProviderConfigSchema = z.object({
 
 export const providersStoreSchema = z.object({
   version: z.number().int().positive().default(1),
-  activeProviderId: z.string().min(1).default('aiu-gateway'),
+  activeProviderId: z.string().min(1).default('local-gateway'),
   activeModel: z.string().default(''),
   roleOverrides: z.record(z.string(), roleEntrySchema.optional()).optional(),
   roleBindings: z.record(z.string(), roleBindingSchema.optional()).optional(),
@@ -245,12 +245,12 @@ export interface ModelPricing {
 export interface ModelRouterOptions {
   stateDir?: string
   gatewayDataDir?: string
-  aiuAppHomeDir?: string
+  gatewayHomeDir?: string
   baseUrl?: string
   providerId?: string
   model?: string
   role?: LogicalRole
-  /** Default true for first-party internal aiu-gateway; override per upstream/model policy. */
+  /** Default true for first-party internal local-gateway; override per upstream/model policy. */
   firstParty?: boolean
   /** Optional allowlist/denylist check for per-model first-party status on L4/unknown sessions. */
   isFirstPartyModel?: (modelId: string) => boolean
@@ -265,6 +265,12 @@ export interface ModelRouterOptions {
   maxDailyCostUsd?: number
   maxRunTokens?: number
   maxRunCostUsd?: number
+  /** Optional shared daily budget tracker (e.g. unified across triage + chief). */
+  budgetTracker?: RouterBudgetTracker
+  /** Optional named scope for sharing a daily budget tracker across routers. */
+  budgetScope?: string
+  /** Set false to disable automatic shared daily budget for triage/chief roles. */
+  shareDailyBudget?: boolean
   defaultPricing?: ModelPricing
   modelPricing?: Record<string, ModelPricing>
   transport?: typeof fetch
@@ -297,7 +303,7 @@ interface NormalizedProvider {
   kind: ProviderDriverKind
   enabled: boolean
   baseUrl: string
-  wireApi: 'responses' | 'chat'
+  wireApi: 'responses' | 'chat' | 'anthropic'
   envKey?: string
   apiKey?: string
   authCommand?: { command: string, args: string[], timeoutMs?: number }
@@ -309,17 +315,17 @@ interface NormalizedProvider {
 }
 
 function defaultStateDir(): string {
-  const fromEnv = process.env.AIU_SPY_HOME?.trim()
-  return fromEnv ? (fromEnv.startsWith('~/') ? join(homedir(), fromEnv.slice(2)) : fromEnv) : join(homedir(), '.aiu-spy')
+  const fromEnv = process.env.SUPAMEC_HOME?.trim()
+  return fromEnv ? (fromEnv.startsWith('~/') ? join(homedir(), fromEnv.slice(2)) : fromEnv) : join(homedir(), '.supamec')
 }
 
 function defaultGatewayDataDir(): string {
   const xdg = process.env.XDG_DATA_HOME?.trim()
-  return join(xdg || join(homedir(), '.local', 'share'), 'aiu', 'data', 'gateway')
+  return join(xdg || join(homedir(), '.local', 'share'), 'local-gateway', 'data', 'gateway')
 }
 
-function defaultAiuAppHomeDir(): string {
-  return join(homedir(), '.codex', 'aiu-app-home')
+function defaultGatewayHomeDir(): string {
+  return join(homedir(), '.codex', 'gateway-home')
 }
 
 function defaultIsPidAlive(pid: number): boolean {
@@ -396,11 +402,11 @@ export function resolveGatewayBaseUrl(
 /** Reads the rotating 0600 bearer key directly from disk on demand; never caches across rotations or logs content. */
 export function readGatewayRuntimeKey(
   gatewayDataDir = defaultGatewayDataDir(),
-  aiuAppHomeDir = defaultAiuAppHomeDir(),
+  gatewayHomeDir = defaultGatewayHomeDir(),
 ): string | undefined {
   const candidates = [
     join(gatewayDataDir, 'runtime', 'api-key'),
-    join(aiuAppHomeDir, 'modelhub-bridge-api-key'),
+    join(gatewayHomeDir, 'modelhub-bridge-api-key'),
   ]
   for (const filePath of candidates) {
     try {
@@ -414,8 +420,8 @@ export function readGatewayRuntimeKey(
   return undefined
 }
 
-export function readCatalogModelIds(aiuAppHomeDir = defaultAiuAppHomeDir()): string[] {
-  const filePath = join(aiuAppHomeDir, 'model-catalog.json')
+export function readCatalogModelIds(gatewayHomeDir = defaultGatewayHomeDir()): string[] {
+  const filePath = join(gatewayHomeDir, 'model-catalog.json')
   if (!existsSync(filePath)) return []
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { models?: Array<{ slug?: string, id?: string }> }
@@ -430,7 +436,7 @@ export function readCatalogModelIds(aiuAppHomeDir = defaultAiuAppHomeDir()): str
   }
 }
 
-/** Case-insensitive match against known catalog slugs so `Aiden/aiu-gpt-6-astra` maps cleanly to exact live casing. */
+/** Case-insensitive match against known catalog slugs so `Aiden/pro-gpt-6-astra` maps cleanly to exact live casing. */
 export function resolveModelSlug(requested: string, catalogIds: readonly string[]): string {
   const trimmed = requested.trim()
   if (!trimmed) return PREFERRED_STRONG_MODELS[1]
@@ -465,21 +471,21 @@ export function pickRoleModel(
     const hit = catalogIds.find(id => id.toLowerCase() === pref.toLowerCase())
     if (hit) return hit
   }
-  return catalogIds[0] ?? 'Aiden/aiu-gpt-6-astra'
+  return catalogIds[0] ?? 'Aiden/pro-gpt-6-astra'
 }
 
 export async function listLiveGatewayModels(
-  options: Pick<ModelRouterOptions, 'baseUrl' | 'gatewayDataDir' | 'aiuAppHomeDir' | 'transport' | 'isPidAlive'> = {},
+  options: Pick<ModelRouterOptions, 'baseUrl' | 'gatewayDataDir' | 'gatewayHomeDir' | 'transport' | 'isPidAlive'> = {},
 ): Promise<string[]> {
   const baseUrl = resolveGatewayBaseUrl(options)
-  const key = readGatewayRuntimeKey(options.gatewayDataDir, options.aiuAppHomeDir)
+  const key = readGatewayRuntimeKey(options.gatewayDataDir, options.gatewayHomeDir)
   const fetchImpl = options.transport ?? fetch
   const res = await fetchImpl(`${baseUrl}/models`, {
     method: 'GET',
     redirect: 'error',
     signal: AbortSignal.timeout(4_000),
     headers: {
-      'x-openai-actor-authorization': 'aiu',
+      'x-openai-actor-authorization': 'local-gateway',
       ...(key ? { authorization: `Bearer ${key}` } : {}),
     },
   })
@@ -513,33 +519,39 @@ function readDynamicSecret(
   return undefined
 }
 
-class RouterBudgetTracker {
+export interface BudgetLimits {
+  maxCalls: number
+  maxTokens: number
+  maxCostUsd: number
+  maxRunTokens: number
+  maxRunCostUsd: number
+}
+
+export class RouterBudgetTracker {
   private day = ''
   private calls = 0
   private tokens = 0
   private costUsd = 0
-  private readonly maxCalls: number
-  private readonly maxTokens: number
-  private readonly maxCostUsd: number
-  private readonly maxRunTokens: number
-  private readonly maxRunCostUsd: number
+  private readonly defaultLimits: BudgetLimits
   private readonly now: () => number
   private readonly runs = new Map<string, { calls: number, tokens: number, costUsd: number }>()
 
   constructor(opts: {
-    maxCalls: number
-    maxTokens: number
-    maxCostUsd: number
-    maxRunTokens: number
-    maxRunCostUsd: number
-    now: () => number
-  }) {
-    this.maxCalls = opts.maxCalls
-    this.maxTokens = opts.maxTokens
-    this.maxCostUsd = opts.maxCostUsd
-    this.maxRunTokens = opts.maxRunTokens
-    this.maxRunCostUsd = opts.maxRunCostUsd
-    this.now = opts.now
+    maxCalls?: number
+    maxTokens?: number
+    maxCostUsd?: number
+    maxRunTokens?: number
+    maxRunCostUsd?: number
+    now?: () => number
+  } = {}) {
+    this.defaultLimits = {
+      maxCalls: opts.maxCalls ?? 2_000,
+      maxTokens: opts.maxTokens ?? 8_000_000,
+      maxCostUsd: opts.maxCostUsd ?? Infinity,
+      maxRunTokens: opts.maxRunTokens ?? Infinity,
+      maxRunCostUsd: opts.maxRunCostUsd ?? Infinity,
+    }
+    this.now = opts.now ?? (() => Date.now())
   }
 
   private roll() {
@@ -552,24 +564,24 @@ class RouterBudgetTracker {
     }
   }
 
-  check(runId = 'default') {
+  check(runId = 'default', limits: BudgetLimits = this.defaultLimits) {
     this.roll()
-    if (this.calls >= this.maxCalls) {
-      throw new GatewayBudgetError(`Daily model call limit reached (${this.maxCalls})`)
+    if (this.calls >= limits.maxCalls) {
+      throw new GatewayBudgetError(`Daily model call limit reached (${limits.maxCalls})`)
     }
-    if (this.tokens >= this.maxTokens) {
-      throw new GatewayBudgetError(`Daily model token limit reached (${this.maxTokens})`)
+    if (this.tokens >= limits.maxTokens) {
+      throw new GatewayBudgetError(`Daily model token limit reached (${limits.maxTokens})`)
     }
-    if (Number.isFinite(this.maxCostUsd) && this.costUsd >= this.maxCostUsd) {
-      throw new GatewayBudgetError(`Daily model cost limit reached ($${this.maxCostUsd.toFixed(4)})`)
+    if (Number.isFinite(limits.maxCostUsd) && this.costUsd >= limits.maxCostUsd) {
+      throw new GatewayBudgetError(`Daily model cost limit reached ($${limits.maxCostUsd.toFixed(4)})`)
     }
     const run = this.runs.get(runId)
     if (run) {
-      if (Number.isFinite(this.maxRunTokens) && run.tokens >= this.maxRunTokens) {
-        throw new GatewayBudgetError(`Run '${runId}' token budget exceeded (${this.maxRunTokens})`)
+      if (Number.isFinite(limits.maxRunTokens) && run.tokens >= limits.maxRunTokens) {
+        throw new GatewayBudgetError(`Run '${runId}' token budget exceeded (${limits.maxRunTokens})`)
       }
-      if (Number.isFinite(this.maxRunCostUsd) && run.costUsd >= this.maxRunCostUsd) {
-        throw new GatewayBudgetError(`Run '${runId}' cost budget exceeded ($${this.maxRunCostUsd.toFixed(4)})`)
+      if (Number.isFinite(limits.maxRunCostUsd) && run.costUsd >= limits.maxRunCostUsd) {
+        throw new GatewayBudgetError(`Run '${runId}' cost budget exceeded ($${limits.maxRunCostUsd.toFixed(4)})`)
       }
     }
   }
@@ -589,7 +601,7 @@ class RouterBudgetTracker {
     })
   }
 
-  snapshot(runId = 'default'): ModelBudgetSnapshot {
+  snapshot(runId = 'default', limits: BudgetLimits = this.defaultLimits): ModelBudgetSnapshot {
     this.roll()
     const run = this.runs.get(runId) ?? { calls: 0, tokens: 0, costUsd: 0 }
     return {
@@ -597,19 +609,33 @@ class RouterBudgetTracker {
       calls: this.calls,
       tokens: this.tokens,
       costUsd: this.costUsd,
-      maxCalls: this.maxCalls,
-      maxTokens: this.maxTokens,
-      maxCostUsd: this.maxCostUsd,
+      maxCalls: limits.maxCalls,
+      maxTokens: limits.maxTokens,
+      maxCostUsd: limits.maxCostUsd,
       run: {
         runId,
         calls: run.calls,
         tokens: run.tokens,
         costUsd: run.costUsd,
-        maxRunTokens: this.maxRunTokens,
-        maxRunCostUsd: this.maxRunCostUsd,
+        maxRunTokens: limits.maxRunTokens,
+        maxRunCostUsd: limits.maxRunCostUsd,
       },
     }
   }
+}
+
+const SHARED_DAILY_BUDGET_TRACKERS = new Map<string, RouterBudgetTracker>()
+
+export function getSharedDailyBudgetTracker(
+  scopeKey = 'default',
+  opts: ConstructorParameters<typeof RouterBudgetTracker>[0] = {},
+): RouterBudgetTracker {
+  let tracker = SHARED_DAILY_BUDGET_TRACKERS.get(scopeKey)
+  if (!tracker) {
+    tracker = new RouterBudgetTracker(opts)
+    SHARED_DAILY_BUDGET_TRACKERS.set(scopeKey, tracker)
+  }
+  return tracker
 }
 
 function parseJsonObjectSafe(raw: string): Record<string, unknown> {
@@ -898,36 +924,61 @@ export class ModelRouter implements ChatModelPort {
   private readonly providers = new Map<string, NormalizedProvider>()
   private readonly sdkProviders = new Map<string, { provider: ProviderV4Like, firstParty: boolean }>()
   private readonly budgetTracker: RouterBudgetTracker
+  private readonly budgetLimits: BudgetLimits
   private readonly activeProviderId: string
 
   constructor(options: ModelRouterOptions = {}) {
     this.options = options
     this.role = options.role ?? 'triage'
     this.store = options.providersStore ?? loadProvidersStore(options.stateDir)
-    this.catalogIds = readCatalogModelIds(options.aiuAppHomeDir)
+    this.catalogIds = readCatalogModelIds(options.gatewayHomeDir)
     this.transport = options.transport ?? fetch
     this.sleep = options.sleep ?? delay
     this.now = options.now ?? (() => Date.now())
     this.wireApi = options.wireApi ?? 'responses'
     this.baseUrl = resolveGatewayBaseUrl(options)
 
-    this.budgetTracker = new RouterBudgetTracker({
+    this.budgetLimits = {
       maxCalls: options.maxDailyCalls ?? 2_000,
       maxTokens: options.maxDailyTokens ?? 8_000_000,
       maxCostUsd: options.maxDailyCostUsd ?? Infinity,
       maxRunTokens: options.maxRunTokens ?? Infinity,
       maxRunCostUsd: options.maxRunCostUsd ?? Infinity,
-      now: this.now,
-    })
+    }
+    const shouldAutoShare =
+      options.shareDailyBudget === true
+      || (options.shareDailyBudget !== false
+        && options.transport === undefined
+        && options.now === undefined
+        && (this.role === 'triage' || this.role === 'chief'))
+    if (options.budgetTracker) {
+      this.budgetTracker = options.budgetTracker
+    } else if (options.budgetScope) {
+      this.budgetTracker = getSharedDailyBudgetTracker(options.budgetScope, {
+        ...this.budgetLimits,
+        now: this.now,
+      })
+    } else if (shouldAutoShare) {
+      const autoScope = `gateway:${options.stateDir ?? defaultStateDir()}\0${this.baseUrl}`
+      this.budgetTracker = getSharedDailyBudgetTracker(autoScope, {
+        ...this.budgetLimits,
+        now: this.now,
+      })
+    } else {
+      this.budgetTracker = new RouterBudgetTracker({
+        ...this.budgetLimits,
+        now: this.now,
+      })
+    }
 
-    // Built-in first-party aiu-gateway provider
-    this.providers.set('aiu-gateway', {
-      id: 'aiu-gateway',
-      kind: 'aiu-gateway',
+    // Built-in first-party local-gateway provider
+    this.providers.set('local-gateway', {
+      id: 'local-gateway',
+      kind: 'local-gateway',
       enabled: true,
       baseUrl: this.baseUrl,
       wireApi: this.wireApi,
-      httpHeaders: { 'x-openai-actor-authorization': 'aiu' },
+      httpHeaders: { 'x-openai-actor-authorization': 'local-gateway' },
       models: [...this.catalogIds],
       firstParty: options.firstParty ?? true,
     })
@@ -965,7 +1016,7 @@ export class ModelRouter implements ChatModelPort {
 
     const storeActive = this.store?.activeProviderId?.trim().toLowerCase()
     this.activeProviderId = options.providerId?.trim().toLowerCase()
-      || (storeActive && this.providers.has(storeActive) ? storeActive : 'aiu-gateway')
+      || (storeActive && this.providers.has(storeActive) ? storeActive : 'local-gateway')
 
     const defaultRoute = this.resolveRouteChain(undefined, 'normal')[0]
     this.model = defaultRoute?.model ?? pickRoleModel(this.role, this.store, this.catalogIds, options.model)
@@ -994,8 +1045,8 @@ export class ModelRouter implements ChatModelPort {
         ? 'anthropic'
         : cfg.kind === 'openai' || (cfg.kind === undefined && id === 'openai')
           ? 'openai'
-          : cfg.kind === 'aiu-gateway' || (cfg.kind === undefined && id === 'aiu-gateway')
-            ? 'aiu-gateway'
+          : cfg.kind === 'local-gateway' || (cfg.kind === undefined && id === 'local-gateway')
+            ? 'local-gateway'
             : cfg.kind === 'custom-responses'
               ? 'openai'
               : 'openai-compatible'
@@ -1005,17 +1056,21 @@ export class ModelRouter implements ChatModelPort {
         ? DEFAULT_ANTHROPIC_BASE_URL
         : kind === 'openai'
           ? DEFAULT_OPENAI_BASE_URL
-          : kind === 'aiu-gateway'
+          : kind === 'local-gateway'
             ? this.baseUrl
             : 'http://127.0.0.1:11434/v1')
     const normalizedBase = normalizeBaseUrl(rawBase)
-    if (!isSafeLoopbackOrHttps(normalizedBase, kind !== 'aiu-gateway')) {
+    if (!isSafeLoopbackOrHttps(normalizedBase, kind !== 'local-gateway')) {
       throw new ModelFailure('route')
     }
-    const wireApi: 'responses' | 'chat' =
+    const wireApi: 'responses' | 'chat' | 'anthropic' =
       cfg.wireApi
       ?? cfg.wireMode
-      ?? (cfg.kind === 'custom-responses' || kind === 'aiu-gateway' || kind === 'openai' ? 'responses' : 'chat')
+      ?? (kind === 'anthropic'
+        ? 'anthropic'
+        : cfg.kind === 'custom-responses' || kind === 'local-gateway' || kind === 'openai'
+          ? 'responses'
+          : 'chat')
 
     const models: string[] = []
     if (cfg.defaultModel?.trim()) models.push(cfg.defaultModel.trim())
@@ -1045,7 +1100,7 @@ export class ModelRouter implements ChatModelPort {
       httpHeaders: { ...(existing?.httpHeaders ?? {}), ...(cfg.httpHeaders ?? {}) },
       defaultModel: cfg.defaultModel ?? existing?.defaultModel,
       models: models.length > 0 ? models : (existing?.models ?? []),
-      firstParty: cfg.firstParty ?? (kind === 'aiu-gateway' ? (this.options.firstParty ?? true) : false),
+      firstParty: cfg.firstParty ?? (kind === 'local-gateway' ? (this.options.firstParty ?? true) : false),
       pricing: pricing ?? existing?.pricing,
     })
   }
@@ -1061,7 +1116,7 @@ export class ModelRouter implements ChatModelPort {
   }
 
   budget(runId?: string): ModelBudgetSnapshot {
-    return this.budgetTracker.snapshot(runId)
+    return this.budgetTracker.snapshot(runId, this.budgetLimits)
   }
 
   private isRouteFirstParty(providerId: string, modelId: string): boolean {
@@ -1099,14 +1154,14 @@ export class ModelRouter implements ChatModelPort {
       }
       return {
         providerId,
-        model: providerId === 'aiu-gateway' ? resolveModelSlug(model, this.catalogIds) : model,
+        model: providerId === 'local-gateway' ? resolveModelSlug(model, this.catalogIds) : model,
       }
     }
 
     // Match against registered custom providers' model lists / defaultModel
     const lower = trimmed.toLowerCase()
     for (const p of this.providers.values()) {
-      if (p.id === 'aiu-gateway') continue
+      if (p.id === 'local-gateway') continue
       if (p.defaultModel?.toLowerCase() === lower || p.models.some(m => m.toLowerCase() === lower)) {
         return { providerId: p.id, model: trimmed }
       }
@@ -1118,7 +1173,7 @@ export class ModelRouter implements ChatModelPort {
     }
 
     const baseProvider = this.providers.get(this.activeProviderId)
-    const model = this.activeProviderId === 'aiu-gateway'
+    const model = this.activeProviderId === 'local-gateway'
       ? resolveModelSlug(trimmed, this.catalogIds)
       : trimmed
     return { providerId: baseProvider?.id ?? this.activeProviderId, model }
@@ -1144,7 +1199,7 @@ export class ModelRouter implements ChatModelPort {
         { providerId, model: target.model, sensitivity: 'normal' },
       )
     }
-    const resolvedModel = prov.id === 'aiu-gateway'
+    const resolvedModel = prov.id === 'local-gateway'
       ? resolveModelSlug(target.model, this.catalogIds)
       : (target.model || prov.defaultModel || this.model)
     return {
@@ -1192,7 +1247,7 @@ export class ModelRouter implements ChatModelPort {
           targets.push(override)
         } else {
           const activeProv = this.providers.get(this.activeProviderId)
-          const defaultModel = activeProv && activeProv.id !== 'aiu-gateway'
+          const defaultModel = activeProv && activeProv.id !== 'local-gateway'
             ? (this.store?.activeModel?.trim() || activeProv.defaultModel || activeProv.models[0] || 'gpt-4o')
             : pickRoleModel(this.role, this.store, this.catalogIds)
           targets.push({ providerId: this.activeProviderId, model: defaultModel })
@@ -1235,12 +1290,12 @@ export class ModelRouter implements ChatModelPort {
     const map: Record<string, ProviderV4Like> = {}
 
     for (const p of this.providers.values()) {
-      if (p.kind === 'aiu-gateway') {
+      if (p.kind === 'local-gateway') {
         const gwFetch: typeof fetch = async (input, init) => {
-          const key = readGatewayRuntimeKey(this.options.gatewayDataDir, this.options.aiuAppHomeDir) ?? ''
+          const key = readGatewayRuntimeKey(this.options.gatewayDataDir, this.options.gatewayHomeDir) ?? ''
           const headers = new Headers(init?.headers)
           if (key) headers.set('authorization', `Bearer ${key}`)
-          if (!headers.has('x-openai-actor-authorization')) headers.set('x-openai-actor-authorization', 'aiu')
+          if (!headers.has('x-openai-actor-authorization')) headers.set('x-openai-actor-authorization', 'supamec')
           const res = await this.transport(input, { ...init, headers })
           const bodyRaw = init?.body
           let wantsStream = false
@@ -1253,7 +1308,7 @@ export class ModelRouter implements ChatModelPort {
           }
           return res
         }
-        const openai = createOpenAI({ baseURL: p.baseUrl, apiKey: 'aiu-dynamic-runtime-key', fetch: gwFetch })
+        const openai = createOpenAI({ baseURL: p.baseUrl, apiKey: 'smc-dynamic-runtime-key', fetch: gwFetch })
         map[p.id] = ai.customProvider({
           languageModels: {},
           fallbackProvider: {
@@ -1347,7 +1402,7 @@ export class ModelRouter implements ChatModelPort {
       middleware: {
         specificationVersion: 'v4',
         transformParams: async ({ params }: { params: unknown }) => {
-          this.budgetTracker.check(runId)
+          this.budgetTracker.check(runId, this.budgetLimits)
           return params
         },
         wrapGenerate: async ({ doGenerate }: { doGenerate: () => Promise<{ usage?: { inputTokens?: { total?: number, cacheRead?: number }, outputTokens?: { total?: number } } }> }) => {
@@ -1458,8 +1513,8 @@ export class ModelRouter implements ChatModelPort {
     const prov = this.providers.get(candidate.providerId)
     if (!prov) throw new ModelFailure('route')
 
-    const token = prov.kind === 'aiu-gateway'
-      ? readGatewayRuntimeKey(this.options.gatewayDataDir, this.options.aiuAppHomeDir)
+    const token = prov.kind === 'local-gateway'
+      ? readGatewayRuntimeKey(this.options.gatewayDataDir, this.options.gatewayHomeDir)
       : readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
 
     const headers: Record<string, string> = {
@@ -1580,10 +1635,12 @@ export class ModelRouter implements ChatModelPort {
   private async executeSdkTurn(
     candidate: ResolvedRouteCandidate,
     req: ChatTurnRequest,
+    runId = 'default',
   ): Promise<ChatTurnResponse> {
     const started = this.now()
     const sdkModel = this.resolveSdkModel(candidate.providerId, candidate.model, {
       sensitivity: req.sensitivity,
+      runId,
     })
     const { ai } = loadAiSdk()
     const res = await ai.generateText({
@@ -1614,10 +1671,12 @@ export class ModelRouter implements ChatModelPort {
   private async *executeSdkStreamTurn(
     candidate: ResolvedRouteCandidate,
     req: ChatTurnRequest,
+    runId = 'default',
   ): AsyncIterable<StreamChunk> {
     const started = this.now()
     const sdkModel = this.resolveSdkModel(candidate.providerId, candidate.model, {
       sensitivity: req.sensitivity,
+      runId,
     })
     const { ai } = loadAiSdk()
     const res = ai.streamText({
@@ -1667,7 +1726,7 @@ export class ModelRouter implements ChatModelPort {
     }
 
     const costUsd = this.computeCostUsd(candidate.providerId, candidate.model, usage)
-    this.budgetTracker.record(usage.totalTokens, costUsd)
+    this.budgetTracker.record(usage.totalTokens, costUsd, runId)
     const response: ChatTurnResponse = {
       text: fullText,
       toolCalls,
@@ -1681,8 +1740,9 @@ export class ModelRouter implements ChatModelPort {
     )
   }
 
-  async generateStructured<T>(req: ModelRequest<T>): Promise<T> {
-    this.budgetTracker.check()
+  async generateStructured<T>(req: ModelRequest<T> & { runId?: string }): Promise<T> {
+    const reqRunId = req.runId ?? 'default'
+    this.budgetTracker.check(reqRunId, this.budgetLimits)
     const chain = this.resolveRouteChain(undefined, req.sensitivity)
     let lastError: unknown
 
@@ -1694,6 +1754,7 @@ export class ModelRouter implements ChatModelPort {
         if (candidate.kind === 'sdk') {
           const sdkModel = this.resolveSdkModel(candidate.providerId, candidate.model, {
             sensitivity: req.sensitivity,
+            runId: reqRunId,
           })
           const { ai } = loadAiSdk()
           const res = await ai.generateText({
@@ -1705,19 +1766,21 @@ export class ModelRouter implements ChatModelPort {
           return parsed
         }
         const prov = this.providers.get(candidate.providerId)!
-        const tokenProvider = prov.kind === 'aiu-gateway'
-          ? () => readGatewayRuntimeKey(this.options.gatewayDataDir, this.options.aiuAppHomeDir)
+        const tokenProvider = prov.kind === 'local-gateway'
+          ? () => readGatewayRuntimeKey(this.options.gatewayDataDir, this.options.gatewayHomeDir)
           : () => readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
-        const endpoint = candidate.wireApi === 'responses'
-          ? `${prov.baseUrl}/responses`
-          : `${prov.baseUrl}/chat/completions`
+        const endpoint = candidate.wireApi === 'anthropic'
+          ? `${prov.baseUrl}/messages`
+          : candidate.wireApi === 'responses'
+            ? `${prov.baseUrl}/responses`
+            : `${prov.baseUrl}/chat/completions`
 
         const httpModel = new HttpModel(
           {
             endpoint,
             model: candidate.model,
             firstParty: candidate.firstParty,
-            wireApi: candidate.wireApi === 'anthropic' ? 'chat' : candidate.wireApi,
+            wireApi: candidate.wireApi,
             headers: prov.httpHeaders,
           },
           this.transport,
@@ -1732,7 +1795,7 @@ export class ModelRouter implements ChatModelPort {
           outputTokens: 0,
           totalTokens: estTokens,
         })
-        this.budgetTracker.record(estTokens, costUsd)
+        this.budgetTracker.record(estTokens, costUsd, reqRunId)
         this.options.onTelemetry?.({
           providerId: candidate.providerId,
           model: candidate.model,
@@ -1777,7 +1840,8 @@ export class ModelRouter implements ChatModelPort {
   }
 
   async turn(request: ChatTurnRequest): Promise<ChatTurnResponse> {
-    this.budgetTracker.check()
+    const runId = (request as ChatTurnRequest & { runId?: string }).runId ?? 'default'
+    this.budgetTracker.check(runId, this.budgetLimits)
     const chain = this.resolveRouteChain(request.model, request.sensitivity)
     let lastError: unknown
 
@@ -1787,7 +1851,7 @@ export class ModelRouter implements ChatModelPort {
       const started = this.now()
       try {
         if (candidate.kind === 'sdk') {
-          return await this.executeSdkTurn(candidate, request)
+          return await this.executeSdkTurn(candidate, request, runId)
         }
 
         const { endpoint, headers, body } = this.buildHttpRequestForCandidate(candidate, request, false)
@@ -1804,7 +1868,7 @@ export class ModelRouter implements ChatModelPort {
             : parseChatCompletionsTurn(payload, candidate.model, latencyMs)
 
         const costUsd = this.computeCostUsd(candidate.providerId, parsed.model, parsed.usage)
-        this.budgetTracker.record(parsed.usage.totalTokens, costUsd)
+        this.budgetTracker.record(parsed.usage.totalTokens, costUsd, runId)
         this.options.onTelemetry?.({
           providerId: candidate.providerId,
           model: parsed.model,
@@ -1846,7 +1910,8 @@ export class ModelRouter implements ChatModelPort {
   }
 
   async *streamTurn(request: ChatTurnRequest): AsyncIterable<StreamChunk> {
-    this.budgetTracker.check()
+    const runId = (request as ChatTurnRequest & { runId?: string }).runId ?? 'default'
+    this.budgetTracker.check(runId, this.budgetLimits)
     const chain = this.resolveRouteChain(request.model, request.sensitivity)
     let lastError: unknown
 
@@ -1858,7 +1923,7 @@ export class ModelRouter implements ChatModelPort {
 
       try {
         if (candidate.kind === 'sdk') {
-          for await (const chunk of this.executeSdkStreamTurn(candidate, request)) {
+          for await (const chunk of this.executeSdkStreamTurn(candidate, request, runId)) {
             if (chunk.type === 'text_delta' || chunk.type === 'reasoning_delta' || chunk.type === 'tool_call') {
               emittedContent = true
             }
@@ -1920,7 +1985,7 @@ export class ModelRouter implements ChatModelPort {
               latencyMs,
             }
             const costUsd = this.computeCostUsd(candidate.providerId, responseModel, usage)
-            this.budgetTracker.record(usage.totalTokens, costUsd)
+            this.budgetTracker.record(usage.totalTokens, costUsd, runId)
             this.options.onTelemetry?.({
               providerId: candidate.providerId,
               model: responseModel,
@@ -1949,7 +2014,7 @@ export class ModelRouter implements ChatModelPort {
             latencyMs,
           }
           const costUsd = this.computeCostUsd(candidate.providerId, responseModel, usage)
-          this.budgetTracker.record(usage.totalTokens, costUsd)
+          this.budgetTracker.record(usage.totalTokens, costUsd, runId)
           this.options.onTelemetry?.({
             providerId: candidate.providerId,
             model: responseModel,

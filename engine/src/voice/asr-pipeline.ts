@@ -69,7 +69,7 @@ export function saveVoiceConfig(stateDir: string, patch: Partial<VoiceConfig>): 
 
 export function resolveNativeSpyMacBin(repoRoot: string): string | null {
   const candidates = [
-    process.env.AIU_SPY_MAC_BIN?.trim(),
+    process.env.SUPAMEC_MAC_BIN?.trim(),
     join(repoRoot, 'mac', 'dist', 'SpyMac.app', 'Contents', 'MacOS', 'SpyMac'),
     join(repoRoot, 'mac', '.build', 'release', 'SpyMac'),
     join(repoRoot, 'mac', '.build', 'debug', 'SpyMac'),
@@ -135,7 +135,7 @@ export function buildVolcSaucFullClientRequest(opts: {
   enableSpeakerInfo?: boolean;
 }): Buffer {
   const payload = {
-    user: { uid: opts.uid || 'aiu-spy-user' },
+    user: { uid: opts.uid || 'supamec-user' },
     audio: {
       format: 'pcm',
       rate: 16000,

@@ -147,7 +147,7 @@ export interface CardSignal {
   kind: 'notification'
   category: z.infer<typeof categorySchema>
   entityKey: Ref
-  via: { recognizer: 'card-url-v1' | 'argus.autofix-mr-card' | (string & {}) }
+  via: { recognizer: 'card-url-v1' | (string & {}) }
   occurredAt: string
 }
 const obligationBase = z.object({
@@ -185,25 +185,93 @@ export const redLineCodes = [
 ] as const
 export const redLineCodeSchema = z.enum(redLineCodes)
 export type RedLineCode = z.infer<typeof redLineCodeSchema>
-export const initiatives = ['strict', 'normal', 'proactive'] as const
-export const initiativeSchema = z.enum(initiatives)
+export const initiativeLevels = [0, 1, 2, 3, 4] as const
+export type InitiativeLevel = typeof initiativeLevels[number]
+export const legacyInitiatives = ['strict', 'normal', 'proactive'] as const
+export type LegacyInitiative = typeof legacyInitiatives[number]
+export const initiatives = legacyInitiatives
+export const initiativeLevelSchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+  z.literal(4),
+])
+export const initiativeSchema = z.union([initiativeLevelSchema, z.enum(legacyInitiatives)])
 export type Initiative = z.infer<typeof initiativeSchema>
+
+export function normalizeInitiative(value: Initiative | number | string): InitiativeLevel {
+  if (value === 0 || value === 'strict') return 0
+  if (value === 1 || value === 'normal') return 1
+  if (value === 2 || value === 'proactive') return 2
+  if (value === 3) return 3
+  if (value === 4) return 4
+  throw new RangeError(`Invalid initiative value: ${String(value)}`)
+}
+
+export function legacyInitiativeFromLevel(level: InitiativeLevel): LegacyInitiative {
+  if (level <= 0) return 'strict'
+  if (level === 1) return 'normal'
+  return 'proactive'
+}
+
 export const sendModes = ['strict', 'default', 'auto-60s', 'auto-silent'] as const
 export const sendModeSchema = z.enum(sendModes)
 export type SendMode = z.infer<typeof sendModeSchema>
-export const BUILTIN_SEND_CHANNELS = ['lark_cli_auto', 'larkx_manual', 'larkx_auto_risk'] as const
+export const BUILTIN_SEND_CHANNELS: readonly string[] = []
 export const sendChannels = BUILTIN_SEND_CHANNELS
-export type BuiltinSendChannel = typeof BUILTIN_SEND_CHANNELS[number]
+export type BuiltinSendChannel = string
 export type SendChannel = BuiltinSendChannel
 export type ExtensibleSendChannel = BuiltinSendChannel | (string & {})
 export const sendChannelSchema: z.ZodType<ExtensibleSendChannel> = z.string().trim().regex(/^[a-z][a-z0-9_.:-]{0,63}$/u)
-export const actionIntentSchema = z.object({
+
+export const actionReversibilities = ['reversible', 'irreversible'] as const
+export type ActionReversibility = typeof actionReversibilities[number]
+
+const actionIntentShapeSchema = z.object({
   channel: sendChannelSchema,
-  kind: z.string().trim().min(1),
-  target: z.string().trim().min(1),
-  payload: z.record(z.string(), z.unknown()),
+  kind: z.string().trim().min(1).optional(),
+  action: z.string().trim().min(1).optional(),
+  target: z.string().trim().min(1).optional(),
+  targetRef: z.string().trim().min(1).optional(),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  idempotencyKey: z.string().trim().min(1).optional(),
+  reversibility: z.enum(actionReversibilities).optional(),
   redLines: z.array(redLineCodeSchema).default([]),
+  op: opSchema.optional(),
 }).strict()
+
+export const actionIntentSchema = actionIntentShapeSchema.superRefine((data, ctx) => {
+  if (!data.kind && !data.action && !data.op) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['kind'],
+      message: 'ActionIntent requires kind, action, or op',
+    })
+  }
+  if (!data.target && !data.targetRef) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['target'],
+      message: 'ActionIntent requires target or targetRef',
+    })
+  }
+}).transform((data) => {
+  const resolvedKind = data.kind ?? data.action ?? data.op?.kind ?? 'action'
+  const resolvedTarget = data.target ?? data.targetRef ?? ''
+  return {
+    channel: data.channel,
+    kind: resolvedKind,
+    target: resolvedTarget,
+    payload: data.payload,
+    redLines: data.redLines,
+    ...(data.action !== undefined ? { action: data.action } : {}),
+    ...(data.targetRef !== undefined ? { targetRef: data.targetRef } : {}),
+    ...(data.idempotencyKey !== undefined ? { idempotencyKey: data.idempotencyKey } : {}),
+    ...(data.reversibility !== undefined ? { reversibility: data.reversibility } : {}),
+    ...(data.op !== undefined ? { op: data.op } : {}),
+  }
+})
 export type ActionIntent = z.infer<typeof actionIntentSchema>
 export const replyWaitStatuses = ['waiting', 'answered', 'answered_unverified', 'expired'] as const
 export const replyWaitStatusSchema = z.enum(replyWaitStatuses)

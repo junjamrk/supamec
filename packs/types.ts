@@ -1,10 +1,11 @@
 import type { McpShapeTool } from '../core/chief/tools.ts'
 import type { Recognizer } from '../core/derive/recognizers/types.ts'
-import type { Category, ExtensibleSendChannel } from '../core/domain.ts'
+import type { ActionIntent, Category, ExtensibleSendChannel } from '../core/domain.ts'
+import type { AgentSpecSeed } from '../core/harness/agent-spec.ts'
 import type { OutboundStore } from '../core/outbound/intents.ts'
 import type { PluginManifest } from '../core/plugins/sdk.ts'
 import type { SourceRegistration } from '../core/adapters/personal-source.ts'
-import type { Capability, Clock, UserSessionConnector } from '../core/ports.ts'
+import type { Capability, Clock, UserSessionConnector, WriteResult } from '../core/ports.ts'
 
 export interface ScenarioPackChannel {
   readonly channelId: ExtensibleSendChannel
@@ -40,20 +41,58 @@ export interface ScenarioPackConnectorEntry {
   readonly create?: (opts: Record<string, unknown>) => UserSessionConnector
 }
 
+export interface ChannelWriter {
+  readonly channelId: ExtensibleSendChannel
+  readonly displayName?: string
+  write(intent: ActionIntent, grant?: string): Promise<WriteResult>
+  reconcile?(idempotencyKey: string): Promise<WriteResult>
+}
+
+export interface PackRoutineSeed {
+  readonly routineId?: string
+  readonly kind: 'cron' | 'event' | 'watch_diff' | 'sla_due' | 'daily_checkin'
+  readonly title: string
+  readonly scheduleExpr?: string | null
+  readonly match?: Record<string, unknown> | null
+  readonly agentSpecId?: string | null
+  readonly enabled?: boolean
+}
+
+export interface PackPolicyDefaults {
+  readonly isolatedDomainExclusions?: readonly string[]
+  readonly allowedActionProtocols?: readonly string[]
+  readonly modelPresets?: Readonly<Record<string, unknown>>
+}
+
+export interface PackUiPanel {
+  readonly id: string
+  readonly title: string
+  readonly route?: string
+  readonly icon?: string
+  readonly order?: number
+}
+
 export interface ScenarioPack {
   readonly id: string
   readonly displayName: string
   readonly version: string
   readonly description?: string
   readonly channels: readonly ScenarioPackChannel[]
+  readonly channelWriters?: readonly ChannelWriter[]
   readonly categories: readonly ScenarioPackCategory[]
   readonly commands: readonly ScenarioPackCommand[]
   readonly recognizers: readonly Recognizer[]
   readonly capabilities: readonly ScenarioPackCapabilityEntry[]
   readonly connectors: readonly ScenarioPackConnectorEntry[]
   readonly tools: readonly McpShapeTool[]
+  readonly agentPresets?: readonly AgentSpecSeed[]
+  readonly routines?: readonly PackRoutineSeed[]
+  readonly policyDefaults?: PackPolicyDefaults
+  readonly uiPanels?: readonly PackUiPanel[]
   readonly uiLabels: Readonly<Record<string, string>>
 }
+
+export type ExtensionPack = ScenarioPack
 
 export class ScenarioPackRegistry {
   private readonly packs = new Map<string, ScenarioPack>()
@@ -147,4 +186,68 @@ export class ScenarioPackRegistry {
       permissions: [],
     }))
   }
+
+  allChannelWriters(): Array<ChannelWriter & { packId: string }> {
+    const out: Array<ChannelWriter & { packId: string }> = []
+    for (const pack of this.list()) {
+      for (const writer of pack.channelWriters ?? []) {
+        out.push({ ...writer, packId: pack.id })
+      }
+    }
+    return out
+  }
+
+  allAgentPresets(): AgentSpecSeed[] {
+    const out: AgentSpecSeed[] = []
+    for (const pack of this.list()) {
+      for (const preset of pack.agentPresets ?? []) {
+        out.push(preset)
+      }
+    }
+    return out
+  }
+
+  allRoutines(): Array<PackRoutineSeed & { packId: string }> {
+    const out: Array<PackRoutineSeed & { packId: string }> = []
+    for (const pack of this.list()) {
+      for (const r of pack.routines ?? []) {
+        out.push({ ...r, packId: pack.id })
+      }
+    }
+    return out
+  }
+
+  mergedPolicyDefaults(): {
+    isolatedDomainExclusions: string[]
+    allowedActionProtocols: string[]
+    modelPresets: Record<string, unknown>
+  } {
+    const domains = new Set<string>()
+    const protocols = new Set<string>(['https:', 'http:'])
+    const modelPresets: Record<string, unknown> = {}
+    for (const pack of this.list()) {
+      for (const d of pack.policyDefaults?.isolatedDomainExclusions ?? []) domains.add(d)
+      for (const p of pack.policyDefaults?.allowedActionProtocols ?? []) protocols.add(p)
+      if (pack.policyDefaults?.modelPresets) {
+        Object.assign(modelPresets, pack.policyDefaults.modelPresets)
+      }
+    }
+    return {
+      isolatedDomainExclusions: [...domains],
+      allowedActionProtocols: [...protocols],
+      modelPresets,
+    }
+  }
+
+  allUiPanels(): Array<PackUiPanel & { packId: string }> {
+    const out: Array<PackUiPanel & { packId: string }> = []
+    for (const pack of this.list()) {
+      for (const panel of pack.uiPanels ?? []) {
+        out.push({ ...panel, packId: pack.id })
+      }
+    }
+    return out.sort((a, b) => (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id))
+  }
 }
+
+export const ExtensionPackRegistry = ScenarioPackRegistry

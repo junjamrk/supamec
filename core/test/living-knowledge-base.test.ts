@@ -20,7 +20,7 @@ import { PeopleIndex } from '../knowledge/people-index.ts'
 import { SqliteVecStore } from '../knowledge/sqlite-vec-store.ts'
 import { requiresHumanConfirmationFromMemory } from '../knowledge/trust.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
 import { ensureReviewLearningsOriginSupport } from '../storage/super-agent.ts'
@@ -204,7 +204,18 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     const workMemory = readFileSync(join(brainsDir, 'work-brain', 'MEMORY.md'), 'utf8')
     assert.ok(workMemory.includes('[[projects/release-train]]'))
     assert.ok(workMemory.includes('[[projects/canary-checklist]]'))
-    assert.equal(execFileSync('git', ['-C', join(brainsDir, 'work-brain'), 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '')
+    assert.equal(
+      execFileSync('git', ['-C', join(brainsDir, 'work-brain'), 'status', '--porcelain'], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_TERMINAL_PROMPT: '0',
+        },
+      }).trim(),
+      '',
+    )
 
     // Private L4 page
     await kb.writePage({
@@ -336,7 +347,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       owner: OWNER,
       brain: 'work',
       pageSlug: 'projects/rate-limiter',
-      codeAnchor: 'aiu-spy@abc1234:src/rate-limiter.ts#enforceLimit:L3-L6',
+      codeAnchor: 'supamec@abc1234:src/rate-limiter.ts#enforceLimit:L3-L6',
       discourseRef: 'feishu:msg/om_rl_42',
       workspaceRoot,
       at: 5_000,
@@ -369,7 +380,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     assert.equal(v2.status, 'healed')
     assert.deepEqual(v2.previousRange, { startLine: 3, endLine: 6 })
     assert.deepEqual(v2.healedRange, { startLine: 6, endLine: 9 })
-    assert.equal(v2.anchor.codeAnchor, 'aiu-spy@abc1234:src/rate-limiter.ts#enforceLimit:L6-L9')
+    assert.equal(v2.anchor.codeAnchor, 'supamec@abc1234:src/rate-limiter.ts#enforceLimit:L6-L9')
 
     // Subsequent verification on healed anchor -> verified
     const v3 = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot, nowMs: 8_000 })
@@ -411,7 +422,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       slug: 'projects/deploy',
       title: 'Deploy Runbook',
       compiledTruth: 'Original truth: run smoke tests before deploy.',
-      trustTag: 'owner_verified',
+      trustTag: 'repo_declared',
       nowMs: now,
     })
 
@@ -453,7 +464,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
 
     // 3. Passing dream commits cleanly with allowExternalTools=false and isolated git env (zero global process.env mutation)
     now += 10_000
-    const prevGlobalDisabled = process.env.AIU_NETWORK_DISABLED
+    const prevGlobalDisabled = process.env.SUPAMEC_NETWORK_DISABLED
     const prevGlobalNoProxy = process.env.NO_PROXY
     let observedIsolation: {
       allowExternalTools?: boolean
@@ -474,7 +485,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
           networkAllowed: isolation.networkAllowed,
           gitConfigGlobal: isolation.gitEnv.GIT_CONFIG_GLOBAL,
           gitConfigNosystem: isolation.gitEnv.GIT_CONFIG_NOSYSTEM,
-          procDisabled: process.env.AIU_NETWORK_DISABLED,
+          procDisabled: process.env.SUPAMEC_NETWORK_DISABLED,
           procNoProxy: process.env.NO_PROXY,
         }
         writeWorktreePage({
@@ -534,6 +545,35 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       kb.readPage('work', 'projects/deploy', 'owner')?.compiledTruth,
       'Original truth: run smoke tests before deploy.',
     )
+
+    // 5. P0-3: Dream NEVER overwrites owner_verified compiled truth; diverts to learning_proposals(kind='dream_owner_locked')
+    await kb.writePage({
+      brain: 'work',
+      slug: 'projects/owner-locked-deploy',
+      title: 'Owner Locked Runbook',
+      compiledTruth: 'Owner truth: strict manual freeze during release.',
+      trustTag: 'owner_verified',
+      nowMs: now,
+    })
+    now += 5_000
+    await dream.runDream({
+      owner: OWNER,
+      triggerKind: 'idle',
+      consolidations: [{
+        slug: 'projects/owner-locked-deploy',
+        compiledTruth: 'Dream wants to override freeze.',
+        timelineEntry: 'Proposed override',
+      }],
+    })
+    const lockedAfter = kb.readPage('work', 'projects/owner-locked-deploy', 'owner')
+    assert.equal(lockedAfter?.trustTag, 'owner_verified')
+    assert.equal(lockedAfter?.compiledTruth.split('<!-- proposals -->')[0]?.trim(), 'Owner truth: strict manual freeze during release.')
+    const dbLock = (store as unknown as { db: DatabaseSync }).db
+    const lockedProposal = dbLock
+      .prepare("SELECT kind, scope_key, payload_json FROM learning_proposals WHERE owner = ? AND kind = 'dream_owner_locked' AND scope_key = ?")
+      .get(OWNER, 'kb:projects/owner-locked-deploy') as { kind?: string, scope_key?: string, payload_json?: string } | undefined
+    assert.equal(lockedProposal?.kind, 'dream_owner_locked')
+    assert.ok(lockedProposal?.payload_json?.includes('projects/owner-locked-deploy'))
   })
 
   it('implements Surpass 3 session-to-commit pointers & brief(task), Loophole 5 downgrade across create_draft/Chief/Harness, and /api/desk dream brief without pendingLearnings popups', async t => {
@@ -602,8 +642,14 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     assert.equal(extBrief.sessionCommits.some(c => c.brain === 'private'), false)
     assert.equal(extBrief.sessionCommits[0]?.cliKind, 'codex')
 
-    // Make dmNormal auto-silent eligible
+    // Make dmNormal auto-silent eligible and register outbound channel used by create_draft
     makeAutoSilentEligible(store, OWNER, dmNormal, nowMs)
+    store.outbound.registerChannel({
+      channelId: 'manual',
+      packId: 'manual',
+      kind: 'manual',
+      displayName: 'Manual',
+    })
 
     let sendCalls = 0
     const gate = new OutboundGate({
@@ -648,13 +694,13 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     // 2. ChiefAgent end-to-end: retrieves DualBrain citation (agent_dreamed) + calls list_obligations & create_draft
     let turnCount = 0
     const chiefModel: ChatModelPort = {
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       async turn() {
         turnCount += 1
         if (turnCount === 1) {
           return {
             text: '',
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 2,
             usage: { inputTokens: 50, cachedInputTokens: 0, outputTokens: 20, totalTokens: 70 },
             toolCalls: [
@@ -676,7 +722,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
         }
         return {
           text: '草稿已生成，等待你确认后才会发送。',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 2,
           usage: { inputTokens: 50, cachedInputTokens: 0, outputTokens: 15, totalTokens: 65 },
           toolCalls: [],
@@ -716,7 +762,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       title: 'KB Draft Check',
       rootSession: {
         runtimeId: 'internal',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         cwd: dir,
         sandboxTier: 'seatbelt_ro',
         maxSensitivity: 'normal',
@@ -797,7 +843,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       seedStore.close()
     }
 
-    const res = await request(`${url}/api/desk`, { headers: { 'X-AIU-Token': token } })
+    const res = await request(`${url}/api/desk`, { headers: { 'X-SupaMec-Token': token } })
     assert.equal(res.status, 200)
     const desk = deskResponse.parse(await res.json())
     assert.equal(desk.brief.some(item => item.kind === 'learning'), false)

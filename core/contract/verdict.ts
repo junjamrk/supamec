@@ -6,13 +6,48 @@ export const WHY_MAX_CHARS = 60
 
 export const verdictActionKinds = ['open_link', 'draft_reply', 'mark_done'] as const
 
-const safeActionProtocols = new Set(['https:', 'http:', 'lark:'])
+export const DEFAULT_SAFE_ACTION_PROTOCOLS = ['https:', 'http:'] as const
+
+const registeredActionProtocols = new Set<string>(DEFAULT_SAFE_ACTION_PROTOCOLS)
+
+export function normalizeActionProtocol(raw: string): string {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed) return ''
+  return trimmed.endsWith(':') ? trimmed : `${trimmed}:`
+}
+
+export function registerAllowedActionProtocols(protocols: readonly string[]): void {
+  for (const raw of protocols) {
+    const norm = normalizeActionProtocol(raw)
+    if (norm) registeredActionProtocols.add(norm)
+  }
+}
+
+export function unregisterAllowedActionProtocols(protocols: readonly string[]): void {
+  for (const raw of protocols) {
+    const norm = normalizeActionProtocol(raw)
+    if (norm && !(DEFAULT_SAFE_ACTION_PROTOCOLS as readonly string[]).includes(norm)) {
+      registeredActionProtocols.delete(norm)
+    }
+  }
+}
+
+export function resetAllowedActionProtocols(): void {
+  registeredActionProtocols.clear()
+  for (const proto of DEFAULT_SAFE_ACTION_PROTOCOLS) {
+    registeredActionProtocols.add(proto)
+  }
+}
+
+export function getAllowedActionProtocols(): string[] {
+  return [...registeredActionProtocols]
+}
 
 export function codePointLength(value: string): number {
   return [...value].length
 }
 
-export function isSafeActionUrl(target: string): boolean {
+export function isSafeActionUrl(target: string, allowedProtocols?: readonly string[]): boolean {
   if (!target || /[\s\u0000-\u001f\u007f]/u.test(target)) return false
   let parsed: URL
   try {
@@ -20,7 +55,10 @@ export function isSafeActionUrl(target: string): boolean {
   } catch {
     return false
   }
-  if (!safeActionProtocols.has(parsed.protocol)) return false
+  const allowed = allowedProtocols
+    ? new Set(allowedProtocols.map(normalizeActionProtocol).filter(Boolean))
+    : registeredActionProtocols
+  if (!allowed.has(parsed.protocol)) return false
   if (parsed.username !== '' || parsed.password !== '') return false
   const afterScheme = target.slice(parsed.protocol.length)
   if (afterScheme.startsWith('//')) {
@@ -85,7 +123,7 @@ export const verdictSchema = verdictShapeSchema.superRefine((data, ctx) => {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['action', 'target'],
-      message: 'open_link target must be an https, http, or lark URL without whitespace or credentials',
+      message: 'open_link target must use an allowed protocol (default https or http) without whitespace or credentials',
     })
   }
 }).transform(normalizeVerdict)

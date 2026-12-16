@@ -302,19 +302,12 @@ it('boots core/main.ts with live defaults, --observe-only override, fail-closed 
     },
     token: 'test-token-1234567890',
     hasGatewayToken: () => false,
-    feishuCliRunner: async () => ({
-      exitCode: 0,
-      stderr: '',
-      stdout: JSON.stringify({ appId: 'cli_test', identities: { user: { available: false } } }),
-    }),
   })
 
   assert.equal(daemon.config.observeOnly, false)
-  assert.equal(daemon.config.capabilities.bpm, true)
-  assert.equal(daemon.config.capabilities.securityFde, true)
-  assert.equal(daemon.config.capabilities.oncall, true)
+  assert.deepEqual(daemon.packsEnabled, ['coding', 'research', 'github'])
   assert.equal(daemon.writeEnabled, true)
-  assert.deepEqual(daemon.connectors, ['feishu-cli'])
+  assert.deepEqual(daemon.connectors, [])
   assert.equal(daemon.triageModel, 'Aiden/triage-fast')
   assert.equal(daemon.chiefModel, 'Aiden/chief-strong')
   assert.equal(daemon.hasGatewayToken, false)
@@ -323,10 +316,16 @@ it('boots core/main.ts with live defaults, --observe-only override, fail-closed 
   try {
     const res = await request(`${url}/api/health`)
     assert.equal(res.status, 200)
+    const packsRes = await request(`${url}/api/packs`, {
+      headers: { 'X-SupaMec-Token': 'test-token-1234567890' },
+    })
+    assert.equal(packsRes.status, 200)
+    const packsBody = await packsRes.json() as { items: Array<{ id: string }> }
+    assert.deepEqual(packsBody.items.map(p => p.id), ['coding', 'github', 'research'])
     // Graceful Chief degradation when gateway token is absent (no crash, deterministic degraded badge).
     const askRes = await request(`${url}/api/chief/ask`, {
       method: 'POST',
-      headers: { 'X-Aiu-Token': 'test-token-1234567890', 'Content-Type': 'application/json' },
+      headers: { 'X-SupaMec-Token': 'test-token-1234567890', 'Content-Type': 'application/json' },
       body: JSON.stringify({ question: '我有哪些待办？' }),
     })
     assert.equal(askRes.status, 200)
@@ -414,7 +413,7 @@ it('reads workspace source files safely with path confinement and supports mock 
       id: 'w1',
       owner: 'owner_test',
       project: 'P',
-      entity: 'ref:aiu/local/entity/doc-1',
+      entity: 'ref:supamec/local/entity/doc-1',
       subject: 'release',
       goalRef: 'workspace:release-note.md',
       predicate: { kind: 'elapsed', anchor: 'start' },
@@ -429,7 +428,7 @@ it('reads workspace source files safely with path confinement and supports mock 
       id: 'w2',
       owner: 'owner_test',
       project: 'P',
-      entity: 'ref:aiu/local/entity/doc-2',
+      entity: 'ref:supamec/local/entity/doc-2',
       subject: 'release',
       goalRef: 'workspace:../outside.md',
       predicate: { kind: 'elapsed', anchor: 'start' },
@@ -673,7 +672,7 @@ it('M0-INT: applies 033-harness-v3-fixes via Store, supports ActionIntent/widene
       stateDir: join(folder, 'full'),
       apiPort: 0,
       observeOnly: true,
-      runtime: { acpCommand: '/bin/echo', acpArgs: ['--acp'] },
+      runtime: { watchAgentSpecs: false, acpCommand: '/bin/echo', acpArgs: ['--acp'] },
     },
     connectors: {},
     token: 'router-token-1234',
@@ -799,5 +798,236 @@ it('M0-INT: onInboxDelivered pages strictly after beforeId beyond the first deli
     assert.notEqual(deliveredRefs[0], deliveredRefs[1])
   } finally {
     await engine.stop()
+  }
+})
+
+it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientJudge + triageModel, and domain-agnostic packs wire end-to-end', async t => {
+  const request = await loopbackClient(t)
+  const folder = mkdtempSync(join(tmpdir(), 'wave3-m7a-'))
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const token = 'wave3-owner-token-12345'
+  const headers = { 'X-SupaMec-Token': token, 'Content-Type': 'application/json' }
+  const pluginDir = join(folder, 'plugins', 'demo-plugin')
+  mkdirSync(pluginDir, { recursive: true })
+  writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({
+    id: 'demo-plugin',
+    name: 'Demo Plugin',
+    version: '1.0.0',
+    kind: 'tool',
+    permissions: ['tools'],
+    trust: 'untrusted',
+    enabled: false,
+  }), 'utf8')
+
+  const triageCalls: string[] = []
+  const daemon = createSuperAgentDaemon({
+    config: {
+      owner: 'owner_v4',
+      stateDir: folder,
+      apiPort: 0,
+      observeOnly: false,
+      packs: { enabled: ['coding', 'research', 'github', 'voice'], config: {} },
+    },
+    token,
+    hasGatewayToken: () => false,
+    triageModel: {
+      model: 'Aiden/triage-test',
+      async generate<T>(req: { context: string }) {
+        triageCalls.push(req.context)
+        return {
+          engage: false,
+          reason: 'no_action_needed',
+          triggerEventId: null,
+        } as T
+      },
+    },
+  })
+
+  const url = await daemon.start()
+  try {
+    // 1. Subsystems wired cleanly (ToolRegistry, HookBus, OpenLoops, DeferredAgency, ChannelRouter, SpecSync watching)
+    assert.ok(daemon.toolRegistry())
+    assert.ok(daemon.hookBus())
+    assert.ok(daemon.openLoops())
+    assert.ok(daemon.deferredAgency())
+    assert.ok(daemon.channelRouter())
+    assert.ok(daemon.pluginLoader())
+    assert.deepEqual(daemon.packRegistry()?.list().map(p => p.id), ['coding', 'github', 'research', 'voice'])
+
+    // 2. POST /mcp rejects unauthenticated and accepts owner bearer token for initialize
+    const unauthMcp = await request(`${url}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } }),
+    })
+    assert.equal(unauthMcp.status, 401)
+    const authMcp = await request(`${url}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } }),
+    })
+    assert.equal(authMcp.status, 200)
+    const mcpInit = await authMcp.json() as { result?: { serverInfo?: { name: string } } }
+    assert.equal(mcpInit.result?.serverInfo?.name, 'supamec-core')
+
+    // 3. Harness spec export & import
+    const exportRes = await request(`${url}/api/harness/specs/github-maintainer/export`, {
+      headers: { 'X-SupaMec-Token': token },
+    })
+    assert.equal(exportRes.status, 200)
+    const exportBody = await exportRes.json() as { spec_id: string; markdown: string }
+    assert.equal(exportBody.spec_id, 'github-maintainer')
+    assert.ok(exportBody.markdown.includes('github-maintainer'))
+    const importedMd = exportBody.markdown.replace(/spec_id:\s*github-maintainer/u, 'spec_id: custom-imported-agent')
+    const importRes = await request(`${url}/api/harness/specs/import`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ markdown: importedMd }),
+    })
+    assert.equal(importRes.status, 201)
+    const importBody = await importRes.json() as { imported: boolean; spec: { specId: string } }
+    assert.equal(importBody.imported, true)
+    assert.equal(importBody.spec.specId, 'custom-imported-agent')
+
+    // 4. GET/PATCH /api/policy/dials (sparse inheritance + null reset)
+    const patchDialRes = await request(`${url}/api/policy/dials`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ scopeKey: 'contact:alice', field: 'initiative', value: 2 }),
+    })
+    assert.equal(patchDialRes.status, 200)
+    const getDialRes = await request(`${url}/api/policy/dials?scopeChain=contact:alice,owner`, {
+      headers: { 'X-SupaMec-Token': token },
+    })
+    assert.equal(getDialRes.status, 200)
+    const dialBody = await getDialRes.json() as { resolved: { initiative: { value: number; source: string; revision: number } } }
+    assert.equal(dialBody.resolved.initiative.value, 2)
+    assert.equal(dialBody.resolved.initiative.source, 'contact:alice')
+    const resetDialRes = await request(`${url}/api/policy/dials`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ scopeKey: 'contact:alice', field: 'initiative', value: null }),
+    })
+    assert.equal(resetDialRes.status, 200)
+
+    // 5. GET/PATCH /api/ambient/policies + shouldObserveRoom + triageModel wiring
+    const ambPatch = await request(`${url}/api/ambient/policies`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ stream: 'room_quiet', groupPolicy: 'every_message', botPolicy: 'treat_like_person' }),
+    })
+    assert.equal(ambPatch.status, 200)
+    const ambGet = await request(`${url}/api/ambient/policies?stream=room_quiet`, {
+      headers: { 'X-SupaMec-Token': token },
+    })
+    assert.equal(ambGet.status, 200)
+    const ambBody = await ambGet.json() as { policy: { effectiveGroupPolicy: string } }
+    assert.equal(ambBody.policy.effectiveGroupPolicy, 'every_message')
+    assert.equal(daemon.ambientJudge()?.shouldObserveRoom('owner_v4', 'room_quiet'), true)
+    const obsRes = daemon.ambientJudge()!.observeMessage({
+      owner: 'owner_v4',
+      stream: 'room_quiet',
+      eventId: 'ev_amb_1',
+      senderId: 'peer_1',
+      text: 'anyone looking at this build failure?',
+      nowMs: 1_000,
+    })
+    assert.equal(obsRes.accepted, true)
+    const evalRes = await daemon.ambientJudge()!.evaluateRoom('owner_v4', 'room_quiet', { force: true, nowMs: 2_000 })
+    assert.equal(evalRes.evaluated, true)
+    assert.equal(evalRes.engaged, false)
+    assert.equal(triageCalls.length, 1)
+
+    // 6. GET/POST /api/plugins & GET/POST /api/proposals
+    const pluginsGet = await request(`${url}/api/plugins`, { headers: { 'X-SupaMec-Token': token } })
+    assert.equal(pluginsGet.status, 200)
+    const pluginsBody = await pluginsGet.json() as { items: Array<{ id: string; enabled: boolean }> }
+    assert.equal(pluginsBody.items.some(p => p.id === 'demo-plugin' && p.enabled === false), true)
+    const createProp = await request(`${url}/api/proposals`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ kind: 'send_mode_promotion', scopeKey: 'contact:bob', payload: { contactRef: 'contact:bob' } }),
+    })
+    assert.equal(createProp.status, 201)
+    const createdPropBody = await createProp.json() as { proposal: { proposalId: string } }
+    const confirmProp = await request(`${url}/api/proposals/${createdPropBody.proposal.proposalId}/confirm`, {
+      method: 'POST',
+      headers,
+    })
+    assert.equal(confirmProp.status, 200)
+
+    // 7. GET / POST /api/open-loops & POST /api/voice/ingest & POST /api/presence (charging)
+    const seededLoop = daemon.openLoops()!.upsertLoop({
+      owner: 'owner_v4',
+      stream: 'room_quiet',
+      dedupeKey: 'loop:m7a:1',
+      state: 'pending_me',
+      direction: 'i_owe',
+      title: 'Follow up with QA',
+    })
+    const loopsGet = await request(`${url}/api/open-loops`, { headers: { 'X-SupaMec-Token': token } })
+    assert.equal(loopsGet.status, 200)
+    const loopDone = await request(`${url}/api/open-loops/${seededLoop.loopId}/done`, {
+      method: 'POST',
+      headers,
+    })
+    assert.equal(loopDone.status, 200)
+    const loopDoneBody = await loopDone.json() as { loop: { state: string } }
+    assert.equal(loopDoneBody.loop.state, 'done')
+
+    const voiceRes = await request(`${url}/api/voice/ingest`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        meetingId: 'mtg-v4-1',
+        title: 'Design Sync',
+        segments: [{ speaker: 'owner_v4', startMs: 1000, text: 'I will send the PR link today.' }],
+      }),
+    })
+    assert.equal(voiceRes.status, 200)
+
+    const presenceRes = await request(`${url}/api/presence`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ frontApp: 'Xcode', idle: 4000, charging: true }),
+    })
+    assert.equal(presenceRes.status, 200)
+    const presenceBody = await presenceRes.json() as { snapshot: { charging: boolean } }
+    assert.equal(presenceBody.snapshot.charging, true)
+
+    // 8. POST /api/intents/:key/reject & /api/chief/sessions/:id/abort
+    const gate = daemon.outboundGate()!
+    const draft = gate.createDraft({
+      owner: 'owner_v4',
+      initiatedBy: 'owner',
+      project: 'work',
+      sourceRef: 'ref:local/t/message/1',
+      target: 'ref:local/t/conversation/c1',
+      targetKind: 'dm',
+      op: { kind: 'send', text: 'Draft reply' },
+      knowledgeRevisions: [],
+      audience: [],
+      grantVersion: 'local-v1',
+    })
+    const rejectRes = await request(`${url}/api/intents/${encodeURIComponent(draft.idempotencyKey)}/reject`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ reason: 'not_needed' }),
+    })
+    assert.equal(rejectRes.status, 200)
+    const rejectBody = await rejectRes.json() as { state: string }
+    assert.equal(rejectBody.state, 'denied')
+
+    const abortSessRes = await request(`${url}/api/chief/sessions/nonexistent_sess/abort`, {
+      method: 'POST',
+      headers,
+    })
+    assert.equal(abortSessRes.status, 200)
+  } finally {
+    await daemon.stop()
   }
 })

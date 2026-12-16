@@ -205,7 +205,7 @@ function acquireKernelFlock(lockPath: string): KernelFlockHandle {
     } catch {
       // ignore
     }
-    throw new Error(`AIU-SPY engine runtime lock already held (${lockPath})`);
+    throw new Error(`SupaMec engine runtime lock already held (${lockPath})`);
   }
 
   if (res.error || res.signal || res.status !== 0) {
@@ -219,7 +219,7 @@ function acquireKernelFlock(lockPath: string): KernelFlockHandle {
       : res.signal
         ? `signal=${res.signal}`
         : `status=${String(res.status)} stderr=${(res.stderr ?? '').trim()}`;
-    throw new Error(`Failed to acquire AIU-SPY kernel flock (${lockPath}): ${detail}`);
+    throw new Error(`Failed to acquire SupaMec kernel flock (${lockPath}): ${detail}`);
   }
 
   let closed = false;
@@ -416,7 +416,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const reposConfigPath = options.reposConfigPath ?? join(stateDir, 'repos.yaml');
   const triggersConfigPath = options.triggersConfigPath ?? join(stateDir, 'triggers.yaml');
   const webDir = options.webDir ?? join(repoRoot, 'web');
-  const vendorDir = options.vendorDir ?? join(repoRoot, 'vendor', 'aiu');
+  const vendorDir = options.vendorDir ?? join(repoRoot, 'vendor', 'integrations');
   const meegoMutateScriptPath =
     options.meegoMutateScriptPath ?? join(repoRoot, 'engine', 'scripts', 'meego_mutate.py');
   const promptsDir = options.promptsDir ?? join(repoRoot, 'engine', 'prompts');
@@ -470,7 +470,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
   const attention = new AttentionEngine(db, triggers, now);
   const router = new RepoRouter(repos);
   const commandRunner = options.commandRunner ?? createDefaultCommandRunner();
-  // v5: Isolate ALL internal `aiu-spy` Codex executions into `<stateDir>/codex-home`
+  // v5: Isolate ALL internal `supamec` Codex executions into `<stateDir>/codex-home`
   // (symlinking only `auth.json` + `config.toml` from `~/.codex`) so we NEVER pollute
   // the user's real `~/.codex/sessions/` or Codex App sidebar!
   const isolatedCodexHomeDir = options.codexHomeDir
@@ -481,7 +481,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     stateDir,
     codexHomeDir: isolatedCodexHomeDir,
     defaultModel: triggers.codex?.model,
-    autoPreferRunningAiuGateway: isDirectEntrypoint,
+    autoPreferRunningLocalGateway: isDirectEntrypoint,
     onLog: (level, msg, meta) => {
       logger.log(level, 'provider', msg, meta);
     },
@@ -3991,7 +3991,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     now,
   });
 
-  // AIU-SPY 3.0 · Personal SuperAgent engines:
+  // SupaMec 3.0 · Personal SuperAgent engines:
   // 1) AutonomyEngine (AB natural autonomy + 100% white-box LiveWatchers + Confirmation Point 6 sniffer)
   // 2) KnowledgeEngine (`PageIndex × Karpathy LLM Wiki` Codex memory skill)
   // 3) PerceptionFunnel (4-tier anti-explosion sieve + 80-msg ring buffer + BurstCoalescer + PlatformConnectors)
@@ -4549,11 +4549,11 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
       v1AuthorizedRepos[svc.id] = expandHome(svc.repo);
     }
   }
-  if (!v1AuthorizedRepos['aiu-spy'] && existsSync(join(repoRootPath, '.git'))) {
-    v1AuthorizedRepos['aiu-spy'] = repoRootPath;
+  if (!v1AuthorizedRepos['supamec'] && existsSync(join(repoRootPath, '.git'))) {
+    v1AuthorizedRepos['supamec'] = repoRootPath;
   }
   const v1Hub = new LanguageModelHub({
-    aiuGateway: providerManager.registry.get('aiu-gateway') as never,
+    localGateway: providerManager.registry.get('local-gateway') as never,
   });
   const v1Router = new RoleRouter({ hub: v1Hub });
   const v1CodingRuntime = new CodexAppServerCodingRuntime(providerManager);
@@ -6495,7 +6495,7 @@ export function createSpyRuntime(options: CreateSpyRuntimeOptions = {}): SpyRunt
     const bound = await httpServer.listen(host, port);
     startedHttp = true;
 
-    // Materialize isolated `$CODEX_HOME/config.toml` for the active Provider (e.g. AIU Gateway Codex)
+    // Materialize isolated `$CODEX_HOME/config.toml` for the active Provider (e.g. SupaMec Gateway Codex)
     if (dbPath !== ':memory:') {
       try {
         const plan = await providerManager.materializeActiveLaunchPlan();
@@ -6751,14 +6751,14 @@ async function runCli(): Promise<void> {
   });
   installProcessErrorHooks(runtime.logger);
   const bound = await runtime.start();
-  runtime.logger.info('engine', 'AIU-SPY engine started and listening', {
+  runtime.logger.info('engine', 'SupaMec engine started and listening', {
     pid: process.pid,
     url: bound.url,
     wsStarted: bound.wsStarted,
     logFile: runtime.logger.logFilePath,
   });
   process.stdout.write(
-    `[spy-engine] AIU-SPY 3.0 · Personal SuperAgent listening on ${bound.url} (ws=${bound.wsStarted ? 'on' : 'off'}, logs=${runtime.logger.logFilePath})\n`,
+    `[spy-engine] SupaMec 3.0 · Personal SuperAgent listening on ${bound.url} (ws=${bound.wsStarted ? 'on' : 'off'}, logs=${runtime.logger.logFilePath})\n`,
   );
 
   let shuttingDown = false;

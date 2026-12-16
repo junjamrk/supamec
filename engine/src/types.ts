@@ -51,7 +51,7 @@ export type OpType =
   | 'memory.apply_style'
   | 'memory.update'
   | 'grant.offer'
-  | 'aiu.dispatch'
+  | 'task.dispatch'
   | 'job.choose'
   | 'job.resume'
   | 'card.dismiss'

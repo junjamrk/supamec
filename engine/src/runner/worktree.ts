@@ -196,7 +196,7 @@ export class GitWorktreeManager implements RepairWorktreePort {
    * so the worktree's real index and working tree are NEVER mutated!
    */
   async snapshotCandidateTree(worktreePath: string): Promise<string> {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'aiu-spy-tree-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'supamec-tree-'));
     const tmpIndex = join(tmpDir, 'index');
     try {
       const env = { GIT_INDEX_FILE: tmpIndex };
@@ -336,9 +336,9 @@ export class GitWorktreeManager implements RepairWorktreePort {
     if (commitRes.code !== 0 && /user\.name|user\.email|Author identity/i.test(commitRes.stderr)) {
       commitRes = await this.git(worktreePath, [
         '-c',
-        'user.name=aiu-spy',
+        'user.name=supamec',
         '-c',
-        'user.email=aiu-spy@local',
+        'user.email=supamec@local',
         'commit-tree',
         treeSha,
         '-p',
@@ -768,9 +768,9 @@ export class GitWorktreeManager implements RepairWorktreePort {
     if (commitRes.code !== 0 && /user\.name|user\.email|Author identity/i.test(commitRes.stderr)) {
       commitRes = await this.git(worktreePath, [
         '-c',
-        'user.name=aiu-spy',
+        'user.name=supamec',
         '-c',
-        'user.email=aiu-spy@local',
+        'user.email=supamec@local',
         'commit',
         '-m',
         message,
@@ -866,9 +866,9 @@ export class GitWorktreeManager implements RepairWorktreePort {
       await this.git(worktreePath, ['revert', '--abort']);
       revertRes = await this.git(worktreePath, [
         '-c',
-        'user.name=aiu-spy',
+        'user.name=supamec',
         '-c',
-        'user.email=aiu-spy@local',
+        'user.email=supamec@local',
         'revert',
         '--no-edit',
         resolvedCommit,

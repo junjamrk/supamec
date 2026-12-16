@@ -25,7 +25,7 @@ import {
   type RuntimeProbeResult,
   type RuntimeSessionHandle,
 } from '../runtime/adapter.ts'
-import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/local-gateway.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundStore } from '../outbound/intents.ts'
@@ -204,7 +204,12 @@ describe('Dynamic Harness Engine (B3)', () => {
     const tmpRepo = realpathSync(mkdtempSync(join(tmpdir(), 'harness-git-')))
     try {
       // Initialize real git repo with an initial commit so `git worktree add` runs genuinely
-      const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      }
       execFileSync('git', ['-C', tmpRepo, 'init', '-b', 'main'], { stdio: 'ignore', env: gitEnv })
       execFileSync('git', ['-C', tmpRepo, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore', env: gitEnv })
       execFileSync('git', ['-C', tmpRepo, 'config', 'user.name', 'Test Owner'], { stdio: 'ignore', env: gitEnv })
@@ -227,7 +232,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         budgetTokens: 50_000,
         rootSession: {
           runtimeId: 'internal',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           cwd: tmpRepo,
           sandboxTier: 'seatbelt_rw',
           maxSensitivity: 'l4',
@@ -242,7 +247,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         name: 'Code Reviewer',
         role: 'reviewer',
         runtimeId: 'internal',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         sandboxTier: 'seatbelt_ro',
         maxSensitivity: 'normal',
         systemPrompt: 'Review diffs carefully.',
@@ -404,7 +409,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         maxChildren: 10,
         rootSession: {
           runtimeId: 'internal',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           providerCeiling: 'l4',
           cwd: '/tmp',
           sandboxTier: 'seatbelt_rw',
@@ -433,9 +438,9 @@ describe('Dynamic Harness Engine (B3)', () => {
       // Switching to first-party L4 model succeeds
       const switched = await toolset.invoke('switch_model', {
         sessionId: rootId,
-        targetModel: 'Aiden/aiu-gpt-6.1-sol',
+        targetModel: 'Aiden/pro-gpt-6.1-sol',
       }, ctx) as { model: string; providerCeiling: string }
-      assert.equal(switched.model, 'Aiden/aiu-gpt-6.1-sol')
+      assert.equal(switched.model, 'Aiden/pro-gpt-6.1-sol')
       assert.equal(switched.providerCeiling, 'l4')
 
       // Loophole 2: fork inherits taint and FORBIDS L4 to external CLIs (codex, claude, opencode, acp, pty)
@@ -464,7 +469,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         title: 'Board Taint Run',
         rootSession: {
           runtimeId: 'internal',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           providerCeiling: 'l4',
           cwd: '/tmp',
           sandboxTier: 'seatbelt_rw',
@@ -477,7 +482,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         source: 'owner_ui', // owner adds clean normal internal session
         mode: 'single',
         runtimeId: 'internal',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         providerCeiling: 'l4',
         maxSensitivity: 'normal',
         taintTags: [],
@@ -508,16 +513,11 @@ describe('Dynamic Harness Engine (B3)', () => {
       assert.ok(posted.taintTags.includes('l4'))
       assert.ok(posted.taintTags.includes('source:hr-note'))
 
-      // External 'normal'-ceiling session is BLOCKED from reading L4 board message (Loophole 3)
-      assert.throws(
-        () => {
-          engine.readBoard({ runId: boardRun.runId, sessionId: externalReader.sessionId })
-        },
-        (err: unknown) =>
-          err instanceof HarnessPolicyError &&
-          err.code === 'taint_violation' &&
-          err.loophole === 'L3',
-      )
+      // External 'normal'-ceiling session reads board: L4 items are redacted cleanly instead of throwing taint_violation DoS
+      const extRead = engine.readBoard({ runId: boardRun.runId, sessionId: externalReader.sessionId })
+      assert.equal(extRead.messages.length, 0)
+      assert.equal(extRead.redactedCount, 1)
+      assert.equal(extRead.mergedTaintTags.includes('l4'), false)
 
       // Internal session reads board -> monotonically inherits L4 taint tags
       const readRes = engine.readBoard({ runId: boardRun.runId, sessionId: normalInternal.sessionId })
@@ -623,7 +623,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         budgetTokens: 1_000,
         rootSession: {
           runtimeId: 'internal',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           providerCeiling: 'l4',
           cwd: '/tmp',
           sandboxTier: 'seatbelt_ro',
@@ -818,7 +818,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         title: 'Pi Agent Core Loop Run',
         rootSession: {
           runtimeId: 'pi-agent-core',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           cwd: '/tmp',
           sandboxTier: 'seatbelt_rw',
         },
@@ -827,7 +827,7 @@ describe('Dynamic Harness Engine (B3)', () => {
 
       let callNum = 0
       const mockModelPort: ChatModelPort = {
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         async turn(_req: ChatTurnRequest): Promise<ChatTurnResponse> {
           callNum += 1
           if (callNum === 1) {
@@ -844,7 +844,7 @@ describe('Dynamic Harness Engine (B3)', () => {
                 },
               ],
               usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-              model: 'Aiden/aiu-gpt-6-astra',
+              model: 'Aiden/pro-gpt-6-astra',
               latencyMs: 5,
             }
           }
@@ -852,7 +852,7 @@ describe('Dynamic Harness Engine (B3)', () => {
             text: 'All done via pi-agent-core.',
             toolCalls: [],
             usage: { inputTokens: 12, cachedInputTokens: 0, outputTokens: 8, totalTokens: 20 },
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 5,
           }
         },
@@ -860,7 +860,7 @@ describe('Dynamic Harness Engine (B3)', () => {
 
       const loop = new HarnessAgentLoop({
         sessionId,
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         systemPrompt: 'You are a coordinator.',
         modelPort: mockModelPort,
         tools: toolset.toLoopTools({ runId: run.runId, owner: 'owner', sessionId }),
@@ -925,7 +925,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         budgetTokens: 20_000,
         rootSession: {
           runtimeId: 'internal',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           providerCeiling: 'l4',
           cwd: '/tmp',
           sandboxTier: 'seatbelt_ro',
@@ -941,7 +941,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         source: 'owner_ui',
         parentSessionId: null,
         runtimeId: 'internal',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         sandboxTier: 'seatbelt_rw',
         maxSensitivity: 'l4',
         taintTags: ['l4'],
@@ -1083,7 +1083,7 @@ describe('Dynamic Harness Engine (B3)', () => {
       assert.equal(isExternalCliRuntime('local:codex'), true)
       assert.equal(isExternalCliRuntime('bj02:claude'), true)
       assert.equal(isExternalCliRuntime('local:opencode'), true)
-      assert.equal(resolveProviderSensitivityCeiling('Aiden/aiu-gpt-6-astra', 'local:codex', 'l4'), 'unknown')
+      assert.equal(resolveProviderSensitivityCeiling('Aiden/pro-gpt-6-astra', 'local:codex', 'l4'), 'unknown')
       assert.equal(resolveProviderSensitivityCeiling('openai/gpt-5', 'internal', 'l4'), 'normal')
 
       const abortedHandles: string[] = []
@@ -1126,7 +1126,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         title: 'Normalization & Pipeline Run',
         rootSession: {
           runtimeId: 'local:codex',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           providerCeiling: 'l4',
           cwd: '/tmp',
           sandboxTier: 'seatbelt_rw',
@@ -1299,7 +1299,7 @@ describe('Dynamic Harness Engine (B3)', () => {
       const turnGate = new Promise<void>((r) => { releaseTurn = r })
       let turnCall = 0
       const modelPort: ChatModelPort = {
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         async turn() {
           turnCall += 1
           if (turnCall === 1) {
@@ -1310,7 +1310,7 @@ describe('Dynamic Harness Engine (B3)', () => {
             text: 'Resumed after interrupt.',
             toolCalls: [],
             usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 1,
           }
         },
@@ -1536,7 +1536,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         outboundGate: gate,
         runCanaryProbeOnSpawn: false,
         modelPort: {
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           async turn(req) {
             seenModels.push(String((req as ChatTurnRequest & { model?: string }).model ?? ''))
             const lastUser = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? ''
@@ -1544,7 +1544,7 @@ describe('Dynamic Harness Engine (B3)', () => {
               text: `Reply seeing ${req.messages.length} msgs (${lastUser})`,
               toolCalls: [],
               usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-              model: String((req as ChatTurnRequest & { model?: string }).model ?? 'Aiden/aiu-gpt-6-astra'),
+              model: String((req as ChatTurnRequest & { model?: string }).model ?? 'Aiden/pro-gpt-6-astra'),
               latencyMs: 1,
             }
           },
@@ -1566,7 +1566,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         maxChildren: 20,
         rootSession: {
           runtimeId: 'internal',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           providerCeiling: 'l4',
           maxSensitivity: 'normal',
           cwd: '/tmp',
@@ -1636,7 +1636,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         forSessionId: extWaiter.sessionId,
         waitFor: 'board_message',
         afterSeq: seqBeforeWait,
-        timeoutMs: 1_000,
+        timeoutMs: 80,
       })
       engine.postBoard({
         runId: run.runId,
@@ -1646,13 +1646,13 @@ describe('Dynamic Harness Engine (B3)', () => {
       })
       await assert.rejects(
         () => extWaitPromise,
-        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'taint_violation' && err.loophole === 'L3',
+        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'taint_violation',
       )
-      // Immediate check also fails closed for external CLI
-      await assert.rejects(
-        () => engine.wait({ runId: run.runId, forSessionId: extWaiter.sessionId, waitFor: 'board_message' }),
-        (err: unknown) => err instanceof HarnessPolicyError && err.loophole === 'L3',
-      )
+      // Immediate readBoard redacts L4 item without throwing taint_violation DoS and preserves external ceiling
+      const extImmediateRead = engine.readBoard({ runId: run.runId, sessionId: extWaiter.sessionId })
+      assert.equal(extImmediateRead.messages.length, 0)
+      assert.equal(extImmediateRead.redactedCount, 1)
+      assert.equal(store.harness.getSession(extWaiter.sessionId)!.maxSensitivity, 'normal')
       // Internal waiter receives board message AND monotonically merges L4 taint
       const intWaitRes = await engine.wait({
         runId: run.runId,
@@ -1668,7 +1668,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         title: 'Broadcast Ack Run',
         maxDepth: 3,
         maxChildren: 15,
-        rootSession: { runtimeId: 'internal', model: 'Aiden/aiu-gpt-6-astra', providerCeiling: 'l4', cwd: '/tmp', sandboxTier: 'seatbelt_rw' },
+        rootSession: { runtimeId: 'internal', model: 'Aiden/pro-gpt-6-astra', providerCeiling: 'l4', cwd: '/tmp', sandboxTier: 'seatbelt_rw' },
       })
       const peerA = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'analyst' })).sessions[0]!
       const peerB = (await engine.spawn({ runId: cleanRun.run.runId, parentSessionId: cleanRun.rootSession!.sessionId, mode: 'single', role: 'reviewer' })).sessions[0]!
@@ -1730,12 +1730,12 @@ describe('Dynamic Harness Engine (B3)', () => {
       assert.equal(forkedExtNative.nativeSessionId, 'codex_parent_nat')
 
       // 5. switchModel dual-evidence (internal model propagation + busy external pending_on_idle + idle external native resume)
-      const swInternal = engine.switchModel({ sessionId: forkedInternal.sessionId, targetModel: 'Aiden/aiu-gpt-6.1-sol' })
-      assert.equal(swInternal.desiredModel, 'Aiden/aiu-gpt-6.1-sol')
-      assert.equal(swInternal.appliedModel, 'Aiden/aiu-gpt-6.1-sol')
+      const swInternal = engine.switchModel({ sessionId: forkedInternal.sessionId, targetModel: 'Aiden/pro-gpt-6.1-sol' })
+      assert.equal(swInternal.desiredModel, 'Aiden/pro-gpt-6.1-sol')
+      assert.equal(swInternal.appliedModel, 'Aiden/pro-gpt-6.1-sol')
       await engine.launchSession(forkedInternal.sessionId, { prompt: 'Check model' })
       assert.equal(await engine.waitForSessionIdle(forkedInternal.sessionId, 5_000), true)
-      assert.equal(seenModels.at(-1), 'Aiden/aiu-gpt-6.1-sol')
+      assert.equal(seenModels.at(-1), 'Aiden/pro-gpt-6.1-sol')
 
       const acpSess = (await engine.spawn({
         runId: cleanRun.run.runId,

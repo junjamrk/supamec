@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import type { Change } from '../../domain.ts'
 import { unverifiedLocalGap, type Page } from '../../ports.ts'
@@ -29,6 +30,12 @@ const position = (item: unknown): number => {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0
 }
 
+export interface PositionHistoryPersistence {
+  db?: DatabaseSync
+  connectorId?: string
+  nowMs?: () => number
+}
+
 /** The SDK promises position order, not time order. Confirm the remote head once, then scan
  * incrementally from `Math.max(1, lastPosition - overlapCount)` when advancing forward. */
 export class PositionHistory {
@@ -38,15 +45,95 @@ export class PositionHistory {
   private context: FeishuContext
   private size: number
   private overlapCount: number
-  constructor(source: PositionedHistory, context: FeishuContext, size = 100, overlapCount = 5) {
+  private db?: DatabaseSync
+  private connectorId: string
+  private nowMs: () => number
+  constructor(
+    source: PositionedHistory,
+    context: FeishuContext,
+    size = 100,
+    overlapCount = 5,
+    persistence?: PositionHistoryPersistence,
+  ) {
     if (!Number.isSafeInteger(size) || size < 1 || size > 100) throw Error('Invalid history page size')
     if (!Number.isSafeInteger(overlapCount) || overlapCount < 0) throw Error('Invalid history overlap count')
     this.source = source
     this.context = context
     this.size = size
     this.overlapCount = overlapCount
+    this.db = persistence?.db
+    this.connectorId = persistence?.connectorId ?? `feishu:${context.tenant}:${context.ownerId}`
+    this.nowMs = persistence?.nowMs ?? (() => Date.now())
+    if (this.db) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS sync_cursors_v2 (
+          connector_id TEXT NOT NULL,
+          stream_key TEXT NOT NULL,
+          cursor_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (connector_id, stream_key)
+        ) STRICT;
+      `)
+      this.hydratePersistedCursors()
+    }
   }
-  clear() { this.pages.clear(); this.cursors.clear() }
+  private hydratePersistedCursors(): void {
+    if (!this.db) return
+    const rows = this.db.prepare('SELECT stream_key, cursor_json FROM sync_cursors_v2 WHERE connector_id = ?')
+      .all(this.connectorId)
+    for (const rowItem of rows) {
+      try {
+        const parsed = JSON.parse(String(rowItem.cursor_json)) as {
+          grant?: string
+          lastPosition?: number
+          from?: string
+          to?: string
+          verifiedIds?: string[]
+        }
+        if (
+          typeof parsed.grant === 'string'
+          && typeof parsed.lastPosition === 'number'
+          && typeof parsed.from === 'string'
+          && typeof parsed.to === 'string'
+        ) {
+          this.cursors.set(String(rowItem.stream_key), {
+            grant: parsed.grant,
+            lastPosition: parsed.lastPosition,
+            from: parsed.from,
+            to: parsed.to,
+            verifiedIds: new Set(Array.isArray(parsed.verifiedIds) ? parsed.verifiedIds : []),
+          })
+        }
+      } catch {
+        // Ignore malformed cursor JSON
+      }
+    }
+  }
+  private persistCursor(room: string, cursor: StreamCursor): void {
+    if (!this.db) return
+    this.db.prepare(`
+      INSERT OR REPLACE INTO sync_cursors_v2(connector_id, stream_key, cursor_json, updated_at)
+      VALUES (?, ?, ?, ?)
+    `).run(
+      this.connectorId,
+      room,
+      JSON.stringify({
+        grant: cursor.grant,
+        lastPosition: cursor.lastPosition,
+        from: cursor.from,
+        to: cursor.to,
+        verifiedIds: [...cursor.verifiedIds],
+      }),
+      this.nowMs(),
+    )
+  }
+  clear() {
+    this.pages.clear()
+    this.cursors.clear()
+    if (this.db) {
+      this.db.prepare('DELETE FROM sync_cursors_v2 WHERE connector_id = ?').run(this.connectorId)
+    }
+  }
   lastPosition(room: string): number | undefined { return this.cursors.get(room)?.lastPosition }
   private continuation(window: Window) {
     if (this.pages.size >= 256) this.pages.delete(this.pages.keys().next().value!)
@@ -157,7 +244,9 @@ export class PositionHistory {
     if (!next) {
       if (window.incompleteLocal) gaps.push({from,to,reason:localReadGap})
       for (const at of new Set(local.values())) gaps.push({from:at ?? from,to:at ?? to,reason:unverifiedLocalGap})
-      this.cursors.set(room, { grant, lastPosition: verifiedUpTo, from, to, verifiedIds })
+      const cursor: StreamCursor = { grant, lastPosition: verifiedUpTo, from, to, verifiedIds }
+      this.cursors.set(room, cursor)
+      this.persistCursor(room, cursor)
     }
     return {items,gaps,next}
   }

@@ -1177,7 +1177,7 @@ export class MemoryManager {
 
   /**
    * Zero-Config Day-0 Self-Discovery:
-   * - Probes lark-cli & bytedcli identity automatically (switching to default '' profile when 'aiu-spy' profile is absent).
+   * - Probes lark-cli & bytedcli identity automatically (switching to default '' profile when 'supamec' profile is absent).
    * - Discovers Tier 1 pinned chats & VIP groups.
    * - Extracts personal speaking style traits from recent sent replies into SOUL.md.
    * - Indexes local Git repos under scanRoots into REPOS.md and merges with ReposConfig.

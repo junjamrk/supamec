@@ -1,52 +1,29 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
-import { AccountChats } from './adapters/account-chats.ts'
-import { approvalCode, chatCLI, type ApprovalTransport, type ChatTransport } from './adapters/approval-cli.ts'
-import type { Runner } from './adapters/commands.ts'
-import { installedSources } from './adapters/installed.ts'
-import { LarkApproval } from './adapters/lark-approval.ts'
-import {
-  agreementSchema,
-  installSources,
-  signedAgreement,
-  sourceEntry,
-  type SourceRegistration,
-} from './adapters/personal-source.ts'
-import { createWave1Capabilities, createWorkspaceSourceReader } from './adapters/sources-bundle.ts'
+import { codingPack } from '../packs/coding/index.ts'
+import { githubPack } from '../packs/github/index.ts'
+import { researchPack } from '../packs/research/index.ts'
+import { ScenarioPackRegistry, type ScenarioPack } from '../packs/types.ts'
+import { createWorkspaceSourceReader } from './adapters/sources-bundle.ts'
 import type { SensitivityLevel } from './chief/tools.ts'
 import { SystemClock, type Clock } from './clock.ts'
-import { buildFeishuRuntimeConnectors } from './connectors/feishu-cli/connector.ts'
-import { FeishuReadConnector, feedConfig, type FeedClient, type FeedLease } from './connectors/feishu/connector.ts'
-import {
-  createLazyLarkxOutboundConnector,
-  createLazyLarkxReadConnector,
-  hasLocalLarkxRuntime,
-} from './connectors/feishu/live.ts'
-import { acquireAccountFeed, readTransport } from './connectors/feishu/transport.ts'
-import {
-  createEchoHub,
-  createLarkCliFallbackClient,
-  createLarkCliWriteTransport,
-  FeishuWriter,
-} from './connectors/feishu/write.ts'
-import { DEFAULT_TIME_ZONE } from './derive/chat-intake.ts'
-import { chatAgreement } from './derive/chat-worker.ts'
-import type { ArgusBinding, RecognizedSignal, RecognizerRegistry } from './derive/recognizers/index.ts'
-import { formatRef, type Ref } from './domain.ts'
+import { DEFAULT_TIME_ZONE, type ChatScope } from './derive/chat-intake.ts'
+import type { CardRouterOptions } from './derive/card-router.ts'
+import type { Ref } from './domain.ts'
 import { createEngine, type EngineOptions } from './engine.ts'
 import type { HarnessEngineOptions } from './harness/engine.ts'
 import type { Claim } from './knowledge/select.ts'
+import type { ProjectDocument } from './knowledge/project-document.ts'
 import {
-  createAiuGatewayModel,
-  readGatewayRuntimeKey,
+  createLocalGatewayModel,
   type ChatModelPort,
-} from './model/aiu-gateway.ts'
-import { approvedModel, HttpModel, ModelFailure } from './model/structured.ts'
-import { briefingConfig } from './notifications/briefing-time.ts'
+} from './model/local-gateway.ts'
+import { hasConfiguredProviderToken } from './model/credentials.ts'
+import { ModelFailure } from './model/structured.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { PersonalAccess } from './personal-api.ts'
 import type { DecisionInputs } from './personal-agent.ts'
@@ -57,7 +34,7 @@ import {
   type MacOsNotifier,
 } from './proactivity/live.ts'
 import type { AcpRuntimeAdapterOptions } from './runtime/acp-adapter.ts'
-import { EgressBroker } from './security/egress-broker.ts'
+import { EgressBroker, type CredentialRule } from './security/egress-broker.ts'
 import { createSecretVault, migratePlaintextSecretsToVault, VAULT_KEY_API_TOKEN } from './security/vault.ts'
 import type { CardWatchBinding, DiscoveryWatchBinding } from './watch/card-source.ts'
 import type { SavedDecision } from './watch/repository.ts'
@@ -67,10 +44,24 @@ export type CoreProfile = z.infer<typeof coreProfileSchema>
 
 const sensitivityLevelSchema = z.enum(['normal', 'l4', 'unknown'])
 
+const egressSecretRuleSchema = z.union([
+  z.string().trim().min(1),
+  z.object({
+    id: z.string().trim().min(1).optional(),
+    hostPattern: z.string().trim().min(1),
+    vaultKey: z.string().trim().min(1),
+    targetHeader: z.string().trim().min(1).optional(),
+    headerPrefix: z.string().optional(),
+    placeholderValue: z.string().optional(),
+    requiredTool: z.string().trim().min(1).optional(),
+    injectWithoutPlaceholder: z.boolean().optional(),
+  }).strict(),
+])
+
 const mainConfigSchema = z.object({
   profile: coreProfileSchema.default('full'),
   owner: z.string().trim().min(1).default('owner'),
-  tenant: z.string().trim().min(1).default('feishu'),
+  tenant: z.string().trim().min(1).default('local'),
   defaultProject: z.string().trim().min(1).default('工作大脑'),
   stateDir: z.string().trim().min(1).optional(),
   dbPath: z.string().trim().min(1).optional(),
@@ -78,6 +69,18 @@ const mainConfigSchema = z.object({
   timeZone: z.string().trim().min(1).default(DEFAULT_TIME_ZONE),
   observeOnly: z.boolean().default(false),
   selfIds: z.array(z.string().trim().min(1)).default([]),
+  packs: z.object({
+    enabled: z.array(z.string().trim().min(1)).default(['coding', 'research', 'github']),
+    config: z.record(z.string(), z.record(z.unknown())).default({}),
+  }).default({}),
+  webhooks: z.record(z.string(), z.object({
+    secretRef: z.string().trim().min(1).optional(),
+    secret: z.string().trim().min(1).optional(),
+  }).strict()).default({}),
+  egress: z.object({
+    allowedDomains: z.array(z.string().trim().min(1)).default([]),
+    secrets: z.array(egressSecretRuleSchema).default([]),
+  }).default({}),
   gateway: z.object({
     baseUrl: z.string().url().optional(),
     triageModel: z.string().trim().min(1).optional(),
@@ -88,29 +91,8 @@ const mainConfigSchema = z.object({
     maxDailyTokens: z.number().int().positive().optional(),
   }).default({}),
   capabilities: z.object({
-    bpm: z.boolean().default(true),
-    securityFde: z.boolean().default(true),
-    oncall: z.boolean().default(true),
-    onCallDuty: z.boolean().default(false),
-    scmRepositories: z.array(z.string().trim().min(1)).default([]),
     write: z.boolean().default(true),
-  }).default({}),
-  feishuCli: z.object({
-    enabled: z.boolean().default(true),
-    profile: z.string().trim().min(1).default('default'),
-    appId: z.string().trim().min(1).optional(),
-    openId: z.string().trim().min(1).optional(),
-    confirmedAliases: z.record(z.string(), z.string()).default({}),
-  }).default({}),
-  feishuLarkx: z.object({
-    enabled: z.boolean().optional(),
-    account: z.string().trim().min(1).default('work'),
-    region: z.enum(['feishu', 'lark']).optional(),
-    userId: z.string().trim().min(1).optional(),
-    home: z.string().trim().min(1).default('~/.aiu-spy/lark-chat-home'),
-    python: z.string().trim().min(1).default('~/.aiu-spy/lark-chat-venv/bin/python3'),
-    roomIds: z.union([z.literal('all'), z.array(z.string().trim().min(1))]).default('all'),
-  }).default({}),
+  }).passthrough().default({}),
   knowledge: z.object({
     allowedRoots: z.array(z.string().trim().min(1)).default([]),
     brainsDir: z.string().trim().min(1).optional(),
@@ -135,9 +117,19 @@ const mainConfigSchema = z.object({
     maxConcurrentSessions: z.number().int().positive().optional(),
     runCanaryProbeOnSpawn: z.boolean().optional(),
     stallPollIntervalMs: z.number().int().min(0).optional(),
+    watchAgentSpecs: z.boolean().default(true),
     acpCommand: z.string().trim().min(1).optional(),
     acpArgs: z.array(z.string()).optional(),
   }).default({}),
+  chatIntake: z.object({
+    scopes: z.array(z.custom<ChatScope>()).default([]),
+    idleFlushMs: z.number().int().positive().optional(),
+    maxBatchSize: z.number().int().positive().optional(),
+  }).optional(),
+  cardBindings: z.array(z.custom<CardWatchBinding>()).optional(),
+  discoveryBindings: z.array(z.custom<DiscoveryWatchBinding>()).optional(),
+  discoveryIntervalMs: z.number().int().positive().optional(),
+  documents: z.array(z.custom<ProjectDocument>()).optional(),
 }).passthrough()
 
 export type CoreMainConfig = z.infer<typeof mainConfigSchema>
@@ -170,7 +162,7 @@ function readOrCreateToken(tokenPath: string): string {
 }
 
 export function loadCoreMainConfig(configPath?: string): CoreMainConfig {
-  const defaultPath = join(homedir(), '.aiu-spy', 'v2', 'config.json')
+  const defaultPath = join(homedir(), '.supamec', 'v2', 'config.json')
   const target = configPath ? resolve(expandHome(configPath)) : defaultPath
   if (!existsSync(target)) {
     return mainConfigSchema.parse({})
@@ -358,69 +350,7 @@ export class DaemonStartupError extends Error {
   }
 }
 
-const personalText = z.string().trim().min(1)
-const personalPath = personalText.refine(isAbsolute)
-
-export const personalHostConfigSchema = z.object({
-  profile: personalText.optional(),
-  tenant: personalText.optional(),
-  owner: personalText,
-  appId: personalText.optional(),
-  openId: personalText.optional(),
-  stateDirectory: personalPath,
-  port: z.number().int().min(0).max(65535).default(7477),
-  discoveryIntervalMs: z.number().int().positive().max(2_147_483_647).optional(),
-  briefing: briefingConfig,
-  capabilities: z.array(sourceEntry).default([]),
-  chatIntake: z.object({
-    model: approvedModel,
-    agreements: z.array(z.object({ project: personalText, agreement: agreementSchema }).strict()).default([]),
-    rooms: z.array(z.object({
-      roomId: z.string().regex(/^[1-9]\d*$/u),
-      project: personalText,
-      aliases: z.array(personalText.min(2)).default([]),
-      sensitivity: z.enum(['normal', 'l4', 'unknown']).default('unknown'),
-    }).strict()).min(1),
-  }).strict().optional(),
-  accountChats: z.boolean().default(false),
-  larkx: feedConfig.extend({ home: personalPath, python: personalPath }).strict().optional(),
-  accountChatPageSize: z.number().int().min(1).max(50).default(50),
-  projects: z.array(z.object({
-    project: personalText,
-    definitions: z.array(approvalCode).min(1),
-    card: z.object({
-      roomId: z.string().regex(/^[1-9]\d*$/u),
-      authorId: z.string().regex(/^[1-9]\d*$/u),
-      origin: personalText,
-      pathname: personalText,
-      parameter: personalText,
-    }).strict().optional(),
-    agreement: agreementSchema,
-  }).strict()).default([]),
-}).strict()
-  .refine(c => c.accountChats || c.larkx || c.projects.length > 0 || c.capabilities.length > 0, 'Configure a personal source')
-  .refine(c => !c.chatIntake || !!c.larkx && c.chatIntake.rooms.every(r => c.larkx!.roomIds === 'all' || c.larkx!.roomIds.includes(r.roomId)), 'Chat intake room must be in the configured account feed')
-  .refine(c => !(c.accountChats || c.larkx || c.projects.length) || !!(c.profile && c.tenant && c.appId && c.openId), 'A Feishu source requires its pinned account')
-
-export interface PersonalHostOptions {
-  token: string
-  clock?: Clock
-  transport?: ApprovalTransport
-  chatTransport?: ChatTransport
-  feedClient?: FeedClient
-  lease?: FeedLease
-  evaluation?: { knowledgeReads: 'off' }
-  classifier?: ModelPort
-  registry?: readonly SourceRegistration[]
-  cardRouter?: NonNullable<EngineOptions['personalWorker']>['cardRouter']
-  outbound?: NonNullable<EngineOptions['personalWorker']>['outbound']
-  chief?: NonNullable<EngineOptions['personalWorker']>['chief']
-  chatWideIntake?: boolean
-  chatObserveOnly?: boolean
-  timeZone?: string
-}
-
-export interface PersonalHostAssembly {
+export interface AssembledPersonalHost {
   owner: string
   tenant: string
   directory: string
@@ -434,207 +364,6 @@ export interface PersonalHostAssembly {
   personalWorker: NonNullable<EngineOptions['personalWorker']>
 }
 
-/** Assembles personal sources (ChatWorker, CardSource bindings, ProjectDocuments, LarkApproval, installed capabilities, AccountChats) into unified daemon options. */
-export function assemblePersonalHost(
-  input: unknown,
-  {
-    token,
-    clock = new SystemClock(),
-    transport,
-    chatTransport,
-    feedClient,
-    lease = acquireAccountFeed,
-    evaluation,
-    classifier,
-    registry = installedSources,
-    cardRouter,
-    outbound,
-    chief,
-    chatWideIntake,
-    chatObserveOnly,
-    timeZone,
-  }: PersonalHostOptions,
-): PersonalHostAssembly {
-  const config = personalHostConfigSchema.parse(input)
-  if (!token || /[^\x21-\x7e]/u.test(token)) throw Error('Provide AIU_CORE_TOKEN to Core and Pachat')
-  if (new Set(config.projects.map(p => p.project)).size !== config.projects.length) throw Error('Duplicate approval project')
-  const rules = config.chatIntake?.agreements ?? []
-  const roomProjects = new Set(config.chatIntake?.rooms.map(r => r.project))
-  if (new Set(rules.map(r => r.project)).size !== rules.length || rules.some(r => !roomProjects.has(r.project))) {
-    throw Error('Chat agreements must identify distinct configured room projects')
-  }
-  const { owner } = config
-  const { profile = '', tenant = '', appId = '', openId = '' } = config
-  const sources = installSources(config.capabilities, registry, owner, clock)
-  const enabledSources = sources.filter(s => s.enabled)
-  const capability = config.projects.length
-    ? new LarkApproval({
-        profile,
-        tenant,
-        owner,
-        appId,
-        openId,
-        definitions: config.projects.flatMap(p => p.definitions.map(code => ({ code, project: p.project }))),
-      }, clock, transport)
-    : undefined
-  const subject = 'approval-deadline'
-  const documents = [
-    ...config.projects.map(p => signedAgreement(p.project, subject, '审批提醒时限', p.agreement)),
-    ...enabledSources.flatMap(s => s.documents),
-    ...rules.map(r => signedAgreement(r.project, chatAgreement, '聊天请求提醒时限', r.agreement)),
-  ]
-  const projects = new Set([
-    ...config.projects.map(p => p.project),
-    ...enabledSources.flatMap(s => s.bindings.map(b => b.project)),
-  ])
-  const chatProjects = new Set(rules.map(r => r.project))
-  const canRead = (claim: { subject: string, project: string }) =>
-    (claim.subject === chatAgreement ? chatProjects : projects).has(claim.project)
-  const account = (config.accountChats || config.larkx || config.projects.length || profile && tenant && appId && openId)
-    ? [profile, tenant, owner, appId, openId]
-    : [owner, ...sources.map(s => s.accountKey).sort()]
-  const identity = createHash('sha256').update(JSON.stringify(account)).digest('hex')
-  const directory = join(config.stateDirectory, identity)
-  mkdirSync(directory, { mode: 0o700, recursive: true })
-  const discoveryBindings: DiscoveryWatchBinding[] = config.projects.map(p => ({
-    project: p.project,
-    subject,
-    query: 'approvals',
-    capability: capability!.descriptor.name,
-    platform: 'feishu',
-    tenant,
-    nativeIdPrefix: 'approval:',
-    entityType: 'lark.approval_task',
-    projectField: 'project',
-    closedField: 'closedForSelf',
-    measures: { start: 'startedAt', pending: 'actionRequired' },
-    predicate: { kind: 'elapsed', anchor: 'start' },
-    requires: { pending: true },
-  }))
-  const feed = config.larkx
-  const cardAccount = (card: { roomId: string, authorId: string }) => {
-    if (!feed || (feed.roomIds !== 'all' && !feed.roomIds.includes(card.roomId))) {
-      throw Error('Card binding requires a configured Feishu room')
-    }
-    const ref = (kind: 'conversation' | 'participant', nativeId: string) =>
-      formatRef({ platform: 'feishu', tenant, kind, nativeId })
-    return {
-      connector: 'larkx',
-      sessionOwner: ref('participant', feed.userId),
-      stream: ref('conversation', card.roomId),
-      author: ref('participant', card.authorId),
-    }
-  }
-  const routes = enabledSources.flatMap(s => s.cardRoutes ?? [])
-  const cardBindings: CardWatchBinding[] = config.projects.flatMap(({ card }, i) => {
-    if (!card) return []
-    const { query: _query, ...binding } = discoveryBindings[i]!
-    return [{
-      ...binding,
-      ...cardAccount(card),
-      category: 'approval',
-      origin: card.origin,
-      pathname: card.pathname,
-      parameter: card.parameter,
-    }]
-  })
-  for (const route of routes) {
-    const { query: _query, ...target } = route.binding
-    cardBindings.push({
-      ...target,
-      ...cardAccount(route),
-      category: 'mr',
-      origin: route.origin,
-      template: route.template,
-    })
-  }
-  let connector: FeishuReadConnector | undefined
-  if (feed) {
-    const { home, python, ...scope } = feed
-    const client = feedClient ?? readTransport({ account: feed.account, home, python })
-    connector = new FeishuReadConnector(
-      tenant,
-      scope,
-      client,
-      lease,
-      [...config.projects.flatMap(p => p.card ? [p.card.authorId] : []), ...routes.map(r => r.authorId)],
-    )
-  }
-  const connectors: Record<string, UserSessionConnector> = connector ? { larkx: connector } : {}
-  const personalAccess: PersonalAccess = {
-    owner,
-    token,
-    messages: connector && {
-      confirm: (grant, events) =>
-        grant.connector === 'larkx' ? connector.confirmMessages(grant.sessionOwner, events) : Promise.resolve(new Set()),
-    },
-    accountChats: config.accountChats
-      ? new AccountChats({ profile, tenant, owner, appId, openId }, chatTransport ?? chatCLI(profile, config.accountChatPageSize))
-      : undefined,
-    canView: d => d.owner === owner && (d.watchId.startsWith('chat/') ? chatProjects : projects).has(d.project),
-    knowledge: {
-      canRead,
-      canCorrect: k => k.owner === owner && canRead(k),
-    },
-  }
-  const personalWorker: NonNullable<EngineOptions['personalWorker']> = {
-    owner,
-    briefing: config.briefing,
-    chatIntake: config.chatIntake && {
-      model: classifier ?? new HttpModel(config.chatIntake.model),
-      scopes: config.chatIntake.rooms.map(r => ({
-        owner,
-        project: r.project,
-        aliases: r.aliases,
-        sensitivity: r.sensitivity,
-        reminders: rules.some(a => a.project === r.project),
-        connector: 'larkx',
-        stream: formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: r.roomId }),
-        sessionOwner: formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: config.larkx!.userId }),
-        ...(chatWideIntake !== undefined ? { wideIntake: chatWideIntake } : {}),
-        ...(chatObserveOnly !== undefined ? { observeOnly: chatObserveOnly } : {}),
-        ...(timeZone ? { timeZone } : {}),
-      })),
-    },
-    capabilities: [...(capability ? [capability] : []), ...enabledSources.map(s => s.capability)],
-    documents,
-    discoveryIntervalMs: config.discoveryIntervalMs,
-    discoveryBindings: [...discoveryBindings, ...enabledSources.flatMap(s => s.bindings)],
-    cardBindings,
-    ...(cardRouter ? { cardRouter } : {}),
-    ...(outbound ? { outbound } : {}),
-    ...(chief ? { chief } : {}),
-    policy: {
-      knowledgeEnabled: evaluation?.knowledgeReads !== 'off',
-      settings: watch => {
-        const digestOnly = config.briefing.watchProjects.includes(watch.project)
-        const privateEnabled = !digestOnly || config.briefing.times.length > 0
-        return {
-          version: digestOnly ? (privateEnabled ? 'briefing-v1' : 'briefing-off-v1') : 'approval-watch-v1',
-          privateEnabled,
-          digestOnly,
-        }
-      },
-      canRead,
-      readSource: async () => null,
-    },
-    onError: () => console.error('Personal or project source unavailable. Check the personal inbox and configured project access.'),
-  }
-  return {
-    owner,
-    tenant: tenant || 'feishu',
-    directory,
-    dbPath: join(directory, 'approvals.sqlite'),
-    port: config.port,
-    token,
-    clock,
-    ...(timeZone !== undefined ? { timeZone } : {}),
-    connectors,
-    personalAccess,
-    personalWorker,
-  }
-}
-
 export interface BootCoreOptions {
   profile?: CoreProfile
   config?: Partial<CoreMainConfig>
@@ -643,20 +372,14 @@ export interface BootCoreOptions {
   clock?: Clock
   connectors?: Record<string, UserSessionConnector>
   outboundConnector?: OutboundConnector
-  feishuCliRunner?: Runner
-  feishuWriteRunner?: Runner
-  capabilityRunner?: Runner
+  packs?: readonly ScenarioPack[]
   triageModel?: ModelPort
   chiefModel?: ChatModelPort
   hasGatewayToken?: () => boolean
   notifier?: MacOsNotifier
   liveCliMode?: boolean
-  personalHost?: { input: unknown, options: PersonalHostOptions }
-  cardRouter?: {
-    registry?: RecognizerRegistry
-    argusBindings?: readonly ArgusBinding[]
-    onWakeDiscovery?: (signal: RecognizedSignal) => void
-  }
+  assembledHost?: AssembledPersonalHost
+  cardRouter?: Omit<CardRouterOptions, 'store' | 'owner' | 'tenant'> & { tenant?: string }
   runtime?: {
     acp?: Pick<AcpRuntimeAdapterOptions, 'defaultCommand' | 'defaultArgs' | 'rpcTimeoutMs' | 'wrapWithSeatbelt'>
     freezeRunOutboundIntents?: HarnessEngineOptions['freezeRunOutboundIntents']
@@ -664,11 +387,47 @@ export interface BootCoreOptions {
   }
 }
 
-/** Boots the unified Super Agent Core v3 daemon bound strictly to `127.0.0.1` with `0o077` umask. */
+const SYNC_BUILTIN_PACKS: Readonly<Record<string, ScenarioPack>> = {
+  coding: codingPack,
+  research: researchPack,
+  github: githubPack,
+}
+
+function buildEgressCredentialRules(
+  secrets: CoreMainConfig['egress']['secrets'],
+): CredentialRule[] {
+  const rules: CredentialRule[] = []
+  for (const entry of secrets) {
+    if (typeof entry === 'string') {
+      const idx = entry.indexOf('=')
+      if (idx > 0) {
+        const hostPattern = entry.slice(0, idx).trim()
+        const vaultKey = entry.slice(idx + 1).trim()
+        if (hostPattern && vaultKey) {
+          rules.push({ hostPattern, vaultKey })
+        }
+      } else {
+        rules.push({ hostPattern: '*', vaultKey: entry.trim() })
+      }
+      continue
+    }
+    rules.push({
+      ...(entry.id ? { id: entry.id } : {}),
+      hostPattern: entry.hostPattern,
+      vaultKey: entry.vaultKey,
+      ...(entry.targetHeader ? { targetHeader: entry.targetHeader } : {}),
+      ...(entry.headerPrefix !== undefined ? { headerPrefix: entry.headerPrefix } : {}),
+      ...(entry.placeholderValue ? { placeholderValue: entry.placeholderValue } : {}),
+      ...(entry.requiredTool ? { requiredTool: entry.requiredTool } : {}),
+      ...(entry.injectWithoutPlaceholder !== undefined ? { injectWithoutPlaceholder: entry.injectWithoutPlaceholder } : {}),
+    })
+  }
+  return rules
+}
+
+/** Boots the unified Super Agent Core v4 daemon bound strictly to `127.0.0.1` with `0o077` umask. */
 export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
-  const assembled = options.personalHost
-    ? assemblePersonalHost(options.personalHost.input, options.personalHost.options)
-    : undefined
+  const assembled = options.assembledHost
   const loaded = loadCoreMainConfig(options.configPath)
   const resolvedProfile: CoreProfile =
     options.profile ?? options.config?.profile ?? (assembled ? 'personal' : loaded.profile)
@@ -684,27 +443,34 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     } : {}),
     ...options.config,
     profile: resolvedProfile,
+    packs: {
+      enabled: options.config?.packs?.enabled ?? loaded.packs.enabled,
+      config: { ...loaded.packs.config, ...options.config?.packs?.config },
+    },
+    webhooks: { ...loaded.webhooks, ...options.config?.webhooks },
+    egress: {
+      allowedDomains: options.config?.egress?.allowedDomains ?? loaded.egress.allowedDomains,
+      secrets: options.config?.egress?.secrets ?? loaded.egress.secrets,
+    },
     gateway: { ...loaded.gateway, ...options.config?.gateway },
     capabilities: { ...loaded.capabilities, ...options.config?.capabilities },
-    feishuCli: { ...loaded.feishuCli, ...options.config?.feishuCli },
-    feishuLarkx: { ...loaded.feishuLarkx, ...options.config?.feishuLarkx },
     knowledge: { ...loaded.knowledge, ...options.config?.knowledge },
     proactivity: { ...loaded.proactivity, ...options.config?.proactivity },
     runtime: { ...loaded.runtime, ...options.config?.runtime },
   })
-  const stateDir = expandHome(cfg.stateDir ?? join(homedir(), '.aiu-spy', 'v2'))
+  const stateDir = expandHome(cfg.stateDir ?? join(homedir(), '.supamec', 'v2'))
   mkdirSync(stateDir, { recursive: true, mode: 0o700 })
   const dbPath = expandHome(cfg.dbPath ?? join(stateDir, 'super-agent.sqlite'))
   const brainsDir = expandHome(
     cfg.knowledge.brainsDir
-      ?? (cfg.stateDir ? join(stateDir, 'brains') : join(homedir(), '.aiu-spy', 'brains')),
+      ?? (cfg.stateDir ? join(stateDir, 'brains') : join(homedir(), '.supamec', 'brains')),
   )
   const tokenPath = join(stateDir, 'api-token')
-  const token = options.token ?? assembled?.token ?? process.env.AIU_CORE_TOKEN?.trim() ?? readOrCreateToken(tokenPath)
+  const token = options.token ?? assembled?.token ?? process.env.SUPAMEC_CORE_TOKEN?.trim() ?? readOrCreateToken(tokenPath)
   const isTestEnv = !options.liveCliMode && (process.env.NODE_TEST_CONTEXT !== undefined || Boolean(options.config?.stateDir || options.config?.dbPath || assembled))
   const vault = createSecretVault({
     fallbackFilePath: join(stateDir, 'vault.enc.json'),
-    backend: isTestEnv ? 'file' : 'auto',
+    backend: isTestEnv && !process.env.SUPAMEC_VAULT_PASSPHRASE?.trim() ? 'memory' : isTestEnv ? 'file' : 'auto',
   })
   try {
     vault.setSecret(VAULT_KEY_API_TOKEN, token)
@@ -717,34 +483,81 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   } catch {
     // Keep startup resilient if keychain/vault backend is unavailable in headless test environments.
   }
+
+  const syncPacks: ScenarioPack[] = []
+  const asyncPackIds: string[] = []
+  if (options.packs) {
+    syncPacks.push(...options.packs)
+  } else {
+    for (const packId of cfg.packs.enabled) {
+      const hasCustomConfig = Boolean(cfg.packs.config[packId] && Object.keys(cfg.packs.config[packId]!).length > 0)
+      const builtin = SYNC_BUILTIN_PACKS[packId]
+      if (builtin && !hasCustomConfig) {
+        syncPacks.push(builtin)
+      } else {
+        asyncPackIds.push(packId)
+      }
+    }
+  }
+  const syncPackReg = new ScenarioPackRegistry()
+  for (const pack of syncPacks) {
+    if (!syncPackReg.get(pack.id)) syncPackReg.register(pack)
+  }
+  const syncPolicyDefaults = syncPackReg.mergedPolicyDefaults()
+  const modelPresets = syncPolicyDefaults.modelPresets as Record<string, unknown>
+  const presetTriageModel = typeof modelPresets.triageModel === 'string' ? modelPresets.triageModel : undefined
+  const presetChiefModel = typeof modelPresets.chiefModel === 'string'
+    ? modelPresets.chiefModel
+    : typeof modelPresets.defaultModel === 'string'
+      ? modelPresets.defaultModel
+      : undefined
+
+  const webhookSecrets: Record<string, string> = {}
+  for (const [packId, wh] of Object.entries(cfg.webhooks)) {
+    let resolvedSecret: string | undefined = wh.secret
+    if (!resolvedSecret && wh.secretRef) {
+      try {
+        resolvedSecret = vault.getSecret(wh.secretRef) ?? undefined
+      } catch {
+        resolvedSecret = undefined
+      }
+    }
+    if (resolvedSecret) {
+      webhookSecrets[packId] = resolvedSecret
+    }
+  }
+
   const sessionTokenSecret = randomBytes(32).toString('hex')
   const candidateSockPath = join(stateDir, 'egress.sock')
   const egressBrokerSocketPath = candidateSockPath.length < 96
     ? candidateSockPath
-    : join(tmpdir(), `aiu-eg-${process.pid}-${randomBytes(4).toString('hex')}.sock`)
+    : join(tmpdir(), `smc-eg-${process.pid}-${randomBytes(4).toString('hex')}.sock`)
+  const credentialRules = buildEgressCredentialRules(cfg.egress.secrets)
   const egressBroker = new EgressBroker({
     socketPath: egressBrokerSocketPath,
-    allowedDomains: [],
+    allowedDomains: cfg.egress.allowedDomains,
+    isolatedDomainExclusions: syncPolicyDefaults.isolatedDomainExclusions,
+    ...(credentialRules.length > 0 ? { credentialRules } : {}),
     vault,
     sessionTokenSecret,
   })
   const clock = options.clock ?? assembled?.clock ?? new SystemClock()
-  const hasToken = options.hasGatewayToken ?? (() => Boolean(readGatewayRuntimeKey()))
+  const hasToken = options.hasGatewayToken ?? (() => hasConfiguredProviderToken({ stateDir, vault }))
 
-  const triageGateway = createAiuGatewayModel({
+  const triageGateway = createLocalGatewayModel({
     role: 'triage',
     baseUrl: cfg.gateway.baseUrl,
-    model: cfg.gateway.triageModel,
+    model: cfg.gateway.triageModel ?? presetTriageModel,
     wireApi: cfg.gateway.wireApi,
     firstParty: cfg.gateway.firstParty,
     maxDailyCalls: cfg.gateway.maxDailyCalls,
     maxDailyTokens: cfg.gateway.maxDailyTokens,
   })
 
-  const chiefGateway = createAiuGatewayModel({
+  const chiefGateway = createLocalGatewayModel({
     role: 'chief',
     baseUrl: cfg.gateway.baseUrl,
-    model: cfg.gateway.chiefModel,
+    model: cfg.gateway.chiefModel ?? presetChiefModel,
     wireApi: cfg.gateway.wireApi,
     firstParty: cfg.gateway.firstParty,
     maxDailyCalls: cfg.gateway.maxDailyCalls,
@@ -753,38 +566,10 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
 
   const triageModel = options.triageModel ?? wrapGracefulTriageModel(triageGateway.structured, hasToken)
   const chiefModel = options.chiefModel ?? wrapGracefulChiefModel(chiefGateway.chat, hasToken)
-  const isIsolatedTestConfig =
-    Boolean(options.config?.stateDir || options.config?.dbPath || assembled) && !options.liveCliMode
 
-  const offlineCapabilityRunner: Runner = async () => ({
-    exitCode: 127,
-    stdout: '',
-    stderr: 'offline capability runner',
-  })
-  const capabilityRunner =
-    options.capabilityRunner
-    ?? ((isIsolatedTestConfig || process.env.NODE_TEST_CONTEXT !== undefined) && !options.liveCliMode
-      ? offlineCapabilityRunner
-      : undefined)
-
-  const wave1 = cfg.profile === 'full'
-    ? createWave1Capabilities(
-        {
-          selfIds: cfg.selfIds,
-          bpm: cfg.capabilities.bpm,
-          securityFde: cfg.capabilities.securityFde,
-          oncall: cfg.capabilities.oncall ? { enabled: true, onCall: cfg.capabilities.onCallDuty } : false,
-          scm: cfg.capabilities.scmRepositories.length
-            ? { enabled: true, repositories: cfg.capabilities.scmRepositories, project: cfg.defaultProject }
-            : false,
-        },
-        clock,
-        capabilityRunner,
-      )
-    : { capabilities: [], scm: undefined }
-  const capabilities = [...wave1.capabilities, ...(assembled?.personalWorker.capabilities ?? [])]
-  const scm = wave1.scm
-
+  const syncCapabilities = [
+    ...(assembled?.personalWorker.capabilities ?? []),
+  ]
   const sensitivityPolicy = createSensitivityPolicy(cfg)
   const workspaceRoot = join(stateDir, 'workspace')
   mkdirSync(workspaceRoot, { recursive: true, mode: 0o700 })
@@ -792,7 +577,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   const readSource = createWorkspaceSourceReader({
     owner: cfg.owner,
     allowedRoots,
-    capabilities,
+    capabilities: syncCapabilities,
     clock,
   })
 
@@ -800,95 +585,15 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     ? Boolean(options.outboundConnector) && !cfg.observeOnly && cfg.capabilities.write
     : !cfg.observeOnly && cfg.capabilities.write
   const grantVersion = 'local-v1'
-  const sharedEchoHub = createEchoHub()
-  const larkxHome = expandHome(cfg.feishuLarkx.home)
-  const larkxPython = expandHome(cfg.feishuLarkx.python)
-  const larkxAvailable = hasLocalLarkxRuntime({
-    account: cfg.feishuLarkx.account,
-    home: larkxHome,
-    python: larkxPython,
-  })
-  const enableLarkx = cfg.feishuLarkx.enabled ?? (!isIsolatedTestConfig && larkxAvailable)
-
-  let liveWriter: FeishuWriter | undefined
-  if (cfg.profile !== 'minimal' && !assembled && !options.outboundConnector && writeEnabled) {
-    const ownerNativeId = cfg.feishuCli.openId ?? cfg.owner
-    liveWriter = new FeishuWriter({
-      tenant: cfg.tenant,
-      ownerId: ownerNativeId,
-      grantVersion: () => grantVersion,
-      link: () => 'online',
-      isRevoked: () => false,
-      fallbackProfile: cfg.feishuCli.profile,
-      transport: createLarkCliWriteTransport({
-        profile: cfg.feishuCli.profile,
-        ownerId: ownerNativeId,
-        runner: options.feishuWriteRunner,
-        readRunner: options.feishuCliRunner,
-      }),
-      fallback: createLarkCliFallbackClient({
-        profile: cfg.feishuCli.profile,
-        ownerId: ownerNativeId,
-        runner: options.feishuWriteRunner,
-        readRunner: options.feishuCliRunner,
-      }),
-      echoHub: sharedEchoHub,
-      clock,
-      echoTimeoutMs: 0,
-    })
-  }
-
-  const larkxOutboundConnector: OutboundConnector | undefined =
-    cfg.profile !== 'minimal' && !assembled && !options.outboundConnector && writeEnabled && enableLarkx && larkxAvailable
-      ? createLazyLarkxOutboundConnector({
-          tenant: cfg.tenant,
-          ownerId: cfg.feishuLarkx.userId ?? cfg.feishuCli.openId ?? cfg.owner,
-          account: cfg.feishuLarkx.account,
-          home: larkxHome,
-          python: larkxPython,
-          grantVersion: () => grantVersion,
-          clock,
-          echoHub: sharedEchoHub,
-        })
-      : undefined
-
   const outboundConnector: OutboundConnector =
-    options.outboundConnector ?? liveWriter ?? createFailClosedOutboundConnector()
+    options.outboundConnector ?? createFailClosedOutboundConnector()
 
-  const aliasesEntries = Object.entries(cfg.feishuCli.confirmedAliases)
-  const confirmedAliases = aliasesEntries.length > 0 ? new Map(aliasesEntries) : undefined
   const connectors: Record<string, UserSessionConnector> = options.connectors ?? (
     cfg.profile === 'minimal'
       ? {}
       : cfg.profile === 'personal' && assembled
         ? assembled.connectors
-        : {
-            ...buildFeishuRuntimeConnectors({
-              tenant: cfg.tenant,
-              profile: cfg.feishuCli.profile,
-              appId: cfg.feishuCli.appId,
-              openId: cfg.feishuCli.openId,
-              enabled: cfg.feishuCli.enabled,
-              confirmedAliases,
-              runner: options.feishuCliRunner,
-              writer: liveWriter,
-            }),
-            ...(enableLarkx && larkxAvailable
-              ? {
-                  'feishu-larkx': createLazyLarkxReadConnector({
-                    tenant: cfg.tenant,
-                    account: cfg.feishuLarkx.account,
-                    home: larkxHome,
-                    python: larkxPython,
-                    region: cfg.feishuLarkx.region,
-                    userId: cfg.feishuLarkx.userId,
-                    roomIds: cfg.feishuLarkx.roomIds,
-                    echoHub: sharedEchoHub,
-                  }),
-                }
-              : {}),
-            ...(assembled?.connectors ?? {}),
-          }
+        : { ...(assembled?.connectors ?? {}) }
   )
 
   const embedderMode = 'embedding_free_v3'
@@ -912,13 +617,23 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     },
   }
 
+  const fullProfileChatIntake = cfg.chatIntake && cfg.chatIntake.scopes.length > 0
+    ? {
+        model: triageModel,
+        scopes: cfg.chatIntake.scopes,
+        ...(cfg.chatIntake.idleFlushMs !== undefined ? { idleFlushMs: cfg.chatIntake.idleFlushMs } : {}),
+        ...(cfg.chatIntake.maxBatchSize !== undefined ? { maxBatchSize: cfg.chatIntake.maxBatchSize } : {}),
+      }
+    : undefined
+
   const resolvedPersonalWorker: NonNullable<EngineOptions['personalWorker']> =
     cfg.profile === 'minimal'
       ? {
           owner: cfg.owner,
+          frontAppTracker,
           policy: {
             knowledgeEnabled: true,
-            settings: () => ({ version: 'super-agent-v3-minimal', privateEnabled: true }),
+            settings: () => ({ version: 'super-agent-v4-minimal', privateEnabled: true }),
             canRead: sensitivityPolicy.canReadClaim,
             readSource: async () => null,
           },
@@ -937,6 +652,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       : cfg.profile === 'personal' && assembled
         ? {
             ...assembled.personalWorker,
+            frontAppTracker,
             triageModel: assembled.personalWorker.triageModel ?? triageModel,
             ...(options.cardRouter && assembled.personalWorker.cardRouter ? {
               cardRouter: {
@@ -947,20 +663,29 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
           }
         : {
             owner: cfg.owner,
+            frontAppTracker,
             ...(assembled?.personalWorker.briefing
               ? { briefing: assembled.personalWorker.briefing }
               : cfg.proactivity.briefingEnabled && cfg.proactivity.briefingTimes.length > 0
                 ? { briefing: { timeZone: cfg.timeZone, times: cfg.proactivity.briefingTimes } }
                 : {}),
-            capabilities,
+            capabilities: syncCapabilities,
             triageModel,
-            ...(assembled?.personalWorker.chatIntake ? { chatIntake: assembled.personalWorker.chatIntake } : {}),
-            ...(assembled?.personalWorker.documents ? { documents: assembled.personalWorker.documents } : {}),
-            ...(assembled?.personalWorker.discoveryIntervalMs !== undefined
-              ? { discoveryIntervalMs: assembled.personalWorker.discoveryIntervalMs }
+            ...((assembled?.personalWorker.chatIntake ?? fullProfileChatIntake)
+              ? { chatIntake: assembled?.personalWorker.chatIntake ?? fullProfileChatIntake }
               : {}),
-            ...(assembled?.personalWorker.discoveryBindings ? { discoveryBindings: assembled.personalWorker.discoveryBindings } : {}),
-            ...(assembled?.personalWorker.cardBindings ? { cardBindings: assembled.personalWorker.cardBindings } : {}),
+            ...((assembled?.personalWorker.documents ?? cfg.documents)
+              ? { documents: assembled?.personalWorker.documents ?? cfg.documents }
+              : {}),
+            ...((assembled?.personalWorker.discoveryIntervalMs ?? cfg.discoveryIntervalMs) !== undefined
+              ? { discoveryIntervalMs: assembled?.personalWorker.discoveryIntervalMs ?? cfg.discoveryIntervalMs }
+              : {}),
+            ...((assembled?.personalWorker.discoveryBindings ?? cfg.discoveryBindings)
+              ? { discoveryBindings: assembled?.personalWorker.discoveryBindings ?? cfg.discoveryBindings }
+              : {}),
+            ...((assembled?.personalWorker.cardBindings ?? cfg.cardBindings)
+              ? { cardBindings: assembled?.personalWorker.cardBindings ?? cfg.cardBindings }
+              : {}),
             proactivity: {
               timeZone: cfg.timeZone,
               quietHours: cfg.proactivity.quietHours,
@@ -973,7 +698,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
             },
             policy: assembled?.personalWorker.policy ?? {
               knowledgeEnabled: true,
-              settings: () => ({ version: 'super-agent-v2', privateEnabled: true }),
+              settings: () => ({ version: 'super-agent-v4', privateEnabled: true }),
               canRead: sensitivityPolicy.canReadClaim,
               readSource,
             },
@@ -981,15 +706,10 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
               tenant: cfg.tenant,
               defaultProject: cfg.defaultProject,
               observeOnly: cfg.observeOnly,
-              onWatchRepo: scm ? (repo, atMs) => scm.watchRepository(repo, atMs) : undefined,
-              ...(options.cardRouter?.registry ? { registry: options.cardRouter.registry } : {}),
-              ...(options.cardRouter?.argusBindings ? { argusBindings: options.cardRouter.argusBindings } : {}),
-              ...(options.cardRouter?.onWakeDiscovery ? { onWakeDiscovery: options.cardRouter.onWakeDiscovery } : {}),
+              ...(options.cardRouter ?? {}),
             },
             outbound: assembled?.personalWorker.outbound ?? {
               connector: outboundConnector,
-              ...(liveWriter ? { larkCliConnector: liveWriter } : {}),
-              ...(larkxOutboundConnector ? { larkxConnector: larkxOutboundConnector } : {}),
               observeOnly: cfg.observeOnly,
               grantVersion,
             },
@@ -1008,11 +728,21 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     clock,
     dbPath,
     apiPort: cfg.apiPort,
+    packs: syncPacks,
+    packIds: asyncPackIds,
+    packConfigs: cfg.packs.config,
+    skills: {
+      workspaceDir: workspaceRoot,
+      userSkillsDir: join(stateDir, 'skills'),
+    },
+    pluginsDir: join(stateDir, 'plugins'),
     runtime: {
       maxConcurrentSessions: cfg.runtime.maxConcurrentSessions,
       runCanaryProbeOnSpawn: cfg.runtime.runCanaryProbeOnSpawn,
       stallPollIntervalMs: cfg.runtime.stallPollIntervalMs,
       agentsDir: join(stateDir, 'agents'),
+      workspaceDir: workspaceRoot,
+      watchAgentSpecs: cfg.runtime.watchAgentSpecs,
       ...(options.runtime?.acp
         ? { acp: options.runtime.acp }
         : cfg.runtime.acpCommand || cfg.runtime.acpArgs
@@ -1033,12 +763,16 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     knowledge: {
       baseDir: brainsDir,
       preferBunGBrain: cfg.knowledge.preferBunGBrain,
+      privateFirstParty: sensitivityPolicy.firstParty,
       dreamIntervalMs,
     },
     security: {
       sessionTokenSecret,
+      egressBroker,
       egressBrokerSocketPath,
+      isolatedDomainExclusions: syncPolicyDefaults.isolatedDomainExclusions,
       enableStdioMcpMount: true,
+      ...(Object.keys(webhookSecrets).length > 0 ? { webhookSecrets } : {}),
     },
     personalAccess: assembled?.personalAccess ?? defaultPersonalAccess,
     personalWorker: resolvedPersonalWorker,
@@ -1060,7 +794,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     gatewayBaseUrl: chiefGateway.baseUrl,
     hasGatewayToken: hasToken(),
     writeEnabled,
-    larkxWriteConfigured: Boolean(larkxOutboundConnector),
+    packsEnabled: [...cfg.packs.enabled],
     embedderMode,
     connectors: Object.keys(connectors),
     policy: sensitivityPolicy,
@@ -1083,7 +817,13 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     skillLoader: () => engine.skillLoader(),
     mcpClientHub: () => engine.mcpClientHub(),
     pluginRegistry: () => engine.pluginRegistry(),
+    pluginLoader: () => engine.pluginLoader(),
     packRegistry: () => engine.packRegistry(),
+    hookBus: () => engine.hookBus(),
+    toolRegistry: () => engine.toolRegistry(),
+    openLoops: () => engine.openLoops(),
+    deferredAgency: () => engine.deferredAgency(),
+    channelRouter: () => engine.channelRouter(),
     start: async () => {
       try {
         await egressBroker.listen().catch(() => undefined)
@@ -1132,9 +872,9 @@ async function runCli() {
     console.log([
       'Usage: node core/main.ts [options]',
       '  --profile <mode>     Runtime profile: minimal | personal | full (default full)',
-      '  --config <path>      Load JSON config (default ~/.aiu-spy/v2/config.json)',
+      '  --config <path>      Load JSON config (default ~/.supamec/v2/config.json)',
       '  --port <port>        HTTP API loopback port (default 8766)',
-      '  --state-dir <dir>    State directory (default ~/.aiu-spy/v2)',
+      '  --state-dir <dir>    State directory (default ~/.supamec/v2)',
       '  --db <path>          SQLite path (default <state-dir>/super-agent.sqlite)',
       '  --observe-only       Disable all live outbound writes (fail-closed)',
       '  --live               Enable live outbound connector gated by OutboundGate',
@@ -1169,7 +909,7 @@ async function runCli() {
     hasGatewayToken: daemon.hasGatewayToken,
     observeOnly: daemon.config.observeOnly,
     writeEnabled: daemon.writeEnabled,
-    larkxWriteConfigured: daemon.larkxWriteConfigured,
+    packsEnabled: daemon.packsEnabled,
     embedderMode: daemon.embedderMode,
     connectors: daemon.connectors,
   }))

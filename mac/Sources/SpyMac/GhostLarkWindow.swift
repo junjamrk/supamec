@@ -50,7 +50,7 @@ final class GhostLarkWindowController: NSObject, NSWindowDelegate, WKNavigationD
             backing: .buffered,
             defer: false
         )
-        window.title = "分身 · AIU-SPY"
+        window.title = "分身 · SupaMec"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.minSize = NSSize(width: 1040, height: 680)
@@ -84,7 +84,7 @@ final class GhostLarkWindowController: NSObject, NSWindowDelegate, WKNavigationD
         overlay.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95).cgColor
         overlay.isHidden = true
 
-        let titleLabel = NSTextField(labelWithString: "正在连接 AIU-SPY SuperAgent 引擎…")
+        let titleLabel = NSTextField(labelWithString: "正在连接 SupaMec SuperAgent 引擎…")
         titleLabel.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
         titleLabel.textColor = .labelColor
         titleLabel.alignment = .center
@@ -250,7 +250,7 @@ final class GhostLarkWindowController: NSObject, NSWindowDelegate, WKNavigationD
             }
         } else if window.isVisible && !isLoaded {
             showOfflineOverlay(
-                title: "AIU-SPY SuperAgent 引擎连接中…",
+                title: "SupaMec SuperAgent 引擎连接中…",
                 subtitle: "正在等待 \(engineURL.absoluteString) 恢复，连接后将自动刷新"
             )
         }
@@ -420,7 +420,7 @@ final class GhostLarkWindowController: NSObject, NSWindowDelegate, WKNavigationD
         isLoaded = false
         didFailLoad = true
         showOfflineOverlay(
-            title: "暂时无法连接 AIU-SPY SuperAgent 引擎",
+            title: "暂时无法连接 SupaMec SuperAgent 引擎",
             subtitle: "\(error.localizedDescription) · 引擎恢复后将自动刷新"
         )
     }
@@ -483,7 +483,7 @@ final class GhostLarkWindowController: NSObject, NSWindowDelegate, WKNavigationD
         initiatedByFrame frame: WKFrameInfo
     ) async {
         let alert = NSAlert()
-        alert.messageText = "AIU-SPY SuperAgent"
+        alert.messageText = "SupaMec SuperAgent"
         alert.informativeText = message
         alert.addButton(withTitle: "好")
         _ = await alert.beginSheetModal(for: window)
@@ -495,7 +495,7 @@ final class GhostLarkWindowController: NSObject, NSWindowDelegate, WKNavigationD
         initiatedByFrame frame: WKFrameInfo
     ) async -> Bool {
         let alert = NSAlert()
-        alert.messageText = "AIU-SPY SuperAgent"
+        alert.messageText = "SupaMec SuperAgent"
         alert.informativeText = message
         alert.addButton(withTitle: "确认")
         alert.addButton(withTitle: "取消")

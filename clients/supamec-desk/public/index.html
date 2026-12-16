@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SupaMec · 个人 AI 助手与待办工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- SupaMec 3-Column Layout-Matched Cold-Boot Handshake Shell (64px Dock + 272px Sidebar + 3-Plane Stage) -->
+  <div id="mec-boot-splash" aria-live="polite" style="position:fixed;inset:0;z-index:9999;background:#FFF8F0;display:grid;grid-template-columns:64px 272px 1fr;transition:opacity 320ms cubic-bezier(0.16,1,0.3,1),transform 320ms cubic-bezier(0.16,1,0.3,1)">
+    <div style="background:linear-gradient(180deg,#FFF8F0 0%,#FBF2E6 48%,#F6EDE2 100%);border-right:1px solid rgba(24,24,27,0.07);display:flex;flex-direction:column;align-items:center;padding:40px 0 16px;gap:10px">
+      <div style="width:40px;height:40px;border-radius:11px;background:#fff;border:1.5px solid #18181B;display:grid;place-items:center"><img src="/sprites/supamec-cut.png" alt="" style="width:26px;height:26px" /></div>
+      <div style="width:40px;height:40px;border-radius:11px;background:#fff;border:1.5px solid #18181B;display:grid;place-items:center"><img src="/sprites/codex-cut.png" alt="" style="width:26px;height:26px" /></div>
+      <div style="width:40px;height:40px;border-radius:11px;background:#fff;border:1.5px solid #18181B;display:grid;place-items:center"><img src="/sprites/claude-cut.png" alt="" style="width:24px;height:24px;image-rendering:pixelated" /></div>
+    </div>
+    <div style="background:linear-gradient(180deg,#FFF8F0 0%,#FFFBF6 26%,#FFFDF9 100%);border-right:1px solid #E9E2D8;padding:20px 14px;display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:0 6px 4px">
+        <img src="/assets/wordmark.png" alt="SupaMec" style="height:28px;width:auto" />
+        <span style="font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;background:#FDECE8;color:#E04F33;font-family:ui-monospace,monospace">:8766</span>
+      </div>
+      <div style="height:62px;border-radius:16px;background:#FDECE8;border:1px solid rgba(224,79,51,0.16)"></div>
+      <div style="height:56px;border-radius:14px;background:#F6EDE2"></div>
+      <div style="height:56px;border-radius:14px;background:#F6EDE2;opacity:0.75"></div>
+    </div>
+    <div style="background:#FFFDF9;display:flex;align-items:center;justify-content:center;padding:28px">
+      <div style="max-width:640px;width:100%;background:#FFFFFF;border:2px solid #18181B;border-radius:20px;box-shadow:5px 5px 0 #18181B;padding:20px;display:flex;flex-direction:column;gap:14px">
+        <img src="/assets/core-boot.gif" alt="SupaMec 三平面冷启动握手" style="width:100%;height:auto;border-radius:13px;border:1px solid rgba(24,24,27,0.12)" />
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div style="font-size:16px;font-weight:800;letter-spacing:-0.02em;color:#18181B" id="boot-greeting-text">你好 — 正在连接本地服务、记忆偏好与运行环境…</div>
+          <span style="font-size:11.5px;font-weight:700;color:#0F766E;font-family:ui-monospace,monospace">127.0.0.1</span>
+        </div>
+        <div style="width:100%;height:7px;border-radius:999px;background:#F6EDE2;overflow:hidden;border:1.5px solid #18181B">
+          <div id="mec-boot-bar" style="width:38%;height:100%;background:#E04F33;border-radius:999px;transition:width 360ms cubic-bezier(0.22,1,0.36,1)"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="app" class="app-root">
+    <div id="frozen-banner" class="frozen-banner hidden">
+      <span id="frozen-banner-text">已暂停全部对外发送，队列已清空，当前仅支持查看、本地运行与修改草稿。</span>
+      <button id="btn-unfreeze" class="btn-outline-danger">恢复发送</button>
+    </div>
+
+    <div id="error-banner" class="error-banner hidden"></div>
+
+    <div class="shell">
+      <!-- 1. Left 64px Warm Pastel Runtime Dock (CLI Squircles + Bottom Settings + Bottom Me) -->
+      <nav id="runtime-dock" class="rail runtime-dock" aria-label="可用 CLI 运行时槽与个人空间">
+        <div id="dock-groups" class="dock-groups"></div>
+        <div class="rail-bottom dock-bottom">
+          <button id="btn-dock-lang" class="dock-lang-btn" title="切换界面语言 (中文 / English)" aria-label="切换语言">EN</button>
+          <button id="btn-dock-theme" class="dock-theme-btn" title="切换颜色主题 (⌘K ⌘T)" aria-label="切换颜色主题">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="13.5" cy="6.5" r="1" fill="currentColor"></circle>
+              <circle cx="17.5" cy="10.5" r="1" fill="currentColor"></circle>
+              <circle cx="8.5" cy="7.5" r="1" fill="currentColor"></circle>
+              <circle cx="6.5" cy="12.5" r="1" fill="currentColor"></circle>
+              <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9Z"></path>
+            </svg>
+          </button>
+          <button id="btn-app-settings" class="dock-settings-btn" title="软件设置与 Vault 保险箱 (⌘,)" aria-label="软件设置">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path>
+            </svg>
+          </button>
+          <div class="dock-sep"></div>
+          <button id="btn-dock-me" class="dock-me-btn" title="我 · Super Agent 空间 (⌘0 · 右键换头像)" aria-label="我：Super Agent 个人空间">
+            <span class="dock-me-active-bar"></span>
+            <span id="dock-me-avatar-slot" class="dock-me-ring">
+              <span class="avatar-mono dock-me-circle">我</span>
+            </span>
+          </button>
+        </div>
+      </nav>
+      <button id="dock-edge-strip" class="dock-edge-strip hidden" title="展开可用 CLI 运行时槽 (⌘⇧B)" aria-label="展开运行时槽"></button>
+
+      <!-- 2. SupaMec 272px Whisper-Warm Sidebar (dual-mode: normal inbox vs Super Agent "我" directory) -->
+      <aside id="sidebar" class="sidebar">
+        <div id="sidebar-normal" class="sidebar-mode">
+          <div class="sidebar-brand">
+            <img src="/assets/wordmark.png" alt="SupaMec" class="wordmark" />
+            <div class="brand-actions">
+              <button id="btn-menubar-sim" class="menubar-pill" title="本机 Core 在线状态与运行态速览"></button>
+            </div>
+          </div>
+
+          <div id="sidebar-scroll" class="sidebar-scroll"></div>
+        </div>
+        <div id="sidebar-me" class="sidebar-mode sidebar-me hidden"></div>
+      </aside>
+
+      <!-- 3. Main Crisp Stage -->
+      <main id="stage-wrap" class="stage-wrap">
+        <header id="stage-header" class="stage-header"></header>
+        <div id="stage-body" class="stage-body"></div>
+
+        <!-- Slide-over Original Context / Source Conversation Drawer -->
+        <aside id="source-drawer" class="drawer hidden">
+          <div class="drawer-head">
+            <div>
+              <div id="drawer-title" class="drawer-title">原文与上下文</div>
+              <div id="drawer-sub" class="text-xs muted">来自本地实时同步记录</div>
+            </div>
+            <button id="drawer-close" class="btn-pill">关闭 Esc</button>
+          </div>
+          <div id="drawer-body" class="drawer-body"></div>
+        </aside>
+
+        <!-- Interactive PTY Escape-Hatch Slide-over Drawer -->
+        <aside id="pty-drawer" class="pty-drawer hidden">
+          <div class="pty-head">
+            <div style="min-width:0">
+              <div id="pty-title" class="pty-title truncate">交互终端 PTY</div>
+              <div id="pty-sub" class="pty-sub truncate"></div>
+            </div>
+            <div class="row" style="gap:6px">
+              <button id="pty-handback" class="pty-btn-ok">交还给助手</button>
+              <button id="pty-close" class="pty-btn">收起 Esc</button>
+            </div>
+          </div>
+          <div id="pty-banner" class="pty-banner hidden"></div>
+          <div id="pty-output" class="pty-output mono"></div>
+          <div class="pty-quick">
+            <button data-pty-cmd="sso-login" class="pty-chip">sso-login</button>
+            <button data-pty-cmd="123456" class="pty-chip">输入 OTP 123456</button>
+            <button data-pty-cmd="git status" class="pty-chip">git status</button>
+            <button data-pty-cmd="go test ./pkg/retry/..." class="pty-chip">go test</button>
+            <button data-pty-cmd="help" class="pty-chip">help</button>
+          </div>
+          <form id="pty-form" class="pty-input-row">
+            <span class="mono pty-prompt">$</span>
+            <input id="pty-input" type="text" class="pty-input mono" placeholder="输入命令（如 sso-login、git status、help）后回车…" autocomplete="off" />
+          </form>
+        </aside>
+
+        <!-- Standalone Sealed Newspaper Reader (opened from Personal Agent chat) -->
+        <div id="paper-overlay" class="overlay hidden">
+          <div class="paper-modal">
+            <div class="paper-modal-bar">
+              <div id="issue-tabs" class="issue-tabs"></div>
+              <div class="paper-bar-right">
+                <span class="text-xs muted hide-sm">来自 Personal Agent 会话 · Core 真实简报</span>
+                <button id="paper-close" class="btn-pill">返回会话 Esc</button>
+              </div>
+            </div>
+            <article id="paper-sheet" class="paper-sheet"></article>
+          </div>
+        </div>
+      </main>
+
+      <!-- Manual Privacy Veil (default stays visible when unfocused!) -->
+      <div id="privacy-veil" class="privacy-veil hidden">
+        <div class="modal-card center">
+          <div class="modal-title">隐私遮罩已开启</div>
+          <p class="text-xs muted leading">窗口失焦时默认<strong>保留画面</strong>便于多屏对照。仅在锁屏、休眠或手动点击隐私按钮时遮罩。</p>
+          <button id="btn-privacy-off" class="btn-ink">恢复显示</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5-second local undo buffer toast -->
+    <div id="undo-toast" class="undo-toast hidden">
+      <div class="undo-row">
+        <span id="undo-text" class="text-xs bold"></span>
+        <button id="undo-btn" class="btn-ink-sm">撤回</button>
+      </div>
+      <div class="progress-track"><div id="undo-bar" class="progress-fill purple-fill"></div></div>
+    </div>
+
+    <!-- Cmd+K Personal Agent Palette -->
+    <div id="modal-palette" class="modal-backdrop top hidden">
+      <div class="palette-card">
+        <div class="palette-head">
+          <span id="palette-pa-avatar"><img src="/assets/supamec.png" alt="" class="avatar-24" /></span>
+          <input id="palette-input" type="text" placeholder="问 Personal Agent（回车发送，如「把聊天时限改为 72 小时」）" />
+          <kbd>Esc</kbd>
+        </div>
+        <div id="palette-list" class="palette-list"></div>
+      </div>
+    </div>
+
+    <!-- REAL E3 Rule Dry-Run & Activation Modal -->
+    <div id="modal-rule" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3 class="modal-title">以后这类不用管 · 真实 Core 干跑</h3>
+          <button id="rule-close" class="btn-link muted">关闭</button>
+        </div>
+        <div id="rule-modal-body" class="stack-sm"></div>
+      </div>
+    </div>
+
+    <!-- Rules Manager Modal (disable / delete real Core rules) -->
+    <div id="modal-rules-list" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3 class="modal-title">已启用忽略规则（本机 Core）</h3>
+          <button id="rules-list-close" class="btn-link muted">关闭</button>
+        </div>
+        <div id="rules-list-body" class="stack-sm"></div>
+      </div>
+    </div>
+
+    <!-- Merge Episode Confirmation Modal -->
+    <div id="modal-merge" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <h3 id="merge-modal-title" class="modal-title">合并为同一事项？</h3>
+        <p id="merge-desc" class="text-xs muted leading"></p>
+        <div class="modal-foot">
+          <button id="merge-cancel" class="btn-pill">取消</button>
+          <button id="merge-confirm" class="btn-ink">确认合并</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 450ms Hover Telemetry Popover for 4B Runtime Dock -->
+    <div id="dock-telemetry" class="dock-telemetry hidden" role="dialog" aria-label="CLI 运行时遥测"></div>
+
+    <!-- Right-Click Context Menu for Runtime Dock -->
+    <div id="dock-ctx-menu" class="floating-menu hidden"></div>
+
+    <!-- Overflow +N CLI Popover (3-column grid when host >5 CLIs) -->
+    <div id="dock-overflow-pop" class="dock-overflow-pop hidden"></div>
+
+    <!-- Native SupaMec 0.4.0 Rounded-24 App Settings Modal (⌘,) -->
+    <div id="modal-settings" class="modal-backdrop settings-backdrop hidden" role="dialog" aria-modal="true" aria-label="软件设置">
+      <div id="settings-dialog" class="settings-dialog"></div>
+    </div>
+
+    <!-- Owner & Assistant Profile / Avatar Editor Modal (Identity.md) -->
+    <div id="modal-profile" class="modal-backdrop settings-backdrop hidden" style="z-index:118" role="dialog" aria-modal="true" aria-label="个人资料与助手形象">
+      <div id="profile-dialog" class="settings-dialog prof-dialog"></div>
+    </div>
+
+    <!-- Simulated macOS MenuBarExtra Dropdown -->
+    <div id="menubar-pop" class="menubar-pop hidden"></div>
+
+    <!-- Drag Episode onto CLI Slot Dispatch Confirmation Modal -->
+    <div id="modal-dispatch" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3 id="dispatch-title" class="modal-title">派发事项到 CLI 运行环境</h3>
+          <button id="dispatch-close" class="btn-link muted">取消</button>
+        </div>
+        <div id="dispatch-body" class="stack-sm"></div>
+      </div>
+    </div>
+
+    <!-- Add / Scan CLI & Remote Host Modal -->
+    <div id="modal-add-cli" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3 class="modal-title">接入可用 CLI 与开发机</h3>
+          <button id="add-cli-close" class="btn-link muted">关闭</button>
+        </div>
+        <div id="add-cli-body" class="stack-sm"></div>
+      </div>
+    </div>
+
+    <!-- Add Agent / WAL Receipt Info Modal -->
+    <div id="modal-info" class="modal-backdrop hidden">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h3 id="info-title" class="modal-title"></h3>
+          <button id="info-close" class="btn-link muted">关闭</button>
+        </div>
+        <div id="info-body" class="stack-sm"></div>
+      </div>
+    </div>
+
+    <!-- VS Code Quick Pick Color Theme Switcher (⌘K ⌘T · Live Preview & Esc Rollback) -->
+    <div id="modal-theme-picker" class="vsc-theme-backdrop hidden" role="dialog" aria-modal="true" aria-label="首选项：颜色主题"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

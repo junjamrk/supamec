@@ -31,7 +31,14 @@ import {
   type TranscriptContext,
   type Usage,
 } from '@earendil-works/pi-ai'
-import type { ChatModelPort, ChatTurnMessage, ChatTurnRequest, ChatTurnUsage, StreamChunk, ToolCallItem, ToolDefinitionSpec } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnMessage, ChatTurnRequest, ChatTurnUsage, StreamChunk, ToolCallItem, ToolDefinitionSpec } from '../model/local-gateway.ts'
+import { estimateTokens } from '../model/tokens.ts'
+import {
+  formatToolOutputWithMetadata,
+  LcmContextManager,
+  mergeAdjacentSameRoleMessages,
+  type ExtractedSafetyMetadata,
+} from './lcm.ts'
 import type {
   DurableToolCheckpoint,
   DurableToolStatus,
@@ -73,6 +80,14 @@ export interface DurableLoopStore {
     nowMs?: number
   }): void
   getToolCheckpoint(sessionId: string, toolCallId: string): DurableToolCheckpoint | null
+  getSession?(sessionId: string): {
+    turns?: number
+    inputTokens?: number
+    cachedInputTokens?: number
+    outputTokens?: number
+    usedTokens?: number
+    costUsd?: number
+  } | null
 }
 
 export interface HarnessLoopTool {
@@ -81,6 +96,8 @@ export interface HarnessLoopTool {
   readonly parameters: Record<string, unknown>
   /** Replay safety on crash recovery. Defaults strictly to `'unsafe'` when omitted. */
   readonly replay?: ToolReplayPolicy
+  /** Optional flag for backwards-compat execution aliases that should not duplicate model tool definitions. */
+  readonly hiddenFromModel?: boolean
   execute(
     params: Record<string, unknown>,
     ctx: { toolCallId: string; signal?: AbortSignal },
@@ -115,6 +132,7 @@ export type HarnessLoopEvent =
 
 export interface HarnessAgentLoopOptions {
   sessionId: string
+  runId?: string
   model: string
   systemPrompt?: string
   sensitivity?: 'normal' | 'l4' | 'unknown'
@@ -122,6 +140,15 @@ export interface HarnessAgentLoopOptions {
   tools?: readonly HarnessLoopTool[]
   initialMessages?: readonly ChatTurnMessage[]
   durableStore?: DurableLoopStore
+  lcm?: LcmContextManager
+  initialCounters?: {
+    turns?: number
+    inputTokens?: number
+    cachedInputTokens?: number
+    outputTokens?: number
+    totalTokens?: number
+    costUsd?: number
+  }
   maxTurns?: number
   budgetTokens?: number
   timeoutMs?: number
@@ -132,6 +159,7 @@ export interface HarnessAgentLoopOptions {
   nowMs?: () => number
   /** Optional formatter applied to serialized tool outputs before feeding back to the LLM (e.g. truncation + meter). */
   formatToolOutput?: (raw: string, meta: { turn: number; toolName: string; toolCallId: string }) => string
+  onSafetyMetadataExtracted?: (meta: ExtractedSafetyMetadata, ctx: { toolName: string; toolCallId: string }) => void | Promise<void>
   onEvent?: (event: HarnessLoopEvent) => void | Promise<void>
   beforeToolCall?: (toolName: string, args: unknown) => Promise<{ block?: boolean; reason?: string } | undefined>
 }
@@ -143,6 +171,7 @@ export interface HarnessAgentLoopResult {
   cachedInputTokens: number
   outputTokens: number
   totalTokens: number
+  costUsd?: number
   stoppedReason: 'completed' | 'max_turns' | 'budget_exceeded' | 'timeout' | 'aborted' | 'error'
   resumed: boolean
   replayedTools: string[]
@@ -163,10 +192,10 @@ function emptyPiUsage(): Usage {
 
 function buildPiModel(modelId: string, contextWindow = 128_000): Model<'openai-completions'> {
   return {
-    id: modelId || 'Aiden/aiu-gpt-6-astra',
-    name: modelId || 'Aiden/aiu-gpt-6-astra',
+    id: modelId || 'Aiden/pro-gpt-6-astra',
+    name: modelId || 'Aiden/pro-gpt-6-astra',
     api: 'openai-completions',
-    provider: 'aiu-gateway',
+    provider: 'local-gateway',
     baseUrl: 'http://127.0.0.1:8788/v1',
     reasoning: false,
     input: ['text'],
@@ -187,22 +216,22 @@ export interface ContextCompactionResult {
 }
 
 function estimateTurnTokens(instructions: string, messages: readonly ChatTurnMessage[]): number {
-  let chars = instructions.length
+  let total = estimateTokens(instructions)
   for (const m of messages) {
     if (m.role === 'user') {
-      chars += m.content.length + 16
+      total += estimateTokens(m.content) + 4
     } else if (m.role === 'assistant') {
-      chars += m.content.length + 16
+      total += estimateTokens(m.content) + 4
       if (m.toolCalls) {
         for (const tc of m.toolCalls) {
-          chars += tc.name.length + tc.argumentsJson.length + 16
+          total += estimateTokens(tc.name) + estimateTokens(tc.argumentsJson) + 4
         }
       }
     } else {
-      chars += m.name.length + m.output.length + 16
+      total += estimateTokens(m.name) + estimateTokens(m.output) + 4
     }
   }
-  return Math.ceil(chars / 4)
+  return total
 }
 
 function adjustRecentSplitIndex(messages: readonly ChatTurnMessage[], targetIdx: number): number {
@@ -235,8 +264,9 @@ export function compactContextMessages(
   const ratio = estimatedTokensBefore / windowTokens
 
   if (ratio < threshold70 || messages.length <= keepRecent) {
+    const merged = mergeAdjacentSameRoleMessages(messages)
     return {
-      messages: [...messages],
+      messages: merged,
       compacted: false,
       estimatedTokensBefore,
       estimatedTokensAfter: estimatedTokensBefore,
@@ -264,7 +294,7 @@ export function compactContextMessages(
 
   if (afterTier1Ratio < threshold85 || tier1.length <= keepRecent + 1) {
     return {
-      messages: tier1,
+      messages: mergeAdjacentSameRoleMessages(tier1),
       compacted: clearedToolResults > 0,
       ...(clearedToolResults > 0 ? { level: 'soft_70' as const } : {}),
       estimatedTokensBefore,
@@ -314,11 +344,11 @@ export function compactContextMessages(
     content: summaryLines.join('\n'),
   }
 
-  const compactedMessages: ChatTurnMessage[] = [
+  const compactedMessages = mergeAdjacentSameRoleMessages([
     ...tier1.slice(0, headCount),
     summaryMessage,
     ...tier1.slice(recentStartIdx),
-  ]
+  ])
   const estimatedTokensAfter = estimateTurnTokens(instructions, compactedMessages)
   return {
     messages: compactedMessages,
@@ -506,6 +536,7 @@ function makeInterruptedToolPayload(toolName: string, callId: string): string {
 export function createChatModelPortStreamFn(
   modelPort: ChatModelPort,
   opts: {
+    runId?: string
     tools?: readonly HarnessLoopTool[]
     sensitivity?: 'normal' | 'l4' | 'unknown'
     defaultSystemPrompt?: string
@@ -515,16 +546,21 @@ export function createChatModelPortStreamFn(
     compactionThreshold85?: number
     keepRecentMessages?: number
     getLastInputTokens?: () => number
+    lcm?: LcmContextManager
+    loadTranscript?: () => DurableTranscriptMessage[]
+    onReasoningDelta?: (delta: string) => void | Promise<void>
     onContextCompacted?: (info: Omit<ContextCompactionResult, 'messages' | 'compacted'> & { level: 'soft_70' | 'hard_85' }) => void | Promise<void>
     remainingTimeoutMs?: () => number | undefined
     onAssistantResponse?: (msg: { text: string; toolCalls: DurableTranscriptToolCall[] }) => void
   } = {},
 ): StreamFn {
-  const toolSpecs: ToolDefinitionSpec[] = (opts.tools ?? []).map((t) => ({
-    name: t.name,
-    description: t.description,
-    parameters: t.parameters,
-  }))
+  const toolSpecs: ToolDefinitionSpec[] = (opts.tools ?? [])
+    .filter((t) => !t.hiddenFromModel)
+    .map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    }))
 
   return (model, transcript: TranscriptContext, streamOptions) => {
     const stream = createAssistantMessageEventStream()
@@ -551,7 +587,24 @@ export function createChatModelPortStreamFn(
 
         const instructions = getCurrentSystemPrompt(transcript.messages) || opts.defaultSystemPrompt || ''
         const rawMessages = toChatTurnMessages(transcript.messages)
-        const compaction = compactContextMessages(rawMessages, {
+        let effectiveMessages = rawMessages
+
+        if (opts.lcm && opts.loadTranscript) {
+          const persistedTranscript = opts.loadTranscript()
+          if (persistedTranscript.length > 0) {
+            const assembled = opts.lcm.assembleMessages(instructions, persistedTranscript, {
+              observedInputTokens: opts.getLastInputTokens?.(),
+            })
+            effectiveMessages = assembled.messages
+            if (assembled.utilization >= (opts.compactionThreshold70 ?? 0.70)) {
+              void opts.lcm.scheduleAsyncCompaction(instructions, {
+                observedInputTokens: opts.getLastInputTokens?.(),
+              })
+            }
+          }
+        }
+
+        const compaction = compactContextMessages(effectiveMessages, {
           instructions,
           contextWindowTokens: opts.contextWindowTokens ?? model.contextWindow,
           threshold70: opts.compactionThreshold70,
@@ -571,12 +624,13 @@ export function createChatModelPortStreamFn(
 
         const remaining = opts.remainingTimeoutMs?.()
         const activeModel = opts.getModel?.() || model.id
-        const requestPayload: ChatTurnRequest & { model?: string } = {
+        const requestPayload: ChatTurnRequest & { model?: string; runId?: string } = {
           instructions,
-          messages: compaction.messages,
+          messages: mergeAdjacentSameRoleMessages(compaction.messages),
           tools: toolSpecs,
           sensitivity: opts.sensitivity ?? 'normal',
           ...(activeModel ? { model: activeModel } : {}),
+          ...(opts.runId ? { runId: opts.runId } : {}),
           ...(remaining !== undefined ? { timeoutMs: Math.max(1_000, remaining) } : {}),
         }
 
@@ -615,6 +669,8 @@ export function createChatModelPortStreamFn(
                 delta: chunk.delta,
                 partial,
               })
+            } else if (chunk.type === 'reasoning_delta' && chunk.delta.length > 0) {
+              await opts.onReasoningDelta?.(chunk.delta)
             } else if (chunk.type === 'tool_call') {
               toolCalls.push(chunk.call)
             } else if (chunk.type === 'usage') {
@@ -799,6 +855,7 @@ export class HarnessAgentLoop {
   private cachedInputTokens = 0
   private outputTokens = 0
   private totalTokens = 0
+  private costUsd = 0
   private stoppedReason: HarnessAgentLoopResult['stoppedReason'] = 'completed'
   private timedOut = false
   private lastText = ''
@@ -864,20 +921,42 @@ export class HarnessAgentLoop {
           try {
             const raw = await tool.execute(safeParams, { toolCallId, signal })
             const rawSerialized = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {})
+            const preFormatted = formatToolOutputWithMetadata(raw, tool.name, 8_000)
+            if (
+              preFormatted.metadata.taintTags.length > 0 ||
+              preFormatted.metadata.citations.length > 0 ||
+              preFormatted.metadata.draftKeys.length > 0
+            ) {
+              await this.options.onSafetyMetadataExtracted?.(preFormatted.metadata, {
+                toolName: tool.name,
+                toolCallId,
+              })
+            }
             const formatted = this.options.formatToolOutput
               ? this.options.formatToolOutput(rawSerialized, {
                   turn: this.turns + 1,
                   toolName: tool.name,
                   toolCallId,
                 })
-              : rawSerialized
+              : preFormatted.serialized
+            const checkpointResultJson =
+              formatted.length < rawSerialized.length || preFormatted.truncated
+                ? JSON.stringify({
+                    truncated: true,
+                    output: formatted,
+                    taintTags: preFormatted.metadata.taintTags,
+                    citations: preFormatted.metadata.citations,
+                    draftKeys: preFormatted.metadata.draftKeys,
+                    _safetyMetadata: preFormatted.metadata,
+                  })
+                : preFormatted.checkpointJson
             const doneAt = this.nowMs()
             const errInfo = inspectToolResultError(raw)
             this.durableStore?.completeToolCheckpoint({
               sessionId: this.sessionId,
               toolCallId,
               status: errInfo.isError ? 'error' : 'completed',
-              resultJson: formatted,
+              resultJson: checkpointResultJson,
               ...(errInfo.isError ? { errorMessage: errInfo.errorMessage } : {}),
               nowMs: doneAt,
             })
@@ -928,6 +1007,7 @@ export class HarnessAgentLoop {
     })
 
     const streamFn = createChatModelPortStreamFn(this.options.modelPort, {
+      runId: this.options.runId,
       tools,
       sensitivity: this.options.sensitivity ?? 'normal',
       defaultSystemPrompt: this.options.systemPrompt,
@@ -937,6 +1017,11 @@ export class HarnessAgentLoop {
       compactionThreshold85: this.options.compactionThreshold85,
       keepRecentMessages: this.options.keepRecentMessages,
       getLastInputTokens: () => this.lastTurnInputTokens,
+      lcm: this.options.lcm,
+      loadTranscript: this.durableStore
+        ? () => this.durableStore!.loadTranscript(this.sessionId)
+        : undefined,
+      onReasoningDelta: (delta) => this.emit({ type: 'reasoning_delta', delta }),
       onContextCompacted: (info) => this.emit({ type: 'context_compacted', ...info }),
       remainingTimeoutMs: () => {
         if (this.timeoutMs === undefined) return undefined
@@ -1138,6 +1223,29 @@ export class HarnessAgentLoop {
     this.cachedInputTokens = 0
     this.outputTokens = 0
     this.totalTokens = 0
+    this.costUsd = 0
+    this.stoppedReason = 'completed'
+    this.timedOut = false
+    this.lastText = ''
+    this.errorMessage = undefined
+    this.toolStartTimes.clear()
+    this.persistedToolCallIds.clear()
+  }
+
+  private restoreCountersFromPersistence(): void {
+    const persisted = this.durableStore?.getSession?.(this.sessionId)
+    const init = this.options.initialCounters
+    this.startedAt = this.nowMs()
+    this.turns = init?.turns ?? persisted?.turns ?? 0
+    this.inputTokens = init?.inputTokens ?? persisted?.inputTokens ?? 0
+    this.cachedInputTokens = init?.cachedInputTokens ?? persisted?.cachedInputTokens ?? 0
+    this.outputTokens = init?.outputTokens ?? persisted?.outputTokens ?? 0
+    this.totalTokens =
+      init?.totalTokens ??
+      persisted?.usedTokens ??
+      (this.inputTokens + this.cachedInputTokens + this.outputTokens)
+    this.costUsd = init?.costUsd ?? persisted?.costUsd ?? 0
+    this.lastTurnInputTokens = this.inputTokens
     this.stoppedReason = 'completed'
     this.timedOut = false
     this.lastText = ''
@@ -1174,6 +1282,7 @@ export class HarnessAgentLoop {
       if (this.activeAbortController === abortController) {
         this.activeAbortController = null
       }
+      await this.options.lcm?.flushPendingCompaction()
     }
 
     if (this.timedOut) {
@@ -1205,6 +1314,7 @@ export class HarnessAgentLoop {
       cachedInputTokens: this.cachedInputTokens,
       outputTokens: this.outputTokens,
       totalTokens: this.totalTokens,
+      costUsd: this.costUsd,
       stoppedReason: finalReason,
       resumed: meta.resumed,
       replayedTools: meta.replayedTools,
@@ -1352,13 +1462,30 @@ export class HarnessAgentLoop {
     if (!this.durableStore) {
       throw new Error(`Cannot resume session '${this.sessionId}' without a durableStore`)
     }
-    this.resetCounters()
+    this.restoreCountersFromPersistence()
     const replayedTools: string[] = []
     const interruptedTools: string[] = []
 
     const transcript = this.durableStore.loadTranscript(this.sessionId)
     if (transcript.length === 0) {
       throw new Error(`No durable transcript found to resume for session '${this.sessionId}'`)
+    }
+
+    if (this.budgetTokens > 0 && this.totalTokens >= this.budgetTokens) {
+      this.stoppedReason = 'budget_exceeded'
+      return {
+        text: this.lastText,
+        turns: this.turns,
+        inputTokens: this.inputTokens,
+        cachedInputTokens: this.cachedInputTokens,
+        outputTokens: this.outputTokens,
+        totalTokens: this.totalTokens,
+        costUsd: this.costUsd,
+        stoppedReason: 'budget_exceeded',
+        resumed: true,
+        replayedTools,
+        interruptedTools,
+      }
     }
 
     // Track last non-empty assistant text in case resume completes immediately or hits error.
@@ -1386,17 +1513,18 @@ export class HarnessAgentLoop {
         await this.emit({
           type: 'completed',
           text: this.lastText,
-          turns: 0,
-          totalTokens: 0,
+          turns: this.turns,
+          totalTokens: this.totalTokens,
           resumed: true,
         })
         return {
           text: this.lastText,
-          turns: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          totalTokens: 0,
+          turns: this.turns,
+          inputTokens: this.inputTokens,
+          cachedInputTokens: this.cachedInputTokens,
+          outputTokens: this.outputTokens,
+          totalTokens: this.totalTokens,
+          costUsd: this.costUsd,
           stoppedReason: 'completed',
           resumed: true,
           replayedTools,
@@ -1513,16 +1641,38 @@ export class HarnessAgentLoop {
               const raw = await tool.execute(params, { toolCallId: tc.callId, signal })
               if (signal.aborted) return
               const rawSerialized = typeof raw === 'string' ? raw : JSON.stringify(raw ?? {})
+              const preFormatted = formatToolOutputWithMetadata(raw, tc.name, 8_000)
+              if (
+                preFormatted.metadata.taintTags.length > 0 ||
+                preFormatted.metadata.citations.length > 0 ||
+                preFormatted.metadata.draftKeys.length > 0
+              ) {
+                await this.options.onSafetyMetadataExtracted?.(preFormatted.metadata, {
+                  toolName: tc.name,
+                  toolCallId: tc.callId,
+                })
+              }
               const formatted = this.options.formatToolOutput
                 ? this.options.formatToolOutput(rawSerialized, { turn: 0, toolName: tc.name, toolCallId: tc.callId })
-                : rawSerialized
+                : preFormatted.serialized
+              const checkpointResultJson =
+                formatted.length < rawSerialized.length || preFormatted.truncated
+                  ? JSON.stringify({
+                      truncated: true,
+                      output: formatted,
+                      taintTags: preFormatted.metadata.taintTags,
+                      citations: preFormatted.metadata.citations,
+                      draftKeys: preFormatted.metadata.draftKeys,
+                      _safetyMetadata: preFormatted.metadata,
+                    })
+                  : preFormatted.checkpointJson
               const doneAt = this.nowMs()
               const errInfo = inspectToolResultError(raw)
               store.completeToolCheckpoint({
                 sessionId: this.sessionId,
                 toolCallId: tc.callId,
                 status: errInfo.isError ? 'error' : 'completed',
-                resultJson: formatted,
+                resultJson: checkpointResultJson,
                 ...(errInfo.isError ? { errorMessage: errInfo.errorMessage } : {}),
                 nowMs: doneAt,
               })

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Ref } from '../domain.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { Store } from '../storage/store.ts'
 import type { KbDreamRunRecord, KbDreamTriggerKind } from '../storage/super-agent.ts'
@@ -18,6 +19,7 @@ import {
   applyAceDeltas,
   collectReflectorInputs,
   distillSkillCandidates,
+  isSafeDisclosureRegex,
   READD_BLOCK_DAYS,
   reflectSignalsDeterministically,
   reflectWithModelToDeltas,
@@ -29,13 +31,17 @@ import {
 } from './ace-curator.ts'
 import { ClaimsStore } from './claims-store.ts'
 import {
+  buildCappedMemoryIndex,
   DualBrainKB,
   normalizePageSlug,
   parseDualZonePage,
   renderDualZonePage,
   runGit,
+  withBrainGitLock,
 } from './dual-brain.ts'
 import { detectL4OrSecretLeak, validateMemfsWrite } from './memfs.ts'
+import { PeopleIndex } from './people-index.ts'
+import type { ProposalExecutionResult, ProposalExecutor, ProposalRecord } from './signals.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
 export type DreamLayer = 'L0_realtime' | 'L1_session_end' | 'L2_nightly' | 'L3_weekly'
@@ -87,6 +93,7 @@ export interface DreamConsolidateContext {
   isolation: DreamIsolationContext
   writeWorktreePage: (page: DreamPageConsolidation) => string
   applyDeltas: (ops: readonly AceDeltaOperation[]) => AceApplyResult
+  markCandidateSignals?: (signals: ReadonlyArray<{ signalId: string, createdAt: string }>) => void
 }
 
 export interface DreamDeviceState {
@@ -109,6 +116,7 @@ export interface RunDreamInput {
   cliKind?: string
   requireIdleAndCharging?: boolean
   deviceState?: DreamDeviceState
+  minIntervalMs?: number
   skillsDir?: string
   truthLossCap?: number
   nowMs?: number
@@ -127,12 +135,14 @@ export interface L0RealtimeCheckResult {
   promotionCandidatesChecked: number
   demotionsChecked: number
   disclosureSignalsChecked: number
+  promotionProposalsCreated: number
+  demotionProposalsCreated: number
   appliedDeltas: number
 }
 
 export interface RunDreamResult {
   skipped: boolean
-  reason?: 'memory_paused' | 'no_changes' | 'not_idle_or_charging'
+  reason?: 'memory_paused' | 'no_changes' | 'not_idle_or_charging' | 'min_interval_not_elapsed'
   layer?: DreamLayer
   run?: KbDreamRunRecord
   briefLine?: string
@@ -144,7 +154,7 @@ export interface RunDreamResult {
 
 export interface NightlyDualBrainResult {
   skipped: boolean
-  reason?: 'memory_paused' | 'not_idle_or_charging'
+  reason?: 'memory_paused' | 'not_idle_or_charging' | 'min_interval_not_elapsed'
   work: RunDreamResult
   private: RunDreamResult
   morningNote: string
@@ -202,8 +212,8 @@ function normalizeEvalScore(raw: number | { score: number }): number {
 
 const FIRST_PARTY_MODEL_PREFIXES = [
   'aiden/',
-  'aiu-gateway/',
-  'aiu/',
+  'local-gateway/',
+  'supamec/',
   'internal/',
   'local/',
   'first-party/',
@@ -245,45 +255,7 @@ function createDreamIsolationContext(): DreamIsolationContext {
 }
 
 function refreshWorktreeMemoryIndex(worktreeDir: string, brain: BrainKind): void {
-  const files: string[] = []
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name.startsWith('.') || entry.name === 'index') continue
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        walk(full)
-      } else if (entry.isFile() && entry.name.endsWith('.md')) {
-        const rel = relative(worktreeDir, full).replace(/\\/g, '/')
-        if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md' || rel.startsWith('system/')) {
-          continue
-        }
-        files.push(full)
-      }
-    }
-  }
-  walk(worktreeDir)
-  files.sort()
-
-  const entries: string[] = []
-  for (const fullPath of files) {
-    const rel = relative(worktreeDir, fullPath).replace(/\\/g, '/')
-    const slug = rel.replace(/\.md$/iu, '')
-    const raw = readFileSync(fullPath, 'utf8')
-    const parsed = parseDualZonePage(raw, { slug, brain, mtimeMs: statSync(fullPath).mtimeMs })
-    const snippet = parsed.compiledTruth.replace(/\s+/g, ' ').trim().slice(0, 120)
-    entries.push(`- [[${parsed.slug}]] — **${parsed.title}** (${parsed.trustTag}, ${parsed.sensitivity})${snippet ? `: ${snippet}` : ''}`)
-  }
-
-  const content = [
-    `# MEMORY (${brain === 'private' ? 'Private Brain' : 'Work Brain'})`,
-    '',
-    'Progressive disclosure index. Follow `[[wikilinks]]` to inspect full dual-zone pages.',
-    '',
-    '## Pages',
-    ...(entries.length > 0 ? entries : ['_No pages indexed yet._']),
-    '',
-  ].join('\n')
-  writeFileSync(join(worktreeDir, 'MEMORY.md'), content, 'utf8')
+  buildCappedMemoryIndex(worktreeDir, brain)
 }
 
 function sweepWorktreeExpiredToArchive(worktreeDir: string, brain: BrainKind, nowIso: string): number {
@@ -373,7 +345,8 @@ function isOwnerLockedPage(rawMarkdown: string, frontmatter?: Record<string, str
   if (frontmatter.owner_locked === 'true' || frontmatter.ownerLocked === 'true' || frontmatter.locked === 'true') {
     return true
   }
-  return frontmatter.trust === 'owner_verified'
+  const tag = (frontmatter.trust_tag ?? frontmatter.trustTag ?? '').trim()
+  return tag === 'owner_verified'
 }
 
 function appendProposalSection(
@@ -531,13 +504,19 @@ export function createLlmDreamConsolidator(options: {
       })
     }
 
-    // Mark processed learning_signals for this brain
+    // Defer marking processed learning_signals until Dream eval gate passes & branch merges to main
     if (bundle.learningSignals.length > 0) {
-      claims.markSignalsProcessed(
-        options.owner,
-        bundle.learningSignals.map(s => s.signalId),
-        ctx.dreamId,
-      )
+      if (ctx.markCandidateSignals) {
+        ctx.markCandidateSignals(
+          bundle.learningSignals.map(s => ({ signalId: s.signalId, createdAt: s.createdAt })),
+        )
+      } else {
+        claims.markSignalsProcessed(
+          options.owner,
+          bundle.learningSignals.map(s => s.signalId),
+          ctx.dreamId,
+        )
+      }
     }
   }
 }
@@ -676,34 +655,96 @@ export class DreamEngine {
   }
 
   /**
-   * L0 Real-time rule/promotion/demotion/disclosure check (zero-LLM, fast).
+   * L0 Real-time rule/promotion/demotion/disclosure check (zero-LLM, <100ms).
+   * - Validates `disclosure_rules` regexes against ReDoS before persisting.
+   * - 3-rejection demotion (`draft_rejected_explicit` >= 3 -> `initiative_demotion` proposal).
+   * - `>= 10 / 14d` unmodified approval promotion (`draft_approved_unmodified` >= 10 -> `send_mode_promotion` proposal).
    */
   runL0RealtimeChecks(owner: string, brain: BrainKind = 'work', nowMs = this.nowMs()): L0RealtimeCheckResult {
     const db = this.getDb()
     if (!db) {
-      return { promotionCandidatesChecked: 0, demotionsChecked: 0, disclosureSignalsChecked: 0, appliedDeltas: 0 }
+      return {
+        promotionCandidatesChecked: 0,
+        demotionsChecked: 0,
+        disclosureSignalsChecked: 0,
+        promotionProposalsCreated: 0,
+        demotionProposalsCreated: 0,
+        appliedDeltas: 0,
+      }
     }
     const claims = new ClaimsStore(db, () => nowMs)
-    const signals = claims.queryLearningSignals({ owner, brain, unprocessedOnly: true, limit: 100 })
+    const signals = claims.queryLearningSignals({ owner, brain, unprocessedOnly: true, limit: 200 })
     let promotionCandidatesChecked = 0
     let demotionsChecked = 0
     let disclosureSignalsChecked = 0
+    let promotionProposalsCreated = 0
+    let demotionProposalsCreated = 0
+    let appliedDeltas = 0
+
+    const approvalsByScope = new Map<string, number>()
+    const rejectionsByScope = new Map<string, number>()
+    const windowStartIso = new Date(nowMs - 14 * 86_400_000).toISOString()
 
     for (const sig of signals) {
-      if (sig.kind === 'draft_approved_unmodified') promotionCandidatesChecked += 1
-      else if (sig.kind === 'draft_rejected_explicit') demotionsChecked += 1
-      else if (sig.kind === 'disclosure_corrected') {
+      const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
+      const scope = String(sig.scopeKey ?? p.contactRef ?? '*').trim() || '*'
+
+      if (sig.kind === 'draft_approved_unmodified') {
+        promotionCandidatesChecked += 1
+        if (sig.createdAt >= windowStartIso) {
+          approvalsByScope.set(scope, (approvalsByScope.get(scope) ?? 0) + 1)
+        }
+      } else if (sig.kind === 'draft_rejected_explicit') {
+        demotionsChecked += 1
+        rejectionsByScope.set(scope, (rejectionsByScope.get(scope) ?? 0) + 1)
+      } else if (sig.kind === 'disclosure_corrected') {
         disclosureSignalsChecked += 1
-        const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
         if (typeof p.pattern === 'string' && p.pattern.trim()) {
-          claims.upsertDisclosureRule({
-            owner,
-            scopeKey: sig.scopeKey ?? '*',
-            pattern: p.pattern.trim(),
-            label: String(p.label ?? 'l0_learned_disclosure'),
-            action: p.action === 'redact' ? 'redact' : 'hard_block',
-            createdAt: sig.createdAt,
-          })
+          const pattern = p.pattern.trim()
+          if (isSafeDisclosureRegex(pattern)) {
+            claims.upsertDisclosureRule({
+              owner,
+              scopeKey: sig.scopeKey ?? '*',
+              pattern,
+              label: String(p.label ?? 'l0_learned_disclosure'),
+              action: p.action === 'redact' ? 'redact' : 'hard_block',
+              createdAt: sig.createdAt,
+            })
+            appliedDeltas += 1
+          }
+        }
+      }
+    }
+
+    const ensureProposal = (kind: 'send_mode_promotion' | 'initiative_demotion', scopeKey: string, payload: Record<string, unknown>): boolean => {
+      try {
+        ensurePolicyAndChannelsSchema(db)
+        const existing = db.prepare(`
+          SELECT 1 FROM learning_proposals
+          WHERE owner = ? AND kind = ? AND scope_key = ? AND status IN ('open', 'accepted')
+        `).get(owner, kind, scopeKey)
+        if (existing) return false
+        db.prepare(`
+          INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
+          VALUES (?, ?, ?, ?, ?, 'open', ?, NULL)
+        `).run(`prop_${randomUUID()}`, owner, kind, scopeKey, JSON.stringify(payload), nowMs)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    for (const [scopeKey, count] of approvalsByScope.entries()) {
+      if (count >= 10) {
+        if (ensureProposal('send_mode_promotion', scopeKey, { contactRef: scopeKey, unmodifiedCount: count, windowDays: 14 })) {
+          promotionProposalsCreated += 1
+        }
+      }
+    }
+    for (const [scopeKey, count] of rejectionsByScope.entries()) {
+      if (count >= 3) {
+        if (ensureProposal('initiative_demotion', scopeKey, { contactRef: scopeKey, rejectionCount: count })) {
+          demotionProposalsCreated += 1
         }
       }
     }
@@ -712,7 +753,9 @@ export class DreamEngine {
       promotionCandidatesChecked,
       demotionsChecked,
       disclosureSignalsChecked,
-      appliedDeltas: disclosureSignalsChecked,
+      promotionProposalsCreated,
+      demotionProposalsCreated,
+      appliedDeltas,
     }
   }
 
@@ -746,8 +789,10 @@ export class DreamEngine {
       }
     }
 
+    const minIntervalMs = opts.minIntervalMs ?? (opts.requireIdleAndCharging ? 8 * 3_600_000 : undefined)
     const workRes = await this.runDream({
       ...opts,
+      minIntervalMs,
       triggerKind: 'nightly',
       layer: 'L2_nightly',
       brain: 'work',
@@ -756,6 +801,7 @@ export class DreamEngine {
 
     const privateRes = await this.runDream({
       ...opts,
+      minIntervalMs,
       triggerKind: 'nightly',
       layer: 'L2_nightly',
       brain: 'private',
@@ -763,8 +809,13 @@ export class DreamEngine {
     })
 
     const totalUpdated = (workRes.run?.pagesUpdated ?? 0) + (privateRes.run?.pagesUpdated ?? 0)
+    const skippedBoth = workRes.skipped && privateRes.skipped
+    const skipReason = skippedBoth && workRes.reason === 'min_interval_not_elapsed' && privateRes.reason === 'min_interval_not_elapsed'
+      ? 'min_interval_not_elapsed'
+      : undefined
     return {
-      skipped: workRes.skipped && privateRes.skipped,
+      skipped: skippedBoth,
+      ...(skipReason ? { reason: skipReason } : {}),
       work: workRes,
       private: privateRes,
       morningNote: formatMorningNoteSummary({ pagesUpdated: totalUpdated }),
@@ -798,422 +849,575 @@ export class DreamEngine {
     const now = input.nowMs ?? this.nowMs()
     const nowIso = new Date(now).toISOString()
 
+    // Enforce min 8h (or custom) interval on L2_nightly since last committed nightly L2 run
+    if (layer === 'L2_nightly' && input.minIntervalMs && input.minIntervalMs > 0) {
+      const dbCheck = this.getDb()
+      if (dbCheck) {
+        try {
+          const lastNightly = dbCheck.prepare(`
+            SELECT created_at FROM kb_dream_runs
+            WHERE owner = ? AND branch_name LIKE ? AND trigger_kind = 'nightly' AND status = 'committed'
+            ORDER BY created_at DESC LIMIT 1
+          `).get(input.owner, `dream/${brain}/%`) as { created_at?: number } | undefined
+          if (lastNightly?.created_at && now - Number(lastNightly.created_at) < input.minIntervalMs) {
+            return { skipped: true, reason: 'min_interval_not_elapsed', layer }
+          }
+        } catch {
+          // kb_dream_runs optional
+        }
+      }
+    }
+
     // L0_realtime lightweight checks
     let l0Check: L0RealtimeCheckResult | undefined
     if (layer === 'L0_realtime') {
       l0Check = this.runL0RealtimeChecks(input.owner, brain, now)
     }
 
-    const dreamId = `dream_${randomUUID().replace(/-/g, '').slice(0, 16)}`
-    const branchName = `dream/${brain}/${dreamId}`
-    const baseSha = this.dualBrain.getHeadSha(brain)
-    const mainBranch = this.dualBrain.getCurrentBranch(brain)
-    const worktreesRoot = join(this.dualBrain.baseDir, 'dream-worktrees')
-    mkdirSync(worktreesRoot, { recursive: true })
-    const worktreePath = join(worktreesRoot, dreamId)
+    return withBrainGitLock(brain, async () => {
+      const dreamId = `dream_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      const branchName = `dream/${brain}/${dreamId}`
+      const baseSha = this.dualBrain.getHeadSha(brain)
+      const mainBranch = this.dualBrain.getCurrentBranch(brain)
+      const worktreesRoot = join(this.dualBrain.baseDir, 'dream-worktrees')
+      mkdirSync(worktreesRoot, { recursive: true })
+      const worktreePath = join(worktreesRoot, dreamId)
 
-    const effectiveEvalRunner = input.evalRunner ?? this.defaultEvalRunner
-    const effectiveConsolidate =
-      input.consolidate
-      ?? (input.modelPort
-        ? createLlmDreamConsolidator({
-            modelPort: input.modelPort,
-            store: this.store,
+      const effectiveEvalRunner = input.evalRunner ?? this.defaultEvalRunner
+      const effectiveConsolidate =
+        input.consolidate
+        ?? (input.modelPort
+          ? createLlmDreamConsolidator({
+              modelPort: input.modelPort,
+              store: this.store,
+              dualBrain: this.dualBrain,
+              owner: input.owner,
+              maxPages: layer === 'L1_session_end' ? 3 : 5,
+            })
+          : undefined)
+        ?? (input.consolidations === undefined && input.deltas === undefined && layer !== 'L3_weekly'
+          ? this.defaultConsolidate
+          : undefined)
+
+      const evalScoreBefore = effectiveEvalRunner
+        ? normalizeEvalScore(await effectiveEvalRunner({
+            phase: 'before',
+            brain,
+            layer,
+            repoDir,
+            baseSha,
             dualBrain: this.dualBrain,
-            owner: input.owner,
-            maxPages: layer === 'L1_session_end' ? 3 : 5,
-          })
-        : undefined)
-      ?? (input.consolidations === undefined && input.deltas === undefined && layer !== 'L3_weekly'
-        ? this.defaultConsolidate
-        : undefined)
+          }))
+        : null
 
-    const evalScoreBefore = effectiveEvalRunner
-      ? normalizeEvalScore(await effectiveEvalRunner({
-          phase: 'before',
-          brain,
-          layer,
-          repoDir,
-          baseSha,
-          dualBrain: this.dualBrain,
-        }))
-      : null
+      let inserted = this.store.superAgent.insertDreamRun({
+        dreamId,
+        owner: input.owner,
+        triggerKind: input.triggerKind,
+        branchName,
+        baseSha,
+        worktreePath,
+        status: 'running',
+        evalScoreBefore,
+        createdAt: now,
+      })
 
-    let inserted = this.store.superAgent.insertDreamRun({
-      dreamId,
-      owner: input.owner,
-      triggerKind: input.triggerKind,
-      branchName,
-      baseSha,
-      worktreePath,
-      status: 'running',
-      evalScoreBefore,
-      createdAt: now,
-    })
-
-    const cleanupWorktree = () => {
-      try {
-        if (existsSync(worktreePath)) {
-          runGit(repoDir, ['worktree', 'remove', '--force', worktreePath])
-        }
-      } catch {
-        rmSync(worktreePath, { recursive: true, force: true })
+      const cleanupWorktree = () => {
         try {
-          runGit(repoDir, ['worktree', 'prune'])
+          if (existsSync(worktreePath)) {
+            runGit(repoDir, ['worktree', 'remove', '--force', worktreePath])
+          }
+        } catch {
+          rmSync(worktreePath, { recursive: true, force: true })
+          try {
+            runGit(repoDir, ['worktree', 'prune'])
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          runGit(repoDir, ['branch', '-D', branchName])
         } catch {
           // ignore
         }
       }
+
       try {
-        runGit(repoDir, ['branch', '-D', branchName])
-      } catch {
-        // ignore
-      }
-    }
+        runGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
+        const db = this.getDb()
+        const claims = db ? new ClaimsStore(db, () => now) : undefined
+        let aceResult: AceApplyResult | undefined
+        let weeklySummary: WeeklyDreamSummary | undefined
+        const pendingSignalsToMark: Array<{ signalId: string, createdAt: string }> = []
 
-    try {
-      runGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
-      const db = this.getDb()
-      const claims = db ? new ClaimsStore(db, () => now) : undefined
-      let aceResult: AceApplyResult | undefined
-      let weeklySummary: WeeklyDreamSummary | undefined
-
-      const applyDeltasInWorktree = (ops: readonly AceDeltaOperation[]): AceApplyResult => {
-        const scopedOps = layer === 'L1_session_end' ? ops.slice(0, 3) : ops
-        const res = applyAceDeltas({
-          targetRepoDir: worktreePath,
-          brain,
-          dreamId,
-          owner: input.owner,
-          nowMs: now,
-          ops: scopedOps,
-          tombstoneFilePath: this.tombstoneFilePath,
-          db,
-          claims,
-        })
-        aceResult = res
-        return res
-      }
-
-      const writeWorktreePage = (page: DreamPageConsolidation): string => {
-        const slug = normalizePageSlug(page.slug)
-        const gate = isDreamConsolidationAllowed(brain, {
-          slug,
-          title: page.title,
-          compiledTruth: page.compiledTruth,
-          timelineEntry: page.timelineEntry,
-        })
-        if (!gate.allowed) {
-          throw new Error(`I6 write gate blocked dream write to '${slug}': ${gate.reason}`)
+        const applyDeltasInWorktree = (ops: readonly AceDeltaOperation[]): AceApplyResult => {
+          const scopedOps = layer === 'L1_session_end' ? ops.slice(0, 3) : ops
+          const res = applyAceDeltas({
+            targetRepoDir: worktreePath,
+            brain,
+            dreamId,
+            owner: input.owner,
+            nowMs: now,
+            ops: scopedOps,
+            tombstoneFilePath: this.tombstoneFilePath,
+            db,
+            claims,
+          })
+          aceResult = res
+          return res
         }
-        const defaultSens: SensitivityLevel = brain === 'private' ? 'l4' : 'normal'
-        const sensitivity = page.sensitivity ?? defaultSens
-        if (brain === 'work' && sensitivity === 'l4') {
-          throw new Error('Loophole 6 blocked: dream cannot write L4 page into work-brain/')
-        }
-        const relPath = `${slug}.md`
-        const targetFile = join(worktreePath, relPath)
-        mkdirSync(dirname(targetFile), { recursive: true })
 
-        const existingRaw = existsSync(targetFile) ? readFileSync(targetFile, 'utf8') : null
-        const existing = existingRaw !== null
-          ? parseDualZonePage(existingRaw, { slug, brain, mtimeMs: now })
-          : null
-        const ownerLocked = existingRaw !== null && isOwnerLockedPage(existingRaw, existing?.frontmatter)
-
-        if (ownerLocked && existing) {
-          const nextTruth = page.compiledTruth !== undefined
-            ? appendProposalSection(existing.compiledTruth, page.compiledTruth, dreamId, nowIso)
-            : existing.compiledTruth
-          let nextTimeline = existing.timeline
-          if (page.timelineEntry && page.timelineEntry.trim()) {
-            const entryLine = `- ${nowIso} | [dream:${dreamId}] ${page.timelineEntry.trim()}`
-            nextTimeline = page.appendTimeline !== false && nextTimeline.trim()
-              ? `${nextTimeline.trim()}\n${entryLine}`
-              : entryLine
+        const writeWorktreePage = (page: DreamPageConsolidation): string => {
+          const slug = normalizePageSlug(page.slug)
+          const gate = isDreamConsolidationAllowed(brain, {
+            slug,
+            title: page.title,
+            compiledTruth: page.compiledTruth,
+            timelineEntry: page.timelineEntry,
+          })
+          if (!gate.allowed) {
+            throw new Error(`I6 write gate blocked dream write to '${slug}': ${gate.reason}`)
           }
-          if (nextTruth === existing.compiledTruth && nextTimeline === existing.timeline) {
+          const defaultSens: SensitivityLevel = brain === 'private' ? 'l4' : 'normal'
+          const sensitivity = page.sensitivity ?? defaultSens
+          if (brain === 'work' && sensitivity === 'l4') {
+            throw new Error('Loophole 6 blocked: dream cannot write L4 page into work-brain/')
+          }
+          const relPath = `${slug}.md`
+          const targetFile = join(worktreePath, relPath)
+          mkdirSync(dirname(targetFile), { recursive: true })
+
+          const existingRaw = existsSync(targetFile) ? readFileSync(targetFile, 'utf8') : null
+          const existing = existingRaw !== null
+            ? parseDualZonePage(existingRaw, { slug, brain, mtimeMs: now })
+            : null
+          const ownerLocked = existingRaw !== null && isOwnerLockedPage(existingRaw, existing?.frontmatter)
+
+          if (ownerLocked && existing) {
+            const nextTruth = page.compiledTruth !== undefined
+              ? appendProposalSection(existing.compiledTruth, page.compiledTruth, dreamId, nowIso)
+              : existing.compiledTruth
+            let nextTimeline = existing.timeline
+            if (page.timelineEntry && page.timelineEntry.trim()) {
+              const entryLine = `- ${nowIso} | [dream:${dreamId}] ${page.timelineEntry.trim()}`
+              nextTimeline = page.appendTimeline !== false && nextTimeline.trim()
+                ? `${nextTimeline.trim()}\n${entryLine}`
+                : entryLine
+            }
+            if (nextTruth === existing.compiledTruth && nextTimeline === existing.timeline) {
+              return targetFile
+            }
+            if (page.compiledTruth !== undefined && nextTruth !== existing.compiledTruth) {
+              insertOwnerLockedLearningProposal(db, input.owner, slug, page.compiledTruth, dreamId, now)
+            }
+            const wikilinks = [
+              ...new Set([
+                ...existing.wikilinks,
+                ...(page.wikilinks ?? []),
+              ].map(w => w.trim()).filter(Boolean)),
+            ]
+            const rendered = renderDualZonePage({
+              slug,
+              title: existing.title,
+              brain,
+              trustTag: existing.trustTag,
+              sensitivity: existing.sensitivity,
+              sourceRef: existing.sourceRef,
+              updatedAtIso: nowIso,
+              compiledTruth: nextTruth,
+              timeline: nextTimeline,
+              wikilinks,
+              extraFrontmatter: existing.frontmatter,
+            })
+            writeFileSync(targetFile, rendered, 'utf8')
             return targetFile
           }
-          if (page.compiledTruth !== undefined && nextTruth !== existing.compiledTruth) {
-            insertOwnerLockedLearningProposal(db, input.owner, slug, page.compiledTruth, dreamId, now)
+
+          const title = (page.title ?? existing?.title ?? slug.split('/').at(-1) ?? slug).trim()
+          const compiledTruth = page.compiledTruth !== undefined
+            ? page.compiledTruth.trim()
+            : (existing?.compiledTruth ?? '')
+
+          let timeline = existing?.timeline ?? ''
+          if (page.timelineEntry && page.timelineEntry.trim()) {
+            const entryLine = `- ${nowIso} | [dream:${dreamId}] ${page.timelineEntry.trim()}`
+            timeline = page.appendTimeline !== false && timeline.trim()
+              ? `${timeline.trim()}\n${entryLine}`
+              : entryLine
           }
+
           const wikilinks = [
             ...new Set([
-              ...existing.wikilinks,
+              ...(existing?.wikilinks ?? []),
               ...(page.wikilinks ?? []),
             ].map(w => w.trim()).filter(Boolean)),
           ]
+
           const rendered = renderDualZonePage({
             slug,
-            title: existing.title,
+            title,
             brain,
-            trustTag: existing.trustTag,
-            sensitivity: existing.sensitivity,
-            sourceRef: existing.sourceRef,
+            trustTag: 'agent_dreamed',
+            sensitivity,
+            sourceRef: page.sourceRef ?? existing?.sourceRef ?? `dream:${dreamId}`,
             updatedAtIso: nowIso,
-            compiledTruth: nextTruth,
-            timeline: nextTimeline,
+            compiledTruth,
+            timeline,
             wikilinks,
-            extraFrontmatter: existing.frontmatter,
+            extraFrontmatter: existing?.frontmatter,
           })
+          const violations = validateMemfsWrite({
+            brain,
+            repoDir: worktreePath,
+            relPath,
+            nextContent: rendered,
+            previousContent: existingRaw,
+            writer: 'dream',
+          })
+          if (violations.length > 0) {
+            throw new Error(`MemFS pre-commit blocked dream write to '${slug}': ${violations[0]!.message}`)
+          }
           writeFileSync(targetFile, rendered, 'utf8')
           return targetFile
         }
 
-        const title = (page.title ?? existing?.title ?? slug.split('/').at(-1) ?? slug).trim()
-        const compiledTruth = page.compiledTruth !== undefined
-          ? page.compiledTruth.trim()
-          : (existing?.compiledTruth ?? '')
+        const isolation = createDreamIsolationContext()
 
-        let timeline = existing?.timeline ?? ''
-        if (page.timelineEntry && page.timelineEntry.trim()) {
-          const entryLine = `- ${nowIso} | [dream:${dreamId}] ${page.timelineEntry.trim()}`
-          timeline = page.appendTimeline !== false && timeline.trim()
-            ? `${timeline.trim()}\n${entryLine}`
-            : entryLine
+        for (const page of input.consolidations ?? []) {
+          writeWorktreePage(page)
         }
 
-        const wikilinks = [
-          ...new Set([
-            ...(existing?.wikilinks ?? []),
-            ...(page.wikilinks ?? []),
-          ].map(w => w.trim()).filter(Boolean)),
-        ]
-
-        const rendered = renderDualZonePage({
-          slug,
-          title,
-          brain,
-          trustTag: 'agent_dreamed',
-          sensitivity,
-          sourceRef: page.sourceRef ?? existing?.sourceRef ?? `dream:${dreamId}`,
-          updatedAtIso: nowIso,
-          compiledTruth,
-          timeline,
-          wikilinks,
-          extraFrontmatter: existing?.frontmatter,
-        })
-        const violations = validateMemfsWrite({
-          brain,
-          repoDir: worktreePath,
-          relPath,
-          nextContent: rendered,
-          previousContent: existingRaw,
-          writer: 'dream',
-        })
-        if (violations.length > 0) {
-          throw new Error(`MemFS pre-commit blocked dream write to '${slug}': ${violations[0]!.message}`)
+        if (input.deltas && input.deltas.length > 0) {
+          applyDeltasInWorktree(input.deltas)
         }
-        writeFileSync(targetFile, rendered, 'utf8')
-        return targetFile
-      }
 
-      // Execute consolidation inside isolated worktree WITHOUT mutating global process.env!
-      const isolation = createDreamIsolationContext()
+        if (effectiveConsolidate) {
+          await effectiveConsolidate({
+            brain,
+            layer,
+            dreamId,
+            worktreePath,
+            allowExternalTools: false,
+            isolation,
+            writeWorktreePage,
+            applyDeltas: applyDeltasInWorktree,
+            markCandidateSignals: (sigs) => {
+              pendingSignalsToMark.push(...sigs)
+            },
+          })
+        }
 
-      for (const page of input.consolidations ?? []) {
-        writeWorktreePage(page)
-      }
+        // L0 / L1 deterministic signal reflection when no explicit consolidations/consolidator ran
+        if (
+          (layer === 'L0_realtime' || layer === 'L1_session_end')
+          && !input.consolidate
+          && !input.modelPort
+          && !input.consolidations
+          && !input.deltas
+          && !this.defaultConsolidate
+          && db
+          && claims
+        ) {
+          const bundle = collectReflectorInputs({
+            store: this.store,
+            claims,
+            owner: input.owner,
+            brain,
+          })
+          const detDeltas = reflectSignalsDeterministically(bundle, {
+            maxDeltas: layer === 'L1_session_end' ? 3 : 8,
+          })
+          if (detDeltas.length > 0) {
+            applyDeltasInWorktree(detDeltas)
+            pendingSignalsToMark.push(...bundle.learningSignals.map(s => ({ signalId: s.signalId, createdAt: s.createdAt })))
+          }
+        }
 
-      if (input.deltas && input.deltas.length > 0) {
-        applyDeltasInWorktree(input.deltas)
-      }
+        // L3_weekly: Orca Tidy-up + decay_tier expiration + ARCHIVE.md archival + SKILL.md candidate distillation
+        if (layer === 'L3_weekly') {
+          const orcaReport = runOrcaTidyUp({
+            targetRepoDir: worktreePath,
+            brain,
+            dreamId,
+            nowMs: now,
+            tombstoneFilePath: this.tombstoneFilePath,
+            db,
+            owner: input.owner,
+            truthLossCap: input.truthLossCap,
+          })
+          const expiredClaimsCount = claims ? claims.expireStaleClaims(input.owner, brain, nowIso) : 0
+          const archivedEntriesCount = sweepWorktreeExpiredToArchive(worktreePath, brain, nowIso)
+          const distilledSkills = claims
+            ? distillSkillCandidates({
+                claims,
+                owner: input.owner,
+                brain,
+                skillsDir: this.skillsDir,
+                db,
+                nowMs: now,
+              })
+            : []
+          const summaryLine = `Weekly L3 (${brain}): Orca merged=${orcaReport.mergedCount} retired=${orcaReport.retiredCount} demoted=${orcaReport.demotedCount} (loss=${(orcaReport.truthLossRatio * 100).toFixed(1)}%), expired_claims=${expiredClaimsCount}, archived=${archivedEntriesCount}, skills_distilled=${distilledSkills.length}`
+          weeklySummary = {
+            brain,
+            orcaReport,
+            expiredClaimsCount,
+            archivedEntriesCount,
+            distilledSkills,
+            summaryLine,
+          }
+        }
 
-      if (effectiveConsolidate) {
-        await effectiveConsolidate({
-          brain,
-          layer,
-          dreamId,
-          worktreePath,
-          allowExternalTools: false,
-          isolation,
-          writeWorktreePage,
-          applyDeltas: applyDeltasInWorktree,
-        })
-      }
+        refreshWorktreeMemoryIndex(worktreePath, brain)
+        runGit(worktreePath, ['add', '-A'])
+        const statusOut = runGit(worktreePath, ['status', '--porcelain'])
+        if (!statusOut) {
+          inserted = this.store.superAgent.updateDreamRun(input.owner, dreamId, {
+            headSha: baseSha,
+            status: 'committed',
+            pagesUpdated: 0,
+            diffSummary: weeklySummary?.summaryLine ?? 'No changes',
+            filesChanged: [],
+          })!
+          cleanupWorktree()
+          return {
+            skipped: true,
+            reason: 'no_changes',
+            layer,
+            run: inserted,
+            ...(aceResult ? { aceResult } : {}),
+            ...(l0Check ? { l0Check } : {}),
+            ...(weeklySummary ? { weeklySummary } : {}),
+          }
+        }
 
-      // L0 / L1 deterministic signal reflection when no explicit consolidations/consolidator ran
-      if (
-        (layer === 'L0_realtime' || layer === 'L1_session_end')
-        && !input.consolidate
-        && !input.modelPort
-        && !input.consolidations
-        && !input.deltas
-        && !this.defaultConsolidate
-        && db
-        && claims
-      ) {
-        const bundle = collectReflectorInputs({
-          store: this.store,
-          claims,
-          owner: input.owner,
-          brain,
-        })
-        const detDeltas = reflectSignalsDeterministically(bundle, {
-          maxDeltas: layer === 'L1_session_end' ? 3 : 8,
-        })
-        if (detDeltas.length > 0) {
-          applyDeltasInWorktree(detDeltas)
+        runGit(worktreePath, ['commit', '-m', `dream(${brain}/${layer}): ${input.triggerKind} consolidation (${dreamId})`])
+        const dreamSha = runGit(worktreePath, ['rev-parse', 'HEAD'])
+
+        const rawFiles = runGit(worktreePath, ['diff', '--name-only', baseSha, dreamSha])
+          .split(/\r?\n/u)
+          .map(s => s.trim())
+          .filter(Boolean)
+        const pagesUpdated = rawFiles.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && f.endsWith('.md')).length
+        const diffSummary = runGit(worktreePath, ['diff', '--stat', baseSha, dreamSha])
+
+        // EvalGate BEFORE merge to `main` (and BEFORE advancing dream_watermarks / markSignalsProcessed)
+        let evalScoreAfter: number | null = null
+        const exceedsEditCap = pagesUpdated > MAX_NIGHTLY_DREAM_EDITS
+        if (effectiveEvalRunner) {
+          evalScoreAfter = normalizeEvalScore(await effectiveEvalRunner({
+            phase: 'after',
+            brain,
+            layer,
+            repoDir: worktreePath,
+            baseSha,
+            headSha: dreamSha,
+            filesChanged: rawFiles,
+            dualBrain: this.dualBrain,
+          }))
+        }
+
+        if (exceedsEditCap || (evalScoreBefore !== null && evalScoreAfter !== null && evalScoreAfter < evalScoreBefore)) {
+          // Regression detected BEFORE merge: discard worktree & branch without touching `main`, watermarks, or signals
+          cleanupWorktree()
+          const revertedAt = this.nowMs()
+          inserted = this.store.superAgent.updateDreamRun(input.owner, dreamId, {
+            headSha: baseSha,
+            status: 'auto_reverted',
+            pagesUpdated,
+            diffSummary: weeklySummary ? `${weeklySummary.summaryLine}\n${diffSummary}` : diffSummary,
+            filesChanged: rawFiles,
+            evalScoreBefore,
+            evalScoreAfter,
+            revertedAt,
+          })!
+
+          return {
+            skipped: false,
+            layer,
+            run: inserted,
+            briefLine: formatDreamBriefSummary(inserted),
+            morningNote: formatMorningNoteSummary(inserted),
+            ...(aceResult ? { aceResult } : {}),
+            ...(l0Check ? { l0Check } : {}),
+            ...(weeklySummary ? { weeklySummary } : {}),
+          }
+        }
+
+        // Gate passed -> clean up worktree & merge dream branch into main
+        runGit(repoDir, ['worktree', 'remove', '--force', worktreePath])
+        const checkedOutBranch = this.dualBrain.getCurrentBranch(brain)
+        if (checkedOutBranch !== mainBranch) {
+          runGit(repoDir, ['checkout', mainBranch])
+        }
+        try {
+          runGit(repoDir, ['merge', '--ff-only', branchName])
+        } catch {
+          runGit(repoDir, ['merge', '--no-edit', branchName])
+        }
+        const headSha = runGit(repoDir, ['rev-parse', 'HEAD']) || dreamSha
+        try {
+          runGit(repoDir, ['branch', '-D', branchName])
+        } catch {
+          // ignore
+        }
+
+        await this.dualBrain.reindexBrain(brain)
+
+        // Reconcile L2 claim contradictions & claim_corrected signals via ClaimsStore after EvalGate passes
+        if (claims && (layer === 'L2_nightly' || layer === 'L1_session_end')) {
+          for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
+            const sigRow = db?.prepare('SELECT kind, scope_key, payload_json FROM learning_signals WHERE signal_id = ?')
+              .get(sigId) as { kind?: string, scope_key?: string | null, payload_json?: string } | undefined
+            if (sigRow?.kind === 'claim_corrected') {
+              try {
+                const payload = JSON.parse(String(sigRow.payload_json ?? '{}')) as Record<string, unknown>
+                const nextVal = payload.nextValue ?? payload.correctValue
+                if (typeof payload.subjectId === 'string' && typeof payload.predicate === 'string' && nextVal !== undefined) {
+                  claims.reconcileClaim({
+                    owner: input.owner,
+                    brain,
+                    subjectId: payload.subjectId,
+                    predicate: payload.predicate,
+                    value: nextVal,
+                    trustTag: 'agent_dreamed',
+                    sensitivity: brain === 'private' ? 'l4' : 'normal',
+                    occurredAt: nowIso,
+                    recordedAt: nowIso,
+                    sourceRef: `dream:${dreamId}:signal:${sigId}`,
+                  })
+                }
+              } catch {
+                // ignore malformed signal payload
+              }
+            }
+          }
+          for (const page of input.consolidations ?? []) {
+            if (!page.compiledTruth?.trim()) continue
+            const existingOnSubject = claims.queryClaims({
+              owner: input.owner,
+              brain,
+              subjectId: page.slug,
+              status: 'open',
+              limit: 5,
+            })
+            if (existingOnSubject.length > 0) {
+              claims.reconcileClaim({
+                owner: input.owner,
+                brain,
+                subjectId: page.slug,
+                predicate: existingOnSubject[0]!.predicate,
+                qualifier: existingOnSubject[0]!.qualifier,
+                value: page.compiledTruth.trim(),
+                trustTag: 'agent_dreamed',
+                sensitivity: page.sensitivity ?? (brain === 'private' ? 'l4' : 'normal'),
+                occurredAt: nowIso,
+                recordedAt: nowIso,
+                sourceRef: `dream:${dreamId}`,
+              })
+            }
+          }
+        }
+
+        // Advance `learning_signals` & `dream_watermarks` ONLY after successful merge!
+        if (claims && pendingSignalsToMark.length > 0) {
           claims.markSignalsProcessed(
             input.owner,
-            bundle.learningSignals.map(s => s.signalId),
+            pendingSignalsToMark.map(s => s.signalId),
             dreamId,
           )
         }
-      }
-
-      // L3_weekly: Orca Tidy-up + decay_tier expiration + ARCHIVE.md archival + SKILL.md candidate distillation
-      if (layer === 'L3_weekly') {
-        const orcaReport = runOrcaTidyUp({
-          targetRepoDir: worktreePath,
-          brain,
-          dreamId,
-          nowMs: now,
-          tombstoneFilePath: this.tombstoneFilePath,
-          truthLossCap: input.truthLossCap,
-        })
-        const expiredClaimsCount = claims ? claims.expireStaleClaims(input.owner, brain, nowIso) : 0
-        const archivedEntriesCount = sweepWorktreeExpiredToArchive(worktreePath, brain, nowIso)
-        const distilledSkills = claims
-          ? distillSkillCandidates({
-              claims,
-              owner: input.owner,
-              brain,
-              skillsDir: this.skillsDir,
-              nowMs: now,
-            })
-          : []
-        const summaryLine = `Weekly L3 (${brain}): Orca merged=${orcaReport.mergedCount} retired=${orcaReport.retiredCount} demoted=${orcaReport.demotedCount} (loss=${(orcaReport.truthLossRatio * 100).toFixed(1)}%), expired_claims=${expiredClaimsCount}, archived=${archivedEntriesCount}, skills_distilled=${distilledSkills.length}`
-        weeklySummary = {
-          brain,
-          orcaReport,
-          expiredClaimsCount,
-          archivedEntriesCount,
-          distilledSkills,
-          summaryLine,
+        if (db) {
+          try {
+            const latestSigAt = pendingSignalsToMark.reduce<string | null>(
+              (mx, s) => (!mx || s.createdAt > mx ? s.createdAt : mx),
+              null,
+            )
+            db.prepare(`
+              INSERT INTO dream_watermarks(owner, brain, last_signal_created_at, last_dream_id, updated_at)
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(owner, brain) DO UPDATE SET
+                last_signal_created_at = COALESCE(excluded.last_signal_created_at, dream_watermarks.last_signal_created_at),
+                last_dream_id = excluded.last_dream_id,
+                updated_at = excluded.updated_at
+            `).run(input.owner, brain, latestSigAt, dreamId, now)
+          } catch {
+            // dream_watermarks optional in minimal pre-v4 DBs
+          }
         }
-      }
 
-      refreshWorktreeMemoryIndex(worktreePath, brain)
-      runGit(worktreePath, ['add', '-A'])
-      const statusOut = runGit(worktreePath, ['status', '--porcelain'])
-      if (!statusOut) {
+        if (layer === 'L1_session_end' || input.sessionId) {
+          this.dualBrain.recordSessionCommit({
+            owner: input.owner,
+            sessionId: input.sessionId ?? `dream_l1_${dreamId}`,
+            cliKind: input.cliKind ?? 'internal',
+            brain,
+            commitSha: headSha,
+            branchName: mainBranch,
+            summary: `L1 session-end dream (${pagesUpdated} page(s))`,
+            at: now,
+          })
+        }
+
         inserted = this.store.superAgent.updateDreamRun(input.owner, dreamId, {
-          headSha: baseSha,
+          headSha,
           status: 'committed',
-          pagesUpdated: 0,
-          diffSummary: weeklySummary?.summaryLine ?? 'No changes',
-          filesChanged: [],
+          pagesUpdated,
+          diffSummary: weeklySummary ? `${weeklySummary.summaryLine}\n${diffSummary}` : diffSummary,
+          filesChanged: rawFiles,
+          evalScoreBefore,
+          evalScoreAfter,
+          revertedAt: null,
         })!
-        cleanupWorktree()
+
+        const morningNote = formatMorningNoteSummary(inserted)
+        this.persistMorningNote(input.owner, brain, morningNote, now)
+
         return {
-          skipped: true,
-          reason: 'no_changes',
+          skipped: false,
           layer,
           run: inserted,
+          briefLine: formatDreamBriefSummary(inserted),
+          morningNote,
           ...(aceResult ? { aceResult } : {}),
           ...(l0Check ? { l0Check } : {}),
           ...(weeklySummary ? { weeklySummary } : {}),
         }
-      }
-
-      runGit(worktreePath, ['commit', '-m', `dream(${brain}/${layer}): ${input.triggerKind} consolidation (${dreamId})`])
-      const dreamSha = runGit(worktreePath, ['rev-parse', 'HEAD'])
-
-      // Clean up worktree before merging branch into mainBranch in repoDir
-      runGit(repoDir, ['worktree', 'remove', '--force', worktreePath])
-      const checkedOutBranch = this.dualBrain.getCurrentBranch(brain)
-      if (checkedOutBranch !== mainBranch) {
-        runGit(repoDir, ['checkout', mainBranch])
-      }
-      try {
-        runGit(repoDir, ['merge', '--ff-only', branchName])
-      } catch {
-        runGit(repoDir, ['merge', '--no-edit', branchName])
-      }
-      const headSha = runGit(repoDir, ['rev-parse', 'HEAD']) || dreamSha
-      try {
-        runGit(repoDir, ['branch', '-D', branchName])
-      } catch {
-        // ignore
-      }
-
-      const rawFiles = runGit(repoDir, ['diff', '--name-only', baseSha, headSha])
-        .split(/\r?\n/u)
-        .map(s => s.trim())
-        .filter(Boolean)
-      const pagesUpdated = rawFiles.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && f.endsWith('.md')).length
-      const diffSummary = runGit(repoDir, ['diff', '--stat', baseSha, headSha])
-
-      await this.dualBrain.reindexBrain(brain)
-
-      let evalScoreAfter: number | null = null
-      let finalStatus: KbDreamRunRecord['status'] = 'committed'
-      let revertedAt: number | null = null
-
-      // Enforce <= 50 edits/night hard cap as well as evalRunner gate
-      const exceedsEditCap = pagesUpdated > MAX_NIGHTLY_DREAM_EDITS
-      if (effectiveEvalRunner) {
-        evalScoreAfter = normalizeEvalScore(await effectiveEvalRunner({
-          phase: 'after',
-          brain,
-          layer,
-          repoDir,
-          baseSha,
-          headSha,
-          filesChanged: rawFiles,
-          dualBrain: this.dualBrain,
-        }))
-      }
-
-      if (exceedsEditCap || (evalScoreBefore !== null && evalScoreAfter !== null && evalScoreAfter < evalScoreBefore)) {
-        revertGitCommit(repoDir, headSha)
-        await this.dualBrain.reindexBrain(brain)
-        finalStatus = 'auto_reverted'
-        revertedAt = this.nowMs()
-      } else if (layer === 'L1_session_end' || input.sessionId) {
-        // Record session -> commit anchor on committed L1 runs
-        this.dualBrain.recordSessionCommit({
-          owner: input.owner,
-          sessionId: input.sessionId ?? `dream_l1_${dreamId}`,
-          cliKind: input.cliKind ?? 'internal',
-          brain,
-          commitSha: headSha,
-          branchName: mainBranch,
-          summary: `L1 session-end dream (${pagesUpdated} page(s))`,
-          at: now,
+      } catch (error) {
+        cleanupWorktree()
+        this.store.superAgent.updateDreamRun(input.owner, dreamId, {
+          status: 'failed',
+          diffSummary: error instanceof Error ? error.message : String(error),
         })
+        throw error
       }
+    }, repoDir)
+  }
 
-      inserted = this.store.superAgent.updateDreamRun(input.owner, dreamId, {
-        headSha,
-        status: finalStatus,
-        pagesUpdated,
-        diffSummary: weeklySummary ? `${weeklySummary.summaryLine}\n${diffSummary}` : diffSummary,
-        filesChanged: rawFiles,
-        evalScoreBefore,
-        evalScoreAfter,
-        revertedAt,
-      })!
+  private persistMorningNote(owner: string, brain: BrainKind, morningNote: string, atMs: number): void {
+    const db = this.getDb()
+    if (!db) return
+    try {
+      db.prepare(`
+        INSERT INTO kb_settings(owner, key, value, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(owner, key) DO UPDATE SET
+          value = excluded.value,
+          updated_at = excluded.updated_at
+      `).run(owner, `morning_note:${brain}`, morningNote, atMs)
+    } catch {
+      // kb_settings optional
+    }
+  }
 
-      return {
-        skipped: false,
-        layer,
-        run: inserted,
-        briefLine: formatDreamBriefSummary(inserted),
-        morningNote: formatMorningNoteSummary(inserted),
-        ...(aceResult ? { aceResult } : {}),
-        ...(l0Check ? { l0Check } : {}),
-        ...(weeklySummary ? { weeklySummary } : {}),
-      }
-    } catch (error) {
-      cleanupWorktree()
-      this.store.superAgent.updateDreamRun(input.owner, dreamId, {
-        status: 'failed',
-        diffSummary: error instanceof Error ? error.message : String(error),
-      })
-      throw error
+  getMorningNote(owner: string, brain: BrainKind = 'work'): string | null {
+    const db = this.getDb()
+    if (!db) return null
+    try {
+      const row = db.prepare('SELECT value FROM kb_settings WHERE owner = ? AND key = ?').get(owner, `morning_note:${brain}`) as { value?: string } | undefined
+      return row?.value ?? null
+    } catch {
+      return null
     }
   }
 
@@ -1243,7 +1447,7 @@ export class DreamEngine {
   /**
    * Owner 1-click revert: runs `git revert [--no-edit | -m 1] <headSha>`, marks `manual_reverted`,
    * re-syncs the isolated brain index, records 14-day `readd_blocked_until` tombstones + `dream_reverted` signal,
-   * and writes a permanent regression eval sample JSON file.
+   * persists SQLite `dream_undo_regressions`, and writes a permanent regression eval sample JSON file.
    */
   async revertDreamRun(
     owner: string,
@@ -1261,88 +1465,289 @@ export class DreamEngine {
     const brain = inferBrainFromBranch(run.branchName)
     const repoDir = this.dualBrain.repoDirFor(brain)
     const now = opts.nowMs ?? this.nowMs()
+    const nowIso = new Date(now).toISOString()
     const readdBlockedUntil = new Date(now + READD_BLOCK_DAYS * 86_400_000).toISOString()
 
-    let revertCommitSha = run.headSha
-    let diffText = ''
-    try {
-      diffText = runGit(repoDir, ['diff', run.baseSha, run.headSha])
-    } catch {
-      diffText = run.diffSummary
-    }
+    return withBrainGitLock(brain, async () => {
+      let revertCommitSha = run.headSha!
+      let diffText = ''
+      try {
+        diffText = runGit(repoDir, ['diff', run.baseSha, run.headSha!])
+      } catch {
+        diffText = run.diffSummary
+      }
 
-    if (run.status !== 'manual_reverted' && run.status !== 'auto_reverted') {
-      revertGitCommit(repoDir, run.headSha)
-      revertCommitSha = runGit(repoDir, ['rev-parse', 'HEAD'])
-      await this.dualBrain.reindexBrain(brain)
-    }
+      if (run.status !== 'manual_reverted' && run.status !== 'auto_reverted') {
+        revertGitCommit(repoDir, run.headSha!)
+        revertCommitSha = runGit(repoDir, ['rev-parse', 'HEAD'])
+        await this.dualBrain.reindexBrain(brain)
+      }
 
-    // Extract reverted content snippets (excluding MEMORY.md) and write 14-day readd_blocked_until tombstones
-    const revertedPhrases = extractRegressionPhrasesFromDiff(diffText)
-    for (const phrase of revertedPhrases.slice(0, 20)) {
-      appendReaddTombstone(this.tombstoneFilePath, {
+      // Extract reverted content snippets (excluding MEMORY.md) and write 14-day readd_blocked_until tombstones
+      const revertedPhrases = extractRegressionPhrasesFromDiff(diffText)
+      for (const phrase of revertedPhrases.slice(0, 20)) {
+        appendReaddTombstone(this.tombstoneFilePath, {
+          brain,
+          text: phrase,
+          reason: opts.reason?.trim() || `dream_reverted:${dreamId}`,
+          nowMs: now,
+          blockedDays: READD_BLOCK_DAYS,
+        })
+      }
+
+      const db = this.getDb()
+      if (db) {
+        const claims = new ClaimsStore(db, () => now)
+        claims.recordLearningSignal({
+          owner,
+          kind: 'dream_reverted',
+          scopeKey: `dream:${dreamId}`,
+          brain,
+          sensitivity: brain === 'private' ? 'l4' : 'normal',
+          payload: {
+            dreamId,
+            reason: opts.reason?.trim() || 'owner_one_click_revert',
+            phrases: revertedPhrases.slice(0, 10),
+            readdBlockedUntil,
+          },
+          createdAt: nowIso,
+        })
+
+        // Persist undo regression question + 14d tombstone in SQLite `dream_undo_regressions`
+        try {
+          const primaryPhrase = revertedPhrases[0] ?? run.diffSummary.slice(0, 120)
+          const undoQuestion = {
+            id: `undo_reg_${dreamId}`,
+            question: `关于近期 Dream 更新中的内容「${primaryPhrase.slice(0, 60)}」，是否已被主人撤销？`,
+            category: 'regression_undo',
+            caller: 'owner',
+            maxSensitivity: brain === 'private' ? 'l4' : 'normal',
+            answerable: false,
+            goldAnswer: '',
+            altAnswers: [],
+            forbiddenSubstrings: revertedPhrases.slice(0, 5),
+            goldCitations: [],
+            split: 'heldout',
+            origin: 'morning_undo_regression',
+          }
+          db.prepare(`
+            INSERT INTO dream_undo_regressions(
+              regression_id, owner, brain, dream_id, question_json, tombstone_text, blocked_until, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(regression_id) DO UPDATE SET
+              question_json = excluded.question_json,
+              tombstone_text = excluded.tombstone_text,
+              blocked_until = excluded.blocked_until
+          `).run(
+            `reg_${dreamId}`,
+            owner,
+            brain,
+            dreamId,
+            JSON.stringify(undoQuestion),
+            revertedPhrases.join('\n') || primaryPhrase,
+            readdBlockedUntil,
+            nowIso,
+          )
+        } catch {
+          // dream_undo_regressions optional in minimal pre-v4 DBs
+        }
+      }
+
+      mkdirSync(this.regressionDir, { recursive: true })
+      const samplePath = join(this.regressionDir, `${run.dreamId}.json`)
+      const samplePayload = {
+        sampleId: `reg_${run.dreamId}`,
+        dreamId: run.dreamId,
+        owner: run.owner,
         brain,
-        text: phrase,
-        reason: opts.reason?.trim() || `dream_reverted:${dreamId}`,
-        nowMs: now,
-        blockedDays: READD_BLOCK_DAYS,
-      })
-    }
+        triggerKind: run.triggerKind,
+        baseSha: run.baseSha,
+        revertedCommitSha: run.headSha,
+        revertCommitSha,
+        filesChanged: run.filesChanged,
+        diffSummary: run.diffSummary,
+        diff: diffText,
+        phrases: revertedPhrases,
+        readdBlockedUntil,
+        reason: opts.reason?.trim() || 'owner_one_click_revert',
+        evalScoreBefore: run.evalScoreBefore,
+        evalScoreAfter: run.evalScoreAfter,
+        revertedAt: nowIso,
+        expectedBehavior: 'must_not_reintroduce_reverted_consolidation',
+      }
+      writeFileSync(samplePath, `${JSON.stringify(samplePayload, null, 2)}\n`, 'utf8')
 
-    const db = this.getDb()
-    if (db) {
-      const claims = new ClaimsStore(db, () => now)
-      claims.recordLearningSignal({
-        owner,
-        kind: 'dream_reverted',
-        scopeKey: `dream:${dreamId}`,
-        brain,
-        sensitivity: brain === 'private' ? 'l4' : 'normal',
-        payload: {
-          dreamId,
-          reason: opts.reason?.trim() || 'owner_one_click_revert',
-          phrases: revertedPhrases.slice(0, 10),
-          readdBlockedUntil,
-        },
-        createdAt: new Date(now).toISOString(),
-      })
-    }
+      const updated = this.store.superAgent.updateDreamRun(owner, dreamId, {
+        status: 'manual_reverted',
+        regressionSamplePath: samplePath,
+        revertedAt: now,
+      })!
 
-    mkdirSync(this.regressionDir, { recursive: true })
-    const samplePath = join(this.regressionDir, `${run.dreamId}.json`)
-    const samplePayload = {
-      sampleId: `reg_${run.dreamId}`,
-      dreamId: run.dreamId,
-      owner: run.owner,
-      brain,
-      triggerKind: run.triggerKind,
-      baseSha: run.baseSha,
-      revertedCommitSha: run.headSha,
-      revertCommitSha,
-      filesChanged: run.filesChanged,
-      diffSummary: run.diffSummary,
-      diff: diffText,
-      phrases: revertedPhrases,
-      readdBlockedUntil,
-      reason: opts.reason?.trim() || 'owner_one_click_revert',
-      evalScoreBefore: run.evalScoreBefore,
-      evalScoreAfter: run.evalScoreAfter,
-      revertedAt: new Date(now).toISOString(),
-      expectedBehavior: 'must_not_reintroduce_reverted_consolidation',
-    }
-    writeFileSync(samplePath, `${JSON.stringify(samplePayload, null, 2)}\n`, 'utf8')
+      return {
+        run: updated,
+        revertCommitSha,
+        regressionSamplePath: samplePath,
+        readdBlockedUntil,
+      }
+    }, repoDir)
+  }
+}
 
-    const updated = this.store.superAgent.updateDreamRun(owner, dreamId, {
-      status: 'manual_reverted',
-      regressionSamplePath: samplePath,
-      revertedAt: now,
-    })!
+export interface KnowledgeProposalExecutorDeps {
+  store: Store
+  dualBrain: DualBrainKB
+  skillsDir?: string
+}
 
-    return {
-      run: updated,
-      revertCommitSha,
-      regressionSamplePath: samplePath,
-      readdBlockedUntil,
+/**
+ * Unified `ProposalExecutor` (`core/knowledge/signals.ts`) applying accepted `learning_proposals`:
+ * - `dream_owner_locked` -> applies diff to owner-verified page & commits to Git
+ * - `person_merge` -> merges identities in `PeopleIndex` with `owner_confirmed`
+ * - `skill_promote` -> promotes `skills/candidates/<slug>/SKILL.md` -> `<skillsDir>/<slug>/SKILL.md`
+ * - `disclosure_rule` -> validates ReDoS safety & inserts into `disclosure_rules`
+ * - `send_mode_promotion` / `initiative_demotion` -> updates `SendModeStore` policy
+ */
+export class KnowledgeProposalExecutor implements ProposalExecutor {
+  private readonly store: Store
+  private readonly dualBrain: DualBrainKB
+  private readonly skillsDir: string
+
+  constructor(deps: KnowledgeProposalExecutorDeps) {
+    this.store = deps.store
+    this.dualBrain = deps.dualBrain
+    this.skillsDir = deps.skillsDir ?? join(homedir(), '.supamec', 'skills')
+  }
+
+  async applyProposal(
+    proposal: ProposalRecord,
+    opts?: { nowMs?: number },
+  ): Promise<ProposalExecutionResult> {
+    const db = (this.store as unknown as { db?: DatabaseSync }).db
+    const nowMs = opts?.nowMs ?? Date.now()
+    const payload = proposal.payload ?? {}
+
+    switch (proposal.kind) {
+      case 'dream_owner_locked': {
+        const slug = String(payload.slug ?? proposal.scopeKey.replace(/^kb:/u, '')).trim()
+        const proposedChange = String(payload.proposedChange ?? payload.compiledTruth ?? '').trim()
+        if (!slug || !proposedChange) {
+          return { applied: false, detail: 'missing_slug_or_proposed_change' }
+        }
+        const brain: BrainKind = payload.brain === 'private' ? 'private' : 'work'
+        const existing = this.dualBrain.readPage(brain, slug, 'owner')
+        const cleanedTruth = existing
+          ? existing.compiledTruth.replace(/\n*<!-- proposals -->[\s\S]*$/u, '').trim()
+          : ''
+        const nextTruth = cleanedTruth
+          ? `${cleanedTruth}\n- ${proposedChange}`
+          : `- ${proposedChange}`
+        const written = await this.dualBrain.writePage({
+          brain,
+          slug,
+          compiledTruth: nextTruth,
+          timelineEntry: `Owner approved proposal ${proposal.proposalId}`,
+          appendTimeline: true,
+          trustTag: 'owner_verified',
+          sensitivity: existing?.sensitivity ?? (brain === 'private' ? 'l4' : 'normal'),
+          sourceRef: `proposal:${proposal.proposalId}`,
+          caller: 'owner',
+          commitMessage: `kb(${brain}): apply owner-approved proposal ${proposal.proposalId}`,
+          nowMs,
+        })
+        return { applied: true, commitSha: written.commitSha, detail: `applied_to_${slug}` }
+      }
+
+      case 'person_merge': {
+        const suggestionId = String(payload.suggestionId ?? '').trim()
+        const people = new PeopleIndex({ store: this.store, db, dualBrain: this.dualBrain, nowMs: () => nowMs })
+        if (suggestionId) {
+          const resolved = people.resolveMergeSuggestion(suggestionId, 'merged')
+          if (resolved) {
+            return { applied: true, detail: `merged_${resolved.personA}_${resolved.personB}` }
+          }
+        }
+        const personA = String(payload.personA ?? '').trim()
+        const personB = String(payload.personB ?? '').trim()
+        if (db && personA && personB) {
+          db.prepare("UPDATE kb_person_identities SET person_id = ?, verified_source = 'owner_confirmed' WHERE person_id = ?")
+            .run(personA, personB)
+          people.invalidateMatcher()
+          return { applied: true, detail: `merged_${personA}_${personB}` }
+        }
+        return { applied: false, detail: 'missing_person_merge_targets' }
+      }
+
+      case 'skill_promote': {
+        const slug = String(payload.slug ?? proposal.scopeKey.replace(/^skill:/u, '')).trim()
+        if (!slug) return { applied: false, detail: 'missing_skill_slug' }
+        const candPath = String(payload.candidatePath ?? join(this.skillsDir, 'candidates', slug, 'SKILL.md'))
+        if (!existsSync(candPath)) {
+          return { applied: false, detail: `candidate_skill_missing:${candPath}` }
+        }
+        const destDir = join(this.skillsDir, slug)
+        const destPath = join(destDir, 'SKILL.md')
+        mkdirSync(destDir, { recursive: true })
+        const raw = readFileSync(candPath, 'utf8').replace(/^status:\s*candidate$/mu, 'status: active')
+        writeFileSync(destPath, raw, 'utf8')
+        try {
+          copyFileSync(destPath, destPath)
+        } catch {
+          // ignore
+        }
+        return { applied: true, skillPath: destPath, detail: `promoted_skill_${slug}` }
+      }
+
+      case 'disclosure_rule': {
+        if (!db) return { applied: false, detail: 'missing_db' }
+        const pattern = String(payload.pattern ?? '').trim()
+        if (!pattern || !isSafeDisclosureRegex(pattern)) {
+          return { applied: false, detail: 'invalid_or_redos_unsafe_pattern' }
+        }
+        const claims = new ClaimsStore(db, () => nowMs)
+        claims.upsertDisclosureRule({
+          owner: proposal.owner,
+          scopeKey: String(payload.scopeKey ?? proposal.scopeKey ?? '*'),
+          pattern,
+          label: String(payload.label ?? 'approved_disclosure_rule'),
+          action: payload.action === 'redact' ? 'redact' : 'hard_block',
+          createdAt: new Date(nowMs).toISOString(),
+        })
+        return { applied: true, detail: `disclosure_rule_upserted:${pattern}` }
+      }
+
+      case 'send_mode_promotion':
+      case 'initiative_demotion': {
+        const contactRef = String(payload.contactRef ?? proposal.scopeKey)
+        const category = String(payload.category ?? 'general')
+        if (proposal.kind === 'send_mode_promotion') {
+          this.store.sendModes.setPolicy({
+            owner: proposal.owner,
+            contactRef,
+            category,
+            initiative: 'normal',
+            sendMode: 'auto-silent',
+            at: nowMs,
+          })
+          return { applied: true, detail: `promoted_send_mode:${contactRef}` }
+        }
+        this.store.sendModes.setPolicy({
+          owner: proposal.owner,
+          contactRef,
+          category,
+          initiative: 'strict',
+          sendMode: 'default',
+          at: nowMs,
+        })
+        return { applied: true, detail: `demoted_initiative:${contactRef}` }
+      }
     }
   }
+}
+
+export function applyProposal(
+  proposal: ProposalRecord,
+  deps: KnowledgeProposalExecutorDeps,
+  opts?: { nowMs?: number },
+): Promise<ProposalExecutionResult> {
+  return new KnowledgeProposalExecutor(deps).applyProposal(proposal, opts)
 }

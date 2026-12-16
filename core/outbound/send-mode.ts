@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { deriveFeishuIdempotencyKey } from '../connectors/feishu/write.ts'
 import type { ExtensibleSendChannel, Initiative, Op, SendChannel, SendMode } from '../domain.ts'
 import { OutboundError } from './intents.ts'
 import type { RedLineHit } from './intents.ts'
+import type { OutboundChannelRouter } from './router.ts'
 
 export type { ExtensibleSendChannel, Initiative, SendChannel, SendMode }
 
@@ -15,9 +15,13 @@ export const AUTO_60S_WINDOW_MS = 60_000
 export const AUTO_SILENT_PROMOTION_THRESHOLD = 10
 export const AUTO_SILENT_WINDOW_DAYS = 14
 export const AUTO_SILENT_WINDOW_MS = AUTO_SILENT_WINDOW_DAYS * 24 * 60 * 60 * 1000
-export const LARKX_AUTO_MIN_JITTER_MS = 3_000
-export const LARKX_AUTO_BAN_RISK_WARNING =
-  'Auto-sending via larkx carries account ban risk; official lark-cli is recommended.'
+export const DEFAULT_RISK_AUTO_MIN_JITTER_MS = 3_000
+export const DEFAULT_RISK_AUTO_BAN_WARNING =
+  'Auto-sending via an unofficial risk channel carries account restriction risk; an official channel writer is recommended.'
+/** @deprecated Use `DEFAULT_RISK_AUTO_MIN_JITTER_MS`; kept for legacy callers until Wave-3 cleanup. */
+export const LARKX_AUTO_MIN_JITTER_MS = DEFAULT_RISK_AUTO_MIN_JITTER_MS
+/** @deprecated Use `DEFAULT_RISK_AUTO_BAN_WARNING`; kept for legacy callers until Wave-3 cleanup. */
+export const LARKX_AUTO_BAN_RISK_WARNING = DEFAULT_RISK_AUTO_BAN_WARNING
 
 export interface SendModePolicyRecord {
   owner: string
@@ -63,10 +67,17 @@ export interface ResolveSendPolicyInput {
   requestedSendMode?: SendMode
   allowAuto60s?: boolean
   channel?: ExtensibleSendChannel
+  channelRouter?: OutboundChannelRouter
+  manualChannel?: ExtensibleSendChannel
+  autoChannel?: ExtensibleSendChannel
+  riskAutoChannel?: ExtensibleSendChannel
+  riskMinJitterMs?: number
   isChildSession?: boolean
   redLines?: readonly RedLineHit[]
   memoryTrustTags?: readonly string[]
   breakerAllowed?: boolean
+  allowRiskAutoSend?: boolean
+  /** @deprecated Use `allowRiskAutoSend` */
   allowLarkxAutoSend?: boolean
   requestedJitterMs?: number
   idempotencyKey?: string
@@ -79,7 +90,7 @@ export interface SendTransportPlan {
   effectiveSendMode: SendMode
   requiresHumanApproval: boolean
   channel: ExtensibleSendChannel
-  command: 'lark-cli' | 'larkx' | 'pack'
+  command: string
   cliArgs?: string[]
   appendAiCloneSuffix: boolean
   suffix: string
@@ -141,26 +152,15 @@ export function applyAiCloneSuffixToOp(op: Op): Op {
   return op
 }
 
-export function buildAutoSendLarkCliArgs(input: {
-  chatId: string
-  text: string
-  idempotencyKey: string
-  replyMessageId?: string
-  profile?: string
-}): string[] {
-  const derivedKey = deriveFeishuIdempotencyKey(input.idempotencyKey, 0)
-  const finalText = applyAiCloneSuffix(input.text)
-  const args: string[] = []
-  if (input.profile) {
-    args.push(`--profile=${input.profile}`)
+export function deriveChannelIdempotencyKey(idemKey: string, opIndex = 0): string {
+  if (typeof idemKey !== 'string' || idemKey.length === 0) {
+    throw new TypeError('Idempotency key must be a non-empty string')
   }
-  if (input.replyMessageId) {
-    args.push('im', '+messages-reply', '--message-id', input.replyMessageId, '--text', finalText)
-  } else {
-    args.push('im', '+messages-send', '--chat-id', input.chatId, '--text', finalText)
+  if (!Number.isSafeInteger(opIndex) || opIndex < 0) {
+    throw new RangeError('Operation index must be a non-negative safe integer')
   }
-  args.push('--as', 'user', '--idempotency-key', derivedKey, '--format', 'json')
-  return args
+  const hex = createHash('sha256').update(`${idemKey}:${opIndex}`).digest('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
 }
 
 export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportPlan {
@@ -212,68 +212,57 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
       ? { downgradedFrom, downgradedReason }
       : {}
 
-  const customNonFeishuChannel =
-    input.channel !== undefined
-    && input.channel !== 'lark_cli_auto'
-    && input.channel !== 'larkx_manual'
-    && input.channel !== 'larkx_auto_risk'
-      ? input.channel
-      : undefined
+  const allowRisk = input.allowRiskAutoSend ?? input.allowLarkxAutoSend ?? false
+  const routerDefaults = input.channelRouter?.getDefaults()
+  const resolved = input.channelRouter
+    ? input.channelRouter.resolveChannelForMode({
+        ...(input.channel !== undefined ? { requestedChannel: input.channel } : {}),
+        effectiveSendMode: effective,
+        allowRiskAutoSend: allowRisk,
+      })
+    : {
+        channel:
+          input.channel
+          ?? (isAuto(effective)
+            ? (allowRisk ? (input.riskAutoChannel ?? routerDefaults?.riskAutoChannel ?? 'auto_risk') : (input.autoChannel ?? routerDefaults?.autoChannel ?? 'auto'))
+            : (input.manualChannel ?? routerDefaults?.manualChannel ?? 'manual')),
+        config: undefined,
+      }
+
+  const resolvedChannel = resolved.channel
+  const channelCfg = resolved.config
+  const isRisk =
+    channelCfg?.isRiskChannel
+    ?? (allowRisk && isAuto(effective) && !input.channel)
 
   if (effective === 'auto-silent' || effective === 'auto-60s') {
     const undoWindowMeta = effective === 'auto-60s' ? { undoWindowMs: AUTO_60S_WINDOW_MS } : {}
-    if (customNonFeishuChannel) {
-      return {
-        effectiveSendMode: effective,
-        requiresHumanApproval: false,
-        channel: customNonFeishuChannel,
-        command: 'pack',
-        appendAiCloneSuffix: true,
-        suffix: AI_CLONE_SUFFIX,
-        ...undoWindowMeta,
-        jitterMs: 0,
-        ...downgradeMeta,
-      }
-    }
-    const useLarkx = input.allowLarkxAutoSend === true
-    if (useLarkx) {
-      const requestedJitter =
-        input.requestedJitterMs !== undefined && Number.isFinite(input.requestedJitterMs)
-          ? Math.floor(input.requestedJitterMs)
-          : LARKX_AUTO_MIN_JITTER_MS
-      const jitterMs = Math.max(LARKX_AUTO_MIN_JITTER_MS, requestedJitter)
-      return {
-        effectiveSendMode: effective,
-        requiresHumanApproval: false,
-        channel: 'larkx_auto_risk',
-        command: 'larkx',
-        appendAiCloneSuffix: true,
-        suffix: AI_CLONE_SUFFIX,
-        ...undoWindowMeta,
-        jitterMs,
-        banRiskWarning: LARKX_AUTO_BAN_RISK_WARNING,
-        ...downgradeMeta,
-      }
-    }
+    const minRiskJitter = channelCfg?.minJitterMs ?? input.riskMinJitterMs ?? DEFAULT_RISK_AUTO_MIN_JITTER_MS
+    const requestedJitter =
+      input.requestedJitterMs !== undefined && Number.isFinite(input.requestedJitterMs)
+        ? Math.floor(input.requestedJitterMs)
+        : (isRisk ? minRiskJitter : 0)
+    const jitterMs = isRisk ? Math.max(minRiskJitter, requestedJitter) : Math.max(0, requestedJitter)
     const cliArgs =
-      input.idempotencyKey && input.chatId
-        ? buildAutoSendLarkCliArgs({
-          chatId: input.chatId,
-          text: input.text ?? '',
-          idempotencyKey: input.idempotencyKey,
-          ...(input.replyMessageId !== undefined ? { replyMessageId: input.replyMessageId } : {}),
-        })
+      channelCfg?.buildTransportArgs && input.idempotencyKey && input.chatId
+        ? channelCfg.buildTransportArgs({
+            target: input.chatId,
+            text: applyAiCloneSuffix(input.text ?? ''),
+            idempotencyKey: deriveChannelIdempotencyKey(input.idempotencyKey, 0),
+            ...(input.replyMessageId !== undefined ? { replyMessageId: input.replyMessageId } : {}),
+          })
         : undefined
     return {
       effectiveSendMode: effective,
       requiresHumanApproval: false,
-      channel: 'lark_cli_auto',
-      command: 'lark-cli',
+      channel: resolvedChannel,
+      command: 'pack',
       ...(cliArgs !== undefined ? { cliArgs } : {}),
-      appendAiCloneSuffix: true,
+      appendAiCloneSuffix: channelCfg?.appendAiCloneSuffix ?? true,
       suffix: AI_CLONE_SUFFIX,
       ...undoWindowMeta,
-      jitterMs: 0,
+      jitterMs,
+      ...(isRisk ? { banRiskWarning: channelCfg?.banRiskWarning ?? DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
       ...downgradeMeta,
     }
   }
@@ -281,8 +270,8 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
   return {
     effectiveSendMode: effective,
     requiresHumanApproval: true,
-    channel: customNonFeishuChannel ?? 'larkx_manual',
-    command: customNonFeishuChannel ? 'pack' : 'larkx',
+    channel: resolvedChannel,
+    command: 'pack',
     appendAiCloneSuffix: false,
     suffix: '',
     jitterMs: 0,

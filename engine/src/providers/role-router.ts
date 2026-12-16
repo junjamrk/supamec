@@ -12,16 +12,16 @@ import type {
 
 const PREFERRED_FAST_PATTERNS: RegExp[] = [
   /^aiden\/.*deepseek.*(?:v3|chat|fast)/i,
-  /^aiu\/.*deepseek.*(?:v3|chat|fast)/i,
+  /^supamec\/.*deepseek.*(?:v3|chat|fast)/i,
   /deepseek.*(?:v3|chat)/i,
   /deepseek/i,
 ];
 
 const PREFERRED_DEEP_MODELS = [
-  'Aiden/aiu-gpt-6.1-sol',
+  'Aiden/pro-gpt-6.1-sol',
   'Aiden/gpt-6.1-sol',
-  'AIU/gpt-6.1-sol',
-  'Aiden/aiu-gpt-6-astra',
+  'Gateway/gpt-6.1-sol',
+  'Aiden/pro-gpt-6-astra',
   'Aiden/gpt-6-astra',
   'Traex/GPT-6-Astra',
 ];
@@ -100,7 +100,7 @@ export interface RoleStructuredResult<T> {
  *
  * Business modules ONLY ask for logical roles — never concrete provider IDs or model names.
  * Supports explicit bindings, automatic `deepseek` (fast) + `gpt-6.1-sol` (deep) discovery
- * on `aiu-gateway`, ordered fallback chains, and resilient Zod structured output.
+ * on `local-gateway`, ordered fallback chains, and resilient Zod structured output.
  */
 export class RoleRouter {
   private readonly hub: LanguageModelHub;
@@ -112,9 +112,9 @@ export class RoleRouter {
 
   constructor(opts: RoleRouterOptions) {
     this.hub = opts.hub;
-    this.defaultProviderId = opts.defaultProviderId ?? 'aiu-gateway';
+    this.defaultProviderId = opts.defaultProviderId ?? 'local-gateway';
     this.defaultFastModel = opts.defaultFastModel ?? 'Aiden/deepseek-v3';
-    this.defaultDeepModel = opts.defaultDeepModel ?? 'Aiden/aiu-gpt-6.1-sol';
+    this.defaultDeepModel = opts.defaultDeepModel ?? 'Aiden/pro-gpt-6.1-sol';
 
     if (opts.roleOverrides) {
       if (opts.roleOverrides.fast ?? opts.roleOverrides.triage) {
@@ -152,10 +152,10 @@ export class RoleRouter {
     return this.bindings.get(role);
   }
 
-  /** Refreshes live model catalog from `aiu-gateway` so `deepseek` and `gpt-6.1-sol` slugs auto-bind. */
+  /** Refreshes live model catalog from `local-gateway` so `deepseek` and `gpt-6.1-sol` slugs auto-bind. */
   async refreshCatalogDiscovery(): Promise<ModelDescriptor[]> {
     try {
-      this.discoveredCatalog = await this.hub.getAiuGatewayAdapter().listModels();
+      this.discoveredCatalog = await this.hub.getLocalGatewayAdapter().listModels();
     } catch {
       this.discoveredCatalog = [];
     }
@@ -168,7 +168,7 @@ export class RoleRouter {
       return [explicit.primary, ...(explicit.fallbacks ?? [])];
     }
 
-    if (this.defaultProviderId === 'aiu-gateway' && this.discoveredCatalog === null) {
+    if (this.defaultProviderId === 'local-gateway' && this.discoveredCatalog === null) {
       await this.refreshCatalogDiscovery();
     }
     const catalog = this.discoveredCatalog ?? [];
@@ -185,8 +185,8 @@ export class RoleRouter {
 
     // `deep`, `judge`, and `coding` default to flagship reasoning model (`gpt-6.1-sol` -> `gpt-6-astra`)
     const chain: RoleRouteTarget[] = [{ providerId: this.defaultProviderId, model: deepSlug }];
-    if (deepSlug !== 'Aiden/aiu-gpt-6-astra') {
-      chain.push({ providerId: this.defaultProviderId, model: 'Aiden/aiu-gpt-6-astra' });
+    if (deepSlug !== 'Aiden/pro-gpt-6-astra') {
+      chain.push({ providerId: this.defaultProviderId, model: 'Aiden/pro-gpt-6-astra' });
     }
     return chain;
   }

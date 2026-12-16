@@ -204,6 +204,16 @@ export const MEMORY_V3_MIGRATION_SQL = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS idx_signals_unprocessed ON learning_signals(owner, brain, processed_by_dream_id, created_at);
 
+  CREATE TABLE IF NOT EXISTS kb_claim_sources (
+    id TEXT PRIMARY KEY,
+    claim_id TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    quote TEXT,
+    trust_tag TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS idx_kb_claim_sources_claim ON kb_claim_sources(claim_id, observed_at DESC);
+
   CREATE TABLE IF NOT EXISTS disclosure_rules (
     rule_id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
@@ -223,6 +233,22 @@ export const memoryV3Migration: Migration = {
 
 export function ensureMemoryV3Schema(db: DatabaseSync): void {
   db.exec(MEMORY_V3_MIGRATION_SQL)
+  const cols = new Set(db.prepare('PRAGMA table_info(kb_claims)').all().map(r => String(r.name)))
+  if (!cols.has('reinforcement_count')) {
+    db.exec('ALTER TABLE kb_claims ADD COLUMN reinforcement_count INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (!cols.has('holder_id')) {
+    db.exec('ALTER TABLE kb_claims ADD COLUMN holder_id TEXT;')
+  }
+}
+
+export interface KbClaimSourceRecord {
+  id: string
+  claimId: string
+  sourceRef: string
+  quote: string | null
+  trustTag: TrustTag
+  observedAt: string
 }
 
 export interface KbClaimRecord {
@@ -248,6 +274,8 @@ export interface KbClaimRecord {
   sourceQuote: string | null
   confidence: number
   upvoteCount: number
+  reinforcementCount: number
+  holderId: string | null
   lastUpvotedAt: string | null
   readdBlockedUntil: string | null
 }
@@ -268,6 +296,7 @@ export interface ReconcileClaimInput {
   recordedAt?: string
   sourceRef: string
   sourceQuote?: string | null
+  holderId?: string | null
   confidence?: number
 }
 
@@ -393,9 +422,25 @@ export class ClaimsStore {
       sourceQuote: r.source_quote == null ? null : String(r.source_quote),
       confidence: Number(r.confidence ?? 0.8),
       upvoteCount: Number(r.upvote_count ?? 0),
+      reinforcementCount: Number(r.reinforcement_count ?? 0),
+      holderId: r.holder_id == null ? null : String(r.holder_id),
       lastUpvotedAt: r.last_upvoted_at == null ? null : String(r.last_upvoted_at),
       readdBlockedUntil: r.readd_blocked_until == null ? null : String(r.readd_blocked_until),
     }
+  }
+
+  listClaimSources(claimId: string): KbClaimSourceRecord[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM kb_claim_sources WHERE claim_id = ? ORDER BY observed_at DESC, id ASC
+    `).all(claimId)
+    return rows.map(r => ({
+      id: String(r.id),
+      claimId: String(r.claim_id),
+      sourceRef: String(r.source_ref),
+      quote: r.quote == null ? null : String(r.quote),
+      trustTag: normalizeTrustTag(r.trust_tag),
+      observedAt: String(r.observed_at),
+    }))
   }
 
   getClaim(owner: string, claimId: string): KbClaimRecord | null {
@@ -526,26 +571,40 @@ export class ClaimsStore {
         }
       }
 
-      // 3. `repeats` or exact matching value already active in slot -> reinforce (NOOP/REINFORCE)
+      // 3. `repeats` or exact matching value already active in slot -> reinforce (immutable t_recorded_at & source_ref!)
       const exactMatch = activeSlot.find(c =>
         serializeValue(c.value).normalizedText === normalizedText
         || (effect === 'repeats' && activeSlot.length === 1),
       )
       if (exactMatch) {
+        const isUntrustedOnVerified = trustTag === 'third_party_untrusted' && exactMatch.trustTag === 'owner_verified'
         const nextTrust = TRUST_RANK[trustTag] > TRUST_RANK[exactMatch.trustTag] ? trustTag : exactMatch.trustTag
-        const nextConf = Math.min(1, Math.max(exactMatch.confidence, confidence) + 0.03)
+        const nextConf = isUntrustedOnVerified
+          ? exactMatch.confidence
+          : Math.min(1, Math.max(exactMatch.confidence, confidence) + 0.03)
         this.db.prepare(`
           UPDATE kb_claims
-          SET trust_tag = ?, confidence = ?, t_recorded_at = ?, source_ref = COALESCE(?, source_ref)
+          SET trust_tag = ?, confidence = ?, reinforcement_count = reinforcement_count + 1
           WHERE claim_id = ?
-        `).run(nextTrust, nextConf, nowIso, input.sourceRef, exactMatch.claimId)
+        `).run(nextTrust, nextConf, exactMatch.claimId)
+        this.db.prepare(`
+          INSERT INTO kb_claim_sources(id, claim_id, source_ref, quote, trust_tag, observed_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          `csrc_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+          exactMatch.claimId,
+          input.sourceRef,
+          input.sourceQuote ?? null,
+          trustTag,
+          nowIso,
+        )
         return {
           action: 'REINFORCE',
           claim: this.getClaim(input.owner, exactMatch.claimId),
           supersededIds: [],
           contestedIds: [],
           cascadedClosedIds: [],
-          reason: 'Reinforced matching active claim in slot',
+          reason: 'Reinforced matching active claim via kb_claim_sources without mutating t_recorded_at',
         }
       }
 
@@ -554,15 +613,19 @@ export class ClaimsStore {
         supersedesId: string | null
         tValidTo: string | null
         tExpiredAt?: string | null
+        holderId?: string | null
       }): KbClaimRecord => {
         const claimId = `clm_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+        const effectiveHolderId = opts.holderId !== undefined
+          ? opts.holderId
+          : (trustTag === 'third_party_untrusted' ? (input.holderId ?? input.sourceRef) : (input.holderId ?? null))
         this.db.prepare(`
           INSERT INTO kb_claims(
             claim_id, owner, brain, subject_id, predicate, qualifier, value_json,
             cardinality, decay_tier, trust_tag, sensitivity, status, supersedes_id,
             t_valid_from, t_valid_to, t_recorded_at, t_expired_at,
-            source_ref, source_quote, confidence, upvote_count, last_upvoted_at, readd_blocked_until
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)
+            source_ref, source_quote, confidence, upvote_count, reinforcement_count, holder_id, last_upvoted_at, readd_blocked_until
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, NULL)
         `).run(
           claimId,
           input.owner,
@@ -584,6 +647,18 @@ export class ClaimsStore {
           input.sourceRef,
           input.sourceQuote ?? null,
           confidence,
+          effectiveHolderId,
+        )
+        this.db.prepare(`
+          INSERT INTO kb_claim_sources(id, claim_id, source_ref, quote, trust_tag, observed_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          `csrc_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+          claimId,
+          input.sourceRef,
+          input.sourceQuote ?? null,
+          trustTag,
+          nowIso,
         )
         return this.getClaim(input.owner, claimId)!
       }
@@ -646,22 +721,39 @@ export class ClaimsStore {
         }
       }
 
-      // 5b. Trust conflict: untrusted or lower trust trying to overwrite `owner_verified` -> CONTEST both
-      if (
-        trustTag === 'third_party_untrusted'
-        || (newestActive.trustTag === 'owner_verified' && TRUST_RANK[trustTag] < TRUST_RANK.owner_verified)
-      ) {
+      // 5b. Untrusted isolation: `third_party_untrusted` NEVER downgrades `owner_verified` to `contested`
+      // or raises its confidence; untrusted claims become attributed `Takes` (`holder_id`).
+      if (trustTag === 'third_party_untrusted') {
+        const takeClaim = insertNewClaim({
+          status: 'active',
+          supersedesId: null,
+          tValidTo: null,
+          holderId: input.holderId ?? input.sourceRef,
+        })
+        return {
+          action: 'ADD',
+          claim: takeClaim,
+          supersededIds: [],
+          contestedIds: [],
+          cascadedClosedIds: [],
+          reason: `Recorded third_party_untrusted claim as Take (holder_id=${takeClaim.holderId}) without altering owner_verified status`,
+        }
+      }
+
+      // 5c. Non-untrusted lower-trust conflict against `owner_verified` -> CONTEST both
+      const verifiedActive = activeSlot.find(c => c.trustTag === 'owner_verified')
+      if (verifiedActive && TRUST_RANK[trustTag] < TRUST_RANK.owner_verified) {
         const contested = insertNewClaim({
           status: 'contested',
           supersedesId: null,
           tValidTo: null,
         })
-        this.db.prepare("UPDATE kb_claims SET status = 'contested' WHERE claim_id = ?").run(newestActive.claimId)
+        this.db.prepare("UPDATE kb_claims SET status = 'contested' WHERE claim_id = ?").run(verifiedActive.claimId)
         return {
           action: 'CONTEST',
           claim: contested,
           supersededIds: [],
-          contestedIds: [newestActive.claimId, contested.claimId],
+          contestedIds: [verifiedActive.claimId, contested.claimId],
           cascadedClosedIds: [],
           reason: `Conflict on ${spec.predicate}: kept existing owner_verified claim and incoming claim as contested`,
         }
@@ -755,15 +847,18 @@ export class ClaimsStore {
 
   /**
    * Pure read-only claim query (never updates `last_upvoted_at` or `t_recorded_at`).
-   * Ranks results by `trustWeight * decayFactor * confidence`, keeping decayed items accessible (`>= 0.5`).
+   * Supports `status: 'active' | 'contested' | 'all' | ...`, `asOfIso` × `validAtIso`,
+   * and SQL pre-filtering via `subjectId` / `subjectIds` / `keywords` (no hardcoded 200-claim cap).
    */
-  queryActiveClaims(opts: {
+  queryClaims(opts: {
     owner: string
     brain?: BrainKind
     brains?: readonly BrainKind[]
     subjectId?: string
+    subjectIds?: readonly string[]
+    keywords?: readonly string[]
     predicate?: ClaimPredicate
-    status?: ClaimStatus | 'open'
+    status?: ClaimStatus | 'open' | 'all'
     asOfIso?: string
     validAtIso?: string
     maxSensitivity?: SensitivityLevel
@@ -776,19 +871,61 @@ export class ClaimsStore {
           ? opts.brains
           : (opts.brain ? [opts.brain] : (opts.maxSensitivity === 'l4' ? ['work' as const, 'private' as const] : ['work' as const])))
 
-    const statusFilter = opts.status === 'open' || !opts.status
-      ? "status IN ('active','contested')"
-      : 'status = ?'
     const params: Array<string | number | null> = [opts.owner]
-    if (opts.status && opts.status !== 'open') params.push(opts.status)
+    let statusFilter: string
+    if (opts.status === 'all') {
+      statusFilter = '1=1'
+    } else if (opts.status && opts.status !== 'open') {
+      statusFilter = 'status = ?'
+      params.push(opts.status)
+    } else if (opts.asOfIso && opts.validAtIso) {
+      statusFilter = "(status IN ('active','contested') OR (status IN ('superseded','expired') AND (t_valid_to IS NULL OR t_valid_to > ?)) OR (status = 'retracted' AND t_expired_at IS NOT NULL AND t_expired_at > ?))"
+      params.push(opts.validAtIso, opts.asOfIso)
+    } else if (opts.asOfIso) {
+      statusFilter = "(status IN ('active','contested') OR (status IN ('superseded','expired','retracted') AND t_expired_at IS NOT NULL AND t_expired_at > ?))"
+      params.push(opts.asOfIso)
+    } else if (opts.validAtIso) {
+      statusFilter = "(status IN ('active','contested') OR (status IN ('superseded','expired') AND t_valid_to IS NOT NULL AND t_valid_to > ?))"
+      params.push(opts.validAtIso)
+    } else {
+      statusFilter = "status IN ('active','contested')"
+    }
 
     const placeholders = allowedBrains.map(() => '?').join(', ')
     params.push(...allowedBrains)
 
-    const subjectClause = opts.subjectId ? 'AND subject_id = ?' : ''
-    if (opts.subjectId) params.push(opts.subjectId)
+    let subjectClause = ''
+    if (opts.subjectId) {
+      subjectClause = 'AND subject_id = ?'
+      params.push(opts.subjectId)
+    } else if (opts.subjectIds && opts.subjectIds.length > 0 && (!opts.keywords || opts.keywords.length === 0)) {
+      const subPlaceholders = opts.subjectIds.map(() => '?').join(', ')
+      subjectClause = `AND subject_id IN (${subPlaceholders})`
+      params.push(...opts.subjectIds)
+    }
+
     const predClause = opts.predicate ? 'AND predicate = ?' : ''
     if (opts.predicate) params.push(opts.predicate)
+
+    let keywordClause = ''
+    const cleanKeywords = (opts.keywords ?? []).map(k => k.trim().toLowerCase()).filter(k => k.length >= 2).slice(0, 16)
+    const cleanSubjects = (opts.subjectIds ?? []).map(s => s.trim()).filter(Boolean)
+    if (cleanKeywords.length > 0 || (cleanSubjects.length > 0 && !opts.subjectId)) {
+      const orClauses: string[] = []
+      if (cleanSubjects.length > 0 && !opts.subjectId) {
+        const subPh = cleanSubjects.map(() => '?').join(', ')
+        orClauses.push(`subject_id IN (${subPh})`)
+        params.push(...cleanSubjects)
+      }
+      for (const kw of cleanKeywords) {
+        const pat = `%${kw}%`
+        orClauses.push('(lower(subject_id) LIKE ? OR lower(predicate) LIKE ? OR lower(qualifier) LIKE ? OR lower(value_json) LIKE ?)')
+        params.push(pat, pat, pat, pat)
+      }
+      if (orClauses.length > 0) {
+        keywordClause = `AND (${orClauses.join(' OR ')})`
+      }
+    }
 
     const rows = this.db.prepare(`
       SELECT * FROM kb_claims
@@ -797,6 +934,7 @@ export class ClaimsStore {
         AND brain IN (${placeholders})
         ${subjectClause}
         ${predClause}
+        ${keywordClause}
       ORDER BY t_valid_from DESC, t_recorded_at DESC
     `).all(...params)
 
@@ -817,7 +955,8 @@ export class ClaimsStore {
         if (claim.tValidTo !== null && claim.tValidTo <= validAt) continue
       }
       const decay = computeClaimDecayFactor(claim, nowMs)
-      const weight = Number((trustWeight(claim.trustTag) * decay * Math.max(0.1, claim.confidence)).toFixed(6))
+      const reinforceBoost = Math.min(0.25, claim.reinforcementCount * 0.02)
+      const weight = Number(((trustWeight(claim.trustTag) + reinforceBoost) * decay * Math.max(0.1, claim.confidence)).toFixed(6))
       matched.push({ ...claim, effectiveRankWeight: weight })
     }
 
@@ -826,7 +965,12 @@ export class ClaimsStore {
       || b.tValidFrom.localeCompare(a.tValidFrom)
       || a.claimId.localeCompare(b.claimId),
     )
-    return matched.slice(0, Math.max(1, Math.min(200, opts.limit ?? 50)))
+    const maxLimit = opts.limit ?? 50
+    return matched.slice(0, Math.max(1, Math.min(1000, maxLimit)))
+  }
+
+  queryActiveClaims(opts: Parameters<ClaimsStore['queryClaims']>[0]): Array<KbClaimRecord & { effectiveRankWeight: number }> {
+    return this.queryClaims(opts)
   }
 
   /**
@@ -873,9 +1017,9 @@ export class ClaimsStore {
     if (brain === 'work' && sensitivity === 'l4') {
       throw new Error('Loophole 6 blocked: L4 learning signal cannot be tagged as work brain')
     }
-    const signalId = input.signalId ?? stableId('sig', [input.owner, input.kind, input.scopeKey ?? '', input.payload, this.nowMs()])
-    const payloadJson = JSON.stringify(input.payload ?? {})
     const createdAt = input.createdAt ?? new Date(this.nowMs()).toISOString()
+    const signalId = input.signalId ?? stableId('sig', [input.owner, input.kind, input.scopeKey ?? '', input.payload, createdAt])
+    const payloadJson = JSON.stringify(input.payload ?? {})
 
     this.db.prepare(`
       INSERT INTO learning_signals(

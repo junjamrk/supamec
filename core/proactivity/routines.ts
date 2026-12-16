@@ -172,6 +172,8 @@ export interface SlaEscalationResult {
   tone: SlaEscalationTone
   dueAtIso: string
   emitted: boolean
+  channel?: 'digest' | 'decide' | 'interrupt'
+  suppressedBy?: string[]
   draftReminderText?: string
 }
 
@@ -192,6 +194,7 @@ export interface DailyCheckinOutcome {
   action: 'ask_user' | 'no_response' | 'parked' | 'skipped'
   reason: string
   allowedTools: readonly DailyCheckinTool[]
+  deliveredToInbox?: boolean
   message?: string
 }
 
@@ -1042,6 +1045,9 @@ export class RoutineScheduler {
     opts: {
       extraItems?: readonly SlaCandidateItem[]
       timeZone?: string
+      interruptPerWorkday?: number
+      enforceCalibration?: boolean
+      isExplicitUrgentSla?: (item: SlaCandidateItem) => boolean
       onEscalate?: (escalation: SlaEscalationResult) => Promise<void> | void
     } = {},
   ): Promise<SlaEscalationResult[]> {
@@ -1049,6 +1055,7 @@ export class RoutineScheduler {
     const items = [...this.collectSlaCandidates(owner), ...(opts.extraItems ?? [])]
     const results: SlaEscalationResult[] = []
     const day = formatDayUtcOrZoned(nowMs, opts.timeZone)
+    const quotaCap = Math.max(0, opts.interruptPerWorkday ?? 8)
 
     for (const item of items) {
       const resolved = this.resolveSlaStep(item.dueAtMs, nowMs)
@@ -1062,6 +1069,48 @@ export class RoutineScheduler {
           ? `【跟进提醒草稿】关于「${item.title}」（原定 ${dueAtIso} 到期，已超时 24h+），方便同步一下当前进展吗？`
           : undefined
 
+      // T+24h draft reminders must NEVER blindly burn daily interrupt quota or bypass calibration gate.
+      let ledgerKind: 'coalesced_digest' | 'interrupt' = 'coalesced_digest'
+      let channel: 'digest' | 'decide' | 'interrupt' =
+        resolved.step === 'T-2h' ? 'digest' : 'decide'
+      const suppressedBy: string[] = []
+
+      if (resolved.step === 'T+24h' && opts.isExplicitUrgentSla?.(item) === true) {
+        const usedRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM attention_ledger
+             WHERE owner = ? AND day = ? AND kind = 'interrupt'
+               AND coalesce(json_extract(payload_json, '$.isP0'), 0) != 1`,
+          )
+          .get(owner, day) as { count?: number } | undefined
+        const used = Number(usedRow?.count ?? 0)
+        if (used >= quotaCap) {
+          suppressedBy.push('daily_quota')
+          channel = 'digest'
+        } else if (opts.enforceCalibration === true) {
+          const calRow = this.db
+            .prepare(
+              `SELECT COUNT(*) AS total,
+                      SUM(CASE WHEN json_extract(payload_json, '$.positive') = 1 THEN 1 ELSE 0 END) AS positive
+               FROM attention_ledger
+               WHERE owner = ? AND kind = 'calibration_sample'`,
+            )
+            .get(owner) as { total?: number; positive?: number | null } | undefined
+          const total = Number(calRow?.total ?? 0)
+          const pos = Number(calRow?.positive ?? 0)
+          if (total < 10 || pos / total < 0.8) {
+            suppressedBy.push('calibration_gate')
+            channel = 'digest'
+          } else {
+            ledgerKind = 'interrupt'
+            channel = 'interrupt'
+          }
+        } else {
+          ledgerKind = 'interrupt'
+          channel = 'interrupt'
+        }
+      }
+
       const escalation: SlaEscalationResult = {
         itemId: item.itemId,
         source: item.source,
@@ -1070,6 +1119,8 @@ export class RoutineScheduler {
         tone: resolved.tone,
         dueAtIso,
         emitted: !alreadyEmitted,
+        channel,
+        ...(suppressedBy.length > 0 ? { suppressedBy } : {}),
         ...(draftReminderText !== undefined ? { draftReminderText } : {}),
       }
 
@@ -1085,9 +1136,9 @@ export class RoutineScheduler {
             entryId,
             owner,
             day,
-            resolved.step === 'T+24h' ? 'interrupt' : 'coalesced_digest',
+            ledgerKind,
             scopeKey,
-            resolved.step === 'T-2h' ? 'digest' : resolved.step === 'T' ? 'decide' : 'decide',
+            channel,
             JSON.stringify({
               itemId: item.itemId,
               source: item.source,
@@ -1117,6 +1168,8 @@ export class RoutineScheduler {
       items?: readonly DailyCheckinItem[]
       isBusy?: boolean
       forceScan?: boolean
+      deliverToInbox?: boolean
+      onDeliverInbox?: (outcome: DailyCheckinOutcome) => Promise<void> | void
       evaluateCheckin?: (args: {
         item: DailyCheckinItem
         allowedTools: readonly DailyCheckinTool[]
@@ -1219,14 +1272,50 @@ export class RoutineScheduler {
       }
 
       if (selectedTool === 'ask_user' && evalResult.message?.trim()) {
-        outcomes.push({
+        const message = evalResult.message.trim()
+        let deliveredToInbox = false
+        const outcome: DailyCheckinOutcome = {
           itemId: item.itemId,
           ...(item.routineId ? { routineId: item.routineId } : {}),
           action: 'ask_user',
           reason: 'idle_checkin_question',
           allowedTools: DAILY_CHECKIN_ALLOWED_TOOLS,
-          message: evalResult.message.trim(),
-        })
+          message,
+        }
+        if (opts.onDeliverInbox) {
+          await opts.onDeliverInbox(outcome)
+          deliveredToInbox = true
+        } else if (opts.deliverToInbox !== false) {
+          const hasFunnel = Boolean(
+            this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='funnel_candidates'").get(),
+          )
+          if (hasFunnel) {
+            const candId = `chk_${createHash('sha256').update(`${owner}|${item.itemId}|${formatDayUtcOrZoned(nowMs)}`).digest('hex').slice(0, 16)}`
+            this.db
+              .prepare(
+                `INSERT INTO funnel_candidates (
+                  id, owner, project, tier, source_kind, stream, anchor, entity_key, sender, template,
+                  title, quote, reason, confidence, urgency, due_at, evidence_json, state, occurred_at, updated_at
+                ) VALUES (?, ?, 'default', 'L2', 'recognized_card', ?, NULL, ?, NULL, 'daily_checkin', ?, ?, '每日静置跟进询问', 'medium', 'today', NULL, '[]', 'open', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  title = excluded.title,
+                  quote = excluded.quote,
+                  updated_at = excluded.updated_at`,
+              )
+              .run(
+                candId,
+                owner,
+                item.stream ?? `checkin:${item.itemId}`,
+                item.itemId,
+                item.title,
+                message.slice(0, 240),
+                new Date(nowMs).toISOString(),
+                nowMs,
+              )
+            deliveredToInbox = true
+          }
+        }
+        outcomes.push({ ...outcome, deliveredToInbox })
       } else {
         outcomes.push({
           itemId: item.itemId,
@@ -1241,3 +1330,5 @@ export class RoutineScheduler {
     return outcomes
   }
 }
+
+export class TriggerEngine extends RoutineScheduler {}

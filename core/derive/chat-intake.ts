@@ -384,7 +384,7 @@ export function loadIntakeMemoryContext(
 
   const brainDir = options.workBrainDir !== undefined
     ? options.workBrainDir
-    : (scope.workBrainDir !== undefined ? scope.workBrainDir : process.env.AIU_WORK_BRAIN_DIR)
+    : (scope.workBrainDir !== undefined ? scope.workBrainDir : process.env.SUPAMEC_WORK_BRAIN_DIR)
   const brain = readWorkBrainContext(brainDir)
   for (const alias of brain.entityAliases) entityAliases.push(alias)
   for (const mem of brain.memories) {
@@ -848,7 +848,7 @@ export function accepted(
 }
 
 export function chatEntity(item: string): Ref {
-  return formatRef({ platform: 'aiu', tenant: 'local', kind: 'entity', nativeId: 'request:' + item })
+  return formatRef({ platform: 'supamec', tenant: 'local', kind: 'entity', nativeId: 'request:' + item })
 }
 
 export function transition(scope: ChatScope, s: ChatSignal, l: ChatLine, previous?: ChatItem): ChatItem | undefined {

@@ -2,6 +2,22 @@ import type { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { knowledgeMigration, KnowledgeRepository } from './knowledge/repository.ts'
+
+export interface LegacyMemoryWriterPort {
+  write(input: {
+    owner: string
+    brain: 'private' | 'work'
+    subjectId: string
+    predicate: string
+    qualifier?: string
+    value: unknown
+    sourceRef: string
+    sourceQuote?: string
+    trustTag?: string
+    sensitivity?: string
+    at?: number
+  }): unknown
+}
 import type { Claim } from './knowledge/select.ts'
 import { documentMigration } from './knowledge/project-document.ts'
 import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from './knowledge/correction.ts'
@@ -68,6 +84,8 @@ export class PersonalAgent {
   private listeners = new Set<() => void>()
   private conflictListener?: (event: KnowledgeConflictEvent) => void
   private db: DatabaseSync
+  private memoryRouter: LegacyMemoryWriterPort | null = null
+  private legacyKnowledgeWritesRetired = false
   constructor(db: DatabaseSync) {
     this.db = db
     this.snoozes = new Snoozes(db)
@@ -77,12 +95,28 @@ export class PersonalAgent {
     this.inbox = new OwnerInbox(db)
     this.drafts = new DraftRepository(db)
   }
+  attachMemoryRouter(router: LegacyMemoryWriterPort | null, options: { retireLegacyKnowledgeWrites?: boolean } = {}) {
+    this.memoryRouter = router
+    if (options.retireLegacyKnowledgeWrites !== undefined) {
+      this.legacyKnowledgeWritesRetired = options.retireLegacyKnowledgeWrites
+    } else if (router) {
+      this.legacyKnowledgeWritesRetired = true
+    }
+  }
+  retireLegacyKnowledgeWrites(retired = true) {
+    this.legacyKnowledgeWritesRetired = retired
+  }
+  isLegacyKnowledgeWritesRetired(): boolean {
+    return this.legacyKnowledgeWritesRetired
+  }
   setConflictListener(listener: ((event: KnowledgeConflictEvent) => void) | undefined) {
     this.conflictListener = listener
   }
   private reportConflict(owner: string, project: string, subject: string, at: number, validAt = at) {
     if (!this.conflictListener) return
-    const conflict = this.knowledge.detectConflict({ owner, reader: owner, project, subject, asOf: at, validAt })
+    const conflict = this.legacyKnowledgeWritesRetired || this.memoryRouter
+      ? this.detectKbConflict({ owner, reader: owner, project, subject, asOf: at, validAt })
+      : this.knowledge.detectConflict({ owner, reader: owner, project, subject, asOf: at, validAt })
     this.conflictListener({ owner, project, subject, claims: conflict, at })
   }
   onWorkCommitted(listener: () => void) {
@@ -107,8 +141,8 @@ export class PersonalAgent {
       for (const row of rows) {
         const boundary = Number(row.boundary_at), project = String(row.project), subject = String(row.subject)
         const scope = {owner,reader:owner,project,subject,asOf:at,validAt:boundary}
-        const previous = this.knowledge.select({...scope, validAt:boundary-1}).map(revisionRef)
-        const active = this.knowledge.select(scope).map(revisionRef)
+        const previous = this.selectClaimsForScope({...scope, validAt:boundary-1}).map(revisionRef)
+        const active = this.selectClaimsForScope(scope).map(revisionRef)
         if (!isDeepStrictEqual(active,previous)) {
           for (const old of previous) if (!active.includes(old)) this.drafts.invalidateKnowledge(owner,project,old,at)
           for (const id of this.watches.affected(owner,project,'subject',subject)) {
@@ -147,6 +181,97 @@ export class PersonalAgent {
     }
   }
   remember(input: Omit<Claim,'recordedAt'>, at: number) {
+    if (this.legacyKnowledgeWritesRetired || this.memoryRouter) {
+      const claim: Claim = { ...input, recordedAt: at }
+      const impact: CorrectionImpact = { watches: [], decisions: [], drafts: [] }
+      const qualifier = input.subject
+      const subjectId = `${input.project}:${input.subject}`
+      const sourceRef = input.source?.ref || `personal-agent:${input.project}`
+      const isPrivate = input.readers.length === 1 && input.readers[0] === input.owner
+      const brain: 'private' | 'work' = isPrivate ? 'private' : 'work'
+      const sensitivity = isPrivate ? 'l4' : 'normal'
+      const trustTag = input.authority === 'owner' || input.authority === 'project_decider'
+        ? 'owner_verified'
+        : 'repo_declared'
+      const kbStatus = input.status === 'candidate'
+        ? 'contested'
+        : input.status === 'withdrawn'
+          ? 'retracted'
+          : 'active'
+      const hasKbClaims = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kb_claims'").get())
+      const scope = { owner: input.owner, reader: input.owner, project: input.project, subject: input.subject, asOf: at, validAt: at }
+      const before = this.selectClaimsForScope(scope)
+
+      if (this.memoryRouter && kbStatus === 'active') {
+        void this.memoryRouter.write({
+          owner: input.owner,
+          brain,
+          subjectId,
+          predicate: 'status_note',
+          qualifier,
+          value: input.value,
+          sourceRef,
+          sourceQuote: String(input.value),
+          trustTag,
+          sensitivity,
+          at,
+        })
+      } else if (hasKbClaims) {
+        const tsIso = new Date(at).toISOString()
+        const claimId = `pa_${createHash('sha256').update(`${input.owner}|${input.id}|${input.revision}|${at}`).digest('hex').slice(0, 20)}`
+        if (input.supersedes !== null || kbStatus === 'retracted') {
+          this.db.prepare(`
+            UPDATE kb_claims
+            SET status = ?, t_expired_at = ?
+            WHERE owner = ? AND brain = ? AND subject_id = ? AND qualifier = ? AND status = 'active'
+          `).run(kbStatus === 'retracted' ? 'retracted' : 'superseded', tsIso, input.owner, brain, subjectId, qualifier)
+        }
+        this.db.prepare(`
+          INSERT OR REPLACE INTO kb_claims (
+            claim_id, owner, brain, subject_id, predicate, qualifier, value_json,
+            cardinality, decay_tier, trust_tag, sensitivity, status, supersedes_id,
+            t_valid_from, t_valid_to, t_recorded_at, t_expired_at, source_ref, source_quote, confidence
+          ) VALUES (?, ?, ?, ?, 'status_note', ?, ?, 'multi', 'durable_1y', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 0.9)
+        `).run(
+          claimId,
+          input.owner,
+          brain,
+          subjectId,
+          qualifier,
+          JSON.stringify(input.value),
+          trustTag,
+          sensitivity,
+          kbStatus,
+          new Date(input.validFrom ?? at).toISOString(),
+          input.validTo != null ? new Date(input.validTo).toISOString() : null,
+          tsIso,
+          kbStatus === 'retracted' ? tsIso : null,
+          sourceRef,
+          String(input.value),
+        )
+      }
+      if (claim.status !== 'candidate') {
+        for (const boundary of [input.validFrom, input.validTo]) {
+          if (boundary !== null && boundary > at) {
+            this.db.prepare('INSERT OR IGNORE INTO knowledge_boundaries VALUES(?,?,?,?)')
+              .run(input.owner, input.project, input.subject, boundary)
+          }
+        }
+        const active = new Set(this.selectClaimsForScope(scope).map(revisionRef))
+        for (const previous of before) {
+          if (!active.has(revisionRef(previous))) {
+            impact.drafts.push(...this.drafts.invalidateKnowledge(input.owner, input.project, revisionRef(previous), at))
+          }
+        }
+        for (const id of this.watches.affected(input.owner, input.project, 'subject', input.subject)) {
+          this.watches.enqueue(id, revisionRef(claim), at, 'correction')
+          impact.watches.push(id)
+        }
+        this.reportConflict(input.owner, input.project, input.subject, at, at)
+      }
+      this.notify()
+      return { added: true, claim, impact }
+    }
     return this.write(() => {
       const scope = { owner:input.owner, reader:input.owner, project:input.project, subject:input.subject, asOf:at, validAt:at }
       const before = this.knowledge.select(scope)
@@ -246,9 +371,98 @@ export class PersonalAgent {
     const row = this.db.prepare('SELECT data FROM decision_inputs WHERE decision_id=? AND owner=?').get(decisionId,owner)
     return row ? JSON.parse(String(row.data)) as DecisionInputs : null
   }
+  private queryKbClaims(
+    query: { owner: string, reader: string, project: string, subject: string, validAt: number, asOf: number },
+    canRead: (claim: Claim) => boolean = () => true,
+  ): Claim[] {
+    const hasKbClaims = Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'kb_claims'").get())
+    if (!hasKbClaims) return []
+    const subjectKey = `${query.project}:${query.subject}`
+    const asOfIso = new Date(query.asOf).toISOString()
+    const validIso = new Date(query.validAt).toISOString()
+    const rows = this.db.prepare(`
+      SELECT claim_id, owner, brain, subject_id, predicate, qualifier, value_json,
+             trust_tag, sensitivity, status, t_valid_from, t_valid_to, t_recorded_at, source_ref
+      FROM kb_claims
+      WHERE owner = ?
+        AND (subject_id = ? OR (subject_id = ? AND qualifier = ?))
+        AND status = 'active'
+        AND t_recorded_at <= ?
+        AND t_valid_from <= ?
+        AND (t_valid_to IS NULL OR t_valid_to > ?)
+      ORDER BY t_recorded_at ASC, rowid ASC
+    `).all(query.owner, subjectKey, query.subject, query.subject, asOfIso, validIso, validIso) as Array<Record<string, unknown>>
+
+    const visible: Claim[] = []
+    for (const row of rows) {
+      let parsedValue: unknown
+      try {
+        parsedValue = JSON.parse(String(row.value_json ?? '""'))
+      } catch {
+        parsedValue = String(row.value_json ?? '')
+      }
+      const value = typeof parsedValue === 'string' ? parsedValue : JSON.stringify(parsedValue)
+      const validFromMs = Date.parse(String(row.t_valid_from))
+      const validToMs = row.t_valid_to == null ? null : Date.parse(String(row.t_valid_to))
+      const recordedAtMs = Date.parse(String(row.t_recorded_at))
+      const claim: Claim = {
+        id: String(row.claim_id),
+        revision: 1,
+        supersedes: null,
+        owner: String(row.owner),
+        project: query.project,
+        subject: query.subject,
+        readers: [String(row.owner)],
+        validFrom: Number.isFinite(validFromMs) ? validFromMs : query.validAt,
+        validTo: validToMs !== null && Number.isFinite(validToMs) ? validToMs : null,
+        recordedAt: Number.isFinite(recordedAtMs) ? recordedAtMs : query.asOf,
+        status: 'accepted',
+        source: {
+          kind: 'observation',
+          ref: String(row.source_ref ?? `kb_claims:${query.project}`),
+          version: String(row.t_recorded_at ?? ''),
+          anchor: String(row.claim_id),
+        },
+        authority: String(row.trust_tag) === 'owner_verified' ? 'owner' : 'inferred',
+        value,
+      }
+      if (claim.readers.includes(query.reader) && canRead(claim)) {
+        visible.push(claim)
+      }
+    }
+    return visible
+  }
+
+  private detectKbConflict(
+    query: { owner: string, reader: string, project: string, subject: string, validAt: number, asOf: number },
+    canRead: (claim: Claim) => boolean = () => true,
+  ): readonly Claim[] | null {
+    const kb = this.queryKbClaims(query, canRead)
+    if (kb.length > 0) {
+      return new Set(kb.map(c => c.value)).size > 1 ? kb : null
+    }
+    return this.knowledge.detectConflict(query, canRead)
+  }
+
+  private selectClaimsForScope(
+    query: { owner: string, reader: string, project: string, subject: string, validAt: number, asOf: number },
+    canRead: (claim: Claim) => boolean = () => true,
+  ): readonly Claim[] {
+    if (this.legacyKnowledgeWritesRetired || this.memoryRouter) {
+      const kb = this.queryKbClaims(query, canRead)
+      if (kb.length > 0) {
+        return new Set(kb.map(c => c.value)).size > 1 ? [] : kb
+      }
+    }
+    return this.knowledge.select(query, canRead)
+  }
+
   private claims(watch: Watch, at: number, policy: PersonalPolicy) {
     if (!policy.knowledgeEnabled) return []
-    return this.knowledge.select({ owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at }, policy.canRead)
+    return this.selectClaimsForScope(
+      { owner: watch.owner, reader: watch.owner, project: watch.project, subject: watch.subject, validAt: at, asOf: at },
+      policy.canRead,
+    )
   }
   private input(watch: Watch, at: number, policy: PersonalPolicy, claims: readonly Claim[], observation: SourceSnapshot | null): WatchInput {
     return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), ignored:this.ignoredInput(watch,observation),

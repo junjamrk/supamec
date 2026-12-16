@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { formatRef,parseRef,type Observation } from '../domain.ts'
-import type { Capability,Clock,ResponsibilityFact,EvidenceContract,EvidenceSubject } from '../ports.ts'
+import { formatRef,parseRef,type Obligation,type Observation } from '../domain.ts'
+import type { Capability,Clock,ProjectedObligation,ResponsibilityFact,EvidenceContract,EvidenceSubject } from '../ports.ts'
 import { codebaseCLI,decimalId,repositoryPath,tenantId,unavailable,verifyAccount,type MRQuery,type MRTransport } from './codebase-cli.ts'
 
 export const mrName='codebase-mr',mrType='codebase.merge_request'
@@ -112,6 +112,15 @@ export class CodebaseMR implements Capability {
       state==='merged'?'已合入':state==='closed'?'已关闭':'当前没有评审责任'
     const conclusion=identifier+' · '+label
     return {phase,policy,revision:updatedAt,category:'mr',conclusion,conclusionEn:this.legacyConclusionEn(conclusion)}
+  }
+  projectObligation(entity:Observation,_selfId:string,_prev?:Obligation|null):ProjectedObligation|null {
+    const fact=this.responsibility(entity)
+    if (!fact)return null
+    return {
+      ...fact,
+      ...(fact.phase==='pending_me'?{direction:'i_owe' as const}:fact.phase==='waiting_other'?{direction:'waiting_on' as const}:{}),
+      entityKey:entity.entityKey,
+    }
   }
   async get(key:string){return (await this.one(key)).observation}
   async getAuthorized(s:EvidenceSubject){

@@ -65,15 +65,15 @@ async function until(test:()=>boolean) {
 }
 
 async function checkCoverageUI(t:TestContext,url:string,mode:string,repair:()=>Promise<void>) {
-  const gallery=process.env.PACHAT_FEED_GALLERY
+  const gallery=process.env.SUPAMEC_FEED_GALLERY
   let finishGallery:Promise<unknown>|undefined, pictures:string|undefined
   if(gallery){
-    const destination=process.env.PACHAT_FEED_PICTURES ?? tmpdir()
+    const destination=process.env.SUPAMEC_FEED_PICTURES ?? tmpdir()
     mkdirSync(destination,{recursive:true})
     pictures=mkdtempSync(join(destination,'coverage-'))
-    const scenario=mode==='--feed-unverified' && process.env.PACHAT_FEED_TYPING==='1' ? '--feed-typing' : mode
+    const scenario=mode==='--feed-unverified' && process.env.SUPAMEC_FEED_TYPING==='1' ? '--feed-typing' : mode
     finishGallery=promisify(execFile)(gallery,[pictures,scenario,url],
-      {env:{...process.env,PACHAT_FIXTURE_TOKEN:'only-test'},timeout:60_000})
+      {env:{...process.env,SUPAMEC_FIXTURE_TOKEN:'only-test'},timeout:60_000})
     for(let i=0;i<200 && !existsSync(join(pictures,'gap-visible'));i++)
       await Promise.race([delay(100),finishGallery.then(()=>{throw Error('Gallery closed before recovery')})])
     assert.ok(existsSync(join(pictures,'gap-visible')))
@@ -82,7 +82,7 @@ async function checkCoverageUI(t:TestContext,url:string,mode:string,repair:()=>P
   if(pictures && finishGallery){
     writeFileSync(join(pictures,'repaired'),'')
     await finishGallery
-    t.diagnostic('Pachat source coverage: '+pictures)
+    t.diagnostic('SupaMec source coverage: '+pictures)
   }
 }
 
@@ -122,7 +122,7 @@ it('refuses a competing lease and filters unrelated live events before any hydra
   } finally {await c.revoke();await reader.return?.(undefined)}
 })
 
-it('starts the configured production feed without Pachat, catches up once on restart and never serves its public archive',async t=>{
+it('starts the configured production feed without SupaMec, catches up once on restart and never serves its public archive',async t=>{
   const request=await loopbackClient(t), f=fake()
   const folder=mkdtempSync(join(tmpdir(),'private-feishu-integration-'))
   const clock=new VirtualClock(iso(start+5))
@@ -141,7 +141,7 @@ it('starts the configured production feed without Pachat, catches up once on res
   }
   assert.equal((await request(url+'/api/health')).status,200)
   assert.equal((await request(url+'/api/account/feed')).status,403)
-  const response=await request(url+'/api/account/feed',{headers:{'X-AIU-Token':'only-test'}})
+  const response=await request(url+'/api/account/feed',{headers:{'X-SupaMec-Token':'only-test'}})
   assert.deepEqual(await response.json(),{sources:[{name:'larkx',link:'online',ready:true,openGaps:0,localVerification:false}]})
   await engine.stop()
   f.rows.push(sourceRow(4))
@@ -154,7 +154,7 @@ it('starts the configured production feed without Pachat, catches up once on res
   assert.equal((await request(url+'/api/notifications')).status,403)
 })
 
-it('keeps Pachat reachable and archives a push while a cold scan is still waiting, without advancing its history checkpoint',async t=>{
+it('keeps SupaMec reachable and archives a push while a cold scan is still waiting, without advancing its history checkpoint',async t=>{
   const request=await loopbackClient(t), f=fake()
   const folder=mkdtempSync(join(tmpdir(),'concurrent-feishu-'))
   const clock=new VirtualClock(iso(start+8))
@@ -172,7 +172,7 @@ it('keeps Pachat reachable and archives a push while a cold scan is still waitin
   const db=new DatabaseSync(join(folder,readdirSync(folder)[0]!,'approvals.sqlite'),{readOnly:true})
   t.after(()=>db.close())
   const count=(sql:string)=>Number(db.prepare(sql).get()?.n)
-  const status=async()=>personalFeedStatusResponse.parse(await (await request(url+'/api/account/feed',{headers:{'X-AIU-Token':'only-test'}})).json()).sources[0]!
+  const status=async()=>personalFeedStatusResponse.parse(await (await request(url+'/api/account/feed',{headers:{'X-SupaMec-Token':'only-test'}})).json()).sources[0]!
   assert.equal((await status()).ready,false)
   await until(f.waiting)
   f.rows.push(sourceRow(3));f.send(3)
@@ -198,7 +198,7 @@ it('repairs a previously inaccessible position while the same listener stays onl
   t.after(()=>db.close())
   const count=()=>Number(db.prepare('SELECT count(*) AS n FROM events').get()?.n)
   await until(()=>count()===1)
-  const status=async()=>personalFeedStatusResponse.parse(await (await request(url+'/api/account/feed',{headers:{'X-AIU-Token':'only-test'}})).json()).sources[0]!
+  const status=async()=>personalFeedStatusResponse.parse(await (await request(url+'/api/account/feed',{headers:{'X-SupaMec-Token':'only-test'}})).json()).sources[0]!
   assert.equal((await status()).openGaps,1)
   await checkCoverageUI(t,url,'--feed-coverage',async()=>{
     f.rows.unshift(sourceRow(1));await clock.advanceBy(65_000)
@@ -286,11 +286,11 @@ it('exposes a local-only SDK receipt as unverified until authoritative history c
   t.after(async()=>{await engine.stop();rmSync(folder,{force:true,recursive:true})})
   const url=await engine.start(),db=new DatabaseSync(join(folder,readdirSync(folder)[0]!,'approvals.sqlite'),{readOnly:true})
   t.after(()=>db.close())
-  const status=async()=>personalFeedStatusResponse.parse(await (await request(url+'/api/account/feed',{headers:{'X-AIU-Token':'only-test'}})).json()).sources[0]!
+  const status=async()=>personalFeedStatusResponse.parse(await (await request(url+'/api/account/feed',{headers:{'X-SupaMec-Token':'only-test'}})).json()).sources[0]!
   const count=()=>Number(db.prepare('SELECT count(*) AS n FROM events').get()?.n)
   await until(()=>count()===2)
   assert.equal((await status()).localVerification,true)
-  const response=await request(url+'/api/notifications',{headers:{'X-AIU-Token':'only-test'}})
+  const response=await request(url+'/api/notifications',{headers:{'X-SupaMec-Token':'only-test'}})
   assert.match(await response.text(),/"kind":"local_unverified"/)
   assert.equal(Number(db.prepare("SELECT count(*) AS n FROM events WHERE plain_text LIKE '%unverified private body%'").get()?.n),0)
   await checkCoverageUI(t,url,'--feed-unverified',async()=>{

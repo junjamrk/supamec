@@ -219,7 +219,7 @@ export class ProactiveDecisionDispatcher {
     let deliveredMacOs = false
     if (decision.action === 'notify_now' && this.notifyMacOs) {
       const subtitle = decision.burstCount > 1 ? `已合并 ${decision.burstCount} 条` : undefined
-      this.notifyMacOs('Pachat 工作台', context.title, subtitle)
+      this.notifyMacOs('SupaMec 工作台', context.title, subtitle)
       deliveredMacOs = true
     }
     const record: ProactiveNotificationRecord = {

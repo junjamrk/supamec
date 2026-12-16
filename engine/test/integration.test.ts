@@ -227,10 +227,10 @@ function makeMockWorktree(): RepairWorktreePort & {
   };
 }
 
-describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
+describe('SupaMec End-to-End Runtime Integration (createSpyRuntime)', () => {
   it('routes S1 DM through FeishuSensor -> ReplyJobRunner -> CardStore -> LarkWsSensor -> ActionExecutor -> done + patch', async () => {
     const workdayNow = new Date(2026, 3, 15, 14, 0, 0).getTime();
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-s1-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-int-s1-'));
     const { notifier, patchedCards } = makeTrackingNotifier();
     const larkCalls: Array<{ cmd: string; args: string[] }> = [];
 
@@ -367,7 +367,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
 
   it('enforces single-device Interrupt delivery including P1-19 stale heartbeat & can_notify=false remote routing', async () => {
     let nowTs = new Date(2026, 3, 15, 14, 30, 0).getTime();
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-dev-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-int-dev-'));
     const { notifier, interruptCardsSent, patchedCards } = makeTrackingNotifier();
 
     const runtime = createSpyRuntime({
@@ -438,7 +438,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('triggers Watch nudge ONLY for 🎯 mentioned whispers and handles P1-14 /api/ear/status ended:true idempotently', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-whisper-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-int-whisper-'));
     const { notifier, watchNudges } = makeTrackingNotifier();
 
     let digestCodexCalls = 0;
@@ -531,7 +531,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('runs S5 Spec-to-Ship end-to-end (POST /api/spec/start -> grill accept-all -> spec approve -> PR card via ActionExecutor)', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-s5-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-int-s5-'));
     const { notifier } = makeTrackingNotifier();
 
     const repos: ReposConfig = {
@@ -790,7 +790,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
 
   it('recovers orphaned SOC claims across restart (P0-06), creates logs dir (P2-05), decouples poll error from clock (P1-04), and incurs 0 Codex calls when quiet', async () => {
     let clockMs = new Date(2026, 3, 15, 10, 0, 0).getTime();
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-ops-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-int-ops-'));
     const dbPath = join(stateDir, 'spy.db');
     const { notifier } = makeTrackingNotifier();
 
@@ -883,7 +883,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('resumes triggering S2 SOC incident automatically after config.bind_repo (P1-09)', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-int-bind-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-int-bind-'));
     const reposPath = join(stateDir, 'repos.yaml');
     const { notifier } = makeTrackingNotifier();
 
@@ -1006,7 +1006,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
 
   it('Round 2 P0-06 & P0-05: exclusive engine.lock blocks second engine from clearing live claims and crash recovery preserves 2-attempt cap', async () => {
     let nowMs = new Date(2026, 3, 15, 11, 0, 0).getTime();
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r2-lock-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r2-lock-'));
     const dbPath = join(stateDir, 'spy.db');
     const { notifier } = makeTrackingNotifier();
 
@@ -1121,7 +1121,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   it('Round 2 P1-14 / R2-05: clock preload -> Mac POST /api/state (in_meeting:true) -> spawnEar -> transcript -> graceful stopEar -> SQLite digest_state & retry', async () => {
     const startMs = new Date(2026, 3, 15, 14, 0, 0).getTime();
     let nowMs = startMs - 5 * 60_000; // 5 minutes before meeting start
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r2-mtg-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r2-mtg-'));
     const { notifier } = makeTrackingNotifier();
 
     const spawnedMeetings: string[] = [];
@@ -1284,7 +1284,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 2 P0-12 / P1-09 & P1-04: S5 config.bind_repo resumes S5 with real continuation_status AND durable queued jobs resume after restart', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r2-s5bind-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r2-s5bind-'));
     const dbPath = join(stateDir, 'spy.db');
     const reposPath = join(stateDir, 'repos.yaml');
     const { notifier } = makeTrackingNotifier();
@@ -1571,7 +1571,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 3 R3-03: OS-kernel flock blocks a second process on the same stateDir, never unlinks engine.lock, and recovers immediately after SIGKILL', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-flock-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r3-flock-'));
     const dbPath = join(stateDir, 'spy.db');
     const lockPath = join(stateDir, 'engine.lock');
     const thisDir = dirname(fileURLToPath(import.meta.url));
@@ -1662,7 +1662,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 3 R3-07/R3-12/R3-13/R3-14/R3-15/R3-26/R3-30: startup recovery (pending decisions, >200 queued + running pre-write jobs, orphaned digests), no fake ou_self, S1 single jobId & metadata patch without reopening collapsed card, star handoff dedup, failed Codex digest -> failed, and unified ear status on unexpected exit', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r3-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r3-rt-'));
     const dbPath = join(stateDir, 'spy.db');
     const { notifier } = makeTrackingNotifier();
 
@@ -1985,7 +1985,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 4 R4-04: Node-owned flock stays held after short-lived helper exits, releases on construction failure, and drops immediately on SIGKILL', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r4-flock-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r4-flock-'));
     const dbPath = join(stateDir, 'spy.db');
     const badReposPath = join(stateDir, 'broken-repos.yaml');
     writeFileSync(badReposPath, 'defaults:\n  max_fix_rounds: 99\n', 'utf8');
@@ -2025,7 +2025,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 4 R4-03/R4-11/R4-13/R4-15/R4-18/R4-19/R4-21: recovery immediately invalidates open SOC card in tx, S5 grill start survives restart, atomic wait claim & report retains wait, Meego assignee_conflict fails closed, signal/spawn ear errors update ear_alert, and delayed Feishu send patches collapsed card', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r4-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r4-rt-'));
     const dbPath = join(stateDir, 'spy.db');
     const sendGate: { release: (() => void) | null } = { release: null };
     const { notifier: baseNotifier, patchedCards } = makeTrackingNotifier();
@@ -2362,7 +2362,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 5 R4-03 (recovered/stale S2 repo_bound cancelled without clearing recovered_at), R4-13 (failed wait_reply retries after backoff & finalizes wait on success), R4-19 (external SIGTERM clean code=0 ear exit alerts ear_alert), and S5 restart single-owner dedup (parent implementing + child repo_bound run ONCE)', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r5-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r5-rt-'));
     const dbPath = join(stateDir, 'spy.db');
     let nowMs = new Date(2026, 3, 15, 10, 0, 0).getTime();
     const { notifier } = makeTrackingNotifier();
@@ -2723,7 +2723,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 6 R4-13 (expired nudged wait preserved during retry backoff & retried cleanly), R4-18 (forced stop during runtime stop() persists partial_capture across restart), and Additional S5 restart gap (crash between bind & implementing with stale star_handoff NEVER restarts fresh grill or duplicates implementation)', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r6-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r6-rt-'));
     const dbPath = join(stateDir, 'spy.db');
     let nowMs = new Date(2026, 3, 15, 11, 0, 0).getTime();
     const { notifier } = makeTrackingNotifier();
@@ -3055,7 +3055,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 7 R4-13 (second inbound reply during retry backoff combines into queued continuation without displacing Reply #1) & R4-19 (mid-meeting runtime stop() keeps ended_at === null so restarted engine recovers capture)', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r7-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r7-rt-'));
     const dbPath = join(stateDir, 'spy.db');
     let nowMs = new Date(2026, 3, 15, 11, 30, 0).getTime();
     const { notifier } = makeTrackingNotifier();
@@ -3338,7 +3338,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 8 R4-13/R4-19/Additional S5 restart gap: follow-up reply during active wait_reply run triggers second turn with combined replies before wait deletion, >2h active meeting recovers ear capture on in_meeting, and stranded awaiting_decision/spec_review with stale implementation_owner reconciles on restart and live bind', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r8-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r8-rt-'));
     const dbPath = join(stateDir, 'spy.db');
     let nowMs = new Date('2026-11-27T15:00:00+08:00').getTime();
     const { notifier } = makeTrackingNotifier();
@@ -3799,7 +3799,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 9 R4-13/R4-17/R4-19: superseded Turn 1 NEVER leaves an actionable Send card while Turn 2 is paused, startup invalidates Round 7 unverified shared-repo pr_ready card & schedules revalidation, and stale persisted in_meeting=true NEVER restarts ear capture on tick() until fresh heartbeat arrives', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r9-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r9-rt-'));
     const sharedRepoDir = join(stateDir, 'shared-repo');
     mkdirSync(sharedRepoDir, { recursive: true });
     const canonicalSharedRepo = realpathSync(sharedRepoDir);
@@ -4348,7 +4348,7 @@ describe('AIU-SPY End-to-End Runtime Integration (createSpyRuntime)', () => {
   });
 
   it('Round 10 R4-17a/R4-17b/R4-19: routing drift still invalidates open shared-repo PR card on upgrade, completed done PR card is NEVER requeued on upgrade, and unrelated POST /api/state {idle:3} plus calendar preload do NOT restart ear capture from stale in_meeting=true', async () => {
-    const stateDir = mkdtempSync(join(tmpdir(), 'aiu-spy-r10-rt-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'supamec-r10-rt-'));
     const sharedRepoDir = join(stateDir, 'shared-repo');
     const movedRepoDir = join(stateDir, 'moved-repo');
     const wtDriftDir = join(stateDir, 'worktrees', 'spec_r10_drift');

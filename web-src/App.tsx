@@ -23,7 +23,7 @@ export interface AppProps {
   readonly className?: string;
 }
 
-const INSPECTOR_STORAGE_KEY = 'aiu-spy:inspector-open';
+const INSPECTOR_STORAGE_KEY = 'supamec:inspector-open';
 
 function readInitialInspectorOpen(): boolean {
   try {

@@ -121,7 +121,7 @@ function verifyGoldCitationHit(actualCitations: string[], answerText: string, go
 
 /**
  * Personal Memory Evaluation Harness (`research-memory-agents.md` §9.7 & Blueprint §6.3):
- * - Loads/saves `~/.aiu-spy/memory/evals/questions.yaml` (40 auto-drafted + >=10 user hard + undo regressions).
+ * - Loads/saves `~/.supamec/memory/evals/questions.yaml` (40 auto-drafted + >=10 user hard + undo regressions).
  * - Benchmarks `brain_v1` head-to-head against both `no_memory` and `raw_grep` baselines.
  * - Enforces the Nightly Dream Gate (`citedAccuracy >= 0.90` AND `< 2` per-question regressions).
  * - Automatically converts Morning Note / inline Undos into permanent regression test questions.

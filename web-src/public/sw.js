@@ -1,5 +1,5 @@
-const CACHE_NAME = 'aiu-spy-twin-v5';
-const IMAGE_CACHE_NAME = 'aiu-spy-feishu-images-v1';
+const CACHE_NAME = 'supamec-twin-v5';
+const IMAGE_CACHE_NAME = 'supamec-feishu-images-v1';
 const SHELL_ASSETS = ['/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

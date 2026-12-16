@@ -23,9 +23,6 @@ import {
   createExtendedChiefTools,
   type ChiefToolContext,
   type McpShapeTool,
-  type MemoryRouterPort,
-  type SensitivityLevel,
-  type SkillLoaderPort,
 } from '../chief/tools.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { Ref } from '../domain.ts'
@@ -36,20 +33,22 @@ import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../knowledge/
 import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import type { PersonalLedger } from '../personal-ledger.ts'
+import type { PolicyGatePort } from '../ports.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { sanitizeChildEnv } from '../runtime/sandbox.ts'
 import type { Store } from '../storage/store.ts'
 import type { MemoryOrigin } from '../storage/super-agent.ts'
+import type { MemoryRouterPort, SensitivityLevel, SkillLoaderPort } from '../tools/registry.ts'
 
-export const MCP_SERVER_NAME = 'aiu-spy-core'
+export const MCP_SERVER_NAME = 'supamec-core'
 export const MCP_SERVER_VERSION = '2.0.0'
 
 const MCP_ADDITIONAL_SECRET_ENV_PATTERNS: readonly RegExp[] = [
-  /^AIU_CORE_TOKEN$/i,
-  /^AIU_GATEWAY_/i,
+  /^SUPAMEC_CORE_TOKEN$/i,
+  /^LOCAL_GATEWAY_/i,
   /^SUPERAGENT_VAULT_/i,
   /^KEYCHAIN_/i,
-  /^PACHAT_FIXTURE_TOKEN$/i,
+  /^SUPAMEC_FIXTURE_TOKEN$/i,
   /VAULT.*(?:SECRET|TOKEN|KEY)/i,
   /(?:FEISHU|LARK).*(?:SECRET|TOKEN|KEY|COOKIE)/i,
 ]
@@ -117,6 +116,8 @@ export interface CoreMcpServerOptions {
   memoryRouter?: MemoryRouterPort
   harness?: HarnessEngine
   skillLoader?: SkillLoaderPort
+  policyGate?: PolicyGatePort
+  taintTags?: readonly string[]
   /** When true (or when `harness` is provided and `tools` is omitted), expose extended controlled tools. */
   extendedTools?: boolean
   memoryCitations?: readonly MemoryCitationLike[]
@@ -242,12 +243,65 @@ export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
     },
   }
 
+  const readSkillReferenceSchema = z.object({
+    name: z.string().trim().min(1).max(160),
+    relPath: z.string().trim().min(1).max(400),
+  }).strict()
+  const readSkillReference: McpShapeTool<z.infer<typeof readSkillReferenceSchema>> = {
+    name: 'read_skill_reference',
+    description: 'Read a reference/template file inside an installed SKILL.md directory (read-only, traversal-guarded).',
+    inputSchema: readSkillReferenceSchema,
+    readOnly: true,
+    replay: 'safe',
+    execute(input, ctx) {
+      const loader = ctx.skillLoader as (SkillLoaderPort & {
+        readSkillReference?: (name: string, relPath: string) => { path: string; relPath: string; content: string }
+      }) | undefined
+      if (!loader || typeof loader.readSkillReference !== 'function') {
+        return { ok: false, error: 'SkillLoader.readSkillReference is not configured on this host' }
+      }
+      return { ok: true, ...loader.readSkillReference(input.name, input.relPath) }
+    },
+  }
+
+  const runSkillScriptSchema = z.object({
+    name: z.string().trim().min(1).max(160),
+    relPath: z.string().trim().min(1).max(400),
+    args: z.array(z.string()).max(32).optional(),
+    timeoutMs: z.number().int().min(500).max(60_000).optional(),
+  }).strict()
+  const runSkillScript: McpShapeTool<z.infer<typeof runSkillScriptSchema>> = {
+    name: 'run_skill_script',
+    description: 'Execute a script under <skillDir>/scripts/ inside a read-only no-network Seatbelt/sanitized sandbox.',
+    inputSchema: runSkillScriptSchema,
+    readOnly: false,
+    replay: 'unsafe',
+    execute(input, ctx) {
+      const loader = ctx.skillLoader as (SkillLoaderPort & {
+        runSkillScript?: (
+          name: string,
+          relPath: string,
+          opts?: { args?: readonly string[]; timeoutMs?: number },
+        ) => unknown
+      }) | undefined
+      if (!loader || typeof loader.runSkillScript !== 'function') {
+        return { ok: false, error: 'SkillLoader.runSkillScript is not configured on this host' }
+      }
+      return loader.runSkillScript(input.name, input.relPath, {
+        args: input.args,
+        timeoutMs: input.timeoutMs,
+      })
+    },
+  }
+
   const selected: McpShapeTool[] = [...base]
-  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board']) {
+  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board', 'read_skill']) {
     const tool = byName.get(name)
     if (tool) selected.push(tool)
   }
   selected.push(
+    readSkillReference as McpShapeTool,
+    runSkillScript as McpShapeTool,
     harnessStatus as McpShapeTool,
     capsList as McpShapeTool,
     ledgerSummary as McpShapeTool,
@@ -284,7 +338,20 @@ function isResourceSensitivityAllowed(
 
 export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServerHandle {
   const useExtended = options.extendedTools ?? Boolean(options.harness)
-  const tools = options.tools ?? (useExtended ? createCoreExtendedMcpTools() : createChiefTools())
+  let tools: readonly McpShapeTool[]
+  if (options.tools) {
+    tools = options.tools
+  } else if (useExtended) {
+    tools = createCoreExtendedMcpTools()
+  } else if (options.skillLoader) {
+    const ext = createCoreExtendedMcpTools()
+    const skillTools = ext.filter(
+      t => t.name === 'read_skill' || t.name === 'read_skill_reference' || t.name === 'run_skill_script',
+    )
+    tools = [...createChiefTools(), ...skillTools]
+  } else {
+    tools = createChiefTools()
+  }
   const toolMap = new Map<string, McpShapeTool>(tools.map(t => [t.name, t]))
   const sessionCitedTrustTags = new Set<TrustTag>()
 
@@ -346,7 +413,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       inputSchema: toMcpToolSchema(tool),
       annotations: {
         readOnlyHint: tool.readOnly,
-        destructiveHint: false,
+        destructiveHint: !tool.readOnly,
       },
     })),
   }))
@@ -368,6 +435,48 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
         ErrorCode.InvalidParams,
         `Invalid arguments for tool ${tool.name}: ${detail}`,
       )
+    }
+
+    if (options.policyGate) {
+      const parsedObj = (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data))
+        ? (parsed.data as Record<string, unknown>)
+        : {}
+      const targetUrl = typeof parsedObj.url === 'string'
+        ? parsedObj.url
+        : typeof parsedObj.targetUrl === 'string'
+          ? parsedObj.targetUrl
+          : undefined
+      const cwd = typeof parsedObj.cwd === 'string'
+        ? parsedObj.cwd
+        : typeof parsedObj.workspaceRoot === 'string'
+          ? parsedObj.workspaceRoot
+          : undefined
+      const verdict = options.policyGate.evaluateToolCall({
+        owner: options.owner,
+        tool: tool.name,
+        args: parsedObj,
+        toolKind: tool.readOnly ? 'read' : 'write',
+        cwd,
+        targetUrl,
+        taintTags: options.taintTags,
+      })
+      // P0-4 fail-closed: block both 'deny' and 'require_approval'
+      if (verdict.decision !== 'always_allow') {
+        const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              blocked: true,
+              decision: verdict.decision,
+              code,
+              error: verdict.reason,
+            }),
+          }],
+        }
+      }
     }
 
     try {
@@ -537,6 +646,12 @@ export interface CoreMcpHttpHandlerOptions extends CoreMcpServerOptions {
   enableJsonResponse?: boolean
   /** Disable stateful sessions if explicitly set to `undefined`; defaults to `() => randomUUID()`. */
   sessionIdGenerator?: (() => string) | undefined
+  /** Session idle TTL in milliseconds (default 30 minutes). */
+  sessionTtlMs?: number
+  /** Maximum concurrent HTTP MCP sessions (default 64). */
+  maxSessions?: number
+  /** Clock source for deterministic TTL expiration in tests. */
+  nowMs?: () => number
 }
 
 export interface CoreMcpHttpHandler {
@@ -544,6 +659,7 @@ export interface CoreMcpHttpHandler {
   handler(req: IncomingMessage, res: ServerResponse, parsedBody?: unknown): Promise<void>
   handleWebRequest(req: Request): Promise<Response>
   activeSessionCount(): number
+  pruneExpiredSessions(): Promise<number>
   close(): Promise<void>
 }
 
@@ -571,8 +687,8 @@ function extractBearerOrHeaderToken(
   return null
 }
 
-function isLoopbackAddress(remoteAddress: string | undefined): boolean {
-  if (!remoteAddress) return true
+export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) return false
   return (
     remoteAddress === '127.0.0.1'
     || remoteAddress === '::1'
@@ -590,14 +706,19 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
   const enableJsonResponse = options.enableJsonResponse ?? true
   const hasExplicitGen = Object.hasOwn(options, 'sessionIdGenerator')
   const sessionIdGenerator = hasExplicitGen ? options.sessionIdGenerator : (() => randomUUID())
+  const sessionTtlMs = Math.max(1_000, Math.floor(options.sessionTtlMs ?? 30 * 60_000))
+  const maxSessions = Math.max(1, Math.floor(options.maxSessions ?? 64))
+  const nowMs = options.nowMs ?? (() => options.clock?.now().getTime() ?? Date.now())
 
   interface NodeSession {
     transport: StreamableHTTPServerTransport
     mcp: CoreMcpServerHandle
+    lastSeenAt: number
   }
   interface WebSession {
     transport: WebStandardStreamableHTTPServerTransport
     mcp: CoreMcpServerHandle
+    lastSeenAt: number
   }
 
   const nodeSessions = new Map<string, NodeSession>()
@@ -626,11 +747,27 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
     }
   }
 
+  const pruneExpiredSessions = async (): Promise<number> => {
+    const cutoff = nowMs() - sessionTtlMs
+    const expiredNode = [...nodeSessions.entries()]
+      .filter(([, s]) => s.lastSeenAt <= cutoff)
+      .map(([id]) => id)
+    const expiredWeb = [...webSessions.entries()]
+      .filter(([, s]) => s.lastSeenAt <= cutoff)
+      .map(([id]) => id)
+    await Promise.all([
+      ...expiredNode.map(id => cleanupNodeSession(id)),
+      ...expiredWeb.map(id => cleanupWebSession(id)),
+    ])
+    return expiredNode.length + expiredWeb.length
+  }
+
   return {
     token,
     activeSessionCount() {
       return nodeSessions.size + webSessions.size
     },
+    pruneExpiredSessions,
     async handler(req, res, parsedBody) {
       if (closed) {
         res.writeHead(503, { 'Content-Type': 'application/json' })
@@ -642,18 +779,21 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         res.end(JSON.stringify({ error: 'Loopback address required' }))
         return
       }
-      const presented = extractBearerOrHeaderToken(req.headers.authorization, req.headers['x-aiu-mcp-token'])
+      const presented = extractBearerOrHeaderToken(req.headers.authorization, req.headers['x-supamec-mcp-token'])
       if (!safeTokenMatch(presented, token)) {
         res.writeHead(401, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'Unauthorized MCP session token' }))
         return
       }
 
+      await pruneExpiredSessions()
+
       const rawSessionId = req.headers['mcp-session-id']
       const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId
 
       if (sessionId && nodeSessions.has(sessionId)) {
         const existing = nodeSessions.get(sessionId)!
+        existing.lastSeenAt = nowMs()
         await existing.transport.handleRequest(req, res, parsedBody)
         return
       }
@@ -673,12 +813,18 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         return
       }
 
+      if (nodeSessions.size + webSessions.size >= maxSessions) {
+        res.writeHead(429, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Maximum MCP HTTP sessions reached' }))
+        return
+      }
+
       const mcp = createCoreMcpServer(options)
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator,
         enableJsonResponse,
         onsessioninitialized: (sid) => {
-          nodeSessions.set(sid, { transport, mcp })
+          nodeSessions.set(sid, { transport, mcp, lastSeenAt: nowMs() })
         },
         onsessionclosed: (sid) => {
           void cleanupNodeSession(sid)
@@ -702,7 +848,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       }
       const presented = extractBearerOrHeaderToken(
         req.headers.get('authorization') ?? undefined,
-        req.headers.get('x-aiu-mcp-token') ?? undefined,
+        req.headers.get('x-supamec-mcp-token') ?? undefined,
       )
       if (!safeTokenMatch(presented, token)) {
         return new Response(JSON.stringify({ error: 'Unauthorized MCP session token' }), {
@@ -711,9 +857,13 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         })
       }
 
+      await pruneExpiredSessions()
+
       const sessionId = req.headers.get('mcp-session-id') ?? undefined
       if (sessionId && webSessions.has(sessionId)) {
-        return webSessions.get(sessionId)!.transport.handleRequest(req)
+        const existing = webSessions.get(sessionId)!
+        existing.lastSeenAt = nowMs()
+        return existing.transport.handleRequest(req)
       }
 
       if (!sessionIdGenerator) {
@@ -730,12 +880,19 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         }
       }
 
+      if (nodeSessions.size + webSessions.size >= maxSessions) {
+        return new Response(JSON.stringify({ error: 'Maximum MCP HTTP sessions reached' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+
       const mcp = createCoreMcpServer(options)
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator,
         enableJsonResponse,
         onsessioninitialized: (sid) => {
-          webSessions.set(sid, { transport, mcp })
+          webSessions.set(sid, { transport, mcp, lastSeenAt: nowMs() })
         },
         onsessionclosed: (sid) => {
           void cleanupWebSession(sid)
@@ -761,7 +918,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
   }
 }
 
-export type ExternalCliTarget = 'codex' | 'claude' | 'acp'
+export type ExternalCliTarget = 'codex' | 'claude' | 'cursor' | 'acp'
 
 export interface ExternalCliMcpMountOptions {
   targetCli: ExternalCliTarget
@@ -773,6 +930,7 @@ export interface ExternalCliMcpMountOptions {
   owner?: string
   brainsDir?: string
   configPath?: string
+  mcpConfigPath?: string
   maxSensitivity?: 'normal' | 'unknown'
   extendedTools?: boolean
   stdioEntrypoint?: string
@@ -792,8 +950,9 @@ export interface ExternalCliMcpMountConfig {
 }
 
 /**
- * Generates auto-mount MCP configuration for external CLI adapters (`codex`, `claude`, `acp`)
- * with a session-scoped token and sanitized environment (never passing `l4` sensitivity or host secrets).
+ * Generates auto-mount MCP configuration for external CLI adapters (`codex`, `claude`, `cursor`, `acp`)
+ * with a session-scoped token and sanitized environment (never passing `l4` sensitivity, host secrets,
+ * or raw Bearer tokens in CLI `argv`).
  */
 export function createExternalCliMcpMountConfig(
   options: ExternalCliMcpMountOptions,
@@ -808,7 +967,7 @@ export function createExternalCliMcpMountConfig(
   }
 
   const sanitizedEnv = createSanitizedMcpEnv({ baseEnv: options.baseEnv })
-  const tokenEnvVar = 'AIU_MCP_SESSION_TOKEN'
+  const tokenEnvVar = 'SUPAMEC_MCP_SESSION_TOKEN'
 
   if (transport === 'streamable-http') {
     const url = options.url!
@@ -846,9 +1005,32 @@ export function createExternalCliMcpMountConfig(
         serverName,
         token,
         maxSensitivity,
-        cliArgs: ['--mcp-config', mcpConfigJson],
+        // Never place Bearer tokens directly into CLI argv; pass via 0600 config file path + env var.
+        cliArgs: options.mcpConfigPath ? ['--mcp-config', options.mcpConfigPath] : [],
         mcpConfigJson,
-        env: sanitizedEnv,
+        env: { ...sanitizedEnv, [tokenEnvVar]: token },
+      }
+    }
+    if (options.targetCli === 'cursor') {
+      const mcpConfigJson = JSON.stringify({
+        mcpServers: {
+          [serverName]: {
+            url,
+            headers: {
+              Authorization: `Bearer \${env:${tokenEnvVar}}`,
+            },
+          },
+        },
+      })
+      return {
+        cli: 'cursor',
+        transport,
+        serverName,
+        token,
+        maxSensitivity,
+        cliArgs: [],
+        mcpConfigJson,
+        env: { ...sanitizedEnv, [tokenEnvVar]: token },
       }
     }
     return {
@@ -866,7 +1048,7 @@ export function createExternalCliMcpMountConfig(
           headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
         },
       ],
-      env: sanitizedEnv,
+      env: { ...sanitizedEnv, [tokenEnvVar]: token },
     }
   }
 
@@ -899,7 +1081,7 @@ export function createExternalCliMcpMountConfig(
     }
   }
 
-  if (options.targetCli === 'claude') {
+  if (options.targetCli === 'claude' || options.targetCli === 'cursor') {
     const mcpConfigJson = JSON.stringify({
       mcpServers: {
         [serverName]: {
@@ -910,12 +1092,14 @@ export function createExternalCliMcpMountConfig(
       },
     })
     return {
-      cli: 'claude',
+      cli: options.targetCli,
       transport: 'stdio',
       serverName,
       token,
       maxSensitivity,
-      cliArgs: ['--mcp-config', mcpConfigJson],
+      cliArgs: options.targetCli === 'claude' && options.mcpConfigPath
+        ? ['--mcp-config', options.mcpConfigPath]
+        : [],
       mcpConfigJson,
       env: sanitizedEnv,
     }

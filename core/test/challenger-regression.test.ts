@@ -17,7 +17,7 @@ import {
 import { createDefaultDreamEvalRunner, DreamEngine } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { EvalHarnessV3 } from '../tools/eval/eval-harness-v3.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
@@ -64,13 +64,13 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
 
     let turn = 0
     const chiefModel: ChatModelPort = {
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       async turn() {
         turn += 1
         if (turn === 1) {
           return {
             text: '',
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 1,
             usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 15, totalTokens: 35 },
             toolCalls: [{
@@ -89,7 +89,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
         }
         return {
           text: '草稿已生成，等待你确认后才会发送。',
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 1,
           usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 10, totalTokens: 30 },
           toolCalls: [],
@@ -151,7 +151,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
 
     const res = await request(`${url}/api/chief/ask`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-aiu-token': token },
+      headers: { 'Content-Type': 'application/json', 'x-supamec-token': token },
       body: JSON.stringify({ question: 'Beta rollout ETA 是什么时候，起草回复给对方' }),
     })
     assert.equal(res.status, 200)
@@ -185,7 +185,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       title: 'Pipeline Workflow Test',
       rootSession: {
         runtimeId: 'internal',
-        model: 'Aiden/aiu-gpt-6-astra',
+        model: 'Aiden/pro-gpt-6-astra',
         cwd: dir,
         sandboxTier: 'seatbelt_ro',
       },
@@ -309,7 +309,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       mode: 'single',
       source: 'owner_ui',
       runtimeId: 'internal',
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       sandboxTier: 'seatbelt_ro',
       maxSensitivity: 'normal',
       skipCanaryProbe: true,
@@ -320,7 +320,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       mode: 'single',
       source: 'owner_ui',
       runtimeId: 'internal',
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       sandboxTier: 'seatbelt_ro',
       maxSensitivity: 'normal',
       skipCanaryProbe: true,
@@ -392,7 +392,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     )
   })
 
-  it('R-05 (Dream Isolation): private brain rejects non-firstParty models, enforces allowExternalTools=false, and never mutates global AIU_NETWORK_DISABLED', async (t) => {
+  it('R-05 (Dream Isolation): private brain rejects non-firstParty models, enforces allowExternalTools=false, and never mutates global SUPAMEC_NETWORK_DISABLED', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'ch-reg-dream-priv-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'super.sqlite'))
@@ -402,7 +402,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     await kb.init()
 
     const dream = new DreamEngine({ store, dualBrain: kb })
-    const prevDisabled = process.env.AIU_NETWORK_DISABLED
+    const prevDisabled = process.env.SUPAMEC_NETWORK_DISABLED
 
     const externalModel: ChatModelPort & { firstParty?: boolean } = {
       model: 'openai/gpt-4o',
@@ -425,7 +425,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
 
     let receivedToolsLen = -1
     const firstPartyModel: ChatModelPort & { firstParty?: boolean } = {
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       firstParty: true,
       async turn(req) {
         receivedToolsLen = req.tools.length
@@ -442,7 +442,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
           }),
           toolCalls: [],
           usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 1,
         }
       },
@@ -458,7 +458,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     assert.equal(privRes.skipped, false)
     assert.equal(privRes.run?.status, 'committed')
     assert.equal(receivedToolsLen, 0)
-    assert.equal(process.env.AIU_NETWORK_DISABLED, prevDisabled)
+    assert.equal(process.env.SUPAMEC_NETWORK_DISABLED, prevDisabled)
   })
 
   it('R-06 (ACE & Orca Guards): owner-locked / always / never lines are protected, truth loss <= 25%, and paraphrased reverted items are blocked (>= 0.75 lexical overlap)', async (t) => {

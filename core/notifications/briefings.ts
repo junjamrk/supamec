@@ -345,6 +345,31 @@ export interface UnifiedBriefingDataGaps {
   sensitivityBlocked: number
 }
 
+export interface UnifiedBriefingMorningNote {
+  dreamId: string | null
+  triggerKind: string | null
+  status: string | null
+  pagesUpdated: number
+  diffSummary: string
+  diffRef: string | null
+  revertRef: string | null
+  keepAction: string | null
+  undoAction: string | null
+  pendingProposals: number
+}
+
+export interface UnifiedBriefingPlanes {
+  inbox: UnifiedBriefingItem[]
+  brief: UnifiedBriefingItem[]
+  suppressedCount: number
+  suppressed: Array<{
+    id: string
+    title: string
+    project: string
+    reason: string
+  }>
+}
+
 export interface UnifiedBriefing {
   version: '3.0'
   briefingId: string
@@ -366,6 +391,9 @@ export interface UnifiedBriefing {
     harness_runs: UnifiedBriefingHarnessRun[]
     data_gaps: UnifiedBriefingDataGaps
   }
+  planes?: UnifiedBriefingPlanes
+  morningNote?: UnifiedBriefingMorningNote | null
+  summaryLine?: string | null
   counts: {
     pending_me: number
     waiting_other: number
@@ -696,6 +724,45 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
   const sequence = input.sequence ?? 1
   const briefingId = `ubr_${createHash('sha256').update(`${input.owner}|${trigger}|${sequence}|${contentHash}`).digest('hex').slice(0, 16)}`
 
+  const latestDream = kb_dream_runs[0] ?? null
+  const morningNote: UnifiedBriefingMorningNote | null =
+    latestDream || learning_proposals.length > 0
+      ? {
+          dreamId: latestDream?.dreamId ?? null,
+          triggerKind: latestDream?.triggerKind ?? null,
+          status: latestDream?.status ?? null,
+          pagesUpdated: latestDream?.pagesUpdated ?? 0,
+          diffSummary:
+            latestDream?.diffSummary
+            ?? `${learning_proposals.length} 条待确认学习/权限提议`,
+          diffRef: latestDream?.diffRef ?? null,
+          revertRef: latestDream?.revertRef ?? null,
+          keepAction: latestDream ? `/api/kb/dream/${encodeURIComponent(latestDream.dreamId)}/keep` : null,
+          undoAction: latestDream?.revertRef ?? null,
+          pendingProposals: learning_proposals.length,
+        }
+      : null
+
+  const dismissedAndMuted = [
+    ...input.store.superAgent.listCandidates(input.owner, { state: 'dismissed', limit: 25 }),
+    ...input.store.superAgent.listCandidates(input.owner, { state: 'muted', limit: 25 }),
+  ]
+  const planes: UnifiedBriefingPlanes = {
+    inbox: [...pending_me],
+    brief: [...funnel_brief, ...waiting_other, ...completed],
+    suppressedCount: input.funnel.counts.suppress,
+    suppressed: dismissedAndMuted.map((s) => ({
+      id: s.id,
+      title: scrubBriefingText(s.title),
+      project: s.project,
+      reason: scrubBriefingText(s.reason),
+    })),
+  }
+
+  const defaultSummaryLine = scrubBriefingText(
+    `[${slot}] 待你处理 ${pending_me.length} · 等他人 ${waiting_other.length} · 简报 ${funnel_brief.length} · 梦境演进 ${kb_dream_runs.length} · 待确认提议 ${learning_proposals.length}`,
+  )
+
   const textLines: string[] = [
     graded.text,
     ...(completed.length > 0 ? [`已完成 ${completed.length} 项`] : []),
@@ -724,9 +791,50 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
     generatedAt: now.toISOString(),
     timeZone,
     sections,
+    planes,
+    morningNote,
+    summaryLine: defaultSummaryLine,
     counts,
     text: textLines.join('\n'),
   }
+}
+
+export async function buildUnifiedBriefingAsync<T extends Obligation & { project?: string }>(
+  input: BuildUnifiedBriefingInput<T> & {
+    summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
+  },
+): Promise<UnifiedBriefing> {
+  const base = buildUnifiedBriefing(input)
+  if (!input.summarize) return base
+  try {
+    const raw = await input.summarize(base)
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const cleaned = scrubBriefingText(raw.split(/\r?\n/)[0] ?? raw)
+      if (cleaned.length > 0) {
+        return { ...base, summaryLine: cleaned }
+      }
+    }
+  } catch {
+    // Grounded deterministic summary remains in place if optional LLM summarizer fails.
+  }
+  return base
+}
+
+export function ensureUnifiedBriefingsSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS unified_briefings (
+      briefing_id TEXT PRIMARY KEY,
+      owner TEXT NOT NULL,
+      trigger_kind TEXT NOT NULL,
+      slot TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      generated_at_ms INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_unified_briefings_owner_time
+      ON unified_briefings(owner, generated_at_ms DESC, sequence DESC);
+  `)
 }
 
 export class UnifiedBriefingService {
@@ -735,9 +843,66 @@ export class UnifiedBriefingService {
   private readonly lastHashByOwner = new Map<string, string>()
   private readonly sequenceByOwner = new Map<string, number>()
   private readonly onNotify?: (briefing: UnifiedBriefing) => void
+  private readonly db?: DatabaseSync
+  private readonly summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
 
-  constructor(opts: { onNotify?: (briefing: UnifiedBriefing) => void } = {}) {
+  constructor(opts: {
+    db?: DatabaseSync
+    onNotify?: (briefing: UnifiedBriefing) => void
+    summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
+  } = {}) {
+    this.db = opts.db
     this.onNotify = opts.onNotify
+    this.summarize = opts.summarize
+    if (this.db) {
+      ensureUnifiedBriefingsSchema(this.db)
+      this.hydrateFromDb()
+    }
+  }
+
+  private hydrateFromDb(): void {
+    if (!this.db) return
+    const rows = this.db.prepare(`
+      SELECT owner, sequence, content_hash, payload_json
+      FROM unified_briefings
+      ORDER BY generated_at_ms DESC, sequence DESC
+      LIMIT 100
+    `).all()
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row.payload_json)) as UnifiedBriefing
+        this.history.push(parsed)
+        const owner = String(row.owner)
+        if (!this.lastHashByOwner.has(owner)) {
+          this.lastHashByOwner.set(owner, String(row.content_hash))
+        }
+        const seq = Number(row.sequence)
+        if (seq > (this.sequenceByOwner.get(owner) ?? 0)) {
+          this.sequenceByOwner.set(owner, seq)
+        }
+      } catch {
+        // Ignore corrupt historical row
+      }
+    }
+  }
+
+  private persistBriefing(briefing: UnifiedBriefing): void {
+    if (!this.db) return
+    const generatedAtMs = Date.parse(briefing.generatedAt) || Date.now()
+    this.db.prepare(`
+      INSERT OR REPLACE INTO unified_briefings(
+        briefing_id, owner, trigger_kind, slot, sequence, content_hash, payload_json, generated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      briefing.briefingId,
+      briefing.owner,
+      briefing.trigger,
+      briefing.slot,
+      briefing.sequence,
+      briefing.contentHash,
+      JSON.stringify(briefing),
+      generatedAtMs,
+    )
   }
 
   subscribe(listener: (ev: UnifiedBriefingSseEvent) => void): () => void {
@@ -747,26 +912,26 @@ export class UnifiedBriefingService {
     }
   }
 
-  emit<T extends Obligation & { project?: string }>(
-    input: BuildUnifiedBriefingInput<T>,
+  private commitCandidate(
+    owner: string,
+    nextSeq: number,
+    candidate: UnifiedBriefing,
     opts: { forceEmit?: boolean } = {},
   ): { briefing: UnifiedBriefing; emitted: boolean } {
-    const prevSeq = this.sequenceByOwner.get(input.owner) ?? 0
-    const nextSeq = prevSeq + 1
-    const candidate = buildUnifiedBriefing({ ...input, sequence: nextSeq })
-    const prevHash = this.lastHashByOwner.get(input.owner)
+    const prevHash = this.lastHashByOwner.get(owner)
 
     if (!opts.forceEmit && prevHash === candidate.contentHash && this.history.length > 0) {
-      const latest = this.history.find((b) => b.owner === input.owner) ?? candidate
+      const latest = this.history.find((b) => b.owner === owner) ?? candidate
       return { briefing: latest, emitted: false }
     }
 
-    this.sequenceByOwner.set(input.owner, nextSeq)
-    this.lastHashByOwner.set(input.owner, candidate.contentHash)
+    this.sequenceByOwner.set(owner, nextSeq)
+    this.lastHashByOwner.set(owner, candidate.contentHash)
     this.history.unshift(candidate)
     if (this.history.length > 100) {
       this.history.length = 100
     }
+    this.persistBriefing(candidate)
 
     const sseEvent: UnifiedBriefingSseEvent = {
       event: 'briefing.updated',
@@ -782,8 +947,60 @@ export class UnifiedBriefingService {
     return { briefing: candidate, emitted: true }
   }
 
+  emit<T extends Obligation & { project?: string }>(
+    input: BuildUnifiedBriefingInput<T>,
+    opts: { forceEmit?: boolean } = {},
+  ): { briefing: UnifiedBriefing; emitted: boolean } {
+    const prevSeq = this.sequenceByOwner.get(input.owner) ?? 0
+    const nextSeq = prevSeq + 1
+    const candidate = buildUnifiedBriefing({ ...input, sequence: nextSeq })
+    return this.commitCandidate(input.owner, nextSeq, candidate, opts)
+  }
+
+  async emitAsync<T extends Obligation & { project?: string }>(
+    input: BuildUnifiedBriefingInput<T> & {
+      summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
+    },
+    opts: { forceEmit?: boolean } = {},
+  ): Promise<{ briefing: UnifiedBriefing; emitted: boolean }> {
+    const prevSeq = this.sequenceByOwner.get(input.owner) ?? 0
+    const nextSeq = prevSeq + 1
+    const summarize = input.summarize ?? this.summarize
+    const candidate = await buildUnifiedBriefingAsync({
+      ...input,
+      sequence: nextSeq,
+      ...(summarize ? { summarize } : {}),
+    })
+    return this.commitCandidate(input.owner, nextSeq, candidate, opts)
+  }
+
   recent(owner?: string, limit = 20): UnifiedBriefing[] {
+    const max = Math.max(1, limit)
+    if (this.db) {
+      const rows = owner
+        ? this.db.prepare(`
+            SELECT payload_json FROM unified_briefings
+            WHERE owner = ?
+            ORDER BY generated_at_ms DESC, sequence DESC
+            LIMIT ?
+          `).all(owner, max)
+        : this.db.prepare(`
+            SELECT payload_json FROM unified_briefings
+            ORDER BY generated_at_ms DESC, sequence DESC
+            LIMIT ?
+          `).all(max)
+      const persisted = rows
+        .map((r) => {
+          try {
+            return JSON.parse(String(r.payload_json)) as UnifiedBriefing
+          } catch {
+            return null
+          }
+        })
+        .filter((b): b is UnifiedBriefing => b !== null)
+      if (persisted.length > 0) return persisted
+    }
     const filtered = owner ? this.history.filter((b) => b.owner === owner) : this.history
-    return filtered.slice(0, Math.max(1, limit))
+    return filtered.slice(0, max)
   }
 }

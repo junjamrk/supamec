@@ -24,7 +24,7 @@ import {
 } from '../derive/chat-intake.ts'
 import { ChatWorker, createDeterministicTriageModel } from '../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../model/local-gateway.ts'
 import { ModelFailure } from '../model/structured.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import { Store } from '../storage/store.ts'

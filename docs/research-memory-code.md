@@ -1,6 +1,6 @@
 # 代码场景记忆（Code-Scenario Memory）深度调研与融合设计
 
-> 调研日期：2026-12-01 ｜ 适用对象：AIU-SPY 数字分身（单个字节研发工程师，本地优先 TS 引擎 + SQLite + `~/.aiu-spy/memory/` Markdown，Codex 作为 LLM 运行时与「研发搭档」编码 worker）
+> 调研日期：2026-12-01 ｜ 适用对象：SupaMec 数字分身（单个字节研发工程师，本地优先 TS 引擎 + SQLite + `~/.supamec/memory/` Markdown，Codex 作为 LLM 运行时与「研发搭档」编码 worker）
 > 范围：只覆盖**代码场景**记忆（编码工具、代码索引、代码知识图谱、Wiki 生成、从评审讨论中学习）。通用 Agent 记忆（Letta / Mem0 / Zep / GBrain 本体等）由另一份调研覆盖，本文不重复。
 > 标注约定：**【验证】** = 本次直接读取一手来源（官方文档 / 官方博客 / 开源源码 / arXiv / 本机文件）确认；**【推断】** = 基于验证事实的分析或设计判断，未经实测。GitHub star 数为 2026-12-01 通过 GitHub API 读取，仅作热度参考，项目自报 benchmark 未经独立复现。
 
@@ -25,7 +25,7 @@
 2. `knowledge.ts`：离线确定性兜底解析器（TS/JS/Py/Go/Swift/Rust 顶层符号 + Markdown 标题树），`readNodeAnchor` 读取**当前文件**的锚点行做"无向量精读"；SQLite `knowledge_sources/nodes/facts/links` + `knowledge_nodes_fts`（FTS5），`knowledge_facts` 已有 `valid_from/expired_at/superseded_by/trust_tier`。
 3. `pulse.ts` 四源研发脉搏：①本地 `~/.codex` 会话（v5 默认关闭）②本地 Git（分支/脏文件/diffstat/近 5 提交/推断 test·lint 命令）③bytedcli MR/Review/BITS ④白名单浏览器历史（SQL 层白名单）；v5.1 起不再静默自动入库仓库。
 4. `synthesizeCodingSoul` 用启发式拼出 ≤12 条 bullet，**整段覆盖** `CODING_SOUL.md` 的「四源研发脉搏提炼（自动更新）」节；`REPOS.md` 记仓库与会话绑定。
-5. **缺口**：锚点无 commit SHA / 内容哈希 → 代码改动后**静默读错行**；整源重摄（仅源级 `content_hash`）；无代码↔讨论边；CODING_SOUL 自动节是"活动快照"而非"风格/偏好"；无整合与淘汰；另外本机 `~/.codex/config.toml` 开启了 `memories`，而隔离的 `~/.aiu-spy/codex-home` 软链了该配置且已出现 `memories_1.sqlite` → 研发搭档可能在**另起一套影子记忆**【验证文件存在；是否实际生成内容为推断】。
+5. **缺口**：锚点无 commit SHA / 内容哈希 → 代码改动后**静默读错行**；整源重摄（仅源级 `content_hash`）；无代码↔讨论边；CODING_SOUL 自动节是"活动快照"而非"风格/偏好"；无整合与淘汰；另外本机 `~/.codex/config.toml` 开启了 `memories`，而隔离的 `~/.supamec/codex-home` 软链了该配置且已出现 `memories_1.sqlite` → 研发搭档可能在**另起一套影子记忆**【验证文件存在；是否实际生成内容为推断】。
 
 ---
 
@@ -181,7 +181,7 @@
 | PageIndex / LLM Wiki | —/—/△/—/— | 文档目录树 JSON / MD Wiki | 重建 | — | 节点/页/行级 | FinanceBench 98.7% |
 | Google Code Wiki / CodeWiki | ✔(Wiki)/△/△/—/— | 生成式 Wiki | **每次变更后重生成** | — | 小节链到文件/定义 | CodeWikiBench 68.79 vs 64.06 |
 | Graphify / codegraph / CBM / GitNexus | ✔✔/—/△(ADR)/—/— | 本地 SQLite/图库 | **hooks、FSEvents 去抖、重连对账、陈旧横幅** | △（CBM ADR、Graphify PR 影响） | 符号/调用路径/影响面 | CBM：83% vs 92% 质量、10× 省 token |
-| **aiu-spy 现状** | △(顶层符号)/△/△(domain_facts)/△/— | Wiki MD + tree.json + SQLite FTS | 整源 hash 重摄；无提交感知 | — | file:line（**会漂移**） | 尚无 |
+| **supamec 现状** | △(顶层符号)/△/△(domain_facts)/△/— | Wiki MD + tree.json + SQLite FTS | 整源 hash 重摄；无提交感知 | — | file:line（**会漂移**） | 尚无 |
 
 ---
 
@@ -218,10 +218,10 @@
 |---|---|---|---|---|---|---|---|
 | T1 | **结构索引** | 符号（qualname/kind/范围/体哈希）、调用/导入/测试边、`CO_CHANGES`、目录→模块映射 | tree-sitter（必选）、LSP/SCIP（按需） | SQLite `code_*` 表（每仓一份 `code/<repo>.db`，避免主库膨胀） | 否（UI 可视化可选） | 事件驱动增量，见 5.4 | 两者（定位、影响面） |
 | T2 | **所有权** | 我负责/参与的模块、接口、配置 Key；他人 owner | CODEOWNERS、我的 MR/评审历史、`git log` 作者占比、显式声明 | SQLite `code_edges(type=OWNS)` + 模块页 frontmatter | 是（页内展示） | 周级重算 + 显式声明即时 | 主动发现（watch set） |
-| T3 | **代码实体页**（GBrain 式） | Repo / Module / Contract（IDL 方法、HTTP 路由、PSM）/ ConfigKey（TCC）/ DataTable：Compiled Truth（职责、不变量、契约、坑、如何测试）+ Timeline（MR、决定、事故、讨论，追加不可改） | memory-ingest 升级版 + 整合 | `~/.aiu-spy/memory/code/<repo>/{_repo,modules/*,contracts/*}.md` + SQLite 镜像 | **是（主视图）** | 脏标记 + 夜间 Dreaming | 两者 |
+| T3 | **代码实体页**（GBrain 式） | Repo / Module / Contract（IDL 方法、HTTP 路由、PSM）/ ConfigKey（TCC）/ DataTable：Compiled Truth（职责、不变量、契约、坑、如何测试）+ Timeline（MR、决定、事故、讨论，追加不可改） | memory-ingest 升级版 + 整合 | `~/.supamec/memory/code/<repo>/{_repo,modules/*,contracts/*}.md` + SQLite 镜像 | **是（主视图）** | 脏标记 + 夜间 Dreaming | 两者 |
 | T4 | **决策记录**（ADR-lite） | 决定陈述、作用域（实体/路径/符号）、状态、决策人、理由、证据、被谁取代、关联 MR | 飞书群/文档/会议/Meego/MR 评审 | SQLite `code_decisions` 为真相源；渲染 `code/<repo>/decisions/<date>-<slug>.md`，实体页 Timeline 链接 | 是 | 状态机自动推进 + 显式取代，不按时间过期 | 两者（主动发现重点） |
 | T5 | **约定与评审经验** | 路径级规范、评审人常提意见、CI 已知 flaky、发布注意事项 | MR 评审评论（我收到的/我给出的）、用户纠正、Codex 失败经验 | 证据日志 SQLite `code_evidence`；晋升后写 `code/<repo>/conventions.md`（frontmatter `globs`） | 是 | 90 天无强化过期；用时校验 | 研发搭档为主 |
-| T6 | **个人编码偏好**（CODING_SOUL 重构） | 语言/框架习惯、错误处理风格、测试与验证习惯、命名、对 AI 产出常见改法 | 用户原话（引用）、用户对 Codex diff 的二次修改、用户写的评审意见 | `~/.aiu-spy/memory/CODING_SOUL.md`（每条带 `[source: …; added: …]`）；"四源活动快照"移到 Pulse 面板，不再写入记忆 | 是（可一键删） | 不自动过期；只经用户确认改写 | 研发搭档、草拟评审回复 |
+| T6 | **个人编码偏好**（CODING_SOUL 重构） | 语言/框架习惯、错误处理风格、测试与验证习惯、命名、对 AI 产出常见改法 | 用户原话（引用）、用户对 Codex diff 的二次修改、用户写的评审意见 | `~/.supamec/memory/CODING_SOUL.md`（每条带 `[source: …; added: …]`）；"四源活动快照"移到 Pulse 面板，不再写入记忆 | 是（可一键删） | 不自动过期；只经用户确认改写 | 研发搭档、草拟评审回复 |
 | T7 | **编码情节**（episodes） | 每次研发搭档任务：目标、改动文件、验证命令、失败与修复、用户反馈、结果 MR | Codex 线程（app-server 事件） | SQLite `code_episodes` + `code/_episodes/<id>.md`（Agent-only） | 否（可查） | 按 usage 选择保留（Codex Phase 2 规则） | 研发搭档 |
 | T8 | **流程技能** | 某仓如何跑测试、BITS 发布、PPE/泳道调试、日志排查 | 情节整合晋升、用户示范 | `engine/skills/` 或 `code/<repo>/skills/<name>/SKILL.md` | 是 | 失败即降级标记 | 研发搭档 |
 | T9 | **外部指针** | 仓库对应的 Meego 空间、BITS 流水线、Argos/日志面板、TCC 命名空间、相关飞书群 | 浏览器白名单历史、讨论、配置 | 实体页 frontmatter `refs:` | 是 | 链接失效检查 | 两者 |
@@ -232,7 +232,7 @@
 ### 5.3 存储布局
 
 ```text
-~/.aiu-spy/memory/
+~/.supamec/memory/
 ├── CODING_SOUL.md                  # T6 个人偏好（每条带 source/added）
 └── code/                           # 整个目录是 git 仓库（Dreaming 基线 + 回滚）
     ├── CODE_INDEX.md               # 入口：已授权仓库、我负责的模块、活跃决策、热点页面（≤200 行，常驻注入）
@@ -245,7 +245,7 @@
     │   └── skills/<name>/SKILL.md
     └── _episodes/<episode-id>.md   # Agent-only
 
-~/.aiu-spy/code-index/<repo-id>.db  # T1 结构索引（可随时删除重建）
+~/.supamec/code-index/<repo-id>.db  # T1 结构索引（可随时删除重建）
 spy.db（现有主库）新增：code_entities, code_aliases, code_claims, claim_citations,
                        code_decisions, discourse_events, code_mentions, code_evidence,
                        code_episodes, artifact_links
@@ -281,7 +281,7 @@ spy.db（现有主库）新增：code_entities, code_aliases, code_claims, claim
 
 | 层 | 对象 | 触发 | 动作 |
 |---|---|---|---|
-| L0 | 结构索引 T1 | ① 监听已授权仓库的 `.git/logs/HEAD`（reflog 追加可区分 commit/checkout/merge/rebase）与 `.git/HEAD`、工作区 FSEvents（去抖 2s）② 研发搭档 worktree 事件 ③ 引擎启动/重连时 `(size, mtime)`+内容哈希对账 ④ bytedcli 发现目标分支有新合入时，在 `~/.aiu-spy/repo-cache/` 的只读镜像上 `fetch` 后增量索引（不碰用户仓库） | 只重解析改动文件；按 `(repo, branch|worktree)` 维护叠加层（Augment 按分支思路）；零 LLM |
+| L0 | 结构索引 T1 | ① 监听已授权仓库的 `.git/logs/HEAD`（reflog 追加可区分 commit/checkout/merge/rebase）与 `.git/HEAD`、工作区 FSEvents（去抖 2s）② 研发搭档 worktree 事件 ③ 引擎启动/重连时 `(size, mtime)`+内容哈希对账 ④ bytedcli 发现目标分支有新合入时，在 `~/.supamec/repo-cache/` 的只读镜像上 `fetch` 后增量索引（不碰用户仓库） | 只重解析改动文件；按 `(repo, branch|worktree)` 维护叠加层（Augment 按分支思路）；零 LLM |
 | L1 | 代码锚 | **读时**（任何消费者读取 Claim 时） | 比对 `body_hash`：一致 → ok；不一致但 `symbol_id` 仍可在 HEAD 解析（含 `git log --follow` 改名）→ 更新锚点、`healed`、记 Timeline；找不到 → `stale`，回答中附 ⚠️ 并改为直接读源码（codegraph 横幅思路）；把 `verify_state` 回写 |
 | L2 | 实体页 T3 | 模块路径下累计改动行数/提交数超阈值；或有新决策/MR/事故事件 → 标脏 | 夜间 Dreaming 仅重写脏页的 Compiled Truth；Timeline 只追加 |
 | L3 | 约定/经验 T5、情节 T7 | 使用与校验 | 被成功使用且校验通过 → 强化（重置 90 天）；仅被检索不续命；`use_count` 排序进入上下文包（Copilot + Codex 规则） |
@@ -335,7 +335,7 @@ spy.db（现有主库）新增：code_entities, code_aliases, code_claims, claim
 1. **任务开始 → 上下文包**（通过 app-server `developerInstructions` 注入，不写入用户仓库）：以任务提及的文件/符号/实体为种子，在实体-符号图上跑个性化 PageRank（Aider 权重思路：任务提及 ×10、目标文件 ×50），在 token 预算内依次放入：相关 CODING_SOUL 条目 → 触及模块页的 Compiled Truth → 作用域相交的 `agreed/implementing` 决策 → `globs` 匹配的约定 → 同路径历史情节中的失败教训 → 测试/验证命令与相关 skill。每项带 `claim_id`。
 2. **任务中 → MCP 工具**（只读为主）：`code_memory.search(query, repo)`、`module_page(entity_id)`、`decisions_for(paths)`、`impact(symbol)`（T1 上下游 + CO_CHANGES）、`verify_claim(claim_id)`、`propose_learning(text, citations)`（只进证据日志，`agent_written`）。
 3. **任务后 → 写回**：情节抽取（Codex Phase 1 形状：目标/结果/改动文件/验证/失败）；比较"Codex 最终 diff"与"用户最终合入 diff"，差异作为偏好/约定候选（证据，不直接晋升）；该 MR 收到的评审评论进入 T5 证据日志（Augment capture→curate→load）。
-4. **与 Codex 原生 memories 的关系**【推断 + 建议】：对分身发起的线程设置 `ThreadMemoryMode=disabled`（或在隔离 `CODEX_HOME` 的配置中关闭 `generate_memories`），避免在 `~/.aiu-spy/codex-home` 形成不受门控的影子记忆；用户自己的 `~/.codex/memories*` 属于用户个人工具，经授权后最多只读作为证据来源。
+4. **与 Codex 原生 memories 的关系**【推断 + 建议】：对分身发起的线程设置 `ThreadMemoryMode=disabled`（或在隔离 `CODEX_HOME` 的配置中关闭 `generate_memories`），避免在 `~/.supamec/codex-home` 形成不受门控的影子记忆；用户自己的 `~/.codex/memories*` 属于用户个人工具，经授权后最多只读作为证据来源。
 5. **Worktree 一致性**：worktree 基于某 commit 创建，T1 以"基线索引 + worktree 改动叠加层"服务，确保 Codex 查询到的是 worktree 中的符号（Augment"分支切换后不能检索到不存在的符号"问题）。
 
 ### 5.8 写入门禁与安全

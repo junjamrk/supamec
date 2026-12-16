@@ -1,11 +1,12 @@
 import { createHash,randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
 import type { Lark } from '@byted/lark-chat-ops'
 import { z } from 'zod'
 import { matchesSourceMessage } from '../verified-message.ts'
 import { parseRef, type Change, type Conversation, type Participant, type Ref } from '../../domain.ts'
 import { WatchCursorExpired, type Link, type Page, type Probe, type UserSessionConnector } from '../../ports.ts'
 import { feishuRef, normalizeFeishuLive, normalizeFeishuRow } from './normalize.ts'
-import { PositionHistory } from './history.ts'
+import { PositionHistory, type PositionHistoryPersistence } from './history.ts'
 
 const id = z.string().regex(/^[1-9]\d*$/u)
 export const feedConfig = z.object({
@@ -36,13 +37,25 @@ export class FeishuReadConnector implements UserSessionConnector {
   private history: PositionHistory
   private lease: FeedLease
   private rooms: Set<string> | null
-  constructor(tenant:string, settings:Settings, client:FeedClient, lease:FeedLease, botIds:readonly string[] = [], pageSize = 100) {
+  constructor(
+    tenant: string,
+    settings: Settings,
+    client: FeedClient,
+    lease: FeedLease,
+    botIds: readonly string[] = [],
+    pageSize = 100,
+    persistence?: PositionHistoryPersistence | DatabaseSync,
+  ) {
     this.config = feedConfig.strict().parse(settings)
     this.rooms = settings.roomIds === 'all' ? null : new Set(settings.roomIds)
     this.context = { tenant, ownerId:settings.userId, botIds:new Set(botIds) }
     this.client = client
     this.lease = lease
-    this.history = new PositionHistory(client, this.context, pageSize)
+    const resolvedPersistence: PositionHistoryPersistence | undefined =
+      persistence && 'prepare' in persistence
+        ? { db: persistence, connectorId: `feishu:${tenant}:${settings.userId}` }
+        : persistence
+    this.history = new PositionHistory(client, this.context, pageSize, 5, resolvedPersistence)
     this.pageSize = pageSize
     this.grant = createHash('sha256').update(JSON.stringify([tenant,settings.region,settings.account,settings.userId,this.rooms ? [...this.rooms].sort() : 'all'])).digest('hex')
   }

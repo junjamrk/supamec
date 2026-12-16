@@ -1,9 +1,14 @@
 // Browser-safe response contracts. This module and its imports have no Node runtime dependencies.
 import { z } from 'zod'
 import {
-  conversationSchema, fieldsSchema, instantSchema, messageRefSchema, participantRefSchema, obligationSchema, observationErrorSchema,
+  conversationSchema, fieldsSchema, initiativeSchema, instantSchema, messageRefSchema, participantRefSchema, obligationSchema, observationErrorSchema,
   observationSchema, publicChangeSchema, streamSchema,
 } from './domain.ts'
+import {
+  WORKSPACE_MODES,
+  agentSpecHttpPatchSchema,
+  agentSpecHttpUpsertSchema,
+} from './harness/agent-spec.ts'
 import { gapSchema, linkSchema } from './ports.ts'
 
 export const personalFeedStatusResponse = z.object({sources:z.array(z.object({
@@ -168,7 +173,7 @@ export type DeskResponse = z.infer<typeof deskResponse>
 
 export const apiSandboxTierSchema = z.enum(['seatbelt_ro', 'seatbelt_rw', 'srt', 'microvm', 'ssh_remote'])
 export const apiSensitivitySchema = z.enum(['normal', 'l4', 'unknown'])
-export const apiWorkspaceModeSchema = z.enum(['inherit', 'worktree', 'remote'])
+export const apiWorkspaceModeSchema = z.enum(WORKSPACE_MODES)
 export const apiHarnessStateSchema = z.enum(['running', 'waiting', 'blocked', 'stopped'])
 export const apiDreamTriggerKindSchema = z.enum(['idle', 'session_end', 'nightly', 'manual'])
 
@@ -188,56 +193,9 @@ export const harnessCreateRunRequest = z.object({
   budget_tokens: z.number().int().min(0).optional(),
 }).strict()
 
-export const harnessUpsertSpecRequest = z.object({
-  spec_id: z.string().trim().min(1).optional(),
-  specId: z.string().trim().min(1).optional(),
-  name: z.string().trim().min(1).max(160),
-  role: z.string().trim().min(1).max(120),
-  runtime_id: z.string().trim().min(1).optional(),
-  runtimeId: z.string().trim().min(1).optional(),
-  model: z.string().trim().max(160).optional(),
-  sandbox_tier: apiSandboxTierSchema.optional(),
-  sandboxTier: apiSandboxTierSchema.optional(),
-  max_sensitivity: apiSensitivitySchema.optional(),
-  maxSensitivity: apiSensitivitySchema.optional(),
-  system_prompt: z.string().max(16_000).optional(),
-  systemPrompt: z.string().max(16_000).optional(),
-  tools: z.array(z.string().trim().min(1)).optional(),
-  tools_deny: z.array(z.string().trim().min(1)).optional(),
-  toolsDeny: z.array(z.string().trim().min(1)).optional(),
-  mcp_servers: z.array(z.unknown()).optional(),
-  mcpServers: z.array(z.unknown()).optional(),
-  skills: z.array(z.string().trim().min(1)).optional(),
-  triggers: z.array(z.unknown()).optional(),
-  daily_checkins: z.boolean().optional(),
-  dailyCheckins: z.boolean().optional(),
-}).strict().refine(
-  v => Boolean(v.runtime_id ?? v.runtimeId),
-  { message: 'runtime_id or runtimeId is required' },
-)
+export const harnessUpsertSpecRequest = agentSpecHttpUpsertSchema
 
-export const harnessPatchSpecRequest = z.object({
-  name: z.string().trim().min(1).max(160).optional(),
-  role: z.string().trim().min(1).max(120).optional(),
-  runtime_id: z.string().trim().min(1).optional(),
-  runtimeId: z.string().trim().min(1).optional(),
-  model: z.string().trim().max(160).optional(),
-  sandbox_tier: apiSandboxTierSchema.optional(),
-  sandboxTier: apiSandboxTierSchema.optional(),
-  max_sensitivity: apiSensitivitySchema.optional(),
-  maxSensitivity: apiSensitivitySchema.optional(),
-  system_prompt: z.string().max(16_000).optional(),
-  systemPrompt: z.string().max(16_000).optional(),
-  tools: z.array(z.string().trim().min(1)).optional(),
-  tools_deny: z.array(z.string().trim().min(1)).optional(),
-  toolsDeny: z.array(z.string().trim().min(1)).optional(),
-  mcp_servers: z.array(z.unknown()).optional(),
-  mcpServers: z.array(z.unknown()).optional(),
-  skills: z.array(z.string().trim().min(1)).optional(),
-  triggers: z.array(z.unknown()).optional(),
-  daily_checkins: z.boolean().optional(),
-  dailyCheckins: z.boolean().optional(),
-}).strict()
+export const harnessPatchSpecRequest = agentSpecHttpPatchSchema
 
 export const harnessAddAgentRequest = z.object({
   spec_id: z.string().trim().min(1).optional(),
@@ -508,17 +466,92 @@ export const routinePatchRequest = z.object({
 export const presenceUpdateRequest = z.object({
   front_app: z.string().trim().max(200).optional(),
   frontApp: z.string().trim().max(200).optional(),
+  focus: z.string().trim().max(200).optional(),
   idle_seconds: z.number().min(0).optional(),
   idleSeconds: z.number().min(0).optional(),
+  idle: z.number().min(0).optional(),
   locked: z.boolean().optional(),
   in_meeting: z.boolean().optional(),
   inMeeting: z.boolean().optional(),
   mic_active: z.boolean().optional(),
   micActive: z.boolean().optional(),
+  mic_busy: z.boolean().optional(),
+  micBusy: z.boolean().optional(),
+  charging: z.boolean().nullable().optional(),
+  on_ac_power: z.boolean().nullable().optional(),
+  onAcPower: z.boolean().nullable().optional(),
   can_notify: z.boolean().optional(),
   canNotify: z.boolean().optional(),
   can_notify_at: z.number().int().optional(),
   canNotifyAt: z.number().int().optional(),
   source: z.string().trim().max(80).optional(),
   ts: z.number().int().optional(),
+  updated_at: z.number().int().optional(),
+  updatedAt: z.number().int().optional(),
+}).strict()
+
+export type PresenceUpdatePayload = z.infer<typeof presenceUpdateRequest>
+
+export interface NormalizedApiPresenceSnapshot {
+  owner: string
+  frontApp: string
+  focus: string
+  inMeeting: boolean
+  micActive: boolean
+  charging: boolean | null
+  locked: boolean
+  idleSeconds: number
+  canNotify: boolean
+  canNotifyAt: number
+  updatedAt: number
+  source: 'state_probe' | 'osascript' | 'manual'
+}
+
+export function normalizeApiPresenceSnapshot(
+  owner: string,
+  raw: PresenceUpdatePayload,
+  nowMs = Date.now(),
+): NormalizedApiPresenceSnapshot {
+  const updatedAt = raw.updatedAt ?? raw.updated_at ?? raw.ts ?? nowMs
+  const canNotify = raw.canNotify ?? raw.can_notify ?? true
+  const canNotifyAt = raw.canNotifyAt ?? raw.can_notify_at ?? (canNotify ? updatedAt : 0)
+  const chargingRaw = raw.charging ?? raw.onAcPower ?? raw.on_ac_power
+  const source = raw.source === 'osascript' || raw.source === 'manual' ? raw.source : 'state_probe'
+  return {
+    owner,
+    frontApp: String(raw.frontApp ?? raw.front_app ?? '').trim(),
+    focus: String(raw.focus ?? '').trim(),
+    inMeeting: Boolean(raw.inMeeting ?? raw.in_meeting ?? false),
+    micActive: Boolean(raw.micActive ?? raw.mic_active ?? raw.micBusy ?? raw.mic_busy ?? false),
+    charging: typeof chargingRaw === 'boolean' ? chargingRaw : null,
+    locked: Boolean(raw.locked ?? false),
+    idleSeconds: Math.max(0, Number(raw.idleSeconds ?? raw.idle_seconds ?? raw.idle ?? 0) || 0),
+    canNotify: Boolean(canNotify),
+    canNotifyAt: Number.isFinite(canNotifyAt) ? Number(canNotifyAt) : 0,
+    updatedAt: Number.isFinite(updatedAt) ? Number(updatedAt) : nowMs,
+    source,
+  }
+}
+
+export const unifiedPolicyDialSetRequest = z.object({
+  scope_key: z.string().trim().min(1).optional(),
+  scopeKey: z.string().trim().min(1).optional(),
+  field: z.enum(['sendMode', 'initiative', 'allowAuto60s']),
+  value: z.union([initiativeSchema, z.string(), z.boolean()]),
+}).strict()
+
+export const proposalActionRequest = z.object({
+  action: z.enum(['confirm', 'dismiss', 'undo']),
+  reason: z.string().trim().max(500).optional(),
+}).strict()
+
+export const openLoopActionRequest = z.object({
+  action: z.enum(['done', 'snooze', 'ignore', 'reopen']),
+  until: z.string().optional(),
+  reason: z.string().trim().max(500).optional(),
+}).strict()
+
+export const pluginActionRequest = z.object({
+  id: z.string().trim().min(1).optional(),
+  enabled: z.boolean().optional(),
 }).strict()

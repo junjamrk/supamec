@@ -108,7 +108,7 @@ export function verifyCompiledTruthCitations(
 }
 
 /**
- * Git-Managed Markdown Entity Page Projector (`~/.aiu-spy/memory/`).
+ * Git-Managed Markdown Entity Page Projector (`~/.supamec/memory/`).
  *
  * - Projects SQLite entities, bi-temporal claims, open loops, and timelines into clean Markdown files
  *   browseable in Obsidian / VS Code / Neovim.
@@ -136,10 +136,10 @@ export class MemoryMarkdownProjector {
           ...process.env,
           GIT_CONFIG_NOSYSTEM: '1',
           GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_AUTHOR_NAME: 'AIU-SPY Brain',
-          GIT_AUTHOR_EMAIL: 'brain@aiu-spy.local',
-          GIT_COMMITTER_NAME: 'AIU-SPY Brain',
-          GIT_COMMITTER_EMAIL: 'brain@aiu-spy.local',
+          GIT_AUTHOR_NAME: 'SupaMec Brain',
+          GIT_AUTHOR_EMAIL: 'brain@supamec.local',
+          GIT_COMMITTER_NAME: 'SupaMec Brain',
+          GIT_COMMITTER_EMAIL: 'brain@supamec.local',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
       });

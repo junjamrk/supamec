@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { SystemClock } from '../clock.ts'
-import type { Freshness, Observation, ObservationError, Ref } from '../domain.ts'
-import type { Capability, Clock, EntityLookupRoute, ResponsibilityFact } from '../ports.ts'
+import type { Freshness, Obligation, Observation, ObservationError, Ref } from '../domain.ts'
+import type { Capability, Clock, EntityLookupRoute, ProjectedObligation, ResponsibilityFact } from '../ports.ts'
 import { commandFor, repoPattern, type Result, type Runner } from './commands.ts'
 import { readCommand } from './exec.ts'
 import { parseScmVersionKey, scmVersionKey, scmVersionPattern } from './keys.ts'
@@ -30,6 +30,8 @@ export interface ScmConfig {
   maxRepoIntervalSec?: number
   watchedRepoTtlMs?: number
   limits?: { timeoutMs: number, maxBytes: number }
+  aclScope?: 'shared' | 'owner'
+  schedulable?: boolean
 }
 
 interface ParsedScmVersion {
@@ -573,6 +575,8 @@ export class ScmAdapter implements Capability {
       name: scmCapabilityName,
       entityTypes: [scmEntityType],
       queries: [{ name: 'versions', intervalSec: baseIntervalSec, freshness: freshnessWindow(baseIntervalSec) }],
+      ...(config.aclScope !== undefined ? { aclScope: config.aclScope } : {}),
+      ...(config.schedulable !== undefined ? { schedulable: config.schedulable } : {}),
       get lookupRoutes(): EntityLookupRoute[] {
         return getRoutes()
       },
@@ -765,6 +769,26 @@ export class ScmAdapter implements Capability {
       resolutionScope: 'final-instance',
       conclusion: `${identifier} · 构建已取消`,
       conclusionEn: `${identifier} · Build canceled`,
+    }
+  }
+
+  projectObligation(entity: Observation, selfId: string, _prev?: Obligation | null): ProjectedObligation | null {
+    const fact = this.responsibility(entity)
+    if (!fact) return null
+    const triggerBy = typeof entity.fields.triggerBy === 'string' ? entity.fields.triggerBy : undefined
+    const effectivePhase =
+      triggerBy !== undefined && triggerBy === selfId && entity.fields.status === 'failed' && fact.phase === 'released'
+        ? 'pending_me'
+        : fact.phase
+    return {
+      ...fact,
+      phase: effectivePhase,
+      ...(effectivePhase === 'pending_me'
+        ? { direction: 'i_owe' as const }
+        : effectivePhase === 'waiting_other'
+          ? { direction: 'waiting_on' as const }
+          : {}),
+      entityKey: entity.entityKey,
     }
   }
 }

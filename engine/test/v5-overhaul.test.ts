@@ -60,7 +60,7 @@ import {
 import { FeishuMinutesPipeline } from '../src/voice/feishu-minutes.js';
 import type { CommandRunner, KnowledgeProgressEvent } from '../src/types.js';
 
-describe('AIU-SPY v5 Overhaul Verification', () => {
+describe('SupaMec v5 Overhaul Verification', () => {
   it('1. Isolates CODEX_HOME (auth.json/config.toml only) and surgically cleans polluted ~/.codex/sessions/', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'v5-codex-iso-'));
     try {
@@ -70,7 +70,7 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
       writeFileSync(join(fakeUserCodex, 'auth.json'), '{"tokens":{"access_token":"ok"}}', 'utf8');
       writeFileSync(join(fakeUserCodex, 'config.toml'), 'model = "gpt-5"\n', 'utf8');
 
-      // Write 1 real user project session and 2 polluted aiu-spy sessions
+      // Write 1 real user project session and 2 polluted supamec sessions
       const realSession = join(fakeUserCodex, 'sessions', '2026', '11', '29', 'rollout-real.jsonl');
       const polluted1 = join(fakeUserCodex, 'sessions', '2026', '11', '29', 'rollout-spy-1.jsonl');
       const polluted2 = join(fakeUserCodex, 'sessions', '2026', '11', '29', 'rollout-spy-2.jsonl');
@@ -81,12 +81,12 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
       );
       writeFileSync(
         polluted1,
-        '{"type":"session_meta","payload":{"id":"spy-1","cwd":"/Users/bytedance/.aiu-spy/ctx/twin-ws"}}\n',
+        '{"type":"session_meta","payload":{"id":"spy-1","cwd":"/Users/bytedance/.supamec/ctx/twin-ws"}}\n',
         'utf8',
       );
       writeFileSync(
         polluted2,
-        '{"type":"event","text":"<environment_context><cwd>/Users/bytedance/.aiu-spy/ctx</cwd></environment_context>"}\n',
+        '{"type":"event","text":"<environment_context><cwd>/Users/bytedance/.supamec/ctx</cwd></environment_context>"}\n',
         'utf8',
       );
 
@@ -429,7 +429,7 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
 
   it('4. Voice SAUC V3 framing & Official Feishu Meeting Minutes pipeline (vc +notes & minutes +upload)', async () => {
     // 4a. Official Volcengine SAUC V3 binary frame encoder/decoder check
-    const initFrame = buildVolcSaucFullClientRequest({ hotwords: ['AIU-SPY', 'bytedcli'], enableSpeakerInfo: true });
+    const initFrame = buildVolcSaucFullClientRequest({ hotwords: ['SupaMec', 'bytedcli'], enableSpeakerInfo: true });
     assert.equal(initFrame[0], 0x11);
     const audioFrame = buildVolcSaucAudioChunkFrame(Buffer.alloc(3200), true);
     assert.equal(audioFrame[1], 0x22);
@@ -2908,16 +2908,16 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
       const memory = new MemoryManager({ stateDir: tmp });
       const knowledge = new KnowledgeEngine({ stateDir: tmp, db, bus, memory, now });
 
-      // Create two fake local git work repos: alphabetically-first `aiu-harness-aiden` vs cited `dev_platform`
-      const aidenRepo = join(tmp, 'repos', 'aiu-harness-aiden');
+      // Create two fake local git work repos: alphabetically-first `supamec-harness-aiden` vs cited `dev_platform`
+      const aidenRepo = join(tmp, 'repos', 'supamec-harness-aiden');
       const devPlatformRepo = join(tmp, 'repos', 'dev_platform');
       mkdirSync(join(aidenRepo, '.git'), { recursive: true });
       mkdirSync(join(devPlatformRepo, '.git'), { recursive: true });
 
       db.upsertKnowledgeSource({
         id: 'ks_aiden_repo',
-        slug: 'aiu-harness-aiden',
-        title: 'aiu-harness-aiden',
+        slug: 'supamec-harness-aiden',
+        title: 'supamec-harness-aiden',
         source_kind: 'local_code',
         origin_input: aidenRepo,
         local_path: aidenRepo,
@@ -3049,7 +3049,7 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
       });
 
       // 13a. Simulate the exact historic broken state from screenshot:
-      // - Task has alphabetical `aiu-harness-aiden` first in `investigation_repos`, cites `dev_platform` in `evidence`
+      // - Task has alphabetical `supamec-harness-aiden` first in `investigation_repos`, cites `dev_platform` in `evidence`
       // - `autopilot_timeline` stuck at 1 dangling entry `🚀 Autopilot 正在自主排查...`
       // - Orphaned `codex:wt_autopilot-*` session unlinked from `investigation_report`
       db.upsertSession(
@@ -3072,7 +3072,7 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
           kind: 'codex',
           subkind: 'twin_worktree',
           title: '自动修复：保留 Lottie 的 ZIP 原包',
-          subtitle: 'aiu-harness-aiden · ghost/autopilot-99aabbcc-m0abc',
+          subtitle: 'supamec-harness-aiden · ghost/autopilot-99aabbcc-m0abc',
           metadata: {
             cwd: oldWrongWtDir,
             repo_path: aidenRepo,
@@ -3109,14 +3109,14 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
           },
         ],
         follow_up_plan: [],
-        investigation_repos: ['aiu-harness-aiden', 'dev_platform', 'ugflow-platform'],
+        investigation_repos: ['supamec-harness-aiden', 'dev_platform', 'ugflow-platform'],
         is_task: true,
         task_stage: 'working',
         autopilot_timeline: [
           {
             at: clockMs - 7_200_000,
             kind: 'investigate',
-            label: '🚀 Autopilot 正在自主排查、隔离区修复与 PPE 构包（主仓 aiu-harness-aiden）…',
+            label: '🚀 Autopilot 正在自主排查、隔离区修复与 PPE 构包（主仓 supamec-harness-aiden）…',
           },
         ],
         chain: [],
@@ -3145,7 +3145,7 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
       );
       assert.equal(healedMatter.autopilot_blocker?.kind, 'manual_decision');
 
-      // 13b. Resuming Autopilot MUST switch from wrong `aiu-harness-aiden` worktree to cited `dev_platform` worktree
+      // 13b. Resuming Autopilot MUST switch from wrong `supamec-harness-aiden` worktree to cited `dev_platform` worktree
       // AND persist `worktree_session_key` BEFORE Codex turn completes!
       clockMs += 10_000;
       inspectingMatterId = lottieId;
@@ -3155,7 +3155,7 @@ describe('AIU-SPY v5 Overhaul Verification', () => {
       assert.equal(
         createdWorktrees[0]?.repoPath,
         devPlatformRepo,
-        'Autopilot MUST create worktree on cited dev_platform, NOT alphabetical aiu-harness-aiden!',
+        'Autopilot MUST create worktree on cited dev_platform, NOT alphabetical supamec-harness-aiden!',
       );
       assert.ok(
         observedWtKeyDuringTurn?.startsWith('codex:wt_autopilot-'),

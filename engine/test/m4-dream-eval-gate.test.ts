@@ -8,7 +8,7 @@ import { TwinV1Service } from '../src/twin-v1/index.js';
 
 describe('M4 End-to-End Verification: 4-Layer Dream Consolidation, 90% Eval Gate Rollback & Morning Undo Regression', () => {
   it('1. L1 Micro-Dream, L2 Nightly Dream (commit + 3 fault-injection auto-rollbacks), Morning Undo -> Regression Eval & L3 Weekly Dream', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m4-dream-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m4-dream-'));
     const twin = new TwinV1Service({ stateDir: tmp });
 
     try {

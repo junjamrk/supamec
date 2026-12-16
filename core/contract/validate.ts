@@ -47,6 +47,7 @@ export interface VerdictContext {
   allowedKnowledgeRevisions?: ReadonlySet<string>
   allowedDecisionRefs?: ReadonlySet<string>
   extraBannedPhrases?: readonly string[]
+  allowedActionProtocols?: readonly string[]
 }
 
 type EntityAvailability = 'usable' | 'future' | 'stale'
@@ -90,11 +91,11 @@ export function validateVerdict(raw: unknown, context: VerdictContext): VerdictV
   const data = parsed.data
   const violations: VerdictViolation[] = []
 
-  if (data.action?.kind === 'open_link' && data.action.target !== undefined && !isSafeActionUrl(data.action.target)) {
+  if (data.action?.kind === 'open_link' && data.action.target !== undefined && !isSafeActionUrl(data.action.target, context.allowedActionProtocols)) {
     violations.push({
       code: 'invalid_schema',
       field: 'action.target',
-      detail: 'open_link target must be an https, http, or lark URL without whitespace or credentials',
+      detail: 'open_link target must use an allowed protocol (default https or http) without whitespace or credentials',
     })
   }
 

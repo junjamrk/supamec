@@ -67,7 +67,7 @@ async function invokeV1Api(
 
 describe('M3 End-to-End Verification: Resident Coding Partner, Meeting Advisor HUD & Proactive Briefings', () => {
   it('1. Resident Coding Partner: <=2.5k Context Pack, ThreadMemoryMode=disabled, terminal isolation, Clue linkage & Draft MR autonomy', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m3-dev-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m3-dev-'));
     const repoDir = join(tmp, 'sample-repo');
     mkdirSync(join(repoDir, '.git'), { recursive: true });
     mkdirSync(join(repoDir, 'src'), { recursive: true });
@@ -186,7 +186,7 @@ describe('M3 End-to-End Verification: Resident Coding Partner, Meeting Advisor H
   });
 
   it('2. Meeting Advisor + Proactive Briefings: Live HUD, Meeting Alert Suppression, Post-Meeting Loops/Clues & 3-Trigger Rhythm', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-m3-mtg-'));
+    const tmp = mkdtempSync(join(tmpdir(), 'smc-m3-mtg-'));
     const bus = new EventBus();
     const macAlerts: ClueRecordV1[] = [];
     const hudHints: MeetingHudHintV1[] = [];

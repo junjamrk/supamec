@@ -3,7 +3,7 @@ active_hours:
   p0_only_outside: true
   timezone: "Asia/Shanghai"
 feishu:
-  app_profile: aiu-spy
+  app_profile: supamec
   poll_interval_s: 20
   at_me_sweep_s: 120
   vip_feed_group: "VIP"

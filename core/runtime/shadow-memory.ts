@@ -6,10 +6,8 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
   renameSync,
   rmSync,
-  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -142,7 +140,7 @@ export function buildIsolatedCodexConfigToml(existingToml?: string): string {
   const base =
     existingToml && existingToml.trim().length > 0
       ? existingToml
-      : '# Managed by AIU-SPY (isolated CODEX_HOME; ~/.codex/config.toml is never symlinked or modified)\n'
+      : '# Managed by SupaMec (isolated CODEX_HOME; ~/.codex/config.toml is never symlinked or modified)\n'
 
   const withFeatures = updateTomlSection(base, 'features', [['memories', 'false']])
   return updateTomlSection(withFeatures, 'memories', [
@@ -288,41 +286,23 @@ export function materializeIsolatedCodexHome(opts: {
 } = {}): MaterializedCodexHomeResult {
   const sourceCodexHomeDir = resolve(opts.sourceCodexHomeDir ?? join(homedir(), '.codex'))
   const codexHomeDir = resolve(
-    opts.isolatedHomeDir ?? join(opts.stateDir ?? join(homedir(), '.aiu-spy'), 'codex-home'),
+    opts.isolatedHomeDir ?? join(opts.stateDir ?? join(homedir(), '.supamec'), 'codex-home'),
   )
   mkdirSync(codexHomeDir, { recursive: true, mode: 0o700 })
   mkdirSync(join(codexHomeDir, 'sessions'), { recursive: true, mode: 0o700 })
 
   const linkedFiles: string[] = []
   if (codexHomeDir !== sourceCodexHomeDir) {
-    const authSrc = join(sourceCodexHomeDir, 'auth.json')
+    // Secretless architecture: never symlink host ~/.codex/auth.json into isolated CODEX_HOME;
+    // unlink any legacy auth.json symlink so credentials flow strictly via EgressBroker proxy auth.
     const authDst = join(codexHomeDir, 'auth.json')
-    if (existsSync(authSrc)) {
-      try {
-        let shouldLink = true
-        try {
-          const st = lstatSync(authDst)
-          if (st.isSymbolicLink()) {
-            if (resolve(readlinkSync(authDst)) === authSrc) {
-              linkedFiles.push('auth.json')
-              shouldLink = false
-            } else {
-              unlinkSync(authDst)
-            }
-          } else {
-            linkedFiles.push('auth.json')
-            shouldLink = false
-          }
-        } catch {
-          // authDst does not exist
-        }
-        if (shouldLink) {
-          symlinkSync(authSrc, authDst)
-          linkedFiles.push('auth.json')
-        }
-      } catch {
-        // Best-effort symlink in restricted environments
+    try {
+      const st = lstatSync(authDst)
+      if (st.isSymbolicLink()) {
+        unlinkSync(authDst)
       }
+    } catch {
+      // authDst does not exist
     }
   }
 
@@ -366,32 +346,38 @@ export const SHADOW_MEMORY_ENV_ALLOWLIST: readonly string[] = [
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'NO_PROXY',
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
 ]
 
 const SHADOW_MEMORY_ALLOWED_KEYS = new Set<string>(SHADOW_MEMORY_ENV_ALLOWLIST)
 
 const SHADOW_MEMORY_STRIPPED_KEY_PATTERNS: readonly RegExp[] = [
-  /^AIU_CORE_TOKEN$/i,
-  /^AIU_GATEWAY_/i,
+  /^SUPAMEC_CORE_TOKEN$/i,
+  /^LOCAL_GATEWAY_/i,
   /^OPENAI_API_KEY$/i,
   /^ANTHROPIC_API_KEY$/i,
   /^SSH_AUTH_SOCK$/i,
-  /^X_AIU_TOKEN$/i,
-  /^AIU_API_TOKEN$/i,
-  /^AIU_VAULT_/i,
+  /^X_SUPAMEC_TOKEN$/i,
+  /^SUPAMEC_API_TOKEN$/i,
+  /^SUPAMEC_VAULT_/i,
   /^VAULT_/i,
   /^SUPERAGENT_VAULT_/i,
   /^KEYCHAIN_/i,
-  /^FEISHU_.*(?:SECRET|TOKEN|KEY|COOKIE)/i,
-  /^LARK_.*(?:SECRET|TOKEN|KEY|COOKIE)/i,
   /^TENANT_ACCESS_TOKEN$/i,
   /^USER_ACCESS_TOKEN$/i,
   /^APP_SECRET$/i,
-  /^AIU_PRIVATE_BRAIN/i,
+  /^SUPAMEC_PRIVATE_BRAIN/i,
   /^GITHUB_TOKEN$/i,
   /^GH_TOKEN$/i,
   /^AWS_/i,
+  /^[A-Z0-9_]+_(?:SECRET|TOKEN|API_KEY|COOKIE|PASSWORD|CREDENTIAL)$/i,
 ]
+
+const EXPLICIT_SCOPED_SESSION_TOKEN_KEYS = new Set<string>([
+  'SUPAMEC_SESSION_TOKEN',
+  'SUPAMEC_MCP_SESSION_TOKEN',
+])
 
 export function buildSanitizedEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -401,6 +387,7 @@ export function buildSanitizedEnv(
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
   }
+  const coreToken = typeof baseEnv.SUPAMEC_CORE_TOKEN === 'string' ? baseEnv.SUPAMEC_CORE_TOKEN.trim() : ''
   for (const [k, v] of Object.entries(baseEnv)) {
     if (typeof v !== 'string') continue
     if (!SHADOW_MEMORY_ALLOWED_KEYS.has(k)) continue
@@ -412,7 +399,11 @@ export function buildSanitizedEnv(
     if (v === undefined) {
       delete out[k]
     } else {
-      if (SHADOW_MEMORY_STRIPPED_KEY_PATTERNS.some((re) => re.test(k))) {
+      const isScopedSessionToken =
+        EXPLICIT_SCOPED_SESSION_TOKEN_KEYS.has(k.toUpperCase())
+        && v.trim().length > 0
+        && (!coreToken || v.trim() !== coreToken)
+      if (!isScopedSessionToken && SHADOW_MEMORY_STRIPPED_KEY_PATTERNS.some((re) => re.test(k))) {
         continue
       }
       if (/(?:^|[/\\])private-brain(?:[/\\]|$)/i.test(v)) {

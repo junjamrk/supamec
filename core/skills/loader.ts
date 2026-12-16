@@ -1,16 +1,53 @@
+import { spawnSync } from 'node:child_process'
 import {
   existsSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   watch,
+  writeFileSync,
   type FSWatcher,
 } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parse as parseYaml } from 'yaml'
-import type { SkillEntryLike, SkillLoaderPort } from '../chief/tools.ts'
+import { z } from 'zod'
+import {
+  buildSeatbeltProfile,
+  defaultBinaryResolver,
+  sanitizeChildEnv,
+} from '../runtime/sandbox.ts'
+import {
+  ToolPolicyBlockedError,
+  type RegisteredTool,
+  type SkillEntryLike,
+  type SkillLoaderPort,
+  type ToolExecutionContext,
+  type ToolRegistry,
+} from '../tools/registry.ts'
+
+const SKILLS_MODULE_DIR = import.meta.dirname ?? dirname(fileURLToPath(import.meta.url))
+
+let cachedSkillSeatbeltUsable: boolean | null = null
+
+function isSkillSeatbeltUsable(sandboxExecPath: string | null): sandboxExecPath is string {
+  if (!sandboxExecPath) return false
+  if (cachedSkillSeatbeltUsable !== null) return cachedSkillSeatbeltUsable
+  const probe = spawnSync(sandboxExecPath, ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (probe.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(probe.stderr ?? '')) {
+    cachedSkillSeatbeltUsable = false
+    return false
+  }
+  cachedSkillSeatbeltUsable = probe.status === 0
+  return cachedSkillSeatbeltUsable
+}
 
 export interface SkillSummary extends SkillEntryLike {
   readonly name: string
@@ -20,6 +57,9 @@ export interface SkillSummary extends SkillEntryLike {
   readonly dir: string
   readonly tags: readonly string[]
   readonly version?: string
+  readonly license?: string
+  readonly compatibility?: string
+  readonly metadata?: Readonly<Record<string, string>>
   readonly allowedTools?: readonly string[]
   readonly updatedAt: number
 }
@@ -119,14 +159,92 @@ export function defaultSkillRoots(opts: {
     roots.push({ dir: resolve(opts.workspaceDir, '.agents', 'skills'), layer: 'workspace' })
   }
   roots.push({
-    dir: resolve(opts.userSkillsDir ?? join(homedir(), '.aiu-spy', 'skills')),
+    dir: resolve(opts.userSkillsDir ?? join(homedir(), '.supamec', 'skills')),
     layer: 'user',
   })
   roots.push({
-    dir: resolve(opts.builtinPlaybooksDir ?? join(process.cwd(), 'core', 'harness', 'playbooks')),
+    dir: resolve(opts.builtinPlaybooksDir ?? join(SKILLS_MODULE_DIR, '..', 'harness', 'playbooks')),
     layer: 'builtin',
   })
   return roots
+}
+
+function splitAllowedToolsString(raw: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let parenDepth = 0
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    if (ch === '(') {
+      parenDepth += 1
+      current += ch
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1)
+      current += ch
+    } else if (parenDepth === 0 && /\s/u.test(ch)) {
+      if (current.trim()) out.push(current.trim())
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  if (current.trim()) out.push(current.trim())
+  return out
+}
+
+function parseAllowedToolsFrontmatter(frontmatter: Record<string, unknown>): string[] | undefined {
+  const raw = frontmatter['allowed-tools'] ?? frontmatter.allowedTools
+  if (Array.isArray(raw)) {
+    const items = raw.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map(t => t.trim())
+    return items.length > 0 ? items : []
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return []
+    return splitAllowedToolsString(trimmed)
+  }
+  return undefined
+}
+
+function parseMetadataFrontmatter(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v === null || v === undefined) continue
+    out[k] = typeof v === 'string' ? v : JSON.stringify(v)
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+export function matchesAllowedToolPattern(toolName: string, pattern: string): boolean {
+  const p = pattern.trim()
+  if (!p) return false
+  if (p === '*' || p === toolName) return true
+  if (p.endsWith('*')) {
+    return toolName.startsWith(p.slice(0, -1))
+  }
+  const parenIdx = p.indexOf('(')
+  if (parenIdx > 0 && p.endsWith(')')) {
+    const baseTool = p.slice(0, parenIdx).trim()
+    if (baseTool === toolName) return true
+    if ((baseTool === 'Bash' || baseTool === 'Shell') && (toolName === 'run_in_sandbox' || toolName === 'run_skill_script')) {
+      return true
+    }
+  }
+  return false
+}
+
+export function isToolAllowedByActiveSkills(
+  toolName: string,
+  activeSkills: readonly Pick<SkillSummary, 'allowedTools'>[],
+  baseAllowedTools?: readonly string[],
+): boolean {
+  if (baseAllowedTools && !baseAllowedTools.includes('*') && !baseAllowedTools.includes(toolName)) {
+    return false
+  }
+  const scoped = activeSkills.filter(s => s.allowedTools !== undefined)
+  if (scoped.length === 0) return true
+  return scoped.some(skill => (skill.allowedTools ?? []).some(pat => matchesAllowedToolPattern(toolName, pat)))
 }
 
 /**
@@ -202,12 +320,11 @@ export class SkillLoader implements SkillLoaderPort {
           const tags = Array.isArray(frontmatter.tags)
             ? frontmatter.tags.filter((t): t is string => typeof t === 'string')
             : []
-          const allowedTools = Array.isArray(frontmatter.allowedTools)
-            ? frontmatter.allowedTools.filter((t): t is string => typeof t === 'string')
-            : Array.isArray(frontmatter['allowed-tools'])
-              ? (frontmatter['allowed-tools'] as unknown[]).filter((t): t is string => typeof t === 'string')
-              : undefined
+          const allowedTools = parseAllowedToolsFrontmatter(frontmatter)
           const version = typeof frontmatter.version === 'string' ? frontmatter.version.trim() : undefined
+          const license = typeof frontmatter.license === 'string' ? frontmatter.license.trim() : undefined
+          const compatibility = typeof frontmatter.compatibility === 'string' ? frontmatter.compatibility.trim() : undefined
+          const metadata = parseMetadataFrontmatter(frontmatter.metadata)
 
           discovered.set(name, {
             name,
@@ -217,7 +334,10 @@ export class SkillLoader implements SkillLoaderPort {
             dir: dirname(skillFile),
             tags,
             ...(version ? { version } : {}),
-            ...(allowedTools ? { allowedTools } : {}),
+            ...(license ? { license } : {}),
+            ...(compatibility ? { compatibility } : {}),
+            ...(metadata ? { metadata } : {}),
+            ...(allowedTools !== undefined ? { allowedTools } : {}),
             updatedAt: Math.floor(st.mtimeMs),
           })
         } catch (err) {
@@ -341,33 +461,155 @@ export class SkillLoader implements SkillLoaderPort {
     }
   }
 
+  isToolAllowed(
+    toolName: string,
+    activeSkillNames: readonly string[],
+    baseAllowedTools?: readonly string[],
+  ): boolean {
+    const active = activeSkillNames
+      .map(name => this.index.get(name.trim()))
+      .filter((s): s is SkillSummary => Boolean(s))
+    return isToolAllowedByActiveSkills(toolName, active, baseAllowedTools)
+  }
+
+  runSkillScript(
+    name: string,
+    relPath: string,
+    opts: { args?: readonly string[]; timeoutMs?: number } = {},
+  ): {
+    ok: boolean
+    exitCode: number
+    stdout: string
+    stderr: string
+    relPath: string
+    sandbox: 'seatbelt' | 'env_only'
+  } {
+    const summary = this.index.get(name.trim())
+    if (!summary) {
+      throw new Error(`Unknown skill: ${name}`)
+    }
+    const safe = this.resolveSafeSkillPath(name, relPath)
+    if (!safe.relPath.startsWith('scripts/')) {
+      throw new Error(`Skill script must reside under scripts/: '${relPath}'`)
+    }
+    const st = statSync(safe.fullPath)
+    if (!st.isFile()) {
+      throw new Error(`Skill script is not a file: ${relPath}`)
+    }
+    const skillDirReal = realpathSync(summary.dir)
+    const timeoutMs = Math.max(500, Math.min(60_000, Math.floor(opts.timeoutMs ?? 15_000)))
+    const sandboxTmp = mkdtempSync(join(tmpdir(), 'smc-skill-sb-'))
+    try {
+      const env = {
+        ...sanitizeChildEnv({
+          baseEnv: process.env,
+          sessionTmpDir: sandboxTmp,
+          runtimeId: `skill:${summary.name}`,
+          tier: 'seatbelt_ro',
+        }),
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+      }
+      const isExecutable = (st.mode & 0o111) !== 0
+      const baseCmd = isExecutable ? safe.fullPath : '/bin/sh'
+      const baseArgs = isExecutable ? [...(opts.args ?? [])] : [safe.fullPath, ...(opts.args ?? [])]
+
+      const sandboxExec = defaultBinaryResolver('/usr/bin/sandbox-exec')
+      let execCmd = baseCmd
+      let execArgs = baseArgs
+      let sandboxMode: 'seatbelt' | 'env_only' = 'env_only'
+
+      if (isSkillSeatbeltUsable(sandboxExec)) {
+        const execRealDir = (() => {
+          try {
+            return dirname(realpathSync(process.execPath))
+          } catch {
+            return dirname(process.execPath)
+          }
+        })()
+        const profile = buildSeatbeltProfile({
+          extraAllowRead: [skillDirReal, dirname(process.execPath), execRealDir],
+          readOnly: true,
+          writableRoots: [],
+          sessionTmpDir: sandboxTmp,
+          allowNetwork: false,
+        })
+        const profilePath = join(sandboxTmp, 'skill.sb')
+        writeFileSync(profilePath, profile, 'utf8')
+        execCmd = sandboxExec
+        execArgs = ['-f', profilePath, baseCmd, ...baseArgs]
+        sandboxMode = 'seatbelt'
+      }
+
+      const res = spawnSync(execCmd, execArgs, {
+        cwd: skillDirReal,
+        env,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      const exitCode = res.status ?? (res.error ? 1 : 0)
+      return {
+        ok: exitCode === 0 && !res.error,
+        exitCode,
+        stdout: res.stdout ?? '',
+        stderr: res.error ? `${res.stderr ?? ''}\n${res.error.message}`.trim() : (res.stderr ?? ''),
+        relPath: safe.relPath,
+        sandbox: sandboxMode,
+      }
+    } finally {
+      rmSync(sandboxTmp, { recursive: true, force: true })
+    }
+  }
+
   startWatching(): void {
     if (this.closed) return
     this.stopWatching()
-    const watchDir = (dirPath: string) => {
+    const watchedPaths = new Set<string>()
+    const watchTree = (dirPath: string) => {
+      if (!existsSync(dirPath)) return
+      let realDir: string
       try {
-        const w = watch(dirPath, { persistent: false }, () => {
+        realDir = realpathSync(dirPath)
+      } catch {
+        return
+      }
+      if (watchedPaths.has(realDir)) return
+      watchedPaths.add(realDir)
+      try {
+        const w = watch(realDir, { persistent: false, recursive: true }, () => {
           this.scheduleReload()
         })
         w.on('error', err => this.onError?.(err))
         this.watchers.push(w)
-      } catch (err) {
-        this.onError?.(err)
+      } catch {
+        // Fallback when platform does not support recursive watch
+        try {
+          const w = watch(realDir, { persistent: false }, () => {
+            this.scheduleReload()
+          })
+          w.on('error', err => this.onError?.(err))
+          this.watchers.push(w)
+        } catch (err) {
+          this.onError?.(err)
+        }
+        try {
+          for (const entry of readdirSync(realDir, { withFileTypes: true })) {
+            if (entry.isDirectory() && !entry.name.startsWith('.')) {
+              watchTree(join(realDir, entry.name))
+            }
+          }
+        } catch (err) {
+          this.onError?.(err)
+        }
       }
     }
 
     for (const root of this.roots) {
       if (!existsSync(root.dir)) continue
-      watchDir(root.dir)
-      try {
-        for (const entry of readdirSync(root.dir, { withFileTypes: true })) {
-          if (entry.isDirectory()) {
-            watchDir(join(root.dir, entry.name))
-          }
-        }
-      } catch (err) {
-        this.onError?.(err)
-      }
+      watchTree(root.dir)
     }
   }
 
@@ -404,4 +646,122 @@ export class SkillLoader implements SkillLoaderPort {
     this.closed = true
     this.stopWatching()
   }
+}
+
+function resolveLoaderFromContext(
+  explicitLoader: SkillLoader | undefined,
+  ctx: ToolExecutionContext,
+): SkillLoaderPort {
+  if (explicitLoader) return explicitLoader
+  if (ctx.skillLoader) return ctx.skillLoader
+  throw new Error('SkillLoader is not configured on this host')
+}
+
+export function createSkillTools(loader?: SkillLoader): RegisteredTool[] {
+  const readSkillTool: RegisteredTool<{ name?: string; action?: 'read' | 'list' }, unknown> = {
+    name: 'read_skill',
+    description: 'List installed SKILL.md playbooks or activate a skill by name (L1/L2 progressive disclosure).',
+    readOnly: true,
+    replay: 'safe',
+    toolKind: 'read',
+    source: 'skill',
+    inputSchema: z.object({
+      name: z.string().trim().min(1).max(160).optional(),
+      action: z.enum(['read', 'list']).optional(),
+    }).strict(),
+    async execute(input, ctx) {
+      const activeLoader = resolveLoaderFromContext(loader, ctx)
+      if (input.action === 'list' || !input.name) {
+        const skills = await (activeLoader.listSkills?.() ?? [])
+        return { ok: true, count: skills.length, skills }
+      }
+      const loaded = await (activeLoader.readSkill?.(input.name) ?? activeLoader.getSkill?.(input.name) ?? null)
+      if (!loaded) {
+        return { ok: false, error: `Skill not found: ${input.name}` }
+      }
+      if (typeof loaded === 'string') {
+        return { ok: true, skill: { name: input.name, content: loaded } }
+      }
+      return { ok: true, skill: loaded }
+    },
+  }
+
+  const readSkillReferenceTool: RegisteredTool<{ name: string; relPath: string }, unknown> = {
+    name: 'read_skill_reference',
+    description: 'Read a reference/template file inside an activated skill directory (L3 disclosure with traversal guard).',
+    readOnly: true,
+    replay: 'safe',
+    toolKind: 'read',
+    source: 'skill',
+    inputSchema: z.object({
+      name: z.string().trim().min(1).max(160),
+      relPath: z.string().trim().min(1).max(400),
+    }).strict(),
+    execute(input, ctx) {
+      const activeLoader = resolveLoaderFromContext(loader, ctx) as SkillLoader
+      if (typeof activeLoader.readSkillReference !== 'function') {
+        throw new Error('SkillLoader.readSkillReference is not available on this host')
+      }
+      return { ok: true, ...activeLoader.readSkillReference(input.name, input.relPath) }
+    },
+  }
+
+  const runSkillScriptTool: RegisteredTool<{
+    name: string
+    relPath: string
+    args?: string[]
+    timeoutMs?: number
+  }, unknown> = {
+    name: 'run_skill_script',
+    description: 'Execute a script under <skillDir>/scripts/ inside a read-only no-network Seatbelt sandbox and return stdout/stderr.',
+    readOnly: false,
+    replay: 'unsafe',
+    toolKind: 'exec',
+    source: 'skill',
+    inputSchema: z.object({
+      name: z.string().trim().min(1).max(160),
+      relPath: z.string().trim().min(1).max(400),
+      args: z.array(z.string()).max(32).optional(),
+      timeoutMs: z.number().int().min(500).max(60_000).optional(),
+    }).strict(),
+    execute(input, ctx) {
+      if (ctx.policyGate) {
+        const verdict = ctx.policyGate.evaluateToolCall({
+          owner: ctx.owner,
+          tool: 'run_skill_script',
+          args: input as unknown as Record<string, unknown>,
+          toolKind: 'exec',
+          taintTags: ctx.taintTags,
+        })
+        if (verdict.decision !== 'always_allow') {
+          const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
+          throw new ToolPolicyBlockedError(code, 'run_skill_script', verdict.reason)
+        }
+      }
+      const activeLoader = resolveLoaderFromContext(loader, ctx) as SkillLoader
+      if (typeof activeLoader.runSkillScript !== 'function') {
+        throw new Error('SkillLoader.runSkillScript is not available on this host')
+      }
+      return activeLoader.runSkillScript(input.name, input.relPath, {
+        args: input.args,
+        timeoutMs: input.timeoutMs,
+      })
+    },
+  }
+
+  return [
+    readSkillTool as RegisteredTool,
+    readSkillReferenceTool as RegisteredTool,
+    runSkillScriptTool as RegisteredTool,
+  ]
+}
+
+export function registerSkillTools(
+  registry: ToolRegistry,
+  loader?: SkillLoader,
+  opts: { replace?: boolean } = {},
+): RegisteredTool[] {
+  const tools = createSkillTools(loader)
+  registry.registerMany(tools, opts)
+  return tools
 }

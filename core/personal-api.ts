@@ -61,7 +61,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
-  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-aiu-token'], access.token)) {
+  if (!localHost || (port && Number(localHost[1] ?? 80) !== port) || !authenticated(req.headers['x-supamec-token'], access.token)) {
     if (ledgerRequest) respond(res,404,{error:'Not found'})
     else respond(res,403,{error:'Forbidden'})
     return true

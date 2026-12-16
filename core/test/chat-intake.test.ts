@@ -104,7 +104,7 @@ it('validates scoped human anchors, excludes redirected group replies and resolv
   const wrong={...l,id:msg('15'),replyTo:l.id,text:'已核对周报'}
   assert.equal(accepted(scope,'a','model','group',[l,wrong],[],[],[verdict(l,'request','核对周报'),verdict(wrong,'resolution','已核对周报',l.id)]).length,1)
 })
-it('classifies a cardless request from the signed-in chat, keeps a promise open and verifies the completion in Pachat',async t=>{
+it('classifies a cardless request from the signed-in chat, keeps a promise open and verifies the completion in SupaMec',async t=>{
   const request=await loopbackClient(t),base=mkdtempSync(join(tmpdir(),'owner-chat-')),clock=new VirtualClock(start)
   const config={owner,tenant,profile:'fixture',appId:'app',openId:'ou_owner',stateDirectory:base,port:0,
     larkx:{account:'fixture',region:'feishu',userId:me,roomIds:[room,group],home:'/unused',python:'/unused'},
@@ -158,7 +158,7 @@ it('classifies a cardless request from the signed-in chat, keeps a promise open 
   // The account already has an independently populated v19 archive when classification is first enabled.
   let host=open(false),url=await host.start()
   t.after(async()=>{await host.stop();rmSync(base,{force:true,recursive:true})})
-  const get=(path:string)=>request(url+path,{headers:{'X-AIU-Token':token}})
+  const get=(path:string)=>request(url+path,{headers:{'X-SupaMec-Token':token}})
   const ledger=async()=>personalLedgerResponse.parse(await(await get('/api/ledger')).json())
   async function settled(){for(let i=0;i<300;i++){
     await new Promise<void>(r=>setImmediate(r));await clock.advanceBy(0)
@@ -166,9 +166,9 @@ it('classifies a cardless request from the signed-in chat, keeps a promise open 
   }assert.fail('Feed did not settle')}
   async function emit(row:Msg){rows.push(row);assert.ok(post);post({messageId:row.msg_id,chatId:row.chat_id,senderId:row.from_id,
     direction:row.from_id===me?'out':'in',text:row.content,type:'TEXT',position:row.position});await settled()}
-  const gallery=process.env.PACHAT_CHAT_INTAKE_GALLERY,pics=process.env.PACHAT_CHAT_INTAKE_PICTURES
+  const gallery=process.env.SUPAMEC_CHAT_INTAKE_GALLERY,pics=process.env.SUPAMEC_CHAT_INTAKE_PICTURES
   async function native(mode:string){if(gallery && pics){mkdirSync(pics,{recursive:true});await promisify(execFile)(gallery,[pics,mode,url],{
-    env:{...process.env,PACHAT_FIXTURE_TOKEN:token},timeout:60_000})}}
+    env:{...process.env,SUPAMEC_FIXTURE_TOKEN:token},timeout:60_000})}}
   await settled()
   await host.stop()
   const upgrade=new DatabaseSync(join(base,readdirSync(base)[0]!,'approvals.sqlite'))

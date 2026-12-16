@@ -168,7 +168,7 @@ export function queryWhitelistedBrowserHistory(
 
   for (const src of sources) {
     if (!existsSync(src.path)) continue;
-    const tmpCopy = join(tmpdir(), `aiu-spy-hist-${randomUUID().slice(0, 10)}.sqlite`);
+    const tmpCopy = join(tmpdir(), `supamec-hist-${randomUUID().slice(0, 10)}.sqlite`);
     const tmpWal = `${tmpCopy}-wal`;
     const tmpShm = `${tmpCopy}-shm`;
     let sqlite: DatabaseSync | null = null;
@@ -271,7 +271,7 @@ export interface EngineeringPulseOptions {
   getServices?: () => ServiceConfig[];
   browserHistorySources?: Array<{ path: string; browser: BrowserDocPulseItem['browser'] }>;
   bytedCliBin?: string;
-  /** v5 default `false`: do NOT mirror `~/.codex/sessions/` into `aiu-spy` sessions table. */
+  /** v5 default `false`: do NOT mirror `~/.codex/sessions/` into `supamec` sessions table. */
   syncLocalCodexSessions?: boolean;
   /** v5 default `false`: never silently auto-ingest local Git repos without explicit user opt-in. */
   enableAutoRepoLearn?: boolean;
@@ -347,7 +347,7 @@ export class EngineeringPulseService {
     const degraded: string[] = [];
 
     // 1. Source 1: Local `~/.codex` sessions — disabled by default in v5 so we never mirror or clutter
-    //    the user's personal Codex App history into `aiu-spy`.
+    //    the user's personal Codex App history into `supamec`.
     let codexThreads: CodexThreadSummary[] = [];
     if (this.appServer && this.syncLocalCodexSessions) {
       try {

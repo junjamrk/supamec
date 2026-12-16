@@ -1,4 +1,4 @@
-# aiu-spy v2 研究对抗性评审报告（Carbon Review）
+# supamec v2 研究对抗性评审报告（Carbon Review）
 
 - **评审结论**：`ISSUES`（核心方向与 Event Sourcing + Freshness 骨架成立，但三份研究稿之间及与 Settled Decisions 存在 **10 处结构性矛盾**、**7 项外部规范 / 本地 CLI 事实错误** 与 **7 个会导致实现卡死的规范缺口**，进入编码前必须按 §4 的统一最小契约收敛）。
 - **评审范围**：`docs/research/memory-architecture.md`、`docs/research/source-protocol.md`、`docs/research/triage-ux.md`（提交 `d242f8a`）。

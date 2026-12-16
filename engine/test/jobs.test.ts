@@ -128,7 +128,7 @@ function createHermeticCommandRunner(): CommandRunner {
 }
 
 function createTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), `aiu-spy-${prefix}-`));
+  return mkdtempSync(join(tmpdir(), `supamec-${prefix}-`));
 }
 
 function createTempGitRepo(rootDir: string, files: Record<string, string>, name = 'repo'): string {
@@ -210,7 +210,7 @@ function makeBaseTriggers(): TriggersConfig {
   return {
     active_hours: { workday: '09:00-21:00', p0_only_outside: true, timezone: 'Asia/Shanghai' },
     feishu: {
-      app_profile: 'aiu-spy',
+      app_profile: 'supamec',
       self_user_id: 'ou_me',
       poll_interval_s: 20,
       at_me_sweep_s: 120,
@@ -1870,10 +1870,10 @@ test('S5 SpecJobRunner handles 2 tickets in 1 repo sequentially, 2 tickets acros
       const seenInvocations: Array<{ cmd: string; args: string[] }> = [];
       const vendorDir = join(tmp, 'fake-vendor');
       mkdirSync(join(vendorDir, 'meego'), { recursive: true });
-      mkdirSync(join(vendorDir, 'task-ops/skills/aiu-task-operations/scripts'), { recursive: true });
+      mkdirSync(join(vendorDir, 'task-ops/skills/task-operations/scripts'), { recursive: true });
       writeFileSync(join(vendorDir, 'meego/fetch_meego_context.py'), '# stub\n');
       writeFileSync(join(vendorDir, 'meego/gather_facts.py'), '# stub\n');
-      writeFileSync(join(vendorDir, 'task-ops/skills/aiu-task-operations/scripts/dispatch.mjs'), '// stub\n');
+      writeFileSync(join(vendorDir, 'task-ops/skills/task-operations/scripts/dispatch.mjs'), '// stub\n');
 
       const probeCmd: CommandRunner = {
         async run(c, a) {
@@ -2973,8 +2973,8 @@ test('Round 2 SpecJobRunner rejects unknown ticket.service_id and resumes via on
     {
       const store = new InMemoryCardStore();
       const jobsDb = new Map<string, JobRecord>();
-      const realVendorDir = resolve(process.cwd(), 'vendor', 'aiu');
-      assert.equal(existsSync(join(realVendorDir, 'task-ops/skills/aiu-task-operations/scripts/dispatch.mjs')), true);
+      const realVendorDir = resolve(process.cwd(), 'vendor', 'integrations');
+      assert.equal(existsSync(join(realVendorDir, 'task-ops/skills/task-operations/scripts/dispatch.mjs')), true);
 
       let ticketIdx = 0;
       const runner = new SpecJobRunner({
@@ -3212,10 +3212,10 @@ test('Round 2 FeishuSensor paginates +chat-list with --profile, breaks same-ms t
     },
   });
 
-  // Poll 1: visits BOTH pages of +chat-list with `--profile aiu-spy`
+  // Poll 1: visits BOTH pages of +chat-list with `--profile supamec`
   const p1 = await sensor.pollChats();
   assert.equal(p1.chatsChecked, 2, 'must traverse page 2 via --page-token');
-  assert.ok(cliArgsSeen.every((a) => a.includes('--profile') && a.includes('aiu-spy')), 'every lark-cli call must pass --profile');
+  assert.ok(cliArgsSeen.every((a) => a.includes('--profile') && a.includes('supamec')), 'every lark-cli call must pass --profile');
 
   // Contiguous cursor on oc_p2 MUST stop at om_g1, NOT advance to om_g3!
   assert.deepEqual(JSON.parse(cursors.get('feishu:chat:oc_p2') ?? '{}'), {
@@ -17217,7 +17217,7 @@ test('Round 32: blocks Markdown Error prose, 0/No alerts resolved, English Error
 });
 
 test('Round 33: blocks No active incidents resolved, pre-R32 SQLite migration regression, out-of-order group_wait P0 downgrade, empty Error newline capture, multi-page @me loss, and failed triage @me cursor skip', async () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r33-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'supamec-r33-'));
   try {
     const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
     const { parseSocAlertMessage, FeishuSensor } = await import('../src/sensors/feishu.js');
@@ -17618,7 +17618,7 @@ test('Round 33: blocks No active incidents resolved, pre-R32 SQLite migration re
 });
 
 test('Round 34: blocks No active incidents in us-east-1 resolved, R32 nonzero watermark & pre-R32 P0 payload loss on upgrade, P0 cooldown suppression, unmatched-repo & fetch-error P0 interrupt drop, errorless RESOLVED@300 before FIRING@200, expired chat page token stall, and 21-page @me triage postponement', async () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r34-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'supamec-r34-'));
   try {
     const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
     const { parseSocAlertMessage, FeishuSensor } = await import('../src/sensors/feishu.js');
@@ -18074,7 +18074,7 @@ test('Round 34: blocks No active incidents in us-east-1 resolved, R32 nonzero wa
 });
 
 test('Round 35: blocks or/dotted-host No active ... resolved, reopens R32 false recovery on upgrade, preserves mid-flight P0 promotion, sends fresh interrupt on 2nd outage & retries 503 on tick, filters rejected P0 across restart, tolerates directory runbook, polls muted SOC chats, delivers page-1 P0 during 61-page drain, and records spontaneous ear exit 2 partialCapture', async () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r35-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'supamec-r35-'));
   try {
     const { defaultTriggersConfig, defaultReposConfig } = await import('../src/config.js');
     const { parseSocAlertMessage, FeishuSensor } = await import('../src/sensors/feishu.js');
@@ -21965,7 +21965,7 @@ test('Round 42: all 22 P0/P1 adversarial review findings (42-P0-01..09 & 42-P1-0
   const { CardStore, computeFeishuRenderSignature } = await import('../src/cards.js');
   const { TriggersConfigSchema, ReposConfigSchema } = await import('../src/config.js');
   const { createSpyRuntime } = await import('../src/main.js');
-  const tmp = mkdtempSync(join(tmpdir(), 'aiu-spy-r42-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'supamec-r42-'));
   try {
     const defaultTriggers = TriggersConfigSchema.parse({});
     // 1. 42-P0-03, 42-P1-01 & 42-P0-06: SOC grammar (infinitival `yet to be resolved` vs `with no customer impact`) + delimiter-escaped fingerprint!

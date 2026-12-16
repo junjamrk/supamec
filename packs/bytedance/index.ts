@@ -16,6 +16,7 @@ import {
 } from '../../core/adapters/sources-bundle.ts'
 import type { McpShapeTool } from '../../core/chief/tools.ts'
 import { builtinRecognizers } from '../../core/derive/recognizers/builtin.ts'
+import { createDefaultCodebaseCliTransport, createGitForgeChannelWriters, type GitForgeTransport } from '../coding/git-forge.ts'
 import type { ScenarioPack } from '../types.ts'
 
 export {
@@ -33,6 +34,30 @@ export {
   SecurityFdeAdapter,
   securityFdeSource,
 }
+
+export const INTERNAL_DOMAIN_EXCLUSIONS: readonly string[] = [
+  '*.feishu-boe.cn',
+  '*.feishu-pre.cn',
+  '*.larkoffice-boe.com',
+  '*.lark-internal.net',
+  '*.bytedance.net',
+  '*.byted.org',
+]
+
+export const BYTEDANCE_MODEL_PRESETS = {
+  defaultModel: 'Aiden/pro-gpt-6-astra',
+  triageModel: 'Aiden/ark-deepseek-v4.1-flash-1017',
+  catalog: [
+    'Aiden/pro-gpt-6.1-sol',
+    'Aiden/pro-gpt-6-astra',
+    'Aiden/PRO-GPT-6-Astra',
+    'Aiden/PRO-GPT-5.6-SOL',
+    'Aiden/gpt-6-astra',
+    'Aiden/ark-deepseek-v4.1-flash-1017',
+    'Aiden/Doubao-Seed-2.1-turbo',
+    'Aiden/deepseek-v3',
+  ],
+} as const
 
 const BYTEDANCE_READ_OPS: readonly Operation[] = [
   'bpmList',
@@ -91,76 +116,121 @@ export function createBytedancePackTools(): readonly McpShapeTool[] {
   return [describeReadOp as McpShapeTool]
 }
 
-export const bytedancePack: ScenarioPack = {
-  id: 'bytedance',
-  displayName: 'ByteDance Enterprise Suite Pack',
-  version: '3.0.0',
-  description: 'Wraps ByteDance BPM, Security FDE, Oncall, SCM, Codebase MR adapters and all built-in enterprise card recognizers.',
-  channels: [
-    {
-      channelId: 'codebase_mr',
-      kind: 'git_forge',
-      displayName: 'Codebase MR',
-      requiresRedlineCheck: true,
+export function createBytedancePack(opts?: { codebaseTransport?: GitForgeTransport }): ScenarioPack {
+  const codebaseWriters = createGitForgeChannelWriters({
+    codebaseTransport: opts?.codebaseTransport ?? createDefaultCodebaseCliTransport(),
+  }).filter(w => w.channelId === 'codebase_mr')
+
+  return {
+    id: 'bytedance',
+    displayName: 'ByteDance Enterprise Suite Pack',
+    version: '4.0.0',
+    description: 'Wraps ByteDance BPM, Security FDE, Oncall, SCM, Codebase MR adapters, internal domain exclusions, Aiden model presets, and built-in enterprise card recognizers.',
+    channels: [
+      {
+        channelId: 'codebase_mr',
+        kind: 'git_forge',
+        displayName: 'Codebase MR',
+        requiresRedlineCheck: true,
+      },
+    ],
+    channelWriters: codebaseWriters,
+    categories: [
+      { id: 'approval', label: 'BPM Approval', description: 'BPM and UAMS approval tickets' },
+      { id: 'security', label: 'Security FDE / ByteSOC', description: 'Delivery and security risk items' },
+      { id: 'oncall', label: 'Oncall', description: 'ByteOncall flows and alerts' },
+      { id: 'build', label: 'SCM Build / Release', description: 'SCM builds and version releases' },
+      { id: 'mr', label: 'Codebase MR', description: 'Codebase merge requests and Argus autofix cards' },
+    ],
+    commands: BYTEDANCE_READ_OPS.map(op => ({
+      id: op,
+      description: describe(op),
+      readOnly: true,
+      operation: op,
+    })),
+    recognizers: builtinRecognizers,
+    capabilities: [
+      {
+        id: bpmCapabilityName,
+        entityTypes: ['bpm.ticket'],
+        source: installedSources.find(s => s.name === bpmCapabilityName),
+        create: (clock, capOpts) => new BpmAdapter({ selfIds: (capOpts?.selfIds as string[]) ?? [] }, clock),
+      },
+      {
+        id: securityFdeCapabilityName,
+        entityTypes: ['security.fde.risk'],
+        source: installedSources.find(s => s.name === securityFdeCapabilityName),
+        create: (clock, capOpts) => new SecurityFdeAdapter({ clock, ...(capOpts ?? {}) }),
+      },
+      {
+        id: oncallCapabilityName,
+        entityTypes: ['oncall.flow'],
+        source: installedSources.find(s => s.name === oncallCapabilityName),
+        create: (clock, capOpts) => new OncallAdapter({ clock, ...(capOpts ?? {}) }),
+      },
+      {
+        id: scmCapabilityName,
+        entityTypes: ['scm.version'],
+        source: installedSources.find(s => s.name === scmCapabilityName),
+        create: (clock, capOpts) => new ScmAdapter({
+          repositories: (capOpts?.repositories as string[]) ?? [],
+          selfIds: (capOpts?.selfIds as string[]) ?? [],
+        }, clock),
+      },
+      {
+        id: mrName,
+        entityTypes: [mrType],
+        source: installedSources.find(s => s.name === mrName),
+      },
+    ],
+    connectors: [],
+    tools: createBytedancePackTools(),
+    agentPresets: [
+      {
+        specId: 'bytedance-mr-reviewer',
+        name: 'Codebase MR & Oncall Reviewer',
+        role: 'reviewer',
+        runtimeId: 'internal',
+        model: BYTEDANCE_MODEL_PRESETS.defaultModel,
+        sandboxTier: 'seatbelt_ro',
+        maxSensitivity: 'normal',
+        workspaceMode: 'inherit',
+        workspacePermission: 'read_only',
+        memoryScope: 'work',
+        sendMode: 'strict',
+        effort: 'medium',
+        systemPrompt: 'Inspect ByteDance BPM, Oncall, Security FDE, and Codebase MR items using read-only bytedcli grammars and route writes behind R3 approval.',
+        tools: ['bytedance_describe_read_command', 'get_entity_status', 'list_obligations'],
+      },
+    ],
+    routines: [
+      {
+        routineId: 'bytedance.sla_due',
+        kind: 'sla_due',
+        title: 'Track BPM, Security FDE, and Codebase MR review SLAs',
+        scheduleExpr: '*/20 * * * *',
+        match: { source: 'bytedance', category: 'mr' },
+        agentSpecId: 'bytedance-mr-reviewer',
+        enabled: true,
+      },
+    ],
+    policyDefaults: {
+      isolatedDomainExclusions: INTERNAL_DOMAIN_EXCLUSIONS,
+      modelPresets: BYTEDANCE_MODEL_PRESETS,
     },
-  ],
-  categories: [
-    { id: 'approval', label: 'BPM Approval', description: 'BPM and UAMS approval tickets' },
-    { id: 'security', label: 'Security FDE / ByteSOC', description: 'Delivery and security risk items' },
-    { id: 'oncall', label: 'Oncall', description: 'ByteOncall flows and alerts' },
-    { id: 'build', label: 'SCM Build / Release', description: 'SCM builds and version releases' },
-    { id: 'mr', label: 'Codebase MR', description: 'Codebase merge requests and Argus autofix cards' },
-  ],
-  commands: BYTEDANCE_READ_OPS.map(op => ({
-    id: op,
-    description: describe(op),
-    readOnly: true,
-    operation: op,
-  })),
-  recognizers: builtinRecognizers,
-  capabilities: [
-    {
-      id: bpmCapabilityName,
-      entityTypes: ['bpm.ticket'],
-      source: installedSources.find(s => s.name === bpmCapabilityName),
-      create: (clock, opts) => new BpmAdapter({ selfIds: (opts?.selfIds as string[]) ?? [] }, clock),
+    uiPanels: [
+      { id: 'bytedance.enterprise', title: 'ByteDance Enterprise', route: '/bytedance/ops', order: 15 },
+    ],
+    uiLabels: {
+      'pack.bytedance.name': 'ByteDance Enterprise',
+      'category.approval': 'BPM 审批',
+      'category.security': '安全风险',
+      'category.oncall': 'Oncall 工单',
+      'category.build': 'SCM 构建',
+      'category.mr': 'Codebase MR',
+      'channel.codebase_mr': 'Codebase MR',
     },
-    {
-      id: securityFdeCapabilityName,
-      entityTypes: ['security.fde.risk'],
-      source: installedSources.find(s => s.name === securityFdeCapabilityName),
-      create: (clock, opts) => new SecurityFdeAdapter({ clock, ...(opts ?? {}) }),
-    },
-    {
-      id: oncallCapabilityName,
-      entityTypes: ['oncall.flow'],
-      source: installedSources.find(s => s.name === oncallCapabilityName),
-      create: (clock, opts) => new OncallAdapter({ clock, ...(opts ?? {}) }),
-    },
-    {
-      id: scmCapabilityName,
-      entityTypes: ['scm.version'],
-      source: installedSources.find(s => s.name === scmCapabilityName),
-      create: (clock, opts) => new ScmAdapter({
-        repositories: (opts?.repositories as string[]) ?? [],
-        selfIds: (opts?.selfIds as string[]) ?? [],
-      }, clock),
-    },
-    {
-      id: mrName,
-      entityTypes: [mrType],
-      source: installedSources.find(s => s.name === mrName),
-    },
-  ],
-  connectors: [],
-  tools: createBytedancePackTools(),
-  uiLabels: {
-    'pack.bytedance.name': 'ByteDance Enterprise',
-    'category.approval': 'BPM 审批',
-    'category.security': '安全风险',
-    'category.oncall': 'Oncall 工单',
-    'category.build': 'SCM 构建',
-    'category.mr': 'Codebase MR',
-    'channel.codebase_mr': 'Codebase MR',
-  },
+  }
 }
+
+export const bytedancePack: ScenarioPack = createBytedancePack()

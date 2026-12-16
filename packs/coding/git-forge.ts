@@ -1,11 +1,18 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, resolve } from 'node:path'
 import { actionIntentSchema, formatRef, type ActionIntent, type Ref } from '../../core/domain.ts'
 import type { OutboundGate } from '../../core/outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord } from '../../core/outbound/intents.ts'
-import { sanitizeChildEnv } from '../../core/runtime/sandbox.ts'
-import { runIsolatedGit } from './worktree-manager.ts'
+import type { WriteResult } from '../../core/ports.ts'
+import {
+  buildSeatbeltProfile,
+  defaultBinaryResolver,
+  sanitizeChildEnv,
+} from '../../core/runtime/sandbox.ts'
+import type { ChannelWriter } from '../types.ts'
+import { isolatedGitEnv, runIsolatedGit } from './worktree-manager.ts'
 
 export interface PullRequestSummary {
   id: string
@@ -289,35 +296,93 @@ function buildWriteDraft(
   }
 }
 
+let cachedForgeSeatbeltUsable: boolean | null = null
+
+function isForgeSeatbeltUsable(sandboxExecPath: string | null): sandboxExecPath is string {
+  if (!sandboxExecPath) return false
+  if (cachedForgeSeatbeltUsable !== null) return cachedForgeSeatbeltUsable
+  const probe = spawnSync(sandboxExecPath, ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  if (probe.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(probe.stderr ?? '')) {
+    cachedForgeSeatbeltUsable = false
+    return false
+  }
+  cachedForgeSeatbeltUsable = probe.status === 0
+  return cachedForgeSeatbeltUsable
+}
+
 function runCommandInSanitizedSandbox(input: {
   cwd: string
   command: string
   args?: readonly string[]
   timeoutMs?: number
+  readOnly?: boolean
+  allowNetwork?: boolean
 }): SandboxTestResult {
   const cwd = resolve(input.cwd)
   if (!existsSync(cwd)) {
     throw new Error(`Sandbox test cwd does not exist: ${cwd}`)
   }
-  const env = sanitizeChildEnv({
-    baseEnv: process.env,
-    runtimeId: 'coding-test-runner',
-    tier: 'seatbelt_rw',
-  })
-  const res = spawnSync(input.command, input.args ? [...input.args] : [], {
-    cwd,
-    env,
-    encoding: 'utf8',
-    timeout: input.timeoutMs ?? 60_000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  const exitCode = res.status ?? (res.error ? 1 : 0)
-  return {
-    exitCode,
-    passed: exitCode === 0 && !res.error,
-    stdout: res.stdout ?? '',
-    stderr: res.error ? `${res.stderr ?? ''}\n${res.error.message}`.trim() : (res.stderr ?? ''),
+  const cwdReal = realpathSync(cwd)
+  const sandboxTmp = mkdtempSync(joinTmpDir())
+  try {
+    const env = {
+      ...sanitizeChildEnv({
+        baseEnv: process.env,
+        sessionTmpDir: sandboxTmp,
+        runtimeId: 'coding-test-runner',
+        tier: input.readOnly ? 'seatbelt_ro' : 'seatbelt_rw',
+      }),
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    }
+    const sandboxExec = defaultBinaryResolver('/usr/bin/sandbox-exec')
+    let execCmd = input.command
+    let execArgs = input.args ? [...input.args] : []
+    if (isForgeSeatbeltUsable(sandboxExec)) {
+      const execRealDir = (() => {
+        try {
+          return dirname(realpathSync(process.execPath))
+        } catch {
+          return dirname(process.execPath)
+        }
+      })()
+      const profile = buildSeatbeltProfile({
+        extraAllowRead: [cwdReal, dirname(process.execPath), execRealDir],
+        readOnly: input.readOnly ?? false,
+        writableRoots: input.readOnly ? [] : [cwdReal],
+        sessionTmpDir: sandboxTmp,
+        allowNetwork: input.allowNetwork ?? false,
+      })
+      const profilePath = resolve(sandboxTmp, 'forge-test.sb')
+      writeFileSync(profilePath, profile, 'utf8')
+      execCmd = sandboxExec
+      execArgs = ['-f', profilePath, input.command, ...execArgs]
+    }
+    const res = spawnSync(execCmd, execArgs, {
+      cwd: cwdReal,
+      env,
+      encoding: 'utf8',
+      timeout: input.timeoutMs ?? 60_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const exitCode = res.status ?? (res.error ? 1 : 0)
+    return {
+      exitCode,
+      passed: exitCode === 0 && !res.error,
+      stdout: res.stdout ?? '',
+      stderr: res.error ? `${res.stderr ?? ''}\n${res.error.message}`.trim() : (res.stderr ?? ''),
+    }
+  } finally {
+    rmSync(sandboxTmp, { recursive: true, force: true })
   }
+}
+
+function joinTmpDir(): string {
+  return resolve(tmpdir(), 'smc-forge-sb-')
 }
 
 export class BaseGitForgeProvider implements GitForgeProvider {
@@ -536,20 +601,32 @@ export class GitHubForgeProvider extends BaseGitForgeProvider {
 }
 
 export class CodebaseForgeProvider extends BaseGitForgeProvider {
-  constructor(transport: GitForgeTransport) {
+  constructor(transport?: GitForgeTransport) {
     super({
       id: 'codebase',
       channel: 'codebase_mr',
       platform: 'bytedance',
-      transport,
+      transport: transport ?? createDefaultCodebaseCliTransport(),
     })
   }
 }
 
+function assertSafeForgeArg(value: string, label: string): string {
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.startsWith('-') || /[\0\r\n]/u.test(trimmed)) {
+    throw new Error(`Unsafe git forge ${label}: '${value}'`)
+  }
+  return trimmed
+}
+
 function createDefaultGhCliTransport(): GitForgeTransport {
-  const runGh = (args: readonly string[]): string => {
-    const env = sanitizeChildEnv({ baseEnv: process.env, runtimeId: 'gh-cli' })
+  const runGh = (args: readonly string[], cwd?: string): string => {
+    const env = {
+      ...isolatedGitEnv(),
+      ...(process.env.GH_TOKEN ? { GH_TOKEN: process.env.GH_TOKEN } : {}),
+    }
     const res = spawnSync('gh', [...args], {
+      cwd,
       env,
       encoding: 'utf8',
       timeout: 15_000,
@@ -563,15 +640,16 @@ function createDefaultGhCliTransport(): GitForgeTransport {
 
   return {
     async getPullRequest(repo, number) {
+      const safeRepo = assertSafeForgeArg(repo, 'repo')
       const json = JSON.parse(runGh([
-        'pr', 'view', String(number), '--repo', repo,
+        'pr', 'view', String(number), '--repo', safeRepo,
         '--json', 'id,number,title,state,headRefName,baseRefName,headRefOid,url',
       ])) as Record<string, unknown>
       const rawState = String(json.state ?? 'OPEN').toLowerCase()
       return {
         id: String(json.id ?? number),
         number: Number(json.number ?? number),
-        repo,
+        repo: safeRepo,
         title: String(json.title ?? ''),
         state: rawState === 'merged' ? 'merged' : rawState === 'closed' ? 'closed' : 'open',
         headBranch: String(json.headRefName ?? ''),
@@ -581,11 +659,232 @@ function createDefaultGhCliTransport(): GitForgeTransport {
       }
     },
     async getPullRequestDiff(repo, number) {
-      return runGh(['pr', 'diff', String(number), '--repo', repo])
+      return runGh(['pr', 'diff', String(number), '--repo', assertSafeForgeArg(repo, 'repo')])
     },
     async getCiLogs(repo, runId) {
-      const logs = runGh(['run', 'view', runId, '--repo', repo, '--log'])
+      const logs = runGh([
+        'run', 'view', assertSafeForgeArg(runId, 'runId'),
+        '--repo', assertSafeForgeArg(repo, 'repo'), '--log',
+      ])
       return { runId, status: 'completed', logs }
     },
+    async executeWrite(intent) {
+      const safeRepo = assertSafeForgeArg(intent.target, 'repo')
+      const payload = intent.payload ?? {}
+      if (intent.kind === 'git_push') {
+        const worktreePath = typeof payload.worktreePath === 'string' ? resolve(payload.worktreePath) : process.cwd()
+        const remote = assertSafeForgeArg(String(payload.remote ?? 'origin'), 'remote')
+        const branch = assertSafeForgeArg(String(payload.branch ?? 'HEAD'), 'branch')
+        runIsolatedGit(worktreePath, ['push', remote, '--', branch])
+        return { receipt: `git_push:${safeRepo}:${branch}` }
+      }
+      if (intent.kind === 'open_pr') {
+        const title = String(payload.title ?? '').trim()
+        const body = String(payload.body ?? '')
+        const headBranch = assertSafeForgeArg(String(payload.headBranch ?? ''), 'headBranch')
+        const baseBranch = assertSafeForgeArg(String(payload.baseBranch ?? 'main'), 'baseBranch')
+        const out = runGh([
+          'pr', 'create', '--repo', safeRepo,
+          '--title', title,
+          '--body', body,
+          '--head', headBranch,
+          '--base', baseBranch,
+        ]).trim()
+        return { receipt: out || `gh_pr:${safeRepo}:${headBranch}` }
+      }
+      if (intent.kind === 'pr_comment') {
+        const num = Number(payload.number)
+        const body = String(payload.body ?? '')
+        runGh(['pr', 'comment', String(num), '--repo', safeRepo, '--body', body])
+        return { receipt: `gh_pr_comment:${safeRepo}#${num}` }
+      }
+      if (intent.kind === 'pr_merge') {
+        const num = Number(payload.number)
+        const method = payload.method === 'rebase' ? '--rebase' : payload.method === 'merge' ? '--merge' : '--squash'
+        runGh(['pr', 'merge', String(num), '--repo', safeRepo, method])
+        return { receipt: `gh_pr_merge:${safeRepo}#${num}` }
+      }
+      throw new Error(`Unsupported gh write intent kind: ${intent.kind}`)
+    },
   }
+}
+
+export function createDefaultCodebaseCliTransport(): GitForgeTransport {
+  const runByted = (args: readonly string[], cwd?: string): string => {
+    const env = isolatedGitEnv()
+    const res = spawnSync('bytedcli', ['--no-auto-upgrade', '--json', ...args], {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    if (res.error || res.status !== 0) {
+      throw new Error(`bytedcli failed: ${res.error?.message ?? res.stderr ?? `exit ${res.status}`}`)
+    }
+    return res.stdout ?? ''
+  }
+
+  return {
+    async getPullRequest(repo, number) {
+      const safeRepo = assertSafeForgeArg(repo, 'repo')
+      const json = JSON.parse(runByted(['codebase', 'mr', 'get', '-R', safeRepo, String(number)])) as Record<string, unknown>
+      const mr = (json.merge_request ?? json) as Record<string, unknown>
+      const rawState = String(mr.Status ?? mr.state ?? 'open').toLowerCase()
+      return {
+        id: String(mr.Id ?? mr.id ?? number),
+        number: Number(mr.Number ?? mr.number ?? number),
+        repo: safeRepo,
+        title: String(mr.Title ?? mr.title ?? ''),
+        state: rawState === 'merged' ? 'merged' : rawState === 'closed' ? 'closed' : 'open',
+        headBranch: String(mr.SourceBranch ?? mr.headBranch ?? ''),
+        baseBranch: String(mr.TargetBranch ?? mr.baseBranch ?? 'main'),
+        url: typeof mr.WebUrl === 'string' ? mr.WebUrl : undefined,
+      }
+    },
+    async getPullRequestDiff(repo, number) {
+      return runByted(['codebase', 'mr', 'diff', '-R', assertSafeForgeArg(repo, 'repo'), String(number)])
+    },
+    async getCiLogs(repo, runId) {
+      const logs = runByted(['codebase', 'ci', 'logs', '-R', assertSafeForgeArg(repo, 'repo'), assertSafeForgeArg(runId, 'runId')])
+      return { runId, status: 'completed', logs }
+    },
+    async executeWrite(intent) {
+      const safeRepo = assertSafeForgeArg(intent.target, 'repo')
+      const payload = intent.payload ?? {}
+      if (intent.kind === 'git_push') {
+        const worktreePath = typeof payload.worktreePath === 'string' ? resolve(payload.worktreePath) : process.cwd()
+        const remote = assertSafeForgeArg(String(payload.remote ?? 'origin'), 'remote')
+        const branch = assertSafeForgeArg(String(payload.branch ?? 'HEAD'), 'branch')
+        runIsolatedGit(worktreePath, ['push', remote, '--', branch])
+        return { receipt: `codebase_push:${safeRepo}:${branch}` }
+      }
+      if (intent.kind === 'open_mr') {
+        const title = String(payload.title ?? '').trim()
+        const body = String(payload.body ?? '')
+        const headBranch = assertSafeForgeArg(String(payload.headBranch ?? ''), 'headBranch')
+        const baseBranch = assertSafeForgeArg(String(payload.baseBranch ?? 'main'), 'baseBranch')
+        const out = runByted([
+          'codebase', 'mr', 'create', '-R', safeRepo,
+          '--title', title, '--description', body,
+          '--source-branch', headBranch, '--target-branch', baseBranch,
+        ]).trim()
+        return { receipt: out || `codebase_mr:${safeRepo}:${headBranch}` }
+      }
+      if (intent.kind === 'pr_comment') {
+        const num = Number(payload.number)
+        const body = String(payload.body ?? '')
+        runByted(['codebase', 'mr', 'comment', '-R', safeRepo, String(num), '--body', body])
+        return { receipt: `codebase_mr_comment:${safeRepo}#${num}` }
+      }
+      if (intent.kind === 'pr_merge') {
+        const num = Number(payload.number)
+        runByted(['codebase', 'mr', 'merge', '-R', safeRepo, String(num)])
+        return { receipt: `codebase_mr_merge:${safeRepo}#${num}` }
+      }
+      throw new Error(`Unsupported codebase write intent kind: ${intent.kind}`)
+    },
+  }
+}
+
+function makeForgeChannelWriter(
+  channelId: 'github_pr' | 'codebase_mr',
+  displayName: string,
+  platform: string,
+  transport: GitForgeTransport,
+): ChannelWriter {
+  return {
+    channelId,
+    displayName,
+    async write(intent, grant): Promise<WriteResult> {
+      if (!grant || !grant.trim()) {
+        return { state: 'denied' }
+      }
+      if (!intent.redLines.includes('git_push_or_mr')) {
+        return { state: 'denied' }
+      }
+      const payload = intent.payload ?? {}
+      if (typeof payload.worktreePath === 'string' && typeof payload.expectedHeadSha === 'string') {
+        const check = verifyPushSnapshot({
+          worktreePath: payload.worktreePath,
+          expectedHeadSha: payload.expectedHeadSha,
+          expectedBranch: typeof payload.expectedBranch === 'string' ? payload.expectedBranch : undefined,
+          requireClean: true,
+        })
+        if (!check.ok) {
+          return { state: 'denied' }
+        }
+      }
+      if (!transport.executeWrite) {
+        return { state: 'unsupported' }
+      }
+      try {
+        const res = await transport.executeWrite(intent)
+        return {
+          state: 'confirmed',
+          receipt: forgeTargetStream(platform, `${intent.target}:${res.receipt}`),
+        }
+      } catch {
+        return { state: 'unknown' }
+      }
+    },
+    async reconcile() {
+      return { state: 'unknown' }
+    },
+  }
+}
+
+export function createLocalGitChannelWriter(): ChannelWriter {
+  return {
+    channelId: 'local_git',
+    displayName: 'Local Git Worktree',
+    async write(intent, grant): Promise<WriteResult> {
+      if (!grant || !grant.trim()) {
+        return { state: 'denied' }
+      }
+      const payload = intent.payload ?? {}
+      const worktreePath = typeof payload.worktreePath === 'string' ? resolve(payload.worktreePath) : resolve(intent.target)
+      if (!existsSync(worktreePath)) {
+        return { state: 'unsupported' }
+      }
+      try {
+        if (intent.kind === 'git_commit') {
+          const message = String(payload.message ?? '').trim()
+          if (!message) return { state: 'denied' }
+          runIsolatedGit(worktreePath, ['add', '-A'])
+          runIsolatedGit(worktreePath, ['-c', 'user.name=supamec', '-c', 'user.email=supamec@local', 'commit', '-m', message])
+          const sha = runIsolatedGit(worktreePath, ['rev-parse', 'HEAD']).trim()
+          return {
+            state: 'confirmed',
+            receipt: formatRef({ platform: 'local', tenant: 'git', kind: 'entity', nativeId: sha }),
+          }
+        }
+        if (intent.kind === 'git_tag') {
+          const tag = assertSafeForgeArg(String(payload.tag ?? ''), 'tag')
+          runIsolatedGit(worktreePath, ['tag', '--', tag])
+          return {
+            state: 'confirmed',
+            receipt: formatRef({ platform: 'local', tenant: 'git', kind: 'entity', nativeId: tag }),
+          }
+        }
+        return { state: 'unsupported' }
+      } catch {
+        return { state: 'unknown' }
+      }
+    },
+    async reconcile() {
+      return { state: 'unknown' }
+    },
+  }
+}
+
+export function createGitForgeChannelWriters(opts?: {
+  githubTransport?: GitForgeTransport
+  codebaseTransport?: GitForgeTransport
+}): ChannelWriter[] {
+  return [
+    makeForgeChannelWriter('github_pr', 'GitHub PR/MR', 'github', opts?.githubTransport ?? createDefaultGhCliTransport()),
+    makeForgeChannelWriter('codebase_mr', 'Codebase MR', 'bytedance', opts?.codebaseTransport ?? createDefaultCodebaseCliTransport()),
+    createLocalGitChannelWriter(),
+  ]
 }

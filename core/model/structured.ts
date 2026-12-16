@@ -13,7 +13,7 @@ export const approvedModel=z.object({
       (u.protocol==='https:' || u.protocol==='http:' && ['localhost','127.0.0.1','[::1]'].includes(u.hostname))
   },'Use an HTTPS or local model endpoint'),
   model:z.string().trim().min(1),firstParty:z.boolean(),tokenEnv:z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
-  wireApi:z.enum(['chat','responses']).optional(),
+  wireApi:z.enum(['chat','responses','anthropic']).optional(),
   headers:z.record(z.string().min(1),z.string()).optional(),
 }).strict()
 
@@ -706,6 +706,25 @@ export function recordingModel(source:ModelPort,directory:string):ModelPort {
   }}
 }
 const completion=z.object({choices:z.array(z.object({message:z.object({content:z.string().nullable(),refusal:z.string().nullable().optional()}),finish_reason:z.literal('stop').optional()})).length(1)})
+
+function readAnthropicOutput(payload:unknown):{content:string|null,refusal?:string|null}|null {
+  if(!payload || typeof payload!=='object')return null
+  const record=payload as Record<string,unknown>
+  if(!Array.isArray(record.content))return null
+  const textParts:string[]=[]
+  for(const rawBlock of record.content) {
+    if(!rawBlock || typeof rawBlock!=='object')continue
+    const block=rawBlock as Record<string,unknown>
+    if(block.type==='tool_use' && block.input && typeof block.input==='object') {
+      return {content:JSON.stringify(block.input)}
+    }
+    if(block.type==='text' && typeof block.text==='string') {
+      textParts.push(block.text)
+    }
+  }
+  return textParts.length>0 ? {content:textParts.join('')} : null
+}
+
 export class HttpModel implements ModelPort {
   readonly model:string
   private config:z.infer<typeof approvedModel>
@@ -720,7 +739,7 @@ export class HttpModel implements ModelPort {
     const token=this.tokenProvider?.() ?? (this.config.tokenEnv ? process.env[this.config.tokenEnv] : undefined)
     if(this.config.tokenEnv && !token)throw new ModelFailure('route')
     const schema=schemaOf(req)
-    const wireApi=this.config.wireApi ?? (/\/responses\/?$/i.test(this.config.endpoint)?'responses':'chat')
+    const wireApi=this.config.wireApi ?? (/\/responses\/?$/i.test(this.config.endpoint)?'responses':/\/messages\/?$/i.test(this.config.endpoint)?'anthropic':'chat')
     const wireSchema=wireApi==='responses' ? toStrictOpenAiSchema(schema) : schema
     const messages:{role:'system'|'user',content:string}[]=[{role:'system',content:req.instructions},{role:'user',content:req.context}]
     let transient=0
@@ -732,13 +751,32 @@ export class HttpModel implements ModelPort {
             input:messages.filter(m=>m.role==='user').map(m=>({role:'user',content:[{type:'input_text',text:m.content}]})),
             text:{format:{type:'json_schema',name:req.schemaName,strict:true,schema:wireSchema}},
           })
-        : JSON.stringify({model:this.model,messages,response_format:{type:'json_schema',json_schema:{name:req.schemaName,strict:true,schema}}})
+        : wireApi==='anthropic'
+          ? JSON.stringify({
+              model:this.model,
+              max_tokens:4096,
+              system:`${req.instructions}\n\nReturn ONLY a valid JSON object matching JSON schema (${req.schemaName}): ${JSON.stringify(schema)}`,
+              messages:messages.filter(m=>m.role==='user').map(m=>({role:'user',content:m.content})),
+            })
+          : JSON.stringify({model:this.model,messages,response_format:{type:'json_schema',json_schema:{name:req.schemaName,strict:true,schema}}})
+      const headers:Record<string,string> = wireApi==='anthropic'
+        ? {
+            'content-type':'application/json',
+            'anthropic-version':'2023-06-01',
+            ...(this.config.headers ?? {}),
+            ...(token ? {'x-api-key':token} : {}),
+          }
+        : {
+            'content-type':'application/json',
+            ...(this.config.headers ?? {}),
+            ...(token ? {authorization:'Bearer '+token} : {}),
+          }
       let payload:unknown
       for(;;) {
         let response:Response|undefined,retry=false,waitMs:number|undefined
         try {
           response=await this.transport(this.config.endpoint,{method:'POST',redirect:'error',signal:AbortSignal.timeout(45_000),
-            headers:{'content-type':'application/json',...(this.config.headers ?? {}),...(token && {authorization:'Bearer '+token})},body})
+            headers,body})
           if(response.status===429 || (response.status>=500 && response.status<=599)){
             waitMs=retryAfterDelayMs(response.status===429 ? response.headers.get('retry-after') : null,transient)
             await response.body?.cancel();retry=true
@@ -759,7 +797,9 @@ export class HttpModel implements ModelPort {
       }
       const extracted=wireApi==='responses'
         ? readResponsesOutput(payload)
-        : (()=>{const e=completion.safeParse(payload);return e.success?e.data.choices[0]!.message:null})()
+        : wireApi==='anthropic'
+          ? readAnthropicOutput(payload)
+          : (()=>{const e=completion.safeParse(payload);return e.success?e.data.choices[0]!.message:null})()
       if(extracted) {
         if(extracted.refusal)throw new ModelFailure('refused')
         try {

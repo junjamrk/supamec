@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -17,7 +17,7 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
-export const DEFAULT_VAULT_KEYCHAIN_SERVICE = 'com.aiuspy.pachat.vault'
+export const DEFAULT_VAULT_KEYCHAIN_SERVICE = 'com.supamec.vault'
 
 export interface SecretVault {
   getSecret(key: string): string | null
@@ -210,19 +210,81 @@ export function migrateLegacySecretsFile(
   }
 }
 
-export const VAULT_KEY_API_TOKEN = 'aiu/api-token'
-export const VAULT_KEY_GATEWAY_API_KEY = 'aiu/gateway-api-key'
-export const VAULT_KEY_MODELHUB_BRIDGE_KEY = 'aiu/modelhub-bridge-api-key'
+export const VAULT_KEY_API_TOKEN = 'supamec/api-token'
+export const VAULT_KEY_GATEWAY_API_KEY = 'supamec/gateway-api-key'
+export const VAULT_KEY_MODELHUB_BRIDGE_KEY = 'supamec/modelhub-bridge-api-key'
+
+export class LinuxSecretToolVault implements SecretVault {
+  private readonly service: string
+  private readonly runner: KeychainCommandRunner
+
+  constructor(opts: { service?: string; runner?: KeychainCommandRunner } = {}) {
+    this.service = opts.service?.trim() || DEFAULT_VAULT_KEYCHAIN_SERVICE
+    this.runner = opts.runner ?? {
+      run(args, input) {
+        try {
+          const stdout = execFileSync('secret-tool', [...args], {
+            input,
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+          return { status: 0, stdout: stdout ?? '', stderr: '' }
+        } catch (err) {
+          const e = err as { status?: number; stdout?: Buffer | string; stderr?: Buffer | string; message?: string }
+          return {
+            status: typeof e.status === 'number' ? e.status : 1,
+            stdout: typeof e.stdout === 'string' ? e.stdout : (e.stdout?.toString('utf8') ?? ''),
+            stderr: typeof e.stderr === 'string' ? e.stderr : (e.stderr?.toString('utf8') ?? e.message ?? ''),
+          }
+        }
+      },
+    }
+  }
+
+  getSecret(key: string): string | null {
+    const account = validateVaultKey(key)
+    const res = this.runner.run(['lookup', 'service', this.service, 'account', account])
+    if (res.status !== 0) return null
+    return res.stdout.replace(/\r?\n$/, '')
+  }
+
+  setSecret(key: string, value: string): void {
+    const account = validateVaultKey(key)
+    if (value.length === 0) throw new Error('Vault secret value must not be empty')
+    const res = this.runner.run(
+      ['store', `--label=${this.service}:${account}`, 'service', this.service, 'account', account],
+      value,
+    )
+    if (res.status !== 0) {
+      throw new Error(`libsecret setSecret failed (exit ${res.status}): ${res.stderr.trim() || 'unknown error'}`)
+    }
+  }
+
+  deleteSecret(key: string): boolean {
+    const account = validateVaultKey(key)
+    const res = this.runner.run(['clear', 'service', this.service, 'account', account])
+    return res.status === 0
+  }
+
+  hasSecret(key: string): boolean {
+    return this.getSecret(key) !== null
+  }
+}
 
 export interface HeadlessFileVaultOptions {
   filePath: string
   keyFilePath?: string
   masterKey?: string | Buffer
+  passphrase?: string
+  keyring?: SecretVault
+  keyringSecretName?: string
 }
 
 interface EncryptedVaultEnvelope {
-  version: 1
+  version: 1 | 2
   alg: 'aes-256-gcm'
+  kdf?: 'scrypt'
+  salt?: string
   iv: string
   tag: string
   ciphertext: string
@@ -253,13 +315,18 @@ function writePrivateFileAtomic(filePath: string, content: string | Buffer, mode
 }
 
 /**
- * Deterministic 0600 AES-256-GCM encrypted file vault for headless CI or sandboxed
- * environments where macOS Keychain daemon/UI is restricted or unavailable.
+ * Deterministic 0600 AES-256-GCM encrypted file vault.
+ * P0-12: Plaintext `.key` files beside ciphertext are strictly disabled.
+ * Requires explicit `masterKey`, `passphrase` / `SUPAMEC_VAULT_PASSPHRASE` (scrypt KDF),
+ * or an OS Keychain / libsecret keyring adapter; fails closed otherwise.
  */
 export class HeadlessFileVault implements SecretVault {
   readonly filePath: string
   readonly keyFilePath: string
   private readonly explicitMasterKey: Buffer | null
+  private readonly explicitPassphrase: string | null
+  private readonly keyring: SecretVault | null
+  private readonly keyringSecretName: string
 
   constructor(opts: HeadlessFileVaultOptions) {
     this.filePath = resolve(opts.filePath)
@@ -273,41 +340,68 @@ export class HeadlessFileVault implements SecretVault {
     } else {
       this.explicitMasterKey = null
     }
-  }
-
-  private resolveKey(createIfMissing: boolean): Buffer | null {
-    if (this.explicitMasterKey) {
-      return this.explicitMasterKey
-    }
-    if (existsSync(this.keyFilePath)) {
-      const raw = readFileSync(this.keyFilePath, 'utf8').trim()
-      const buf = Buffer.from(raw, 'hex')
-      if (buf.length !== 32) {
-        throw new Error(`Invalid HeadlessFileVault key file at ${this.keyFilePath}`)
+    if (opts.passphrase !== undefined) {
+      const trimmed = opts.passphrase.trim()
+      if (!trimmed) {
+        throw new Error('HeadlessFileVault passphrase must not be empty')
       }
-      return buf
+      this.explicitPassphrase = trimmed
+    } else {
+      this.explicitPassphrase = null
     }
-    if (!createIfMissing) {
-      return null
-    }
-    const generated = randomBytes(32)
-    writePrivateFileAtomic(this.keyFilePath, `${generated.toString('hex')}\n`, 0o600)
-    return generated
+    this.keyring = opts.keyring ?? null
+    this.keyringSecretName = opts.keyringSecretName?.trim() || 'supamec/vault-master-key'
   }
 
-  private readMap(): Record<string, string> {
-    if (!existsSync(this.filePath)) {
-      return {}
+  private resolvePassphrase(): string | null {
+    if (this.explicitPassphrase) return this.explicitPassphrase
+    const envPass = process.env.SUPAMEC_VAULT_PASSPHRASE?.trim()
+    return envPass && envPass.length > 0 ? envPass : null
+  }
+
+  private resolveKey(
+    createIfMissing: boolean,
+    existingSalt?: Buffer,
+  ): { key: Buffer; kdf?: 'scrypt'; salt?: Buffer } {
+    if (this.explicitMasterKey) {
+      return { key: this.explicitMasterKey }
     }
-    const key = this.resolveKey(false)
-    if (!key) {
-      throw new Error(`Missing HeadlessFileVault key file at ${this.keyFilePath}`)
+    const passphrase = this.resolvePassphrase()
+    if (passphrase) {
+      const salt = existingSalt ?? randomBytes(16)
+      const key = scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 })
+      return { key, kdf: 'scrypt', salt }
+    }
+    if (this.keyring) {
+      const existing = this.keyring.getSecret(this.keyringSecretName)
+      if (existing) {
+        const buf = Buffer.from(existing.trim(), 'hex')
+        if (buf.length !== 32) {
+          throw new Error('Invalid master key stored in OS keyring')
+        }
+        return { key: buf }
+      }
+      if (createIfMissing) {
+        const generated = randomBytes(32)
+        this.keyring.setSecret(this.keyringSecretName, generated.toString('hex'))
+        return { key: generated }
+      }
+      throw new Error('Missing vault master key in OS keyring')
+    }
+    throw new Error(
+      'HeadlessFileVault requires masterKey, SUPAMEC_VAULT_PASSPHRASE, or OS keyring; plaintext .key files are disabled',
+    )
+  }
+
+  private readEnvelope(): { map: Record<string, string>; salt?: Buffer } {
+    if (!existsSync(this.filePath)) {
+      return { map: {} }
     }
     const raw = readFileSync(this.filePath, 'utf8')
     const parsed = JSON.parse(raw) as Partial<EncryptedVaultEnvelope>
     if (
       !parsed
-      || parsed.version !== 1
+      || (parsed.version !== 1 && parsed.version !== 2)
       || parsed.alg !== 'aes-256-gcm'
       || typeof parsed.iv !== 'string'
       || typeof parsed.tag !== 'string'
@@ -315,6 +409,13 @@ export class HeadlessFileVault implements SecretVault {
     ) {
       throw new Error(`Invalid encrypted vault format at ${this.filePath}`)
     }
+    const salt = typeof parsed.salt === 'string' && parsed.salt.length > 0
+      ? Buffer.from(parsed.salt, 'base64')
+      : undefined
+    if (parsed.kdf === 'scrypt' && (!salt || salt.length < 8)) {
+      throw new Error(`Missing scrypt salt in encrypted vault at ${this.filePath}`)
+    }
+    const { key } = this.resolveKey(false, salt)
     const decipher = createDecipheriv(
       'aes-256-gcm',
       key,
@@ -335,22 +436,24 @@ export class HeadlessFileVault implements SecretVault {
         out[k] = v
       }
     }
-    return out
+    return { map: out, salt }
   }
 
-  private writeMap(map: Record<string, string>): void {
-    const key = this.resolveKey(true)
-    if (!key) {
-      throw new Error('Failed to resolve HeadlessFileVault encryption key')
-    }
+  private readMap(): Record<string, string> {
+    return this.readEnvelope().map
+  }
+
+  private writeMap(map: Record<string, string>, existingSalt?: Buffer): void {
+    const resolved = this.resolveKey(true, existingSalt)
     const iv = randomBytes(12)
-    const cipher = createCipheriv('aes-256-gcm', key, iv)
+    const cipher = createCipheriv('aes-256-gcm', resolved.key, iv)
     const plaintext = Buffer.from(JSON.stringify(map), 'utf8')
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
     const tag = cipher.getAuthTag()
     const envelope: EncryptedVaultEnvelope = {
-      version: 1,
+      version: resolved.kdf ? 2 : 1,
       alg: 'aes-256-gcm',
+      ...(resolved.kdf && resolved.salt ? { kdf: resolved.kdf, salt: resolved.salt.toString('base64') } : {}),
       iv: iv.toString('base64'),
       tag: tag.toString('base64'),
       ciphertext: ciphertext.toString('base64'),
@@ -369,19 +472,19 @@ export class HeadlessFileVault implements SecretVault {
     if (value.length === 0) {
       throw new Error('Vault secret value must not be empty')
     }
-    const map = this.readMap()
+    const { map, salt } = this.readEnvelope()
     map[normalized] = value
-    this.writeMap(map)
+    this.writeMap(map, salt)
   }
 
   deleteSecret(key: string): boolean {
     const normalized = validateVaultKey(key)
-    const map = this.readMap()
+    const { map, salt } = this.readEnvelope()
     if (!Object.hasOwn(map, normalized)) {
       return false
     }
     delete map[normalized]
-    this.writeMap(map)
+    this.writeMap(map, salt)
     return true
   }
 
@@ -456,12 +559,13 @@ export class FallbackSecretVault implements SecretVault {
 }
 
 export interface CreateSecretVaultOptions {
-  backend?: 'auto' | 'keychain' | 'file' | 'memory'
+  backend?: 'auto' | 'keychain' | 'libsecret' | 'file' | 'memory'
   service?: string
   runner?: KeychainCommandRunner
   fallbackFilePath?: string
   fallbackKeyFilePath?: string
   masterKey?: string | Buffer
+  passphrase?: string
   platform?: NodeJS.Platform
 }
 
@@ -470,11 +574,13 @@ export function createSecretVault(opts: CreateSecretVaultOptions = {}): SecretVa
   if (backend === 'memory') {
     return new InMemoryTestVault()
   }
-  const fallbackFilePath = opts.fallbackFilePath ?? join(homedir(), '.aiu-spy', 'v2', 'vault.enc.json')
-  const fileVault = () => new HeadlessFileVault({
+  const fallbackFilePath = opts.fallbackFilePath ?? join(homedir(), '.supamec', 'v2', 'vault.enc.json')
+  const fileVault = (keyring?: SecretVault) => new HeadlessFileVault({
     filePath: fallbackFilePath,
     keyFilePath: opts.fallbackKeyFilePath,
     masterKey: opts.masterKey,
+    passphrase: opts.passphrase,
+    keyring,
   })
   if (backend === 'file') {
     return fileVault()
@@ -483,11 +589,16 @@ export function createSecretVault(opts: CreateSecretVaultOptions = {}): SecretVa
   if (backend === 'keychain') {
     return new MacKeychainVault({ service: opts.service, runner: opts.runner })
   }
+  if (backend === 'libsecret') {
+    return new LinuxSecretToolVault({ service: opts.service, runner: opts.runner })
+  }
   if (platform === 'darwin') {
-    return new FallbackSecretVault(
-      new MacKeychainVault({ service: opts.service, runner: opts.runner }),
-      fileVault(),
-    )
+    const keychain = new MacKeychainVault({ service: opts.service, runner: opts.runner })
+    return new FallbackSecretVault(keychain, fileVault())
+  }
+  if (platform === 'linux') {
+    const libsecret = new LinuxSecretToolVault({ service: opts.service, runner: opts.runner })
+    return new FallbackSecretVault(libsecret, fileVault())
   }
   return fileVault()
 }
@@ -497,7 +608,7 @@ export interface PlaintextSecretMigrationOptions {
   stateDir?: string
   apiTokenPath?: string
   gatewayDataDir?: string
-  aiuAppHomeDir?: string
+  gatewayHomeDir?: string
   extraFiles?: ReadonlyArray<{ vaultKey: string; filePath: string }>
   wipeSource?: boolean
 }
@@ -516,15 +627,15 @@ export interface PlaintextSecretMigrationResult {
 export function migratePlaintextSecretsToVault(
   opts: PlaintextSecretMigrationOptions,
 ): PlaintextSecretMigrationResult {
-  const stateDir = opts.stateDir ?? join(homedir(), '.aiu-spy', 'v2')
-  const gatewayDataDir = opts.gatewayDataDir ?? join(process.env.XDG_DATA_HOME?.trim() || join(homedir(), '.local', 'share'), 'aiu', 'data', 'gateway')
-  const aiuAppHomeDir = opts.aiuAppHomeDir ?? join(homedir(), '.codex', 'aiu-app-home')
+  const stateDir = opts.stateDir ?? join(homedir(), '.supamec', 'v2')
+  const gatewayDataDir = opts.gatewayDataDir ?? join(process.env.XDG_DATA_HOME?.trim() || join(homedir(), '.local', 'share'), 'local-gateway', 'data', 'gateway')
+  const gatewayHomeDir = opts.gatewayHomeDir ?? join(homedir(), '.codex', 'gateway-home')
   const wipeSource = opts.wipeSource ?? true
 
   const candidates: Array<{ vaultKey: string; filePath: string }> = [
     { vaultKey: VAULT_KEY_API_TOKEN, filePath: opts.apiTokenPath ?? join(stateDir, 'api-token') },
     { vaultKey: VAULT_KEY_GATEWAY_API_KEY, filePath: join(gatewayDataDir, 'runtime', 'api-key') },
-    { vaultKey: VAULT_KEY_MODELHUB_BRIDGE_KEY, filePath: join(aiuAppHomeDir, 'modelhub-bridge-api-key') },
+    { vaultKey: VAULT_KEY_MODELHUB_BRIDGE_KEY, filePath: join(gatewayHomeDir, 'modelhub-bridge-api-key') },
     ...(opts.extraFiles ?? []),
   ]
 

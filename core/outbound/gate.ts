@@ -1,9 +1,11 @@
 import { actionIntentSchema, opSchema, participantRefSchema, streamSchema } from '../domain.ts'
-import type { ActionIntent, ExtensibleSendChannel, Op, Ref, SendChannel, SendMode } from '../domain.ts'
+import type { ActionIntent, ExtensibleSendChannel, Op, Ref, SendMode } from '../domain.ts'
+import type { HookBus } from '../hooks/bus.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { Clock, UserSessionConnector, WriteResult } from '../ports.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
 import { levelToInitiative, UnifiedPolicyGate, type ScopeKey } from '../policy/gate.ts'
+import type { OpenLoopsEngine } from '../proactivity/open-loops.ts'
 import {
   evaluateAntiPingPong,
   type AntiPingPongDecision,
@@ -38,13 +40,14 @@ import {
   applyAiCloneSuffixToOp,
   assertSendModeAllowed,
   AUTO_60S_WINDOW_MS,
+  DEFAULT_RISK_AUTO_BAN_WARNING,
+  DEFAULT_RISK_AUTO_MIN_JITTER_MS,
   GLOBAL_DEFAULT_INITIATIVE,
   GLOBAL_DEFAULT_SEND_MODE,
-  LARKX_AUTO_BAN_RISK_WARNING,
-  LARKX_AUTO_MIN_JITTER_MS,
   resolveSendPolicy,
   SendModeStore,
 } from './send-mode.ts'
+import type { OutboundChannelRouter } from './router.ts'
 import type {
   Initiative,
   PromotionEventRecord,
@@ -90,6 +93,9 @@ export interface OutboundGateDeps {
   sendModes?: SendModeStore
   echoRegistry?: OutboundEchoRegistry
   policyGate?: UnifiedPolicyGate
+  channelRouter?: OutboundChannelRouter
+  hookBus?: HookBus
+  openLoops?: OpenLoopsEngine
   autoSendConnector?: OutboundConnector
   sleep?: (ms: number) => Promise<void>
 }
@@ -202,10 +208,6 @@ function toRevisionMap(
   return value as Readonly<Record<string, string>>
 }
 
-function isFeishuEchoChannel(channel: string): channel is SendChannel {
-  return channel === 'lark_cli_auto' || channel === 'larkx_manual' || channel === 'larkx_auto_risk'
-}
-
 export class OutboundGate {
   private readonly store: OutboundStore
   private readonly connector: OutboundConnector
@@ -219,6 +221,9 @@ export class OutboundGate {
   private readonly sendModes?: SendModeStore
   private readonly echoRegistry?: OutboundEchoRegistry
   private readonly policyGate?: UnifiedPolicyGate
+  private readonly channelRouter?: OutboundChannelRouter
+  private readonly hookBus?: HookBus
+  private readonly openLoops?: OpenLoopsEngine
   private readonly approvalTtlMs: number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
@@ -240,8 +245,56 @@ export class OutboundGate {
     this.sendModes = deps.sendModes ?? (deps.store.hasV2Schema() ? new SendModeStore(deps.store.rawDb) : undefined)
     this.echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     this.policyGate = deps.policyGate ?? (deps.store.hasV3Schema() ? new UnifiedPolicyGate(deps.store.rawDb, { nowMs: () => this.nowMs() }) : undefined)
+    this.channelRouter = deps.channelRouter
+    this.hookBus = deps.hookBus
+    this.openLoops = deps.openLoops
     this.approvalTtlMs = ttl
     this.sleep = deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve()))
+    if (this.channelRouter && this.store.hasV3Schema()) {
+      for (const ch of this.channelRouter.listChannels()) {
+        const cfg = this.channelRouter.getChannelConfig(ch)
+        if (!this.store.getChannel(ch)) {
+          this.store.registerChannel({
+            channelId: ch,
+            packId: 'pack',
+            kind: cfg?.kind ?? 'im',
+            displayName: ch,
+            requiresRedlineCheck: cfg?.requiresHumanApproval ?? true,
+          })
+        }
+      }
+    }
+  }
+
+  getChannelRouter(): OutboundChannelRouter | undefined {
+    return this.channelRouter
+  }
+
+  private defaultManualChannel(): ExtensibleSendChannel {
+    return this.channelRouter?.getDefaults().manualChannel ?? 'manual'
+  }
+
+  private defaultAutoChannel(): ExtensibleSendChannel {
+    return this.channelRouter?.getDefaults().autoChannel ?? 'auto'
+  }
+
+  private downgradePlanToManual(
+    downgradedReason: string,
+    downgradedFrom?: SendMode,
+    basePlan?: Partial<SendTransportPlan>,
+  ): SendTransportPlan {
+    return {
+      ...(basePlan ?? {}),
+      effectiveSendMode: 'default',
+      requiresHumanApproval: true,
+      channel: this.defaultManualChannel(),
+      command: 'pack',
+      appendAiCloneSuffix: false,
+      suffix: '',
+      jitterMs: 0,
+      ...(downgradedFrom !== undefined ? { downgradedFrom } : {}),
+      downgradedReason,
+    }
   }
 
   getPolicyGate(): UnifiedPolicyGate | undefined {
@@ -269,20 +322,45 @@ export class OutboundGate {
   ): OutboundIntentRecord {
     const at = this.nowMs()
     const saved = this.store.markOutcome(owner, key, result, at)
+    const resolvedChannel = echoMeta?.sendChannel ?? saved.sendChannel ?? this.defaultManualChannel()
     if (saved.state === 'confirmed' && saved.receipt !== undefined && this.echoRegistry) {
-      const channel = echoMeta?.sendChannel ?? saved.sendChannel ?? 'larkx_manual'
       const bodyText = echoMeta?.textOverride ?? saved.effectiveText ?? extractOpText(saved.op)
-      if (isFeishuEchoChannel(channel) && bodyText.trim().length > 0) {
+      const isEchoTracked = this.channelRouter
+        ? this.channelRouter.isEchoTrackedChannel(resolvedChannel)
+        : true
+      if (isEchoTracked && bodyText.trim().length > 0) {
         this.echoRegistry.record({
           owner: saved.owner,
           messageId: saved.receipt,
           stream: saved.target,
           text: bodyText,
           sourceIntentId: saved.idempotencyKey,
-          sendChannel: channel,
+          sendChannel: resolvedChannel,
           createdAt: at,
         })
       }
+    }
+    if (saved.state === 'confirmed' && this.openLoops) {
+      this.openLoops.handleOutboundSelfReply({
+        owner: saved.owner,
+        stream: saved.target,
+        msgTs: saved.resolvedAt ?? at,
+        ...(saved.receipt !== undefined ? { messageId: saved.receipt } : {}),
+        text: saved.effectiveText ?? extractOpText(saved.op),
+        nowMs: at,
+      })
+    }
+    if (this.hookBus) {
+      void this.hookBus
+        .emit('afterOutboundSend', {
+          owner: saved.owner,
+          idempotencyKey: saved.idempotencyKey,
+          channel: resolvedChannel,
+          target: saved.target,
+          state: saved.state,
+          ...(saved.receipt !== undefined ? { receipt: saved.receipt } : {}),
+        })
+        .catch(() => {})
     }
     if (saved.state === 'confirmed' && saved.receipt !== undefined && saved.draftId !== undefined && this.drafts) {
       const linked = this.drafts.getAt(saved.owner, saved.draftId, at)
@@ -313,15 +391,31 @@ export class OutboundGate {
   ): Promise<OutboundIntentRecord> {
     const conn = options?.connector ?? this.connector
     const op = options?.opOverride ?? intent.op
+    const sendChannel = options?.sendChannel ?? intent.sendChannel ?? this.defaultManualChannel()
     let result: WriteResult
     try {
-      const raw = await conn.write(intent.target, op, intent.idempotencyKey, intent.grantVersion)
-      result = writeResultSchema.parse(raw)
+      if (this.channelRouter?.hasWriter(sendChannel)) {
+        result = await this.channelRouter.dispatch(intent, {
+          opOverride: op,
+          channelOverride: sendChannel,
+          fallbackConnector: conn,
+        })
+      } else {
+        const raw = await conn.write(intent.target, op, intent.idempotencyKey, intent.grantVersion)
+        result = writeResultSchema.parse(raw)
+      }
     } catch {
-      result = await this.safeReconcile(intent.idempotencyKey, conn)
+      if (this.channelRouter?.hasWriter(sendChannel)) {
+        result = await this.channelRouter.reconcile(
+          { ...intent, sendChannel },
+          { fallbackConnector: conn },
+        ).catch(() => ({ state: 'unknown' as const }))
+      } else {
+        result = await this.safeReconcile(intent.idempotencyKey, conn)
+      }
     }
     return this.recordOutcome(intent.owner, intent.idempotencyKey, result, {
-      sendChannel: options?.sendChannel ?? intent.sendChannel ?? 'larkx_manual',
+      sendChannel,
       ...(options?.opOverride !== undefined ? { textOverride: extractOpText(options.opOverride) } : {}),
     })
   }
@@ -507,38 +601,32 @@ export class OutboundGate {
     }
 
     const breakerDecision = this.breaker.canAutoSend(params.owner, params.target)
-    const allowLarkxAutoSend = this.store.getAllowLarkxAutoSend(params.owner)
+    const allowRiskAutoSend = this.store.getAllowRiskAutoSend(params.owner)
     const text = extractOpText(params.op)
     const plan = resolveSendPolicy({
       policy,
       allowAuto60s,
+      ...(this.channelRouter !== undefined ? { channelRouter: this.channelRouter } : {}),
       ...(params.sendChannel !== undefined ? { channel: params.sendChannel } : {}),
       ...(params.requestedSendMode !== undefined ? { requestedSendMode: params.requestedSendMode } : {}),
       ...(params.isChildSession !== undefined ? { isChildSession: params.isChildSession } : {}),
       redLines: params.redLines,
       ...(params.memoryTrustTags !== undefined ? { memoryTrustTags: params.memoryTrustTags } : {}),
       breakerAllowed: breakerDecision.allowed,
-      allowLarkxAutoSend,
+      allowRiskAutoSend,
       ...(params.requestedJitterMs !== undefined ? { requestedJitterMs: params.requestedJitterMs } : {}),
       idempotencyKey: params.idempotencyKey,
       chatId: params.target,
       ...(params.op.kind === 'reply' && params.op.target !== undefined ? { replyMessageId: params.op.target } : {}),
       text,
     })
-    if ((plan.effectiveSendMode === 'auto-silent' || plan.effectiveSendMode === 'auto-60s') && plan.command !== 'pack') {
+    if ((plan.effectiveSendMode === 'auto-silent' || plan.effectiveSendMode === 'auto-60s') && !params.sendChannel) {
       const antiPingPong = this.evaluateAutoSendAntiPingPong(params)
       if (!antiPingPong.allowAutoReply) {
-        return {
-          effectiveSendMode: 'default',
-          requiresHumanApproval: true,
-          channel: 'larkx_manual',
-          command: 'larkx',
-          appendAiCloneSuffix: false,
-          suffix: '',
-          jitterMs: 0,
-          downgradedFrom: plan.effectiveSendMode,
-          downgradedReason: `anti_pingpong_${antiPingPong.reason}`,
-        }
+        return this.downgradePlanToManual(
+          `anti_pingpong_${antiPingPong.reason}`,
+          plan.effectiveSendMode,
+        )
       }
     }
     return plan
@@ -794,6 +882,31 @@ export class OutboundGate {
     return this.buildAndSaveDraft(input).saved
   }
 
+  async createDraftAsync(input: CreateDraftInput): Promise<OutboundIntentRecord> {
+    let resolvedInput = input
+    if (this.hookBus) {
+      const text = extractOpText(input.op)
+      const decision = await this.hookBus.emitBeforeDraftCreate({
+        owner: input.owner,
+        target: input.target,
+        targetKind: input.targetKind,
+        text,
+        sourceRef: input.sourceRef,
+        ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
+      })
+      if (decision.blocked) {
+        throw new OutboundError(403, 'conflict', decision.reason ?? 'Blocked by beforeDraftCreate hook')
+      }
+      if (
+        decision.text !== text
+        && (input.op.kind === 'send' || input.op.kind === 'reply' || input.op.kind === 'edit')
+      ) {
+        resolvedInput = { ...input, op: { ...input.op, text: decision.text } }
+      }
+    }
+    return this.buildAndSaveDraft(resolvedInput).saved
+  }
+
   async executeAutoSend(input: CreateDraftInput): Promise<ExecuteAutoSendResult> {
     if (this.store.isStopped(input.owner)) {
       throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
@@ -812,18 +925,7 @@ export class OutboundGate {
       return {
         executed: false,
         intent: saved,
-        transportPlan: {
-          ...transportPlan,
-          effectiveSendMode: 'default',
-          requiresHumanApproval: true,
-          channel: 'larkx_manual',
-          command: 'larkx',
-          appendAiCloneSuffix: false,
-          suffix: '',
-          jitterMs: 0,
-          downgradedFrom: 'auto-silent',
-          downgradedReason: breakerDecision.reason,
-        },
+        transportPlan: this.downgradePlanToManual(breakerDecision.reason, 'auto-silent', transportPlan),
       }
     }
 
@@ -846,26 +948,17 @@ export class OutboundGate {
       return {
         executed: false,
         intent: saved,
-        transportPlan: {
-          ...transportPlan,
-          effectiveSendMode: 'default',
-          requiresHumanApproval: true,
-          channel: 'larkx_manual',
-          command: 'larkx',
-          appendAiCloneSuffix: false,
-          suffix: '',
-          jitterMs: 0,
-          downgradedFrom: 'auto-silent',
-          downgradedReason: `anti_pingpong_${antiPingPong.reason}`,
-        },
+        transportPlan: this.downgradePlanToManual(`anti_pingpong_${antiPingPong.reason}`, 'auto-silent', transportPlan),
       }
     }
 
     const rawJitter = Number.isFinite(transportPlan.jitterMs) ? Math.floor(transportPlan.jitterMs) : 0
-    const effectiveJitterMs =
-      transportPlan.channel === 'larkx_auto_risk'
-        ? Math.max(LARKX_AUTO_MIN_JITTER_MS, rawJitter)
-        : Math.max(0, rawJitter)
+    const isRiskChannel =
+      this.channelRouter?.getChannelConfig(transportPlan.channel)?.isRiskChannel
+      ?? transportPlan.banRiskWarning !== undefined
+    const effectiveJitterMs = isRiskChannel
+      ? Math.max(DEFAULT_RISK_AUTO_MIN_JITTER_MS, rawJitter)
+      : Math.max(0, rawJitter)
     if (effectiveJitterMs > 0) {
       await this.sleep(effectiveJitterMs)
       if (this.store.isStopped(saved.owner)) {
@@ -876,19 +969,34 @@ export class OutboundGate {
         return {
           executed: false,
           intent: saved,
-          transportPlan: {
-            ...transportPlan,
-            effectiveSendMode: 'default',
-            requiresHumanApproval: true,
-            channel: 'larkx_manual',
-            command: 'larkx',
-            appendAiCloneSuffix: false,
-            suffix: '',
-            jitterMs: 0,
-            downgradedFrom: 'auto-silent',
-            downgradedReason: postSleepBreaker.reason,
-          },
+          transportPlan: this.downgradePlanToManual(postSleepBreaker.reason, 'auto-silent', transportPlan),
         }
+      }
+    }
+
+    let opToSend = saved.op
+    if (this.hookBus) {
+      const hookRes = await this.hookBus.emitBeforeOutboundSubmit({
+        owner: saved.owner,
+        target: saved.target,
+        targetKind: saved.targetKind,
+        text: extractOpText(opToSend),
+        sourceRef: saved.sourceRef,
+        actionKind: saved.actionKind,
+        intent: saved,
+      })
+      if (hookRes.blocked) {
+        return {
+          executed: false,
+          intent: saved,
+          transportPlan: this.downgradePlanToManual(hookRes.reason ?? 'blocked_by_hook', 'auto-silent', transportPlan),
+        }
+      }
+      if (
+        hookRes.text !== extractOpText(opToSend)
+        && (opToSend.kind === 'send' || opToSend.kind === 'reply' || opToSend.kind === 'edit')
+      ) {
+        opToSend = { ...opToSend, text: hookRes.text }
       }
     }
 
@@ -902,7 +1010,7 @@ export class OutboundGate {
     this.store.markApproved(saved.owner, saved.idempotencyKey, expected, sendAt, false)
     this.breaker.recordAutoSend(saved.owner, sendAt, saved.target)
     const submitted = this.store.markSubmitted(saved.owner, saved.idempotencyKey, this.nowMs())
-    const suffixedOp = transportPlan.appendAiCloneSuffix ? applyAiCloneSuffixToOp(submitted.op) : submitted.op
+    const suffixedOp = transportPlan.appendAiCloneSuffix ? applyAiCloneSuffixToOp(opToSend) : opToSend
     const outcome = await this.dispatchSubmitted(submitted, {
       connector: this.autoSendConnector,
       opOverride: suffixedOp,
@@ -1001,6 +1109,7 @@ export class OutboundGate {
 
     const currentText = extractOpText(existing.op)
     let opOverride: Op | undefined
+    let disclosureRedacted = false
     if (this.policyGate && currentText.length > 0) {
       const scopeChain = this.buildScopeChain({
         target: existing.target,
@@ -1015,6 +1124,30 @@ export class OutboundGate {
       }
       if (disclosure.redacted && (existing.op.kind === 'send' || existing.op.kind === 'reply' || existing.op.kind === 'edit')) {
         opOverride = { ...existing.op, text: disclosure.redactedText }
+        disclosureRedacted = true
+      }
+    }
+
+    if (this.hookBus) {
+      const candidateOp = opOverride ?? existing.op
+      const hookText = extractOpText(candidateOp)
+      const hookDecision = await this.hookBus.emitBeforeOutboundSubmit({
+        owner,
+        target: existing.target,
+        targetKind: existing.targetKind,
+        text: hookText,
+        sourceRef: existing.sourceRef,
+        actionKind: existing.actionKind,
+        intent: existing,
+      })
+      if (hookDecision.blocked) {
+        throw new OutboundError(403, 'conflict', hookDecision.reason ?? 'Blocked by beforeOutboundSubmit hook')
+      }
+      if (
+        hookDecision.text !== hookText
+        && (candidateOp.kind === 'send' || candidateOp.kind === 'reply' || candidateOp.kind === 'edit')
+      ) {
+        opOverride = { ...candidateOp, text: hookDecision.text }
       }
     }
 
@@ -1024,7 +1157,7 @@ export class OutboundGate {
 
     // WAL pre-write: commit `submitted` before invoking the external connector.
     const submitted = this.store.markSubmitted(owner, key, this.nowMs())
-    const actualChannel = existing.sendChannel ?? 'larkx_manual'
+    const actualChannel = existing.sendChannel ?? this.defaultManualChannel()
     const outcome = await this.dispatchSubmitted(submitted, {
       sendChannel: actualChannel,
       ...(opOverride !== undefined ? { opOverride } : {}),
@@ -1057,19 +1190,21 @@ export class OutboundGate {
           },
           nowMs: approvedAt,
         })
-        if (
-          approval.disclosureCorrected === true
-          || existing.redLines.some(r => r.code === 'sensitive_disclosure')
-        ) {
-          this.policyGate.recordLearningSignal({
-            owner,
-            kind: 'disclosure_corrected',
-            scopeKey,
-            payload: { idempotencyKey: existing.idempotencyKey },
-            nowMs: approvedAt,
-          })
-        }
-      } else {
+      }
+      if (
+        disclosureRedacted
+        || approval.disclosureCorrected === true
+        || (wasEdited && existing.redLines.some(r => r.code === 'sensitive_disclosure'))
+      ) {
+        this.policyGate.recordLearningSignal({
+          owner,
+          kind: 'disclosure_corrected',
+          scopeKey,
+          payload: { idempotencyKey: existing.idempotencyKey, redacted: disclosureRedacted },
+          nowMs: approvedAt,
+        })
+      }
+      if (!wasEdited) {
         this.policyGate.recordLearningSignal({
           owner,
           kind: 'draft_approved_unmodified',
@@ -1192,6 +1327,28 @@ export class OutboundGate {
       }
     }
 
+    if (this.hookBus) {
+      const hookDecision = await this.hookBus.emitBeforeOutboundSubmit({
+        owner,
+        target: intent.target,
+        targetKind: intent.targetKind,
+        text: extractOpText(baseOp),
+        sourceRef: intent.sourceRef,
+        actionKind: intent.actionKind,
+        intent,
+      })
+      if (hookDecision.blocked) {
+        const downgraded = this.store.downgradeSendModeToDefault(owner, key, hookDecision.reason ?? 'blocked_by_hook', now)
+        return { executed: false, reason: hookDecision.reason ?? 'blocked_by_hook', intent: downgraded }
+      }
+      if (
+        hookDecision.text !== extractOpText(baseOp)
+        && (baseOp.kind === 'send' || baseOp.kind === 'reply' || baseOp.kind === 'edit')
+      ) {
+        baseOp = { ...baseOp, text: hookDecision.text }
+      }
+    }
+
     const expected: ApprovalBinding = {
       draftRevision: intent.draftRevision,
       knowledgeRevisions: intent.knowledgeRevisions,
@@ -1205,7 +1362,7 @@ export class OutboundGate {
     const outcome = await this.dispatchSubmitted(submitted, {
       connector: this.autoSendConnector,
       opOverride: suffixedOp,
-      sendChannel: intent.sendChannel ?? 'lark_cli_auto',
+      sendChannel: intent.sendChannel ?? this.defaultAutoChannel(),
     })
     if (outcome.state !== 'confirmed') {
       this.breaker.recordFailure(owner, this.nowMs(), intent.target)
@@ -1282,11 +1439,17 @@ export class OutboundGate {
     const report: RecoveryReport = { reconciled: [], submitted: [], reverted: [], paused: [] }
 
     for (const intent of this.store.listIntents(owner, { state: 'submitted' })) {
-      const conn =
-        intent.sendChannel === 'lark_cli_auto' || intent.sendChannel === 'larkx_auto_risk'
-          ? this.autoSendConnector
-          : this.connector
-      const result = await this.safeReconcile(intent.idempotencyKey, conn)
+      const isAutoChannel =
+        intent.sendMode === 'auto-silent'
+        || intent.sendMode === 'auto-60s'
+        || (intent.sendChannel !== undefined && (
+          intent.sendChannel === this.defaultAutoChannel()
+          || intent.sendChannel === this.channelRouter?.getDefaults().riskAutoChannel
+        ))
+      const conn = isAutoChannel ? this.autoSendConnector : this.connector
+      const result = intent.sendChannel && this.channelRouter?.hasWriter(intent.sendChannel)
+        ? await this.channelRouter.reconcile(intent, { fallbackConnector: conn }).catch(() => ({ state: 'unknown' as const }))
+        : await this.safeReconcile(intent.idempotencyKey, conn)
       report.reconciled.push(this.recordOutcome(owner, intent.idempotencyKey, result))
     }
 
@@ -1352,8 +1515,23 @@ export class OutboundGate {
     return this.breaker.getStreamDetails(owner, stream)
   }
 
+  getAllowRiskAutoSend(owner: string): boolean {
+    return this.store.getAllowRiskAutoSend(owner)
+  }
+
+  setAllowRiskAutoSend(
+    owner: string,
+    allow: boolean,
+  ): { owner: string, allowRiskAutoSend: boolean, allowLarkxAutoSend: boolean, updatedAt: number, warning?: string } {
+    const saved = this.store.setAllowRiskAutoSend(owner, allow, this.nowMs())
+    return {
+      ...saved,
+      ...(allow ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
+    }
+  }
+
   getAllowLarkxAutoSend(owner: string): boolean {
-    return this.store.getAllowLarkxAutoSend(owner)
+    return this.getAllowRiskAutoSend(owner)
   }
 
   setAllowLarkxAutoSend(
@@ -1363,7 +1541,7 @@ export class OutboundGate {
     const saved = this.store.setAllowLarkxAutoSend(owner, allow, this.nowMs())
     return {
       ...saved,
-      ...(allow ? { warning: LARKX_AUTO_BAN_RISK_WARNING } : {}),
+      ...(allow ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
     }
   }
 

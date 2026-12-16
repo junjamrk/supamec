@@ -26,9 +26,10 @@ import {
   createSuperAgentDaemon,
   loadCoreMainConfig,
 } from '../main.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../model/local-gateway.ts'
 import { formatRef } from '../domain.ts'
 import { Store } from '../storage/store.ts'
+import { EgressBroker } from '../security/egress-broker.ts'
 import { type RuntimeEvent } from '../runtime/adapter.ts'
 import {
   MicroVmRuntimeAdapter,
@@ -70,17 +71,26 @@ async function collectEvents(
   return events
 }
 
-describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
-  it('generates Rakazo Apache-2.0 nftables rules blocking RFC1918, metadata, and Feishu domains', () => {
+const TEST_ISOLATED_DOMAIN_EXCLUSIONS = [
+  'open.feishu.cn',
+  '*.feishu.cn',
+  '*.larksuite.com',
+  '*.larkoffice.com',
+  '*.bytedance.net',
+] as const
+
+describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1/R9)', () => {
+  it('generates legacy Apache-2.0 nftables rules blocking RFC1918, metadata, and caller-configured isolated domains', () => {
     const spec = buildRakazoNftEgressRuleset({
       allowedCidrsV4: ['1.1.1.1/32', '8.8.8.0/24'],
       allowedCidrsV6: ['2606:4700:4700::1111/128'],
       allowedDnsServersV4: ['1.1.1.1/32'],
       allowedDomains: ['api.github.com'],
+      isolatedDomainExclusions: TEST_ISOLATED_DOMAIN_EXCLUSIONS,
     })
 
     assert.match(spec.rulesetText, /Apache-2\.0/)
-    assert.match(spec.rulesetText, /table inet aiu_egress\nflush table inet aiu_egress\ntable inet aiu_egress \{/)
+    assert.match(spec.rulesetText, /table inet supamec_egress\nflush table inet supamec_egress\ntable inet supamec_egress \{/)
     assert.match(spec.rulesetText, /policy drop;/)
     assert.match(spec.rulesetText, /oifname != "lo" ip daddr 127\.0\.0\.0\/8 drop/)
     assert.match(spec.rulesetText, /oifname "lo" accept/)
@@ -116,7 +126,10 @@ describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
       (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
     )
     assert.throws(
-      () => buildRakazoNftEgressRuleset({ allowedDomains: ['open.feishu.cn'] }),
+      () => buildRakazoNftEgressRuleset({
+        allowedDomains: ['open.feishu.cn'],
+        isolatedDomainExclusions: TEST_ISOLATED_DOMAIN_EXCLUSIONS,
+      }),
       (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
     )
 
@@ -136,6 +149,7 @@ describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
     const v6PrefixSpec = buildRakazoNftEgressRuleset({
       allowedCidrsV6: ['2606:4700::/32'],
       allowedDomains: ['api.github.com'],
+      isolatedDomainExclusions: TEST_ISOLATED_DOMAIN_EXCLUSIONS,
       resolvedDomainIps: {
         'api.github.com': ['140.82.112.6'],
         'open.feishu.cn': ['203.0.113.99'],
@@ -166,9 +180,10 @@ describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
     const probe = await adapter.probe({ cwd: dir })
     assert.deepEqual(probe, {
       available: false,
-      missingDependencies: ['container'],
+      missingDependencies: ['@earendil-works/gondolin', 'gondolin', 'container'],
       canaryPassed: false,
-      canaryDetail: 'Apple container CLI is not installed on PATH; degrade to tiered host sandbox',
+      canaryDetail:
+        'Neither @earendil-works/gondolin nor Apple container CLI is installed; degrade to tiered host sandbox',
       supportedTiers: [],
     })
 
@@ -220,8 +235,8 @@ describe('Rakazo nftables Egress Rules & Optional MicroVM Adapter (C1)', () => {
     const binDir = join(tmp, 'bin')
     const homeDir = join(tmp, 'home')
     const workDir = join(tmp, 'workspace')
-    const workBrainDir = join(homeDir, '.aiu-spy', 'brains', 'work-brain')
-    const privateBrainDir = join(homeDir, '.aiu-spy', 'brains', 'private-brain')
+    const workBrainDir = join(homeDir, '.supamec', 'brains', 'work-brain')
+    const privateBrainDir = join(homeDir, '.supamec', 'brains', 'private-brain')
     const invocationLog = join(tmp, 'container-invocations.log')
     mkdirSync(binDir, { recursive: true })
     mkdirSync(workDir, { recursive: true })
@@ -367,7 +382,6 @@ process.exit(2);
       .filter((e): e is Extract<RuntimeEvent, { type: 'delta' }> => e.type === 'delta')
       .map(e => e.text)
       .join('')
-    assert.match(outputText, /BOOT_NFT_DROP=true/)
     assert.match(outputText, /ECHO:initial-task/)
     assert.match(outputText, /ECHO:\[CONCLUDE NOW\] finish now/)
 
@@ -381,11 +395,160 @@ process.exit(2);
     assert.ok(joinedArgs.includes('--network none'))
     assert.ok(joinedArgs.includes('--cpus 4'))
     assert.ok(joinedArgs.includes('--memory 4096m'))
-    assert.ok(joinedArgs.includes(`${udsProxySock}:/run/aiu/egress.sock`))
-    assert.ok(joinedArgs.includes('AIU_EGRESS_PROXY_SOCKET=/run/aiu/egress.sock'))
+    assert.ok(joinedArgs.includes('--vsock'))
+    assert.ok(joinedArgs.includes('SUPAMEC_EGRESS_VSOCK_PORT='))
+    assert.ok(joinedArgs.includes('HTTP_PROXY=http://127.0.0.1:'))
+    assert.ok(joinedArgs.includes('HTTPS_PROXY=http://127.0.0.1:'))
+    assert.equal(joinedArgs.includes(`${udsProxySock}:/run/supamec/egress.sock`), false)
     assert.ok(joinedArgs.includes(`${workDir}:${workDir}:rw`))
     assert.ok(joinedArgs.includes(`${workBrainDir}:${workBrainDir}:ro`))
     assert.ok(!joinedArgs.includes('private-brain'))
+
+    await adapter.dispose(handle)
+  })
+
+  it('supports primary @earendil-works/gondolin MicroVM provider with httpHooks & programmable VFS', async t => {
+    const tmp = mkdtempSync(join(tmpdir(), 'r9-gondolin-'))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+    const workDir = join(tmp, 'workspace')
+    const homeDir = join(tmp, 'home')
+    const workBrainDir = join(homeDir, '.supamec', 'brains', 'work-brain')
+    const privateBrainDir = join(homeDir, '.supamec', 'brains', 'private-brain')
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(workBrainDir, { recursive: true })
+    mkdirSync(privateBrainDir, { recursive: true })
+    writeFileSync(join(workDir, 'app.ts'), 'export const ok = true;\n', 'utf8')
+    writeFileSync(join(workBrainDir, 'note.md'), 'work note', 'utf8')
+    writeFileSync(join(privateBrainDir, 'secret.md'), 'top secret', 'utf8')
+
+    const broker = new EgressBroker({
+      socketPath: join(tmp, 'broker.sock'),
+      allowedDomains: ['api.openai.com'],
+      isolatedDomainExclusions: TEST_ISOLATED_DOMAIN_EXCLUSIONS,
+      requireSessionToken: false,
+      checkDnsPrivateIp: false,
+    })
+
+    const capturedConfigs: Array<{
+      vfsMounts: Array<{ guestPath: string; hostPath: string; readOnly: boolean }>
+      allowedOpenAi?: boolean
+      blockedFeishu?: boolean
+    }> = []
+
+    const adapter = new MicroVmRuntimeAdapter({
+      provider: 'gondolin',
+      egressBroker: broker,
+      gondolinVmFactory: async (config) => {
+        const isBootCanary = config.sessionId === 'canary'
+        if (!isBootCanary) {
+          const allowedOpenAi = await config.httpHooks.isAllowed?.('https://api.openai.com/v1/responses')
+          const blockedFeishu = await config.httpHooks.isAllowed?.('https://open.feishu.cn/open-apis/x')
+          capturedConfigs.push({
+            vfsMounts: [...config.vfsMounts],
+            allowedOpenAi,
+            blockedFeishu,
+          })
+        }
+        return {
+          id: 'gondolin_vm_1',
+          async close() {},
+          exec(cmd, args) {
+            const stdoutListeners: Array<(chunk: Buffer | string) => void> = []
+            const stderrListeners: Array<(chunk: Buffer | string) => void> = []
+            const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
+            const errorListeners: Array<(err: Error) => void> = []
+            if (cmd === '/bin/cat') {
+              queueMicrotask(() => {
+                const target = args[args.length - 1] ?? ''
+                const isMounted = config.vfsMounts.some(
+                  (m) => target === m.hostPath || target.startsWith(`${m.hostPath}/`),
+                )
+                if (!isMounted) {
+                  for (const fn of stderrListeners) fn('Operation not permitted\n')
+                  for (const fn of exitListeners) fn(1, null)
+                } else {
+                  for (const fn of stdoutListeners) fn(readFileSync(target, 'utf8'))
+                  for (const fn of exitListeners) fn(0, null)
+                }
+              })
+            } else {
+              queueMicrotask(() => {
+                for (const fn of stdoutListeners) fn('GONDOLIN_BOOT_OK\n')
+              })
+            }
+            return {
+              pid: 424242,
+              writeStdin(data: string) {
+                for (const fn of stdoutListeners) fn(`GUEST_STDIN:${data.trim()}\n`)
+                if (data.includes('finish')) {
+                  queueMicrotask(() => {
+                    for (const fn of exitListeners) fn(0, null)
+                  })
+                }
+              },
+              endStdin() {},
+              sendSignal() {},
+              kill() {
+                for (const fn of exitListeners) fn(0, 'SIGTERM')
+              },
+              onStdout(fn) { stdoutListeners.push(fn) },
+              onStderr(fn) { stderrListeners.push(fn) },
+              onExit(fn) { exitListeners.push(fn) },
+              onError(fn) { errorListeners.push(fn) },
+            }
+          },
+        }
+      },
+    })
+
+    const probe = await adapter.probe({ cwd: workDir, homeDir, workBrainDir })
+    assert.equal(probe.available, true)
+    assert.equal(probe.canaryPassed, true)
+    assert.equal(probe.version, 'gondolin')
+
+    await assert.rejects(
+      () =>
+        adapter.start({
+          sessionId: 'sess_gondolin_priv',
+          runId: 'run_priv',
+          cwd: workDir,
+          homeDir,
+          workBrainDir: privateBrainDir,
+          sandboxTier: 'microvm',
+          prompt: 'hi',
+          skipCanary: true,
+        }),
+      (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
+    )
+
+    const handle = await adapter.start({
+      sessionId: 'sess_gondolin_1',
+      runId: 'run_1',
+      cwd: workDir,
+      homeDir,
+      workBrainDir,
+      sandboxTier: 'microvm',
+      prompt: 'hello gondolin',
+    })
+    assert.equal(handle.appliedSandboxTier, 'microvm')
+    assert.equal(handle.appliedEvidence, 'gondolin_microvm_httphooks_vfs')
+
+    const eventsPromise = collectEvents(adapter.events(handle), (ev) => ev.type === 'exited', 5_000)
+    await adapter.steer(handle, { message: 'finish', action: 'conclude_now' })
+    const events = await eventsPromise
+
+    assert.ok(events.some((e) => e.type === 'started'))
+    assert.ok(events.some((e) => e.type === 'completed'))
+    assert.ok(events.some((e) => e.type === 'exited' && e.exitCode === 0))
+    assert.equal(capturedConfigs.length, 1)
+    assert.equal(capturedConfigs[0]!.allowedOpenAi, true)
+    assert.equal(capturedConfigs[0]!.blockedFeishu, false)
+    assert.equal(capturedConfigs[0]!.vfsMounts.find((m) => m.hostPath === workDir)?.readOnly, false)
+    assert.equal(capturedConfigs[0]!.vfsMounts.find((m) => m.hostPath === workBrainDir)?.readOnly, true)
+    assert.equal(
+      capturedConfigs[0]!.vfsMounts.some((m) => m.hostPath.includes('private-brain')),
+      false,
+    )
 
     await adapter.dispose(handle)
   })
@@ -485,12 +648,12 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
     }
 
     const headers = {
-      'X-AIU-Token': token,
+      'X-SupaMec-Token': token,
       'Content-Type': 'application/json',
     }
 
     // 1. /api/desk strictly exposes { pending_me, waiting_other, brief, suppressed_count }
-    const deskRes = await request(`${url}/api/desk`, { headers: { 'X-Aiu-Token': token } })
+    const deskRes = await request(`${url}/api/desk`, { headers: { 'X-SupaMec-Token': token } })
     assert.equal(deskRes.status, 200)
     const deskJson = await deskRes.json() as Record<string, unknown>
     assert.deepEqual(Object.keys(deskJson).sort(), ['brief', 'pending_me', 'suppressed_count', 'waiting_other'])
@@ -509,7 +672,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
         name: 'Code Reviewer',
         role: 'reviewer',
         runtime_id: 'internal',
-        model: 'aiden/aiu-gpt-6',
+        model: 'aiden/pro-gpt-6',
         sandbox_tier: 'seatbelt_ro',
         max_sensitivity: 'normal',
         system_prompt: 'Review diffs carefully.',
@@ -554,7 +717,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
 
     // 5. GET /api/harness/runs
     const listRunsRes = await request(`${url}/api/harness/runs`, {
-      headers: { 'X-Aiu-Token': token },
+      headers: { 'X-SupaMec-Token': token },
     })
     assert.equal(listRunsRes.status, 200)
     const listRunsBody = harnessRunsResponse.parse(await listRunsRes.json())
@@ -606,7 +769,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
       mode: 'single',
       source: 'owner_ui',
       runtimeId: 'internal',
-      model: 'aiden/aiu-gpt-6',
+      model: 'aiden/pro-gpt-6',
       maxSensitivity: 'l4',
       taintTags: ['l4'],
     })
@@ -624,7 +787,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
     // 8. POST /api/harness/runs/:runId/stop (one-click Stop + outbox frozen, empty body supported)
     const stopRes = await request(`${url}/api/harness/runs/${encodeURIComponent(runId)}/stop`, {
       method: 'POST',
-      headers: { 'X-Aiu-Token': token },
+      headers: { 'X-SupaMec-Token': token },
     })
     assert.equal(stopRes.status, 200)
     const stopBody = harnessStopRunResponse.parse(await stopRes.json())
@@ -633,7 +796,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
 
     // 9. /api/memory/status, /api/memory/pause, /api/memory/dream, diff, revert
     const memStatus0 = await request(`${url}/api/memory/status`, {
-      headers: { 'X-Aiu-Token': token },
+      headers: { 'X-SupaMec-Token': token },
     })
     assert.equal(memStatus0.status, 200)
     const status0Json = await memStatus0.json() as { paused: boolean; dream_runs: unknown[]; morning_brief: unknown }
@@ -699,7 +862,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
 
     // Diff endpoint
     const diffRes = await request(`${url}/api/memory/dream/${encodeURIComponent(dreamId)}/diff`, {
-      headers: { 'X-Aiu-Token': token },
+      headers: { 'X-SupaMec-Token': token },
     })
     assert.equal(diffRes.status, 200)
     const diffJson = memoryDreamDiffResponse.parse(await diffRes.json())
@@ -709,7 +872,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
 
     // Morning brief populated on /api/memory/status
     const memStatus1 = await request(`${url}/api/memory/status`, {
-      headers: { 'X-Aiu-Token': token },
+      headers: { 'X-SupaMec-Token': token },
     })
     assert.equal(memStatus1.status, 200)
     const status1Json = await memStatus1.json() as {
@@ -722,7 +885,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
     // Revert endpoint (empty body supported)
     const revertRes = await request(`${url}/api/memory/dream/${encodeURIComponent(dreamId)}/revert`, {
       method: 'POST',
-      headers: { 'X-Aiu-Token': token },
+      headers: { 'X-SupaMec-Token': token },
     })
     assert.equal(revertRes.status, 200)
     const revertJson = memoryDreamRevertResponse.parse(await revertRes.json())
@@ -737,7 +900,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
     assert.equal(regSample.expectedBehavior, 'must_not_reintroduce_reverted_consolidation')
   })
 
-  it('preserves core/main.ts live defaults (port 8766, observeOnly false, ~/.aiu-spy/v2/super-agent.sqlite) and wires harness/KB', async t => {
+  it('preserves core/main.ts live defaults (port 8766, observeOnly false, ~/.supamec/v2/super-agent.sqlite) and wires harness/KB', async t => {
     const defaults = loadCoreMainConfig(join(tmpdir(), `nonexistent-${Date.now()}.json`))
     assert.equal(defaults.apiPort, 8766)
     assert.equal(defaults.observeOnly, false)
@@ -822,7 +985,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
 
     let turn = 0
     const mockChiefModel: ChatModelPort = {
-      model: 'Aiden/aiu-gpt-6-astra',
+      model: 'Aiden/pro-gpt-6-astra',
       async turn() {
         turn += 1
         if (turn === 1) {
@@ -841,7 +1004,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
               }),
             }],
             usage: { inputTokens: 10, outputTokens: 10, cachedInputTokens: 0, totalTokens: 20 },
-            model: 'Aiden/aiu-gpt-6-astra',
+            model: 'Aiden/pro-gpt-6-astra',
             latencyMs: 1,
           }
         }
@@ -849,7 +1012,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
           text: 'Draft prepared with human confirmation required.',
           toolCalls: [],
           usage: { inputTokens: 10, outputTokens: 10, cachedInputTokens: 0, totalTokens: 20 },
-          model: 'Aiden/aiu-gpt-6-astra',
+          model: 'Aiden/pro-gpt-6-astra',
           latencyMs: 1,
         }
       },
@@ -928,7 +1091,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
     const askRes = await request(`${url}/api/chief/ask`, {
       method: 'POST',
       headers: {
-        'X-AIU-Token': token,
+        'X-SupaMec-Token': token,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({

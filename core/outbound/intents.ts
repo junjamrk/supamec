@@ -21,7 +21,6 @@ import type {
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import type { Migration } from '../storage/migrations.ts'
-import { deriveFeishuIdempotencyKey } from '../connectors/feishu/write.ts'
 
 export const outboundMigration: Migration = {
   id: '025-outbound-gate',
@@ -138,6 +137,9 @@ export const CHANNELS_AND_POLICY_TABLES_SQL = `
   ) STRICT;
 
   INSERT OR IGNORE INTO channels(channel_id, pack_id, kind, display_name, requires_redline_check, created_at) VALUES
+    ('manual', 'core', 'im', 'Manual Outbound', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('auto', 'core', 'im', 'Auto Outbound', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    ('auto_risk', 'core', 'im', 'Risk Auto Outbound', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     ('lark_cli_auto', 'feishu', 'im', 'Feishu CLI Auto', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     ('larkx_manual', 'feishu', 'im', 'Feishu Manual', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     ('larkx_auto_risk', 'feishu', 'im', 'Feishu Auto Risk', 1, strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -678,8 +680,19 @@ export function computeIntentIdempotencyKey(input: IntentIdempotencyKeyInput): s
   return createHash('sha256').update(payload, 'utf8').digest('hex')
 }
 
+export function deriveChannelIdempotencyKey(idempotencyKey: string, opIndex = 0): string {
+  if (typeof idempotencyKey !== 'string' || idempotencyKey.length === 0) {
+    throw new TypeError('Idempotency key must be a non-empty string')
+  }
+  if (!Number.isSafeInteger(opIndex) || opIndex < 0) {
+    throw new RangeError('Operation index must be a non-negative safe integer')
+  }
+  const hex = createHash('sha256').update(`${idempotencyKey}:${opIndex}`, 'utf8').digest('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
 export function feishuKey(idempotencyKey: string, opIndex = 0): string {
-  return deriveFeishuIdempotencyKey(idempotencyKey, opIndex)
+  return deriveChannelIdempotencyKey(idempotencyKey, opIndex)
 }
 
 const COMMITMENT_PATTERNS: readonly RegExp[] = [
@@ -937,7 +950,16 @@ export class OutboundStore {
     if (!parsed.success) {
       throw new OutboundError(400, 'invalid_state', `Invalid send channel '${channelId}'`)
     }
-    const found = this.getChannel(parsed.data)
+    let found = this.getChannel(parsed.data)
+    if (!found && (parsed.data === 'manual' || parsed.data === 'auto' || parsed.data === 'auto_risk')) {
+      found = this.registerChannel({
+        channelId: parsed.data,
+        packId: 'core',
+        kind: 'im',
+        displayName: parsed.data,
+        requiresRedlineCheck: true,
+      })
+    }
     if (!found) {
       throw new OutboundError(400, 'invalid_state', `Unregistered send channel '${channelId}'`)
     }
@@ -1193,7 +1215,7 @@ export class OutboundStore {
     })
   }
 
-  getAllowLarkxAutoSend(owner: string): boolean {
+  getAllowRiskAutoSend(owner: string): boolean {
     const normalizedOwner = requireText(owner, 'owner')
     const hasColumn = Boolean(
       this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_settings') WHERE name = 'allow_larkx_auto_send'").get(),
@@ -1205,11 +1227,11 @@ export class OutboundStore {
     return Number(row?.allow_larkx_auto_send ?? 0) === 1
   }
 
-  setAllowLarkxAutoSend(
+  setAllowRiskAutoSend(
     owner: string,
     allow: boolean,
     at: number,
-  ): { owner: string, allowLarkxAutoSend: boolean, updatedAt: number } {
+  ): { owner: string, allowRiskAutoSend: boolean, allowLarkxAutoSend: boolean, updatedAt: number } {
     const normalizedOwner = requireText(owner, 'owner')
     const timestamp = validTime(at)
     const allowFlag = allow ? 1 : 0
@@ -1225,10 +1247,28 @@ export class OutboundStore {
         .run(normalizedOwner, timestamp, allowFlag)
       return {
         owner: normalizedOwner,
+        allowRiskAutoSend: allow,
         allowLarkxAutoSend: allow,
         updatedAt: timestamp,
       }
     })
+  }
+
+  getAllowLarkxAutoSend(owner: string): boolean {
+    return this.getAllowRiskAutoSend(owner)
+  }
+
+  setAllowLarkxAutoSend(
+    owner: string,
+    allow: boolean,
+    at: number,
+  ): { owner: string, allowLarkxAutoSend: boolean, updatedAt: number } {
+    const res = this.setAllowRiskAutoSend(owner, allow, at)
+    return {
+      owner: res.owner,
+      allowLarkxAutoSend: res.allowLarkxAutoSend,
+      updatedAt: res.updatedAt,
+    }
   }
 
   saveDraftIntent(input: SaveDraftIntentInput, at: number): OutboundIntentRecord {
