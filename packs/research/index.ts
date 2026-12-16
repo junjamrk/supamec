@@ -498,7 +498,7 @@ export function createResearchPack(service?: ResearchPackService | Record<string
     agentPresets: [{
       specId: 'research-analyst', name: 'Research & Wiki Analyst', role: 'researcher', runtimeId: 'internal', model: '',
       sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', workspaceMode: 'inherit', workspacePermission: 'read_only',
-      memoryScope: 'work', sendMode: 'strict', effort: 'medium',
+      memoryScope: 'work', autonomy: 'observe', effort: 'medium',
       systemPrompt: 'Fetch and ingest third-party research sources into work-brain only with citations and third_party_untrusted tagging.',
       tools: ['web_fetch', 'research_ingest', 'research_watch', 'research_digest'],
     }],

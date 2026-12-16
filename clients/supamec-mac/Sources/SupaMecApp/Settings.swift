@@ -3,13 +3,6 @@ import ServiceManagement
 import SwiftUI
 import UserNotifications
 
-extension Notification.Name {
-  static let supamecOpenSettings = Notification.Name("SupaMec.openSettings")
-  static let supamecOpenAbout = Notification.Name("SupaMec.openAbout")
-  static let supamecCloseSettings = Notification.Name("SupaMec.closeSettings")
-  static let supamecIncomingMessage = Notification.Name("SupaMec.incomingMessage")
-}
-
 @MainActor
 final class DesktopPreferences: ObservableObject {
   static let shared = DesktopPreferences()
@@ -39,7 +32,6 @@ final class DesktopPreferences: ObservableObject {
   @Published private(set) var permission: UNAuthorizationStatus = .notDetermined
   @Published private(set) var requesting = false
   @Published var error: String?
-  @Published var settingsSection: SettingsPage = .general
   @Published var feedURL: String {
     didSet {
       guard feedURL != oldValue else { return }
@@ -107,6 +99,15 @@ final class DesktopPreferences: ObservableObject {
     }
   }
   var allowed: Bool { permission == .authorized || permission == .provisional }
+  var notificationsBlocked: Bool { permission == .denied }
+  var openAtLogin: Bool { loginItem == .enabled || loginItem == .requiresApproval }
+  var loginItemNeedsApproval: Bool { loginItem == .requiresApproval }
+  func approveLoginItem() { SMAppService.openSystemSettingsLoginItems() }
+  func openNotificationSettings() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+      NSWorkspace.shared.open(url)
+    }
+  }
   private var isAppBundle: Bool { Bundle.main.bundleURL.pathExtension == "app" }
   func refreshSystemState() async {
     guard isAppBundle else { return }
@@ -262,8 +263,8 @@ struct DesktopAboutView: View {
   private func diagnosticStatus(_ ready: Bool) -> String {
     let service =
       ready
-      ? t("本机消息服务可达", "Local message service reachable")
-      : t("本机消息服务未响应", "Local message service unavailable")
+      ? t("本机 Core 可达", "Local Core reachable")
+      : t("本机 Core 未响应", "Local Core unavailable")
     let folder =
       folderWritable
       ? t("保存文件夹可写", "Save folder writable") : t("保存文件夹不可写", "Save folder unavailable for writing")

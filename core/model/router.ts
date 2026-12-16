@@ -9,20 +9,19 @@ import type {
   StreamChunk,
 } from '../ports.ts'
 import { ModelFailure } from './structured.ts'
+import { captureCompatCase } from './compat/cases.ts'
 import { RouterBudgetPool, RouterBudgetTracker } from './router/budget.ts'
 import {
   DEFAULT_ANTHROPIC_BASE_URL,
+  DEFAULT_OLLAMA_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
+  DEFAULT_OPENROUTER_BASE_URL,
   defaultStateDir,
+  isLoopbackUrl,
   isSafeLoopbackOrHttps,
-  listLiveGatewayModels,
   loadProvidersStore,
   normalizeBaseUrl,
   pickRoleModel,
-  readCatalogModelIds,
-  readGatewayPid,
-  readGatewayRuntimeKey,
-  resolveGatewayBaseUrl,
   resolveModelSlug,
 } from './router/discovery.ts'
 import {
@@ -38,12 +37,10 @@ import {
 import {
   type BudgetLimits,
   type CustomProviderConfig,
-  GatewayBudgetError,
-  type GatewayPidInfo,
-  type GatewayTelemetry,
   type LanguageModelV4Like,
   LOGICAL_MODEL_ROLES,
   type LogicalRole,
+  ModelBudgetError,
   type ModelBudgetSnapshot,
   ModelPolicyViolationError,
   type ModelPresetConfig,
@@ -57,30 +54,25 @@ import {
   type ResolvedRouteCandidate,
   type RoleRouteBinding,
   type RoleRouteTarget,
+  type ModelTelemetry,
 } from './router/types.ts'
 
 export {
-  GatewayBudgetError,
   RouterBudgetPool,
-  listLiveGatewayModels,
   loadProvidersStore,
   LOGICAL_MODEL_ROLES,
+  ModelBudgetError,
   ModelPolicyViolationError,
   pickRoleModel,
   providersStoreSchema,
-  readCatalogModelIds,
-  readGatewayPid,
-  readGatewayRuntimeKey,
-  resolveGatewayBaseUrl,
   resolveModelSlug,
   RouterBudgetTracker,
   type BudgetLimits,
   type CustomProviderConfig,
-  type GatewayPidInfo,
-  type GatewayTelemetry,
   type LanguageModelV4Like,
   type LogicalRole,
   type ModelBudgetSnapshot,
+  type ModelTelemetry,
   type ModelPresetConfig,
   type ModelPricing,
   type ModelRouterOptions,
@@ -92,18 +84,45 @@ export {
   type RoleRouteTarget,
 }
 
+/**
+ * Templates for well-known providers. Each one becomes usable once the user supplies
+ * its key (or, for the local server, runs it). Only loopback endpoints are trusted
+ * with L4 data unless the user marks a provider `firstParty` in providers.json.
+ */
+const BUILTIN_PROVIDERS: readonly NormalizedProvider[] = [
+  {
+    id: 'openai', kind: 'openai', enabled: true, baseUrl: DEFAULT_OPENAI_BASE_URL, wireApi: 'responses',
+    envKey: 'OPENAI_API_KEY', models: [], firstParty: false,
+  },
+  {
+    id: 'anthropic', kind: 'anthropic', enabled: true, baseUrl: DEFAULT_ANTHROPIC_BASE_URL, wireApi: 'anthropic',
+    envKey: 'ANTHROPIC_API_KEY', models: [], firstParty: false,
+  },
+  {
+    id: 'openrouter', kind: 'openai-compatible', enabled: true, baseUrl: DEFAULT_OPENROUTER_BASE_URL, wireApi: 'chat',
+    envKey: 'OPENROUTER_API_KEY', models: [], firstParty: false,
+  },
+  {
+    id: 'ollama', kind: 'openai-compatible', enabled: true, baseUrl: DEFAULT_OLLAMA_BASE_URL, wireApi: 'chat',
+    models: [], firstParty: true,
+  },
+]
+
+function defaultBaseUrl(kind: ProviderDriverKind): string {
+  if (kind === 'anthropic') return DEFAULT_ANTHROPIC_BASE_URL
+  if (kind === 'openai') return DEFAULT_OPENAI_BASE_URL
+  return DEFAULT_OLLAMA_BASE_URL
+}
+
 /** Multi-provider ModelRouter implementing ChatModelPort & ModelPort. */
 export class ModelRouter implements ChatModelPort {
   model: string
-  readonly baseUrl: string
-  readonly wireApi: 'responses' | 'chat'
   firstParty: boolean
   readonly role: LogicalRole
   readonly structured: ModelPort
 
   private readonly options: ModelRouterOptions
   private store: ProvidersStoreSnapshot | null
-  private readonly catalogIds: string[]
   private readonly transport: typeof fetch
   private readonly sleep: (ms: number) => Promise<unknown>
   private readonly now: () => number
@@ -117,12 +136,9 @@ export class ModelRouter implements ChatModelPort {
     this.options = options
     this.role = options.role ?? 'triage'
     this.store = options.providersStore ?? loadProvidersStore(options.stateDir)
-    this.catalogIds = readCatalogModelIds(options.aiuAppHomeDir)
     this.transport = options.transport ?? fetch
     this.sleep = options.sleep ?? delay
     this.now = options.now ?? (() => Date.now())
-    this.wireApi = options.wireApi ?? 'responses'
-    this.baseUrl = resolveGatewayBaseUrl(options)
 
     this.budgetLimits = {
       maxCalls: options.maxDailyCalls ?? 2_000,
@@ -139,7 +155,7 @@ export class ModelRouter implements ChatModelPort {
         && (this.role === 'triage' || this.role === 'chief'))
     const budgetOptions = { ...this.budgetLimits, now: this.now }
     const scope = options.budgetScope || (shouldAutoShare
-      ? `gateway:${options.stateDir ?? defaultStateDir()}\0${this.baseUrl}`
+      ? `models:${options.stateDir ?? defaultStateDir()}`
       : undefined)
     this.budgetTracker = options.budgetTracker
       ?? (scope && options.budgetPool
@@ -147,13 +163,18 @@ export class ModelRouter implements ChatModelPort {
         : new RouterBudgetTracker(budgetOptions))
 
     this.model = ''
-    this.firstParty = options.firstParty ?? true
-    this.activeProviderId = 'aiu-gateway'
+    this.firstParty = false
+    this.activeProviderId = BUILTIN_PROVIDERS[0]!.id
     const routerRef = this
     this.structured = {
       model: '',
       async generate<T>(req: ModelRequest<T>): Promise<T> {
-        return routerRef.generateStructured(req)
+        const out = await routerRef.generateStructured(req)
+        const captureDir = routerRef.options.compatCaptureDir
+        if (captureDir) {
+          try { captureCompatCase(captureDir, req, out, routerRef.model, routerRef.now()) } catch { /* capture is best effort */ }
+        }
+        return out
       },
     }
     this.initProviders()
@@ -180,40 +201,51 @@ export class ModelRouter implements ChatModelPort {
 
   private initProviders(): void {
     this.providers.clear()
-    this.providers.set('aiu-gateway', {
-      id: 'aiu-gateway', kind: 'aiu-gateway', enabled: true, baseUrl: this.baseUrl, wireApi: this.wireApi,
-      httpHeaders: { 'x-openai-actor-authorization': 'aiu' }, models: [...this.catalogIds],
-      firstParty: this.options.firstParty ?? true,
-    })
-    this.providers.set('openai', {
-      id: 'openai', kind: 'openai', enabled: true, baseUrl: DEFAULT_OPENAI_BASE_URL, wireApi: 'responses',
-      envKey: 'OPENAI_API_KEY', models: [], firstParty: false,
-    })
-    this.providers.set('anthropic', {
-      id: 'anthropic', kind: 'anthropic', enabled: true, baseUrl: DEFAULT_ANTHROPIC_BASE_URL, wireApi: 'chat',
-      envKey: 'ANTHROPIC_API_KEY', models: [], firstParty: false,
-    })
+    for (const builtin of BUILTIN_PROVIDERS) {
+      const apiKey = this.options.secretFor?.(builtin.id)?.trim()
+      this.providers.set(builtin.id, { ...builtin, models: [], ...(apiKey ? { apiKey } : {}) })
+    }
     const configured = [
       ...(this.store?.customProviders ?? []),
       ...(this.store?.sdkProviders ?? []),
       ...(this.options.customProviders ?? []),
     ]
     for (const cfg of configured) this.registerProvider(cfg)
-    const storeActive = this.store?.activeProviderId?.trim().toLowerCase()
-    this.activeProviderId = this.options.providerId?.trim().toLowerCase()
-      || (storeActive && this.providers.has(storeActive) ? storeActive : 'aiu-gateway')
+    this.activeProviderId = this.pickActiveProviderId(configured)
     const defaultRoute = this.resolveRouteChain(undefined, 'normal')[0]
-    this.model = defaultRoute?.model ?? pickRoleModel(this.role, this.store, this.catalogIds, this.options.model, this.options.modelPresets?.())
-    this.firstParty = defaultRoute?.firstParty ?? (
-      this.options.isFirstPartyModel ? this.options.isFirstPartyModel(this.model) : (this.options.firstParty ?? true)
-    )
+    this.model = defaultRoute?.model ?? ''
+    this.firstParty = defaultRoute?.firstParty ?? false
     ;(this.structured as { model: string }).model = this.model
+  }
+
+  /**
+   * Explicit choice first, then the store's choice if it names a registered provider,
+   * then the first provider the user configured, then the first template whose key is
+   * present in the environment.
+   */
+  private pickActiveProviderId(configured: readonly CustomProviderConfig[]): string {
+    const explicit = this.options.providerId?.trim().toLowerCase()
+    if (explicit) return explicit
+    const stored = this.store?.activeProviderId?.trim().toLowerCase()
+    if (stored && this.providers.has(stored)) return stored
+    const firstConfigured = configured
+      .map(cfg => cfg.id.trim().toLowerCase())
+      .find(id => this.providers.has(id))
+    if (firstConfigured) return firstConfigured
+    const keyed = BUILTIN_PROVIDERS.find(p => this.providers.get(p.id)?.apiKey || (p.envKey && process.env[p.envKey]?.trim()))
+    return keyed?.id ?? BUILTIN_PROVIDERS[0]!.id
   }
 
   reloadProviders() {
     this.store = this.options.providersStore ?? loadProvidersStore(this.options.stateDir)
     this.initProviders()
     return { activeProviderId: this.activeProviderId, model: this.model, firstParty: this.firstParty, providers: this.getProviderStatuses() }
+  }
+
+  /** True when the default route leaves the machine, so a key must exist before calling it. */
+  needsCredentials(): boolean {
+    const active = this.providers.get(this.activeProviderId)
+    return !active || !isLoopbackUrl(active.baseUrl)
   }
 
   getProviderStatuses() {
@@ -235,37 +267,18 @@ export class ModelRouter implements ChatModelPort {
       this.providers.delete(id)
       return
     }
-    const kind: ProviderDriverKind =
-      cfg.kind === 'anthropic' || (cfg.kind === undefined && id === 'anthropic')
-        ? 'anthropic'
-        : cfg.kind === 'openai' || (cfg.kind === undefined && id === 'openai')
-          ? 'openai'
-          : cfg.kind === 'aiu-gateway' || (cfg.kind === undefined && id === 'aiu-gateway')
-            ? 'aiu-gateway'
-            : cfg.kind === 'custom-responses'
-              ? 'openai'
-              : 'openai-compatible'
-
-    const rawBase = cfg.baseUrl
-      ?? (kind === 'anthropic'
-        ? DEFAULT_ANTHROPIC_BASE_URL
-        : kind === 'openai'
-          ? DEFAULT_OPENAI_BASE_URL
-          : kind === 'aiu-gateway'
-            ? this.baseUrl
-            : 'http://127.0.0.1:11434/v1')
-    const normalizedBase = normalizeBaseUrl(rawBase)
-    if (!isSafeLoopbackOrHttps(normalizedBase, kind !== 'aiu-gateway')) {
+    const existing = this.providers.get(id)
+    const kind: ProviderDriverKind = cfg.kind === 'custom-responses'
+      ? 'openai'
+      : cfg.kind ?? existing?.kind ?? 'openai-compatible'
+    const normalizedBase = normalizeBaseUrl(cfg.baseUrl ?? existing?.baseUrl ?? defaultBaseUrl(kind))
+    if (!isSafeLoopbackOrHttps(normalizedBase)) {
       throw new ModelFailure('route')
     }
     const wireApi: 'responses' | 'chat' | 'anthropic' =
       cfg.wireApi
       ?? cfg.wireMode
-      ?? (kind === 'anthropic'
-        ? 'anthropic'
-        : cfg.kind === 'custom-responses' || kind === 'aiu-gateway' || kind === 'openai'
-          ? 'responses'
-          : 'chat')
+      ?? (kind === 'anthropic' ? 'anthropic' : kind === 'openai' ? 'responses' : 'chat')
 
     const models: string[] = []
     if (cfg.defaultModel?.trim()) models.push(cfg.defaultModel.trim())
@@ -282,7 +295,6 @@ export class ModelRouter implements ChatModelPort {
           }
         : undefined
 
-    const existing = this.providers.get(id)
     this.providers.set(id, {
       id,
       kind,
@@ -295,7 +307,7 @@ export class ModelRouter implements ChatModelPort {
       httpHeaders: { ...(existing?.httpHeaders ?? {}), ...(cfg.httpHeaders ?? {}) },
       defaultModel: cfg.defaultModel ?? existing?.defaultModel,
       models: models.length > 0 ? models : (existing?.models ?? []),
-      firstParty: cfg.firstParty ?? (kind === 'aiu-gateway' ? (this.options.firstParty ?? true) : false),
+      firstParty: cfg.firstParty ?? isLoopbackUrl(normalizedBase),
       pricing: pricing ?? existing?.pricing,
     })
   }
@@ -347,15 +359,11 @@ export class ModelRouter implements ChatModelPort {
           { providerId, model, sensitivity: 'normal' },
         )
       }
-      return {
-        providerId,
-        model: providerId === 'aiu-gateway' ? resolveModelSlug(model, this.catalogIds, this.options.modelPresets?.()) : model,
-      }
+      return { providerId, model: resolveModelSlug(model, this.providers.get(providerId)?.models ?? []) }
     }
 
     const lower = trimmed.toLowerCase()
     for (const p of this.providers.values()) {
-      if (p.id === 'aiu-gateway') continue
       if (p.defaultModel?.toLowerCase() === lower || p.models.some(m => m.toLowerCase() === lower)) {
         return { providerId: p.id, model: trimmed }
       }
@@ -365,11 +373,8 @@ export class ModelRouter implements ChatModelPort {
       return { providerId: 'anthropic', model: trimmed }
     }
 
-    const baseProvider = this.providers.get(this.activeProviderId)
-    const model = this.activeProviderId === 'aiu-gateway'
-      ? resolveModelSlug(trimmed, this.catalogIds, this.options.modelPresets?.())
-      : trimmed
-    return { providerId: baseProvider?.id ?? this.activeProviderId, model }
+    const active = this.providers.get(this.activeProviderId)
+    return { providerId: active?.id ?? this.activeProviderId, model: resolveModelSlug(trimmed, active?.models ?? []) }
   }
 
   private toCandidate(target: RoleRouteTarget): ResolvedRouteCandidate {
@@ -392,9 +397,9 @@ export class ModelRouter implements ChatModelPort {
         { providerId, model: target.model, sensitivity: 'normal' },
       )
     }
-    const resolvedModel = prov.id === 'aiu-gateway'
-      ? resolveModelSlug(target.model, this.catalogIds, this.options.modelPresets?.())
-      : (target.model || prov.defaultModel || this.model)
+    const resolvedModel = target.model
+      ? resolveModelSlug(target.model, prov.models)
+      : (prov.defaultModel || this.model)
     return {
       providerId: prov.id,
       kind: prov.kind,
@@ -436,11 +441,9 @@ export class ModelRouter implements ChatModelPort {
         if (override) {
           targets.push(override)
         } else {
-          const activeProv = this.providers.get(this.activeProviderId)
-          const defaultModel = activeProv && activeProv.id !== 'aiu-gateway'
-            ? (this.store?.activeModel?.trim() || activeProv.defaultModel || activeProv.models[0] || 'gpt-4o')
-            : pickRoleModel(activeRole, this.store, this.catalogIds, undefined, this.options.modelPresets?.())
-          targets.push({ providerId: this.activeProviderId, model: defaultModel })
+          const catalog = this.providers.get(this.activeProviderId)?.models ?? []
+          const model = pickRoleModel(activeRole, this.store, catalog, undefined, this.options.modelPresets?.())
+          targets.push({ providerId: this.activeProviderId, model })
         }
       }
     }

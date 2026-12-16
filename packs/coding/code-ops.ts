@@ -26,7 +26,7 @@ import {
   validateGitRef,
 } from './code-paths.ts'
 import { classifySealedRelativePath } from './sealed-test-guard.ts'
-import { runIsolatedGit } from './worktree-manager.ts'
+import { runIsolatedGit } from '../../core/sdk/worktrees.ts'
 
 export interface RepoSearchMatch {
   path: string

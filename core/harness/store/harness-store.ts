@@ -3,26 +3,12 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { LcmForkAnchorPayload } from '../lcm-fork.ts'
 import { isProcessAlive } from '../../runtime/adapter.ts'
 import type {
-  AgentSpec,
-  BoardMessage,
-  BoardMessageAck,
-  DiffNote,
-  DiffNoteStatus,
-  DurableRequestRecord,
-  DurableRequestScope,
-  DurableRequestStatus,
-  DurableToolCheckpoint,
-  DurableToolStatus,
-  DurableTranscriptMessage,
-  DurableTranscriptToolCall,
-  HarnessEvent,
-  HarnessRun,
-  HarnessSession,
-  HarnessState,
-  SharedTask,
-  TaskStatus,
-  ToolReplayPolicy,
+  AgentSpec, BoardMessage, BoardMessageAck, DiffNote, DiffNoteStatus,
+  DurableRequestRecord, DurableRequestScope, DurableRequestStatus, DurableToolCheckpoint, DurableToolStatus,
+  DurableTranscriptMessage, DurableTranscriptToolCall, HarnessEvent, HarnessRun, HarnessSession,
+  HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
+import { HarnessApprovalStore } from './approvals.ts'
 import { SpecRevisions, specDefinition } from './spec-revisions.ts'
 import { BoardAndWakeupsStore } from './board-and-wakeups.ts'
 import { RunsAndSpecsStore, type AllocateBudgetSliceResult, type HarnessRunWithBudget } from './runs-and-specs.ts'
@@ -51,6 +37,7 @@ export class HarnessStore {
   readonly forkAnchors = new Map<string, LcmForkAnchorPayload>()
   private readonly db: DatabaseSync
   readonly specRevisions: SpecRevisions
+  readonly approvals: HarnessApprovalStore
   private readonly runsAndSpecs: RunsAndSpecsStore
   private readonly sessionsAndTasks: SessionsAndTasksStore
   private readonly slicedSessionSet = new Set<string>()
@@ -75,6 +62,7 @@ export class HarnessStore {
     this.runsAndSpecs.ensureV3SchemaIfNeeded()
     this.runsAndSpecs.ensureV4SchemaIfNeeded()
     this.specRevisions = new SpecRevisions(db)
+    this.approvals = new HarnessApprovalStore(db)
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='sessions' AND type='table'").get()) {
       this.runInTransaction(() => {
         for (const spec of this.runsAndSpecs.listAgentSpecs(undefined, { includeDeleted: true })) this.specRevisions.record(spec)
@@ -344,7 +332,7 @@ export class HarnessStore {
     if (!pinned || !live || pinned.owner !== live.owner) throw new Error('AgentSpec no longer available')
     // Changes to isolation or data access require a fresh session with a new grant.
     const fields = ['memoryScope', 'maxSensitivity', 'egress', 'sandboxTier', 'workspacePermission',
-      'defaultCwd', 'workspaceMode', 'mcpServers', 'sendMode', 'runtimeId', 'command', 'args', 'skills'] as const
+      'defaultCwd', 'workspaceMode', 'mcpServers', 'autonomy', 'runtimeId', 'command', 'args', 'skills'] as const
     if (fields.some(field => JSON.stringify(pinned[field]) !== JSON.stringify(live[field]))) {
       throw new Error('AgentSpec execution permissions changed; start a new session')
     }

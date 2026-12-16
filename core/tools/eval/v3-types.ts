@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { MemoryRouter, RetrieveMemoryResult } from '../../knowledge/memory-router.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { SandboxBinaryResolver, SandboxCommandRunner } from '../../runtime/sandbox.ts'
 
 export const EVAL_GATE_MIN_ACCURACY = 0.9
@@ -210,33 +210,6 @@ export interface SkillCandidateReplayEpisode {
   failedCallsAndFixes?: ReadonlyArray<{ tool?: string; error?: string; fix?: string }>
   scopeKey?: string | null
   patternSlug?: string
-}
-
-export interface SkillCandidateReplayGateInput {
-  db?: DatabaseSync
-  owner: string
-  slug: string
-  skillMarkdown?: string
-  brain?: BrainKind
-  modelPort?: ChatModelPort
-  sampleLimit?: number
-  baselineEpisodes?: readonly SkillCandidateReplayEpisode[]
-  candidateEpisodes?: readonly SkillCandidateReplayEpisode[]
-  runEpisode?: (mode: 'baseline' | 'candidate', episode: SkillCandidateReplayEpisode) => Promise<SkillCandidateReplayEpisode> | SkillCandidateReplayEpisode
-  sandbox?: SkillShadowSandboxOptions
-  nowMs?: number
-}
-
-export interface SkillCandidateReplayGateResult {
-  passed: boolean
-  episodesChecked: number
-  baselinePassRate: number
-  candidatePassRate: number
-  candidateVerdictViolationCount: number
-  baselineAvgLatencyMs: number
-  candidateAvgLatencyMs: number
-  sandboxResult?: SkillShadowSandboxResult
-  reason: string
 }
 
 export const LlmJudgeSchema = z.object({

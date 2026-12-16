@@ -31,7 +31,7 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
   public let unverifiedReplyRef: String?
   public let intentKey: String?
   public let idempotencyKey: String?
-  public let sendMode: String?
+  public let autonomy: String?
   public let visibleAt: Int64?
   public let verificationBadge: String?
   public let slowSourceLabel: String?
@@ -48,8 +48,8 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
     return (trimmed?.isEmpty == false) ? trimmed : nil
   }
 
-  public var isAuto60sCard: Bool {
-    sendMode == "auto-60s" || sendMode == "auto_60s"
+  public var isAutoUndoCard: Bool {
+    autonomy == "auto_undo"
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -57,7 +57,7 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
     case dueAt, pendingSince, freshness, itemCount, items, entityKey, waitingFor
     case reason, replyStatus, unverifiedReplyRef
     case intentKey, intent_key, idempotencyKey, idempotency_key
-    case sendMode, send_mode, visibleAt, visible_at
+    case autonomy, visibleAt, visible_at
     case verificationBadge, verification_badge, slowSourceLabel, slow_source_label
     case cancelledOob, cancelled_oob, driftWarning, drift_warning
   }
@@ -86,8 +86,7 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
       ?? c.decodeIfPresent(String.self, forKey: .intent_key))
     self.idempotencyKey = try (c.decodeIfPresent(String.self, forKey: .idempotencyKey)
       ?? c.decodeIfPresent(String.self, forKey: .idempotency_key))
-    self.sendMode = try (c.decodeIfPresent(String.self, forKey: .sendMode)
-      ?? c.decodeIfPresent(String.self, forKey: .send_mode))
+    self.autonomy = try c.decodeIfPresent(String.self, forKey: .autonomy)
     self.visibleAt = try (c.decodeIfPresent(Int64.self, forKey: .visibleAt)
       ?? c.decodeIfPresent(Int64.self, forKey: .visible_at))
     self.verificationBadge = try (c.decodeIfPresent(String.self, forKey: .verificationBadge)
@@ -103,25 +102,21 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
 
 public struct PerceptionStats: Codable, Equatable, Sendable {
   public let phaticCollapsedCount: Int
-  public let deepFlowBufferedCount: Int
   public let stateLabel: String
   public let releaseBoundary: String?
 
   public init(
     phaticCollapsedCount: Int = 0,
-    deepFlowBufferedCount: Int = 0,
     stateLabel: String = "正常监听",
     releaseBoundary: String? = nil
   ) {
     self.phaticCollapsedCount = phaticCollapsedCount
-    self.deepFlowBufferedCount = deepFlowBufferedCount
     self.stateLabel = stateLabel
     self.releaseBoundary = releaseBoundary
   }
 
   private enum CodingKeys: String, CodingKey {
     case phaticCollapsedCount, phatic_collapsed_count
-    case deepFlowBufferedCount, deep_flow_buffered_count
     case stateLabel, state_label
     case releaseBoundary, release_boundary
   }
@@ -130,8 +125,6 @@ public struct PerceptionStats: Codable, Equatable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     self.phaticCollapsedCount = try (c.decodeIfPresent(Int.self, forKey: .phaticCollapsedCount)
       ?? c.decodeIfPresent(Int.self, forKey: .phatic_collapsed_count)) ?? 0
-    self.deepFlowBufferedCount = try (c.decodeIfPresent(Int.self, forKey: .deepFlowBufferedCount)
-      ?? c.decodeIfPresent(Int.self, forKey: .deep_flow_buffered_count)) ?? 0
     self.stateLabel = try (c.decodeIfPresent(String.self, forKey: .stateLabel)
       ?? c.decodeIfPresent(String.self, forKey: .state_label)) ?? "心流保护中"
     if let rbStr = try? (c.decodeIfPresent(String.self, forKey: .releaseBoundary)
@@ -149,7 +142,6 @@ public struct PerceptionStats: Codable, Equatable, Sendable {
     guard let boundary, !boundary.isEmpty, releaseBoundary == nil else { return self }
     return PerceptionStats(
       phaticCollapsedCount: phaticCollapsedCount,
-      deepFlowBufferedCount: deepFlowBufferedCount,
       stateLabel: stateLabel,
       releaseBoundary: boundary
     )
@@ -158,7 +150,6 @@ public struct PerceptionStats: Codable, Equatable, Sendable {
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encode(phaticCollapsedCount, forKey: .phaticCollapsedCount)
-    try c.encode(deepFlowBufferedCount, forKey: .deepFlowBufferedCount)
     try c.encode(stateLabel, forKey: .stateLabel)
     try c.encodeIfPresent(releaseBoundary, forKey: .releaseBoundary)
   }

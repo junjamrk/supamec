@@ -1,5 +1,10 @@
-import { proposalDedupeKey } from '../../proactivity/attention-proposals.ts'
 import type { DatabaseSync } from 'node:sqlite'
+
+/** Frozen copy of the retired proposal dedupe key, so this backfill stays reproducible (062 drops the table). */
+function proposalDedupeKey(situation: string | null, kind: string, refs: readonly string[], time: number): string {
+  const boundary = kind === 'jit_context_surfacing' || kind === 'stuck_thrashing_assist'
+  return JSON.stringify([situation, kind, [...refs].sort(), boundary ? time : null])
+}
 
 export const attentionTriageBudgetSql = `
   CREATE TABLE IF NOT EXISTS attention_triage_budget (
@@ -7,7 +12,7 @@ export const attentionTriageBudgetSql = `
   );
 `
 
-export const attentionProposalSql = `
+const attentionProposalSql = `
   CREATE TABLE IF NOT EXISTS attention_proposals (
     proposal_id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,

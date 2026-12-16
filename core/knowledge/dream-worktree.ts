@@ -18,7 +18,6 @@ import {
   type AceDeltaOperation,
   type SkillToolRegistryLike,
 } from './ace-curator.ts'
-import { ClaimsStore } from './claims-store.ts'
 import {
   appendProposalSection,
   createLlmDreamConsolidator,
@@ -136,7 +135,7 @@ export async function runDreamInWorktree(
 
     try {
       runGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
-      const claims = db ? new ClaimsStore(db, () => now) : undefined
+      const claims = db ? host.store.claims : undefined
       let aceResult: AceApplyResult | undefined
       let weeklySummary: WeeklyDreamSummary | undefined
       const pendingSignalsToMark: Array<{ signalId: string, createdAt: string }> = []
@@ -371,6 +370,7 @@ export async function runDreamInWorktree(
           nowMs: now,
           tombstoneFilePath: host.tombstoneFilePath,
           db,
+          ...(claims ? { claims } : {}),
           owner: input.owner,
           truthLossCap: input.truthLossCap,
         })

@@ -1,4 +1,5 @@
 import Foundation
+import SupaMecAPI
 
 public struct SpecSyncConfirmation: Codable, Equatable, Sendable {
   public let synced: Bool?
@@ -208,7 +209,7 @@ extension HarnessCockpitStore {
     let resolvedWorkspacePerm = SuperAgentSpec.normalizedWorkspacePermission(spec.workspacePermission, sandbox: spec.sandbox)
     let resolvedMemoryScope = spec.memoryScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       ? "run" : spec.memoryScope.trimmingCharacters(in: .whitespacesAndNewlines)
-    let resolvedSendMode = SuperAgentSpec.normalizedSendMode(spec.sendMode)
+    let resolvedAutonomy = SuperAgentSpec.normalizedAutonomy(spec.autonomy)
 
     var payload: [String: Any] = [
       "spec_id": spec.id,
@@ -222,7 +223,7 @@ extension HarnessCockpitStore {
       "workspace_mode": resolvedWorkspaceMode,
       "workspace_permission": resolvedWorkspacePerm,
       "memory_scope": resolvedMemoryScope,
-      "send_mode": resolvedSendMode,
+      "autonomy": resolvedAutonomy,
       "daily_checkins": spec.dailyCheckins,
       "enabled": spec.enabled,
       "tools": spec.tools.filter { !$0.isEmpty },
@@ -249,7 +250,7 @@ extension HarnessCockpitStore {
       if isUpdate {
         do {
           responseData = try await transport.performCoreRequest(method: "PATCH", segments: ["api", "harness", "specs", spec.id], jsonBody: payload)
-        } catch CoreReadError.missing {
+        } catch CoreError.missing {
           responseData = try await transport.performCoreRequest(method: "POST", segments: ["api", "harness", "specs"], jsonBody: payload)
         }
       } else {
@@ -331,7 +332,7 @@ extension HarnessCockpitStore {
     if transport.isCoreAPIConfigured {
       do {
         _ = try await transport.performCoreRequest(method: "DELETE", segments: ["api", "harness", "specs", cleanId])
-      } catch CoreReadError.missing {
+      } catch CoreError.missing {
         // Already absent
       } catch {
         onAudit?("从 Core 删除 Agent 蓝图 \(cleanId) 失败：\(error.localizedDescription)")
@@ -405,7 +406,7 @@ extension HarnessCockpitStore {
       defaultCwd: spec.defaultCwd?.trimmingCharacters(in: .whitespacesAndNewlines),
       workspacePermission: SuperAgentSpec.normalizedWorkspacePermission(spec.workspacePermission, sandbox: spec.sandbox),
       memoryScope: spec.memoryScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "run" : spec.memoryScope.trimmingCharacters(in: .whitespacesAndNewlines),
-      sendMode: SuperAgentSpec.normalizedSendMode(spec.sendMode),
+      autonomy: SuperAgentSpec.normalizedAutonomy(spec.autonomy),
       budget: spec.budget,
       tools: spec.tools.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
       toolsDeny: spec.toolsDeny.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },

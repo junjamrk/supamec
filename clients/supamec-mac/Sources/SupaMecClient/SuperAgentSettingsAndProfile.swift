@@ -40,6 +40,8 @@ public struct SupaMecCapsuleToggle: View {
 
 // MARK: - Settings Bridge from Host Shell (DesktopPreferences + Core Workspace)
 
+/// Everything the host app owns (macOS login item, notification permission, download folder,
+/// updates and diagnostics) reaches the one settings surface through this bridge.
 public struct SuperSettingsBridge {
   public var showInMenuBar: Binding<Bool>
   public var notifications: Bool
@@ -55,6 +57,17 @@ public struct SuperSettingsBridge {
   public var onToggleNotifications: (Bool) -> Void
   public var onToggleStrictHide: () -> Void
   public var onResetDemo: () -> Void
+  /// Notifications are switched off for SupaMec in System Settings.
+  public var notificationsBlocked: Bool
+  public var onOpenNotificationSettings: (() -> Void)?
+  public var openAtLogin: Binding<Bool>?
+  public var openAtLoginNeedsApproval: Bool
+  public var onApproveLoginItem: (() -> Void)?
+  public var downloadFolder: String?
+  public var onChooseDownloadFolder: (() -> Void)?
+  public var errorMessage: String?
+  /// Host-rendered updates and diagnostics, shown in the About tab.
+  public var about: AnyView?
 
   public init(
     showInMenuBar: Binding<Bool>,
@@ -70,7 +83,16 @@ public struct SuperSettingsBridge {
     versionLabel: String,
     onToggleNotifications: @escaping (Bool) -> Void,
     onToggleStrictHide: @escaping () -> Void,
-    onResetDemo: @escaping () -> Void
+    onResetDemo: @escaping () -> Void,
+    notificationsBlocked: Bool = false,
+    onOpenNotificationSettings: (() -> Void)? = nil,
+    openAtLogin: Binding<Bool>? = nil,
+    openAtLoginNeedsApproval: Bool = false,
+    onApproveLoginItem: (() -> Void)? = nil,
+    downloadFolder: String? = nil,
+    onChooseDownloadFolder: (() -> Void)? = nil,
+    errorMessage: String? = nil,
+    about: AnyView? = nil
   ) {
     self.showInMenuBar = showInMenuBar
     self.notifications = notifications
@@ -86,6 +108,15 @@ public struct SuperSettingsBridge {
     self.onToggleNotifications = onToggleNotifications
     self.onToggleStrictHide = onToggleStrictHide
     self.onResetDemo = onResetDemo
+    self.notificationsBlocked = notificationsBlocked
+    self.onOpenNotificationSettings = onOpenNotificationSettings
+    self.openAtLogin = openAtLogin
+    self.openAtLoginNeedsApproval = openAtLoginNeedsApproval
+    self.onApproveLoginItem = onApproveLoginItem
+    self.downloadFolder = downloadFolder
+    self.onChooseDownloadFolder = onChooseDownloadFolder
+    self.errorMessage = errorMessage
+    self.about = about
   }
 }
 
@@ -137,7 +168,7 @@ public struct SuperAgentSettingsModal: View {
       .padding(.top, 18)
       .padding(.bottom, 12)
 
-      // Single-line 5-tab bar (zero wrapping)
+      // Single-line tab bar (zero wrapping)
       HStack(spacing: 2) {
         ForEach(SuperSettingsTab.allCases) { tab in
           let active = store.settingsTab == tab
@@ -171,7 +202,12 @@ public struct SuperAgentSettingsModal: View {
           case .appearance: appearanceTab
           case .vault: vaultTab
           case .privacy: privacyTab
+          case .remote: SuperSettingsRemoteAccessTab(connection: store.transport, reduceMotion: bridge.reduceMotion.wrappedValue)
           case .about: aboutTab
+          }
+          if let problem = bridge.errorMessage {
+            Text(verbatim: problem).font(Theme.font(12)).foregroundStyle(Color(rgb: 0xc9372c))
+              .textSelection(.enabled)
           }
         }
         .padding(22)
@@ -227,10 +263,24 @@ public struct SuperAgentSettingsModal: View {
       settingsTile {
         toggleRow("在菜单栏显示图标", subtitle: "方便快速唤回主窗口与未读提醒", isOn: bridge.showInMenuBar)
         Divider().padding(.vertical, 4)
-        toggleRow("桌面通知", subtitle: "收到本机 Core 个人提醒时发送系统横幅", isOn: Binding(
-          get: { bridge.notifications },
-          set: { bridge.onToggleNotifications($0) }
-        ))
+        if bridge.notificationsBlocked {
+          HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("桌面通知").font(Theme.font(13, .semibold))
+              Text("已在系统设置中关闭").font(Theme.font(11)).foregroundStyle(Color(rgb: 0xc9372c))
+            }
+            Spacer()
+            if let open = bridge.onOpenNotificationSettings {
+              Button("打开系统设置", action: open)
+                .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
+            }
+          }
+        } else {
+          toggleRow("桌面通知", subtitle: "收到本机 Core 个人提醒时发送系统横幅", isOn: Binding(
+            get: { bridge.notifications },
+            set: { bridge.onToggleNotifications($0) }
+          ))
+        }
         Divider().padding(.vertical, 4)
         toggleRow("提醒提示音", subtitle: "新提醒到达时播放默认系统提示音", isOn: bridge.sound)
         Divider().padding(.vertical, 4)
@@ -247,6 +297,34 @@ public struct SuperAgentSettingsModal: View {
             }
           )
         )
+      }
+
+      if bridge.openAtLogin != nil || bridge.onChooseDownloadFolder != nil {
+        settingsTile {
+          if let openAtLogin = bridge.openAtLogin {
+            toggleRow("开机启动", subtitle: "登录 macOS 后自动打开 SupaMec", isOn: openAtLogin)
+            if bridge.openAtLoginNeedsApproval, let approve = bridge.onApproveLoginItem {
+              Button("在系统设置中批准登录项", action: approve)
+                .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
+            }
+          }
+          if bridge.openAtLogin != nil && bridge.onChooseDownloadFolder != nil {
+            Divider().padding(.vertical, 4)
+          }
+          if let choose = bridge.onChooseDownloadFolder {
+            HStack(spacing: 10) {
+              VStack(alignment: .leading, spacing: 2) {
+                Text("下载位置").font(Theme.font(13, .semibold))
+                Text(verbatim: bridge.downloadFolder ?? "")
+                  .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
+                  .lineLimit(1).truncationMode(.middle)
+              }
+              Spacer()
+              Button("更改…", action: choose)
+                .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
+            }
+          }
+        }
       }
 
       settingsTile {
@@ -518,6 +596,8 @@ public struct SuperAgentSettingsModal: View {
           Badge(text: "纯 SwiftUI", foreground: Theme.green, background: Color(rgb: 0xe8f3ec))
         }
       }
+
+      if let about = bridge.about { about }
 
       settingsTile {
         VStack(alignment: .leading, spacing: 6) {

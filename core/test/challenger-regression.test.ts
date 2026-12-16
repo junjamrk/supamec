@@ -1,3 +1,4 @@
+import { UnifiedPolicyGate } from '../policy/gate.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -31,11 +32,11 @@ import {
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { applyProposal as applyProposalSingleSource, ProposalApplier } from '../knowledge/proposal-applier.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { EvalHarnessV3 } from '../tools/eval/eval-harness-v3.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
-import { DEFAULT_RISK_AUTO_MIN_JITTER_MS, resolveSendPolicy } from '../outbound/send-mode.ts'
+import { DEFAULT_RISK_AUTO_MIN_JITTER_MS, resolveSendPolicy } from '../outbound/send-plan.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -46,23 +47,8 @@ const peerA = formatRef({ platform: 'feishu', tenant: TENANT, kind: 'participant
 const msgRef = (id: string) => formatRef({ platform: 'feishu', tenant: TENANT, kind: 'message', nativeId: id })
 
 function makeAutoSilentEligible(store: Store, owner: string, target: string, nowMs: number): void {
-  for (let i = 0; i < 10; i += 1) {
-    store.sendModes.recordPromotionEvent({
-      owner,
-      contactRef: target,
-      category: 'general',
-      modified: false,
-      at: nowMs - (i + 1) * 60_000,
-    })
-  }
-  store.sendModes.setPolicy({
-    owner,
-    contactRef: target,
-    category: 'general',
-    initiative: 'normal',
-    sendMode: 'auto-silent',
-    at: nowMs,
-  })
+  new UnifiedPolicyGate(store.rawDb).setDial(owner, `contact:${target}`, 'autonomyLevel', 'silent_auto', nowMs)
+  new UnifiedPolicyGate(store.rawDb).setDial(owner, `contact:${target}`, 'initiative', 1, nowMs)
 }
 
 describe('Challenger Gate 2 Reproducible Regressions', () => {
@@ -180,7 +166,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
         intent.memoryTrustTags?.includes('agent_dreamed'),
         `Expected Loophole 5 to propagate agent_dreamed from DualBrainKB via /api/chief/ask, got ${JSON.stringify(intent.memoryTrustTags)}`,
       )
-      assert.equal(intent.sendMode, 'default')
+      assert.equal(intent.autonomy, 'ask')
     } finally {
       verifyStore.close()
     }
@@ -219,7 +205,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
 
   it('R-03 (Outbound): non-finite requestedJitterMs (NaN) cannot bypass >= 3000ms larkx jitter enforcement', async (t) => {
     const plan = resolveSendPolicy({
-      policy: { initiative: 'normal', sendMode: 'auto-silent', autoSilentEligible: true },
+      policy: { initiative: 1, level: 'silent_auto' },
       allowRiskAutoSend: true,
       requestedJitterMs: Number.NaN,
       idempotencyKey: 'k1',

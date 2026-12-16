@@ -1,6 +1,6 @@
 import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
 import { sensitivityFromTaintTags } from '../../harness/schema.ts'
-import type { ChatModelPort, ChatTurnUsage } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnUsage } from '../../ports.ts'
 import {
   evaluateChiefBeforeToolCall,
   MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS,

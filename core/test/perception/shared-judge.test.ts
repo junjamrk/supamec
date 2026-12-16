@@ -6,7 +6,7 @@ import { ChatWorker } from '../../derive/chat-worker.ts'
 import { formatRef, type Change } from '../../domain.ts'
 import type { ModelPort, UserSessionConnector } from '../../ports.ts'
 import { PerceptionJudge } from '../../perception/judge.ts'
-import { AmbientJudge } from '../../proactivity/ambient-judge.ts'
+import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
 import { Store } from '../../storage/store.ts'
 
 const ref = (kind: 'participant' | 'conversation' | 'message', nativeId: string) =>
@@ -58,7 +58,7 @@ for (const order of ['chat-first','ambient-first','concurrent'] as const) {
     }
     const worker = new ChatWorker(store,clock,{scopes:[{owner:'owner',project:'project',connector:'fixture',sessionOwner:me,
       stream,aliases:[],sensitivity:'l4'}],model},{fixture:connector},()=>true,judge)
-    const ambient = new AmbientJudge(store.rawDb,{judge:batch=>worker.judgeAmbient(batch)})
+    const ambient = new AmbientEngagement(store.rawDb,{judge:batch=>worker.judgeAmbient(batch)})
     worker.registered('fixture',me,stream,version)
     worker.start()
     t.after(async()=>{await worker.stop();store.close()})

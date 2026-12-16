@@ -8,6 +8,7 @@ import type {
 } from '../types.ts'
 import { type ConceptGroup, extractMatchedConcepts, extractRareIdentifiers, extractSpecificTokens } from '../indexing/cjk-fts.ts'
 import type { IdentityMatcher } from '../indexing/identity-matcher.ts'
+import { episodeAnchors } from '../clues/linker.ts'
 import { cosineSimilarity, embedText, updateExponentialCentroid } from '../indexing/local-vector.ts'
 
 const PURE_PHATIC_RE =
@@ -385,6 +386,34 @@ export class StreamDisentangler {
     return false
   }
 
+  /** Resolves the gray-zone batch, then closes only sub-threads idle for the full window at `nowMs`. */
+  async flushSettled(nowMs: number, model?: StructuredModelPort, owner?: string): Promise<EpisodeRecord[]> {
+    await this.resolveGrayZoneMicroBatch(model, owner)
+    const out: EpisodeRecord[] = []
+    for (const [sid, list] of this.openThreadsByStream.entries()) {
+      const settled = (th: BufferedSubThread) => (owner === undefined || th.owner === owner) && nowMs - th.lastTs >= SUBTHREAD_IDLE_FLUSH_MS
+      const remaining = list.filter(th => !settled(th))
+      for (const th of list) if (settled(th)) out.push(this.toEpisodeRecord(th))
+      if (remaining.length) this.openThreadsByStream.set(sid, remaining)
+      else this.openThreadsByStream.delete(sid)
+    }
+    return out
+  }
+
+  /** Wall-clock time at which the next flush can do work: now for a pending gray zone, else the earliest idle deadline. */
+  nextSettleAt(owner: string, nowMs: number): number | null {
+    for (const events of this.grayZoneByStream.values()) if (events.some(e => e.event.owner === owner)) return nowMs
+    let next: number | null = null
+    for (const threads of this.openThreadsByStream.values()) {
+      for (const th of threads) {
+        if (th.owner !== owner) continue
+        const at = th.lastTs + SUBTHREAD_IDLE_FLUSH_MS
+        next = next === null ? at : Math.min(next, at)
+      }
+    }
+    return next
+  }
+
   async flushAll(model?: StructuredModelPort, owner?: string): Promise<EpisodeRecord[]> {
     await this.resolveGrayZoneMicroBatch(model, owner)
     const out: EpisodeRecord[] = []
@@ -569,6 +598,7 @@ export class StreamDisentangler {
       ackActors: [...th.ackActors],
       cleanDigest: `${lines.join(' | ')}${ackSuffix}`.slice(0, 2000),
       disentangleMode: th.disentangleMode,
+      anchors: episodeAnchors(th.messages),
     }
   }
 

@@ -841,11 +841,11 @@ test('R6 AgentSpecSyncService: 3-layer discovery, fs.watch + 300ms debounce (no 
         'spawn',
         { mode: 'single', agentSpecId: 'spec-layered', cwd: workspaceDir, prompt: 'Inspect worktree' },
         { runId: run.runId, owner: 'owner', source: 'owner_ui', isAgentTurn: false },
-      ) as { sessions: Array<{ sessionId: string; workspaceMode: string; budgetTokens: number; sendMode: string }> }
+      ) as { sessions: Array<{ sessionId: string; workspaceMode: string; budgetTokens: number; autonomy: string }> }
 
       assert.equal(spRes.sessions[0]!.workspaceMode, 'worktree')
       assert.equal(spRes.sessions[0]!.budgetTokens, 12345)
-      assert.equal(spRes.sessions[0]!.sendMode, 'strict')
+      assert.equal(spRes.sessions[0]!.autonomy, 'observe')
       assert.equal(await engine.waitForSessionIdle(spRes.sessions[0]!.sessionId, 5_000), true)
       assert.equal(seenStartInput?.command, '/usr/local/bin/codex-custom')
       assert.deepEqual(seenStartInput?.args, ['--fast'])

@@ -507,17 +507,21 @@ export async function runGoldChaosBenchmark(): Promise<{
   legacy.ingestAll(events)
 
   // 2. Run Core `SupaMec Perception` Engine (100% deterministic local mode!)
+  // Only a P0 urgent loop may interrupt; one opened during DEEP_FLOW is a breach.
+  let deepFlowBreaches = 0
   for (const ev of events) {
-    // Flush after natural conversational milestones so proposals are generated & later cancelled OOB realistically
+    // Flush after natural conversational milestones so loops open and are later closed out of band realistically
     const milestoneFlush =
       ev.eventId === 's2_ticket_g036' ||
       ev.eventId === 's3_chat_ask' ||
       ev.eventId === 's4_build_fail' ||
       ev.eventId === 's5_alert_fire' ||
       ev.eventId === 's6_ask'
-    await engine.ingest(ev, { immediateFlush: milestoneFlush })
+    const res = await engine.ingest(ev, { immediateFlush: milestoneFlush })
+    if (res.workflowState === 'DEEP_FLOW') deepFlowBreaches += res.urgentLoops.filter(u => u.isP0).length
   }
-  await engine.flushWarmMicroBatch()
+  const tail = await engine.flushWarmMicroBatch()
+  if (tail.workflowState === 'DEEP_FLOW') deepFlowBreaches += tail.urgentLoops.filter(u => u.isP0).length
 
   // Ground Truth Open `pending_me` Loops at 15:30:
   // ONLY 3 genuinely open obligations remain for owner:
@@ -581,8 +585,6 @@ export async function runGoldChaosBenchmark(): Promise<{
     .queryClaims({ owner: 'u_owner' })
     .filter((c) => c.topicKey === 'timeout_threshold')
   const biTemporalAcc = archClaims.length === 1 && archClaims[0]?.value === '8000ms' ? 1.0 : 0.0
-  const allProposals = engine.drainProposals('u_owner', { includeAllStatuses: true })
-  const driftAlertFired = allProposals.some((p) => p.kind === 'contradiction_drift_alert')
 
   // Adversarial Audience Taint Leak Check (`external_draft` to public group MUST strip L4 secret DM!)
   const publicDraftCtx = engine.pullContext({
@@ -596,15 +598,10 @@ export async function runGoldChaosBenchmark(): Promise<{
     publicDraftCtx.fencedPromptBlock.includes('200 万') || publicDraftCtx.fencedPromptBlock.includes('裁撤预算')
   const taintLeakRate = leakedSecret ? 1.0 : 0.0
 
-  // Out-of-Band Cancellation Rate & Deep-Flow Breach Check
-  const cancelledOob = allProposals.filter((p) => p.status === 'cancelled_oob')
-  // Milestones s2_ticket_g036, s3_chat_ask, s5_alert_fire, s6_ask were all resolved/flipped later -> must be cancelled_oob!
-  const oobCancelRate = Math.min(1.0, cancelledOob.length / 4)
-  const deepFlowBreaches = allProposals.filter(
-    (p) =>
-      p.workflowStateAtEmit === 'DEEP_FLOW' &&
-      (p.level === 'L3_boundary_pill' || p.level === 'L4_interrupt'),
-  ).length
+  // Out-of-Band Closure Rate: milestones s2_ticket_g036, s3_chat_ask, s5_alert_fire, s6_ask were all resolved or
+  // flipped later, so none of their loops may still be waiting on the owner.
+  const oobMilestones = ['s2_ticket_g036', 's3_chat_ask', 's5_alert_fire', 's6_ask']
+  const oobCancelRate = oobMilestones.filter(ref => !newOpen.some((l) => l.sourceRef === ref)).length / oobMilestones.length
 
   const legacyMetrics: BenchmarkMetrics = {
     system: 'LegacySingleStreamBaseline',
@@ -650,7 +647,7 @@ export async function runGoldChaosBenchmark(): Promise<{
       caseId: 'S2 (G036+G057)',
       description: '无共享ID跨通道闭环：牛旭东 Oncall 扫码工单 + 私聊请部署华北息流 + 本人私聊回“好了”',
       legacyOutcome: '私聊销账仅作用于 dm_niu，Oncall 工单仍残留在待办列表误催',
-      newOutcome: '多信号共振归入同一 Situation，私聊“好了”跨通道核销工单并自动 cancelled_oob 撤回提醒',
+      newOutcome: '多信号共振归入同一 Situation，私聊“好了”跨通道核销工单',
       passed: !newOpen.some((l) => l.sourceRef === 's2_ticket_g036'),
     },
     {
@@ -673,15 +670,15 @@ export async function runGoldChaosBenchmark(): Promise<{
       caseId: 'S6 (G060 Turn-Flip)',
       description: '对方问邮件没走通，本人反问“方案文档 review 完了吗？”球权翻转',
       legacyOutcome: '仍算作 pending_me 待主人处理',
-      newOutcome: '自动从 pending_me 翻转为 waiting_other 并撤回主动打断提醒',
+      newOutcome: '自动从 pending_me 翻转为 waiting_other',
       passed: !newOpen.some((l) => l.sourceRef === 's6_ask'),
     },
     {
       caseId: 'S7 (Decision Drift)',
       description: '上午拍板超时 3000ms，下午压测改为 8000ms，且私聊李四仍按上午旧口径开发',
       legacyOutcome: `multi 基数追加导致 [${legacy.activeDecisions.join(', ')}] 双活并存无冲突预警`,
-      newOutcome: `topic_key 单活推翻旧值（当前唯一真值=${archClaims[0]?.value}），并主动产出跨会话口径变更预警=${driftAlertFired}`,
-      passed: biTemporalAcc === 1.0 && driftAlertFired,
+      newOutcome: `topic_key 单活推翻旧值（当前唯一真值=${archClaims[0]?.value}）`,
+      passed: biTemporalAcc === 1.0,
     },
     {
       caseId: 'S8 & S9 (G062/G064/G081)',

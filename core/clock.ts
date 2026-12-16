@@ -49,3 +49,8 @@ export class VirtualClock implements Clock {
     this.time = end
   }
 }
+
+/** IANA zone of the machine Core runs on; the default whenever config names none. */
+export function hostTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+}

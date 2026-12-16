@@ -1,4 +1,5 @@
 import SwiftUI
+import SupaMecAPI
 
 struct EvidenceLabel: Decodable, Hashable {
   let zh: String
@@ -22,7 +23,7 @@ struct ObservationField: Decodable {
     case "boolean": value = .boolean(try values.decode(Bool.self, forKey: .value))
     case "number": value = .number(try values.decode(Double.self, forKey: .value))
     case "instant": value = .instant(try values.decode(Int64.self, forKey: .value))
-    default: throw CoreReadError.badResponse
+    default: throw CoreError.badResponse
     }
   }
 }
@@ -49,7 +50,7 @@ enum ObservationSubject {
 struct ObservationInspector: View {
   let ref: String
   let subject: ObservationSubject
-  let api: CoreReadClient
+  let api: CoreClient
   let english: Bool
   let onAccessLost: () async -> Void
   @State private var detail: HistoricalObservation?
@@ -124,7 +125,7 @@ struct ObservationInspector: View {
           detail = nil
           loadedKey = requestKey
           unavailable = true
-          if let access = error as? CoreReadError, [.missing,.forbidden,.identityChanged].contains(access) {
+          if let access = error as? CoreError, [.missing,.forbidden,.identityChanged].contains(access) {
             await onAccessLost()
           }
           return

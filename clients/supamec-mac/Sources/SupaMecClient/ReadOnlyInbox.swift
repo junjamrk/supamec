@@ -1,12 +1,13 @@
 import Foundation
 import Combine
+import SupaMecAPI
 
 public enum ReadOnlyLaunchMode: Equatable {
   case fixture, checkFixture, core(URL)
 
   public init?(arguments: [String], coreURL: String? = nil, desktopBundle: Bool = false) {
     if arguments.isEmpty, desktopBundle || coreURL != nil {
-      guard let coreURL, let origin = URL(string: coreURL).flatMap(CoreReadClient.loopbackOrigin) else { return nil }
+      guard let coreURL, let origin = URL(string: coreURL).flatMap(CoreClient.loopbackOrigin) else { return nil }
       self = .core(origin)
       return
     }
@@ -15,7 +16,7 @@ public enum ReadOnlyLaunchMode: Equatable {
     case ["--check-fixture"]: self = .checkFixture
     default:
       guard arguments.count == 2, arguments[0] == "--core", let input = URL(string: arguments[1]),
-            let origin = CoreReadClient.loopbackOrigin(input) else { return nil }
+            let origin = CoreClient.loopbackOrigin(input) else { return nil }
       self = .core(origin)
     }
   }

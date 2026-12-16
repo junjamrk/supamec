@@ -698,7 +698,7 @@ export function createPersonalOpsPack(opts: CreatePersonalOpsPackOptions = {}): 
         workspaceMode: 'inherit',
         workspacePermission: 'read_only',
         memoryScope: 'work',
-        sendMode: 'strict',
+        autonomy: 'observe',
         effort: 'medium',
         systemPrompt: 'Coordinate schedules, detect calendar conflicts, triage inbox threads into open loops, and keep all outbound invites/emails gated by R5/R6 owner confirmation.',
         tools: ['calendar_agenda_read', 'mail_inbox_triage', 'ops_clip_to_kb_and_loop'],

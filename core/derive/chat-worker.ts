@@ -1,7 +1,7 @@
 import { createDeterministicTriageModel, isOfflineOrTokenFailure } from './chat-intake-offline.ts'
 export { createDeterministicTriageModel } from './chat-intake-offline.ts'
 import { PerceptionJudge, ambientRequest, type Judgment } from '../perception/judge.ts'
-import type { ObservedAmbientMessage } from '../proactivity/ambient-judge.ts'
+import type { ObservedAmbientMessage } from '../proactivity/ambient-engagement.ts'
 import { alternateInternalRef } from '../legacy-ref-migration.ts'
 import { applyCalendarReceipt, calendarSourceRef } from './chat-calendar-receipt.ts'
 import type { SourceSnapshot,Watch } from '../watch/decide.ts'

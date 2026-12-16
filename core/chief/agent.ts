@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { WakeupQueueItem } from '../harness/store.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import {
   buildChiefInstructions,
   buildToolFreeSynthesisMessages,

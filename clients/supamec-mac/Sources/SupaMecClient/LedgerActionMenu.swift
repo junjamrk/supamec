@@ -1,4 +1,5 @@
 import SwiftUI
+import SupaMecAPI
 
 enum LedgerChoice: Equatable {
   case hour, tomorrow, completion, resume, undo
@@ -12,7 +13,7 @@ enum LedgerChoice: Equatable {
       body["action"]="snooze"; body["until"]=["afterSeconds":3600]
     case .tomorrow:
       guard let day=calendar.date(byAdding:.day,value:1,to:calendar.startOfDay(for:now)),
-            let end=calendar.date(bySettingHour:9,minute:30,second:0,of:day,matchingPolicy:.nextTime,repeatedTimePolicy:.first,direction:.forward) else { throw CoreReadError.badResponse }
+            let end=calendar.date(bySettingHour:9,minute:30,second:0,of:day,matchingPolicy:.nextTime,repeatedTimePolicy:.first,direction:.forward) else { throw CoreError.badResponse }
       body["action"]="snooze"; body["until"]=["time":ISO8601DateFormatter().string(from:end)]
     case .reply(let token):
       body["action"]="snooze"; body["until"]=["condition":"reply","token":token]

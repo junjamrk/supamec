@@ -9,6 +9,7 @@ const RELATION_MULTIPLIER: Readonly<Record<RelationKind, number>> = {
   SUPERSEDES: 0.9,
   CONTRADICTS: 1.2,
   BLOCKS: 1.15,
+  FOLLOWS: 0.9,
   CAUSED_BY: 0.9,
   CAUSED_BY_MEETING: 0.95,
   PEER_CLAIMED: 0.85,

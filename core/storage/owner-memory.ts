@@ -132,8 +132,16 @@ export class OwnerMemoryStore {
   private ownerMemoryWritesRetired = false
   private readonly db: DatabaseSync
 
-  constructor(db: DatabaseSync) {
+  private readonly sharedClaims: ClaimsStore | undefined
+
+  /** `claims` is the Store's shared instance, so compatibility writes fire the same change hooks. */
+  constructor(db: DatabaseSync, claims?: ClaimsStore) {
     this.db = db
+    this.sharedClaims = claims
+  }
+
+  private claims(): ClaimsStore | undefined {
+    return this.sharedClaims ?? ClaimsStore.openExisting(this.db)
   }
 
   attachMemoryRouter(router: SuperAgentMemoryRouterPort | null, options: { retireOwnerMemoryWrites?: boolean } = {}): void {
@@ -200,7 +208,7 @@ export class OwnerMemoryStore {
       if (this.memoryRouter?.listCompatMemory) {
         return this.memoryRouter.listCompatMemory(owner, { includeReverted: true }).find(m => m.id === id) ?? null
       }
-      const r = ClaimsStore.openExisting(this.db)?.compatibilityRecord(owner, id)
+      const r = this.claims()?.compatibilityRecord(owner, id)
       return r ? mapClaimAsMemory(r, id) : null
     }
     const r = this.db.prepare('SELECT * FROM owner_memory WHERE owner=? AND id=?').get(owner, id)
@@ -215,7 +223,7 @@ export class OwnerMemoryStore {
       if (this.memoryRouter?.listCompatMemory) {
         return this.memoryRouter.listCompatMemory(owner, opts)
       }
-      const rows = ClaimsStore.openExisting(this.db)?.compatibilityRecords(owner, opts.includeReverted ?? false) ?? []
+      const rows = this.claims()?.compatibilityRecords(owner, opts.includeReverted ?? false) ?? []
       return rows
         .map(r => mapClaimAsMemory(r))
         .filter(m => (!opts.section || m.section === opts.section) && (!opts.project || m.project === opts.project || m.project === 'global'))
@@ -284,7 +292,7 @@ export class OwnerMemoryStore {
           at: input.at,
         })
       } else {
-        const claims = ClaimsStore.openExisting(this.db)
+        const claims = this.claims()
         if (!claims) throw new Error('Missing claims store')
         withStoreSavepoint(this.db, () => claims.writeCompatibilityRecord({
           owner: input.owner, id, subject: claimSubject, key, value, at: input.at, sourceRef,
@@ -339,7 +347,7 @@ export class OwnerMemoryStore {
         return this.memoryRouter.undoCompatMemory(owner, id, at)
       }
       return withStoreSavepoint(this.db, () => {
-        const claims = ClaimsStore.openExisting(this.db)
+        const claims = this.claims()
         const row = claims?.compatibilityRecord(owner, id, true)
         if (!row || !claims) return null
         claims.retractClaim(owner, String(row.claim_id), { atIso: new Date(at).toISOString(), readdBlockedDays: 0 })

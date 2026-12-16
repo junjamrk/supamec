@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { z } from 'zod'
-import { normalizeApiPresenceSnapshot, presenceUpdateRequest, windowCaptureRequest } from '../schemas.ts'
+import { reply, type RouteResponse } from '../contract.ts'
+import { normalizeApiPresenceSnapshot } from '../schemas.ts'
+import {
+  captureWindow, disablePack, enablePack, getDesk, getFunnel, getLatestDigest, getObservePanel, getPresence, listMutes, listPacks,
+  receiveWebhook, reloadPack, sendDeskFeedback, sendFunnelFeedback, undoMute, updatePresence,
+} from './desk.contract.ts'
 import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
 import { buildFunnelView } from '../../derive/funnel.ts'
 import type { ScenarioPack } from '../../pack-ports.ts'
@@ -21,25 +25,7 @@ import {
   type ApiRouteContext,
   type SuperAgentApiDeps,
 } from '../context.ts'
-
-const feedbackSchema = z.object({
-  action: z.enum(['promote', 'dismiss', 'mute_stream', 'mute_sender', 'mute_template']),
-}).strict()
-
-const deskFeedbackSchema = z.object({
-  action: z.enum([
-    'accept', 'useful', 'approve', 'promote',
-    'dismiss', 'mute', 'mute_stream', 'mute_sender', 'mute_template', 'snooze', 'reject',
-  ]),
-  scopeKey: z.string().trim().min(1).max(200).optional(),
-  ref: z.string().trim().min(1).max(200).optional(),
-  category: z.string().trim().min(1).max(80).optional(),
-  senderId: z.string().trim().min(1).max(160).optional(),
-  appContext: z.string().trim().min(1).max(120).optional(),
-  note: z.string().trim().max(400).optional(),
-  dwellMs: z.number().nonnegative().optional(),
-  ruleId: z.string().trim().min(1).max(120).optional(),
-}).strict()
+import { hostTimeZone } from '../../clock.ts'
 
 function readFunnel(deps: SuperAgentApiDeps, owner: string, now: Date, nowMs: number) {
   if (deps.ledger) {
@@ -122,10 +108,10 @@ export async function handleWebhookRoute(
       }
     }
     const outcome = deps.onWebhookEvent ? await deps.onWebhookEvent(packId, payload, req.headers) : undefined
-    respond(res, 200, {
+    reply(res, receiveWebhook, {
       ok: true,
       pack_id: packId,
-      body_hash: verified.bodyHash,
+      body_hash: verified.bodyHash!,
       ...(outcome !== undefined ? { outcome } : {}),
     })
     return true
@@ -145,7 +131,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
     if (path.length === 4 && path[3] === 'feedback') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      const parsed = deskFeedbackSchema.safeParse(await readJson(req))
+      const parsed = sendDeskFeedback.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid desk feedback payload')
       const d = parsed.data
       const positive = classifyDeskFeedbackPositive(d.action) ?? (d.action === 'promote')
@@ -159,19 +145,6 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
         action: d.action,
         nowMs,
       }) ?? null
-      const bridge = deps.perceptionBridge ?? deps.store.context.services.perceptionBridge
-      if (bridge && d.ref) {
-        bridge.recordFeedback({
-          proposalId: d.ref,
-          owner,
-          kind: positive ? 'proposal_accepted' : 'proposal_fast_dismissed',
-          ...(d.dwellMs !== undefined ? { dwellMs: d.dwellMs } : {}),
-          ...(d.category ? { category: d.category } : {}),
-          ...(d.senderId ? { senderId: d.senderId } : {}),
-          ...(d.appContext ? { appContext: d.appContext } : {}),
-          timestampMs: nowMs,
-        })
-      }
       if (!positive && d.dwellMs !== undefined && d.dwellMs < 2500) {
         resolveEvolutionService(deps, owner).enqueueQuickDismissal({
           owner,
@@ -184,7 +157,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
           nowMs,
         })
       }
-      respond(res, 200, {
+      reply(res, sendDeskFeedback, {
         ok: true,
         action: d.action,
         positive,
@@ -253,7 +226,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       const pStats = bridge?.getPerceptionStats(owner)
       const includePerception = url.searchParams.get('includePerception') === '1'
       const attachPerception = Boolean(
-        bridge && pStats && (includePerception || pStats.totalIngestedCount > 0 || pStats.deepFlowBufferedCount > 0 || Boolean(pStats.releaseBoundary)),
+        bridge && pStats && (includePerception || pStats.totalIngestedCount > 0 || Boolean(pStats.releaseBoundary)),
       )
       const mapCards = (cards: unknown): unknown => !Array.isArray(cards) ? cards : cards.map((card) => {
         if (!card || typeof card !== 'object') return card
@@ -283,7 +256,6 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
         ...(attachPerception && pStats ? {
           perceptionStats: {
             phaticCollapsedCount: pStats.phaticCollapsedCount,
-            deepFlowBufferedCount: pStats.deepFlowBufferedCount,
             stateLabel: pStats.stateLabel,
             totalIngestedCount: pStats.totalIngestedCount,
             deterministicRatio: pStats.deterministicRatio,
@@ -293,7 +265,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       }
     }
     if (deps.ledger) {
-      respond(res, 200, enrichDesk(deps.ledger.readDesk(owner, now)))
+      reply(res, getDesk, enrichDesk(deps.ledger.readDesk(owner, now)))
       return true
     }
     const midnight = new Date(now)
@@ -321,7 +293,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       ignored: [],
       funnel: funnel as unknown as Parameters<typeof buildDeskView>[2]['funnel'],
     })
-    respond(res, 200, enrichDesk(desk))
+    reply(res, getDesk, enrichDesk(desk))
     return true
   }
 
@@ -330,7 +302,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     if (path.length === 3) {
       if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const { funnel, lastCheckedAt } = readFunnel(deps, owner, now, nowMs)
-      respond(res, 200, {
+      reply(res, getFunnel, {
         ...funnel,
         asOf: now.toISOString(),
         lastCheckedAt,
@@ -344,7 +316,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     }
     if (path.length === 5 && path[4] === 'feedback' && path[3]) {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      const parsed = feedbackSchema.safeParse(await readJson(req))
+      const parsed = sendFunnelFeedback.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid feedback action')
       const result = deps.store.funnel.applyCandidateFeedback(owner, path[3], parsed.data.action, nowMs)
       if (!result) { respond(res, 404, { error: 'Candidate not found' }); return true }
@@ -359,7 +331,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
           nowMs,
         })
       }
-      respond(res, 200, result)
+      reply(res, sendFunnelFeedback, result)
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -371,7 +343,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     if (path.length === 3) {
       if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const activeOnly = url.searchParams.get('all') !== '1'
-      respond(res, 200, { items: deps.store.funnel.listMutes(owner, activeOnly) })
+      reply(res, listMutes, { items: deps.store.funnel.listMutes(owner, activeOnly) })
       return true
     }
     if (path.length === 5 && path[4] === 'undo' && path[3]) {
@@ -379,7 +351,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const undone = deps.store.funnel.undoMute(owner, path[3], nowMs)
       if (!undone) { respond(res, 404, { error: 'Mute rule not found' }); return true }
-      respond(res, 200, { mute: undone })
+      reply(res, undoMute, { mute: undone })
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -397,7 +369,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     const tier = rawTier && ['L0', 'L1', 'L2', 'L3'].includes(rawTier) ? rawTier as FunnelTier : undefined
     const limit = Number(url.searchParams.get('limit') ?? 100)
     const blockedOnly = url.searchParams.get('blocked') === '1'
-    respond(res, 200, {
+    reply(res, getObservePanel, {
       stats: deps.store.funnel.observeStats(owner),
       items: deps.store.funnel.listObserve(owner, {
         tier,
@@ -427,13 +399,13 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
           funnel,
           ...(slot ? { slot } : {}),
           trigger: 'manual',
-          timeZone: timeZone ?? 'Asia/Shanghai',
+          timeZone: timeZone ?? hostTimeZone(),
           attentionEngine: deps.attentionEngine,
         })
-        respond(res, 200, { ...graded, unified_briefing: emitted.briefing })
+        reply(res, getLatestDigest, { ...graded, unified_briefing: emitted.briefing })
         return true
       }
-      respond(res, 200, graded)
+      reply(res, getLatestDigest, graded)
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -465,7 +437,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
         const loaded = deps.packRegistry?.loadBuiltin(candidateId)
         if (loaded) available.push(formatPackSummary(loaded, false))
       }
-      respond(res, 200, { items, available })
+      reply(res, listPacks, { items, available })
       return true
     }
 
@@ -497,8 +469,10 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       try {
         const result = await runtime.change(packId, action)
         const active = deps.packRegistry.get(packId)
-        respond(res, result.restartRequired ? 202 : 200, { ok: true, id: packId, ...result,
-          ...(active ? { pack: formatPackSummary(active, true) } : {}) })
+        const changed: RouteResponse<typeof enablePack> = { ok: true, id: packId, ...result,
+          ...(active ? { pack: formatPackSummary(active, true) } : {}) }
+        if (result.restartRequired) respond(res, 202, changed)
+        else reply(res, action === 'enable' ? enablePack : action === 'disable' ? disablePack : reloadPack, changed)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         respond(res, message.startsWith('Scenario pack unavailable') ? 404 : 409, { error: message })
@@ -514,7 +488,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     if (path.length === 4 && path[3] === 'window-capture') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-      const parsed = windowCaptureRequest.safeParse(await readJson(req))
+      const parsed = captureWindow.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid window capture payload')
       const d = parsed.data
       const requestId = (d.requestId ?? d.request_id)!
@@ -530,7 +504,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
         imageBase64: d.imageBase64 ?? d.image_base64,
         error: d.error,
       }) : false
-      respond(res, 200, { ok: true, matched, requestId })
+      reply(res, captureWindow, { ok: true, matched, requestId })
       return true
     }
     if (path.length !== 3) { respond(res, 404, { error: 'Not found' }); return true }
@@ -546,12 +520,12 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       const snapshot = deps.attentionEngine?.getLatestPresenceSnapshot(owner) ?? latestLocal ?? null
       const workspace = sensor.getLatest(owner)
       const deliveryTarget = deps.attentionEngine?.selectDeliveryTarget(owner, undefined, nowMs) ?? 'remote'
-      respond(res, 200, { snapshot, ...(workspace ? { workspace } : {}), delivery_target: deliveryTarget })
+      reply(res, getPresence, { snapshot, ...(workspace ? { workspace } : {}), delivery_target: deliveryTarget })
       return true
     }
     if (req.method === 'POST') {
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-      const parsed = presenceUpdateRequest.safeParse(await readJson(req))
+      const parsed = updatePresence.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid presence payload')
       const normalized = normalizeApiPresenceSnapshot(owner, parsed.data, nowMs)
       upsertPresenceCurrentRow(deps, normalized)
@@ -598,7 +572,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
         source: normalized.source,
       }).catch(() => null)
       const deliveryTarget = deps.attentionEngine?.selectDeliveryTarget(owner, snapshot, normalized.updatedAt) ?? 'remote'
-      respond(res, 200, {
+      reply(res, updatePresence, {
         snapshot: {
           ...snapshot,
           ...(normalized.charging !== null ? { charging: normalized.charging } : {}),

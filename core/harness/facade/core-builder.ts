@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import {
   terminateProcessGroup,
   type RuntimeAdapter,
@@ -8,6 +8,7 @@ import {
   type RuntimeSessionHandle,
 } from '../../runtime/adapter.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
+import { packageTestCommand } from '../coding-evidence.ts'
 import type { WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
 import {
@@ -27,7 +28,7 @@ import {
   type HandoffResult,
   type HarnessCoreState,
   type HarnessEngineOptions,
-  type PendingPolicyApproval,
+  type ApprovalWaiterOutcome,
   type RegisteredEngineTool,
   type SessionProgressTracker,
   type SpawnResult,
@@ -64,8 +65,7 @@ export function createHarnessCoreState(
   const lcmManagers = new Map<string, LcmContextManager>()
   const runtimeHandles = new Map<string, RuntimeSessionHandle>()
   const launchingSessions = new Set<string>()
-  const pendingApprovals = new Map<string, PendingPolicyApproval>()
-  const approvedToolGrants = new Set<string>()
+  const approvalWaiters = new Map<string, (outcome: ApprovalWaiterOutcome) => void>()
   const sessionToolsDeny = new Map<string, Set<string>>()
   const deferredTaskBySession = new Map<string, string>()
   const inflightSpawns = new Map<string, Promise<SpawnResult>>()
@@ -308,6 +308,7 @@ export function createHarnessCoreState(
     cancelRunHelpers: options.cancelRunHelpers,
     worktreePreparer,
     remoteWorkspacePreparer,
+    codingExecutor: { testCommand: packageTestCommand, ...options.codingExecutor },
     terminateProcess: options.terminateProcess ?? ((pid, pgid) => terminateProcessGroup(pid, pgid)),
     runCanaryProbeOnSpawn: options.runCanaryProbeOnSpawn ?? true,
     memoryRouter: options.memoryRouter,
@@ -339,8 +340,7 @@ export function createHarnessCoreState(
     lcmManagers,
     runtimeHandles,
     launchingSessions,
-    pendingApprovals,
-    approvedToolGrants,
+    approvalWaiters,
     sessionToolsDeny,
     deferredTaskBySession,
     inflightSpawns,
@@ -409,13 +409,6 @@ export function createHarnessCoreState(
     },
     validateSandboxFloor: (runtimeId, sandboxTier) => {
       const canonical = extractCanonicalRuntimeId(runtimeId)
-      if ((canonical === 'codex' || canonical === 'claude') && sandboxTier === 'srt') {
-        throw new HarnessPolicyError(
-          'sandbox_violation',
-          'I7',
-          `${runtimeId} must use native sandbox (seatbelt_ro/seatbelt_rw), never nested srt`,
-        )
-      }
       if ((canonical === 'pty' || canonical === 'opencode') && sandboxTier !== 'srt' && sandboxTier !== 'seatbelt_egress' && sandboxTier !== 'microvm' && sandboxTier !== 'ssh_remote') {
         throw new HarnessPolicyError(
           'sandbox_violation',

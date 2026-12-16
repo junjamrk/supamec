@@ -1,6 +1,6 @@
 # 可选的 IM 账号与跨端事项
 
-新装的 Core CLI、桌面端和独立引擎都可直接处理本地应用、文件和代码。启动和初始化无需 IM 账号，不会为接入 IM 扫描命令行程序或本机登录状态。发行包自带两个可选扩展，`feishu` 提供飞书能力，`im-ingress` 提供 Slack、Telegram、钉钉和微信的受限接入。
+新装的 Core CLI、桌面端和独立引擎都可直接处理本地应用、文件和代码。启动和初始化无需 IM 账号，不会为接入 IM 扫描命令行程序或本机登录状态。发行包自带四个可选的账号连接器和一个受限接入扩展：`feishu`、`slack`、`telegram`、`github` 以你本人的身份读取，`im-ingress` 提供钉钉和微信机器人的受限接入。连接器都在桌面端“连接器”页按步骤完成登录，令牌只存入系统钥匙串。
 
 ## 开启、停用与升级
 
@@ -8,13 +8,23 @@
 2. 在 `connectors` 下指定账号或安装实例。只开启扩展不会自动选择账号。`--live` 不会替你选择账号，`--observe-only` 禁止写入，已配置的读取仍会运行。修改配置后重启 Core。
 3. 在桌面端停用扩展并重启 Core。也可用所有者身份请求 `POST /api/packs/<id>/disable` 或 `POST /api/packs/<id>/enable`。若返回 HTTP 202 和 `restartRequired: true`，当前进程仍维持原状态。重启后查询 `GET /api/packs` 核对实际启用项和可用项，启动日志中的 `connectors` 可用于核对装配的账号。装配成功不代表上游账号已登录或可读写。
 
-持久开关按当前用户和数据库保存，优先于配置文件中的包清单。在初始化连接器前读取这些选择。没有持久选择时，显式清单（包括空数组）生效。没有清单时，兼容已有的明确账号配置，例如 `connectors.feishu.larkx.account` 或 `connectors.im-ingress.slack`。要只停用账号并保留扩展，可设 `connectors.<扩展 ID>.enabled` 为 `false`。
+持久开关按当前用户和数据库保存，优先于配置文件中的包清单。在初始化连接器前读取这些选择。没有持久选择时，显式清单（包括空数组）生效。没有清单时，兼容已有的明确账号配置，例如 `connectors.feishu.larkx.account` 或 `connectors.im-ingress.dingtalk`。要只停用账号并保留扩展，可设 `connectors.<扩展 ID>.enabled` 为 `false`。
 
 旧版初始化向导可能仅因检测到 `lark-cli` 就将 `feishu` 写入清单。检测记录仍在、未指定飞书账号且没有用户选择时，Core 会保留原文件，暂停该扩展并给出启动提示。需要继续使用时，请明确配置账号并重启。重新执行 `npm run core:init` 会保留已有清单和连接器配置。
 
 ## 飞书
 
-以下示例保留默认四个包，并只读取一个明确配置的个人账号与会话。示例标识和路径需要替换成本机已授权账号的设置。
+个人账号通过 [LarkAgentX](https://github.com/cv-cat/LarkAgentX)（`larkx`）读取全部会话和实时推送。SupaMec 不附带也不复制 LarkAgentX，只附带调用它的桥接脚本，由你自行安装并登录：
+
+```sh
+git clone https://github.com/cv-cat/LarkAgentX.git && cd LarkAgentX
+python3 -m venv .venv && .venv/bin/pip install -e .
+.venv/bin/lark auth qr        # 用飞书 App 扫码，凭证写入 ~/.larkx
+```
+
+LarkAgentX 走飞书网页端的非公开协议，没有开源许可证，作者声明仅供学习研究。使用它可能违反飞书的服务条款，账号存在被风控或封禁的风险，企业租户的账号归属雇主，请先确认可以接受。桥接只读取会话列表、按位置拉取历史并接收推送，不会标记已读或添加表情回应。发送、回复和撤回只在审批通过并开启 `allowLarkxAutoSend` 后才会调用。不愿承担上述风险时，改用下文的官方 CLI。
+
+以下示例保留默认四个包，并只读取一个明确配置的个人账号与会话。`python` 填安装了 LarkAgentX 的解释器（例如上面的 `.venv/bin/python`），`home` 填 LarkAgentX 的数据目录（默认 `~/.larkx`），默认账号写 `"default"`，其他账号写 `lark` 创建的账号 ID。示例标识和路径需要替换成本机已授权账号的设置。
 
 ```json
 {
@@ -36,7 +46,18 @@
 
 如需单独使用已登录的官方 CLI，可改为 `"cli": {"enabled": true, "profile": "work"}`，移除或停用 `larkx`。两条连接独立选择，开启一个不会搜索或启用另一个。仅配置审批项目的个人宿主继续独立读取审批，不会附带开启聊天订阅。
 
-## 多平台安装实例
+## Slack 与 Telegram
+
+两者以你本人的账号读取你所在的全部会话，首次连接补录最近 90 天，之后实时推送。断开连接会登出会话、删除令牌，并抹去只由该来源贡献的消息、记忆、线索和待办。外发只发往 `sendTargets` 中列出的会话，且每条都要你批准；列表为空时只读。
+
+| 连接器 | 登录方式 | 接收 | 外发 |
+| --- | --- | --- | --- |
+| slack | 用应用内的预填清单在你的工作区创建私有 Slack 应用（Socket Mode），填入 `xapp-` 应用令牌和 `xoxp-` 用户令牌。工作区管理员可能需要批准 | 频道、私有频道、群私信和私信，含线程回复、编辑和删除；附件只记元数据 | [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/) 后回读核对 |
+| telegram | 在 [my.telegram.org](https://my.telegram.org) 取得 API ID 与 API Hash，再用手机号、验证码和两步验证密码登录 MTProto 会话 | 私聊、群组、超级群组和论坛话题；广播频道默认跳过 | 发送后回读核对 |
+
+`excludeConversations`（Slack）和 `excludePeers`（Telegram）中的会话从不读取或归档。
+
+## 钉钉与微信机器人安装实例
 
 在 `full` 守护进程中启用 `im-ingress`，并在 `connectors.im-ingress` 下声明安装实例。下面的例子只允许读取，所有标识、文件路径和环境变量名均为示例。
 
@@ -48,23 +69,23 @@
   "packs": { "enabled": ["im-ingress"] },
   "connectors": {
     "im-ingress": {
-      "slack": [
+      "dingtalk": [
         {
-          "tenant": "T1", "accountId": "A1",
-          "live": { "credentialEnv": "MEC_IM_SLACK_PRIMARY" },
-          "rooms": [{ "id": "D1", "kind": "dm" }]
+          "tenant": "corp1", "accountId": "robot1",
+          "live": { "credentialEnv": "MEC_IM_DINGTALK_PRIMARY" },
+          "rooms": [{ "id": "cid1", "kind": "group" }]
         },
         {
-          "tenant": "T2", "accountId": "A2",
+          "tenant": "corp2", "accountId": "robot2",
           "journalPath": "/absolute/path/verified.jsonl",
-          "rooms": [{ "id": "C1", "kind": "group" }]
+          "rooms": [{ "id": "cid2", "kind": "group" }]
         }
       ],
-      "telegram": [
+      "wechat": [
         {
-          "tenant": "private", "accountId": "12345",
-          "live": { "credentialEnv": "MEC_IM_TELEGRAM_PERSONAL" },
-          "rooms": [{ "id": "1001", "kind": "dm" }]
+          "tenant": "private", "accountId": "bot1",
+          "live": { "credentialEnv": "MEC_IM_WECHAT_PERSONAL" },
+          "rooms": [{ "id": "user1", "kind": "dm" }]
         }
       ]
     }
@@ -80,8 +101,6 @@
 
 | 平台 | 账号、租户与凭证引用 | 接收边界 | 外发与证据 |
 | --- | --- | --- | --- |
-| slack | App ID、Team ID、`MEC_IM_SLACK_*` 机器人令牌 | 通过 [auth.test](https://docs.slack.dev/reference/methods/auth.test/) 和 [bots.info](https://docs.slack.dev/reference/methods/bots.info/) 校验账号，通过 [conversations.info](https://docs.slack.dev/reference/methods/conversations.info/) 校验房间。每分钟读取 [conversations.history](https://docs.slack.dev/reference/methods/conversations.history/)，初始窗口 24 小时。仅接收普通文本，群线程子回复不保证覆盖 | [chat.postMessage](https://docs.slack.dev/reference/methods/chat.postMessage/) 后单独查询原会话，核对时间戳、发送机器人和正文摘要 |
-| telegram | 数字 Bot ID、本地隔离域、`MEC_IM_TELEGRAM_*` Bot Token | [getMe 与 getUpdates](https://core.telegram.org/bots/api#getupdates) 检查机器人身份，使用独占更新队列。已启用 webhook 时需另选接收方式，不会自动删除 webhook。所有房间落库完成后下一轮才推进 offset | [sendMessage](https://core.telegram.org/bots/api#sendmessage) 返回只记为平台受理 |
 | dingtalk | 机器人应用 clientId、企业 Corp ID、`MEC_IM_DINGTALK_*` clientSecret | [Stream](https://github.com/open-dingtalk/dingtalk-stream-sdk-python/blob/main/dingtalk_stream/stream.py) 订阅机器人回调。只接收同企业文本，逐条处理后确认，无远端历史补录 | 只允许向近期收到回调的原房间使用仍有效的[会话回复地址](https://github.com/open-dingtalk/dingtalk-stream-sdk-python/blob/main/dingtalk_stream/chatbot.py)，只记受理 |
 | wechat | iLink bot ID、本地隔离域、`MEC_IM_WECHAT_*` 绑定令牌 | [iLink 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md) 在官方默认端点轮询，仅接收发给当前账号的单条私聊文本 | 使用当前进程收到的对应私聊上下文回复，只记受理 |
 
@@ -92,10 +111,10 @@
 每行是受信任网关已经验签的 JSON 对象。每个安装独占一个不超过 16 MiB 的普通文件。使用绝对路径，拒绝符号链接。不得将未鉴权的公网请求直接写入文件。
 
 ```json
-{"platform":"slack","tenant":"T2","accountId":"A2","payload":{"type":"event_callback","team_id":"T2","api_app_id":"A2","event":{"type":"message","channel":"C1","channel_type":"channel","user":"U1","ts":"1800000000.123456","text":"请确认会议时间"}}}
+{"platform":"dingtalk","tenant":"corp2","accountId":"robot2","payload":{"robotCode":"robot2","chatbotCorpId":"corp2","senderCorpId":"corp2","senderId":"U1","conversationId":"cid2","conversationType":"2","msgtype":"text","msgId":"m1","createAt":1800000000123,"text":{"content":"请确认会议时间"}}}
 ```
 
-其他平台的 payload 分别为 Telegram Update、钉钉 Stream 回调中的 data 对象和 iLink 单条消息。iLink 的大整数消息 ID 可以使用十进制字符串。回放没有发送能力。遇到跨租户、跨账号、同一文件内同 ID 不同内容或错误房间类型时拒绝该页，只报告行号。
+钉钉 payload 为 Stream 回调中的 data 对象，微信为 iLink 单条消息。iLink 的大整数消息 ID 可以使用十进制字符串。回放没有发送能力。遇到跨租户、跨账号、同一文件内同 ID 不同内容或错误房间类型时拒绝该页，只报告行号。
 
 ## 身份与逐笔审批
 

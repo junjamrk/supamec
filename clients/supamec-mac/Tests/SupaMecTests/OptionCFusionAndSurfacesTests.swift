@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class OptionCSurfaceMockProtocol: URLProtocol, @unchecked Sendable {
   struct Call {
@@ -69,7 +70,6 @@ struct OptionCFusionAndSurfacesTests {
       "suppressed_count": 11,
       "perception_stats": {
         "phatic_collapsed_count": 14,
-        "deep_flow_buffered_count": 3,
         "state_label": "心流保护中",
         "release_boundary": "待 git commit 后释放"
       }
@@ -77,7 +77,6 @@ struct OptionCFusionAndSurfacesTests {
     """#
     let decodedSnake = try JSONDecoder().decode(DeskApiResponse.self, from: Data(snakeJson.utf8))
     #expect(decodedSnake.perceptionStats?.phaticCollapsedCount == 14)
-    #expect(decodedSnake.perceptionStats?.deepFlowBufferedCount == 3)
     #expect(decodedSnake.perceptionStats?.stateLabel == "心流保护中")
     #expect(decodedSnake.perceptionStats?.releaseBoundary == "待 git commit 后释放")
 
@@ -123,7 +122,6 @@ struct OptionCFusionAndSurfacesTests {
           "suppressed_count": 4,
           "perceptionStats": [
             "phaticCollapsedCount": 8,
-            "deepFlowBufferedCount": 2,
             "stateLabel": "心流保护中"
           ]
         ])
@@ -145,7 +143,7 @@ struct OptionCFusionAndSurfacesTests {
       return (200, ["ok": true, "items": []])
     }
 
-    let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-test", configuration: config)
+    let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-test", configuration: config)
     let inbox = CoreInbox(client: client)
     await inbox.desk.refreshSuperAgent()
 
@@ -220,7 +218,7 @@ struct OptionCFusionAndSurfacesTests {
     #expect(draftResp.resolvedDriftWarning?.oldValue == "周四发版")
     #expect(draftResp.resolvedDriftWarning?.newValue == "周五 18:00 灰度发版")
 
-    let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-test", configuration: config)
+    let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-test", configuration: config)
     let desk = DeskStore(client: client, inbox: nil)
     await desk.refresh()
 
@@ -274,7 +272,7 @@ struct OptionCFusionAndSurfacesTests {
       return (404, ["error": "not found"])
     }
 
-    let transport = CoreApiTransport(
+    let transport = CoreConnection(
       coreBaseURL: URL(string: "http://127.0.0.1:\(port)")!,
       bearerToken: "tok-test",
       urlSessionConfiguration: config

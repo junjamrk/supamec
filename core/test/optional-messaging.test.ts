@@ -19,7 +19,7 @@ function environment(t: TestContext) {
   const config = { stateDir, apiPort: 0, owner: 'alice', observeOnly: true }
   const options = {
     token: 'optional-pack-fixture-token',
-    hasGatewayToken: () => false,
+    hasModelCredentials: () => false,
     binaryProber: () => null,
   }
   return { stateDir, configPath, config, options }
@@ -36,7 +36,7 @@ test('live CLI composition has no dependency on messaging modules, account SDKs 
       resolve(specifier, context, next) {
         const resolved = next(specifier, context)
         if (resolved.url.includes('/packs/feishu/') || resolved.url.includes('/packs/im-ingress/') ||
-            specifier.includes('lark-chat-ops') || specifier.includes('larksuiteoapi')) {
+            specifier.includes('larksuiteoapi')) {
           throw Error('Messaging module requested by default host: ' + specifier)
         }
         return resolved
@@ -47,7 +47,7 @@ test('live CLI composition has no dependency on messaging modules, account SDKs 
     const daemon = createSuperAgentDaemon({
       liveCliMode: true,
       binaryProber: name => { probes.push(name); return '/fake/bin/' + name },
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
       config: { stateDir: process.env.HOME, proactivity: { frontAppPoll: false, macosNotifications: false } },
     })
     assert.deepEqual(daemon.connectors, [])

@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SendMode } from '../domain.ts'
 import { ensureMemoryV3Schema } from '../knowledge/claims-store.ts'
 import type { PolicyGatePort } from '../ports.ts'
+import {
+  type AutonomyAction, type AutonomyAudience, type AutonomyCaps, type AutonomyLevel, type AutonomyMatrix,
+  autonomyMatrixSchema, resolveAutonomy, type ResolvedAutonomy, stricterLevel,
+} from './autonomy.ts'
 import {
   ensurePolicyAndChannelsSchema,
   evaluateRedLines,
@@ -12,7 +15,6 @@ import {
   type RedLineInput,
 } from '../outbound/intents.ts'
 import {
-  checkAndEmitPromotionProposalQuery,
   evaluateExplicitRejectionStreak,
   mapLearningProposal,
   resolveProposalRecord,
@@ -27,10 +29,7 @@ import {
   levelToInitiative,
   matchesPattern,
   normalizeDialInitiative,
-  normalizeDialSendMode,
-  PROMOTION_MIN_LAST_10_ADOPTED,
-  PROMOTION_MIN_UNMODIFIED_14D,
-  PROMOTION_WINDOW_MS,
+  normalizeDialLevel,
   requireNonEmptyPolicyStr,
   UNATTENDED_EXPIRATION_MS,
   UNTRUSTED_TAINT_TAGS,
@@ -61,10 +60,7 @@ export {
   initiativeToLevel,
   levelToInitiative,
   normalizeDialInitiative,
-  normalizeDialSendMode,
-  PROMOTION_MIN_LAST_10_ADOPTED,
-  PROMOTION_MIN_UNMODIFIED_14D,
-  PROMOTION_WINDOW_MS,
+  normalizeDialLevel,
   UNATTENDED_EXPIRATION_MS,
 }
 export type {
@@ -103,6 +99,7 @@ type InitiativeListener = (owner: string) => void
 export class UnifiedPolicyGate implements PolicyGatePort {
   private readonly db: DatabaseSync
   private readonly nowMs: () => number
+  private readonly modelTier?: () => AutonomyCaps['modelTier']
   private readonly initiativeListeners = new Set<InitiativeListener>()
   private readonly pendingSpecElevations = new Map<string, AgentSpecElevationGrant[]>()
   private onLearningSignal?: (signal: {
@@ -118,9 +115,12 @@ export class UnifiedPolicyGate implements PolicyGatePort {
         signalId: string; owner: string; kind: LearningSignalKind; scopeKey: string | null
         brain: 'private' | 'work'; sensitivity: 'normal' | 'l4' | 'unknown'; payload: Record<string, unknown>; createdAt: string
       }) => void
+      /** Compatibility tier of the acting model; weak models cap autonomy. */
+      modelTier?: () => AutonomyCaps['modelTier']
     } = {},
   ) {
     this.db = db
+    this.modelTier = opts.modelTier
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.onLearningSignal = opts.onLearningSignal
     ensurePolicyAndChannelsSchema(this.db)
@@ -181,16 +181,36 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       const scopeMap = byScope.get(scope)
       if (!scopeMap) continue
       for (const [field, entry] of scopeMap.entries()) {
-        if (field === 'sendMode' || field === 'initiative' || field === 'allowAuto60s' || entry.value === null || entry.value === undefined) continue
+        if (field === 'autonomyLevel' || field === 'initiative' || entry.value === null || entry.value === undefined) continue
         if (!(field in extra)) extra[field] = { value: entry.value, source: scope, revision: entry.revision, updatedAt: entry.updatedAt }
       }
     }
     return {
-      sendMode: pickField('sendMode', FACTORY_DEFAULTS.sendMode, normalizeDialSendMode),
+      autonomyLevel: pickField('autonomyLevel', FACTORY_DEFAULTS.autonomyLevel, normalizeDialLevel),
       initiative: pickField('initiative', FACTORY_DEFAULTS.initiative, normalizeDialInitiative),
-      allowAuto60s: pickField('allowAuto60s', FACTORY_DEFAULTS.allowAuto60s, v => Boolean(v)),
       extra,
     }
+  }
+
+  autonomyMatrix(owner: string): AutonomyMatrix {
+    const raw = this.resolveDials(owner, []).extra.autonomy?.value
+    const parsed = autonomyMatrixSchema.safeParse(raw)
+    return parsed.success ? parsed.data as AutonomyMatrix : {}
+  }
+
+  setAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience, level: AutonomyLevel | null): AutonomyMatrix {
+    const matrix = this.autonomyMatrix(owner)
+    const row = { ...matrix[action] }
+    if (level === null) delete row[audience]
+    else row[audience] = level
+    const next: AutonomyMatrix = { ...matrix, [action]: row }
+    this.setDial(owner, 'owner', 'autonomy', next)
+    return next
+  }
+
+  resolveAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience, caps: Omit<AutonomyCaps, 'modelTier'> = {}): ResolvedAutonomy {
+    const modelTier = this.modelTier?.()
+    return resolveAutonomy(this.autonomyMatrix(owner), action, audience, { ...caps, ...(modelTier ? { modelTier } : {}) })
   }
 
   onInitiativeChange(listener: InitiativeListener): () => void {
@@ -206,12 +226,8 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     const timestamp = at ?? this.nowMs()
     let sanitizedValue = value
     if (value === null) sanitizedValue = null
-    else if (normalizedField === 'sendMode') sanitizedValue = normalizeDialSendMode(value)
+    else if (normalizedField === 'autonomyLevel') sanitizedValue = normalizeDialLevel(value)
     else if (normalizedField === 'initiative') sanitizedValue = normalizeDialInitiative(value)
-    else if (normalizedField === 'allowAuto60s') {
-      if (typeof value !== 'boolean') throw new OutboundError(400, 'invalid_state', 'allowAuto60s dial must be a boolean')
-      sanitizedValue = value
-    }
     const valueJson = JSON.stringify(sanitizedValue)
     const record = this.write(() => {
       this.db.prepare(`
@@ -289,23 +305,23 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     const effectiveInput: EvaluateToolCallInput = argScan.derivedSite ? { ...input, site: argScan.derivedSite } : input
     const taintSet = new Set((input.taintTags ?? []).map(t => t.trim().toLowerCase()))
     const taintNarrowed = [...taintSet].some(t => UNTRUSTED_TAINT_TAGS.has(t))
-    const effectiveSendMode: SendMode = taintNarrowed && (dials.sendMode.value === 'auto-silent' || dials.sendMode.value === 'auto-60s') ? 'default' : dials.sendMode.value
+    const effectiveLevel: AutonomyLevel = taintNarrowed ? stricterLevel(dials.autonomyLevel.value, 'ask') : dials.autonomyLevel.value
     const redLines: RedLineHit[] = [...((input.redLines ?? []) as readonly RedLineHit[]), ...(input.redLineInput ? evaluateRedLines(input.redLineInput as unknown as RedLineInput) : [])]
 
     const denyMatches = allRules.filter(r => (r.scopeLevel === 'deny' || r.effect === 'deny') && this.ruleMatchesInput(r, effectiveInput))
     if (denyMatches.length > 0 || argScan.blockReason) {
-      return { decision: 'deny', reason: denyMatches.length > 0 ? 'explicit_deny_rule' : argScan.blockReason!, matchedRules: denyMatches, winningScopeLevel: denyMatches[0]?.scopeLevel ?? (argScan.blockReason ? 'deny' : undefined), redLines, taintNarrowed, effectiveSendMode, dials }
+      return { decision: 'deny', reason: denyMatches.length > 0 ? 'explicit_deny_rule' : argScan.blockReason!, matchedRules: denyMatches, winningScopeLevel: denyMatches[0]?.scopeLevel ?? (argScan.blockReason ? 'deny' : undefined), redLines, taintNarrowed, effectiveLevel, dials }
     }
-    if (redLines.length > 0) return { decision: 'require_approval', reason: `redline_triggered:${redLines.map(r => r.code).join(',')}`, matchedRules: [], redLines, taintNarrowed, effectiveSendMode: 'default', dials }
-    if (taintNarrowed) return { decision: 'require_approval', reason: 'taint_narrowed_to_default', matchedRules: [], redLines: [], taintNarrowed: true, effectiveSendMode, dials }
-    if (argScan.askReason) return { decision: 'require_approval', reason: argScan.askReason, matchedRules: [], redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+    if (redLines.length > 0) return { decision: 'require_approval', reason: `redline_triggered:${redLines.map(r => r.code).join(',')}`, matchedRules: [], redLines, taintNarrowed, effectiveLevel: stricterLevel(effectiveLevel, 'ask'), dials }
+    if (taintNarrowed) return { decision: 'require_approval', reason: 'taint_narrowed_to_default', matchedRules: [], redLines: [], taintNarrowed: true, effectiveLevel, dials }
+    if (argScan.askReason) return { decision: 'require_approval', reason: argScan.askReason, matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
 
     const siteMatches = allRules.filter(r => r.scopeLevel === 'site' && this.ruleMatchesInput(r, effectiveInput))
     const topSitePriority = siteMatches.length > 0 ? Math.max(...siteMatches.map(r => r.priority)) : 0
     const topSiteMatches = siteMatches.filter(r => r.priority === topSitePriority)
     const siteTrusted = (topSiteMatches.some(r => r.effect === 'always_allow') && !topSiteMatches.some(r => r.effect === 'require_approval')) || Boolean(effectiveInput.site && input.trustedSites?.some(s => matchesPattern(s, effectiveInput.site)))
     if (argScan.untrustedReason === 'untrusted_site_requires_approval' && !siteTrusted) {
-      return { decision: 'require_approval', reason: 'untrusted_site_requires_approval', matchedRules: siteMatches, ...(siteMatches.length > 0 ? { winningScopeLevel: 'site' as const } : {}), redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+      return { decision: 'require_approval', reason: 'untrusted_site_requires_approval', matchedRules: siteMatches, ...(siteMatches.length > 0 ? { winningScopeLevel: 'site' as const } : {}), redLines: [], taintNarrowed: false, effectiveLevel, dials }
     }
 
     for (const level of ['site', 'tool', 'connector', 'category'] as const) {
@@ -315,16 +331,16 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       const topMatched = matched.filter(r => r.priority === topPriority)
       const requiresApproval = topMatched.some(r => r.effect === 'require_approval')
       if (!requiresApproval && argScan.untrustedReason === 'untrusted_path_requires_approval' && level !== 'site' && level !== 'tool') {
-        return { decision: 'require_approval', reason: 'untrusted_path_requires_approval', matchedRules: [], redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+        return { decision: 'require_approval', reason: 'untrusted_path_requires_approval', matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
       }
-      return { decision: requiresApproval ? 'require_approval' : 'always_allow', reason: requiresApproval ? `${level}_require_approval` : `${level}_always_allow`, matchedRules: topMatched, winningScopeLevel: level, redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+      return { decision: requiresApproval ? 'require_approval' : 'always_allow', reason: requiresApproval ? `${level}_require_approval` : `${level}_always_allow`, matchedRules: topMatched, winningScopeLevel: level, redLines: [], taintNarrowed: false, effectiveLevel, dials }
     }
 
-    if (argScan.untrustedReason) return { decision: 'require_approval', reason: argScan.untrustedReason, matchedRules: [], redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+    if (argScan.untrustedReason) return { decision: 'require_approval', reason: argScan.untrustedReason, matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
     if ((input.toolKind === 'read_only' || input.args?.readOnly === true) && (dials.initiative.value >= 3 || input.autoReview === true)) {
-      return { decision: 'always_allow', reason: 'auto_review_read_only', matchedRules: [], redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+      return { decision: 'always_allow', reason: 'auto_review_read_only', matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
     }
-    return { decision: 'require_approval', reason: 'default_require_approval', matchedRules: [], redLines: [], taintNarrowed: false, effectiveSendMode, dials }
+    return { decision: 'require_approval', reason: 'default_require_approval', matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
   }
 
   evaluateToolBatch(inputs: readonly EvaluateToolCallInput[]): ToolBatchVerdict {
@@ -436,10 +452,6 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       .map(r => ({ signalId: String(r.signal_id), owner: String(r.owner), kind: String(r.kind) as LearningSignalKind, scopeKey: r.scope_key == null ? null : String(r.scope_key), payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>, createdAt: String(r.created_at) }))
   }
 
-  checkAndEmitPromotionProposal(owner: string, scopeKey: ScopeKey, nowMs = this.nowMs()): LearningProposalRecord | null {
-    return checkAndEmitPromotionProposalQuery(this.db, owner, scopeKey, nowMs)
-  }
-
   recordExplicitRejection(owner: string, scopeKey: ScopeKey, nowMs = this.nowMs(), meta: { idempotencyKey?: string; reason?: string; redlineIncident?: boolean } = {}): { signalId: string; demoted: boolean; previousLevel: InitiativeLevel; nextLevel: InitiativeLevel; proposal: LearningProposalRecord | null } {
     const normalizedOwner = requireNonEmptyPolicyStr(owner, 'owner')
     const normalizedScope = requireNonEmptyPolicyStr(scopeKey, 'scopeKey')
@@ -465,20 +477,11 @@ export class UnifiedPolicyGate implements PolicyGatePort {
   }
 
   confirmLearningProposal(owner: string, proposalId: string, nowMs = this.nowMs()): LearningProposalRecord {
-    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'accepted', nowMs, (scopeKey) => {
-      this.setDial(owner, scopeKey, 'sendMode', 'auto-silent', nowMs)
-    }))
-  }
-
-  hasAcceptedPromotion(owner: string, scopeKey?: ScopeKey): boolean {
-    const row = scopeKey
-      ? this.db.prepare("SELECT 1 FROM learning_proposals WHERE owner = ? AND kind = 'send_mode_promotion' AND status = 'accepted' AND scope_key = ? LIMIT 1").get(owner, scopeKey)
-      : this.db.prepare("SELECT 1 FROM learning_proposals WHERE owner = ? AND kind = 'send_mode_promotion' AND status = 'accepted' LIMIT 1").get(owner)
-    return Boolean(row)
+    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'accepted', nowMs))
   }
 
   dismissLearningProposal(owner: string, proposalId: string, nowMs = this.nowMs()): LearningProposalRecord {
-    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'dismissed', nowMs, () => {}))
+    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'dismissed', nowMs))
   }
 
   grantAgentSpecElevation(input: {

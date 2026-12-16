@@ -32,7 +32,7 @@ import { MemFS, MemfsPreCommitError } from '../knowledge/memfs.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { learningSignalSchema, normalizeDraftEditedPayload } from '../knowledge/signals.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { Store } from '../storage/store.ts'
 import {
   computeLexicalSimilarityV3,
@@ -275,7 +275,8 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       payload: {
         patternSlug: 'release-canary-check',
         title: 'Release Canary Verification',
-        satisfied: true,
+        completed: true,
+        verdict: 'verified',
         steps: ['Run core:typecheck', 'Check p99 latency & error rate', 'Post canary summary'],
         summary: 'Verified canary metrics cleanly before promotion',
       },
@@ -290,7 +291,8 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       payload: {
         patternSlug: 'release-canary-check',
         title: 'Release Canary Verification',
-        satisfied: true,
+        completed: true,
+        verdict: 'verified',
         steps: ['Run core:typecheck', 'Inspect error budget', 'Post canary summary'],
         summary: 'Repeated canary verification cleanly',
       },
@@ -305,7 +307,8 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       brain: 'work',
       payload: {
         patternSlug: 'one-off-task',
-        satisfied: true,
+        completed: true,
+        verdict: 'verified',
         steps: ['Step A', 'Step B'],
       },
       createdAt: '2026-12-06T01:55:00.000Z',

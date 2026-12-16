@@ -20,7 +20,7 @@ import type {
   StreamChunk,
   ToolCallItem,
   ToolDefinitionSpec,
-} from '../../model/aiu-gateway.ts'
+} from '../../ports.ts'
 import { LcmContextManager, mergeAdjacentSameRoleMessages } from '../lcm.ts'
 import type { DurableTranscriptMessage, DurableTranscriptToolCall } from '../schema.ts'
 import { compactContextMessages, sanitizeAndInjectStylePlaybook } from './compaction.ts'
@@ -42,8 +42,9 @@ export function buildPiModel(modelId: string, contextWindow = 128_000): Model<'o
     id: modelId || 'default',
     name: modelId || 'default',
     api: 'openai-completions',
-    provider: 'aiu-gateway',
-    baseUrl: 'http://127.0.0.1:8788/v1',
+    // Requests go through ChatModelPort via a custom streamFn; pi never dials this endpoint.
+    provider: 'supamec',
+    baseUrl: '',
     reasoning: false,
     input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

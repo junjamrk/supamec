@@ -17,8 +17,7 @@ export {
   type CoreMcpHttpHandlerOptions,
 } from './server/http-handler.ts'
 export {
-  createExternalCliMcpMountConfig,
-  type ExternalCliMcpMountConfig,
-  type ExternalCliMcpMountOptions,
-  type ExternalCliTarget,
+  createAcpMcpMountConfig,
+  type AcpMcpMountConfig,
+  type AcpMcpMountOptions,
 } from './server/cli-mount.ts'

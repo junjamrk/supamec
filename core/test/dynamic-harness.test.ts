@@ -29,7 +29,7 @@ import {
   type RuntimeProbeResult,
   type RuntimeSessionHandle,
 } from '../runtime/adapter.ts'
-import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundStore } from '../outbound/intents.ts'

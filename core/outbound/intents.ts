@@ -270,7 +270,7 @@ export class OutboundStore {
       params.push(filter.limit)
     }
     const rows = this.db
-      .prepare(`SELECT data FROM personal_outbound_intents WHERE ${clauses.join(' AND ')} ORDER BY updated_at ASC, idempotency_key ASC${limitClause}`)
+      .prepare(`SELECT data FROM personal_outbound_intents WHERE ${clauses.join(' AND ')} ORDER BY ${filter.order === 'desc' ? 'updated_at DESC, idempotency_key DESC' : 'updated_at ASC, idempotency_key ASC'}${limitClause}`)
       .all(...params)
     return rows.map(row => decodeIntent(String(row.data)))
   }
@@ -609,7 +609,7 @@ export class OutboundStore {
     })
   }
 
-  downgradeSendModeToDefault(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
+  downgradeToAsk(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
     const normalizedOwner = requireText(owner, 'owner')
     const normalizedKey = requireText(key, 'idempotencyKey')
     const timestamp = validTime(at)
@@ -621,7 +621,7 @@ export class OutboundStore {
       if (current.state !== 'draft') return current
       return this.persistUpdate({
         ...current,
-        sendMode: 'default',
+        autonomy: 'ask',
         revertedReason: reason,
         updatedAt: timestamp,
       })

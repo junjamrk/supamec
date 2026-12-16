@@ -5,6 +5,7 @@ import SwiftUI
 import Testing
 import UniformTypeIdentifiers
 @testable import SupaMecClient
+import SupaMecAPI
 
 private func makeTempSuperDir() throws -> URL {
   let url = FileManager.default.temporaryDirectory
@@ -572,7 +573,7 @@ private final class MockSuperAgentCoreProtocol: URLProtocol, @unchecked Sendable
   )
 
   // Non-loopback URLs are rejected fail-closed
-  #expect(CoreApiTransport.validatedLoopbackURL(URL(string: "https://example.com:8766")) == nil)
+  #expect(CoreClient.loopbackOrigin(URL(string: "https://example.com:8766")) == nil)
 
   await store.harness.refreshHarnessState()
   #expect(store.harness.harnessRuns.count == 1)

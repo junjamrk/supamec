@@ -61,7 +61,7 @@ function resolveOrStartChiefRun(
       role: 'chief_coordinator',
       maxSensitivity: turnTaint.maxSensitivity,
       taintTags: [...turnTaint.taintTags],
-      sendMode: 'default',
+      autonomy: 'ask',
     },
   })
   return {

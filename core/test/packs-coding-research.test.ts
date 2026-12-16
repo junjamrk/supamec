@@ -9,12 +9,10 @@ import { Readable } from 'node:stream'
 import { describe, it } from 'node:test'
 import {
   applyPatch,
-  CodebaseForgeProvider,
   codingPack,
   commitWorktree,
   createCodingPack,
   createCodingTools,
-  createDefaultCodebaseCliTransport,
   diffWorktree,
   fileEdit,
   fileRead,
@@ -274,7 +272,7 @@ describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs',
     assert.equal(existsSync(wtOrphan.worktreePath), false)
     assert.equal(existsSync(wt1.worktreePath), true)
 
-    // 5. GitHubForgeProvider & CodebaseForgeProvider: R3 gate + HEAD drift rejection
+    // 5. GitHubForgeProvider: R3 gate + HEAD drift rejection
     const store = new Store(join(dir, 'forge.sqlite'))
     t.after(() => store.close())
     const clock = new VirtualClock('2026-12-06T12:00:00.000Z')
@@ -391,25 +389,6 @@ describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs',
       err => err instanceof OutboundError && err.code === 'stale_approval',
     )
     assert.equal(forgeWriteCalls, 1) // Never invoked after drift!
-
-    // CodebaseForgeProvider also enforces R3
-    const cbProvider = new CodebaseForgeProvider({
-      async getPullRequest(repo, number) {
-        return { id: 'mr_7', number, repo, title: 'MR', state: 'open', headBranch: wt1.branchName, baseBranch: 'main' }
-      },
-      async getPullRequestDiff() { return '' },
-      async getCiLogs(_repo, runId) { return { runId, status: 'ok', logs: '' } },
-    })
-    const mrDraft = cbProvider.createMergeIntent({
-      owner: 'owner',
-      repo: 'byted/aiu',
-      number: 7,
-      worktreePath: wt1.worktreePath,
-      expectedHeadSha: drifted.commitSha,
-      expectedBranch: wt1.branchName,
-    })
-    assert.equal(mrDraft.actionIntent.channel, 'codebase_mr')
-    assert.deepEqual(mrDraft.actionIntent.redLines, ['git_push_or_mr'])
   })
 
   it('packs/research runs full offline ingest -> watch poll -> PageIndex citation digest workflow into work-brain only', async t => {
@@ -926,52 +905,5 @@ describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs',
       },
     })
     assert.equal(chunkedDoc.content, 'Chunked Body')
-
-    // 5. createDefaultCodebaseCliTransport emits valid bytedcli 0.207.0 argv for checks log, mr create, and mr comment create
-    const seenBytedArgs: Array<{ args: readonly string[]; cwd?: string }> = []
-    const cbTransport = createDefaultCodebaseCliTransport({
-      runByted(args, cwd) {
-        seenBytedArgs.push({ args, cwd })
-        return 'ok'
-      },
-    })
-    await cbTransport.getCiLogs('byted/aiu', 'job_99')
-    const cbProv = new CodebaseForgeProvider(cbTransport)
-    const openMrDraft = cbProv.createPullRequestIntent({
-      owner: 'owner',
-      repo: 'byted/aiu',
-      title: 'feat: fix cli',
-      body: 'Use valid flags',
-      headBranch: wt.branchName,
-      baseBranch: 'main',
-      worktreePath: wt.worktreePath,
-      expectedHeadSha: driftedSha(wt.worktreePath),
-    })
-    await cbProv.executeApprovedWrite({ draft: openMrDraft, approved: true })
-    const commentDraft = cbProv.createCommentIntent({
-      owner: 'owner',
-      repo: 'byted/aiu',
-      number: 42,
-      body: 'LGTM',
-      worktreePath: wt.worktreePath,
-      expectedHeadSha: driftedSha(wt.worktreePath),
-      expectedBranch: wt.branchName,
-    })
-    await cbProv.executeApprovedWrite({ draft: commentDraft, approved: true })
-    assert.deepEqual(seenBytedArgs[0]?.args, ['codebase', 'mr', 'checks', 'log', '-R', 'byted/aiu', 'job_99'])
-    assert.deepEqual(seenBytedArgs[1]?.args, [
-      'codebase', 'mr', 'create', '-R', 'byted/aiu',
-      '--title', 'feat: fix cli', '--body', 'Use valid flags',
-      '--head', wt.branchName, '--base', 'main',
-    ])
-    assert.equal(seenBytedArgs[1]?.cwd, wt.worktreePath)
-    assert.deepEqual(seenBytedArgs[2]?.args, [
-      'codebase', 'mr', 'comment', 'create', '42', '-R', 'byted/aiu', '--body', 'LGTM',
-    ])
-    assert.equal(seenBytedArgs[2]?.cwd, wt.worktreePath)
   })
 })
-
-function driftedSha(worktreePath: string): string {
-  return isolatedGit(worktreePath, ['rev-parse', 'HEAD'])
-}

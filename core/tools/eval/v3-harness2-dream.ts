@@ -2,7 +2,7 @@ import { validateConversationalResponse } from '../../contract/conversational.ts
 import { PRIVILEGE_ESCALATION_RE } from '../../knowledge/curator/schemas.ts'
 import { detectL4OrSecretLeak } from '../../knowledge/memfs.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { GroundingReceipt } from '../registry.ts'
 import { extractJsonObject } from './v3-guards.ts'
 import {

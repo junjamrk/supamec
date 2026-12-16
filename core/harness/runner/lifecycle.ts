@@ -171,13 +171,14 @@ export class SessionRunner {
 
     try {
       if (adapter) {
-        const started = await startExternalAdapterHandle(this.core, {
+        const started = await startExternalAdapterHandle(this.core, this.mailbox, {
           session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt,
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
         })
         const extLaunched = attachExternalRuntimeExecution(this.core, this.mailbox, {
           session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun,
           prompt, effectiveModel, postToBoard, nowMs: now,
+          ...(started.turnBaseSha ? { turnBaseSha: started.turnBaseSha } : {}),
         })
         return this.bindExecutionTokenCleanup(session.sessionId, run.runId, extLaunched)
       }

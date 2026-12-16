@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import {
   createDefaultDreamEvalRunner,
@@ -138,7 +138,7 @@ export class DreamEngine {
   }
 
   runL0RealtimeChecks(owner: string, brain: BrainKind = 'work', nowMs = this.nowMs()): L0RealtimeCheckResult {
-    return runL0RealtimeChecksFlow(this.getDb(), owner, brain, nowMs)
+    return runL0RealtimeChecksFlow(this.getDb(), this.store.claims, owner, brain, nowMs)
   }
 
   async runNightlyDualBrain(opts: Omit<RunDreamInput, 'triggerKind' | 'brain' | 'layer'> & {

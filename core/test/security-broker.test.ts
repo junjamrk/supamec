@@ -32,10 +32,7 @@ import {
   HeadlessFileVault,
   InMemoryTestVault,
   MacKeychainVault,
-  migratePlaintextSecretsToVault,
   VAULT_KEY_API_TOKEN,
-  VAULT_KEY_GATEWAY_API_KEY,
-  VAULT_KEY_MODELHUB_BRIDGE_KEY,
   type KeychainCommandRunner,
 } from '../security/vault.ts'
 
@@ -811,7 +808,7 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
       const masterKey = 'test-ephemeral-master-key-01'
       const vault = new HeadlessFileVault({ filePath, masterKey })
       vault.setSecret(VAULT_KEY_API_TOKEN, 'tok_core_1234567890')
-      vault.setSecret(VAULT_KEY_GATEWAY_API_KEY, 'gw_key_abcdef')
+      vault.setSecret('test/other-key', 'gw_key_abcdef')
 
       assert.equal(statSync(filePath).mode & 0o777, 0o600)
       // P0-12: plaintext .key file must NEVER be created beside ciphertext
@@ -823,10 +820,10 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
       // Reopen fresh instance from disk
       const reopened = new HeadlessFileVault({ filePath, masterKey })
       assert.equal(reopened.getSecret(VAULT_KEY_API_TOKEN), 'tok_core_1234567890')
-      assert.equal(reopened.getSecret(VAULT_KEY_GATEWAY_API_KEY), 'gw_key_abcdef')
-      assert.deepEqual(reopened.listKeys(), [VAULT_KEY_API_TOKEN, VAULT_KEY_GATEWAY_API_KEY])
-      assert.equal(reopened.deleteSecret(VAULT_KEY_GATEWAY_API_KEY), true)
-      assert.equal(reopened.hasSecret(VAULT_KEY_GATEWAY_API_KEY), false)
+      assert.equal(reopened.getSecret('test/other-key'), 'gw_key_abcdef')
+      assert.deepEqual(reopened.listKeys(), [VAULT_KEY_API_TOKEN, 'test/other-key'])
+      assert.equal(reopened.deleteSecret('test/other-key'), true)
+      assert.equal(reopened.hasSecret('test/other-key'), false)
 
       // Fail-closed when no masterKey / passphrase / keyring is provided
       const keyless = new HeadlessFileVault({ filePath: join(tmp, 'keyless.enc.json') })
@@ -872,53 +869,6 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
       })
       autoFile.setSecret('test/key', 'auto-secret')
       assert.equal(autoFile.getSecret('test/key'), 'auto-secret')
-    } finally {
-      rmSync(tmp, { recursive: true, force: true })
-    }
-  })
-
-  it('migrates api-token and gateway keys into Vault and securely wipes plaintext sources', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'aiu-migrate-secrets-'))
-    try {
-      const stateDir = join(tmp, 'state')
-      const gatewayRuntimeDir = join(tmp, 'gateway', 'runtime')
-      const aiuAppHomeDir = join(tmp, 'aiu-app-home')
-      mkdirSync(stateDir, { recursive: true })
-      mkdirSync(gatewayRuntimeDir, { recursive: true })
-      mkdirSync(aiuAppHomeDir, { recursive: true })
-
-      const apiTokenPath = join(stateDir, 'api-token')
-      const gatewayKeyPath = join(gatewayRuntimeDir, 'api-key')
-      const bridgeKeyPath = join(aiuAppHomeDir, 'modelhub-bridge-api-key')
-
-      writeFileSync(apiTokenPath, 'core_api_token_abc123\n', { mode: 0o600 })
-      writeFileSync(gatewayKeyPath, 'gw_runtime_key_def456\n', { mode: 0o600 })
-      writeFileSync(bridgeKeyPath, 'bridge_key_ghi789\n', { mode: 0o600 })
-
-      const vault = new HeadlessFileVault({
-        filePath: join(tmp, 'vault.enc.json'),
-        masterKey: 'migrate-ephemeral-key',
-      })
-      const result = migratePlaintextSecretsToVault({
-        vault,
-        stateDir,
-        gatewayDataDir: join(tmp, 'gateway'),
-        aiuAppHomeDir,
-      })
-
-      assert.equal(result.migratedCount, 3)
-      assert.deepEqual(result.migratedKeys, [
-        VAULT_KEY_API_TOKEN,
-        VAULT_KEY_GATEWAY_API_KEY,
-        VAULT_KEY_MODELHUB_BRIDGE_KEY,
-      ])
-      assert.equal(result.wipedFiles.length, 3)
-      assert.equal(existsSync(apiTokenPath), false)
-      assert.equal(existsSync(gatewayKeyPath), false)
-      assert.equal(existsSync(bridgeKeyPath), false)
-      assert.equal(vault.getSecret(VAULT_KEY_API_TOKEN), 'core_api_token_abc123')
-      assert.equal(vault.getSecret(VAULT_KEY_GATEWAY_API_KEY), 'gw_runtime_key_def456')
-      assert.equal(vault.getSecret(VAULT_KEY_MODELHUB_BRIDGE_KEY), 'bridge_key_ghi789')
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }

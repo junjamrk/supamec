@@ -4,10 +4,16 @@ import {
   harnessBoardPostRequest,
   harnessCreateRunRequest,
   harnessStopRunRequest,
-  verificationReceiptSchema,
 } from '../schemas.ts'
+import { openEventStream, reply, type RouteResponse } from '../contract.ts'
+import {
+  createHarnessRun, createHarnessTask, getHarnessRun, listHarnessApprovals, listHarnessBoardMessages, listHarnessRuns, listHarnessTasks,
+  postHarnessBoardMessage, probeRuntimes, resolveHarnessApproval, spawnHarnessAgent, stopHarnessRun, streamHarnessRunEvents,
+  updateHarnessTask, verifyHarnessTask, type HarnessEventFrame,
+} from './harness.contract.ts'
 import type { HarnessEvent, HarnessRun, TaskStatus, WorkspaceMode } from '../../harness/schema.ts'
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
+import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
@@ -111,7 +117,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const adapters = deps.runtimeRegistry?.list() ?? []
       const probed = deps.runtimeRegistry ? await deps.runtimeRegistry.probeAll({ skipCanary: true }) : {}
-      const runtimes: Record<string, unknown> = {}
+      const runtimes: RouteResponse<typeof probeRuntimes>['runtimes'] = {}
       for (const adapter of adapters) {
         runtimes[adapter.id] = {
           ...probed[adapter.id],
@@ -119,7 +125,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
         }
       }
       const extra = deps.runProbe ? await deps.runProbe() : undefined
-      respond(res, 200, {
+      reply(res, probeRuntimes, {
         runtimes,
         providers: COMPUTER_PROVIDERS,
         ...(extra ? { sandbox: extra } : {}),
@@ -160,7 +166,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       const sessions = auth.isOwnerToken ? allSessions : allSessions.filter(s => !isL4Record(s))
       const boardMessages = auth.isOwnerToken ? allBoardMessages : allBoardMessages.filter(m => !isL4Record(m))
       const specs = auth.isOwnerToken ? allSpecs : allSpecs.filter(sp => !isL4Record(sp))
-      respond(res, 200, {
+      reply(res, listHarnessRuns, {
         runs: enrichedRuns,
         sessions,
         board_messages: boardMessages,
@@ -190,7 +196,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
         maxChildren: parsed.data.maxChildren ?? parsed.data.max_children,
         budgetTokens: parsed.data.budgetTokens ?? parsed.data.budget_tokens,
       })
-      respond(res, 200, { run: started.run })
+      reply(res, createHarnessRun, { run: started.run })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
@@ -220,7 +226,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     const sharedTasks = rawTasks.map(tk => enrichHarnessTask(tk, id => byId.get(id)))
     const sessions = auth.isOwnerToken ? allSessions : allSessions.filter(s => !isL4Record(s))
     const boardMessages = auth.isOwnerToken ? allBoardMessages : allBoardMessages.filter(m => !isL4Record(m))
-    respond(res, 200, {
+    reply(res, getHarnessRun, {
       run: enrichHarnessRun(run, rawTasks, runEvents),
       sessions,
       board_messages: boardMessages,
@@ -251,21 +257,18 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     if (url.searchParams.get('format') === 'json') {
       const allEvents = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 500 })
       const events = auth.isOwnerToken ? allEvents : allEvents.filter(ev => !isL4Record(ev))
-      respond(res, 200, { events })
+      reply(res, streamHarnessRunEvents, { events })
       return true
     }
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
-    })
+    const send = openEventStream(res, streamHarnessRunEvents)
+    const sendRecorded = (ev: HarnessEvent) => send({ type: ev.kind, data: ev } as HarnessEventFrame, ev.seq)
     res.write(': connected\n\n')
     let lastSentSeq = afterSeq
     const backlog = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 1000 })
     for (const ev of backlog) {
       if (!auth.isOwnerToken && isL4Record(ev)) continue
       lastSentSeq = Math.max(lastSentSeq, ev.seq)
-      res.write(`id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`)
+      sendRecorded(ev)
     }
     if (url.searchParams.get('once') === '1') {
       res.end()
@@ -276,7 +279,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       if (!auth.isOwnerToken && isL4Record(ev)) return
       lastSentSeq = ev.seq
       if (!res.writableEnded) {
-        res.write(`id: ${ev.seq}\nevent: ${ev.kind}\ndata: ${JSON.stringify(ev)}\n\n`)
+        sendRecorded(ev)
       }
     })
     const unsubscribeSse = deps.harness.subscribeSseEvents((sseEv) => {
@@ -289,8 +292,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
         }
       }
       if (!res.writableEnded) {
-        const idLine = !sseEv.ephemeral && typeof sseEv.seq === 'number' ? `id: ${sseEv.seq}\n` : ''
-        res.write(`${idLine}event: ${sseEv.event}\ndata: ${JSON.stringify(sseEv)}\n\n`)
+        send({ type: sseEv.event, data: sseEv }, !sseEv.ephemeral && typeof sseEv.seq === 'number' ? sseEv.seq : undefined)
       }
     })
     req.on('close', () => {
@@ -320,7 +322,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, Math.floor(limitRaw))) : 200
       const allMessages = deps.harness.store.readBoardMessages(run.runId, { limit })
       const messages = auth.isOwnerToken ? allMessages : allMessages.filter(m => !isL4Record(m))
-      respond(res, 200, { messages })
+      reply(res, listHarnessBoardMessages, { messages })
       return true
     }
     if (req.method === 'POST') {
@@ -352,7 +354,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
           bootEpoch: deps.harness.bootEpoch,
           taintTags: [],
           maxSensitivity: 'normal',
-          sendMode: 'default',
+          autonomy: 'ask',
           budgetTokens: run.budgetTokens,
           state: 'waiting',
           hasLiveExec: false,
@@ -371,7 +373,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
         body: d.body,
         trustTag,
       })
-      respond(res, 200, { message })
+      reply(res, postHarnessBoardMessage, { message })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
@@ -425,7 +427,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       skipCanaryProbe: parsed.data.skip_canary_probe ?? parsed.data.skipCanaryProbe,
       requestId: parsed.data.request_id ?? parsed.data.requestId ?? headerValue(req.headers['idempotency-key']),
     })
-    respond(res, 200, {
+    reply(res, spawnHarnessAgent, {
       session: spawned.sessions[0] ?? null,
       sessions: spawned.sessions,
       ...(spawned.deduplicated ? { deduplicated: true } : {}),
@@ -446,7 +448,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       if (!auth.isOwnerToken && auth.sessionClaims?.runId !== item.runId) return false
       return true
     })
-    respond(res, 200, { approvals: pending })
+    reply(res, listHarnessApprovals, { approvals: pending })
     return true
   }
 
@@ -484,7 +486,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       ...(reason ? { reason } : {}),
       resumeAfterApprove: approved,
     })
-    respond(res, 200, {
+    reply(res, resolveHarnessApproval, {
       approvalId,
       decision,
       approved,
@@ -507,7 +509,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     const parsed = harnessStopRunRequest.safeParse(await readJsonOptional(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid stop payload')
     const stopped = await deps.harness.stopRun(run.runId, parsed.data.reason ?? 'Stopped by owner')
-    respond(res, 200, {
+    reply(res, stopHarnessRun, {
       run: stopped.run,
       stopped_sessions: stopped.stoppedSessions,
       outbox_frozen: stopped.run.outboxFrozen,
@@ -524,23 +526,23 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     if (req.method === 'GET') {
       const tasks = deps.harness.store.listTasks(run.runId)
       const byId = new Map(tasks.map(tk => [tk.taskId, tk]))
-      respond(res, 200, { tasks: tasks.map(tk => enrichHarnessTask(tk, id => byId.get(id))) })
+      reply(res, listHarnessTasks, { tasks: tasks.map(tk => enrichHarnessTask(tk, id => byId.get(id))) })
       return true
     }
     if (req.method === 'POST') {
-      const body = (await readJson(req)) as Record<string, unknown>
-      const title = typeof body.title === 'string' ? body.title.trim() : ''
-      if (!title) throw new ApiError(400, 'title is required')
+      const parsed = createHarnessTask.spec.body.safeParse(await readJson(req))
+      if (!parsed.success) throw new ApiError(400, 'title is required')
+      const body = parsed.data
       const task = deps.harness.createTask({
         runId: run.runId,
-        taskId: typeof body.taskId === 'string' ? body.taskId : undefined,
-        title,
-        description: typeof body.description === 'string' ? body.description : undefined,
-        requiredRole: typeof body.requiredRole === 'string' ? body.requiredRole : undefined,
-        dependsOn: Array.isArray(body.dependsOn) ? body.dependsOn.map(String) : undefined,
+        taskId: body.taskId,
+        title: body.title,
+        description: body.description,
+        requiredRole: body.requiredRole,
+        dependsOn: body.dependsOn,
         requiresVerification: Boolean(body.requiresVerification ?? body.requires_verification),
       })
-      respond(res, 201, { task })
+      reply(res, createHarnessTask, { task })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
@@ -559,39 +561,31 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
       respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' }); return true
     }
-    const body = (await readJson(req)) as Record<string, unknown>
-    const expectedVersion = Number(body.expectedVersion ?? existing.version)
-    if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
-      throw new ApiError(400, 'expectedVersion must be a positive integer')
+    const parsed = updateHarnessTask.spec.body.safeParse(await readJson(req))
+    if (!parsed.success) {
+      const field = parsed.error.issues[0]?.path[0]
+      throw new ApiError(400, field === 'verificationReceipt' || field === 'verification_receipt'
+        ? 'Invalid verificationReceipt payload'
+        : 'expectedVersion must be a positive integer')
     }
-    let verificationReceipt: ReturnType<typeof verificationReceiptSchema.parse> | null | undefined
-    const rawReceipt = body.verificationReceipt !== undefined ? body.verificationReceipt : body.verification_receipt
-    if (rawReceipt !== undefined) {
-      if (rawReceipt === null) {
-        verificationReceipt = null
-      } else {
-        const parsedReceipt = verificationReceiptSchema.safeParse(rawReceipt)
-        if (!parsedReceipt.success) throw new ApiError(400, 'Invalid verificationReceipt payload')
-        verificationReceipt = parsedReceipt.data
-      }
-    }
+    const body = parsed.data
     const result = deps.harness.updateTask({
       runId: run.runId,
       taskId: existing.taskId,
       sessionId: auth.sessionClaims?.sessionId,
-      expectedVersion,
-      status: typeof body.status === 'string' ? (body.status as TaskStatus) : undefined,
-      resultSummary: body.resultSummary !== undefined ? (body.resultSummary == null ? null : String(body.resultSummary)) : undefined,
-      claimedBySessionId: body.claimedBySessionId !== undefined ? (body.claimedBySessionId == null ? null : String(body.claimedBySessionId)) : undefined,
-      requiresVerification: body.requiresVerification !== undefined ? Boolean(body.requiresVerification) : undefined,
-      verificationReceipt,
+      expectedVersion: body.expectedVersion ?? existing.version,
+      status: body.status as TaskStatus | undefined,
+      resultSummary: body.resultSummary,
+      claimedBySessionId: body.claimedBySessionId,
+      requiresVerification: body.requiresVerification,
+      verificationReceipt: body.verificationReceipt !== undefined ? body.verificationReceipt : body.verification_receipt,
     })
     if (!result.updated) {
       const statusCode = result.errorCode ? 409 : result.reason === 'version_conflict' ? 409 : 400
       respond(res, statusCode, { error: result.reason ?? 'Task update blocked', errorCode: result.errorCode, task: result.task })
       return true
     }
-    respond(res, 200, { task: result.task ? enrichHarnessTask(result.task, id => deps.harness!.store.getTask(id)) : null })
+    reply(res, updateHarnessTask, { task: result.task ? enrichHarnessTask(result.task, id => deps.harness!.store.getTask(id)) : null })
     return true
   }
 
@@ -607,33 +601,37 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
       respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' }); return true
     }
-    const body = (await readJson(req)) as Record<string, unknown>
-    const requestedVerifier = typeof body.verifierSessionId === 'string'
-      ? body.verifierSessionId.trim()
-      : typeof body.verifier_session_id === 'string'
-        ? body.verifier_session_id.trim()
-        : ''
+    const parsed = verifyHarnessTask.spec.body.safeParse(await readJson(req))
+    if (!parsed.success) {
+      throw new ApiError(400, 'verifierSessionId, decision (approve|reject), and non-empty evidence are required')
+    }
+    const body = parsed.data
+    const requestedVerifier = body.verifierSessionId ?? body.verifier_session_id ?? ''
     const boundSessionId = auth.sessionClaims?.sessionId?.trim() || ''
     if (!auth.isOwnerToken && boundSessionId && requestedVerifier && requestedVerifier !== boundSessionId) {
       respond(res, 403, { error: 'Session token verifierSessionId mismatch', code: 'session_mismatch' }); return true
     }
     const verifierSessionId = (!auth.isOwnerToken && boundSessionId) ? boundSessionId : requestedVerifier
-    const decision = body.decision === 'reject' ? 'reject' : body.decision === 'approve' ? 'approve' : null
-    const evidence = typeof body.evidence === 'string' ? body.evidence : ''
+    const decision = body.decision ?? null
+    const evidence = body.evidence ?? ''
     if (!verifierSessionId || !decision || !evidence.trim()) {
       throw new ApiError(400, 'verifierSessionId, decision (approve|reject), and non-empty evidence are required')
+    }
+    const bindingError = verifierBindingError(deps.harness.store, existing, verifierSessionId)
+    if (bindingError) {
+      respond(res, 403, { error: bindingError, code: 'verifier_not_bound' }); return true
     }
     const result = deps.harness.verifyTask({
       runId: run.runId,
       taskId: existing.taskId,
       verifierSessionId,
-      verifierRole: typeof body.verifierRole === 'string' ? body.verifierRole : typeof body.verifier_role === 'string' ? body.verifier_role : undefined,
+      verifierRole: body.verifierRole ?? body.verifier_role,
       decision,
       evidence,
-      evidenceRefs: Array.isArray(body.evidenceRefs) ? body.evidenceRefs.map(String) : Array.isArray(body.evidence_refs) ? body.evidence_refs.map(String) : undefined,
-      groundingScore: typeof body.groundingScore === 'number' ? body.groundingScore : typeof body.grounding_score === 'number' ? body.grounding_score : undefined,
-      rejectionReason: typeof body.rejectionReason === 'string' ? body.rejectionReason : typeof body.rejection_reason === 'string' ? body.rejection_reason : undefined,
-      expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+      evidenceRefs: body.evidenceRefs ?? body.evidence_refs,
+      groundingScore: body.groundingScore ?? body.grounding_score,
+      rejectionReason: body.rejectionReason ?? body.rejection_reason,
+      expectedVersion: body.expectedVersion,
     })
     if (!result.updated) {
       const statusCode = result.errorCode ? 409 : result.reason === 'version_conflict' ? 409 : 400
@@ -641,7 +639,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       return true
     }
     const enriched = result.task ? enrichHarnessTask(result.task, id => deps.harness!.store.getTask(id)) : null
-    respond(res, 200, {
+    reply(res, verifyHarnessTask, {
       task: enriched,
       ...(enriched?.verificationBadge ? { verificationBadge: enriched.verificationBadge } : {}),
       ...(enriched?.slowSourceLabel ? { slowSourceLabel: enriched.slowSourceLabel } : {}),

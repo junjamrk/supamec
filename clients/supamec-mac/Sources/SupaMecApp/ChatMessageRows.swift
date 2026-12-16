@@ -24,13 +24,9 @@ struct Bubble: Shape {
 }
 struct MessageRow: View {
   let message: Message
-  let sample: Bool
   let maxMessageWidth: CGFloat
-  let api: AccountControls
   @ObservedObject var actions: MessageActions
-  let accountID: String?
   let ownerName: String
-  @State private var hover = false
   @State private var expanded = false
   var reply: () -> Void = {}
   var zoom: () -> Void = {}
@@ -47,7 +43,7 @@ struct MessageRow: View {
           background: message.own ? Theme.ink : human ? Theme.green : Theme.purple)
       }
       Text(message.timeLabel).font(Theme.font(12.5)).foregroundStyle(Theme.muted).fixedSize()
-      if !readOnlySource && !message.own && (sample || hover) {
+      if !readOnlySource && !message.own {
         Button(action: reply) {
           Label(prefs.text("回复", "Reply"), systemImage: "arrowshape.turn.up.left")
         }
@@ -59,17 +55,10 @@ struct MessageRow: View {
       }
     }.frame(minHeight: 19)
   }
-  @ViewBuilder private var face: some View {
-    if sample {
-      Avatar(
-        key: message.own ? nil : message.sender, label: message.own ? ownerName : message.title,
-        size: 36)
-    } else {
-      LiveAvatar(
-        api: api, kind: message.own ? .me : .user,
-        id: message.own ? accountID ?? "" : message.sender,
-        label: message.own ? ownerName : message.title, size: 36, accountID: accountID)
-    }
+  private var face: some View {
+    Avatar(
+      key: message.own ? nil : message.sender, label: message.own ? ownerName : message.title,
+      size: 36)
   }
   private var messageText: Text {
     let body = readOnlySource ? message.text : message.body
@@ -101,13 +90,11 @@ struct MessageRow: View {
       if message.own { face }
     }.frame(maxWidth: maxMessageWidth, alignment: message.own ? .trailing : .leading).frame(
       maxWidth: .infinity, alignment: message.own ? .trailing : .leading
-    ).onHover { hover = $0 }
+    )
   }
   @ViewBuilder private var bubble: some View {
     if !readOnlySource, let content = message.richContent {
-      RichMessageContent(
-        message: message, content: content, live: !sample, api: api, actions: actions,
-        accountID: accountID)
+      RichMessageContent(message: message, content: content, actions: actions)
     } else if MessageActions.canDownload(message) && message.decoration != "chart" {
       Button(action: openAttachment) {
         HStack(spacing: 12) {

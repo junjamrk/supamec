@@ -8,7 +8,8 @@ import SwiftUI
 /// only re-renders the subscribing view without triggering global `SuperAgentStore` re-renders.
 @MainActor
 public final class SuperAgentStore: ObservableObject {
-  public let transport: CoreApiTransport
+  public let transport: CoreConnection
+  public lazy var onboarding = OnboardingCoordinator(connection: transport)
   public let chief: ChiefSessionStore
   public let harness: HarnessCockpitStore
   public let memory: DualBrainMemoryStore
@@ -22,7 +23,7 @@ public final class SuperAgentStore: ObservableObject {
   // MARK: - Navigation & Modal UI State Only
   @Published public var route: SuperRoute = .normal
   @Published public var lastNonMeRoute: SuperRoute = .normal
-  @Published public var meSection: SuperMeSection = .pages
+  @Published public var meSection: SuperMeSection = .clues
   @Published public var selectedPageId: String?
   private let userDefaults: UserDefaults
   @Published public var dockCollapsed: Bool = false {
@@ -84,7 +85,7 @@ public final class SuperAgentStore: ObservableObject {
       return isDefault ? KeychainVaultStorage() : InMemoryVaultStorage()
     }()
 
-    let transport = CoreApiTransport(
+    let transport = CoreConnection(
       coreBaseURL: coreBaseURL,
       bearerToken: bearerToken,
       urlSessionConfiguration: urlSessionConfiguration

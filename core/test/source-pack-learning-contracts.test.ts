@@ -80,7 +80,7 @@ test('signed external Pack polls a new ticket, projects an artifact and dispatch
   assert.equal(artifact.get('ticket:T18','owner'),undefined)
   assert.equal(runs.get()!.n,1)
   await engine.stop()
-  const daemon = createSuperAgentDaemon({clock, hasGatewayToken:() => false, profile:'minimal',
+  const daemon = createSuperAgentDaemon({clock, hasModelCredentials:() => false, profile:'minimal',
     config:{owner:'owner',stateDir:dir,dbPath,apiPort:0,observeOnly:true,packs:{enabled:[spec.id],
       trustedPublicKeys:{developer:publicKey.export({type:'spki',format:'pem'}).toString()},config:{[spec.id]:{journalPath}}}}})
   t.after(() => daemon.stop())

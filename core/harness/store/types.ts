@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SendMode } from '../../domain.ts'
+import type { AgentSessionLevel } from '../../policy/autonomy.ts'
 import type { RuntimeSensitivity, SandboxTier } from '../../runtime/adapter.ts'
 import type {
   AbortIntent,
@@ -57,7 +57,7 @@ export interface CreateSessionInput {
   pgid?: number | null
   taintTags?: readonly string[]
   maxSensitivity?: RuntimeSensitivity
-  sendMode?: SendMode
+  autonomy?: AgentSessionLevel
   budgetTokens?: number
   usedTokens?: number
   turns?: number
@@ -143,7 +143,7 @@ export interface UpsertAgentSpecInput {
   defaultCwd?: string | null
   workspacePermission?: string
   memoryScope?: string
-  sendMode?: SendMode
+  autonomy?: AgentSessionLevel
   budget?: AgentSpecBudget | null
   toolsDeny?: readonly string[]
   mcpServers?: readonly unknown[]

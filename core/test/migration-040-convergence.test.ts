@@ -14,7 +14,7 @@ import { VirtualClock } from '../clock.ts'
 import { buildDeskView, PersonalLedger } from '../personal/ledger.ts'
 import { Capabilities } from '../capabilities.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { RoutineScheduler } from '../proactivity/routines.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
@@ -102,7 +102,9 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
       const loops = new UnifiedLoopLedger(db).listUnifiedLoops(OWNER)
       const ids = new Set(loops.map(l => l.loopId))
       assert.ok(ids.has('v2_ob:ob_1'))
-      assert.ok(ids.has('pob:pob_1'))
+      // 064 replaced 040's one-time `pob:` copy with the live responsibility loop (read via its view, not generic lists)
+      assert.equal(ids.has('pob:pob_1'), false)
+      assert.equal((db.prepare("SELECT phase FROM responsibility_loops WHERE id = 'pob_1'").get() as { phase?: string } | undefined)?.phase, 'pending_me')
       assert.ok(ids.has('watch:w_1'))
       assert.ok(ids.has('fc:fc_open'))
       assert.ok(ids.has('da:da_1'))
@@ -114,8 +116,10 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
       assert.equal((daLoop.preDraft as { draftText?: string } | null)?.draftText, 'draft reply')
 
       const dials = db.prepare('SELECT scope_key, field, value_json FROM policy_dials WHERE owner = ?').all(OWNER) as Array<{ scope_key: string; field: string; value_json: string }>
-      assert.ok(dials.some(d => d.scope_key === 'send_mode:contact_alice:general' && d.field === 'send_mode_policy'))
-      assert.ok(dials.some(d => d.scope_key === 'contact:contact_alice' && d.field === 'sendMode'))
+      // 061 folds the backfilled send-mode rows into one autonomy level; unearned auto-silent lands on ask
+      assert.equal(dials.some(d => d.field === 'send_mode_policy' || d.field === 'sendMode'), false)
+      assert.ok(dials.some(d => d.scope_key === 'contact:contact_alice' && d.field === 'autonomyLevel' && d.value_json === '"ask"'))
+      assert.ok(dials.some(d => d.scope_key === 'contact:contact_alice' && d.field === 'initiative' && d.value_json === '2'))
       assert.ok(dials.some(d => d.scope_key === 'ignore_rule:ir_1' && d.field === 'rule'))
 
       const mutes = db.prepare('SELECT target FROM quick_mutes WHERE owner = ? AND active = 1').all(OWNER) as Array<{ target: string }>
@@ -130,7 +134,7 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
     }
   })
 
-  it('surfaces VoicePackService, AmbientJudge, and DeferredAgency on Desk, /api/open-loops, and UnifiedBriefingService with zero legacy writes', async t => {
+  it('surfaces VoicePackService, AmbientEngagement, and DeferredAgency on Desk, /api/open-loops, and UnifiedBriefingService with zero legacy writes', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'm3-consumers-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
@@ -149,8 +153,8 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
       segments: [{ speaker: OWNER, track: 'self', startMs: 1000, text: 'I will send the design doc by tomorrow afternoon.' }],
     })
 
-    // 2. AmbientJudge -> open_loops
-    const judge = new AmbientJudge(store.rawDb, {
+    // 2. AmbientEngagement -> open_loops
+    const judge = new AmbientEngagement(store.rawDb, {
       quiescenceMs: 0,
       requireSorEvidence: false,
       nowMs: () => nowMs,
@@ -344,27 +348,7 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
     assert.equal(check.redacted, true)
     assert.equal(check.redactedText, 'Token [REDACTED:secret_id] leaked')
 
-    for (let i = 0; i < 10; i += 1) {
-      store.sendModes.recordPromotionEvent({
-        owner: OWNER,
-        contactRef: 'alice',
-        category: 'general',
-        modified: false,
-        at: nowMs - (i + 1) * 1000,
-      })
-    }
-    const promoRes = await applier.applyProposal({
-      proposalId: 'prop_promo',
-      owner: OWNER,
-      kind: 'send_mode_promotion',
-      scopeKey: 'contact:alice',
-      payload: { contactRef: 'alice', category: 'general' },
-      status: 'accepted',
-      createdAt: nowMs,
-      resolvedAt: nowMs,
-    }, { nowMs })
-    assert.equal(promoRes.applied, true)
-    assert.equal(policyGate.resolveDials(OWNER, ['contact:alice']).sendMode.value, 'auto-silent')
+    policyGate.setDial(OWNER, 'contact:alice', 'autonomyLevel', 'silent_auto', nowMs)
 
     const demoteRes = await applier.applyProposal({
       proposalId: 'prop_demote',
@@ -379,7 +363,7 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
     assert.equal(demoteRes.applied, true)
     const resolvedAfterDemote = policyGate.resolveDials(OWNER, ['contact:alice'])
     assert.equal(resolvedAfterDemote.initiative.value, 0)
-    assert.equal(resolvedAfterDemote.sendMode.value, 'default')
+    assert.equal(resolvedAfterDemote.autonomyLevel.value, 'ask')
   })
 
   it('DualBrainKB queues git/index work via BrainWriteQueue, meets <15ms main-thread write latency, and drains on flushBrainWrites()', async t => {
@@ -457,7 +441,7 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
     assert.equal(isoLedger.getUnifiedLoop('v2_ob:ob_iso')?.dueAt, Date.parse(dueIsoOb))
     assert.equal(isoLedger.getUnifiedLoop('v2_ob:ob_iso')?.slaDueAt, Date.parse(dueIsoOb))
     assert.equal(isoLedger.getUnifiedLoop('v2_ob:ob_iso')?.openedAt, baseMs)
-    assert.equal(isoLedger.getUnifiedLoop('pob:pob_iso')?.dueAt, Date.parse(dueIsoPob))
+    assert.equal(isoLedger.getUnifiedLoop('resp:pob_iso')?.dueAt, Date.parse(dueIsoPob))
     assert.equal(isoLedger.getUnifiedLoop('watch:w_iso')?.dueAt, Date.parse(dueIsoWatch))
     assert.equal(isoLedger.getUnifiedLoop('fc:fc_iso')?.dueAt, Date.parse(dueIsoCand))
     assert.equal(isoLedger.getUnifiedLoop('fc:fc_iso')?.openedAt, baseMs)

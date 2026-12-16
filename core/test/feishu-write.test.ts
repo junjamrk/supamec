@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { describe, it } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { assertReadOnly } from '../../packs/feishu/adapters/commands.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
@@ -35,7 +33,6 @@ const otherRef = formatRef({ platform: 'feishu', tenant, kind: 'participant', na
 const msgRef = (id: string): Ref => formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
 const isoNow = '2026-12-04T00:00:00.000Z'
 const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-const bridgePath = fileURLToPath(new URL('../../packs/feishu/connectors/feishu/bridge.py', import.meta.url))
 
 function flushMicrotasks(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve))
@@ -173,23 +170,6 @@ function setup(options: HarnessOptions = {}) {
     setGrant(next: string) { grant = next },
     revoke() { revoked = true },
   }
-}
-
-function runBridge(stdinLine: string): Promise<{ code: number | null, stdout: string, stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = execFile('python3', [bridgePath], { timeout: 5000 }, (error, stdout, stderr) => {
-      if (error) {
-        if (typeof error.code !== 'number') {
-          reject(error)
-          return
-        }
-        resolve({ code: error.code, stdout, stderr })
-        return
-      }
-      resolve({ code: 0, stdout, stderr })
-    })
-    child.stdin?.end(stdinLine)
-  })
 }
 
 describe('deriveFeishuIdempotencyKey', () => {
@@ -673,24 +653,5 @@ describe('Feishu offline degraded fallback and argv guard', () => {
     assert.equal(feishuChatDeeplink(openChatId), `https://applink.feishu.cn/client/chat/open?openChatId=${openChatId}`)
     assert.equal(feishuChatDeeplink('70001'), 'https://applink.feishu.cn/client/chat/open?chatId=70001')
     assert.throws(() => feishuChatDeeplink('bad/id'), TypeError)
-  })
-})
-
-describe('bridge.py validation', () => {
-  it('rejects disallowed commands, missing fields, and invalid JSON without tracebacks', async () => {
-    const badCmd = await runBridge(JSON.stringify({ cmd: 'send', chatId: '1', messageId: '2' }) + '\n')
-    assert.equal(badCmd.code, 1)
-    assert.equal(badCmd.stderr, '')
-    assert.equal((JSON.parse(badCmd.stdout) as { error?: string }).error, 'invalid_command')
-
-    const missingEmoji = await runBridge(JSON.stringify({ cmd: 'add_reaction', chatId: '1', messageId: '2' }) + '\n')
-    assert.equal(missingEmoji.code, 1)
-    assert.equal(missingEmoji.stderr, '')
-    assert.equal((JSON.parse(missingEmoji.stdout) as { error?: string }).error, 'invalid_args')
-
-    const badJson = await runBridge('{not json\n')
-    assert.equal(badJson.code, 1)
-    assert.equal(badJson.stderr, '')
-    assert.equal((JSON.parse(badJson.stdout) as { error?: string }).error, 'invalid_json')
   })
 })

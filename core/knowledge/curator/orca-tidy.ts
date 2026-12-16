@@ -1,3 +1,4 @@
+import type { ClaimsStore } from '../claims-store.ts'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -60,6 +61,8 @@ export function runOrcaTidyUp(opts: {
   nowMs: number
   tombstoneFilePath?: string
   db?: DatabaseSync
+  /** The Store's shared claims instance (tombstones are written through it). */
+  claims?: ClaimsStore
   owner?: string
   truthLossCap?: number
   mergeSimilarityThreshold?: number
@@ -267,7 +270,7 @@ export function runOrcaTidyUp(opts: {
           reason: b.reason,
           nowMs: opts.nowMs,
           blockedDays: READD_BLOCK_DAYS,
-        })
+        }, opts.claims)
         if (sqlTomb && !opts.tombstoneFilePath) {
           tombstonesWritten.push(sqlTomb)
         }

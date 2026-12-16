@@ -9,6 +9,9 @@ import {
 import { deriveActionOp, parseOutboundTarget } from './intent-policy.ts'
 import type { OutboundDriftWarning } from '../pack-ports.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
+import { undisclosableSources } from './audience-grants.ts'
+import { capPlanByAutonomy } from './autonomy-cap.ts'
+import { outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
 import {
   buildScopeChain,
   draftBodyForOp,
@@ -29,11 +32,8 @@ import {
   type OutboundIntentRecord,
   type ProvenanceItem,
 } from './intents.ts'
-import {
-  applyAiCloneSuffix,
-  assertSendModeAllowed,
-  type SendTransportPlan,
-} from './send-mode.ts'
+import { applyAiCloneSuffix, type SendTransportPlan } from './send-plan.ts'
+import { isAutoLevel } from '../policy/autonomy.ts'
 
 export function parseDraftOperation(input: CreateDraftInput) {
   const supplied = input.actionIntent && actionIntentSchema.parse(input.actionIntent)
@@ -74,10 +74,6 @@ export function buildAndSaveDraftFlow(
     sendChannel: requestedChannel,
     scopeChain: input.scopeChain,
   })
-  const allowAuto60s = ctx.policyGate?.resolveDials(input.owner, scopeChain).allowAuto60s.value ?? false
-  if (input.requestedSendMode !== undefined) {
-    assertSendModeAllowed(input.requestedSendMode, { allowAuto60s })
-  }
   const audience = validateParticipants(input.audience, 'audience')!
   const sourceMembers = validateParticipants(input.sourceMembers, 'sourceMembers')
   const externalMembers = validateParticipants(input.externalMembers, 'externalMembers')
@@ -110,6 +106,10 @@ export function buildAndSaveDraftFlow(
     ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
     ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
   })
+  const hiddenSources = undisclosableSources(ctx.store.hasV2Schema() ? ctx.store.rawDb : undefined, target, audience, provenance)
+  if (hiddenSources.length && !redLines.some(r => r.code === 'sensitive_disclosure')) {
+    redLines.push({ code: 'sensitive_disclosure', reason: 'Draft uses evidence from conversations this audience cannot see', refs: hiddenSources })
+  }
   if (parsedActionIntent) {
     for (const code of parsedActionIntent.redLines) {
       if (!redLines.some(r => r.code === code)) {
@@ -136,7 +136,7 @@ export function buildAndSaveDraftFlow(
     }
   }
   const at = ctx.nowMs()
-  const { plan: transportPlan, initiativeLevel } = resolveDraftPlanInternal(ctx, {
+  const planned = resolveDraftPlanInternal(ctx, {
     owner: input.owner,
     target,
     sourceRef: input.sourceRef,
@@ -146,7 +146,7 @@ export function buildAndSaveDraftFlow(
     ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
     ...(input.category !== undefined ? { category: input.category } : {}),
     ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
-    ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
+    ...(input.requestedLevel !== undefined ? { requestedLevel: input.requestedLevel } : {}),
     ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
     ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
     ...(requestedChannel !== undefined ? { sendChannel: requestedChannel } : {}),
@@ -161,16 +161,25 @@ export function buildAndSaveDraftFlow(
     ...(input.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: input.maxConsecutiveBotTurns } : {}),
     at,
   })
+  const { initiativeLevel } = planned
+  const transportPlan = input.initiatedBy === 'owner' ? planned.plan : capPlanByAutonomy(ctx.policyGate, input.owner, planned.plan, {
+    action: outboundAutonomyAction(op, targetKind, effectiveActionKind),
+    audience: outboundAutonomyAudience({
+      targetKind,
+      ...(externalMembers !== undefined ? { externalMembers } : {}),
+      ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
+    }),
+  }).plan
 
+  // At `observe` the agent may notice but not prepare anything; the owner can still draft.
   const agentDraftAllowed =
     input.initiatedBy === 'agent'
     && initiativeLevel >= 2
-    && transportPlan.effectiveSendMode !== 'strict'
+    && transportPlan.level !== 'observe'
   if (
     input.initiatedBy !== 'owner'
     && !agentDraftAllowed
-    && transportPlan.effectiveSendMode !== 'auto-silent'
-    && transportPlan.effectiveSendMode !== 'auto-60s'
+    && !isAutoLevel(transportPlan.level)
     && !options.allowNonOwnerWhenDowngraded
   ) {
     throw new OutboundError(403, 'p1_manual_only', 'P1 allows owner-initiated drafts only')
@@ -199,10 +208,9 @@ export function buildAndSaveDraftFlow(
   const includeModeAndChannel =
     input.contactRef !== undefined
     || input.category !== undefined
-    || input.requestedSendMode !== undefined
+    || input.requestedLevel !== undefined
     || requestedChannel !== undefined
-    || transportPlan.effectiveSendMode === 'auto-60s'
-    || transportPlan.effectiveSendMode === 'auto-silent'
+    || isAutoLevel(transportPlan.level)
 
   const saved = ctx.store.saveDraftIntent(
     {
@@ -229,7 +237,7 @@ export function buildAndSaveDraftFlow(
       ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
       ...(input.category !== undefined ? { category: input.category } : {}),
       ...(includeModeAndChannel
-        ? { sendMode: transportPlan.effectiveSendMode, sendChannel: resolvedChannel }
+        ? { autonomy: transportPlan.level, sendChannel: resolvedChannel }
         : {}),
       ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),

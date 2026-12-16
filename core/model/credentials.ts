@@ -1,34 +1,24 @@
 import { execFileSync } from 'node:child_process'
-import {
-  VAULT_KEY_GATEWAY_API_KEY,
-  VAULT_KEY_MODELHUB_BRIDGE_KEY,
-  type SecretVault,
-} from '../security/vault.ts'
-import { loadProvidersStore, readGatewayRuntimeKey } from './router.ts'
+import type { SecretVault } from '../security/vault.ts'
+import { loadProvidersStore } from './router.ts'
 
 export interface ProviderCredentialCheckOptions {
   stateDir?: string
-  gatewayDataDir?: string
-  aiuAppHomeDir?: string
   env?: NodeJS.ProcessEnv
   vault?: SecretVault
   allowAuthCommand?: boolean
 }
 
 const STANDARD_PROVIDER_ENV_KEYS = [
-  'AIU_GATEWAY_API_KEY',
   'OPENAI_API_KEY',
   'ANTHROPIC_API_KEY',
   'OPENROUTER_API_KEY',
 ] as const
 
-const STANDARD_VAULT_PROVIDER_KEYS = [
-  VAULT_KEY_GATEWAY_API_KEY,
-  VAULT_KEY_MODELHUB_BRIDGE_KEY,
-  'openai/api-key',
-  'anthropic/api-key',
-  'openrouter/api-key',
-] as const
+/** Where the owner's API key for a built-in provider lives in the vault. */
+export const providerVaultKey = (providerId: string) => `${providerId}/api-key`
+
+const STANDARD_VAULT_PROVIDER_KEYS = ['openai', 'anthropic', 'openrouter'].map(providerVaultKey)
 
 function safeVaultHasSecret(vault: SecretVault | undefined, key: string): boolean {
   if (!vault) return false
@@ -41,32 +31,27 @@ function safeVaultHasSecret(vault: SecretVault | undefined, key: string): boolea
 }
 
 /**
- * Checks whether *any* configured model provider has valid credentials available
- * across `aiu-gateway` runtime keys, `providers.json` (`customProviders` / `sdkProviders`),
- * standard provider env vars, or the SecretVault.
+ * Checks whether *any* configured model provider has credentials available across
+ * `providers.json` (`customProviders` / `sdkProviders`), standard provider env vars,
+ * or the SecretVault.
  */
 export function hasConfiguredProviderToken(options: ProviderCredentialCheckOptions = {}): boolean {
   const env = options.env ?? process.env
 
-  // 1. First-party aiu-gateway runtime key on disk
-  if (readGatewayRuntimeKey(options.gatewayDataDir, options.aiuAppHomeDir)) {
-    return true
-  }
-
-  // 2. SecretVault stored provider keys
+  // 1. SecretVault stored provider keys
   for (const vaultKey of STANDARD_VAULT_PROVIDER_KEYS) {
     if (safeVaultHasSecret(options.vault, vaultKey)) {
       return true
     }
   }
 
-  // 3. Standard environment variable API keys
+  // 2. Standard environment variable API keys
   for (const envKey of STANDARD_PROVIDER_ENV_KEYS) {
     const val = env[envKey]?.trim()
     if (val) return true
   }
 
-  // 4. Configured providers in providers.json (stateDir or default ~/.mec)
+  // 3. Configured providers in providers.json (stateDir or default ~/.mec)
   const storeCandidates = [
     loadProvidersStore(options.stateDir),
     options.stateDir ? loadProvidersStore() : null,

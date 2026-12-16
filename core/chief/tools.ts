@@ -19,7 +19,7 @@ import type { DreamEngine } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryConflictGroup } from '../knowledge/memory/conflicts.ts'
 import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../knowledge/trust.ts'
-import type { ToolDefinitionSpec } from '../model/aiu-gateway.ts'
+import type { ToolDefinitionSpec } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { PersonalLedger } from '../personal/ledger.ts'
 import type { Store } from '../storage/store.ts'
@@ -258,7 +258,7 @@ const CHIEF_ORCHESTRATION_TOOLS = immutableSet([
 
 const CHIEF_KNOWLEDGE_WRITE_TOOLS = immutableSet([
   'record_memory', 'manage_memory', 'memory_write', 'write_knowledge_page',
-  'create_watch', 'set_send_mode', 'dream_now', 'revert_dream',
+  'create_watch', 'dream_now', 'revert_dream',
 ])
 
 function inferChiefCategory(tool: McpShapeTool): ToolCategory {

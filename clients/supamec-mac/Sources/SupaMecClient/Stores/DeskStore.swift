@@ -3,10 +3,11 @@ import Combine
 import CryptoKit
 import Foundation
 import SwiftUI
+import SupaMecAPI
 
 @MainActor
 public final class DeskStore: ObservableObject {
-  let api: CoreReadClient
+  let api: CoreClient
   weak var inbox: CoreInbox?
 
   @Published public var subView: DeskSubView = .queue
@@ -139,7 +140,7 @@ public final class DeskStore: ObservableObject {
     return ("待命", false)
   }
 
-  init(client: CoreReadClient, inbox: CoreInbox? = nil) {
+  init(client: CoreClient, inbox: CoreInbox? = nil) {
     self.api = client
     self.inbox = inbox
   }
@@ -224,9 +225,8 @@ public final class DeskStore: ObservableObject {
 
   public func syncCoreToSuperAgent() {
     guard let sa = inbox?.loadedSuperAgent else { return }
-    if !sa.isCoreAPIConfigured,
-       let url = URL(string: api.baseURLString) {
-      sa.configureCoreAPI(baseURL: url, bearerToken: api.authToken)
+    if !sa.isCoreAPIConfigured {
+      sa.configureCoreAPI(baseURL: api.baseURL, bearerToken: api.token)
     }
     sa.memory.syncFromDeskSnapshot(
       dreamRuns: dreamRuns,
@@ -305,7 +305,7 @@ public final class DeskStore: ObservableObject {
         let body = try JSONSerialization.data(withJSONObject: ["action": "keep", "noteId": note.id])
         do {
           _ = try await api.requestData(["api", "memory", "dream", targetId, "keep"], method: "POST", body: body)
-        } catch CoreReadError.missing {
+        } catch CoreError.missing {
           _ = try await api.requestData(["api", "proposals", "dream", targetId, "keep"], method: "POST", body: body)
         }
       }
@@ -437,7 +437,7 @@ public final class DeskStore: ObservableObject {
       let res: DeskDreamDiffResponse
       do {
         res = try await api.request(["api", "kb", "dream", cleanId, "diff"])
-      } catch CoreReadError.missing {
+      } catch CoreError.missing {
         res = try await api.request(["api", "memory", "dream", cleanId, "diff"])
       }
       let diff = res.resolvedDiff
@@ -461,7 +461,7 @@ public final class DeskStore: ObservableObject {
           ["api", "kb", "dream", cleanId, "revert"],
           body: Data("{}".utf8)
         )
-      } catch CoreReadError.missing {
+      } catch CoreError.missing {
         res = try await api.request(
           ["api", "memory", "dream", cleanId, "revert"],
           body: Data("{}".utf8)
@@ -604,7 +604,7 @@ public final class DeskStore: ObservableObject {
       obj["intent_key"] as? String,
       obj["stream"] as? String,
     ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-    for key in ["clearedLoopIds", "cleared_loop_ids", "cancelledProposalIds", "cancelled_proposal_ids"] {
+    for key in ["clearedLoopIds", "cleared_loop_ids"] {
       if let arr = obj[key] as? [String] {
         candidateIds.append(contentsOf: arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
       }

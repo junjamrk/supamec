@@ -3,19 +3,15 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct DesktopError: LocalizedError {
+  let message: String
+  var errorDescription: String? { message }
+}
 struct DirectoryHit: Codable, Identifiable {
   let id: String
   let type: String
   let title: String
   let summary: String
-}
-private struct SentReceipt: Decodable {
-  let chatId: String
-  let messageId: String
-}
-struct ChatMention: Codable, Equatable {
-  let userId: String
-  let name: String
 }
 extension Message {
   var sdkAttachmentFilename: String? {
@@ -45,21 +41,10 @@ extension Message {
     return String(candidate)
   }
 }
-extension AccountControls {
-  func peopleAndGroups(_ query: String) async throws -> [DirectoryHit] { throw unavailable }
-  func openRecipient(_ hit: DirectoryHit) async throws -> Chat { throw unavailable }
-  fileprivate func messagePost<T: Decodable>(
-    _ path: String, _ body: [String: Any], key: UUID? = nil
-  ) async throws -> T { throw unavailable }
-  fileprivate func sendFile(_ file: StoredAttachment, from url: URL, chat: String, draft: ChatDraft)
-    async throws -> SentReceipt { throw unavailable }
-  func download(_ m: Message, to output: URL, resourceKey: String? = nil, timeout: TimeInterval = 240)
-    async throws { throw unavailable }
-}
-
+/// Messages in the local workspace live on this Mac; agent commands in them run through Core.
 enum ChatMutation {
-  case upsert(live: Bool, message: Message)
-  case recall(live: Bool, chatId: String, messageId: String)
+  case upsert(Message)
+  case recall(chatId: String, messageId: String)
 }
 typealias CommitMessage = @MainActor (ChatMutation) -> Void
 
@@ -75,12 +60,8 @@ struct StoredAttachment: Codable, Equatable {
 }
 struct ChatDraft: Codable {
   var text = ""
-  var mentions: [ChatMention] = []
   var file: StoredAttachment?
   var reply: ReplySelection?
-  var textKey = UUID()
-  var fileKey = UUID()
-  var uncertain = false
   var hasBody: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || file != nil }
 }
 
@@ -111,64 +92,46 @@ final class MessageActions: ObservableObject {
         try? JSONDecoder().decode([String: StoredAttachment].self, from: $0)
       } ?? [:]
   }
-  func scope(_ chat: String, _ live: Bool) -> String { (live ? "lark:" : "local:") + chat }
-  func draft(_ chat: String, _ live: Bool) -> ChatDraft { drafts[scope(chat, live)] ?? ChatDraft() }
-  func notice(_ chat: String, _ live: Bool) -> String { notices[scope(chat, live)] ?? "" }
-  func report(_ value: String, _ chat: String, _ live: Bool) { notices[scope(chat, live)] = value }
-  func isBusy(_ chat: String, _ live: Bool) -> Bool { busy.contains(scope(chat, live)) }
-  private func store(_ draft: ChatDraft, _ chat: String, _ live: Bool) {
-    let k = scope(chat, live)
-    drafts[k] = draft.hasBody || draft.reply != nil ? draft : nil
+  func scope(_ chat: String) -> String { "local:" + chat }
+  func draft(_ chat: String) -> ChatDraft { drafts[scope(chat)] ?? ChatDraft() }
+  func notice(_ chat: String) -> String { notices[scope(chat)] ?? "" }
+  func report(_ value: String, _ chat: String) { notices[scope(chat)] = value }
+  func isBusy(_ chat: String) -> Bool { busy.contains(scope(chat)) }
+  private func store(_ draft: ChatDraft, _ chat: String) {
+    drafts[scope(chat)] = draft.hasBody || draft.reply != nil ? draft : nil
     if let bytes = try? JSONEncoder().encode(drafts) { defaults.set(bytes, forKey: draftKey) }
   }
-  private func updateDraft(_ chat: String, _ live: Bool, _ change: (inout ChatDraft) -> Void) {
-    guard !isBusy(chat, live) else { return }
-    var d = draft(chat, live)
+  private func updateDraft(_ chat: String, _ change: (inout ChatDraft) -> Void) {
+    guard !isBusy(chat) else { return }
+    var d = draft(chat)
     change(&d)
-    store(d, chat, live)
+    store(d, chat)
   }
-  func setText(_ value: String, _ chat: String, _ live: Bool) {
-    updateDraft(chat, live) { d in
-      d.text = value
-      d.textKey = UUID()
-      d.mentions = d.mentions.filter { value.contains("@" + $0.name) }
-    }
+  func setText(_ value: String, _ chat: String) {
+    updateDraft(chat) { $0.text = value }
   }
-  func mention(_ person: DirectoryHit, _ chat: String, _ live: Bool) {
-    updateDraft(chat, live) { d in
+  func mention(_ person: DirectoryHit, _ chat: String) {
+    updateDraft(chat) { d in
       d.text +=
         (d.text.isEmpty || d.text.last?.isWhitespace == true ? "" : " ") + "@" + person.title + " "
-      if live && !d.mentions.contains(where: { $0.userId == person.id }) {
-        d.mentions.append(ChatMention(userId: person.id, name: person.title))
-      }
-      d.textKey = UUID()
     }
   }
-  func beginReply(_ m: Message, live: Bool, inThread: Bool) {
-    updateDraft(m.chatId, live) {
+  func beginReply(_ m: Message, inThread: Bool) {
+    updateDraft(m.chatId) {
       let root = (inThread && !(m.anchor ?? "").isEmpty) ? (m.anchor ?? m.id) : m.id
       $0.reply = ReplySelection(
         id: root, excerpt: m.title + " · " + String(m.body.prefix(100)), thread: inThread)
-      $0.textKey = UUID()
-      $0.fileKey = UUID()
     }
   }
-  func clearReply(_ chat: String, _ live: Bool) {
-    updateDraft(chat, live) {
-      $0.reply = nil
-      $0.textKey = UUID()
-      $0.fileKey = UUID()
-    }
+  func clearReply(_ chat: String) {
+    updateDraft(chat) { $0.reply = nil }
   }
   private func fileURL(_ item: StoredAttachment) -> URL {
     storage.appendingPathComponent(item.slot.uuidString)
   }
-  func removeFile(_ chat: String, _ live: Bool) {
-    let old = draft(chat, live).file
-    updateDraft(chat, live) {
-      $0.file = nil
-      $0.fileKey = UUID()
-    }
+  func removeFile(_ chat: String) {
+    let old = draft(chat).file
+    updateDraft(chat) { $0.file = nil }
     if let old { removeIfUnused(old) }
   }
   private func removeIfUnused(_ item: StoredAttachment) {
@@ -177,12 +140,12 @@ final class MessageActions: ObservableObject {
     }
     try? FileManager.default.removeItem(at: fileURL(item))
   }
-  private func indexFile(_ item: StoredAttachment, message: Message, live: Bool) {
-    media[scope(message.chatId, live) + "/" + message.id] = item
+  private func indexFile(_ item: StoredAttachment, message: Message) {
+    media[scope(message.chatId) + "/" + message.id] = item
     if let bytes = try? JSONEncoder().encode(media) { defaults.set(bytes, forKey: mediaKey) }
   }
-  func attach(_ url: URL, asImage: Bool, chat: String, live: Bool) async {
-    let k = scope(chat, live)
+  func attach(_ url: URL, asImage: Bool, chat: String) async {
+    let k = scope(chat)
     guard busy.insert(k).inserted else { return }
     defer { busy.remove(k) }
     let file = StoredAttachment(
@@ -193,20 +156,16 @@ final class MessageActions: ObservableObject {
       try await Task.detached {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let props = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        let props = try url.resourceValues(forKeys: [.isRegularFileKey])
         guard props.isRegularFile == true else { throw DesktopError(message: "请选择一个文件") }
-        if live && (props.fileSize ?? 0) > 100 * 1024 * 1024 {
-          throw DesktopError(message: "飞书上传上限为 100 MiB")
-        }
         try FileManager.default.createDirectory(
           at: storage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.copyItem(at: url.resolvingSymlinksInPath(), to: dest)
       }.value
-      var d = draft(chat, live)
+      var d = draft(chat)
       let old = d.file
       d.file = file
-      d.fileKey = UUID()
-      store(d, chat, live)
+      store(d, chat)
       if let old { removeIfUnused(old) }
       notices[k] = ""
     } catch {
@@ -214,120 +173,63 @@ final class MessageActions: ObservableObject {
       notices[k] = error.localizedDescription
     }
   }
-  func resetUncertain(_ chat: String, _ live: Bool) {
-    updateDraft(chat, live) {
-      $0.uncertain = false
-      $0.textKey = UUID()
-      $0.fileKey = UUID()
-    }
-    notices[scope(chat, live)] = ""
-  }
-  func send(_ chat: Chat, live: Bool, api: AccountControls, commit: CommitMessage) async {
-    let k = scope(chat.id, live)
-    var d = draft(chat.id, live)
-    guard d.hasBody, !d.uncertain, busy.insert(k).inserted else { return }
+  func send(_ chat: Chat, commit: CommitMessage) async {
+    let k = scope(chat.id)
+    var d = draft(chat.id)
+    guard d.hasBody, busy.insert(k).inserted else { return }
     defer { busy.remove(k) }
     notices[k] = ""
-    func sent(_ id: String, _ text: String, _ type: String, _ file: StoredAttachment? = nil) {
+    func sent(_ text: String, _ type: String, _ file: StoredAttachment? = nil) {
       var m = Message(
-        id: id, chatId: chat.id, sender: "me", name: "我", own: true, text: text, type: type,
-        position: 0, time: Date().timeIntervalSince1970 * 1000)
+        id: UUID().uuidString, chatId: chat.id, sender: "me", name: "我", own: true, text: text,
+        type: type, position: 0, time: Date().timeIntervalSince1970 * 1000)
       m.anchor = d.reply?.thread == true ? d.reply?.id : nil
       m.replyTo = d.reply?.id
       m.replyExcerpt = d.reply?.excerpt
       m.attachmentName = file?.name
-      if let file { indexFile(file, message: m, live: live) }
-      commit(.upsert(live: live, message: m))
+      if let file { indexFile(file, message: m) }
+      commit(.upsert(m))
     }
-    do {
-      // If the app exits before a receipt arrives, keep the draft but require
-      // the sender to check the conversation before making another attempt.
-      if live {
-        d.uncertain = true
-        store(d, chat.id, true)
-      }
-      if let file = d.file {
-        let id =
-          live
-          ? try await api.sendFile(file, from: fileURL(file), chat: chat.id, draft: d).messageId
-          : UUID().uuidString
-        sent(id, file.name, file.image ? "image" : "file", file)
-        d.file = nil
-        store(d, chat.id, live)
-        removeIfUnused(file)
-      }
-      if !d.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        var args: [String: Any] = ["chatId": chat.id, "text": d.text]
-        if let r = d.reply {
-          args["replyTo"] = r.id
-          args["inThread"] = r.thread
-        }
-        if !d.mentions.isEmpty {
-          args["mentions"] = d.mentions.map { ["userId": $0.userId, "name": $0.name] }
-        }
-        let id: String
-        if live {
-          let receipt: SentReceipt = try await api.messagePost("send", args, key: d.textKey)
-          id = receipt.messageId
-        } else {
-          id = UUID().uuidString
-        }
-        sent(id, d.text, "text")
-      }
-      store(ChatDraft(), chat.id, live)
-    } catch {
-      d.uncertain = live
-      store(d, chat.id, live)
-      notices[k] = error.localizedDescription
+    if let file = d.file {
+      sent(file.name, file.image ? "image" : "file", file)
+      d.file = nil
+      store(d, chat.id)
+      removeIfUnused(file)
     }
+    if !d.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      sent(d.text, "text")
+    }
+    store(ChatDraft(), chat.id)
   }
-  func recall(_ m: Message, live: Bool, api: AccountControls, commit: CommitMessage) async {
-    let k = scope(m.chatId, live)
-    guard m.own, busy.insert(k).inserted else { return }
-    defer { busy.remove(k) }
-    do {
-      if live {
-        let _: SentReceipt = try await api.messagePost(
-          "recall", ["chatId": m.chatId, "messageId": m.id], key: UUID())
-      }
-      commit(.recall(live: live, chatId: m.chatId, messageId: m.id))
-      if let file = media.removeValue(forKey: k + "/" + m.id) {
-        if let bytes = try? JSONEncoder().encode(media) { defaults.set(bytes, forKey: mediaKey) }
-        removeIfUnused(file)
-      }
-      notices[k] = DesktopPreferences.shared.text("已撤回消息", "Message recalled")
-    } catch { notices[k] = error.localizedDescription }
+  func recall(_ m: Message, commit: CommitMessage) {
+    let k = scope(m.chatId)
+    guard m.own, !busy.contains(k) else { return }
+    commit(.recall(chatId: m.chatId, messageId: m.id))
+    if let file = media.removeValue(forKey: k + "/" + m.id) {
+      if let bytes = try? JSONEncoder().encode(media) { defaults.set(bytes, forKey: mediaKey) }
+      removeIfUnused(file)
+    }
+    notices[k] = DesktopPreferences.shared.text("已撤回消息", "Message recalled")
   }
-  func forward(_ m: Message, to chat: Chat, live: Bool, api: AccountControls, commit: CommitMessage) async {
-    let k = scope(m.chatId, live)
-    guard busy.insert(k).inserted else { return }
-    defer { busy.remove(k) }
-    do {
-      let id: String
-      if live {
-        let receipt: SentReceipt = try await api.messagePost(
-          "forward", ["chatId": m.chatId, "messageId": m.id, "target": chat.id], key: UUID())
-        id = receipt.messageId
-      } else {
-        id = UUID().uuidString
-      }
-      var copy = m
-      copy.id = id
-      copy.chatId = chat.id
-      copy.own = true
-      copy.sender = "me"
-      copy.name = "我"
-      copy.role = nil
-      copy.clock = nil
-      copy.replyTo = nil
-      copy.replyExcerpt = nil
-      copy.anchor = nil
-      copy.time = Date().timeIntervalSince1970 * 1000
-      copy.position = 0
-      if let file = media[k + "/" + m.id] { indexFile(file, message: copy, live: live) }
-      commit(.upsert(live: live, message: copy))
-      notices[k] = DesktopPreferences.shared.text("已转发至 ", "Forwarded to ") + chat.title
-    } catch { notices[k] = error.localizedDescription }
+  func forward(_ m: Message, to chat: Chat, commit: CommitMessage) {
+    let k = scope(m.chatId)
+    guard !busy.contains(k) else { return }
+    var copy = m
+    copy.id = UUID().uuidString
+    copy.chatId = chat.id
+    copy.own = true
+    copy.sender = "me"
+    copy.name = "我"
+    copy.role = nil
+    copy.clock = nil
+    copy.replyTo = nil
+    copy.replyExcerpt = nil
+    copy.anchor = nil
+    copy.time = Date().timeIntervalSince1970 * 1000
+    copy.position = 0
+    if let file = media[k + "/" + m.id] { indexFile(file, message: copy) }
+    commit(.upsert(copy))
+    notices[k] = DesktopPreferences.shared.text("已转发至 ", "Forwarded to ") + chat.title
   }
 
   static func canDownload(_ m: Message) -> Bool {
@@ -353,15 +255,13 @@ final class MessageActions: ObservableObject {
     if m.text.count < 150 && m.text.contains(".") { return Self.safeName(m.text) }
     return "attachment-" + Self.safeName(m.id)
   }
-  func localMedia(_ m: Message, live: Bool) -> URL? {
-    if let f = media[scope(m.chatId, live) + "/" + m.id] { return fileURL(f) }
-    if !live && m.decoration == "chart" { return Assets.file("chart") }
+  func localMedia(_ m: Message) -> URL? {
+    if let f = media[scope(m.chatId) + "/" + m.id] { return fileURL(f) }
+    if m.decoration == "chart" { return Assets.file("chart") }
     return nil
   }
-  func attachment(_ m: Message, live: Bool, api: AccountControls, preview: Bool, resourceKey: String? = nil)
-    async
-  {
-    let k = scope(m.chatId, live)
+  func attachment(_ m: Message, preview: Bool, resourceKey: String? = nil) async {
+    let k = scope(m.chatId)
     guard Self.canDownload(m) || resourceKey != nil, busy.insert(k).inserted else { return }
     defer { busy.remove(k) }
     let filename =
@@ -386,10 +286,8 @@ final class MessageActions: ObservableObject {
       let item = dir.appendingPathComponent(filename)
       if let f = media[k + "/" + m.id] {
         try FileManager.default.copyItem(at: fileURL(f), to: item)
-      } else if !live && m.decoration == "chart" {
+      } else if m.decoration == "chart" {
         try FileManager.default.copyItem(at: Assets.file("chart"), to: item)
-      } else if live {
-        try await api.download(m, to: item, resourceKey: resourceKey)
       } else {
         throw DesktopError(message: "本地附件未找到")
       }

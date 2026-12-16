@@ -1,6 +1,5 @@
 export {
   ENV_ALLOWLIST,
-  assertNoNestedSandbox,
   assertSensitivityAllowed,
   buildLoopbackProxyEnvOverrides,
   defaultBinaryResolver,
@@ -16,13 +15,6 @@ export {
   buildSeatbeltProfile,
   type HomeReadBlocklist,
 } from './sandbox/seatbelt.ts'
-
-export {
-  buildClaudeSandboxSpec,
-  buildCodexSandboxSpec,
-  type ClaudeSandboxSpec,
-  type CodexSandboxSpec,
-} from './sandbox/cli-specs.ts'
 
 export {
   buildLinuxBwrapSandboxSpec,

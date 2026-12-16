@@ -24,7 +24,7 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { ProjectDocument, ProjectDocuments } from '../knowledge/project-document.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { LogicalRole, ModelRouter } from '../model/router.ts'
 import type { BriefingSchedule } from '../notifications/briefing-time.ts'
 import type { scheduleBriefings, UnifiedBriefingService } from '../notifications/briefings.ts'
@@ -34,7 +34,7 @@ import type { PersonalAccess } from '../api/routes/personal.ts'
 import type { PersonalAgent, PersonalPolicy } from '../personal/agent.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Capability, Clock, ModelPort, UserSessionConnector } from '../ports.ts'
-import type { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import type { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
 import type {
   DeferredAgencyCoordinator,
@@ -44,7 +44,7 @@ import type {
 import type { FrontAppTracker } from '../proactivity/live.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { RoutineScheduler } from '../proactivity/routines.ts'
-import type { AcpRuntimeAdapterOptions } from '../runtime/acp-adapter.ts'
+import type { AcpAgentConfig } from '../runtime/acp-adapter.ts'
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
 import type { SecretVault } from '../security/vault.ts'
@@ -91,7 +91,7 @@ export interface PersonalWorkerOptions {
     timeZone?: string
     streamSensitivity?: (stream: Ref) => SensitivityLevel
   }
-  /** Optional triage ModelPort (used for ChatWorker & AmbientJudge classification when chatIntake omits an explicit override). */
+  /** Optional triage ModelPort (used for ChatWorker & AmbientEngagement classification when chatIntake omits an explicit override). */
   triageModel?: ModelPort
   /** Proactivity policy for `evaluateProactiveTrigger` during ingestion/tick evaluation. */
   proactivity?: ProactivityPolicy & {
@@ -123,6 +123,8 @@ export interface EngineOptions {
   personalAccess?: PersonalAccess
   personalWorker?: PersonalWorkerOptions
   apiPort: number
+  /** Remote access over the tailnet; see core/remote/service.ts. */
+  remote?: Partial<import('../remote/service.ts').RemoteAccessConfig>
   runtime?: {
     runtimeRegistry?: RuntimeRegistry
     maxConcurrentSessions?: number
@@ -133,9 +135,8 @@ export interface EngineOptions {
     workspaceDir?: string
     watchAgentSpecs?: boolean
     initialSyncMode?: 'baseline_only' | 'backfill'
-    acp?: Pick<AcpRuntimeAdapterOptions, 'defaultCommand' | 'defaultArgs' | 'rpcTimeoutMs' | 'wrapWithSeatbelt'>
-    acpCommand?: string
-    acpArgs?: readonly string[]
+    /** Coding agents the owner installed, driven over ACP and registered as `acp:<name>`. */
+    acpAgents?: readonly AcpAgentConfig[]
     freezeRunOutboundIntents?: HarnessEngineOptions['freezeRunOutboundIntents']
     cancelRunHelpers?: HarnessEngineOptions['cancelRunHelpers']
   }
@@ -246,7 +247,7 @@ export interface EngineActiveRefs {
   activePolicyGate: UnifiedPolicyGate | undefined
   activeRoutineScheduler: RoutineScheduler | undefined
   activeAttentionEngine: AttentionEngine | undefined
-  activeAmbientJudge: AmbientJudge | undefined
+  activeAmbientEngagement: AmbientEngagement | undefined
   activeBriefingService: UnifiedBriefingService | undefined
   activeSkillLoader: SkillLoader | undefined
   activeMcpClientHub: McpClientHub | undefined

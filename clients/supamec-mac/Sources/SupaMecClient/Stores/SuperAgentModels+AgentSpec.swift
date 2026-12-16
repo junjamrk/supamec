@@ -1,4 +1,5 @@
 import Foundation
+import SupaMecAPI
 
 // MARK: - AgentSpec Models & Policy Helpers
 
@@ -13,45 +14,7 @@ public enum AgentSpecKind: String, Codable, Equatable, Sendable {
   }
 }
 
-public enum JSONValue: Codable, Equatable, Sendable {
-  case string(String)
-  case number(Double)
-  case bool(Bool)
-  case array([JSONValue])
-  case object([String: JSONValue])
-  case null
-
-  public init(from decoder: Decoder) throws {
-    let container = try decoder.singleValueContainer()
-    if container.decodeNil() {
-      self = .null
-    } else if let b = try? container.decode(Bool.self) {
-      self = .bool(b)
-    } else if let d = try? container.decode(Double.self) {
-      self = .number(d)
-    } else if let s = try? container.decode(String.self) {
-      self = .string(s)
-    } else if let arr = try? container.decode([JSONValue].self) {
-      self = .array(arr)
-    } else if let obj = try? container.decode([String: JSONValue].self) {
-      self = .object(obj)
-    } else {
-      throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSONValue")
-    }
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var container = encoder.singleValueContainer()
-    switch self {
-    case .string(let s): try container.encode(s)
-    case .number(let d): try container.encode(d)
-    case .bool(let b): try container.encode(b)
-    case .array(let arr): try container.encode(arr)
-    case .object(let obj): try container.encode(obj)
-    case .null: try container.encodeNil()
-    }
-  }
-
+extension JSONValue {
   public var anyValue: Any {
     switch self {
     case .string(let s): return s
@@ -206,7 +169,7 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
   public var defaultCwd: String?
   public var workspacePermission: String
   public var memoryScope: String
-  public var sendMode: String
+  public var autonomy: String
   public var budget: AgentSpecBudget?
   public var tools: [String]
   public var toolsDeny: [String]
@@ -246,7 +209,7 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     defaultCwd: String? = nil,
     workspacePermission: String = "read_only",
     memoryScope: String = "work",
-    sendMode: String = "default",
+    autonomy: String = "ask",
     budget: AgentSpecBudget? = nil,
     tools: [String] = [],
     toolsDeny: [String] = [],
@@ -285,7 +248,7 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     self.defaultCwd = defaultCwd
     self.workspacePermission = Self.normalizedWorkspacePermission(workspacePermission, sandbox: sandbox)
     self.memoryScope = Self.normalizedMemoryScope(memoryScope, forRuntime: defaultRuntimeId)
-    self.sendMode = Self.normalizedSendMode(sendMode)
+    self.autonomy = Self.normalizedAutonomy(autonomy)
     self.budget = budget
     self.tools = tools
     self.toolsDeny = toolsDeny
@@ -308,7 +271,7 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     case systemPrompt, system_prompt, command, args
     case workspaceMode, workspace_mode, defaultCwd, default_cwd
     case workspacePermission, workspace_permission, memoryScope, memory_scope
-    case sendMode, send_mode, budget, tools, toolsDeny, tools_deny
+    case autonomy, sendMode, send_mode, budget, tools, toolsDeny, tools_deny
     case mcpServers, mcp_servers, skills, triggers, dailyCheckins, daily_checkins, enabled
     case contentSha256, content_sha256, sourcePath, source_path
     case deletedAt, deleted_at, createdAt, created_at, updatedAt, updated_at
@@ -365,9 +328,11 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     let rawMemoryScope = try (c.decodeIfPresent(String.self, forKey: .memoryScope)
       ?? c.decodeIfPresent(String.self, forKey: .memory_scope))
     self.memoryScope = Self.normalizedMemoryScope(rawMemoryScope, forRuntime: runtime)
-    let rawSendMode = try (c.decodeIfPresent(String.self, forKey: .sendMode)
+    // `send_mode` / `sendMode` are pre-unification keys; their tokens map onto the level scale.
+    let rawAutonomy = try (c.decodeIfPresent(String.self, forKey: .autonomy)
+      ?? c.decodeIfPresent(String.self, forKey: .sendMode)
       ?? c.decodeIfPresent(String.self, forKey: .send_mode))
-    self.sendMode = Self.normalizedSendMode(rawSendMode)
+    self.autonomy = Self.normalizedAutonomy(rawAutonomy)
     self.budget = try c.decodeIfPresent(AgentSpecBudget.self, forKey: .budget)
     self.tools = try c.decodeIfPresent([String].self, forKey: .tools) ?? []
     self.toolsDeny = try (c.decodeIfPresent([String].self, forKey: .toolsDeny)
@@ -436,7 +401,7 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     try c.encodeIfPresent(defaultCwd, forKey: .defaultCwd)
     try c.encode(workspacePermission, forKey: .workspacePermission)
     try c.encode(memoryScope, forKey: .memoryScope)
-    try c.encode(sendMode, forKey: .sendMode)
+    try c.encode(autonomy, forKey: .autonomy)
     try c.encodeIfPresent(budget, forKey: .budget)
     try c.encode(tools, forKey: .tools)
     try c.encode(toolsDeny, forKey: .toolsDeny)
@@ -452,11 +417,14 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
   }
 
+  /// Mirrors Core's `isExternalCliRuntime`: the first external segment wins, so `acp:<any agent>` is external.
   public static func isExternalCliRuntime(_ runtimeId: String?) -> Bool {
-    let raw = (runtimeId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if raw.isEmpty { return false }
-    let canonical = raw.split(separator: ":").last.map(String.init) ?? raw
-    return ["codex", "claude", "opencode", "acp", "pty", "microvm"].contains(canonical)
+    let external: Set<String> = ["codex", "claude", "opencode", "acp", "pty", "microvm"]
+    let segments = (runtimeId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      .split(separator: ":").map(String.init)
+    return segments.contains { segment in
+      external.contains(segment) || external.contains { segment.hasPrefix($0 + "-") }
+    }
   }
 
   public static func clampedMaxSensitivity(_ requested: String?, forRuntime runtimeId: String?) -> String {
@@ -470,14 +438,14 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
     return "normal"
   }
 
-  public static func normalizedSendMode(_ raw: String?) -> String {
+  /// Agent session level (observe / ask / auto_undo / silent_auto); legacy send-mode tokens map onto it.
+  public static func normalizedAutonomy(_ raw: String?) -> String {
     let clean = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch clean {
-    case "strict", "never": return "strict"
-    case "default", "confirm": return "default"
-    case "auto-60s", "auto_60s": return "auto-60s"
-    case "auto-silent", "auto_silent": return "auto-silent"
-    default: return "default"
+    case "observe", "strict", "never": return "observe"
+    case "auto_undo", "auto-60s", "auto_60s": return "auto_undo"
+    case "silent_auto", "auto-silent", "auto_silent": return "silent_auto"
+    default: return "ask"
     }
   }
 

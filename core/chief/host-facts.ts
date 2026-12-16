@@ -1,5 +1,6 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { HarnessStore } from '../harness/store.ts'
+import { isVerifierLikeRole } from '../harness/verifier-binding.ts'
 import type { ChiefExecutionMode, ChiefIntentClassification } from './intent-router.ts'
 
 export const MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS: ReadonlySet<string> = immutableSet([
@@ -9,19 +10,13 @@ export const MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS: ReadonlySet<string> = immutabl
   'edit_file',
   'run_in_sandbox',
   'git_commit',
+  'git_commit_worktree',
   'git_push',
+  'git_sync_branch',
   'record_reversible_write',
   'submit_draft',
   'execute_external_action',
 ])
-
-const VERIFIER_ROLE_TOKENS = ['verif', 'review', 'auditor'] as const
-
-function isVerifierLikeRole(role: string | null | undefined): boolean {
-  const lower = (role ?? '').trim().toLowerCase()
-  if (!lower) return false
-  return VERIFIER_ROLE_TOKENS.some((tok) => lower.includes(tok))
-}
 
 function parseFinishApprovalFromCheckpointResult(resultJson: string | null | undefined): boolean {
   if (!resultJson) return false

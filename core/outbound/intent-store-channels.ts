@@ -38,8 +38,7 @@ export function hasV2SchemaDb(db: DatabaseSync): boolean {
   )
   if (!hasEcho) return false
   return Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_dials'").get()
-    || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='send_mode_promotion_events'").get(),
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_dials'").get(),
   )
 }
 
@@ -407,7 +406,7 @@ export function insertDraftInTxDb(db: DatabaseSync, input: SaveDraftIntentInput,
     ...(input.contextRev !== undefined ? { contextRev: input.contextRev } : {}),
     ...(input.contactRef !== undefined ? { contactRef: requireText(input.contactRef, 'contactRef') } : {}),
     ...(input.category !== undefined ? { category: requireText(input.category, 'category') } : {}),
-    ...(input.sendMode !== undefined ? { sendMode: input.sendMode } : {}),
+    ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}),
     ...(input.sendChannel !== undefined ? { sendChannel: input.sendChannel } : {}),
     ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
     ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: [...new Set(input.memoryTrustTags)].sort() } : {}),

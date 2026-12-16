@@ -14,10 +14,7 @@ import { createApi } from '../api/router.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { ScenarioPackRegistry } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
-import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
-import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { Store } from '../storage/store.ts'
 import { createPersonalOpsPack } from '../../packs/personal-ops/index.ts'
 import { loopbackClient } from './loopback.ts'
@@ -98,7 +95,7 @@ test('scoped agents retain tool limits across edits; stopping new dispatch lets 
     modelPort: { model: response.model, async turn(req) { entered.resolve(req.instructions); await finish.promise; return response } } })
   t.after(async () => { await harness.shutdownActiveExecutions(); store.close() })
   const base = { owner, name: 'Reviewer', role: 'reviewer', runtimeId: 'internal', sandboxTier: 'seatbelt_ro' as const,
-    systemPrompt: 'Use the assigned review policy.', tools: ['file_read'], memoryScope: 'run', sendMode: 'strict' as const }
+    systemPrompt: 'Use the assigned review policy.', tools: ['file_read'], memoryScope: 'run', autonomy: 'observe' as const }
   const spec = harness.defineAgent({ ...base, specId: 'scoped' })
   const { run } = harness.startRun({ owner, title: 'Delegation' })
   const spawn = () => harness.spawn({ runId: run.runId, mode: 'single', agentSpecId: spec.specId, autoStart: false })
@@ -106,7 +103,7 @@ test('scoped agents retain tool limits across edits; stopping new dispatch lets 
   const nested = { ...base, specId: 'nested', runId: run.runId, sessionId: assigned.sessionId }
   assert.throws(() => harness.defineAgent({ ...nested, tools: ['write_file'] }), /owner AgentSpec/)
   assert.throws(() => harness.defineAgent({ ...nested, memoryScope: 'owner' }), /owner AgentSpec/)
-  assert.throws(() => harness.defineAgent({ ...nested, sendMode: 'auto-silent' }), /owner AgentSpec/)
+  assert.throws(() => harness.defineAgent({ ...nested, autonomy: 'silent_auto' }), /owner AgentSpec/)
   assert.deepEqual(harness.defineAgent({ ...nested, tools: undefined }).tools, ['file_read'])
   await harness.launchSession(assigned.sessionId, { prompt: 'Finish isolated review.' })
   assert.match(await entered.promise, /assigned review policy/)
@@ -163,41 +160,6 @@ test('pending commitment survives offline time; owner cancellation and live revo
   assert.equal(await coordinator.process({ ...input, sourceRef: 'local:2', runReadOnlyHelper: () => { throw Error('replayed') } }), null)
   const rows = store.rawDb.prepare('SELECT state,budget_tokens,timeout_ms FROM deferred_research_attempts ORDER BY source').all()
   assert.deepEqual(rows.map(r => [r.state,r.budget_tokens,r.timeout_ms]), [['delegation_revoked',12000,15000],['owner_replied',12000,15000]])
-})
-
-test('focus digest survives a locked offline interval, scope changes and duplicate release', async t => {
-  const path = database(t)
-  let now = Date.UTC(2026,11,10,2)
-  let store = new Store(path)
-  const open = () => new PerceptionBridge({ db: store.rawDb, owner, clockMs: () => now,
-    openLoops: new UnifiedLoopLedger(store.rawDb), attentionEngine: new AttentionEngine(store.rawDb) })
-  let bridge = open()
-  await bridge.recordPresence({ owner, frontApp: 'Cursor', focusMode: 'deep_work', timestampMs: now })
-  const received = await bridge.ingestInboundChange({ kind: 'chat', eventId: 'local-msg', owner, streamId: 'dm_room',
-    audienceScope: 'dm:dm_room', isSelf: false, senderId: 'peer', mentions: [owner],
-    text: 'Can you review the design doc tomorrow?', timestampMs: ++now })
-  const buffered = received.bufferedForDeepFlow ? received : await bridge.flushMicroBatch(owner)
-  assert.ok(bridge.getPerceptionStats().deepFlowBufferedCount > 0)
-  await bridge.ingestInboundChange({ kind: 'chat', eventId: 'obsolete', owner, streamId: 'dm_other',
-    audienceScope: 'dm:dm_other', isSelf: false, senderId: 'other-peer', mentions: [owner],
-    text: 'Could you send the recruitment interview schedule?', timestampMs: ++now })
-  await bridge.flushMicroBatch(owner)
-  assert.ok(bridge.getPerceptionStats().deepFlowBufferedCount > buffered.emittedProposals.length)
-  await bridge.onOutboundSelfReply({ owner, stream: 'dm_other', messageId: 'handled-locally', text: 'I already sent the schedule.', nowMs: ++now })
-  assert.equal(bridge.getPerceptionStats().deepFlowBufferedCount, buffered.emittedProposals.length)
-  await bridge.recordPresence({ owner, locked: true, frontApp: 'Cursor', timestampMs: ++now })
-  bridge.close(); store.close()
-  now += 45 * 60_000
-  store = new Store(path)
-  bridge = open()
-  t.after(() => { bridge.close(); store.close() })
-  assert.equal(bridge.onReleaseBoundary('agent_completed', 'other').releasedCount, 0)
-  const count = bridge.getPerceptionStats().deepFlowBufferedCount
-  assert.ok(count >= 1)
-  const released = bridge.onReleaseBoundary('window_focus_5s', owner)
-  assert.equal(released.releasedCount, count)
-  assert.deepEqual(released.proposals.map(p => p.proposalId), buffered.emittedProposals.map(p => p.proposalId))
-  assert.equal(bridge.onReleaseBoundary('window_focus_5s', owner).releasedCount, 0)
 })
 
 test('a suspended local worker expires a past-due commitment on resume and retains the other commitment',

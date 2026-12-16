@@ -37,21 +37,6 @@ export function initializeCsrScratch(db: DatabaseSync): void {
 }
 
 export const PERCEPTION_DDL_SQL = `
-  CREATE TABLE IF NOT EXISTS actors (
-    person_id TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    canonical_name TEXT NOT NULL,
-    aliases_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(aliases_json)),
-    handles_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(handles_json)),
-    email TEXT,
-    pinyin TEXT,
-    surname TEXT,
-    team TEXT,
-    vip_weight REAL NOT NULL DEFAULT 1.0,
-    is_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_owner IN (0, 1)),
-    updated_at INTEGER NOT NULL
-  ) STRICT;
-
   CREATE TABLE IF NOT EXISTS stream_rosters (
     owner TEXT NOT NULL,
     stream_id TEXT NOT NULL,

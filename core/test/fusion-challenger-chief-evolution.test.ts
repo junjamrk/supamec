@@ -15,7 +15,7 @@ import { HarnessEngine } from '../harness/engine.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { EvolutionService, TOMBSTONE_DURATION_MS } from '../knowledge/evolution/index.ts'
 import { MemoryRouter } from '../knowledge/memory/router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
@@ -124,7 +124,7 @@ describe('Gate 2 Challenger Shard 2 — Chief DAG Locks, Self-Evolution, Claims 
         true,
         `L4-tainted Chief turn creating external draft must trigger sensitive_disclosure redline (got redLines=${JSON.stringify(draft.redLines)}, provenance=${JSON.stringify(draft.provenance)})`,
       )
-      assert.notEqual(draft.sendMode, 'auto-silent')
+      assert.notEqual(draft.autonomy, 'silent_auto')
     }
   })
 

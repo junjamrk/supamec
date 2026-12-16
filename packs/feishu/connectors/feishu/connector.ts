@@ -24,14 +24,14 @@ export const feedConfig = z.object({
   userId: id, roomIds: z.union([z.literal('all'),z.array(id).nonempty().refine(ids => new Set(ids).size === ids.length)]),
 })
 type Settings = z.infer<typeof feedConfig>
-export type FeedClient = Pick<Lark, 'me' | 'chats' | 'history' | 'messages' | 'listen'>
+export type FeedClient = Pick<Lark, 'me' | 'chats' | 'history' | 'messages' | 'listen'> & { close?(): void }
 export type FeedLease = (identity: string) => () => void
 const noAccess: Probe = { live:'none', history:'none', actions:{} }
 
 export class FeishuReadConnector implements UserSessionConnector {
   readonly archiveAccess = 'private' as const
   readonly watchResume = 'history' as const
-  readonly initialHistoryMs = 14 * 86_400_000
+  readonly initialHistoryMs = 90 * 86_400_000
   private client: FeedClient
   private config: Settings
   private context: { tenant:string, ownerId:string, botIds:ReadonlySet<string> }

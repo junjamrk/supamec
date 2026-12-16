@@ -11,7 +11,7 @@ import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createSuperAgentDaemon } from '../main.ts'
-import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../ports.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import {
   AsyncEventQueue,

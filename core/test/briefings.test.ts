@@ -144,8 +144,7 @@ it('builds versioned UnifiedBriefing covering all Plane B/C/Harness/Gap sections
       nowMs: nowMs - (10 - i) * 60_000,
     })
   }
-  const prop = gate.checkAndEmitPromotionProposal(owner, dm, nowMs)
-  assert.ok(prop)
+  db.prepare("INSERT INTO learning_proposals (proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at) VALUES ('prop_brief_1', ?, 'initiative_demotion', ?, '{}', 'open', ?, NULL)").run(owner, dm, nowMs)
 
   // Seed harness_runs
   store.harness.createRun({

@@ -1,12 +1,12 @@
+import { hostTimeZone } from '../clock.ts'
 import { z } from 'zod'
 
 const hhmm=/^(?:[01]\d|2[0-3]):[0-5]\d$/
 const defaults=['09:30','14:00','19:00']
-const localZone=()=>Intl.DateTimeFormat().resolvedOptions().timeZone
 const zone=z.string().refine(name=>{try{new Intl.DateTimeFormat('en',{timeZone:name});return true}catch{return false}},'Invalid IANA time zone')
 export const briefingConfig=z.object({
   times:z.array(z.string().regex(hhmm)).max(24).refine(x=>new Set(x).size===x.length,'Duplicate briefing time').default(defaults),
-  timeZone:zone.default(localZone),watchProjects:z.array(z.string().trim().min(1)).default([]),
+  timeZone:zone.default(hostTimeZone),watchProjects:z.array(z.string().trim().min(1)).default([]),
 }).strict().default({})
 export type BriefingSchedule=Pick<z.infer<typeof briefingConfig>,'times'|'timeZone'>
 

@@ -263,6 +263,8 @@ export interface DisclosureRuleRecord {
 export interface ClaimsStoreOptions {
   initialize?: boolean
   onLearningSignal?: (signal: LearningSignalRecord) => void
+  /** Claims changed (reconciled, retracted or contest resolved); `brain` when known. */
+  onClaimsChanged?: (brain?: BrainKind) => void
 }
 
 export const TRUST_RANK: Record<TrustTag, number> = {

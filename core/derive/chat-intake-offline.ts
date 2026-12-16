@@ -56,6 +56,6 @@ export function createDeterministicTriageModel(): ModelPort {
 export function isOfflineOrTokenFailure(error: unknown): boolean {
   if (error instanceof ModelFailure && error.kind === 'transport') return true
   if (!(error instanceof Error)) return false
-  if (error.name === 'GatewayBudgetError') return true
+  if (error.name === 'ModelBudgetError') return true
   return /offline|no.?token|missing.?token|api.?key|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/iu.test(error.message)
 }

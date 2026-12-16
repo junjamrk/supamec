@@ -421,7 +421,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
         ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
         ...(claimRevisions.length > 0 ? { claimRevisions } : {}),
         ...(kbPageShas.length > 0 ? { kbPageShas } : {}),
-        ...(isAgentOrigin ? { isChildSession: true, requestedSendMode: 'default' as const } : {}),
+        ...(isAgentOrigin ? { isChildSession: true, requestedLevel: 'ask' as const } : {}),
         ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
         ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
       }
@@ -435,7 +435,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
         requiresApproval: true,
         sent: false,
         origin: ctx.origin,
-        sendMode: intent.sendMode ?? 'default',
+        autonomy: intent.autonomy ?? 'ask',
         ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
         knowledgeRevisions,
         ...(claimRevisions.length > 0 ? { claimRevisions } : {}),

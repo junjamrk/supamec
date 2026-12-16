@@ -7,16 +7,18 @@ enum SupaMecLauncher {
   @MainActor static func main() {
     let arguments = Array(CommandLine.arguments.dropFirst())
     let desktopBundle = Bundle.main.bundleIdentifier == DesktopMigration.appDomain
-    let connection = DesktopMigration.currentLaunchEnvironment
+    var connection = DesktopMigration.currentLaunchEnvironment
+    if desktopBundle && arguments.isEmpty && connection.url == nil, let layout = BundledCore.layout() {
+      do {
+        let core = try startBundledCore(layout)
+        connection = (core.url.absoluteString, core.token, connection.headless)
+      } catch {
+        fail("SupaMec Core 无法启动", error.localizedDescription)
+      }
+    }
     guard let mode = ReadOnlyLaunchMode(arguments: arguments, coreURL: connection.url, desktopBundle: desktopBundle) else {
       if desktopBundle && arguments.isEmpty {
-        let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
-        app.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "请连接本机 SupaMec Core"
-        alert.informativeText = "请通过启动器传入 --core 和本机 Core 地址，或设置 MEC_CORE_URL。"
-        alert.runModal()
+        fail("请连接本机 SupaMec Core", "请通过启动器传入 --core 和本机 Core 地址，或设置 MEC_CORE_URL。")
       }
       FileHandle.standardError.write(Data("Usage: SupaMecMac [--fixture | --check-fixture | --core <loopback-url>]\n".utf8))
       exit(64)
@@ -40,6 +42,34 @@ enum SupaMecLauncher {
       FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
       exit(1)
     }
+  }
+
+  /// Starts (or reuses) the Core shipped in the app and stops it when the app quits.
+  /// Outbound writes stay off until the owner opts in with `MEC_CORE_MODE=live` or the
+  /// `supamec.core.liveWrites` preference; the autonomy matrix still gates every send.
+  @MainActor private static func startBundledCore(_ layout: BundledCore.Layout) throws -> BundledCore {
+    let environment = ProcessInfo.processInfo.environment
+    let live = environment["MEC_CORE_MODE"] == "live" || UserDefaults.standard.bool(forKey: "supamec.core.liveWrites")
+    let core = try BundledCore.start(layout: layout, stateDir: BundledCore.stateDirectory(), live: live)
+    bundledCore = core
+    terminationObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in core.stop() }
+    return core
+  }
+
+  @MainActor private static var bundledCore: BundledCore?
+  @MainActor private static var terminationObserver: NSObjectProtocol?
+
+  @MainActor private static func fail(_ title: String, _ detail: String) -> Never {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = detail
+    alert.runModal()
+    FileHandle.standardError.write(Data((title + ": " + detail + "\n").utf8))
+    exit(64)
   }
 
   @MainActor private static func run<V: View>(_ view: V, title: String) {

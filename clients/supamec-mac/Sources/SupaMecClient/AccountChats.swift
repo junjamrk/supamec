@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SupaMecAPI
 
 public struct AccountRoom: Decodable, Equatable {
   public let id, name, kind: String
@@ -19,7 +20,7 @@ private struct AccountPage<Item:Decodable>: Decodable {
 }
 
 @MainActor public final class AccountChatFeed: ObservableObject {
-  private let api: CoreReadClient
+  private let api: CoreClient
   @Published public private(set) var rooms: [AccountRoom] = []
   @Published public private(set) var messages: [AccountMessage] = []
   @Published public private(set) var directoryError: String?
@@ -36,7 +37,7 @@ private struct AccountPage<Item:Decodable>: Decodable {
   public var hasMoreRooms: Bool { roomCursor != nil }
   public var hasOlderMessages: Bool { historyCursor != nil }
 
-  public init(client:CoreReadClient) { api=client }
+  public init(client:CoreClient) { api=client }
 
   public func hideHistory() {
     historyTicket=UUID()
@@ -85,7 +86,7 @@ private struct AccountPage<Item:Decodable>: Decodable {
         guard validKey(page.account),validKey(page.session),scope==nil || scope==page.account,
               grant==nil || grant==page.session,
               page.items.allSatisfy({$0.id.hasPrefix("oc_") && ["group","topic","p2p"].contains($0.kind)}) else {
-          throw CoreReadError.badResponse
+          throw CoreError.badResponse
         }
         grant=page.session
         scope=page.account
@@ -93,7 +94,7 @@ private struct AccountPage<Item:Decodable>: Decodable {
         cursor=page.next
         count+=1
         guard let cursor else { break }
-        guard !cursor.isEmpty,seenCursors.insert(cursor).inserted else { throw CoreReadError.badResponse }
+        guard !cursor.isEmpty,seenCursors.insert(cursor).inserted else { throw CoreError.badResponse }
       }
       if session != grant || account != scope || (selected.map { !seen.contains($0) } ?? false) { hideHistory() }
       account=scope
@@ -105,14 +106,14 @@ private struct AccountPage<Item:Decodable>: Decodable {
       rooms=fetched
     } catch {
       guard ticket==directoryTicket, !Task.isCancelled else { return }
-      if more && error as? CoreReadError == .chatPageExpired {
+      if more && error as? CoreError == .chatPageExpired {
         roomPages+=1
         await directory()
         return
       }
       suspend()
       // Earlier Core releases omit this optional source.
-      if error as? CoreReadError == .missing { enabled=false; directoryError=nil }
+      if error as? CoreError == .missing { enabled=false; directoryError=nil }
       else { directoryError=error.localizedDescription }
     }
   }
@@ -134,7 +135,7 @@ private struct AccountPage<Item:Decodable>: Decodable {
         let page:AccountPage<AccountMessage> = try await api.request(["api","account","chats",room,"messages"],query:query(session,cursor))
         guard ticket==historyTicket, !Task.isCancelled else { return }
         guard page.enabled,page.account==account,page.session==session,page.room==room,
-              page.items.allSatisfy({$0.room==room && $0.id.hasPrefix("om_")}) else { throw CoreReadError.identityChanged }
+              page.items.allSatisfy({$0.room==room && $0.id.hasPrefix("om_")}) else { throw CoreError.identityChanged }
         withdrawn.formUnion(page.withdrawn ?? [])
         for item in page.items {
           if let i=indices[item.id] {
@@ -147,7 +148,7 @@ private struct AccountPage<Item:Decodable>: Decodable {
         cursor=page.next
         count+=1
         guard let cursor else { break }
-        guard !cursor.isEmpty,seenCursors.insert(cursor).inserted else { throw CoreReadError.badResponse }
+        guard !cursor.isEmpty,seenCursors.insert(cursor).inserted else { throw CoreError.badResponse }
       }
       historyCursor=cursor
       messagePages=count
@@ -155,14 +156,14 @@ private struct AccountPage<Item:Decodable>: Decodable {
       messages=fetched.reversed().filter { !withdrawn.contains($0.id) }
     } catch {
       guard ticket==historyTicket,!Task.isCancelled else { return }
-      if older && error as? CoreReadError == .chatPageExpired {
+      if older && error as? CoreError == .chatPageExpired {
         messagePages+=1
         await history(room)
         return
       }
       let retryDepth=older ? messagePages+1 : max(1,messagePages)
       hideHistory()
-      if let reason=error as? CoreReadError {
+      if let reason=error as? CoreError {
         switch reason {
         case .forbidden,.identityChanged,.chatAccess:
           suspend(); directoryError=error.localizedDescription; return

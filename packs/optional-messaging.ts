@@ -1,7 +1,7 @@
 // This is the only pre-load policy needed by the catalog. It does not import a
 // provider, inspect the environment, read account data or construct a client.
 export function isOptionalMessagingPack(id: string): boolean {
-  return id === 'feishu' || id === 'im-ingress'
+  return id === 'feishu' || id === 'im-ingress' || id === 'slack' || id === 'telegram'
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -33,7 +33,7 @@ export function selectConfiguredPacks(options: {
     // Prior daemon configs could specify an account without writing a pack list.
     if (hasAccount) ids.add('feishu')
     const ingress = options.connectors?.['im-ingress']
-    if (ingress && ingress.enabled !== false && ['slack', 'telegram', 'dingtalk', 'wechat'].some(platform => {
+    if (ingress && ingress.enabled !== false && ['dingtalk', 'wechat'].some(platform => {
       const accounts = ingress[platform]
       return Array.isArray(accounts) ? accounts.length > 0 : Boolean(record(accounts))
     })) ids.add('im-ingress')

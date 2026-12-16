@@ -34,7 +34,7 @@ function fixture(t: TestContext) {
   return {router, people: router.people, db, store, attention: new AttentionEngine(db)}
 }
 
-test('052 preserves legacy links without assuming tenant, separates owners, and migrates the roster idempotently', () => {
+test('052 preserves legacy links without assuming tenant, separates owners, and 060 folds the roster into the people view', () => {
   const db = new DatabaseSync(':memory:')
   try {
     migrate(db, MIGRATIONS.filter(m => Number(m.id.slice(0,3)) < 52))
@@ -42,7 +42,14 @@ test('052 preserves legacy links without assuming tenant, separates owners, and 
       INSERT INTO kb_people_v2 VALUES ('a','alice','Lin',NULL,3.0,'people/ou_lin','2026');
       INSERT INTO kb_people_v2 VALUES ('b','bob','Lin',NULL,1.0,'people/ou_lin','2026');
       INSERT INTO kb_person_identities VALUES ('im','ou_lin','a','api_exact');
-      INSERT INTO actors(person_id,owner,canonical_name,updated_at) VALUES ('shared','alice','A',1);
+      CREATE TABLE actors (
+        person_id TEXT PRIMARY KEY, owner TEXT NOT NULL, canonical_name TEXT NOT NULL,
+        aliases_json TEXT NOT NULL DEFAULT '[]', handles_json TEXT NOT NULL DEFAULT '[]',
+        email TEXT, pinyin TEXT, surname TEXT, team TEXT, vip_weight REAL NOT NULL DEFAULT 1.0,
+        is_owner INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+      ) STRICT;
+      INSERT INTO actors(person_id,owner,canonical_name,handles_json,email,is_owner,updated_at)
+        VALUES ('shared','alice','A','["al"]','A@Example.com',1,1);
     `)
     migrate(db, MIGRATIONS)
     migrate(db, MIGRATIONS)
@@ -53,10 +60,17 @@ test('052 preserves legacy links without assuming tenant, separates owners, and 
     const attention = new AttentionEngine(db)
     assert.equal(attention.lookupVipWeight(owner,{senderId:'ou_lin'}),3)
     assert.equal(attention.lookupVipWeight(owner,{senderId:participant('im','other','ou_lin')}),1)
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('actors','kb_person_merge_suggestions')").get(), undefined)
+    const alice = new IdentityMatcher(db,owner)
+    assert.equal(alice.getActor('shared')?.canonicalName,'A')
+    assert.equal(alice.getActor('shared')?.isOwner,true)
+    assert.equal(alice.resolveHandleOrId('al'),'shared')
+    assert.equal(alice.resolveHandleOrId('a@example.com'),'shared')
+    // A person id is never shared across owners: another owner cannot overwrite it.
     const bob = new IdentityMatcher(db,'bob')
-    bob.registerActor('bob',{personId:'shared', canonicalName:'B'})
-    assert.equal(new IdentityMatcher(db,owner).getActor('shared')?.canonicalName,'A')
-    assert.equal(bob.getActor('shared')?.canonicalName,'B')
+    assert.throws(() => bob.registerActor('bob',{personId:'shared', canonicalName:'B'}), /owner mismatch/)
+    assert.equal(bob.getActor('shared'),undefined)
+    assert.equal(alice.getActor('shared')?.canonicalName,'A')
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[])
   } finally { db.close() }
 })
@@ -100,20 +114,23 @@ test('same native id is isolated by tenant, account, and owner through memory, a
   } finally { engine.close() }
 })
 
-test('confirmed cross-channel identity links follow aliases and can be withdrawn without reviving stale weights', async t => {
+test('an exact shared key merges people without confirmation, follows aliases, and can be withdrawn without reviving stale weights', async t => {
   const {people,db,router,store,attention} = fixture(t)
-  const first = await people.upsertPerson({owner, participantRef:a, canonicalName:'Lin', sourceRef:a, vipWeight:3})
+  const first = await people.upsertPerson({owner, participantRef:a, canonicalName:'Lin', sourceRef:a, vipWeight:3, email:'lin@example.com'})
   const other = await people.upsertPerson({owner, participantRef:c, canonicalName:'Lin', aliases:['Zorro'], sourceRef:c})
   const observer = new PeopleIndex({store,dualBrain:router.dualBrain})
   const matcher = new IdentityMatcher(db,owner)
   assert.equal(observer.scanQuery(owner,'Zorro')[0]?.personId,other.personId)
   assert.throws(() => people.linkIdentity({owner,personId:first.personId,participantRef:c,verifiedSource:'api_exact'}))
   assert.throws(() => people.linkIdentity({owner:'bob',personId:first.personId,participantRef:c,verifiedSource:'owner_confirmed'}))
-  const suggestion = people.detectAmbiguousPersonMerges(owner)[0]!
-  assert.equal(people.resolveMergeSuggestion(suggestion.id,'merged','bob'),null)
-  assert.ok(people.resolveMergeSuggestion(suggestion.id,'merged',owner))
-  const dest = suggestion.personA
-  const source = dest === first.personId ? c : a
+  // Same display name alone never merges.
+  assert.equal(observer.scanQuery(owner,'Lin').length,2)
+  // The same email (normalised) does, with no confirmation, and the earlier holder stays canonical.
+  const merged = await people.upsertPerson({owner, participantRef:c, canonicalName:'Lin', aliases:['Zorro'], sourceRef:c, email:' LIN@example.com'})
+  assert.equal(merged.personId,first.personId)
+  const dest = first.personId
+  const source = c
+  assert.equal(people.listIdentitiesForPerson(dest).find(i => i.externalId === c)?.verifiedSource,'exact_key')
   people.setVipWeight(owner,dest,3)
   assert.equal(observer.scanQuery(owner,'Zorro')[0]?.personId,dest)
   assert.equal(observer.scanQuery(owner,'Lin').length,1)
@@ -128,9 +145,9 @@ test('confirmed cross-channel identity links follow aliases and can be withdrawn
   assert.equal(observer.scanQuery(owner,source).length,0)
   assert.equal(matcher.resolveHandleOrId(source),source)
   assert.equal(attention.lookupVipWeight(owner,{senderId:source}),1)
-  assert.equal(people.listIdentitiesForPerson(dest).length,1)
+  assert.deepEqual(people.listIdentitiesForPerson(dest).map(i => i.network).sort(),['key:email','slack'])
   await assert.rejects(people.upsertPerson({owner,participantRef:source,canonicalName:'Refresh',sourceRef:source}),/confirmation/)
-  people.linkIdentity({...binding,personId:suggestion.personB,verifiedSource:'owner_confirmed'})
+  people.linkIdentity({...binding,personId:other.personId,verifiedSource:'owner_confirmed'})
   assert.equal(observer.scanQuery(owner,'Lin').length,2)
 })
 
@@ -139,7 +156,7 @@ test('same-name matching abstains in both registration orders and bare cross-net
   for (const ids of [['one','two'],['two','one']]) {
     const scope = ids.join('-')
     const matcher = new IdentityMatcher(db,scope)
-    for (const personId of ids) matcher.registerActor(scope,{personId,canonicalName:'李明',aliases:['同名']})
+    for (const id of ids) matcher.registerActor(scope,{personId:`${scope}:${id}`,canonicalName:'李明',aliases:['同名']})
     assert.equal(matcher.resolveHandleOrId('李明'),null)
     assert.equal(matcher.resolveHandleOrId('同名'),null)
     assert.deepEqual(matcher.scanText('李明').map(m => m.ambiguous),[true,true])

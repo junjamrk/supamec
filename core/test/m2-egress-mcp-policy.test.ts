@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
 import { z } from 'zod'
 import { VirtualClock } from '../clock.ts'
@@ -15,11 +13,8 @@ import { createCoreMcpHttpHandler } from '../mcp/server.ts'
 import { AutoSendBreaker, DEFAULT_BREAKER_COOLDOWN_MS } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundStore } from '../outbound/intents.ts'
-import { SendModeStore } from '../outbound/send-mode.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { simulateOutboundPolicy, simulateToolPolicy } from '../policy/simulator.ts'
-import { ClaudeRuntimeAdapter } from '../runtime/claude-adapter.ts'
-import { CodexRuntimeAdapter } from '../runtime/codex-adapter.ts'
 import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import { EgressBroker, type UpstreamForwardRequest } from '../security/egress-broker.ts'
 import { createScopedPackEgressBroker, runScopedPackCommand } from '../security/scoped-pack-runner.ts'
@@ -33,37 +28,6 @@ import { createDefaultGitHubCliTransport, createGitHubPack, GITHUB_PACK_AUTHORIZ
 const OWNER = 'owner'
 const CHAT_REF = 'ref:feishu/t1/conversation/oc_m2' as Ref
 const PARTICIPANT_REF = 'ref:feishu/t1/participant/ou_m2' as Ref
-
-function makeMockChild(replyJsonRpc = false) {
-  const child = new EventEmitter() as EventEmitter & {
-    pid: number
-    stdin: PassThrough
-    stdout: PassThrough
-    stderr: PassThrough
-    kill: () => boolean
-  }
-  child.pid = 42424
-  child.stdin = new PassThrough()
-  child.stdout = new PassThrough()
-  child.stderr = new PassThrough()
-  child.kill = () => true
-  if (replyJsonRpc) {
-    let buf = ''
-    child.stdin.on('data', (chunk) => {
-      buf += chunk.toString('utf8')
-      const lines = buf.split('\n')
-      buf = lines.pop() ?? ''
-      for (const line of lines) {
-        if (!line.trim()) continue
-        const req = JSON.parse(line) as { id?: number | string }
-        if (req.id !== undefined) {
-          child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { thread: { id: 'thr_m2' }, turn: { id: 'trn_m2' } } })}\n`)
-        }
-      }
-    })
-  }
-  return child
-}
 
 async function brokerRequest(
   broker: EgressBroker,
@@ -212,14 +176,12 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
     assert.equal(JSON.parse(callOkJson.result.content[0]!.text).found, 'hello')
   })
 
-  it('GitHub CLI transport, HookBus, McpClientHub, Claude/Codex adapters inject placeholders and swap real Vault secrets at EgressBroker', async (t) => {
+  it('GitHub CLI transport, HookBus and McpClientHub inject placeholders and swap real Vault secrets at EgressBroker', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'm2-placeholder-swap-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
     const vault = new InMemoryTestVault()
     vault.setSecret('github/token', 'real-gh-pat-secret')
-    vault.setSecret('ANTHROPIC_API_KEY', 'real-anthropic-secret')
-    vault.setSecret('OPENAI_API_KEY', 'real-openai-secret')
     vault.setSecret('mcp/stdio/key', 'real-mcp-secret')
 
     const seenHeaders: Array<{ host: string; auth?: string; xApiKey?: string }> = []
@@ -289,86 +251,7 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
     assert.ok(hookCmds[0]!.sbpl.includes('(deny default)'))
     assert.equal(hookCmds[0]!.sbpl.includes('(allow network*)'), false)
 
-    // 3. ClaudeRuntimeAdapter + CodexRuntimeAdapter configure Loopback HTTP MCP & placeholder API keys
-    const claudeSpawns: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv | undefined }> = []
-    const claude = new ClaudeRuntimeAdapter({
-      defaultCommand: '/bin/echo',
-      wrapWithSeatbelt: false,
-      platform: 'darwin',
-      binaryResolver: () => '/bin/echo',
-      mcpServerUrl: 'http://127.0.0.1:43210/mcp',
-      egressBroker: broker,
-      spawnFn: (_cmd, args, opts) => {
-        claudeSpawns.push({ args, env: opts.env })
-        return makeMockChild() as never
-      },
-    })
-    const cHandle = await claude.start({
-      sessionId: 'c-m2',
-      runId: 'r-m2',
-      prompt: 'hi',
-      cwd: dir,
-      homeDir: dir,
-      sandboxTier: 'seatbelt_ro',
-      skipCanary: true,
-      egressSessionToken: 'aiu_st_v1.fake.sig',
-      baseEnv: { PATH: '/usr/bin', ANTHROPIC_API_KEY: 'plaintext-host-key-must-never-leak' },
-    })
-    assert.equal(claudeSpawns[0]!.env?.ANTHROPIC_API_KEY, 'mec-placeholder-anthropic-c-m2')
-    assert.ok(claudeSpawns[0]!.env?.MEC_MCP_CONFIG_FILE)
-    assert.equal(claudeSpawns[0]!.args.join(' ').includes('aiu_st_v1.fake.sig'), false)
-    const mcpCfgJson = JSON.parse(readFileSync(claudeSpawns[0]!.env!.MEC_MCP_CONFIG_FILE!, 'utf8')) as {
-      mcpServers: { 'mec-core': { url: string; headers: { Authorization: string } } }
-    }
-    await claude.dispose(cHandle)
-    assert.equal(mcpCfgJson.mcpServers['mec-core'].url, 'http://127.0.0.1:43210/mcp')
-    assert.equal(mcpCfgJson.mcpServers['mec-core'].headers.Authorization, 'Bearer aiu_st_v1.fake.sig')
-
-    const cBrokerTok = broker.mintSessionToken({ toolName: 'claude', allowedDomains: ['api.anthropic.com'], egressAllowedSecrets: ['ANTHROPIC_API_KEY'] })
-    await brokerRequest(broker, 'POST', 'http://api.anthropic.com/v1/messages', {
-      'x-mec-session-token': cBrokerTok,
-      'x-api-key': 'mec-placeholder-anthropic-c-m2',
-    })
-    assert.equal(seenHeaders.at(-1)?.xApiKey, 'real-anthropic-secret')
-
-    const codexSpawns: Array<{ args: readonly string[]; env: NodeJS.ProcessEnv | undefined }> = []
-    const codex = new CodexRuntimeAdapter({
-      defaultCommand: '/bin/echo',
-      wrapWithSeatbelt: false,
-      platform: 'darwin',
-      binaryResolver: () => '/bin/echo',
-      mcpServerUrl: 'http://127.0.0.1:43210/mcp',
-      egressBroker: broker,
-      spawnFn: (_cmd, args, opts) => {
-        codexSpawns.push({ args, env: opts.env })
-        return makeMockChild(true) as never
-      },
-    })
-    const xHandle = await codex.start({
-      sessionId: 'x-m2',
-      runId: 'r-m2',
-      prompt: 'hi',
-      cwd: dir,
-      homeDir: dir,
-      sandboxTier: 'seatbelt_ro',
-      skipCanary: true,
-      egressSessionToken: 'aiu_st_v1.codex.sig',
-      baseEnv: { PATH: '/usr/bin', OPENAI_API_KEY: 'plaintext-openai-must-never-leak' },
-    })
-    await codex.dispose(xHandle)
-    assert.equal(codexSpawns[0]!.env?.OPENAI_API_KEY, 'mec-placeholder-openai-x-m2')
-    assert.equal(codexSpawns[0]!.env?.MEC_MCP_SESSION_TOKEN, 'aiu_st_v1.codex.sig')
-    assert.ok(codexSpawns[0]!.args.includes('mcp_servers.mec-core.url="http://127.0.0.1:43210/mcp"'))
-    assert.ok(codexSpawns[0]!.args.includes('mcp_servers.mec-core.bearer_token_env_var="MEC_MCP_SESSION_TOKEN"'))
-
-    const xBrokerTok = broker.mintSessionToken({ toolName: 'codex', allowedDomains: ['api.openai.com'], egressAllowedSecrets: ['OPENAI_API_KEY'] })
-    await brokerRequest(broker, 'POST', 'http://api.openai.com/v1/responses', {
-      'x-mec-session-token': xBrokerTok,
-      authorization: 'Bearer mec-placeholder-openai-x-m2',
-    })
-    assert.equal(seenHeaders.at(-1)?.auth, 'Bearer real-openai-secret')
-
-    // 4. McpClientHub stdio spawn spec injects placeholder and registers CredentialRule
+    // 3. McpClientHub stdio spawn spec injects placeholder and registers CredentialRule
     const spawnSpec = buildMcpStdioSpawnSpec({
       id: 'srv',
       transport: 'stdio',
@@ -400,7 +283,6 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
     const clock = new VirtualClock(nowMs)
     const outboundStore = new OutboundStore(store.rawDb)
     const breaker = new AutoSendBreaker(store.rawDb, { autoSendEnabled: true, maxConsecutiveFailures: 2, nowMs: () => nowMs })
-    const sendModes = new SendModeStore(store.rawDb)
     const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: () => nowMs })
 
     // Cooldown verification: lockedUntil = t0 + DEFAULT_BREAKER_COOLDOWN_MS, auto-resets after expiry
@@ -414,11 +296,9 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
     assert.equal(breaker.canAutoSend(OWNER, CHAT_REF, nowMs).allowed, true)
     assert.equal(breaker.getStreamDetails(OWNER, CHAT_REF, nowMs).lockedUntil, null)
 
-    // Promote send mode to auto-silent for CHAT_REF and add hard_block disclosure rule
+    // Owner sets CHAT_REF to silent_auto and add hard_block disclosure rule
     policyGate.setDial(OWNER, 'owner', 'initiative', 3, nowMs)
-    for (let i = 0; i < 10; i++) {
-      sendModes.recordPromotionEvent({ owner: OWNER, contactRef: CHAT_REF, category: 'general', at: nowMs - 100 + i, modified: false })
-    }
+    policyGate.setDial(OWNER, `contact:${CHAT_REF}`, 'autonomyLevel', 'silent_auto', nowMs)
     policyGate.upsertDisclosureRule({
       owner: OWNER,
       scopeKey: 'owner',
@@ -436,11 +316,10 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
       },
       clock,
       breaker,
-      sendModes,
       policyGate,
       sleep: async () => {},
     })
-    gate.setSendModePolicy(OWNER, { contactRef: CHAT_REF, category: 'general', initiative: 'proactive', sendMode: 'auto-silent' })
+    policyGate.setDial(OWNER, `contact:${CHAT_REF}`, 'initiative', 2, nowMs)
 
     const resBlocked = await gate.executeAutoSend({
       owner: OWNER,
@@ -456,7 +335,7 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
       audience: [PARTICIPANT_REF],
       ownerHasSentToTarget: true,
       ownerHasPostedInTarget: true,
-      requestedSendMode: 'auto-silent',
+      requestedLevel: 'silent_auto',
       inboundMessageId: 'msg_in_1',
       inboundAuthorKind: 'human',
       inboundIsSelf: false,
@@ -481,10 +360,10 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
       scopeKey: CHAT_REF,
       stream: CHAT_REF,
       text: 'Normal reply',
-      sendModeOverride: 'auto-silent',
+      levelOverride: 'silent_auto',
     })
     assert.equal(simL4.allowedWithoutApproval, false)
-    assert.equal(simL4.effectiveSendMode, 'default')
+    assert.equal(simL4.effectiveLevel, 'ask')
     assert.ok(simL4.redlineHits.includes('sensitive_disclosure'), JSON.stringify(simL4))
     assert.equal(outboundStore.listIntents(OWNER).length, beforeIntents)
 
@@ -507,12 +386,12 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
       scopeKey: kbStream,
       stream: kbStream,
       text: 'Normal reply',
-      sendModeOverride: 'auto-silent',
+      levelOverride: 'silent_auto',
     })
     assert.ok(simFromKb.redlineHits.includes('sensitive_disclosure'))
     assert.equal(simFromKb.allowedWithoutApproval, false)
 
-    // initiativeOverride=0 downgrades promoted auto-silent; initiativeOverride=2 overrides strict DB dial
+    // initiativeOverride=0 downgrades owner-set silent_auto; initiativeOverride=2 overrides the off DB dial
     const simStrictOverride = simulateOutboundPolicy({
       policyGate,
       db: store.rawDb,
@@ -526,7 +405,7 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
       stream: CHAT_REF,
       text: 'Normal reply',
       initiativeOverride: 0,
-      sendModeOverride: 'auto-silent',
+      levelOverride: 'silent_auto',
     })
     assert.equal(simStrictOverride.initiativeLevel, 0)
     assert.equal(simStrictOverride.allowedWithoutApproval, false)
@@ -548,10 +427,10 @@ describe('M2: Egress, Scoped Pack Runner, Loopback MCP, Breaker & Policy Simulat
       targetKind: 'dm',
       text: 'Normal reply',
       initiativeOverride: 2,
-      sendModeOverride: 'auto-silent',
+      levelOverride: 'silent_auto',
     })
     assert.equal(simProactiveOverride.initiativeLevel, 2)
-    assert.equal(simProactiveOverride.effectiveSendMode, 'auto-silent')
+    assert.equal(simProactiveOverride.effectiveLevel, 'silent_auto')
     assert.equal(policyGate.resolveDials(OWNER, [`contact:${CHAT_REF}`]).initiative.value, 0)
 
     const plane = new UnifiedToolPlane()

@@ -111,17 +111,6 @@ public struct PolicyDialChosenString: Codable, Equatable, Sendable {
   }
 }
 
-public struct PolicyDialChosenBool: Codable, Equatable, Sendable {
-  public var value: Bool
-  public var source: String
-  public var revision: Int
-  public init(value: Bool, source: String, revision: Int) {
-    self.value = value
-    self.source = source
-    self.revision = revision
-  }
-}
-
 public struct PolicyDialChosenInt: Codable, Equatable, Sendable {
   public var value: Int
   public var source: String
@@ -144,18 +133,13 @@ public struct PolicyDialChosenInt: Codable, Equatable, Sendable {
   }
 }
 
+/// The two owner dials: `autonomyLevel` is the only action scale, `initiative` the notification axis.
 public struct PolicyDialResolved: Equatable, Sendable {
-  public var sendMode: PolicyDialChosenString
+  public var autonomyLevel: PolicyDialChosenString
   public var initiative: PolicyDialChosenInt
-  public var allowAuto60s: PolicyDialChosenBool
-  public init(
-    sendMode: PolicyDialChosenString,
-    initiative: PolicyDialChosenInt,
-    allowAuto60s: PolicyDialChosenBool
-  ) {
-    self.sendMode = sendMode
+  public init(autonomyLevel: PolicyDialChosenString, initiative: PolicyDialChosenInt) {
+    self.autonomyLevel = autonomyLevel
     self.initiative = initiative
-    self.allowAuto60s = allowAuto60s
   }
 }
 
@@ -543,10 +527,8 @@ public struct CoreMemoryItem: Codable, Equatable, Identifiable, Sendable {
 }
 
 public enum LearningProposalKind: String, Codable, CaseIterable, Equatable, Sendable {
-  case sendModePromotion = "send_mode_promotion"
   case initiativeDemotion = "initiative_demotion"
   case dreamOwnerLocked = "dream_owner_locked"
-  case personMerge = "person_merge"
   case skillPromote = "skill_promote"
   case disclosureRule = "disclosure_rule"
   case unknown
@@ -557,10 +539,8 @@ public enum LearningProposalKind: String, Codable, CaseIterable, Equatable, Send
 
   public var displayTitle: String {
     switch self {
-    case .sendModePromotion: return "放行自动外发 (auto_60s)"
     case .initiativeDemotion: return "降级主动性 (Initiative)"
     case .dreamOwnerLocked: return "Dream 锁定保护"
-    case .personMerge: return "合并联系人实体"
     case .skillPromote: return "升级技能 (Skill)"
     case .disclosureRule: return "披露边界规则"
     case .unknown: return "策略建议"
@@ -677,9 +657,8 @@ public struct PolicySimulateToolResult: Codable, Equatable, Sendable {
 public struct PolicySimulateOutboundResult: Codable, Equatable, Sendable {
   public let mode: String
   public let initiativeLevel: Int
-  public let configuredSendMode: String
-  public let effectiveSendMode: String
-  public let sendModePromotionProgress: Double
+  public let configuredLevel: String
+  public let effectiveLevel: String
   public let redlineHits: [String]
   public let loophole5TrustDowngrade: Bool
   public let circuitBreakerRemainingQuota: Int
@@ -689,9 +668,8 @@ public struct PolicySimulateOutboundResult: Codable, Equatable, Sendable {
   public init(
     mode: String = "outbound",
     initiativeLevel: Int,
-    configuredSendMode: String,
-    effectiveSendMode: String,
-    sendModePromotionProgress: Double = 0,
+    configuredLevel: String,
+    effectiveLevel: String,
     redlineHits: [String] = [],
     loophole5TrustDowngrade: Bool = false,
     circuitBreakerRemainingQuota: Int = 0,
@@ -700,9 +678,8 @@ public struct PolicySimulateOutboundResult: Codable, Equatable, Sendable {
   ) {
     self.mode = mode
     self.initiativeLevel = initiativeLevel
-    self.configuredSendMode = configuredSendMode
-    self.effectiveSendMode = effectiveSendMode
-    self.sendModePromotionProgress = sendModePromotionProgress
+    self.configuredLevel = configuredLevel
+    self.effectiveLevel = effectiveLevel
     self.redlineHits = redlineHits
     self.loophole5TrustDowngrade = loophole5TrustDowngrade
     self.circuitBreakerRemainingQuota = circuitBreakerRemainingQuota

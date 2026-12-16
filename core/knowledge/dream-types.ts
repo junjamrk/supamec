@@ -1,5 +1,5 @@
 import { isFirstPartyModelPrefix } from '../harness/schema.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { KbDreamRunRecord, KbDreamTriggerKind } from '../storage/knowledge-journal.ts'
 import type { ShadowReplayGateResult } from '../tools/eval/eval-harness-v3.ts'
 import type {
@@ -139,10 +139,8 @@ export interface WeeklyDreamSummary {
 }
 
 export interface L0RealtimeCheckResult {
-  promotionCandidatesChecked: number
   demotionsChecked: number
   disclosureSignalsChecked: number
-  promotionProposalsCreated: number
   demotionProposalsCreated: number
   appliedDeltas: number
 }

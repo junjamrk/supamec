@@ -78,11 +78,12 @@ export class PersonalAgent {
   private conflictListener?: (event: KnowledgeConflictEvent) => void
   private db: DatabaseSync
   private legacyKnowledgeWritesRetired = false
-  constructor(db: DatabaseSync) {
+  /** `claims` is the Store's shared instance; the standalone default is for tools and tests. */
+  constructor(db: DatabaseSync, claims: ClaimsStore = ClaimsStore.open(db)) {
     this.db = db
     this.snoozes = new Snoozes(db)
     this.rules = new IgnoreRules(db)
-    this.knowledge = new ClaimsStore(db).projectClaims
+    this.knowledge = claims.projectClaims
     this.watches = new WatchRepository(db)
     this.inbox = new OwnerInbox(db)
     this.drafts = new DraftRepository(db)
@@ -283,7 +284,7 @@ export class PersonalAgent {
     const settings = policy.settings(watch)
     let openLoop: WatchInput['openLoop'] = null
     if (this.hasTable('open_loops') && this.db.prepare('PRAGMA table_info(open_loops)').all().some(r => String(r.name) === 'sla_due_at')) {
-      const row = this.db.prepare(`SELECT state, direction, due_at, sla_due_at, assignee FROM open_loops WHERE owner = ? AND (origin_id = ? OR entity_key = ? OR stream = ?) ORDER BY updated_at DESC LIMIT 1`)
+      const row = this.db.prepare(`SELECT state, direction, due_at, sla_due_at, assignee FROM open_loops WHERE owner = ? AND origin_source <> 'responsibility' AND (origin_id = ? OR entity_key = ? OR stream = ?) ORDER BY updated_at DESC LIMIT 1`)
         .get(watch.owner, watch.id, watch.entity, watch.goalRef) as Record<string, unknown> | undefined
       if (row) openLoop = { state: String(row.state), direction: String(row.direction), dueAt: row.due_at == null ? null : Number(row.due_at), slaDueAt: row.sla_due_at == null ? null : Number(row.sla_due_at), assignee: row.assignee == null ? null : String(row.assignee) }
     }

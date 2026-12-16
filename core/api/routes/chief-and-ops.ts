@@ -1,6 +1,6 @@
 import { join } from 'node:path'
-import { z } from 'zod'
 import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
+import type { ChiefAskResult, ChiefStreamChunk } from '../../chief/stage-types.ts'
 import { WorktreeManager } from '../../workspace/worktree-manager.ts'
 import type { VoiceMeetingTranscript, VoiceStreamChunkInput } from '../../pack-ports.ts'
 import {
@@ -10,17 +10,28 @@ import {
 } from '../schemas.ts'
 import { LOGICAL_MODEL_ROLES, ModelRouter } from '../../model/router.ts'
 import { simulatePolicy } from '../../policy/simulator.ts'
-import { AmbientJudge } from '../../proactivity/ambient-judge.ts'
+import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
 import { UnifiedLoopLedger, type OpenLoopState } from '../../proactivity/unified-loops.ts'
 import { UNIFIED_LOOP_STATES, type UnifiedLoopState } from '../../proactivity/unified-loops.ts'
 import type { RoutineMatchConfig, RoutineRecord } from '../../proactivity/routines.ts'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
 import { WorkspaceContextManager } from '../../workspace/context-manager.ts'
+import { openEventStream, reply } from '../contract.ts'
 import {
-  ApiError, headerValue, provenanceSchema, readJson, readJsonOptional,
+  ApiError, headerValue, readJson, readJsonOptional,
   resolveRequestProvenance, respond, type ApiRouteContext, type SuperAgentApiDeps,
 } from '../context.ts'
+import {
+  abortChiefSession, actOnOpenLoop, ambientBotPolicySchema, ambientGroupPolicySchema, askChief, changePlugins, createRoutine,
+  deleteMcpServer, deleteRoutine, disablePlugin, enablePlugin, getActiveWorkspace, getRoutine, grantPolicyElevation,
+  ingestVoiceTranscript, interruptChiefSession, listAmbientPolicies, listMcpServers, listModelProviders, listOpenLoops, listPlugins,
+  listRoutines, reloadModelProviders, reloadPlugin, runRoutine, setActiveWorkspace, simulatePolicyDecision, steerChiefSession,
+  streamVoiceChunk, transitionOpenLoop, updateAmbientPolicy, updateRoutine, upsertMcpServer,
+} from './chief-and-ops.contract.ts'
+
+/** A stream chunk framed under its own type; the data repeats the type. */
+type ChiefStreamFrame = { [K in ChiefStreamChunk['type']]: { type: K, data: Extract<ChiefStreamChunk, { type: K }> } }[ChiefStreamChunk['type']]
 
 function resolveApiModelRouters(deps: SuperAgentApiDeps): ModelRouter[] {
   const collected = new Set<ModelRouter>([
@@ -58,32 +69,6 @@ function resolveWorkspaceManager(deps: SuperAgentApiDeps): WorkspaceContextManag
   return mgr
 }
 
-const groupListeningPolicySchema = z.enum(['inherit', 'every_message', 'mentions_only'])
-const botPolicySchema = z.enum(['ignore', 'group_updates', 'always_act', 'treat_like_person'])
-
-const chiefAskSchema = z.object({
-  question: z.string().trim().min(1).max(4000),
-  sensitivity: z.enum(['normal', 'l4', 'unknown']).optional(),
-  requestId: z.string().trim().min(1).max(160).optional(),
-  request_id: z.string().trim().min(1).max(160).optional(),
-  sessionId: z.string().trim().min(1).max(160).optional(),
-  session_id: z.string().trim().min(1).max(160).optional(),
-  scopeKey: z.string().trim().min(1).max(256).optional(),
-  scope_key: z.string().trim().min(1).max(256).optional(),
-  stream: z.union([z.boolean(), z.string().trim().min(1).max(256)]).optional(),
-  project: z.string().trim().min(1).max(160).optional(),
-  appliesTo: z.array(z.string().trim().min(1).max(256)).max(32).optional(),
-  applies_to: z.array(z.string().trim().min(1).max(256)).max(32).optional(),
-  maxTurns: z.number().int().min(1).max(16).optional(),
-  timeoutMs: z.number().int().min(1_000).max(120_000).optional(),
-  maxTotalTokens: z.number().int().min(1_000).max(200_000).optional(),
-  provenance: provenanceSchema.optional(),
-  history: z.array(z.object({
-    role: z.enum(['user', 'assistant']),
-    content: z.string().max(4000),
-  }).strict()).max(20).optional(),
-}).strict()
-
 const SLOW_TAIL_LABEL_RE = /\[慢源超时已收敛:\s*([^\]]+)\]/u
 
 function extractChiefSlowSourceLabel(answer: {
@@ -114,20 +99,13 @@ function extractChiefSlowSourceLabel(answer: {
   return undefined
 }
 
-function enrichChiefAskResult<T extends Record<string, unknown>>(answer: T, deps: SuperAgentApiDeps): T & {
-  verificationBadge?: 'verifier_independent' | 'slow_tail_converged'
-  slowSourceLabel?: string
-} {
+function enrichChiefAskResult(answer: ChiefAskResult, deps: SuperAgentApiDeps): ChiefAskResult {
   const existingBadge: 'verifier_independent' | 'slow_tail_converged' | undefined =
     answer.verificationBadge === 'verifier_independent' || answer.verificationBadge === 'slow_tail_converged'
       ? answer.verificationBadge
       : undefined
   const runId = typeof answer.runId === 'string' ? answer.runId : undefined
-  const slowSourceLabel = extractChiefSlowSourceLabel(
-    answer as { answer?: string; slowSourceLabel?: string; toolCalls?: ReadonlyArray<{ summary?: string }> },
-    deps,
-    runId,
-  )
+  const slowSourceLabel = extractChiefSlowSourceLabel(answer, deps, runId)
   const validation = answer.validation as { outcome?: string; violations?: ReadonlyArray<{ code?: string }> } | undefined
   const missingVerif = validation?.outcome === 'degraded'
     && Boolean(validation.violations?.some(v => v.code === 'missing_independent_verification'))
@@ -162,7 +140,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       return builtinPackItems()
     }
     if (path.length === 3 && req.method === 'GET') {
-      respond(res, 200, {
+      reply(res, listPlugins, {
         items: allListed(),
         builtinPacks: builtinPackItems(),
         dynamicPlugins: dynamicLoaded(),
@@ -182,7 +160,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       if (!parsed.success) throw new ApiError(400, 'Invalid plugin action payload')
       if ((action === 'reload' && !parsed.data.id) || !parsed.data.id) {
         const reloaded = await registry.loadDynamicPacks()
-        respond(res, 200, { ok: true, reloaded, items: registry.listDynamicPacks() }); return true
+        reply(res, changePlugins, { ok: true, reloaded, items: registry.listDynamicPacks() }); return true
       }
       const id = parsed.data.id
       let plugin = null
@@ -200,20 +178,20 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         throw new ApiError(400, 'Expected action (enable|disable|reload) or enabled boolean')
       }
       if (!plugin) { respond(res, 404, { error: `Plugin not found: ${id}` }); return true }
-      respond(res, 200, { ok: true, plugin, items: registry.listDynamicPacks() }); return true
+      reply(res, changePlugins, { ok: true, plugin, items: registry.listDynamicPacks() }); return true
     }
     if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
       const [pluginId, action] = [path[3], path[4]]
       if (action === 'enable' || action === 'disable') {
         const plugin = action === 'enable' ? await registry.enableDynamicPack(pluginId) : await registry.disableDynamicPack(pluginId)
         if (!plugin) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
-        respond(res, 200, { ok: true, plugin, items: registry.listDynamicPacks() }); return true
+        reply(res, action === 'enable' ? enablePlugin : disablePlugin, { ok: true, plugin, items: registry.listDynamicPacks() }); return true
       }
       if (action === 'reload') {
         const current = registry.listDynamicPacks().find(p => p.id === pluginId)
         if (!current?.sourceDir) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
         await registry.loadDynamicPack(current.sourceDir)
-        respond(res, 200, { ok: true, plugin: registry.listDynamicPacks().find(p => p.id === pluginId) ?? null, items: registry.listDynamicPacks() }); return true
+        reply(res, reloadPlugin, { ok: true, plugin: registry.listDynamicPacks().find(p => p.id === pluginId) ?? null, items: registry.listDynamicPacks() }); return true
       }
     }
     respond(res, 404, { error: 'Not found' }); return true
@@ -222,11 +200,11 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   if (resource === 'ambient') {
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
     if (path.length !== 4 || path[3] !== 'policies') { respond(res, 404, { error: 'Not found' }); return true }
-    const judge = deps.ambientJudge ?? new AmbientJudge(deps.store.rawDb, { nowMs: () => nowMs })
+    const judge = deps.ambientEngagement ?? new AmbientEngagement(deps.store.rawDb, { nowMs: () => nowMs, loops: deps.store.openLoops })
     if (req.method === 'GET') {
       const stream = url.searchParams.get('stream')?.trim() || undefined
       const items = deps.store.ops.listAmbientPolicies(owner, stream)
-      respond(res, 200, { ...(stream ? { stream, policy: judge.getStreamPolicy(owner, stream) } : {}), items })
+      reply(res, listAmbientPolicies, { ...(stream ? { stream, policy: judge.getStreamPolicy(owner, stream) } : {}), items })
       return true
     }
     if (req.method === 'PATCH' || req.method === 'PUT' || req.method === 'POST') {
@@ -237,16 +215,16 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       if (!stream) throw new ApiError(400, 'Missing stream')
       const groupRaw = obj.groupPolicy ?? obj.group_policy
       const botRaw = obj.botPolicy ?? obj.bot_policy
-      const parsedGroup = groupRaw !== undefined ? groupListeningPolicySchema.safeParse(groupRaw) : null
+      const parsedGroup = groupRaw !== undefined ? ambientGroupPolicySchema.safeParse(groupRaw) : null
       if (parsedGroup && !parsedGroup.success) throw new ApiError(400, 'Invalid groupPolicy')
-      const parsedBot = botRaw !== undefined ? botPolicySchema.safeParse(botRaw) : null
+      const parsedBot = botRaw !== undefined ? ambientBotPolicySchema.safeParse(botRaw) : null
       if (parsedBot && !parsedBot.success) throw new ApiError(400, 'Invalid botPolicy')
       const saved = judge.setGroupPolicy(owner, stream, {
         ...(parsedGroup?.success ? { groupPolicy: parsedGroup.data } : {}),
         ...(parsedBot?.success ? { botPolicy: parsedBot.data } : {}),
         nowMs,
       })
-      respond(res, 200, { stream, policy: judge.getStreamPolicy(owner, stream), saved })
+      reply(res, updateAmbientPolicy, { stream, policy: judge.getStreamPolicy(owner, stream), saved })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' }); return true
@@ -263,7 +241,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       const items = loopsEngine.listLoops(owner, { ...(stream ? { stream } : {}), ...(legacyStates && legacyStates.length > 0 ? { states: legacyStates } : {}) })
       const unifiedItems = loopsEngine.listUnifiedLoops(owner, { ...(stream ? { stream } : {}), ...(unifiedStates && unifiedStates.length > 0 ? { states: unifiedStates } : {}) })
       const cards = loopsEngine.listActiveCards(owner, stream ? { stream } : {})
-      respond(res, 200, { items, unifiedItems, cards })
+      reply(res, listOpenLoops, { items, unifiedItems, cards })
       return true
     }
     if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
@@ -290,7 +268,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       const snoozeUntil = typeof bodyObj.until === 'string' ? Date.parse(bodyObj.until) || undefined : undefined
       const resolution = typeof bodyObj.reason === 'string' ? bodyObj.reason : undefined
       const tr = loopsEngine.transitionState(owner, loopId, nextState, { snoozeUntil, resolution, nowMs })
-      respond(res, 200, { loop: tr.loop ?? loopsEngine.getLoop(loopId) })
+      reply(res, subAction === 'action' ? actOnOpenLoop : transitionOpenLoop, { loop: tr.loop ?? loopsEngine.getLoop(loopId) })
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -339,7 +317,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         }, streamed.finalized)
       }
       const finCal = (streamed.finalized as { calibration?: unknown } | undefined)?.calibration
-      respond(res, 200, { ok: true, ...streamed, ...(finCal ? { calibration: finCal } : {}) })
+      reply(res, streamVoiceChunk, { ok: true, ...streamed, ...(finCal ? { calibration: finCal } : {}) })
       return true
     }
     if (path.length === 4 && path[3] === 'ingest') {
@@ -370,7 +348,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
           }, result)
         }
         const cal = (result as { calibration?: unknown }).calibration
-        respond(res, 200, { result, ...(cal ? { calibration: cal } : {}) })
+        reply(res, ingestVoiceTranscript, { result, ...(cal ? { calibration: cal } : {}) })
         return true
       }
       let transcript: VoiceMeetingTranscript
@@ -401,7 +379,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       } as Parameters<typeof deps.voiceService.ingestTranscript>[1])
       if (deps.onVoiceIngested) await deps.onVoiceIngested(transcript, result)
       const cal = (result as { calibration?: unknown }).calibration
-      respond(res, 200, { result, ...(cal ? { calibration: cal } : {}) })
+      reply(res, ingestVoiceTranscript, { result, ...(cal ? { calibration: cal } : {}) })
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -412,14 +390,14 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required for MCP server management', code: 'owner_token_required' }); return true }
     if (!deps.mcpClientHub) { respond(res, 503, { error: 'McpClientHub is not configured on this host' }); return true }
     if (path.length === 4 && path[3] === 'servers') {
-      if (req.method === 'GET') { respond(res, 200, { servers: deps.mcpClientHub.listServers() }); return true }
+      if (req.method === 'GET') { reply(res, listMcpServers, { servers: deps.mcpClientHub.listServers() }); return true }
       if (req.method === 'POST') {
         const parsed = mcpServerUpsertRequest.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid MCP server payload')
         const { id, connect, ...entry } = parsed.data
         try {
           const out = await deps.mcpClientHub.upsertServer(id, entry, { ...(connect !== undefined ? { connect } : {}) })
-          respond(res, 200, { server: out.server, tools: out.tools.map(t => t.name) })
+          reply(res, upsertMcpServer, { server: out.server, tools: out.tools.map(t => t.name) })
         } catch (err) {
           if (err instanceof RuntimeSandboxError) { respond(res, 403, { error: err.message, code: err.code }); return true }
           respond(res, 400, { error: err instanceof Error ? err.message : String(err) })
@@ -430,7 +408,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
     }
     if (path.length === 5 && path[3] === 'servers' && path[4] && req.method === 'DELETE') {
       if (!(await deps.mcpClientHub.removeServer(path[4]))) { respond(res, 404, { error: `MCP server not found: ${path[4]}` }); return true }
-      respond(res, 200, { deleted: true, id: path[4] }); return true
+      reply(res, deleteMcpServer, { deleted: true, id: path[4] }); return true
     }
     respond(res, 404, { error: 'Not found' }); return true
   }
@@ -442,7 +420,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         respond(res, 503, { error: 'Chief model is not configured on this host' })
         return true
       }
-      const parsed = chiefAskSchema.safeParse(await readJson(req))
+      const parsed = askChief.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid Chief ask payload')
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
       const requestId = parsed.data.requestId ?? parsed.data.request_id ?? headerValue(req.headers['idempotency-key'])
@@ -514,32 +492,28 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         res.on('close', () => {
           if (!res.writableFinished) cancelDisconnect()
         })
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-        })
+        const send = openEventStream(res, askChief)
         res.write(': connected\n\n')
         try {
           for await (const chunk of deps.chief.askStream({ ...askInput, abortSignal: abortController.signal }, askCtx)) {
             if (closed || res.writableEnded) break
             if (chunk.type === 'done' && chunk.result) {
-              const enriched = enrichChiefAskResult(chunk.result as unknown as Record<string, unknown>, deps)
+              const enriched = enrichChiefAskResult(chunk.result, deps)
               const payload = {
                 ...chunk,
                 result: enriched,
                 ...(enriched.verificationBadge ? { verificationBadge: enriched.verificationBadge } : {}),
                 ...(enriched.slowSourceLabel ? { slowSourceLabel: enriched.slowSourceLabel } : {}),
               }
-              res.write(`event: ${chunk.type}\ndata: ${JSON.stringify(payload)}\n\n`)
+              send({ type: chunk.type, data: payload })
             } else {
-              res.write(`event: ${chunk.type}\ndata: ${JSON.stringify(chunk)}\n\n`)
+              send({ type: chunk.type, data: chunk } as ChiefStreamFrame)
             }
           }
         } catch (err) {
           if (!res.writableEnded) {
             const message = err instanceof Error ? err.message : String(err)
-            res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: message })}\n\n`)
+            send({ type: 'error', data: { type: 'error', error: message } })
           }
         } finally {
           if (!res.writableEnded) res.end()
@@ -547,7 +521,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         return true
       }
       const answer = await deps.chief.ask(askInput, askCtx)
-      respond(res, 200, enrichChiefAskResult(answer as unknown as Record<string, unknown>, deps))
+      reply(res, askChief, enrichChiefAskResult(answer, deps))
       return true
     }
     if (path.length === 6 && path[3] === 'sessions' && path[4] && (path[5] === 'steer' || path[5] === 'interrupt' || path[5] === 'abort')) {
@@ -574,7 +548,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
             throw err
           }
         }
-        respond(res, 200, { ok: true, session_id: sessionId, action: parsed.data.action ?? 'steer' })
+        reply(res, steerChiefSession, { ok: true, session_id: sessionId, action: parsed.data.action ?? 'steer' })
         return true
       }
       const body = await readJsonOptional(req)
@@ -584,12 +558,12 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       if (action === 'interrupt') {
         await deps.chief.interruptSession(sessionId, reason)
         await deps.harness?.interruptSession(sessionId, reason).catch(() => {})
-        respond(res, 200, { ok: true, session_id: sessionId, action: 'interrupt' })
+        reply(res, interruptChiefSession, { ok: true, session_id: sessionId, action: 'interrupt' })
         return true
       }
       await deps.chief.abortSession(sessionId, reason)
       await deps.harness?.interruptSession(sessionId, reason).catch(() => {})
-      respond(res, 200, { ok: true, session_id: sessionId, action: 'abort' })
+      reply(res, abortChiefSession, { ok: true, session_id: sessionId, action: 'abort' })
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -599,7 +573,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   if (resource === 'routines') {
     if (!deps.routineScheduler) { respond(res, 503, { error: 'RoutineScheduler is not configured on this host' }); return true }
     if (path.length === 3) {
-      if (req.method === 'GET') { respond(res, 200, { items: deps.routineScheduler.listRoutines(owner) }); return true }
+      if (req.method === 'GET') { reply(res, listRoutines, { items: deps.routineScheduler.listRoutines(owner) }); return true }
       if (req.method === 'POST') {
         if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
         const parsed = routineCreateRequest.safeParse(await readJson(req))
@@ -629,7 +603,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
           scheduleExpr: d.schedule_expr ?? d.scheduleExpr ?? d.cron ?? null, match: match ?? null,
           state: d.state ?? (d.enabled === false ? 'paused' : 'active'), nowMs,
         })
-        respond(res, 200, { routine }); return true
+        reply(res, createRoutine, { routine }); return true
       }
       respond(res, 405, { error: 'Method not allowed' }); return true
     }
@@ -639,7 +613,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         try {
           const result = await deps.onTriggerRoutine(existing, { nowMs })
           const updated = scheduler.recordSuccess(routineId, nowMs)
-          respond(res, 200, { routine: updated, triggered_at: nowMs, ...(result !== undefined ? { result } : {}) })
+          reply(res, runRoutine, { routine: updated, triggered_at: nowMs, ...(result !== undefined ? { result } : {}) })
         } catch (err) {
           const updated = scheduler.recordFailure(routineId, nowMs)
           respond(res, 500, { error: err instanceof Error ? err.message : String(err), routine: updated })
@@ -659,7 +633,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       const routineId = path[3]
       const existing = deps.routineScheduler.getRoutine(routineId)
       if (!existing || existing.owner !== owner) { respond(res, 404, { error: 'Routine not found' }); return true }
-      if (req.method === 'GET') { respond(res, 200, { routine: existing }); return true }
+      if (req.method === 'GET') { reply(res, getRoutine, { routine: existing }); return true }
       if (req.method === 'PATCH') {
         if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
         const parsed = routinePatchRequest.safeParse(await readJson(req))
@@ -681,12 +655,12 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
           ...(nextState !== undefined ? { state: nextState } : {}),
           nowMs,
         })
-        respond(res, 200, { routine: updated }); return true
+        reply(res, updateRoutine, { routine: updated }); return true
       }
       if (req.method === 'DELETE') {
         if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
         if (!deps.routineScheduler.deleteRoutine(owner, routineId)) { respond(res, 404, { error: 'Routine not found' }); return true }
-        respond(res, 200, { deleted: true, routine_id: routineId }); return true
+        reply(res, deleteRoutine, { deleted: true, routine_id: routineId }); return true
       }
       respond(res, 405, { error: 'Method not allowed' }); return true
     }
@@ -708,7 +682,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         defaultOwner: owner,
         nowMs: () => nowMs,
       }, parsed.data)
-      respond(res, 200, sim)
+      reply(res, simulatePolicyDecision, sim)
       return true
     }
     if (path.length === 4 && path[3] === 'elevations') {
@@ -721,7 +695,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         owner, capability: parsed.data.capability, specId: parsed.data.specId ?? parsed.data.spec_id,
         reason: parsed.data.reason, nowMs,
       })
-      respond(res, 201, { grant })
+      reply(res, grantPolicyElevation, { grant })
       return true
     }
     return false
@@ -737,14 +711,14 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         const head = rRouter.resolveForRole(r)[0]
         return [r, { model: head?.model ?? rRouter.model, firstParty: head?.firstParty ?? rRouter.firstParty }]
       }))
-      respond(res, 200, { providers: primary.getProviderStatuses(), roles })
+      reply(res, listModelProviders, { providers: primary.getProviderStatuses(), roles })
       return true
     }
     if (path.length === 5 && path[3] === 'providers' && path[4] === 'reload') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required to reload model providers', code: 'owner_token_required' }); return true }
       for (const r of routers) if (r !== primary) r.reloadProviders()
-      respond(res, 200, { ok: true, reloadedAt: nowMs, ...primary.reloadProviders() })
+      reply(res, reloadModelProviders, { ok: true, reloadedAt: nowMs, ...primary.reloadProviders() })
       return true
     }
     return false
@@ -753,7 +727,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   if (resource === 'workspace') {
     const manager = resolveWorkspaceManager(deps)
     if (path.length === 4 && path[3] === 'active') {
-      if (req.method === 'GET') { respond(res, 200, manager.getActiveWorkspace()); return true }
+      if (req.method === 'GET') { reply(res, getActiveWorkspace, manager.getActiveWorkspace()); return true }
       if (req.method === 'PUT') {
         if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required to update active workspace', code: 'owner_token_required' }); return true }
         const parsed = workspaceActiveUpdateRequest.safeParse(await readJson(req))
@@ -761,7 +735,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         const rawRoot = parsed.data.workspaceRoot !== undefined ? parsed.data.workspaceRoot : parsed.data.workspace_root !== undefined ? parsed.data.workspace_root : parsed.data.path
         if (rawRoot === undefined) throw new ApiError(400, 'workspaceRoot is required')
         try {
-          respond(res, 200, await manager.setActiveWorkspace(rawRoot, { reason: parsed.data.reason }))
+          reply(res, setActiveWorkspace, await manager.setActiveWorkspace(rawRoot, { reason: parsed.data.reason }))
         } catch (err) {
           throw new ApiError(400, err instanceof Error ? err.message : 'Invalid workspace directory')
         }

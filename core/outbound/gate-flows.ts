@@ -18,7 +18,7 @@ import {
 import type {
   ApprovalInput,
   CreateDraftInput,
-  ExecuteAuto60sResult,
+  ExecuteAutoUndoResult,
   ExecuteAutoSendResult,
   RecoveryReport,
   SnapshotProvider,
@@ -35,10 +35,10 @@ import {
 } from './intents.ts'
 import {
   applyAiCloneSuffixToOp,
-  AUTO_60S_WINDOW_MS,
   DEFAULT_RISK_AUTO_MIN_JITTER_MS,
   type SendTransportPlan,
-} from './send-mode.ts'
+} from './send-plan.ts'
+import { AUTO_UNDO_WINDOW_MS, isAutoLevel } from '../policy/autonomy.ts'
 
 async function applySubmitHook(
   ctx: GateContext,
@@ -96,7 +96,7 @@ export async function executeAutoSendFlow(
     throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
   }
   const { saved, transportPlan } = buildAndSaveDraft(input, { allowNonOwnerWhenDowngraded: true })
-  if (transportPlan.requiresHumanApproval || transportPlan.effectiveSendMode !== 'auto-silent') {
+  if (transportPlan.requiresHumanApproval || transportPlan.level !== 'silent_auto') {
     return { executed: false, intent: saved, transportPlan }
   }
   if (saved.state === 'confirmed' || saved.state === 'unknown' || saved.state === 'denied') {
@@ -109,7 +109,7 @@ export async function executeAutoSendFlow(
     return {
       executed: false,
       intent: saved,
-      transportPlan: downgradePlanToManual(ctx, breakerDecision.reason, 'auto-silent', transportPlan),
+      transportPlan: downgradePlanToManual(ctx, breakerDecision.reason, 'silent_auto', transportPlan),
     }
   }
 
@@ -132,7 +132,7 @@ export async function executeAutoSendFlow(
     return {
       executed: false,
       intent: saved,
-      transportPlan: downgradePlanToManual(ctx, `anti_pingpong_${antiPingPong.reason}`, 'auto-silent', transportPlan),
+      transportPlan: downgradePlanToManual(ctx, `anti_pingpong_${antiPingPong.reason}`, 'silent_auto', transportPlan),
     }
   }
 
@@ -153,7 +153,7 @@ export async function executeAutoSendFlow(
       return {
         executed: false,
         intent: saved,
-        transportPlan: downgradePlanToManual(ctx, postSleepBreaker.reason, 'auto-silent', transportPlan),
+        transportPlan: downgradePlanToManual(ctx, postSleepBreaker.reason, 'silent_auto', transportPlan),
       }
     }
   }
@@ -163,7 +163,7 @@ export async function executeAutoSendFlow(
     return {
       executed: false,
       intent: saved,
-      transportPlan: downgradePlanToManual(ctx, hooked.blocked, 'auto-silent', transportPlan),
+      transportPlan: downgradePlanToManual(ctx, hooked.blocked, 'silent_auto', transportPlan),
     }
   }
   let opToSend = hooked.op
@@ -178,7 +178,7 @@ export async function executeAutoSendFlow(
         const deniedAt = ctx.nowMs()
         const denied = ctx.store.markRejectedExplicit(saved.owner, saved.idempotencyKey, deniedAt, `disclosure_rule_blocked:${labels}`)
         ctx.policyGate.recordLearningSignal({ owner: saved.owner, kind: 'draft_rejected_explicit', scopeKey: saved.contactRef ?? saved.target, payload: { idempotencyKey: saved.idempotencyKey, reason: 'disclosure_rule_blocked', labels }, nowMs: deniedAt })
-        return { executed: false, intent: denied, transportPlan: downgradePlanToManual(ctx, `disclosure_rule_blocked:${labels}`, 'auto-silent', transportPlan) }
+        return { executed: false, intent: denied, transportPlan: downgradePlanToManual(ctx, `disclosure_rule_blocked:${labels}`, 'silent_auto', transportPlan) }
       }
       if (disclosure.redacted && (opToSend.kind === 'send' || opToSend.kind === 'reply' || opToSend.kind === 'edit')) {
         opToSend = { ...opToSend, text: disclosure.redactedText }
@@ -198,7 +198,7 @@ export async function executeAutoSendFlow(
         transportPlan: downgradePlanToManual(
           ctx,
           channelRedline.reason ?? 'blocked_by_channel_redline',
-          'auto-silent',
+          'silent_auto',
           transportPlan,
         ),
       }
@@ -367,12 +367,12 @@ export async function runApproveAndSubmitFlow(
   return outcome
 }
 
-export async function tryExecuteAuto60sFlow(
+export async function tryExecuteAutoUndoFlow(
   ctx: GateContext,
   owner: string,
   key: string,
   opts: { windowMs?: number; maxWaitWithoutVisibleMs?: number } = {},
-): Promise<ExecuteAuto60sResult> {
+): Promise<ExecuteAutoUndoResult> {
   if (ctx.store.isStopped(owner)) {
     throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
   }
@@ -380,37 +380,32 @@ export async function tryExecuteAuto60sFlow(
   if (!intent) {
     throw new OutboundError(404, 'not_found', 'Outbound intent not found')
   }
-  if (intent.state !== 'draft' || intent.sendMode !== 'auto-60s') {
-    return { executed: false, reason: 'not_auto_60s_draft', intent }
+  if (intent.state !== 'draft' || intent.autonomy !== 'auto_undo') {
+    return { executed: false, reason: 'not_auto_undo_draft', intent }
   }
 
   const now = ctx.nowMs()
-  const windowMs = opts.windowMs ?? AUTO_60S_WINDOW_MS
-  const maxWaitWithoutVisibleMs = opts.maxWaitWithoutVisibleMs ?? AUTO_60S_WINDOW_MS
+  const windowMs = opts.windowMs ?? AUTO_UNDO_WINDOW_MS
+  const maxWaitWithoutVisibleMs = opts.maxWaitWithoutVisibleMs ?? AUTO_UNDO_WINDOW_MS
   const scopeChain = buildScopeChain({
     target: intent.target,
     contactRef: intent.contactRef,
     category: intent.category,
     sendChannel: intent.sendChannel,
   })
-  const allowAuto60s = ctx.policyGate?.resolveDials(owner, scopeChain).allowAuto60s.value ?? false
-  if (!allowAuto60s) {
-    const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, 'auto_60s_disabled', now)
-    return { executed: false, reason: 'auto_60s_disabled', intent: downgraded }
-  }
   if (intent.redLines.length > 0) {
-    const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, 'red_line_requires_owner_confirmation', now)
+    const downgraded = ctx.store.downgradeToAsk(owner, key, 'red_line_requires_owner_confirmation', now)
     return { executed: false, reason: 'red_line_requires_owner_confirmation', intent: downgraded }
   }
   if (isLinkedDraftStale(ctx, intent, intent.draftRevision, now) || await isKnowledgeStale(ctx.knowledgeRevisionProvider, intent)) {
-    const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, 'stale_knowledge', now)
+    const downgraded = ctx.store.downgradeToAsk(owner, key, 'stale_knowledge', now)
     return { executed: false, reason: 'stale_knowledge', intent: downgraded }
   }
 
   if (intent.visibleAt == null) {
     if (now - intent.createdAt >= maxWaitWithoutVisibleMs) {
-      const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, 'visibility_window_missed_fallback_default', now)
-      return { executed: false, reason: 'visibility_window_missed_fallback_default', intent: downgraded }
+      const downgraded = ctx.store.downgradeToAsk(owner, key, 'visibility_window_missed_fallback_ask', now)
+      return { executed: false, reason: 'visibility_window_missed_fallback_ask', intent: downgraded }
     }
     return { executed: false, reason: 'awaiting_visible_at', intent }
   }
@@ -422,7 +417,7 @@ export async function tryExecuteAuto60sFlow(
 
   const breakerDecision = ctx.breaker.canAutoSend(owner, intent.target, now)
   if (!breakerDecision.allowed) {
-    const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, breakerDecision.reason, now)
+    const downgraded = ctx.store.downgradeToAsk(owner, key, breakerDecision.reason, now)
     return { executed: false, reason: breakerDecision.reason, intent: downgraded }
   }
 
@@ -431,7 +426,7 @@ export async function tryExecuteAuto60sFlow(
   if (ctx.policyGate && rawText.length > 0) {
     const disclosure = ctx.policyGate.checkDisclosureRules(owner, rawText, scopeChain)
     if (disclosure.blocked) {
-      const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, 'disclosure_rule_blocked', now)
+      const downgraded = ctx.store.downgradeToAsk(owner, key, 'disclosure_rule_blocked', now)
       return { executed: false, reason: 'disclosure_rule_blocked', intent: downgraded }
     }
     if (disclosure.redacted && (baseOp.kind === 'send' || baseOp.kind === 'reply' || baseOp.kind === 'edit')) {
@@ -441,7 +436,7 @@ export async function tryExecuteAuto60sFlow(
 
   const hooked = await applySubmitHook(ctx, intent, baseOp, { disclosureScope: scopeChain })
   if (hooked.blocked !== undefined) {
-    const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, hooked.blocked, now)
+    const downgraded = ctx.store.downgradeToAsk(owner, key, hooked.blocked, now)
     return { executed: false, reason: hooked.blocked, intent: downgraded }
   }
   baseOp = hooked.op
@@ -454,7 +449,7 @@ export async function tryExecuteAuto60sFlow(
     })
     if (channelRedline?.blocked || (channelRedline && channelRedline.redLines.length > 0)) {
       const reason = channelRedline.reason ?? 'blocked_by_channel_redline'
-      const downgraded = ctx.store.downgradeSendModeToDefault(owner, key, reason, now)
+      const downgraded = ctx.store.downgradeToAsk(owner, key, reason, now)
       return { executed: false, reason, intent: downgraded }
     }
   }
@@ -489,8 +484,7 @@ export async function recoverOnStartupFlow(
 
   for (const intent of ctx.store.listIntents(owner, { state: 'submitted' })) {
     const isAutoChannel =
-      intent.sendMode === 'auto-silent'
-      || intent.sendMode === 'auto-60s'
+      (intent.autonomy !== undefined && isAutoLevel(intent.autonomy))
       || (intent.sendChannel !== undefined && (
         intent.sendChannel === defaultAutoChannel(ctx)
         || intent.sendChannel === ctx.channelRouter?.getDefaults().riskAutoChannel

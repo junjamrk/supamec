@@ -3,7 +3,7 @@ import test from 'node:test'
 import { formatRef, type Change } from '../../domain.ts'
 import { CardRouter } from '../../derive/card-router.ts'
 import { PerceptionEngine } from '../../perception/engine.ts'
-import { AmbientJudge } from '../../proactivity/ambient-judge.ts'
+import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
 import { Store } from '../../storage/store.ts'
 
 test('an archived source is segmented, recognized, judged and disposed before attention sees its situation', async t => {
@@ -22,7 +22,7 @@ test('an archived source is segmented, recognized, judged and disposed before at
   const archived = store.archive.forProjection(id, { connector: 'fixture', sessionOwner: member })
   assert.ok(archived)
   const order: string[] = []
-  const ambient = new AmbientJudge(store.rawDb, { quiescenceMs: 0, maxBatchSize: 1, judge: () => {
+  const ambient = new AmbientEngagement(store.rawDb, { quiescenceMs: 0, maxBatchSize: 1, judge: () => {
     order.push('judge')
     return { engage: false, reason: 'no evidence', triggerEventId: null }
   } })
@@ -42,15 +42,15 @@ test('an archived source is segmented, recognized, judged and disposed before at
     order.push('dispose')
     return dispose(...args)
   })
-  const attend = engine.attention.evaluateAssimilation.bind(engine.attention)
-  t.mock.method(engine.attention, 'evaluateAssimilation', (...args: Parameters<typeof attend>) => {
-    order.push('attention')
-    return attend(...args)
+  const commit = engine.graph.commitPreparedEpisode.bind(engine.graph)
+  t.mock.method(engine.graph, 'commitPreparedEpisode', (...args: Parameters<typeof commit>) => {
+    order.push('commit')
+    return commit(...args)
   })
   const result = await engine.ingest({ kind: 'chat', owner: 'owner', eventId: id, streamId: stream,
     timestampMs: at, text, audienceScope: 'group:release', senderId: sender, senderKind: 'bot', isSelf: false }, {
     immediateFlush: true, sourceFrame: { owner: 'owner', row: archived, receivedAt: at, cards, ambient },
   })
-  assert.deepEqual(order, ['segment','recognize','judge','dispose','attention'])
+  assert.deepEqual(order, ['segment','recognize','judge','dispose','commit'])
   assert.equal(result.assimilatedSituations.length, 1)
 })

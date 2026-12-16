@@ -15,7 +15,7 @@ import { VirtualClock } from '../clock.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { MemoryRouter } from '../knowledge/memory/router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { AhoCorasickMatcher, scanOutboundDrift } from '../outbound/drift-guard.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
@@ -250,7 +250,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
 
     await bridge.recordPresence({ owner: 'owner1', frontApp: 'Cursor', focusMode: 'deep_work', timestampMs: now })
 
-    // 4a. Non-boss group peer using "尽快" must NOT spoof L4_interrupt / bypass DEEP_FLOW
+    // 4a. Non-boss group peer using "尽快" must NOT spoof an interrupt / bypass DEEP_FLOW
     const spoofRes = await bridge.ingestInboundChange({
       source: 'feishu-cli',
       at: now + 1000,
@@ -276,8 +276,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
         },
       },
     })
-    assert.equal(spoofRes.p0BreakthroughIds.length, 0, 'Non-boss casual group message must NOT break through DEEP_FLOW')
-    assert.notEqual(spoofRes.emittedProposals[0]?.level, 'L4_interrupt')
+    assert.equal(spoofRes.interruptedLoopIds.length, 0, 'Non-boss casual group message must NOT break through DEEP_FLOW')
 
     // 4b. Non-boss automated P0 production alert (isP0: true) MUST break through DEEP_FLOW
     const prodP0Res = await bridge.ingestInboundChange({
@@ -297,7 +296,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '[P0 Alert] Payment gateway 5xx > 30%' }] }] },
       },
     })
-    assert.equal(prodP0Res.p0BreakthroughIds.length, 1, 'Genuine P0 production alert must break through DEEP_FLOW')
+    assert.equal(prodP0Res.interruptedLoopIds.length, 1, 'Genuine P0 production alert must break through DEEP_FLOW')
 
     // 4c. Non-urgent Boss DM ("Lunch?") must NOT break through DEEP_FLOW as Boss urgent DM
     const bossCasualRes = await bridge.ingestInboundChange({
@@ -317,7 +316,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '帮我看看中午去哪里吃饭？' }] }] },
       },
     })
-    assert.equal(bossCasualRes.p0BreakthroughIds.length, 0, 'Non-urgent Boss DM must NOT bypass DEEP_FLOW')
+    assert.equal(bossCasualRes.interruptedLoopIds.length, 0, 'Non-urgent Boss DM must NOT bypass DEEP_FLOW')
 
     // 4d. Screen locked while frontApp is SupaMec must NOT fire window_focus_5s
     await bridge.recordPresence({ owner: 'owner1', frontApp: 'SupaMec', locked: true, timestampMs: now + 4000 })

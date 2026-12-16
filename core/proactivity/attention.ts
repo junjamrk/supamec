@@ -1,9 +1,6 @@
 import { readKnownPerson } from '../knowledge/person-identity.ts'
-import { attentionProposalSql } from '../storage/migrations/050-attention.ts'
-import type { GraphAssimilationEvent } from '../perception/graph/situation-graph.ts'
-import type { ProactiveKind, ProactiveLevel, ProactiveProposal, WorkflowStateKind } from '../perception/types.ts'
-import { AttentionProposals, proposalDedupeKey } from './attention-proposals.ts'
-import { collectPerceptionThoughts, type CandidateThought } from './perception-thoughts.ts'
+import type { WorkflowStateKind } from '../perception/types.ts'
+import type { UrgentLoop } from '../perception/urgent-loops.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -35,6 +32,7 @@ import {
   type PresenceSnapshot,
   type PresenceSnapshotInput,
 } from './attention-math.ts'
+import { hostTimeZone } from '../clock.ts'
 
 export {
   DEFAULT_CALIBRATION_DAYS,
@@ -61,6 +59,11 @@ export type {
 export interface AttentionEngineConfig {
   suppressPerceptionInterrupt?: (owner: string, scope: string, ref: string, isP0: boolean, now: number) => string | undefined
   urgentCategories?: () => readonly string[]
+  /**
+   * The owner's initiative dial (0–4) for a scope: the notification axis of the policy engine, next to
+   * the autonomy levels that govern actions. 0 lets only P0 through; 1 drops everything else one step.
+   */
+  initiativeFor?: (owner: string, scopeKey: string | undefined) => number
   timeZone?: string
   workdayWindow?: string
   p0OnlyOutsideActiveHours?: boolean
@@ -154,10 +157,8 @@ export interface CoalescedDigestSummary {
 
 export class AttentionEngine {
   private readonly suppressPerceptionInterrupt?: AttentionEngineConfig['suppressPerceptionInterrupt']
-  private readonly proposals: AttentionProposals
-  private readonly proposalListeners = new Set<(proposal: ProactiveProposal) => void>()
-
   private readonly urgentCategories?: () => readonly string[]
+  private readonly initiativeFor?: AttentionEngineConfig['initiativeFor']
   private readonly db: DatabaseSync
   private readonly config: Required<
     Pick<
@@ -182,13 +183,12 @@ export class AttentionEngine {
 
   constructor(db: DatabaseSync, config: AttentionEngineConfig = {}) {
     this.urgentCategories = config.urgentCategories
+    this.initiativeFor = config.initiativeFor
     this.db = db
-    db.exec(attentionProposalSql)
-    this.proposals = new AttentionProposals(db)
     this.suppressPerceptionInterrupt = config.suppressPerceptionInterrupt
     this.nowMs = config.nowMs ?? (() => Date.now())
     this.config = {
-      timeZone: config.timeZone ?? 'Asia/Shanghai',
+      timeZone: config.timeZone ?? hostTimeZone(),
       workdayWindow: config.workdayWindow ?? '09:00-21:00',
       p0OnlyOutsideActiveHours: config.p0OnlyOutsideActiveHours ?? false,
       interruptPerWorkday: config.interruptPerWorkday ?? DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
@@ -215,8 +215,10 @@ export class AttentionEngine {
     if (input.isBot) return 0
     if (typeof input.vipWeight === 'number' && Number.isFinite(input.vipWeight) && input.vipWeight >= 0) return input.vipWeight
     if (input.senderId && this.hasTable('kb_people_v2')) {
+      // Directory-projected people carry the neutral weight 1 and defer to the source's own signals.
       const person = readKnownPerson(this.db, owner, input.senderId, input.accountId)
-      if (person && Number.isFinite(person.vip_weight)) return Number(person.vip_weight)
+      const weight = Number(person?.vip_weight)
+      if (person && Number.isFinite(weight) && weight !== 1) return weight
     }
     if (input.isBoss || (input.senderId !== undefined && this.bossIds.has(input.senderId))) return 3
     if (input.isVip || (input.senderId !== undefined && this.vipIds.has(input.senderId))) return 2
@@ -275,7 +277,7 @@ export class AttentionEngine {
 
   getFeedbackPosterior(
     owner: string,
-    opts: { category?: string; senderId?: string; appContext?: string; priorAlpha?: number; priorBeta?: number; excludeProposalFeedback?: boolean; cutoffMs?: number; nowMs?: number } = {},
+    opts: { category?: string; senderId?: string; appContext?: string; priorAlpha?: number; priorBeta?: number; cutoffMs?: number; nowMs?: number } = {},
   ): AttentionFeedbackPosterior {
     this.ensureAttentionFeedbackTable()
     const now = opts.nowMs ?? this.nowMs()
@@ -286,9 +288,8 @@ export class AttentionEngine {
       SELECT COUNT(*) AS total, COALESCE(SUM(positive), 0) AS positive
       FROM attention_feedback
       WHERE owner = ? AND (? IS NULL OR category = ?) AND (? IS NULL OR sender_id = ?) AND (? IS NULL OR app_context = ?)
-        AND (? = 0 OR action NOT IN ('proposal_accepted','proposal_edited','proposal_fast_dismissed','proposal_unattended_expired'))
         AND created_at >= ? AND created_at <= ?
-    `).get(owner, opts.category ?? null, opts.category ?? null, opts.senderId ?? null, opts.senderId ?? null, opts.appContext ?? null, opts.appContext ?? null, Number(Boolean(opts.excludeProposalFeedback)), cutoff, now) as { total?: number; positive?: number } | undefined
+    `).get(owner, opts.category ?? null, opts.category ?? null, opts.senderId ?? null, opts.senderId ?? null, opts.appContext ?? null, opts.appContext ?? null, cutoff, now) as { total?: number; positive?: number } | undefined
     const total = Number(row?.total ?? 0)
     const positive = Number(row?.positive ?? 0)
     const alpha = priorAlpha + positive
@@ -444,151 +445,40 @@ export class AttentionEngine {
     return { day, totalCount: entries.length, byScope: [...grouped.values()].map((g) => ({ ...g, reasons: [...g.reasons] })), entries }
   }
 
-  evaluateAssimilation(
-    ev: GraphAssimilationEvent,
-    workflowState: WorkflowStateKind,
-    nowMs: number,
-  ): { emitted: ProactiveProposal[]; cancelledProposalIds: string[] } {
-    const cancelledProposalIds: string[] = []
-
-    // 1. Out-of-Band Cancellation FIRST! If any loop in this situation was fulfilled, self-healed,
-    //    peer-claimed, or ball-flipped to counterparty, immediately cancel pending nudges/interrupts!
-    if (
-      ev.loopMutations.resolvedLoops.length > 0 ||
-      ev.loopMutations.peerClaimedLoops.length > 0 ||
-      ev.loopMutations.flippedToWaitingLoops.length > 0
-    ) {
-      const reason =
-        ev.loopMutations.resolvedLoops[0]?.resolution ??
-        (ev.loopMutations.peerClaimedLoops.length > 0 ? 'peer_claimed_in_subthread' : 'ball_flipped_to_counterparty')
-      const changed = [...ev.loopMutations.resolvedLoops, ...ev.loopMutations.peerClaimedLoops, ...ev.loopMutations.flippedToWaitingLoops]
-      cancelledProposalIds.push(...this.cancelActiveProposalsForSituation(ev.situation.owner, ev.situation.situationId, reason, nowMs,
-        { evidence: changed.map(loop => loop.sourceRef) }))
+  /**
+   * Decides how a loop the owner must act on reaches them: an interrupt when budget, calibration and presence
+   * allow it, otherwise the coalesced digest. Deep flow and meetings hold everything but P0 for the digest.
+   */
+  routeUrgentLoop(urgent: UrgentLoop, workflowState: WorkflowStateKind): 'interrupt' | 'digest' | 'silent' {
+    const { loop, isP0, atMs } = urgent
+    const scopeKey = loop.situationId ?? loop.streamId
+    const title = `[${loop.priority}] ${loop.title.slice(0, 60)}`
+    const decision = this.evaluate({
+      owner: loop.owner, category: 'urgent_obligation_interrupt', intent: 'decision', ref: loop.loopId, title, scopeKey,
+      confidence: urgent.confidence, now: atMs, isP0, ...(isP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
+    }, { recordLedger: false })
+    const held = !isP0 && (workflowState === 'DEEP_FLOW' || workflowState === 'IN_MEETING') ? workflowState : undefined
+    const suppressed = held ?? (decision.channel === 'interrupt'
+      ? this.suppressPerceptionInterrupt?.(loop.owner, scopeKey, loop.loopId, isP0, atMs) : undefined)
+    if (decision.channel === 'interrupt' && !suppressed) {
+      this.recordInterrupt(loop.owner, { scopeKey, score: decision.score, delivery: decision.delivery, isP0, ref: loop.loopId, title, nowMs: atMs })
+      return 'interrupt'
     }
-
-    const candidates = collectPerceptionThoughts(ev, nowMs)
-    const emitted: ProactiveProposal[] = []
-    for (const thought of candidates) {
-      const prop = this.considerThought(thought, workflowState, ev.confidence)
-      if (prop) emitted.push(prop)
-    }
-    return { emitted, cancelledProposalIds }
+    if (!suppressed && decision.channel !== 'digest' && !decision.wouldInterrupt) return 'silent'
+    this.recordCoalescedDigest(loop.owner, { scopeKey, channel: 'digest', score: decision.score, ref: loop.loopId, title,
+      reasons: suppressed ? [...decision.reasons, suppressed] : decision.reasons, nowMs: atMs })
+    return 'digest'
   }
 
-  emitWorkflowBoundaryProposal(input: {
-    owner: string
-    situationId: string | null
-    workflowState: WorkflowStateKind
-    contextKey: string | null
-    summaryTitle: string
-    rationale: string
-    evidenceRefs: string[]
-    nowMs: number
-  }): ProactiveProposal | null {
-    const kind: ProactiveKind =
-      input.workflowState === 'STUCK_THRASHING' ? 'stuck_thrashing_assist' : 'jit_context_surfacing'
-    return this.considerThought(
-      {
-        owner: input.owner,
-        situationId: input.situationId,
-        kind,
-        title: input.summaryTitle,
-        rationale: input.rationale,
-        suggestedDraft: null,
-        targetAudienceScope: 'local_private',
-        evidenceRefs: input.evidenceRefs,
-        softEdgeTainted: false,
-        redlineFlags: [],
-        relevance: 4.3,
-        informationGap: 4.5,
-        urgencyImpact: 3.4,
-        isStrictP0: false,
-        timestampMs: input.nowMs,
-      },
-      input.workflowState,
-    )
+  /** Something left unanswered only counts as ignored if the owner was at the Mac to see it (Priority Inbox rule). */
+  ownerWasActive(owner: string, nowMs: number = this.nowMs()): boolean {
+    const state = this.getLatestPresenceSnapshot(owner)
+    if (!state || state.updatedAt <= 0) return false
+    const ageMs = nowMs - state.updatedAt
+    return ageMs >= 0 && ageMs <= this.config.macHeartbeatStaleSeconds * 1000 && !state.locked && state.idleSeconds < this.config.macIdleSeconds
   }
 
-
-  private considerThought(thought: CandidateThought, workflowState: WorkflowStateKind, confidence = 1): ProactiveProposal | null {
-    const imScore = Number((0.38 * thought.relevance + 0.37 * thought.informationGap + 0.25 * thought.urgencyImpact).toFixed(3))
-    if (!thought.isStrictP0 && imScore < 3.15) return null
-    const boundary = thought.kind === 'jit_context_surfacing' || thought.kind === 'stuck_thrashing_assist'
-    const key = proposalDedupeKey(thought.situationId, thought.kind, thought.evidenceRefs, thought.timestampMs)
-    const saved = this.proposals.atomic(() => {
-      if (this.proposals.hasSeen(thought.owner, key)) return null
-      const prior = this.proposals.getOrInitPosterior(thought.owner, thought.kind, thought.timestampMs)
-      if (!thought.isStrictP0 && prior.cooldownUntil > thought.timestampMs) return null
-      const id = 'prp_' + randomUUID().replaceAll('-', '').slice(0, 16)
-      const deferred = !thought.isStrictP0 && (workflowState === 'DEEP_FLOW' || workflowState === 'IN_MEETING')
-      const decision = this.evaluate({
-        owner: thought.owner, category: thought.kind, intent: 'decision', ref: id, title: thought.title,
-        scopeKey: thought.situationId ?? thought.kind, confidence, now: thought.timestampMs,
-        isP0: thought.isStrictP0, ...(thought.isStrictP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
-      }, { recordLedger: false, patternPrior: prior })
-      if (deferred || decision.channel === 'interrupt') {
-        const reason = deferred ? workflowState : this.suppressPerceptionInterrupt?.(thought.owner, thought.situationId ?? thought.kind, id, thought.isStrictP0, thought.timestampMs)
-        if (reason) { decision.channel = 'digest'; decision.reasons.push(reason) }
-      }
-      let level: ProactiveLevel = thought.suggestedDraft ? 'L2_staged_draft' : 'L1_ambient_badge'
-      if (!deferred && decision.channel === 'interrupt') level = 'L4_interrupt'
-      else if (!deferred && decision.channel === 'decide') {
-        level = boundary || thought.suggestedDraft ? 'L2_staged_draft' : 'L3_boundary_pill'
-      }
-      if (level === 'L4_interrupt') {
-        this.recordInterrupt(thought.owner, { scopeKey: thought.situationId ?? thought.kind, score: decision.score,
-          delivery: decision.delivery, isP0: thought.isStrictP0, ref: id, title: thought.title, nowMs: thought.timestampMs })
-      } else if (!deferred && (decision.channel === 'digest' || decision.wouldInterrupt)) {
-        this.recordCoalescedDigest(thought.owner, { scopeKey: thought.situationId ?? thought.kind, channel: decision.channel,
-          score: decision.score, ref: id, title: thought.title, reasons: decision.reasons, nowMs: thought.timestampMs })
-      }
-      return { proposal: this.proposals.save(thought, workflowState, level, imScore, decision, id, key, deferred), deferred }
-    })
-    if (saved && !saved.deferred) for (const notify of this.proposalListeners) notify(saved.proposal)
-    return saved?.proposal ?? null
-  }
-
-  onProposal(listener: (proposal: ProactiveProposal) => void): () => void {
-    this.proposalListeners.add(listener)
-    return () => { this.proposalListeners.delete(listener) }
-  }
-
-  cancelActiveProposalsForSituation(...args: Parameters<AttentionProposals['cancelActiveProposalsForSituation']>): string[] {
-    return this.proposals.cancelActiveProposalsForSituation(...args)
-  }
-
-  recordProposalFeedback(input: Parameters<AttentionProposals['applyFeedback']>[0] & { category?: string; senderId?: string; appContext?: string }): void {
-    this.proposals.atomic(() => {
-      if (this.proposals.applyFeedback(input)) this.recordCalibrationSample(input.owner, input.outcome === 'proposal_accepted', {
-        scopeKey: input.proposalId, ref: input.proposalId, category: input.category ?? 'proactive_proposal',
-        senderId: input.senderId, appContext: input.appContext, action: input.outcome, nowMs: input.nowMs,
-      })
-    })
-  }
-
-  getProposal(owner: string, id: string) { return this.proposals.getProposal(owner, id) }
-  listProposals(...args: Parameters<AttentionProposals['listProposals']>) { return this.proposals.listProposals(...args) }
-  deferredProposalCount(owner: string) { return this.proposals.bufferedCount(owner) }
-
-  proposalDisposition(owner: string, proposals: readonly ProactiveProposal[]) {
-    return {
-      bufferedCount: proposals.filter(p => this.proposals.isDeferred(owner, p.proposalId)).length,
-      p0BreakthroughIds: proposals.filter(p => p.level === 'L4_interrupt' && p.kind === 'urgent_obligation_interrupt').map(p => p.proposalId),
-    }
-  }
-
-  releaseDeferredProposals(owner: string, boundary: string, nowMs: number): ProactiveProposal[] {
-    return this.proposals.atomic(() => {
-      const proposals = this.proposals.release(owner)
-      for (const p of proposals) this.recordCoalescedDigest(owner, {
-        scopeKey: p.situationId ?? boundary, channel: 'digest', score: p.netUtility, title: p.title,
-        ref: p.proposalId, reasons: ['release_boundary:' + boundary], nowMs,
-      })
-      return proposals
-    })
-  }
-
-  evaluate(input: AttentionInput, opts: { recordLedger?: boolean; enforceCalibration?: boolean; patternPrior?: { alpha: number; beta: number } } = {}): AttentionDecision {
+  evaluate(input: AttentionInput, opts: { recordLedger?: boolean; enforceCalibration?: boolean } = {}): AttentionDecision {
     const now = input.now ?? this.nowMs()
     const isBossUrgentDm = Boolean(
       input.isBoss === true && (
@@ -607,7 +497,6 @@ export class AttentionEngine {
     const score = Number(baseScore.toFixed(4))
 
     const posterior = this.getFeedbackPosterior(input.owner, {
-      priorAlpha: opts.patternPrior?.alpha, priorBeta: opts.patternPrior?.beta, excludeProposalFeedback: Boolean(opts.patternPrior),
       ...(input.category ? { category: input.category } : {}),
       ...(input.senderId ? { senderId: input.senderId } : {}),
       ...(input.appContext ? { appContext: input.appContext } : {}),
@@ -638,6 +527,14 @@ export class AttentionEngine {
       const prev = channel
       channel = demoteChannel(channel, input.demoteSteps)
       if (prev !== channel) reasons.push(`策略降权（-${input.demoteSteps} 档）`)
+    }
+    const initiative = isP0 ? undefined : this.initiativeFor?.(ownerOrFallback(input.owner), input.scopeKey)
+    if (initiative === 0 && channel !== 'silent' && channel !== 'digest') {
+      suppressedBy.push('initiative_quiet'); channel = 'digest'; reasons.push('主动性为 0：只放行 P0，其余归入摘要')
+    } else if (initiative === 1) {
+      const prev = channel
+      channel = demoteChannel(channel, 1)
+      if (prev !== channel) { suppressedBy.push('initiative_low'); reasons.push('主动性为 1：非 P0 事项降一档') }
     }
     if (this.config.p0OnlyOutsideActiveHours && !this.isWithinActiveHours(now) && !isP0 && (channel === 'interrupt' || channel === 'decide')) {
       suppressedBy.push('outside_active_hours'); channel = 'digest'; reasons.push('非工作时段（仅放行 P0，其余归入摘要）')

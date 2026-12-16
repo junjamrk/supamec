@@ -87,10 +87,16 @@ export {
   type ReconcileClaimResult,
 }
 
+/**
+ * One instance per database: the Store creates it and everything that writes claims shares it, so the
+ * change listeners (graph / recall invalidation) and the learning-signal handler see every write.
+ * `ClaimsStore.open` / `openExisting` are only for tools, tests and engines that own their database.
+ */
 export class ClaimsStore extends ClaimQueries {
   readonly projectClaims: ProjectClaims
-  private readonly nowMs: () => number
+  private nowMs: () => number
   private onLearningSignal?: (signal: LearningSignalRecord) => void
+  private readonly changeListeners = new Set<(brain?: BrainKind) => void>()
   private hasOwnerClaimStmt?: ReturnType<DatabaseSync['prepare']>
   private hasPredClaimStmt?: ReturnType<DatabaseSync['prepare']>
 
@@ -99,12 +105,34 @@ export class ClaimsStore extends ClaimQueries {
     this.projectClaims = new ProjectClaims(db)
     this.nowMs = nowMs
     this.onLearningSignal = options.onLearningSignal
+    if (options.onClaimsChanged) this.changeListeners.add(options.onClaimsChanged)
     if (options.initialize !== false) ensureClaimsStoreSchema(db)
   }
 
+  /** Standalone instance for tools, tests and engines that own their database. Production code uses `Store.claims`. */
+  static open(db: DatabaseSync, nowMs?: () => number): ClaimsStore {
+    return new ClaimsStore(db, nowMs)
+  }
+
+  /** Read-only standalone access when the claims schema may not exist yet; writes belong on `Store.claims`. */
   static openExisting(db: DatabaseSync | null | undefined, nowMs?: () => number): ClaimsStore | undefined {
     if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='kb_claims'").get()) return undefined
     return new ClaimsStore(db, nowMs, { initialize: false })
+  }
+
+  /** Called on every claim write that can change the graph, with the brain it touched when known. */
+  onChange(listener: (brain?: BrainKind) => void): () => void {
+    this.changeListeners.add(listener)
+    return () => { this.changeListeners.delete(listener) }
+  }
+
+  /** The engine clock, for writes that carry no explicit timestamp. */
+  useClock(nowMs: () => number): void {
+    this.nowMs = nowMs
+  }
+
+  private notifyChanged(brain?: BrainKind): void {
+    for (const listener of this.changeListeners) listener(brain)
   }
 
   setOnLearningSignal(handler: ((signal: LearningSignalRecord) => void) | undefined): void {
@@ -165,7 +193,9 @@ export class ClaimsStore extends ClaimQueries {
   }
 
   reconcileClaim(input: ReconcileClaimInput): ReconcileClaimResult {
-    return reconcileClaimInDb(this.db, this.nowMs, work => this.withSavepoint(work), input)
+    const result = reconcileClaimInDb(this.db, this.nowMs, work => this.withSavepoint(work), input)
+    this.notifyChanged(input.brain)
+    return result
   }
 
   recordBlockedEdgeTombstone(
@@ -278,6 +308,7 @@ export class ClaimsStore extends ClaimQueries {
       SET status = 'retracted', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?, readd_blocked_until = ?
       WHERE owner = ? AND claim_id = ?
     `).run(atIso, atIso, readdBlockedUntil, owner, claimId)
+    this.notifyChanged(existing.brain)
     return this.getClaim(owner, claimId)
   }
 
@@ -300,6 +331,7 @@ export class ClaimsStore extends ClaimQueries {
         `).run(atIso, atIso, peer.claimId)
       }
       this.db.prepare("UPDATE kb_claims SET status = 'active' WHERE claim_id = ?").run(winner.claimId)
+      this.notifyChanged(winner.brain)
       return this.getClaim(owner, winner.claimId)
     })
   }

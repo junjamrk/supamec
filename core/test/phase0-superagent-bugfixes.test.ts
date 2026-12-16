@@ -7,13 +7,12 @@ import { estimateSemanticQueryUnits, IntentRouter } from '../chief/intent-router
 import { HarnessEngine } from '../harness/engine.ts'
 import { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { ModelPort } from '../ports.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { normalizeWorkspacePermission } from '../runtime/adapter.ts'
-import { buildAcpLaunchSpec } from '../runtime/acp-adapter/launch-spec.ts'
 import { Store } from '../storage/store.ts'
 
 describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
@@ -114,30 +113,6 @@ describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
     assert.equal(normalizeWorkspacePermission('read_only'), 'read_only')
     assert.equal(normalizeWorkspacePermission('ask'), 'ask')
     assert.equal(normalizeWorkspacePermission('unknown_perm'), undefined)
-
-    const tmp = mkdtempSync(join(tmpdir(), 'phase0-perm-'))
-    try {
-      const acpSpec = buildAcpLaunchSpec({
-        runtimeId: 'acp',
-        input: {
-          sessionId: 'sess_perm_1',
-          runId: 'run_perm_1',
-          cwd: tmp,
-          prompt: 'edit file',
-          sandboxTier: 'srt',
-          workspacePermission: 'workspace_write',
-        },
-        targetCmd: '/usr/bin/true',
-        targetArgs: [],
-        platform: 'darwin',
-        wrapWithSeatbelt: false,
-        binaryResolver: (bin) => (bin === 'srt' ? '/usr/local/bin/srt' : null),
-      })
-      assert.equal(acpSpec.spawnCmd, '/usr/local/bin/srt')
-      rmSync(acpSpec.tempDir, { recursive: true, force: true })
-    } finally {
-      rmSync(tmp, { recursive: true, force: true })
-    }
   })
 
   it('4. PerceptionBridge burst token bucket allows gray-zone triage during low-volume high-signal mornings', async (t) => {

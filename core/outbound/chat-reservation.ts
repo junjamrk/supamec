@@ -4,7 +4,7 @@ import { formatRef } from '../domain.ts'
 import { CorrectionError } from '../knowledge/correction.ts'
 import type { OutboundGate } from './gate.ts'
 
-const reservation = z.object({
+export const calendarReservationRequest = z.object({
   baseVersion: z.string().min(1),
   title: z.string().trim().min(1).max(200),
   startIso: z.string().datetime({ offset:true }),
@@ -15,7 +15,7 @@ const reservation = z.object({
 /** Owner confirmation binds the verified conversation revision, interval and configured calendar. */
 export async function confirmCalendarReservation(chats: ChatWorker | undefined, outbound: OutboundGate,
   owner: string, id: string, account: string, input: unknown) {
-  const body = reservation.safeParse(input)
+  const body = calendarReservationRequest.safeParse(input)
   if (!body.success) throw new CorrectionError(400,'Confirm a title, start time, duration and current obligation version')
   const item = await chats?.calendarReservation(owner,id)
   if (!item) throw new CorrectionError(404,'Chat obligation could not be verified')
@@ -29,7 +29,7 @@ export async function confirmCalendarReservation(chats: ChatWorker | undefined, 
     owner, initiatedBy:'owner', project:item.project, sourceRef:source,
     target:formatRef({platform:'calendar',tenant:'local',kind:'entity',nativeId:account}),
     grantVersion:baseVersion,
-    knowledgeRevisions:[], audience:[], sendChannel:'calendar_invite', requestedSendMode:'strict', actionKind:'business_write',
+    knowledgeRevisions:[], audience:[], sendChannel:'calendar_invite', requestedLevel:'draft', actionKind:'business_write',
     actionIntent:{channel:'calendar_invite',kind:'create_event',target:account,redLines:['commitment'],
       domainIntent:{kind:'calendar.event',channel:'calendar_invite',target:account,operation:'create',title,
         startIso:item.dueAt,endIso,attendees:[],redLines:['commitment']},

@@ -29,13 +29,10 @@ import {
 } from '../outbound/intents.ts'
 import {
   AI_CLONE_SUFFIX,
-  AUTO_SILENT_PROMOTION_THRESHOLD,
-  AUTO_SILENT_WINDOW_MS,
   DEFAULT_RISK_AUTO_MIN_JITTER_MS,
-  SendModeStore,
-  assertSendModeAllowed,
   resolveSendPolicy,
-} from '../outbound/send-mode.ts'
+} from '../outbound/send-plan.ts'
+import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS, UnifiedPolicyGate } from '../policy/gate.ts'
 import type { UserSessionConnector, WriteResult } from '../ports.ts'
 import { migrate } from '../storage/migrate.ts'
@@ -105,26 +102,26 @@ describe('outbound submit-time red lines', () => {
     const { connector, calls } = makeConnector()
     const gate = new OutboundGate({
       store: store.outbound, connector, autoSendConnector: connector, clock, hookBus, policyGate,
-      breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true }), sendModes: store.sendModes,
+      breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true }),
     })
     const draft = gate.createDraft(input)
     const approval = { ...draft, acknowledgedRedLines: true }
     await assert.rejects(gate.approveAndSubmit(OWNER, draft.idempotencyKey, approval), /large_audience/u)
 
-    for (let i = 0; i < 10; i++) gate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
-    gate.setSendModePolicy(OWNER, { contactRef: PEER_A, category: 'checkin', initiative: 'proactive', sendMode: 'auto-silent' })
+    gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'autonomyLevel', 'silent_auto')
+    gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'initiative', 2)
     const silent = await gate.executeAutoSend({ ...input, sourceRef: 'silent', contactRef: PEER_A, category: 'checkin' })
     assert.equal(silent.executed, false)
     assert.match(silent.transportPlan.downgradedReason ?? '', /large_audience/u)
 
-    policyGate.setDial(OWNER, 'owner', 'allowAuto60s', true)
-    const timed = gate.createDraft({ ...input, sourceRef: 'timed', requestedSendMode: 'auto-60s' })
+    policyGate.setDial(OWNER, 'owner', 'autonomyLevel', 'auto_undo')
+    const timed = gate.createDraft({ ...input, sourceRef: 'timed', requestedLevel: 'auto_undo' })
     gate.markVisible(OWNER, timed.idempotencyKey)
     await clock.advanceBy(61_000)
-    const elapsed = await gate.tryExecuteAuto60s(OWNER, timed.idempotencyKey)
+    const elapsed = await gate.tryExecuteAutoUndo(OWNER, timed.idempotencyKey)
     assert.equal(elapsed.executed, false)
     assert.match(elapsed.reason ?? '', /large_audience/u)
-    assert.equal(elapsed.intent.sendMode, 'default')
+    assert.equal(elapsed.intent.autonomy, 'ask')
 
     replacement = 'Internal project name'
     policyGate.upsertDisclosureRule({ owner: OWNER, pattern: 'Internal project name', label: 'private', action: 'hard_block' })
@@ -253,120 +250,38 @@ async function withHttpServer(
 }
 
 describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry', () => {
-  it('enforces Initiative x SendMode, auto-60s global ban, >=10/14d promotion, and child-session auto-* blocking', async () => {
-    await withTempDir(dir => {
-      const db = openStandaloneV2Db(join(dir, 'standalone.sqlite'))
-      try {
-        const sendModes = new SendModeStore(db)
-        const now = 1_750_000_000_000
+  it('only narrows the owner-set autonomy level: requested level, initiative off, child session, untrusted memory', () => {
+    const base = { policy: { level: 'silent_auto', initiative: 2 }, idempotencyKey: 'k', chatId: DM_CHAT_A, text: 'ping' } as const
 
-        // Global default is 'proactive' / 'default'.
-        const initial = sendModes.getPolicy(OWNER, PEER_A, 'checkin', now)
-        assert.equal(initial.initiative, 'proactive')
-        assert.equal(initial.sendMode, 'default')
-        assert.equal(initial.autoSilentEligible, false)
+    const auto = resolveSendPolicy(base)
+    assert.equal(auto.level, 'silent_auto')
+    assert.equal(auto.requiresHumanApproval, false)
 
-        // auto-60s is globally disallowed.
-        assert.throws(
-          () => assertSendModeAllowed('auto-60s'),
-          err => err instanceof OutboundError && err.status === 400 && err.code === 'invalid_state',
-        )
-        assert.throws(
-          () => sendModes.setPolicy({ owner: OWNER, contactRef: PEER_A, category: 'checkin', sendMode: 'auto-60s', at: now }),
-          err => err instanceof OutboundError && err.status === 400 && err.code === 'invalid_state',
-        )
+    // auto_undo carries the 60s undo window derived at the outbound boundary.
+    const undo = resolveSendPolicy({ ...base, requestedLevel: 'auto_undo' })
+    assert.equal(undo.level, 'auto_undo')
+    assert.equal(undo.undoWindowMs, AUTO_UNDO_WINDOW_MS)
 
-        // Cannot enable auto-silent with < 10 unmodified drafts in 14d (stale >14d and modified drafts do not count).
-        sendModes.recordPromotionEvent({
-          owner: OWNER,
-          contactRef: PEER_A,
-          category: 'checkin',
-          modified: false,
-          at: now - AUTO_SILENT_WINDOW_MS - 1_000,
-        })
-        for (let i = 0; i < 2; i += 1) {
-          sendModes.recordPromotionEvent({
-            owner: OWNER,
-            contactRef: PEER_A,
-            category: 'checkin',
-            modified: true,
-            at: now - 10_000 + i,
-          })
-        }
-        for (let i = 0; i < AUTO_SILENT_PROMOTION_THRESHOLD - 1; i += 1) {
-          sendModes.recordPromotionEvent({
-            owner: OWNER,
-            contactRef: PEER_A,
-            category: 'checkin',
-            modified: false,
-            at: now - 5_000 + i,
-          })
-        }
-        assert.equal(sendModes.countUnmodified14d(OWNER, PEER_A, 'checkin', now), 9)
-        assert.throws(
-          () => sendModes.setPolicy({ owner: OWNER, contactRef: PEER_A, category: 'checkin', initiative: 'proactive', sendMode: 'auto-silent', at: now }),
-          err => err instanceof OutboundError && err.status === 409 && err.code === 'conflict',
-        )
+    // A requested level can lower the configured one, never raise it.
+    const raised = resolveSendPolicy({ ...base, policy: { level: 'ask', initiative: 2 }, requestedLevel: 'silent_auto' })
+    assert.equal(raised.level, 'ask')
+    assert.equal(raised.requiresHumanApproval, true)
 
-        // 10th unmodified draft in trailing 14d unlocks auto-silent ONLY for (PEER_A, checkin).
-        const tenth = sendModes.recordPromotionEvent({
-          owner: OWNER,
-          contactRef: PEER_A,
-          category: 'checkin',
-          modified: false,
-          at: now,
-        })
-        assert.equal(tenth.unmodified14dCount, 10)
-        assert.equal(tenth.autoSilentEligible, true)
+    const off = resolveSendPolicy({ ...base, policy: { level: 'silent_auto', initiative: 0 } })
+    assert.equal(off.level, 'draft')
+    assert.equal(off.downgradedReason, 'initiative_off_blocks_auto_send')
 
-        const promoted = sendModes.setPolicy({
-          owner: OWNER,
-          contactRef: PEER_A,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-          at: now,
-        })
-        assert.equal(promoted.sendMode, 'auto-silent')
-        assert.equal(promoted.autoSilentEligible, true)
+    // Child session MUST NEVER inherit auto-*, capped at 'ask'.
+    const childPlan = resolveSendPolicy({ ...base, isChildSession: true, idempotencyKey: 'k-child' })
+    assert.equal(childPlan.level, 'ask')
+    assert.equal(childPlan.requiresHumanApproval, true)
+    assert.equal(childPlan.downgradedReason, 'child_session_auto_blocked')
 
-        // Unrelated category/contact remains ineligible and at 'default'.
-        assert.equal(sendModes.getPolicy(OWNER, PEER_A, 'approval', now).autoSilentEligible, false)
-        assert.equal(sendModes.getPolicy(OWNER, PEER_B, 'checkin', now).sendMode, 'default')
-
-        // strict initiative cannot combine with auto-silent.
-        assert.throws(
-          () => sendModes.setPolicy({ owner: OWNER, contactRef: PEER_A, category: 'checkin', initiative: 'strict', sendMode: 'auto-silent', at: now }),
-          err => err instanceof OutboundError && err.status === 409,
-        )
-
-        // Child session MUST NEVER inherit auto-*, capped at 'default'.
-        const childPlan = resolveSendPolicy({
-          policy: promoted,
-          isChildSession: true,
-          idempotencyKey: 'k-child',
-          chatId: DM_CHAT_A,
-          text: 'ping',
-        })
-        assert.equal(childPlan.effectiveSendMode, 'default')
-        assert.equal(childPlan.requiresHumanApproval, true)
-        assert.equal(childPlan.downgradedReason, 'child_session_auto_blocked')
-
-        // Untrusted memory trust tag downgrades auto-silent to default.
-        const untrustedPlan = resolveSendPolicy({
-          policy: promoted,
-          memoryTrustTags: ['owner_verified', 'agent_dreamed'],
-          idempotencyKey: 'k-untrusted',
-          chatId: DM_CHAT_A,
-          text: 'ping',
-        })
-        assert.equal(untrustedPlan.effectiveSendMode, 'default')
-        assert.equal(untrustedPlan.requiresHumanApproval, true)
-        assert.equal(untrustedPlan.downgradedReason, 'unverified_memory_trust')
-      } finally {
-        db.close()
-      }
-    })
+    // Untrusted memory trust tag downgrades silent_auto to ask.
+    const untrustedPlan = resolveSendPolicy({ ...base, memoryTrustTags: ['owner_verified', 'agent_dreamed'], idempotencyKey: 'k-untrusted' })
+    assert.equal(untrustedPlan.level, 'ask')
+    assert.equal(untrustedPlan.requiresHumanApproval, true)
+    assert.equal(untrustedPlan.downgradedReason, 'unverified_memory_trust')
   })
 
   it('enforces all 6 unified hard red lines R1-R6 and replyWaitStatus answered_unverified', () => {
@@ -489,7 +404,6 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           autoSendConnector: autoConn,
           clock,
           breaker,
-          sendModes: store.sendModes,
           echoRegistry: store.echoRegistry,
           sleep: async ms => {
             sleepCalls.push(ms)
@@ -497,20 +411,9 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           },
         })
 
-        // Promote (PEER_A, checkin) to auto-silent.
-        for (let i = 0; i < 10; i += 1) {
-          gate.recordPromotionEvent(OWNER, {
-            contactRef: PEER_A,
-            category: 'checkin',
-            modified: false,
-          })
-        }
-        gate.setSendModePolicy(OWNER, {
-          contactRef: PEER_A,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-        })
+        // Owner sets PEER_A to silent_auto.
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'autonomyLevel', 'silent_auto')
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'initiative', 2)
         assert.equal(gate.getAllowRiskAutoSend(OWNER), false)
 
         // 1) Default auto-silent transport: lark-cli --as user --idempotency-key + 〔AI分身〕 suffix.
@@ -559,7 +462,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           isChildSession: true,
         })
         assert.equal(childBlocked.executed, false)
-        assert.equal(childBlocked.transportPlan.effectiveSendMode, 'default')
+        assert.equal(childBlocked.transportPlan.level, 'ask')
         assert.equal(childBlocked.transportPlan.downgradedReason, 'child_session_auto_blocked')
         assert.equal(autoCalls.length, 1)
 
@@ -581,7 +484,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           category: 'checkin',
         })
         assert.equal(redLineBlocked.executed, false)
-        assert.equal(redLineBlocked.transportPlan.effectiveSendMode, 'default')
+        assert.equal(redLineBlocked.transportPlan.level, 'ask')
         assert.equal(redLineBlocked.transportPlan.downgradedReason, 'red_line_requires_owner_confirmation')
         assert.equal(autoCalls.length, 1)
 
@@ -642,16 +545,9 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(auto3Blocked.executed, false)
         assert.equal(autoCalls.length, 2)
 
-        // Promote (PEER_B, checkin) and auto-send on DM_CHAT_B cleanly.
-        for (let i = 0; i < 10; i += 1) {
-          gate.recordPromotionEvent(OWNER, { contactRef: PEER_B, category: 'checkin', modified: false })
-        }
-        gate.setSendModePolicy(OWNER, {
-          contactRef: PEER_B,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-        })
+        // Owner sets PEER_B to silent_auto and auto-sends on DM_CHAT_B cleanly.
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_B}`, 'autonomyLevel', 'silent_auto')
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_B}`, 'initiative', 2)
         const otherStreamAuto = await gate.executeAutoSend({
           owner: OWNER,
           initiatedBy: 'agent',
@@ -726,7 +622,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
     })
   })
 
-  it('tracks 4-line reply_prefix_hash and TTL in outbound_echo_registry and exposes send-mode/settings HTTP routes', async () => {
+  it('tracks 4-line reply_prefix_hash and TTL in outbound_echo_registry and exposes outbound settings HTTP routes', async () => {
     await withTempDir(async dir => {
       const store = new Store(join(dir, 'http.sqlite'))
       try {
@@ -739,7 +635,6 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           connector,
           clock,
           breaker,
-          sendModes: store.sendModes,
           echoRegistry: store.echoRegistry,
         })
 
@@ -791,7 +686,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(expiredHit.matched, false)
         assert.equal(store.echoRegistry.pruneExpired(now + 60_000), 1)
 
-        // Loopback HTTP checks for /api/send-modes, /api/outbound/settings, /api/outbound/breaker, /api/drafts.
+        // Loopback HTTP checks for /api/outbound/settings, /api/outbound/breaker, /api/drafts.
         const access: OutboundAccess = { owner: OWNER, token: 'tok-v2' }
         await withHttpServer(gate, access, async port => {
           const headers = {
@@ -799,22 +694,6 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             'x-mec-token': access.token,
             'content-type': 'application/json',
           }
-
-          const badMode = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/send-modes',
-            headers,
-            body: JSON.stringify({ contactRef: PEER_A, category: 'checkin', sendMode: 'auto-60s' }),
-          })
-          assert.equal(badMode.status, 400)
-
-          const unpromoted = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/send-modes',
-            headers,
-            body: JSON.stringify({ contactRef: PEER_A, category: 'checkin', sendMode: 'auto-silent' }),
-          })
-          assert.equal(unpromoted.status, 409)
 
           const settingsGet = await sendLoopbackRequest(port, {
             method: 'GET',
@@ -858,7 +737,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             (draftRes.json.redLines as Array<{ code: string }>).map(r => r.code),
             ['commitment'],
           )
-          assert.equal(draftRes.json.sendMode, 'default')
+          assert.equal(draftRes.json.autonomy, 'ask')
 
           const breakerGet = await sendLoopbackRequest(port, {
             method: 'GET',
@@ -937,15 +816,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         const gate = engine.outboundGate()
         assert.ok(gate)
 
-        for (let i = 0; i < 10; i += 1) {
-          gate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
-        }
-        gate.setSendModePolicy(OWNER, {
-          contactRef: PEER_A,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-        })
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'autonomyLevel', 'silent_auto')
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'initiative', 2)
 
         // 1. Live default routes to feishu-cli (lark-cli --as user --idempotency-key) + 〔AI分身〕, zero sleep.
         const cliRes = await gate.executeAutoSend({
@@ -998,15 +870,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.ok(sleepSpy[0]! >= DEFAULT_RISK_AUTO_MIN_JITTER_MS)
 
         // 3. Stop triggered during larkx jitter sleep aborts BEFORE write!
-        for (let i = 0; i < 10; i += 1) {
-          gate.recordPromotionEvent(OWNER, { contactRef: PEER_B, category: 'checkin', modified: false })
-        }
-        gate.setSendModePolicy(OWNER, {
-          contactRef: PEER_B,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-        })
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_B}`, 'autonomyLevel', 'silent_auto')
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_B}`, 'initiative', 2)
         stopDuringSleep = true
         await assert.rejects(
           gate.executeAutoSend({
@@ -1060,15 +925,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
       await obsEngine.start()
       try {
         const obsGate = obsEngine.outboundGate()!
-        for (let i = 0; i < 10; i += 1) {
-          obsGate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
-        }
-        obsGate.setSendModePolicy(OWNER, {
-          contactRef: PEER_A,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-        })
+        obsGate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'autonomyLevel', 'silent_auto')
+        obsGate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'initiative', 2)
         const obsRes = await obsGate.executeAutoSend({
           owner: OWNER,
           initiatedBy: 'agent',
@@ -1097,7 +955,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
   it('rejects NaN / non-finite requestedJitterMs bypasses in resolveSendPolicy and executeAutoSend', async () => {
     for (const badJitter of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -500, 0]) {
       const plan = resolveSendPolicy({
-        policy: { initiative: 'proactive', sendMode: 'auto-silent', autoSilentEligible: true },
+        policy: { level: 'silent_auto', initiative: 2 },
         allowRiskAutoSend: true,
         requestedJitterMs: badJitter,
         idempotencyKey: 'k-nan',
@@ -1123,20 +981,12 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           autoSendConnector: autoConn,
           clock,
           breaker,
-          sendModes: store.sendModes,
           echoRegistry: store.echoRegistry,
           sleep: async ms => { sleepCalls.push(ms) },
         })
 
-        for (let i = 0; i < 10; i += 1) {
-          gate.recordPromotionEvent(OWNER, { contactRef: PEER_A, category: 'checkin', modified: false })
-        }
-        gate.setSendModePolicy(OWNER, {
-          contactRef: PEER_A,
-          category: 'checkin',
-          initiative: 'proactive',
-          sendMode: 'auto-silent',
-        })
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'autonomyLevel', 'silent_auto')
+        gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'initiative', 2)
         gate.setAllowRiskAutoSend(OWNER, true)
 
         const res = await gate.executeAutoSend({
@@ -1168,7 +1018,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
     })
   })
 
-  it('M1-B: UnifiedPolicyGate sparse inheritance, Tool Gate precedence, 30m expiration, promotion proposals, 3-rejection demotion, and auto-60s visible_at + HTTP endpoints', async () => {
+  it('M1-B: UnifiedPolicyGate sparse inheritance, Tool Gate precedence, 30m expiration, no auto-promotion, 3-rejection demotion, and auto_undo visible_at + HTTP endpoints', async () => {
     await withTempDir(async dir => {
       const db = openStandaloneV2Db(join(dir, 'policy-v3.sqlite'))
       try {
@@ -1191,25 +1041,23 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
 
         // 1) Cold-start defaults & sparse inheritance
         const cold = policyGate.resolveDials(OWNER, ['session:s1', 'contact:peer1', 'channel:larkx_manual'])
-        assert.equal(cold.sendMode.value, 'default')
-        assert.equal(cold.sendMode.source, 'factory')
+        assert.equal(cold.autonomyLevel.value, 'ask')
+        assert.equal(cold.autonomyLevel.source, 'factory')
         assert.equal(cold.initiative.value, 3)
         assert.equal(cold.initiative.source, 'factory')
-        assert.equal(cold.allowAuto60s.value, false)
-        assert.equal(cold.allowAuto60s.source, 'factory')
 
         policyGate.setDial(OWNER, 'owner', 'initiative', 2)
-        policyGate.setDial(OWNER, 'contact:peer1', 'sendMode', 'strict')
+        policyGate.setDial(OWNER, 'contact:peer1', 'autonomyLevel', 'observe')
         const sparse = policyGate.resolveDials(OWNER, ['session:s1', 'contact:peer1', 'channel:larkx_manual'])
-        assert.equal(sparse.sendMode.value, 'strict')
-        assert.equal(sparse.sendMode.source, 'contact:peer1')
+        assert.equal(sparse.autonomyLevel.value, 'observe')
+        assert.equal(sparse.autonomyLevel.source, 'contact:peer1')
         assert.equal(sparse.initiative.value, 2)
         assert.equal(sparse.initiative.source, 'owner')
-        assert.equal(sparse.allowAuto60s.value, false)
-        assert.equal(sparse.allowAuto60s.source, 'factory')
+        // Legacy send-mode tokens are not accepted as levels.
+        assert.throws(() => policyGate.setDial(OWNER, 'contact:peer1', 'autonomyLevel', 'auto-silent'))
 
-        assert.equal(policyGate.resetDial(OWNER, 'contact:peer1', 'sendMode'), true)
-        assert.equal(policyGate.resolveDials(OWNER, ['contact:peer1']).sendMode.source, 'factory')
+        assert.equal(policyGate.resetDial(OWNER, 'contact:peer1', 'autonomyLevel'), true)
+        assert.equal(policyGate.resolveDials(OWNER, ['contact:peer1']).autonomyLevel.source, 'factory')
 
         // 2) Deterministic Tool Gate precedence:
         // deny > R1-R6 > taint narrowing > site > tool > connector > category > require_approval > always_allow
@@ -1234,8 +1082,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         const reqBeatsAllow = policyGate.evaluateToolCall({ owner: OWNER, tool: 'read_file' })
         assert.equal(reqBeatsAllow.decision, 'require_approval')
 
-        // taint narrowing forces auto-silent -> default and requires approval
-        policyGate.setDial(OWNER, 'owner', 'sendMode', 'auto-silent')
+        // taint narrowing forces silent_auto -> ask and requires approval
+        policyGate.setDial(OWNER, 'owner', 'autonomyLevel', 'silent_auto')
         const tainted = policyGate.evaluateToolCall({
           owner: OWNER,
           tool: 'safe_read',
@@ -1243,7 +1091,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         })
         assert.equal(tainted.decision, 'require_approval')
         assert.equal(tainted.taintNarrowed, true)
-        assert.equal(tainted.effectiveSendMode, 'default')
+        assert.equal(tainted.effectiveLevel, 'ask')
 
         // R1-R6 redline cannot be bypassed
         const redlineTool = policyGate.evaluateToolCall({
@@ -1268,8 +1116,8 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(batch.decision, 'deny')
         assert.equal(batch.strictestIndex, 1)
 
-        // reset owner sendMode back to default
-        policyGate.resetDial(OWNER, 'owner', 'sendMode')
+        // reset the owner level back to the factory default
+        policyGate.resetDial(OWNER, 'owner', 'autonomyLevel')
 
         // 3) Unattended 30m expiration (excluded from explicit rejection count & demotion)
         const expDraft = gate.createDraft({
@@ -1323,7 +1171,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(demotionAudit[0]!.payload.previousLevel, 1)
         assert.equal(demotionAudit[0]!.payload.nextLevel, 0)
 
-        // 5) Promotion proposal (>=10 unmodified in 14d, >=9/10 last adopted, 0 redlines -> propose-only)
+        // 5) Clean approvals never raise the level: only the owner sets it
         for (let i = 1; i <= 10; i += 1) {
           await clock.advanceBy(1_000)
           const d = gate.createDraft({
@@ -1348,18 +1196,10 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             grantVersion: 'g1',
           })
         }
-        // Propose-only: sendMode stays 'default' until human confirms!
-        assert.equal(policyGate.resolveDials(OWNER, ['scope:promo']).sendMode.value, 'default')
-        const openProposals = policyGate.listLearningProposals(OWNER, {
-          status: 'open',
-          kind: 'send_mode_promotion',
-          scopeKey: 'scope:promo',
-        })
-        assert.equal(openProposals.length, 1)
-        policyGate.confirmLearningProposal(OWNER, openProposals[0]!.proposalId)
-        assert.equal(policyGate.resolveDials(OWNER, ['scope:promo']).sendMode.value, 'auto-silent')
+        assert.equal(policyGate.resolveDials(OWNER, ['scope:promo']).autonomyLevel.value, 'ask')
+        assert.equal(policyGate.listLearningProposals(OWNER, { status: 'open', scopeKey: 'scope:promo' }).length, 0)
 
-        // 6) auto-60s via HTTP /api/policy/dials + POST /api/outbound/:id/visible + fallback to default if missed
+        // 6) auto_undo via HTTP /api/policy/dials + POST /api/outbound/:id/visible + fallback to ask if missed
         const access: OutboundAccess = { owner: OWNER, token: 'tok-v3-http' }
         await withHttpServer(gate, access, async port => {
           const headers = {
@@ -1368,12 +1208,12 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             'content-type': 'application/json',
           }
 
-          // Enable allowAuto60s + auto-60s at owner scope via PUT /api/policy/dials
+          // Owner sets auto_undo at owner scope via PUT /api/policy/dials
           const setAllow = await sendLoopbackRequest(port, {
             method: 'PUT',
             path: '/api/policy/dials',
             headers,
-            body: JSON.stringify({ scopeKey: 'owner', field: 'allowAuto60s', value: true }),
+            body: JSON.stringify({ scopeKey: 'owner', field: 'autonomyLevel', value: 'auto_undo' }),
           })
           assert.equal(setAllow.status, 200)
 
@@ -1383,9 +1223,9 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             headers: { host: `127.0.0.1:${port}`, 'x-mec-token': access.token },
           })
           assert.equal(getDials.status, 200)
-          assert.equal(((getDials.json.resolved as Record<string, { value: unknown }>).allowAuto60s)?.value, true)
+          assert.equal(((getDials.json.resolved as Record<string, { value: unknown }>).autonomyLevel)?.value, 'auto_undo')
 
-          // Draft with auto-60s + no red lines
+          // Draft with auto_undo + no red lines
           const draft60 = gate.createDraft({
             owner: OWNER,
             initiatedBy: 'agent',
@@ -1399,13 +1239,13 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             grantVersion: 'g1',
             provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
             ownerHasSentToTarget: true,
-            requestedSendMode: 'auto-60s',
+            requestedLevel: 'auto_undo',
           })
-          assert.equal(draft60.sendMode, 'auto-60s')
+          assert.equal(draft60.autonomy, 'auto_undo')
           assert.equal(draft60.visibleAt ?? null, null)
 
-          // Before visible_at is reported, tryExecuteAuto60s does not send
-          const beforeVis = await gate.tryExecuteAuto60s(OWNER, draft60.idempotencyKey)
+          // Before visible_at is reported, tryExecuteAutoUndo does not send
+          const beforeVis = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
           assert.equal(beforeVis.executed, false)
           assert.equal(beforeVis.reason, 'awaiting_visible_at')
           assert.equal(autoCalls.length, 0)
@@ -1422,20 +1262,20 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
 
           // Immediately after visible_at: undo window is active
           await clock.advanceBy(30_000)
-          const midWindow = await gate.tryExecuteAuto60s(OWNER, draft60.idempotencyKey)
+          const midWindow = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
           assert.equal(midWindow.executed, false)
           assert.equal(midWindow.reason, 'undo_window_active')
 
           // After 60s from visible_at: auto-sends tagged with 〔AI分身 · h1〕
           await clock.advanceBy(31_000)
-          const sent60 = await gate.tryExecuteAuto60s(OWNER, draft60.idempotencyKey)
+          const sent60 = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
           assert.equal(sent60.executed, true)
           assert.equal(sent60.intent.state, 'confirmed')
           assert.equal(autoCalls.length, 1)
           const sent60Text = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
           assert.ok(sent60Text.endsWith('〔AI分身 · h1〕'))
 
-          // Missed visibility (sleep/lock): falls back to 'default' (manual)
+          // Missed visibility (sleep/lock): falls back to 'ask' (manual)
           const missedDraft = gate.createDraft({
             owner: OWNER,
             initiatedBy: 'agent',
@@ -1449,89 +1289,35 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             grantVersion: 'g1',
             provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
             ownerHasSentToTarget: true,
-            requestedSendMode: 'auto-60s',
+            requestedLevel: 'auto_undo',
           })
           await clock.advanceBy(65_000)
-          const missedRes = await gate.tryExecuteAuto60s(OWNER, missedDraft.idempotencyKey)
+          const missedRes = await gate.tryExecuteAutoUndo(OWNER, missedDraft.idempotencyKey)
           assert.equal(missedRes.executed, false)
-          assert.equal(missedRes.reason, 'visibility_window_missed_fallback_default')
-          assert.equal(missedRes.intent.sendMode, 'default')
+          assert.equal(missedRes.reason, 'visibility_window_missed_fallback_ask')
+          assert.equal(missedRes.intent.autonomy, 'ask')
           assert.equal(autoCalls.length, 1)
 
           // Reset dial via DELETE /api/policy/dials
           const delDial = await sendLoopbackRequest(port, {
             method: 'DELETE',
-            path: '/api/policy/dials?scopeKey=owner&field=allowAuto60s',
+            path: '/api/policy/dials?scopeKey=owner&field=autonomyLevel',
             headers: { host: `127.0.0.1:${port}`, 'x-mec-token': access.token },
           })
           assert.equal(delDial.status, 200)
           assert.equal(delDial.json.deleted, true)
-          assert.equal(policyGate.resolveDials(OWNER, ['owner']).allowAuto60s.value, false)
+          assert.equal(policyGate.resolveDials(OWNER, ['owner']).autonomyLevel.value, 'ask')
           assert.ok(manualCalls.length >= 10)
         })
 
-        // 7) policy_dials promotions & 3-rejection demotions take precedence even when outbound_send_modes has a prior row!
+        // 7) The owner-set level applies directly; 3 explicit rejections narrow it through initiative 0
         policyGate.resetDial(OWNER, 'owner', 'initiative')
         policyGate.setDial(OWNER, 'owner', 'initiative', 1, clock.now().getTime())
-        const sendModes = new SendModeStore(db)
         const shadowPeer = 'ref:feishu/t1/participant/shadow_peer' as Ref
         const shadowChat = 'ref:feishu/t1/conversation/shadow_chat' as Ref
         await clock.advanceBy(1_000)
-        sendModes.setPolicy({
-          owner: OWNER,
-          contactRef: shadowPeer,
-          category: 'checkin',
-          initiative: 'normal',
-          sendMode: 'default',
-          at: clock.now().getTime(),
-        })
-        assert.equal(sendModes.getPolicy(OWNER, shadowPeer, 'checkin', clock.now().getTime()).updatedAt > 0, true)
-
-        const shadowGate = new OutboundGate({
-          store,
-          connector: manualConn,
-          autoSendConnector: autoConn,
-          clock,
-          breaker,
-          sendModes,
-          policyGate,
-        })
-
-        // Promote via UnifiedPolicyGate (10 unmodified approvals) and confirm proposal
-        for (let i = 1; i <= 10; i += 1) {
-          await clock.advanceBy(1_000)
-          const d = shadowGate.createDraft({
-            owner: OWNER,
-            initiatedBy: 'owner',
-            project: PROJECT,
-            sourceRef: `shadow-promo/${i}`,
-            target: shadowChat,
-            targetKind: 'dm',
-            op: { kind: 'send', text: `Shadow promo #${i}` },
-            knowledgeRevisions: ['k@1'],
-            audience: [shadowPeer],
-            grantVersion: 'g1',
-            provenance: [{ kind: 'conversation', ref: shadowChat, sensitivity: 'normal' }],
-            ownerHasSentToTarget: true,
-            contactRef: shadowPeer,
-            category: 'checkin',
-            contextScopeKey: `contact:${shadowPeer}`,
-          })
-          await shadowGate.approveAndSubmit(OWNER, d.idempotencyKey, {
-            draftRevision: 1,
-            knowledgeRevisions: ['k@1'],
-            audience: [shadowPeer],
-            grantVersion: 'g1',
-          })
-        }
-        const shadowProp = policyGate.listLearningProposals(OWNER, {
-          status: 'open',
-          kind: 'send_mode_promotion',
-          scopeKey: `contact:${shadowPeer}`,
-        })[0]
-        assert.ok(shadowProp)
-        await clock.advanceBy(1_000)
-        policyGate.confirmLearningProposal(OWNER, shadowProp.proposalId, clock.now().getTime())
+        policyGate.setDial(OWNER, `contact:${shadowPeer}`, 'autonomyLevel', 'silent_auto', clock.now().getTime())
+        const shadowGate = gate
 
         const promotedPlan = shadowGate.evaluateDraftPlan({
           owner: OWNER,
@@ -1540,7 +1326,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           sourceRef: 'shadow-promo/check',
           target: shadowChat,
           targetKind: 'dm',
-          op: { kind: 'send', text: 'Should use auto-silent from policy_dials' },
+          op: { kind: 'send', text: 'Should use silent_auto from policy_dials' },
           knowledgeRevisions: ['k@1'],
           audience: [shadowPeer],
           grantVersion: 'g1',
@@ -1549,10 +1335,10 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           contactRef: shadowPeer,
           category: 'checkin',
         })
-        assert.equal(promotedPlan.effectiveSendMode, 'auto-silent')
+        assert.equal(promotedPlan.level, 'silent_auto')
         assert.equal(promotedPlan.requiresHumanApproval, false)
 
-        // Now 3 explicit rejections demote initiative to 0 ('strict') and override send_modes immediately
+        // Now 3 explicit rejections demote initiative to 0, which caps sends at draft immediately
         for (let i = 1; i <= 3; i += 1) {
           await clock.advanceBy(1_000)
           const d = shadowGate.createDraft({
@@ -1581,7 +1367,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           sourceRef: 'shadow-rej/check',
           target: shadowChat,
           targetKind: 'dm',
-          op: { kind: 'send', text: 'Should be downgraded to strict by demotion' },
+          op: { kind: 'send', text: 'Should be downgraded to draft by demotion' },
           knowledgeRevisions: ['k@1'],
           audience: [shadowPeer],
           grantVersion: 'g1',
@@ -1591,7 +1377,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           category: 'checkin',
         })
         assert.equal(policyGate.resolveDials(OWNER, [`contact:${shadowPeer}`]).initiative.value, 0)
-        assert.equal(demotedPlan.effectiveSendMode, 'strict')
+        assert.equal(demotedPlan.level, 'draft')
         assert.equal(demotedPlan.requiresHumanApproval, true)
       } finally {
         db.close()

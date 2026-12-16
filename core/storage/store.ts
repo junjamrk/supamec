@@ -26,8 +26,9 @@ import { ChatQueue } from './chat-intake.ts'
 import { OutboundStore } from '../outbound/intents.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundEchoRegistry } from '../outbound/echo.ts'
-import { SendModeStore } from '../outbound/send-mode.ts'
 import { FunnelStore } from './funnel.ts'
+import { PreferenceView } from '../knowledge/preferences/view.ts'
+import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { KnowledgeJournal } from './knowledge-journal.ts'
 import { OwnerMemoryStore } from './owner-memory.ts'
 import { createDeferredCardsHandle } from '../proactivity/loop-ledger/deferred-cards.ts'
@@ -137,13 +138,16 @@ export class Store {
   readonly outbound: OutboundStore
   readonly breaker: AutoSendBreaker
   readonly echoRegistry: OutboundEchoRegistry
-  readonly sendModes: SendModeStore
   readonly funnel: FunnelStore
+  /** Behaviour-learned preferences; ranks triage candidates and shapes drafting style. */
+  readonly preferences: PreferenceView
   readonly ownerMemory: OwnerMemoryStore
   readonly knowledgeJournal: KnowledgeJournal
   readonly deferredCards: ReturnType<typeof createDeferredCardsHandle>
   readonly harness: HarnessStore
   readonly packKv: PackKVStore
+  /** The one claims store for this database; everything that writes claims shares it so change hooks fire. */
+  readonly claims: ClaimsStore
   readonly openLoops: UnifiedLoopLedger
   readonly ops: OpsQueriesRepository
   readonly mailbox: EventMailboxStore
@@ -154,13 +158,14 @@ export class Store {
     try {
       migrate(this.db, MIGRATIONS)
       ensureReviewLearningsOriginSupport(this.db)
-      this.openLoops = new UnifiedLoopLedger(this.db, loopOptions)
+      this.claims = new ClaimsStore(this.db, loopOptions?.nowMs)
+      this.openLoops = new UnifiedLoopLedger(this.db, { ...loopOptions, claims: loopOptions?.claims ?? this.claims })
       this.ops = new OpsQueriesRepository(this.db)
       this.mailbox = new EventMailboxStore(this.db)
       this.delegations = new DelegationStore(this.db)
       this.briefings=new BriefingStore(this.db)
-      this.personal = new PersonalAgent(this.db)
-      this.responsibilities = new Responsibilities(this.db,row=>{
+      this.personal = new PersonalAgent(this.db, this.claims)
+      this.responsibilities = new Responsibilities(this.db,this.openLoops.responsibilities,row=>{
         this.personal.rules.apply(row.owner,ruleItem({...row.data,project:row.project,systemOfRecord:row.capability,entityType:row.type}),row.at)
       })
       this.replies = new ReplyWaits(this.db)
@@ -170,9 +175,9 @@ export class Store {
       this.outbound = new OutboundStore(this.db)
       this.breaker = new AutoSendBreaker(this.db)
       this.echoRegistry = new OutboundEchoRegistry(this.db)
-      this.sendModes = new SendModeStore(this.db)
-      this.funnel = new FunnelStore(this.db, this.openLoops)
-      this.ownerMemory = new OwnerMemoryStore(this.db)
+      this.preferences = new PreferenceView(this.db)
+      this.funnel = new FunnelStore(this.db, this.openLoops, owner => this.preferences.candidateRank(owner))
+      this.ownerMemory = new OwnerMemoryStore(this.db, this.claims)
       this.knowledgeJournal = new KnowledgeJournal(this.db)
       this.deferredCards = createDeferredCardsHandle(this.openLoops)
       this.harness = new HarnessStore(this.db, context.packRegistry)

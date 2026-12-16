@@ -1,37 +1,32 @@
-import { z } from 'zod'
-import {
-  memoryClaimPostRequest,
-  memoryDreamRequest,
-  memoryDreamRevertRequest,
-  memoryPagePutRequest,
-  memoryPauseRequest,
-} from '../schemas.ts'
+import { reply } from '../contract.ts'
 import type { ClaimPredicate } from '../../knowledge/claims-store.ts'
 import { formatDreamBriefSummary, type DreamPageConsolidation } from '../../knowledge/dream.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
   ApiError,
-  provenanceSchema,
   readJson,
   readJsonOptional,
   resolveRequestProvenance,
   respond,
   type ApiRouteContext,
 } from '../context.ts'
+import {
+  deleteMemoryPage, getDreamDiff, getKbDreamDiff, getMemoryPage, getMemoryStatus, keepDream, keepKbDream, listMemory,
+  listMemoryClaims, putMemoryPage, reconcileMemoryClaim, revertDream, revertKbDream, runDream, searchMemory, setMemoryPaused,
+  undoMemory, writeMemory,
+} from './memory.contract.ts'
 import { handleProposalsAndLearningsRoutes } from './proposals.ts'
 
-const memoryWriteSchema = z.object({
-  section: z.enum(['user', 'soul', 'memory', 'fact']),
-  project: z.string().trim().min(1).max(120).optional(),
-  key: z.string().trim().min(1).max(120),
-  value: z.string().trim().min(1).max(2000),
-  reason: z.string().trim().max(300).optional(),
-  sourceRef: z.string().trim().max(256).optional(),
-  provenance: provenanceSchema.optional(),
-}).strict()
+interface DreamRoutes {
+  readonly diff: typeof getDreamDiff | typeof getKbDreamDiff
+  readonly keep: typeof keepDream | typeof keepKbDream
+  readonly revert: typeof revertDream | typeof revertKbDream
+}
+const memoryDreamRoutes: DreamRoutes = { diff: getDreamDiff, keep: keepDream, revert: revertDream }
+const kbDreamRoutes: DreamRoutes = { diff: getKbDreamDiff, keep: keepKbDream, revert: revertKbDream }
 
-async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly string[]): Promise<boolean> {
+async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly string[], routes: DreamRoutes): Promise<boolean> {
   const { req, res, deps, auth, owner, nowMs } = ctx
   if (dreamSubPath.length === 2 && dreamSubPath[1] === 'diff') {
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
@@ -42,7 +37,7 @@ async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly str
     }
     try {
       const diffRes = deps.dreamEngine.getDreamDiff(owner, dreamSubPath[0]!)
-      respond(res, 200, {
+      reply(res, routes.diff, {
         dream_id: diffRes.dreamId,
         brain: diffRes.brain,
         status: diffRes.status,
@@ -77,7 +72,7 @@ async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly str
     } catch {
       // dream decision persistence optional
     }
-    respond(res, 200, { dream_id: dreamId, decision: 'keep', status: run.status })
+    reply(res, routes.keep, { dream_id: dreamId, decision: 'keep', status: run.status })
     return true
   }
   if (dreamSubPath.length === 2 && dreamSubPath[1] === 'revert') {
@@ -91,14 +86,14 @@ async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly str
       respond(res, 403, { error: 'Untrusted provenance cannot revert dream consolidation', invariant: 'I6' })
       return true
     }
-    const parsed = memoryDreamRevertRequest.safeParse(await readJsonOptional(req))
+    const parsed = routes.revert.spec.body.safeParse(await readJsonOptional(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid dream revert payload')
     try {
       const revertRes = await deps.dreamEngine.revertDreamRun(owner, dreamSubPath[0]!, {
         reason: parsed.data.reason,
         nowMs,
       })
-      respond(res, 200, {
+      reply(res, routes.revert, {
         dream_id: revertRes.run.dreamId,
         status: revertRes.run.status,
         regression_sample_path: revertRes.regressionSamplePath,
@@ -127,7 +122,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
 
   if (resource === 'kb') {
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    if (path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4))) {
+    if (path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4), kbDreamRoutes)) {
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -155,11 +150,11 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       const safeItems = auth.isOwnerToken
         ? items
         : items.filter(item => !isL4Record(item) && (item as { brain?: string }).brain !== 'private')
-      respond(res, 200, { items: safeItems })
+      reply(res, listMemory, { items: safeItems })
       return true
     }
     if (path.length === 3 && req.method === 'POST') {
-      const parsed = memoryWriteSchema.safeParse(await readJson(req))
+      const parsed = writeMemory.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid memory payload')
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
       const writeInput = {
@@ -192,7 +187,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
           nowMs,
         }).catch(() => {})
       }
-      respond(res, 200, resWrite)
+      reply(res, writeMemory, resWrite)
       return true
     }
     if (path.length === 4 && path[3] === 'search') {
@@ -215,7 +210,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
           ...(brains ? { brains } : {}),
           limit,
         })
-        respond(res, 200, retrieved)
+        reply(res, searchMemory, retrieved)
         return true
       }
       respond(res, 503, { error: 'MemoryRouter is not configured on this host' })
@@ -244,7 +239,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
               limit: 100,
             })
           : []
-        respond(res, 200, { items })
+        reply(res, listMemoryClaims, { items })
         return true
       }
       if (req.method === 'POST') {
@@ -253,7 +248,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
           respond(res, 403, { error: 'Untrusted caller cannot mutate KB claims directly', invariant: 'I6' })
           return true
         }
-        const parsed = memoryClaimPostRequest.safeParse(await readJson(req))
+        const parsed = reconcileMemoryClaim.spec.body.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid claim payload')
         const d = parsed.data
         if (d.action === 'retract') {
@@ -263,7 +258,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             atIso: now.toISOString(),
           })
           if (!retracted) { respond(res, 404, { error: 'Claim not found' }); return true }
-          respond(res, 200, { claim: retracted })
+          reply(res, reconcileMemoryClaim, { claim: retracted })
           return true
         }
         const subjectId = d.subject_id ?? d.subjectId
@@ -300,7 +295,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             nowMs,
           }).catch(() => {})
         }
-        respond(res, 200, recRes)
+        reply(res, reconcileMemoryClaim, recRes)
         return true
       }
       respond(res, 405, { error: 'Method not allowed' })
@@ -333,7 +328,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
         const page = deps.memoryRouter.directory.readPage(brain, slug, { caller, maxSensitivity: prov.maxSensitivity })
         if (!page) { respond(res, 404, { error: 'KB page not found' }); return true }
-        respond(res, 200, { page })
+        reply(res, getMemoryPage, { page })
         return true
       }
       if (prov.untrusted) {
@@ -341,7 +336,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         return true
       }
       if (req.method === 'PUT') {
-        const parsed = memoryPagePutRequest.safeParse(await readJson(req))
+        const parsed = putMemoryPage.spec.body.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid KB page payload')
         const d = parsed.data
         const resolvedPageTrust = d.trust_tag ?? d.trustTag ?? 'owner_verified'
@@ -373,13 +368,13 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             nowMs,
           }).catch(() => {})
         }
-        respond(res, 200, { page: written })
+        reply(res, putMemoryPage, { page: written })
         return true
       }
       if (req.method === 'DELETE') {
         const deleted = await activeDualBrain.deletePage(brain, slug, `kb(${brain}): delete ${slug} via API`)
         if (!deleted) { respond(res, 404, { error: 'KB page not found' }); return true }
-        respond(res, 200, { deleted: true, brain, slug })
+        reply(res, deleteMemoryPage, { deleted: true, brain, slug })
         return true
       }
       respond(res, 405, { error: 'Method not allowed' })
@@ -401,7 +396,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             created_at: latestCommitted.createdAt,
           }
         : null
-      respond(res, 200, {
+      reply(res, getMemoryStatus, {
         paused: pause.paused,
         reason: pause.reason,
         updated_at: pause.updatedAt,
@@ -414,7 +409,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
     if (path.length === 4 && path[3] === 'pause') {
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      const parsed = memoryPauseRequest.safeParse(await readJson(req))
+      const parsed = setMemoryPaused.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid memory pause payload')
       const updated = deps.store.knowledgeJournal.setMemoryPaused(
         owner,
@@ -422,7 +417,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         nowMs,
         parsed.data.reason ?? '',
       )
-      respond(res, 200, {
+      reply(res, setMemoryPaused, {
         paused: updated.paused,
         reason: updated.reason,
         updated_at: updated.updatedAt,
@@ -440,7 +435,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         respond(res, 403, { error: 'Untrusted provenance cannot trigger dream consolidation', invariant: 'I6' })
         return true
       }
-      const parsed = memoryDreamRequest.safeParse(await readJsonOptional(req))
+      const parsed = runDream.spec.body.safeParse(await readJsonOptional(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid dream trigger payload')
       const triggerKind = parsed.data.trigger_kind ?? parsed.data.triggerKind ?? 'manual'
       const consolidations: DreamPageConsolidation[] | undefined = parsed.data.pages?.map(p => ({
@@ -469,7 +464,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
           consolidations,
           nowMs,
         })
-        respond(res, 200, {
+        reply(res, runDream, {
           dream_run: dreamRes.run ?? null,
           skipped: dreamRes.skipped,
           ...(dreamRes.reason ? { reason: dreamRes.reason } : {}),
@@ -485,7 +480,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       }
       return true
     }
-    if (path.length === 6 && path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4))) {
+    if (path.length === 6 && path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4), memoryDreamRoutes)) {
       return true
     }
     if (path.length === 5 && path[4] === 'undo' && path[3]) {
@@ -495,7 +490,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         ? deps.memoryRouter.undoCompatMemory(owner, path[3], nowMs)
         : deps.store.ownerMemory.undoMemory(owner, path[3], nowMs)
       if (!record) { respond(res, 404, { error: 'Memory record not found' }); return true }
-      respond(res, 200, { record })
+      reply(res, undoMemory, { record })
       return true
     }
     respond(res, req.method === 'GET' || req.method === 'POST' ? 404 : 405, {

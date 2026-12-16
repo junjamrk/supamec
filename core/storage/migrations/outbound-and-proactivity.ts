@@ -308,16 +308,6 @@ export const PROACTIVITY_DESK_SQL = `
     model_used TEXT,
     PRIMARY KEY (owner, stream)
   );
-  CREATE TABLE IF NOT EXISTS send_mode_promotion_events (
-    id TEXT PRIMARY KEY,
-    owner TEXT NOT NULL,
-    contact_ref TEXT NOT NULL,
-    category TEXT NOT NULL,
-    modified INTEGER NOT NULL,
-    at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS send_mode_promotion_window
-    ON send_mode_promotion_events(owner, contact_ref, category, at);
 `
 
 export const proactivityDeskMigration: Migration = {
@@ -405,7 +395,7 @@ export const AMBIENT_JUDGE_SQL = `
   CREATE INDEX IF NOT EXISTS idx_ambient_obs_pending ON ambient_observations(owner, stream, status, observed_at ASC);
 `
 
-export function ensureAmbientJudgeSchema(db: DatabaseSync): void {
+export function ensureAmbientEngagementSchema(db: DatabaseSync): void {
   db.exec(AMBIENT_JUDGE_SQL)
   if (!db.prepare("SELECT 1 FROM pragma_table_info('ambient_observations') WHERE name='source_time'").get()) {
     db.exec('ALTER TABLE ambient_observations ADD COLUMN source_time INTEGER')

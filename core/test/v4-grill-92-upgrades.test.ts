@@ -27,7 +27,7 @@ import {
   buildBilingualSparseSketch,
   cosineSparseSketch,
 } from '../knowledge/memory/sketch-and-cache.ts'
-import type { ChatModelPort, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnResponse } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { bindingOf, OutboundStore } from '../outbound/intents.ts'
@@ -325,7 +325,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
       memoryScope: 'owner', // must clamp to 'work' for external CLI 'claude'
       effort: 'high',
       workspacePermission: 'read_only',
-      sendMode: 'strict',
+      autonomy: 'observe',
       dailyCheckins: true,
       skills: ['code-audit'],
       tools: ['repo_search', 'file_read'],
@@ -343,7 +343,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.equal(synced2.spec!.memoryScope, 'work')
     assert.equal(synced2.spec!.effort, 'high')
     assert.equal(synced2.spec!.workspacePermission, 'read_only')
-    assert.equal(synced2.spec!.sendMode, 'strict')
+    assert.equal(synced2.spec!.autonomy, 'observe')
     assert.equal(synced2.spec!.dailyCheckins, true)
     assert.deepEqual(synced2.spec!.skills, ['code-audit'])
     assert.deepEqual(synced2.spec!.toolsDeny, ['file_write'])
@@ -584,7 +584,8 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
         scopeKey: 'pattern:audit-rpc-latency',
         createdAt: `2026-12-08T01:0${i}:00.000Z`,
         payload: {
-          satisfied: true,
+          completed: true,
+          verdict: 'verified',
           patternSlug: 'audit-rpc-latency',
           goal: 'Audit gateway RPC timeout config across KB and repo',
           toolsUsed: ['query_kb', 'repo_search'],
@@ -599,7 +600,8 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
         scopeKey: 'pattern:draft-rpc-escalation',
         createdAt: `2026-12-08T02:0${i}:00.000Z`,
         payload: {
-          satisfied: true,
+          completed: true,
+          verdict: 'verified',
           patternSlug: 'draft-rpc-escalation',
           goal: 'Query gateway runbook and create escalation draft',
           toolsUsed: ['query_kb', 'create_draft'],

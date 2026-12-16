@@ -7,7 +7,7 @@ import type { KbClaimRecord } from '../../knowledge/claims-store.ts'
 import type { BrainCallerKind } from '../../knowledge/dual-brain.ts'
 import type { MemoryRouter, RetrieveMemoryResult } from '../../knowledge/memory-router.ts'
 import type { BrainKind, SensitivityLevel } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import { runRawGrepBaselineResults } from './v3-baselines.ts'
 import {
   computeLexicalSimilarityV3,
@@ -24,9 +24,7 @@ import {
   verifyMemoryIndexCoverage,
 } from './v3-guards.ts'
 import {
-  createModelBackedSkillEpisodeRunner,
   runDreamShadowReplayGate,
-  runSkillCandidateReplayGate,
   runSkillShadowReplaySandbox,
   sampleHistoricalTrajectoryEpisodes,
 } from './v3-shadow-replay.ts'
@@ -63,8 +61,6 @@ import {
   type ShadowReplayGateResult,
   type SingleQuestionEvalResult,
   type SkillCandidateReplayEpisode,
-  type SkillCandidateReplayGateInput,
-  type SkillCandidateReplayGateResult,
   type SkillShadowSandboxOptions,
   type SkillShadowSandboxResult,
   type SystemEvalReport,
@@ -83,13 +79,11 @@ export {
   EvalCategorySchema,
   EvalQuestionSchema,
   EvalSuiteFileSchema,
-  createModelBackedSkillEpisodeRunner,
   extractCandidateSnippets,
   extractRegressionPhrasesFromDiff,
   isShardedTopicIndexRel,
   runDreamShadowReplayGate,
   runHarness2ProposeProbeCompose,
-  runSkillCandidateReplayGate,
   runSkillShadowReplaySandbox,
   sampleContrastTrajectoryEpisodes,
   sampleHistoricalTrajectoryEpisodes,
@@ -114,8 +108,6 @@ export {
   type ShadowReplayGateResult,
   type SingleQuestionEvalResult,
   type SkillCandidateReplayEpisode,
-  type SkillCandidateReplayGateInput,
-  type SkillCandidateReplayGateResult,
   type SkillShadowSandboxOptions,
   type SkillShadowSandboxResult,
   type SystemEvalReport,

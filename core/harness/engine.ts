@@ -29,7 +29,7 @@ export {
 export { VERIFIER_FINISH_SCHEMA, type VerifierFinishOutput } from './dag-auto-verifier.ts'
 export { HarnessFacade } from './facade.ts'
 export { SessionSpawner } from './spawner.ts'
-export { SessionRunner } from './runner.ts'
+export { SessionRunner } from './runner/lifecycle.ts'
 export { MailboxRouter } from './mailbox.ts'
 export { TaskDagScheduler } from './dag-scheduler.ts'
 export { WorkflowExecutor } from './workflow.ts'

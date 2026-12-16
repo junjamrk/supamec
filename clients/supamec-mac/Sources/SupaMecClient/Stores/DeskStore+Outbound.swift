@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Foundation
 import SwiftUI
+import SupaMecAPI
 
 extension DeskStore {
   func startApproveBuffer(for ep: DeskEpisode) {
@@ -49,7 +50,7 @@ extension DeskStore {
         targetLabel: pending.targetLabel,
         text: pending.text,
         recordedAt: Date(),
-        sendMode: pending.sendMode,
+        autonomy: pending.autonomy,
         intentId: pending.idempotencyKey
       )
       overlay.walReceipts.insert(receipt, at: 0)
@@ -57,7 +58,7 @@ extension DeskStore {
       errorMessage = nil
       superAgentToast = "已确认红线并完成签发"
       reproject()
-    } catch CoreReadError.badStatus(409) {
+    } catch CoreError.badStatus(409) {
       pendingRedLineApproval = nil
       let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
       overlay.staleReasons[pending.episodeId] = msg
@@ -127,7 +128,7 @@ extension DeskStore {
     }
 
     do {
-      let draft: DeskDraftResponse = try await api.request(["api", "drafts"], body: body, acceptCreated: true)
+      let draft: DeskDraftResponse = try await api.request(["api", "drafts"], body: body)
       if let drift = draft.resolvedDriftWarning {
         overlay.driftWarnings[epId] = drift
       }
@@ -140,7 +141,7 @@ extension DeskStore {
       }
 
       let draftRevision = draft.intent?.draftRevision ?? 1
-      let resolvedSendMode = draft.transportPlan?.effectiveSendMode ?? draft.intent?.sendMode ?? draft.sendMode ?? "default"
+      let resolvedLevel = draft.intent?.autonomy ?? draft.autonomy ?? draft.transportPlan?.level ?? "ask"
       let redLines = draft.redLines ?? draft.intent?.redLines ?? []
       if !redLines.isEmpty {
         pendingRedLineApproval = DeskPendingRedLineApproval(
@@ -154,7 +155,7 @@ extension DeskStore {
           targetLabel: ep.targetLabel,
           text: text,
           redLines: redLines,
-          sendMode: resolvedSendMode
+          autonomy: resolvedLevel
         )
         errorMessage = nil
         superAgentToast = "触发外发红线（\(redLines.map(\.code).joined(separator: "、"))），需本人二次确认后才能签发"
@@ -162,14 +163,14 @@ extension DeskStore {
         return
       }
 
-      if resolvedSendMode == "auto-60s" || resolvedSendMode == "auto_60s" || resolvedSendMode == "auto" {
-        let windowSec = TimeInterval(draft.transportPlan?.undoWindowSec ?? 60)
+      if resolvedLevel == "auto_undo" {
+        let windowSec = TimeInterval(draft.transportPlan?.undoWindowMs ?? 60_000) / 1000
         presentOutboundUndoToast(
           idempotencyKey: recordedKey,
-          text: "Auto-60s 外发倒计时（\(ep.person)）",
+          text: "自动外发倒计时（\(ep.person)）",
           duration: windowSec
         )
-        superAgentToast = "已进入 Auto-60s 撤回缓冲窗口，可见后开始计时"
+        superAgentToast = "已进入 60 秒撤回窗口，可见后开始计时"
         reproject()
         return
       }
@@ -204,7 +205,7 @@ extension DeskStore {
         targetLabel: ep.targetLabel,
         text: text,
         recordedAt: Date(),
-        sendMode: resolvedSendMode,
+        autonomy: resolvedLevel,
         intentId: recordedKey
       )
       overlay.walReceipts.insert(receipt, at: 0)
@@ -212,7 +213,7 @@ extension DeskStore {
       errorMessage = nil
       superAgentToast = "已通过 Core OutboundGate 签发"
       reproject()
-    } catch CoreReadError.badStatus(409) {
+    } catch CoreError.badStatus(409) {
       let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
       overlay.staleReasons[epId] = msg
       errorMessage = msg
@@ -334,7 +335,7 @@ extension DeskStore {
           method: "POST",
           body: payloadData
         )
-      } catch CoreReadError.missing {
+      } catch CoreError.missing {
         _ = try await api.requestData(
           ["api", "intents", cleanKey, "visible"],
           method: "POST",

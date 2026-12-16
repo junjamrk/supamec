@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SendMode } from '../../domain.ts'
+import { legacySendModeToken, parseAgentSessionLevel } from '../../policy/autonomy.ts'
 import type { SandboxTier } from '../../runtime/adapter.ts'
 import { ensureSummaryNodesAndWakeupQueueSchema } from '../../storage/migrations/index.ts'
 import { normalizeAgentMemoryScope } from '../agent-spec.ts'
@@ -293,7 +293,7 @@ export class RunsAndSpecsStore {
     const memoryScope = normalizeAgentMemoryScope(input.memoryScope ?? existing?.memoryScope, {
       runtimeId: input.runtimeId,
     })
-    const sendMode = input.sendMode ?? existing?.sendMode ?? 'default'
+    const autonomy = input.autonomy ?? existing?.autonomy ?? 'ask'
     const budgetJson =
       input.budget !== undefined
         ? (input.budget === null ? null : JSON.stringify(input.budget))
@@ -391,7 +391,7 @@ export class RunsAndSpecsStore {
       defaultCwd,
       workspacePermission,
       memoryScope,
-      sendMode,
+      legacySendModeToken(autonomy),
       budgetJson,
       toolsDenyJson,
       mcpServersJson,
@@ -479,7 +479,7 @@ export class RunsAndSpecsStore {
       defaultCwd: row.default_cwd == null ? null : String(row.default_cwd),
       workspacePermission: row.workspace_permission == null ? 'ask' : String(row.workspace_permission),
       memoryScope: row.memory_scope == null ? 'isolated' : String(row.memory_scope),
-      sendMode: (row.send_mode == null ? 'default' : String(row.send_mode)) as SendMode,
+      autonomy: parseAgentSessionLevel(row.send_mode) ?? 'ask',
       budget: rawBudget && typeof rawBudget === 'object' && !Array.isArray(rawBudget) ? (rawBudget as AgentSpecBudget) : null,
       toolsDeny: row.tools_deny_json == null ? [] : parseStringArray(row.tools_deny_json),
       mcpServers: Array.isArray(rawMcp) ? rawMcp : [],

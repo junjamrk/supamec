@@ -1,3 +1,4 @@
+import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -21,7 +22,7 @@ import { PeopleIndex } from '../knowledge/people-index.ts'
 import { VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
 import { requiresHumanConfirmationFromMemory } from '../knowledge/trust.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
 import { ensureReviewLearningsOriginSupport } from '../storage/migrations/index.ts'
@@ -34,23 +35,8 @@ const peerA = formatRef({ platform: 'feishu', tenant: TENANT, kind: 'participant
 const msgRef = (id: string) => formatRef({ platform: 'feishu', tenant: TENANT, kind: 'message', nativeId: id })
 
 function makeAutoSilentEligible(store: Store, owner: string, target: string, nowMs: number): void {
-  for (let i = 0; i < 10; i += 1) {
-    store.sendModes.recordPromotionEvent({
-      owner,
-      contactRef: target,
-      category: 'general',
-      modified: false,
-      at: nowMs - (i + 1) * 60_000,
-    })
-  }
-  store.sendModes.setPolicy({
-    owner,
-    contactRef: target,
-    category: 'general',
-    initiative: 'proactive',
-    sendMode: 'auto-silent',
-    at: nowMs,
-  })
+  new UnifiedPolicyGate(store.rawDb).setDial(owner, `contact:${target}`, 'autonomyLevel', 'silent_auto', nowMs)
+  new UnifiedPolicyGate(store.rawDb).setDial(owner, `contact:${target}`, 'initiative', 2, nowMs)
 }
 
 describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
@@ -687,8 +673,8 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
         dualBrain: kb, memoryRouter: new MemoryRouter({store, dualBrain: kb}),
         streamSensitivity: () => 'normal',
       },
-    ) as { sendMode: string, memoryTrustTags?: string[], requiresApproval: boolean }
-    assert.equal(directDraft.sendMode, 'default')
+    ) as { autonomy: string, memoryTrustTags?: string[], requiresApproval: boolean }
+    assert.equal(directDraft.autonomy, 'ask')
     assert.equal(directDraft.requiresApproval, true)
     assert.deepEqual(directDraft.memoryTrustTags, ['agent_dreamed'])
     assert.equal(requiresHumanConfirmationFromMemory(['agent_dreamed']), true)
@@ -747,7 +733,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     )
     assert.equal(chiefRes.draftKeys.length, 1)
     const chiefIntent = gate.getIntent(OWNER, chiefRes.draftKeys[0]!)!
-    assert.equal(chiefIntent.sendMode, 'default')
+    assert.equal(chiefIntent.autonomy, 'ask')
     assert.ok(chiefIntent.memoryTrustTags?.includes('agent_dreamed'))
     assert.equal(sendCalls, 0)
 
@@ -768,7 +754,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
         cwd: dir,
         sandboxTier: 'seatbelt_ro',
         maxSensitivity: 'normal',
-        sendMode: 'auto-silent',
+        autonomy: 'silent_auto',
       },
     })
     const hCtx = { runId: run.runId, owner: OWNER, sessionId: rootSession!.sessionId }
@@ -780,9 +766,9 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
       sourceRef: 'harness:kb',
       audience: [peerA],
       ownerHasSentToTarget: true,
-      requestedSendMode: 'auto-silent',
-    }, hCtx) as { sendMode: string, requiresApproval: boolean, memoryTrustTags: string[], intent: { memoryTrustTags?: string[] } }
-    assert.equal(hDraft.sendMode, 'default')
+      requestedLevel: 'silent_auto',
+    }, hCtx) as { autonomy: string, requiresApproval: boolean, memoryTrustTags: string[], intent: { memoryTrustTags?: string[] } }
+    assert.equal(hDraft.autonomy, 'ask')
     assert.equal(hDraft.requiresApproval, true)
     assert.ok(hDraft.memoryTrustTags.includes('agent_dreamed'))
     assert.ok(hDraft.intent.memoryTrustTags?.includes('agent_dreamed'))

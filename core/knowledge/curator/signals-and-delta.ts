@@ -17,7 +17,8 @@ import {
   type ReaddTombstone,
   type ReflectorInputBundle,
 } from './schemas.ts'
-import { isNonSemanticPatternId, normalizeTrajectoryPatternSlug } from './skill-distiller.ts'
+import { isVerifiedTrajectory } from '../signals.ts'
+import { isNonSemanticPatternId, normalizeTrajectoryPatternSlug } from './pattern-slug.ts'
 
 export * from './schemas.ts'
 
@@ -217,6 +218,7 @@ export function readSqliteTombstones(
   return out
 }
 
+/** Pass the shared `claims` instance; the `db` fallback is for tests that have no Store. */
 export function recordSqliteTombstone(
   db: DatabaseSync | undefined,
   input: {
@@ -228,8 +230,9 @@ export function recordSqliteTombstone(
     nowMs: number
     blockedDays?: number
   },
+  claims?: ClaimsStore,
 ): ReaddTombstone | null {
-  if (!db) return null
+  if (!db && !claims) return null
   const text = input.text.trim()
   if (!text) return null
   const blockedDays = input.blockedDays ?? READD_BLOCK_DAYS
@@ -238,7 +241,7 @@ export function recordSqliteTombstone(
   const hash = createHash('sha256').update(`${input.owner}:${input.brain}:${input.slug ?? ''}:${text}`).digest('hex').slice(0, 16)
   const claimId = `tomb_${hash}`
   try {
-    const store = ClaimsStore.openExisting(db)
+    const store = claims ?? ClaimsStore.openExisting(db)
     if (!store) return null
     store.recordDreamTombstone(input.owner, input.brain, input.slug, text, input.reason, hash, createdAtIso, readdBlockedUntil)
     return {
@@ -485,7 +488,7 @@ export function collectReflectorInputs(opts: {
       signalId: sig.signalId,
       ...(typeof p.runId === 'string' ? { runId: p.runId } : {}),
       patternSlug,
-      satisfied: p.satisfied === true || p.outcome === 'satisfied' || p.outcome === 'success',
+      verified: isVerifiedTrajectory(p),
       steps,
       ...(failedCallsAndFixes.length > 0 ? { failedCallsAndFixes } : {}),
       summary: stripInjectedMemoryBlocks(String(p.summary ?? p.goal ?? '')).slice(0, 400),
@@ -508,7 +511,7 @@ export function collectReflectorInputs(opts: {
           signalId: `hrun_${String(rr.run_id)}`,
           runId: String(rr.run_id),
           patternSlug: normalizeTrajectoryPatternSlug({ goal: title || goal, summary: goal }),
-          satisfied: rr.state === 'waiting',
+          verified: false,
           steps: [],
           summary: `${title}: ${goal}`.slice(0, 400),
         })

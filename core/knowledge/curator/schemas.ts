@@ -167,7 +167,7 @@ export interface ReflectorInputBundle {
   learningSignals: LearningSignalRecord[]
   recentEvents: Array<{ id: string, stream: string, kind: string, text: string, occurredAt: string }>
   obligations: Array<{ id: string, state: string, category: string, conclusion: string, dueAt?: string, entityKey: string }>
-  harnessTrajectories: Array<{ signalId: string, runId?: string, patternSlug: string, satisfied: boolean, steps: string[], failedCallsAndFixes?: string[], summary: string }>
+  harnessTrajectories: Array<{ signalId: string, runId?: string, patternSlug: string, verified: boolean, steps: string[], failedCallsAndFixes?: string[], summary: string }>
   ignoreRules: Array<{ id: string, project: string, description: string, status: string, effects: number }>
   ownerMemory: Array<{ section: string, project: string, key: string, value: string, sourceRef: string }>
   openCandidates: Array<{ title: string, sourceKind: string, project: string, urgency: string, dueAt: string | null }>

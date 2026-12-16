@@ -4,11 +4,10 @@ import { attentionTriageBudgetSql } from '../storage/migrations/050-attention.ts
 import { createHash, randomUUID } from 'node:crypto'
 import type { VoiceMeetingTranscript } from '../pack-ports.ts'
 import type { DatabaseSync } from 'node:sqlite'
-import { PerceptionEngine } from '../perception/engine.ts'
+import { PerceptionEngine, type IngestResult } from '../perception/engine.ts'
 import type {
   AudienceScope,
   FeedbackSignal,
-  ProactiveProposal,
   SituationClaimRecord,
   WorkflowStateKind,
 } from '../perception/types.ts'
@@ -69,12 +68,17 @@ export class PerceptionBridge {
   private readonly meetingSegments = new Map<string, Promise<unknown>>()
   private closed = false
 
+  /** Wakes when the gray-zone batch is due or the earliest open sub-thread goes idle, never on a fixed beat. */
   private scheduleFlush(owner: string): void {
     if (this.closed || this.pendingTimers.has(owner)) return
-    this.pendingTimers.set(owner, this.clock.schedule(this.batchDelayMs, async () => {
+    const now = this.clockMs()
+    const due = this.engine.disentangler.nextSettleAt(owner, now)
+    if (due === null) return
+    const delay = Math.max(this.batchDelayMs, due - now)
+    this.pendingTimers.set(owner, this.clock.schedule(delay, async () => {
       this.pendingTimers.delete(owner)
       if (this.closed) return
-      try { await this.flushMicroBatch(owner) } catch (error) { if (!this.closed) this.onError(error) }
+      try { await this.runFlush(owner, this.clockMs()) } catch (error) { if (!this.closed) this.onError(error) }
     }))
   }
 
@@ -112,9 +116,23 @@ export class PerceptionBridge {
         })
       : undefined
     this.engine = new PerceptionEngine({ authorizeSharedMatter: deps.authorizeSharedMatter, vocabulary: deps.vocabulary,
-      claimsStore: deps.claimsStore, attentionEngine: this.attentionEngine, loopLedger: this.openLoops, db: this.db,
+      claimsStore: deps.claimsStore, loopLedger: this.openLoops, db: this.db,
       defaultOwner: this.owner, model: modelPort })
 
+  }
+
+  /** Urgent loops that clear the notification policy ping the inbox; the rest wait in the digest. */
+  private deliverUrgent(res: IngestResult): string[] {
+    const interrupted: string[] = []
+    for (const urgent of res.urgentLoops) {
+      if (this.attentionEngine.routeUrgentLoop(urgent, res.workflowState) !== 'interrupt') continue
+      const { loop } = urgent
+      interrupted.push(loop.loopId)
+      this.onSseEvent?.('perception.urgent_loop', {
+        owner: loop.owner, loopId: loop.loopId, title: loop.title, priority: loop.priority, isP0: urgent.isP0, timestampMs: urgent.atMs,
+      })
+    }
+    return interrupted
   }
 
   private runSyncSavepoint<T>(fn: () => T): T {
@@ -157,7 +175,7 @@ export class PerceptionBridge {
         audienceScope: `group:meeting:${transcript.meetingId}`,
       }, { runSyncCommit: fn => this.runSyncSavepoint(fn) })
       this.meetingSegments.set(eventId, ingestion)
-      try { await ingestion } finally { this.meetingSegments.delete(eventId) }
+      try { this.deliverUrgent(await ingestion) } finally { this.meetingSegments.delete(eventId) }
     }
   }
 
@@ -173,12 +191,10 @@ export class PerceptionBridge {
     this.ensureBudgetDay(day)
     this.db.prepare('UPDATE attention_triage_budget SET burst=min(?,burst+?) WHERE owner=? AND day=?')
       .run(this.triageBurstCapacity,this.triageRefillPerEvent,this.owner,day)
-    let gated = { bufferedCount: 0, p0BreakthroughIds: [] as string[] }
     const res = await this.engine.ingest(event, {
       immediateFlush, sourceFrame,
       runSyncCommit: (fn) => this.runSyncSavepoint(fn),
       afterSyncCommit: (syncRes) => {
-        gated = this.attentionEngine.proposalDisposition(targetOwner, syncRes.emittedProposals)
         projected = collectAssimilatedIds({
           engine: this.engine,
           owner: targetOwner,
@@ -188,6 +204,7 @@ export class PerceptionBridge {
       },
     })
     if (event.kind === 'chat' && this.engine.disentangler.hasPending(targetOwner)) this.scheduleFlush(targetOwner)
+    const interruptedLoopIds = this.deliverUrgent(res)
     const zeroToken = this.triageModelCallsCount === callsBefore
     if (zeroToken) this.zeroTokenCount += 1
     return {
@@ -196,17 +213,21 @@ export class PerceptionBridge {
       disposition: res.disposition ?? 'assimilated',
       projectedLoopIds: projected.loopIds,
       projectedClaimIds: projected.claimIds,
-      bufferedForDeepFlow: gated.bufferedCount,
-      p0BreakthroughIds: gated.p0BreakthroughIds,
+      interruptedLoopIds,
     }
   }
 
+  /** Explicit flush: closes every open sub-thread (shutdown, tests, owner-triggered refresh). */
   flushMicroBatch(owner = this.owner): Promise<BridgeIngestResult> {
+    return this.runFlush(owner)
+  }
+
+  private runFlush(owner: string, settledAtMs?: number): Promise<BridgeIngestResult> {
     this.pendingTimers.get(owner)?.()
     this.pendingTimers.delete(owner)
     const running = this.flushing.get(owner)
     if (running) return running
-    const flush = this.flushPending(owner).finally(() => {
+    const flush = this.flushPending(owner, settledAtMs).finally(() => {
       this.flushing.delete(owner)
       if (!this.closed && this.engine.disentangler.hasPending(owner)) this.scheduleFlush(owner)
     })
@@ -214,14 +235,13 @@ export class PerceptionBridge {
     return flush
   }
 
-  private async flushPending(owner: string): Promise<BridgeIngestResult> {
+  private async flushPending(owner: string, settledAtMs?: number): Promise<BridgeIngestResult> {
     const callsBefore = this.triageModelCallsCount
     let projected: { loopIds: string[]; claimIds: string[] } = { loopIds: [], claimIds: [] }
-    let gated = { bufferedCount: 0, p0BreakthroughIds: [] as string[] }
     const res = await this.engine.flushWarmMicroBatch(owner, {
+      ...(settledAtMs === undefined ? {} : { nowMs: settledAtMs }),
       runSyncCommit: (fn) => this.runSyncSavepoint(fn),
       afterSyncCommit: (syncRes) => {
-        gated = this.attentionEngine.proposalDisposition(owner, syncRes.emittedProposals)
         projected = collectAssimilatedIds({
           engine: this.engine,
           owner,
@@ -230,11 +250,7 @@ export class PerceptionBridge {
         })
       },
     })
-    for (const proposal of res.emittedProposals) {
-      if (this.attentionEngine.proposalDisposition(owner, [proposal]).bufferedCount === 0) {
-        this.onSseEvent?.('perception.proposal_emitted', { owner, workflowState: res.workflowState, proposal, timestampMs: proposal.createdAt })
-      }
-    }
+    const interruptedLoopIds = this.deliverUrgent(res)
     const zeroToken = this.triageModelCallsCount === callsBefore
     return {
       ...res,
@@ -242,8 +258,7 @@ export class PerceptionBridge {
       disposition: res.disposition ?? 'warm_flush',
       projectedLoopIds: projected.loopIds,
       projectedClaimIds: projected.claimIds,
-      bufferedForDeepFlow: gated.bufferedCount,
-      p0BreakthroughIds: gated.p0BreakthroughIds,
+      interruptedLoopIds,
     }
   }
 
@@ -278,7 +293,7 @@ export class PerceptionBridge {
     messageId?: string
     text?: string
     nowMs?: number
-  }): Promise<{ cancelledProposalIds: string[]; clearedLoopIds: string[]; abortedPreResearchCount: number; elapsedMs: number }> {
+  }): Promise<{ clearedLoopIds: string[]; abortedPreResearchCount: number; elapsedMs: number }> {
     const t0 = Date.now()
     const owner = input.owner ?? this.owner
     const now = input.nowMs ?? input.msgTs ?? this.clockMs()
@@ -290,7 +305,6 @@ export class PerceptionBridge {
       nowMs: now,
     }) ?? { cancelled: false, abortedCount: 0, cancelledCardIds: [] }
 
-    const cancelledProposalIds: string[] = []
     const cleared = input.replyToEventId && input.text?.trim()
       ? this.openLoops.applyThreadMessage({
           owner, stream: input.stream, accountId: input.accountId, direction: 'out', msgTs: input.msgTs ?? now, text: input.text,
@@ -298,7 +312,7 @@ export class PerceptionBridge {
         }).affectedLoops.map(loop => loop.loopId)
       : []
     if (input.text?.trim()) {
-      const selfRes = await this.engine.ingest({
+      await this.engine.ingest({
         kind: 'chat',
         eventId: input.messageId ?? `self_${randomUUID().slice(0, 12)}`,
         owner,
@@ -317,25 +331,9 @@ export class PerceptionBridge {
         skipModel: true,
         runSyncCommit: (fn) => this.runSyncSavepoint(fn),
       })
-      cancelledProposalIds.push(...selfRes.cancelledProposalIds)
     }
 
     this.runSyncSavepoint(() => {
-      const sitIds = new Set<string>(input.situationId ? [input.situationId] : [])
-      const epRows = this.db
-        .prepare('SELECT DISTINCT situation_id FROM situation_episodes WHERE owner = ? AND stream_id IN (?, ?) AND situation_id IS NOT NULL')
-        .all(owner, input.stream, convId) as Array<{ situation_id: string }>
-      for (const r of epRows) sitIds.add(String(r.situation_id))
-
-      for (const stream of [input.stream, convId]) {
-        for (const id of this.openLoops.situations.idsForStream(owner, stream)) sitIds.add(id)
-      }
-
-      const audiences = [input.stream, convId].flatMap(stream => ['dm:' + stream, 'group:' + stream])
-      for (const sid of sitIds) {
-        cancelledProposalIds.push(...this.engine.attention.cancelActiveProposalsForSituation(owner, sid, 'outbound_self_reply', now, { audiences }))
-      }
-
       return this.openLoops.handleOutboundSelfReply({
         owner,
         stream: input.stream,
@@ -347,19 +345,17 @@ export class PerceptionBridge {
       })
     })
 
-    const uniqueCancelled = [...new Set(cancelledProposalIds)]
     this.onSseEvent?.('cancelled_oob', {
       owner,
       stream: input.stream,
-      cancelledProposalIds: uniqueCancelled,
       clearedLoopIds: cleared,
       abortedPreResearchCount: deferredCancel.abortedCount,
       timestampMs: now,
     })
-    return { cancelledProposalIds: uniqueCancelled, clearedLoopIds: cleared, abortedPreResearchCount: deferredCancel.abortedCount, elapsedMs: Date.now() - t0 }
+    return { clearedLoopIds: cleared, abortedPreResearchCount: deferredCancel.abortedCount, elapsedMs: Date.now() - t0 }
   }
 
-  async recordPresence(input: BridgePresenceInput): Promise<{ workflowState: WorkflowStateKind; triggeredBoundary: ReleaseBoundaryKind | null; releasedCount: number }> {
+  async recordPresence(input: BridgePresenceInput): Promise<{ workflowState: WorkflowStateKind; triggeredBoundary: ReleaseBoundaryKind | null }> {
     const owner = input.owner ?? this.owner
     const now = input.timestampMs ?? this.clockMs()
     const frontApp = String(input.frontApp ?? input.front_app ?? '').trim()
@@ -368,7 +364,6 @@ export class PerceptionBridge {
     const idleSeconds = Math.max(0, Number(input.idleSeconds ?? 0) || 0)
     const locked = Boolean(input.locked)
 
-    let gatedPresence = { bufferedCount: 0, p0BreakthroughIds: [] as string[] }
     const res = await this.engine.ingest({
       kind: 'presence',
       owner,
@@ -403,42 +398,28 @@ export class PerceptionBridge {
         }, now)
         return fn()
       }),
-      afterSyncCommit: result => { gatedPresence = this.attentionEngine.proposalDisposition(owner, result.emittedProposals) },
     })
 
-    for (const prop of res.emittedProposals) {
-      if (!gatedPresence.bufferedCount || gatedPresence.p0BreakthroughIds.includes(prop.proposalId)) {
-        this.onSseEvent?.('perception.proposal_emitted', { owner, workflowState: res.workflowState, proposal: prop, timestampMs: now })
-      }
-    }
-
     const triggeredBoundary = res.triggeredBoundary ?? null
-    const releasedCount = triggeredBoundary
-      ? this.onReleaseBoundary(triggeredBoundary, owner, { frontApp }, now).releasedCount
-      : 0
-
-    return { workflowState: res.workflowState, triggeredBoundary, releasedCount }
+    if (triggeredBoundary) this.onReleaseBoundary(triggeredBoundary)
+    return { workflowState: res.workflowState, triggeredBoundary }
   }
 
-  onReleaseBoundary(boundary: ReleaseBoundaryKind, owner = this.owner, meta: Record<string, unknown> = {}, nowMs = this.clockMs()): { boundary: ReleaseBoundaryKind; releasedCount: number; proposals: ProactiveProposal[] } {
+  /** A natural break in the owner's work (commit, agent done, focus change); shown in the perception stats. */
+  onReleaseBoundary(boundary: ReleaseBoundaryKind): void {
     this.lastReleaseBoundary = boundary
-    const buffered = this.attentionEngine.releaseDeferredProposals(owner, boundary, nowMs)
-    this.onSseEvent?.('perception.digest_released', { owner, boundary, releasedCount: buffered.length, proposalIds: buffered.map((p) => p.proposalId), ...meta, timestampMs: nowMs })
-    return { boundary, releasedCount: buffered.length, proposals: buffered }
   }
 
-  recordFeedback(signal: FeedbackSignal & { category?: string; senderId?: string; appContext?: string }): void {
+  recordFeedback(signal: FeedbackSignal): void {
     this.engine.recordFeedback(signal)
   }
 
   getPerceptionStats(owner = this.owner): PerceptionStatsSnapshot {
     const disStats = this.engine.disentangler.getStats()
     const { workflowState } = this.engine.presence.getCurrentState(owner)
-    const buffered = this.attentionEngine.deferredProposalCount(owner)
     const total = this.totalIngestedCount
     return {
       phaticCollapsedCount: disStats.phaticFoldedCount,
-      deepFlowBufferedCount: buffered,
       stateLabel: workflowState,
       totalIngestedCount: total,
       zeroTokenCount: this.zeroTokenCount,

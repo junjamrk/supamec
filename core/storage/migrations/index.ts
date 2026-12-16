@@ -1,4 +1,14 @@
+import { learningLedgerMigration } from './057-learning-ledger.ts'
+import { acpApprovalsMigration } from './055-acp-approvals.ts'
 import { decisionBatchesMigration } from './054-decision-batches.ts'
+import { cluesMigration } from './058-clues.ts'
+import { eventErasureMigration } from './059-event-erasure.ts'
+import { peopleUnifyMigration } from './060-people-unify.ts'
+import { autonomyLevelsMigration } from './061-autonomy-levels.ts'
+import { dropAttentionProposalsMigration } from './062-drop-attention-proposals.ts'
+import { preferencesMigration } from './063-preferences.ts'
+import { responsibilityLoopsMigration } from './064-responsibility-loops.ts'
+import { remoteDevicesMigration } from './065-remote-devices.ts'
 import { observationRuntimeMigration } from './053-observation-runtime.ts'
 import { ownerIdentitiesMigration } from './052-owner-identities.ts'
 import {
@@ -40,7 +50,7 @@ import {
 } from './personal-domain.ts'
 import {
   CHANNELS_AND_POLICY_TABLES_SQL,
-  ensureAmbientJudgeSchema,
+  ensureAmbientEngagementSchema,
   ensureAttentionFeedbackSchema,
   ensureEchoRegistryFlexSchema,
   ensureOpenLoopsSchema,
@@ -168,7 +178,7 @@ export {
   durableRequestBootEpochMigration,
   dynamicHarnessMigration,
   ensureAgentSpecsSchema,
-  ensureAmbientJudgeSchema,
+  ensureAmbientEngagementSchema,
   ensureAttentionFeedbackSchema,
   ensureAttributionV5Schema,
   ensureClaimsSchema,
@@ -284,6 +294,16 @@ export const MIGRATIONS: readonly Migration[] = [
   ownerIdentitiesMigration,
   observationRuntimeMigration,
   decisionBatchesMigration,
+  acpApprovalsMigration,
+  learningLedgerMigration,
+  cluesMigration,
+  eventErasureMigration,
+  peopleUnifyMigration,
+  autonomyLevelsMigration,
+  dropAttentionProposalsMigration,
+  preferencesMigration,
+  responsibilityLoopsMigration,
+  remoteDevicesMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -319,6 +339,16 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       ownerIdentitiesMigration.run!(db)
       db.exec(observationRuntimeMigration.sql)
       db.exec(decisionBatchesMigration.sql)
+      db.exec(acpApprovalsMigration.sql)
+      db.exec(learningLedgerMigration.sql)
+      db.exec(cluesMigration.sql)
+      db.exec(eventErasureMigration.sql)
+      peopleUnifyMigration.run!(db)
+      autonomyLevelsMigration.run!(db)
+      db.exec(dropAttentionProposalsMigration.sql)
+      db.exec(preferencesMigration.sql)
+      responsibilityLoopsMigration.run!(db)
+      db.exec(remoteDevicesMigration.sql)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)

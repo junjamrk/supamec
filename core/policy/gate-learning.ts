@@ -3,10 +3,6 @@ import type { DatabaseSync } from 'node:sqlite'
 import { OutboundError } from '../outbound/intents.ts'
 import {
   DEMOTION_CONSECUTIVE_REJECTIONS,
-  PROMOTION_MIN_LAST_10_ADOPTED,
-  PROMOTION_MIN_UNMODIFIED_14D,
-  PROMOTION_WINDOW_MS,
-  requireNonEmptyPolicyStr,
   type InitiativeLevel,
   type LearningProposalKind,
   type LearningProposalRecord,
@@ -25,45 +21,6 @@ export function mapLearningProposal(row: Record<string, unknown>): LearningPropo
     createdAt: Number(row.created_at),
     resolvedAt: row.resolved_at == null ? null : Number(row.resolved_at),
   }
-}
-
-export function checkAndEmitPromotionProposalQuery(
-  db: DatabaseSync,
-  owner: string,
-  scopeKey: ScopeKey,
-  nowMs: number,
-): LearningProposalRecord | null {
-  const normalizedOwner = requireNonEmptyPolicyStr(owner, 'owner')
-  const normalizedScope = requireNonEmptyPolicyStr(scopeKey, 'scopeKey')
-  const cutoffIso = new Date(nowMs - PROMOTION_WINDOW_MS).toISOString()
-  const nowIso = new Date(nowMs).toISOString()
-
-  const existingOpen = db.prepare("SELECT * FROM learning_proposals WHERE owner = ? AND scope_key = ? AND kind = 'send_mode_promotion' AND status = 'open' LIMIT 1").get(normalizedOwner, normalizedScope)
-  if (existingOpen) return mapLearningProposal(existingOpen)
-
-  const unmodifiedRow = db.prepare("SELECT COUNT(*) AS count FROM learning_signals WHERE owner = ? AND scope_key = ? AND kind = 'draft_approved_unmodified' AND created_at >= ? AND created_at <= ?").get(normalizedOwner, normalizedScope, cutoffIso, nowIso)
-  const unmodified14d = Number(unmodifiedRow?.count ?? 0)
-  if (unmodified14d < PROMOTION_MIN_UNMODIFIED_14D) return null
-
-  const last10Rows = db.prepare("SELECT kind FROM learning_signals WHERE owner = ? AND scope_key = ? AND kind IN ('draft_approved_unmodified', 'draft_edited', 'draft_rejected_explicit') AND created_at <= ? ORDER BY created_at DESC, rowid DESC LIMIT 10").all(normalizedOwner, normalizedScope, nowIso)
-  if (last10Rows.length < PROMOTION_MIN_LAST_10_ADOPTED) return null
-  const last10Unmodified = last10Rows.filter(r => String(r.kind) === 'draft_approved_unmodified').length
-  const last10Adopted = last10Rows.filter(r => String(r.kind) === 'draft_approved_unmodified' || String(r.kind) === 'draft_edited').length
-  if (last10Unmodified < PROMOTION_MIN_LAST_10_ADOPTED || last10Adopted < PROMOTION_MIN_LAST_10_ADOPTED) return null
-
-  const incidentRows = db.prepare("SELECT kind, payload_json FROM learning_signals WHERE owner = ? AND scope_key = ? AND created_at >= ? AND created_at <= ? AND kind IN ('verdict_violation', 'disclosure_corrected', 'draft_rejected_explicit')").all(normalizedOwner, normalizedScope, cutoffIso, nowIso)
-  const redlineIncidents = incidentRows.filter(r => {
-    const k = String(r.kind)
-    if (k === 'verdict_violation' || k === 'disclosure_corrected') return true
-    try { return (JSON.parse(String(r.payload_json)) as { redlineIncident?: boolean }).redlineIncident === true } catch { return false }
-  }).length
-  if (redlineIncidents > 0) return null
-
-  const proposalId = `prop_${randomUUID()}`
-  const payload = { unmodified14d, last10Unmodified, last10Adopted, redlineIncidents: 0, recommendedSendMode: 'auto-silent', requiresHumanConfirm: true }
-  db.prepare("INSERT INTO learning_proposals (proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at) VALUES (?, ?, 'send_mode_promotion', ?, ?, 'open', ?, NULL)").run(proposalId, normalizedOwner, normalizedScope, JSON.stringify(payload), nowMs)
-  const created = db.prepare('SELECT * FROM learning_proposals WHERE proposal_id = ?').get(proposalId)
-  return created ? mapLearningProposal(created) : null
 }
 
 export function evaluateExplicitRejectionStreak(opts: {
@@ -97,15 +54,11 @@ export function resolveProposalRecord(
   proposalId: string,
   action: 'accepted' | 'dismissed',
   nowMs: number,
-  onAcceptPromotion: (scopeKey: string) => void,
 ): LearningProposalRecord {
   const row = db.prepare('SELECT * FROM learning_proposals WHERE proposal_id = ?').get(proposalId)
   const existing = row ? mapLearningProposal(row) : null
   if (!existing || existing.owner !== owner) throw new OutboundError(404, 'not_found', `Learning proposal not found: ${proposalId}`)
   if (existing.status !== 'open') return existing
   db.prepare('UPDATE learning_proposals SET status = ?, resolved_at = ? WHERE proposal_id = ?').run(action, nowMs, proposalId)
-  if (action === 'accepted' && existing.kind === 'send_mode_promotion') {
-    onAcceptPromotion(existing.scopeKey)
-  }
   return mapLearningProposal(db.prepare('SELECT * FROM learning_proposals WHERE proposal_id = ?').get(proposalId)!)
 }

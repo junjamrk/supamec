@@ -30,7 +30,7 @@ import {
 import {
   createCoreMcpHttpHandler,
   createCoreMcpServer,
-  createExternalCliMcpMountConfig,
+  createAcpMcpMountConfig,
   createSanitizedMcpEnv,
   isLoopbackAddress,
 } from '../mcp/server.ts'
@@ -233,23 +233,8 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     })
 
     // Also make contact auto-silent eligible to prove MCP create_draft NEVER auto-sends!
-    for (let i = 0; i < 10; i += 1) {
-      store.sendModes.recordPromotionEvent({
-        owner,
-        contactRef: dmNormal,
-        category: 'general',
-        modified: false,
-        at: nowMs - (i + 1) * 1000,
-      })
-    }
-    store.sendModes.setPolicy({
-      owner,
-      contactRef: dmNormal,
-      category: 'general',
-      initiative: 'proactive',
-      sendMode: 'auto-silent',
-      at: nowMs,
-    })
+    new UnifiedPolicyGate(store.rawDb).setDial(owner, `contact:${dmNormal}`, 'autonomyLevel', 'silent_auto', nowMs)
+    new UnifiedPolicyGate(store.rawDb).setDial(owner, `contact:${dmNormal}`, 'initiative', 2, nowMs)
 
     store.outbound.registerChannel({
       channelId: 'manual',
@@ -448,19 +433,19 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
       requiresApproval: boolean
       sent: boolean
       origin: string
-      sendMode: string
+      autonomy: string
     }>(draftRes)
     assert.equal(draftData.ok, true)
     assert.equal(draftData.state, 'draft')
     assert.equal(draftData.requiresApproval, true)
     assert.equal(draftData.sent, false)
     assert.equal(draftData.origin, 'agent_inferred')
-    assert.equal(draftData.sendMode, 'default')
+    assert.equal(draftData.autonomy, 'ask')
     assert.equal(writeCalls, 0)
     const savedIntent = gate.getIntent(owner, draftData.idempotencyKey)
     assert.equal(savedIntent?.state, 'draft')
     assert.equal(savedIntent?.isChildSession, true)
-    assert.equal(savedIntent?.sendMode, 'default')
+    assert.equal(savedIntent?.autonomy, 'ask')
 
     // L4 target rejected for maxSensitivity='normal'
     const draftL4Res = await client.callTool({
@@ -929,13 +914,13 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
       idempotencyKey: string
       state: string
       sent: boolean
-      sendMode: string
+      autonomy: string
       memoryTrustTags?: string[]
     }>(workDraftRes)
     assert.equal(workDraft.ok, true)
     assert.equal(workDraft.state, 'draft')
     assert.equal(workDraft.sent, false)
-    assert.equal(workDraft.sendMode, 'default')
+    assert.equal(workDraft.autonomy, 'ask')
     assert.deepEqual(workDraft.memoryTrustTags, ['agent_dreamed'])
     const savedIntent = gate.getIntent(owner, workDraft.idempotencyKey)
     assert.deepEqual(savedIntent?.memoryTrustTags, ['agent_dreamed'])
@@ -1182,23 +1167,22 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     assert.ok(sessionId && sessionId.length > 0)
     assert.equal(httpHandler.activeSessionCount(), 1)
 
-    // External CLI auto-mount config for Codex, Claude, and ACP
-    for (const cli of ['codex', 'claude', 'acp'] as const) {
-      const mount = createExternalCliMcpMountConfig({
-        targetCli: cli,
-        transport: 'streamable-http',
-        url: 'http://127.0.0.1:43123/mcp',
-        token: httpHandler.token,
-        baseEnv: { PATH: '/usr/bin', VAULT_TOKEN: 'secret-never-leaked' },
-      })
-      assert.equal(mount.cli, cli)
-      assert.equal(mount.token, httpHandler.token)
-      assert.equal(mount.maxSensitivity, 'normal')
-      assert.equal(mount.env.VAULT_TOKEN, undefined)
-      if (cli === 'codex') assert.ok(mount.cliArgs.some(a => a.includes('mcp_servers.')))
-      if (cli === 'claude') assert.ok(mount.mcpConfigJson?.includes(httpHandler.token))
-      if (cli === 'acp') assert.equal(mount.acpMcpServers?.length, 1)
-    }
+    // ACP agent auto-mount config
+    const mount = createAcpMcpMountConfig({
+      transport: 'streamable-http',
+      url: 'http://127.0.0.1:43123/mcp',
+      token: httpHandler.token,
+      baseEnv: { PATH: '/usr/bin', VAULT_TOKEN: 'secret-never-leaked' },
+    })
+    assert.equal(mount.token, httpHandler.token)
+    assert.equal(mount.maxSensitivity, 'normal')
+    assert.equal(mount.env.VAULT_TOKEN, undefined)
+    assert.deepEqual(mount.mcpServers, [{
+      type: 'http',
+      name: mount.serverName,
+      url: 'http://127.0.0.1:43123/mcp',
+      headers: [{ name: 'Authorization', value: `Bearer ${httpHandler.token}` }],
+    }])
   })
 
   it('McpClientHub parses mcp.json, sanitizes stdio env, discovers mcp.<server>.<tool>, handles listChanged, and filters per AgentSpec', async t => {
@@ -1613,17 +1597,6 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     assert.equal(gatedJson.blocked, true)
     assert.equal(gatedJson.decision, 'require_approval')
     assert.equal(gatedJson.code, 'policy_approval_required')
-
-    // Never place Bearer tokens in CLI argv
-    for (const cli of ['codex', 'claude', 'cursor', 'acp'] as const) {
-      const mount = createExternalCliMcpMountConfig({
-        targetCli: cli,
-        transport: 'streamable-http',
-        url: 'http://127.0.0.1:43123/mcp',
-        token: 'secret_bearer_token_xyz',
-      })
-      assert.equal(mount.cliArgs.some(a => a.includes('secret_bearer_token_xyz')), false)
-    }
 
     // 3. McpClientHub Codemode, requiresApproval, sensitivity enforcement, SSRF & backoff
     await assert.rejects(

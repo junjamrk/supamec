@@ -1,7 +1,7 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { sendModes, type SendMode } from '../domain.ts'
+import { agentSessionLevelSchema, stricterSessionLevel, type AgentSessionLevel } from '../policy/autonomy.ts'
 import type { RuntimeSensitivity } from '../runtime/types.ts'
 import {
   AGENT_SPEC_V4_COLUMNS,
@@ -40,6 +40,9 @@ import {
   type SandboxTier,
   type WorkspaceMode as WorkspaceModeV4,
 } from './agent-spec.ts'
+
+import { extractCanonicalRuntimeId, isExternalCliRuntime } from './runtime-ids.ts'
+export { EXTERNAL_CLI_RUNTIMES, extractCanonicalRuntimeId, isExternalCliRuntime } from './runtime-ids.ts'
 
 export {
   AGENT_EFFORTS,
@@ -123,15 +126,6 @@ export const DIFF_NOTE_STATUSES = ['pending', 'sent', 'resolved'] as const
 export type DiffNoteStatus = (typeof DIFF_NOTE_STATUSES)[number]
 export const diffNoteStatusSchema = z.enum(DIFF_NOTE_STATUSES)
 
-export const EXTERNAL_CLI_RUNTIMES: ReadonlySet<string> = immutableSet([
-  'codex',
-  'claude',
-  'opencode',
-  'acp',
-  'pty',
-  'microvm',
-])
-
 export const INTERNAL_RUNTIMES: ReadonlySet<string> = immutableSet([
   'internal',
   'local',
@@ -146,13 +140,6 @@ export const SENSITIVITY_RANK: Readonly<Record<RuntimeSensitivity, number>> = {
   l4: 2,
 }
 
-export const SEND_MODE_RANK: Readonly<Record<SendMode, number>> = {
-  strict: 0,
-  default: 1,
-  'auto-60s': 2,
-  'auto-silent': 3,
-}
-
 export const SANDBOX_PRIVILEGE_RANK: Readonly<Record<SandboxTier, number>> = {
   seatbelt_ro: 0,
   seatbelt_egress: 1,
@@ -160,30 +147,6 @@ export const SANDBOX_PRIVILEGE_RANK: Readonly<Record<SandboxTier, number>> = {
   srt: 3,
   seatbelt_rw: 4,
   ssh_remote: 5,
-}
-
-export function extractCanonicalRuntimeId(runtimeId: string): string {
-  const normalized = runtimeId.trim().toLowerCase()
-  if (!normalized) return ''
-  const colonIdx = normalized.indexOf(':')
-  if (colonIdx > 0 && colonIdx < normalized.length - 1) {
-    const head = normalized.slice(0, colonIdx)
-    const tail = normalized.slice(colonIdx + 1)
-    if (EXTERNAL_CLI_RUNTIMES.has(head)) {
-      return head
-    }
-    return extractCanonicalRuntimeId(tail)
-  }
-  for (const ext of EXTERNAL_CLI_RUNTIMES) {
-    if (normalized === ext || normalized.startsWith(`${ext}-`)) {
-      return ext
-    }
-  }
-  return normalized
-}
-
-export function isExternalCliRuntime(runtimeId: string): boolean {
-  return EXTERNAL_CLI_RUNTIMES.has(extractCanonicalRuntimeId(runtimeId))
 }
 
 export function maxSensitivityLevel(a: RuntimeSensitivity, b: RuntimeSensitivity): RuntimeSensitivity {
@@ -242,8 +205,6 @@ export function sensitivityFromTaintTags(
 export function isFirstPartyModelPrefix(model: string, prefixes: readonly string[] = []): boolean {
   const lowerModel = model.trim().toLowerCase()
   if (
-    lowerModel.startsWith('aiu-gateway/') ||
-    lowerModel.startsWith('aiu/') ||
     lowerModel.startsWith('internal/') ||
     lowerModel.startsWith('local/') ||
     lowerModel.startsWith('first-party/')
@@ -308,23 +269,17 @@ export function resolveProviderSensitivityCeiling(
   return inferredModelCeiling
 }
 
-export function clampChildSendMode(
-  requested: SendMode | undefined,
-  parentSendMode: SendMode,
+/**
+ * I4: an agent-spawned child never holds more autonomy than its parent and never auto-sends; the
+ * owner spawning from the UI sets the level directly.
+ */
+export function clampChildAutonomy(
+  requested: AgentSessionLevel | undefined,
+  parent: AgentSessionLevel,
   source: SpawnSource,
-): SendMode {
-  if (requested === 'auto-60s') {
-    throw new Error("SendMode 'auto-60s' is globally disallowed")
-  }
-  if (source === 'owner_ui') {
-    return requested ?? parentSendMode
-  }
-  // I4: children NEVER inherit auto-* and are clamped <= 'default'
-  const baseMode = requested ?? parentSendMode
-  if (baseMode === 'strict' || parentSendMode === 'strict') {
-    return 'strict'
-  }
-  return 'default'
+): AgentSessionLevel {
+  if (source === 'owner_ui') return requested ?? parent
+  return stricterSessionLevel(stricterSessionLevel(requested ?? parent, parent), 'ask')
 }
 
 export const harnessRunSchema = z.object({
@@ -368,7 +323,7 @@ export const harnessSessionSchema = z.object({
   pgid: z.number().int().nullable(),
   taintTags: z.array(z.string()),
   maxSensitivity: providerCeilingSchema,
-  sendMode: z.enum(sendModes),
+  autonomy: agentSessionLevelSchema,
   budgetTokens: z.number().int().min(0),
   usedTokens: z.number().int().min(0),
   turns: z.number().int().min(0).optional(),

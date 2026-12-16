@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import {
   runHarness2ProposeProbeCompose,
   type Harness2ComposeResult,
@@ -12,13 +12,14 @@ import { ClaimsStore } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind } from '../trust.ts'
 import { SKILL_CANDIDATE_MIN_RUNS, type SkillCandidateResult } from './schemas.ts'
+import { isVerifiedTrajectory } from '../signals.ts'
 import {
   SKILL_DISTILL_TOOL_ALLOWLIST,
-  normalizeTrajectoryPatternSlug,
   validateDistilledSkillTools,
   type SkillEvolutionGatePort,
   type SkillToolRegistryLike,
 } from './skill-distiller.ts'
+import { normalizeTrajectoryPatternSlug } from './pattern-slug.ts'
 
 export interface RefineDistilledCandidatesWithHarness2Options {
   claims: ClaimsStore
@@ -46,7 +47,7 @@ export interface RefineDistilledCandidatesWithHarness2Output {
 
 /**
  * Seeds recovery candidate `SKILL.md` drafts for daytime struggling (`failed` or high-latency `>= 2500ms`)
- * trajectory clusters that did not reach `minSatisfiedRuns` via pure satisfied runs, then runs Google
+ * trajectory clusters that did not reach `minSatisfiedRuns` via verified runs only, then runs Google
  * `Harness²` `Propose – Probe – Compose` behavioral contrast across all candidate skills.
  */
 export async function refineDistilledCandidatesWithHarness2(
@@ -110,7 +111,7 @@ export async function refineDistilledCandidatesWithHarness2(
     const combinedText = `${slug}\n${String(p.description ?? p.goal ?? '')}\n${rawSteps.join('\n')}`
     if (sig.brain === 'work' && detectL4OrSecretLeak(combinedText).leaked) continue
 
-    const satisfied = p.satisfied === true || p.outcome === 'satisfied' || p.outcome === 'success'
+    const verified = isVerifiedTrajectory(p)
     const latencyMs = Number(p.latencyMs ?? 0)
     const rawFixes = Array.isArray(p.failedCallsAndFixes) ? p.failedCallsAndFixes : []
     const fixGuardrails: string[] = []
@@ -135,7 +136,7 @@ export async function refineDistilledCandidatesWithHarness2(
       steps: rawSteps.length >= 2 ? rawSteps : [`Execute ${stepCount} verified steps for ${slug}`],
       toolsUsed,
       guardrails: fixGuardrails,
-      isStruggling: !satisfied || rawFixes.length > 0 || latencyMs >= 2_500,
+      isStruggling: !verified || rawFixes.length > 0 || latencyMs >= 2_500,
       createdAt: sig.createdAt,
     })
     grouped.set(slug, list)

@@ -1,4 +1,4 @@
-import type { SendMode } from '../../domain.ts'
+import type { AgentSessionLevel } from '../../policy/autonomy.ts'
 import type { SandboxTier } from '../../runtime/adapter.ts'
 import type { AgentEffort, AgentSpecEgress, AgentSpecSeed, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import type { AgentSpec, AgentSpecBudget, ProviderCeiling, WorkspaceMode } from '../schema.ts'
@@ -33,7 +33,7 @@ export interface ParsedAgentSpecFile {
   defaultCwd: string | null
   workspacePermission: string
   memoryScope: string
-  sendMode: SendMode
+  autonomy: AgentSessionLevel
   budget: AgentSpecBudget | null
   toolsDeny: string[]
   mcpServers: unknown[]

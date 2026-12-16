@@ -7,7 +7,6 @@ import {
 } from '../../core/sdk/index.ts'
 import { runCommandInSanitizedSandbox } from './git-forge-sandbox.ts'
 import {
-  createDefaultCodebaseCliTransport,
   createDefaultGhCliTransport,
   createGitForgeChannelWriters,
   createLocalGitChannelWriter,
@@ -26,7 +25,6 @@ import {
 } from './git-forge-types.ts'
 
 export {
-  createDefaultCodebaseCliTransport,
   createGitForgeChannelWriters,
   createLocalGitChannelWriter,
   verifyPushSnapshot,
@@ -44,13 +42,13 @@ export type {
 
 export class BaseGitForgeProvider implements GitForgeProvider {
   readonly id: string
-  readonly channel: 'github_pr' | 'codebase_mr'
+  readonly channel: 'github_pr'
   private readonly platform: string
   private readonly transport: GitForgeTransport
 
   constructor(opts: {
     id: string
-    channel: 'github_pr' | 'codebase_mr'
+    channel: 'github_pr'
     platform: string
     transport: GitForgeTransport
   }) {
@@ -291,17 +289,6 @@ export class GitHubForgeProvider extends BaseGitForgeProvider {
       channel: 'github_pr',
       platform: 'github',
       transport: transport ?? createDefaultGhCliTransport(),
-    })
-  }
-}
-
-export class CodebaseForgeProvider extends BaseGitForgeProvider {
-  constructor(transport?: GitForgeTransport) {
-    super({
-      id: 'codebase',
-      channel: 'codebase_mr',
-      platform: 'bytedance',
-      transport: transport ?? createDefaultCodebaseCliTransport(),
     })
   }
 }

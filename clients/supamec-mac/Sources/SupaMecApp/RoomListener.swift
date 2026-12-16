@@ -1,5 +1,6 @@
 import SupaMecClient
 import SwiftUI
+import SupaMecAPI
 
 /// Each room independently opts in. Only an exact command typed by the owner can start a task.
 struct RoomCommand {
@@ -47,9 +48,9 @@ final class RoomListener: ObservableObject {
     }
   }
   private let defaults: UserDefaults
-  var coreClient: CoreReadClient?
+  var coreClient: CoreClient?
   private var watching: Set<String> = []
-  init(defaults: UserDefaults, coreClient: CoreReadClient? = nil) {
+  init(defaults: UserDefaults, coreClient: CoreClient? = nil) {
     self.defaults = defaults
     self.coreClient = coreClient
     saved =
@@ -199,8 +200,6 @@ struct RoomListenerToggle: View {
 struct RoomJobStrip: View {
   @ObservedObject var listener: RoomListener
   let scope: String
-  let live: Bool
-  let insert: (String) -> Void
   let inspect: () -> Void
   @ObservedObject private var prefs = DesktopPreferences.shared
   var body: some View {
@@ -218,12 +217,6 @@ struct RoomJobStrip: View {
             Theme.muted)
         }
         Spacer()
-        if live && job.status == "completed" {
-          Button(prefs.text("加入草稿", "Add to draft")) {
-            insert(job.output)
-            listener.dismiss(scope)
-          }
-        }
         Button(prefs.text("任务记录", "Task history"), action: inspect)
         if job.status != "running" {
           Button {

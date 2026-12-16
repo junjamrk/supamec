@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class SyntheticCore: URLProtocol, @unchecked Sendable {
   // Every session in this suite installs this protocol for all URLs. No socket is opened.
@@ -233,10 +234,10 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
   }
 }
 
-private func synthetic(_ port: Int, token: String = "synthetic-launch-token") throws -> CoreReadClient {
+private func synthetic(_ port: Int, token: String = "synthetic-launch-token") throws -> CoreClient {
   let configuration = URLSessionConfiguration.ephemeral
   configuration.protocolClasses = [SyntheticCore.self]
-  return try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: token, configuration: configuration)
+  return try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: token, configuration: configuration)
 }
 
 @MainActor @Test func historicalBusinessEvidenceValidatesScopeTypesAndRevocation() async throws {
@@ -245,14 +246,14 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
     await inbox.refresh()
     await inbox.select(try #require(inbox.notices.first))
     let decision = try #require(inbox.decision), ref = try #require(decision.observationRef)
-    await #expect(throws: CoreReadError.missing) { try await api.observation("observation/private/9", for: decision) }
+    await #expect(throws: CoreError.missing) { try await api.observation("observation/private/9", for: decision) }
     switch port {
-    case 21441: await #expect(throws: CoreReadError.identityChanged) { try await api.observation(ref, for: decision) }
-    case 21442,21443: await #expect(throws: CoreReadError.badResponse) { try await api.observation(ref, for: decision) }
+    case 21441: await #expect(throws: CoreError.identityChanged) { try await api.observation(ref, for: decision) }
+    case 21442,21443: await #expect(throws: CoreError.badResponse) { try await api.observation(ref, for: decision) }
     default:
       let item = try await api.observation(ref, for: decision)
       guard case .boolean(false) = item.fields.first?.value else { Issue.record("Lost false field"); return }
-      if port == 21444 { await #expect(throws: CoreReadError.missing) { try await api.observation(ref, for: decision) } }
+      if port == 21444 { await #expect(throws: CoreError.missing) { try await api.observation(ref, for: decision) } }
     }
   }
 }
@@ -270,7 +271,7 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
       #expect(inbox.sourceWindow == nil && inbox.decision?.id == 71)
       #expect(SyntheticCore.log(port).filter({ $0.url?.path == "/api/decisions/71" }).count == 2)
     } else if port == 21431 {
-      #expect(inbox.sourceWindow == nil && inbox.sourceError == CoreReadError.badResponse.localizedDescription)
+      #expect(inbox.sourceWindow == nil && inbox.sourceError == CoreError.badResponse.localizedDescription)
     } else { #expect(inbox.sourceWindow == nil && inbox.notices.isEmpty && inbox.decision == nil) }
   }
 }
@@ -300,8 +301,8 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   #expect(ReadOnlyLaunchMode(arguments: ["--core", "http://localhost:8100"]) == .core(URL(string: "http://127.0.0.1:8100")!))
   #expect(ReadOnlyLaunchMode(arguments: ["--core", "http://[::1]:8100"]) != nil)
   #expect(ReadOnlyLaunchMode(arguments: ["--core", "http://127.0.0.1", "secret"]) == nil)
-  #expect(throws: CoreReadError.missingToken) { try synthetic(21401, token: "") }
-  #expect(throws: CoreReadError.missingToken) { try synthetic(21401, token: "line\nvalue") }
+  #expect(throws: CoreError.missingToken) { try synthetic(21401, token: "") }
+  #expect(throws: CoreError.missingToken) { try synthetic(21401, token: "line\nvalue") }
 }
 
 @MainActor @Test func listAndDetailUseSeparateIDsAndPassOnlyTheReadToken() async throws {
@@ -318,7 +319,7 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   await inbox.loadMore()
   #expect(inbox.notices.map(\.id) == ["notice-2", "notice-1"] && !inbox.hasMore)
   await inbox.select(try #require(inbox.notices.first))
-  #expect(inbox.decision == nil && inbox.detailError == CoreReadError.missing.localizedDescription)
+  #expect(inbox.decision == nil && inbox.detailError == CoreError.missing.localizedDescription)
   let requests = SyntheticCore.log(21401)
   #expect(requests.compactMap { $0.url?.path } == ["/api/notifications", "/api/decisions/71", "/api/notifications", "/api/decisions/86"])
   #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.httpBody == nil && $0.value(forHTTPHeaderField: "X-MEC-Token") == "synthetic-launch-token" })
@@ -329,12 +330,12 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
 @MainActor @Test func authorizationAndIncompatibleDetailsHaveExplicitStates() async throws {
   let denied = try CoreInbox(client: synthetic(21403))
   await denied.refresh()
-  #expect(denied.notices.isEmpty && denied.listError == CoreReadError.forbidden.localizedDescription)
+  #expect(denied.notices.isEmpty && denied.listError == CoreError.forbidden.localizedDescription)
   for port in [21404, 21405, 21406] {
     let inbox = try CoreInbox(client: synthetic(port))
     await inbox.refresh()
     await inbox.select(try #require(inbox.notices.first))
-    #expect(inbox.decision == nil && inbox.detailError == CoreReadError.badResponse.localizedDescription)
+    #expect(inbox.decision == nil && inbox.detailError == CoreError.badResponse.localizedDescription)
     #expect(inbox.notices.count == 1)
   }
 }
@@ -342,18 +343,7 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
 @MainActor @Test func redirectCannotLeaveTheLoopbackOrigin() async throws {
   let inbox = try CoreInbox(client: synthetic(21409))
   await inbox.refresh()
-  #expect(inbox.notices.isEmpty && inbox.listError == CoreReadError.badStatus(307).localizedDescription)
-  // Exercise the URLSession redirect delegate without opening a socket.
-  let session = URLSession(configuration: .ephemeral)
-  defer { session.invalidateAndCancel() }
-  let original = URL(string: "http://127.0.0.1:21409/api/notifications")!
-  let request = URLRequest(url: URL(string: "https://offbox.invalid:21409/new-location")!)
-  let response = HTTPURLResponse(url: original, statusCode: 307, httpVersion: "HTTP/1.1",
-                                 headerFields: ["Location": request.url!.absoluteString])!
-  var called = false
-  LocalCoreDelegate().urlSession(session, task: session.dataTask(with: original), willPerformHTTPRedirection: response,
-                                 newRequest: request) { proposed in called = true; #expect(proposed == nil) }
-  #expect(called)
+  #expect(inbox.notices.isEmpty && inbox.listError == CoreError.badStatus(307).localizedDescription)
   #expect(SyntheticCore.log(21409).compactMap { $0.url?.host } == ["127.0.0.1"])
 }
 
@@ -486,11 +476,11 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
     await reader.refresh()
     let item=try #require(reader.page?.items.first),entry=try #require(item.history.first)
     let ref=try #require(entry.evidence?.first?.ref)
-    await #expect(throws:CoreReadError.missing) { try await api.observation("observation/private/14",for:item,entry:entry) }
+    await #expect(throws:CoreError.missing) { try await api.observation("observation/private/14",for:item,entry:entry) }
     switch port {
-    case 21461: await #expect(throws:CoreReadError.identityChanged) { try await api.observation(ref,for:item,entry:entry) }
-    case 21462...21464: await #expect(throws:CoreReadError.badResponse) { try await api.observation(ref,for:item,entry:entry) }
-    case 21465: await #expect(throws:CoreReadError.missing) { try await api.observation(ref,for:item,entry:entry) }
+    case 21461: await #expect(throws:CoreError.identityChanged) { try await api.observation(ref,for:item,entry:entry) }
+    case 21462...21464: await #expect(throws:CoreError.badResponse) { try await api.observation(ref,for:item,entry:entry) }
+    case 21465: await #expect(throws:CoreError.missing) { try await api.observation(ref,for:item,entry:entry) }
     default:
       let proof=try await api.observation(ref,for:item,entry:entry)
       #expect(proof.obligationId==item.id && proof.decisionId==nil && proof.freshUntil==nil)

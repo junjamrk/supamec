@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { LoopLedgerPort, LoopUpsertInput, PackKVStore } from '../../pack-ports.ts'
 import { ensureOpenLoopsUnifiedColumns } from '../../storage/migrations/index.ts'
+import { NOT_RESPONSIBILITY_SQL } from '../../storage/migrations/064-responsibility-loops.ts'
 
 export type OpenLoopState = 'pending_me' | 'waiting_other' | 'snoozed' | 'done' | 'ignored'
 export type OpenLoopDirection = 'i_owe' | 'owed_to_me' | 'waiting_on'
@@ -483,6 +484,7 @@ export class LoopRecords implements LoopLedgerPort {
   listLoops(owner: string, opts: { stream?: string; states?: readonly OpenLoopState[]; includeSuperseded?: boolean } = {}): OpenLoopRecord[] {
     const rows = this.db.prepare(`
       SELECT * FROM open_loops WHERE owner = ? AND (? IS NULL OR stream = ?) AND (? = 1 OR superseded_by_id IS NULL)
+        AND ${NOT_RESPONSIBILITY_SQL}
       ORDER BY updated_at DESC, opened_at ASC
     `).all(owner, opts.stream ?? null, opts.stream ?? null, opts.includeSuperseded ? 1 : 0).map((r) => this.mapLoop(r))
     if (opts.states && opts.states.length > 0) {
@@ -518,6 +520,7 @@ export class LoopRecords implements LoopLedgerPort {
       WHERE owner = ?
         AND (? IS NULL OR stream = ?)
         AND (? = 1 OR superseded_by_id IS NULL)
+        AND ${NOT_RESPONSIBILITY_SQL}
         ${stateSql}
         ${excludeCandSql}
       ORDER BY updated_at DESC, opened_at ASC
@@ -544,7 +547,7 @@ export class LoopRecords implements LoopLedgerPort {
         conversation_key AS conversationKey, origin_source AS originSource, origin_id AS originId
       FROM open_loops
       WHERE owner = ? AND superseded_by_id IS NULL AND state NOT IN ('done', 'ignored', 'snoozed')
-        AND kind != 'candidate' AND origin_source != 'funnel_candidates'
+        AND kind != 'candidate' AND origin_source != 'funnel_candidates' AND ${NOT_RESPONSIBILITY_SQL}
       ORDER BY updated_at DESC, opened_at ASC
     `).all(owner) as Array<DeskLoop & { direction: OpenLoopDirection }>
     for (const row of rows) {
@@ -561,6 +564,7 @@ export class LoopRecords implements LoopLedgerPort {
       WHERE owner = ?
         AND superseded_by_id IS NULL
         AND state IN ('pending_me', 'waiting_other', 'snoozed')
+        AND ${NOT_RESPONSIBILITY_SQL}
       ORDER BY COALESCE(sla_due_at, due_at, opened_at) ASC, updated_at DESC
     `).all(owner).map((r) => this.mapUnifiedLoop(r))
   }
@@ -620,7 +624,7 @@ export class LoopRecords implements LoopLedgerPort {
     return this.db.prepare(`
       SELECT DISTINCT l.* FROM open_loops l
       LEFT JOIN entity_links e ON e.loop_id = l.loop_id
-      WHERE l.owner = ? AND (e.entity_key = ? OR l.entity_key = ?)
+      WHERE l.owner = ? AND (e.entity_key = ? OR l.entity_key = ?) AND l.origin_source <> 'responsibility'
       ORDER BY l.updated_at DESC
     `).all(owner, entityKey, entityKey).map((r) => this.mapLoop(r))
   }

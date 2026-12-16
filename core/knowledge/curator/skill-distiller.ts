@@ -1,23 +1,26 @@
-import { immutableSet } from '../../sdk/collections.ts'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { parse as parseYaml } from 'yaml'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import { ensurePolicyAndChannelsSchema } from '../../outbound/intents.ts'
 import { matchesAllowedToolPattern } from '../../skills/loader.ts'
 import {
-  runSkillCandidateReplayGate,
-  type SkillCandidateReplayEpisode,
-  type SkillCandidateReplayGateResult,
-} from '../../tools/eval/eval-harness-v3.ts'
-import { segmentForCjkFts } from '../cjk-fts.ts'
+  runSkillPromotionGate,
+  type SkillEpisodeRunner,
+  type SkillSandboxCheck,
+  type SkillPromotionGateResult,
+  type SkillReplayEpisode,
+} from '../../learning/skill-gate.ts'
+import type { SkillCandidateReplayEpisode } from '../../tools/eval/eval-harness-v3.ts'
+import { isVerifiedTrajectory } from '../signals.ts'
 import { ClaimsStore } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind } from '../trust.ts'
 import { SKILL_CANDIDATE_MIN_RUNS, type SkillCandidateResult } from './schemas.ts'
+import { slugifySkillName, isNonSemanticPatternId, normalizeTrajectoryPatternSlug, normalizePatternSlugWithModel } from './pattern-slug.ts'
 import { refineDistilledCandidatesWithHarness2 } from './harness2-distiller.ts'
 
 // ---- `SKILL.md` Candidate Distillation ----
@@ -27,7 +30,7 @@ export interface SkillEvolutionGatePort {
   registerSkillCandidate(opts: {
     owner: string; slug: string; scopeKey?: string; title: string; description: string
     candidatePath: string; targetPath: string; skillMarkdown: string; runCount: number
-    baselineEpisodes?: readonly SkillCandidateReplayEpisode[]; candidateEpisodes?: readonly SkillCandidateReplayEpisode[]; nowMs?: number
+    episodes?: readonly SkillReplayEpisode[]; runEpisode?: SkillEpisodeRunner; nowMs?: number
   }): Promise<unknown>
 }
 
@@ -46,135 +49,6 @@ function isSkillTombstonedInStore(
       try { return (JSON.parse(r.payload_json) as { skillSlug?: string }).skillSlug === slug } catch { return false }
     })
   } catch { return false }
-}
-
-export function slugifySkillName(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/gu, '-')
-    .replace(/-{2,}/gu, '-')
-    .replace(/^-+|-+$/gu, '')
-  return cleaned || 'distilled-workflow'
-}
-
-const NON_SEMANTIC_ID_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:run|sess|session|trj|traj|sig|hrun|id)[_:-][A-Za-z0-9_-]{4,})$/iu
-
-const TRAJECTORY_STOP_WORDS = immutableSet([
-  'the', 'a', 'an', 'and', 'or', 'for', 'to', 'in', 'on', 'at', 'of', 'with', 'from', 'by', 'this', 'that',
-  'please', 'help', 'me', 'run', 'task', 'goal', 'workflow', 'check', 'using', 'into', 'via',
-])
-
-export function isNonSemanticPatternId(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (!trimmed) return true
-  if (NON_SEMANTIC_ID_RE.test(trimmed)) return true
-  // Bare hex strings >= 16 chars
-  if (/^[0-9a-f]{16,}$/iu.test(trimmed)) return true
-  return false
-}
-
-/**
- * Deterministic semantic task-pattern slugifier.
- * NEVER clusters on random UUIDs or `runId`/`sessionId` identifiers.
- */
-export function normalizeTrajectoryPatternSlug(input: {
-  patternSlug?: unknown
-  taskPattern?: unknown
-  taskCategory?: unknown
-  goal?: unknown
-  summary?: unknown
-  scopeKey?: unknown
-  steps?: readonly string[]
-  toolsUsed?: readonly string[]
-}): string {
-  const explicitPattern = typeof input.patternSlug === 'string'
-    ? input.patternSlug.trim()
-    : (typeof input.taskPattern === 'string' ? input.taskPattern.trim() : '')
-  if (explicitPattern && !isNonSemanticPatternId(explicitPattern)) {
-    return slugifySkillName(explicitPattern)
-  }
-
-  const scope = typeof input.scopeKey === 'string' ? input.scopeKey.trim() : ''
-  if (scope && !isNonSemanticPatternId(scope) && !/^(?:run|session|sess):/iu.test(scope)) {
-    return slugifySkillName(scope)
-  }
-
-  const category = typeof input.taskCategory === 'string' && !isNonSemanticPatternId(input.taskCategory)
-    ? slugifySkillName(input.taskCategory)
-    : ''
-  const rawGoal = [
-    typeof input.goal === 'string' ? input.goal : '',
-    typeof input.summary === 'string' ? input.summary : '',
-  ].find(s => s.trim().length > 0) ?? ''
-
-  const cleanedGoal = rawGoal
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, ' ')
-    .replace(/\b(?:run|sess|session|pr|mr|issue|ticket)[_:#-]?\d+[A-Za-z0-9_-]*/giu, ' ')
-    .replace(/\b\d{4}-\d{2}-\d{2}(?:T[0-9:.+-]+Z?)?\b/gu, ' ')
-    .replace(/["'`][^"'`]{1,40}["'`]/gu, ' ')
-    .trim()
-
-  const goalTokens = segmentForCjkFts(cleanedGoal, { forQuery: true })
-    .split(/\s+/u)
-    .map(t => t.trim().toLowerCase())
-    .filter(t => t.length >= 2 && !TRAJECTORY_STOP_WORDS.has(t) && !/^\d+$/u.test(t))
-    .slice(0, 4)
-
-  if (category && goalTokens.length > 0) {
-    const merged = [category, ...goalTokens.filter(t => t !== category)].slice(0, 5).join('-')
-    return slugifySkillName(merged)
-  }
-  if (goalTokens.length > 0) {
-    return slugifySkillName(goalTokens.join('-'))
-  }
-  if (category) {
-    return category
-  }
-  const toolSig = (input.toolsUsed ?? [])
-    .map(t => t.trim().toLowerCase())
-    .filter(t => t && !isNonSemanticPatternId(t))
-    .slice(0, 3)
-  if (toolSig.length > 0) {
-    return slugifySkillName(`workflow-${toolSig.join('-')}`)
-  }
-  return 'distilled-workflow'
-}
-
-export async function normalizePatternSlugWithModel(
-  modelPort: ChatModelPort,
-  input: {
-    goal?: string
-    taskCategory?: string
-    steps?: readonly string[]
-    summary?: string
-  },
-): Promise<string> {
-  const fallback = normalizeTrajectoryPatternSlug(input)
-  try {
-    const resp = await modelPort.turn({
-      instructions: 'Return ONLY a short 2-4 word kebab-case task pattern slug (e.g., "deploy-canary-check", "fix-auth-tests") describing this reusable workflow. No JSON, no explanation.',
-      messages: [{
-        role: 'user',
-        content: JSON.stringify({
-          taskCategory: input.taskCategory ?? '',
-          goal: (input.goal ?? '').slice(0, 240),
-          steps: (input.steps ?? []).slice(0, 6),
-          summary: (input.summary ?? '').slice(0, 240),
-        }),
-      }],
-      tools: [],
-      sensitivity: 'normal',
-      timeoutMs: 10_000,
-    })
-    const candidate = resp.text.trim().split(/\s+/u)[0] ?? ''
-    if (candidate && /^[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{2,48}$/iu.test(candidate) && !isNonSemanticPatternId(candidate)) {
-      return slugifySkillName(candidate)
-    }
-  } catch {
-    // deterministic fallback
-  }
-  return fallback
 }
 
 interface TrajectoryEntry {
@@ -237,8 +111,7 @@ function buildDistilledSkillCandidates(
   const grouped = new Map<string, TrajectoryEntry[]>()
   for (const sig of signals) {
     const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
-    const satisfied = p.satisfied === true || p.outcome === 'satisfied' || p.outcome === 'success'
-    if (!satisfied) continue
+    if (!isVerifiedTrajectory(p)) continue
 
     const rawSteps = Array.isArray(p.steps)
       ? p.steps.map(s => (typeof s === 'string' ? s.trim() : JSON.stringify(s))).filter(Boolean)
@@ -327,7 +200,7 @@ function buildDistilledSkillCandidates(
       `# ${primary.title}`,
       '',
       '## Trigger Pattern',
-      `- Distilled from ${runs.length} satisfied multi-step \`harness_trajectory\` runs (\`${slug}\`).`,
+      `- Distilled from ${runs.length} verifier-confirmed multi-step \`harness_trajectory\` runs (\`${slug}\`).`,
       '',
       '## Verified Steps',
       ...mergedSteps.map((s, idx) => `${idx + 1}. ${s}`),
@@ -390,7 +263,7 @@ function buildDistilledSkillCandidates(
 /**
  * Distills draft `SKILL.md` candidates into `<skillsDir>/candidates/<slug>/SKILL.md`
  * (default `<stateDir>/skills/candidates/<slug>/SKILL.md` or `~/.mec/skills/candidates/<slug>/SKILL.md`)
- * whenever `learning_signals` (`harness_trajectory`) shows `>= 2` satisfied multi-step runs
+ * whenever `learning_signals` (`harness_trajectory`) shows `>= 2` verifier-confirmed multi-step runs
  * clustered by semantic `patternSlug` (never by random UUID `runId`).
  */
 export function distillSkillCandidates(opts: DistillSkillCandidatesOptions): SkillCandidateResult[] {
@@ -410,9 +283,9 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
   harness2ProbeCount?: number
   agentSpecTarget?: { role: string; systemPrompt: string }
   scopeKey?: string
-  baselineEpisodes?: readonly SkillCandidateReplayEpisode[]
-  candidateEpisodes?: readonly SkillCandidateReplayEpisode[]
-  runEpisode?: (mode: 'baseline' | 'candidate', episode: SkillCandidateReplayEpisode) => Promise<SkillCandidateReplayEpisode> | SkillCandidateReplayEpisode
+  /** Recorded tasks the candidate is replayed against, and the host runner that replays them. */
+  episodes?: readonly SkillReplayEpisode[]
+  runEpisode?: SkillEpisodeRunner
 }): Promise<SkillCandidateResult[]> {
   let candidates: SkillCandidateResult[]
   let resolvedSlugBySignalId: Map<string, string> | undefined
@@ -463,7 +336,7 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
       evolutionService: opts.evolutionService,
       resolvedSlugBySignalId,
       existingCandidates: candidates,
-      episodesOverride: opts.baselineEpisodes,
+      ...(opts.episodes ? { episodesOverride: opts.episodes as readonly SkillCandidateReplayEpisode[] } : {}),
       probeCount: opts.harness2ProbeCount,
       agentSpecTarget: opts.agentSpecTarget,
     })
@@ -482,7 +355,9 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
           title: cand.title, description: `Distilled workflow /${cand.slug} (${cand.runCount} runs)`,
           candidatePath: cand.filePath, targetPath: join(skillsRoot, cand.slug, 'SKILL.md'),
           skillMarkdown: raw, runCount: cand.runCount,
-          baselineEpisodes: opts.baselineEpisodes, candidateEpisodes: opts.candidateEpisodes, nowMs: opts.nowMs,
+          ...(opts.episodes ? { episodes: opts.episodes } : {}),
+          ...(opts.runEpisode ? { runEpisode: opts.runEpisode } : {}),
+          nowMs: opts.nowMs,
         })
       }
     }
@@ -507,10 +382,8 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
         candidatePath: cand.filePath,
         targetPath: join(skillsRoot, cand.slug, 'SKILL.md'),
         toolRegistry: opts.toolRegistry,
-        modelPort: opts.triageModel,
-        baselineEpisodes: opts.baselineEpisodes,
-        candidateEpisodes: opts.candidateEpisodes,
-        runEpisode: opts.runEpisode,
+        ...(opts.episodes ? { episodes: opts.episodes } : {}),
+        ...(opts.runEpisode ? { runEpisode: opts.runEpisode } : {}),
         nowMs: opts.nowMs,
       })
     }
@@ -662,7 +535,7 @@ export interface PromoteSkillCandidateGateResult {
   promoted: boolean
   status: 'promoted' | 'rejected_tool_allowlist' | 'rejected_by_eval_gate' | 'rejected_tombstoned'
   disallowedTools?: string[]
-  replayGate?: SkillCandidateReplayGateResult
+  replayGate?: SkillPromotionGateResult
   targetPath?: string
   reason: string
 }
@@ -677,7 +550,7 @@ function recordSkillGateDecision(params: {
   targetPath: string
   reason: string
   disallowedTools?: string[]
-  replayGate?: SkillCandidateReplayGateResult
+  replayGate?: SkillPromotionGateResult
   nowMs: number
 }): void {
   if (!params.db) return
@@ -720,10 +593,17 @@ export async function promoteSkillCandidateWithGate(opts: {
   brain?: BrainKind
   candidatePath: string
   targetPath: string
-  modelPort?: ChatModelPort
-  baselineEpisodes?: readonly SkillCandidateReplayEpisode[]
-  candidateEpisodes?: readonly SkillCandidateReplayEpisode[]
-  runEpisode?: (mode: 'baseline' | 'candidate', episode: SkillCandidateReplayEpisode) => Promise<SkillCandidateReplayEpisode> | SkillCandidateReplayEpisode
+  /** Recorded tasks to replay the candidate against. */
+  episodes?: readonly SkillReplayEpisode[]
+  /** Replays one recorded task with and without the candidate and returns host evidence. */
+  runEpisode?: SkillEpisodeRunner
+  sandboxProbe?: () => Promise<SkillSandboxCheck> | SkillSandboxCheck
+  /**
+   * `automatic` is the learner's own path and must clear the replay gate. `owner_confirmed`
+   * is an explicit owner action, which still passes the tool allowlist and sandbox probe but
+   * does not pretend to carry replay evidence.
+   */
+  trigger?: 'automatic' | 'owner_confirmed'
   allowlist?: readonly string[]
   toolRegistry?: SkillToolRegistryLike
   evolutionService?: SkillEvolutionGatePort
@@ -748,20 +628,16 @@ export async function promoteSkillCandidateWithGate(opts: {
     return { promoted: false, status: 'rejected_tool_allowlist', disallowedTools: toolCheck.disallowedTools, reason }
   }
 
-  const replayGate = await runSkillCandidateReplayGate({
-    db: opts.db,
-    owner: opts.owner,
-    slug: opts.slug,
-    brain: opts.brain,
-    skillMarkdown: content,
-    modelPort: opts.modelPort,
-    sampleLimit: 5,
-    baselineEpisodes: opts.baselineEpisodes,
-    candidateEpisodes: opts.candidateEpisodes,
-    runEpisode: opts.runEpisode,
-    nowMs,
-  })
-  if (!replayGate.passed) {
+  const ownerConfirmed = opts.trigger === 'owner_confirmed'
+  const replayGate = ownerConfirmed && !opts.runEpisode
+    ? undefined
+    : await runSkillPromotionGate({
+      slug: opts.slug,
+      episodes: opts.episodes ?? [],
+      ...(opts.runEpisode ? { runEpisode: opts.runEpisode } : {}),
+      ...(opts.sandboxProbe ? { sandboxProbe: opts.sandboxProbe } : {}),
+    })
+  if (replayGate && !replayGate.passed) {
     recordSkillGateDecision({
       db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'dismissed',
       gateStatus: 'rejected_by_eval_gate', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
@@ -769,6 +645,18 @@ export async function promoteSkillCandidateWithGate(opts: {
     })
     return { promoted: false, status: 'rejected_by_eval_gate', replayGate, reason: replayGate.reason }
   }
+  if (!replayGate && ownerConfirmed && opts.sandboxProbe) {
+    const sandbox = await opts.sandboxProbe()
+    if (!sandbox.passed) {
+      recordSkillGateDecision({
+        db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'dismissed',
+        gateStatus: 'rejected_by_eval_gate', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
+        reason: sandbox.reason, nowMs,
+      })
+      return { promoted: false, status: 'rejected_by_eval_gate', reason: sandbox.reason }
+    }
+  }
+  const reason = replayGate?.reason ?? `owner confirmed /${opts.slug} without replay evidence`
 
   mkdirSync(dirname(opts.targetPath), { recursive: true })
   const activeContent = content.replace(/^status:\s*candidate$/mu, 'status: active')
@@ -776,7 +664,7 @@ export async function promoteSkillCandidateWithGate(opts: {
   recordSkillGateDecision({
     db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'accepted',
     gateStatus: 'promoted', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
-    reason: replayGate.reason, replayGate, nowMs,
+    reason, ...(replayGate ? { replayGate } : {}), nowMs,
   })
-  return { promoted: true, status: 'promoted', replayGate, targetPath: opts.targetPath, reason: replayGate.reason }
+  return { promoted: true, status: 'promoted', ...(replayGate ? { replayGate } : {}), targetPath: opts.targetPath, reason }
 }

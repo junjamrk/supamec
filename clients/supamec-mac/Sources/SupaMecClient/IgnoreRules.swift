@@ -1,4 +1,5 @@
 import SwiftUI
+import SupaMecAPI
 
 /// One leaf of an owner rule. Core canonicalises and validates every predicate; the client only toggles proposed leaves.
 struct RuleLeaf: Codable, Equatable, Hashable {
@@ -75,9 +76,9 @@ enum RuleBody {
   @Published private(set) var failure: String?
   private var request = UUID()
   private var pending: (key: String, payload: Data)?
-  let api: CoreReadClient
+  let api: CoreClient
   let item: String
-  init(api: CoreReadClient, item: String) { self.api = api; self.item = item }
+  init(api: CoreClient, item: String) { self.api = api; self.item = item }
 
   var leaves: [RuleLeaf] { proposal?.conditions.filter { selected.contains($0.id) }.map(\.leaf) ?? [] }
   var canActivate: Bool {
@@ -139,7 +140,7 @@ enum RuleBody {
       return result
     } catch {
       guard key == request else { return nil }
-      if (error as? CoreReadError) == .badStatus(409) {
+      if (error as? CoreError) == .badStatus(409) {
         pending = nil
         await check(english: english)
         failure = english ? "Items changed. Review the dry run again." : "事项已变化，请重新核对干跑结果。"
@@ -167,7 +168,7 @@ struct IgnoreRuleEditor: View {
   let english: Bool
   let messageSize: CGFloat
   let done: (RuleActivation) -> Void
-  init(api: CoreReadClient, item: String, english: Bool, messageSize: CGFloat, done: @escaping (RuleActivation) -> Void) {
+  init(api: CoreClient, item: String, english: Bool, messageSize: CGFloat, done: @escaping (RuleActivation) -> Void) {
     _draft = StateObject(wrappedValue: IgnoreRuleDraft(api: api, item: item))
     self.english = english; self.messageSize = messageSize; self.done = done
   }
@@ -250,9 +251,9 @@ struct IgnoreRuleEditor: View {
   @Published private(set) var saving = false
   @Published private(set) var failure: String?
   private var pending: (kind: String, version: Int, payload: Data)?
-  let api: CoreReadClient
+  let api: CoreClient
   let id: String
-  init(api: CoreReadClient, id: String) { self.api = api; self.id = id }
+  init(api: CoreClient, id: String) { self.api = api; self.id = id }
   func load() async -> Bool {
     do {
       let value: RuleDetail = try await api.request(["api","rules",id])
@@ -275,7 +276,7 @@ struct IgnoreRuleEditor: View {
       pending = nil
       return true
     } catch {
-      if (error as? CoreReadError) == .badStatus(409) { pending = nil; _ = await load() }
+      if (error as? CoreError) == .badStatus(409) { pending = nil; _ = await load() }
       failure = english ? "Could not confirm the change. Try again." : "暂时无法确认操作结果，可重试。"
       return false
     }
@@ -288,7 +289,7 @@ struct RuleDetailView: View {
   let english: Bool
   let messageSize: CGFloat
   let changed: () -> Void
-  init(api: CoreReadClient, id: String, english: Bool, messageSize: CGFloat, changed: @escaping () -> Void) {
+  init(api: CoreClient, id: String, english: Bool, messageSize: CGFloat, changed: @escaping () -> Void) {
     _reader = StateObject(wrappedValue: RuleDetailReader(api: api, id: id))
     self.english = english; self.messageSize = messageSize; self.changed = changed
   }

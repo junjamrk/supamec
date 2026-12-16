@@ -227,7 +227,7 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
       },
       binaryProber: () => null,
       token: 'v7-egress-token-0001',
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
     })
 
     assert.equal(daemon.config.egress.tlsMitm, 'credentials_only')

@@ -258,7 +258,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
           goal: input.prompt?.slice(0, 400) ?? effectiveRole,
           rootSession: {
             runtimeId: 'internal', role: 'chief_coordinator',
-            maxSensitivity: turnTaint.maxSensitivity, taintTags: [...turnTaint.taintTags], sendMode: 'default',
+            maxSensitivity: turnTaint.maxSensitivity, taintTags: [...turnTaint.taintTags], autonomy: 'ask',
           },
         })
         runId = started.run.runId

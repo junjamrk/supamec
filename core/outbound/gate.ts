@@ -16,7 +16,7 @@ import {
   executeAutoSendFlow,
   recoverOnStartupFlow,
   runApproveAndSubmitFlow,
-  tryExecuteAuto60sFlow,
+  tryExecuteAutoUndoFlow,
 } from './gate-flows.ts'
 import {
   isChatDelivery,
@@ -32,7 +32,7 @@ import {
   type CreateDraftResult,
   type DraftEditIntakeSignal,
   type DraftInitiator,
-  type ExecuteAuto60sResult,
+  type ExecuteAutoUndoResult,
   type ExecuteAutoSendResult,
   type KnowledgeRevisionProvider,
   type KnowledgeRevisionSnapshot,
@@ -58,21 +58,7 @@ import type {
   StopState,
 } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
-import {
-  assertSendModeAllowed,
-  DEFAULT_RISK_AUTO_BAN_WARNING,
-  GLOBAL_DEFAULT_INITIATIVE,
-  GLOBAL_DEFAULT_SEND_MODE,
-  SendModeStore,
-} from './send-mode.ts'
-import type {
-  Initiative,
-  PromotionEventRecord,
-  RecordPromotionEventInput,
-  SendModePolicyRecord,
-  SendTransportPlan,
-  SetSendModePolicyInput,
-} from './send-mode.ts'
+import { DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
 
 export {
   P1_GATE,
@@ -86,7 +72,7 @@ export {
   type CreateDraftResult,
   type DraftEditIntakeSignal,
   type DraftInitiator,
-  type ExecuteAuto60sResult,
+  type ExecuteAutoUndoResult,
   type ExecuteAutoSendResult,
   type KnowledgeRevisionProvider,
   type KnowledgeRevisionSnapshot,
@@ -172,7 +158,6 @@ export class OutboundGate {
       ?? (hasMemoryAttributionsTable(deps.store.rawDb) ? new MemoryAttributionLedger(deps.store.rawDb, nowMs) : undefined)
     this.depsEvolutionService = deps.evolutionService
     this.onDraftEditIntake = deps.onDraftEditIntake
-    const sendModes = deps.sendModes ?? (deps.store.hasV2Schema() ? new SendModeStore(deps.store.rawDb) : undefined)
     const echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     const policyGate = deps.policyGate ?? (deps.store.hasV3Schema() ? new UnifiedPolicyGate(deps.store.rawDb, { nowMs }) : undefined)
     this.ctx = {
@@ -184,7 +169,6 @@ export class OutboundGate {
       snapshotProvider: deps.snapshotProvider,
       contextRevProvider: deps.contextRevProvider,
       knowledgeRevisionProvider: deps.knowledgeRevisionProvider,
-      sendModes,
       echoRegistry,
       policyGate,
       channelRouter: deps.channelRouter,
@@ -278,7 +262,7 @@ export class OutboundGate {
       ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
       ...(input.category !== undefined ? { category: input.category } : {}),
       ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
-      ...(input.requestedSendMode !== undefined ? { requestedSendMode: input.requestedSendMode } : {}),
+      ...(input.requestedLevel !== undefined ? { requestedLevel: input.requestedLevel } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
       ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
       ...(requestedChannel !== undefined ? { sendChannel: requestedChannel } : {}),
@@ -605,12 +589,21 @@ export class OutboundGate {
     return this.ctx.store.freezeRunIntents(owner, runId, reason, this.ctx.nowMs())
   }
 
-  async tryExecuteAuto60s(
+  async tryExecuteAutoUndo(
     owner: string,
     key: string,
     opts: { windowMs?: number; maxWaitWithoutVisibleMs?: number } = {},
-  ): Promise<ExecuteAuto60sResult> {
-    return tryExecuteAuto60sFlow(this.ctx, owner, key, opts)
+  ): Promise<ExecuteAutoUndoResult> {
+    return tryExecuteAutoUndoFlow(this.ctx, owner, key, opts)
+  }
+
+  /** Sends every `auto_undo` draft whose visible undo window has passed; the rest wait or fall back to ask. */
+  async sweepAutoUndo(owner: string): Promise<ExecuteAutoUndoResult[]> {
+    if (this.ctx.store.isStopped(owner)) return []
+    const pending = this.ctx.store.listIntents(owner, { state: 'draft' }).filter(intent => intent.autonomy === 'auto_undo')
+    const results: ExecuteAutoUndoResult[] = []
+    for (const intent of pending) results.push(await this.tryExecuteAutoUndo(owner, intent.idempotencyKey))
+    return results
   }
 
   resolveUnknown(
@@ -665,7 +658,7 @@ export class OutboundGate {
         actionIntent: existing.actionIntent,
         domainIntent: existing.domainIntent,
         sendChannel: existing.sendChannel,
-        sendMode: existing.sendMode === 'strict' ? 'strict' : undefined,
+        autonomy: existing.autonomy === 'observe' || existing.autonomy === 'draft' ? existing.autonomy : undefined,
         contextScopeKey: existing.contextScopeKey,
         contextRev: existing.contextRev,
         contactRef: existing.contactRef,
@@ -722,58 +715,5 @@ export class OutboundGate {
       ...saved,
       ...(allow ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
     }
-  }
-
-  getSendModePolicy(owner: string, contactRef: string, category: string): SendModePolicyRecord {
-    if (!this.ctx.sendModes) {
-      return {
-        owner,
-        contactRef,
-        category,
-        initiative: GLOBAL_DEFAULT_INITIATIVE,
-        sendMode: GLOBAL_DEFAULT_SEND_MODE,
-        unmodified14dCount: 0,
-        autoSilentEligible: false,
-        updatedAt: 0,
-      }
-    }
-    return this.ctx.sendModes.getPolicy(owner, contactRef, category, this.ctx.nowMs())
-  }
-
-  listSendModePolicies(owner: string): SendModePolicyRecord[] {
-    if (!this.ctx.sendModes) return []
-    return this.ctx.sendModes.listPolicies(owner, this.ctx.nowMs())
-  }
-
-  setSendModePolicy(
-    owner: string,
-    input: Omit<SetSendModePolicyInput, 'owner' | 'at'> & { initiative?: Initiative },
-  ): SendModePolicyRecord {
-    assertSendModeAllowed(input.sendMode)
-    if (!this.ctx.sendModes) {
-      throw new OutboundError(409, 'invalid_state', 'SendMode store requires migration 027-outbound-v2')
-    }
-    return this.ctx.sendModes.setPolicy({
-      owner,
-      contactRef: input.contactRef,
-      category: input.category,
-      ...(input.initiative !== undefined ? { initiative: input.initiative } : {}),
-      sendMode: input.sendMode,
-      at: this.ctx.nowMs(),
-    })
-  }
-
-  recordPromotionEvent(
-    owner: string,
-    input: Omit<RecordPromotionEventInput, 'owner' | 'at'>,
-  ): { event: PromotionEventRecord, unmodified14dCount: number, autoSilentEligible: boolean } {
-    if (!this.ctx.sendModes) {
-      throw new OutboundError(409, 'invalid_state', 'SendMode store requires migration 027-outbound-v2')
-    }
-    return this.ctx.sendModes.recordPromotionEvent({
-      ...input,
-      owner,
-      at: this.ctx.nowMs(),
-    })
   }
 }

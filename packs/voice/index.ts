@@ -636,7 +636,7 @@ export function createVoicePack(opts?: { dualBrain?: KnowledgePageWriter; store?
     agentPresets: [{
       specId: 'voice-meeting-scribe', name: 'Meeting Voice Scribe', role: 'scribe', runtimeId: 'internal', model: '',
       sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', workspaceMode: 'inherit', workspacePermission: 'read_only',
-      memoryScope: 'work', sendMode: 'strict', effort: 'medium',
+      memoryScope: 'work', autonomy: 'observe', effort: 'medium',
       systemPrompt: 'Summarize meeting transcripts into work-brain and register clear open loops for owner follow-up.',
       tools: ['voice_ingest_transcript', 'voice_extract_open_loops'],
     }],

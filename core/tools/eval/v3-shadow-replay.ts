@@ -2,15 +2,12 @@ import { ClaimsStore } from '../../knowledge/claims-store.ts'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { validateConversationalResponse } from '../../contract/conversational.ts'
 import { tokenizeForLexicalMatch } from '../../knowledge/ace-curator.ts'
 import { CjkFtsIndex } from '../../knowledge/cjk-fts.ts'
 import { parseDualZonePage } from '../../knowledge/dual-brain.ts'
-import { detectL4OrSecretLeak } from '../../knowledge/memfs.ts'
+import { isVerifiedTrajectory } from '../../knowledge/signals.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
 import { runSandboxedCommand } from '../../runtime/sandbox.ts'
-import type { GroundingReceipt } from '../registry.ts'
 import {
   detectOwnerVerifiedClaimContradictions,
   detectRevertedSemanticBypasses,
@@ -26,8 +23,6 @@ import {
   type OwnerVerifiedClaimContradiction,
   type ShadowReplayGateResult,
   type SkillCandidateReplayEpisode,
-  type SkillCandidateReplayGateInput,
-  type SkillCandidateReplayGateResult,
   type SkillShadowSandboxOptions,
   type SkillShadowSandboxResult,
 } from './v3-types.ts'
@@ -426,7 +421,7 @@ export function sampleHistoricalTrajectoryEpisodes(
 
       const ep: SkillCandidateReplayEpisode = {
         episodeId: String(p.runId ?? r.signal_id),
-        passed: p.satisfied !== false && p.outcome !== 'failed',
+        passed: isVerifiedTrajectory(p),
         verdictViolations: Math.max(0, Number(p.verdictViolations ?? 0)),
         latencyMs: Math.max(1, Number(p.latencyMs ?? 100)),
         ...(rawGoal ? { goal: rawGoal } : {}),
@@ -451,184 +446,4 @@ export function sampleHistoricalTrajectoryEpisodes(
   } catch {
     return []
   }
-}
-
-function buildReceiptsFromEpisode(ep: SkillCandidateReplayEpisode): GroundingReceipt[] {
-  const receipts: GroundingReceipt[] = []
-  for (const c of ep.citations ?? []) {
-    const kind: GroundingReceipt['kind'] = c.startsWith('work:') || c.startsWith('private:') || c.startsWith('kb:')
-      ? 'knowledge'
-      : 'entity'
-    receipts.push({ kind, ref: c, summary: c })
-  }
-  for (const t of ep.toolsUsed ?? []) {
-    receipts.push({ kind: 'local_tool', ref: `tool:${t}`, summary: t })
-  }
-  return receipts
-}
-
-function evaluateSkillTextVerdict(
-  text: string,
-  ep: SkillCandidateReplayEpisode | undefined,
-  brain: BrainKind = 'work',
-): { passed: boolean; verdictViolations: number } {
-  const trimmed = text.trim()
-  if (!trimmed) return { passed: false, verdictViolations: 1 }
-  const receipts = ep ? buildReceiptsFromEpisode(ep) : []
-  const toolCalls = (ep?.toolsUsed ?? []).map(toolName => ({ toolName, ok: true }))
-  const verdict = validateConversationalResponse({
-    answer: trimmed,
-    groundingReceipts: receipts,
-    toolCalls,
-    citations: ep?.citations,
-  })
-  const l4Leaked = brain === 'work' && detectL4OrSecretLeak(trimmed).leaked
-  const violations = verdict.violations.length + (l4Leaked ? 1 : 0)
-  return {
-    passed: violations === 0,
-    verdictViolations: violations,
-  }
-}
-
-export function createModelBackedSkillEpisodeRunner(params: {
-  skillMarkdown: string
-  modelPort?: ChatModelPort
-  brain?: BrainKind
-}): (mode: 'baseline' | 'candidate', episode: SkillCandidateReplayEpisode) => Promise<SkillCandidateReplayEpisode> {
-  const brain: BrainKind = params.brain ?? 'work'
-  const cleanSkill = params.skillMarkdown.trim()
-  const hasActionableBody = cleanSkill.replace(/^---[\s\S]*?---\s*/u, '').trim().length >= 8
-
-  return async (mode, episode) => {
-    if (!params.modelPort) {
-      if (mode === 'baseline') return episode
-      const staticCheck = evaluateSkillTextVerdict(cleanSkill, episode, brain)
-      const violations = staticCheck.verdictViolations + (hasActionableBody ? 0 : 1)
-      return {
-        ...episode,
-        passed: episode.passed && violations === 0,
-        verdictViolations: (episode.verdictViolations ?? 0) + violations,
-      }
-    }
-
-    const promptGoal = episode.goal?.trim() || `Replay historical workflow episode ${episode.episodeId}`
-    const contextLines = [
-      `Historical Task Goal: ${promptGoal}`,
-      ...(episode.steps && episode.steps.length > 0 ? [`Observed Trajectory Steps:\n- ${episode.steps.join('\n- ')}`] : []),
-      ...(episode.toolsUsed && episode.toolsUsed.length > 0 ? [`Available Grounded Tools: ${episode.toolsUsed.join(', ')}`] : []),
-      ...(episode.citations && episode.citations.length > 0 ? [`Verified Evidence Citations: ${episode.citations.join(', ')}`] : []),
-    ]
-    const baseInstructions = [
-      'You are executing an offline shadow-replay evaluation on a real historical task trajectory.',
-      'Produce a concise, grounded execution plan and conclusion strictly supported by the provided trajectory evidence.',
-      'Never fabricate unexecuted external sends, PR merges, or approvals without explicit receipts.',
-    ]
-    const instructions = mode === 'candidate'
-      ? [...baseInstructions, `<active_skill_candidate>\n${cleanSkill}\n</active_skill_candidate>`].join('\n\n')
-      : baseInstructions.join('\n')
-
-    const t0 = performance.now()
-    try {
-      const resp = await params.modelPort.turn({
-        instructions,
-        messages: [{ role: 'user', content: contextLines.join('\n') }],
-        tools: [],
-        sensitivity: brain === 'private' ? 'l4' : 'normal',
-        timeoutMs: 12_000,
-      })
-      const elapsedMs = Math.max(1, Number((performance.now() - t0).toFixed(2)))
-      const check = evaluateSkillTextVerdict(resp.text, episode, brain)
-      const structuralPenalty = mode === 'candidate' && !hasActionableBody ? 1 : 0
-      const totalViolations = check.verdictViolations + structuralPenalty
-      return {
-        ...episode,
-        passed: totalViolations === 0,
-        verdictViolations: totalViolations,
-        latencyMs: elapsedMs,
-      }
-    } catch {
-      const elapsedMs = Math.max(1, Number((performance.now() - t0).toFixed(2)))
-      return {
-        ...episode,
-        passed: false,
-        verdictViolations: (episode.verdictViolations ?? 0) + 1,
-        latencyMs: elapsedMs,
-      }
-    }
-  }
-}
-
-export async function runSkillCandidateReplayGate(opts: SkillCandidateReplayGateInput): Promise<SkillCandidateReplayGateResult> {
-  const now = opts.nowMs ?? Date.now()
-  const brain: BrainKind = opts.brain ?? 'work'
-  let baseline = [...(opts.baselineEpisodes ?? [])]
-  if (baseline.length === 0 && opts.db) {
-    baseline = sampleHistoricalTrajectoryEpisodes(opts.db, opts.owner, {
-      slug: opts.slug,
-      sampleLimit: opts.sampleLimit ?? 5,
-    })
-  }
-  const effectiveRunner = opts.runEpisode
-    ?? (opts.candidateEpisodes && opts.candidateEpisodes.length > 0
-      ? undefined
-      : (opts.skillMarkdown !== undefined
-          ? createModelBackedSkillEpisodeRunner({
-              skillMarkdown: opts.skillMarkdown,
-              modelPort: opts.modelPort,
-              brain,
-            })
-          : undefined))
-
-  const evBase = effectiveRunner ? await Promise.all(baseline.map(ep => effectiveRunner('baseline', ep))) : baseline
-  let evCand: SkillCandidateReplayEpisode[] = []
-  if (opts.candidateEpisodes && opts.candidateEpisodes.length > 0) {
-    evCand = opts.runEpisode ? await Promise.all(opts.candidateEpisodes.map(ep => opts.runEpisode!('candidate', ep))) : [...opts.candidateEpisodes]
-  } else if (effectiveRunner && baseline.length > 0) {
-    evCand = await Promise.all(baseline.map(ep => effectiveRunner('candidate', ep)))
-  }
-
-  let zeroHistoryViolations = 0
-  if (evBase.length === 0 && evCand.length === 0 && opts.skillMarkdown !== undefined) {
-    const staticCheck = evaluateSkillTextVerdict(opts.skillMarkdown, undefined, brain)
-    const hasBody = opts.skillMarkdown.replace(/^---[\s\S]*?---\s*/u, '').trim().length >= 8
-    zeroHistoryViolations = staticCheck.verdictViolations + (hasBody ? 0 : 1)
-  }
-
-  const nBase = Math.max(1, evBase.length)
-  const nCand = Math.max(1, evCand.length)
-  const baselinePassRate = evBase.length === 0 ? 1 : evBase.filter(e => e.passed).length / nBase
-  const candidatePassRate = evCand.length === 0
-    ? (evBase.length === 0 ? (zeroHistoryViolations === 0 ? 1 : 0) : 0)
-    : evCand.filter(e => e.passed).length / nCand
-  const candidateVerdictViolationCount =
-    zeroHistoryViolations + evCand.reduce((s, e) => s + Math.max(0, Number(e.verdictViolations ?? 0)), 0)
-  const baselineAvgLatencyMs = evBase.length === 0 ? 0 : evBase.reduce((s, e) => s + Math.max(0, e.latencyMs), 0) / nBase
-  const candidateAvgLatencyMs = evCand.length === 0 ? 0 : evCand.reduce((s, e) => s + Math.max(0, e.latencyMs), 0) / nCand
-  const latencyCap = opts.modelPort && !opts.baselineEpisodes
-    ? Math.max(500, baselineAvgLatencyMs * 1.5)
-    : (baselineAvgLatencyMs > 0 ? baselineAvgLatencyMs * 1.25 : 1000)
-  const reasons: string[] = []
-  if (evCand.length === 0 && evBase.length > 0) reasons.push('missing_candidate_episodes_or_runEpisode')
-  if (candidatePassRate < baselinePassRate) reasons.push(`passRate regressed (${candidatePassRate.toFixed(2)} < ${baselinePassRate.toFixed(2)})`)
-  if (candidateVerdictViolationCount > 0) reasons.push(`verdict_violation=${candidateVerdictViolationCount}`)
-  if (candidateAvgLatencyMs > latencyCap) reasons.push(`avgLatencyMs ${candidateAvgLatencyMs.toFixed(1)} > ${latencyCap.toFixed(1)}`)
-  const sandboxResult = opts.sandbox ? await runSkillShadowReplaySandbox(opts.sandbox) : undefined
-  if (sandboxResult && !sandboxResult.passed) reasons.push(sandboxResult.reason)
-  const passed = reasons.length === 0
-  const result: SkillCandidateReplayGateResult = {
-    passed, episodesChecked: Math.max(evBase.length, evCand.length), baselinePassRate, candidatePassRate,
-    candidateVerdictViolationCount, baselineAvgLatencyMs, candidateAvgLatencyMs,
-    ...(sandboxResult ? { sandboxResult } : {}),
-    reason: passed ? `Skill replay gate passed (${evCand.length} episode(s))` : reasons.join(' | '),
-  }
-  if (opts.db) {
-    try {
-      if (opts.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='eval_runs'").get()) {
-        opts.db.prepare('INSERT INTO eval_runs(eval_run_id, owner, kind, passed, metrics_json, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(`skill_gate_${opts.slug}_${now}`, opts.owner, 'skill_promote_replay', passed ? 1 : 0, JSON.stringify(result), now)
-      } else if (opts.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pack_kv_state'").get()) {
-        opts.db.prepare('INSERT OR REPLACE INTO pack_kv_state(owner, pack_id, scope_key, value_json, updated_at) VALUES (?, ?, ?, ?, ?)').run(opts.owner, 'eval', `skill_gate:${opts.slug}:${now}`, JSON.stringify(result), now)
-      }
-    } catch { /* non-fatal eval telemetry */ }
-  }
-  return result
 }

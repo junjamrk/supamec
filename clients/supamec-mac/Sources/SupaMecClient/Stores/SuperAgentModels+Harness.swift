@@ -218,7 +218,7 @@ public struct HarnessSession: Codable, Equatable, Identifiable, Sendable {
   public var pgid: Int?
   public var taintTags: [String]
   public var maxSensitivity: String
-  public var sendMode: String
+  public var autonomy: String
   public var budgetTokens: Int
   public var usedTokens: Int
   public var state: HarnessSessionState
@@ -249,7 +249,7 @@ public struct HarnessSession: Codable, Equatable, Identifiable, Sendable {
     pgid: Int? = nil,
     taintTags: [String] = [],
     maxSensitivity: String = "normal",
-    sendMode: String = "default",
+    autonomy: String = "ask",
     budgetTokens: Int = 0,
     usedTokens: Int = 0,
     state: HarnessSessionState = .running,
@@ -279,7 +279,7 @@ public struct HarnessSession: Codable, Equatable, Identifiable, Sendable {
     self.pgid = pgid
     self.taintTags = taintTags
     self.maxSensitivity = maxSensitivity
-    self.sendMode = sendMode
+    self.autonomy = autonomy
     self.budgetTokens = budgetTokens
     self.usedTokens = usedTokens
     self.state = state
@@ -312,7 +312,7 @@ public struct HarnessSession: Codable, Equatable, Identifiable, Sendable {
     self.pgid = c.decodeOptionalInt("pgid")
     self.taintTags = c.decodeStringArray("taintTags", "taint_tags")
     self.maxSensitivity = c.decodeString("maxSensitivity", "max_sensitivity", default: "normal")
-    self.sendMode = c.decodeString("sendMode", "send_mode", default: "default")
+    self.autonomy = SuperAgentSpec.normalizedAutonomy(c.decodeString("autonomy", "sendMode", "send_mode", default: "ask"))
     self.budgetTokens = c.decodeInt("budgetTokens", "budget_tokens", default: 0)
     self.usedTokens = c.decodeInt("usedTokens", "used_tokens", default: 0)
     let stateRaw = c.decodeString("state", default: "running")

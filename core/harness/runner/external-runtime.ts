@@ -1,13 +1,17 @@
-import { createExternalCliMcpMountConfig } from '../../mcp/server.ts'
+import { createAcpMcpMountConfig } from '../../mcp/server.ts'
 import type { RuntimeAdapter, RuntimeSessionHandle, WorkspacePermissionInput } from '../../runtime/adapter.ts'
 import { signSessionToken } from '../../security/session-token.ts'
 import type { MailboxRouter } from '../mailbox.ts'
-import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
+import { extractCanonicalRuntimeId, type AgentSpec, type HarnessRun, type HarnessSession } from '../schema.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
+import { worktreeHead } from '../coding-evidence.ts'
+import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
+import { createAcpPermissionBridge } from './acp-permissions.ts'
 import { computeExternalAllowedTools, emitTrajectoryLearningSignal, isClosedSqliteError, recordRunningSessionFailure } from './shared.ts'
 
 export async function startExternalAdapterHandle(
   core: HarnessCoreState,
+  mailbox: MailboxRouter,
   opts: {
     session: HarnessSession
     run: HarnessRun
@@ -20,7 +24,7 @@ export async function startExternalAdapterHandle(
     timeoutMs?: number
     skipCanaryProbe?: boolean
   },
-): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun }> {
+): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string }> {
   const { session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt, effectiveModel } = opts
   core.launchingSessions.add(session.sessionId)
   const sessionMaxSens: 'normal' | 'unknown' = session.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
@@ -43,14 +47,10 @@ export async function startExternalAdapterHandle(
         core.sessionTokenSecret,
       )
     : undefined
-  const mountTarget =
-    canonicalRuntime === 'codex' || canonicalRuntime === 'claude' || canonicalRuntime === 'acp'
-      ? canonicalRuntime
-      : undefined
+  const isAcp = canonicalRuntime === 'acp'
   const mcpMount =
-    mountTarget && (core.coreMcpServerUrl || core.enableStdioMcpMount)
-      ? createExternalCliMcpMountConfig({
-          targetCli: mountTarget,
+    isAcp && (core.coreMcpServerUrl || core.enableStdioMcpMount)
+      ? createAcpMcpMountConfig({
           sensitiveEnvPrefixes: core.store.packRegistry?.allSensitiveEnvPatterns(),
           transport: core.coreMcpServerUrl ? 'streamable-http' : 'stdio',
           ...(core.coreMcpServerUrl ? { url: core.coreMcpServerUrl } : {}),
@@ -67,8 +67,16 @@ export async function startExternalAdapterHandle(
   }
 
   const specTimeoutMs = opts.timeoutMs ?? spec?.budget?.timeoutMs
+  const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
   let handle: RuntimeSessionHandle
+  let turnBaseSha: string | undefined
   try {
+    if (worktreePath) {
+      await core.codingExecutor.prepareWorkspace?.(worktreePath, {
+        runId: session.runId, sessionId: session.sessionId, owner: run.owner, role: session.role, prompt,
+      })
+      turnBaseSha = worktreeHead(worktreePath)
+    }
     handle = await adapter.start({
       sessionId: session.sessionId,
       runId: session.runId,
@@ -91,8 +99,8 @@ export async function startExternalAdapterHandle(
       ...(core.caCertPath ? { caCertPath: core.caCertPath } : {}),
       ...(mintedToken ? { egressSessionToken: mintedToken } : {}),
       ...(Object.keys(envAllowlist).length > 0 ? { envAllowlist } : {}),
-      ...(mcpMount && mcpMount.cliArgs.length > 0 ? { extraArgs: mcpMount.cliArgs } : {}),
-      ...(mcpMount?.acpMcpServers && mcpMount.acpMcpServers.length > 0 ? { mcpServers: mcpMount.acpMcpServers } : {}),
+      ...(mcpMount ? { mcpServers: mcpMount.mcpServers } : {}),
+      permissionBridge: createAcpPermissionBridge(core, mailbox, { session, run }),
       skipCanary: opts.skipCanaryProbe ?? !core.runCanaryProbeOnSpawn,
       ...(specTimeoutMs !== undefined ? { timeoutMs: specTimeoutMs } : {}),
     })
@@ -126,7 +134,7 @@ export async function startExternalAdapterHandle(
     )
   }
 
-  return { handle, postStartRun }
+  return { handle, postStartRun, ...(turnBaseSha ? { turnBaseSha } : {}) }
 }
 
 export function attachExternalRuntimeExecution(
@@ -143,6 +151,7 @@ export function attachExternalRuntimeExecution(
     effectiveModel: string
     postToBoard: boolean
     nowMs: number
+    turnBaseSha?: string
   },
 ): HarnessSession {
   const { session, run, spec, adapter, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
@@ -201,7 +210,9 @@ export function attachExternalRuntimeExecution(
     const extSteps: string[] = []
     const extFailedByTool = new Map<string, string>()
     const extFailedCallsAndFixes: Array<{ tool?: string; error?: string; fix?: string }> = []
-    const emitExtTrajectory = (outcome: 'success' | 'failed' | 'stopped', summaryText: string): void => {
+    const toolCallIds: string[] = []
+    let contextUsage: { used: number; size: number; costUsd?: number } | null = null
+    const emitExtTrajectory = (outcome: 'success' | 'failed' | 'stopped', summaryText: string, evidence?: { verdict: string, evidenceIds?: readonly string[] } | null): void => {
       emitTrajectoryLearningSignal(core, {
         session,
         run,
@@ -214,6 +225,7 @@ export function attachExternalRuntimeExecution(
         failedByTool: extFailedByTool,
         failedCallsAndFixes: extFailedCallsAndFixes,
         outcome,
+        ...(evidence ? { verdict: evidence.verdict } : {}),
       })
     }
     try {
@@ -244,13 +256,20 @@ export function attachExternalRuntimeExecution(
         } else if (ev.type === 'tool_call') {
           extToolsUsed.push(ev.toolName)
           extSteps.push(ev.toolName)
+          if (ev.callId) toolCallIds.push(ev.callId)
           core.recordProgress(session.sessionId, `tool_call:${ev.toolName}:${ev.callId ?? ''}`)
           core.emitAndRecordEvent({
             runId: session.runId,
             sessionId: session.sessionId,
             kind: 'runtime.tool_call',
             taintTags: current.taintTags,
-            payload: { toolName: ev.toolName, callId: ev.callId ?? null },
+            payload: {
+              toolName: ev.toolName,
+              callId: ev.callId ?? null,
+              ...(ev.kind ? { toolKind: ev.kind } : {}),
+              ...(ev.locations?.length ? { locations: ev.locations } : {}),
+              ...(ev.diffs?.length ? { diffPaths: ev.diffs.map((d) => d.path) } : {}),
+            },
             nowMs: evNow,
             canonicalSse: {
               event: 'tool.start',
@@ -277,16 +296,46 @@ export function attachExternalRuntimeExecution(
             sessionId: session.sessionId,
             kind: 'runtime.tool_result',
             taintTags: current.taintTags,
-            payload: { toolName: ev.toolName, isError: Boolean(ev.isError) },
+            payload: {
+              toolName: ev.toolName,
+              callId: ev.callId ?? null,
+              isError: Boolean(ev.isError),
+              ...(ev.kind ? { toolKind: ev.kind } : {}),
+              ...(ev.locations?.length ? { locations: ev.locations } : {}),
+              ...(ev.diffs?.length ? { diffPaths: ev.diffs.map((d) => d.path) } : {}),
+            },
             nowMs: evNow,
             canonicalSse: {
               event: 'tool.end',
               payload: { toolName: ev.toolName, toolCallId: ev.callId ?? null, isError: Boolean(ev.isError) },
             },
           })
+        } else if (ev.type === 'plan') {
+          core.recordProgress(session.sessionId, `plan:${ev.entries.map((e) => e.status).join(',')}`)
+          core.emitAndRecordEvent({
+            runId: session.runId,
+            sessionId: session.sessionId,
+            kind: 'runtime.plan',
+            taintTags: current.taintTags,
+            payload: { entries: ev.entries },
+            nowMs: evNow,
+          })
+        } else if (ev.type === 'usage') {
+          contextUsage = { used: ev.used, size: ev.size, ...(ev.costUsd !== undefined ? { costUsd: ev.costUsd } : {}) }
         } else if (ev.type === 'completed') {
           terminalHandled = true
           core.flushDeltaBuffer(session.sessionId)
+          const turnEvidence = extractCanonicalRuntimeId(session.runtimeId) === 'acp'
+            ? await recordAgentTurnEvidence(core, {
+                session: current,
+                nativeSessionId: ev.nativeSessionId ?? current.nativeSessionId ?? null,
+                finalText: ev.text?.trim() || outputText.trim(),
+                stopReason: ev.stopReason ?? null,
+                ...(opts.turnBaseSha ? { baseSha: opts.turnBaseSha } : {}),
+                toolCallIds,
+                startedAt: opts.nowMs,
+              })
+            : null
           const extUsage = (ev as {
             usage?: { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; totalTokens?: number }
             usedTokens?: number
@@ -337,7 +386,12 @@ export function attachExternalRuntimeExecution(
                 sourceSessionId: session.sessionId,
                 priority: 3,
                 kind: 'child_completed',
-                payload: { childSessionId: session.sessionId, role: current.role, summary: finalText.slice(0, 300) },
+                payload: {
+                  childSessionId: session.sessionId,
+                  role: current.role,
+                  summary: finalText.slice(0, 300),
+                  ...(turnEvidence ? { evidence: turnEvidence } : {}),
+                },
                 dedupeKey: `child_done:${session.sessionId}:${evNow}`,
               })
             }
@@ -347,7 +401,13 @@ export function attachExternalRuntimeExecution(
             sessionId: session.sessionId,
             kind: 'runtime.completed',
             taintTags: current.taintTags,
-            payload: { chars: finalText.length, nativeSessionId: ev.nativeSessionId ?? current.nativeSessionId },
+            payload: {
+              chars: finalText.length,
+              nativeSessionId: ev.nativeSessionId ?? current.nativeSessionId,
+              stopReason: ev.stopReason ?? null,
+              ...(contextUsage ? { contextUsage } : {}),
+              ...(turnEvidence ? { evidence: turnEvidence } : {}),
+            },
             nowMs: evNow,
             canonicalSse: {
               event: 'session.state',
@@ -363,7 +423,7 @@ export function attachExternalRuntimeExecution(
               trustTag: 'agent_dreamed',
             })
           }
-          emitExtTrajectory('success', finalText || current.summary || '')
+          emitExtTrajectory('success', finalText || current.summary || '', turnEvidence)
           core.store.returnSessionUnusedBudget(session.sessionId, evNow)
           break
         } else if (ev.type === 'aborted') {

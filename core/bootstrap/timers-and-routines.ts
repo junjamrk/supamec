@@ -8,7 +8,7 @@ import {
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
-import type { AmbientJudge, AmbientBatchEvaluationResult } from '../proactivity/ambient-judge.ts'
+import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import type {
   DelegationCoordinator,
@@ -18,6 +18,7 @@ import type { RoutineRecord, RoutineScheduler } from '../proactivity/routines.ts
 import { runRetentionPrune } from '../storage/retention.ts'
 import type { Store } from '../storage/store.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+import { projectPeople } from '../knowledge/people-projection.ts'
 
 export type RoutineTriggerExecOptions = RoutineDelegationTriggerOptions
 
@@ -186,7 +187,7 @@ export function startEngineBackgroundTimers(params: {
   dualBrain: DualBrainKB
   memoryRouter: MemoryRouter
   routineScheduler: RoutineScheduler
-  ambientJudge: AmbientJudge
+  ambientEngagement: AmbientEngagement
   refs: MutableBootRefs
   getOutboundGate: () => OutboundGate | undefined
   triggerRoutineExecution: (routine: RoutineRecord, triggerOpts?: RoutineTriggerExecOptions) => Promise<unknown>
@@ -203,7 +204,7 @@ export function startEngineBackgroundTimers(params: {
     dualBrain,
     memoryRouter,
     routineScheduler,
-    ambientJudge,
+    ambientEngagement,
     refs,
     getOutboundGate,
     triggerRoutineExecution,
@@ -308,7 +309,7 @@ export function startEngineBackgroundTimers(params: {
               }
             : {}),
         })
-        const ambientResults = await ambientJudge.flushReadyRooms(ownerForKnowledge, { nowMs: tickNow })
+        const ambientResults = await ambientEngagement.flushReadyRooms(ownerForKnowledge, { nowMs: tickNow })
         for (const ambientResult of ambientResults) {
           await handleAmbientEvaluationResult(ambientResult, tickNow)
         }
@@ -399,6 +400,9 @@ export function startEngineBackgroundTimers(params: {
   if (options.dbPath !== ':memory:') {
     let lastExpireAt = 0
     let lastPruneAt = 0
+    let lastClueConsolidationAt = 0
+    let peopleWatermark = ''
+    store.preferences.usePlaybook(dualBrain.memfs)
     refs.maintenanceTimer = setInterval(() => {
       const mNow = options.clock.now().getTime()
       const outboundGate = getOutboundGate()
@@ -407,6 +411,7 @@ export function startEngineBackgroundTimers(params: {
           lastExpireAt = mNow
           outboundGate.expireUnattended(ownerForKnowledge)
         }
+        if (outboundGate) await outboundGate.sweepAutoUndo(ownerForKnowledge)
         if (mNow - lastPruneAt >= 3_600_000) {
           lastPruneAt = mNow
           runRetentionPrune(store.rawDb, {
@@ -414,6 +419,13 @@ export function startEngineBackgroundTimers(params: {
             noisyRooms: config?.chatIntake?.scopes.map(s => s.stream) ?? [],
             vacuum: false,
           })
+        }
+        peopleWatermark = projectPeople(store.rawDb, memoryRouter.people, ownerForKnowledge, peopleWatermark).watermark
+        store.preferences.rebuildIfStale(ownerForKnowledge, 3_600_000, mNow)
+        const perception = store.context.services.perceptionBridge
+        if (perception && mNow - lastClueConsolidationAt >= 24 * 3_600_000) {
+          lastClueConsolidationAt = mNow
+          perception.engine.consolidateClues(ownerForKnowledge, mNow)
         }
       })().catch(err => config?.onError?.(err))
     }, 15_000)

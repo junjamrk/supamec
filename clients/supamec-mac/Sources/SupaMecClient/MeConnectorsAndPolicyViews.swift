@@ -37,9 +37,20 @@ struct MeConnectorsView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .background(Color(rgb: 0xe8f3ec), in: RoundedRectangle(cornerRadius: 12))
 
+          ModelProviderCard(onboarding: store.onboarding)
+
+          AutonomyMatrixCard(connection: store.transport)
+
+          LearningCard(connection: store.transport)
+
+          ConnectorMarketCard(connection: store.transport)
+
           OrcaPolicyDialsCard(policy: policy)
 
-          VoiceCaptureHookCard(voice: voice)
+          // Voice is frozen (docs/FROZEN.md): its capture card only appears when the voice pack is enabled.
+          if policy.activePacks.contains(where: { $0.id == "voice" }) {
+            VoiceCaptureHookCard(voice: voice)
+          }
 
           ScenarioPacksAndPluginsCard(policy: policy)
 
@@ -467,10 +478,10 @@ private struct OrcaPolicyDialsCard: View {
 
       if let dials = policy.policyDials {
         dialStringRow(
-          title: "外发模式 (sendMode)",
-          field: "sendMode",
-          chosen: dials.sendMode,
-          options: ["strict", "default", "auto-silent"]
+          title: "自主级别 (autonomyLevel)",
+          field: "autonomyLevel",
+          chosen: dials.autonomyLevel,
+          options: autonomyLevelOptions
         )
         dialInitiativeRow(
           title: "主动性 (initiative)",
@@ -503,7 +514,7 @@ private struct OrcaPolicyDialsCard: View {
       Spacer()
       Menu {
         ForEach(options, id: \.self) { opt in
-          Button(opt) {
+          Button("\(autonomyLevelLabel(opt)) (\(opt))") {
             Task { _ = await policy.setPolicyDial(scopeKey: targetScope, field: field, value: opt) }
           }
         }
@@ -560,33 +571,6 @@ private struct OrcaPolicyDialsCard: View {
       .fixedSize()
 
       Button("Reset") {
-        Task { _ = await policy.resetPolicyDial(scopeKey: targetScope, field: field) }
-      }
-      .font(Theme.font(11, .medium))
-      .padding(.horizontal, 9).frame(height: 24)
-      .background(Color(rgb: 0xf2f2f5), in: Capsule())
-    }
-  }
-
-  private func dialBoolRow(title: String, field: String, chosen: PolicyDialChosenBool) -> some View {
-    let targetScope = scopeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "owner" : scopeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-    return HStack(spacing: 8) {
-      VStack(alignment: .leading, spacing: 2) {
-        Text(verbatim: title).font(Theme.font(12, .semibold))
-        Text(verbatim: "有效值: \(chosen.value ? "true" : "false") (来自 \(chosen.source) · rev \(chosen.revision))")
-          .font(.system(size: 10.5, design: .monospaced))
-          .foregroundStyle(Theme.muted)
-      }
-      Spacer()
-      Button("覆盖 (\(chosen.value ? "false" : "true"))") {
-        Task { _ = await policy.setPolicyDial(scopeKey: targetScope, field: field, value: !chosen.value) }
-      }
-      .font(Theme.font(11, .semibold))
-      .padding(.horizontal, 9).frame(height: 24)
-      .background(Theme.purple, in: Capsule())
-      .foregroundStyle(Theme.agent)
-
-      Button("恢复继承") {
         Task { _ = await policy.resetPolicyDial(scopeKey: targetScope, field: field) }
       }
       .font(Theme.font(11, .medium))

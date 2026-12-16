@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'no
 import { dirname, join, relative } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Ref } from '../domain.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { Store } from '../storage/store.ts'
 import {
@@ -18,7 +18,6 @@ import {
   PROTECTED_DREAM_SLUG_RE,
   reflectWithModelToDeltas,
 } from './ace-curator.ts'
-import { ClaimsStore } from './claims-store.ts'
 import {
   isFirstPartyDreamModel,
   MAX_NIGHTLY_DREAM_EDITS,
@@ -224,7 +223,7 @@ export function createLlmDreamConsolidator(options: {
 
     const db = options.store.rawDb
     if (!db) return
-    const claims = new ClaimsStore(db)
+    const claims = options.store.claims
     const bundle = collectReflectorInputs({
       store: options.store,
       claims,

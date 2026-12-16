@@ -1,4 +1,5 @@
 import SwiftUI
+import SupaMecAPI
 
 struct BriefingPage: Decodable {
   struct Window: Decodable, Identifiable {
@@ -28,7 +29,7 @@ struct BriefingPage: Decodable {
 
 struct BriefingReason: View {
   let decision: CoreDecision
-  let api: CoreReadClient
+  let api: CoreClient
   let english: Bool
   let close: () -> Void
   @State private var knowledge: KnowledgeReference?

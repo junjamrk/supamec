@@ -22,14 +22,14 @@ import { OutboundChannelRouter } from '../outbound/router.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ChannelWriter } from '../../packs/types.ts'
 import { PersonalAgent } from '../personal/agent.ts'
-import { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import {
   AttentionEngine,
   isStrictP0Whitelisted,
 } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { evaluateProactiveTrigger } from '../proactivity/engine.ts'
-import { classifyThreadReply, OpenLoopsEngine, STALE_SOURCE_REFUSAL_MS } from '../proactivity/open-loops.ts'
+import { classifyThreadReply, UnifiedLoopLedger as OpenLoopsEngine, STALE_SOURCE_REFUSAL_MS } from '../proactivity/unified-loops.ts'
 import {
   DAILY_CHECKIN_ALLOWED_TOOLS,
   TriggerEngine,

@@ -1,10 +1,11 @@
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { readJournalSnapshot, formatRef, sha256Hex, type Change, type Ref,
+import { createManualDelivery, readJournalSnapshot, formatRef, sha256Hex, type Change, type Ref,
   type ScenarioPack, type UserSessionConnector } from '../../core/sdk/index.ts'
 import { decode, envelope, identifier, platforms, type Message, type Platform } from './messages.ts'
-import { manualDelivery, type Target } from './delivery.ts'
-import { nativeClient, type LiveIO } from './live.ts'
+import { nativeClient, type LiveIO, type Room } from './live.ts'
+
+interface Target extends Room { message:(id:string)=>Ref }
 
 const config = z.object({
   tenant:identifier, accountId:identifier,
@@ -66,15 +67,13 @@ export function createImIngress(platform:Platform, options:unknown, host?:Host):
       id:target.message(m.id),kind:'message.created',stream,conversationKind:m.kind,isSelf:false,authorKind:'human',author,
       occurredAt:new Date(m.timestamp).toISOString(),
       content:{blocks:[{type:'text',spans:[{type:'text',text:m.text}]}]},
-      ...(m.reply ? {replyTo:target.message(m.reply)} : {}), ...(m.thread ? {thread:target.message(m.thread)} : {}),
     }
   }
   const push=!!client?.watch
   return {
-    archiveAccess:'private', deliveryMode:push?'push':'poll', pollIntervalMs:platform==='slack' && live ? 60_000 : 10_000,
+    archiveAccess:'private', deliveryMode:push?'push':'poll', pollIntervalMs:10_000,
     initialSyncMode:push?'backfill':'baseline_only', ...(push?{watchResume:'history' as const}:{}),
-    ...(live && platform==='slack'?{initialHistoryMs:86400_000}:{}),
-    manualDelivery:manualDelivery(rooms,grantVersion,client,host?.owner,host?.writeEnabled===true,check),
+    manualDelivery:createManualDelivery(rooms,grantVersion,client,host?.owner,host?.writeEnabled===true,check),
     async me() { check(); return {owner,grantVersion} },
     async status() {
       try { check(); return {link:'online'} } catch { return {link:'revoked'} }
@@ -153,7 +152,7 @@ function entries(options:Readonly<Record<string,unknown>>) {
       roomMap(platform,cfg)
       const key=JSON.stringify([platform,cfg.tenant,cfg.accountId])
       // Bot queues without a native tenant are exclusive to the physical account.
-      const identity=cfg.live && (platform==='telegram' || platform==='wechat') ? JSON.stringify([platform,cfg.accountId]) : key
+      const identity=cfg.live && platform==='wechat' ? JSON.stringify([platform,cfg.accountId]) : key
       if (seen.has(identity) || (cfg.live && credentials.has(cfg.live.credentialEnv))) throw new Error('Duplicate IM installation')
       seen.add(identity)
       if (cfg.live) credentials.add(cfg.live.credentialEnv)

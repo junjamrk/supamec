@@ -461,15 +461,8 @@ describe('Phase 3 M3.3: Outbound Drift Guard, previewDiff & Style/Attribution In
     assert.equal(httpCleanPreviewJson.intent.op.text, originalDraftText)
 
     // 1-hop anti-ping-pong + autoSent: false invariant preserved
-    for (let i = 0; i < 10; i += 1) {
-      gate.recordPromotionEvent(OWNER, { contactRef: USER_1, category: 'checkin', modified: false })
-    }
-    gate.setSendModePolicy(OWNER, {
-      contactRef: USER_1,
-      category: 'checkin',
-      initiative: 'proactive',
-      sendMode: 'auto-silent',
-    })
+    gate.getPolicyGate()!.setDial(OWNER, `contact:${USER_1}`, 'autonomyLevel', 'silent_auto')
+    gate.getPolicyGate()!.setDial(OWNER, `contact:${USER_1}`, 'initiative', 2)
     const markerDowngraded = await gate.executeAutoSend({
       owner: OWNER,
       initiatedBy: 'agent',

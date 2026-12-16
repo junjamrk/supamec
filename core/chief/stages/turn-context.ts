@@ -6,7 +6,7 @@ import { maxSensitivityLevel, sensitivityFromTaintTags } from '../../harness/sch
 import type { HookBus } from '../../hooks/bus.ts'
 import { isFirstPartyDreamModel } from '../../knowledge/dream.ts'
 import { extractMemoryTrustTags, isPrivateMemoryScope, type TrustTag } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { ModelPort } from '../../ports.ts'
 import type { UnifiedPolicyGate } from '../../policy/gate.ts'
 import { ToolRegistry, type GroundingReceipt as ContractGroundingReceipt } from '../../tools/registry.ts'
@@ -185,10 +185,10 @@ export class TurnContextStage {
     const perceptionBridge = baseCtx.perceptionBridge ?? baseCtx.store.context.services.perceptionBridge
     const perceptionStats = perceptionBridge?.getPerceptionStats(baseCtx.owner)
     const untrustedBlocks: Array<{ source: string; content: string }> = []
-    if (perceptionStats && (perceptionStats.totalIngestedCount > 0 || perceptionStats.deepFlowBufferedCount > 0)) {
+    if (perceptionStats && perceptionStats.totalIngestedCount > 0) {
       untrustedBlocks.push({
         source: 'perception_bridge',
-        content: `workflowState=${perceptionStats.stateLabel} phaticCollapsed=${perceptionStats.phaticCollapsedCount} deepFlowBuffered=${perceptionStats.deepFlowBufferedCount}`,
+        content: `workflowState=${perceptionStats.stateLabel} phaticCollapsed=${perceptionStats.phaticCollapsedCount}`,
       })
     }
     const explicitPrimaryScope = baseCtx.appliesTo?.find(s => Boolean(s?.trim()))?.trim()

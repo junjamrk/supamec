@@ -62,6 +62,26 @@ export interface RuntimeBudgetPolicy {
   maxCostUsd?: number
 }
 
+/** A tool call the agent wants to run, as surfaced by its own permission prompt. */
+export interface RuntimePermissionRequest {
+  nativeSessionId: string
+  toolCallId: string
+  title: string
+  /** Agent's tool category: read, edit, delete, move, search, execute, think, fetch, switch_mode, other. */
+  kind: string
+  name?: string
+  rawInput?: unknown
+  locations: readonly { path: string; line?: number }[]
+}
+
+export type RuntimePermissionDecision = 'allow' | 'reject'
+
+/** Host-side decision for one agent permission prompt; `signal` aborts when the turn is cancelled. */
+export type RuntimePermissionBridge = (
+  request: RuntimePermissionRequest,
+  signal: AbortSignal,
+) => Promise<RuntimePermissionDecision>
+
 export interface RuntimeStartInput {
   sessionId: string
   runId: string
@@ -75,7 +95,6 @@ export interface RuntimeStartInput {
   maxSensitivity?: RuntimeSensitivity
   nativeSessionId?: string
   envAllowlist?: Record<string, string>
-  codexHomeDir?: string
   extraReadAllowlist?: string[]
   extraArgs?: string[]
   mcpServers?: readonly unknown[] | Record<string, unknown>
@@ -98,6 +117,8 @@ export interface RuntimeStartInput {
   workspacePermission?: WorkspacePermissionInput
   egress?: RuntimeEgressPolicy
   budget?: RuntimeBudgetPolicy
+  /** Answers the agent's permission prompts; without it every prompt is rejected. */
+  permissionBridge?: RuntimePermissionBridge
 }
 
 export interface SandboxBuildOptions {

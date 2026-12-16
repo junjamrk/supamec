@@ -50,7 +50,7 @@ export {
 
 /**
  * Migration `028-proactivity-and-desk`:
- * Adds `triage_checkpoints` and `send_mode_promotion_events`, while reusing `proactive_cooldowns`
+ * Adds `triage_checkpoints` (its `send_mode_promotion_events` table was dropped by 061), reusing `proactive_cooldowns`
  * from `026-super-agent-core` (zero duplicate cooldown table).
  */
 export { proactivityDeskMigration }

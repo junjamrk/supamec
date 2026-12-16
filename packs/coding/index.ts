@@ -16,7 +16,7 @@ import {
 } from './gitea.ts'
 import { createSealedTestGuardHook } from './sealed-test-guard.ts'
 
-export * from './worktree-manager.ts'
+export * from '../../core/sdk/worktrees.ts'
 export * from './code-tools.ts'
 export * from './git-forge.ts'
 export * from './gitea.ts'
@@ -111,18 +111,12 @@ export function createCodingPack(opts?: CreateCodingPackOptions): BuiltinScenari
     id: 'coding',
     displayName: 'Autonomous Coding & Git Forge Pack',
     version: '4.0.0',
-    description: 'Fail-closed Git worktree lifecycle, confined coding read/write/sandbox tools, and R3-gated GitHub/Codebase/LocalGit writers.',
+    description: 'Fail-closed Git worktree lifecycle, confined coding read/write/sandbox tools, and R3-gated GitHub/LocalGit writers.',
     channels: [
       {
         channelId: 'github_pr',
         kind: 'git_forge',
         displayName: gitea ? 'Gitea PR' : 'GitHub PR/MR',
-        requiresRedlineCheck: true,
-      },
-      {
-        channelId: 'codebase_mr',
-        kind: 'git_forge',
-        displayName: 'Codebase MR',
         requiresRedlineCheck: true,
       },
       {
@@ -206,7 +200,7 @@ export function createCodingPack(opts?: CreateCodingPackOptions): BuiltinScenari
         workspaceMode: 'worktree',
         workspacePermission: 'accept_edits',
         memoryScope: 'work',
-        sendMode: 'strict',
+        autonomy: 'observe',
         effort: 'high',
         budget: {
           maxTurns: 10,
@@ -236,7 +230,6 @@ export function createCodingPack(opts?: CreateCodingPackOptions): BuiltinScenari
     uiLabels: {
       'pack.coding.name': 'Coding & Git Forge',
       'channel.github_pr': 'GitHub PR/MR',
-      'channel.codebase_mr': 'Codebase MR',
       'channel.local_git': 'Local Git',
       'category.coding': '代码开发',
     },

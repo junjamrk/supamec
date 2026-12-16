@@ -149,7 +149,7 @@ export function creationSnapshot(record: OutboundIntentRecord) {
     ...(record.contextRev !== undefined ? { contextRev: record.contextRev } : {}),
     ...(record.contactRef !== undefined ? { contactRef: record.contactRef } : {}),
     ...(record.category !== undefined ? { category: record.category } : {}),
-    ...(record.sendMode !== undefined ? { sendMode: record.sendMode } : {}),
+    ...(record.autonomy !== undefined ? { autonomy: record.autonomy } : {}),
     ...(record.sendChannel !== undefined ? { sendChannel: record.sendChannel } : {}),
     ...(record.isChildSession !== undefined ? { isChildSession: record.isChildSession } : {}),
     ...(record.memoryTrustTags !== undefined ? { memoryTrustTags: record.memoryTrustTags } : {}),

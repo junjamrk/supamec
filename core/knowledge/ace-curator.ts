@@ -55,16 +55,19 @@ export {
   SKILL_DISTILL_TOOL_ALLOWLIST,
   distillSkillCandidates,
   distillSkillCandidatesAsync,
-  isNonSemanticPatternId,
   isReadOnlyDistilledSkill,
-  normalizePatternSlugWithModel,
-  normalizeTrajectoryPatternSlug,
   promoteSkillCandidateWithGate,
   validateDistilledSkillTools,
   type DistilledSkillToolValidation,
   type PromoteSkillCandidateGateResult,
   type SkillToolRegistryLike,
 } from './curator/skill-distiller.ts'
+
+export {
+  isNonSemanticPatternId,
+  normalizePatternSlugWithModel,
+  normalizeTrajectoryPatternSlug,
+} from './curator/pattern-slug.ts'
 
 export {
   refineDistilledCandidatesWithHarness2,

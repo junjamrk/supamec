@@ -1,4 +1,4 @@
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import { estimateTokens } from '../../model/tokens.ts'
 import type { ChatTurnMessage } from '../../ports.ts'
 import { mergeTaintTags, type DurableTranscriptMessage } from '../schema.ts'

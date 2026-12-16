@@ -2,6 +2,12 @@ import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
 import { StaleDiffError } from '../harness/diff-service.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { unifiedPolicyDialSetRequest } from './schemas.ts'
+import { cancelIntent, getAutonomy, patchPolicyDial, putAutonomy, rejectIntent } from './agent-routes.contract.ts'
+import { autonomyActions, autonomyAudiences, suggestRaise } from '../policy/autonomy.ts'
+import { autonomyCellKey, autonomyHistory } from '../policy/autonomy-history.ts'
+import type { OutboundGate } from '../outbound/gate.ts'
+import type { UnifiedPolicyGate } from '../policy/gate.ts'
+import { reply } from './contract.ts'
 import { HarnessPolicyError } from '../harness/engine.ts'
 import { handleOutboundRoute } from '../outbound/http.ts'
 import { OutboundError } from '../outbound/intents.ts'
@@ -22,6 +28,12 @@ import {
 } from './context.ts'
 import { handleChiefAndOpsRoutes } from './routes/chief-and-ops.ts'
 import { handleAppEvents, handleApps } from './routes/apps.ts'
+import { handleConnectors } from './routes/connectors.ts'
+import { handleClues } from './routes/clues.ts'
+import { handleLearning } from './routes/learning.ts'
+import { handlePreferences } from './routes/preferences.ts'
+import { handleRemote } from './routes/remote.ts'
+import { handleSetup } from './routes/setup.ts'
 import { handleDeskRoutes, handleWebhookRoute } from './routes/desk.ts'
 import { handleHarnessRoutes } from './routes/harness.ts'
 import { handleMemoryRoutes } from './routes/memory.ts'
@@ -61,13 +73,12 @@ export async function handleSuperAgentRoute(
       return true
     }
     try {
-      const body = await readJsonOptional(req)
+      const route = path[4] === 'cancel' ? cancelIntent : rejectIntent
+      const body = route.spec.body.safeParse(await readJsonOptional(req))
       const defaultReason = path[4] === 'cancel' ? 'cancelled_by_owner' : 'rejected_explicit'
-      const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
-        ? String((body as { reason: string }).reason).trim() || defaultReason
-        : defaultReason
+      const reason = (body.success ? body.data.reason?.trim() : undefined) || defaultReason
       const intent = deps.outboundGate.rejectDraft(auth.owner, intentKey, reason)
-      respond(res, 200, { intent, state: intent.state })
+      reply(res, route, { intent, state: intent.state })
     } catch (error) {
       if (error instanceof OutboundError) {
         respond(res, error.status, { error: error.message, code: error.code })
@@ -80,6 +91,31 @@ export async function handleSuperAgentRoute(
       }
       throw error
     }
+    return true
+  }
+  if (path[2] === 'policy' && path[3] === 'autonomy' && path.length === 4 && (req.method === 'GET' || req.method === 'PUT')) {
+    const auth = authenticateRequest(req, res, access, deps)
+    if (!auth) return true
+    const policyGate = deps.outboundGate?.getPolicyGate() ?? deps.policyGate
+    if (!policyGate) {
+      respond(res, 409, { error: 'Policy store unavailable', code: 'invalid_state' })
+      return true
+    }
+    if (req.method === 'GET') {
+      reply(res, getAutonomy, autonomyState(policyGate, auth.owner, deps.outboundGate))
+      return true
+    }
+    if (!auth.isOwnerToken) {
+      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+      return true
+    }
+    const body = putAutonomy.spec.body.safeParse(await readJson(req))
+    if (!body.success) {
+      respond(res, 400, { error: 'Invalid autonomy cell' })
+      return true
+    }
+    policyGate.setAutonomy(auth.owner, body.data.action, body.data.audience, body.data.level)
+    reply(res, putAutonomy, autonomyState(policyGate, auth.owner, deps.outboundGate))
     return true
   }
   if (
@@ -100,18 +136,17 @@ export async function handleSuperAgentRoute(
       return true
     }
     try {
-      const raw = await readJson(req)
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        throw new ApiError(400, 'Invalid policy dial patch payload')
+      const patch = patchPolicyDial.spec.body.safeParse(await readJson(req))
+      if (!patch.success) {
+        const invalid = patch.error.issues.map(issue => issue.path[0])
+        throw new ApiError(400, invalid.includes('field') ? 'Missing policy dial field'
+          : invalid.includes('value') ? 'Invalid policy dial value' : 'Invalid policy dial patch payload')
       }
-      const obj = raw as Record<string, unknown>
-      const scopeKeyRaw = typeof obj.scopeKey === 'string' ? obj.scopeKey.trim() : typeof obj.scope_key === 'string' ? obj.scope_key.trim() : 'owner'
-      const scopeKey = scopeKeyRaw || 'owner'
-      const field = typeof obj.field === 'string' ? obj.field.trim() : ''
-      if (!field) throw new ApiError(400, 'Missing policy dial field')
-      if (obj.value === null) {
+      const { field, value } = patch.data
+      const scopeKey = (patch.data.scopeKey ?? patch.data.scope_key)?.trim() || 'owner'
+      if (value === null) {
         const deleted = policyGate.resetDial(auth.owner, scopeKey, field)
-        respond(res, 200, {
+        reply(res, patchPolicyDial, {
           reset: true,
           deleted,
           resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
@@ -119,12 +154,12 @@ export async function handleSuperAgentRoute(
         })
         return true
       }
-      const parsed = unifiedPolicyDialSetRequest.safeParse({ scopeKey, field, value: obj.value })
+      const parsed = unifiedPolicyDialSetRequest.safeParse({ scopeKey, field, value })
       if (!parsed.success) {
         throw new ApiError(400, 'Invalid policy dial value')
       }
       const dial = policyGate.setDial(auth.owner, scopeKey, parsed.data.field, parsed.data.value, deps.clock.now().getTime())
-      respond(res, 200, {
+      reply(res, patchPolicyDial, {
         dial,
         resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
         dials: policyGate.listDials(auth.owner, scopeKey),
@@ -149,7 +184,6 @@ export async function handleSuperAgentRoute(
       path[2] === 'drafts'
       || path[2] === 'intents'
       || path[2] === 'stop'
-      || path[2] === 'send-modes'
       || path[2] === 'outbound'
       || (path[2] === 'policy' && path[3] === 'dials')
     )
@@ -187,6 +221,12 @@ export async function handleSuperAgentRoute(
 
   try {
     if (resource === 'apps') return await handleApps(ctx)
+    if (resource === 'connectors') return await handleConnectors(ctx)
+    if (resource === 'clues') return await handleClues(ctx)
+    if (resource === 'learning') return await handleLearning(ctx)
+    if (resource === 'preferences') return await handlePreferences(ctx)
+    if (resource === 'remote') return await handleRemote(ctx)
+    if (resource === 'setup') return await handleSetup(ctx)
     if (await handleDeskRoutes(resource, ctx)) return true
     if (await handleMemoryRoutes(resource, ctx)) return true
     if (await handleHarnessRoutes(resource, ctx)) return true
@@ -220,5 +260,19 @@ export async function handleSuperAgentRoute(
       return true
     }
     throw error
+  }
+}
+
+const AUTONOMY_HISTORY_LIMIT = 500
+
+function autonomyState(policyGate: Pick<UnifiedPolicyGate, 'resolveAutonomy'>, owner: string, outbound?: Pick<OutboundGate, 'listIntents'>) {
+  const recent = outbound?.listIntents(owner, { order: 'desc', limit: AUTONOMY_HISTORY_LIMIT }).reverse() ?? []
+  const history = autonomyHistory(recent)
+  return {
+    cells: autonomyActions.flatMap(action => autonomyAudiences.map(audience => {
+      const resolved = policyGate.resolveAutonomy(owner, action, audience)
+      const suggested = resolved.cappedBy.length > 0 ? null : suggestRaise(history.get(autonomyCellKey(action, audience)) ?? [], resolved.level)
+      return { action, audience, ...resolved, suggested }
+    })),
   }
 }

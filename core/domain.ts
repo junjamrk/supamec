@@ -26,8 +26,7 @@ export function formatRef({ platform, tenant, kind, nativeId }: RefParts): Ref {
 }
 
 function refOf(kind?: RefKind) {
-  return z.custom<Ref>(value => {
-    if (typeof value !== 'string') return false
+  return z.string().refine((value): value is Ref => {
     try {
       const parts = parseRef(value)
       return kind === undefined || parts.kind === kind
@@ -61,13 +60,13 @@ export type Block = z.infer<typeof leafSchema> | {
   fields: { label: string, value: string }[]
   links: { label: string, url: string }[]
 }
-export const blockSchema: z.ZodType<Block> = z.lazy(() => z.union([leafSchema, z.object({
+export const blockSchema: z.ZodType<Block, z.ZodTypeDef, unknown> = z.lazy(() => z.union([leafSchema, z.object({
   type: z.literal('card'), title: z.string(), body: z.array(blockSchema),
   fields: z.array(z.object({ label: z.string(), value: z.string() }).strict()),
   links: z.array(z.object({ label: z.string(), url: z.string() }).strict()),
 }).strict()]))
-export const contentSchema = z.object({ blocks: z.array(blockSchema) }).strict()
-export type MessageContent = z.infer<typeof contentSchema>
+export const messageContentSchema = z.object({ blocks: z.array(blockSchema) }).strict()
+export type MessageContent = z.infer<typeof messageContentSchema>
 
 export function plainText({ blocks }: MessageContent): string {
   function render(block: Block): string {
@@ -89,7 +88,7 @@ export const publicChangeSchema = z.object({
   stream: streamSchema, author: participantRefSchema, occurredAt: instantSchema,
   conversationKind: conversationKind.optional(),
   forwardedFrom:messageRefSchema.optional(),replyTo:messageRefSchema.optional(), thread: refSchema.optional(), target: messageRefSchema.optional(), rev: z.string().optional(), cursor: z.string().min(1).optional(),
-  isSelf: z.boolean(), authorKind, content: contentSchema.optional(),
+  isSelf: z.boolean(), authorKind, content: messageContentSchema.optional(),
 })
 export const changeSchema = publicChangeSchema.extend({ raw: z.unknown().optional() })
 export type Change = z.infer<typeof changeSchema>
@@ -98,7 +97,13 @@ export const conversationSchema = z.object({
   members: z.array(participantRefSchema).optional(),
 })
 export type Conversation = z.infer<typeof conversationSchema>
-export const participantSchema = z.object({ ref: participantRefSchema, displayName: z.string(), kind: authorKind })
+/** Exact keys a directory reports for a person; people sharing one are merged automatically. */
+export const participantKeysSchema = z.object({
+  email: z.string().min(1), phone: z.string().min(1), directory: z.string().min(1), union_id: z.string().min(1),
+}).partial()
+export const participantSchema = z.object({
+  ref: participantRefSchema, displayName: z.string(), kind: authorKind, keys: participantKeysSchema.optional(),
+})
 export type Participant = z.infer<typeof participantSchema>
 
 type Json = null | string | boolean | number | Json[] | { [key: string]: Json }
@@ -227,9 +232,6 @@ export function legacyInitiativeFromLevel(level: InitiativeLevel): LegacyInitiat
   return 'proactive'
 }
 
-export const sendModes = ['strict', 'default', 'auto-60s', 'auto-silent'] as const
-export const sendModeSchema = z.enum(sendModes)
-export type SendMode = z.infer<typeof sendModeSchema>
 export const BUILTIN_SEND_CHANNELS: readonly string[] = []
 export const sendChannels = BUILTIN_SEND_CHANNELS
 export type BuiltinSendChannel = string

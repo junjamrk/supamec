@@ -8,7 +8,7 @@ import SupaMecClient
     accountFeed?.account.map { "core.account/" + $0 + "/" + raw }
   }
   var accountRooms:[Chat] {
-    guard identity=="me",!contacts,let feed=accountFeed else { return [] }
+    guard identity=="me",let feed=accountFeed else { return [] }
     return feed.rooms.compactMap { room in
       guard let key=accountRoomKey(room.id) else { return nil }
       var chat=Chat(id:key,name:room.name.isEmpty ? room.id : room.name)
@@ -21,7 +21,7 @@ import SupaMecClient
     }
   }
   var selectedAccountRoom:String? {
-    guard !contacts,identity=="me",let selected,isAccountRoom(selected),
+    guard identity=="me",let selected,isAccountRoom(selected),
           let id=selected.split(separator:"/").last.map(String.init),accountRoomKey(id)==selected,
           accountFeed?.rooms.contains(where:{$0.id==id})==true else { return nil }
     return id

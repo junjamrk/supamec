@@ -1,7 +1,7 @@
 import { ClaimsStore } from '../claims-store.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import type { MemoryOrigin, MemorySection, OwnerMemoryRecord, ReviewLearningRecord } from '../../storage/owner-memory.ts'
 import type { AnchorIndex, KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'

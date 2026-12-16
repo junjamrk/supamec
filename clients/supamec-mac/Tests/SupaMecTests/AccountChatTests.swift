@@ -1,6 +1,7 @@
 import AppKit
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class AccountHTTP: URLProtocol, @unchecked Sendable {
   static let account=String(repeating:"a",count:64), session=String(repeating:"b",count:64)
@@ -45,7 +46,7 @@ private final class AccountHTTP: URLProtocol, @unchecked Sendable {
 @MainActor private func accountFeed(_ port:Int) throws -> AccountChatFeed {
   let cfg=URLSessionConfiguration.ephemeral
   cfg.protocolClasses=[AccountHTTP.self]
-  return AccountChatFeed(client:try CoreReadClient(baseURL:URL(string:"http://127.0.0.1:\(port)")!,token:"fixture",configuration:cfg))
+  return AccountChatFeed(client:try CoreClient(baseURL:URL(string:"http://127.0.0.1:\(port)")!,token:"fixture",configuration:cfg))
 }
 private func untilHeld(_ port:Int) async throws {
   let limit=ContinuousClock.now.advanced(by:.seconds(3))

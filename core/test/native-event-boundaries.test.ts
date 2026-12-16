@@ -112,7 +112,7 @@ test('new and legacy business confirmations never clear conversations or train r
   const input = { ...params, target: entity, actionIntent }
   assert.throws(() => gate.createDraft({ ...input, op:{kind:'send',text:'not an action'} }))
   assert.throws(() => gate.createDraft({ ...input, sendChannel:'manual' }))
-  const plan = gate.evaluateDraftPlan({ ...input, requestedSendMode: 'auto-silent' })
+  const plan = gate.evaluateDraftPlan({ ...input, requestedLevel: 'silent_auto' })
   assert.equal(plan.channel, 'workflow')
   assert.equal(plan.requiresHumanApproval, true)
   assert.equal(plan.appendAiCloneSuffix, false)

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { ModelPort } from '../ports.ts'
 import {
   collectChiefHostFacts,

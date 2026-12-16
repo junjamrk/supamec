@@ -7,10 +7,10 @@ import { normalizeLearningSignal } from '../../knowledge/signals.ts'
 import { UnifiedToolPlane, type RegisteredTool, type ToolExecutionContext } from '../../tools/registry.ts'
 import { resolveEffectiveMemoryScope } from '../agent-spec.ts'
 import { resolveToolReplayPolicy, type HarnessLoopTool } from '../agent-loop.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
-import type { HarnessCoreState, PendingPolicyApproval } from '../types.ts'
+import type { HarnessCoreState } from '../types.ts'
 
 export function isClosedSqliteError(err: unknown): boolean {
   return /database is not open/iu.test(err instanceof Error ? err.message : String(err))
@@ -473,7 +473,6 @@ export function createBeforeToolCallGuard(opts: {
     const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {}
     if (core.policyGate) {
       const latestSess = core.store.getSession(session.sessionId) ?? session
-      const grantKey = `${session.sessionId}:${toolName}`
       const verdict = core.policyGate.evaluateToolCall({
         owner: run.owner,
         tool: toolName,
@@ -488,15 +487,14 @@ export function createBeforeToolCallGuard(opts: {
         taintTags: latestSess.taintTags,
       })
 
-      // P0-4: Fail-closed on EVERYTHING except 'always_allow'
-      if (verdict.decision !== 'always_allow') {
-        if (verdict.decision === 'require_approval' && core.approvedToolGrants.has(grantKey)) {
-          // Consume one-shot owner approval grant cleanly
-          core.approvedToolGrants.delete(grantKey)
-        } else if (verdict.decision === 'require_approval') {
+      // Fail closed on everything except 'always_allow' or a one-shot owner grant for this exact tool.
+      const granted = verdict.decision === 'require_approval'
+        && core.store.approvals.consumeGrant(session.sessionId, toolName, core.nowMs())
+      if (verdict.decision !== 'always_allow' && !granted) {
+        if (verdict.decision === 'require_approval') {
           const evNow = core.nowMs()
           const approvalId = `appr_${randomUUID()}`
-          const pending: PendingPolicyApproval = {
+          core.store.approvals.create({
             approvalId,
             runId: session.runId,
             sessionId: session.sessionId,
@@ -504,9 +502,9 @@ export function createBeforeToolCallGuard(opts: {
             toolName,
             args: safeArgs,
             reason: verdict.reason,
+            source: 'loop',
             createdAt: evNow,
-          }
-          core.pendingApprovals.set(session.sessionId, pending)
+          })
           onApprovalRequired()
 
           core.store.updateSession(
@@ -602,6 +600,8 @@ export function emitTrajectoryLearningSignal(
     failedByTool: Map<string, string>
     failedCallsAndFixes: Array<{ tool?: string; error?: string; fix?: string }>
     outcome: 'success' | 'failed' | 'stopped'
+    /** Verdict over the host-observed evidence of this turn; only `verified` may teach. */
+    verdict?: string
   },
 ): void {
   // Do not export an isolated worker's private input or findings to the shared work brain.
@@ -636,7 +636,8 @@ export function emitTrajectoryLearningSignal(
       toolsUsed: [...new Set(input.toolsUsed)],
       ...(input.failedCallsAndFixes.length > 0 ? { failedCallsAndFixes: input.failedCallsAndFixes } : {}),
       outcome: input.outcome,
-      satisfied: input.outcome === 'success',
+      completed: input.outcome === 'success',
+      ...(input.verdict ? { verdict: input.verdict } : {}),
       summary: input.summaryText.slice(0, 400),
     },
   })

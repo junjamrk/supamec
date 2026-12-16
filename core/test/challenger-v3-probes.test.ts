@@ -35,14 +35,13 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { ensurePolicyAndChannelsSchema, OutboundError, OutboundStore } from '../outbound/intents.ts'
-import { SendModeStore } from '../outbound/send-mode.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import { RoutineScheduler } from '../proactivity/routines.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent, type RuntimeSessionHandle } from '../runtime/adapter.ts'
@@ -1250,13 +1249,8 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       gate.rejectDraft(OWNER, d3.idempotencyKey)
       assert.equal(policyGate.resolveDials(OWNER, [scope]).initiative.value, 1, '3 consecutive explicit rejections must demote initiative by 1')
 
-      // R1-R6 redlines cannot be bypassed even when sendMode === 'auto-silent' or 'auto-60s'
-      policyGate.setDial(OWNER, scope, 'allowAuto60s', true, clock.now().getTime())
-      policyGate.setDial(OWNER, scope, 'sendMode', 'auto-silent', clock.now().getTime())
-      for (let i = 0; i < 10; i++) {
-        gate.recordPromotionEvent(OWNER, { contactRef: target, category: 'general', modified: false })
-      }
-      gate.setSendModePolicy(OWNER, { contactRef: target, category: 'general', initiative: 'proactive', sendMode: 'auto-silent' })
+      // R1-R6 redlines cannot be bypassed even at silent_auto
+      policyGate.setDial(OWNER, scope, 'autonomyLevel', 'silent_auto', clock.now().getTime())
 
       // Check UnifiedPolicyGate tool evaluation under auto-silent
       const toolVerdict = policyGate.evaluateToolCall({
@@ -1272,7 +1266,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         },
       })
       assert.equal(toolVerdict.decision, 'require_approval')
-      assert.equal(toolVerdict.effectiveSendMode, 'default')
+      assert.equal(toolVerdict.effectiveLevel, 'ask')
       assert.ok(toolVerdict.redLines.some((r) => r.code === 'commitment'))
 
       // Check OutboundGate.executeAutoSend with R1-R6 redlines under auto-silent
@@ -1295,7 +1289,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           targetKind: 'dm',
           ownerHasSentToTarget: rc.ownerHasSent,
           actionKind: rc.actionKind,
-          requestedSendMode: 'auto-silent',
+          requestedLevel: 'silent_auto',
           scopeChain: [scope],
           op: { kind: 'send', text: rc.text },
           knowledgeRevisions: ['k1'],
@@ -1305,9 +1299,9 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         })
         assert.equal(autoRes.executed, false, `${rc.name} MUST NOT auto-execute under auto-silent`)
         assert.equal(autoRes.transportPlan.requiresHumanApproval, true)
-        assert.equal(autoRes.transportPlan.effectiveSendMode, 'default')
+        assert.equal(autoRes.transportPlan.level, 'ask')
 
-        // Also test auto-60s with allowAuto60s: true and visible_at set -> tryExecuteAuto60s must downgrade & refuse
+        // Also test auto_undo with visible_at set -> tryExecuteAutoUndo must downgrade & refuse
         const draft60 = gate.createDraft({
           owner: OWNER,
           initiatedBy: 'owner',
@@ -1317,7 +1311,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           targetKind: 'dm',
           ownerHasSentToTarget: rc.ownerHasSent,
           actionKind: rc.actionKind,
-          requestedSendMode: 'auto-60s',
+          requestedLevel: 'auto_undo',
           scopeChain: [scope],
           op: { kind: 'send', text: rc.text },
           knowledgeRevisions: ['k1'],
@@ -1325,7 +1319,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           grantVersion: 'g1',
           provenance: rc.provenance,
         })
-        assert.equal(draft60.sendMode, 'default', `${rc.name} auto-60s draft must downgrade to default`)
+        assert.equal(draft60.autonomy, 'ask', `${rc.name} auto-60s draft must downgrade to default`)
       }
 
       assert.equal(sendCalls.length, 0, 'Zero live sends should occur for redline drafts')
@@ -1536,170 +1530,6 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
   // 5. Cross-Module Integration & Gate 2 Repairs Probes
   // =========================================================================
   describe('5. Cross-Module Integration & Gate 2 Repairs Probes', () => {
-    it('SendModeStore shadowed by policy_dials 3-rejection demotion downgrades initiative & blocks auto-silent', async (t) => {
-      const dir = mkdtempSync(join(tmpdir(), 'challenger-sendmode-dial-'))
-      t.after(() => rmSync(dir, { recursive: true, force: true }))
-      const store = new Store(join(dir, 'state.sqlite'))
-      t.after(() => store.close())
-      const db = (store as unknown as { db: DatabaseSync }).db
-      ensurePolicyAndChannelsSchema(db)
-
-      const clock = new VirtualClock(new Date('2026-12-06T10:00:00Z'))
-      const policyGate = new UnifiedPolicyGate(db, { nowMs: () => clock.now().getTime() })
-      const outStore = new OutboundStore(db)
-      const sendModes = new SendModeStore(db)
-      const gate = new OutboundGate({
-        store: outStore,
-        clock,
-        breaker: new AutoSendBreaker(db),
-        sendModes,
-        policyGate,
-        connector: {
-          async write() { return { state: 'confirmed', receipt: 'ref:feishu/t/message/m_unused' as Ref } },
-          async reconcile() { return { state: 'unknown' } },
-        },
-      })
-
-      const target = 'ref:feishu/tenant/conversation/c_shadow_1' as Ref
-      const scope = `contact:${target}`
-
-      // Seed SendModeStore with proactive + auto-silent + 10 unmodified approvals
-      for (let i = 0; i < 10; i++) {
-        sendModes.recordPromotionEvent({
-          owner: OWNER,
-          contactRef: target,
-          category: 'general',
-          modified: false,
-          at: clock.now().getTime(),
-        })
-      }
-      sendModes.setPolicy({
-        owner: OWNER,
-        contactRef: target,
-        category: 'general',
-        initiative: 'normal',
-        sendMode: 'auto-silent',
-        at: clock.now().getTime(),
-      })
-
-      // Initialize scope dial initiative=1 (`normal`), then trigger 3 explicit rejections -> demotes to 0 (`strict`)!
-      await clock.advanceBy(1_000)
-      policyGate.setDial(OWNER, scope, 'initiative', 1, clock.now().getTime())
-
-      for (let i = 0; i < 3; i++) {
-        await clock.advanceBy(1_000)
-        const d = gate.createDraft({
-          owner: OWNER,
-          initiatedBy: 'owner',
-          project: 'p1',
-          sourceRef: `src:shadow:${i}`,
-          target,
-          targetKind: 'dm',
-          ownerHasSentToTarget: true,
-          contactRef: target,
-          category: 'general',
-          contextScopeKey: scope,
-          op: { kind: 'send', text: `Draft ${i}` },
-          knowledgeRevisions: ['k1'],
-          audience: [],
-          grantVersion: 'g1',
-          provenance: [{ kind: 'conversation', ref: target, sensitivity: 'normal' }],
-        })
-        await clock.advanceBy(1_000)
-        gate.rejectDraft(OWNER, d.idempotencyKey)
-      }
-
-      // Both policy_dials AND synced outbound_send_modes must reflect demotion to 0 ('strict')
-      assert.equal(policyGate.resolveDials(OWNER, [scope]).initiative.value, 0)
-      assert.equal(sendModes.getPolicy(OWNER, target, 'general', clock.now().getTime()).initiative, 'strict')
-
-      // Even if SendModeStore has a stale higher initiative/auto-silent row, a newer scope policy_dial overrides it
-      const staleTarget = 'ref:feishu/tenant/conversation/c_shadow_stale' as Ref
-      const staleScope = `contact:${staleTarget}`
-      for (let i = 0; i < 10; i++) {
-        sendModes.recordPromotionEvent({
-          owner: OWNER,
-          contactRef: staleTarget,
-          category: 'general',
-          modified: false,
-          at: clock.now().getTime(),
-        })
-      }
-      sendModes.setPolicy({
-        owner: OWNER,
-        contactRef: staleTarget,
-        category: 'general',
-        initiative: 'proactive',
-        sendMode: 'auto-silent',
-        at: clock.now().getTime(),
-      })
-      await clock.advanceBy(1_000)
-      policyGate.setDial(OWNER, staleScope, 'initiative', 0, clock.now().getTime())
-
-      const staleShadowPlan = gate.evaluateDraftPlan({
-        owner: OWNER,
-        initiatedBy: 'agent',
-        project: 'p1',
-        sourceRef: 'src:shadow:stale',
-        target: staleTarget,
-        targetKind: 'dm',
-        ownerHasSentToTarget: true,
-        contactRef: staleTarget,
-        category: 'general',
-        scopeChain: [staleScope],
-        op: { kind: 'send', text: 'Should be blocked by newer scope policy_dial strict' },
-        knowledgeRevisions: ['k1'],
-        audience: [],
-        grantVersion: 'g1',
-        provenance: [{ kind: 'conversation', ref: staleTarget, sensitivity: 'normal' }],
-      })
-      assert.equal(staleShadowPlan.requiresHumanApproval, true)
-      assert.equal(staleShadowPlan.effectiveSendMode, 'strict')
-      assert.equal(staleShadowPlan.downgradedReason, 'strict_initiative_blocks_auto_send')
-
-      const plan = gate.evaluateDraftPlan({
-        owner: OWNER,
-        initiatedBy: 'agent',
-        project: 'p1',
-        sourceRef: 'src:shadow:after',
-        target,
-        targetKind: 'dm',
-        ownerHasSentToTarget: true,
-        contactRef: target,
-        category: 'general',
-        scopeChain: [scope],
-        op: { kind: 'send', text: 'Should require approval after demotion' },
-        knowledgeRevisions: ['k1'],
-        audience: [],
-        grantVersion: 'g1',
-        provenance: [{ kind: 'conversation', ref: target, sensitivity: 'normal' }],
-      })
-      assert.equal(plan.requiresHumanApproval, true)
-      assert.equal(plan.effectiveSendMode, 'default')
-
-      const forcedAutoPlan = gate.evaluateDraftPlan({
-        owner: OWNER,
-        initiatedBy: 'agent',
-        project: 'p1',
-        sourceRef: 'src:shadow:after_auto',
-        target,
-        targetKind: 'dm',
-        ownerHasSentToTarget: true,
-        contactRef: target,
-        category: 'general',
-        scopeChain: [scope],
-        requestedSendMode: 'auto-silent',
-        op: { kind: 'send', text: 'Should be blocked by strict initiative' },
-        knowledgeRevisions: ['k1'],
-        audience: [],
-        grantVersion: 'g1',
-        provenance: [{ kind: 'conversation', ref: target, sensitivity: 'normal' }],
-      })
-      assert.equal(forcedAutoPlan.requiresHumanApproval, true)
-      assert.equal(forcedAutoPlan.effectiveSendMode, 'strict')
-      assert.equal(forcedAutoPlan.downgradedReason, 'strict_initiative_blocks_auto_send')
-    })
-
     it('GET /api/packs lists registered ScenarioPacks and enforces auth', async (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'challenger-packs-http-'))
       t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -1974,7 +1804,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           '  if (!line.trim()) return',
           '  const msg = JSON.parse(line)',
           '  if (msg.method === "initialize") {',
-          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n")',
+          '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } }) + "\\n")',
           '  } else if (msg.method === "session/new") {',
           '    writeFileSync(capturePath, JSON.stringify(msg.params), "utf8")',
           '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_nat_1" } }) + "\\n")',
@@ -1987,11 +1817,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         'utf8',
       )
 
-      const acpAdapter = new AcpRuntimeAdapter({
-        defaultCommand: process.execPath,
-        defaultArgs: [mockAcpScript],
-        wrapWithSeatbelt: false,
-      })
+      const acpAdapter = new AcpRuntimeAdapter({ command: process.execPath, args: [mockAcpScript] })
       const registry = new RuntimeRegistry()
       registry.register(acpAdapter)
 
@@ -2033,8 +1859,8 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
     })
   })
 
-  describe('6. Challenger Shard 2 Regression Probes (AmbientJudge, ToolRegistry, Cross-Brain RRF)', () => {
-    it('BUG-AMBIENT-THROW-ROW-LEAK: AmbientJudge.evaluateRoom collapses observed rows on judge exception (zero row leak)', async (t) => {
+  describe('6. Challenger Shard 2 Regression Probes (AmbientEngagement, ToolRegistry, Cross-Brain RRF)', () => {
+    it('BUG-AMBIENT-THROW-ROW-LEAK: AmbientEngagement.evaluateRoom collapses observed rows on judge exception (zero row leak)', async (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'challenger-ambient-throw-'))
       t.after(() => rmSync(dir, { recursive: true, force: true }))
       const store = new Store(join(dir, 'ambient.sqlite'))
@@ -2042,7 +1868,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       const db = (store as unknown as { db: DatabaseSync }).db
       const nowMs = Date.parse('2026-12-07T07:00:00.000Z')
 
-      const judge = new AmbientJudge(db, {
+      const judge = new AmbientEngagement(db, {
         defaultGroupPolicy: 'every_message',
         quiescenceMs: 0,
         nowMs: () => nowMs,

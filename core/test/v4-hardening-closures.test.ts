@@ -18,7 +18,7 @@ import {
   EvolutionService,
 } from '../knowledge/evolution/index.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
@@ -251,7 +251,8 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
         createdAt: new Date(clock.now().getTime() + i * 1_000).toISOString(),
         payload: {
           runId: `hist_run_${i}`,
-          satisfied: true,
+          completed: true,
+          verdict: 'verified',
           patternSlug: 'audit-canary-health',
           goal: `Check canary health metrics for service-${i}`,
           toolsUsed: ['query_kb', 'repo_search'],
@@ -305,7 +306,6 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       dualBrain: router.dualBrain,
       memoryRouter: router,
       skillsDir,
-      replayModelPort: replayModel,
       nowMs: () => clock.now().getTime(),
     })
     store.context.services.evolutionService = evo

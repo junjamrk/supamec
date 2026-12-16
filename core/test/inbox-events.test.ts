@@ -25,7 +25,7 @@ it('isolates accounts and evicts a slow reader without blocking delivery or keep
     slow.stalled = true
     hub.changed('alpha'); hub.changed('alpha')
     assert.equal(a.frames.length,3)
-    assert.deepEqual(b.frames,['event: ready\ndata:\n\n'])
+    assert.deepEqual(b.frames,['event: ready\ndata: \n\n'])
     assert.equal(slow.frames.length,2)
     assert.equal(slow.destroyed,true)
     a.destroy()

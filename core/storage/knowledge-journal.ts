@@ -202,6 +202,12 @@ export class KnowledgeJournal {
     return mapPersonAlias(row)
   }
 
+  removePersonAliasesFromSource(owner: string, openId: string, sourceRef: string): void {
+    if (!hasTable(this.db, 'kb_people_aliases')) return
+    this.db.prepare('DELETE FROM kb_people_aliases WHERE owner = ? AND open_id = ? AND source_ref = ?')
+      .run(owner, openId.trim(), sourceRef.trim())
+  }
+
   listPeopleByOpenId(owner: string, openId: string): KbPersonAliasRecord[] {
     if (!hasTable(this.db, 'kb_people_aliases')) return []
     const rows = this.db.prepare(`

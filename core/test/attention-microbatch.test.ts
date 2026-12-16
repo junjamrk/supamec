@@ -6,6 +6,8 @@ import { AttentionEngine } from '../proactivity/attention.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { Store } from '../storage/store.ts'
 import { migrateAttentionState } from '../storage/migrations/050-attention.ts'
+import { dropAttentionProposalsMigration } from '../storage/migrations/062-drop-attention-proposals.ts'
+import type { SituationLoopRecord } from '../perception/types.ts'
 import { attentionBudgetSql } from '../storage/migrations/049-delegation-lifecycle.ts'
 
 test('an idle chat flushes once at its deadline; closing the bridge cancels a pending batch', async t => {
@@ -47,7 +49,7 @@ test('an idle chat flushes once at its deadline; closing the bridge cancels a pe
   assert.deepEqual(errors, [])
 })
 
-test('attention migration preserves legacy identifiers, posterior and release order when retried', t => {
+test('legacy proposals converge in 050 and are retired by 062', t => {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
   db.exec(attentionBudgetSql)
@@ -60,14 +62,25 @@ test('attention migration preserves legacy identifiers, posterior and release or
   for (const id of ['b','a']) db.prepare("INSERT INTO attention_deferred_proposals VALUES('reader',?)").run(id)
   migrateAttentionState(db)
   migrateAttentionState(db)
-  const attention = new AttentionEngine(db)
-  assert.deepEqual(attention.releaseDeferredProposals('reader', 'agent_completed', 250).map(p => p.proposalId), ['b','a'])
-  assert.equal(attention.releaseDeferredProposals('reader', 'agent_completed', 251).length, 0)
-  const feedback = { owner: 'reader', proposalId: 'a', outcome: 'proposal_accepted' as const, nowMs: 300 }
-  attention.recordProposalFeedback(feedback)
-  attention.recordProposalFeedback(feedback)
-  assert.deepEqual({ ...db.prepare('SELECT alpha,beta,consecutive_dismissals,cooldown_until FROM attention_pattern_state').get() },
-    { alpha: 3.2, beta: 6, consecutive_dismissals: 0, cooldown_until: 0 })
-  assert.equal(attention.getProposal('reader','a')?.status, 'accepted')
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM attention_feedback').get()?.n, 1)
+  assert.deepEqual(db.prepare('SELECT proposal_id FROM attention_proposals ORDER BY deferred_order').all().map(r => r.proposal_id), ['b','a'])
+  db.exec(dropAttentionProposalsMigration.sql)
+  db.exec(dropAttentionProposalsMigration.sql)
+  for (const table of ['attention_proposals', 'attention_pattern_state', 'proactive_proposals', 'attention_posteriors', 'attention_deferred_proposals']) {
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table), undefined, table)
+  }
+})
+
+test('an urgent P0 loop interrupts; a P1 loop during deep flow waits in the digest', t => {
+  const store = new Store(':memory:')
+  t.after(() => store.close())
+  const attention = new AttentionEngine(store.rawDb, { nowMs: () => 1_000 })
+  const loop = (loopId: string, priority: SituationLoopRecord['priority']): SituationLoopRecord => ({
+    loopId, owner: 'reader', situationId: 'sit', streamId: 'direct', audienceScope: 'dm:direct', dedupeKey: loopId,
+    state: 'pending_me', direction: 'i_owe', priority, category: 'incident', title: 'Production checkout is down',
+    sourceQuote: '', sourceRef: 'ev:' + loopId, counterpartyId: 'peer', claimedByPeerId: null, resolution: null,
+    dueAt: null, openedAt: 0, updatedAt: 0, closedAt: null,
+  })
+  assert.equal(attention.routeUrgentLoop({ loop: loop('p0', 'P0'), isP0: true, confidence: 1, atMs: 1_000 }, 'DEEP_FLOW'), 'interrupt')
+  assert.equal(attention.routeUrgentLoop({ loop: loop('p1', 'P1'), isP0: false, confidence: 1, atMs: 1_000 }, 'DEEP_FLOW'), 'digest')
+  assert.equal(attention.getCoalescedDigestSummary('reader').entries[0]?.ref, 'p1')
 })

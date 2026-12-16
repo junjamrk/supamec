@@ -29,6 +29,8 @@ elif [ "$has_disable_sandbox" -eq 0 ]; then
   fi
 fi
 
+. ./scripts/select-sdk.sh
+
 developer_dir=$(xcode-select -p)
 frameworks="$developer_dir/Library/Developer/Frameworks"
 if [ -d "$frameworks/Testing.framework" ]; then

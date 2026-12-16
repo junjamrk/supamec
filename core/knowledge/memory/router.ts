@@ -1,13 +1,13 @@
 import { MemoryDirectory } from './directory.ts'
 import type { Claim } from '../select.ts'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import { estimateTokens } from '../../model/tokens.ts'
 import type { Store } from '../../storage/store.ts'
 import type { MemoryOrigin, MemorySection, OwnerMemoryRecord, ReviewLearningRecord } from '../../storage/owner-memory.ts'
 import { AnchorIndex } from '../anchors.ts'
 import { segmentForCjkFts } from '../cjk-fts.ts'
-import { ClaimsStore } from '../claims-store.ts'
+import type { ClaimsStore } from '../claims-store.ts'
 import { learnStyleFromCorrection } from '../curator/style-learner.ts'
 import { DualBrainKB, type BrainCallerKind } from '../dual-brain.ts'
 import type { MemFS } from '../memfs.ts'
@@ -84,30 +84,26 @@ export class MemoryRouter {
       work: new BrainCsrGraphSlot('work'),
       private: new BrainCsrGraphSlot('private'),
     }
-    const rawClaims = new ClaimsStore(this.db, this.nowMs, {
-      onLearningSignal: (sig) => {
-        if (sig.kind !== 'draft_edited' && sig.kind !== 'verbal_correction') return
-        const payload = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
-        learnStyleFromCorrection({
-          owner: sig.owner,
-          kind: sig.kind,
-          scopeKey: sig.scopeKey,
-          originalText: typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null),
-          editedText: typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null),
-          correctionText: typeof payload.message === 'string' ? payload.message : null,
-          memfs: this.memfs,
-          attributionLedger: this.attribution,
-          nowMs: Date.parse(sig.createdAt) || this.nowMs(),
-        })
-      },
+    const rawClaims = options.store.claims
+    if (options.nowMs) rawClaims.useClock(this.nowMs)
+    rawClaims.onChange(brain => this.markGraphDirty(brain))
+    rawClaims.setOnLearningSignal((sig) => {
+      if (sig.kind !== 'draft_edited' && sig.kind !== 'verbal_correction') return
+      const payload = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
+      learnStyleFromCorrection({
+        owner: sig.owner,
+        kind: sig.kind,
+        scopeKey: sig.scopeKey,
+        originalText: typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null),
+        editedText: typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null),
+        correctionText: typeof payload.message === 'string' ? payload.message : null,
+        memfs: this.memfs,
+        attributionLedger: this.attribution,
+        nowMs: Date.parse(sig.createdAt) || this.nowMs(),
+      })
     })
-    const origReconcile = rawClaims.reconcileClaim.bind(rawClaims)
-    const origRetract = rawClaims.retractClaim.bind(rawClaims)
-    const origResolveContested = rawClaims.resolveContested.bind(rawClaims)
-    rawClaims.reconcileClaim = (inp) => { const res = origReconcile(inp); this.markGraphDirty(inp.brain); return res }
-    rawClaims.retractClaim = (o, cid, opts) => { const res = origRetract(o, cid, opts); this.markGraphDirty(); return res }
-    rawClaims.resolveContested = (o, wid, opts) => { const res = origResolveContested(o, wid, opts); this.markGraphDirty(); return res }
     this.claims = rawClaims
+    this.dualBrain.useClaims(rawClaims)
     this.anchors = new AnchorIndex({ store: options.store, db: this.db, nowMs: this.nowMs })
     this.people = new PeopleIndex({ store: options.store, db: this.db, dualBrain: this.dualBrain, nowMs: this.nowMs })
     const dual = this.dualBrain

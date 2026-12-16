@@ -32,12 +32,12 @@ import {
   estimateTokens,
 } from '../knowledge/memory-router.ts'
 import { PageIndex, buildPageIndexTree } from '../knowledge/memory/page-index.ts'
-import { MAX_OPEN_MERGE_SUGGESTIONS, PeopleIndex } from '../knowledge/people-index.ts'
+import { PeopleIndex } from '../knowledge/people-index.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
 import { LcmContextManager } from '../harness/lcm.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { Store } from '../storage/store.ts'
 
 const OWNER = 'owner'
@@ -422,7 +422,6 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
       'kb_anchors_v2',
       'kb_people_v2',
       'kb_person_identities',
-      'kb_person_merge_suggestions',
       'learning_signals',
       'disclosure_rules',
     ]) {
@@ -659,7 +658,7 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     assert.equal(healed.healedFilePath, 'src/limits/quota-v2.ts')
     assert.equal(healed.v2Anchor?.filePath, 'src/limits/quota-v2.ts')
 
-    // PeopleIndex: strict api_exact / owner_confirmed, vip_weight, max 5 merge suggestions, no auto-merge
+    // PeopleIndex: strict api_exact / owner_confirmed, vip_weight, no fuzzy merge
     const kb = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
     t.after(() => kb.close())
     const people = new PeopleIndex({ store, dualBrain: kb })
@@ -685,17 +684,8 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     assert.equal(people.resolveByIdentity(OWNER, 'feishu', 'ou_zhang_01')?.personId, p1.personId)
     assert.equal(people.resolveByIdentity(OWNER, 'feishu', 'ou_zhang_02')?.personId, p2.personId)
 
-    // Cap open merge suggestions at MAX_OPEN_MERGE_SUGGESTIONS (5)
-    for (let i = 0; i < 7; i += 1) {
-      const res = people.proposeMergeSuggestion({
-        personA: `person:owner:ou_a_${i}`,
-        personB: `person:owner:ou_b_${i}`,
-        evidenceDiff: { reason: 'same display name', idx: i },
-      })
-      if (i < MAX_OPEN_MERGE_SUGGESTIONS) assert.ok(res)
-      else assert.equal(res, null)
-    }
-    assert.equal(people.listMergeSuggestions('open').length, MAX_OPEN_MERGE_SUGGESTIONS)
+    // Same name, different people: never merged and never queued for the owner to confirm.
+    assert.equal(store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'kb_person_merge_suggestions'").get(), undefined)
   })
 
   it('migrates owner_memory idempotently at startup, enforces brain isolation, and assembles slotted 2400-token context with warnings', async t => {

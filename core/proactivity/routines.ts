@@ -135,13 +135,17 @@ export class RoutineScheduler {
   private readonly defaultWaitingOtherSlaMs: number
   private lastCheckinScanAt = 0
 
-  constructor(db: DatabaseSync, opts: { nowMs?: () => number; defaultPendingMeSlaMs?: number; defaultWaitingOtherSlaMs?: number } = {}) {
+  constructor(db: DatabaseSync, opts: {
+    nowMs?: () => number; defaultPendingMeSlaMs?: number; defaultWaitingOtherSlaMs?: number
+    /** The process-wide loop ledger; a private one is opened only for isolated use. */
+    loops?: UnifiedLoopLedger
+  } = {}) {
     this.db = db
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.defaultPendingMeSlaMs = Math.max(60_000, opts.defaultPendingMeSlaMs ?? 24 * 3_600_000)
     this.defaultWaitingOtherSlaMs = Math.max(60_000, opts.defaultWaitingOtherSlaMs ?? 48 * 3_600_000)
     ensureRoutinesAndAttentionSchema(this.db)
-    this.loops = new UnifiedLoopLedger(this.db, { nowMs: this.nowMs })
+    this.loops = opts.loops ?? new UnifiedLoopLedger(this.db, { nowMs: this.nowMs })
   }
 
   private mapRoutine(row: Record<string, unknown>): RoutineRecord {

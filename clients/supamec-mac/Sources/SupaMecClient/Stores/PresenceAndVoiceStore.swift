@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SupaMecAPI
 import SwiftUI
 
 /// Domain Store 6: Presence, Meeting Autopilot, Dual-Track Voice Capture,
@@ -32,7 +33,7 @@ public final class PresenceAndVoiceStore: ObservableObject {
     didSet { userDefaults.set(autopilotObserveOnly, forKey: "superagent.autopilotObserveOnly") }
   }
 
-  public let transport: CoreApiTransport
+  public let transport: CoreConnection
   public var voiceCaptureHook: any ProcessTapCaptureHook
   public var micCaptureHook: any MicCaptureHook
   public var voiceChunkTranscriber: (@Sendable (AudioCaptureChunk) async -> String?)?
@@ -57,7 +58,7 @@ public final class PresenceAndVoiceStore: ObservableObject {
   private var coreEventsTask: Task<Void, Never>?
 
   public init(
-    transport: CoreApiTransport,
+    transport: CoreConnection,
     voiceCaptureHook: (any ProcessTapCaptureHook)? = nil,
     micCaptureHook: (any MicCaptureHook)? = nil,
     meetingHysteresisFilter: InMeetingHysteresisFilter = InMeetingHysteresisFilter(),
@@ -188,13 +189,13 @@ public final class PresenceAndVoiceStore: ObservableObject {
     onToast?("已切换至 \(label) 模式")
     if transport.isCoreAPIConfigured {
       let scope = policyScopeKeyProvider()
-      let dialValue = observeOnly ? "strict" : "default"
+      let dialValue = observeOnly ? "observe" : "ask"
       Task { @MainActor [weak self] in
         guard let self else { return }
         _ = try? await self.transport.performCoreRequest(
           method: "PUT",
           segments: ["api", "policy", "dials"],
-          jsonBody: ["scopeKey": scope, "field": "sendMode", "value": dialValue]
+          jsonBody: ["scopeKey": scope, "field": "autonomyLevel", "value": dialValue]
         )
         await self.onRefreshPolicyDials?(scope)
       }
@@ -204,22 +205,17 @@ public final class PresenceAndVoiceStore: ObservableObject {
   // MARK: - Core /api/events SSE Loop
 
   public func startCoreEvents(lastEventId: String? = nil) {
-    guard transport.isCoreAPIConfigured, let client = transport.makeClient() else { return }
+    guard transport.isCoreAPIConfigured, let client = transport.client else { return }
     coreEventsTask?.cancel()
     let resumeId = lastEventId ?? lastCoreEventId
     coreEventsTask = Task { @MainActor [weak self] in
       guard let self else { return }
       do {
-        let (stream, _) = try await client.streamSSE(
-          ["api", "events"],
-          method: "GET",
-          lastEventId: resumeId,
-          timeout: 120
-        )
+        let stream = try await client.rawEvents(CoreAPI.streamEvents(), lastEventID: resumeId, timeout: 120)
         for try await ev in stream {
           try Task.checkCancellation()
           await self.handleCoreSSEEvent(
-            eventName: ev.event ?? "",
+            eventName: ev.name ?? "",
             eventId: ev.id,
             dataString: ev.data
           )

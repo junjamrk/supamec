@@ -30,14 +30,34 @@ npm run dev:desktop
 
 启动器构建 `dist/SupaMec.app`，连接 `127.0.0.1:8766`。首次由启动器创建的 Core 进入观察模式。想先看合成会话，或检查当前连接和外发模式，见[用户指南](docs/USER-GUIDE.md)。
 
-真实派工需要另行配置执行模型和对应授权。标准安装不包含组织内部的业务包、训练数据或账号凭据。飞书 CLI 与可注入的传输接口保留，个人账号的 larkx 适配器需要另外提供兼容 SDK。公开快照不包含早期私有 Git 对象，[迁移实验](docs/VERIFIED-TRANSFER.md)区分了可直接复现的项目与需要历史仓库的项目。
+分发给其他用户时构建自带 Core 的应用：
+
+```sh
+npm run app:package                       # dist/SupaMec.app，内含 Node 24 与 Core
+MEC_CODESIGN_IDENTITY="Developer ID Application: …" MEC_NOTARY_PROFILE=supamec \
+  bash clients/supamec-mac/scripts/build-app.sh --release --notarize
+```
+
+不带 `--core` 打开时，应用复用 `~/.mec` 上已在运行的 Core，否则自行启动内置 Core，退出时一并停止，日志在 `~/.mec/logs/core.log`。内置 Core 默认观察模式；设置 `MEC_CORE_MODE=live` 或偏好项 `supamec.core.liveWrites` 后开启外发，每次外发仍受自主等级矩阵约束。`MEC_NODE_BINARY` 指定打包用的 Node，须为 nodejs.org 官方构建。
+
+真实派工需要另行配置执行模型和对应授权。标准安装不包含组织内部的业务包、训练数据或账号凭据。飞书个人账号通过你自行安装的 [LarkAgentX](docs/IM-PROTOCOL.md#飞书) 接入，也可改用官方飞书 CLI。公开快照不包含早期私有 Git 对象，[迁移实验](docs/VERIFIED-TRANSFER.md)区分了可直接复现的项目与需要历史仓库的项目。
+
+## 在手机和网页上访问
+
+远程访问让网页端和手机端通过你自己的 [Tailscale](https://tailscale.com) 网络（tailnet）访问这台 Mac 上的 Core，默认关闭，不会暴露到公网。
+
+1. 在 Mac 上安装并登录 Tailscale，并在 Tailscale 管理后台的 DNS 页开启 HTTPS 证书。
+2. 在应用的「设置 → 远程访问」打开开关。Core 另开一个本机端口（默认 `8767`），用 `tailscale serve` 把它发布为 `https://<机器名>.<tailnet>.ts.net:8767`，只有同一 tailnet 的设备能访问。原有的 `127.0.0.1:8766` 不变。
+3. 点「配对新设备」，在设备上扫码或粘贴地址和令牌。令牌只显示一次，Core 只保存其哈希。
+
+配对设备可以查看待办、线索与偏好，审批、追问 Agent、一键急停；不能修改模型密钥、连接器、Vault、MCP、插件、自主等级或远程访问本身。在同一页可随时撤销设备，撤销立即生效。连续输错令牌会被限流。网页端需要在 `~/.mec/config.json` 的 `remote.allowedOrigins` 中列出自己的来源（如 `https://app.example.com`）；`remote.enabled` 和 `remote.port` 设定默认值，应用内的开关会覆盖默认值。
 
 ## 仓库导航
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 了解跨场景接入与验收范围 | [产品评估](docs/SUPERAGENT-ACCEPTANCE.md) · [IM 接入](docs/IM-PROTOCOL.md) · [签名分发](docs/APP-DISTRIBUTION.md) · [RSI 实测](docs/RSI-TRIALS.md) |
-| 不接 IM，安装一个本地应用或验证 Bitcoin 模拟观察 | [应用市场与观测协议](docs/APP-MARKET.md) · `npm run showcase:bitcoin` |
+| 不接 IM，安装一个本地应用，或运行已冻结的 Bitcoin 模拟演示 | [应用市场与观测协议](docs/APP-MARKET.md) · `npm run showcase:bitcoin` |
 | 从 Python 提交事件，独立验收修复或承诺台账 | [跨语言接口](docs/LOCAL-APP-PROTOCOL.md) · [本地工作流与派工学习](docs/LOCAL-WORKFLOWS.md) |
 | 判断过去的经验是否提高新任务的成功率 | [长期记忆与迁移对照](docs/VERIFIED-TRANSFER.md) · [逐题结果](docs/evidence/verified-transfer-2026-12-15.json) |
 | 修改 Core、运行测试或校验数据库迁移 | [Core 开发指南](core/README.md) |
@@ -45,3 +65,4 @@ npm run dev:desktop
 | 查找数据归属、接口边界和扩展包接入点 | [架构说明](docs/ARCHITECTURE.md) |
 | 调整客户端视觉与交互 | [设计规范](DESIGN.md) |
 | 查看已采用的技术决策、后续目标和验收条件 | [架构决策记录](docs/adr/) · [路线图](docs/ROADMAP.md) |
+| 查看 2026-12 重构的设计记录，以及冻结（保留但不在默认路径上）的组件 | [设计记录](docs/design-2026-12/) · [冻结组件](docs/FROZEN.md) |

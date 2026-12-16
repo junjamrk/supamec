@@ -9,7 +9,7 @@ import {
   verifyPushSnapshot,
   type GitForgeTransport,
 } from './git-forge-types.ts'
-import { isolatedGitEnv, runIsolatedGit } from './worktree-manager.ts'
+import { isolatedGitEnv, runIsolatedGit } from '../../core/sdk/worktrees.ts'
 
 export function createDefaultGhCliTransport(): GitForgeTransport {
   const runGh = (args: readonly string[], cwd?: string): string => {
@@ -101,88 +101,8 @@ export function createDefaultGhCliTransport(): GitForgeTransport {
   }
 }
 
-export function createDefaultCodebaseCliTransport(opts?: {
-  runByted?: (args: readonly string[], cwd?: string) => string
-}): GitForgeTransport {
-  const runByted = opts?.runByted ?? ((args: readonly string[], cwd?: string): string => {
-    const env = isolatedGitEnv()
-    const res = spawnSync('bytedcli', ['--no-auto-upgrade', '--json', ...args], {
-      cwd,
-      env,
-      encoding: 'utf8',
-      timeout: 15_000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    if (res.error || res.status !== 0) {
-      throw new Error(`bytedcli failed: ${res.error?.message ?? res.stderr ?? `exit ${res.status}`}`)
-    }
-    return res.stdout ?? ''
-  })
-
-  return {
-    async getPullRequest(repo, number) {
-      const safeRepo = assertSafeForgeArg(repo, 'repo')
-      const json = JSON.parse(runByted(['codebase', 'mr', 'get', '-R', safeRepo, String(number)])) as Record<string, unknown>
-      const mr = (json.merge_request ?? json) as Record<string, unknown>
-      const rawState = String(mr.Status ?? mr.state ?? 'open').toLowerCase()
-      return {
-        id: String(mr.Id ?? mr.id ?? number),
-        number: Number(mr.Number ?? mr.number ?? number),
-        repo: safeRepo,
-        title: String(mr.Title ?? mr.title ?? ''),
-        state: rawState === 'merged' ? 'merged' : rawState === 'closed' ? 'closed' : 'open',
-        headBranch: String(mr.SourceBranch ?? mr.headBranch ?? ''),
-        baseBranch: String(mr.TargetBranch ?? mr.baseBranch ?? 'main'),
-        url: typeof mr.WebUrl === 'string' ? mr.WebUrl : undefined,
-      }
-    },
-    async getPullRequestDiff(repo, number) {
-      return runByted(['codebase', 'mr', 'diff', '-R', assertSafeForgeArg(repo, 'repo'), String(number)])
-    },
-    async getCiLogs(repo, runId) {
-      const logs = runByted(['codebase', 'mr', 'checks', 'log', '-R', assertSafeForgeArg(repo, 'repo'), assertSafeForgeArg(runId, 'runId')])
-      return { runId, status: 'completed', logs }
-    },
-    async executeWrite(intent) {
-      const safeRepo = assertSafeForgeArg(intent.target, 'repo')
-      const payload = intent.payload ?? {}
-      const worktreePath = typeof payload.worktreePath === 'string' ? resolve(migratedWorktreePath(payload.worktreePath)) : undefined
-      if (intent.kind === 'git_push') {
-        const remote = assertSafeForgeArg(String(payload.remote ?? 'origin'), 'remote')
-        const branch = assertSafeForgeArg(String(payload.branch ?? 'HEAD'), 'branch')
-        runIsolatedGit(worktreePath ?? process.cwd(), ['push', remote, '--', branch])
-        return { receipt: `codebase_push:${safeRepo}:${branch}` }
-      }
-      if (intent.kind === 'open_mr') {
-        const title = String(payload.title ?? '').trim()
-        const body = String(payload.body ?? '')
-        const headBranch = assertSafeForgeArg(String(payload.headBranch ?? ''), 'headBranch')
-        const baseBranch = assertSafeForgeArg(String(payload.baseBranch ?? 'main'), 'baseBranch')
-        const out = runByted([
-          'codebase', 'mr', 'create', '-R', safeRepo,
-          '--title', title, '--body', body,
-          '--head', headBranch, '--base', baseBranch,
-        ], worktreePath).trim()
-        return { receipt: out || `codebase_mr:${safeRepo}:${headBranch}` }
-      }
-      if (intent.kind === 'pr_comment') {
-        const num = Number(payload.number)
-        const body = String(payload.body ?? '')
-        runByted(['codebase', 'mr', 'comment', 'create', String(num), '-R', safeRepo, '--body', body], worktreePath)
-        return { receipt: `codebase_mr_comment:${safeRepo}#${num}` }
-      }
-      if (intent.kind === 'pr_merge') {
-        const num = Number(payload.number)
-        runByted(['codebase', 'mr', 'merge', '-R', safeRepo, String(num)], worktreePath)
-        return { receipt: `codebase_mr_merge:${safeRepo}#${num}` }
-      }
-      throw new Error(`Unsupported codebase write intent kind: ${intent.kind}`)
-    },
-  }
-}
-
 function makeForgeChannelWriter(
-  channelId: 'github_pr' | 'codebase_mr',
+  channelId: 'github_pr',
   displayName: string,
   platform: string,
   transport: GitForgeTransport,
@@ -278,11 +198,9 @@ export function createLocalGitChannelWriter(): ChannelWriter {
 export function createGitForgeChannelWriters(opts?: {
   githubTransport?: GitForgeTransport
   githubPlatform?: 'github' | 'gitea'
-  codebaseTransport?: GitForgeTransport
 }): ChannelWriter[] {
   return [
     makeForgeChannelWriter('github_pr', opts?.githubPlatform === 'gitea' ? 'Gitea PR' : 'GitHub PR/MR', opts?.githubPlatform ?? 'github', opts?.githubTransport ?? createDefaultGhCliTransport()),
-    makeForgeChannelWriter('codebase_mr', 'Codebase MR', 'bytedance', opts?.codebaseTransport ?? createDefaultCodebaseCliTransport()),
     createLocalGitChannelWriter(),
   ]
 }

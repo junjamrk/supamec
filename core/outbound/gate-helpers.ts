@@ -1,9 +1,10 @@
 import { participantRefSchema, streamSchema } from '../domain.ts'
-import type { ExtensibleSendChannel, OutboundOp, Ref, SendMode } from '../domain.ts'
+import type { ExtensibleSendChannel, OutboundOp, Ref } from '../domain.ts'
+import { isAutoLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
 import type { MemFS } from '../knowledge/memfs.ts'
-import { levelToInitiative, normalizeDialInitiative, type ScopeKey, type UnifiedPolicyGate } from '../policy/gate.ts'
+import { normalizeDialInitiative, type ScopeKey, type UnifiedPolicyGate } from '../policy/gate.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import {
@@ -28,14 +29,7 @@ import {
   type OutboundStore,
 } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
-import {
-  assertSendModeAllowed,
-  GLOBAL_DEFAULT_INITIATIVE,
-  GLOBAL_DEFAULT_SEND_MODE,
-  resolveSendPolicy,
-  type SendModeStore,
-  type SendTransportPlan,
-} from './send-mode.ts'
+import { DEFAULT_SEND_LEVEL, resolveSendPolicy, type SendTransportPlan } from './send-plan.ts'
 
 export interface GateContext {
   store: OutboundStore
@@ -46,7 +40,6 @@ export interface GateContext {
   snapshotProvider?: import('./gate-types.ts').SnapshotProvider
   contextRevProvider?: import('./gate-types.ts').ContextRevProvider
   knowledgeRevisionProvider?: KnowledgeRevisionProvider
-  sendModes?: SendModeStore
   echoRegistry?: OutboundEchoRegistry
   policyGate?: UnifiedPolicyGate
   channelRouter?: OutboundChannelRouter
@@ -98,12 +91,13 @@ export function defaultAutoChannel(ctx: Pick<GateContext, 'channelRouter'>): Ext
 export function downgradePlanToManual(
   ctx: Pick<GateContext, 'channelRouter'>,
   downgradedReason: string,
-  downgradedFrom?: SendMode,
+  downgradedFrom?: AutonomyLevel,
   basePlan?: Partial<SendTransportPlan>,
 ): SendTransportPlan {
+  const { undoWindowMs: _undo, ...base } = basePlan ?? {}
   return {
-    ...(basePlan ?? {}),
-    effectiveSendMode: 'default',
+    ...base,
+    level: 'ask',
     requiresHumanApproval: true,
     channel: defaultManualChannel(ctx),
     command: 'pack',
@@ -444,7 +438,7 @@ export function resolveDraftPlanInternal(
     contactRef?: string
     category?: string
     isChildSession?: boolean
-    requestedSendMode?: SendMode
+    requestedLevel?: AutonomyLevel
     memoryTrustTags?: readonly string[]
     requestedJitterMs?: number
     sendChannel?: ExtensibleSendChannel
@@ -466,74 +460,30 @@ export function resolveDraftPlanInternal(
   const category = params.category ?? 'general'
   const scopeChain = buildScopeChain({ target: params.target, contactRef, category, sendChannel: params.sendChannel, scopeChain: params.scopeChain })
   const dials = ctx.policyGate?.resolveDials(params.owner, scopeChain)
-  const allowAuto60s = dials?.allowAuto60s.value ?? false
-
-  if (params.requestedSendMode !== undefined) {
-    if (params.dryRun && params.requestedSendMode === 'auto-60s' && !allowAuto60s) {
-      return { plan: downgradePlanToManual(ctx, 'auto_60s_disabled', 'auto-60s'), initiativeLevel: dials?.initiative.value ?? 3 }
-    }
-    assertSendModeAllowed(params.requestedSendMode, { allowAuto60s })
-  }
-  // IM auto-send promotions do not authorize writes to other systems.
+  const initiativeLevel = params.initiativeOverride !== undefined
+    ? normalizeDialInitiative(params.initiativeOverride)
+    : dials?.initiative.value ?? 3
+  // Level grants for IM sends do not authorize writes to other systems.
   if (params.op.kind === 'action' && params.sendChannel) {
     return {
       plan: {
-        effectiveSendMode: params.requestedSendMode === 'strict' ? 'strict' : 'default',
+        level: params.requestedLevel === 'observe' || params.requestedLevel === 'draft' ? params.requestedLevel : 'ask',
         channel: params.sendChannel, command: 'pack', requiresHumanApproval: true,
         appendAiCloneSuffix: false, suffix: '', jitterMs: 0,
       },
-      initiativeLevel: dials?.initiative.value ?? 3,
+      initiativeLevel,
     }
   }
-  const basePolicy = ctx.sendModes
-    ? ctx.sendModes.getPolicy(params.owner, contactRef, category, params.at, { allowAuto60s })
-    : {
-      initiative: GLOBAL_DEFAULT_INITIATIVE,
-      sendMode: GLOBAL_DEFAULT_SEND_MODE,
-      autoSilentEligible: false,
-      updatedAt: 0,
-    }
-  const baseUpdatedAt = 'updatedAt' in basePolicy ? basePolicy.updatedAt : 0
-  const dialOverridesInitiative =
-    dials !== undefined
-    && dials.initiative.source !== 'factory'
-    && (baseUpdatedAt === 0 || (dials.initiative.updatedAt ?? 0) >= baseUpdatedAt || dials.initiative.source !== 'owner')
-  const dialOverridesSendMode =
-    dials !== undefined
-    && dials.sendMode.source !== 'factory'
-    && (baseUpdatedAt === 0 || (dials.sendMode.updatedAt ?? 0) >= baseUpdatedAt || dials.sendMode.source !== 'owner')
-  const dialAutoSilentEligible =
-    dialOverridesSendMode
-    && dials!.sendMode.value === 'auto-silent'
-    && Boolean(ctx.policyGate?.hasAcceptedPromotion(params.owner, dials!.sendMode.source))
-  const overrideLevel = params.initiativeOverride !== undefined
-    ? normalizeDialInitiative(params.initiativeOverride)
-    : undefined
-  const effectiveInitiative = overrideLevel !== undefined
-    ? levelToInitiative(overrideLevel)
-    : dialOverridesInitiative
-      ? levelToInitiative(dials!.initiative.value)
-      : basePolicy.initiative
-  const policy = {
-    initiative: effectiveInitiative,
-    sendMode: dialOverridesSendMode ? dials!.sendMode.value : basePolicy.sendMode,
-    autoSilentEligible: basePolicy.autoSilentEligible || dialAutoSilentEligible,
-  }
-  const initiativeLevel = overrideLevel !== undefined
-    ? overrideLevel
-    : dialOverridesInitiative
-      ? dials!.initiative.value
-      : (policy.initiative === 'strict' ? 0 : policy.initiative === 'normal' ? 1 : (dials?.initiative.source === 'factory' ? dials.initiative.value : 2))
+  const policy = { level: dials?.autonomyLevel.value ?? DEFAULT_SEND_LEVEL, initiative: initiativeLevel }
 
   const breakerDecision = ctx.breaker.canAutoSend(params.owner, params.target, params.at)
   const allowRiskAutoSend = ctx.store.getAllowRiskAutoSend(params.owner)
   const text = extractOpText(params.op)
   const plan = resolveSendPolicy({
     policy,
-    allowAuto60s,
     ...(ctx.channelRouter !== undefined ? { channelRouter: ctx.channelRouter } : {}),
     ...(params.sendChannel !== undefined ? { channel: params.sendChannel } : {}),
-    ...(params.requestedSendMode !== undefined ? { requestedSendMode: params.requestedSendMode } : {}),
+    ...(params.requestedLevel !== undefined ? { requestedLevel: params.requestedLevel } : {}),
     ...(params.isChildSession !== undefined ? { isChildSession: params.isChildSession } : {}),
     redLines: params.redLines,
     ...(params.memoryTrustTags !== undefined ? { memoryTrustTags: params.memoryTrustTags } : {}),
@@ -545,14 +495,14 @@ export function resolveDraftPlanInternal(
     ...(params.op.kind === 'reply' && params.op.target !== undefined ? { replyMessageId: params.op.target } : {}),
     text,
   })
-  if (ctx.channelRouter?.requiresManualDelivery(params.target) && plan.effectiveSendMode.startsWith('auto-')) {
-    return { plan: downgradePlanToManual(ctx, 'manual_delivery_only', plan.effectiveSendMode), initiativeLevel }
+  if (ctx.channelRouter?.requiresManualDelivery(params.target) && isAutoLevel(plan.level)) {
+    return { plan: downgradePlanToManual(ctx, 'manual_delivery_only', plan.level), initiativeLevel }
   }
-  if ((plan.effectiveSendMode === 'auto-silent' || plan.effectiveSendMode === 'auto-60s') && !params.sendChannel) {
+  if (isAutoLevel(plan.level) && !params.sendChannel) {
     const antiPingPong = evaluateAutoSendAntiPingPong(ctx, params)
     if (!antiPingPong.allowAutoReply) {
       return {
-        plan: downgradePlanToManual(ctx, `anti_pingpong_${antiPingPong.reason}`, plan.effectiveSendMode),
+        plan: downgradePlanToManual(ctx, `anti_pingpong_${antiPingPong.reason}`, plan.level),
         initiativeLevel,
       }
     }
@@ -573,15 +523,6 @@ export function recordApproveSignals(
     (existing.originalBody !== undefined && currentText !== existing.originalBody)
     || approval.edited === true
   const scopeKey = existing.contextScopeKey ?? existing.contactRef ?? existing.target
-  if (ctx.sendModes) {
-    ctx.sendModes.recordPromotionEvent({
-      owner,
-      contactRef: existing.contactRef ?? existing.target,
-      category: existing.category ?? 'general',
-      modified: wasEdited,
-      at: approvedAt,
-    })
-  }
   if (wasEdited && (ctx.styleMemfs || ctx.stylePlaybookPath)) {
     // Imported lazily or passed via callback? No, style-learner is already imported cleanly.
     // Handled in caller or directly below via parameter if needed.
@@ -624,7 +565,6 @@ export function recordApproveSignals(
         payload: { idempotencyKey: existing.idempotencyKey },
         nowMs: approvedAt,
       })
-      ctx.policyGate.checkAndEmitPromotionProposal(owner, scopeKey, approvedAt)
     }
   }
 }

@@ -1,6 +1,7 @@
 import { immutableSet } from '../sdk/collections.ts'
 import { resolve as resolvePath, relative as relativePath, isAbsolute as isAbsolutePath, sep as pathSep } from 'node:path'
-import { legacyInitiativeFromLevel, normalizeInitiative, type Initiative, type InitiativeLevel, type SendMode } from '../domain.ts'
+import { legacyInitiativeFromLevel, normalizeInitiative, type Initiative, type InitiativeLevel } from '../domain.ts'
+import { autonomyLevels, type AutonomyLevel } from './autonomy.ts'
 import type { EvaluateToolCallInput as PortEvaluateToolCallInput, ToolGateVerdict as PortToolGateVerdict } from '../ports.ts'
 import { OutboundError, type RedLineHit } from '../outbound/intents.ts'
 
@@ -9,7 +10,7 @@ export type { InitiativeLevel }
 export type ToolRuleScopeLevel = 'deny' | 'site' | 'tool' | 'connector' | 'category'
 export type ToolRuleEffect = 'deny' | 'require_approval' | 'always_allow'
 export type DisclosureRuleAction = 'hard_block' | 'redact'
-export type LearningProposalKind = 'send_mode_promotion' | 'initiative_demotion' | 'dream_owner_locked'
+export type LearningProposalKind = 'initiative_demotion' | 'dream_owner_locked'
 export type LearningProposalStatus = 'open' | 'accepted' | 'dismissed'
 
 export type LearningSignalKind =
@@ -29,7 +30,11 @@ export type LearningSignalKind =
 
 export interface Chosen<T> { value: T; source: ScopeKey | 'factory'; revision: number; updatedAt?: number }
 export interface PolicyDialRecord { owner: string; scopeKey: ScopeKey; field: string; value: unknown; revision: number; updatedAt: number }
-export interface ResolvedDials { sendMode: Chosen<SendMode>; initiative: Chosen<InitiativeLevel>; allowAuto60s: Chosen<boolean>; extra: Record<string, Chosen<unknown>> }
+/**
+ * Two dials resolve along the scope chain: `autonomyLevel` (the action axis — a per-contact, category
+ * or channel override of the owner's autonomy matrix) and `initiative` (the notification axis).
+ */
+export interface ResolvedDials { autonomyLevel: Chosen<AutonomyLevel>; initiative: Chosen<InitiativeLevel>; extra: Record<string, Chosen<unknown>> }
 export interface ToolRuleRecord { ruleId: string; owner: string; scopeLevel: ToolRuleScopeLevel; targetPattern: string; effect: ToolRuleEffect; priority: number; createdAt: number; updatedAt: number }
 
 export interface EvaluateToolCallInput extends PortEvaluateToolCallInput {
@@ -40,7 +45,7 @@ export interface EvaluateToolCallInput extends PortEvaluateToolCallInput {
 
 export interface ToolGateVerdict extends PortToolGateVerdict {
   decision: ToolRuleEffect; reason: string; matchedRules: ToolRuleRecord[]; winningScopeLevel?: ToolRuleScopeLevel
-  redLines: RedLineHit[]; taintNarrowed: boolean; effectiveSendMode: SendMode; dials: ResolvedDials
+  redLines: RedLineHit[]; taintNarrowed: boolean; effectiveLevel: AutonomyLevel; dials: ResolvedDials
 }
 
 export interface ToolBatchVerdict { decision: ToolRuleEffect; strictestIndex: number; verdicts: ToolGateVerdict[] }
@@ -52,16 +57,12 @@ export interface LearningProposalRecord {
   payload: Record<string, unknown>; status: LearningProposalStatus; createdAt: number; resolvedAt: number | null
 }
 
-export const PROMOTION_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
-export const PROMOTION_MIN_UNMODIFIED_14D = 10
-export const PROMOTION_MIN_LAST_10_ADOPTED = 9
 export const DEMOTION_CONSECUTIVE_REJECTIONS = 3
 export const UNATTENDED_EXPIRATION_MS = 30 * 60 * 1000
 
 export const FACTORY_DEFAULTS = {
-  sendMode: 'default' as SendMode,
+  autonomyLevel: 'ask' as AutonomyLevel,
   initiative: 3 as InitiativeLevel,
-  allowAuto60s: false,
 } as const
 
 export const UNTRUSTED_TAINT_TAGS = immutableSet(['external_untrusted', 'agent_dreamed', 'third_party_untrusted'])
@@ -69,10 +70,9 @@ export const UNTRUSTED_TAINT_TAGS = immutableSet(['external_untrusted', 'agent_d
 export function initiativeToLevel(initiative: Initiative | InitiativeLevel): InitiativeLevel { return normalizeInitiative(initiative) }
 export function levelToInitiative(level: InitiativeLevel): Initiative { return legacyInitiativeFromLevel(level) }
 
-export function normalizeDialSendMode(raw: unknown): SendMode {
-  if (raw === 'auto') return 'auto-60s'
-  if (raw === 'strict' || raw === 'default' || raw === 'auto-60s' || raw === 'auto-silent') return raw
-  throw new OutboundError(400, 'invalid_state', `Unsupported sendMode dial value: ${String(raw)}`)
+export function normalizeDialLevel(raw: unknown): AutonomyLevel {
+  if (typeof raw === 'string' && (autonomyLevels as readonly string[]).includes(raw)) return raw as AutonomyLevel
+  throw new OutboundError(400, 'invalid_state', `Unsupported autonomyLevel dial value: ${String(raw)}`)
 }
 
 export function normalizeDialInitiative(raw: unknown): InitiativeLevel {

@@ -1,4 +1,5 @@
-import type { ActionIntent, DomainActionIntent, DomainActionIntentInput, ExtensibleSendChannel, Op, Ref, SendMode } from '../domain.ts'
+import type { ActionIntent, DomainActionIntent, DomainActionIntentInput, ExtensibleSendChannel, Op, Ref } from '../domain.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
 import type { ContrastiveStyleLearningResult, DraftEditDiffAnalysis } from '../knowledge/curator/style-learner.ts'
@@ -21,7 +22,7 @@ import type {
   TargetKind,
 } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
-import type { SendModeStore, SendTransportPlan } from './send-mode.ts'
+import type { SendTransportPlan } from './send-plan.ts'
 
 export { P1_GATE, P1_INITIATIVE }
 export const RECOVERY_APPROVAL_TTL_MS = 300_000
@@ -56,7 +57,6 @@ export interface OutboundGateDeps {
   contextRevProvider?: ContextRevProvider
   knowledgeRevisionProvider?: KnowledgeRevisionProvider
   approvalTtlMs?: number
-  sendModes?: SendModeStore
   echoRegistry?: OutboundEchoRegistry
   policyGate?: UnifiedPolicyGate
   channelRouter?: OutboundChannelRouter
@@ -121,7 +121,8 @@ export interface CreateDraftInput {
   contactRef?: string
   category?: string
   isChildSession?: boolean
-  requestedSendMode?: SendMode
+  /** Ask for less than the configured level (never more). */
+  requestedLevel?: AutonomyLevel
   memoryTrustTags?: readonly string[]
   hasMentionAll?: boolean
   requestedJitterMs?: number
@@ -148,7 +149,7 @@ export interface ExecuteAutoSendResult {
   transportPlan: SendTransportPlan
 }
 
-export interface ExecuteAuto60sResult {
+export interface ExecuteAutoUndoResult {
   executed: boolean
   reason?: string
   remainingMs?: number

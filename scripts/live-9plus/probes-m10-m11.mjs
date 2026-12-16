@@ -107,7 +107,7 @@ export async function runM10RsiEvolutionProbes(ctx) {
         },
       },
       token,
-      hasGatewayToken: () => true,
+      hasModelCredentials: () => true,
       binaryProber: () => null,
     })
 
@@ -972,7 +972,7 @@ export async function runM11EcosystemAndArchProbes(ctx) {
       },
     },
     token,
-    hasGatewayToken: () => true,
+    hasModelCredentials: () => true,
     binaryProber: () => null,
   })
 

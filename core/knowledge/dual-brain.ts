@@ -3,7 +3,7 @@ import { join, relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Store } from '../storage/store.ts'
 import type { KbSessionCommitRecord } from '../storage/knowledge-journal.ts'
-import { ClaimsStore } from './claims-store.ts'
+import type { ClaimsStore } from './claims-store.ts'
 import {
   buildCappedMemoryIndex,
   extractStructuredClaimsFromPage,
@@ -96,7 +96,7 @@ export class DualBrainKB {
   readonly privatePageIndex: PageIndex
   readonly workPageIndex: PageIndex
   private readonly store?: Store
-  private readonly claimsStore?: ClaimsStore
+  private claimsStore?: ClaimsStore
   private readonly claimExtractor?: DualBrainOptions['claimExtractor']
   private readonly doc2QueryModel?: DualBrainOptions['doc2QueryModel']
   private readonly nowMs: () => number
@@ -152,13 +152,13 @@ export class DualBrainKB {
       gbrainEntrypoint: options.gbrainEntrypoint,
     })
 
-    if (this.store) {
-      const rawDb = this.store.rawDb
-      if (rawDb) {
-        this.claimsStore = new ClaimsStore(rawDb, this.nowMs)
-      }
-    }
+    this.claimsStore = this.store?.claims
     this.onClose = options.onClose
+  }
+
+  /** For a brain built without a Store (tests): write claims through the given shared instance. */
+  useClaims(claims: ClaimsStore): void {
+    this.claimsStore = claims
   }
 
   adapterFor(brain: BrainKind): GBrainIndexAdapter {
@@ -443,7 +443,8 @@ export class DualBrainKB {
     })
     const adapterDb = (this.adapterFor(input.brain) as unknown as { getDatabase?: () => DatabaseSync }).getDatabase?.()
     persistDoc2QueryRow(adapterDb, { brain: input.brain, slug, ...doc2q, updatedAt: now })
-    persistDoc2QueryRow(this.store?.rawDb, { brain: input.brain, slug, ...doc2q, updatedAt: now })
+    // Private pages stay in the private brain's own file; only work pages are indexed in the shared database.
+    if (input.brain !== 'private') persistDoc2QueryRow(this.store?.rawDb, { brain: input.brain, slug, ...doc2q, updatedAt: now })
     this.pageCache.warm(input.brain, parsed, rendered, [...doc2q.queries, ...doc2q.bilingualTerms])
 
     const seq = this.enqueueBrainWrite(input.brain, async () => {

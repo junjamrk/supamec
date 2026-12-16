@@ -571,7 +571,7 @@ export function applyAceDeltas(opts: {
           text: removedBody,
           reason: op.reason ?? 'expel_score_pruned_at_zero',
           nowMs: opts.nowMs,
-        })
+        }, opts.claims)
         if (sqlTomb) {
           tombstones.push(sqlTomb)
           if (!opts.tombstoneFilePath) tombstonesAdded.push(sqlTomb)

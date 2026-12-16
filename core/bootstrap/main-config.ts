@@ -12,14 +12,14 @@ import type { EngineOptions } from './types.ts'
 import type { HarnessEngineOptions } from '../harness/engine.ts'
 import type { ProjectDocument } from '../knowledge/project-document.ts'
 import type { Claim } from '../knowledge/select.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { ModelFailure } from '../model/structured.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import type { DecisionInputs } from '../personal/agent.ts'
 import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
 import type { MacOsNotifier } from '../proactivity/live.ts'
-import type { AcpRuntimeAdapterOptions } from '../runtime/acp-adapter.ts'
+import type { AcpAgentConfig } from '../runtime/acp-adapter.ts'
 import type { CredentialRule } from '../security/egress-broker.ts'
 import { expandHome as expandMecHome, resolveMecPaths } from '../storage/paths.ts'
 import type { CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
@@ -84,10 +84,8 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
     tlsMitm: z.union([z.boolean(), z.literal('credentials_only')]).default('credentials_only'),
   }).default({}),
   gateway: z.object({
-    baseUrl: z.string().url().optional(),
     triageModel: z.string().trim().min(1).optional(),
     chiefModel: z.string().trim().min(1).optional(),
-    wireApi: z.enum(['responses', 'chat']).optional(),
     firstParty: z.boolean().optional(),
     maxDailyCalls: z.number().int().positive().optional(),
     maxDailyTokens: z.number().int().positive().optional(),
@@ -120,14 +118,25 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
     watchAgentSpecs: z.boolean().default(true),
     workspaceDir: z.string().trim().min(1).optional(),
     watchWorkspace: z.boolean().default(true),
-    acpCommand: z.string().trim().min(1).optional(),
-    acpArgs: z.array(z.string()).optional(),
+    acpAgents: z.array(z.object({
+      name: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]*$/u),
+      command: z.string().trim().min(1),
+      args: z.array(z.string()).default([]),
+      env: z.record(z.string(), z.string()).default({}),
+      mode: z.string().trim().min(1).optional(),
+    }).strict()).default([]),
   }).default({}),
   chatIntake: z.object({
     scopes: z.array(z.custom<ChatScope>()).default([]),
     idleFlushMs: z.number().int().positive().optional(),
     maxBatchSize: z.number().int().positive().optional(),
   }).optional(),
+  /** Remote access for the web and mobile clients over the owner's tailnet (Tailscale Serve). Off by default. */
+  remote: z.object({
+    enabled: z.boolean().default(false),
+    port: z.number().int().min(1).max(65535).default(8767),
+    allowedOrigins: z.array(z.string().trim().regex(/^https?:\/\/[^/\s]+$/u, 'Expected an origin like https://app.example.com')).default([]),
+  }).strict().default({}),
   cardBindings: z.array(z.custom<CardWatchBinding>()).optional(),
   discoveryBindings: z.array(z.custom<DiscoveryWatchBinding>()).optional(),
   discoveryIntervalMs: z.number().int().positive().optional(),
@@ -388,13 +397,13 @@ export interface BootCoreOptions {
   workspaceContextManager?: WorkspaceContextManager
   triageModel?: ModelPort
   chiefModel?: ChatModelPort
-  hasGatewayToken?: () => boolean
+  hasModelCredentials?: () => boolean
   notifier?: MacOsNotifier
   liveCliMode?: boolean
   assembledHost?: AssembledPersonalHost
   cardRouter?: Omit<CardRouterOptions, 'store' | 'owner' | 'tenant'> & { tenant?: string }
   runtime?: {
-    acp?: Pick<AcpRuntimeAdapterOptions, 'defaultCommand' | 'defaultArgs' | 'rpcTimeoutMs' | 'wrapWithSeatbelt'>
+    acpAgents?: readonly AcpAgentConfig[]
     freezeRunOutboundIntents?: HarnessEngineOptions['freezeRunOutboundIntents']
     cancelRunHelpers?: HarnessEngineOptions['cancelRunHelpers']
   }

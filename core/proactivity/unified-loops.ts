@@ -19,6 +19,8 @@ import { alternateInternalRef } from '../legacy-ref-migration.ts'
 import type { CandidateSourceKind, FunnelCandidate, FunnelTier } from '../storage/funnel.ts'
 import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
+import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
+import { NOT_RESPONSIBILITY_SQL } from '../storage/migrations/064-responsibility-loops.ts'
 import { classifyThreadReply, classifyThreadReplyWithModel, type ActiveLoopCard, type CommitmentExtractorFn, type ExtractionResult,
   type SourceFreshnessReport, type SourceFreshnessStatus, type ThreadMessageClassification, type ThreadMessageInput,
   type ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
@@ -29,6 +31,8 @@ export function ensureOpenLoopsSchema(db: DatabaseSync): void { ensureOpenLoopsS
 
 export class UnifiedLoopLedger extends LoopRecords {
   readonly situations: SituationLoops
+  /** Obligations established by reading a system of record; written only by `Responsibilities`. */
+  readonly responsibilities: ResponsibilityLoops
   private readonly claims?: ClaimsStore
   private readonly triageModel?: ModelPort
   private readonly processedRevs = new Map<string, string>()
@@ -38,6 +42,7 @@ export class UnifiedLoopLedger extends LoopRecords {
     this.claims = opts.claims ?? (ClaimsStore.openExisting(db, this.nowMs) ?? undefined)
     this.triageModel = opts.triageModel
     this.situations = new SituationLoops(db, this)
+    this.responsibilities = new ResponsibilityLoops(db, this.nowMs)
   }
 
   markCandidateDoneByStream(owner: string, stream: string, sourceKindOrTemplate: { sourceKind?: CandidateSourceKind, templatePrefix?: string }, at: number): number {
@@ -50,6 +55,14 @@ export class UnifiedLoopLedger extends LoopRecords {
     `).run(at, at, owner, stream, sourceKindOrTemplate.sourceKind ?? null, sourceKindOrTemplate.sourceKind ?? null,
       sourceKindOrTemplate.templatePrefix ?? null, sourceKindOrTemplate.templatePrefix ? `${sourceKindOrTemplate.templatePrefix}%` : null)
     return Number(res.changes ?? 0)
+  }
+
+  /** Source erasure: loops opened from erased events disappear with them (no tombstone, nothing to reopen). */
+  eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number {
+    let erased = 0
+    const remove = this.db.prepare('DELETE FROM open_loops WHERE owner=? AND source_ref=?')
+    for (const ref of sourceRefs) erased += Number(remove.run(owner, ref).changes ?? 0)
+    return erased
   }
 
   markCandidateDoneByEntity(owner: string, entityKey: string, at: number): number {
@@ -317,7 +330,8 @@ export class UnifiedLoopLedger extends LoopRecords {
   getActiveCardForStream(owner: string, stream: string): ActiveLoopCard | null { return this.listActiveCards(owner, { stream })[0] ?? null }
 
   listActiveCards(owner: string, opts: { stream?: string } = {}): ActiveLoopCard[] {
-    const rows = this.db.prepare("SELECT * FROM open_loops WHERE owner = ? AND state IN ('pending_me', 'waiting_other', 'snoozed') AND (? IS NULL OR stream = ?) ORDER BY updated_at DESC, opened_at ASC")
+    const rows = this.db.prepare(`SELECT * FROM open_loops WHERE owner = ? AND state IN ('pending_me', 'waiting_other', 'snoozed') AND (? IS NULL OR stream = ?)
+      AND ${NOT_RESPONSIBILITY_SQL} ORDER BY updated_at DESC, opened_at ASC`)
       .all(owner, opts.stream ?? null, opts.stream ?? null).map((r) => this.mapLoop(r))
     const byCardKey = new Map<string, OpenLoopRecord[]>()
     for (const r of rows) {

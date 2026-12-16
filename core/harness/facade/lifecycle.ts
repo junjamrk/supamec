@@ -134,7 +134,7 @@ export function startRunWithRootSession(
     bootEpoch: core.bootEpoch,
     taintTags,
     maxSensitivity: effectiveSens,
-    sendMode: rs.sendMode ?? 'default',
+    autonomy: rs.autonomy ?? 'ask',
     budgetTokens: rs.budgetTokens ?? run.budgetTokens,
     state: initialRootState,
     hasLiveExec: false,
@@ -323,7 +323,7 @@ export function defineAgentSpecWithSync(
     })
     const currentMemory = previous?.memoryScope ?? parent?.memoryScope ?? 'work'
     const changesMemory = input.memoryScope && input.memoryScope !== currentMemory && !['none', 'isolated', 'run'].includes(input.memoryScope)
-    const grantsSend = input.sendMode && input.sendMode !== 'strict' && input.sendMode !== (previous?.sendMode ?? parent?.sendMode ?? 'default')
+    const grantsSend = input.autonomy && input.autonomy !== 'observe' && input.autonomy !== (previous?.autonomy ?? parent?.autonomy ?? 'ask')
     if (expandsTools || removesDeny || extendsAccess || changesMemory || grantsSend) {
       throw new HarnessPolicyError('privilege_escalation', 'I4', 'Publish this access change from owner AgentSpec settings')
     }
@@ -331,7 +331,7 @@ export function defineAgentSpecWithSync(
     if (!input.tools && requested.length) input = { ...input, tools: requested }
     if (!previous && parent) {
       input = { ...input, memoryScope: input.memoryScope ?? currentMemory,
-        sendMode: input.sendMode ?? parent.sendMode, toolsDeny: [...new Set([...(input.toolsDeny ?? []), ...(parent.toolsDeny ?? [])])] }
+        autonomy: input.autonomy ?? parent.autonomy, toolsDeny: [...new Set([...(input.toolsDeny ?? []), ...(parent.toolsDeny ?? [])])] }
     }
   }
   const mustRequireGate = elevation === 'required' || Boolean(input.runId || input.sessionId)
@@ -459,7 +459,8 @@ export function checkHardWriteGate(
       lowerPath.includes('soul.md') ||
       lowerPath.endsWith('/soul') ||
       lowerPath.includes('send-policy') ||
-      lowerPath.includes('send_mode')
+      lowerPath.includes('send_mode') ||
+      lowerPath.includes('autonomy')
     ) {
       gateKind = 'soul_or_send_policy'
     } else if (input.sourceTrustTag === 'third_party_untrusted' && lowerPath.includes('rule')) {

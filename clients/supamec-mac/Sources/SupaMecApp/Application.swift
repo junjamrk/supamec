@@ -16,12 +16,9 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   private let preferences = DesktopPreferences.shared
   private var statusItem: NSStatusItem?
   private var subscriptions: Set<AnyCancellable> = []
-  private var observers: [NSObjectProtocol] = []
-  private var backgroundUnread: [String: Int] = [:]
   private var wakeObserver: NSObjectProtocol?
   private var hideAfterFullScreen = false
   private var quitting = false
-  private var pendingChat: String?
   private func t(_ zh: String, _ en: String) -> String { preferences.text(zh, en) }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -33,7 +30,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       inbox = store
       let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 820)
       let size = NSSize(width: min(1280, screen.width), height: min(820, screen.height))
-      let main = makeWindow(inbox: store, size: size) { throw CoreHostWorkspace.connectionError }
+      let main = makeWindow(inbox: store, size: size)
       main.delegate = self
       main.setFrameAutosaveName("SupaMecChatWindow")
       window = main
@@ -70,20 +67,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     preferences.$showInMenuBar.removeDuplicates().sink { [weak self] show in
       self?.configureStatusItem(show)
     }.store(in: &subscriptions)
-    store.$liveChats.combineLatest(store.$live, store.$selected).sink { [weak self] chats, live, selected in
-      guard let self else { return }
-      if !live { self.backgroundUnread.removeAll() }
-      if self.isReading, let selected { self.backgroundUnread.removeValue(forKey: selected) }
-      self.updateBadge(chats, live: live)
-      if live, let id = self.pendingChat, chats.contains(where: { $0.id == id }) {
-        self.pendingChat = nil
-        DispatchQueue.main.async { self.openChat(id) }
-      }
-    }.store(in: &subscriptions)
-    store.$contacts.combineLatest(store.$sheet).sink { [weak self] contacts, sheet in
-      guard !contacts, !sheet else { return }
-      DispatchQueue.main.async { self?.clearVisibleUnread() }
-    }.store(in: &subscriptions)
     wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
       Task { @MainActor in
         guard let reader = self?.inbox?.personalInbox else { return }
@@ -91,23 +74,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         await reader.desk.refresh()
       }
     }
-    observers.append(NotificationCenter.default.addObserver(
-      forName: .supamecOpenSettings, object: nil, queue: .main
-    ) { [weak self] _ in MainActor.assumeIsolated { self?.showMain() } })
-    observers.append(NotificationCenter.default.addObserver(
-      forName: .supamecOpenAbout, object: nil, queue: .main
-    ) { [weak self] _ in MainActor.assumeIsolated { self?.showMain() } })
-    observers.append(NotificationCenter.default.addObserver(
-      forName: .supamecIncomingMessage, object: nil, queue: .main
-    ) { [weak self] n in
-      guard let message = n.object as? Message else { return }
-      MainActor.assumeIsolated { self?.incoming(message) }
-    })
-  }
-
-  private var isReading: Bool {
-    NSApp.isActive && window?.isKeyWindow == true && window?.isVisible == true
-      && inbox?.remindersOpen == false && inbox?.sheet == false && inbox?.contacts == false && !DesktopSettingsPresentation.shared.isShowing
   }
 
   @objc private func showMain() {
@@ -115,21 +81,14 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
   }
+  /// Settings live in one place: the in-app settings sheet (⌘, opens it from anywhere).
   @objc private func showSettings() {
     showMain()
-    if let reader = inbox?.personalInbox, inbox?.live == false {
-      reader.superAgent.openSettings(tab: .general)
-      return
-    }
-    NotificationCenter.default.post(name: .supamecOpenSettings, object: nil)
+    inbox?.personalInbox?.superAgent.openSettings(tab: .general)
   }
   @objc private func showAbout() {
     showMain()
-    if let reader = inbox?.personalInbox, inbox?.live == false {
-      reader.superAgent.openSettings(tab: .about)
-      return
-    }
-    NotificationCenter.default.post(name: .supamecOpenAbout, object: nil)
+    inbox?.personalInbox?.superAgent.openSettings(tab: .about)
   }
   @objc private func checkForUpdates() {
     showAbout()
@@ -143,16 +102,12 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     guard sender === window, !quitting else { return true }
-    if let reader = inbox?.personalInbox, inbox?.live == false {
+    if let reader = inbox?.personalInbox {
       let sa = reader.superAgent
       if sa.pendingDispatch != nil { sa.pendingDispatch = nil; return false }
       if sa.profileOpen { sa.profileOpen = false; return false }
       if sa.addCliOpen { sa.addCliOpen = false; return false }
       if sa.settingsOpen { sa.settingsOpen = false; return false }
-    }
-    if DesktopSettingsPresentation.shared.isShowing {
-      DesktopSettingsPresentation.shared.close()
-      return false
     }
     if sender.styleMask.contains(.fullScreen) {
       hideAfterFullScreen = true
@@ -163,25 +118,13 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   func windowDidExitFullScreen(_ notification: Notification) {
     if hideAfterFullScreen { hideAfterFullScreen = false; window?.orderOut(nil) }
   }
-  func windowDidBecomeKey(_ notification: Notification) {
-    DispatchQueue.main.async { self.clearVisibleUnread() }
-  }
-  func applicationDidBecomeActive(_ notification: Notification) { clearVisibleUnread() }
-  private func clearVisibleUnread() {
-    if isReading, let store = inbox, let id = store.selected {
-      backgroundUnread.removeValue(forKey: id)
-      updateBadge(store.liveChats, live: store.live)
-    }
-  }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     quitting = true
     return .terminateNow
   }
   func applicationWillTerminate(_ notification: Notification) {
-    for observer in observers { NotificationCenter.default.removeObserver(observer) }
     if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
-    inbox?.stop()
     coreWorkspace?.finish()
   }
 
@@ -202,13 +145,6 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
       statusItem = item
     }
-    if let store = inbox { updateBadge(store.liveChats, live: store.live) }
-  }
-  private func updateBadge(_ chats: [Chat], live: Bool) {
-    let total = live ? chats.reduce(0) { $0 + max(0, $1.unread ?? 0) } + backgroundUnread.values.reduce(0, +) : 0
-    let text = total == 0 ? "" : total > 99 ? "99+" : String(total)
-    NSApp.dockTile.badgeLabel = text.isEmpty ? nil : text
-    statusItem?.button?.title = text.isEmpty ? "" : " " + text
   }
   @objc private func statusClicked() {
     if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control) == true,
@@ -222,52 +158,12 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   private func quickMenu(includeQuit: Bool) -> NSMenu {
     let menu = NSMenu()
     menuItem(menu, t("打开 SupaMec", "Open SupaMec"), #selector(showMain))
-    if let store = inbox, store.live {
-      let unread = store.liveChats.filter { ($0.unread ?? 0) + backgroundUnread[$0.id, default: 0] > 0 }
-      if !unread.isEmpty { menu.addItem(.separator()) }
-      for chat in unread.prefix(10) {
-        let count = (chat.unread ?? 0) + backgroundUnread[chat.id, default: 0]
-        let item = menuItem(menu, "\(chat.title) (\(count))", #selector(selectFromMenu(_:)))
-        item.representedObject = chat.id
-      }
-    }
     menu.addItem(.separator())
     menuItem(menu, t("设置…", "Settings…"), #selector(showSettings))
     if includeQuit {
       menu.addItem(withTitle: t("退出 SupaMec", "Quit SupaMec"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
     return menu
-  }
-  @objc private func selectFromMenu(_ sender: NSMenuItem) {
-    if let id = sender.representedObject as? String { openChat(id) }
-  }
-  private func openChat(_ id: String) {
-    DesktopSettingsPresentation.shared.close()
-    showMain()
-    guard let store = inbox else { return }
-    guard store.live, let chat = store.liveChats.first(where: { $0.id == id }) else { pendingChat = id; return }
-    if store.sheet { store.closeSheet() }
-    store.contacts = false
-    backgroundUnread.removeValue(forKey: id)
-    store.choose(chat)
-  }
-  private func incoming(_ m: Message) {
-    guard let store = inbox, store.live, !m.own else { return }
-    if store.selected == m.chatId {
-      if isReading { return }
-      backgroundUnread[m.chatId, default: 0] += 1
-      updateBadge(store.liveChats, live: true)
-    }
-    guard preferences.notifications, Bundle.main.bundleURL.pathExtension == "app" else { return }
-    let content = UNMutableNotificationContent()
-    content.title = store.liveChats.first(where: { $0.id == m.chatId })?.title ?? "SupaMec"
-    content.subtitle = m.title
-    content.body = String(m.body.prefix(240))
-    content.threadIdentifier = m.chatId
-    content.userInfo = ["chat": m.chatId]
-    if preferences.sound { content.sound = .default }
-    let request = UNNotificationRequest(identifier: m.chatId + "." + m.id, content: content, trigger: nil)
-    Task { try? await UNUserNotificationCenter.current().add(request) }
   }
   nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
     willPresent notification: UNNotification, withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -281,10 +177,9 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
       if clicked, info["receipt"] != nil {
         if await self.coreWorkspace?.openReceipt(info) == true {
           self.inbox?.personalInbox?.resetSuperAgentToNormal()
-          DesktopSettingsPresentation.shared.close()
           self.showMain()
         }
-      } else if let id = info["chat"] as? String { self.openChat(id) }
+      }
       completion()
     }
   }

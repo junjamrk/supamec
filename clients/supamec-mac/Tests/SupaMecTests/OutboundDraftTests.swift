@@ -1,6 +1,7 @@
 import AppKit
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class MockOutboundCore: URLProtocol, @unchecked Sendable {
   struct RecordedCall {
@@ -69,7 +70,7 @@ private final class MockOutboundCore: URLProtocol, @unchecked Sendable {
 private func makeMockDeskStore(port: Int) throws -> DeskStore {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [MockOutboundCore.self]
-  let client = try CoreReadClient(
+  let client = try CoreClient(
     baseURL: URL(string: "http://127.0.0.1:\(port)")!,
     token: "synthetic-test-token",
     configuration: cfg

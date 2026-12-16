@@ -1,0 +1,10 @@
+{
+  "name": "@supamec/web-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed client for the SupaMec Core API, generated from core/api/openapi.json",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

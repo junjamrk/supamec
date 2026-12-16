@@ -1,14 +1,8 @@
 import type { ServerResponse } from 'node:http'
-import { z } from 'zod'
-import {
-  learningSignalPostRequest,
-  proposalActionRequest,
-} from '../schemas.ts'
+import { reply, type RouteResponse } from '../contract.ts'
+import { proposalActionRequest } from '../schemas.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
 import { ProposalApplier } from '../../knowledge/dream.ts'
-import {
-  explicitRulePostRequestSchema,
-} from '../../knowledge/evolution/index.ts'
 import { analyzeDraftEditDiff } from '../../knowledge/curator/style-learner.ts'
 import { proposalKindSchema, proposalStatusSchema, type ProposalRecord } from '../../knowledge/signals.ts'
 import { OutboundError } from '../../outbound/intents.ts'
@@ -22,10 +16,11 @@ import {
   type ApiRouteContext,
   type SuperAgentApiDeps,
 } from '../context.ts'
-
-const learningDecisionSchema = z.object({
-  decision: z.enum(['accept', 'note_only', 'dismiss']),
-}).strict()
+import {
+  blacklistEvolutionRule, confirmProposal, createExplicitEvolutionRule, createProposal, decideLearning, dismissProposal,
+  keepDreamProposal, listLearnings, listProposals, lockEvolutionRule, recordLearningSignal, rejectProposal,
+  undoDreamProposal, undoEvolutionRule,
+} from './proposals.contract.ts'
 
 async function confirmAndApplyLearningProposal(
   deps: SuperAgentApiDeps,
@@ -76,7 +71,7 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
     const evoService = resolveEvolutionService(deps, owner)
     if (path.length === 5 && path[3] === 'evolution' && path[4] === 'explicit') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      const parsed = explicitRulePostRequestSchema.safeParse(await readJson(req))
+      const parsed = createExplicitEvolutionRule.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid explicit evolution rule payload')
       const d = parsed.data
       const rule = evoService.applyExplicitRule({
@@ -91,24 +86,23 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         ...(d.payload ? { payload: d.payload } : {}),
         nowMs,
       })
-      respond(res, 201, { ok: true, rule })
+      reply(res, createExplicitEvolutionRule, { ok: true, rule })
       return true
     }
     if (path.length === 6 && path[3] === 'evolution' && path[4] && (path[5] === 'lock' || path[5] === 'blacklist' || path[5] === 'undo')) {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const ruleId = decodeURIComponent(path[4])
       const action = path[5]
-      const body = await readJsonOptional(req)
-      const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
-        ? String((body as { reason: string }).reason).trim()
-        : undefined
+      const body = blacklistEvolutionRule.spec.body.safeParse(await readJsonOptional(req))
+      const reason = body.success ? body.data.reason?.trim() : undefined
       const rule = action === 'lock'
         ? evoService.lockRule(owner, ruleId, nowMs)
         : action === 'blacklist'
           ? evoService.blacklistRule(owner, ruleId, nowMs, reason)
           : evoService.undoRule(owner, ruleId, nowMs)
       if (!rule) { respond(res, 404, { error: `Evolution rule not found: ${ruleId}` }); return true }
-      respond(res, 200, { ok: true, rule })
+      const route = action === 'lock' ? lockEvolutionRule : action === 'blacklist' ? blacklistEvolutionRule : undoEvolutionRule
+      reply(res, route, { ok: true, rule })
       return true
     }
     const policyGate = deps.outboundGate?.getPolicyGate() ?? deps.policyGate
@@ -127,19 +121,17 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         } catch {
           // dream decision persistence optional
         }
-        respond(res, 200, { ok: true, dream_id: dreamId, decision: 'keep', status: run.status })
+        reply(res, keepDreamProposal, { ok: true, dream_id: dreamId, decision: 'keep', status: run.status })
         return true
       }
       if (!deps.dreamEngine) {
         respond(res, 503, { error: 'DreamEngine is not configured on this host' })
         return true
       }
-      const body = await readJsonOptional(req)
-      const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
-        ? String((body as { reason: string }).reason).trim()
-        : 'morning_note_undo'
+      const body = undoDreamProposal.spec.body.safeParse(await readJsonOptional(req))
+      const reason = body.success && body.data.reason !== undefined ? body.data.reason.trim() : 'morning_note_undo'
       const revertRes = await deps.dreamEngine.revertDreamRun(owner, dreamId, { reason, nowMs })
-      respond(res, 200, {
+      reply(res, undoDreamProposal, {
         ok: true,
         dream_id: revertRes.run.dreamId,
         decision: 'undo',
@@ -165,7 +157,7 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
       if (kindParsed && !kindParsed.success) throw new ApiError(400, 'Invalid proposal kind filter')
       const items = listAllProposals({ status: statusParam, kind: kindParam, scopeKey: scopeParam })
       const evolutionRules = evoService.listRules(owner)
-      respond(res, 200, { items, evolutionRules })
+      reply(res, listProposals, { items, evolutionRules })
       return true
     }
     const applyAndConfirmProposal = (proposalId: string) =>
@@ -181,12 +173,12 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         if (!parsedAction.success) throw new ApiError(400, 'Invalid proposal action payload')
         if (parsedAction.data.action === 'confirm') {
           const out = await applyAndConfirmProposal(obj.proposalId)
-          if (out) respond(res, 200, out)
+          if (out) respond(res, 200, out satisfies RouteResponse<typeof createProposal>)
           return true
         }
         if (parsedAction.data.action === 'dismiss') {
           const dismissed = policyGate.dismissLearningProposal(owner, obj.proposalId, nowMs)
-          respond(res, 200, { proposal: dismissed })
+          respond(res, 200, { proposal: dismissed } satisfies RouteResponse<typeof createProposal>)
           return true
         }
         throw new ApiError(400, 'Unsupported proposal action')
@@ -206,7 +198,7 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         payload: payloadObj,
         createdAt: nowMs,
       })
-      respond(res, 201, { proposal: created })
+      reply(res, createProposal, { proposal: created })
       return true
     }
     if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
@@ -214,13 +206,13 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
       const action = path[4]
       if (action === 'confirm') {
         const out = await applyAndConfirmProposal(proposalId)
-        if (out) respond(res, 200, out)
+        if (out) reply(res, confirmProposal, out)
         return true
       }
       if (action === 'reject' || action === 'dismiss') {
         try {
           const dismissed = policyGate.dismissLearningProposal(owner, proposalId, nowMs)
-          respond(res, 200, { proposal: dismissed })
+          reply(res, action === 'reject' ? rejectProposal : dismissProposal, { proposal: dismissed })
         } catch (err) {
           if (err instanceof OutboundError) {
             respond(res, err.status, { error: err.message, code: err.code })
@@ -254,11 +246,11 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         ? deps.policyGate.listLearningProposals(owner, proposalStatus ? { status: proposalStatus } : undefined)
         : []
       const evolutionRules = resolveEvolutionService(deps, owner).listRules(owner)
-      respond(res, 200, { items, signals, proposals, evolutionRules })
+      reply(res, listLearnings, { items, signals, proposals, evolutionRules })
       return true
     }
     if (path.length === 3 && req.method === 'POST') {
-      const parsed = learningSignalPostRequest.safeParse(await readJson(req))
+      const parsed = recordLearningSignal.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid learning signal payload')
       const d = parsed.data
       const proposalId = d.proposal_id ?? d.proposalId
@@ -273,12 +265,12 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         }
         if (d.action === 'confirm') {
           const out = await confirmAndApplyLearningProposal(deps, res, owner, proposalId, nowMs)
-          if (out) respond(res, 200, out)
+          if (out) reply(res, recordLearningSignal, out)
           return true
         }
         const updated = deps.policyGate.dismissLearningProposal(owner, proposalId, nowMs)
         if (!updated) { respond(res, 404, { error: 'Learning proposal not found' }); return true }
-        respond(res, 200, { proposal: updated })
+        reply(res, recordLearningSignal, { proposal: updated })
         return true
       }
       if (!d.kind) {
@@ -314,7 +306,7 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
           payload: d.payload,
           nowMs,
         })
-        respond(res, 200, result)
+        reply(res, recordLearningSignal, result)
         return true
       }
       if (deps.memoryRouter) {
@@ -327,7 +319,7 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
           payload: d.payload,
           createdAt: now.toISOString(),
         })
-        respond(res, 200, { signal, createdProposals: [] })
+        reply(res, recordLearningSignal, { signal, createdProposals: [] })
         return true
       }
       respond(res, 503, { error: 'PolicyGate / MemoryRouter is not configured on this host' })
@@ -339,11 +331,11 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         respond(res, 403, { error: 'Owner token required to decide learnings', code: 'owner_token_required' })
         return true
       }
-      const parsed = learningDecisionSchema.safeParse(await readJson(req))
+      const parsed = decideLearning.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid learning decision')
       const result = deps.store.ownerMemory.decideLearning(owner, path[3], parsed.data.decision, nowMs)
       if (!result) { respond(res, 404, { error: 'Pending learning not found' }); return true }
-      respond(res, 200, result)
+      reply(res, decideLearning, result)
       return true
     }
     respond(res, 404, { error: 'Not found' })

@@ -136,7 +136,7 @@ test('1-Click unlink_edge writes permanent tombstone and blocks future re-mergin
   engine.close()
 })
 
-test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, DEEP_FLOW suppression & fast-dismissal backoff', async () => {
+test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, no P0 breakthrough during DEEP_FLOW', async () => {
   const engine = new PerceptionEngine({ defaultOwner: 'u_owner' })
   engine.registerActor({ personId: 'u_owner', canonicalName: '我', isOwner: true })
   engine.registerActor({ personId: 'u_peer', canonicalName: '陈俊安' })
@@ -183,7 +183,7 @@ test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, DEEP_FLOW s
   assert.equal(spanCount, 1, '96 heartbeats + 2s glance must merge into 1 single SQLite span row')
   assert.equal(engine.presence.getCurrentState('u_owner').workflowState, 'DEEP_FLOW')
 
-  // Inbound non-P0 P1 request arrives during DEEP_FLOW -> MUST NOT emit L3/L4 interruption!
+  // A casual P1 request during DEEP_FLOW is never P0, so attention holds it for the digest.
   const res = await engine.ingest(
     {
       kind: 'chat',
@@ -198,40 +198,7 @@ test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, DEEP_FLOW s
     },
     { immediateFlush: true },
   )
-  for (const p of res.emittedProposals) {
-    assert.ok(
-      p.level === 'L1_ambient_badge' || p.level === 'L2_staged_draft',
-      `Expected passive L1/L2 during DEEP_FLOW, got ${p.level}`,
-    )
-  }
-
-  // User fast-dismisses (<2.5s) -> trips 1h exponential cooldown backoff for `urgent_obligation_interrupt`
-  const firstProp = res.emittedProposals[0]
-  assert.ok(firstProp)
-  engine.recordFeedback({
-    kind: 'proposal_fast_dismissed',
-    owner: 'u_owner',
-    proposalId: firstProp.proposalId,
-    dwellMs: 900,
-    timestampMs: t0 + 98 * 10_000,
-  })
-
-  // Another non-P0 P1 request 5 minutes later (within 1h cooldown) -> suppressed by backoff!
-  const res2 = await engine.ingest(
-    {
-      kind: 'chat',
-      eventId: 'msg_flow_2',
-      owner: 'u_owner',
-      streamId: 'dm_peer',
-      audienceScope: 'dm:u_owner:u_peer',
-      senderId: 'u_peer',
-      isSelf: false,
-      text: '顺便麻烦再帮我核对一下另一个灰度开关？',
-      timestampMs: t0 + 130 * 10_000,
-    },
-    { immediateFlush: true },
-  )
-  assert.equal(res2.emittedProposals.length, 0, 'Duplicate pattern within exponential backoff cooldown must stay silent')
+  for (const urgent of res.urgentLoops) assert.equal(urgent.isP0, false, `Expected no P0 breakthrough during DEEP_FLOW, got ${urgent.loop.loopId}`)
   engine.close()
 })
 

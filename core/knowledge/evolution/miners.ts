@@ -1,7 +1,8 @@
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import { compileContrastivePreferenceSync } from '../curator/contrastive-compiler.ts'
 import { analyzeDraftEditDiff, isPublicSafeStyleRule } from '../curator/style-learner.ts'
-import { SKILL_DISTILL_TOOL_ALLOWLIST, normalizeTrajectoryPatternSlug } from '../curator/skill-distiller.ts'
+import { SKILL_DISTILL_TOOL_ALLOWLIST } from '../curator/skill-distiller.ts'
+import { normalizeTrajectoryPatternSlug } from '../curator/pattern-slug.ts'
 import { matchesAllowedToolPattern } from '../../skills/loader.ts'
 import { normalizeImplicitScopeKey } from './store.ts'
 import {

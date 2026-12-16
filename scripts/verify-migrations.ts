@@ -56,24 +56,20 @@ function seedFixture(db: DatabaseSync) {
 
 const retired = ['proactive_proposals', 'attention_posteriors', 'attention_deferred_proposals',
   'situation_claims', 'situation_loops', 'knowledge_claims', 'claim_sources'] as const
+/** Retired without a successor (062 dropped the attention proposal stack); only their absence is checked. */
+const discarded = new Set<string>(['proactive_proposals', 'attention_posteriors', 'attention_deferred_proposals'])
 
 function snapshotLineage(db: DatabaseSync, counts: Map<string, number>) {
-  return new Map(retired.map(table => [table, counts.has(table)
+  return new Map(retired.map(table => [table, counts.has(table) && !discarded.has(table)
     ? db.prepare('SELECT ' + (table === 'attention_deferred_proposals' ? 'rowid,' : '') + '* FROM ' + table).all() : []]))
 }
 
 function verifyLineage(db: DatabaseSync, before: ReturnType<typeof snapshotLineage>) {
   for (const [name, rows] of before) {
     assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name), undefined, name)
+    if (discarded.has(name)) continue
     for (const row of rows) {
-      if (name === 'proactive_proposals' || name === 'attention_posteriors') {
-        const target = name === 'proactive_proposals' ? 'attention_proposals' : 'attention_pattern_state'
-        const predicates = Object.keys(row).map(key => '"' + key.replaceAll('"','""') + '" IS ?').join(' AND ')
-        assert.ok(db.prepare('SELECT 1 FROM ' + target + ' WHERE ' + predicates).get(...Object.values(row)), name)
-      } else if (name === 'attention_deferred_proposals') {
-        assert.ok(db.prepare('SELECT 1 FROM attention_proposals WHERE owner=? AND proposal_id=? AND deferred_order=?')
-          .get(row.owner!, row.proposal_id!, row.rowid!), name)
-      } else if (name === 'situation_loops' || name === 'situation_claims') {
+      if (name === 'situation_loops' || name === 'situation_claims') {
         const found = name === 'situation_loops'
           ? db.prepare("SELECT j.value AS data FROM open_loops l, json_each(l.metadata_json,'$.legacySituationLoops') j WHERE l.owner=? AND json_extract(j.value,'$.loop_id')=?").get(row.owner!,row.loop_id!)
           : db.prepare("SELECT j.value AS data FROM kb_claims k, json_each(k.legacy_claim_json,'$.situationRevisions') j WHERE owner=? AND json_extract(j.value,'$.claim_id')=?").get(row.owner!,row.claim_id!)
@@ -123,7 +119,9 @@ function verify(sourcePath?: string) {
       }
       for (const [table, n] of before) {
         if (table === 'schema_migrations' || retired.some(name => name === table)) continue
-        if (['kb_claims','kb_claim_sources','open_loops','attention_proposals','attention_pattern_state'].includes(table)) {
+        if (table === 'attention_proposals' || table === 'attention_pattern_state') {
+          assert.equal(after.has(table), false, table + ' should be dropped')
+        } else if (['kb_claims','kb_claim_sources','open_loops'].includes(table)) {
           assert.ok((after.get(table) ?? 0) >= n, table + ' lost records')
         } else assert.equal(after.get(table) ?? 0, n, table + ' row count changed')
       }

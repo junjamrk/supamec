@@ -699,7 +699,7 @@ export function createFeishuPack(opts?: CreateFeishuPackOptions): BuiltinScenari
         workspaceMode: 'inherit',
         workspacePermission: 'read_only',
         memoryScope: 'work',
-        sendMode: 'strict',
+        autonomy: 'observe',
         effort: 'medium',
         systemPrompt: 'Triage Feishu/Lark messages, draft clear replies behind OutboundGate, and never bypass human approval.',
         tools: ['feishu_read', 'feishu_describe_read_command', 'search_events', 'get_thread', 'create_draft'],

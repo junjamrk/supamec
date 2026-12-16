@@ -16,10 +16,12 @@ import {
   distillSemanticStyleFromCorrectionAsync,
   learnStyleFromCorrection,
 } from '../knowledge/curator/style-learner.ts'
+import { learningCodingHooks } from '../learning/coding-hooks.ts'
+import { LearningService } from '../learning/service.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DeferredAgencyCoordinator } from '../proactivity/engine.ts'
@@ -60,6 +62,7 @@ export function wireHarnessAndChief(params: {
   harness: HarnessEngine
   chief: ChiefAgent | undefined
   harnessTools: HarnessToolset
+  learning: LearningService
 } {
   const {
     options,
@@ -172,6 +175,9 @@ export function wireHarnessAndChief(params: {
     options.security?.caCertPath
     ?? options.security?.egressBroker?.caCertPath
     ?? undefined
+  const learning = new LearningService({
+    db: store.rawDb, nowMs: () => options.clock.now().getTime(), pagePort: dualBrain,
+  })
   const harness = new HarnessEngine({
     store: store.harness,
     appStore: store,
@@ -218,6 +224,7 @@ export function wireHarnessAndChief(params: {
     maxConcurrentSessions: options.runtime?.maxConcurrentSessions,
     runCanaryProbeOnSpawn: options.runtime?.runCanaryProbeOnSpawn,
     worktreePreparer: options.runtime?.worktreePreparer,
+    codingExecutor: learningCodingHooks(learning),
     nowMs: () => options.clock.now().getTime(),
   })
   refs.harness = harness
@@ -479,5 +486,5 @@ export function wireHarnessAndChief(params: {
     })
   }
 
-  return { harness, chief, harnessTools }
+  return { harness, chief, harnessTools, learning }
 }

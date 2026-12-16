@@ -34,10 +34,7 @@ extension Message {
 struct RichMessageContent: View {
   let message: Message
   let content: RichPayload
-  let live: Bool
-  let api: AccountControls
   @ObservedObject var actions: MessageActions
-  var accountID: String? = nil
   @ObservedObject private var prefs = DesktopPreferences.shared
   @State private var expanded = false
   private var isLong: Bool {
@@ -47,9 +44,7 @@ struct RichMessageContent: View {
   private var folded: Bool { !prefs.expandLongMessages && !expanded && isLong }
   var body: some View {
     if content.blocks.count == 1, content.blocks[0].kind == "image", (content.title ?? "").isEmpty {
-      InlineMessageImage(
-        message: message, block: content.blocks[0], live: live, api: api, actions: actions,
-        accountID: accountID)
+      InlineMessageImage(message: message, block: content.blocks[0], actions: actions)
     } else {
       bodyContent
     }
@@ -65,9 +60,7 @@ struct RichMessageContent: View {
         let b = content.blocks[index]
         switch b.kind {
         case "image":
-          InlineMessageImage(
-            message: message, block: b, live: live, api: api, actions: actions, accountID: accountID
-          )
+          InlineMessageImage(message: message, block: b, actions: actions)
         case "rule": Divider().frame(maxWidth: 320)
         case "quote":
           HStack(alignment: .top, spacing: 7) {
@@ -163,9 +156,7 @@ final class MessageThumbnailCache {
       pending[id] = entry
     }
   }
-  func image(
-    id: String, message: Message, key: String?, live: Bool, api: AccountControls, actions: MessageActions
-  ) async throws -> NSImage {
+  func image(id: String, message: Message, actions: MessageActions) async throws -> NSImage {
     try Task.checkCancellation()
     if let value = cache.object(forKey: id as NSString) { return value }
     let user = UUID()
@@ -179,20 +170,7 @@ final class MessageThumbnailCache {
         await acquire()
         defer { release() }
         try Task.checkCancellation()
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(
-          "supamec-image-" + UUID().uuidString)
-        var shouldClean = false
-        defer { if shouldClean { try? FileManager.default.removeItem(at: temp) } }
-        let file: URL
-        if let local = actions.localMedia(message, live: live) {
-          file = local
-        } else if live && (key != nil || message.type.lowercased() == "image") {
-          shouldClean = true
-          try await api.download(message, to: temp, resourceKey: key, timeout: 24)
-          file = temp
-        } else {
-          throw DesktopError(message: "未找到图片资源")
-        }
+        guard let file = actions.localMedia(message) else { throw DesktopError(message: "未找到图片资源") }
         return try await Task.detached(priority: .utility) {
           guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
             let cg = CGImageSourceCreateThumbnailAtIndex(
@@ -227,19 +205,13 @@ final class MessageThumbnailCache {
 private struct InlineMessageImage: View {
   let message: Message
   let block: RichBlock
-  let live: Bool
-  let api: AccountControls
   @ObservedObject var actions: MessageActions
-  let accountID: String?
   @ObservedObject private var prefs = DesktopPreferences.shared
   @State private var loaded: NSImage?
   @State private var failed = false
   @State private var attempt = 0
   private var cacheId: String {
-    [
-      accountID ?? "", live ? "live" : "local", message.chatId, message.id,
-      block.key ?? "",
-    ].joined(separator: "/")
+    ["local", message.chatId, message.id, block.key ?? ""].joined(separator: "/")
   }
   private var size: CGSize {
     let w = loaded?.size.width ?? block.width ?? 238
@@ -252,8 +224,7 @@ private struct InlineMessageImage: View {
       if let loaded {
         Button {
           Task {
-            await actions.attachment(
-              message, live: live, api: api, preview: true, resourceKey: block.key)
+            await actions.attachment(message, preview: true, resourceKey: block.key)
           }
         } label: {
           Image(nsImage: loaded).resizable().interpolation(.high).scaledToFit()
@@ -264,14 +235,12 @@ private struct InlineMessageImage: View {
           .contextMenu {
             Button(prefs.text("预览图片", "Preview image")) {
               Task {
-                await actions.attachment(
-                  message, live: live, api: api, preview: true, resourceKey: block.key)
+                await actions.attachment(message, preview: true, resourceKey: block.key)
               }
             }
             Button(prefs.text("存储图片…", "Save image…")) {
               Task {
-                await actions.attachment(
-                  message, live: live, api: api, preview: false, resourceKey: block.key)
+                await actions.attachment(message, preview: false, resourceKey: block.key)
               }
             }
           }
@@ -296,7 +265,7 @@ private struct InlineMessageImage: View {
       failed = false
       do {
         let image = try await MessageThumbnailCache.shared.image(
-          id: cacheId, message: message, key: block.key, live: live, api: api, actions: actions)
+          id: cacheId, message: message, actions: actions)
         try Task.checkCancellation()
         loaded = image
       } catch { if !Task.isCancelled { failed = true } }

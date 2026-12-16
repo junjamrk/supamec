@@ -33,7 +33,7 @@ function evidence(db: DatabaseSync, owner: string, loop: SituationLoopRecord | n
   })) return
 
   const row = db.prepare(`SELECT p.entity, i.person_id, i.verified_source
-    FROM personal_obligations p JOIN private_evidence v ON v.read_id=p.read_id
+    FROM responsibility_loops p JOIN private_evidence v ON v.read_id=p.read_id
     JOIN signal_events e ON e.event=? JOIN signals s ON s.id=e.signal_id AND s.entity_key=p.entity
     JOIN kb_person_identities i ON i.owner=p.owner AND i.account_id=? AND i.network=? AND i.external_id=? AND i.revoked_at IS NULL
     JOIN stream_rosters r ON r.owner=p.owner AND r.stream_id=? AND r.audience_scope=?

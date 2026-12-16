@@ -7,10 +7,9 @@ import type {
   ToolCallItem,
 } from '../../ports.ts'
 import { ModelFailure } from '../structured.ts'
-import { readDynamicSecret, readGatewayRuntimeKey } from './discovery.ts'
+import { readDynamicSecret } from './discovery.ts'
 import type {
   AiSdkRuntime,
-  ModelRouterOptions,
   NormalizedProvider,
   ResolvedRouteCandidate,
 } from './types.ts'
@@ -284,7 +283,6 @@ export function makeCompatStreamChunk(chunk: StreamChunk, extra: Record<string, 
 
 export function buildHttpRequestForCandidate(
   providers: ReadonlyMap<string, NormalizedProvider>,
-  options: Pick<ModelRouterOptions, 'gatewayDataDir' | 'aiuAppHomeDir'>,
   candidate: ResolvedRouteCandidate,
   req: ChatTurnRequest,
   stream: boolean,
@@ -292,9 +290,7 @@ export function buildHttpRequestForCandidate(
   const prov = providers.get(candidate.providerId)
   if (!prov) throw new ModelFailure('route')
 
-  const token = prov.kind === 'aiu-gateway'
-    ? readGatewayRuntimeKey(options.gatewayDataDir, options.aiuAppHomeDir)
-    : readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
+  const token = readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
 
   const headers: Record<string, string> = {
     'content-type': 'application/json',

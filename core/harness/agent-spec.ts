@@ -1,7 +1,7 @@
-import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
-import { sendModes } from '../domain.ts'
+import { agentSessionLevelSchema, parseAgentSessionLevel } from '../policy/autonomy.ts'
+import { isExternalCliRuntime } from './runtime-ids.ts'
 import {
   RUNTIME_SENSITIVITIES,
   SANDBOX_TIERS,
@@ -38,15 +38,6 @@ export const agentEffortSchema = z.enum(AGENT_EFFORTS)
 export const AGENT_MEMORY_SCOPES = ['owner', 'work', 'run', 'none'] as const
 export type CanonicalAgentMemoryScope = (typeof AGENT_MEMORY_SCOPES)[number]
 
-const EXTERNAL_CLI_RUNTIMES = immutableSet(['codex', 'claude', 'opencode', 'acp', 'pty', 'microvm'])
-
-function isExternalRuntimeId(runtimeId?: string | null): boolean {
-  const clean = (runtimeId ?? '').trim().toLowerCase()
-  if (!clean) return false
-  const canonical = clean.includes(':') ? clean.slice(clean.lastIndexOf(':') + 1) : clean
-  return EXTERNAL_CLI_RUNTIMES.has(canonical)
-}
-
 export function normalizeAgentMemoryScope(
   raw: string | null | undefined,
   opts: { runtimeId?: string | null; isExternal?: boolean } = {},
@@ -59,7 +50,7 @@ export function normalizeAgentMemoryScope(
   else if (clean.startsWith('project:') && clean.length > 'project:'.length) {
     normalized = (raw ?? '').trim()
   }
-  if (normalized === 'owner' && (opts.isExternal === true || isExternalRuntimeId(opts.runtimeId))) {
+  if (normalized === 'owner' && (opts.isExternal === true || (opts.runtimeId ? isExternalCliRuntime(opts.runtimeId) : false))) {
     return 'work'
   }
   return normalized
@@ -125,7 +116,7 @@ export const agentSpecSchema = z.object({
   defaultCwd: z.string().nullable().optional(),
   workspacePermission: z.string().optional(),
   memoryScope: agentMemoryScopeSchema.optional(),
-  sendMode: z.enum(sendModes).optional(),
+  autonomy: agentSessionLevelSchema.optional(),
   budget: agentSpecBudgetSchema.nullable().optional(),
   toolsDeny: z.array(z.string()).optional(),
   mcpServers: z.array(z.unknown()).optional(),
@@ -177,8 +168,7 @@ const agentSpecBilingualPatchFields = {
   workspacePermission: z.string().trim().min(1).max(64).optional(),
   memory_scope: agentMemoryScopeSchema.optional(),
   memoryScope: agentMemoryScopeSchema.optional(),
-  send_mode: z.enum(sendModes).optional(),
-  sendMode: z.enum(sendModes).optional(),
+  autonomy: agentSessionLevelSchema.optional(),
   budget: agentSpecBudgetSchema.nullable().optional(),
   tools_deny: z.array(z.string().trim().min(1)).optional(),
   toolsDeny: z.array(z.string().trim().min(1)).optional(),
@@ -226,7 +216,7 @@ export const defineAgentToolSchema = z.object({
   defaultCwd: z.string().nullable().optional(),
   workspacePermission: z.string().optional(),
   memoryScope: agentMemoryScopeSchema.optional(),
-  sendMode: z.enum(sendModes).optional(),
+  autonomy: agentSessionLevelSchema.optional(),
   budget: agentSpecBudgetSchema.nullable().optional(),
   toolsDeny: z.array(z.string().trim().min(1)).optional(),
   mcpServers: z.array(z.unknown()).optional(),
@@ -340,7 +330,8 @@ export function normalizeAgentSpecFrontmatter(
     defaultCwd: optNullableStr('default_cwd', 'defaultCwd') ?? null,
     workspacePermission: str('workspace_permission', 'workspacePermission') ?? 'ask',
     memoryScope: normalizeAgentMemoryScope(str('memory_scope', 'memoryScope'), { runtimeId: resolvedRuntimeId }),
-    sendMode: str('send_mode', 'sendMode') ?? 'default',
+    // `send_mode` is the pre-unification key; its tokens map onto the level scale.
+    autonomy: parseAgentSessionLevel(str('autonomy') ?? str('send_mode', 'sendMode')) ?? 'ask',
     budget: fm.budget && typeof fm.budget === 'object' && !Array.isArray(fm.budget) ? fm.budget : null,
     toolsDeny: strArr('tools_deny', 'toolsDeny'),
     mcpServers: rawArr('mcp_servers', 'mcpServers'),
@@ -372,7 +363,7 @@ export function toAgentSpecFrontmatter(spec: AgentSpec): Record<string, unknown>
     workspace_mode: spec.workspaceMode ?? 'inherit',
     workspace_permission: spec.workspacePermission ?? 'ask',
     memory_scope: normalizeAgentMemoryScope(spec.memoryScope),
-    send_mode: spec.sendMode ?? 'default',
+    autonomy: spec.autonomy ?? 'ask',
     daily_checkins: Boolean(spec.dailyCheckins),
     effort: spec.effort ?? 'medium',
     enabled: spec.enabled ?? true,

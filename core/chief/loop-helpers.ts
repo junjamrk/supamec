@@ -1,5 +1,5 @@
 import { resolveToolReplayPolicy, type HarnessLoopTool } from '../harness/agent-loop.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { extractMatchedOwnerRuleReminder } from './context-assembler.ts'
 import type {

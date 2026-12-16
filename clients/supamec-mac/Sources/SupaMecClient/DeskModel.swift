@@ -95,7 +95,7 @@ public struct DeskWalReceipt: Identifiable, Equatable {
   public let targetLabel: String
   public let text: String
   public let recordedAt: Date
-  public var sendMode: String?
+  public var autonomy: String?
   public var intentId: String?
 
   public init(
@@ -105,7 +105,7 @@ public struct DeskWalReceipt: Identifiable, Equatable {
     targetLabel: String,
     text: String,
     recordedAt: Date,
-    sendMode: String? = nil,
+    autonomy: String? = nil,
     intentId: String? = nil
   ) {
     self.id = id
@@ -114,20 +114,19 @@ public struct DeskWalReceipt: Identifiable, Equatable {
     self.targetLabel = targetLabel
     self.text = text
     self.recordedAt = recordedAt
-    self.sendMode = sendMode
+    self.autonomy = autonomy
     self.intentId = intentId
   }
 
   public var provenanceBadge: String? {
-    guard let mode = sendMode?.trimmingCharacters(in: .whitespacesAndNewlines), !mode.isEmpty else {
+    guard let level = autonomy?.trimmingCharacters(in: .whitespacesAndNewlines), !level.isEmpty else {
       return nil
     }
-    switch mode {
-    case "auto_h1", "h1", "ai_clone": return "〔AI分身 · h1〕"
-    case "auto_60s", "auto-60s": return "〔AI分身 · auto-60s〕"
-    case "auto_silent", "auto-silent": return "〔AI分身 · 静默〕"
-    case "manual": return "〔手动签发 · manual〕"
-    default: return "〔\(mode)〕"
+    switch level {
+    case "auto_undo": return "〔AI分身 · 60秒可撤回〕"
+    case "silent_auto": return "〔AI分身 · 静默〕"
+    case "observe", "draft", "ask": return "〔手动签发 · \(autonomyLevelLabel(level))〕"
+    default: return "〔\(level)〕"
     }
   }
 }
@@ -271,7 +270,6 @@ struct DeskEpisode: Identifiable, Equatable {
   var unverifiedReplyRef: String? = nil
   var ownerHasSentToTarget: Bool? = nil
   var ownerHasPostedInTarget: Bool? = nil
-  var sendMode: String? = nil
   var verificationBadge: String? = nil
   var slowSourceLabel: String? = nil
   var cancelledOob: Bool = false
@@ -393,7 +391,7 @@ public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
   public let targetLabel: String
   public let text: String
   public let redLines: [DeskRedLineHit]
-  public let sendMode: String?
+  public let autonomy: String?
 
   public init(
     episodeId: String,
@@ -406,7 +404,7 @@ public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
     targetLabel: String,
     text: String,
     redLines: [DeskRedLineHit],
-    sendMode: String? = nil
+    autonomy: String? = nil
   ) {
     self.episodeId = episodeId
     self.idempotencyKey = idempotencyKey
@@ -418,7 +416,7 @@ public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
     self.targetLabel = targetLabel
     self.text = text
     self.redLines = redLines
-    self.sendMode = sendMode
+    self.autonomy = autonomy
   }
 }
 
@@ -443,16 +441,16 @@ struct DeskDraftResponse: Decodable {
     let draftRevision: Int?
     let state: String?
     let redLines: [DeskRedLineHit]?
-    let sendMode: String?
+    let autonomy: String?
   }
   struct TransportPlan: Decodable {
-    let effectiveSendMode: String?
-    let undoWindowSec: Int?
+    let level: String?
+    let undoWindowMs: Int?
   }
   let intent: Intent?
   let idempotencyKey: String?
   let redLines: [DeskRedLineHit]?
-  let sendMode: String?
+  let autonomy: String?
   let transportPlan: TransportPlan?
   let driftWarning: OutboundDriftWarning?
   let drift_warning: OutboundDriftWarning?

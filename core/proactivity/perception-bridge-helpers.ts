@@ -4,7 +4,6 @@ import type {
   AudienceScope,
   ClaimPredicate,
   PerceptionEvent,
-  ProactiveProposal,
   ReleaseBoundaryKind,
   SituationClaimRecord,
   StructuredModelPort,
@@ -22,7 +21,6 @@ export type { ReleaseBoundaryKind }
 
 export interface PerceptionStatsSnapshot {
   phaticCollapsedCount: number
-  deepFlowBufferedCount: number
   stateLabel: WorkflowStateKind
   totalIngestedCount: number
   zeroTokenCount: number
@@ -71,8 +69,8 @@ export interface BridgeIngestResult extends IngestResult {
   disposition: string
   projectedLoopIds: string[]
   projectedClaimIds: string[]
-  bufferedForDeepFlow: number
-  p0BreakthroughIds: string[]
+  /** Urgent loops that cleared the notification policy and pinged the inbox. */
+  interruptedLoopIds: string[]
 }
 
 export interface BridgePresenceInput {

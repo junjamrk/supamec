@@ -5,7 +5,6 @@ import {
   chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
   renameSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { resolveMecPaths } from '../storage/paths.ts'
 
@@ -192,8 +191,6 @@ export function migrateLegacySecretsFile(
 }
 
 export const VAULT_KEY_API_TOKEN = 'aiu/api-token'
-export const VAULT_KEY_GATEWAY_API_KEY = 'aiu/gateway-api-key'
-export const VAULT_KEY_MODELHUB_BRIDGE_KEY = 'aiu/modelhub-bridge-api-key'
 
 export class LinuxSecretToolVault implements SecretVault {
   private readonly service: string
@@ -710,38 +707,4 @@ export function createSecretVault(opts: CreateSecretVaultOptions = {}): SecretVa
     return new FallbackSecretVault(libsecret, encryptedStore)
   }
   return encryptedStore
-}
-
-export interface PlaintextSecretMigrationOptions {
-  vault: SecretVault; stateDir?: string; apiTokenPath?: string; gatewayDataDir?: string; aiuAppHomeDir?: string
-  extraFiles?: ReadonlyArray<{ vaultKey: string; filePath: string }>; wipeSource?: boolean
-}
-export interface PlaintextSecretMigrationResult {
-  migratedCount: number; migratedKeys: string[]; wipedFiles: string[]; skippedKeys: string[]
-}
-
-export function migratePlaintextSecretsToVault(opts: PlaintextSecretMigrationOptions): PlaintextSecretMigrationResult {
-  const stateDir = opts.stateDir ?? resolveMecPaths().stateDir
-  const gatewayDataDir = opts.gatewayDataDir ?? join(process.env.XDG_DATA_HOME?.trim() || join(homedir(), '.local', 'share'), 'aiu', 'data', 'gateway')
-  const aiuAppHomeDir = opts.aiuAppHomeDir ?? join(homedir(), '.codex', 'aiu-app-home')
-  const wipeSource = opts.wipeSource ?? true
-  const candidates: Array<{ vaultKey: string; filePath: string }> = [
-    { vaultKey: VAULT_KEY_API_TOKEN, filePath: opts.apiTokenPath ?? join(stateDir, 'api-token') },
-    { vaultKey: VAULT_KEY_GATEWAY_API_KEY, filePath: join(gatewayDataDir, 'runtime', 'api-key') },
-    { vaultKey: VAULT_KEY_MODELHUB_BRIDGE_KEY, filePath: join(aiuAppHomeDir, 'modelhub-bridge-api-key') },
-    ...(opts.extraFiles ?? []),
-  ]
-  const migratedKeys: string[] = []; const wipedFiles: string[] = []; const skippedKeys: string[] = []
-  for (const item of candidates) {
-    if (!existsSync(item.filePath)) { skippedKeys.push(item.vaultKey); continue }
-    const st = statSync(item.filePath)
-    if (!st.isFile() || st.size > 64 * 1024) { skippedKeys.push(item.vaultKey); continue }
-    const secret = readFileSync(item.filePath, 'utf8').trim()
-    if (!secret) { skippedKeys.push(item.vaultKey); continue }
-    opts.vault.setSecret(item.vaultKey, secret)
-    if (opts.vault.getSecret(item.vaultKey) !== secret) throw new Error(`Vault verification mismatch after migrating ${item.vaultKey}`)
-    migratedKeys.push(item.vaultKey)
-    if (wipeSource && secureWipeAndUnlink(item.filePath)) wipedFiles.push(item.filePath)
-  }
-  return { migratedCount: migratedKeys.length, migratedKeys, wipedFiles, skippedKeys }
 }

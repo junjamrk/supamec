@@ -108,7 +108,7 @@ extension MeSkillsView {
           .background(.white, in: RoundedRectangle(cornerRadius: 8))
       }
 
-      // Section 4: Workspace, Memory & SendMode
+      // Section 4: Workspace, Memory & Autonomy
       Text("工作区、记忆作用域与外发模式").font(Theme.font(11, .bold)).foregroundStyle(Theme.muted)
       HStack(spacing: 8) {
         Picker("工作区", selection: $specWorkspaceMode) {
@@ -131,10 +131,10 @@ extension MeSkillsView {
           Text("none").tag("none")
         }
         .frame(maxWidth: 115)
-        Picker("外发模式", selection: $specSendMode) {
-          Text("strict").tag("strict")
-          Text("default").tag("default")
-          Text("auto-silent").tag("auto-silent")
+        Picker("自主级别", selection: $specAutonomy) {
+          ForEach(agentSessionLevelOptions, id: \.self) { level in
+            Text(autonomyLevelLabel(level)).tag(level)
+          }
         }
         .frame(maxWidth: 145)
       }
@@ -291,7 +291,7 @@ extension MeSkillsView {
               ? String(specSystemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))
               : specDescription,
             defaultRuntimeId: specRuntimeId,
-            iconAsset: spec?.iconAsset ?? (specRuntimeId.contains("codex") ? "codex" : "claude"),
+            iconAsset: spec?.iconAsset,
             enforcement: specSandbox == .readOnly ? .hard : .approval,
             role: specRole,
             model: specModel,
@@ -307,7 +307,7 @@ extension MeSkillsView {
             defaultCwd: specDefaultCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : specDefaultCwd,
             workspacePermission: specWorkspacePermission,
             memoryScope: specMemoryScope,
-            sendMode: specSendMode,
+            autonomy: specAutonomy,
             budget: budgetObj,
             tools: splitComma(specToolsText),
             toolsDeny: splitComma(specToolsDenyText),
@@ -338,7 +338,7 @@ extension MeSkillsView {
     specRole = "reviewer"
     specAvatar = ""
     specDescription = ""
-    specRuntimeId = harness.runtimes.first(where: { !$0.hidden })?.id ?? "local:claude"
+    specRuntimeId = harness.runtimes.first(where: { !$0.hidden })?.id ?? ""
     specModel = ""
     specEffort = ""
     specEgressDomains = ""
@@ -351,7 +351,7 @@ extension MeSkillsView {
     specDefaultCwd = ""
     specWorkspacePermission = "read_only"
     specMemoryScope = "run"
-    specSendMode = "default"
+    specAutonomy = "ask"
     specBudgetTokens = ""
     specBudgetTurns = ""
     specBudgetTimeoutMs = ""
@@ -371,7 +371,7 @@ extension MeSkillsView {
     specRole = sp.role
     specAvatar = sp.avatar ?? ""
     specDescription = sp.description ?? sp.summary
-    specRuntimeId = sp.defaultRuntimeId ?? harness.runtimes.first(where: { !$0.hidden })?.id ?? "local:claude"
+    specRuntimeId = sp.defaultRuntimeId ?? harness.runtimes.first(where: { !$0.hidden })?.id ?? ""
     specModel = sp.model
     specEffort = sp.effort?.rawValue ?? ""
     specEgressDomains = (sp.egress?.allowedDomains ?? []).joined(separator: ", ")
@@ -384,7 +384,7 @@ extension MeSkillsView {
     specDefaultCwd = sp.defaultCwd ?? ""
     specWorkspacePermission = sp.workspacePermission
     specMemoryScope = sp.memoryScope
-    specSendMode = sp.sendMode == "auto-60s" ? "default" : sp.sendMode
+    specAutonomy = sp.autonomy
     specBudgetTokens = sp.budget?.maxTokens.map(String.init) ?? ""
     specBudgetTurns = sp.budget?.maxTurns.map(String.init) ?? ""
     specBudgetTimeoutMs = sp.budget?.timeoutMs.map(String.init) ?? ""

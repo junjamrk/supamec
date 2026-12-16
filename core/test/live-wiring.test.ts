@@ -25,7 +25,7 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { CjkFtsIndex } from '../knowledge/cjk-fts.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { createSuperAgentDaemon, parseCoreCliArgs } from '../main.ts'
-import type { ChatModelPort, ChatTurnResponse } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnResponse } from '../ports.ts'
 import { ProactiveDecisionDispatcher, sanitizeNotificationText } from '../proactivity/live.ts'
 import {
   AsyncEventQueue,

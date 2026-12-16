@@ -30,7 +30,7 @@ public final class HarnessCockpitStore: ObservableObject {
   @Published public var harnessLiveEvents: [HarnessLiveEvent] = []
   @Published public var lastHarnessEventId: String?
 
-  public let transport: CoreApiTransport
+  public let transport: CoreConnection
   public var onAudit: ((String) -> Void)?
   public var onToast: ((String) -> Void)?
   public var onProactiveTurnSSE: ((String, String) -> Void)?
@@ -40,7 +40,7 @@ public final class HarnessCockpitStore: ObservableObject {
   var specSyncTailTasks: [String: (seq: Int, task: Task<Bool, Never>)] = [:]
   var nextSpecSyncSeq: Int = 0
 
-  public init(transport: CoreApiTransport, demoMode: Bool = false) {
+  public init(transport: CoreConnection, demoMode: Bool = false) {
     self.transport = transport
     self.runtimes = Self.defaultLocalRuntimes()
     if demoMode {

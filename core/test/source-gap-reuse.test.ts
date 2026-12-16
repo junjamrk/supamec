@@ -455,9 +455,10 @@ it('persists answered_unverified in ReplySource.check() rather than dropping ima
       status: 'ok',
       freshness: { maxAgeSec: 60, swrSec: 0, sieSec: 0 },
     }, rootMsg.occurredAt, { contract: 'c1', grant: 'g1', fields: [] })
-    db.prepare(`INSERT INTO personal_obligations(id, owner, project, capability, entity, type, phase, revision, ticket, changed, read_id, data)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(obId, owner, 'P1', 'approvals', entity, 'approval', 'pending_me', 1, 1, rootMsg.occurredAt, readRes.id, obData)
+    store.openLoops.responsibilities.upsert({
+      id: obId, owner, project: 'P1', capability: 'approvals', entity, type: 'approval', phase: 'pending_me',
+      revision: 1, ticket: 1, changed: rootMsg.occurredAt, readId: readRes.id, data: obData,
+    })
     db.prepare(`INSERT INTO obligation_actions(owner, request_id, obligation, seq, epoch, phase, accepted_at, payload, business_ref, chat_scope, chat_version, chat_root)
       VALUES (?, ?, ?, 1, ?, 'pending_me', ?, ?, ?, NULL, NULL, NULL)`)
       .run(owner, reqId, obId, rootId, startedAt, JSON.stringify({ requestId: reqId, baseVersion: '1', action: 'snooze', until: { condition: 'reply', token: '0'.repeat(64) } }), obId)

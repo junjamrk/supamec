@@ -80,7 +80,7 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
     case ("PUT", "/api/policy/dials"):
       return (200, ["ok": true])
     case ("GET", "/api/policy/dials"):
-      return (200, ["resolved": ["sendMode": ["value": "default", "source": "override", "revision": 1], "initiative": ["value": 1, "source": "default", "revision": 0], "allowAuto60s": ["value": false, "source": "default", "revision": 0]], "dials": []])
+      return (200, ["resolved": ["autonomyLevel": ["value": "ask", "source": "override", "revision": 1], "initiative": ["value": 1, "source": "default", "revision": 0]], "dials": []])
     default:
       return (404, ["error": "unexpected \(method) \(path)"])
     }
@@ -257,9 +257,8 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
     return (200, [
       "mode": "outbound",
       "initiativeLevel": 1,
-      "configuredSendMode": "default",
-      "effectiveSendMode": "strict",
-      "sendModePromotionProgress": 0.4,
+      "configuredLevel": "ask",
+      "effectiveLevel": "draft",
       "redlineHits": ["untrusted_payload"],
       "loophole5TrustDowngrade": true,
       "circuitBreakerRemainingQuota": 5,
@@ -303,7 +302,7 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
     targetKind: "message",
     initiativeOverride: 2
   )
-  #expect(outRes.effectiveSendMode == "strict")
+  #expect(outRes.effectiveLevel == "draft")
   #expect(outRes.loophole5TrustDowngrade == true)
   #expect(outRes.redlineHits == ["untrusted_payload"])
   #expect(outRes.allowedWithoutApproval == false)
@@ -390,7 +389,7 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
 @MainActor
 @Test func presenceAndVoiceStoreStabilizesInMeetingViaHysteresisAndFailsClosedWithoutOptIn() async throws {
   let hysteresis = InMeetingHysteresisFilter(enterDebounceMs: 2_000, exitGraceMs: 10_000)
-  let transport = CoreApiTransport()
+  let transport = CoreConnection()
   let voiceStore = PresenceAndVoiceStore(
     transport: transport,
     voiceCaptureHook: NoopProcessTapCaptureHook(),

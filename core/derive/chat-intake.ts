@@ -78,6 +78,7 @@ export function requestOf(
     || memory.entityAliases.length > 0
     || memory.memories.length > 0
     || memory.activeRules.length > 0
+    || (memory.openLoops?.length ?? 0) > 0
   )
   return {
     purpose: 'classify',
@@ -109,6 +110,7 @@ export function requestOf(
           ...(memory.entityAliases.length ? { entityAliases: memory.entityAliases } : {}),
           ...(memory.memories.length ? { memories: memory.memories } : {}),
           ...(memory.activeRules.length ? { activeRules: memory.activeRules } : {}),
+          ...(memory.openLoops?.length ? { openLoops: memory.openLoops } : {}),
         },
       } : {}),
     }),

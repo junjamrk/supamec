@@ -219,8 +219,9 @@ public struct SuperAgentMeSidebar: View {
     .help("点击更换个人头像、昵称与助手形象")
   }
 
-  private func countFor(_ sec: SuperMeSection) -> Int {
+  private func countFor(_ sec: SuperMeSection) -> Int? {
     switch sec {
+    case .clues, .preferences: return nil
     case .pages: return memory.pages.count
     case .routines: return harness.routines.filter(\.enabled).count
     case .skills: return memory.skills.count + harness.specs.count
@@ -254,11 +255,13 @@ public struct SuperAgentMeSidebar: View {
             .lineLimit(1)
         }
         Spacer(minLength: 4)
-        Text(verbatim: "\(countFor(sec))")
-          .font(.system(size: 11, weight: .semibold, design: .monospaced))
-          .foregroundStyle(active ? Theme.agent : Theme.muted)
-          .padding(.horizontal, 6).frame(height: 19)
-          .background(active ? Color.white.opacity(0.85) : Color.black.opacity(0.04), in: Capsule())
+        if let count = countFor(sec) {
+          Text(verbatim: "\(count)")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundStyle(active ? Theme.agent : Theme.muted)
+            .padding(.horizontal, 6).frame(height: 19)
+            .background(active ? Color.white.opacity(0.85) : Color.black.opacity(0.04), in: Capsule())
+        }
       }
       .padding(.horizontal, 10)
       .frame(height: 46)
@@ -326,6 +329,10 @@ public struct SuperAgentMeStageView: View {
     ZStack {
       Group {
         switch store.meSection {
+        case .clues:
+          MeCluesView(connection: store.transport)
+        case .preferences:
+          MePreferencesView(connection: store.transport)
         case .pages:
           if let pid = store.selectedPageId, let pg = memory.pages.first(where: { $0.id == pid }) {
             LivePageDetailView(

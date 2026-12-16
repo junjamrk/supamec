@@ -119,7 +119,7 @@ export class Snoozes {
     if(!read || !(watch.cardBinding || watch.discoveryBinding))return
     return this.db.prepare(`SELECT o.id,o.data,o.phase,o.capability FROM personal_source_reads r
       JOIN private_evidence e ON e.read_id=r.id
-      JOIN personal_obligations o ON o.owner=r.owner AND o.project=r.project AND o.entity=r.entity_key AND o.capability=r.capability
+      JOIN responsibility_loops o ON o.owner=r.owner AND o.project=r.project AND o.entity=r.entity_key AND o.capability=r.capability
       JOIN private_evidence head ON head.read_id=o.read_id AND head.grant_digest=e.grant_digest AND head.contract=e.contract
       WHERE r.id=? AND r.owner=? AND r.project=? AND r.entity_key=? ORDER BY o.read_id DESC LIMIT 1`).get(read,watch.owner,watch.project,watch.entity)
   }

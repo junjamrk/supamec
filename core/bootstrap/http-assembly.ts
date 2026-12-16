@@ -18,7 +18,7 @@ import { scheduleBriefings, type UnifiedBriefingService } from '../notifications
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
-import type { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import type { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -32,6 +32,11 @@ import type { UnifiedToolPlane } from '../tools/registry.ts'
 import type { CardSource } from '../watch/card-source.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+import { hostTimeZone } from '../clock.ts'
+import { ConnectorSetupService } from '../connectors/setup-service.ts'
+import { eraseSourceEvents } from '../storage/source-erasure.ts'
+import { RemoteAccessService } from '../remote/service.ts'
+import type { RemoteDispatch } from '../remote/gateway.ts'
 
 export function assembleEngineHttpApi(params: {
   options: EngineOptions
@@ -46,6 +51,7 @@ export function assembleEngineHttpApi(params: {
   chief: ChiefAgent | undefined
   harness: HarnessEngine
   harnessTools: HarnessToolset
+  learning: import('../learning/service.ts').LearningService
   toolPlane: UnifiedToolPlane
   hookBus: HookBus
   runtimeRegistry: RuntimeRegistry
@@ -57,7 +63,7 @@ export function assembleEngineHttpApi(params: {
   policyGate: UnifiedPolicyGate
   routineScheduler: RoutineScheduler
   attentionEngine: AttentionEngine
-  ambientJudge: AmbientJudge
+  ambientEngagement: AmbientEngagement
   openLoops: UnifiedLoopLedger
   perceptionBridge?: PerceptionBridge
   evolutionService?: EvolutionService
@@ -84,6 +90,7 @@ export function assembleEngineHttpApi(params: {
     chief,
     harness,
     harnessTools,
+    learning,
     toolPlane,
     hookBus,
     runtimeRegistry,
@@ -95,7 +102,7 @@ export function assembleEngineHttpApi(params: {
     policyGate,
     routineScheduler,
     attentionEngine,
-    ambientJudge,
+    ambientEngagement,
     openLoops,
     perceptionBridge,
     evolutionService,
@@ -111,9 +118,33 @@ export function assembleEngineHttpApi(params: {
   } = params
 
   const webhookDeduplicator = new WebhookDeduplicator()
+  // The remote listener forwards into this API's own handler, which exists only once the API does.
+  let dispatchApi: RemoteDispatch | undefined
+  const remoteAccess = new RemoteAccessService({
+    db: store.rawDb,
+    owner: ownerForKnowledge,
+    ...(options.remote ? { config: options.remote } : {}),
+    ...(restricted?.token ? { ownerToken: restricted.token } : {}),
+    dispatch: (req, res) => {
+      if (dispatchApi) return dispatchApi(req, res)
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: 'Core is starting' }))
+    },
+    nowMs: () => options.clock.now().getTime(),
+  })
   const api = createApi(store, refs.sources, caps, options.clock, restricted, cards, refs.chats, refs.verifyBriefing, {
     owner: ownerForKnowledge,
+    remoteAccess,
     appMarket: options.appMarket,
+    ...(options.security?.vault ? { vault: options.security.vault } : {}),
+    connectorSetup: new ConnectorSetupService({
+      registry: packRegistry, activeConnectors: () => refs.activeConnectors,
+      eraseSource: source => {
+        const report = eraseSourceEvents(store.rawDb, source, { owner: ownerForKnowledge, loops: openLoops })
+        store.preferences.rebuild(ownerForKnowledge)
+        return report
+      },
+      ...(options.security?.vault ? { vault: options.security.vault } : {}),
+    }),
     ...(options.paths ? { paths: options.paths } : {}),
     ...(workspaceContextManager ? { workspaceContextManager } : {}),
     ...(options.modelRouter ? { modelRouter: options.modelRouter } : {}),
@@ -125,6 +156,7 @@ export function assembleEngineHttpApi(params: {
     chief,
     harness,
     harnessTools,
+    learning,
     toolRegistry: toolPlane,
     hookBus,
     runtimeRegistry,
@@ -139,7 +171,7 @@ export function assembleEngineHttpApi(params: {
     policyGate,
     routineScheduler,
     attentionEngine,
-    ambientJudge,
+    ambientEngagement,
     openLoops,
     ...(perceptionBridge ? { perceptionBridge } : {}),
     ...(evolutionService ? { evolutionService } : {}),
@@ -261,24 +293,8 @@ export function assembleEngineHttpApi(params: {
     timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
     streamSensitivity: config?.chief?.streamSensitivity,
   })
-  const origListen = api.listen.bind(api)
-  return {
-    ...api,
-    async listen(...args: Parameters<typeof origListen>): Promise<string> {
-      const baseUrl = await origListen(...args)
-      const mcpServerUrl = `${baseUrl.replace(/\/+$/u, '')}/mcp`
-      for (const adapter of runtimeRegistry.list()) {
-        const configurable = adapter as {
-          configureLoopbackMcpAndEgress?: (cfg: { mcpServerUrl?: string; egressBroker?: unknown }) => void
-        }
-        configurable.configureLoopbackMcpAndEgress?.({
-          mcpServerUrl,
-          ...(options.security?.egressBroker ? { egressBroker: options.security.egressBroker } : {}),
-        })
-      }
-      return baseUrl
-    },
-  }
+  dispatchApi = api.dispatch
+  return api
 }
 
 export async function startEngineBriefingsIfConfigured(params: {
@@ -310,7 +326,7 @@ export async function startEngineBriefingsIfConfigured(params: {
           owner: config.owner,
           now: nowDate,
           funnel,
-          timeZone: config.briefing?.timeZone ?? 'Asia/Shanghai',
+          timeZone: config.briefing?.timeZone ?? hostTimeZone(),
           attentionEngine,
         })
       } catch (err) {

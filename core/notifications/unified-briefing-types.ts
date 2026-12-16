@@ -7,6 +7,7 @@ import {
 } from '../proactivity/attention.ts'
 import { inferDigestSlot, type DigestSlot } from '../proactivity/engine.ts'
 import type { Store } from '../storage/store.ts'
+import { hostTimeZone } from '../clock.ts'
 
 export type BriefingScenarioTrigger =
   | 'morning_first_open'
@@ -183,7 +184,7 @@ export function detectBriefingScenarioTrigger(input: {
   lastActivityAtMs?: number | null
   recentMeetingEndedAtMs?: number | null
 }): BriefingScenarioTrigger | null {
-  const tz = input.timeZone ?? 'Asia/Shanghai'
+  const tz = input.timeZone ?? hostTimeZone()
   if (
     input.recentMeetingEndedAtMs != null &&
     input.nowMs >= input.recentMeetingEndedAtMs &&

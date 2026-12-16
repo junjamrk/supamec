@@ -25,7 +25,7 @@ import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import type { CheckedWatchSource, PersonalAgent } from '../personal/agent.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
-import type { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import type { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
 import { evaluateProactiveTrigger, type DeferredAgencyCoordinator } from '../proactivity/engine.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
@@ -71,7 +71,7 @@ function createEmptyActiveRefs(): EngineActiveRefs {
     activePolicyGate: undefined,
     activeRoutineScheduler: undefined,
     activeAttentionEngine: undefined,
-    activeAmbientJudge: undefined,
+    activeAmbientEngagement: undefined,
     activeBriefingService: undefined,
     activeSkillLoader: undefined,
     activeMcpClientHub: undefined,
@@ -304,7 +304,7 @@ export function createEngine(options: EngineOptions) {
         deferredAgency,
         routineScheduler,
         attentionEngine,
-        ambientJudge,
+        ambientEngagement,
         briefingService,
       } = proactivity
 
@@ -316,7 +316,7 @@ export function createEngine(options: EngineOptions) {
       active.activeDelegationCoordinator = proactivity.delegationCoordinator
       active.activeRoutineScheduler = routineScheduler
       active.activeAttentionEngine = attentionEngine
-      active.activeAmbientJudge = ambientJudge
+      active.activeAmbientEngagement = ambientEngagement
       active.activeBriefingService = briefingService
 
       const { specSync, tempAgentsDir, seeded } = wireAgentSpecSync({
@@ -452,7 +452,6 @@ export function createEngine(options: EngineOptions) {
         skillLoader,
         ...(options.skills?.userSkillsDir ? { skillsDir: options.skills.userSkillsDir } : {}),
         ...(triageChatModel ? { triageDistill: { model: triageChatModel } } : {}),
-        ...(triageChatModel ?? config?.chief?.model ? { replayModelPort: triageChatModel ?? config?.chief?.model } : {}),
         nowMs: () => options.clock.now().getTime(),
       })
       store.context.services.evolutionService = evolutionService
@@ -486,7 +485,7 @@ export function createEngine(options: EngineOptions) {
         }
       })
 
-      const { harness, chief, harnessTools } = wireHarnessAndChief({
+      const { harness, chief, harnessTools, learning } = wireHarnessAndChief({
         options,
         config,
         store,
@@ -607,6 +606,7 @@ export function createEngine(options: EngineOptions) {
         chief,
         harness,
         harnessTools,
+        learning,
         toolPlane,
         hookBus,
         runtimeRegistry,
@@ -618,7 +618,7 @@ export function createEngine(options: EngineOptions) {
         policyGate,
         routineScheduler,
         attentionEngine,
-        ambientJudge,
+        ambientEngagement,
         openLoops,
         perceptionBridge: proactivity.perceptionBridge,
         evolutionService,
@@ -734,7 +734,7 @@ export function createEngine(options: EngineOptions) {
     policyGate(): UnifiedPolicyGate | undefined { return active.activePolicyGate },
     routineScheduler(): RoutineScheduler | undefined { return active.activeRoutineScheduler },
     attentionEngine(): AttentionEngine | undefined { return active.activeAttentionEngine },
-    ambientJudge(): AmbientJudge | undefined { return active.activeAmbientJudge },
+    ambientEngagement(): AmbientEngagement | undefined { return active.activeAmbientEngagement },
     briefingService(): UnifiedBriefingService | undefined { return active.activeBriefingService },
     skillLoader(): SkillLoader | undefined { return active.activeSkillLoader },
     mcpClientHub(): McpClientHub | undefined { return active.activeMcpClientHub },

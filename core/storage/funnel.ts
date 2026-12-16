@@ -99,9 +99,13 @@ export class FunnelStore {
   private readonly db: DatabaseSync
   private readonly loops: UnifiedLoopLedger
 
-  constructor(db: DatabaseSync, loops: UnifiedLoopLedger) {
+  private readonly rankFor: ((owner: string) => (candidate: { sender: string | null, stream: string }) => number) | undefined
+
+  /** `rankFor` orders candidates within a tier by learned preference (the preference view). */
+  constructor(db: DatabaseSync, loops: UnifiedLoopLedger, rankFor?: (owner: string) => (candidate: { sender: string | null, stream: string }) => number) {
     this.db = db
     this.loops = loops
+    this.rankFor = rankFor
   }
 
   private hasTable(tableName: string): boolean {
@@ -246,7 +250,11 @@ export class FunnelStore {
       .map(r => this.mapCandidateLoop(r))
       .filter(c => (!opts.state || c.state === opts.state) && (!opts.tier || c.tier === opts.tier))
     const tierOrder: Record<Exclude<FunnelTier, 'L0'>, number> = { L1: 1, L2: 2, L3: 3 }
-    rows.sort((a, b) => (tierOrder[a.tier] ?? 9) - (tierOrder[b.tier] ?? 9) || b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+    const rank = this.rankFor?.(owner) ?? (() => 0)
+    const score = new Map(rows.map(c => [c.id, rank(c)]))
+    rows.sort((a, b) => (tierOrder[a.tier] ?? 9) - (tierOrder[b.tier] ?? 9)
+      || (score.get(b.id) ?? 0) - (score.get(a.id) ?? 0)
+      || b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
     return rows.slice(0, limit)
   }
 

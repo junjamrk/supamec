@@ -1,5 +1,5 @@
 import { detectL4OrSecretLeak } from '../memfs.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import { estimateTokens } from '../../model/tokens.ts'
 import { computeLexicalJaccard } from './signals-and-delta.ts'
 

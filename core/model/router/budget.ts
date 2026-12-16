@@ -1,6 +1,6 @@
 import {
   type BudgetLimits,
-  GatewayBudgetError,
+  ModelBudgetError,
   type ModelBudgetSnapshot,
 } from './types.ts'
 
@@ -44,21 +44,21 @@ export class RouterBudgetTracker {
   check(runId = 'default', limits: BudgetLimits = this.defaultLimits) {
     this.roll()
     if (this.calls >= limits.maxCalls) {
-      throw new GatewayBudgetError(`Daily model call limit reached (${limits.maxCalls})`)
+      throw new ModelBudgetError(`Daily model call limit reached (${limits.maxCalls})`)
     }
     if (this.tokens >= limits.maxTokens) {
-      throw new GatewayBudgetError(`Daily model token limit reached (${limits.maxTokens})`)
+      throw new ModelBudgetError(`Daily model token limit reached (${limits.maxTokens})`)
     }
     if (Number.isFinite(limits.maxCostUsd) && this.costUsd >= limits.maxCostUsd) {
-      throw new GatewayBudgetError(`Daily model cost limit reached ($${limits.maxCostUsd.toFixed(4)})`)
+      throw new ModelBudgetError(`Daily model cost limit reached ($${limits.maxCostUsd.toFixed(4)})`)
     }
     const run = this.runs.get(runId)
     if (run) {
       if (Number.isFinite(limits.maxRunTokens) && run.tokens >= limits.maxRunTokens) {
-        throw new GatewayBudgetError(`Run '${runId}' token budget exceeded (${limits.maxRunTokens})`)
+        throw new ModelBudgetError(`Run '${runId}' token budget exceeded (${limits.maxRunTokens})`)
       }
       if (Number.isFinite(limits.maxRunCostUsd) && run.costUsd >= limits.maxRunCostUsd) {
-        throw new GatewayBudgetError(`Run '${runId}' cost budget exceeded ($${limits.maxRunCostUsd.toFixed(4)})`)
+        throw new ModelBudgetError(`Run '${runId}' cost budget exceeded ($${limits.maxRunCostUsd.toFixed(4)})`)
       }
     }
   }

@@ -15,7 +15,7 @@ import {
   EvolutionService,
 } from '../knowledge/evolution/index.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { Store } from '../storage/store.ts'
 import { runHarness2ProposeProbeCompose } from '../tools/eval/eval-harness-v3.ts'
 
@@ -422,7 +422,8 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
     const seededRuns = [
       {
         runId: 'struggle_1',
-        satisfied: false,
+        completed: true,
+        verdict: 'failed',
         outcome: 'failed',
         latencyMs: 3_400,
         goal: 'Audit canary rollout metrics for payment-gateway',
@@ -430,7 +431,8 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
       },
       {
         runId: 'struggle_2',
-        satisfied: false,
+        completed: true,
+        verdict: 'failed',
         outcome: 'failed',
         latencyMs: 2_900,
         goal: 'Audit canary rollout metrics for checkout-worker',
@@ -438,7 +440,8 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
       },
       {
         runId: 'struggle_3',
-        satisfied: true,
+        completed: true,
+        verdict: 'verified',
         outcome: 'success',
         latencyMs: 420,
         goal: 'Audit canary rollout metrics for order-service',
@@ -615,7 +618,6 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
       dualBrain: router.dualBrain,
       memoryRouter: router,
       skillsDir,
-      replayModelPort: harness2Model,
       nowMs: () => clock.now().getTime() + 15_000,
     })
     store.context.services.evolutionService = evo

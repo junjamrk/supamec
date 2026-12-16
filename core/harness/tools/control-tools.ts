@@ -68,7 +68,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
         forkUpToSeq: input.forkUpToSeq,
         taintTags: input.taintTags,
         maxSensitivity: input.maxSensitivity,
-        sendMode: input.sendMode,
+        autonomy: input.autonomy,
         budgetTokens: input.budgetTokens,
         summary: input.summary,
         prompt: input.prompt,

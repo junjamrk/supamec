@@ -41,7 +41,7 @@ struct MeSkillsView: View {
   @State var specDefaultCwd: String = ""
   @State var specWorkspacePermission: String = "read_only"
   @State var specMemoryScope: String = "run"
-  @State var specSendMode: String = "default"
+  @State var specAutonomy: String = "ask"
   @State var specBudgetTokens: String = ""
   @State var specBudgetTurns: String = ""
   @State var specBudgetTimeoutMs: String = ""

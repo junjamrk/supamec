@@ -37,7 +37,7 @@ export interface EngineAutoSendConnectorDeps {
 }
 
 /**
- * Channel-agnostic `auto-silent` outbound connector router:
+ * Channel-agnostic auto-send (`auto_undo` / `silent_auto`) outbound connector router:
  * - Fail-closed dry-run when `observeOnly: true`.
  * - Explicit `autoSendConnector` override if provided.
  * - Delegates through `OutboundChannelRouter` default auto / risk-auto writers when registered.
@@ -279,6 +279,7 @@ export function initializeRuntimeConnectors(
             db: store.rawDb,
             persistence: store.rawDb,
             clock: options.clock,
+            ...(options.security?.vault ? { vault: options.security.vault } : {}),
           })
           runtimeConnectors[connEntry.id] = created
           packConnectorRetirement.set(created, stop => packRegistry.onRetired(pack, stop))

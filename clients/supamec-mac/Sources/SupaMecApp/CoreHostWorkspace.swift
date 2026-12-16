@@ -5,13 +5,10 @@ import CryptoKit
 import SupaMecClient
 import UserNotifications
 import Combine
+import SupaMecAPI
 
 @MainActor
 final class CoreHostWorkspace {
-  nonisolated static var connectionError: NSError {
-    NSError(domain: "SupaMecMac", code: 1, userInfo: [NSLocalizedDescriptionKey:
-      "请在 Core 的账号配置中启用消息通道会话。"])
-  }
   let store: Inbox
   private let domain: String
   private let temporary: Bool
@@ -24,7 +21,7 @@ final class CoreHostWorkspace {
   private var notificationTracker: NotificationAuthorizationTracker?
 
   convenience init(url: URL, token: String, temporary: Bool = false) throws {
-    let api = try CoreReadClient(baseURL: url, token: token)
+    let api = try CoreClient(baseURL: url, token: token)
     let profile = SHA256.hash(data: Data((url.absoluteString + "\n" + token).utf8))
       .map { String(format: "%02x", $0) }.joined()
     let owner = Identity(label: DesktopPreferences.shared.text("我", "Me"), icon: "me")
@@ -89,7 +86,7 @@ final class CoreHostWorkspace {
     accountRefresh=Task { [weak self] in
       while !Task.isCancelled {
         guard let self,let feed=store.accountFeed else { return }
-        if store.identity=="me" && !store.contacts {
+        if store.identity=="me" {
           await feed.directory()
           guard !Task.isCancelled else { return }
           if let details=store.details,store.isAccountRoom(details.id),!store.accountRooms.contains(where:{$0.id==details.id}) { store.details=nil }
@@ -110,7 +107,7 @@ final class CoreHostWorkspace {
     let location = profile == nil ? FileManager.default.temporaryDirectory :
       FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     let attachments = DesktopMigration.workspaceAttachments(for: workspaceID, under: location)
-    store = Inbox(demo: demo, api: AccountControls(), defaults: defaults,
+    store = Inbox(demo: demo, defaults: defaults,
                   localDisplayName: DesktopPreferences.shared.text("我", "Me"), attachmentDirectory: attachments)
     store.personalInbox = reader
   }
@@ -139,14 +136,12 @@ final class CoreHostWorkspace {
   func openReceipt(_ info: [AnyHashable: Any]) async -> Bool {
     guard info["workspace"] as? String == domain, let id = info["receipt"] as? String,
           let decision = info["decision"] as? Int, let link = PersonalReceiptLink(id:id, decisionID:decision),
-          let reader = store.personalInbox, !store.live else { return false }
-    let identity = store.identity, room = store.selected, contacts = store.contacts
+          let reader = store.personalInbox else { return false }
+    let identity = store.identity, room = store.selected
     return await reader.openReceipt(link) { [weak self] in
-      guard let self, !store.live, store.personalInbox === reader,
-            store.identity == identity, store.selected == room, store.contacts == contacts else { return false }
-      if store.sheet { store.closeSheet() }
+      guard let self, store.personalInbox === reader,
+            store.identity == identity, store.selected == room else { return false }
       if store.identity != "me" { store.selectIdentity("me") }
-      store.contacts = false
       store.openReminders()
       return store.remindersOpen
     }
@@ -185,7 +180,6 @@ struct DeskHostOverlays: View {
 
   private func openDesk(_ sub: DeskSubView) {
     superAgent.route = .normal
-    inbox.contacts = false
     if inbox.identity != "me" { inbox.selectIdentity("me") }
     desk.subView = sub
     inbox.openReminders(ledger: true)
@@ -193,7 +187,6 @@ struct DeskHostOverlays: View {
 
   private func openChief() {
     superAgent.route = .normal
-    inbox.contacts = false
     if inbox.identity != "me" { inbox.selectIdentity("me") }
     inbox.openReminders(ledger: false)
   }
@@ -233,20 +226,13 @@ struct DeskHostOverlays: View {
     .frame(width: 0, height: 0)
     .opacity(0)
     .accessibilityHidden(true)
-    .onReceive(NotificationCenter.default.publisher(for: .supamecOpenSettings)) { _ in
-      DesktopSettingsPresentation.shared.close()
-      superAgent.openSettings(tab: .general)
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .supamecOpenAbout)) { _ in
-      DesktopSettingsPresentation.shared.close()
-      superAgent.openSettings(tab: .about)
-    }
     .sheet(isPresented: $desk.paletteOpen) {
       ChiefPaletteSheet(inbox: reader, onNavigateDesk: openDesk, onNavigateChief: openChief)
     }
     .sheet(isPresented: $desk.walSheetOpen) {
       DeskWalLogSheet(inbox: reader)
     }
+    .supamecOnboarding(superAgent.onboarding)
   }
 }
 
@@ -340,7 +326,6 @@ struct SuperAgentStageHost<NormalStage: View>: View {
   private func openDeskEpisode(_ epId: String?, sub: DeskSubView) {
     withAnimation(motion) {
       superAgent.route = .normal
-      inbox.contacts = false
       if inbox.identity != "me" { inbox.selectIdentity("me") }
       if let epId { reader.desk.selectedId = epId }
       reader.desk.subView = sub
@@ -378,6 +363,7 @@ struct SuperAgentStageHost<NormalStage: View>: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .overlay(alignment: .top) { ModelSetupBanner(onboarding: superAgent.onboarding) }
     .animation(motion, value: superAgent.route)
   }
 }
@@ -421,10 +407,19 @@ struct SuperAgentModalHost: View {
             strictHideOnResign: inbox.strictHideOnResign,
             coreURL: reader.coreURLString,
             accountID: inbox.accountFeed?.account,
-            versionLabel: "0.4.0 (\(prefs.buildNumber))",
+            versionLabel: "\(prefs.installedVersion) (\(prefs.buildNumber))",
             onToggleNotifications: { on in Task { await prefs.setNotifications(on) } },
             onToggleStrictHide: { inbox.toggleStrictHideOnResign() },
-            onResetDemo: { desk.resetOverlays() }
+            onResetDemo: { desk.resetOverlays() },
+            notificationsBlocked: prefs.notificationsBlocked,
+            onOpenNotificationSettings: { prefs.openNotificationSettings() },
+            openAtLogin: Binding(get: { prefs.openAtLogin }, set: { prefs.setLoginItem($0) }),
+            openAtLoginNeedsApproval: prefs.loginItemNeedsApproval,
+            onApproveLoginItem: { prefs.approveLoginItem() },
+            downloadFolder: (prefs.downloadDirectory.path as NSString).abbreviatingWithTildeInPath,
+            onChooseDownloadFolder: { prefs.chooseDirectory(in: NSApp.keyWindow) },
+            errorMessage: prefs.error,
+            about: AnyView(DesktopAboutView(preferences: prefs))
           ),
           onClose: { superAgent.settingsOpen = false }
         )
@@ -486,6 +481,14 @@ struct SuperAgentModalHost: View {
         }
       }
       .padding(.bottom, 22)
+    }
+    .task(id: superAgent.settingsOpen) {
+      guard superAgent.settingsOpen else { return }
+      prefs.error = nil
+      await prefs.refreshSystemState()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if superAgent.settingsOpen { Task { await prefs.refreshSystemState() } }
     }
     .animation(motion, value: superAgent.settingsOpen)
     .animation(motion, value: superAgent.profileOpen)

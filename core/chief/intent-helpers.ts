@@ -251,7 +251,7 @@ export function emitChiefPostTurnSignals(params: {
       ...(parameterizedSteps.length > 0 ? { steps: parameterizedSteps } : {}),
       ...(params.failedCallsAndFixes.length > 0 ? { failedCallsAndFixes: params.failedCallsAndFixes } : {}),
       outcome: outcomeValue,
-      satisfied: outcomeValue === 'success',
+      completed: outcomeValue === 'success',
       summary: validatedAnswer.slice(0, 300),
     },
   })

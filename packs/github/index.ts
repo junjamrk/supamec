@@ -15,12 +15,17 @@ import {
   type ProjectedObligation,
   type ResponsibilityFact,
   runSandboxedCommand,
+  type SecretVault,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
   WebhookDeduplicator,
 } from '../../core/sdk/index.ts'
 import { createGitForgeChannelWriters, enhanceForgeChannelWriters, type GitForgeTransport } from '../coding/index.ts'
 import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
+import { GitHubReadConnector } from './connector.ts'
+import { createGitHubRest, resolveGitHubToken } from './rest.ts'
+
+export { GitHubReadConnector, githubStreamRef } from './connector.ts'
 
 export interface GitHubIssueOrPrItem {
   kind: 'pull_request' | 'issue'
@@ -697,7 +702,24 @@ export function createGitHubPack(opts?: {
         }),
       },
     ],
-    connectors: [],
+    connectors: [
+      {
+        id: 'github-read',
+        displayName: 'GitHub (read-only)',
+        kind: 'forge',
+        create(createOpts) {
+          const vault = createOpts.vault as SecretVault | undefined
+          const repositories = Array.isArray(createOpts.repositories)
+            ? createOpts.repositories.filter((r): r is string => typeof r === 'string')
+            : opts?.repositories ?? []
+          return new GitHubReadConnector({
+            rest: createGitHubRest({ token: () => resolveGitHubToken(vault) }),
+            clock: createOpts.clock as Clock,
+            repositories,
+          })
+        },
+      },
+    ],
     tools: createGitHubPackTools(opts?.capabilityTransport),
     agentPresets: [
       {
@@ -711,7 +733,7 @@ export function createGitHubPack(opts?: {
         workspaceMode: 'inherit',
         workspacePermission: 'read_only',
         memoryScope: 'work',
-        sendMode: 'strict',
+        autonomy: 'observe',
         effort: 'medium',
         systemPrompt: 'Track GitHub PR review requests and issue assignments, keeping all writes behind R3 approval.',
         tools: ['github_pr_status', 'github_issue_list', 'repo_search', 'file_read'],

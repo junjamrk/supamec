@@ -1,12 +1,14 @@
 import AppKit
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 @Test func receiptHintsHandleSplitFramesHeartbeatsAndBoundSize() throws {
-  var parser = InboxEventParser()
+  var parser = SSEParser(maxFrameBytes: 4096)
   let bytes = ": ping\r\n\r\nevent: ready\r\ndata: {}\r\n\r\nevent: unknown\ndata: {}\n\nevent: inbox.changed\ndata: {}\n\n"
-  #expect(try bytes.utf8.compactMap { try parser.consume($0) } == [true,false])
-  #expect(throws:CoreReadError.badResponse) {
+  let names = try bytes.utf8.compactMap { try parser.consume($0) }.map { $0.name }
+  #expect(names == ["ready", "unknown", "inbox.changed"])
+  #expect(throws: SSEParser.Failure.frameTooLarge) {
     for _ in 0...4096 { _ = try parser.consume(65) }
   }
 }
@@ -51,7 +53,7 @@ private final class ReceiptPages: URLProtocol, @unchecked Sendable {
   func open(_ port: Int) throws -> (CoreInbox,LiveInbox) {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.protocolClasses = [ReceiptPages.self]
-    let reader = CoreInbox(client:try CoreReadClient(baseURL:URL(string:"http://127.0.0.1:\(port)")!,token:"sample",configuration:cfg))
+    let reader = CoreInbox(client:try CoreClient(baseURL:URL(string:"http://127.0.0.1:\(port)")!,token:"sample",configuration:cfg))
     return (reader,LiveInbox(inbox:reader,defaults:defaults) { announced.append($0.decisionID) })
   }
   let (initial,first) = try open(21801)
@@ -75,7 +77,7 @@ private final class ReceiptPages: URLProtocol, @unchecked Sendable {
   defer { defaults.removePersistentDomain(forName:domain) }
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [ReceiptPages.self]
-  let reader = CoreInbox(client:try CoreReadClient(baseURL:URL(string:"http://127.0.0.1:21802")!,token:"sample",configuration:cfg))
+  let reader = CoreInbox(client:try CoreClient(baseURL:URL(string:"http://127.0.0.1:21802")!,token:"sample",configuration:cfg))
   defaults.set(ReceiptPages.id(1),forKey:"v2.lastReceipt")
   var attempts: [Int] = [], accepted: [Int] = [], failOnce = true
   let sync = LiveInbox(inbox:reader,defaults:defaults) { link in

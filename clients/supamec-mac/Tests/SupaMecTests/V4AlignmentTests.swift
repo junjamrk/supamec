@@ -2,6 +2,7 @@ import AppKit
 import Testing
 import UserNotifications
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class V4MockCoreProtocol: URLProtocol, @unchecked Sendable {
   struct RecordedCall {
@@ -85,10 +86,10 @@ private func makeV4TempDir() throws -> URL {
   return url
 }
 
-private func makeMockClient(port: Int) throws -> CoreReadClient {
+private func makeMockClient(port: Int) throws -> CoreClient {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [V4MockCoreProtocol.self]
-  return try CoreReadClient(
+  return try CoreClient(
     baseURL: URL(string: "http://127.0.0.1:\(port)")!,
     token: "v4-test-token",
     configuration: cfg
@@ -187,7 +188,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
     "defaultCwd": "/tmp/repo",
     "workspacePermission": "read_only",
     "memoryScope": "run",
-    "sendMode": "auto-60s",
+    "autonomy": "auto_undo",
     "budget": ["maxTokens": 50000, "maxTurns": 8, "timeoutMs": 120000, "maxCostUsd": 1.25],
     "tools": ["read_file", "grep"],
     "toolsDeny": ["bash"],
@@ -245,7 +246,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
     defaultCwd: "/tmp/repo",
     workspacePermission: "read_only",
     memoryScope: "run",
-    sendMode: "auto-60s",
+    autonomy: "auto_undo",
     budget: AgentSpecBudget(maxTokens: 50000, maxTurns: 8, timeoutMs: 120000, maxCostUsd: 1.25),
     tools: ["read_file", "grep"],
     toolsDeny: ["bash"],
@@ -259,9 +260,10 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
   #expect(SuperAgentSpec.clampedMaxSensitivity("l4", forRuntime: "internal:chief") == "l4")
   #expect(SuperAgentSpec.clampedMaxSensitivity("unknown", forRuntime: "internal:chief") == "unknown")
   #expect(SuperAgentSpec.normalizedWorkspaceMode("isolated") == "worktree")
-  #expect(SuperAgentSpec.normalizedSendMode("confirm") == "default")
-  #expect(SuperAgentSpec.normalizedSendMode("never") == "strict")
-  #expect(SuperAgentSpec.normalizedSendMode("auto_60s") == "auto-60s")
+  #expect(SuperAgentSpec.normalizedAutonomy("confirm") == "ask")
+  #expect(SuperAgentSpec.normalizedAutonomy("never") == "observe")
+  #expect(SuperAgentSpec.normalizedAutonomy("auto_60s") == "auto_undo")
+  #expect(SuperAgentSpec.normalizedAutonomy("silent_auto") == "silent_auto")
 
   // First saveSpec (not yet in store.harness.specs) -> POST
   #expect(store.harness.saveSpec(spec))
@@ -314,7 +316,8 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
   #expect((lastPatch["workspace_mode"] as? String) == "worktree")
   #expect((lastPatch["workspace_permission"] as? String) == "read_only")
   #expect((lastPatch["memory_scope"] as? String) == "run")
-  #expect((lastPatch["send_mode"] as? String) == "auto-60s")
+  #expect((lastPatch["autonomy"] as? String) == "auto_undo")
+  #expect(lastPatch["send_mode"] == nil)
   #expect((lastPatch["daily_checkins"] as? Bool) == true)
   let egressJSON = try #require(lastPatch["egress"] as? [String: Any])
   #expect((egressJSON["allowedDomains"] as? [String]) == ["api.github.com"])
@@ -458,7 +461,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
     ("stopped", .stopped),
   ] {
     let json = #"{"sessionId":"hs_\#(raw)","runId":"run_sse_1","state":"\#(raw)"}"#
-    let decoded = try decoder.decode(HarnessSession.self, from: Data(json.utf8))
+    let decoded = try decoder.decode(SupaMecClient.HarnessSession.self, from: Data(json.utf8))
     #expect(decoded.state == expected)
     #expect(decoded.state != .running)
   }
@@ -486,7 +489,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
 }
 
 @MainActor
-@Test func r7Auto60sVisibleAtInitiativeDialsOpenLoopsMorningNoteAndProposals() async throws {
+@Test func r7AutoUndoVisibleAtInitiativeDialsOpenLoopsMorningNoteAndProposals() async throws {
   let root = try makeV4TempDir()
   defer { try? FileManager.default.removeItem(at: root) }
 
@@ -515,9 +518,8 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
     case ("GET", "/api/policy/dials"):
       return V4MockCoreProtocol.json(200, [
         "resolved": [
-          "sendMode": ["value": "auto-60s", "source": "owner", "revision": 2],
+          "autonomyLevel": ["value": "auto_undo", "source": "owner", "revision": 2],
           "initiative": ["value": currentInitiative, "source": "channel:feishu", "revision": 3],
-          "allowAuto60s": ["value": true, "source": "owner", "revision": 1],
         ],
         "dials": [],
       ])
@@ -532,7 +534,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
             "category": "chat", "priority": "P1", "disposition": "ledger", "state": "pending_me",
             "dueAt": NSNull(), "pendingSince": NSNull(), "freshness": "FRESH", "itemCount": 2,
             "items": [], "entityKey": "ref:feishu/t/conversation/conv_a",
-            "sendMode": "auto-60s", "intentKey": "k_auto_1",
+            "autonomy": "auto_undo", "intentKey": "k_auto_1",
           ],
           [
             "id": "card_1_dup", "stream": "feishu", "title": "Conv A Duplicate", "project": "p1",
@@ -562,10 +564,10 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
             "learning_proposals": [
               [
                 "id": "prop_1",
-                "kind": "send_mode_promotion",
+                "kind": "initiative_demotion",
                 "scopeKey": "channel:feishu",
-                "title": "升级自动60s",
-                "summary": "连续 5 次未修改直接放行",
+                "title": "降级主动性",
+                "summary": "连续 3 次明确拒绝",
                 "status": "pending",
               ],
             ],
@@ -579,18 +581,18 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
         "proposals": [
           [
             "id": "prop_1",
-            "kind": "send_mode_promotion",
+            "kind": "initiative_demotion",
             "scopeKey": "channel:feishu",
-            "title": "升级自动60s",
-            "summary": "连续 5 次未修改直接放行",
+            "title": "降级主动性",
+            "summary": "连续 3 次明确拒绝",
             "status": "pending",
           ],
           [
             "id": "prop_2",
-            "kind": "person_merge",
-            "scopeKey": "owner",
-            "title": "合并联系人",
-            "summary": "合并同邮箱别名",
+            "kind": "skill_promote",
+            "scopeKey": "skill:weekly-report",
+            "title": "升级技能",
+            "summary": "周报技能连续通过回放",
             "status": "pending",
           ],
         ],
@@ -632,12 +634,12 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
   await desk.refreshSuperAgent()
   #expect(desk.activeOpenLoopCards.count == 1)
   #expect(desk.activeOpenLoopCards.first?.id == "card_1")
-  #expect(desk.activeOpenLoopCards.first?.isAuto60sCard == true)
+  #expect(desk.activeOpenLoopCards.first?.isAutoUndoCard == true)
   #expect(desk.openLoops.count == 1)
   #expect(desk.morningNote?.dreamId == "dream_1")
   #expect(desk.proposals.count == 2)
-  #expect(desk.proposals[0].kind == .sendModePromotion)
-  #expect(desk.proposals[1].kind == .personMerge)
+  #expect(desk.proposals[0].kind == .initiativeDemotion)
+  #expect(desk.proposals[1].kind == .skillPromote)
 
   #expect(await desk.keepMorningNote())
   #expect(desk.morningNote?.status == "kept")
@@ -990,7 +992,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
   #expect(desk.overlay.chiefMessages.last?.id == "pt_2")
   #expect(desk.chiefUnread == true)
 
-  // 6) AgentSpec enabled parity + mcpServers / triggers parsing & formatting + normalizedSendMode preservation
+  // 6) AgentSpec enabled parity + mcpServers / triggers parsing & formatting + normalizedAutonomy mapping
   let decodedDisabled = try JSONDecoder().decode(
     SuperAgentSpec.self,
     from: Data(#"{"specId":"spec_dis","name":"disabled-agent","role":"reviewer","runtimeId":"local:claude","enabled":false}"#.utf8)
@@ -1026,7 +1028,7 @@ private func makeMockClient(port: Int) throws -> CoreReadClient {
   let parsedTriggers = HarnessCockpitStore.parseTriggersInput("cron:0 9 * * 1-5, event:voice.transcript.ready")
   #expect(parsedTriggers.count == 2)
   #expect(HarnessCockpitStore.formatTriggersInput(parsedTriggers) == "cron:0 9 * * 1-5, event:voice.transcript.ready")
-  #expect(SuperAgentSpec.normalizedSendMode("auto_60s") == "auto-60s")
+  #expect(SuperAgentSpec.normalizedAutonomy("auto_60s") == "auto_undo")
 
   // 7) Voice ingest canonical schema & VoiceCaptureHook -> chunk -> transcript forwarding
   let voiceHook = NoopProcessTapCaptureHook(availability: .available(osVersion: "14.2.0"))

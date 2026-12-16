@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
-import { normalizeDraftEditedPayload } from '../signals.ts'
+import type { ChatModelPort } from '../../ports.ts'
+import { isVerifiedTrajectory, normalizeDraftEditedPayload } from '../signals.ts'
 import type { BrainKind } from '../trust.ts'
 import {
   EXPEL_INITIAL_SCORE,
@@ -9,11 +9,7 @@ import {
   type ReflectorInputBundle,
 } from './schemas.ts'
 import { formatLineAnchor } from './signals-and-delta.ts'
-import {
-  isNonSemanticPatternId,
-  normalizeTrajectoryPatternSlug,
-  slugifySkillName,
-} from './skill-distiller.ts'
+import { isNonSemanticPatternId, normalizeTrajectoryPatternSlug, slugifySkillName } from './pattern-slug.ts'
 import { analyzeDraftEditDiff } from './style-learner.ts'
 
 function resolveVerbalCorrectionSlug(brain: BrainKind, p: Record<string, unknown>): { slug: string, sectionHeading: string } {
@@ -148,9 +144,8 @@ export function reflectSignalsDeterministically(
         })
       }
     } else if (sigKind === 'harness_trajectory') {
-      const satisfied = p.satisfied === true || p.outcome === 'satisfied' || p.outcome === 'success'
       const summaryText = String(p.summary ?? p.goal ?? '').trim()
-      if (satisfied && summaryText) {
+      if (isVerifiedTrajectory(p) && summaryText) {
         const patternSlug = normalizeTrajectoryPatternSlug({
           patternSlug: p.patternSlug,
           taskPattern: p.taskPattern,
@@ -207,7 +202,11 @@ export async function reflectWithModelToDeltas(opts: {
   existingPages: ReadonlyArray<{ slug: string, title: string, trustTag: string, compiledTruth: string }>
   maxDeltas?: number
   timeoutMs?: number
-}): Promise<{ deltas: AceDeltaOperation[], legacyPages?: Array<{ slug: string, title?: string, compiledTruth?: string, timelineEntry?: string, wikilinks?: string[] }> }> {
+}): Promise<{
+  deltas: AceDeltaOperation[]
+  source: 'model' | 'deterministic_fallback'
+  legacyPages?: Array<{ slug: string, title?: string, compiledTruth?: string, timelineEntry?: string, wikilinks?: string[] }>
+}> {
   const isPrivate = opts.bundle.brain === 'private'
   const maxDeltas = Math.max(1, Math.min(24, opts.maxDeltas ?? 10))
   const instructions = [
@@ -260,18 +259,30 @@ export async function reflectWithModelToDeltas(opts: {
     openWorkItems: opts.bundle.openCandidates,
   })
 
-  const response = await opts.modelPort.turn({
-    instructions,
-    messages: [{ role: 'user', content: `Reflect and emit atomic ACE deltas:\n${payload}` }],
-    tools: [],
-    sensitivity: isPrivate ? 'l4' : 'normal',
-    timeoutMs: Math.max(5_000, opts.timeoutMs ?? 45_000),
+  // An unavailable or unparseable model must not silently stop learning: the deterministic
+  // reflector covers the same signals without any model at all.
+  const fallback = () => ({
+    deltas: reflectSignalsDeterministically(opts.bundle, { maxDeltas }),
+    source: 'deterministic_fallback' as const,
   })
+
+  let response: Awaited<ReturnType<ChatModelPort['turn']>>
+  try {
+    response = await opts.modelPort.turn({
+      instructions,
+      messages: [{ role: 'user', content: `Reflect and emit atomic ACE deltas:\n${payload}` }],
+      tools: [],
+      sensitivity: isPrivate ? 'l4' : 'normal',
+      timeoutMs: Math.max(5_000, opts.timeoutMs ?? 45_000),
+    })
+  } catch {
+    return fallback()
+  }
 
   const rawJson = extractJsonObjectSafe(response.text)
   const parsedDeltas = aceReflectorOutputSchema.safeParse(rawJson)
   if (parsedDeltas.success) {
-    return { deltas: parsedDeltas.data.deltas.slice(0, maxDeltas) }
+    return { deltas: parsedDeltas.data.deltas.slice(0, maxDeltas), source: 'model' }
   }
 
   // Backward compat if a legacy LLM or mock emits {"pages":[...]}
@@ -286,8 +297,8 @@ export async function reflectWithModelToDeltas(opts: {
   })
   const parsedLegacy = legacySchema.safeParse(rawJson)
   if (parsedLegacy.success) {
-    return { deltas: [], legacyPages: parsedLegacy.data.pages }
+    return { deltas: [], source: 'model', legacyPages: parsedLegacy.data.pages }
   }
 
-  return { deltas: [] }
+  return fallback()
 }

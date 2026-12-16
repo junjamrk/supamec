@@ -35,7 +35,7 @@ import {
   type Participant,
   type Ref,
 } from '../../domain.ts'
-import { createAiuGatewayModel, type LogicalRole } from '../../model/aiu-gateway.ts'
+import { createModelRouter, type LogicalRole } from '../../model/router.ts'
 import { ModelFailure, RecordedModel, recordingModel } from '../../model/structured.ts'
 import type { ModelPort } from '../../ports.ts'
 import { Store } from '../../storage/store.ts'
@@ -578,8 +578,8 @@ async function runCli() {
   if (cassette && !live) {
     model = new RecordedModel(modelName ?? 'recorded', resolve(cassette))
   } else {
-    const gw = createAiuGatewayModel({ role, model: modelName })
-    model = cassette ? recordingModel(gw.structured, resolve(cassette)) : gw.structured
+    const router = createModelRouter({ role, model: modelName })
+    model = cassette ? recordingModel(router.structured, resolve(cassette)) : router.structured
   }
   const report = await runFunnelEval(bundle, {
     model,

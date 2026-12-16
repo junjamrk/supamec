@@ -1,13 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { parseRef, type Ref } from '../domain.ts'
 import { ensureOwnerIdentities } from '../storage/migrations/052-owner-identities.ts'
+import { ensurePeopleUnified } from '../storage/migrations/060-people-unify.ts'
 import {
   bindIdentity, canonicalParticipant, identityKey, participantKey, readKnownPerson, readParticipant,
   type IdentityAddress, type IdentityVerifiedSource, type PersonIdentityRecord,
 } from './person-identity.ts'
 export type { IdentityAddress, IdentityVerifiedSource, PersonIdentityRecord } from './person-identity.ts'
-import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
+import { inPeopleTransaction, recordExactKeys, writePerson, type ExactKeys } from './people-view.ts'
 import type { Store } from '../storage/store.ts'
 import type { KbPersonAliasRecord } from '../storage/knowledge-journal.ts'
 import { ensureMemoryV3Schema } from './claims-store.ts'
@@ -15,7 +15,6 @@ import type { DualBrainKB, ParsedDualZonePage } from './dual-brain.ts'
 import type { TrustTag } from './trust.ts'
 
 const OPEN_ID_PATTERN = /^ou_[a-zA-Z0-9_-]{2,}$/u
-export const MAX_OPEN_MERGE_SUGGESTIONS = 5
 
 export function isValidExternalOpenId(value: string): boolean {
   return OPEN_ID_PATTERN.test(value.trim())
@@ -39,15 +38,6 @@ export interface PersonV2Record {
   updatedAt: string
 }
 
-export interface PersonMergeSuggestionRecord {
-  id: string
-  personA: string
-  personB: string
-  evidenceDiff: unknown
-  status: 'open' | 'merged' | 'distinct'
-  createdAt: string
-}
-
 export type UpsertPersonInput = (
   | { participantRef: Ref; openId?: never; network?: never }
   | { openId: string; network?: string; participantRef?: never }
@@ -57,6 +47,8 @@ export type UpsertPersonInput = (
   canonicalName: string
   aliases?: readonly string[]
   email?: string
+  /** Exact keys (phone, directory id, union id). An email given above counts too. */
+  keys?: ExactKeys
   pinyin?: string
   role?: string
   team?: string
@@ -181,6 +173,7 @@ export class PeopleIndex {
     if (this.db) {
       ensureMemoryV3Schema(this.db)
       ensureOwnerIdentities(this.db)
+      ensurePeopleUnified(this.db)
     }
   }
 
@@ -202,7 +195,7 @@ export class PeopleIndex {
         SELECT target.page_slug, original.display_name, a.alias
         FROM kb_people_v2 original
         LEFT JOIN kb_person_identities i ON i.origin_person_id=original.person_id
-        JOIN kb_people_v2 target ON target.person_id=coalesce(i.person_id,original.person_id)
+        JOIN kb_people_v2 target ON target.person_id=coalesce(i.person_id,original.merged_into,original.person_id)
         LEFT JOIN kb_people_aliases a ON a.owner=original.owner AND 'people/' || a.open_id=original.page_slug
         WHERE original.owner=? AND target.owner=? AND i.revoked_at IS NULL
           AND (? IS NULL OR i.account_id=?)
@@ -245,26 +238,34 @@ export class PeopleIndex {
   }): void {
     if (!this.db) return
     ensureMemoryV3Schema(this.db)
-    this.db.prepare(`
-      INSERT INTO kb_people_v2(person_id, owner, display_name, role_summary, vip_weight, page_slug, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(person_id) DO UPDATE SET
-        display_name = excluded.display_name,
-        role_summary = COALESCE(excluded.role_summary, kb_people_v2.role_summary),
-        vip_weight = CASE WHEN ? IS NOT NULL THEN ? ELSE kb_people_v2.vip_weight END,
-        page_slug = excluded.page_slug,
-        updated_at = excluded.updated_at
-    `).run(
-      input.personId,
-      input.owner,
-      input.displayName,
-      input.roleSummary,
-      input.vipWeight ?? 1.0,
-      input.pageSlug,
-      input.updatedAtIso,
-      input.vipWeight ?? null,
-      input.vipWeight ?? 1.0,
-    )
+    writePerson(this.db, input)
+  }
+
+  /**
+   * Directory projection: records a source participant under its exact scoped identity. Never
+   * merges, never writes a page, and never overwrites a person the owner already confirmed or merged.
+   */
+  observeParticipant(input: {
+    owner: string, participantRef: Ref, displayName: string, accountId?: string, keys?: ExactKeys, at?: number
+  }): string | null {
+    const db = this.db
+    if (!db) return null
+    const address: IdentityAddress = { participantRef: canonicalParticipant(input.participantRef), accountId: input.accountId }
+    const key = identityKey(address)
+    const openId = participantKey(input.owner, key.accountId, key.externalId)
+    const displayName = input.displayName.trim() || key.externalId
+    const personId = inPeopleTransaction(db, () => {
+      const linked = readParticipant(db, input.owner, address)
+      const id = linked ? String(linked.person_id) : this.personIdForOpenId(input.owner, openId)
+      if (!linked) {
+        this.upsertPersonV2({ personId: id, owner: input.owner, displayName, roleSummary: null, pageSlug: `people/${openId}`,
+          updatedAtIso: new Date(input.at ?? this.nowMs()).toISOString() })
+        bindIdentity(db, { ...address, owner: input.owner, personId: id, verifiedSource: 'api_exact' })
+      }
+      return input.keys ? recordExactKeys(db, input.owner, id, input.keys) : id
+    })
+    this.invalidateMatcher(input.owner)
+    return personId
   }
 
   linkIdentity(input: IdentityAddress & {
@@ -334,158 +335,6 @@ export class PeopleIndex {
     return this.getPersonV2(owner, targetId)
   }
 
-  /**
-   * Queues a candidate duplicate suggestion for explicit owner confirmation (`kb_person_merge_suggestions`).
-   * NEVER auto-merges, and caps open suggestions at `MAX_OPEN_MERGE_SUGGESTIONS` (5).
-   */
-  proposeMergeSuggestion(input: {
-    owner?: string
-    personA: string
-    personB: string
-    evidenceDiff: Record<string, unknown>
-    at?: number
-  }): PersonMergeSuggestionRecord | null {
-    if (!this.db) return null
-    ensureMemoryV3Schema(this.db)
-    const [a, b] = [input.personA.trim(), input.personB.trim()].sort()
-    if (!a || !b || a === b) return null
-    const owners = this.db.prepare('SELECT DISTINCT owner FROM kb_people_v2 WHERE person_id IN (?, ?)').all(a,b)
-    if (owners.length > 1 || (input.owner && owners.some(r => r.owner !== input.owner))) return null
-
-    // Permanently respect prior 'distinct' rejections!
-    const distinctRow = this.db.prepare(`
-      SELECT 1 FROM kb_person_merge_suggestions
-      WHERE person_a = ? AND person_b = ? AND status = 'distinct'
-    `).get(a, b)
-    if (distinctRow) {
-      return null
-    }
-
-    const existing = this.db.prepare(`
-      SELECT * FROM kb_person_merge_suggestions
-      WHERE person_a = ? AND person_b = ? AND status = 'open'
-    `).get(a, b)
-    if (existing) {
-      return this.mapMergeSuggestion(existing)
-    }
-
-    const openCountRow = this.db.prepare("SELECT COUNT(*) AS n FROM kb_person_merge_suggestions WHERE status = 'open'").get() as { n?: number } | undefined
-    if (Number(openCountRow?.n ?? 0) >= MAX_OPEN_MERGE_SUGGESTIONS) {
-      return null
-    }
-
-    const id = `mrg_${createHash('sha256').update(`${a}|${b}`).digest('hex').slice(0, 16)}`
-    const nowMs = input.at ?? this.nowMs()
-    const createdAt = new Date(nowMs).toISOString()
-    this.db.prepare(`
-      INSERT INTO kb_person_merge_suggestions(id, person_a, person_b, evidence_diff_json, status, created_at)
-      VALUES (?, ?, ?, ?, 'open', ?)
-      ON CONFLICT(id) DO UPDATE SET
-        evidence_diff_json = excluded.evidence_diff_json,
-        status = 'open',
-        created_at = excluded.created_at
-    `).run(id, a, b, JSON.stringify(input.evidenceDiff), createdAt)
-
-    // Emit unified learning_proposals(kind='person_merge')
-    try {
-      ensurePolicyAndChannelsSchema(this.db)
-      const owner = input.owner ?? String(owners[0]?.owner ?? 'owner')
-      const scopeKey = `person_merge:${a}|${b}`
-      const alreadyDismissed = this.db.prepare(`
-        SELECT 1 FROM learning_proposals
-        WHERE owner = ? AND kind = 'person_merge' AND scope_key = ? AND status = 'dismissed'
-      `).get(owner, scopeKey)
-      const alreadyOpen = this.db.prepare(`
-        SELECT 1 FROM learning_proposals
-        WHERE owner = ? AND kind = 'person_merge' AND scope_key = ? AND status = 'open'
-      `).get(owner, scopeKey)
-      if (!alreadyDismissed && !alreadyOpen) {
-        this.db.prepare(`
-          INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
-          VALUES (?, ?, 'person_merge', ?, ?, 'open', ?, NULL)
-        `).run(
-          `prop_${randomUUID()}`,
-          owner,
-          scopeKey,
-          JSON.stringify({ suggestionId: id, personA: a, personB: b, evidenceDiff: input.evidenceDiff }),
-          nowMs,
-        )
-      }
-    } catch {
-      // learning_proposals optional in minimal test DBs
-    }
-
-    const row = this.db.prepare('SELECT * FROM kb_person_merge_suggestions WHERE id = ?').get(id)!
-    return this.mapMergeSuggestion(row)
-  }
-
-  listMergeSuggestions(status: 'open' | 'merged' | 'distinct' | 'all' = 'open'): PersonMergeSuggestionRecord[] {
-    if (!this.db) return []
-    const rows = this.db.prepare(`
-      SELECT * FROM kb_person_merge_suggestions
-      WHERE (? = 'all' OR status = ?)
-      ORDER BY created_at DESC, id ASC
-    `).all(status, status)
-    return rows.map(r => this.mapMergeSuggestion(r))
-  }
-
-  mergeConfirmed(owner: string, personA: string, personB: string): boolean {
-    if (!this.db || personA === personB || !this.getPersonV2(owner,personA) || !this.getPersonV2(owner,personB)) return false
-    const result = this.db.prepare(`
-      UPDATE kb_person_identities SET person_id = ?, verified_source = 'owner_confirmed'
-      WHERE owner = ? AND person_id = ? AND revoked_at IS NULL
-    `).run(personA, owner, personB)
-    this.invalidateMatcher(owner)
-    return Number(result.changes) > 0
-  }
-
-  resolveMergeSuggestion(
-    id: string,
-    decision: 'merged' | 'distinct',
-    owner?: string,
-  ): PersonMergeSuggestionRecord | null {
-    const db = this.db
-    if (!db) return null
-    const existing = db.prepare(`
-      SELECT s.*, a.owner FROM kb_person_merge_suggestions s
-      JOIN kb_people_v2 a ON a.person_id=s.person_a
-      JOIN kb_people_v2 b ON b.person_id=s.person_b AND b.owner=a.owner
-      WHERE s.id=? AND s.status='open'
-    `).get(id)
-    if (!existing || (owner !== undefined && owner !== existing.owner)) return null
-    const [a,b] = [String(existing.person_a),String(existing.person_b)]
-    const scope = String(existing.owner)
-    const apply = () => {
-      if (decision === 'merged' && !this.mergeConfirmed(scope,a,b)) return null
-      db.prepare('UPDATE kb_person_merge_suggestions SET status=? WHERE id=?').run(decision,id)
-      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='learning_proposals'").get()) {
-        db.prepare(`
-          UPDATE learning_proposals SET status=?, resolved_at=?
-          WHERE owner=? AND kind='person_merge' AND scope_key=? AND status='open'
-        `).run(decision === 'merged' ? 'accepted' : 'dismissed', this.nowMs(), scope, `person_merge:${a}|${b}`)
-      }
-      return this.mapMergeSuggestion({...existing,status:decision})
-    }
-    return db.isTransaction ? apply() : this.store.transaction(apply)
-  }
-
-  private mapMergeSuggestion(r: Record<string, unknown>): PersonMergeSuggestionRecord {
-    let evidenceDiff: unknown = {}
-    try {
-      evidenceDiff = JSON.parse(String(r.evidence_diff_json ?? '{}'))
-    } catch {
-      // keep empty
-    }
-    return {
-      id: String(r.id),
-      personA: String(r.person_a),
-      personB: String(r.person_b),
-      evidenceDiff,
-      status: String(r.status) as 'open' | 'merged' | 'distinct',
-      createdAt: String(r.created_at),
-    }
-  }
-
   async upsertPerson(input: UpsertPersonInput): Promise<IndexedPersonEntry> {
     const owner = input.owner
     if (!owner.trim()) throw new Error('Owner is required')
@@ -536,6 +385,13 @@ export class PeopleIndex {
         this.store.knowledgeJournal.upsertPersonAlias({
           owner, openId, canonicalName, alias, sourceRef: input.sourceRef, confidence, updatedAt: at,
         })
+      }
+      const keys: ExactKeys = { ...input.keys, ...(input.email ? { email: input.email } : {}) }
+      const canonical = this.db ? recordExactKeys(this.db, owner, personId, keys) : personId
+      if (canonical !== personId) {
+        // Same exact key as a person already known: this record now belongs to that person.
+        const merged = this.getPersonV2(owner, canonical)
+        return merged ? this.entryForKey(owner, merged.pageSlug.slice('people/'.length)) : null
       }
     }
     const existing = this.db?.isTransaction ? persist() : this.store.transaction(persist)
@@ -604,47 +460,6 @@ export class PeopleIndex {
       vipWeight, identities: this.listIdentitiesForPerson(personId), records, pageSlug,
       page: this.dualBrain.readPage('work',pageSlug,'owner'),
     }
-  }
-
-  /**
-   * Scans `kb_people_v2` for ambiguous duplicate display names and emits `person_merge` proposals
-   * (never auto-merging, and permanently respecting `'distinct'` rejections).
-   */
-  detectAmbiguousPersonMerges(owner: string, at?: number): PersonMergeSuggestionRecord[] {
-    if (!this.db) return []
-    const rows = this.db.prepare(`
-      SELECT person_id, display_name, role_summary FROM kb_people_v2 WHERE owner = ? ORDER BY person_id ASC
-    `).all(owner) as Array<{ person_id: string, display_name: string, role_summary: string | null }>
-    const byName = new Map<string, Array<{ person_id: string, display_name: string, role_summary: string | null }>>()
-    for (const r of rows) {
-      const key = r.display_name.trim().toLowerCase()
-      if (!key) continue
-      const list = byName.get(key) ?? []
-      list.push(r)
-      byName.set(key, list)
-    }
-    const created: PersonMergeSuggestionRecord[] = []
-    for (const group of byName.values()) {
-      if (group.length < 2) continue
-      for (let i = 0; i < group.length; i += 1) {
-        for (let j = i + 1; j < group.length; j += 1) {
-          const sug = this.proposeMergeSuggestion({
-            owner,
-            personA: group[i]!.person_id,
-            personB: group[j]!.person_id,
-            evidenceDiff: {
-              reason: 'ambiguous_display_name',
-              displayName: group[i]!.display_name,
-              roleA: group[i]!.role_summary,
-              roleB: group[j]!.role_summary,
-            },
-            at,
-          })
-          if (sug) created.push(sug)
-        }
-      }
-    }
-    return created
   }
 
   /** Names are candidates. An explicit reference uses exact, case-sensitive identity lookup. */

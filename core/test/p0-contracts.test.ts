@@ -380,11 +380,11 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       assert.equal(reopened.getSecret('openai/api-key'), 'sk-test-123456')
 
       // Empty env + empty stateDir + empty vault -> false
-      assert.equal(hasConfiguredProviderToken({ stateDir: dir, gatewayDataDir: join(dir, 'gw'), aiuAppHomeDir: join(dir, 'app'), env: {} }), false)
+      assert.equal(hasConfiguredProviderToken({ stateDir: dir, env: {} }), false)
 
       // Env provider key -> true
       assert.equal(
-        hasConfiguredProviderToken({ stateDir: dir, gatewayDataDir: join(dir, 'gw'), aiuAppHomeDir: join(dir, 'app'), env: { OPENAI_API_KEY: 'sk-123' } }),
+        hasConfiguredProviderToken({ stateDir: dir, env: { OPENAI_API_KEY: 'sk-123' } }),
         true,
       )
 
@@ -392,7 +392,7 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       const memVault = new InMemoryTestVault()
       memVault.setSecret('anthropic/api-key', 'sk-ant-123')
       assert.equal(
-        hasConfiguredProviderToken({ stateDir: dir, gatewayDataDir: join(dir, 'gw'), aiuAppHomeDir: join(dir, 'app'), env: {}, vault: memVault }),
+        hasConfiguredProviderToken({ stateDir: dir, env: {}, vault: memVault }),
         true,
       )
 
@@ -408,7 +408,7 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
         }),
       )
       assert.equal(
-        hasConfiguredProviderToken({ stateDir, gatewayDataDir: join(dir, 'gw'), aiuAppHomeDir: join(dir, 'app'), env: {} }),
+        hasConfiguredProviderToken({ stateDir, env: {} }),
         true,
       )
     } finally {
@@ -570,7 +570,7 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       defaultCwd: '/tmp/repo',
       workspacePermission: 'read_only',
       memoryScope: 'work',
-      sendMode: 'strict',
+      autonomy: 'observe',
       budget: { maxTokens: 50000, maxTurns: 10, timeoutMs: 60000 },
       toolsDeny: ['git_push'],
       mcpServers: ['github'],
@@ -654,7 +654,7 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
         matchedRules: [],
         redLines: [],
         taintNarrowed: false,
-        effectiveSendMode: 'default',
+        effectiveLevel: 'ask',
       }),
     }
     await assert.rejects(
@@ -669,7 +669,7 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
         matchedRules: [],
         redLines: [],
         taintNarrowed: false,
-        effectiveSendMode: 'default',
+        effectiveLevel: 'ask',
       }),
     }
     const okOut = await registry.invoke('write_op', { x: 7 }, { runId: 'r1', owner: OWNER, policyGate: allowGate, hookBus: bus })

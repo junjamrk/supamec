@@ -8,8 +8,9 @@ import {
   type ProposedRuleQualityVerdict,
 } from '../../knowledge/curator/contrastive-compiler.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import { extractJsonObject } from './v3-guards.ts'
+import { isVerifiedTrajectory } from '../../knowledge/signals.ts'
 import type { SkillCandidateReplayEpisode } from './v3-types.ts'
 
 export {
@@ -163,11 +164,11 @@ export function sampleContrastTrajectoryEpisodes(
           : typeof p.taskPattern === 'string'
             ? p.taskPattern.trim()
             : ''
-      const dedupeKey = `${rawGoal.toLowerCase()}\0${steps.join('|')}\0${String(p.outcome ?? p.satisfied)}`
+      const dedupeKey = `${rawGoal.toLowerCase()}\0${steps.join('|')}\0${String(p.outcome ?? p.verdict)}`
       if (rawGoal && seenKeys.has(dedupeKey)) continue
       if (rawGoal) seenKeys.add(dedupeKey)
 
-      const passed = p.satisfied !== false && p.outcome !== 'failed'
+      const passed = isVerifiedTrajectory(p)
       const latencyMs = Math.max(1, Number(p.latencyMs ?? 120))
       const ep: SkillCandidateReplayEpisode = {
         episodeId: String(p.runId ?? r.signal_id),

@@ -11,6 +11,15 @@
           },
           "type": "array"
         },
+        "autonomy": {
+          "enum": [
+            "observe",
+            "ask",
+            "auto_undo",
+            "silent_auto"
+          ],
+          "type": "string"
+        },
         "avatar": {
           "type": [
             "string",
@@ -171,15 +180,6 @@
             "srt",
             "microvm",
             "ssh_remote"
-          ],
-          "type": "string"
-        },
-        "sendMode": {
-          "enum": [
-            "strict",
-            "default",
-            "auto-60s",
-            "auto-silent"
           ],
           "type": "string"
         },

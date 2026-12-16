@@ -218,7 +218,7 @@ export async function runM1PerceptionProbes(ctx) {
       },
       connectors: { [connectorName]: liveFeedConnector },
       token,
-      hasGatewayToken: () => true,
+      hasModelCredentials: () => true,
       binaryProber: () => null,
     })
 
@@ -701,7 +701,7 @@ export async function runM2ProactivityProbes(ctx) {
       }),
     },
     token,
-    hasGatewayToken: () => true,
+    hasModelCredentials: () => true,
     binaryProber: () => null,
   })
 
@@ -1259,7 +1259,7 @@ export async function runM3MemoryProbes(ctx) {
       },
     },
     token,
-    hasGatewayToken: () => true,
+    hasModelCredentials: () => true,
     binaryProber: () => null,
   })
 
@@ -1841,7 +1841,7 @@ export async function runM5HarnessProbes(ctx) {
       },
       connectors: { [connectorName]: m5Connector },
       token: 'm5-live-token',
-      hasGatewayToken: () => true,
+      hasModelCredentials: () => true,
       binaryProber: () => null,
     })
 
@@ -2433,7 +2433,7 @@ export async function runM6AgentSpecProbes(ctx) {
         },
       },
       token: posToken,
-      hasGatewayToken: () => true,
+      hasModelCredentials: () => true,
       binaryProber: () => null,
     })
 

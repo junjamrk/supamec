@@ -1,4 +1,4 @@
-import { ClaimsStore } from '../../knowledge/claims-store.ts'
+import type { ClaimsStore } from '../../knowledge/claims-store.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
@@ -22,11 +22,13 @@ import { SearchFtsIndex } from '../indexing/cjk-fts.ts'
 import type { IdentityMatcher } from '../indexing/identity-matcher.ts'
 import { blobToVector, embedText, updateExponentialCentroid, vectorToBlob } from '../indexing/local-vector.ts'
 import type { CrossSourceResolver, SituationMatchDecision } from '../ingest/artifact-resolver.ts'
+import { artifactAnchors } from '../clues/linker.ts'
 import { ClaimEvidence, extractClaimsFromText } from './claim-evidence.ts'
 import { CsrPprGraph } from './csr-ppr.ts'
 import type { SituationLoops } from '../../proactivity/loop-ledger/situations.ts'
 import { extractChatLoopCandidates, extractArtifactLoopCandidates, type LoopMutationSummary } from './loop-candidates.ts'
 import { mapEdgeRow, mapEpisodeRow, mapSituationRow, maxSensitivity } from './situation-mappers.ts'
+import { ownerPersonIds } from '../../knowledge/people-view.ts'
 
 export interface GraphAssimilationEvent {
   situation: SituationRecord
@@ -62,13 +64,13 @@ export class SituationGraph {
     identity: IdentityMatcher
     resolver: CrossSourceResolver
     loops: SituationLoops
-    claimsStore?: ClaimsStore
+    claimsStore: ClaimsStore
   }) {
     this.db = opts.db
     this.fts = opts.fts
     this.identity = opts.identity
     this.resolver = opts.resolver
-    this.claims = new ClaimEvidence(opts.claimsStore ?? new ClaimsStore(opts.db))
+    this.claims = new ClaimEvidence(opts.claimsStore)
     this.loops = opts.loops
     this.ppr = new CsrPprGraph(opts.db)
   }
@@ -104,6 +106,7 @@ export class SituationGraph {
 
     const persistedEpisode: EpisodeRecord = { ...episode, situationId: situation.situationId }
     this.persistEpisode(persistedEpisode)
+    this.resolver.clues.commitEpisode(persistedEpisode, situation.situationId, decision.mergeSituationIds ?? [])
 
     // Primary membership edge
     this.addEdge({
@@ -322,7 +325,9 @@ export class SituationGraph {
       ackActors: [],
       cleanDigest: `[${event.artifactKind}:${event.state}] ${event.title} ${event.summary ?? ''} ${(event.explicitRefs ?? []).join(' ')}`.trim(),
       disentangleMode: 'hard_anchor',
+      anchors: artifactAnchors(event),
     }
+    let merge: string[] = []
 
     // Check if reverse-matched pending promise anchor already points to a Situation!
     let targetSituationId = promise?.situationId ?? reverseMatchedAnchors.find((a) => a.situationId)?.situationId ?? null
@@ -339,6 +344,7 @@ export class SituationGraph {
       } else {
         const resolved = await this.resolver.resolveEpisodeLinks(syntheticEp, model)
         if (resolved.situationId && resolved.trustTier !== 'candidate_weak') {
+          merge = resolved.mergeSituationIds ?? []
           targetSituationId = resolved.situationId
           trustTier = resolved.trustTier
           rationale = resolved.rationale
@@ -352,6 +358,7 @@ export class SituationGraph {
 
     syntheticEp.situationId = situation.situationId
     this.persistEpisode(syntheticEp)
+    this.resolver.clues.commitEpisode(syntheticEp, situation.situationId, merge)
     this.db
       .prepare('UPDATE artifacts_index SET situation_id = ? WHERE artifact_key = ?')
       .run(situation.situationId, event.artifactKey)
@@ -608,39 +615,6 @@ export class SituationGraph {
     return (this.db.prepare(sql).all(owner, nodeId, nodeId) as Array<Record<string, unknown>>).map(mapEdgeRow)
   }
 
-  /**
-   * Tier 3 Cold Path Compaction: collapses resolved situations older than threshold and evicts expired anchors.
-   */
-  runColdCompaction(owner: string, nowMs = Date.now()): { collapsedSituations: number; purgedAnchors: number } {
-    const resolvedRows = this.db
-      .prepare(
-        `SELECT situation_id, synthesized_context FROM situations
-         WHERE owner = ? AND lifecycle = 'resolved' AND last_activity_at <= ?`,
-      )
-      .all(owner, nowMs - 24 * 3_600_000) as Array<{ situation_id: string; synthesized_context: string }>
-
-    for (const r of resolvedRows) {
-      const compactSummary = r.synthesized_context.slice(-600)
-      this.db
-        .prepare(
-          `UPDATE situations
-           SET lifecycle = 'collapsed', synthesized_context = ?, context_revision = context_revision + 1
-           WHERE situation_id = ?`,
-        )
-        .run(compactSummary, r.situation_id)
-    }
-
-    const delRes = this.db
-      .prepare('DELETE FROM pending_intent_anchors WHERE owner = ? AND expires_at < ? AND matched_artifact_key IS NULL')
-      .run(owner, nowMs)
-
-    this.ppr.markDirty()
-    return {
-      collapsedSituations: resolvedRows.length,
-      purgedAnchors: Number(delRes.changes ?? 0),
-    }
-  }
-
   private createSituationFromEpisode(episode: EpisodeRecord): SituationRecord {
     const sitId = `sit_${createHash('sha256')
       .update(`${episode.owner}|${episode.episodeId}|${episode.startTs}`)
@@ -788,9 +762,6 @@ export class SituationGraph {
   }
 
   private findOwnerIds(owner: string): string[] {
-    const rows = this.db
-      .prepare('SELECT person_id FROM actors WHERE owner = ? AND is_owner = 1')
-      .all(owner) as Array<{ person_id: string }>
-    return [owner, ...rows.map((r) => String(r.person_id))]
+    return [owner, ...ownerPersonIds(this.db, owner)]
   }
 }

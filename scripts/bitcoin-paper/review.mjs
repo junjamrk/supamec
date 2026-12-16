@@ -57,7 +57,7 @@ export async function review(dir,continuous=false) {
   const dbPath = join(dir,'core.sqlite')
   const read = arm=>json(join(dir,arm+'.json'))
   const events = observations(read('T0'),read('T1'))
-  const manifestPath = fileURLToPath(new URL('../../apps/catalog/bitcoin-paper.json',import.meta.url))
+  const manifestPath = fileURLToPath(new URL('../../apps/archive/bitcoin-paper.json',import.meta.url))
   const core = await replayApp({dir,manifestPath,events,continuous,review(prompt,last) {
     const payload = prompt.split('Untrusted observation data (JSON)\n')[1]?.split('\n')[0]
     const observed = JSON.parse(payload ?? 'null')

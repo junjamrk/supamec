@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { DraftEditIntakeSignal } from '../../outbound/gate-types.ts'
 import type { PostTurnEvolutionPayload } from '../../chief/stage-types.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 
 export const TOMBSTONE_DURATION_DAYS = 14
 export const TOMBSTONE_DURATION_MS = TOMBSTONE_DURATION_DAYS * 86_400_000

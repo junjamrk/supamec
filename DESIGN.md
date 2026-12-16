@@ -12,9 +12,9 @@ SupaMec 的每一件设计物料均严格对应本仓库原生前端表面（`cl
 
 | 区域 | 真实代码落点 | 尺寸与栅格契约 | 视觉与交互职责 |
 | :--- | :--- | :--- | :--- |
-| **1. 左侧运行时轨（Runtime Dock）** | `SuperAgentRuntimeDock` (`SuperAgentDockViews.swift`) / `#runtime-dock` (`runtime-ui.js`) | 展开 `64px` 宽；折叠 `4px` 边缘热区（悬停展至 `8px`，`⌘⇧B`） | 承载本机与远程主机（`devbox`）的 CLI 运行时圆角方槽（`40×40pt` squircle：`SupaMec`、`Codex`、`Claude`、`OpenCode`）、`120ms` 防抖悬停精灵帧动画、底部设置齿轮（`⌘,`）与「我」空间入口（`⌘0`）。 |
-| **2. 双模温感侧栏（Dual-Mode Sidebar）** | `ChatView.sidebar` & `SuperAgentMeSidebar` (`SuperAgentMeViews.swift`) | `272px`（Desk）/ `280px`（macOS Live） | **日常态**：顶部 `wordmark.png`（`114×29pt`）+ `SuperAgentBrandStatusView`（Core `:8766` 在线胶囊、漏斗降噪计数、Stop 冻结徽标）+ 幕僚台/Chief 置顶卡 + 活跃 Harness Session；**「我」态（`⌘0`）**：活页面、自动化、技能与 Agent 库、三档连接器、双脑记忆。 |
-| **3. 主舞台与右侧查证抽屉（Main Stage & Source Drawer）** | `PersonalDeskConversation` / `SuperAgentHarnessCockpitView` / `ChiefHomePage.tsx` | 主阅读流最大 `740–780px`；右侧抽屉 `340–400px` 按需滑出（`Esc` 收起） | 呈递高优行动决策卡（`S0–S7` 漏斗中 `S6/S7 -> interrupt [L1]` 强提醒、`S4/S5 -> ledger [L2]` 待办台账、`S2/S3 -> brief [L3]` 简报摘要；`<=5` 行正文、`<=3` 枚动作胶囊）、空间画布（`DeskCanvasView`）、Dynamic Harness 多子 Agent 驾驶舱及原始会话/代码 Diff 证据抽屉。 |
+| **1. 左侧运行时轨（Runtime Dock）** | `SuperAgentRuntimeDock` (`SuperAgentDockViews.swift`) | 展开 `64px` 宽；折叠 `4px` 边缘热区（悬停展至 `8px`，`⌘⇧B`） | 承载本机与远程主机（`devbox`）的 运行时圆角方槽（`40×40pt` squircle：`SupaMec` 与你通过 ACP 安装的编码 Agent，由 Core 运行时列表决定）、`120ms` 防抖悬停精灵帧动画、底部设置齿轮（`⌘,`）与「我」空间入口（`⌘0`）。 |
+| **2. 双模温感侧栏（Dual-Mode Sidebar）** | `ChatView.sidebar` & `SuperAgentMeSidebar` (`SuperAgentMeViews.swift`) | `272px`（Desk）/ `280px`（macOS Live） | **日常态**：顶部 `wordmark.png`（`114×29pt`）+ `SuperAgentBrandStatusView`（Core `:8766` 在线胶囊、漏斗降噪计数、Stop 冻结徽标）+ 幕僚台/Chief 置顶卡 + 活跃 Harness Session；**「我」态（`⌘0`）**：线索（默认首页）、偏好（从改稿、发送、忽略与静音中学到，附依据，可一键撤回；只影响排序与草稿）、活页面、自动化、技能与 Agent 库、连接器（含自主等级矩阵、学习记录与连接器市场）、双脑记忆。 |
+| **3. 主舞台与右侧查证抽屉（Main Stage & Source Drawer）** | `PersonalDeskConversation` / `SuperAgentHarnessCockpitView` | 主阅读流最大 `740–780px`；右侧抽屉 `340–400px` 按需滑出（`Esc` 收起） | 呈递高优行动决策卡（`S0–S7` 漏斗中 `S6/S7 -> interrupt [L1]` 强提醒、`S4/S5 -> ledger [L2]` 待办台账、`S2/S3 -> brief [L3]` 简报摘要；`<=5` 行正文、`<=3` 枚动作胶囊）、空间画布（`DeskCanvasView`）、Dynamic Harness 多子 Agent 驾驶舱及原始会话/代码 Diff 证据抽屉。 |
 
 ---
 
@@ -51,7 +51,7 @@ SupaMec 的每一件设计物料均严格对应本仓库原生前端表面（`cl
 7. **项目群组与看板插画**：6 枚清线群组徽章（`group-launch.png`、`group-news.png`、`group-q4.png`、`group-pair.png`、`group-seed.png`、`group-hiring.png`）+ `chart.png`（`1000×516 @2x` L0–L3 感知漏斗降噪看板）+ `unplugged.png` / `invite-friends.png` / `find-people.png`。
 
 ### 3.2 左侧 64px 运行时轨悬停精灵序列（Hover Sprite Sheets）
-由 `SpritePlayerCoordinator`（SwiftUI）与 `runtime-ui.js`（Desk Canvas）统一驱动：**单槽互斥播放、`120ms` 悬停防抖、连续播放 `2` 个循环后归零静止、窗口失焦或开启 `Reduce Motion` 时立即停帧**：
+由 `SpritePlayerCoordinator`（SwiftUI）驱动：**单槽互斥播放、`120ms` 悬停防抖、连续播放 `2` 个循环后归零静止、窗口失焦或开启 `Reduce Motion` 时立即停帧**：
 - [`codex-sheet.png`](clients/supamec-mac/Sources/SupaMecClient/Resources/sprites/codex-sheet.png)：`1792×128`（`14` 帧 × `128×128`，`12 fps`，矢量清线插值），天线发射雷达波、`>_` 光标闪烁切换。
 - [`claude-sheet.png`](clients/supamec-mac/Sources/SupaMecClient/Resources/sprites/claude-sheet.png)：`1280×80`（`16` 帧 × `80×80`，`8 fps`，`20×20` 逻辑像素网格 `4×` 整数倍放大，`.interpolation(.none)` / `imageSmoothingEnabled: false`），眨眼、星徽闪烁与挥手致意。
 - [`supamec-sheet.png`](clients/supamec-mac/Sources/SupaMecClient/Resources/sprites/supamec-sheet.png)：`2048×128`（`16` 帧 × `128×128`，`12 fps`），轻扶朱砂贝雷帽、护目镜 HUD 光束横扫并竖起老兄大拇指。
@@ -61,16 +61,16 @@ SupaMec 的每一件设计物料均严格对应本仓库原生前端表面（`cl
 
 ## 4. 六大核心模块专属动态 GIF 与冷启动页（Motion & GIF Collateral）
 
-每一张动态 GIF 均直接绑定至应用真实模块视图（macOS 通过 `SupaMecGifBannerView` / `BundledAnimatedGif` 渲染，Desk 与 Web 直接挂载 `/assets/*.gif`）：
+每一张动态 GIF 均直接绑定至应用真实模块视图（macOS 通过 `SupaMecGifBannerView` / `BundledAnimatedGif` 渲染）：
 
 | 文件名 | 规格与帧率 | 真实业务模块与代码接入点 | 叙事与视觉内容 |
 | :--- | :--- | :--- | :--- |
-| [`core-boot.gif`](clients/supamec-mac/Resources/assets/core-boot.gif) | `680×260` · 24f @ ~14fps | `SupaMecBootPage` (`StateViews.swift` / `ChatView.swift`)、`#mec-boot-splash` (`index.html`)、`loading-page.html` | SupaMec 握手 `127.0.0.1:8766`，依次点亮 **Plane A 感知漏斗**、**Plane B 双脑记忆**、**Plane C Dynamic Harness**。 |
+| [`core-boot.gif`](clients/supamec-mac/Resources/assets/core-boot.gif) | `680×260` · 24f @ ~14fps | `SupaMecBootPage` (`StateViews.swift` / `ChatView.swift`) | SupaMec 握手 `127.0.0.1:8766`，依次点亮 **Plane A 感知漏斗**、**Plane B 双脑记忆**、**Plane C Dynamic Harness**。 |
 | [`reconnecting.gif`](clients/supamec-mac/Resources/assets/reconnecting.gif) | `840×320` · 24f @ ~14fps | `OfflinePage` (`StateViews.swift` 断线重连态 `busy == true`) | 护目镜发射三层青绿雷达波，沿环回线缆向 `SUPAMEC CORE (/api/health · /api/events)` 发送重连脉冲星。 |
 | [`funnel-sieve.gif`](clients/supamec-mac/Resources/assets/funnel-sieve.gif) | `640×230` · 24f @ ~13fps | `PersonalDeskConversation` (`DeskConversation.swift` 待办清空/漏斗态) | 左侧嘈杂飞书 `@全员`、`MR!17 催审 ×4`、`Oncall 抖动` 进入 `L0→L3 漏斗（-82% 噪音拦截）`，右侧凝练为单张 3 按钮 `L3 决策卡`。 |
 | [`subagent-dispatch.gif`](clients/supamec-mac/Resources/assets/subagent-dispatch.gif) | `640×230` · 24f @ ~14fps | `SuperAgentHarnessCockpitView` (`SuperAgentDockViews.swift` 驾驶舱空态/引导) | 在 `R1–R6 HARD GATE` 护盾下，并行向 `Codex >_ (wt/fix-race · Seatbelt)`、`Claude (wt/review-spec)`、`Manus (SoR L2)` 分派任务流。 |
-| [`dream-cycle.gif`](clients/supamec-mac/Resources/assets/dream-cycle.gif) | `640×230` · 24f @ 12.5fps | `SuperAgentMeViews`（记忆与知识页）、`DreamDiffSheetView` (`SuperAgentFunnelView.swift`)、`me-ui.js` | 夜间大西洋深蓝星空下，左侧 `WORK BRAIN` 蒸馏 `Memory.md / SKILL.md`（支持 `git revert`），右侧 `PRIVATE · L4 LOCK` 物理隔离私密脑并阻断 Taint 外发。 |
-| [`outbound-buffer.gif`](clients/supamec-mac/Resources/assets/outbound-buffer.gif) | `600×200` · 24f @ ~13fps | 外发门禁 `OutboundGate (strict / default / auto-silent)` 与安全策略示意 | 外发红线门禁、`[撤回]` 与顶部 `[STOP]` 全局物理急停冻结双保险。 |
+| [`dream-cycle.gif`](clients/supamec-mac/Resources/assets/dream-cycle.gif) | `640×230` · 24f @ 12.5fps | `SuperAgentMeViews`（记忆与知识页）、`DreamDiffSheetView` (`SuperAgentFunnelView.swift`) | 夜间大西洋深蓝星空下，左侧 `WORK BRAIN` 蒸馏 `Memory.md / SKILL.md`（支持 `git revert`），右侧 `PRIVATE · L4 LOCK` 物理隔离私密脑并阻断 Taint 外发。 |
+| [`outbound-buffer.gif`](clients/supamec-mac/Resources/assets/outbound-buffer.gif) | `600×200` · 24f @ ~13fps | 外发门禁 `OutboundGate`（自主等级 ask / auto_undo / silent_auto）与安全策略示意 | 外发红线门禁、`[撤回]` 与顶部 `[STOP]` 全局物理急停冻结双保险。 |
 
 ---
 
@@ -81,6 +81,6 @@ SupaMec 的每一件设计物料均严格对应本仓库原生前端表面（`cl
 2. **A2UI 决策卡（`S6/S7 -> interrupt [L1]` & `S4/S5 -> ledger [L2]` Decision Card）**：
    - 单卡正文严格 `<= 5` 行、底部动作胶囊 `<= 3` 枚；必须附带 `SoR 已核验` 或 `待核验` 证据徽标，点击证据锚点以 `220ms cubic-bezier(0.22, 1, 0.36, 1)` 滑出右侧原始上下文抽屉。
 3. **三级外发门禁与全局 Stop 冻结（OutboundGate & Hard Freeze）**：
-   - 外发默认使用 `default`。界面按有效策略显示人工确认、静默发送或倒计时。`auto-60s` 默认关闭，只有当前范围显式启用 `allowAuto60s` 才显示 60 秒撤销窗口。点击顶部红色 `Stop` 按钮后，显示 `frozen-banner` 并冻结待发队列。[发送策略](core/outbound/send-mode.ts)
+   - 外发按自主等级执行（observe / draft / ask / auto_undo / silent_auto，按 动作 × 受众 由你设定）；对外默认 `ask`。界面按有效等级显示人工确认、静默发送或倒计时；只有 `auto_undo` 显示 60 秒撤销窗口。红线、不可信输入和弱模型只会降低等级。点击顶部红色 `Stop` 按钮后，显示 `frozen-banner` 并冻结待发队列。[自主等级](core/policy/autonomy.ts)
 4. **无障碍与低干扰承诺（Reduce Motion First）**：
    - SwiftUI `@Environment(\.accessibilityReduceMotion)` + `DesktopPreferences.shared.reduceMotion` 与 Web `prefers-reduced-motion: reduce` 全链路联动：开启后所有 GIF 停驻首帧、Dock 悬停精灵禁用循环、骨架屏停用流光。

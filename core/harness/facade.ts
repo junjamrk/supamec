@@ -27,7 +27,7 @@ import {
 import { LcmContextManager } from './lcm.ts'
 import { executeForkSessionOnSpawner } from './lcm-fork.ts'
 import { MailboxRouter } from './mailbox.ts'
-import { SessionRunner } from './runner.ts'
+import { SessionRunner } from './runner/lifecycle.ts'
 import {
   extractCanonicalRuntimeId,
   INTERNAL_RUNTIMES,

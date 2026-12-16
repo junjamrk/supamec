@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private func decodeJSON<T: Decodable>(_ type: T.Type, _ raw: String) throws -> T {
   try JSONDecoder().decode(T.self, from: Data(raw.utf8))
@@ -370,7 +371,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let subViews: [DeskSubView] = [.queue, .canvas]
   #expect(subViews.map(\.rawValue) == ["queue", "canvas"])
 
-  let client = try CoreReadClient(
+  let client = try CoreClient(
     baseURL: URL(string: "http://127.0.0.1:29499")!,
     token: "synthetic-test-token"
   )

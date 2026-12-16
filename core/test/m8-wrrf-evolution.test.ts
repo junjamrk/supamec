@@ -21,7 +21,10 @@ import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import { Store } from '../storage/store.ts'
-import { runSkillCandidateReplayGate, runSkillShadowReplaySandbox } from '../tools/eval/eval-harness-v3.ts'
+import { runSkillShadowReplaySandbox } from '../tools/eval/eval-harness-v3.ts'
+import { runSkillPromotionGate } from '../learning/skill-gate.ts'
+import { promoteSkillCandidateWithGate } from '../knowledge/curator/skill-distiller.ts'
+import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { loopbackClient } from './loopback.ts'
 
 const OWNER = 'owner'
@@ -570,23 +573,20 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     mkdirSync(regCandDir, { recursive: true })
     const regCandPath = join(regCandDir, 'SKILL.md')
     writeFileSync(regCandPath, '---\nname: regress-skill\nallowed-tools: kb_search\n---\n## Verified Steps\n1. Step.\n', 'utf8')
-    db.prepare('INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('prop_regress', OWNER, 'skill_promote', 'skill:regress-skill', JSON.stringify({
-        slug: 'regress-skill',
-        candidatePath: regCandPath,
-        baselineEpisodes: [{ episodeId: 'e1', passed: true, latencyMs: 50 }],
-        candidateEpisodes: [{ episodeId: 'e1', passed: false, latencyMs: 50 }],
-      }), 'open', 1000)
-
     const cleanApplier = new ProposalApplier({
       store,
       dualBrain: router.dualBrain,
       skillsDir,
       ...(nestedSandboxRunner ? { shadowSandboxRunner: nestedSandboxRunner } : {}),
     })
-    const blockedReg = await cleanApplier.confirmAndApply({ owner: OWNER, proposalId: 'prop_regress', nowMs: 2500 })
-    assert.equal(blockedReg?.execution.applied, false)
-    assert.match(blockedReg?.execution.detail ?? '', /passRate regressed/u)
+    // Automatic promotion refuses without a real counterfactual replay: recorded self-scores are not evidence.
+    const unreplayed = await promoteSkillCandidateWithGate({
+      db, owner: OWNER, slug: 'regress-skill', candidatePath: regCandPath,
+      targetPath: join(skillsDir, 'regress-skill', 'SKILL.md'), nowMs: 2500,
+    })
+    assert.equal(unreplayed.promoted, false)
+    assert.equal(unreplayed.status, 'rejected_by_eval_gate')
+    assert.match(unreplayed.reason, /no counterfactual replay runner/u)
     assert.equal(existsSync(join(skillsDir, 'regress-skill', 'SKILL.md')), false)
 
     // 4e. Promote cleanly when seatbelt_ro shadow eval passes
@@ -598,8 +598,6 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
       .run('prop_good_ro', OWNER, 'skill_promote', 'skill:good-ro-skill', JSON.stringify({
         slug: 'good-ro-skill',
         candidatePath: goodCandPath,
-        baselineEpisodes: [{ episodeId: 'e1', passed: true, latencyMs: 60 }],
-        candidateEpisodes: [{ episodeId: 'e1', passed: true, latencyMs: 55 }],
       }), 'open', 1000)
 
     const promoted = await cleanApplier.confirmAndApply({ owner: OWNER, proposalId: 'prop_good_ro', nowMs: 3000 })
@@ -607,21 +605,23 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     assert.ok(existsSync(join(skillsDir, 'good-ro-skill', 'SKILL.md')))
     assert.ok(readFileSync(join(skillsDir, 'good-ro-skill', 'SKILL.md'), 'utf8').includes('status: active'))
 
-    // Verify direct runSkillCandidateReplayGate records sandboxResult
-    const directGate = await runSkillCandidateReplayGate({
-      db,
-      owner: OWNER,
+    // The replay gate reports its sandbox probe alongside the paired replay verdict.
+    const hostTestRun = (episodeId: string, exitCode: number): OutcomeEvidence[] => [{
+      kind: 'test_run', subject: episodeId, observedAt: 4_000, source: `test:npm test@${episodeId}`,
+      command: 'npm test', exitCode, rerunByHost: true,
+    }]
+    const directGate = await runSkillPromotionGate({
       slug: 'probe-skill',
-      baselineEpisodes: [{ episodeId: 'ep1', passed: true, latencyMs: 40 }],
-      candidateEpisodes: [{ episodeId: 'ep1', passed: true, latencyMs: 42 }],
-      sandbox: {
+      episodes: Array.from({ length: 6 }, (_, i) => ({ episodeId: `ep${i + 1}` })),
+      runEpisode: (arm, ep) => hostTestRun(ep.episodeId, arm === 'with' ? 0 : 1),
+      sandboxProbe: () => runSkillShadowReplaySandbox({
         workDir: shadowWork,
         slug: 'probe-skill',
         ...(nestedSandboxRunner ? { commandRunner: nestedSandboxRunner } : {}),
-      },
-      nowMs: 4000,
+      }),
     })
     assert.equal(directGate.passed, true)
+    assert.equal(directGate.wins, 6)
     assert.equal(directGate.sandboxResult?.tier, 'seatbelt_ro')
   })
 })

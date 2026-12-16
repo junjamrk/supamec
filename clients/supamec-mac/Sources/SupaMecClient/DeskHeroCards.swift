@@ -89,7 +89,7 @@ public struct DeskPinnedRow: View {
       HStack(spacing: 6) {
         Circle().fill(Color(rgb: 0x14b8a6)).frame(width: 5.5, height: 5.5)
         if let stats = desk.perceptionStats {
-          Text(verbatim: "已静默折叠 \(stats.phaticCollapsedCount) 条寒暄 · \(stats.stateLabel)（暂存 \(stats.deepFlowBufferedCount) 项）")
+          Text(verbatim: "已静默折叠 \(stats.phaticCollapsedCount) 条寒暄 · \(stats.stateLabel)")
             .font(Theme.font(10.5, .semibold))
             .foregroundStyle(Theme.ink)
             .lineLimit(1)

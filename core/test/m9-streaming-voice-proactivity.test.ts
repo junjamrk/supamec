@@ -12,7 +12,7 @@ import { formatRef, type Ref } from '../domain.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError, OutboundStore } from '../outbound/intents.ts'
-import { GLOBAL_DEFAULT_INITIATIVE, GLOBAL_DEFAULT_SEND_MODE } from '../outbound/send-mode.ts'
+import { DEFAULT_SEND_LEVEL } from '../outbound/send-plan.ts'
 import { FACTORY_DEFAULTS, UnifiedPolicyGate } from '../policy/gate.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { evaluateProactiveTrigger } from '../proactivity/engine.ts'
@@ -40,27 +40,27 @@ function gitRun(cwd: string, args: string[]): string {
 }
 
 describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outbound initiative=3 & agent Drafts', () => {
-  it('1. enables default packs [coding, research, github, voice] and auto-adds personal-ops when icalBuddy is detected', async (t) => {
+  it('1. enables default packs [coding, research, github] (voice is frozen, opt-in) and auto-adds personal-ops when icalBuddy is detected', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'm9-packs-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
-    assert.deepEqual(DEFAULT_ENABLED_PACKS, ['coding', 'research', 'github', 'voice'])
+    assert.deepEqual(DEFAULT_ENABLED_PACKS, ['coding', 'research', 'github'])
 
     const daemonWithoutCalendar = createSuperAgentDaemon({
       config: { owner: 'owner_m9', stateDir: join(dir, 's1'), apiPort: 0 },
       binaryProber: () => null,
       token: 'm9-test-token-0001',
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
     })
-    assert.deepEqual(daemonWithoutCalendar.packsEnabled, ['coding', 'research', 'github', 'voice'])
+    assert.deepEqual(daemonWithoutCalendar.packsEnabled, ['coding', 'research', 'github'])
 
     const daemonWithCalendar = createSuperAgentDaemon({
       config: { owner: 'owner_m9', stateDir: join(dir, 's2'), apiPort: 0 },
       binaryProber: (bin) => (bin === 'icalBuddy' ? '/usr/local/bin/icalBuddy' : null),
       token: 'm9-test-token-0002',
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
     })
-    assert.deepEqual(daemonWithCalendar.packsEnabled, ['coding', 'research', 'github', 'voice', 'personal-ops'])
+    assert.deepEqual(daemonWithCalendar.packsEnabled, ['coding', 'research', 'github', 'personal-ops'])
 
     const reg = new ScenarioPackRegistry()
     const detected = autoEnableDetectedPacks(reg, {
@@ -240,12 +240,12 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
         proactivity: { quietHours: '00:00-00:00', allowP0Breakthrough: true, briefingTimes: [], briefingEnabled: false },
       },
       token: 'm9-feishu-token-1234',
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
     })
     assert.ok(daemon.connectors.includes('feishu-read'))
     const baseUrl = await daemon.start()
     try {
-      daemon.ambientJudge()!.setGroupPolicy('owner_m9', streamRef, { groupPolicy: 'every_message' })
+      daemon.ambientEngagement()!.setGroupPolicy('owner_m9', streamRef, { groupPolicy: 'every_message' })
       releasePush()
       const deadline = Date.now() + 3_000
       while (!pushResolved && Date.now() < deadline) {
@@ -255,7 +255,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
       let loopsJson: { items: Array<{ title: string }> } = { items: [] }
       const flushDeadline = Date.now() + 5_000
       while (Date.now() < flushDeadline) {
-        await daemon.ambientJudge()!.evaluateRoom('owner_m9', streamRef, { force: true })
+        await daemon.ambientEngagement()!.evaluateRoom('owner_m9', streamRef, { force: true })
         const loopsRes = await request(`${baseUrl}/api/open-loops`, {
           headers: { 'X-Mec-Token': 'm9-feishu-token-1234' },
         })
@@ -287,7 +287,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
         proactivity: { quietHours: '23:00-08:00', allowP0Breakthrough: true, briefingTimes: [], briefingEnabled: false },
       },
       token,
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
     })
     const url = await daemon.start()
     try {
@@ -342,9 +342,8 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
     t.after(() => store.close())
 
     assert.equal(FACTORY_DEFAULTS.initiative, 3)
-    assert.equal(FACTORY_DEFAULTS.sendMode, 'default')
-    assert.equal(GLOBAL_DEFAULT_INITIATIVE, 'proactive')
-    assert.equal(GLOBAL_DEFAULT_SEND_MODE, 'default')
+    assert.equal(FACTORY_DEFAULTS.autonomyLevel, 'ask')
+    assert.equal(DEFAULT_SEND_LEVEL, 'ask')
 
     const db = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db
     const policyGate = new UnifiedPolicyGate(db, { nowMs: () => clock.now().getTime() })

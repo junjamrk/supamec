@@ -129,6 +129,7 @@ export {
   type ModelPort,
   type Page,
   type PolicyGatePort,
+  type ManualDelivery,
   type Probe,
   type ProjectedObligation,
   type ResponsibilityFact,
@@ -168,4 +169,8 @@ export type { ResearchRetrievalPort } from '../pack-ports.ts'
 
 export { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 export { readJournalSnapshot } from '../connectors/journal.ts'
+export { createEventQueue, type EventQueue } from '../connectors/event-queue.ts'
+export { ConnectorSetupError, connectorManifestV1, connectorProtocol, defineConnectorManifest,
+  type ConnectorManifestInput } from '../connectors/manifest.ts'
+export { createManualDelivery, type ManualTarget, type ManualTransport } from '../outbound/manual-delivery.ts'
 export { appManifestV1, appPermissions, type AppManifestV1 } from '../extensions/app-manifest.ts'

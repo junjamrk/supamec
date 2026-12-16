@@ -11,11 +11,14 @@ import { ClaimsStore } from '../claims-store.ts'
 import {
   detectOwnerVerifiedClaimContradictions,
   detectRevertedSemanticBypasses,
-  runSkillCandidateReplayGate,
   scanWorkBrainForL4Leaks,
-  type SkillCandidateReplayEpisode,
 } from '../../tools/eval/eval-harness-v3.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import {
+  runSkillPromotionGate,
+  type SkillEpisodeRunner,
+  type SkillReplayEpisode,
+} from '../../learning/skill-gate.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { SkillLoader } from '../../skills/loader.ts'
 import {
   EvolutionTriageBudget,
@@ -62,7 +65,8 @@ export interface EvolutionServiceDeps {
   regressionDir?: string
   tombstoneFilePath?: string
   triageDistill?: EvolutionTriageDistillPort
-  replayModelPort?: ChatModelPort
+  /** Replays a recorded episode with and without a candidate skill. Without it, skills never promote. */
+  skillEpisodeRunner?: SkillEpisodeRunner
   regressionEvaluator?: EvolutionRegressionEvaluator
   nowMs?: () => number
 }
@@ -80,7 +84,7 @@ export class EvolutionService {
   private readonly regressionDir?: string
   private readonly tombstoneFilePath?: string
   private readonly triageBudget?: EvolutionTriageBudget
-  private readonly replayModelPort?: ChatModelPort
+  private readonly skillEpisodeRunner?: SkillEpisodeRunner
   private readonly customEvaluator?: EvolutionRegressionEvaluator
   private readonly nowMs: () => number
   private readonly sessionHistory = new Map<string, SessionTurnSnapshot>()
@@ -100,7 +104,7 @@ export class EvolutionService {
     this.regressionDir = deps.regressionDir
     this.tombstoneFilePath = deps.tombstoneFilePath
     this.triageBudget = deps.triageDistill ? new EvolutionTriageBudget(deps.triageDistill) : undefined
-    this.replayModelPort = deps.replayModelPort ?? deps.triageDistill?.model
+    this.skillEpisodeRunner = deps.skillEpisodeRunner
     this.customEvaluator = deps.regressionEvaluator
     this.nowMs = deps.nowMs ?? (() => Date.now())
     this.decisions = new DecisionLoop(this, this.db, this.nowMs)
@@ -166,23 +170,13 @@ export class EvolutionService {
         }
       }
       const slug = typeof input.payload.skillSlug === 'string' ? input.payload.skillSlug : 'skill-candidate'
-      const baselineEpisodes = Array.isArray(input.payload.baselineEpisodes)
-        ? input.payload.baselineEpisodes as SkillCandidateReplayEpisode[]
-        : undefined
-      const candidateEpisodes = Array.isArray(input.payload.candidateEpisodes)
-        ? input.payload.candidateEpisodes as SkillCandidateReplayEpisode[]
-        : undefined
-      const replay = await runSkillCandidateReplayGate({
-        db: this.db,
-        owner: input.owner,
+      const episodes = Array.isArray(input.payload.episodes)
+        ? input.payload.episodes as SkillReplayEpisode[]
+        : []
+      const replay = await runSkillPromotionGate({
         slug,
-        skillMarkdown: md || input.ruleText,
-        brain: input.scopeKey === 'private' ? 'private' : 'work',
-        ...(this.replayModelPort ? { modelPort: this.replayModelPort } : {}),
-        sampleLimit: 5,
-        ...(baselineEpisodes ? { baselineEpisodes } : {}),
-        ...(candidateEpisodes ? { candidateEpisodes } : {}),
-        nowMs: now,
+        episodes,
+        ...(this.skillEpisodeRunner ? { runEpisode: this.skillEpisodeRunner } : {}),
       })
       if (!replay.passed) {
         return { passed: false, reason: replay.reason, checkedAt: now, details: { replay } }
@@ -341,8 +335,8 @@ export class EvolutionService {
     targetPath: string
     skillMarkdown: string
     runCount: number
-    baselineEpisodes?: readonly SkillCandidateReplayEpisode[]
-    candidateEpisodes?: readonly SkillCandidateReplayEpisode[]
+    episodes?: readonly SkillReplayEpisode[]
+    runEpisode?: SkillEpisodeRunner
     nowMs?: number
   }): Promise<ObserveImplicitResult> {
     const now = opts.nowMs ?? this.nowMs()
@@ -363,8 +357,7 @@ export class EvolutionService {
         targetPath: opts.targetPath,
         skillMarkdown: opts.skillMarkdown,
         runCount: opts.runCount,
-        ...(opts.baselineEpisodes ? { baselineEpisodes: opts.baselineEpisodes } : {}),
-        ...(opts.candidateEpisodes ? { candidateEpisodes: opts.candidateEpisodes } : {}),
+        ...(opts.episodes ? { episodes: opts.episodes } : {}),
       },
       nowMs: now,
     })

@@ -106,7 +106,7 @@ export async function runM7OutboundProbes(ctx) {
       },
     },
     token,
-    hasGatewayToken: () => true,
+    hasModelCredentials: () => true,
     binaryProber: () => null,
   })
 
@@ -153,7 +153,7 @@ export async function runM7OutboundProbes(ctx) {
       },
     },
     token: 'm7-relay-token',
-    hasGatewayToken: () => true,
+    hasModelCredentials: () => true,
     binaryProber: () => null,
   })
 
@@ -1168,7 +1168,7 @@ export async function runM9CodingForgeProbes(ctx) {
       },
     },
     token,
-    hasGatewayToken: () => true,
+    hasModelCredentials: () => true,
     binaryProber: () => null,
   })
 

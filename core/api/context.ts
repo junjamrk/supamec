@@ -27,7 +27,7 @@ import type { PersonalLedger } from '../personal/ledger.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { WebhookDeduplicator } from '../security/webhook.ts'
 import type { ModelPort } from '../ports.ts'
-import type { AmbientJudge } from '../proactivity/ambient-judge.ts'
+import type { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
 import type { FrontAppTracker } from '../proactivity/live.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
@@ -51,6 +51,9 @@ export const MAX_BODY_BYTES = 64 * 1024
 
 export interface SuperAgentApiDeps {
   readonly appMarket?: import('../extensions/app-market.ts').AppMarket
+  readonly connectorSetup?: import('../connectors/setup-service.ts').ConnectorSetupService
+  /** Keychain-backed secret vault, for owner-entered credentials such as model API keys. */
+  readonly vault?: import('../security/vault.ts').SecretVault
   readonly store: Store
   readonly clock: Clock
   readonly caps: Capabilities
@@ -63,6 +66,9 @@ export interface SuperAgentApiDeps {
   readonly chief?: ChiefAgent
   readonly harness?: HarnessEngine
   readonly harnessTools?: HarnessToolset
+  readonly learning?: import('../learning/service.ts').LearningService
+  /** Remote access over the tailnet (core/remote). Managed only from the owner listener. */
+  readonly remoteAccess?: import('../remote/service.ts').RemoteAccessService
   readonly toolRegistry?: ToolRegistry
   readonly runtimeRegistry?: RuntimeRegistry
   readonly dualBrain?: DualBrainKB
@@ -78,7 +84,7 @@ export interface SuperAgentApiDeps {
   readonly packRegistry?: ScenarioPackRegistry
   readonly skillLoader?: SkillLoader
   readonly mcpClientHub?: McpClientHub
-  readonly ambientJudge?: AmbientJudge
+  readonly ambientEngagement?: AmbientEngagement
   readonly openLoops?: UnifiedLoopLedger
   readonly perceptionBridge?: PerceptionBridge
   readonly evolutionService?: EvolutionService
@@ -425,6 +431,7 @@ export const OWNED_RESOURCES = immutableSet([
   'packs',
   'plugins',
   'apps',
+  'connectors',
   'mcp',
   'proposals',
   'ambient',
@@ -433,6 +440,11 @@ export const OWNED_RESOURCES = immutableSet([
   'policy',
   'models',
   'workspace',
+  'clues',
+  'learning',
+  'preferences',
+  'setup',
+  'remote',
 ])
 
 export function hasSessionToolPermission(auth: RequestAuthResult, requiredAny: readonly string[]): boolean {

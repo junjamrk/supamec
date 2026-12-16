@@ -440,7 +440,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     assert.ok(oobSse)
   })
 
-  it('4. DEEP_FLOW P0/Boss-urgent whitelist + all 4 natural release boundaries + fast-dismissal backoff', async (t) => {
+  it('4. DEEP_FLOW holds all but P0/Boss-urgent loops + all 4 natural release boundaries', async (t) => {
     const store = setupStore(t, 'pb-flow-')
     const owner = 'owner-flow'
     let now = Date.parse('2026-12-09T06:00:00.000Z')
@@ -463,7 +463,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     const p1 = await bridge.recordPresence({ owner, frontApp: 'Cursor', repoPath: '/repo', gitBranch: 'main', idleSeconds: 5, focusMode: 'deep_work', timestampMs: now })
     assert.equal(p1.workflowState, 'DEEP_FLOW')
 
-    // Normal message -> buffered for DEEP_FLOW
+    // Normal message -> held for the digest during DEEP_FLOW
     now += 1000
     const normalRes = await bridge.ingestInboundChange({
       source: 'feishu-cli',
@@ -471,8 +471,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
       immediateFlush: true,
       row: makeChatChange({ id: 'df_norm', stream: 'dm_team', author: 'ou_colleague', text: 'Can you review the design doc tomorrow?', mentionRef: owner, atMs: now }),
     })
-    assert.equal(normalRes.bufferedForDeepFlow >= 1, true)
-    assert.equal(normalRes.p0BreakthroughIds.length, 0)
+    assert.equal(normalRes.interruptedLoopIds.length, 0)
 
     // Strict Boss urgent / P0 alert -> breaks through DEEP_FLOW
     now += 1000
@@ -484,7 +483,8 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
       immediateFlush: true,
       row: makeChatChange({ id: 'df_p0', stream: 'dm_boss', author: 'ou_boss', text: 'URGENT P0 production outage Sev0!', mentionRef: owner, atMs: now }),
     })
-    assert.equal(p0Res.p0BreakthroughIds.length >= 1, true)
+    assert.equal(p0Res.interruptedLoopIds.length >= 1, true)
+    assert.ok(sseEvents.some((e) => e.event === 'perception.urgent_loop'))
 
     // Boundary 1: window_focus_5s (IDE -> SupaMec/IM < 5s glance does NOT fire; >= 5s fires!)
     const patterns = createFeishuPack().imAppPatterns
@@ -496,7 +496,6 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     now += 5500
     const focusRelease = await bridge.recordPresence({ owner, frontApp: 'SupaMec', idleSeconds: 1, timestampMs: now })
     assert.equal(focusRelease.triggeredBoundary, 'window_focus_5s')
-    assert.equal(focusRelease.releasedCount >= 1, true)
 
     // Boundary 2: mic_released_15s (micActive true -> false stable >= 15s)
     now += 1000
@@ -509,28 +508,10 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     assert.equal(micRelease.triggeredBoundary, 'mic_released_15s')
 
     // Boundary 3 & 4: git_commit and agent_completed
-    const gitRel = bridge.onReleaseBoundary('git_commit', owner, { branch: 'feat/fix' }, now + 500)
-    assert.equal(gitRel.boundary, 'git_commit')
-    const agentRel = bridge.onReleaseBoundary('agent_completed', owner, { cardId: 'da_1' }, now + 1000)
-    assert.equal(agentRel.boundary, 'agent_completed')
-    assert.equal(sseEvents.filter((e) => e.event === 'perception.digest_released').length, 4)
-
-    // Fast dismissal (< 2500ms) -> attention_posteriors backoff [1h, 4h, 24h, 7d]
-    const prop = normalRes.emittedProposals[0]!
-    bridge.recordFeedback({
-      proposalId: prop.proposalId,
-      owner,
-      kind: 'proposal_fast_dismissed',
-      category: 'proactive_proposal',
-      dwellMs: 900,
-      timestampMs: now + 1200,
-    })
-    const posterior = store.rawDb
-      .prepare('SELECT cooldown_until, consecutive_dismissals FROM attention_pattern_state WHERE owner = ? AND pattern_key = ?')
-      .get(owner, prop.kind) as { cooldown_until?: number; consecutive_dismissals?: number } | undefined
-    assert.ok(posterior)
-    assert.equal((posterior.consecutive_dismissals ?? 0) >= 1, true)
-    assert.equal((posterior.cooldown_until ?? 0) >= now + 1200 + 3_500_000, true)
+    bridge.onReleaseBoundary('git_commit')
+    assert.equal(bridge.getPerceptionStats(owner).releaseBoundary, 'git_commit')
+    bridge.onReleaseBoundary('agent_completed')
+    assert.equal(bridge.getPerceptionStats(owner).releaseBoundary, 'agent_completed')
   })
 
   it('5. MeetingMinutesAdapter timeline-aligned ASR calibration + Linux headless degradation', async (t) => {

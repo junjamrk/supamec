@@ -1,8 +1,8 @@
-import { readMecEnv } from './legacy-compat.ts'
 import { ScenarioPackRuntime } from '../extensions/scenario-pack-runtime.ts'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { readCompatTier } from '../model/compat/cases.ts'
 import { z } from 'zod'
 import {
   type ScenarioPack,
@@ -25,13 +25,11 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ModelPort } from '../ports.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
-import { ClaudeRuntimeAdapter } from '../runtime/claude-adapter.ts'
-import { CodexRuntimeAdapter } from '../runtime/codex-adapter.ts'
 import { MicroVmRuntimeAdapter } from '../runtime/microvm-adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import { SkillLoader } from '../skills/loader.ts'
@@ -122,8 +120,10 @@ export async function wireCoreSubsystems(params: {
 }): Promise<WiredCoreSubsystems> {
   const { options, config, store, ownerForKnowledge } = params
 
+  const stateDir = options.dbPath === ':memory:' ? undefined : dirname(options.dbPath)
   const policyGate = store.context.services.policyGate = new UnifiedPolicyGate(store.rawDb, {
     nowMs: () => options.clock.now().getTime(),
+    ...(stateDir ? { modelTier: () => readCompatTier(stateDir, config?.chief?.model.model ?? '') } : {}),
   })
 
   const packRegistry = store.context.packRegistry
@@ -307,22 +307,10 @@ export async function wireCoreSubsystems(params: {
   })
 
   const runtimeRegistry = options.runtime?.runtimeRegistry ?? new RuntimeRegistry()
-  if (!runtimeRegistry.has('acp')) {
-    const acpDefaultCommand =
-      options.runtime?.acp?.defaultCommand
-      ?? options.runtime?.acpCommand
-      ?? readMecEnv(process.env, 'MEC_ACP_COMMAND')?.trim()
-      ?? undefined
-    const acpDefaultArgs = options.runtime?.acp?.defaultArgs ?? options.runtime?.acpArgs
-    runtimeRegistry.register(new AcpRuntimeAdapter({
-      ...(acpDefaultCommand ? { defaultCommand: acpDefaultCommand } : {}),
-      ...(acpDefaultArgs ? { defaultArgs: acpDefaultArgs } : {}),
-      ...(options.runtime?.acp?.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.runtime.acp.rpcTimeoutMs } : {}),
-      ...(options.runtime?.acp?.wrapWithSeatbelt !== undefined ? { wrapWithSeatbelt: options.runtime.acp.wrapWithSeatbelt } : {}),
-    }))
+  if (!runtimeRegistry.has('acp')) runtimeRegistry.register(new AcpRuntimeAdapter())
+  for (const agent of options.runtime?.acpAgents ?? []) {
+    if (!runtimeRegistry.has(agent.id)) runtimeRegistry.register(new AcpRuntimeAdapter(agent))
   }
-  if (!runtimeRegistry.has('claude')) runtimeRegistry.register(new ClaudeRuntimeAdapter())
-  if (!runtimeRegistry.has('codex')) runtimeRegistry.register(new CodexRuntimeAdapter())
   if (!runtimeRegistry.has('pty')) runtimeRegistry.register(new PtyRuntimeAdapter())
   if (!runtimeRegistry.has('microvm')) {
     runtimeRegistry.register(new MicroVmRuntimeAdapter({

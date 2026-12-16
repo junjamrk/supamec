@@ -21,6 +21,7 @@ import {
   type UnifiedBriefingMorningNote,
   type UnifiedBriefingPlanes,
 } from './unified-briefing-types.ts'
+import { hostTimeZone } from '../clock.ts'
 
 const hash = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex')
 
@@ -29,7 +30,7 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
 ): UnifiedBriefing {
   const now = input.now ?? new Date()
   const nowMs = now.getTime()
-  const timeZone = input.timeZone ?? 'Asia/Shanghai'
+  const timeZone = input.timeZone ?? hostTimeZone()
   const slot = input.slot ?? inferDigestSlot(nowMs, timeZone)
   const trigger = input.trigger ?? slotToScheduledTrigger(slot)
 

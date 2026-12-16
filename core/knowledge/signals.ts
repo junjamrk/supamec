@@ -133,7 +133,11 @@ export const learningSignalSchema = z.discriminatedUnion('kind', [
         ]),
       ).optional(),
       outcome: z.enum(['success', 'satisfied', 'failed', 'stopped', 'partial']).default('success'),
-      satisfied: z.boolean().optional(),
+      /** The run reached its end without crashing. This is not a claim that the task succeeded. */
+      completed: z.boolean().optional(),
+      /** Verifier verdict over typed outcome evidence. Only `verified` may train anything. */
+      verdict: z.enum(['verified', 'failed', 'tentative', 'unverified']).optional(),
+      evidenceIds: z.array(z.string().min(1).max(128)).max(64).optional(),
       summary: z.string().optional(),
       reusableSteps: z.array(z.string()).optional(),
       guardrails: z.array(z.string()).optional(),
@@ -208,6 +212,14 @@ export interface NormalizedDraftEditedPayload {
   category?: string
 }
 
+/**
+ * A trajectory may only teach when an independent verifier judged it. `completed` or
+ * `outcome: 'success'` only mean the run did not crash, so they never count as success.
+ */
+export function isVerifiedTrajectory(payload: Readonly<Record<string, unknown>>): boolean {
+  return payload.verdict === 'verified'
+}
+
 export function normalizeDraftEditedPayload(payload: Record<string, unknown>): NormalizedDraftEditedPayload {
   const rawOriginal = payload.originalText ?? payload.originalBody ?? ''
   const rawEdited = payload.editedText ?? payload.editedBody ?? ''
@@ -247,10 +259,8 @@ export function normalizeLearningSignal(raw: unknown): LearningSignal {
 }
 
 export const PROPOSAL_KINDS = [
-  'send_mode_promotion',
   'initiative_demotion',
   'dream_owner_locked',
-  'person_merge',
   'skill_promote',
   'disclosure_rule',
 ] as const

@@ -363,14 +363,6 @@ const KB_INDEXES_SQL = `
     PRIMARY KEY (network, external_id)
   ) STRICT;
 
-  CREATE TABLE IF NOT EXISTS kb_person_merge_suggestions (
-    id TEXT PRIMARY KEY,
-    person_a TEXT NOT NULL,
-    person_b TEXT NOT NULL,
-    evidence_diff_json TEXT NOT NULL CHECK (json_valid(evidence_diff_json)),
-    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','merged','distinct')),
-    created_at TEXT NOT NULL
-  ) STRICT;
 
 `
 

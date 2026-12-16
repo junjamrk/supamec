@@ -1,4 +1,5 @@
 import SwiftUI
+import SupaMecAPI
 
 struct MarketActivity: Decodable {
   struct Health: Decodable { let error: String?; let runsLastHour: Int; let lastScan: Double? }
@@ -201,10 +202,10 @@ struct MarketActivityView: View {
     do {
       data = try await market.activity(for: app, submit: body)
       error = nil
-    } catch CoreReadError.badStatus(409) where body?["operation"] as? String == "forget" {
+    } catch CoreError.badStatus(409) where body?["operation"] as? String == "forget" {
       data = nil
       error = "经验或应用版本已变化，请刷新运行记录后核对。"
-    } catch CoreReadError.badStatus(409) {
+    } catch CoreError.badStatus(409) {
       error = "复核未通过，请检查证据版本、判断与待验收记录，刷新后再试。"
     } catch {
       data = nil

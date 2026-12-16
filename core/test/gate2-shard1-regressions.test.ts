@@ -15,6 +15,7 @@ import { EgressBroker } from '../security/egress-broker.ts'
 import { signSessionToken } from '../security/session-token.ts'
 import { Store } from '../storage/store.ts'
 import { handleSuperAgentRoute } from '../api/router.ts'
+import type { HarnessCoreState } from '../harness/types.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { createCodingTools } from '../../packs/coding/code-tools.ts'
 import { BaseGitForgeProvider } from '../../packs/coding/git-forge.ts'
@@ -179,23 +180,7 @@ describe('Gate 2 Challenger Shard 1 Permanent Regressions', () => {
       autoStart: false,
     })
     const sessId = spawned.sessions[0]!.sessionId
-    ;(harness as unknown as {
-      core: {
-        pendingApprovals: Map<
-          string,
-          {
-            approvalId: string
-            runId: string
-            sessionId: string
-            owner: string
-            toolName: string
-            args: Record<string, unknown>
-            reason: string
-            createdAt: number
-          }
-        >
-      }
-    }).core.pendingApprovals.set(sessId, {
+    ;(harness as unknown as { core: HarnessCoreState }).core.store.approvals.create({
       approvalId: 'appr_reg_1',
       runId: run.runId,
       sessionId: sessId,
@@ -203,6 +188,7 @@ describe('Gate 2 Challenger Shard 1 Permanent Regressions', () => {
       toolName: 'file_edit',
       args: { path: 'a.txt', oldText: 'hello', newText: 'world' },
       reason: 'tool_require_approval',
+      source: 'loop',
       createdAt: clock.now().getTime(),
     })
 

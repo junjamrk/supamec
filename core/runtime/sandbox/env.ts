@@ -1,5 +1,5 @@
 import { immutableSet } from '../../sdk/collections.ts'
-import { canonicalMecEnv, matchesOwnerCredential, readMecEnv } from '../../bootstrap/legacy-compat.ts'
+import { canonicalMecEnv, matchesOwnerCredential } from '../../bootstrap/legacy-compat.ts'
 import { spawn } from 'node:child_process'
 import { accessSync, constants as fsConstants, existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -242,35 +242,6 @@ export const defaultSandboxCommandRunner: SandboxCommandRunner = (command, args,
       resolvePromise({ exitCode: code, stdout, stderr })
     })
   })
-}
-
-export function assertNoNestedSandbox(
-  runtimeKind: 'codex' | 'claude' | 'acp' | 'pty',
-  sandboxTier: SandboxTier,
-  env?: NodeJS.ProcessEnv,
-): void {
-  if (runtimeKind !== 'codex' && runtimeKind !== 'claude') {
-    return
-  }
-  if (sandboxTier === 'srt') {
-    throw new RuntimeSandboxError('nested_sandbox_forbidden', {
-      runtimeId: runtimeKind,
-      tier: sandboxTier,
-      detail: `${runtimeKind} must use native sandboxing ONLY; wrapping inside srt (sandbox-exec) is forbidden`,
-    })
-  }
-  if (
-    env &&
-    (env.SRT_ACTIVE === '1' ||
-      env.SANDBOX_RUNTIME === 'srt' ||
-      readMecEnv(env, 'MEC_SANDBOX_WRAPPER') === 'srt')
-  ) {
-    throw new RuntimeSandboxError('nested_sandbox_forbidden', {
-      runtimeId: runtimeKind,
-      tier: sandboxTier,
-      detail: `Detected active srt wrapper in environment while starting native-sandboxed ${runtimeKind}`,
-    })
-  }
 }
 
 export function assertSensitivityAllowed(

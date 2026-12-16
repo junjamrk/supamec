@@ -1,3 +1,4 @@
+import { stricterLevel, type AutonomyLevel } from '../../policy/autonomy.ts'
 import type { z } from 'zod'
 import type { SensitivityLevel } from '../../chief/tools.ts'
 import type { Ref } from '../../domain.ts'
@@ -142,7 +143,7 @@ export function createKnowledgeAndDraftTools(
       intent: OutboundIntentRecord
       memoryTrustTags: TrustTag[]
       requiresApproval: boolean
-      sendMode: string
+      autonomy: AutonomyLevel
     }> {
       const gate = ctx.outboundGate ?? opts.outboundGate
       if (!gate) {
@@ -213,9 +214,10 @@ export function createKnowledgeAndDraftTools(
         ...(contextRev !== undefined ? { contextRev } : {}),
         contactRef: input.contactRef ?? input.target,
         category: input.category ?? 'general',
-        requestedSendMode: isAgent
-          ? (input.requestedSendMode === 'strict' ? 'strict' as const : 'default' as const)
-          : input.requestedSendMode,
+        // An agent asks at most for approval; an owner request passes through.
+        ...(isAgent
+          ? { requestedLevel: stricterLevel(input.requestedLevel ?? 'ask', 'ask') }
+          : input.requestedLevel !== undefined ? { requestedLevel: input.requestedLevel } : {}),
         ...(memoryTrustTags.length > 0 ? { memoryTrustTags } : {}),
         isChildSession: session ? Boolean(session.parentSessionId) : true,
         ...(ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget } : {}),
@@ -230,8 +232,8 @@ export function createKnowledgeAndDraftTools(
         ok: true,
         intent,
         memoryTrustTags,
-        requiresApproval: intent.sendMode !== 'auto-silent',
-        sendMode: intent.sendMode ?? 'default',
+        requiresApproval: intent.autonomy !== 'silent_auto',
+        autonomy: intent.autonomy ?? 'ask',
       }
     },
   }

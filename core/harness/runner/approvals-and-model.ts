@@ -25,87 +25,85 @@ export async function resolvePendingApprovalOp(
   if (!session) {
     throw new HarnessPolicyError('not_found', 'I4', `Session not found: ${sessionId}`)
   }
-  const pending = core.pendingApprovals.get(sessionId)
-  if (!pending) {
+  const pending = opts.approvalId
+    ? core.store.approvals.get(opts.approvalId)
+    : core.store.approvals.listPending({ sessionId }).at(-1) ?? null
+  if (!pending || pending.status !== 'pending') {
     throw new HarnessPolicyError('not_found', 'I4', `No pending policy approval for session '${sessionId}'`)
   }
-  if (opts.approvalId && pending.approvalId !== opts.approvalId) {
+  if (pending.sessionId !== sessionId) {
     throw new HarnessPolicyError('invalid_state', 'I4', `Approval id mismatch for session '${sessionId}'`)
   }
+  if (!core.store.approvals.decide(pending.approvalId, opts.approved ? 'approved' : 'rejected', now, opts.reason)) {
+    throw new HarnessPolicyError('invalid_state', 'I4', `Approval '${pending.approvalId}' was already settled`)
+  }
 
-  core.pendingApprovals.delete(sessionId)
+  const resolvedPayload = { approvalId: pending.approvalId, toolName: pending.toolName, approved: opts.approved, ...(opts.reason ? { reason: opts.reason } : {}) }
+  if (!opts.approved) emitApprovalRejectedSignal(core, session, pending, opts.reason)
+
+  const waiter = core.approvalWaiters.get(pending.approvalId)
+  if (waiter) {
+    core.approvalWaiters.delete(pending.approvalId)
+    if (opts.approved) core.store.approvals.markConsumed(pending.approvalId, now)
+    waiter(opts.approved ? 'approved' : 'rejected')
+    const running = core.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
+    core.emitAndRecordEvent({
+      runId: session.runId, sessionId, kind: 'approval.resolved', taintTags: running.taintTags, payload: resolvedPayload, nowMs: now,
+      canonicalSse: { event: 'session.state', payload: { state: 'running', blockedReason: null } },
+    })
+    return running
+  }
 
   if (!opts.approved) {
     const updated = core.store.updateSession(
       sessionId,
-      {
-        state: 'blocked',
-        blockedReason: opts.reason ?? `policy_approval_rejected:${pending.toolName}`,
-      },
+      { state: 'blocked', blockedReason: opts.reason ?? `policy_approval_rejected:${pending.toolName}` },
       now,
     )!
     core.emitAndRecordEvent({
-      runId: session.runId,
-      sessionId,
-      kind: 'approval.resolved',
-      taintTags: updated.taintTags,
-      payload: { approvalId: pending.approvalId, toolName: pending.toolName, approved: false, reason: opts.reason },
-      nowMs: now,
-      canonicalSse: {
-        event: 'session.state',
-        payload: { state: 'blocked', blockedReason: updated.blockedReason },
-      },
-    })
-    const owner = pending.owner || core.store.getRun(session.runId)?.owner || 'owner'
-    emitLearningSignal(core, {
-      kind: 'tool_policy_rejected',
-      owner,
-      brain: 'work',
-      sessionId,
-      runId: session.runId,
-      payload: {
-        sessionId,
-        runId: session.runId,
-        approvalId: pending.approvalId,
-        toolName: pending.toolName,
-        argsSummary: JSON.stringify(pending.args ?? {}).slice(0, 300),
-        reason: opts.reason ?? `policy_approval_rejected:${pending.toolName}`,
-        role: session.role,
-      },
+      runId: session.runId, sessionId, kind: 'approval.resolved', taintTags: updated.taintTags, payload: resolvedPayload, nowMs: now,
+      canonicalSse: { event: 'session.state', payload: { state: 'blocked', blockedReason: updated.blockedReason } },
     })
     return updated
   }
 
-  core.approvedToolGrants.add(`${sessionId}:${pending.toolName}`)
-  const waiting = core.store.updateSession(
-    sessionId,
-    { state: 'waiting', blockedReason: null },
-    now,
-  )!
+  const waiting = core.store.updateSession(sessionId, { state: 'waiting', blockedReason: null }, now)!
   core.emitAndRecordEvent({
-    runId: session.runId,
-    sessionId,
-    kind: 'approval.resolved',
-    taintTags: waiting.taintTags,
-    payload: { approvalId: pending.approvalId, toolName: pending.toolName, approved: true },
-    nowMs: now,
-    canonicalSse: {
-      event: 'session.state',
-      payload: { state: 'waiting', blockedReason: null },
-    },
+    runId: session.runId, sessionId, kind: 'approval.resolved', taintTags: waiting.taintTags, payload: resolvedPayload, nowMs: now,
+    canonicalSse: { event: 'session.state', payload: { state: 'waiting', blockedReason: null } },
   })
-
-  if (opts.resumeAfterApprove !== false && core.store.hasResumableTranscript(sessionId)) {
+  const resumable = isExternalCliRuntime(session.runtimeId)
+    ? Boolean(session.nativeSessionId)
+    : core.store.hasResumableTranscript(sessionId)
+  if (opts.resumeAfterApprove !== false && resumable) {
     return relaunchSession(sessionId, {
-      prompt: `[Policy Approval Granted] Owner approved execution of tool '${pending.toolName}' (${pending.approvalId}). Continue and execute now.`,
+      prompt: `[Policy Approval Granted] Owner approved one call of '${pending.toolName}' (${pending.approvalId}). Continue and execute now.`,
     })
   }
   return waiting
 }
 
+function emitApprovalRejectedSignal(core: HarnessCoreState, session: HarnessSession, pending: PendingPolicyApproval, reason?: string): void {
+  emitLearningSignal(core, {
+    kind: 'tool_policy_rejected',
+    owner: pending.owner || core.store.getRun(session.runId)?.owner || 'owner',
+    brain: 'work',
+    sessionId: session.sessionId,
+    runId: session.runId,
+    payload: {
+      sessionId: session.sessionId,
+      runId: session.runId,
+      approvalId: pending.approvalId,
+      toolName: pending.toolName,
+      argsSummary: JSON.stringify(pending.args ?? {}).slice(0, 300),
+      reason: reason ?? `policy_approval_rejected:${pending.toolName}`,
+      role: session.role,
+    },
+  })
+}
+
 export function listPendingApprovalsOp(core: HarnessCoreState, runId?: string): PendingPolicyApproval[] {
-  const items = [...core.pendingApprovals.values()]
-  return runId ? items.filter((p) => p.runId === runId) : items
+  return core.store.approvals.listPending(runId ? { runId } : {})
 }
 
 export function switchModelOp(

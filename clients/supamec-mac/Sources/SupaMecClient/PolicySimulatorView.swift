@@ -32,7 +32,7 @@ public struct PolicySimulatorView: View {
   @State private var audience: String = ""
   @State private var trustTagsText: String = "owner_verified"
   @State private var initiativeOverride: Int? = nil
-  @State private var sendModeOverride: String = ""
+  @State private var levelOverride: String = ""
   @State private var draftText: String = "按约定 48 小时内给出结论。"
 
   // Results & status
@@ -228,7 +228,7 @@ public struct PolicySimulatorView: View {
           .labelsHidden()
           .frame(height: 30)
         }
-        fieldRow("SendMode Override", text: $sendModeOverride, placeholder: "可选 strict / default / auto-silent")
+        fieldRow("Autonomy Level Override", text: $levelOverride, placeholder: "可选 observe / draft / ask / auto_undo / silent_auto")
       }
       Text("草稿正文 (Text)").font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
       TextEditor(text: $draftText)
@@ -290,11 +290,11 @@ public struct PolicySimulatorView: View {
           foreground: res.allowedWithoutApproval ? Theme.green : Color(rgb: 0x9a5b13),
           background: res.allowedWithoutApproval ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xfef6e7)
         )
-        Badge(text: "effective: \(res.effectiveSendMode)", foreground: Theme.agent, background: Theme.purple)
+        Badge(text: "effective: \(autonomyLevelLabel(res.effectiveLevel))", foreground: Theme.agent, background: Theme.purple)
         Badge(text: "initiative: \(res.initiativeLevel)", foreground: Theme.ink, background: Color(rgb: 0xf2f2f5))
       }
       Text(verbatim: res.reason).font(Theme.font(12)).foregroundStyle(Theme.ink)
-      Text(verbatim: "配置档位: \(res.configuredSendMode) · 熔断余量: \(res.circuitBreakerRemainingQuota) · 晋升进度: \(String(format: "%.0f%%", res.sendModePromotionProgress * 100))")
+      Text(verbatim: "配置档位: \(autonomyLevelLabel(res.configuredLevel)) · 熔断余量: \(res.circuitBreakerRemainingQuota)")
         .font(.system(size: 11, design: .monospaced))
         .foregroundStyle(Theme.muted)
       if res.loophole5TrustDowngrade {
@@ -352,7 +352,7 @@ public struct PolicySimulatorView: View {
           trustTags: tags.isEmpty ? nil : tags,
           targetKind: targetKind,
           initiativeOverride: initiativeOverride,
-          sendModeOverride: sendModeOverride.isEmpty ? nil : sendModeOverride
+          levelOverride: levelOverride.isEmpty ? nil : levelOverride
         )
       }
     } catch {

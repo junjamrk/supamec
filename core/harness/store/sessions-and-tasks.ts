@@ -2,7 +2,7 @@ import { migratedWorktreePath } from '../../workspace/worktree-migration.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ApiVerificationReceipt } from '../../api/schemas.ts'
-import type { SendMode } from '../../domain.ts'
+import { legacySendModeToken, parseAgentSessionLevel } from '../../policy/autonomy.ts'
 import type { RuntimeSensitivity, SandboxTier } from '../../runtime/adapter.ts'
 import {
   mergeTaintTags,
@@ -131,7 +131,7 @@ export class SessionsAndTasksStore {
       input.pgid ?? null,
       JSON.stringify(taintTags),
       maxSensitivity,
-      input.sendMode ?? 'default',
+      legacySendModeToken(input.autonomy ?? 'ask'),
       input.budgetTokens ?? DEFAULT_SESSION_BUDGET_TOKENS,
       input.usedTokens ?? 0,
       input.turns ?? 0,
@@ -438,7 +438,7 @@ export class SessionsAndTasksStore {
       pgid: row.pgid == null ? null : Number(row.pgid),
       taintTags: parseStringArray(row.taint_tags_json),
       maxSensitivity: String(row.max_sensitivity) as ProviderCeiling,
-      sendMode: String(row.send_mode) as SendMode,
+      autonomy: parseAgentSessionLevel(row.send_mode) ?? 'ask',
       budgetTokens: allocatedBudgetTokens,
       allocatedBudgetTokens,
       usedTokens: Number(row.used_tokens),

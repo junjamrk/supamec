@@ -11,6 +11,9 @@ import {
   type RuntimeCapabilities,
   type RuntimeEgressPolicy,
   type RuntimeForkResult,
+  type RuntimePermissionBridge,
+  type RuntimePermissionDecision,
+  type RuntimePermissionRequest,
   type RuntimeSensitivity,
   type RuntimeStartInput,
   type SandboxBuildOptions,
@@ -28,6 +31,9 @@ export type {
   RuntimeCapabilities,
   RuntimeEgressPolicy,
   RuntimeForkResult,
+  RuntimePermissionBridge,
+  RuntimePermissionDecision,
+  RuntimePermissionRequest,
   RuntimeSensitivity,
   RuntimeStartInput,
   SandboxBuildOptions,
@@ -52,15 +58,6 @@ export interface ComputerProvider {
   readonly supportsWritableRoots: boolean
   resolveTier(opts?: { readOnly?: boolean; preferredTier?: SandboxTier }): SandboxTier
 }
-
-export const EXTERNAL_CLI_RUNTIME_IDS: readonly string[] = [
-  'codex',
-  'claude',
-  'opencode',
-  'acp',
-  'pty',
-  'microvm',
-]
 
 export const DEFAULT_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
   supportsHotModelSwitch: false,
@@ -268,6 +265,24 @@ export interface RuntimeSteerInput {
   action?: 'steer' | 'conclude_now' | 'rethink'
 }
 
+export interface RuntimeToolLocation {
+  path: string
+  line?: number
+}
+
+/** A file change the agent reported for a tool call (full texts; `oldText` is null for a new file). */
+export interface RuntimeToolDiff {
+  path: string
+  oldText: string | null
+  newText: string
+}
+
+export interface RuntimePlanEntry {
+  content: string
+  priority: string
+  status: string
+}
+
 export type RuntimeEvent =
   | {
       type: 'started'
@@ -297,6 +312,9 @@ export type RuntimeEvent =
       toolName: string
       callId?: string
       input?: unknown
+      kind?: string
+      locations?: readonly RuntimeToolLocation[]
+      diffs?: readonly RuntimeToolDiff[]
     }
   | {
       type: 'tool_result'
@@ -308,6 +326,28 @@ export type RuntimeEvent =
       callId?: string
       output?: unknown
       isError?: boolean
+      kind?: string
+      locations?: readonly RuntimeToolLocation[]
+      diffs?: readonly RuntimeToolDiff[]
+    }
+  | {
+      type: 'plan'
+      sessionId: string
+      runId: string
+      runtimeId: string
+      ts: string
+      entries: readonly RuntimePlanEntry[]
+    }
+  | {
+      type: 'usage'
+      sessionId: string
+      runId: string
+      runtimeId: string
+      ts: string
+      /** Tokens currently in the agent's context window, out of `size`. */
+      used: number
+      size: number
+      costUsd?: number
     }
   | {
       type: 'steered'
@@ -325,6 +365,8 @@ export type RuntimeEvent =
       ts: string
       text?: string
       nativeSessionId?: string
+      /** Why the agent ended the turn, when the protocol reports it (`end_turn`, `max_tokens`, ...). */
+      stopReason?: string
       usage?: {
         inputTokens: number
         cachedInputTokens: number
@@ -407,12 +449,16 @@ export class RuntimeRegistry {
     return this.adapters.delete(id)
   }
 
+  /**
+   * A bare name (`codex`, `claude`: the retired built-in runtimes) resolves to the owner's ACP
+   * agent of that name, so existing specs keep working once the agent is installed.
+   */
   get(id: string): RuntimeAdapter | undefined {
-    return this.adapters.get(id)
+    return this.adapters.get(id) ?? (id.includes(':') ? undefined : this.adapters.get(`acp:${id}`))
   }
 
   require(id: string): RuntimeAdapter {
-    const found = this.adapters.get(id)
+    const found = this.get(id)
     if (!found) {
       throw new Error(`RuntimeAdapter not registered: ${id}`)
     }
@@ -420,7 +466,7 @@ export class RuntimeRegistry {
   }
 
   has(id: string): boolean {
-    return this.adapters.has(id)
+    return this.get(id) !== undefined
   }
 
   list(): RuntimeAdapter[] {

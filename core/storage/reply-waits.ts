@@ -179,7 +179,7 @@ export class ReplyWaits {
   }
   current(owner:string,obligation:string,chat?:ChatActionScope & {epoch:string}) {
     const r=this.db.prepare(`SELECT w.*,a.accepted_at,a.epoch,a.chat_scope,a.chat_version,a.chat_root,o.data FROM reply_waits w JOIN obligation_actions a USING(owner,request_id)
-      LEFT JOIN personal_obligations o ON o.id=w.obligation AND o.owner=w.owner AND o.phase=a.phase
+      LEFT JOIN responsibility_loops o ON o.id=w.obligation AND o.owner=w.owner AND o.phase=a.phase
       WHERE w.owner=? AND w.obligation=? AND a.chat_scope IS ? AND a.chat_version IS ? AND a.chat_root IS ? AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)`).get(owner,obligation,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null)
     if(!r)return
     const epoch=chat?.epoch ?? (r.data && businessEpoch(JSON.parse(String(r.data))))
@@ -197,7 +197,7 @@ export class ReplyWaits {
   }
   watchesForReply(source:string,member:string,row:Change) {
     if(!row.replyTo || row.isSelf || row.authorKind!=='human' || row.kind!=='message.created')return []
-    return this.db.prepare(`SELECT o.id,o.owner,o.project,o.entity FROM reply_waits w JOIN personal_obligations o ON o.id=w.obligation
+    return this.db.prepare(`SELECT o.id,o.owner,o.project,o.entity FROM reply_waits w JOIN responsibility_loops o ON o.id=w.obligation
       WHERE w.connector=? AND w.session_owner=? AND w.stream=? AND w.anchor=? AND w.peer=?
       AND o.phase IN ('pending_me','waiting_other') AND w.request_id=(
         SELECT request_id FROM obligation_actions WHERE obligation=w.obligation ORDER BY seq DESC LIMIT 1)`)

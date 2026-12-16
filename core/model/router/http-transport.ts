@@ -14,7 +14,7 @@ import {
   retryAfterDelayMs,
   type SseStreamFormat,
 } from '../structured.ts'
-import { readDynamicSecret, readGatewayRuntimeKey } from './discovery.ts'
+import { readDynamicSecret } from './discovery.ts'
 import {
   executeSdkStreamTurnForRouter,
   executeSdkTurnForRouter,
@@ -22,7 +22,7 @@ import {
   type SdkTransportContext,
 } from './sdk-transport.ts'
 import {
-  GatewayBudgetError,
+  ModelBudgetError,
   type LogicalRole,
   ModelPolicyViolationError,
   type ResolvedRouteCandidate,
@@ -156,9 +156,7 @@ export async function generateStructuredWithRouter<T>(
         return req.output.parse(JSON.parse(res.text))
       }
       const prov = ctx.providers.get(candidate.providerId)!
-      const tokenProvider = prov.kind === 'aiu-gateway'
-        ? () => readGatewayRuntimeKey(ctx.options.gatewayDataDir, ctx.options.aiuAppHomeDir)
-        : () => readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
+      const tokenProvider = () => readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
       const endpoint = candidate.wireApi === 'anthropic'
         ? `${prov.baseUrl}/messages`
         : candidate.wireApi === 'responses'
@@ -203,7 +201,7 @@ export async function generateStructuredWithRouter<T>(
       return result
     } catch (error) {
       if ((req.signal ?? req.abortSignal)?.aborted) throw error
-      if (error instanceof GatewayBudgetError || error instanceof ModelPolicyViolationError) throw error
+      if (error instanceof ModelBudgetError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       lastError = error
@@ -233,7 +231,6 @@ export async function executeTurnWithRouter(
 
       const { endpoint, headers, body } = buildHttpRequestForCandidate(
         ctx.providers,
-        ctx.options,
         candidate,
         request,
         false,
@@ -268,7 +265,7 @@ export async function executeTurnWithRouter(
       return parsed
     } catch (error) {
       if ((request.signal ?? request.abortSignal)?.aborted) throw error
-      if (error instanceof GatewayBudgetError || error instanceof ModelPolicyViolationError) throw error
+      if (error instanceof ModelBudgetError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       lastError = error
@@ -306,7 +303,6 @@ export async function *executeStreamTurnWithRouter(
 
       const { endpoint, headers, body } = buildHttpRequestForCandidate(
         ctx.providers,
-        ctx.options,
         candidate,
         request,
         true,
@@ -396,7 +392,7 @@ export async function *executeStreamTurnWithRouter(
       return
     } catch (error) {
       if ((request.signal ?? request.abortSignal)?.aborted) throw error
-      if (error instanceof GatewayBudgetError || error instanceof ModelPolicyViolationError) throw error
+      if (error instanceof ModelBudgetError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       if (emittedContent) throw error

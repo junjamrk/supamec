@@ -33,10 +33,10 @@ import { createRecognizerRegistry } from '../derive/recognizers/index.ts'
 import { argusCardTitle } from '../watch/card-input.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { UnifiedToolPlane } from '../tools/registry.ts'
-import { SendModeStore } from '../outbound/send-mode.ts'
 import type { ProactiveDecision } from '../proactivity/engine.ts'
 import type { Capability, UserSessionConnector } from '../ports.ts'
 import { Store } from '../storage/store.ts'
+import type { HarnessCoreState } from '../harness/types.ts'
 import { at, dir, message, start, stream } from './fixture.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -54,7 +54,7 @@ async function setup(t: TestContext, seconds = 0, makeCaps?: (clock: VirtualCloc
       clock, dbPath: join(folder, 'state.sqlite'), apiPort: 0 })
     const url = await engine.start()
     engines.push(engine)
-    async function get<T>(path: string, shape: z.ZodType<T>) {
+    async function get<T>(path: string, shape: z.ZodType<T, z.ZodTypeDef, unknown>) {
       const res = await request(url + path)
       const body = await res.json()
       assert.equal(res.status, 200, JSON.stringify(body))
@@ -311,11 +311,11 @@ it('boots core/main.ts with live defaults, --observe-only override, fail-closed 
       gateway: { triageModel: 'Aiden/triage-fast', chiefModel: 'Aiden/chief-strong' },
     },
     token: 'test-token-1234567890',
-    hasGatewayToken: () => false,
+    hasModelCredentials: () => false,
   })
 
   assert.equal(daemon.config.observeOnly, false)
-  const expectedBasePacks = ['coding', 'research', 'github', 'voice']
+  const expectedBasePacks = ['coding', 'research', 'github']
   const expectedPacks = daemon.packsEnabled.includes('bytedance')
     ? [...expectedBasePacks, 'bytedance']
     : expectedBasePacks
@@ -324,7 +324,7 @@ it('boots core/main.ts with live defaults, --observe-only override, fail-closed 
   assert.deepEqual(daemon.connectors, [])
   assert.equal(daemon.triageModel, 'Aiden/triage-fast')
   assert.equal(daemon.chiefModel, 'Aiden/chief-strong')
-  assert.equal(daemon.hasGatewayToken, false)
+  assert.equal(daemon.hasModelCredentials, false)
 
   const url = await daemon.start()
   try {
@@ -590,7 +590,7 @@ it('M0-INT: onInboxDelivered pages strictly after beforeId beyond the first deli
   }
 })
 
-it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientJudge + triageModel, and domain-agnostic packs wire end-to-end', async t => {
+it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and domain-agnostic packs wire end-to-end', async t => {
   const request = await loopbackClient(t)
   const folder = mkdtempSync(join(tmpdir(), 'wave3-m7a-'))
   t.after(() => rmSync(folder, { recursive: true, force: true }))
@@ -621,7 +621,7 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientJudge + triageModel, and domain
       packs: { enabled: ['coding', 'research', 'github', 'voice'], config: {} },
     },
     token,
-    hasGatewayToken: () => false,
+    hasModelCredentials: () => false,
     triageModel: {
       model: 'Aiden/triage-test',
       async generate<T>(req: { context: string }) {
@@ -719,8 +719,8 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientJudge + triageModel, and domain
     assert.equal(ambGet.status, 200)
     const ambBody = await ambGet.json() as { policy: { effectiveGroupPolicy: string } }
     assert.equal(ambBody.policy.effectiveGroupPolicy, 'every_message')
-    assert.equal(daemon.ambientJudge()?.shouldObserveRoom('owner_v4', 'room_quiet'), true)
-    const obsRes = daemon.ambientJudge()!.observeMessage({
+    assert.equal(daemon.ambientEngagement()?.shouldObserveRoom('owner_v4', 'room_quiet'), true)
+    const obsRes = daemon.ambientEngagement()!.observeMessage({
       owner: 'owner_v4',
       stream: 'room_quiet',
       eventId: 'ev_amb_1',
@@ -729,7 +729,7 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientJudge + triageModel, and domain
       nowMs: 1_000,
     })
     assert.equal(obsRes.accepted, true)
-    const evalRes = await daemon.ambientJudge()!.evaluateRoom('owner_v4', 'room_quiet', { force: true, nowMs: 2_000 })
+    const evalRes = await daemon.ambientEngagement()!.evaluateRoom('owner_v4', 'room_quiet', { force: true, nowMs: 2_000 })
     assert.equal(evalRes.evaluated, true)
     assert.equal(evalRes.engaged, false)
     assert.equal(triageCalls.length, 1)
@@ -742,32 +742,10 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientJudge + triageModel, and domain
     const createProp = await request(`${url}/api/proposals`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ kind: 'send_mode_promotion', scopeKey: 'contact:bob', payload: { contactRef: 'contact:bob' } }),
+      body: JSON.stringify({ kind: 'initiative_demotion', scopeKey: 'contact:bob', payload: { contactRef: 'contact:bob' } }),
     })
     assert.equal(createProp.status, 201)
     const createdPropBody = await createProp.json() as { proposal: { proposalId: string } }
-    // Guard: confirming send_mode_promotion with <10 unmodified drafts must fail with 409 (never silently accepted)
-    const blockedProp = await request(`${url}/api/proposals/${createdPropBody.proposal.proposalId}/confirm`, {
-      method: 'POST',
-      headers,
-    })
-    assert.equal(blockedProp.status, 409)
-    const baseAt = Date.now()
-    const smDb = new DatabaseSync(daemon.dbPath)
-    try {
-      const sendModes = new SendModeStore(smDb)
-      for (let i = 0; i < 10; i += 1) {
-        sendModes.recordPromotionEvent({
-          owner: 'owner_v4',
-          contactRef: 'contact:bob',
-          category: 'general',
-          modified: false,
-          at: baseAt - i * 1_000,
-        })
-      }
-    } finally {
-      smDb.close()
-    }
     const confirmProp = await request(`${url}/api/proposals/${createdPropBody.proposal.proposalId}/confirm`, {
       method: 'POST',
       headers,
@@ -940,7 +918,7 @@ it('M7 integration: UnifiedToolPlane + seedPolicyGate, /api/mcp/servers, /api/ha
       personalHost: { enabled: true },
     },
     token,
-    hasGatewayToken: () => false,
+    hasModelCredentials: () => false,
   })
 
   // Defaults & config alignment in core/main.ts
@@ -1038,20 +1016,7 @@ it('M7 integration: UnifiedToolPlane + seedPolicyGate, /api/mcp/servers, /api/ha
       autoStart: false,
     })
     const sessId = spawned.sessions[0]!.sessionId
-    ;(harness as unknown as {
-      core: {
-        pendingApprovals: Map<string, {
-          approvalId: string
-          sessionId: string
-          runId: string
-          owner: string
-          toolName: string
-          args: Record<string, unknown>
-          reason: string
-          createdAt: number
-        }>
-      }
-    }).core.pendingApprovals.set(sessId, {
+    ;(harness as unknown as { core: HarnessCoreState }).core.store.approvals.create({
       approvalId: 'appr_m7_1',
       sessionId: sessId,
       runId: run.runId,
@@ -1059,6 +1024,7 @@ it('M7 integration: UnifiedToolPlane + seedPolicyGate, /api/mcp/servers, /api/ha
       toolName: 'file_write',
       args: { path: 'a.ts' },
       reason: 'requires approval',
+      source: 'loop',
       createdAt: Date.now(),
     })
     const apprList = await request(`${url}/api/harness/approvals`, { headers: { 'X-Mec-Token': token } })

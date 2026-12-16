@@ -5,9 +5,9 @@ import type {
   StreamChunk,
   ToolCallItem,
 } from '../../ports.ts'
-import { aggregateSseResponsesBody, ModelFailure } from '../structured.ts'
+import { ModelFailure } from '../structured.ts'
 import type { RouterBudgetTracker } from './budget.ts'
-import { readDynamicSecret, readGatewayRuntimeKey } from './discovery.ts'
+import { readDynamicSecret } from './discovery.ts'
 import {
   type AiSdkUsageLike,
   type BudgetLimits,
@@ -44,37 +44,6 @@ export function buildRegistryForRouter(ctx: SdkTransportContext) {
   const map: Record<string, ProviderV4Like> = {}
 
   for (const p of ctx.providers.values()) {
-    if (p.kind === 'aiu-gateway') {
-      const gwFetch: typeof fetch = async (input, init) => {
-        const key = readGatewayRuntimeKey(ctx.options.gatewayDataDir, ctx.options.aiuAppHomeDir) ?? ''
-        const headers = new Headers(init?.headers)
-        if (key) headers.set('authorization', `Bearer ${key}`)
-        if (!headers.has('x-openai-actor-authorization')) headers.set('x-openai-actor-authorization', 'aiu')
-        const res = await ctx.transport(input, { ...init, headers })
-        const bodyRaw = init?.body
-        let wantsStream = false
-        if (typeof bodyRaw === 'string') {
-          try { wantsStream = (JSON.parse(bodyRaw) as { stream?: boolean }).stream === true } catch { wantsStream = false }
-        }
-        if (!wantsStream && res.ok && (res.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
-          const agg = await aggregateSseResponsesBody(res)
-          return new Response(JSON.stringify(agg), { status: res.status, headers: { 'content-type': 'application/json' } })
-        }
-        return res
-      }
-      const openai = createOpenAI({ baseURL: p.baseUrl, apiKey: 'aiu-dynamic-runtime-key', fetch: gwFetch })
-      map[p.id] = ai.customProvider({
-        languageModels: {},
-        fallbackProvider: {
-          specificationVersion: 'v4',
-          languageModel: (modelId: string) => p.wireApi === 'chat' ? openai.chat(modelId) : openai.responses(modelId),
-          embeddingModel: (modelId: string) => openai.embeddingModel?.(modelId),
-          imageModel: (modelId: string) => openai.imageModel?.(modelId),
-        },
-      })
-      continue
-    }
-
     const dynamicFetch: typeof fetch = async (input, init) => {
       const secret = readDynamicSecret(p.envKey, p.authCommand, p.apiKey)
       const headers = new Headers(init?.headers)

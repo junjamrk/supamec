@@ -10,12 +10,13 @@ import {
   agentSpecHttpUpsertSchema,
 } from '../harness/agent-spec.ts'
 import { gapSchema, linkSchema } from '../ports.ts'
+import { autonomyLevelSchema } from '../policy/autonomy.ts'
+import { apiErrorSchema, sseEvents } from './contract.ts'
 
 export const personalFeedStatusResponse = z.object({sources:z.array(z.object({
   name:z.string().min(1),link:linkSchema,ready:z.boolean(),openGaps:z.number().int().nonnegative(),localVerification:z.boolean(),
 }))})
 export const healthResponse = z.object({ ok: z.literal(true) })
-export const errorResponse = z.object({ error: z.string() })
 export const conversationsResponse = z.object({ items: z.array(conversationSchema.extend({
   lastMessage: z.object({ id: publicChangeSchema.shape.id, occurredAt: instantSchema, summary: z.string() }).nullable(),
 })) })
@@ -66,20 +67,17 @@ export const statusResponse = z.object({
   capabilities: z.array(z.object({ name: z.string(), latest: capabilityResult.nullable(), queries: z.array(capabilityResult) })),
   paths: mecPathsSchema.optional(),
 })
-export const eventSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('change.ingested'), data: publicChangeSchema }),
-  z.object({ type: z.literal('observation.recorded'), data: recordedObservation }),
-  z.object({ type: z.literal('connector.status'), data: connectorStatus }),
-  z.object({
-    type: z.literal('cancelled_oob'),
-    data: z.object({
-      owner: z.string(), stream: z.string(),
-      cancelledProposalIds: z.array(z.string()), clearedLoopIds: z.array(z.string()),
-      abortedPreResearchCount: z.number().int().nonnegative(), timestampMs: z.number(),
-    }),
+export const apiEventSchema = sseEvents({
+  'change.ingested': publicChangeSchema,
+  'observation.recorded': recordedObservation,
+  'connector.status': connectorStatus,
+  cancelled_oob: z.object({
+    owner: z.string(), stream: z.string(),
+    clearedLoopIds: z.array(z.string()),
+    abortedPreResearchCount: z.number().int().nonnegative(), timestampMs: z.number(),
   }),
-])
-export type ApiEvent = z.infer<typeof eventSchema>
+})
+export type ApiEvent = z.infer<typeof apiEventSchema>
 const refs = z.array(z.string())
 const tick = z.number().int().safe()
 const anchorRef = z.object({event:messageRefSchema,stream:streamSchema})
@@ -113,7 +111,7 @@ export const personalInboxResponse = z.object({
 })
 export const responseSchemas = {
   health: healthResponse, conversations: conversationsResponse, messages: messagesResponse, entity: entityResponse,
-  observations: observationsResponse, ledger: ledgerResponse, status: statusResponse, events: eventSchema, error: errorResponse,
+  observations: observationsResponse, ledger: ledgerResponse, status: statusResponse, events: apiEventSchema, error: apiErrorSchema,
 }
 
 export const knowledgeVersionResponse = z.object({
@@ -193,7 +191,6 @@ export const deskResponse = z.object({
   suppressed_count: z.number().int().nonnegative(),
   perceptionStats: z.object({
     phaticCollapsedCount: z.number().int().nonnegative(),
-    deepFlowBufferedCount: z.number().int().nonnegative(),
     stateLabel: z.string(),
     totalIngestedCount: z.number().int().nonnegative().optional(),
     deterministicRatio: z.number().optional(),
@@ -664,8 +661,8 @@ export const policySimulateOutboundRequest = z.object({
   target_kind: z.string().trim().min(1).optional(),
   initiativeOverride: z.union([z.number().int().min(0).max(4), initiativeSchema]).optional(),
   initiative_override: z.union([z.number().int().min(0).max(4), initiativeSchema]).optional(),
-  sendModeOverride: z.string().trim().min(1).optional(),
-  send_mode_override: z.string().trim().min(1).optional(),
+  levelOverride: autonomyLevelSchema.optional(),
+  level_override: autonomyLevelSchema.optional(),
 }).strict()
 
 export const policySimulateRequest = z.discriminatedUnion('mode', [
@@ -695,9 +692,8 @@ export const policySimulateToolResponse = z.object({
 export const policySimulateOutboundResponse = z.object({
   mode: z.literal('outbound'),
   initiativeLevel: z.union([z.number().int().min(0).max(4), initiativeSchema]),
-  configuredSendMode: z.string(),
-  effectiveSendMode: z.string(),
-  sendModePromotionProgress: z.number().nonnegative(),
+  configuredLevel: autonomyLevelSchema,
+  effectiveLevel: autonomyLevelSchema,
   redlineHits: z.array(z.string()),
   loophole5TrustDowngrade: z.boolean(),
   circuitBreakerRemainingQuota: z.number().int().nonnegative(),
@@ -714,8 +710,8 @@ export type PolicySimulateResponse = z.infer<typeof policySimulateResponse>
 export const unifiedPolicyDialSetRequest = z.object({
   scope_key: z.string().trim().min(1).optional(),
   scopeKey: z.string().trim().min(1).optional(),
-  field: z.enum(['sendMode', 'initiative', 'allowAuto60s']),
-  value: z.union([initiativeSchema, z.string(), z.boolean()]),
+  field: z.enum(['autonomyLevel', 'initiative']),
+  value: z.union([initiativeSchema, autonomyLevelSchema]),
 }).strict()
 
 export const proposalActionRequest = z.object({

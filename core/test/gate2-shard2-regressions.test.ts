@@ -9,7 +9,7 @@ import { createExtendedChiefTools } from '../chief/tools.ts'
 import { createEngine } from '../main.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
 

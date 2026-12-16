@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import SupaMecAPI
 
 struct KnowledgeDetail: Decodable {
   let version: KnowledgeVersion
@@ -49,10 +50,10 @@ struct KnowledgeReference: Hashable {
 @MainActor
 final class KnowledgeInspection: ObservableObject {
   let reference: KnowledgeReference
-  private let api: CoreReadClient
+  private let api: CoreClient
   @Published private(set) var detail: KnowledgeDetail?
   @Published private(set) var receipt: KnowledgeReceipt?
-  @Published private(set) var error: CoreReadError?
+  @Published private(set) var error: CoreError?
   @Published private(set) var loading = false
   @Published private(set) var visibleExcerpt: DocumentExcerpt?
   @Published private(set) var checkingExcerpt = false
@@ -62,7 +63,7 @@ final class KnowledgeInspection: ObservableObject {
   private var generation = UUID()
   private var pending: (base: Int, value: String, key: UUID)?
 
-  init(reference: KnowledgeReference, api: CoreReadClient) {
+  init(reference: KnowledgeReference, api: CoreClient) {
     self.reference = reference
     self.api = api
   }
@@ -92,13 +93,13 @@ final class KnowledgeInspection: ObservableObject {
     do {
       let fresh = try await api.knowledge(version.id, revision: version.revision)
       guard turn == excerptGeneration, !Task.isCancelled else { return }
-      guard fresh.version.project == version.project, fresh.version.source == version.source else { throw CoreReadError.identityChanged }
+      guard fresh.version.project == version.project, fresh.version.source == version.source else { throw CoreError.identityChanged }
       detail = fresh
       visibleExcerpt = fresh.excerpt
       error = nil
     } catch {
       guard turn == excerptGeneration else { return }
-      let failure = error as? CoreReadError ?? .badResponse
+      let failure = error as? CoreError ?? .badResponse
       if [.missing,.forbidden,.identityChanged].contains(failure) { clear() }
       self.error = failure
     }
@@ -116,7 +117,7 @@ final class KnowledgeInspection: ObservableObject {
       conflictedValue = proposed
     } catch {
       guard generation == turn, !Task.isCancelled else { return }
-      self.error = error as? CoreReadError ?? .badResponse
+      self.error = error as? CoreError ?? .badResponse
     }
   }
   func save(_ value: String) async {
@@ -137,7 +138,7 @@ final class KnowledgeInspection: ObservableObject {
       pending = nil
     } catch {
       guard generation == turn, !Task.isCancelled else { return }
-      let failure = error as? CoreReadError ?? .badResponse
+      let failure = error as? CoreError ?? .badResponse
       if failure == .badStatus(409) { conflictedValue = value }
       if [.missing, .forbidden, .identityChanged].contains(failure) { clear() }
       self.error = failure
@@ -148,7 +149,7 @@ final class KnowledgeInspection: ObservableObject {
 struct KnowledgeInspector: View {
   @StateObject private var model: KnowledgeInspection
   let english: Bool
-  @MainActor init(_ ref: KnowledgeReference, api: CoreReadClient, english: Bool) {
+  @MainActor init(_ ref: KnowledgeReference, api: CoreClient, english: Bool) {
     _model = StateObject(wrappedValue: KnowledgeInspection(reference: ref, api: api))
     self.english = english
   }

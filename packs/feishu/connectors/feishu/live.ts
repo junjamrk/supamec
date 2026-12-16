@@ -49,13 +49,15 @@ export interface LarkxRuntimeSettings {
   echoHub?: EchoHub
 }
 
+/** LarkAgentX keeps the default account in LARKX_HOME itself and others under accounts/<id>. */
 export function hasLocalLarkxRuntime(settings: Pick<LarkxRuntimeSettings, 'account' | 'home' | 'python'>): boolean {
-  const credPath = join(settings.home, 'accounts', settings.account, 'credentials.json')
-  return existsSync(credPath) && existsSync(settings.python)
+  const accountDir = settings.account === 'default' ? settings.home : join(settings.home, 'accounts', settings.account)
+  const pythonFound = !settings.python.includes('/') || existsSync(settings.python)
+  return existsSync(join(accountDir, 'credentials.json')) && pythonFound
 }
 
 /**
- * Lazy `@byted/lark-chat-ops` (`larkx`) read connector supporting real-time push via `watch()`.
+ * Lazy LarkAgentX (`larkx`) read connector supporting real-time push via `watch()`.
  * Hydrates `userId` and `region` on demand from `sdk.me()` and degrades fail-closed to `offline`
  * if credentials are unavailable, logged out, or another Core holds the feed lease.
  */
@@ -118,7 +120,7 @@ export function createLazyLarkxReadConnector(settings: LarkxRuntimeSettings): Us
   return {
     archiveAccess: 'private',
     watchResume: 'history',
-    initialHistoryMs: 14 * 86_400_000,
+    initialHistoryMs: 90 * 86_400_000,
     async me() {
       return (await ensureInner()).me()
     },
@@ -215,6 +217,7 @@ export function createLazyLarkxReadConnector(settings: LarkxRuntimeSettings): Us
     async revoke() {
       revoked = true
       await inner?.revoke()
+      client.close?.()
     },
   }
 }
@@ -376,7 +379,7 @@ export function createLarkxWriteTransport(sdk: Pick<Lark, 'send' | 'reply' | 're
 
 /**
  * Opt-in `larkx` outbound connector gated behind `allowLarkxAutoSend` (`>= 3000ms` jitter).
- * Lazy-hydrates the `@byted/lark-chat-ops` SDK only if an approved write actually routes here.
+ * Starts the LarkAgentX bridge only if an approved write actually routes here.
  */
 export function createLazyLarkxOutboundConnector(options: {
   tenant: string

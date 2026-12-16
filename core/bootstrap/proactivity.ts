@@ -10,7 +10,7 @@ import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
-import { AmbientJudge, type AmbientBatchEvaluationResult } from '../proactivity/ambient-judge.ts'
+import { AmbientEngagement, type AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
@@ -30,6 +30,7 @@ import { RoutineScheduler, type RoutineRecord } from '../proactivity/routines.ts
 import type { Store } from '../storage/store.ts'
 import { createRoutineExecutor, startEngineBackgroundTimers, type RoutineTriggerExecOptions } from './timers-and-routines.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+import { hostTimeZone } from '../clock.ts'
 
 function sanitizeStylePlaybookSnippet(raw: string | null | undefined): string {
   if (!raw) return ''
@@ -49,7 +50,7 @@ export interface ProactivityBundle {
   deferredAgency: DeferredAgencyCoordinator
   routineScheduler: RoutineScheduler
   attentionEngine: AttentionEngine
-  ambientJudge: AmbientJudge
+  ambientEngagement: AmbientEngagement
   briefingService: UnifiedBriefingService
   perceptionBridge: PerceptionBridge
   proactiveArbitrator: ProactiveArbitrator
@@ -113,7 +114,8 @@ export function wireProactivitySubsystems(params: {
       return store.funnel.checkAndRecordCooldown(owner, scope, ref, now, windowMs).emit ? undefined : 'burst_cooldown'
     },
     urgentCategories: () => store.context.packRegistry.allUrgentCategories(),
-    timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone ?? 'Asia/Shanghai',
+    initiativeFor: (owner, scope) => policyGate.resolveDials(owner, scope ? [scope] : []).initiative.value,
+    timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone ?? hostTimeZone(),
     nowMs: () => options.clock.now().getTime(),
   })
 
@@ -156,20 +158,19 @@ export function wireProactivitySubsystems(params: {
     clockMs: () => options.clock.now().getTime(),
     onSseEvent: (event, data) => {
       refs.api?.publishCustom(event, data)
-      if (event === 'perception.proposal_emitted' && config && data && typeof data === 'object'
-        && 'proposal' in data && data.proposal && typeof data.proposal === 'object' && 'level' in data.proposal
-        && data.proposal.level === 'L4_interrupt') refs.api?.inboxEvents.changed(config.owner)
+      if (event === 'perception.urgent_loop' && config) refs.api?.inboxEvents.changed(config.owner)
     },
   })
   store.context.services.perceptionBridge = perceptionBridge
 
   const routineScheduler = new RoutineScheduler(store.rawDb, {
     nowMs: () => options.clock.now().getTime(),
+    loops: store.openLoops,
   })
   const perceptionJudge = new PerceptionJudge(store.rawDb)
   const ambientModel = config?.triageModel
   const latestAmbientReplies = new Map<string, string>()
-  const ambientJudge = new AmbientJudge(store.rawDb, {
+  const ambientEngagement = new AmbientEngagement(store.rawDb, {
     ...(ambientModel || config?.chatIntake?.model || config?.chatIntake?.triageModel ? {
       judge: async batch => {
         const first = batch[0]
@@ -207,6 +208,7 @@ export function wireProactivitySubsystems(params: {
       },
     } : {}),
     nowMs: () => options.clock.now().getTime(),
+    loops: store.openLoops,
   })
 
   const briefingService = new UnifiedBriefingService({
@@ -450,12 +452,7 @@ export function wireProactivitySubsystems(params: {
         : {}),
     }).then((card) => {
       if (card && card.status !== 'cancelled') {
-        perceptionBridge.onReleaseBoundary(
-          'agent_completed',
-          ownerForKnowledge,
-          { stream: input.stream, cardId: card.cardId },
-          options.clock.now().getTime(),
-        )
+        perceptionBridge.onReleaseBoundary('agent_completed')
       }
     }).catch(err => config?.onError?.(err))
   }
@@ -495,7 +492,7 @@ export function wireProactivitySubsystems(params: {
     const outboundGate = getOutboundGate()
     if (replyText && outboundGate) {
       try {
-        const grant = ambientJudge.getObservation(ownerForKnowledge,res.stream,res.triggerEventId)?.grant
+        const grant = ambientEngagement.getObservation(ownerForKnowledge,res.stream,res.triggerEventId)?.grant
         const room = config?.chatIntake?.scopes.find(s=>s.owner===ownerForKnowledge && s.stream===res.stream &&
           s.connector===grant?.connector && s.sessionOwner===grant.member)
         outboundGate.createDraft({
@@ -542,7 +539,7 @@ export function wireProactivitySubsystems(params: {
   ) => {
     const rowText = row.content ? plainText(row.content) : ''
     if (source === 'workspace_branch' || source === 'git_hook') {
-      perceptionBridge.onReleaseBoundary('git_commit', ownerForKnowledge, { source, stream: row.stream, text: rowText }, at)
+      perceptionBridge.onReleaseBoundary('git_commit')
     }
 
     const finalizeIngestedMailbox = (
@@ -571,7 +568,7 @@ export function wireProactivitySubsystems(params: {
     const scope = config?.chatIntake?.scopes.find(room =>
       room.connector === source && room.sessionOwner === member && room.stream === row.stream)
     const frame: SourceFrame = {
-      owner: ownerForKnowledge, row, receivedAt: at, cards: getCardRouter(), ambient: ambientJudge,
+      owner: ownerForKnowledge, row, receivedAt: at, cards: getCardRouter(), ambient: ambientEngagement,
       listening: scope?.listening,
       grant: grantVersion ? { connector: source, member, version: grantVersion } : undefined,
     }
@@ -595,7 +592,6 @@ export function wireProactivitySubsystems(params: {
 
     // Single-turn deduplication sets to prevent double DeferredAgency pre-research & double inbox notifications
     const turnDispatchedDeferredKeys = new Set<string>()
-    const turnEvaluatedTriggerRefs = new Set<string>()
     let inboxNotifiedInTurn = false
     const notifyInboxOnce = (targetOwner: string) => {
       if (inboxNotifiedInTurn) return
@@ -607,7 +603,6 @@ export function wireProactivitySubsystems(params: {
     if (config && cardOutcome?.candidates.length) {
       for (const cand of cardOutcome.candidates) {
         const triggerRef = cand.anchor ?? cand.id
-        turnEvaluatedTriggerRefs.add(`${cand.stream}\0${triggerRef}`)
         const decision = evaluateProactiveTrigger(store, {
           owner: config.owner,
           trigger: 'event',
@@ -639,23 +634,6 @@ export function wireProactivitySubsystems(params: {
           title: cand.title,
           tier: cand.tier,
         })
-      }
-    }
-
-    // 3. Forward unbuffered PerceptionBridge situation proposals (not already covered by CardRouter) into Agent Inbox
-    if (bridgeRes && bridgeRes.emittedProposals.length > 0) {
-      const p0Set = new Set(bridgeRes.p0BreakthroughIds)
-      const unbuffered = bridgeRes.bufferedForDeepFlow > 0
-        ? bridgeRes.emittedProposals.filter(p => p0Set.has(p.proposalId))
-        : bridgeRes.emittedProposals
-      for (const prop of unbuffered) {
-        const propRef = prop.evidenceRefs[0] ?? row.id
-        const dedupeRefKey = `${row.stream}\0${propRef}`
-        refs.api?.publishCustom('perception.proposal_emitted', { owner: ownerForKnowledge, proposal: prop, timestampMs: at })
-        if (config && !turnEvaluatedTriggerRefs.has(dedupeRefKey)) {
-          turnEvaluatedTriggerRefs.add(dedupeRefKey)
-          if (prop.level === 'L4_interrupt') notifyInboxOnce(config.owner)
-        }
       }
     }
 
@@ -728,7 +706,7 @@ export function wireProactivitySubsystems(params: {
     deferredAgency,
     routineScheduler,
     attentionEngine,
-    ambientJudge,
+    ambientEngagement,
     briefingService,
     perceptionBridge,
     proactiveArbitrator,
@@ -746,7 +724,7 @@ export function wireProactivitySubsystems(params: {
       dualBrain,
       memoryRouter,
       routineScheduler,
-      ambientJudge,
+      ambientEngagement,
       refs,
       getOutboundGate,
       triggerRoutineExecution,

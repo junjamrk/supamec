@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import SupaMecAPI
 
 struct LedgerItem: Decodable, Identifiable, Equatable {
   struct Evidence: Decodable, Equatable { let kind, ref: String }
@@ -57,8 +58,8 @@ struct LedgerPage: Decodable {
   private var listRequest = UUID()
   private var detailRequest = UUID()
   private var opening: String?
-  let api: CoreReadClient
-  init(_ api: CoreReadClient) { self.api = api }
+  let api: CoreClient
+  init(_ api: CoreClient) { self.api = api }
 
   func close() { focusDecision=nil; ruleDetail=nil; notice=nil; detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
   func hide() { listRequest = UUID(); close(); page = nil; briefings=nil; rules=[]; failed = false }
@@ -106,7 +107,7 @@ struct LedgerPage: Decodable {
       }
       let result: LedgerPage = try await api.request(["api","ledger"])
       guard listRequest == key, !Task.isCancelled else { return }
-      guard Set(result.items.map(\.id)).count == result.items.count else { throw CoreReadError.badResponse }
+      guard Set(result.items.map(\.id)).count == result.items.count else { throw CoreError.badResponse }
       // Rules are optional: an older Core without the rule API keeps the ledger readable.
       let ruleList:RuleList?=try? await api.request(["api","rules"])
       guard listRequest == key, !Task.isCancelled else { return }
@@ -125,7 +126,7 @@ struct LedgerPage: Decodable {
               throw error
             }
             guard selection==detailRequest, listRequest==key, !Task.isCancelled else { return }
-            guard fresh.id==item.id, fresh.owner==item.owner, fresh.project==item.project else { throw CoreReadError.identityChanged }
+            guard fresh.id==item.id, fresh.owner==item.owner, fresh.project==item.project else { throw CoreError.identityChanged }
             detail=item
           }
         }
@@ -166,13 +167,13 @@ struct LedgerPage: Decodable {
         result = try await api.request(["api","obligations",item.id,"actions"],body:payload)
       }
       guard key==detailRequest else { return }
-      guard result.id==item.id, result.owner==item.owner, result.project==item.project else { throw CoreReadError.identityChanged }
+      guard result.id==item.id, result.owner==item.owner, result.project==item.project else { throw CoreError.identityChanged }
       guard !Task.isCancelled else { return }
       listRequest=UUID(); pending=nil
       await refresh()
     } catch {
       guard key==detailRequest else { return }
-      let failure=error as? CoreReadError
+      let failure=error as? CoreError
       if failure == .missing || failure == .identityChanged || failure == .forbidden { hide(); await refresh(); return }
       if failure == .badStatus(409) { pending=nil; await refresh() }
       guard key==detailRequest else { return }
@@ -189,7 +190,7 @@ struct LedgerPage: Decodable {
       let item: LedgerItem = try await api.request(["api","obligations",id])
       guard detailRequest == key, !Task.isCancelled, item.id == id,
             visibleItems.contains(where: { $0.id == id }) else { return }
-      guard item.owner==expected.owner, item.project==expected.project else { throw CoreReadError.identityChanged }
+      guard item.owner==expected.owner, item.project==expected.project else { throw CoreError.identityChanged }
       detail = item
     } catch {
       guard detailRequest == key, !Task.isCancelled else { return }

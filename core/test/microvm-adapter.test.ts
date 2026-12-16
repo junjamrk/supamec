@@ -1,3 +1,4 @@
+import { UnifiedPolicyGate } from '../policy/gate.ts'
 import assert from 'node:assert/strict'
 import {
   chmodSync,
@@ -26,7 +27,7 @@ import {
   createSuperAgentDaemon,
   loadCoreMainConfig,
 } from '../main.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { formatRef } from '../domain.ts'
 import { Store } from '../storage/store.ts'
 import { EgressBroker } from '../security/egress-broker.ts'
@@ -572,7 +573,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
         feishuCli: { enabled: false, profile: 'default', confirmedAliases: {} },
       },
       token: 'daemon-test-token-1234',
-      hasGatewayToken: () => false,
+      hasModelCredentials: () => false,
     })
 
     assert.equal(daemon.config.observeOnly, false)
@@ -714,23 +715,8 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
     // Seed >=10/14d unmodified drafts so auto-silent would be eligible without Loophole 5
     const seedStore = new Store(dbPath)
     try {
-      for (let i = 0; i < 10; i += 1) {
-        seedStore.sendModes.recordPromotionEvent({
-          owner: 'owner',
-          contactRef: dmTarget,
-          category: 'general',
-          modified: false,
-          at: nowMs - (i + 1) * 60_000,
-        })
-      }
-      seedStore.sendModes.setPolicy({
-        owner: 'owner',
-        contactRef: dmTarget,
-        category: 'general',
-        initiative: 'proactive',
-        sendMode: 'auto-silent',
-        at: nowMs,
-      })
+      new UnifiedPolicyGate(seedStore.rawDb).setDial('owner', `contact:${dmTarget}`, 'autonomyLevel', 'silent_auto', nowMs)
+      new UnifiedPolicyGate(seedStore.rawDb).setDial('owner', `contact:${dmTarget}`, 'initiative', 2, nowMs)
     } finally {
       seedStore.close()
     }
@@ -766,7 +752,7 @@ describe('Core Wiring & /api/harness/* + /api/memory/* HTTP Endpoints (C1)', () 
       assert.ok(intent)
       // Loophole 5: agent_dreamed KB citation resolved via deps.dualBrain MUST attach memoryTrustTags and force default
       assert.deepEqual(intent.memoryTrustTags, ['agent_dreamed'])
-      assert.equal(intent.sendMode, 'default')
+      assert.equal(intent.autonomy, 'ask')
     } finally {
       verifyStore.close()
     }

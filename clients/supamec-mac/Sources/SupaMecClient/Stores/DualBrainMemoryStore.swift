@@ -37,13 +37,13 @@ public final class DualBrainMemoryStore: ObservableObject {
   @Published public var lastActionError: String?
   @Published public var coreOfflineReason: String?
 
-  public let transport: CoreApiTransport
+  public let transport: CoreConnection
   public var onToast: ((String) -> Void)?
   public var onAudit: ((String) -> Void)?
 
   private var memoryUndoTask: Task<Void, Never>?
 
-  public init(transport: CoreApiTransport, demoMode: Bool = false) {
+  public init(transport: CoreConnection, demoMode: Bool = false) {
     self.transport = transport
     if demoMode {
       seedDemoAssets()

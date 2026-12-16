@@ -452,19 +452,10 @@ describe('1-hop anti-ping-pong guard', () => {
       autoSendConnector: autoConn,
       clock,
       breaker,
-      sendModes: store.sendModes,
       echoRegistry: store.echoRegistry,
     })
-
-    for (let i = 0; i < 10; i += 1) {
-      gate.recordPromotionEvent(owner, { contactRef: peer, category: 'checkin', modified: false })
-    }
-    gate.setSendModePolicy(owner, {
-      contactRef: peer,
-      category: 'checkin',
-      initiative: 'proactive',
-      sendMode: 'auto-silent',
-    })
+    gate.getPolicyGate()!.setDial(owner, `contact:${peer}`, 'autonomyLevel', 'silent_auto')
+    gate.getPolicyGate()!.setDial(owner, `contact:${peer}`, 'initiative', 2)
 
     // Seed an outbound echo entry
     store.echoRegistry.record({

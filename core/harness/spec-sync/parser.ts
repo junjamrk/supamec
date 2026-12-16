@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
-import type { SendMode } from '../../domain.ts'
+import type { AgentSessionLevel } from '../../policy/autonomy.ts'
 import type { RuntimeSensitivity, SandboxTier } from '../../runtime/adapter.ts'
 import { resolveMecPaths } from '../../storage/paths.ts'
 import {
@@ -52,12 +52,6 @@ export function validateAgentSpecSandboxTier(
       `Runtime '${runtimeId}' requires sandboxTier 'srt'/'seatbelt_egress' (or 'microvm'/'ssh_remote'); got '${sandboxTier}'`,
     )
   }
-  if ((canonical === 'codex' || canonical === 'claude') && sandboxTier === 'srt') {
-    throw new AgentSpecValidationError(
-      specId,
-      `Runtime '${runtimeId}' must use native sandbox (seatbelt_ro/seatbelt_rw/microvm), never 'srt'`,
-    )
-  }
 }
 
 export function defaultSandboxTierForRuntime(runtimeId: string): SandboxTier {
@@ -86,7 +80,7 @@ export function computeAgentSpecContentSha256(spec: {
   defaultCwd?: string | null
   workspacePermission?: string
   memoryScope?: string
-  sendMode?: SendMode
+  autonomy?: AgentSessionLevel
   budget?: AgentSpecBudget | null
   toolsDeny?: readonly string[]
   mcpServers?: readonly unknown[]
@@ -117,7 +111,7 @@ export function computeAgentSpecContentSha256(spec: {
     defaultCwd: spec.defaultCwd ?? null,
     workspacePermission: spec.workspacePermission ?? 'ask',
     memoryScope: normalizeAgentMemoryScope(spec.memoryScope),
-    sendMode: spec.sendMode ?? 'default',
+    autonomy: spec.autonomy ?? 'ask',
     budget: spec.budget ?? null,
     toolsDeny: [...(spec.toolsDeny ?? [])],
     mcpServers: [...(spec.mcpServers ?? [])],
@@ -219,7 +213,7 @@ export function parseSpecMarkdown(
     defaultCwd: normalizedSpec.defaultCwd ?? null,
     workspacePermission: normalizedSpec.workspacePermission ?? 'ask',
     memoryScope: normalizeAgentMemoryScope(normalizedSpec.memoryScope),
-    sendMode: normalizedSpec.sendMode ?? 'default',
+    autonomy: normalizedSpec.autonomy ?? 'ask',
     budget: normalizedSpec.budget ?? null,
     toolsDeny: normalizedSpec.toolsDeny ?? [],
     mcpServers: normalizedSpec.mcpServers ?? [],
@@ -251,7 +245,7 @@ export function parseSpecMarkdown(
     defaultCwd: normalizedSpec.defaultCwd ?? null,
     workspacePermission: normalizedSpec.workspacePermission ?? 'ask',
     memoryScope: normalizeAgentMemoryScope(normalizedSpec.memoryScope),
-    sendMode: (normalizedSpec.sendMode ?? 'default') as SendMode,
+    autonomy: normalizedSpec.autonomy ?? 'ask',
     budget: normalizedSpec.budget ?? null,
     toolsDeny: [...(normalizedSpec.toolsDeny ?? [])],
     mcpServers: [...(normalizedSpec.mcpServers ?? [])],

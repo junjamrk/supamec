@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { verificationReceiptSchema } from '../../api/schemas.ts'
-import { messageRefSchema, participantRefSchema, sendModes, streamSchema } from '../../domain.ts'
+import { messageRefSchema, participantRefSchema, streamSchema } from '../../domain.ts'
+import { agentSessionLevelSchema, autonomyLevelSchema } from '../../policy/autonomy.ts'
 import { TRUST_TAGS } from '../../knowledge/trust.ts'
 import {
   harnessStateSchema,
@@ -44,7 +45,7 @@ export const spawnSchema = z.object({
   forkUpToSeq: z.number().int().min(1).optional(),
   taintTags: z.array(z.string().trim().min(1)).optional(),
   maxSensitivity: providerCeilingSchema.optional(),
-  sendMode: z.enum(sendModes).optional(),
+  autonomy: agentSessionLevelSchema.optional(),
   budgetTokens: z.number().int().min(0).optional(),
   summary: z.string().optional(),
   prompt: z.string().min(1).max(16_000).optional(),
@@ -225,7 +226,7 @@ export const harnessCreateDraftSchema = z.object({
   contextScopeKey: z.string().trim().min(1).max(256).optional(),
   ownerHasSentToTarget: z.boolean().optional(),
   ownerHasPostedInTarget: z.boolean().optional(),
-  requestedSendMode: z.enum(sendModes).optional(),
+  requestedLevel: autonomyLevelSchema.optional(),
   contactRef: z.string().trim().min(1).optional(),
   category: z.string().trim().min(1).optional(),
   memoryTrustTags: z.array(z.enum(TRUST_TAGS)).optional(),

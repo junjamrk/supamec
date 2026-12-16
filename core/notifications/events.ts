@@ -1,7 +1,10 @@
 import type { ServerResponse } from 'node:http'
+import { sseFrame, type RouteEvent } from '../api/contract.ts'
+import type { streamNotificationEvents } from '../api/routes/personal.contract.ts'
 
-const readyFrame = 'event: ready\ndata:\n\n'
-const changedFrame = 'event: inbox.changed\ndata:\n\n'
+const frame = (event: RouteEvent<typeof streamNotificationEvents>) => sseFrame(event)
+const readyFrame = frame({ type: 'ready', data: null })
+const changedFrame = frame({ type: 'inbox.changed', data: null })
 
 /** Hints only. The authenticated inbox page performs the current evidence checks. */
 export class InboxEvents {

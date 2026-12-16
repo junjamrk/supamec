@@ -380,8 +380,8 @@ public struct PersonalDeskConversation: View {
                   if card.itemCount > 1 {
                     Badge(text: "已合并 \(card.itemCount) 项", foreground: Theme.ink, background: Color(rgb: 0xf2f2f5))
                   }
-                  if card.isAuto60sCard {
-                    Badge(text: "auto-60s", foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef6e7))
+                  if card.isAutoUndoCard {
+                    Badge(text: autonomyLevelLabel("auto_undo"), foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef6e7))
                   }
                 }
                 if let reason = card.reason, !reason.isEmpty {
@@ -406,7 +406,7 @@ public struct PersonalDeskConversation: View {
               .background(.white, in: RoundedRectangle(cornerRadius: 12))
               .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
               .onAppear {
-                if card.isAuto60sCard, let key = card.effectiveIntentKey {
+                if card.isAutoUndoCard, let key = card.effectiveIntentKey {
                   Task { await desk.reportOutboundVisible(idempotencyKey: key) }
                 }
               }

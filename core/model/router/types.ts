@@ -85,7 +85,7 @@ export interface ModelPresetConfig {
 export const LOGICAL_MODEL_ROLES = ['chief', 'triage', 'coding', 'fast', 'deep', 'judge'] as const
 export type LogicalRole = (typeof LOGICAL_MODEL_ROLES)[number]
 
-export type ProviderDriverKind = 'aiu-gateway' | 'openai' | 'openai-compatible' | 'anthropic'
+export type ProviderDriverKind = 'openai' | 'openai-compatible' | 'anthropic'
 
 const providerCommandAuthSchema = z.object({
   command: z.string().min(1),
@@ -105,7 +105,7 @@ const roleBindingSchema = z.object({
 
 const customProviderConfigSchema = z.object({
   id: z.string().min(1),
-  kind: z.enum(['aiu-gateway', 'openai', 'openai-compatible', 'anthropic', 'custom-responses']).optional(),
+  kind: z.enum(['openai', 'openai-compatible', 'anthropic', 'custom-responses']).optional(),
   name: z.string().optional(),
   enabled: z.boolean().optional(),
   baseUrl: z.string().url().optional(),
@@ -124,7 +124,7 @@ const customProviderConfigSchema = z.object({
 
 export const providersStoreSchema = z.object({
   version: z.number().int().positive().default(1),
-  activeProviderId: z.string().min(1).default('aiu-gateway'),
+  activeProviderId: z.string().min(1).optional(),
   activeModel: z.string().default(''),
   roleOverrides: z.record(z.string(), roleEntrySchema.optional()).optional(),
   roleBindings: z.record(z.string(), roleBindingSchema.optional()).optional(),
@@ -138,15 +138,7 @@ export type CustomProviderConfig = z.infer<typeof customProviderConfigSchema>
 export type RoleRouteTarget = z.infer<typeof roleEntrySchema>
 export type RoleRouteBinding = z.infer<typeof roleBindingSchema>
 
-export interface GatewayPidInfo {
-  pid?: number
-  url?: string
-  openaiBaseUrl?: string
-  startedAt?: string
-  routing?: { mode?: string, ppeEnv?: string, source?: string }
-}
-
-export interface GatewayTelemetry {
+export interface ModelTelemetry {
   model: string
   providerId?: string
   role: LogicalRole
@@ -162,11 +154,11 @@ export interface GatewayTelemetry {
   error?: string
 }
 
-export class GatewayBudgetError extends Error {
+export class ModelBudgetError extends Error {
   readonly code = 'MODEL_BUDGET_EXCEEDED' as const
   constructor(message: string) {
     super(message)
-    this.name = 'GatewayBudgetError'
+    this.name = 'ModelBudgetError'
   }
 }
 
@@ -197,17 +189,11 @@ export interface ModelPricing {
 
 export interface ModelRouterOptions {
   stateDir?: string
-  gatewayDataDir?: string
-  aiuAppHomeDir?: string
-  baseUrl?: string
   providerId?: string
   model?: string
   role?: LogicalRole
-  /** Default true for first-party internal aiu-gateway; override per upstream/model policy. */
-  firstParty?: boolean
-  /** Optional allowlist/denylist check for per-model first-party status on L4/unknown sessions. */
+  /** Optional per-model veto on first-party status for L4/unknown sessions. */
   isFirstPartyModel?: (modelId: string) => boolean
-  wireApi?: 'responses' | 'chat'
   providersStore?: ProvidersStoreSnapshot
   customProviders?: readonly CustomProviderConfig[]
   roleOverrides?: Record<string, RoleRouteTarget | undefined>
@@ -215,6 +201,10 @@ export interface ModelRouterOptions {
   fallbacks?: readonly RoleRouteTarget[]
   maxDailyCalls?: number
   maxDailyTokens?: number
+  /** Captures normal-sensitivity structured requests as model compatibility cases (local only). */
+  compatCaptureDir?: string
+  /** API key the owner stored for a built-in provider (vault `<id>/api-key`); wins over the env key. */
+  secretFor?: (providerId: string) => string | undefined
   maxDailyCostUsd?: number
   maxRunTokens?: number
   maxRunCostUsd?: number
@@ -230,9 +220,8 @@ export interface ModelRouterOptions {
   modelPricing?: Record<string, ModelPricing>
   transport?: typeof fetch
   sleep?: (ms: number) => Promise<unknown>
-  isPidAlive?: (pid: number) => boolean
   now?: () => number
-  onTelemetry?: (event: GatewayTelemetry) => void
+  onTelemetry?: (event: ModelTelemetry) => void
 }
 
 export interface ModelBudgetSnapshot {

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SupaMecAPI
 import SwiftUI
 
 /// Domain Store 2: Chief conversation, SSE token streaming, and proactive Chief turns.
@@ -19,11 +20,11 @@ public final class ChiefSessionStore: ObservableObject {
     didSet { UserDefaults.standard.set(ownerSensitivityL4, forKey: "superagent.ownerSensitivityL4") }
   }
 
-  public let transport: CoreApiTransport
+  public let transport: CoreConnection
   public var toastHandler: ((String) -> Void)?
   public var onAfterTurnCompleted: (@MainActor () async -> Void)?
 
-  public init(transport: CoreApiTransport) {
+  public init(transport: CoreConnection) {
     self.transport = transport
   }
 
@@ -69,7 +70,7 @@ public final class ChiefSessionStore: ObservableObject {
     ))
     offlineError = nil
 
-    guard let client = transport.makeClient() else {
+    guard let client = transport.client else {
       let offlineMsg = "Core API 离线，无法执行幕僚对话。请检查本机 Core 服务连接后重试。"
       offlineError = offlineMsg
       messages.append(DeskChiefMessage(
@@ -109,13 +110,10 @@ public final class ChiefSessionStore: ObservableObject {
     defer { thinking = false }
 
     do {
-      let resp = try await client.requestStreamOrJSON(
-        ["api", "chief", "ask"],
-        query: [URLQueryItem(name: "stream", value: "1")],
-        method: "POST",
-        body: reqBody,
-        timeout: 60
+      let ask = CoreRequest<JSONValue>(
+        method: .post, path: ["api", "chief", "ask"], query: [URLQueryItem(name: "stream", value: "1")], json: reqBody
       )
+      let resp = try await client.eventsOrJSON(ask, timeout: 60)
       switch resp {
       case .json(let data):
         let res = try JSONDecoder().decode(SuperAgentChiefAnswer.self, from: data)
@@ -142,7 +140,7 @@ public final class ChiefSessionStore: ObservableObject {
         unread = true
         await onAfterTurnCompleted?()
 
-      case .sse(let stream):
+      case .events(let stream):
         let msgId = "ca_\(UUID().uuidString.prefix(8))"
         messages.append(DeskChiefMessage(id: msgId, own: false, at: Date(), text: "", ref: "api/chief/ask"))
         var accumulated = ""
@@ -154,7 +152,7 @@ public final class ChiefSessionStore: ObservableObject {
                 let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
             continue
           }
-          let chunkType = (obj["type"] as? String) ?? ev.event ?? ""
+          let chunkType = (obj["type"] as? String) ?? ev.name ?? ""
           switch chunkType {
           case "text_delta", "delta", "token":
             let delta = (obj["text"] as? String) ?? (obj["delta"] as? String) ?? ""

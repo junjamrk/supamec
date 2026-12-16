@@ -9,8 +9,10 @@ let package = Package(
     .executable(name: "SupaMecMac", targets: ["SupaMecApp"]),
   ],
   targets: [
+    .target(name: "SupaMecAPI"),
     .target(
       name: "SupaMecClient",
+      dependencies: ["SupaMecAPI"],
       resources: [
         .copy("Resources/fixture.json"),
         .copy("Resources/figtree.ttf"),
@@ -18,7 +20,7 @@ let package = Package(
         .copy("Resources/sprites"),
       ]
     ),
-    .executableTarget(name: "SupaMecApp", dependencies: ["SupaMecClient"]),
-    .testTarget(name: "SupaMecTests", dependencies: ["SupaMecClient"]),
+    .executableTarget(name: "SupaMecApp", dependencies: ["SupaMecClient", "SupaMecAPI"]),
+    .testTarget(name: "SupaMecTests", dependencies: ["SupaMecClient", "SupaMecAPI"]),
   ]
 )

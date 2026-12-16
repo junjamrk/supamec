@@ -367,7 +367,8 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
         scopeKey: 'pattern:check-build-health',
         createdAt: new Date(clock.now().getTime() + i * 1000).toISOString(),
         payload: {
-          satisfied: true,
+          completed: true,
+          verdict: 'verified',
           patternSlug: 'check-build-health',
           goal: 'Check build health safely',
           toolsUsed: ['query_kb', 'repo_search'],

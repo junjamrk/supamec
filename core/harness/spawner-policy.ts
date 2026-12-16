@@ -1,12 +1,12 @@
 import { resolve, sep } from 'node:path'
-import type { SendMode } from '../domain.ts'
+import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { SandboxTier } from '../runtime/adapter.ts'
 import type { RuntimeSensitivity } from '../runtime/types.ts'
 import { resolveMecPaths } from '../storage/paths.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { setSessionStylePlaybookState } from './runner/shared.ts'
 import {
-  clampChildSendMode,
+  clampChildAutonomy,
   isExternalCliRuntime,
   isFirstPartyModelPrefix,
   isSensitivityPermitted,
@@ -37,7 +37,7 @@ export interface ResolvedSpawnPolicy {
   targetModel: string
   targetProviderCeiling: ProviderCeiling
   targetSandboxTier: SandboxTier
-  childSendMode: SendMode
+  childAutonomy: AgentSessionLevel
   combinedTaintTags: string[]
   effectiveSensitivity: RuntimeSensitivity
   parentHoldsSlice: boolean
@@ -182,10 +182,6 @@ export async function resolveAndValidateSpawnPolicy(params: {
     }
   }
 
-  if (input.sendMode === 'auto-60s' || spec?.sendMode === 'auto-60s') {
-    throw new HarnessPolicyError('privilege_escalation', 'I4', "SendMode 'auto-60s' is globally disallowed")
-  }
-
   if (parent && source !== 'owner_ui') {
     if (SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier]) {
       throw new HarnessPolicyError(
@@ -204,10 +200,10 @@ export async function resolveAndValidateSpawnPolicy(params: {
     }
   }
 
-  const requestedSendMode = input.sendMode ?? spec?.sendMode
-  const childSendMode: SendMode = parent
-    ? clampChildSendMode(requestedSendMode, parent.sendMode, source)
-    : (requestedSendMode ?? 'default')
+  const requestedAutonomy = input.autonomy ?? spec?.autonomy
+  const childAutonomy: AgentSessionLevel = parent
+    ? clampChildAutonomy(requestedAutonomy, parent.autonomy, source)
+    : (requestedAutonomy ?? 'ask')
 
   const inheritedTags = parent ? parent.taintTags : []
   const combinedTaintTags = mergeTaintTags(inheritedTags, input.taintTags ?? [])
@@ -308,7 +304,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     targetModel,
     targetProviderCeiling,
     targetSandboxTier,
-    childSendMode,
+    childAutonomy,
     combinedTaintTags,
     effectiveSensitivity,
     parentHoldsSlice,

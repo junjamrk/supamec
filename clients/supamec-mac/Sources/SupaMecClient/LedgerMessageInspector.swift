@@ -1,7 +1,8 @@
 import SwiftUI
+import SupaMecAPI
 
 struct LedgerMessageInspector: View {
-  let api:CoreReadClient
+  let api:CoreClient
   let item:LedgerItem
   let ref:String
   let english:Bool
@@ -24,7 +25,7 @@ struct LedgerMessageInspector: View {
           guard !Task.isCancelled else {return}
           guard result.owner==item.owner, result.related.obligations==[item.id],result.event==ref,result.focus==ref,
                 result.items.count==1,result.items.first?.id==ref,result.items.first?.stream==result.stream,
-                result.before==nil,result.after==nil else {throw CoreReadError.badResponse}
+                result.before==nil,result.after==nil else {throw CoreError.badResponse}
           source=result;failed=false
         } catch {
           guard !Task.isCancelled else {return}

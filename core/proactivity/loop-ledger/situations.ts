@@ -54,7 +54,7 @@ export class SituationLoops {
   }
 
   listLoops(owner: string, opts: { situationId?: string; situationIds?: readonly string[]; states?: readonly LoopState[] } = {}): SituationLoopRecord[] {
-    const rows = this.db.prepare(`SELECT * FROM open_loops WHERE owner=?
+    const rows = this.db.prepare(`SELECT * FROM open_loops WHERE owner=? AND origin_source <> 'responsibility'
       AND (? IS NULL OR json_extract(metadata_json,'$.situationId')=?) ORDER BY updated_at DESC`)
       .all(owner, opts.situationId ?? null, opts.situationId ?? null)
     return rows.map(mapOpenLoopRowToSituationLoop).filter(loop =>

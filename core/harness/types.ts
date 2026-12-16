@@ -5,13 +5,13 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { migrateWorktreesRoot } from '../workspace/worktree-migration.ts'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
-import type { SendMode } from '../domain.ts'
+import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { RuntimeAdapter, RuntimeRegistry, RuntimeSessionHandle, SandboxTier } from '../runtime/adapter.ts'
@@ -20,6 +20,7 @@ import type { Store } from '../storage/store.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { HarnessAgentLoop, HarnessLoopTool } from './agent-loop.ts'
 import type { AgentEffort, AgentSpecEgress, WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
+import type { CodingExecutorHooks } from './coding-evidence.ts'
 import type { SessionFinishContractState } from './finish-contract.ts'
 import type { SessionStylePlaybookState } from './runner/shared.ts'
 import type { LcmContextManager } from './lcm.ts'
@@ -42,6 +43,7 @@ import {
 } from './schema.ts'
 import type { AgentSpecSyncService } from './spec-sync.ts'
 import type { HarnessStore, WakeupQueueItem } from './store.ts'
+import type { HarnessApproval } from './store/approvals.ts'
 
 export type ChiefTurnContinuation = (
   sessionId: string,
@@ -125,16 +127,10 @@ export interface CanonicalSseEvent {
   payload: Record<string, unknown>
 }
 
-export interface PendingPolicyApproval {
-  approvalId: string
-  runId: string
-  sessionId: string
-  owner: string
-  toolName: string
-  args: Record<string, unknown>
-  reason: string
-  createdAt: number
-}
+export type PendingPolicyApproval = HarnessApproval
+
+/** How a live waiter is released: the owner decided, or the request was cancelled. */
+export type ApprovalWaiterOutcome = 'approved' | 'rejected' | 'cancelled'
 
 export interface RegisteredEngineTool<I = Record<string, unknown>, O = unknown> {
   readonly name: string
@@ -326,6 +322,7 @@ export interface HarnessEngineOptions {
   mcpBrainsDir?: string
   onLearningSignal?: (signal: LearningSignal) => void | Promise<void>
   chiefContinuation?: ChiefTurnContinuation
+  codingExecutor?: CodingExecutorHooks
 }
 
 export interface LaunchSessionInput {
@@ -365,7 +362,7 @@ export interface StartRunInput {
     nativeSessionId?: string | null
     taintTags?: readonly string[]
     maxSensitivity?: ProviderCeiling
-    sendMode?: SendMode
+    autonomy?: AgentSessionLevel
     budgetTokens?: number
   }
 }
@@ -404,7 +401,7 @@ export interface SpawnInput {
   assignedTaskId?: string
   taintTags?: readonly string[]
   maxSensitivity?: ProviderCeiling
-  sendMode?: SendMode
+  autonomy?: AgentSessionLevel
   budgetTokens?: number
   summary?: string
   prompt?: string
@@ -669,6 +666,7 @@ export interface HarnessCoreState {
   readonly cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
   readonly worktreePreparer: WorktreePreparer
   readonly remoteWorkspacePreparer?: WorktreePreparer
+  readonly codingExecutor: CodingExecutorHooks
   readonly terminateProcess: (pid?: number, pgid?: number) => Promise<void>
   readonly runCanaryProbeOnSpawn: boolean
   readonly memoryRouter?: MemoryRouter
@@ -701,10 +699,10 @@ export interface HarnessCoreState {
   readonly lcmManagers: Map<string, LcmContextManager>
   readonly runtimeHandles: Map<string, RuntimeSessionHandle>
   readonly launchingSessions: Set<string>
-  readonly pendingApprovals: Map<string, PendingPolicyApproval>
+  /** Live agent requests blocked on an owner decision, keyed by approvalId. */
+  readonly approvalWaiters: Map<string, (outcome: ApprovalWaiterOutcome) => void>
   readonly finishContracts: Map<string, SessionFinishContractState>
   readonly sessionStyles: Map<string, SessionStylePlaybookState>
-  readonly approvedToolGrants: Set<string>
   readonly sessionToolsDeny: Map<string, Set<string>>
   readonly deferredTaskBySession: Map<string, string>
   readonly inflightSpawns: Map<string, Promise<SpawnResult>>

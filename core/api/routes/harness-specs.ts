@@ -8,6 +8,13 @@ import {
   harnessSwitchModelRequest,
   harnessUpsertSpecRequest,
 } from '../schemas.ts'
+import { reply } from '../contract.ts'
+import {
+  createHarnessDiffNote, createHarnessSpec, deleteHarnessSpec, dryRunHarnessSpec, exportHarnessSpec, getHarnessSessionDiff,
+  getHarnessSessionTranscript, getHarnessSpec, importHarnessSpec, killHarnessSession, listHarnessDiffNotes, listHarnessSpecRevisions,
+  listHarnessSpecs, resumeHarnessSession, rollbackHarnessSpec, sendHarnessDiffNotes, steerHarnessSession, switchHarnessSessionModel,
+  updateHarnessSpec,
+} from './harness-specs.contract.ts'
 import { normalizeEgressInput, type AgentEffort, type AgentSpecEgress } from '../../harness/agent-spec.ts'
 import {
   extractCanonicalRuntimeId,
@@ -184,7 +191,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       ...((d.default_cwd ?? d.defaultCwd) !== undefined ? { defaultCwd: d.default_cwd ?? d.defaultCwd } : {}),
       ...((d.workspace_permission ?? d.workspacePermission) !== undefined ? { workspacePermission: d.workspace_permission ?? d.workspacePermission } : {}),
       ...((d.memory_scope ?? d.memoryScope) !== undefined ? { memoryScope: d.memory_scope ?? d.memoryScope } : {}),
-      ...((d.send_mode ?? d.sendMode) !== undefined ? { sendMode: d.send_mode ?? d.sendMode } : {}),
+      ...(d.autonomy !== undefined ? { autonomy: d.autonomy } : {}),
       ...(d.budget !== undefined ? { budget: d.budget } : {}), ...(d.tools_deny ?? d.toolsDeny ? { toolsDeny: d.tools_deny ?? d.toolsDeny } : {}),
       ...(d.mcp_servers ?? d.mcpServers ? { mcpServers: d.mcp_servers ?? d.mcpServers } : {}), ...(d.skills ? { skills: d.skills } : {}),
       ...(d.triggers ? { triggers: d.triggers } : {}), ...((d.daily_checkins ?? d.dailyCheckins) !== undefined ? { dailyCheckins: d.daily_checkins ?? d.dailyCheckins } : {}),
@@ -194,7 +201,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     writeAgentSpecV4Fields(deps, spec.specId, d.effort, normalizedEgress)
     const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
     const { revision, syncConfirmation } = syncSpecAndBuildConfirmation(deps, synced, owner, nowMs)
-    respond(res, 200, { revision, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
+    reply(res, createHarnessSpec, { revision, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
     return true
   }
 
@@ -203,7 +210,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       const allSpecs = deps.harness.store.listAgentSpecs(owner)
       const visibleSpecs = (auth.isOwnerToken ? allSpecs : allSpecs.filter(s => !isL4Record(s)))
         .map(s => ({ ...s, ...readAgentSpecV4Fields(deps, s.specId) }))
-      respond(res, 200, { specs: visibleSpecs })
+      reply(res, listHarnessSpecs, { specs: visibleSpecs })
       return true
     }
     if (req.method === 'POST') return handleSpecUpsert()
@@ -217,15 +224,13 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Owner token required to import agent specs', code: 'owner_token_required' })
       return true
     }
-    const raw = await readJson(req)
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new ApiError(400, 'Invalid agent spec import payload')
+    const body = importHarnessSpec.spec.body.safeParse(await readJson(req))
+    if (!body.success) {
+      throw new ApiError(400, body.error.issues[0]?.path[0] === 'markdown' ? 'Missing markdown content' : 'Invalid agent spec import payload')
     }
-    const obj = raw as Record<string, unknown>
-    const markdown = typeof obj.markdown === 'string' ? obj.markdown : ''
-    if (!markdown.trim()) throw new ApiError(400, 'Missing markdown content')
-    const fallbackSpecId = typeof obj.specId === 'string' ? obj.specId.trim() : typeof obj.spec_id === 'string' ? obj.spec_id.trim() : undefined
-    const parsed = parseSpecMarkdown(markdown, { fallbackSpecId, defaultOwner: owner })
+    if (!body.data.markdown.trim()) throw new ApiError(400, 'Missing markdown content')
+    const fallbackSpecId = body.data.specId ?? body.data.spec_id
+    const parsed = parseSpecMarkdown(body.data.markdown, { fallbackSpecId, defaultOwner: owner })
     const importGateCheck = validateSpecSecurityAndElevation(ctx, {
       specId: parsed.specId,
       runtimeId: parsed.runtimeId,
@@ -257,7 +262,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       defaultCwd: parsed.defaultCwd,
       workspacePermission: parsed.workspacePermission,
       memoryScope: parsed.memoryScope,
-      sendMode: parsed.sendMode,
+      autonomy: parsed.autonomy,
       budget: parsed.budget,
       toolsDeny: parsed.toolsDeny,
       mcpServers: parsed.mcpServers,
@@ -271,7 +276,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     writeAgentSpecV4Fields(deps, spec.specId, parsed.effort, parsed.egress)
     const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
     const { syncConfirmation } = syncSpecAndBuildConfirmation(deps, synced, owner, nowMs)
-    respond(res, 201, { imported: true, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
+    reply(res, importHarnessSpec, { imported: true, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
     return true
   }
 
@@ -282,14 +287,13 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     if (!live || live.owner !== owner) { respond(res, 404, { error: 'Agent spec not found' }); return true }
     const history = deps.harness.store.specRevisions
     if (path[5] === 'revisions' && req.method === 'GET') {
-      respond(res, 200, { items: history.list(owner, specId) })
+      reply(res, listHarnessSpecRevisions, { items: history.list(owner, specId) })
       return true
     }
     if (path[5] !== 'rollback' || req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    const body = await readJson(req) as { revision?: number; expectedRevision?: number } | null
-    if (!body || !Number.isSafeInteger(body.revision) || !Number.isSafeInteger(body.expectedRevision)) {
-      throw new ApiError(400, 'revision and expectedRevision must be integer revision numbers')
-    }
+    const parsedBody = rollbackHarnessSpec.spec.body.safeParse(await readJson(req))
+    if (!parsedBody.success) throw new ApiError(400, 'revision and expectedRevision must be integer revision numbers')
+    const body = parsedBody.data
     const current = deps.harness.store.getAgentSpec(specId)
     if (current?.owner !== owner) { respond(res, 404, { error: 'Agent spec not found' }); return true }
     const latest = history.latest(owner, specId)
@@ -305,7 +309,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     if (!check.ok) { respond(res, check.status, { error: check.error, code: check.code }); return true }
     const restored = publishChecked({ ...target, sourcePath: current.sourcePath, contentSha256: current.contentSha256 })
     const { revision, syncConfirmation } = syncSpecAndBuildConfirmation(deps, restored, owner, nowMs)
-    respond(res, 200, { spec: restored, revision, syncConfirmation })
+    reply(res, rollbackHarnessSpec, { spec: restored, revision, syncConfirmation })
     return true
   }
 
@@ -322,7 +326,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     }
     const merged = { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) }
     const markdown = serializeSpecMarkdown(merged)
-    respond(res, 200, { spec_id: merged.specId, markdown, spec: merged })
+    reply(res, exportHarnessSpec, { spec_id: merged.specId, markdown, spec: merged })
     return true
   }
 
@@ -336,24 +340,21 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       return true
     }
     const rawBody = await readJsonOptional(req)
-    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) throw new ApiError(400, 'Invalid dry-run payload')
-    const body = rawBody as { event?: unknown; timestampMs?: unknown; owner?: unknown }
-    if (body.owner !== undefined && (typeof body.owner !== 'string' || (body.owner.trim() && body.owner.trim() !== owner))) {
+    const parsedBody = dryRunHarnessSpec.spec.body.safeParse(rawBody)
+    const invalid = parsedBody.success ? [] : parsedBody.error.issues.map(issue => issue.path[0])
+    if (invalid.length > 0 && invalid[0] === undefined) throw new ApiError(400, 'Invalid dry-run payload')
+    const requestOwner = (rawBody as { owner?: unknown }).owner
+    if (invalid.includes('owner') || (typeof requestOwner === 'string' && requestOwner.trim() && requestOwner.trim() !== owner)) {
       respond(res, 403, { error: 'Owner mismatch in dry-run request' })
       return true
     }
-    let eventInput: EventTriggerInput | undefined
-    if (body.event !== undefined) {
-      if (!body.event || typeof body.event !== 'object' || Array.isArray(body.event) || typeof (body.event as { kind?: unknown }).kind !== 'string') {
-        throw new ApiError(400, 'dry-run event must be an object with string kind')
-      }
-      eventInput = body.event as EventTriggerInput
+    if (!parsedBody.success) {
+      throw new ApiError(400, invalid[0] === 'event' ? 'dry-run event must be an object with string kind' : 'dry-run timestampMs must be a finite number')
     }
-    if (body.timestampMs !== undefined && (typeof body.timestampMs !== 'number' || !Number.isFinite(body.timestampMs))) {
-      throw new ApiError(400, 'dry-run timestampMs must be a finite number')
-    }
-    const hasExplicitTs = typeof body.timestampMs === 'number'
-    const evalTs = hasExplicitTs ? (body.timestampMs as number) : nowMs
+    const body = parsedBody.data
+    const eventInput: EventTriggerInput | undefined = body.event
+    const hasExplicitTs = body.timestampMs !== undefined
+    const evalTs = body.timestampMs ?? nowMs
     const evaluateCron = hasExplicitTs || eventInput === undefined
     const persisted = resolveSpecScheduler(deps).listRoutines(existing.owner).filter(r => r.agentSpecId === specId)
     const candidates = persisted.length > 0 ? persisted : projectSpecTriggerRoutines(existing)
@@ -373,7 +374,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     }
     const effectiveRevision = deps.harness.store.specRevisions.latest(existing.owner, specId)?.revision
       ?? (existing as { version?: number }).version ?? 1
-    respond(res, 200, {
+    reply(res, dryRunHarnessSpec, {
       ok: true, specId: existing.specId, effectiveRevision,
       matched: matchedRoutineIds.length > 0, matchedRoutineIds,
       sandboxTier: existing.sandboxTier, effectiveTools: computeEffectiveTools(existing),
@@ -394,7 +395,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
         respond(res, 403, { error: 'L4 agent spec cannot be accessed with session_token', code: 'sensitivity_exceeded' })
         return true
       }
-      respond(res, 200, { revision: deps.harness.store.specRevisions.latest(owner, specId)?.revision, spec: { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) } })
+      reply(res, getHarnessSpec, { revision: deps.harness.store.specRevisions.latest(owner, specId)?.revision, spec: { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) } })
       return true
     }
     if (req.method === 'PATCH' || req.method === 'PUT') {
@@ -454,7 +455,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
         defaultCwd: (d.default_cwd ?? d.defaultCwd) !== undefined ? (d.default_cwd ?? d.defaultCwd) : existing.defaultCwd,
         workspacePermission: d.workspace_permission ?? d.workspacePermission ?? existing.workspacePermission,
         memoryScope: d.memory_scope ?? d.memoryScope ?? existing.memoryScope,
-        sendMode: d.send_mode ?? d.sendMode ?? existing.sendMode,
+        autonomy: d.autonomy ?? existing.autonomy,
         budget: d.budget !== undefined ? d.budget : existing.budget,
         toolsDeny: d.tools_deny ?? d.toolsDeny ?? existing.toolsDeny,
         mcpServers: d.mcp_servers ?? d.mcpServers ?? existing.mcpServers,
@@ -468,7 +469,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       writeAgentSpecV4Fields(deps, spec.specId, d.effort, normalizedEgress)
       const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
       const { revision, syncConfirmation } = syncSpecAndBuildConfirmation(deps, synced, owner, nowMs)
-      respond(res, 200, { revision, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
+      reply(res, updateHarnessSpec, { revision, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
       return true
     }
     if (req.method === 'DELETE') {
@@ -484,7 +485,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
         return true
       }
       removeSpecTriggersWithScheduler(specId, owner, { scheduler: resolveSpecScheduler(deps) })
-      respond(res, 200, { deleted: true, spec_id: specId })
+      reply(res, deleteHarnessSpec, { deleted: true, spec_id: specId })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
@@ -513,7 +514,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
           parsed.data.message,
           action,
         )
-    respond(res, 200, { ok: true, session })
+    reply(res, steerHarnessSession, { ok: true, session })
     return true
   }
 
@@ -545,7 +546,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       targetModel,
       targetProviderCeiling: targetCeiling,
     })
-    respond(res, 200, { session })
+    reply(res, switchHarnessSessionModel, { session })
     return true
   }
 
@@ -566,7 +567,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       return true
     }
     const session = await deps.harness.resumeSession(existingSess.sessionId)
-    respond(res, 200, { ok: true, session })
+    reply(res, resumeHarnessSession, { ok: true, session })
     return true
   }
 
@@ -588,7 +589,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       reason: parsed.data.reason,
       cascadeChildren: parsed.data.cascade_children ?? parsed.data.cascadeChildren,
     })
-    respond(res, 200, { ok: true, stopped_sessions: stopped, session: stopped[0] ?? null })
+    reply(res, killHarnessSession, { ok: true, stopped_sessions: stopped, session: stopped[0] ?? null })
     return true
   }
 
@@ -610,7 +611,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     }
     const transcript = deps.harness.store.loadTranscript(existingSess.sessionId)
     const checkpoints = deps.harness.store.listToolCheckpoints(existingSess.sessionId)
-    respond(res, 200, { session_id: existingSess.sessionId, transcript, checkpoints })
+    reply(res, getHarnessSessionTranscript, { session_id: existingSess.sessionId, transcript, checkpoints })
     return true
   }
 
@@ -636,7 +637,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     }
     const diff = deps.diffService.getSessionDiff(existingSess.sessionId)
     const notes = deps.diffService.listDiffNotes(existingSess.sessionId)
-    respond(res, 200, { ...diff, notes })
+    reply(res, getHarnessSessionDiff, { ...diff, notes })
     return true
   }
 
@@ -665,7 +666,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
         ? rawStatus
         : undefined
       const notes = deps.diffService.listDiffNotes(existingSess.sessionId, status ? { status } : undefined)
-      respond(res, 200, { notes })
+      reply(res, listHarnessDiffNotes, { notes })
       return true
     }
     if (req.method === 'POST') {
@@ -718,7 +719,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
           createdAt: now.toISOString(),
         })
       }
-      respond(res, 200, { note })
+      reply(res, createHarnessDiffNote, { note })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
@@ -751,7 +752,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       },
       noteIds ? { noteIds } : undefined,
     )
-    respond(res, 200, {
+    reply(res, sendHarnessDiffNotes, {
       sent_count: sent.sentCount,
       note_ids: sent.noteIds,
       prompt: sent.prompt,

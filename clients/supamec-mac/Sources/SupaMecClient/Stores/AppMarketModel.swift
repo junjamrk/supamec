@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SupaMecAPI
 
 struct MarketApp: Decodable, Identifiable, Equatable {
   struct Agent: Decodable, Identifiable, Equatable {
@@ -198,28 +199,28 @@ final class AppMarketModel: ObservableObject {
     let transport = policy.transport
     let current = transport.configurationID
     guard current == connectionID, items.contains(app), app.active,
-          let digest = app.installedDigest else { throw CoreReadError.identityChanged }
+          let digest = app.installedDigest else { throw CoreError.identityChanged }
     let path = ["api", "apps", app.id]
     if var body = submit {
       switch body["operation"] as? String {
       case "forget" where app.allowsForgettingLessons:
         guard let id = body["eventId"] as? String, !id.isEmpty,
               lessonEvents?.appID == app.id, lessonEvents?.digest == digest,
-              lessonEvents?.ids.remove(id) != nil else { throw CoreReadError.forbidden }
+              lessonEvents?.ids.remove(id) != nil else { throw CoreError.forbidden }
         body = ["operation": "forget", "eventId": id]
       case "verify" where app.allowsOwnerVerification: break
       case "advance" where app.learning != nil && app.learning?.autoBatchSize == nil && !app.updateAvailable: break
       case "rollback" where app.learning != nil && !app.updateAvailable: break
-      default: throw CoreReadError.forbidden
+      default: throw CoreError.forbidden
       }
       body["digest"] = digest
       _ = try await transport.performCoreRequest(method: "POST", segments: path + ["review"], jsonBody: body)
-      guard current == transport.configurationID else { throw CoreReadError.identityChanged }
+      guard current == transport.configurationID else { throw CoreError.identityChanged }
       policy.appendAudit("应用市场 复核 " + app.id + " " + (body["operation"] as? String ?? ""))
     }
     let data = try await transport.performCoreRequest(method: "GET", segments: path + ["activity"])
     let value = try JSONDecoder().decode(MarketActivity.self, from: data)
-    guard current == transport.configurationID, digest == value.digest else { throw CoreReadError.identityChanged }
+    guard current == transport.configurationID, digest == value.digest else { throw CoreError.identityChanged }
     lessonEvents = (app.id, digest, Set(value.items.compactMap { $0.reusableLesson == nil ? nil : $0.id }))
     return value
   }
@@ -233,10 +234,10 @@ final class AppMarketModel: ObservableObject {
     errorMessage = nil
     defer { busy = false; review = nil }
     do {
-      guard transport.isCoreAPIConfigured else { throw CoreReadError.unavailable }
+      guard transport.isCoreAPIConfigured else { throw CoreError.unavailable }
       let data: Data
       if let change {
-        guard currentID == connectionID else { throw CoreReadError.identityChanged }
+        guard currentID == connectionID else { throw CoreError.identityChanged }
         data = try await transport.performCoreRequest(
           method: "POST", segments: ["api", "apps", change.app.id, change.action.rawValue],
           jsonBody: ["digest": change.app.digest]
@@ -244,11 +245,11 @@ final class AppMarketModel: ObservableObject {
       } else {
         data = try await transport.performCoreRequest(method: "GET", segments: ["api", "apps"])
       }
-      guard transport.configurationID == currentID else { throw CoreReadError.identityChanged }
+      guard transport.configurationID == currentID else { throw CoreError.identityChanged }
       let result = try JSONDecoder().decode(Catalog.self, from: data)
       guard Set(result.items.map(\.id)).count == result.items.count,
             result.items.allSatisfy({ !$0.id.isEmpty && !$0.digest.isEmpty && $0.pollIntervalMs > 0 })
-      else { throw CoreReadError.badResponse }
+      else { throw CoreError.badResponse }
 
       items = result.items
       connectionID = currentID
@@ -264,11 +265,11 @@ final class AppMarketModel: ObservableObject {
       items = []
       connectionID = nil
       switch error {
-      case CoreReadError.badStatus(409):
+      case CoreError.badStatus(409):
         errorMessage = "应用内容或安装状态已变化，请刷新并重新核对权限。"
-      case CoreReadError.identityChanged:
+      case CoreError.identityChanged:
         errorMessage = "Core 连接已变化，请刷新并重新确认。"
-      case CoreReadError.missing:
+      case CoreError.missing:
         errorMessage = "找不到应用或市场接口，请检查本机 Core 版本并刷新。"
       case is DecodingError:
         errorMessage = "应用目录格式异常，请检查本机 Core 版本并刷新。"

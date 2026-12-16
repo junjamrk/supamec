@@ -1,4 +1,5 @@
 import Foundation
+import SupaMecAPI
 
 extension HarnessCockpitStore {
   // MARK: - Transcript & Diff Review
@@ -300,7 +301,7 @@ extension HarnessCockpitStore {
         ))
       }
       pendingApprovals = mapped
-    } catch CoreReadError.missing {
+    } catch CoreError.missing {
       // Optional on older Core builds
     } catch {
       onAudit?("拉取 Harness 待审批列表失败：\(error.localizedDescription)")
@@ -347,23 +348,20 @@ extension HarnessCockpitStore {
 
   public func subscribeHarnessEvents(runId: String, lastEventId: String? = nil) {
     let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanRun.isEmpty, let client = transport.makeClient() else { return }
+    guard !cleanRun.isEmpty, let client = transport.client else { return }
     harnessEventStreamTask?.cancel()
     harnessEventStreamRunId = cleanRun
     let resumeId = lastEventId ?? lastHarnessEventId
     harnessEventStreamTask = Task { @MainActor [weak self] in
       guard let self else { return }
       do {
-        let (stream, _) = try await client.streamSSE(
-          ["api", "harness", "runs", cleanRun, "events"],
-          method: "GET",
-          lastEventId: resumeId,
-          timeout: 120
+        let stream = try await client.rawEvents(
+          CoreAPI.streamHarnessRunEventsStream(runId: cleanRun), lastEventID: resumeId, timeout: 120
         )
         for try await ev in stream {
           try Task.checkCancellation()
           await self.handleHarnessSSEEvent(
-            eventName: ev.event ?? "",
+            eventName: ev.name ?? "",
             eventId: ev.id,
             dataString: ev.data,
             runId: cleanRun

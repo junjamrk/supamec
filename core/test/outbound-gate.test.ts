@@ -1776,7 +1776,7 @@ describe('PR E1 outbound gate', () => {
         const { connector } = makeConnector()
 
         // 1. Canonical 6-kind learning_proposals CHECK constraint in intents.ts DDL
-        for (const kind of ['send_mode_promotion', 'initiative_demotion', 'dream_owner_locked', 'person_merge', 'skill_promote', 'disclosure_rule']) {
+        for (const kind of ['initiative_demotion', 'dream_owner_locked', 'person_merge', 'skill_promote', 'disclosure_rule']) {
           db.prepare(
             'INSERT INTO learning_proposals (proposal_id, owner, kind, scope_key, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
           ).run(`prop_${kind}`, OWNER, kind, 'scope', '{}', 1_000)

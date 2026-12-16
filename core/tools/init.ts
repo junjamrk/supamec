@@ -25,8 +25,8 @@ export interface DetectedToolEnvironment {
 }
 
 const BASE_PROBED_BINARIES = [
-  'claude',
-  'codex',
+  'claude-agent-acp',
+  'codex-acp',
   'opencode',
   'gh',
   'git',

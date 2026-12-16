@@ -1,4 +1,5 @@
 export type AttentionChannel = 'silent' | 'digest' | 'decide' | 'interrupt'
+import { hostTimeZone } from '../clock.ts'
 export type AttentionIntentKind = 'chatter' | 'inform' | 'question' | 'decision'
 export type AttentionConfidence = number | 'high' | 'medium' | 'low'
 
@@ -100,7 +101,7 @@ export function demoteChannel(channel: AttentionChannel, steps: number): Attenti
   return CHANNEL_ORDER[Math.max(0, idx - steps)] ?? 'silent'
 }
 
-export function formatAttentionDay(tsMs: number, timeZone = 'Asia/Shanghai'): string {
+export function formatAttentionDay(tsMs: number, timeZone = hostTimeZone()): string {
   try {
     return new Intl.DateTimeFormat('en-CA', {
       timeZone,

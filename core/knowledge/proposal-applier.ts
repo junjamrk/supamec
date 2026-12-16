@@ -1,3 +1,4 @@
+import { stricterLevel } from '../policy/autonomy.ts'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolveMecPaths } from '../storage/paths.ts'
@@ -12,14 +13,9 @@ import {
   promoteSkillCandidateWithGate,
   validateDistilledSkillTools,
 } from './ace-curator.ts'
-import {
-  runSkillCandidateReplayGate,
-  type SkillCandidateReplayEpisode,
-} from '../tools/eval/eval-harness-v3.ts'
-import { ClaimsStore } from './claims-store.ts'
+import { runSkillShadowReplaySandbox } from '../tools/eval/eval-harness-v3.ts'
 import type { DualBrainKB } from './dual-brain.ts'
 import { assertContainedPath } from './memfs.ts'
-import { PeopleIndex } from './people-index.ts'
 import type {
   ProposalExecutionResult,
   ProposalExecutor,
@@ -71,10 +67,9 @@ function writeFileAtomically(destPath: string, content: string): void {
  * Single transactional source of truth (`ProposalApplier` / `KnowledgeProposalExecutor`)
  * executing accepted `learning_proposals`:
  * - `dream_owner_locked` -> applies diff to owner-verified page & commits to Git
- * - `person_merge` -> merges identities in `PeopleIndex` with `owner_confirmed`
  * - `skill_promote` -> promotes `skills/candidates/<slug>/SKILL.md` -> `<skillsDir>/<slug>/SKILL.md` and calls `skillLoader?.reload()`
  * - `disclosure_rule` -> validates ReDoS safety & inserts into `disclosure_rules`
- * - `send_mode_promotion` / `initiative_demotion` -> updates `SendModeStore` policy
+ * - `initiative_demotion` -> lowers the contact's initiative and autonomy dials (never raises)
  */
 export class ProposalApplier implements ProposalExecutor {
   private readonly store: Store
@@ -144,23 +139,6 @@ export class ProposalApplier implements ProposalExecutor {
         return { applied: true, commitSha: written.commitSha, detail: `applied_to_${slug}` }
       }
 
-      case 'person_merge': {
-        const suggestionId = String(payload.suggestionId ?? '').trim()
-        const people = new PeopleIndex({ store: this.store, db, dualBrain: this.dualBrain, nowMs: () => nowMs })
-        if (suggestionId) {
-          const resolved = people.resolveMergeSuggestion(suggestionId, 'merged', proposal.owner)
-          if (resolved) {
-            return { applied: true, detail: `merged_${resolved.personA}_${resolved.personB}` }
-          }
-        }
-        const personA = String(payload.personA ?? '').trim()
-        const personB = String(payload.personB ?? '').trim()
-        if (!suggestionId && people.mergeConfirmed(proposal.owner, personA, personB)) {
-          return { applied: true, detail: `merged_${personA}_${personB}` }
-        }
-        return { applied: false, detail: 'missing_person_merge_targets' }
-      }
-
       case 'skill_promote': {
         const rawSlug = String(payload.slug ?? proposal.scopeKey.replace(/^skill:/u, '')).trim()
         const slug = rawSlug.replace(/\\/g, '/').replace(/^\/+|\/+$/gu, '')
@@ -183,55 +161,34 @@ export class ProposalApplier implements ProposalExecutor {
         }
         const destDir = assertContainedPath(this.skillsDir, join(this.skillsDir, slug))
         const destPath = join(destDir, 'SKILL.md')
-        const baselineEpisodes = Array.isArray(payload.baselineEpisodes)
-          ? (payload.baselineEpisodes as SkillCandidateReplayEpisode[])
-          : undefined
-        const candidateEpisodes = Array.isArray(payload.candidateEpisodes)
-          ? (payload.candidateEpisodes as SkillCandidateReplayEpisode[])
-          : undefined
-        const hasVerifiedSteps = /##\s+Verified\s+Steps/iu.test(raw) || raw.trim().length > 0
-        const runEpisode = (mode: 'baseline' | 'candidate', ep: SkillCandidateReplayEpisode): SkillCandidateReplayEpisode => ({
-          ...ep,
-          passed: mode === 'baseline' ? ep.passed : ep.passed && toolCheck.allowed && hasVerifiedSteps,
-          verdictViolations: mode === 'baseline' ? (ep.verdictViolations ?? 0) : 0,
-        })
-        const shadowDir = mkdtempSync(join(tmpdir(), 'aiu-skill-shadow-'))
-        let shadowGate
-        try {
-          writeFileSync(join(shadowDir, 'SKILL.md'), raw, 'utf8')
-          shadowGate = await runSkillCandidateReplayGate({
-            db,
-            owner: proposal.owner,
-            slug,
-            ...(baselineEpisodes ? { baselineEpisodes } : {}),
-            ...(candidateEpisodes ? { candidateEpisodes } : { runEpisode }),
-            sandbox: {
-              workDir: shadowDir,
+        // An owner confirming a proposal is explicit intent, not replay evidence: keep the
+        // real checks (tool allowlist, read-only sandbox) and claim nothing more.
+        const shadowDir = mkdtempSync(join(tmpdir(), 'supamec-skill-shadow-'))
+        const gateRes = await (async () => {
+          try {
+            writeFileSync(join(shadowDir, 'SKILL.md'), raw, 'utf8')
+            return await promoteSkillCandidateWithGate({
+              db,
+              owner: proposal.owner,
               slug,
-              command: this.shadowCommand,
-              args: this.shadowArgs,
-              commandRunner: this.shadowSandboxRunner,
-              binaryResolver: this.shadowBinaryResolver,
-              platform: this.shadowPlatform,
-            },
-            nowMs,
-          })
-        } finally {
-          rmSync(shadowDir, { recursive: true, force: true })
-        }
-        if (!shadowGate.passed) {
-          return { applied: false, detail: `shadow_eval_blocked:${shadowGate.reason}` }
-        }
-        const gateRes = await promoteSkillCandidateWithGate({
-          db,
-          owner: proposal.owner,
-          slug,
-          candidatePath: candPath,
-          targetPath: destPath,
-          ...(baselineEpisodes ? { baselineEpisodes } : {}),
-          ...(candidateEpisodes ? { candidateEpisodes } : { runEpisode }),
-          nowMs,
-        })
+              candidatePath: candPath,
+              targetPath: destPath,
+              trigger: 'owner_confirmed',
+              sandboxProbe: () => runSkillShadowReplaySandbox({
+                workDir: shadowDir,
+                slug,
+                ...(this.shadowCommand ? { command: this.shadowCommand } : {}),
+                ...(this.shadowArgs ? { args: this.shadowArgs } : {}),
+                ...(this.shadowSandboxRunner ? { commandRunner: this.shadowSandboxRunner } : {}),
+                ...(this.shadowBinaryResolver ? { binaryResolver: this.shadowBinaryResolver } : {}),
+                ...(this.shadowPlatform ? { platform: this.shadowPlatform } : {}),
+              }),
+              nowMs,
+            })
+          } finally {
+            rmSync(shadowDir, { recursive: true, force: true })
+          }
+        })()
         if (!gateRes.promoted) {
           return { applied: false, detail: `${gateRes.status}:${gateRes.reason}` }
         }
@@ -256,39 +213,18 @@ export class ProposalApplier implements ProposalExecutor {
         if (this.policyGate) {
           this.policyGate.upsertDisclosureRule({ owner: proposal.owner, scopeKey, pattern, label, action, createdAt })
         } else {
-          new ClaimsStore(db, () => nowMs).upsertDisclosureRule({ owner: proposal.owner, scopeKey, pattern, label, action, createdAt })
+          this.store.claims.upsertDisclosureRule({ owner: proposal.owner, scopeKey, pattern, label, action, createdAt })
         }
         return { applied: true, detail: `disclosure_rule_upserted:${pattern}` }
       }
 
-      case 'send_mode_promotion':
       case 'initiative_demotion': {
+        // Demotion only ever lowers: initiative off for this contact, and its actions back to ask.
         const contactRef = String(payload.contactRef ?? proposal.scopeKey)
-        const category = String(payload.category ?? 'general')
         const dialScope = contactRef.includes(':') ? contactRef : `contact:${contactRef}`
-        if (proposal.kind === 'send_mode_promotion') {
-          this.store.sendModes.setPolicy({
-            owner: proposal.owner,
-            contactRef,
-            category,
-            initiative: 'normal',
-            sendMode: 'auto-silent',
-            at: nowMs,
-          })
-          this.policyGate?.setDial(proposal.owner, dialScope, 'sendMode', 'auto-silent', nowMs)
-          this.policyGate?.setDial(proposal.owner, dialScope, 'initiative', 1, nowMs)
-          return { applied: true, detail: `promoted_send_mode:${contactRef}` }
-        }
+        const current = this.policyGate?.resolveDials(proposal.owner, [dialScope]).autonomyLevel.value ?? 'ask'
         this.policyGate?.setDial(proposal.owner, dialScope, 'initiative', 0, nowMs)
-        this.policyGate?.setDial(proposal.owner, dialScope, 'sendMode', 'default', nowMs)
-        this.store.sendModes.setPolicy({
-          owner: proposal.owner,
-          contactRef,
-          category,
-          initiative: 'strict',
-          sendMode: 'default',
-          at: nowMs,
-        })
+        this.policyGate?.setDial(proposal.owner, dialScope, 'autonomyLevel', stricterLevel(current, 'ask'), nowMs)
         return { applied: true, detail: `demoted_initiative:${contactRef}` }
       }
     }

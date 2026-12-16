@@ -3,7 +3,7 @@ import { readSharedMatter, type AuthorizeSharedMatter } from './shared-matter.ts
 import { MeetingReschedules } from './meeting-reschedule.ts'
 import { PerceptionPipeline, type IngestOptions, type IngestResult } from './pipeline.ts'
 export type { IngestResult } from './pipeline.ts'
-import type { ClaimsStore } from '../knowledge/claims-store.ts'
+import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -12,7 +12,6 @@ import type {
   AgentSituationContext,
   FeedbackSignal,
   PerceptionEvent,
-  ProactiveProposal,
   PullContextQuery,
   RegisteredActor,
   StreamRoster,
@@ -26,12 +25,12 @@ import { PresenceSynthesizer } from './ingest/presence-synthesizer.ts'
 import { StreamDisentangler } from './ingest/disentangler.ts'
 import { CrossSourceResolver } from './ingest/artifact-resolver.ts'
 import { SituationGraph } from './graph/situation-graph.ts'
-import { AttentionEngine } from '../proactivity/attention.ts'
 import { AudienceTaintAssembler } from './proactivity/context-assembler.ts'
+import { consolidateClues, type ConsolidationReport } from './clues/consolidation.ts'
+import { ClueView } from './clues/view.ts'
 
 export interface PerceptionEngineOptions {
   authorizeSharedMatter?: AuthorizeSharedMatter
-  attentionEngine?: AttentionEngine
   vocabulary?: PerceptionVocabulary
   loopLedger?: UnifiedLoopLedger
   claimsStore?: ClaimsStore
@@ -60,8 +59,8 @@ export class PerceptionEngine {
   readonly presence: PresenceSynthesizer
   readonly disentangler: StreamDisentangler
   readonly resolver: CrossSourceResolver
+  readonly clues: ClueView
   readonly graph: SituationGraph
-  readonly attention: AttentionEngine
   readonly assembler: AudienceTaintAssembler
   readonly pipeline: PerceptionPipeline
   private readonly ownsDb: boolean
@@ -93,15 +92,16 @@ export class PerceptionEngine {
     this.presence = new PresenceSynthesizer(this.db, opts.vocabulary?.imAppPatterns)
     this.disentangler = new StreamDisentangler(this.identity, this.fts.conceptGroups, this.fts.identifierPatterns)
     this.resolver = new CrossSourceResolver(this.db, this.fts, this.identity)
+    this.clues = new ClueView(this.db, this.resolver.clues.index)
     this.graph = new SituationGraph({
-      claimsStore: opts.claimsStore,
+      // Standalone engines own their database, so they own its claims store too.
+      claimsStore: opts.claimsStore ?? ClaimsStore.open(this.db),
       loops: (opts.loopLedger ?? new UnifiedLoopLedger(this.db)).situations,
       db: this.db,
       fts: this.fts,
       identity: this.identity,
       resolver: this.resolver,
     })
-    this.attention = opts.attentionEngine ?? new AttentionEngine(this.db)
     this.assembler = new AudienceTaintAssembler(this.db, this.graph)
     this.pipeline = new PerceptionPipeline(this, opts.model, opts.maxRawChatCacheSize)
   }
@@ -130,10 +130,6 @@ export class PerceptionEngine {
 
   getRawChatCacheSize(): number { return this.pipeline.getRawChatCacheSize() }
 
-  onProactiveProposal(listener: (proposal: ProactiveProposal) => void): () => void {
-    return this.attention.onProposal(listener)
-  }
-
   ingest(event: PerceptionEvent, options?: IngestOptions): Promise<IngestResult> {
     return this.pipeline.ingest(event, options)
   }
@@ -142,7 +138,7 @@ export class PerceptionEngine {
     return this.pipeline.ingestBatch(events, options)
   }
 
-  flushWarmMicroBatch(owner?: string, options?: Pick<IngestOptions, 'runSyncCommit' | 'afterSyncCommit'>): Promise<IngestResult> {
+  flushWarmMicroBatch(owner?: string, options?: Pick<IngestOptions, 'runSyncCommit' | 'afterSyncCommit'> & { nowMs?: number }): Promise<IngestResult> {
     return this.pipeline.flushWarmMicroBatch(owner, options)
   }
 
@@ -154,19 +150,8 @@ export class PerceptionEngine {
     return this.assembler.assemble(query, workflowState)
   }
 
-  /**
-   * Northbound Push Inspection: lists active (non-cancelled, non-dismissed) proactive proposals.
-   */
-  drainProposals(owner = this.defaultOwner, opts: { includeAllStatuses?: boolean } = {}): ProactiveProposal[] {
-    return this.attention.listProposals(owner, {
-      statuses: opts.includeAllStatuses ? undefined : ['active'],
-    })
-  }
-
-  /**
-   * Northbound Feedback Loop: processes implicit/explicit user reactions to self-calibrate proactivity & graph links.
-   */
-  recordFeedback(signal: FeedbackSignal & { category?: string; senderId?: string; appContext?: string }): void {
+  /** Owner corrections to the situation graph: unlink or pin an edge, retract a claim. */
+  recordFeedback(signal: FeedbackSignal): void {
     const now = signal.timestampMs ?? Date.now()
     switch (signal.kind) {
       case 'unlink_edge':
@@ -178,28 +163,14 @@ export class PerceptionEngine {
       case 'retract_claim':
         this.graph.claims.retractClaim(signal.owner, signal.claimId, signal.blockDays ?? 30, now)
         return
-      case 'proposal_accepted':
-      case 'proposal_edited':
-      case 'proposal_fast_dismissed':
-      case 'proposal_unattended_expired':
-        this.attention.recordProposalFeedback({
-          owner: signal.owner,
-          proposalId: signal.proposalId,
-          outcome: signal.kind,
-          category: signal.category, senderId: signal.senderId, appContext: signal.appContext,
-          dwellMs: signal.dwellMs,
-          editDistanceRatio: signal.editDistanceRatio,
-          nowMs: now,
-        })
-        return
     }
   }
 
-  runColdCompaction(owner = this.defaultOwner, nowMs = Date.now()): {
-    collapsedSituations: number
-    purgedAnchors: number
-  } {
-    return this.graph.runColdCompaction(owner, nowMs)
+  /** Nightly: re-applies anchor union-find over the whole index and archives finished clues. */
+  consolidateClues(owner = this.defaultOwner, nowMs = Date.now()): ConsolidationReport {
+    const report = consolidateClues(this.db, this.resolver.clues.index, owner, nowMs)
+    this.graph.ppr.markDirty()
+    return report
   }
 
   close(): void {

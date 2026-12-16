@@ -1,4 +1,4 @@
-import type { ChatModelPort, ChatTurnMessage } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnMessage } from '../../ports.ts'
 import type { ExtractedSafetyMetadata, LcmContextManager } from '../lcm.ts'
 import type {
   DurableToolCheckpoint,

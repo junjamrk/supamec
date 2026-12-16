@@ -1,6 +1,7 @@
 import Foundation
 #if os(macOS)
 import AppKit
+import SupaMecAPI
 #endif
 
 /// macOS OS Presence edge sensor (`NSWorkspace`, CoreGraphics HID idle, screen lock,
@@ -60,7 +61,7 @@ public final class StateProbe {
   public var latestSnapshot: PresenceSnapshot { lastSnapshot ?? collectSnapshot() }
 
   public convenience init(
-    client: CoreReadClient,
+    client: CoreClient,
     meetingApps: [String] = StateProbe.defaultMeetingApps,
     canNotifyProvider: @escaping @MainActor () -> Bool = { false }
   ) {

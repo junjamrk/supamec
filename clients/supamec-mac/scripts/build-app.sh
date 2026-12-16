@@ -9,6 +9,8 @@ REPO_ROOT=$(cd "$PKG_DIR/../.." && pwd)
 CONFIG="debug"
 OUT_DIR="$REPO_ROOT/dist"
 GALLERY=0
+BUNDLE_CORE=0
+NOTARIZE=0
 SWIFT_SANDBOX_FLAGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -25,6 +27,15 @@ while [[ $# -gt 0 ]]; do
       GALLERY=1
       shift
       ;;
+    --bundle-core)
+      BUNDLE_CORE=1
+      shift
+      ;;
+    --notarize)
+      BUNDLE_CORE=1
+      NOTARIZE=1
+      shift
+      ;;
     --disable-sandbox)
       SWIFT_SANDBOX_FLAGS=(--disable-sandbox)
       shift
@@ -36,11 +47,18 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: build-app.sh [--debug|--release] [--out <dir>] [--gallery]
+Usage: build-app.sh [--debug|--release] [--out <dir>] [--gallery] [--bundle-core] [--notarize]
 
 Builds the signed native macOS app bundle (`SupaMec.app`) directly from the
 in-repo SwiftPM package `clients/supamec-mac` (`SupaMecMac` + `SupaMecClient`).
 Default output directory: <repo>/dist
+
+  --bundle-core  Ship Node and Core inside the app; it starts Core itself when
+                 launched without --core / MEC_CORE_URL. MEC_NODE_BINARY picks
+                 the Node binary (official nodejs.org build, 24+).
+  --notarize     Implies --bundle-core. Signs with hardened runtime using
+                 MEC_CODESIGN_IDENTITY (Developer ID Application), submits with
+                 notarytool using keychain profile MEC_NOTARY_PROFILE, staples.
 EOF
       exit 0
       ;;
@@ -73,6 +91,8 @@ fi
 if [[ -z "${SWIFTPM_MODULECACHE_OVERRIDE:-}" && -n "${CLANG_MODULE_CACHE_PATH:-}" ]]; then
   export SWIFTPM_MODULECACHE_OVERRIDE="$CLANG_MODULE_CACHE_PATH"
 fi
+
+. "$SCRIPT_DIR/select-sdk.sh"
 
 rm -rf "$APP_PATH"
 mkdir -p "$BUNDLE/MacOS" "$BUNDLE/Resources"
@@ -133,6 +153,7 @@ cat > "$BUNDLE/Info.plist" <<PLIST
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>NSMicrophoneUsageDescription</key><string>SupaMec 仅在您主动开启语音听写或双轨听会时使用本机麦克风，用于端侧实时转写与待办承诺提取。</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>SupaMec 使用 macOS 原生端侧语音识别引擎进行实时流式听会与语音输入转写。</string>
+<key>NSAppleEventsUsageDescription</key><string>SupaMec 读取前台应用与会议状态，用于判断何时适合提醒您。</string>
 <key>NSAudioCaptureUsageDescription</key><string>SupaMec 仅在您主动开启双轨听会时捕获会议系统音频轨，用于区分远端参会人与本人发言。</string>
 </dict></plist>
 PLIST
@@ -144,17 +165,43 @@ for tcc_key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription 
   fi
 done
 
-SIGN_IDENTITY="${MEC_CODESIGN_IDENTITY:--}"
-if [[ "$SIGN_IDENTITY" == "-" ]]; then
-  codesign --force --sign - --identifier "$BUNDLE_ID" "$APP_PATH"
-else
-  codesign --force --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_PATH"
+if [[ "$BUNDLE_CORE" -eq 1 ]]; then
+  "$SCRIPT_DIR/bundle-core.sh" "$BUNDLE/Resources/core-runtime" >/dev/null
 fi
+
+SIGN_IDENTITY="${MEC_CODESIGN_IDENTITY:--}"
+if [[ "$NOTARIZE" -eq 1 && "$SIGN_IDENTITY" == "-" ]]; then
+  echo "ERROR: --notarize needs MEC_CODESIGN_IDENTITY set to a Developer ID Application identity" >&2
+  exit 64
+fi
+SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  SIGN_FLAGS+=(--options runtime --timestamp)
+fi
+# Sign inside-out: native addons, then the Node runtime, then the app.
+if [[ -d "$BUNDLE/Resources/core-runtime" ]]; then
+  while IFS= read -r -d '' native; do
+    codesign "${SIGN_FLAGS[@]}" "$native"
+  done < <(find "$BUNDLE/Resources/core-runtime/app/node_modules" -type f \( -name '*.node' -o -name '*.dylib' \) -print0)
+  codesign "${SIGN_FLAGS[@]}" --entitlements "$SCRIPT_DIR/node.entitlements" "$BUNDLE/Resources/core-runtime/bin/node"
+fi
+codesign "${SIGN_FLAGS[@]}" --entitlements "$SCRIPT_DIR/app.entitlements" --identifier "$BUNDLE_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 
 if otool -L "$BUNDLE/MacOS/SupaMecMac" | grep -qi webkit; then
   echo "ERROR: unexpected WebKit linkage in $BUNDLE/MacOS/SupaMecMac" >&2
   exit 1
+fi
+
+if [[ "$NOTARIZE" -eq 1 ]]; then
+  : "${MEC_NOTARY_PROFILE:?Set MEC_NOTARY_PROFILE to a profile saved with: xcrun notarytool store-credentials}"
+  ZIP_PATH="$OUT_DIR/SupaMec-notarize.zip"
+  rm -f "$ZIP_PATH"
+  ditto -c -k --keepParent "$APP_PATH" "$ZIP_PATH"
+  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$MEC_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP_PATH"
+  spctl --assess --type execute --verbose=2 "$APP_PATH"
+  rm -f "$ZIP_PATH"
 fi
 
 echo "$APP_PATH"

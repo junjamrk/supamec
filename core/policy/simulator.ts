@@ -6,7 +6,8 @@ import type {
   PolicySimulateResponse,
   policySimulateToolRequest,
 } from '../api/schemas.ts'
-import type { Ref, SendMode } from '../domain.ts'
+import type { Ref } from '../domain.ts'
+import { isAutoLevel, stricterLevel, type AutonomyLevel } from './autonomy.ts'
 import type { HarnessStore } from '../harness/store.ts'
 import {
   AutoSendBreaker,
@@ -21,12 +22,9 @@ import {
   type RedLineInput,
   type TargetKind,
 } from '../outbound/intents.ts'
-import { normalizeSendModeInput, SendModeStore } from '../outbound/send-mode.ts'
 import type { CanonicalToolDescriptor, ToolRegistry, UnifiedToolPlane } from '../tools/registry.ts'
 import {
   normalizeDialInitiative,
-  PROMOTION_MIN_UNMODIFIED_14D,
-  PROMOTION_WINDOW_MS,
   UNTRUSTED_TAINT_TAGS,
 } from './gate-rules.ts'
 import type { UnifiedPolicyGate } from './gate.ts'
@@ -87,21 +85,6 @@ function readBreakerRemainingQuota(db: DatabaseSync | undefined, owner: string, 
     return max
   }
   return max
-}
-
-function readPromotionProgress(db: DatabaseSync | undefined, owner: string, scopeKey: string, nowMs: number): number {
-  if (!db) return 0
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='learning_signals'").get()) return 0
-    const cutoffIso = new Date(nowMs - PROMOTION_WINDOW_MS).toISOString()
-    const row = db.prepare(`
-      SELECT COUNT(*) AS count FROM learning_signals
-      WHERE owner = ? AND scope_key = ? AND kind = 'draft_approved_unmodified' AND created_at >= ?
-    `).get(owner, scopeKey, cutoffIso) as { count?: number } | undefined
-    return Number(Math.min(1, Number(row?.count ?? 0) / PROMOTION_MIN_UNMODIFIED_14D).toFixed(4))
-  } catch {
-    return 0
-  }
 }
 
 export function simulateToolPolicy(
@@ -302,7 +285,6 @@ function resolveDryRunGate(deps: PolicySimulatorDeps, nowMs: number): OutboundGa
     },
     clock: { now: () => new Date(nowMs), schedule: () => () => {} },
     breaker: new AutoSendBreaker(deps.db, { nowMs: () => nowMs }),
-    ...(hasTable(deps.db, 'policy_dials') ? { sendModes: new SendModeStore(deps.db) } : {}),
     policyGate: deps.policyGate,
   })
 }
@@ -320,8 +302,8 @@ export function simulateOutboundPolicy(
 
   const rawInitiative = req.initiativeOverride ?? req.initiative_override
   const initiativeLevel = rawInitiative !== undefined ? normalizeDialInitiative(rawInitiative) : dials.initiative.value
-  const rawSendMode = req.sendModeOverride ?? req.send_mode_override
-  const configuredSendMode: SendMode = rawSendMode ? normalizeSendModeInput(rawSendMode) : dials.sendMode.value
+  const rawLevel = req.levelOverride ?? req.level_override
+  const configuredLevel: AutonomyLevel = rawLevel ?? dials.autonomyLevel.value
 
   const trustTags = req.trustTags ?? req.trust_tags ?? []
   const loophole5TrustDowngrade = trustTags.some((t: string) => UNTRUSTED_TAINT_TAGS.has(t.trim().toLowerCase()))
@@ -357,7 +339,7 @@ export function simulateOutboundPolicy(
   }
   const redlineHits: string[] = evaluateRedLines(redlineInput).map((h) => h.code)
   const reasons: string[] = []
-  let effectiveSendMode: SendMode = configuredSendMode
+  let effectiveLevel: AutonomyLevel = configuredLevel
 
   const contactRef = scopeKey.startsWith('contact:') ? scopeKey.slice('contact:'.length) : scopeKey
   if (dryRunGate) {
@@ -378,14 +360,14 @@ export function simulateOutboundPolicy(
       scopeChain,
       ownerHasSentToTarget: history.ownerHasSentToTarget,
       ownerHasPostedInTarget: history.ownerHasPostedInTarget,
-      ...(rawSendMode ? { requestedSendMode: configuredSendMode } : {}),
+      ...(rawLevel ? { requestedLevel: configuredLevel } : {}),
       ...(trustTags.length > 0 ? { memoryTrustTags: trustTags } : {}),
     }
     const plan = dryRunGate.evaluateDraftPlan(draftPlanInput, {
       dryRun: true,
       ...(rawInitiative !== undefined ? { initiativeOverride: initiativeLevel } : {}),
     })
-    effectiveSendMode = plan.effectiveSendMode
+    effectiveLevel = plan.level
     if (plan.downgradedReason) reasons.push(plan.downgradedReason)
   }
 
@@ -396,47 +378,41 @@ export function simulateOutboundPolicy(
     }
   }
 
-  const sendModePromotionProgress = readPromotionProgress(deps.db, owner, scopeKey, nowMs)
   const circuitBreakerRemainingQuota = readBreakerRemainingQuota(deps.db, owner, stream, nowMs)
 
   if (redlineHits.length > 0) {
-    effectiveSendMode = 'default'
+    effectiveLevel = stricterLevel(effectiveLevel, 'ask')
     if (!reasons.some(r => r.includes('red_line'))) reasons.push(`redline_hits(${redlineHits.join(',')})`)
   }
   if (initiativeLevel === 0) {
-    effectiveSendMode = effectiveSendMode === 'auto-silent' || effectiveSendMode === 'auto-60s' ? 'default' : effectiveSendMode
+    effectiveLevel = stricterLevel(effectiveLevel, 'draft')
     if (!reasons.includes('initiative=0_strict')) reasons.push('initiative=0_strict')
   }
   if (loophole5TrustDowngrade) {
-    effectiveSendMode = effectiveSendMode === 'auto-silent' || effectiveSendMode === 'auto-60s' ? 'default' : effectiveSendMode
+    effectiveLevel = stricterLevel(effectiveLevel, 'ask')
     if (!reasons.includes('loophole5_untrusted_downgrade')) reasons.push('loophole5_untrusted_downgrade')
   }
-  if (configuredSendMode === 'auto-60s' && !dials.allowAuto60s.value) {
-    effectiveSendMode = 'default'
-    if (!reasons.includes('auto_60s_disabled')) reasons.push('allowAuto60s_disabled')
-  }
-  if (circuitBreakerRemainingQuota <= 0 && (effectiveSendMode === 'auto-silent' || effectiveSendMode === 'auto-60s')) {
-    effectiveSendMode = 'default'
+  if (circuitBreakerRemainingQuota <= 0 && isAutoLevel(effectiveLevel)) {
+    effectiveLevel = 'ask'
     if (!reasons.includes('stream_breaker_blocked')) reasons.push('circuit_breaker_exhausted')
   }
 
   const allowedWithoutApproval =
     initiativeLevel >= 1 &&
-    (effectiveSendMode === 'auto-silent' || effectiveSendMode === 'auto-60s') &&
+    isAutoLevel(effectiveLevel) &&
     redlineHits.length === 0 &&
     !loophole5TrustDowngrade &&
     circuitBreakerRemainingQuota > 0
 
   if (reasons.length === 0) {
-    reasons.push(allowedWithoutApproval ? `auto_send_permitted(${effectiveSendMode})` : `manual_approval_required(${effectiveSendMode})`)
+    reasons.push(allowedWithoutApproval ? `auto_send_permitted(${effectiveLevel})` : `manual_approval_required(${effectiveLevel})`)
   }
 
   return {
     mode: 'outbound',
     initiativeLevel,
-    configuredSendMode,
-    effectiveSendMode,
-    sendModePromotionProgress,
+    configuredLevel,
+    effectiveLevel,
     redlineHits,
     loophole5TrustDowngrade,
     circuitBreakerRemainingQuota,

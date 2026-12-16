@@ -1,10 +1,11 @@
 import { plainText, type Change } from '../domain.ts'
 import type { CardRouter, CardRouteOutcome } from '../derive/card-router.ts'
-import type { AmbientBatchEvaluationResult, AmbientJudge } from '../proactivity/ambient-judge.ts'
+import type { AmbientBatchEvaluationResult, AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { StreamDisentangler } from './ingest/disentangler.ts'
-import type { ChatPerceptionEvent, PerceptionEvent, ProactiveProposal, ReleaseBoundaryKind,
+import type { ChatPerceptionEvent, PerceptionEvent, ReleaseBoundaryKind,
   SituationRecord, StructuredModelPort, WorkflowStateKind } from './types.ts'
 import type { PerceptionEngine } from './engine.ts'
+import { urgentLoopsFrom, type UrgentLoop } from './urgent-loops.ts'
 
 /** The account receipt is checked by the connector before it supplies this frame. */
 export interface SourceFrame {
@@ -14,7 +15,7 @@ export interface SourceFrame {
   grant?: { connector: string; member: string; version: string }
   listening?: string
   cards?: CardRouter
-  ambient: AmbientJudge
+  ambient: AmbientEngagement
   cardOutcome?: CardRouteOutcome
   ambientOutcome?: AmbientBatchEvaluationResult
 }
@@ -57,8 +58,8 @@ export interface IngestResult {
   workflowState: WorkflowStateKind
   triggeredBoundary?: ReleaseBoundaryKind | null
   assimilatedSituations: SituationRecord[]
-  emittedProposals: ProactiveProposal[]
-  cancelledProposalIds: string[]
+  /** Loops opened by this ingest that the owner must act on; the bridge routes them through attention. */
+  urgentLoops: UrgentLoop[]
   disposition?: string
 }
 
@@ -70,7 +71,7 @@ export interface IngestOptions {
   afterSyncCommit?: (res: IngestResult) => void
 }
 
-type PipelineServices = Pick<PerceptionEngine, 'defaultOwner' | 'disentangler' | 'graph' | 'attention' | 'presence' | 'pullContext'>
+type PipelineServices = Pick<PerceptionEngine, 'defaultOwner' | 'disentangler' | 'graph' | 'presence'>
 
 export class PerceptionPipeline {
   private readonly host: PipelineServices
@@ -123,8 +124,7 @@ export class PerceptionPipeline {
     const owner = event.owner || this.host.defaultOwner
     const syncWrap = opts.runSyncCommit ?? (<T>(fn: () => T) => fn())
     const assimilatedSituations: SituationRecord[] = []
-    const emittedProposals: ProactiveProposal[] = []
-    const cancelledProposalIds: string[] = []
+    const urgentLoops: UrgentLoop[] = []
 
     if (event.kind === 'chat') {
       const grant = opts.sourceFrame?.grant
@@ -134,55 +134,18 @@ export class PerceptionPipeline {
     const segment = await preparePerceptionEvent(event, this.host.disentangler, opts.sourceFrame)
 
     if (event.kind === 'presence') {
-      const result: IngestResult = syncWrap(() => {
+      return syncWrap(() => {
         const pres = this.host.presence.ingestPresence(event)
-        if (pres.resumedFromCold && pres.contextKey) {
-          const ctx = this.host.pullContext({
-            owner,
-            focusQuery: pres.contextKey,
-            gitBranch: event.gitBranch ?? undefined,
-            repoPath: event.repoPath ?? undefined,
-            caller: 'owner',
-          })
-          const topSit = ctx.matchedSituations[0] ?? null
-          if (topSit) {
-            const prop = this.host.attention.emitWorkflowBoundaryProposal({
-              owner,
-              situationId: topSit.situationId,
-              workflowState: pres.workflowState,
-              contextKey: pres.contextKey,
-              summaryTitle: `切回上下文 [${pres.contextKey}]: ${topSit.title.slice(0, 48)}`,
-              rationale: `检测到重返冷态工作分支/文档，关联 ${ctx.openLoops.length} 项未决待办与 ${ctx.activeClaims.length} 条有效结论`,
-              evidenceRefs: [topSit.situationId],
-              nowMs: event.timestampMs,
-            })
-            if (prop) emittedProposals.push(prop)
-          }
-        } else if (pres.workflowState === 'STUCK_THRASHING') {
-          const prop = this.host.attention.emitWorkflowBoundaryProposal({
-            owner,
-            situationId: null,
-            workflowState: 'STUCK_THRASHING',
-            contextKey: pres.contextKey,
-            summaryTitle: `排障辅助就绪${event.axErrorSnippet ? `: ${event.axErrorSnippet.slice(0, 40)}` : ''}`,
-            rationale: '检测到高频 IDE/终端/浏览器往返切换与报错特征，已静默聚合排障上下文',
-            evidenceRefs: pres.contextKey ? [pres.contextKey] : [],
-            nowMs: event.timestampMs,
-          })
-          if (prop) emittedProposals.push(prop)
-        }
         const out: IngestResult = {
           workflowState: pres.workflowState,
           triggeredBoundary: pres.triggeredBoundary,
           assimilatedSituations,
-          emittedProposals,
-          cancelledProposalIds,
+          urgentLoops,
           disposition: 'presence_updated',
         }
         opts.afterSyncCommit?.(out)
         return out
       })
-      return result
     }
 
     const { workflowState, activePostMeetingId } = this.host.presence.getCurrentState(owner)
@@ -196,23 +159,19 @@ export class PerceptionPipeline {
     }
 
     if (event.kind === 'artifact') {
-      const preEpisodes = await this.host.disentangler.flushAll(activeModel, owner)
+      const preEpisodes = await this.host.disentangler.flushSettled(event.timestampMs, activeModel, owner)
       const preRes = await this.commitEpisodesSequentially(preEpisodes, activePostMeetingId, workflowState, activeModel, 'artifact_assimilated', syncWrap)
       assimilatedSituations.push(...preRes.assimilatedSituations)
-      emittedProposals.push(...preRes.emittedProposals)
-      cancelledProposalIds.push(...preRes.cancelledProposalIds)
+      urgentLoops.push(...preRes.urgentLoops)
 
       const preparedArt = await this.host.graph.assimilateArtifact(event, activeModel)
       return syncWrap(() => {
         assimilatedSituations.push(preparedArt.situation)
-        const gated = this.host.attention.evaluateAssimilation(preparedArt, workflowState, event.timestampMs)
-        emittedProposals.push(...gated.emitted)
-        cancelledProposalIds.push(...gated.cancelledProposalIds)
+        urgentLoops.push(...urgentLoopsFrom(preparedArt, event.timestampMs))
         const out: IngestResult = {
           workflowState,
           assimilatedSituations,
-          emittedProposals,
-          cancelledProposalIds,
+          urgentLoops,
           disposition: 'artifact_assimilated',
         }
         opts.afterSyncCommit?.(out)
@@ -225,19 +184,16 @@ export class PerceptionPipeline {
     return syncWrap(() => {
       const recorded = prior ?? this.host.graph.recordedMeeting(event)
       if (recorded || !prepared) return {
-        workflowState, assimilatedSituations: recorded ? [recorded] : [], emittedProposals, cancelledProposalIds,
+        workflowState, assimilatedSituations: recorded ? [recorded] : [], urgentLoops,
         disposition: 'meeting_assimilated',
       }
       const assimilatedMtg = this.host.graph.commitPreparedEpisode(prepared)
       assimilatedSituations.push(assimilatedMtg.situation)
-      const gated = this.host.attention.evaluateAssimilation(assimilatedMtg, workflowState, event.timestampMs)
-      emittedProposals.push(...gated.emitted)
-      cancelledProposalIds.push(...gated.cancelledProposalIds)
+      urgentLoops.push(...urgentLoopsFrom(assimilatedMtg, event.timestampMs))
       const out: IngestResult = {
         workflowState,
         assimilatedSituations,
-        emittedProposals,
-        cancelledProposalIds,
+        urgentLoops,
         disposition: 'meeting_assimilated',
       }
       opts.afterSyncCommit?.(out)
@@ -248,46 +204,44 @@ export class PerceptionPipeline {
   async ingestBatch(events: readonly PerceptionEvent[], opts: { flushAtEnd?: boolean } = {}): Promise<IngestResult> {
     const sorted = [...events].sort((a, b) => a.timestampMs - b.timestampMs)
     const assimilatedSituations: SituationRecord[] = []
-    const emittedProposals: ProactiveProposal[] = []
-    const cancelledProposalIds: string[] = []
+    const urgentLoops: UrgentLoop[] = []
     let workflowState: WorkflowStateKind = 'NORMAL_ACTIVE'
 
     for (const ev of sorted) {
       const r = await this.ingest(ev)
       workflowState = r.workflowState
       assimilatedSituations.push(...r.assimilatedSituations)
-      emittedProposals.push(...r.emittedProposals)
-      cancelledProposalIds.push(...r.cancelledProposalIds)
+      urgentLoops.push(...r.urgentLoops)
     }
 
     if (opts.flushAtEnd !== false) {
       const flushed = await this.flushWarmMicroBatch()
       workflowState = flushed.workflowState
       assimilatedSituations.push(...flushed.assimilatedSituations)
-      emittedProposals.push(...flushed.emittedProposals)
-      cancelledProposalIds.push(...flushed.cancelledProposalIds)
+      urgentLoops.push(...flushed.urgentLoops)
     }
 
     return {
       workflowState,
       assimilatedSituations,
-      emittedProposals,
-      cancelledProposalIds,
+      urgentLoops,
       disposition: 'batch_completed',
     }
   }
 
   /**
-   * Tier 2 Warm Micro-Batch Flush: resolves pending ambiguous DLA+SC batches and
-   * assimilates open subthreads into the Situation Graph.
+   * Tier 2 Warm Micro-Batch Flush: resolves pending ambiguous DLA+SC batches and assimilates
+   * sub-threads that went idle. Live conversations stay open so an episode is a whole exchange.
    */
   async flushWarmMicroBatch(
     owner = this.host.defaultOwner,
-    opts: { runSyncCommit?: <T>(fn: () => T) => T; afterSyncCommit?: (res: IngestResult) => void } = {},
+    opts: { nowMs?: number, runSyncCommit?: <T>(fn: () => T) => T; afterSyncCommit?: (res: IngestResult) => void } = {},
   ): Promise<IngestResult> {
     const syncWrap = opts.runSyncCommit ?? (<T>(fn: () => T) => fn())
     const { workflowState, activePostMeetingId } = this.host.presence.getCurrentState(owner)
-    const episodes = await this.host.disentangler.flushAll(this.model, owner)
+    const episodes = opts.nowMs === undefined
+      ? await this.host.disentangler.flushAll(this.model, owner)
+      : await this.host.disentangler.flushSettled(opts.nowMs, this.model, owner)
     return this.commitEpisodesSequentially(episodes, activePostMeetingId, workflowState, this.model, 'warm_flush', syncWrap, opts.afterSyncCommit)
   }
 
@@ -301,11 +255,10 @@ export class PerceptionPipeline {
     afterSyncCommit?: (res: IngestResult) => void,
   ): Promise<IngestResult> {
     const assimilatedSituations: SituationRecord[] = []
-    const emittedProposals: ProactiveProposal[] = []
-    const cancelledProposalIds: string[] = []
+    const urgentLoops: UrgentLoop[] = []
 
     if (episodes.length === 0) {
-      const out: IngestResult = { workflowState, assimilatedSituations, emittedProposals, cancelledProposalIds, disposition }
+      const out: IngestResult = { workflowState, assimilatedSituations, urgentLoops, disposition }
       afterSyncCommit?.(out)
       return out
     }
@@ -323,16 +276,14 @@ export class PerceptionPipeline {
       const isLast = i === episodes.length - 1
       syncWrap(() => {
         const assimilated = this.host.graph.commitPreparedEpisode(prepared)
-        const gated = this.host.attention.evaluateAssimilation(assimilated, workflowState, ep.endTs)
         assimilatedSituations.push(assimilated.situation)
-        emittedProposals.push(...gated.emitted)
-        cancelledProposalIds.push(...gated.cancelledProposalIds)
+        urgentLoops.push(...urgentLoopsFrom(assimilated, ep.endTs))
         if (isLast && afterSyncCommit) {
-          afterSyncCommit({ workflowState, assimilatedSituations, emittedProposals, cancelledProposalIds, disposition })
+          afterSyncCommit({ workflowState, assimilatedSituations, urgentLoops, disposition })
         }
       })
     }
 
-    return { workflowState, assimilatedSituations, emittedProposals, cancelledProposalIds, disposition }
+    return { workflowState, assimilatedSituations, urgentLoops, disposition }
   }
 }

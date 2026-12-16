@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
-import type { Change, Conversation, Freshness, Initiative, Obligation, Observation, Op, Participant, Ref, SendMode } from './domain.ts'
+import type { Change, Conversation, Freshness, Initiative, Obligation, Observation, Op, Participant, Ref } from './domain.ts'
+import type { AutonomyLevel } from './policy/autonomy.ts'
 import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
 import type { OutboundIntentRecord } from './outbound/intent-types.ts'
 
@@ -138,11 +139,10 @@ export interface ToolGateVerdict {
   winningScopeLevel?: 'deny' | 'site' | 'tool' | 'connector' | 'category'
   redLines: readonly { code: string; reason?: string; refs?: readonly string[] }[]
   taintNarrowed: boolean
-  effectiveSendMode: SendMode
+  effectiveLevel: AutonomyLevel
   dials?: {
-    sendMode: { value: SendMode; source: string; revision: number }
+    autonomyLevel: { value: AutonomyLevel; source: string; revision: number }
     initiative: { value: Initiative; source: string; revision: number }
-    allowAuto60s: { value: boolean; source: string; revision: number }
   }
 }
 

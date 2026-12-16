@@ -12,7 +12,7 @@ import type { ChatScope } from '../derive/chat-intake.ts'
 import { ChatReplies } from '../derive/chat-replies.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import { createEngine } from '../main.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import { signSessionToken } from '../security/session-token.ts'
 import { classifyReplyEvent, isImageOnlyReply } from '../storage/reply-waits.ts'
@@ -147,7 +147,7 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
         updatedAt: nowMs,
       })
 
-      // Waiting on other party (via personal_obligations)
+      // Waiting on other party (via responsibility loops)
       const waitReceipt = {
         contract: contractDigest('bpm', bpmContract),
         grant: grantDigest({ principal: owner, generation: 'g1' })!,

@@ -1,3 +1,4 @@
+import { isAutoLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   WorkPagePublisher,
@@ -14,7 +15,6 @@ import {
   type Op,
   type OutboundOp,
   type Ref,
-  type SendMode,
 } from '../domain.ts'
 import { writeResultSchema, type ManualDelivery, type WriteResult } from '../ports.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
@@ -209,7 +209,7 @@ export class OutboundChannelRouter {
 
   resolveChannelForMode(opts: {
     requestedChannel?: ExtensibleSendChannel
-    effectiveSendMode: SendMode
+    level: AutonomyLevel
     allowRiskAutoSend?: boolean
   }): {
     channel: ExtensibleSendChannel
@@ -221,7 +221,7 @@ export class OutboundChannelRouter {
         config: this.configs.get(opts.requestedChannel),
       }
     }
-    if (opts.effectiveSendMode === 'auto-silent' || opts.effectiveSendMode === 'auto-60s') {
+    if (isAutoLevel(opts.level)) {
       if (opts.allowRiskAutoSend && this.defaults.riskAutoChannel) {
         return {
           channel: this.defaults.riskAutoChannel,
@@ -360,7 +360,7 @@ export class OutboundChannelRouter {
     // A bound grant must never be sent through the current default writer.
     if (manual !== undefined || intent.grantVersion.startsWith('manual-only:v1:')) {
       if (!manual || op.kind === 'action' || channel !== this.defaults.manualChannel || intent.state !== 'submitted' ||
-          intent.sendMode?.startsWith('auto-') || intent.approvedAt == null ||
+          (intent.autonomy !== undefined && isAutoLevel(intent.autonomy)) || intent.approvedAt == null ||
           intent.grantVersion !== manual.grantVersion || intent.domainIntent || intent.actionIntent?.domainIntent ||
           (intent.redLines.length && !intent.acknowledgedRedLines)) return {state:'denied'}
       return writeResultSchema.parse(await manual.submit(intent, op))
@@ -393,7 +393,7 @@ export class OutboundChannelRouter {
     const manual = this.manualTargets.get(intent.target)
     if (manual !== undefined || intent.grantVersion.startsWith('manual-only:v1:')) {
       if (!manual || intent.approvedAt == null || intent.grantVersion !== manual.grantVersion ||
-          intent.sendMode?.startsWith('auto-')) return {state:'unknown'}
+          (intent.autonomy !== undefined && isAutoLevel(intent.autonomy))) return {state:'unknown'}
       return writeResultSchema.parse(await manual.inspect(intent))
     }
     const writer = this.writers.get(channel)

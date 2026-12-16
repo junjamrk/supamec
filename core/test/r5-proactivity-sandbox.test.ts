@@ -21,10 +21,9 @@ import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { simulatePolicy } from '../policy/simulator.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
-import { OpenLoopsEngine } from '../proactivity/open-loops.ts'
+import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { ActiveWorkspaceSensor } from '../proactivity/workspace-sensor.ts'
-import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { resolveComputerProvider, resolveComputerProviderForTier } from '../runtime/adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import { buildSeatbeltEgressProfile } from '../runtime/sandbox/seatbelt.ts'
@@ -394,7 +393,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(simTool.status, 200)
     assert.equal((simTool.body as { decision: string; egressAllowed: boolean }).decision, 'require_approval')
 
-    policyGate.setDial(OWNER, 'chat:alice', 'sendMode', 'auto-silent', nowMs)
+    policyGate.setDial(OWNER, 'chat:alice', 'autonomyLevel', 'silent_auto', nowMs)
     const simOutbound = await apiReq('POST', '/api/policy/simulate', {
       mode: 'outbound',
       scopeKey: 'chat:alice',
@@ -403,9 +402,9 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
       trustTags: ['agent_dreamed'],
     })
     assert.equal(simOutbound.status, 200)
-    const outBody = simOutbound.body as { loophole5TrustDowngrade: boolean; effectiveSendMode: string; allowedWithoutApproval: boolean; circuitBreakerRemainingQuota: number }
+    const outBody = simOutbound.body as { loophole5TrustDowngrade: boolean; effectiveLevel: string; allowedWithoutApproval: boolean; circuitBreakerRemainingQuota: number }
     assert.equal(outBody.loophole5TrustDowngrade, true)
-    assert.equal(outBody.effectiveSendMode, 'default')
+    assert.equal(outBody.effectiveLevel, 'ask')
     assert.equal(outBody.allowedWithoutApproval, false)
     assert.equal(outBody.circuitBreakerRemainingQuota, 2)
 
@@ -413,7 +412,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(dialPatch.status, 200)
   })
 
-  it('seatbelt_egress SBPL, Pty/Acp native execution without srt, Tool namespace conflicts, initTools, and vm-setup work cleanly', async (t) => {
+  it('seatbelt_egress SBPL, Pty native execution without srt, Tool namespace conflicts, initTools, and vm-setup work cleanly', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'r5-sandbox-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -459,27 +458,6 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(ptyHandle.appliedSandboxTier, 'seatbelt_egress')
     await pty.dispose(ptyHandle)
 
-    const spawnedCmds: string[] = []
-    const acp = new AcpRuntimeAdapter({
-      defaultCommand: '/bin/echo',
-      platform: 'darwin',
-      binaryResolver: noSrtResolver,
-      spawnFn: (cmd) => { spawnedCmds.push(cmd); return makeMockAcpChild() },
-    })
-    const acpHandle = await acp.start({
-      sessionId: 'acp_eg_1',
-      runId: 'run_eg_2',
-      cwd: dir,
-      prompt: '',
-      command: '/bin/echo',
-      sandboxTier: 'seatbelt_egress',
-      udsProxySocketPath: join(dir, 'egress.sock'),
-      skipCanary: true,
-    })
-    assert.equal(acpHandle.appliedSandboxTier, 'seatbelt_egress')
-    assert.equal(spawnedCmds[0], '/usr/bin/sandbox-exec')
-    await acp.dispose(acpHandle)
-
     const plane = new UnifiedToolPlane()
     const mkTool = (name: string, source: 'core' | `pack:${string}`) => ({
       name,
@@ -510,9 +488,8 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     const res = simulatePolicy({
       policyGate: {
         resolveDials: () => ({
-          sendMode: { value: 'default', source: 'factory', revision: 0 },
+          autonomyLevel: { value: 'ask', source: 'factory', revision: 0 },
           initiative: { value: 1, source: 'factory', revision: 0 },
-          allowAuto60s: { value: false, source: 'factory', revision: 0 },
           extra: {},
         }),
         evaluateToolCall: () => ({
@@ -521,11 +498,10 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
           matchedRules: [],
           redLines: [],
           taintNarrowed: false,
-          effectiveSendMode: 'default',
+          effectiveLevel: 'ask',
           dials: {
-            sendMode: { value: 'default', source: 'factory', revision: 0 },
+            autonomyLevel: { value: 'ask', source: 'factory', revision: 0 },
             initiative: { value: 1, source: 'factory', revision: 0 },
-            allowAuto60s: { value: false, source: 'factory', revision: 0 },
             extra: {},
           },
         }),

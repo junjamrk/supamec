@@ -1,6 +1,7 @@
 import AppKit
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class M4MockCoreProtocol: URLProtocol, @unchecked Sendable {
   struct RecordedCall {
@@ -142,7 +143,7 @@ private func makeM4TempDir() throws -> URL {
   let port = 29451
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [M4MockCoreProtocol.self]
-  let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
+  let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
   let desk = DeskStore(client: client, inbox: nil)
 
   var failChief = false
@@ -315,9 +316,8 @@ private func makeM4TempDir() throws -> URL {
       let overridden = (query ?? "").contains("override=1")
       return M4MockCoreProtocol.json(200, [
         "resolved": [
-          "sendMode": ["value": overridden ? "auto-60s" : "default", "source": overridden ? "channel:room1" : "owner", "revision": 2],
+          "autonomyLevel": ["value": overridden ? "auto_undo" : "ask", "source": overridden ? "channel:room1" : "owner", "revision": 2],
           "initiative": ["value": 2, "source": "owner", "revision": 1],
-          "allowAuto60s": ["value": true, "source": "owner", "revision": 1],
         ],
         "dials": [],
       ])
@@ -387,13 +387,13 @@ private func makeM4TempDir() throws -> URL {
 
   // Policy Dials inheritance GET / PUT / DELETE with Core enums & numeric initiative
   await store.policy.fetchPolicyDials(scopeKey: "channel:room1")
-  #expect(store.policy.policyDials?.sendMode.value == "default")
-  #expect(store.policy.policyDials?.sendMode.source == "owner")
-  #expect(store.policy.policyDials?.sendMode.revision == 2)
+  #expect(store.policy.policyDials?.autonomyLevel.value == "ask")
+  #expect(store.policy.policyDials?.autonomyLevel.source == "owner")
+  #expect(store.policy.policyDials?.autonomyLevel.revision == 2)
   #expect(store.policy.policyDials?.initiative.value == 2)
-  #expect(await store.policy.setPolicyDial(scopeKey: "channel:room1", field: "sendMode", value: "auto-60s"))
+  #expect(await store.policy.setPolicyDial(scopeKey: "channel:room1", field: "autonomyLevel", value: "auto_undo"))
   #expect(await store.policy.setPolicyDial(scopeKey: "channel:room1", field: "initiative", value: 1))
-  #expect(await store.policy.resetPolicyDial(scopeKey: "channel:room1", field: "sendMode"))
+  #expect(await store.policy.resetPolicyDial(scopeKey: "channel:room1", field: "autonomyLevel"))
 
   let calls = M4MockCoreProtocol.calls(port: port)
   #expect(calls.contains { $0.method == "POST" && $0.path == "/api/harness/sessions/hs_m4_1/kill" })
@@ -440,7 +440,7 @@ private func makeM4TempDir() throws -> URL {
 
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [M4MockCoreProtocol.self]
-  let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
+  let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
   let desk = DeskStore(client: client, inbox: nil)
 
   // Present undo toast without appearing -> visible endpoint NOT called yet
@@ -473,7 +473,7 @@ private func makeM4TempDir() throws -> URL {
 }
 
 @MainActor
-@Test func submitOutboundAuto60sTriggersUndoToastAndVisibleEndpoint() async throws {
+@Test func submitOutboundAutoUndoTriggersUndoToastAndVisibleEndpoint() async throws {
   let port = 29454
   M4MockCoreProtocol.install(port: port) { method, path, _, _ in
     if method == "GET" && path == "/api/health" {
@@ -515,12 +515,12 @@ private func makeM4TempDir() throws -> URL {
           "draftRevision": 1,
           "state": "draft",
           "redLines": [],
-          "sendMode": "auto-60s",
+          "autonomy": "auto_undo",
         ],
-        "sendMode": "auto-60s",
+        "autonomy": "auto_undo",
         "transportPlan": [
-          "effectiveSendMode": "auto-60s",
-          "undoWindowSec": 60,
+          "level": "auto_undo",
+          "undoWindowMs": 60_000,
         ],
       ])
     }
@@ -541,7 +541,7 @@ private func makeM4TempDir() throws -> URL {
 
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [M4MockCoreProtocol.self]
-  let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
+  let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
   let desk = DeskStore(client: client, inbox: nil)
 
   await desk.refresh()
@@ -581,7 +581,7 @@ private func marketCatalog(
 private func makeMarketPolicy(port: Int) -> PolicyAndVaultStore {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [M4MockCoreProtocol.self]
-  return PolicyAndVaultStore(transport: CoreApiTransport(
+  return PolicyAndVaultStore(transport: CoreConnection(
     coreBaseURL: URL(string: "http://127.0.0.1:\(port)"), bearerToken: "test-market", urlSessionConfiguration: cfg
   ))
 }
@@ -683,7 +683,7 @@ private func makeMarketPolicy(port: Int) -> PolicyAndVaultStore {
   let original = try #require(market.items.first)
   #expect(original.agents.isEmpty)
   market.prepare(.install, for: original)
-  policy.transport.configure(baseURL: policy.transport.coreBaseURL, bearerToken: "new-owner")
+  policy.transport.configure(baseURL: policy.transport.client?.baseURL, bearerToken: "new-owner")
   await market.confirm()
   #expect(market.errorMessage?.contains("连接已变化") == true)
   #expect(M4MockCoreProtocol.calls(port: port).count == 1)
@@ -847,7 +847,7 @@ private func hostWorkflowFixture(_ capability: String) -> [String: Any] {
   do {
     _ = try await market.activity(for: app, submit: ["operation": "verify"])
     Issue.record("Host verification must remain independent")
-  } catch CoreReadError.forbidden {}
+  } catch CoreError.forbidden {}
   #expect(!M4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" })
 }
 
@@ -925,7 +925,7 @@ private func hostWorkflowFixture(_ capability: String) -> [String: Any] {
   do {
     _ = try await forget("consumer")
     Issue.record("A recall is not a saved lesson")
-  } catch CoreReadError.forbidden {}
+  } catch CoreError.forbidden {}
   #expect(!M4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" })
   let after = try await forget("first")
   #expect(after.items.first?.progress.forgotten == true)
@@ -936,7 +936,7 @@ private func hostWorkflowFixture(_ capability: String) -> [String: Any] {
   do {
     _ = try await forget("first")
     Issue.record("Forgotten lessons must not be resubmitted")
-  } catch CoreReadError.forbidden {}
+  } catch CoreError.forbidden {}
   let posts = M4MockCoreProtocol.calls(port: port).filter { $0.method == "POST" }
   #expect(posts.count == 1)
   #expect(posts.first?.bodyJSON as? [String: String] == ["operation": "forget", "eventId": "first", "digest": "v1"])

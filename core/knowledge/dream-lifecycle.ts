@@ -10,7 +10,7 @@ import {
   isSafeDisclosureRegex,
   READD_BLOCK_DAYS,
 } from './ace-curator.ts'
-import { ClaimsStore } from './claims-store.ts'
+import type { ClaimsStore } from './claims-store.ts'
 import { revertGitCommit } from './dream-helpers.ts'
 import {
   inferBrainFromBranch,
@@ -22,43 +22,33 @@ import type { BrainKind } from './trust.ts'
 
 export function runL0RealtimeChecksFlow(
   db: DatabaseSync | undefined,
+  claims: ClaimsStore,
   owner: string,
   brain: BrainKind,
   nowMs: number,
 ): L0RealtimeCheckResult {
   if (!db) {
     return {
-      promotionCandidatesChecked: 0,
       demotionsChecked: 0,
       disclosureSignalsChecked: 0,
-      promotionProposalsCreated: 0,
       demotionProposalsCreated: 0,
       appliedDeltas: 0,
     }
   }
-  const claims = new ClaimsStore(db, () => nowMs)
   const signals = claims.queryLearningSignals({ owner, brain, unprocessedOnly: true, limit: 200 })
-  let promotionCandidatesChecked = 0
   let demotionsChecked = 0
   let disclosureSignalsChecked = 0
-  let promotionProposalsCreated = 0
   let demotionProposalsCreated = 0
   let appliedDeltas = 0
 
-  const approvalsByScope = new Map<string, number>()
+  // Raising autonomy is only ever a passive suggestion (core/policy/autonomy.ts); rejections may lower it.
   const rejectionsByScope = new Map<string, number>()
-  const windowStartIso = new Date(nowMs - 14 * 86_400_000).toISOString()
 
   for (const sig of signals) {
     const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
     const scope = String(sig.scopeKey ?? p.contactRef ?? '*').trim() || '*'
 
-    if (sig.kind === 'draft_approved_unmodified') {
-      promotionCandidatesChecked += 1
-      if (sig.createdAt >= windowStartIso) {
-        approvalsByScope.set(scope, (approvalsByScope.get(scope) ?? 0) + 1)
-      }
-    } else if (sig.kind === 'draft_rejected_explicit') {
+    if (sig.kind === 'draft_rejected_explicit') {
       demotionsChecked += 1
       rejectionsByScope.set(scope, (rejectionsByScope.get(scope) ?? 0) + 1)
     } else if (sig.kind === 'disclosure_corrected') {
@@ -80,7 +70,7 @@ export function runL0RealtimeChecksFlow(
     }
   }
 
-  const ensureProposal = (kind: 'send_mode_promotion' | 'initiative_demotion', scopeKey: string, payload: Record<string, unknown>): boolean => {
+  const ensureProposal = (kind: 'initiative_demotion', scopeKey: string, payload: Record<string, unknown>): boolean => {
     try {
       ensurePolicyAndChannelsSchema(db)
       const existing = db.prepare(`
@@ -98,13 +88,6 @@ export function runL0RealtimeChecksFlow(
     }
   }
 
-  for (const [scopeKey, count] of approvalsByScope.entries()) {
-    if (count >= 10) {
-      if (ensureProposal('send_mode_promotion', scopeKey, { contactRef: scopeKey, unmodifiedCount: count, windowDays: 14 })) {
-        promotionProposalsCreated += 1
-      }
-    }
-  }
   for (const [scopeKey, count] of rejectionsByScope.entries()) {
     if (count >= 3) {
       if (ensureProposal('initiative_demotion', scopeKey, { contactRef: scopeKey, rejectionCount: count })) {
@@ -114,10 +97,8 @@ export function runL0RealtimeChecksFlow(
   }
 
   return {
-    promotionCandidatesChecked,
     demotionsChecked,
     disclosureSignalsChecked,
-    promotionProposalsCreated,
     demotionProposalsCreated,
     appliedDeltas,
   }
@@ -179,7 +160,7 @@ export async function revertDreamRunFlow(
 
     const db = host.getDb()
     if (db) {
-      const claims = new ClaimsStore(db, () => now)
+      const claims = host.store.claims
       claims.recordLearningSignal({
         owner,
         kind: 'dream_reverted',

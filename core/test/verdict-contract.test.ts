@@ -43,7 +43,7 @@ import {
 import type { EntityFreshnessEntry, VerdictContext } from '../contract/validate.ts'
 import { formatRef, type Change, type Conversation, type Freshness, type Participant, type Ref } from '../domain.ts'
 import { createEngine } from '../main.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { ModelFailure, RecordedModel, modelRecordKey } from '../model/structured.ts'
 import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
 import { loopbackClient } from './loopback.ts'

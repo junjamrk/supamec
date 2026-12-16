@@ -26,10 +26,12 @@ public enum SuperRoute: Equatable, Sendable {
 }
 
 public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
-  case pages, routines, skills, connectors, memory
+  case clues, preferences, pages, routines, skills, connectors, memory
   public var id: String { rawValue }
   public var title: String {
     switch self {
+    case .clues: return "线索"
+    case .preferences: return "偏好"
     case .pages: return "活页面与文件"
     case .routines: return "自动化"
     case .skills: return "技能与 Agent"
@@ -39,6 +41,8 @@ public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
   }
   public var subtitle: String {
     switch self {
+    case .clues: return "Clues · 证据 · 关联"
+    case .preferences: return "风格 · 起草 · 关注"
     case .pages: return "Pages · Files"
     case .routines: return "定时 · 事件 · 规则"
     case .skills: return "SKILL.md · 蓝图"
@@ -48,6 +52,8 @@ public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
   }
   public var sfSymbol: String {
     switch self {
+    case .clues: return "point.3.connected.trianglepath.dotted"
+    case .preferences: return "slider.horizontal.3"
     case .pages: return "rectangle.grid.2x2"
     case .routines: return "clock.arrow.2.circlepath"
     case .skills: return "sparkles"
@@ -58,7 +64,7 @@ public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
-  case general, appearance, vault, privacy, about
+  case general, appearance, vault, privacy, remote, about
   public var id: String { rawValue }
   public var label: String {
     switch self {
@@ -66,6 +72,7 @@ public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
     case .appearance: return "外观"
     case .vault: return "Vault"
     case .privacy: return "隐私与审计"
+    case .remote: return "远程访问"
     case .about: return "关于"
     }
   }

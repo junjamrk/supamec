@@ -9,6 +9,7 @@ import type { ProviderCeiling, SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
 import type { SharedTaskWithVerification, UpdateTaskWithVerificationResult } from './store/sessions-and-tasks.ts'
 import type { HarnessCoreState } from './types.ts'
+import { reviewChildWork } from './verifier-evidence.ts'
 import type { CreateGenerateVerifyPairInput, CreateGenerateVerifyPairResult } from './dag-scheduler.ts'
 
 export const VERIFIER_FINISH_SCHEMA: JsonSchemaContract = {
@@ -36,7 +37,9 @@ const VERIFIER_READONLY_TOOLS_DENY: readonly string[] = [
   'file_edit',
   'apply_patch',
   'git_commit',
+  'git_commit_worktree',
   'git_push',
+  'git_sync_branch',
   'create_draft',
   'submit_draft',
   'execute_external_action',
@@ -79,7 +82,9 @@ const MUTATING_VERIFIER_GATE_TOOLS: ReadonlySet<string> = immutableSet([
   'edit_file',
   'run_in_sandbox',
   'git_commit',
+  'git_commit_worktree',
   'git_push',
+  'git_sync_branch',
   'record_reversible_write',
   'submit_draft',
   'execute_external_action',
@@ -320,6 +325,8 @@ export async function executeAutonomousDagVerification(
     return { executed: false, approved: false, verifyTaskId: verifyTask.taskId, reason: 'verify_task_not_ready' }
   }
 
+  const childWork = await reviewChildWork(core, input.runId)
+
   // 3. Spawn an independent read-only verifier subagent session with strict finish(VERIFIER_FINISH_SCHEMA) contract
   const verifierRole = input.verifierRole ?? 'verifier'
   const spawned = await spawner.spawn({
@@ -351,7 +358,8 @@ export async function executeAutonomousDagVerification(
     `Citations: ${(input.citations ?? []).join(', ') || 'none'}`,
     `Draft Keys: ${(input.draftKeys ?? []).join(', ') || 'none'}`,
     `Candidate Deliverable:\n${input.candidateAnswer.slice(0, 1_200)}`,
-    'Check that mutating operations succeeded without unresolved errors and the deliverable matches the executed evidence.',
+    ...(childWork.promptSection ? [childWork.promptSection] : []),
+    'Check that mutating operations succeeded without unresolved errors, that the diffs implement the goal, and that the deliverable matches the host-observed evidence.',
     'Conclude strictly by calling the `finish` tool with { "decision": "approve" | "reject", "evidence": "<grounded audit evidence>", "groundingScore": 0.0-1.0 }.',
   ].join('\n')
 
@@ -387,7 +395,16 @@ export async function executeAutonomousDagVerification(
 
   const structured = getSessionFinishedOutput<VerifierFinishOutput>(core, verifierSession.sessionId)
   const hasFailedMutating = hasUnrecoveredMutatingToolFailure(input.toolCalls)
-  const resolved = resolveStructuredVerifierVerdict(structured, hasFailedMutating)
+  const verdict = resolveStructuredVerifierVerdict(structured, hasFailedMutating)
+  const failedTests = childWork.evidence.filter((e) => e.kind === 'test_run' && e.exitCode !== 0)
+  const resolved = verdict.ok && childWork.verdict === 'failed'
+    ? {
+        ...verdict,
+        decision: 'reject' as const,
+        evidence: `host_test_failed: ${failedTests.map((e) => e.source).join(', ') || 'machine evidence failed'}`.slice(0, 400),
+        groundingScore: 0,
+      }
+    : verdict
   if (!resolved.ok) {
     return {
       executed: true,
@@ -402,6 +419,7 @@ export async function executeAutonomousDagVerification(
     ...(input.citations ?? []),
     ...resolved.extraRefs,
     ...input.toolCalls.filter(tc => tc.ok).map(tc => `tool:${tc.name}`),
+    ...childWork.refs,
     `verifier:${verifierSession.sessionId}`,
   ]
   const verified = scheduler.verifyTask({

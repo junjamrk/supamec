@@ -33,7 +33,7 @@ import {
 import { PageIndex } from '../knowledge/memory/page-index.ts'
 import { PeopleIndex } from '../knowledge/people-index.ts'
 import { VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { estimateTokens } from '../model/tokens.ts'
 import { Store } from '../storage/store.ts'
 import { EvalHarnessV3, type EvalQuestion } from '../tools/eval/eval-harness-v3.ts'
@@ -342,11 +342,8 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     })
     const acHits = router.people.scanQuery(OWNER, '王小明昨天提交的网关MR谁来审批')
     assert.equal(acHits.length, 2)
-    const merges = router.people.detectAmbiguousPersonMerges(OWNER, nowMs)
-    assert.equal(merges.length, 1)
-    // Reject as 'distinct' -> permanently respected!
-    router.people.resolveMergeSuggestion(merges[0]!.id, 'distinct')
-    assert.equal(router.people.detectAmbiguousPersonMerges(OWNER, nowMs + 1000).length, 0)
+    // Same display name, no shared exact key: two people, no merge and nothing for the owner to confirm.
+    assert.equal(router.people.scanQuery(OWNER, '王小明').length, 2)
 
     // Gear 1: ClaimsStore REINFORCE immutability + third_party_untrusted Take isolation
     const verified = router.claims.reconcileClaim({
@@ -567,7 +564,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     assert.ok(execRes.commitSha)
     assert.ok(router.dualBrain.readPage('work', 'policies/slo-verified', 'owner')!.compiledTruth.includes('Relax SLO to 500ms'))
 
-    // L0 ReDoS safety check & 3-rejection demotion + 10-approval promotion
+    // L0 ReDoS safety check & 3-rejection demotion
     assert.equal(isSafeDisclosureRegex('(a+)+$'), false)
     assert.equal(isSafeDisclosureRegex('internal-codename-\\d+'), true)
 
@@ -589,20 +586,9 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
         createdAt: new Date(nowMs + i * 1000).toISOString(),
       })
     }
-    for (let i = 0; i < 10; i += 1) {
-      router.claims.recordLearningSignal({
-        owner: OWNER,
-        kind: 'draft_approved_unmodified',
-        scopeKey: 'chat:oc_promote',
-        brain: 'work',
-        payload: { contactRef: 'chat:oc_promote', category: 'general' },
-        createdAt: new Date(nowMs + i * 1000).toISOString(),
-      })
-    }
     const l0 = dream.runL0RealtimeChecks(OWNER, 'work', nowMs + 20_000)
     assert.equal(l0.appliedDeltas, 0, 'Unsafe ReDoS regex must not be persisted')
     assert.equal(l0.demotionProposalsCreated, 1)
-    assert.equal(l0.promotionProposalsCreated, 1)
 
     // L1 feedback loop stripping
     const stripped = stripInjectedMemoryBlocks('User asked question.\n<memory_ctx_ab12cd34ef56 trust="owner_verified" brain="work" date="2026-12-06" ref="work:a">\nOld injected context\n</memory_ctx_ab12cd34ef56>\nDone.')
@@ -639,7 +625,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
         kind: 'harness_trajectory',
         scopeKey: 'v5-deploy-check',
         brain: 'work',
-        payload: { patternSlug: 'v5-deploy-check', satisfied: true, steps: ['Run typecheck', 'Verify health'] },
+        payload: { patternSlug: 'v5-deploy-check', completed: true, verdict: 'verified', steps: ['Run typecheck', 'Verify health'] },
         createdAt: new Date(nowMs + 40_000 + i * 1000).toISOString(),
       })
     }

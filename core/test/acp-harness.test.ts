@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import { describe, it } from 'node:test'
+import { collectWorktreeEvidence, packageTestCommand } from '../harness/coding-evidence.ts'
+import { HarnessEngine } from '../harness/engine.ts'
+import { ensureHarnessV3Schema } from '../harness/schema.ts'
+import { HarnessStore } from '../harness/store.ts'
+import { verifierBindingError } from '../harness/verifier-binding.ts'
+import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
+import { RuntimeRegistry } from '../runtime/adapter.ts'
+import { Store } from '../storage/store.ts'
+import { runIsolatedGit } from '../workspace/worktree-manager.ts'
+
+const OWNER = 'owner'
+
+function openHarnessStore(t: { after: (fn: () => void) => void }): { dir: string; hStore: HarnessStore } {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acp-harness-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+  const db = (store as unknown as { db: DatabaseSync }).db
+  ensureHarnessV3Schema(db)
+  return { dir, hStore: new HarnessStore(db) }
+}
+
+const PERMISSION_AGENT = `
+import fs from 'node:fs'
+import readline from 'node:readline'
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+const update = (sessionId, u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } })
+let prompt = null
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === undefined) {
+    fs.writeFileSync(process.env.MOCK_LOG, JSON.stringify(msg.result))
+    update('nat_1', { sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed' })
+    update('nat_1', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'edited a.ts' } })
+    send({ jsonrpc: '2.0', id: prompt, result: { stopReason: 'end_turn' } })
+    return
+  }
+  const reply = (result) => send({ jsonrpc: '2.0', id: msg.id, result })
+  if (msg.method === 'initialize') return reply({ protocolVersion: 1 })
+  if (msg.method === 'session/new') return reply({ sessionId: 'nat_1' })
+  if (msg.method === 'session/prompt') {
+    prompt = msg.id
+    update('nat_1', { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'Edit a.ts', kind: 'edit', status: 'pending' })
+    send({ jsonrpc: '2.0', id: 'perm_1', method: 'session/request_permission', params: {
+      sessionId: 'nat_1', toolCall: { toolCallId: 'tc1', title: 'Edit a.ts', kind: 'edit', rawInput: { path: 'a.ts' } },
+      options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'once', name: 'Once', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }],
+    } })
+  }
+})
+`
+
+describe('ACP agents in the harness', () => {
+  it('persists an agent permission prompt as an owner approval and answers allow_once once the owner approves', async (t) => {
+    const { dir, hStore } = openHarnessStore(t)
+    const script = join(dir, 'agent.mjs')
+    const logPath = join(dir, 'answer.json')
+    writeFileSync(script, PERMISSION_AGENT, 'utf8')
+    const registry = new RuntimeRegistry()
+    registry.register(new AcpRuntimeAdapter({ id: 'acp:mock', command: process.execPath, args: [script], env: { MOCK_LOG: logPath } }))
+    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+
+    const { run } = engine.startRun({ owner: OWNER, title: 'ACP approval' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', runtimeId: 'acp:mock', sandboxTier: 'seatbelt_rw', cwd: dir,
+      role: 'coder', prompt: 'edit a.ts', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+
+    const deadline = Date.now() + 5_000
+    while (engine.listPendingApprovals(run.runId).length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    const [pending] = engine.listPendingApprovals(run.runId)
+    assert.ok(pending, 'the agent prompt became a persisted owner approval')
+    assert.equal(pending.source, 'acp')
+    assert.equal(pending.toolName, 'acp.edit')
+    assert.equal(pending.toolCallId, 'tc1')
+    assert.equal(pending.nativeSessionId, 'nat_1')
+    assert.equal(hStore.getSession(sessionId)!.blockedReason, 'policy_approval_required')
+
+    await engine.resolvePendingApproval(sessionId, { approved: true, approvalId: pending.approvalId })
+    assert.equal(await engine.waitForSessionIdle(sessionId, 5_000), true)
+    assert.equal(hStore.getSession(sessionId)!.state, 'waiting')
+    assert.equal(hStore.approvals.get(pending.approvalId)!.status, 'approved')
+
+    const claim = hStore.listEvents(run.runId, { kind: 'evidence.recorded' })
+      .map((e) => e.payload as { tier: string; evidence: { kind: string; claim?: string }; chain: { toolCallIds: string[]; approvalIds: string[]; nativeSessionId: string } })
+      .find((p) => p.evidence.kind === 'agent_claim')
+    assert.ok(claim)
+    assert.equal(claim.tier, 'unverified')
+    assert.equal(claim.evidence.claim, 'edited a.ts')
+    assert.deepEqual(claim.chain.toolCallIds, ['tc1'])
+    assert.deepEqual(claim.chain.approvalIds, [pending.approvalId])
+    assert.equal(claim.chain.nativeSessionId, 'nat_1')
+    assert.deepEqual(JSON.parse(readFileSync(logPath, 'utf8')), { outcome: { outcome: 'selected', optionId: 'once' } })
+  })
+
+  it('stores approvals durably and spends an owner grant exactly once', (t) => {
+    const { hStore } = openHarnessStore(t)
+    const run = hStore.createRun({ owner: OWNER, title: 'grants' })
+    const session = hStore.createSession({ runId: run.runId, runtimeId: 'internal', role: 'worker', sandboxTier: 'seatbelt_rw', bootEpoch: 'b1', cwd: '/tmp' })
+    hStore.approvals.create({
+      approvalId: 'appr_1', runId: run.runId, sessionId: session.sessionId, owner: OWNER, toolName: 'file_edit',
+      args: { path: 'a.ts' }, reason: 'default_require_approval', source: 'loop', createdAt: 1,
+    })
+    assert.deepEqual(hStore.approvals.listPending({ runId: run.runId }).map((a) => a.approvalId), ['appr_1'])
+    assert.equal(hStore.approvals.consumeGrant(session.sessionId, 'file_edit', 2), false)
+    assert.equal(hStore.approvals.decide('appr_1', 'approved', 3)?.status, 'approved')
+    assert.equal(hStore.approvals.decide('appr_1', 'rejected', 4), null)
+    assert.equal(hStore.approvals.listPending({ runId: run.runId }).length, 0)
+    assert.equal(hStore.approvals.consumeGrant(session.sessionId, 'file_edit', 5), true)
+    assert.equal(hStore.approvals.consumeGrant(session.sessionId, 'file_edit', 6), false)
+  })
+
+  it('binds task verification to a verifier session of the same run that did not produce the work', (t) => {
+    const { hStore } = openHarnessStore(t)
+    const run = hStore.createRun({ owner: OWNER, title: 'verify' })
+    const other = hStore.createRun({ owner: OWNER, title: 'other' })
+    const mk = (runId: string, role: string) => hStore.createSession({ runId, runtimeId: 'internal', role, sandboxTier: 'seatbelt_ro', bootEpoch: 'b1', cwd: '/tmp' })
+    const gen = mk(run.runId, 'generator')
+    const ver = mk(run.runId, 'verifier')
+    const foreign = mk(other.runId, 'verifier')
+    const task = hStore.createTask({ runId: run.runId, title: 'ship it', requiresVerification: true })
+    hStore.claimTask({ taskId: task.taskId, sessionId: gen.sessionId })
+    const claimed = hStore.getTask(task.taskId)!
+
+    assert.equal(verifierBindingError(hStore, claimed, ver.sessionId), null)
+    assert.match(verifierBindingError(hStore, claimed, foreign.sessionId)!, /not part of run/)
+    assert.match(verifierBindingError(hStore, claimed, gen.sessionId)!, /not the verifier/)
+    assert.match(verifierBindingError(hStore, claimed, 'sess_missing')!, /not part of run/)
+    const reviewerTask = hStore.createTask({ runId: run.runId, title: 'review', requiredRole: 'reviewer', requiresVerification: true })
+    assert.match(verifierBindingError(hStore, reviewerTask, ver.sessionId)!, /not the verifier/)
+  })
+
+  it('turns a worktree into commit, diff and host test evidence, and ignores a test script the agent rewrote', async (t) => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acp-evidence-')))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    runIsolatedGit(dir, ['init', '-b', 'main'])
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }), 'utf8')
+    runIsolatedGit(dir, ['add', '-A'])
+    runIsolatedGit(dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-m', 'base'])
+    const baseSha = runIsolatedGit(dir, ['rev-parse', 'HEAD']).trim()
+    assert.ok(packageTestCommand(dir, baseSha))
+
+    writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n', 'utf8')
+    const evidence = await collectWorktreeEvidence({
+      worktreePath: dir,
+      baseSha,
+      subject: 'harness:r/s',
+      commitMessage: 'agent turn',
+      testCommand: () => ({ command: process.execPath, args: ['-e', 'process.exit(3)'] }),
+      nowMs: () => 10,
+    })
+    const head = runIsolatedGit(dir, ['rev-parse', 'HEAD']).trim()
+    const commit = evidence.find((e) => e.kind === 'commit')
+    const diff = evidence.find((e) => e.kind === 'diff')
+    assert.ok(commit?.kind === 'commit' && diff?.kind === 'diff')
+    assert.equal(commit.sha, head)
+    assert.notEqual(head, baseSha)
+    assert.equal(commit.diffIdentity, diff.diffIdentity)
+    assert.deepEqual(diff.files, ['a.ts'])
+    const test = evidence.find((e) => e.kind === 'test_run')
+    if (test?.kind === 'test_run') {
+      assert.equal(test.rerunByHost, true)
+      assert.equal(test.exitCode, 3)
+    }
+
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'true' } }), 'utf8')
+    runIsolatedGit(dir, ['add', '-A'])
+    runIsolatedGit(dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-m', 'agent rewrote tests'])
+    assert.equal(packageTestCommand(dir, baseSha), null)
+  })
+})

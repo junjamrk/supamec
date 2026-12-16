@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import SupaMecAPI
 
 /// Domain Store 5: Orca Policy Dials, Policy Simulator, Loaded Packs, MCP Servers,
 /// Connectors, Audit Log, and Keychain-backed Secret Vault.
@@ -26,12 +27,12 @@ public final class PolicyAndVaultStore: ObservableObject {
   @Published public var coreResolvedRootPath: String?
   @Published public var lastActionError: String?
 
-  public let transport: CoreApiTransport
+  public let transport: CoreConnection
   public let vaultStorage: any SecretVaultStorage
   public var onToast: ((String) -> Void)?
 
   public init(
-    transport: CoreApiTransport,
+    transport: CoreConnection,
     vaultStorage: any SecretVaultStorage = InMemoryVaultStorage(),
     demoMode: Bool = false
   ) {
@@ -265,13 +266,13 @@ public final class PolicyAndVaultStore: ObservableObject {
       let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "packs", packId, action])
       guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
             result["ok"] as? Bool == true, result["id"] as? String == packId else {
-        throw CoreReadError.badResponse
+        throw CoreError.badResponse
       }
       let message: String
       if result["restartRequired"] as? Bool == true {
         message = "已保存选择，重启 Core 后\(enabled ? "启用" : "停用")场景包 \(packId)"
       } else {
-        guard result["enabled"] as? Bool == enabled else { throw CoreReadError.badResponse }
+        guard result["enabled"] as? Bool == enabled else { throw CoreError.badResponse }
         message = "场景包 \(packId) 已\(enabled ? "启用" : "停用")"
       }
       lastActionError = nil
@@ -391,20 +392,9 @@ public final class PolicyAndVaultStore: ObservableObject {
           }
           return PolicyDialChosenInt(value: fallback, source: "default", revision: 0)
         }
-        func parseBool(_ key: String, fallback: Bool) -> PolicyDialChosenBool {
-          if let entry = res[key] as? [String: Any] {
-            return PolicyDialChosenBool(
-              value: (entry["value"] as? Bool) ?? fallback,
-              source: (entry["source"] as? String) ?? "default",
-              revision: (entry["revision"] as? Int) ?? 0
-            )
-          }
-          return PolicyDialChosenBool(value: fallback, source: "default", revision: 0)
-        }
         policyDials = PolicyDialResolved(
-          sendMode: parseStr("sendMode", fallback: "default"),
-          initiative: parseInitiative("initiative", fallback: 1),
-          allowAuto60s: parseBool("allowAuto60s", fallback: false)
+          autonomyLevel: parseStr("autonomyLevel", fallback: "ask"),
+          initiative: parseInitiative("initiative", fallback: 1)
         )
       }
       if let rows = obj["dials"] as? [[String: Any]] {
@@ -590,7 +580,7 @@ public final class PolicyAndVaultStore: ObservableObject {
     trustTags: [String]? = nil,
     targetKind: String? = nil,
     initiativeOverride: Int? = nil,
-    sendModeOverride: String? = nil
+    levelOverride: String? = nil
   ) async throws -> PolicySimulateOutboundResult {
     var payload: [String: Any] = ["mode": "outbound"]
     if let v = scopeKey?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["scopeKey"] = v }
@@ -601,11 +591,11 @@ public final class PolicyAndVaultStore: ObservableObject {
     if let trustTags, !trustTags.isEmpty { payload["trustTags"] = trustTags }
     if let v = targetKind?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["targetKind"] = v }
     if let initiativeOverride { payload["initiativeOverride"] = initiativeOverride }
-    if let v = sendModeOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["sendModeOverride"] = v }
+    if let v = levelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["levelOverride"] = v }
 
     let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "policy", "simulate"], jsonBody: payload)
     guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw CoreReadError.badResponse
+      throw CoreError.badResponse
     }
     let initLevel: Int = {
       if let n = obj["initiativeLevel"] as? Int { return n }
@@ -622,9 +612,8 @@ public final class PolicyAndVaultStore: ObservableObject {
     let res = PolicySimulateOutboundResult(
       mode: (obj["mode"] as? String) ?? "outbound",
       initiativeLevel: initLevel,
-      configuredSendMode: (obj["configuredSendMode"] as? String) ?? "default",
-      effectiveSendMode: (obj["effectiveSendMode"] as? String) ?? "default",
-      sendModePromotionProgress: (obj["sendModePromotionProgress"] as? Double) ?? 0,
+      configuredLevel: (obj["configuredLevel"] as? String) ?? "ask",
+      effectiveLevel: (obj["effectiveLevel"] as? String) ?? "ask",
       redlineHits: (obj["redlineHits"] as? [String]) ?? [],
       loophole5TrustDowngrade: (obj["loophole5TrustDowngrade"] as? Bool) ?? false,
       circuitBreakerRemainingQuota: (obj["circuitBreakerRemainingQuota"] as? Int) ?? 0,

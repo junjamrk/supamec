@@ -68,7 +68,7 @@ test('market pins the exact approval per owner, refuses new authority and retire
 test('owner can discover and install local apps through the daemon without IM or executable plugins', async t=>{
   const request = await loopbackClient(t)
   const {stateDir,dbPath} = fixture(t)
-  const daemon = createSuperAgentDaemon({hasGatewayToken:()=>false,
+  const daemon = createSuperAgentDaemon({hasModelCredentials:()=>false,
     config:{owner,stateDir,dbPath,apiPort:0,observeOnly:true,packs:{enabled:[],config:{}}}})
   const url = await daemon.start()+'/api/apps'
   try {

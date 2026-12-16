@@ -1,3 +1,4 @@
+import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { OutcomeEvidence } from '../ports.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
@@ -7,7 +8,6 @@ import type {
   OutboundOp,
   RedLineCode as DomainRedLineCode,
   Ref,
-  SendMode,
 } from '../domain.ts'
 import { outboundStates } from '../domain.ts'
 import {
@@ -190,7 +190,7 @@ export interface OutboundIntentRecord {
   contextRev?: number
   contactRef?: string
   category?: string
-  sendMode?: SendMode
+  autonomy?: AutonomyLevel
   sendChannel?: ExtensibleSendChannel
   isChildSession?: boolean
   memoryTrustTags?: string[]
@@ -231,7 +231,7 @@ export interface SaveDraftIntentInput {
   contextRev?: number
   contactRef?: string
   category?: string
-  sendMode?: SendMode
+  autonomy?: AutonomyLevel
   sendChannel?: ExtensibleSendChannel
   isChildSession?: boolean
   memoryTrustTags?: readonly string[]
@@ -255,4 +255,6 @@ export interface IntentFilter {
   project?: string
   sourceRef?: string
   limit?: number
+  /** `desc` returns the most recently updated first, so `limit` keeps the newest. */
+  order?: 'asc' | 'desc'
 }

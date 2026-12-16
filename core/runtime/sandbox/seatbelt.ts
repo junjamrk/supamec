@@ -188,7 +188,6 @@ export function buildSeatbeltProfile(opts: {
   homeDir?: string
   isolatedHomeDir?: string
   workBrainDir?: string
-  codexHomeDir?: string
   caCertPath?: string
   extraDenyRead?: readonly string[]
   extraAllowRead?: readonly string[]
@@ -210,9 +209,6 @@ export function buildSeatbeltProfile(opts: {
         detail: `Refusing sensitive path as caCertPath: ${opts.caCertPath}`,
       })
     }
-  }
-  if (opts.codexHomeDir) {
-    assertNotPrivateBrain(opts.codexHomeDir, 'seatbelt', tier)
   }
   const blocklist = buildHomeReadBlocklist({
     homeDir: opts.homeDir,
@@ -306,12 +302,6 @@ export function buildSeatbeltProfile(opts: {
     }
   }
 
-  if (opts.codexHomeDir) {
-    for (const p of dedupePaths([opts.codexHomeDir])) {
-      lines.push(`(allow file-read* (subpath "${escapeSeatbeltString(p)}"))`)
-    }
-  }
-
   if (opts.caCertPath) {
     for (const p of dedupePaths([opts.caCertPath])) {
       lines.push(`(allow file-read* (literal "${escapeSeatbeltString(p)}"))`)
@@ -367,11 +357,6 @@ export function buildSeatbeltProfile(opts: {
       continue
     }
     lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(dir)}"))`)
-  }
-  if (!opts.readOnly && opts.codexHomeDir) {
-    for (const p of dedupePaths([opts.codexHomeDir])) {
-      lines.push(`(allow file-write* (subpath "${escapeSeatbeltString(p)}"))`)
-    }
   }
   for (const p of dedupePaths([blocklist.privateBrainDir])) {
     lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(p)}"))`)

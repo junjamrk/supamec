@@ -8,7 +8,7 @@ import type { SharedTaskWithVerification } from '../harness/store/sessions-and-t
 import type { HookBus } from '../hooks/bus.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
 import type { TrustTag } from '../knowledge/trust.ts'
-import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../ports.ts'
 import type { ModelPort } from '../ports.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { PerceptionStatsSnapshot } from '../proactivity/perception-bridge.ts'

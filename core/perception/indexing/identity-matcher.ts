@@ -1,4 +1,7 @@
 import { canonicalParticipant, readParticipant } from '../../knowledge/person-identity.ts'
+import {
+  inPeopleTransaction, listPeopleRows, peopleStamp, recordExactKeys, replaceAliases, writePerson, type PersonRow,
+} from '../../knowledge/people-view.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { RegisteredActor, StreamRoster } from '../types.ts'
 
@@ -33,7 +36,27 @@ function inferChineseSurname(name: string): string | null {
   return null
 }
 
+const ACTOR_SOURCE = 'perception:actor'
+
+function toActor(person: PersonRow): RegisteredActor {
+  const surname = person.surname ?? inferChineseSurname(person.displayName) ?? undefined
+  return {
+    personId: person.personId,
+    canonicalName: person.displayName,
+    aliases: person.aliases,
+    ...(person.email ? { email: person.email } : {}),
+    ...(person.pinyin ? { pinyin: person.pinyin } : {}),
+    ...(surname ? { surname } : {}),
+    ...(person.team ? { team: person.team } : {}),
+    vipWeight: person.vipWeight,
+    isOwner: person.isOwner,
+  }
+}
+
 /**
+ * Mentions are matched against the shared people view (people-view.ts), the same records memory and
+ * attention use; registering an actor writes there too. The trie is rebuilt whenever the view changes.
+ *
  * Inherited Aho-Corasick O(n) Person Matcher upgraded with:
  * 1. Cross-platform handle / email local-part / Pinyin / alias unification (SortingHat pattern)
  * 2. Group-Roster-Scoped Chinese Surname Honorific Resolution ("老张", "张哥", "小李"):
@@ -48,6 +71,7 @@ export class IdentityMatcher {
   private readonly rostersByStream = new Map<string, StreamRoster>()
 
   private owner?: string
+  private seenPeople = ''
 
   constructor(db: DatabaseSync, owner?: string) {
     this.db = db
@@ -64,22 +88,7 @@ export class IdentityMatcher {
   }
 
   private hydrateFromDb(): void {
-    const actorRows = this.db.prepare('SELECT * FROM actors WHERE owner=?').all(this.owner!) as Array<Record<string, unknown>>
-    for (const r of actorRows) {
-      const actor: RegisteredActor = {
-        personId: String(r.person_id),
-        canonicalName: String(r.canonical_name),
-        aliases: JSON.parse(String(r.aliases_json ?? '[]')) as string[],
-        handles: JSON.parse(String(r.handles_json ?? '[]')) as string[],
-        email: r.email == null ? undefined : String(r.email),
-        pinyin: r.pinyin == null ? undefined : String(r.pinyin),
-        surname: r.surname == null ? undefined : String(r.surname),
-        team: r.team == null ? undefined : String(r.team),
-        vipWeight: Number(r.vip_weight ?? 1.0),
-        isOwner: Number(r.is_owner ?? 0) === 1,
-      }
-      this.indexActorInMemory(actor)
-    }
+    this.refreshPeople(true)
     const rosterRows = this.db.prepare('SELECT * FROM stream_rosters WHERE owner=?').all(this.owner!) as Array<Record<string, unknown>>
     for (const r of rosterRows) {
       const roster: StreamRoster = {
@@ -97,40 +106,29 @@ export class IdentityMatcher {
   registerActor(owner: string, actor: RegisteredActor, nowMs = Date.now()): void {
     this.bindOwner(owner)
     const surname = actor.surname ?? inferChineseSurname(actor.canonicalName) ?? undefined
-    const enriched: RegisteredActor = { ...actor, surname }
-    this.db
-      .prepare(
-        `INSERT INTO actors(
-          person_id, owner, canonical_name, aliases_json, handles_json,
-          email, pinyin, surname, team, vip_weight, is_owner, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(owner,person_id) DO UPDATE SET
-          canonical_name = excluded.canonical_name,
-          aliases_json = excluded.aliases_json,
-          handles_json = excluded.handles_json,
-          email = excluded.email,
-          pinyin = excluded.pinyin,
-          surname = excluded.surname,
-          team = excluded.team,
-          vip_weight = excluded.vip_weight,
-          is_owner = excluded.is_owner,
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        enriched.personId,
-        owner,
-        enriched.canonicalName,
-        JSON.stringify(enriched.aliases ?? []),
-        JSON.stringify(enriched.handles ?? []),
-        enriched.email ?? null,
-        enriched.pinyin ?? null,
-        enriched.surname ?? null,
-        enriched.team ?? null,
-        enriched.vipWeight ?? 1.0,
-        enriched.isOwner ? 1 : 0,
-        nowMs,
-      )
-    this.rebuildTrieWithActor(enriched)
+    inPeopleTransaction(this.db, () => {
+      const written = writePerson(this.db, {
+        personId: actor.personId, owner, displayName: actor.canonicalName, pageSlug: `people/${actor.personId}`,
+        updatedAtIso: new Date(nowMs).toISOString(), vipWeight: actor.vipWeight, team: actor.team ?? null,
+        pinyin: actor.pinyin ?? null, surname: surname ?? null, isOwner: actor.isOwner ?? false,
+      })
+      if (!written) throw new Error('Actor owner mismatch')
+      replaceAliases(this.db, owner, actor.personId, [...(actor.aliases ?? []), ...(actor.handles ?? [])], ACTOR_SOURCE, nowMs)
+      if (actor.email) recordExactKeys(this.db, owner, actor.personId, { email: actor.email })
+    })
+    this.refreshPeople(true)
+  }
+
+  /** Re-reads the people view when it changed (projection, an exact-key merge, a new actor). */
+  private refreshPeople(force = false): void {
+    if (!this.owner) return
+    const stamp = peopleStamp(this.db, this.owner)
+    if (!force && stamp === this.seenPeople) return
+    this.seenPeople = stamp
+    this.actorsById.clear()
+    this.root = { children: new Map(), fail: null, outputs: new Set() }
+    this.built = false
+    for (const person of listPeopleRows(this.db, this.owner)) this.indexActorInMemory(toActor(person))
   }
 
   registerStreamRoster(owner: string, roster: StreamRoster, nowMs = Date.now()): void {
@@ -163,15 +161,8 @@ export class IdentityMatcher {
   }
 
   getActor(personId: string): RegisteredActor | undefined {
-    const actor = this.actorsById.get(personId)
-    if (actor || !this.owner || !personId.startsWith('person:')) return actor
-    const row = this.db.prepare(`
-      SELECT p.display_name, p.vip_weight FROM kb_people_v2 p
-      WHERE owner=? AND person_id=? AND EXISTS (
-        SELECT 1 FROM kb_person_identities i WHERE i.person_id=p.person_id AND i.revoked_at IS NULL
-      )
-    `).get(this.owner,personId)
-    return row ? {personId,canonicalName:String(row.display_name),vipWeight:Number(row.vip_weight)} : undefined
+    this.refreshPeople()
+    return this.actorsById.get(personId)
   }
 
   getRoster(streamId: string): StreamRoster | undefined {
@@ -181,6 +172,7 @@ export class IdentityMatcher {
   resolveHandleOrId(rawIdOrHandle: string | null | undefined, accountId?: string, owner = this.owner): string | null {
     const clean = rawIdOrHandle?.trim()
     if (!clean || owner !== this.owner) return null
+    this.refreshPeople()
     if (clean.startsWith('ref:')) {
       if (!owner) return clean
       let participantRef
@@ -200,15 +192,6 @@ export class IdentityMatcher {
       }
     }
     return match ?? clean
-  }
-
-  private rebuildTrieWithActor(actor: RegisteredActor): void {
-    this.actorsById.set(actor.personId, actor)
-    this.root = { children: new Map(), fail: null, outputs: new Set() }
-    this.built = false
-    for (const a of this.actorsById.values()) {
-      this.indexActorInMemory(a)
-    }
   }
 
   private indexActorInMemory(actor: RegisteredActor): void {
@@ -271,6 +254,7 @@ export class IdentityMatcher {
 
   scanText(text: string, opts: { streamId?: string; speakerId?: string; accountId?: string; owner?: string } = {}): ResolvedActorMention[] {
     if (opts.owner !== undefined && opts.owner !== this.owner) return []
+    this.refreshPeople()
     this.ensureBuilt()
     const results = new Map<string, ResolvedActorMention>()
     const lower = text.toLowerCase()

@@ -152,7 +152,7 @@ export class ObservationRuntime implements AppHost {
       const spec=runner.log.preset(pack.id,pack.id+'.'+agent.id)
       const routine=spec && scheduler.getRoutine('routine_spec_'+spec.specId+'_0')
       if (!spec || spec.owner!==owner || spec.enabled===false || spec.runtimeId!=='internal' ||
-          !spec.toolsDeny?.includes('*') || spec.memoryScope!=='none' || spec.sendMode!=='strict' ||
+          !spec.toolsDeny?.includes('*') || spec.memoryScope!=='none' || spec.autonomy!=='observe' ||
           !routine || routine.owner!==owner || routine.agentSpecId!==spec.specId ||
           routine.kind!=='event' || routine.state!=='active') throw new Error('Approved agent unavailable')
       const upstream=agent.after && Object.fromEntries(agent.after.map(dep=>[dep,results[dep]!.body]))

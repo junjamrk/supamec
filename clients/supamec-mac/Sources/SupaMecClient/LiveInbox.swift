@@ -1,4 +1,5 @@
 import Foundation
+import SupaMecAPI
 
 public struct PersonalReceiptLink: Equatable {
   public let id: String
@@ -12,39 +13,11 @@ public struct PersonalReceiptLink: Equatable {
   }
 }
 
-struct InboxEventParser {
-  private var line: [UInt8] = []
-  private var frameSize = 0
-  private var event = ""
-  private var hasData = false
-
-  mutating func consume(_ byte: UInt8) throws -> Bool? {
-    frameSize += 1
-    guard frameSize <= 4096 else { throw CoreReadError.badResponse }
-    guard byte == 10 else { line.append(byte); return nil }
-    if line.last == 13 { line.removeLast() }
-    defer { line.removeAll(keepingCapacity: true) }
-    if line.isEmpty {
-      defer { frameSize = 0; event = ""; hasData = false }
-      guard hasData else { return nil }
-      switch event {
-      case "ready": return true
-      case "inbox.changed": return false
-      default: return nil
-      }
-    }
-    let field = String(decoding: line, as: UTF8.self)
-    if field.hasPrefix("event:") { event = String(field.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
-    if field.hasPrefix("data:") { hasData = true }
-    return nil
-  }
-}
-
 @MainActor
 final class LiveInbox {
   private enum BannerFailure: Error { case retry }
   private weak var inbox: CoreInbox?
-  private let api: CoreReadClient
+  private let api: CoreClient
   private let defaults: UserDefaults
   private let onReceipt: @MainActor (PersonalReceiptLink) async throws -> Void
   private let checkpoint = "v2.lastReceipt"
@@ -142,11 +115,11 @@ final class LiveInbox {
       let page = try await api.notifications(after: cursor)
       for item in page.items {
         guard item.owner?.isEmpty == false, PersonalReceiptLink(id:item.id,decisionID:item.decisionId) != nil,
-              item.id != start, seen.insert(item.id).inserted else { throw CoreReadError.badResponse }
+              item.id != start, seen.insert(item.id).inserted else { throw CoreError.badResponse }
         rows.append(item)
       }
       if !page.hasMore { return (rows,page.sourceIssues ?? []) }
-      guard let next = page.nextCursor, next == page.items.last?.id, next != cursor else { throw CoreReadError.badResponse }
+      guard let next = page.nextCursor, next == page.items.last?.id, next != cursor else { throw CoreError.badResponse }
       cursor = next
     }
   }
@@ -160,7 +133,7 @@ final class LiveInbox {
     var baseline = saved == nil
     let delta: (rows: [CoreNotice], issues: [SourceIssue])
     do { delta = try await pages(after: cursor) }
-    catch CoreReadError.badStatus(400) where cursor != nil {
+    catch CoreError.badStatus(400) where cursor != nil {
       baseline = true
       delta = try await pages(after: nil)
     }

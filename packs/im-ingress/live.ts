@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
-import { formatRef, parseRef, sha256Hex, type Ref } from '../../core/sdk/index.ts'
+import { formatRef, parseRef, type Ref } from '../../core/sdk/index.ts'
 import { decode, identifier, type Message, type Platform } from './messages.ts'
 import { dingTalk } from './stream.ts'
 
@@ -11,7 +11,6 @@ export interface NativeClient {
   watch?(signal:AbortSignal): AsyncIterable<Message>
   commit?(): void
   send(room:Room, text:string, key:string, audience:Ref[]): Promise<string | undefined>
-  verify?(room:Room, id:string, textHash:string): Promise<boolean>
 }
 
 export type LiveIO = {
@@ -71,58 +70,6 @@ export function verifyPeer(s:Account, room:Room, audience:Ref[], peer?:string) {
   }
 }
 
-function slack(s:NativeSession): NativeClient {
-  const call = (method:string,query:Record<string,string>={},body?:unknown) =>
-    json(s,'https://slack.com/api/'+method+(Object.keys(query).length?'?'+new URLSearchParams(query):''),body,
-      {Authorization:'Bearer '+s.token()})
-  const ok = z.object({ok:z.literal(true)})
-  const scope = async (room:Room) => {
-    const auth = ok.extend({team_id:z.literal(s.tenant),bot_id:identifier,user_id:identifier}).parse(await call('auth.test',{},{}))
-    ok.extend({bot:z.object({id:z.literal(auth.bot_id),app_id:z.literal(s.accountId),deleted:z.literal(false).optional()})})
-      .parse(await call('bots.info',{bot:auth.bot_id}))
-    const {channel} = ok.extend({channel:z.object({id:z.literal(room.id),is_im:z.boolean(),user:identifier.optional(),
-      is_ext_shared:z.literal(false).optional(), is_org_shared:z.literal(false).optional(), is_archived:z.literal(false).optional(),
-      context_team_id:z.literal(s.tenant).optional()})}).parse(await call('conversations.info',{channel:room.id}))
-    requireMatch(channel.is_im === (room.kind==='dm') && (!channel.is_im || channel.user))
-    return {peer:channel.user,bot:auth.bot_id,user:auth.user_id}
-  }
-  const row = z.object({ts:identifier,user:identifier.optional(),team:identifier.optional(),bot_id:identifier.optional(),
-    subtype:z.string().optional(),text:z.string().optional(),thread_ts:identifier.optional(),edited:z.unknown().optional()})
-  const history = async (room:Room, opts:Record<string,string>) => ok.extend({messages:z.array(row),
-    has_more:z.boolean().optional(), response_metadata:z.object({next_cursor:z.string().optional()}).optional()})
-    .parse(await call('conversations.history',{channel:room.id,inclusive:'true',...opts}))
-  return {
-    async page(room,from,until,cursor) {
-      const {peer,user} = await scope(room)
-      const page = await history(room,{oldest:String(from/1000),latest:String(until/1000),limit:'100',...(cursor?{cursor}:{})})
-      const messages:Message[] = []
-      for (const e of page.messages) {
-        if (e.subtype || e.bot_id || e.edited || !e.user || e.user===user || !e.text?.trim()) continue
-        requireMatch(!peer || peer===e.user)
-        messages.push(decode({...s,payload:{type:'event_callback',team_id:s.tenant,api_app_id:s.accountId,
-          event:{...e,type:'message',channel:room.id,channel_type:room.kind==='dm'?'im':'channel'}}}))
-      }
-      const next = page.response_metadata?.next_cursor || undefined
-      requireMatch((!page.has_more || next) && (!next || next!==cursor))
-      return {messages,next}
-    },
-    async send(room,text,key,audience) {
-      const auth = await scope(room)
-      verifyPeer(s,room,audience,auth.peer)
-      const sent = ok.extend({channel:z.literal(room.id),ts:identifier}).parse(await call('chat.postMessage',{},
-        {channel:room.id,text,mrkdwn:false,parse:'none',unfurl_links:false,unfurl_media:false}))
-      return sent.ts
-    },
-    async verify(room,id,textHash) {
-      const {bot,user} = await scope(room)
-      const {messages} = await history(room,{oldest:id,latest:id,limit:'1'})
-      const m = messages[0]
-      return messages.length===1 && m?.ts===id && m.user===user && m.bot_id===bot && !m.edited &&
-        (!m.team || m.team===s.tenant) && typeof m.text==='string' && sha256Hex(m.text)===textHash
-    },
-  }
-}
-
 // Both queues are account-wide. Hold the previous offset until SourceRunner
 // commits every allowlisted room. Failed pages replay without acknowledging.
 function queue(s:NativeSession, fetch:()=> Promise<{messages:Message[]; commit:()=>void}>) {
@@ -142,46 +89,6 @@ function queue(s:NativeSession, fetch:()=> Promise<{messages:Message[]; commit:(
       batch.commit()
       batch = undefined
       covered.clear()
-    },
-  }
-}
-
-function telegram(s:NativeSession): NativeClient {
-  let offset:number|undefined
-  const call = (method:string,body:unknown) => {
-    const token = s.token()
-    requireMatch(/^\d+:[a-zA-Z0-9_-]+$/.test(token) && token.split(':')[0]===s.accountId)
-    return json(s,'https://api.telegram.org/bot'+token+'/'+method,body)
-  }
-  const ok = z.object({ok:z.literal(true)})
-  const verify = async () => ok.extend({result:z.object({is_bot:z.literal(true),id:z.literal(Number(s.accountId))})})
-    .parse(await call('getMe',{}))
-  return {
-    ...queue(s,async()=>{
-      await verify()
-      const {result} = ok.extend({result:z.array(z.object({update_id:z.number().int().safe().nonnegative(),
-        message:z.object({text:z.string().optional(),from:z.object({is_bot:z.boolean()}).passthrough().optional(),
-          sender_chat:z.unknown().optional()}).passthrough().optional()}))}).parse(await call('getUpdates',
-          {offset,limit:100,timeout:0,allowed_updates:['message']}))
-      const messages:Message[]=[]
-      let next = offset
-      for (const item of result) {
-        requireMatch(next===undefined || item.update_id>=next)
-        next=item.update_id+1
-        if (item.message?.text?.trim() && item.message.from?.is_bot===false && !item.message.sender_chat)
-          messages.push(decode({...s,payload:item}))
-      }
-      return {messages,commit(){offset=next}}
-    }),
-    async send(room,text,key,audience) {
-      await verify()
-      const chat = z.object({id:z.literal(Number(room.id)),type:room.kind==='dm'?z.literal('private'):z.enum(['group','supergroup'])})
-      requireMatch(/^-?[1-9]\d*$/.test(room.id) && Number.isSafeInteger(Number(room.id)))
-      ok.extend({result:chat}).parse(await call('getChat',{chat_id:room.id}))
-      verifyPeer(s,room,audience,room.id)
-      const {result} = ok.extend({result:z.object({chat,message_id:z.number().int().positive().safe(),text:z.literal(text)})})
-        .parse(await call('sendMessage',{chat_id:room.id,text,link_preview_options:{is_disabled:true}}))
-      return String(result.message_id)
     },
   }
 }
@@ -227,8 +134,6 @@ function wechat(s:NativeSession): NativeClient {
 
 export function nativeClient(s:NativeSession): NativeClient {
   switch (s.platform) {
-    case 'slack': return slack(s)
-    case 'telegram': return telegram(s)
     case 'wechat': return wechat(s)
     case 'dingtalk': return dingTalk(s)
   }

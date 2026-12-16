@@ -22,7 +22,7 @@ import { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { createApi } from '../api/router.ts'
 import { McpClientHub, parseMcpHubConfig } from '../mcp/client-hub.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
 import { RoutineScheduler } from '../proactivity/routines.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent, type RuntimeSessionHandle } from '../runtime/adapter.ts'
 import { SkillLoader } from '../skills/loader.ts'
@@ -72,7 +72,7 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
       'specId', 'owner', 'name', 'role', 'runtimeId', 'model', 'sandboxTier',
       'maxSensitivity', 'systemPrompt', 'tools', 'avatar', 'description',
       'command', 'args', 'workspaceMode', 'defaultCwd', 'workspacePermission',
-      'memoryScope', 'sendMode', 'budget', 'toolsDeny', 'mcpServers', 'skills',
+      'memoryScope', 'autonomy', 'budget', 'toolsDeny', 'mcpServers', 'skills',
       'triggers', 'dailyCheckins', 'effort', 'egress', 'contentSha256',
       'sourcePath', 'deletedAt', 'createdAt', 'updatedAt',
     ]) {
@@ -276,7 +276,7 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
         default_cwd: workspaceDir,
         workspace_permission: 'workspace_write',
         memory_scope: 'project:v4',
-        send_mode: 'strict',
+        autonomy: 'observe',
         budget: { maxTokens: 18_000, maxTurns: 4, timeoutMs: 25_000, maxCostUsd: 0.5 },
         tools_deny: ['query_kb'],
         mcp_servers: ['remote_srv'],
@@ -413,7 +413,7 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
     assert.equal(reloaded.defaultCwd, workspaceDir)
     assert.equal(reloaded.workspacePermission, 'workspace_write')
     assert.equal(reloaded.memoryScope, 'project:v4')
-    assert.equal(reloaded.sendMode, 'strict')
+    assert.equal(reloaded.autonomy, 'observe')
     assert.deepEqual(reloaded.budget, { maxTokens: 18_000, maxTurns: 4, timeoutMs: 25_000, maxCostUsd: 0.5 })
     assert.deepEqual(reloaded.toolsDeny, ['query_kb'])
     assert.deepEqual(reloaded.mcpServers, ['remote_srv'])
@@ -473,14 +473,14 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
       'spawn',
       { mode: 'single', agentSpecId: 'full-contract-spec', prompt: 'Execute with full spec' },
       { runId: extRun.runId, owner: OWNER, source: 'owner_ui', isAgentTurn: false },
-    ) as { sessions: Array<{ sessionId: string; workspaceMode: string; worktreePath: string | null; sandboxTier: string; maxSensitivity: string; sendMode: string; budgetTokens: number; desiredPermission: string | null }> }
+    ) as { sessions: Array<{ sessionId: string; workspaceMode: string; worktreePath: string | null; sandboxTier: string; maxSensitivity: string; autonomy: string; budgetTokens: number; desiredPermission: string | null }> }
 
     const extSess = extSpawned.sessions[0]!
     assert.equal(extSess.workspaceMode, 'worktree') // NOT clobbered to 'inherit'
     assert.ok(extSess.worktreePath && existsSync(extSess.worktreePath))
     assert.equal(extSess.sandboxTier, 'seatbelt_rw')
     assert.equal(extSess.maxSensitivity, 'normal')
-    assert.equal(extSess.sendMode, 'strict')
+    assert.equal(extSess.autonomy, 'observe')
     assert.equal(extSess.budgetTokens, 18_000)
     assert.equal(extSess.desiredPermission, 'workspace_write')
     assert.equal(await extEngine.waitForSessionIdle(extSess.sessionId, 5_000), true)
@@ -559,7 +559,7 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
       workspaceMode: 'inherit',
       workspacePermission: 'ask',
       memoryScope: 'isolated',
-      sendMode: 'default',
+      autonomy: 'ask',
       budget: { maxTokens: 9_000, maxTurns: 2, timeoutMs: 10_000 },
       triggers: [{ kind: 'manual' }],
       dailyCheckins: false,

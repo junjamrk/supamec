@@ -9,7 +9,7 @@ import {
   type SandboxBinaryResolver,
 } from '../../core/sdk/index.ts'
 import { resolve } from 'node:path'
-import { runIsolatedGit } from './worktree-manager.ts'
+import { runIsolatedGit } from '../../core/sdk/worktrees.ts'
 
 export interface PullRequestSummary {
   id: string
@@ -160,7 +160,7 @@ export type SyncSandboxCommandRunner = (
 
 export interface GitForgeProvider {
   readonly id: string
-  readonly channel: 'github_pr' | 'codebase_mr'
+  readonly channel: 'github_pr'
   getPullRequest(repo: string, number: number): Promise<PullRequestSummary>
   getPullRequestDiff(repo: string, number: number): Promise<string>
   getCiLogs(repo: string, runId: string): Promise<CiLogResult>
@@ -246,7 +246,7 @@ export function forgeTargetStream(platform: string, repo: string): Ref {
 }
 
 export function buildWriteDraft(
-  channel: 'github_pr' | 'codebase_mr',
+  channel: 'github_pr',
   platform: string,
   params: {
     owner: string
@@ -293,7 +293,7 @@ export function buildWriteDraft(
       sendChannel: channel,
       actionIntent,
       isChildSession: true,
-      requestedSendMode: 'strict',
+      requestedLevel: 'observe',
     })
   }
 

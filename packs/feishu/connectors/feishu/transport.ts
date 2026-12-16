@@ -1,8 +1,9 @@
 import type { FeedClient } from './connector.ts'
 import { takeFeedLease } from './lease.ts'
+import { createLarkxBridgeClient } from './larkx-client.ts'
 
-// Only the local transport needs the account SDK. The public SDK, other IM
-// adapters and the standalone runtime do not install or initialize it.
+// Only the local transport talks to LarkAgentX. The user installs it; SupaMec ships the
+// bridge script alone, and other IM adapters never start it.
 type Account = { account: string; home: string; python: string }
 type Message = { chat_id: string; msg_id: string; sender_id: string; content: string }
 type Body = { markdown: string }
@@ -18,15 +19,13 @@ export interface Lark {
   recall(messageId: string): Promise<unknown>
 }
 
-export async function loadAccountClient(settings: Account): Promise<Lark> {
-  const provider = '@byted/lark-chat-ops'
-  const sdk = await import(provider)
-  return sdk.createLark(settings)
+export async function loadAccountClient(settings: Account): Promise<Lark & { close(): void }> {
+  return createLarkxBridgeClient(settings)
 }
 
 /** SDK reads have no cancellation handle. Keep timed-out reads counted until the SDK settles. */
 export function readTransport(settings: Account): FeedClient {
-  let sdk: Promise<FeedClient> | undefined
+  let sdk: Promise<Lark & { close?(): void }> | undefined
   const client = () => sdk ??= loadAccountClient(settings)
   let outstanding = 0
   async function read<T>(work:()=>Promise<T>): Promise<T> {
@@ -47,6 +46,11 @@ export function readTransport(settings: Account): FeedClient {
     history:(id,range)=>read(async ()=>(await client()).history(id,range)),
     messages:(id,range)=>read(async ()=>(await client()).messages(id,range)),
     async *listen(options) { yield* (await client()).listen(options) },
+    close() {
+      const started = sdk
+      sdk = undefined
+      void started?.then(lark => lark.close?.(), () => {})
+    },
   }
 }
 

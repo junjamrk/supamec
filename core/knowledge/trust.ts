@@ -4,7 +4,7 @@ import {
   resolveSendPolicy,
   type ResolveSendPolicyInput,
   type SendTransportPlan,
-} from '../outbound/send-mode.ts'
+} from '../outbound/send-plan.ts'
 
 export type { SensitivityLevel }
 
@@ -88,7 +88,7 @@ export function normalizeSensitivity(
  * Loophole 5 closure:
  * Any outbound draft citing `agent_dreamed` or `third_party_untrusted` memory
  * (or unrecognized/unverified trust tags, or `'l4'`/`'unknown'` sensitivity)
- * requires human confirmation and must downgrade `auto-silent` -> `default`.
+ * requires human confirmation and must lower `silent_auto` -> `ask`.
  */
 export function requiresHumanConfirmationFromMemory(
   citations: readonly MemoryCitationLike[],

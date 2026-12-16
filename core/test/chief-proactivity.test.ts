@@ -6,12 +6,12 @@ import { it } from 'node:test'
 import { ChiefAgent, buildChiefInstructions } from '../chief/agent.ts'
 import { createChiefTools, registerChiefToolsInRegistry, toModelToolSpecs } from '../chief/tools.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
-import { OpenLoopsEngine } from '../proactivity/open-loops.ts'
+import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
 import { READ_ONLY_PRE_RESEARCH_TOOLS } from '../proactivity/deferred-agency.ts'
 import { VirtualClock } from '../clock.ts'
 import { buildFunnelView } from '../derive/funnel.ts'
 import { formatRef, type Change } from '../domain.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -36,11 +36,11 @@ import {
   RoutineScheduler,
 } from '../proactivity/routines.ts'
 import {
-  AmbientJudge,
+  AmbientEngagement,
   collapseNoResponse,
   NO_RESPONSE,
   resolveGroupAddressing,
-} from '../proactivity/ambient-judge.ts'
+} from '../proactivity/ambient-engagement.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { createFrontAppTracker, updatePresenceSnapshot } from '../proactivity/live.ts'
 import {
@@ -614,7 +614,7 @@ it('runs migration 036 and RoutineScheduler 5 triggers (cron overlap, watch_diff
   assert.equal(sniff.capsule?.confirmAction.endpoint, '/api/routines')
 })
 
-it('enforces AmbientJudge policies, quiescence batching, atomic observed->received with SoR guard, 5-tier addressing, and NO_RESPONSE collapse', async t => {
+it('enforces AmbientEngagement policies, quiescence batching, atomic observed->received with SoR guard, 5-tier addressing, and NO_RESPONSE collapse', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ambient-judge-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new Store(join(dir, 'state.sqlite'))
@@ -623,7 +623,7 @@ it('enforces AmbientJudge policies, quiescence batching, atomic observed->receiv
 
   let nowMs = 1_750_000_000_000
   const room = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'conversation', nativeId: 'oc_amb_1' })
-  const judge = new AmbientJudge(db, {
+  const judge = new AmbientEngagement(db, {
     defaultGroupPolicy: 'mentions_only',
     defaultBotPolicy: 'group_updates',
     quiescenceMs: 10_000,

@@ -180,6 +180,8 @@ export interface EpisodeRecord {
   ackActors: Array<{ actorId: string; text: string; ts: number }>
   cleanDigest: string
   disentangleMode: 'hard_anchor' | 'centroid_fast' | 'llm_dla_sc'
+  /** Hard anchors and native thread keys gathered from the full message texts (not persisted on the row). */
+  anchors?: import('./clues/linker.ts').EpisodeAnchors
 }
 
 export type ClaimPredicate =
@@ -281,6 +283,7 @@ export type RelationKind =
   | 'PEER_CLAIMED'
   | 'DECISION_MAKER'
   | 'BOTTLENECK_OWNER'
+  | 'FOLLOWS'
   | 'SYNONYM_OF'
   | 'RELATED_CANDIDATE'
 
@@ -303,39 +306,8 @@ export interface SituationEdgeRecord {
 }
 
 // ============================================================================
-// Northbound Port (To Agent): Pull Context + Push Proposals + Feedback
+// Northbound Port (To Agent): Pull Context + Feedback
 // ============================================================================
-
-export type ProactiveLevel = 'L0_silent' | 'L1_ambient_badge' | 'L2_staged_draft' | 'L3_boundary_pill' | 'L4_interrupt'
-
-export type ProactiveKind =
-  | 'jit_context_surfacing'
-  | 'cross_source_reconciliation'
-  | 'contradiction_drift_alert'
-  | 'bottleneck_stagnation_nudge'
-  | 'urgent_obligation_interrupt'
-  | 'stuck_thrashing_assist'
-
-export interface ProactiveProposal {
-  proposalId: string
-  owner: string
-  situationId: string | null
-  kind: ProactiveKind
-  level: ProactiveLevel
-  title: string
-  rationale: string
-  suggestedDraft: string | null
-  targetAudienceScope: AudienceScope | null
-  evidenceRefs: string[]
-  softEdgeTainted: boolean
-  redlineFlags: string[]
-  intrinsicMotivationScore: number
-  netUtility: number
-  workflowStateAtEmit: WorkflowStateKind
-  status: 'active' | 'cancelled_oob' | 'accepted' | 'dismissed' | 'expired'
-  createdAt: number
-  cancelledReason?: string
-}
 
 export interface PullContextQuery {
   owner: string
@@ -389,14 +361,6 @@ export interface AgentSituationContext {
 }
 
 export type FeedbackSignal =
-  | {
-      kind: 'proposal_accepted' | 'proposal_edited' | 'proposal_fast_dismissed' | 'proposal_unattended_expired'
-      owner: string
-      proposalId: string
-      dwellMs?: number
-      editDistanceRatio?: number
-      timestampMs?: number
-    }
   | {
       kind: 'unlink_edge' | 'pin_edge'
       owner: string

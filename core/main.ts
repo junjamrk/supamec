@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   autoEnableDetectedPacks,
+  BUILTIN_CONNECTOR_MANIFESTS,
   BUILTIN_PACKS,
   createBuiltinPack,
   DEFAULT_ENABLED_PACKS,
@@ -46,12 +47,8 @@ import { buildPersonalWorkerConfig, createWorkspaceBranchWatcher } from './boots
 import { SystemClock } from './clock.ts'
 import { createEngine as createEngineRuntime } from './bootstrap/runtime.ts'
 import type { EngineOptions } from './bootstrap/types.ts'
-import {
-  createAiuGatewayModel as createGatewayBundle,
-  type AiuGatewayBundle,
-} from './model/aiu-gateway.ts'
-import { hasConfiguredProviderToken } from './model/credentials.ts'
-import { LOGICAL_MODEL_ROLES, type LogicalRole } from './model/router.ts'
+import { hasConfiguredProviderToken, providerVaultKey } from './model/credentials.ts'
+import { createModelRouter, LOGICAL_MODEL_ROLES, type LogicalRole, type ModelRouter } from './model/router.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { PersonalAccess } from './api/routes/personal.ts'
 import type { UserSessionConnector } from './ports.ts'
@@ -60,7 +57,7 @@ import {
   ProactiveDecisionDispatcher,
 } from './proactivity/live.ts'
 import { EgressBroker } from './security/egress-broker.ts'
-import { createSecretVault, migratePlaintextSecretsToVault, VAULT_KEY_API_TOKEN } from './security/vault.ts'
+import { createSecretVault, VAULT_KEY_API_TOKEN } from './security/vault.ts'
 import { migrateLegacyStateDir } from './storage/legacy-state-migration.ts'
 import { readPackChoices } from './storage/pack-choices.ts'
 import { resolveMecPaths } from './storage/paths.ts'
@@ -91,6 +88,7 @@ export function loadCoreMainConfig(configPath?: string, stateDir?: string): Core
 function builtinCatalog(readSlots: ReadSlots): PackCatalog {
   return {
     builtinIds: Object.keys(BUILTIN_PACKS),
+    connectorManifests: BUILTIN_CONNECTOR_MANIFESTS,
     standaloneDefaults: STANDALONE_DEFAULT_PACKS,
     loadBuiltin: (id, config) => createBuiltinPack(id, config, readSlots),
     createDynamicLoader: options => new DynamicPackLoader(options),
@@ -182,14 +180,10 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     fallbackFilePath: paths.vaultEncPath,
     backend: isTestEnv && !readMecEnv(process.env, 'MEC_VAULT_PASSPHRASE')?.trim() ? 'memory' : isTestEnv ? 'file' : 'auto',
   })
+  // Core only stores its own token. The api-token file stays: launchers and
+  // clients read it, and files owned by other tools are never touched.
   try {
     vault.setSecret(VAULT_KEY_API_TOKEN, token)
-    migratePlaintextSecretsToVault({
-      vault,
-      stateDir,
-      apiTokenPath: tokenPath,
-      wipeSource: Boolean(options.liveCliMode),
-    })
   } catch {
     // Keep startup resilient if keychain/vault backend is unavailable in headless test environments.
   }
@@ -281,36 +275,34 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     // Non-fatal if cert dir cannot be created before start()
   }
   const clock = options.clock ?? assembled?.clock ?? new SystemClock()
-  const hasToken = options.hasGatewayToken ?? (() => hasConfiguredProviderToken({ stateDir, vault }))
-
-  const roleGateways = Object.fromEntries(
+  const roleModel = (role: LogicalRole): string | undefined => {
+    if (role === 'triage') return cfg.gateway.triageModel ?? presetTriageModel
+    if (role === 'chief') return cfg.gateway.chiefModel ?? presetChiefModel
+    return undefined
+  }
+  const roleRouters = Object.fromEntries(
     LOGICAL_MODEL_ROLES.map((role) => [
       role,
-      createGatewayBundle({
+      createModelRouter({
         role,
         stateDir,
-        baseUrl: cfg.gateway.baseUrl,
-        ...(role === 'triage' && cfg.gateway.triageModel ? { model: cfg.gateway.triageModel } : {}),
-        ...(role === 'chief' && cfg.gateway.chiefModel ? { model: cfg.gateway.chiefModel } : {}),
-        ...(role === 'triage' && !cfg.gateway.triageModel ? { model: presetTriageModel } : {}),
-        ...(role === 'chief' && !cfg.gateway.chiefModel ? { model: presetChiefModel } : {}),
-        wireApi: cfg.gateway.wireApi,
-        firstParty: cfg.gateway.firstParty,
+        model: roleModel(role),
         budgetPool: context.routerBudgets,
         modelPresets: () => context.packRegistry.modelRoutingPresets(),
         maxDailyCalls: cfg.gateway.maxDailyCalls,
         maxDailyTokens: cfg.gateway.maxDailyTokens,
+        ...(stateDir ? { compatCaptureDir: join(stateDir, 'model-compat', 'cases') } : {}),
+        secretFor: providerId => {
+          try { return vault.getSecret(providerVaultKey(providerId)) ?? undefined } catch { return undefined }
+        },
       }),
     ]),
-  ) as Record<LogicalRole, AiuGatewayBundle>
-  const triageGateway = roleGateways.triage
-  const chiefGateway = roleGateways.chief
-  const roleRouters = Object.fromEntries(
-    LOGICAL_MODEL_ROLES.map((role) => [role, roleGateways[role].router]),
-  ) as Record<LogicalRole, import('./model/router.ts').ModelRouter>
+  ) as Record<LogicalRole, ModelRouter>
+  const hasToken = options.hasModelCredentials
+    ?? (() => !roleRouters.chief.needsCredentials() || hasConfiguredProviderToken({ stateDir, vault }))
 
-  const triageModel = options.triageModel ?? wrapGracefulTriageModel(triageGateway.structured, hasToken)
-  const chiefModel = options.chiefModel ?? wrapGracefulChiefModel(chiefGateway.chat, hasToken, cfg.gateway.firstParty)
+  const triageModel = options.triageModel ?? wrapGracefulTriageModel(roleRouters.triage.structured, hasToken)
+  const chiefModel = options.chiefModel ?? wrapGracefulChiefModel(roleRouters.chief, hasToken, cfg.gateway.firstParty)
 
   const syncCapabilities = [
     ...(assembled?.personalWorker.capabilities ?? []),
@@ -349,6 +341,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         enabledInConfig: cfg.packs.enabled.includes(pack.id),
         connectorConfig: cfg.connectors?.[pack.id],
         clock,
+        vault,
       })
       if (built?.connectors) {
         Object.assign(packRuntimeConnectors, built.connectors)
@@ -425,6 +418,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     dbPath,
     paths,
     apiPort: cfg.apiPort,
+    remote: cfg.remote,
     packs: syncPacks,
     authorizeSharedMatter: options.authorizeSharedMatter,
     localWorkflow: !cfg.observeOnly && cfg.capabilities.write ? prepareLocalWorkflow : undefined,
@@ -450,16 +444,8 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       agentsDir: paths.agentsDir,
       workspaceDir: workspaceRoot,
       watchAgentSpecs: cfg.runtime.watchAgentSpecs,
-      ...(options.runtime?.acp
-        ? { acp: options.runtime.acp }
-        : cfg.runtime.acpCommand || cfg.runtime.acpArgs
-          ? {
-              acp: {
-                ...(cfg.runtime.acpCommand ? { defaultCommand: cfg.runtime.acpCommand } : {}),
-                ...(cfg.runtime.acpArgs ? { defaultArgs: cfg.runtime.acpArgs } : {}),
-              },
-            }
-          : {}),
+      acpAgents: options.runtime?.acpAgents
+        ?? cfg.runtime.acpAgents.map(({ name, ...agent }) => ({ id: `acp:${name}`, ...agent })),
       ...(options.runtime?.freezeRunOutboundIntents
         ? { freezeRunOutboundIntents: options.runtime.freezeRunOutboundIntents }
         : {}),
@@ -515,10 +501,9 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     roleRouters,
     reloadModelProviders: () => {
       for (const r of Object.values(roleRouters)) r.reloadProviders()
-      return chiefGateway.router.getProviderStatuses()
+      return roleRouters.chief.getProviderStatuses()
     },
-    gatewayBaseUrl: chiefGateway.baseUrl,
-    hasGatewayToken: hasToken(),
+    hasModelCredentials: hasToken(),
     writeEnabled,
     packsEnabled: [...cfg.packs.enabled],
     connectors: Object.keys(connectors),
@@ -537,7 +522,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     policyGate: () => engine.policyGate(),
     routineScheduler: () => engine.routineScheduler(),
     attentionEngine: () => engine.attentionEngine(),
-    ambientJudge: () => engine.ambientJudge(),
+    ambientEngagement: () => engine.ambientEngagement(),
     briefingService: () => engine.briefingService(),
     skillLoader: () => engine.skillLoader(),
     mcpClientHub: () => engine.mcpClientHub(),
@@ -658,8 +643,7 @@ async function runCli() {
     tokenPath: daemon.tokenPath,
     triageModel: daemon.triageModel,
     chiefModel: daemon.chiefModel,
-    gatewayBaseUrl: daemon.gatewayBaseUrl,
-    hasGatewayToken: daemon.hasGatewayToken,
+    hasModelCredentials: daemon.hasModelCredentials,
     observeOnly: daemon.config.observeOnly,
     writeEnabled: daemon.writeEnabled,
     packsEnabled: daemon.packsEnabled,

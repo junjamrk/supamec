@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { isolatedGitEnv, WorktreeManager } from '../../packs/coding/worktree-manager.ts'
+import { isolatedGitEnv, WorktreeManager } from '../sdk/worktrees.ts'
 import { createFeishuPackTools } from '../../packs/feishu/index.ts'
 import { Capabilities } from '../capabilities.ts'
 import { ChiefAgent } from '../chief/agent.ts'
@@ -440,7 +440,6 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     const providersFile = join(dir, 'providers.json')
     writeFileSync(providersFile, JSON.stringify({
       version: 1,
-      activeProviderId: 'aiu-gateway',
       customProviders: [{
         id: 'acme-v1',
         kind: 'openai-compatible',
@@ -486,7 +485,6 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     // Update providers.json on disk & hot-reload with session token (must fail 403) then owner token (200)
     writeFileSync(providersFile, JSON.stringify({
       version: 1,
-      activeProviderId: 'aiu-gateway',
       customProviders: [{
         id: 'acme-v2',
         kind: 'openai-compatible',

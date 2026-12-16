@@ -1,6 +1,7 @@
 import AppKit
 import Testing
 @testable import SupaMecClient
+import SupaMecAPI
 
 private final class KnowledgeService: URLProtocol, @unchecked Sendable {
   private static let lock = NSLock()
@@ -84,7 +85,7 @@ private final class KnowledgeService: URLProtocol, @unchecked Sendable {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [KnowledgeService.self]
   return try KnowledgeInspection(reference: #require(KnowledgeReference("a/b@c#d@1")),
-    api: CoreReadClient(baseURL: URL(string:"http://127.0.0.1:" + String(port))!, token:"fixture", configuration:cfg))
+    api: CoreClient(baseURL: URL(string:"http://127.0.0.1:" + String(port))!, token:"fixture", configuration:cfg))
 }
 
 @MainActor @Test func historicalKnowledgeReadAndRetriedOwnerEditKeepTheSameRequestID() async throws {

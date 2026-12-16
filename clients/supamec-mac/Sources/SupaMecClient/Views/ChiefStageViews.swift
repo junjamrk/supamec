@@ -210,7 +210,7 @@ public struct PersonalAgentChatView: View {
     let perceptionLabel: String = {
       if let stats = desk.perceptionStats {
         let rb = stats.releaseBoundary.map { " · \($0)" } ?? ""
-        return "已静默折叠 \(stats.phaticCollapsedCount) 条寒暄 · \(stats.stateLabel)（暂存 \(stats.deepFlowBufferedCount) 项待提交后释放\(rb)）"
+        return "已静默折叠 \(stats.phaticCollapsedCount) 条寒暄 · \(stats.stateLabel)\(rb)"
       }
       return "感知漏斗：已静默挡下 \(saved) 条杂音"
     }()

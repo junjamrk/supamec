@@ -15,28 +15,23 @@ enum ChatPanel: Identifiable {
 }
 struct ChatView: View {
   @ObservedObject var inbox: Inbox
-  let prepareConnection: () async throws -> Void
   @ObservedObject var prefs = DesktopPreferences.shared
   @Environment(\.accessibilityReduceMotion) var reduced
   @ObservedObject var actions: MessageActions
-  @MainActor init(inbox: Inbox, prepareConnection: @escaping () async throws -> Void) {
+  @MainActor init(inbox: Inbox) {
     self.inbox = inbox
-    self.prepareConnection = prepareConnection
     self.actions = inbox.messageActions
   }
   @State var panel: ChatPanel?
   @State var following = true
   @State var finding = false
-  @State var groupSearch = false
   @State var filter = ""
-  @State var retrying = false
-  @State var loginAttempt = 0
   @FocusState var focusedSearch: Bool
   var motion: Animation? { reduced || prefs.reduceMotion ? nil : .easeOut(duration: 0.18) }
   var body: some View {
     HStack(spacing: 0) {
       let reduceAll = reduced || prefs.reduceMotion
-      if !inbox.live, let reader = inbox.personalInbox {
+      if let reader = inbox.personalInbox {
         SuperAgentRuntimeDock(store: reader.superAgent, reduceMotion: reduceAll) {
           if inbox.identity != "me" { inbox.selectIdentity("me") }
         }
@@ -46,21 +41,12 @@ struct ChatView: View {
           sidebar
         }
       } else {
-        rail.frame(width: 84)
         sidebar.frame(width: 280)
       }
-      let activeWorker = (!inbox.live && inbox.personalInbox != nil && inbox.identity != "me") ? DeskWorker(rawValue: inbox.identity) : nil
+      let activeWorker = (inbox.personalInbox != nil && inbox.identity != "me") ? DeskWorker(rawValue: inbox.identity) : nil
       let hideConversation = inbox.remindersOpen || activeWorker != nil
       let mainStage = ZStack {
-        Group {
-          if let error = inbox.serviceError {
-            OfflinePage(
-              detail: error, busy: retrying, retry: { Task { await retry() } },
-              useLocal: { inbox.switchSource(live: false) })
-          } else {
-            conversation
-          }
-        }.opacity(hideConversation ? 0 : 1).disabled(hideConversation)
+        conversation.opacity(hideConversation ? 0 : 1).disabled(hideConversation)
           .allowsHitTesting(!hideConversation).accessibilityHidden(hideConversation)
         if let worker = activeWorker, let reader = inbox.personalInbox {
           WorkerAgentThreadView(worker: worker, inbox: reader) { epId in
@@ -76,8 +62,8 @@ struct ChatView: View {
               let role = item.role == "human" ? "Human" : item.role == "bot" ? prefs.text("机器人", "Bot") : "Agent"
               let message = Message(id:item.id,chatId:item.stream,sender:item.author,name:item.name,own:item.own,
                 text:item.text,type:"text",position:0,time:Double(item.at),role:role)
-              return AnyView(MessageRow(message:message,sample:true,maxMessageWidth:width,api:inbox.api,actions:actions,
-                accountID:nil,ownerName:inbox.ownerName,readOnlySource:true))
+              return AnyView(MessageRow(message:message,maxMessageWidth:width,actions:actions,
+                ownerName:inbox.ownerName,readOnlySource:true))
           }
           if inbox.ledgerOpen {
             PersonalDeskConversation(inbox: reader, messageSize: prefs.messageFontSize,
@@ -96,7 +82,7 @@ struct ChatView: View {
           }
         }
       }
-      if !inbox.live, let reader = inbox.personalInbox {
+      if let reader = inbox.personalInbox {
         SuperAgentStageHost(inbox: inbox, superAgent: reader.superAgent, reader: reader, reduceMotion: reduceAll) {
           mainStage
         }
@@ -120,14 +106,13 @@ struct ChatView: View {
             .id(editor.id)
         }.transition(.opacity).accessibilityAddTraits(.isModal)
       }
-      if !inbox.live, let reader = inbox.personalInbox {
+      if let reader = inbox.personalInbox {
         SuperAgentModalHost(inbox: inbox, superAgent: reader.superAgent, desk: reader.desk, reader: reader, reduceMotion: reduced || prefs.reduceMotion)
       }
     }
     .animation(motion, value: inbox.groupEditor?.id)
-    .sheet(isPresented: $inbox.sheet, onDismiss: { inbox.closeSheet() }) { connectionSheet }
     .background {
-      if !inbox.live, let reader = inbox.personalInbox {
+      if let reader = inbox.personalInbox {
         DeskHostOverlays(inbox: inbox, desk: reader.desk, reader: reader)
       }
     }
@@ -182,138 +167,14 @@ struct ChatView: View {
     let runtimeFilter = inbox.identity == "me" ? nil : "local:\(inbox.identity)"
     panel = .cockpit(prompt, runtimeFilter)
   }
-  func retry() async {
-    guard !retrying else { return }
-    retrying = true
-    defer { retrying = false }
-    do {
-      try await prepareConnection()
-      if inbox.live {
-        if inbox.connection == "busy" || inbox.connection == "expired" {
-          inbox.openLogin()
-          return
-        }
-        await inbox.refresh()
-      } else {
-        inbox.serviceError = nil
-        await inbox.restore()
-      }
-    } catch { inbox.connectionError(error) }
-  }
   func toggleFind() {
     withAnimation(motion) { finding.toggle() }
     filter = ""
     focusedSearch = finding
   }
-  private var rail: some View {
-    VStack(spacing: 0) {
-      Color.clear.frame(height: 40)
-      ScrollView(.vertical, showsIndicators: false) {
-        VStack(spacing: 0) {
-          let list =
-            inbox.live
-            ? [Identity(label: prefs.text("我", "Me"), icon: "me")] : inbox.demo.identities
-          ForEach(list) { item in
-            let owner = item.id == "me"
-            let active = owner && inbox.live || !inbox.live && inbox.identity == item.id
-            Button {
-              if inbox.live {
-                inbox.contacts = false
-                inbox.query = ""
-              } else {
-                withAnimation(motion) { inbox.selectIdentity(item.id) }
-              }
-            } label: {
-              VStack(spacing: 6) {
-                Group {
-                  if owner && inbox.live {
-                    LiveAvatar(
-                      api: inbox.api, kind: .me, id: inbox.ownerID ?? "", label: inbox.ownerName,
-                      size: 44, accountID: inbox.ownerID)
-                  } else if owner {
-                    Avatar(key: nil, label: inbox.ownerName, size: 44)
-                  } else {
-                    Avatar(key: item.icon, label: item.label, size: 44)
-                  }
-                }.overlay {
-                  if active {
-                    Circle().stroke(.white, lineWidth: 2).padding(-1)
-                    Circle().stroke(Theme.ink, lineWidth: 2).padding(-3)
-                  }
-                }
-                Text(item.label).font(Theme.font(11, .semibold)).lineLimit(2)
-              }.frame(width: 72).padding(.vertical, 6).contentShape(Rectangle())
-                .overlay(alignment: .leading) {
-                  if active {
-                    Capsule().fill(Theme.ink).frame(width: 4, height: 32).offset(x: -6, y: -9)
-                  }
-                }
-            }.padding(.bottom, 8)
-          }
-          Group {
-            Button {
-              openAgents()
-            } label: {
-              VStack(spacing: 5) {
-                Text("+").font(Theme.font(23, .light)).frame(width: 44, height: 44)
-                  .overlay(
-                    Circle().strokeBorder(
-                      Color(rgb: 0xa59da5), style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
-                Text(prefs.text("添加 Agent", "Add agent")).font(Theme.font(11.5, .medium))
-              }.padding(.top, 10).frame(width: 83, height: 82, alignment: .top).contentShape(
-                Rectangle())
-            }
-          }
-        }
-      }
-      VStack(spacing: 12) {
-        Button {
-          withAnimation(motion) { inbox.contacts = true }
-        } label: {
-          VStack(spacing: 5) {
-            Picture("find-people", 38, 39)
-            Text(prefs.text("找联系人", "Find people")).font(Theme.font(11, .medium))
-          }
-        }.help(prefs.text("查找联系人", "Find people"))
-        Rectangle().fill(Color.black.opacity(0.13)).frame(width: 40, height: 1)
-        Button {
-          NotificationCenter.default.post(name: .supamecOpenSettings, object: nil)
-        } label: {
-          Group {
-            if inbox.live {
-              LiveAvatar(
-                api: inbox.api, kind: .me, id: inbox.ownerID ?? "", label: inbox.ownerName,
-                size: 34, accountID: inbox.ownerID)
-            } else {
-              Avatar(key: nil, label: inbox.ownerName, size: 34)
-            }
-          }.frame(width: 44, height: 44)
-        }.help(prefs.text("设置", "Settings")).accessibilityLabel(prefs.text("设置", "Settings"))
-          .contextMenu {
-            if !inbox.live, let reader = inbox.personalInbox {
-              let askName = reader.superAgent.memory.profile.assistantName
-              Button(prefs.text("问 \(askName) (⌘K)", "Ask \(askName) (⌘K)")) { reader.desk.paletteOpen = true }
-              Button(prefs.text("本地演示 WAL 记录", "Local WAL log")) { reader.desk.walSheetOpen = true }
-              Button(inbox.strictHideOnResign
-                ? prefs.text("失焦时保持可见（关闭严格隐藏）", "Keep visible when unfocused")
-                : prefs.text("失焦时自动隐藏会话", "Hide chats when unfocused")) {
-                inbox.toggleStrictHideOnResign()
-              }
-              Divider()
-            }
-            Button(prefs.text("设置", "Settings")) {
-              NotificationCenter.default.post(name: .supamecOpenSettings, object: nil)
-            }
-            Button(prefs.text("通道连接", "Channel connection")) { inbox.openLogin() }
-          }
-      }.padding(.bottom, 16)
-    }.background(Theme.rail).overlay(alignment: .trailing) {
-      Rectangle().fill(Color.black.opacity(0.05)).frame(width: 1)
-    }
-  }
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if !inbox.live, let reader = inbox.personalInbox {
+      if let reader = inbox.personalInbox {
         HStack(spacing: 6) {
           Picture("wordmark", 114, 29)
           Spacer(minLength: 4)
@@ -327,89 +188,41 @@ struct ChatView: View {
         Picture("wordmark", 137, 35).padding(.leading, 24).padding(.top, 19).frame(
           height: 67, alignment: .top)
       }
-      if inbox.live || inbox.personalInbox == nil {
-      HStack(spacing: 2) {
-        ForEach([false, true], id: \.self) { isContacts in
-          Button {
-            withAnimation(motion) { inbox.contacts = isContacts }
-          } label: {
-            Text(isContacts ? prefs.text("联系人", "Contacts") : prefs.text("会话", "Chats")).font(
-              Theme.font(14, .semibold)
-            ).frame(
-              maxWidth: .infinity, maxHeight: .infinity
-            )
-            .background(
-              inbox.contacts == isContacts ? Color.white : .clear,
-              in: RoundedRectangle(cornerRadius: 9)
-            )
-            .contentShape(Rectangle())
-          }
-        }
-      }.padding(3).frame(height: 38).background(
-        Color(rgb: 0xf0edea), in: RoundedRectangle(cornerRadius: 12)
-      )
-      .padding(.horizontal, 18).padding(.bottom, 11)
-      }
-      if inbox.live && !inbox.contacts && groupSearch {
-        HStack {
-          TextField(prefs.text("搜索群组", "Find groups"), text: $inbox.query).onSubmit {
-            Task { await inbox.search() }
-          }
-          Button(prefs.text("搜索", "Search")) { Task { await inbox.search() } }
-        }.padding(.horizontal, 16).padding(.bottom, 8)
-      }
       ScrollView {
         VStack(spacing: 0) {
-          if inbox.contacts {
-            PeoplePane(inbox: inbox).transition(.opacity)
+          if inbox.hasPersonalDesk, let reader = inbox.personalInbox {
+            SuperAgentNormalPinnedHost(
+              inbox: inbox,
+              superAgent: reader.superAgent,
+              reader: reader,
+              reduceMotion: reduced || prefs.reduceMotion,
+              english: prefs.text("zh", "en") == "en"
+            )
           } else {
-            if inbox.hasPersonalDesk, let reader = inbox.personalInbox {
-              SuperAgentNormalPinnedHost(
-                inbox: inbox,
-                superAgent: reader.superAgent,
-                reader: reader,
-                reduceMotion: reduced || prefs.reduceMotion,
-                english: prefs.text("zh", "en") == "en"
-              )
-            } else {
-              Button {
-                inbox.groupEditor = GroupDestination(chat: nil)
-              } label: {
-                listAction(
-                  (inbox.live || inbox.accountFeed?.enabled == true)
-                    ? prefs.text("创建本机群组", "Create local group")
-                    : prefs.text("创建群组", "Create group"))
-              }.padding(.horizontal, 3).padding(.bottom, 6)
+            Button {
+              inbox.groupEditor = GroupDestination(chat: nil)
+            } label: {
+              listAction(
+                inbox.accountFeed?.enabled == true
+                  ? prefs.text("创建本机群组", "Create local group")
+                  : prefs.text("创建群组", "Create group"))
+            }.padding(.horizontal, 3).padding(.bottom, 6)
+          }
+          if inbox.rooms.isEmpty && !inbox.hasPersonalDesk {
+            hint(prefs.text("还没有会话", "No chats yet"))
+          }
+          if inbox.hasPersonalDesk && !inbox.rooms.isEmpty {
+            DeskSidebarLabel(text: prefs.text("外部会话", "Channel chats"))
+          }
+          ForEach(inbox.rooms) { chat in roomRow(chat) }
+          if let feed=inbox.accountFeed, inbox.canOpenReminders, feed.enabled || feed.directoryError != nil {
+            if let problem=feed.directoryError { hint(problem) }
+            if feed.hasMoreRooms {
+              Button(prefs.text("更多外部会话", "More channel chats")) { Task { await feed.directory(more:true) } }
+                .font(Theme.font(12)).foregroundStyle(Theme.agent).padding(.top,8).disabled(feed.loadingRooms)
             }
-            if inbox.rooms.isEmpty && (!inbox.hasPersonalDesk || inbox.found != nil || inbox.listError) {
-              if inbox.live && inbox.listing {
-                LoadingRows(compact: true).padding(.vertical, 12)
-              } else {
-                hint(
-                  inbox.found != nil
-                    ? prefs.text("没有匹配的群", "No matching groups")
-                    : inbox.listError
-                      ? prefs.text("会话列表读取失败", "Couldn’t load chats")
-                      : prefs.text("还没有会话", "No chats yet"))
-              }
-            }
-            if inbox.hasPersonalDesk && !inbox.rooms.isEmpty {
-              DeskSidebarLabel(text: prefs.text("外部会话", "Channel chats"))
-            }
-            ForEach(inbox.rooms) { chat in roomRow(chat) }
-            if let feed=inbox.accountFeed, inbox.canOpenReminders, feed.enabled || feed.directoryError != nil {
-              if let problem=feed.directoryError { hint(problem) }
-              if feed.hasMoreRooms {
-                Button(prefs.text("更多外部会话", "More channel chats")) { Task { await feed.directory(more:true) } }
-                  .font(Theme.font(12)).foregroundStyle(Theme.agent).padding(.top,8).disabled(feed.loadingRooms)
-              }
-              Button(prefs.text("刷新会话", "Refresh chats")) { Task { await feed.directory(); await inbox.readSelectedAccountRoom() } }
-                .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top,8).disabled(feed.loadingRooms)
-            }
-            if inbox.live {
-              Button(prefs.text("刷新会话", "Refresh chats")) { Task { await inbox.refresh() } }
-                .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top, 12)
-            }
+            Button(prefs.text("刷新会话", "Refresh chats")) { Task { await feed.directory(); await inbox.readSelectedAccountRoom() } }
+              .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top,8).disabled(feed.loadingRooms)
           }
         }.padding(.horizontal, 13).padding(.bottom, 16)
       }
@@ -436,11 +249,7 @@ struct ChatView: View {
       withAnimation(motion) { inbox.choose(c) }
     } label: {
       HStack(spacing: 11) {
-        if inbox.live {
-          LiveAvatar(
-            api: inbox.api, kind: .chat, id: c.id, label: c.title, size: 42,
-            accountID: inbox.ownerID)
-        } else if let ids = inbox.local.members[c.id], ids.count == 1 {
+        if let ids = inbox.local.members[c.id], ids.count == 1 {
           Avatar(key: nil, label: inbox.ownerName, size: 42)
         } else if let k = c.icon, k.hasPrefix("group-") {
           Picture(k, 42, 44)

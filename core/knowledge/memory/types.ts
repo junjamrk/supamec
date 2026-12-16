@@ -1,5 +1,5 @@
 import type { Obligation } from '../../domain.ts'
-import type { ChatModelPort } from '../../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import type { KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'
 import type { ClaimStatus, ClaimsStore, KbClaimRecord } from '../claims-store.ts'

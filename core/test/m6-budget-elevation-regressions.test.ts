@@ -9,7 +9,7 @@ import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
 import { buildMemoryScopePrompt } from '../harness/runner/shared.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../model/aiu-gateway.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { Store } from '../storage/store.ts'
 

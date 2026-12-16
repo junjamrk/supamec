@@ -37,7 +37,7 @@ export class MeetingReschedules {
       if (!a || !b || !calendar.trim()) return null
       const matter=readSharedMatter(this.db,this.owner,this.authorize,a,b)
       if (!matter) return null
-      const row=this.db.prepare("SELECT p.entity,p.project,p.read_id,e.grant_digest,e.contract,e.fields FROM personal_obligations p JOIN private_evidence e ON e.read_id=p.read_id WHERE p.owner=? AND p.id=? AND p.revision=? AND p.type='calendar.event' AND p.phase='pending_me'")
+      const row=this.db.prepare("SELECT p.entity,p.project,p.read_id,e.grant_digest,e.contract,e.fields FROM responsibility_loops p JOIN private_evidence e ON e.read_id=p.read_id WHERE p.owner=? AND p.id=? AND p.revision=? AND p.type='calendar.event' AND p.phase='pending_me'")
         .get(this.owner,matter.obligationId,matter.revision)
       if (!row) return null
       const resource=parseRef(String(row.entity))
@@ -72,7 +72,7 @@ export class MeetingReschedules {
       owner:this.owner,initiatedBy:'owner',project,target,sourceRef:'meeting-review:'+digest,
       actionKind:'business_write',
       provenance:[{kind:'entity',ref:entity,sensitivity:'normal'}],knowledgeRevisions:[digest],audience:[],
-      requestedSendMode:'strict',grantVersion,
+      requestedLevel:'observe',grantVersion,
       actionIntent:{kind:'reschedule_event',channel:'calendar_invite',target:d.calendar,
         domainIntent:{kind:'calendar.event',channel:'calendar_invite',target:d.calendar,operation:'update',
           eventId:d.eventId,title:d.title,startIso:d.startIso,endIso:d.endIso,attendees:[],redLines:['business_write','commitment']},

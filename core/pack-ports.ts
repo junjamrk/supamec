@@ -10,6 +10,8 @@ import type { DynamicPackLoaderBuildOptions, DynamicPackLoaderPort, DynamicPackM
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { OutboundStore } from './outbound/intents.ts'
 import type { Capability, Clock, ModelPort, UserSessionConnector, WriteResult } from './ports.ts'
+import type { ConnectorManifest, ConnectorSetup } from './connectors/manifest.ts'
+import type { SecretVault } from './security/vault.ts'
 import type { CodeIntelStore } from './storage/code-intel-store.ts'
 import type { PackHostStorePort } from './pack-storage-ports.ts'
 import type { WorkspaceContextManager } from './workspace/context-manager.ts'
@@ -19,10 +21,14 @@ export type { DynamicPackLoaderBuildOptions, DynamicPackLoaderPort, DynamicPackM
 export type { SourcePerception } from './perception/source-events.ts'
 export type { UserSessionConnector } from './ports.ts'
 export type { Change } from './domain.ts'
+export type { ConnectorAccount, ConnectorManifest, ConnectorSetup, ConnectorSetupContext, ConnectorSetupField,
+  ConnectorSetupResult } from './connectors/manifest.ts'
 
 export interface PackCatalog {
   readonly builtinIds: readonly string[]
   readonly standaloneDefaults: readonly string[]
+  /** Declarative listings, readable without loading a pack or contacting a source. */
+  readonly connectorManifests?: readonly ConnectorManifest[]
   loadBuiltin(id: string, config?: Record<string, unknown>): ScenarioPack | null
   createDynamicLoader(options: DynamicPackLoaderBuildOptions): DynamicPackLoaderPort
 }
@@ -137,6 +143,7 @@ export interface PackRuntimeConnectorContext {
   readonly enabledInConfig?: boolean
   readonly connectorConfig?: Readonly<Record<string, unknown>>
   readonly clock: Clock
+  readonly vault?: SecretVault
 }
 
 export interface PackRuntimeConnectorResult {
@@ -257,6 +264,7 @@ export interface ConnectorCapability {
   readonly capabilities: readonly ScenarioPackCapabilityEntry[]
   readonly connectors: readonly ScenarioPackConnectorEntry[]
   readonly createRuntimeConnectors?: (ctx: PackRuntimeConnectorContext) => PackRuntimeConnectorResult | undefined
+  readonly connectorSetups?: readonly ConnectorSetup[]
 }
 
 export interface ToolCapability {

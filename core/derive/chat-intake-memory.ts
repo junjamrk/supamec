@@ -11,6 +11,7 @@ import type {
   IntakeEntityAlias,
   IntakeMemoryContext,
   IntakeMemoryItem,
+  IntakeOpenLoop,
   IntakeRuleHint,
 } from './chat-intake-types.ts'
 
@@ -116,6 +117,18 @@ function readWorkBrainContext(workBrainDir: string | undefined): { entityAliases
  * Loads active owner memory, entity/sender aliases, active ignore rules, and optional `work-brain` context
  * so `ChatWorker` and `chat-intake` perform memory-grounded classification and entity resolution.
  */
+function readStreamOpenLoops(db: DatabaseSync | undefined, scope: ChatScope): IntakeOpenLoop[] {
+  if (!db) return []
+  try {
+    const rows = db.prepare(`SELECT direction, state, title, opened_at FROM open_loops
+        WHERE owner=? AND stream=? AND state IN ('pending_me','waiting_other') ORDER BY updated_at DESC LIMIT 8`)
+      .all(scope.owner, scope.stream) as Array<{ direction: IntakeOpenLoop['direction'], state: string, title: string, opened_at: number }>
+    return rows.map(r => ({ direction: r.direction, state: r.state, title: r.title.slice(0, 160), openedAt: r.opened_at }))
+  } catch {
+    return []
+  }
+}
+
 export function loadIntakeMemoryContext(
   store: Store,
   scope: ChatScope,
@@ -224,10 +237,12 @@ export function loadIntakeMemoryContext(
     ?? store.outbound?.rawDb
     ?? store.rawDb
 
+  const openLoops = readStreamOpenLoops(store.rawDb, scope)
   return {
     ownerAliases: [...ownerAliases],
     entityAliases,
     memories,
+    ...(openLoops.length ? { openLoops } : {}),
     activeRules,
     ...(echoDb ? { echoDb } : {}),
   }

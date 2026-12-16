@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import SupaMecAPI
 import SwiftUI
 
 extension DeskStore {
@@ -207,13 +208,10 @@ extension DeskStore {
     defer { chiefThinking = false }
 
     do {
-      let resp = try await api.requestStreamOrJSON(
-        ["api", "chief", "ask"],
-        query: [URLQueryItem(name: "stream", value: "1")],
-        method: "POST",
-        body: reqBody,
-        timeout: 60
+      let ask = CoreRequest<JSONValue>(
+        method: .post, path: ["api", "chief", "ask"], query: [URLQueryItem(name: "stream", value: "1")], json: reqBody
       )
+      let resp = try await api.eventsOrJSON(ask, timeout: 60)
       switch resp {
       case .json(let data):
         let res = try JSONDecoder().decode(SuperAgentChiefAnswer.self, from: data)
@@ -242,7 +240,7 @@ extension DeskStore {
         await refreshSuperAgent()
         objectWillChange.send()
 
-      case .sse(let stream):
+      case .events(let stream):
         let msgId = "ca_\(UUID().uuidString.prefix(8))"
         overlay.chiefMessages.append(DeskChiefMessage(id: msgId, own: false, at: Date(), text: "", ref: "api/chief/ask"))
         var accumulated = ""
@@ -255,7 +253,7 @@ extension DeskStore {
                 let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
             continue
           }
-          let chunkType = (obj["type"] as? String) ?? ev.event ?? ""
+          let chunkType = (obj["type"] as? String) ?? ev.name ?? ""
           switch chunkType {
           case "text_delta":
             let delta = (obj["text"] as? String) ?? (obj["delta"] as? String) ?? ""

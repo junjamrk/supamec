@@ -13,6 +13,7 @@ import { compactContextMessages } from '../harness/agent-loop.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { extractSafetyMetadata, LcmContextManager } from '../harness/lcm.ts'
 import { validateAgentSpecSandboxTier } from '../harness/spec-sync.ts'
+import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
   distillSkillCandidates,
@@ -23,11 +24,22 @@ import {
 import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
-import type { ChatModelPort } from '../model/aiu-gateway.ts'
+import type { ChatModelPort } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
 import { createCaptureActiveWindowTool } from '../tools/init.ts'
+
+// Six recorded tasks, replayed twice each: the SPRT needs that many wins to accept.
+const REPLAY_EPISODES = Array.from({ length: 6 }, (_, i) => ({ episodeId: `ep${i + 1}` }))
+function hostTestRun(episodeId: string, exitCode: number): OutcomeEvidence[] {
+  return [{
+    kind: 'test_run', subject: episodeId, observedAt: 1_000, source: `test:npm test@${episodeId}`,
+    command: 'npm test', exitCode, rerunByHost: true,
+  }]
+}
+const candidateHelps = (arm: 'with' | 'without', ep: { episodeId: string }) => hostTestRun(ep.episodeId, arm === 'with' ? 0 : 1)
+const candidateRegresses = (arm: 'with' | 'without', ep: { episodeId: string }) => hostTestRun(ep.episodeId, arm === 'with' ? 1 : 0)
 import { UnifiedToolPlane } from '../tools/registry.ts'
 
 describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evolution', () => {
@@ -441,8 +453,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       const regressedRes = await promoteSkillCandidateWithGate({
         db: store.rawDb, owner: 'owner', slug: 'kb-digest',
         candidatePath: goodSkillPath, targetPath: join(prodDir, 'kb-digest', 'SKILL.md'),
-        baselineEpisodes: [{ episodeId: 'ep1', passed: true, verdictViolations: 0, latencyMs: 100 }],
-        candidateEpisodes: [{ episodeId: 'ep1', passed: false, verdictViolations: 1, latencyMs: 110 }],
+        episodes: REPLAY_EPISODES, runEpisode: candidateRegresses,
       })
       assert.equal(regressedRes.promoted, false)
       assert.equal(regressedRes.status, 'rejected_by_eval_gate')
@@ -452,8 +463,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       const passRes = await promoteSkillCandidateWithGate({
         db: store.rawDb, owner: 'owner', slug: 'kb-digest',
         candidatePath: goodSkillPath, targetPath: join(prodDir, 'kb-digest', 'SKILL.md'),
-        baselineEpisodes: [{ episodeId: 'ep1', passed: true, verdictViolations: 0, latencyMs: 100 }],
-        candidateEpisodes: [{ episodeId: 'ep1', passed: true, verdictViolations: 0, latencyMs: 110 }],
+        episodes: REPLAY_EPISODES, runEpisode: candidateHelps,
       })
       assert.equal(passRes.promoted, true)
       assert.equal(passRes.status, 'promoted')
@@ -754,7 +764,8 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
           sensitivity: 'normal',
           payload: {
             patternSlug: 'shell-ops',
-            satisfied: true,
+            completed: true,
+            verdict: 'verified',
             steps: ['Run shell command', 'Inspect output'],
             toolsUsed: ['shell', 'bash'],
           },
@@ -797,15 +808,16 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
         slug: 'valid-eval-skill',
         candidatePath: validCand,
         targetPath: join(prodDir, 'valid-eval-skill', 'SKILL.md'),
-        baselineEpisodes: [{ episodeId: 'ep1', passed: true, verdictViolations: 0, latencyMs: 100 }],
-        candidateEpisodes: [{ episodeId: 'ep1', passed: true, verdictViolations: 0, latencyMs: 105 }],
+        episodes: REPLAY_EPISODES, runEpisode: candidateHelps,
       })
       assert.equal(validGate.promoted, true)
-      const hasEvalRuns = Boolean(store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='eval_runs'").get())
-      const persistedEvalCount = hasEvalRuns
-        ? Number((store.rawDb.prepare("SELECT COUNT(*) AS cnt FROM eval_runs WHERE kind = 'skill_promote_replay'").get() as { cnt: number }).cnt)
-        : Number((store.rawDb.prepare("SELECT COUNT(*) AS cnt FROM pack_kv_state WHERE pack_id = 'eval'").get() as { cnt: number }).cnt)
-      assert.ok(persistedEvalCount >= 1, 'EvalHarnessV3 skill replay gate must persist eval result in SQLite')
+      assert.equal(validGate.replayGate?.wins, 6)
+      assert.equal(validGate.replayGate?.sprt?.decision, 'accept')
+      const persisted = store.rawDb.prepare(
+        "SELECT payload_json FROM learning_proposals WHERE owner = ? AND kind = 'skill_promote' AND scope_key = ?",
+      ).get('owner', 'skill:valid-eval-skill') as { payload_json?: string } | undefined
+      assert.ok(persisted?.payload_json, 'skill gate decision must persist for inspection')
+      assert.equal(JSON.parse(persisted.payload_json).gateStatus, 'promoted')
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
