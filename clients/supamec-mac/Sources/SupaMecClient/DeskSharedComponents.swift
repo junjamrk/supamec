@@ -51,7 +51,7 @@ enum DeskDrawerContent: Equatable {
   case driftQuote(OutboundDriftWarning, episodeId: String)
 }
 
-/// Pure SwiftUI Chief's Desk (default main stage inside SupaMec Core), embedding Queue & Spatial Canvas.
+/// Pure SwiftUI Chief's Desk (default main stage inside SupaMec), embedding Queue & Spatial Canvas.
 
 struct DeskRefButtonStyle: ViewModifier {
   func body(content: Content) -> some View {
@@ -70,6 +70,23 @@ struct DeskPillStyle: ViewModifier {
   }
 }
 
+/// Toggles the UI language between zh and en (writes `desktop.language`, shared with Settings).
+struct DeskLanguageButton: View {
+  @AppStorage(L10n.languageKey) private var appLanguage: String = "system"
+  var body: some View {
+    Button {
+      appLanguage = L10n.isEnglish(language: appLanguage) ? "zh" : "en"
+    } label: {
+      Text(L10n.isEnglish(language: appLanguage) ? "中文" : "EN")
+        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 10).frame(height: 30)
+        .background(Color(rgb: 0xf4f4f4), in: Capsule())
+    }
+    .help(L10n.isEnglish(language: appLanguage) ? "切换为简体中文" : "Switch to English")
+  }
+}
+
 struct DeskStopButton: View {
   @ObservedObject var desk: DeskStore
   var body: some View {
@@ -78,12 +95,12 @@ struct DeskStopButton: View {
     } label: {
       HStack(spacing: 5) {
         Circle().fill(desk.frozen ? .white : Color(rgb: 0xc0352b)).frame(width: 7, height: 7)
-        Text(desk.frozen ? "已冻结" : "Stop").font(Theme.font(12, .semibold))
+        Text(desk.frozen ? L10n.text("已暂停", "Paused") : L10n.text("暂停自动", "Pause")).font(Theme.font(12, .semibold))
       }
       .foregroundStyle(desk.frozen ? .white : Theme.ink)
       .padding(.horizontal, 12).frame(height: 30)
       .background(desk.frozen ? Color(rgb: 0xc0352b) : Color(rgb: 0xf4f4f4), in: Capsule())
-    }.help("紧急冻结全部待发外发意图")
+    }.help(L10n.text("暂停全部待发送回复", "Pause all outbound replies"))
   }
 }
 
@@ -104,10 +121,10 @@ struct DeskFrozenBanner: View {
   @ObservedObject var desk: DeskStore
   var body: some View {
     HStack {
-      Text("外发门禁已由 Stop 冻结。全部 5 秒缓冲队列已取消，仅保留只读查证、本地执行与改稿。")
+      Text(L10n.text("已暂停自动发送。5 秒倒计时队列已取消，仅保留只读核查、本地执行与改稿。", "Outbound sending paused. Countdown queues cancelled; read-only checks and draft editing remain active."))
         .font(Theme.font(12, .medium)).foregroundStyle(Color(rgb: 0xc0352b))
       Spacer()
-      Button("恢复放行") { desk.setFrozen(false) }
+      Button(L10n.text("恢复发送", "Resume")) { desk.setFrozen(false) }
         .font(Theme.font(12, .semibold)).foregroundStyle(Color(rgb: 0xc0352b))
         .padding(.horizontal, 11).frame(height: 24)
         .overlay(Capsule().stroke(Color(rgb: 0xc0352b), lineWidth: 1))
@@ -134,7 +151,7 @@ struct DeskRedLineApprovalBanner: View {
           .font(Theme.font(11.5, .medium)).foregroundStyle(Theme.muted)
           .padding(.horizontal, 10).frame(height: 24)
           .background(.white, in: Capsule())
-        Button("确认红线并签发") {
+        Button(L10n.text("确认并发送", "Confirm & Send")) {
           Task { await desk.confirmPendingRedLineApproval() }
         }
         .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)

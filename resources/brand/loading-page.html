@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SupaMec · 本机三平面冷启动与骨架同构页 (Loading Page)</title>
+  <title>SupaMec · Mec 工作台冷启动页 (Loading Page)</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg" />
   <link rel="stylesheet" href="./motion.css" />
   <style>
@@ -343,7 +343,7 @@
     <main class="boot-stage">
       <header class="stage-topbar">
         <div style="display:flex;align-items:center;gap:10px">
-          <strong style="font-size:18px;letter-spacing:-0.02em">幕僚台 · SupaMec Core</strong>
+          <strong style="font-size:18px;letter-spacing:-0.02em">Mec · SupaMec 工作台</strong>
           <span style="font-size:12px;color:var(--mec-muted);font-family:ui-monospace,monospace">GET /api/health → /api/super-agent/bootstrap → SSE /api/events</span>
         </div>
         <button id="btn-replay" style="padding:6px 14px;border-radius:999px;border:1.5px solid var(--mec-ink);background:var(--mec-creme);font-size:12px;font-weight:700;cursor:pointer">重播握手序列</button>
@@ -356,24 +356,24 @@
           <div class="plane-steps">
             <div id="step-a" class="plane-chip active">
               <div class="plane-chip-head">
-                <span>PLANE A · 感知漏斗</span>
+                <span>MODULE A · 智能过滤</span>
                 <span id="badge-a" style="color:var(--mec-mint-deep)">SYNCING</span>
               </div>
-              <div class="plane-chip-desc">L0 环缓 → L3 决策卡与 SoR 核验</div>
+              <div class="plane-chip-desc">自动降噪 → 重点待办与系统状态同步</div>
             </div>
             <div id="step-b" class="plane-chip">
               <div class="plane-chip-head">
-                <span>PLANE B · 双脑记忆</span>
+                <span>MODULE B · 偏好记忆</span>
                 <span id="badge-b" style="color:var(--mec-muted)">WAITING</span>
               </div>
-              <div class="plane-chip-desc">Work / Private (L4) 无向量 SQLite+Git</div>
+              <div class="plane-chip-desc">工作 / 私密上下文隔离 · 本地 SQLite+Git</div>
             </div>
             <div id="step-c" class="plane-chip">
               <div class="plane-chip-head">
-                <span>PLANE C · 沙箱运行时</span>
+                <span>MODULE C · 沙箱环境</span>
                 <span id="badge-c" style="color:var(--mec-muted)">WAITING</span>
               </div>
-              <div class="plane-chip-desc">Seatbelt 门禁 · Codex / Claude / Manus</div>
+              <div class="plane-chip-desc">Seatbelt 隔离 · Codex / Claude / Manus</div>
             </div>
           </div>
 
@@ -391,10 +391,10 @@
 
   <script>
     const stages = [
-      { pct: 28, text: 'Salut, mec — 正在连接本机 Core 守护进程 (127.0.0.1:8766)…', a: 'SYNCING', b: 'WAITING', c: 'WAITING' },
-      { pct: 58, text: 'Plane A 就绪 · 正在挂载无向量双脑记忆快照 (~/.supamec/Memory.md)…', a: 'READY ✓', b: 'MOUNTING', c: 'WAITING', codex: true },
-      { pct: 86, text: 'Plane B 就绪 · 正在探测 Seatbelt 沙箱门禁与 Petits Mecs 运行时槽…', a: 'READY ✓', b: 'LOCKED ✓', c: 'PROBING', codex: true, claude: true },
-      { pct: 100, text: '三平面全部就绪 · 实时 SSE /api/events 已挂载！', a: 'READY ✓', b: 'LOCKED ✓', c: 'ARMED ✓', codex: true, claude: true, open: true, done: true }
+      { pct: 28, text: 'Salut, mec — 正在连接本机 Core 服务 (127.0.0.1:8766)…', a: 'SYNCING', b: 'WAITING', c: 'WAITING' },
+      { pct: 58, text: '智能过滤就绪 · 正在加载本地偏好记忆快照 (~/.supamec/Memory.md)…', a: 'READY ✓', b: 'MOUNTING', c: 'WAITING', codex: true },
+      { pct: 86, text: '偏好记忆就绪 · 正在探测 Seatbelt 隔离环境与 CLI 运行槽…', a: 'READY ✓', b: 'LOCKED ✓', c: 'PROBING', codex: true, claude: true },
+      { pct: 100, text: '全部服务就绪 · 实时消息流已连接！', a: 'READY ✓', b: 'LOCKED ✓', c: 'ARMED ✓', codex: true, claude: true, open: true, done: true }
     ];
     let timers = [];
     function runSequence() {

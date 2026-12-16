@@ -28,7 +28,7 @@ final class CoreHostWorkspace {
     let workers = DeskWorker.allCases.map { Identity(label: $0.name, icon: $0.assetName) }
     self.init(reader: CoreInbox(client: api), demo: DemoData(chats: [], messages: [], identities: [owner] + workers), profile: temporary ? nil : profile)
     if defaults.object(forKey: "v2.showPersonalReminders") as? Bool ?? (store.selected == nil) {
-      let showLedger = defaults.object(forKey: "v2.showPersonalLedger") as? Bool ?? true
+      let showLedger = defaults.object(forKey: "v2.showPersonalLedger") as? Bool ?? false
       store.openReminders(persist:false,ledger:showLedger)
     }
     installAccountFeed(AccountChatFeed(client:api))

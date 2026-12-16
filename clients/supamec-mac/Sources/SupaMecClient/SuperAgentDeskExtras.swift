@@ -57,8 +57,8 @@ public struct SuperAgentDispatchModal: View {
             .background(Color(rgb: 0xfdece8), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         VStack(alignment: .leading, spacing: 2) {
-          Text("派发事态到 Core Harness 运行时").font(Theme.font(16, .bold))
-          Text("直接通过 Core /api/harness/runs 创建真实执行会话与 Worktree 隔离工作区")
+          Text(L10n.text("派发事项到 CLI 运行环境", "Dispatch Task to CLI Runtime")).font(Theme.font(16, .bold))
+          Text(L10n.text("通过 Core 创建执行会话与 Worktree 隔离工作区", "Creates a Core run with an isolated worktree"))
             .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
         }
         Spacer()

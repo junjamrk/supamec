@@ -1,13 +1,15 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { RemoteDevice } from './devices.ts'
 import { remoteRouteAllowed } from './route-policy.ts'
+import { serveStatic, type StaticSite } from './static-site.ts'
 
 /**
  * The remote-access listener. It runs on its own loopback port, which `tailscale serve` publishes on
  * the tailnet. Nothing about a request here is trusted because of where it came from: the loopback
- * peer is just Tailscale's proxy. Every request needs a paired device token; the device's route
+ * peer is just Tailscale's proxy. Every API request needs a paired device token; the device's route
  * policy is checked; then the request is handed to the normal API as the owner, with the device's
- * credentials and every forwarded or identity header removed.
+ * credentials and every forwarded or identity header removed. The mobile companion's static files
+ * are the one exception: they carry no data, so a phone can open `/mobile` before it holds a token.
  */
 
 export type RemoteDispatch = (req: IncomingMessage, res: ServerResponse) => void
@@ -19,6 +21,10 @@ export interface RemoteGatewayOptions {
   ownerToken: string
   dispatch: RemoteDispatch
   nowMs: () => number
+  /** Static files served without a token (the mobile companion). */
+  site?: StaticSite | null
+  /** This listener's own public origin; the companion's same-origin requests carry it. */
+  selfOrigin?: () => string | null
 }
 
 const REMOTE_DEVICE = Symbol('supamec.remoteDevice')
@@ -122,8 +128,18 @@ export class RemoteGateway {
 
   private handle(req: IncomingMessage, res: ServerResponse): void {
     const method = (req.method ?? 'GET').toUpperCase()
+    let pathname: string
+    try {
+      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+    } catch {
+      return refuse(res, 400, 'Invalid path', 'invalid_path')
+    }
+    if (!pathname.startsWith('/api/')) {
+      if (this.opts.site && serveStatic(req, res, this.opts.site, pathname)) return
+      return refuse(res, 404, 'Not found', 'not_found')
+    }
     const origin = header(req, 'origin')
-    if (origin) {
+    if (origin && origin !== this.opts.selfOrigin?.()) {
       if (!this.opts.allowedOrigins.includes(origin)) return refuse(res, 403, 'Origin not allowed', 'origin_not_allowed')
       res.setHeader('Access-Control-Allow-Origin', origin)
       res.setHeader('Vary', 'Origin')
@@ -150,7 +166,7 @@ export class RemoteGateway {
     this.limiter.succeed(client)
     let path: string[]
     try {
-      path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname.split('/').map(decodeURIComponent)
+      path = pathname.split('/').map(decodeURIComponent)
     } catch {
       return refuse(res, 400, 'Invalid path', 'invalid_path')
     }

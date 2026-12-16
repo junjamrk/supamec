@@ -156,11 +156,11 @@ public struct PersonalAgentChatView: View {
           .buttonStyle(.plain)
           .help("点击自定义 \(memory.profile.assistantName) 的形象与角色")
         }
-        Text(verbatim: "\(memory.profile.assistantRole) · 主动汇报、重点拍板与全局对话统管")
+        Text(verbatim: "\(L10n.normalizeLegacyChinese(memory.profile.assistantRole)) · " + L10n.text("重点汇总、草稿核对与随时对话", "Briefings, reply drafts & direct chat"))
           .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
       }
       Spacer()
-      Button("大脑与技能") {
+      Button(L10n.text("记忆与技能", "Memory & Skills")) {
         superAgent.openMe(section: .memory)
       }.modifier(DeskPillStyle())
       Button {
@@ -181,10 +181,11 @@ public struct PersonalAgentChatView: View {
           selectedSlot = first.slot
           paperOpen = true
         } label: {
-          Text("展开最新日刊").font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          Text(L10n.text("查看今日简报", "Daily Digest")).font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
             .padding(.horizontal, 12).frame(height: 30).background(Theme.purple, in: Capsule())
         }
       }
+      DeskLanguageButton()
       DeskStopButton(desk: desk)
       DeskPrivacyButton(desk: desk)
     }
@@ -221,7 +222,7 @@ public struct PersonalAgentChatView: View {
       hudChip(dot: Theme.green, text: "双脑记忆：Work \(memCount) 条 · L4 锁定")
       Spacer(minLength: 4)
       if desk.pendingCount > 0 {
-        Button("去幕僚台看全量队列 (\(desk.pendingCount)) →") {
+        Button(L10n.text("去待办查看全部 (\(desk.pendingCount)) →", "Open all tasks (\(desk.pendingCount)) →")) {
           onOpenDesk(nil, .queue)
         }
         .font(Theme.font(11.5, .semibold))
@@ -252,7 +253,7 @@ public struct PersonalAgentChatView: View {
       let fading = desk.fadingOutIds.contains(top.id)
       VStack(alignment: .leading, spacing: 9) {
         HStack(spacing: 6) {
-          Badge(text: "头号待拍板 #01", foreground: Theme.agent, background: Theme.purple)
+          Badge(text: L10n.text("最优先待处理 #01", "Top priority #01"), foreground: Theme.agent, background: Theme.purple)
           Text(verbatim: top.title).font(Theme.font(14, .bold)).lineLimit(1)
           Spacer()
           if let badgeLabel = DeskSurfaceBadgeFormatter.verificationLabel(top.verificationBadge) {
@@ -272,7 +273,7 @@ public struct PersonalAgentChatView: View {
           .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
           .padding(.horizontal, 12).frame(height: 28)
           .background(Theme.purple, in: Capsule())
-          Button("原地审稿与签发 →") {
+          Button(L10n.text("核对草稿并发送 →", "Review & send →")) {
             onOpenDesk(top.id, .queue)
           }
           .font(Theme.font(12, .semibold)).foregroundStyle(.white)
@@ -395,26 +396,26 @@ public struct PersonalAgentChatView: View {
     let stamp = window.stamp(window.slot, english: english)
     let completedCount = window.items.filter { $0.group == "completed" }.count
     let headline = completedCount > 0
-      ? "本窗口 \(completedCount) 项自动完结，当前 \(desk.pendingCount) 项待我拍板"
-      : "本窗口记录 \(window.items.count) 项变化，当前 \(desk.pendingCount) 项待我拍板"
+      ? L10n.text("本时段 \(completedCount) 项自动完成，当前 \(desk.pendingCount) 项待处理", "\(completedCount) completed automatically · \(desk.pendingCount) open tasks")
+      : L10n.text("本时段记录 \(window.items.count) 项更新，当前 \(desk.pendingCount) 项待处理", "\(window.items.count) updates in this window · \(desk.pendingCount) open tasks")
 
     return HStack(alignment: .top, spacing: 11) {
       SuperAssistantAvatarView(store: superAgent, size: 34)
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 7) {
           Text(verbatim: memory.profile.assistantName).font(Theme.font(13, .semibold))
-          Badge(text: "刊物", foreground: Theme.agent, background: Theme.purple)
-          Text(verbatim: "实时封版 · \(stamp)").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+          Badge(text: L10n.text("简报", "Digest"), foreground: Theme.agent, background: Theme.purple)
+          Text(verbatim: stamp).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
         }
         VStack(alignment: .leading, spacing: 12) {
           HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-              Text(verbatim: "个人日刊 · 本期简报（\(stamp)）\(read ? " · 已阅" : "")")
+              Text(verbatim: L10n.text("每日简报（\(stamp)）\(read ? " · 已读" : "")", "Daily Digest (\(stamp))\(read ? " · Read" : "")"))
                 .font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
               Text(verbatim: headline)
                 .font(.system(size: 18, weight: .semibold, design: .serif))
                 .fixedSize(horizontal: false, vertical: true)
-              Text(verbatim: "窗口 \(window.stamp(window.since, english: english)) 至 \(window.stamp(window.cut, english: english)) · 变化 \(window.items.count) 项")
+              Text(verbatim: L10n.text("时段 \(window.stamp(window.since, english: english)) 至 \(window.stamp(window.cut, english: english)) · 更新 \(window.items.count) 项", "Window \(window.stamp(window.since, english: english)) – \(window.stamp(window.cut, english: english)) · \(window.items.count) updates"))
                 .font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
             Spacer(minLength: 8)
@@ -426,10 +427,10 @@ public struct PersonalAgentChatView: View {
               selectedSlot = window.slot
               paperOpen = true
             } label: {
-              Text("展开阅读完整刊物").font(Theme.font(12, .semibold)).foregroundStyle(.white)
+              Text(L10n.text("阅读完整简报", "Open Full Digest")).font(Theme.font(12, .semibold)).foregroundStyle(.white)
                 .padding(.horizontal, 14).frame(height: 29).background(Theme.ink, in: Capsule())
             }
-            Button("去幕僚台拍板") { onOpenDesk(nil, .queue) }.modifier(DeskPillStyle())
+            Button(L10n.text("去待办处理", "Go to Tasks")) { onOpenDesk(nil, .queue) }.modifier(DeskPillStyle())
           }
         }
         .padding(16).frame(maxWidth: 560, alignment: .leading)
@@ -462,7 +463,7 @@ public struct PersonalAgentChatView: View {
               Button {
                 onOpenDesk(ep.id, .queue)
               } label: {
-                Text("在幕僚台处理 →").font(Theme.font(12, .semibold)).foregroundStyle(.white)
+                Text(L10n.text("去待办处理 →", "Open in Tasks →")).font(Theme.font(12, .semibold)).foregroundStyle(.white)
                   .padding(.horizontal, 12).frame(height: 27).background(Theme.agent, in: Capsule())
               }
             }

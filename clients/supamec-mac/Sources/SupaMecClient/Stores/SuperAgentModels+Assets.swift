@@ -30,24 +30,24 @@ public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
   public var id: String { rawValue }
   public var title: String {
     switch self {
-    case .clues: return "线索"
-    case .preferences: return "偏好"
-    case .pages: return "活页面与文件"
-    case .routines: return "自动化"
-    case .skills: return "技能与 Agent"
-    case .connectors: return "连接器"
-    case .memory: return "记忆与知识"
+    case .clues: return L10n.text("线索", "Clues")
+    case .preferences: return L10n.text("偏好", "Preferences")
+    case .pages: return L10n.text("追踪页与文件", "Pages & Files")
+    case .routines: return L10n.text("自动化", "Routines")
+    case .skills: return L10n.text("技能与 Agent", "Skills & Agents")
+    case .connectors: return L10n.text("连接器", "Connectors")
+    case .memory: return L10n.text("记忆与知识", "Memory & Knowledge")
     }
   }
   public var subtitle: String {
     switch self {
-    case .clues: return "Clues · 证据 · 关联"
-    case .preferences: return "风格 · 起草 · 关注"
+    case .clues: return L10n.text("线索 · 证据 · 关联", "Clues · Evidence · Links")
+    case .preferences: return L10n.text("风格 · 起草 · 关注", "Style · Drafting · Attention")
     case .pages: return "Pages · Files"
-    case .routines: return "定时 · 事件 · 规则"
-    case .skills: return "SKILL.md · 蓝图"
-    case .connectors: return "应用市场 · 权限"
-    case .memory: return "画像 · .md · 口径"
+    case .routines: return L10n.text("定时 · 事件 · 过滤", "Schedule · Events · Rules")
+    case .skills: return L10n.text("SKILL.md · 模板", "SKILL.md · Specs")
+    case .connectors: return L10n.text("应用市场 · 权限", "Market · Access")
+    case .memory: return L10n.text("画像 · .md · 约定", "Profile · .md · Conventions")
     }
   }
   public var sfSymbol: String {
@@ -68,12 +68,12 @@ public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
   public var id: String { rawValue }
   public var label: String {
     switch self {
-    case .general: return "通用"
-    case .appearance: return "外观"
+    case .general: return L10n.text("通用", "General")
+    case .appearance: return L10n.text("外观", "Appearance")
     case .vault: return "Vault"
-    case .privacy: return "隐私与审计"
-    case .remote: return "远程访问"
-    case .about: return "关于"
+    case .privacy: return L10n.text("隐私与记录", "Privacy & Logs")
+    case .remote: return L10n.text("远程访问", "Remote Access")
+    case .about: return L10n.text("关于", "About")
     }
   }
 }
@@ -81,7 +81,7 @@ public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
 public enum SuperProfileTab: String, CaseIterable, Identifiable, Sendable {
   case me, assistant
   public var id: String { rawValue }
-  public var label: String { self == .me ? "我的资料" : "助手形象" }
+  public var label: String { self == .me ? L10n.text("我的资料", "My Profile") : L10n.text("助手形象", "Assistant") }
 }
 
 // MARK: - Profile & Identity (Identity.md)
@@ -165,7 +165,7 @@ public struct SuperProfile: Codable, Equatable, Sendable {
       avatarPreset: .aurora,
       avatarFileName: nil,
       assistantName: "Mec",
-      assistantRole: "你的超级老兄 · 幕僚长与任务路由器",
+      assistantRole: "你的 Mec",
       assistantAvatarKind: .asset,
       assistantAvatarAsset: "supamec",
       assistantAvatarFileName: nil,
@@ -206,7 +206,7 @@ public enum LivePageKind: String, Codable, Equatable, Sendable {
   case tracker, briefing, report, custom
   public var accentColors: [Color] {
     switch self {
-    case .tracker: return [Color(rgb: 0x5945c6), Color(rgb: 0x9d8cf2)]
+    case .tracker: return [Color(rgb: 0xe04f33), Color(rgb: 0xeaa825)]
     case .briefing: return [Color(rgb: 0x17634e), Color(rgb: 0x54a88d)]
     case .report: return [Color(rgb: 0xd4892a), Color(rgb: 0xf0b86b)]
     case .custom: return [Color(rgb: 0x3b5f8a), Color(rgb: 0x7da1cf)]
@@ -214,7 +214,7 @@ public enum LivePageKind: String, Codable, Equatable, Sendable {
   }
   public var dotColor: Color {
     switch self {
-    case .tracker: return Color(rgb: 0x5945c6)
+    case .tracker: return Color(rgb: 0xe04f33)
     case .briefing: return Color(rgb: 0x17634e)
     case .report: return Color(rgb: 0xd4892a)
     case .custom: return Color(rgb: 0x3b5f8a)

@@ -277,7 +277,7 @@ private struct ShimmerProgressBar: View {
   var body: some View {
     GeometryReader { geo in
       ZStack(alignment: .leading) {
-        Capsule().fill(Color(rgb: 0xefebff))
+        Capsule().fill(Color(rgb: 0xfdece8))
         Capsule()
           .fill(LinearGradient(colors: [Theme.agent.opacity(0.25), Theme.agent, Theme.agent.opacity(0.25)], startPoint: .leading, endPoint: .trailing))
           .frame(width: geo.size.width * 0.42)

@@ -399,7 +399,7 @@ public struct SuperAgentSidebarSessions: View {
       .padding(.horizontal, 10)
       .padding(.vertical, 7)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(selected ? Color.black.opacity(0.065) : Color(rgb: 0xf8f6fe).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .background(selected ? Color.black.opacity(0.065) : Color(rgb: 0xfffaf4).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(selected ? Theme.ink.opacity(0.2) : Theme.agent.opacity(0.14), lineWidth: 1))
       .contentShape(Rectangle())
     }

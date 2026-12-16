@@ -245,7 +245,7 @@ public struct PersonalReminderConversation: View {
           fact(t("判断时间", "Decision time"), time(decision.asOf))
           fact(t("下次核验", "Next check"), decision.nextCheckAt.map(time) ?? t("未安排", "Unscheduled"))
           Divider()
-          references(t("来源证据", "Evidence"), decision.evidenceRefs)
+          references(t("原文与来源", "Original Sources"), decision.evidenceRefs)
           references(t("知识版本", "Knowledge revisions"), decision.knowledgeRefs, openKnowledge: true)
         }
       }.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 18)

@@ -126,7 +126,7 @@ public struct PolicyDialChosenInt: Codable, Equatable, Sendable {
     case 0: return "静默 (0)"
     case 1: return "直达确认 (1)"
     case 2: return "主动拟稿 (2)"
-    case 3: return "有证据可答 (3)"
+    case 3: return "有来源可答 (3)"
     case 4: return "主动预调研 (4)"
     default: return "\(value)"
     }

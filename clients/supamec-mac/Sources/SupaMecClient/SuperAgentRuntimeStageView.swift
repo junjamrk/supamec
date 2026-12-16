@@ -65,7 +65,7 @@ public struct SuperAgentRuntimeStageView: View {
       } else {
         VStack(spacing: 10) {
           Text("未找到该运行时槽").font(Theme.font(15, .bold))
-          Button("返回幕僚台", action: onBackToDesk).modifier(DeskPillStyle())
+          Button(L10n.text("返回待办", "Back to Tasks"), action: onBackToDesk).modifier(DeskPillStyle())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
@@ -220,7 +220,7 @@ public struct SuperAgentRuntimeStageView: View {
         .background(Color.black.opacity(0.06), in: Capsule())
 
         Picker("", selection: $selectedEpisodeId) {
-          Text("不挂载（直连排错，不注入业务知识）").tag("")
+          Text(L10n.text("不关联（独立排错，不注入业务约定）", "Standalone (no linked task)")).tag("")
           ForEach(desk.episodes.prefix(8)) { ep in
             Text(verbatim: ep.title).tag(ep.id)
           }

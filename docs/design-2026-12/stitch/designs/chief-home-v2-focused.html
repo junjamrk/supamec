@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><meta content="web_dashboard" name="shell-type"/><link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@100..900&display=swap" rel="stylesheet"/><style>@layer base{html,body{margin:0;padding:0;}body{overscroll-behavior:none;}main>:first-child{margin-top:0!important;}main>:last-child{margin-bottom:0!important;}}::-webkit-scrollbar{display:none;}</style><script src="https://cdn.tailwindcss.com"></script><script id="tailwind-config">tailwind.config = { darkMode: "class", theme: { extend: { "colors": { "surface-container-high": "#282a2b", "on-secondary-fixed": "#1a1b21", "on-surface-variant": "#c8c5ca", "outline": "#919095", "secondary-fixed-dim": "#c6c6cd", "on-error-container": "#ffdad6", "primary-fixed": "#e5e1e4", "calibrated-mint": "#2DD4BF", "surface-container-highest": "#333536", "secondary": "#c6c6cd", "surface-tint": "#c8c6c8", "inverse-surface": "#e2e2e3", "on-primary-container": "#7a787b", "on-secondary": "#2e3036", "on-primary": "#313032", "surface-bright": "#38393a", "on-tertiary-container": "#777882", "muted-vermilion": "#DC2626", "obsidian-canvas": "#09090B", "background": "#121415", "frosted-carbon": "#111215", "slate-pill": "#16181D", "surface": "#121415", "primary-container": "#09090b", "tertiary-container": "#070910", "on-primary-fixed-variant": "#474649", "on-secondary-fixed-variant": "#45474c", "chalk-ink": "#F4F4F5", "surface-container-lowest": "#0c0e0f", "on-primary-fixed": "#1c1b1d", "outline-variant": "#47464a", "primary": "#c8c6c8", "tertiary-fixed-dim": "#c5c6d1", "secondary-fixed": "#e2e2e9", "secondary-container": "#47494f", "tertiary-fixed": "#e1e2ed", "on-secondary-container": "#b7b8bf", "surface-container-low": "#1a1c1d", "inverse-primary": "#5f5e60", "on-background": "#e2e2e3", "surface-variant": "#333536", "surface-dim": "#121415", "inverse-on-surface": "#2f3132", "primary-fixed-dim": "#c8c6c8", "error-container": "#93000a", "on-tertiary-fixed-variant": "#45464f", "on-tertiary-fixed": "#191b23", "on-error": "#690005", "on-tertiary": "#2e3038", "muted-pewter": "#8A8F9E", "graphite-hover": "#1E2028", "error": "#ffb4ab", "on-surface": "#e2e2e3", "surface-container": "#1e2021", "tertiary": "#c5c6d1", "safety-amber": "#D97706" }, "borderRadius": { "DEFAULT": "0.125rem", "lg": "0.25rem", "xl": "0.5rem", "full": "0.75rem" }, "spacing": { "space-sm": "8px", "space-xl": "32px", "space-md": "16px", "gutter": "16px", "space-xs": "4px", "margin": "24px", "space-lg": "24px" }, "fontFamily": { "headline-md": ["Geist"], "body-sm": ["Geist"], "headline-sm": ["Geist"], "label-md": ["Geist"], "mono-md": ["JetBrains Mono"], "body-lg": ["Geist"], "body-md": ["Geist"], "mono-sm": ["JetBrains Mono"], "headline-lg": ["Geist"] }, "fontSize": { "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.015em", "fontWeight": "500" }], "body-sm": ["13px", { "lineHeight": "1.5", "fontWeight": "400" }], "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.015em", "fontWeight": "500" }], "label-md": ["13px", { "lineHeight": "16px", "fontWeight": "500" }], "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }], "body-lg": ["15px", { "lineHeight": "1.6", "fontWeight": "400" }], "body-md": ["14px", { "lineHeight": "1.6", "fontWeight": "400" }], "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }], "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.015em", "fontWeight": "500" }] } } } };</script></head><body class="bg-obsidian-canvas font-body-md text-on-surface antialiased select-none"><aside class="fixed left-0 top-0 h-full w-[236px] bg-frosted-carbon/90 backdrop-blur-xl z-50 flex flex-col justify-between shadow-[0_1px_8px_rgba(0,0,0,0.04)]"><div class="flex flex-col h-full"><div class="h-[32px] px-space-md flex items-center gap-2 drag"><div class="w-3 h-3 rounded-full bg-[#FF5F56]"></div><div class="w-3 h-3 rounded-full bg-[#FFBD2E]"></div><div class="w-3 h-3 rounded-full bg-[#27C93F]"></div><span class="ml-2 font-mono-sm text-muted-pewter tracking-wider uppercase text-[10px]">SupaMec // OS</span></div><div class="px-space-md py-space-sm"><div class="flex items-center gap-space-xs px-2.5 py-1.5 rounded-lg bg-graphite-hover text-muted-pewter"><span class="material-symbols-outlined text-[16px]">search</span><input class="w-full bg-transparent font-body-sm text-chalk-ink placeholder:text-muted-pewter outline-none text-[12px]" placeholder="检索会话与信源..." type="text"/><span class="font-mono-sm text-[10px] text-muted-pewter">⌘K</span></div></div><div class="flex-1 overflow-y-auto px-space-xs space-y-space-md mt-space-xs"><div class="space-y-space-xs"><div class="px-3 flex items-center justify-between"><span class="font-mono-sm text-[11px] font-medium text-muted-pewter tracking-wider">重点盯防</span><span class="font-mono-sm text-[10px] text-muted-pewter/60">1</span></div><nav class="space-y-0.5" data-active-classes="bg-graphite-hover text-chalk-ink font-medium"><a class="flex items-center justify-between px-3 py-1.5 rounded-lg text-on-surface-variant hover:bg-graphite-hover hover:text-on-surface transition-colors" data-path="focus-channel-stream" href="#"><div class="flex items-center gap-2 truncate"><span class="material-symbols-outlined text-[15px] text-muted-pewter">tag</span><span class="font-body-sm truncate text-[12px]">发布对齐群</span></div><span class="w-1.5 h-1.5 rounded-full bg-calibrated-mint"></span></a></nav></div><div class="space-y-space-xs"><div class="px-3 flex items-center justify-between"><span class="font-mono-sm text-[11px] font-medium text-muted-pewter tracking-wider">近 10 天与我相关</span><span class="font-mono-sm text-[10px] text-muted-pewter/60">4</span></div><nav class="space-y-0.5" data-active-classes="bg-graphite-hover text-chalk-ink font-medium"><a aria-current="page" class="flex items-center justify-between px-3 py-1.5 rounded-lg transition-colors bg-graphite-hover text-chalk-ink font-medium" data-path="twin-stream-kefuxin" href="#"><div class="flex items-center gap-2 truncate"><span class="material-symbols-outlined text-[15px] text-muted-pewter">person</span><span class="font-body-sm truncate text-[12px]">柯富鑫</span></div><span class="font-mono-sm text-[10px] text-calibrated-mint">刚刚</span></a><a class="flex items-center justify-between px-3 py-1.5 rounded-lg text-on-surface-variant hover:bg-graphite-hover hover:text-on-surface transition-colors" data-path="twin-channel-soc" href="#"><div class="flex items-center gap-2 truncate"><span class="material-symbols-outlined text-[15px] text-muted-pewter">tag</span><span class="font-body-sm truncate text-[12px]">息流平台上帝群 SOC</span></div></a><a class="flex items-center justify-between px-3 py-1.5 rounded-lg text-on-surface-variant hover:bg-graphite-hover hover:text-on-surface transition-colors" data-path="twin-channel-sequoia" href="#"><div class="flex items-center gap-2 truncate"><span class="material-symbols-outlined text-[15px] text-muted-pewter">tag</span><span class="font-body-sm truncate text-[12px]">红杉资本董事会</span></div><span class="font-mono-sm text-[10px] px-1 rounded bg-muted-vermilion/20 text-muted-vermilion">@我</span></a><a class="flex items-center justify-between px-3 py-1.5 rounded-lg text-on-surface-variant hover:bg-graphite-hover hover:text-on-surface transition-colors" data-path="twin-stream-chenqiyue" href="#"><div class="flex items-center gap-2 truncate"><span class="material-symbols-outlined text-[15px] text-muted-pewter">person</span><span class="font-body-sm truncate text-[12px]">陈祺悦</span></div><span class="font-mono-sm text-[10px] text-muted-pewter">18m</span></a></nav></div></div><div class="p-space-sm bg-frosted-carbon"><div class="flex items-center justify-between px-2 py-1.5 rounded-lg bg-graphite-hover text-on-surface-variant"><div class="flex items-center gap-2"><span class="w-2 h-2 rounded-full bg-calibrated-mint animate-pulse"></span><span class="font-mono-sm text-[11px] text-chalk-ink">SupaMec 运行中</span></div><span class="font-mono-sm text-[10px] text-muted-pewter">v2.4.8</span></div></div></div></aside><div class="pl-[236px]"><header class="fixed top-0 left-[236px] right-0 h-14 bg-obsidian-canvas/80 backdrop-blur-xl z-40 shadow-[0_1px_8px_rgba(0,0,0,0.04)]"><div class="h-14 w-full px-space-lg flex items-center justify-between"><div class="flex items-center gap-space-lg"><nav class="flex items-center gap-space-md" data-active-classes="text-chalk-ink font-headline-sm"><a aria-current="page" class="flex items-center gap-1.5 transition-colors text-chalk-ink font-headline-sm" data-path="twin-stream-kefuxin" href="#">分身<span class="px-1.5 py-0.2 rounded-full bg-calibrated-mint text-obsidian-canvas font-mono-sm text-[10px] font-semibold">2</span></a><a class="flex items-center gap-1.5 font-headline-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="dev-partner" href="#">研发搭档<span class="px-1.5 py-0.2 rounded-full bg-surface-container-highest text-chalk-ink font-mono-sm text-[10px]">1</span></a><a class="font-headline-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="meeting-advisor" href="#">会议参谋</a><a class="flex items-center gap-1 font-headline-sm text-on-surface-variant hover:text-on-surface transition-colors" data-path="settings" href="#">设置<span class="font-mono-sm text-muted-pewter text-[11px]">⌘,</span></a></nav></div><div class="flex items-center gap-space-md"><button aria-label="切换巡检侧栏" class="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-graphite-hover text-muted-pewter hover:text-chalk-ink transition-colors" type="button"><span class="material-symbols-outlined text-[16px]">dock_to_left</span><span class="font-mono-sm text-[11px]">巡检台</span></button><div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center"><span class="material-symbols-outlined text-on-primary text-[18px]">person</span></div></div></div></header><main class="relative pt-14 bg-obsidian-canvas min-h-screen"><div class="flex flex-col w-full">
+<!-- Sticky Top Bar: Situational Header -->
+<header class="sticky top-0 z-30 w-full bg-obsidian-canvas/90 backdrop-blur-xl border-b border-white/[0.07] px-space-lg py-2.5">
+<div class="max-w-[1120px] mx-auto flex items-center justify-between gap-space-md">
+<!-- Left: Title & Live Stream Status -->
+<div class="flex items-center gap-space-md min-w-0">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[19px] text-calibrated-mint">neurology</span>
+<h1 class="font-headline-sm text-chalk-ink text-[14px] font-medium tracking-tight">分身 · 实时态势中枢</h1>
+</div>
+<div class="hidden sm:flex items-center gap-2 px-2.5 py-1 rounded-full bg-graphite-hover border border-white/[0.06]">
+<span class="relative flex h-2 w-2">
+<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-calibrated-mint opacity-60"></span>
+<span class="relative inline-flex rounded-full h-2 w-2 bg-calibrated-mint"></span>
+</span>
+<span class="font-mono-sm text-[11px] text-muted-pewter tracking-tight">个人实时流在线 · 毫秒级监听</span>
+</div>
+</div>
+<!-- Right: Autonomy Selector & Actions -->
+<div class="flex items-center gap-space-sm shrink-0">
+<!-- Segmented Autonomy Control -->
+<div aria-label="分身自主权配置" class="inline-flex p-0.5 rounded-lg bg-surface-container-low border border-white/[0.07]" role="group">
+<button class="px-2 py-1 rounded-[5px] font-mono-sm text-[11px] text-muted-pewter hover:text-chalk-ink transition-colors" type="button">严管</button>
+<button class="px-2.5 py-1 rounded-[5px] font-mono-sm text-[11px] bg-slate-pill text-calibrated-mint font-medium shadow-sm border border-calibrated-mint/20" type="button">拟稿</button>
+<button class="px-2 py-1 rounded-[5px] font-mono-sm text-[11px] text-muted-pewter hover:text-chalk-ink transition-colors" type="button">托管 auto</button>
+<button class="px-2 py-1 rounded-[5px] font-mono-sm text-[11px] text-muted-pewter hover:text-chalk-ink transition-colors" type="button">全托管</button>
+</div>
+<button class="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-graphite-hover border border-white/[0.07] text-muted-pewter hover:text-chalk-ink hover:border-white/10 transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px]">sync_alt</span>
+<span class="font-body-sm text-[12px]">立即对账</span>
+</button>
+<div class="h-4 w-[1px] bg-white/[0.08] mx-0.5"></div>
+<button aria-label="展开原现场右侧质检面板" class="relative group p-1.5 rounded-lg bg-graphite-hover border border-white/[0.07] text-muted-pewter hover:text-chalk-ink hover:border-calibrated-mint/30 transition-all" title="展开原现场右侧质检面板 ⌘]" type="button">
+<span class="material-symbols-outlined text-[17px]">dock_to_right</span>
+<span class="pointer-events-none absolute right-0 top-full mt-1.5 hidden group-hover:flex items-center gap-1 px-2 py-1 rounded bg-surface-container-high border border-white/10 text-chalk-ink font-mono-sm text-[10px] whitespace-nowrap shadow-xl z-50">
+            展开原现场右侧质检面板 <kbd class="text-muted-pewter font-mono-sm">⌘]</kbd>
+</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Compact Pending Radar Strip (待办雷达) -->
+<section class="w-full px-space-lg pt-3 pb-2 z-20">
+<div class="max-w-[780px] mx-auto">
+<div class="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-slate-pill/90 border border-white/[0.08] shadow-[0_4px_16px_rgba(0,0,0,0.3)] backdrop-blur-md">
+<!-- Radar Label & Targets -->
+<div class="flex items-center gap-2.5 flex-wrap min-w-0">
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="material-symbols-outlined text-[16px] text-calibrated-mint">radar</span>
+<span class="font-mono-sm text-[11px] text-chalk-ink font-medium tracking-wide">待办雷达</span>
+<span class="inline-flex items-center justify-center px-1.5 py-0.2 rounded-full bg-calibrated-mint/15 text-calibrated-mint font-mono-sm text-[10px] font-semibold border border-calibrated-mint/30">2 项待拍板</span>
+</div>
+<div class="h-3 w-[1px] bg-white/[0.1] hidden sm:block"></div>
+<!-- Clickable Jump Pills -->
+<div class="flex items-center gap-1.5">
+<a class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-graphite-hover hover:bg-calibrated-mint/10 border border-white/[0.06] hover:border-calibrated-mint/30 text-on-surface-variant hover:text-calibrated-mint transition-all font-mono-sm text-[11px]" href="#action-item-soc">
+<span class="w-1.5 h-1.5 rounded-full bg-calibrated-mint"></span>
+<span class="truncate max-w-[150px] sm:max-w-[210px]">SOC · 息流平台上帝群</span>
+<span class="text-muted-pewter text-[10px]">2m</span>
+</a>
+<a class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-graphite-hover hover:bg-safety-amber/10 border border-white/[0.06] hover:border-safety-amber/40 text-on-surface-variant hover:text-safety-amber transition-all font-mono-sm text-[11px]" href="#action-item-kfx">
+<span class="w-1.5 h-1.5 rounded-full bg-safety-amber"></span>
+<span class="truncate max-w-[120px]">柯富鑫</span>
+<span class="text-safety-amber/80 text-[10px]">5m</span>
+</a>
+</div>
+</div>
+<!-- Keyboard Navigation Hint -->
+<div class="hidden md:flex items-center gap-1.5 text-muted-pewter font-mono-sm text-[10px] shrink-0 pl-2">
+<kbd class="px-1 py-0.2 bg-graphite-hover border border-white/[0.08] rounded text-[9px] text-chalk-ink">J</kbd>
+<span>/</span>
+<kbd class="px-1 py-0.2 bg-graphite-hover border border-white/[0.08] rounded text-[9px] text-chalk-ink">K</kbd>
+<span class="text-muted-pewter/80">切换</span>
+<span class="mx-0.5">·</span>
+<kbd class="px-1.5 py-0.2 bg-graphite-hover border border-white/[0.08] rounded text-[9px] text-chalk-ink">↵</kbd>
+<span class="text-muted-pewter/80">定位</span>
+</div>
+</div>
+</div>
+</section>
+<!-- Centered Chief Conversational Stream (780px) -->
+<div class="w-full px-space-lg pt-4 pb-32">
+<div class="max-w-[780px] mx-auto space-y-space-lg">
+<!-- Timeline Divider -->
+<div class="flex items-center justify-center gap-3 py-1">
+<div class="h-[1px] flex-1 bg-gradient-to-r from-transparent via-white/[0.08] to-transparent"></div>
+<span class="font-mono-sm text-[10px] tracking-widest text-muted-pewter uppercase">TODAY · 16:35 SITUATIONAL RECON</span>
+<div class="h-[1px] flex-1 bg-gradient-to-r from-transparent via-white/[0.08] to-transparent"></div>
+</div>
+<!-- Right-Aligned User Prompt Bubble -->
+<div class="flex flex-col items-end gap-1.5">
+<div class="max-w-[480px] px-4 py-2.5 rounded-2xl rounded-tr-sm bg-surface-container-high border border-white/[0.08] text-chalk-ink shadow-sm">
+<p class="font-body-md text-[14px] leading-relaxed">现在什么情况？</p>
+</div>
+<div class="flex items-center gap-1.5 pr-1 text-muted-pewter font-mono-sm text-[11px]">
+<span>你</span>
+<span>·</span>
+<span>16:34</span>
+</div>
+</div>
+<!-- Left-Aligned Chief Twin Structured Response -->
+<div class="flex items-start gap-3.5">
+<!-- Chief Twin Avatar -->
+<div class="shrink-0 w-8 h-8 rounded-lg bg-surface-container-low border border-calibrated-mint/30 flex items-center justify-center relative shadow-sm">
+<span class="material-symbols-outlined text-[18px] text-calibrated-mint">smart_toy</span>
+<span class="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-calibrated-mint"></span>
+</div>
+<div class="flex-1 space-y-3 min-w-0">
+<!-- Metadata Line -->
+<div class="flex items-center gap-2 flex-wrap">
+<span class="font-headline-sm text-[13px] font-medium text-chalk-ink">SupaMec Chief Twin</span>
+<span class="px-1.5 py-0.2 rounded bg-surface-container-highest font-mono-sm text-[10px] text-calibrated-mint font-medium border border-calibrated-mint/20">L0 Zero-Token</span>
+<span class="font-mono-sm text-[11px] text-muted-pewter">16:35:02</span>
+</div>
+<!-- Intro Paragraph -->
+<div class="p-3.5 rounded-xl bg-slate-pill/40 border border-white/[0.06] text-on-surface-variant font-body-md text-[13.5px] leading-relaxed">
+            已聚合飞书近 <span class="text-chalk-ink font-medium">10 天</span>与你相关的全部会话、PR/MR 及缺陷流。过滤 <span class="text-chalk-ink font-mono-sm font-medium">14</span> 条纯跟进噪音后，当前态势提炼如下：
+          </div>
+<!-- Structured Items Container -->
+<div class="space-y-4 pt-1">
+<!-- ITEM 1: SOC Feedback & Single-Session Action Card -->
+<article class="p-4 rounded-xl bg-slate-pill/70 border border-white/[0.07] hover:border-white/10 transition-colors space-y-3" id="action-item-soc">
+<!-- Item 1 Headline & Source -->
+<div class="flex items-start justify-between gap-3 flex-wrap">
+<div class="space-y-1">
+<h3 class="font-headline-sm text-[14px] text-chalk-ink font-medium flex items-center gap-1.5">
+<span class="font-mono-sm text-calibrated-mint font-semibold">1.</span>
+<span>息流群反馈停止会话导致云电脑异常离线</span>
+</h3>
+<p class="font-body-sm text-[13px] text-on-surface-variant leading-relaxed">
+                    柯富鑫在群内反馈，在程子洋的 e2e 测试后发起 artifacts review 过程中，停止会话操作会导致宿主云电脑异常断连。已完成与本地代码分支比对。
+                  </p>
+</div>
+</div>
+<!-- Inline Source Citation Chip with Anchored Hover Tooltip -->
+<div class="relative inline-block group">
+<a class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-graphite-hover hover:bg-calibrated-mint/15 border border-white/[0.06] hover:border-calibrated-mint/30 text-calibrated-mint font-mono-sm text-[11px] transition-colors" href="javascript:void(0)">
+<span class="material-symbols-outlined text-[13px]">tag</span>
+<span>息流平台用户上帝群 · 16:34 ↗</span>
+</a>
+<!-- Anchored Floating Hover Preview Tooltip -->
+<div class="absolute left-0 bottom-full mb-2 hidden group-hover:block w-[340px] p-2.5 rounded-lg bg-[#111317] border border-white/10 shadow-[0_12px_28px_rgba(0,0,0,0.6)] backdrop-blur-xl z-40 pointer-events-none transform -translate-y-0.5 transition-all">
+<div class="flex items-start gap-2">
+<span class="material-symbols-outlined text-[14px] text-calibrated-mint shrink-0 mt-0.5">format_quote</span>
+<div class="space-y-1 text-left">
+<p class="font-body-sm text-[11.5px] text-chalk-ink leading-relaxed">
+<span class="font-medium text-calibrated-mint">柯富鑫 · 16:34</span> —「程子洋那个 e2e 报告，进来之后发起 artifacts review」
+                      </p>
+<p class="font-mono-sm text-[10px] text-muted-pewter flex items-center gap-1">
+<span class="material-symbols-outlined text-[11px]">ads_click</span>
+<span>点击右侧高亮原现场消息记录</span>
+</p>
+</div>
+</div>
+</div>
+</div>
+<!-- SINGLE-SESSION ACTION CARD (Strictly Scoped to SOC message #74198203) -->
+<div class="mt-2.5 pt-3 border-t border-white/[0.06] space-y-3">
+<!-- Action Card Header -->
+<div class="flex items-center justify-between flex-wrap gap-2 text-muted-pewter font-mono-sm text-[11px]">
+<div class="flex items-center gap-1.5 text-chalk-ink">
+<span class="material-symbols-outlined text-[14px] text-calibrated-mint">reply</span>
+<span>发至：<span class="text-chalk-ink font-medium">息流平台用户上帝群</span></span>
+<span class="text-muted-pewter/60">#74198203</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="px-1.5 py-0.2 rounded bg-graphite-hover text-muted-pewter text-[10px] border border-white/[0.05]">拟稿保护 (45s 延迟)</span>
+<span class="text-muted-pewter text-[10px]">依据: 工作区分支比对</span>
+</div>
+</div>
+<!-- Draft Textarea Block (Left Accent Bar) -->
+<div class="relative pl-3 border-l-2 border-calibrated-mint bg-obsidian-canvas/60 rounded-r-lg p-2.5 border border-y-white/[0.04] border-r-white/[0.04]">
+<label class="sr-only" for="draft-soc-input">编辑回复拟稿</label>
+<textarea class="w-full bg-transparent font-body-sm text-[13px] text-chalk-ink leading-relaxed resize-none focus:outline-none placeholder:text-muted-pewter selection:bg-calibrated-mint/20" id="draft-soc-input" rows="2">「刚顺着 e2e 报告查了 artifacts review 的停止钩子，确认是销毁会话时误触发了云桌面断连，我拉个分支修一下。」</textarea>
+<div class="flex items-center justify-end gap-1 pt-1 font-mono-sm text-[10px] text-muted-pewter">
+<span>可直接编辑</span>
+<span>·</span>
+<span class="text-calibrated-mint font-medium">49 字</span>
+</div>
+</div>
+<!-- Single-Session Closure Actions -->
+<div class="flex items-center justify-between gap-2 pt-1 flex-wrap">
+<div class="flex items-center gap-1.5">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-calibrated-mint hover:bg-calibrated-mint/90 text-obsidian-canvas font-headline-sm text-[12px] font-semibold tracking-tight shadow-sm transition-transform active:scale-[0.98]" type="button">
+<span>发出</span>
+<kbd class="font-mono-sm text-[10px] opacity-80">⌘↵</kbd>
+</button>
+<button class="px-2.5 py-1.5 rounded-md bg-graphite-hover hover:bg-surface-container-high border border-white/[0.06] text-on-surface font-body-sm text-[12px] transition-colors" type="button">
+                      改稿
+                    </button>
+</div>
+<div class="flex items-center gap-1.5">
+<button class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-transparent hover:bg-graphite-hover border border-white/[0.06] text-muted-pewter hover:text-chalk-ink font-body-sm text-[12px] transition-colors" type="button">
+<span class="material-symbols-outlined text-[13px]">terminal</span>
+<span>交研发搭档查根因</span>
+</button>
+<button class="px-2 py-1.5 rounded-md bg-transparent hover:bg-graphite-hover text-muted-pewter hover:text-chalk-ink font-body-sm text-[12px] transition-colors" type="button">
+                      归档
+                    </button>
+</div>
+</div>
+</div>
+</article>
+<!-- ITEM 2: Zero-Draft Informational Item (Pure quiet reading rhythm) -->
+<article class="p-4 rounded-xl bg-slate-pill/40 border border-white/[0.05] space-y-2 opacity-90">
+<div class="space-y-1">
+<h3 class="font-headline-sm text-[14px] text-chalk-ink font-medium flex items-center gap-1.5">
+<span class="font-mono-sm text-muted-pewter font-semibold">2.</span>
+<span>红杉资本董事会已同步下午评审纪要，当前无需你表态或回复</span>
+</h3>
+<p class="font-body-sm text-[13px] text-muted-pewter leading-relaxed">
+                  董秘已上传 Q3 技术盘点要点与治理架构决议，仅抄送知悉，无待办行动项。
+                </p>
+</div>
+<!-- Inline Source Citation Chip (No actions, pure read) -->
+<div class="pt-0.5">
+<a class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-graphite-hover border border-white/[0.05] text-muted-pewter hover:text-chalk-ink font-mono-sm text-[11px] transition-colors" href="javascript:void(0)">
+<span class="material-symbols-outlined text-[13px]">folder_shared</span>
+<span>红杉资本董事会 · 16:10 ↗</span>
+</a>
+</div>
+</article>
+<!-- ITEM 3: Decision + Pre-Send Collision Interception Guard -->
+<article class="p-4 rounded-xl bg-slate-pill/70 border border-white/[0.07] hover:border-white/10 transition-colors space-y-3" id="action-item-kfx">
+<div class="space-y-1">
+<h3 class="font-headline-sm text-[14px] text-chalk-ink font-medium flex items-center gap-1.5">
+<span class="font-mono-sm text-calibrated-mint font-semibold">3.</span>
+<span>柯富鑫私聊确认热修上线窗口</span>
+</h3>
+<p class="font-body-sm text-[13px] text-on-surface-variant leading-relaxed">
+                  柯富鑫询问前述断连修复是跟今晚热修还是随明天中午例行版本发布。
+                </p>
+</div>
+<!-- Inline Source Citation Chip -->
+<div>
+<a class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-graphite-hover hover:bg-calibrated-mint/15 border border-white/[0.06] hover:border-calibrated-mint/30 text-calibrated-mint font-mono-sm text-[11px] transition-colors" href="javascript:void(0)">
+<span class="material-symbols-outlined text-[13px]">person</span>
+<span>柯富鑫 · 20:18 ↗</span>
+</a>
+</div>
+<!-- SINGLE-SESSION DECISION & SAFETY CARD (Scoped to 柯富鑫) -->
+<div class="mt-2.5 pt-3 border-t border-white/[0.06] space-y-3">
+<div class="flex items-center justify-between text-muted-pewter font-mono-sm text-[11px]">
+<span class="text-chalk-ink font-medium flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px] text-safety-amber">call_split</span>
+<span>需要你定排期（点选后生成预览草稿，确认再发）：</span>
+</span>
+<span>私聊会话</span>
+</div>
+<!-- Quick-Select Option Chips -->
+<div class="flex items-center gap-2 flex-wrap">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-calibrated-mint/15 border border-calibrated-mint/40 text-chalk-ink font-body-sm text-[12px] font-medium shadow-sm" type="button">
+<span class="material-symbols-outlined text-[14px] text-calibrated-mint">check</span>
+<span>今天随热修发</span>
+</button>
+<button class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-graphite-hover hover:bg-surface-container-high border border-white/[0.06] text-muted-pewter hover:text-chalk-ink font-body-sm text-[12px] transition-colors" type="button">
+<span>排入明天中午例行版本</span>
+</button>
+</div>
+<!-- Inline Custom Input / Note Field -->
+<div class="bg-obsidian-canvas/60 rounded-lg p-2 border border-white/[0.05]">
+<input class="w-full bg-transparent font-body-sm text-[12.5px] text-chalk-ink placeholder:text-muted-pewter focus:outline-none" placeholder="补充附言或特殊叮嘱 (可选)..." type="text" value="我这边自测用例通过就推过去，辛苦先合入主干"/>
+</div>
+<!-- ACTIVE PRE-SEND COLLISION INTERCEPTION ALERT STRIP (发前实时复核拦截) -->
+<div class="p-3 rounded-lg bg-[#22170d] border border-safety-amber/40 shadow-sm space-y-2">
+<div class="flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[17px] text-safety-amber shrink-0 mt-0.5">shield_with_heart</span>
+<div class="space-y-1">
+<div class="flex items-center gap-2">
+<span class="font-headline-sm text-[12.5px] font-medium text-safety-amber tracking-tight">发前实时复核拦截：最新信源发生碰撞</span>
+<span class="font-mono-sm text-[10px] px-1 py-0.2 rounded bg-safety-amber/20 text-safety-amber font-semibold">10秒前</span>
+</div>
+<p class="font-body-sm text-[12px] text-on-surface-variant leading-relaxed">
+                        检测到会话 10 秒前新增消息「<span class="text-chalk-ink font-medium">柯富鑫：程子洋刚把热修分支建好了</span>」，系统已自动暂停预发送队列，请确认是否根据最新信源改稿。
+                      </p>
+</div>
+</div>
+<!-- Interception Actions -->
+<div class="flex items-center justify-end gap-2 pt-1">
+<button class="px-2.5 py-1 rounded bg-transparent hover:bg-white/[0.05] text-muted-pewter hover:text-chalk-ink font-body-sm text-[11px] transition-colors" type="button">
+                      直接归档
+                    </button>
+<button class="inline-flex items-center gap-1 px-3 py-1 rounded bg-safety-amber/20 hover:bg-safety-amber/30 border border-safety-amber/60 text-chalk-ink font-headline-sm text-[11px] font-medium transition-colors" type="button">
+<span class="material-symbols-outlined text-[13px] text-safety-amber">edit_note</span>
+<span>按新进展改稿</span>
+</button>
+</div>
+</div>
+</div>
+</article>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- Docked Floating Bottom Composer Pill (Max-w-2xl / 720px) -->
+<aside class="fixed bottom-5 left-[236px] right-0 z-40 pointer-events-none px-4 flex justify-center">
+<div class="w-full max-w-[720px] pointer-events-auto rounded-2xl bg-slate-pill/95 border border-white/[0.1] shadow-[0_16px_36px_rgba(0,0,0,0.55),0_1px_0_rgba(255,255,255,0.06)_inset] backdrop-blur-xl p-2.5 transition-all focus-within:border-calibrated-mint/40 focus-within:shadow-[0_16px_40px_rgba(45,212,191,0.08)]">
+<form class="flex items-center gap-2" onsubmit="event.preventDefault();">
+<!-- Whisper Badge / Prefix -->
+<div class="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-graphite-hover border border-white/[0.06] text-calibrated-mint shrink-0">
+<span class="material-symbols-outlined text-[14px]">graphic_eq</span>
+<span class="font-mono-sm text-[11px] font-medium tracking-tight">耳语给分身</span>
+</div>
+<!-- Input Field -->
+<input class="flex-1 bg-transparent font-body-sm text-[13px] text-chalk-ink placeholder:text-muted-pewter/80 focus:outline-none px-1" placeholder="跟分身说… 问进展、定规矩或直接交代任务" type="text"/>
+<!-- Right Controls -->
+<div class="flex items-center gap-1.5 shrink-0">
+<button aria-label="上传附件或代码补丁" class="p-1 rounded-md text-muted-pewter hover:text-chalk-ink hover:bg-graphite-hover transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">attach_file</span>
+</button>
+<button class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-graphite-hover hover:bg-surface-container-high border border-white/[0.08] text-chalk-ink font-headline-sm text-[11px] transition-colors" type="submit">
+<span>发送</span>
+<kbd class="font-mono-sm text-[10px] text-muted-pewter">⌘↵</kbd>
+</button>
+</div>
+</form>
+</div>
+</aside>
+</div>
+<script>
+  (function () {
+    const radarPills = document.querySelectorAll('a[href^="#action-item"]');
+    radarPills.forEach(pill => {
+      pill.addEventListener('click', (e) => {
+        const targetId = pill.getAttribute('href').slice(1);
+        const targetEl = document.getElementById(targetId);
+        if (targetEl) {
+          e.preventDefault();
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          targetEl.classList.add('ring-1', 'ring-calibrated-mint/60');
+          setTimeout(() => {
+            targetEl.classList.remove('ring-1', 'ring-calibrated-mint/60');
+          }, 1500);
+        }
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.key === 'j' || e.key === 'J') {
+        const item = document.getElementById('action-item-soc');
+        if (item) item.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else if (e.key === 'k' || e.key === 'K') {
+        const item = document.getElementById('action-item-kfx');
+        if (item) item.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  })();
+</script></main></div></body></html>

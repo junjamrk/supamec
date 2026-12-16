@@ -717,6 +717,9 @@ struct DreamDiffSheetView: View {
 
       Divider()
 
+      SupaMecGifBannerView(name: "dream-cycle", aspect: 640.0 / 230.0)
+        .frame(maxHeight: 168)
+
       if loadingDiff {
         HStack(spacing: 8) {
           ProgressView().controlSize(.small)

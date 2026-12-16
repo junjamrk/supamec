@@ -71,7 +71,7 @@ public final class ChiefSessionStore: ObservableObject {
     offlineError = nil
 
     guard let client = transport.client else {
-      let offlineMsg = "Core API 离线，无法执行幕僚对话。请检查本机 Core 服务连接后重试。"
+      let offlineMsg = "本机 Core 服务离线，暂时无法发送对话，请检查连接后重试。"
       offlineError = offlineMsg
       messages.append(DeskChiefMessage(
         id: "ca_offline_\(UUID().uuidString.prefix(6))",
@@ -189,14 +189,14 @@ public final class ChiefSessionStore: ObservableObject {
 
         if let idx = messages.firstIndex(where: { $0.id == msgId }) {
           let footer = toolNames.isEmpty ? "" : "\n\n[工具：\(toolNames.joined(separator: " → "))]"
-          messages[idx].text = (accumulated.isEmpty ? "（幕僚未返回文本）" : accumulated) + footer
+          messages[idx].text = (accumulated.isEmpty ? "（助手未返回文本）" : accumulated) + footer
           messages[idx].ref = finalRef
         }
         unread = true
         await onAfterTurnCompleted?()
       }
     } catch {
-      let offlineMsg = "Core API 请求失败，幕僚当前离线：\(error.localizedDescription)"
+      let offlineMsg = "请求失败，本机助手服务当前离线：\(error.localizedDescription)"
       offlineError = offlineMsg
       messages.append(DeskChiefMessage(
         id: "ca_offline_\(UUID().uuidString.prefix(6))",

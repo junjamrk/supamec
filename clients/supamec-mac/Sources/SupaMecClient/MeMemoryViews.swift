@@ -468,7 +468,7 @@ private struct MemoryProseRow: View {
       }
       .padding(.horizontal, 12).padding(.vertical, 9)
       .background(
-        isFlashing ? Color(rgb: 0xefebff) : (hovering ? Color(rgb: 0xf7f7f9) : .clear),
+        isFlashing ? Color(rgb: 0xfdece8) : (hovering ? Color(rgb: 0xf7f7f9) : .clear),
         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
       )
       .onHover { hovering = $0 }

@@ -44,13 +44,26 @@ MEC_CODESIGN_IDENTITY="Developer ID Application: …" MEC_NOTARY_PROFILE=supamec
 
 ## 在手机和网页上访问
 
-远程访问让网页端和手机端通过你自己的 [Tailscale](https://tailscale.com) 网络（tailnet）访问这台 Mac 上的 Core，默认关闭，不会暴露到公网。
+### 本机网页端
+
+网页端在 `clients/supamec-web`，直接读写本机 Core，不另存数据。先启动 Core，再启动网页服务：
+
+```sh
+npm start          # Core，127.0.0.1:8766
+npm run web:dev    # 网页端，http://127.0.0.1:5178
+```
+
+浏览器打开 `http://127.0.0.1:5178` 是桌面工作台，`/mobile` 是手机端预览。网页服务只监听本机回环地址，把 `/core/api/*` 转发给 Core 并在服务端附上 `~/.mec/api-token`，令牌不进入浏览器。`SUPAMEC_CORE_URL` 改 Core 地址（只接受 `127.0.0.1` 或 `localhost`），`SUPAMEC_WEB_PORT` 改端口，`MEC_STATE_DIR` 或 `MEC_CORE_TOKEN` 改令牌来源。
+
+### 手机端
+
+远程访问让手机端通过你自己的 [Tailscale](https://tailscale.com) 网络（tailnet）访问这台 Mac 上的 Core，默认关闭，不会暴露到公网。
 
 1. 在 Mac 上安装并登录 Tailscale，并在 Tailscale 管理后台的 DNS 页开启 HTTPS 证书。
 2. 在应用的「设置 → 远程访问」打开开关。Core 另开一个本机端口（默认 `8767`），用 `tailscale serve` 把它发布为 `https://<机器名>.<tailnet>.ts.net:8767`，只有同一 tailnet 的设备能访问。原有的 `127.0.0.1:8766` 不变。
-3. 点「配对新设备」，在设备上扫码或粘贴地址和令牌。令牌只显示一次，Core 只保存其哈希。
+3. 点「配对新设备」，用手机相机扫码，打开 `https://<机器名>.<tailnet>.ts.net:8767/mobile`。令牌放在链接的 `#token=` 片段里，浏览器不会把片段发给服务器；页面首次打开时把令牌存在手机上并从地址栏抹掉。令牌只显示一次，Core 只保存其哈希。
 
-配对设备可以查看待办、线索与偏好，审批、追问 Agent、一键急停；不能修改模型密钥、连接器、Vault、MCP、插件、自主等级或远程访问本身。在同一页可随时撤销设备，撤销立即生效。连续输错令牌会被限流。网页端需要在 `~/.mec/config.json` 的 `remote.allowedOrigins` 中列出自己的来源（如 `https://app.example.com`）；`remote.enabled` 和 `remote.port` 设定默认值，应用内的开关会覆盖默认值。
+手机端页面由远程访问端口直接提供，静态文件不需要令牌，所有 `/api` 调用都要带设备令牌。配对设备可以查看待办、线索与偏好，审批、追问 Agent、一键急停；不能修改模型密钥、连接器、Vault、MCP、插件、AgentSpec、自主等级或远程访问本身，手机端会隐藏这些操作。在同一页可随时撤销设备，撤销立即生效。连续输错令牌会被限流。手机端与 API 同源，无需额外配置；部署在其他域名的网页端需要在 `~/.mec/config.json` 的 `remote.allowedOrigins` 中列出自己的来源（如 `https://app.example.com`）；`remote.enabled` 和 `remote.port` 设定默认值，应用内的开关会覆盖默认值。
 
 ## 仓库导航
 

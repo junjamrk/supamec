@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Option C: #1 Living Warm-Porcelain Hero Card for Personal Agent (`Mec`) & #2 Calm Secondary Card for `幕僚台`.
+/// Option C: #1 Living Warm-Porcelain Hero Card for Personal Agent (`Mec`) & #2 Calm Secondary Card for `待办 / Tasks`.
 public struct DeskPinnedRow: View {
   public enum Kind { case desk, agent }
   let kind: Kind
@@ -171,7 +171,7 @@ public struct DeskPinnedRow: View {
           .frame(width: 38, height: 38).background(Theme.purple, in: Circle())
         VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
-            Text("幕僚台").font(Theme.font(14, .bold)).lineLimit(1)
+            Text(L10n.text("待办", "Tasks")).font(Theme.font(14, .bold)).lineLimit(1)
             Spacer(minLength: 4)
             if desk.pendingCount > 0 {
               Text(verbatim: "\(desk.pendingCount)").font(Theme.font(11.5, .bold)).foregroundStyle(.white)
@@ -195,11 +195,13 @@ public struct DeskPinnedRow: View {
 
   private var subtitle: String {
     if kind == .desk {
-      return desk.runningCount > 0 ? "\(desk.runningCount) 项备料中 · 全量账本与画布" : "全量事项账本与空间画布"
+      return desk.runningCount > 0
+        ? L10n.text("\(desk.runningCount) 项准备中 · 事项账本与关联看板", "\(desk.runningCount) running · Task ledger & board")
+        : L10n.text("事项账本与关联看板", "Task ledger & dependency board")
     }
     if let stamp = desk.latestBriefingLabel {
-      return "[\(stamp)] · 主动汇报与全局统管"
+      return L10n.text("[\(stamp)] · 重点汇总与随时对话", "[\(stamp)] · Briefings & direct chat")
     }
-    return "你的超级老兄 · 主动汇报与全局统管"
+    return L10n.text("你的 Mec · 重点汇总与随时对话", "Your Mec · Briefings & chat")
   }
 }

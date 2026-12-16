@@ -18,7 +18,7 @@ struct NewspaperSheetView: View {
             Button {
               selectedSlot = w.slot
             } label: {
-              Text(verbatim: "\(w.stamp(w.slot, english: false))\(read ? " · 已阅" : "")")
+              Text(verbatim: "\(w.stamp(w.slot, english: L10n.isEnglish))\(read ? L10n.text(" · 已读", " · Read") : "")")
                 .font(Theme.font(12, .semibold))
                 .foregroundStyle(sel ? .white : Theme.muted)
                 .padding(.horizontal, 12).frame(height: 28)
@@ -37,15 +37,15 @@ struct NewspaperSheetView: View {
             let read = desk.overlay.readIssues.contains(window.slot)
             let completed = window.items.filter { $0.group == "completed" }.count
             let headline = completed > 0
-              ? "本窗口 \(completed) 项自动完结，当前 \(desk.pendingCount) 项待我拍板"
-              : "本窗口记录 \(window.items.count) 项变化，当前 \(desk.pendingCount) 项待我拍板"
+              ? L10n.text("本时段 \(completed) 项自动完成，当前 \(desk.pendingCount) 项待处理", "\(completed) completed automatically · \(desk.pendingCount) open tasks")
+              : L10n.text("本时段记录 \(window.items.count) 项更新，当前 \(desk.pendingCount) 项待处理", "\(window.items.count) updates · \(desk.pendingCount) open tasks")
 
             VStack(spacing: 24) {
               // Masthead
               VStack(spacing: 6) {
-                Text("SUPAMEC · PERSONAL EDITION").font(Theme.font(11, .medium)).tracking(2.5).foregroundStyle(Theme.muted)
-                Text("个人日刊").font(.system(size: 32, weight: .semibold, design: .serif))
-                Text(verbatim: "实时封版 · \(window.stamp(window.slot, english: false)) · \(window.timeZone)")
+                Text("SUPAMEC · DAILY DIGEST").font(Theme.font(11, .medium)).tracking(2.5).foregroundStyle(Theme.muted)
+                Text(L10n.text("每日简报", "Daily Digest")).font(.system(size: 32, weight: .semibold, design: .serif))
+                Text(verbatim: "\(window.stamp(window.slot, english: L10n.isEnglish)) · \(window.timeZone)")
                   .font(Theme.font(12)).foregroundStyle(Theme.muted)
               }
               .frame(maxWidth: .infinity).padding(.vertical, 16)
@@ -86,10 +86,10 @@ struct NewspaperSheetView: View {
                   }
 
                   Divider()
-                  Text("当前最该拍板").font(Theme.font(12, .bold)).foregroundStyle(Theme.muted)
+                  Text(L10n.text("重点待处理事项", "Priority Open Tasks")).font(Theme.font(12, .bold)).foregroundStyle(Theme.muted)
                   let top = Array(desk.rankedPending.prefix(3))
                   if top.isEmpty {
-                    Text("暂无待拍板事项").font(Theme.font(13)).foregroundStyle(Theme.muted)
+                    Text(L10n.text("暂无待处理事项", "No open tasks")).font(Theme.font(13)).foregroundStyle(Theme.muted)
                   } else {
                     ForEach(Array(top.enumerated()), id: \.element.id) { idx, ep in
                       HStack {
@@ -98,7 +98,7 @@ struct NewspaperSheetView: View {
                           Text(verbatim: "\(ep.project) · \(ep.tag)").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
                         }
                         Spacer()
-                        Button("送进幕僚台") { onOpenDesk(ep.id, .queue) }
+                        Button(L10n.text("去待办处理", "Open in Tasks")) { onOpenDesk(ep.id, .queue) }
                           .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
                           .padding(.horizontal, 10).frame(height: 26).background(Theme.purple, in: Capsule())
                         Button("定位画布") { onOpenDesk(ep.id, .canvas) }
@@ -179,7 +179,7 @@ public struct WorkerAgentThreadView: View {
             Text(verbatim: worker.name).font(Theme.font(18, .bold))
             Badge(text: "本机 Worker", foreground: Theme.agent, background: Theme.purple)
           }
-          Text(verbatim: "\(worker.role) · 产出自动回填幕僚台草稿").font(Theme.font(12)).foregroundStyle(Theme.muted)
+          Text(verbatim: "\(worker.role) · " + L10n.text("结果自动更新待办回复草稿", "Results update task reply drafts")).font(Theme.font(12)).foregroundStyle(Theme.muted)
         }
         Spacer()
         if let rec {
@@ -226,7 +226,7 @@ public struct WorkerAgentThreadView: View {
                   .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
                 Spacer()
                 if !log.episodeId.isEmpty {
-                  Button("回幕僚台查看 →") { onOpenEpisode(log.episodeId) }
+                  Button(L10n.text("回待办查看 →", "Open in Tasks →")) { onOpenEpisode(log.episodeId) }
                     .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
                 }
               }
@@ -282,9 +282,9 @@ public struct ChiefPaletteSheet: View {
 
       ScrollView {
         VStack(spacing: 2) {
-          paletteRow("切到幕僚台 · 智能队列 (⌘1)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.queue) }
-          paletteRow("切到幕僚台 · 空间画布 (⌘2)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.canvas) }
-          paletteRow("打开 \(memory.profile.assistantName) 会话与简报 (⌘3)") { desk.paletteOpen = false; superAgent.route = .normal; onNavigateChief() }
+          paletteRow(L10n.text("切到待办 · 事项列表 (⌘1)", "Switch to Tasks · List (⌘1)")) { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.queue) }
+          paletteRow(L10n.text("切到待办 · 关联看板 (⌘2)", "Switch to Tasks · Board (⌘2)")) { desk.paletteOpen = false; superAgent.route = .normal; onNavigateDesk(.canvas) }
+          paletteRow(L10n.text("打开 \(memory.profile.assistantName) 对话与简报 (⌘3)", "Open \(memory.profile.assistantName) & Digest (⌘3)")) { desk.paletteOpen = false; superAgent.route = .normal; onNavigateChief() }
           Divider().padding(.vertical, 4)
           paletteRow(superAgent.route == .me ? "退出「我」Super Agent 空间 (⌘0)" : "打开「我」Super Agent 空间 (⌘0)") { desk.paletteOpen = false; superAgent.toggleMe() }
           paletteRow("我 · 活页面与文件") { desk.paletteOpen = false; superAgent.openMe(section: .pages) }
@@ -339,7 +339,7 @@ public struct DeskWalLogSheet: View {
         Button("关闭") { desk.walSheetOpen = false }.font(Theme.font(12)).foregroundStyle(Theme.muted)
       }
       if desk.overlay.walReceipts.isEmpty {
-        Text("暂无已批准的外发草稿。在幕僚台点「批准外发」并等待 5 秒缓冲后将记录在此。")
+        Text(L10n.text("暂无已确认发送的草稿记录。在待办中点「确认发送」并等待 5 秒缓冲后将记录在此。", "No confirmed drafts yet. Click Confirm & Send on a task to log it here."))
           .font(Theme.font(12.5)).foregroundStyle(Theme.muted).padding(.vertical, 16)
       } else {
         ScrollView {

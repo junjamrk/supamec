@@ -47,7 +47,7 @@ extension PersonalDeskConversation {
           }.id(itemId)
         case .rulesManager:
           if desk.rules.isEmpty {
-            Text("暂无已启用规则。可在事态中点「以后这类不用管…」或在画布拖入忽略槽创建。")
+            Text(L10n.text("暂无已启用过滤规则。可在任意待办事项中点「以后这类少提醒…」创建。", "No active mute rules yet. Click 'Mute similar…' on any task to create one."))
               .font(Theme.font(12.5)).foregroundStyle(Theme.muted)
           } else {
             ForEach(desk.rules) { rule in

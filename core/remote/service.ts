@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { RemoteDevices, type PairedDevice, type RemoteDevice } from './devices.ts'
 import { RemoteGateway, type RemoteDispatch } from './gateway.ts'
+import { mobileSite, type StaticSite } from './static-site.ts'
 import { serveUrl, Tailscale, type TailscaleStatus } from './tailscale.ts'
 
 /**
@@ -57,6 +58,8 @@ export class RemoteAccessService {
     dispatch: RemoteDispatch
     nowMs?: () => number
     tailscale?: Tailscale
+    /** The mobile companion served without a token. Defaults to `clients/supamec-web` when it is installed. */
+    site?: StaticSite | null
   }) {
     this.config = { ...DEFAULT_REMOTE_ACCESS, ...opts.config }
     this.nowMs = opts.nowMs ?? Date.now
@@ -70,6 +73,8 @@ export class RemoteAccessService {
         ownerToken: opts.ownerToken,
         dispatch: opts.dispatch,
         nowMs: this.nowMs,
+        site: opts.site === undefined ? mobileSite() : opts.site,
+        selfOrigin: () => (this.serving ? new URL(this.serving.url).origin : null),
       })
       : null
   }

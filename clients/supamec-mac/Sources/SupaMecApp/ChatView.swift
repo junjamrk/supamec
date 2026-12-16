@@ -16,6 +16,7 @@ enum ChatPanel: Identifiable {
 struct ChatView: View {
   @ObservedObject var inbox: Inbox
   @ObservedObject var prefs = DesktopPreferences.shared
+  @ObservedObject var themeStore = WorkbenchThemeStore.shared
   @Environment(\.accessibilityReduceMotion) var reduced
   @ObservedObject var actions: MessageActions
   @MainActor init(inbox: Inbox) {
@@ -90,7 +91,10 @@ struct ChatView: View {
         mainStage
       }
     }
-    .foregroundStyle(Theme.ink).preferredColorScheme(.light).background(.white).ignoresSafeArea()
+    // Language and theme are read statically by L10n/Theme; re-key the tree so a switch repaints everything.
+    .id("\(prefs.language)|\(themeStore.active.id)")
+    .foregroundStyle(Theme.ink).preferredColorScheme(themeStore.active.isDark ? .dark : .light)
+    .background(Theme.surface).ignoresSafeArea()
     .buttonStyle(.plain)
     .disabled(inbox.groupEditor != nil)
     .accessibilityHidden(inbox.groupEditor != nil)
@@ -176,7 +180,7 @@ struct ChatView: View {
     VStack(alignment: .leading, spacing: 0) {
       if let reader = inbox.personalInbox {
         HStack(spacing: 6) {
-          Picture("wordmark", 114, 29)
+          Picture(WorkbenchThemeStore.shared.active.isDark ? "wordmark-dark" : "wordmark", 114, 29)
           Spacer(minLength: 4)
           SuperAgentBrandStatusView(inbox: reader, store: reader.superAgent, desk: reader.desk)
         }
@@ -185,7 +189,7 @@ struct ChatView: View {
         .padding(.top, 20)
         .frame(height: 64, alignment: .top)
       } else {
-        Picture("wordmark", 137, 35).padding(.leading, 24).padding(.top, 19).frame(
+        Picture(WorkbenchThemeStore.shared.active.isDark ? "wordmark-dark" : "wordmark", 137, 35).padding(.leading, 24).padding(.top, 19).frame(
           height: 67, alignment: .top)
       }
       ScrollView {

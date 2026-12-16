@@ -339,13 +339,18 @@ public struct SuperAgentHarnessCockpitView: View {
       }
 
       if visibleSessions.isEmpty {
-        Text(store.isCoreAPIConfigured
-          ? "当前暂无活跃 Harness Session，可点击右上角「+ Add Agent」或由 Chief 派发任务。"
-          : "尚未配置 Core Loopback Token，正在等待 Core 就绪同步。")
-          .font(Theme.font(12)).foregroundStyle(Theme.muted)
-          .padding(12)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(Color(rgb: 0xf8f8fa), in: RoundedRectangle(cornerRadius: 10))
+        VStack(alignment: .leading, spacing: 10) {
+          SupaMecGifBannerView(name: "subagent-dispatch", aspect: 640.0 / 230.0)
+            .frame(maxHeight: 176)
+          Text(store.isCoreAPIConfigured
+            ? "当前暂无活跃 Harness Session，可点击右上角「+ Add Agent」或由 Chief 派发 Petits Mecs 并行任务。"
+            : "尚未配置 Core Loopback Token，正在等待 Core 就绪同步。")
+            .font(Theme.font(12)).foregroundStyle(Theme.muted)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(rgb: 0xfffaf4), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
       } else {
         // 4-State Sessions Strip
         ScrollView(.horizontal, showsIndicators: false) {
@@ -461,7 +466,7 @@ public struct SuperAgentHarnessCockpitView: View {
       }
     }
     .padding(16)
-    .background(Color(rgb: 0xfbfafe), in: RoundedRectangle(cornerRadius: 16))
+    .background(Color(rgb: 0xfffdf9), in: RoundedRectangle(cornerRadius: 16))
     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
     .sheet(isPresented: $addAgentOpen) {
       if let run = activeRun {

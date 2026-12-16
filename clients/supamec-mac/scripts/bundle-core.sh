@@ -30,6 +30,11 @@ rsync -a --delete \
   --exclude 'test/' --exclude '*.test.ts' --exclude 'tools/eval/fixtures/' --exclude '.DS_Store' \
   "$REPO_ROOT/core" "$REPO_ROOT/packs" "$DEST/app/"
 rsync -a "$REPO_ROOT/apps/catalog" "$DEST/app/apps/"
+# The mobile companion the remote listener serves (core/remote/static-site.ts resolves these repo-relative).
+for dir in clients/supamec-web/public clients/supamec-mac/Resources/assets resources/brand; do
+  mkdir -p "$DEST/app/$dir"
+  rsync -a --exclude '.DS_Store' "$REPO_ROOT/$dir/" "$DEST/app/$dir/"
+done
 cp "$REPO_ROOT/package.json" "$REPO_ROOT/package-lock.json" "$DEST/app/"
 
 # Same lockfile, production dependencies only. Native addons ship as prebuilds, so no install scripts run.

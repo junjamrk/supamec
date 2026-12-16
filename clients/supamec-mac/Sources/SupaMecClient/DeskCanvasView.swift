@@ -129,7 +129,7 @@ struct DeskCanvasView: View {
       .onPreferenceChange(DockFrameKey.self) { dockFrames = $0 }
     }
     .alert(
-      "合并为同一事态？",
+      L10n.text("合并为同一事项？", "Merge into One Task?"),
       isPresented: Binding(get: { pendingMerge != nil }, set: { if !$0 { pendingMerge = nil } }),
       presenting: pendingMerge
     ) { pair in
@@ -442,7 +442,11 @@ struct DeskCanvasView: View {
       case .project: k = ep.project
       case .person: k = ep.person
       case .stage:
-        k = ep.status == .pending ? "待我拍板 / 推进中" : ep.status == .watching ? "等待对方 / 推迟 / 前置" : "已自动完结"
+        k = ep.status == .pending
+          ? L10n.text("待处理 / 推进中", "To Do / In Progress")
+          : ep.status == .watching
+            ? L10n.text("等待对方 / 推迟 / 前置", "Waiting / Snoozed / Blocked")
+            : L10n.text("已完成", "Completed")
       }
       if groups[k] == nil { keys.append(k) }
       groups[k, default: []].append(ep)

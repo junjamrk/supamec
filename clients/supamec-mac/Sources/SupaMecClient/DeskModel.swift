@@ -45,9 +45,9 @@ public enum DeskCanvasAxis: String, CaseIterable, Identifiable {
   public var id: String { rawValue }
   var label: String {
     switch self {
-    case .project: return "按项目事态"
-    case .person: return "按协作对象"
-    case .stage: return "按推进阶段"
+    case .project: return L10n.text("按所属项目", "By Project")
+    case .person: return L10n.text("按协作人", "By Person")
+    case .stage: return L10n.text("按处理状态", "By Status")
     }
   }
 }
@@ -530,7 +530,7 @@ struct DeskOverlay {
 
   static func seedLogs(now: Date = Date()) -> [DeskWorker: [DeskAgentLog]] {
     [
-      .codex: [DeskAgentLog(id: "seed-codex", at: now.addingTimeInterval(-2700), episodeId: "", episodeTitle: "代码与 MR 评审", status: .idle, title: "本机只读评审通道待命", detail: "在幕僚台或画布委派 MR 事态后，将基于真实 Core 观测生成评审备料并回填草稿。", boundRev: 1)],
+      .codex: [DeskAgentLog(id: "seed-codex", at: now.addingTimeInterval(-2700), episodeId: "", episodeTitle: "代码与 MR 评审", status: .idle, title: "本机只读评审通道待命", detail: "在待办或关联看板中交给助手预审 MR 后，将基于实时信息生成评审要点并回填草稿。", boundRev: 1)],
       .claude: [DeskAgentLog(id: "seed-claude", at: now.addingTimeInterval(-1800), episodeId: "", episodeTitle: "会话核对与文档", status: .idle, title: "本机核对与起草通道待命", detail: "支持把同一协作对象的多条聊天请求归并核对并生成带引用的回复草稿。", boundRev: 1)],
       .manus: [DeskAgentLog(id: "seed-manus", at: now.addingTimeInterval(-1200), episodeId: "", episodeTitle: "跨系统前置整理", status: .idle, title: "本机前置清单通道待命", detail: "为审批单整理只读前置检查（不代点审批）。", boundRev: 1)],
     ]

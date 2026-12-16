@@ -152,21 +152,21 @@ public struct PersonalDeskConversation: View {
     HStack(spacing: 8) {
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 8) {
-          Text("幕僚台").font(Theme.font(18, .bold)).tracking(-0.3)
+          Text(L10n.text("待办", "Tasks")).font(Theme.font(18, .bold)).tracking(-0.3)
           HStack(spacing: 5) {
             Circle().fill(desk.verificationIncomplete ? Color(rgb: 0x9a5b13) : Theme.green).frame(width: 7, height: 7)
             ViewThatFits(in: .horizontal) {
-              Text(desk.verificationIncomplete ? "部分待核验" : "直连 Core · SoR 已核验").fixedSize()
-              Text(desk.verificationIncomplete ? "待核验" : "已核验").fixedSize()
+              Text(desk.verificationIncomplete ? L10n.text("部分待同步", "Syncing") : L10n.text("状态已同步", "Synced")).fixedSize()
+              Text(desk.verificationIncomplete ? L10n.text("待同步", "Syncing") : L10n.text("已同步", "Synced")).fixedSize()
             }.font(Theme.font(11.5, .semibold))
           }
           .foregroundStyle(desk.verificationIncomplete ? Color(rgb: 0x9a5b13) : Theme.green)
           .padding(.horizontal, 9).padding(.vertical, 3)
           .background(desk.verificationIncomplete ? Color(rgb: 0xfef6e7) : Color(rgb: 0xe8f3ec), in: Capsule())
         }
-        let saved = desk.mergedSaved > 0 ? " · 智能合并省去 \(desk.mergedSaved) 条" : ""
+        let saved = desk.mergedSaved > 0 ? L10n.text(" · 自动合并省去 \(desk.mergedSaved) 条重复提醒", " · \(desk.mergedSaved) duplicate pings grouped") : ""
         let mecName = superAgent.memory.profile.assistantName
-        Text(verbatim: "原始待办 \(desk.rawPendingCount) 条\(saved) · 早晚报见左侧 \(mecName)")
+        Text(verbatim: L10n.text("共 \(desk.rawPendingCount) 条原始提醒\(saved) · 每日简报见左侧 \(mecName)", "\(desk.rawPendingCount) incoming items\(saved) · Daily Digest in \(mecName)"))
           .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
       }
       Spacer(minLength: 8)
@@ -176,10 +176,10 @@ public struct PersonalDeskConversation: View {
       }.modifier(DeskPillStyle())
 
       HStack(spacing: 2) {
-        subSwitchButton("队列", active: !showingLedger && desk.subView == .queue) {
+        subSwitchButton(L10n.text("列表", "List"), active: !showingLedger && desk.subView == .queue) {
           showingLedger = false; desk.subView = .queue
         }
-        subSwitchButton("空间画布", active: !showingLedger && desk.subView == .canvas) {
+        subSwitchButton(L10n.text("关联看板", "Board"), active: !showingLedger && desk.subView == .canvas) {
           showingLedger = false; desk.subView = .canvas
         }
         subSwitchButton(english ? "Ledger" : "事项账本", active: showingLedger) {
@@ -194,11 +194,11 @@ public struct PersonalDeskConversation: View {
         Button {
           desk.simulateIncomingChange()
         } label: {
-          Text("模拟新消息打断")
+          Text(L10n.text("模拟新消息打断", "Simulate Update"))
             .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
             .padding(.horizontal, 12).frame(height: 30)
             .background(Theme.purple, in: Capsule())
-        }.help("模拟收到新消息，观察感知过时保护")
+        }.help("模拟收到新消息，观察上下文自动保护")
       }
 
       Button {
@@ -206,8 +206,9 @@ public struct PersonalDeskConversation: View {
       } label: {
         Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium))
           .frame(width: 30, height: 30).background(Color(rgb: 0xf4f4f4), in: Circle())
-      }.disabled(desk.loading).help("刷新本机 Core 数据")
+      }.disabled(desk.loading).help("刷新数据")
 
+      DeskLanguageButton()
       DeskStopButton(desk: desk)
       DeskPrivacyButton(desk: desk)
     }
@@ -245,9 +246,9 @@ public struct PersonalDeskConversation: View {
         VStack(alignment: .leading, spacing: 7) {
           HStack(spacing: 6) {
             SuperAssistantAvatarView(store: superAgent, size: 20)
-            Text("幕僚编排").font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
+            Text(L10n.text("处理建议", "Suggested Order")).font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
             Spacer()
-            Text(verbatim: "\(pending.count) 项待处理").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+            Text(verbatim: L10n.text("\(pending.count) 项待处理", "\(pending.count) open")).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
           }
           Text(verbatim: strat.headline).font(Theme.font(14, .bold)).fixedSize(horizontal: false, vertical: true)
           Text(verbatim: strat.body).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)

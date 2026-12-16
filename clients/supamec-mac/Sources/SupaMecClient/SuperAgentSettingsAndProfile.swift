@@ -128,6 +128,7 @@ public struct SuperAgentSettingsModal: View {
   @ObservedObject var policy: PolicyAndVaultStore
   @ObservedObject var chief: ChiefSessionStore
   @ObservedObject var desk: DeskStore
+  @ObservedObject private var themeStore = WorkbenchThemeStore.shared
   let bridge: SuperSettingsBridge
   let onClose: () -> Void
 
@@ -287,7 +288,7 @@ public struct SuperAgentSettingsModal: View {
         toggleRow("自动展开长消息", subtitle: "在只读会话中完整显示长文本", isOn: bridge.expandLongMessages)
         Divider().padding(.vertical, 4)
         toggleRow(
-          "幕僚对话全量上下文 (L4 隐私上限)",
+          L10n.text("允许助手读取私密上下文 (L4 隐私权限)", "Allow Personal Agent to read L4 private context"),
           subtitle: "允许本人直接访问私密上下文（l4）；关闭则降为普通视图（normal）",
           isOn: Binding(
             get: { desk.ownerSensitivityL4 },
@@ -347,6 +348,8 @@ public struct SuperAgentSettingsModal: View {
 
   private var appearanceTab: some View {
     Group {
+      settingsTile { WorkbenchThemePicker(store: themeStore) }
+
       settingsTile {
         VStack(alignment: .leading, spacing: 9) {
           HStack {
@@ -580,15 +583,15 @@ public struct SuperAgentSettingsModal: View {
       ("⌘K", "唤起全局命令面板"),
       ("⌘,", "打开软件设置与 Vault"),
       ("⌘⇧B", "折叠 / 展开左侧运行时轨"),
-      ("⌘1 / ⌘2", "切到幕僚台队列 / 空间画布"),
-      ("⌘3", "打开私人助手会话与早晚报"),
+      ("⌘1 / ⌘2", L10n.text("切到待办列表 / 关联看板", "Switch to Tasks List / Board")),
+      ("⌘3", L10n.text("打开个人助手对话与每日简报", "Open Personal Agent & Daily Digest")),
       ("⌃1 – ⌃9", "按顺序聚焦左侧 CLI 运行时槽"),
     ]
     return Group {
       settingsTile {
         HStack {
           VStack(alignment: .leading, spacing: 2) {
-            Text("SupaMec Core · Super Agent").font(Theme.font(14, .bold))
+            Text("SupaMec · Super Agent").font(Theme.font(14, .bold))
             Text(verbatim: "纯 SwiftUI macOS 13+ 原生壳 · \(bridge.versionLabel)")
               .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
           }
@@ -621,7 +624,7 @@ public struct SuperAgentSettingsModal: View {
           Task { await store.refreshFromCore() }
         }.modifier(DeskPillStyle())
         Spacer()
-        Button("重置幕僚台叠加态") {
+        Button(L10n.text("重置待办本地临时状态", "Reset local task state")) {
           bridge.onResetDemo()
         }
         .font(Theme.font(12, .semibold)).foregroundStyle(Color(rgb: 0x9a5b13))

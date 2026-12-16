@@ -2,7 +2,7 @@
   "$schema": "https://design-tokens.github.io/community-group/format/",
   "brand": {
     "name": "SupaMec",
-    "zhName": "超级老兄",
+    "zhName": "Mec",
     "greeting": "Salut, mec.",
     "style": "Paris × Dakar Ligne Claire",
     "architecture": ["Plane A · L0-L3 Situational Funnel", "Plane B · Embedding-Free Dual-Brain Memory", "Plane C · Dynamic Harness Seatbelt Runtime"]

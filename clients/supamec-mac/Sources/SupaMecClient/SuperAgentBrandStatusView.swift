@@ -79,7 +79,7 @@ public struct SuperAgentBrandStatusView: View {
       }
 
       HStack(spacing: 8) {
-        statTile("待拍板", value: "\(desk.pendingCount)", color: Theme.agent)
+        statTile(L10n.text("待处理", "To Do"), value: "\(desk.pendingCount)", color: Theme.agent)
         statTile("待审批", value: "\(pendingApprovals.count)", color: pendingApprovals.isEmpty ? Theme.muted : Color(rgb: 0x9a5b13))
         statTile("自动化", value: "\(harness.routines.filter(\.enabled).count)", color: Theme.green)
       }

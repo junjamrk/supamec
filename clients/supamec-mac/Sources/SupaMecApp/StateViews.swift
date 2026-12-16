@@ -19,7 +19,7 @@ struct LoadingRows: View {
               .fill(Color(rgb: 0x14b8a6))
               .frame(width: 7, height: 7)
               .opacity(reduced || preferences.reduceMotion ? 1.0 : 0.55 + 0.45 * (0.5 + 0.5 * sin(phase * 1.4)))
-            Text(preferences.text("Salut mec · 正在同步本机双脑与待办…", "Salut mec · Syncing local workspace…"))
+            Text(preferences.text("Salut mec · 正在同步本机记忆与待办…", "Salut mec · Syncing local workspace…"))
               .font(Theme.font(12, .semibold))
               .foregroundStyle(Theme.muted)
           }

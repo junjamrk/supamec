@@ -100,7 +100,7 @@ extension ChatView {
   private var subtitle: String {
     if inbox.isAccountRoom(inbox.selected) { return prefs.text("外部通道 · 可阅读与保存草稿","Channel · history and drafts") }
     if let id = inbox.selected, let people = inbox.local.members[id] {
-      let agents = people.filter { ["codex", "claude", "chatgpt", "manus", "hermes"].contains($0) }
+      let agents = people.filter { ["supamec", "codex", "claude", "chatgpt", "manus", "hermes"].contains($0) }
         .count
       let humans = people.count - agents
       return prefs.text(

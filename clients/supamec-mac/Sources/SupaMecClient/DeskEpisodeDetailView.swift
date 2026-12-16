@@ -50,9 +50,9 @@ extension PersonalDeskConversation {
           // Living Wiki Summary
           VStack(alignment: .leading, spacing: 9) {
             HStack {
-              Text("活体百科 · 现状摘要").font(Theme.font(12, .bold))
+              Text(L10n.text("背景与要点", "Context & Summary")).font(Theme.font(12, .bold))
               Spacer()
-              Text("逐句绑定真实 Core 观测与消息锚点").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+              Text(L10n.text("已关联原始消息与系统记录", "Linked to original messages & repo state")).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
             }
             ForEach(Array(ep.wiki.enumerated()), id: \.element.id) { idx, line in
               DeskFlowLayout(spacing: 6, lineSpacing: 4) {
@@ -131,7 +131,7 @@ extension PersonalDeskConversation {
       ProgressView("正在读取本机 Core…").controlSize(.small)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
-      Text("暂无选中事态").font(Theme.font(14)).foregroundStyle(Theme.muted)
+      Text(L10n.text("暂无选中事项", "No task selected")).font(Theme.font(14)).foregroundStyle(Theme.muted)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
@@ -139,9 +139,9 @@ extension PersonalDeskConversation {
   private func delegationCard(_ ep: DeskEpisode) -> some View {
     VStack(alignment: .leading, spacing: 11) {
       HStack {
-        Text("① 执行与委派（谁来做 · 在哪做）").font(Theme.font(12, .bold))
+        Text(L10n.text("① 交给助手准备", "① Delegate & Pre-check")).font(Theme.font(12, .bold))
         Spacer()
-        Text("Core Harness 只读协作 · 产出自动回填草稿").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+        Text(L10n.text("只读核查 · 结果自动更新回复草稿", "Read-only check · Results update reply draft")).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
       }
       DeskFlowLayout(spacing: 8, lineSpacing: 8) {
         ForEach(DeskWorker.allCases) { worker in
@@ -193,7 +193,7 @@ extension PersonalDeskConversation {
         .background(job.status == .stale ? Color(rgb: 0xfef6e7) : Color(rgb: 0xfdece8), in: RoundedRectangle(cornerRadius: 13))
         .overlay(RoundedRectangle(cornerRadius: 13).stroke((job.status == .stale ? Color(rgb: 0x9a5b13) : Theme.agent).opacity(0.24), lineWidth: 1))
       } else {
-        Text("点击上方推荐 Agent 快速备料，或直接把左侧事态卡拖到最左 64px CLI 运行时槽中派发。")
+        Text(L10n.text("点击上方按钮快速预检，或把左侧事项卡片拖到最左侧 CLI 运行槽中处理。", "Click an assistant above to pre-check, or drag a task card onto a left-rail CLI slot."))
           .font(Theme.font(12)).foregroundStyle(Theme.muted)
       }
       linkedSessionsStrip(ep)
@@ -236,7 +236,7 @@ extension PersonalDeskConversation {
       }
 
       if linked.isEmpty {
-        Text("暂无已挂载的 Harness Session。可点右上「+ 派到 CLI…」或将左侧事态卡拖入左轨运行时槽。")
+        Text(L10n.text("暂无关联的 CLI 会话。可点右上「+ 派到 CLI…」或将左侧事项卡拖入左轨运行槽。", "No linked CLI sessions yet. Click '+ Send to CLI…' or drag a task card onto the left rail."))
           .font(Theme.font(11.5))
           .foregroundStyle(Theme.muted)
       } else {
@@ -283,10 +283,10 @@ extension PersonalDeskConversation {
     return VStack(alignment: .leading, spacing: 11) {
       // Single-line crisp header
       HStack(spacing: 8) {
-        Text("② 幽灵草稿").font(Theme.font(12, .bold)).fixedSize()
+        Text(L10n.text("② 回复草稿", "② Reply Draft")).font(Theme.font(12, .bold)).fixedSize()
         Text(verbatim: ep.targetLabel).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
         Spacer(minLength: 6)
-        Text("点击虚线核对或修订依据").font(Theme.font(11.5)).foregroundStyle(Theme.muted).fixedSize()
+        Text(L10n.text("点击虚线查看原文来源或调整约定", "Click underlined text to view source")).font(Theme.font(11.5)).foregroundStyle(Theme.muted).fixedSize()
       }
 
       // Surface 4: Outbound Drift Guard (mec-draft-box) — never silently mutates user draft text
@@ -414,7 +414,7 @@ extension PersonalDeskConversation {
 
       // Inline rewrite strip (backed by Core POST /api/chief/ask + /api/learnings)
       HStack(spacing: 7) {
-        TextField("吩咐幕僚改稿，如「语气更温和」", text: $inlinePrompt)
+        TextField(L10n.text("输入修改意见，如「语气更温和」", "Ask AI to refine draft, e.g. 'Friendlier tone'…"), text: $inlinePrompt)
           .textFieldStyle(.plain).font(Theme.font(12))
           .padding(.horizontal, 12).frame(height: 30)
           .overlay(Capsule().stroke(Theme.line, lineWidth: 1))
@@ -424,14 +424,14 @@ extension PersonalDeskConversation {
             inlinePrompt = ""
             Task { await desk.rewriteDraftViaChief(episode: ep, instruction: cmd) }
           }
-        Button("语气更温和") {
+        Button(L10n.text("语气更温和", "Friendlier")) {
           Task { await desk.rewriteDraftViaChief(episode: ep, instruction: "语气更温和，保持事实准确") }
         }.modifier(DeskPillStyle())
-        Button("压成一句话") {
+        Button(L10n.text("精简成一句", "One-liner")) {
           Task { await desk.rewriteDraftViaChief(episode: ep, instruction: "压缩成一句话结论") }
         }.modifier(DeskPillStyle())
         if editingCustom {
-          Button("恢复引用版") {
+          Button(L10n.text("恢复原草稿", "Restore draft")) {
             desk.setCustomDraft(nil, for: ep.id)
           }.modifier(DeskPillStyle())
         }
@@ -444,7 +444,7 @@ extension PersonalDeskConversation {
         Button {
           desk.startApproveBuffer(for: ep)
         } label: {
-          Text(ep.staleReason != nil ? "上下文已过期 · 请先重跑" : "批准外发 ⌘↵")
+          Text(ep.staleReason != nil ? L10n.text("有新消息 · 请先重新生成", "Context updated · Re-run first") : L10n.text("确认发送 ⌘↵", "Confirm & Send ⌘↵"))
             .font(Theme.font(12, .semibold))
             .foregroundStyle(canSend ? .white : Theme.muted)
             .padding(.horizontal, 15).frame(height: 32)
@@ -474,7 +474,7 @@ extension PersonalDeskConversation {
           .background(Color(rgb: 0xf4f4f4), in: Capsule())
         }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
 
-        Button("以后这类不用管…") {
+        Button(L10n.text("以后这类少提醒…", "Mute similar…")) {
           drawer = .ruleEditor(itemId: ep.primary.id)
         }
         .font(Theme.font(12, .medium)).foregroundStyle(Theme.muted)
@@ -482,7 +482,7 @@ extension PersonalDeskConversation {
         .background(Color(rgb: 0xf4f4f4), in: Capsule())
 
         Spacer()
-        Text("5s 撤回 · 仅落本地 WAL").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+        Text(L10n.text("5 秒内可撤回", "5s undo")).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
       }
     }
     .padding(16)

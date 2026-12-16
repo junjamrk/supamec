@@ -192,9 +192,9 @@ enum DeskProjection {
       else if grp.bucket == .snoozed { stageLabel = "已推迟" }
       else if let job, job.status == .running { stageLabel = "\(job.worker.name) 推进中" }
       else if let job, job.status == .done { stageLabel = "产出待审" }
-      else if status == .pending { stageLabel = "待我拍板" }
-      else if status == .done { stageLabel = "已自动完结" }
-      else { stageLabel = "等待对方" }
+      else if status == .pending { stageLabel = L10n.text("待处理", "To Do") }
+      else if status == .done { stageLabel = L10n.text("已完成", "Completed") }
+      else { stageLabel = L10n.text("等待对方", "Waiting") }
 
       let ownerLabel: String
       if status == .done { ownerLabel = "当前状态：已完结" }
@@ -357,7 +357,7 @@ enum DeskProjection {
         assetIcon: av.asset, monogram: av.mono, monogramColor: av.color,
         subBadges: badges, suggestedWorker: suggested, externalLink: extLink,
         knowledge: kw, wiki: wiki, draftSegments: draft, customDraft: overlay.customDrafts[id],
-        targetLabel: "拟发往 · \(sor == "chat" ? grp.person : project)",
+        targetLabel: L10n.text("发送至 · \(sor == "chat" ? grp.person : project)", "To · \(sor == "chat" ? grp.person : project)"),
         job: job, staleReason: stale, blockedBy: nil, contextRev: rev,
         walReceipt: wal, feedback: overlay.feedback[id], timeline: timeline, isManualMerge: false
       ))
@@ -396,7 +396,7 @@ enum DeskProjection {
         if episodes[toIdx].status == .pending {
           episodes[toIdx].status = .watching
           episodes[toIdx].stageLabel = "待前置完成"
-          episodes[toIdx].ownerLabel = "当前状态：等待前置事态完结"
+          episodes[toIdx].ownerLabel = L10n.text("当前状态：等待前置事项完成", "Status: Waiting on prerequisite")
         }
       }
     }
@@ -453,7 +453,7 @@ enum DeskProjection {
       return .init(signal: "\(job.worker.name) 备料中…", tone: .purple, why: "后台只读运行，不阻塞处理其他项", quickLabel: "看执行日志", quickAction: .openWorker(job.worker))
     }
     if let job = ep.job, job.status == .done {
-      return .init(signal: "产出已填草稿", tone: .green, why: "已写入最新查证产物，核对即可签发", quickLabel: frozen ? "已冻结" : "直接签发", quickAction: .approve)
+      return .init(signal: L10n.text("草稿已更新", "Draft updated"), tone: .green, why: L10n.text("已填入最新核对结果，确认后即可发送", "Updated with latest findings; ready to send"), quickLabel: frozen ? L10n.text("已暂停", "Paused") : L10n.text("确认发送", "Confirm & Send"), quickAction: .approve)
     }
     if ep.systemOfRecord == "codebase-mr" {
       return .init(
@@ -484,7 +484,7 @@ enum DeskProjection {
 
   static func strategy(pending: [DeskEpisode], mode: DeskSortMode, mergedSaved: Int) -> DeskStrategy {
     guard !pending.isEmpty else {
-      return .init(headline: "当前待拍板已全部清空", body: "Core 正按约定静默盯盘，有状态变化或到期前不会打扰你。", batchIds: [])
+      return .init(headline: L10n.text("当前待处理事项已全部清空", "All caught up — 0 open tasks"), body: L10n.text("后台正按约定安静跟进，有新进展或到期前不会打扰你。", "Monitoring updates quietly; we will only notify you when needed."), batchIds: [])
     }
     let batch = pending.compactMap { ep -> (String, String, DeskWorker)? in
       guard ep.job == nil, let w = ep.suggestedWorker, w == .codex || w == .claude else { return nil }
@@ -507,11 +507,11 @@ enum DeskProjection {
     }
     let ready = pending.filter { $0.job?.status == .done }
     if ready.count == pending.count {
-      return .init(headline: "\(ready.count) 项备料已全部就绪", body: "依次核对引用即可签发（演示仅落本地 WAL）。", batchIds: [])
+      return .init(headline: L10n.text("\(ready.count) 项草稿已准备就绪", "\(ready.count) drafts ready to send"), body: L10n.text("依次核对原文来源即可确认发送（演示环境不实际外发）。", "Review sources and confirm sending."), batchIds: [])
     }
     if let first = ready.first {
       let short = first.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? first.title
-      return .init(headline: "\(ready.count) 项产出就绪，优先签发", body: "「\(short)」已完成预核，可直接确认。", batchIds: Array(batch))
+      return .init(headline: L10n.text("\(ready.count) 项已就绪，可优先发送", "\(ready.count) ready — review & send"), body: L10n.text("「\(short)」已完成核对，可直接确认发送。", "\"\(short)\" has been verified and is ready to send."), batchIds: Array(batch))
     }
     let top = pending[0]
     let short = top.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? top.title

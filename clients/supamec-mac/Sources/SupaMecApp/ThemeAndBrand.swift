@@ -12,25 +12,17 @@ extension Color {
 }
 
 enum Theme {
-  // Option C (Ligne Claire) palette: ink charcoal, muted slate, warm line, cinnabar terracotta agent, warm blush, deep teal.
-  static let ink = Color(rgb: 0x18181b), muted = Color(rgb: 0x666a73), line = Color(rgb: 0xe9e2d8)
-  static let agent = Color(rgb: 0xe04f33), purple = Color(rgb: 0xfdece8),
-    green = Color(rgb: 0x0f766e)
-  static let rail = LinearGradient(
-    stops: [
-      .init(color: Color(rgb: 0xffe7da), location: 0),
-      .init(color: Color(rgb: 0xfde4de), location: 0.28),
-      .init(color: Color(rgb: 0xf6efe6), location: 0.56),
-      .init(color: Color(rgb: 0xddf3ee), location: 0.82),
-      .init(color: Color(rgb: 0xdae7f8), location: 1),
-    ], startPoint: .top, endPoint: .bottom)
-  static let sidebar = LinearGradient(
-    stops: [
-      .init(color: Color(rgb: 0xfff2e8), location: 0),
-      .init(color: Color(rgb: 0xfffaf5), location: 0.22),
-      .init(color: Color(rgb: 0xfaf8f5), location: 0.72),
-      .init(color: Color(rgb: 0xf4f8f7), location: 1),
-    ], startPoint: .top, endPoint: .bottom)
+  // Palette follows the active workbench theme (default: Option C Ligne Claire).
+  static var bg: Color { Color(rgb: WorkbenchThemeStore.shared.active.bgHex) }
+  static var surface: Color { Color(rgb: WorkbenchThemeStore.shared.active.surfaceHex) }
+  static var ink: Color { Color(rgb: WorkbenchThemeStore.shared.active.inkHex) }
+  static var muted: Color { Color(rgb: WorkbenchThemeStore.shared.active.mutedHex) }
+  static var line: Color { Color(rgb: WorkbenchThemeStore.shared.active.lineHex) }
+  static var agent: Color { Color(rgb: WorkbenchThemeStore.shared.active.agentHex) }
+  static var purple: Color { Color(rgb: WorkbenchThemeStore.shared.active.badgeBgHex) }
+  static var green: Color { Color(rgb: WorkbenchThemeStore.shared.active.greenHex) }
+  static var rail: LinearGradient { WorkbenchThemeStore.shared.active.railGradient }
+  static var sidebar: LinearGradient { WorkbenchThemeStore.shared.active.sidebarGradient }
 
   static func registerFont() {
     if let fontURL = SupaMecClientResources.figtreeFontURL

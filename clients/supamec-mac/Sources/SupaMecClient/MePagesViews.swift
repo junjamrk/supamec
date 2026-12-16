@@ -264,7 +264,7 @@ struct MePagesGalleryView: View {
   private func pageCard(_ pg: LivePage) -> some View {
     let kpi: (String, String) = {
       switch pg.kind {
-      case .tracker: return ("\(desk.pendingCount)", "待拍板")
+      case .tracker: return ("\(desk.pendingCount)", L10n.text("待处理", "To Do"))
       case .briefing: return ("\(max(1, desk.briefings.count))", "已封刊")
       case .report: return ("+14 -2", harness.pendingApprovals.count > 0 ? "待单测审批" : "已核验")
       case .custom: return ("LIVE", "自动同步")
@@ -365,7 +365,7 @@ struct LivePageDetailView: View {
         }
         Spacer()
         if page.kind == .briefing {
-          Button("展开完整刊物阅读器", action: onOpenNewspaper)
+          Button(L10n.text("阅读完整简报", "Open Full Digest"), action: onOpenNewspaper)
             .font(Theme.font(12, .semibold)).foregroundStyle(.white)
             .padding(.horizontal, 13).frame(height: 29)
             .background(Theme.ink, in: Capsule())
@@ -400,15 +400,15 @@ struct LivePageDetailView: View {
           }
 
           HStack(spacing: 12) {
-            kpiBox("待我拍板", value: "\(desk.pendingCount)", color: Theme.agent)
-            kpiBox("今日自动完结", value: "\(desk.doneEpisodes.count)", color: Theme.green)
+            kpiBox(L10n.text("待处理", "To Do"), value: "\(desk.pendingCount)", color: Theme.agent)
+            kpiBox(L10n.text("今日已完成", "Completed Today"), value: "\(desk.doneEpisodes.count)", color: Theme.green)
             kpiBox("CLI 待审批", value: "\(harness.pendingApprovals.count)", color: Color(rgb: 0x9a5b13))
             kpiBox("最近刷新", value: SuperImageHelper.relativeTime(page.updatedAt), color: Theme.ink)
           }
 
           if page.kind == .tracker && !desk.rankedPending.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-              Text("实时待拍板（直连本机 Core）").font(Theme.font(13, .bold))
+              Text(L10n.text("关联待处理事项", "Linked Open Tasks")).font(Theme.font(13, .bold))
               ForEach(desk.rankedPending.prefix(4)) { ep in
                 HStack {
                   VStack(alignment: .leading, spacing: 2) {
@@ -416,7 +416,7 @@ struct LivePageDetailView: View {
                     Text(verbatim: "\(ep.stageLabel) · \(ep.tag)").font(Theme.font(11.5)).foregroundStyle(Theme.muted)
                   }
                   Spacer()
-                  Button("去幕僚台处理") { onOpenDesk(ep.id, .queue) }
+                  Button(L10n.text("去待办处理", "Open in Tasks")) { onOpenDesk(ep.id, .queue) }
                     .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
                     .padding(.horizontal, 10).frame(height: 26)
                     .background(Theme.purple, in: Capsule())

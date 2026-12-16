@@ -38,7 +38,7 @@ extension DeskStore {
               runId: run.runId,
               specId: matchedSpec.id,
               runtimeId: rtId,
-              prompt: "围绕事态「\(episodeTitle)」进行只读备料（rev.\(rev)）并产出核对建议。"
+              prompt: "围绕事项「\(episodeTitle)」进行只读核查（rev.\(rev)）并产出核对建议。"
             )
           }
           if var current = self.overlay.jobs[episodeId], current.id == jobId {
@@ -78,7 +78,7 @@ extension DeskStore {
       case .claude:
         summary = rev > 1 ? "已按最新消息（rev.\(rev)）重新预核完成：核心指标口径一致" : "已归并预核 \(ep?.mergedCount ?? 1) 条会话请求：整理好合并追问草稿"
         bullets = rev > 1
-          ? ["纳入最新变更 rev.\(rev)", "对比口径无异常，草稿已自动解锁可签发"]
+          ? ["纳入最新变更 rev.\(rev)", "对比口径无异常，草稿已自动解锁可确认发送"]
           : ["归并真实义务 \(ep?.mergedCount ?? 1) 条，避免重复刷屏", ep?.knowledge.map { "已对齐签名约定「\($0.id)」\($0.hoursLabel) 小时 (v\($0.revision))" } ?? "未绑定额外文档时限"]
       case .manus:
         summary = "已整理 \(short) 前置检查清单（不代点审批）"
@@ -190,7 +190,7 @@ extension DeskStore {
             "maxTurns": 8,
             "timeoutMs": 45_000,
           ] as [String: Any]) else {
-      let offlineMsg = "Core API 离线，无法执行幕僚对话。请检查本机 Core 服务连接后重试。"
+      let offlineMsg = "本机 Core 服务离线，暂时无法发送对话，请检查连接后重试。"
       chiefOfflineError = offlineMsg
       overlay.chiefMessages.append(DeskChiefMessage(
         id: "ca_offline_\(UUID().uuidString.prefix(6))",
@@ -293,7 +293,7 @@ extension DeskStore {
         }
         if let idx = overlay.chiefMessages.firstIndex(where: { $0.id == msgId }) {
           let footer = toolNames.isEmpty ? "" : "\n\n[工具：\(toolNames.joined(separator: " → "))]"
-          overlay.chiefMessages[idx].text = (accumulated.isEmpty ? "（幕僚未返回文本）" : accumulated) + footer
+          overlay.chiefMessages[idx].text = (accumulated.isEmpty ? "（助手未返回文本）" : accumulated) + footer
           overlay.chiefMessages[idx].ref = finalRef
           overlay.chiefMessages[idx].verificationBadge = finalBadge
           overlay.chiefMessages[idx].slowSourceLabel = finalSlowLabel
@@ -302,7 +302,7 @@ extension DeskStore {
         objectWillChange.send()
       }
     } catch {
-      let offlineMsg = "Core API 请求失败，幕僚当前离线：\(error.localizedDescription)"
+      let offlineMsg = "请求失败，本机助手服务当前离线：\(error.localizedDescription)"
       chiefOfflineError = offlineMsg
       overlay.chiefMessages.append(DeskChiefMessage(
         id: "ca_offline_\(UUID().uuidString.prefix(6))",

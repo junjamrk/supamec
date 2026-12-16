@@ -103,9 +103,9 @@ struct SuperSettingsRemoteAccessTab: View {
         Spacer()
         Button("完成") { self.pairing = nil }.font(Theme.font(10.5, .semibold)).foregroundStyle(Theme.agent)
       }
-      Text("令牌只显示这一次，关闭后无法再查看。请在设备上扫码或粘贴。").font(Theme.font(11)).foregroundStyle(Theme.muted)
+      Text("令牌只显示这一次，关闭后无法再查看。用手机相机扫码即可打开移动端，令牌会自动保存在手机上。").font(Theme.font(11)).foregroundStyle(Theme.muted)
       HStack(alignment: .top, spacing: 14) {
-        if let image = qrImage(pairingLink(pairing)) {
+        if let link = pairingLink(pairing), let image = qrImage(link) {
           Image(nsImage: image).interpolation(.none).resizable().frame(width: 132, height: 132)
             .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 8))
         }
@@ -154,13 +154,12 @@ struct SuperSettingsRemoteAccessTab: View {
     return created + " · 最近使用 \(coreRelativeTime(seen))" + who
   }
 
-  /// Deep link the mobile client reads from the QR code.
-  private func pairingLink(_ pairing: PairRemoteDeviceResponse) -> String {
-    var parts = URLComponents()
-    parts.scheme = "supamec"
-    parts.host = "pair"
-    parts.queryItems = [URLQueryItem(name: "token", value: pairing.token)] + (pairing.url.map { [URLQueryItem(name: "url", value: $0)] } ?? [])
-    return parts.string ?? pairing.token
+  /// The mobile companion URL on the tailnet. The token rides in the fragment, which browsers never
+  /// send to a server; the page stores it on first open and strips it from the address bar.
+  private func pairingLink(_ pairing: PairRemoteDeviceResponse) -> String? {
+    guard let base = pairing.url?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !base.isEmpty,
+          let token = pairing.token.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) else { return nil }
+    return "\(base)/mobile#token=\(token)"
   }
 
   private func qrImage(_ text: String) -> NSImage? {

@@ -30,7 +30,7 @@ extension DeskStore {
       "acknowledgedRedLines": true,
     ]
     guard let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) else {
-      let msg = "外发签发失败：无法序列化红线确认请求。"
+      let msg = "发送失败：无法序列化红线确认请求。"
       errorMessage = msg
       superAgentToast = msg
       return
@@ -56,17 +56,17 @@ extension DeskStore {
       overlay.walReceipts.insert(receipt, at: 0)
       shieldOpen = true
       errorMessage = nil
-      superAgentToast = "已确认红线并完成签发"
+      superAgentToast = "已确认安全提示并完成发送登记"
       reproject()
     } catch CoreError.badStatus(409) {
       pendingRedLineApproval = nil
-      let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
+      let msg = "该会话刚收到新消息（409 stale_approval），旧草稿已暂停，请刷新后重新核对。"
       overlay.staleReasons[pending.episodeId] = msg
       errorMessage = msg
-      superAgentToast = "签发被拦截（409 stale_approval）"
+      superAgentToast = "发送已暂停：收到新消息（409）"
       reproject()
     } catch {
-      let msg = "红线确认签发失败：\(error.localizedDescription)"
+      let msg = "安全确认发送失败：\(error.localizedDescription)"
       errorMessage = msg
       superAgentToast = msg
     }
@@ -158,7 +158,7 @@ extension DeskStore {
           autonomy: resolvedLevel
         )
         errorMessage = nil
-        superAgentToast = "触发外发红线（\(redLines.map(\.code).joined(separator: "、"))），需本人二次确认后才能签发"
+        superAgentToast = "触发安全提示（\(redLines.map(\.code).joined(separator: "、"))），需本人二次确认后发送"
         reproject()
         return
       }
@@ -184,7 +184,7 @@ extension DeskStore {
         "acknowledgedRedLines": false,
       ]
       guard let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) else {
-        let msg = "外发失败：无法序列化签发请求。"
+        let msg = "发送失败：无法序列化确认请求。"
         errorMessage = msg
         superAgentToast = msg
         reproject()
@@ -211,16 +211,16 @@ extension DeskStore {
       overlay.walReceipts.insert(receipt, at: 0)
       shieldOpen = true
       errorMessage = nil
-      superAgentToast = "已通过 Core OutboundGate 签发"
+      superAgentToast = "已确认发送"
       reproject()
     } catch CoreError.badStatus(409) {
       let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
       overlay.staleReasons[epId] = msg
       errorMessage = msg
-      superAgentToast = "签发被拦截（409 stale_approval）"
+      superAgentToast = "发送已暂停：收到新消息（409）"
       reproject()
     } catch {
-      let msg = "外发签发失败：\(error.localizedDescription)"
+      let msg = "发送失败：\(error.localizedDescription)"
       errorMessage = msg
       superAgentToast = msg
       reproject()
@@ -398,7 +398,7 @@ extension DeskStore {
     let cleanInstr = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanInstr.isEmpty else { return }
     guard await ensureCoreApiReady() else {
-      errorMessage = "Core API 离线：无法调用幕僚改稿，请检查本机 Core 服务。"
+      errorMessage = "Core 服务离线：无法调用助手改稿，请检查本机连接。"
       superAgentToast = errorMessage
       return
     }
@@ -421,10 +421,10 @@ extension DeskStore {
       let res: SuperAgentChiefAnswer = try await api.request(["api", "chief", "ask"], body: reqBody, timeout: 45)
       let rewritten = res.answer.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !rewritten.isEmpty else {
-        superAgentToast = "幕僚未返回改写正文"
+        superAgentToast = "助手未返回改写正文"
         return
       }
-      setCustomDraft(rewritten, for: episode.id, feedback: "已按「\(cleanInstr)」由 Core 幕僚改稿（已上报偏好学习信号）")
+      setCustomDraft(rewritten, for: episode.id, feedback: "已按「\(cleanInstr)」重新改写草稿")
       let signalBody = try? JSONSerialization.data(withJSONObject: [
         "kind": "draft_rewrite",
         "episodeId": episode.id,
@@ -434,7 +434,7 @@ extension DeskStore {
         _ = try? await api.requestData(["api", "learnings"], method: "POST", body: signalBody)
       }
     } catch {
-      errorMessage = "幕僚改稿失败（Core 不可达或出错）：\(error.localizedDescription)"
+      errorMessage = "助手改稿失败（Core 不可达或出错）：\(error.localizedDescription)"
       superAgentToast = errorMessage
     }
   }

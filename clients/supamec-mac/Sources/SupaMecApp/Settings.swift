@@ -1,5 +1,6 @@
 import AppKit
 import ServiceManagement
+import SupaMecClient
 import SwiftUI
 import UserNotifications
 
@@ -47,6 +48,7 @@ final class DesktopPreferences: ObservableObject {
   }
   @Published private(set) var releaseState: ReleaseState = .idle
   private var releaseCheck: Task<Void, Never>?
+  private var languageObserver: NSObjectProtocol?
   let installedVersion =
     Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
   let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
@@ -68,10 +70,19 @@ final class DesktopPreferences: ObservableObject {
     downloadDirectory =
       defaults.string(forKey: "desktop.downloadDirectory")
       .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? standard
+    // The desk language button writes the same key via @AppStorage; follow it.
+    languageObserver = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        guard let self else { return }
+        let stored = self.defaults.string(forKey: "desktop.language") ?? "system"
+        if stored != self.language { self.language = stored }
+      }
+    }
   }
   func text(_ zh: String, _ en: String) -> String {
-    let lang = language == "system" ? (Locale.preferredLanguages.first ?? "en") : language
-    return lang.hasPrefix("zh") ? zh : en
+    L10n.isEnglish(language: language) ? en : zh
   }
   func checkRelease() {
     releaseCheck?.cancel()
