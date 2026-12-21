@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import { formatRef, streamSchema, type Block, type Change, type MessageContent, type Ref } from '../../../../core/sdk/index.ts'
+import { formatRef, parseRef, streamSchema, type Block, type Change, type MessageContent, type Ref } from '../../../../core/sdk/index.ts'
 import { normalizeFeishuCard, safeFeishuUrl } from '../feishu/card.ts'
 
 type Obj = Record<string, unknown>
@@ -39,6 +40,7 @@ export const officialMessageSchema = z.object({
   }),
   deleted: z.boolean().optional(),
   updated: z.boolean().optional(),
+  update_time: z.string().regex(/^\d{13}$/u).optional(),
   parent_id: officialMessageIdSchema.optional(),
   root_id: officialMessageIdSchema.optional(),
   mentions: z.array(mentionSchema).optional(),
@@ -146,7 +148,7 @@ function selectPostLocale(data: Obj): Obj {
   return root
 }
 
-function postBlocks(raw: string, tenant: string): Block[] {
+function postBlocks(raw: string, tenant: string, message: Ref): Block[] {
   const parsed = parseJsonObject(raw)
   if (!parsed) return [{ type: 'system', text: '[富文本]' }]
   const locale = selectPostLocale(parsed)
@@ -178,12 +180,13 @@ function postBlocks(raw: string, tenant: string): Block[] {
         const id = nonEmptyString(node.open_id) ?? nonEmptyString(node.user_id)
         const name = formatMentionLabel(nonEmptyString(node.user_name) ?? nonEmptyString(label) ?? '同事')
         spans.push(id ? { type: 'mention', ref: feishuRef(tenant, 'participant', id), label: name } : { type: 'text', text: name })
-      } else if (node.tag === 'img') {
-        const key = nonEmptyString(node.image_key) ?? nonEmptyString(node.img_key)
-        if (key) {
-          flush()
-          blocks.push({ type: 'image', ref: feishuRef(tenant, 'entity', key) })
-        }
+      } else {
+        flush()
+        const key = nonEmptyString(node.tag === 'img' ? node.image_key ?? node.img_key : node.file_key)
+        const ref = key ? feishuRef(tenant, 'entity', key) : message
+        if (node.tag === 'img') blocks.push({ type: 'image', ref })
+        else if (node.tag === 'media' || node.tag === 'file') blocks.push({ type: 'file', ref, name: nonEmptyString(node.file_name) ?? label })
+        else blocks.push({ type: 'system', text: label })
       }
     }
     flush()
@@ -219,7 +222,7 @@ function buildContent(row: OfficialMessage, tenant: string, messageRef: Ref): Me
     case 'interactive':
       return { blocks: [normalizeFeishuCard({ content_data: raw }, { platform: 'feishu', tenant })] }
     case 'post':
-      return { blocks: postBlocks(raw, tenant) }
+      return { blocks: postBlocks(raw, tenant, messageRef) }
     case 'image': {
       const data = parseJsonObject(raw)
       const key = nonEmptyString(data?.image_key) ?? nonEmptyString(data?.img_key)
@@ -228,9 +231,11 @@ function buildContent(row: OfficialMessage, tenant: string, messageRef: Ref): Me
     case 'file': {
       const data = parseJsonObject(raw)
       const key = nonEmptyString(data?.file_key)
-      const name = nonEmptyString(data?.file_name) ?? '文件'
+      const name = nonEmptyString(data?.file_name) ?? (!data && raw.trim() ? raw : '文件')
       return { blocks: [{ type: 'file', ref: key ? feishuRef(tenant, 'entity', key) : messageRef, name }] }
     }
+    case 'merge_forward':
+      return { blocks: [{ type: 'quote', ref: messageRef, text: parseJsonObject(raw) ? '' : raw }] }
     case 'system':
       return { blocks: [{ type: 'system', text: systemText(raw) }] }
     default:
@@ -243,11 +248,7 @@ export function normalizeOfficialMessage(row: unknown, context: NormalizeOfficia
   const stream = streamSchema.parse(context.stream)
   const id = feishuRef(context.tenant, 'message', parsed.message_id)
   const author = feishuRef(context.tenant, 'participant', parsed.sender.id)
-  const kind: Change['kind'] = parsed.deleted === true
-    ? 'message.recalled'
-    : parsed.updated === true
-      ? 'message.edited'
-      : 'message.created'
+  const kind: Change['kind'] = parsed.deleted === true ? 'message.recalled' : 'message.created'
   const authorKind: Change['authorKind'] = parsed.sender.sender_type === 'app' ? 'bot' : 'human'
   const isSelf = parsed.sender.sender_type === 'user' && parsed.sender.id === context.ownerOpenId
   const occurredAt = new Date(Number(parsed.create_time)).toISOString()
@@ -266,4 +267,15 @@ export function normalizeOfficialMessage(row: unknown, context: NormalizeOfficia
     authorKind,
     ...(parsed.deleted === true ? {} : { content: buildContent(parsed, context.tenant, id) }),
   }
+}
+
+/** History returns an edited message's current content with `updated`. The created row carries it; this edit row,
+ * with its own id, withdraws any earlier revision already archived and shows the message as it reads now. */
+export function officialEdit(row: unknown, created: Change): Change | undefined {
+  const parsed = officialMessageSchema.parse(row)
+  if (parsed.updated !== true || created.kind !== 'message.created' || !created.content) return
+  const rev = parsed.update_time ?? createHash('sha256').update(JSON.stringify(created.content)).digest('hex').slice(0, 16)
+  const occurredAt = parsed.update_time ? new Date(Number(parsed.update_time)).toISOString() : created.occurredAt
+  return { ...created, id: feishuRef(parseRef(created.id).tenant, 'message', parsed.message_id + '@' + rev),
+    kind: 'message.edited', target: created.id, rev, occurredAt }
 }

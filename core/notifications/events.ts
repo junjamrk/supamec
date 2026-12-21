@@ -8,6 +8,10 @@ const changedFrame = frame({ type: 'inbox.changed', data: null })
 
 /** Hints only. The authenticated inbox page performs the current evidence checks. */
 export class InboxEvents {
+  private readonly onChange?: (owner: string) => void
+
+  constructor(onChange?: (owner: string) => void) { this.onChange = onChange }
+
   private clients = new Map<ServerResponse, string>()
   private heartbeat?: NodeJS.Timeout
   private closed = false
@@ -45,6 +49,7 @@ export class InboxEvents {
   }
 
   changed(owner: string) {
+    this.onChange?.(owner)
     for (const [res, subscriber] of this.clients) {
       if (subscriber === owner) this.write(res, changedFrame)
     }

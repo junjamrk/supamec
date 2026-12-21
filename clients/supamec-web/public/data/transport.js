@@ -109,10 +109,10 @@ export function createCore({ base, token }) {
     const qs = params.toString()
     return `${base}${path}${qs ? `?${qs}` : ''}`
   }
-  const send = async (method, path, { query, body, signal, accept = 'application/json' } = {}) => {
+  const send = async (method, path, { query, body, signal, idempotencyKey, accept = 'application/json' } = {}) => {
     const response = await fetch(url(path, query), {
       method,
-      headers: headers(accept, body !== undefined),
+      headers: { ...headers(accept, body !== undefined), ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}) },
       cache: 'no-store',
       redirect: 'error',
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -127,7 +127,7 @@ export function createCore({ base, token }) {
   }
   return {
     get: (path, query) => json('GET', path, { query }),
-    post: (path, body = {}, query) => json('POST', path, { body, query }),
+    post: (path, body = {}, query, idempotencyKey) => json('POST', path, { body, query, idempotencyKey }),
     put: (path, body = {}) => json('PUT', path, { body }),
     patch: (path, body = {}) => json('PATCH', path, { body }),
     del: path => json('DELETE', path),
@@ -149,30 +149,85 @@ export function createCore({ base, token }) {
  * Keeps one `/api/events` subscription open and calls `onChange` (debounced) on every frame.
  * `onState(live)` reports whether the stream is connected.
  */
-export function watchCoreEvents(core, onChange, { debounceMs = 700, onState = () => {} } = {}) {
+export function watchCoreEvents(core, onChange, { debounceMs = 700, onState = () => {}, onEvent } = {}) {
   let controller = null
-  let timer = null
+  let retryTimer = null
   let retry = 1000
-  let stopped = false
-  const fire = () => {
-    clearTimeout(timer)
-    timer = setTimeout(onChange, debounceMs)
+  let changeTimer = null
+  let sessionPending = false
+  let state = document.hidden ? 'offline' : 'initial'
+  let pageHidden = false
+
+  const queueChange = session => {
+    if (sessionPending) return
+    sessionPending = session
+    clearTimeout(changeTimer)
+    changeTimer = setTimeout(() => {
+      changeTimer = null
+      sessionPending = false
+      onChange()
+    }, debounceMs)
   }
-  const open = async () => {
-    if (stopped || document.hidden) return
-    controller = new AbortController()
+  const offline = () => {
+    if (state === 'offline' || state === 'stopped') return
+    state = 'offline'
+    onState(false)
+  }
+  const open = async (resuming = false) => {
+    if (state === 'stopped' || document.hidden || pageHidden || controller || retryTimer !== null) return
+    if (resuming) queueChange(true)
+    const attempt = new AbortController()
+    controller = attempt
     try {
       await core.stream('GET', '/api/events', {
-        signal: controller.signal, onOpen: () => { retry = 1000; onState(true) }, onEvent: fire,
+        signal: attempt.signal,
+        onOpen() {
+          if (controller !== attempt) return
+          retry = 1000
+          // /api/events has no replay. Fold the catalog refresh into the first burst of frames.
+          queueChange(true)
+          state = 'live'
+          onState(true)
+        },
+        onEvent(event) {
+          if (controller !== attempt) return
+          queueChange(event.type === 'session.updated' || event.type === 'session.removed')
+          onEvent?.(event)
+        },
       })
     } catch {}
-    onState(false)
+    if (controller !== attempt) return
     controller = null
-    if (!stopped && !document.hidden) setTimeout(open, (retry = Math.min(retry * 2, 30000)))
+    retry = Math.min(retry * 2, 30000)
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      void open()
+    }, retry)
+    offline()
   }
-  const close = () => { controller?.abort(); controller = null }
-  document.addEventListener('visibilitychange', () => (document.hidden ? close() : (controller || open(), onChange())))
-  window.addEventListener('pagehide', close)
+  const suspend = () => {
+    clearTimeout(retryTimer)
+    retryTimer = null
+    clearTimeout(changeTimer)
+    changeTimer = null
+    sessionPending = false
+    const attempt = controller
+    controller = null
+    attempt?.abort()
+    offline()
+  }
+  const visibility = () => document.hidden ? suspend() : open(true)
+  const hide = () => { pageHidden = true; suspend() }
+  const show = () => { pageHidden = false; void open(true) }
+  document.addEventListener('visibilitychange', visibility)
+  window.addEventListener('pagehide', hide)
+  window.addEventListener('pageshow', show)
   void open()
-  return () => { stopped = true; close(); clearTimeout(timer) }
+  return () => {
+    state = 'stopped'
+    document.removeEventListener('visibilitychange', visibility)
+    window.removeEventListener('pagehide', hide)
+    window.removeEventListener('pageshow', show)
+    suspend()
+  }
 }

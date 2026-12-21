@@ -29,7 +29,7 @@ import {
 } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { evaluateProactiveTrigger } from '../proactivity/engine.ts'
-import { classifyThreadReply, UnifiedLoopLedger as OpenLoopsEngine, STALE_SOURCE_REFUSAL_MS } from '../proactivity/unified-loops.ts'
+import { UnifiedLoopLedger as OpenLoopsEngine, STALE_SOURCE_REFUSAL_MS } from '../proactivity/unified-loops.ts'
 import {
   DAILY_CHECKIN_ALLOWED_TOOLS,
   TriggerEngine,
@@ -128,22 +128,25 @@ describe('Wave-2 M4: OpenLoopsEngine, Dual Dials, Attention, TriggerEngine, Sens
         assert.equal(second.dedupedByRev, true)
         assert.equal(extractorCalls, 1)
 
-        // 2. Deterministic thread state machine: pure acks never clear; nudges don't reset timers; substantive reply clears
-        assert.equal(classifyThreadReply('收到', 'out'), 'pure_ack')
-        assert.equal(classifyThreadReply('Thanks!', 'out'), 'pure_ack')
-        assert.equal(classifyThreadReply('好的我来处理', 'out'), 'substantive_reply')
-        assert.equal(classifyThreadReply('ping 一下进展', 'in'), 'nudge')
-
+        // No answer from the reading queue means waiting, even if the prose sounds conclusive.
         const primaryLoop = first.openLoops[0]!
+        for (const text of ['收到', 'Thanks!', '好的我来处理', 'ping 一下进展', 'Completed']) {
+          const pending = engine.applyThreadMessage({
+            owner: OWNER, stream: STREAM_A, direction: 'out', text, msgTs: baseNow + 1_000, dedupeKey: primaryLoop.dedupeKey,
+          })
+          assert.equal(pending.classification, 'waiting')
+          assert.deepEqual(pending.affectedLoops, [])
+        }
+
         const ackRes = engine.applyThreadMessage({
           owner: OWNER,
           stream: STREAM_A,
           direction: 'out',
           text: '收到',
           msgTs: baseNow + 5_000,
-          messageId: 'm2',
+          messageId: 'm2', answered: false, dedupeKey: primaryLoop.dedupeKey,
         })
-        assert.equal(ackRes.classification, 'pure_ack')
+        assert.equal(ackRes.classification, 'not_answered')
         assert.equal(engine.getLoop(primaryLoop.loopId)?.state, 'pending_me')
 
         const nudgeRes = engine.applyThreadMessage({
@@ -152,9 +155,9 @@ describe('Wave-2 M4: OpenLoopsEngine, Dual Dials, Attention, TriggerEngine, Sens
           direction: 'in',
           text: 'ping',
           msgTs: baseNow + 10_000,
-          messageId: 'm3',
+          messageId: 'm3', answered: false, dedupeKey: primaryLoop.dedupeKey,
         })
-        assert.equal(nudgeRes.classification, 'nudge')
+        assert.equal(nudgeRes.classification, 'not_answered')
         assert.equal(nudgeRes.waitTimersReset, false)
         assert.equal(engine.getLoop(primaryLoop.loopId)?.openedAt, baseNow)
         assert.equal(engine.getLoop(primaryLoop.loopId)?.triggerMsgTs, baseNow)

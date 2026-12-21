@@ -96,9 +96,6 @@ struct OptionCFusionAndSurfacesTests {
   @Test("Surface 3: Verification badge & cancelled_oob SSE smooth fade-out removes card")
   func verificationBadgeAndCancelledOobSSE() async throws {
     let port = 59101
-    let config = URLSessionConfiguration.ephemeral
-    config.protocolClasses = [OptionCSurfaceMockProtocol.self]
-
     OptionCSurfaceMockProtocol.install(port: port) { _, path in
       if path == "/api/desk" {
         return (200, [
@@ -143,8 +140,8 @@ struct OptionCFusionAndSurfacesTests {
       return (200, ["ok": true, "items": []])
     }
 
-    let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-test", configuration: config)
-    let inbox = CoreInbox(client: client)
+    let context = try SessionFixtures.context(port: port, using: OptionCSurfaceMockProtocol.self)
+    let inbox = context.reader
     await inbox.desk.refreshSuperAgent()
 
     #expect(inbox.desk.deskPendingMe.count == 1)

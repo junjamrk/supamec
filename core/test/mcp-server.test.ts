@@ -379,7 +379,7 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
     assert.equal(entUnkData.blocked, true)
     assert.equal(capRefreshCalls, 0)
 
-    // 6. manage_memory stamps origin='agent_inferred' into review_learnings and filters L4 memories from list
+    // 6. Without an assistant session, manage_memory blocks writes and filters L4 reads.
     const memListRes = await client.callTool({ name: 'manage_memory', arguments: { action: 'list' } })
     const { data: memListData } = readToolResult<{ items: Array<{ key: string }> }>(memListRes)
     assert.deepEqual(memListData.items.map(i => i.key), ['release_window'])
@@ -395,17 +395,9 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
         reason: 'Agent 从会话推断',
       },
     })
-    const { data: memWriteData } = readToolResult<{
-      ok: boolean
-      mode: string
-      proposal?: { origin: string, status: string, sourceRef: string }
-    }>(memWriteRes)
-    assert.equal(memWriteData.ok, true)
-    assert.equal(memWriteData.mode, 'queued_for_review')
-    assert.equal(memWriteData.proposal?.origin, 'agent_inferred')
-    assert.equal(memWriteData.proposal?.status, 'pending')
-    assert.equal(store.ownerMemory.listMemory(owner).length, 2) // untouched!
-    assert.equal(store.ownerMemory.listLearnings(owner, 'pending')[0]?.origin, 'agent_inferred')
+    assert.deepEqual(readToolResult<unknown>(memWriteRes).data, { ok: false, blocked: true })
+    assert.equal(store.ownerMemory.listMemory(owner).length, 2)
+    assert.equal(store.rawDb.prepare('SELECT COUNT(*) AS n FROM review_learnings WHERE owner=?').get(owner)?.n, 0)
 
     const memUndoRes = await client.callTool({
       name: 'manage_memory',
@@ -648,7 +640,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
   }
 }
 
-  it('maps mcp_tool and agent_run provenance in resolveRequestProvenance to agent_inferred instead of im_inferred', async t => {
+  it('rejects untrusted writes without a verified assistant session and accepts owner writes', async t => {
     const request = await loopbackFetchForTest(t)
     const dir = mkdtempSync(join(tmpdir(), 'mcp-prov-api-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -690,25 +682,23 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
       headers: Record<string, string>
       useSessionAuth?: boolean
       expectedApplied: boolean
-      expectedOrigin?: string
     }> = [
-      { key: 'k_mcp_body', body: { source: 'mcp_tool' }, headers: {}, expectedApplied: false, expectedOrigin: 'agent_inferred' },
-      { key: 'k_agent_body', body: { source: 'agent_run' }, headers: {}, expectedApplied: false, expectedOrigin: 'agent_inferred' },
+      { key: 'k_mcp_body', body: { source: 'mcp_tool' }, headers: {}, expectedApplied: false },
+      { key: 'k_agent_body', body: { source: 'agent_run' }, headers: {}, expectedApplied: false },
       {
         key: 'k_mcp_session_token',
         headers: { Authorization: `Bearer ${sessionToken}` },
         useSessionAuth: true,
         expectedApplied: false,
-        expectedOrigin: 'agent_inferred',
       },
       {
         key: 'k_spoofed_x_aiu_source_ignored',
         headers: { 'X-MEC-Source': 'mcp_tool' },
         expectedApplied: true,
       },
-      { key: 'k_session_hdr', headers: { 'X-MEC-Agent-Session': 'sess_1' }, expectedApplied: false, expectedOrigin: 'agent_inferred' },
-      { key: 'k_im_body', body: { source: 'im_inferred' }, headers: {}, expectedApplied: false, expectedOrigin: 'im_inferred' },
-      { key: 'k_sys_body', body: { source: 'system_observation' }, headers: {}, expectedApplied: false, expectedOrigin: 'system_observation' },
+      { key: 'k_session_hdr', headers: { 'X-MEC-Agent-Session': 'sess_1' }, expectedApplied: false },
+      { key: 'k_im_body', body: { source: 'im_inferred' }, headers: {}, expectedApplied: false },
+      { key: 'k_sys_body', body: { source: 'system_observation' }, headers: {}, expectedApplied: false },
     ]
 
     for (const c of cases) {
@@ -723,11 +713,13 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
           ...(c.body ? { provenance: c.body } : {}),
         }),
       })
-      assert.equal(res.status, 200, c.key)
-      const json = await res.json() as { applied: boolean, proposal?: { origin: string } }
-      assert.equal(json.applied, c.expectedApplied, c.key)
-      assert.equal(json.proposal?.origin, c.expectedOrigin, c.key)
+      assert.equal(res.status, c.expectedApplied ? 200 : 403, c.key)
+      if (c.expectedApplied) assert.equal((await res.json()).applied, true, c.key)
     }
+    const memory = await request(`${url}/api/memory`, { headers: { 'X-MEC-Token': token } })
+    assert.equal(memory.status, 200)
+    const { items }: { items: Array<{ key: string }> } = await memory.json()
+    assert.deepEqual(items.map(item => item.key), cases.filter(c => c.expectedApplied).map(c => c.key))
   })
 
   it('serves all tools cleanly over real StdioServerTransport subprocess with sanitized env', async t => {
@@ -803,9 +795,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
       name: 'manage_memory',
       arguments: { action: 'write', section: 'fact', key: 'stdio_fact', value: 'via mcp stdio' },
     })
-    const { data: memJson } = readToolResult<{ mode: string, proposal?: { origin: string } }>(mem)
-    assert.equal(memJson.mode, 'queued_for_review')
-    assert.equal(memJson.proposal?.origin, 'agent_inferred')
+    assert.deepEqual(readToolResult<unknown>(mem).data, { ok: false, blocked: true })
 
     const draft = await client.callTool({
       name: 'create_draft',

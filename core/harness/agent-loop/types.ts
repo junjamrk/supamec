@@ -148,6 +148,7 @@ export function resolveTurnCostUsd(
 
 export interface HarnessAgentLoopOptions {
   sessionId: string
+  usagePurpose?: 'chief' | 'assistant'
   runId?: string
   model: string
   effort?: 'low' | 'medium' | 'high' | 'max'

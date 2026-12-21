@@ -2,7 +2,7 @@ import { z } from 'zod'
 
 /**
  * Graded autonomy: one level scale for every action the agent can take, set per action × audience by
- * the owner. The matrix is a ceiling; red lines, untrusted input and a weak model only lower it.
+ * the owner. A session can override its cell. Safety checks can only lower the selected level.
  *
  *   observe      notice only, no draft
  *   draft        prepare it, the owner sends it
@@ -12,14 +12,17 @@ import { z } from 'zod'
  */
 export const autonomyLevels = ['observe', 'draft', 'ask', 'auto_undo', 'silent_auto'] as const
 export type AutonomyLevel = typeof autonomyLevels[number]
-export const autonomyActions = ['local_work', 'draft', 'reply_1to1', 'group_post', 'pr_comment_push', 'calendar_change'] as const
-export type AutonomyAction = typeof autonomyActions[number]
+export const autonomyActions = ['local_work', 'draft', 'reply_1to1', 'group_post', 'pr_comment_push', 'calendar_change', 'computer_use'] as const
+const scenarioAction = z.string().refine((id): id is `scenario.${string}.${string}` =>
+  /^scenario\.[a-z][a-z0-9._-]{0,79}\.[a-z][a-z0-9._-]{0,79}$/u.test(id), 'Invalid scenario action')
+export const autonomyActionSchema = z.union([z.enum(autonomyActions), scenarioAction])
+export type AutonomyAction = z.infer<typeof autonomyActionSchema>
 export const autonomyAudiences = ['self', 'known_1to1', 'group', 'external'] as const
 export type AutonomyAudience = typeof autonomyAudiences[number]
 
 export const autonomyLevelSchema = z.enum(autonomyLevels)
-export const autonomyMatrixSchema = z.record(z.enum(autonomyActions), z.record(z.enum(autonomyAudiences), autonomyLevelSchema).optional())
-export type AutonomyMatrix = Partial<Record<AutonomyAction, Partial<Record<AutonomyAudience, AutonomyLevel>>>>
+export const autonomyMatrixSchema = z.record(autonomyActionSchema, z.record(z.enum(autonomyAudiences), autonomyLevelSchema))
+export type AutonomyMatrix = z.infer<typeof autonomyMatrixSchema>
 
 const RANK: Readonly<Record<AutonomyLevel, number>> = Object.freeze({ observe: 0, draft: 1, ask: 2, auto_undo: 3, silent_auto: 4 })
 
@@ -90,6 +93,10 @@ export function factoryAutonomy(action: AutonomyAction, audience: AutonomyAudien
 }
 
 export interface AutonomyCaps {
+  sessionLevel?: AutonomyLevel | null
+  defaultLevel?: AutonomyLevel
+  firstContact?: boolean
+  largeAudience?: boolean
   /** Model compatibility tier of the model that would act. */
   modelTier?: 'certified' | 'degraded' | 'unsupported'
   redLines?: readonly string[]
@@ -99,13 +106,14 @@ export interface AutonomyCaps {
 export interface ResolvedAutonomy {
   level: AutonomyLevel
   configured: AutonomyLevel
-  source: 'owner' | 'factory'
+  source: 'session' | 'owner' | 'factory'
   cappedBy: string[]
 }
 
 export function resolveAutonomy(matrix: AutonomyMatrix | undefined, action: AutonomyAction, audience: AutonomyAudience, caps: AutonomyCaps = {}): ResolvedAutonomy {
   const owned = matrix?.[action]?.[audience]
-  const configured = owned ?? factoryAutonomy(action, audience)
+  const configured = caps.sessionLevel ?? owned ?? caps.defaultLevel ?? factoryAutonomy(action, audience)
+  const source = caps.sessionLevel != null ? 'session' : owned !== undefined ? 'owner' : 'factory'
   let level = configured
   const cappedBy: string[] = []
   const cap = (ceiling: AutonomyLevel, reason: string) => {
@@ -115,7 +123,9 @@ export function resolveAutonomy(matrix: AutonomyMatrix | undefined, action: Auto
   if (caps.modelTier === 'degraded') cap('ask', 'model_degraded')
   if (caps.redLines?.length) cap('ask', `red_line:${[...caps.redLines].sort().join(',')}`)
   if (caps.untrustedInput) cap('ask', 'untrusted_input')
-  return { level, configured, source: owned ? 'owner' : 'factory', cappedBy }
+  if (caps.firstContact) cap('ask', 'first_contact')
+  if (caps.largeAudience) cap('ask', 'large_audience')
+  return { level, configured, source, cappedBy }
 }
 
 export function outboundAutonomyAction(op: { kind: string }, targetKind: string, actionKind?: string): AutonomyAction {

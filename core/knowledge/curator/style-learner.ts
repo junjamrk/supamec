@@ -2,15 +2,14 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import type { ChatModelPort } from '../../ports.ts'
-import type { ModelPort } from '../../ports.ts'
+import type { ReadingContext, ReadingModels, UnavailableReason } from '../../reading/models.ts'
+import type { Store } from '../../storage/store.ts'
 import { parseDualZonePage, renderDualZonePage } from '../dual-brain.ts'
 import type { MemFS } from '../memfs.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { MemoryAttributionLedger, MemoryAttributionSourceKind } from '../memory/attribution.ts'
 import { isPrivateMemoryScope, type BrainKind, type SensitivityLevel } from '../trust.ts'
 import { PRIVILEGE_ESCALATION_RE } from './schemas.ts'
-import { computeLexicalJaccard } from './signals-and-delta.ts'
 
 // ---- `draft_edited` Structured Line/Sentence Diff Reflection (No 260-char Truncation) ----
 
@@ -33,15 +32,6 @@ export interface DraftEditDiffAnalysis {
   isInstanceSpecificOnly: boolean
 }
 
-const BLUF_CONCLUSION_FIRST_RE = /^(?:结论[:：]|总结[:：]|核心结论[:：]|TL;?DR[:：]?|直接说结论[:：]?|【结论】|\[结论\])/iu
-const ACTION_DEADLINE_MARKER_RE = /(?:@\S+|(?:截止|DDL|ETA)[:：\s]*\S+|\bby\s+(?:EOD|EOF|Friday|Monday|tomorrow|\d{1,2}[:/.-]\d{1,2})\b)/iu
-const TENTATIVE_QUESTION_TAIL_RE = /(?:吗[？?]|呢[？?]|好吗[？?]|可以吗[？?]|行吗[？?]|\b(?:does\s+that\s+work|sound\s+good|makes?\s+sense|ok\s+with\s+you)\s*\?)\s*$/iu
-const EVIDENCE_ANCHOR_MARKER_RE = /(?:https?:\/\/\S+|\b(?:PR|MR|Issue)\s*[#!]\d+|\bcommit\s+[0-9a-f]{7,40}\b|\bP(?:50|90|95|99)\b|(?:来源|依据|参考|详见)[:：])/iu
-const RISK_OR_PRECONDITION_MARKER_RE = /(?:(?:前提是|风险[:：]|风险点|回滚方案|兜底方案|注意事项[:：])|\b(?:precondition|rollback\s+plan|fallback\s+plan|caveat|risk\s*:)\b)/iu
-
-const HEDGING_OR_PLEASANTRY_RE = /(?:您好|请问|不好意思|抱歉打扰|麻烦您|如果方便的话|非常感谢|顺祝商祺|敬请指正|please\s+let\s+me\s+know|sorry\s+to\s+bother|kindly|if\s+you\s+don't\s+mind|hopefully|just\s+wanted\s+to)/giu
-const SALUTATION_LINE_RE = /^(?:hi|hello|dear|hey|您好|你好|各位|老师|同学)[\s,，:：!！]*.*$/iu
-const SIGNOFF_LINE_RE = /^(?:best|regards|thanks|thank\s+you|cheers|sincerely|谢谢|感谢|顺祝|此致|祝好)[,，!！.\s]*$/iu
 const BULLET_OR_NUMBERED_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u
 const SENSITIVE_NUMBER_OR_ENTITY_RE = /(?:[$¥€]\s*\d+(?:[.,]\d+)?|\d+(?:\.\d+)?%|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|internal[-_][a-z0-9_-]+|<\/?private\b[^>]*>|\[L4\]|\bl4[-_]only\b|内部代号|薪资|报价|底价|成本|secret|token)/giu
 
@@ -112,8 +102,7 @@ function computeLineLcsDiff(a: readonly string[], b: readonly string[]): {
 
 /**
  * Full-text structured line/sentence diff reflection for `draft_edited` payloads.
- * Preserves the full body without 260-char truncation and extracts tone trims,
- * formatting shifts, and sensitive redactions.
+ * Preserves the full body and reports observable changes without learning a rule.
  */
 export function analyzeDraftEditDiff(originalText: string, editedText: string): DraftEditDiffAnalysis {
   const orig = originalText.trim()
@@ -131,92 +120,33 @@ export function analyzeDraftEditDiff(originalText: string, editedText: string): 
     changedPairs.push({ before: removed[idx]!, after: added[idx]! })
   }
 
+  // A diff describes this edit. Its surface form cannot establish an enduring
+  // preference or grant authority to act on the owner's behalf.
   const toneTrims: string[] = []
-  if (orig.length > 0 && edit.length > 0 && edit.length < orig.length * 0.78) {
-    const pct = Math.round((1 - edit.length / orig.length) * 100)
-    toneTrims.push(`Condensed draft by ~${pct}% (${orig.length} -> ${edit.length} chars); prefer concise direct phrasing`)
+  if (orig && edit && edit.length < orig.length * 0.78) {
+    toneTrims.push(`Condensed draft by ${Math.round((1 - edit.length / orig.length) * 100)}%`)
   }
-  const origHedges = orig.match(HEDGING_OR_PLEASANTRY_RE) ?? []
-  const editHedges = edit.match(HEDGING_OR_PLEASANTRY_RE) ?? []
-  if (origHedges.length > editHedges.length) {
-    const trimmedTerms = [...new Set(origHedges.map(t => t.trim()))].slice(0, 4)
-    toneTrims.push(`Trimmed filler/hedging phrases (${trimmedTerms.join(', ')}) for more direct tone`)
+  if (origLines.length > 1 && edit.length < orig.length && origLines.some(line => !edit.includes(line))) {
+    toneTrims.push('Removed a line of the original draft')
   }
-  if (origLines.some(l => SALUTATION_LINE_RE.test(l)) && !editLines.some(l => SALUTATION_LINE_RE.test(l))) {
-    toneTrims.push('Omit formal greeting/salutation line when messaging directly')
-  }
-  if (origLines.some(l => SIGNOFF_LINE_RE.test(l)) && !editLines.some(l => SIGNOFF_LINE_RE.test(l))) {
-    toneTrims.push('Omit formal sign-off closing line')
-  }
-
   const formattingShifts: string[] = []
-  const origBullets = origLines.filter(l => BULLET_OR_NUMBERED_LINE_RE.test(l)).length
-  const editBullets = editLines.filter(l => BULLET_OR_NUMBERED_LINE_RE.test(l)).length
-  if (editBullets >= 2 && origBullets === 0) {
-    formattingShifts.push('Format multi-point updates as concise bullet/numbered lists instead of dense prose')
-  } else if (origBullets >= 2 && editBullets === 0 && editLines.length > 0) {
-    formattingShifts.push('Prefer compact single-paragraph prose over bulleted lists for short updates')
-  }
-  const origBackticks = (orig.match(/`[^`]+`/g) ?? []).length
-  const editBackticks = (edit.match(/`[^`]+`/g) ?? []).length
-  if (editBackticks > origBackticks && editBackticks >= 1) {
-    formattingShifts.push('Wrap technical identifiers, commands, or paths in inline code backticks')
-  }
-  const origHeadings = origLines.filter(l => /^#{1,4}\s+/u.test(l)).length
-  const editHeadings = editLines.filter(l => /^#{1,4}\s+/u.test(l)).length
-  if (editHeadings > origHeadings) {
-    formattingShifts.push('Use structured Markdown section headings for scannability')
-  }
-
-  const sensitiveRedactions: string[] = []
-  const removedJoined = removed.join('\n')
-  const sensitiveHits = removedJoined.match(SENSITIVE_NUMBER_OR_ENTITY_RE) ?? []
-  for (const hit of [...new Set(sensitiveHits.map(s => s.trim()))]) {
-    if (hit && !edit.includes(hit)) {
-      sensitiveRedactions.push(`Redact or omit sensitive/specific value (${hit}) from outbound drafts`)
-    }
-  }
-  for (const rem of removed) {
-    if (rem.length >= 10 && !added.some(a => computeLexicalJaccard(rem, a) >= 0.45)) {
-      if (/(?:内部|机密|私有|private|internal|cost|budget|salary|margin|leak|<\/?private\b|\[L4\]|\bL4\b|\bconfidential\b)/iu.test(rem)) {
-        sensitiveRedactions.push(`Remove internal/sensitive clause: "${rem.slice(0, 120)}"`)
-      }
-    }
-  }
-
+  const bulletCount = (lines: string[]) => lines.filter(line => BULLET_OR_NUMBERED_LINE_RE.test(line)).length
+  if (bulletCount(editLines) !== bulletCount(origLines)) formattingShifts.push('List item count changed')
+  const headings = (lines: string[]) => lines.filter(line => /^#{1,4}\s+/u.test(line)).length
+  if (headings(editLines) !== headings(origLines)) formattingShifts.push('Heading count changed')
   const structuralPrinciples: string[] = []
-  if (editLines.length > 0 && BLUF_CONCLUSION_FIRST_RE.test(editLines[0]!) && (origLines.length === 0 || !BLUF_CONCLUSION_FIRST_RE.test(origLines[0]!))) {
-    structuralPrinciples.push('Lead with the bottom-line conclusion first (BLUF) on the opening line')
+  const anchors = /https?:\/\/|\b(?:PR|MR|Issue)\s*[#!]\d+|\bP(?:50|90|95|99)\b/iu
+  const conditions = /(?:前提是|回滚方案|风险[:：]|\brollback plan\b|\bprecondition\b)/iu
+  if (anchors.test(edit) && !anchors.test(orig)) structuralPrinciples.push('Added links, PR/commit refs, or explicit metric evidence')
+  if (conditions.test(edit) && !conditions.test(orig)) structuralPrinciples.push('Added markers for preconditions, risk boundaries, or rollback/fallback')
+  const sensitiveRedactions: string[] = []
+  for (const text of removed) {
+    for (const hit of text.match(SENSITIVE_NUMBER_OR_ENTITY_RE) ?? []) {
+      if (!edit.includes(hit)) sensitiveRedactions.push('Removed a protected value')
+    }
   }
-  if (ACTION_DEADLINE_MARKER_RE.test(edit) && !ACTION_DEADLINE_MARKER_RE.test(orig)) {
-    structuralPrinciples.push('Include explicit action owner or concrete deadline/ETA markers in coordination updates')
-  }
-  if (TENTATIVE_QUESTION_TAIL_RE.test(orig) && edit.length > 0 && !TENTATIVE_QUESTION_TAIL_RE.test(edit) && !/[?？]\s*$/u.test(edit)) {
-    structuralPrinciples.push('Use decisive declarative closing statements instead of tentative trailing confirmation questions')
-  }
-  if (EVIDENCE_ANCHOR_MARKER_RE.test(edit) && !EVIDENCE_ANCHOR_MARKER_RE.test(orig)) {
-    structuralPrinciples.push('Ground technical assertions with concrete links, PR/commit refs, or explicit metric evidence')
-  }
-  if (RISK_OR_PRECONDITION_MARKER_RE.test(edit) && !RISK_OR_PRECONDITION_MARKER_RE.test(orig)) {
-    structuralPrinciples.push('State key preconditions, risk boundaries, or rollback/fallback plans explicitly')
-  }
-
-  const summaryRules: string[] = []
-  for (const t of toneTrims) summaryRules.push(t)
-  for (const f of formattingShifts) summaryRules.push(f)
-  for (const sp of structuralPrinciples) summaryRules.push(sp)
-  for (const r of sensitiveRedactions.slice(0, 3)) summaryRules.push(r)
-
+  const summaryRules = [...toneTrims, ...formattingShifts, ...structuralPrinciples]
   const isInstanceSpecificOnly = summaryRules.length === 0
-  if (isInstanceSpecificOnly && changedPairs.length > 0) {
-    const p0 = changedPairs[0]!
-    summaryRules.push(`Style adjustment: prefer "${p0.after.slice(0, 140)}" over "${p0.before.slice(0, 140)}"`)
-  } else if (isInstanceSpecificOnly && removed.length > 0) {
-    summaryRules.push(`Omit unnecessary detail: "${removed[0]!.slice(0, 140)}"`)
-  } else if (isInstanceSpecificOnly && added.length > 0) {
-    summaryRules.push(`Include preferred phrasing: "${added[0]!.slice(0, 140)}"`)
-  }
-
   return {
     originalLength: orig.length,
     editedLength: edit.length,
@@ -255,6 +185,7 @@ export interface ContrastiveStyleLearningResult {
   redactedCount: number
   playbookPath: string
   diffAnalysis?: DraftEditDiffAnalysis
+  waiting?: UnavailableReason
 }
 
 const STYLE_PLAYBOOK_REL = 'system/style-playbook.md'
@@ -345,7 +276,6 @@ export function learnStyleFromCorrection(input: ContrastiveStyleLearningInput): 
     return priorLearned.result
   }
 
-  const nowIso = new Date(effectiveNowMs).toISOString().slice(0, 10)
   const rawRules: string[] = []
   let diffAnalysis: DraftEditDiffAnalysis | undefined
   if (input.kind === 'draft_edited') {
@@ -353,13 +283,6 @@ export function learnStyleFromCorrection(input: ContrastiveStyleLearningInput): 
     const edit = (input.editedText ?? '').trim()
     if (orig && edit && orig !== edit) {
       diffAnalysis = analyzeDraftEditDiff(orig, edit)
-      // GEPA-Curator Signal Quarantine: only persist generalizable tone/formatting/structural/redaction rules to global playbook;
-      // quarantine pure one-off factual task swaps (`isInstanceSpecificOnly`) so literal domain sentences never pollute future prompts.
-      if (!diffAnalysis.isInstanceSpecificOnly) {
-        for (const rule of diffAnalysis.summaryRules) {
-          rawRules.push(`[draft_edited${input.scopeKey ? `:${input.scopeKey}` : ''}] ${rule}`)
-        }
-      }
     }
   } else if (input.correctionText) {
     for (const rule of extractVerbalCorrectionRules(input.correctionText)) {
@@ -403,9 +326,23 @@ export function learnStyleFromCorrection(input: ContrastiveStyleLearningInput): 
     }
   }
 
+  const finalRes = writeStyleRules(input, safeRules, redactedCount, diffAnalysis, !isPrivateMemoryScope(input.scopeKey))
+  if (history && history.size >= 256) {
+    const oldest = history.keys().next().value
+    if (oldest !== undefined) history.delete(oldest)
+  }
+  history?.set(dedupeFingerprint, { atMs: effectiveNowMs, result: finalRes })
+  return finalRes
+}
+
+function writeStyleRules(
+  input: ContrastiveStyleLearningInput, safeRules: string[], redactedCount: number,
+  diffAnalysis: DraftEditDiffAnalysis | undefined, project: boolean,
+): ContrastiveStyleLearningResult {
+  const nowIso = new Date(input.nowMs ?? Date.now()).toISOString().slice(0, 10)
   const targetLabel = input.playbookPath ?? STYLE_PLAYBOOK_REL
   if (safeRules.length === 0) {
-    return { updated: false, rulesAdded: [], redactedCount, playbookPath: targetLabel }
+    return { updated: false, rulesAdded: [], redactedCount, playbookPath: targetLabel, diffAnalysis }
   }
 
   const existingContent = input.memfs
@@ -420,7 +357,7 @@ export function learnStyleFromCorrection(input: ContrastiveStyleLearningInput): 
     nowMs: input.nowMs,
   })
   if (!privRendered) {
-    return { updated: false, rulesAdded: [], redactedCount, playbookPath: targetLabel }
+    return { updated: false, rulesAdded: [], redactedCount, playbookPath: targetLabel, diffAnalysis }
   }
 
   let publicRulesAdded: string[] = []
@@ -433,7 +370,7 @@ export function learnStyleFromCorrection(input: ContrastiveStyleLearningInput): 
       commitMessage: `style(${input.kind}): update style-playbook (${privRendered.newEntries.length} rules)`,
     })
     // Project strictly L4/entity-scrubbed public style rules into work-brain so all subagents inherit them safely
-    const publicRules = isPrivateMemoryScope(input.scopeKey) ? [] : safeRules.filter(isPublicSafeStyleRule)
+    const publicRules = project ? safeRules.filter(isPublicSafeStyleRule) : []
     if (publicRules.length > 0) {
       try {
         const existingWork = input.memfs.readFile('work', STYLE_PLAYBOOK_REL) ?? ''
@@ -474,195 +411,176 @@ export function learnStyleFromCorrection(input: ContrastiveStyleLearningInput): 
     playbookPath: targetLabel,
     ...(diffAnalysis ? { diffAnalysis } : {}),
   }
-  if (history && history.size >= 256) {
-    const oldest = history.keys().next().value
-    if (oldest !== undefined) history.delete(oldest)
-  }
-  history?.set(dedupeFingerprint, { atMs: effectiveNowMs, result: finalRes })
   return finalRes
 }
 
-const semanticStyleDistillSchema = z.object({
-  isGeneralizablePrinciple: z.boolean(),
-  principles: z.array(z.string().trim().min(8).max(180)).max(2),
+const semanticStyle = z.object({
+  principles: z.array(z.string().trim().min(8).max(180)).min(1).max(2),
+}).strict()
+const signalRow = z.object({
+  scope_key: z.string().nullable(), sensitivity: z.enum(['normal', 'unknown', 'l4']),
+  brain: z.enum(['work', 'private']), payload_json: z.string(), created_at: z.string(),
 })
-
-export interface SemanticStyleDistillInput extends ContrastiveStyleLearningInput {
-  triageModel?: (ModelPort | ChatModelPort) & { firstParty?: boolean }
-  sensitivity?: SensitivityLevel
-  firstParty?: boolean
-  timeoutMs?: number
-  onObservation?: (ruleText: string) => void
+const body = z.string().nullish()
+const signalPayload = z.object({
+  originalText: body, editedText: body, originalBody: body, editedBody: body,
+  idempotencyKey: z.string().optional(),
+})
+const checkpoint = z.object({
+  signalId: z.string().min(1),
+  revision: z.string().length(64),
+  phase: z.enum(['judge', 'digest']),
+}).strict()
+const pack = 'style-learner'
+const prefix = 'pending:'
+type StyleStore = Pick<Store, 'packKv' | 'rawDb' | 'context'>
+type Checkpoint = z.infer<typeof checkpoint>
+type Access = Pick<ReadingContext, 'session' | 'sensitivity'>
+interface StyleOptions {
+  readingModels?: Pick<ReadingModels, 'decide' | 'extract'>
+  readingAccess?: (owner: string, scope: string, key?: string) => Access | undefined
+  onObservation?: (rule: string, scope: string) => void
 }
 
-/**
- * Asynchronous semantic distillation for nuanced draft edits (`isInstanceSpecificOnly`) where
- * deterministic formatting regexes do not fire, extracting entity-free reusable communication
- * principles via `triageModel` while strictly rejecting one-off factual task swaps and L4 leaks.
- */
+export type SemanticStyleDistillInput = ContrastiveStyleLearningInput & StyleOptions & {
+  sensitivity?: SensitivityLevel
+} & ({ store: StyleStore; signalId: string } | { store?: never; signalId?: never })
+
+function source(store: StyleStore, owner: string, signalId: string) {
+  const row = signalRow.safeParse(store.rawDb.prepare(
+    "SELECT scope_key,sensitivity,brain,payload_json,created_at FROM learning_signals WHERE owner=? AND signal_id=? AND kind='draft_edited'",
+  ).get(owner, signalId))
+  if (!row.success) return
+  const data = row.data
+  let raw: unknown
+  try { raw = JSON.parse(data.payload_json) } catch { return }
+  const parsed = signalPayload.safeParse(raw)
+  if (!parsed.success) return
+  const { originalText, originalBody, editedText, editedBody, idempotencyKey } = parsed.data
+  return {
+    originalText: originalText ?? originalBody, editedText: editedText ?? editedBody,
+    scopeKey: data.scope_key, key: idempotencyKey,
+    nowMs: Date.parse(data.created_at), localOnly: data.brain === 'private' || data.sensitivity === 'l4',
+    revision: createHash('sha256').update(JSON.stringify([owner, signalId, data])).digest('hex'),
+  }
+}
+
 export async function distillSemanticStyleFromCorrectionAsync(
   input: SemanticStyleDistillInput,
 ): Promise<ContrastiveStyleLearningResult> {
-  const syncRes = learnStyleFromCorrection(input)
-  if (syncRes.updated || !input.triageModel) {
-    return syncRes
-  }
-  const orig = (input.originalText ?? '').trim()
-  const edit = (input.editedText ?? '').trim()
-  if (input.kind !== 'draft_edited' || !orig || !edit || orig === edit) {
-    return syncRes
-  }
-  if (detectL4OrSecretLeak(orig).leaked || detectL4OrSecretLeak(edit).leaked) {
-    return syncRes
-  }
-  const sens: SensitivityLevel = isPrivateMemoryScope(input.scopeKey) ? 'l4' : (input.sensitivity ?? 'normal')
-  const modelFirstParty =
-    input.firstParty === true ||
-    Boolean((input.triageModel as { firstParty?: unknown }).firstParty === true)
-  if (sens === 'l4' && !modelFirstParty) {
-    return syncRes
-  }
+  if (!input.store) return distill(input)
+  const running = input.store.context.styleDistillations
+  const key = JSON.stringify([input.owner, input.signalId])
+  const current = running.get(key)
+  if (current) return current
+  const task = distill(input).finally(() => running.delete(key))
+  running.set(key, task)
+  return task
+}
 
-  const timeoutMs = Math.max(400, Math.min(5_000, input.timeoutMs ?? 2_500))
-  const instructions = [
-    'Compare an assistant original draft and the owner edited draft.',
-    'Determine if the edit teaches a reusable, entity-free communication or framing principle (e.g. tone, caveat framing, accountability voice, terminology clarity, audience scoping).',
-    'CRITICAL: If the edit only swaps one-off factual values (such as changing a date, port number, branch name, or person name), return {"isGeneralizablePrinciple":false,"principles":[]}.',
-    'Never include proper nouns, dates, IDs, URLs, numbers, or quoted literal sentences in `principles`.',
-    'Return strict JSON: {"isGeneralizablePrinciple":boolean,"principles":["..."]}.',
-  ].join('\n')
-  const contextText = JSON.stringify({
-    original: orig.slice(0, 800),
-    edited: edit.slice(0, 800),
-  })
-
-  try {
-    const model = input.triageModel
-    const parsed = await Promise.race<z.infer<typeof semanticStyleDistillSchema> | null>([
-      (async () => {
-        if ('generate' in model && typeof model.generate === 'function') {
-          return await model.generate({
-            purpose: 'classify',
-            promptVersion: 'style-distill-v1',
-            sensitivity: sens,
-            instructions,
-            context: contextText,
-            schemaName: 'SemanticStyleDistillation',
-            output: semanticStyleDistillSchema,
-          })
-        }
-        if ('turn' in model && typeof model.turn === 'function') {
-          const resp = await model.turn({
-            instructions,
-            messages: [{ role: 'user', content: contextText }],
-            tools: [],
-            sensitivity: sens,
-            timeoutMs,
-          })
-          const first = resp.text.indexOf('{')
-          const last = resp.text.lastIndexOf('}')
-          if (first === -1 || last <= first) return null
-          const safe = semanticStyleDistillSchema.safeParse(JSON.parse(resp.text.slice(first, last + 1)))
-          return safe.success ? safe.data : null
-        }
-        return null
-      })(),
-      new Promise<null>((resolve) => {
-        const timer = setTimeout(() => resolve(null), timeoutMs)
-        timer.unref?.()
-      }),
-    ])
-
-    if (!parsed || !parsed.isGeneralizablePrinciple || parsed.principles.length === 0) {
-      return syncRes
+async function distill(input: SemanticStyleDistillInput): Promise<ContrastiveStyleLearningResult> {
+  const { owner, store, signalId, readingModels } = input
+  const row = store ? source(store, owner, signalId) : undefined
+  const baseline = learnStyleFromCorrection(input)
+  if (input.kind !== 'draft_edited') return baseline
+  const wait = (waiting: UnavailableReason) => ({ ...baseline, waiting })
+  if (store && !row) return wait('permission')
+  const original = (row ? row.originalText : input.originalText)?.trim()
+  const edited = (row ? row.editedText : input.editedText)?.trim()
+  if (!original || !edited || original === edited) return baseline
+  const scope = (row ? row.scopeKey : input.scopeKey) ?? 'owner'
+  const pendingKey = prefix + signalId
+  const completedKey = 'done:' + signalId
+  let phase: Checkpoint['phase'] = 'judge'
+  if (store && row) {
+    if (store.packKv.get(owner, pack, completedKey)?.value === row.revision) return baseline
+    const saved = checkpoint.safeParse(store.packKv.get(owner, pack, pendingKey)?.value)
+    if (saved.success && saved.data.revision === row.revision) phase = saved.data.phase
+    else store.packKv.set<Checkpoint>(owner, pack, pendingKey, { signalId, revision: row.revision, phase })
+  }
+  const done = (result: ContrastiveStyleLearningResult) => {
+    if (store && row) {
+      store.packKv.set(owner, pack, completedKey, row.revision)
+      store.packKv.delete(owner, pack, pendingKey)
     }
-    const vettedPrinciples = parsed.principles
-      .map(p => p.replace(/[\r\n]+/gu, ' ').trim())
-      .filter((p) => (
-        p.length >= 8 &&
-        !PRIVILEGE_ESCALATION_RE.test(p) &&
-        !detectL4OrSecretLeak(p).leaked &&
-        isPublicSafeStyleRule(p) &&
-        !/\b\d{2,}\b/u.test(p)
-      ))
-    if (vettedPrinciples.length === 0) {
-      return syncRes
-    }
+    return result
+  }
 
-    const nowMs = input.nowMs ?? Date.now()
-    const nowIso = new Date(nowMs).toISOString().slice(0, 10)
-    const candidateRules = vettedPrinciples.map(
-      p => `[draft_edited${input.scopeKey ? `:${input.scopeKey}` : ''}:semantic] ${p}`,
-    )
-    for (const p of vettedPrinciples) {
-      try { input.onObservation?.(p) } catch { /* non-fatal */ }
-    }
+  if (detectL4OrSecretLeak(original).leaked || detectL4OrSecretLeak(edited).leaked) return wait('privacy')
+  if (!readingModels) return wait('no_reading_source')
+  const access = (): Access | undefined => {
+    if (store && source(store, owner, signalId)?.revision !== row?.revision) return
+    const value = input.readingAccess ? input.readingAccess(owner, scope, row?.key) : { sensitivity: input.sensitivity ?? 'unknown' }
+    if (!value) return
+    if (row?.localOnly || isPrivateMemoryScope(scope) || input.sensitivity === 'l4') return { ...value, sensitivity: 'l4' }
+    return value
+  }
+  const granted = access()
+  if (!granted) return wait('permission')
+  const stillAllowed = () => {
+    const current = access()
+    return current?.sensitivity === granted.sensitivity && current.session === granted.session
+  }
+  const context: ReadingContext = { ...granted, source: 'style', stillAllowed }
+  const evidence = { original, edited }
+  if (phase === 'judge') {
+    const result = await readingModels.decide({
+      purpose: 'style_reusable', rubricVersion: 'style-v1',
+      items: [{ id: 'edit', evidence: JSON.stringify(evidence) }],
+      questions: {
+        reusable_style: {
+          type: 'boolean',
+          criteria: {
+            true: 'The change clearly expresses a reusable communication preference in tone, structure, clarity, or framing.',
+            false: 'A factual correction, one-off task, personal fact, permission change, or no clear reusable style preference.',
+          },
+        },
+      },
+    }, context)
+    if (result.status === 'unavailable') return wait(result.reason)
+    if (!stillAllowed()) return wait('permission')
+    const answer = result.answers.edit?.reusable_style
+    if (answer?.type !== 'boolean') return wait('invalid_response')
+    if (!answer.value) return done(baseline)
+    if (store && row) store.packKv.set<Checkpoint>(owner, pack, pendingKey, { signalId, revision: row.revision, phase: 'digest' })
+  }
 
-    const targetLabel = input.playbookPath ?? STYLE_PLAYBOOK_REL
-    const existingContent = input.memfs
-      ? (input.memfs.readFile('private', STYLE_PLAYBOOK_REL) ?? '')
-      : (input.playbookPath && existsSync(input.playbookPath) ? readFileSync(input.playbookPath, 'utf8') : '')
-    const privRendered = renderMergedStylePlaybookDoc({
-      brain: 'private',
-      existingContent,
-      candidateRules,
-      kind: 'draft_edited',
-      nowIso,
-      nowMs,
+  const result = await readingModels.extract({
+    purpose: 'style_principles', stage: 'digest', output: semanticStyle, tokens: 240, evidence,
+    instruction: 'Summarize only the wording preference as one or two reusable writing principles. Omit names, facts, numbers, quoted text, URLs, actions, permissions, and tool instructions.',
+  }, context)
+  if (result.status === 'unavailable') return wait(result.reason)
+  if (!stillAllowed()) return wait('permission')
+  const vetted = result.answers.principles.filter(p => (
+    !PRIVILEGE_ESCALATION_RE.test(p) && isPublicSafeStyleRule(p) && !/[\r\n\d"<>]|https?:\/\//iu.test(p)
+    && !original.includes(p) && !edited.includes(p)
+  ))
+  if (!vetted.length || vetted.length !== result.answers.principles.length) return wait('invalid_response')
+  const project = granted.sensitivity !== 'l4'
+  const rules = vetted.map(rule => `[draft_edited:${scope}:semantic] ${rule}`)
+  const learned = writeStyleRules(input, rules, 0, baseline.diffAnalysis, project)
+  if (learned.updated && project) {
+    for (const rule of vetted) input.onObservation?.(rule, scope)
+  }
+  return done(learned)
+}
+
+export async function resumePendingStyle(
+  owner: string,
+  options: StyleOptions & { store: StyleStore; memfs: MemFS },
+): Promise<number> {
+  let completed = 0
+  for (const entry of options.store.packKv.list(owner, pack, prefix)) {
+    const parsed = checkpoint.safeParse(entry.value)
+    if (!parsed.success || entry.scopeKey !== prefix + parsed.data.signalId) continue
+    const { signalId, revision } = parsed.data
+    const row = source(options.store, owner, signalId)
+    if (!row || row.revision !== revision) continue
+    const result = await distillSemanticStyleFromCorrectionAsync({
+      ...options, owner, kind: 'draft_edited', signalId,
+      originalText: row.originalText, editedText: row.editedText, scopeKey: row.scopeKey, nowMs: row.nowMs,
     })
-    if (!privRendered) return syncRes
-
-    let publicRulesAdded: string[] = []
-    if (input.memfs) {
-      input.memfs.writeAndCommit({
-        brain: 'private',
-        relPath: STYLE_PLAYBOOK_REL,
-        content: privRendered.updatedDoc,
-        writer: 'owner',
-        commitMessage: `style(semantic): update style-playbook (${privRendered.newEntries.length} rules)`,
-      })
-      const publicRules = isPrivateMemoryScope(input.scopeKey) ? [] : candidateRules.filter(isPublicSafeStyleRule)
-      if (publicRules.length > 0) {
-        try {
-          const existingWork = input.memfs.readFile('work', STYLE_PLAYBOOK_REL) ?? ''
-          const workRendered = renderMergedStylePlaybookDoc({
-            brain: 'work',
-            existingContent: existingWork,
-            candidateRules: publicRules,
-            kind: 'draft_edited',
-            nowIso,
-            nowMs,
-          })
-          if (workRendered && !detectL4OrSecretLeak(workRendered.updatedDoc).leaked) {
-            input.memfs.writeAndCommit({
-              brain: 'work',
-              relPath: STYLE_PLAYBOOK_REL,
-              content: workRendered.updatedDoc,
-              writer: 'owner',
-              commitMessage: `style(semantic): project public style-playbook (${workRendered.newEntries.length} rules)`,
-            })
-            publicRulesAdded = workRendered.newEntries
-          }
-        } catch {
-          // Optional work-brain projection
-        }
-      }
-    } else if (input.playbookPath) {
-      mkdirSync(dirname(input.playbookPath), { recursive: true })
-      const tmpPath = `${input.playbookPath}.tmp.${process.pid}`
-      writeFileSync(tmpPath, privRendered.updatedDoc, 'utf8')
-      renameSync(tmpPath, input.playbookPath)
-    }
-
-    return {
-      updated: Boolean(input.memfs || input.playbookPath),
-      rulesAdded: privRendered.newEntries,
-      publicRulesAdded,
-      redactedCount: 0,
-      playbookPath: targetLabel,
-      ...(syncRes.diffAnalysis ? { diffAnalysis: syncRes.diffAnalysis } : {}),
-    }
-  } catch {
-    return syncRes
+    if (!result.waiting) completed += 1
   }
+  return completed
 }

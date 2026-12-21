@@ -1,3 +1,4 @@
+import { isScopedPage } from '../../knowledge/scope.ts'
 import { z } from 'zod'
 import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../../harness/lcm.ts'
 import { isDreamConsolidationAllowed } from '../../knowledge/dream.ts'
@@ -10,35 +11,35 @@ import type {
   MemoryRouterHitLike,
   SensitivityLevel,
 } from '../tools.ts'
-import { resolveChiefReadCaller } from './desk-tools.ts'
+import { isSensitivityAllowed, toolMemory } from './desk-helpers.ts'
 
 export async function executeKbQuery(
   input: { query: string; brain?: 'work' | 'private' | 'both'; limit?: number },
   ctx: ChiefToolContext,
+  documentFilter?: (content: string) => boolean,
 ) {
+  const access = toolMemory(ctx)
+  if (!access) return { ok: false, blocked: true, hits: [] }
   if (!ctx.memoryRouter) {
     return { ok: false, error: 'MemoryRouter and DualBrainKB are not configured on this host', hits: [] }
   }
-  const caller = resolveChiefReadCaller(ctx)
-  const maxSens: SensitivityLevel = caller === 'external' ? 'normal' : (ctx.maxSensitivity ?? 'l4')
+  const { caller, maxSens } = access
   const brains: Array<'work' | 'private'> | undefined =
     input.brain === 'work' ? ['work']
-    : input.brain === 'private' ? (caller === 'owner' && maxSens !== 'normal' ? ['private'] : ['work'])
+    : input.brain === 'private' ? (caller === 'owner' && maxSens === 'l4' ? ['private'] : [])
     : undefined
+  if (brains?.length === 0) return { ok: false, blocked: true, hits: [] }
   const limit = input.limit ?? 6
 
   if (ctx.memoryRouter) {
+    const request = {
+      query: input.query, owner: ctx.owner, caller, maxSensitivity: maxSens, brains, limit,
+      ownerQuerySession: ctx.origin === 'owner_local' && ctx.summarizingWakeup === undefined ? ctx.sessionId : undefined,
+      focus: access.focus, appliesTo: access.projectSlug ? [access.projectSlug] : ctx.appliesTo,
+    }
     const routerRes = ctx.memoryRouter.retrieve
-      ? await ctx.memoryRouter.retrieve({
-          query: input.query, owner: ctx.owner, caller, maxSensitivity: maxSens,
-          ...(brains ? { brains } : {}), limit,
-        })
-      : ctx.memoryRouter.search
-        ? await ctx.memoryRouter.search({
-            query: input.query, owner: ctx.owner, caller, maxSensitivity: maxSens,
-            ...(brains ? { brains } : {}), limit,
-          })
-        : undefined
+      ? await ctx.memoryRouter.retrieve(request)
+      : await ctx.memoryRouter.search?.(request)
 
     if (routerRes) {
       const rawHits: readonly MemoryRouterHitLike[] =
@@ -47,17 +48,18 @@ export async function executeKbQuery(
         ?? []
       const rawClaimEntries: readonly MemoryRouterClaimEntry[] =
         'claims' in routerRes && Array.isArray(routerRes.claims) ? routerRes.claims : []
-      const rawClaims: MemoryRouterClaimLike[] = rawClaimEntries.map(entry =>
-        'claim' in entry ? entry.claim : entry,
-      )
-      const safeHits = rawHits.filter(h => !(caller === 'external' && h.brain === 'private'))
+      const allowed = (hit: MemoryRouterHitLike | MemoryRouterClaimLike) =>
+        (hit.brain !== 'private' || maxSens === 'l4') && isSensitivityAllowed(hit.sensitivity ?? 'normal', maxSens)
+      const rawClaims = documentFilter ? [] : rawClaimEntries.map(entry => 'claim' in entry ? entry.claim : entry).filter(allowed)
+      const safeHits = rawHits.filter(h => allowed(h) && (!documentFilter ||
+        (isScopedPage(h.slug ?? '') && documentFilter(h.sectionContent ?? h.content ?? ''))))
       for (const h of safeHits) {
         const brain = h.brain ?? 'work'
         const slug = h.slug ?? h.title ?? 'unknown'
         const trustTag = normalizeTrustTag(h.trustTag, 'owner_verified')
         const sens: SensitivityLevel = h.sensitivity ?? (brain === 'private' ? 'l4' : 'normal')
         ctx.onMemoryCitation?.({ brain, slug, sourceRef: h.sourceRef ?? `${brain}:${slug}`, sensitivity: sens, trustTag })
-        ctx.onCitation?.(`${brain}:${slug}`)
+        ctx.onCitation?.(isScopedPage(slug) && h.sourceRef ? h.sourceRef : `${brain}:${slug}`)
         const sha = h.commitSha ?? h.pageSha ?? h.bodyHash
         const rev = h.revision !== undefined ? `${brain}:${slug}@${h.revision}` : sha ? `${brain}:${slug}@${sha}` : `${brain}:${slug}`
         ctx.onKnowledgeRef?.({
@@ -69,7 +71,6 @@ export async function executeKbQuery(
         else if (sens === 'unknown') ctx.onTaintObserved?.('unknown')
       }
       for (const c of rawClaims) {
-        if (caller === 'external' && (c.brain === 'private' || c.sensitivity === 'l4')) continue
         const trustTag = normalizeTrustTag(c.trustTag, 'owner_verified')
         const sens: SensitivityLevel = c.sensitivity ?? (c.brain === 'private' ? 'l4' : 'normal')
         ctx.onMemoryCitation?.({
@@ -97,6 +98,7 @@ export async function executeKbQuery(
           return {
             brain: h.brain ?? 'work',
             slug: h.slug ?? '',
+            sourceRef: h.sourceRef,
             title: h.title ?? h.slug ?? '',
             ...(h.sectionTitle ? { sectionTitle: h.sectionTitle } : {}),
             excerpt: h.excerpt ?? rawContent?.slice(0, 240) ?? '',
@@ -156,11 +158,13 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
       wikilinks: z.array(z.string().trim().min(1)).max(24).optional(),
     }).strict(),
     async execute(input, ctx) {
+      const access = toolMemory(ctx)
+      if (!access || isScopedPage(input.slug)) return { ok: false, blocked: true }
       if (!ctx.dualBrain) return { ok: false, error: 'DualBrainKB is not configured on this host' }
       const gate = isDreamConsolidationAllowed(input.brain, input)
       if (!gate.allowed) return { ok: false, blocked: true, invariant: 'I6', reason: gate.reason }
       const caller = ctx.origin === 'owner_local' ? 'owner' : 'external'
-      if (input.brain === 'private' && (caller === 'external' || ctx.maxSensitivity === 'normal')) {
+      if (input.brain === 'private' && (caller === 'external' || access.maxSens !== 'l4')) {
         return { ok: false, blocked: true, invariant: 'I3', reason: 'cannot_write_private_brain_from_normal_scope' }
       }
       if (ctx.origin !== 'owner_local') {
@@ -227,12 +231,14 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
       claimId: z.string().trim().min(1).max(160).optional(),
     }).strict(),
     async execute(input, ctx) {
-      const caller = resolveChiefReadCaller(ctx)
-      if (input.brain === 'private' && (caller === 'external' || ctx.maxSensitivity === 'normal')) {
+      const access = toolMemory(ctx)
+      if (!access || (input.slug && isScopedPage(input.slug))) return { ok: false, blocked: true }
+      const { caller, maxSens } = access
+      if (input.brain === 'private' && maxSens !== 'l4') {
         return { ok: false, blocked: true, invariant: 'I3', reason: 'cannot_read_private_brain_from_normal_scope' }
       }
       if (input.slug && ctx.memoryRouter?.directory) {
-        const page = ctx.memoryRouter.directory.readPage(input.brain ?? 'work', input.slug, { caller, maxSensitivity: ctx.maxSensitivity ?? 'l4' })
+        const page = ctx.memoryRouter.directory.readPage(input.brain ?? 'work', input.slug, { caller, maxSensitivity: maxSens })
         if (!page) return { ok: false, error: `Page not found: ${input.brain}:${input.slug}` }
         if (page.brain === 'private' || page.sensitivity === 'l4') ctx.onTaintObserved?.('l4', ['kb:private', `kb:${page.brain}:${page.slug}`])
         ctx.onCitation?.(`${page.brain}:${page.slug}`)
@@ -299,13 +305,12 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
       limit: z.number().int().min(1).max(20).optional(),
     }).strict(),
     async execute(input, ctx) {
+      const access = toolMemory(ctx)
       const directory = ctx.memoryRouter?.directory
-      if (!directory) return { ok: false, error: 'MemoryRouter is not configured on this host', hits: [] }
+      if (!directory || !access) return { ok: false, error: 'MemoryRouter is not configured on this host', hits: [] }
       await directory.ready()
-      const caller = resolveChiefReadCaller(ctx)
-      const isExternal = caller === 'external'
-      const maxSens: SensitivityLevel = isExternal ? 'normal' : (ctx.maxSensitivity ?? 'l4')
-      const canPrivate = !isExternal && maxSens === 'l4'
+      const { caller, maxSens } = access
+      const canPrivate = maxSens === 'l4'
       const targetBrains: Array<'work' | 'private'> =
         input.brain === 'private' ? (canPrivate ? ['private'] : [])
         : input.brain === 'work' ? ['work']
@@ -315,12 +320,16 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
       }
       const limit = input.limit ?? 8
       const hits: Array<Record<string, unknown>> = []
+      if (input.query && access.focus && targetBrains.includes('work')) {
+        const docs = await executeKbQuery({ query: input.query, brain: 'work', limit }, ctx, () => true)
+        for (const hit of docs.hits) hits.push({ ...hit, sectionContent: hit.content })
+      }
       const signposts: Array<Record<string, unknown>> = []
       let outline: unknown = null
 
       for (const brain of targetBrains) {
         if (input.query) {
-          for (const { hit: nav, page } of directory.navigate(brain, input.query, { caller, maxSensitivity: maxSens }, { limit, appliesTo: input.appliesTo })) {
+          for (const { hit: nav, page } of directory.navigate(brain, input.query, { caller, maxSensitivity: maxSens }, { limit, appliesTo: access.projectSlug ? [access.projectSlug] : input.appliesTo })) {
             ctx.onMemoryCitation?.({ brain, slug: nav.slug, sourceRef: page.sourceRef, sensitivity: page.sensitivity, trustTag: page.trustTag })
             ctx.onCitation?.(`${brain}:${nav.slug}`)
             if (brain === 'private' || page.sensitivity === 'l4') ctx.onTaintObserved?.('l4', ['kb:private', `kb:${brain}:${nav.slug}`])
@@ -372,13 +381,12 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
       limit: z.number().int().min(1).max(30).optional(),
     }).strict(),
     async execute(input, ctx) {
+      const access = toolMemory(ctx)
       const directory = ctx.memoryRouter?.directory
-      if (!directory) return { ok: false, error: 'MemoryRouter is not configured on this host', matches: [] }
+      if (!directory || !access) return { ok: false, error: 'MemoryRouter is not configured on this host', matches: [] }
       await directory.ready()
-      const caller = resolveChiefReadCaller(ctx)
-      const isExternal = caller === 'external'
-      const maxSens: SensitivityLevel = isExternal ? 'normal' : (ctx.maxSensitivity ?? 'l4')
-      const canPrivate = !isExternal && maxSens === 'l4'
+      const { caller, maxSens } = access
+      const canPrivate = maxSens === 'l4'
       const targetBrains: Array<'work' | 'private'> =
         input.brain === 'private' ? (canPrivate ? ['private'] : [])
         : input.brain === 'work' ? ['work']
@@ -388,6 +396,12 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
       }
       const limit = input.limit ?? 15
       const matches: Array<Record<string, unknown>> = []
+      if (access.focus && targetBrains.includes('work')) {
+        const normalize = (value: string) => input.caseSensitive ? value : value.toLowerCase()
+        const docs = await executeKbQuery({ query: input.pattern, brain: 'work', limit }, ctx,
+          content => normalize(content).includes(normalize(input.pattern)))
+        for (const hit of docs.hits) matches.push({ ...hit, sectionContent: hit.content })
+      }
       for (const brain of targetBrains) {
         const rawHits = directory.grep(brain, input.pattern, { caller, maxSensitivity: maxSens }, {
           limit,

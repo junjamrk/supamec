@@ -1,12 +1,13 @@
 import { immutableSet } from '../../sdk/collections.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import type { ProjectClaims } from './project.ts'
+import type { Claim } from '../select.ts'
 import {
   CLAIM_PREDICATE_SPECS,
   computeClaimDecayFactor,
   formatClaimProvenanceFootnote,
   formatClaimValueText,
-  isoToEpochMs,
   mapClaimRow,
   resolveClaimPredicateSpec,
   serializeValue,
@@ -31,17 +32,62 @@ import {
 const TOPIC_SCOPED_SINGLE_PREDICATES = immutableSet(['decision', 'commitment', 'risk'])
 const TOMBSTONE_TTL_MS = 14 * 86_400_000
 
-const KB_CLAIM_WITH_PROVENANCE_SELECT = `
+export const KB_CLAIM_WITH_PROVENANCE_SELECT = `
   SELECT c.*,
     prev.value_json AS prev_value_json,
-    prev.t_valid_to AS prev_t_valid_to,
+    prev.legacy_claim_json AS prev_metadata,
+    c.t_valid_from AS prev_t_valid_to,
     prev.claim_id AS prev_claim_id,
-    (SELECT n.value_json FROM kb_claims n WHERE n.supersedes_id = c.claim_id AND n.owner = c.owner AND n.brain=c.brain AND n.sensitivity=c.sensitivity ORDER BY n.t_valid_from DESC LIMIT 1) AS next_value_json,
-    (SELECT n.t_valid_from FROM kb_claims n WHERE n.supersedes_id = c.claim_id AND n.owner = c.owner AND n.brain=c.brain AND n.sensitivity=c.sensitivity ORDER BY n.t_valid_from DESC LIMIT 1) AS next_t_valid_from,
-    (SELECT n.claim_id FROM kb_claims n WHERE n.supersedes_id = c.claim_id AND n.owner = c.owner AND n.brain=c.brain AND n.sensitivity=c.sensitivity ORDER BY n.t_valid_from DESC LIMIT 1) AS next_claim_id
+    successor.value_json AS next_value_json,
+    successor.legacy_claim_json AS next_metadata,
+    successor.t_valid_from AS next_t_valid_from,
+    successor.claim_id AS next_claim_id
   FROM kb_claims c
   LEFT JOIN kb_claims prev ON prev.claim_id = c.supersedes_id AND prev.owner = c.owner AND prev.brain=c.brain AND prev.sensitivity=c.sensitivity
+    AND (prev.status != 'retracted' OR json_type(prev.legacy_claim_json,'$.revision') IS NULL)
+    AND (:asOf IS NULL OR prev.t_recorded_at <= :asOf)
+  LEFT JOIN kb_claims successor ON successor.claim_id = (
+    SELECT n.claim_id FROM kb_claims n
+    WHERE n.owner = c.owner AND n.brain = c.brain
+      AND n.subject_id = c.subject_id AND n.predicate = c.predicate AND n.qualifier = c.qualifier
+      AND n.sensitivity = c.sensitivity AND (:asOf IS NULL OR n.t_recorded_at <= :asOf)
+      AND json_extract(n.legacy_claim_json, '$.status') IS NOT 'candidate'
+      AND (n.supersedes_id = c.claim_id OR (
+        -- A backfill was already closed on receipt. Its successor predates the link.
+        c.status = 'superseded' AND c.cardinality = 'single' AND c.t_recorded_at = c.t_expired_at
+        AND n.t_valid_from > c.t_valid_from AND n.trust_tag != 'third_party_untrusted'
+        AND n.status != 'contested'
+      ))
+    ORDER BY n.t_valid_from, n.t_recorded_at, n.claim_id LIMIT 1
+  )
 `
+
+function instant(iso: string): string {
+  return new Date(iso).toISOString()
+}
+
+function claimAsKnown(row: Record<string, unknown>, asOf: string): KbClaimRecord {
+  if (row.t_expired_at != null && String(row.t_expired_at) > asOf) {
+    return mapClaimRow({
+      ...row, status: 'active', t_valid_to: null, t_expired_at: null,
+      readd_blocked_until: null, next_value_json: null,
+    })
+  }
+  // A later backfill can shorten the stored interval beyond what was known then.
+  if (row.status === 'superseded' && row.next_t_valid_from != null) {
+    return mapClaimRow({ ...row, t_valid_to: row.next_t_valid_from })
+  }
+  return mapClaimRow(row)
+}
+
+export function claimAt(row: Record<string, unknown>, asOf: string, validAt: string): KbClaimRecord | null {
+  if (String(row.t_recorded_at) > asOf || String(row.t_valid_from) > validAt) return null
+  const claim = claimAsKnown(row, asOf)
+  if (claim.status === 'retracted') return null
+  if (claim.tValidTo !== null && claim.tValidTo <= validAt) return null
+  if (claim.tValidTo === null && (claim.tExpiredAt || claim.status === 'expired' || claim.status === 'superseded')) return null
+  return claim.status === 'contested' || claim.status === 'active' ? claim : { ...claim, status: 'active' }
+}
 
 function hasTable(db: DatabaseSync, tableName: string): boolean {
   try {
@@ -95,7 +141,7 @@ export function listSlotClaimsDb(
     WHERE c.owner = ? AND c.brain = ? AND c.subject_id = ? AND c.predicate = ? AND c.qualifier = ?
       AND (? = 1 OR c.status IN ('active','contested'))
     ORDER BY c.t_valid_from DESC, c.t_recorded_at DESC, c.claim_id DESC
-  `).all(owner, brain, subjectId, predicate, qualifier, includeInactive ? 1 : 0)
+  `).all({ asOf: null }, owner, brain, subjectId, predicate, qualifier, includeInactive ? 1 : 0)
   return rows.map(r => mapClaimRow(r))
 }
 
@@ -103,7 +149,7 @@ export function getClaimDb(db: DatabaseSync, owner: string, claimId: string): Kb
   const row = db.prepare(`
     ${KB_CLAIM_WITH_PROVENANCE_SELECT}
     WHERE c.owner = ? AND c.claim_id = ?
-  `).get(owner, claimId)
+  `).get({ asOf: null }, owner, claimId)
   return row ? mapClaimRow(row) : null
 }
 
@@ -131,22 +177,19 @@ export function reconcileClaimInDb(
   const cardinality = input.cardinality
     ?? (qualifier && TOPIC_SCOPED_SINGLE_PREDICATES.has(spec.predicate) ? 'single' : spec.cardinality)
   const decayTier = input.decayTier ?? spec.decayTier
-  const nowIso = input.recordedAt ?? new Date(nowMs()).toISOString()
-  const occurredAt = input.occurredAt ?? nowIso
-  const occurredMs = isoToEpochMs(occurredAt) ?? nowMs()
+  const nowIso = input.recordedAt ? instant(input.recordedAt) : new Date(nowMs()).toISOString()
+  const occurredAt = input.occurredAt ? instant(input.occurredAt) : nowIso
+  const validTo = input.tValidTo ? instant(input.tValidTo) : null
+  const expiredAt = input.tExpiredAt ? instant(input.tExpiredAt) : null
+  if (validTo && validTo <= occurredAt) throw new RangeError('Empty claim validity interval')
   const effect: ClaimReconcileEffect = input.effect ?? 'changes'
   const { valueJson, normalizedText } = serializeValue(input.value)
   const confidence = Math.max(0, Math.min(1, input.confidence ?? (trustTag === 'owner_verified' ? 0.92 : 0.78)))
 
   return withSavepoint(() => {
-    const retractedRows = db.prepare(`
-      SELECT * FROM kb_claims
-      WHERE owner = ? AND brain = ? AND subject_id = ? AND predicate = ? AND qualifier = ?
-        AND status = 'retracted' AND readd_blocked_until IS NOT NULL
-    `).all(input.owner, input.brain, subjectId, spec.predicate, qualifier).map(r => mapClaimRow(r))
-
-    for (const tomb of retractedRows) {
-      if (tomb.readdBlockedUntil && tomb.readdBlockedUntil > occurredAt) {
+    const history = listSlotClaimsDb(db, input.owner, input.brain, subjectId, spec.predicate, qualifier, true)
+    for (const tomb of history) {
+      if (effect !== 'ends' && tomb.status === 'retracted' && tomb.readdBlockedUntil && tomb.readdBlockedUntil > nowIso) {
         const tombText = serializeValue(tomb.value).normalizedText
         if (tombText === normalizedText) {
           return {
@@ -162,7 +205,7 @@ export function reconcileClaimInDb(
     }
 
     if (effect !== 'ends') {
-      const edgeBlockedUntil = findMatchingBlockedEdgeTombstone(db, input.owner, occurredMs, [
+      const edgeBlockedUntil = findMatchingBlockedEdgeTombstone(db, input.owner, Date.parse(nowIso), [
         subjectId,
         qualifier,
         normalizedText,
@@ -180,7 +223,8 @@ export function reconcileClaimInDb(
       }
     }
 
-    const activeSlot = listSlotClaimsDb(db, input.owner, input.brain, subjectId, spec.predicate, qualifier, false)
+    const activeSlot = history.filter(c => (c.status === 'active' || c.status === 'contested')
+      && (!c.tValidTo || c.tValidTo > occurredAt) && (!c.tExpiredAt || c.tExpiredAt > nowIso))
 
     const protectedClaim = activeSlot.find(claim => claim.trustTag === 'owner_verified')
     if (protectedClaim && input.ambientInference && trustTag !== 'owner_verified' &&
@@ -209,7 +253,7 @@ export function reconcileClaimInDb(
         }
       }
 
-      if (spec.predicate === 'current_role') {
+      if (spec.predicate === 'current_role' && endedIds.length > 0) {
         const cascadePreds = (Object.values(CLAIM_PREDICATE_SPECS) as ClaimPredicateSpec[])
           .filter(p => p.cascadesOnRoleEnd)
           .map(p => p.predicate)
@@ -220,7 +264,7 @@ export function reconcileClaimInDb(
           `).all(input.owner, input.brain, subjectId, pred).map(r => mapClaimRow(r))
           for (const row of openRows) {
             if (input.ambientInference && trustTag !== 'owner_verified' && row.trustTag === 'owner_verified') continue
-            if (occurredAt >= row.tValidFrom) {
+            if (occurredAt >= row.tValidFrom && (!row.tValidTo || row.tValidTo > occurredAt)) {
               db.prepare(`
                 UPDATE kb_claims
                 SET status = 'expired', t_valid_to = ?, t_expired_at = ?
@@ -243,15 +287,22 @@ export function reconcileClaimInDb(
     }
 
     const exactMatch = activeSlot.find(c =>
-      serializeValue(c.value).normalizedText === normalizedText
-      || (effect === 'repeats' && activeSlot.length === 1),
-    )
+      c.tValidFrom <= occurredAt && serializeValue(c.value).normalizedText === normalizedText)
     if (exactMatch) {
-      const isUntrustedOnVerified = trustTag === 'third_party_untrusted' && exactMatch.trustTag === 'owner_verified'
+      const duplicate = db.prepare(`
+        SELECT 1 FROM kb_claim_sources
+        WHERE claim_id = ? AND source_ref = ? AND observed_at = ? AND trust_tag = ? AND quote IS ?
+      `).get(exactMatch.claimId, input.sourceRef, nowIso, trustTag, input.sourceQuote ?? null)
+      if (duplicate) {
+        return {
+          action: 'NOOP', claim: exactMatch, supersededIds: [], contestedIds: [], cascadedClosedIds: [],
+          reason: 'Observation already recorded',
+        }
+      }
+      const weakerEvidence = TRUST_RANK[trustTag] < TRUST_RANK[exactMatch.trustTag]
       const nextTrust = TRUST_RANK[trustTag] > TRUST_RANK[exactMatch.trustTag] ? trustTag : exactMatch.trustTag
-      const nextConf = isUntrustedOnVerified
-        ? exactMatch.confidence
-        : Math.min(1, Math.max(exactMatch.confidence, confidence) + 0.03)
+      const nextConf = weakerEvidence ? exactMatch.confidence
+        : trustTag !== exactMatch.trustTag ? confidence : Math.min(1, Math.max(exactMatch.confidence, confidence) + 0.03)
       db.prepare(`
         UPDATE kb_claims
         SET trust_tag = ?, confidence = ?, reinforcement_count = reinforcement_count + 1
@@ -278,6 +329,13 @@ export function reconcileClaimInDb(
       }
     }
 
+    if (effect === 'repeats') {
+      return {
+        action: 'NOOP', claim: null, supersededIds: [], contestedIds: [], cascadedClosedIds: [],
+        reason: 'No matching claim to reinforce',
+      }
+    }
+
     const insertNewClaim = (opts: {
       status: ClaimStatus
       supersedesId: string | null
@@ -286,6 +344,9 @@ export function reconcileClaimInDb(
       holderId?: string | null
     }): KbClaimRecord => {
       const claimId = `clm_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      const alreadyEnded = opts.status === 'active' && (
+        (opts.tValidTo && opts.tValidTo <= nowIso) || (opts.tExpiredAt && opts.tExpiredAt <= nowIso)
+      )
       const effectiveHolderId = opts.holderId !== undefined
         ? opts.holderId
         : (trustTag === 'third_party_untrusted' ? (input.holderId ?? input.sourceRef) : (input.holderId ?? null))
@@ -308,12 +369,12 @@ export function reconcileClaimInDb(
         decayTier,
         trustTag,
         sensitivity,
-        opts.status,
+        alreadyEnded ? 'expired' : opts.status,
         opts.supersedesId,
         occurredAt,
         opts.tValidTo,
         nowIso,
-        opts.tExpiredAt ?? null,
+        opts.tExpiredAt ?? (alreadyEnded ? nowIso : null),
         input.sourceRef,
         input.sourceQuote ?? null,
         confidence,
@@ -338,12 +399,46 @@ export function reconcileClaimInDb(
       c => !(c.trustTag === 'third_party_untrusted' && c.holderId !== null),
     )
 
+    if (cardinality === 'single' && effect !== 'contradicts' && effect !== 'unrelated' && !input.unordered) {
+      const ordered = history.filter(c => c.trustTag !== 'third_party_untrusted')
+      const next = ordered.findLast(c => c.tValidFrom > occurredAt)
+      const previous = ordered.find(c => c.tValidFrom <= occurredAt && (!c.tValidTo || c.tValidTo > occurredAt))
+      if (next || (previous?.tValidTo && previous.tExpiredAt)) {
+        if (trustTag === 'third_party_untrusted' || (previous && TRUST_RANK[trustTag] < TRUST_RANK[previous.trustTag])) {
+          return {
+            action: 'NOOP', claim: null, supersededIds: [], contestedIds: [], cascadedClosedIds: [],
+            reason: 'Ignored lower-trust historical backfill',
+          }
+        }
+        if (previous && serializeValue(previous.value).normalizedText === normalizedText) {
+          return {
+            action: 'NOOP', claim: previous, supersededIds: [], contestedIds: [], cascadedClosedIds: [],
+            reason: 'Claim already recorded for this interval',
+          }
+        }
+        const end = [next?.tValidFrom, previous?.tValidTo, validTo].filter((s): s is string => !!s).sort()[0]
+        const historical = insertNewClaim({
+          status: next && next.tValidFrom === end ? 'superseded' : 'expired',
+          supersedesId: previous?.claimId ?? null,
+          tValidTo: end ?? null,
+          tExpiredAt: nowIso,
+        })
+        if (previous) {
+          db.prepare('UPDATE kb_claims SET t_valid_to = ? WHERE claim_id = ?').run(occurredAt, previous.claimId)
+        }
+        return {
+          action: 'ADD', claim: historical, supersededIds: [], contestedIds: [], cascadedClosedIds: [],
+          reason: 'Recorded historical backfill without replacing the current claim',
+        }
+      }
+    }
+
     if (authoritativeSlot.length === 0 || (cardinality === 'multi' && effect !== 'contradicts') || effect === 'unrelated') {
       const added = insertNewClaim({
         status: 'active',
         supersedesId: null,
-        tValidTo: input.tValidTo ?? null,
-        tExpiredAt: input.tExpiredAt ?? null,
+        tValidTo: validTo,
+        tExpiredAt: expiredAt,
       })
       return {
         action: 'ADD',
@@ -356,42 +451,6 @@ export function reconcileClaimInDb(
     }
 
     const newestActive = authoritativeSlot[0]!
-
-    if (occurredAt < newestActive.tValidFrom && effect !== 'contradicts' && !input.unordered) {
-      if (trustTag === 'third_party_untrusted') {
-        return {
-          action: 'NOOP',
-          claim: null,
-          supersededIds: [],
-          contestedIds: [],
-          cascadedClosedIds: [],
-          reason: 'Ignored untrusted historical backfill prior to newer active claim',
-        }
-      }
-      const fullHistory = listSlotClaimsDb(db, input.owner, input.brain, subjectId, spec.predicate, qualifier, true)
-        .filter(c => c.status !== 'retracted')
-        .sort((a, b) => a.tValidFrom.localeCompare(b.tValidFrom))
-      const nextLater = fullHistory.find(c => c.tValidFrom > occurredAt) ?? newestActive
-      const histClaim = insertNewClaim({
-        status: 'superseded',
-        supersedesId: null,
-        tValidTo: nextLater.tValidFrom,
-        tExpiredAt: nowIso,
-      })
-      for (const earlier of fullHistory) {
-        if (earlier.tValidFrom < occurredAt && (earlier.tValidTo === null || earlier.tValidTo > occurredAt)) {
-          db.prepare('UPDATE kb_claims SET t_valid_to = ? WHERE claim_id = ?').run(occurredAt, earlier.claimId)
-        }
-      }
-      return {
-        action: 'ADD',
-        claim: histClaim,
-        supersededIds: [],
-        contestedIds: [],
-        cascadedClosedIds: [],
-        reason: 'Recorded historical backfill interval prior to newer active claim',
-      }
-    }
 
     const verifiedActive = authoritativeSlot.find(c => c.trustTag === 'owner_verified')
     if (trustTag === 'third_party_untrusted') {
@@ -470,8 +529,8 @@ export function reconcileClaimInDb(
     const replacement = insertNewClaim({
       status: 'active',
       supersedesId: newestActive.claimId,
-      tValidTo: input.tValidTo ?? null,
-      tExpiredAt: input.tExpiredAt ?? null,
+      tValidTo: validTo,
+      tExpiredAt: expiredAt,
     })
     const previousValue = formatClaimValueText(newestActive.value, newestActive.valueJson)
     const replacedByValue = formatClaimValueText(replacement.value, replacement.valueJson)
@@ -513,6 +572,7 @@ export function queryClaimsInDb(
     isExternalCaller?: boolean
     limit?: number
   },
+  projects: ProjectClaims,
 ): Array<KbClaimRecord & { effectiveRankWeight: number }> {
   const allowedBrains = opts.isExternalCaller
     ? ['work' as const]
@@ -520,24 +580,18 @@ export function queryClaimsInDb(
         ? opts.brains
         : (opts.brain ? [opts.brain] : (opts.maxSensitivity === 'l4' ? ['work' as const, 'private' as const] : ['work' as const])))
 
+  const nowMs = nowMsFn()
+  const asOf = opts.asOfIso ? instant(opts.asOfIso) : new Date(nowMs).toISOString()
+  const validAt = opts.validAtIso ? instant(opts.validAtIso) : asOf
+  const snapshot = !opts.status || opts.status === 'open' || opts.status === 'active'
   const params: Array<string | number | null> = [opts.owner]
-  let statusFilter: string
-  if (opts.status === 'all') {
-    statusFilter = '1=1'
-  } else if (opts.status && opts.status !== 'open') {
-    statusFilter = 'c.status = ?'
+  let statusFilter = opts.asOfIso ? 'c.t_recorded_at <= :asOf' : '1=1'
+  if (snapshot) {
+    statusFilter = 'c.t_recorded_at <= :asOf AND c.t_valid_from <= ?'
+    params.push(validAt)
+  } else if (opts.status && opts.status !== 'all') {
+    statusFilter += ' AND c.status = ?'
     params.push(opts.status)
-  } else if (opts.asOfIso && opts.validAtIso) {
-    statusFilter = "(c.status IN ('active','contested') OR (c.status IN ('superseded','expired') AND (c.t_valid_to IS NULL OR c.t_valid_to > ?)) OR (c.status = 'retracted' AND c.t_expired_at IS NOT NULL AND c.t_expired_at > ?))"
-    params.push(opts.validAtIso, opts.asOfIso)
-  } else if (opts.asOfIso) {
-    statusFilter = "(c.status IN ('active','contested') OR (c.status IN ('superseded','expired','retracted') AND c.t_expired_at IS NOT NULL AND c.t_expired_at > ?))"
-    params.push(opts.asOfIso)
-  } else if (opts.validAtIso) {
-    statusFilter = "(c.status IN ('active','contested') OR (c.status IN ('superseded','expired') AND c.t_valid_to IS NOT NULL AND c.t_valid_to > ?))"
-    params.push(opts.validAtIso)
-  } else {
-    statusFilter = "c.status IN ('active','contested')"
   }
 
   const placeholders = allowedBrains.map(() => '?').join(', ')
@@ -582,34 +636,32 @@ export function queryClaimsInDb(
       AND ${statusFilter}
       AND c.brain IN (${placeholders})
       AND json_type(c.legacy_claim_json,'$.projectRevisionAlias') IS NULL
-      AND (json_type(c.legacy_claim_json,'$.revision') IS NULL OR (
-        ${opts.isExternalCaller ? '0' : '1'} AND EXISTS (
-          SELECT 1 FROM json_each(c.legacy_claim_json,'$.readers') r WHERE r.value=c.owner
-        ) AND EXISTS (
-          SELECT 1 FROM json_each((SELECT head.legacy_claim_json FROM kb_claims head
-            WHERE head.owner=c.owner AND json_extract(head.legacy_claim_json,'$.id')=json_extract(c.legacy_claim_json,'$.id')
-            ORDER BY json_extract(head.legacy_claim_json,'$.revision') DESC LIMIT 1),'$.readers') r WHERE r.value=c.owner
-        )
-      ))
+      ${opts.isExternalCaller ? "AND json_type(c.legacy_claim_json,'$.revision') IS NULL" : ''}
       ${subjectClause}
       ${predClause}
       ${keywordClause}
     ORDER BY c.t_valid_from DESC, c.t_recorded_at DESC
-  `).all(...params)
+  `).all({ asOf: snapshot || opts.asOfIso ? asOf : null }, ...params)
 
-  const nowMs = nowMsFn()
-  const validAt = opts.validAtIso
-  const asOf = opts.asOfIso
   const maxSens = opts.isExternalCaller ? 'normal' : (opts.maxSensitivity ?? 'l4')
 
   const matched: Array<KbClaimRecord & { effectiveRankWeight: number }> = []
+  const visible = (revision: Claim | null) =>
+    !revision || (!opts.isExternalCaller && projects.readableHead(opts.owner, revision) !== null)
   for (const r of rows) {
-    const claim = mapClaimRow(r)
+    const revision = projects.parseRevision(r.legacy_claim_json)
+    if (!visible(revision)) continue
+    if ((revision && !r.prev_claim_id) || !visible(projects.parseRevision(r.prev_metadata))) {
+      r.prev_value_json = null
+      r.supersedes_id = null
+    }
+    if (!visible(projects.parseRevision(r.next_metadata))) r.next_value_json = null
+    const claim = snapshot ? claimAt(r, asOf, validAt) : opts.asOfIso ? claimAsKnown(r, asOf) : mapClaimRow(r)
+    if (!claim || (opts.status && opts.status !== 'open' && opts.status !== 'all' && claim.status !== opts.status)) continue
     if (opts.isExternalCaller && (claim.brain === 'private' || claim.sensitivity !== 'normal')) continue
     if (maxSens === 'normal' && claim.sensitivity !== 'normal') continue
     if (maxSens === 'unknown' && claim.sensitivity === 'l4') continue
-    if (asOf && claim.tRecordedAt > asOf) continue
-    if (validAt) {
+    if (!snapshot && opts.validAtIso) {
       if (claim.tValidFrom > validAt) continue
       if (claim.tValidTo !== null && claim.tValidTo <= validAt) continue
     }

@@ -3,6 +3,7 @@ import SwiftUI
 import Vision
 import UserNotifications
 import SupaMecClient
+import SupaMecAPI
 
 private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   override class func canInit(with request: URLRequest) -> Bool { true }
@@ -60,10 +61,10 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
   }
   func region(_ name: String, _ points: CGRect) throws -> Data {
     let data = try Data(contentsOf: path.appendingPathComponent(name + ".png"))
-    guard let source = NSBitmapImageRep(data: data)?.cgImage else { throw CoreHostWorkspace.connectionError }
+    guard let source = NSBitmapImageRep(data: data)?.cgImage else { throw CoreError.badResponse }
     let scale = CGFloat(source.width) / 1280
     guard let crop = source.cropping(to: points.applying(CGAffineTransform(scaleX: scale, y: scale))) else {
-      throw CoreHostWorkspace.connectionError
+      throw CoreError.badResponse
     }
     return NSBitmapImageRep(cgImage: crop).representation(using: .png, properties: [:])!
   }
@@ -159,7 +160,7 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
       if ["--briefing","--approval-source","--mr-source","--approval-permissions","--feed-coverage","--feed-unverified","--feed-card","--argus-card","--ledger","--approval-ledger","--snooze","--reply-wait","--reply-arrived","--reply-source","--chat-snooze","--chat-reply-wait","--chat-reply-source","--chat-cross-room","--chat-reminder","--chat-request","--chat-promise","--chat-done","--rules"].contains(CommandLine.arguments[2]) {
         let workspace = try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "",temporary:true)
         defer { workspace.finish() }
-        window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+        window = makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820))
         window.makeKeyAndOrderFront(nil)
         try await settle()
         try require(workspace.store.remindersOpen && workspace.store.selected == nil,"未从正式空工作区进入个人提醒")
@@ -492,16 +493,16 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     }
     let cfg = URLSessionConfiguration.ephemeral
     cfg.protocolClasses = [GalleryResponse.self]
-    let client = try CoreReadClient(baseURL: URL(string: "http://127.0.0.1:18765")!, token: "fixture", configuration: cfg)
+    let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:18765")!, token: "fixture", configuration: cfg)
     let reader = CoreInbox(client: client)
     let workspace = CoreHostWorkspace(reader: nil, demo: try DemoData.load())
     defer { workspace.finish() }
     let store = workspace.store
-    window = makeWindow(inbox: store, size: NSSize(width: 1280, height: 820)) { throw CoreHostWorkspace.connectionError }
+    window = makeWindow(inbox: store, size: NSSize(width: 1280, height: 820))
     window.makeKeyAndOrderFront(nil)
     try await settle()
     let original = store.selected
-    guard let field = editor(in: window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    guard let field = editor(in: window.contentView!) else { throw CoreError.badResponse }
     window.makeFirstResponder(field)
     field.insertText("这条草稿留给原会话。", replacementRange: NSRange(location: NSNotFound, length: 0))
     window.makeFirstResponder(nil)
@@ -541,8 +542,8 @@ private final class GalleryResponse: URLProtocol, @unchecked Sendable {
     window.setContentSize(NSSize(width: 960, height: 600))
     try await settle()
     try capture("decision-small")
-    store.contacts = true
-    try require(!store.remindersOpen && !store.canOpenReminders, "联系人导航未退出提醒")
+    store.selectIdentity("other")
+    try require(!store.remindersOpen && !store.canOpenReminders, "切换身份未退出提醒")
     print("PASS · original SupaMec host, reminder row, decision GET, return to the same editor and draft, contact isolation, two sizes")
   }
   func applicationDidFinishLaunching(_ n: Notification) {

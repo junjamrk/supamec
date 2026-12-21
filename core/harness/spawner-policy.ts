@@ -1,12 +1,13 @@
-import { resolve, sep } from 'node:path'
+import { canonicalizePath, isPathInside } from '../runtime/sandbox/env.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { SandboxTier } from '../runtime/adapter.ts'
 import type { RuntimeSensitivity } from '../runtime/types.ts'
-import { resolveMecPaths } from '../storage/paths.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
+import { findHelperSpec, isHelperSpec, listHelperSpecs } from './helper-spec.ts'
 import { setSessionStylePlaybookState } from './runner/shared.ts'
 import {
   clampChildAutonomy,
+  extractCanonicalRuntimeId,
   isExternalCliRuntime,
   isFirstPartyModelPrefix,
   isSensitivityPermitted,
@@ -27,8 +28,20 @@ import {
 } from './schema.ts'
 import { HarnessPolicyError, type HarnessCoreState, type LaunchSessionInput, type SpawnInput } from './types.ts'
 
+export function assertAgentWorkspace(core: HarnessCoreState, cwd: string) {
+  if (/\.app\/Contents\/Resources\/core-runtime(?:\/|$)/iu.test(canonicalizePath(cwd))) {
+    throw new HarnessPolicyError('sandbox_violation', 'I7', 'Cannot use the bundled runtime as a workspace')
+  }
+  const brain = core.memoryRouter?.dualBrain ?? core.dualBrain
+  const protectedPaths = [core.workBrainDir, brain?.baseDir, brain?.privateBrainDir, core.mcpBrainsDir, core.mcpDbPath]
+  if (protectedPaths.some(path => path && path !== ':memory:' && (isPathInside(path, cwd) || isPathInside(cwd, path)))) {
+    throw new HarnessPolicyError('sandbox_violation', 'I7', 'Workspace overlaps protected memory storage')
+  }
+}
+
 export interface ResolvedSpawnPolicy {
   spec: AgentSpec | null
+  baseCwd: string
   spawnCount: number
   targetKind: SessionKind
   depth: number
@@ -50,32 +63,15 @@ export function resolveSpawnAgentSpec(
   run: HarnessRun,
   input: SpawnInput,
 ): AgentSpec | null {
-  const requestedRole = input.role?.trim()
-  const globalAgentsDir = resolve(resolveMecPaths().agentsDir)
-  const rankSpecScope = (s: AgentSpec): number => {
-    const rawSp = s.sourcePath ?? ''
-    if (rawSp.startsWith('preset:')) return 1
-    if (!rawSp) return 2
-    const sp = resolve(rawSp)
-    if (!sp.startsWith(`${globalAgentsDir}${sep}`) && sp.includes(`${sep}.mec${sep}agents${sep}`)) {
-      return 3
-    }
-    return 2
+  if (!input.agentSpecId) {
+    return input.role ? findHelperSpec(listHelperSpecs(core.store, run.owner), input.role) : null
   }
-  let spec: AgentSpec | null = null
-  if (input.agentSpecId) {
-    spec = core.store.getAgentSpec(input.agentSpecId)
-    if (!spec) {
-      throw new HarnessPolicyError('not_found', 'I1', `AgentSpec not found: ${input.agentSpecId}`)
-    }
-  } else if (requestedRole) {
-    spec =
-      core.store
-        .listAgentSpecs(run.owner, { includeDeleted: false, includeDisabled: false })
-        .filter((s) => s.role === requestedRole)
-        .sort((a, b) => rankSpecScope(b) - rankSpecScope(a) || b.updatedAt - a.updatedAt)[0] ?? null
+  const spec = core.store.getAgentSpec(input.agentSpecId)
+  const delegated = input.parentSessionId && (input.source ?? 'agent') === 'agent'
+  if (!spec || spec.owner !== run.owner || (delegated && !isHelperSpec(spec))) {
+    throw new HarnessPolicyError('not_found', 'I1', `AgentSpec not found: ${input.agentSpecId}`)
   }
-  if (spec && spec.enabled === false) {
+  if (!spec.enabled) {
     throw new HarnessPolicyError('spec_disabled', 'I4', `AgentSpec '${spec.specId}' is disabled`)
   }
   return spec
@@ -91,6 +87,11 @@ export async function resolveAndValidateSpawnPolicy(params: {
 }): Promise<ResolvedSpawnPolicy> {
   const { core, run, parent, input, source, now } = params
   const spec = resolveSpawnAgentSpec(core, run, input)
+  const baseCwd = core.resolveCwd({ owner: run.owner, cwd: input.cwd, defaultCwd: spec?.defaultCwd, parentCwd: parent?.cwd })
+  assertAgentWorkspace(core, baseCwd)
+  if (source === 'agent' && input.nativeSessionId) {
+    throw new HarnessPolicyError('invalid_state', 'I1', 'Agent cannot select a native session')
+  }
 
   const spawnCount =
     input.mode === 'n'
@@ -134,20 +135,17 @@ export async function resolveAndValidateSpawnPolicy(params: {
     )
   }
 
-  const targetRuntimeId = input.runtimeId ?? spec?.runtimeId ?? parent?.runtimeId ?? 'internal'
+  const [preferred, fallback] = source === 'agent' ? [spec, input] : [input, spec]
+  const targetRuntimeId = preferred?.runtimeId ?? fallback?.runtimeId ?? parent?.runtimeId ?? 'internal'
   core.assertKnownRuntimeId(targetRuntimeId)
   const workspaceMode: WorkspaceMode | WorkspaceModeV4 =
     input.workspaceMode ?? spec?.workspaceMode ?? 'inherit'
   core.validateWorkspaceMode(workspaceMode)
-  const cleanInputModel = input.model?.trim() || undefined
-  const cleanSpecModel = spec?.model?.trim() || undefined
-  const cleanParentModel = parent?.model?.trim() || undefined
-  const defaultPortModel = (core.modelPort as { model?: string } | undefined)?.model?.trim() || undefined
-  const targetModel =
-    cleanInputModel ||
-    cleanSpecModel ||
-    cleanParentModel ||
-    (defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes()) ? defaultPortModel : 'internal/default')
+  const defaultPortModel = core.modelPort?.model?.trim()
+  const defaultModel = defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes())
+    ? defaultPortModel : 'internal/default'
+  const inherited = extractCanonicalRuntimeId(targetRuntimeId) === 'acp' ? '' : parent?.model?.trim() || defaultModel
+  const targetModel = preferred?.model?.trim() || fallback?.model?.trim() || inherited
   const targetProviderCeiling = resolveProviderSensitivityCeiling(
     targetModel,
     targetRuntimeId,
@@ -169,7 +167,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     const adapter = core.resolveRuntimeAdapter(targetRuntimeId)
     if (adapter) {
       const probe = await adapter.probe({
-        cwd: input.cwd ?? spec?.defaultCwd ?? parent?.cwd ?? process.cwd(),
+        cwd: baseCwd,
         sandboxTier: targetSandboxTier,
       })
       if (!probe.available || !probe.canaryPassed) {
@@ -296,6 +294,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
   const totalSliceBudget = Math.max(0, Math.floor(perChildBudget * spawnCount))
   return {
     spec,
+    baseCwd,
     spawnCount,
     targetKind,
     depth,

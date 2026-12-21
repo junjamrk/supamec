@@ -160,6 +160,66 @@ public struct MemoryPauseResponse: Codable, Hashable, Sendable {
   }
 }
 
+public struct MemoryRecord: Codable, Hashable, Sendable {
+  public var id: String
+  public var owner: String
+  public var section: MemorySection
+  public var project: String
+  public var key: String
+  public var value: String
+  public var revision: Int
+  public var status: Status
+  public var sourceRef: String
+  public var updatedAt: Double
+  public var brain: BrainKind?
+  public var sensitivity: ApiSensitivity?
+
+  public init(id: String, owner: String, section: MemorySection, project: String, key: String, value: String, revision: Int, status: Status, sourceRef: String, updatedAt: Double, brain: BrainKind? = nil, sensitivity: ApiSensitivity? = nil) {
+    self.id = id
+    self.owner = owner
+    self.section = section
+    self.project = project
+    self.key = key
+    self.value = value
+    self.revision = revision
+    self.status = status
+    self.sourceRef = sourceRef
+    self.updatedAt = updatedAt
+    self.brain = brain
+    self.sensitivity = sensitivity
+  }
+}
+
+extension MemoryRecord {
+  public enum Status: CoreStringEnum {
+    case active
+    case reverted
+    case undocumented(String)
+
+    public static let wireValues: [(Status, String)] = [
+      (.active, "active"),
+      (.reverted, "reverted"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public enum MemorySection: CoreStringEnum {
+  case user
+  case soul
+  case memory
+  case fact
+  case undocumented(String)
+
+  public static let wireValues: [(MemorySection, String)] = [
+    (.user, "user"),
+    (.soul, "soul"),
+    (.memory, "memory"),
+    (.fact, "fact"),
+  ]
+  public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+}
+
 public struct MemoryWriteApplied: Codable, Hashable, Sendable {
   public var applied: Bool
   public var record: MemoryRecord
@@ -172,11 +232,33 @@ public struct MemoryWriteApplied: Codable, Hashable, Sendable {
 
 public struct MemoryWriteQueued: Codable, Hashable, Sendable {
   public var applied: Bool
-  public var proposal: ReviewLearning
+  public var note: Note
 
-  public init(applied: Bool, proposal: ReviewLearning) {
+  public init(applied: Bool, note: Note) {
     self.applied = applied
-    self.proposal = proposal
+    self.note = note
+  }
+}
+
+extension MemoryWriteQueued {
+  public struct Note: Codable, Hashable, Sendable {
+    public var id: String
+    public var revision: String
+    public var path: String
+    public var title: String
+    public var parts: Int
+    public var updatedAt: Int
+    public var specId: String
+
+    public init(id: String, revision: String, path: String, title: String, parts: Int, updatedAt: Int, specId: String) {
+      self.id = id
+      self.revision = revision
+      self.path = path
+      self.title = title
+      self.parts = parts
+      self.updatedAt = updatedAt
+      self.specId = specId
+    }
   }
 }
 
@@ -690,74 +772,5 @@ extension SearchMemoryResponse.Anchor {
       self.healedRange = healedRange
       self.healedFilePath = healedFilePath
     }
-  }
-}
-
-extension SearchMemoryResponse.Anchor.Verification {
-  public struct AnchorValue: Codable, Hashable, Sendable {
-    public var anchorId: String
-    public var owner: String
-    public var brain: BrainKind
-    public var pageSlug: String
-    public var codeAnchor: String?
-    public var lineHash: String?
-    public var discourseRef: String?
-    public var status: Status
-    public var lastCheckedAt: Double
-
-    public init(anchorId: String, owner: String, brain: BrainKind, pageSlug: String, codeAnchor: String? = nil, lineHash: String? = nil, discourseRef: String? = nil, status: Status, lastCheckedAt: Double) {
-      self.anchorId = anchorId
-      self.owner = owner
-      self.brain = brain
-      self.pageSlug = pageSlug
-      self.codeAnchor = codeAnchor
-      self.lineHash = lineHash
-      self.discourseRef = discourseRef
-      self.status = status
-      self.lastCheckedAt = lastCheckedAt
-    }
-
-    enum CodingKeys: String, CodingKey {
-      case anchorId
-      case owner
-      case brain
-      case pageSlug
-      case codeAnchor
-      case lineHash
-      case discourseRef
-      case status
-      case lastCheckedAt
-    }
-
-    public func encode(to encoder: Encoder) throws {
-      var container = encoder.container(keyedBy: CodingKeys.self)
-      try container.encode(self.anchorId, forKey: .anchorId)
-      try container.encode(self.owner, forKey: .owner)
-      try container.encode(self.brain, forKey: .brain)
-      try container.encode(self.pageSlug, forKey: .pageSlug)
-      try container.encode(self.codeAnchor, forKey: .codeAnchor)
-      try container.encode(self.lineHash, forKey: .lineHash)
-      try container.encode(self.discourseRef, forKey: .discourseRef)
-      try container.encode(self.status, forKey: .status)
-      try container.encode(self.lastCheckedAt, forKey: .lastCheckedAt)
-    }
-  }
-}
-
-extension SearchMemoryResponse.Anchor.Verification.AnchorValue {
-  public enum Status: CoreStringEnum {
-    case verified
-    case drifted
-    case healed
-    case stale
-    case undocumented(String)
-
-    public static let wireValues: [(Status, String)] = [
-      (.verified, "verified"),
-      (.drifted, "drifted"),
-      (.healed, "healed"),
-      (.stale, "stale"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

@@ -13,9 +13,7 @@ final class CoreHostWorkspace {
   private let domain: String
   private let temporary: Bool
   private let defaults: UserDefaults
-  private var feedUpdates:AnyCancellable?
-  private var accountRefresh:Task<Void,Never>?
-  private var accountObservers:[NSObjectProtocol]=[]
+  private var privacyObservers:[NSObjectProtocol]=[]
   private var workspaceObservers:[NSObjectProtocol]=[]
   private var stateProbe: StateProbe?
   private var notificationTracker: NotificationAuthorizationTracker?
@@ -25,13 +23,11 @@ final class CoreHostWorkspace {
     let profile = SHA256.hash(data: Data((url.absoluteString + "\n" + token).utf8))
       .map { String(format: "%02x", $0) }.joined()
     let owner = Identity(label: DesktopPreferences.shared.text("我", "Me"), icon: "me")
-    let workers = DeskWorker.allCases.map { Identity(label: $0.name, icon: $0.assetName) }
-    self.init(reader: CoreInbox(client: api), demo: DemoData(chats: [], messages: [], identities: [owner] + workers), profile: temporary ? nil : profile)
+    self.init(reader: CoreInbox(client: api), demo: DemoData(chats: [], messages: [], identities: [owner]), profile: temporary ? nil : profile)
     if defaults.object(forKey: "v2.showPersonalReminders") as? Bool ?? (store.selected == nil) {
       let showLedger = defaults.object(forKey: "v2.showPersonalLedger") as? Bool ?? false
       store.openReminders(persist:false,ledger:showLedger)
     }
-    installAccountFeed(AccountChatFeed(client:api))
     let tracker = NotificationAuthorizationTracker(preferencesEnabled: {
       DesktopPreferences.shared.notifications
     })
@@ -43,59 +39,39 @@ final class CoreHostWorkspace {
     probe.start()
   }
 
-  func installAccountFeed(_ feed:AccountChatFeed) {
-    store.accountFeed=feed
-    feedUpdates=feed.objectWillChange.sink { [weak store] _ in store?.objectWillChange.send() }
-  }
-
-  func startAccountChats() {
-    guard store.accountFeed != nil,accountObservers.isEmpty else { return }
+  func startSessionWorkspace() {
+    guard store.personalInbox != nil, privacyObservers.isEmpty else { return }
     let center=NotificationCenter.default
-    accountObservers.append(center.addObserver(forName:NSApplication.didResignActiveNotification,object:NSApp,queue:.main) { [weak self] _ in
+    privacyObservers.append(center.addObserver(forName:NSApplication.didResignActiveNotification,object:NSApp,queue:.main) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, self.defaults.bool(forKey: "v2.strictHideOnResign") else { return }
-        self.suspendAccountChats()
+        self.maskSessions()
       }
-    })
-    accountObservers.append(center.addObserver(forName:NSApplication.didBecomeActiveNotification,object:NSApp,queue:.main) { [weak self] _ in
-      MainActor.assumeIsolated { self?.resumeAccountChats() }
     })
     let wsCenter = NSWorkspace.shared.notificationCenter
     workspaceObservers.append(wsCenter.addObserver(forName:NSWorkspace.screensDidSleepNotification,object:nil,queue:.main) { [weak self] _ in
       MainActor.assumeIsolated {
-        self?.store.personalInbox?.desk.privacyMasked = true
-        self?.suspendAccountChats()
+        self?.maskSessions()
       }
     })
     workspaceObservers.append(wsCenter.addObserver(forName:NSWorkspace.screensDidWakeNotification,object:nil,queue:.main) { [weak self] _ in
       MainActor.assumeIsolated {
-        self?.resumeAccountChats()
-        Task { await self?.store.personalInbox?.desk.refresh() }
+        _ = Task { await self?.store.personalInbox?.desk.refresh() }
       }
     })
-    resumeAccountChats()
     Task { [weak self] in await self?.store.personalInbox?.desk.refresh() }
   }
-  private func suspendAccountChats() {
-    accountRefresh?.cancel()
-    if store.isAccountRoom(store.details?.id) { store.details=nil }
-    store.accountFeed?.suspend()
-  }
-  private func resumeAccountChats() {
-    accountRefresh?.cancel()
-    accountRefresh=Task { [weak self] in
-      while !Task.isCancelled {
-        guard let self,let feed=store.accountFeed else { return }
-        if store.identity=="me" {
-          await feed.directory()
-          guard !Task.isCancelled else { return }
-          if let details=store.details,store.isAccountRoom(details.id),!store.accountRooms.contains(where:{$0.id==details.id}) { store.details=nil }
-          await store.readSelectedAccountRoom()
-          if !feed.enabled && feed.directoryError==nil { return }
-        }
-        try? await Task.sleep(nanoseconds:45_000_000_000)
-      }
-    }
+  private func maskSessions() {
+    guard let reader = store.personalInbox else { return }
+    reader.desk.privacyMasked = true
+    reader.superAgent.navigation.sheet = nil
+    reader.superAgent.pendingDispatch = nil
+    reader.superAgent.settingsOpen = false
+    reader.superAgent.profileOpen = false
+    reader.desk.paletteOpen = false
+    reader.desk.walSheetOpen = false
+    reader.superAgent.addCliOpen = false
+    reader.superAgent.toastMessage = nil
   }
 
   init(reader: CoreInbox?, demo: DemoData, profile: String? = nil) {
@@ -112,49 +88,72 @@ final class CoreHostWorkspace {
     store.personalInbox = reader
   }
 
+  private let alertKey = "sessions.recentAlerts"
+  private var recentAlerts: [String] { defaults.stringArray(forKey: alertKey) ?? [] }
+
+  private func routeHash(for row: SessionRecord, alert: String) -> String {
+    SHA256.hash(data: Data((alert + "\n" + row.owner + "\n" + row.id).utf8))
+      .map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func current(_ reader: CoreInbox) -> Bool {
+    guard !Task.isCancelled, reader === store.personalInbox, !reader.desk.privacyMasked,
+          let connection = reader.superAgent.transport.client else { return false }
+    return connection.baseURL == reader.api.baseURL && connection.token == reader.api.token
+  }
+
   func startReceipts(deliver: (@MainActor (UNNotificationRequest) async -> Void)? = nil) {
-    store.personalInbox?.startLive(defaults: defaults) { [weak self] link in
-      guard let self else { return }
+    guard let reader = store.personalInbox else { return }
+    reader.startLive(defaults: defaults)
+    reader.superAgent.voice.onSessionAlert = { [weak self, weak reader] alert in
+      guard let self, let reader, current(reader), !recentAlerts.contains(alert.id) else { return }
       let prefs = DesktopPreferences.shared
-      guard deliver != nil || prefs.notifications else { return }
+      guard prefs.notifications, let rows = try? await reader.api.send(CoreAPI.listSessions()).sessions,
+            current(reader), alert.isCurrent(at: Date()), prefs.notifications,
+            !recentAlerts.contains(alert.id),
+            let chief = rows.first(where: { $0.kind == .superagent }),
+            reader.superAgent.navigation.chief?.owner == chief.owner else { return }
+      let destination = alert.sessionId ?? chief.id
+      guard let row = rows.first(where: { $0.id == destination && $0.owner == chief.owner }),
+            !row.muted, row.level != .observe else { return }
       let content = UNMutableNotificationContent()
       content.title = "SupaMec"
-      content.body = prefs.text("你有一条个人提醒。", "You have a personal reminder.")
+      content.body = sessionText(alert.kind == .waiting ? "session_alert_waiting" : "session_alert_deadline")
       content.threadIdentifier = domain
-      content.userInfo = ["workspace":domain, "receipt":link.id, "decision":link.decisionID]
+      content.userInfo = ["workspace": domain, "alert": alert.id, "target": routeHash(for: row, alert: alert.id)]
       if prefs.sound { content.sound = .default }
-      let request = UNNotificationRequest(identifier:domain + "." + link.id, content:content, trigger:nil)
+      let request = UNNotificationRequest(identifier: domain + "." + alert.id, content: content, trigger: nil)
+      defaults.set(Array((recentAlerts + [alert.id]).suffix(256)), forKey: alertKey)
       if let deliver { await deliver(request) }
       else {
         do { try await UNUserNotificationCenter.current().add(request) }
-        catch let failure as NSError where failure.domain == UNErrorDomain &&
-          failure.code == UNError.Code.notificationsNotAllowed.rawValue { return }
+        catch { defaults.set(recentAlerts.filter { $0 != alert.id }, forKey: alertKey) }
       }
     }
+    reader.superAgent.ensureCoreEventsSubscribed()
   }
 
-  func openReceipt(_ info: [AnyHashable: Any]) async -> Bool {
-    guard info["workspace"] as? String == domain, let id = info["receipt"] as? String,
-          let decision = info["decision"] as? Int, let link = PersonalReceiptLink(id:id, decisionID:decision),
-          let reader = store.personalInbox else { return false }
-    let identity = store.identity, room = store.selected
-    return await reader.openReceipt(link) { [weak self] in
-      guard let self, store.personalInbox === reader,
-            store.identity == identity, store.selected == room else { return false }
-      if store.identity != "me" { store.selectIdentity("me") }
-      store.openReminders()
-      return store.remindersOpen
-    }
+  func openAlert(_ info: [AnyHashable: Any]) async -> Bool {
+    guard info["workspace"] as? String == domain, let id = info["alert"] as? String,
+          recentAlerts.contains(id), let target = info["target"] as? String,
+          let reader = store.personalInbox, current(reader) else { return false }
+    let navigation = reader.superAgent.navigation
+    let selection = navigation.selection
+    await navigation.reload(reader.api)
+    guard current(reader), !navigation.failed, selection == nil || selection == navigation.selection,
+          let row = navigation.rows.first(where: { routeHash(for: $0, alert: id) == target }),
+          !row.muted, row.level != .observe else { return false }
+    navigation.sheet = nil
+    navigation.open(row.id)
+    return navigation.current?.id == row.id
   }
 
   func finish() {
-    accountRefresh?.cancel()
-    for observer in accountObservers { NotificationCenter.default.removeObserver(observer) }
-    accountObservers.removeAll()
+    for observer in privacyObservers { NotificationCenter.default.removeObserver(observer) }
+    privacyObservers.removeAll()
     for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     workspaceObservers.removeAll()
-    store.accountFeed?.suspend()
-    feedUpdates=nil
+    store.personalInbox?.closeSessionWorkspace()
     store.personalInbox?.stopLive()
     if temporary { defaults.removePersistentDomain(forName: domain) }
   }
@@ -179,38 +178,35 @@ struct DeskHostOverlays: View {
   }
 
   private func openDesk(_ sub: DeskSubView) {
-    superAgent.route = .normal
     if inbox.identity != "me" { inbox.selectIdentity("me") }
     desk.subView = sub
     inbox.openReminders(ledger: true)
   }
 
   private func openChief() {
-    superAgent.route = .normal
     if inbox.identity != "me" { inbox.selectIdentity("me") }
     inbox.openReminders(ledger: false)
   }
 
   private func focusSlot(_ index: Int) {
-    let visible = harness.runtimes.filter { !$0.hidden }
-    guard index >= 0, index < visible.count else { return }
-    let rt = visible[index]
-    if let blocked = harness.sessions(for: rt.id).first(where: { $0.state == .blocked }) {
-      superAgent.openSession(blocked.sessionId)
-    } else {
-      superAgent.openRuntime(rt.id)
-    }
+    let rows = superAgent.navigation.assistants
+    guard rows.indices.contains(index) else { return }
+    superAgent.navigation.open(rows[index].id)
   }
 
-  var body: some View {
+  @ViewBuilder var body: some View {
+    if !desk.privacyMasked { shortcuts }
+  }
+
+  private var shortcuts: some View {
     ZStack {
       Button("") { openDesk(.queue) }.keyboardShortcut("1", modifiers: .command)
       Button("") { openDesk(.canvas) }.keyboardShortcut("2", modifiers: .command)
       Button("") { openChief() }.keyboardShortcut("3", modifiers: .command)
-      Button("") { superAgent.toggleMe() }.keyboardShortcut("0", modifiers: .command)
+      Button("") { superAgent.navigation.showBrain() }.keyboardShortcut("0", modifiers: .command)
       Button("") { desk.paletteOpen = true }.keyboardShortcut("k", modifiers: .command)
       Button("") { superAgent.dockCollapsed.toggle() }.keyboardShortcut("b", modifiers: [.command, .shift])
-      Button("") { superAgent.openSettings(tab: .general) }.keyboardShortcut(",", modifiers: .command)
+      Button("") { superAgent.navigation.showSettings() }.keyboardShortcut(",", modifiers: .command)
       Group {
         Button("") { focusSlot(0) }.keyboardShortcut("1", modifiers: .control)
         Button("") { focusSlot(1) }.keyboardShortcut("2", modifiers: .control)
@@ -232,139 +228,6 @@ struct DeskHostOverlays: View {
     .sheet(isPresented: $desk.walSheetOpen) {
       DeskWalLogSheet(inbox: reader)
     }
-    .supamecOnboarding(superAgent.onboarding)
-  }
-}
-
-/// Reactive sidebar container switching cleanly between normal SupaMec sidebar and "我" Super Agent sidebar.
-struct SuperAgentSidebarHost<NormalSidebar: View>: View {
-  @ObservedObject var superAgent: SuperAgentStore
-  let reduceMotion: Bool
-  let onExitMe: () -> Void
-  @ViewBuilder let normalSidebar: () -> NormalSidebar
-
-  var body: some View {
-    ZStack {
-      if superAgent.route == .me {
-        SuperAgentMeSidebar(store: superAgent, reduceMotion: reduceMotion, onExitMe: onExitMe)
-          .frame(width: 274)
-          .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .leading)))
-      } else {
-        normalSidebar()
-          .frame(width: 274)
-          .transition(reduceMotion ? .identity : .opacity)
-      }
-    }
-    .frame(width: 274)
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.17), value: superAgent.route == .me)
-  }
-}
-
-/// Reactive pinned desk/assistant controls synced to live SuperAgentStore route & assistant name.
-struct SuperAgentNormalPinnedHost: View {
-  @ObservedObject var inbox: Inbox
-  @ObservedObject var superAgent: SuperAgentStore
-  @ObservedObject var memory: DualBrainMemoryStore
-  let reader: CoreInbox
-  let reduceMotion: Bool
-  let english: Bool
-
-  init(inbox: Inbox, superAgent: SuperAgentStore, reader: CoreInbox, reduceMotion: Bool, english: Bool) {
-    self.inbox = inbox
-    self.superAgent = superAgent
-    self.memory = superAgent.memory
-    self.reader = reader
-    self.reduceMotion = reduceMotion
-    self.english = english
-  }
-
-  private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.18) }
-
-  var body: some View {
-    VStack(spacing: 0) {
-      let askPrefix = english ? "Ask " : "问 "
-      DeskPaletteButton(title: askPrefix + memory.profile.assistantName) {
-        reader.desk.paletteOpen = true
-      }
-      DeskPinnedRow(
-        kind: .agent,
-        selected: superAgent.route == .normal && inbox.identity == "me" && inbox.remindersOpen && !inbox.ledgerOpen,
-        inbox: reader
-      ) {
-        withAnimation(motion) {
-          superAgent.route = .normal
-          if inbox.identity != "me" { inbox.selectIdentity("me") }
-          inbox.openReminders(ledger: false)
-        }
-      }
-      DeskPinnedRow(
-        kind: .desk,
-        selected: superAgent.route == .normal && inbox.identity == "me" && inbox.remindersOpen && inbox.ledgerOpen,
-        inbox: reader
-      ) {
-        withAnimation(motion) {
-          superAgent.route = .normal
-          if inbox.identity != "me" { inbox.selectIdentity("me") }
-          inbox.openReminders(ledger: true)
-        }
-      }
-      SuperAgentSidebarSessions(store: superAgent, reduceMotion: reduceMotion)
-    }
-  }
-}
-
-/// Reactive main-stage container routing .me / .runtime / .session cleanly atop normal SupaMec views.
-struct SuperAgentStageHost<NormalStage: View>: View {
-  @ObservedObject var inbox: Inbox
-  @ObservedObject var superAgent: SuperAgentStore
-  let reader: CoreInbox
-  let reduceMotion: Bool
-  @ViewBuilder let normalStage: () -> NormalStage
-
-  private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
-
-  private func openDeskEpisode(_ epId: String?, sub: DeskSubView) {
-    withAnimation(motion) {
-      superAgent.route = .normal
-      if inbox.identity != "me" { inbox.selectIdentity("me") }
-      if let epId { reader.desk.selectedId = epId }
-      reader.desk.subView = sub
-      inbox.openReminders(ledger: true)
-    }
-  }
-
-  var body: some View {
-    let customActive = superAgent.route != .normal
-    ZStack {
-      normalStage()
-        .opacity(customActive ? 0 : 1)
-        .disabled(customActive)
-        .allowsHitTesting(!customActive)
-        .accessibilityHidden(customActive)
-
-      switch superAgent.route {
-      case .normal:
-        EmptyView()
-      case .me:
-        SuperAgentMeStageView(inbox: reader, reduceMotion: reduceMotion) { epId, sub in
-          openDeskEpisode(epId, sub: sub)
-        }
-        .transition(.opacity)
-      case .runtime(let id):
-        SuperAgentRuntimeStageView(runtimeId: id, store: superAgent, desk: reader.desk) {
-          openDeskEpisode(nil, sub: .queue)
-        }
-        .transition(.opacity)
-      case .session(let id):
-        SuperAgentSessionStageView(sessionId: id, store: superAgent, desk: reader.desk) { epId in
-          openDeskEpisode(epId, sub: .queue)
-        }
-        .transition(.opacity)
-      }
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .overlay(alignment: .top) { ModelSetupBanner(onboarding: superAgent.onboarding) }
-    .animation(motion, value: superAgent.route)
   }
 }
 
@@ -389,7 +252,11 @@ struct SuperAgentModalHost: View {
 
   private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.16) }
 
-  var body: some View {
+  @ViewBuilder var body: some View {
+    if !desk.privacyMasked { overlays }
+  }
+
+  private var overlays: some View {
     ZStack {
       if superAgent.settingsOpen {
         modalBackdrop { superAgent.settingsOpen = false }
@@ -406,7 +273,7 @@ struct SuperAgentModalHost: View {
             reduceMotion: $prefs.reduceMotion,
             strictHideOnResign: inbox.strictHideOnResign,
             coreURL: reader.coreURLString,
-            accountID: inbox.accountFeed?.account,
+            accountID: reader.superAgent.navigation.chief?.owner,
             versionLabel: "\(prefs.installedVersion) (\(prefs.buildNumber))",
             onToggleNotifications: { on in Task { await prefs.setNotifications(on) } },
             onToggleStrictHide: { inbox.toggleStrictHideOnResign() },
@@ -438,14 +305,6 @@ struct SuperAgentModalHost: View {
         modalBackdrop { superAgent.addCliOpen = false }
         SuperAgentAddCliSheet(store: superAgent) {
           superAgent.addCliOpen = false
-        }
-        .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
-      }
-
-      if let pending = superAgent.pendingDispatch {
-        modalBackdrop { superAgent.pendingDispatch = nil }
-        SuperAgentDispatchModal(pending: pending, store: superAgent, desk: desk) {
-          superAgent.pendingDispatch = nil
         }
         .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.97)))
       }
@@ -493,7 +352,6 @@ struct SuperAgentModalHost: View {
     .animation(motion, value: superAgent.settingsOpen)
     .animation(motion, value: superAgent.profileOpen)
     .animation(motion, value: superAgent.addCliOpen)
-    .animation(motion, value: superAgent.pendingDispatch)
     .animation(motion, value: superAgent.toastMessage)
     .animation(motion, value: memory.pendingMemoryUndo?.item.id)
   }

@@ -119,7 +119,7 @@ export function upsertTriageCheckpoint(
  */
 export const AUTONOMY_MAX_LEVEL = 4 as const
 export type AutonomyLevel = 0 | 1 | 2 | 3 | 4
-export type ProactiveTriggerKind = 'event' | 'sla_time' | 'sor_drift' | 'review_learnings' | 'routine'
+export type ProactiveTriggerKind = 'event' | 'sla_time' | 'sor_drift' | 'routine'
 
 export interface ProactivityPolicy {
   timeZone?: string
@@ -368,9 +368,6 @@ export function evaluateProactiveTrigger(
     }
   }
 
-  if (input.trigger === 'review_learnings') {
-    return { action: 'defer_to_digest', level: 2, reason: '候选学习规则每日汇总确认，绝不逐条弹窗' }
-  }
   if (disposition === 'suppress') {
     return { action: 'silent', level: 0, reason: '静默项（已终态/静音/重复）' }
   }
@@ -513,7 +510,6 @@ export interface GradedDigest {
     sensitivity_blocked: number
     owe_other: number
     owed_by_other: number
-    pending_learnings: number
     open_gaps: number
     dead_letter_batches: number
   }
@@ -546,13 +542,6 @@ export interface GradedDigest {
       }>
     }
     brief: Array<{ id: string; title: string; category: string; disposition: 'brief'; reason: string }>
-    pending_learnings: Array<{
-      id: string
-      section: string
-      key: string
-      proposedValue: string
-      reason: string
-    }>
   }
   text: string
 }
@@ -606,7 +595,6 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
     disposition: 'brief' as const,
     reason: scrubLegacyTierTokens(i.reason ?? ''),
   }))
-  const learnings = store.ownerMemory.listLearnings(owner, 'pending')
   const openGaps = store.allGaps().length
   const deadLetters = store.funnel.listDeadLetters().length
 
@@ -629,9 +617,6 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
   }
   if (funnel.dispositions.brief.length) {
     lines.push(`简报（已折叠 ${funnel.dispositions.brief.length} 条，可一键升格或静音）`)
-  }
-  if (learnings.length) {
-    lines.push(`待你确认的新记忆/偏好提议：${learnings.length} 条`)
   }
   if (funnel.counts.sensitivity_blocked > 0) {
     lines.push(`隐私路由拦截：${funnel.counts.sensitivity_blocked} 条高敏/未知敏感度消息未发给外部模型`)
@@ -659,7 +644,6 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
       sensitivity_blocked: funnel.counts.sensitivity_blocked,
       owe_other: pendingMe.length,
       owed_by_other: waitingOther.length,
-      pending_learnings: learnings.length,
       open_gaps: openGaps,
       dead_letter_batches: deadLetters,
     },
@@ -670,13 +654,6 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
         waiting_other: waitingOther,
       },
       brief,
-      pending_learnings: learnings.slice(0, 10).map((l) => ({
-        id: l.id,
-        section: l.section,
-        key: l.key,
-        proposedValue: scrubLegacyTierTokens(l.proposedValue),
-        reason: scrubLegacyTierTokens(l.reason),
-      })),
     },
     text: lines.join('\n'),
   }

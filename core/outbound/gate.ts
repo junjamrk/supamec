@@ -6,27 +6,29 @@ import { MemoryAttributionLedger, type MemoryAttributionSourceKind } from '../kn
 import type { BrainKind } from '../knowledge/trust.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { withStoreSavepoint } from '../storage/savepoint.ts'
 import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
 import type { BreakerState, StreamBreakerDetails } from './breaker.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
 import { OutboundEchoRegistry } from './echo.ts'
-import { buildAndSaveDraftFlow, parseDraftOperation } from './gate-drafts.ts'
+import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
+import { undoStatusOf, type UndoStatus } from './undo.ts'
 import { persistIntentUpdateDb } from './intent-store-channels.ts'
 import {
   executeAutoSendFlow,
+  recheckAutoUndoFlow,
   recoverOnStartupFlow,
   runApproveAndSubmitFlow,
   tryExecuteAutoUndoFlow,
 } from './gate-flows.ts'
 import {
   isChatDelivery,
-  resolveDraftPlanInternal,
-  validateParticipants,
   type GateContext,
 } from './gate-helpers.ts'
 import {
   RECOVERY_APPROVAL_TTL_MS,
   type ApprovalInput,
+  type AutoUndoRecheck,
   type ContextRevProvider,
   type CreateDraftInput,
   type CreateDraftResult,
@@ -46,7 +48,6 @@ import {
 } from './gate-types.ts'
 import {
   computeIntentIdempotencyKey,
-  evaluateRedLines,
   extractDomainIntentText,
   extractOpText,
   OutboundError,
@@ -54,13 +55,13 @@ import {
 import type {
   IntentFilter,
   OutboundIntentRecord,
-  ProvenanceItem,
   StopState,
 } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import { DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
 
 export {
+  type UndoStatus,
   P1_GATE,
   P1_INITIATIVE,
   RECOVERY_APPROVAL_TTL_MS,
@@ -166,6 +167,7 @@ export class OutboundGate {
       autoSendConnector: deps.autoSendConnector ?? deps.connector,
       breaker: deps.breaker,
       drafts: deps.drafts,
+      sessionAllowed: deps.sessionAllowed,
       snapshotProvider: deps.snapshotProvider,
       contextRevProvider: deps.contextRevProvider,
       knowledgeRevisionProvider: deps.knowledgeRevisionProvider,
@@ -213,72 +215,11 @@ export class OutboundGate {
     return this.ctx.policyGate
   }
 
-  private resolveDraftTransportPlan(params: Parameters<typeof resolveDraftPlanInternal>[1]): SendTransportPlan {
-    return resolveDraftPlanInternal(this.ctx, params).plan
-  }
-
   evaluateDraftPlan(
     input: CreateDraftInput,
     opts?: { dryRun?: boolean; initiativeOverride?: number },
   ): SendTransportPlan {
-    const { target: parsedTarget, domain: parsedDomainIntent, op: parsedOp, targetKind, actionKind: effectiveActionKind } = parseDraftOperation(input)
-    const audience = validateParticipants(input.audience, 'audience')!
-    const externalMembers = validateParticipants(input.externalMembers, 'externalMembers')
-    const draftRevision = input.draftRevision ?? 1
-    const provenance: readonly ProvenanceItem[] =
-      input.provenance && input.provenance.length > 0
-        ? input.provenance
-        : [{ kind: 'entity', ref: input.sourceRef || 'unknown', sensitivity: 'unknown' }]
-    const idempotencyKey = computeIntentIdempotencyKey({
-      owner: input.owner,
-      sourceRef: input.sourceRef,
-      target: parsedTarget,
-      op: parsedOp,
-      draftRevision,
-      resendIndex: 0,
-    })
-    const redLines = evaluateRedLines({
-      target: parsedTarget,
-      targetKind,
-      provenance,
-      op: parsedOp,
-      ...(parsedDomainIntent !== undefined ? { domainIntent: parsedDomainIntent } : {}),
-      audience,
-      ...(effectiveActionKind !== undefined ? { actionKind: effectiveActionKind } : {}),
-      ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
-      ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
-      ...(externalMembers !== undefined ? { externalMembers } : {}),
-      ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
-      ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
-    })
-    const requestedChannel = input.sendChannel ?? input.actionIntent?.channel ?? parsedDomainIntent?.channel
-    return this.resolveDraftTransportPlan({
-      owner: input.owner,
-      target: parsedTarget,
-      sourceRef: input.sourceRef,
-      op: parsedOp,
-      idempotencyKey,
-      redLines,
-      ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
-      ...(input.category !== undefined ? { category: input.category } : {}),
-      ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
-      ...(input.requestedLevel !== undefined ? { requestedLevel: input.requestedLevel } : {}),
-      ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
-      ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
-      ...(requestedChannel !== undefined ? { sendChannel: requestedChannel } : {}),
-      ...(input.scopeChain !== undefined ? { scopeChain: input.scopeChain } : {}),
-      ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
-      ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
-      ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
-      ...(input.inboundIsSelf !== undefined ? { inboundIsSelf: input.inboundIsSelf } : {}),
-      ...(input.inboundText !== undefined ? { inboundText: input.inboundText } : {}),
-      ...(input.recentTurns !== undefined ? { recentTurns: input.recentTurns } : {}),
-      ...(input.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: input.consecutiveBotTurns } : {}),
-      ...(input.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: input.maxConsecutiveBotTurns } : {}),
-      at: this.ctx.nowMs(),
-      ...(opts?.dryRun ? { dryRun: true } : {}),
-      ...(opts?.initiativeOverride !== undefined ? { initiativeOverride: opts.initiativeOverride } : {}),
-    })
+    return prepareDraft(this.ctx, input, opts).transportPlan
   }
 
   private buildAndSaveDraft(
@@ -309,7 +250,7 @@ export class OutboundGate {
     return driftWarning ? { ...saved, driftWarning } : saved
   }
 
-  async createDraftAsync(input: CreateDraftWithRulesInput): Promise<CreateDraftResult> {
+  private async checkDraft(input: CreateDraftWithRulesInput) {
     const { domain: parsedDomainIntent, op: baseOp, targetKind, actionKind } = parseDraftOperation(input)
     let resolvedInput = input
     if (this.ctx.hookBus) {
@@ -374,6 +315,11 @@ export class OutboundGate {
         }
       }
     }
+    return { resolvedInput, extraRedLines, requestedChannel }
+  }
+
+  async createDraftAsync(input: CreateDraftWithRulesInput): Promise<CreateDraftResult> {
+    const { resolvedInput, extraRedLines, requestedChannel } = await this.checkDraft(input)
     const { saved, driftWarning } = this.buildAndSaveDraft(resolvedInput, { extraRedLines })
     const previewDiff =
       this.ctx.channelRouter && requestedChannel && this.ctx.channelRouter.hasWriter(requestedChannel)
@@ -454,8 +400,11 @@ export class OutboundGate {
   }
 
   async executeAutoSend(input: CreateDraftWithRulesInput): Promise<ExecuteAutoSendResult> {
-    // Automatic delivery conveys no owner preference.
-    return executeAutoSendFlow(this.ctx, input, (inp, opts) => this.buildAndSaveDraft(inp, opts))
+    if (this.ctx.store.isStopped(input.owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+    const { resolvedInput, extraRedLines } = await this.checkDraft(input)
+    if (this.ctx.store.isStopped(input.owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+    const draft = this.buildAndSaveDraft(resolvedInput, { extraRedLines, allowNonOwnerWhenDowngraded: true })
+    return executeAutoSendFlow(this.ctx, resolvedInput, draft)
   }
 
   getIntent(owner: string, key: string): OutboundIntentRecord | null {
@@ -478,8 +427,12 @@ export class OutboundGate {
     return task
   }
 
-  markVisible(owner: string, key: string): OutboundIntentRecord {
-    return this.ctx.store.markVisible(owner, key, this.ctx.nowMs())
+  undoStatus(owner: string, key: string): UndoStatus {
+    return undoStatusOf(this.ctx.store.rawDb, this.getIntent(owner, key), this.ctx.nowMs())
+  }
+
+  markVisible(owner: string, key: string, continuousMs = 0): OutboundIntentRecord {
+    return this.ctx.store.markVisible(owner, key, this.ctx.nowMs(), continuousMs)
   }
 
   editDraft(owner: string, key: string, newOp: Op): OutboundIntentRecord {
@@ -561,6 +514,19 @@ export class OutboundGate {
     return this.draftEditIntakeLog.filter(s => s.owner === owner)
   }
 
+  discardDraft(owner: string, key: string, reason: string): OutboundIntentRecord {
+    const db = this.ctx.store.rawDb
+    return withStoreSavepoint(db, () => {
+      const current = this.getIntent(owner, key)
+      if (!current) throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      if (current.state !== 'draft') return current
+      const at = this.ctx.nowMs()
+      return persistIntentUpdateDb(db, {
+        ...current, state: 'denied', rejectedExplicit: false, revertedReason: reason, resolvedAt: at, updatedAt: at,
+      })
+    })
+  }
+
   rejectDraft(owner: string, key: string, reason = 'rejected_explicit'): OutboundIntentRecord {
     const at = this.ctx.nowMs()
     const denied = this.ctx.store.markRejectedExplicit(owner, key, at, reason)
@@ -589,6 +555,10 @@ export class OutboundGate {
     return this.ctx.store.freezeRunIntents(owner, runId, reason, this.ctx.nowMs())
   }
 
+  setSourceRecoveryCheck(check: (channel: string) => boolean): void {
+    this.ctx.sourceRecovering = check
+  }
+
   async tryExecuteAutoUndo(
     owner: string,
     key: string,
@@ -597,13 +567,35 @@ export class OutboundGate {
     return tryExecuteAutoUndoFlow(this.ctx, owner, key, opts)
   }
 
-  /** Sends every `auto_undo` draft whose visible undo window has passed; the rest wait or fall back to ask. */
+  /** Sends every `auto_undo` draft whose visible undo window has passed; the rest wait or fall back to ask.
+   * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go. */
   async sweepAutoUndo(owner: string): Promise<ExecuteAutoUndoResult[]> {
     if (this.ctx.store.isStopped(owner)) return []
     const pending = this.ctx.store.listIntents(owner, { state: 'draft' }).filter(intent => intent.autonomy === 'auto_undo')
     const results: ExecuteAutoUndoResult[] = []
-    for (const intent of pending) results.push(await this.tryExecuteAutoUndo(owner, intent.idempotencyKey))
+    for (const intent of pending) {
+      try {
+        results.push(await this.tryExecuteAutoUndo(owner, intent.idempotencyKey))
+      } catch (error) {
+        if (this.ctx.store.isStopped(owner)) break
+        results.push({ executed: false, reason: 'auto_send_failed', error, intent: this.holdFailed(intent) })
+      }
+    }
     return results
+  }
+
+  /** A claimed card is past this: claimSubmission is atomic, so only an unclaimed draft is held. */
+  private holdFailed(intent: OutboundIntentRecord): OutboundIntentRecord {
+    try {
+      return this.ctx.store.downgradeToAsk(intent.owner, intent.idempotencyKey, 'auto_send_failed', this.ctx.nowMs())
+    } catch {
+      return this.ctx.store.getIntent(intent.owner, intent.idempotencyKey) ?? intent
+    }
+  }
+
+  /** After a settings change: holds the pending automatic sends it no longer allows. Never sends. */
+  async recheckAutoUndo(owner: string): Promise<AutoUndoRecheck> {
+    return recheckAutoUndoFlow(this.ctx, owner)
   }
 
   resolveUnknown(

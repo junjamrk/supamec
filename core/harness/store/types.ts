@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import type { ApiVerificationReceipt } from '../../api/schemas.ts'
 import type { AgentSessionLevel } from '../../policy/autonomy.ts'
 import type { RuntimeSensitivity, SandboxTier } from '../../runtime/adapter.ts'
 import type {
@@ -11,6 +12,7 @@ import type {
   HarnessSession,
   HarnessState,
   HarnessTrustTag,
+  OrchestrationMessageKind,
   ProviderCeiling,
   SessionKind,
   SharedTask,
@@ -95,6 +97,7 @@ export interface PostBoardMessageInput {
   fromSessionId: string
   toSessionId?: string | null
   topic?: string
+  kind?: OrchestrationMessageKind
   body: string
   trustTag?: HarnessTrustTag
   taintTags?: readonly string[]
@@ -108,6 +111,8 @@ export interface CreateTaskInput {
   description?: string
   requiredRole?: string | null
   dependsOn?: readonly string[]
+  requiresVerification?: boolean
+  verificationReceipt?: ApiVerificationReceipt | null
   status?: TaskStatus
   nowMs?: number
 }

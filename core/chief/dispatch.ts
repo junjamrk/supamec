@@ -1,0 +1,131 @@
+import { resolveEffectiveMemoryScope, type AgentSpec } from '../harness/agent-spec.ts'
+import { chiefSpecId } from '../harness/chief-spec.ts'
+import { maxSensitivityLevel, type HarnessSession } from '../harness/schema.ts'
+import type { HarnessStore } from '../harness/store.ts'
+import type { ModelRouter } from '../model/router.ts'
+import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
+import type { ChiefToolContext } from './tools.ts'
+
+export class ChiefSpecError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+export type ChiefDispatch =
+  | { kind: 'model'; spec: AgentSpec | null; model: string; port: ChatModelPort; firstParty?: boolean }
+  | { kind: 'acp'; spec: AgentSpec; model: string; firstParty: false }
+
+export function chiefProviderModel(runtimeId: string, model: string): string {
+  if (!runtimeId.startsWith('provider:')) return model
+  const id = runtimeId.slice('provider:'.length)
+  if (!id || id.includes(':')) throw new ChiefSpecError(409, 'Invalid Chief provider')
+  return `${id}:${model}`
+}
+
+export function resolveChiefDispatch(params: {
+  store: HarnessStore
+  owner: string
+  session: HarnessSession | null
+  port: ChatModelPort & { firstParty?: boolean; isFirstPartyForModel?(model: string): boolean }
+  configuredOwner?: string
+  router?: ModelRouter
+  requestedModel?: string
+}): ChiefDispatch {
+  const { store, owner, session, port, router } = params
+  const specId = chiefSpecId(owner)
+  if ((params.configuredOwner && params.configuredOwner !== owner)
+    || (session && (session.kind !== 'chief' || store.getRun(session.runId)?.owner !== owner))) {
+    throw new ChiefSpecError(404, 'Chief session unavailable')
+  }
+  const live = store.getAgentSpec(specId, { includeDeleted: true })
+  if (!live && !params.configuredOwner && !session?.agentSpecId) {
+    return { kind: 'model', port, spec: null, model: params.requestedModel?.trim() || port.model, firstParty: port.firstParty }
+  }
+  if (!live || live.owner !== owner || live.deletedAt != null || !live.enabled) {
+    throw new ChiefSpecError(409, 'Chief is unavailable or disabled')
+  }
+  let spec = live
+  if (session) {
+    if (session.agentSpecId !== specId || session.state === 'stopped') {
+      throw new ChiefSpecError(409, 'Start a new Chief session')
+    }
+    try {
+      const pinned = store.executionSpec(session)
+      if (!pinned || pinned.owner !== owner || pinned.specId !== specId) throw new Error('Invalid Chief revision')
+      spec = pinned
+    } catch {
+      throw new ChiefSpecError(409, 'Chief permissions changed. Start a new session')
+    }
+  }
+  const model = spec.model.trim()
+  if (spec.runtimeId.startsWith('acp:')) {
+    if (spec.command || spec.args?.length) throw new ChiefSpecError(409, 'Use a registered ACP agent without command overrides')
+    return { kind: 'acp', model, spec, firstParty: false }
+  }
+  if (!model) throw new ChiefSpecError(503, 'Choose a model provider or ACP agent in Chief settings')
+  const provider = spec.runtimeId.startsWith('provider:')
+  if (spec.runtimeId !== 'internal' && !(provider && router)) {
+    throw new ChiefSpecError(409, 'Unknown Chief runtime')
+  }
+  const target = chiefProviderModel(spec.runtimeId, model)
+  try {
+    if (provider && router) {
+      const firstParty = router.resolveRouteChain(target, 'normal')[0]?.firstParty === true
+      return { kind: 'model', port: router, spec, model: target, firstParty }
+    }
+    const firstParty = port.isFirstPartyForModel?.(target) ?? (port.firstParty === true && target === port.model)
+    return { kind: 'model', port, spec, model: target, firstParty }
+  } catch {
+    throw new ChiefSpecError(409, 'Chief model provider is unavailable')
+  }
+}
+
+export function scopeChiefContext(
+  ctx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
+  spec: AgentSpec | null,
+  firstPartyModel: boolean,
+) {
+  if (!spec) return { baseCtx: ctx, noBrain: false }
+  const scope = resolveEffectiveMemoryScope(spec.memoryScope, { isExternal: !firstPartyModel })
+  const noBrain = scope.scope === 'none' || scope.scope === 'run'
+  const loader = ctx.skillLoader
+  const skills = new Set(spec.skills)
+  const baseCtx: typeof ctx = {
+    ...ctx,
+    firstPartyModel,
+    maxSensitivity: firstPartyModel && spec.maxSensitivity === 'l4' && scope.scope === 'owner'
+      ? ctx.maxSensitivity : 'normal',
+    ...(noBrain ? { memoryRouter: undefined, dualBrain: undefined, dreamEngine: undefined } : {}),
+    ...(scope.projectSlug ? { appliesTo: [scope.projectSlug] } : {}),
+    skillLoader: loader && {
+      formatSkillIndexPrompt: loader.formatSkillIndexPrompt ? () => loader.formatSkillIndexPrompt!([...skills]) : undefined,
+      listSkills: async () => (await loader.listSkills?.() ?? []).filter(s => skills.has(s.name)),
+      readSkill: name => skills.has(name) ? loader.readSkill?.(name) ?? loader.getSkill?.(name) ?? null : null,
+    },
+  }
+  return { baseCtx, noBrain }
+}
+
+export function bindChiefModel(
+  dispatch: ChiefDispatch,
+  checkAccess: () => ChatTurnRequest['sensitivity'],
+): ChiefDispatch {
+  if (dispatch.kind !== 'model' || !dispatch.spec) return dispatch
+  const { port, model, spec } = dispatch
+  const prepare = (request: ChatTurnRequest): ChatTurnRequest => ({
+    ...request, model, sensitivity: maxSensitivityLevel(request.sensitivity, checkAccess()),
+    ...(spec.effort ? { effort: spec.effort } : {}),
+  })
+  return {
+    ...dispatch,
+    port: {
+      model,
+      turn: request => port.turn(prepare(request)),
+      ...(port.streamTurn ? { streamTurn: (request: ChatTurnRequest) => port.streamTurn!(prepare(request)) } : {}),
+    },
+  }
+}

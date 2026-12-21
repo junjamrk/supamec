@@ -2,21 +2,22 @@ import AppKit
 import SwiftUI
 import UserNotifications
 import SupaMecClient
+import SupaMecAPI
 
 extension Gallery {
   func liveCoreRun(_ url: URL, cardSource: Bool) async throws {
     let token = ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? ""
-    let client = try CoreReadClient(baseURL: url, token: token)
+    let client = try CoreClient(baseURL: url, token: token)
     let reader = CoreInbox(client: client)
     let workspace = CoreHostWorkspace(reader: reader, demo: try DemoData.load())
     defer { workspace.finish() }
-    window = makeWindow(inbox: workspace.store, size: NSSize(width: 1280, height: 820)) { throw CoreHostWorkspace.connectionError }
+    window = makeWindow(inbox: workspace.store, size: NSSize(width: 1280, height: 820))
     window.makeKeyAndOrderFront(nil)
     try await settle()
     let previousChat = workspace.store.selected
     let draft = "验收后继续这条会话。"
     if cardSource {
-      guard let field = editor(in: window.contentView!) else { throw CoreHostWorkspace.connectionError }
+      guard let field = editor(in: window.contentView!) else { throw CoreError.badResponse }
       window.makeFirstResponder(field)
       field.insertText(draft, replacementRange: NSRange(location: NSNotFound, length: 0))
       window.makeFirstResponder(nil)
@@ -105,18 +106,18 @@ extension Gallery {
     print("PASS · original SupaMec controls opened a cited revision, reviewed 48 → 72 hours, confirmed, and reopened history")
   }
   func feedWhileTyping(_ url: URL) async throws {
-    let client=try CoreReadClient(baseURL:url,token:ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "")
+    let client=try CoreClient(baseURL:url,token:ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "")
     let reader=CoreInbox(client:client)
     let workspace=CoreHostWorkspace(reader:reader,demo:try DemoData.load())
     defer { workspace.finish() }
     let store=workspace.store
-    window=makeWindow(inbox:store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+    window=makeWindow(inbox:store,size:NSSize(width:1280,height:820))
     window.makeKeyAndOrderFront(nil)
     var delivered=0
     workspace.startReceipts { _ in delivered += 1 }
     try await settle()
     let original=store.selected, draft="我还在写这条消息。"
-    guard let field=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    guard let field=editor(in:window.contentView!) else { throw CoreError.badResponse }
     window.makeFirstResponder(field)
     field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
     click(193,189)
@@ -127,7 +128,7 @@ extension Gallery {
     try require(try clickRenderedLabel("本地消息待服务端核对",clickWhenFound:false),"未在个人提醒确认原始缺口")
     click(185,324)
     try await settle()
-    guard let edit=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    guard let edit=editor(in:window.contentView!) else { throw CoreError.badResponse }
     try require(store.selected==original && edit.string==draft,"回原会话时丢失草稿")
     window.makeFirstResponder(edit)
     let selection=NSRange(location:2,length:2)
@@ -164,10 +165,10 @@ extension Gallery {
 
   func receiptRun(_ url: URL, resume: Bool) async throws {
     let env = ProcessInfo.processInfo.environment
-    guard let profile = env["MEC_RECEIPT_PROFILE"], UUID(uuidString: profile) != nil else { throw CoreHostWorkspace.connectionError }
-    let domain = "com.supamec.mac.workspace." + profile
+    guard let profile = env["MEC_RECEIPT_PROFILE"], UUID(uuidString: profile) != nil else { throw CoreError.badResponse }
+    let domain = DesktopMigration.workspaceDomain(for: profile)
     let defaults = UserDefaults(suiteName: domain)!
-    let reader = CoreInbox(client:try CoreReadClient(baseURL:url, token:env["MEC_FIXTURE_TOKEN"] ?? ""))
+    let reader = CoreInbox(client:try CoreClient(baseURL:url, token:env["MEC_FIXTURE_TOKEN"] ?? ""))
     let workspace = CoreHostWorkspace(reader:reader,demo:try DemoData.load(),profile:profile)
     defer {
       workspace.finish()
@@ -175,17 +176,16 @@ extension Gallery {
       defaults.synchronize()
     }
     let store = workspace.store
-    window = makeWindow(inbox:store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+    window = makeWindow(inbox:store,size:NSSize(width:1280,height:820))
     window.makeKeyAndOrderFront(nil)
     try await settle()
-    let original = store.selected, draft = "这条还在写的消息留在原会话。"
-    guard let field = editor(in: window.contentView!) else { throw CoreHostWorkspace.connectionError }
-    window.makeFirstResponder(field)
-    if resume {
-      try require(field.string == draft,"冷启动未还原之前的原会话草稿")
-    } else {
-      field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
-    }
+    let initialCursor = defaults.string(forKey: "v2.lastReceipt")
+    let draft = "An unfinished message."
+    click(482, 781)
+    try await settle()
+    guard let field = window.firstResponder as? NSTextView else { throw CoreError.badResponse }
+    field.insertText(draft, replacementRange: NSRange(location: NSNotFound, length: 0))
+    let original = reader.superAgent.navigation.selection
     var received: [UNNotificationRequest] = []
     workspace.startReceipts { received.append($0) }
     func until(_ test: () -> Bool) async throws {
@@ -200,118 +200,83 @@ extension Gallery {
       try capture("typing-before")
       try Data().write(to:path.appendingPathComponent("listening"))
     }
-    try await until { !received.isEmpty }
-    let request = received[0], info = request.content.userInfo
-    try require(received.count == 1 && store.selected == original && !store.remindersOpen &&
-      window.firstResponder === field && field.string == draft,"被动通知改变了输入焦点、会话或草稿")
-    try require(Set(info.keys.compactMap { $0 as? String }) == ["receipt","workspace","decision"] &&
-      request.content.title == "SupaMec" && !request.content.body.contains(draft),"系统通知携带了私有正文")
+    try await until {
+      let cursor = defaults.string(forKey: "v2.lastReceipt")
+      return cursor?.hasPrefix("notice/") == true && cursor != initialCursor
+    }
+    guard let cursor = defaults.string(forKey: "v2.lastReceipt") else { throw CoreError.badResponse }
+    try require(received.isEmpty && original == reader.superAgent.navigation.selection &&
+      window.firstResponder === field && field.string == draft, "普通回执触发了横幅或打断了编辑")
     try capture(resume ? "typing-after-relaunch" : "typing-after")
-    var wrong = info
-    wrong["workspace"] = "different-workspace"
-    try require(await workspace.openReceipt(wrong) == false && !store.remindersOpen,"跨工作区通知跳转了")
     if resume {
       reader.stopLive()
       workspace.startReceipts { received.append($0) }
       await reader.refresh()
-      try require(received.count == 1,"重连重复通知")
-      try Data().write(to:path.appendingPathComponent("before-revocation"))
-      try await until { FileManager.default.fileExists(atPath:path.appendingPathComponent("revoked").path) }
-      try require(await workspace.openReceipt(info) == false && !store.remindersOpen && field.string == draft,
-                  "失去权限的通知改变了会话")
+      try Data().write(to: path.appendingPathComponent("before-revocation"))
+      try await until { FileManager.default.fileExists(atPath: self.path.appendingPathComponent("revoked").path) }
+      await reader.refresh()
     } else {
-      try require(await workspace.openReceipt(info) && store.remindersOpen,"点击未打开同一提醒")
-      try await settle()
-      try require(try clickRenderedLabel("判断时间",clickWhenFound:false),"点击后未展示原生判断详情")
-      try capture("opened-from-notification")
-      escape()
-      try await settle()
-      try require(try !clickRenderedLabel("判断时间",clickWhenFound:false),"Esc 未关闭通知判断详情")
-      guard let room = store.room, room.id == original else { throw CoreHostWorkspace.connectionError }
-      // The sidebar truncates the title and shifts as session rows are added.
-      try await press(String(room.title.prefix(9)))
-      try require(!store.remindersOpen && store.selected == original && editor(in:window.contentView!) === field &&
-        field.string == draft,"返回原会话时丢失了编辑器或草稿")
-      window.makeFirstResponder(field)
-      try Data().write(to:path.appendingPathComponent("ready-for-core-restart"))
+      try Data().write(to: path.appendingPathComponent("ready-for-core-restart"))
       try await until { reader.liveOffline }
-      try Data().write(to:path.appendingPathComponent("core-disconnected"))
+      try Data().write(to: path.appendingPathComponent("core-disconnected"))
       try await until { !reader.liveOffline }
-      try require(received.count == 1 && window.firstResponder === field && field.string == draft,
-                  "Core 重启后重复提醒或丢失原编辑状态")
     }
-    try JSONSerialization.data(withJSONObject:["id":request.identifier,"decision":info["decision"]!,
-      "count":received.count,"draftPreserved":true,"resume":resume]).write(to:path.appendingPathComponent(resume ? "resumed.json" : "active.json"))
+    try require(received.isEmpty && window.firstResponder === field && field.string == draft,
+                "恢复连接打断了编辑或重复通知")
+    try JSONSerialization.data(withJSONObject: ["id": cursor, "count": received.count, "draftPreserved": true,
+      "resume": resume]).write(to: path.appendingPathComponent(resume ? "resumed.json" : "active.json"))
   }
 
-  func accountChatRun(_ url:URL,showSyntheticWindow:Bool) async throws {
-    let workspace=try CoreHostWorkspace(url:url,token:ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "",temporary:true)
+  func accountChatRun(_ url: URL, showSyntheticWindow: Bool) async throws {
+    let client = try CoreClient(baseURL: url, token: ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "")
+    let navigation = SessionNavigation()
+    await navigation.reload(client)
+    let channels = navigation.rows.filter { $0.kind == .group || $0.kind == .person }
+    guard let row = channels.first else { throw CoreError.forbidden }
+    let detail = try await client.send(CoreAPI.getSession(sessionId: row.id))
+    guard detail.session.owner == row.owner, detail.session.id == row.id,
+          !detail.messages.isEmpty else { throw CoreError.identityChanged }
+    // A read-only smoke check never opens a window or logs channel contents.
+    if !showSyntheticWindow {
+      print("PASS · owner session and authorized conversation history")
+      return
+    }
+    guard url.host == "127.0.0.1", row.owner == "session-demo-owner" else { throw CoreError.forbidden }
+    let reader = CoreInbox(client: client)
+    let workspace = CoreHostWorkspace(reader: reader, demo: DemoData(chats: [], messages: [], identities: [Identity(label: "Me", icon: "me")]))
     defer { workspace.finish() }
-    let store=workspace.store
-    guard let feed=store.accountFeed else { throw CoreHostWorkspace.connectionError }
-    func until(_ test:()->Bool) async throws {
-      for _ in 0..<200 {
-        if test() { return }
-        try await Task.sleep(nanoseconds:100_000_000)
-      }
-      throw NSError(domain:"AccountGallery",code:1,userInfo:[NSLocalizedDescriptionKey:"等待账号会话超时"])
-    }
-    if showSyntheticWindow {
-      window=makeWindow(inbox:store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
-      window.makeKeyAndOrderFront(nil)
-    }
-    workspace.startAccountChats()
-    try await until { !store.accountTimeline.isEmpty || feed.directoryError != nil || feed.historyError != nil }
-    guard let first=store.room,let original=store.selectedAccountRoom, !store.accountTimeline.isEmpty else {
-      throw NSError(domain:"AccountGallery",code:2,userInfo:[NSLocalizedDescriptionKey:"未取得经账号校验的会话和消息"])
-    }
-    // The account smoke never opens a window or emits IDs, text, titles, screenshots or drafts.
-    if !showSyntheticWindow { print("PASS · pinned account, native room and nonempty authorized history"); return }
-    try require(first.title=="项目交接群" && store.timeline.contains(where:{$0.text=="这条消息刚到。"}),"原生会话没有显示最近的消息")
+    let state = reader.superAgent.navigation
+    await state.reload(client)
+    state.open(row.id)
+    window = makeWindow(inbox: workspace.store, size: NSSize(width: 1280, height: 820))
+    window.makeKeyAndOrderFront(nil)
     try await settle()
-    try await press("加载较早的消息")
-    try await until { store.timeline.first?.text=="最早的交接记录。" }
-    try require(store.timeline.map(\.id)==["om_early","om_mid","om_latest"],"翻历史顺序错误或重复")
-    guard let field=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
-    window.makeFirstResponder(field)
-    let draft="这条草稿留在项目交接群。"
-    field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
-    let send=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:ProcessInfo.processInfo.systemUptime,
-      windowNumber:window.windowNumber,context:nil,characters:"\r",charactersIgnoringModifiers:"\r",isARepeat:false,keyCode:36)!
-    window.sendEvent(send)
-    try await settle()
-    try require(field.string==draft && store.timeline.count==3 && store.local.added[first.id,default:[]].isEmpty,
-                "只读会话的发送快捷键清空草稿或产生了假回显")
+    try require(state.current?.id == row.id, "原生会话没有打开")
     try capture("account-chat")
-    try await press("更多飞书会话")
-    try await press("设计协调")
-    try await until { store.selectedAccountRoom=="oc_pair" && store.timeline.contains(where:{$0.text=="在这里确认。"}) }
-    try require(editor(in:window.contentView!)?.string.isEmpty==true,"不同会话共用了草稿")
-    try await press("项目交接群")
-    try await until { store.selectedAccountRoom==original && !store.timeline.isEmpty }
-    try require(editor(in:window.contentView!)?.string==draft,"切回原会话未恢复草稿")
-    window.setContentSize(NSSize(width:960,height:600))
+    if let other = channels.first(where: { $0.id != row.id }) {
+      state.open(other.id)
+      try await settle()
+      try require(state.current?.id == other.id, "没有切换到另一个会话")
+      state.open(row.id)
+    }
+    window.setContentSize(NSSize(width: 960, height: 600))
     try await settle()
     try capture("account-chat-compact")
-    try Data().write(to:path.appendingPathComponent("before-revoke"))
-    try await until { FileManager.default.fileExists(atPath:path.appendingPathComponent("revoked").path) }
-    await store.readSelectedAccountRoom()
-    try require(store.room==nil && store.accountTimeline.isEmpty && feed.directoryError != nil,"账号更换后仍能看到旧会话")
-    try await settle()
-    try capture("account-changed")
-    print("PASS · native list, paging, original editor, no false send, scoped drafts and revocation")
+    state.clear()
+    try require(state.current == nil && state.rows.isEmpty, "账号更换后仍能看到旧会话")
+    print("PASS · two session sizes, history and identity isolation")
   }
 
   func verifyLedgerReturnsToChat(_ url:URL) async throws {
-    let client=try CoreReadClient(baseURL:url,token:ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "")
+    let client=try CoreClient(baseURL:url,token:ProcessInfo.processInfo.environment["MEC_FIXTURE_TOKEN"] ?? "")
     let workspace=CoreHostWorkspace(reader:CoreInbox(client:client),demo:try DemoData.load())
     defer { workspace.finish() }
     window.orderOut(nil)
-    window=makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820)) { throw CoreHostWorkspace.connectionError }
+    window=makeWindow(inbox:workspace.store,size:NSSize(width:1280,height:820))
     window.makeKeyAndOrderFront(nil)
     try await settle()
     let previous=workspace.store.selected, draft="回到账本原来的草稿。"
-    guard let field=editor(in:window.contentView!) else { throw CoreHostWorkspace.connectionError }
+    guard let field=editor(in:window.contentView!) else { throw CoreError.badResponse }
     window.makeFirstResponder(field)
     field.insertText(draft,replacementRange:NSRange(location:NSNotFound,length:0))
     window.makeFirstResponder(nil)

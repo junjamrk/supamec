@@ -117,6 +117,33 @@ export type ActiveWorkspaceSnapshot = {
   updatedAt: number
 }
 
+export type AddConnectionBody = {
+  name: string
+  baseUrl: string
+  wireApi: "chat" | "responses" | "anthropic"
+  decision?: "openai" | "systemone"
+  models: string[]
+  defaultModel?: string
+  costPerMillionInputTokens?: number
+  costPerMillionOutputTokens?: number
+  secret?: string
+}
+
+export type AddConnectionResponse = {
+  name: string
+  baseUrl: string
+  wireApi: "chat" | "responses" | "anthropic"
+  decision?: "openai" | "systemone"
+  models: string[]
+  defaultModel?: string
+  costPerMillionInputTokens?: number
+  costPerMillionOutputTokens?: number
+  id: string
+  revision: string
+  keyStored: boolean
+  local: boolean
+}
+
 export type AgentSpec = {
   specId: string
   owner: string
@@ -236,6 +263,24 @@ export type ApiError = {
 }
 
 export type ApiEvent = {
+  type: "session.updated"
+  data: {
+    id: string
+  }
+} | {
+  type: "session.alert"
+  data: {
+    id: string
+    kind: "waiting" | "deadline"
+    at: number
+    sessionId?: string
+  }
+} | {
+  type: "session.removed"
+  data: {
+    id: string
+  }
+} | {
   type: "change.ingested"
   data: PublicChange
 } | {
@@ -271,6 +316,7 @@ export type AppCatalog = {
 }
 
 export type AppCatalogEntry = {
+  trust: "data" | "declarative" | "sandboxed-ui" | "trusted-worker"
   id: string
   name: string
   description: string
@@ -374,6 +420,7 @@ export type ApproveIntentResponse = {
 
 export type AskChiefBody = {
   question: string
+  mainConversation?: boolean
   sensitivity?: "normal" | "l4" | "unknown"
   requestId?: string
   request_id?: string
@@ -401,10 +448,170 @@ export type AskChiefBody = {
   }[]
 }
 
+export type AskDocumentsBody = {
+  scope: {
+    kind: "session"
+    sessionId: string
+  } | {
+    kind: "assistant"
+    specId: string
+  }
+  query: string
+}
+
+export type AskDocumentsResponse = {
+  citations: {
+    id: string
+    revision: string
+    path: string
+    title: string
+    parts: number
+    updatedAt: number
+    part: number
+    text: string
+    startLine: number
+    endLine: number
+  }[]
+  answer: string | null
+}
+
+export type AssignConnectionBody = {
+  purpose: "thinking" | "reading" | "shadow"
+  selected: {
+    kind: "provider" | "program"
+    id: string
+    model: string | ""
+  } | null
+  subscriptionAcknowledged?: boolean
+}
+
+export type AssignConnectionResponse = {
+  providers: AddConnectionResponse[]
+  thinking: {
+    kind: "provider" | "program"
+    id: string
+    model: string | ""
+  } | null
+  reading: {
+    kind: "provider" | "program"
+    id: string
+    model: string | ""
+  } | null
+  shadow: {
+    kind: "provider" | "program"
+    id: string
+    model: string | ""
+  } | null
+  subscriptions: string[]
+}
+
+export type AssistantNotesResponse = {
+  items: Document[]
+}
+
 export type AudienceWarning = {
   code: "outside_members" | "external_members"
   count: number
   message: string
+}
+
+/** Recheck of pending automatic sends after the setting was saved. */
+export type AutoUndoRecheck = {
+  /** Pending automatic sends the new setting no longer allows, now held for approval. */
+  held: string[]
+  /** Pending automatic sends that could not be held. They still cannot send: sending rechecks the setting. */
+  failed: {
+    id: string
+    error: string
+  }[]
+}
+
+export type AutomationPlan = {
+  instructions: string
+  runsIn: {
+    kind: "new"
+  } | {
+    kind: "session"
+    sessionId: string
+  }
+  resultsTo: {
+    session: boolean
+    briefing: boolean
+    chat?: string
+  }
+  silentWhenIdle: boolean
+  origin: "builtin" | "owner" | "pack"
+}
+
+export type AutomationRun = {
+  usage?: {
+    calls: number
+    input: number | null
+    output: number | null
+    cached: number | null
+    costUsd: number | null
+    estimated: number
+    unreported: number
+  }
+  readingWait?: string
+  owner: string
+  routineId: string
+  occurrenceKey: string
+  startedAt: number
+  state: "running"
+} | {
+  state: "completed" | "idle"
+  result: string
+  usage?: {
+    calls: number
+    input: number | null
+    output: number | null
+    cached: number | null
+    costUsd: number | null
+    estimated: number
+    unreported: number
+  }
+  readingWait?: string
+  owner: string
+  routineId: string
+  occurrenceKey: string
+  startedAt: number
+  finishedAt: number
+} | {
+  state: "failed" | "interrupted"
+  reason: string
+  usage?: {
+    calls: number
+    input: number | null
+    output: number | null
+    cached: number | null
+    costUsd: number | null
+    estimated: number
+    unreported: number
+  }
+  readingWait?: string
+  owner: string
+  routineId: string
+  occurrenceKey: string
+  startedAt: number
+  finishedAt: number
+} | {
+  usage?: {
+    calls: number
+    input: number | null
+    output: number | null
+    cached: number | null
+    costUsd: number | null
+    estimated: number
+    unreported: number
+  }
+  readingWait: string
+  owner: string
+  routineId: string
+  occurrenceKey: string
+  startedAt: number
+  state: "waiting"
+  finishedAt: number
 }
 
 export type BlacklistEvolutionRuleBody = {
@@ -802,12 +1009,53 @@ export type CoalescedDigestSummary = {
   entries: CoalescedDigestEntry[]
 }
 
-export type ConnectorChange = {
-  result: ConnectorSetupResult | null
-  /** Running sources pick the change up after a Core restart; the status is then 202. */
-  restartRequired: boolean
-  /** What each disconnected source contributed and was forgotten. */
-  erased?: Record<string, SourceErasure>
+export type ConfigureComputerBody = {
+  provider: "mac" | "freefall"
+} | {
+  appId: string
+  allowed: boolean
+}
+
+export type ConfigureComputerResponse = {
+  provider: "mac" | "freefall"
+  available: boolean
+  allowlist: string[]
+  pending: {
+    id: string
+    appId: string
+    action: {
+      kind: "observe"
+    } | {
+      kind: "click"
+      index: number
+    } | {
+      kind: "type"
+      text: string
+    } | {
+      kind: "press"
+      key: "return" | "tab" | "escape" | "up" | "down" | "left" | "right"
+    } | {
+      kind: "scroll"
+      direction: "up" | "down"
+      amount: number
+    }
+    target: string
+    version: number
+    createdAt: number
+    redLines: string[]
+  }[]
+}
+
+export type ConnectionCatalogResponse = {
+  presets: {
+    id: string
+    name: string
+    docsUrl?: string
+    endpoints: {
+      baseUrl: string
+      wireApi: "chat" | "responses" | "anthropic"
+    }[]
+  }[]
 }
 
 export type ConnectorGap = {
@@ -816,71 +1064,6 @@ export type ConnectorGap = {
   from: string
   to: string
   reason: string
-}
-
-export type ConnectorListing = {
-  manifest: {
-    protocol: "supamec.connector.v1"
-    id: string
-    packId: string
-    packScope: "dedicated" | "shared"
-    sourceIds: string[]
-    name: string
-    platform: string
-    summary: string
-    access: {
-      reads: string[]
-      writes: string[]
-      writeGate: "read_only" | "owner_approval"
-    }
-    auth: {
-      method: "user_token" | "user_session" | "local_bridge" | "cli_or_token"
-      steps: {
-        id: string
-        title: string
-        detail: string
-        url?: string
-        fields?: {
-          name: string
-          label: string
-          secret: boolean
-          placeholder?: string
-        }[]
-      }[]
-      secrets: {
-        vaultKey: string
-        holds: string
-      }[]
-    }
-    capabilities: {
-      live: "push" | "poll" | "none"
-      pollIntervalSec?: number
-      history: "range" | "snapshot" | "none"
-      initialHistoryDays: number
-      actions: ("send" | "reply" | "edit" | "recall" | "react" | "markRead")[]
-      nativeThreads: boolean
-      edits: boolean
-      deletions: boolean
-    }
-    configSchema: Record<string, unknown>
-    privacy: {
-      stores: string[]
-      location: string
-      deletion: string
-      network: string[]
-    }
-    risks: string[]
-  }
-  /** The owning pack is active in this Core process. */
-  enabled: boolean
-  account: {
-    id: string
-    label: string
-  } | null
-  /** Connecting needs owner input through the setup route; otherwise setup only enables the pack. */
-  interactive: boolean
-  /** Declared sources currently running in this process. */
-  activeSources: string[]
 }
 
 export type ConnectorSetupResult = {
@@ -1125,13 +1308,27 @@ export type DeadLetterBatch = {
   updatedAt: number
 }
 
-export type DecideLearningBody = {
-  decision: "accept" | "note_only" | "dismiss"
+export type DecideComputerBody = {
+  id: string
+  version: number
+  decision: "approve" | "reject"
+  acknowledgedRedLines?: boolean
 }
 
-export type DecideLearningResponse = {
-  learning: ReviewLearning
-  memory?: MemoryRecord
+export type DecideComputerResponse = {
+  state: "confirmed" | "denied" | "unknown"
+}
+
+export type DecideDeliveryBody = {
+  decision: "approve" | "reject" | "pause_suggestions" | "visible"
+  version: number
+  acknowledgedRedLines?: boolean
+  continuousMs?: number
+}
+
+export type DecideSessionActionBody = {
+  decision: "approve" | "reject"
+  acknowledgedRedLines?: boolean
 }
 
 export type DeleteHarnessSpecResponse = {
@@ -1152,7 +1349,7 @@ export type DeleteMemoryPageResponse = {
 
 export type DeleteRoutineResponse = {
   deleted: true
-  routine_id: string
+  routineId: string
 }
 
 export type DeskBriefItem = {
@@ -1216,6 +1413,17 @@ export type DeskSubItem = {
   dueAt: string | null
 }
 
+export type DispatchSessionBody = {
+  prompt: string
+  requestId?: string
+  assistantId?: string
+}
+
+export type DispatchSessionResponse = {
+  runId: string
+  sessionId: string
+}
+
 export type DocPatchDomainIntent = {
   kind: "doc.patch"
   channel: string
@@ -1230,6 +1438,15 @@ export type DocPatchDomainIntent = {
   idempotencyKey?: string
   reversibility?: "reversible" | "irreversible"
   redLines?: RedLineCode[]
+}
+
+export type Document = {
+  id: string
+  revision: string
+  path: string
+  title: string
+  parts: number
+  updatedAt: number
 }
 
 export type DomainActionIntent = ImMessageDomainIntent | CalendarEventDomainIntent | DocPatchDomainIntent | ForgePrDomainIntent | TicketTransitionDomainIntent | MailSendDomainIntent
@@ -1457,6 +1674,10 @@ export type FunnelItem = {
 
 /** An obligation. The private ledger fields are present when the materialized ledger is configured. */
 export type FunnelObligation = Obligation & {
+  counterparty?: {
+    ref: string
+    name: string
+  }
   sourceNames?: Record<string, string>
   waitingFor?: string
   deadlineBasis?: "explicit" | "next_day_end" | "relative" | "inferred"
@@ -1481,7 +1702,7 @@ export type GetAppActivityResponse = unknown
 
 export type GetAutonomyResponse = {
   cells: {
-    action: "local_work" | "draft" | "reply_1to1" | "group_post" | "pr_comment_push" | "calendar_change"
+    action: string
     audience: "self" | "known_1to1" | "group" | "external"
     level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
     configured: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
@@ -1491,6 +1712,13 @@ export type GetAutonomyResponse = {
     /** One level up, offered passively after a long streak of unchanged approvals with no undo. Never applied automatically. */
     suggested: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
   }[]
+  sessionDefaults: {
+    level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
+    person: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
+    group: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
+  }
+  /** Only in the answer to a change. */
+  recheck?: AutoUndoRecheck
 }
 
 export type GetClueResponse = {
@@ -1590,6 +1818,12 @@ export type GetHarnessSessionTranscriptResponse = {
   session_id: string
   transcript: HarnessTranscriptMessage[]
   checkpoints: HarnessToolCheckpoint[]
+  workspaceCheckpoint: {
+    id: string
+    phase: "capturing" | "ready" | "reverting" | "reverted" | "unavailable"
+    files: string[]
+    startedAt: number
+  } | null
 }
 
 export type GetHarnessSpecResponse = {
@@ -1625,7 +1859,6 @@ export type GetLatestDigestResponse = {
     sensitivity_blocked: number
     owe_other: number
     owed_by_other: number
-    pending_learnings: number
     open_gaps: number
     dead_letter_batches: number
   }
@@ -1664,17 +1897,15 @@ export type GetLatestDigestResponse = {
       disposition: "brief"
       reason: string
     }[]
-    pending_learnings: {
-      id: string
-      section: string
-      key: string
-      proposedValue: string
-      reason: string
-    }[]
   }
   text: string
   /** Present when the briefing service is configured. */
   unified_briefing?: UnifiedBriefing
+}
+
+export type GetLearningFeedResponse = {
+  items: LearningFeedItem[]
+  nextCursor: string | null
 }
 
 export type GetLearningResponse = {
@@ -1760,6 +1991,237 @@ export type GetPresenceResponse = {
   delivery_target: "mac" | "remote"
 }
 
+export type GetReadingDepthResponse = {
+  items: PinReadingDepthResponse[]
+}
+
+export type GetReadingHistoryResponse = {
+  items: {
+    source: string
+    estimate: {
+      measuredCalls: number
+      estimatedCalls: number
+      unreportedCalls: number
+      basis: "source" | "local" | "starter"
+      messageBasis: "observed" | "estimated" | "starter"
+      sampleDays: number
+      sampleSources: number
+      sampleSourceDays: number
+      messages: number
+      calls: number
+      tokens: number | null
+      assumptions?: {
+        messagesPerBatch: number
+        windows: number
+        deepItems: number
+        tokensPerMessage: number
+      }
+    }
+    progress: {
+      total: number
+      judged: number
+      digested: number
+      deep: number
+      complete: number
+      waiting: number
+      rules: number
+      oldest: string | null
+      newest: string | null
+      next: string | null
+      gaps: number
+    } | null
+  }[]
+}
+
+export type GetReadingLimitsResponse = {
+  settings: {
+    paused?: boolean
+    dailyTokens?: number
+    historyTokens?: number
+    subscriptionPercent?: number
+    subscriptionHistoryPercent?: number
+    reservePercent?: number
+    estimatedCalls?: number
+    windowMinutes?: number
+    slowFactor?: number
+  }
+  revision: number
+  pool: string | null
+  available: boolean
+  current: {
+    pool: string
+    sourceKind: "metered" | "subscription" | "local"
+    lane: "live" | "history"
+    mode: "full" | "no_deep" | "slow" | "judge" | "rules" | "paused"
+    used: number
+    reserved: number
+    ceiling: number | null
+    renews: number | null
+    unit: "tokens" | "calls" | "unlimited"
+    estimated: boolean
+    reportedPercent: number | null
+  }[]
+  changes: {
+    seq: number
+    at: number
+    pool: string
+    lane: "live" | "history"
+    mode: "full" | "no_deep" | "slow" | "judge" | "rules" | "paused"
+    reason: string
+    used: number
+    ceiling: number | null
+    renews: number | null
+  }[]
+  waiting: {
+    lane: "live" | "history"
+    stage: "judge" | "deep" | "digest"
+    reason: string
+    count: number
+  }[]
+}
+
+export type GetReadingQualityResponse = {
+  rubric: string
+  reading: string | null
+  shadow: string | null
+  promotions: {
+    kind: "needs_owner" | "worth_knowing" | "commitment" | "urgency" | "same_matter" | "answered" | "should_speak"
+    status: "shadow" | "held" | "promoted" | "withdrawn"
+    updatedAt: number
+    scores: {
+      kind: "needs_owner" | "worth_knowing" | "commitment" | "urgency" | "same_matter" | "answered" | "should_speak"
+      language: "zh" | "en"
+      mode: "benchmark" | "traffic"
+      ready: boolean
+      pass: boolean
+      total: number
+      correct: number
+      positives: number
+      negatives: number
+      truePositives: number
+      falsePositives: number
+      falseNegatives: number
+      recall: number | null
+      precision: number | null
+      accuracy: number | null
+    }[]
+  }[]
+  benchmark: {
+    kind: "needs_owner" | "worth_knowing" | "commitment" | "urgency" | "same_matter" | "answered" | "should_speak"
+    language: "zh" | "en"
+    mode: "benchmark" | "traffic"
+    ready: boolean
+    pass: boolean
+    total: number
+    correct: number
+    positives: number
+    negatives: number
+    truePositives: number
+    falsePositives: number
+    falseNegatives: number
+    recall: number | null
+    precision: number | null
+    accuracy: number | null
+  }[]
+  pairs: number
+}
+
+export type GetReadingReceiptsResponse = {
+  from: string
+  through: string
+  models: string[]
+  items: {
+    calls: number
+    input: number
+    output: number
+    cached: number
+    priced: number
+    costUsd: number | null
+    measured: number
+    estimated: number
+    unreported: number
+    pending: number
+    failed: number
+    messages: number
+    tasks: number
+    commitments: number
+    decisions: number
+    deadlines: number
+    changes: number
+    links: number
+    knowledge: number
+    briefs: number
+    origin: "owner" | "reading"
+    source: string | null
+  }[]
+  totals: {
+    calls: number
+    input: number
+    output: number
+    cached: number
+    priced: number
+    costUsd: number | null
+    measured: number
+    estimated: number
+    unreported: number
+    pending: number
+    failed: number
+    messages: number
+    tasks: number
+    commitments: number
+    decisions: number
+    deadlines: number
+    changes: number
+    links: number
+    knowledge: number
+    briefs: number
+    reading: {
+      calls: number
+      input: number
+      output: number
+      cached: number
+      priced: number
+      costUsd: number | null
+      measured: number
+      estimated: number
+      unreported: number
+      pending: number
+      failed: number
+      messages: number
+      tasks: number
+      commitments: number
+      decisions: number
+      deadlines: number
+      changes: number
+      links: number
+      knowledge: number
+      briefs: number
+    }
+    owner: {
+      calls: number
+      input: number
+      output: number
+      cached: number
+      priced: number
+      costUsd: number | null
+      measured: number
+      estimated: number
+      unreported: number
+      pending: number
+      failed: number
+      messages: number
+      tasks: number
+      commitments: number
+      decisions: number
+      deadlines: number
+      changes: number
+      links: number
+      knowledge: number
+      briefs: number
+    }
+  }
+}
+
 export type GetRoutineResponse = {
   routine: Routine
 }
@@ -1774,6 +2236,32 @@ export type GetRuleResponse = {
   }[]
   /** Ignored items no longer visible to the owner. */
   hidden: number
+}
+
+export type GetSessionActionsResponse = {
+  items: {
+    id: string
+    status: "pending" | "approved" | "rejected" | "blocked"
+    reason?: string
+    redLines: string[]
+    receipt?: string
+    action: string
+    input: Record<string, string | number | boolean>
+    createdAt: number
+  }[]
+}
+
+export type GetSessionSurfaceResponse = {
+  resource: string
+  html: string
+  digest: string
+  actions: {
+    id: string
+    audience: "from-session"
+    defaultLevel: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
+    kind: "reply" | "review" | "order" | "local_work"
+    delivery: "source" | "simulation"
+  }[]
 }
 
 export type GrantPolicyElevationResponse = {
@@ -2043,6 +2531,13 @@ export type HarnessSession = {
   forkMode?: "native" | "transcript_clone" | "summary_snapshot" | null
   createdAt: number
   updatedAt: number
+  /** The branch checked out in the working tree; absent when detached or unknown. */
+  branch?: string
+  /** Lines added and removed in the working tree, against the same base as the session diff. */
+  diffStat?: {
+    additions: number
+    deletions: number
+  }
 }
 
 export type HarnessSteerRequest = {
@@ -2196,6 +2691,32 @@ export type ImMessageDomainIntent = {
   redLines?: RedLineCode[]
 }
 
+export type ImportDocumentBody = {
+  scope: {
+    kind: "session"
+    sessionId: string
+  } | {
+    kind: "assistant"
+    specId: string
+  }
+  source: {
+    kind: "file"
+    path: string
+    mediaType?: string
+    data: string
+  } | {
+    kind: "url"
+    url: string
+  } | {
+    kind: "note"
+    text: string
+  }
+}
+
+export type ImportDocumentResponse = {
+  page: Document
+}
+
 export type ImportHarnessSpecBody = {
   markdown: string
   /** Spec id when the Markdown front matter has none. */
@@ -2255,6 +2776,24 @@ export type IngestVoiceTranscriptResponse = {
 export type Initiative = InitiativeLevel | ("strict" | "normal" | "proactive")
 
 export type InitiativeLevel = 0 | 1 | 2 | 3 | 4
+
+export type InspectConnectionBody = {
+  baseUrl: string
+  wireApi?: "chat" | "responses" | "anthropic"
+  secret?: string
+  id?: string
+  revision?: string
+  inferOnly?: boolean
+}
+
+export type InspectConnectionResponse = {
+  baseUrl: string
+  wireApi: "chat" | "responses" | "anthropic"
+  models: string[]
+  decision?: "openai" | "systemone"
+}
+
+export type InstallSourceBody = Record<string, unknown>
 
 export type IntentProvenance = {
   kind: "conversation" | "entity"
@@ -2396,6 +2935,45 @@ export type LearningArtifact = {
   updatedAt: number
 }
 
+export type LearningFeedItem = {
+  source: "proposal" | "preference" | "dream" | "task" | "artifact" | "rule" | "generation"
+  sourceId: string
+  at: number
+  /** Opaque, versioned id. Use this exact id for undo. */
+  id: string
+  kind: "proposal" | "preference" | "dream" | "task" | "artifact" | "rule" | "generation" | "skill"
+  title: string
+  summary: string
+  state: "applied" | "candidate" | "proposed" | "undone" | "inactive"
+  /** Status in the source ledger. */
+  status: string
+  canUndo: boolean
+  undo: "dismiss" | "retract" | "revert" | "rollback" | null
+  scopeKey?: string
+  brain?: "work" | "private"
+  skillSlug?: string
+  ruleId?: string
+  generationId?: string
+  replay?: {
+    episodesChecked: number
+    sprt: {
+      wins: number
+      losses: number
+    }
+  }
+  artifacts?: {
+    artifactId: string
+    kind: "playbook_bullet" | "skill" | "rule" | "preference" | "tool_binding"
+    status: "candidate" | "active" | "retired" | "rejected"
+    title: string
+    change: "added" | "removed"
+  }[]
+  pagesUpdated?: number
+  filesChanged?: string[]
+  diff?: string
+  diffTruncated?: boolean
+}
+
 export type LearningGeneration = {
   seq: number
   generationId: string
@@ -2489,12 +3067,150 @@ export type ListAmbientPoliciesResponse = {
   items: AmbientPolicyRow[]
 }
 
+export type ListAutomationResultsResponse = {
+  items: {
+    id: string
+    routineId: string
+    agentSpecId: string
+    sessionId: string
+    title: string
+    text: string
+    at: number
+    session: boolean
+    briefing: boolean
+    kind: "result" | "briefing" | "suggestion" | "learning"
+    lines: {
+      sessionId: string
+      title: string
+      text: string
+    }[]
+    readingLines?: {
+      sessionId: string
+      title: string
+      text: string
+      note?: {
+        level: "rules" | "judge" | "digest" | "deep"
+        pinned: boolean
+        intervalMs: number
+        reason: "initial" | "productive" | "handled" | "priority" | "active" | "quiet" | "dormant" | "pinned"
+        kind: "depth"
+        id: string
+      } | {
+        kind: "usage"
+        id: string
+        day: string
+        reading: {
+          calls: number
+          input: number
+          output: number
+          cached: number
+          priced: number
+          costUsd: number | null
+          measured: number
+          estimated: number
+          unreported: number
+          pending: number
+          failed: number
+        }
+        owner: {
+          calls: number
+          input: number
+          output: number
+          cached: number
+          priced: number
+          costUsd: number | null
+          measured: number
+          estimated: number
+          unreported: number
+          pending: number
+          failed: number
+        }
+      } | {
+        mode: "full" | "no_deep" | "slow" | "judge" | "rules" | "paused"
+        reason: string
+        used: number
+        ceiling: number | null
+        renews: number | null
+        kind: "limit"
+        id: string
+        pool: string | null
+        lane: "live" | "history" | null
+      }
+    }[]
+    note?: {
+      level: "rules" | "judge" | "digest" | "deep"
+      pinned: boolean
+      intervalMs: number
+      reason: "initial" | "productive" | "handled" | "priority" | "active" | "quiet" | "dormant" | "pinned"
+      kind: "depth"
+      id: string
+    } | {
+      kind: "usage"
+      id: string
+      day: string
+      reading: {
+        calls: number
+        input: number
+        output: number
+        cached: number
+        priced: number
+        costUsd: number | null
+        measured: number
+        estimated: number
+        unreported: number
+        pending: number
+        failed: number
+      }
+      owner: {
+        calls: number
+        input: number
+        output: number
+        cached: number
+        priced: number
+        costUsd: number | null
+        measured: number
+        estimated: number
+        unreported: number
+        pending: number
+        failed: number
+      }
+    } | {
+      mode: "full" | "no_deep" | "slow" | "judge" | "rules" | "paused"
+      reason: string
+      used: number
+      ceiling: number | null
+      renews: number | null
+      kind: "limit"
+      id: string
+      pool: string | null
+      lane: "live" | "history" | null
+    }
+  }[]
+  nextBriefingAt?: number
+}
+
+export type ListBrainPagesResponse = {
+  items: {
+    sessionId: string
+    sessionTitle: string
+    page: Document
+  }[]
+  people: {
+    sessionId: string
+    title: string
+    source?: string
+    received: number
+    sent: number
+    lastAt: number
+  }[]
+}
+
 export type ListCluesResponse = {
   clues: ClueSummary[]
 }
 
-export type ListConnectorsResponse = {
-  items: ConnectorListing[]
+export type ListDeliveriesResponse = {
+  items: SessionDelivery[]
 }
 
 export type ListHarnessApprovalsResponse = {
@@ -2532,7 +3248,6 @@ export type ListHarnessTasksResponse = {
 }
 
 export type ListLearningsResponse = {
-  items: ReviewLearning[]
   signals: LearningSignalRecord[]
   proposals: LearningProposal[]
   evolutionRules: EvolutionRule[]
@@ -2595,6 +3310,70 @@ export type ListModelProvidersResponse = {
   }>
 }
 
+export type ListModelUsageResponse = {
+  from: string
+  through: string
+  items: {
+    origin: "owner" | "reading"
+    stage: "judge" | "digest" | "deep" | "history" | null
+    lane: "live" | "history" | null
+    role: "active" | "shadow" | "reference" | null
+    source: string | null
+    sourceKind: "metered" | "local" | "subscription"
+    provider: string
+    model: string
+    program: string | null
+    measurement: "measured" | "estimated" | "unreported"
+    input: number
+    output: number
+    cached: number
+    seq: number
+    id: string
+    at: number
+    owner: string
+    day: string
+    outcome: ("ok" | "invalid" | "failed" | "interrupted") | "pending"
+    session: string | null
+    purpose: string
+    costUsd: number | null
+    reserved: number
+    charged: number
+  }[]
+  totals: {
+    input: number
+    output: number
+    cached: number
+    calls: number
+    costUsd: number | null
+    priced: number
+    measured: number
+    estimated: number
+    unreported: number
+  }
+  groups: {
+    input: number
+    output: number
+    cached: number
+    calls: number
+    costUsd: number | null
+    priced: number
+    measured: number
+    estimated: number
+    unreported: number
+    origin: "owner" | "reading"
+    stage: "judge" | "digest" | "deep" | "history" | null
+    lane: "live" | "history" | null
+    role: "active" | "shadow" | "reference" | null
+    source: string | null
+    sourceKind: "metered" | "local" | "subscription"
+    provider: string
+    model: string
+    program: string | null
+    measurement: "measured" | "estimated" | "unreported"
+  }[]
+  next: string | null
+}
+
 export type ListMutesResponse = {
   items: QuickMute[]
 }
@@ -2626,9 +3405,33 @@ export type ListPreferencesResponse = {
   rebuild: PreferenceRebuild
 }
 
+export type ListProgramsResponse = {
+  programs: {
+    id: string
+    label: string
+    state: "ready" | "signed_out" | "adapter_missing" | "too_old" | "not_installed" | "unknown"
+    canRead: boolean
+    checkedAt: number
+    version?: string
+    homepage: string
+    action?: {
+      kind: "install" | "login" | "upgrade"
+      command: string
+      url?: string
+    }
+    specId?: string
+    hidden: boolean
+    edited: boolean
+  }[]
+}
+
 export type ListProposalsResponse = {
   items: LearningProposal[]
   evolutionRules: EvolutionRule[]
+}
+
+export type ListRoutineRunsResponse = {
+  items: AutomationRun[]
 }
 
 export type ListRoutinesResponse = {
@@ -2637,6 +3440,32 @@ export type ListRoutinesResponse = {
 
 export type ListRulesResponse = {
   items: IgnoreRule[]
+}
+
+export type ListSessionsResponse = {
+  sessions: SessionRecord[]
+}
+
+export type ListSkillsResponse = {
+  items: {
+    name: string
+    description: string
+    path: string
+    revision: string
+    source: "shared" | "cli" | "workspace" | "builtin" | "pack" | "learned"
+    sourceId?: string
+    enabledFor: string[]
+  }[]
+  assistants: {
+    specId: string
+    name: string
+    revision: number
+    enabled: boolean
+  }[]
+}
+
+export type ListSourcesResponse = {
+  items: SourceListing[]
 }
 
 export type MailSendDomainIntent = {
@@ -2752,6 +3581,38 @@ export type McpServerUpsertRequest = {
   requiresApproval?: boolean
   connect?: boolean
   [key: string]: unknown
+}
+
+export type MeasureReaderBody = {
+  use: "reading" | "shadow"
+  run?: string
+  offset?: number
+}
+
+export type MeasureReaderResponse = {
+  run: string
+  use: "reading" | "shadow"
+  model: string
+  completed: number
+  total: number
+  scores: {
+    kind: "needs_owner" | "worth_knowing" | "commitment" | "urgency" | "same_matter" | "answered" | "should_speak"
+    language: "zh" | "en"
+    mode: "benchmark" | "traffic"
+    ready: boolean
+    pass: boolean
+    total: number
+    correct: number
+    positives: number
+    negatives: number
+    truePositives: number
+    falsePositives: number
+    falseNegatives: number
+    recall: number | null
+    precision: number | null
+    accuracy: number | null
+  }[]
+  unavailable?: string
 }
 
 export type MecPaths = {
@@ -2873,7 +3734,15 @@ export type MemoryWriteApplied = {
 
 export type MemoryWriteQueued = {
   applied: false
-  proposal: ReviewLearning
+  note: {
+    id: string
+    revision: string
+    path: string
+    title: string
+    parts: number
+    updatedAt: number
+    specId: string
+  }
 }
 
 export type MessageContent = {
@@ -2918,6 +3787,7 @@ export type MessagesResponse = {
 
 export type ModelProviderStatus = {
   id: string
+  name?: string
   kind: "openai" | "openai-compatible" | "anthropic"
   enabled: boolean
   baseUrl: string
@@ -2925,7 +3795,7 @@ export type ModelProviderStatus = {
   defaultModel: string | null
   models: string[]
   firstParty: boolean
-  /** An API key, key variable or auth command is configured. */
+  /** A credential is available through the configured keychain or environment. */
   hasAuth: boolean
 }
 
@@ -3011,10 +3881,6 @@ export type Obligation = {
 
 export type ObligationDetail = PrivateObligation & {
   entityType?: string
-  counterparty?: {
-    ref: string
-    name: string
-  }
   /** Conversation names by stream ref. */
   rooms?: Record<string, string>
   ignoredBy?: {
@@ -3313,10 +4179,20 @@ export type PatchPolicyDialResponse = {
   deleted: boolean
   resolved: ResolvedDials
   dials: PolicyDial[]
+  /** Recheck of pending automatic sends after the setting was saved. */
+  recheck?: AutoUndoRecheck
 } | {
   dial: PolicyDial
   resolved: ResolvedDials
   dials: PolicyDial[]
+  /** Recheck of pending automatic sends after the setting was saved. */
+  recheck?: AutoUndoRecheck
+}
+
+export type PatchSessionResponse = {
+  session: SessionRecord
+  /** Recheck of pending automatic sends after the setting was saved. */
+  recheck?: AutoUndoRecheck
 }
 
 export type PersonalBriefingsResponse = {
@@ -3439,6 +4315,22 @@ export type PersonalReceiptResponse = {
   knowledgeRefs: string[]
 }
 
+export type PinReadingDepthBody = {
+  session: string
+  level: "rules" | "judge" | "digest" | "deep" | null
+}
+
+export type PinReadingDepthResponse = {
+  session: string
+  level: "rules" | "judge" | "digest" | "deep"
+  pinned: boolean
+  intervalMs: number
+  reason: "initial" | "productive" | "handled" | "priority" | "active" | "quiet" | "dormant" | "pinned"
+  windows: number
+  productive: number
+  at: number
+}
+
 export type PluginChange = {
   ok: true
   plugin: PluginStatus
@@ -3452,7 +4344,7 @@ export type PluginStatus = {
   kind: string
   enabled: boolean
   loaded: boolean
-  trust: "trusted" | "untrusted"
+  trust: "data" | "declarative" | "sandboxed-ui" | "trusted-worker"
   permissions: string[]
   sourceDir: string
   mcpServerId?: string
@@ -3570,6 +4462,17 @@ export type PreferenceRebuild = {
   signalsSeen: number
 }
 
+export type PrepareDeliveryBody = {
+  requestId: string
+  text: string
+  replyRevision: string
+  obligations?: {
+    id: string
+    actionVersion: string
+  }[]
+  knowledgeRevisions?: string[]
+}
+
 export type PresenceSnapshot = {
   owner: string
   frontApp: string
@@ -3637,6 +4540,10 @@ export type PreviewIntentResponse = {
 }
 
 export type PrivateObligation = Obligation & {
+  counterparty?: {
+    ref: string
+    name: string
+  }
   sourceNames?: Record<string, string>
   waitingFor?: string
   deadlineBasis?: "explicit" | "next_day_end" | "relative" | "inferred"
@@ -3657,6 +4564,23 @@ export type PrivateObligation = Obligation & {
 }
 
 export type ProbeRuntimesResponse = {
+  programs: {
+    id: string
+    label: string
+    state: "ready" | "signed_out" | "adapter_missing" | "too_old" | "not_installed" | "unknown"
+    canRead: boolean
+    checkedAt: number
+    version?: string
+    homepage: string
+    action?: {
+      kind: "install" | "login" | "upgrade"
+      command: string
+      url?: string
+    }
+    specId?: string
+    hidden: boolean
+    edited: boolean
+  }[]
   /** Keyed by runtime id. */
   runtimes: Record<string, {
     available?: boolean
@@ -3746,6 +4670,54 @@ export type ProposalDismissal = {
   proposal: LearningProposal
 }
 
+export type ProposeComputerBody = {
+  appId: string
+  action: {
+    kind: "observe"
+  } | {
+    kind: "click"
+    index: number
+  } | {
+    kind: "type"
+    text: string
+  } | {
+    kind: "press"
+    key: "return" | "tab" | "escape" | "up" | "down" | "left" | "right"
+  } | {
+    kind: "scroll"
+    direction: "up" | "down"
+    amount: number
+  }
+  observationId?: string
+}
+
+export type ProposeComputerResponse = {
+  state: "pending"
+  id: string
+} | {
+  state: "observed"
+  observationId: string
+  view: {
+    appId: string
+    windowId: string
+    title: string
+    elements: {
+      index: number
+      role: string
+      label: string
+      identifier?: string
+      value?: string
+    }[]
+  }
+}
+
+export type ProposeSessionActionBody = {
+  action: string
+  input: Record<string, string | number | boolean>
+  digest: string
+  requestId: string
+}
+
 export type PublicChange = {
   id: string
   kind: "message.created" | "message.recalled" | "reaction.added" | "read.updated" | "message.edited" | "source.observed"
@@ -3765,7 +4737,7 @@ export type PublicChange = {
 }
 
 export type PutAutonomyBody = {
-  action: "local_work" | "draft" | "reply_1to1" | "group_post" | "pr_comment_push" | "calendar_change"
+  action: string
   audience: "self" | "known_1to1" | "group" | "external"
   level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
 }
@@ -3785,10 +4757,6 @@ export type PutMemoryPageResponse = {
   }
 }
 
-export type PutModelKeyBody = {
-  apiKey: string
-}
-
 export type QuickMute = {
   id: string
   owner: string
@@ -3798,6 +4766,34 @@ export type QuickMute = {
   active: boolean
   createdAt: number
   undoneAt: number | null
+}
+
+export type ReadDocumentPartBody = {
+  scope: {
+    kind: "session"
+    sessionId: string
+  } | {
+    kind: "assistant"
+    specId: string
+  }
+  id: string
+  revision: string
+  part: number
+}
+
+export type ReadDocumentPartResponse = {
+  excerpt: {
+    id: string
+    revision: string
+    path: string
+    title: string
+    parts: number
+    updatedAt: number
+    part: number
+    text: string
+    startLine: number
+    endLine: number
+  }
 }
 
 /** Opaque JSON payload handed to the pack. */
@@ -3875,6 +4871,25 @@ export type RemoteDevice = {
   /** Tailscale login that last used this device. Informational only. */
   lastSeenLogin: string | null
   revokedAt: number | null
+}
+
+export type RemoveAssistantNoteResponse = {
+  deleted: true
+  id: string
+}
+
+export type ReplaceConnectionBody = {
+  name: string
+  baseUrl: string
+  wireApi: "chat" | "responses" | "anthropic"
+  decision?: "openai" | "systemone"
+  models: string[]
+  defaultModel?: string
+  costPerMillionInputTokens?: number
+  costPerMillionOutputTokens?: number
+  secret?: string
+  revision: string
+  clearSecret?: boolean
 }
 
 export type ReserveObligationCalendarBody = {
@@ -3985,23 +5000,21 @@ export type ReviewAppBody = {
 /** Defined by the application host for each operation. */
 export type ReviewAppResponse = unknown
 
-export type ReviewLearning = {
-  id: string
-  owner: string
-  section: MemorySection
-  project: string
-  key: string
-  proposedValue: string
-  reason: string
-  sourceRef: string
-  origin: "owner_local" | "im_inferred" | "agent_inferred" | "system_observation"
-  status: "pending" | "accepted" | "note_only" | "dismissed"
-  createdAt: number
-  decidedAt: number | null
-}
-
 export type RevokeRemoteDeviceResponse = {
   device: RemoteDevice
+}
+
+export type RollbackHarnessCheckpointBody = {
+  checkpointId: string
+}
+
+export type RollbackHarnessCheckpointResponse = {
+  checkpoint: {
+    id: string
+    phase: "capturing" | "ready" | "reverting" | "reverted" | "unavailable"
+    files: string[]
+    startedAt: number
+  }
 }
 
 export type RollbackHarnessSpecBody = {
@@ -4026,6 +5039,17 @@ export type RollbackLearningGenerationResponse = {
 }
 
 export type Routine = {
+  averageUsage?: {
+    calls: number
+    input: number | null
+    output: number | null
+    cached: number | null
+    costUsd: number | null
+    runs: number
+    estimatedRuns: number
+    unreportedRuns: number
+  }
+  readingWait?: string
   routineId: string
   owner: string
   agentSpecId: string | null
@@ -4034,6 +5058,8 @@ export type Routine = {
   scheduleExpr: string | null
   match: Record<string, unknown> | null
   state: "active" | "paused" | "parked"
+  /** Present for automations. Extension triggers may have no plan. */
+  plan?: AutomationPlan
   calibrationStartedAt: number | null
   calibrationPositive: number
   calibrationTotal: number
@@ -4046,39 +5072,96 @@ export type Routine = {
 }
 
 export type RoutineCreateRequest = {
-  routine_id?: string
-  routineId?: string
-  agent_spec_id?: string | null
-  agentSpecId?: string | null
-  kind?: "cron" | "event" | "watch_diff" | "sla_due" | "daily_checkin"
   title: string
-  schedule_expr?: string | null
-  scheduleExpr?: string | null
-  cron?: string
-  timezone?: string
-  prompt?: string
-  action?: string
-  scope_key?: string
-  scopeKey?: string
-  target?: string
-  match?: Record<string, unknown> | null
-  state?: "active" | "paused" | "parked"
-  enabled?: boolean
+  agentSpecId: string
+  kind: "cron" | "event" | "watch_diff" | "sla_due" | "daily_checkin"
+  /** Five-field cron, an interval, or comma-separated local times such as 09:00,13:30,18:30. */
+  scheduleExpr?: string
+  match?: {
+    webhookTrigger?: {
+      events?: string[]
+      source?: {
+        preset: "github-app"
+        repositories: string[]
+        number?: number
+      } | {
+        preset: "github" | "gitea" | "bitbucket" | "linear" | "gitlab" | "gitlab-token" | "standard-webhooks" | "stripe"
+        repository?: string
+        number?: number
+      }
+    }
+    prTrigger?: {
+      url: string
+      change: "any" | "merged" | "review" | "ci"
+    }
+    eventKind?: string
+    source?: string
+    stream?: string
+    category?: string
+    sender?: string
+    textPattern?: string
+    glob?: string
+    paths?: string[]
+    cooldownMs?: number
+    timeZone?: string
+    wakeOnFirst?: boolean
+  }
+  plan: {
+    instructions: string
+    runsIn: {
+      kind: "new"
+    } | {
+      kind: "session"
+      sessionId: string
+    }
+    resultsTo: {
+      session: boolean
+      briefing: boolean
+      chat?: string
+    }
+    silentWhenIdle?: boolean
+    origin: "owner"
+  }
 }
 
 export type RoutinePatchRequest = {
   title?: string
-  agent_spec_id?: string | null
-  agentSpecId?: string | null
-  schedule_expr?: string | null
-  scheduleExpr?: string | null
-  cron?: string
-  timezone?: string
-  prompt?: string
-  match?: Record<string, unknown> | null
+  agentSpecId?: string
+  kind?: "cron" | "event" | "watch_diff" | "sla_due" | "daily_checkin"
+  /** Five-field cron, an interval, or comma-separated local times such as 09:00,13:30,18:30. */
+  scheduleExpr?: string
+  match?: {
+    webhookTrigger?: {
+      events?: string[]
+      source?: {
+        preset: "github-app"
+        repositories: string[]
+        number?: number
+      } | {
+        preset: "github" | "gitea" | "bitbucket" | "linear" | "gitlab" | "gitlab-token" | "standard-webhooks" | "stripe"
+        repository?: string
+        number?: number
+      }
+    }
+    prTrigger?: {
+      url: string
+      change: "any" | "merged" | "review" | "ci"
+    }
+    eventKind?: string
+    source?: string
+    stream?: string
+    category?: string
+    sender?: string
+    textPattern?: string
+    glob?: string
+    paths?: string[]
+    cooldownMs?: number
+    timeZone?: string
+    wakeOnFirst?: boolean
+    builtin?: "briefing" | "look_around" | "dream"
+  }
+  plan?: AutomationPlan
   state?: "active" | "paused" | "parked"
-  action?: "pause" | "resume" | "park" | "run_now"
-  enabled?: boolean
 }
 
 export type RuleChangeRequest = {
@@ -4113,15 +5196,27 @@ export type RunDreamResponse = {
   brief_line?: string
 }
 
+export type RunRoutineBody = Record<string, unknown>
+
 export type RunRoutineResponse = {
-  routine: Routine | null
+  routine: Routine
   triggered_at: number
-  /** What the routine executor returned. */
-  result?: unknown
+  result: {
+    state: "completed" | "idle" | "waiting"
+    result: string
+  }
 }
 
 export type SavePolicyDialResponse = {
   dial: PolicyDial
+}
+
+export type ScanLocalServicesResponse = {
+  services: {
+    name: string
+    baseUrl: string
+    wireApi: "chat" | "responses" | "anthropic"
+  }[]
 }
 
 export type ScenarioPackCategory = {
@@ -4149,6 +5244,7 @@ export type ScenarioPackChannel = {
 }
 
 export type ScenarioPackSummary = {
+  trust: "data" | "declarative" | "sandboxed-ui" | "trusted-worker"
   id: string
   displayName: string
   version: string
@@ -4365,6 +5461,243 @@ export type SendTransportPlan = {
   downgradedReason?: string
 }
 
+export type SessionActionResult = {
+  id: string
+  status: "pending" | "approved" | "rejected" | "blocked"
+  reason?: string
+  redLines: string[]
+  receipt?: string
+}
+
+export type SessionDelivery = {
+  id: string
+  state: "draft" | "approved" | "submitted" | "confirmed" | "unknown" | "denied" | "unsupported"
+  level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
+  text: string
+  redLines: string[]
+  version: number
+  createdAt: number
+  receipt?: string
+  evidence?: string
+  channel?: "needs" | "suggest"
+  messageId?: string
+  undo?: {
+    phase: "waiting" | "counting" | "elapsed" | "closed"
+    remainingMs: number
+    visibleMs: number
+  }
+}
+
+export type SessionDetail = {
+  person?: {
+    displayName: string
+    aliases: string[]
+    title?: string
+    organization?: string
+    waitingOnMe: number
+    waitingOnThem: number
+    received: number
+    sent: number
+    evidence: {
+      id: string
+      at: number
+      direction: "inbound" | "outbound"
+    }[]
+  }
+  delivery?: SessionDelivery
+  replyRevision?: string
+  results: {
+    id: string
+    routineId: string
+    agentSpecId: string
+    sessionId: string
+    title: string
+    text: string
+    at: number
+    session: boolean
+    briefing: boolean
+    kind: "result" | "briefing" | "suggestion" | "learning"
+    lines: {
+      sessionId: string
+      title: string
+      text: string
+    }[]
+    readingLines?: {
+      sessionId: string
+      title: string
+      text: string
+      note?: {
+        level: "rules" | "judge" | "digest" | "deep"
+        pinned: boolean
+        intervalMs: number
+        reason: "initial" | "productive" | "handled" | "priority" | "active" | "quiet" | "dormant" | "pinned"
+        kind: "depth"
+        id: string
+      } | {
+        kind: "usage"
+        id: string
+        day: string
+        reading: {
+          calls: number
+          input: number
+          output: number
+          cached: number
+          priced: number
+          costUsd: number | null
+          measured: number
+          estimated: number
+          unreported: number
+          pending: number
+          failed: number
+        }
+        owner: {
+          calls: number
+          input: number
+          output: number
+          cached: number
+          priced: number
+          costUsd: number | null
+          measured: number
+          estimated: number
+          unreported: number
+          pending: number
+          failed: number
+        }
+      } | {
+        mode: "full" | "no_deep" | "slow" | "judge" | "rules" | "paused"
+        reason: string
+        used: number
+        ceiling: number | null
+        renews: number | null
+        kind: "limit"
+        id: string
+        pool: string | null
+        lane: "live" | "history" | null
+      }
+    }[]
+    note?: {
+      level: "rules" | "judge" | "digest" | "deep"
+      pinned: boolean
+      intervalMs: number
+      reason: "initial" | "productive" | "handled" | "priority" | "active" | "quiet" | "dormant" | "pinned"
+      kind: "depth"
+      id: string
+    } | {
+      kind: "usage"
+      id: string
+      day: string
+      reading: {
+        calls: number
+        input: number
+        output: number
+        cached: number
+        priced: number
+        costUsd: number | null
+        measured: number
+        estimated: number
+        unreported: number
+        pending: number
+        failed: number
+      }
+      owner: {
+        calls: number
+        input: number
+        output: number
+        cached: number
+        priced: number
+        costUsd: number | null
+        measured: number
+        estimated: number
+        unreported: number
+        pending: number
+        failed: number
+      }
+    } | {
+      mode: "full" | "no_deep" | "slow" | "judge" | "rules" | "paused"
+      reason: string
+      used: number
+      ceiling: number | null
+      renews: number | null
+      kind: "limit"
+      id: string
+      pool: string | null
+      lane: "live" | "history" | null
+    }
+  }[]
+  session: SessionRecord
+  messages: SessionMessage[]
+  related: string[]
+  cwd?: string
+}
+
+export type SessionDocumentsResponse = {
+  items: Document[]
+}
+
+export type SessionMessage = {
+  id: string
+  stream: string
+  author: string
+  name: string
+  text: string
+  isSelf: boolean
+  at: number
+  parts?: ("image" | "file" | "card" | "quote")[]
+  reference?: string
+  verificationBadge?: string
+  slowSourceLabel?: string
+}
+
+export type SessionPatch = {
+  level?: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
+  muted?: boolean
+  pinned?: boolean
+  foregroundSpecId?: string | null
+}
+
+export type SessionRecord = {
+  id: string
+  owner: string
+  scenario: string
+  kind: "superagent" | "brain" | "assistant" | "person" | "group" | "connection" | "worktree" | "app"
+  title: string
+  subtitle?: string
+  source?: {
+    id: string
+    label: string
+  }
+  parent?: string
+  surface: string
+  attention: "needs" | "undoable" | "suggest" | "working" | "quiet"
+  attentionCount: number
+  level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
+  canDeliver?: boolean
+  remote?: boolean
+  obligationReplies?: {
+    id: string
+    status: "submitted" | "unknown" | "confirmed"
+  }[]
+  muted: boolean
+  pinned: boolean
+  updatedAt: number
+  avatar: {
+    kind: "monogram"
+    text: string
+    color: string
+  } | {
+    kind: "image"
+    asset: string
+  }
+  memberCount?: number
+  specId?: string
+  packId?: string
+  foregroundSpecId?: string
+  runIds?: string[]
+  streams?: string[]
+  authors?: string[]
+  episodeIds?: string[]
+}
+
 export type SetAppProducerBody = {
   digest: string
   revoke?: boolean
@@ -4379,6 +5712,19 @@ export type SetAppProducerResponse = {
   revoked: boolean
 }
 
+export type SetAssistantSkillBody = {
+  specId: string
+  enabled: boolean
+  expectedRevision: number
+  skillRevision: string
+}
+
+export type SetAssistantSkillResponse = {
+  specId: string
+  revision: number
+  skills: string[]
+}
+
 export type SetOutboundStopBody = {
   on: boolean
   reason?: string
@@ -4391,15 +5737,18 @@ export type SetPolicyDialResponse = {
   dial: PolicyDial
 }
 
+export type SetProgramVisibilityBody = {
+  id: string
+  hidden: boolean
+}
+
 export type SetRemoteAccessBody = {
   enabled: boolean
 }
 
-export type SetupConnectorBody = Record<string, unknown>
-
 export type SetupState = {
   models: {
-    /** Some provider can serve the agent: a stored or environment key, or a local model server. */
+    /** The selected thinking source can serve the chief. */
     ready: boolean
     activeProvider: string
     /** Model the agent uses by default; empty until a provider is ready. */
@@ -4420,12 +5769,41 @@ export type SetupState = {
   timeZone: string
 }
 
-export type SourceErasure = {
-  events: number
-  derivedRows: number
-  episodes: number
-  situations: number
-  loops: number
+export type SourceChange = {
+  source: SourceListing
+  result?: ConnectorSetupResult
+}
+
+export type SourceListing = {
+  id: string
+  platform: string
+  connectorId: string
+  name: string
+  identity: "owner" | "bot"
+  capabilities: {
+    history: boolean
+    realtime: boolean
+    send: boolean
+    media: boolean
+  }
+  risk: {
+    level: "low" | "medium" | "high"
+    note: string
+  }
+  archiveAs?: string
+  missingDependency?: string
+  deliversFor?: string[]
+  phase: "available" | "setup" | "connecting" | "connected" | "failed" | "disconnecting"
+  account?: {
+    id: string
+    label: string
+  }
+  reason?: string
+  writeEnabled: boolean
+  triage?: {
+    state: "refused"
+    reason: "model_not_first_party"
+  }
 }
 
 export type SpawnHarnessAgentResponse = {
@@ -4726,6 +6104,16 @@ export type TailscaleStatus = {
   error: string | null
 }
 
+export type TestConnectionBody = {
+  id: string
+  revision: string
+  model: string
+}
+
+export type TestConnectionResponse = {
+  ok: boolean
+}
+
 export type TicketTransitionDomainIntent = {
   kind: "ticket.transition"
   channel: string
@@ -4760,6 +6148,11 @@ export type UndoDreamProposalResponse = {
   status: DreamStatus
   regression_sample_path: string
   revert_commit_sha: string
+}
+
+export type UndoLearningFeedItemResponse = {
+  ok: true
+  id: string
 }
 
 export type UndoMemoryResponse = {
@@ -4858,7 +6251,7 @@ export type UnifiedBriefingItem = {
 
 export type UnifiedBriefingLearningProposal = {
   proposalId: string
-  source: "learning_proposals" | "review_learnings"
+  source: "learning_proposals"
   kind: string
   scopeKey: string
   status: string
@@ -5008,12 +6401,21 @@ export type UpdatePresenceResponse = {
   releaseBoundary?: ReleaseBoundary
 }
 
+export type UpdateReadingLimitsBody = {
+  paused?: boolean
+  dailyTokens?: number
+  historyTokens?: number
+  subscriptionPercent?: number
+  subscriptionHistoryPercent?: number
+  reservePercent?: number
+  estimatedCalls?: number
+  windowMinutes?: number
+  slowFactor?: number
+  revision?: number
+}
+
 export type UpdateRoutineResponse = {
-  routine: Routine | null
-  /** Present when action is run_now. */
-  triggered_at?: number
-  /** What the routine executor returned. */
-  result?: unknown
+  routine: Routine
 }
 
 export type UpsertMcpServerResponse = {
@@ -5085,6 +6487,7 @@ export type VoiceIngestResult = {
     entityKeys: string[]
   }[]
   summaryMarkdown: string
+  waiting?: "no_reading_source" | "limit" | "paused" | "deadline" | "invalid_response" | "provider_error" | "privacy" | "permission" | "unsupported" | "depth"
 }
 
 export type WindowCaptureRequest = {

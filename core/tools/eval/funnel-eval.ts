@@ -1,3 +1,5 @@
+import { conversationRequest, embeddedDecision, actionsFrom } from '../../reading/conversation.ts'
+import type { IntakeRecall } from '../../derive/chat-intake-memory.ts'
 import { immutableSet } from '../../sdk/collections.ts'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,7 +16,6 @@ import {
   intakeEligibility,
   line,
   loadIntakeMemoryContext,
-  requestOf,
   transition,
   type ChatItem,
   type ChatLine,
@@ -35,7 +36,8 @@ import {
   type Participant,
   type Ref,
 } from '../../domain.ts'
-import { createModelRouter, type LogicalRole } from '../../model/router.ts'
+import { LOGICAL_MODEL_ROLES } from '../../model/router.ts'
+import { withEvaluationModel } from './usage.ts'
 import { ModelFailure, RecordedModel, recordingModel } from '../../model/structured.ts'
 import type { ModelPort } from '../../ports.ts'
 import { Store } from '../../storage/store.ts'
@@ -59,7 +61,6 @@ export const evalBundleSchema = z.object({
   aliases: z.array(z.string()).default([]),
   timeZone: z.string().default(DEFAULT_TIME_ZONE),
   now: z.string().optional(),
-  wideIntake: z.boolean().default(true),
   streams: z.array(z.object({
     ref: streamSchema,
     kind: z.enum(['dm', 'group', 'topic']),
@@ -234,16 +235,15 @@ function matchesGold(
 
 /**
  * Replays an offline recorded bundle through Tier-0 `CardRouter` (12 D1 recognizers + L3 fallback)
- * and Tier-1 `chat-intake` (`owner-chat-v2`) into the `L0–L3` report funnel, scoring recall, precision,
+ * and Tier-1 `chat-intake` (`conversation-1`) into the `L0–L3` report funnel, scoring recall, precision,
  * `false_done`, `terminal_reopened`, `sensitivity_blocked`, and unrecognized card templates.
  */
 export async function runFunnelEval(
   bundle: EvalBundle,
   options: {
     model: ModelPort
-    wideIntake?: boolean
     sorProvider?: (entityKey: string, atIso: string) => Promise<Observation | null> | Observation | null
-    workBrainDir?: string
+    recall?: IntakeRecall
     registry?: RecognizerRegistry
     cardHandlers?: readonly CardFallbackHandler[]
   },
@@ -254,7 +254,6 @@ export async function runFunnelEval(
   try {
     const nowIso = bundle.now ?? bundle.events.at(-1)?.occurredAt ?? new Date().toISOString()
     const nowMs = Date.parse(nowIso)
-    const wideIntake = options.wideIntake ?? bundle.wideIntake
 
     const streamMeta = new Map(bundle.streams.map(s => [s.ref, s]))
     for (const s of bundle.streams) {
@@ -337,9 +336,7 @@ export async function runFunnelEval(
         aliases: bundle.aliases,
         sensitivity: meta.sensitivity,
         timeZone: bundle.timeZone,
-        wideIntake,
         observeOnly: true,
-        ...(options.workBrainDir !== undefined ? { workBrainDir: options.workBrainDir } : {}),
       }
       const parsed = rows.map(r => line(r)).filter((x): x is ChatLine => x !== null)
       const known = new Map<Ref, ChatLine>()
@@ -347,22 +344,22 @@ export async function runFunnelEval(
 
       for (let i = 0; i < parsed.length; i += 40) {
         const batch = parsed.slice(i, i + 40)
-        const context = parsed.slice(Math.max(0, i - 10), i)
         for (const l of batch) known.set(l.id, l)
-        const memoryCtx = loadIntakeMemoryContext(store, baseScope, batch, { workBrainDir: options.workBrainDir })
+        const memoryCtx = loadIntakeMemoryContext(store, baseScope, batch, { knowledge: await options.recall?.(baseScope, batch) })
         const scope: ChatScope = memoryCtx.ownerAliases.length
           ? { ...baseScope, aliases: [...new Set([...baseScope.aliases, ...memoryCtx.ownerAliases])] }
           : baseScope
         const selected = batch.filter(l => {
           const elig = intakeEligibility(l, scope, meta.kind, known, memoryCtx)
-          return elig === 'direct' || elig === 'broadcast' || (wideIntake && (elig === 'ambient_mention' || elig === 'unaddressed'))
+          return elig !== 'suppressed'
         })
         if (!selected.length) continue
         const open = [...openMap.values()].filter(it => it.data.state !== 'done')
-        const req = requestOf(scope, meta.kind, selected, context, open, known, memoryCtx)
+        const req = conversationRequest(scope, meta.kind, selected.map(line => ({ line })))
         let output
         try {
-          output = await options.model.generate(req)
+          const answers = await embeddedDecision(options.model, req, { sensitivity: scope.sensitivity })
+          output = { items: actionsFrom(selected, answers) }
         } catch (error) {
           if (error instanceof ModelFailure && error.kind === 'route') {
             sensitivityBlocked += selected.length
@@ -572,19 +569,12 @@ async function runCli() {
   const bundle = evalBundleSchema.parse(JSON.parse(readFileSync(resolve(inputPath), 'utf8')))
   const cassette = flag('--cassette')
   const live = args.includes('--live')
-  const role = (flag('--role') ?? 'triage') as LogicalRole
+  const role = z.enum(LOGICAL_MODEL_ROLES).parse(flag('--role') ?? 'triage')
   const modelName = flag('--model')
-  let model: ModelPort
-  if (cassette && !live) {
-    model = new RecordedModel(modelName ?? 'recorded', resolve(cassette))
-  } else {
-    const router = createModelRouter({ role, model: modelName })
-    model = cassette ? recordingModel(router.structured, resolve(cassette)) : router.structured
-  }
-  const report = await runFunnelEval(bundle, {
-    model,
-    wideIntake: args.includes('--no-wide') ? false : undefined,
-  })
+  const report = cassette && !live
+    ? await runFunnelEval(bundle, { model: new RecordedModel(modelName ?? 'recorded', resolve(cassette)) })
+    : await withEvaluationModel({ role, model: modelName }, model =>
+      runFunnelEval(bundle, { model: cassette ? recordingModel(model, resolve(cassette)) : model }))
   const json = JSON.stringify(report, null, 2)
   const outPath = flag('--out')
   if (outPath) writeFileSync(resolve(outPath), `${json}\n`, 'utf8')

@@ -1,0 +1,132 @@
+import { MAX_PULSE_GAP_MS } from '../outbound/undo.ts'
+import { outboundStates } from '../domain.ts'
+import { automationResult } from '../proactivity/automation-results.ts'
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import { autonomyLevelSchema } from '../policy/autonomy.ts'
+import { sessionAvatarSchema } from './avatar.ts'
+
+export const sessionKind = z.enum(['superagent', 'brain', 'assistant', 'person', 'group', 'connection', 'worktree', 'app'])
+export const attentionKind = z.enum(['needs', 'undoable', 'suggest', 'working', 'quiet'])
+export const sessionIdSchema = z.string().max(200).regex(/^[a-z0-9][a-z0-9._-]*:[a-z]+:[A-Za-z0-9_-]+$/)
+export const sourceSchema = z.object({ id: z.string(), label: z.string() })
+const strings = z.array(z.string())
+export const obligationReplySchema = z.object({
+  id: z.string(), status: z.enum(['submitted', 'unknown', 'confirmed']),
+})
+export type ObligationReply = z.infer<typeof obligationReplySchema>
+export const sessionRecordSchema = z.object({
+  id: sessionIdSchema, owner: z.string(), scenario: z.string(), kind: sessionKind,
+  title: z.string(), subtitle: z.string().optional(), source: sourceSchema.optional(),
+  parent: z.string().optional(), surface: z.string(), attention: attentionKind,
+  attentionCount: z.number().int().nonnegative(), level: autonomyLevelSchema.nullable(),
+  canDeliver: z.boolean().optional(), remote: z.boolean().optional(),
+  obligationReplies: z.array(obligationReplySchema).optional(),
+  muted: z.boolean(), pinned: z.boolean(), updatedAt: z.number().int(),
+  avatar: sessionAvatarSchema,
+  /** Members of a group conversation, as its source last reported them. */
+  memberCount: z.number().int().nonnegative().optional(),
+  specId: z.string().optional(), packId: z.string().optional(), foregroundSpecId: z.string().optional(),
+  runIds: strings.optional(), streams: strings.optional(), authors: strings.optional(), episodeIds: strings.optional(),
+})
+export type SessionRecord = z.infer<typeof sessionRecordSchema>
+export const sessionPatchSchema = z.object({
+  level: autonomyLevelSchema.nullable().optional(),
+  muted: z.boolean().optional(),
+  pinned: z.boolean().optional(),
+  foregroundSpecId: z.string().min(1).max(256).nullable().optional(),
+}).strict()
+export type SessionPatch = z.infer<typeof sessionPatchSchema>
+/** A part of a message that is not text. Core sends the kind; clients say it in the owner's language. */
+export const messagePartKind = z.enum(['image', 'file', 'card', 'quote'])
+export const messageSchema = z.object({
+  id: z.string(), stream: z.string(), author: z.string(), name: z.string(),
+  text: z.string(), isSelf: z.boolean(), at: z.number().int(),
+  /** The kinds of the message's parts that are not text, in order. Absent when there are none. */
+  parts: z.array(messagePartKind).optional(),
+  reference: z.string().optional(), verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+})
+export type SessionMessage = z.infer<typeof messageSchema>
+export const deliveryDecisionSchema = z.object({
+  decision: z.enum(['approve', 'reject', 'pause_suggestions', 'visible']),
+  version: z.number().int().positive(),
+  acknowledgedRedLines: z.boolean().optional(),
+  continuousMs: z.number().int().nonnegative().max(MAX_PULSE_GAP_MS).optional(),
+}).strict()
+export type DeliveryDecision = z.infer<typeof deliveryDecisionSchema>
+
+export const sessionDeliverySchema = z.object({
+  id: z.string(), state: z.enum(outboundStates), level: autonomyLevelSchema,
+  text: z.string(), redLines: z.array(z.string()), version: z.number().int(),
+  createdAt: z.number().int(), receipt: z.string().optional(), evidence: z.string().optional(),
+  channel: z.enum(['needs', 'suggest']).optional(), messageId: z.string().optional(),
+  undo: z.object({
+    phase: z.enum(['waiting', 'counting', 'elapsed', 'closed']),
+    remainingMs: z.number().int().nonnegative(), visibleMs: z.number().int().nonnegative(),
+  }).optional(),
+})
+const sessionCard = z.object({
+  displayName: z.string(), aliases: strings, title: z.string().optional(), organization: z.string().optional(),
+  waitingOnMe: z.number().int(), waitingOnThem: z.number().int(),
+  received: z.number().int(), sent: z.number().int(),
+  evidence: z.array(z.object({ id: z.string(), at: z.number().int(), direction: z.enum(['inbound', 'outbound']) })),
+})
+
+export const sessionDetailSchema = z.object({
+  person: sessionCard.optional(),
+  delivery: sessionDeliverySchema.optional(),
+  replyRevision: z.string().optional(),
+  results: z.array(automationResult),
+  session: sessionRecordSchema, messages: z.array(messageSchema), related: z.array(sessionIdSchema),
+  cwd: z.string().optional(),
+})
+type Projection = {
+  scenario: string
+  key: readonly string[]
+  title: string
+  subtitle?: string
+  source?: z.infer<typeof sourceSchema>
+  parent?: string
+  surface: string
+  updatedAt: number
+  signals?: Partial<Record<Exclude<SessionRecord['attention'], 'quiet'>, number>>
+  episodeIds?: string[]
+  pendingObligations?: { id: string; actionVersion: string }[]
+  obligationReplies?: ObligationReply[]
+  entityKeys?: string[]
+  runIds?: string[]
+  /** The picture an assistant's spec declares. */
+  specAvatar?: string | null
+  memberCount?: number
+}
+export type SessionSeed = Projection & (
+  | { kind: 'superagent' | 'assistant'; specId: string }
+  | { kind: 'brain' }
+  | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema> }
+  | { kind: 'worktree'; cwd: string; runIds: string[]; foregroundSpecId?: string }
+  | { kind: 'app'; packId: string }
+)
+export type StreamSeed = Extract<SessionSeed, { streams: string[] }>
+export type SessionAttribution = { stream?: string; author?: string; runId?: string; entityKey?: string }
+export type SessionProvider = { list: (owner: string) => readonly SessionSeed[] }
+
+export function sessionId(seed: Pick<SessionSeed, 'scenario' | 'kind' | 'key'>): string {
+  const digest = createHash('sha256').update(JSON.stringify(seed.key)).digest('base64url')
+  return `${seed.scenario}:${seed.kind}:${digest}`
+}
+
+type Signals = NonNullable<SessionSeed['signals']>
+export type AttentionState = { attention: 'quiet'; attentionCount: 0 }
+  | { attention: keyof Signals; attentionCount: number }
+export type AttentionEvent = { type: 'reconcile'; signals: Signals } | { type: 'clear' }
+const priority = ['needs', 'undoable', 'suggest', 'working'] as const
+
+export function transitionAttention(event: AttentionEvent): AttentionState {
+  if (event.type === 'reconcile') {
+    for (const attention of priority) {
+      const count = event.signals[attention] ?? 0
+      if (count > 0) return { attention, attentionCount: count }
+    }
+  }
+  return { attention: 'quiet', attentionCount: 0 }
+}

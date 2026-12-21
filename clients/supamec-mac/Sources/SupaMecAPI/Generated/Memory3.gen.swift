@@ -2,6 +2,75 @@
 import Foundation
 
 extension SearchMemoryResponse.Anchor.Verification {
+  public struct AnchorValue: Codable, Hashable, Sendable {
+    public var anchorId: String
+    public var owner: String
+    public var brain: BrainKind
+    public var pageSlug: String
+    public var codeAnchor: String?
+    public var lineHash: String?
+    public var discourseRef: String?
+    public var status: Status
+    public var lastCheckedAt: Double
+
+    public init(anchorId: String, owner: String, brain: BrainKind, pageSlug: String, codeAnchor: String? = nil, lineHash: String? = nil, discourseRef: String? = nil, status: Status, lastCheckedAt: Double) {
+      self.anchorId = anchorId
+      self.owner = owner
+      self.brain = brain
+      self.pageSlug = pageSlug
+      self.codeAnchor = codeAnchor
+      self.lineHash = lineHash
+      self.discourseRef = discourseRef
+      self.status = status
+      self.lastCheckedAt = lastCheckedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case anchorId
+      case owner
+      case brain
+      case pageSlug
+      case codeAnchor
+      case lineHash
+      case discourseRef
+      case status
+      case lastCheckedAt
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.anchorId, forKey: .anchorId)
+      try container.encode(self.owner, forKey: .owner)
+      try container.encode(self.brain, forKey: .brain)
+      try container.encode(self.pageSlug, forKey: .pageSlug)
+      try container.encode(self.codeAnchor, forKey: .codeAnchor)
+      try container.encode(self.lineHash, forKey: .lineHash)
+      try container.encode(self.discourseRef, forKey: .discourseRef)
+      try container.encode(self.status, forKey: .status)
+      try container.encode(self.lastCheckedAt, forKey: .lastCheckedAt)
+    }
+  }
+}
+
+extension SearchMemoryResponse.Anchor.Verification.AnchorValue {
+  public enum Status: CoreStringEnum {
+    case verified
+    case drifted
+    case healed
+    case stale
+    case undocumented(String)
+
+    public static let wireValues: [(Status, String)] = [
+      (.verified, "verified"),
+      (.drifted, "drifted"),
+      (.healed, "healed"),
+      (.stale, "stale"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension SearchMemoryResponse.Anchor.Verification {
   public struct V2Anchor: Codable, Hashable, Sendable {
     public var anchorId: String
     public var owner: String

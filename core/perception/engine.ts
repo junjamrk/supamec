@@ -1,4 +1,4 @@
-import type { PerceptionVocabulary } from '../pack-ports.ts'
+import { emptyPeopleDirectory, type PeopleDirectory, type PeopleIdentity, type PerceptionVocabulary } from '../pack-ports.ts'
 import { readSharedMatter, type AuthorizeSharedMatter } from './shared-matter.ts'
 import { MeetingReschedules } from './meeting-reschedule.ts'
 import { PerceptionPipeline, type IngestOptions, type IngestResult } from './pipeline.ts'
@@ -15,12 +15,10 @@ import type {
   PullContextQuery,
   RegisteredActor,
   StreamRoster,
-  StructuredModelPort,
 } from './types.ts'
 import { migrate } from '../storage/migrate.ts'
 import { MIGRATIONS } from '../storage/migrations/index.ts'
 import { type ConceptGroup, SearchFtsIndex } from './indexing/cjk-fts.ts'
-import { IdentityMatcher } from './indexing/identity-matcher.ts'
 import { PresenceSynthesizer } from './ingest/presence-synthesizer.ts'
 import { StreamDisentangler } from './ingest/disentangler.ts'
 import { CrossSourceResolver } from './ingest/artifact-resolver.ts'
@@ -30,6 +28,7 @@ import { consolidateClues, type ConsolidationReport } from './clues/consolidatio
 import { ClueView } from './clues/view.ts'
 
 export interface PerceptionEngineOptions {
+  people?: PeopleDirectory
   authorizeSharedMatter?: AuthorizeSharedMatter
   vocabulary?: PerceptionVocabulary
   loopLedger?: UnifiedLoopLedger
@@ -45,8 +44,6 @@ export interface PerceptionEngineOptions {
   dbPath?: string
   /** Default owner identifier (defaults to `'owner'`). */
   defaultOwner?: string
-  /** Optional pluggable Tier-B StructuredModelPort for gray-zone DLA+SC & artifact judging. */
-  model?: StructuredModelPort
   /** Bounded LRU capacity for in-flight raw chat cache (`rawChatById`). Defaults to `2_000`. */
   maxRawChatCacheSize?: number
 }
@@ -55,7 +52,7 @@ export class PerceptionEngine {
   readonly db: DatabaseSync
   readonly defaultOwner: string
   readonly fts: SearchFtsIndex
-  readonly identity: IdentityMatcher
+  readonly identity: PeopleIdentity
   readonly presence: PresenceSynthesizer
   readonly disentangler: StreamDisentangler
   readonly resolver: CrossSourceResolver
@@ -88,11 +85,10 @@ export class PerceptionEngine {
     this.defaultOwner = opts.defaultOwner ?? 'owner'
     this.authorizeSharedMatter = opts.authorizeSharedMatter
     this.fts = new SearchFtsIndex(this.db, opts.conceptGroups, opts.vocabulary)
-    this.identity = new IdentityMatcher(this.db, this.defaultOwner)
+    this.identity = (opts.people ?? emptyPeopleDirectory).identity
     this.presence = new PresenceSynthesizer(this.db, opts.vocabulary?.imAppPatterns)
-    this.disentangler = new StreamDisentangler(this.identity, this.fts.conceptGroups, this.fts.identifierPatterns)
+    this.disentangler = new StreamDisentangler(this.identity)
     this.resolver = new CrossSourceResolver(this.db, this.fts, this.identity)
-    this.clues = new ClueView(this.db, this.resolver.clues.index)
     this.graph = new SituationGraph({
       // Standalone engines own their database, so they own its claims store too.
       claimsStore: opts.claimsStore ?? ClaimsStore.open(this.db),
@@ -102,22 +98,19 @@ export class PerceptionEngine {
       identity: this.identity,
       resolver: this.resolver,
     })
+    this.clues = new ClueView(this.db, this.resolver.clues.index, this.graph.loops)
     this.assembler = new AudienceTaintAssembler(this.db, this.graph)
-    this.pipeline = new PerceptionPipeline(this, opts.model, opts.maxRawChatCacheSize)
+    this.pipeline = new PerceptionPipeline(this, opts.maxRawChatCacheSize)
   }
 
   sharedBusinessMatter(leftLoopId: string, rightLoopId: string) {
     return readSharedMatter(this.db, this.defaultOwner, this.authorizeSharedMatter,
-      this.graph.loops.getById(leftLoopId), this.graph.loops.getById(rightLoopId))
+      this.graph.loops.getById(leftLoopId), this.graph.loops.getById(rightLoopId), this.identity)
   }
 
   /** Owner-only host API. Nothing from the other conversation enters either draft. */
   meetingReschedules() {
-    return new MeetingReschedules(this.db, this.defaultOwner, this.graph.loops, this.authorizeSharedMatter)
-  }
-
-  setModelPort(model: StructuredModelPort | undefined): void {
-    this.pipeline.setModelPort(model)
+    return new MeetingReschedules(this.db, this.defaultOwner, this.graph.loops, this.authorizeSharedMatter, this.identity)
   }
 
   registerActor(actor: RegisteredActor, owner = this.defaultOwner, nowMs = Date.now()): void {

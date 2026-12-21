@@ -1,11 +1,16 @@
+import { handleReading } from './reading.ts'
+import { handleConnections } from './connections.ts'
+import { UsageLedger, usageQuery } from '../../model/usage.ts'
 import { join } from 'node:path'
 import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
+import { mainSessionPrefix } from '../../chief/main-conversation.ts'
+import { ChiefSpecError } from '../../chief/dispatch.ts'
 import type { ChiefAskResult, ChiefStreamChunk } from '../../chief/stage-types.ts'
 import { WorktreeManager } from '../../workspace/worktree-manager.ts'
 import type { VoiceMeetingTranscript, VoiceStreamChunkInput } from '../../pack-ports.ts'
 import {
   harnessSteerRequest, mcpServerUpsertRequest, openLoopActionRequest, pluginActionRequest,
-  policyElevationGrantRequest, policySimulateRequest, routineCreateRequest, routinePatchRequest,
+  policyElevationGrantRequest, policySimulateRequest,
   workspaceActiveUpdateRequest,
 } from '../schemas.ts'
 import { LOGICAL_MODEL_ROLES, ModelRouter } from '../../model/router.ts'
@@ -13,7 +18,6 @@ import { simulatePolicy } from '../../policy/simulator.ts'
 import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
 import { UnifiedLoopLedger, type OpenLoopState } from '../../proactivity/unified-loops.ts'
 import { UNIFIED_LOOP_STATES, type UnifiedLoopState } from '../../proactivity/unified-loops.ts'
-import type { RoutineMatchConfig, RoutineRecord } from '../../proactivity/routines.ts'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
 import { WorkspaceContextManager } from '../../workspace/context-manager.ts'
@@ -23,12 +27,13 @@ import {
   resolveRequestProvenance, respond, type ApiRouteContext, type SuperAgentApiDeps,
 } from '../context.ts'
 import {
-  abortChiefSession, actOnOpenLoop, ambientBotPolicySchema, ambientGroupPolicySchema, askChief, changePlugins, createRoutine,
-  deleteMcpServer, deleteRoutine, disablePlugin, enablePlugin, getActiveWorkspace, getRoutine, grantPolicyElevation,
-  ingestVoiceTranscript, interruptChiefSession, listAmbientPolicies, listMcpServers, listModelProviders, listOpenLoops, listPlugins,
-  listRoutines, reloadModelProviders, reloadPlugin, runRoutine, setActiveWorkspace, simulatePolicyDecision, steerChiefSession,
-  streamVoiceChunk, transitionOpenLoop, updateAmbientPolicy, updateRoutine, upsertMcpServer,
+  abortChiefSession, actOnOpenLoop, ambientBotPolicySchema, ambientGroupPolicySchema, askChief, changePlugins,
+  deleteMcpServer, disablePlugin, enablePlugin, getActiveWorkspace, grantPolicyElevation,
+  ingestVoiceTranscript, interruptChiefSession, listAmbientPolicies, listMcpServers, listModelUsage, listModelProviders, listOpenLoops, listPlugins,
+  reloadModelProviders, reloadPlugin, setActiveWorkspace, simulatePolicyDecision, steerChiefSession,
+  streamVoiceChunk, transitionOpenLoop, updateAmbientPolicy, upsertMcpServer,
 } from './chief-and-ops.contract.ts'
+import { handleRoutines } from './routines.ts'
 
 /** A stream chunk framed under its own type; the data repeats the type. */
 type ChiefStreamFrame = { [K in ChiefStreamChunk['type']]: { type: K, data: Extract<ChiefStreamChunk, { type: K }> } }[ChiefStreamChunk['type']]
@@ -43,7 +48,7 @@ function resolveApiModelRouters(deps: SuperAgentApiDeps): ModelRouter[] {
       ?? new ModelRouter({
         role: 'chief',
         stateDir: deps.paths?.stateDir ?? resolveStateDir(),
-        budgetPool: deps.store.context.routerBudgets,
+        getUsage: () => deps.store.context.services.usage,
         modelPresets: () => deps.store.context.packRegistry.modelRoutingPresets(),
       })
     deps.store.context.services.modelRouter = router
@@ -129,9 +134,9 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
     const registry = deps.packRegistry
     const dynamicLoaded = () => registry?.listDynamicPacks() ?? []
-    const builtinPackItems = () => (registry?.toPluginManifests() ?? []).map(m => ({
+    const builtinPackItems = () => (registry?.scenarioSummaries() ?? []).map(m => ({
       id: m.id, name: m.name, version: m.version, kind: m.kind,
-      enabled: true, loaded: true, trust: 'trusted' as const, permissions: [...m.permissions], sourceDir: '',
+      enabled: true, loaded: true, trust: m.trust, permissions: [...m.permissions], sourceDir: '',
       origin: 'builtin' as const,
     }))
     const allListed = () => {
@@ -416,6 +421,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   if (resource === 'chief') {
     if (path.length === 4 && path[3] === 'ask') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+      if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required to run Chief', code: 'owner_token_required' }); return true }
       if (!deps.chief) {
         respond(res, 503, { error: 'Chief model is not configured on this host' })
         return true
@@ -425,6 +431,16 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
       const requestId = parsed.data.requestId ?? parsed.data.request_id ?? headerValue(req.headers['idempotency-key'])
       const sessionId = parsed.data.sessionId ?? parsed.data.session_id
+      const mainConversation = parsed.data.mainConversation === true
+      if (sessionId?.startsWith(mainSessionPrefix)) throw new ApiError(400, 'Chief manages the main conversation')
+      if (mainConversation) {
+        if (prov.untrusted) throw new ApiError(403, 'Owner required for the main conversation')
+        if (!requestId?.trim() || requestId.length > 160 || sessionId || parsed.data.history ||
+            typeof parsed.data.stream === 'string' || parsed.data.scopeKey || parsed.data.scope_key ||
+            parsed.data.appliesTo || parsed.data.applies_to || parsed.data.project) {
+          throw new ApiError(400, 'Main conversation requires a request ID and no client history or scope')
+        }
+      }
       const acceptHeader = headerValue(req.headers.accept) ?? ''
       const wantsStream = url.searchParams.get('stream') === '1'
         || parsed.data.stream === true
@@ -434,6 +450,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         : (parsed.data.sensitivity ?? (prov.maxSensitivity === 'l4' ? undefined : prov.maxSensitivity))
       const askInput = {
         question: parsed.data.question,
+        mainConversation,
         history: parsed.data.history,
         sensitivity: effectiveSens,
         ...(requestId ? { requestId } : {}),
@@ -520,7 +537,10 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         }
         return true
       }
-      const answer = await deps.chief.ask(askInput, askCtx)
+      const answer = await deps.chief.ask(askInput, askCtx).catch(err => {
+        if (err instanceof ChiefSpecError) throw new ApiError(err.status, err.message)
+        throw err
+      })
       reply(res, askChief, enrichChiefAskResult(answer, deps))
       return true
     }
@@ -571,100 +591,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   }
 
   if (resource === 'routines') {
-    if (!deps.routineScheduler) { respond(res, 503, { error: 'RoutineScheduler is not configured on this host' }); return true }
-    if (path.length === 3) {
-      if (req.method === 'GET') { reply(res, listRoutines, { items: deps.routineScheduler.listRoutines(owner) }); return true }
-      if (req.method === 'POST') {
-        if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-        const parsed = routineCreateRequest.safeParse(await readJson(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid routine payload')
-        const d = parsed.data
-        const match: RoutineMatchConfig | undefined = d.match
-          ? (d.match as RoutineMatchConfig)
-          : (d.timezone || d.prompt || d.scope_key || d.scopeKey || d.target || d.action)
-            ? {
-                ...(d.timezone ? { timeZone: d.timezone } : {}),
-                ...(d.prompt ? { prompt: d.prompt } : {}),
-                ...(d.action ? { action: d.action } : {}),
-                ...(d.scope_key ?? d.scopeKey ? { stream: d.scope_key ?? d.scopeKey } : {}),
-                ...(d.target ? { target: d.target } : {}),
-              }
-            : undefined
-        const agentSpecId = d.agent_spec_id ?? d.agentSpecId ?? null
-        if (agentSpecId !== null) {
-          const harnessSpec = deps.harness ? deps.harness.store.getAgentSpec(agentSpecId) : null
-          const rawSpec = !deps.harness ? deps.store.ops.getAgentSpecOwnership(agentSpecId) : null
-          const specOwner = harnessSpec ? harnessSpec.owner : rawSpec?.owner
-          const isDeleted = harnessSpec ? harnessSpec.deletedAt != null : rawSpec?.deletedAt != null
-          if (!specOwner || specOwner !== owner || isDeleted) throw new ApiError(404, `Agent spec not found: ${agentSpecId}`)
-        }
-        const routine = deps.routineScheduler.createRoutine({
-          routineId: d.routine_id ?? d.routineId, owner, agentSpecId, kind: d.kind, title: d.title,
-          scheduleExpr: d.schedule_expr ?? d.scheduleExpr ?? d.cron ?? null, match: match ?? null,
-          state: d.state ?? (d.enabled === false ? 'paused' : 'active'), nowMs,
-        })
-        reply(res, createRoutine, { routine }); return true
-      }
-      respond(res, 405, { error: 'Method not allowed' }); return true
-    }
-    const scheduler = deps.routineScheduler
-    const triggerRoutineNow = async (existing: RoutineRecord, routineId: string) => {
-      if (deps.onTriggerRoutine) {
-        try {
-          const result = await deps.onTriggerRoutine(existing, { nowMs })
-          const updated = scheduler.recordSuccess(routineId, nowMs)
-          reply(res, runRoutine, { routine: updated, triggered_at: nowMs, ...(result !== undefined ? { result } : {}) })
-        } catch (err) {
-          const updated = scheduler.recordFailure(routineId, nowMs)
-          respond(res, 500, { error: err instanceof Error ? err.message : String(err), routine: updated })
-        }
-        return true
-      }
-      respond(res, 503, { routine: existing, error: 'Routine executor unavailable' }); return true
-    }
-    if (path.length === 5 && path[3] && path[4] === 'run') {
-      if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-      const existing = deps.routineScheduler.getRoutine(path[3])
-      if (!existing || existing.owner !== owner) { respond(res, 404, { error: 'Routine not found' }); return true }
-      return triggerRoutineNow(existing, path[3])
-    }
-    if (path.length === 4 && path[3]) {
-      const routineId = path[3]
-      const existing = deps.routineScheduler.getRoutine(routineId)
-      if (!existing || existing.owner !== owner) { respond(res, 404, { error: 'Routine not found' }); return true }
-      if (req.method === 'GET') { reply(res, getRoutine, { routine: existing }); return true }
-      if (req.method === 'PATCH') {
-        if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-        const parsed = routinePatchRequest.safeParse(await readJson(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid routine patch payload')
-        const d = parsed.data
-        if (d.action === 'run_now') return triggerRoutineNow(existing, routineId)
-        const nextState = d.action === 'pause' ? 'paused' : d.action === 'resume' ? 'active' : d.action === 'park' ? 'parked'
-          : d.state ?? (d.enabled === undefined ? undefined : (d.enabled ? 'active' : 'paused'))
-        const mergedMatch: RoutineMatchConfig | null | undefined = d.match !== undefined
-          ? (d.match as RoutineMatchConfig | null)
-          : (d.timezone !== undefined || d.prompt !== undefined)
-            ? { ...(existing.match ?? {}), ...(d.timezone !== undefined ? { timeZone: d.timezone } : {}), ...(d.prompt !== undefined ? { prompt: d.prompt } : {}) }
-            : undefined
-        const updated = deps.routineScheduler.updateRoutine(routineId, {
-          ...(d.title !== undefined ? { title: d.title } : {}),
-          ...((d.agent_spec_id ?? d.agentSpecId) !== undefined ? { agentSpecId: d.agent_spec_id ?? d.agentSpecId } : {}),
-          ...((d.schedule_expr ?? d.scheduleExpr ?? d.cron) !== undefined ? { scheduleExpr: d.schedule_expr ?? d.scheduleExpr ?? d.cron } : {}),
-          ...(mergedMatch !== undefined ? { match: mergedMatch } : {}),
-          ...(nextState !== undefined ? { state: nextState } : {}),
-          nowMs,
-        })
-        reply(res, updateRoutine, { routine: updated }); return true
-      }
-      if (req.method === 'DELETE') {
-        if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-        if (!deps.routineScheduler.deleteRoutine(owner, routineId)) { respond(res, 404, { error: 'Routine not found' }); return true }
-        reply(res, deleteRoutine, { deleted: true, routine_id: routineId }); return true
-      }
-      respond(res, 405, { error: 'Method not allowed' }); return true
-    }
-    respond(res, 404, { error: 'Not found' }); return true
+    await handleRoutines(ctx)
+    return true
   }
 
   if (resource === 'policy') {
@@ -702,6 +630,18 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   }
 
   if (resource === 'models') {
+    if (path[3] === 'connections') return handleConnections(ctx)
+    if (path[3] === 'reading') return handleReading(ctx)
+    if (path.length === 4 && path[3] === 'usage') {
+      if (req.method !== 'GET') throw new ApiError(405, 'Method not allowed')
+      if (!auth.isOwnerToken) throw new ApiError(403, 'Owner token required')
+      const query = usageQuery.safeParse(Object.fromEntries(url.searchParams))
+      if (!query.success) throw new ApiError(400, 'Invalid usage query')
+      const ledger = deps.store.context.services.usage ?? new UsageLedger({ owner, db: deps.store.rawDb, now: () => nowMs })
+      if (ledger.owner !== owner) throw new ApiError(403, 'Unexpected owner')
+      reply(res, listModelUsage, ledger.report(query.data))
+      return true
+    }
     const routers = resolveApiModelRouters(deps)
     const primary = deps.modelRouters?.chief ?? deps.modelRouter ?? routers[0]!
     if (path.length === 4 && path[3] === 'providers') {
@@ -711,7 +651,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         const head = rRouter.resolveForRole(r)[0]
         return [r, { model: head?.model ?? rRouter.model, firstParty: head?.firstParty ?? rRouter.firstParty }]
       }))
-      reply(res, listModelProviders, { providers: primary.getProviderStatuses(), roles })
+      reply(res, listModelProviders, { providers: primary.getProviderStatuses(auth.isOwnerToken), roles })
       return true
     }
     if (path.length === 5 && path[3] === 'providers' && path[4] === 'reload') {

@@ -84,6 +84,7 @@ export type RuntimePermissionBridge = (
 
 export interface RuntimeStartInput {
   sessionId: string
+  usagePurpose?: 'chief' | 'assistant'
   runId: string
   cwd: string
   worktreePath?: string

@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { revisionRef } from '../correction.ts'
 import { detectClaimConflict, selectClaims } from '../select.ts'
+import { claimAt, KB_CLAIM_WITH_PROVENANCE_SELECT } from './reconcile.ts'
 import type { Claim, Query } from '../select.ts'
 import type { DocumentAuthority, DocumentPosition } from '../project-document.ts'
 import type { DocumentExcerpt } from '../markdown-agreement.ts'
@@ -16,12 +18,55 @@ const inputSchema = z.object({
   authority: z.enum(['project_decider', 'owner', 'inferred', 'assistant_delegated']),
   source: z.object({ kind: z.enum(['document', 'message', 'observation']), ref: key, version: key, anchor: key }).strict(),
 }).strict()
+const revisionSchema = inputSchema.extend({ recordedAt: time }).strip()
 
 /** Project revisions retain reader ACLs and source editions on the canonical claim. */
 export class ProjectClaims {
   private readonly db: DatabaseSync
+  private readonly documentGrant
+  permitsDocument?: (claim: Claim) => boolean
 
-  constructor(db: DatabaseSync) { this.db = db }
+  constructor(db: DatabaseSync) {
+    this.db = db
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_documents'").get()) {
+      this.documentGrant = db.prepare('SELECT owner, readable FROM project_documents WHERE claim_id=? OR candidate_id=?')
+    }
+  }
+
+  parseRevision(json: unknown): Claim | null {
+    if (typeof json !== 'string') return null
+    const data: unknown = JSON.parse(json)
+    return data && typeof data === 'object' && 'revision' in data ? revisionSchema.parse(data) : null
+  }
+
+  private readable(owner: string, claim: Claim): boolean {
+    if (claim.owner !== owner || !claim.readers.includes(owner)) return false
+    const grant = this.documentGrant?.get(claim.id, claim.id)
+    if (!grant) return true
+    return grant.owner === owner && grant.readable !== 0 && (this.permitsDocument?.(claim) ?? grant.readable === 1)
+  }
+
+  readableHead(owner: string, claim: Claim): Claim | null {
+    if (!this.readable(owner, claim)) return null
+    const head = this.revision(owner, claim.id, Number.MAX_SAFE_INTEGER)
+    return head && (head.revision === claim.revision || this.readable(owner, head)) ? head : null
+  }
+
+  ownerUndo(input: { owner: string; claim: Claim; previous: Claim | null; at: number }): Omit<Claim, 'recordedAt'> | null {
+    const { owner, claim, previous, at } = input
+    const head = this.readableHead(owner, claim)
+    if (!head || head.revision !== claim.revision || head.status !== 'accepted' || head.recordedAt > at ||
+        head.validFrom > at || (head.validTo !== null && head.validTo <= at)) return null
+    const restore = previous?.status === 'accepted' && this.readable(owner, previous) && previous.validFrom <= at &&
+      (previous.validTo === null || previous.validTo > at) ? previous : null
+    return {
+      owner, id: head.id, project: head.project, subject: head.subject, authority: 'owner',
+      revision: head.revision + 1, supersedes: head.revision, validFrom: at, validTo: restore?.validTo ?? null,
+      readers: restore ? head.readers.filter(reader => restore.readers.includes(reader)) : head.readers,
+      status: restore ? 'accepted' : 'withdrawn', value: restore?.value ?? '',
+      source: { kind: 'observation', ref: 'host:owner-undo', version: String(at), anchor: revisionRef(head) },
+    }
+  }
 
   has(id: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM kb_claims WHERE json_extract(legacy_claim_json, '$.id')=? LIMIT 1").get(id))
@@ -127,15 +172,17 @@ export class ProjectClaims {
         ? 'retracted'
         : 'active'
     const tsIso = new Date(recordedAt).toISOString()
+    const validFromIso = new Date(claim.validFrom).toISOString()
     const supersedesId = kbPrev?.claim_id ?? null
 
     if (kbPrev?.claim_id && claim.status !== 'candidate' && claim.validFrom <= recordedAt) {
       this.db.prepare(`
         UPDATE kb_claims
         SET status = CASE WHEN status = 'active' THEN 'superseded' ELSE status END,
+            t_valid_to = MAX(t_valid_from, MIN(COALESCE(t_valid_to, :at), :at)),
             t_expired_at = COALESCE(t_expired_at, ?)
         WHERE claim_id = ?
-      `).run(tsIso, kbPrev.claim_id)
+      `).run({ at: validFromIso }, tsIso, kbPrev.claim_id)
     }
 
     this.db.prepare(`
@@ -155,7 +202,7 @@ export class ProjectClaims {
       sensitivity,
       kbStatus,
       supersedesId,
-      new Date(claim.validFrom).toISOString(),
+      validFromIso,
       claim.validTo !== null ? new Date(claim.validTo).toISOString() : null,
       tsIso,
       kbStatus === 'retracted' ? tsIso : null,
@@ -207,51 +254,39 @@ export class ProjectClaims {
     const asOfIso = new Date(query.asOf).toISOString()
     const validIso = new Date(query.validAt).toISOString()
     const rows = this.db.prepare(`
-      SELECT claim_id, owner, brain, subject_id, predicate, qualifier, value_json,
-             trust_tag, sensitivity, status, t_valid_from, t_valid_to, t_recorded_at, source_ref
-      FROM kb_claims
-      WHERE json_type(legacy_claim_json, '$.revision') IS NULL
-        AND owner = ?
-        AND (subject_id = ? OR (subject_id = ? AND qualifier = ?))
-        AND status = 'active'
-        AND t_recorded_at <= ?
-        AND t_valid_from <= ?
-        AND (t_valid_to IS NULL OR t_valid_to > ?)
-      ORDER BY t_recorded_at ASC, rowid ASC
-    `).all(query.owner, subjectKey, query.subject, query.subject, asOfIso, validIso, validIso) as Array<Record<string, unknown>>
+      ${KB_CLAIM_WITH_PROVENANCE_SELECT}
+      WHERE json_type(c.legacy_claim_json, '$.revision') IS NULL
+        AND json_type(c.legacy_claim_json, '$.projectRevisionAlias') IS NULL
+        AND c.owner = ?
+        AND (c.subject_id = ? OR (c.subject_id = ? AND c.qualifier = ?))
+        AND c.t_recorded_at <= :asOf AND c.t_valid_from <= ?
+      ORDER BY c.t_recorded_at ASC, c.rowid ASC
+    `).all({ asOf: asOfIso }, query.owner, subjectKey, query.subject, query.subject, validIso)
 
     const visible: Claim[] = []
     for (const row of rows) {
-      let parsedValue: unknown
-      try {
-        parsedValue = JSON.parse(String(row.value_json ?? '""'))
-      } catch {
-        parsedValue = String(row.value_json ?? '')
-      }
-      const value = typeof parsedValue === 'string' ? parsedValue : JSON.stringify(parsedValue)
-      const validFromMs = Date.parse(String(row.t_valid_from))
-      const validToMs = row.t_valid_to == null ? null : Date.parse(String(row.t_valid_to))
-      const recordedAtMs = Date.parse(String(row.t_recorded_at))
+      const current = claimAt(row, asOfIso, validIso)
+      if (!current || current.status !== 'active') continue
       const claim: Claim = {
-        id: String(row.claim_id),
+        id: current.claimId,
         revision: 1,
         supersedes: null,
         owner: String(row.owner),
         project: query.project,
         subject: query.subject,
-        readers: [String(row.owner)],
-        validFrom: Number.isFinite(validFromMs) ? validFromMs : query.validAt,
-        validTo: validToMs !== null && Number.isFinite(validToMs) ? validToMs : null,
-        recordedAt: Number.isFinite(recordedAtMs) ? recordedAtMs : query.asOf,
+        readers: [current.owner],
+        validFrom: Date.parse(current.tValidFrom),
+        validTo: current.tValidTo === null ? null : Date.parse(current.tValidTo),
+        recordedAt: Date.parse(current.tRecordedAt),
         status: 'accepted',
         source: {
           kind: 'observation',
-          ref: String(row.source_ref ?? `kb_claims:${query.project}`),
-          version: String(row.t_recorded_at ?? ''),
-          anchor: String(row.claim_id),
+          ref: current.sourceRef,
+          version: current.tRecordedAt,
+          anchor: current.claimId,
         },
-        authority: String(row.trust_tag) === 'owner_verified' ? 'owner' : 'inferred',
-        value,
+        authority: current.trustTag === 'owner_verified' ? 'owner' : 'inferred',
+        value: typeof current.value === 'string' ? current.value : current.valueJson,
       }
       if (claim.readers.includes(query.reader) && canRead(claim)) {
         visible.push(claim)

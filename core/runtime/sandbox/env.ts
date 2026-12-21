@@ -2,7 +2,7 @@ import { immutableSet } from '../../sdk/collections.ts'
 import { canonicalMecEnv, matchesOwnerCredential } from '../../bootstrap/legacy-compat.ts'
 import { spawn } from 'node:child_process'
 import { accessSync, constants as fsConstants, existsSync, realpathSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { RuntimeSensitivity, SandboxTier } from '../adapter.ts'
 import { RuntimeSandboxError } from '../sandbox-error.ts'
 
@@ -156,7 +156,8 @@ export function dedupePaths(paths: readonly string[]): string[] {
 export function isPathInside(candidatePath: string, parentDir: string): boolean {
   const cand = canonicalizePath(candidatePath)
   const parent = canonicalizePath(parentDir)
-  return cand === parent || cand.startsWith(`${parent}/`)
+  const rel = relative(parent, cand)
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
 }
 
 export function containsPrivateBrainSegment(value: string): boolean {

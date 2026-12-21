@@ -18,8 +18,8 @@ import { createHarnessTools } from '../harness/tools.ts'
 import { AnchorIndex } from '../knowledge/anchors.ts'
 import { DreamEngine, formatDreamBriefSummary, formatMorningNoteSummary } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { PeopleIndex } from '../knowledge/people-index.ts'
-import { VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
+import { PageSearchStore } from '../knowledge/page-search.ts'
+import { PeopleIndex } from '../../packs/work/people-index.ts'
 import { requiresHumanConfirmationFromMemory } from '../knowledge/trust.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -123,7 +123,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
 
     // Loophole 6: opening private-kb.sqlite as 'work' must throw isolation violation!
     assert.throws(
-      () => new VectorlessGBrainStore({ brain: 'work', dbPath: join(brainsDir, 'private-kb.sqlite') }),
+      () => new PageSearchStore({ brain: 'work', dbPath: join(brainsDir, 'private-kb.sqlite') }),
       /Brain isolation violation/i,
     )
 
@@ -296,13 +296,15 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
 
     const matches = people.findByNameOrAlias(OWNER, 'Sam Lin')
     assert.equal(matches.length, 2)
-    assert.deepEqual(matches.map(m => m.openId).sort(), ['ou_alpha_01', 'ou_beta_02'])
 
     const p1 = people.resolveByOpenId(OWNER, 'ou_alpha_01')!
     const p2 = people.resolveByOpenId(OWNER, 'ou_beta_02')!
+    assert.deepEqual(matches.map(m => m.openId).sort(), [p1.openId, p2.openId].sort())
     assert.notEqual(p1.pageSlug, p2.pageSlug)
-    assert.ok(existsSync(join(dir, 'brains', 'work-brain', 'people', 'ou_alpha_01.md')))
-    assert.ok(existsSync(join(dir, 'brains', 'work-brain', 'people', 'ou_beta_02.md')))
+    for (const person of [p1, p2]) {
+      assert.match(person.pageSlug, /^people\/pid_[a-f0-9]{32}$/u)
+      assert.ok(existsSync(join(dir, 'brains', 'work-brain', person.pageSlug + '.md')))
+    }
     assert.ok(p1.page?.compiledTruth.includes('Core Infra'))
     assert.ok(p2.page?.compiledTruth.includes('Product Ops'))
   })
@@ -799,17 +801,8 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     const seedStore = new Store(engineDbPath)
     try {
       // Seed pending learning -> MUST NOT appear in /api/desk brief!
-      seedStore.ownerMemory.proposeLearning({
-        owner: OWNER,
-        section: 'fact',
-        project: 'P1',
-        key: 'popup_should_not_exist',
-        proposedValue: 'No popups',
-        reason: 'Agent inferred',
-        sourceRef: 'agent:1',
-        origin: 'agent_inferred',
-        at: nowMs,
-      })
+      seedStore.rawDb.prepare("INSERT INTO review_learnings(id, owner, section, project, key, proposed_value, reason, source_ref, origin, status, created_at, decided_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,NULL)")
+        .run('lrn_desk_1', OWNER, 'fact', 'P1', 'popup_should_not_exist', 'No popups', 'Agent inferred', 'agent:1', 'agent_inferred', nowMs)
 
       // Seed a committed dream run via DreamEngine
       const deskKb = new DualBrainKB({ baseDir: join(dir, 'desk-brains'), store: seedStore, nowMs: () => nowMs })

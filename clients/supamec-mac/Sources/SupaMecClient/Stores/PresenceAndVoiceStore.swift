@@ -3,6 +3,21 @@ import Foundation
 import SupaMecAPI
 import SwiftUI
 
+public struct NativeSessionAlert: Decodable, Sendable {
+  public enum Kind: String, Decodable, Sendable { case waiting, deadline }
+  public let id: String
+  public let at: Int
+  public let kind: Kind
+  public let sessionId: String?
+
+  public func isCurrent(at now: Date) -> Bool {
+    let age = now.timeIntervalSince1970 - Double(at) / 1000
+    return (-10...90).contains(age) && id.utf8.count == 64 &&
+      id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+      (kind == .deadline || sessionId != nil)
+  }
+}
+
 /// Domain Store 6: Presence, Meeting Autopilot, Dual-Track Voice Capture,
 /// On-Demand Window Capture, and Core `/api/events` SSE dispatcher.
 /// Zero `~/.mec/` file reads or writes.
@@ -45,6 +60,9 @@ public final class PresenceAndVoiceStore: ObservableObject {
   public var onToast: ((String) -> Void)?
   public var onRefreshPolicyDials: (@MainActor (String) async -> Void)?
   public var onHarnessSSEEvent: (@MainActor (String, String?, String, String) async -> Void)?
+  public var onSessionAlert: (@MainActor (NativeSessionAlert) async -> Void)?
+  let sessionChanges = PassthroughSubject<String?, Never>()
+  public var onSessionChange: (() -> Void)?
   public var onCancelledOobSSE: (@MainActor (String) async -> Void)?
 
   private let consentLock = NSLock()
@@ -55,7 +73,18 @@ public final class PresenceAndVoiceStore: ObservableObject {
   private var activeMicSpeechSession: OnDeviceSpeechTapSession?
   private var activeSpeechTapSession: OnDeviceSpeechTapSession?
   private var pendingVoiceStreamTasks: [UUID: Task<Void, Never>] = [:]
-  private var coreEventsTask: Task<Void, Never>?
+  private enum EventSubscription {
+    case stopped
+    case awaitingConnection
+    case subscribed(UUID, Task<Void, Never>)
+
+    func cancel() {
+      if case .subscribed(_, let task) = self { task.cancel() }
+    }
+  }
+
+  private var subscription = EventSubscription.stopped
+  private var cursorOrigin: UUID?
 
   public init(
     transport: CoreConnection,
@@ -99,6 +128,7 @@ public final class PresenceAndVoiceStore: ObservableObject {
   }
 
   deinit {
+    subscription.cancel()
     if let probeObserver {
       NotificationCenter.default.removeObserver(probeObserver)
     }
@@ -204,36 +234,56 @@ public final class PresenceAndVoiceStore: ObservableObject {
 
   // MARK: - Core /api/events SSE Loop
 
+  private func sessionChanged(_ id: String?) {
+    sessionChanges.send(id)
+    onSessionChange?()
+  }
+
+  func connectionDidChange() {
+    lastCoreEventId = nil
+    cursorOrigin = nil
+    if case .stopped = subscription { return }
+    startCoreEvents()
+  }
+
   public func startCoreEvents(lastEventId: String? = nil) {
-    guard transport.isCoreAPIConfigured, let client = transport.client else { return }
-    coreEventsTask?.cancel()
-    let resumeId = lastEventId ?? lastCoreEventId
-    coreEventsTask = Task { @MainActor [weak self] in
-      guard let self else { return }
-      do {
-        let stream = try await client.rawEvents(CoreAPI.streamEvents(), lastEventID: resumeId, timeout: 120)
-        for try await ev in stream {
-          try Task.checkCancellation()
-          await self.handleCoreSSEEvent(
-            eventName: ev.name ?? "",
-            eventId: ev.id,
-            dataString: ev.data
-          )
+    let origin = transport.configurationID
+    if case .subscribed(let active, _) = subscription, active == origin, lastEventId == nil { return }
+    subscription.cancel()
+    guard let client = transport.client else {
+      subscription = .awaitingConnection
+      return
+    }
+    if let lastEventId { lastCoreEventId = lastEventId }
+    else if cursorOrigin != origin { lastCoreEventId = nil }
+    cursorOrigin = origin
+    let task = Task { @MainActor [weak self] in
+      var seconds = 1
+      while !Task.isCancelled && self?.transport.configurationID == origin {
+        do {
+          let stream = try await client.rawEvents(CoreAPI.streamEvents(), lastEventID: self?.lastCoreEventId, timeout: 120)
+          guard !Task.isCancelled, self?.transport.configurationID == origin else { return }
+          // This stream does not replay catalog changes missed between connections.
+          self?.sessionChanged(nil)
+          for try await event in stream {
+            guard !Task.isCancelled, self?.transport.configurationID == origin else { return }
+            seconds = 1
+            await self?.handleCoreSSEEvent(eventName: event.name ?? "", eventId: event.id, dataString: event.data)
+          }
+        } catch {
+          guard !Task.isCancelled, self?.transport.configurationID == origin else { return }
+          if seconds == 1 { self?.onAudit?(sessionText("sse_reconnecting")) }
         }
-      } catch is CancellationError {
-        return
-      } catch {
-        self.onAudit?("Core /api/events SSE 订阅中断：\(error.localizedDescription)")
-      }
-      if self.coreEventsTask != nil {
-        self.coreEventsTask = nil
+        do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+        seconds = min(30, seconds * 2)
       }
     }
+    subscription = .subscribed(origin, task)
   }
 
   public func stopCoreEvents() {
-    coreEventsTask?.cancel()
-    coreEventsTask = nil
+    subscription.cancel()
+    subscription = .stopped
   }
 
   public func handleCoreSSEEvent(
@@ -258,6 +308,15 @@ public final class PresenceAndVoiceStore: ObservableObject {
     }()
 
     switch resolvedType {
+    case "session.alert":
+      guard cleanEvent == "session.alert",
+            let alert = try? JSONDecoder().decode(NativeSessionAlert.self, from: Data(dataString.utf8)),
+            alert.isCurrent(at: Date()) else { return }
+      await onSessionAlert?(alert)
+
+    case "session.updated", "session.removed":
+      sessionChanged(obj["id"] as? String)
+
     case "chief.proactive_turn":
       await onHarnessSSEEvent?(
         "chief.proactive_turn",

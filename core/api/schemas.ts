@@ -11,6 +11,8 @@ import {
 } from '../harness/agent-spec.ts'
 import { gapSchema, linkSchema } from '../ports.ts'
 import { autonomyLevelSchema } from '../policy/autonomy.ts'
+import { automationPlanSchema } from '../proactivity/automation-plan.ts'
+import { eventTriggerFields } from '../proactivity/scheduler/events.ts'
 import { apiErrorSchema, sseEvents } from './contract.ts'
 
 export const personalFeedStatusResponse = z.object({sources:z.array(z.object({
@@ -33,7 +35,9 @@ export const ledgerResponse = z.object({
   pending_me: z.array(obligationSchema), waiting_other: z.array(obligationSchema),
   done_today: z.array(obligationSchema), life: z.array(obligationSchema), verificationIncomplete:z.boolean().optional(),
 })
-const privateObligation=obligationSchema.and(z.object({sourceNames:z.record(z.string()).optional(),waitingFor:z.string().max(80).optional(),deadlineBasis:z.enum(['explicit','next_day_end','relative','inferred']).optional(),confidence:z.enum(['high','medium','low']).optional(),urgency:z.enum(['immediate','today','soon','fyi']).optional(),tier:z.enum(['L0','L1','L2','L3']).optional(),freshness:z.enum(['FRESH','SWR','EXPIRED','UNVERIFIED']).optional(),checkedAt:instantSchema.nullable().optional(),owner:z.string(),project:z.string(),sourceTitle:z.object({zh:z.string(),en:z.string()}),actionVersion:z.string().optional(),actionAsOf:instantSchema.optional(),undoUntil:instantSchema.optional()}))
+const privateObligation=obligationSchema.and(z.object({
+  counterparty: z.object({ ref: z.string(), name: z.string() }).optional(),
+  sourceNames:z.record(z.string()).optional(),waitingFor:z.string().max(80).optional(),deadlineBasis:z.enum(['explicit','next_day_end','relative','inferred']).optional(),confidence:z.enum(['high','medium','low']).optional(),urgency:z.enum(['immediate','today','soon','fyi']).optional(),tier:z.enum(['L0','L1','L2','L3']).optional(),freshness:z.enum(['FRESH','SWR','EXPIRED','UNVERIFIED']).optional(),checkedAt:instantSchema.nullable().optional(),owner:z.string(),project:z.string(),sourceTitle:z.object({zh:z.string(),en:z.string()}),actionVersion:z.string().optional(),actionAsOf:instantSchema.optional(),undoUntil:instantSchema.optional()}))
 export const personalLedgerResponse=ledgerResponse.extend({
   snoozed:z.array(privateObligation).default([]),pending_me:z.array(privateObligation),waiting_other:z.array(privateObligation),done_today:z.array(privateObligation),life:z.array(privateObligation),
 })
@@ -68,6 +72,12 @@ export const statusResponse = z.object({
   paths: mecPathsSchema.optional(),
 })
 export const apiEventSchema = sseEvents({
+  'session.updated': z.object({ id: z.string() }),
+  'session.alert': z.object({
+    id: z.string().regex(/^[a-f0-9]{64}$/u), kind: z.enum(['waiting', 'deadline']),
+    at: z.number().int(), sessionId: z.string().optional(),
+  }).strict(),
+  'session.removed': z.object({ id: z.string() }),
   'change.ingested': publicChangeSchema,
   'observation.recorded': recordedObservation,
   'connector.status': connectorStatus,
@@ -479,41 +489,42 @@ export const memoryClaimPostRequest = z.object({
   reason: z.string().trim().max(500).optional(),
 }).strict()
 
-export const routineCreateRequest = z.object({
-  routine_id: z.string().trim().min(1).optional(),
-  routineId: z.string().trim().min(1).optional(),
-  agent_spec_id: z.string().trim().min(1).nullable().optional(),
-  agentSpecId: z.string().trim().min(1).nullable().optional(),
-  kind: z.enum(['cron', 'event', 'watch_diff', 'sla_due', 'daily_checkin']).default('cron'),
-  title: z.string().trim().min(1).max(240),
-  schedule_expr: z.string().trim().max(120).nullable().optional(),
-  scheduleExpr: z.string().trim().max(120).nullable().optional(),
-  cron: z.string().trim().max(120).optional(),
-  timezone: z.string().trim().max(80).optional(),
-  prompt: z.string().max(8000).optional(),
-  action: z.string().trim().max(120).optional(),
-  scope_key: z.string().trim().max(240).optional(),
-  scopeKey: z.string().trim().max(240).optional(),
-  target: z.string().trim().max(240).optional(),
-  match: z.record(z.unknown()).nullable().optional(),
-  state: z.enum(['active', 'paused', 'parked']).optional(),
-  enabled: z.boolean().optional(),
+const routineMatch = z.object({
+  ...eventTriggerFields,
+  eventKind: z.string().min(1).optional(),
+  source: z.string().min(1).optional(),
+  stream: z.string().min(1).optional(),
+  category: z.string().min(1).optional(),
+  sender: z.string().min(1).optional(),
+  textPattern: z.string().optional(),
+  glob: z.string().optional(),
+  paths: z.array(z.string().min(1)).optional(),
+  cooldownMs: z.number().int().nonnegative().optional(),
+  timeZone: z.string().trim().min(1).max(80).optional(),
+  wakeOnFirst: z.boolean().optional(),
 }).strict()
 
-export const routinePatchRequest = z.object({
-  title: z.string().trim().min(1).max(240).optional(),
-  agent_spec_id: z.string().trim().min(1).nullable().optional(),
-  agentSpecId: z.string().trim().min(1).nullable().optional(),
-  schedule_expr: z.string().trim().max(120).nullable().optional(),
-  scheduleExpr: z.string().trim().max(120).nullable().optional(),
-  cron: z.string().trim().max(120).optional(),
-  timezone: z.string().trim().max(80).optional(),
-  prompt: z.string().max(8000).optional(),
-  match: z.record(z.unknown()).nullable().optional(),
-  state: z.enum(['active', 'paused', 'parked']).optional(),
-  action: z.enum(['pause', 'resume', 'park', 'run_now']).optional(),
-  enabled: z.boolean().optional(),
+const routineFields = z.object({
+  title: z.string().trim().min(1).max(240),
+  agentSpecId: z.string().min(1),
+  kind: z.enum(['cron', 'event', 'watch_diff', 'sla_due', 'daily_checkin']),
+  scheduleExpr: z.string().trim().min(1).max(120).optional()
+    .describe('Five-field cron, an interval, or comma-separated local times such as 09:00,13:30,18:30.'),
+  match: routineMatch.optional(),
 }).strict()
+
+export const routineCreateRequest = routineFields.extend({
+  plan: automationPlanSchema.extend({
+    origin: z.literal('owner'),
+    silentWhenIdle: z.boolean().default(true),
+  }),
+})
+
+export const routinePatchRequest = routineFields.partial().extend({
+  match: routineMatch.extend({ builtin: z.enum(['briefing', 'look_around', 'dream']).optional() }).optional(),
+  plan: automationPlanSchema.optional(),
+  state: z.enum(['active', 'paused', 'parked']).optional(),
+})
 
 export const presenceUpdateRequest = z.object({
   front_app: z.string().trim().max(200).optional(),

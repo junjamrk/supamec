@@ -132,8 +132,9 @@ export function createLazyLarkxReadConnector(settings: LarkxRuntimeSettings): Us
         return { link: 'offline' }
       }
     },
-    async streams(cursor?: string): Promise<Page<Ref>> {
-      return (await ensureInner()).streams(cursor)
+    async streams(cursor, allHistory): Promise<Page<Ref>> {
+      const reader: UserSessionConnector = await ensureInner()
+      return reader.streams(cursor, allHistory)
     },
     async participant(ref: Ref) {
       return inner ? inner.participant(ref) : null
@@ -272,12 +273,12 @@ export function createStreamingFeishuConnector(
       }
       return primaryStatus
     },
-    async streams(cursor?: string): Promise<Page<Ref>> {
+    async streams(cursor, allHistory): Promise<Page<Ref>> {
       try {
-        return await primary.streams(cursor)
+        return await primary.streams(cursor, allHistory)
       } catch (err) {
         if (fallback && !revoked) {
-          return await fallback.streams(cursor)
+          return await fallback.streams(cursor, allHistory)
         }
         throw err
       }
@@ -378,7 +379,7 @@ export function createLarkxWriteTransport(sdk: Pick<Lark, 'send' | 'reply' | 're
 }
 
 /**
- * Opt-in `larkx` outbound connector gated behind `allowLarkxAutoSend` (`>= 3000ms` jitter).
+ * LarkAgentX transport for host-authorized delivery with a minimum 3000ms jitter.
  * Starts the LarkAgentX bridge only if an approved write actually routes here.
  */
 export function createLazyLarkxOutboundConnector(options: {

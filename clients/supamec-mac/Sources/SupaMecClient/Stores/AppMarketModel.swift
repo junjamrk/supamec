@@ -44,15 +44,17 @@ struct MarketApp: Decodable, Identifiable, Equatable {
 
     var title: String? {
       switch capability {
-      case "ci-repair": return "CI 修复"
-      case "commitment-audit": return "承诺台账核对"
+      case "ci-repair": return sessionText("mac_settings_repair")
+      case "commitment-audit": return sessionText("mac_settings_audit")
       default: return nil
       }
     }
   }
 
   let id, name, description, author, version, digest: String
+  let trust: AppCatalogEntry.Trust
   let installed, enabled, active, restartRequired: Bool
+  let producerEnabled: Bool?
   let permissions: [String]
   let agents: [Agent]
   let pollIntervalMs: Int
@@ -69,9 +71,8 @@ struct MarketApp: Decodable, Identifiable, Equatable {
   let localExecutionAvailable: Bool?
 
   var versionLabel: String {
-    guard updateAvailable else { return "v\(version)" }
-    let current = installedVersion.map { "已安装 v\($0)  ·  " } ?? ""
-    return current + "可升级至 v\(version)"
+    guard updateAvailable, let installedVersion else { return "v\(version)" }
+    return "v\(installedVersion) → v\(version)"
   }
 
   var inputPath: String? {
@@ -80,6 +81,28 @@ struct MarketApp: Decodable, Identifiable, Equatable {
 
   var supportsPermissions: Bool {
     var required: Set<String> = ["observations:read"]
+    switch trust {
+    case .sandboxedUi: required.insert("ui:sandboxed")
+    case .data, .declarative: break
+    case .trustedWorker, .undocumented: return false
+    }
+    var declarations = Set<String>()
+    for permission in permissions where permission.hasPrefix("action:") || permission.hasPrefix("schedule:") {
+      let fields = permission.split(separator: ":", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+      guard trust != .data, fields.count == 5, !fields.contains(""),
+            declarations.insert(fields[0] + ":" + fields[1]).inserted else { return false }
+      if fields[0] == "action" {
+        guard fields[1].wholeMatch(of: #/[a-z][a-z0-9._-]{0,79}/#) != nil,
+              ["reply", "review", "order", "local_work"].contains(fields[2]), fields[3] == "simulation",
+              PutAutonomyBody.Level(rawValue: fields[4]).undocumentedValue == nil,
+              fields[2] != "order" || !["auto_undo", "silent_auto"].contains(fields[4]) else { return false }
+      } else {
+        guard fields[1].wholeMatch(of: #/[a-z][a-z0-9-]{0,39}/#) != nil,
+              agents.contains(where: { $0.id == fields[2] }),
+              !permission.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return false }
+      }
+      required.insert(permission)
+    }
     if !agents.isEmpty { required.insert("agents:trigger") }
     if memory != nil { required.insert("history:subject") }
     if let acceptance, !agents.contains(where: { $0.id == acceptance.agent }) { return false }
@@ -103,14 +126,6 @@ struct MarketApp: Decodable, Identifiable, Equatable {
     return permissions.count == required.count && Set(permissions) == required
   }
 
-  var allowsOwnerVerification: Bool {
-    supportsPermissions && acceptance != nil && workflow == nil && active && !updateAvailable && installedDigest == digest
-  }
-
-  var allowsForgettingLessons: Bool {
-    supportsPermissions && workflow?.transfer == true && active && !updateAvailable && installedDigest == digest
-  }
-
   var actions: [MarketAction] {
     guard installed else { return supportsPermissions ? [.install] : [] }
     var actions: [MarketAction] = []
@@ -121,11 +136,10 @@ struct MarketApp: Decodable, Identifiable, Equatable {
     return actions
   }
 
-  var status: String {
-    if !installed { return "未安装" }
-    if !enabled { return "已停用" }
-    if active { return "运行中" }
-    return "已启用，尚未运行"
+  var status: String? {
+    guard installed else { return nil }
+    if restartRequired { return sessionText("package_restart") }
+    return sessionText(enabled ? "settings_installed" : "settings_disabled")
   }
 }
 
@@ -134,23 +148,11 @@ enum MarketAction: String, Identifiable {
   var id: String { rawValue }
 
   var title: String {
-    switch self {
-    case .install: return "安装"
-    case .update: return "升级"
-    case .enable: return "启用"
-    case .disable: return "停用"
-    case .uninstall: return "移除"
-    }
+    sessionText(self == .install ? "settings_install" : "package_" + rawValue)
   }
 
   var explanation: String {
-    switch self {
-    case .install: return "安装后立即启用并读取观测文件，首批历史记录仅作基线。"
-    case .update: return "升级后保留当前启停设置。已启用的应用会立即切换到新版本，并重新建立基线。"
-    case .enable: return "启用后立即建立基线。停用期间的记录不会补发给助手。"
-    case .disable: return "停用后不再读取新记录，已保存的历史记录会保留。"
-    case .uninstall: return "移除后不再读取新记录。此操作不会删除历史记录。"
-    }
+    sessionText("package_" + rawValue + "_note")
   }
 }
 
@@ -162,8 +164,8 @@ final class AppMarketModel: ObservableObject {
   }
   private struct Catalog: Decodable { let items: [MarketApp] }
   private let policy: PolicyAndVaultStore
+  private let scope: NativeMarketScope?
   private var connectionID: UUID?
-  private var lessonEvents: (appID: String, digest: String, ids: Set<String>)?
 
   @Published private(set) var items: [MarketApp] = []
   @Published private(set) var review: Review?
@@ -171,8 +173,9 @@ final class AppMarketModel: ObservableObject {
   @Published private(set) var errorMessage: String?
   @Published private(set) var receipt: String?
 
-  init(policy: PolicyAndVaultStore) {
+  init(policy: PolicyAndVaultStore, scope: NativeMarketScope? = nil) {
     self.policy = policy
+    self.scope = scope
   }
 
   func refresh() async {
@@ -195,86 +198,71 @@ final class AppMarketModel: ObservableObject {
     await request(review)
   }
 
-  func activity(for app: MarketApp, submit: [String: Any]? = nil) async throws -> MarketActivity {
-    let transport = policy.transport
-    let current = transport.configurationID
-    guard current == connectionID, items.contains(app), app.active,
-          let digest = app.installedDigest else { throw CoreError.identityChanged }
-    let path = ["api", "apps", app.id]
-    if var body = submit {
-      switch body["operation"] as? String {
-      case "forget" where app.allowsForgettingLessons:
-        guard let id = body["eventId"] as? String, !id.isEmpty,
-              lessonEvents?.appID == app.id, lessonEvents?.digest == digest,
-              lessonEvents?.ids.remove(id) != nil else { throw CoreError.forbidden }
-        body = ["operation": "forget", "eventId": id]
-      case "verify" where app.allowsOwnerVerification: break
-      case "advance" where app.learning != nil && app.learning?.autoBatchSize == nil && !app.updateAvailable: break
-      case "rollback" where app.learning != nil && !app.updateAvailable: break
-      default: throw CoreError.forbidden
-      }
-      body["digest"] = digest
-      _ = try await transport.performCoreRequest(method: "POST", segments: path + ["review"], jsonBody: body)
-      guard current == transport.configurationID else { throw CoreError.identityChanged }
-      policy.appendAudit("应用市场 复核 " + app.id + " " + (body["operation"] as? String ?? ""))
-    }
-    let data = try await transport.performCoreRequest(method: "GET", segments: path + ["activity"])
-    let value = try JSONDecoder().decode(MarketActivity.self, from: data)
-    guard current == transport.configurationID, digest == value.digest else { throw CoreError.identityChanged }
-    lessonEvents = (app.id, digest, Set(value.items.compactMap { $0.reusableLesson == nil ? nil : $0.id }))
-    return value
-  }
-
   private func request(_ change: Review?) async {
     let transport = policy.transport
     let currentID = transport.configurationID
     busy = true
-    lessonEvents = nil
     receipt = nil
     errorMessage = nil
     defer { busy = false; review = nil }
     do {
-      guard transport.isCoreAPIConfigured else { throw CoreError.unavailable }
-      let data: Data
+      try scope?.check(writing: change != nil)
+      guard let client = scope?.client ?? transport.client else { throw CoreError.unavailable }
+      let result: Catalog
       if let change {
         guard currentID == connectionID else { throw CoreError.identityChanged }
-        data = try await transport.performCoreRequest(
-          method: "POST", segments: ["api", "apps", change.app.id, change.action.rawValue],
-          jsonBody: ["digest": change.app.digest]
-        )
+        if change.app.installed {
+          let current = try await client.decode(CoreAPI.listApps(), as: Catalog.self)
+          try scope?.check(writing: true)
+          guard transport.configurationID == currentID else { throw CoreError.identityChanged }
+          guard current.items.filter({ $0.id == change.app.id }) == [change.app] else { throw CoreError.badStatus(409) }
+        }
+        let request = CoreAPI.applyAppAction(appId: change.app.id, action: change.action.rawValue,
+                                             AppApproval(digest: change.app.digest))
+        result = try await client.decode(request, as: Catalog.self)
       } else {
-        data = try await transport.performCoreRequest(method: "GET", segments: ["api", "apps"])
+        result = try await client.decode(CoreAPI.listApps(), as: Catalog.self)
       }
+      try scope?.check()
       guard transport.configurationID == currentID else { throw CoreError.identityChanged }
-      let result = try JSONDecoder().decode(Catalog.self, from: data)
       guard Set(result.items.map(\.id)).count == result.items.count,
-            result.items.allSatisfy({ !$0.id.isEmpty && !$0.digest.isEmpty && $0.pollIntervalMs > 0 })
+            result.items.allSatisfy({ !$0.id.isEmpty && !$0.digest.isEmpty && $0.pollIntervalMs > 0 &&
+              Set($0.agents.map(\.id)).count == $0.agents.count })
       else { throw CoreError.badResponse }
 
-      items = result.items
-      connectionID = currentID
       if let change {
-        let needsRestart = items.first { $0.id == change.app.id }?.restartRequired == true
-        receipt = "已\(change.action.title)「\(change.app.name)」" + (needsRestart ? "，请重启 Core 使更改生效。" : "。")
+        let next = result.items.first { $0.id == change.app.id }
+        switch change.action {
+        case .uninstall:
+          guard next?.installed != true, next?.enabled != true else { throw CoreError.badResponse }
+        case .disable:
+          guard next?.installed == true, next?.enabled == false, next?.installedDigest == change.app.installedDigest
+          else { throw CoreError.badResponse }
+        case .install, .enable, .update:
+          guard next?.installed == true, next?.installedDigest == change.app.digest,
+                next?.enabled == (change.action == .update ? change.app.enabled : true) else { throw CoreError.badResponse }
+        }
+        receipt = sessionText("mac_settings_receipt", ["action": change.action.title, "name": sessionCatalogLabel(change.app.name)])
+          + (next?.restartRequired == true ? " · " + sessionText("package_restart") : "")
         let version = change.action == .uninstall || change.action == .disable
           ? change.app.installedVersion ?? change.app.version : change.app.version
-        policy.appendAudit("应用市场 \(change.action.title) \(change.app.id) v\(version)")
+        policy.appendAudit([sessionText("settings_market"), change.action.title, change.app.id, "v" + version].joined(separator: " · "))
       }
+      items = result.items
+      connectionID = currentID
     } catch {
       // Never retry a mutation or keep a stale grant available after an uncertain outcome.
       items = []
       connectionID = nil
       switch error {
       case CoreError.badStatus(409):
-        errorMessage = "应用内容或安装状态已变化，请刷新并重新核对权限。"
+        errorMessage = sessionText("package_catalog_changed")
       case CoreError.identityChanged:
-        errorMessage = "Core 连接已变化，请刷新并重新确认。"
-      case CoreError.missing:
-        errorMessage = "找不到应用或市场接口，请检查本机 Core 版本并刷新。"
-      case is DecodingError:
-        errorMessage = "应用目录格式异常，请检查本机 Core 版本并刷新。"
+        errorMessage = sessionText("mac_settings_identity")
+      case CoreError.forbidden:
+        errorMessage = sessionText("settings_owner_only")
       default:
-        errorMessage = error.localizedDescription + " 请刷新确认当前状态。"
+        errorMessage = sessionText(change == nil ? "package_catalog_failed" : "package_grant_failed")
       }
     }
   }

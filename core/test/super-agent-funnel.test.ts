@@ -29,6 +29,7 @@ import { formatRef, type Change, type Participant, type Ref } from '../domain.ts
 import { createEngine } from '../main.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
+import { questions } from '../reading/rubric.ts'
 import { Store } from '../storage/store.ts'
 import { runFunnelEval, type EvalBundle } from '../tools/eval/funnel-eval.ts'
 import { loopbackClient } from './loopback.ts'
@@ -56,7 +57,10 @@ const scope: ChatScope = {
 }
 
 it('fixes all 6 recall killers: paraphrase summary, multi-verdict, @all, group self-commit, TZ-independent relative dates, card flattening', () => {
-  assert.equal(chatPromptVersion, 'owner-chat-v2')
+  assert.equal(chatPromptVersion, 'conversation-1')
+  assert.deepEqual(Object.keys(questions).sort(), [
+    'answered', 'commitment', 'needs_owner', 'same_matter', 'should_speak', 'urgency', 'worth_knowing',
+  ])
 
   // 1. Timezone-independent relative dates (2026-12-04 02:00Z == 2026-12-04 10:00 Asia/Shanghai, Friday)
   const fridayMorning = '2026-12-04T02:00:00.000Z'
@@ -82,6 +86,8 @@ it('fixes all 6 recall killers: paraphrase summary, multi-verdict, @all, group s
   const out = accepted(scope, 'v1', 'Aiden/aiu-gpt-6-astra', 'group', [multi], [], [], verdicts)
   // 3. Multiple distinct verdicts from a single anchor message both survive!
   assert.equal(out.length, 2)
+  assert.ok(out.every(signal => signal.promptVersion === chatPromptVersion))
+  assert.ok(!out.some(signal => signal.quote === '原文里没有这句话'))
   assert.notEqual(out[0]!.item, out[1]!.item)
   assert.equal(out[0]!.summary, '审核发布单')
   assert.equal(out[1]!.summary, '补齐周报统计')
@@ -117,7 +123,7 @@ it('fixes all 6 recall killers: paraphrase summary, multi-verdict, @all, group s
   assert.equal(sOut.length, 1)
   assert.match(sOut[0]!.peer, /group%3Aoc_group_1|group:oc_group_1/)
 
-  // 6. Wide intake allows ambient mention to enter as L3 candidate while strict `directed()` stays false.
+  // 6. Ambient group messages can be observed at L3 without being directed to the owner.
   const ambient: ChatLine = {
     id: msg('m4'),
     author: peer,
@@ -127,7 +133,7 @@ it('fixes all 6 recall killers: paraphrase summary, multi-verdict, @all, group s
     mentions: [other],
   }
   assert.equal(directed(ambient, scope, 'group', new Map()), false)
-  const aOut = accepted({ ...scope, wideIntake: true }, 'v1', 'm', 'group', [ambient], [], [], [
+  const aOut = accepted(scope, 'v1', 'm', 'group', [ambient], [], [], [
     { kind: 'request', anchor: ambient.id, refersTo: null, summary: '关注周报进展', quote: '周报请小王先看下', counterparty: peer, dueAt: null },
   ])
   assert.equal(aOut.length, 1)

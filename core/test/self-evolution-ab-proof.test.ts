@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { compileContrastivePreferenceSync } from '../knowledge/curator/contrastive-compiler.ts'
-import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
+import { distillSemanticStyleFromCorrectionAsync } from '../knowledge/curator/style-learner.ts'
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { mineDraftEditedSignals } from '../knowledge/evolution/miners.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
@@ -90,7 +91,6 @@ describe('Stage 3 Continual Learning ("越用越聪明") 4-Group Empirical Proof
     const dualBrain = new DualBrainKB({
       baseDir: join(tmp, 'brains'),
       store,
-      preferBunGBrain: false,
     })
     const router = new MemoryRouter({
       store,
@@ -98,7 +98,8 @@ describe('Stage 3 Continual Learning ("越用越聪明") 4-Group Empirical Proof
       enableMacOsNlEmbedding: false,
     })
 
-    learnStyleFromCorrection({
+    await distillSemanticStyleFromCorrectionAsync({
+      readingModels: voiceStyleFixture(store, { principles: ['Omit formal greeting/salutation lines in direct updates'] }),
       owner: 'owner',
       kind: 'draft_edited',
       scopeKey: 'group:warroom',

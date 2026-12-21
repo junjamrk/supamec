@@ -6,17 +6,14 @@ import {
 import { join, resolve } from 'node:path'
 import { catalogPublisher } from './app-distribution.ts'
 import { z } from 'zod'
-import { appManifestV1, appPermissions, compileApp, type AppGrant, type AppManifestV1 } from './app-manifest.ts'
+import { appPermissions, compileScenario, type AppGrant } from './scenario-compiler.ts'
+import { catalogScenarioSchema, type CatalogScenario } from './scenario-manifest.ts'
+import { upgradeInstalledGrant } from './migrate-installed-scenario.ts'
+import { encodeGrant, installedGrant, offerDigest, type StoredGrant } from './installed-scenario.ts'
 import type { ScenarioPack } from '../pack-ports.ts'
 import type { ObservationStore } from '../storage/observations.ts'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
-const fingerprint = (m: AppManifestV1) => hash(JSON.stringify(m))
-const grantSchema = z.object({
-  manifest: appManifestV1, installation: z.string().uuid(), digest: z.string().regex(/^[a-f0-9]{64}$/u),
-  enabled: z.boolean(), producerHash: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
-}).strict()
-type StoredGrant = z.infer<typeof grantSchema>
 export const appAction = z.enum(['install','enable','disable','update','uninstall'])
 type Action = z.infer<typeof appAction>
 const digest = z.string().regex(/^[a-f0-9]{64}$/u)
@@ -45,11 +42,13 @@ function directory(parent: string, name: string) {
   return path
 }
 
-function readFile(path: string) {
+const maxManifestBytes = 64 * 1024
+const maxGrantBytes = maxManifestBytes + 1024
+function readFile(path: string, limit = maxManifestBytes): unknown {
   const fd = openSync(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = fstatSync(fd)
-    if (!info.isFile() || info.size > 64*1024) throw new Error('Invalid application record')
+    if (!info.isFile() || info.size > limit) throw new Error('Invalid application record')
     return JSON.parse(readFileSync(fd,'utf8'))
   } finally { closeSync(fd) }
 }
@@ -58,6 +57,10 @@ function records(dir: string) {
   if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return []
   return readdirSync(dir,{withFileTypes:true}).filter(e => e.isFile() && /^[a-z][a-z0-9-]{0,39}\.json$/u.test(e.name))
     .map(e => e.name.slice(0,-5)).sort()
+}
+
+function appGrant({ manifest, installation, digest, enabled }: StoredGrant): AppGrant {
+  return { manifest, installation, digest, enabled }
 }
 
 // One owner per host. A catalog is a list of proposals. Only the approved, immutable local
@@ -88,17 +91,24 @@ export class AppMarket {
     this.personalDir = personal
     this.installedDir = directory(personal,'installed')
     this.journalDir = directory(personal,'journals')
+    for (const id of records(this.installedDir)) {
+      const path = join(this.installedDir,id+'.json')
+      try {
+        const upgraded = upgradeInstalledGrant(id,readFile(path,maxGrantBytes))
+        if (upgraded) this.persist(upgraded)
+      } catch { this.invalid(path) }
+    }
   }
 
   private catalog() {
     this.publishers.clear()
-    const result = new Map<string,AppManifestV1>()
+    const result = new Map<string,CatalogScenario>()
     for (const dir of [this.bundled,this.catalogDir]) {
       if (!dir) continue
       for (const id of records(dir)) {
         const path = join(dir,id+'.json')
         try {
-          const app = appManifestV1.parse(readFile(path))
+          const app = catalogScenarioSchema.parse(readFile(path))
           if (app.id !== id || result.has(id)) throw new Error('Conflicting application id')
           const fingerprint = dir === this.catalogDir ? catalogPublisher(dir,app) : undefined
           if (fingerprint) this.publishers.set(id,fingerprint)
@@ -114,12 +124,22 @@ export class AppMarket {
     for (const id of records(this.installedDir)) {
       const path = join(this.installedDir,id+'.json')
       try {
-        const grant = grantSchema.parse(readFile(path))
-        if (grant.manifest.id !== id || fingerprint(grant.manifest) !== grant.digest) throw new Error('Damaged app grant')
-        grants.set(id,grant)
+        grants.set(id,installedGrant(id,readFile(path,maxGrantBytes)))
       } catch { this.invalid(path) }
     }
     return grants
+  }
+
+  activeGrants(): AppGrant[] {
+    const active: AppGrant[] = []
+    for (const [id, grant] of this.installed()) {
+      const pack = this.mounted.get(id)
+      const mounted = pack && this.grants.get(pack)
+      if (grant.enabled && mounted?.enabled && mounted.digest === grant.digest && mounted.installation === grant.installation) {
+        active.push(appGrant(grant))
+      }
+    }
+    return active
   }
 
   private journal(grant: AppGrant) {
@@ -137,15 +157,15 @@ export class AppMarket {
     return [...new Set([...catalog.keys(),...installed.keys()])].sort().map(id => {
       const grant = installed.get(id)
       const app = catalog.get(id) ?? grant!.manifest
-      const digest = fingerprint(app)
+      const digest = offerDigest(app,grant)
       const enabled = grant?.enabled ?? false
       const active = this.mounted.has(id)
       return {
-        id, name:app.name, description:app.description, version:app.version, author:app.author,
+        id, trust: app.trust, name:app.name, description:app.description, version:app.version, author:app.author,
         publisher:this.publishers.get(id),memory:app.memory,acceptance:app.acceptance,learning:app.learning,
         workflow:app.workflow,producerEnabled:Boolean(grant?.producerHash),
         maxRunsPerHour:app.maxRunsPerHour ?? 10,installedDigest:grant?.digest,
-        agents:app.agents, pollIntervalMs:app.source.pollIntervalMs, permissions:appPermissions(app),
+        agents:app.assistants, pollIntervalMs:app.sources.observation.pollIntervalMs, permissions:appPermissions(app),
         digest, installed:Boolean(grant), enabled, active, restartRequired:enabled && !active,
         updateAvailable:Boolean(grant && grant.digest !== digest),
         installedVersion:grant?.manifest.version, journalPath:grant ? this.journal(grant) : '',
@@ -160,7 +180,7 @@ export class AppMarket {
   change(id:string, action:Action, digest:string): ScenarioPack | undefined {
     const installed = this.installed().get(id)
     const manifest = this.catalog().get(id) ?? installed?.manifest
-    if (!manifest || fingerprint(manifest) !== digest) throw new Error('Application changed. Refresh and review the permissions.')
+    if (!manifest || offerDigest(manifest,installed) !== digest) throw new Error('Application changed. Refresh and review the permissions.')
     if ((action === 'install') === !!installed) throw new Error('Application installation state changed')
     if (action === 'enable' && installed?.digest !== digest) throw new Error('Review the update before enabling')
     if (action === 'update' && installed?.digest === digest) throw new Error('No application update')
@@ -185,7 +205,7 @@ export class AppMarket {
     const path=join(this.installedDir,grant.manifest.id+'.json')
     const tmp=path+'.'+randomUUID()
     try {
-      writeFileSync(tmp,JSON.stringify(grant),{flag:'wx',mode:0o600,flush:true})
+      writeFileSync(tmp,JSON.stringify(encodeGrant(grant)),{flag:'wx',mode:0o600,flush:true})
       renameSync(tmp,path)
     } finally { rmSync(tmp,{force:true}) }
   }
@@ -199,13 +219,16 @@ export class AppMarket {
   }
 
   private attach(id:string, grant:StoredGrant) {
-    const pack:ScenarioPack = compileApp(grant,this.tenant,this.journal(grant),()=>this.mounted.get(id) === pack)
+    const pack:ScenarioPack = compileScenario(appGrant(grant),this.tenant,this.journal(grant),()=>this.mounted.get(id) === pack)
     this.mounted.set(id,pack)
     this.grants.set(pack,grant)
     return pack
   }
   owns(pack:ScenarioPack) { return this.grants.has(pack) }
-  grant(pack:ScenarioPack) { return this.grants.get(pack) }
+  grant(pack:ScenarioPack) {
+    const grant = this.grants.get(pack)
+    return grant && appGrant(grant)
+  }
   isAppSpec(specId?:string|null) { return !!specId?.startsWith('app.') }
 
   bind(host:AppHost) {
@@ -263,6 +286,13 @@ export class AppMarket {
         !/^[a-f0-9]{64}$/u.test(token) || !timingSafeEqual(Buffer.from(hash(token)),Buffer.from(grant.producerHash))) return
     return {queue:this.host.observationQueue(pack),digest:grant.digest,version:grant.manifest.version}
   }
+  feed(grant: AppGrant, limit = 20) {
+    const pack = this.mounted.get(grant.manifest.id)
+    const current = pack && this.grants.get(pack)
+    if (!pack || current?.digest !== grant.digest || current.installation !== grant.installation) return []
+    return this.host?.observationQueue?.(pack).log.recent(limit) ?? []
+  }
+
   activity(id:string) {
     const pack = this.mounted.get(id)
     if (!this.host || !pack) throw new Error('Application is inactive')

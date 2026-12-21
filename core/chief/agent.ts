@@ -9,6 +9,7 @@ import {
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
   stripLeakedToolCallXml,
 } from './context-assembler.ts'
+import { ChiefSpecError } from './dispatch.ts'
 import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
@@ -66,7 +67,8 @@ export class ChiefAgent {
   private readonly adaptivePlanStage = new AdaptivePlanStage()
   private readonly loopExecutionStage = new LoopExecutionStage()
   private readonly verifyAndLearnStage = new VerifyAndLearnStage()
-  private readonly inflightRequests = new Map<string, Promise<ChiefAskResult>>()
+  private readonly inflightRequests = new Map<string, { question?: string; result: Promise<ChiefAskResult> }>()
+  private readonly activeConversations = new Set<string>()
   private readonly activeSessions = new Map<string, ActiveSessionEntry>()
   private readonly sessionContextCache = new Map<string, Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>>()
 
@@ -107,7 +109,7 @@ export class ChiefAgent {
     const active = this.activeSessions.get(sessionId)
     if (!active) return
     active.aborted = true
-    active.loop.abort()
+    active.loop?.abort()
     await active.harness.interruptSession(sessionId, reason).catch(() => {})
   }
 
@@ -136,17 +138,30 @@ export class ChiefAgent {
   }
 
   async ask(input: ChiefAskInput, baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>): Promise<ChiefAskResult> {
+    if (this.options.configuredOwner && this.options.configuredOwner !== baseCtx.owner) {
+      throw new ChiefSpecError(404, 'Chief unavailable')
+    }
     const requestId = input.requestId?.trim() || undefined
+    if (input.mainConversation && !requestId) throw new ChiefSpecError(400, 'Main conversation requires a request ID')
     if (requestId) {
       const inflightKey = `${baseCtx.owner}\0chief_ask\0${requestId}`
-      const existingPromise = this.inflightRequests.get(inflightKey)
-      if (existingPromise) return { ...(await existingPromise), requestId, deduplicated: true }
-      const runPromise = this.executeAsk(input, baseCtx, requestId)
-      this.inflightRequests.set(inflightKey, runPromise)
+      const pending = this.inflightRequests.get(inflightKey)
+      const question = input.mainConversation ? input.question.trim() : undefined
+      if (pending) {
+        if (question !== pending.question) throw new ChiefSpecError(409, 'Chief request ID already used')
+        return { ...(await pending.result), requestId, deduplicated: true }
+      }
+      if (input.mainConversation) {
+        if (this.activeConversations.has(baseCtx.owner)) throw new ChiefSpecError(409, 'Chief is still answering')
+        this.activeConversations.add(baseCtx.owner)
+      }
+      const result = this.executeAsk(input, baseCtx, requestId)
+      this.inflightRequests.set(inflightKey, { question, result })
       try {
-        return await runPromise
+        return await result
       } finally {
-        if (this.inflightRequests.get(inflightKey) === runPromise) this.inflightRequests.delete(inflightKey)
+        this.inflightRequests.delete(inflightKey)
+        if (input.mainConversation) this.activeConversations.delete(baseCtx.owner)
       }
     }
     return this.executeAsk(input, baseCtx, undefined)
@@ -170,7 +185,12 @@ export class ChiefAgent {
       wakeUp()
     }
     const donePromise = this.ask({ ...input, onChunk: push }, baseCtx).then(
-      () => { finished = true; wakeUp() },
+      result => {
+        // A replayed main-conversation request streams no chunks; its stored answer still ends the stream.
+        if (input.mainConversation && result.deduplicated) push({ type: 'done', result })
+        finished = true
+        wakeUp()
+      },
       err => { failure = err; finished = true; wakeUp() },
     )
     while (!finished || queue.length > 0) {
@@ -196,6 +216,8 @@ export class ChiefAgent {
       requestId,
       bootEpoch: this.bootEpoch,
       model: this.model,
+      configuredOwner: this.options.configuredOwner,
+      modelRouter: this.options.modelRouter,
       baseTools: this.tools,
       baseToolSpecs: this.toolSpecs,
       now: this.now,
@@ -231,7 +253,6 @@ export class ChiefAgent {
         input: sanitizedInput,
         turn,
         plan,
-        model: this.model,
         now: this.now,
         activeSessions: this.activeSessions,
       })
@@ -241,6 +262,7 @@ export class ChiefAgent {
         exec.loopRes.text = stripped.cleaned
         if (
           !exec.loopRes.text
+          && turn.dispatch.kind === 'model'
           && !exec.aborted
           && !exec.approvalBlockedReason
           && exec.loopRes.stoppedReason !== 'error'
@@ -256,7 +278,7 @@ export class ChiefAgent {
             const synthSensitivity = turn.resolvedCtx.maxSensitivity === 'normal'
               ? 'normal'
               : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'normal'))
-            const synthResp = await this.model.turn({
+            const synthResp = await turn.dispatch.port.turn({
               instructions: turn.instructions,
               messages: synthMessages,
               tools: [],

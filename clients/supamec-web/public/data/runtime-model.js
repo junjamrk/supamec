@@ -3,7 +3,7 @@
  * and sessions (`/api/harness/runs`), pending tool approvals, transcripts and working-tree diffs.
  * Shape matches what runtime-ui.js renders: hosts → runtimes → sessions → turns.
  */
-import { isEn } from '../i18n.js'
+import { isEn, t } from '../i18n.js'
 
 const L = (zh, en) => (isEn() ? en : zh)
 /** Infrastructure runtimes that are not agents a person would pick. */
@@ -42,14 +42,14 @@ export function parseUnifiedDiff(text) {
   return lines
 }
 
-function turnsOf(session, run, transcript, approval, diff) {
-  const status = sessionStatus(session)
+export function applyExecutionDetail(session, { transcript, diff } = {}) {
+  const { id, status, approval } = session
   const turns = []
   for (const message of transcript?.transcript ?? []) {
     if (message.role === 'user' || !turns.length) {
       turns.push({
-        id: `${session.sessionId}:${message.seq}`, sessionId: session.sessionId, seq: turns.length + 1,
-        prompt: message.role === 'user' ? message.content : run?.goal ?? '', knowledgeSnapshot: [], stale: false,
+        id: `${id}:${message.seq}`, sessionId: id, seq: turns.length + 1,
+        prompt: message.role === 'user' ? message.content : session.goal, knowledgeSnapshot: [], stale: false,
         status: 'completed', enforcement: 'approval', steps: [], response: '', artifacts: [], startedAt: message.createdAt,
       })
       if (message.role === 'user') continue
@@ -65,7 +65,7 @@ function turnsOf(session, run, transcript, approval, diff) {
   }
   if (!turns.length) {
     turns.push({
-      id: `${session.sessionId}:1`, sessionId: session.sessionId, seq: 1, prompt: run?.goal || run?.title || '', knowledgeSnapshot: [],
+      id: `${id}:1`, sessionId: id, seq: 1, prompt: session.goal || session.title, knowledgeSnapshot: [],
       stale: false, status: 'completed', enforcement: 'approval', steps: [], response: session.summary ?? '', artifacts: [], startedAt: session.updatedAt ?? Date.now(),
     })
   }
@@ -74,19 +74,26 @@ function turnsOf(session, run, transcript, approval, diff) {
   if (diff) {
     last.diffLines = parseUnifiedDiff(diff.unifiedDiff)
     last.diffComments = (diff.notes ?? []).map(n => ({ id: n.noteId ?? n.id, line: n.startLine ?? n.start_line ?? 0, text: n.body, at: n.createdAt ?? 0 }))
+    // Files after the first drop the folder they share with it: "pkg/retry/client.go & client_test.go".
+    const folder = diff.files[0]?.path.replace(/[^/]*$/, '') ?? ''
+    const sum = key => diff.files.reduce((n, f) => n + f[key], 0)
     last.artifacts.push({
-      id: diff.diffIdentity, turnId: last.id, kind: 'diff', title: diff.branch, summary: `${diff.files.length} files`,
-      sha256: diff.headSha, uri: diff.worktreePath, stats: diff.files.map(f => `+${f.additions} -${f.deletions} ${f.path}`).join(' · '), createdAt: Date.now(),
+      id: diff.diffIdentity, turnId: last.id, kind: 'diff', summary: `${diff.files.length} files`,
+      title: diff.files.map((f, i) => i && folder && f.path.startsWith(folder) ? f.path.slice(folder.length) : f.path).join(' & ') || diff.branch,
+      sha256: diff.headSha, uri: diff.worktreePath, stats: `+${sum('additions')} -${sum('deletions')}`, createdAt: Date.now(),
     })
   }
   if (approval) {
     last.permission = {
-      id: approval.approvalId, sessionId: session.sessionId, turnId: last.id, tool: approval.toolName,
+      id: approval.approvalId, sessionId: id, turnId: last.id, tool: approval.toolName,
       command: typeof approval.args?.command === 'string' ? approval.args.command : approval.title, cwd: session.cwd,
-      network: false, summary: approval.reason, options: ['once', 'session', 'reject'],
+      network: approval.args?.network, summary: approval.reason, options: ['once', 'always_allow_rule', 'reject'],
     }
   }
-  return turns
+  session.turns = turns
+  session.detailsLoaded = Boolean(transcript)
+  session.checkpoint = transcript?.workspaceCheckpoint
+  return session
 }
 
 function specView(spec) {
@@ -97,45 +104,65 @@ function specView(spec) {
   }
 }
 
-export function buildRuntimeView({ probe, harness, approvals, specs, transcripts, diffs = {}, local }) {
+export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId, assistantIds, local }) {
+  const pending = new Map(approvals.filter(a => a.status === 'pending').map(a => [a.sessionId, a]))
   const runsById = new Map((harness.runs ?? []).map(r => [r.runId, r]))
   const sessions = (harness.sessions ?? []).map(s => {
     const run = runsById.get(s.runId)
-    const status = sessionStatus(s)
-    return {
-      id: s.sessionId, runId: s.runId, title: run?.title ?? s.role, runtimeId: s.runtimeId, specId: s.agentSpecId ?? undefined,
+    const approval = pending.get(s.sessionId)
+    const status = approval ? 'blocked' : sessionStatus(s)
+    return applyExecutionDetail({
+      id: s.sessionId, runId: s.runId, title: run?.title ?? s.role, role: s.role, kind: s.kind,
+      program: s.runtimeId, runtimeId: s.agentSpecId ?? s.runtimeId, specId: s.agentSpecId ?? undefined,
+      goal: run?.goal, summary: s.summary, approval, hasLiveExec: s.hasLiveExec, turnCount: s.turns,
       episodeId: null, episodeTitle: null, originRef: run?.originRef ?? null, cwd: s.cwd,
-      ...(s.worktreePath ? { worktree: { branch: s.worktreePath.split('/').pop(), path: s.worktreePath } } : {}),
+      // Core's branch and diff stat, absent when unknown: a folder name is never shown as a branch.
+      ...(s.worktreePath ? { worktree: { path: s.worktreePath } } : {}), branch: s.branch, diffStat: s.diffStat,
       nativeSessionId: s.nativeSessionId ?? '', status, link: 'attached', ptyAttachable: false,
       origin: s.parentSessionId ? 'agent' : 'user_dock', sandbox: /rw|egress/.test(s.sandboxTier) ? 'workspace_write' : 'read_only',
       parentSessionId: s.parentSessionId ?? undefined, hubApprovalCache: [],
-      turns: turnsOf(s, run, transcripts[s.sessionId], approvals.find(a => a.sessionId === s.sessionId && a.status === 'pending'), diffs[s.sessionId]),
-      ptyLog: [], createdAt: run?.createdAt ?? 0, updatedAt: run?.updatedAt ?? 0,
+      ptyLog: [], createdAt: s.createdAt ?? run?.createdAt ?? 0, updatedAt: s.updatedAt ?? run?.updatedAt ?? 0,
       ...(status === 'done' && run?.stoppedAt ? { lastCompletedAt: run.stoppedAt } : {}),
-    }
+    })
   })
   const order = local.dock.order.local ?? []
-  const runtimes = Object.entries(probe?.runtimes ?? {})
+  const programs = Object.entries(probe?.runtimes ?? {})
     .filter(([id]) => !INFRA.has(id))
     .map(([id, p], i) => ({
       id, hostId: 'local', cli: id, preset: presetOf(id), name: id, version: p.version ?? '', binaryPath: '', channel: 'acp',
       auth: p.available === false ? 'offline' : 'ok',
       authHint: p.missingDependencies?.length ? L(`缺少：${p.missingDependencies.join('、')}`, `Missing: ${p.missingDependencies.join(', ')}`) : p.canaryDetail,
-      hasSprite: presetOf(id) !== 'custom', hidden: local.dock.hidden.includes(id),
+      hasSprite: ['codex', 'claude'].includes(presetOf(id)), hidden: local.dock.hidden.includes(id),
       order: order.includes(id) ? order.indexOf(id) : order.length + i,
-      capabilities: [], recentCwds: [...new Set(sessions.filter(s => s.runtimeId === id).map(s => s.cwd))].slice(0, 5),
+      capabilities: [], recentCwds: [...new Set(sessions.filter(s => s.program === id).map(s => s.cwd))].slice(0, 5),
     }))
+  const byProgram = new Map(programs.map(p => [p.id, p]))
+  // The sandbox provider that serves a tier, by its own name (local_seatbelt → its displayName).
+  const sandboxName = tier => Object.values(probe?.providers ?? {}).find(p => p.sandboxTiers?.includes(tier))?.displayName ?? ''
+  const runtimes = specs.filter(s => s.enabled && s.specId !== chiefSpecId && (!assistantIds || assistantIds.has(s.specId)))
+    .map((spec, i) => {
+      const program = byProgram.get(spec.runtimeId)
+      const id = spec.specId
+      const preset = presetOf(spec.avatar || spec.runtimeId)
+      return {
+        hostId: 'local', channel: 'acp', capabilities: [], auth: spec.runtimeId.startsWith('acp:') ? 'offline' : 'ok',
+        cli: spec.runtimeId, ...program, preset, hasSprite: ['codex', 'claude'].includes(preset),
+        id, specId: id, program: spec.runtimeId, name: spec.name, hidden: local.dock.hidden.includes(id),
+        binaryPath: spec.command ?? '', sandboxBackend: sandboxName(spec.sandboxTier),
+        order: order.includes(id) ? order.indexOf(id) : order.length + i,
+        recentCwds: [...new Set([spec.defaultCwd, ...sessions.filter(s => s.specId === id).map(s => s.cwd)].filter(Boolean))],
+      }
+    })
     .sort((a, b) => a.order - b.order)
   return {
     hosts: [{
       id: 'local', label: L('本机', 'This Mac'), shortLabel: L('本机', 'Local'), kind: 'local', address: '127.0.0.1', online: true,
-      latencyMs: 0, nodeVersion: '', daemon: 'supamec-core',
-      sandboxBackend: Object.entries(probe?.providers ?? {}).filter(([, v]) => v?.available).map(([k]) => k).join(', '),
+      latencyMs: 0, nodeVersion: '', daemon: t('rtui_daemon_local'),
     }],
-    runtimes,
+    programs, runtimes, discovered: probe?.programs ?? [],
     specs: specs.map(specView),
     skills: [],
-    sessions,
+    sessions, runs: harness.runs ?? [],
     recentScanHit: false,
     hubAuditLog: [],
   }

@@ -92,12 +92,6 @@ extension CoreClient {
     throw CoreError.unavailable
   }
 
-  func receipt(_ link: PersonalReceiptLink) async throws -> CoreNotice {
-    let item: CoreNotice = try await request(["api","notifications",link.id])
-    guard item.id == link.id, item.decisionId == link.decisionID else { throw CoreError.badResponse }
-    return item
-  }
-
   private func observationNumber(_ ref: String) throws -> String {
     let prefix = "observation/private/"
     guard ref.hasPrefix(prefix), let id = Int(ref.dropFirst(prefix.count)), id > 0,
@@ -220,7 +214,6 @@ public final class CoreInbox: ObservableObject {
   private var hiddenDecisions = Set<Int>()
   private var cursor: String?
   private var selectionGeneration = UUID()
-  private var receiptClick = UUID()
   private var live: LiveInbox?
 
   let ledger: LedgerReader
@@ -241,54 +234,35 @@ public final class CoreInbox: ObservableObject {
   }
   var loadedSuperAgent: SuperAgentStore? { _superAgent }
   public var coreURLString: String { api.baseURL.absoluteString }
-  public func resetSuperAgentToNormal() {
-    if let sa = _superAgent, sa.route != .normal {
-      sa.route = .normal
+  public init(client: CoreClient, superAgent: SuperAgentStore? = nil) {
+    api = client
+    ledger = LedgerReader(client)
+    _superAgent = superAgent
+    superAgent?.voice.onCancelledOobSSE = { [weak self] event in
+      await self?.desk.handleCancelledOobSSE(dataString: event)
     }
   }
-  public init(client: CoreClient) { api = client; ledger = LedgerReader(client) }
 
   public func refresh() async {
     if let live { await live.refresh() } else { await load(append: false) }
   }
 
-  public func startLive(defaults: UserDefaults, onReceipt: @escaping @MainActor (PersonalReceiptLink) async throws -> Void) {
+  public func startLive(defaults: UserDefaults) {
     guard live == nil else { return }
-    let sync = LiveInbox(inbox: self, defaults: defaults, onReceipt: onReceipt)
+    let sync = LiveInbox(inbox: self, defaults: defaults)
     live = sync
     sync.start()
   }
 
-  public func stopLive() { receiptClick = UUID(); live?.stop(); live = nil }
-
-  // Called only after the owning workspace has validated the notification namespace.
-  public func openReceipt(_ link: PersonalReceiptLink, navigate: @MainActor () -> Bool) async -> Bool {
-    let ticket = selectionGeneration, click = UUID()
-    receiptClick = click
-    do {
-      let item = try await api.receipt(link)
-      let detail = try await api.decision(for: item)
-      guard ticket == selectionGeneration, click == receiptClick, !Task.isCancelled else { return false }
-      try verifyOwner([detail.owner])
-      guard navigate() else { return false }
-      clearSelection()
-      if !notices.contains(item) { notices.insert(item, at: 0) }
-      selected = item
-      decision = detail
-      return true
-    } catch {
-      guard ticket == selectionGeneration, click == receiptClick else { return false }
-      if let reason = error as? CoreError {
-        if reason == .forbidden || reason == .identityChanged { clearInbox(reason.localizedDescription) }
-        if reason == .missing {
-          visibilityGeneration = UUID()
-          notices.removeAll { $0.id == link.id }
-          if selected?.id == link.id { clearSelection(reason.localizedDescription) }
-        }
-      }
-      return false
-    }
+  public func closeSessionWorkspace() {
+    guard let store = loadedSuperAgent else { return }
+    store.voice.onSessionAlert = nil
+    store.voice.stopCoreEvents()
+    store.harness.stopHarnessEventStream()
+    store.navigation.clear()
   }
+
+  public func stopLive() { live?.stop(); live = nil }
 
   func applyLive(_ rows: [CoreNotice], issues: [SourceIssue], replace: Bool) throws {
     try verifyOwner(rows.compactMap(\.owner))

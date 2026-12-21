@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import type { SituationLoops } from '../../proactivity/loop-ledger/situations.ts'
 import type { ClueIndex } from './clue-index.ts'
 
 export interface ClueSummary {
@@ -23,14 +24,17 @@ export interface ClueDetail extends ClueSummary {
 export class ClueView {
   private readonly db: DatabaseSync
   private readonly index: ClueIndex
+  private readonly loops: SituationLoops
 
-  constructor(db: DatabaseSync, index: ClueIndex) {
+  constructor(db: DatabaseSync, index: ClueIndex, loops: SituationLoops) {
     this.db = db
     this.index = index
+    this.loops = loops
   }
 
   list(owner: string, opts: { limit?: number, includeResolved?: boolean } = {}): ClueSummary[] {
-    const lifecycles = opts.includeResolved ? ['emerging', 'active', 'blocked', 'resolved'] : ['emerging', 'active', 'blocked']
+    // Provisional observations keep their evidence, but enter the canvas only after an authorized finding.
+    const lifecycles = opts.includeResolved ? ['active', 'blocked', 'resolved'] : ['active', 'blocked']
     const rows = this.db.prepare(`SELECT situation_id FROM situations WHERE owner=? AND lifecycle IN (${lifecycles.map(() => '?').join(',')})
         ORDER BY last_activity_at DESC LIMIT ?`).all(owner, ...lifecycles, Math.min(200, Math.max(1, opts.limit ?? 50))) as Array<{ situation_id: string }>
     return rows.map(r => this.summary(owner, r.situation_id)).filter((c): c is ClueSummary => c !== null)
@@ -69,10 +73,9 @@ export class ClueView {
     const anchors = (this.db.prepare(`SELECT DISTINCT anchor FROM clue_anchors WHERE owner=? AND node=? AND anchor NOT LIKE 'thread:%'
         AND anchor NOT IN (SELECT anchor FROM clue_anchor_hubs WHERE owner=?) LIMIT 12`).all(owner, node, owner) as Array<{ anchor: string }>)
       .map(r => r.anchor)
-    const openLoops = (this.db.prepare(`SELECT loop_id, title, state, direction FROM situation_loops WHERE owner=? AND situation_id=?
-        AND state IN ('pending_me','waiting_other','peer_claimed','answered_unverified') ORDER BY updated_at DESC LIMIT 10`)
-      .all(owner, id) as Array<{ loop_id: string, title: string, state: string, direction: string }>)
-      .map(l => ({ loopId: l.loop_id, title: l.title, state: l.state, direction: l.direction }))
+    const openLoops = this.loops.listLoops(owner, {
+      situationId: id, states: ['pending_me', 'waiting_other', 'peer_claimed', 'answered_unverified'],
+    }).slice(0, 10).map(({ loopId, title, state, direction }) => ({ loopId, title, state, direction }))
     const edges = this.db.prepare(`SELECT src_node, dst_node, relation_kind FROM situation_edges WHERE owner=? AND (src_node=? OR dst_node=?)
         AND relation_kind IN ('BLOCKS','FOLLOWS') AND t_expired_at IS NULL LIMIT 20`).all(owner, node, node) as
       Array<{ src_node: string, dst_node: string, relation_kind: 'BLOCKS' | 'FOLLOWS' }>

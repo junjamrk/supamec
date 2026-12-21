@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { readBrainFile } from '../../knowledge/memfs-guards.ts'
+import { isScopedPage } from '../../knowledge/scope.ts'
+import { sessionMemory } from '../../sessions/memory.ts'
 import { join } from 'node:path'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import { normalizeTrajectoryPatternSlug } from '../../knowledge/ace-curator.ts'
 import { normalizeLearningSignal } from '../../knowledge/signals.ts'
 import { UnifiedToolPlane, type RegisteredTool, type ToolExecutionContext } from '../../tools/registry.ts'
-import { resolveEffectiveMemoryScope } from '../agent-spec.ts'
+import { resolveEffectiveMemoryScope, type WorkspacePermission } from '../agent-spec.ts'
 import { resolveToolReplayPolicy, type HarnessLoopTool } from '../agent-loop.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import type { MailboxRouter } from '../mailbox.ts'
@@ -87,34 +89,8 @@ export function emitLearningSignal(core: HarnessCoreState, rawSignal: Record<str
 }
 
 export function readWorkMemFsFile(core: Pick<HarnessCoreState, 'memoryRouter' | 'workBrainDir'>, relPath: string): string | null {
-  const router = core.memoryRouter as
-    | {
-        dualBrain?: {
-          memfs?: {
-            readFile?: (brain: 'work' | 'private', filePath: string) => string | null
-            read?: (brain: 'work' | 'private', filePath: string) => string | null
-          }
-        }
-      }
-    | undefined
-  const fromMemfs =
-    router?.dualBrain?.memfs?.readFile?.('work', relPath) ??
-    router?.dualBrain?.memfs?.read?.('work', relPath)
-  if (typeof fromMemfs === 'string' && fromMemfs.trim()) {
-    return fromMemfs.trim()
-  }
-  if (core.workBrainDir) {
-    const candidate = join(core.workBrainDir, relPath)
-    if (existsSync(candidate)) {
-      try {
-        const text = readFileSync(candidate, 'utf8').trim()
-        if (text) return text
-      } catch {
-        // ignore unreadable optional file
-      }
-    }
-  }
-  return null
+  if (core.memoryRouter) return core.memoryRouter.dualBrain?.memfs?.readFile?.('work', relPath)?.trim() || null
+  return core.workBrainDir ? readBrainFile(core.workBrainDir, join(core.workBrainDir, relPath))?.trim() || null : null
 }
 
 export interface SessionStylePlaybookState {
@@ -139,18 +115,7 @@ export function readEffectiveStylePlaybook(
 ): string {
   const workBody = sanitizeStylePlaybookBody(readWorkMemFsFile(core, 'system/style-playbook.md'))
   if (!opts.allowPrivateBrain) return workBody
-  const router = core.memoryRouter as
-    | {
-        dualBrain?: {
-          memfs?: {
-            readFile?: (brain: 'work' | 'private', filePath: string) => string | null
-          }
-        }
-      }
-    | undefined
-  const privBody = sanitizeStylePlaybookBody(
-    router?.dualBrain?.memfs?.readFile?.('private', 'system/style-playbook.md') ?? null,
-  )
+  const privBody = sanitizeStylePlaybookBody(core.memoryRouter?.dualBrain?.memfs?.readFile?.('private', 'system/style-playbook.md'))
   if (!privBody) return workBody
   if (!workBody) return privBody
   const seen = new Set<string>()
@@ -233,6 +198,17 @@ export async function buildMemoryScopePrompt(
   isExternal: boolean,
   existingSystemPrompt?: string,
 ): Promise<string> {
+  const { scope } = resolveEffectiveMemoryScope(spec?.memoryScope, { isExternal })
+  if (scope === 'none') return ''
+  if (scope === 'run') {
+    const boardText = core.store.readBoardMessages(run.runId, { limit: 8 })
+      .filter(m => (!isExternal && session.maxSensitivity === 'l4') || (!m.taintTags.includes('l4') && !m.taintTags.includes('kb:private')))
+      .map(m => `- [${m.topic}] (${m.fromSessionId}): ${m.body.slice(0, 240)}`).join('\n')
+    return boardText ? `<run_board_memory runId="${run.runId}">\n${boardText.slice(0, 2_000)}\n</run_board_memory>` : ''
+  }
+  const access = sessionMemory(core.store, { owner: run.owner, runId: run.runId, sessionId: session.sessionId })
+  if (!access) return ''
+  const { focus, projectSlug } = access
   const styleMap = core.sessionStyles
   const styleState = styleMap.get(session.sessionId)
   const launchedDirectly = styleState?.launchedDirectlyBySpawner === true
@@ -258,11 +234,6 @@ export async function buildMemoryScopePrompt(
     }
   }
 
-  const { scope, projectSlug } = resolveEffectiveMemoryScope(spec?.memoryScope, { isExternal })
-  if (scope === 'none') {
-    return sections.join('\n\n')
-  }
-
   const workRules = readWorkMemFsFile(core, 'system/work-rules.md')
   if (workRules) {
     sections.push(`<work_rules>\n${workRules.slice(0, 2_000)}\n</work_rules>`)
@@ -273,37 +244,17 @@ export async function buildMemoryScopePrompt(
     if (activeCtx) {
       sections.push(`<active_context>\n${activeCtx.slice(0, 2_000)}\n</active_context>`)
     }
-  } else if (scope === 'run') {
-    const boardMsgs = core.store.readBoardMessages(run.runId, { limit: 8 })
-      .filter((m) => {
-        if (isExternal || session.maxSensitivity === 'normal') {
-          return !m.taintTags.includes('l4') && !m.taintTags.includes('kb:private')
-        }
-        return true
-      })
-    if (boardMsgs.length > 0) {
-      const boardText = boardMsgs
-        .map((m) => `- [${m.topic}] (${m.fromSessionId}): ${m.body.slice(0, 240)}`)
-        .join('\n')
-      sections.push(`<run_board_memory runId="${run.runId}">\n${boardText.slice(0, 2_000)}\n</run_board_memory>`)
-    }
   }
 
   const router = core.memoryRouter
   if (router) {
-    const effectiveSensitivity = isExternal
-      ? ('normal' as const)
-      : session.maxSensitivity === 'l4'
-        ? ('l4' as const)
-        : session.maxSensitivity === 'unknown'
-          ? ('unknown' as const)
-          : ('normal' as const)
+    const effectiveSensitivity = !isExternal && access.allowPrivate ? 'l4' : 'normal'
     const caller = isExternal ? ('external' as const) : ('owner' as const)
     try {
       if (scope === 'owner' && typeof router.assemblePromptContext === 'function') {
         const assembled = await router.assemblePromptContext({
           query: prompt,
-          owner: run.owner,
+          owner: run.owner, focus,
           caller,
           maxSensitivity: effectiveSensitivity,
           maxTokens: 1_200,
@@ -313,23 +264,21 @@ export async function buildMemoryScopePrompt(
           ? stripStylePlaybookFromMemoryText(rawText)
           : deduplicateStylePlaybookBlocks(rawText)
         if (text) {
-          sections.push(`<scoped_memory scope="owner">\n${text.slice(0, 3_000)}\n</scoped_memory>`)
+          sections.push(`<scoped_memory scope="owner">\n${text}\n</scoped_memory>`)
         }
       } else if (typeof router.retrieve === 'function') {
         const retrieved = await router.retrieve({
           query: prompt,
-          owner: run.owner,
+          owner: run.owner, focus,
           caller,
           maxSensitivity: effectiveSensitivity,
           brains: ['work'],
           ...(projectSlug ? { appliesTo: [projectSlug] } : {}),
           limit: 6,
         })
-        const items = [
-          ...(retrieved?.sections ?? []).map(
-            (s) => `- [${s.slug}${s.sectionTitle ? ` / ${s.sectionTitle}` : ''}] ${s.sectionContent.slice(0, 300)}`,
-          ),
-        ]
+        const items = retrieved.sections.map(s => isScopedPage(s.slug)
+          ? `- ${s.sectionContent}`
+          : `- [${s.slug}${s.sectionTitle ? ` / ${s.sectionTitle}` : ''}] ${s.sectionContent.slice(0, 300)}`)
         if (items.length > 0) {
           sections.push(`<scoped_memory scope="${projectSlug ? `project:${projectSlug}` : scope}">\n${items.join('\n').slice(0, 3_000)}\n</scoped_memory>`)
         }
@@ -342,22 +291,43 @@ export async function buildMemoryScopePrompt(
   return sections.join('\n\n')
 }
 
+function isReadOnlySession(core: HarnessCoreState, session: HarnessSession): boolean {
+  return session.desiredPermission === 'read_only' || core.sessionToolsDeny.get(session.sessionId)?.has('__READ_ONLY__') === true
+}
+
+function sessionRegistryTools(
+  core: HarnessCoreState,
+  session: HarnessSession,
+  spec: AgentSpec | null,
+  readOnlyOnly: boolean,
+): RegisteredTool[] {
+  if (core.toolRegistry instanceof UnifiedToolPlane) {
+    return core.toolRegistry.selectForSession({
+      tools: spec?.tools,
+      toolsDeny: spec?.toolsDeny,
+      maxSensitivity: session.maxSensitivity,
+      sessionKind: session.kind,
+      role: session.role,
+      readOnlyOnly,
+    })
+  }
+  return core.toolRegistry?.list(readOnlyOnly ? { readOnly: true } : undefined) ?? []
+}
+
 export function computeExternalAllowedTools(
   core: HarnessCoreState,
   session: HarnessSession,
   spec: AgentSpec | null,
+  acpPermission?: WorkspacePermission,
 ): string[] {
   if (spec?.toolsDeny?.includes('*')) {
     return []
   }
-  const candidateNames = core.toolRegistry
-    ? core.toolRegistry.list().map((t) => t.name)
-    : null
-  if (candidateNames && candidateNames.length > 0) {
-    if (spec && ((spec.tools.length > 0 && !spec.tools.includes('*')) || (spec.toolsDeny?.length ?? 0) > 0)) {
-      return [...core.resolveSessionAllowedTools(session, candidateNames)]
-    }
-    return ['*']
+  const restricted = spec && ((spec.tools.length > 0 && !spec.tools.includes('*')) || (spec.toolsDeny?.length ?? 0) > 0)
+  const readOnly = acpPermission === 'read_only' || isReadOnlySession(core, session)
+  if (readOnly || core.sessionToolsDeny.has(session.sessionId) || (core.toolRegistry && (restricted || acpPermission !== undefined))) {
+    const candidates = sessionRegistryTools(core, session, spec, readOnly).map(t => t.name)
+    return [...core.resolveSessionAllowedTools(session, candidates)]
   }
   if (spec && spec.tools.length > 0 && !spec.tools.includes('*')) {
     const denySet = new Set(spec.toolsDeny ?? [])
@@ -372,25 +342,14 @@ export function projectInternalLoopTools(
   run: HarnessRun,
   sessionSpec: AgentSpec | null,
 ): { loopTools: HarnessLoopTool[]; allowedToolNames: Set<string> } {
-  const baseLoopTools = core.defaultLoopTools ? core.defaultLoopTools(session, run) : []
+  const readOnly = isReadOnlySession(core, session)
+  const baseLoopTools = (core.defaultLoopTools?.(session, run) ?? [])
+    .filter(t => !readOnly || core.toolRegistry?.get(t.name)?.readOnly !== false)
   const baseToolNames = new Set(baseLoopTools.map((t) => t.name))
   const projectedRegistryTools: HarnessLoopTool[] = []
   if (core.toolRegistry) {
-    const registryEntries: RegisteredTool[] =
-      core.toolRegistry instanceof UnifiedToolPlane
-        ? core.toolRegistry.selectForSession({
-            tools: sessionSpec?.tools,
-            toolsDeny: sessionSpec?.toolsDeny,
-            maxSensitivity: session.maxSensitivity,
-            sessionKind: session.kind,
-            role: session.role,
-          })
-        : core.toolRegistry.list()
-    const denySet = core.sessionToolsDeny.get(session.sessionId)
-    const isReadOnlySession = denySet?.has('__READ_ONLY__') === true
-    for (const regTool of registryEntries) {
+    for (const regTool of sessionRegistryTools(core, session, sessionSpec, readOnly)) {
       if (baseToolNames.has(regTool.name)) continue
-      if (isReadOnlySession && !regTool.readOnly) continue
       const schemaObj = zodToJsonSchema(regTool.inputSchema, {
         name: regTool.name,
         $refStrategy: 'none',
@@ -440,7 +399,7 @@ export function projectInternalLoopTools(
   }
   const mcpSpecTools =
     core.mcpClientHub && sessionSpec
-      ? core.mcpClientHub.toLoopTools(core.mcpClientHub.forAgentSpec(sessionSpec))
+      ? core.mcpClientHub.toLoopTools(core.mcpClientHub.forAgentSpec(sessionSpec).filter(t => !readOnly || t.readOnly))
       : []
   const combinedByName = new Map<string, HarnessLoopTool>()
   for (const tool of [...baseLoopTools, ...projectedRegistryTools, ...mcpSpecTools]) {

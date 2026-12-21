@@ -1,6 +1,4 @@
 import { detectL4OrSecretLeak } from '../memfs.ts'
-import type { ChatModelPort } from '../../ports.ts'
-import { estimateTokens } from '../../model/tokens.ts'
 import { computeLexicalJaccard } from './signals-and-delta.ts'
 
 export type ContrastiveRuleCategory =
@@ -353,69 +351,4 @@ export function compileContrastivePreferenceSync(params: {
   }
 
   return rules.filter(r => validateProposedRuleQuality(r.ruleText).valid)
-}
-
-export async function compileContrastivePreference(params: {
-  originalText: string
-  editedText: string
-  scopeKey: string
-  modelPort?: ChatModelPort
-  gateEvaluation?: Omit<NonRegressingRuleGateInput, 'ruleText'>
-}): Promise<CompiledContrastiveRule[]> {
-  const syncRules = compileContrastivePreferenceSync(params).filter((rule) =>
-    params.gateEvaluation
-      ? evaluateNonRegressingRuleGate({ ...params.gateEvaluation, ruleText: rule.ruleText }).admitted
-      : true,
-  )
-  if (!params.modelPort) return syncRules
-
-  const orig = params.originalText.trim().slice(0, 600)
-  const edit = params.editedText.trim().slice(0, 600)
-  if (!orig || !edit || orig === edit || detectL4OrSecretLeak(edit).leaked) return syncRules
-
-  const promptPayload = JSON.stringify({ scopeKey: params.scopeKey, before: orig, after: edit })
-  try {
-    const resp = await params.modelPort.turn({
-      instructions:
-        'Compare before vs after user draft edit. If generalizable within scopeKey (not a one-off date/ID swap), return strict JSON: {"generalizable":true,"category":"business_policy"|"engineering_standard"|"tone_and_structure"|"disclosure_redaction","ruleText":"...","addedMarkers":["..."],"removedMarkers":["..."]} else {"generalizable":false}.',
-      messages: [{ role: 'user', content: promptPayload }],
-      tools: [],
-      sensitivity: 'normal',
-      timeoutMs: 4_000,
-    })
-    const b0 = resp.text.indexOf('{')
-    const b1 = resp.text.lastIndexOf('}')
-    if (b0 !== -1 && b1 > b0) {
-      const parsed = JSON.parse(resp.text.slice(b0, b1 + 1)) as {
-        generalizable?: boolean
-        category?: ContrastiveRuleCategory
-        ruleText?: string
-        addedMarkers?: string[]
-        removedMarkers?: string[]
-      }
-      if (parsed.generalizable && typeof parsed.ruleText === 'string' && parsed.ruleText.trim()) {
-        const candidateRuleText = parsed.ruleText.trim().slice(0, 220)
-        const quality = validateProposedRuleQuality(candidateRuleText)
-        const gateOk = params.gateEvaluation
-          ? evaluateNonRegressingRuleGate({ ...params.gateEvaluation, ruleText: candidateRuleText }).admitted
-          : true
-        if (quality.valid && gateOk) {
-          return [
-            {
-              generalizable: true,
-              category: parsed.category ?? 'business_policy',
-              scopeKey: params.scopeKey,
-              ruleText: quality.normalizedText,
-              addedMarkers: Array.isArray(parsed.addedMarkers) ? parsed.addedMarkers.slice(0, 4) : [],
-              removedMarkers: Array.isArray(parsed.removedMarkers) ? parsed.removedMarkers.slice(0, 4) : [],
-              tokensUsed: resp.usage?.totalTokens ?? estimateTokens(promptPayload) + estimateTokens(resp.text),
-            },
-          ]
-        }
-      }
-    }
-  } catch {
-    // Fallback to deterministic contrastive compiler
-  }
-  return syncRules
 }

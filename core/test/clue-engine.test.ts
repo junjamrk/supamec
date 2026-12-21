@@ -3,7 +3,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { anchorsFromRefs, extractAnchors, isStaticHub, normalizeUrl } from '../perception/clues/anchors.ts'
 import { consolidateClues } from '../perception/clues/consolidation.ts'
-import { classifyAnchors, ClueLinker, episodeAnchors } from '../perception/clues/linker.ts'
+import { ClueIndex } from '../perception/clues/clue-index.ts'
+import { ClueView } from '../perception/clues/view.ts'
+import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
+import { ClueLinker, episodeAnchors } from '../perception/clues/linker.ts'
 import type { EpisodeRecord } from '../perception/types.ts'
 import { migrate } from '../storage/migrate.ts'
 import { MIGRATIONS } from '../storage/migrations/index.ts'
@@ -26,6 +29,27 @@ function episode(id: string, text: string, stream = 's1', ts = 1_000, extra: Par
 function situation(d: DatabaseSync, id: string, ts: number) {
   d.prepare('INSERT INTO situations(situation_id, owner, title, first_seen_at, last_activity_at) VALUES (?,?,?,?,?)').run(id, 'me', id, ts, ts)
 }
+
+it('lists only the open loops of this owner and clue, with the same state as the ledger', () => {
+  const d = db()
+  try {
+    situation(d, 'sitA', 1_000)
+    const loops = new UnifiedLoopLedger(d).situations
+    const view = new ClueView(d, new ClueIndex(d), loops)
+    const insert = (key: string, owner: string, situationId: string, state: 'waiting_other' | 'done') => loops.upsertLoop({
+      owner, situationId, dedupeKey: key, state, streamId: 's1', audienceScope: 'group:s1',
+      direction: 'waiting_on', title: key, sourceQuote: 'private', sourceRef: key, timestampMs: 1_100,
+    })
+    const { loopId } = insert('report', 'me', 'sitA', 'waiting_other')
+    insert('closed', 'me', 'sitA', 'done')
+    insert('other', 'me', 'sitB', 'waiting_other')
+    insert('foreign', 'peer', 'sitA', 'waiting_other')
+    const expected = [{ loopId, title: 'report', state: 'waiting_other', direction: 'waiting_on' }]
+    assert.deepEqual(view.list('me')[0]?.openLoops, expected)
+    assert.deepEqual(view.detail('me', 'sitA')?.openLoops, expected)
+    assert.equal(view.detail('peer', 'sitA'), null)
+  } finally { d.close() }
+})
 
 describe('hard anchors', () => {
   it('extracts issues, PRs, commits, tickets and message ids and normalizes links', () => {
@@ -50,7 +74,10 @@ describe('hard anchors', () => {
   })
 
   it('separates blockers and predecessors from identity anchors', () => {
-    const r = classifyAnchors('Working on OPS-1, blocked by OPS-2; follow-up to acme/app#9')
+    const sentence = 'Working on OPS-1, blocked by OPS-2; follow-up to acme/app#9'
+    const guessed = episodeAnchors([{ text: sentence }])
+    assert.deepEqual(guessed, { identity: [], blocks: [], follows: [], threads: [] })
+    const r = { identity: anchorsFromRefs(['OPS-1']), blocks: anchorsFromRefs(['OPS-2']), follows: anchorsFromRefs(['acme/app#9']) }
     assert.deepEqual(r.identity, ['ticket:OPS-1'])
     assert.deepEqual(r.blocks, ['ticket:OPS-2'])
     assert.deepEqual(r.follows, ['gh:acme/app#9'])
@@ -67,7 +94,9 @@ describe('clue linker', () => {
     linker.commitEpisode(episode('b', 'unrelated OPS-5', 's3', 2_000), 'sitB', [])
     const found = linker.resolve(episode('c', 'is OPS-9 done?', 's2', 3_000))
     assert.equal(found?.situationId, 'sitA')
-    linker.commitEpisode(episode('d', 'OPS-9 is blocked by OPS-5', 's2', 4_000), 'sitA', [])
+    linker.commitEpisode(episode('d', 'OPS-9 is blocked by OPS-5', 's2', 4_000, {
+      anchors: { identity: ['ticket:OPS-9'], blocks: ['ticket:OPS-5'], follows: [], threads: [] },
+    }), 'sitA', [])
     const edge = d.prepare(`SELECT src_node, dst_node FROM situation_edges WHERE relation_kind='BLOCKS'`).get() as { src_node: string, dst_node: string }
     assert.deepEqual({ ...edge }, { src_node: 'sit:sitA', dst_node: 'sit:sitB' })
   })
@@ -79,7 +108,11 @@ describe('clue linker', () => {
     linker.commitEpisode(episode('a', 'OPS-1 rollout'), 'sitA', [])
     situation(d, 'sitB', 2_000)
     linker.commitEpisode(episode('b', 'acme/app#7 review', 's2', 2_000), 'sitB', [])
-    const bridge = episode('c', 'acme/app#7 implements OPS-1', 's3', 3_000)
+    const body = 'acme/app#7 implements OPS-1'
+    assert.equal(linker.resolve(episode('c', body, 's3', 3_000)), null)
+    const bridge = episode('c', body, 's3', 3_000, {
+      anchors: { identity: anchorsFromRefs(['acme/app#7', 'OPS-1']), blocks: [], follows: [], threads: [] },
+    })
     const found = linker.resolve(bridge)!
     assert.equal(found.situationId, 'sitA')
     assert.deepEqual(found.merge, ['sitB'])

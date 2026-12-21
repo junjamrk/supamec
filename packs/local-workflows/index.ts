@@ -50,12 +50,12 @@ function decode(body:string) {
 }
 
 export const prepareLocalWorkflow:PrepareLocalWorkflow=async ({owner,grant,signal,inputDir,active})=>{
-  const {workflow,agents,learning,acceptance}=grant.manifest
+  const {workflow,assistants,learning,acceptance}=grant.manifest
   const capability=workflow?.capability
-  const [first,second]=agents
+  const [first,second]=assistants
   if (capability!=='ci-repair' && capability!=='commitment-audit' ||
       first?.id!=='propose' || second?.id!=='review' || second.route!=='review' ||
-      second.after?.length!==1 || second.after[0]!=='propose' || agents.length!==2 ||
+      second.after?.length!==1 || second.after[0]!=='propose' || assistants.length!==2 ||
       acceptance?.agent!=='propose' || acceptance.field!=='verified' ||
       learning?.feature!=='category' || learning.fallback!=='review' ||
       learning.allowed.length!==2 || !learning.allowed.includes('direct')) {

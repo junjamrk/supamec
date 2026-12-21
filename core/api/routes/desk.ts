@@ -26,6 +26,7 @@ import {
   type SuperAgentApiDeps,
 } from '../context.ts'
 import { hostTimeZone } from '../../clock.ts'
+import { latestReadingBrief, ownerDigest } from '../../reading/brief.ts'
 
 function readFunnel(deps: SuperAgentApiDeps, owner: string, now: Date, nowMs: number) {
   if (deps.ledger) {
@@ -107,7 +108,7 @@ export async function handleWebhookRoute(
         return true
       }
     }
-    const outcome = deps.onWebhookEvent ? await deps.onWebhookEvent(packId, payload, req.headers) : undefined
+    const outcome = deps.onWebhookEvent ? await deps.onWebhookEvent(packId, payload, req.headers, verified.bodyHash!) : undefined
     reply(res, receiveWebhook, {
       ok: true,
       pack_id: packId,
@@ -391,6 +392,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       const timeZone = url.searchParams.get('tz') || deps.timeZone
       const { funnel } = readFunnel(deps, owner, now, nowMs)
       const graded = buildGradedDigest(deps.store, owner, now, funnel, { slot, timeZone })
+      const reading = latestReadingBrief(deps, owner, nowMs)
       if (deps.briefingService) {
         const emitted = deps.briefingService.emit({
           store: deps.store,
@@ -402,10 +404,10 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
           timeZone: timeZone ?? hostTimeZone(),
           attentionEngine: deps.attentionEngine,
         })
-        reply(res, getLatestDigest, { ...graded, unified_briefing: emitted.briefing })
+        reply(res, getLatestDigest, ownerDigest(graded, reading, emitted.briefing))
         return true
       }
-      reply(res, getLatestDigest, graded)
+      reply(res, getLatestDigest, ownerDigest(graded, reading))
       return true
     }
     respond(res, 404, { error: 'Not found' })
@@ -416,6 +418,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     const formatPackSummary = (pack: ScenarioPack, enabled: boolean) => ({
       id: pack.id,
       displayName: pack.displayName,
+      trust: pack.manifest?.trust ?? 'trusted-worker' as const,
       version: pack.version,
       description: pack.description,
       enabled,

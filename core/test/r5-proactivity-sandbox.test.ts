@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -262,7 +263,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     const hookBus = new HookBus()
     const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: () => nowMs })
     const openLoops = new OpenLoopsEngine(store.rawDb, { packKv: store.packKv, nowMs: () => nowMs })
-    const voiceService = new VoicePackService({ dualBrain, store, loopLedger: openLoops, nowMs: () => nowMs })
+    const voiceService = new VoicePackService({ getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe', 'owed_to_me'] }), dualBrain, store, loopLedger: openLoops, nowMs: () => nowMs })
     const workspaceSensor = new ActiveWorkspaceSensor({ hookBus })
     store.context.services.workspaceSensor = workspaceSensor
 
@@ -523,7 +524,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store, nowMs: () => nowMs })
     t.after(() => dualBrain.close())
     const ledger = new UnifiedLoopLedger(store.rawDb, { packKv: store.packKv, nowMs: () => nowMs })
-    const voice = new VoicePackService({ dualBrain, store, loopLedger: ledger, nowMs: () => nowMs })
+    const voice = new VoicePackService({ getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe', 'owed_to_me'] }), dualBrain, store, loopLedger: ledger, nowMs: () => nowMs })
 
     // 1. Voice dual-track (self vs remote): remote waiting_for commitment must become waiting_other, not pending_me
     await voice.ingestStreamChunk({

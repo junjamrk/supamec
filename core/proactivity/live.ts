@@ -22,18 +22,6 @@ export interface ProactiveNotificationRecord {
   deliveredMacOs: boolean
 }
 
-const OSASCRIPT_NOTIFY = [
-  'on run argv',
-  'display notification (item 2 of argv) with title (item 1 of argv)',
-  'end run',
-].join('\n')
-
-const OSASCRIPT_NOTIFY_WITH_SUBTITLE = [
-  'on run argv',
-  'display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)',
-  'end run',
-].join('\n')
-
 export function sanitizeNotificationText(raw: string): string {
   const cleaned = raw
     .replace(/[\r\n\t]+/gu, ' ')
@@ -42,7 +30,8 @@ export function sanitizeNotificationText(raw: string): string {
   return [...cleaned].slice(0, 240).join('')
 }
 
-export type MacOsNotifier = (title: string, body: string, subtitle?: string) => void
+// An embedded host may acknowledge a delivery. A queued request alone is not confirmation.
+export type MacOsNotifier = (title: string, body: string, subtitle?: string) => unknown
 
 export function isHeadlessOrNonDarwin(): boolean {
   return process.platform !== 'darwin' || readMecEnv(process.env, 'MEC_HEADLESS') === '1'
@@ -54,26 +43,6 @@ export function isImOrSupaMecApp(frontApp?: string, patterns: readonly RegExp[] 
   if (isLegacyProductWindowTitle(trimmed)) return true
   if (/\b(?:supamec|slack|discord|telegram|wechat|messages|mail)\b|微信/iu.test(trimmed)) return true
   return patterns.some((re) => re.test(trimmed))
-}
-
-export function createMacOsNotifier(): MacOsNotifier {
-  return (title, body, subtitle) => {
-    if (isHeadlessOrNonDarwin()) return
-    const safeTitle = sanitizeNotificationText(title)
-    const safeBody = sanitizeNotificationText(body)
-    const safeSub = subtitle ? sanitizeNotificationText(subtitle) : ''
-    const args = safeSub
-      ? ['-e', OSASCRIPT_NOTIFY_WITH_SUBTITLE, safeTitle, safeBody, safeSub]
-      : ['-e', OSASCRIPT_NOTIFY, safeTitle, safeBody]
-    try {
-      const child = execFile('/usr/bin/osascript', args, { timeout: 3_000 }, () => {
-        // Notification failure must never crash daemon ingestion.
-      })
-      child.unref?.()
-    } catch {
-      // Never throw synchronously inside connector ingestion callbacks.
-    }
-  }
 }
 
 export interface FrontAppTracker {
@@ -208,22 +177,20 @@ export class ProactiveDecisionDispatcher {
     onRecord?: (record: ProactiveNotificationRecord) => void
   } = {}) {
     this.maxRecords = Math.max(10, options.maxRecords ?? 200)
-    this.notifyMacOs = options.macosNotifications
-      ? (options.notifier ?? createMacOsNotifier())
-      : null
+    this.notifyMacOs = options.macosNotifications && options.notifier ? options.notifier : null
     this.onRecord = options.onRecord
   }
 
   handle(
     decision: ProactiveDecision,
-    context: { kind: 'candidate' | 'receipt', ref: string, title: string },
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, alert?: 'waiting' | 'deadline' },
     at = Date.now(),
   ): ProactiveNotificationRecord {
     let deliveredMacOs = false
-    if (decision.action === 'notify_now' && this.notifyMacOs) {
-      const subtitle = decision.burstCount > 1 ? `已合并 ${decision.burstCount} 条` : undefined
-      this.notifyMacOs('SupaMec', context.title, subtitle)
-      deliveredMacOs = true
+    if (context.alert && context.kind === 'candidate' && decision.action === 'notify_now' &&
+        decision.attention?.delivery === 'mac' && this.notifyMacOs) {
+      const body = context.alert === 'waiting' ? 'Someone is waiting for your reply' : 'A deadline is at risk'
+      try { deliveredMacOs = this.notifyMacOs('SupaMec', body) === true } catch { deliveredMacOs = false }
     }
     const record: ProactiveNotificationRecord = {
       at,

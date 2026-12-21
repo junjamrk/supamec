@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { defineRoute } from '../contract.ts'
 import { provenanceSchema } from '../context.ts'
+import { document } from './brain.contract.ts'
 import {
   apiDreamTriggerKindSchema,
   apiSensitivitySchema,
@@ -33,22 +34,6 @@ export const memoryRecordSchema = z.object({
   updatedAt: z.number(),
   brain: brainKindSchema.optional(),
   sensitivity: apiSensitivitySchema.optional(),
-})
-
-/** A memory change awaiting the owner's decision. */
-export const reviewLearningSchema = z.object({
-  id: z.string(),
-  owner: z.string(),
-  section: memorySectionSchema,
-  project: z.string(),
-  key: z.string(),
-  proposedValue: z.string(),
-  reason: z.string(),
-  sourceRef: z.string(),
-  origin: z.enum(['owner_local', 'im_inferred', 'agent_inferred', 'system_observation']),
-  status: z.enum(['pending', 'accepted', 'note_only', 'dismissed']),
-  createdAt: z.number(),
-  decidedAt: z.number().nullable(),
 })
 
 const claimProvenance = z.object({
@@ -250,7 +235,11 @@ const memorySearchResponse = z.object({
 })
 
 export const memoryWriteAppliedSchema = z.object({ applied: z.literal(true), record: memoryRecordSchema })
-export const memoryWriteQueuedSchema = z.object({ applied: z.literal(false), proposal: reviewLearningSchema })
+/**
+ * An assistant's write, kept as that assistant's own note. It never reaches the owner's memory;
+ * the owner sees and removes it from the assistant's setup.
+ */
+export const memoryWriteQueuedSchema = z.object({ applied: z.literal(false), note: document.extend({ specId: z.string() }) })
 
 export const claimReconcileResultSchema = z.object({
   action: z.enum(['ADD', 'SUPERSEDE', 'REINFORCE', 'END', 'CONTEST', 'NOOP']),
@@ -292,7 +281,7 @@ export const listMemory = defineRoute({
 })
 
 export const writeMemory = defineRoute({
-  method: 'POST', path: '/api/memory', summary: 'Writes a memory entry, or files it for review when the provenance is not the owner.',
+  method: 'POST', path: '/api/memory', summary: "Writes the owner's memory entry. A verified assistant session's write becomes that assistant's own note.",
   body: memoryWriteRequest,
   response: z.discriminatedUnion('applied', [memoryWriteAppliedSchema, memoryWriteQueuedSchema]),
 })

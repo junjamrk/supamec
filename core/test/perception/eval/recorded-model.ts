@@ -1,23 +1,27 @@
-import type { StructuredModelPort, StructuredModelRequest } from '../../../perception/types.ts'
+import assert from 'node:assert/strict'
+import { decideConversation } from '../../../reading/conversation.ts'
+import { conversationDecision, readJudgment, type Judgment } from '../../../reading/rubric.ts'
 
-export class RecordedReplayModelAdapter implements StructuredModelPort {
-  readonly providerName = 'recorded-replay'
-  readonly isLiveModel = false
-  private readonly handlers: Partial<
-    Record<StructuredModelRequest<unknown>['purpose'], (userPrompt: string) => unknown>
-  >
+export const noAction: Judgment = {
+  needs_owner: false, worth_knowing: false, commitment: false, urgency: 'low',
+  same_matter: 'none', answered: false, should_speak: false,
+}
 
-  constructor(
-    handlers: Partial<Record<StructuredModelRequest<unknown>['purpose'], (userPrompt: string) => unknown>> = {},
-  ) {
-    this.handlers = handlers
-  }
-
-  async generateStructured<T>(req: StructuredModelRequest<T>): Promise<T> {
-    const fn = this.handlers[req.purpose]
-    if (!fn) {
-      throw new Error(`No recorded replay handler registered for purpose=${req.purpose}`)
-    }
-    return req.parse(fn(req.userPrompt))
-  }
+/** Recorded labels enter the production structured port, rubric and decoder. */
+export async function replayReading(
+  rows: readonly { id: string, evidence: string, answers: Judgment }[],
+  before?: () => Promise<void>,
+) {
+  const request = conversationDecision(rows.map(({ id, evidence }) => ({ id, evidence })))
+  const result = await decideConversation(undefined, {
+    model: 'recorded-reading',
+    async generate(input) {
+      assert.equal(input.purpose, 'decision')
+      assert.equal(input.usageContext?.stage, 'judge')
+      await before?.()
+      return input.output.parse({ items: rows.map(({ id, answers }) => ({ id, answers })) })
+    },
+  }, request, { sensitivity: 'normal' })
+  assert.equal(result.status, 'answered')
+  return Object.fromEntries(rows.map(({ id }) => [id, readJudgment(result.answers[id])]))
 }

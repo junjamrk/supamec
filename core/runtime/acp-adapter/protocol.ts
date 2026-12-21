@@ -9,8 +9,8 @@ import type {
   ToolCallContent,
   ToolCallLocation,
 } from '@agentclientprotocol/sdk'
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { immutableSet } from '../../sdk/collections.ts'
 import type {
   RuntimeEvent,
@@ -19,6 +19,9 @@ import type {
   RuntimeToolLocation,
   WorkspacePermission,
 } from '../adapter.ts'
+import { resolveInsideRoot, type AcpWorkspace } from './client-policy.ts'
+
+export { resolveInsideRoot }
 
 type EventBase = Pick<RuntimeEvent, 'sessionId' | 'runId' | 'runtimeId' | 'ts'>
 
@@ -84,22 +87,16 @@ export function selectPermissionOutcome(
   decision: RuntimePermissionDecision,
 ): RequestPermissionResponse {
   const pick = (kind: PermissionOption['kind']) => options.find((o) => o.kind === kind)
-  const chosen = decision === 'allow' ? pick('allow_once') : pick('reject_once') ?? pick('reject_always')
-  if (chosen) return { outcome: { outcome: 'selected', optionId: chosen.optionId } }
-  const fallbackReject = pick('reject_once') ?? pick('reject_always')
-  return fallbackReject
-    ? { outcome: { outcome: 'selected', optionId: fallbackReject.optionId } }
-    : { outcome: { outcome: 'cancelled' } }
+  const chosen = (decision === 'allow' && pick('allow_once')) || pick('reject_once') || pick('reject_always')
+  if (!chosen || options.some(o => o !== chosen && o.optionId === chosen.optionId)) return CANCELLED_PERMISSION
+  return { outcome: { outcome: 'selected', optionId: chosen.optionId } }
 }
 
 export const CANCELLED_PERMISSION: RequestPermissionResponse = Object.freeze({ outcome: Object.freeze({ outcome: 'cancelled' as const }) })
 
-const PERMISSION_BYPASS_MODES = immutableSet(['bypasspermissions', 'dontask', 'full-access', 'danger-full-access', 'yolo'])
-const MODE_PREFERENCE: Readonly<Record<'read_only' | 'accept_edits' | 'ask', readonly string[]>> = Object.freeze({
-  read_only: ['plan', 'read-only', 'default'],
-  accept_edits: ['acceptEdits', 'auto', 'workspace-write', 'default'],
-  ask: ['default', 'auto', 'workspace-write', 'acceptEdits'],
-})
+const PERMISSION_BYPASS_MODES = immutableSet([
+  'bypasspermissions', 'dontask', 'fullaccess', 'dangerfullaccess', 'yolo', 'auto', 'acceptedits', 'workspacewrite',
+])
 
 export interface ModeChoice {
   modeId: string
@@ -116,15 +113,16 @@ export function chooseSessionMode(
   permission: WorkspacePermission | undefined,
   configured?: string,
 ): ModeChoice {
-  const isBypass = (id: string) => PERMISSION_BYPASS_MODES.has(id.toLowerCase())
+  const isBypass = (id: string) => PERMISSION_BYPASS_MODES.has(id.toLowerCase().replace(/[-_ ]/g, ''))
   const offered = (id: string) => available.find((a) => a.toLowerCase() === id.toLowerCase())
   if (configured) {
     const id = offered(configured)
     if (!id || isBypass(id)) throw new Error(`ACP mode '${configured}' is not offered or skips permission prompts`)
     return { modeId: id, change: id !== current }
   }
-  const key = permission === 'read_only' ? 'read_only' : permission === 'accept_edits' ? 'accept_edits' : 'ask'
-  for (const preferred of MODE_PREFERENCE[key]) {
+  if (['plan', 'read-only'].includes(current.toLowerCase())) return { modeId: current, change: false }
+  const modes = permission === 'read_only' ? ['plan', 'read-only', 'default', 'ask'] : ['default', 'ask', 'plan', 'read-only']
+  for (const preferred of modes) {
     const id = offered(preferred)
     if (id) return { modeId: id, change: id !== current }
   }
@@ -154,10 +152,8 @@ export function modelControl(configOptions: readonly SessionConfigOption[] | nul
   return option ? { via: { configId: option.id }, current: option.currentValue, available: selectValues(option) } : null
 }
 
-/** Matches `provider/model` against an agent's model ids, which usually omit the provider. */
 export function matchModelValue(available: readonly string[], model: string): string | undefined {
-  const bare = model.includes('/') ? model.slice(model.lastIndexOf('/') + 1) : model
-  return available.find((v) => v === model) ?? available.find((v) => v === bare)
+  return available.find(value => value === model)
 }
 
 /** Keeps only MCP servers whose transport the agent declared; stdio is the baseline every agent supports. */
@@ -175,32 +171,41 @@ export function toAcpMcpServers(
   })
 }
 
-/** Resolves an agent-supplied absolute path, refusing anything outside `root` (symlinks included). */
-export function resolveInsideRoot(root: string, path: string): string {
-  if (!isAbsolute(path)) throw new Error(`ACP file paths must be absolute: ${path}`)
-  const realRoot = realpathSync(root)
-  const target = resolve(path)
-  let probe = target
-  while (!existsSync(probe)) probe = dirname(probe)
-  const realProbe = realpathSync(probe)
-  const realTarget = resolve(realProbe, relative(probe, target))
-  const rel = relative(realRoot, realTarget)
-  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error(`Path is outside the session workspace: ${path}`)
+function withWorkspaceFile<T>(
+  workspace: AcpWorkspace | string,
+  path: string,
+  mode: 'read' | 'write',
+  use: (fd: number) => T,
+): T {
+  const target = resolveInsideRoot(workspace, path)
+  const write = mode === 'write'
+  if (write) mkdirSync(dirname(target), { recursive: true })
+  const flags = write ? constants.O_WRONLY | constants.O_CREAT : constants.O_RDONLY
+  const fd = openSync(write ? resolveInsideRoot(workspace, path) : target, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    // O_NOFOLLOW covers the leaf. Check the opened inode against a fresh walk before reading or truncating.
+    const opened = fstatSync(fd, { bigint: true })
+    const current = lstatSync(resolveInsideRoot(workspace, path), { bigint: true })
+    if (!opened.isFile() || current.dev !== opened.dev || current.ino !== opened.ino || opened.nlink !== 1n) {
+      throw new Error('Unsafe ACP workspace file')
+    }
+    return use(fd)
+  } finally {
+    closeSync(fd)
   }
-  return realTarget
 }
 
-export function readTextWithinRoot(root: string, req: ReadTextFileRequest): string {
-  const text = readFileSync(resolveInsideRoot(root, req.path), 'utf8')
+export function readTextWithinRoot(workspace: AcpWorkspace | string, req: ReadTextFileRequest): string {
+  const text = withWorkspaceFile(workspace, req.path, 'read', fd => readFileSync(fd, 'utf8'))
   if (req.line == null && req.limit == null) return text
   const lines = text.split('\n')
   const start = Math.max(0, (req.line ?? 1) - 1)
   return lines.slice(start, req.limit == null ? undefined : start + req.limit).join('\n')
 }
 
-export function writeTextWithinRoot(root: string, path: string, content: string): void {
-  const target = resolveInsideRoot(root, path)
-  mkdirSync(dirname(target), { recursive: true })
-  writeFileSync(target, content, 'utf8')
+export function writeTextWithinRoot(workspace: AcpWorkspace | string, path: string, content: string): void {
+  withWorkspaceFile(workspace, path, 'write', fd => {
+    ftruncateSync(fd)
+    writeFileSync(fd, content, 'utf8')
+  })
 }

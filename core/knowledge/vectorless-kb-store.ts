@@ -1,3 +1,4 @@
+import { isScopedPage } from './scope.ts'
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -139,7 +140,7 @@ function computeDocHash(doc: KBIndexDocument, trustTag: TrustTag, sensitivity: S
  * Maintains strict per-brain SQLite isolation (`private-kb.sqlite` vs `work-kb.sqlite`)
  * with zero vector storage or embeddings.
  */
-export class VectorlessGBrainStore {
+export class PageSearchStore {
   readonly brain: BrainKind
   readonly dbPath: string
   private readonly db: DatabaseSync
@@ -279,7 +280,7 @@ export class VectorlessGBrainStore {
     })
   }
 
-  replaceAll(docs: readonly KBIndexDocument[]): { indexed: number } {
+  replaceAll(docs: readonly KBIndexDocument[], group?: string): { indexed: number } {
     return this.withTx(() => {
       const seenDocIds = new Set<string>()
       for (const doc of docs) {
@@ -288,7 +289,9 @@ export class VectorlessGBrainStore {
         seenDocIds.add(`${this.brain}:${slug}`)
         this.upsert(doc)
       }
-      const existingRows = this.db.prepare('SELECT doc_id, slug FROM kb_docs').all() as Array<{ doc_id: string, slug: string }>
+      const existingRows = (group
+        ? this.db.prepare('SELECT doc_id, slug FROM kb_docs WHERE slug GLOB ?').all(group + '/*')
+        : this.db.prepare('SELECT doc_id, slug FROM kb_docs').all()) as Array<{ doc_id: string, slug: string }>
       for (const row of existingRows) {
         if (!seenDocIds.has(row.doc_id)) {
           this.remove(row.slug)
@@ -299,6 +302,7 @@ export class VectorlessGBrainStore {
   }
 
   get(slug: string): KBSearchHit | null {
+    if (isScopedPage(slug)) return null
     const row = this.db.prepare('SELECT * FROM kb_docs WHERE slug = ?').get(slug.trim())
     if (!row) return null
     return this.rowToHit(row, { score: 1, lexicalScore: 1, graphBoost: 0 }, '')
@@ -312,7 +316,7 @@ export class VectorlessGBrainStore {
         ? "sensitivity != 'l4'"
         : '1=1'
     const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit ?? 500)))
-    const rows = this.db.prepare(`SELECT * FROM kb_docs WHERE ${sensClause} ORDER BY updated_at DESC, slug ASC LIMIT ?`).all(limit)
+    const rows = this.db.prepare(`SELECT * FROM kb_docs WHERE slug NOT GLOB 'scoped/*' AND ${sensClause} ORDER BY updated_at DESC, slug ASC LIMIT ?`).all(limit)
     return rows.map(row => this.rowToHit(row, { score: 1, lexicalScore: 0, graphBoost: 0 }, ''))
   }
 
@@ -347,7 +351,7 @@ export class VectorlessGBrainStore {
       const placeholders = missing.map(() => '?').join(', ')
       const rows = this.db.prepare(`
         SELECT * FROM kb_docs
-        WHERE doc_id IN (${placeholders}) AND ${sensClause}
+        WHERE doc_id IN (${placeholders}) AND slug NOT GLOB 'scoped/*' AND ${sensClause}
       `).all(...missing)
       for (const row of rows) {
         const trust = normalizeTrustTag(row.trust_tag)
@@ -363,7 +367,7 @@ export class VectorlessGBrainStore {
       const likePattern = `%${query.toLowerCase()}%`
       const fallbackRows = this.db.prepare(`
         SELECT * FROM kb_docs
-        WHERE ${sensClause}
+        WHERE slug NOT GLOB 'scoped/*' AND ${sensClause}
           AND (lower(slug) LIKE ? OR lower(title) LIKE ?)
         ORDER BY updated_at DESC
         LIMIT ?
@@ -453,7 +457,7 @@ export class VectorlessGBrainStore {
           const placeholders = missingSlugs.map(() => '?').join(', ')
           const linkedDocRows = this.db.prepare(`
             SELECT * FROM kb_docs
-            WHERE slug IN (${placeholders}) AND ${sensClause}
+            WHERE slug IN (${placeholders}) AND slug NOT GLOB 'scoped/*' AND ${sensClause}
           `).all(...missingSlugs)
           for (const row of linkedDocRows) {
             const trust = normalizeTrustTag(row.trust_tag)

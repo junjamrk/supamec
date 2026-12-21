@@ -246,6 +246,7 @@ export function createChatModelPortStreamFn(
   modelPort: ChatModelPort,
   opts: {
     runId?: string
+    usageContext?: ChatTurnRequest['usageContext']
     tools?: readonly HarnessLoopTool[]
     sensitivity?: 'normal' | 'l4' | 'unknown'
     effort?: 'low' | 'medium' | 'high' | 'max'
@@ -343,6 +344,7 @@ export function createChatModelPortStreamFn(
         const requestPayload: ChatTurnRequest & { model?: string; runId?: string } = {
           instructions,
           messages: mergeAdjacentSameRoleMessages(effectiveMessages),
+          usageContext: opts.usageContext ?? { origin: 'owner', purpose: 'assistant' },
           tools: toolSpecs,
           sensitivity: opts.sensitivity ?? 'normal',
           ...(opts.effort ? { effort: opts.effort } : {}),

@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -26,6 +27,7 @@ test('Voice preserves one meeting episode and one canonical commitment per owner
       attentionEngine: new AttentionEngine(store.rawDb), clockMs: () => at + 30_000,
     })
     const voice = new VoicePackService({
+      store, getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe'] }),
       loopLedger: store.openLoops,
       onTranscript: meeting => bridge.ingestVoiceTranscript(meeting),
     })
@@ -88,7 +90,7 @@ test('a protected voice transcript never reaches the model, meeting graph or loo
   const service = new VoicePackService({
     loopLedger: store.openLoops,
     onTranscript: async () => { meetings++ },
-    triageModel: { model: 'fixture', generate: async () => { models++; throw new Error('unexpected model call') } },
+    getReadingModels: () => ({ decide: async () => { models++; throw new Error('unexpected model call') } }),
   })
   await assert.rejects(service.ingestTranscript({ ...transcript,
     segments: [{ ...transcript.segments[0]!, text: '我明天处理测试。password: fixture-only-value' }],

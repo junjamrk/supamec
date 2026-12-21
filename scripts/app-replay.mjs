@@ -7,6 +7,7 @@ import { VirtualClock } from '../core/clock.ts'
 import { createEngine } from '../core/main.ts'
 import { generateAppKeys, packApp, verifyAppRelease } from '../core/extensions/app-distribution.ts'
 import { AppMarket } from '../core/extensions/app-market.ts'
+import { catalogScenarioSchema } from '../core/extensions/scenario-manifest.ts'
 
 async function until(condition, label) {
   for (let i=0;i<500;i++) {
@@ -22,10 +23,12 @@ export async function replayApp({dir,manifestPath,events,review,readback,continu
   const owner = 'paper', token = randomUUID(), dbPath = join(dir,'core.sqlite')
   const market = new AppMarket({owner,stateDir:dir})
   const id = basename(manifestPath,'.json')
-  const installedFile = join(market.catalogDir,id+'.json')
-  writeFileSync(installedFile,readFileSync(manifestPath),{mode:0o600,flag:'wx'})
+  const raw = readFileSync(manifestPath)
+  const manifest = catalogScenarioSchema.parse(JSON.parse(raw.toString('utf8')))
+  const {assistants,sources:{observation:{pollIntervalMs}}} = manifest
+  writeFileSync(join(market.catalogDir,id+'.json'),raw,{mode:0o600,flag:'wx'})
   const item = market.list().find(i=>i.id===id)
-  if (!item?.agents.length || events.length<2) throw new Error('Expected a review application and a history')
+  if (!item || !assistants.length || events.length<2) throw new Error('Expected a review application and a history')
   // Ephemeral local publisher proves the exact package under test. It does not
   // assert any third-party identity or install an executable adapter.
   const prefix = join(dir,'demo-publisher')
@@ -39,7 +42,7 @@ export async function replayApp({dir,manifestPath,events,review,readback,continu
   const {journalPath} = market.list().find(i=>i.id===id)
   const history = continuous ? [] : events.slice(0,-1)
   const feed = events.slice(history.length)
-  const clock = new VirtualClock(history.at(-1)?.observedAt ?? Date.parse(feed[0].observedAt)-item.pollIntervalMs)
+  const clock = new VirtualClock(history.at(-1)?.observedAt ?? Date.parse(feed[0].observedAt)-pollIntervalMs)
   let current
   writeFileSync(journalPath,history.map(e=>JSON.stringify(e)+'\n').join(''))
   const model = {model:'local/replay',async turn(input) {
@@ -69,7 +72,7 @@ export async function replayApp({dir,manifestPath,events,review,readback,continu
     await until(()=>baseline.get('app.'+id).n===history.length,'history')
     const pack = engine.packRegistry().list()[0]
     if (engine.packRegistry().list().length!==1 || !pack?.agentPresets) throw new Error('Unexpected host configuration')
-    const expected = new Map(pack.agentPresets.map((preset,i)=>[preset.specId,item.agents[i].id]))
+    const expected = new Map(pack.agentPresets.map((preset,i)=>[preset.specId,assistants[i].id]))
     const completion = db.prepare(`SELECT event_id,status,progress FROM app_observations
       WHERE source=? AND subject=? AND json_extract(payload,'$.revision')=?`)
     const receipts = db.prepare(`SELECT d.agent_spec_id agent, d.lifecycle_state state, b.body, d.run_id runId
@@ -81,9 +84,9 @@ export async function replayApp({dir,manifestPath,events,review,readback,continu
     for (const signal of feed) {
       current=signal
       const delay=Date.parse(signal.observedAt)-clock.now().getTime()
-      if (!(delay>0 && delay<=item.pollIntervalMs)) throw new Error('Expected one observation in the next polling interval')
+      if (!(delay>0 && delay<=pollIntervalMs)) throw new Error('Expected one observation in the next polling interval')
       appendFileSync(journalPath,JSON.stringify(signal)+'\n')
-      await clock.advanceBy(item.pollIntervalMs)
+      await clock.advanceBy(pollIntervalMs)
       await engine.sensorBus().drain()
       const lookup=()=>completion.get('app.'+id,signal.subject,signal.revision)
       await until(()=>{
@@ -94,7 +97,7 @@ export async function replayApp({dir,manifestPath,events,review,readback,continu
       const eventId=lookup().event_id
       messages=receipts.all(eventId)
       reviews=Object.fromEntries(messages.map(m=>[expected.get(m.agent),JSON.parse(m.body)]))
-      if (messages.length!==expected.size || item.agents.some(a=>!Object.hasOwn(reviews,a.id))) {
+      if (messages.length!==expected.size || assistants.some(a=>!Object.hasOwn(reviews,a.id))) {
         throw new Error('Missing independent worker result')
       }
       if (readback) {

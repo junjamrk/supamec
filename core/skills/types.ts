@@ -14,10 +14,15 @@ export type SkillScriptCommandRunner = (
   },
 ) => { exitCode: number; stdout: string; stderr: string }
 
+export type SkillSource = 'shared' | 'cli' | 'workspace' | 'builtin' | 'pack' | 'learned'
+
 export interface SkillSummary extends SkillEntryLike {
   readonly name: string
   readonly description: string
   readonly layer: 'workspace' | 'user' | 'builtin'
+  readonly source: SkillSource
+  readonly sourceId?: string
+  readonly revision: string
   readonly path: string
   readonly dir: string
   readonly tags: readonly string[]
@@ -46,11 +51,29 @@ export interface SkillActivation extends SkillSummary {
   readonly scripts: readonly SkillScriptEntry[]
 }
 
+export interface SkillRoot {
+  readonly dir: string
+  readonly layer: SkillSummary['layer']
+  readonly source?: Exclude<SkillSource, 'learned'>
+  readonly sourceId?: string
+}
+
+export interface PackSkill {
+  readonly path: string
+  readonly sourceId: string
+  /** A manifest grant covers this exact SKILL.md revision only. */
+  readonly revision?: string
+}
+
 export interface SkillLoaderOptions {
+  home?: string
+  stateDir?: string
   workspaceDir?: string
   userSkillsDir?: string
   builtinPlaybooksDir?: string
-  roots?: ReadonlyArray<{ dir: string; layer: 'workspace' | 'user' | 'builtin' }>
+  roots?: readonly SkillRoot[]
+  additionalRoots?: readonly SkillRoot[]
+  packSkills?: readonly PackSkill[]
   watch?: boolean
   debounceMs?: number
   onChange?: (skills: readonly SkillSummary[]) => void

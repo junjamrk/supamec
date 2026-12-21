@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import {
   applyAceDeltas,
   isSafeDisclosureRegex,
@@ -31,8 +30,8 @@ import {
   sourcesInspect,
 } from '../knowledge/memory-router.ts'
 import { PageIndex } from '../knowledge/memory/page-index.ts'
-import { PeopleIndex } from '../knowledge/people-index.ts'
-import { VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
+import { PageSearchStore } from '../knowledge/page-search.ts'
+import { PeopleIndex } from '../../packs/work/people-index.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { estimateTokens } from '../model/tokens.ts'
 import { Store } from '../storage/store.ts'
@@ -41,10 +40,10 @@ import { EvalHarnessV3, type EvalQuestion } from '../tools/eval/eval-harness-v3.
 const OWNER = 'owner'
 
 describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 Dream', () => {
-  it('fixes VectorlessGBrainStore 8-field hasSameHash, eliminates full-table scan, and enforces bm25 7-column alignment + Intl.Segmenter + 2-char tech tokens', () => {
+  it('fixes PageSearchStore 8-field hasSameHash, eliminates full-table scan, and enforces bm25 7-column alignment + Intl.Segmenter + 2-char tech tokens', () => {
     const dir = mkdtempSync(join(tmpdir(), 'v5-fts-'))
     try {
-      const kbStore = new VectorlessGBrainStore({ brain: 'work', dbPath: join(dir, 'work-kb.sqlite') })
+      const kbStore = new PageSearchStore({ brain: 'work', dbPath: join(dir, 'work-kb.sqlite') })
       try {
         const doc = {
           slug: 'arch/db-ci',
@@ -426,6 +425,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       owner: OWNER,
       query: '请解释生产环境发布放量资金风控规则',
       caller: 'owner',
+      ownerQuerySession: 'owner-query',
       maxSensitivity: 'normal',
       mode: 'deep',
     })
@@ -440,6 +440,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       owner: OWNER,
       query: '请解释生产环境发布放量资金风控规则',
       caller: 'owner',
+      ownerQuerySession: 'owner-query',
       maxSensitivity: 'normal',
       mode: 'deep',
     })
@@ -532,24 +533,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     const db = (store as unknown as { db: DatabaseSync }).db
     const propRow = db.prepare("SELECT * FROM learning_proposals WHERE kind = 'dream_owner_locked'").get() as Record<string, unknown>
     assert.ok(propRow)
-    const nestedSeatbelt = (() => {
-      if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) return false
-      const p = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-      return p.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(p.stderr ?? '')
-    })()
-    const shadowSandboxRunner: SandboxCommandRunner | undefined = nestedSeatbelt
-      ? async (cmd, args, opts) => {
-          const inner = cmd.endsWith('sandbox-exec') && args[0] === '-f' ? { bin: args[2]!, argv: args.slice(3) } : { bin: cmd, argv: [...args] }
-          const r = spawnSync(inner.bin, inner.argv, { cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: opts.timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] })
-          return { exitCode: r.status ?? (r.error ? 1 : 0), stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
-        }
-      : undefined
-    const executor = new KnowledgeProposalExecutor({
-      store,
-      dualBrain: router.dualBrain,
-      skillsDir,
-      ...(shadowSandboxRunner ? { shadowSandboxRunner } : {}),
-    })
+    const executor = new KnowledgeProposalExecutor({ store, dualBrain: router.dualBrain })
     const execRes = await executor.applyProposal({
       proposalId: String(propRow.proposal_id),
       owner: OWNER,
@@ -648,8 +632,10 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       createdAt: Number(skillProp.created_at),
       resolvedAt: nowMs,
     })
-    assert.equal(promoRes.applied, true)
-    assert.ok(existsSync(join(skillsDir, 'v5-deploy-check', 'SKILL.md')))
+    assert.equal(promoRes.applied, false)
+    assert.equal(promoRes.detail, 'skill_requires_machine_replay')
+    assert.equal(store.ops.getLearningProposal(String(skillProp.proposal_id))?.status, 'open')
+    assert.equal(existsSync(join(skillsDir, 'v5-deploy-check', 'SKILL.md')), false)
 
     // Revert L3 run -> persists dream_undo_regressions in SQLite & EvalHarnessV3 loads it + blocks SQLite tombstone re-addition
     await dream.revertDreamRun(OWNER, l3.run!.dreamId, { reason: 'Undo L3 test' })

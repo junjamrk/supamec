@@ -267,6 +267,7 @@ export class TranscriptsAndEventsStore {
   }
 
   upsertDurableRequest(input: {
+    mainQuestion?: string
     owner: string
     scope: DurableRequestScope
     requestId: string
@@ -281,8 +282,8 @@ export class TranscriptsAndEventsStore {
     const now = input.nowMs ?? Date.now()
     this.db.prepare(`
       INSERT INTO durable_requests (
-        owner, scope, request_id, status, boot_epoch, session_id, run_id, response_json, error_message, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        owner, scope, request_id, status, boot_epoch, session_id, run_id, response_json, error_message, created_at, updated_at, main_question
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(owner, scope, request_id) DO UPDATE SET
         status = excluded.status,
         boot_epoch = COALESCE(excluded.boot_epoch, durable_requests.boot_epoch),
@@ -303,6 +304,7 @@ export class TranscriptsAndEventsStore {
       input.errorMessage ?? null,
       now,
       now,
+      input.mainQuestion ?? null,
     )
     return this.getDurableRequest(input.owner, input.scope, input.requestId)!
   }
@@ -311,6 +313,7 @@ export class TranscriptsAndEventsStore {
     return {
       owner: String(r.owner),
       scope: String(r.scope) as DurableRequestScope,
+      mainQuestion: r.main_question == null ? null : String(r.main_question),
       requestId: String(r.request_id),
       status: String(r.status) as DurableRequestStatus,
       bootEpoch: r.boot_epoch == null ? null : String(r.boot_epoch),

@@ -1,6 +1,7 @@
 import type { SourceFrame } from '../perception/pipeline.ts'
 import { SystemClock, type Clock } from '../clock.ts'
-import { attentionTriageBudgetSql } from '../storage/migrations/050-attention.ts'
+import type { MatterEvidence } from '../perception/graph/situation-graph.ts'
+import { chatEpisodeId, type ChatEvidence } from '../perception/ingest/disentangler.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { VoiceMeetingTranscript } from '../pack-ports.ts'
 import type { DatabaseSync } from 'node:sqlite'
@@ -15,9 +16,7 @@ import { AttentionEngine } from './attention.ts'
 import type { DeferredAgencyCoordinator } from './deferred-agency.ts'
 import {
   convertInboundToPerceptionEvent,
-  createBudgetedModelAdapter,
   collectAssimilatedIds,
-  resolveDayBucket,
   writeOwnerVerifiedRecords,
   type BridgeIngestResult,
   type BridgePresenceInput,
@@ -39,9 +38,17 @@ export type {
   ReleaseBoundaryKind,
 }
 
-const DEFAULT_TRIAGE_DAILY_BUDGET = 100
-const DEFAULT_TRIAGE_BURST_CAPACITY = 25
-const DEFAULT_TRIAGE_REFILL_PER_EVENT = 0.1
+export interface ReadingEvidence extends ChatEvidence {
+  owner: string
+  isSelf: boolean
+  msgTs: number
+  replyTo?: string | null
+  artifact?: Extract<MatterEvidence, { kind: 'artifact' }>
+  sameMatter?: MatterEvidence
+  promote?: string
+  answered: boolean
+}
+
 export class PerceptionBridge {
   readonly engine: PerceptionEngine
   private readonly db: DatabaseSync
@@ -51,13 +58,9 @@ export class PerceptionBridge {
   private readonly deferredAgency?: DeferredAgencyCoordinator
   private readonly clockMs: () => number
   private readonly onSseEvent?: (event: string, data: unknown) => void
-  private readonly triageDailyBudget: number
-  private readonly triageBurstCapacity: number
-  private readonly triageRefillPerEvent: number
   private savepointSeq = 0
   private totalIngestedCount = 0
   private zeroTokenCount = 0
-  private triageModelCallsCount = 0
   private lastReleaseBoundary: ReleaseBoundaryKind | undefined
 
   private readonly clock: Clock
@@ -68,23 +71,14 @@ export class PerceptionBridge {
   private readonly meetingSegments = new Map<string, Promise<unknown>>()
   private closed = false
 
-  /** Wakes when the gray-zone batch is due or the earliest open sub-thread goes idle, never on a fixed beat. */
+  /** Connector events commit immediately. Standalone inputs flush once per configured window. */
   private scheduleFlush(owner: string): void {
     if (this.closed || this.pendingTimers.has(owner)) return
-    const now = this.clockMs()
-    const due = this.engine.disentangler.nextSettleAt(owner, now)
-    if (due === null) return
-    const delay = Math.max(this.batchDelayMs, due - now)
-    this.pendingTimers.set(owner, this.clock.schedule(delay, async () => {
+    this.pendingTimers.set(owner, this.clock.schedule(this.batchDelayMs, async () => {
       this.pendingTimers.delete(owner)
       if (this.closed) return
-      try { await this.runFlush(owner, this.clockMs()) } catch (error) { if (!this.closed) this.onError(error) }
+      try { await this.runFlush(owner) } catch (error) { if (!this.closed) this.onError(error) }
     }))
-  }
-
-  private ensureBudgetDay(day: string): void {
-    this.db.prepare('INSERT OR IGNORE INTO attention_triage_budget(owner,day,used,burst) VALUES(?,?,0,?)')
-      .run(this.owner,day,this.triageBurstCapacity)
   }
 
   constructor(deps: PerceptionBridgeDeps) {
@@ -98,27 +92,9 @@ export class PerceptionBridge {
     this.deferredAgency = deps.deferredAgency
     this.clockMs = deps.clockMs ?? (() => Date.now())
     this.onSseEvent = deps.onSseEvent
-    this.triageDailyBudget = Math.max(0, Math.floor(deps.triageDailyBudget ?? DEFAULT_TRIAGE_DAILY_BUDGET))
-    this.triageBurstCapacity = Math.max(0, Math.min(this.triageDailyBudget, Math.floor(deps.triageBurstCapacity ?? DEFAULT_TRIAGE_BURST_CAPACITY)))
-    this.triageRefillPerEvent = Math.max(0, deps.triageRefillPerEvent ?? DEFAULT_TRIAGE_REFILL_PER_EVENT)
-    this.db.exec(attentionTriageBudgetSql)
-    const modelPort = deps.triageModel
-      ? createBudgetedModelAdapter(deps.triageModel, {
-          clockMs: this.clockMs,
-          reserveCall: now => {
-            const day = resolveDayBucket(now)
-            this.ensureBudgetDay(day)
-            const reserved = this.db.prepare(`UPDATE attention_triage_budget SET used=used+1,burst=burst-1
-              WHERE owner=? AND day=? AND used<? AND burst>=1`).run(this.owner,day,this.triageDailyBudget)
-            if (reserved.changes) this.triageModelCallsCount++
-            return Boolean(reserved.changes)
-          },
-        })
-      : undefined
-    this.engine = new PerceptionEngine({ authorizeSharedMatter: deps.authorizeSharedMatter, vocabulary: deps.vocabulary,
+    this.engine = new PerceptionEngine({ people: deps.people, authorizeSharedMatter: deps.authorizeSharedMatter, vocabulary: deps.vocabulary,
       claimsStore: deps.claimsStore, loopLedger: this.openLoops, db: this.db,
-      defaultOwner: this.owner, model: modelPort })
-
+      defaultOwner: this.owner })
   }
 
   /** Urgent loops that clear the notification policy ping the inbox; the rest wait in the digest. */
@@ -153,6 +129,37 @@ export class PerceptionBridge {
     }
   }
 
+  private pendingEvidence(owner: string, source: ChatEvidence): boolean {
+    if (this.engine.disentangler.hasEvidence(owner, source)) return true
+    if (!source.accountId) return false
+    // Archive receipt and projection scheduling are atomic, but a fast judge can finish first.
+    return !!this.db.prepare(`SELECT 1 FROM reading_items r JOIN pending_inbound_projections p
+      ON p.source=r.source AND p.member=r.member AND p.event=r.event AND p.grant_version=r.version
+      WHERE r.owner=? AND r.member=? AND r.stream=? AND r.event=?
+        AND NOT EXISTS (SELECT 1 FROM situation_episodes WHERE episode_id=? AND owner=?) LIMIT 1`)
+      .get(owner, source.accountId, source.stream, source.eventId, chatEpisodeId(owner, source), owner)
+  }
+
+  /** Called only after a complete, authorized reading. An unavailable judgment stays in the reading queue. */
+  applyReading(input: ReadingEvidence): 'applied' | 'waiting' {
+    const { owner, sameMatter } = input
+    const reply = input.answered && input.replyTo
+    if ((sameMatter || input.promote || reply) && this.pendingEvidence(owner, input)) return 'waiting'
+    if (reply && this.pendingEvidence(owner, { accountId: input.accountId, stream: input.stream, eventId: reply })) return 'waiting'
+    if (sameMatter && sameMatter.kind !== 'artifact' && this.pendingEvidence(owner, sameMatter)) return 'waiting'
+    this.runSyncSavepoint(() => {
+      if (input.replyTo && input.answered) {
+        this.openLoops.applyThreadMessage({
+          owner, accountId: input.accountId, stream: input.stream, direction: input.isSelf ? 'out' : 'in',
+          msgTs: input.msgTs, messageId: input.eventId, entityKeys: [input.replyTo], answered: input.answered,
+        })
+      }
+      if (sameMatter) this.engine.graph.bindReading(owner, input.artifact ?? input, sameMatter, input.msgTs)
+      if (input.promote) this.engine.graph.promoteReading(owner, input.artifact ?? input, input.promote)
+    })
+    return 'applied'
+  }
+
   async ingestVoiceTranscript(transcript: VoiceMeetingTranscript): Promise<void> {
     const participants = [...new Set(transcript.participants ?? transcript.segments.map(segment => segment.speaker))]
     const started = Date.parse(transcript.startedAtIso)
@@ -181,23 +188,19 @@ export class PerceptionBridge {
 
   async ingestInboundChange(input: InboundChangeInput, sourceFrame?: SourceFrame): Promise<BridgeIngestResult> {
     const { event, immediateFlush } = convertInboundToPerceptionEvent(this.owner, input)
-    const callsBefore = this.triageModelCallsCount
     const txStartMs = this.clockMs()
     const targetOwner = event.owner || this.owner
     const sinceMs = Math.min(txStartMs, event.timestampMs)
     let projected: { loopIds: string[]; claimIds: string[] } = { loopIds: [], claimIds: [] }
     this.totalIngestedCount += 1
-    const day = resolveDayBucket(txStartMs)
-    this.ensureBudgetDay(day)
-    this.db.prepare('UPDATE attention_triage_budget SET burst=min(?,burst+?) WHERE owner=? AND day=?')
-      .run(this.triageBurstCapacity,this.triageRefillPerEvent,this.owner,day)
     const res = await this.engine.ingest(event, {
-      immediateFlush, sourceFrame,
+      immediateFlush: immediateFlush || 'row' in input, sourceFrame,
       runSyncCommit: (fn) => this.runSyncSavepoint(fn),
       afterSyncCommit: (syncRes) => {
         projected = collectAssimilatedIds({
           engine: this.engine,
           owner: targetOwner,
+          event,
           res: syncRes,
           sinceMs,
         })
@@ -205,11 +208,10 @@ export class PerceptionBridge {
     })
     if (event.kind === 'chat' && this.engine.disentangler.hasPending(targetOwner)) this.scheduleFlush(targetOwner)
     const interruptedLoopIds = this.deliverUrgent(res)
-    const zeroToken = this.triageModelCallsCount === callsBefore
-    if (zeroToken) this.zeroTokenCount += 1
+    this.zeroTokenCount += 1
     return {
       ...res,
-      zeroToken,
+      zeroToken: true,
       disposition: res.disposition ?? 'assimilated',
       projectedLoopIds: projected.loopIds,
       projectedClaimIds: projected.claimIds,
@@ -222,12 +224,12 @@ export class PerceptionBridge {
     return this.runFlush(owner)
   }
 
-  private runFlush(owner: string, settledAtMs?: number): Promise<BridgeIngestResult> {
+  private runFlush(owner: string): Promise<BridgeIngestResult> {
     this.pendingTimers.get(owner)?.()
     this.pendingTimers.delete(owner)
     const running = this.flushing.get(owner)
     if (running) return running
-    const flush = this.flushPending(owner, settledAtMs).finally(() => {
+    const flush = this.flushPending(owner).finally(() => {
       this.flushing.delete(owner)
       if (!this.closed && this.engine.disentangler.hasPending(owner)) this.scheduleFlush(owner)
     })
@@ -235,11 +237,9 @@ export class PerceptionBridge {
     return flush
   }
 
-  private async flushPending(owner: string, settledAtMs?: number): Promise<BridgeIngestResult> {
-    const callsBefore = this.triageModelCallsCount
+  private async flushPending(owner: string): Promise<BridgeIngestResult> {
     let projected: { loopIds: string[]; claimIds: string[] } = { loopIds: [], claimIds: [] }
     const res = await this.engine.flushWarmMicroBatch(owner, {
-      ...(settledAtMs === undefined ? {} : { nowMs: settledAtMs }),
       runSyncCommit: (fn) => this.runSyncSavepoint(fn),
       afterSyncCommit: (syncRes) => {
         projected = collectAssimilatedIds({
@@ -251,10 +251,9 @@ export class PerceptionBridge {
       },
     })
     const interruptedLoopIds = this.deliverUrgent(res)
-    const zeroToken = this.triageModelCallsCount === callsBefore
     return {
       ...res,
-      zeroToken,
+      zeroToken: true,
       disposition: res.disposition ?? 'warm_flush',
       projectedLoopIds: projected.loopIds,
       projectedClaimIds: projected.claimIds,
@@ -305,12 +304,7 @@ export class PerceptionBridge {
       nowMs: now,
     }) ?? { cancelled: false, abortedCount: 0, cancelledCardIds: [] }
 
-    const cleared = input.replyToEventId && input.text?.trim()
-      ? this.openLoops.applyThreadMessage({
-          owner, stream: input.stream, accountId: input.accountId, direction: 'out', msgTs: input.msgTs ?? now, text: input.text,
-          messageId: input.messageId, entityKeys: [input.replyToEventId],
-        }).affectedLoops.map(loop => loop.loopId)
-      : []
+    // Sending or seeing a reply cancels work in progress. It does not prove that the request was answered.
     if (input.text?.trim()) {
       await this.engine.ingest({
         kind: 'chat',
@@ -328,12 +322,11 @@ export class PerceptionBridge {
         timestampMs: input.msgTs ?? now,
       }, {
         immediateFlush: true,
-        skipModel: true,
         runSyncCommit: (fn) => this.runSyncSavepoint(fn),
       })
     }
 
-    this.runSyncSavepoint(() => {
+    const { clearedLoopIds: cleared } = this.runSyncSavepoint(() => {
       return this.openLoops.handleOutboundSelfReply({
         owner,
         stream: input.stream,
@@ -415,15 +408,14 @@ export class PerceptionBridge {
   }
 
   getPerceptionStats(owner = this.owner): PerceptionStatsSnapshot {
-    const disStats = this.engine.disentangler.getStats()
     const { workflowState } = this.engine.presence.getCurrentState(owner)
     const total = this.totalIngestedCount
     return {
-      phaticCollapsedCount: disStats.phaticFoldedCount,
+      phaticCollapsedCount: 0,
       stateLabel: workflowState,
       totalIngestedCount: total,
       zeroTokenCount: this.zeroTokenCount,
-      triageModelCallsCount: this.triageModelCallsCount,
+      triageModelCallsCount: 0,
       deterministicRatio: total > 0 ? Number((this.zeroTokenCount / total).toFixed(4)) : 1,
       ...(this.lastReleaseBoundary ? { releaseBoundary: this.lastReleaseBoundary } : {}),
     }

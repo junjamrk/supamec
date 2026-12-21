@@ -24,6 +24,7 @@ test('PerceptionEngine ingests inside an active host transaction and leaves the 
       {
         kind: 'chat',
         eventId: 'tx_msg_1',
+        cardMeta: { actionableForOwner: true, terminalState: 'open', entityKey: 'release:1' },
         owner: 'u_owner',
         streamId: 'dm_peer',
         audienceScope: 'dm:u_owner:u_peer',

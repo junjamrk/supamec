@@ -157,8 +157,14 @@ export class CjkFtsIndex {
     this.db.prepare('DELETE FROM kb_fts_state WHERE doc_id = ?').run(docId)
   }
 
-  search(query: string, opts: { limit?: number, mode?: 'AND' | 'OR', skipTrigramIfMatched?: boolean } = {}): CjkFtsHit[] {
+  search(query: string, opts: { limit?: number, mode?: 'AND' | 'OR', skipTrigramIfMatched?: boolean, scopedPrefixes?: readonly string[] } = {}): CjkFtsHit[] {
     const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 20)))
+    const prefixes = opts.scopedPrefixes
+    if (prefixes && !prefixes.length) return []
+    const where = prefixes
+      ? '(' + prefixes.map(() => 'doc_id GLOB ?').join(' OR ') + ')'
+      : "doc_id NOT GLOB '*:scoped/*'"
+    const filters = prefixes?.map(prefix => 'work:' + prefix + '*') ?? []
     const expr = buildCjkFtsMatchQuery(query, opts.mode ?? 'OR')
     const byDoc = new Map<string, CjkFtsHit>()
     if (expr) {
@@ -166,10 +172,10 @@ export class CjkFtsIndex {
         const rows = this.db.prepare(`
           SELECT doc_id, bm25(kb_fts, 0.0, 2.0, 3.5, 4.0, 3.0, 2.5, 1.0) AS rank_score
           FROM kb_fts
-          WHERE kb_fts MATCH ?
+          WHERE kb_fts MATCH ? AND ${where}
           ORDER BY rank_score ASC
           LIMIT ?
-        `).all(expr, limit) as Array<{ doc_id: string, rank_score: number }>
+        `).all(expr, ...filters, limit) as Array<{ doc_id: string, rank_score: number }>
         rows.forEach((row, idx) => {
           const docId = String(row.doc_id)
           const bm25Raw = Number(row.rank_score)
@@ -192,10 +198,10 @@ export class CjkFtsIndex {
         const triRows = this.db.prepare(`
           SELECT doc_id, bm25(kb_fts_trigram) AS rank_score
           FROM kb_fts_trigram
-          WHERE kb_fts_trigram MATCH ?
+          WHERE kb_fts_trigram MATCH ? AND ${where}
           ORDER BY rank_score ASC
           LIMIT ?
-        `).all(trigramExpr, limit) as Array<{ doc_id: string, rank_score: number }>
+        `).all(trigramExpr, ...filters, limit) as Array<{ doc_id: string, rank_score: number }>
         triRows.forEach((row, idx) => {
           const docId = String(row.doc_id)
           const bm25Raw = Number(row.rank_score)

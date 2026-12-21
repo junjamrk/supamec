@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<style>html,body,iframe{display:block;width:100%;height:100%;border:0;margin:0}</style>
+<body>
+<script>
+  const host = new URL(location.href).origin
+  let guest
+  window.addEventListener('message', event => {
+    const message = event.data
+    if (message?.jsonrpc !== '2.0' || event.ports.length) return
+    if (event.source === parent && event.origin === host) {
+      if (message.method !== 'ui/notifications/sandbox-resource-ready') {
+        const context = message.method === 'ui/notifications/host-context-changed'
+          ? message.params : message.result?.hostContext
+        const size = context?.containerDimensions
+        if (guest && size?.width > 0 && size?.height > 0) {
+          guest.style.width = size.width + 'px'
+          guest.style.height = size.height + 'px'
+        }
+        guest?.contentWindow.postMessage(message, '*')
+        return
+      }
+      if (guest || typeof message.params?.html !== 'string') return
+      guest = document.createElement('iframe')
+      guest.setAttribute('sandbox', 'allow-scripts')
+      guest.referrerPolicy = 'no-referrer'
+      guest.srcdoc = message.params.html
+      guest.addEventListener('load', () => {
+        guest.addEventListener('load', () => guest.remove(), { once: true })
+      }, { once: true })
+      document.body.append(guest)
+    } else if (guest?.isConnected && event.source === guest.contentWindow && event.origin === 'null') {
+      parent.postMessage(message, host)
+    }
+  })
+  if (parent !== window) parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/sandbox-proxy-ready', params: {} }, host)
+</script>

@@ -100,7 +100,12 @@ public final class BundledCore {
     process.executableURL = layout.node
     process.arguments = arguments(entry: layout.entry, stateDir: stateDir, port: port, live: live)
     process.currentDirectoryURL = layout.root
-    process.environment = coreEnvironment(nodeDir: layout.node.deletingLastPathComponent())
+    var environment = coreEnvironment(nodeDir: layout.node.deletingLastPathComponent())
+    let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/supamec-computer-use")
+    environment["MEC_COMPUTER_HELPER"] = FileManager.default.isExecutableFile(atPath: helper.path) ? helper.path : nil
+    let keychain = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/supamec-provider-keychain")
+    environment["MEC_PROVIDER_HELPER"] = FileManager.default.isExecutableFile(atPath: keychain.path) ? keychain.path : nil
+    process.environment = environment
     let stdout = Pipe(), stderr = Pipe()
     process.standardOutput = stdout
     process.standardError = stderr
@@ -187,6 +192,7 @@ public final class BundledCore {
     for dir in fallback where !path.contains(dir) { path.append(dir) }
     environment["PATH"] = ([nodeDir.path] + path.filter { $0 != nodeDir.path }).joined(separator: ":")
     environment["NODE_NO_WARNINGS"] = "1"
+    environment["MEC_BUNDLED_CORE"] = "1"
     return environment
   }
 

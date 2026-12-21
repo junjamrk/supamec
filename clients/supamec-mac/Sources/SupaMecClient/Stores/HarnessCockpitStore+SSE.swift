@@ -262,45 +262,19 @@ extension HarnessCockpitStore {
   // MARK: - Approvals
 
   public func fetchPendingApprovalsFromCore() async {
-    guard transport.isCoreAPIConfigured else { return }
+    guard let client = transport.client else { return }
+    let connection = transport.configurationID
     do {
-      let data = try await transport.performCoreRequest(method: "GET", segments: ["api", "harness", "approvals"])
-      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-      let rawList = (obj["approvals"] as? [[String: Any]]) ?? (obj["items"] as? [[String: Any]]) ?? []
-      var mapped: [HarnessApprovalEvent] = []
-      for row in rawList {
-        let approvalId = (row["approvalId"] as? String) ?? (row["approval_id"] as? String) ?? (row["id"] as? String) ?? ""
-        guard !approvalId.isEmpty else { continue }
-        let runId = (row["runId"] as? String) ?? (row["run_id"] as? String) ?? ""
-        let sessionId = (row["sessionId"] as? String) ?? (row["session_id"] as? String)
-        let toolName = (row["toolName"] as? String) ?? (row["tool_name"] as? String) ?? (row["tool"] as? String) ?? "tool"
-        let reason = (row["reason"] as? String) ?? (row["summary"] as? String) ?? "policy_approval_required"
-        let scopeKey = (row["scopeKey"] as? String) ?? (row["scope_key"] as? String)
-        let status = (row["status"] as? String) ?? "pending"
-        let argsSummary: String? = {
-          if let s = (row["argsSummary"] as? String) ?? (row["args_summary"] as? String) { return s }
-          if let args = row["args"], JSONSerialization.isValidJSONObject(args),
-             let d = try? JSONSerialization.data(withJSONObject: args),
-             let s = String(data: d, encoding: .utf8) {
-            return String(s.prefix(240))
-          }
-          return nil
-        }()
-        let createdMs = (row["createdAt"] as? Int64) ?? (row["created_at"] as? Int64)
-        let receivedAt = createdMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? Date()
-        mapped.append(HarnessApprovalEvent(
-          id: approvalId,
-          runId: runId,
-          sessionId: sessionId,
-          toolName: toolName,
-          reason: reason,
-          argsSummary: argsSummary,
-          scopeKey: scopeKey,
-          status: status,
-          receivedAt: receivedAt
-        ))
+      let items = try await client.send(CoreAPI.listHarnessApprovals()).approvals
+      guard !Task.isCancelled, connection == transport.configurationID else { return }
+      pendingApprovals = items.filter { $0.status == .pending }.map { item in
+        let summary = (try? CoreJSON.encode(item.args)).map { String(String(decoding: $0, as: UTF8.self).prefix(240)) }
+        return HarnessApprovalEvent(
+          id: item.approvalId, runId: item.runId, sessionId: item.sessionId, toolName: item.toolName,
+          reason: item.reason, argsSummary: summary, scopeKey: nil, status: item.status.rawValue,
+          receivedAt: Date(timeIntervalSince1970: Double(item.createdAt) / 1000)
+        )
       }
-      pendingApprovals = mapped
     } catch CoreError.missing {
       // Optional on older Core builds
     } catch {
@@ -308,40 +282,12 @@ extension HarnessCockpitStore {
     }
   }
 
-  @discardableResult
-  public func resolveHarnessApproval(
-    approvalId: String,
-    decision: HarnessApprovalDecision,
-    reason: String? = nil
-  ) async -> Bool {
-    let cleanId = approvalId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, transport.isCoreAPIConfigured else { return false }
-    var payload: [String: Any] = ["decision": decision.rawValue]
-    if let cleanReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanReason.isEmpty {
-      payload["reason"] = cleanReason
-    }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "approvals", cleanId, "resolve"],
-        jsonBody: payload
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let sessObj = obj["session"], !(sessObj is NSNull),
-         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
-         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData),
-         !sess.sessionId.isEmpty {
-        upsertHarnessSession(sess)
-      }
-      pendingApprovals.removeAll { $0.id == cleanId }
-      onAudit?("已处理 Harness 审批 \(cleanId)：\(decision.rawValue)")
-      onToast?("已处理审批（\(decision.label)）")
-      return true
-    } catch {
-      onAudit?("处理 Harness 审批 \(cleanId) 失败：\(error.localizedDescription)")
-      onToast?("审批操作失败：\(error.localizedDescription)")
-      return false
-    }
+  func updateReviewedSession(_ session: SupaMecAPI.HarnessSession) {
+    guard let current = harnessSessions.first(where: { $0.sessionId == session.sessionId }),
+          current.runId == session.runId, current.updatedAt <= session.updatedAt,
+          let updated = try? CoreJSON.decode(HarnessSession.self, from: CoreJSON.encode(session)),
+          updated != current else { return }
+    upsertHarnessSession(updated)
   }
 
   // MARK: - Harness Live SSE Stream (/api/harness/runs/:runId/events)
@@ -418,43 +364,8 @@ extension HarnessCockpitStore {
       ?? (obj["run_id"] as? String)
       ?? runId
 
-    func recordLiveEvent(_ summary: String) {
-      let item = HarnessLiveEvent(
-        id: eventId ?? UUID().uuidString,
-        event: resolvedEventName,
-        runId: eventRunId,
-        sessionId: sessionId,
-        summary: summary,
-        receivedAt: Date()
-      )
-      harnessLiveEvents.insert(item, at: 0)
-      if harnessLiveEvents.count > 80 {
-        harnessLiveEvents = Array(harnessLiveEvents.prefix(80))
-      }
-    }
-
     switch resolvedEventName {
-    case "session.delta":
-      guard let sid = sessionId, !sid.isEmpty else { return }
-      let channel = ((payload["channel"] as? String) ?? (obj["channel"] as? String) ?? "text").lowercased()
-      let delta = (payload["text"] as? String)
-        ?? (payload["delta"] as? String)
-        ?? (payload["chunk"] as? String)
-        ?? (obj["text"] as? String)
-        ?? (obj["delta"] as? String)
-        ?? ""
-      guard !delta.isEmpty else { return }
-      if channel == "reasoning" {
-        sessionReasoningBuffers[sid, default: ""] += delta
-      } else {
-        sessionStreamingBuffers[sid, default: ""] += delta
-      }
-
     case "session.created":
-      if let sid = sessionId, !sid.isEmpty {
-        sessionStreamingBuffers[sid] = ""
-        sessionReasoningBuffers[sid] = ""
-      }
       if let sessObj = payload["session"] ?? (payload["sessionId"] != nil || payload["session_id"] != nil ? payload : nil),
          let sData = try? JSONSerialization.data(withJSONObject: sessObj),
          let decoded = try? JSONDecoder().decode(HarnessSession.self, from: sData) {
@@ -462,7 +373,6 @@ extension HarnessCockpitStore {
       } else {
         await refreshHarnessRunDetail(runId: eventRunId)
       }
-      recordLiveEvent("新会话已创建 (\((payload["role"] as? String) ?? "agent"))")
 
     case "session.state":
       let newStateRaw = (payload["state"] as? String) ?? (payload["status"] as? String) ?? ""
@@ -479,40 +389,6 @@ extension HarnessCockpitStore {
       } else {
         await refreshHarnessRunDetail(runId: eventRunId)
       }
-      recordLiveEvent((payload["summary"] as? String) ?? (newStateRaw.isEmpty ? "会话状态更新" : "状态 → \(newStateRaw)"))
-
-    case "tool.start":
-      let toolName = (payload["toolName"] as? String) ?? (payload["tool"] as? String) ?? (payload["name"] as? String) ?? "tool"
-      recordLiveEvent("开始执行工具 \(toolName)")
-
-    case "tool.end":
-      let toolName = (payload["toolName"] as? String) ?? (payload["tool"] as? String) ?? (payload["name"] as? String) ?? "tool"
-      let isError = (payload["isError"] as? Bool) ?? (payload["is_error"] as? Bool) ?? false
-      recordLiveEvent("工具 \(toolName) \(isError ? "执行失败" : "完成")")
-
-    case "board.message", "board.posted":
-      if let msgObj = payload["message"] ?? ((payload["msgId"] != nil || payload["msg_id"] != nil || payload["messageId"] != nil || payload["message_id"] != nil) ? payload : nil),
-         let mData = try? JSONSerialization.data(withJSONObject: msgObj),
-         let decoded = try? JSONDecoder().decode(HarnessBoardMessage.self, from: mData) {
-        if !harnessBoardMessages.contains(where: { $0.msgId == decoded.msgId }) {
-          harnessBoardMessages.append(decoded)
-        }
-      }
-      recordLiveEvent((payload["body"] as? String) ?? "群聊协作板新消息")
-
-    case "task.created", "task.updated":
-      if let taskObj = payload["task"] ?? (payload["taskId"] != nil || payload["task_id"] != nil ? payload : nil),
-         let tData = try? JSONSerialization.data(withJSONObject: taskObj),
-         let decoded = try? JSONDecoder().decode(HarnessTask.self, from: tData) {
-        if let idx = harnessTasks.firstIndex(where: { $0.taskId == decoded.taskId }) {
-          harnessTasks[idx] = decoded
-        } else {
-          harnessTasks.append(decoded)
-        }
-      } else {
-        await refreshHarnessRunDetail(runId: eventRunId)
-      }
-      recordLiveEvent((payload["title"] as? String) ?? (payload["status"] as? String) ?? "任务状态更新")
 
     case "run.state":
       let newStateRaw = (payload["state"] as? String) ?? ""
@@ -522,7 +398,6 @@ extension HarnessCockpitStore {
       } else {
         await refreshHarnessRunDetail(runId: eventRunId)
       }
-      recordLiveEvent("Run 状态 → \(newStateRaw.isEmpty ? "updated" : newStateRaw)")
 
     case "approval.required":
       let approvalId = (payload["approvalId"] as? String)
@@ -556,7 +431,6 @@ extension HarnessCockpitStore {
       pendingApprovals.removeAll { $0.id == approvalId }
       pendingApprovals.insert(approval, at: 0)
       if pendingApprovals.count > 40 { pendingApprovals = Array(pendingApprovals.prefix(40)) }
-      recordLiveEvent("待审批：\(toolName) · \(reason)")
       onToast?("需要审批：\(toolName)")
 
     case "approval.resolved":
@@ -565,25 +439,15 @@ extension HarnessCockpitStore {
         ?? (obj["approvalId"] as? String)
         ?? ""
       if !approvalId.isEmpty { pendingApprovals.removeAll { $0.id == approvalId } }
-      let toolName = (payload["toolName"] as? String) ?? (payload["tool"] as? String) ?? "操作"
-      let decision = (payload["decision"] as? String) ?? ((payload["approved"] as? Bool) == true ? "approve_once" : "deny")
-      recordLiveEvent("审批已处理：\(toolName) → \(decision)")
 
     case "chief.proactive_turn":
       onProactiveTurnSSE?(resolvedEventName, dataString)
-      let text = (payload["text"] as? String) ?? (payload["message"] as? String) ?? ""
-      if !text.isEmpty {
-        recordLiveEvent("Chief 主动回合：\(String(text.prefix(80)))")
-      }
 
     case "session_updated", "run_updated":
-      let summary = (payload["summary"] as? String) ?? (payload["message"] as? String) ?? (payload["text"] as? String) ?? dataString
-      recordLiveEvent(summary)
       await refreshHarnessRunDetail(runId: eventRunId)
 
     default:
-      let summary = (payload["summary"] as? String) ?? (payload["message"] as? String) ?? (payload["text"] as? String) ?? dataString
-      recordLiveEvent(summary)
+      break
     }
   }
 }

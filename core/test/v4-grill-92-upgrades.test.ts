@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -67,13 +67,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
       async turn() {
         triageCalls += 1
         return chatResp(
-          JSON.stringify({
-            mode: 'generator_verifier_dag',
-            confidence: 0.91,
-            reason: 'ambiguous compound mutation request',
-            requiresVerification: true,
-            suggestedSubagentCount: 2,
-          }),
+          JSON.stringify({ items: [{ id: 'request', answers: { mode: 'generator_verifier_dag' } }] }),
           [],
           'external-flash',
         )
@@ -398,7 +392,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     })
     assert.equal(cleanRes.updated, true)
 
-    // Draft edit containing specific phrase replacement -> stays ONLY in private-brain, withheld from work-brain!
+    // A one-off phrase replacement cannot become a learned rule without a decision.
     const draftRes = learnStyleFromCorrection({
       owner: OWNER,
       memfs: memoryRouter.dualBrain.memfs,
@@ -406,7 +400,8 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
       originalText: '请联系内部代号 ProjectApollo 负责人审批预算方案并确认合同金额细节。',
       editedText: '请联系公共接口人同步技术评审排期并确认里程碑节点。',
     })
-    assert.equal(draftRes.updated, true)
+    assert.equal(draftRes.updated, false)
+    assert(draftRes.diffAnalysis?.removedLines.some(line => line.includes('ProjectApollo')))
 
     learnStyleFromCorrection({
       owner: OWNER, memfs: memoryRouter.memfs, kind: 'verbal_correction',
@@ -417,7 +412,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.ok(privatePlaybook.includes('Use our family shorthand.'))
     assert.ok(!workPlaybook.includes('Use our family shorthand.'))
     assert.ok(privatePlaybook.includes('结论先行'))
-    assert.ok(privatePlaybook.includes('ProjectApollo'))
+    assert.ok(!privatePlaybook.includes('ProjectApollo'))
     assert.ok(workPlaybook.includes('结论先行'), 'work-brain must inherit safe formatting style rule')
     assert.ok(!workPlaybook.includes('ProjectApollo'), 'work-brain must never leak private draft replacement literals')
     assert.ok(!workPlaybook.includes('prefer "'), 'work-brain must omit literal phrase-replacement rules')
@@ -474,7 +469,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.ok(hit1.sections.some(sec => sec.stages.includes('sparse_sketch')))
   })
 
-  it('5. Explicit citation Beta(alpha,beta) attribution, parameterized trajectory steps & read-only skill auto-promotion', async (t) => {
+  it('5. Explicit citation Beta(alpha,beta) attribution, parameterized trajectory steps & read-only skill drafts', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'v4-grill-evolve-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
@@ -548,9 +543,7 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.equal(rel.sampleCount, 1, 'the page cited in the answer receives credit once')
     assert.ok(rel.alpha > 2, `expected Beta alpha > 2 prior, got ${rel.alpha}`)
 
-    // SkillDistiller + UnifiedToolPlane:
-    // 1) Read-only skill (query_kb + repo_search) passes Eval replay gate and AUTO-PROMOTES to live skillsDir!
-    // 2) Mutating/draft skill (query_kb + create_draft) stays in candidates + learning_proposals (status='open')!
+    // Read-only and mutating trajectories both need machine replay before publication.
     const toolPlane = new UnifiedToolPlane()
     toolPlane.register({
       name: 'query_kb',
@@ -622,16 +615,13 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.ok(distilled.some(c => c.slug === 'audit-rpc-latency'))
     assert.ok(distilled.some(c => c.slug === 'draft-rpc-escalation'))
 
-    const promotedReadOnlyPath = join(skillsDir, 'audit-rpc-latency', 'SKILL.md')
-    assert.equal(existsSync(promotedReadOnlyPath), true, 'Eval-passing read-only skill must auto-promote to live skillsDir')
-    assert.ok(readFileSync(promotedReadOnlyPath, 'utf8').includes('query_kb'))
-
-    const unpromotedMutatingPath = join(skillsDir, 'draft-rpc-escalation', 'SKILL.md')
-    assert.equal(existsSync(unpromotedMutatingPath), false, 'Skill with write/draft tools must NOT auto-promote without owner approval')
-    const openProposal = store.rawDb
-      .prepare("SELECT status FROM learning_proposals WHERE owner = ? AND kind = 'skill_promote' AND scope_key = 'skill:draft-rpc-escalation' ORDER BY created_at DESC LIMIT 1")
-      .get(OWNER) as { status: string } | undefined
-    assert.equal(openProposal?.status, 'open')
+    for (const slug of ['audit-rpc-latency', 'draft-rpc-escalation']) {
+      const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:' + slug })
+      assert.equal(draft?.status, 'open')
+      assert.equal(draft.payload.state, 'proposed')
+      assert.match(String(draft.payload.skillMarkdown), /query_kb/)
+      assert.equal(existsSync(join(skillsDir, slug, 'SKILL.md')), false)
+    }
   })
 
   it('6. AttentionEngine 45s mic-mute meeting hysteresis & bounded DeferredAgency (<=2 concurrency, 12k budget, <20% battery guard, <50ms abort)', async (t) => {

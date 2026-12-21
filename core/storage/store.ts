@@ -1,3 +1,4 @@
+import { peopleStorage } from './people-storage.ts'
 import { CoreContext } from '../context.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
@@ -145,6 +146,7 @@ export class Store {
   readonly knowledgeJournal: KnowledgeJournal
   readonly deferredCards: ReturnType<typeof createDeferredCardsHandle>
   readonly harness: HarnessStore
+  readonly peopleStorage: ReturnType<typeof peopleStorage>
   readonly packKv: PackKVStore
   /** The one claims store for this database; everything that writes claims shares it so change hooks fire. */
   readonly claims: ClaimsStore
@@ -157,6 +159,7 @@ export class Store {
     this.db = new DatabaseSync(path)
     try {
       migrate(this.db, MIGRATIONS)
+      this.peopleStorage = peopleStorage(this.db)
       ensureReviewLearningsOriginSupport(this.db)
       this.claims = new ClaimsStore(this.db, loopOptions?.nowMs)
       this.openLoops = new UnifiedLoopLedger(this.db, { ...loopOptions, claims: loopOptions?.claims ?? this.claims })

@@ -10,7 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
-import { HttpModel,ModelFailure,RecordedModel,modelRecordKey,recordingModel } from '../model/structured.ts'
+import { HttpModel,ModelFailure,ModelPolicyViolationError,RecordedModel,modelRecordKey,recordingModel } from '../model/structured.ts'
 import type { ModelRequest } from '../ports.ts'
 import { accepted,directed,type ChatLine,type ChatScope,type ChatVerdict } from '../derive/chat-intake.ts'
 import { personalLedgerResponse,messageContextResponse } from '../api/schemas.ts'
@@ -42,7 +42,12 @@ it('separates a model recording by purpose, schema, sensitivity and prompt and r
   assert.deepEqual(await approved.generate(req),{yes:true});assert.deepEqual(sleeps,[2000,8000]);assert.equal(calls,4)
   calls=0
   const third=new HttpModel({...modelConfig,firstParty:false},async()=>{calls++;return new Response(null,{status:400})})
-  for(const sensitivity of ['l4','unknown'] as const)await assert.rejects(third.generate({...req,sensitivity}),{kind:'route'})
+  for(const sensitivity of ['l4','unknown'] as const) {
+    await assert.rejects(third.generate({...req,sensitivity}),
+      error=>error instanceof ModelPolicyViolationError && error.kind==='route' && error.sensitivity===sensitivity)
+  }
+  const noToken=new HttpModel({...modelConfig,tokenEnv:'FIXTURE_EMPTY'},async()=>assert.fail('no transport'),undefined,()=> '')
+  await assert.rejects(noToken.generate(req),error=>error instanceof ModelFailure && error.kind==='route' && !(error instanceof ModelPolicyViolationError))
   assert.equal(calls,0)
   const invalid=new HttpModel(modelConfig,async()=>{calls++;return Response.json({choices:[{message:{content:'private invalid sample'}}]})})
   await assert.rejects(invalid.generate(req),e=>e instanceof ModelFailure && e.kind==='invalid_output' && !e.message.includes('private invalid sample'))

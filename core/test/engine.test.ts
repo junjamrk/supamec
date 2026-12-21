@@ -23,7 +23,7 @@ import {
   DaemonStartupError,
   parseCoreCliArgs,
 } from '../main.ts'
-import { computePluginDirectoryDigest } from '../../packs/dynamic-loader-security.ts'
+import { computeScenarioDirectoryDigest } from '../../packs/scenario-loader-security.ts'
 import { codingPack } from '../../packs/coding/index.ts'
 import { feishuPack } from '../../packs/feishu/index.ts'
 import { feishuRecognizers } from '../../packs/feishu/recognizers/index.ts'
@@ -315,7 +315,7 @@ it('boots core/main.ts with live defaults, --observe-only override, fail-closed 
   })
 
   assert.equal(daemon.config.observeOnly, false)
-  const expectedBasePacks = ['coding', 'research', 'github']
+  const expectedBasePacks = ['coding', 'research', 'github', 'work']
   const expectedPacks = daemon.packsEnabled.includes('bytedance')
     ? [...expectedBasePacks, 'bytedance']
     : expectedBasePacks
@@ -599,17 +599,15 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and d
   const pluginDir = join(folder, 'plugins', 'demo-plugin')
   mkdirSync(pluginDir, { recursive: true })
   const manifest = {
-    id: 'demo-plugin',
-    name: 'Demo Plugin',
-    version: '1.0.0',
-    kind: 'tool',
-    permissions: ['tools'],
-    trust: 'untrusted',
-    enabled: false,
+    protocol: 'supamec.scenario.v1',
+    id: 'demo-plugin', name: 'Demo', version: '1.0.0', author: 'Fixture', description: 'Disabled MCP scenario',
+    trust: 'declarative', enabled: false,
+    sources: { reads: [], brings: [] }, sessions: [], assistants: [], actions: [], automations: [], skills: [],
+    tools: { mcp: [{ command: process.execPath, args: [], permissions: ['tools'] }] },
   }
-  const manifestPath = join(pluginDir, 'plugin.json')
+  const manifestPath = join(pluginDir, 'scenario.json')
   writeFileSync(manifestPath, JSON.stringify(manifest))
-  writeFileSync(manifestPath, JSON.stringify({ ...manifest, integrity: computePluginDirectoryDigest(pluginDir) }))
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, integrity: computeScenarioDirectoryDigest(pluginDir) }))
 
   const triageCalls: string[] = []
   const daemon = createSuperAgentDaemon({

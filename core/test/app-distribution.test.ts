@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, sign } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import https from 'node:https'
 import { tmpdir } from 'node:os'
@@ -11,14 +11,17 @@ import { test, type TestContext } from 'node:test'
 import {
   catalogPublisher, generateAppKeys, packApp, publishApp, rollbackApp, syncApp, verifyAppRelease,
 } from '../extensions/app-distribution.ts'
-import { appManifestV1 } from '../extensions/app-manifest.ts'
+import { catalogScenarioSchema } from '../extensions/scenario-manifest.ts'
 import { AppMarket } from '../extensions/app-market.ts'
 import { checkAdapter, checkAppSandbox } from '../extensions/app-sandbox.ts'
 import { EphemeralCaAuthority } from '../security/egress-broker/ephemeral-ca.ts'
 
 const app = {
-  protocol:'supamec.app.v1', id:'sample', name:'Sample', author:'Local', version:'1.0.0', description:'Example',
-  source:{protocol:'observation.v1',pollIntervalMs:30000}, agents:[{id:'check',name:'Check',task:'Check the observation'}],
+  protocol:'supamec.scenario.v1',trust:'data', id:'sample', name:'Sample', author:'Local', version:'1.0.0', description:'Example',
+  sources:{reads:[],brings:[],observation:{protocol:'observation.v1',pollIntervalMs:30000}},
+  sessions:[{kind:'app',unit:'per-installation',surface:'builtin:feed'}],
+  tools:{mcp:[]},actions:[],automations:[],skills:[],
+  assistants:[{id:'check',name:'Check',task:'Check the observation'}],
   memory:{recent:2}, acceptance:{agent:'check',field:'verified',equals:true},
 }
 function fixture(t: TestContext) {
@@ -47,7 +50,7 @@ test('local publication and explicit rollback only stage candidates, grants stay
   assert.equal(first.digest,item().digest)
   market.change('sample','install',first.digest)
   const journal = item().journalPath
-  write({version:'1.10.0',agents:[...app.agents,{id:'review',name:'Review',task:'Review',after:['check']}]})
+  write({version:'1.10.0',assistants:[...app.assistants,{id:'review',name:'Review',task:'Review',after:['check']}]})
   const next = publishApp(src,key,repo)
   assert.deepEqual(await syncApp(state,latest,pub,'sample'),next)
   assert.deepEqual(await syncApp(state,latest,pub,'sample'),next)
@@ -75,6 +78,58 @@ test('local publication and explicit rollback only stage candidates, grants stay
   assert.deepEqual(await syncApp(state,latest,pub),next)
 })
 
+test('a signed UI is a proposal and every additional permission needs a newly approved digest',async t=>{
+  const {src,key,pub,state,repo,write}=fixture(t)
+  const latest=join(repo,'sample/latest.json')
+  const first=publishApp(src,key,repo)
+  await syncApp(state,latest,pub)
+  const market=new AppMarket({owner:'alice',stateDir:state})
+  market.change('sample','install',first.digest)
+  market.mount('alice')
+  const resource='ui://sample/index.html'
+  write({version:'2.0.0',trust:'sandboxed-ui',ui:{resource,html:'<p>Summary</p>'},
+    sessions:[{kind:'app',unit:'per-installation',surface:resource}],
+    actions:[{id:'submit',kind:'order',audience:'from-session',defaultLevel:'ask'}]})
+  const next=publishApp(src,key,repo)
+  assert.deepEqual(next.permissions,['observations:read','agents:trigger','history:subject',
+    'ui:sandboxed','action:submit:order:ask'])
+  assert.deepEqual(await syncApp(state,latest,pub),next)
+  assert.deepEqual(market.list()[0]?.permissions,next.permissions)
+  assert.equal(market.activeGrants()[0]?.manifest.trust,'data')
+  assert.throws(()=>market.change('sample','update',first.digest),/changed/)
+  assert.equal(new AppMarket({owner:'alice',stateDir:state}).mount('alice')[0]?.manifest?.trust,'data')
+  market.change('sample','update',next.digest)
+  assert.deepEqual(market.activeGrants(),[])
+  assert.equal(market.mount('alice')[0]?.manifest?.trust,'sandboxed-ui')
+})
+
+test('a retired signed version still pins its publisher and version but cannot be staged or rolled back',async t=>{
+  const {src,key,pub,state,repo,write}=fixture(t)
+  const dir=join(state,'apps/releases/sample')
+  const catalog=join(state,'apps/catalog')
+  mkdirSync(dir,{recursive:true})
+  mkdirSync(catalog)
+  const payload=JSON.stringify({protocol:'retired',id:'sample',version:'1.0.0'})
+  const body=Buffer.from(payload).toString('base64url')
+  const signature=sign(null,Buffer.from('supamec.release.v1\napp\n'+body),readFileSync(key)).toString('base64url')
+  const old=join(dir,'1.0.0.json')
+  writeFileSync(old,JSON.stringify({protocol:'supamec.release.v1',kind:'app',body,signature}))
+  writeFileSync(join(dir,'publisher.pub'),readFileSync(pub))
+  writeFileSync(join(catalog,'sample.json'),payload)
+  const market=new AppMarket({owner:'alice',stateDir:state,onInvalid:()=>{}})
+  assert.deepEqual(market.list(),[])
+  await assert.rejects(syncApp(state,old,pub))
+  const latest=join(repo,'sample/latest.json')
+  publishApp(src,key,repo)
+  await assert.rejects(syncApp(state,latest,pub),/different digest/)
+  write({version:'2.0.0'})
+  const next=publishApp(src,key,repo)
+  assert.deepEqual(await syncApp(state,latest,pub),next)
+  assert.throws(()=>rollbackApp(state,'sample','1.0.0',pub))
+  assert.equal(market.list()[0]?.digest,next.digest)
+  assert.deepEqual(market.mount('alice'),[])
+})
+
 test('signed and local proposals cannot replace each other, bundled IDs, publisher pins or cached versions',async t=>{
   const {root,src,key,pub,release,state,write,publisher} = fixture(t)
   const market = new AppMarket({stateDir:root,owner:'alice',onInvalid:()=>{}})
@@ -85,7 +140,7 @@ test('signed and local proposals cannot replace each other, bundled IDs, publish
   await assert.rejects(syncApp(state,release,pub,'wrong'),/identity/)
   await syncApp(state,release,pub)
   const dir = join(state,'apps/catalog')
-  const parsed = appManifestV1.parse(app)
+  const parsed = catalogScenarioSchema.parse(app)
   assert.equal(catalogPublisher(dir,parsed),publisher)
   assert.throws(()=>catalogPublisher(dir,{...parsed,name:'modified'}),/Modified/)
   const signed = new AppMarket({owner:'bob',stateDir:state,onInvalid:()=>{}})
@@ -155,7 +210,10 @@ test('release validation fails closed for tampering, authority fields, unsafe in
   assert.equal(existsSync(state),false)
   writeFileSync(release,Buffer.alloc(100_000))
   await assert.rejects(verifyAppRelease(release,pub),/size/)
-  for (const change of [{entrypoint:'exec'}, {permissions:['network']}, {version:'01.0.1'}, {id:'../etc'}]) {
+  for (const change of [{entrypoint:'exec'}, {permissions:['network']}, {version:'01.0.1'}, {id:'../etc'},
+    {trust:'trusted-worker',worker:{kind:'pack',entrypoint:'index.js',permissions:[]}},
+    {trust:'declarative',tools:{mcp:[{command:'node',permissions:[]}]}},
+    {trust:'declarative',sources:{...app.sources,reads:['im.*']}}]) {
     write(change)
     assert.throws(()=>packApp(src,key,join(root,'unsafe.json')))
   }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { RuntimePermissionBridge, RuntimePermissionDecision, RuntimePermissionRequest } from '../../runtime/adapter.ts'
+import { isAcpMutationKind } from '../../runtime/acp-adapter/client-policy.ts'
 import { immutableSet } from '../../sdk/collections.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import type { HarnessRun, HarnessSession } from '../schema.ts'
@@ -26,7 +27,8 @@ export function createAcpPermissionBridge(
     const session = core.store.getSession(ctx.session.sessionId) ?? ctx.session
     const toolName = acpPolicyToolName(request.kind)
     const args = permissionArgs(request)
-    const verdict = core.policyGate
+    const mutation = isAcpMutationKind(request.kind)
+    const evaluate = (args: Record<string, unknown>) => core.policyGate
       ? core.policyGate.evaluateToolCall({
           owner: ctx.run.owner,
           tool: toolName,
@@ -41,6 +43,15 @@ export function createAcpPermissionBridge(
           taintTags: session.taintTags,
         })
       : { decision: 'require_approval' as const, reason: 'no_policy_gate' }
+    let verdict = evaluate(args)
+    if (mutation) {
+      for (const { path } of request.locations) {
+        if (verdict.decision === 'deny') break
+        if (path === args.path) continue
+        const location = evaluate({ ...args, path })
+        if (location.decision !== 'always_allow') verdict = location
+      }
+    }
     const settle = (decision: RuntimePermissionDecision, reason: string, approvalId?: string): RuntimePermissionDecision => {
       core.emitAndRecordEvent({
         runId: session.runId,
@@ -55,7 +66,8 @@ export function createAcpPermissionBridge(
 
     if (verdict.decision === 'always_allow') return settle('allow', verdict.reason)
     if (verdict.decision === 'deny') return settle('reject', verdict.reason)
-    if (core.store.approvals.consumeGrant(session.sessionId, toolName, core.nowMs())) return settle('allow', 'owner_grant')
+    // A stored session/tool grant cannot establish which file or turn the owner approved.
+    if (!mutation && core.store.approvals.consumeGrant(session.sessionId, toolName, core.nowMs())) return settle('allow', 'owner_grant')
     if (signal.aborted) return settle('reject', 'turn_cancelled')
 
     const approvalId = `appr_${randomUUID()}`
@@ -85,6 +97,7 @@ function permissionArgs(request: RuntimePermissionRequest): Record<string, unkno
   const raw = request.rawInput
   return {
     ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : raw === undefined ? {} : { input: raw }),
+    ...(isAcpMutationKind(request.kind) && request.locations.length === 1 ? { path: request.locations[0]?.path } : {}),
     ...(request.locations.length ? { paths: request.locations.map((l) => l.path) } : {}),
     readOnly: READ_ONLY_KINDS.has(request.kind),
   }

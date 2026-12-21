@@ -87,6 +87,7 @@ export interface RedLineInput {
   op?: OutboundOp
   domainIntent?: DomainActionIntent
   text?: string
+  inbound?: readonly { id: string; text: string }[]
   audience?: readonly Ref[]
   externalMembers?: readonly Ref[]
   ownerTenant?: string
@@ -151,6 +152,22 @@ export interface AppliedRuleSnapshot {
   verifiedEffective?: boolean
 }
 
+/** Bind a delayed auto-send to its original policy and inbound message, without copying inbound text. */
+export interface SourceAutoContext {
+  sessionLevel: AutonomyLevel | null
+  inboundMessageId: string
+  inboundModel?: string
+  inboundAuthorKind: 'human' | 'bot' | 'agent'
+  inboundReplyTo?: string
+}
+
+/** Immutable conversation state reviewed with a reply. No message content is duplicated. */
+export type SourceReply = {
+  head: string
+  obligations?: ReadonlyArray<{ id: string; actionVersion: string }>
+  replaces?: { id: string; version: number }
+}
+
 export interface OutboundIntentRecord {
   owner: string
   idempotencyKey: string
@@ -191,6 +208,8 @@ export interface OutboundIntentRecord {
   contactRef?: string
   category?: string
   autonomy?: AutonomyLevel
+  sourceAuto?: SourceAutoContext
+  sourceReply?: SourceReply
   sendChannel?: ExtensibleSendChannel
   isChildSession?: boolean
   memoryTrustTags?: string[]
@@ -232,6 +251,8 @@ export interface SaveDraftIntentInput {
   contactRef?: string
   category?: string
   autonomy?: AutonomyLevel
+  sourceAuto?: SourceAutoContext
+  sourceReply?: SourceReply
   sendChannel?: ExtensibleSendChannel
   isChildSession?: boolean
   memoryTrustTags?: readonly string[]

@@ -1,3 +1,4 @@
+import { sessionMemory } from '../../sessions/memory.ts'
 import { z } from 'zod'
 import { messageRefSchema, participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../../domain.ts'
 import {
@@ -13,6 +14,14 @@ export function resolveChiefReadCaller(ctx: ChiefToolContext): 'owner' | 'extern
   if (ctx.origin === 'owner_local') return 'owner'
   if (ctx.origin === 'system_observation' && ctx.firstPartyModel === true) return 'owner'
   return 'external'
+}
+
+export function toolMemory(ctx: ChiefToolContext) {
+  const access = ctx.sessionId ? sessionMemory(ctx.store.harness, ctx) : undefined
+  if (access === null) return null
+  const caller = resolveChiefReadCaller(ctx)
+  const maxSens = caller === 'external' || access?.allowPrivate === false ? 'normal' : (ctx.maxSensitivity ?? 'l4')
+  return { ...access, caller, maxSens }
 }
 
 export function isSensitivityAllowed(level: SensitivityLevel, maxSensitivity?: SensitivityLevel): boolean {
@@ -145,7 +154,7 @@ export const getEntityStatusSchema = z.object({
 }).strict()
 
 export const manageMemorySchema = z.object({
-  action: z.enum(['list', 'write', 'undo']).describe('list 查询；write 写入或提议；undo 撤销上次修改'),
+  action: z.enum(['list', 'write', 'undo']).describe('list 查询；write 写入（非本人来源写入当前助手的笔记）；undo 撤销上次修改'),
   section: z.enum(['user', 'soul', 'memory', 'fact']).optional().describe('记忆分区（write 必填）'),
   project: z.string().trim().min(1).max(120).optional().describe('项目作用域（默认 global）'),
   key: z.string().trim().min(1).max(120).optional().describe('键名（write 必填）'),

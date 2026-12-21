@@ -96,6 +96,12 @@ export const resolvedDialsSchema = z.object({
   extra: z.record(chosen(z.unknown())),
 })
 
+export const autoUndoRecheckSchema = z.object({
+  held: z.array(z.string()).describe('Pending automatic sends the new setting no longer allows, now held for approval.'),
+  failed: z.array(z.object({ id: z.string(), error: z.string() }))
+    .describe('Pending automatic sends that could not be held. They still cannot send: sending rechecks the setting.'),
+}).describe('Recheck of pending automatic sends after the setting was saved.')
+
 export const policyDialSchema = z.object({
   owner: z.string(), scopeKey: z.string(), field: z.string(), value: z.unknown(), revision: z.number().int(), updatedAt: timestamp,
 })

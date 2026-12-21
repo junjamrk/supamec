@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ScenarioPack } from '../pack-ports.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { RoutineScheduler, RoutineState } from './routines.ts'
+import { automationPlanSchema } from './automation-plan.ts'
 import type { Store } from '../storage/store.ts'
 
 /** Pack-owned schedules keep their user state and last occurrence across reinstall. */
@@ -78,7 +79,16 @@ export function packSchedules(store: Store, scheduler: RoutineScheduler, sync: A
             || existing.scheduleExpr !== (seed.scheduleExpr ?? null) || existing.agentSpecId !== agentSpecId
             || JSON.stringify(existing.match) !== JSON.stringify(seed.match ?? null)) continue
         }
-        const definition = { title: seed.title, scheduleExpr: seed.scheduleExpr ?? null, match: seed.match ?? null, agentSpecId }
+        const plan = seed.plan ? automationPlanSchema.parse(seed.plan)
+          : seed.agentSpecId && presetIds.has(seed.agentSpecId) ? automationPlanSchema.parse({
+            origin: 'pack', instructions: typeof seed.match?.prompt === 'string' ? seed.match.prompt : seed.title,
+            runsIn: { kind: 'new' }, resultsTo: { session: true, briefing: true }, silentWhenIdle: true,
+          }) : undefined
+        if (plan && (plan.origin !== 'pack' || plan.resultsTo.chat || plan.runsIn.kind !== 'new' ||
+            !seed.agentSpecId || !presetIds.has(seed.agentSpecId))) throw Error('Invalid pack-owned automation')
+        const definition = {
+          title: seed.title, scheduleExpr: seed.scheduleExpr ?? null, match: seed.match ?? null, agentSpecId, plan,
+        }
         const state = (binding?.resume_state as RoutineState | undefined) ?? existing?.state ?? (seed.enabled === false ? 'paused' : 'active')
         if (!existing) scheduler.createRoutine({ routineId: id, owner, kind: seed.kind, ...definition, state })
         else scheduler.updateRoutine(id, { ...definition, state })

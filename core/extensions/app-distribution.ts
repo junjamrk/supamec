@@ -1,19 +1,18 @@
+import { publicDownload } from '../security/public-https.ts'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
-import { lookup } from 'node:dns'
-import https from 'node:https'
-import { isIP } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { isPrivateOrLoopbackHost } from '../security/egress-broker/network-policy.ts'
-import { appManifestV1, appPermissions, type AppManifestV1 } from './app-manifest.ts'
+import { appPermissions } from './scenario-compiler.ts'
+import { catalogScenarioSchema, type CatalogScenario } from './scenario-manifest.ts'
 
 const maxBody = 64 * 1024
 const maxRelease = 96 * 1024
 const name = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/u)
 const version = z.string().regex(/^(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}$/u)
+const releaseIdentity = z.object({ id:name, version })
 const releaseSchema = z.object({
   protocol: z.literal('supamec.release.v1'), kind: z.enum(['app', 'mcp-check']),
   body: z.string().min(1).regex(/^[A-Za-z0-9_-]+$/u), signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u),
@@ -22,7 +21,7 @@ type Release = z.infer<typeof releaseSchema>
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 const keyId = (key: KeyObject) => hash(key.export({ format:'der', type:'spki' }))
 const utf8 = (data: Buffer) => new TextDecoder('utf-8',{fatal:true}).decode(data)
-const manifestBytes = (app: AppManifestV1) => Buffer.from(JSON.stringify(app))
+const manifestBytes = (app: CatalogScenario) => Buffer.from(JSON.stringify(app))
 const message = (kind: Release['kind'], body: string) => Buffer.from('supamec.release.v1\n'+kind+'\n'+body)
 const stat = (path: string) => lstatSync(path,{throwIfNoEntry:false})
 
@@ -65,7 +64,7 @@ export function generateAppKeys(prefix: string) {
 }
 
 function manifest(data: Buffer) {
-  const app = appManifestV1.parse(JSON.parse(utf8(data)))
+  const app = catalogScenarioSchema.parse(JSON.parse(utf8(data)))
   version.parse(app.version)
   return app
 }
@@ -83,7 +82,7 @@ function signed(path: string, keyPath: string, kind: Release['kind']) {
   return {release, publicKey:createPublicKey(key), app, payload}
 }
 
-function inspect(bytes: Buffer, publicKey: KeyObject) {
+function verifyEnvelope(bytes: Buffer, publicKey: KeyObject) {
   const release = releaseSchema.parse(JSON.parse(utf8(bytes)))
   const {kind,body,signature} = release
   const raw = Buffer.from(signature,'base64url')
@@ -92,7 +91,11 @@ function inspect(bytes: Buffer, publicKey: KeyObject) {
   }
   const payload = Buffer.from(body,'base64url')
   if (payload.length > maxBody || payload.toString('base64url') !== body) throw new Error('Invalid release body')
-  const app = kind === 'app' ? manifest(payload) : undefined
+  return {release, publicKey, payload}
+}
+
+function inspect({release, publicKey, payload}: ReturnType<typeof verifyEnvelope>) {
+  const app = release.kind === 'app' ? manifest(payload) : undefined
   if (app && !manifestBytes(app).equals(payload)) throw new Error('Noncanonical manifest')
   return {release, publicKey, app, payload}
 }
@@ -109,50 +112,12 @@ export function packApp(path: string, keyPath: string, output: string, kind: Rel
   return describe(result)
 }
 
-// Resolve once inside the actual TLS socket lookup. No redirects, proxy settings,
-// remote keys or credentials. The URL is supplied by the operator, never by an app.
-function download(url: URL): Promise<Buffer> {
-  if (url.protocol !== 'https:' || url.port || url.username || url.password || url.hash ||
-    !url.hostname.includes('.') || isIP(url.hostname) || isPrivateOrLoopbackHost(url.hostname)) {
-    throw new Error('Expected a public HTTPS origin')
-  }
-  return new Promise((resolveDownload,reject) => {
-    const request = https.get(url, {
-      agent:false, rejectUnauthorized:true, signal:AbortSignal.timeout(8_000),
-      lookup(host, opts, done) {
-        lookup(host,{all:true},(err,addresses) => {
-          const ip = addresses?.[0]
-          if (err || !ip || addresses.some(a => isPrivateOrLoopbackHost(a.address))) {
-            return done(new Error('Release host not allowed'),'',4)
-          }
-          if (opts.all) done(null,addresses)
-          else done(null,ip.address,ip.family)
-        })
-      },
-    }, response => {
-      response.on('error',reject)
-      if (response.statusCode !== 200 || response.headers['content-encoding'] || Number(response.headers['content-length']) > maxRelease) {
-        response.destroy(); reject(new Error('Invalid release response')); return
-      }
-      const chunks: Buffer[] = []
-      let size = 0
-      response.on('data',(chunk: Buffer) => {
-        size += chunk.length
-        if (size > maxRelease) { response.destroy(new Error('Release exceeds byte limit')); return }
-        chunks.push(chunk)
-      })
-      response.on('end',() => response.complete ? resolveDownload(Buffer.concat(chunks)) : reject(new Error('Incomplete release')))
-    })
-    request.on('error',reject)
-  })
-}
-
 const remote = (source: string) => /^[a-z][a-z+.-]*:/iu.test(source)
 
 async function load(source: string, publicPath: string) {
   const key = publisherKey(publicPath)
-  const bytes = remote(source) ? await download(new URL(source)) : boundedFile(source,maxRelease)
-  return inspect(bytes,key)
+  const bytes = remote(source) ? (await publicDownload(new URL(source), maxRelease)).bytes : boundedFile(source,maxRelease)
+  return inspect(verifyEnvelope(bytes,key))
 }
 
 export async function verifyAppRelease(source: string, publicPath: string) {
@@ -160,7 +125,7 @@ export async function verifyAppRelease(source: string, publicPath: string) {
 }
 
 export function approvedAdapter(path: string, publicPath: string, approvedDigest: string) {
-  const result = inspect(boundedFile(path,maxRelease),publisherKey(publicPath))
+  const result = verifyEnvelope(boundedFile(path,maxRelease),publisherKey(publicPath))
   if (result.release.kind !== 'mcp-check' || hash(result.payload) !== approvedDigest) throw new Error('Expected approved adapter digest')
   return result.payload
 }
@@ -193,9 +158,12 @@ function compare(a: string, b: string) {
   return 0
 }
 
+// Signed history pins versions even after a protocol retires. Rollback still needs a current manifest.
 function cached(dir: string, id: string, v: string, key: KeyObject) {
-  const result = inspect(boundedFile(join(dir,version.parse(v)+'.json'),maxRelease), key)
-  if (result.app?.id !== id || result.app.version !== v) throw new Error('Release identity mismatch')
+  const result = verifyEnvelope(boundedFile(join(dir,version.parse(v)+'.json'),maxRelease),key)
+  if (result.release.kind !== 'app') throw new Error('Release identity mismatch')
+  const entry = releaseIdentity.parse(JSON.parse(utf8(result.payload)))
+  if (entry.id !== id || entry.version !== v) throw new Error('Release identity mismatch')
   return result
 }
 
@@ -203,7 +171,7 @@ function cached(dir: string, id: string, v: string, key: KeyObject) {
 // including after an explicit rollback. Only newer releases can advance the high-water mark.
 function remember(dir: string, result: Verified) {
   const {app, publicKey} = result
-  if (!app) throw new Error('Only declarative apps are distributable')
+  if (!app) throw new Error('Expected a catalog scenario release')
   const pub = join(dir,'publisher.pub')
   if (!stat(pub)) {
     if (readdirSync(dir).some(f=>f!=='.publishing')) throw new Error('Missing publisher pin')
@@ -234,7 +202,11 @@ export function publishApp(path: string, keyPath: string, repository: string) {
 
 // Local unsigned manifests remain proposals. Managed candidates must still
 // correspond byte for byte to an independently verified release in the cache.
-export function catalogPublisher(catalogDir: string, app: AppManifestV1) {
+export function catalogPublisher(catalogDir: string, app: CatalogScenario) {
+  return pinnedPublisher(catalogDir,app,manifestBytes(app))
+}
+
+function pinnedPublisher(catalogDir: string, app: z.infer<typeof releaseIdentity>, payload: Buffer) {
   const root = join(dirname(catalogDir),'releases')
   if (!stat(root)) return undefined
   if (!lstatSync(root).isDirectory()) throw new Error('Unsafe release directory')
@@ -242,7 +214,7 @@ export function catalogPublisher(catalogDir: string, app: AppManifestV1) {
   if (!stat(dir)) return undefined
   if (!lstatSync(dir).isDirectory()) throw new Error('Unsafe release directory')
   const key = publisherKey(join(dir,'publisher.pub'))
-  if (!cached(dir,app.id,app.version,key).payload.equals(manifestBytes(app))) throw new Error('Modified release')
+  if (!cached(dir,app.id,app.version,key).payload.equals(payload)) throw new Error('Modified release')
   return keyId(key)
 }
 
@@ -253,8 +225,10 @@ function staging(stateDir: string, id: string) {
   const catalog = directory(join(root,'catalog'))
   const path = join(catalog,id+'.json')
   const releases = directory(join(root,'releases'))
-  const existing = stat(path) ? manifest(boundedFile(path,maxBody)) : null
-  if (existing && (existing.id !== id || !catalogPublisher(catalog,existing))) throw new Error('Existing local catalog entry is unmanaged')
+  if (!stat(path)) return {path,releases,existing:null}
+  const bytes = boundedFile(path,maxBody)
+  const existing = releaseIdentity.parse(JSON.parse(utf8(bytes)))
+  if (existing.id !== id || !pinnedPublisher(catalog,existing,bytes)) throw new Error('Existing local catalog entry is unmanaged')
   return {path,releases,existing}
 }
 
@@ -276,7 +250,7 @@ export function rollbackApp(stateDir: string, id: string, target: string, public
   if (!existing || compare(version.parse(target),existing.version)>=0) throw new Error('Expected a previous version')
   return locked(releases,id,dir=>{
     if (!publisherKey(join(dir,'publisher.pub')).equals(key)) throw new Error('Publisher mismatch')
-    const result = cached(dir,id,target,key)
+    const result = inspect(cached(dir,id,target,key))
     replace(path,result.payload)
     return describe(result)
   })

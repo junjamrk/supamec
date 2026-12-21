@@ -5,7 +5,7 @@ import {
   harnessSwitchModelRequest, harnessUpsertSpecRequest,
 } from '../schemas.ts'
 import { sandboxTierSchema } from '../../harness/agent-spec.ts'
-import { diffNoteSchema } from '../../harness/schema.ts'
+import { checkpointSummary, diffNoteSchema } from '../../harness/schema.ts'
 import { agentSpecSchema, harnessSessionSchema, lenient } from './harness.contract.ts'
 
 export const harnessDiffNoteSchema = diffNoteSchema
@@ -182,7 +182,14 @@ export const getHarnessSessionTranscript = defineRoute({
     session_id: z.string(),
     transcript: z.array(harnessTranscriptMessageSchema),
     checkpoints: z.array(harnessToolCheckpointSchema),
+    workspaceCheckpoint: checkpointSummary.nullable(),
   }),
+})
+
+export const rollbackHarnessCheckpoint = defineRoute({
+  method: 'POST', path: '/api/harness/sessions/{sessionId}/rollback', summary: 'Reverts the latest workspace changes only when their after-images still match. Owner only.',
+  body: z.object({ checkpointId: z.string().uuid() }).strict(),
+  response: z.object({ checkpoint: checkpointSummary }),
 })
 
 export const getHarnessSessionDiff = defineRoute({

@@ -29,6 +29,7 @@ export function collapseNoResponse(raw: string | null | undefined): {
   const trimmed = raw.trim()
   if (
     !trimmed ||
+    /^(?:HEARTBEAT_OK|\[SILENT\])$/iu.test(trimmed) ||
     trimmed === NO_RESPONSE ||
     trimmed === `[${NO_RESPONSE}]` ||
     /^<\s*no_response\s*\/?>$/iu.test(trimmed)
@@ -184,6 +185,7 @@ export interface ObserveAmbientResult {
 }
 
 export interface AmbientVerdict {
+  attention?: 'needs' | 'suggest'
   engage: boolean
   reason: string
   triggerEventId: string | null
@@ -191,11 +193,9 @@ export interface AmbientVerdict {
   replyText?: string | null
 }
 
-export type AmbientVerdictPort = (batch: readonly ObservedAmbientMessage[]) =>
-  | Promise<AmbientVerdict | null | undefined>
-  | AmbientVerdict
-  | null
-  | undefined
+type AmbientDecision = AmbientVerdict | { wait: 'depth' | 'policy' } | null | undefined
+const readyObservation = "COALESCE(reason,'') NOT IN ('waiting_for_reader','waiting_for_depth','waiting_for_policy')"
+export type AmbientVerdictPort = (batch: readonly ObservedAmbientMessage[]) => Promise<AmbientDecision> | AmbientDecision
 
 export interface AmbientBatchEvaluationResult {
   stream: string
@@ -283,6 +283,11 @@ export class AmbientEngagement {
            updated_at = excluded.updated_at`,
       )
       .run(owner, stream, nextGroup, nextBot, now)
+    if (current.effectiveGroupPolicy !== 'every_message' &&
+        (nextGroup === 'every_message' || (nextGroup === 'inherit' && this.defaultGroupPolicy === 'every_message'))) {
+      this.db.prepare(`UPDATE ambient_observations SET reason=NULL WHERE owner=? AND stream=? AND status='observed'
+        AND reason='waiting_for_policy'`).run(owner, stream)
+    }
     return { groupPolicy: nextGroup, botPolicy: nextBot }
   }
 
@@ -473,6 +478,7 @@ export class AmbientEngagement {
       .prepare(
         `SELECT * FROM ambient_observations
          WHERE owner = ? AND stream = ? AND status = 'observed'
+           AND ${readyObservation}
          ORDER BY observed_at ASC, event_id ASC
          LIMIT ?`,
       )
@@ -547,37 +553,15 @@ export class AmbientEngagement {
     }
 
     const judgeFn = opts.judge ?? this.judge
-    if (!judgeFn) {
-      // Fail-silent when judge is unavailable and collapse observed rows so zero uncollapsed leak remains.
-      this.collapseBatch(owner, stream, batch, 'judge_unavailable_fail_silent')
-      return {
-        stream,
-        evaluated: false,
-        engaged: false,
-        triggerEventId: null,
-        promotedIds: [],
-        collapsed: true,
-        reason: 'judge_unavailable_fail_silent',
-      }
+    const verdict = await Promise.resolve().then(() => judgeFn?.(batch)).catch(() => null)
+    if (!verdict || 'wait' in verdict) {
+      const reason = verdict ? 'waiting_for_' + verdict.wait : 'waiting_for_reader'
+      const pending = this.db.prepare(`UPDATE ambient_observations SET reason=?
+        WHERE owner=? AND stream=? AND event_id=? AND status='observed'`)
+      this.write(() => { for (const row of batch) pending.run(reason,owner,stream,row.eventId) })
+      return { stream, evaluated:false, engaged:false, triggerEventId:null, promotedIds:[], collapsed:false, reason }
     }
-
-    let verdict: AmbientVerdict | null | undefined
-    try {
-      verdict = await judgeFn(batch)
-    } catch {
-      this.collapseBatch(owner, stream, batch, 'judge_error_fail_silent')
-      return {
-        stream,
-        evaluated: true,
-        engaged: false,
-        triggerEventId: null,
-        promotedIds: [],
-        collapsed: true,
-        reason: 'judge_error_fail_silent',
-      }
-    }
-
-    if (!verdict || verdict.engage !== true) {
+    if (verdict.engage !== true) {
       const noResp = collapseNoResponse(verdict?.replyText)
       const reason = verdict?.reason?.trim() || (noResp.suppressed ? 'no_response_collapsed' : 'judge_declined')
       this.collapseBatch(owner, stream, batch, reason)
@@ -703,6 +687,16 @@ export class AmbientEngagement {
     }
   }
 
+  resumePending(owner: string) {
+    this.db.prepare(`UPDATE ambient_observations SET reason=NULL WHERE owner=? AND status='observed'
+      AND reason='waiting_for_reader'`).run(owner)
+  }
+
+  resumeDepth(owner: string, streams: readonly string[]) {
+    this.db.prepare(`UPDATE ambient_observations SET reason=NULL WHERE owner=? AND status='observed'
+      AND reason='waiting_for_depth' AND stream IN (SELECT value FROM json_each(?))`).run(owner, JSON.stringify(streams))
+  }
+
   async flushReadyRooms(
     owner: string,
     opts: { nowMs?: number; force?: boolean; judge?: AmbientVerdictPort } = {},
@@ -711,6 +705,7 @@ export class AmbientEngagement {
       .prepare(
         `SELECT DISTINCT stream FROM ambient_observations
          WHERE owner = ? AND status = 'observed'
+           AND ${readyObservation}
          ORDER BY stream ASC`,
       )
       .all(owner) as Array<{ stream: string }>

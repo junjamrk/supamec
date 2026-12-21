@@ -1,3 +1,4 @@
+import { scenarioTrust } from '../../extensions/scenario-manifest.ts'
 import { z } from 'zod'
 import { obligationSchema } from '../../domain.ts'
 import { defineRoute } from '../contract.ts'
@@ -90,7 +91,7 @@ export const gradedDigestSchema = z.object({
   owner: z.string(), slot: digestSlot, generatedAt: z.string(), timeZone: z.string(),
   counts: z.object({
     interrupt: count, ledger: count, brief: count, suppress: count, done_today: count, snoozed: count, total_open: count,
-    sensitivity_blocked: count, owe_other: count, owed_by_other: count, pending_learnings: count, open_gaps: count, dead_letter_batches: count,
+    sensitivity_blocked: count, owe_other: count, owed_by_other: count, open_gaps: count, dead_letter_batches: count,
   }),
   sections: z.object({
     interrupt: z.array(z.object({
@@ -99,7 +100,6 @@ export const gradedDigestSchema = z.object({
     })),
     ledger: z.object({ pending_me: z.array(digestLedgerEntry), waiting_other: z.array(digestLedgerEntry) }),
     brief: z.array(z.object({ id: z.string(), title: z.string(), category: z.string(), disposition: z.literal('brief'), reason: z.string() })),
-    pending_learnings: z.array(z.object({ id: z.string(), section: z.string(), key: z.string(), proposedValue: z.string(), reason: z.string() })),
   }),
   text: z.string(),
 })
@@ -129,7 +129,7 @@ export const unifiedBriefingDreamRunSchema = z.object({
 })
 
 export const unifiedBriefingLearningProposalSchema = z.object({
-  proposalId: z.string(), source: z.enum(['learning_proposals', 'review_learnings']), kind: z.string(), scopeKey: z.string(),
+  proposalId: z.string(), source: z.enum(['learning_proposals']), kind: z.string(), scopeKey: z.string(),
   status: z.string(), summary: z.string(), payload: z.record(z.unknown()), createdAt: timestamp,
 })
 
@@ -185,6 +185,7 @@ export const scenarioPackChannelSchema = z.object({
 export const scenarioPackCategorySchema = z.object({ id: z.string(), label: z.string(), description: z.string().optional() })
 
 export const scenarioPackSummarySchema = z.object({
+  trust: scenarioTrust,
   id: z.string(), displayName: z.string(), version: z.string(), description: z.string().optional(), enabled: z.boolean(),
   channels: z.array(scenarioPackChannelSchema).readonly(), categories: z.array(scenarioPackCategorySchema).readonly(),
   toolCount: count, presetCount: count, hasWebhook: z.boolean(), uiLabels: z.record(z.string()),

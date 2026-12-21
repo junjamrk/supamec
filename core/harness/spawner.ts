@@ -1,10 +1,11 @@
+import { resolveEffectiveMemoryScope } from './agent-spec.ts'
+import { dispatchSessionId, productSessionId } from '../sessions/memory.ts'
 import { randomUUID } from 'node:crypto'
-import { resolve } from 'node:path'
+import { isTaskDependencySatisfied } from './store/sessions-and-tasks.ts'
 import { configureSessionFinishContract } from './finish-contract.ts'
 import { recordZeroCopyLcmForkAnchor } from './lcm-fork.ts'
 import {
   extractStylePlaybookBody,
-  getSessionStylePlaybook,
   readEffectiveStylePlaybook,
   sanitizeStylePlaybookBody,
   setSessionStylePlaybookState,
@@ -173,6 +174,7 @@ export class SessionSpawner {
       })
       const {
         spec,
+        baseCwd,
         spawnCount,
         targetKind,
         depth,
@@ -204,22 +206,17 @@ export class SessionSpawner {
         allocatedSliceTokens = cas.allocatedTokens
       }
 
-      const baseCwd = resolve(input.cwd ?? spec?.defaultCwd ?? parent?.cwd ?? process.cwd())
-      if (input.mode === 'tasks' && input.tasks && input.tasks.length > 0) {
-        for (const t of input.tasks) {
-          createdTasks.push(
-            this.core.store.createTask({
-              taskId: t.taskId,
-              runId: run.runId,
-              title: t.title,
-              description: t.description,
-              requiredRole: t.requiredRole ?? input.role ?? spec?.role ?? null,
-              dependsOn: t.dependsOn,
-              requiresVerification: t.requiresVerification,
-              nowMs: now,
-            }),
-          )
-        }
+      if (input.mode === 'tasks' && input.tasks?.length) {
+        createdTasks.push(...this.core.store.createTasks(input.tasks.map(task => ({
+          taskId: task.taskId,
+          runId: run.runId,
+          title: task.title,
+          description: task.description,
+          requiredRole: task.requiredRole ?? input.role ?? spec?.role ?? null,
+          dependsOn: task.dependsOn,
+          requiresVerification: task.requiresVerification,
+          nowMs: now,
+        }))))
       }
 
       const explicitPrompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
@@ -257,17 +254,11 @@ export class SessionSpawner {
           taskForShard &&
           taskForShard.dependsOn.some((depId) => {
             const dep = this.core.store.getTask(depId)
-            return !dep || dep.status !== 'done'
+            return dep?.runId !== run.runId || !isTaskDependencySatisfied(dep)
           }),
         )
         const shardInitialState: 'running' | 'waiting' = taskHasUnmetDeps ? 'waiting' : initialState
-        const initialSummary =
-          input.summary ??
-          (taskForShard
-            ? taskHasUnmetDeps
-              ? `[deferred_task:${taskForShard.taskId}] Assigned task: ${taskForShard.title}`
-              : `Assigned task: ${taskForShard.title}`
-            : null)
+        const initialSummary = input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null)
         let clonedTranscriptCount = 0
         const {
           forkMode,
@@ -282,7 +273,8 @@ export class SessionSpawner {
           initialSummary,
         })
 
-        const sess = this.core.store.runInTransaction(() => {
+        const { created: sess, focus } = this.core.store.runInTransaction(() => {
+          const explicitWorkspace = source === 'owner_ui' && Boolean(input.cwd?.trim())
           const created = this.core.store.createSession({
             sessionId,
             runId: run.runId,
@@ -304,13 +296,24 @@ export class SessionSpawner {
             maxSensitivity: effectiveSensitivity,
             autonomy: childAutonomy,
             budgetTokens: perChildBudget,
-            desiredPermission: spec?.workspacePermission ?? null,
+            desiredPermission: input.readOnly ? 'read_only' : spec?.workspacePermission ?? null,
             state: shardInitialState,
             hasLiveExec: false,
             forkMode,
             summary: forkSummary,
             nowMs: now,
           }, spec)
+          const focus = dispatchSessionId({
+            run, session: created, explicitWorkspace, worktreeSessionId: input.worktreeSessionId,
+            resolveStreamSession: this.core.resolveStreamSession,
+          })
+          if (input.worktreeSessionId && focus !== input.worktreeSessionId) {
+            throw new HarnessPolicyError('invalid_state', 'I1', 'Worktree session changed during dispatch')
+          }
+          if (forkMode && parent && (parent.agentSpecId !== created.agentSpecId
+            || (focus !== undefined && focus !== productSessionId(this.core.store, parent)))) {
+            throw new HarnessPolicyError('invalid_state', 'I1', 'Cannot fork history across memory scopes')
+          }
           if (forkMode === 'transcript_clone' && parent) {
             const cloned = this.core.store.cloneTranscriptForFork(parent.sessionId, created.sessionId, {
               upToSeq: input.forkUpToSeq,
@@ -318,7 +321,16 @@ export class SessionSpawner {
             })
             clonedTranscriptCount = cloned.clonedMessages
           }
-          return created
+          if (taskForShard) {
+            const assignment = { runId: run.runId, taskId: taskForShard.taskId, sessionId, nowMs: now }
+            if (taskHasUnmetDeps) {
+              this.core.store.orchestration.reserveDispatch({ ...assignment, owner: run.owner })
+            } else {
+              const claim = this.core.store.claimTask({ ...assignment, expectedVersion: taskForShard.version })
+              if (!claim.claimed) throw new HarnessPolicyError('invalid_state', 'I1', claim.reason ?? 'Task claim failed')
+            }
+          }
+          return { created, focus }
         })
 
         if (useZeroCopyLcmFork && parent) {
@@ -331,11 +343,6 @@ export class SessionSpawner {
 
         this.core.progress.set(sess.sessionId, { lastProgressAt: now, lastSignature: 'spawned', noProgressPolls: 0 })
 
-        if (taskForShard) {
-          if (taskHasUnmetDeps) this.core.deferredTaskBySession.set(sess.sessionId, taskForShard.taskId)
-          else this.core.store.claimTask({ taskId: taskForShard.taskId, sessionId: sess.sessionId, expectedVersion: taskForShard.version, nowMs: now })
-        }
-
         if (input.outputSchema) {
           configureSessionFinishContract(this.core, sess.sessionId, {
             outputSchema: input.outputSchema,
@@ -346,16 +353,11 @@ export class SessionSpawner {
 
         const explicitPlaybook = sanitizeStylePlaybookBody((input as { stylePlaybook?: string }).stylePlaybook)
         const promptPlaybook = extractStylePlaybookBody(input.systemPrompt) || extractStylePlaybookBody(spec?.systemPrompt)
-        const inheritedPlaybook = parent ? getSessionStylePlaybook(this.core, parent.sessionId) : undefined
-        const resolvedPlaybook =
-          explicitPlaybook ||
-          promptPlaybook ||
-          inheritedPlaybook ||
-          // A standalone isolated worker has no parent from which to inherit style.
-          ((parent || spec?.memoryScope !== 'none') && readEffectiveStylePlaybook(this.core, {
-            allowPrivateBrain: !isExternalCliRuntime(targetRuntimeId) && effectiveSensitivity === 'l4',
-          })) ||
-          undefined
+        const { scope } = resolveEffectiveMemoryScope(spec?.memoryScope, { isExternal: isExternalCliRuntime(targetRuntimeId) })
+        const resolvedPlaybook = scope === 'none' || scope === 'run' ? undefined :
+          explicitPlaybook || promptPlaybook || readEffectiveStylePlaybook(this.core, {
+            allowPrivateBrain: scope === 'owner' && spec?.maxSensitivity === 'l4' && effectiveSensitivity === 'l4' && targetProviderCeiling === 'l4',
+          }) || undefined
 
         this.core.emitAndRecordEvent({
           runId: run.runId,
@@ -373,8 +375,9 @@ export class SessionSpawner {
             workspaceMode: sess.workspaceMode,
             worktreePath: sess.worktreePath,
             sandboxTier: sess.sandboxTier,
-            workspacePermission: spec?.workspacePermission ?? null,
+            workspacePermission: sess.desiredPermission,
             memoryScope: spec?.memoryScope ?? null,
+            productSessionId: focus,
             command: spec?.command ?? null,
             args: spec?.args ?? [],
             effort: spec?.effort ?? 'medium',

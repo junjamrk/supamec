@@ -17,6 +17,9 @@ export function coreApi(core: CoreTransport) {
     /** Marks a loop done, snoozes, ignores or reopens it. `resolve` is accepted for `done`. Owner token only. `POST /api/open-loops/{loopId}/action` */
     actOnOpenLoop: (params: { loopId: string }, body: T.OpenLoopActionRequest) =>
       core.json<T.ActOnOpenLoopResponse>("POST", `/api/open-loops/${encodeURIComponent(String(params.loopId))}/action`, { body }),
+    /** Save a provider and store its optional write-only credential in Keychain. `POST /api/models/connections` */
+    addConnection: (body: T.AddConnectionBody) =>
+      core.json<T.AddConnectionResponse>("POST", `/api/models/connections`, { body }),
     /** Installs, enables, disables, updates or uninstalls an application. `POST /api/apps/{appId}/{action}` */
     applyAppAction: (params: { appId: string; action: "install" | "enable" | "disable" | "update" | "uninstall" }, body: T.AppApproval) =>
       core.json<T.AppCatalog>("POST", `/api/apps/${encodeURIComponent(String(params.appId))}/${encodeURIComponent(String(params.action))}`, { body }),
@@ -29,6 +32,15 @@ export function coreApi(core: CoreTransport) {
     /** Asks the Chief agent. Streams events when `stream=1`, `stream: true` or `Accept: text/event-stream`; otherwise returns the answer. `POST /api/chief/ask` */
     askChiefStream: (params: { stream?: "1" }, body: T.AskChiefBody, options?: StreamOptions) =>
       core.events<T.ChiefAskEvent>("POST", `/api/chief/ask`, { query: { stream: params.stream }, body, ...options }),
+    /** Return a cited answer drawn from one scope. `POST /api/brain/ask` */
+    askDocuments: (body: T.AskDocumentsBody) =>
+      core.json<T.AskDocumentsResponse>("POST", `/api/brain/ask`, { body }),
+    /** Set the thinking, reading or shadow source. Reading constitutes trust for ordinary conversations. `PUT /api/models/connections/uses` */
+    assignConnection: (body: T.AssignConnectionBody) =>
+      core.json<T.AssignConnectionResponse>("PUT", `/api/models/connections/uses`, { body }),
+    /** List notes for one owner assistant. `GET /api/brain/notes/{specId}` */
+    assistantNotes: (params: { specId: string }) =>
+      core.json<T.AssistantNotesResponse>("GET", `/api/brain/notes/${encodeURIComponent(String(params.specId))}`),
     /** Tombstones an evolution rule. `POST /api/proposals/evolution/{ruleId}/blacklist` */
     blacklistEvolutionRule: (params: { ruleId: string }, body: T.BlacklistEvolutionRuleBody) =>
       core.json<T.EvolutionRuleChange>("POST", `/api/proposals/evolution/${encodeURIComponent(String(params.ruleId))}/blacklist`, { body }),
@@ -41,9 +53,15 @@ export function coreApi(core: CoreTransport) {
     /** Enables, disables or reloads the plugin named by id. Without an id, reloads every plugin in the plugins directory. Owner token only. `POST /api/plugins` */
     changePlugins: (body: T.ChangePluginsBody) =>
       core.json<T.ChangePluginsResponse>("POST", `/api/plugins`, { body }),
+    /** Set an application permission or choose a provider. `PUT /api/computer` */
+    configureComputer: (body: T.ConfigureComputerBody) =>
+      core.json<T.ConfigureComputerResponse>("PUT", `/api/computer`, { body }),
     /** Confirms a proposal and applies its change. `POST /api/proposals/{proposalId}/confirm` */
     confirmProposal: (params: { proposalId: string }) =>
       core.json<T.ProposalConfirmation>("POST", `/api/proposals/${encodeURIComponent(String(params.proposalId))}/confirm`),
+    /** Provider presets without model defaults. `GET /api/models/connections/catalog` */
+    connectionCatalog: () =>
+      core.json<T.ConnectionCatalogResponse>("GET", `/api/models/connections/catalog`),
     /** Records an owner correction as a new revision. `POST /api/knowledge/{knowledgeId}/revisions` */
     correctKnowledge: (params: { knowledgeId: string }, body: T.PersonalCorrectionRequest) =>
       core.json<T.PersonalCorrectionResponse>("POST", `/api/knowledge/${encodeURIComponent(String(params.knowledgeId))}/revisions`, { body }),
@@ -68,12 +86,18 @@ export function coreApi(core: CoreTransport) {
     /** Creates a learning proposal (201). A `{ proposalId, action }` body confirms or dismisses one instead and answers 200. `POST /api/proposals` */
     createProposal: (body: T.CreateProposalBody) =>
       core.json<T.CreateProposalResponse>("POST", `/api/proposals`, { body }),
-    /** Creates a routine, optionally bound to one of the owner's agent specs. Owner token only. `POST /api/routines` */
+    /** Creates an automation for an enabled assistant or chief. `POST /api/routines` */
     createRoutine: (body: T.RoutineCreateRequest) =>
       core.json<T.CreateRoutineResponse>("POST", `/api/routines`, { body }),
-    /** Accepts, notes or dismisses a pending memory change. `POST /api/learnings/{learningId}/decide` */
-    decideLearning: (params: { learningId: string }, body: T.DecideLearningBody) =>
-      core.json<T.DecideLearningResponse>("POST", `/api/learnings/${encodeURIComponent(String(params.learningId))}/decide`, { body }),
+    /** Approve or reject one current application operation. `POST /api/computer/decisions` */
+    decideComputer: (body: T.DecideComputerBody) =>
+      core.json<T.DecideComputerResponse>("POST", `/api/computer/decisions`, { body }),
+    /** Review the current draft, pause optional suggestions or report a visible undo card. `POST /api/sessions/{sessionId}/deliveries/{deliveryId}/decision` */
+    decideDelivery: (params: { sessionId: string; deliveryId: string }, body: T.DecideDeliveryBody) =>
+      core.json<T.SessionDelivery>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/deliveries/${encodeURIComponent(String(params.deliveryId))}/decision`, { body }),
+    /** Approve or reject one bound action in the owner UI. `POST /api/sessions/{sessionId}/actions/{actionId}/decision` */
+    decideSessionAction: (params: { sessionId: string; actionId: string }, body: T.DecideSessionActionBody) =>
+      core.json<T.SessionActionResult>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/actions/${encodeURIComponent(String(params.actionId))}/decision`, { body }),
     /** Soft-deletes an agent spec and removes its triggers. Owner token only. `DELETE /api/harness/specs/{specId}` */
     deleteHarnessSpec: (params: { specId: string }) =>
       core.json<T.DeleteHarnessSpecResponse>("DELETE", `/api/harness/specs/${encodeURIComponent(String(params.specId))}`),
@@ -83,10 +107,7 @@ export function coreApi(core: CoreTransport) {
     /** Deletes a KB page and commits the removal. `DELETE /api/memory/pages/{brain}/{slug}` */
     deleteMemoryPage: (params: { brain: T.BrainKind; slug: string }) =>
       core.json<T.DeleteMemoryPageResponse>("DELETE", `/api/memory/pages/${encodeURIComponent(String(params.brain))}/${encodeURIComponent(String(params.slug))}`),
-    /** Removes the stored API key for a provider. `DELETE /api/setup/models/{providerId}` */
-    deleteModelKey: (params: { providerId: "openai" | "anthropic" | "openrouter" }) =>
-      core.json<T.SetupState>("DELETE", `/api/setup/models/${encodeURIComponent(String(params.providerId))}`),
-    /** Deletes a routine. Owner token only. `DELETE /api/routines/{routineId}` */
+    /** Deletes an owner-created automation. `DELETE /api/routines/{routineId}` */
     deleteRoutine: (params: { routineId: string }) =>
       core.json<T.DeleteRoutineResponse>("DELETE", `/api/routines/${encodeURIComponent(String(params.routineId))}`),
     /** Deletes an ignore rule and restores the items it ignored. `POST /api/rules/{ruleId}/delete` */
@@ -101,12 +122,15 @@ export function coreApi(core: CoreTransport) {
     /** Disables an ignore rule and restores the items it ignored. `POST /api/rules/{ruleId}/disable` */
     disableRule: (params: { ruleId: string }, body: T.RuleChangeRequest) =>
       core.json<T.IgnoreRule>("POST", `/api/rules/${encodeURIComponent(String(params.ruleId))}/disable`, { body }),
-    /** Revokes live sources, deletes stored secrets, and forgets everything the sources contributed. `POST /api/connectors/{connectorId}/disconnect` */
-    disconnectConnector: (params: { connectorId: string }) =>
-      core.json<T.ConnectorChange>("POST", `/api/connectors/${encodeURIComponent(String(params.connectorId))}/disconnect`),
+    /** Retire the account, drain its deliveries and erase its credentials and archive. `POST /api/sources/{sourceId}/disconnect` */
+    disconnectSource: (params: { sourceId: string }) =>
+      core.json<T.SourceChange>("POST", `/api/sources/${encodeURIComponent(String(params.sourceId))}/disconnect`),
     /** Dismisses a proposal. `POST /api/proposals/{proposalId}/dismiss` */
     dismissProposal: (params: { proposalId: string }) =>
       core.json<T.ProposalDismissal>("POST", `/api/proposals/${encodeURIComponent(String(params.proposalId))}/dismiss`),
+    /** Dispatch work to the foreground or a background assistant on the same worktree. `POST /api/sessions/{sessionId}/dispatch` */
+    dispatchSession: (params: { sessionId: string }, body: T.DispatchSessionBody) =>
+      core.json<T.DispatchSessionResponse>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/dispatch`, { body }),
     /** Which active triggers of an agent spec would fire for an event or a time. `POST /api/harness/specs/{specId}/dry-run` */
     dryRunHarnessSpec: (params: { specId: string }, body: T.DryRunHarnessSpecBody) =>
       core.json<T.DryRunHarnessSpecResponse>("POST", `/api/harness/specs/${encodeURIComponent(String(params.specId))}/dry-run`, { body }),
@@ -137,6 +161,9 @@ export function coreApi(core: CoreTransport) {
     /** One clue with its evidence, the reason for each link, and merged aliases. `GET /api/clues/{clueId}` */
     getClue: (params: { clueId: string }) =>
       core.json<T.GetClueResponse>("GET", `/api/clues/${encodeURIComponent(String(params.clueId))}`),
+    /** Computer access and pending owner decisions. `GET /api/computer` */
+    getComputer: () =>
+      core.json<T.ConfigureComputerResponse>("GET", `/api/computer`),
     /** Messages around an event the owner may see. `GET /api/conversations/{stream}/context` */
     getConversationContext: (params: { stream: string; event: string; around?: string; radius?: number; decision?: number }) =>
       core.json<T.MessageContextResponse>("GET", `/api/conversations/${encodeURIComponent(String(params.stream))}/context`, { query: { event: params.event, around: params.around, radius: params.radius, decision: params.decision } }),
@@ -191,6 +218,9 @@ export function coreApi(core: CoreTransport) {
     /** What the agent learned from verified outcomes: recent tasks with verdicts, artifacts, and published generations. `GET /api/learning` */
     getLearning: (params: { limit?: number }) =>
       core.json<T.GetLearningResponse>("GET", `/api/learning`, { query: { limit: params.limit } }),
+    /** Owner learning activity, newest first. Times are Unix milliseconds. `GET /api/learning/feed` */
+    getLearningFeed: (params: { limit?: number; cursor?: string }) =>
+      core.json<T.GetLearningFeedResponse>("GET", `/api/learning/feed`, { query: { limit: params.limit, cursor: params.cursor } }),
     /** The owner's verified obligation ledger, grouped by state. `GET /api/ledger` */
     getLedger: () =>
       core.json<T.PersonalLedgerResponse>("GET", `/api/ledger`),
@@ -230,6 +260,21 @@ export function coreApi(core: CoreTransport) {
     /** The owner's latest presence, active workspace and delivery target. `GET /api/presence` */
     getPresence: () =>
       core.json<T.GetPresenceResponse>("GET", `/api/presence`),
+    /** Reading level, cadence and recent results for each source conversation. `GET /api/models/reading/depth` */
+    getReadingDepth: () =>
+      core.json<T.GetReadingDepthResponse>("GET", `/api/models/reading/depth`),
+    /** Estimate daily reading before connecting a source and follow the separate archive queue. `GET /api/models/reading/history` */
+    getReadingHistory: () =>
+      core.json<T.GetReadingHistoryResponse>("GET", `/api/models/reading/history`),
+    /** Show reserved and settled usage, current reading depth and pending work. `GET /api/models/reading/limits` */
+    getReadingLimits: () =>
+      core.json<T.GetReadingLimitsResponse>("GET", `/api/models/reading/limits`),
+    /** Review paired decisions and current responsibility for each question. `GET /api/models/reading/quality` */
+    getReadingQuality: () =>
+      core.json<T.GetReadingQualityResponse>("GET", `/api/models/reading/quality`),
+    /** Reading results and usage by source, with owner-initiated usage shown separately. `GET /api/models/reading/receipts` */
+    getReadingReceipts: (params: { days?: "1" | "7"; stage?: "judge" | "digest" | "deep" | "history"; model?: string }) =>
+      core.json<T.GetReadingReceiptsResponse>("GET", `/api/models/reading/receipts`, { query: { days: params.days, stage: params.stage, model: params.model } }),
     /** Remote access status: Tailscale, the tailnet address, and paired devices. Owner listener only. `GET /api/remote` */
     getRemoteAccess: () =>
       core.json<T.RemoteAccessStatus>("GET", `/api/remote`),
@@ -239,6 +284,15 @@ export function coreApi(core: CoreTransport) {
     /** An ignore rule with the items it has ignored. `GET /api/rules/{ruleId}` */
     getRule: (params: { ruleId: string }) =>
       core.json<T.GetRuleResponse>("GET", `/api/rules/${encodeURIComponent(String(params.ruleId))}`),
+    /** Open one owner session and its related work. `GET /api/sessions/{sessionId}` */
+    getSession: (params: { sessionId: string }) =>
+      core.json<T.SessionDetail>("GET", `/api/sessions/${encodeURIComponent(String(params.sessionId))}`),
+    /** Read recent action decisions for this installation and version. `GET /api/sessions/{sessionId}/actions` */
+    getSessionActions: (params: { sessionId: string }) =>
+      core.json<T.GetSessionActionsResponse>("GET", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/actions`),
+    /** Read the pinned sandbox UI and available actions for this session. `GET /api/sessions/{sessionId}/surface` */
+    getSessionSurface: (params: { sessionId: string }) =>
+      core.json<T.GetSessionSurfaceResponse>("GET", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/surface`),
     /** First-run state: model provider, connected sources and time zone. `GET /api/setup` */
     getSetup: () =>
       core.json<T.SetupState>("GET", `/api/setup`),
@@ -248,12 +302,21 @@ export function coreApi(core: CoreTransport) {
     /** Grants an agent spec an elevated capability for its next run. Owner token only. `POST /api/policy/elevations` */
     grantPolicyElevation: (body: T.PolicyElevationGrantRequest) =>
       core.json<T.GrantPolicyElevationResponse>("POST", `/api/policy/elevations`, { body }),
+    /** Attach one file, public link or assistant note to a resolved scope. `POST /api/brain/documents` */
+    importDocument: (body: T.ImportDocumentBody) =>
+      core.json<T.ImportDocumentResponse>("POST", `/api/brain/documents`, { body }),
     /** Publishes an agent spec from its Markdown form. Owner token only. `POST /api/harness/specs/import` */
     importHarnessSpec: (body: T.ImportHarnessSpecBody) =>
       core.json<T.ImportHarnessSpecResponse>("POST", `/api/harness/specs/import`, { body }),
     /** Ingests a meeting transcript, a single voice note, or (fromStream) finalizes a meeting buffered through the stream route. Owner token only. `POST /api/voice/ingest` */
     ingestVoiceTranscript: (body: T.IngestVoiceTranscriptBody) =>
       core.json<T.IngestVoiceTranscriptResponse>("POST", `/api/voice/ingest`, { body }),
+    /** Infer the URL and protocol, optionally fetch the model list without inference. `POST /api/models/connections/inspect` */
+    inspectConnection: (body: T.InspectConnectionBody) =>
+      core.json<T.InspectConnectionResponse>("POST", `/api/models/connections/inspect`, { body }),
+    /** Complete one setup step and mount the authorized account when ready. `POST /api/sources/{sourceId}/install` */
+    installSource: (params: { sourceId: string }, body: T.InstallSourceBody) =>
+      core.json<T.SourceChange>("POST", `/api/sources/${encodeURIComponent(String(params.sourceId))}/install`, { body }),
     /** Interrupts a running Chief session. Owner token only. `POST /api/chief/sessions/{sessionId}/interrupt` */
     interruptChiefSession: (params: { sessionId: string }, body: T.AbortChiefSessionBody) =>
       core.json<T.InterruptChiefSessionResponse>("POST", `/api/chief/sessions/${encodeURIComponent(String(params.sessionId))}/interrupt`, { body }),
@@ -281,21 +344,30 @@ export function coreApi(core: CoreTransport) {
     /** Catalog and installed applications. `GET /api/apps` */
     listApps: () =>
       core.json<T.AppCatalog>("GET", `/api/apps`),
+    /** Owner automation results and linked briefings, newest first. `GET /api/routines/results` */
+    listAutomationResults: () =>
+      core.json<T.ListAutomationResultsResponse>("GET", `/api/routines/results`),
+    /** View the knowledge held by active sessions. `GET /api/brain/pages` */
+    listBrainPages: () =>
+      core.json<T.ListBrainPagesResponse>("GET", `/api/brain/pages`),
     /** Recent briefing windows with their obligation changes and watch decisions. `GET /api/briefings` */
     listBriefings: () =>
       core.json<T.PersonalBriefingsResponse>("GET", `/api/briefings`),
     /** Open clues: related messages, artifacts and loops joined across sources. `GET /api/clues` */
     listClues: (params: { limit?: number; resolved?: "true" | "false" }) =>
       core.json<T.ListCluesResponse>("GET", `/api/clues`, { query: { limit: params.limit, resolved: params.resolved } }),
-    /** Marketplace connectors with their connection state. `GET /api/connectors` */
-    listConnectors: () =>
-      core.json<T.ListConnectorsResponse>("GET", `/api/connectors`),
+    /** Owner connections and selected sources. No probes or credentials. `GET /api/models/connections` */
+    listConnections: () =>
+      core.json<T.AssignConnectionResponse>("GET", `/api/models/connections`),
     /** A page of messages, newest first. `GET /api/conversations/{stream}/messages` */
     listConversationMessages: (params: { stream: string; limit?: number; before?: string }) =>
       core.json<T.MessagesResponse>("GET", `/api/conversations/${encodeURIComponent(String(params.stream))}/messages`, { query: { limit: params.limit, before: params.before } }),
     /** Conversations with their latest message. `GET /api/conversations` */
     listConversations: () =>
       core.json<T.ConversationsResponse>("GET", `/api/conversations`),
+    /** Deliveries and outcome evidence for the current conversation. `GET /api/sessions/{sessionId}/deliveries` */
+    listDeliveries: (params: { sessionId: string }) =>
+      core.json<T.ListDeliveriesResponse>("GET", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/deliveries`),
     /** Recorded observations of an entity. `GET /api/entities/{entityKey}/observations` */
     listEntityObservations: (params: { entityKey: string }) =>
       core.json<T.ObservationsResponse>("GET", `/api/entities/${encodeURIComponent(String(params.entityKey))}/observations`),
@@ -320,8 +392,8 @@ export function coreApi(core: CoreTransport) {
     /** Shared tasks of a run. `GET /api/harness/runs/{runId}/tasks` */
     listHarnessTasks: (params: { runId: string }) =>
       core.json<T.ListHarnessTasksResponse>("GET", `/api/harness/runs/${encodeURIComponent(String(params.runId))}/tasks`),
-    /** Memory changes awaiting review, recent learning signals, proposals and evolution rules. `GET /api/learnings` */
-    listLearnings: (params: { status?: "pending" | "accepted" | "note_only" | "dismissed" | "all" | "open" }) =>
+    /** Recent learning signals, proposals and evolution rules. `GET /api/learnings` */
+    listLearnings: (params: { status?: "open" | "accepted" | "dismissed" }) =>
       core.json<T.ListLearningsResponse>("GET", `/api/learnings`, { query: { status: params.status } }),
     /** Configured MCP servers with their connection state. Owner token only. `GET /api/mcp/servers` */
     listMcpServers: () =>
@@ -335,6 +407,9 @@ export function coreApi(core: CoreTransport) {
     /** Configured model providers and the model each logical role resolves to. `GET /api/models/providers` */
     listModelProviders: () =>
       core.json<T.ListModelProvidersResponse>("GET", `/api/models/providers`),
+    /** Model attempts, measured or estimated tokens, and totals for the current owner. `GET /api/models/usage` */
+    listModelUsage: (params: { days?: "1" | "7"; model?: string; stage?: "judge" | "digest" | "deep" | "history"; before?: string; limit?: string }) =>
+      core.json<T.ListModelUsageResponse>("GET", `/api/models/usage`, { query: { days: params.days, model: params.model, stage: params.stage, before: params.before, limit: params.limit } }),
     /** Quick mute rules, active ones only unless all is set. `GET /api/mutes` */
     listMutes: (params: { all?: "1" }) =>
       core.json<T.ListMutesResponse>("GET", `/api/mutes`, { query: { all: params.all } }),
@@ -356,15 +431,30 @@ export function coreApi(core: CoreTransport) {
     /** Preferences learned from behaviour (edits, approvals, dismissals), with the signals behind each. Rebuilt from the signal log. `GET /api/preferences` */
     listPreferences: (params: { kind?: "style" | "drafting" | "attention"; retracted?: "true" | "false"; limit?: number }) =>
       core.json<T.ListPreferencesResponse>("GET", `/api/preferences`, { query: { kind: params.kind, retracted: params.retracted, limit: params.limit } }),
+    /** Cached program availability and assistant visibility for the owner. `GET /api/runtimes/programs` */
+    listPrograms: () =>
+      core.json<T.ListProgramsResponse>("GET", `/api/runtimes/programs`),
     /** Learning proposals and evolution rules. `GET /api/proposals` */
     listProposals: (params: { status?: "open" | "accepted" | "dismissed"; kind?: "initiative_demotion" | "dream_owner_locked" | "skill_promote" | "disclosure_rule"; scopeKey?: string; scope_key?: string }) =>
       core.json<T.ListProposalsResponse>("GET", `/api/proposals`, { query: { status: params.status, kind: params.kind, scopeKey: params.scopeKey, scope_key: params.scope_key } }),
-    /** The owner's routines. `GET /api/routines` */
-    listRoutines: () =>
-      core.json<T.ListRoutinesResponse>("GET", `/api/routines`),
+    /** The latest 50 runs, newest first. `GET /api/routines/{routineId}/runs` */
+    listRoutineRuns: (params: { routineId: string }) =>
+      core.json<T.ListRoutineRunsResponse>("GET", `/api/routines/${encodeURIComponent(String(params.routineId))}/runs`),
+    /** Lists routines owned by the caller. `GET /api/routines` */
+    listRoutines: (params: { by?: string }) =>
+      core.json<T.ListRoutinesResponse>("GET", `/api/routines`, { query: { by: params.by } }),
     /** Active and disabled ignore rules, newest first. `GET /api/rules` */
     listRules: () =>
       core.json<T.ListRulesResponse>("GET", `/api/rules`),
+    /** Owner sessions, filtered by scenario, attention or content reference. `GET /api/sessions` */
+    listSessions: (params: { scenario?: string; attention?: "needs" | "undoable" | "suggest" | "working" | "quiet"; stream?: string; author?: string; entityKey?: string; runId?: string }) =>
+      core.json<T.ListSessionsResponse>("GET", `/api/sessions`, { query: { scenario: params.scenario, attention: params.attention, stream: params.stream, author: params.author, entityKey: params.entityKey, runId: params.runId } }),
+    /** List skills and their assistant grants for the current workspace. `GET /api/skills` */
+    listSkills: () =>
+      core.json<T.ListSkillsResponse>("GET", `/api/skills`),
+    /** Source adapters, account state and effective delivery permissions. `GET /api/sources` */
+    listSources: () =>
+      core.json<T.ListSourcesResponse>("GET", `/api/sources`),
     /** Locks an evolution rule as owner-approved. `POST /api/proposals/evolution/{ruleId}/lock` */
     lockEvolutionRule: (params: { ruleId: string }) =>
       core.json<T.EvolutionRuleChange>("POST", `/api/proposals/evolution/${encodeURIComponent(String(params.ruleId))}/lock`),
@@ -374,21 +464,39 @@ export function coreApi(core: CoreTransport) {
     /** Records that the owner has seen an outbound intent. `POST /api/outbound/{intentKey}/visible` */
     markIntentVisible: (params: { intentKey: string }) =>
       core.json<T.MarkIntentVisibleResponse>("POST", `/api/outbound/${encodeURIComponent(String(params.intentKey))}/visible`),
+    /** Run one paid batch of the bilingual benchmark. Resume at the returned offset. `POST /api/models/reading/measure` */
+    measureReader: (body: T.MeasureReaderBody) =>
+      core.json<T.MeasureReaderResponse>("POST", `/api/models/reading/measure`, { body }),
     /** Pairs a device. The device token is returned once and cannot be shown again. `POST /api/remote/devices` */
     pairRemoteDevice: (body: T.PairRemoteDeviceBody) =>
       core.json<T.PairRemoteDeviceResponse>("POST", `/api/remote/devices`, { body }),
     /** Sets a policy dial on a scope, or removes it when the value is null. `PATCH /api/policy/dials` */
     patchPolicyDial: (body: T.PolicyDialPatchRequest) =>
       core.json<T.PatchPolicyDialResponse>("PATCH", `/api/policy/dials`, { body }),
+    /** Update owner controls or choose a foreground assistant. `PATCH /api/sessions/{sessionId}` */
+    patchSession: (params: { sessionId: string }, body: T.SessionPatch) =>
+      core.json<T.PatchSessionResponse>("PATCH", `/api/sessions/${encodeURIComponent(String(params.sessionId))}`, { body }),
+    /** Pin the reading level of an owner conversation. Null resumes automatic allocation. `PATCH /api/models/reading/depth` */
+    pinReadingDepth: (body: T.PinReadingDepthBody) =>
+      core.json<T.PinReadingDepthResponse>("PATCH", `/api/models/reading/depth`, { body }),
     /** Posts a message to the run board. `POST /api/harness/runs/{runId}/board` */
     postHarnessBoardMessage: (params: { runId: string }, body: T.HarnessBoardPostRequest) =>
       core.json<T.PostHarnessBoardMessageResponse>("POST", `/api/harness/runs/${encodeURIComponent(String(params.runId))}/board`, { body }),
+    /** Prepare an owner reply with a verified destination and a reviewable draft. `POST /api/sessions/{sessionId}/deliveries` */
+    prepareDelivery: (params: { sessionId: string }, body: T.PrepareDeliveryBody) =>
+      core.json<T.SessionDelivery>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/deliveries`, { body }),
     /** Previews what the channel writer would send. The body is optional. `POST /api/intents/{intentKey}/preview` */
     previewIntent: (params: { intentKey: string }, body: T.PreviewIntentBody) =>
       core.json<T.PreviewIntentResponse>("POST", `/api/intents/${encodeURIComponent(String(params.intentKey))}/preview`, { body }),
     /** Availability, canary result and capabilities of every registered runtime, plus the sandbox providers. `GET /api/runtimes/probe` */
     probeRuntimes: () =>
       core.json<T.ProbeRuntimesResponse>("GET", `/api/runtimes/probe`),
+    /** Observe an allowed app or prepare one operation for approval. `POST /api/computer/requests` */
+    proposeComputer: (body: T.ProposeComputerBody) =>
+      core.json<T.ProposeComputerResponse>("POST", `/api/computer/requests`, { body }),
+    /** Propose a manifest-declared action through the outbound gate. `POST /api/sessions/{sessionId}/actions` */
+    proposeSessionAction: (params: { sessionId: string }, body: T.ProposeSessionActionBody) =>
+      core.json<T.SessionActionResult>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/actions`, { body }),
     /** Publishes an observation from a local producer. Authenticated by `X-MEC-Producer`, loopback only. `POST /api/app-events/{appId}/publish` */
     publishAppEvent: (params: { appId: string }, body: T.AppEventPublishRequest) =>
       core.json<T.AppEventReceipt>("POST", `/api/app-events/${encodeURIComponent(String(params.appId))}/publish`, { body }),
@@ -398,9 +506,9 @@ export function coreApi(core: CoreTransport) {
     /** Creates or updates a KB page and commits it. `PUT /api/memory/pages/{brain}/{slug}` */
     putMemoryPage: (params: { brain: T.BrainKind; slug: string }, body: T.MemoryPagePutRequest) =>
       core.json<T.PutMemoryPageResponse>("PUT", `/api/memory/pages/${encodeURIComponent(String(params.brain))}/${encodeURIComponent(String(params.slug))}`, { body }),
-    /** Checks the API key with the provider, then stores it in the keychain vault and reloads model routing. `PUT /api/setup/models/{providerId}` */
-    putModelKey: (params: { providerId: "openai" | "anthropic" | "openrouter" }, body: T.PutModelKeyBody) =>
-      core.json<T.SetupState>("PUT", `/api/setup/models/${encodeURIComponent(String(params.providerId))}`, { body }),
+    /** Read the exact cited part if the revision is current. `POST /api/brain/excerpt` */
+    readDocumentPart: (body: T.ReadDocumentPartBody) =>
+      core.json<T.ReadDocumentPartResponse>("POST", `/api/brain/excerpt`, { body }),
     /** Receives a scenario pack webhook. Authenticated by its HMAC signature headers instead of the owner token. `POST /api/webhooks/{packId}` */
     receiveWebhook: (params: { packId: string }, body: T.ReceiveWebhookBody) =>
       core.json<T.ReceiveWebhookResponse>("POST", `/api/webhooks/${encodeURIComponent(String(params.packId))}`, { body }),
@@ -410,6 +518,9 @@ export function coreApi(core: CoreTransport) {
     /** Records a learning signal. A `proposalId` with an `action` confirms or dismisses that proposal instead. `POST /api/learnings` */
     recordLearningSignal: (body: T.LearningSignalPostRequest) =>
       core.json<T.RecordLearningSignalResponse>("POST", `/api/learnings`, { body }),
+    /** Rescan installed programs and update the assistant roster. `POST /api/runtimes/programs` */
+    refreshPrograms: () =>
+      core.json<T.ListProgramsResponse>("POST", `/api/runtimes/programs`),
     /** Rejects an outbound draft. The body is optional. `POST /api/intents/{intentKey}/reject` */
     rejectIntent: (params: { intentKey: string }, body: T.IntentRejectionRequest) =>
       core.json<T.IntentRejection>("POST", `/api/intents/${encodeURIComponent(String(params.intentKey))}/reject`, { body }),
@@ -425,6 +536,15 @@ export function coreApi(core: CoreTransport) {
     /** Reloads a dynamic plugin from its source directory. Owner token only. `POST /api/plugins/{pluginId}/reload` */
     reloadPlugin: (params: { pluginId: string }) =>
       core.json<T.ReloadPluginResponse>("POST", `/api/plugins/${encodeURIComponent(String(params.pluginId))}/reload`),
+    /** Remove one note from an owner assistant. `DELETE /api/brain/notes/{specId}/{id}` */
+    removeAssistantNote: (params: { specId: string; id: string }) =>
+      core.json<T.RemoveAssistantNoteResponse>("DELETE", `/api/brain/notes/${encodeURIComponent(String(params.specId))}/${encodeURIComponent(String(params.id))}`),
+    /** Forget a provider, its credential and its assignments. `DELETE /api/models/connections/{id}` */
+    removeConnection: (params: { id: string; revision: string }) =>
+      core.json<T.AssignConnectionResponse>("DELETE", `/api/models/connections/${encodeURIComponent(String(params.id))}`, { query: { revision: params.revision } }),
+    /** Replace a provider at a known revision. URL changes revoke credentials and trust. `PUT /api/models/connections/{id}` */
+    replaceConnection: (params: { id: string }, body: T.ReplaceConnectionBody) =>
+      core.json<T.AddConnectionResponse>("PUT", `/api/models/connections/${encodeURIComponent(String(params.id))}`, { body }),
     /** Books a dated chat commitment in the configured local calendar. `POST /api/obligations/{obligationId}/calendar-reservation` */
     reserveObligationCalendar: (params: { obligationId: string }, body: T.ReserveObligationCalendarBody) =>
       core.json<T.ReserveObligationCalendarResponse>("POST", `/api/obligations/${encodeURIComponent(String(params.obligationId))}/calendar-reservation`, { body }),
@@ -458,6 +578,9 @@ export function coreApi(core: CoreTransport) {
     /** Revokes a paired device immediately. `DELETE /api/remote/devices/{deviceId}` */
     revokeRemoteDevice: (params: { deviceId: string }) =>
       core.json<T.RevokeRemoteDeviceResponse>("DELETE", `/api/remote/devices/${encodeURIComponent(String(params.deviceId))}`),
+    /** Reverts the latest workspace changes only when their after-images still match. Owner only. `POST /api/harness/sessions/{sessionId}/rollback` */
+    rollbackHarnessCheckpoint: (params: { sessionId: string }, body: T.RollbackHarnessCheckpointBody) =>
+      core.json<T.RollbackHarnessCheckpointResponse>("POST", `/api/harness/sessions/${encodeURIComponent(String(params.sessionId))}/rollback`, { body }),
     /** Republishes an earlier revision of an agent spec. Owner token only. `POST /api/harness/specs/{specId}/rollback` */
     rollbackHarnessSpec: (params: { specId: string }, body: T.RollbackHarnessSpecBody) =>
       core.json<T.RollbackHarnessSpecResponse>("POST", `/api/harness/specs/${encodeURIComponent(String(params.specId))}/rollback`, { body }),
@@ -467,12 +590,15 @@ export function coreApi(core: CoreTransport) {
     /** Runs a dream consolidation now. `POST /api/memory/dream` */
     runDream: (body: T.MemoryDreamRequest) =>
       core.json<T.RunDreamResponse>("POST", `/api/memory/dream`, { body }),
-    /** Triggers a routine now. Responds 500 with the routine when the executor fails, 503 when none is configured. Owner token only. `POST /api/routines/{routineId}/run` */
-    runRoutine: (params: { routineId: string }) =>
-      core.json<T.RunRoutineResponse>("POST", `/api/routines/${encodeURIComponent(String(params.routineId))}/run`),
+    /** Runs a routine now. Failed or interrupted executions return an error. `POST /api/routines/{routineId}/run` */
+    runRoutine: (params: { routineId: string }, body: T.RunRoutineBody) =>
+      core.json<T.RunRoutineResponse>("POST", `/api/routines/${encodeURIComponent(String(params.routineId))}/run`, { body }),
     /** Sets a policy dial on a scope. Same as PUT. `POST /api/policy/dials` */
     savePolicyDial: (body: T.PolicyDialSetRequest) =>
       core.json<T.SavePolicyDialResponse>("POST", `/api/policy/dials`, { body }),
+    /** Look for model servers on fixed loopback ports. `POST /api/models/connections/local` */
+    scanLocalServices: () =>
+      core.json<T.ScanLocalServicesResponse>("POST", `/api/models/connections/local`),
     /** Retrieves pages, claims and code anchors relevant to a query. `GET /api/memory/search` */
     searchMemory: (params: { q?: string; query?: string; limit?: number; brain?: T.BrainKind }) =>
       core.json<T.SearchMemoryResponse>("GET", `/api/memory/search`, { query: { q: params.q, query: params.query, limit: params.limit, brain: params.brain } }),
@@ -485,12 +611,18 @@ export function coreApi(core: CoreTransport) {
     /** Sends pending review notes to the session as a steer prompt. Owner token only. `POST /api/harness/sessions/{sessionId}/diff-notes/send` */
     sendHarnessDiffNotes: (params: { sessionId: string }, body: T.HarnessDiffNoteSendRequest) =>
       core.json<T.SendHarnessDiffNotesResponse>("POST", `/api/harness/sessions/${encodeURIComponent(String(params.sessionId))}/diff-notes/send`, { body }),
+    /** Read the documents attached to this session. `GET /api/sessions/{sessionId}/knowledge` */
+    sessionDocuments: (params: { sessionId: string }) =>
+      core.json<T.SessionDocumentsResponse>("GET", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/knowledge`),
     /** Switches the active workspace (null clears it) and resyncs its agent specs and skills. Owner token only. `PUT /api/workspace/active` */
     setActiveWorkspace: (body: T.WorkspaceActiveUpdateRequest) =>
       core.json<T.WorkspaceSwitchResult>("PUT", `/api/workspace/active`, { body }),
     /** Issues, rotates or revokes the event producer token of an active application. `POST /api/apps/{appId}/producer` */
     setAppProducer: (params: { appId: string }, body: T.SetAppProducerBody) =>
       core.json<T.SetAppProducerResponse>("POST", `/api/apps/${encodeURIComponent(String(params.appId))}/producer`, { body }),
+    /** Enable or disable one installed skill on one assistant. `PATCH /api/skills/{skillName}` */
+    setAssistantSkill: (params: { skillName: string }, body: T.SetAssistantSkillBody) =>
+      core.json<T.SetAssistantSkillResponse>("PATCH", `/api/skills/${encodeURIComponent(String(params.skillName))}`, { body }),
     /** Pauses or resumes memory consolidation. `POST /api/memory/pause` */
     setMemoryPaused: (body: T.MemoryPauseRequest) =>
       core.json<T.MemoryPauseResponse>("POST", `/api/memory/pause`, { body }),
@@ -500,12 +632,12 @@ export function coreApi(core: CoreTransport) {
     /** Sets a policy dial on a scope. `PUT /api/policy/dials` */
     setPolicyDial: (body: T.PolicyDialSetRequest) =>
       core.json<T.SetPolicyDialResponse>("PUT", `/api/policy/dials`, { body }),
+    /** Show or hide a program assistant in the Dock. `PATCH /api/runtimes/programs` */
+    setProgramVisibility: (body: T.SetProgramVisibilityBody) =>
+      core.json<T.ListProgramsResponse>("PATCH", `/api/runtimes/programs`, { body }),
     /** Turns remote access on or off. On publishes Core on the tailnet only (never the public internet). `PUT /api/remote` */
     setRemoteAccess: (body: T.SetRemoteAccessBody) =>
       core.json<T.RemoteAccessStatus>("PUT", `/api/remote`, { body }),
-    /** Runs one setup step (token form, login code) or enables a connector that needs no input. `POST /api/connectors/{connectorId}/setup` */
-    setupConnector: (params: { connectorId: string }, body: T.SetupConnectorBody) =>
-      core.json<T.ConnectorChange>("POST", `/api/connectors/${encodeURIComponent(String(params.connectorId))}/setup`, { body }),
     /** Dry-runs the tool gate or the outbound red lines for a hypothetical call, with no side effects. Owner token only. `POST /api/policy/simulate` */
     simulatePolicyDecision: (body: T.PolicySimulateRequest) =>
       core.json<T.PolicySimulateResponse>("POST", `/api/policy/simulate`, { body }),
@@ -539,6 +671,9 @@ export function coreApi(core: CoreTransport) {
     /** Switches the model of a session. `POST /api/harness/sessions/{sessionId}/model` */
     switchHarnessSessionModel: (params: { sessionId: string }, body: T.HarnessSwitchModelRequest) =>
       core.json<T.SwitchHarnessSessionModelResponse>("POST", `/api/harness/sessions/${encodeURIComponent(String(params.sessionId))}/model`, { body }),
+    /** Run a short paid test against a saved provider. `POST /api/models/connections/test` */
+    testConnection: (body: T.TestConnectionBody) =>
+      core.json<T.TestConnectionResponse>("POST", `/api/models/connections/test`, { body }),
     /** Shorthand for the action route with the action in the path. `resolve` means `done`. Owner token only. `POST /api/open-loops/{loopId}/{transition}` */
     transitionOpenLoop: (params: { loopId: string; transition: "done" | "resolve" | "snooze" | "ignore" | "reopen" }, body: T.TransitionOpenLoopBody) =>
       core.json<T.ActOnOpenLoopResponse>("POST", `/api/open-loops/${encodeURIComponent(String(params.loopId))}/${encodeURIComponent(String(params.transition))}`, { body }),
@@ -548,6 +683,9 @@ export function coreApi(core: CoreTransport) {
     /** Undoes the last change to an evolution rule. `POST /api/proposals/evolution/{ruleId}/undo` */
     undoEvolutionRule: (params: { ruleId: string }) =>
       core.json<T.EvolutionRuleChange>("POST", `/api/proposals/evolution/${encodeURIComponent(String(params.ruleId))}/undo`),
+    /** Undo one unchanged learning activity, including the whole publication for a replayed skill. `POST /api/learning/feed/{id}/undo` */
+    undoLearningFeedItem: (params: { id: string }) =>
+      core.json<T.UndoLearningFeedItemResponse>("POST", `/api/learning/feed/${encodeURIComponent(String(params.id))}/undo`),
     /** Reverts a memory entry to its previous revision. `POST /api/memory/{memoryId}/undo` */
     undoMemory: (params: { memoryId: string }) =>
       core.json<T.UndoMemoryResponse>("POST", `/api/memory/${encodeURIComponent(String(params.memoryId))}/undo`),
@@ -581,7 +719,10 @@ export function coreApi(core: CoreTransport) {
     /** Reports the owner's presence from the client. `POST /api/presence` */
     updatePresence: (body: T.PresenceUpdateRequest) =>
       core.json<T.UpdatePresenceResponse>("POST", `/api/presence`, { body }),
-    /** Updates, pauses, resumes or parks a routine; `run_now` triggers it like the run route. Owner token only. `PATCH /api/routines/{routineId}` */
+    /** Change reading allowances or pause reading. Owner conversations are independent. `PATCH /api/models/reading/limits` */
+    updateReadingLimits: (body: T.UpdateReadingLimitsBody) =>
+      core.json<T.GetReadingLimitsResponse>("PATCH", `/api/models/reading/limits`, { body }),
+    /** Updates a routine. Plan edits replace the full plan and preserve its origin. `PATCH /api/routines/{routineId}` */
     updateRoutine: (params: { routineId: string }, body: T.RoutinePatchRequest) =>
       core.json<T.UpdateRoutineResponse>("PATCH", `/api/routines/${encodeURIComponent(String(params.routineId))}`, { body }),
     /** Creates the agent spec when it does not exist (name, role and runtime_id required), otherwise patches it like PATCH. Owner token only. `PUT /api/harness/specs/{specId}` */
@@ -593,7 +734,7 @@ export function coreApi(core: CoreTransport) {
     /** Records a verifier decision on a task. verifierSessionId (or the session token's session), decision and evidence are required. `POST /api/harness/tasks/{taskId}/verify` */
     verifyHarnessTask: (params: { taskId: string }, body: T.VerifyHarnessTaskBody) =>
       core.json<T.VerifyHarnessTaskResponse>("POST", `/api/harness/tasks/${encodeURIComponent(String(params.taskId))}/verify`, { body }),
-    /** Writes a memory entry, or files it for review when the provenance is not the owner. `POST /api/memory` */
+    /** Writes the owner's memory entry. A verified assistant session's write becomes that assistant's own note. `POST /api/memory` */
     writeMemory: (body: T.WriteMemoryBody) =>
       core.json<T.WriteMemoryResponse>("POST", `/api/memory`, { body }),
   }

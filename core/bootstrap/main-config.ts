@@ -1,11 +1,13 @@
+import { readingPolicy } from '../reading/policy.ts'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { z } from 'zod'
 import type { ScenarioPack } from '../pack-ports.ts'
+import { scenarioPermissionScopes } from '../extensions/scenario-loader-ports.ts'
 import type { SensitivityLevel } from '../chief/tools.ts'
 import type { Clock } from '../clock.ts'
-import { DEFAULT_TIME_ZONE, type ChatScope } from '../derive/chat-intake.ts'
+import { DEFAULT_TIME_ZONE } from '../derive/chat-intake.ts'
 import type { CardRouterOptions } from '../derive/card-router.ts'
 import type { Ref } from '../domain.ts'
 import type { EngineOptions } from './types.ts'
@@ -20,6 +22,7 @@ import type { DecisionInputs } from '../personal/agent.ts'
 import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
 import type { MacOsNotifier } from '../proactivity/live.ts'
 import type { AcpAgentConfig } from '../runtime/acp-adapter.ts'
+import { acpLaunchSchema } from '../runtime/acp-launch.ts'
 import type { CredentialRule } from '../security/egress-broker.ts'
 import { expandHome as expandMecHome, resolveMecPaths } from '../storage/paths.ts'
 import type { CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
@@ -59,10 +62,12 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
   packs: z.object({
     enabled: z.array(z.string().trim().min(1)).default(() => [...enabledPackIds]),
     requireIntegrity: z.boolean().optional(),
+    trustedPluginIds: z.array(z.string().trim().min(1)).optional(),
     pluginGrants: z.record(z.string(), z.object({
-      permissions: z.array(z.enum(['tools', 'network', 'fs'])).optional(),
+      permissions: z.array(z.enum(scenarioPermissionScopes)).optional(),
       allowedDomains: z.array(z.string().trim().min(1)).optional(),
       allowedMcpCommands: z.array(z.string().refine(isAbsolute, 'Expected an absolute command path')).optional(),
+      allowedMcpArgs: z.array(z.string().max(4096)).max(64).optional(),
     }).strict()).optional(),
     trustedPublicKeys: z.record(z.string(), z.string().trim().min(1)).optional(),
     config: z.record(z.string(), z.record(z.unknown())).default({}),
@@ -96,7 +101,6 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
   knowledge: z.object({
     allowedRoots: z.array(z.string().trim().min(1)).default([]),
     brainsDir: z.string().trim().min(1).optional(),
-    preferBunGBrain: z.boolean().optional(),
     dreamIntervalMs: z.number().int().min(0).optional(),
     defaultSensitivity: sensitivityLevelSchema.default('unknown'),
     streamSensitivity: z.record(z.string(), sensitivityLevelSchema).default({}),
@@ -118,16 +122,12 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
     watchAgentSpecs: z.boolean().default(true),
     workspaceDir: z.string().trim().min(1).optional(),
     watchWorkspace: z.boolean().default(true),
-    acpAgents: z.array(z.object({
-      name: z.string().trim().regex(/^[a-z0-9][a-z0-9_-]*$/u),
-      command: z.string().trim().min(1),
-      args: z.array(z.string()).default([]),
-      env: z.record(z.string(), z.string()).default({}),
-      mode: z.string().trim().min(1).optional(),
-    }).strict()).default([]),
+    programPaths: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]*$/u), z.string().trim().refine(isAbsolute)).optional(),
+    acpAgents: z.array(acpLaunchSchema).default([]),
   }).default({}),
+  reading: readingPolicy.refine(value => value.subscriptionPercent + value.subscriptionHistoryPercent <= 90).default({}),
   chatIntake: z.object({
-    scopes: z.array(z.custom<ChatScope>()).default([]),
+    digestMs: z.number().int().positive().optional(),
     idleFlushMs: z.number().int().positive().optional(),
     maxBatchSize: z.number().int().positive().optional(),
   }).optional(),
@@ -384,6 +384,10 @@ export interface AssembledPersonalHost {
 }
 
 export interface BootCoreOptions {
+  /** A process-local capability for integration tests. Not accepted by the config file. */
+  temporaryKeychain?: import('../model/provider-keychain.ts').TemporaryKeychain
+  computerFactory?: EngineOptions['computerFactory']
+  sourceAdapters?: readonly import('../connectors/source-adapter.ts').SourceAdapter[]
   authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   profile?: CoreProfile
   config?: Partial<z.input<ReturnType<typeof createMainConfigSchema>>>
@@ -400,6 +404,7 @@ export interface BootCoreOptions {
   hasModelCredentials?: () => boolean
   notifier?: MacOsNotifier
   liveCliMode?: boolean
+  versionBrainPages?: boolean
   assembledHost?: AssembledPersonalHost
   cardRouter?: Omit<CardRouterOptions, 'store' | 'owner' | 'tenant'> & { tenant?: string }
   runtime?: {

@@ -1,3 +1,12 @@
+import { readingPartsMigration } from './086-reading-parts.ts'
+import { routineWaitMigration } from './085-reading-routine-waits.ts'
+import { readingHistoryMigration } from './084-reading-history.ts'
+import { readingDepthMigration } from './083-reading-depth.ts'
+import { readingLimitsMigration } from './082-reading-limits.ts'
+import { readingPromotionMigration } from './081-reading-promotion.ts'
+import { readingWorkMigration } from './080-reading-work.ts'
+import { programAssistantsMigration } from './079-program-assistants.ts'
+import { usageMigration } from './078-model-usage.ts'
 import { learningLedgerMigration } from './057-learning-ledger.ts'
 import { acpApprovalsMigration } from './055-acp-approvals.ts'
 import { decisionBatchesMigration } from './054-decision-batches.ts'
@@ -9,6 +18,17 @@ import { dropAttentionProposalsMigration } from './062-drop-attention-proposals.
 import { preferencesMigration } from './063-preferences.ts'
 import { responsibilityLoopsMigration } from './064-responsibility-loops.ts'
 import { remoteDevicesMigration } from './065-remote-devices.ts'
+import { orchestrationMigration } from './066-orchestration.ts'
+import { automationRunsMigration } from './067-automation-runs.ts'
+import { workspaceCheckpointsMigration } from './068-workspace-checkpoints.ts'
+import { sessionStateMigration } from './069-session-state.ts'
+import { sourceInstallationsMigration } from './070-source-installations.ts'
+import { automationResultsMigration } from './071-automation-results.ts'
+import { sessionAttentionMigration } from './072-session-attention.ts'
+import { computerAccessMigration } from './073-computer-access.ts'
+import { workPeopleMigration } from './075-work-people.ts'
+import { chiefConversationMigration } from './076-chief-conversation.ts'
+import { replyReceiptsMigration } from './077-reply-receipts.ts'
 import { observationRuntimeMigration } from './053-observation-runtime.ts'
 import { ownerIdentitiesMigration } from './052-owner-identities.ts'
 import {
@@ -304,6 +324,26 @@ export const MIGRATIONS: readonly Migration[] = [
   preferencesMigration,
   responsibilityLoopsMigration,
   remoteDevicesMigration,
+  orchestrationMigration,
+  automationRunsMigration,
+  workspaceCheckpointsMigration,
+  sessionStateMigration,
+  sourceInstallationsMigration,
+  automationResultsMigration,
+  sessionAttentionMigration,
+  computerAccessMigration,
+  workPeopleMigration,
+  chiefConversationMigration,
+  replyReceiptsMigration,
+  usageMigration,
+  programAssistantsMigration,
+  readingWorkMigration,
+  readingPromotionMigration,
+  readingLimitsMigration,
+  readingDepthMigration,
+  readingHistoryMigration,
+  routineWaitMigration,
+  readingPartsMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -349,6 +389,26 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       db.exec(preferencesMigration.sql)
       responsibilityLoopsMigration.run!(db)
       db.exec(remoteDevicesMigration.sql)
+      orchestrationMigration.run!(db)
+      automationRunsMigration.run!(db)
+      db.exec(workspaceCheckpointsMigration.sql)
+      db.exec(sessionStateMigration.sql)
+      db.exec(sourceInstallationsMigration.sql)
+      db.exec(automationResultsMigration.sql)
+      sessionAttentionMigration.run!(db)
+      db.exec(computerAccessMigration.sql)
+      db.exec(workPeopleMigration.sql)
+      chiefConversationMigration.run!(db)
+      db.exec(replyReceiptsMigration.sql)
+      db.exec(usageMigration.sql)
+      db.exec(programAssistantsMigration.sql)
+      db.exec(readingWorkMigration.sql)
+      db.exec(readingPromotionMigration.sql)
+      readingLimitsMigration.run!(db)
+      db.exec(readingDepthMigration.sql)
+      readingHistoryMigration.run!(db)
+      db.exec(routineWaitMigration.sql)
+      readingPartsMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)

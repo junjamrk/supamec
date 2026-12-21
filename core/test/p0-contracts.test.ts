@@ -368,35 +368,27 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
     assert.equal(patchMismatch.status, 400)
   })
 
-  it('P0-12: HeadlessFileVault uses scrypt passphrase KDF without .key files & hasConfiguredProviderToken checks all providers', () => {
+  it('P0-12: HeadlessFileVault round-trips without .key files and provider readiness stays in its selected state', () => {
     const dir = mkdtempSync(join(tmpdir(), 'p0-12-creds-'))
     try {
       const vaultFile = join(dir, 'vault.enc.json')
-      const vaultPass = new HeadlessFileVault({ filePath: vaultFile, passphrase: 'strong-passphrase-abc' })
-      vaultPass.setSecret('openai/api-key', 'sk-test-123456')
+      const passphrase = crypto.randomUUID()
+      const vaultPass = new HeadlessFileVault({ filePath: vaultFile, passphrase })
+      vaultPass.setSecret('fixture', 'non-sensitive fixture value')
       assert.equal(existsSync(`${vaultFile}.key`), false)
 
-      const reopened = new HeadlessFileVault({ filePath: vaultFile, passphrase: 'strong-passphrase-abc' })
-      assert.equal(reopened.getSecret('openai/api-key'), 'sk-test-123456')
+      const reopened = new HeadlessFileVault({ filePath: vaultFile, passphrase })
+      assert.equal(reopened.getSecret('fixture'), 'non-sensitive fixture value')
 
       // Empty env + empty stateDir + empty vault -> false
       assert.equal(hasConfiguredProviderToken({ stateDir: dir, env: {} }), false)
 
-      // Env provider key -> true
-      assert.equal(
-        hasConfiguredProviderToken({ stateDir: dir, env: { OPENAI_API_KEY: 'sk-123' } }),
-        true,
-      )
-
-      // Vault key -> true
-      const memVault = new InMemoryTestVault()
-      memVault.setSecret('anthropic/api-key', 'sk-ant-123')
-      assert.equal(
-        hasConfiguredProviderToken({ stateDir: dir, env: {}, vault: memVault }),
-        true,
-      )
-
-      // providers.json customProvider -> true
+      assert.equal(hasConfiguredProviderToken({ stateDir: dir, env: { OPENAI_API_KEY: 'present' } }), true)
+      const account = 'a'.repeat(64)
+      const baseUrl = 'https://fixture.invalid/v4'
+      const keychain = new InMemoryTestVault()
+      const hasSecret = (id: string, address: string, ref: string) =>
+        id === 'custom-oa' && address === baseUrl && ref === account && !!keychain.getSecret(ref)
       const stateDir = join(dir, 'state')
       mkdirSync(stateDir, { recursive: true })
       writeFileSync(
@@ -404,13 +396,19 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
         JSON.stringify({
           version: 1,
           activeProviderId: 'custom-oa',
-          customProviders: [{ id: 'custom-oa', kind: 'openai', apiKey: 'sk-custom-key' }],
+          customProviders: [{
+            id: 'custom-oa', kind: 'openai', baseUrl, revision: crypto.randomUUID(),
+            authCommand: { command: 'supamec-provider-key', args: [account] },
+          }],
         }),
       )
-      assert.equal(
-        hasConfiguredProviderToken({ stateDir, env: {} }),
-        true,
-      )
+      const opts = { stateDir, env: {}, hasSecret }
+      assert.equal(hasConfiguredProviderToken(opts), false)
+      keychain.setSecret(account, crypto.randomUUID())
+      assert.equal(hasConfiguredProviderToken(opts), true)
+      assert.equal(hasConfiguredProviderToken({ ...opts, stateDir: dir }), false)
+      keychain.deleteSecret(account)
+      assert.equal(hasConfiguredProviderToken(opts), false)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

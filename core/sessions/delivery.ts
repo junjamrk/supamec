@@ -1,0 +1,198 @@
+import { isDeepStrictEqual } from 'node:util'
+import { cardOf, currentDelivery, pauseSuggestions } from './cards.ts'
+import type { SourceService } from '../connectors/source-service.ts'
+import { messageRefSchema, parseRef, participantRefSchema, refSchema, type Ref } from '../domain.ts'
+import type { OutboundGate, CreateDraftInput } from '../outbound/gate.ts'
+import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from '../outbound/intents.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
+import type { Store } from '../storage/store.ts'
+import type { DeliveryDecision, SessionMessage, SessionRecord, StreamSeed } from './model.ts'
+import { pendingReply } from './reply-obligations.ts'
+import { currentReply, ownerSpoke, replyContext, replyHead } from './reply-context.ts'
+import { sessionChanges, sessionMessages } from './streams.ts'
+
+export type Conversation = { record: SessionRecord; seed: StreamSeed }
+
+export function canDeliver(sources: SourceService | undefined, seed: StreamSeed) {
+  const member = seed.key[2]
+  return seed.kind !== 'connection' && seed.streams.length === 1 && !!member && sources?.canDeliver(seed.readers ?? [seed.source.id], member) === true
+}
+
+const project = (session: SessionRecord) => 'session/' + session.id
+
+export function belongs({ record, seed }: Conversation, intent: OutboundIntentRecord) {
+  return intent.owner === record.owner && intent.project === project(record) && seed.streams.includes(intent.target)
+    && intent.sendChannel?.startsWith('source.') && intent.grantVersion.startsWith('source:')
+    && (intent.op.kind === 'send' || intent.op.kind === 'reply')
+}
+
+export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
+  const card = cardOf(row)
+  return {
+    ...(card && { channel: card.channel, messageId: card.messageId }),
+    ...(row.autonomy === 'auto_undo' && gate && { undo: gate.undoStatus(row.owner, row.idempotencyKey) }),
+    id: row.idempotencyKey, state: row.state, level: row.autonomy ?? 'ask' as const,
+    text: row.effectiveText ?? (row.op.kind === 'send' || row.op.kind === 'reply' ? row.op.text : ''),
+    redLines: row.redLines.map(hit => hit.code), version: row.draftRevision,
+    createdAt: row.createdAt, receipt: row.receipt, evidence: row.evidence?.kind,
+  }
+}
+
+export async function resolveDelivery(sources: SourceService, { seed }: Conversation) {
+  if (!canDeliver(sources, seed)) throw new OutboundError(403, 'invalid_state', 'Select a connected conversation')
+  const target = refSchema.parse(seed.streams[0])
+  const member = participantRefSchema.parse(seed.key[2])
+  const { groupMembers, outsideMembers = [], confirmMessage, ...route } =
+    await sources.route(seed.readers ?? [seed.source.id], member, target)
+  // Recent authors are presentation data. Only a live roster can authorize group automation.
+  const recipients = seed.kind === 'person' ? seed.authors : groupMembers?.includes(member) ? groupMembers : []
+  const audience = [...new Set(recipients.map(ref => participantRefSchema.parse(ref)))].sort()
+  return { route, target, member, audience, outsideMembers, confirmMessage }
+}
+
+function replySource({ provenance }: Pick<CreateDraftInput, 'provenance'>) {
+  return provenance?.find(item => item.kind === 'entity' && messageRefSchema.safeParse(item.ref).success)?.ref
+}
+
+function threadOrigin(store: Store, seed: StreamSeed, member: Ref, last: SessionMessage | undefined) {
+  if (!last) return
+  const reader = { connector: seed.source.id, sessionOwner: member }
+  const row = store.archive.forAccount(messageRefSchema.parse(last.id), reader)
+  if (!row || row.stream !== seed.streams[0] || row.isSelf !== last.isSelf ||
+      row.thread !== row.replyTo || row.thread === row.id) {
+    throw new OutboundError(409, 'stale_approval', 'Original message is no longer available')
+  }
+  if (!row.isSelf || row.thread) return row
+}
+
+export async function matchesThread(
+  store: Store, { seed }: Conversation, delivery: Awaited<ReturnType<typeof resolveDelivery>>, row: OutboundIntentRecord, automatic = false,
+) {
+  const { member, confirmMessage } = delivery
+  if (!confirmMessage) return row.op.kind !== 'reply'
+  const card = cardOf(row)
+  if (card && !card.messageId) {
+    return row.op.kind === 'send' && row.runId?.startsWith('automation-') === true &&
+      row.provenance.some(item => item.kind === 'entity' && item.ref === row.sourceRef)
+  }
+  const replaced = row.sourceReply?.replaces && store.outbound.getIntent(row.owner, row.sourceReply.replaces.id)
+  const scheduled = replaced && cardOf(replaced)
+  if (scheduled && !scheduled.messageId) return row.op.kind === 'send'
+  const latest = () => sessionMessages(store, seed, 1)[0]
+  const original = threadOrigin(store, seed, member, latest())
+  const source = replySource(row)
+  if (original?.thread) {
+    if (row.op.kind !== 'reply' || !row.op.inThread || row.op.target !== original.thread || source !== original.id) return false
+  } else if (row.op.kind !== 'send' || source || row.sourceAuto?.inboundReplyTo) return false
+  if (!original) return !card?.messageId
+  if (card?.messageId && card.messageId !== original.id) return false
+  return await confirmMessage(original, automatic ? row.audience : undefined) && latest()?.id === original.id
+}
+
+type ReplyReview = {
+  replyRevision: string
+  obligations?: NonNullable<OutboundIntentRecord['sourceReply']>['obligations']
+  knowledgeRevisions?: readonly string[]
+}
+
+export async function deliveryDraft(
+  store: Store, sources: SourceService, entry: Conversation, text: string, requestId: string,
+  level: AutonomyLevel, purpose: 'reply' | 'scheduled' | 'inbound' = 'reply', review?: ReplyReview,
+): Promise<CreateDraftInput> {
+  const { seed, record } = entry
+  if (level === 'observe') throw new OutboundError(403, 'invalid_state', 'Observation only')
+  const history = sessionChanges(store, seed)
+  const last = history.at(-1)?.message
+  const context = purpose === 'reply' ? replyContext(store, sources, entry) : undefined
+  const obligations = review?.obligations
+  if (obligations && (context?.card || !pendingReply(store, entry, obligations))) {
+    throw new OutboundError(409, 'stale_approval', 'Review the current items in the conversation')
+  }
+  if (review && review.replyRevision !== context?.revision) {
+    throw new OutboundError(409, 'stale_approval', 'The conversation changed before review')
+  }
+  const sourceReply = context ? { ...context.sourceReply, ...(obligations && { obligations }) }
+    : purpose === 'inbound' ? { head: replyHead(store, seed) } : undefined
+  const { route, member, audience, outsideMembers, target, confirmMessage } = await resolveDelivery(sources, entry)
+  const threaded = purpose !== 'scheduled' && (!context?.card || cardOf(context.card)?.messageId)
+  const original = threaded && confirmMessage ? threadOrigin(store, seed, member, last) : undefined
+  const provenance: ProvenanceItem[] = [{ kind: 'conversation', ref: target, sensitivity: 'unknown' }]
+  if (original?.thread) provenance.push({ kind: 'entity', ref: original.id, sensitivity: 'unknown' })
+  const hasSent = history.some(item => ownerSpoke(item) && item.message.stream === target && item.message.author === member)
+  const { tenant: ownerTenant, platform } = parseRef(member)
+  const externalMembers = [...new Set([...outsideMembers,
+    ...audience.filter(ref => parseRef(ref).tenant !== ownerTenant || parseRef(ref).platform !== platform)])]
+  return {
+    owner: record.owner, initiatedBy: 'owner', project: project(record),
+    ...(sourceReply && { sourceReply }),
+    sourceRef: JSON.stringify(['session', record.id, requestId]),
+    target, targetKind: seed.kind === 'person' ? 'dm' : 'group',
+    op: original?.thread ? { kind: 'reply', target: original.thread, inThread: true, text } : { kind: 'send', text },
+    ...route, audience, ownerTenant, externalMembers, sourceMembers: audience,
+    ownerHasSentToTarget: hasSent, ownerHasPostedInTarget: hasSent,
+    contactRef: seed.kind === 'person' ? seed.authors[0] : target,
+    hasMentionAll: /@(all|channel|here|everyone|所有人|全体成员)|<!(channel|here|everyone)>/iu.test(text),
+    knowledgeRevisions: review?.knowledgeRevisions ?? [], provenance,
+    requestedLevel: level,
+  }
+}
+
+export function deliveryHistory(gate: OutboundGate, entry: Conversation, sources: SourceService | undefined) {
+  return gate.listIntents(entry.record.owner, { project: project(entry.record), limit: 50, order: 'desc' })
+    .filter(row => belongs(entry, row) && currentDelivery(sources, entry.seed, row)).map(row => deliveryView(row, gate))
+}
+
+export async function prepareDelivery(gate: OutboundGate, draft: CreateDraftInput, entry: Conversation) {
+  const previous = gate.listIntents(draft.owner, { sourceRef: draft.sourceRef, limit: 1 })[0]
+  if (previous) {
+    if (!belongs(entry, previous) || previous.grantVersion !== draft.grantVersion || !isDeepStrictEqual(previous.op, draft.op)
+      || !isDeepStrictEqual(previous.sourceReply, draft.sourceReply) || replySource(previous) !== replySource(draft)
+      || !isDeepStrictEqual(previous.knowledgeRevisions, [...new Set(draft.knowledgeRevisions)].sort())) {
+      throw new OutboundError(409, 'invalid_state', 'Delivery request already used')
+    }
+    return deliveryView(previous)
+  }
+  return deliveryView(await gate.createDraftAsync(draft))
+}
+
+export async function decideDelivery(
+  gate: OutboundGate, sources: SourceService, entry: Conversation, id: string,
+  decision: DeliveryDecision,
+  store: Store, nowMs: number,
+) {
+  const owner = entry.record.owner
+  const row = gate.getIntent(owner, id)
+  if (!row || !belongs(entry, row)) throw new OutboundError(404, 'invalid_state', 'Unknown delivery')
+  if (!currentDelivery(sources, entry.seed, row)) throw new OutboundError(409, 'stale_approval', 'Source installation changed')
+  if (row.draftRevision !== decision.version) throw new OutboundError(409, 'stale_approval', 'The draft changed')
+  if (row.state !== 'draft') return deliveryView(row)
+  if (decision.decision === 'visible') {
+    if (row.autonomy !== 'auto_undo' || !cardOf(row)) return deliveryView(row, gate)
+    gate.markVisible(owner, id, decision.continuousMs)
+    if (gate.undoStatus(owner, id).phase === 'elapsed') await gate.tryExecuteAutoUndo(owner, id)
+    return deliveryView(gate.getIntent(owner, id) ?? row, gate)
+  }
+  if (decision.decision === 'pause_suggestions') {
+    if (cardOf(row)?.channel !== 'suggest') throw new OutboundError(400, 'invalid_state', 'Suggestion required')
+    const dismissed = gate.rejectDraft(owner, id)
+    pauseSuggestions(store, owner, entry.record.id, nowMs)
+    return deliveryView(dismissed)
+  }
+  if (decision.decision === 'reject') {
+    return deliveryView(cardOf(row) ? gate.rejectDraft(owner, id) : gate.discardDraft(owner, id, 'cancelled_preview'))
+  }
+  if (entry.record.level === 'observe') throw new OutboundError(403, 'invalid_state', 'Observation only')
+  if (gate.getStop(owner).stopped) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+  const delivery = await resolveDelivery(sources, entry)
+  const { route, audience } = delivery
+  if (route.sendChannel !== row.sendChannel || route.grantVersion !== row.grantVersion || !isDeepStrictEqual(audience, row.audience)) {
+    throw new OutboundError(409, 'stale_approval', 'Sender or audience changed')
+  }
+  if (!await matchesThread(store, entry, delivery, row) || !currentReply(store, sources, entry, row)) {
+    throw new OutboundError(409, 'stale_approval', 'Reply target changed or could not be verified')
+  }
+  return deliveryView(await gate.approveAndSubmit(owner, id, {
+    draftRevision: decision.version, grantVersion: route.grantVersion, audience, knowledgeRevisions: row.knowledgeRevisions,
+    acknowledgedRedLines: decision.acknowledgedRedLines,
+  }))
+}

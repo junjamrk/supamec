@@ -11,7 +11,7 @@ struct WorkbenchThemePicker: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
         VStack(alignment: .leading, spacing: 2) {
-          Text(L10n.text("颜色主题（VS Code Color Theme）", "Color Theme (VS Code)")).font(Theme.font(13, .semibold))
+          Text(sessionText("profile_themes")).font(Theme.font(13, .semibold))
           Text(verbatim: L10n.text("当前生效：", "Active: ") + store.active.name)
             .font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
@@ -27,7 +27,7 @@ struct WorkbenchThemePicker: View {
       }
       Toggle(isOn: $store.autoDetectColorScheme) {
         VStack(alignment: .leading, spacing: 2) {
-          Text(L10n.text("跟随系统明暗自动切换", "Follow system light/dark")).font(Theme.font(12.5, .semibold))
+          Text(sessionText("profile_auto")).font(Theme.font(12.5, .semibold))
           Text(verbatim: "window.autoDetectColorScheme").font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
       }
@@ -58,7 +58,7 @@ struct WorkbenchThemePicker: View {
         HStack(spacing: 4) {
           Text(verbatim: preset.name).font(Theme.font(11.5, .semibold)).lineLimit(1)
           Spacer(minLength: 2)
-          Text(selected ? L10n.text("生效中", "Active") : (preset.isDark ? L10n.text("深色", "Dark") : L10n.text("浅色", "Light")))
+          Text(sessionText(selected ? "profile_active" : preset.isDark ? "profile_dark" : "profile_light"))
             .font(Theme.font(9.5, .bold))
             .foregroundStyle(selected ? Theme.agent : Theme.muted)
         }

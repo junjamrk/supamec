@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import type { GenerationRecord } from '../../learning/generations.ts'
+import { requireSkillReplay, type SkillReplay } from '../../learning/replay-coordinator.ts'
 import { ensureSelfEvolutionSchema } from '../../storage/migrations/043-self-evolution-probation.ts'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import {
@@ -54,6 +56,10 @@ export interface EvolutionStoreHooks {
   onTombstoned?: (rule: EvolutionRuleRecord, nowMs: number) => void
   onExplicitApplied?: (rule: EvolutionRuleRecord, nowMs: number) => void
   onUndone?: (rule: EvolutionRuleRecord, prevStatus: EvolutionRuleStatus, nowMs: number) => void
+}
+
+export function isSkillRule(sourceKind: EvolutionSourceKind | undefined, payload?: ExplicitRuleInput['payload']): boolean {
+  return sourceKind === 'skill_candidate' || !!payload && ('skillSlug' in payload || 'skillMarkdown' in payload || 'replayGeneration' in payload)
 }
 
 export class EvolutionStore {
@@ -137,7 +143,8 @@ export class EvolutionStore {
   isSkillTombstoned(owner: string, slug: string, nowMs = this.nowMs()): { tombstoned: boolean; tombstonedUntil?: number; ruleId?: string } {
     const rows = this.db.prepare(`
       SELECT * FROM evolution_rules
-      WHERE owner = ? AND source_kind = 'skill_candidate' AND status = 'tombstoned' AND tombstoned_until IS NOT NULL AND tombstoned_until > ?
+      WHERE owner = ? AND status = 'tombstoned' AND tombstoned_until > ?
+        AND (source_kind = 'skill_candidate' OR json_type(payload_json,'$.replayGeneration')='text')
     `).all(owner, Math.trunc(nowMs)) as Array<Record<string, unknown>>
     for (const r of rows) {
       const rec = mapRuleRow(r)
@@ -231,6 +238,25 @@ export class EvolutionStore {
     return this.enterProbation({ ...input, payload:{ decisionPolicy:true, signatureKey, verifiedScopes:[] } },support,check)
   }
 
+  activateReplayedDecision(input: EvolutionRegressionCheckInput, support: number, generation: GenerationRecord,
+    replay: SkillReplay): string {
+    requireSkillReplay(this, replay)
+    const { generationId, reason, createdAt } = generation
+    const result = this.registerEvaluatedDecision(input, support, { passed: replay.gate.passed, checkedAt: createdAt, reason })
+    if (!('rule' in result)) throw new Error(result.outcome)
+    const rule = result.rule
+    if (!rule.payload.decisionPolicy || rule.ruleText !== input.ruleText || rule.scopeKey !== input.scopeKey ||
+        rule.status === 'owner_locked' || rule.payload.replayGeneration || rule.payload.explicit) {
+      throw new Error('An existing rule cannot be replaced by this replay')
+    }
+    this.db.prepare(`UPDATE evolution_rules SET status='active', payload_json=?, regression_checked_at=?, updated_at=?
+      WHERE owner=? AND rule_id=?`).run(JSON.stringify({ ...rule.payload, replayGeneration: generationId, skillSlug: input.payload.skillSlug }),
+      createdAt, input.nowMs, rule.owner, rule.ruleId)
+    this.logEvent({ ruleId: rule.ruleId, owner: rule.owner, eventKind: 'promoted', scopeKey: rule.scopeKey,
+      fromStatus: rule.status, toStatus: 'active', detail: { generationId, reason }, nowMs: input.nowMs })
+    return rule.ruleId
+  }
+
   private enterProbation(input: EvolutionRegressionCheckInput, occCount: number, evalResult: EvolutionRegressionCheckResult): ObserveImplicitResult {
     const { scopeKey, payload:mergedPayload, nowMs:now } = input
     const ruleId = `evo_${randomUUID().replace(/-/g, '').slice(0, 16)}`
@@ -246,6 +272,7 @@ export class EvolutionStore {
   }
 
   applyExplicitRule(input: ExplicitRuleInput): EvolutionRuleRecord {
+    if (isSkillRule(input.sourceKind, input.payload)) throw new Error('Skill publication requires machine replay')
     const now = Math.trunc(input.nowMs ?? this.nowMs())
     const scopeKey = (input.scopeKey ?? '').trim() || 'owner'
     const sourceKind: EvolutionSourceKind = input.sourceKind ?? 'preference'
@@ -320,13 +347,16 @@ export class EvolutionStore {
 
     if (opts.positive) {
       const nextPositive = existing.positiveCount + 1
-      // Automatic observations never authorize new scopes, including those of sibling rules.
-      const { distinctScopes, verifiedScopes } = evidence
+      // A skill is only verified for the scope that was replayed.
+      const skill = isSkillRule(existing.sourceKind, existing.payload)
+      const keepScope = evidence || skill
+      const { distinctScopes, verifiedScopes } = keepScope
         ? { distinctScopes: existing.distinctScopes, verifiedScopes: [] }
         : collectVerifiedScopesAcrossSiblings(this.db, existing, opScope)
-      const nextPayload = evidence ? existing.payload : { ...existing.payload, verifiedScopes }
+      const nextPayload = keepScope ? existing.payload : { ...existing.payload, verifiedScopes }
       const rate = nextPositive / nextAdoption
-      const promoted = existing.status === 'probation' && nextAdoption >= PROMOTION_MIN_ADOPTIONS && rate >= PROMOTION_MIN_POSITIVE_RATE
+      const promoted = !skill && existing.status === 'probation' &&
+        nextAdoption >= PROMOTION_MIN_ADOPTIONS && rate >= PROMOTION_MIN_POSITIVE_RATE
       const nextStatus: EvolutionRuleStatus = promoted ? 'active' : existing.status
       const nextScopeKey = verifiedScopes.length >= GLOBAL_MIN_DISTINCT_SCOPES ? 'global' : existing.scopeKey
       this.db.prepare('UPDATE evolution_rules SET status = ?, scope_key = ?, adoption_count = ?, positive_count = ?, consecutive_failures = 0, distinct_scopes_json = ?, payload_json = ?, updated_at = ? WHERE owner = ? AND rule_id = ?')
@@ -355,6 +385,7 @@ export class EvolutionStore {
   lockRule(owner: string, ruleId: string, nowMs = this.nowMs()): EvolutionRuleRecord | null {
     const existing = this.getRule(owner, ruleId)
     if (!existing) return null
+    if (existing.sourceKind === 'skill_candidate' || existing.payload.replayGeneration && existing.status === 'tombstoned') return existing
     const now = Math.trunc(nowMs)
     this.db.prepare("UPDATE evolution_rules SET status = 'owner_locked', tombstoned_until = NULL, consecutive_failures = 0, updated_at = ? WHERE owner = ? AND rule_id = ?").run(now, owner, ruleId)
     this.logEvent({ ruleId, owner, eventKind: 'locked', scopeKey: existing.scopeKey, fromStatus: existing.status, toStatus: 'owner_locked', nowMs: now })
@@ -378,6 +409,7 @@ export class EvolutionStore {
   undoRule(owner: string, ruleId: string, nowMs = this.nowMs()): EvolutionRuleRecord | null {
     const existing = this.getRule(owner, ruleId)
     if (!existing) return null
+    if ((existing.sourceKind === 'skill_candidate' || existing.payload.replayGeneration) && existing.status === 'tombstoned') return existing
     const now = Math.trunc(nowMs)
     const lastStateChange = this.listEvents(owner, ruleId, 20).find(e => e.eventKind === 'locked' || e.eventKind === 'blacklisted' || e.eventKind === 'tombstoned' || e.eventKind === 'explicit_applied')
     let targetStatus: EvolutionRuleStatus = 'tombstoned'

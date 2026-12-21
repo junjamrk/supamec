@@ -1,229 +1,363 @@
 import AppKit
 import Combine
-import CryptoKit
 import Foundation
 import SwiftUI
 import SupaMecAPI
 
+struct EpisodeReply: Equatable, Sendable {
+  enum Location: Equatable, Sendable {
+    case detail
+    case priority(Int)
+    case conversation
+  }
+
+  let location: Location
+
+  struct Head: Equatable, Sendable {
+    let revision: String
+    let last: SessionMessage?
+  }
+
+  struct Member: Equatable, Sendable {
+    let obligation: PrepareDeliveryBody.ObligationValue
+    let conclusion: String
+    let entityKey: String?
+    let project: String?
+
+    init?(_ item: LedgerItem, owner: String, stream: String) {
+      guard item.state == "pending_me", item.owner == owner, item.streams == [stream],
+            !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            let version = item.actionVersion, !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return nil
+      }
+      obligation = .init(id: item.id, actionVersion: version)
+      conclusion = item.conclusion
+      entityKey = item.entityKey
+      project = item.project
+    }
+  }
+
+  let connection: SessionConnection
+  let visibility: UUID
+  let session: SessionRecord
+  let stream: String
+  let episodeId: String
+  let members: [Member]
+  let knowledgeRevisions: [String]?
+  let text: String
+
+  var targetLabel: String { sessionText("macDeskTo", ["name": session.title]) }
+
+  func latest(_ api: CoreClient) async throws -> Head {
+    let stop = try await api.send(CoreAPI.getOutboundStop())
+    guard stop.owner == session.owner, !stop.stopped, !stop.on else {
+      throw NativeRoomFailure.message("conv_blocked")
+    }
+    let ledger = try await api.decode(CoreAPI.getLedger(), as: LedgerPage.self)
+    let pending = Dictionary(grouping: ledger.pending_me, by: \.id)
+    guard members.allSatisfy({ member in
+      guard let matches = pending[member.obligation.id], matches.count == 1, let item = matches.first else { return false }
+      return Member(item, owner: session.owner, stream: stream) == member
+    }) else { throw NativeRoomFailure.message("macLedgerActionChanged") }
+    let detail = try await api.send(CoreAPI.getSession(sessionId: session.id))
+    guard detail.session == session, let revision = detail.replyRevision,
+          !revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          detail.messages.allSatisfy({ $0.stream == stream && !$0.id.isEmpty }) else {
+      throw NativeRoomFailure.message("delivery_changed")
+    }
+    guard detail.delivery == nil else { throw NativeRoomFailure.message("delivery_changed") }
+    return Head(revision: revision, last: detail.messages.last)
+  }
+}
+
+extension SessionDelivery {
+  var taskReceipt: String? {
+    guard state == .confirmed, evidence == "read_back", let receipt,
+          !receipt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    return receipt
+  }
+
+  var taskStatusKey: String {
+    switch state {
+    case .denied: return "macDeskDenied"
+    case .unsupported: return "macDeskUnsupported"
+    default:
+      switch evidence {
+      case "provider_accepted": return "macDeskAccepted"
+      case "not_configured": return "macDeskUnconfigured"
+      case "historical_unverified": return "macDeskPastUnverified"
+      default: return state == .approved || state == .submitted ? "macDeskSubmitted" : "delivery_unknown"
+      }
+    }
+  }
+}
+
+extension SessionRecord {
+  func taskReceiptKey(for episode: DeskEpisode) -> String? {
+    taskReceiptKey(owner: episode.primary.owner, members: episode.members)
+  }
+
+  func taskReceiptKey(owner taskOwner: String?, members items: [LedgerItem]) -> String? {
+    let members = Set(items.map(\.id))
+    guard taskOwner == owner, !members.isEmpty, let replies = obligationReplies else { return nil }
+    let bound = replies.filter { members.contains($0.id) }
+    guard !bound.isEmpty else { return nil }
+    if Set(bound.map(\.id)) != members { return "desk_reply_partial" }
+    if bound.allSatisfy({ $0.status == .confirmed }) { return "desk_reply_delivered" }
+    if bound.contains(where: { $0.status == .unknown || $0.status.undocumentedValue != nil }) { return "desk_reply_unverified" }
+    return "desk_reply_waiting"
+  }
+}
+
 extension DeskStore {
-  func startApproveBuffer(for ep: DeskEpisode) {
-    guard !overlay.frozen, ep.status == .pending, ep.staleReason == nil else { return }
-    startUndo(text: "准备登记 WAL（\(ep.person)）", isWal: true, commit: { [weak self] in
-      guard let self else { return }
-      await self.submitOutbound(for: ep)
+  func episodeReply(for ep: DeskEpisode, room: SessionRecord? = nil, text: String? = nil,
+                    priority: Int? = nil) -> EpisodeReply? {
+    guard let inbox, let store = inbox.loadedSuperAgent, inbox.api === api,
+          !frozen, !privacyMasked, store.navigation.sheet == nil, !fadingOutIds.contains(ep.id),
+          ep.status == .pending, ep.coreBucket == .pendingMe, ep.staleReason == nil, !ep.isAnsweredUnverified,
+          ep.walReceipt == nil,
+          (1...100).contains(ep.members.count), ep.members.first == ep.primary,
+          let owner = ep.primary.owner, let stream = ep.primary.streams?.first,
+          DeskProjection.isValidRef(stream, kind: "conversation") else { return nil }
+    let context = SessionContext(reader: inbox, navigation: store.navigation)
+    let connection = SessionConnection(context, owner: owner)
+    let location: EpisodeReply.Location
+    let destination: SessionDestination
+    if let priority {
+      let tasks = visiblePriorities
+      guard room == nil, let chief = store.navigation.chief,
+            tasks.indices.contains(priority), tasks[priority].id == ep.id else { return nil }
+      location = .priority(priority)
+      destination = .session(chief.id)
+    } else if let room {
+      location = .conversation
+      destination = .session(room.id)
+    } else {
+      location = .detail
+      destination = .desk
+    }
+    guard (try? connection.check(context, destination: destination, writing: true)) != nil else { return nil }
+
+    let matches = store.navigation.rows.filter {
+      $0.owner == owner && [.person, .group].contains($0.kind) && $0.streams?.contains(stream) == true
+    }
+    guard matches.count == 1, let session = matches.first, room == nil || room == session,
+          !session.id.isEmpty, session.remote != true, session.streams == [stream],
+          session.canDeliver == true, session.level != .observe, session.level?.undocumentedValue == nil else { return nil }
+    let ids = Set(ep.members.map(\.id))
+    guard ids.count == ep.members.count, ids.isSubset(of: session.episodeIds ?? []),
+          ids.isDisjoint(with: session.obligationReplies?.map(\.id) ?? []) else { return nil }
+    let members = ep.members.compactMap { EpisodeReply.Member($0, owner: owner, stream: stream) }
+    guard members.count == ep.members.count else { return nil }
+    return EpisodeReply(location: location, connection: connection, visibility: inbox.receiptVisibility, session: session,
+                        stream: stream, episodeId: ep.id, members: members,
+                        knowledgeRevisions: ep.knowledge.map { ["\($0.id)@\($0.revision)"] },
+                        text: (text ?? ep.plainDraftText).trimmingCharacters(in: .whitespacesAndNewlines))
+  }
+
+  func prepareEpisodeReply(_ source: EpisodeReply, expected: EpisodeReply.Head? = nil,
+                           isCurrent: () -> Bool) async throws -> DeskPendingRedLineApproval {
+    guard !episodeReplyBusy, isCurrent() else { throw CancellationError() }
+    guard !source.text.isEmpty, source.text.utf16.count <= 4000 else {
+      throw NativeRoomFailure.message(source.text.isEmpty ? "conv_empty_text" : "mac_room_replyLimit")
+    }
+    episodeReplyBusy = true
+    defer { episodeReplyBusy = false }
+    let head = try await source.latest(api)
+    guard !Task.isCancelled, isCurrent(), expected == nil || expected == head else {
+      throw NativeRoomFailure.message("delivery_changed")
+    }
+    let body = PrepareDeliveryBody(requestId: UUID().uuidString, text: source.text, replyRevision: head.revision,
+                                   obligations: source.members.map(\.obligation),
+                                   knowledgeRevisions: source.knowledgeRevisions)
+    let draft = try await api.send(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
+    guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+    guard draft.state == .draft else { throw NativeRoomFailure.message(draft.taskStatusKey) }
+    guard !draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.version > 0,
+          draft.channel == nil, draft.messageId == nil, draft.undo == nil,
+          draft.level != .observe, draft.level.undocumentedValue == nil,
+          draft.text.utf8.elementsEqual(source.text.utf8) else {
+      throw NativeRoomFailure.message("delivery_changed")
+    }
+    return DeskPendingRedLineApproval(source: source, head: head, draft: draft)
+  }
+
+  func decideEpisodeReply(_ pending: DeskPendingRedLineApproval, approve: Bool, acknowledged: Bool,
+                          isCurrent: () -> Bool) async throws -> SessionDelivery {
+    guard !episodeReplyBusy, isCurrent() else { throw CancellationError() }
+    episodeReplyBusy = true
+    defer { episodeReplyBusy = false }
+    let source = pending.source
+    let draft = pending.draft
+    if approve {
+      guard pending.knownRedLines else { throw NativeRoomFailure.message("mac_room_unknownRisk") }
+      guard draft.redLines.isEmpty || acknowledged else { throw NativeRoomFailure.message("delivery_check") }
+      guard try await source.latest(api) == pending.head else { throw NativeRoomFailure.message("delivery_changed") }
+    }
+    guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+    let body = DecideDeliveryBody(decision: approve ? .approve : .reject, version: draft.version,
+                                  acknowledgedRedLines: approve && acknowledged)
+    let result = try await api.send(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
+    guard result.id == draft.id, result.version == draft.version, result.channel == nil, result.messageId == nil,
+          result.text.utf8.elementsEqual(draft.text.utf8) else { throw CoreError.badResponse }
+    guard let inbox, let store = inbox.loadedSuperAgent, inbox.receiptVisibility == source.visibility,
+          store.navigation.chief?.owner == source.session.owner,
+          store.transport.configurationID == source.connection.connection else { throw CoreError.identityChanged }
+    if !approve {
+      guard result.state == .denied else { throw NativeRoomFailure.message("mac_room_discardFailed") }
+    } else if let proof = result.taskReceipt, !overlay.walReceipts.contains(where: { $0.idempotencyKey == draft.id }) {
+      var receipt = DeskWalReceipt(id: proof, idempotencyKey: draft.id, episodeId: source.episodeId,
+                                   targetLabel: source.targetLabel, text: draft.text, recordedAt: Date(),
+                                   autonomy: draft.level.rawValue, intentId: draft.id)
+      receipt.members = source.members.map { DeskMemberVersion($0.obligation) }
+      overlay.walReceipts.insert(receipt, at: 0)
+      shieldOpen = true
+      reproject()
+    }
+    return result
+  }
+
+  var visiblePriorities: [DeskEpisode] {
+    Array(rankedPending.lazy.filter { !self.fadingOutIds.contains($0.id) }.prefix(2))
+  }
+
+  private func isCurrentReply(_ source: EpisodeReply) -> Bool {
+    switch source.location {
+    case .detail:
+      return selectedEpisode.flatMap { episodeReply(for: $0) } == source
+    case .priority(let slot):
+      let tasks = visiblePriorities
+      return tasks.indices.contains(slot) && episodeReply(for: tasks[slot], priority: slot) == source
+    case .conversation:
+      return false
+    }
+  }
+
+  var currentRedLineApproval: DeskPendingRedLineApproval? {
+    guard let pending = pendingRedLineApproval, isCurrentReply(pending.source) else { return nil }
+    return pending
+  }
+
+  private func cancelReplyOnLeave() -> AnyCancellable? {
+    guard let navigation = inbox?.loadedSuperAgent?.navigation else { return nil }
+    let center = NotificationCenter.default
+    return center.publisher(for: NSApplication.willResignActiveNotification)
+      .merge(with: center.publisher(for: NSWindow.didResignKeyNotification, object: NSApp?.keyWindow))
+      .map { _ in () }
+      .merge(with: navigation.$selection.removeDuplicates().dropFirst().map { _ in () },
+             navigation.$sheet.filter { $0 != nil }.map { _ in () },
+             $privacyMasked.filter { $0 }.map { _ in () })
+      .first()
+      .sink { [weak self] in self?.dismissPendingRedLineApproval() }
+  }
+
+  func startApproveBuffer(for ep: DeskEpisode, priority: Int? = nil) {
+    guard !episodeReplyBusy, currentRedLineApproval == nil, pendingUndo == nil else { return }
+    guard let source = episodeReply(for: ep, priority: priority), isCurrentReply(source) else {
+      errorMessage = sessionText("macLedgerNoRecipient")
+      return
+    }
+    dismissPendingRedLineApproval()
+    let leave = cancelReplyOnLeave()
+    startUndo(text: sessionText("macLedgerPreparing", ["name": source.session.title]), isWal: true, commit: { [weak self] in
+      defer { leave?.cancel() }
+      guard let self, self.isCurrentReply(source) else { return }
+      await self.submitOutbound(for: ep, priority: priority)
     }, cancel: {})
   }
 
   public func dismissPendingRedLineApproval() {
-    pendingRedLineApproval = nil
+    outboundGeneration = UUID()
+    rewriteGeneration = nil
+    rewriteError = nil
+    if pendingRedLineApproval != nil { pendingRedLineApproval = nil }
+    if let undo = pendingUndo, undo.isWal && undo.idempotencyKey == nil {
+      cancelUndo(runCancel: false)
+    }
   }
 
   public func confirmPendingRedLineApproval() async {
-    guard let pending = pendingRedLineApproval else { return }
-    guard !overlay.frozen, overlay.staleReasons[pending.episodeId] == nil else { return }
-    let approvePayload: [String: Any] = [
-      "draftRevision": pending.draftRevision,
-      "knowledgeRevisions": pending.knowledgeRevisions,
-      "audience": pending.audience,
-      "grantVersion": pending.grantVersion,
-      "expectedContextRev": pending.expectedContextRev,
-      "acknowledgedRedLines": true,
-    ]
-    guard let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) else {
-      let msg = "发送失败：无法序列化红线确认请求。"
-      errorMessage = msg
-      superAgentToast = msg
-      return
+    guard let pending = currentRedLineApproval, !episodeReplyBusy else { return }
+    let leave = cancelReplyOnLeave()
+    defer { leave?.cancel() }
+    pendingRedLineApproval = nil
+    await decideOutbound(pending, approve: true)
+  }
+
+  func rejectPendingRedLineApproval() async {
+    guard let pending = currentRedLineApproval, !episodeReplyBusy else { return }
+    pendingRedLineApproval = nil
+    await decideOutbound(pending, approve: false)
+  }
+
+  private func outboundError(_ error: Error, source: EpisodeReply, approving: Bool = false) {
+    guard isCurrentReply(source) else { return }
+    let message: String
+    if error as? CoreError == .badStatus(409) {
+      message = sessionText("macLedgerConflict409")
+      overlay.staleReasons[source.episodeId] = message
+    } else if case NativeRoomFailure.message(let key) = error {
+      message = sessionText(key)
+    } else if approving {
+      message = sessionText("delivery_unknown") + " " + error.localizedDescription
+      overlay.staleReasons[source.episodeId] = message
+    } else {
+      message = sessionText("macLedgerSendFailed", ["error": error.localizedDescription])
     }
+    errorMessage = message
+    superAgentToast = message
+    reproject()
+  }
+
+  private func decideOutbound(_ pending: DeskPendingRedLineApproval, approve: Bool) async {
+    let generation = outboundGeneration
     do {
-      let outcome: DeskApproveResponse = try await api.request(["api", "intents", pending.idempotencyKey, "approve"], body: aBody)
-      pendingRedLineApproval = nil
-      guard let proof = outcome.confirmedReceipt else {
-        superAgentToast = outcome.statusMessage
-        reproject()
+      let result = try await decideEpisodeReply(pending, approve: approve, acknowledged: !pending.draft.redLines.isEmpty) {
+        generation == self.outboundGeneration && self.isCurrentReply(pending.source)
+      }
+      guard generation == outboundGeneration else { return }
+      guard approve else {
+        superAgentToast = sessionText("mac_room_dismissed")
         return
       }
-      let receipt = DeskWalReceipt(
-        id: proof,
-        idempotencyKey: pending.idempotencyKey,
-        episodeId: pending.episodeId,
-        targetLabel: pending.targetLabel,
-        text: pending.text,
-        recordedAt: Date(),
-        autonomy: pending.autonomy,
-        intentId: pending.idempotencyKey
-      )
-      overlay.walReceipts.insert(receipt, at: 0)
-      shieldOpen = true
-      errorMessage = nil
-      superAgentToast = "已确认安全提示并完成发送登记"
-      reproject()
-    } catch CoreError.badStatus(409) {
-      pendingRedLineApproval = nil
-      let msg = "该会话刚收到新消息（409 stale_approval），旧草稿已暂停，请刷新后重新核对。"
-      overlay.staleReasons[pending.episodeId] = msg
-      errorMessage = msg
-      superAgentToast = "发送已暂停：收到新消息（409）"
-      reproject()
+      if result.taskReceipt != nil {
+        errorMessage = nil
+        superAgentToast = sessionText("macDeskSent")
+      } else {
+        let message = sessionText(result.taskStatusKey)
+        errorMessage = message
+        superAgentToast = message
+        if result.state != .denied && result.state != .unsupported {
+          overlay.staleReasons[pending.episodeId] = message
+          reproject()
+        }
+      }
     } catch {
-      let msg = "安全确认发送失败：\(error.localizedDescription)"
-      errorMessage = msg
-      superAgentToast = msg
+      guard generation == outboundGeneration else { return }
+      outboundError(error, source: pending.source, approving: approve)
     }
   }
 
-  func submitOutbound(for ep: DeskEpisode) async {
-    let epId = ep.id
-    guard !overlay.frozen, overlay.staleReasons[epId] == nil else { return }
-
-    // Govern Core outbound strictly by Core API readiness (/api/health).
-    if !coreApiReady {
-      do {
-        let health: DeskHealthResponse = try await api.request(["api", "health"])
-        guard health.ok else {
-          let msg = "外发失败：本机 Core 健康检查未通过。"
-          errorMessage = msg
-          superAgentToast = msg
-          reproject()
-          return
-        }
-        coreApiReady = true
-        syncCoreToSuperAgent()
-      } catch {
-        let msg = "外发失败：本机 Core 未就绪（\(error.localizedDescription)）。"
-        errorMessage = msg
-        superAgentToast = msg
-        reproject()
-        return
-      }
-    }
-
-    let text = ep.plainDraftText
-    let boundRev = overlay.contextRevs[epId] ?? 1
-    let grantVersion = "supamec-mac-v2"
-    let meta = DeskProjection.outboundMetadata(for: ep, proposal: lastProposals[ep.primary.id])
-    let draftPayload: [String: Any] = [
-      "project": ep.project.isEmpty ? "default" : ep.project,
-      "sourceRef": ep.primary.id,
-      "target": meta.targetRef,
-      "targetKind": meta.targetKind,
-      "op": meta.op,
-      "knowledgeRevisions": meta.knowledgeRevisions,
-      "audience": meta.audience,
-      "grantVersion": grantVersion,
-      "provenance": meta.provenance,
-      "ownerHasSentToTarget": meta.ownerHasSentToTarget,
-      "ownerHasPostedInTarget": meta.ownerHasPostedInTarget,
-      "actionKind": "message",
-      "contextScopeKey": meta.targetRef,
-      "contextRev": boundRev,
-    ]
-
-    guard let body = try? JSONSerialization.data(withJSONObject: draftPayload) else {
-      let msg = "外发失败：无法序列化草稿请求。"
-      errorMessage = msg
-      superAgentToast = msg
-      reproject()
-      return
-    }
-
+  func submitOutbound(for ep: DeskEpisode, priority: Int? = nil) async {
+    guard !episodeReplyBusy, currentRedLineApproval == nil,
+          let source = episodeReply(for: ep, priority: priority), isCurrentReply(source) else { return }
+    dismissPendingRedLineApproval()
+    let generation = outboundGeneration
     do {
-      let draft: DeskDraftResponse = try await api.request(["api", "drafts"], body: body)
-      if let drift = draft.resolvedDriftWarning {
-        overlay.driftWarnings[epId] = drift
+      let pending = try await prepareEpisodeReply(source) {
+        generation == self.outboundGeneration && self.isCurrentReply(source)
       }
-      guard let recordedKey = draft.intent?.idempotencyKey ?? draft.idempotencyKey, !recordedKey.isEmpty else {
-        let msg = "外发失败：Core /api/drafts 未返回有效 idempotencyKey。"
-        errorMessage = msg
-        superAgentToast = msg
-        reproject()
-        return
-      }
-
-      let draftRevision = draft.intent?.draftRevision ?? 1
-      let resolvedLevel = draft.intent?.autonomy ?? draft.autonomy ?? draft.transportPlan?.level ?? "ask"
-      let redLines = draft.redLines ?? draft.intent?.redLines ?? []
-      if !redLines.isEmpty {
-        pendingRedLineApproval = DeskPendingRedLineApproval(
-          episodeId: epId,
-          idempotencyKey: recordedKey,
-          draftRevision: draftRevision,
-          knowledgeRevisions: meta.knowledgeRevisions,
-          audience: meta.audience,
-          grantVersion: grantVersion,
-          expectedContextRev: boundRev,
-          targetLabel: ep.targetLabel,
-          text: text,
-          redLines: redLines,
-          autonomy: resolvedLevel
-        )
+      guard generation == outboundGeneration, isCurrentReply(source) else { return }
+      if pending.draft.redLines.isEmpty {
+        await decideOutbound(pending, approve: true)
+      } else {
+        pendingRedLineApproval = pending
         errorMessage = nil
-        superAgentToast = "触发安全提示（\(redLines.map(\.code).joined(separator: "、"))），需本人二次确认后发送"
-        reproject()
-        return
+        superAgentToast = sessionText("delivery_check")
       }
-
-      if resolvedLevel == "auto_undo" {
-        let windowSec = TimeInterval(draft.transportPlan?.undoWindowMs ?? 60_000) / 1000
-        presentOutboundUndoToast(
-          idempotencyKey: recordedKey,
-          text: "自动外发倒计时（\(ep.person)）",
-          duration: windowSec
-        )
-        superAgentToast = "已进入 60 秒撤回窗口，可见后开始计时"
-        reproject()
-        return
-      }
-
-      let approvePayload: [String: Any] = [
-        "draftRevision": draftRevision,
-        "knowledgeRevisions": meta.knowledgeRevisions,
-        "audience": meta.audience,
-        "grantVersion": grantVersion,
-        "expectedContextRev": boundRev,
-        "acknowledgedRedLines": false,
-      ]
-      guard let aBody = try? JSONSerialization.data(withJSONObject: approvePayload) else {
-        let msg = "发送失败：无法序列化确认请求。"
-        errorMessage = msg
-        superAgentToast = msg
-        reproject()
-        return
-      }
-
-      let outcome: DeskApproveResponse = try await api.request(["api", "intents", recordedKey, "approve"], body: aBody)
-      pendingRedLineApproval = nil
-      guard let proof = outcome.confirmedReceipt else {
-        superAgentToast = outcome.statusMessage
-        reproject()
-        return
-      }
-      let receipt = DeskWalReceipt(
-        id: proof,
-        idempotencyKey: recordedKey,
-        episodeId: epId,
-        targetLabel: ep.targetLabel,
-        text: text,
-        recordedAt: Date(),
-        autonomy: resolvedLevel,
-        intentId: recordedKey
-      )
-      overlay.walReceipts.insert(receipt, at: 0)
-      shieldOpen = true
-      errorMessage = nil
-      superAgentToast = "已确认发送"
-      reproject()
-    } catch CoreError.badStatus(409) {
-      let msg = "Core OutboundGate 返回 409 stale_approval：该会话有新消息到达，旧草稿已被服务端拦截，请刷新后重新核对。"
-      overlay.staleReasons[epId] = msg
-      errorMessage = msg
-      superAgentToast = "发送已暂停：收到新消息（409）"
-      reproject()
     } catch {
-      let msg = "发送失败：\(error.localizedDescription)"
-      errorMessage = msg
-      superAgentToast = msg
-      reproject()
+      guard generation == outboundGeneration else { return }
+      outboundError(error, source: source)
     }
   }
 
@@ -243,41 +377,23 @@ extension DeskStore {
     } else {
       replaced = "\(current)\n\n[按最新拍板口径更新：\(drift.newValue)]"
     }
-    overlay.customDrafts[episodeId] = replaced
+    setCustomDraft(replaced, for: episodeId)
     overlay.driftWarnings.removeValue(forKey: episodeId)
     overlay.feedback[episodeId] = "已按本人确认替换为最新拍板口径（\(drift.newValue)）"
     superAgentToast = "已替换为新口径，请核对后签发"
     reproject()
   }
 
-  public func setDriftWarning(_ warning: OutboundDriftWarning?, for episodeId: String) {
-    if let warning {
-      overlay.driftWarnings[episodeId] = warning
-    } else {
-      overlay.driftWarnings.removeValue(forKey: episodeId)
-    }
-    reproject()
-  }
-
-  func reopenWal(for episodeId: String) {
-    overlay.walReceipts.removeAll { $0.episodeId == episodeId }
-    reproject()
-  }
-
-  func toggleReadIssue(_ slot: Int64) {
-    if overlay.readIssues.contains(slot) { overlay.readIssues.remove(slot) }
-    else { overlay.readIssues.insert(slot) }
-    objectWillChange.send()
-  }
-
-  func deferToEvening(_ ep: DeskEpisode) async {
-    if !overlay.deferredToEvening.contains(ep.title) { overlay.deferredToEvening.append(ep.title) }
-    await applyCoreSnooze(ep, choice: .tomorrow, label: "收进晚报并推迟至明早")
-  }
-
   func applyCoreSnooze(_ ep: DeskEpisode, choice: LedgerChoice, label: String) async {
     do {
-      for m in ep.members where m.actionVersion != nil && ["pending_me", "waiting_other"].contains(m.state) {
+      let members: [LedgerItem]
+      if case .reply(let token) = choice {
+        guard ep.primary.offeredReplies.contains(where: { $0.token == token }) else { return }
+        members = [ep.primary]
+      } else {
+        members = ep.members
+      }
+      for m in members where m.actionVersion != nil && ["pending_me", "waiting_other"].contains(m.state) {
         let body = try choice.payload(version: m.actionVersion!)
         let _: LedgerItem = try await api.request(["api", "obligations", m.id, "actions"], body: body)
       }
@@ -289,6 +405,9 @@ extension DeskStore {
         guard let self, let fresh = self.episodes.first(where: { $0.primary.id == primaryId }) else { return }
         await self.applyCoreAction(fresh, choice: .undo)
       })
+    } catch CoreError.badStatus(409) {
+      await refresh()
+      errorMessage = sessionText("macLedgerActionChanged")
     } catch {
       errorMessage = "推迟失败：\(error.localizedDescription)"
     }
@@ -301,6 +420,9 @@ extension DeskStore {
         let _: LedgerItem = try await api.request(["api", "obligations", m.id, "actions"], body: body)
       }
       await refresh()
+    } catch CoreError.badStatus(409) {
+      await refresh()
+      errorMessage = sessionText("macLedgerActionChanged")
     } catch {
       errorMessage = "操作失败：\(error.localizedDescription)"
     }
@@ -355,92 +477,55 @@ extension DeskStore {
   }
 
   @discardableResult
-  public func sendFunnelFeedback(candidateId: String, action: String) async -> Bool {
-    let cleanId = candidateId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, !cleanAction.isEmpty else { return false }
-    guard let body = try? JSONSerialization.data(withJSONObject: ["action": cleanAction]) else { return false }
-    do {
-      _ = try await api.requestData(["api", "funnel", cleanId, "feedback"], method: "POST", body: body)
-      superAgentToast = "已记录漏斗反馈（\(cleanAction)）"
-      await refreshSuperAgent()
-      return true
-    } catch {
-      errorMessage = "漏斗反馈失败：\(error.localizedDescription)"
-      superAgentToast = errorMessage
+  func rewriteDraftViaChief(episode: DeskEpisode, instruction: String) -> Bool {
+    let instruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !instruction.isEmpty, let inbox, let store = inbox.loadedSuperAgent,
+          let owner = episode.primary.owner, episode.members.allSatisfy({ $0.owner == owner }) else { return false }
+    let context = SessionContext(reader: inbox, navigation: store.navigation)
+    let connection = SessionConnection(context, owner: owner)
+    let visibility = inbox.receiptVisibility
+    let generation = outboundGeneration
+    let prompt = sessionText("mac_room_rewrite", ["instruction": instruction, "draft": episode.plainDraftText])
+    guard prompt.utf16.count <= 4000 else {
+      rewriteError = sessionText("mac_room_replyLimit")
       return false
     }
-  }
-
-  @discardableResult
-  public func sendDeskFeedback(
-    action: String,
-    ref: String? = nil,
-    scopeKey: String? = nil,
-    dwellMs: Int? = nil,
-    ruleId: String? = nil
-  ) async -> Bool {
-    var payload: [String: Any] = ["action": action]
-    if let ref, !ref.isEmpty { payload["ref"] = ref }
-    if let scopeKey, !scopeKey.isEmpty { payload["scopeKey"] = scopeKey }
-    if let dwellMs { payload["dwellMs"] = max(0, dwellMs) }
-    if let ruleId, !ruleId.isEmpty { payload["ruleId"] = ruleId }
-    guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return false }
-    do {
-      _ = try await api.requestData(["api", "desk", "feedback"], method: "POST", body: body)
+    func current() -> Bool {
+      guard !privacyMasked, store.navigation.sheet == nil, generation == outboundGeneration,
+            inbox.receiptVisibility == visibility, let selected = selectedEpisode,
+            selected.id == episode.id, selected.status == .pending, selected.primary.owner == owner,
+            selected.memberVersions == episode.memberVersions, selected.plainDraftText == episode.plainDraftText,
+            (try? connection.check(context, destination: .desk, writing: true)) != nil else { return false }
       return true
-    } catch {
-      return false
     }
-  }
-
-  func rewriteDraftViaChief(episode: DeskEpisode, instruction: String) async {
-    let cleanInstr = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanInstr.isEmpty else { return }
-    guard await ensureCoreApiReady() else {
-      errorMessage = "Core 服务离线：无法调用助手改稿，请检查本机连接。"
-      superAgentToast = errorMessage
-      return
-    }
-    let prompt = """
-    请按以下要求改写我发给「\(episode.person)」的回复草稿，仅输出改写后的纯文本正文（不要解释）：
-    要求：\(cleanInstr)
-    原文：
-    \(episode.plainDraftText)
-    """
-    let payload: [String: Any] = [
-      "question": prompt,
-      "sensitivity": resolvedChiefSensitivity,
-      "requestId": UUID().uuidString.lowercased(),
-      "sessionId": chiefSessionId,
-      "maxTurns": 4,
-      "timeoutMs": 30_000,
-    ]
-    guard let reqBody = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    do {
-      let res: SuperAgentChiefAnswer = try await api.request(["api", "chief", "ask"], body: reqBody, timeout: 45)
-      let rewritten = res.answer.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !rewritten.isEmpty else {
-        superAgentToast = "助手未返回改写正文"
-        return
+    guard current(), !episodeReplyBusy, pendingRedLineApproval == nil, pendingUndo == nil,
+          rewriteGeneration == nil else { return false }
+    rewriteError = nil
+    rewriteGeneration = generation
+    Task {
+      defer { if rewriteGeneration == generation { rewriteGeneration = nil } }
+      guard current() else { return }
+      let id = UUID().uuidString.lowercased()
+      let body = AskChiefBody(question: prompt, sensitivity: resolvedChiefSensitivity == "l4" ? .l4 : .normal,
+                              requestId: id, maxTurns: 4, timeoutMs: 30_000)
+      do {
+        let result = try await api.send(CoreAPI.askChief(body), timeout: 45)
+        guard current() else { return }
+        let answer = result.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.requestId == id, result.stoppedReason == .completed,
+              result.blockedReason == nil, !answer.isEmpty else { throw CoreError.badResponse }
+        setCustomDraft(answer, for: episode.id, feedback: sessionText("mac_room_revised"))
+      } catch {
+        guard current() else { return }
+        rewriteError = sessionText("mac_room_askUnavailable")
       }
-      setCustomDraft(rewritten, for: episode.id, feedback: "已按「\(cleanInstr)」重新改写草稿")
-      let signalBody = try? JSONSerialization.data(withJSONObject: [
-        "kind": "draft_rewrite",
-        "episodeId": episode.id,
-        "instruction": cleanInstr,
-      ])
-      if let signalBody {
-        _ = try? await api.requestData(["api", "learnings"], method: "POST", body: signalBody)
-      }
-    } catch {
-      errorMessage = "助手改稿失败（Core 不可达或出错）：\(error.localizedDescription)"
-      superAgentToast = errorMessage
     }
+    return true
   }
 
 
   public func resetOverlays() {
+    dismissPendingRedLineApproval()
     cancelUndo(runCancel: false)
     overlay = DeskOverlay()
     ruleTipDismissed = false
@@ -500,44 +585,7 @@ extension DeskStore {
   }
 
   public func handleChiefSSEEvent(eventName: String, dataString: String) {
-    let cleanName = eventName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let rawData = dataString.data(using: .utf8),
-          let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
-      return
-    }
-    let payload = (obj["payload"] as? [String: Any]) ?? obj
-    let effectiveEvent = (obj["event"] as? String) ?? (obj["type"] as? String) ?? cleanName
-    guard effectiveEvent == "chief.proactive_turn" else { return }
-
-    let text = ((payload["text"] as? String)
-      ?? (payload["message"] as? String)
-      ?? (payload["answer"] as? String)
-      ?? (payload["summary"] as? String)
-      ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-
-    let ref = (payload["ref"] as? String)
-      ?? (payload["episodeId"] as? String)
-      ?? (payload["episode_id"] as? String)
-      ?? (payload["stream"] as? String)
-      ?? "chief.proactive_turn"
-    let msgId = (payload["turnId"] as? String)
-      ?? (payload["turn_id"] as? String)
-      ?? (obj["id"] as? String)
-      ?? "cpt_\(UUID().uuidString.prefix(8).lowercased())"
-
-    if !overlay.chiefMessages.contains(where: { $0.id == msgId }) {
-      overlay.chiefMessages.append(DeskChiefMessage(
-        id: msgId,
-        own: false,
-        at: Date(),
-        text: text,
-        ref: ref
-      ))
-      chiefUnread = true
-      superAgentToast = "Chief 主动提醒：\(String(text.prefix(40)))"
-      objectWillChange.send()
-    }
+    inbox?.loadedSuperAgent?.chief.handleProactiveTurnSSE(eventName: eventName, dataString: dataString)
   }
 
   public func presentOutboundUndoToast(

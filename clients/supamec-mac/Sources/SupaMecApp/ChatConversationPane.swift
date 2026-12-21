@@ -36,7 +36,7 @@ extension ChatView {
         Menu {
           Button(prefs.text("查找消息", "Find in chat")) { toggleFind() }.keyboardShortcut(
             "f", modifiers: .command)
-          Button(prefs.text("Agent 驾驶舱", "Agent Cockpit")) { openAgents() }
+          Button(sessionText("executionDetails")) { openAgents() }
           if let room = inbox.room {
             Button(prefs.text("会话详情", "Chat details")) {
               inbox.details = inbox.details?.id == room.id ? nil : room
@@ -82,7 +82,7 @@ extension ChatView {
         }
         ComposerView(
           actions: actions, chat: chat,
-          draftOnly: inbox.isAccountRoom(chat.id), localPeople: inbox.people.filter {
+          draftOnly: false, localPeople: inbox.people.filter {
             inbox.local.members[chat.id]?.contains($0.id) == true
           }, ownerName: inbox.ownerName, commit: inbox.commit
         )
@@ -90,7 +90,7 @@ extension ChatView {
       }
     }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(.white)
       .overlay(alignment: .trailing) {
-        if let room = inbox.details, !inbox.isAccountRoom(room.id) || inbox.accountRooms.contains(where:{$0.id==room.id}) {
+        if let room = inbox.details {
           RoomInfo(inbox: inbox, chat: room, onClose: { inbox.details = nil })
             .padding(.top, 88).transition(.move(edge: .trailing).combined(with: .opacity))
         }
@@ -98,7 +98,6 @@ extension ChatView {
         reduced || prefs.reduceMotion ? nil : .easeOut(duration: 0.22), value: inbox.details?.id)
   }
   private var subtitle: String {
-    if inbox.isAccountRoom(inbox.selected) { return prefs.text("外部通道 · 可阅读与保存草稿","Channel · history and drafts") }
     if let id = inbox.selected, let people = inbox.local.members[id] {
       let agents = people.filter { ["supamec", "codex", "claude", "chatgpt", "manus", "hermes"].contains($0) }
         .count
@@ -120,13 +119,7 @@ extension ChatView {
       }
   }
   @ViewBuilder private var transcript: some View {
-    if inbox.selectedAccountRoom != nil,let feed=inbox.accountFeed,feed.historyError != nil {
-      VStack { Text(verbatim:feed.historyError ?? "").font(Theme.font(13)).foregroundStyle(Theme.muted)
-        Button(prefs.text("重试", "Retry")) { Task { await inbox.readSelectedAccountRoom() } }
-      }.frame(maxWidth:.infinity,maxHeight:.infinity)
-    } else if inbox.selectedAccountRoom != nil, inbox.accountFeed?.loadingHistory == true, inbox.timeline.isEmpty {
-      LoadingRows(compact:false).padding(24).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-    } else if visible.isEmpty && showInvitation && filter.isEmpty {
+    if visible.isEmpty && showInvitation && filter.isEmpty {
       ScrollView { inviteBanner.padding(.top, 12) }
     } else if visible.isEmpty {
       EmptyPane(
@@ -136,7 +129,6 @@ extension ChatView {
         detail: filter.isEmpty
           ? (inbox.room == nil
             ? prefs.text("选一个会话，或从联系人开始。", "Choose a chat or open a contact.")
-            : inbox.isAccountRoom(inbox.selected) ? prefs.text("此会话当前没有可读的历史消息。","There are no visible messages in this chat.")
               : prefs.text("发送第一条消息，开始这段对话。", "Send the first message to start this conversation."))
           : prefs.text("试试其他关键词或发言人。", "Try another word or sender."))
     } else {
@@ -145,10 +137,6 @@ extension ChatView {
           ScrollView {
             let lastVisible = visible.last?.id
             LazyVStack(alignment: .leading, spacing: 0) {
-              if inbox.selectedAccountRoom != nil, inbox.accountFeed?.hasOlderMessages == true {
-                Button(prefs.text("加载较早的消息", "Load earlier messages")) { Task { await inbox.readSelectedAccountRoom(older:true) } }
-                  .font(Theme.font(12)).foregroundStyle(Theme.agent).disabled(inbox.accountFeed?.loadingHistory == true)
-              }
               if showInvitation && filter.isEmpty { inviteBanner.padding(.bottom, 15.5) }
               ForEach(visible) { m in
                 MessageRow(
@@ -158,20 +146,12 @@ extension ChatView {
                   reply: { actions.beginReply(m, inThread: false) },
                   zoom: { panel = .chart },
                   openAttachment: { Task { await actions.attachment(m, preview: true) } },
-                  readOnlySource: inbox.isAccountRoom(m.chatId)
+                  readOnlySource: false
                 )
                 .id(m.id).contextMenu {
-                  if inbox.isAccountRoom(m.chatId) {
-                    Button(prefs.text("复制消息","Copy message")) {
-                      NSPasteboard.general.clearContents()
-                      NSPasteboard.general.setString(m.text,forType:.string)
-                    }
-                  } else {
-                    MessageActionMenu(actions:actions,message:m,
-                      rooms:inbox.allRooms.filter { !inbox.isAccountRoom($0.id) },commit:inbox.commit)
-                    Divider()
-                    Button(prefs.text("交给本机 Agent…", "Open in local agent…")) { openAgents(m.body) }
-                  }
+                  MessageActionMenu(actions: actions, message: m, rooms: inbox.allRooms, commit: inbox.commit)
+                  Divider()
+                  Button(prefs.text("交给本机 Agent…", "Open in local agent…")) { openAgents(m.body) }
                 }.padding(.bottom, m.id == lastVisible ? 0 : 15.5).transition(.opacity)
               }
               Color.clear.frame(height: 1).id("end-of-stream").onAppear { following = true }

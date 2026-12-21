@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -17,8 +18,10 @@ import { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { DEFAULT_SESSION_BUDGET_TOKENS } from '../harness/store/sessions-and-tasks.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { createApi } from '../api/router.ts'
+import { listModelProviders, reloadModelProviders } from '../api/routes/chief-and-ops.contract.ts'
 import { expandQueryWithPersistentCache } from '../knowledge/memory/signals.ts'
 import { LOGICAL_MODEL_ROLES, ModelRouter } from '../model/router.ts'
+import { UsageLedger } from '../model/usage.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
@@ -438,13 +441,15 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     assert.equal(resolveMecPaths().rootDir, dir)
 
     const providersFile = join(dir, 'providers.json')
+    const refs = ['a'.repeat(64), 'b'.repeat(64)]
+    const secret = randomBytes(24).toString('hex')
     writeFileSync(providersFile, JSON.stringify({
       version: 1,
       customProviders: [{
         id: 'acme-v1',
         kind: 'openai-compatible',
         baseUrl: 'https://api.example.com/v1',
-        apiKey: 'sk-super-secret-plaintext-1234',
+        authCommand: { command: 'supamec-provider-key', args: [refs[0]] },
         defaultModel: 'acme-code-1',
         models: ['acme-code-1', 'acme-judge-1'],
         firstParty: false,
@@ -455,13 +460,19 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
       },
     }), 'utf8')
 
-    const routers = Object.fromEntries(LOGICAL_MODEL_ROLES.map(r => [r, new ModelRouter({ role: r, stateDir: dir })])) as Record<(typeof LOGICAL_MODEL_ROLES)[number], ModelRouter>
-    assert.equal(routers.coding.resolveForRole('coding')[0]?.model, 'acme-code-1')
-    assert.equal(routers.judge.resolveForRole('judge')[0]?.model, 'acme-judge-1')
-
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
     const clock = new VirtualClock('2026-12-08T10:00:00Z')
+    const ledger = new UsageLedger({ db: store.rawDb, owner: OWNER, now: () => clock.now().getTime() })
+    const routers = Object.fromEntries(LOGICAL_MODEL_ROLES.map(role => [role, new ModelRouter({
+      role, stateDir: dir, getUsage: () => ledger,
+      hasSecret: (_id, _base, ref) => refs.includes(ref),
+      secretFor: (_id, _base, ref) => refs.includes(ref) ? secret : undefined,
+    })]))
+    assert.ok(routers.coding && routers.judge)
+    assert.equal(routers.coding.resolveForRole('coding')[0]?.model, 'acme-code-1')
+    assert.equal(routers.judge.resolveForRole('judge')[0]?.model, 'acme-judge-1')
+
     const caps = new Capabilities([], clock, store, () => {})
     const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, {
       owner: OWNER, authToken: OWNER_TOKEN, sessionTokenSecret: SESSION_SECRET,
@@ -476,11 +487,10 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     })
     assert.equal(getRes.status, 200)
     const rawText = await getRes.text()
-    assert.equal(rawText.includes('sk-super-secret-plaintext-1234'), false, 'Plaintext API key must be redacted')
-    const getBody = JSON.parse(rawText) as { providers: Array<{ id: string; hasAuth: boolean }>; roles: Record<string, { model: string }> }
-    const acme = getBody.providers.find(p => p.id === 'acme-v1')!
-    assert.equal(acme.hasAuth, true)
-    assert.equal(getBody.roles.coding!.model, 'acme-code-1')
+    assert.ok(!rawText.includes(secret) && !refs.some(ref => rawText.includes(ref)), 'The provider list must omit keys and account references')
+    const getBody = listModelProviders.spec.response.parse(JSON.parse(rawText))
+    assert.equal(getBody.providers.find(p => p.id === 'acme-v1')?.hasAuth, true)
+    assert.equal(getBody.roles.coding?.model, 'acme-code-1')
 
     // Update providers.json on disk & hot-reload with session token (must fail 403) then owner token (200)
     writeFileSync(providersFile, JSON.stringify({
@@ -489,7 +499,7 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
         id: 'acme-v2',
         kind: 'openai-compatible',
         baseUrl: 'https://api.example.com/v2',
-        apiKey: 'sk-new-secret-9999',
+        authCommand: { command: 'supamec-provider-key', args: [refs[1]] },
         defaultModel: 'acme-code-2',
         firstParty: false,
       }],
@@ -510,7 +520,9 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
       headers: { authorization: `Bearer ${OWNER_TOKEN}` },
     })
     assert.equal(reloadOk.status, 200)
-    const reloadBody = await reloadOk.json() as { ok: boolean; providers: Array<{ id: string }> }
+    const reloaded = await reloadOk.text()
+    assert.ok(!reloaded.includes(secret) && !refs.some(ref => reloaded.includes(ref)))
+    const reloadBody = reloadModelProviders.spec.response.parse(JSON.parse(reloaded))
     assert.equal(reloadBody.ok, true)
     assert.ok(reloadBody.providers.some(p => p.id === 'acme-v2'))
     assert.equal(routers.coding.resolveForRole('coding')[0]?.model, 'acme-code-2')
@@ -634,8 +646,9 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     const caps = new Capabilities([], clock, store, () => {})
     const harness = new HarnessEngine({ store: store.harness })
     const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: () => clock.now().getTime() })
+    const ledger = new UsageLedger({ db: store.rawDb, owner: OWNER, now: () => clock.now().getTime() })
     const modelRouter = new ModelRouter({
-      role: 'chief',
+      role: 'chief', getUsage: () => ledger,
       stateDir: dir,
       customProviders: [{
         id: 'openai',

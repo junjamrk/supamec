@@ -119,6 +119,18 @@ extension ObligationDetail.Option2.Resolution {
 }
 
 extension ObligationDetail.Option2 {
+  public struct Counterparty: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
+    }
+  }
+}
+
+extension ObligationDetail.Option2 {
   public enum DeadlineBasis: CoreStringEnum {
     case explicit
     case nextDayEnd
@@ -219,18 +231,6 @@ extension ObligationDetail.Option2 {
 }
 
 extension ObligationDetail.Option2 {
-  public struct Counterparty: Codable, Hashable, Sendable {
-    public var ref: String
-    public var name: String
-
-    public init(ref: String, name: String) {
-      self.ref = ref
-      self.name = name
-    }
-  }
-}
-
-extension ObligationDetail.Option2 {
   public struct IgnoredBy: Codable, Hashable, Sendable {
     public var rule: String
     public var version: Int
@@ -298,6 +298,7 @@ extension ObligationDetail {
     public var state: String
     public var resumeState: ResumeState
     public var until: Until
+    public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
     public var deadlineBasis: DeadlineBasis?
@@ -313,14 +314,13 @@ extension ObligationDetail {
     public var actionAsOf: String?
     public var undoUntil: String?
     public var entityType: String?
-    public var counterparty: Counterparty?
     /// Conversation names by stream ref.
     public var rooms: [String: String]?
     public var ignoredBy: IgnoredBy?
     public var replyTargets: [ReplyTarget]?
     public var calendarReservationAccount: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, counterparty: Counterparty? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -339,6 +339,7 @@ extension ObligationDetail {
       self.state = "snoozed"
       self.resumeState = resumeState
       self.until = until
+      self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
       self.deadlineBasis = deadlineBasis
@@ -354,7 +355,6 @@ extension ObligationDetail {
       self.actionAsOf = actionAsOf
       self.undoUntil = undoUntil
       self.entityType = entityType
-      self.counterparty = counterparty
       self.rooms = rooms
       self.ignoredBy = ignoredBy
       self.replyTargets = replyTargets
@@ -481,6 +481,18 @@ extension ObligationDetail.Option3.Until {
 }
 
 extension ObligationDetail.Option3 {
+  public struct Counterparty: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
+    }
+  }
+}
+
+extension ObligationDetail.Option3 {
   public enum DeadlineBasis: CoreStringEnum {
     case explicit
     case nextDayEnd
@@ -576,18 +588,6 @@ extension ObligationDetail.Option3 {
     public init(zh: String, en: String) {
       self.zh = zh
       self.en = en
-    }
-  }
-}
-
-extension ObligationDetail.Option3 {
-  public struct Counterparty: Codable, Hashable, Sendable {
-    public var ref: String
-    public var name: String
-
-    public init(ref: String, name: String) {
-      self.ref = ref
-      self.name = name
     }
   }
 }

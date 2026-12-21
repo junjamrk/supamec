@@ -6,26 +6,10 @@ extension DualBrainMemoryStore {
   public func fetchProposalsFromCore() async {
     guard transport.isCoreAPIConfigured else { return }
     do {
-      let data: Data
-      do {
-        data = try await transport.performCoreRequest(method: "GET", segments: ["api", "proposals"])
-      } catch {
-        data = try await transport.performCoreRequest(method: "GET", segments: ["api", "learnings"])
-      }
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        if let raw = obj["proposals"] ?? obj["items"] ?? obj["learnings"],
-           let listData = try? JSONSerialization.data(withJSONObject: raw),
-           let decoded = try? JSONDecoder().decode([LearningProposal].self, from: listData) {
-          proposals = decoded
-        }
-        if let rawEvo = obj["evolutionRules"] ?? obj["evolution_rules"],
-           let evoData = try? JSONSerialization.data(withJSONObject: rawEvo),
-           let decodedEvo = try? JSONDecoder().decode([EvolutionRule].self, from: evoData) {
-          evolutionRules = decodedEvo
-        }
-      } else if let decoded = try? JSONDecoder().decode([LearningProposal].self, from: data) {
-        proposals = decoded
-      }
+      let data = try await transport.performCoreRequest(method: "GET", segments: ["api", "proposals"])
+      let result = try JSONDecoder().decode(ProposalsListResponse.self, from: data)
+      proposals = result.items
+      evolutionRules = result.evolutionRules
     } catch {
       // Preserve cached proposals if Core is temporarily unreachable.
     }

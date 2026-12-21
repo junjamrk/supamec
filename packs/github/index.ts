@@ -15,15 +15,13 @@ import {
   type ProjectedObligation,
   type ResponsibilityFact,
   runSandboxedCommand,
-  type SecretVault,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
   WebhookDeduplicator,
 } from '../../core/sdk/index.ts'
 import { createGitForgeChannelWriters, enhanceForgeChannelWriters, type GitForgeTransport } from '../coding/index.ts'
 import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
-import { GitHubReadConnector } from './connector.ts'
-import { createGitHubRest, resolveGitHubToken } from './rest.ts'
+import { githubScenario } from './scenario.ts'
 
 export { GitHubReadConnector, githubStreamRef } from './connector.ts'
 
@@ -670,7 +668,7 @@ export function createGitHubPack(opts?: {
   )
 
   return {
-    id: 'github',
+    id: githubScenario.id, manifest: githubScenario,
     displayName: 'GitHub Collaboration Pack',
     version: '4.0.0',
     description: 'Domain-agnostic GitHub PR/Issue capability with projectObligation, HMAC-SHA256 webhook normalizer, and R3-gated gh ChannelWriter.',
@@ -707,17 +705,7 @@ export function createGitHubPack(opts?: {
         id: 'github-read',
         displayName: 'GitHub (read-only)',
         kind: 'forge',
-        create(createOpts) {
-          const vault = createOpts.vault as SecretVault | undefined
-          const repositories = Array.isArray(createOpts.repositories)
-            ? createOpts.repositories.filter((r): r is string => typeof r === 'string')
-            : opts?.repositories ?? []
-          return new GitHubReadConnector({
-            rest: createGitHubRest({ token: () => resolveGitHubToken(vault) }),
-            clock: createOpts.clock as Clock,
-            repositories,
-          })
-        },
+        requireExplicitMount: true,
       },
     ],
     tools: createGitHubPackTools(opts?.capabilityTransport),

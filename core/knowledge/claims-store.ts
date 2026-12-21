@@ -1,6 +1,7 @@
 import { ensureClaimsStoreSchema } from '../storage/migrations/knowledge-v3.ts'
 import { ClaimQueries } from './claims-store/queries.ts'
 import { ProjectClaims } from './claims-store/project.ts'
+import { referencesScopedPage } from './claims-store/scope.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   getClaimDb,
@@ -194,8 +195,40 @@ export class ClaimsStore extends ClaimQueries {
 
   reconcileClaim(input: ReconcileClaimInput): ReconcileClaimResult {
     const result = reconcileClaimInDb(this.db, this.nowMs, work => this.withSavepoint(work), input)
-    this.notifyChanged(input.brain)
+    if (result.action !== 'NOOP') this.notifyChanged(input.brain)
     return result
+  }
+
+  promoteVerifiedFacts(
+    opts: Parameters<ClaimQueries['verifiedFactCandidates']>[0] & { dreamId: string },
+    reviewed: readonly string[],
+  ): string[] {
+    const promoted = this.withSavepoint(() => {
+      const ids = this.verifiedFactCandidates(opts).filter(id => reviewed.includes(id))
+      const record = this.db.prepare(`
+        INSERT INTO kb_claim_sources(id, claim_id, source_ref, quote, trust_tag, observed_at)
+        SELECT 'promotion:' || claim_id, claim_id, ? || decay_tier, NULL, 'agent_dreamed', ?
+        FROM kb_claims WHERE claim_id = ?
+      `)
+      const retain = this.db.prepare("UPDATE kb_claims SET decay_tier = 'durable_1y' WHERE claim_id = ?")
+      for (const id of ids) {
+        record.run(`dream:${opts.dreamId}:`, new Date(opts.nowMs).toISOString(), id)
+        retain.run(id)
+      }
+      return ids
+    })
+    if (promoted.length) this.notifyChanged(opts.brain)
+    return promoted
+  }
+
+  revertDreamPromotions(owner: string, brain: BrainKind, dreamId: string): void {
+    const reverted = this.db.prepare(`
+      UPDATE kb_claims AS c SET decay_tier = CASE s.source_ref WHEN :week THEN 'event_1w' ELSE 'commitment_3m' END
+      FROM kb_claim_sources s
+      WHERE c.owner = ? AND c.brain = ? AND c.decay_tier = 'durable_1y'
+        AND s.id = 'promotion:' || c.claim_id AND s.source_ref IN (:week, :quarter)
+    `).run({ week: `dream:${dreamId}:event_1w`, quarter: `dream:${dreamId}:commitment_3m` }, owner, brain)
+    if (reverted.changes) this.notifyChanged(brain)
   }
 
   recordBlockedEdgeTombstone(
@@ -296,18 +329,19 @@ export class ClaimsStore extends ClaimQueries {
     opts: { readdBlockedDays?: number, atIso?: string } = {},
   ): KbClaimRecord | null {
     const existing = this.getClaim(owner, claimId)
-    if (!existing) return null
+    if (!existing || existing.status === 'retracted') return existing
     const atMs = opts.atIso ? Date.parse(opts.atIso) : this.nowMs()
-    const atIso = opts.atIso ?? new Date(atMs).toISOString()
+    const atIso = new Date(atMs).toISOString()
     const blockedDays = opts.readdBlockedDays ?? 14
     const readdBlockedUntil = blockedDays > 0
       ? new Date(atMs + blockedDays * 86_400_000).toISOString()
       : null
     this.db.prepare(`
       UPDATE kb_claims
-      SET status = 'retracted', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?, readd_blocked_until = ?
-      WHERE owner = ? AND claim_id = ?
-    `).run(atIso, atIso, readdBlockedUntil, owner, claimId)
+      SET status = 'retracted', t_valid_to = MAX(t_valid_from, MIN(COALESCE(t_valid_to, :at), :at)),
+          t_expired_at = COALESCE(t_expired_at, :at), readd_blocked_until = ?
+      WHERE owner = ? AND claim_id = ? AND status != 'retracted'
+    `).run({ at: atIso }, readdBlockedUntil, owner, claimId)
     this.notifyChanged(existing.brain)
     return this.getClaim(owner, claimId)
   }
@@ -318,17 +352,17 @@ export class ClaimsStore extends ClaimQueries {
     opts: { atIso?: string } = {},
   ): KbClaimRecord | null {
     const winner = this.getClaim(owner, winnerClaimId)
-    if (!winner) return null
-    const atIso = opts.atIso ?? new Date(this.nowMs()).toISOString()
+    if (!winner || (winner.status !== 'contested' && winner.status !== 'active')) return null
+    const atIso = new Date(opts.atIso ?? this.nowMs()).toISOString()
     return this.withSavepoint(() => {
       const peers = this.listSlotClaims(owner, winner.brain, winner.subjectId, winner.predicate, winner.qualifier, false)
       for (const peer of peers) {
         if (peer.claimId === winner.claimId) continue
         this.db.prepare(`
           UPDATE kb_claims
-          SET status = 'superseded', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?
+          SET status = 'superseded', t_valid_to = MAX(t_valid_from, MIN(COALESCE(t_valid_to, :at), :at)), t_expired_at = :at
           WHERE claim_id = ?
-        `).run(atIso, atIso, peer.claimId)
+        `).run({ at: atIso }, peer.claimId)
       }
       this.db.prepare("UPDATE kb_claims SET status = 'active' WHERE claim_id = ?").run(winner.claimId)
       this.notifyChanged(winner.brain)
@@ -351,7 +385,7 @@ export class ClaimsStore extends ClaimQueries {
     isExternalCaller?: boolean
     limit?: number
   }): Array<KbClaimRecord & { effectiveRankWeight: number }> {
-    return queryClaimsInDb(this.db, this.nowMs, opts)
+    return queryClaimsInDb(this.db, this.nowMs, opts, this.projectClaims)
   }
 
   hasClaims(owner: string, predicate?: string): boolean {
@@ -373,25 +407,28 @@ export class ClaimsStore extends ClaimQueries {
 
   expireStaleClaims(owner: string, brain: BrainKind, nowIso?: string): number {
     const nowMs = nowIso ? Date.parse(nowIso) : this.nowMs()
-    const tsIso = nowIso ?? new Date(nowMs).toISOString()
+    const tsIso = new Date(nowMs).toISOString()
     const rows = this.db.prepare(`
       SELECT * FROM kb_claims
-      WHERE owner = ? AND brain = ? AND status = 'active' AND decay_tier != 'evergreen'
+      WHERE owner = ? AND brain = ? AND status = 'active' AND (decay_tier != 'evergreen' OR t_valid_to IS NOT NULL)
     `).all(owner, brain).map(r => mapClaimRow(r))
 
     let count = 0
     for (const c of rows) {
+      if (referencesScopedPage(JSON.stringify(c))) continue
       const ttl = DECAY_TIER_TTL_MS[c.decayTier]
       const anchorMs = Date.parse(c.lastUpvotedAt ?? c.tValidFrom ?? c.tRecordedAt)
-      if (Number.isFinite(ttl) && Number.isFinite(anchorMs) && nowMs - anchorMs > ttl) {
-        this.db.prepare(`
+      const end = Math.min(anchorMs + ttl, c.tValidTo ? Date.parse(c.tValidTo) : Infinity)
+      if (end <= nowMs) {
+        const result = this.db.prepare(`
           UPDATE kb_claims
-          SET status = 'expired', t_valid_to = COALESCE(t_valid_to, ?), t_expired_at = ?
-          WHERE claim_id = ?
-        `).run(tsIso, tsIso, c.claimId)
-        count += 1
+          SET status = 'expired', t_valid_to = ?, t_expired_at = ?
+          WHERE claim_id = ? AND status = 'active'
+        `).run(new Date(end).toISOString(), c.tValidTo && end === Date.parse(c.tValidTo) ? c.tRecordedAt : tsIso, c.claimId)
+        count += Number(result.changes)
       }
     }
+    if (count) this.notifyChanged(brain)
     return count
   }
 
@@ -453,8 +490,7 @@ export class ClaimsStore extends ClaimQueries {
         AND (? IS NULL OR scope_key = ?)
         AND (? = 0 OR processed_by_dream_id IS NULL)
       ORDER BY created_at DESC, signal_id DESC
-      LIMIT ?
-    `).all(
+    `).iterate(
       opts.owner,
       opts.brain ?? null,
       opts.brain ?? null,
@@ -463,9 +499,15 @@ export class ClaimsStore extends ClaimQueries {
       opts.scopeKey ?? null,
       opts.scopeKey ?? null,
       opts.unprocessedOnly ? 1 : 0,
-      limit,
     )
-    return rows.map(r => mapSignalRow(r))
+    const signals: LearningSignalRecord[] = []
+    for (const row of rows) {
+      const signal = mapSignalRow(row)
+      if (!opts.scopeKey && (referencesScopedPage(signal.scopeKey ?? '') || referencesScopedPage(signal.payloadJson))) continue
+      signals.push(signal)
+      if (signals.length === limit) break
+    }
+    return signals
   }
 
   markSignalsProcessed(owner: string, signalIds: readonly string[], dreamId: string): number {

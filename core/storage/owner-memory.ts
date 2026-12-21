@@ -1,8 +1,6 @@
-import { randomUUID } from 'node:crypto'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { stableId } from './record-keys.ts'
-import { ensureReviewLearningsOriginSupport } from './migrations/index.ts'
 import { withStoreSavepoint } from './savepoint.ts'
 
 export interface SuperAgentMemoryRouterPort {
@@ -19,17 +17,7 @@ export interface SuperAgentMemoryRouterPort {
     sensitivity?: string
     at?: number
   }): unknown
-  writeCompatMemory?(input: {
-    owner: string
-    section: MemorySection
-    project?: string
-    key: string
-    value: string
-    reason?: string
-    sourceRef?: string
-    origin: MemoryOrigin
-    at: number
-  }): { applied: true, record: OwnerMemoryRecord } | { applied: false, proposal: ReviewLearningRecord }
+  writeCompatMemory?(input: OwnerMemoryWrite): { applied: true, record: OwnerMemoryRecord }
   undoCompatMemory?(owner: string, id: string, at: number): OwnerMemoryRecord | null
   listCompatMemory?(owner: string, opts?: { section?: MemorySection; project?: string; includeReverted?: boolean }): OwnerMemoryRecord[]
 }
@@ -37,6 +25,19 @@ export interface SuperAgentMemoryRouterPort {
 export type MemorySection = 'user' | 'soul' | 'memory' | 'fact'
 
 export type MemoryOrigin = 'owner_local' | 'im_inferred' | 'agent_inferred' | 'system_observation'
+
+/** Only the owner writes the owner's memory. Any other writer keeps its own note (MemoryRouter.writeNote). */
+export interface OwnerMemoryWrite {
+  owner: string
+  section: MemorySection
+  project?: string
+  key: string
+  value: string
+  reason?: string
+  sourceRef?: string
+  origin: 'owner_local'
+  at: number
+}
 
 export interface OwnerMemoryRecord {
   id: string
@@ -49,21 +50,6 @@ export interface OwnerMemoryRecord {
   status: 'active' | 'reverted'
   sourceRef: string
   updatedAt: number
-}
-
-export interface ReviewLearningRecord {
-  id: string
-  owner: string
-  section: MemorySection
-  project: string
-  key: string
-  proposedValue: string
-  reason: string
-  sourceRef: string
-  origin: MemoryOrigin
-  status: 'pending' | 'accepted' | 'note_only' | 'dismissed'
-  createdAt: number
-  decidedAt: number | null
 }
 
 function mapClaimAsMemory(r: Record<string, unknown>, explicitId?: string): OwnerMemoryRecord {
@@ -110,23 +96,6 @@ function mapMemory(r: Record<string, unknown>): OwnerMemoryRecord {
   }
 }
 
-function mapLearning(r: Record<string, unknown>): ReviewLearningRecord {
-  return {
-    id: String(r.id),
-    owner: String(r.owner),
-    section: String(r.section) as MemorySection,
-    project: String(r.project),
-    key: String(r.key),
-    proposedValue: String(r.proposed_value),
-    reason: String(r.reason),
-    sourceRef: String(r.source_ref),
-    origin: String(r.origin) as MemoryOrigin,
-    status: String(r.status) as ReviewLearningRecord['status'],
-    createdAt: Number(r.created_at),
-    decidedAt: r.decided_at == null ? null : Number(r.decided_at),
-  }
-}
-
 export class OwnerMemoryStore {
   private memoryRouter: SuperAgentMemoryRouterPort | null = null
   private ownerMemoryWritesRetired = false
@@ -163,45 +132,6 @@ export class OwnerMemoryStore {
 
 
 
-  getLearning(owner: string, id: string): ReviewLearningRecord | null {
-    const r = this.db.prepare('SELECT * FROM review_learnings WHERE owner=? AND id=?').get(owner, id)
-    return r ? mapLearning(r) : null
-  }
-
-  listLearnings(owner: string, status: ReviewLearningRecord['status'] | 'all' = 'pending'): ReviewLearningRecord[] {
-    const rows = this.db.prepare(`
-      SELECT * FROM review_learnings
-      WHERE owner = ? AND (? = 'all' OR status = ?)
-      ORDER BY created_at DESC LIMIT 200
-    `).all(owner, status, status)
-    return rows.map(r => mapLearning(r))
-  }
-
-  proposeLearning(
-    input: {
-      owner: string
-      section: MemorySection
-      project?: string
-      key: string
-      proposedValue: string
-      reason: string
-      sourceRef: string
-      origin: MemoryOrigin
-      at: number
-    },
-  ): ReviewLearningRecord {
-    if (input.origin === 'agent_inferred') {
-      ensureReviewLearningsOriginSupport(this.db)
-    }
-    const id = `lrn_${randomUUID().replace(/-/g, '').slice(0, 20)}`
-    const project = (input.project ?? 'global').trim() || 'global'
-    this.db.prepare(`
-      INSERT INTO review_learnings(id, owner, section, project, key, proposed_value, reason, source_ref, origin, status, created_at, decided_at)
-      VALUES (?,?,?,?,?,?,?,?,?,'pending',?,NULL)
-    `).run(id, input.owner, input.section, project, input.key.trim(), input.proposedValue.trim(),
-      input.reason.trim(), input.sourceRef.trim(), input.origin, input.at)
-    return this.getLearning(input.owner, id)!
-  }
 
   getMemory(owner: string, id: string): OwnerMemoryRecord | null {
     if (this.ownerMemoryWritesRetired || this.memoryRouter) {
@@ -239,37 +169,11 @@ export class OwnerMemoryStore {
     return rows.map(r => mapMemory(r))
   }
 
-  writeMemory(
-    input: {
-      owner: string
-      section: MemorySection
-      project?: string
-      key: string
-      value: string
-      reason?: string
-      sourceRef?: string
-      origin: MemoryOrigin
-      at: number
-    },
-  ): { applied: true, record: OwnerMemoryRecord } | { applied: false, proposal: ReviewLearningRecord } {
+  writeMemory(input: OwnerMemoryWrite): { applied: true, record: OwnerMemoryRecord } {
     const project = (input.project ?? 'global').trim() || 'global'
     const key = input.key.trim()
     const value = input.value.trim()
     if (!key || !value) throw new Error('Memory key and value must be non-empty')
-    if (input.origin !== 'owner_local') {
-      const proposal = this.proposeLearning({
-        owner: input.owner,
-        section: input.section,
-        project,
-        key,
-        proposedValue: value,
-        reason: input.reason ?? '从消息上下文推断的候选偏好/事实（需本人确认后生效）',
-        sourceRef: input.sourceRef ?? 'im:inferred',
-        origin: input.origin,
-        at: input.at,
-      })
-      return { applied: false, proposal }
-    }
     if (this.ownerMemoryWritesRetired || this.memoryRouter) {
       if (this.memoryRouter?.writeCompatMemory) {
         return this.memoryRouter.writeCompatMemory({ ...input, project, key, value })
@@ -389,38 +293,6 @@ export class OwnerMemoryStore {
         VALUES (?,?,?,?,?,?,?)
       `).run(id, nextRev, nextValue, nextStatus, `undo revision ${current.revision}`, 'owner:undo', at)
       return this.getMemory(owner, id)
-    })
-  }
-
-  decideLearning(
-    owner: string,
-    id: string,
-    decision: 'accept' | 'note_only' | 'dismiss',
-    at: number,
-  ): { learning: ReviewLearningRecord, memory?: OwnerMemoryRecord } | null {
-    return withStoreSavepoint(this.db, () => {
-      const item = this.getLearning(owner, id)
-      if (!item || item.status !== 'pending') return null
-      const status: ReviewLearningRecord['status'] =
-        decision === 'accept' ? 'accepted' : decision === 'note_only' ? 'note_only' : 'dismissed'
-      this.db.prepare('UPDATE review_learnings SET status=?, decided_at=? WHERE owner=? AND id=?')
-        .run(status, at, owner, id)
-      let memory: OwnerMemoryRecord | undefined
-      if (decision === 'accept' || decision === 'note_only') {
-        const res = this.writeMemory({
-          owner,
-          section: decision === 'note_only' ? 'memory' : item.section,
-          project: item.project,
-          key: item.key,
-          value: item.proposedValue,
-          reason: `Approved from review_learnings/${id}: ${item.reason}`,
-          sourceRef: item.sourceRef,
-          origin: 'owner_local',
-          at,
-        })
-        if (res.applied) memory = res.record
-      }
-      return { learning: this.getLearning(owner, id)!, ...(memory ? { memory } : {}) }
     })
   }
 }

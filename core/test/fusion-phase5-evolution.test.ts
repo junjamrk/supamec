@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -8,7 +8,7 @@ import { VirtualClock } from '../clock.ts'
 import { createApi } from '../api/router.ts'
 import { HookBus } from '../hooks/bus.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import { distillSkillCandidatesAsync, promoteSkillCandidateWithGate } from '../knowledge/curator/skill-distiller.ts'
+import { distillSkillCandidatesAsync } from '../knowledge/curator/skill-distiller.ts'
 import { analyzeDraftEditDiff } from '../knowledge/curator/style-learner.ts'
 import {
   EvolutionService,
@@ -26,6 +26,7 @@ const OWNER = 'owner'
 function makeEvolutionFixture(t: { after: (fn: () => void) => void }, opts: {
   nowIso?: string
   regressionEvaluator?: ConstructorParameters<typeof EvolutionService>[0]['regressionEvaluator']
+  skillEpisodeRunner?: ConstructorParameters<typeof EvolutionService>[0]['skillEpisodeRunner']
   triageDistill?: ConstructorParameters<typeof EvolutionService>[0]['triageDistill']
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'fusion-p5-evo-'))
@@ -46,6 +47,7 @@ function makeEvolutionFixture(t: { after: (fn: () => void) => void }, opts: {
     memoryRouter: router,
     skillsDir,
     regressionEvaluator: opts.regressionEvaluator,
+    skillEpisodeRunner: opts.skillEpisodeRunner,
     triageDistill: opts.triageDistill,
     nowMs: () => clock.now().getTime(),
   })
@@ -288,7 +290,7 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
 
   it('4. Enforces scopeKey isolation, EvalHarnessV3 zero-regression gate, Probation -> Active (>=3 & >=80%), and >=2 scope global generalization', async (t) => {
     // 4a. EvalHarnessV3 zero-regression check rejects owner_verified claim contradiction & privilege escalation
-    const { clock, router, skillsDir, evo } = makeEvolutionFixture(t)
+    const { clock, store, router, skillsDir, evo } = makeEvolutionFixture(t)
     await router.init(OWNER)
     router.claims.reconcileClaim({
       owner: OWNER,
@@ -360,7 +362,7 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     assert.equal(third.rule?.adoptionCount, 3)
     assert.equal(third.rule?.status, 'probation', '66.7% positive rate (< 80%) must remain in probation')
 
-    // 4d. SkillDistiller routes candidate SKILL.md through EvolutionService Probation (not unconditional global activation)
+    // 4d. Distillation alone can only propose a skill.
     for (let i = 0; i < 2; i += 1) {
       router.claims.recordLearningSignal({
         owner: OWNER, kind: 'harness_trajectory', brain: 'work', sensitivity: 'normal',
@@ -383,26 +385,28 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
       skillsDir,
       db: router.db,
       evolutionService: evo,
-      scopeKey: 'repo:proj-alpha',
       nowMs: clock.now().getTime() + 5000,
     })
     assert.equal(distilled.length, 1)
-    assert.equal(existsSync(join(skillsDir, 'candidates', 'check-build-health', 'SKILL.md')), true)
-    assert.equal(existsSync(join(skillsDir, 'check-build-health', 'SKILL.md')), false,
-      'SkillDistiller routed via EvolutionService must stay in Probation until promoted')
-    const skillRule = evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).find(x => x.skillSlug === 'check-build-health')!
-    assert.equal(skillRule.status, 'probation')
-
-    // Promote skill after 3 positive adoptions -> active SKILL.md written
-    for (let i = 0; i < 3; i += 1) {
-      evo.recordAdoption(OWNER, skillRule.ruleId, { positive: true, scopeKey: i === 2 ? 'repo:proj-beta' : 'repo:proj-alpha' })
-    }
-    assert.equal(existsSync(join(skillsDir, 'check-build-health', 'SKILL.md')), true)
-    assert.ok(readFileSync(join(skillsDir, 'check-build-health', 'SKILL.md'), 'utf8').includes('status: active'))
+    const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:check-build-health' })
+    assert.equal(draft?.status, 'open')
+    assert.equal(draft.payload.state, 'proposed')
+    assert.match(String(draft.payload.skillMarkdown), /status: candidate/)
+    assert.equal(existsSync(join(skillsDir, 'candidates', 'check-build-health', 'SKILL.md')), false)
+    assert.equal(existsSync(join(skillsDir, 'check-build-health', 'SKILL.md')), false)
+    assert.equal(evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).length, 0)
+    assert.throws(() => evo.applyExplicitRule({
+      owner: OWNER, sourceKind: 'skill_candidate', ruleText: 'Check build health', payload: draft.payload,
+    }), /machine replay/)
   })
 
   it('5. Adversarial circuit breaker: 2 consecutive failures OR 1 Verdict downgrade -> instant 14-day tombstone & anti-resurrection', async (t) => {
-    const { clock, router, skillsDir, evo } = makeEvolutionFixture(t)
+    const { clock, store, router, skillsDir, evo } = makeEvolutionFixture(t, {
+      skillEpisodeRunner: (arm, episode) => [{
+        kind: 'test_run', rerunByHost: true, exitCode: arm === 'with' ? 0 : 1, observedAt: 1000,
+        command: 'check-risky-workflow', subject: episode.episodeId, source: 'test:' + episode.episodeId,
+      }],
+    })
     await router.init(OWNER)
     const baseMs = clock.now().getTime()
 
@@ -449,22 +453,19 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     const allowed1 = await evo.observeImplicit({ owner: OWNER, scopeKey: 'room_kind:external', sourceKind: 'style_rule', ruleText: badText, nowMs: after14d })
     assert.equal(allowed1.outcome, 'accumulating')
 
-    // 1-strike Verdict downgrade -> instant 14-day tombstone (even on active rule & skill_candidate)
-    await evo.observeImplicit({
-      owner: OWNER, scopeKey: 'repo:aiu-spy', sourceKind: 'skill_candidate',
-      ruleText: '/risky-skill: Risky workflow',
-      payload: { skillSlug: 'risky-skill', skillMarkdown: '---\nname: risky-skill\nallowed-tools: query_kb\n---\n1. query_kb\n' },
-      nowMs: baseMs,
-    })
-    const skillEntered = await evo.observeImplicit({
-      owner: OWNER, scopeKey: 'repo:aiu-spy', sourceKind: 'skill_candidate',
-      ruleText: '/risky-skill: Risky workflow',
-      payload: { skillSlug: 'risky-skill', skillMarkdown: '---\nname: risky-skill\nallowed-tools: query_kb\n---\n1. query_kb\n' },
-      nowMs: baseMs + 50,
+    const skillEntered = await evo.registerSkillCandidate({
+      owner: OWNER, scopeKey: 'repo:aiu-spy', slug: 'risky-skill', title: 'Risky', description: 'Risky workflow',
+      skillMarkdown: '---\nname: risky-skill\nallowed-tools: query_kb\n---\n1. query_kb\n',
+      runCount: 2, episodes: Array.from({ length: 6 }, (_, i) => ({ episodeId: 'case-' + i })), nowMs: baseMs + 50,
     })
     assert.equal(skillEntered.outcome, 'probation_entered')
-    if (skillEntered.outcome !== 'probation_entered') throw new Error('unreachable')
     const riskyId = skillEntered.rule.ruleId
+    for (let i = 0; i < 3; i++) {
+      const adopted = evo.recordAdoption(OWNER, riskyId, { positive: true, scopeKey: 'repo:aiu-spy' })
+      assert.equal(adopted.rule?.status, 'probation')
+    }
+    assert.equal(evo.lockRule(OWNER, riskyId)?.status, 'probation')
+    assert.equal(existsSync(join(skillsDir, 'risky-skill', 'SKILL.md')), false)
 
     evo.enqueuePostTurnEvolution({
       owner: OWNER, runId: 'r_verdict', sessionId: 'sess_v', scopeKey: 'repo:aiu-spy',
@@ -479,18 +480,19 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     assert.equal(tombSkill.status, 'tombstoned')
     assert.equal(tombSkill.tombstonedUntilMs, baseMs + 1000 + TOMBSTONE_DURATION_MS)
 
-    // SkillDistiller & promoteSkillCandidateWithGate refuse tombstoned skill
-    const candPath = join(skillsDir, 'candidates', 'risky-skill', 'SKILL.md')
-    await distillSkillCandidatesAsync({
+    for (let i = 0; i < 2; i++) {
+      router.claims.recordLearningSignal({
+        owner: OWNER, kind: 'harness_trajectory', brain: 'work', signalId: 'risk-' + i,
+        payload: { patternSlug: 'risky-skill', verdict: 'verified', steps: ['Read KB', 'Check results'] },
+      })
+    }
+    const blockedDrafts = await distillSkillCandidatesAsync({
       claims: router.claims, owner: OWNER, skillsDir, db: router.db, evolutionService: evo, nowMs: baseMs + 2000,
     })
-    assert.equal(existsSync(candPath), false)
-    if (existsSync(candPath)) {
-      const gateBlocked = await promoteSkillCandidateWithGate({
-        db: router.db, owner: OWNER, slug: 'risky-skill', candidatePath: candPath, targetPath: join(skillsDir, 'risky-skill', 'SKILL.md'), nowMs: baseMs + 2000,
-      })
-      assert.equal(gateBlocked.promoted, false)
-    }
+    assert.equal(blockedDrafts.some(d => d.slug === 'risky-skill'), false)
+    assert.equal(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:risky-skill' }).length, 0)
+    assert.equal(existsSync(join(skillsDir, 'candidates', 'risky-skill', 'SKILL.md')), false)
+    assert.equal(existsSync(join(skillsDir, 'risky-skill', 'SKILL.md')), false)
   })
 
   it('6. HTTP Surface 5 endpoints: GET /api/learnings & /api/proposals, POST /api/proposals/evolution/{explicit,:id/lock,:id/blacklist,:id/undo}, and /api/desk/feedback quick dismissal', async (t) => {

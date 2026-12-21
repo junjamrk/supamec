@@ -607,18 +607,8 @@ struct OpenLoopListResponse: Decodable {
 }
 
 struct ProposalsListResponse: Decodable {
-  let proposals: [LearningProposal]?
-  let items: [LearningProposal]?
-  let evolutionRules: [EvolutionRule]?
-  let evolution_rules: [EvolutionRule]?
-
-  var resolvedItems: [LearningProposal] {
-    proposals ?? items ?? []
-  }
-
-  var resolvedEvolutionRules: [EvolutionRule] {
-    evolutionRules ?? evolution_rules ?? []
-  }
+  let items: [LearningProposal]
+  let evolutionRules: [EvolutionRule]
 }
 
 struct UnifiedBriefingSections: Decodable, Equatable {

@@ -1,7 +1,6 @@
 import type {
   ChatTurnRequest,
   ChatTurnResponse,
-  ChatTurnUsage,
   ModelRequest,
   StreamChunk,
   ToolCallItem,
@@ -10,11 +9,16 @@ import {
   aggregateSseResponsesBody,
   HttpModel,
   ModelFailure,
+  ModelPolicyViolationError,
   parseSseStream,
   retryAfterDelayMs,
+  type ParsedSseStreamEvent,
   type SseStreamFormat,
 } from '../structured.ts'
-import { readDynamicSecret } from './discovery.ts'
+import { ConnectionError } from '../connection-types.ts'
+import { providerAttempt } from './provider-auth.ts'
+import { beginAttempt, chatUsage, interrupted, type AttemptMeter } from './accounting.ts'
+import type { ProviderOutput } from './provider-output.ts'
 import {
   executeSdkStreamTurnForRouter,
   executeSdkTurnForRouter,
@@ -24,7 +28,6 @@ import {
 import {
   ModelBudgetError,
   type LogicalRole,
-  ModelPolicyViolationError,
   type ResolvedRouteCandidate,
 } from './types.ts'
 import {
@@ -51,12 +54,16 @@ export interface RouterExecutionContext extends SdkTransportContext {
 
 async function fetchWithRetries(
   ctx: RouterExecutionContext,
+  candidate: ResolvedRouteCandidate,
   endpoint: string,
   headers: Record<string, string>,
   body: string,
   timeoutMs: number,
+  begin: () => AttemptMeter,
   extSig?: AbortSignal,
-): Promise<Response> {
+): Promise<{ response: Response; meter: AttemptMeter; output?: ProviderOutput }> {
+  const provider = ctx.providers.get(candidate.providerId)
+  if (!provider || provider.baseUrl !== candidate.baseUrl) throw new ModelFailure('route')
   let transient = 0
   for (;;) {
     if (extSig?.aborted) {
@@ -65,8 +72,10 @@ async function fetchWithRetries(
     let response: Response | undefined
     let retry = false
     let waitMs: number | undefined
+    const { send, output } = providerAttempt(ctx, provider)
+    const meter = begin()
     try {
-      response = await ctx.transport(endpoint, {
+      response = await send(endpoint, {
         method: 'POST',
         redirect: 'error',
         signal: extSig ? AbortSignal.any([extSig, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
@@ -85,9 +94,10 @@ async function fetchWithRetries(
         await response.body?.cancel()
         throw new ModelFailure('transport')
       } else {
-        return response
+        return { response, meter, output }
       }
     } catch (error) {
+      meter.finish(interrupted(error, extSig) ? 'interrupted' : 'failed')
       if (extSig?.aborted) throw error
       if (error instanceof ModelFailure) throw error
       if (!(error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name))) {
@@ -96,6 +106,7 @@ async function fetchWithRetries(
       retry = true
     }
     if (!retry) break
+    meter.finish('failed')
     if (transient === 2) throw new ModelFailure('transport')
     await ctx.sleep(waitMs ?? (transient === 0 ? 2000 : 8000))
     transient += 1
@@ -122,7 +133,7 @@ function emitFailureTelemetry(
     latencyMs: Math.max(0, ctx.now() - started),
     usedFallback,
     ok: false,
-    error: error instanceof Error ? error.message : 'Model failure',
+    error: error instanceof ModelFailure ? error.kind : 'Model failure',
   })
 }
 
@@ -131,7 +142,6 @@ export async function generateStructuredWithRouter<T>(
   req: ModelRequest<T> & { runId?: string },
 ): Promise<T> {
   const reqRunId = req.runId ?? 'default'
-  ctx.budgetTracker.check(reqRunId, ctx.budgetLimits)
   const chain = ctx.resolveRouteChain(undefined, req.sensitivity)
   let lastError: unknown
 
@@ -141,59 +151,74 @@ export async function generateStructuredWithRouter<T>(
     const started = ctx.now()
     try {
       if (candidate.kind === 'sdk') {
+        let generated: ((result: 'ok' | 'invalid' | 'interrupted') => void) | undefined
         const sdkModel = resolveSdkModelForRouter(ctx, candidate.providerId, candidate.model, {
           sensitivity: req.sensitivity,
           runId: reqRunId,
+          usageContext: req.usageContext, purpose: req.purpose,
+          validateLater: finish => { generated = finish },
         })
         const { ai } = loadAiSdk()
         const extSig = req.signal ?? req.abortSignal
-        const res = await ai.generateText({
-          model: sdkModel,
-          system: req.instructions,
-          prompt: req.context,
-          ...(extSig ? { abortSignal: extSig } : {}),
-        })
-        return req.output.parse(JSON.parse(res.text))
+        try {
+          const res = await ai.generateText({
+            model: sdkModel,
+            system: req.instructions,
+            prompt: req.context,
+            ...(extSig ? { abortSignal: extSig } : {}),
+          })
+          const value = req.output.parse(JSON.parse(res.text))
+          generated?.('ok')
+          return value
+        } catch (error) {
+          generated?.(interrupted(error, extSig) ? 'interrupted' : 'invalid')
+          throw error
+        }
       }
-      const prov = ctx.providers.get(candidate.providerId)!
-      const tokenProvider = () => readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
+      const prov = ctx.providers.get(candidate.providerId)
+      if (!prov || prov.baseUrl !== candidate.baseUrl) throw new ModelFailure('route')
       const endpoint = candidate.wireApi === 'anthropic'
         ? `${prov.baseUrl}/messages`
         : candidate.wireApi === 'responses'
           ? `${prov.baseUrl}/responses`
           : `${prov.baseUrl}/chat/completions`
 
+      let attempt: AttemptMeter | undefined
+      let send: typeof fetch | undefined
+      let output: ProviderOutput | undefined
       const httpModel = new HttpModel(
         {
           endpoint,
           model: candidate.model,
           firstParty: candidate.firstParty,
           wireApi: candidate.wireApi,
-          headers: prov.httpHeaders,
         },
-        ctx.transport,
+        (input, init) => {
+          const current = send
+          send = undefined
+          if (!current) throw new ModelFailure('route')
+          return current(input, init)
+        },
         ctx.sleep,
-        tokenProvider,
+        undefined,
+        body => {
+          const next = providerAttempt(ctx, prov)
+          send = next.send
+          output = next.output
+          attempt = beginAttempt(ctx, candidate, req, body)
+          return attempt
+        },
+        value => output?.check(value),
       )
       const result = await httpModel.generate(req)
-      const estTokens = Math.ceil((req.instructions.length + req.context.length + JSON.stringify(result).length) / 3)
-      const costUsd = ctx.computeCostUsd(candidate.providerId, candidate.model, {
-        inputTokens: estTokens,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        totalTokens: estTokens,
-      })
-      ctx.budgetTracker.record(estTokens, costUsd, reqRunId)
+      if (!attempt) throw new ModelFailure('transport')
+      const usage = chatUsage(attempt.finish('ok'))
       ctx.options.onTelemetry?.({
         providerId: candidate.providerId,
         model: candidate.model,
         role: ctx.role,
         wireApi: candidate.wireApi,
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        totalTokens: estTokens,
-        costUsd,
+        ...usage,
         latencyMs: Math.max(0, ctx.now() - started),
         usedFallback: idx > 0,
         ok: true,
@@ -201,7 +226,7 @@ export async function generateStructuredWithRouter<T>(
       return result
     } catch (error) {
       if ((req.signal ?? req.abortSignal)?.aborted) throw error
-      if (error instanceof ModelBudgetError || error instanceof ModelPolicyViolationError) throw error
+      if (error instanceof ModelBudgetError || error instanceof ConnectionError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       lastError = error
@@ -213,10 +238,9 @@ export async function generateStructuredWithRouter<T>(
 
 export async function executeTurnWithRouter(
   ctx: RouterExecutionContext,
-  request: ChatTurnRequest,
+  request: ChatTurnRequest & { runId?: string },
 ): Promise<ChatTurnResponse> {
-  const runId = (request as ChatTurnRequest & { runId?: string }).runId ?? 'default'
-  ctx.budgetTracker.check(runId, ctx.budgetLimits)
+  const runId = request.runId ?? 'default'
   const chain = ctx.resolveRouteChain(request.model, request.sensitivity)
   let lastError: unknown
 
@@ -224,6 +248,7 @@ export async function executeTurnWithRouter(
     const candidate = chain[idx]!
     ctx.assertFirstPartyGate(candidate, request.sensitivity)
     const started = ctx.now()
+    let attempt: AttemptMeter | undefined
     try {
       if (candidate.kind === 'sdk') {
         return await executeSdkTurnForRouter(ctx, candidate, request, runId)
@@ -236,7 +261,9 @@ export async function executeTurnWithRouter(
         false,
       )
       const extSig = request.signal ?? request.abortSignal
-      const response = await fetchWithRetries(ctx, endpoint, headers, body, request.timeoutMs ?? 45_000, extSig)
+      const { response, meter, output } = await fetchWithRetries(ctx, candidate, endpoint, headers, body, request.timeoutMs ?? 45_000,
+        () => beginAttempt(ctx, candidate, request, body), extSig)
+      attempt = meter
       const payload = candidate.wireApi === 'responses'
         ? await aggregateSseResponsesBody(response)
         : await response.json()
@@ -248,24 +275,26 @@ export async function executeTurnWithRouter(
           ? parseResponsesTurn(payload, candidate.model, latencyMs)
           : parseChatCompletionsTurn(payload, candidate.model, latencyMs)
 
-      const costUsd = ctx.computeCostUsd(candidate.providerId, parsed.model, parsed.usage)
-      if (costUsd > 0) parsed.usage.costUsd = costUsd
-      ctx.budgetTracker.record(parsed.usage.totalTokens, costUsd, runId)
+      output?.check(parsed)
+      if (payload && typeof payload === 'object' && 'usage' in payload) meter.wire(payload.usage)
+      meter.output(parsed.text)
+      for (const tool of parsed.toolCalls) meter.output(tool.name + tool.argumentsJson)
+      parsed.usage = chatUsage(meter.finish('ok'))
       ctx.options.onTelemetry?.({
         providerId: candidate.providerId,
         model: parsed.model,
         role: ctx.role,
         wireApi: candidate.wireApi,
         ...parsed.usage,
-        costUsd,
         latencyMs,
         usedFallback: idx > 0,
         ok: true,
       })
       return parsed
     } catch (error) {
+      attempt?.finish(interrupted(error, request.signal ?? request.abortSignal) ? 'interrupted' : error instanceof SyntaxError ? 'invalid' : 'failed')
       if ((request.signal ?? request.abortSignal)?.aborted) throw error
-      if (error instanceof ModelBudgetError || error instanceof ModelPolicyViolationError) throw error
+      if (error instanceof ModelBudgetError || error instanceof ConnectionError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       lastError = error
@@ -275,12 +304,23 @@ export async function executeTurnWithRouter(
   throw lastError instanceof Error ? lastError : new ModelFailure('transport')
 }
 
+async function *checkedEvents(events: AsyncIterable<ParsedSseStreamEvent>, output?: ProviderOutput) {
+  if (!output) return yield* events
+  const frames = output.frames<ParsedSseStreamEvent>()
+  for await (const event of events) {
+    const fragment = event.type === 'text_delta' || event.type === 'reasoning_delta'
+      ? { channel: event.type, text: event.delta } : undefined
+    yield* frames.push(event, fragment)
+    if (event.type === 'done' || event.type === 'error') yield* frames.end()
+  }
+  yield* frames.end()
+}
+
 export async function *executeStreamTurnWithRouter(
   ctx: RouterExecutionContext,
-  request: ChatTurnRequest,
+  request: ChatTurnRequest & { runId?: string },
 ): AsyncIterable<StreamChunk> {
-  const runId = (request as ChatTurnRequest & { runId?: string }).runId ?? 'default'
-  ctx.budgetTracker.check(runId, ctx.budgetLimits)
+  const runId = request.runId ?? 'default'
   const chain = ctx.resolveRouteChain(request.model, request.sensitivity)
   let lastError: unknown
 
@@ -289,6 +329,7 @@ export async function *executeStreamTurnWithRouter(
     ctx.assertFirstPartyGate(candidate, request.sensitivity)
     const started = ctx.now()
     let emittedContent = false
+    let attempt: AttemptMeter | undefined
 
     try {
       if (candidate.kind === 'sdk') {
@@ -308,7 +349,9 @@ export async function *executeStreamTurnWithRouter(
         true,
       )
       const extSig = request.signal ?? request.abortSignal
-      const response = await fetchWithRetries(ctx, endpoint, headers, body, request.timeoutMs ?? 45_000, extSig)
+      const { response, meter, output } = await fetchWithRetries(ctx, candidate, endpoint, headers, body, request.timeoutMs ?? 45_000,
+        () => beginAttempt(ctx, candidate, request, body), extSig)
+      attempt = meter
       const sseFormat: SseStreamFormat = candidate.wireApi === 'anthropic'
         ? 'anthropic'
         : candidate.wireApi === 'responses'
@@ -317,28 +360,25 @@ export async function *executeStreamTurnWithRouter(
 
       let fullText = ''
       const toolCalls: ToolCallItem[] = []
-      let usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
       let responseModel = candidate.model
       let finished = false
 
       const finalizeStream = (): StreamChunk => {
+        const usage = chatUsage(meter.finish('ok'))
         const latencyMs = Math.max(0, ctx.now() - started)
-        const costUsd = ctx.computeCostUsd(candidate.providerId, responseModel, usage)
         const finalResponse: ChatTurnResponse = {
           text: fullText,
           toolCalls,
-          usage: { ...usage, ...(costUsd > 0 ? { costUsd } : {}) },
+          usage,
           model: responseModel,
           latencyMs,
         }
-        ctx.budgetTracker.record(usage.totalTokens, costUsd, runId)
         ctx.options.onTelemetry?.({
           providerId: candidate.providerId,
           model: responseModel,
           role: ctx.role,
           wireApi: candidate.wireApi,
           ...usage,
-          costUsd,
           latencyMs,
           usedFallback: idx > 0,
           ok: true,
@@ -349,18 +389,21 @@ export async function *executeStreamTurnWithRouter(
         )
       }
 
-      for await (const ev of parseSseStream(response, sseFormat)) {
+      for await (const ev of checkedEvents(parseSseStream(response, sseFormat, meter.wire), output)) {
         if (ev.model) responseModel = ev.model
         if (ev.type === 'text_delta') {
           emittedContent = true
           fullText += ev.delta
+          meter.output(ev.delta)
           yield makeCompatStreamChunk({ type: 'text_delta', delta: ev.delta }, { model: responseModel })
         } else if (ev.type === 'reasoning_delta') {
+          meter.output(ev.delta)
           emittedContent = true
           yield makeCompatStreamChunk({ type: 'reasoning_delta', delta: ev.delta }, { model: responseModel })
         } else if (ev.type === 'tool_call') {
           emittedContent = true
           toolCalls.push(ev.call)
+          meter.output(ev.call.name + ev.call.argumentsJson)
           yield makeCompatStreamChunk(
             { type: 'tool_call', call: ev.call },
             {
@@ -371,13 +414,12 @@ export async function *executeStreamTurnWithRouter(
             },
           )
         } else if (ev.type === 'usage') {
-          usage = ev.usage
-          yield makeCompatStreamChunk({ type: 'usage', usage }, { model: responseModel })
+          yield makeCompatStreamChunk({ type: 'usage', usage: ev.usage }, { model: responseModel })
         } else if (ev.type === 'error') {
           throw new ModelFailure('transport')
         } else if (ev.type === 'done') {
           finished = true
-          usage = ev.usage
+          if (ev.text && !fullText) meter.output(ev.text)
           if (ev.text) fullText = ev.text
           if (ev.toolCalls.length > 0) {
             toolCalls.splice(0, toolCalls.length, ...ev.toolCalls)
@@ -391,12 +433,16 @@ export async function *executeStreamTurnWithRouter(
       }
       return
     } catch (error) {
+      attempt?.finish(interrupted(error, request.signal ?? request.abortSignal) ? 'interrupted' : error instanceof SyntaxError ? 'invalid' : 'failed')
       if ((request.signal ?? request.abortSignal)?.aborted) throw error
-      if (error instanceof ModelBudgetError || error instanceof ModelPolicyViolationError) throw error
+      if (error instanceof ModelBudgetError || error instanceof ConnectionError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       if (emittedContent) throw error
       lastError = error
+    } finally {
+      // The consumer can return before the provider sends a final frame.
+      attempt?.finish('interrupted')
     }
   }
 

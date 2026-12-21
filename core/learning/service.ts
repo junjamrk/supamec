@@ -5,6 +5,7 @@ import { GenerationLedger, type GenerationRecord, type LineageView } from './gen
 import { renderLearningTopicPage, type LearningTopicPage } from './pages.ts'
 import { runPromotionGate, type PromotionGateResult } from './promotion.ts'
 import type { CounterfactualRunner, ReplayCase } from './replay.ts'
+import { requireSkillReplay, type SkillReplay } from './replay-coordinator.ts'
 import { selectRoutingArm, type ArmChoice } from './bandit.ts'
 import { LearningLedger } from './store.ts'
 import type { VerificationTarget, VerifierRegistry } from './verifiers.ts'
@@ -18,6 +19,7 @@ export interface LearningPagePort {
     compiledTruth?: string
     timelineEntry?: string
     appendTimeline?: boolean
+    trustTag?: 'agent_dreamed'
     sensitivity?: 'normal' | 'l4'
     sourceRef?: string
     nowMs?: number
@@ -93,30 +95,62 @@ export class LearningService {
     artifactId: string
     run?: CounterfactualRunner
     cases?: readonly ReplayCase[]
+    skill?: SkillReplay
     reason?: string
     nowMs?: number
   }): Promise<PromoteResult> {
     const artifact = this.ledger.getArtifact(input.owner, input.artifactId)
     if (!artifact) throw new Error(`Unknown learned artifact: ${input.artifactId}`)
+    if (artifact.kind === 'skill') throw new Error('Skill publication requires a replayed rule')
+    if (input.skill) requireSkillReplay(this.generations, input.skill)
+    const companion = input.skill && this.ledger.getArtifact(input.owner, input.skill.artifactId)
+    if (input.skill && (!companion || companion.kind !== 'skill' || artifact.kind !== 'rule' ||
+        companion.topic !== artifact.topic || companion.audience !== artifact.audience)) {
+      throw new Error('Unbound skill and rule')
+    }
+    const candidates = companion ? [artifact, companion] : [artifact]
+    if (candidates.some(a => a.status === 'active' || a.status === 'retired')) {
+      throw new Error('A published revision cannot be proposed again')
+    }
     const gate = await runPromotionGate({
       ledger: this.ledger, artifact,
       ...(input.run ? { run: input.run } : {}),
-      ...(input.cases ? { cases: input.cases } : {}),
+      ...(input.cases ? { cases: input.cases, maxCases: input.cases.length } : {}),
+      ...(input.skill ? { skillGate: input.skill.gate } : {}),
       ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     })
+    if (companion && input.skill) {
+      this.ledger.recordGateResult(input.owner, companion.artifactId, {
+        promoted: gate.promoted, reason: gate.reason, replay: input.skill.gate, sources: gate.independentSources,
+        sprt: input.skill.gate.sprt, checkedAt: input.nowMs ?? this.nowMs(),
+      }, input.nowMs)
+    }
     if (!gate.promoted) {
-      this.ledger.setArtifactStatus(input.owner, input.artifactId, 'rejected', input.nowMs)
+      const status = companion && !gate.replay?.losses && gate.sprt?.decision !== 'reject' ? 'candidate' : 'rejected'
+      for (const candidate of candidates) this.ledger.setArtifactStatus(input.owner, candidate.artifactId, status, input.nowMs)
       return { gate, generation: null, page: null }
     }
     const evidenceIds = artifact.sourceTasks
       .flatMap(taskId => this.ledger.evidenceForTask(input.owner, taskId))
       .filter(row => row.tier === 'machine')
       .map(row => row.evidenceId)
-    const generation = this.generations.publish({
-      owner: input.owner, added: [input.artifactId], evidenceIds,
-      reason: input.reason ?? gate.reason,
-      ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
-    })
+    let generation: GenerationRecord
+    try {
+      generation = this.generations.publish({
+        owner: input.owner, added: candidates.map(a => a.artifactId), evidenceIds, skill: input.skill,
+        reason: input.reason ?? gate.reason, nowMs: input.nowMs,
+      })
+    } catch (error) {
+      for (const candidate of candidates) {
+        const current = this.ledger.getArtifact(input.owner, candidate.artifactId)
+        if (current?.status === 'candidate' || current?.status === 'rejected') {
+          this.ledger.recordGateResult(input.owner, candidate.artifactId, {
+            ...current.gate, promoted: false, reason: 'Publication did not commit',
+          }, input.nowMs)
+        }
+      }
+      throw error
+    }
     const page = this.syncTopicPage(input.owner, artifact.topic, artifact.audience, generation)
     return { gate, generation, page }
   }
@@ -153,6 +187,7 @@ export class LearningService {
       compiledTruth: page.compiledTruth,
       ...(page.timelineEntries[0] ? { timelineEntry: page.timelineEntries[0] } : {}),
       appendTimeline: true,
+      trustTag: 'agent_dreamed',
       sensitivity: page.brain === 'private' ? 'l4' : 'normal',
       sourceRef: `learning:${topic}`,
       nowMs: this.nowMs(),

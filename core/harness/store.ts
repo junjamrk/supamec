@@ -1,4 +1,5 @@
 export { HarnessStore } from './store/harness-store.ts'
+export type { DecisionGate, TaskDispatch } from './store/orchestration.ts'
 export {
   sha256Hex,
   type AppendEventInput,

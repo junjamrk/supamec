@@ -1,12 +1,15 @@
+import { mainRevision, mainThread } from '../main-conversation.ts'
+import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChiefObligationSummary } from '../../contract/validate.ts'
 import { HarnessFacade } from '../../harness/facade.ts'
 import { LcmContextManager } from '../../harness/lcm.ts'
-import { maxSensitivityLevel, sensitivityFromTaintTags } from '../../harness/schema.ts'
+import { isSensitivityPermitted, maxSensitivityLevel, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { HookBus } from '../../hooks/bus.ts'
 import { isFirstPartyDreamModel } from '../../knowledge/dream.ts'
 import { extractMemoryTrustTags, isPrivateMemoryScope, type TrustTag } from '../../knowledge/trust.ts'
 import type { ChatModelPort } from '../../ports.ts'
+import type { ModelRouter } from '../../model/router.ts'
 import type { ModelPort } from '../../ports.ts'
 import type { UnifiedPolicyGate } from '../../policy/gate.ts'
 import { ToolRegistry, type GroundingReceipt as ContractGroundingReceipt } from '../../tools/registry.ts'
@@ -17,7 +20,8 @@ import {
   resolveChiefTurnToolsAndIndexes,
   retrieveChiefTurnMemory,
 } from '../context-assembler.ts'
-import { buildChiefTurnContext, classifyChiefIntent, IntentRouter } from '../intent-router.ts'
+import { buildChiefTurnContext, classifyChiefIntent, IntentRouter, type ChiefIntentClassification } from '../intent-router.ts'
+import { bindChiefModel, ChiefSpecError, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
 import type { ChiefAskInput, ChiefAskResult, ChiefToolTrace, TurnContextState } from '../stage-types.ts'
 import {
   registerChiefToolsInRegistry,
@@ -39,6 +43,8 @@ export interface TurnContextStageInput {
   requestId: string | undefined
   bootEpoch: string
   model: ChatModelPort
+  configuredOwner?: string
+  modelRouter?: ModelRouter
   baseTools: readonly McpShapeTool[]
   baseToolSpecs: ReturnType<typeof toModelToolSpecs>
   now: () => number
@@ -65,24 +71,32 @@ export class TurnContextStage {
 
   async execute(params: TurnContextStageInput): Promise<TurnContextStageResult> {
     const tPerf0 = performance.now()
-    const { input, baseCtx, requestId, bootEpoch } = params
+    const { input, requestId, bootEpoch } = params
+    const { owner, store } = params.baseCtx
     const question = input.question.trim()
-    const durableStore = baseCtx.store.harness
+    const durableStore = store.harness
     let shouldResume = false
     let sessionId = input.sessionId?.trim() || ''
 
+    const revision = input.mainConversation ? mainRevision(durableStore, owner) : undefined
+    const prior = requestId ? durableStore.getDurableRequest(owner, 'chief_ask', requestId) : null
     if (requestId) {
-      const prior = durableStore.getDurableRequest(baseCtx.owner, 'chief_ask', requestId)
+      if (prior && prior.mainQuestion !== (input.mainConversation ? question : null)) {
+        throw new ChiefSpecError(409, 'Chief request ID already used')
+      }
       if (prior?.status === 'completed' && prior.responseJson) {
         try {
           return { earlyResult: { ...(JSON.parse(prior.responseJson) as ChiefAskResult), requestId, deduplicated: true } }
         } catch { /* fall through */ }
       }
+      if (revision !== undefined) {
+        sessionId = mainThread(store.rawDb, durableStore, owner, revision, requestId, prior)
+      }
       if (prior?.status === 'in_flight') {
         if (prior.bootEpoch === bootEpoch) {
           throw new Error(`Chief request '${requestId}' is already in_flight in boot epoch '${bootEpoch}'`)
         }
-        if (prior.sessionId && durableStore.hasResumableTranscript(prior.sessionId)) {
+        if (!input.mainConversation && prior.sessionId && durableStore.hasResumableTranscript(prior.sessionId)) {
           sessionId = prior.sessionId
           shouldResume = true
         }
@@ -90,22 +104,36 @@ export class TurnContextStage {
     }
     if (!sessionId) {
       sessionId = requestId
-        ? `chief_req_${createHash('sha256').update(`${baseCtx.owner}\0${requestId}`).digest('hex').slice(0, 24)}`
+        ? `chief_req_${createHash('sha256').update(`${owner}\0${requestId}`).digest('hex').slice(0, 24)}`
         : `chief_${randomUUID()}`
     } else if (!shouldResume && input.sessionId?.trim() && !requestId && durableStore.hasIncompleteTranscript(sessionId)) {
       shouldResume = true
     }
 
-    const maxTurns = Math.max(1, Math.min(20, Math.floor(input.limits?.maxTurns ?? DEFAULT_MAX_TURNS)))
-    const timeoutMs = Math.max(1_000, Math.min(180_000, Math.floor(input.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS)))
-    const maxTotalTokens = Math.max(1_000, Math.floor(input.limits?.maxTotalTokens ?? DEFAULT_MAX_TOTAL_TOKENS))
+    const existingSession = durableStore.getSession(sessionId)
+    const runId = existingSession?.runId || input.runId?.trim() || `chief_run_${sessionId}`
+    const run = durableStore.getRun(runId)
+    if (run && (run.owner !== owner || run.state === 'stopped' || run.outboxFrozen)) {
+      throw new ChiefSpecError(404, 'Chief run unavailable')
+    }
+    const selected = resolveChiefDispatch({
+      store: durableStore, owner, session: existingSession, port: params.model, requestedModel: input.model,
+      configuredOwner: params.configuredOwner, router: params.modelRouter,
+    })
+    const { spec, model: effectiveModel } = selected
+    const isFirstPartyModel = isFirstPartyDreamModel({
+      model: effectiveModel, turn: params.model.turn,
+      firstParty: spec ? selected.firstParty : params.baseCtx.firstPartyModel ?? selected.firstParty,
+    }, store.context.packRegistry.allFirstPartyModelPrefixes())
+    const { baseCtx, noBrain } = scopeChiefContext(params.baseCtx, spec, isFirstPartyModel)
+    const maxTurns = Math.min(spec?.budget?.maxTurns ?? Infinity, 20,
+      Math.max(1, Math.floor(input.limits?.maxTurns ?? DEFAULT_MAX_TURNS)))
+    const timeoutMs = Math.min(spec?.budget?.timeoutMs ?? Infinity, 180_000,
+      Math.max(1_000, Math.floor(input.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS)))
+    const maxTotalTokens = Math.min(spec?.budget?.maxTokens ?? Infinity,
+      Math.max(1_000, Math.floor(input.limits?.maxTotalTokens ?? DEFAULT_MAX_TOTAL_TOKENS)))
     const maxToolChars = Math.max(500, Math.floor(input.limits?.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS))
     const startedAt = params.now()
-    if (requestId) {
-      durableStore.upsertDurableRequest({
-        owner: baseCtx.owner, scope: 'chief_ask', requestId, status: 'in_flight', bootEpoch, sessionId, nowMs: startedAt,
-      })
-    }
 
     const citations = new Set<string>()
     const draftKeys: string[] = []
@@ -133,10 +161,7 @@ export class TurnContextStage {
     const rehydratedCallIds = new Set<string>()
 
     // Merge existing session taint & persisted transcript/checkpoint taint BEFORE memory & intent routing
-    const existingSession = durableStore.getSession(sessionId)
-    let runId = input.runId?.trim() || ''
     if (existingSession) {
-      runId = existingSession.runId
       const sessSens = maxSensitivityLevel(
         existingSession.maxSensitivity === 'l4' ? 'l4' : existingSession.maxSensitivity === 'unknown' ? 'unknown' : 'normal',
         sensitivityFromTaintTags(existingSession.taintTags, 'normal'),
@@ -144,6 +169,11 @@ export class TurnContextStage {
       recordTurnTaint(sessSens, existingSession.taintTags)
     }
     const priorTranscript = durableStore.loadTranscript(sessionId)
+    if (input.mainConversation && prior?.status === 'in_flight') {
+      // The request is durable before its prompt reaches the shared thread; resume only once the prompt is there.
+      shouldResume = priorTranscript.some(row => row.role === 'user' && row.createdAt >= prior.createdAt
+        && (row.content === question || row.content.startsWith(question + '\n\n[Read-Only Swarm Evidence]\n')))
+    }
     const priorCheckpoints = priorTranscript.length > 0 ? durableStore.listToolCheckpoints(sessionId) : []
     const priorSummaries = durableStore.listSummaryNodes(sessionId)
     if (priorTranscript.length > 0 || priorCheckpoints.length > 0 || priorSummaries.length > 0) {
@@ -154,21 +184,38 @@ export class TurnContextStage {
       })
     }
 
-    const effectiveModel = input.model?.trim() || params.model.model
-    const isFirstPartyModel = isFirstPartyDreamModel({
-      model: effectiveModel, turn: params.model.turn,
-      firstParty: baseCtx.firstPartyModel ?? (params.model as { firstParty?: boolean }).firstParty,
-    }, baseCtx.store.context.packRegistry.allFirstPartyModelPrefixes())
+    const providerCeiling = isFirstPartyModel && baseCtx.maxSensitivity !== 'normal' ? spec?.maxSensitivity : 'normal'
+    if (spec && (input.sensitivity === 'l4' || input.sensitivity === 'unknown')) {
+      recordTurnTaint(input.sensitivity)
+    }
+    const enforceCeiling = () => {
+      if (spec && providerCeiling && !isSensitivityPermitted(turnSensitivity, providerCeiling)) {
+        throw new ChiefSpecError(403, 'Chief cannot process this sensitivity with the selected provider and permissions')
+      }
+    }
+    enforceCeiling()
+    const dispatch = bindChiefModel(selected, () => {
+      enforceCeiling()
+      const session = durableStore.getSession(sessionId)
+      if (!session || session.state === 'stopped' || !spec || !durableStore.getAgentSpec(spec.specId)?.enabled) {
+        throw new ChiefSpecError(409, 'Chief session is no longer available')
+      }
+      durableStore.executionSpec(session)
+      return turnSensitivity
+    })
+    const modelPort = dispatch.kind === 'model' ? dispatch.port : undefined
     const caller: 'owner' | 'external' =
       (baseCtx.origin === 'owner_local' || (baseCtx.origin === 'system_observation' && isFirstPartyModel)) ? 'owner' : 'external'
     const kbMaxSens: SensitivityLevel =
       caller === 'external' ? 'normal' : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
 
     const preliminaryIntent = classifyChiefIntent({ question, caller })
+    const originalSensitivity = maxSensitivityLevel(turnSensitivity, input.sensitivity ?? 'normal')
     const { memoryLines, rawMemoryContext, memoryConflicts, attributionTargets: retrievedAttributionTargets } = await retrieveChiefTurnMemory({
-      question, caller, kbMaxSens, baseCtx, citations, citedTrustTags,
+      question, caller, kbMaxSens, baseCtx, focus: chiefFocus(spec), citations, citedTrustTags,
+      ownerQuerySession: baseCtx.origin === 'owner_local' && baseCtx.summarizingWakeup === undefined ? sessionId : undefined,
       citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordTurnTaint,
-      fastPath: preliminaryIntent.mode === 'fast_path',
+      fastPath: preliminaryIntent.mode === 'fast_path' || !isSensitivityPermitted(originalSensitivity, kbMaxSens),
     })
 
     const toolRegistry = baseCtx.toolRegistry ?? params.toolRegistry ?? new ToolRegistry()
@@ -178,8 +225,7 @@ export class TurnContextStage {
     })
 
     const { skillIndexBlock, subagentsIndexBlock } = resolvedTools
-    const turnTools = baseCtx.summarizingWakeup ? [] : resolvedTools.turnTools
-    const turnToolSpecs = baseCtx.summarizingWakeup ? [] : resolvedTools.turnToolSpecs
+    const candidateTools = baseCtx.summarizingWakeup || dispatch.kind === 'acp' ? [] : resolvedTools.turnTools
     const workspaceSensor = baseCtx.workspaceSensor ?? params.workspaceSensor ?? baseCtx.store.context.services.workspaceSensor
     const workspaceContextText = formatWorkspaceSensorContext(workspaceSensor, baseCtx.owner)
     const perceptionBridge = baseCtx.perceptionBridge ?? baseCtx.store.context.services.perceptionBridge
@@ -198,7 +244,7 @@ export class TurnContextStage {
         : baseCtx.workspaceRoot ? `repo:${baseCtx.workspaceRoot}` : 'owner')
     const evolutionService = baseCtx.evolutionService ?? baseCtx.store.context.services.evolutionService
     const candidateScopes = [...new Set([evolutionScopeKey, 'owner', 'global', ...(baseCtx.appliesTo ?? [])].filter(Boolean))]
-    const rawCandidateRules = candidateScopes.flatMap((scope) => [
+    const rawCandidateRules = noBrain ? [] : candidateScopes.flatMap((scope) => [
       ...(evolutionService?.listApplicableRules(baseCtx.owner, scope) ?? []),
       ...(evolutionService?.listApplicableContextRules(baseCtx.owner, scope) ?? []),
     ])
@@ -213,6 +259,7 @@ export class TurnContextStage {
       return caller !== 'external' || rule.sourceKind !== 'disclosure_rule'
     })
     if (safeEvoRules.some(rule => isPrivateMemoryScope(rule.scopeKey))) recordTurnTaint('l4', ['memory:private'])
+    enforceCeiling()
     const appliedRuleIds = safeEvoRules.map(r => r.ruleId)
     const injectedEvolutionRules = safeEvoRules
       .filter(r => r.status === 'active' || r.status === 'probation')
@@ -229,19 +276,22 @@ export class TurnContextStage {
     const rawTriage = baseCtx.triageModel ?? params.triageModel
     const isTriageFirstParty = rawTriage
       ? isFirstPartyDreamModel({
-          model: typeof (rawTriage as { model?: unknown }).model === 'string'
-            ? (rawTriage as { model: string }).model
-            : 'external/triage',
+          model: rawTriage.model,
           turn: 'turn' in rawTriage ? rawTriage.turn : params.model.turn,
-          firstParty: (rawTriage as { firstParty?: boolean }).firstParty,
+          firstParty: 'firstParty' in rawTriage && typeof rawTriage.firstParty === 'boolean'
+            ? rawTriage.firstParty : undefined,
         }, baseCtx.store.context.packRegistry.allFirstPartyModelPrefixes())
       : false
-    const intentClassification = baseCtx.summarizingWakeup ? {
-      mode: 'fast_path' as const, confidence: 1, reason: 'Summarize completed child work',
+    // A tool ceiling limits what the Chief may retrieve. It must never lower
+    // the sensitivity of the owner's original text sent to a planning model.
+    const decisionSensitivity = maxSensitivityLevel(turnSensitivity, input.sensitivity ?? 'normal')
+    const permittedTriage = isTriageFirstParty || decisionSensitivity === 'normal' ? rawTriage : undefined
+    const intentClassification: ChiefIntentClassification = baseCtx.summarizingWakeup ? {
+      status: 'planned', mode: 'fast_path', confidence: 1, reason: 'Summarize completed child work',
       signals: [], requiresVerification: false, suggestedSubagentCount: 0,
     } : await this.intentRouter.classifyAsync(
-      { question, caller, toolNames: turnTools.map(t => t.name) },
-      { triageModel: rawTriage, sensitivity: turnSensitivity, firstParty: isTriageFirstParty },
+      { question, caller, toolNames: candidateTools.map(t => t.name) },
+      { triageModel: rawTriage, sensitivity: decisionSensitivity, firstParty: isTriageFirstParty, session: sessionId, signal: input.abortSignal },
     )
     const harnessPlan = this.intentRouter.recommendHarnessPlan(intentClassification)
 
@@ -250,16 +300,21 @@ export class TurnContextStage {
     const explicitHarness = (baseCtx.harness as HarnessFacade | undefined) ?? params.harness
     const hasLiveHarnessBackend = Boolean(explicitHarness?.hasExecutionBackend())
     const harness = explicitHarness ?? new HarnessFacade({
-      store: durableStore, bootEpoch, modelPort: params.model, policyGate, hookBus, toolRegistry, nowMs: params.now,
+      store: durableStore, bootEpoch, modelPort, policyGate, hookBus, toolRegistry, nowMs: params.now,
     })
+    if (dispatch.kind === 'acp' && harness.resolveRuntimeAdapter(dispatch.spec.runtimeId)?.id !== dispatch.spec.runtimeId) {
+      throw new ChiefSpecError(409, 'Chief ACP agent is not registered on this host')
+    }
 
+    if (revision !== undefined && mainRevision(durableStore, owner) !== revision) {
+      throw new ChiefSpecError(409, 'Chief settings changed. Retry the question')
+    }
     if (existingSession) {
       if (turnTaintTags.size > 0) durableStore.addSessionTaint(sessionId, [...turnTaintTags], startedAt)
       if (turnSensitivity === 'l4' && existingSession.maxSensitivity !== 'l4') {
         durableStore.updateSession(sessionId, { maxSensitivity: 'l4' }, startedAt)
       }
     } else {
-      if (!runId) runId = `chief_run_${sessionId}`
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
           runId, owner: baseCtx.owner, title: `Chief: ${question.slice(0, 80) || 'ask'}`,
@@ -267,21 +322,29 @@ export class TurnContextStage {
         })
       }
       durableStore.createSession({
-        sessionId, runId, parentSessionId: null, depth: 0, kind: 'chief', runtimeId: 'internal',
-        model: effectiveModel, role: 'chief', workspaceMode: 'inherit', cwd: process.cwd(),
-        sandboxTier: 'seatbelt_rw', bootEpoch, taintTags: [...turnTaintTags],
+        sessionId, runId, parentSessionId: null, depth: 0, kind: 'chief', agentSpecId: spec?.specId,
+        runtimeId: dispatch.kind === 'acp' ? dispatch.spec.runtimeId : 'internal',
+        model: effectiveModel, role: 'chief', workspaceMode: spec?.workspaceMode ?? 'inherit',
+        cwd: spec?.defaultCwd ?? baseCtx.workspaceRoot ?? process.cwd(),
+        sandboxTier: spec?.sandboxTier ?? 'seatbelt_rw', autonomy: spec?.autonomy,
+        providerCeiling: spec ? providerCeiling : undefined, bootEpoch, taintTags: [...turnTaintTags],
         maxSensitivity: turnSensitivity, budgetTokens: maxTotalTokens, state: 'running', hasLiveExec: true, nowMs: startedAt,
-      })
+      }, spec)
     }
 
-    const instructions = this.contextAssembler.assemble({
+    const session = durableStore.getSession(sessionId)
+    const allowed = harness.resolveSessionAllowedTools(session, candidateTools.map(t => t.name))
+    const turnTools = candidateTools.filter(t => allowed.has(t.name))
+    const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
+    const assembled = this.contextAssembler.assemble({
       question,
       toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock, rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,
       workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: new Date(startedAt).toISOString(),
     }).fullInstructions
+    const instructions = [spec?.systemPrompt?.trim(), assembled].filter(Boolean).join('\n\n')
     const lcmModelPort: ChatModelPort | undefined = rawTriage && 'turn' in rawTriage ? rawTriage : undefined
-    const lcm = new LcmContextManager({ store: durableStore, sessionId, modelPort: lcmModelPort ?? params.model, threshold70: 0.70, now: params.now })
+    const lcm = new LcmContextManager({ store: durableStore, sessionId, modelPort: lcmModelPort ?? modelPort, threshold70: 0.70, now: params.now })
 
     const resolvedCtx = buildChiefTurnContext({
       baseCtx: baseCtx.injectedEvolutionRules !== undefined ? baseCtx : { ...baseCtx, injectedEvolutionRules },
@@ -291,13 +354,19 @@ export class TurnContextStage {
       getTurnSensitivity: () => turnSensitivity, recordTurnTaint,
     })
     registerChiefToolsInRegistry(toolRegistry, turnTools, () => resolvedCtx)
+    if (requestId) {
+      durableStore.upsertDurableRequest({
+        owner, scope: 'chief_ask', requestId, status: 'in_flight', bootEpoch, sessionId, nowMs: startedAt,
+        ...(input.mainConversation && { mainQuestion: question }),
+      })
+    }
 
     return {
       state: {
         question, requestId, bootEpoch, sessionId, runId, shouldResume, startedAt,
         stageTimingMs: Number((performance.now() - tPerf0).toFixed(3)),
-        maxTurns, timeoutMs, maxTotalTokens, maxToolChars, effectiveModel, caller, isFirstPartyModel,
-        ...(rawTriage ? { triageModel: rawTriage } : {}),
+        maxTurns, timeoutMs, maxTotalTokens, maxToolChars, effectiveModel, dispatch, caller, isFirstPartyModel,
+        ...(permittedTriage ? { triageModel: permittedTriage } : {}),
         isTriageFirstParty,
         hasLiveHarnessBackend,
         durableStore, harness, policyGate, hookBus, toolRegistry, lcm, intentClassification, harnessPlan,

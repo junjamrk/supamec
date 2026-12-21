@@ -51,6 +51,9 @@ export class ProjectDocuments {
           this.documents.has(doc.claimId)) throw Error('Invalid or duplicate project document binding')
       this.documents.set(doc.claimId,doc)
     }
+    if (this.documents.size || store.personal.knowledge.documentIds(owner).length) {
+      store.personal.knowledge.permitsDocument = this.permits
+    }
   }
   permits = (claim:Claim) => {
     const registered=this.store.personal.knowledge.document(claim.id)

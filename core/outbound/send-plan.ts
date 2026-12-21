@@ -105,13 +105,18 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
   if (input.memoryTrustTags?.some(tag => UNVERIFIED_TRUST_TAGS.has(tag))) capAt('ask', 'unverified_memory_trust')
   if (input.breakerAllowed === false) capAt('ask', 'stream_breaker_blocked')
 
+  const allowRisk = input.allowRiskAutoSend ?? false
+  const routerDefaults = input.channelRouter?.getDefaults()
+  if (input.channel && !allowRisk && (input.channelRouter?.getChannelConfig(input.channel)?.isRiskChannel ||
+      input.channel === (input.riskAutoChannel ?? routerDefaults?.riskAutoChannel ?? 'auto_risk'))) {
+    capAt('ask', 'risk_auto_send_disabled')
+  }
+
   const downgradeMeta =
     downgradedFrom !== undefined && downgradedReason !== undefined
       ? { downgradedFrom, downgradedReason }
       : {}
 
-  const allowRisk = input.allowRiskAutoSend ?? false
-  const routerDefaults = input.channelRouter?.getDefaults()
   const resolved = input.channelRouter
     ? input.channelRouter.resolveChannelForMode({
         ...(input.channel !== undefined ? { requestedChannel: input.channel } : {}),
@@ -131,7 +136,7 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
   const channelCfg = resolved.config
   const isRisk =
     channelCfg?.isRiskChannel
-    ?? (allowRisk && isAutoLevel(effective) && !input.channel)
+    ?? (resolvedChannel === (input.riskAutoChannel ?? routerDefaults?.riskAutoChannel ?? 'auto_risk'))
 
   if (isAutoLevel(effective)) {
     const undoWindowMeta = effective === 'auto_undo' ? { undoWindowMs: AUTO_UNDO_WINDOW_MS } : {}

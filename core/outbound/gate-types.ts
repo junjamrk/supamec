@@ -47,12 +47,23 @@ export type KnowledgeRevisionProvider = (
   intent: OutboundIntentRecord,
 ) => KnowledgeRevisionSnapshot | null | Promise<KnowledgeRevisionSnapshot | null>
 
+/** Returned after remote checks. Run the local check inside the submission transaction. */
+export type SessionPermit = false | (() => boolean)
+/** `settings` rechecks only the owner's settings (level, mute, matrix), with no source reads. */
+export type SessionCheck = 'approve' | 'auto' | 'settings'
+/** A settings change holds the pending automatic sends it no longer allows; `failed` ones still cannot send. */
+export interface AutoUndoRecheck {
+  held: string[]
+  failed: { id: string; error: string }[]
+}
+
 export interface OutboundGateDeps {
   store: OutboundStore
   connector: OutboundConnector
   clock: Clock
   breaker: AutoSendBreaker
   drafts?: DraftRepository
+  sessionAllowed?: (intent: OutboundIntentRecord, mode: SessionCheck) => SessionPermit | Promise<SessionPermit>
   snapshotProvider?: SnapshotProvider
   contextRevProvider?: ContextRevProvider
   knowledgeRevisionProvider?: KnowledgeRevisionProvider
@@ -110,6 +121,7 @@ export interface CreateDraftInput {
   audience: readonly Ref[]
   grantVersion: string
   provenance?: readonly ProvenanceItem[]
+  sourceReply?: OutboundIntentRecord['sourceReply']
   actionKind?: OutboundActionKind
   contextScopeKey?: string
   contextRev?: number
@@ -121,13 +133,20 @@ export interface CreateDraftInput {
   contactRef?: string
   category?: string
   isChildSession?: boolean
+  /** Trusted source delivery only. Null follows the matrix, omission keeps the ordinary draft policy. */
+  sessionLevel?: AutonomyLevel | null
   /** Ask for less than the configured level (never more). */
   requestedLevel?: AutonomyLevel
   memoryTrustTags?: readonly string[]
   hasMentionAll?: boolean
   requestedJitterMs?: number
   inboundMessageId?: string
+  inboundModel?: string
   inboundReplyTo?: string
+  /** Earlier messages this reply also answers (quoted parent, unanswered burst). Scored for red lines only. */
+  inboundContext?: readonly { id: string; text: string }[]
+  /** The answered messages hold words no participant typed, or more than was scored. Caps the session level at ask. */
+  untrustedInput?: boolean
   inboundAuthorKind?: 'human' | 'bot' | 'agent'
   inboundIsSelf?: boolean
   inboundText?: string
@@ -153,6 +172,8 @@ export interface ExecuteAutoUndoResult {
   executed: boolean
   reason?: string
   remainingMs?: number
+  /** Why the sweep could not settle this card; it was held at ask. */
+  error?: unknown
   intent: OutboundIntentRecord
 }
 

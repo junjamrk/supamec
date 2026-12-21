@@ -49,7 +49,7 @@ async function releaseAll(releases: readonly Release[], uninstall: boolean): Pro
 
 function requiresRestart(pack?: ScenarioPack): boolean {
   return Boolean(pack && (pack.observations?.length || pack.connectors?.length || pack.capabilities?.length || pack.createRuntimeConnectors ||
-    pack.createVoiceService || pack.policyDefaults || pack.firstPartyModelPrefixes?.length || pack.sensitiveEnvPatterns?.length ||
+    pack.createVoiceService || pack.createPeopleDirectory || pack.policyDefaults || pack.firstPartyModelPrefixes?.length || pack.sensitiveEnvPatterns?.length ||
     pack.sensitiveAppNames?.length || pack.perceptionVocabulary || pack.imAppPatterns?.length || pack.urgentCategories?.length || pack.domainContractKeywords?.length ||
     pack.packAuthorizedDomains?.length || pack.recognizers?.length || pack.cardHandlers?.length))
 }

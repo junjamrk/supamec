@@ -1,3 +1,4 @@
+import { programStatusSchema } from '../../runtime/programs.ts'
 import { z } from 'zod'
 import { defineRoute, sseEvents } from '../contract.ts'
 import {
@@ -113,9 +114,29 @@ const computerProvider = z.object({
   supportsWritableRoots: z.boolean(),
 })
 
+const program = programStatusSchema.extend({
+  specId: z.string().optional(), hidden: z.boolean(), edited: z.boolean(),
+})
+const programList = z.object({ programs: z.array(program) })
+
+export const listPrograms = defineRoute({
+  method: 'GET', path: '/api/runtimes/programs', summary: 'Cached program availability and assistant visibility for the owner.',
+  response: programList,
+})
+export const refreshPrograms = defineRoute({
+  method: 'POST', path: '/api/runtimes/programs', summary: 'Rescan installed programs and update the assistant roster.',
+  response: programList,
+})
+export const setProgramVisibility = defineRoute({
+  method: 'PATCH', path: '/api/runtimes/programs', summary: 'Show or hide a program assistant in the Dock.',
+  body: z.object({ id: z.string().min(1), hidden: z.boolean() }).strict(),
+  response: programList,
+})
+
 export const probeRuntimes = defineRoute({
   method: 'GET', path: '/api/runtimes/probe', summary: 'Availability, canary result and capabilities of every registered runtime, plus the sandbox providers.',
   response: z.object({
+    programs: z.array(program),
     runtimes: z.record(z.object({
       available: z.boolean().optional(),
       version: z.string().optional(),

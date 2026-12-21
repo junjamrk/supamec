@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { type Block, type Change, formatRef, type Ref } from '../../core/sdk/index.ts'
 import type { TelegramEntity, TelegramMedia, TelegramMessage } from './api.ts'
 
@@ -69,19 +70,26 @@ function threading(m: TelegramMessage, ctx: TelegramContext): Pick<Change, 'thre
 /** A message as stored now. An edited message also yields its latest revision. */
 export function normalizeTelegramMessage(m: TelegramMessage, ctx: TelegramContext): Change[] {
   const blocks: Block[] = []
-  if (m.service) blocks.push({ type: 'system', text: m.service })
-  if (m.text.trim()) blocks.push({ type: 'text', spans: telegramSpans(m.text, m.entities, ctx) })
-  if (m.media) blocks.push(mediaBlock(m.media, ctx))
   const id = telegramMessageRef(ctx, m.peer, m.id)
+  if (m.service) blocks.push({ type: 'system', text: m.service })
+  // A copied excerpt can differ from the current parent. The message itself carries this quote,
+  // including forwards without an accessible original message ID.
+  if (m.replyTo?.quoteText !== undefined) blocks.push({ type: 'quote', ref: id, text: m.replyTo.quoteText })
+  if (m.forwarded) blocks.push({ type: 'quote', ref: id, text: m.text })
+  else if (m.text.trim()) blocks.push({ type: 'text', spans: telegramSpans(m.text, m.entities, ctx) })
+  if (m.media) blocks.push(mediaBlock(m.media, ctx))
   const common = {
     stream: telegramRef(ctx, 'conversation', m.peer), author: telegramRef(ctx, 'participant', m.sender),
     isSelf: m.out || m.sender === ctx.selfId, authorKind: m.senderBot ? 'bot' as const : 'human' as const,
     content: { blocks }, raw: m, ...threading(m, ctx),
   }
-  const created: Change = { ...common, id, kind: 'message.created', occurredAt: iso(m.date) }
-  if (!m.editDate || m.editDate <= m.date) return [created]
-  return [created, { ...common, id: telegramRef(ctx, 'message', m.peer + '/' + m.id + '@' + m.editDate), kind: 'message.edited',
-    target: id, rev: String(m.editDate), occurredAt: iso(m.editDate) }]
+  const created: Change = { ...common, id, kind: 'message.created', occurredAt: iso(m.date), cursor: JSON.stringify([m.peer, m.id, id]) }
+  if (!m.editDate) return [created]
+  // Telegram stamps edits to the second, so an edit in the same second as the send or as another edit is told
+  // apart by its content.
+  const rev = m.editDate + '.' + createHash('sha256').update(JSON.stringify(blocks)).digest('hex').slice(0, 12)
+  return [created, { ...common, id: telegramRef(ctx, 'message', m.peer + '/' + m.id + '@' + rev), kind: 'message.edited',
+    target: id, rev, occurredAt: iso(m.editDate) }]
 }
 
 export function telegramDeletion(ctx: TelegramContext, peer: string, id: number, author: string, at: string): Change {

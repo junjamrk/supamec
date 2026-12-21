@@ -3,7 +3,7 @@ import type { CardRouter, CardRouteOutcome } from '../derive/card-router.ts'
 import type { AmbientBatchEvaluationResult, AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { StreamDisentangler } from './ingest/disentangler.ts'
 import type { ChatPerceptionEvent, PerceptionEvent, ReleaseBoundaryKind,
-  SituationRecord, StructuredModelPort, WorkflowStateKind } from './types.ts'
+  SituationRecord, WorkflowStateKind } from './types.ts'
 import type { PerceptionEngine } from './engine.ts'
 import { urgentLoopsFrom, type UrgentLoop } from './urgent-loops.ts'
 
@@ -15,15 +15,16 @@ export interface SourceFrame {
   grant?: { connector: string; member: string; version: string }
   listening?: string
   cards?: CardRouter
+  sessionManaged?: boolean
   ambient: AmbientEngagement
   cardOutcome?: CardRouteOutcome
   ambientOutcome?: AmbientBatchEvaluationResult
 }
 
-function recognize(frame: SourceFrame, suppressed: boolean) {
+function recognize(frame: SourceFrame) {
   const { row, ambient, owner, receivedAt: nowMs } = frame
   const card = frame.cards?.recognize(row)
-  if (row.isSelf || row.kind !== 'message.created' || suppressed ||
+  if (frame.sessionManaged || row.isSelf || row.kind !== 'message.created' ||
       !ambient.shouldObserveRoom(owner, row.stream, frame.listening)) return { card, observed: false }
 
   if (frame.listening === 'every_message' && ambient.getStreamPolicy(owner, row.stream).rawGroupPolicy === 'inherit') {
@@ -44,9 +45,7 @@ function recognize(frame: SourceFrame, suppressed: boolean) {
 async function preparePerceptionEvent(event: PerceptionEvent, threads: StreamDisentangler, frame?: SourceFrame) {
   const segment = event.kind === 'chat' ? threads.ingestChat(event) : undefined
   if (!frame) return segment
-  const suppressed = frame.row.authorKind === 'human' &&
-    (segment?.disposition === 'phatic_folded' || segment?.disposition === 'noise_dropped')
-  const { card, observed } = recognize(frame, suppressed)
+  const { card, observed } = recognize(frame)
   if (observed) {
     frame.ambientOutcome = await frame.ambient.evaluateRoom(frame.owner, frame.row.stream, { nowMs: frame.receivedAt })
   }
@@ -66,7 +65,6 @@ export interface IngestResult {
 export interface IngestOptions {
   sourceFrame?: SourceFrame
   immediateFlush?: boolean
-  skipModel?: boolean
   runSyncCommit?: <T>(fn: () => T) => T
   afterSyncCommit?: (res: IngestResult) => void
 }
@@ -75,18 +73,14 @@ type PipelineServices = Pick<PerceptionEngine, 'defaultOwner' | 'disentangler' |
 
 export class PerceptionPipeline {
   private readonly host: PipelineServices
-  private model?: StructuredModelPort
   private readonly rawChatById = new Map<string, ChatPerceptionEvent>()
   private readonly maxRawChatCacheSize: number
   private closed = false
 
-  constructor(host: PipelineServices, model?: StructuredModelPort, maxRawChatCacheSize = 2000) {
+  constructor(host: PipelineServices, maxRawChatCacheSize = 2000) {
     this.host = host
-    this.model = model
     this.maxRawChatCacheSize = Math.max(1, Math.floor(maxRawChatCacheSize))
   }
-
-  setModelPort(model?: StructuredModelPort): void { this.model = model }
 
   close(): void {
     this.closed = true
@@ -149,23 +143,22 @@ export class PerceptionPipeline {
     }
 
     const { workflowState, activePostMeetingId } = this.host.presence.getCurrentState(owner)
-    const activeModel = opts.skipModel ? undefined : this.model
 
     if (event.kind === 'chat') {
       if (!segment) throw new Error('Missing chat segment')
-      const warmEpisodes = opts.immediateFlush ? await this.host.disentangler.flushAll(activeModel, owner) : []
+      const warmEpisodes = opts.immediateFlush ? this.host.disentangler.flushAll(owner) : []
       const allEpisodes = [...segment.flushedEpisodes, ...warmEpisodes]
-      return await this.commitEpisodesSequentially(allEpisodes, activePostMeetingId, workflowState, activeModel, segment.disposition, syncWrap, opts.afterSyncCommit)
+      return await this.commitEpisodesSequentially(allEpisodes, activePostMeetingId, workflowState, segment.disposition, syncWrap, opts.afterSyncCommit)
     }
 
     if (event.kind === 'artifact') {
-      const preEpisodes = await this.host.disentangler.flushSettled(event.timestampMs, activeModel, owner)
-      const preRes = await this.commitEpisodesSequentially(preEpisodes, activePostMeetingId, workflowState, activeModel, 'artifact_assimilated', syncWrap)
+      const preEpisodes = this.host.disentangler.flushSettled(event.timestampMs, owner)
+      const preRes = await this.commitEpisodesSequentially(preEpisodes, activePostMeetingId, workflowState, 'artifact_assimilated', syncWrap)
       assimilatedSituations.push(...preRes.assimilatedSituations)
       urgentLoops.push(...preRes.urgentLoops)
 
-      const preparedArt = await this.host.graph.assimilateArtifact(event, activeModel)
       return syncWrap(() => {
+        const preparedArt = this.host.graph.assimilateArtifact(event)
         assimilatedSituations.push(preparedArt.situation)
         urgentLoops.push(...urgentLoopsFrom(preparedArt, event.timestampMs))
         const out: IngestResult = {
@@ -180,7 +173,7 @@ export class PerceptionPipeline {
     }
 
     const prior = this.host.graph.recordedMeeting(event)
-    const prepared = prior ? undefined : await this.host.graph.prepareMeeting(event, activeModel)
+    const prepared = prior ? undefined : this.host.graph.prepareMeeting(event)
     return syncWrap(() => {
       const recorded = prior ?? this.host.graph.recordedMeeting(event)
       if (recorded || !prepared) return {
@@ -229,10 +222,7 @@ export class PerceptionPipeline {
     }
   }
 
-  /**
-   * Tier 2 Warm Micro-Batch Flush: resolves pending ambiguous DLA+SC batches and assimilates
-   * sub-threads that went idle. Live conversations stay open so an episode is a whole exchange.
-   */
+  /** Flush buffered evidence at a source boundary or its idle deadline. */
   async flushWarmMicroBatch(
     owner = this.host.defaultOwner,
     opts: { nowMs?: number, runSyncCommit?: <T>(fn: () => T) => T; afterSyncCommit?: (res: IngestResult) => void } = {},
@@ -240,16 +230,15 @@ export class PerceptionPipeline {
     const syncWrap = opts.runSyncCommit ?? (<T>(fn: () => T) => fn())
     const { workflowState, activePostMeetingId } = this.host.presence.getCurrentState(owner)
     const episodes = opts.nowMs === undefined
-      ? await this.host.disentangler.flushAll(this.model, owner)
-      : await this.host.disentangler.flushSettled(opts.nowMs, this.model, owner)
-    return this.commitEpisodesSequentially(episodes, activePostMeetingId, workflowState, this.model, 'warm_flush', syncWrap, opts.afterSyncCommit)
+      ? this.host.disentangler.flushAll(owner)
+      : this.host.disentangler.flushSettled(opts.nowMs, owner)
+    return this.commitEpisodesSequentially(episodes, activePostMeetingId, workflowState, 'warm_flush', syncWrap, opts.afterSyncCommit)
   }
 
   private async commitEpisodesSequentially(
     episodes: readonly import('./types.ts').EpisodeRecord[],
     activePostMeetingId: string | null,
     workflowState: WorkflowStateKind,
-    model: StructuredModelPort | undefined,
     disposition: string,
     syncWrap: <T>(fn: () => T) => T,
     afterSyncCommit?: (res: IngestResult) => void,
@@ -268,10 +257,9 @@ export class PerceptionPipeline {
       const rawChats = ep.eventRefs
         .map((id) => this.takeRawChat(JSON.stringify([ep.owner, ep.accountId, ep.streamId, id])))
         .filter((x): x is ChatPerceptionEvent => x !== undefined)
-      const prepared = await this.host.graph.prepareEpisodeAssimilation(ep, {
+      const prepared = this.host.graph.prepareEpisodeAssimilation(ep, {
         rawChatEvents: rawChats,
         activePostMeetingId,
-        model,
       })
       const isLast = i === episodes.length - 1
       syncWrap(() => {

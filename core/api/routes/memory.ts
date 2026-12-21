@@ -1,10 +1,17 @@
+import { NoteRefusedError } from '../../knowledge/assistant-notes.ts'
+import { isSafeProfileField } from '../../knowledge/owner-profile.ts'
+import { sessionMemory } from '../../sessions/memory.ts'
 import { reply } from '../contract.ts'
 import type { ClaimPredicate } from '../../knowledge/claims-store.ts'
 import { formatDreamBriefSummary, type DreamPageConsolidation } from '../../knowledge/dream.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
+import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
+import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
   ApiError,
+  hasSessionToolPermission,
+  provenanceSchema,
   readJson,
   readJsonOptional,
   resolveRequestProvenance,
@@ -130,13 +137,15 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
   }
 
   if (resource === 'memory') {
+    const access = auth.sessionClaims && sessionMemory(deps.store.harness, auth.sessionClaims)
+    if (!auth.isOwnerToken && !access) throw new ApiError(403, 'Session has no brain access')
     const activeDualBrain = deps.memoryRouter?.dualBrain ?? deps.dualBrain
     if (path.length === 3 && req.method === 'GET') {
       const rawSec = url.searchParams.get('section')
       const section = rawSec && ['user', 'soul', 'memory', 'fact'].includes(rawSec)
         ? rawSec as 'user' | 'soul' | 'memory' | 'fact'
         : undefined
-      const project = url.searchParams.get('project') || undefined
+      const project = access?.projectSlug ?? (url.searchParams.get('project') || undefined)
       const includeReverted = url.searchParams.get('all') === '1'
       const items = deps.memoryRouter
         ? deps.memoryRouter.listCompatMemory(owner, {
@@ -147,7 +156,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             caller: auth.isOwnerToken ? 'owner' : 'external',
           })
         : deps.store.ownerMemory.listMemory(owner, { section, project, includeReverted })
-      const safeItems = auth.isOwnerToken
+      const safeItems = auth.isOwnerToken && !resolveRequestProvenance(req, auth).untrusted
         ? items
         : items.filter(item => !isL4Record(item) && (item as { brain?: string }).brain !== 'private')
       reply(res, listMemory, { items: safeItems })
@@ -157,30 +166,51 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       const parsed = writeMemory.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid memory payload')
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
+      const { section, project, key, value } = parsed.data
+      if (prov.untrusted) {
+        if (section === 'user' || section === 'soul') throw new ApiError(403, 'Only the local owner can change the private profile')
+        // Only a verified session names the assistant; its write stays in its own notes.
+        const specId = access ? access.focus.specId : undefined
+        const claims = auth.sessionClaims
+        if (!specId || !claims) throw new ApiError(403, 'Untrusted memory writes need an assistant session')
+        if (!deps.memoryRouter) throw new ApiError(503, 'Brain unavailable')
+        try {
+          const note = deps.memoryRouter.writeNote({
+            owner, specId, writerClearance: claims.maxSensitivity, section, project, key, value, at: nowMs,
+          })
+          reply(res, writeMemory, { applied: false, note: { specId, ...note } })
+        } catch (err) {
+          if (err instanceof NoteRefusedError) throw new ApiError(err.reason === 'writer_clearance' ? 403 : 422, err.reason)
+          if (err instanceof MemfsPreCommitError || err instanceof DocumentConversionError) throw new ApiError(422, 'secret')
+          throw err
+        }
+        return true
+      }
+      // Trusted provenance only comes with the owner token, so this is the local owner.
+      const profile = section === 'user' || section === 'soul'
+      if (profile && !isSafeProfileField(project ?? 'global', key, value)) {
+        throw new ApiError(400, 'Invalid private profile field')
+      }
       const writeInput = {
-        owner,
-        section: parsed.data.section,
-        project: parsed.data.project,
-        key: parsed.data.key,
-        value: parsed.data.value,
-        reason: parsed.data.reason ?? (
-          prov.origin !== 'owner_local'
-            ? `来自 ${prov.sourceLabel} 的记忆提议（经反注入隔离，需本人确认后生效）`
-            : undefined
-        ),
+        owner, section, project, key, value,
+        reason: parsed.data.reason,
         sourceRef: parsed.data.sourceRef ?? prov.sourceRef ?? `${prov.sourceLabel}:http`,
-        origin: prov.origin,
+        origin: 'owner_local' as const,
         at: nowMs,
       }
       const resWrite = deps.memoryRouter
         ? deps.memoryRouter.writeCompatMemory(writeInput)
         : deps.store.ownerMemory.writeMemory(writeInput)
-      if (prov.origin === 'owner_local') {
+      // The router and the perception graph share ClaimsStore. Registering the same observation
+      // twice would reinforce it twice and would turn a fact into a second, unrelated decision.
+      if (!profile && !deps.memoryRouter) {
         await (deps.perceptionBridge ?? deps.store.context.services.perceptionBridge)?.registerOwnerVerified({
           owner,
-          brain: writeInput.section === 'soul' || writeInput.section === 'user' ? 'private' : 'work',
+          brain: 'work',
           kind: 'memory',
-          subjectId: writeInput.project ?? writeInput.section,
+          predicate: section === 'fact' ? 'invariant' : 'decision',
+          // The project the store recorded (global when the write named none), so both describe one claim.
+          subjectId: resWrite.record.project,
           topicKey: writeInput.key,
           value: writeInput.value,
           sourceRef: writeInput.sourceRef,
@@ -191,6 +221,9 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       return true
     }
     if (path.length === 4 && path[3] === 'search') {
+      if (!hasSessionToolPermission(auth, ['memory_search', 'query_kb', 'query_knowledge_base'])) {
+        throw new ApiError(403, 'Session lacks knowledge search permission')
+      }
       if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const query = (url.searchParams.get('q') ?? url.searchParams.get('query') ?? '').trim()
       const limitRaw = Number(url.searchParams.get('limit') ?? 10)
@@ -205,6 +238,8 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         const retrieved = await deps.memoryRouter.retrieve({
           owner,
           query,
+          focus: access?.focus,
+          appliesTo: access?.projectSlug ? [access.projectSlug] : undefined,
           caller,
           maxSensitivity,
           ...(brains ? { brains } : {}),
@@ -486,6 +521,13 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
     if (path.length === 5 && path[4] === 'undo' && path[3]) {
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+      const body = await readJsonOptional(req)
+      const provenance = provenanceSchema.optional().safeParse(
+        body && typeof body === 'object' && 'provenance' in body ? body.provenance : undefined,
+      )
+      if (!provenance.success || resolveRequestProvenance(req, auth, provenance.data).untrusted) {
+        throw new ApiError(403, 'Only the local owner can undo memory changes')
+      }
       const record = deps.memoryRouter
         ? deps.memoryRouter.undoCompatMemory(owner, path[3], nowMs)
         : deps.store.ownerMemory.undoMemory(owner, path[3], nowMs)

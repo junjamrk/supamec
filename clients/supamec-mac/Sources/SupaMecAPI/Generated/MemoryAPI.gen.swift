@@ -86,7 +86,7 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "memory", memoryId, "undo"])
   }
 
-  /// Writes a memory entry, or files it for review when the provenance is not the owner.
+  /// Writes the owner's memory entry. A verified assistant session's write becomes that assistant's own note.
   /// `POST /api/memory`
   public static func writeMemory(_ body: WriteMemoryBody) -> CoreRequest<WriteMemoryResponse> {
     CoreRequest(method: .post, path: ["api", "memory"], body: body)

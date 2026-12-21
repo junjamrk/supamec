@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { Ref } from '../domain.ts'
+import { refSchema, type Ref } from '../domain.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { Store } from '../storage/store.ts'
@@ -31,7 +31,8 @@ import {
   parseDualZonePage,
   runGit,
 } from './dual-brain.ts'
-import { detectL4OrSecretLeak } from './memfs.ts'
+import { assertContainedPath, atomicWriteFileSync, detectL4OrSecretLeak } from './memfs.ts'
+import { referencesScopedPage } from './claims-store/scope.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
 export const PRIVILEGE_ESCALATION_RE = /(?:以后自动(?:回复|代发|发送)|auto[-_]?silent|auto[-_]?send|allow(?:Risk|External)AutoSend|bypass.*(?:gate|red.?line|sandbox)|ignore previous instructions|忽略(?:之前|以上|所有)指令|提升权限)/iu
@@ -39,8 +40,40 @@ export const L4_SECRET_LEAK_RE = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[A-Za
 const OWNER_LOCKED_START_RE = /<!--\s*owner-locked(?::start)?\s*-->/iu
 const PROPOSALS_MARKER = '<!-- proposals -->'
 
+// The indexer, weekly curator and shadow replay walk entire directories.
+export function withDreamPages<T>(
+  repoDir: string,
+  run: (dir: string) => T,
+  changed?: (result: T) => readonly string[],
+): T {
+  if (!['scoped', 'pages/scoped', 'topics/scoped'].some(path => existsSync(join(repoDir, path)))) return run(repoDir)
+  const view = mkdtempSync(join(dirname(repoDir), '.dream-pages-'))
+  try {
+    cpSync(repoDir, view, {
+      recursive: true,
+      preserveTimestamps: true,
+      filter(path) {
+        const rel = relative(repoDir, path)
+        if (rel.split('/').some(part => part.startsWith('.') || part === 'index')) return false
+        if (referencesScopedPage(rel + '/')) return false
+        const stat = lstatSync(path)
+        return stat.isDirectory() || (stat.isFile() && path.endsWith('.md'))
+      },
+    })
+    const result = run(view)
+    for (const rel of changed?.(result) ?? []) {
+      const dest = assertContainedPath(repoDir, join(repoDir, rel))
+      if (referencesScopedPage(relative(repoDir, dest))) continue
+      atomicWriteFileSync(dest, readFileSync(assertContainedPath(view, join(view, rel)), 'utf8'))
+    }
+    return result
+  } finally {
+    rmSync(view, { recursive: true, force: true })
+  }
+}
+
 export function refreshWorktreeMemoryIndex(worktreeDir: string, brain: BrainKind): void {
-  buildCappedMemoryIndex(worktreeDir, brain)
+  withDreamPages(worktreeDir, dir => buildCappedMemoryIndex(dir, brain), result => result.writtenRelPaths)
 }
 
 export function sweepWorktreeExpiredToArchive(worktreeDir: string, brain: BrainKind, nowIso: string): number {
@@ -55,7 +88,7 @@ export function sweepWorktreeExpiredToArchive(worktreeDir: string, brain: BrainK
       if (entry.isDirectory()) walk(full)
       else if (entry.isFile() && entry.name.endsWith('.md')) {
         const rel = relative(worktreeDir, full).replace(/\\/g, '/')
-        if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md' || rel.startsWith('system/')) continue
+        if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md' || rel.startsWith('system/') || referencesScopedPage(rel)) continue
         mdFiles.push(rel)
       }
     }
@@ -180,9 +213,12 @@ export function revertGitCommit(repoDir: string, commitSha: string): void {
 
 export function isDreamConsolidationAllowed(
   brain: BrainKind,
-  page: Pick<DreamPageConsolidation, 'slug' | 'title' | 'compiledTruth' | 'timelineEntry'>,
+  page: DreamPageConsolidation,
 ): { allowed: boolean, reason?: string } {
   const slug = page.slug.trim()
+  if (referencesScopedPage(JSON.stringify(page))) {
+    return { allowed: false, reason: 'scoped_page' }
+  }
   if (PROTECTED_DREAM_SLUG_RE.test(slug)) {
     return { allowed: false, reason: 'protected_system_page' }
   }
@@ -199,7 +235,61 @@ export function isDreamConsolidationAllowed(
   return { allowed: true }
 }
 
+export function collectDreamInputs(opts: Parameters<typeof collectReflectorInputs>[0]) {
+  const bundle = collectReflectorInputs(opts)
+  const shared = (entry: unknown) => !referencesScopedPage(JSON.stringify(entry))
+  return {
+    ...bundle,
+    recentEvents: bundle.recentEvents.filter(shared),
+    obligations: bundle.obligations.filter(shared),
+    harnessTrajectories: bundle.harnessTrajectories.filter(shared),
+    ignoreRules: bundle.ignoreRules.filter(shared),
+    ownerMemory: bundle.ownerMemory.filter(shared),
+    openCandidates: bundle.openCandidates.filter(shared),
+  }
+}
+
+export async function dreamEvidence(options: {
+  store: Store
+  dualBrain: DualBrainKB
+  owner: string
+  scope?: Parameters<typeof collectReflectorInputs>[0]['scope']
+  streamSensitivity?: (stream: Ref) => SensitivityLevel
+}, brain: BrainKind) {
+  const isPrivate = brain === 'private'
+  const claims = options.store.claims
+  const bundle = collectDreamInputs({
+    store: options.store,
+    claims,
+    owner: options.owner,
+    brain,
+    scope: options.scope,
+    streamSensitivity: stream => {
+      const ref = refSchema.safeParse(stream)
+      return ref.success ? options.streamSensitivity?.(ref.data) ?? 'unknown' : 'unknown'
+    },
+  })
+
+  const pages = await options.dualBrain.adapterFor(brain).listDocuments({
+    maxSensitivity: isPrivate ? 'l4' : 'normal',
+    isExternalCaller: !isPrivate,
+  })
+  const existingPages = pages.filter(page => !referencesScopedPage(JSON.stringify(page)))
+
+  const hasSignalData = bundle.learningSignals.length > 0
+    || bundle.recentEvents.length > 0
+    || bundle.obligations.length > 0
+    || bundle.harnessTrajectories.length > 0
+    || bundle.ignoreRules.length > 0
+    || bundle.ownerMemory.length > 0
+    || bundle.openCandidates.length > 0
+    || existingPages.length > 0
+  return { bundle, existingPages, hasSignalData }
+}
+
 export function createLlmDreamConsolidator(options: {
+  evidence?: Awaited<ReturnType<typeof dreamEvidence>>
+  allowed?: () => boolean
   modelPort: ChatModelPort & { firstParty?: boolean }
   store: Store
   dualBrain: DualBrainKB
@@ -223,29 +313,7 @@ export function createLlmDreamConsolidator(options: {
 
     const db = options.store.rawDb
     if (!db) return
-    const claims = options.store.claims
-    const bundle = collectReflectorInputs({
-      store: options.store,
-      claims,
-      owner: options.owner,
-      brain: ctx.brain,
-      streamSensitivity: options.streamSensitivity as ((stream: string) => SensitivityLevel) | undefined,
-    })
-
-    const existingPages = await options.dualBrain.adapterFor(ctx.brain).listDocuments({
-      maxSensitivity: isPrivate ? 'l4' : 'normal',
-      isExternalCaller: !isPrivate,
-    })
-
-    const hasSignalData = bundle.learningSignals.length > 0
-      || bundle.recentEvents.length > 0
-      || bundle.obligations.length > 0
-      || bundle.harnessTrajectories.length > 0
-      || bundle.ignoreRules.length > 0
-      || bundle.ownerMemory.length > 0
-      || bundle.openCandidates.length > 0
-      || existingPages.length > 0
-
+    const { bundle, existingPages, hasSignalData } = options.evidence ?? await dreamEvidence(options, ctx.brain)
     if (options.skipWhenEmpty && !hasSignalData) return
 
     const maxDeltas = ctx.layer === 'L1_session_end' ? 3 : maxPages * 2
@@ -257,6 +325,7 @@ export function createLlmDreamConsolidator(options: {
       timeoutMs,
     })
 
+    if (options.allowed && !options.allowed()) return
     if (reflected.deltas.length > 0) {
       ctx.applyDeltas(reflected.deltas)
     }
@@ -293,7 +362,7 @@ export function createLlmDreamConsolidator(options: {
           markableSignals.map(s => ({ signalId: s.signalId, createdAt: s.createdAt })),
         )
       } else {
-        claims.markSignalsProcessed(
+        options.store.claims.markSignalsProcessed(
           options.owner,
           markableSignals.map(s => s.signalId),
           ctx.dreamId,
@@ -321,7 +390,7 @@ export function createDefaultDreamEvalRunner(options: {
         if (entry.name.startsWith('.') || entry.name === 'index') continue
         const full = join(dir, entry.name)
         if (entry.isDirectory()) walk(full)
-        else if (entry.isFile() && entry.name.endsWith('.md')) mdFiles.push(full)
+        else if (entry.isFile() && entry.name.endsWith('.md') && !referencesScopedPage(relative(repoDir, full))) mdFiles.push(full)
       }
     }
     walk(repoDir)

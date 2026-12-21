@@ -17,17 +17,12 @@ public final class HarnessCockpitStore: ObservableObject {
 
   @Published public var harnessRuns: [HarnessRun] = []
   @Published public var harnessSessions: [HarnessSession] = []
-  @Published public var harnessBoardMessages: [HarnessBoardMessage] = []
-  @Published public var harnessTasks: [HarnessTask] = []
 
   @Published public var sessionDiffs: [String: HarnessDiffResponse] = [:]
   @Published public var sessionDiffNotes: [String: [HarnessDiffNote]] = [:]
   @Published public var sessionTranscripts: [String: String] = [:]
   @Published public var sessionTranscriptItems: [String: [HarnessTranscriptItem]] = [:]
-  @Published public var sessionStreamingBuffers: [String: String] = [:]
-  @Published public var sessionReasoningBuffers: [String: String] = [:]
   @Published public var pendingApprovals: [HarnessApprovalEvent] = []
-  @Published public var harnessLiveEvents: [HarnessLiveEvent] = []
   @Published public var lastHarnessEventId: String?
 
   public let transport: CoreConnection
@@ -433,17 +428,6 @@ public final class HarnessCockpitStore: ObservableObject {
           harnessSessions = decoded
           foundSessions = true
         }
-        for key in ["boardMessages", "board_messages"] {
-          if let arr = obj[key], let arrData = try? JSONSerialization.data(withJSONObject: arr),
-             let decoded = try? decoder.decode([HarnessBoardMessage].self, from: arrData) {
-            harnessBoardMessages = decoded
-            break
-          }
-        }
-        if let arr = obj["tasks"], let arrData = try? JSONSerialization.data(withJSONObject: arr),
-           let decoded = try? decoder.decode([HarnessTask].self, from: arrData) {
-          harnessTasks = decoded
-        }
         if let arr = obj["specs"], let arrData = try? JSONSerialization.data(withJSONObject: arr),
            let decoded = try? decoder.decode([SuperAgentSpec].self, from: arrData) {
           specs = decoded
@@ -470,17 +454,6 @@ public final class HarnessCockpitStore: ObservableObject {
     if let arr = obj["sessions"], let arrData = try? JSONSerialization.data(withJSONObject: arr),
        let decoded = try? decoder.decode([HarnessSession].self, from: arrData) {
       harnessSessions = decoded
-    }
-    for key in ["boardMessages", "board_messages"] {
-      if let arr = obj[key], let arrData = try? JSONSerialization.data(withJSONObject: arr),
-         let decoded = try? decoder.decode([HarnessBoardMessage].self, from: arrData) {
-        harnessBoardMessages = decoded
-        break
-      }
-    }
-    if let arr = obj["tasks"], let arrData = try? JSONSerialization.data(withJSONObject: arr),
-       let decoded = try? decoder.decode([HarnessTask].self, from: arrData) {
-      harnessTasks = decoded
     }
   }
 

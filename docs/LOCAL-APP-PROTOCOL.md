@@ -1,6 +1,6 @@
 # 本地应用事件协议 v1
 
-在[应用市场](APP-MARKET.md)安装并启用一份 `supamec.app.v1` 清单。独立生产者可以用任意语言向本机 Core 提交一条 `observation.v1`，再凭业务对象和修订号查询同一条记录。无需 IM、Node SDK、数据库路径或所有者凭据。安装清单不会下载、启动或托管生产者程序。
+在[应用市场](APP-MARKET.md)安装并启用一份 `supamec.scenario.v1` 清单。独立生产者可以用任意语言向本机 Core 提交一条 `observation.v1`，再凭业务对象和修订号查询同一条记录。无需 IM、Node SDK、数据库路径或所有者凭据。安装清单不会下载、启动或托管生产者程序。
 
 ```text
 独立生产者 → 本机 publish → SQLite 事务提交 → 持久化回执
@@ -85,7 +85,7 @@ unset producer_token
 
 ## 可执行契约
 
-用 Node 24 和项目锁定依赖，从仓库根目录按需导出 JSON Schema Draft 7。独立程序只需读取导出的文件。清单直接由当前宿主定义生成，包含可选的 `workflow.capability`、`agents[].route` 和 `learning.autoBatchSize`。跨字段依赖、时间、字节预算和工作流权限仍以宿主校验为准。
+用 Node 24 和项目锁定依赖，从仓库根目录按需导出 JSON Schema Draft 7。独立程序只需读取导出的文件。清单直接由当前宿主定义生成，包含可选的 `workflow.capability`、`assistants[].route` 和 `learning.autoBatchSize`。跨字段依赖、时间、字节预算和工作流权限仍以宿主校验为准。
 
 ```sh
 node examples/local-app/schema.mjs manifest

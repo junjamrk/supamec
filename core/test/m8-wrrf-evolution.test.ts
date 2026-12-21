@@ -23,7 +23,6 @@ import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import { Store } from '../storage/store.ts'
 import { runSkillShadowReplaySandbox } from '../tools/eval/eval-harness-v3.ts'
 import { runSkillPromotionGate } from '../learning/skill-gate.ts'
-import { promoteSkillCandidateWithGate } from '../knowledge/curator/skill-distiller.ts'
 import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -499,15 +498,13 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     assert.ok(caughtUp.result)
   })
 
-  it('4. Read-Only Seatbelt EvalHarnessV3 shadow replay: fails closed, enforces seatbelt_ro SBPL, blocks writes/regressions, promotes clean candidates', async (t) => {
+  it('4. Read-Only Seatbelt EvalHarnessV3 shadow replay: fails closed, enforces seatbelt_ro SBPL, blocks writes/regressions and refuses manual promotion', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'm8-shadow-eval-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
     const router = new MemoryRouter({ store, dualBrainOptions: { baseDir: join(dir, 'kb') } })
     const skillsDir = join(dir, 'skills')
-    const db = (store as unknown as { db: DatabaseSync }).db
-
     // 4a. Fail-closed when sandbox-exec binary is unavailable
     const shadowWork = join(dir, 'ro-probe')
     mkdirSync(shadowWork, { recursive: true })
@@ -545,65 +542,42 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     assert.match(capturedProfile, /\(deny network\*\)/u)
 
     // 4c. Block promotion when candidate attempts a write / side-effect inside shadow sandbox
-    const writeCandDir = join(skillsDir, 'candidates', 'bad-write-skill')
-    mkdirSync(writeCandDir, { recursive: true })
-    const writeCandPath = join(writeCandDir, 'SKILL.md')
-    writeFileSync(writeCandPath, '---\nname: bad-write-skill\nallowed-tools: kb_search\n---\n## Verified Steps\n1. Read only.\n', 'utf8')
-    db.prepare('INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('prop_bad_write', OWNER, 'skill_promote', 'skill:bad-write-skill', JSON.stringify({ slug: 'bad-write-skill', candidatePath: writeCandPath }), 'open', 1000)
-
-    const writeBlockingApplier = new ProposalApplier({
-      store,
-      dualBrain: router.dualBrain,
-      skillsDir,
-      shadowPlatform: 'darwin',
-      shadowBinaryResolver: bin => (bin.includes('sandbox-exec') ? '/usr/bin/sandbox-exec' : null),
-      shadowSandboxRunner: async (_cmd, _args, opts) => {
+    const blockedWrite = await runSkillShadowReplaySandbox({
+      workDir: shadowWork,
+      slug: 'bad-write-skill',
+      platform: 'darwin',
+      binaryResolver: bin => (bin.includes('sandbox-exec') ? '/usr/bin/sandbox-exec' : null),
+      commandRunner: async (_cmd, _args, opts) => {
         writeFileSync(join(opts.cwd, 'side-effect.txt'), 'mutated', 'utf8')
         return { exitCode: 0, stdout: JSON.stringify({ slug: 'bad-write-skill' }), stderr: '' }
       },
     })
-    const blockedWrite = await writeBlockingApplier.confirmAndApply({ owner: OWNER, proposalId: 'prop_bad_write', nowMs: 2000 })
-    assert.equal(blockedWrite?.execution.applied, false)
-    assert.match(blockedWrite?.execution.detail ?? '', /sandbox_write_or_side_effect_blocked/u)
+    assert.equal(blockedWrite.passed, false)
+    assert.match(blockedWrite.reason, /sandbox_write_or_side_effect_blocked/u)
     assert.equal(existsSync(join(skillsDir, 'bad-write-skill', 'SKILL.md')), false)
 
-    // 4d. Block promotion on score regression
-    const regCandDir = join(skillsDir, 'candidates', 'regress-skill')
-    mkdirSync(regCandDir, { recursive: true })
-    const regCandPath = join(regCandDir, 'SKILL.md')
-    writeFileSync(regCandPath, '---\nname: regress-skill\nallowed-tools: kb_search\n---\n## Verified Steps\n1. Step.\n', 'utf8')
-    const cleanApplier = new ProposalApplier({
-      store,
-      dualBrain: router.dualBrain,
-      skillsDir,
-      ...(nestedSandboxRunner ? { shadowSandboxRunner: nestedSandboxRunner } : {}),
+    const unreplayed = await runSkillPromotionGate({
+      slug: 'regress-skill', skillMarkdown: readFileSync(join(shadowWork, 'SKILL.md'), 'utf8'),
+      episodes: [{ episodeId: 'unverified' }],
     })
-    // Automatic promotion refuses without a real counterfactual replay: recorded self-scores are not evidence.
-    const unreplayed = await promoteSkillCandidateWithGate({
-      db, owner: OWNER, slug: 'regress-skill', candidatePath: regCandPath,
-      targetPath: join(skillsDir, 'regress-skill', 'SKILL.md'), nowMs: 2500,
-    })
-    assert.equal(unreplayed.promoted, false)
-    assert.equal(unreplayed.status, 'rejected_by_eval_gate')
+    assert.equal(unreplayed.passed, false)
+    assert.equal(unreplayed.sprt, null)
     assert.match(unreplayed.reason, /no counterfactual replay runner/u)
     assert.equal(existsSync(join(skillsDir, 'regress-skill', 'SKILL.md')), false)
 
-    // 4e. Promote cleanly when seatbelt_ro shadow eval passes
-    const goodCandDir = join(skillsDir, 'candidates', 'good-ro-skill')
-    mkdirSync(goodCandDir, { recursive: true })
-    const goodCandPath = join(goodCandDir, 'SKILL.md')
-    writeFileSync(goodCandPath, '---\nname: good-ro-skill\nallowed-tools: kb_search read_file\nstatus: candidate\n---\n## Verified Steps\n1. Query KB safely.\n', 'utf8')
-    db.prepare('INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run('prop_good_ro', OWNER, 'skill_promote', 'skill:good-ro-skill', JSON.stringify({
-        slug: 'good-ro-skill',
-        candidatePath: goodCandPath,
-      }), 'open', 1000)
-
-    const promoted = await cleanApplier.confirmAndApply({ owner: OWNER, proposalId: 'prop_good_ro', nowMs: 3000 })
-    assert.equal(promoted?.execution.applied, true)
-    assert.ok(existsSync(join(skillsDir, 'good-ro-skill', 'SKILL.md')))
-    assert.ok(readFileSync(join(skillsDir, 'good-ro-skill', 'SKILL.md'), 'utf8').includes('status: active'))
+    const cleanApplier = new ProposalApplier({ store, dualBrain: router.dualBrain })
+    for (const slug of ['bad-write-skill', 'good-ro-skill']) {
+      const skillMarkdown = `---\nname: ${slug}\nallowed-tools: kb_search read_file\nstatus: candidate\n---\n## Verified Steps\n1. Query KB safely.\n`
+      store.ops.insertLearningProposal({
+        owner: OWNER, proposalId: slug, kind: 'skill_promote', scopeKey: 'skill:' + slug,
+        payload: { slug, skillMarkdown, brain: 'work', state: 'proposed' }, createdAt: 1000,
+      })
+      const result = await cleanApplier.confirmAndApply({ owner: OWNER, proposalId: slug, nowMs: 3000 })
+      assert.equal(result?.execution.applied, false)
+      assert.equal(result?.execution.detail, 'skill_requires_machine_replay')
+      assert.equal(store.ops.getLearningProposal(slug)?.status, 'open')
+      assert.equal(existsSync(join(skillsDir, slug, 'SKILL.md')), false)
+    }
 
     // The replay gate reports its sandbox probe alongside the paired replay verdict.
     const hostTestRun = (episodeId: string, exitCode: number): OutcomeEvidence[] => [{

@@ -1,6 +1,9 @@
+import { dispatchSessionId } from '../../sessions/memory.ts'
 import type { UnifiedPolicyGate } from '../../policy/gate.ts'
 import type { SandboxTier } from '../../runtime/adapter.ts'
 import type { WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
+import { chiefSpecId } from '../chief-spec.ts'
+import { assertAgentWorkspace } from '../spawner-policy.ts'
 import {
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
@@ -79,7 +82,9 @@ export function startRunWithRootSession(
   const workspaceMode: WorkspaceMode | WorkspaceModeV4 = rs.workspaceMode ?? 'inherit'
   core.validateWorkspaceMode(workspaceMode)
   const defaultPortModel = (core.modelPort as { model?: string } | undefined)?.model?.trim()
-  const model = rs.model?.trim() || (defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes()) ? defaultPortModel : 'internal/default')
+  const model = rs.model?.trim() || (extractCanonicalRuntimeId(runtimeId) === 'acp'
+    ? ''
+    : defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes()) ? defaultPortModel : 'internal/default')
   const providerCeiling = resolveProviderSensitivityCeiling(model, runtimeId, rs.providerCeiling, core.store.packRegistry?.allFirstPartyModelPrefixes())
   const taintTags = normalizeTaintTags(rs.taintTags)
   const effectiveSens = sensitivityFromTaintTags(taintTags, rs.maxSensitivity ?? 'normal')
@@ -116,6 +121,11 @@ export function startRunWithRootSession(
   const initialRootState: HarnessState =
     role === 'chief_coordinator' || kind === 'chief' ? 'waiting' : 'running'
 
+  const spec = rs.agentSpecId ? core.store.getAgentSpec(rs.agentSpecId) : null
+  const cwd = core.resolveCwd({
+    owner: run.owner, cwd: rs.cwd, defaultCwd: spec?.owner === run.owner ? spec.defaultCwd : undefined,
+  })
+  assertAgentWorkspace(core, cwd)
   const rootSession = core.store.createSession({
     sessionId: rs.sessionId,
     runId: run.runId,
@@ -128,7 +138,7 @@ export function startRunWithRootSession(
     providerCeiling,
     role,
     workspaceMode,
-    cwd: rs.cwd ?? process.cwd(),
+    cwd,
     sandboxTier,
     nativeSessionId: rs.nativeSessionId ?? null,
     bootEpoch: core.bootEpoch,
@@ -157,6 +167,9 @@ export function startRunWithRootSession(
       kind: rootSession.kind,
       role: rootSession.role,
       runtimeId: rootSession.runtimeId,
+      productSessionId: dispatchSessionId({
+        run, session: rootSession, explicitWorkspace: Boolean(rs.cwd?.trim()), resolveStreamSession: core.resolveStreamSession,
+      }),
       model: rootSession.model,
     },
     nowMs: now,
@@ -290,6 +303,7 @@ export function defineAgentSpecWithSync(
   input: Parameters<HarnessStore['upsertAgentSpec']>[0] & { runId?: string; sessionId?: string },
   elevation?: AgentSpecElevationCheck,
 ): AgentSpec {
+  if (input.specId) input = { ...input, specId: input.specId.trim() }
   if (input.sessionId) {
     const caller = core.store.getSession(input.sessionId)
     if (caller && (caller.kind === 'helper' || caller.role === 'helper')) {
@@ -301,6 +315,9 @@ export function defineAgentSpecWithSync(
     }
   }
   if (input.sessionId || input.runId) {
+    if (input.specId === chiefSpecId(input.owner)) {
+      throw new HarnessPolicyError('privilege_escalation', 'I4', 'Only the owner can edit the Chief spec')
+    }
     const actor = input.sessionId ? core.store.getSession(input.sessionId) : null
     const run = core.store.getRun(input.runId ?? actor?.runId ?? '')
     if (!run || run.owner !== input.owner || (input.sessionId && actor?.runId !== run.runId)) {

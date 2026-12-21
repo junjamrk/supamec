@@ -8,10 +8,12 @@ import {
 import { openEventStream, reply, type RouteResponse } from '../contract.ts'
 import {
   createHarnessRun, createHarnessTask, getHarnessRun, listHarnessApprovals, listHarnessBoardMessages, listHarnessRuns, listHarnessTasks,
+  listPrograms, refreshPrograms, setProgramVisibility,
   postHarnessBoardMessage, probeRuntimes, resolveHarnessApproval, spawnHarnessAgent, stopHarnessRun, streamHarnessRunEvents,
   updateHarnessTask, verifyHarnessTask, type HarnessEventFrame,
 } from './harness.contract.ts'
-import type { HarnessEvent, HarnessRun, TaskStatus, WorkspaceMode } from '../../harness/schema.ts'
+import type { DiffService } from '../../harness/diff-service.ts'
+import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMode } from '../../harness/schema.ts'
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
 import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
@@ -27,6 +29,12 @@ import {
   type ApiRouteContext,
 } from '../context.ts'
 import { handleHarnessSpecAndSessionRoutes } from './harness-specs.ts'
+
+/** A run's session with its working tree's branch and line counts, when the diff service has them. */
+function withWorktree(deps: { diffService?: DiffService }, session: HarnessSession) {
+  const summary = deps.diffService?.summary(session)
+  return summary ? { ...session, ...summary } : session
+}
 
 export type HarnessVerificationBadge = 'verifier_independent' | 'slow_tail_converged'
 
@@ -113,6 +121,29 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
   const { req, res, path, url, deps, auth, owner, nowMs } = ctx
 
   if (resource === 'runtimes') {
+    const { programs, programAssistants } = deps.store.context.services
+    if (path.length === 4 && path[3] === 'programs') {
+      if (!auth.isOwnerToken) throw new ApiError(403, 'Owner token required')
+      if (!programs || !programAssistants) throw new ApiError(503, 'Program discovery unavailable')
+      switch (req.method) {
+        case 'GET':
+          reply(res, listPrograms, { programs: programAssistants.view() })
+          break
+        case 'POST':
+          await programs.refresh()
+          reply(res, refreshPrograms, { programs: programAssistants.view() })
+          break
+        case 'PATCH': {
+          const parsed = setProgramVisibility.spec.body.safeParse(await readJson(req))
+          if (!parsed.success) throw new ApiError(400, 'Invalid program visibility')
+          if (!programAssistants.visibility(parsed.data.id, parsed.data.hidden)) throw new ApiError(404, 'No assistant for this program')
+          reply(res, setProgramVisibility, { programs: programAssistants.view() })
+          break
+        }
+        default: throw new ApiError(405, 'Method not allowed')
+      }
+      return true
+    }
     if (path.length === 4 && path[3] === 'probe') {
       if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const adapters = deps.runtimeRegistry?.list() ?? []
@@ -128,6 +159,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       reply(res, probeRuntimes, {
         runtimes,
         providers: COMPUTER_PROVIDERS,
+        programs: auth.isOwnerToken ? programAssistants?.view() ?? [] : [],
         ...(extra ? { sandbox: extra } : {}),
       })
       return true
@@ -168,7 +200,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       const specs = auth.isOwnerToken ? allSpecs : allSpecs.filter(sp => !isL4Record(sp))
       reply(res, listHarnessRuns, {
         runs: enrichedRuns,
-        sessions,
+        sessions: sessions.map(s => withWorktree(deps, s)),
         board_messages: boardMessages,
         shared_tasks: sharedTasks,
         tasks: sharedTasks,
@@ -228,7 +260,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     const boardMessages = auth.isOwnerToken ? allBoardMessages : allBoardMessages.filter(m => !isL4Record(m))
     reply(res, getHarnessRun, {
       run: enrichHarnessRun(run, rawTasks, runEvents),
-      sessions,
+      sessions: sessions.map(s => withWorktree(deps, s)),
       board_messages: boardMessages,
       shared_tasks: sharedTasks,
       tasks: sharedTasks,

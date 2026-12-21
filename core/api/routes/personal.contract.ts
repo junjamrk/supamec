@@ -42,7 +42,6 @@ const replyTarget = z.object({ token: z.string(), label: z.string(), sentAt: z.s
 
 export const obligationDetailSchema = privateObligationSchema.and(z.object({
   entityType: z.string().optional(),
-  counterparty: z.object({ ref: z.string(), name: z.string() }).optional(),
   rooms: z.record(z.string()).optional().describe('Conversation names by stream ref.'),
   ignoredBy: z.object({ rule: z.string(), version: z.number().int(), description: z.string(), reason: z.enum(['confirmed', 'new_item']) }).optional(),
   replyTargets: z.array(replyTarget).optional(),

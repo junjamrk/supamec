@@ -1,3 +1,10 @@
+import type { DepthLevel, DepthState } from './reading/depth.ts'
+import type { ReadingModels } from './reading/models.ts'
+import type { ReadingDraft } from './reading/draft.ts'
+import type { ProviderConnections } from './model/provider-connections.ts'
+import type { ProgramDirectory } from './runtime/programs.ts'
+import type { ProgramAssistants } from './runtime/program-assistants.ts'
+import type { UsageLedger } from './model/usage.ts'
 import type { EvolutionService } from './knowledge/evolution/service.ts'
 import type { ModelRouter } from './model/router.ts'
 import type { UnifiedPolicyGate } from './policy/gate.ts'
@@ -11,16 +18,46 @@ export class RuntimeServices {
   evolutionService?: EvolutionService
   workspaceSensor?: ActiveWorkspaceSensor
   modelRouter?: ModelRouter
+  readingModels?: ReadingModels
+  readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
+  readingDepth?: {
+    state(owner: string, session: string): DepthState
+    pin(owner: string, session: string, level: DepthLevel | null): DepthState
+  }
+  resumeReadingRoutine?: (owner: string, routineId: string) => Promise<void>
+  onDepthChange?: (owner: string, session: string) => Promise<void>
+  readingDraft?: (draft: ReadingDraft) => Promise<string | undefined>
+  connections?: ProviderConnections
+  programs?: ProgramDirectory
+  programAssistants?: ProgramAssistants
+  usage?: UsageLedger
   workspaceManager?: WorkspaceContextManager
   policyGate?: UnifiedPolicyGate
+  readonly onReadingResume = new Set<(trigger: 'source'|'limits') => Promise<void>>()
+  resumeReading(trigger: 'source'|'limits' = 'source') {
+    for (const resume of this.onReadingResume) {
+      void resume(trigger).catch(() => console.warn('Reading remains pending'))
+    }
+  }
   readonly presence = new Map<string, PresenceSnapshot>()
 
   clear(): void {
+    this.onReadingResume.clear()
     this.presence.clear()
     this.evolutionService = undefined
     this.perceptionBridge = undefined
     this.workspaceSensor = undefined
     this.modelRouter = undefined
+    this.readingModels = undefined
+    this.readingLane = undefined
+    this.readingDepth = undefined
+    this.resumeReadingRoutine = undefined
+    this.onDepthChange = undefined
+    this.readingDraft = undefined
+    this.connections = undefined
+    this.programs = undefined
+    this.programAssistants = undefined
+    this.usage = undefined
     this.workspaceManager = undefined
     this.policyGate = undefined
   }

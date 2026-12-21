@@ -2,13 +2,7 @@
 import Foundation
 
 extension CoreAPI {
-  /// Accepts, notes or dismisses a pending memory change.
-  /// `POST /api/learnings/{learningId}/decide`
-  public static func decideLearning(learningId: String, _ body: DecideLearningBody) -> CoreRequest<DecideLearningResponse> {
-    CoreRequest(method: .post, path: ["api", "learnings", learningId, "decide"], body: body)
-  }
-
-  /// Memory changes awaiting review, recent learning signals, proposals and evolution rules.
+  /// Recent learning signals, proposals and evolution rules.
   /// `GET /api/learnings`
   public static func listLearnings(status: String? = nil) -> CoreRequest<ListLearningsResponse> {
     CoreRequest(method: .get, path: ["api", "learnings"], query: CoreAPI.query(["status": status]))

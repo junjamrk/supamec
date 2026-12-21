@@ -42,7 +42,7 @@ import {
   type WorkspaceMode,
 } from './schema.ts'
 import type { AgentSpecSyncService } from './spec-sync.ts'
-import type { HarnessStore, WakeupQueueItem } from './store.ts'
+import type { HarnessStore, PostBoardMessageInput, WakeupQueueItem } from './store.ts'
 import type { HarnessApproval } from './store/approvals.ts'
 
 export type ChiefTurnContinuation = (
@@ -128,6 +128,7 @@ export interface CanonicalSseEvent {
 }
 
 export type PendingPolicyApproval = HarnessApproval
+export type PostBoardInput = Omit<PostBoardMessageInput, 'msgId' | 'nowMs'>
 
 /** How a live waiter is released: the owner decided, or the request was cancelled. */
 export type ApprovalWaiterOutcome = 'approved' | 'rejected' | 'cancelled'
@@ -155,15 +156,7 @@ export interface HarnessEngineLike {
   spawn(input: SpawnInput): Promise<SpawnResult>
   forkSession?(input: ForkSessionInput): Promise<ForkSessionResult>
   getFinishedOutput?<T = unknown>(sessionId: string): T | undefined
-  postBoard(input: {
-    runId: string
-    fromSessionId: string
-    toSessionId?: string | null
-    topic?: string
-    body: string
-    trustTag?: HarnessTrustTag
-    taintTags?: readonly string[]
-  }): ReturnType<HarnessStore['postBoardMessage']>
+  postBoard(input: PostBoardInput): ReturnType<HarnessStore['postBoardMessage']>
   readBoard(input: {
     runId: string
     sessionId: string
@@ -298,6 +291,7 @@ export interface HarnessEngineOptions {
   outboundExecutor?: OutboundExecutor
   freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
+  workspace?: { owner: string; root: () => string | undefined; stateDir?: string }
   worktreePreparer?: WorktreePreparer
   remoteWorkspacePreparer?: WorktreePreparer
   terminateProcess?: (pid?: number, pgid?: number) => Promise<void>
@@ -305,6 +299,7 @@ export interface HarnessEngineOptions {
   memoryRouter?: MemoryRouter
   dualBrain?: DualBrainKB
   appStore?: Store
+  resolveStreamSession?: (owner: string, stream: string) => string | undefined
   egressBroker?: unknown
   specSync?: AgentSpecSyncService
   policyGate?: UnifiedPolicyGate
@@ -369,6 +364,8 @@ export interface StartRunInput {
 
 export interface SpawnInput {
   runId: string
+  /** Host-only binding supplied after looking up the active worktree in the owner's session directory. */
+  worktreeSessionId?: string
   parentSessionId?: string | null
   source?: SpawnSource
   mode: SpawnMode
@@ -664,6 +661,12 @@ export interface HarnessCoreState {
   readonly outboundExecutor?: OutboundExecutor
   readonly freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   readonly cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
+  readonly resolveCwd: (input: {
+    owner: string
+    cwd?: string
+    defaultCwd?: string | null
+    parentCwd?: string
+  }) => string
   readonly worktreePreparer: WorktreePreparer
   readonly remoteWorkspacePreparer?: WorktreePreparer
   readonly codingExecutor: CodingExecutorHooks
@@ -672,6 +675,7 @@ export interface HarnessCoreState {
   readonly memoryRouter?: MemoryRouter
   readonly dualBrain?: DualBrainKB
   readonly appStore?: Store
+  readonly resolveStreamSession?: HarnessEngineOptions['resolveStreamSession']
   readonly egressBroker?: unknown
   readonly specSync?: AgentSpecSyncService
   readonly policyGate?: UnifiedPolicyGate
@@ -704,7 +708,6 @@ export interface HarnessCoreState {
   readonly finishContracts: Map<string, SessionFinishContractState>
   readonly sessionStyles: Map<string, SessionStylePlaybookState>
   readonly sessionToolsDeny: Map<string, Set<string>>
-  readonly deferredTaskBySession: Map<string, string>
   readonly inflightSpawns: Map<string, Promise<SpawnResult>>
   readonly inflightHandoffs: Map<string, Promise<HandoffResult>>
 
@@ -723,6 +726,7 @@ export interface HarnessCoreState {
   emitSseEvent(event: CanonicalSseEvent): void
   emitTransientDelta(runId: string, sessionId: string, channel: 'text' | 'reasoning', delta: string): void
   flushDeltaBuffer(sessionId?: string): void
+  onTaskCompleted?: (task: SharedTask, sourceSessionId: string | null, nowMs: number) => void
   maybeTransitionRunToWaiting(runId: string, nowMs?: number): void
   recordProgress(sessionId: string, signature?: string): void
   assertKnownRuntimeId(runtimeId: string): void

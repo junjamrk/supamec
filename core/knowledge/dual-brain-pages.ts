@@ -1,3 +1,5 @@
+import { readBrainFile } from './memfs-guards.ts'
+import { isScopedPage } from './scope.ts'
 import { isProductEnvKey } from '../bootstrap/legacy-compat.ts'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
@@ -13,7 +15,7 @@ import {
   type ClaimDecayTier,
   type ClaimReconcileEffect,
 } from './claims-store.ts'
-import type { TypedWikilink, WikilinkRelation } from './gbrain-adapter.ts'
+import type { TypedWikilink, WikilinkRelation } from './page-search.ts'
 import {
   assertContainedPath,
   atomicWriteFileSync,
@@ -51,11 +53,9 @@ export interface ExtractedMarkdownClaim {
 export interface DualBrainOptions {
   baseDir?: string
   privateKbPath?: string
+  versionPages?: boolean
   workKbPath?: string
   store?: Store
-  preferBunGBrain?: boolean
-  bunPath?: string
-  gbrainEntrypoint?: string
   claimExtractor?: (input: {
     brain: BrainKind
     slug: string
@@ -547,7 +547,7 @@ export function buildCappedMemoryIndex(repoDir: string, brain: BrainKind): {
       if (entry.name.startsWith('.') || entry.name === 'index') continue
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
-        walk(full)
+        if (!isScopedPage(relative(repoDir, full))) walk(full)
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
         const rel = relative(repoDir, full).replace(/\\/g, '/')
         if (
@@ -578,12 +578,14 @@ export function buildCappedMemoryIndex(repoDir: string, brain: BrainKind): {
   for (const fullPath of files) {
     const rel = relative(repoDir, fullPath).replace(/\\/g, '/')
     const slug = rel.replace(/\.md$/iu, '')
-    const raw = readFileSync(fullPath, 'utf8')
+    const raw = readBrainFile(repoDir, fullPath)
+    if (raw === null) continue
     const parsed = parseDualZonePage(raw, {
       slug,
       brain,
       mtimeMs: statSync(fullPath).mtimeMs,
     })
+    if (isScopedPage(parsed.slug)) continue
     const snippet = parsed.compiledTruth.replace(/\s+/g, ' ').trim().slice(0, 96)
     const isPinned = parsed.frontmatter.pinned === 'true'
       || parsed.frontmatter.priority?.toUpperCase() === 'P0'

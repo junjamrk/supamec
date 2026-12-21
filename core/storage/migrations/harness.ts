@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { ensureChiefConversation } from './076-chief-conversation.ts'
 import type { Migration } from './runner.ts'
 
 export const DYNAMIC_HARNESS_SQL = `
@@ -633,6 +634,7 @@ export function ensureDynamicHarnessSchema(db: DatabaseSync | { exec(sql: string
   db.exec(DYNAMIC_HARNESS_SQL)
   db.exec(DURABLE_AGENT_LOOP_SQL)
   ensureDurableRequestBootEpochColumn(db)
+  ensureChiefConversation(db)
   ensureHarnessV3Schema(db)
   ensureHarnessV4Schema(db)
   ensureAgentSpecsSchema(db)

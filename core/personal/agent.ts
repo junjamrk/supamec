@@ -19,17 +19,6 @@ export interface LegacyMemoryWriterPort {
     sensitivity?: string
     at?: number
   }): unknown
-  writeCompatMemory?(input: {
-    owner: string
-    section: 'user' | 'soul' | 'memory' | 'fact'
-    project?: string
-    key: string
-    value: string
-    reason?: string
-    sourceRef?: string
-    origin: 'owner_local' | 'im_inferred' | 'agent_inferred' | 'system_observation'
-    at: number
-  }): unknown
   listCompatMemory?(owner: string, opts?: Record<string, unknown>): unknown[]
 }
 import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from '../knowledge/correction.ts'

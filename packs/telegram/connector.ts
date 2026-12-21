@@ -1,21 +1,23 @@
 import { randomUUID } from 'node:crypto'
 import {
-  type Change, type Conversation, createManualDelivery, type Link, type ManualDelivery, type ManualTarget, type Page,
-  parseRef, type Participant, type Probe, type Ref, sha256Hex, type UserSessionConnector, WatchCursorExpired,
+  type Change, type Conversation, type Link, matchesSourceMessage, type Op, type Page, parseRef,
+  type Participant, type Probe, type Ref, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
 } from '../../core/sdk/index.ts'
 import {
-  type TelegramApi, TelegramApiError, type TelegramMessage, type TelegramPeer, telegramRevokedCodes, type TelegramUpdate,
+  reduceTelegramError, type TelegramApi, TelegramApiError, type TelegramMessage, type TelegramPeer, telegramRevokedCodes, type TelegramUpdate,
 } from './api.ts'
 import type { TelegramConfig, TelegramInstallation } from './manifest.ts'
-import { normalizeTelegramMessage, telegramDeletion, telegramRef, type TelegramContext } from './normalize.ts'
+import { normalizeTelegramMessage, telegramDeletion, telegramMessageRef, telegramRef, type TelegramContext } from './normalize.ts'
 
 const day = 86_400_000
 const pageSize = 100
 const indexLimit = 50_000
+const sendIntervalMs = 5_000
 const noAccess: Probe = { live: 'none', history: 'none', actions: {} }
+const validId = (id: number) => Number.isSafeInteger(id) && id > 0 && id <= 2_147_483_647
 const parseCursor = (page: string) => {
   const offsetId = Number(page)
-  if (!Number.isSafeInteger(offsetId) || offsetId <= 0) throw new Error('Invalid Telegram history cursor')
+  if (!validId(offsetId) || String(offsetId) !== page) throw new Error('Invalid Telegram history cursor')
   return offsetId
 }
 
@@ -23,100 +25,132 @@ export interface TelegramConnectorOptions {
   readonly installation: TelegramInstallation
   readonly config: TelegramConfig
   readonly api: TelegramApi
-  /** Host owner allowed to approve sends. */
-  readonly owner?: string
+  readonly owner: string
   readonly writeEnabled: boolean
-  readonly now?: () => number
+  readonly isCurrent: () => boolean
+  readonly now: () => number
+}
+
+interface Delivery {
+  peer: string
+  hash: string
+  id?: number
+  pending?: Promise<WriteResult>
 }
 
 export class TelegramUserConnector implements UserSessionConnector {
   readonly archiveAccess = 'private' as const
+  readonly readingEdits = { kind: 'creation-time' } satisfies UserSessionConnector['readingEdits']
   readonly deliveryMode = 'push' as const
   readonly watchResume = 'history' as const
   readonly initialHistoryMs = 90 * day
-  readonly manualDelivery: ManualDelivery
-  private readonly install: TelegramInstallation
-  private readonly config: TelegramConfig
-  private readonly api: TelegramApi
+  readonly #api: TelegramApi
   private readonly ctx: TelegramContext
+  private readonly config: TelegramConfig
+  private readonly label: string
+  private readonly owner: Ref
   private readonly grant: string
   private readonly now: () => number
+  private readonly isCurrent: () => boolean
+  private readonly writable: boolean
+  get ownerDeliveryEnabled() { return this.writable }
   private readonly peers = new Map<string, TelegramPeer>()
   private readonly directoryPages = new Map<string, { refs: Ref[], start: number }>()
-  /** Private chats and basic groups report deletions by message id only. */
-  private readonly origin = new Map<number, { peer: string, sender: string }>()
-  private member?: { at: number, value: { owner: Ref, grantVersion: string } }
+  private readonly origin = new Map<string, { peer: string, sender: string }>()
+  private readonly authors = new Map<Ref, Participant>()
+  private readonly deliveries = new Map<string, Delivery>()
+  private listing?: Promise<void>
+  private verifiedUntil = 0
   private floodUntil = 0
+  private nextSendAt = 0
+  private sending = false
   private listening?: AbortController
   private revoked = false
 
   constructor(options: TelegramConnectorOptions) {
     const { installation, config, api } = options
-    this.install = installation
+    this.#api = api
     this.config = config
-    this.api = api
-    this.now = options.now ?? Date.now
+    this.now = options.now
+    this.isCurrent = options.isCurrent
+    this.writable = options.writeEnabled === true && Boolean(options.owner?.trim())
     this.ctx = { selfId: installation.userId }
-    this.grant = sha256Hex(JSON.stringify([installation.userId, installation.apiId, sha256Hex(installation.session)]))
-    const targets = new Map<Ref, ManualTarget>(config.sendTargets.filter(id => !config.excludePeers.includes(id)).map(id => [
-      telegramRef(this.ctx, 'conversation', id),
-      { id, kind: id.startsWith('-') ? 'group' : 'dm', allowSend: true, message: (msg: string) => telegramRef(this.ctx, 'message', id + '/' + msg) },
-    ]))
-    this.manualDelivery = createManualDelivery(targets, 'manual-only:v1:' + this.grant, {
-      send: async (target, text) => {
-        const sent = await this.call(() => this.api.send(target.id, text))
-        return sent && sent.peer === target.id && sent.out ? String(sent.id) : undefined
-      },
-      verify: async (target, id, textHash) => {
-        const [message] = await this.call(() => this.api.messages(target.id, [Number(id)]))
-        return message?.id === Number(id) && message.peer === target.id && message.out && !message.editDate &&
-          sha256Hex(message.text) === textHash
-      },
-    }, options.owner, options.writeEnabled, () => { if (this.revoked) throw new Error('Telegram access revoked') })
+    this.label = installation.label
+    this.owner = telegramRef(this.ctx, 'participant', installation.userId)
+    this.grant = sha256Hex(JSON.stringify([options.owner, installation.userId, installation.apiId, sha256Hex(installation.session)]))
   }
 
-  /** Long FLOOD_WAITs park the whole connector until Telegram allows calls again. */
+  private active() {
+    try { return !this.revoked && this.isCurrent() } catch { return false }
+  }
+
   private async call<T>(work: () => Promise<T>): Promise<T> {
-    if (this.revoked) throw new Error('Telegram access revoked')
-    if (this.now() < this.floodUntil) throw new TelegramApiError('FLOOD_WAIT', Math.ceil((this.floodUntil - this.now()) / 1000))
-    try { return await work() } catch (error) {
-      if (error instanceof TelegramApiError && error.code === 'FLOOD_WAIT' && error.waitSeconds) {
-        this.floodUntil = Math.max(this.floodUntil, this.now() + error.waitSeconds * 1000)
-      }
-      throw error
+    if (!this.active()) throw new TelegramApiError('SESSION_REVOKED')
+    const wait = this.floodUntil - this.now()
+    if (wait > 0) throw new TelegramApiError('FLOOD_WAIT', Math.ceil(wait / 1000))
+    try {
+      const value = await work()
+      if (!this.active()) throw new TelegramApiError('SESSION_REVOKED')
+      return value
+    } catch (error) {
+      const failure = reduceTelegramError(error)
+      if (failure.waitSeconds) this.floodUntil = Math.max(this.floodUntil, this.now() + failure.waitSeconds * 1000)
+      if (telegramRevokedCodes.has(failure.code) || failure.code === 'ACCOUNT_MISMATCH') this.verifiedUntil = 0
+      throw failure
     }
   }
 
-  async me() {
-    const now = this.now()
-    if (!this.revoked && this.member && now - this.member.at < 60_000) return this.member.value
-    const self = await this.call(() => this.api.me())
-    if (self.id !== this.install.userId) {
-      this.member = undefined
-      throw new TelegramApiError('ACCOUNT_MISMATCH')
+  async me(fresh = false) {
+    if (!fresh && this.now() < this.verifiedUntil) {
+      if (!this.active()) throw new TelegramApiError('SESSION_REVOKED')
+    } else {
+      this.verifiedUntil = 0
+      const self = await this.call(() => this.#api.me())
+      if (self.id !== this.ctx.selfId || self.bot) throw new TelegramApiError('ACCOUNT_MISMATCH')
+      this.verifiedUntil = this.now() + 60_000
     }
-    this.member = { at: now, value: { owner: telegramRef(this.ctx, 'participant', self.id), grantVersion: this.grant } }
-    return this.member.value
+    return { owner: this.owner, grantVersion: this.grant }
   }
 
   async status(): Promise<{ link: Link }> {
-    if (this.revoked) return { link: 'revoked' }
     try {
-      await this.me()
+      await this.me(true)
       return { link: 'online' }
     } catch (error) {
-      const code = error instanceof TelegramApiError ? error.code : ''
+      const code = reduceTelegramError(error).code
       return { link: telegramRevokedCodes.has(code) || code === 'ACCOUNT_MISMATCH' ? 'revoked' : 'offline' }
     }
   }
 
+  private included(id: string) {
+    const peer = this.peers.get(id)
+    return !!peer && !this.config.excludePeers.includes(id) && (peer.kind !== 'channel' || this.config.includeBroadcastChannels)
+  }
+
   private peer(ref: Ref): string | null {
     try {
-      const parts = parseRef(ref)
-      return parts.platform === 'telegram' && parts.tenant === this.install.userId && parts.kind === 'conversation' &&
-        /^-?[1-9]\d{0,19}$/u.test(parts.nativeId) && !this.config.excludePeers.includes(parts.nativeId) &&
-        ref === telegramRef(this.ctx, 'conversation', parts.nativeId) ? parts.nativeId : null
+      const { nativeId } = parseRef(ref)
+      return this.active() && this.included(nativeId) && ref === telegramRef(this.ctx, 'conversation', nativeId) ? nativeId : null
     } catch { return null }
+  }
+
+  private canSend(id: string) {
+    const peer = this.peers.get(id)
+    return this.writable && !this.revoked && !!peer && !peer.bot && (peer.kind === 'user' || peer.kind === 'group')
+  }
+
+  private async refresh() {
+    if (this.listing) return this.listing
+    this.listing = this.call(() => this.#api.dialogs()).then(async dialogs => {
+      await this.me(true)
+      this.peers.clear()
+      for (const peer of dialogs) {
+        const id = Number(peer.id)
+        if (!Number.isSafeInteger(id) || !id || String(id) !== peer.id || this.config.excludePeers.includes(peer.id)) continue
+        this.peers.set(peer.id, peer)
+      }
+    })
+    try { await this.listing } finally { this.listing = undefined }
   }
 
   async streams(cursor?: string): Promise<Page<Ref>> {
@@ -128,13 +162,8 @@ export class TelegramUserConnector implements UserSessionConnector {
       this.directoryPages.delete(cursor)
       ;({ refs, start } = saved)
     } else {
-      const dialogs = await this.call(() => this.api.dialogs())
-      this.peers.clear()
-      for (const peer of dialogs) {
-        if (this.config.excludePeers.includes(peer.id) || (peer.kind === 'channel' && !this.config.includeBroadcastChannels)) continue
-        this.peers.set(peer.id, peer)
-      }
-      refs = [...this.peers.keys()].map(id => telegramRef(this.ctx, 'conversation', id))
+      await this.refresh()
+      refs = [...this.peers.keys()].filter(id => this.included(id)).map(id => telegramRef(this.ctx, 'conversation', id))
     }
     const items = refs.slice(start, start + pageSize)
     if (start + items.length >= refs.length) return { items, gaps: [] }
@@ -150,58 +179,76 @@ export class TelegramUserConnector implements UserSessionConnector {
     const id = this.peer(ref)
     const peer = id ? this.peers.get(id) : undefined
     if (!id || !peer) return null
-    return { ref, kind: peer.kind === 'user' ? 'dm' : 'group', title: id === this.install.userId ? 'Saved Messages' : peer.title }
+    const title = id === this.ctx.selfId ? 'Saved Messages' : peer.title
+    if (peer.kind !== 'user') return { ref, kind: 'group', title }
+    const members = id === this.ctx.selfId ? [this.owner] : [this.owner, telegramRef(this.ctx, 'participant', id)]
+    return { ref, kind: 'dm', title, members }
   }
 
   async participant(ref: Ref): Promise<Participant | null> {
+    if (!this.active()) return null
+    if (ref === this.owner) return { ref, displayName: this.label, kind: 'human' }
     try {
-      const parts = parseRef(ref)
-      if (parts.platform !== 'telegram' || parts.tenant !== this.install.userId || parts.kind !== 'participant') return null
-      const peer = this.peers.get(parts.nativeId)
-      if (parts.nativeId === this.install.userId) return { ref, displayName: this.install.label, kind: 'human' }
-      return peer ? { ref, displayName: peer.title, kind: peer.bot ? 'bot' : 'human' } : null
+      const { nativeId } = parseRef(ref)
+      if (ref !== telegramRef(this.ctx, 'participant', nativeId) || this.config.excludePeers.includes(nativeId)) return null
+      const peer = this.peers.get(nativeId)
+      if (peer?.kind === 'user') return { ref, displayName: peer.title, kind: peer.bot ? 'bot' : 'human' }
+      return this.authors.get(ref) ?? null
     } catch { return null }
   }
 
   async probe(ref: Ref): Promise<Probe> {
     const id = this.peer(ref)
-    if (!id || this.revoked || !this.peers.has(id)) return noAccess
-    return { live: 'push', history: 'range', actions: this.manualDelivery.targets.includes(ref) ? { send: 'user' } : {} }
+    if (!id) return noAccess
+    return { live: 'push', history: 'range', actions: this.canSend(id) ? { send: 'user' } : {} }
   }
 
   private remember(m: TelegramMessage) {
-    if (m.peer.startsWith('-100')) return
+    if (m.senderName && m.sender !== this.ctx.selfId && !this.config.excludePeers.includes(m.sender)) {
+      if (this.authors.size >= indexLimit) this.authors.delete(this.authors.keys().next().value!)
+      const ref = telegramRef(this.ctx, 'participant', m.sender)
+      this.authors.set(ref, { ref, displayName: m.senderName, kind: m.senderBot ? 'bot' : 'human' })
+    }
+    // Channel message numbers are scoped to the channel. Other deletions only carry the account-wide number.
+    const key = Number(m.peer) < -1_000_000_000_000 ? m.peer + '/' + m.id : String(m.id)
     if (this.origin.size >= indexLimit) this.origin.delete(this.origin.keys().next().value!)
-    this.origin.set(m.id, { peer: m.peer, sender: m.sender })
+    this.origin.set(key, { peer: m.peer, sender: m.sender })
   }
 
   async backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>> {
     const peer = this.peer(stream)
-    if (!peer || !this.peers.has(peer)) throw new Error('Unknown Telegram dialog')
-    const member = await this.me()
+    if (!peer) throw new Error('Unknown Telegram dialog')
+    const member = await this.me(true)
     const start = Math.floor(Date.parse(from) / 1000), end = Math.floor(Date.parse(to) / 1000)
-    const batch = await this.call(() => this.api.history(peer, page
-      ? { limit: pageSize, offsetId: parseCursor(page) }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) throw new Error('Invalid Telegram history range')
+    const offsetId = page !== undefined ? parseCursor(page) : undefined
+    const batch = await this.call(() => this.#api.history(peer, offsetId !== undefined
+      ? { limit: pageSize, offsetId }
       : { limit: pageSize, offsetDate: end + 1 }))
+    if ((await this.me(true)).grantVersion !== member.grantVersion || !this.included(peer)) throw new WatchCursorExpired('Telegram account changed')
+    if (batch.some(message => message.peer !== peer || !validId(message.id))) throw new Error('Invalid Telegram history response')
+    if (offsetId !== undefined && batch.some(message => message.id >= offsetId)) {
+      return { items: [], gaps: [{ from, to, reason: 'Telegram history did not advance' }] }
+    }
     const items: Change[] = []
     for (const message of batch) {
-      if (message.peer !== peer) throw new Error('Telegram history returned another dialog')
       if (message.date < start || message.date > end) continue
       this.remember(message)
       items.push(...normalizeTelegramMessage(message, this.ctx))
     }
     const oldest = batch.at(-1)
     const next = batch.length === pageSize && oldest && oldest.date >= start ? String(oldest.id) : undefined
-    if ((await this.me()).grantVersion !== member.grantVersion) throw new WatchCursorExpired('Telegram account changed')
     items.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))
-    return { items, ...(next && next !== page ? { next } : {}), gaps: [] }
+    return { items, ...(next ? { next } : {}), gaps: [] }
   }
 
   private live(update: TelegramUpdate): Change[] {
     if (update.kind === 'deleted') {
       const at = new Date(this.now()).toISOString()
       return update.ids.flatMap(id => {
-        const known = update.peer ? { peer: update.peer, sender: update.peer } : this.origin.get(id)
+        const known = update.peer
+          ? this.origin.get(update.peer + '/' + id) ?? { peer: update.peer, sender: update.peer }
+          : this.origin.get(String(id))
         return known && this.included(known.peer) ? [telegramDeletion(this.ctx, known.peer, id, known.sender, at)] : []
       })
     }
@@ -209,11 +256,6 @@ export class TelegramUserConnector implements UserSessionConnector {
     this.remember(update.message)
     const rows = normalizeTelegramMessage(update.message, this.ctx)
     return update.kind === 'edited' ? rows.filter(row => row.kind === 'message.edited') : rows.filter(row => row.kind === 'message.created')
-  }
-
-  private included(peer: string) {
-    const known = this.peers.get(peer)
-    return !this.config.excludePeers.includes(peer) && (known ? known.kind !== 'channel' || this.config.includeBroadcastChannels : true)
   }
 
   async *watch(_cursor?: string, signal?: AbortSignal): AsyncGenerator<Change> {
@@ -225,13 +267,18 @@ export class TelegramUserConnector implements UserSessionConnector {
     try {
       if (signal?.aborted) return
       const member = await this.me()
-      for await (const update of this.api.updates(controller.signal)) {
+      for await (const update of this.#api.updates(controller.signal)) {
+        if (controller.signal.aborted) return
+        const id = update.kind === 'deleted' ? update.peer : update.message.peer
+        if (id && !this.config.excludePeers.includes(id) && !this.peers.has(id)) await this.refresh()
         for (const row of this.live(update)) {
           if ((await this.me()).grantVersion !== member.grantVersion) throw new WatchCursorExpired('Telegram account changed')
           if (controller.signal.aborted) return
           yield row
         }
       }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error instanceof WatchCursorExpired ? error : reduceTelegramError(error)
     } finally {
       controller.abort()
       signal?.removeEventListener('abort', stop)
@@ -239,16 +286,151 @@ export class TelegramUserConnector implements UserSessionConnector {
     }
   }
 
-  async write() { return { state: 'unsupported' as const } }
-  async reconcile() { return { state: 'unknown' as const } }
+  async historyHead(stream: Ref, owner: Ref, version: string): Promise<number | null> {
+    const peer = this.peer(stream)
+    if (!peer || owner !== this.owner || version !== this.grant) return null
+    try {
+      await this.me(true)
+      const rows = await this.call(() => this.#api.history(peer, { limit: 1 }))
+      await this.me(true)
+      const head = rows[0]
+      return this.included(peer) && rows.length === 1 && head?.peer === peer && validId(head.id) ? head.id : null
+    } catch { return null }
+  }
+
+  private async readMessages(peer: string, ids: number[]) {
+    const found = new Map<number, Change>()
+    await this.me(true)
+    for (let start = 0; start < ids.length; start += pageSize) {
+      if (!this.included(peer)) throw new TelegramApiError('SESSION_REVOKED')
+      const batch = ids.slice(start, start + pageSize)
+      const messages = await this.call(() => this.#api.messages(peer, batch))
+      for (const message of messages) {
+        if (message.peer !== peer || !batch.includes(message.id) || found.has(message.id)) throw new Error('Ambiguous Telegram history')
+        const [row] = normalizeTelegramMessage(message, this.ctx)
+        if (row) found.set(message.id, row)
+      }
+    }
+    await this.me(true)
+    if (!this.included(peer)) throw new TelegramApiError('SESSION_REVOKED')
+    return found
+  }
+
+  async verifyHistoryWindow(stream: Ref, owner: Ref, version: string, first: number, last: number, matches: (row: Change) => boolean) {
+    const peer = this.peer(stream)
+    if (!peer || owner !== this.owner || version !== this.grant || !validId(first) || !validId(last) || first > last) return false
+    try {
+      for (let start = first; start <= last; start += pageSize) {
+        const ids = Array.from({ length: Math.min(pageSize, last - start + 1) }, (_, i) => start + i)
+        const rows = await this.readMessages(peer, ids)
+        if (rows.size !== ids.length || ![...rows.values()].every(matches)) return false
+      }
+      return await this.historyHead(stream, owner, version) === last
+    } catch { return false }
+  }
+
+  async confirmMessages(expectedOwner: Ref, rows: readonly Change[]): Promise<Set<Ref>> {
+    const stream = rows[0]?.stream
+    const peer = stream && this.peer(stream)
+    if (expectedOwner !== this.owner || !peer) return new Set()
+    try {
+      const prior = new Map<number, Change>()
+      for (const row of rows) {
+        if (row.stream !== stream || row.kind !== 'message.created') continue
+        const id = Number(parseRef(row.id).nativeId.split('/')[1])
+        if (validId(id) && row.id === telegramMessageRef(this.ctx, peer, id)) prior.set(id, row)
+      }
+      if (!prior.size) return new Set()
+      const current = await this.readMessages(peer, [...prior.keys()])
+      const visible = new Set<Ref>()
+      for (const [id, row] of current) {
+        const saved = prior.get(id)
+        if (saved && saved.thread === row.thread && saved.replyTo === row.replyTo && matchesSourceMessage(saved, row)) visible.add(row.id)
+      }
+      return visible
+    } catch { return new Set() }
+  }
+
+  private matchesDelivery(entry: Delivery, row: TelegramMessage) {
+    return row.peer === entry.peer && row.out === true && row.sender === this.ctx.selfId && !row.senderBot &&
+      validId(row.id) && !row.editDate && !row.service && !row.forwarded && !row.replyTo && !row.media && sha256Hex(row.text) === entry.hash
+  }
+
+  private async inspect(entry: Delivery): Promise<WriteResult> {
+    const { peer, id } = entry
+    if (!id || !this.canSend(peer)) return { state: 'unknown' }
+    const receipt = telegramMessageRef(this.ctx, peer, id)
+    try {
+      await this.me(true)
+      const rows = await this.call(() => this.#api.messages(peer, [id]))
+      await this.me(true)
+      const row = rows[0]
+      if (this.canSend(peer) && rows.length === 1 && row?.id === id && this.matchesDelivery(entry, row)) {
+        return { state: 'confirmed', receipt, evidence: { kind: 'read_back', reference: receipt, version: String(id) } }
+      }
+    } catch { /* Only the independent read can confirm delivery. */ }
+    return { state: 'unknown', evidence: { kind: 'provider_accepted', reference: receipt } }
+  }
+
+  async #deliver(entry: Delivery, text: string, key: string): Promise<WriteResult> {
+    try { await this.me(true) } catch { return { state: 'denied' } }
+    if (!this.canSend(entry.peer) || this.now() < this.nextSendAt) return { state: 'denied' }
+    try {
+      const sent = await this.call(() => this.#api.send(entry.peer, text, key))
+      if (!sent || !this.matchesDelivery(entry, sent)) return { state: 'unknown' }
+      entry.id = sent.id
+      return await this.inspect(entry)
+    } catch { return { state: 'unknown' } } finally {
+      this.nextSendAt = this.now() + sendIntervalMs
+    }
+  }
+
+  async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+    const peer = this.peer(target)
+    if (!peer || !this.canSend(peer) || grant !== this.grant || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      return { state: 'denied' }
+    }
+    if (op.kind !== 'send' || op.mentions?.length) return { state: 'unsupported' }
+    if (typeof op.text !== 'string' || !op.text.trim() || op.text.length > 4096 || 'target' in op) return { state: 'denied' }
+    const key = sha256Hex(idempotencyKey)
+    const hash = sha256Hex(op.text)
+    const existing = this.deliveries.get(key)
+    if (existing) {
+      if (existing.peer !== peer || existing.hash !== hash) return { state: 'denied' }
+      return existing.pending ?? this.inspect(existing)
+    }
+    if (this.sending || this.now() < this.nextSendAt || this.now() < this.floodUntil) return { state: 'denied' }
+    const entry: Delivery = { peer, hash }
+    this.deliveries.set(key, entry)
+    this.sending = true
+    try {
+      entry.pending = this.#deliver(entry, op.text, key)
+      const result = await entry.pending
+      if (result.state === 'denied') this.deliveries.delete(key)
+      return result
+    } finally {
+      entry.pending = undefined
+      this.sending = false
+    }
+  }
+
+  async reconcile(idempotencyKey: string): Promise<WriteResult> {
+    const entry = this.deliveries.get(sha256Hex(idempotencyKey))
+    if (!entry || !this.canSend(entry.peer)) return { state: 'unknown' }
+    return entry.pending ?? this.inspect(entry)
+  }
+
+  close() { return this.revoke() }
 
   async revoke() {
+    if (this.revoked) return
     this.revoked = true
-    this.member = undefined
     this.listening?.abort()
     this.peers.clear()
     this.origin.clear()
+    this.authors.clear()
+    this.deliveries.clear()
     this.directoryPages.clear()
-    await this.api.close()
+    await this.#api.close().catch(() => undefined)
   }
 }

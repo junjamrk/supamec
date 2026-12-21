@@ -27,7 +27,7 @@ import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'
 import type { LogicalRole, ModelRouter } from '../model/router.ts'
 import type { BriefingSchedule } from '../notifications/briefing-time.ts'
-import type { scheduleBriefings, UnifiedBriefingService } from '../notifications/briefings.ts'
+import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate, OutboundConnector } from '../outbound/gate.ts'
 import type { OutboundChannelRouter, ChannelPolicyDefaults } from '../outbound/router.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
@@ -62,7 +62,9 @@ export interface PersonalWorkerOptions {
   owner: string
   briefing?: BriefingSchedule
   policy: PersonalPolicy
-  chatIntake?: ChatIntakeConfig
+  /** Chat triage runs on every conversation of the sources installed from the market; nothing is configured per room. */
+  reading?: import('../reading/policy.ts').ReadingPolicy
+  chatIntake?: Omit<ChatIntakeConfig, 'scopeFor'>
   cardBindings?: readonly CardWatchBinding[]
   discoveryBindings?: readonly DiscoveryWatchBinding[]
   discoveryIntervalMs?: number
@@ -96,6 +98,7 @@ export interface PersonalWorkerOptions {
   /** Proactivity policy for `evaluateProactiveTrigger` during ingestion/tick evaluation. */
   proactivity?: ProactivityPolicy & {
     getFrontApp?: () => string | undefined
+    alertDelivery?: 'native' | 'host'
     routineIntervalMs?: number
     inboundDebounceMs?: number
     watchDiffIntervalMs?: number
@@ -104,12 +107,16 @@ export interface PersonalWorkerOptions {
   frontAppTracker?: FrontAppTracker
   onProactiveDecision?: (
     decision: ProactiveDecision,
-    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier },
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier, alert?: 'waiting' | 'deadline' },
   ) => void
   onError?: (error: unknown) => void
 }
 
 export interface EngineOptions {
+  computerFactory?: () => import('../computer/provider.ts').ComputerProvider
+  desktopSourceAdapters?: (access: NonNullable<ReturnType<import('../computer/service.ts').ComputerService['desktop']>>,
+    db: DatabaseSync) => readonly import('../connectors/source-adapter.ts').SourceAdapter[]
+  sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog
   authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   appMarket?: import('../extensions/app-market.ts').AppMarket
   localWorkflow?: import('../extensions/host-workflow.ts').PrepareLocalWorkflow
@@ -135,7 +142,8 @@ export interface EngineOptions {
     workspaceDir?: string
     watchAgentSpecs?: boolean
     initialSyncMode?: 'baseline_only' | 'backfill'
-    /** Coding agents the owner installed, driven over ACP and registered as `acp:<name>`. */
+    programDiscovery?: { isolated: boolean, bundled: boolean, overrides?: Record<string, string> }
+    /** Custom ACP commands, registered separately from discovered programs. */
     acpAgents?: readonly AcpAgentConfig[]
     freezeRunOutboundIntents?: HarnessEngineOptions['freezeRunOutboundIntents']
     cancelRunHelpers?: HarnessEngineOptions['cancelRunHelpers']
@@ -143,8 +151,8 @@ export interface EngineOptions {
   knowledge?: {
     baseDir?: string
     privateKbPath?: string
+    versionPages?: boolean
     workKbPath?: string
-    preferBunGBrain?: boolean
     privateFirstParty?: boolean
     regressionDir?: string
     defaultDreamConsolidate?: DreamConsolidator
@@ -185,21 +193,25 @@ export interface EngineOptions {
   trustedPublicKeys?: readonly string[] | Readonly<Record<string, string>>
   mcpToken?: string
   workspaceContextManager?: WorkspaceContextManager
+  providerAccess?: import('../model/provider-access.ts').ProviderAccess
   modelRouter?: ModelRouter
+  initialChiefModel?: string
   modelRouters?: Partial<Record<LogicalRole, ModelRouter>>
 }
 
 export interface MutableBootRefs {
   api: ReturnType<typeof createApi> | undefined
+  coreMcpServerUrl?: string
   activeConnectors: Record<string, UserSessionConnector>
   sources: SourceRunner[]
+  computer?: import('../computer/service.ts').ComputerService
+  sourceService?: import('../connectors/source-service.ts').SourceService
   caps: Capabilities | undefined
   worker: {
     drain: () => Promise<void>
     start: () => Promise<void>
     stop: () => Promise<void>
   } | undefined
-  briefings: ReturnType<typeof scheduleBriefings> | undefined
   verifyBriefing: ((id: number) => ReturnType<PersonalAgent['checkDigest']>) | undefined
   chats: ChatWorker | undefined
   documents: ProjectDocuments | undefined
@@ -218,7 +230,6 @@ export interface MutableBootRefs {
   sensorBus: SensorBus | undefined
   workspaceWatcher: FSWatcher | undefined
   stallTimer: NodeJS.Timeout | undefined
-  dreamTimer: NodeJS.Timeout | undefined
   routineTimer: NodeJS.Timeout | undefined
   maintenanceTimer: NodeJS.Timeout | undefined
   maybeRunDeferredAgency: ((input: {

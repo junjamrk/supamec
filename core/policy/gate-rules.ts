@@ -1,3 +1,6 @@
+import { statSync } from 'node:fs'
+import { brainStoragePath } from '../knowledge/scope.ts'
+import { canonicalizePath } from '../runtime/sandbox/env.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { resolve as resolvePath, relative as relativePath, isAbsolute as isAbsolutePath, sep as pathSep } from 'node:path'
 import { legacyInitiativeFromLevel, normalizeInitiative, type Initiative, type InitiativeLevel } from '../domain.ts'
@@ -114,7 +117,7 @@ export function compileDisclosureRegex(pattern: string): RegExp {
 }
 
 const SENSITIVE_PATH_PATTERNS = [
-  /(?:^|[/\\])private-brain(?:[/\\]|$)/iu,
+  brainStoragePath,
   /(?:^|[/\\])\.(?:ssh|aws|gnupg|kube|docker|npmrc|netrc|git-credentials)(?:[/\\]|$)/iu,
   /(?:^|[/\\])\.env(?:\.[^/\\]+)?$/iu,
   /(?:^|[/\\])keychains?(?:[/\\]|$)/iu,
@@ -127,7 +130,7 @@ const BLOCKED_SHELL_PATTERNS = [
   /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/u,
   /\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sh|bash|zsh)\b/iu,
   /\bsecurity\s+find-generic-password\b/iu,
-  /\bcat\s+[^|;\n]*(?:\.ssh\/|\.aws\/|private-brain\/)/iu,
+  /\bcat\s+[^|;\n]*(?:\.ssh\/|\.aws\/|(?:private|work)-brain\/)/iu,
 ]
 const RISKY_SHELL_PATTERNS = [/\bsudo\b/iu, /\bgit\s+push\b/iu, /\bnpm\s+publish\b/iu, /\brm\s+-[a-z]*r[a-z]*f\b/iu, /\b(?:chmod|chown)\b/iu, /\bkill\s+-9\b|\bpkill\b/iu]
 const SHELL_TOOL_NAMES = immutableSet(['bash', 'sh', 'zsh', 'exec', 'shell', 'run_command', 'run_in_sandbox', 'run_shell'])
@@ -139,7 +142,7 @@ function isInsideDir(target: string, root: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !rel.startsWith(`..${pathSep}`) && !isAbsolutePath(rel))
 }
 
-export function inspectToolArgs(input: EvaluateToolCallInput): {
+export function inspectToolArgs(input: EvaluateToolCallInput, protectedPaths: readonly string[] = []): {
   blockReason?: string; askReason?: string; untrustedReason?: string; derivedSite?: string
 } {
   const args = input.args ?? {}
@@ -149,7 +152,17 @@ export function inspectToolArgs(input: EvaluateToolCallInput): {
     const v = args[k]
     if (typeof v === 'string' && v.trim()) paths.push(v.trim())
   }
-  for (const p of paths) if (SENSITIVE_PATH_PATTERNS.some(re => re.test(p))) return { blockReason: 'sensitive_path_blocked' }
+  for (const path of paths) {
+    const target = canonicalizePath(resolvePath(input.cwd || '.', path))
+    if (SENSITIVE_PATH_PATTERNS.some(re => re.test(path) || re.test(target))
+      || protectedPaths.some(root => isInsideDir(target, root) || (input.tool === 'repo_search' && isInsideDir(root, target)))) {
+      return { blockReason: 'sensitive_path_blocked' }
+    }
+    if (input.toolKind === 'read' || input.toolKind === 'read_only') {
+      const file = statSync(target, { throwIfNoEntry: false })
+      if (file?.isFile() && file.nlink !== 1) return { blockReason: 'sensitive_path_blocked' }
+    }
+  }
 
   const roots = [...(input.allowedRoots ?? []), ...(input.cwd ? [input.cwd] : [])].map(r => resolvePath(r))
   let untrustedPath = false

@@ -1,5 +1,6 @@
+import { conversationRequest } from '../reading/conversation.ts'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
@@ -20,11 +21,10 @@ import {
   directed,
   intakeEligibility,
   loadIntakeMemoryContext,
-  requestOf,
   type ChatLine,
   type ChatScope,
 } from '../derive/chat-intake.ts'
-import { ChatWorker, createDeterministicTriageModel } from '../derive/chat-worker.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
 import { ModelFailure } from '../model/structured.ts'
@@ -45,13 +45,16 @@ const group1 = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nat
 const dm1 = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_dm_synth_1' })
 const msg = (id: string) => formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
 
-it('loads owner memory aliases, entity aliases, work-brain KB, and active rules during chat-intake & ChatWorker triage', async t => {
+it('uses recalled owner and entity aliases and work knowledge during chat-intake & ChatWorker triage', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'a4-intake-mem-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const brainDir = join(dir, 'work-brain')
-  mkdirSync(join(brainDir, 'people'), { recursive: true })
-  writeFileSync(join(brainDir, 'MEMORY.md'), '# Work Memory\n- 发布窗口约定：每周四 18:00 截止\n', 'utf8')
-  writeFileSync(join(brainDir, 'people', 'peer_a.md'), '# peer_a\nopen_id: ou_synth_peer_a\naliases: collab_a, 协同方A\n', 'utf8')
+  const knowledge = {
+    entityAliases: [
+      { ref: me, name: 'synth_nick', aliases: ['组长代号'], source: 'work-brain' },
+      { ref: peerA, name: 'peer_a', aliases: ['collab_a', '协同方A'], source: 'work-brain' },
+    ],
+    memories: [{ section: 'kb', project: 'proj-alpha', key: 'release_rule', value: '每周四封版需要确认压测报告' }],
+  }
 
   const store = new Store(join(dir, 'state.sqlite'))
   t.after(() => store.close())
@@ -59,33 +62,6 @@ it('loads owner memory aliases, entity aliases, work-brain KB, and active rules 
 
   store.directory(group1, { ref: group1, kind: 'group', title: '合成研发群' }, nowIso)
   store.participant({ ref: peerA, displayName: 'peer_a', kind: 'human' }, nowIso)
-  store.ownerMemory.writeMemory({
-    owner,
-    section: 'user',
-    project: 'global',
-    key: 'owner_aliases',
-    value: '["synth_nick","组长代号"]',
-    origin: 'owner_local',
-    at: 1000,
-  })
-  store.ownerMemory.writeMemory({
-    owner,
-    section: 'fact',
-    project: 'proj-alpha',
-    key: 'alias:peer_a',
-    value: `${peerA}, peer_a, collab_a`,
-    origin: 'owner_local',
-    at: 1100,
-  })
-  store.ownerMemory.writeMemory({
-    owner,
-    section: 'fact',
-    project: 'proj-alpha',
-    key: 'release_rule',
-    value: '每周四封版需要确认压测报告',
-    origin: 'owner_local',
-    at: 1200,
-  })
 
   const scope: ChatScope = {
     owner,
@@ -95,7 +71,6 @@ it('loads owner memory aliases, entity aliases, work-brain KB, and active rules 
     stream: group1,
     aliases: [],
     sensitivity: 'normal',
-    workBrainDir: brainDir,
   }
   const lineByAlias: ChatLine = {
     id: msg('m_alias_1'),
@@ -110,17 +85,15 @@ it('loads owner memory aliases, entity aliases, work-brain KB, and active rules 
   assert.equal(intakeEligibility(lineByAlias, scope, 'group', new Map()), 'unaddressed')
 
   // With loadIntakeMemoryContext, owner alias + entity alias + active memory/KB are resolved!
-  const memCtx = loadIntakeMemoryContext(store, scope, [lineByAlias])
+  const memCtx = loadIntakeMemoryContext(store, scope, [lineByAlias], { knowledge })
   assert.ok(memCtx.ownerAliases.includes('组长代号'))
   assert.ok(memCtx.entityAliases.some(e => e.ref === peerA && e.name === 'peer_a'))
-  assert.ok(memCtx.entityAliases.some(e => e.ref === 'ou_synth_peer_a' && e.aliases.includes('collab_a')))
+  assert.ok(memCtx.entityAliases.some(e => e.ref === peerA && e.aliases.includes('collab_a')))
   assert.ok(memCtx.memories.some(m => m.key === 'release_rule'))
   assert.equal(directed(lineByAlias, scope, 'group', new Map(), memCtx), true)
 
-  const req = requestOf(scope, 'group', [lineByAlias], [], [], new Map(), memCtx)
-  const reqPayload = JSON.parse(req.context) as { memoryContext?: { ownerAliases?: string[], memories?: unknown[] } }
-  assert.ok(reqPayload.memoryContext?.ownerAliases?.includes('组长代号'))
-  assert.ok((reqPayload.memoryContext?.memories?.length ?? 0) >= 1)
+  const req = conversationRequest(scope, 'group', [{ line: lineByAlias }])
+  assert(!JSON.stringify(req).includes('release_rule'))
 
   // accepted() resolves counterparty using entity alias ("collab_a" -> peerA Ref)
   const resolvedSignals = accepted(scope, 'v1', 'synth-model', 'group', [lineByAlias], [], [], [
@@ -137,8 +110,7 @@ it('loads owner memory aliases, entity aliases, work-brain KB, and active rules 
   assert.equal(resolvedSignals.length, 1)
   assert.equal(resolvedSignals[0]!.peer, peerA)
 
-  // ChatWorker uses triageModel and falls back deterministically when offline (transport failure),
-  // AND degrades ungrounded state assertions / markup via validateVerdict + degradeChatTitle.
+  // No provider result is a pending decision. It must not create a guessed obligation.
   const clock = new VirtualClock(nowIso)
   const ev1: Change = {
     id: msg('cw_1'),
@@ -181,9 +153,8 @@ it('loads owner memory aliases, entity aliases, work-brain KB, and active rules 
     store,
     clock,
     {
-      scopes: [{ ...scope, reminders: true }],
-      triageModel: offlineTriageModel,
-      deterministicFallback: true,
+      scopeFor: (c, o, s) => c === scope.connector && o === scope.sessionOwner && s === scope.stream ? { ...scope, reminders: true } : undefined,
+      model: offlineTriageModel,
     },
     { larkx: connector },
     () => true,
@@ -194,17 +165,11 @@ it('loads owner memory aliases, entity aliases, work-brain KB, and active rules 
   await clock.advanceBy(120_000)
 
   assert.equal(triageCalls, 1)
-  const observed = store.funnel.listObserve(owner)
-  assert.ok(observed.some(o => o.anchor === ev1.id && o.model === 'deterministic-offline-triage-v1'))
-  // Ungrounded state phrase ("已合入") in deterministic/model summary is degraded cleanly to L3!
-  const cands = store.funnel.listCandidates(owner)
-  assert.ok(cands.some(c => c.anchor === ev1.id && c.tier === 'L3' && !c.title.includes('[卡片]')))
-
-  // Deterministic triage model standalone check
-  const det = createDeterministicTriageModel()
-  const detOut = await det.generate(requestOf(scope, 'dm', [lineByAlias], [], []))
-  assert.equal(detOut.items.length, 1)
-  assert.equal(detOut.items[0]!.confidence, 'low')
+  assert.equal(store.funnel.listObserve(owner).filter(o => o.anchor === ev1.id).length, 0)
+  assert.equal(store.funnel.listCandidates(owner).filter(o => o.anchor === ev1.id).length, 0)
+  await clock.advanceBy(10 * 86_400_000)
+  assert.equal(triageCalls, 1)
+  assert.equal(store.rawDb.prepare('SELECT judge_wait FROM reading_items WHERE event=?').get(ev1.id)?.judge_wait, 'provider_error')
 })
 
 it('ChiefAgent ranks all memory beyond item #20 within <=2000 tokens, enforces sensitivity, and degrades ungrounded answers', async t => {

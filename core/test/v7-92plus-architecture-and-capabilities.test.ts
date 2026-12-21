@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,6 +14,7 @@ import {
 import { DreamEngine } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { filterImplicitlyGroundedTargets } from '../knowledge/memory/attribution.ts'
+import type { ModelRequest } from '../ports.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import { sanitizeChildEnv } from '../runtime/sandbox.ts'
 import { signWebhookPayload } from '../security/webhook.ts'
@@ -53,15 +55,9 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
     const mockTriage = {
       model: 'internal/triage',
       firstParty: true,
-      async generate<T>(): Promise<T> {
+      async generate<T>(request: ModelRequest<T>): Promise<T> {
         triageCalled += 1
-        return {
-          mode: 'fast_path',
-          confidence: 0.96,
-          reason: 'verified read-only production health check',
-          requiresVerification: false,
-          suggestedSubagentCount: 0,
-        } as unknown as T
+        return request.output.parse({ items: [{ id: 'request', answers: { mode: 'fast_path' } }] })
       },
     }
     const semanticOverride = await router.classifyAsync(
@@ -89,7 +85,7 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
     assert.ok(structDiff.structuralPrinciples.some(p => p.includes('links, PR/commit refs, or explicit metric evidence')))
     assert.ok(structDiff.structuralPrinciples.some(p => p.includes('preconditions, risk boundaries, or rollback/fallback')))
 
-    // 2b. Nuanced semantic edit (`isInstanceSpecificOnly`) distilled asynchronously via triageModel into dual-brain playbook
+    // 2b. Nuanced semantic edit (`isInstanceSpecificOnly`) distilled asynchronously via the reading source into dual-brain playbook
     const store = new Store(join(tmp, 'state.sqlite'))
     t.after(() => store.close())
     const dualBrain = new DualBrainKB({ baseDir: join(tmp, 'brains'), store })
@@ -104,18 +100,9 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
       editedText: '根因已确认为下游连接池耗尽而非偶发抖动，我今天下班前闭环连接池扩容。',
       memfs: dualBrain.memfs,
       onObservation: (p) => observedPrinciples.push(p),
-      triageModel: {
-        model: 'internal/style-triage',
-        firstParty: true,
-        async generate<T>(): Promise<T> {
-          return {
-            isGeneralizablePrinciple: true,
-            principles: [
-              'Replace speculative root-cause guessing with verified causal statements and explicit personal ownership',
-            ],
-          } as unknown as T
-        },
-      },
+      readingModels: voiceStyleFixture(store, {
+        principles: ['Replace speculative root-cause guessing with verified causal statements and explicit personal ownership'],
+      }),
       nowMs: Date.parse('2026-12-09T12:00:00.000Z'),
     })
     assert.equal(distilled.updated, true)
@@ -123,25 +110,20 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
     const workPlaybook = dualBrain.memfs.readFile('work', 'system/style-playbook.md') ?? ''
     assert.ok(workPlaybook.includes('Replace speculative root-cause guessing'))
 
-    // L4 guard blocks third-party triageModel on semantic style distillation
-    let externalTriageLeak = 0
-    await distillSemanticStyleFromCorrectionAsync({
-      owner: 'owner_v7',
-      kind: 'draft_edited',
-      originalText: '先发第一版方案',
-      editedText: '先发经过法务复核的正式版方案',
-      sensitivity: 'l4',
-      firstParty: false,
-      memfs: dualBrain.memfs,
-      triageModel: {
-        model: 'external/mini',
-        async generate<T>(): Promise<T> {
-          externalTriageLeak += 1
-          return { isGeneralizablePrinciple: true, principles: ['Should never run'] } as unknown as T
+    // The shared reader must receive a protected context. A refusal leaves the item pending.
+    const guarded = await distillSemanticStyleFromCorrectionAsync({
+      owner: 'owner_v7', kind: 'draft_edited', originalText: '先发第一版方案',
+      editedText: '先发经过法务复核的正式版方案', sensitivity: 'l4', memfs: dualBrain.memfs,
+      readingModels: {
+        async decide(_request, context) {
+          assert.equal(context.sensitivity, 'l4')
+          return { status: 'unavailable', reason: 'privacy' }
         },
+        async extract() { throw Error('Unexpected extraction') },
       },
     })
-    assert.equal(externalTriageLeak, 0)
+    assert.equal(guarded.updated, false)
+    assert.equal(guarded.waiting, 'privacy')
 
     // 2c. Bilingual paraphrase-resilient memory attribution (English KB page -> Chinese paraphrased answer)
     const grounded = filterImplicitlyGroundedTargets(

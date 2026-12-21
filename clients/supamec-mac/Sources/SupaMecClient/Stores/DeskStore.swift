@@ -1,19 +1,27 @@
-import AppKit
 import Combine
-import CryptoKit
 import Foundation
 import SwiftUI
 import SupaMecAPI
+
+enum OutboundPause: Equatable {
+  case initial, active, paused, changing, unconfirmed
+
+  var blocked: Bool { self != .active }
+}
 
 @MainActor
 public final class DeskStore: ObservableObject {
   let api: CoreClient
   weak var inbox: CoreInbox?
 
-  @Published public var subView: DeskSubView = .queue
+  @Published public var subView: DeskSubView = .canvas
   @Published public var sortMode: DeskSortMode = .leverage
   @Published public var canvasAxis: DeskCanvasAxis = .project
-  @Published public var selectedId: String?
+  @Published public var selectedId: String? {
+    didSet {
+      if oldValue != selectedId { dismissPendingRedLineApproval() }
+    }
+  }
   @Published public var shieldOpen = false
   @Published public var ruleTipDismissed = false
   @Published public var privacyMasked = false
@@ -25,7 +33,6 @@ public final class DeskStore: ObservableObject {
 
   @Published private(set) var episodes: [DeskEpisode] = []
   @Published private(set) var edges: [DeskEdge] = []
-  @Published private(set) var briefings: [BriefingPage.Window] = []
   @Published private(set) var rules: [RuleSummary] = []
   @Published var knowledge: [String: DeskKnowledgeSummary] = [:]
   @Published private(set) var rawPendingCount = 0
@@ -36,42 +43,26 @@ public final class DeskStore: ObservableObject {
   @Published var overlay = DeskOverlay()
   @Published var pendingUndo: DeskPendingUndo?
   @Published var undoProgress: Double = 1.0
-  @Published public private(set) var deskView: DeskApiResponse?
   @Published public private(set) var deskPendingMe: [DeskApiCard] = []
   @Published public private(set) var deskWaitingOther: [DeskApiCard] = []
   @Published public private(set) var deskBriefItems: [DeskApiBriefItem] = []
   @Published public private(set) var suppressedCount = 0
   @Published public var perceptionStats: PerceptionStats?
   @Published public var fadingOutIds: Set<String> = []
-  @Published public private(set) var openLoops: [OpenLoopRecord] = []
   @Published public private(set) var morningNote: MorningNote?
   @Published public private(set) var proposals: [LearningProposal] = []
   @Published public private(set) var evolutionRules: [EvolutionRule] = []
   @Published public private(set) var dreamRuns: [DreamRun] = []
 
-  /// R7: Enforces 1-conversation 1-live-card semantics across Desk active loop cards.
-  public var activeOpenLoopCards: [DeskApiCard] {
-    var seenKeys = Set<String>()
-    var out: [DeskApiCard] = []
-    for card in deskPendingMe {
-      let convKey = (card.entityKey?.isEmpty == false ? card.entityKey : nil)
-        ?? (card.stream?.isEmpty == false ? card.stream : nil)
-        ?? card.id
-      if seenKeys.insert(convKey).inserted {
-        out.append(card)
-      }
-    }
-    return out
-  }
   @Published public private(set) var latestDreamBrief: DreamBriefSummary?
   @Published public private(set) var dreamDiffs: [String: String] = [:]
   @Published public private(set) var memoryPaused = false
-  @Published private(set) var quickMutes: [SuperAgentMute] = []
-  @Published private(set) var ownerMemory: [SuperAgentMemoryRecord] = []
-  @Published private(set) var latestDigest: SuperAgentDigest?
-  @Published var chiefThinking = false
   @Published public internal(set) var coreApiReady = false
   @Published public var pendingRedLineApproval: DeskPendingRedLineApproval?
+  @Published var episodeReplyBusy = false
+  var outboundGeneration = UUID()
+  @Published var rewriteGeneration: UUID?
+  @Published var rewriteError: String?
   @Published public var superAgentToast: String?
   @Published public var ownerSensitivityL4: Bool = {
     if UserDefaults.standard.object(forKey: "superagent.ownerSensitivityL4") == nil { return true }
@@ -84,7 +75,6 @@ public final class DeskStore: ObservableObject {
       }
     }
   }
-  @Published public var chiefSessionId: String = UUID().uuidString.lowercased()
   @Published public var chiefOfflineError: String?
   var reportedVisibleIntentKeys: Set<String> = []
 
@@ -93,9 +83,6 @@ public final class DeskStore: ObservableObject {
     return l4 ? "l4" : "normal"
   }
 
-  public var isDemoMode: Bool {
-    inbox?.loadedSuperAgent?.demoMode ?? SuperAgentStore.isDemoLaunch()
-  }
   public var activeDreamBrief: DreamBriefSummary? {
     if let latestDreamBrief { return latestDreamBrief }
     guard let item = deskBriefItems.first(where: { $0.kind == "dream" }) else { return nil }
@@ -110,75 +97,87 @@ public final class DeskStore: ObservableObject {
   }
 
   private var lastPage: LedgerPage?
-  private var lastDetails: [String: LedgerItem] = [:]
-  var lastProposals: [String: RuleProposal] = [:]
+  private var clues: [ClueSummary] = []
   private var noticeKnowledgeByObl: [String: String] = [:]
-  private var noticeKnowledgeByPrefix: [(prefix: String, project: String, id: String)] = []
+  private var projectedEnglish = L10n.isEnglish
+  private var projectionInputs: AnyCancellable?
+  private var languageChanges: AnyCancellable?
   var undoTask: Task<Void, Never>?
   var undoCommit: (@MainActor () async -> Void)?
   var undoCancel: (@MainActor () async -> Void)?
   private var refreshGeneration = UUID()
+  private var deskGeneration = UUID()
+  private var cancelledEpisodeIds: Set<String> = []
 
   public var pendingCount: Int { episodes.filter { $0.status == .pending }.count }
   public var runningCount: Int { episodes.filter { $0.job?.status == .running }.count }
   public var walCount: Int { overlay.walReceipts.count }
-  public var frozen: Bool { overlay.frozen }
-  public var latestBriefingLabel: String? {
-    guard let first = briefings.first else { return nil }
-    return first.stamp(first.slot, english: false)
-  }
-
-  public func workerStatus(_ worker: DeskWorker) -> (text: String, running: Bool) {
-    if let ep = episodes.first(where: { $0.job?.worker == worker }) {
-      switch ep.job?.status {
-      case .running: return ("只读备料中…", true)
-      case .stale: return ("输入已过期 · 待重跑", false)
-      case .done: return ("产出待审", false)
-      default: break
-      }
-    }
-    return ("待命", false)
-  }
+  @Published private(set) var pause: OutboundPause = .initial
+  private var pauseRequest = UUID()
+  public var frozen: Bool { pause.blocked }
 
   init(client: CoreClient, inbox: CoreInbox? = nil) {
     self.api = client
     self.inbox = inbox
+    // Projected labels are resolved in one language; a switch while the app runs projects them again.
+    languageChanges = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in
+        guard let self, self.projectedEnglish != L10n.isEnglish else { return }
+        self.reproject()
+      }
   }
 
-  public func refresh() async {
+  /// The web marks a task ready from its harness runs and draws it with its session's avatar, so the desk projects
+  /// again whenever the runs or the session list change.
+  private func observeProjectionInputs() {
+    guard projectionInputs == nil, let store = inbox?.loadedSuperAgent else { return }
+    projectionInputs = store.harness.$harnessRuns.map { _ in () }
+      .merge(with: store.harness.$harnessSessions.map { _ in () }, store.navigation.$rows.map { _ in () })
+      .dropFirst(3)
+      .debounce(for: .milliseconds(80), scheduler: RunLoop.main)
+      .sink { [weak self] in self?.reproject() }
+  }
+
+  func refreshLedgerIfNeeded() async {
+    guard !privacyMasked, !Task.isCancelled else { return }
+    let generation = refreshGeneration
+    do {
+      let next: LedgerPage = try await api.request(["api", "ledger"])
+      guard generation == refreshGeneration, !Task.isCancelled, !privacyMasked else { return }
+      if let previous = lastPage, previous.sameTasks(as: next), errorMessage == nil { return }
+      await loadLedger(next)
+    } catch {
+      guard generation == refreshGeneration, !Task.isCancelled, !privacyMasked else { return }
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  public func refresh() async { await loadLedger(nil) }
+
+  private func loadLedger(_ snapshot: LedgerPage?) async {
     let gen = UUID()
+    let conflicts = overlay.staleReasons.keys
     refreshGeneration = gen
     loading = true
     defer { if refreshGeneration == gen { loading = false } }
     do {
-      let page: LedgerPage = try await api.request(["api", "ledger"])
+      let page: LedgerPage
+      if let snapshot { page = snapshot }
+      else { page = try await api.request(["api", "ledger"]) }
       guard refreshGeneration == gen, !Task.isCancelled else { return }
 
-      var details: [String: LedgerItem] = [:]
-      var proposals: [String: RuleProposal] = [:]
-      for item in page.items {
-        if let d: LedgerItem = try? await api.request(["api", "obligations", item.id]) {
-          details[item.id] = d
-        }
-        if ["pending_me", "waiting_other", "snoozed"].contains(item.state),
-           let rp: RuleProposal = try? await api.request(["api", "obligations", item.id, "rule"]) {
-          proposals[item.id] = rp
-        }
-      }
+      async let clueList = try? api.send(CoreAPI.listClues(limit: 100))
       let ruleList: RuleList? = try? await api.request(["api", "rules"])
-      let briefPage: BriefingPage? = try? await api.request(["api", "briefings"])
       let noticePage: DeskNoticePage? = try? await api.request(["api", "notifications"])
 
       var oblMap: [String: String] = [:]
-      var prefList: [(String, String, String)] = []
       var kIds = Set<String>()
       for row in noticePage?.items ?? [] {
-        for raw in row.knowledgeRefs {
-          let kid = KnowledgeReference(raw)?.id ?? raw
-          kIds.insert(kid)
-          if let oid = row.obligationId, !oid.isEmpty, oblMap[oid] == nil { oblMap[oid] = kid }
-          if let proj = row.project { prefList.append((row.reason, proj, kid)) }
-        }
+        guard let raw = row.knowledgeRefs.first else { continue }
+        let kid = KnowledgeReference(raw)?.id ?? raw
+        kIds.insert(kid)
+        if let oid = row.obligationId, !oid.isEmpty, oblMap[oid] == nil { oblMap[oid] = kid }
       }
       var kMap: [String: DeskKnowledgeSummary] = [:]
       for kid in kIds {
@@ -188,20 +187,25 @@ public final class DeskStore: ObservableObject {
           kMap[kid] = DeskKnowledgeSummary(id: kw.version.id, version: kw.version, revision: kw.version.revision, project: kw.version.project, hours: hrs, canEdit: kw.canEdit, excerpt: kw.excerpt)
         }
       }
+      let snapshot = await clueList
       guard refreshGeneration == gen, !Task.isCancelled else { return }
+      clues = snapshot?.clues ?? []
       lastPage = page
-      lastDetails = details
-      lastProposals = proposals
+      for id in conflicts { overlay.staleReasons[id] = nil }
+      cancelledEpisodeIds.removeAll()
       noticeKnowledgeByObl = oblMap
-      noticeKnowledgeByPrefix = prefList
       knowledge = kMap
       rules = ruleList?.items ?? []
-      briefings = briefPage?.windows ?? []
       rawPendingCount = page.pending_me.count
       verificationIncomplete = page.verificationIncomplete == true
       coreApiReady = true
       errorMessage = nil
       syncCoreToSuperAgent()
+      if let harness = inbox?.loadedSuperAgent?.harness {
+        await harness.refreshHarnessState()
+        guard refreshGeneration == gen, !Task.isCancelled else { return }
+      }
+      observeProjectionInputs()
       reproject()
       await refreshSuperAgent()
     } catch {
@@ -243,22 +247,16 @@ public final class DeskStore: ObservableObject {
   }
 
   public func refreshSuperAgent() async {
+    let gen = UUID()
+    deskGeneration = gen
     async let deskReq: DeskApiResponse? = try? api.request(["api", "desk"], query: [URLQueryItem(name: "includePerception", value: "1")])
-    async let mutesReq: SuperAgentMuteList? = try? api.request(["api", "mutes"])
-    async let memReq: SuperAgentMemoryList? = try? api.request(["api", "memory"])
     async let memStatusReq: SuperAgentMemoryStatusResponse? = try? api.request(["api", "memory", "status"])
     async let digestReq: SuperAgentDigest? = try? api.request(["api", "digest", "latest"])
-    async let openLoopsReq: OpenLoopListResponse? = try? api.request(["api", "open-loops"])
-    async let proposalsReq: ProposalsListResponse? = {
-      if let direct: ProposalsListResponse = try? await api.request(["api", "proposals"]) {
-        return direct
-      }
-      return try? await api.request(["api", "learnings"])
-    }()
+    async let proposalsReq: ProposalsListResponse? = try? api.request(["api", "proposals"])
 
     let fetchedDesk = await deskReq
+    guard gen == deskGeneration, !Task.isCancelled else { return }
     if let fetchedDesk {
-      deskView = fetchedDesk
       deskPendingMe = fetchedDesk.pending_me.filter { $0.cancelledOob != true }
       deskWaitingOther = fetchedDesk.waiting_other.filter { $0.cancelledOob != true }
       deskBriefItems = fetchedDesk.brief
@@ -267,108 +265,21 @@ public final class DeskStore: ObservableObject {
         perceptionStats = stats
       }
     }
-    quickMutes = (await mutesReq)?.items ?? []
-    ownerMemory = (await memReq)?.items ?? []
     if let memStatus = await memStatusReq {
       if let paused = memStatus.paused { memoryPaused = paused }
       let runs = memStatus.resolvedDreamRuns
       if !runs.isEmpty { dreamRuns = runs }
     }
     let digest = await digestReq
-    latestDigest = digest
     if let note = digest?.resolvedMorningNote {
       morningNote = note
     }
-    if let fetchedLoops = await openLoopsReq {
-      openLoops = fetchedLoops.resolvedItems
-    }
-    let fetchedProposals = await proposalsReq
-    if let items = fetchedProposals?.resolvedItems, !items.isEmpty {
-      proposals = items
-    } else if let briefingProposals = digest?.resolvedProposals, !briefingProposals.isEmpty {
-      proposals = briefingProposals
-    }
-    if let evo = fetchedProposals?.resolvedEvolutionRules, !evo.isEmpty {
-      evolutionRules = evo
+    if let fetchedProposals = await proposalsReq {
+      proposals = fetchedProposals.items
+      evolutionRules = fetchedProposals.evolutionRules
     }
     rebuildLatestDreamBrief()
-    applyDeskWaitingMetadataToEpisodes()
     syncCoreToSuperAgent()
-  }
-
-  @discardableResult
-  public func keepMorningNote() async -> Bool {
-    guard let note = morningNote else { return false }
-    let targetId = note.dreamId ?? note.id
-    do {
-      if !targetId.isEmpty {
-        let body = try JSONSerialization.data(withJSONObject: ["action": "keep", "noteId": note.id])
-        do {
-          _ = try await api.requestData(["api", "memory", "dream", targetId, "keep"], method: "POST", body: body)
-        } catch CoreError.missing {
-          _ = try await api.requestData(["api", "proposals", "dream", targetId, "keep"], method: "POST", body: body)
-        }
-      }
-      morningNote?.status = "kept"
-      superAgentToast = "已保留今日晨间笔记"
-      return true
-    } catch {
-      errorMessage = "保留晨间笔记失败：\(error.localizedDescription)"
-      superAgentToast = errorMessage
-      return false
-    }
-  }
-
-  @discardableResult
-  public func undoMorningNote() async -> Bool {
-    guard let note = morningNote else { return false }
-    let dreamId = (note.dreamId?.isEmpty == false ? note.dreamId : nil)
-      ?? activeDreamBrief?.dreamId
-      ?? dreamRuns.first?.dreamId
-    if let dreamId, !dreamId.isEmpty {
-      await revertDreamRun(dreamId: dreamId)
-    }
-    morningNote?.status = "reverted"
-    superAgentToast = "已撤销晨间 Dream 更新"
-    return true
-  }
-
-  @discardableResult
-  public func actOnProposal(id proposalId: String, action: String) async -> Bool {
-    let cleanId = proposalId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !cleanId.isEmpty, ["confirm", "reject", "dismiss"].contains(cleanAction) else { return false }
-    do {
-      let body = try JSONSerialization.data(withJSONObject: [:])
-      _ = try await api.requestData(["api", "proposals", cleanId, cleanAction], method: "POST", body: body)
-      proposals.removeAll { $0.id == cleanId }
-      inbox?.loadedSuperAgent?.memory.proposals.removeAll { $0.id == cleanId }
-      superAgentToast = cleanAction == "confirm" ? "已确认策略建议" : "已忽略建议"
-      return true
-    } catch {
-      errorMessage = "处理建议失败：\(error.localizedDescription)"
-      superAgentToast = errorMessage
-      return false
-    }
-  }
-
-  @discardableResult
-  public func performOpenLoopAction(loopId: String, action: String, until: String? = nil) async -> Bool {
-    let cleanId = loopId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !cleanId.isEmpty, ["done", "snooze", "ignore", "reopen"].contains(cleanAction) else { return false }
-    var payload: [String: Any] = ["action": cleanAction]
-    if let until, !until.isEmpty { payload["until"] = until }
-    guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return false }
-    do {
-      _ = try await api.requestData(["api", "open-loops", cleanId, "action"], method: "POST", body: body)
-      await refreshSuperAgent()
-      superAgentToast = "已更新跟进卡片状态"
-      return true
-    } catch {
-      errorMessage = "更新卡片失败：\(error.localizedDescription)"
-      return false
-    }
   }
 
   static func extractPageCount(from text: String) -> Int {
@@ -382,7 +293,7 @@ public final class DeskStore: ObservableObject {
       latestDreamBrief = DreamBriefSummary(
         dreamId: active.dreamId,
         pagesUpdated: active.pagesUpdated,
-        summaryText: "昨晚自动更新了 \(active.pagesUpdated) 页，查看 diff / 一键撤销 (git revert)",
+        summaryText: sessionText("macDeskUpdatedPages", ["n": String(active.pagesUpdated)]),
         status: active.status,
         diffSummary: active.diffSummary,
         createdAt: active.createdAt
@@ -395,7 +306,7 @@ public final class DeskStore: ObservableObject {
         latestDreamBrief = DreamBriefSummary(
           dreamId: matching.dreamId,
           pagesUpdated: matching.pagesUpdated,
-          summaryText: "已撤销自动更新（\(matching.dreamId)）",
+          summaryText: sessionText("macDeskRevertedRun", ["id": matching.dreamId]),
           status: matching.status,
           diffSummary: matching.diffSummary,
           createdAt: matching.createdAt
@@ -414,8 +325,8 @@ public final class DeskStore: ObservableObject {
     }
     if let latest = dreamRuns.first {
       let text = (latest.status == "manual_reverted" || latest.status == "auto_reverted")
-        ? "已撤销自动更新（\(latest.dreamId)）"
-        : "昨晚自动更新了 \(latest.pagesUpdated) 页，查看 diff / 一键撤销 (git revert)"
+        ? sessionText("macDeskRevertedRun", ["id": latest.dreamId])
+        : sessionText("macDeskUpdatedPages", ["n": String(latest.pagesUpdated)])
       latestDreamBrief = DreamBriefSummary(
         dreamId: latest.dreamId,
         pagesUpdated: latest.pagesUpdated,
@@ -445,7 +356,7 @@ public final class DeskStore: ObservableObject {
       syncCoreToSuperAgent()
       return diff
     } catch {
-      errorMessage = "读取 Dream diff 失败：\(error.localizedDescription)"
+      errorMessage = sessionText("macDeskDiffError", ["error": error.localizedDescription])
       return nil
     }
   }
@@ -491,65 +402,62 @@ public final class DeskStore: ObservableObject {
       deskBriefItems.removeAll { $0.kind == "dream" && $0.id == cleanId }
       rebuildLatestDreamBrief()
       syncCoreToSuperAgent()
-      superAgentToast = "已一键撤销本次知识更新 (git revert)"
+      superAgentToast = sessionText("macDeskChangesUndone")
       await refreshSuperAgent()
       return true
     } catch {
-      errorMessage = "撤销知识更新失败：\(error.localizedDescription)"
+      errorMessage = sessionText("macDeskRevertError", ["error": error.localizedDescription])
       return false
     }
   }
 
-  func undoQuickMute(id: String) async {
-    do {
-      let _: SuperAgentGenericAck = try await api.request(["api", "mutes", id, "undo"], body: Data("{}".utf8))
-      superAgentToast = "已撤销快捷静音"
-      await refreshSuperAgent()
-    } catch {
-      errorMessage = "撤销静音失败：\(error.localizedDescription)"
-    }
-  }
-
-  func writeOwnerMemory(section: String, key: String, value: String, project: String = "global") async {
-    let payload: [String: String] = ["section": section, "project": project, "key": key, "value": value, "sourceRef": "owner:supamec-mac"]
-    guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    do {
-      let _: SuperAgentGenericAck = try await api.request(["api", "memory"], body: body)
-      superAgentToast = "已记住「\(key)」（可随时撤销）"
-      await refreshSuperAgent()
-    } catch {
-      errorMessage = "写入记忆失败：\(error.localizedDescription)"
-    }
-  }
-
-  func undoOwnerMemory(id: String) async {
-    do {
-      let _: SuperAgentGenericAck = try await api.request(["api", "memory", id, "undo"], body: Data("{}".utf8))
-      superAgentToast = "已撤销该条记忆"
-      await refreshSuperAgent()
-    } catch {
-      errorMessage = "撤销记忆失败：\(error.localizedDescription)"
-    }
+  func setCustomDraft(_ text: String?, for episodeId: String, feedback: String? = nil) {
+    guard let index = episodes.firstIndex(where: { $0.id == episodeId }) else { return }
+    if selectedId == episodeId { dismissPendingRedLineApproval() }
+    overlay.customDrafts[episodeId] = text
+    if feedback != nil || text == nil { overlay.feedback[episodeId] = feedback }
+    episodes[index].customDraft = text
+    episodes[index].feedback = overlay.feedback[episodeId]
   }
 
   func reproject() {
     guard let page = lastPage else { return }
+    let store = inbox?.loadedSuperAgent
+    projectedEnglish = L10n.isEnglish
     let built = DeskProjection.build(
       page: page,
-      details: lastDetails,
-      proposals: lastProposals,
       knowledgeById: knowledge,
       noticeKnowledgeByObligation: noticeKnowledgeByObl,
-      noticeKnowledgeByPrefix: noticeKnowledgeByPrefix,
-      overlay: overlay
+      overlay: overlay,
+      runs: store?.harness.harnessRuns ?? [],
+      harnessSessions: store?.harness.harnessSessions ?? [],
+      rooms: store?.navigation.rows ?? [],
+      clues: clues
     )
-    episodes = built.episodes
-    edges = built.edges
+    var next = built.episodes.filter { !cancelledEpisodeIds.contains($0.id) }
+    let edited = Set(overlay.customDrafts.keys).union(overlay.feedback.keys).union(overlay.driftWarnings.keys)
+    for id in edited {
+      let index = next.firstIndex { $0.id == id }
+      if let index, let old = episodes.first(where: { $0.id == id }), old.memberVersions == next[index].memberVersions {
+        continue
+      }
+      overlay.customDrafts[id] = nil
+      overlay.feedback[id] = nil
+      overlay.driftWarnings[id] = nil
+      if let index {
+        next[index].customDraft = nil
+        next[index].feedback = nil
+        next[index].driftWarning = nil
+      }
+    }
+    episodes = next
+    edges = built.edges.filter { !cancelledEpisodeIds.contains($0.from) && !cancelledEpisodeIds.contains($0.to) }
     mergedSaved = built.mergedSaved
-    applyDeskWaitingMetadataToEpisodes()
     if selectedId == nil || !episodes.contains(where: { $0.id == selectedId }) {
-      let ranked = DeskProjection.rankPending(episodes.filter { $0.status == .pending }, mode: sortMode)
-      selectedId = ranked.first?.id ?? episodes.first?.id
+      selectedId = rankedPending.first?.id ?? episodes.first?.id
+    }
+    if pendingRedLineApproval != nil && currentRedLineApproval == nil {
+      dismissPendingRedLineApproval()
     }
   }
 
@@ -575,10 +483,10 @@ public final class DeskStore: ObservableObject {
         }
       }
       syncCoreToSuperAgent()
-      superAgentToast = cleanAction == "lock" ? "已锁定该进化规则" : (cleanAction == "blacklist" ? "已拉黑该规则" : "已撤销规则变更")
+      superAgentToast = cleanAction == "lock" ? sessionText("macDeskRuleLocked") : (cleanAction == "blacklist" ? sessionText("macDeskRuleBlocked") : sessionText("macDeskRuleReverted"))
       return true
     } catch {
-      errorMessage = "更新进化规则失败：\(error.localizedDescription)"
+      errorMessage = sessionText("macDeskRuleError", ["error": error.localizedDescription])
       superAgentToast = errorMessage
       return false
     }
@@ -611,68 +519,35 @@ public final class DeskStore: ObservableObject {
     }
     guard !candidateIds.isEmpty else { return }
     let matchSet = Set(candidateIds)
-    let matchedCardIds = deskPendingMe.filter { card in
+    let matchedCardIds = (deskPendingMe + deskWaitingOther).filter { card in
       matchSet.contains(card.id)
         || (card.stream.map { matchSet.contains($0) } ?? false)
         || (card.entityKey.map { matchSet.contains($0) } ?? false)
         || (card.effectiveIntentKey.map { matchSet.contains($0) } ?? false)
     }.map(\.id)
+    let matches = matchSet.union(matchedCardIds)
     let matchedEpIds = episodes.filter { ep in
-      matchSet.contains(ep.id)
-        || matchSet.contains(ep.primary.id)
-        || ep.members.contains(where: { matchSet.contains($0.id) })
-        || (ep.primary.entityKey.map { matchSet.contains($0) } ?? false)
+      matches.contains(ep.id) || ep.members.contains { matches.contains($0.id) }
+        || !matches.isDisjoint(with: ep.streams)
+        || ep.members.contains { $0.entityKey.map(matches.contains) == true }
     }.map(\.id)
     let toFade = Set(matchedCardIds).union(matchedEpIds)
     guard !toFade.isEmpty else { return }
     withAnimation(.easeOut(duration: 0.4)) {
       fadingOutIds.formUnion(toFade)
-      overlay.fadingOutIds.formUnion(toFade)
     }
     if removalDelayNs > 0 {
       try? await Task.sleep(nanoseconds: removalDelayNs)
     }
     withAnimation(.easeOut(duration: 0.15)) {
       deskPendingMe.removeAll { toFade.contains($0.id) }
+      deskWaitingOther.removeAll { toFade.contains($0.id) }
+      cancelledEpisodeIds.formUnion(matchedEpIds)
       episodes.removeAll { toFade.contains($0.id) }
+      edges.removeAll { toFade.contains($0.from) || toFade.contains($0.to) }
       fadingOutIds.subtract(toFade)
-      overlay.fadingOutIds.subtract(toFade)
       if let sel = selectedId, toFade.contains(sel) {
         selectedId = rankedPending.first?.id ?? episodes.first?.id
-      }
-    }
-  }
-
-  private func applyDeskWaitingMetadataToEpisodes() {
-    guard !episodes.isEmpty else { return }
-    for idx in episodes.indices {
-      let ep = episodes[idx]
-      if let drift = overlay.driftWarnings[ep.id] {
-        episodes[idx].driftWarning = drift
-      }
-      let allCards = deskPendingMe + deskWaitingOther
-      let hit = allCards.first { card in
-        card.id == ep.primary.id
-          || ep.members.contains(where: { $0.id == card.id })
-          || (card.entityKey != nil && card.entityKey == ep.primary.entityKey)
-      }
-      if let hit {
-        episodes[idx].replyStatus = hit.replyStatus ?? (hit.isAnsweredUnverified ? "answered_unverified" : nil)
-        episodes[idx].unverifiedReplyRef = hit.unverifiedReplyRef
-        episodes[idx].verificationBadge = hit.verificationBadge
-        episodes[idx].slowSourceLabel = hit.slowSourceLabel
-        if let cardDrift = hit.driftWarning, episodes[idx].driftWarning == nil {
-          episodes[idx].driftWarning = cardDrift
-        }
-        if hit.cancelledOob == true {
-          episodes[idx].cancelledOob = true
-        }
-        if hit.isAnsweredUnverified {
-          episodes[idx].stageLabel = "已回图·待核验"
-          if !episodes[idx].subBadges.contains("图片/截图回复·待核验") {
-            episodes[idx].subBadges.append("图片/截图回复·待核验")
-          }
-        }
       }
     }
   }
@@ -683,29 +558,52 @@ public final class DeskStore: ObservableObject {
   var watchingEpisodes: [DeskEpisode] { episodes.filter { $0.status == .watching } }
   var doneEpisodes: [DeskEpisode] { episodes.filter { $0.status == .done } }
   var selectedEpisode: DeskEpisode? { episodes.first { $0.id == selectedId } }
-  var currentStrategy: DeskStrategy { DeskProjection.strategy(pending: rankedPending, mode: sortMode, mergedSaved: mergedSaved) }
 
   func setFrozen(_ next: Bool) {
-    overlay.frozen = next
-    if next { cancelUndo(runCancel: true) }
-    reproject()
-    Task { @MainActor [weak self] in
-      guard let self else { return }
-      await self.syncFrozenState(next)
+    Task { await syncFrozenState(next) }
+  }
+
+  private func applyPause(_ next: OutboundPause) {
+    guard next != pause else { return }
+    pause = next
+    if next.blocked {
+      cancelUndo(runCancel: true)
+      dismissPendingRedLineApproval()
     }
+  }
+
+  private func validStop(_ state: StopState) -> Bool {
+    guard !state.owner.isEmpty, state.on == state.stopped else { return false }
+    let owner = inbox?.loadedSuperAgent?.navigation.chief?.owner
+    return owner == nil || owner == state.owner
+  }
+
+  func refreshFrozenState() async {
+    guard pause != .changing else { return }
+    let request = UUID()
+    pauseRequest = request
+    let result = try? await api.send(CoreAPI.getOutboundStop())
+    guard pauseRequest == request, !Task.isCancelled else { return }
+    guard let result, validStop(result) else {
+      applyPause(.unconfirmed)
+      return
+    }
+    applyPause(result.stopped ? .paused : .active)
   }
 
   @discardableResult
   public func syncFrozenState(_ next: Bool) async -> Bool {
-    overlay.frozen = next
-    if next { cancelUndo(runCancel: true) }
-    reproject()
-    guard await ensureCoreApiReady(),
-          let body = try? JSONSerialization.data(withJSONObject: ["stopped": next, "reason": "supamec_mac_stop"]) else {
+    guard pause != .changing, next || pause == .paused else { return false }
+    pauseRequest = UUID()
+    applyPause(.changing)
+    let body = SetOutboundStopBody.option2(.init(stopped: next, reason: "supamec_mac_stop"))
+    guard let result = try? await api.send(CoreAPI.setOutboundStop(body)),
+          validStop(result), result.stopped == next else {
+      applyPause(.unconfirmed)
       return false
     }
-    let ack: SuperAgentGenericAck? = try? await api.request(["api", "stop"], body: body)
-    return ack != nil
+    coreApiReady = true
+    applyPause(next ? .paused : .active)
+    return true
   }
-
 }

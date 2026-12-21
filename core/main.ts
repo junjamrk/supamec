@@ -1,3 +1,5 @@
+import { desktopJournal } from './computer/access.ts'
+import { createMacProvider } from './computer/mac.ts'
 import { readMecEnv } from './bootstrap/legacy-compat.ts'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -6,14 +8,14 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   autoEnableDetectedPacks,
-  BUILTIN_CONNECTOR_MANIFESTS,
   BUILTIN_PACKS,
   createBuiltinPack,
   DEFAULT_ENABLED_PACKS,
   STANDALONE_DEFAULT_PACKS,
   selectConfiguredPacks,
 } from '../packs/catalog.ts'
-import { DynamicPackLoader } from '../packs/dynamic-loader.ts'
+import { createSourceAdapters } from '../packs/sources.ts'
+import { ScenarioLoader } from '../packs/scenario-loader.ts'
 import { prepareLocalWorkflow } from '../packs/local-workflows/index.ts'
 import { AppMarket } from './extensions/app-market.ts'
 import { CoreContext } from './context.ts'
@@ -47,8 +49,11 @@ import { buildPersonalWorkerConfig, createWorkspaceBranchWatcher } from './boots
 import { SystemClock } from './clock.ts'
 import { createEngine as createEngineRuntime } from './bootstrap/runtime.ts'
 import type { EngineOptions } from './bootstrap/types.ts'
-import { hasConfiguredProviderToken, providerVaultKey } from './model/credentials.ts'
-import { createModelRouter, LOGICAL_MODEL_ROLES, type LogicalRole, type ModelRouter } from './model/router.ts'
+import { hasConfiguredProviderToken } from './model/credentials.ts'
+import { ProviderAccess } from './model/provider-access.ts'
+import { ProviderKeychain } from './model/provider-keychain.ts'
+import { initialChiefModel } from './harness/chief-spec.ts'
+import { createModelRouter, loadProvidersStore, LOGICAL_MODEL_ROLES, type LogicalRole, type ModelRouter } from './model/router.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { PersonalAccess } from './api/routes/personal.ts'
 import type { UserSessionConnector } from './ports.ts'
@@ -88,10 +93,10 @@ export function loadCoreMainConfig(configPath?: string, stateDir?: string): Core
 function builtinCatalog(readSlots: ReadSlots): PackCatalog {
   return {
     builtinIds: Object.keys(BUILTIN_PACKS),
-    connectorManifests: BUILTIN_CONNECTOR_MANIFESTS,
+    builtinDir: join(import.meta.dirname, '..', 'packs'),
     standaloneDefaults: STANDALONE_DEFAULT_PACKS,
     loadBuiltin: (id, config) => createBuiltinPack(id, config, readSlots),
-    createDynamicLoader: options => new DynamicPackLoader(options),
+    createDynamicLoader: options => new ScenarioLoader(options),
   }
 }
 
@@ -144,6 +149,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     profile: resolvedProfile,
     packs: {
       enabled: options.config?.packs?.enabled ?? loaded.packs.enabled,
+      trustedPluginIds: options.config?.packs?.trustedPluginIds ?? loaded.packs.trustedPluginIds,
       trustedPublicKeys: options.config?.packs?.trustedPublicKeys ?? loaded.packs.trustedPublicKeys,
       pluginGrants: options.config?.packs?.pluginGrants ?? loaded.packs.pluginGrants,
       requireIntegrity: options.config?.packs?.requireIntegrity ?? loaded.packs.requireIntegrity,
@@ -194,13 +200,19 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   // credential or build a writer. Runtime restoration uses this same owner.
   const packOwner = cfg.profile === 'personal' && assembled ? assembled.personalWorker.owner : cfg.owner
   const savedChoices = readPackChoices(dbPath, packOwner)
+  const hostConnectorConfigs = cfg.connectors
+  const packSettings = options.config?.packs?.enabled !== undefined ? options.config : loaded
   const requested = selectConfiguredPacks({
     enabled: options.packs?.map(pack => pack.id) ?? cfg.packs.enabled,
     explicitList: options.packs !== undefined || explicitPacksEnabled,
-    connectors: cfg.connectors,
-    legacyTools: options.packs || options.config?.packs?.enabled ? undefined : loaded.tools,
+    connectors: hostConnectorConfigs,
+    packs: cfg.packs,
+    file: loaded,
+    legacyTools: options.packs ? undefined : packSettings.tools,
     saved: savedChoices,
   })
+  cfg.packs.config = requested.packConfigs
+  cfg.connectors = requested.connectors
   if (requested.notice) console.warn(requested.notice)
   const enabled = new Set(requested.ids)
   for (const [id, selected] of savedChoices) {
@@ -230,11 +242,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   const syncPolicyDefaults = syncPackReg.mergedPolicyDefaults()
   const modelPresets = syncPolicyDefaults.modelPresets as Record<string, unknown>
   const presetTriageModel = typeof modelPresets.triageModel === 'string' ? modelPresets.triageModel : undefined
-  const presetChiefModel = typeof modelPresets.chiefModel === 'string'
-    ? modelPresets.chiefModel
-    : typeof modelPresets.defaultModel === 'string'
-      ? modelPresets.defaultModel
-      : undefined
 
   const webhookSecrets: Record<string, string> = {}
   for (const [packId, wh] of Object.entries(cfg.webhooks)) {
@@ -277,9 +284,10 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   const clock = options.clock ?? assembled?.clock ?? new SystemClock()
   const roleModel = (role: LogicalRole): string | undefined => {
     if (role === 'triage') return cfg.gateway.triageModel ?? presetTriageModel
-    if (role === 'chief') return cfg.gateway.chiefModel ?? presetChiefModel
+    if (role === 'chief') return cfg.gateway.chiefModel
     return undefined
   }
+  const providerAccess = new ProviderAccess(stateDir, new ProviderKeychain(stateDir, options.temporaryKeychain))
   const roleRouters = Object.fromEntries(
     LOGICAL_MODEL_ROLES.map((role) => [
       role,
@@ -287,22 +295,27 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         role,
         stateDir,
         model: roleModel(role),
-        budgetPool: context.routerBudgets,
+        getUsage: () => context.services.usage,
         modelPresets: () => context.packRegistry.modelRoutingPresets(),
         maxDailyCalls: cfg.gateway.maxDailyCalls,
         maxDailyTokens: cfg.gateway.maxDailyTokens,
         ...(stateDir ? { compatCaptureDir: join(stateDir, 'model-compat', 'cases') } : {}),
-        secretFor: providerId => {
-          try { return vault.getSecret(providerVaultKey(providerId)) ?? undefined } catch { return undefined }
-        },
+        secretFor: providerAccess.get,
+        hasSecret: providerAccess.has,
       }),
     ]),
   ) as Record<LogicalRole, ModelRouter>
   const hasToken = options.hasModelCredentials
-    ?? (() => !roleRouters.chief.needsCredentials() || hasConfiguredProviderToken({ stateDir, vault }))
+    ?? (() => !roleRouters.chief.needsCredentials() || hasConfiguredProviderToken({ stateDir, hasSecret: providerAccess.has }))
 
   const triageModel = options.triageModel ?? wrapGracefulTriageModel(roleRouters.triage.structured, hasToken)
-  const chiefModel = options.chiefModel ?? wrapGracefulChiefModel(roleRouters.chief, hasToken, cfg.gateway.firstParty)
+  const chiefModel = options.chiefModel ?? {
+    ...wrapGracefulChiefModel(roleRouters.chief, hasToken, cfg.gateway.firstParty),
+    isFirstPartyForModel(model: string) {
+      const route = roleRouters.chief.resolveRouteChain(model, 'normal')[0]
+      return cfg.gateway.firstParty !== false && route?.firstParty === true
+    },
+  }
 
   const syncCapabilities = [
     ...(assembled?.personalWorker.capabilities ?? []),
@@ -331,7 +344,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   let packOutboundConnector: OutboundConnector | undefined
   if (cfg.profile !== 'minimal') {
     for (const pack of syncPacks) {
-      if (!pack.createRuntimeConnectors || cfg.connectors?.[pack.id]?.enabled === false) continue
+      if (!pack.createRuntimeConnectors || hostConnectorConfigs?.[pack.id]?.enabled === false) continue
       const built = pack.createRuntimeConnectors({
         tenant: cfg.tenant,
         owner: cfg.owner,
@@ -339,7 +352,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         liveCliMode: Boolean(options.liveCliMode),
         writeEnabled,
         enabledInConfig: cfg.packs.enabled.includes(pack.id),
-        connectorConfig: cfg.connectors?.[pack.id],
+        connectorConfig: hostConnectorConfigs?.[pack.id],
         clock,
         vault,
       })
@@ -357,14 +370,14 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     ?? createFailClosedOutboundConnector()
 
   const hasExplicitConnectorConfigs =
-    Boolean(cfg.connectors && Object.keys(cfg.connectors).length > 0)
+    Boolean(hostConnectorConfigs && Object.keys(hostConnectorConfigs).length > 0)
     || Boolean(
       cfg.packs.config
       && Object.entries(cfg.packs.config).some(
         ([packId, val]) =>
           val !== null
           && typeof val === 'object'
-          && (packId === 'coding' ? Boolean((val as { gitea?: unknown }).gitea) : packId in (cfg.connectors ?? {})),
+          && (packId === 'coding' ? Boolean((val as { gitea?: unknown }).gitea) : packId in (hostConnectorConfigs ?? {})),
       ),
     )
   const connectors: Record<string, UserSessionConnector> = options.connectors ?? (
@@ -410,9 +423,21 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     clock,
   })
 
+  const injectedChiefModel = options.chiefModel ?? (resolvedPersonalWorker.chief?.model !== chiefModel
+    ? resolvedPersonalWorker.chief?.model : undefined)
+  const helper = process.platform === 'darwin' ? process.env.MEC_COMPUTER_HELPER : undefined
   const engine = createEngine({
     context,
+    computerFactory: options.computerFactory ?? (helper && options.liveCliMode ? () => createMacProvider({ executable: helper }) : undefined),
+    desktopSourceAdapters: options.sourceAdapters ? undefined : (access, db) => createSourceAdapters(undefined, {
+      ...access, vault, mappings: cfg.connectors ?? {},
+      journal: desktopJournal(db, resolvedPersonalWorker.owner, vault),
+    }),
     connectors,
+    sourceCatalog: {
+      adapters: options.sourceAdapters ?? createSourceAdapters,
+      live: Boolean(options.liveCliMode), writeEnabled, configs: cfg.connectors,
+    },
     capabilities: [],
     clock,
     dbPath,
@@ -434,6 +459,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       userSkillsDir: paths.skillsDir,
     },
     pluginsDir: paths.pluginsDir,
+    trustedPluginIds: cfg.packs.trustedPluginIds,
     trustedPublicKeys: cfg.packs.trustedPublicKeys,
     requireIntegrity: cfg.packs.requireIntegrity,
     pluginGrants: cfg.packs.pluginGrants,
@@ -444,6 +470,11 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       agentsDir: paths.agentsDir,
       workspaceDir: workspaceRoot,
       watchAgentSpecs: cfg.runtime.watchAgentSpecs,
+      programDiscovery: {
+        isolated: !options.liveCliMode || process.env.MEC_NETWORK_DISABLED === '1',
+        bundled: process.env.MEC_BUNDLED_CORE === '1',
+        overrides: cfg.runtime.programPaths,
+      },
       acpAgents: options.runtime?.acpAgents
         ?? cfg.runtime.acpAgents.map(({ name, ...agent }) => ({ id: `acp:${name}`, ...agent })),
       ...(options.runtime?.freezeRunOutboundIntents
@@ -455,7 +486,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     },
     knowledge: {
       baseDir: brainsDir,
-      preferBunGBrain: cfg.knowledge.preferBunGBrain,
+      versionPages: options.versionBrainPages,
       privateFirstParty: sensitivityPolicy.firstParty,
       dreamIntervalMs,
     },
@@ -470,8 +501,14 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       ...(Object.keys(webhookSecrets).length > 0 ? { webhookSecrets } : {}),
     },
     personalAccess: assembled?.personalAccess ?? defaultPersonalAccess,
-    personalWorker: resolvedPersonalWorker,
+    personalWorker: {
+      ...resolvedPersonalWorker,
+      ...(resolvedPersonalWorker.chief && options.chiefModel
+        ? { chief: { ...resolvedPersonalWorker.chief, model: options.chiefModel } } : {}),
+    },
+    initialChiefModel: injectedChiefModel?.model ?? cfg.gateway.chiefModel ?? initialChiefModel(loadProvidersStore(stateDir)),
     workspaceContextManager,
+    providerAccess,
     modelRouter: roleRouters.chief,
     modelRouters: roleRouters,
   })
@@ -511,6 +548,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     recentProactiveDecisions: (limit?: number) => proactiveDispatcher.recent(limit),
     personalInputs: engine.personalInputs,
     outboundGate: () => engine.outboundGate(),
+    readingModels: () => context.services.readingModels,
     cardRouter: () => engine.cardRouter(),
     harness: () => engine.harness(),
     dualBrain: () => engine.dualBrain(),

@@ -1,0 +1,1779 @@
+{
+ "meta": {
+  "coreUrl": "http://127.0.0.1:8766",
+  "fetchedAt": 1797445767563,
+  "verificationIncomplete": false,
+  "rawCounts": {
+   "pending_me": 5,
+   "waiting_other": 1,
+   "snoozed": 0,
+   "done_today": 0
+  },
+  "mergedSaved": 1,
+  "feedSources": [
+   {
+    "name": "larkx",
+    "link": "online",
+    "ready": true,
+    "openGaps": 0,
+    "localVerification": false
+   }
+  ],
+  "sourceIssues": [],
+  "frozen": false,
+  "walCount": 0
+ },
+ "episodes": [
+  {
+   "id": "ep_2f3c26983dc0",
+   "title": "研发项目 · demo/work!17",
+   "project": "研发项目",
+   "person": "研发协作",
+   "ownerLabel": "当前责任人：我",
+   "status": "pending",
+   "coreBucket": "pending_me",
+   "stageLabel": "待处理",
+   "tag": "合并请求 · 3h",
+   "ageHours": 3,
+   "urgency": 0.35,
+   "mergedCount": 1,
+   "primaryId": "2f3c26983dc071b02707f2a7433c8d9e2f07a1756867d63255ed89063d9d172d",
+   "memberIds": [
+    "2f3c26983dc071b02707f2a7433c8d9e2f07a1756867d63255ed89063d9d172d"
+   ],
+   "members": [
+    {
+     "id": "2f3c26983dc071b02707f2a7433c8d9e2f07a1756867d63255ed89063d9d172d",
+     "conclusion": "demo/work!17 · 待我评审",
+     "state": "pending_me",
+     "systemOfRecord": "codebase-mr",
+     "actionVersion": "observation/private/3/0/open",
+     "undoUntil": null,
+     "until": null,
+     "replyTargets": [],
+     "hasRuleProposal": true
+    }
+   ],
+   "systemOfRecord": "codebase-mr",
+   "avatar": {
+    "img": "group-q4"
+   },
+   "subBadges": [
+    "合并请求"
+   ],
+   "roomId": "oc_demo_group",
+   "suggestedAgent": "codex",
+   "externalLink": {
+    "label": "前往 Codebase 查看 demo/work!17 ↗",
+    "note": "目标实体：ref:example/codebase/entity/demo%2Fwork!17"
+   },
+   "knowledgeRef": null,
+   "wiki": [
+    {
+     "text": "demo/work!17 · 待我评审（合并请求），最新状态于 12/16 23:22 核验：demo/work!17 · 待我评审。",
+     "refLabel": "observation #3",
+     "obligationId": "2f3c26983dc071b02707f2a7433c8d9e2f07a1756867d63255ed89063d9d172d",
+     "obsId": "3",
+     "roomId": "oc_demo_group"
+    }
+   ],
+   "draftParts": [
+    {
+     "text": "收到，"
+    },
+    {
+     "text": "demo/work!17",
+     "cite": {
+      "id": "obs-mr",
+      "kind": "业务查证",
+      "label": "Codebase · #3",
+      "detail": "demo/work!17 · 待我评审（点击核对真实观测字段）",
+      "obligationId": "2f3c26983dc071b02707f2a7433c8d9e2f07a1756867d63255ed89063d9d172d",
+      "obsId": "3"
+     }
+    },
+    {
+     "text": " 我先安排 Codex 只读预审 diff 与边界用例，稍后同步评审结论。"
+    }
+   ],
+   "customDraft": null,
+   "targetLabel": "发送至 · 发布 A 工作群（演示模式，不实际发送）",
+   "job": null,
+   "staleReason": null,
+   "blockedBy": null,
+   "contextRev": 1,
+   "walReceipt": null,
+   "feedback": null,
+   "timeline": [
+    {
+     "at": "12/16 23:22",
+     "atMs": 1797434553963,
+     "actor": "合并请求",
+     "kind": "实查",
+     "text": "demo/work!17 · 待我评审",
+     "obligationId": "2f3c26983dc071b02707f2a7433c8d9e2f07a1756867d63255ed89063d9d172d",
+     "obsId": "3",
+     "roomId": "oc_demo_group"
+    }
+   ],
+   "isManualMerge": false
+  },
+  {
+   "id": "ep_f7cc7bdadd24",
+   "title": "发布 A · APR_801",
+   "project": "发布 A",
+   "person": "飞书审批",
+   "ownerLabel": "当前责任人：我（需亲办审批）",
+   "status": "pending",
+   "coreBucket": "pending_me",
+   "stageLabel": "待处理",
+   "tag": "飞书审批 · 3h",
+   "ageHours": 3,
+   "urgency": 0.35,
+   "mergedCount": 1,
+   "primaryId": "f7cc7bdadd244c6f791870f47eef9119edde907d19d2471de9d77e0c094acf05",
+   "memberIds": [
+    "f7cc7bdadd244c6f791870f47eef9119edde907d19d2471de9d77e0c094acf05"
+   ],
+   "members": [
+    {
+     "id": "f7cc7bdadd244c6f791870f47eef9119edde907d19d2471de9d77e0c094acf05",
+     "conclusion": "APR_801 · 待我审批",
+     "state": "pending_me",
+     "systemOfRecord": "lark-approval",
+     "actionVersion": "observation/private/1/0/open",
+     "undoUntil": null,
+     "until": null,
+     "replyTargets": [],
+     "hasRuleProposal": true
+    }
+   ],
+   "systemOfRecord": "lark-approval",
+   "avatar": {
+    "img": "group-launch"
+   },
+   "subBadges": [
+    "飞书审批 · 不代点"
+   ],
+   "roomId": "oc_demo_group",
+   "suggestedAgent": "manus",
+   "externalLink": {
+    "label": "前往飞书审批亲办 APR_801 ↗",
+    "note": "遵守 P1 红线：应用内不代点审批。你在飞书处理完后，Core 将通过 SoR 实查自动完结。"
+   },
+   "knowledgeRef": null,
+   "wiki": [
+    {
+     "text": "APR_801 · 待我审批（飞书审批），最新状态于 12/16 23:22 核验：APR_801 · 待我审批。",
+     "refLabel": "observation #1",
+     "obligationId": "f7cc7bdadd244c6f791870f47eef9119edde907d19d2471de9d77e0c094acf05",
+     "obsId": "1",
+     "roomId": "oc_demo_group"
+    }
+   ],
+   "draftParts": [
+    {
+     "text": "单据 "
+    },
+    {
+     "text": "APR_801",
+     "cite": {
+      "id": "obs-apr",
+      "kind": "飞书审批实查",
+      "label": "lark-approval · #1",
+      "detail": "APR_801 · 待我审批（不代点审批，需本人在飞书处理）",
+      "obligationId": "f7cc7bdadd244c6f791870f47eef9119edde907d19d2471de9d77e0c094acf05",
+      "obsId": "1"
+     }
+    },
+    {
+     "text": " 我已收到，"
+    },
+    {
+     "text": "确认前置变更后我去飞书审批里处理。"
+    }
+   ],
+   "customDraft": null,
+   "targetLabel": "发送至 · 发布 A 工作群（演示模式，不实际发送）",
+   "job": null,
+   "staleReason": null,
+   "blockedBy": null,
+   "contextRev": 1,
+   "walReceipt": null,
+   "feedback": null,
+   "timeline": [
+    {
+     "at": "12/16 23:22",
+     "atMs": 1797434553963,
+     "actor": "飞书审批",
+     "kind": "实查",
+     "text": "APR_801 · 待我审批",
+     "obligationId": "f7cc7bdadd244c6f791870f47eef9119edde907d19d2471de9d77e0c094acf05",
+     "obsId": "1",
+     "roomId": "oc_demo_group"
+    }
+   ],
+   "isManualMerge": false
+  },
+  {
+   "id": "ep_grp_b10fd686bc45",
+   "title": "发布 A · 小林（2 项合并）",
+   "project": "发布 A",
+   "person": "小林",
+   "ownerLabel": "当前责任人：我",
+   "status": "pending",
+   "coreBucket": "pending_me",
+   "stageLabel": "待处理",
+   "tag": "已合并 2 条 · 49h",
+   "ageHours": 49,
+   "urgency": 0.91875,
+   "mergedCount": 2,
+   "primaryId": "8b59c3a863b17cc8a424f6494dc9f92b5d0e871c9030c594b65c46b45ea92212",
+   "memberIds": [
+    "8b59c3a863b17cc8a424f6494dc9f92b5d0e871c9030c594b65c46b45ea92212",
+    "56c35ba4106b380b0ba2299293c7a6bc9b16ffce68eb1156dff32f486247deae"
+   ],
+   "members": [
+    {
+     "id": "8b59c3a863b17cc8a424f6494dc9f92b5d0e871c9030c594b65c46b45ea92212",
+     "conclusion": "核对周报里的发布指标",
+     "state": "pending_me",
+     "systemOfRecord": "chat",
+     "actionVersion": "ce70a6830ed03b55112adbbd5dc2d183704b824323b51678f4c41f5735fa8626",
+     "undoUntil": null,
+     "until": null,
+     "replyTargets": [],
+     "hasRuleProposal": true
+    },
+    {
+     "id": "56c35ba4106b380b0ba2299293c7a6bc9b16ffce68eb1156dff32f486247deae",
+     "conclusion": "核对下周迭代排期",
+     "state": "pending_me",
+     "systemOfRecord": "chat",
+     "actionVersion": "7299ef0e255f056196cab738adffa01cf722793ca3a249d235774889bb10bd1b",
+     "undoUntil": null,
+     "until": null,
+     "replyTargets": [],
+     "hasRuleProposal": true
+    }
+   ],
+   "systemOfRecord": "chat",
+   "avatar": {
+    "monogram": "林",
+    "color": "#8f4736"
+   },
+   "subBadges": [
+    "会话请求 2"
+   ],
+   "roomId": "oc_demo_lin",
+   "suggestedAgent": "claude",
+   "externalLink": null,
+   "knowledgeRef": null,
+   "wiki": [
+    {
+     "text": "小林 49 小时前提出「核对周报里的发布指标」，最新记录：请帮我核对周报里的发布指标。",
+     "refLabel": "500000",
+     "obligationId": "8b59c3a863b17cc8a424f6494dc9f92b5d0e871c9030c594b65c46b45ea92212",
+     "eventRef": "ref:feishu/demo/message/500000",
+     "roomId": "oc_demo_lin"
+    },
+    {
+     "text": "小林 5 小时前提出「核对下周迭代排期」，最新记录：请帮我核对下周迭代排期。",
+     "refLabel": "500002",
+     "obligationId": "56c35ba4106b380b0ba2299293c7a6bc9b16ffce68eb1156dff32f486247deae",
+     "eventRef": "ref:feishu/demo/message/500002",
+     "roomId": "oc_demo_lin"
+    }
+   ],
+   "draftParts": [
+    {
+     "text": "小林，"
+    },
+    {
+     "text": "「核对周报里的发布指标」与「核对下周迭代排期」",
+     "cite": {
+      "id": "msg-primary",
+      "kind": "消息原文",
+      "label": "小林 · 2 条",
+      "detail": "请帮我核对周报里的发布指标 / 请帮我核对下周迭代排期",
+      "obligationId": "8b59c3a863b17cc8a424f6494dc9f92b5d0e871c9030c594b65c46b45ea92212",
+      "eventRef": "ref:feishu/demo/message/500000",
+      "roomId": "oc_demo_lin"
+     }
+    },
+    {
+     "text": " 我合并一起看。方便的话把最新材料链接发我一下，"
+    },
+    {
+     "text": "今天下班前给你明确结论。"
+    }
+   ],
+   "customDraft": null,
+   "targetLabel": "发送至 · 小林（演示模式，不实际发送）",
+   "job": null,
+   "staleReason": null,
+   "blockedBy": null,
+   "contextRev": 1,
+   "walReceipt": null,
+   "feedback": null,
+   "timeline": [
+    {
+     "at": "12/15 01:22",
+     "atMs": 1797268953000,
+     "actor": "小林",
+     "kind": "消息",
+     "text": "核对周报里的发布指标：请帮我核对周报里的发布指标",
+     "obligationId": "8b59c3a863b17cc8a424f6494dc9f92b5d0e871c9030c594b65c46b45ea92212",
+     "eventRef": "ref:feishu/demo/message/500000",
+     "roomId": "oc_demo_lin"
+    },
+    {
+     "at": "12/16 21:22",
+     "atMs": 1797427353000,
+     "actor": "小林",
+     "kind": "消息",
+     "text": "核对下周迭代排期：请帮我核对下周迭代排期",
+     "obligationId": "56c35ba4106b380b0ba2299293c7a6bc9b16ffce68eb1156dff32f486247deae",
+     "eventRef": "ref:feishu/demo/message/500002",
+     "roomId": "oc_demo_lin"
+    }
+   ],
+   "isManualMerge": false
+  },
+  {
+   "id": "ep_grp_d8f120b161ec",
+   "title": "发布 A · 看下灰度发布单",
+   "project": "发布 A",
+   "person": "小周",
+   "ownerLabel": "当前责任人：我",
+   "status": "pending",
+   "coreBucket": "pending_me",
+   "stageLabel": "待处理",
+   "tag": "会话原文 · 49h",
+   "ageHours": 49,
+   "urgency": 0.91875,
+   "mergedCount": 1,
+   "primaryId": "d48fb7063354300251f8f7b17a34006051debaef37a422bec02a86579142d071",
+   "memberIds": [
+    "d48fb7063354300251f8f7b17a34006051debaef37a422bec02a86579142d071"
+   ],
+   "members": [
+    {
+     "id": "d48fb7063354300251f8f7b17a34006051debaef37a422bec02a86579142d071",
+     "conclusion": "看下灰度发布单",
+     "state": "pending_me",
+     "systemOfRecord": "chat",
+     "actionVersion": "5267bdf509f474f88c9a4643bd7dbcaa1a1900626dd8de3f3562d812cc8ad519",
+     "undoUntil": null,
+     "until": null,
+     "replyTargets": [],
+     "hasRuleProposal": true
+    }
+   ],
+   "systemOfRecord": "chat",
+   "avatar": {
+    "monogram": "周",
+    "color": "#3b5f8a"
+   },
+   "subBadges": [
+    "会话请求 1"
+   ],
+   "roomId": "oc_demo_zhou",
+   "suggestedAgent": "claude",
+   "externalLink": null,
+   "knowledgeRef": null,
+   "wiki": [
+    {
+     "text": "小周 49 小时前提出「看下灰度发布单」，最新记录：请帮我看下灰度发布单。",
+     "refLabel": "500003",
+     "obligationId": "d48fb7063354300251f8f7b17a34006051debaef37a422bec02a86579142d071",
+     "eventRef": "ref:feishu/demo/message/500003",
+     "roomId": "oc_demo_zhou"
+    }
+   ],
+   "draftParts": [
+    {
+     "text": "小周，"
+    },
+    {
+     "text": "「看下灰度发布单」",
+     "cite": {
+      "id": "msg-primary",
+      "kind": "消息原文",
+      "label": "小周 · 1 条",
+      "detail": "请帮我看下灰度发布单",
+      "obligationId": "d48fb7063354300251f8f7b17a34006051debaef37a422bec02a86579142d071",
+      "eventRef": "ref:feishu/demo/message/500003",
+      "roomId": "oc_demo_zhou"
+     }
+    },
+    {
+     "text": " 我合并一起看。方便的话把最新材料链接发我一下，"
+    },
+    {
+     "text": "今天下班前给你明确结论。"
+    }
+   ],
+   "customDraft": null,
+   "targetLabel": "发送至 · 小周（演示模式，不实际发送）",
+   "job": null,
+   "staleReason": null,
+   "blockedBy": null,
+   "contextRev": 1,
+   "walReceipt": null,
+   "feedback": null,
+   "timeline": [
+    {
+     "at": "12/15 01:27",
+     "atMs": 1797269253000,
+     "actor": "小周",
+     "kind": "消息",
+     "text": "请帮我看下灰度发布单",
+     "obligationId": "d48fb7063354300251f8f7b17a34006051debaef37a422bec02a86579142d071",
+     "eventRef": "ref:feishu/demo/message/500003",
+     "roomId": "oc_demo_zhou"
+    }
+   ],
+   "isManualMerge": false
+  },
+  {
+   "id": "ep_91c66afb5fd6",
+   "title": "研发项目 · demo/work!23",
+   "project": "研发项目",
+   "person": "评审同事",
+   "ownerLabel": "当前责任人：评审同事",
+   "status": "watching",
+   "coreBucket": "waiting_other",
+   "stageLabel": "等待对方",
+   "tag": "合并请求 · 3h",
+   "ageHours": 3,
+   "urgency": 0.3,
+   "mergedCount": 1,
+   "primaryId": "91c66afb5fd6e7c7a6fdff42d55266f3aa91e7f6463ba71e5702344136f44e80",
+   "memberIds": [
+    "91c66afb5fd6e7c7a6fdff42d55266f3aa91e7f6463ba71e5702344136f44e80"
+   ],
+   "members": [
+    {
+     "id": "91c66afb5fd6e7c7a6fdff42d55266f3aa91e7f6463ba71e5702344136f44e80",
+     "conclusion": "demo/work!23 · 我在等评审",
+     "state": "waiting_other",
+     "systemOfRecord": "codebase-mr",
+     "actionVersion": "observation/private/4/0/open",
+     "undoUntil": null,
+     "until": null,
+     "replyTargets": [],
+     "hasRuleProposal": true
+    }
+   ],
+   "systemOfRecord": "codebase-mr",
+   "avatar": {
+    "img": "group-q4"
+   },
+   "subBadges": [
+    "合并请求"
+   ],
+   "roomId": "oc_demo_group",
+   "suggestedAgent": null,
+   "externalLink": null,
+   "knowledgeRef": null,
+   "wiki": [
+    {
+     "text": "demo/work!23 · 我在等评审（合并请求），最新状态于 12/16 23:22 核验：demo/work!23 · 我在等评审。",
+     "refLabel": "observation #4",
+     "obligationId": "91c66afb5fd6e7c7a6fdff42d55266f3aa91e7f6463ba71e5702344136f44e80",
+     "obsId": "4",
+     "roomId": "oc_demo_group"
+    }
+   ],
+   "draftParts": null,
+   "customDraft": null,
+   "targetLabel": "发送至 · 发布 A 工作群（演示模式，不实际发送）",
+   "job": null,
+   "staleReason": null,
+   "blockedBy": null,
+   "contextRev": 1,
+   "walReceipt": null,
+   "feedback": null,
+   "timeline": [
+    {
+     "at": "12/16 23:22",
+     "atMs": 1797434553963,
+     "actor": "合并请求",
+     "kind": "实查",
+     "text": "demo/work!23 · 我在等评审",
+     "obligationId": "91c66afb5fd6e7c7a6fdff42d55266f3aa91e7f6463ba71e5702344136f44e80",
+     "obsId": "4",
+     "roomId": "oc_demo_group"
+    }
+   ],
+   "isManualMerge": false
+  }
+ ],
+ "edges": [
+  {
+   "id": "solid-mr-ep_2f3c26983dc0-ep_91c66afb5fd6",
+   "from": "ep_2f3c26983dc0",
+   "to": "ep_91c66afb5fd6",
+   "kind": "solid",
+   "label": "同仓库 MR"
+  },
+  {
+   "id": "solid-proj-ep_f7cc7bdadd24-ep_grp_b10fd686bc45",
+   "from": "ep_f7cc7bdadd24",
+   "to": "ep_grp_b10fd686bc45",
+   "kind": "solid",
+   "label": "同项目 · 发布 A"
+  },
+  {
+   "id": "solid-proj-ep_f7cc7bdadd24-ep_grp_d8f120b161ec",
+   "from": "ep_f7cc7bdadd24",
+   "to": "ep_grp_d8f120b161ec",
+   "kind": "solid",
+   "label": "同项目 · 发布 A"
+  },
+  {
+   "id": "cand-ep_2f3c26983dc0-ep_f7cc7bdadd24",
+   "from": "ep_2f3c26983dc0",
+   "to": "ep_f7cc7bdadd24",
+   "kind": "dashed",
+   "label": "AI 候选 · 可设为阻塞触发"
+  }
+ ],
+ "editions": [
+  {
+   "id": "live-snapshot",
+   "isLive": true,
+   "tab": "当前快照",
+   "vol": "实时快照 · 12/17 02:29",
+   "range": "尚无定时简报窗口",
+   "headline": "当前 4 项待处理",
+   "lead": "Core 当前尚未跨越定时简报时间点，以下为实时账本摘要。",
+   "items": [],
+   "watches": [],
+   "topPending": [
+    {
+     "episodeId": "ep_2f3c26983dc0",
+     "title": "研发项目 · demo/work!17",
+     "meta": "研发项目 · 合并请求 · 3h"
+    },
+    {
+     "episodeId": "ep_f7cc7bdadd24",
+     "title": "发布 A · APR_801",
+     "meta": "发布 A · 飞书审批 · 3h"
+    },
+    {
+     "episodeId": "ep_grp_b10fd686bc45",
+     "title": "发布 A · 小林（2 项合并）",
+     "meta": "发布 A · 已合并 2 条 · 49h"
+    }
+   ],
+   "quiet": [
+    "已启用忽略规则 0 条。"
+   ]
+  }
+ ],
+ "notifications": [],
+ "rules": [],
+ "knowledge": [],
+ "chats": {
+  "enabled": true,
+  "account": "c4eb5516203a26552017e0e75a58e9a893e2d40106a9bcdd9688468f3a1ff7ce",
+  "session": "32a118ac9706587bbb1028b8915fb5bd958bb54b8ac0a09b6983dc185a1637c2",
+  "items": [
+   {
+    "id": "oc_demo_lin",
+    "name": "小林",
+    "kind": "p2p"
+   },
+   {
+    "id": "oc_demo_zhou",
+    "name": "小周",
+    "kind": "p2p"
+   },
+   {
+    "id": "oc_demo_group",
+    "name": "发布 A 工作群",
+    "kind": "group"
+   }
+  ],
+  "next": null
+ },
+ "simulatedMessages": [],
+ "agentLogs": {
+  "codex": [
+   {
+    "id": "seed-codex",
+    "at": 1797442601994,
+    "episodeId": "",
+    "episodeTitle": "代码与 MR 评审",
+    "status": "idle",
+    "title": "本机只读评审通道待命（阶段 1 模拟）",
+    "detail": "在待办或关联看板中交给助手预审 MR 后，将基于 Core 实时信息生成评审要点并回填草稿。",
+    "boundRev": 1
+   }
+  ],
+  "claude": [
+   {
+    "id": "seed-claude",
+    "at": 1797443501994,
+    "episodeId": "",
+    "episodeTitle": "会话核对与文档",
+    "status": "idle",
+    "title": "本机核对与起草通道待命（阶段 1 模拟）",
+    "detail": "支持把同一协作对象的多条聊天请求归并核对并生成带引用的回复草稿。",
+    "boundRev": 1
+   }
+  ],
+  "manus": [
+   {
+    "id": "seed-manus",
+    "at": 1797444101994,
+    "episodeId": "",
+    "episodeTitle": "跨系统前置整理",
+    "status": "idle",
+    "title": "本机前置清单通道待命（阶段 1 模拟）",
+    "detail": "为飞书审批单整理只读前置检查（遵守红线：应用内不代点审批）。",
+    "boundRev": 1
+   }
+  ]
+ },
+ "walReceipts": [],
+ "deferredToEvening": [],
+ "readIssues": {},
+ "chiefReplies": [],
+ "runtime": {
+  "hosts": [
+   {
+    "id": "local",
+    "label": "本机 macOS",
+    "shortLabel": "本机",
+    "kind": "local",
+    "address": "127.0.0.1 (同进程 launchd)",
+    "online": true,
+    "latencyMs": 1,
+    "nodeVersion": "v0.1.0-local",
+    "daemon": "supamec-core (同进程)",
+    "sandboxBackend": "Seatbelt (macOS)"
+   },
+   {
+    "id": "dev01",
+    "label": "devbox-01",
+    "shortLabel": "dev01",
+    "kind": "ssh",
+    "address": "ssh://devbox-01.example.test",
+    "online": true,
+    "latencyMs": 14,
+    "nodeVersion": "v0.1.0-linux-arm64",
+    "daemon": "systemd --user · SSH 反向隧道",
+    "sandboxBackend": "bubblewrap + Landlock"
+   }
+  ],
+  "runtimes": [
+   {
+    "id": "local:codex",
+    "hostId": "local",
+    "cli": "codex",
+    "preset": "codex",
+    "name": "Codex",
+    "version": "0.172.0",
+    "binaryPath": "~/.nvm/versions/node/v24.15.0/bin/codex",
+    "channel": "acp",
+    "auth": "ok",
+    "hasSprite": true,
+    "order": 0,
+    "capabilities": [
+     {
+      "key": "sandbox",
+      "label": "OS 沙箱隔离",
+      "enforcement": "hard",
+      "note": "按 Thread 注入 read-only / workspace-write"
+     },
+     {
+      "key": "permission",
+      "label": "命令执行审批",
+      "enforcement": "approval",
+      "note": "Hub 托管 session 缓存，下游恒发 allow_once"
+     },
+     {
+      "key": "mcp_global",
+      "label": "全局 MCP 裁剪",
+      "enforcement": "prompt",
+      "note": "config.toml 全局 MCP 默认加载，需靠审批兜底"
+     }
+    ],
+    "recentCwds": [
+     "~/workspace/supamec",
+     "~/workspace/supamec-mac",
+     "~/workspace/web-console"
+    ]
+   },
+   {
+    "id": "local:claude",
+    "hostId": "local",
+    "cli": "claude",
+    "preset": "claude",
+    "name": "Claude Code",
+    "version": "2.1.335",
+    "binaryPath": "~/.local/bin/claude",
+    "channel": "acp",
+    "auth": "ok",
+    "hasSprite": true,
+    "order": 1,
+    "capabilities": [
+     {
+      "key": "sandbox",
+      "label": "工作区写入约束",
+      "enforcement": "approval",
+      "note": "ACP 在 request_permission 阶段拦截越权写"
+     },
+     {
+      "key": "permission",
+      "label": "工具调用审批",
+      "enforcement": "approval",
+      "note": "永不触发 CLI allow_always，防跨会话外溢"
+     },
+     {
+      "key": "subagent",
+      "label": "内部 Task 遮蔽",
+      "enforcement": "prompt",
+      "note": "CLI 内部子 Task 对 Hub 不可见，仅作提示约束"
+     }
+    ],
+    "recentCwds": [
+     "~/workspace/supamec",
+     "~/Documents/notes"
+    ]
+   },
+   {
+    "id": "local:opencode",
+    "hostId": "local",
+    "cli": "opencode",
+    "preset": "opencode",
+    "name": "OpenCode",
+    "version": "1.3.13",
+    "binaryPath": "~/.nvm/versions/node/v24.15.0/bin/opencode",
+    "channel": "acp",
+    "auth": "ok",
+    "hasSprite": false,
+    "order": 2,
+    "capabilities": [
+     {
+      "key": "sandbox",
+      "label": "ACP 只读模式",
+      "enforcement": "approval",
+      "note": "通过 opencode acp JSON-RPC 2.0 审批"
+     },
+     {
+      "key": "permission",
+      "label": "命令执行审批",
+      "enforcement": "approval",
+      "note": "Hub 拦截并逐次下发 allow_once"
+     }
+    ],
+    "recentCwds": [
+     "~/workspace/supamec"
+    ]
+   },
+   {
+    "id": "dev01:codex",
+    "hostId": "dev01",
+    "cli": "codex",
+    "preset": "codex",
+    "name": "Codex",
+    "version": "0.172.0",
+    "binaryPath": "/opt/dev/bin/codex",
+    "channel": "acp",
+    "auth": "ok",
+    "hasSprite": true,
+    "order": 0,
+    "capabilities": [
+     {
+      "key": "sandbox",
+      "label": "OS 沙箱隔离",
+      "enforcement": "hard",
+      "note": "按 Thread 注入 read-only / workspace-write"
+     },
+     {
+      "key": "permission",
+      "label": "命令执行审批",
+      "enforcement": "approval",
+      "note": "Hub 托管 session 缓存，下游恒发 allow_once"
+     },
+     {
+      "key": "mcp_global",
+      "label": "全局 MCP 裁剪",
+      "enforcement": "prompt",
+      "note": "config.toml 全局 MCP 默认加载，需靠审批兜底"
+     }
+    ],
+    "recentCwds": [
+     "/srv/repos/backend-core",
+     "/srv/repos/gateway-go"
+    ]
+   },
+   {
+    "id": "dev01:claude",
+    "hostId": "dev01",
+    "cli": "claude",
+    "preset": "claude",
+    "name": "Claude Code",
+    "version": "2.1.335",
+    "binaryPath": "/home/dev/.local/bin/claude",
+    "channel": "pty",
+    "auth": "login_required",
+    "authHint": "远端 SSO 令牌已过期，点击将直接打开 PTY 登录抽屉（敲 sso-login 体验恢复）。",
+    "hasSprite": true,
+    "order": 1,
+    "capabilities": [
+     {
+      "key": "sandbox",
+      "label": "工作区写入约束",
+      "enforcement": "approval",
+      "note": "ACP 在 request_permission 阶段拦截越权写"
+     },
+     {
+      "key": "permission",
+      "label": "工具调用审批",
+      "enforcement": "approval",
+      "note": "永不触发 CLI allow_always，防跨会话外溢"
+     },
+     {
+      "key": "subagent",
+      "label": "内部 Task 遮蔽",
+      "enforcement": "prompt",
+      "note": "CLI 内部子 Task 对 Hub 不可见，仅作提示约束"
+     }
+    ],
+    "recentCwds": [
+     "/srv/repos/backend-core"
+    ]
+   },
+   {
+    "id": "dev01:opencode",
+    "hostId": "dev01",
+    "cli": "opencode",
+    "preset": "opencode",
+    "name": "OpenCode",
+    "version": "1.2.0",
+    "binaryPath": "/usr/local/bin/opencode",
+    "channel": "acp",
+    "auth": "offline",
+    "authHint": "未在 devbox-01 启动 opencode acp 探针。",
+    "hasSprite": false,
+    "order": 2,
+    "capabilities": [
+     {
+      "key": "sandbox",
+      "label": "ACP 只读模式",
+      "enforcement": "approval",
+      "note": "通过 opencode acp JSON-RPC 2.0 审批"
+     },
+     {
+      "key": "permission",
+      "label": "命令执行审批",
+      "enforcement": "approval",
+      "note": "Hub 拦截并逐次下发 allow_once"
+     }
+    ],
+    "recentCwds": [
+     "/srv/repos/backend-core"
+    ]
+   }
+  ],
+  "specs": [
+   {
+    "id": "spec-mr-reviewer",
+    "kind": "configured",
+    "name": "mr-reviewer",
+    "summary": "专注大仓 MR diff 审查、边界单测与并发竞态检查",
+    "instructions": "在独立 worktree 中只读分析改动，优先检查超时重试上限、错误处理与竞态风险，不修改无关文件。",
+    "sourcePath": ".superagent/agents/mr-reviewer.md",
+    "defaultRuntime": "dev01:codex",
+    "sandbox": "read_only",
+    "skills": [
+     "go-race-audit",
+     "diff-evidence-format"
+    ],
+    "createdAt": 1797013363482
+   },
+   {
+    "id": "spec-chat-triage",
+    "kind": "configured",
+    "name": "chat-digest-drafter",
+    "summary": "归并同协作对象多条飞书请求，生成带签名知识引用的回复草稿",
+    "instructions": "仅引用注入的团队约定版本与系统实时查验来源，严禁把私有记忆当作外发依据。",
+    "sourcePath": "~/.superagent/agents/chat-digest-drafter.md",
+    "iconAsset": "hermes",
+    "defaultRuntime": "local:claude",
+    "sandbox": "read_only",
+    "skills": [
+     "reply-tone-supamec"
+    ],
+    "createdAt": 1796408563482
+   },
+   {
+    "id": "spec-release-checklist",
+    "kind": "configured",
+    "name": "release-prep-manus",
+    "summary": "跨系统审批前置检查清单（已从左轨移入 Agent 库，不代点审批）",
+    "instructions": "汇总关联 MR 状态与发布窗约定，产出只读检查清单，遵守红线绝不代点审批。",
+    "sourcePath": "~/.superagent/agents/release-prep-manus.md",
+    "iconAsset": "manus",
+    "defaultRuntime": "local:claude",
+    "sandbox": "read_only",
+    "skills": [
+     "approval-precheck"
+    ],
+    "createdAt": 1796754163482
+   },
+   {
+    "id": "spec-org-oncall",
+    "kind": "external_service",
+    "name": "org-oncall-triager",
+    "summary": "公司存量值班排障 Agent（V2 预留联合类型，不污染左轨 CLI 槽）",
+    "protocol": "a2a",
+    "endpoint": "https://a2a.example.test/agents/oncall-triager",
+    "status": "v2_reserved",
+    "createdAt": 1797272563482
+   },
+   {
+    "id": "spec-org-sec",
+    "kind": "external_service",
+    "name": "org-fde-scanner",
+    "summary": "安全合规自动扫描端点（V2 预留 MCP 接入）",
+    "protocol": "mcp",
+    "endpoint": "mcp://sec.example.test/fde-readonly",
+    "status": "v2_reserved",
+    "createdAt": 1797272563482
+   }
+  ],
+  "skills": [
+   {
+    "id": "sk-1",
+    "name": "go-race-audit",
+    "path": ".superagent/skills/go-race-audit/SKILL.md",
+    "summary": "纯提示词 SOP（按 Q5 降级为 Skill，不单独建 Agent）"
+   },
+   {
+    "id": "sk-2",
+    "name": "approval-precheck",
+    "path": "~/.superagent/skills/approval-precheck/SKILL.md",
+    "summary": "飞书审批单前置核对条目与禁止代点红线"
+   },
+   {
+    "id": "sk-3",
+    "name": "reply-tone-supamec",
+    "path": "~/.superagent/skills/reply-tone-supamec/SKILL.md",
+    "summary": "简短、无废话、带原文来源引用的回复风格"
+   },
+   {
+    "id": "sk-4",
+    "name": "diff-evidence-format",
+    "path": ".superagent/skills/diff-evidence-format/SKILL.md",
+    "summary": "评审产物附 sha256 哈希与精确行号"
+   }
+  ],
+  "sessions": [
+   {
+    "id": "sess_mr17_dev01",
+    "title": "MR!17 超时重试预审与单测",
+    "runtimeId": "dev01:codex",
+    "specId": "spec-mr-reviewer",
+    "episodeId": "ep_2f3c26983dc0",
+    "episodeTitle": "研发项目 · demo/work!17",
+    "cwd": "/srv/repos/backend-core",
+    "worktree": {
+     "branch": "wt/mr-17-retry",
+     "path": "/srv/worktrees/backend-core/mr-17-retry"
+    },
+    "nativeSessionId": "thr_0198cd4a92f1",
+    "status": "blocked",
+    "link": "attached",
+    "ptyAttachable": true,
+    "ptyNeedsOtp": false,
+    "origin": "router",
+    "sandbox": "workspace_write",
+    "hubApprovalCache": [],
+    "createdAt": 1797444823482,
+    "updatedAt": 1797445243482,
+    "turns": [
+     {
+      "id": "turn_mr17_1",
+      "sessionId": "sess_mr17_dev01",
+      "seq": 1,
+      "prompt": "在独立 worktree 中预审 demo/work!17 的超时重试改动，定位边界漏洞并补一条竞态单测。",
+      "contextRev": 1,
+      "knowledgeSnapshot": [],
+      "stale": false,
+      "status": "blocked",
+      "enforcement": "approval",
+      "steps": [
+       {
+        "at": 1797444883482,
+        "ok": true,
+        "text": "已在 devbox-01 创建 git worktree wt/mr-17-retry 并通过 wait-for-setup 探针"
+       },
+       {
+        "at": 1797445003482,
+        "ok": true,
+        "text": "已分析 pkg/retry/client.go 与 client_test.go（读取 312 行）"
+       },
+       {
+        "at": 1797445123482,
+        "ok": true,
+        "text": "定位漏洞：MaxRetries == 0 时循环无默认上限，DeadlineExceeded 未提前截断"
+       },
+       {
+        "at": 1797445183482,
+        "ok": true,
+        "text": "已生成补丁与 TestDoWithRetry_CapsTimeoutRetries（+14 -2）"
+       }
+      ],
+      "diffLines": [
+       {
+        "kind": "hdr",
+        "text": "@@ -82,11 +82,19 @@ func (c *Client) DoWithRetry(ctx context.Context, req *Request) (*Response, error)"
+       },
+       {
+        "kind": "ctx",
+        "oldNo": 82,
+        "newNo": 82,
+        "text": "  backoff := c.cfg.InitialBackoff"
+       },
+       {
+        "kind": "ctx",
+        "oldNo": 83,
+        "newNo": 83,
+        "text": "  for attempt := 0; ; attempt++ {"
+       },
+       {
+        "kind": "del",
+        "oldNo": 84,
+        "text": "    if c.cfg.MaxRetries > 0 && attempt >= c.cfg.MaxRetries {"
+       },
+       {
+        "kind": "add",
+        "newNo": 84,
+        "text": "    limit := c.effectiveMaxRetries()"
+       },
+       {
+        "kind": "add",
+        "newNo": 85,
+        "text": "    if attempt >= limit {"
+       },
+       {
+        "kind": "add",
+        "newNo": 86,
+        "text": "      return nil, fmt.Errorf(\"retry limit %d exceeded: %w\", limit, lastErr)"
+       },
+       {
+        "kind": "del",
+        "oldNo": 85,
+        "text": "      return nil, lastErr"
+       },
+       {
+        "kind": "ctx",
+        "oldNo": 86,
+        "newNo": 87,
+        "text": "    }"
+       },
+       {
+        "kind": "ctx",
+        "oldNo": 87,
+        "newNo": 88,
+        "text": "    resp, err := c.sendOnce(ctx, req)"
+       },
+       {
+        "kind": "ctx",
+        "oldNo": 88,
+        "newNo": 89,
+        "text": "    if err == nil { return resp, nil }"
+       },
+       {
+        "kind": "add",
+        "newNo": 90,
+        "text": "    if errors.Is(err, context.DeadlineExceeded) && attempt >= limit-1 {"
+       },
+       {
+        "kind": "add",
+        "newNo": 91,
+        "text": "      return nil, fmt.Errorf(\"timeout at final retry %d: %w\", attempt+1, err)"
+       },
+       {
+        "kind": "add",
+        "newNo": 92,
+        "text": "    }"
+       },
+       {
+        "kind": "ctx",
+        "oldNo": 89,
+        "newNo": 93,
+        "text": "    lastErr = err"
+       },
+       {
+        "kind": "hdr",
+        "text": "@@ -12,4 +12,18 @@ pkg/retry/client_test.go (新增边界断言)"
+       },
+       {
+        "kind": "add",
+        "newNo": 14,
+        "text": "func TestDoWithRetry_CapsTimeoutRetries(t *testing.T) {"
+       },
+       {
+        "kind": "add",
+        "newNo": 15,
+        "text": "  c := NewClient(Config{MaxRetries: 0, InitialBackoff: time.Millisecond})"
+       },
+       {
+        "kind": "add",
+        "newNo": 16,
+        "text": "  _, err := c.DoWithRetry(context.Background(), timeoutReq())"
+       },
+       {
+        "kind": "add",
+        "newNo": 17,
+        "text": "  require.ErrorContains(t, err, \"retry limit 3 exceeded\")"
+       },
+       {
+        "kind": "add",
+        "newNo": 18,
+        "text": "}"
+       }
+      ],
+      "diffComments": [],
+      "artifacts": [
+       {
+        "id": "art_mr17_diff",
+        "turnId": "turn_mr17_1",
+        "kind": "diff",
+        "title": "pkg/retry/client.go & client_test.go",
+        "summary": "收紧默认最大重试次数为 3 并补超时边界断言",
+        "sha256": "aefefbbb2c38",
+        "uri": "worktree://dev01/wt/mr-17-retry/patch.diff",
+        "stats": "+14 -2",
+        "createdAt": 1797445183482
+       }
+      ],
+      "permission": {
+       "id": "perm_mr17_race",
+       "sessionId": "sess_mr17_dev01",
+       "turnId": "turn_mr17_1",
+       "tool": "shell",
+       "command": "go test ./pkg/retry/... -race -count=1",
+       "cwd": "/srv/worktrees/backend-core/mr-17-retry",
+       "network": false,
+       "summary": "运行断网沙箱竞态单测以验证补丁",
+       "options": [
+        "once",
+        "session",
+        "reject"
+       ]
+      },
+      "startedAt": 1797444823482
+     }
+    ],
+    "ptyLog": [
+     {
+      "at": 1797444883482,
+      "kind": "sys",
+      "text": "[herdr-core] attached to devbox-01 :: wt/mr-17-retry (pid 48210, systemd --user)"
+     },
+     {
+      "at": 1797444883482,
+      "kind": "out",
+      "text": "git worktree add /srv/worktrees/backend-core/mr-17-retry -b wt/mr-17-retry -> ok"
+     },
+     {
+      "at": 1797444943482,
+      "kind": "out",
+      "text": "wait-for-setup: go version go1.24.2 linux/arm64 · cache warm"
+     },
+     {
+      "at": 1797445183482,
+      "kind": "warn",
+      "text": "[acp] awaiting PermissionRequest perm_mr17_race: go test ./pkg/retry/... -race -count=1"
+     },
+     {
+      "at": 1797445183482,
+      "kind": "sys",
+      "text": "提示：输入 help、git status、sso-login 或 go test 体验真实交互接管。"
+     }
+    ]
+   },
+   {
+    "id": "sess_chat_local",
+    "title": "小林合并请求预核与起草",
+    "runtimeId": "local:claude",
+    "specId": "spec-chat-triage",
+    "episodeId": "ep_grp_b10fd686bc45",
+    "episodeTitle": "发布 A · 小林（2 项合并）",
+    "cwd": "~/workspace/supamec",
+    "nativeSessionId": "cc_9941f0b2-a12c",
+    "status": "done",
+    "link": "attached",
+    "ptyAttachable": true,
+    "origin": "router",
+    "sandbox": "read_only",
+    "hubApprovalCache": [],
+    "createdAt": 1797443803482,
+    "updatedAt": 1797444283482,
+    "lastCompletedAt": 1797444283482,
+    "turns": [
+     {
+      "id": "turn_chat_1",
+      "sessionId": "sess_chat_local",
+      "seq": 1,
+      "prompt": "归并小林的两条聊天请求，严格按 Hub 注入的签名知识版本起草一条合并回复。",
+      "contextRev": 1,
+      "knowledgeSnapshot": [],
+      "stale": false,
+      "status": "completed",
+      "enforcement": "approval",
+      "steps": [
+       {
+        "at": 1797443863482,
+        "ok": true,
+        "text": "已注入 Hub 签名知识快照（不读取私有 MEMORY.md 作为依据）"
+       },
+       {
+        "at": 1797444163482,
+        "ok": true,
+        "text": "已核对 2 条消息原文并合成单一合并回复草稿"
+       }
+      ],
+      "response": "已完成只读核对并生成引用草稿。如果你在待办中将「聊天请求提醒时限」改为 72 小时，或点「模拟新消息打断」，只有本轮 Turn #1 会被标为过期，会话本身保持在线可直接继续追问。",
+      "artifacts": [
+       {
+        "id": "art_chat_draft",
+        "turnId": "turn_chat_1",
+        "kind": "draft",
+        "title": "合并回复草稿 · 小林",
+        "summary": "基于签名知识快照起草，尚未通过 WAL 外发",
+        "sha256": "05842c8bcb6c",
+        "uri": "draft://episode/chat-lin/v1",
+        "createdAt": 1797444283482
+       }
+      ],
+      "startedAt": 1797443803482,
+      "finishedAt": 1797444283482
+     }
+    ],
+    "ptyLog": [
+     {
+      "at": 1797443803482,
+      "kind": "sys",
+      "text": "[acp] local:claude @ ~/workspace/supamec (read_only)"
+     },
+     {
+      "at": 1797444283482,
+      "kind": "ok",
+      "text": "Turn #1 completed · artifact sha256=05842c8bcb6c"
+     }
+    ]
+   },
+   {
+    "id": "sess_adhoc_lost",
+    "title": "排查 SwiftUI Canvas 缩放抖动",
+    "runtimeId": "local:codex",
+    "episodeId": null,
+    "episodeTitle": null,
+    "cwd": "~/workspace/supamec",
+    "worktree": {
+     "branch": "debug/canvas-zoom",
+     "path": "~/worktrees/supamec/canvas-zoom"
+    },
+    "nativeSessionId": "thr_0198a11c7702",
+    "status": "lost",
+    "link": "attached",
+    "ptyAttachable": true,
+    "origin": "user_dock",
+    "sandbox": "read_only",
+    "hubApprovalCache": [],
+    "createdAt": 1797434563482,
+    "updatedAt": 1797438163482,
+    "turns": [
+     {
+      "id": "turn_adhoc_1",
+      "sessionId": "sess_adhoc_lost",
+      "seq": 1,
+      "prompt": "排查 DeskCanvasView 缩放到 75% 时连线标签偏移的根因。",
+      "knowledgeSnapshot": [],
+      "stale": false,
+      "status": "completed",
+      "enforcement": "hard",
+      "steps": [
+       {
+        "at": 1797434863482,
+        "ok": true,
+        "text": "未挂载 Episode，Hub 未注入任何业务知识（knowledgeSnapshot 为空）"
+       },
+       {
+        "at": 1797435163482,
+        "ok": true,
+        "text": "已定位标签锚点未乘 zoom 比例；本地进程已退出，可按 thr_0198a11c7702 一键 resume"
+       }
+      ],
+      "response": "已定位偏移根因。注意：此会话未关联待办事项，不允许触发消息外发；如需回填草稿可点顶部「关联待办事项」。",
+      "artifacts": [],
+      "startedAt": 1797434563482,
+      "finishedAt": 1797435163482
+     }
+    ],
+    "ptyLog": [
+     {
+      "at": 1797434563482,
+      "kind": "sys",
+      "text": "[acp] local:codex @ ~/workspace/supamec (nativeSessionId=thr_0198a11c7702)"
+     },
+     {
+      "at": 1797438163482,
+      "kind": "warn",
+      "text": "远端/子进程已确认退出 (status=lost)，可点击 Resume 恢复上下文。"
+     }
+    ]
+   }
+  ],
+  "recentScanHit": false,
+  "hubAuditLog": [
+   {
+    "id": "aud_1",
+    "at": 1797444883482,
+    "text": "dev01:codex 创建 Session sess_mr17_dev01 (worktree wt/mr-17-retry)"
+   },
+   {
+    "id": "aud_2",
+    "at": 1797445183482,
+    "text": "Turn #1 触发 PermissionRequest perm_mr17_race (等待审批)"
+   }
+  ]
+ },
+ "me": {
+  "profile": {
+   "name": "我",
+   "title": "我的 Super Agent",
+   "role": "技术负责人 · 研发平台",
+   "rhythm": "09:30 - 12:00",
+   "timezone": "Asia/Shanghai (UTC+8)",
+   "avatarKind": "mono",
+   "avatarText": "我",
+   "avatarColor": "#17634e",
+   "avatarPreset": "aurora",
+   "assistantName": "Mec",
+   "assistantRole": "你的 Mec",
+   "assistantAvatarKind": "asset",
+   "assistantAvatarAsset": "supamec",
+   "pauseMemory": false,
+   "lastOrganizedAt": 1797416563482
+  },
+  "pages": [
+   {
+    "id": "page_release_a",
+    "title": "发布 A 实时追踪页",
+    "subtitle": "由 Routine 与本机 Core 自动刷新 · 固定工作页",
+    "kind": "tracker",
+    "pinned": true,
+    "autoRefresh": "每 30 分钟及飞书/MR 变更时刷新",
+    "updatedAt": 1797445123482,
+    "summary": "聚合发布 A 窗口内的待审代码、未结飞书请求、条件审批门禁与开发机活跃 Session，结论不再埋在聊天记录里。",
+    "sections": [
+     {
+      "heading": "关键依赖链",
+      "bullets": [
+       "前置关卡 demo/work!17（pkg/retry 超时重试上限）正在 devbox-01 等待单测审批。",
+       "审批单 APR_801 建议设置前置条件，待 MR!17 通过后自动提醒确认。",
+       "小林的两条数据口径请求已自动合并为 1 份草稿，节省重复沟通。"
+      ]
+     },
+     {
+      "heading": "已核验风险",
+      "bullets": [
+       "MaxRetries == 0 时需要明确兜底上限为 3 次，避免重试风暴。",
+       "若聊天中出现新版数据表链接，相关草稿与 Turn 会自动锁死提示复核。"
+      ]
+     }
+    ],
+    "sourceLabel": "Core 实时账本 + dev01:codex"
+   },
+   {
+    "id": "page_daily_brief",
+    "title": "每日简报 · 归档",
+    "subtitle": "每天 08:30 / 19:00 自动归档",
+    "kind": "briefing",
+    "pinned": true,
+    "autoRefresh": "每日 08:30 与 19:00",
+    "updatedAt": 1797442243482,
+    "summary": "将跨飞书、审批与代码仓的新增、进展与自动完成事项整理成清爽的每日简报，可随时展开全屏阅读。",
+    "sections": [
+     {
+      "heading": "阅读约定",
+      "bullets": [
+       "仅收录需要你关注或确认的重点变化，低优通知折叠在底部。",
+       "支持一键把非紧急事项推迟到晚间时段，保护上午专注时间。"
+      ]
+     }
+    ],
+    "sourceLabel": "Core /api/briefings"
+   },
+   {
+    "id": "page_mr17_report",
+    "title": "MR!17 边界与重试复核页",
+    "subtitle": "来自 devbox-01 · wt/mr-17-retry",
+    "kind": "report",
+    "pinned": false,
+    "autoRefresh": "新 commit 推送时更新",
+    "updatedAt": 1797444223482,
+    "summary": "针对 backend-core/pkg/retry 的改动摘要、边界断言检查与竞态测试状态，审批放行后自动回填最新测试报告。",
+    "sections": [
+     {
+      "heading": "改动范围 (+14 -2)",
+      "bullets": [
+       "pkg/retry/client.go 补齐默认最大重试次数兜底与退避抖动保护。",
+       "pkg/retry/client_test.go 新增 MaxRetries 边界用例，待执行 -race 校验。"
+      ]
+     }
+    ],
+    "sourceLabel": "Session sess_mr17_dev01"
+   }
+  ],
+  "files": [
+   {
+    "id": "file_release_checklist",
+    "name": "release-a-checklist.md",
+    "folder": "发布 A",
+    "kind": "doc",
+    "sizeLabel": "4.2 KB",
+    "host": "本机共享区",
+    "updatedAt": 1797438163482,
+    "preview": "# 发布 A 灰度检查清单\n\n1. MR!17 补齐重试上限断言并通过 go test -race\n2. 核对小林最新 v2 周报口径\n3. 确认灰度回滚开关与值班联系人\n4. 审批单 APR_801 由本人最终确认放行"
+   },
+   {
+    "id": "file_acp_contract",
+    "name": "acp-runtime-notes.md",
+    "folder": "架构笔记",
+    "kind": "spec",
+    "sizeLabel": "8.7 KB",
+    "host": "本机共享区",
+    "updatedAt": 1797358963482,
+    "preview": "# ACP 接入备忘\n\n- 主通道使用 JSON-RPC 2.0 over stdio / SSH\n- 远端 devbox-01 由 systemd --user 保活，避免合盖 SIGHUP\n- 遇 SSO 或 OTP 交互时一键展开 PTY 接管"
+   },
+   {
+    "id": "file_sla_policy",
+    "name": "team-sla-baseline.csv",
+    "folder": "发布 A",
+    "kind": "data",
+    "sizeLabel": "1.8 KB",
+    "host": "Core 知识库",
+    "updatedAt": 1797186163482,
+    "preview": "project,channel,reminder_hours,owner\n发布 A,chat,48,me\n发布 A,approval,24,me\n研发平台,codebase-mr,24,me"
+   }
+  ],
+  "routines": [
+   {
+    "id": "rt_briefing",
+    "name": "每日简报自动整理",
+    "triggerKind": "schedule",
+    "triggerLabel": "工作日 08:30 · 19:00",
+    "runtimeId": "local:claude",
+    "enabled": true,
+    "description": "按优先级汇总飞书未结请求、代码评审与已自动完成项，更新「每日简报 · 归档」。",
+    "instruction": "读取过去一个窗口内 Core 账本变化，合并同人重复消息，将非紧急项归入静默摘要，不触发任何外部发送。",
+    "dryRunSample": {
+     "scanned": 46,
+     "matched": 7,
+     "examples": [
+      "汇总 2 条小林重复请求为 1 项",
+      "标出 demo/work!17 为关键前置",
+      "自动折叠 19 条已完结通知"
+     ]
+    },
+    "runs": [
+     {
+      "id": "rr_1",
+      "at": 1797442243482,
+      "durationMs": 1420,
+      "status": "ok",
+      "summary": "已生成今日 14:00 快照，归并节省 1 条重复提醒"
+     },
+     {
+      "id": "rr_2",
+      "at": 1797358963482,
+      "durationMs": 1280,
+      "status": "ok",
+      "summary": "已归档昨日晚报，含 3 项已自动完结事项"
+     }
+    ]
+   },
+   {
+    "id": "rt_mr_prereview",
+    "name": "MR 新提交自动预审",
+    "triggerKind": "event",
+    "triggerLabel": "事件 · Codebase MR 提及我",
+    "runtimeId": "dev01:codex",
+    "enabled": true,
+    "description": "检测到指派给我的新 MR 或新 commit 时，在 devbox-01 自动建隔离 worktree 做只读预审。",
+    "instruction": "执行只读 diff 审查并列出缺失边界测试；涉及运行测试命令前必须暂停等待本人审批。",
+    "dryRunSample": {
+     "scanned": 14,
+     "matched": 3,
+     "examples": [
+      "demo/work!17（已触发预审）",
+      "infra/gateway!88（命中只读审查）",
+      "docs/readme!12（纯文档跳过）"
+     ]
+    },
+    "runs": [
+     {
+      "id": "rr_3",
+      "at": 1797443803482,
+      "durationMs": 2150,
+      "status": "ok",
+      "summary": "已拉起 sess_mr17_dev01 并定位 MaxRetries 边界，等待单测审批"
+     }
+    ]
+   },
+   {
+    "id": "rt_release_page",
+    "name": "刷新「发布 A 实时追踪页」",
+    "triggerKind": "event",
+    "triggerLabel": "每 30 分钟 · 事项变更触发",
+    "runtimeId": "local:claude",
+    "enabled": true,
+    "description": "一旦 MR!17、APR_801 或小林会话状态变化，自动更新活页面中的依赖链与风险段。",
+    "instruction": "仅同步经 Core SoR 核验的状态，若上下文版本升级则标记旧草稿待复核。",
+    "dryRunSample": {
+     "scanned": 28,
+     "matched": 5,
+     "examples": [
+      "同步 MR!17 +14 -2 变更",
+      "更新 APR_801 条件 Watch 提示",
+      "记录小林会话待核验状态"
+     ]
+    },
+    "runs": [
+     {
+      "id": "rr_4",
+      "at": 1797445123482,
+      "durationMs": 680,
+      "status": "ok",
+      "summary": "已同步最新 4 项待处理状态至追踪页"
+     }
+    ]
+   },
+   {
+    "id": "rt_friday_hygiene",
+    "name": "周五代码与记忆整理",
+    "triggerKind": "schedule",
+    "triggerLabel": "每周五 17:30",
+    "runtimeId": "local:codex",
+    "enabled": false,
+    "description": "扫描本周临时 worktree 与过时私有笔记，给出清理建议清单，默认不自动删除。",
+    "instruction": "列出超过 7 天未活跃的 worktree 与过期 deadline 记录，生成只读清理报告。",
+    "dryRunSample": {
+     "scanned": 19,
+     "matched": 2,
+     "examples": [
+      "wt/debug-canvas-zoom（已停止 9 天）",
+      "1 条去年旧脚手架笔记"
+     ]
+    },
+    "runs": []
+   }
+  ],
+  "skills": [
+   {
+    "id": "sk_mr_review",
+    "command": "/mr-review",
+    "name": "Go 并发与重试边界预审",
+    "summary": "检查 timeout、retry 上限、context 取消与 data race，输出最小改动补丁建议。",
+    "enabled": true,
+    "usageCount": 18,
+    "source": "builtin · SKILL.md",
+    "markdown": "# /mr-review\n\n## 目标\n在隔离 worktree 中只读审查 Go MR，重点定位并发竞态与重试风暴。\n\n## 步骤\n1. 阅读变更文件与调用方。\n2. 核对 MaxRetries、退避上限与 context.Done() 处理。\n3. 如需执行 `go test -race`，发起显式审批请求。\n4. 输出「结论 + 风险行号 + 建议断言」三段式摘要。"
+   },
+   {
+    "id": "sk_merge_reply",
+    "command": "/merge-reply",
+    "name": "同人多条飞书消息合并回复",
+    "summary": "将同一协作者的碎片追问收拢为 1 条结构化回复草稿，附引用锚点。",
+    "enabled": true,
+    "usageCount": 31,
+    "source": "从历史会话沉淀",
+    "markdown": "# /merge-reply\n\n## 规则\n- 先给 1 句总体结论与预计时间。\n- 按要点逐项回应，保留原消息锚点。\n- 若检测到对方短时间内补发新版链接，暂停草稿并提示复核。\n- 禁止空话套话，控制在 5 行以内。"
+   },
+   {
+    "id": "sk_release_page",
+    "command": "/release-page",
+    "name": "生成发布窗口活追踪页",
+    "summary": "拉取指定项目的 MR、审批与关键群聊，装配成持续自动刷新的 Page。",
+    "enabled": true,
+    "usageCount": 9,
+    "source": "从发布 A 沉淀",
+    "markdown": "# /release-page\n\n## 输入\n- 项目名（如 `发布 A`）\n\n## 输出结构\n1. 核心阻塞与依赖链\n2. 待处理清单\n3. 关联 CLI 运行态与测试状态\n4. 风险与回滚检查"
+   }
+  ],
+  "connectors": [
+   {
+    "id": "conn_lark",
+    "name": "飞书 Lark",
+    "category": "消息与协作",
+    "desc": "读取会话与提醒上下文；设为「可交互」时外发仍受 5 秒撤回缓冲与本地 WAL 保护。",
+    "level": "read",
+    "maxLevel": "interact",
+    "statusText": "实时 SSE 在线",
+    "accountHint": "Core 只读感知源",
+    "glyph": "飞",
+    "tint": "#e8f3ec"
+   },
+   {
+    "id": "conn_codebase",
+    "name": "Codebase & Git",
+    "category": "研发与代码",
+    "desc": "读取 MR Diff、CI 结果并在隔离 Git worktree 内创建本地改动与补测。",
+    "level": "interact",
+    "maxLevel": "interact",
+    "statusText": "已就绪 · worktree 隔离",
+    "accountHint": "本机 + devbox-01",
+    "glyph": "G",
+    "tint": "#fdece8"
+   },
+   {
+    "id": "conn_approval",
+    "name": "飞书审批",
+    "category": "消息与协作",
+    "desc": "实时追踪待我审批单与前置依赖；按安全红线锁定只读，绝不代点同意。",
+    "level": "read",
+    "maxLevel": "read",
+    "lockReason": "安全红线已锁定：审批动作必须由本人亲自确认",
+    "statusText": "只读锁定",
+    "accountHint": "仅追踪与条件唤醒",
+    "glyph": "审",
+    "tint": "#fef6e7"
+   },
+   {
+    "id": "conn_devbox",
+    "name": "devbox-01 节点",
+    "category": "算力与主机",
+    "desc": "通过 SSH 隧道连接远程 Linux 开发机，由 systemd --user 常驻保活 CLI 进程。",
+    "level": "interact",
+    "maxLevel": "interact",
+    "statusText": "18ms · SSH 在线",
+    "accountHint": "ACP + PTY 逃生舱",
+    "glyph": "B2",
+    "tint": "#eaedff"
+   },
+   {
+    "id": "conn_calendar",
+    "name": "Mac 日历与本地文件",
+    "category": "本机环境",
+    "desc": "同步会议安排以避开深度工作时段，按需读取授权目录内的参考文档。",
+    "level": "off",
+    "maxLevel": "interact",
+    "statusText": "未开启",
+    "accountHint": "仅授权文件夹可见",
+    "glyph": "历",
+    "tint": "#f2f2f5"
+   },
+   {
+    "id": "conn_mcp",
+    "name": "MCP 工具扩展",
+    "category": "扩展协议",
+    "desc": "挂载内部文档、监控告警或数据库只读查询等 Model Context Protocol 服务。",
+    "level": "read",
+    "maxLevel": "interact",
+    "statusText": "2 个本地服务已连接",
+    "accountHint": "仅只读查询工具",
+    "glyph": "M",
+    "tint": "#f6ede2"
+   }
+  ],
+  "memorySentences": [
+   {
+    "id": "ms_1",
+    "section": "rhythm",
+    "text": "担任研发平台技术负责人，每天 09:30 至 12:00 为深度工作时段，非阻塞事项汇总到 12:15 或晚报处理。",
+    "source": "初始设定",
+    "updatedAt": 1797013363482
+   },
+   {
+    "id": "ms_2",
+    "section": "rhythm",
+    "text": "后端核心仓 backend-core 托管在远程开发机 devbox-01，涉及重试与并发改动优先执行 go test -race。",
+    "source": "昨晚自动整理 · sess_mr17_dev01",
+    "updatedAt": 1797416563482
+   },
+   {
+    "id": "ms_3",
+    "section": "focus",
+    "text": "本周最高优先级是推进发布 A 灰度与 MR!17 安全合入，审批单 APR_801 须等 MR!17 评审完成后再处理。",
+    "source": "昨晚自动整理 · 待办",
+    "updatedAt": 1797423763482
+   },
+   {
+    "id": "ms_4",
+    "section": "focus",
+    "text": "正在推进 SupaMec 纯 SwiftUI 桌面端与 ACP 协议接入，Web 原型用于快速验证交互手感。",
+    "source": "昨晚自动整理 · 对话沉淀",
+    "updatedAt": 1797358963482
+   },
+   {
+    "id": "ms_5",
+    "section": "style",
+    "text": "对外回复与周报习惯先给 1 句明确结论，再列关键风险与截止时间，避免空洞套话与装饰性表情。",
+    "source": "对话指令",
+    "updatedAt": 1797099763482
+   },
+   {
+    "id": "ms_6",
+    "section": "style",
+    "text": "小林发送周报核对后常在 10 分钟内补发 v2 数据表链接，起草前优先确认是否为最新版本。",
+    "source": "自动观察 · 飞书会话",
+    "updatedAt": 1797272563482
+   }
+  ],
+  "filesMd": {
+   "Identity.md": "# Identity.md\n\n- 称呼: 我（技术负责人 · 研发平台）\n- 空间标题: 我的 Super Agent\n- 个人头像: 单字头像「我」(#17634e)\n- 助手名称: Mec（你的 Mec）\n- 助手头像: 内置形象 (supamec)\n- 时区: Asia/Shanghai (UTC+8)\n- 深度工作时段: 09:30 - 12:00\n- 简报窗口: 08:30 早报 / 19:00 晚报\n",
+   "Soul.md": "# Soul.md\n\n## 表达风格\n- 先给明确结论，再列关键依据与时间点。\n- 用短句和主动语态，不写空话套话，不堆装饰性表情。\n- 重要判断附上原始消息或代码行号引用。\n\n## 不可绕过的边界\n- 绝不代点飞书审批或未授权的外部写操作。\n- 全部外发草稿必须经过 5 秒本地撤回缓冲与 WAL 幂等记录。\n- 未关联待办事项的临时 CLI 会话禁止直接外发消息。\n- 临时子 Agent 仅允许单次放行或拒绝，禁止会话级自动放行。\n",
+   "Memory.md": "# Memory.md\n\n<!-- 后台夜间自动整理，可直接编辑或通过对话增删；真实业务口径由 Core 签名版本锁定 -->\n\n## 身份与节奏\n- 担任研发平台技术负责人，每天 09:30 至 12:00 为深度工作时段，非阻塞事项汇总到 12:15 或晚报处理。\n- 后端核心仓 backend-core 托管在远程开发机 devbox-01，涉及重试与并发改动优先执行 go test -race。\n\n## 当前重心\n- 本周最高优先级是推进发布 A 灰度与 MR!17 安全合入，审批单 APR_801 须等 MR!17 评审完成后再处理。\n- 正在推进 SupaMec 纯 SwiftUI 桌面端与 ACP 协议接入，Web 原型用于快速验证交互手感。\n\n## 沟通与偏好\n- 对外回复与周报习惯先给 1 句明确结论，再列关键风险与截止时间，避免空洞套话与装饰性表情。\n- 小林发送周报核对后常在 10 分钟内补发 v2 数据表链接，起草前优先确认是否为最新版本。\n"
+  },
+  "vault": [
+   {
+    "id": "vk_ssh_dev01",
+    "name": "devbox-01 SSH 密钥",
+    "kind": "ssh",
+    "masked": "SHA256:9fA2••••••••••k8Q1",
+    "scope": "仅 SSH 隧道与远程 Node Daemon",
+    "lastUsedAt": 1797445183482,
+    "expiresLabel": "长期有效 · 硬件钥匙保护"
+   },
+   {
+    "id": "vk_sso_corp",
+    "name": "内部 Go Proxy SSO 令牌",
+    "kind": "sso",
+    "masked": "sso_live_••••••••••4c9e",
+    "scope": "dev01 依赖拉取（代理层注入）",
+    "lastUsedAt": 1797442483482,
+    "expiresLabel": "剩余 11h 42m"
+   },
+   {
+    "id": "vk_git_pat",
+    "name": "Codebase 只读访问令牌",
+    "kind": "token",
+    "masked": "cb_pat_••••••••••7b12",
+    "scope": "MR Diff / CI 状态查询",
+    "lastUsedAt": 1797444523482,
+    "expiresLabel": "28 天后轮换"
+   },
+   {
+    "id": "vk_lark_ro",
+    "name": "飞书只读感知会话",
+    "kind": "session",
+    "masked": "lark_ro_••••••••••f7ce",
+    "scope": "Core 本地消息同步（禁外发）",
+    "lastUsedAt": 1797445303482,
+    "expiresLabel": "活跃中"
+   }
+  ],
+  "lineCount": 37
+ }
+}

@@ -7,7 +7,7 @@ import {
   explicitRulePostRequestSchema,
 } from '../../knowledge/evolution/types.ts'
 import { learningSignalKindSchema, proposalKindSchema, proposalStatusSchema } from '../../knowledge/signals.ts'
-import { brainKindSchema, dreamStatusSchema, memoryRecordSchema, reviewLearningSchema } from './memory.contract.ts'
+import { brainKindSchema, dreamStatusSchema } from './memory.contract.ts'
 
 export const learningProposalSchema = z.object({
   proposalId: z.string(),
@@ -170,13 +170,11 @@ export const undoDreamProposal = defineRoute({
 })
 
 export const listLearnings = defineRoute({
-  method: 'GET', path: '/api/learnings', summary: 'Memory changes awaiting review, recent learning signals, proposals and evolution rules.',
+  method: 'GET', path: '/api/learnings', summary: 'Recent learning signals, proposals and evolution rules.',
   query: z.object({
-    status: z.enum(['pending', 'accepted', 'note_only', 'dismissed', 'all', 'open']).optional()
-      .describe('Filters review items (default `pending`) and proposals; `pending` lists open proposals.'),
+    status: z.enum(['open', 'accepted', 'dismissed']).optional().describe('Filters proposals (default `open`).'),
   }),
   response: z.object({
-    items: z.array(reviewLearningSchema),
     signals: z.array(learningSignalRecordSchema),
     proposals: z.array(learningProposalSchema),
     evolutionRules: z.array(evolutionRuleSchema),
@@ -190,8 +188,3 @@ export const recordLearningSignal = defineRoute({
   response: z.union([proposalConfirmationSchema, proposalDismissalSchema, learningSignalReceiptSchema, recordedLearningSignalSchema]),
 })
 
-export const decideLearning = defineRoute({
-  method: 'POST', path: '/api/learnings/{learningId}/decide', summary: 'Accepts, notes or dismisses a pending memory change.',
-  body: z.object({ decision: z.enum(['accept', 'note_only', 'dismiss']) }).strict(),
-  response: z.object({ learning: reviewLearningSchema, memory: memoryRecordSchema.optional() }),
-})

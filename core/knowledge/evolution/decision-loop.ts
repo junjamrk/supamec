@@ -13,10 +13,11 @@ const category = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).refine(s => s !== '__
 const scope = z.object({ owner: id, scopeKey: id.refine(s => !/^(global|\*)$/i.test(s)) })
 const batch = scope.extend({ batchId: id })
 const task = batch.extend({ taskId: id })
-const request = task.extend({
+export const decisionInputSchema = z.object({
   features: z.record(category, category).refine(x => Object.keys(x).length > 0 && Object.keys(x).length <= 16),
   fallback: category, allowed: z.array(category).min(1).max(32),
-}).strict().refine(s => s.allowed.includes(s.fallback))
+}).strict()
+const request = task.extend(decisionInputSchema.shape).strict().refine(s => s.allowed.includes(s.fallback))
 const feedback = task.extend({
   executorId: id, verifierId: id, evidence: verifiedOutcomeSchema.shape.evidence,
 }).strict()
@@ -24,8 +25,8 @@ const feedback = task.extend({
 export type DecisionScope = z.infer<typeof scope>
 export type DecisionBatch = z.infer<typeof batch>
 export type DecisionTask = z.infer<typeof task>
-type Input = { features: Record<string,string>; allowed: readonly string[]; fallback: string }
-type Example = Input & { expected: string; decision: string }
+export type DecisionInput = Omit<z.infer<typeof decisionInputSchema>, 'allowed'> & { allowed: readonly string[] }
+type Example = DecisionInput & { expected: string; decision: string }
 type Candidate = { feature: string; ruleText: string; support: number }
 type Score = Candidate & { matches: number; wins: number; losses: number; regressions: number }
 export interface DecisionState {
@@ -39,13 +40,18 @@ export interface DecisionState {
 
 type BatchRow = { batch_id: string; state_json: string; closed_at: number | null }
 type TaskRow = { input_json: string; decision: string; rule_id: string | null; outcome_json: string | null }
-function predict(ruleText: string, input: Input) {
+function predictDecision(ruleText: string, input: DecisionInput) {
   const branch = decisionForRule(ruleText, new Map(Object.entries(input.features)))
-  return branch && input.allowed.includes(branch.value) ? branch.value : null
+  return branch?.field === 'decision' && input.allowed.includes(branch.value) ? branch.value : null
+}
+
+export function executeDecision(ruleText: string | null, input: DecisionInput) {
+  const selected = ruleText ? predictDecision(ruleText, input) : null
+  return { decision: selected ?? input.fallback, matched: selected !== null }
 }
 
 // Fit one hypothesis per feature. Abstain on ambiguous, sparse or unbounded categories.
-function propose(rows: Example[], fixedFeature?: string): Candidate[] {
+export function proposeDecisionRules(rows: Omit<Example,'decision'>[], fixedFeature?: string): Candidate[] {
   const features = fixedFeature ? [fixedFeature] : [...new Set(rows.flatMap(r => Object.keys(r.features)))].sort()
   const proposals: Candidate[] = []
   for (const feature of features.slice(0, 16)) {
@@ -70,7 +76,7 @@ function propose(rows: Example[], fixedFeature?: string): Candidate[] {
 function score(candidate: Candidate, rows: Example[], old: Example[]): Score {
   let matches = 0, wins = 0, losses = 0
   for (const row of rows) {
-    const proposed = predict(candidate.ruleText, row)
+    const proposed = predictDecision(candidate.ruleText, row)
     if (!proposed) {
       if (row.decision === row.expected && row.fallback !== row.expected) losses++
       continue
@@ -80,7 +86,7 @@ function score(candidate: Candidate, rows: Example[], old: Example[]): Score {
     if (proposed !== row.expected) losses++
   }
   const regressions = old.filter(row => {
-    const proposed = predict(candidate.ruleText, row) ?? row.fallback
+    const proposed = predictDecision(candidate.ruleText, row) ?? row.fallback
     return row.decision === row.expected && proposed !== row.expected
   }).length
   return { ...candidate, matches, wins, losses, regressions }
@@ -124,13 +130,28 @@ export class DecisionLoop {
     return row?.closed_at === null ? row.batch_id : null
   }
 
+  selectReplayed(key: DecisionScope, ruleId: string): void {
+    const row = this.latest(key)
+    const state = this.inspect(key)
+    if (!row || !this.live(key, ruleId) || state.selected && state.selected !== ruleId) {
+      throw new Error('Decision changed during replay')
+    }
+    const next = { ...state, selected: ruleId, reason: 'replay' }
+    if (row.closed_at === null) {
+      this.db.prepare(`UPDATE decision_batches SET state_json=? WHERE owner=? AND scope_key=? AND batch_id=?`)
+        .run(JSON.stringify(next), key.owner, key.scopeKey, row.batch_id)
+    } else {
+      this.insert({ ...key, batchId: 'replay-' + randomUUID() }, { ...next, revision: state.revision + 1 }, true)
+    }
+  }
+
   // A preview can choose a worker but cannot record an adoption. Bind the exact
   // policy again when the host has an independent result, including after restart.
-  preview(key: DecisionScope, input: Input) {
+  preview(key: DecisionScope, input: DecisionInput) {
     const state = this.inspect(key)
     const rule = this.live(key,state.selected)
-    const applied = rule && predict(rule.ruleText,input)
-    return {decision:applied ?? input.fallback, ruleId:applied && rule ? rule.ruleId : null,
+    const { decision, matched } = executeDecision(rule?.ruleText ?? null, input)
+    return {decision, ruleId:matched && rule ? rule.ruleId : null,
       revision:state.revision + (this.currentBatch(key) ? 0 : 1)}
   }
 
@@ -154,7 +175,7 @@ export class DecisionLoop {
       VALUES(?,?,?,?,?,?,?)`).run(key.owner,key.scopeKey,key.batchId,state.revision,JSON.stringify(state),now,closed ? now : null)
   }
 
-  decide(raw: DecisionTask & Input) {
+  decide(raw: DecisionTask & DecisionInput) {
     const { owner, scopeKey, batchId, taskId, ...input } = request.parse(raw)
     const key = { owner, scopeKey, batchId }
     return withStoreSavepoint(this.db, () => {
@@ -180,7 +201,7 @@ export class DecisionLoop {
       const row = this.db.prepare(`SELECT * FROM decision_tasks WHERE owner=? AND scope_key=? AND batch_id=? AND task_id=?`)
         .get(owner,scopeKey,batchId,taskId) as TaskRow | undefined
       if (!row || row.outcome_json) throw Error('Missing or already settled task')
-      const input: Input = JSON.parse(row.input_json)
+      const input: DecisionInput = JSON.parse(row.input_json)
       if (executorId === verifierId || taskId !== evidence.taskId || row.decision !== evidence.actualDecision ||
           !input.allowed.includes(evidence.expectedDecision) || evidence.passed !== (row.decision === evidence.expectedDecision)
           || evidence.conditions !== undefined) throw Error('Unbound, inconsistent or non-independent result')
@@ -217,8 +238,11 @@ export class DecisionLoop {
     const scores = state.candidates.map(c => score(c,rows,old)).sort((a,b) => b.wins - a.wins || b.matches - a.matches)
     const winner = scores.find(s => s.matches >= 3 && s.wins > 0 && s.losses === 0 && s.regressions === 0)
     const current = this.live(key,state.selected)
-    const next: DecisionState = { ...state, candidates:propose([...old,...rows],fixedFeature), scores, reason:'retained' }
-    const proposed: EvolutionRegressionCheckInput | null = winner && current?.status !== 'owner_locked' ? {
+    const next: DecisionState = { ...state, candidates:proposeDecisionRules([...old,...rows],fixedFeature), scores, reason:'retained' }
+    const managed = current?.payload.replayGeneration || this.evo.replay && this.db.prepare(`SELECT 1 FROM decision_tasks
+      WHERE owner=? AND scope_key=? AND batch_id=? AND json_extract(outcome_json, '$.verifierId')='host-readback' LIMIT 1`)
+      .get(key.owner, key.scopeKey, key.batchId)
+    const proposed: EvolutionRegressionCheckInput | null = !managed && winner && current?.status !== 'owner_locked' ? {
       owner:key.owner, scopeKey:key.scopeKey, sourceKind:'preference', ruleText:winner.ruleText,
       nowMs:this.now(), payload:{decisionPolicy:true},
     } : null

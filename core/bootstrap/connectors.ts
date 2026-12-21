@@ -1,10 +1,9 @@
+import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { existsSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { ApiEvent } from '../api/schemas.ts'
 import { cloneCapabilityDescriptor } from '../capabilities.ts'
-import type { Clock, Capability, ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
-import { validateOrDegradeChatTitle, type EntityFreshnessEntry, type VerdictContext } from '../contract/validate.ts'
-import type { ChatLine, ChatVerdict } from '../derive/chat-intake.ts'
+import type { Clock, Capability, UserSessionConnector } from '../ports.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -20,7 +19,7 @@ import type { DelegationCoordinator } from '../proactivity/delegation-coordinato
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { type RoutineScheduler } from '../proactivity/routines.ts'
 import { SensorBus } from '../connectors/sensor-bus.ts'
-import { SourceRunner } from '../connectors/source-runner.ts'
+import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-runner.ts'
 import type { Store } from '../storage/store.ts'
 import type { CardSource } from '../watch/card-source.ts'
 import { runIsolatedGit } from '../workspace/isolated-git.ts'
@@ -101,58 +100,6 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
         }
       }
       return deps.manualConnector.reconcile(idempotencyKey)
-    },
-  }
-}
-
-export function wrapValidatedChatModel(base: ModelPort, clock: Clock): ModelPort {
-  return {
-    model: base.model,
-    async generate<T>(request: ModelRequest<T>): Promise<T> {
-      const output = await base.generate(request)
-      if (request.purpose !== 'classify' || !['owner_chat_items','perception_judgment'].includes(request.schemaName)) {
-        return output
-      }
-      if (!output || typeof output !== 'object' || !('items' in output) || !Array.isArray((output as { items: unknown }).items)) {
-        return output
-      }
-      const allowedEvents = new Set<string>()
-      const anchorTexts = new Map<string, string>()
-      try {
-        const parsedCtx = JSON.parse(request.context) as { new?: ChatLine[] }
-        for (const row of parsedCtx.new ?? []) {
-          if (row?.id) {
-            allowedEvents.add(row.id)
-            anchorTexts.set(row.id, row.text ?? '')
-          }
-        }
-      } catch { /* non-JSON context falls back to empty allowed set */ }
-
-      const ctx: VerdictContext = {
-        now: clock.now(),
-        allowedEvents,
-        entities: new Map<string, EntityFreshnessEntry>(),
-      }
-      const items = (output as { items: ChatVerdict[] }).items.map(item => {
-        if (!item || item.kind === 'none') return item
-        const anchorText = anchorTexts.get(item.anchor) ?? item.quote ?? item.summary
-        const checked = validateOrDegradeChatTitle(
-          {
-            conclusion: item.summary,
-            ...(item.reason ? { why: item.reason } : {}),
-            anchorEvent: item.anchor as Ref,
-          },
-          anchorText,
-          ctx,
-        )
-        if (!checked.degraded) return item
-        return {
-          ...item,
-          summary: checked.conclusion,
-          ...(item.reason ? { reason: null } : {}),
-        }
-      })
-      return { ...(output as Record<string, unknown>), items } as T
     },
   }
 }
@@ -333,6 +280,7 @@ export async function wireOutboundChannelRouterAndGate(params: {
   memoryRouter: MemoryRouter
   dualBrain: DualBrainKB
   delegationCoordinator?: DelegationCoordinator
+  sessionAllowed?: import('../outbound/gate.ts').OutboundGateDeps['sessionAllowed']
 }): Promise<{ channelRouter: OutboundChannelRouter; outboundGate: OutboundGate | undefined }> {
   const {
     options, config, store, packRegistry, runtimeConnectors,
@@ -379,9 +327,7 @@ export async function wireOutboundChannelRouterAndGate(params: {
     const observeOnly =
       config.outbound.observeOnly
       ?? config.cardRouter?.observeOnly
-      ?? (config.chatIntake?.scopes.length
-        ? config.chatIntake.scopes.every(s => s.observeOnly === true)
-        : false)
+      ?? false
     const defaults = channelRouter.getDefaults()
     for (const connector of Object.values(runtimeConnectors)) {
       if (connector.manualDelivery) channelRouter.registerManualDelivery(connector.manualDelivery, !observeOnly)
@@ -467,6 +413,7 @@ export async function wireOutboundChannelRouterAndGate(params: {
       connectors: runtimeConnectors,
     })
     outboundGate = new OutboundGate({
+      sessionAllowed: params.sessionAllowed,
       store: store.outbound,
       connector: config.outbound.connector,
       autoSendConnector,
@@ -648,9 +595,9 @@ export function createSourcesAndWorkspaceWatcher(params: {
   sensorBus: SensorBus
   hookBus: HookBus
   routineScheduler: RoutineScheduler
-  processInboundChange: (source: string, member: Ref, row: Change, at: number, grantVersion?: string) => Promise<void>
+  processInboundChange: (source: string, member: Ref, row: Change, at: number, grantVersion?: string, live?: boolean) => Promise<void>
   triggerRoutineExecution: (routine: import('../proactivity/routines.ts').RoutineRecord, opts?: import('./timers-and-routines.ts').RoutineTriggerExecOptions) => Promise<unknown>
-}): { sources: SourceRunner[]; workspaceWatcher: FSWatcher | undefined } {
+}) {
   const {
     options, config, ownerForKnowledge, runtimeConnectors, store, publish,
     cards, chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
@@ -658,18 +605,24 @@ export function createSourcesAndWorkspaceWatcher(params: {
 
   // The archive receipt and queue entry share SourceRunner's input/cursor transaction.
   // Only replay a receipt after the connector has re-established the same grant.
-  const scheduleProjection = (source: string, member: Ref, stream: Ref, version: string, row: Change) => {
+  const scheduleProjection = (
+    source: string, member: Ref, version: string, row: Change, live: boolean, deferLive: (stream: Ref) => boolean,
+  ) => {
+    const { stream } = row
+    if (live && deferLive(stream)) return
+    const current = runtimeConnectors[source]
     sensorBus.enqueueInbound(stream, row, source, async () => {
       for (const item of store.archive.pendingProjections(stream, source, member, version)) {
-        const current = runtimeConnectors[source]
-        if (!current) return
-        const live = await current.me()
+        if (!current || runtimeConnectors[source] !== current) return
+        // A history flush can also see a live receipt for the same stream.
+        if (item.live && deferLive(stream)) continue
+        const identity = await current.me()
         if (runtimeConnectors[source] !== current) return
-        if (live.owner !== member || live.grantVersion !== version) return
+        if (identity.owner !== member || identity.grantVersion !== version) return
         const change = store.archive.forProjection(item.id, { connector: source, sessionOwner: member })
         if (change) {
           try {
-            await processInboundChange(source, member, change, item.at, version)
+            await processInboundChange(source, member, change, item.at, version, item.live)
             if (!runtimeConnectors[source]?.projectPerception && change.isSelf && change.kind === 'message.created') {
               await hookBus.emit('outbound.owner_replied', {
                 owner: ownerForKnowledge, stream, conversationId: stream, channel: source, repliedAt: item.at,
@@ -689,38 +642,59 @@ export function createSourcesAndWorkspaceWatcher(params: {
           }
         }
         store.archive.finishProjection(source, member, item.id)
+        chats?.projectedInbound(ownerForKnowledge)
       }
     }, JSON.stringify([source, member, version, stream]))
   }
-  const sources = Object.entries(runtimeConnectors)
-    .map(([name, connector]) => new SourceRunner(name, connector, options.clock, store, publish,
-      (source, member, row, at, version) => {
+  const createRunner = (name: string, connector: UserSessionConnector, grant?: SourceRunnerOptions['expectedGrant']) => {
+    let waiting = grant ? new Set<Ref>() : undefined
+    // Chat triage scopes a conversation by its installed source, which counts as installed once mounted.
+    const registeredEarly: [member: Ref, stream: Ref, version: string][] = []
+    const deferLive = (stream: Ref) => {
+      if (!waiting) return false
+      waiting.add(stream)
+      return true
+    }
+    const resume = (member: Ref, stream: Ref, version: string) => {
+      for (const item of store.archive.pendingProjections(stream, name, member, version)) {
+        const row = store.archive.forProjection(item.id, { connector: name, sessionOwner: member })
+        if (row) return scheduleProjection(name, member, version, row, item.live, deferLive)
+        store.archive.finishProjection(name, member, item.id)
+      }
+    }
+    const runner = new SourceRunner(name, connector, options.clock, store, publish,
+      (source, member, row, at, version, live) => {
         // Persist watch receipts and chat work before advancing this account's cursor.
-        if (!connector.projectPerception) {
-          cards?.ingest(source, member, row, at)
-          chats?.ingest(source, member, row, at, version)
-        }
-        store.archive.queueProjection(source, member, version, row, at)
-        scheduleProjection(source, member, row.stream, version, row)
+        if (!connector.projectPerception) cards?.ingest(source, member, row, at)
+        chats?.ingest(source, member, row, at, version, live)
+        store.archive.queueProjection(source, member, version, row, at, live)
+        scheduleProjection(source, member, version, row, live, deferLive)
       },
       (source, member, stream, version) => {
+        if (waiting) registeredEarly.push([member, stream, version])
         chats?.registered(source, member, stream, version)
-        for (const item of store.archive.pendingProjections(stream, source, member, version)) {
-          const row = store.archive.forProjection(item.id, { connector: source, sessionOwner: member })
-          if (row) {
-            scheduleProjection(source, member, stream, version, row)
-            break
-          }
-          store.archive.finishProjection(source, member, item.id)
-        }
+        resume(member, stream, version)
       }, {
         withdrawn: (...args) => chats?.withdrawn(...args),
         ready: (...args) => chats?.ready(...args),
       }, hookBus, {
-        mailbox: store.mailbox,
+        mailbox: store.mailbox, accountId: grant?.owner, expectedGrant: grant,
         owner: ownerForKnowledge,
         initialSyncMode: config?.proactivity?.initialSyncMode ?? options.runtime?.initialSyncMode ?? 'backfill',
-      }))
+      })
+    return {
+      runner,
+      resumeProjections() {
+        if (!waiting || !grant) return
+        const streams = waiting
+        waiting = undefined
+        for (const [member, stream, version] of registeredEarly.splice(0)) chats?.registered(name, member, stream, version)
+        chats?.ready(name, grant.owner, grant.grantVersion)
+        for (const stream of streams) resume(grant.owner, stream, grant.grantVersion)
+      },
+    }
+  }
+  const sources = Object.entries(runtimeConnectors).map(([name, connector]) => createRunner(name, connector).runner)
   for (const runner of sources) {
     const connector = runtimeConnectors[runner.name]!
     params.packConnectorRetirement?.get(connector)?.(() => {
@@ -757,10 +731,11 @@ export function createSourcesAndWorkspaceWatcher(params: {
           {
             onTrigger: async (routine) => {
               try {
-                await triggerRoutineExecution(routine, {
+                const outcome = await triggerRoutineExecution(routine, {
                   nowMs: options.clock.now().getTime(),
                   sourceEvent: { id: event.eventId, stream: event.stream, source: event.source, kind: event.kind },
                 })
+                if (isAutomationOutcome(outcome)) return outcome
                 routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
               } catch (err) {
                 routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
@@ -782,5 +757,5 @@ export function createSourcesAndWorkspaceWatcher(params: {
     }
   }
 
-  return { sources, workspaceWatcher }
+  return { sources, workspaceWatcher, createRunner }
 }

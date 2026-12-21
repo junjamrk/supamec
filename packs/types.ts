@@ -1,3 +1,4 @@
-export * from '../core/sdk/pack.ts'
-export type { DynamicPackLoaderOptions, DynamicPackManifest, DynamicPackStatusEntry } from './dynamic-loader.ts'
-export { HostPackRegistry as ScenarioPackRegistry, HostPackRegistry as ExtensionPackRegistry } from '../core/sdk/host.ts'
+export type * from '../core/sdk/pack.ts'
+export type { ScenarioManifest } from '../core/sdk/index.ts'
+export type { ScenarioWorkerApi } from './scenario-loader-worker.ts'
+export { HostPackRegistry as ScenarioPackRegistry } from '../core/sdk/host.ts'

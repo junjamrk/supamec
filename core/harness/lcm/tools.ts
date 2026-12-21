@@ -38,7 +38,7 @@ export function createLcmTools(store: HarnessStore): LcmToolSpec[] {
         type: 'object',
         additionalProperties: false,
         properties: {
-          sessionId: { type: 'string', description: 'Optional target sessionId; defaults to current session.' },
+          sessionId: { type: 'string', description: 'Optional current sessionId.' },
           query: { type: 'string', description: 'Substring to match across transcript and summary nodes.' },
           limit: { type: 'integer', minimum: 1, maximum: 100 },
         },
@@ -46,10 +46,10 @@ export function createLcmTools(store: HarnessStore): LcmToolSpec[] {
       },
       execute: (rawArgs, defaultSessionId) => {
         const parsed = lcmGrepSchema.parse(rawArgs)
-        const sessionId = parsed.sessionId ?? defaultSessionId
-        if (!sessionId) {
-          throw new Error('lcm_grep requires sessionId')
+        if (!defaultSessionId || (parsed.sessionId && parsed.sessionId !== defaultSessionId)) {
+          throw new Error('LCM access requires the current session')
         }
+        const sessionId = defaultSessionId
         const res = grepForkAwareTranscriptAndSummaries(store, sessionId, parsed.query, { limit: parsed.limit })
         return {
           sessionId,
@@ -87,15 +87,15 @@ export function createLcmTools(store: HarnessStore): LcmToolSpec[] {
         },
         required: ['nodeId'],
       },
-      execute: (rawArgs) => {
+      execute: (rawArgs, defaultSessionId) => {
         const parsed = lcmDescribeSchema.parse(rawArgs)
         const node = store.getSummaryNode(parsed.nodeId)
-        if (!node) {
+        if (!node || node.sessionId !== defaultSessionId) {
           throw new Error(`Summary node not found: ${parsed.nodeId}`)
         }
         const children = node.childIds
           .map((id) => store.getSummaryNode(id))
-          .filter((c): c is SummaryNodeRecord => c !== null)
+          .filter((c): c is SummaryNodeRecord => c !== null && c.sessionId === defaultSessionId)
           .map((c) => ({
             nodeId: c.nodeId,
             level: c.level,
@@ -129,12 +129,12 @@ export function createLcmTools(store: HarnessStore): LcmToolSpec[] {
         const parsed = lcmExpandSchema.parse(rawArgs)
         if (parsed.nodeId) {
           const node = store.getSummaryNode(parsed.nodeId)
-          if (!node) {
+          if (!node || node.sessionId !== defaultSessionId) {
             throw new Error(`Summary node not found: ${parsed.nodeId}`)
           }
           const children = node.childIds
             .map((id) => store.getSummaryNode(id))
-            .filter((c): c is SummaryNodeRecord => c !== null)
+            .filter((c): c is SummaryNodeRecord => c !== null && c.sessionId === defaultSessionId)
           const transcript = parsed.includeTranscript
             ? store.listTranscriptRange(node.sessionId, node.startSeq, node.endSeq)
             : []
@@ -144,8 +144,11 @@ export function createLcmTools(store: HarnessStore): LcmToolSpec[] {
             transcript,
           }
         }
-        const sessionId = parsed.sessionId ?? defaultSessionId
-        if (!sessionId || parsed.startSeq === undefined || parsed.endSeq === undefined) {
+        if (!defaultSessionId || (parsed.sessionId && parsed.sessionId !== defaultSessionId)) {
+          throw new Error('LCM access requires the current session')
+        }
+        const sessionId = defaultSessionId
+        if (parsed.startSeq === undefined || parsed.endSeq === undefined) {
           throw new Error('lcm_expand requires nodeId or (sessionId, startSeq, endSeq)')
         }
         return {

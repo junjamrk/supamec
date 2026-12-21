@@ -375,23 +375,3 @@ export type FeedbackSignal =
       blockDays?: number
       timestampMs?: number
     }
-
-// ============================================================================
-// Pluggable Model Port (Tier B 10% Semantic Gray-Zone)
-// ============================================================================
-
-export interface StructuredModelRequest<T> {
-  purpose: 'disentangle_dla_sc' | 'artifact_judge' | 'situation_synthesis'
-  systemPrompt: string
-  userPrompt: string
-  schemaName: string
-  jsonSchema: Record<string, unknown>
-  parse: (rawJson: unknown) => T
-  sensitivity?: SensitivityLevel
-}
-
-export interface StructuredModelPort {
-  readonly providerName: string
-  readonly isLiveModel: boolean
-  generateStructured<T>(req: StructuredModelRequest<T>): Promise<T>
-}

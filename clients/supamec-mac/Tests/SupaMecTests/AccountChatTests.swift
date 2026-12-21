@@ -1,96 +1,151 @@
-import AppKit
+import Foundation
 import Testing
-@testable import SupaMecClient
 import SupaMecAPI
+@testable import SupaMecClient
 
-private final class AccountHTTP: URLProtocol, @unchecked Sendable {
-  static let account=String(repeating:"a",count:64), session=String(repeating:"b",count:64)
-  private static let lock=NSLock()
-  private static var counts:[String:Int]=[:]
-  private static var held:[Int:()->Void]=[:]
-  static func release(_ port:Int) { lock.withLock { held.removeValue(forKey:port) }?() }
-  static func waiting(_ port:Int) -> Bool { lock.withLock { held[port] != nil } }
-  override class func canInit(with request:URLRequest)->Bool { true }
-  override class func canonicalRequest(for request:URLRequest)->URLRequest { request }
+final class AccountHTTP: URLProtocol, @unchecked Sendable {
+  private static let lock = NSLock()
+  private static var counts: [Int: Int] = [:]
+  private static var held: [Int: () -> Void] = [:]
+  static func release(_ port: Int) { lock.withLock { held.removeValue(forKey: port) }?() }
+  static func waiting(_ port: Int) -> Bool { lock.withLock { held[port] != nil } }
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func stopLoading() {}
+
   override func startLoading() {
-    let url=request.url!,port=url.port!
-    func reply(_ code:Int,_ fields:[String:Any]) {
-      let response=HTTPURLResponse(url:url,statusCode:code,httpVersion:"HTTP/1.1",headerFields:nil)!
-      client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
-      client?.urlProtocol(self,didLoad:try! JSONSerialization.data(withJSONObject:fields))
-      client?.urlProtocolDidFinishLoading(self)
-    }
-    let common:[String:Any]=["enabled":true,"account":Self.account,"session":Self.session]
-    if url.lastPathComponent=="chats" {
-      reply(200,common.merging(["items":[["id":"oc_a","name":"A","kind":"p2p"],["id":"oc_b","name":"B","kind":"group"]]]){_,b in b})
+    guard let url = request.url, let port = url.port, url.path == "/api/sessions" else {
+      client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
       return
     }
-    let room=url.deletingLastPathComponent().lastPathComponent
-    let more=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.contains(where:{$0.name=="cursor"})==true
-    let key="\(port)/\(room)/\(more)"
-    let count=Self.lock.withLock { Self.counts[key,default:0]+=1; return Self.counts[key]! }
-    func item(_ id:String,_ text:String,_ edited:Bool=false)->[String:Any] {
-      ["id":id,"room":room,"author":"member","name":"Person","role":"human","kind":"text","displayTime":"09:30",
-       "own":false,"edited":edited,"text":text]
+    let turn = Self.lock.withLock {
+      Self.counts[port, default: 0] += 1
+      return Self.counts[port, default: 0]
     }
-    let rows=more ? [item("om_latest","修订后的消息",true),item("om_earlier","较早的消息")] : [item("om_latest","最新 "+room)]
-    let fields=common.merging(["room":room,"items":rows,"next":more ? NSNull() as Any : "next","withdrawn":[]]){_,b in b}
-    if [22001,22002].contains(port),room=="oc_a",count==1 {
-      Self.lock.withLock { Self.held[port]={ reply(403,["error":"account_access_changed"]) } }
-    } else if port==22003,more,count==1 { reply(503,[:]) }
-    else if port==22004,more,count==1 { reply(409,["error":"invalid_cursor"]) }
-    else { reply(200,fields) }
+    func reply() {
+      let owner = port == 22003 && turn > 1 ? "changed" : "fixture"
+      func row(_ kind: String, _ id: String, _ surface: String, scenario: String) -> [String: Any] {
+        ["owner": owner, "id": id, "scenario": scenario, "kind": kind, "title": id,
+         "surface": surface, "attention": "quiet", "attentionCount": 0,
+         "muted": false, "pinned": kind == "superagent" || kind == "brain", "updatedAt": turn]
+      }
+      var rows = [
+        row("superagent", "chief", "builtin:chief", scenario: "chief"),
+        row("person", "person", "builtin:conversation", scenario: "work"),
+        row("assistant", "assistant", "builtin:assistant", scenario: "assistant"),
+        row("brain", "brain", "builtin:brain", scenario: "brain"),
+      ]
+      rows[2]["specId"] = "writer"
+      if port == 22004 && turn > 1 { rows[1]["owner"] = "other" }
+      if port == 22005 && turn > 1 { rows.remove(at: 1) }
+      let body = try! JSONSerialization.data(withJSONObject: ["sessions": rows])
+      let code = port == 22001 && turn == 2 ? 403 : 200
+      let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: body)
+      client?.urlProtocolDidFinishLoading(self)
+    }
+    if turn == 2 && (port == 22001 || port == 22002) {
+      Self.lock.withLock { Self.held[port] = reply }
+    } else {
+      reply()
+    }
   }
-}
-@MainActor private func accountFeed(_ port:Int) throws -> AccountChatFeed {
-  let cfg=URLSessionConfiguration.ephemeral
-  cfg.protocolClasses=[AccountHTTP.self]
-  return AccountChatFeed(client:try CoreClient(baseURL:URL(string:"http://127.0.0.1:\(port)")!,token:"fixture",configuration:cfg))
-}
-private func untilHeld(_ port:Int) async throws {
-  let limit=ContinuousClock.now.advanced(by:.seconds(3))
-  while !AccountHTTP.waiting(port) {
-    guard ContinuousClock.now<limit else { throw URLError(.timedOut) }
-    await Task.yield()
-  }
-}
-@Test @MainActor func oldRoomDenialCannotReplaceTheLatestABASelection() async throws {
-  let port=22001,feed=try accountFeed(port)
-  await feed.directory()
-  let old=Task { await feed.history("oc_a") }
-  try await untilHeld(port)
-  await feed.history("oc_b")
-  await feed.history("oc_a")
-  AccountHTTP.release(port)
-  await old.value
-  #expect(feed.selected=="oc_a" && feed.messages.first?.text=="最新 oc_a" && feed.directoryError==nil)
-}
-@Test @MainActor func suspensionDiscardsLatePrivateHistory() async throws {
-  let port=22002,feed=try accountFeed(port)
-  await feed.directory()
-  let read=Task { await feed.history("oc_a") }
-  try await untilHeld(port)
-  feed.suspend()
-  AccountHTTP.release(port)
-  await read.value
-  #expect(feed.account==nil && feed.rooms.isEmpty && feed.messages.isEmpty && feed.directoryError==nil)
-}
-@Test @MainActor func retryRechecksEarlierPagesAndMergesAnEditedOverlap() async throws {
-  let feed=try accountFeed(22003)
-  await feed.directory()
-  await feed.history("oc_a")
-  await feed.history("oc_a",older:true)
-  #expect(feed.historyError != nil && feed.messages.isEmpty)
-  await feed.history("oc_a")
-  #expect(feed.messages.map(\.id)==["om_earlier","om_latest"])
-  #expect(feed.messages.last?.text=="修订后的消息" && !feed.hasOlderMessages)
 }
 
-@Test @MainActor func expiredCursorCompletesTheRequestedOlderPageFromAFreshHead() async throws {
-  let feed=try accountFeed(22004)
-  await feed.directory()
-  await feed.history("oc_a")
-  await feed.history("oc_a",older:true)
-  #expect(feed.historyError==nil && feed.messages.map(\.id)==["om_earlier","om_latest"])
+private func accountClient(_ port: Int) throws -> CoreClient {
+  let config = URLSessionConfiguration.ephemeral
+  config.protocolClasses = [AccountHTTP.self]
+  return try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "fixture", configuration: config)
+}
+
+private func untilHeld(_ port: Int) async throws {
+  for _ in 0..<100 {
+    if AccountHTTP.waiting(port) { return }
+    try await Task.sleep(for: .milliseconds(10))
+  }
+  throw URLError(.timedOut)
+}
+
+@Test @MainActor func lateDenialCannotReplaceTheLatestSessionList() async throws {
+  let client = try accountClient(22001)
+  let navigation = SessionNavigation()
+  await navigation.reload(client)
+  navigation.open("person")
+  let pending = Task { await navigation.reload(client) }
+  try await untilHeld(22001)
+  await navigation.reload(client)
+  AccountHTTP.release(22001)
+  await pending.value
+  #expect(navigation.current?.id == "person")
+  #expect(navigation.current?.updatedAt == 3)
+  #expect(!navigation.failed)
+}
+
+@Test @MainActor func suspensionDiscardsLateSessionHistory() async throws {
+  let client = try accountClient(22002)
+  let navigation = SessionNavigation()
+  await navigation.reload(client)
+  navigation.open("person")
+  let pending = Task { await navigation.reload(client) }
+  try await untilHeld(22002)
+  navigation.clear()
+  AccountHTTP.release(22002)
+  await pending.value
+  #expect(navigation.current == nil && navigation.rows.isEmpty)
+}
+
+@Test @MainActor func accountSwitchResetsSelectionEvenWithTheSameRowKeys() async throws {
+  let context = try SessionFixtures.context(port: 22003, using: AccountHTTP.self)
+  let navigation = context.navigation
+  await context.refresh()
+  let chief = try #require(navigation.current)
+  let draft = navigation.chiefDraft(context, session: chief)
+  draft.text = "Private note"
+  navigation.openLibrary("person", files: [URL(fileURLWithPath: "/fixture/document")])
+  try #require(navigation.current?.id == "person" && navigation.sheet == .knowledge("person"))
+  #expect(navigation.files(for: "person").count == 1)
+  await context.refresh()
+  let current = try #require(navigation.current)
+  #expect(current.owner == "changed")
+  #expect(current.kind == .superagent && navigation.sheet == nil)
+  #expect(!draft.isCurrent(context))
+  let fresh = navigation.chiefDraft(context, session: current)
+  #expect(fresh !== draft && fresh.text.isEmpty)
+  navigation.open("person")
+  navigation.sheet = .knowledge("person")
+  #expect(navigation.files(for: "person").isEmpty)
+}
+
+@Test @MainActor func mixedOwnersClearEveryVisibleSession() async throws {
+  let client = try accountClient(22004)
+  let navigation = SessionNavigation()
+  await navigation.reload(client)
+  navigation.open("person")
+  await navigation.reload(client)
+  #expect(navigation.failed && navigation.current == nil && navigation.rows.isEmpty)
+}
+
+@Test @MainActor func removingSourceClosesItsLibrary() async throws {
+  let client = try accountClient(22005)
+  let navigation = SessionNavigation()
+  await navigation.reload(client)
+  navigation.open("person")
+  navigation.sheet = .knowledge("person")
+  await navigation.reload(client)
+  #expect(navigation.current?.kind == .superagent && navigation.sheet == nil)
+}
+
+@Test @MainActor func dragTargetIsAnAssistantSpec() async throws {
+  let context = try SessionFixtures.context(port: 22006, using: AccountHTTP.self)
+  let store = context.store
+  await context.refresh()
+  store.requestDispatch(specId: "writer", episodeId: "ep-linked")
+  #expect(store.pendingDispatch?.specId == "writer" && store.pendingDispatch?.episodeId == "ep-linked")
+  #expect(store.navigation.current?.id == "assistant")
+  #expect(store.navigation.current?.surface == "builtin:assistant")
+  store.openSession("execution-id")
+  #expect(store.navigation.selection == .execution("execution-id"))
+  store.navigation.backFromExecution()
+  #expect(store.navigation.current?.specId == "writer")
 }

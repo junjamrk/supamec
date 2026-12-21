@@ -1,8 +1,9 @@
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { SourceHooks } from '../connectors/source-hooks.ts'
+import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import { formatRef, parseRef, plainText, publicChangeSchema, type Block, type Change, type Ref } from '../domain.ts'
+import { formatRef, parseRef, plainText, publicChangeSchema, type Block, type Change, type MessageContent, type Ref } from '../domain.ts'
 
 import { contextMigration } from './migrations/index.ts'
 
@@ -18,6 +19,35 @@ export type MayRead = (event: Change) => boolean
 // Every public transcript query uses alias e for the event and alias a for its resolved stream.
 export const availableMessageSQL = `NOT EXISTS(SELECT 1 FROM message_withdrawals m JOIN stream_alias s ON s.alias=m.stream
   WHERE m.target=e.id AND s.canonical=a.canonical)`
+// An edit withdraws the revision it replaces. The message as it reads now is the newest edit's content in its
+// original place, until it is recalled.
+export const latestEditSQL = `SELECT x.data FROM events x WHERE x.stream=e.stream AND x.kind='message.edited'
+  AND x.data->>'target'=e.id AND json_type(x.data,'$.content')='object' ORDER BY x.occurred_at DESC, x.rowid DESC LIMIT 1`
+export const currentMessageSQL = `(${availableMessageSQL} OR (EXISTS(${latestEditSQL}) AND NOT EXISTS(SELECT 1 FROM events x
+  WHERE x.stream=e.stream AND x.kind='message.recalled' AND x.data->>'target'=e.id)))`
+
+/** What a message says. A mention counts by whom it names: its label depends on the names known at delivery. */
+function saying(content: MessageContent): string {
+  const unlabelled = (block: Block): Block => block.type === 'text'
+    ? { ...block, spans: block.spans.map(span => span.type === 'mention' ? { ...span, label: span.ref } : span) }
+    : block.type === 'card' ? { ...block, body: block.body.map(unlabelled) } : block
+  return JSON.stringify(content.blocks.map(unlabelled))
+}
+
+function resentRevision(at: string, text: string) {
+  return Date.parse(at) + '.' + createHash('sha256').update(text).digest('hex').slice(0, 12)
+}
+
+/** Only the archive's own replacement can use the creation ID as its source witness. */
+export function isResentEdit(row: Change) {
+  return row.kind === 'message.edited' && !!row.content && !!row.target && row.id === `${row.target}@${row.rev}` &&
+    row.rev === resentRevision(row.occurredAt, saying(row.content))
+}
+
+/** Content of the newest edit returned by latestEditSQL, if any. */
+export function editedContent(data: unknown) {
+  return typeof data === 'string' ? publicChangeSchema.safeParse(JSON.parse(data)).data?.content : undefined
+}
 
 export function withdrawal(row: Change, hooks?: SourceHooks): Ref | undefined {
   if (row.kind !== 'message.recalled' && row.kind !== 'message.edited') return
@@ -60,6 +90,18 @@ export class MessageArchive {
     const row=this.db.prepare('SELECT label FROM account_labels WHERE connector=? AND session_owner=? AND ref=?').get(grant.connector,grant.sessionOwner,ref)
     return String(row?.label || parseRef(ref).nativeId)
   }
+  /** A message sent again under its id with different content, from a source that reports no edit of its own, is an
+   * edit. The source gives no edit time, so it is dated when Core saw it. */
+  resentEdit(row: Change, at: string): Change | undefined {
+    if (row.kind !== 'message.created' || !row.content) return
+    const stored = this.db.prepare(`SELECT e.stream, e.kind, e.data, (${latestEditSQL}) AS edit FROM events e WHERE e.id=?`).get(row.id)
+    if (!stored || stored.kind !== 'message.created' || stored.stream !== row.stream) return
+    const current = editedContent(stored.edit) ?? editedContent(stored.data)
+    const text = saying(row.content)
+    if (!current || text === saying(current)) return
+    const rev = resentRevision(at, text)
+    return { ...row, id: `${row.id}@${rev}`, kind: 'message.edited', target: row.id, rev, occurredAt: at }
+  }
   // Called with the event insert inside its transaction. A legacy row gains an account receipt only on matching redelivery.
   record(source: string, owner: Ref | undefined, row: Change, canonical: Ref, inserted: boolean) {
     const target = withdrawal(row, this.hooks)
@@ -82,14 +124,14 @@ export class MessageArchive {
     const added=this.db.prepare('INSERT OR IGNORE INTO message_receipts VALUES(?,?,?,?)').run(row.id,source,owner,Number(row.isSelf)).changes
     return !!added && canEnroll
   }
-  queueProjection(source: string, member: Ref, version: string, row: Change, at: number): void {
-    this.db.prepare(`INSERT OR IGNORE INTO pending_inbound_projections(source, member, grant_version, stream, event, received_at)
-      VALUES (?, ?, ?, ?, ?, ?)`).run(source, member, version, row.stream, row.id, at)
+  queueProjection(source: string, member: Ref, version: string, row: Change, at: number, live = false): void {
+    this.db.prepare(`INSERT OR IGNORE INTO pending_inbound_projections(source, member, grant_version, stream, event, received_at, live)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(source, member, version, row.stream, row.id, at, Number(live))
   }
   pendingProjections(stream: Ref, source: string, member: Ref, version: string) {
-    return this.db.prepare(`SELECT event,received_at FROM pending_inbound_projections
+    return this.db.prepare(`SELECT event,received_at,live FROM pending_inbound_projections
       WHERE stream=? AND source=? AND member=? AND grant_version=? ORDER BY received_at, rowid`)
-      .all(stream, source, member, version).map(row => ({ id: row.event as Ref, at: Number(row.received_at) }))
+      .all(stream, source, member, version).map(row => ({ id: row.event as Ref, at: Number(row.received_at), live: row.live === 1 }))
   }
   finishProjection(source: string, member: Ref, event: Ref): void {
     this.db.prepare('DELETE FROM pending_inbound_projections WHERE source=? AND member=? AND event=?').run(source, member, event)
@@ -116,6 +158,16 @@ export class MessageArchive {
       AND e.kind IN ('message.created','source.observed') AND ${availableMessageSQL}`)
       .get(ref, grant.connector, grant.sessionOwner)
     return row ? { ...archivedEvent(String(row.data), this.hooks), stream:row.canonical as Ref, isSelf:Boolean(row.own) } : null
+  }
+  /** The message as this account reads it now (see currentMessageSQL), or null. */
+  current(ref: Ref, grant: ContextGrant): Change | null {
+    const row = this.db.prepare(`SELECT e.data, a.canonical, r.own, (${latestEditSQL}) AS edit FROM events e
+      JOIN stream_alias a ON a.alias=e.stream JOIN message_receipts r ON r.event=e.id AND r.connector=? AND r.session_owner=?
+      WHERE e.id=? AND e.kind='message.created' AND ${currentMessageSQL}`).get(grant.connector, grant.sessionOwner, ref)
+    if (!row) return null
+    const content = editedContent(row.edit)
+    return { ...archivedEvent(String(row.data), this.hooks), ...(content && { content }),
+      stream: row.canonical as Ref, isSelf: Boolean(row.own) }
   }
   forAccount(ref:Ref, grant:ContextGrant, legacy=false):Change | null {
     const event=this.event(ref)

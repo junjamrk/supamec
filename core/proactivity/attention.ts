@@ -1,4 +1,4 @@
-import { readKnownPerson } from '../knowledge/person-identity.ts'
+import type { PeopleDirectory } from '../pack-ports.ts'
 import type { WorkflowStateKind } from '../perception/types.ts'
 import type { UrgentLoop } from '../perception/urgent-loops.ts'
 import { immutableSet } from '../sdk/collections.ts'
@@ -57,6 +57,7 @@ export type {
 }
 
 export interface AttentionEngineConfig {
+  people?: Pick<PeopleDirectory, 'getVipWeight'>
   suppressPerceptionInterrupt?: (owner: string, scope: string, ref: string, isP0: boolean, now: number) => string | undefined
   urgentCategories?: () => readonly string[]
   /**
@@ -156,6 +157,7 @@ export interface CoalescedDigestSummary {
 }
 
 export class AttentionEngine {
+  private readonly people?: AttentionEngineConfig['people']
   private readonly suppressPerceptionInterrupt?: AttentionEngineConfig['suppressPerceptionInterrupt']
   private readonly urgentCategories?: () => readonly string[]
   private readonly initiativeFor?: AttentionEngineConfig['initiativeFor']
@@ -182,6 +184,7 @@ export class AttentionEngine {
   private readonly lastActiveMeetingAtByOwner = new Map<string, number>()
 
   constructor(db: DatabaseSync, config: AttentionEngineConfig = {}) {
+    this.people = config.people
     this.urgentCategories = config.urgentCategories
     this.initiativeFor = config.initiativeFor
     this.db = db
@@ -214,11 +217,9 @@ export class AttentionEngine {
   ): number {
     if (input.isBot) return 0
     if (typeof input.vipWeight === 'number' && Number.isFinite(input.vipWeight) && input.vipWeight >= 0) return input.vipWeight
-    if (input.senderId && this.hasTable('kb_people_v2')) {
-      // Directory-projected people carry the neutral weight 1 and defer to the source's own signals.
-      const person = readKnownPerson(this.db, owner, input.senderId, input.accountId)
-      const weight = Number(person?.vip_weight)
-      if (person && Number.isFinite(weight) && weight !== 1) return weight
+    if (input.senderId && this.people) {
+      const weight = this.people.getVipWeight(owner, input.senderId, input.accountId)
+      if (Number.isFinite(weight) && weight !== 1) return weight
     }
     if (input.isBoss || (input.senderId !== undefined && this.bossIds.has(input.senderId))) return 3
     if (input.isVip || (input.senderId !== undefined && this.vipIds.has(input.senderId))) return 2

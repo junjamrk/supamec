@@ -1,0 +1,142 @@
+import { ReadingModels } from '../reading/models.ts'
+import { ProviderConnections } from '../model/provider-connections.ts'
+import { UsageLedger } from '../model/usage.ts'
+import { SessionPreferences } from '../sessions/state.ts'
+import { sessionId } from '../sessions/model.ts'
+import { sessionStreams } from '../sessions/streams.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
+import { parseRef } from '../domain.ts'
+import { mountedArtifacts, readingSensitivity } from '../reading/artifacts.ts'
+import { SourceService } from '../connectors/source-service.ts'
+import { SourceStore } from '../connectors/source-store.ts'
+import { eraseSourceEvents } from '../storage/source-erasure.ts'
+import type { OutboundChannelRouter } from '../outbound/router.ts'
+import type { Store } from '../storage/store.ts'
+import type { createSourcesAndWorkspaceWatcher } from './connectors.ts'
+import type { EngineOptions, MutableBootRefs } from './types.ts'
+
+interface SourceSetup {
+  options: EngineOptions
+  ownerForKnowledge: string
+  store: Store
+  refs: MutableBootRefs
+}
+
+/** Recover reservations before creating any router. Attach programs and chat intake
+ * only after their respective registries and host mounts are ready. */
+export function prepareReading({ options, store, ownerForKnowledge, refs }: SourceSetup) {
+  const { personalWorker: config, personalAccess: access } = options
+  const usage = new UsageLedger({ db: store.rawDb, owner: ownerForKnowledge, reading: config?.reading,
+    timeZone: config?.chief?.timeZone, now: () => options.clock.now().getTime() })
+  usage.recover()
+  store.context.services.usage = usage
+  usage.limits.arm(options.clock, () => store.context.services.resumeReading('limits'))
+
+  function connectModels() {
+    if (options.providerAccess && options.paths) {
+      const routers = new Set([...Object.values(options.modelRouters ?? {}), options.modelRouter])
+      store.context.services.connections = new ProviderConnections({
+        store, owner: ownerForKnowledge, stateDir: options.paths.stateDir, access: options.providerAccess,
+        now: () => options.clock.now().getTime(),
+        reload() { for (const router of routers) router?.reloadProviders() },
+      })
+      const { connections, programs } = store.context.services
+      if (programs) store.context.services.readingModels = new ReadingModels({ connections, programs, ledger: usage })
+    }
+  }
+
+  function bindChatReader(runtimeConnectors: MutableBootRefs['activeConnectors']) {
+    // Chat triage reads private history, so it runs only in the owner's own personal workspace. Each source it
+    // reads protects the archive when it mounts.
+    if (config?.chatIntake && access?.owner === config.owner) {
+      const owner = config.owner
+      const sensitivity = config.chief?.streamSensitivity
+      const preferences = new SessionPreferences(store.rawDb)
+      const artifactMount = mountedArtifacts(runtimeConnectors)
+      refs.chats = new ChatWorker(
+        store,
+        options.clock,
+        {
+          ...config.chatIntake,
+          // Only the active market installation or the original host-mounted artifact reader.
+          scopeFor: (connector, sessionOwner, stream) => {
+            const client = runtimeConnectors[connector]
+            if (!client || (!artifactMount(connector, client) && !refs.sourceService?.managesInbound(connector, sessionOwner, client))) return
+            const account = parseRef(sessionOwner)
+            const seed = sessionStreams(store, owner, refs.sourceService).find(s =>
+              (s.kind === 'connection' ? s.key[2] === account.tenant && s.key[3] === account.nativeId.toLowerCase()
+                : s.key[2] === sessionOwner) && s.streams.includes(stream) && (s.readers ?? [s.source.id]).includes(connector))
+            const session = seed && sessionId(seed)
+            const muted = session && preferences.list(owner).get(session)?.muted
+            return { owner, project: connector, connector, sessionOwner, stream, aliases: [],
+              sensitivity: readingSensitivity(client, sensitivity?.(stream) ?? 'unknown'), session, muted: !!muted, direct: seed?.kind === 'person' }
+          },
+          onRefused: (connector, reason) =>
+            (config.onError ?? (error => console.error(error)))(Error('Chat triage refused for ' + connector + ': ' + reason)),
+        },
+        runtimeConnectors,
+        (l, version, from) => refs.sources.find(s => s.name === l.scope.connector)?.available(l.scope.stream, l.scope.sessionOwner, version, from) === true,
+      )
+      const worker = refs.chats
+      store.context.services.readingDepth = {
+        state: (who, session) => worker.readingDepth(who, session),
+        pin: (who, session, level) => worker.pinReadingDepth(who, session, level),
+      }
+      store.context.services.readingLane = (who, scope, version) => refs.chats?.readingLane(who, scope, version)
+      store.context.services.onReadingResume.add(async trigger => refs.chats?.resume(owner, trigger))
+    }
+  }
+
+  return { connectModels, bindChatReader }
+}
+
+/** Catalog installation still works without a reader. Only a live owner grant can
+ * attach a market connector, and only its own runner can remove it on disconnect. */
+export function bindSourceService(
+  { options, store, ownerForKnowledge, refs }: SourceSetup,
+  inbound: Pick<ReturnType<typeof createSourcesAndWorkspaceWatcher>, 'createRunner'>,
+  router?: OutboundChannelRouter,
+) {
+  const { personalAccess: access } = options
+  const runtimeConnectors = refs.activeConnectors
+  if (options.sourceCatalog && options.security?.vault && access?.token && access.owner === ownerForKnowledge) {
+    const desktop = refs.computer?.desktop()
+    const build = options.desktopSourceAdapters
+    refs.sourceService = new SourceService({
+      ...options.sourceCatalog,
+      ...(desktop && build && { adapters: () => build(desktop, store.rawDb) }),
+      owner: ownerForKnowledge, clock: options.clock, vault: options.security.vault,
+      store: new SourceStore(store.rawDb, ownerForKnowledge),
+      router,
+      busy: name => Object.hasOwn(runtimeConnectors, name),
+      triage: connectorId => {
+        const reason = refs.chats?.refusal(connectorId)
+        return reason && { state: 'refused', reason }
+      },
+      mount(name, connector, member, version, onConnectionChange) {
+        if (Object.hasOwn(runtimeConnectors, name)) throw new Error('Source name already in use')
+        if (connector.archiveAccess === 'private') store.protectArchive()
+        const { runner, resumeProjections } = inbound.createRunner(name, connector, { owner: member, grantVersion: version })
+        runner.onConnectionChange = onConnectionChange
+        runtimeConnectors[name] = connector
+        refs.sources.push(runner)
+        return {
+          start: () => runner.start(),
+          ready: () => runner.connectionStatus().ready,
+          link: () => runner.connectionStatus().link,
+          resumeProjections,
+          async stop() {
+            await runner.stop()
+            if (runtimeConnectors[name] === connector) delete runtimeConnectors[name]
+            const index = refs.sources.indexOf(runner)
+            if (index >= 0) refs.sources.splice(index, 1)
+          },
+        }
+      },
+      erase(name, member) {
+        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, loops: store.openLoops })
+        store.preferences.rebuild(ownerForKnowledge)
+      },
+    })
+  }
+}

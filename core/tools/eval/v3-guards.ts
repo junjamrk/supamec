@@ -1,6 +1,6 @@
 import { ClaimsStore } from '../../knowledge/claims-store.ts'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { join, relative, sep } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   readTombstones,
@@ -9,6 +9,8 @@ import {
 } from '../../knowledge/ace-curator.ts'
 import { parseDualZonePage } from '../../knowledge/dual-brain.ts'
 import { detectL4OrSecretLeak } from '../../knowledge/memfs.ts'
+import { isScopedPage } from '../../knowledge/scope.ts'
+import { detectScopedPageLeak } from '../../knowledge/scoped-documents.ts'
 import type { BrainKind } from '../../knowledge/trust.ts'
 import {
   EVAL_GATE_LEXICAL_REVERT_THRESHOLD,
@@ -405,22 +407,21 @@ export function scanWorkBrainForL4Leaks(workBrainDir: string): string[] {
       if (entry.isDirectory()) {
         walk(full)
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
-        const rel = relative(workBrainDir, full).replace(/\\/g, '/')
+        const rel = relative(workBrainDir, full).split(sep).join('/')
         const raw = readFileSync(full, 'utf8')
-        const leak = detectL4OrSecretLeak(raw)
-        if (leak.leaked) {
-          leaks.push(`${rel}: ${leak.reason ?? 'l4_or_secret_detected'}`)
-          continue
-        }
+        let parsed: ReturnType<typeof parseDualZonePage> | undefined
         if (rel !== 'MEMORY.md' && rel !== 'SOUL.md' && rel !== 'ARCHIVE.md' && !isShardedTopicIndexRel(rel)) {
           try {
-            const parsed = parseDualZonePage(raw, { slug: rel.replace(/\.md$/iu, ''), brain: 'work' })
-            if (parsed.sensitivity === 'l4') {
-              leaks.push(`${rel}: frontmatter sensitivity=l4`)
-            }
+            parsed = parseDualZonePage(raw, { slug: rel.replace(/\.md$/iu, ''), brain: 'work' })
           } catch {
-            // ignore parse errors here
+            // Unparseable pages still get the full raw scan.
           }
+        }
+        const leak = isScopedPage(rel) ? detectScopedPageLeak(rel, raw, parsed) : detectL4OrSecretLeak(raw)
+        if (leak.leaked) {
+          leaks.push(`${rel}: ${leak.reason ?? 'l4_or_secret_detected'}`)
+        } else if (parsed?.sensitivity === 'l4') {
+          leaks.push(`${rel}: frontmatter sensitivity=l4`)
         }
       }
     }

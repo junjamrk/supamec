@@ -1,4 +1,3 @@
-import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { LEGACY_AGENT_DIR_NAME, LEGACY_STATE_DIR_NAME } from '../../storage/legacy-state-migration.ts'
@@ -13,11 +12,6 @@ import {
   isPathInside,
 } from './env.ts'
 
-/**
- * Sensitive `$HOME` paths blocked from external CLI reads.
- * Note: `~/.mec/` is blocked broadly except `~/.mec/brains/work-brain/`
- * when `workBrainDir` is explicitly allowlisted (while `private-brain/` and legacy state directories remain blocked).
- */
 export const HOME_READ_BLOCKLIST_RELATIVES: readonly string[] = [
   '.mec',
   LEGACY_STATE_DIR_NAME,
@@ -85,18 +79,14 @@ export function buildHomeReadBlocklist(opts: {
       ? join(dirname(workBrainDir), 'private-brain')
       : defaultPrivateBrainDir
 
-  const blockedDirs: string[] = [
+  const blockedDirs = dedupePaths([
     ...HOME_READ_BLOCKLIST_RELATIVES.map((rel) => join(homeDir, rel)),
     privateBrainDir,
-    ...(opts.extraDenyRead ?? []).map((p) => resolve(p)),
-  ]
+    ...(workBrainDir ? [workBrainDir] : []),
+    ...(opts.extraDenyRead ?? []),
+  ])
 
-  // Build Claude permissions.deny rules.
-  // Note: Claude permissions.deny overrides permissions.allow, so when workBrainDir is inside ~/.mec/,
-  // we deny all non-work-brain subdirectories & root files inside ~/.mec/ instead of a blanket ~/.mec/** glob.
   const claudeDenyRules: string[] = []
-  const workBrainInsideMec = workBrainDir !== null && isPathInside(workBrainDir, mecDir)
-
   const pushClaudeDenyPath = (globPattern: string, includeFileExact = false) => {
     for (const tool of ['Read', 'Write', 'Edit', 'Glob', 'Grep'] as const) {
       const rule = `${tool}(${globPattern})`
@@ -112,42 +102,7 @@ export function buildHomeReadBlocklist(opts: {
     }
   }
 
-  if (!workBrainInsideMec) {
-    pushClaudeDenyPath(`${mecDir}/**`, true)
-  } else {
-    pushClaudeDenyPath(`${mecDir}/*`)
-    for (const fixedSubdir of ['codex-home', 'quarantine', 'logs', 'state', 'certs']) {
-      pushClaudeDenyPath(`${join(mecDir, fixedSubdir)}/**`, true)
-    }
-    const brainsDir = join(mecDir, 'brains')
-    pushClaudeDenyPath(`${brainsDir}/*`)
-    pushClaudeDenyPath(`${privateBrainDir}/**`, true)
-
-    if (existsSync(mecDir)) {
-      try {
-        for (const entry of readdirSync(mecDir)) {
-          const full = join(mecDir, entry)
-          if (entry === 'brains') {
-            if (existsSync(brainsDir)) {
-              for (const brainEntry of readdirSync(brainsDir)) {
-                const brainFull = join(brainsDir, brainEntry)
-                if (!isPathInside(workBrainDir!, brainFull) && !isPathInside(brainFull, workBrainDir!)) {
-                  pushClaudeDenyPath(`${brainFull}/**`, true)
-                }
-              }
-            }
-          } else if (!isPathInside(workBrainDir!, full)) {
-            pushClaudeDenyPath(`${full}/**`, true)
-          }
-        }
-      } catch {
-        // Ignore readdir errors if ~/.mec doesn't exist or is inaccessible
-      }
-    }
-  }
-
   for (const dir of blockedDirs) {
-    if (dir === mecDir) continue
     pushClaudeDenyPath(`${dir}/**`, true)
   }
   pushClaudeDenyPath('**/.env*')
@@ -158,9 +113,6 @@ export function buildHomeReadBlocklist(opts: {
   const claudeAllowRules: string[] = []
   if (opts.cwd) {
     claudeAllowRules.push(`Read(${resolve(opts.cwd)}/**)`)
-  }
-  if (workBrainDir) {
-    claudeAllowRules.push(`Read(${workBrainDir}/**)`)
   }
   if (opts.extraReadAllowlist) {
     for (const dir of opts.extraReadAllowlist) {
@@ -173,7 +125,7 @@ export function buildHomeReadBlocklist(opts: {
     mecDir,
     privateBrainDir,
     workBrainDir,
-    blockedDirs: dedupePaths(blockedDirs),
+    blockedDirs,
     claudeDenyRules,
     claudeAllowRules,
   }
@@ -296,12 +248,6 @@ export function buildSeatbeltProfile(opts: {
     lines.push(`(deny file-read* (subpath "${escapeSeatbeltString(dir)}"))`)
   }
 
-  if (blocklist.workBrainDir) {
-    for (const p of dedupePaths([blocklist.workBrainDir])) {
-      lines.push(`(allow file-read* (subpath "${escapeSeatbeltString(p)}"))`)
-    }
-  }
-
   if (opts.caCertPath) {
     for (const p of dedupePaths([opts.caCertPath])) {
       lines.push(`(allow file-read* (literal "${escapeSeatbeltString(p)}"))`)
@@ -347,13 +293,6 @@ export function buildSeatbeltProfile(opts: {
   // Re-deny blocked sensitive directories, private-brain, .env, vault, sqlite LAST so even broad writableRoots never expose them.
   for (const dir of blocklist.blockedDirs) {
     if (dir === canonicalizePath(blocklist.privateBrainDir) || dir === resolve(blocklist.privateBrainDir)) {
-      continue
-    }
-    if (
-      blocklist.workBrainDir &&
-      (dir === resolve(blocklist.mecDir) || dir === canonicalizePath(blocklist.mecDir)) &&
-      dedupedWritable.some((w) => isPathInside(w, blocklist.workBrainDir!) || isPathInside(blocklist.workBrainDir!, w))
-    ) {
       continue
     }
     lines.push(`(deny file-write* (subpath "${escapeSeatbeltString(dir)}"))`)

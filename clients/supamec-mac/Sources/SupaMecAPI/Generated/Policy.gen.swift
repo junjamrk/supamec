@@ -3,15 +3,20 @@ import Foundation
 
 public struct GetAutonomyResponse: Codable, Hashable, Sendable {
   public var cells: [Cell]
+  public var sessionDefaults: SessionDefaults
+  /// Only in the answer to a change.
+  public var recheck: AutoUndoRecheck?
 
-  public init(cells: [Cell]) {
+  public init(cells: [Cell], sessionDefaults: SessionDefaults, recheck: AutoUndoRecheck? = nil) {
     self.cells = cells
+    self.sessionDefaults = sessionDefaults
+    self.recheck = recheck
   }
 }
 
 extension GetAutonomyResponse {
   public struct Cell: Codable, Hashable, Sendable {
-    public var action: Action
+    public var action: String
     public var audience: Audience
     public var level: Level
     public var configured: Configured
@@ -21,7 +26,7 @@ extension GetAutonomyResponse {
     /// One level up, offered passively after a long streak of unchanged approvals with no undo. Never applied automatically.
     public var suggested: Suggested?
 
-    public init(action: Action, audience: Audience, level: Level, configured: Configured, source: Source, cappedBy: [String], suggested: Suggested? = nil) {
+    public init(action: String, audience: Audience, level: Level, configured: Configured, source: Source, cappedBy: [String], suggested: Suggested? = nil) {
       self.action = action
       self.audience = audience
       self.level = level
@@ -51,28 +56,6 @@ extension GetAutonomyResponse {
       try container.encode(self.cappedBy, forKey: .cappedBy)
       try container.encode(self.suggested, forKey: .suggested)
     }
-  }
-}
-
-extension GetAutonomyResponse.Cell {
-  public enum Action: CoreStringEnum {
-    case localWork
-    case draft
-    case reply1to1
-    case groupPost
-    case prCommentPush
-    case calendarChange
-    case undocumented(String)
-
-    public static let wireValues: [(Action, String)] = [
-      (.localWork, "local_work"),
-      (.draft, "draft"),
-      (.reply1to1, "reply_1to1"),
-      (.groupPost, "group_post"),
-      (.prCommentPush, "pr_comment_push"),
-      (.calendarChange, "calendar_change"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
@@ -169,6 +152,80 @@ extension GetAutonomyResponse.Cell {
   }
 }
 
+extension GetAutonomyResponse {
+  public struct SessionDefaults: Codable, Hashable, Sendable {
+    public var level: Level
+    public var person: Person
+    public var group: Group
+
+    public init(level: Level, person: Person, group: Group) {
+      self.level = level
+      self.person = person
+      self.group = group
+    }
+  }
+}
+
+extension GetAutonomyResponse.SessionDefaults {
+  public enum Level: CoreStringEnum {
+    case observe
+    case draft
+    case ask
+    case autoUndo
+    case silentAuto
+    case undocumented(String)
+
+    public static let wireValues: [(Level, String)] = [
+      (.observe, "observe"),
+      (.draft, "draft"),
+      (.ask, "ask"),
+      (.autoUndo, "auto_undo"),
+      (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetAutonomyResponse.SessionDefaults {
+  public enum Person: CoreStringEnum {
+    case observe
+    case draft
+    case ask
+    case autoUndo
+    case silentAuto
+    case undocumented(String)
+
+    public static let wireValues: [(Person, String)] = [
+      (.observe, "observe"),
+      (.draft, "draft"),
+      (.ask, "ask"),
+      (.autoUndo, "auto_undo"),
+      (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetAutonomyResponse.SessionDefaults {
+  public enum Group: CoreStringEnum {
+    case observe
+    case draft
+    case ask
+    case autoUndo
+    case silentAuto
+    case undocumented(String)
+
+    public static let wireValues: [(Group, String)] = [
+      (.observe, "observe"),
+      (.draft, "draft"),
+      (.ask, "ask"),
+      (.autoUndo, "auto_undo"),
+      (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
 public struct GrantPolicyElevationResponse: Codable, Hashable, Sendable {
   public var grant: PolicyElevationGrant
 
@@ -246,12 +303,15 @@ extension PatchPolicyDialResponse {
     public var deleted: Bool
     public var resolved: ResolvedDials
     public var dials: [PolicyDial]
+    /// Recheck of pending automatic sends after the setting was saved.
+    public var recheck: AutoUndoRecheck?
 
-    public init(reset: Bool, deleted: Bool, resolved: ResolvedDials, dials: [PolicyDial]) {
+    public init(reset: Bool, deleted: Bool, resolved: ResolvedDials, dials: [PolicyDial], recheck: AutoUndoRecheck? = nil) {
       self.reset = reset
       self.deleted = deleted
       self.resolved = resolved
       self.dials = dials
+      self.recheck = recheck
     }
   }
 }
@@ -261,11 +321,14 @@ extension PatchPolicyDialResponse {
     public var dial: PolicyDial
     public var resolved: ResolvedDials
     public var dials: [PolicyDial]
+    /// Recheck of pending automatic sends after the setting was saved.
+    public var recheck: AutoUndoRecheck?
 
-    public init(dial: PolicyDial, resolved: ResolvedDials, dials: [PolicyDial]) {
+    public init(dial: PolicyDial, resolved: ResolvedDials, dials: [PolicyDial], recheck: AutoUndoRecheck? = nil) {
       self.dial = dial
       self.resolved = resolved
       self.dials = dials
+      self.recheck = recheck
     }
   }
 }
@@ -705,68 +768,5 @@ public struct PolicySimulateToolResponse: Codable, Hashable, Sendable {
     self.taintRisk = taintRisk
     self.effectiveSensitivity = effectiveSensitivity
     self.egressAllowed = egressAllowed
-  }
-}
-
-extension PolicySimulateToolResponse {
-  public enum Decision: CoreStringEnum {
-    case allow
-    case requireApproval
-    case deny
-    case undocumented(String)
-
-    public static let wireValues: [(Decision, String)] = [
-      (.allow, "allow"),
-      (.requireApproval, "require_approval"),
-      (.deny, "deny"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct PutAutonomyBody: Codable, Hashable, Sendable {
-  public var action: Action
-  public var audience: Audience
-  public var level: Level?
-
-  public init(action: Action, audience: Audience, level: Level? = nil) {
-    self.action = action
-    self.audience = audience
-    self.level = level
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case action
-    case audience
-    case level
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(self.action, forKey: .action)
-    try container.encode(self.audience, forKey: .audience)
-    try container.encode(self.level, forKey: .level)
-  }
-}
-
-extension PutAutonomyBody {
-  public enum Action: CoreStringEnum {
-    case localWork
-    case draft
-    case reply1to1
-    case groupPost
-    case prCommentPush
-    case calendarChange
-    case undocumented(String)
-
-    public static let wireValues: [(Action, String)] = [
-      (.localWork, "local_work"),
-      (.draft, "draft"),
-      (.reply1to1, "reply_1to1"),
-      (.groupPost, "group_post"),
-      (.prCommentPush, "pr_comment_push"),
-      (.calendarChange, "calendar_change"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

@@ -1,60 +1,59 @@
-/**
- * State that belongs to this browser, not to Core: unsent draft edits, which briefings were read,
- * the Chief conversation shown on this device, display profile and dock layout. Everything the
- * agent knows or does lives in Core; nothing here is sent anywhere except as an explicit action.
- */
+import { t } from '../i18n.js'
 
-const KEY = 'supamec.web.local.v1'
-const MAX_CHIEF_MESSAGES = 60
+const paired = new Map()
 
 const DEFAULT_PROFILE = Object.freeze({
-  name: '我', title: '', role: '', rhythm: '', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-  avatarKind: 'mono', avatarText: '我', avatarColor: '#e04f33', assistantName: 'Mec', assistantRole: '',
+  name: '', title: '', role: '', rhythm: '', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  avatarKind: 'mono', avatarText: '', avatarColor: '#e04f33', assistantName: 'Mec', assistantRole: '',
   assistantAvatarKind: 'asset', assistantAvatarAsset: 'supamec', pauseMemory: false, lastOrganizedAt: 0,
 })
 
 function empty() {
-  return { drafts: {}, readIssues: {}, chiefReplies: [], chiefSessionId: null, profile: { ...DEFAULT_PROFILE }, dock: { order: {}, hidden: [] } }
+  return { drafts: {}, readIssues: {}, profile: { ...DEFAULT_PROFILE }, dock: { order: {}, hidden: [] } }
 }
 
-function read() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(KEY) ?? 'null')
-    if (parsed && typeof parsed === 'object') {
-      const base = empty()
-      return { ...base, ...parsed, profile: { ...base.profile, ...parsed.profile }, dock: { ...base.dock, ...parsed.dock } }
-    }
-  } catch {}
-  return empty()
-}
+export function localState(owner, mode) {
+  const key = owner && mode === 'local' ? 'supamec.web.local.v2.' + encodeURIComponent(owner) : null
 
-function update(change) {
-  const next = change(read())
-  try { localStorage.setItem(KEY, JSON.stringify(next)) } catch {}
-  return next
-}
+  function read() {
+    if (!owner) return empty()
+    if (!key) return paired.get(owner) ?? empty()
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key))
+      if (parsed) {
+        const base = empty()
+        return {
+          drafts: parsed.drafts ?? {}, readIssues: parsed.readIssues ?? {},
+          profile: { ...base.profile, ...parsed.profile }, dock: { ...base.dock, ...parsed.dock },
+        }
+      }
+    } catch {}
+    return empty()
+  }
 
-export const localState = {
-  read,
-  setDraft: (episodeId, text) => update(s => {
-    const drafts = { ...s.drafts }
-    if (text == null) delete drafts[episodeId]
-    else drafts[episodeId] = String(text)
-    return { ...s, drafts }
-  }),
-  setRead: (editionId, isRead) => update(s => ({ ...s, readIssues: { ...s.readIssues, [editionId]: Boolean(isRead) } })),
-  pushChief: (...messages) => update(s => ({ ...s, chiefReplies: [...s.chiefReplies, ...messages].slice(-MAX_CHIEF_MESSAGES) })),
-  chiefSession: () => {
-    const current = read().chiefSessionId
-    if (current) return current
-    const id = `web-${crypto.randomUUID()}`
-    update(s => ({ ...s, chiefSessionId: id }))
-    return id
-  },
-  setProfile: patch => update(s => ({ ...s, profile: patch === null ? { ...DEFAULT_PROFILE } : { ...s.profile, ...patch } })),
-  setDockOrder: (hostId, ids) => update(s => ({ ...s, dock: { ...s.dock, order: { ...s.dock.order, [hostId]: ids } } })),
-  setHidden: (runtimeId, hidden) => update(s => ({
-    ...s,
-    dock: { ...s.dock, hidden: hidden ? [...new Set([...s.dock.hidden, runtimeId])] : s.dock.hidden.filter(id => id !== runtimeId) },
-  })),
+  function update(change) {
+    if (!owner) throw Error(t('session_locked'))
+    const next = change(read())
+    if (!key) return paired.set(owner, next)
+    try { localStorage.setItem(key, JSON.stringify(next)) }
+    catch { throw Error(t('profile_storage_error')) }
+  }
+
+  return {
+    read,
+    setDraft: (episodeId, version, text) => update(s => {
+      const drafts = { ...s.drafts }
+      if (text == null) delete drafts[episodeId]
+      else drafts[episodeId] = { version, text: String(text) }
+      return { ...s, drafts }
+    }),
+    setRead: (editionId, isRead) => update(s => ({ ...s, readIssues: { ...s.readIssues, [editionId]: Boolean(isRead) } })),
+    setProfile: patch => update(s => ({ ...s, profile: patch === null ? { ...DEFAULT_PROFILE } : { ...s.profile, ...patch } })),
+    setDockCollapsed: collapsed => update(s => ({ ...s, dock: { ...s.dock, collapsed } })),
+    setDockOrder: (hostId, ids) => update(s => ({ ...s, dock: { ...s.dock, order: { ...s.dock.order, [hostId]: ids } } })),
+    setHidden: (runtimeId, hidden) => update(s => ({
+      ...s,
+      dock: { ...s.dock, hidden: hidden ? [...new Set([...s.dock.hidden, runtimeId])] : s.dock.hidden.filter(id => id !== runtimeId) },
+    })),
+  }
 }

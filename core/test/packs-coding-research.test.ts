@@ -39,7 +39,6 @@ import {
   runWatchDiffRoutine,
 } from '../../packs/research/index.ts'
 import { ScenarioPackRegistry } from '../../packs/types.ts'
-import { createVoicePack, extractVoiceOpenLoopsAsync, VoicePackService } from '../../packs/voice/index.ts'
 import { VirtualClock } from '../clock.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { OutboundGate } from '../outbound/gate.ts'

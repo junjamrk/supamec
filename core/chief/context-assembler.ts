@@ -1,3 +1,4 @@
+import { isScopedPage, type BrainFocus } from '../knowledge/scope.ts'
 import { randomBytes } from 'node:crypto'
 import type { DurableTranscriptMessage } from '../harness/schema.ts'
 import { formatConflictingClaimsBlock, type MemoryConflictGroup } from '../knowledge/memory/conflicts.ts'
@@ -462,7 +463,7 @@ export class ContextAssembler {
     const dedupedToolNames = input.toolNames
       ? [...new Set(input.toolNames.filter(n => !(n === 'query_knowledge_base' && input.toolNames!.includes('query_kb'))))]
       : []
-    const listedTools = dedupedToolNames.length > 0 ? dedupedToolNames.join('、') : DEFAULT_TOOL_LIST
+    const listedTools = input.toolNames ? dedupedToolNames.join('、') : DEFAULT_TOOL_LIST
     const lines: string[] = [
       '你是用户的个人工作大脑（Chief）。请用简洁、直接的中文回答，不堆砌术语。',
       '硬性边界：',
@@ -471,7 +472,7 @@ export class ContextAssembler {
       '3. 没有业务系统终态证据或责任人明确完成回复前，绝不把事项说成“已完成”。',
       '4. 写外发消息只能调用 create_draft 生成待审批草稿；必须明确告知用户“草稿已生成，等待你确认后才会发送”，绝不能声称已发送。',
       '5. 无证据的推测归类为待核（L3）；若存在 `[CONFLICTING_CLAIMS]` 冲突声明，必须显式呈现冲突来源与时间，绝不擅自掩盖或替用户挑边；优先先给结论和下一步建议。',
-      `可用工具：${listedTools}。`,
+      ...(listedTools ? [`可用工具：${listedTools}。`] : []),
     ]
     if (input.skillIndexBlock && input.skillIndexBlock.trim().length > 0) lines.push(input.skillIndexBlock.trim())
     if (input.subagentsIndexBlock && input.subagentsIndexBlock.trim().length > 0) lines.push(input.subagentsIndexBlock.trim())
@@ -535,6 +536,8 @@ export interface RetrieveChiefTurnMemoryResult {
 }
 
 export async function retrieveChiefTurnMemory(params: {
+  focus?: BrainFocus
+  ownerQuerySession?: string
   question: string
   caller: 'owner' | 'external'
   kbMaxSens: SensitivityLevel
@@ -553,12 +556,12 @@ export async function retrieveChiefTurnMemory(params: {
   let memoryConflicts: readonly MemoryConflictGroup[] = []
   const attributionTargets: Array<{ brain: 'work' | 'private'; sourceKind: 'claim' | 'page'; sourceId: string; evidenceSnippet?: string }> = []
 
-  const recordHit = (hit: { brain?: 'work' | 'private'; slug?: string; title?: string; excerpt?: string; sectionContent?: string; content?: string; trustTag?: TrustTag | string; sensitivity?: SensitivityLevel; commitSha?: string; pageSha?: string; bodyHash?: string }) => {
+  const recordHit = (hit: { sourceRef?: string; brain?: 'work' | 'private'; slug?: string; title?: string; excerpt?: string; sectionContent?: string; content?: string; trustTag?: TrustTag | string; sensitivity?: SensitivityLevel; commitSha?: string; pageSha?: string; bodyHash?: string }) => {
     if (caller === 'external' && hit.brain === 'private') return
     const brain = hit.brain ?? 'work'
     const slug = hit.slug ?? hit.title ?? 'unknown'
     citedTrustTags.add(normalizeTrustTag(hit.trustTag, 'owner_verified'))
-    citations.add(`${brain}:${slug}`)
+    citations.add(isScopedPage(slug) && hit.sourceRef ? hit.sourceRef : `${brain}:${slug}`)
     const sha = hit.commitSha ?? hit.pageSha ?? hit.bodyHash
     citedKnowledgeRevisions.add(sha ? `${brain}:${slug}@${sha}` : `${brain}:${slug}`)
     if (sha) citedKbPageShas.add(`${brain}:${slug}:${sha}`)
@@ -593,10 +596,11 @@ export async function retrieveChiefTurnMemory(params: {
   }
 
   if (baseCtx.memoryRouter) {
+    const appliesTo = baseCtx.appliesTo ?? (baseCtx.defaultProject ? [baseCtx.defaultProject] : undefined)
     if (baseCtx.memoryRouter.assemblePromptContext) {
-      const appliesTo = baseCtx.appliesTo ?? (baseCtx.defaultProject ? [baseCtx.defaultProject] : undefined)
       const assembled = await baseCtx.memoryRouter.assemblePromptContext({
-        query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens,
+        query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens, focus: params.focus,
+        ownerQuerySession: params.ownerQuerySession,
         ...(appliesTo ? { appliesTo } : {}), ...(baseCtx.workspaceRoot ? { workspaceRoot: baseCtx.workspaceRoot } : {}),
         ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
         limit: 4,
@@ -611,13 +615,18 @@ export async function retrieveChiefTurnMemory(params: {
       for (const entry of (assembled.claims ?? assembled.retrieval?.claims ?? [])) recordClaim('claim' in entry ? entry.claim : entry)
     } else if (baseCtx.memoryRouter.retrieve) {
       const retrieved = await baseCtx.memoryRouter.retrieve({
-        query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens,
+        query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens, focus: params.focus, appliesTo,
+        ownerQuerySession: params.ownerQuerySession,
         ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
         limit: 4,
       })
       memoryConflicts = retrieved.conflicts ?? []
       for (const hit of (retrieved.hits ?? retrieved.sections ?? [])) {
         recordHit(hit)
+        if (isScopedPage(hit.slug ?? '') && hit.sectionContent) {
+          memoryLines.push(hit.sectionContent)
+          continue
+        }
         const bodyPreview = hit.excerpt ?? hit.content?.slice(0, 240) ?? hit.sectionContent?.slice(0, 240) ?? ''
         memoryLines.push(`[kb:${hit.brain ?? 'work'}/${hit.slug ?? hit.title ?? 'unknown'} | ${normalizeTrustTag(hit.trustTag, 'owner_verified')}] ${hit.title ?? hit.slug}: ${bodyPreview}`)
       }

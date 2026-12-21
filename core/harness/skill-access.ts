@@ -1,0 +1,26 @@
+import type { BeforeToolCallPayload } from '../hooks/types.ts'
+import type { SkillLoader } from '../skills/loader.ts'
+import type { HarnessEngine } from './engine.ts'
+import type { HarnessStore } from './store.ts'
+
+// executionSpec rejects a stale grant. The current workspace can narrow the skill set further.
+export function grantedSkills(
+  store: HarnessStore, loader: SkillLoader, sessionId: string | undefined, owner: string,
+): readonly string[] {
+  const session = sessionId && store.getSession(sessionId)
+  if (!session || !session.agentSpecId) return []
+  const spec = store.executionSpec(session)
+  if (!spec || spec.owner !== owner) return []
+  const run = store.getRun(session.runId)
+  const current = store.getAgentSpec(session.agentSpecId)
+  if (run?.owner !== owner || !current?.enabled || current.owner !== owner || spec.specId !== current.specId) return []
+  return loader.namesForWorkspace(spec.skills ?? [], session.cwd)
+}
+
+export function allowsSkillTool(harness: Pick<HarnessEngine, 'store' | 'resolveSessionAllowedTools'>, call: BeforeToolCallPayload) {
+  const session = call.sessionId && harness.store.getSession(call.sessionId)
+  if (!session) return true
+  if (call.runId && call.runId !== session.runId) return false
+  if (call.owner && call.owner !== harness.store.getRun(session.runId)?.owner) return false
+  return harness.resolveSessionAllowedTools(session, [call.toolName]).has(call.toolName)
+}

@@ -23,6 +23,7 @@ export {
 } from '../adapters/workspace-source.ts'
 export { canonicalMecEnv, readMecEnv } from '../bootstrap/legacy-compat.ts'
 export type { McpShapeTool } from '../chief/tools.ts'
+export { truncateToTokenBudget } from '../model/tokens.ts'
 export { SystemClock } from '../clock.ts'
 export { ReplayConnector } from '../connectors/replay.ts'
 export { matchesSourceMessage } from '../connectors/verified-message.ts'
@@ -170,7 +171,11 @@ export type { ResearchRetrievalPort } from '../pack-ports.ts'
 export { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 export { readJournalSnapshot } from '../connectors/journal.ts'
 export { createEventQueue, type EventQueue } from '../connectors/event-queue.ts'
-export { ConnectorSetupError, connectorManifestV1, connectorProtocol, defineConnectorManifest,
-  type ConnectorManifestInput } from '../connectors/manifest.ts'
+export { ConnectorSetupError } from '../connectors/manifest.ts'
 export { createManualDelivery, type ManualTarget, type ManualTransport } from '../outbound/manual-delivery.ts'
-export { appManifestV1, appPermissions, type AppManifestV1 } from '../extensions/app-manifest.ts'
+export { appPermissions, type AppGrant } from '../extensions/scenario-compiler.ts'
+export {
+  scenarioManifestSchema, catalogScenarioSchema, scenarioActionSchema,
+  type ScenarioManifest, type ScenarioAction, type CatalogScenario,
+} from '../extensions/scenario-manifest.ts'
+export { defineSource, type SourceAdapter, type SourceContext, type SourceDescription } from '../connectors/source-adapter.ts'

@@ -189,7 +189,6 @@ export async function runContinualLearningAbBenchmark(): Promise<ContinualBenchm
       const dualBrain = new DualBrainKB({
         baseDir: join(tmp, 'brains'),
         store,
-        preferBunGBrain: false,
       })
       const router = new MemoryRouter({
         store,

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { LearningArtifactRecord } from './artifacts.ts'
+import { requireSkillReplay, type SkillReplay } from './replay-coordinator.ts'
 import type { LearningLedger, StoredEvidence } from './store.ts'
 
 /** A generation may retire at most this share of the active set on evidence alone. */
@@ -58,6 +59,12 @@ export interface LineageView {
   evidence: StoredEvidence[]
 }
 
+export interface GenerationPublication {
+  publish(generation: GenerationRecord, replay?: SkillReplay): void
+  rollback(generation: GenerationRecord, nowMs: number): void
+  isWithdrawn(generation: GenerationRecord): boolean
+}
+
 /**
  * Every published change is a generation with a parent, a diff and the evidence ids behind
  * it. Nothing is approved by a human and nothing is irreversible: a generation can always be
@@ -67,11 +74,17 @@ export class GenerationLedger {
   private readonly db: DatabaseSync
   private readonly ledger: LearningLedger
   private readonly nowMs: () => number
+  #publication?: GenerationPublication
 
   constructor(db: DatabaseSync, ledger: LearningLedger, nowMs: () => number = () => Date.now()) {
     this.db = db
     this.ledger = ledger
     this.nowMs = nowMs
+  }
+
+  bindPublication(publication: GenerationPublication): void {
+    if (this.#publication) throw new Error('Publication already bound')
+    this.#publication = publication
   }
 
   private head(owner: string): GenerationRecord | null {
@@ -116,6 +129,7 @@ export class GenerationLedger {
     added?: readonly string[]
     removed?: readonly string[]
     evidenceIds?: readonly string[]
+    skill?: SkillReplay
     reason: string
     nowMs?: number
   }): GenerationRecord {
@@ -133,7 +147,8 @@ export class GenerationLedger {
       if (Number(recent.n) >= PUBLISH_VALVE_MAX) {
         throw new LearningGenerationError('valve', `Publish valve: ${PUBLISH_VALVE_MAX} generations per hour`)
       }
-      this.requireArtifacts(owner, [...added, ...removed])
+      const artifacts = this.requireArtifacts(owner, [...added, ...removed])
+      if (artifacts.some(a => a.kind === 'skill')) requireSkillReplay(this, input.skill)
       const activeBefore = this.ledger.activeEntryCount(owner)
       const allowance = Math.floor(activeBefore * SHRINK_FLOOR_RATIO)
       const evidenceIds = this.machineEvidenceIds(owner, input.evidenceIds ?? [])
@@ -146,11 +161,13 @@ export class GenerationLedger {
       for (const artifactId of added) this.ledger.setArtifactStatus(owner, artifactId, 'active', at)
       for (const artifactId of removed) this.ledger.setArtifactStatus(owner, artifactId, 'retired', at)
       const parent = this.head(owner)
-      return this.insert({
+      const generation = this.insert({
         owner, seq: (parent?.seq ?? 0) + 1, parentSeq: parent?.seq ?? null, action: 'publish',
         reason: input.reason.slice(0, 400), added, removed, evidenceIds, revertsSeq: null, revertedBySeq: null,
         entryCount: this.ledger.activeEntryCount(owner), createdAt: at,
       })
+      this.#publication?.publish(generation, input.skill)
+      return generation
     })
   }
 
@@ -160,10 +177,10 @@ export class GenerationLedger {
     return withStoreSavepoint(this.db, () => {
       const target = this.get(input.owner, input.generationId)
       if (!target) throw new LearningGenerationError('unknown_generation', `Unknown generation: ${input.generationId}`)
-      if (target.revertedBySeq !== null) {
+      if (target.action === 'rollback' || target.revertedBySeq !== null) {
         throw new LearningGenerationError('already_reverted', `Generation already rolled back: ${input.generationId}`)
       }
-      if (at - target.createdAt > ROLLBACK_WINDOW_MS) {
+      if (at - target.createdAt > ROLLBACK_WINDOW_MS && !this.#publication?.isWithdrawn(target)) {
         throw new LearningGenerationError('expired', `Rollback window of 30 days expired for ${input.generationId}`)
       }
       for (const artifactId of target.added) this.ledger.setArtifactStatus(input.owner, artifactId, 'retired', at)
@@ -177,6 +194,10 @@ export class GenerationLedger {
       })
       this.db.prepare('UPDATE learning_generations SET reverted_by_seq = ? WHERE owner = ? AND seq = ?')
         .run(generation.seq, input.owner, target.seq)
+      if (!this.#publication && target.added.some(id => this.ledger.getArtifact(input.owner, id)?.gate?.revision)) {
+        throw new LearningGenerationError('unknown_artifact', 'Skill publisher unavailable')
+      }
+      this.#publication?.rollback(target, at)
       return generation
     })
   }
@@ -216,6 +237,6 @@ export class GenerationLedger {
   }
 
   canRollback(generation: GenerationRecord, nowMs?: number): boolean {
-    return generation.revertedBySeq === null && (nowMs ?? this.nowMs()) - generation.createdAt <= ROLLBACK_WINDOW_MS
+    return generation.action === 'publish' && generation.revertedBySeq === null && (nowMs ?? this.nowMs()) - generation.createdAt <= ROLLBACK_WINDOW_MS
   }
 }

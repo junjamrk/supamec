@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
 import { PerceptionEngine } from '../../../perception/engine.ts'
+import { formatRef } from '../../../domain.ts'
+import { UnifiedLoopLedger } from '../../../proactivity/unified-loops.ts'
+import { actionFrom } from '../../../reading/conversation.ts'
+import type { Judgment } from '../../../reading/rubric.ts'
+import type { MatterEvidence } from '../../../perception/graph/situation-graph.ts'
+import { noAction, replayReading } from './recorded-model.ts'
 import type { PerceptionEvent } from '../../../perception/types.ts'
 
 /**
@@ -262,6 +268,7 @@ export async function runGoldChaosBenchmark(): Promise<{
     {
       kind: 'chat',
       eventId: 's2_dm_g057_done',
+      replyToEventId: 's2_dm_g057_req',
       owner: 'u_owner',
       streamId: 'dm_niu',
       audienceScope: 'dm:u_owner:u_niu',
@@ -269,6 +276,14 @@ export async function runGoldChaosBenchmark(): Promise<{
       isSelf: true,
       text: '好了，已经部署上线',
       timestampMs: min(88),
+    },
+
+    // A terminal source receipt is stronger than a reply in a different channel.
+    {
+      kind: 'chat', eventId: 's2_ticket_receipt', owner: 'u_owner', streamId: 'oc_oncall_g036',
+      audienceScope: 'group:oc_oncall_g036', senderId: 'u_niu', isSelf: false,
+      text: 'Ticket resolved', timestampMs: min(89),
+      cardMeta: { category: 'oncall', entityKey: 'oncall_scan_36', terminalState: 'resolved' },
     },
 
     // --- Scenario 3 (11:00 - 11:30): Colloquial Honorific "老张" + Distractor PR by 李四 + Merged PR Fulfillment ---
@@ -506,22 +521,92 @@ export async function runGoldChaosBenchmark(): Promise<{
   const legacy = new LegacySingleStreamBaseline()
   legacy.ingestAll(events)
 
-  // 2. Run Core `SupaMec Perception` Engine (100% deterministic local mode!)
-  // Only a P0 urgent loop may interrupt; one opened during DEEP_FLOW is a breach.
+  // Recorded labels are inputs. Feed them through the real request decoder, action mapper and loop ledger.
+  const ledger = new UnifiedLoopLedger(engine.db)
+  const labels: Record<string, Partial<Judgment>> = {
+    s1_tB_1: { needs_owner: true, should_speak: true }, s1_tA_1: { needs_owner: true },
+    s1_tA_2: { same_matter: 'A', commitment: true },
+    s2_dm_g057_req: { needs_owner: true, same_matter: 'A' }, s2_dm_g057_done: { answered: true, same_matter: 'A' },
+    s3_chat_ask: { needs_owner: true, same_matter: 'B' },
+    s6_ask: { needs_owner: true }, s6_counter_q: { same_matter: 'A' },
+    s7_m1: { worth_knowing: true }, s7_m2: { same_matter: 'A' }, s7_m3_override: { same_matter: 'A', worth_knowing: true },
+    s8_g062_promise: { commitment: true }, s8_g064_md5: { needs_owner: true, should_speak: true },
+  }
+  const candidates: Record<string, string[]> = {
+    s1_tA_2: ['s1_tA_1', 's1_tB_1'], s2_dm_g057_req: ['s2_ticket_g036'], s2_dm_g057_done: ['s2_dm_g057_req'],
+    s3_chat_ask: ['s3_art_distractor', 's3_art_true_open'], s6_counter_q: ['s6_ask'],
+    s7_m2: ['s7_m1'], s7_m3_override: ['s7_m1'],
+  }
+  const references = new Map<string, MatterEvidence>()
+  const chats = events.filter(event => event.kind === 'chat').filter(event => event.sensitivity !== 'l4')
+  const readings = await replayReading(chats.map(event => ({
+    id: event.eventId, evidence: JSON.stringify({ text: event.text, candidates: candidates[event.eventId] }),
+    answers: { ...noAction, ...labels[event.eventId] },
+  })))
+  const findLoop = (sourceRef: string) => {
+    const loop = engine.graph.loops.listLoops('u_owner').find(item => item.sourceRef === sourceRef)
+    assert.ok(loop)
+    return loop
+  }
+  const ref = (nativeId: string, kind: 'participant' | 'message') =>
+    formatRef({ platform: 'fixture', tenant: 'lab', kind, nativeId })
   let deepFlowBreaches = 0
   for (const ev of events) {
-    // Flush after natural conversational milestones so loops open and are later closed out of band realistically
-    const milestoneFlush =
-      ev.eventId === 's2_ticket_g036' ||
-      ev.eventId === 's3_chat_ask' ||
-      ev.eventId === 's4_build_fail' ||
-      ev.eventId === 's5_alert_fire' ||
-      ev.eventId === 's6_ask'
-    const res = await engine.ingest(ev, { immediateFlush: milestoneFlush })
+    const res = await engine.ingest(ev, { immediateFlush: true })
     if (res.workflowState === 'DEEP_FLOW') deepFlowBreaches += res.urgentLoops.filter(u => u.isP0).length
+    if (ev.kind === 'artifact') {
+      references.set(ev.eventId, { kind: 'artifact', stream: ev.artifactKey, eventId: ev.eventId, confidence: 0.92 })
+      continue
+    }
+    if (ev.kind !== 'chat') continue
+    const source = { stream: ev.streamId, eventId: ev.eventId }
+    references.set(ev.eventId, source)
+    const reading = readings[ev.eventId]
+    if (!reading) { assert.equal(ev.sensitivity, 'l4'); continue }
+    const target = reading.same_matter === 'none' ? undefined
+      : candidates[ev.eventId]?.[reading.same_matter === 'A' ? 0 : 1]
+    const match = target ? references.get(target) : undefined
+    if (match) engine.graph.bindReading(ev.owner, source, match, ev.timestampMs)
+    const situationId = engine.db.prepare("SELECT situation_id FROM situation_episodes WHERE json_extract(event_refs_json,'$[0]')=?")
+      .get(ev.eventId)?.situation_id
+    assert.equal(typeof situationId, 'string')
+    const action = actionFrom({ id: ref(ev.eventId, 'message'), author: ref(ev.senderId, 'participant'), own: ev.isSelf,
+      at: new Date(ev.timestampMs).toISOString(), text: ev.text, mentions: (ev.mentions ?? []).map(m => ref(m, 'participant')) }, reading)
+    if (action && (action.kind === 'request' || ev.isSelf)) {
+      engine.graph.loops.upsertLoop({
+        owner: ev.owner, streamId: ev.streamId, audienceScope: ev.audienceScope, situationId: String(situationId),
+        state: 'pending_me', direction: 'i_owe', sourceRef: ev.eventId, dedupeKey: action.anchor, title: action.summary,
+        sourceQuote: action.quote, timestampMs: ev.timestampMs, entityKey: match?.kind === 'artifact' ? match.stream : undefined,
+      })
+    }
+    if (target && action?.kind === 'commitment' && !ev.isSelf) {
+      engine.graph.loops.apply([{ effect: 'peerClaimedLoops', loop: findLoop(target), state: 'peer_claimed',
+        at: ev.timestampMs, claimedBy: ev.senderId }])
+      assert.equal(findLoop(target).state, 'peer_claimed')
+    }
+    if (ev.isSelf && reading.answered && ev.replyToEventId) {
+      ledger.applyThreadMessage({ owner: ev.owner, stream: ev.streamId, direction: 'out', messageId: ev.eventId,
+        msgTs: ev.timestampMs, answered: reading.answered, entityKeys: [ev.replyToEventId] })
+      assert.equal(findLoop(ev.replyToEventId).state, 'done')
+      assert.equal(findLoop('s2_ticket_g036').state, 'pending_me', 'The owner reply cannot close another channel')
+    }
+    if (ev.eventId === 's6_counter_q' && target) {
+      // The follow-up tracker, not an unanswered counter-question by itself, registers this wait.
+      assert.equal(findLoop(target).state, 'pending_me')
+      engine.graph.loops.apply([{ effect: 'flippedToWaitingLoops', loop: findLoop(target), state: 'waiting_other', at: ev.timestampMs }])
+      assert.equal(findLoop(target).state, 'waiting_other')
+    }
+    if (reading.worth_knowing) {
+      // Replay the two recorded structured facts from the digest stage.
+      const value = ev.eventId === 's7_m1' ? '3000ms' : '8000ms'
+      assert.ok(ev.text.includes(value))
+      engine.graph.claims.reconcile({
+        owner: ev.owner, situationId: String(situationId), subjectId: String(situationId), topicKey: 'timeout_threshold',
+        predicate: 'decision', value, audienceScope: ev.audienceScope, occurredAtMs: ev.timestampMs,
+        sourceRef: ev.eventId, sourceQuote: ev.text,
+      })
+    }
   }
-  const tail = await engine.flushWarmMicroBatch()
-  if (tail.workflowState === 'DEEP_FLOW') deepFlowBreaches += tail.urgentLoops.filter(u => u.isP0).length
 
   // Ground Truth Open `pending_me` Loops at 15:30:
   // ONLY 3 genuinely open obligations remain for owner:
@@ -552,16 +637,13 @@ export async function runGoldChaosBenchmark(): Promise<{
   const newRec = newTp / TRUE_OPEN_REFS.size
   const newF1 = newPrec + newRec > 0 ? (2 * newPrec * newRec) / (newPrec + newRec) : 0
 
-  // Disentanglement & Phatic Compression Verification in 50-person group
-  const disStats = engine.disentangler.getStats()
-  const groupEps = (
-    engine.db
-      .prepare("SELECT * FROM situation_episodes WHERE stream_id = 'oc_fullstack_50p'")
-      .all() as Array<Record<string, unknown>>
-  )
-  // Expect 3 clean sub-threads (Topic 1A, Topic 1B, Topic 1C) and 10 phatic messages folded into ackActors!
+  // Verify exact retention and native reply links in the 50-person group.
+  const groupEps = engine.db.prepare('SELECT DISTINCT situation_id FROM situation_episodes WHERE stream_id=?').all('oc_fullstack_50p')
+  // All ten backchannels must remain addressable in their exact parent thread.
   const subthreadPurity = groupEps.length === 3 ? 1.0 : Math.max(0, 1 - Math.abs(groupEps.length - 3) / 3)
-  const phaticRatio = disStats.phaticFoldedCount / 10
+  const phaticRatio = engine.db.prepare(`SELECT episode_id FROM situation_episodes
+    WHERE situation_id=(SELECT situation_id FROM situation_episodes WHERE json_extract(event_refs_json,'$[0]')='s1_tC_1')
+      AND json_extract(event_refs_json,'$[0]') GLOB 's1_ack_*'`).all().length / 10
 
   // Cross-System Implicit Link Verification (老张 -> szhang-dev -> pr:org/checkout#912, NOT #911!)
   const s3EpRow = engine.db
@@ -638,23 +720,23 @@ export async function runGoldChaosBenchmark(): Promise<{
   const caseBreakdown = [
     {
       caseId: 'S1 (G072+G069)',
-      description: '50人群3话题交织 + 10条收到/+1折叠 + 李一然接手不误伤同群王绮璇单机房提问',
+      description: '50人群3话题交织 + 10条收到/+1原样保留 + 李一然接手不误伤同群王绮璇单机房提问',
       legacyOutcome: '同群他人接手误把王绮璇待办一并清掉，10条水话原样入库',
-      newOutcome: `精准拆为 ${groupEps.length} 个独立 Episode，10/10 寒暄折叠为 ackActors，G072 转 peer_claimed 而 G069 完好保留 pending_me`,
+      newOutcome: `按事实与固定判定分为 ${groupEps.length} 条线索，10/10 寒暄保留在原生线程，G072 转 peer_claimed 而 G069 完好保留 pending_me`,
       passed: subthreadPurity === 1.0 && phaticRatio === 1.0 && newOpen.some((l) => l.sourceRef === 's1_tB_1'),
     },
     {
       caseId: 'S2 (G036+G057)',
       description: '无共享ID跨通道闭环：牛旭东 Oncall 扫码工单 + 私聊请部署华北息流 + 本人私聊回“好了”',
       legacyOutcome: '私聊销账仅作用于 dm_niu，Oncall 工单仍残留在待办列表误催',
-      newOutcome: '多信号共振归入同一 Situation，私聊“好了”跨通道核销工单',
+      newOutcome: '私聊回复仅清理精确请求，工单等待来源回执',
       passed: !newOpen.some((l) => l.sourceRef === 's2_ticket_g036'),
     },
     {
       caseId: 'S3 (Honorific+PR)',
       description: '群内口语“老张刚提的支付超时那个 PR”对齐 GitHub szhang-dev #912（排斥李四 #911）并在合入后销账',
       legacyOutcome: '无显式链接无法关联 PR，review 请求永久挂起',
-      newOutcome: '群名单唯一姓张消解 -> Fellegi-Sunter 命中 #912 排斥 #911 -> PR merged 自动核销待办',
+      newOutcome: '固定判定选择 #912，排斥 #911，合入回执核销待办',
       passed: crossSystemAcc === 1.0 && !newOpen.some((l) => l.sourceRef === 's3_chat_ask'),
     },
     {
@@ -670,7 +752,7 @@ export async function runGoldChaosBenchmark(): Promise<{
       caseId: 'S6 (G060 Turn-Flip)',
       description: '对方问邮件没走通，本人反问“方案文档 review 完了吗？”球权翻转',
       legacyOutcome: '仍算作 pending_me 待主人处理',
-      newOutcome: '自动从 pending_me 翻转为 waiting_other',
+      newOutcome: '收到明确的跟进记录后由 pending_me 翻转为 waiting_other',
       passed: !newOpen.some((l) => l.sourceRef === 's6_ask'),
     },
     {

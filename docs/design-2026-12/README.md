@@ -9,3 +9,6 @@ The design interview and review that drove the 2026-12 refactor, kept verbatim.
 | 04-layering-and-autonomy.md | Integrate / borrow / build layering; graded autonomy (Q26–Q29); people merging (Q25) |
 | 05-design.md | The full design: findings, research check, target architecture, keep / replace / rebuild / delete lists, phases |
 | 06-review-and-revised-phases.md | Independent review: evidence tiers, approvals, revised phase order 0–5 |
+| 07-session-model-design.md | 2026-12-17 redesign: isomorphic sessions, scenarios and sources, assistants, the twin, the brain; decision index Q2–Q39 |
+| 08-session-model-technical.md | Technical plan for 07: current state with code references, target shapes, draft interfaces, steps with acceptance checks |
+| 09-connect-and-usage.md | 2026-12-20: connecting installed CLIs and model providers (from Orca and Cindy), and reading everything from every source at a predictable cost: four stages, a typed decision role with a strict bar (shape from OpenClaw), limits per kind of source, receipts; steps C1–C3 and R1–R8; connect defaults Q47–Q51 and Q56, confirmed reading decisions Q57–Q73 |

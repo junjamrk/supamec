@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { DiffNote, DiffNoteStatus } from './schema.ts'
+import type { DiffNote, DiffNoteStatus, HarnessSession } from './schema.ts'
 import type { HarnessStore } from './store.ts'
 
 export class StaleDiffError extends Error {}
@@ -129,13 +129,47 @@ export function formatDiffNotesPrompt(notes: readonly DiffNote[]): string {
   return lines.join('\n')
 }
 
+export interface WorktreeSummary {
+  branch?: string
+  diffStat: { additions: number; deletions: number }
+}
+
 export class DiffService {
   private readonly store: HarnessStore
   private readonly nowMs: () => number
+  private readonly summaries = new Map<string, { key: string; value?: WorktreeSummary; pending: boolean }>()
 
   constructor(opts: { store: HarnessStore; nowMs?: () => number }) {
     this.store = opts.store
     this.nowMs = opts.nowMs ?? (() => Date.now())
+  }
+
+  /** Branch and line counts of a session's working tree, as getSessionDiff computes them for the diff tab. It
+   * never runs git in the caller: it returns the last result and refreshes it after the session row changes, so
+   * a polled list stays cheap. Absent until the first refresh, or when the path is gone or not a repository. */
+  summary(session: Pick<HarnessSession, 'sessionId' | 'worktreePath' | 'cwd' | 'updatedAt'>): WorktreeSummary | undefined {
+    const key = JSON.stringify([session.worktreePath ?? session.cwd, session.updatedAt])
+    const known = this.summaries.get(session.sessionId)
+    if (known?.key !== key && !known?.pending) {
+      const next = { key, value: known?.value, pending: true }
+      this.summaries.set(session.sessionId, next)
+      setImmediate(() => {
+        try {
+          const diff = this.getSessionDiff(session.sessionId)
+          next.value = {
+            ...(diff.branch && diff.branch !== 'HEAD' && { branch: diff.branch }),
+            diffStat: diff.files.reduce((sum, file) => ({
+              additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions,
+            }), { additions: 0, deletions: 0 }),
+          }
+        } catch {
+          next.value = undefined
+        } finally {
+          next.pending = false
+        }
+      })
+    }
+    return known?.value
   }
 
   getSessionDiff(

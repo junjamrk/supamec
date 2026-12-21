@@ -149,23 +149,6 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
       })
     }
   }
-  for (const rl of input.store.ownerMemory.listLearnings(input.owner, 'pending').slice(0, 20)) {
-    learning_proposals.push({
-      proposalId: rl.id,
-      source: 'review_learnings',
-      kind: `memory:${rl.section}`,
-      scopeKey: rl.project,
-      status: rl.status,
-      summary: scrubBriefingText(`${rl.key}: ${rl.proposedValue}`),
-      payload: {
-        section: rl.section,
-        key: rl.key,
-        proposedValue: scrubBriefingText(rl.proposedValue),
-        reason: scrubBriefingText(rl.reason),
-      },
-      createdAt: rl.createdAt,
-    })
-  }
 
   const harness_runs: UnifiedBriefingHarnessRun[] = []
   if (db && hasTable('runs')) {

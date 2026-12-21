@@ -7,7 +7,8 @@
  * grouped into one card. Edges: clues that join loops across sources, plus same-project links.
  * Editions: Core briefing windows. Jobs: harness runs started from an episode (originRef).
  */
-import { isEn } from '../i18n.js'
+import { isEn, t } from '../i18n.js'
+import { sessionAvatar, sessionFor } from './session-model.js'
 
 const L = (zh, en) => (isEn() ? en : zh)
 const HOUR = 3_600_000
@@ -17,18 +18,13 @@ function shortTime(ms) {
   return new Date(ms).toLocaleString(isEn() ? 'en-US' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
-function hash(text) {
-  let h = 2166136261
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619)
-  return (h >>> 0).toString(16).padStart(8, '0')
-}
-
 const refKind = ref => (typeof ref === 'string' && /^ref:[^/]+\/[^/]+\/([a-z]+)\/[^/]+$/.test(ref) ? ref.split('/')[2] : null)
 const obsNumber = ref => /^observation\/private\/([1-9]\d*)$/.exec(ref ?? '')?.[1]
 const startedAt = (item, fallback) => Date.parse(item.pendingSince ?? item.history?.[0]?.occurredAt ?? '') || fallback
 
 /** The counterpart's display name from the private ledger fields, never invented. */
 function personOf(item) {
+  if (item.counterparty?.name) return item.counterparty.name
   if (item.waitingFor) return item.waitingFor
   const names = Object.entries(item.sourceNames ?? {})
   const participant = names.find(([ref]) => refKind(ref) === 'participant' && ref !== item.owner)
@@ -36,15 +32,6 @@ function personOf(item) {
   const conversation = names.find(([ref]) => refKind(ref) === 'conversation')
   if (conversation) return conversation[1]
   return (isEn() ? item.sourceTitle?.en : item.sourceTitle?.zh) || item.systemOfRecord || L('协作对象', 'Collaborator')
-}
-
-function roomFor(item, person, rooms) {
-  for (const stream of item.streams ?? []) {
-    const native = stream.split('/').pop()
-    const hit = rooms.find(r => r.id === native || r.id === stream)
-    if (hit) return hit.id
-  }
-  return rooms.find(r => r.name === person)?.id ?? null
 }
 
 function knowledgeOf(item, notifications, knowledge) {
@@ -76,10 +63,11 @@ function jobFor(primaryId, harness) {
   const run = harness.runs.filter(r => r.originRef === primaryId).sort((a, b) => b.updatedAt - a.updatedAt)[0]
   if (!run) return null
   const session = harness.sessions.filter(s => s.runId === run.runId).sort((a, b) => b.depth - a.depth)[0]
-  const status = run.state === 'stopped' ? 'done' : 'running'
+  // A blocked run waits for the owner's approval; it is not working in the background.
+  const status = run.state === 'stopped' ? 'done' : run.state === 'blocked' ? 'blocked' : 'running'
   return {
     id: run.runId,
-    agent: session?.runtimeId ?? 'agent',
+    agent: session?.agentSpecId ?? session?.runtimeId ?? 'agent',
     episodeId: '',
     status,
     summary: session?.summary || run.blockedReason || run.title,
@@ -94,7 +82,7 @@ function jobFor(primaryId, harness) {
 function draftFor(group, person, kwRef, roomId) {
   const primary = group.items[0]
   const first = evidenceOf(primary.history?.[0])
-  const topics = group.items.map(x => `「${isEn() ? x.conclusionEn || x.conclusion : x.conclusion}」`).join(L('与', ' and '))
+  const topics = group.items.map(x => isEn() ? `“${x.conclusionEn || x.conclusion}”` : `「${x.conclusion}」`).join(L('与', ' and '))
   return [
     { text: L(`${person}，`, `Hi ${person} — `) },
     {
@@ -122,21 +110,41 @@ function draftFor(group, person, kwRef, roomId) {
   ]
 }
 
-function buildEpisode(key, group, raw, local) {
+function replyStatus(room, items) {
+  const ids = new Set(items.map(item => item.id))
+  const replies = room?.obligationReplies?.filter(row => ids.has(row.id))
+  if (!replies?.length) return
+  if (new Set(replies.map(row => row.id)).size !== ids.size) return 'desk_reply_partial'
+  if (replies.every(row => row.status === 'confirmed')) return 'desk_reply_delivered'
+  return replies.some(row => !['confirmed', 'submitted'].includes(row.status)) ? 'desk_reply_unverified' : 'desk_reply_waiting'
+}
+
+function buildEpisode(group, raw, local) {
   const now = raw.fetchedAt
   group.items.sort((a, b) => startedAt(a, now) - startedAt(b, now))
   const primary = group.items[0]
   const project = primary.project || L('默认项目', 'Default')
   const sor = primary.systemOfRecord
-  const id = key.startsWith('single:') ? `ep_${primary.id.slice(0, 12)}` : `ep_grp_${hash(key)}`
+  const id = 'ep_' + encodeURIComponent(primary.id)
   const ageHours = Math.max(1, Math.round((now - startedAt(primary, now)) / HOUR))
   const merged = group.items.length
   const status = group.bucket === 'pending_me' ? 'pending' : group.bucket === 'done_today' ? 'done' : 'watching'
   const job = jobFor(primary.id, raw.harness)
   if (job) job.episodeId = id
   const kwRef = knowledgeOf(primary, raw.notifications, raw.knowledge)
-  const roomId = roomFor(primary, group.person, raw.chats.items)
-  const roomName = raw.chats.items.find(r => r.id === roomId)?.name ?? group.person
+  const room = sessionFor(primary, raw.sessions)
+  const roomId = room?.id ?? null
+  const roomName = room?.title ?? group.person
+  const replyStatusKey = replyStatus(room, group.items)
+  const draftVersion = status === 'pending' && !replyStatusKey && group.items.every(item => item.owner && item.actionVersion)
+    ? JSON.stringify([
+      roomId, room?.title, kwRef?.id, kwRef?.revision,
+      group.items.map(item => [item.owner, item.id, item.actionVersion, item.entityKey, item.streams, item.counterparty?.ref, item.waitingFor]),
+    ])
+    : null
+  const saved = local.drafts[id]
+  const originStream = primary.streams?.find(ref => room?.streams?.includes(ref))
+    ?? primary.streams?.[0] ?? room?.streams?.find(ref => ref === primary.entityKey || Object.hasOwn(primary.sourceNames ?? {}, ref))
   const conclusion = it => (isEn() ? it.conclusionEn || it.conclusion : it.conclusion)
   const title = merged > 1 ? `${project} · ${group.person}${L(`（${merged} 项合并）`, ` (${merged} grouped)`)}` : `${project} · ${conclusion(primary)}`
   const stageLabel = group.bucket === 'snoozed' ? L('已推迟', 'Snoozed')
@@ -151,7 +159,8 @@ function buildEpisode(key, group, raw, local) {
     ? (until?.time ? L(`推迟至 ${shortTime(Date.parse(until.time))}`, `Until ${shortTime(Date.parse(until.time))}`) : L('已推迟', 'Snoozed'))
     : merged > 1 ? L(`已合并 ${merged} 条 · ${ageHours}h`, `${merged} grouped · ${ageHours}h`)
       : `${(isEn() ? primary.sourceTitle?.en : primary.sourceTitle?.zh) ?? sor} · ${ageHours}h`
-  const subBadges = [L(`来源 ${sor}`, `Source ${sor}`)]
+  const source = item => (isEn() ? item.sourceTitle?.en : item.sourceTitle?.zh) || item.systemOfRecord
+  const subBadges = [sor === 'chat' ? t('desk_badge_chat', { n: merged }) : source(primary)]
   if (kwRef?.hours) subBadges.push(L(`约定 ${kwRef.hours}h (v${kwRef.revision})`, `${kwRef.hours}h rule (v${kwRef.revision})`))
   if (primary.freshness && primary.freshness !== 'FRESH') subBadges.push(primary.freshness)
 
@@ -159,9 +168,11 @@ function buildEpisode(key, group, raw, local) {
     const latest = it.history?.[it.history.length - 1]
     const ev = evidenceOf([...(it.history ?? [])].reverse().find(h => h.evidence?.length) ?? latest)
     const reason = (latest?.reason ?? conclusion(it)).replace(/[。.]+$/u, '')
-    const at = shortTime(Date.parse(latest?.occurredAt ?? '') || now)
+    const text = it.systemOfRecord === 'chat'
+      ? t('desk_wiki_chat', { person: group.person, hours: Math.max(1, Math.round((now - startedAt(it, now)) / HOUR)), title: conclusion(it), reason })
+      : t('desk_wiki_record', { title: conclusion(it), source: source(it), at: shortTime(Date.parse(latest?.occurredAt ?? '') || now), reason })
     return {
-      text: L(`${conclusion(it)}，${at} 最新记录：${reason}。`, `${conclusion(it)} — latest at ${at}: ${reason}.`),
+      text,
       refLabel: ev.obsId ? `observation #${ev.obsId}` : ev.eventRef ? ev.eventRef.split('/').pop() : sor,
       obligationId: it.id, eventRef: ev.eventRef, obsId: ev.obsId, roomId: roomId ?? undefined,
     }
@@ -184,23 +195,57 @@ function buildEpisode(key, group, raw, local) {
     mergedCount: merged, primaryId: primary.id, memberIds: group.items.map(x => x.id),
     members: group.items.map(x => ({
       id: x.id, conclusion: conclusion(x), state: x.state, systemOfRecord: x.systemOfRecord,
-      actionVersion: x.actionVersion ?? null, undoUntil: x.undoUntil ?? null, until: x.until ?? null,
+      freshness: x.freshness, actionVersion: x.actionVersion ?? null, undoUntil: x.undoUntil ?? null, until: x.until ?? null,
       replyTargets: x.replyTargets ?? [], hasRuleProposal: true,
       entityKey: x.entityKey, streams: x.streams ?? [], sourceNames: x.sourceNames ?? {}, owner: x.owner,
       waitingFor: x.waitingFor ?? null, evidence: x.evidence ?? [], history: x.history ?? [],
+      counterparty: x.counterparty?.ref ?? null, pendingSince: x.pendingSince ?? null,
     })),
     systemOfRecord: sor,
-    avatar: { monogram: group.person.slice(0, 1) || L('事', 'T'), color: '#e04f33' },
-    subBadges, roomId,
+    // The picture of the session the task lives in. An app session is not a conversation, so it is found by the task.
+    avatar: sessionAvatar(room ?? raw.sessions.records.find(s => s.episodeIds?.includes(primary.id) ||
+      s.streams?.some(ref => primary.streams?.includes(ref)))) ?? { monogram: group.person.slice(0, 1) || L('事', 'T'), color: '#e04f33' },
+    subBadges, roomId, originStream,
     suggestedAgent: status === 'pending' ? raw.defaultAgent : null,
     externalLink: null,
     knowledgeRef: kwRef?.hours ? kwRef : null,
     wiki,
-    draftParts: status === 'pending' ? draftFor(group, group.person, kwRef, roomId) : null,
-    customDraft: local.drafts[id] ?? null,
+    replyStatusKey,
+    draftParts: !replyStatusKey && status === 'pending' ? draftFor(group, group.person, kwRef, roomId) : null,
+    draftVersion,
+    customDraft: draftVersion && saved?.version === draftVersion && typeof saved.text === 'string' ? saved.text : null,
     targetLabel: L(`发送至 · ${roomName}`, `To · ${roomName}`),
     job, staleReason: null, blockedBy: null, contextRev: 1, walReceipt: null, feedback: null, timeline, isManualMerge: false,
   }
+}
+
+// The ledger already orders equally ranked items. Leave ties in that order on both surfaces.
+export function rankPending(list, mode) {
+  const weight = item => {
+    if (item.mergedCount > 1) return 0
+    if (mode === 'quick') return item.roomId || item.systemOfRecord === 'chat' ? 1 : 2
+    return item.knowledgeRef ? 1 : 2
+  }
+  return [...list].sort((a, b) => {
+    if (Boolean(a.staleReason) !== Boolean(b.staleReason)) return a.staleReason ? -1 : 1
+    if (mode === 'deadline') return b.ageHours - a.ageHours
+    const ready = Number(b.job?.status === 'done') - Number(a.job?.status === 'done')
+    return ready || weight(a) - weight(b)
+  })
+}
+
+// Re-rendering a card is harmless. Moving the reviewed task to another surface is not.
+export function approvalLocation(id, route, state) {
+  if (route === 'chief') {
+    const pending = rankPending(state.data.episodes.filter(ep => ep.status === 'pending'), state.queueMode)
+    if (pending[0]?.id === id) return 'priority:1'
+    if (pending[1]?.id === id && state.expandedFoldEpId === id) return 'priority:2'
+    return null
+  }
+  if (route === 'desk') {
+    return JSON.stringify([route, state.deskSub, state.queueMode, state.selectedId, state.mobileDetail])
+  }
+  return route
 }
 
 function clusterLedger(raw) {
@@ -208,8 +253,10 @@ function clusterLedger(raw) {
   for (const bucket of BUCKETS) {
     for (const item of raw.ledger[bucket] ?? []) {
       const person = personOf(item)
-      const chat = bucket === 'pending_me' && (item.streams?.length ?? 0) > 0 && (item.waitingFor || item.sourceNames)
-      const key = chat ? `chat:${item.project}:${person}` : `single:${item.id}`
+      const participants = Object.keys(item.sourceNames ?? {}).filter(ref => refKind(ref) === 'participant' && ref !== item.owner)
+      const participant = item.counterparty?.ref || (participants.length === 1 ? participants[0] : null)
+      const chat = bucket === 'pending_me' && item.systemOfRecord === 'chat' && item.streams?.length === 1 && participant
+      const key = chat ? JSON.stringify([item.owner, item.project, participant, item.streams[0]]) : 'single:' + item.id
       const group = groups.get(key)
       if (group) group.items.push(item)
       else groups.set(key, { bucket, items: [item], person })
@@ -241,11 +288,13 @@ function edgesFrom(episodes, clues) {
       if (from && to) push({ id: `clue-rel-${clue.id}-${rel.clueId}`, from: from.id, to: to.id, kind: 'watch', label: L(`阻塞 · ${rel.title}`, `Blocks · ${rel.title}`) })
     }
   }
+  // A clue already joins its episodes; same-project links only add what no clue says.
+  const shareClue = (a, b) => [...byClue.values()].some(eps => eps.includes(a) && eps.includes(b))
   for (let i = 0; i < episodes.length; i++) {
     for (let j = i + 1; j < episodes.length; j++) {
       const a = episodes[i]
       const b = episodes[j]
-      if (a.project === b.project && a.status === 'pending' && b.status === 'pending') {
+      if (a.project === b.project && a.status === 'pending' && b.status === 'pending' && !shareClue(a, b)) {
         push({ id: `proj-${a.id}-${b.id}`, from: a.id, to: b.id, kind: 'dashed', label: L(`同项目 · ${a.project}`, `Same project · ${a.project}`) })
       }
     }
@@ -294,10 +343,12 @@ function editionsFrom(raw, episodes) {
 }
 
 export function buildDeskSnapshot(raw, local) {
-  const episodes = [...clusterLedger(raw).entries()].map(([key, group]) => buildEpisode(key, group, raw, local))
+  const episodes = [...clusterLedger(raw).values()].map(group => buildEpisode(group, raw, local))
   const pendingRaw = (raw.ledger.pending_me ?? []).length
   return {
     meta: {
+      owner: raw.owner,
+      dockCollapsed: local.dock.collapsed === true,
       coreUrl: raw.coreUrl,
       fetchedAt: raw.fetchedAt,
       verificationIncomplete: Boolean(raw.ledger.verificationIncomplete),
@@ -305,7 +356,8 @@ export function buildDeskSnapshot(raw, local) {
       mergedSaved: Math.max(0, pendingRaw - episodes.filter(e => e.coreBucket === 'pending_me').length),
       feedSources: raw.feedSources,
       sourceIssues: [],
-      frozen: Boolean(raw.stop?.stopped),
+      frozen: raw.stop?.stopped !== false,
+      stopUnknown: raw.stop == null,
       walCount: 0,
       ledgerAvailable: raw.ledgerAvailable,
     },
@@ -322,10 +374,8 @@ export function buildDeskSnapshot(raw, local) {
       hours: k.valueKind === 'duration_ms' ? Math.round((Number(k.version.value) / HOUR) * 10) / 10 : null,
       valueKind: k.valueKind, canEdit: k.canEdit, excerpt: k.excerpt ?? null, anchor: k.version.source?.anchor, ref: k.version.source?.ref,
     })),
-    chats: raw.chats,
     walReceipts: [],
     deferredToEvening: [],
     readIssues: local.readIssues,
-    chiefReplies: local.chiefReplies,
   }
 }

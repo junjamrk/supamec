@@ -20,7 +20,7 @@ import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { AhoCorasickMatcher, scanOutboundDrift } from '../outbound/drift-guard.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { ensurePolicyAndChannelsSchema, policyAndChannelsMigration } from '../outbound/intents.ts'
-import type { ModelPort } from '../ports.ts'
+import { noAction, replayReading } from './perception/eval/recorded-model.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -80,7 +80,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
     assert.equal((db.prepare('SELECT 1 AS ok').get() as { ok: number }).ok, 1)
   })
 
-  it('2. PerceptionBridge.onOutboundSelfReply must complete < 1s even while gray-zone triageModel is awaiting in-flight', async (t) => {
+  it('2. PerceptionBridge.onOutboundSelfReply must complete < 1s even while a reading decision is in flight', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'g2-s1-oob-race-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
@@ -93,21 +93,12 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
     t.after(() => deferredAgency.dispose())
 
     let modelCalled = 0
-    const slowModel: ModelPort = {
-      model: 'slow-triage',
-      generate: (async () => {
-        modelCalled += 1
-        await new Promise((r) => setTimeout(r, 1500))
-        return { selectedSituationId: 'NONE', confidence: 0.4, rationale: 'slow' }
-      }) as ModelPort['generate'],
-    }
     const bridge = new PerceptionBridge({
       db: store.rawDb,
       owner: 'o1',
       openLoops,
       attentionEngine,
       deferredAgency,
-      triageModel: slowModel,
       clockMs: () => now,
     })
 
@@ -132,7 +123,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
     })
 
     const tLater = now + 1000
-    const slowIngest = bridge.ingestInboundChange({
+    await bridge.ingestInboundChange({
       source: 'feishu-cli',
       at: tLater,
       immediateFlush: true,
@@ -148,8 +139,12 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: 'alpha beta cache' }] }] },
       },
     })
+    const slowIngest = replayReading([{ id: 'm2', evidence: 'alpha beta cache', answers: noAction }], async () => {
+      modelCalled += 1
+      await new Promise(resolve => setTimeout(resolve, 1500))
+    })
     await new Promise((r) => setTimeout(r, 30))
-
+    assert.equal(modelCalled, 1)
     const t0 = Date.now()
     const oob = await bridge.onOutboundSelfReply({
       owner: 'o1',
@@ -158,7 +153,7 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
       nowMs: tLater + 100,
     })
     const wallMs = Date.now() - t0
-    await slowIngest
+    assert.equal((await slowIngest).m2?.answered, false)
 
     assert.equal(modelCalled, 1)
     assert.ok(wallMs < 1000, `Expected <1s OOB cancellation even during concurrent triageModel call, took ${wallMs}ms (oob.elapsedMs=${oob.elapsedMs}ms)`)

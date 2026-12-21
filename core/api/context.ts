@@ -51,8 +51,9 @@ export const MAX_BODY_BYTES = 64 * 1024
 
 export interface SuperAgentApiDeps {
   readonly appMarket?: import('../extensions/app-market.ts').AppMarket
-  readonly connectorSetup?: import('../connectors/setup-service.ts').ConnectorSetupService
-  /** Keychain-backed secret vault, for owner-entered credentials such as model API keys. */
+  readonly computer?: import('../computer/service.ts').ComputerService
+  readonly sourceService?: import('../connectors/source-service.ts').SourceService
+  /** Credential vault for connectors and host services. */
   readonly vault?: import('../security/vault.ts').SecretVault
   readonly store: Store
   readonly clock: Clock
@@ -103,7 +104,7 @@ export interface SuperAgentApiDeps {
   readonly onTriggerRoutine?: (routine: RoutineRecord, opts?: { nowMs?: number }) => Promise<unknown> | unknown
   readonly webhookSecrets?: Readonly<Record<string, string>>
   readonly webhookDeduplicator?: WebhookDeduplicator
-  readonly onWebhookEvent?: (packId: string, payload: unknown, headers: IncomingMessage['headers']) => Promise<unknown> | unknown
+  readonly onWebhookEvent?: (packId: string, payload: unknown, headers: IncomingMessage['headers'], bodyHash: string) => Promise<unknown> | unknown
   readonly runProbe?: () => Promise<Record<string, unknown>> | Record<string, unknown>
   readonly defaultProject?: string
   readonly grantVersion?: string
@@ -283,11 +284,11 @@ export async function readRawBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8')
 }
 
-export async function readJson(req: IncomingMessage): Promise<unknown> {
+export async function readJson(req: IncomingMessage, limitBytes = MAX_BODY_BYTES): Promise<unknown> {
   if (req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
     throw new ApiError(415, 'Expected application/json')
   }
-  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
+  if (Number(req.headers['content-length']) > limitBytes) {
     req.resume()
     throw new ApiError(413, 'Request too large')
   }
@@ -296,7 +297,7 @@ export async function readJson(req: IncomingMessage): Promise<unknown> {
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buf.length
-    if (size > MAX_BODY_BYTES) {
+    if (size > limitBytes) {
       req.resume()
       throw new ApiError(413, 'Request too large')
     }
@@ -415,11 +416,15 @@ export function harnessErrorStatus(err: HarnessPolicyError): number {
 
 export const OWNED_RESOURCES = immutableSet([
   'desk',
+  'sessions',
+  'computer',
   'funnel',
   'mutes',
   'observe',
   'chief',
   'memory',
+  'brain',
+  'skills',
   'learnings',
   'digest',
   'harness',
@@ -431,7 +436,7 @@ export const OWNED_RESOURCES = immutableSet([
   'packs',
   'plugins',
   'apps',
-  'connectors',
+  'sources',
   'mcp',
   'proposals',
   'ambient',

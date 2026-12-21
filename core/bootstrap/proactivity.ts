@@ -1,16 +1,23 @@
+import { wireAmbientReading } from './ambient-reading.ts'
+import { streamSessionId } from '../sessions/memory.ts'
+import { isScopedPage } from '../knowledge/scope.ts'
+import { notifyReadOnlyRequest } from './session-alerts.ts'
+import { stageReadingDraft } from '../reading/draft.ts'
+import { handleInbound } from '../sessions/inbound.ts'
+import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import type { SourceFrame } from '../perception/pipeline.ts'
 import { projectSourceChange } from '../perception/source-events.ts'
-import { PerceptionJudge, ambientRequest } from '../perception/judge.ts'
+import { PerceptionJudge } from '../perception/judge.ts'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { CardRouter } from '../derive/card-router.ts'
-import { plainText, type Change, type Ref } from '../domain.ts'
-import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine, type DreamEvalRunner } from '../knowledge/dream.ts'
+import { participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
+import type { DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
-import { AmbientEngagement, type AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
+import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
@@ -66,12 +73,8 @@ export interface ProactivityBundle {
     atMs: number
   }) => void
   handleAmbientEvaluationResult: (res: AmbientBatchEvaluationResult, atMs: number) => Promise<void>
-  processInboundChange: (source: string, member: Ref, row: Change, at: number, grantVersion?: string) => Promise<void>
-  startBackgroundTimers: (params: {
-    defaultDreamConsolidate: DreamConsolidator | undefined
-    defaultDreamEvalRunner: DreamEvalRunner
-    dreamEngine: DreamEngine
-  }) => void
+  processInboundChange: (source: string, member: Ref, row: Change, at: number, grantVersion?: string, live?: boolean) => Promise<void>
+  startBackgroundTimers: () => void
 }
 
 export function wireProactivitySubsystems(params: {
@@ -85,6 +88,7 @@ export function wireProactivitySubsystems(params: {
   memoryRouter: MemoryRouter
   dreamEngine: DreamEngine
   refs: MutableBootRefs
+  defaultDreamEvalRunner?: DreamEvalRunner
   getCardRouter: () => CardRouter | undefined
   getOutboundGate: () => OutboundGate | undefined
 }): ProactivityBundle {
@@ -105,6 +109,7 @@ export function wireProactivitySubsystems(params: {
 
   const openLoops = store.openLoops
   const attentionEngine = new AttentionEngine(store.rawDb, {
+    people: memoryRouter.people,
     suppressPerceptionInterrupt(owner, scope, ref, isP0, now) {
       const policy = config?.proactivity
       const breakthrough = isP0 && policy?.allowP0Breakthrough !== false
@@ -144,6 +149,7 @@ export function wireProactivitySubsystems(params: {
   deferredAgency.hydratePendingCards(ownerForKnowledge, options.clock.now().getTime())
 
   const perceptionBridge = new PerceptionBridge({
+    people: memoryRouter.people,
     authorizeSharedMatter: options.authorizeSharedMatter,
     vocabulary: store.context.packRegistry.perceptionVocabulary(),
     clock: options.clock,
@@ -154,7 +160,6 @@ export function wireProactivitySubsystems(params: {
     attentionEngine,
     deferredAgency,
     claimsStore: memoryRouter.claims,
-    ...(config?.triageModel ? { triageModel: config.triageModel } : {}),
     clockMs: () => options.clock.now().getTime(),
     onSseEvent: (event, data) => {
       refs.api?.publishCustom(event, data)
@@ -168,48 +173,8 @@ export function wireProactivitySubsystems(params: {
     loops: store.openLoops,
   })
   const perceptionJudge = new PerceptionJudge(store.rawDb)
-  const ambientModel = config?.triageModel
-  const latestAmbientReplies = new Map<string, string>()
-  const ambientEngagement = new AmbientEngagement(store.rawDb, {
-    ...(ambientModel || config?.chatIntake?.model || config?.chatIntake?.triageModel ? {
-      judge: async batch => {
-        const first = batch[0]
-        if (!first) return null
-        const grant = first.grant
-        const verify = async () => {
-          if (!grant) return true
-          const client = refs.activeConnectors[grant.connector]
-          if (!client) return false
-          const member = await client.me()
-          if (member.owner !== grant.member || member.grantVersion !== grant.version) return false
-          const rows = batch.map(m => store.archive.forProjection(m.eventId as Ref, {connector: grant.connector, sessionOwner: member.owner}))
-          if (rows.some(row => !row || row.stream !== first.stream)) return false
-          if (!client.confirmMessages) return true
-          const allowed = await client.confirmMessages(member.owner, rows.filter(row => row != null))
-          return batch.every(m => allowed.has(m.eventId as Ref))
-        }
-        let verdict = await refs.chats?.judgeAmbient(batch)
-        if (verdict === undefined) {
-          if (!ambientModel || !await verify()) return null
-          const scope = JSON.stringify(['ambient',first.owner,first.stream,grant?.connector,grant?.member])
-          const result = await perceptionJudge.evaluate(scope,grant?.version ?? 'local',batch.map(m => m.eventId),ambientModel,
-            missing => ambientRequest(batch.filter(m => missing.includes(m.eventId))))
-          if (!await verify()) return null
-          verdict = result.ambient
-        }
-        if (verdict?.engage && verdict.triggerEventId && verdict.replyText?.trim()) {
-          if (latestAmbientReplies.size >= 200) {
-            const firstKey = latestAmbientReplies.keys().next().value
-            if (firstKey !== undefined) latestAmbientReplies.delete(firstKey)
-          }
-          latestAmbientReplies.set(`${first.stream}\0${verdict.triggerEventId}`, verdict.replyText.trim())
-        }
-        return verdict
-      },
-    } : {}),
-    nowMs: () => options.clock.now().getTime(),
-    loops: store.openLoops,
-  })
+  const ambientModel = config?.chatIntake ? config.chatIntake.model : config?.triageModel
+  const { ambientEngagement, latestAmbientReplies } = wireAmbientReading({ store, ownerForKnowledge, refs, config, clock: options.clock })
 
   const briefingService = new UnifiedBriefingService({
     onNotify: (briefing) => {
@@ -259,6 +224,9 @@ export function wireProactivitySubsystems(params: {
   })
 
   const triggerRoutineExecution = createRoutineExecutor({
+    briefingService,
+    attentionEngine,
+    defaultDreamEvalRunner: params.defaultDreamEvalRunner,
     options,
     config,
     store,
@@ -358,14 +326,7 @@ export function wireProactivitySubsystems(params: {
                     })
                   }
                   const rawWorkPlaybook = dualBrain?.memfs.readFile('work', 'system/style-playbook.md') ?? null
-                  const rawPrivatePlaybook = (
-                    !rawWorkPlaybook?.trim()
-                    && dualBrain
-                    && isFirstPartyDreamModel(config?.chief?.model, store.context.packRegistry.allFirstPartyModelPrefixes())
-                  )
-                    ? dualBrain.memfs.readFile('private', 'system/style-playbook.md')
-                    : null
-                  const stylePlaybook = sanitizeStylePlaybookSnippet(rawWorkPlaybook ?? rawPrivatePlaybook)
+                  const stylePlaybook = sanitizeStylePlaybookSnippet(rawWorkPlaybook)
                   const spawned = await harnessRef.spawn({
                     runId: run.runId,
                     mode: 'single',
@@ -428,6 +389,7 @@ export function wireProactivitySubsystems(params: {
               }
               const retrieved = await memoryRouter.retrieve({
                 owner: ctx.owner,
+                focus: { sessionId: streamSessionId(store, ctx.owner, input.stream) },
                 query: input.title,
                 caller: 'external',
                 maxSensitivity: 'normal',
@@ -437,6 +399,9 @@ export function wireProactivitySubsystems(params: {
               const evidence = (retrieved?.claims ?? [])
                 .map(h => h.claim.sourceRef || h.claim.claimId)
                 .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0)
+              for (const section of retrieved?.sections ?? []) {
+                if (isScopedPage(section.slug) && section.sourceRef) evidence.push(section.sourceRef)
+              }
               const firstClaim = retrieved?.claims[0]?.claim
               const summary = firstClaim
                 ? (typeof firstClaim.value === 'string' ? firstClaim.value : firstClaim.valueJson)
@@ -493,8 +458,9 @@ export function wireProactivitySubsystems(params: {
     if (replyText && outboundGate) {
       try {
         const grant = ambientEngagement.getObservation(ownerForKnowledge,res.stream,res.triggerEventId)?.grant
-        const room = config?.chatIntake?.scopes.find(s=>s.owner===ownerForKnowledge && s.stream===res.stream &&
-          s.connector===grant?.connector && s.sessionOwner===grant.member)
+        const stream = streamSchema.safeParse(res.stream).data
+        const member = participantRefSchema.safeParse(grant?.member).data
+        const room = grant && stream && member && refs.chats?.scope(grant.connector, member, stream)
         outboundGate.createDraft({
           owner: ownerForKnowledge,
           initiatedBy: 'agent',
@@ -530,12 +496,63 @@ export function wireProactivitySubsystems(params: {
     })
   }
 
+  const inboundFor = (
+    source: string, member: Ref, row: Change, at: number, grantVersion: string,
+  ): Parameters<typeof handleInbound>[0] | undefined => {
+    const connector = refs.activeConnectors[source]
+    const service = refs.sourceService
+    const gate = getOutboundGate()
+    if (!connector || connector.projectPerception || !gate || !service?.managesInbound(source, member, connector)) return
+    const scope = refs.chats?.scope(source, member, row.stream)
+    return {
+      store, policyGate, sourceService: service, gate, judge: perceptionJudge, model: ambientModel,
+      owner: ownerForKnowledge, source, member, row, version: grantVersion, at, clock: options.clock,
+      sensitivity: scope?.sensitivity ?? config?.chief?.streamSensitivity?.(row.stream) ?? 'unknown',
+      changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
+      waiting: config?.proactivity?.alertDelivery ? id => {
+        if (service.managesInbound(source, member, connector)) {
+          notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs }, id, row.id, options.clock.now().getTime())
+        }
+      } : undefined,
+      verify: async () => {
+        const grant = await connector.me()
+        if (refs.activeConnectors[source] !== connector || grant.owner !== member || grant.grantVersion !== grantVersion) return false
+        const current = store.archive.forProjection(row.id, { connector: source, sessionOwner: member })
+        if (!current || current.stream !== row.stream || current.rev !== row.rev) return false
+        return !connector.confirmMessages || (await connector.confirmMessages(member, [current])).has(row.id)
+      },
+    }
+  }
+
+  store.context.services.readingDraft = async draft => {
+    const { owner, connector: source, member, stream, event, version } = draft
+    if (owner !== ownerForKnowledge) return
+    const row = store.archive.forProjection(event, { connector: source, sessionOwner: member })
+    if (!row || row.stream !== stream) return
+    const inbound = inboundFor(source, member, row, options.clock.now().getTime(), version)
+    if (!inbound) return
+    const connector = refs.activeConnectors[source]
+    const chats = refs.chats
+    if (!connector || !chats) return
+    return stageReadingDraft(inbound, draft, () => {
+      if (chats !== refs.chats || refs.activeConnectors[source] !== connector ||
+          refs.sourceService !== inbound.sourceService || getOutboundGate() !== inbound.gate ||
+          !inbound.sourceService.hasReadingGrant(source, member, version)) return false
+      const scope = chats.scope(source, member, stream)
+      if (!scope || scope.owner !== owner || scope.muted || scope.observeOnly) return false
+      const plan = chats.readingDepth(owner, scope.session ?? stream)
+      return (!plan.pinned || plan.level === 'deep') && !store.context.services.usage?.limits.configuration().settings.paused &&
+        scope.sensitivity === inbound.sensitivity && inbound.sourceService.managesInbound(source, member, connector)
+    })
+  }
+
   const processInboundChange = async (
     source: string,
     member: Ref,
     row: Change,
     at: number,
     grantVersion?: string,
+    live = false,
   ) => {
     const rowText = row.content ? plainText(row.content) : ''
     if (source === 'workspace_branch' || source === 'git_hook') {
@@ -562,14 +579,21 @@ export function wireProactivitySubsystems(params: {
     const semanticSource = Boolean(connector?.projectPerception)
     const mapped = connector?.projectPerception?.(row)
     if (semanticSource && !mapped) {
+      if (connector?.readsConversation && row.kind === 'message.created' && !row.isSelf) {
+        const sensitivity = refs.chats?.scope(source, member, row.stream)?.sensitivity
+        await perceptionBridge.ingestInboundChange({ source, member, row, at, sensitivity })
+      }
       finalizeIngestedMailbox('suppressed_silent', 'unmapped_semantic_change')
       return
     }
-    const scope = config?.chatIntake?.scopes.find(room =>
-      room.connector === source && room.sessionOwner === member && room.stream === row.stream)
+    const scope = refs.chats?.scope(source, member, row.stream)
+    const service = refs.sourceService
+    const sessionManaged = !!connector && service?.managesInbound(source, member, connector)
     const frame: SourceFrame = {
+      sessionManaged,
       owner: ownerForKnowledge, row, receivedAt: at, cards: getCardRouter(), ambient: ambientEngagement,
-      listening: scope?.listening,
+      // A backfill can arrive after the live stream is active. Only the history lane may read it.
+      listening: live ? scope?.listening : 'mentions_only',
       grant: grantVersion ? { connector: source, member, version: grantVersion } : undefined,
     }
     const selfReply = row.isSelf && row.kind === 'message.created'
@@ -588,7 +612,6 @@ export function wireProactivitySubsystems(params: {
         nowMs: at,
       })
     }
-    const foldedPhatic = !row.isSelf && (bridgeRes?.disposition === 'phatic_folded' || bridgeRes?.disposition === 'noise_dropped')
 
     // Single-turn deduplication sets to prevent double DeferredAgency pre-research & double inbox notifications
     const turnDispatchedDeferredKeys = new Set<string>()
@@ -638,7 +661,6 @@ export function wireProactivitySubsystems(params: {
     }
 
     if (!semanticSource && row.kind === 'message.created') {
-      const alreadyProjectedLoop = (bridgeRes?.projectedLoopIds.length ?? 0) > 0 && !row.isSelf
       const audienceScope = chatAudienceScope(row)
       const msgTs = Date.parse(row.occurredAt)
       if (row.isSelf) {
@@ -647,12 +669,12 @@ export function wireProactivitySubsystems(params: {
           messageId: row.id, text: rowText, nowMs: at, replyToEventId: row.replyTo,
           audienceScope, accountId: member,
         })
-      } else if (!foldedPhatic && !alreadyProjectedLoop && row.replyTo) {
-        await openLoops.applyThreadMessageAsync({
-          owner: ownerForKnowledge, stream: row.stream, accountId: member, messageId: row.id, direction: 'in',
-          text: rowText, msgTs, entityKeys: [row.replyTo],
-        }, { sensitivity: audienceScope === 'local_private' ? 'l4' : scope?.sensitivity })
       }
+    }
+    if (live && !semanticSource && sessionManaged && grantVersion &&
+        service === refs.sourceService && connector === refs.activeConnectors[source]) {
+      const inbound = inboundFor(source, member, row, at, grantVersion)
+      if (inbound) await handleInbound(inbound).catch(err => config?.onError?.(err))
     }
     if (frame.ambientOutcome) await handleAmbientEvaluationResult(frame.ambientOutcome, at, turnDispatchedDeferredKeys)
     await routineScheduler.dispatchEvent(
@@ -670,7 +692,7 @@ export function wireProactivitySubsystems(params: {
         onTrigger: async (routine) => {
           try {
             if (options.appMarket?.isAppSpec(routine.agentSpecId)) return
-            await triggerRoutineExecution(routine, {
+            const outcome = await triggerRoutineExecution(routine, {
               nowMs: options.clock.now().getTime(),
               sourceEvent: {
                 id: row.id,
@@ -682,6 +704,7 @@ export function wireProactivitySubsystems(params: {
                 ...(bridgeRes?.projectedLoopIds.length ? { transientLoopIds: bridgeRes.projectedLoopIds } : {}),
               },
             })
+            if (isAutomationOutcome(outcome)) return outcome
             routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
           } catch (err) {
             routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
@@ -691,9 +714,7 @@ export function wireProactivitySubsystems(params: {
       },
     ).catch(err => config?.onError?.(err))
 
-    if (foldedPhatic || bridgeRes?.disposition === 'noise_dropped') {
-      finalizeIngestedMailbox('suppressed_silent', bridgeRes?.disposition ?? 'phatic_or_noise')
-    } else if (inboxNotifiedInTurn) {
+    if (inboxNotifiedInTurn) {
       finalizeIngestedMailbox('notified', 'inbox_notified')
     } else {
       finalizeIngestedMailbox('noted', 'assimilated_note')
@@ -716,20 +737,24 @@ export function wireProactivitySubsystems(params: {
     maybeRunDeferredAgency,
     handleAmbientEvaluationResult,
     processInboundChange,
-    startBackgroundTimers: (timerParams) => startEngineBackgroundTimers({
-      options,
-      config,
-      store,
-      ownerForKnowledge,
-      dualBrain,
-      memoryRouter,
-      routineScheduler,
-      ambientEngagement,
-      refs,
-      getOutboundGate,
-      triggerRoutineExecution,
-      handleAmbientEvaluationResult,
-      ...timerParams,
-    }),
+    startBackgroundTimers: () => {
+      const service = refs.sourceService
+      if (service) getOutboundGate()?.setSourceRecoveryCheck(channel => service.isRecovering(channel))
+      startEngineBackgroundTimers({
+        options,
+        config,
+        store,
+        ownerForKnowledge,
+        dualBrain,
+        memoryRouter,
+        routineScheduler,
+        ambientEngagement,
+        refs,
+        getOutboundGate,
+        triggerRoutineExecution,
+        handleAmbientEvaluationResult,
+        dreamEngine,
+      })
+    },
   }
 }

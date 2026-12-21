@@ -1,3 +1,4 @@
+import { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -25,6 +26,11 @@ import {
   type RedLineHit,
   type RedLineInput,
 } from './intent-types.ts'
+
+export function isSourceIntent(intent: { sendChannel?: string; grantVersion: string; actionIntent?: { channel: string } }): boolean {
+  return intent.sendChannel?.startsWith('source.') === true || intent.grantVersion.startsWith('source:')
+    || intent.actionIntent?.channel.startsWith('source.') === true
+}
 
 export const VALID_STATES = immutableSet<string>(outboundStates)
 
@@ -150,6 +156,8 @@ export function creationSnapshot(record: OutboundIntentRecord) {
     ...(record.contactRef !== undefined ? { contactRef: record.contactRef } : {}),
     ...(record.category !== undefined ? { category: record.category } : {}),
     ...(record.autonomy !== undefined ? { autonomy: record.autonomy } : {}),
+    ...(record.sourceAuto ? { sourceAuto: record.sourceAuto } : {}),
+    ...(record.sourceReply && { sourceReply: record.sourceReply }),
     ...(record.sendChannel !== undefined ? { sendChannel: record.sendChannel } : {}),
     ...(record.isChildSession !== undefined ? { isChildSession: record.isChildSession } : {}),
     ...(record.memoryTrustTags !== undefined ? { memoryTrustTags: record.memoryTrustTags } : {}),
@@ -215,14 +223,42 @@ export function outboundKey(idempotencyKey: string, opIndex = 0): string {
 }
 
 const COMMITMENT_PATTERNS: readonly RegExp[] = [
+  /(?:转[账帐]|汇款|打款|付款|支付|报销|退款|收款|报价|定金|订金|尾款|押金|薪资|工资|[¥￥$€£]\s*\d|\d[\d,.]*\s*(?:万|亿)?(?:元|块钱|美元|人民币))/u,
+  /\b(?:pay(?!\s+attention\b)(?:ment|ing|ments)?|refunds?|invoices?|wire transfer|transfer funds|money|deposit|salary|usd|cny|rmb|eur|gbp|dollars?)\b/iu,
+  /\b(?:i|we)(?:\s+will|['’]ll)\s+(?:send|deliver|ship|finish|complete|fix|handle|approve|pay|commit)\b/iu,
+  /(?:我会|我们会|我可以保证|我承诺|我来)(?:在|于|尽快|安排|处理|负责|跟进|发|完成|交付|确认|解决|搞定|回复|修复)/u,
   /\b(?:eta|eod|eow|cob|deadline|due\s+(?:by|on)|by\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|end\s+of|eod|eow|\d{1,2}[:.]\d{2}|\d{4}-\d{1,2}-\d{1,2}|q[1-4])|within\s+\d+\s*(?:min|mins|minute|minutes|hour|hours|hr|hrs|day|days|week|weeks)|i['’]?ll\s+(?:send|deliver|ship|finish|complete|fix|get\s+back|reply|handle|follow\s+up)|we\s+will\s+(?:deliver|ship|finish|complete|send|allocate|approve)|will\s+(?:deliver|ship|finish|complete|send)\s+(?:by|before|today|tomorrow))\b/iu,
-  /(?:今天|今晚|明[天晚早]|后天|本周[一二三四五六日末]?|下周[一二三四五六日末]?|月底|季度末|Q[1-4]|\d{1,2}点[半前]?|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{1,2}-\d{1,2}|周[一二三四五六日末])(?:[之以]?前|以内|内|完成|交付|上线|发给你|发你|给到|回复|搞定|确认)/u,
+  /(?:今天|今晚|明[天晚早]|后天|本周[一二三四五六日末]?|下周[一二三四五六日末]?|月底|季度末|Q[1-4]|\d{1,2}点[半前]?|\d{1,2}月\d{1,2}[日号]|\d{4}-\d{1,2}-\d{1,2}|周[一二三四五六日末])(?:[之以]?前|以内|内|(?:能否|能|可以)?(?:完成|交付|上线|发给你|发你|给到|回复|搞定|确认))/u,
   /(?:预计|预期|排期|死线|截止(?:时间|日期)?|交付时间|承诺|保证|答应|我来负责|我来跟进|算我的)/u,
   /\b(?:headcount|hc|budget|allocate\s+(?:headcount|budget|resources?|engineers?)|approve\s+budget|funding|man-?days?|person-?days?)\b/iu,
   /(?:预算|拨款|审批预算|增加(?:人力|HC|hc|编制|名额|预算|资源)|调拨(?:资源|人力)|承诺(?:资源|预算|人力|HC|hc)|投入\s*\d+\s*(?:人|个人力|人天|人月|万|元))/u,
+  // Loans, advances and amounts without a currency word, and promises phrased without a deadline keyword.
+  /(?:借(?:我|你|给)?(?:点|些)?钱|借(?:我|你|给)\s*[\d二两三四五六七八九十百千万]|把钱|垫付|垫钱|打钱|\d[\d,.]*\s*块|(?:[二两三四五六七八九十百千万]|一[十百千万])[一二两三四五六七八九十百千万]*\s*(?:块|元)|包在我身上|(?:今天|今晚|明[天晚早]|后天|周[一二三四五六日末])[^，。？！?!,.]{0,6}前)/u,
+  /\b(?:(?:i|we)(?:['’]ll|\s+will)\b[^.?!]{0,40}\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)|lend|loan|borrow|bucks|wire|i\s+promise|promised|guarantee[ds]?|count\s+on\s+(?:me|us|you)|sign(?:ed|ing)?\s+(?:the\s+)?(?:\S+\s+){0,2}(?:contract|deal|agreement|renewal|po)|before\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eod|end\s+of))\b/iu,
 ]
 
-const MENTION_ALL_PATTERN = /(?:^|\s)@(?:all\b|所有人)/iu
+const MENTION_ALL_PATTERN = /(?:@(?:all\b|channel\b|here\b|everyone\b|所有人|全体成员)|<!(?:channel|here|everyone)>)/iu
+const SENSITIVE_TEXT = /(?:机密|保密|敏感(?:信息|数据)|验证码|银行卡号|卡号|身份证|社保号|病历|病情|确诊|住址|密码|密钥|\b\d{3}-\d{2}-\d{4}\b|\b(?:confidential|sensitive (?:information|data)|password|passcode|api[_ -]?key|private[_ -]?key|one[- ]time code|social security|ssn|credit card|card number|medical record|diagnosed with|home address)\b)/iu
+
+/** A 13–19 digit run that passes the Luhn check, so order numbers and timestamps do not count as cards. */
+function hasCardNumber(text: string): boolean {
+  for (const [run] of text.matchAll(/\d(?:[ -]?\d){12,18}/gu)) {
+    const digits = run.replace(/\D/gu, '')
+    let sum = 0
+    for (let i = 0; i < digits.length; i++) {
+      let d = Number(digits[digits.length - 1 - i])
+      if (i % 2 === 1) d = d * 2 > 9 ? d * 2 - 9 : d * 2
+      sum += d
+    }
+    if (sum % 10 === 0) return true
+  }
+  return false
+}
+
+/** Fold full-width and compatibility forms and drop zero-width and other format characters before matching. */
+function matchable(text: string): string {
+  return text.normalize('NFKC').replace(/\p{Cf}/gu, '')
+}
 
 export function extractOpText(op: OutboundOp | undefined): string {
   if (!op) return ''
@@ -250,7 +286,10 @@ export function extractDomainIntentText(domainIntent: DomainActionIntent | undef
 }
 
 export function deriveActionOp(action: ActionIntent): OutboundOp {
-  const summary = extractDomainIntentText(action.domainIntent).trim()
+  const input = action.payload.action
+  const typed = action.channel === 'computer.use' && action.kind === 'computer.type' &&
+    input && typeof input === 'object' && 'text' in input && typeof input.text === 'string' ? input.text : ''
+  const summary = typed || extractDomainIntentText(action.domainIntent).trim()
     || [action.payload.summary, action.payload.title, action.payload.startIso, action.payload.endIso].filter(v => typeof v === 'string').join(' ')
     || `[${action.kind}] ${action.target}`
   const digest = createHash('sha256').update(canonicalJson(action)).digest('hex')
@@ -294,8 +333,9 @@ export function actionKindFromDomainIntent(domainIntent: DomainActionIntent): Ou
 
 export function detectCommitmentCues(text: string): string[] {
   const cues: string[] = []
+  const plain = matchable(text)
   for (const pattern of COMMITMENT_PATTERNS) {
-    const match = pattern.exec(text)
+    const match = pattern.exec(plain)
     if (match?.[0]) cues.push(match[0].trim())
   }
   return [...new Set(cues)]
@@ -303,6 +343,11 @@ export function detectCommitmentCues(text: string): string[] {
 
 export function hasMentionAllCue(text: string): boolean {
   return MENTION_ALL_PATTERN.test(text)
+}
+
+function hasSensitiveText(text: string): boolean {
+  const plain = matchable(text)
+  return SENSITIVE_TEXT.test(plain) || hasCardNumber(plain) || detectL4OrSecretLeak(text).leaked
 }
 
 export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
@@ -315,10 +360,19 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
       sensitiveRefs.add(item.ref)
     }
   }
+  const text = input.text ?? (extractOpText(input.op) || extractDomainIntentText(input.domainIntent))
+  const commitmentCues = detectCommitmentCues(text)
+  if (text && hasSensitiveText(text)) sensitiveRefs.add(input.target)
+  for (const message of input.inbound ?? []) {
+    if (hasSensitiveText(message.text)) sensitiveRefs.add(message.id)
+    if (detectCommitmentCues(message.text).length) commitmentCues.push(message.id)
+  }
   if (sensitiveRefs.size > 0) {
     hits.push({
       code: 'sensitive_disclosure',
-      reason: 'Draft uses l4 or unknown sensitivity provenance outside its source conversation',
+      reason: input.inbound?.length
+        ? 'Reply or incoming message involves sensitive content'
+        : 'Draft contains sensitive content or uses restricted evidence outside its source conversation',
       refs: [...sensitiveRefs].sort(),
     })
   }
@@ -358,16 +412,14 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
     })
   }
 
-  const text = input.text ?? (extractOpText(input.op) || extractDomainIntentText(input.domainIntent))
-  if (text.length > 0) {
-    const commitmentCues = detectCommitmentCues(text)
-    if (commitmentCues.length > 0) {
-      hits.push({
-        code: 'commitment',
-        reason: 'Draft contains ETA, deadline, date promise, or resource/headcount/budget commitment',
-        refs: commitmentCues,
-      })
-    }
+  if (commitmentCues.length > 0) {
+    hits.push({
+      code: 'commitment',
+      reason: input.inbound?.length
+        ? 'Reply or incoming message involves a commitment, deadline, money or resource allocation'
+        : 'Draft contains a commitment, deadline, monetary amount or resource allocation',
+      refs: commitmentCues,
+    })
   }
 
   const largeAudienceRefs = new Set<string>()

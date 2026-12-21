@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import type { ChatModelPort } from '../ports.ts'
-import type { ModelPort } from '../ports.ts'
+import type { ChatModelPort, ModelPort } from '../ports.ts'
+import { ownerChoice } from './owner-decision.ts'
 import {
   collectChiefHostFacts,
   hasIndependentVerificationReceipt,
@@ -35,10 +35,14 @@ export {
   type ChiefHostFacts,
 }
 
-export type ChiefExecutionMode =
-  | 'fast_path'
-  | 'parallel_readonly_swarm'
-  | 'generator_verifier_dag'
+const executionMode = z.enum(['fast_path', 'parallel_readonly_swarm', 'generator_verifier_dag'])
+export type ChiefExecutionMode = z.infer<typeof executionMode>
+
+const modeCriteria = {
+  fast_path: 'Direct Q&A, a single-source lookup or a local draft.',
+  parallel_readonly_swarm: 'Read-only multi-source research, comparison or broad synthesis.',
+  generator_verifier_dag: 'Code edits, external or production changes, or a deliverable requiring independent verification.',
+} satisfies Record<ChiefExecutionMode, string>
 
 export interface ChiefIntentInput {
   question: string
@@ -49,15 +53,21 @@ export interface ChiefIntentInput {
   toolNames?: readonly string[]
 }
 
-export interface ChiefIntentClassification {
+interface RoutingHint {
   mode: ChiefExecutionMode
-  confidence: number
   reason: string
   signals: string[]
   requiresVerification: boolean
   suggestedSubagentCount: number
   verifierRole?: string
 }
+
+// The local scheduler's existing cost heuristic is not a model probability.
+// A label-only decision never reports confidence, including on failure.
+type LocalPlan = RoutingHint & { status: 'planned'; confidence: number }
+export type ChiefIntentClassification = LocalPlan
+  | (RoutingHint & { status: 'answered'; confidence: null })
+  | (RoutingHint & { status: 'unavailable'; confidence: null; mode: 'fast_path' })
 
 export interface RecommendedHarnessPlan {
   mode: ChiefExecutionMode
@@ -198,15 +208,7 @@ function matchesQuickLocalDraft(lower: string): boolean {
   return false
 }
 
-const triageIntentSchema = z.object({
-  mode: z.enum(['fast_path', 'parallel_readonly_swarm', 'generator_verifier_dag']),
-  confidence: z.number().min(0).max(1),
-  reason: z.string().min(1).max(240),
-  requiresVerification: z.boolean(),
-  suggestedSubagentCount: z.number().int().min(0).max(6),
-})
-
-export function classifyChiefIntent(input: ChiefIntentInput): ChiefIntentClassification {
+export function classifyChiefIntent(input: ChiefIntentInput): LocalPlan {
   const q = input.question.trim()
   const lower = q.toLowerCase()
   const signals: string[] = []
@@ -302,7 +304,7 @@ export function classifyChiefIntent(input: ChiefIntentInput): ChiefIntentClassif
       ? (hasCode && hasHighStakes ? 0.94 : 0.88)
       : 0.78
     return {
-      mode: 'generator_verifier_dag',
+      status: 'planned', mode: 'generator_verifier_dag',
       confidence,
       reason:
         'Goal involves state mutation, code changes, or high-stakes deliverables; Host HOST_FACTS gate enforces independent verification.',
@@ -315,7 +317,7 @@ export function classifyChiefIntent(input: ChiefIntentInput): ChiefIntentClassif
 
   if (hasParallelResearch && (!isSimpleFastPrefix || containsAnyPhrase(lower, PARALLEL_SWARM_PHRASES))) {
     return {
-      mode: 'parallel_readonly_swarm',
+      status: 'planned', mode: 'parallel_readonly_swarm',
       confidence: input.hasMultiSourceResearch ? 0.92 : 0.82,
       reason: 'Read-only comparative or multi-source synthesis benefits from parallel read-only subagent workers.',
       signals,
@@ -328,7 +330,7 @@ export function classifyChiefIntent(input: ChiefIntentInput): ChiefIntentClassif
   if (signals.length === 0) signals.push('single_turn_lookup_or_qa')
   const hasAmbiguousWriteEcho = isReadonlyInspectionFrame && (hasWriteLexicon || hasDagScope)
   return {
-    mode: 'fast_path',
+    status: 'planned', mode: 'fast_path',
     confidence: hasAmbiguousWriteEcho
       ? 0.76
       : isAnalyticalQuestion
@@ -348,7 +350,7 @@ export function classifyChiefIntent(input: ChiefIntentInput): ChiefIntentClassif
 }
 
 export class IntentRouter {
-  classify(input: ChiefIntentInput): ChiefIntentClassification {
+  classify(input: ChiefIntentInput): LocalPlan {
     return classifyChiefIntent(input)
   }
 
@@ -359,6 +361,8 @@ export class IntentRouter {
       sensitivity?: SensitivityLevel
       firstParty?: boolean
       timeoutMs?: number
+      session?: string
+      signal?: AbortSignal
     } = {},
   ): Promise<ChiefIntentClassification> {
     const det = classifyChiefIntent(input)
@@ -367,86 +371,35 @@ export class IntentRouter {
       input.hasCodeEditIntent === true ||
       input.hasOutboundIntent === true ||
       input.hasMultiSourceResearch === true
-    if (
-      !opts.triageModel ||
-      hasExplicitOverride ||
-      det.confidence >= 0.86 ||
-      estimateSemanticQueryUnits(q) < 15 ||
-      (opts.sensitivity === 'l4' && opts.firstParty !== true)
-    ) {
+    if (!opts.triageModel || hasExplicitOverride || det.confidence >= 0.86 || estimateSemanticQueryUnits(q) < 15) {
       return det
     }
 
-    const timeoutMs = Math.max(400, Math.min(5_000, opts.timeoutMs ?? 2_500))
-    const instructions = [
-      'Provide a non-locking execution hint for the single-loop Chief agent:',
-      '- "fast_path": direct Q&A, single-source lookup, or quick local draft.',
-      '- "parallel_readonly_swarm": read-only multi-source research, comparison, or broad synthesis.',
-      '- "generator_verifier_dag": code edits, refactoring, external/prod mutations, or high-stakes deliverables needing independent verification.',
-      'Return strict JSON: {"mode":..., "confidence":0..1, "reason":..., "requiresVerification":boolean, "suggestedSubagentCount":0..6}.',
-    ].join('\n')
-
-    try {
-      const model = opts.triageModel
-      const effectiveSens = opts.sensitivity ?? 'normal'
-      const parsed = await Promise.race<z.infer<typeof triageIntentSchema> | null>([
-        (async () => {
-          if ('generate' in model && typeof model.generate === 'function') {
-            return await model.generate({
-              purpose: 'classify',
-              promptVersion: 'intent-router-v3-single-loop',
-              sensitivity: effectiveSens,
-              instructions,
-              context: q.slice(0, 1_200),
-              schemaName: 'ChiefIntentClassification',
-              output: triageIntentSchema,
-            })
-          }
-          if ('turn' in model && typeof model.turn === 'function') {
-            const resp = await model.turn({
-              instructions,
-              messages: [{ role: 'user', content: q.slice(0, 1_200) }],
-              tools: [],
-              sensitivity: effectiveSens,
-              timeoutMs,
-            })
-            const firstBrace = resp.text.indexOf('{')
-            const lastBrace = resp.text.lastIndexOf('}')
-            if (firstBrace === -1 || lastBrace <= firstBrace) return null
-            const safe = triageIntentSchema.safeParse(JSON.parse(resp.text.slice(firstBrace, lastBrace + 1)))
-            return safe.success ? safe.data : null
-          }
-          return null
-        })(),
-        new Promise<null>((resolve) => {
-          const timer = setTimeout(() => resolve(null), timeoutMs)
-          timer.unref?.()
-        }),
-      ])
-      if (parsed && parsed.confidence >= 0.65) {
-        const requiresVerification =
-          parsed.mode === 'generator_verifier_dag' ? true : parsed.requiresVerification
-        return {
-          mode: parsed.mode,
-          confidence: parsed.confidence,
-          reason: parsed.reason,
-          signals: [...new Set([...det.signals, 'triage_semantic_classified'])],
-          requiresVerification,
-          suggestedSubagentCount:
-            parsed.mode === 'fast_path'
-              ? 0
-              : Math.max(
-                  2,
-                  parsed.suggestedSubagentCount ||
-                    (parsed.mode === 'generator_verifier_dag' ? 2 : 3),
-                ),
-          ...(requiresVerification ? { verifierRole: 'verifier' } : {}),
-        }
+    const decision = await ownerChoice({
+      key: 'mode', rubricVersion: 'chief-mode-v1', criteria: modeCriteria,
+      instructions: 'Select an execution hint only. The host determines tool access and verification.',
+      evidence: q.slice(0, 1_200), model: opts.triageModel,
+      sensitivity: opts.sensitivity ?? 'normal', firstParty: opts.firstParty === true,
+      timeoutMs: Math.max(400, Math.min(5_000, opts.timeoutMs ?? 2_500)),
+      session: opts.session, signal: opts.signal,
+    })
+    if (decision.status === 'unavailable') {
+      // Keep the original request in the main loop. This is a scheduling
+      // default, never a semantic answer or permission to skip verification.
+      return {
+        status: 'unavailable', mode: 'fast_path', confidence: null, reason: decision.reason,
+        signals: ['decision_unavailable'], requiresVerification: det.requiresVerification,
+        suggestedSubagentCount: 0,
       }
-    } catch {
-      // Graceful fallback to offline lexicon hint
     }
-    return det
+    const mode = executionMode.parse(decision.choice)
+    const requiresVerification = mode === 'generator_verifier_dag' || det.requiresVerification
+    return {
+      status: 'answered', mode, confidence: null, reason: modeCriteria[mode],
+      signals: ['triage_semantic_classified'], requiresVerification,
+      suggestedSubagentCount: mode === 'fast_path' ? 0 : mode === 'generator_verifier_dag' ? 2 : 3,
+      ...(requiresVerification ? { verifierRole: 'verifier' } : {}),
+    }
   }
 
   recommendHarnessPlan(classification: ChiefIntentClassification): RecommendedHarnessPlan {
@@ -466,7 +419,7 @@ export class IntentRouter {
         mode: 'parallel_readonly_swarm',
         shouldSpawn: true,
         spawnMode: 'n',
-        requiresVerification: false,
+        requiresVerification: classification.requiresVerification,
         workerRoles: ['researcher', 'analyst', 'kb_reader'].slice(
           0,
           Math.max(2, classification.suggestedSubagentCount),
@@ -478,16 +431,17 @@ export class IntentRouter {
       mode: 'fast_path',
       shouldSpawn: false,
       spawnMode: 'none',
-      requiresVerification: false,
+      requiresVerification: classification.requiresVerification,
       workerRoles: [],
       readOnlyWorkers: true,
     }
   }
 
   formatRoutingHint(classification: ChiefIntentClassification): string {
+    if (classification.status === 'unavailable') return ''
     return [
       `<orchestration_guidance hint="${classification.mode}">`,
-      'Single-Loop Orchestration: All tools remain unlocked.',
+      'Use only the tools and permissions granted by the host.',
       '- Direct 1-2 step lookups or local drafts: call read/KB/desk tools directly without spawning subagents.',
       '- Isolated subagent work: call `invoke_subagent` (and reuse its `sessionId` via `send_message` for follow-ups instead of cold-spawning).',
       '- Multi-source fan-out or generator->verifier loops: call `run_workflow` (`parallel` with fail-fast abort, or `pipeline` with stateful `handles` and `finish(outputSchema)`).',

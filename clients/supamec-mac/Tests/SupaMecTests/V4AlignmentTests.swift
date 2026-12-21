@@ -781,31 +781,31 @@ private func makeMockClient(port: Int) throws -> CoreClient {
 
 @MainActor
 @Test func m8RoutineStrictSchemaIntentCancelMcpCrudApprovalsAndProactiveTurn() async throws {
-  let root = try makeV4TempDir()
-  defer { try? FileManager.default.removeItem(at: root) }
-
   let port = 19986
-  let client = try makeMockClient(port: port)
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [V4MockCoreProtocol.self]
-  let store = SuperAgentStore(
-    rootDirectory: root,
-    autoProbe: false,
-    vaultStorage: InMemoryVaultStorage(),
-    coreBaseURL: URL(string: "http://127.0.0.1:\(port)")!,
-    bearerToken: "v4-token",
-    urlSessionConfiguration: cfg,
-    demoMode: false
-  )
-  let desk = DeskStore(client: client)
+  let context = try SessionFixtures.context(port: port, using: V4MockCoreProtocol.self)
+  let store = context.store
+  let desk = context.desk
 
   var mcpList: [[String: Any]] = [
     ["id": "github", "transport": "stdio", "command": "npx", "args": ["-y", "server-github"], "enabled": true, "connected": true, "toolCount": 4, "sensitivityCeiling": "normal", "requiresApproval": true],
   ]
-  var approvalsList: [[String: Any]] = [
-    ["approvalId": "appr_m8_1", "runId": "run_m8", "sessionId": "hs_m8", "toolName": "git_push", "reason": "Requires owner approval", "status": "pending"],
-    ["approvalId": "appr_m8_2", "runId": "run_m8", "sessionId": "hs_m8", "toolName": "read_doc", "reason": "Allow always candidate", "status": "pending", "scopeKey": "owner"],
+  let run: [String: Any] = [
+    "runId": "run_m8", "owner": "fixture", "title": "Review", "goal": "Review changes",
+    "state": "running", "maxDepth": 1, "maxChildren": 2, "outboxFrozen": false,
+    "budgetTokens": 256, "usedTokens": 0, "createdAt": 1, "updatedAt": 2,
   ]
+  let session: [String: Any] = [
+    "sessionId": "hs_m8", "runId": "run_m8", "agentSpecId": "spec_mr_rev", "kind": "worker",
+    "depth": 0, "runtimeId": "local:fixture", "model": "fixture", "providerCeiling": "normal",
+    "role": "reviewer", "workspaceMode": "inherit", "cwd": "/fixture", "sandboxTier": "seatbelt_ro",
+    "bootEpoch": "fixture", "taintTags": [], "maxSensitivity": "normal", "autonomy": "ask",
+    "budgetTokens": 256, "usedTokens": 0, "state": "waiting", "createdAt": 1, "updatedAt": 2,
+  ]
+  var approvalsList: [[String: Any]] = ["git_push", "read_doc"].enumerated().map { index, tool in
+    ["approvalId": "appr_m8_\(index + 1)", "runId": "run_m8", "sessionId": "hs_m8", "owner": "fixture",
+     "toolName": tool, "reason": "Requires owner approval", "args": [:], "source": "acp",
+     "status": "pending", "createdAt": index + 1]
+  }
 
   V4MockCoreProtocol.install(port: port) { method, path, _, json in
     switch (method, path) {
@@ -860,21 +860,30 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     case ("DELETE", "/api/mcp/servers/lark-docs"):
       mcpList.removeAll { ($0["id"] as? String) == "lark-docs" }
       return V4MockCoreProtocol.json(200, ["deleted": true])
+    case ("GET", "/api/sessions"):
+      return V4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief]])
+    case ("GET", "/api/harness/runs/run_m8"):
+      return V4MockCoreProtocol.json(200, [
+        "run": run, "sessions": [session], "board_messages": [], "shared_tasks": [], "tasks": [],
+      ])
     case ("GET", "/api/harness/approvals"):
       return V4MockCoreProtocol.json(200, ["approvals": approvalsList])
-    case ("POST", "/api/harness/approvals/appr_m8_1/resolve"):
-      approvalsList.removeAll { ($0["approvalId"] as? String) == "appr_m8_1" }
-      return V4MockCoreProtocol.json(200, ["ok": true])
-    case ("POST", "/api/harness/approvals/appr_m8_2/resolve"):
-      approvalsList.removeAll { ($0["approvalId"] as? String) == "appr_m8_2" }
-      return V4MockCoreProtocol.json(200, ["ok": true])
+    case ("POST", "/api/harness/approvals/appr_m8_1/resolve"),
+         ("POST", "/api/harness/approvals/appr_m8_2/resolve"):
+      let once = path.hasSuffix("/appr_m8_1/resolve")
+      let id = once ? "appr_m8_1" : "appr_m8_2"
+      approvalsList.removeAll { ($0["approvalId"] as? String) == id }
+      return V4MockCoreProtocol.json(200, [
+        "approvalId": id, "decision": once ? "approve_once" : "always_allow_rule",
+        "approved": true, "session": session,
+      ])
     case ("POST", "/api/voice/ingest"):
       return V4MockCoreProtocol.json(200, ["result": ["slug": "voice-2026-12-07"]])
     case ("GET", "/api/events"):
       let sse = [
         "id: 101",
         "event: chief.proactive_turn",
-        #"data: {"sessionId":"cs_1","runId":"run_m8","owner":"owner","answer":"SSE /api/events 主动提醒：MR!18 需要复核。","wakeups":1}"#,
+        #"data: {"sessionId":"cs_1","runId":"run_m8","owner":"fixture","answer":"SSE /api/events 主动提醒：MR!18 需要复核。","wakeups":1}"#,
         "",
         "id: 102",
         "event: harness.event",
@@ -942,11 +951,24 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   #expect(await store.policy.deleteMcpServer(id: "lark-docs"))
   #expect(!store.policy.mcpServers.contains { $0.id == "lark-docs" })
 
-  // 4) Pending Harness Approvals fetch + resolve (strict { decision, reason }, NO scopeKey)
+  await context.refresh()
+  let scope = NativeHarnessScope(context: context, connection: SessionConnection(context, owner: "fixture"),
+                                 target: .chief("chief"))
   await store.harness.fetchPendingApprovalsFromCore()
   #expect(store.harness.pendingApprovals.count == 2)
-  #expect(await store.harness.resolveHarnessApproval(approvalId: "appr_m8_1", decision: .approveOnce))
-  #expect(await store.harness.resolveHarnessApproval(approvalId: "appr_m8_2", decision: .alwaysAllowRule, reason: "owner_rule"))
+  let review = try await scope.load()
+  let once = try #require(review.approvals.first { $0.item.approvalId == "appr_m8_1" })
+  let always = try #require(review.approvals.first { $0.item.approvalId == "appr_m8_2" })
+  let action = NativeHarnessReview.Action.resolve(once, .init(decision: .approveOnce))
+  desk.privacyMasked = true
+  await #expect(throws: CoreError.identityChanged) { try await scope.perform(action) }
+  #expect(!V4MockCoreProtocol.calls(port: port).contains { $0.path.hasSuffix("/resolve") })
+  desk.privacyMasked = false
+  let firstResult = try await scope.perform(action)
+  #expect(firstResult == "rtui_approved_once")
+  #expect(store.harness.pendingApprovals.map(\.id) == ["appr_m8_2"])
+  let secondResult = try await scope.perform(.resolve(always, .init(decision: .alwaysAllowRule, reason: "owner_rule")))
+  #expect(secondResult == "rtui_always_allowed")
   #expect(store.harness.pendingApprovals.isEmpty)
   let resolve1 = try #require(V4MockCoreProtocol.calls(port: port).first { $0.path == "/api/harness/approvals/appr_m8_1/resolve" })
   #expect((resolve1.bodyJSON?["decision"] as? String) == "approve_once")
@@ -985,12 +1007,18 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   #expect(store.chief.proactiveTurns.first?.id == "pt_1")
   #expect(store.chief.proactiveTurns.first?.text.contains("MR!17") == true)
 
-  desk.handleChiefSSEEvent(
-    eventName: "chief.proactive_turn",
-    dataString: #"{"turnId":"pt_2","text":"小林回复了新版报表链接，请核对。","stream":"feishu"}"#
-  )
-  #expect(desk.overlay.chiefMessages.last?.id == "pt_2")
-  #expect(desk.chiefUnread == true)
+  store.chief.markRead()
+  #expect(!store.chief.unread)
+  let proactive = #"{"turnId":"pt_2","text":"小林回复了新版报表链接，请核对。","stream":"feishu"}"#
+  desk.handleChiefSSEEvent(eventName: "chief.proactive_turn", dataString: proactive)
+  #expect(store.chief.messages.last?.id == "pt_2")
+  #expect(store.chief.messages.last?.ref == "feishu")
+  #expect(store.chief.proactiveTurns.first?.id == "pt_2")
+  #expect(store.chief.unread)
+  store.chief.markRead()
+  desk.handleChiefSSEEvent(eventName: "chief.proactive_turn", dataString: proactive)
+  #expect(store.chief.messages.filter { $0.id == "pt_2" }.count == 1)
+  #expect(!store.chief.unread)
 
   // 6) AgentSpec enabled parity + mcpServers / triggers parsing & formatting + normalizedAutonomy mapping
   let decodedDisabled = try JSONDecoder().decode(

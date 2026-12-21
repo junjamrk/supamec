@@ -129,13 +129,17 @@ public struct PluginStatus: Codable, Hashable, Sendable {
 
 extension PluginStatus {
   public enum Trust: CoreStringEnum {
-    case trusted
-    case untrusted
+    case data
+    case declarative
+    case sandboxedUi
+    case trustedWorker
     case undocumented(String)
 
     public static let wireValues: [(Trust, String)] = [
-      (.trusted, "trusted"),
-      (.untrusted, "untrusted"),
+      (.data, "data"),
+      (.declarative, "declarative"),
+      (.sandboxedUi, "sandboxed-ui"),
+      (.trustedWorker, "trusted-worker"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }

@@ -1,9 +1,11 @@
+import { isScopedPage } from '../scope.ts'
+import { countBacklinks, pageBoost } from './fusion.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AnchorIndex } from '../anchors.ts'
 import type { Store } from '../../storage/store.ts'
 import { DualBrainKB, normalizePageSlug } from '../dual-brain.ts'
 import type { PageIndex } from './page-index.ts'
-import type { IndexedPersonEntry } from '../people-index.ts'
+import type { IndexedPersonEntry } from '../../pack-ports.ts'
 import { canAccessBrainSensitivity, trustWeight, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
 import type { WeKnoraSidecarPlugin } from '../weknora-plugin.ts'
 import type { MemoryAttributionLedger } from './attribution.ts'
@@ -61,6 +63,8 @@ function createFastLaneContext(params: BrainFastRetrievalLaneParams) {
     } catch {
       return null
     }
+    if (isScopedPage(slug)) return null
+    if (slug.startsWith('people/') && (isExternal || !matchedPeople.some(person => person.pageSlug === slug))) return null
     const existing = pageAccMap.get(slug)
     if (existing) return existing
     const cachedEntry = pageCache.getOrLoad({ brain, rawSlug: slug, repoDir, adapterDb })
@@ -79,6 +83,7 @@ function createFastLaneContext(params: BrainFastRetrievalLaneParams) {
     }
     const acc: PageCandidateAcc = {
       brain, slug, title: parsed.title, sectionTitle: parsed.title,
+      compiled: Boolean(parsed.compiledTruth && parsed.compiledTruth !== '_No compiled truth yet._'),
       sectionContent: parsed.compiledTruth || parsed.timeline || parsed.title,
       sourceRef: parsed.sourceRef, trustTag: parsed.trustTag, sensitivity: parsed.sensitivity,
       updatedAt: parsed.updatedAt, wikilinks: parsed.wikilinks, rrfScore: 0, bestSectionScore: 0, stages: new Set(),
@@ -149,6 +154,7 @@ function finalizeFastLaneWithFts(
     }
     if (nav.score > acc.bestSectionScore) {
       acc.bestSectionScore = nav.score
+      if (/timeline/iu.test(nav.sectionTitle)) acc.compiled = false
       acc.sectionTitle = nav.sectionTitle
       acc.sectionContent = nav.sectionContent
     }
@@ -173,6 +179,7 @@ function finalizeFastLaneWithFts(
     seeds: topSeeds, matchedPeople, claimHits, pprExpandedSeeds, ensurePageAcc,
   })
 
+  if (adapterDb) countBacklinks(adapterDb, pageAccMap)
   return { brain, adapterDb, pageAccMap, pprExpandedSeeds, ensurePageAcc, pprMs }
 }
 
@@ -324,7 +331,7 @@ export function scoreAndFinalizeRetrievedSections(params: {
       const tWeight = trustWeight(acc.trustTag)
       const dFactor = gentlePageDecayFactor(acc.updatedAt, nowMs)
       const relMult = reliabilities.get(`${acc.brain}:${acc.slug}`)?.multiplier ?? 1
-      const finalScore = Number((acc.rrfScore * relMult * tWeight * dFactor).toFixed(6))
+      const finalScore = Number((acc.rrfScore * pageBoost(acc) * relMult * tWeight * dFactor).toFixed(6))
       return {
         brain: acc.brain,
         slug: acc.slug,

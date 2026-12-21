@@ -269,6 +269,7 @@ export async function reflectWithModelToDeltas(opts: {
   let response: Awaited<ReturnType<ChatModelPort['turn']>>
   try {
     response = await opts.modelPort.turn({
+      usageContext: { origin: 'reading', stage: 'digest', purpose: 'nightly' },
       instructions,
       messages: [{ role: 'user', content: `Reflect and emit atomic ACE deltas:\n${payload}` }],
       tools: [],

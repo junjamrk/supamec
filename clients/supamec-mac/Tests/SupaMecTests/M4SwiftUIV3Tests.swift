@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Testing
 @testable import SupaMecClient
 import SupaMecAPI
@@ -20,9 +21,9 @@ private final class M4MockCoreProtocol: URLProtocol, @unchecked Sendable {
 
   private static let lock = NSLock()
   private static var callsByPort: [Int: [RecordedCall]] = [:]
-  private static var handlers: [Int: (String, String, String?, [String: Any]?) -> MockReply] = [:]
+  private static var handlers: [Int: (String, String, String?, [String: Any]?) throws -> MockReply] = [:]
 
-  static func install(port: Int, handler: @escaping (String, String, String?, [String: Any]?) -> MockReply) {
+  static func install(port: Int, handler: @escaping (String, String, String?, [String: Any]?) throws -> MockReply) {
     lock.withLock {
       callsByPort[port] = []
       handlers[port] = handler
@@ -72,7 +73,13 @@ private final class M4MockCoreProtocol: URLProtocol, @unchecked Sendable {
     }
 
     let handler = Self.lock.withLock { Self.handlers[port] }
-    let reply = handler?(method, url.path, url.query, json) ?? Self.json(404, ["error": "not found"])
+    let reply: MockReply
+    do {
+      reply = try handler?(method, url.path, url.query, json) ?? Self.json(404, ["error": "not found"])
+    } catch {
+      client?.urlProtocol(self, didFailWithError: error)
+      return
+    }
     let resp = HTTPURLResponse(
       url: url,
       statusCode: reply.status,
@@ -139,72 +146,133 @@ private func makeM4TempDir() throws -> URL {
 }
 
 @MainActor
-@Test func chiefAskSendsL4SensitivityRequestIdSessionIdStreamsSSEAndSurfacesOfflineError() async throws {
+@Test func chiefMainConversationStreamsAndReconcilesOnlyItsOwnTurns() async throws {
   let port = 29451
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [M4MockCoreProtocol.self]
-  let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
-  let desk = DeskStore(client: client, inbox: nil)
-
-  var failChief = false
-  M4MockCoreProtocol.install(port: port) { method, path, _, _ in
-    if method == "GET" && path == "/api/health" {
-      return M4MockCoreProtocol.json(200, ["ok": true])
+  let question = "核对 MR!17"
+  let answer = "已核对 MR!17 状态。"
+  M4MockCoreProtocol.install(port: port) { method, path, _, body in
+    if method == "GET" && path == "/api/sessions" {
+      return M4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief]])
     }
-    if method == "POST" && path == "/api/chief/ask" {
-      if failChief {
+    if method == "POST" && path == "/api/chief/ask", let id = body?["requestId"] as? String {
+      if body?["question"] as? String == "offline" { throw URLError(.notConnectedToInternet) }
+      if body?["question"] as? String == "interrupted" {
         return M4MockCoreProtocol.json(503, ["error": "core_unavailable"])
       }
-      return M4MockCoreProtocol.sse(
-        """
+      let result = SessionFixtures.chiefAnswer(answer, requestID: id)
+      let done = try JSONSerialization.data(withJSONObject: ["type": "done", "result": result])
+      return M4MockCoreProtocol.sse("""
         event: text_delta
-        data: {"type":"text_delta","text":"已核对 "}
+        data: {"type":"text_delta","delta":"已核对 "}
 
         event: text_delta
-        data: {"type":"text_delta","text":"MR!17 状态。"}
+        data: {"type":"text_delta","delta":"MR!17 状态。"}
 
         event: done
-        data: {"type":"done","result":{"answer":"已核对 MR!17 状态。"},"model":"claude-sonnet"}
+        data: \(String(decoding: done, as: UTF8.self))
 
-        """
-      )
+
+        """)
     }
-    if method == "GET" && path == "/api/desk" {
-      return M4MockCoreProtocol.json(200, ["pending_me": [], "waiting_other": [], "brief": [], "suppressed_count": 0])
+    if method == "GET" && path == "/api/sessions/chief",
+       let first = M4MockCoreProtocol.calls(port: port).first(where: { $0.path == "/api/chief/ask" }),
+       let id = first.bodyJSON?["requestId"] as? String {
+      let messages: [[String: Any]] = [
+        ["id": id + ":user", "stream": "chief", "author": "fixture", "name": "Owner",
+         "text": question, "isSelf": true, "at": 1],
+        ["id": id + ":assistant", "stream": "chief", "author": "chief-spec", "name": "Chief",
+         "text": answer, "isSelf": false, "at": 2, "reference": "desk/summary"],
+      ]
+      return M4MockCoreProtocol.json(200, [
+        "session": SessionFixtures.chief, "results": [], "related": [], "messages": messages,
+      ])
     }
-    if method == "GET" && path == "/api/memory/status" {
-      return M4MockCoreProtocol.json(200, ["paused": false, "dreamRuns": []])
-    }
-    if method == "GET" && path == "/api/mutes" { return M4MockCoreProtocol.json(200, ["items": []]) }
-    if method == "GET" && path == "/api/memory" { return M4MockCoreProtocol.json(200, ["items": []]) }
-    if method == "GET" && path == "/api/digest/latest" { return M4MockCoreProtocol.json(404, ["error": "none"]) }
-    return M4MockCoreProtocol.json(404, ["error": "unexpected"])
+    return M4MockCoreProtocol.json(404, ["error": "not found"])
   }
 
-  desk.ownerSensitivityL4 = true
-  await desk.sendChiefMessage("帮我核对 L4 私密上下文中的 MR!17")
+  let context = try SessionFixtures.context(port: port, using: M4MockCoreProtocol.self)
+  await context.refresh()
+  let chief = try #require(context.navigation.current)
+  let input = context.navigation.chiefDraft(context, session: chief)
+  let desk = context.desk
+  var streamed: [String] = []
+  let subscription = input.$local.sink { messages in
+    if let last = messages.last, !last.own { streamed.append(last.text) }
+  }
+  defer { subscription.cancel() }
 
-  let chiefCalls = M4MockCoreProtocol.calls(port: port).filter { $0.method == "POST" && $0.path == "/api/chief/ask" }
-  #expect(chiefCalls.count == 1)
-  let body1 = try #require(chiefCalls[0].bodyJSON)
-  #expect((body1["sensitivity"] as? String) == "l4")
-  #expect(UUID(uuidString: (body1["requestId"] as? String) ?? "") != nil)
-  #expect(UUID(uuidString: (body1["sessionId"] as? String) ?? "") != nil)
-  #expect((body1["sessionId"] as? String) == desk.chiefSessionId)
-  #expect(desk.overlay.chiefMessages.last?.text == "已核对 MR!17 状态。")
-  #expect(desk.overlay.chiefMessages.last?.isOfflineError == false)
+  try #require(desk.sendChiefMessage(question, input: input, in: context))
+  #expect(!desk.sendChiefMessage("duplicate", input: input, in: context))
+  try await SessionFixtures.waitUntil { !input.thinking }
+  let calls = M4MockCoreProtocol.calls(port: port).filter { $0.method == "POST" && $0.path == "/api/chief/ask" }
+  #expect(calls.count == 1)
+  let body = try #require(calls.first?.bodyJSON)
+  #expect(Set(body.keys) == ["question", "mainConversation", "requestId", "stream"])
+  #expect(body["question"] as? String == question)
+  #expect(body["mainConversation"] as? Bool == true && body["stream"] as? Bool == true)
+  let id = try #require(body["requestId"] as? String)
+  #expect(UUID(uuidString: id) != nil)
+  #expect(streamed.contains("已核对 ") && streamed.last == answer)
+  #expect(input.history.map(\.id) == [id + ":user", id + ":assistant"])
+  #expect(input.local.isEmpty && input.loadFailure == nil)
+  #expect(input.messages.map(\.text) == [question, answer])
+  #expect(input.messages.last?.isOfflineError == false && desk.chiefOfflineError == nil)
 
-  // Toggling privacy drops sensitivity to normal
-  desk.ownerSensitivityL4 = false
-  failChief = true
-  await desk.sendChiefMessage("codex 测试")
+  try #require(desk.sendChiefMessage("interrupted", input: input, in: context))
+  try await SessionFixtures.waitUntil { !input.thinking }
+  #expect(desk.chiefOfflineError == sessionText("macDeskStreamError"))
+  #expect(input.messages.last?.text == desk.chiefOfflineError)
+  #expect(input.messages.last?.isOfflineError == false)
 
-  let chiefCalls2 = M4MockCoreProtocol.calls(port: port).filter { $0.method == "POST" && $0.path == "/api/chief/ask" }
-  #expect(chiefCalls2.count == 2)
-  #expect((chiefCalls2[1].bodyJSON?["sensitivity"] as? String) == "normal")
-  // Offline error is explicitly surfaced (NO silent keyword-matching mock fallback!)
-  #expect(desk.chiefOfflineError != nil)
-  #expect(desk.overlay.chiefMessages.last?.isOfflineError == true)
+  try #require(desk.sendChiefMessage("offline", input: input, in: context))
+  try await SessionFixtures.waitUntil { !input.thinking }
+  #expect(desk.chiefOfflineError == sessionText("macDeskCoreOffline"))
+  #expect(input.messages.last?.text == desk.chiefOfflineError)
+  #expect(input.messages.last?.isOfflineError == true)
+  let asks = M4MockCoreProtocol.calls(port: port).filter { $0.path == "/api/chief/ask" }
+  #expect(asks.count == 3)
+  #expect(Set(asks.compactMap { $0.bodyJSON?["requestId"] as? String }).count == 3)
+  #expect(asks.allSatisfy { $0.bodyJSON?["history"] == nil && $0.bodyJSON?["sessionId"] == nil })
+
+  desk.privacyMasked = true
+  #expect(!desk.sendChiefMessage("hidden", input: input, in: context))
+  desk.privacyMasked = false
+  #expect(!desk.sendChiefMessage("stale", input: input, in: context))
+  let fresh = context.navigation.chiefDraft(context, session: chief)
+  #expect(fresh !== input && fresh.messages.isEmpty)
+}
+
+@MainActor
+@Test func chiefRejectsMismatchedResponsesAndClearsDraftOnForeignHistory() async throws {
+  let port = 29498
+  M4MockCoreProtocol.install(port: port) { method, path, _, _ in
+    switch (method, path) {
+    case ("GET", "/api/sessions"):
+      return M4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief]])
+    case ("POST", "/api/chief/ask"):
+      return M4MockCoreProtocol.json(200, SessionFixtures.chiefAnswer("Unrelated reply", requestID: "other"))
+    case ("GET", "/api/sessions/chief"):
+      let reads = M4MockCoreProtocol.calls(port: port).filter { $0.path == path }.count
+      var session = SessionFixtures.chief
+      if reads > 1 { session["owner"] = "other" }
+      return M4MockCoreProtocol.json(200, ["session": session, "messages": [], "results": [], "related": []])
+    default:
+      return M4MockCoreProtocol.json(404, ["error": "not found"])
+    }
+  }
+  let context = try SessionFixtures.context(port: port, using: M4MockCoreProtocol.self)
+  await context.refresh()
+  let chief = try #require(context.navigation.current)
+  let input = context.navigation.chiefDraft(context, session: chief)
+  try #require(context.desk.sendChiefMessage("Check status", input: input, in: context))
+  try await SessionFixtures.waitUntil { !input.thinking }
+  #expect(input.messages.map(\.text) == ["Check status", sessionText("macDeskStreamError")])
+  #expect(input.loadFailure == nil)
+  input.text = "Private draft"
+  await context.desk.reloadChiefMessages(input, in: context)
+  #expect(input.accessDenied && input.text.isEmpty && input.messages.isEmpty)
+  #expect(!context.desk.sendChiefMessage("blocked", input: input, in: context))
+  #expect(M4MockCoreProtocol.calls(port: port).filter { $0.method == "POST" }.count == 1)
 }
 
 @MainActor
@@ -407,7 +475,17 @@ private func makeM4TempDir() throws -> URL {
 @MainActor
 @Test func outboundVisibleFunnelFeedbackChiefRewriteAndPresenceEndpoints() async throws {
   let port = 29453
-  M4MockCoreProtocol.install(port: port) { method, path, _, _ in
+  M4MockCoreProtocol.install(port: port) { method, path, _, body in
+    if method == "GET" && path == "/api/sessions" {
+      return M4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief]])
+    }
+    if method == "GET" && path == "/api/ledger" {
+      let item: [String: Any] = [
+        "id": "task", "owner": "fixture", "state": "pending_me", "actionVersion": "v1",
+        "systemOfRecord": "chat", "conclusion": "Review release", "history": [],
+      ]
+      return M4MockCoreProtocol.json(200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
+    }
     if method == "GET" && path == "/api/health" {
       return M4MockCoreProtocol.json(200, ["ok": true])
     }
@@ -420,8 +498,9 @@ private func makeM4TempDir() throws -> URL {
     if method == "POST" && path == "/api/presence" {
       return M4MockCoreProtocol.json(200, ["ok": true])
     }
-    if method == "POST" && path == "/api/chief/ask" {
-      return M4MockCoreProtocol.json(200, ["answer": "收到，我已核查并稍后同步结论。"])
+    if method == "POST" && path == "/api/chief/ask", let id = body?["requestId"] as? String {
+      let revised = body?["sensitivity"] as? String == "l4" ? "Private revision" : "Normal revision"
+      return M4MockCoreProtocol.json(200, SessionFixtures.chiefAnswer(revised, requestID: id))
     }
     if method == "POST" && path == "/api/learnings" {
       return M4MockCoreProtocol.json(200, ["ok": true])
@@ -438,14 +517,16 @@ private func makeM4TempDir() throws -> URL {
     return M4MockCoreProtocol.json(404, ["error": "unexpected"])
   }
 
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [M4MockCoreProtocol.self]
-  let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
-  let desk = DeskStore(client: client, inbox: nil)
-
-  // Present undo toast without appearing -> visible endpoint NOT called yet
+  let context = try SessionFixtures.context(port: port, using: M4MockCoreProtocol.self)
+  defer { context.reader.closeSessionWorkspace() }
+  await context.refresh()
+  context.navigation.showDesk()
+  let client = context.client
+  let desk = context.desk
+  await desk.refresh()
   desk.presentOutboundUndoToast(idempotencyKey: "ik_vis_1", text: "Auto 60s")
   let undo = try #require(desk.pendingUndo)
+  #expect(undo.idempotencyKey == "ik_vis_1" && undo.duration == 60)
   #expect(!M4MockCoreProtocol.calls(port: port).contains { $0.path == "/api/outbound/ik_vis_1/visible" })
 
   // Trigger visibility callback (same as DeskUndoToast.onAppear) -> reported once
@@ -457,6 +538,27 @@ private func makeM4TempDir() throws -> URL {
   }
   let visCalls = M4MockCoreProtocol.calls(port: port).filter { $0.path == "/api/outbound/ik_vis_1/visible" }
   #expect(visCalls.count == 1)
+  #expect(visCalls.first?.method == "POST")
+  desk.cancelUndo(runCancel: false)
+
+  let preference = "superagent.ownerSensitivityL4"
+  let saved = UserDefaults.standard.object(forKey: preference)
+  defer { UserDefaults.standard.set(saved, forKey: preference) }
+  for (sensitive, expected) in [(true, "Private revision"), (false, "Normal revision")] {
+    desk.ownerSensitivityL4 = sensitive
+    let episode = try #require(desk.selectedEpisode)
+    try #require(desk.rewriteDraftViaChief(episode: episode, instruction: "Make concise"))
+    try await SessionFixtures.waitUntil { desk.rewriteGeneration == nil }
+    #expect(desk.rewriteError == nil && desk.selectedEpisode?.plainDraftText == expected)
+    let call = try #require(M4MockCoreProtocol.calls(port: port).last { $0.path == "/api/chief/ask" })
+    let body = try #require(call.bodyJSON)
+    #expect(body["sensitivity"] as? String == (sensitive ? "l4" : "normal"))
+    #expect(body["mainConversation"] == nil && body["history"] == nil && body["sessionId"] == nil)
+    #expect(UUID(uuidString: body["requestId"] as? String ?? "") != nil)
+    let prompt = try #require(body["question"] as? String)
+    #expect(prompt.contains("Make concise") && prompt.contains(episode.plainDraftText))
+  }
+  #expect(M4MockCoreProtocol.calls(port: port).filter { $0.path == "/api/chief/ask" }.count == 2)
 
   // Funnel feedback
   #expect(await desk.sendFunnelFeedback(candidateId: "cand_1", action: "promote"))
@@ -473,91 +575,98 @@ private func makeM4TempDir() throws -> URL {
 }
 
 @MainActor
-@Test func submitOutboundAutoUndoTriggersUndoToastAndVisibleEndpoint() async throws {
+@Test func autoUndoIsBoundToTheVisibleSessionCardAndDraftVersion() async throws {
   let port = 29454
-  M4MockCoreProtocol.install(port: port) { method, path, _, _ in
-    if method == "GET" && path == "/api/health" {
-      return M4MockCoreProtocol.json(200, ["ok": true])
-    }
-    if method == "GET" && path == "/api/ledger" {
-      let item: [String: Any] = [
-        "id": "obl_auto_1",
-        "owner": "ref:channel/local/participant/owner",
-        "project": "proj_m4",
-        "entityKey": "ref:channel/local/conversation/room_auto",
-        "state": "pending_me",
-        "conclusion": "确认发布时间",
-        "systemOfRecord": "chat",
-        "history": [[
-          "state": "pending_me",
-          "occurredAt": "2026-12-04T01:00:00Z",
-          "reason": "对方询问发布时间。",
-          "evidence": [["kind": "event", "ref": "ref:channel/local/message/msg_1"]],
-        ]],
+  let stream = "ref:channel/local/conversation/room_auto"
+  let room: [String: Any] = [
+    "id": "room", "owner": "fixture", "scenario": "work", "kind": "person", "title": "Peer",
+    "surface": "builtin:conversation", "attention": "needs", "attentionCount": 1,
+    "canDeliver": true, "level": "auto_undo", "streams": [stream],
+    "pinned": false, "muted": false, "updatedAt": 1,
+  ]
+  let card: [String: Any] = [
+    "id": "auto-1", "version": 2, "level": "auto_undo", "channel": "needs", "messageId": "msg-1",
+    "state": "draft", "text": "Release update", "redLines": [], "createdAt": 1,
+    "undo": ["phase": "waiting", "remainingMs": 60_000, "visibleMs": 0],
+  ]
+  let decisionPath = "/api/sessions/room/deliveries/auto-1/decision"
+  M4MockCoreProtocol.install(port: port) { method, path, _, body in
+    switch (method, path) {
+    case ("GET", "/api/sessions"):
+      return M4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief, room]])
+    case ("GET", "/api/stop"):
+      return M4MockCoreProtocol.json(200, ["owner": "fixture", "stopped": false, "on": false, "updatedAt": 1])
+    case ("GET", "/api/sessions/room"):
+      let message: [String: Any] = [
+        "id": "msg-1", "stream": stream, "author": "peer", "name": "Peer",
+        "text": "Ready?", "isSelf": false, "at": 1,
       ]
-      return M4MockCoreProtocol.json(200, [
-        "pending_me": [item],
-        "waiting_other": [],
-        "done_today": [],
-        "life": [],
-      ])
+      var detail: [String: Any] = ["session": room, "messages": [message], "related": [], "results": []]
+      let rejected = M4MockCoreProtocol.calls(port: port).contains {
+        $0.path == decisionPath && $0.bodyJSON?["decision"] as? String == "reject"
+      }
+      if !rejected { detail["delivery"] = card }
+      return M4MockCoreProtocol.json(200, detail)
+    case ("POST", decisionPath):
+      var updated = card
+      if body?["decision"] as? String == "visible" {
+        updated["undo"] = ["phase": "counting", "remainingMs": 58_200, "visibleMs": 1_800]
+      } else if body?["decision"] as? String == "reject" {
+        updated["state"] = "denied"
+        updated["undo"] = nil
+      } else {
+        return M4MockCoreProtocol.json(400, ["error": "unexpected decision"])
+      }
+      return M4MockCoreProtocol.json(200, updated)
+    default:
+      return M4MockCoreProtocol.json(404, ["error": "unexpected"])
     }
-    if method == "GET" && path == "/api/obligations/obl_auto_1" {
-      return M4MockCoreProtocol.json(404, ["error": "none"])
-    }
-    if method == "GET" && path == "/api/obligations/obl_auto_1/rule" {
-      return M4MockCoreProtocol.json(404, ["error": "none"])
-    }
-    if method == "POST" && path == "/api/drafts" {
-      return M4MockCoreProtocol.json(201, [
-        "intent": [
-          "idempotencyKey": "ik_auto60_1",
-          "draftRevision": 1,
-          "state": "draft",
-          "redLines": [],
-          "autonomy": "auto_undo",
-        ],
-        "autonomy": "auto_undo",
-        "transportPlan": [
-          "level": "auto_undo",
-          "undoWindowMs": 60_000,
-        ],
-      ])
-    }
-    if method == "POST" && path == "/api/outbound/ik_auto60_1/visible" {
-      return M4MockCoreProtocol.json(200, ["ok": true, "visibleAt": 1700000000000])
-    }
-    if method == "GET" && path == "/api/desk" {
-      return M4MockCoreProtocol.json(200, ["pending_me": [], "waiting_other": [], "brief": [], "suppressed_count": 0])
-    }
-    if method == "GET" && path == "/api/memory/status" {
-      return M4MockCoreProtocol.json(200, ["paused": false, "dreamRuns": []])
-    }
-    if method == "GET" && path == "/api/mutes" { return M4MockCoreProtocol.json(200, ["items": []]) }
-    if method == "GET" && path == "/api/memory" { return M4MockCoreProtocol.json(200, ["items": []]) }
-    if method == "GET" && path == "/api/digest/latest" { return M4MockCoreProtocol.json(404, ["error": "none"]) }
-    return M4MockCoreProtocol.json(404, ["error": "unexpected \(method) \(path)"])
   }
 
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [M4MockCoreProtocol.self]
-  let client = try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-m4", configuration: cfg)
-  let desk = DeskStore(client: client, inbox: nil)
+  let context = try SessionFixtures.context(port: port, using: M4MockCoreProtocol.self)
+  await context.refresh()
+  context.navigation.open("room")
+  await context.desk.refreshFrozenState()
+  let row = try #require(context.navigation.current)
+  let model = NativeRoomModel(context: context, session: row)
+  _ = NSApplication.shared
+  let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+                        styleMask: .borderless, backing: .buffered, defer: true)
+  defer { model.suspend(); window.orderOut(nil) }
+  model.visibility.host = window.contentView
+  model.load()
+  await model.operation?.value
+  let draft = try #require(model.detail?.delivery)
+  #expect(draft.id == "auto-1" && draft.undo?.remainingMs == 60_000)
+  #expect(draft.undo?.phase == .waiting && model.canSend)
+  model.tickUndo()
+  #expect(model.undoPaused && model.pulse == nil)
+  #expect(!M4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" })
 
-  await desk.refresh()
-  let ep = try #require(desk.episodes.first)
-  await desk.submitOutbound(for: ep)
+  let button = NativeRoomUndoButton.Coordinator(draft)
+  button.room = model
+  var changed = draft
+  changed.version += 1
+  #expect(!button.matches(changed))
+  changed = draft
+  changed.messageId = "later-message"
+  #expect(!button.matches(changed))
 
-  let undo = try #require(desk.pendingUndo)
-  #expect(undo.idempotencyKey == "ik_auto60_1")
-  #expect(undo.duration == 60)
-  // Simulate DeskUndoToast.onAppear
-  desk.reportOutboundVisibleIfNeeded(undo)
-  for _ in 0..<25 {
-    if M4MockCoreProtocol.calls(port: port).contains(where: { $0.path == "/api/outbound/ik_auto60_1/visible" }) { break }
-    try await Task.sleep(nanoseconds: 20_000_000)
-  }
-  #expect(M4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/outbound/ik_auto60_1/visible" })
+  let counting = try await context.client.send(CoreAPI.decideDelivery(
+    sessionId: row.id, deliveryId: draft.id, .init(decision: .visible, version: draft.version, continuousMs: 1800)
+  ))
+  #expect(counting.undo?.phase == .counting && counting.undo?.remainingMs == 58_200)
+  #expect(button.matches(counting))
+  model.updateCard(counting)
+  button.undo()
+  await model.operation?.value
+  try await SessionFixtures.waitUntil { !model.busy }
+  #expect(model.detail?.session.id == "room" && model.detail?.delivery == nil)
+  let posts = M4MockCoreProtocol.calls(port: port).filter { $0.method == "POST" }
+  try #require(posts.map(\.path) == [decisionPath, decisionPath])
+  #expect(posts.compactMap { $0.bodyJSON?["decision"] as? String } == ["visible", "reject"])
+  #expect(posts.allSatisfy { $0.bodyJSON?["version"] as? Int == 2 })
+  #expect(posts[0].bodyJSON?["continuousMs"] as? Int == 1800 && posts[1].bodyJSON?["continuousMs"] == nil)
 }
 
 private func marketCatalog(

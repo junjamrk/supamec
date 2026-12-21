@@ -24,16 +24,29 @@ test('wire schemas export with closed envelopes and the sample validates against
   for (const name of ['manifest','publish','receipt','response']) {
     const {stdout} = await execute(process.execPath,[join(example,'schema.mjs'),name])
     const schema = JSON.parse(stdout)
-    assert.equal(schema.properties.protocol.const,name==='manifest'?'supamec.app.v1':protocol)
+    if (name==='manifest') {
+      assert.deepEqual(schema.anyOf.map((entry:{properties:{trust:{const:string}}})=>entry.properties.trust.const),
+        ['data','declarative','sandboxed-ui'])
+      for (const branch of schema.anyOf) {
+        const p=branch.properties
+        assert.equal(p.protocol.const,'supamec.scenario.v1')
+        assert.equal(branch.additionalProperties,false)
+        assert.ok(p.sources.required.includes('observation'))
+        assert.equal(p.sources.properties.observation.properties.protocol.const,'observation.v1')
+        assert.equal(p.sessions.items.properties.kind.const,'app')
+        assert.equal(p.sessions.items.properties.unit.const,'per-installation')
+        assert.equal(p.tools.properties.mcp.maxItems,0)
+        assert.ok(p.workflow.properties.capability)
+        assert.ok(p.assistants.items.properties.route)
+        assert.equal(p.learning.properties.autoBatchSize.maximum,64)
+      }
+      continue
+    }
+    assert.equal(schema.properties.protocol.const,protocol)
     assert.equal(schema.additionalProperties,false)
     if (name==='publish') {
       assert.equal(schema.properties.signal.additionalProperties,false)
       assert.equal(schema.properties.signal.properties.fields.maxProperties,64)
-    }
-    if (name==='manifest') {
-      assert.ok(schema.properties.workflow.properties.capability)
-      assert.ok(schema.properties.agents.items.properties.route)
-      assert.equal(schema.properties.learning.properties.autoBatchSize.maximum,64)
     }
     if (name==='response') assert.deepEqual(schema.required.sort(),
       ['protocol','persisted','status','eventId','digest','version','evidenceId'].sort())
@@ -48,8 +61,11 @@ test('local Python producer retries a lost acknowledgement and retrieves only sc
   t.after(()=>rmSync(stateDir,{recursive:true,force:true}))
   const dbPath = join(stateDir,'test.sqlite')
   const clock = new VirtualClock('2026-12-01T00:00:00Z')
-  const app = {protocol:'supamec.app.v1',id:'sample',name:'Test',version:'1.0.0',author:'Test',description:'Test',
-    source:{protocol:'observation.v1',pollIntervalMs:10_000},agents:[{id:'check',name:'Check',task:'Summarize.'}],
+  const app = {protocol:'supamec.scenario.v1',trust:'data',id:'sample',name:'Test',version:'1.0.0',author:'Test',description:'Test',
+    sources:{reads:[],brings:[],observation:{protocol:'observation.v1',pollIntervalMs:10_000}},
+    sessions:[{kind:'app',unit:'per-installation',surface:'builtin:feed'}],
+    tools:{mcp:[]},actions:[],automations:[],skills:[],
+    assistants:[{id:'check',name:'Check',task:'Summarize.'}],
     acceptance:{agent:'check',field:'passed',equals:true}}
   const market = new AppMarket({owner,stateDir})
   const path = join(market.catalogDir,'sample.json')

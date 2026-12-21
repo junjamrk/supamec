@@ -1,5 +1,8 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { Op } from '../domain.ts'
+import { recordVisibilityPulse, undoStatusOf } from './undo.ts'
+import { isAutoLevel } from '../policy/autonomy.ts'
+import type { Op, OutboundOp } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import {
@@ -7,6 +10,7 @@ import {
   bindingOf,
   bindingsMatch,
   computeIntentIdempotencyKey,
+  creationSnapshot,
   deriveChannelIdempotencyKey,
   deriveOpFromDomainIntent,
   detectCommitmentCues,
@@ -15,6 +19,7 @@ import {
   extractDomainIntentText,
   extractOpText,
   hasMentionAllCue,
+  isSourceIntent,
   normalizeBinding,
   outboundKey,
   parseOp,
@@ -207,6 +212,14 @@ export class OutboundStore {
             updated_at = excluded.updated_at
         `)
         .run(normalizedOwner, stopped ? 1 : 0, stoppedAt, savedReason, timestamp)
+      if (stopped) {
+        // A later resume must not rearm an old session timer on any client.
+        for (const intent of this.listIntents(normalizedOwner, { state: 'draft' })) {
+          if (intent.sourceAuto && intent.autonomy && isAutoLevel(intent.autonomy)) {
+            this.downgradeToAsk(normalizedOwner, intent.idempotencyKey, 'outbound_paused', timestamp)
+          }
+        }
+      }
       return {
         owner: normalizedOwner,
         stopped,
@@ -344,7 +357,43 @@ export class OutboundStore {
     return outcome.intent
   }
 
-  markSubmitted(owner: string, key: string, at: number): OutboundIntentRecord {
+  /** Only the caller that still owns the reviewed revision can start a write. */
+  claimSubmission(
+    snapshot: OutboundIntentRecord, expected: ApprovalBinding, op: OutboundOp, at: number,
+    permit: () => boolean, acknowledgedRedLines?: boolean,
+  ): { claimed: boolean; intent: OutboundIntentRecord } {
+    return this.write(() => {
+      const { owner, idempotencyKey: key } = snapshot
+      const current = this.getIntent(owner, key)
+      if (!current) throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      if (current.state !== snapshot.state) return { claimed: false, intent: current }
+      if (!isDeepStrictEqual(creationSnapshot(current), creationSnapshot(snapshot))) {
+        throw new OutboundError(409, 'stale_approval', 'The reviewed draft changed')
+      }
+      if (current.sourceAuto && current.autonomy === 'auto_undo' && undoStatusOf(this.db, current, at).phase !== 'elapsed') {
+        throw new OutboundError(409, 'conflict', 'The visible undo window has not elapsed')
+      }
+      if (permit() !== true) throw new OutboundError(409, 'stale_approval', 'Conversation changed during approval')
+      this.markApproved(owner, key, expected, at, acknowledgedRedLines)
+      const replaces = current.sourceReply?.replaces
+      if (replaces) {
+        const original = this.readIntent(owner, replaces.id)
+        if (!original || original.state !== 'draft' || original.draftRevision !== replaces.version ||
+            original.project !== current.project || original.target !== current.target ||
+            original.sendChannel !== current.sendChannel || original.grantVersion !== current.grantVersion ||
+            (original.autonomy !== 'ask' && original.autonomy !== 'draft') || !isDeepStrictEqual(original.audience, current.audience)) {
+          throw new OutboundError(409, 'stale_approval', 'Original draft changed during review')
+        }
+        this.persistUpdate({
+          ...original, state: 'denied', rejectedExplicit: false, resolvedAt: at, updatedAt: at,
+          revertedReason: 'superseded_by_reply',
+        })
+      }
+      return { claimed: true, intent: this.markSubmitted(owner, key, at, op) }
+    })
+  }
+
+  markSubmitted(owner: string, key: string, at: number, op?: OutboundOp): OutboundIntentRecord {
     const normalizedOwner = requireText(owner, 'owner')
     const normalizedKey = requireText(key, 'idempotencyKey')
     const timestamp = validTime(at)
@@ -363,6 +412,8 @@ export class OutboundStore {
       return this.persistUpdate({
         ...current,
         state: 'submitted',
+        ...(op && (current.effectiveText !== undefined || extractOpText(op) !== extractOpText(current.op))
+          ? { effectiveText: extractOpText(op) } : {}),
         submittedAt: timestamp,
         updatedAt: timestamp,
       })
@@ -515,7 +566,7 @@ export class OutboundStore {
     return Number(row?.count ?? 0)
   }
 
-  markVisible(owner: string, key: string, at: number): OutboundIntentRecord {
+  markVisible(owner: string, key: string, at: number, continuousMs: number): OutboundIntentRecord {
     const normalizedOwner = requireText(owner, 'owner')
     const normalizedKey = requireText(key, 'idempotencyKey')
     const timestamp = validTime(at)
@@ -523,6 +574,10 @@ export class OutboundStore {
       const current = this.readIntent(normalizedOwner, normalizedKey)
       if (!current) {
         throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      }
+      if (current.sourceAuto) {
+        if (current.state !== 'draft' || current.autonomy !== 'auto_undo') return current
+        recordVisibilityPulse(this.db, current, timestamp, continuousMs)
       }
       if (current.visibleAt != null) {
         return current
@@ -599,9 +654,21 @@ export class OutboundStore {
       if (current.op.kind === 'action' || parsedOp.kind === 'action') {
         throw new OutboundError(409, 'invalid_state', 'Review a new action instead of editing message text')
       }
+      if (isDeepStrictEqual(current.op, parsedOp)) return current
       const originalBody = current.originalBody ?? extractOpText(current.op)
+      const knownContact = !current.redLines.some(hit => hit.code === 'first_contact')
+      const redLines = evaluateRedLines({
+        ...current, op: parsedOp, ownerHasSentToTarget: knownContact, ownerHasPostedInTarget: knownContact,
+      })
+      for (const hit of current.redLines) {
+        if (!redLines.some(next => next.code === hit.code)) redLines.push(hit)
+      }
+      const { effectiveText: _text, ...draft } = current
       return this.persistUpdate({
-        ...current,
+        ...draft,
+        ...(isSourceIntent(draft) && { draftRevision: draft.draftRevision + 1 }),
+        ...(draft.autonomy && isAutoLevel(draft.autonomy) ? { autonomy: 'ask' } : {}),
+        redLines,
         op: parsedOp,
         originalBody,
         updatedAt: timestamp,
@@ -618,9 +685,10 @@ export class OutboundStore {
       if (!current) {
         throw new OutboundError(404, 'not_found', 'Outbound intent not found')
       }
-      if (current.state !== 'draft') return current
+      if (current.state !== 'draft' || !current.autonomy || !isAutoLevel(current.autonomy)) return current
+      const { effectiveText: _text, ...draft } = current
       return this.persistUpdate({
-        ...current,
+        ...draft,
         autonomy: 'ask',
         revertedReason: reason,
         updatedAt: timestamp,

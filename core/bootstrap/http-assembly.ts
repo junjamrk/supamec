@@ -1,3 +1,4 @@
+import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import type { ScenarioPackRegistry, VoiceStreamPort } from '../pack-ports.ts'
 import type { Capabilities } from '../capabilities.ts'
 import type { ChiefAgent } from '../chief/agent.ts'
@@ -14,7 +15,7 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { EvolutionService } from '../knowledge/evolution/index.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import { scheduleBriefings, type UnifiedBriefingService } from '../notifications/briefings.ts'
+import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -32,9 +33,6 @@ import type { UnifiedToolPlane } from '../tools/registry.ts'
 import type { CardSource } from '../watch/card-source.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
-import { hostTimeZone } from '../clock.ts'
-import { ConnectorSetupService } from '../connectors/setup-service.ts'
-import { eraseSourceEvents } from '../storage/source-erasure.ts'
 import { RemoteAccessService } from '../remote/service.ts'
 import type { RemoteDispatch } from '../remote/gateway.ts'
 
@@ -136,15 +134,8 @@ export function assembleEngineHttpApi(params: {
     remoteAccess,
     appMarket: options.appMarket,
     ...(options.security?.vault ? { vault: options.security.vault } : {}),
-    connectorSetup: new ConnectorSetupService({
-      registry: packRegistry, activeConnectors: () => refs.activeConnectors,
-      eraseSource: source => {
-        const report = eraseSourceEvents(store.rawDb, source, { owner: ownerForKnowledge, loops: openLoops })
-        store.preferences.rebuild(ownerForKnowledge)
-        return report
-      },
-      ...(options.security?.vault ? { vault: options.security.vault } : {}),
-    }),
+    sourceService: refs.sourceService,
+    computer: refs.computer,
     ...(options.paths ? { paths: options.paths } : {}),
     ...(workspaceContextManager ? { workspaceContextManager } : {}),
     ...(options.modelRouter ? { modelRouter: options.modelRouter } : {}),
@@ -209,12 +200,13 @@ export function assembleEngineHttpApi(params: {
         }
         await routineScheduler.dispatchEvent(
           ownerForKnowledge,
-          { kind: 'voice.transcript.ready', source: 'voice', stream: voiceStream, sender: transcript.owner, text: transcript.title },
+          { kind: 'voice.transcript.ready', source: 'voice', stream: voiceStream, eventId: `voice:${transcript.meetingId}`, sender: transcript.owner, text: transcript.title },
           vNow,
           {
             onTrigger: async (routine) => {
               try {
-                await triggerRoutineExecution(routine, { nowMs: options.clock.now().getTime() })
+                const outcome = await triggerRoutineExecution(routine, { nowMs: options.clock.now().getTime() })
+                if (isAutomationOutcome(outcome)) return outcome
                 routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
               } catch (err) {
                 routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
@@ -230,7 +222,7 @@ export function assembleEngineHttpApi(params: {
     ...(options.mcpToken ? { mcpToken: options.mcpToken } : {}),
     briefingService,
     onTriggerRoutine: (routine, opts) => triggerRoutineExecution(routine, opts),
-    onWebhookEvent: async (packId, payload, headers) => {
+    onWebhookEvent: async (packId, payload, headers, bodyHash) => {
       const whNow = options.clock.now().getTime()
       const activePack = packRegistry.get(packId)
       const packOutcome = activePack?.handleWebhookEvent
@@ -249,7 +241,7 @@ export function assembleEngineHttpApi(params: {
       const sender = typeof p.sender === 'string' ? p.sender : packId
       const text = typeof p.text === 'string' ? p.text : JSON.stringify(p).slice(0, 500)
       const whChange: Change = {
-        id: `ref:webhook/${packId}/message/${whNow}` as Ref,
+        id: `ref:webhook/${packId}/message/${bodyHash}` as Ref,
         stream: streamRef,
         kind: 'message.created',
         author: `ref:webhook/${packId}/person/${sender}` as Ref,
@@ -263,12 +255,13 @@ export function assembleEngineHttpApi(params: {
         refs.api?.publishCustom('webhook.received', { packId, payload, receivedAt: whNow })
         const triggered = await routineScheduler.dispatchEvent(
           ownerForKnowledge,
-          { kind: eventKind, source: packId, stream: rawStream, sender, text },
+          { kind: eventKind, source: packId, stream: rawStream, sender, text, eventId: whChange.id, payload: p },
           whNow,
           {
             onTrigger: async (routine) => {
               try {
-                await triggerRoutineExecution(routine, { nowMs: options.clock.now().getTime() })
+                const outcome = await triggerRoutineExecution(routine, { nowMs: options.clock.now().getTime() })
+                if (isAutomationOutcome(outcome)) return outcome
                 routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
               } catch (err) {
                 routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
@@ -277,7 +270,7 @@ export function assembleEngineHttpApi(params: {
             },
           },
         )
-        dispatchedCount = triggered.length
+        dispatchedCount = triggered.filter(result => result.executed).length
       })
       await sensorBus.flush(streamRef)
       return { dispatched: dispatchedCount, ...(packOutcome !== undefined ? { pack: packOutcome } : {}) }
@@ -295,55 +288,4 @@ export function assembleEngineHttpApi(params: {
   })
   dispatchApi = api.dispatch
   return api
-}
-
-export async function startEngineBriefingsIfConfigured(params: {
-  options: EngineOptions
-  config: PersonalWorkerOptions | undefined
-  access: PersonalAccess | undefined
-  store: Store
-  api: ReturnType<typeof createApi>
-  refs: MutableBootRefs
-  briefingService: UnifiedBriefingService
-  attentionEngine: AttentionEngine
-}): Promise<void> {
-  const { options, config, access, store, api, refs, briefingService, attentionEngine } = params
-  if (!(config?.briefing && config.briefing.times.length && api.ledger && access?.owner === config.owner && refs.worker)) {
-    return
-  }
-  const ledgerRef = api.ledger
-  const briefingStoreWithHook = {
-    open: (...args: Parameters<typeof store.briefings.open>) => store.briefings.open(...args),
-    pending: (...args: Parameters<typeof store.briefings.pending>) => store.briefings.pending(...args),
-    recent: (...args: Parameters<typeof store.briefings.recent>) => store.briefings.recent(...args),
-    commit: (...args: Parameters<typeof store.briefings.commit>) => {
-      const committed = store.briefings.commit(...args)
-      try {
-        const nowDate = options.clock.now()
-        const { funnel } = ledgerRef.readMaterialized(config.owner, nowDate)
-        briefingService.emit({
-          store,
-          owner: config.owner,
-          now: nowDate,
-          funnel,
-          timeZone: config.briefing?.timeZone ?? hostTimeZone(),
-          attentionEngine,
-        })
-      } catch (err) {
-        config.onError?.(err)
-      }
-      return committed
-    },
-  } as unknown as typeof store.briefings
-  refs.briefings = scheduleBriefings(
-    config.owner,
-    options.clock,
-    config.briefing,
-    briefingStoreWithHook,
-    api.ledger,
-    api.checkBriefing,
-    refs.worker.drain,
-    config.onError,
-  )
-  await refs.briefings.start()
 }

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   normalizeTaintTags,
+  orchestrationMessageKindSchema,
   type BoardMessage,
   type BoardMessageAck,
   type HarnessTrustTag,
@@ -13,6 +14,30 @@ import {
   type PostBoardMessageInput,
   type WakeupQueueItem,
 } from './types.ts'
+
+export function mapBoardMessage(row: Record<string, unknown>, sessionScoped = false): BoardMessage {
+  let ackedAt: number | null = row.acked_at == null ? null : Number(row.acked_at)
+  if (sessionScoped) {
+    if (row.session_acked_at != null) {
+      ackedAt = Number(row.session_acked_at)
+    } else if (row.to_session_id == null) {
+      ackedAt = null
+    }
+  }
+  return {
+    msgId: String(row.msg_id),
+    runId: String(row.run_id),
+    fromSessionId: String(row.from_session_id),
+    toSessionId: row.to_session_id == null ? null : String(row.to_session_id),
+    topic: String(row.topic),
+    body: String(row.body),
+    trustTag: String(row.trust_tag) as HarnessTrustTag,
+    taintTags: parseStringArray(row.taint_tags_json),
+    deliveredAt: row.delivered_at == null ? null : Number(row.delivered_at),
+    ackedAt,
+    createdAt: Number(row.created_at),
+  }
+}
 
 export class BoardAndWakeupsStore {
   private readonly db: DatabaseSync
@@ -28,13 +53,16 @@ export class BoardAndWakeupsStore {
     const msgId = input.msgId?.trim() || `msg_${randomUUID()}`
     const taintTags = normalizeTaintTags(input.taintTags)
     const trustTag: HarnessTrustTag = input.trustTag ?? 'agent_dreamed'
-    const topic = input.topic?.trim() || 'general'
+    const topic = input.topic?.trim() || input.kind || 'general'
+    const kind = input.kind === undefined ? null : orchestrationMessageKindSchema.parse(input.kind)
 
-    this.db.prepare(`
+    const result = this.db.prepare(`
       INSERT INTO board_messages (
         msg_id, run_id, from_session_id, to_session_id, topic, body,
-        trust_tag, taint_tags_json, delivered_at, acked_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+        trust_tag, taint_tags_json, delivered_at, acked_at, created_at, orchestration_kind
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?
+      WHERE EXISTS (SELECT 1 FROM sessions WHERE session_id = ? AND run_id = ?)
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE session_id = ? AND run_id = ?))
     `).run(
       msgId,
       input.runId,
@@ -46,13 +74,17 @@ export class BoardAndWakeupsStore {
       JSON.stringify(taintTags),
       now,
       now,
+      kind,
+      input.fromSessionId, input.runId,
+      input.toSessionId ?? null, input.toSessionId ?? null, input.runId,
     )
+    if (!result.changes) throw new Error('Board sessions must belong to the same run')
     return this.getBoardMessage(msgId)!
   }
 
   getBoardMessage(msgId: string): BoardMessage | null {
     const row = this.db.prepare('SELECT * FROM board_messages WHERE msg_id = ?').get(msgId)
-    return row ? this.mapBoardMessage(row) : null
+    return row ? mapBoardMessage(row) : null
   }
 
   readBoardMessages(
@@ -66,7 +98,8 @@ export class BoardAndWakeupsStore {
     } = {},
   ): BoardMessage[] {
     const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)))
-    if (opts.forSessionId) {
+    if (opts.forSessionId !== undefined) {
+      if (!this.db.prepare('SELECT 1 FROM sessions WHERE session_id = ? AND run_id = ?').get(opts.forSessionId, runId)) return []
       const rows = this.db.prepare(`
         SELECT bm.*, ack.acked_at AS session_acked_at
         FROM board_messages bm
@@ -90,7 +123,7 @@ export class BoardAndWakeupsStore {
         opts.unackedOnly ? 1 : 0,
         limit,
       )
-      return rows.map((r) => this.mapBoardMessage(r, true))
+      return rows.map((r) => mapBoardMessage(r, true))
     }
     const rows = this.db.prepare(`
       SELECT * FROM board_messages
@@ -109,7 +142,7 @@ export class BoardAndWakeupsStore {
       opts.unackedOnly ? 1 : 0,
       limit,
     )
-    return rows.map((r) => this.mapBoardMessage(r))
+    return rows.map((r) => mapBoardMessage(r))
   }
 
   ackBoardMessage(msgId: string, sessionIdOrNowMs?: string | number, nowMs?: number): BoardMessage | null {
@@ -117,7 +150,8 @@ export class BoardAndWakeupsStore {
       const sessionId = sessionIdOrNowMs
       const ts = nowMs ?? Date.now()
       const msg = this.getBoardMessage(msgId)
-      if (!msg) return null
+      if (!msg || (msg.toSessionId !== null && msg.toSessionId !== sessionId)) return null
+      if (!this.db.prepare('SELECT 1 FROM sessions WHERE session_id = ? AND run_id = ?').get(sessionId, msg.runId)) return null
       this.db.prepare(`
         INSERT OR IGNORE INTO board_message_acks (msg_id, session_id, acked_at)
         VALUES (?, ?, ?)
@@ -132,7 +166,7 @@ export class BoardAndWakeupsStore {
           ON ack.msg_id = bm.msg_id AND ack.session_id = ?
         WHERE bm.msg_id = ?
       `).get(sessionId, msgId)
-      return row ? this.mapBoardMessage(row, true) : null
+      return row ? mapBoardMessage(row, true) : null
     }
     const ts = sessionIdOrNowMs ?? Date.now()
     this.db.prepare('UPDATE board_messages SET acked_at = COALESCE(acked_at, ?) WHERE msg_id = ?').run(ts, msgId)
@@ -151,30 +185,6 @@ export class BoardAndWakeupsStore {
       sessionId: String(r.session_id),
       ackedAt: Number(r.acked_at),
     }))
-  }
-
-  private mapBoardMessage(row: Record<string, unknown>, sessionScoped = false): BoardMessage {
-    let ackedAt: number | null = row.acked_at == null ? null : Number(row.acked_at)
-    if (sessionScoped) {
-      if (row.session_acked_at != null) {
-        ackedAt = Number(row.session_acked_at)
-      } else if (row.to_session_id == null) {
-        ackedAt = null
-      }
-    }
-    return {
-      msgId: String(row.msg_id),
-      runId: String(row.run_id),
-      fromSessionId: String(row.from_session_id),
-      toSessionId: row.to_session_id == null ? null : String(row.to_session_id),
-      topic: String(row.topic),
-      body: String(row.body),
-      trustTag: String(row.trust_tag) as HarnessTrustTag,
-      taintTags: parseStringArray(row.taint_tags_json),
-      deliveredAt: row.delivered_at == null ? null : Number(row.delivered_at),
-      ackedAt,
-      createdAt: Number(row.created_at),
-    }
   }
 
   // ---- Durable Wakeup Queue (MailboxRouter) ----

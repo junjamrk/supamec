@@ -6,7 +6,6 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   struct Evidence: Decodable, Equatable { let kind, ref: String }
   struct Entry: Decodable, Equatable {
     let state, occurredAt, reason: String
-    let reasonEn: String?
     let evidence: [Evidence]?
   }
   let owner, project, entityKey, conclusionEn: String?
@@ -23,8 +22,15 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
     }
   }
   struct Until: Decodable, Equatable { let time, condition: String? }
-  let actionVersion, actionAsOf, undoUntil: String?
+  let actionVersion: String?
+  private(set) var actionAsOf: String?
+  let undoUntil: String?
   let until: Until?
+  struct Counterparty: Decodable, Equatable { let ref, name: String }
+  var counterparty: Counterparty? = nil
+  var pendingSince: String? = nil
+  var freshness: String? = nil
+  var streams: [String]? = nil
   var sourceNames: [String:String]? = nil
   var waitingFor: String? = nil
   var calendarReservationAccount: String? = nil
@@ -33,12 +39,28 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   let sourceTitle: EvidenceLabel?
   let id, state, conclusion, systemOfRecord: String
   let history: [Entry]
+
+  func sameTask(as other: LedgerItem) -> Bool {
+    // Only the observation time changes on every read.
+    var snapshot = self
+    snapshot.actionAsOf = other.actionAsOf
+    return snapshot == other
+  }
 }
 struct LedgerPage: Decodable {
   let pending_me, waiting_other, done_today, life: [LedgerItem]
   let snoozed: [LedgerItem]?
   let verificationIncomplete: Bool?
   var items: [LedgerItem] { pending_me + waiting_other + done_today + life + (snoozed ?? []) }
+
+  func sameTasks(as other: LedgerPage) -> Bool {
+    verificationIncomplete == other.verificationIncomplete &&
+      pending_me.elementsEqual(other.pending_me) { $0.sameTask(as: $1) } &&
+      waiting_other.elementsEqual(other.waiting_other) { $0.sameTask(as: $1) } &&
+      done_today.elementsEqual(other.done_today) { $0.sameTask(as: $1) } &&
+      life.elementsEqual(other.life) { $0.sameTask(as: $1) } &&
+      (snoozed ?? []).elementsEqual(other.snoozed ?? []) { $0.sameTask(as: $1) }
+  }
 }
 
 @MainActor final class LedgerReader: ObservableObject {
@@ -196,234 +218,5 @@ struct LedgerPage: Decodable {
       guard detailRequest == key, !Task.isCancelled else { return }
       hide(); await refresh()
     }
-  }
-}
-
-public struct PersonalLedgerConversation: View {
-  @ObservedObject private var ledger: LedgerReader
-  @Environment(\.accessibilityReduceMotion) private var osReduceMotion
-  @FocusState private var focus: String?
-  @State private var selected: String?
-  @State private var observation: String?
-  @State private var active = true
-  @State private var ruleEditor = false
-  private let sourceRow: ((SourceMessage,CGFloat)->AnyView)?
-  private let messageSize: CGFloat
-  private let english, reduceMotion: Bool
-  public init(inbox: CoreInbox, messageSize: CGFloat, english: Bool, reduceMotion: Bool, sourceRow: ((SourceMessage,CGFloat)->AnyView)? = nil) {
-    self.sourceRow=sourceRow
-    ledger = inbox.ledger; self.messageSize = messageSize; self.english = english; self.reduceMotion = reduceMotion
-  }
-  private func t(_ zh: String, _ en: String) -> String { english ? en : zh }
-  private func date(_ raw: String) -> String {
-    let format = ISO8601DateFormatter()
-    format.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
-    guard let date = format.date(from:raw) else { return raw }
-    return date.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier:english ? "en" : "zh_CN")))
-  }
-  @ViewBuilder private func group(_ name: String, _ items: [LedgerItem]) -> some View {
-    if !items.isEmpty {
-      VStack(alignment:.leading,spacing:9) {
-        Text(verbatim:name).font(Theme.font(13,.semibold)).foregroundStyle(Theme.muted)
-        ForEach(items) { item in
-          Button { selected = item.id; Task { await ledger.open(item.id) } } label: {
-            HStack(spacing:8) {
-              Text(verbatim:english ? item.conclusionEn ?? item.conclusion : item.conclusion).font(Theme.font(messageSize))
-                .multilineTextAlignment(.leading)
-              Spacer(minLength:4)
-              Image(systemName:"chevron.right").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
-            }.padding(.horizontal,14).padding(.vertical,10)
-              .background(Color(rgb:0xf5f5f7),in:RoundedRectangle(cornerRadius:12))
-          }.focused($focus,equals:item.id)
-        }
-      }
-    }
-  }
-  private func dismiss() {
-    if ruleEditor { ruleEditor=false; focus="rule" }
-    else if let ref=observation { observation=nil; focus=ref }
-    else { ledger.close(); focus=selected }
-  }
-  public var body: some View {
-    VStack(spacing:0) {
-      ReaderHeader(title:ledger.showingBriefings ? t("个人简报","My briefings") : t("事项账本","My ledger"),subtitle:t("仅自己可见","Only visible to you")) {
-        Button { ledger.toggleBriefings(); observation=nil; Task { await ledger.refresh() } } label: {
-          HStack(spacing:5) {
-            Image(systemName:ledger.showingBriefings ? "chevron.backward" : "text.book.closed").font(.system(size:12,weight:.medium))
-            Text(ledger.showingBriefings ? t("账本","Ledger") : t("简报","Briefings")).font(Theme.font(13,.semibold))
-          }.padding(.horizontal,12).frame(height:36).background(Color(rgb:0xf4f4f4),in:Capsule())
-        }.accessibilityLabel(ledger.showingBriefings ? t("返回事项账本","Back to ledger") : t("个人简报","My briefings"))
-          .help(ledger.showingBriefings ? t("返回事项账本","Back to ledger") : t("个人简报","My briefings"))
-        Button { Task { await ledger.refresh() } } label: {
-          Image(systemName:"arrow.clockwise").font(.system(size:15,weight:.medium))
-            .frame(width:38,height:38).background(Color(rgb:0xf4f4f4),in:Circle())
-        }.accessibilityLabel(t("刷新事项","Refresh items")).help(t("刷新事项","Refresh items"))
-      }
-      ZStack(alignment:.topTrailing) {
-        InboxScroll {
-          VStack(alignment:.leading,spacing:14) {
-            if ledger.showingBriefings {
-              if let result=ledger.briefings {
-                ForEach(result.windows) { window in
-                  VStack(alignment:.leading,spacing:3) {
-                    Text(verbatim:window.stamp(window.slot,english:english)).font(Theme.font(15,.semibold))
-                    Text(verbatim:window.stamp(window.since,english:english)+" – "+window.stamp(window.cut,english:english)+" · "+window.timeZone)
-                      .font(Theme.font(12)).foregroundStyle(Theme.muted)
-                  }
-                  group(t("新增","Added"),window.items.filter{$0.group=="added"}.map(\.item))
-                  group(t("升级","Escalated"),window.items.filter{$0.group=="escalated"}.map(\.item))
-                  group(t("已了结","Completed"),window.items.filter{$0.group=="completed"}.map(\.item))
-                  if !window.watches.isEmpty {
-                    Text(t("本人关注","My watches")).font(Theme.font(13,.semibold)).foregroundStyle(Theme.muted)
-                    ForEach(window.watches,id:\.id) { watch in
-                      Button { Task { await ledger.openWatch(watch.id) } } label: {
-                        HStack {
-                          Text(verbatim:watch.reason).multilineTextAlignment(.leading).font(Theme.font(messageSize))
-                          Spacer(minLength:4)
-                          Image(systemName:"chevron.right").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
-                        }.padding(.horizontal,14).padding(.vertical,10).background(Color(rgb:0xf5f5f7),in:RoundedRectangle(cornerRadius:12))
-                      }
-                    }
-                  }
-                }
-                if result.windows.isEmpty { Text(t("暂无简报","No briefings yet")) }
-              } else if ledger.failed { Text(t("暂时无法读取简报","Briefings unavailable")) }
-              else { ProgressView().controlSize(.small) }
-            } else if let page = ledger.page {
-              if let notice=ledger.notice { Text(verbatim:notice).font(Theme.font(13)).foregroundStyle(Theme.muted).fixedSize(horizontal:false,vertical:true) }
-              group(t("需要我","Needs me"),page.pending_me)
-              group(t("等别人","Waiting on others"),page.waiting_other)
-              group(t("已推迟","Snoozed"),page.snoozed ?? [])
-              group(t("今天已了结","Completed today"),page.done_today)
-              group(t("生活","Personal"),page.life)
-              if !ledger.rules.isEmpty {
-                VStack(alignment:.leading,spacing:9) {
-                  Text(t("我的规则","My rules")).font(Theme.font(13,.semibold)).foregroundStyle(Theme.muted)
-                  ForEach(ledger.rules) { rule in
-                    Button { ledger.openRule(rule.id) } label: {
-                      HStack(spacing:8) {
-                        VStack(alignment:.leading,spacing:3) {
-                          Text(verbatim:rule.description).font(Theme.font(messageSize)).multilineTextAlignment(.leading)
-                          Text(verbatim:(rule.status=="active" ? "" : t("已停用 · ","Disabled · "))+(english ? "Ignored \(rule.effects)" : "已忽略 \(rule.effects) 项"))
-                            .font(Theme.font(12)).foregroundStyle(Theme.muted)
-                        }
-                        Spacer(minLength:4)
-                        Image(systemName:"chevron.right").font(.system(size:11,weight:.medium)).foregroundStyle(Theme.muted)
-                      }.padding(.horizontal,14).padding(.vertical,10)
-                        .background(Color(rgb:0xf5f5f7),in:RoundedRectangle(cornerRadius:12))
-                    }.focused($focus,equals:"rule/"+rule.id)
-                  }
-                }
-              }
-              if page.verificationIncomplete == true { Text(t("部分事项暂时无法查证","Some items could not be verified")) }
-              else if page.items.isEmpty { Text(t("暂无事项","No items")) }
-            } else if ledger.failed { Text(t("暂时无法读取账本","Ledger unavailable")) }
-            else { ProgressView().controlSize(.small) }
-          }.font(Theme.font(14)).foregroundStyle(Theme.ink).padding(.horizontal,24).padding(.vertical,16)
-            .frame(maxWidth:.infinity,alignment:.leading)
-        }
-        if let decision=ledger.focusDecision {
-          BriefingReason(decision:decision,api:ledger.api,english:english) { ledger.close() }.id(decision.id)
-        }
-        if let id=ledger.ruleDetail {
-          ScrollView {
-            VStack(alignment:.leading,spacing:14) {
-              HStack {
-                Text(t("规则详情","Rule details")).font(Theme.font(15,.bold))
-                Spacer()
-                Button { ledger.close(); focus="rule/"+id } label: { Image(systemName:"xmark").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
-                  .accessibilityLabel(t("关闭规则详情","Close rule details")).help(t("关闭规则详情","Close rule details"))
-                  .keyboardShortcut(.cancelAction).focused($focus,equals:"close")
-              }
-              RuleDetailView(api:ledger.api,id:id,english:english,messageSize:messageSize) { Task { await ledger.refresh() } }.id(id)
-            }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
-          }.modifier(ReaderInspectorStyle())
-            .transition(.move(edge:.trailing).combined(with:.opacity))
-        }
-        if let item = ledger.detail {
-          ScrollView {
-            VStack(alignment:.leading,spacing:14) {
-              HStack {
-                Text(ruleEditor ? t("新建规则","New rule") : observation==nil ? t("事项详情","Item details") : item.systemOfRecord=="chat" ? t("消息原文","Original message") : t("业务查证","Business evidence")).font(Theme.font(15,.bold))
-                Spacer()
-                Button(action:dismiss) { Image(systemName:observation==nil && !ruleEditor ? "xmark" : "chevron.backward").font(.system(size:13,weight:.semibold)).frame(width:32,height:32) }
-                  .accessibilityLabel(observation==nil && !ruleEditor ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
-                  .help(observation==nil && !ruleEditor ? t("关闭详情","Close details") : t("返回事项详情","Back to item details"))
-                  .keyboardShortcut(.cancelAction).focused($focus,equals:"close")
-              }
-              if ruleEditor {
-                IgnoreRuleEditor(api:ledger.api,item:item.id,english:english,messageSize:messageSize) { result in
-                  ruleEditor=false
-                  Task { await ledger.ruleEnabled(result,english:english) }
-                }.id(item.id+"/rule")
-              } else if let ref=observation, item.systemOfRecord=="chat", item.history.contains(where:{ $0.evidence?.contains(where:{$0.ref==ref})==true }) {
-                LedgerMessageInspector(api:ledger.api,item:item,ref:ref,english:english,row:sourceRow)
-                  .id(item.id+"/"+ref)
-              } else if let ref=observation,let entry=item.history.first(where: { $0.evidence?.contains(where: { $0.kind=="observation" && $0.ref==ref })==true }) {
-                ObservationInspector(ref:ref,subject:.obligation(item,entry),api:ledger.api,english:english) {
-                  observation=nil; ledger.hide(); await ledger.refresh()
-                }
-              } else {
-                Text(verbatim:english ? item.conclusionEn ?? item.conclusion : item.conclusion)
-                  .font(Theme.font(messageSize,.semibold)).textSelection(.enabled)
-                Text(verbatim:item.sourceTitle?.text(english) ?? item.systemOfRecord).font(Theme.font(12)).foregroundStyle(Theme.muted)
-                if item.systemOfRecord=="chat", item.state != "done", let due=item.dueAt {
-                  Text(verbatim:(item.deadlineBasis=="next_day_end" ? t("预计期限（次日下班）","Estimated due (end of next day)") : t("约定时间","Due"))+" · "+date(due)).font(Theme.font(13)).foregroundStyle(Theme.muted)
-                }
-                if item.actionVersion != nil && ["pending_me","waiting_other","snoozed"].contains(item.state) {
-                  LedgerActionMenu(item:item,english:english,saving:ledger.saving) { choice in
-                    Task { await ledger.apply(choice,item:item,english:english) }
-                  }
-                  if let error=ledger.actionError { Text(verbatim:error).font(Theme.font(12)).foregroundStyle(Theme.muted) }
-                  Button { ruleEditor=true; focus="close" } label: {
-                    HStack(spacing:4) {
-                      Text(t("以后这类不用管…","Ignore items like this…"))
-                      Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
-                    }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
-                  }.focused($focus,equals:"rule").disabled(ledger.saving)
-                }
-                Text(t("状态历史","State history")).font(Theme.font(13,.semibold))
-                ForEach(Array(item.history.reversed().enumerated()), id:\.offset) { _, entry in
-                  VStack(alignment:.leading,spacing:4) {
-                    Text(verbatim:english ? entry.reasonEn ?? entry.reason : entry.reason).font(Theme.font(14)).textSelection(.enabled)
-                    Text(verbatim:date(entry.occurredAt)).font(Theme.font(12)).foregroundStyle(Theme.muted)
-                    if item.owner != nil && item.project != nil {
-                      ForEach(entry.evidence?.filter { $0.kind=="observation" || (item.systemOfRecord=="chat" && ["event","reply"].contains($0.kind)) } ?? [],id:\.ref) { evidence in
-                        Button { observation=evidence.ref; focus="close" } label: {
-                          HStack(spacing:4) {
-                            if let room=item.sourceNames?[evidence.ref] {
-                              Text(verbatim:english ? "View original in "+room : "查看「"+room+"」原文")
-                            } else {
-                              Text(item.systemOfRecord=="chat" ? t("查看消息原文","View original message") : t("查看当时查证","View recorded evidence"))
-                            }
-                            Image(systemName:"chevron.right").font(.system(size:9,weight:.semibold))
-                          }.font(Theme.font(12,.semibold)).foregroundStyle(Theme.agent)
-                        }.focused($focus,equals:evidence.ref)
-                      }
-                    }
-                  }
-                }
-              }
-            }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
-          }.modifier(ReaderInspectorStyle())
-            .transition(.move(edge:.trailing).combined(with:.opacity))
-        }
-      }
-    }.buttonStyle(.plain).foregroundStyle(Theme.ink).background(.white)
-      .animation(osReduceMotion || reduceMotion ? nil : .easeOut(duration:0.22),value:ledger.detail != nil)
-      .onChange(of:ledger.detail?.history) { history in
-        if let ref=observation, history?.contains(where: { $0.evidence?.contains(where: { $0.ref==ref })==true }) != true { observation=nil }
-      }
-      .onChange(of:ledger.detail?.id) { observation=nil; ruleEditor=false; if $0 != nil { focus = "close" } }
-      .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)) { _ in
-        active = false; observation=nil; ledger.hide()
-      }.onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in active = true }
-      .task(id:active) {
-        guard active else { return }
-        while !Task.isCancelled {
-          await ledger.refresh()
-          do { try await Task.sleep(nanoseconds:30_000_000_000) } catch { return }
-        }
-      }.onDisappear { ledger.hide() }
   }
 }

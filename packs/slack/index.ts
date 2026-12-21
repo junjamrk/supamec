@@ -1,33 +1,45 @@
-import type { ScenarioPack } from '../../core/sdk/index.ts'
-import { createSlackApi } from './api.ts'
+import { ConnectorSetupError, defineSource, type SourceAdapter, type SourceContext } from '../../core/sdk/index.ts'
+import { createSlackApi, type SlackApi } from './api.ts'
 import { SlackUserConnector } from './connector.ts'
-import { slackConfig } from './manifest.ts'
+import { slackConfig, slackReadScopes, slackVaultKey } from './manifest.ts'
 import { createSlackSetup, readSlackInstallation, type SlackApiFactory } from './setup.ts'
 
-export { slackConnectorManifest } from './manifest.ts'
+export type { SlackApi, SlackEnvelope } from './api.ts'
+export type { SlackApiFactory } from './setup.ts'
 
-/** Slack as the owner's own user session: Web API history plus Socket Mode live events. */
-export function createSlackPack(options: { api?: SlackApiFactory } = {}): ScenarioPack {
-  const api = options.api ?? createSlackApi
-  return {
-    id: 'slack',
-    displayName: 'Slack',
-    version: '1.0.0',
-    description: 'Your Slack conversations through a private Slack app you own.',
-    connectors: [{ id: 'slack', displayName: 'Slack', kind: 'im', requireExplicitMount: true }],
-    connectorSetups: [createSlackSetup(api)],
-    createRuntimeConnectors(ctx) {
-      // Only the live daemon (or an injected fake API) may contact Slack.
-      if (ctx.enabledInConfig === false || !ctx.vault || (!ctx.liveCliMode && !options.api)) return
-      const installation = readSlackInstallation(ctx.vault)
-      if (!installation) return
-      const connector = new SlackUserConnector({
-        installation, config: slackConfig.parse(ctx.connectorConfig ?? {}), api: api(installation),
-        owner: ctx.owner, writeEnabled: ctx.writeEnabled,
-      })
-      return { connectors: { slack: connector } }
-    },
+function connectSlack(context: SourceContext, api?: SlackApiFactory) {
+  const config = slackConfig.safeParse(context.config ?? {})
+  if (!config.success || config.data.enabled === false || !context.owner.trim() || (!api && !context.live)) {
+    throw new Error('Slack authorization unavailable')
   }
+  const installation = readSlackInstallation(context.vault)
+  if (!installation || !slackReadScopes.every(scope => installation.scopes.includes(scope))) {
+    try {
+      if (context.vault.hasSecret(slackVaultKey)) context.vault.deleteSecret(slackVaultKey)
+    } catch { throw new ConnectorSetupError(503, 'Could not clear the Slack connection.') }
+    throw new ConnectorSetupError(401, 'Reconnect Slack to authorize this account.')
+  }
+  let client: SlackApi
+  try { client = (api ?? createSlackApi)({ userToken: installation.userToken, appToken: installation.appToken }) }
+  catch { throw new Error('Slack client unavailable') }
+  return new SlackUserConnector({
+    installation, api: client, config: config.data, owner: context.owner, writeEnabled: context.writeEnabled,
+    now: () => context.clock.now().getTime(),
+    current: () => {
+      const active = readSlackInstallation(context.vault)
+      return active?.userToken === installation.userToken && active.appToken === installation.appToken &&
+        active.teamId === installation.teamId && active.userId === installation.userId &&
+        JSON.stringify(active.scopes) === JSON.stringify(installation.scopes)
+    },
+  })
 }
 
-export const slackPack = createSlackPack()
+export function createSlackSource(api?: SlackApiFactory): SourceAdapter {
+  return defineSource({
+    id: 'slack.user', platform: 'slack', connectorId: 'slack', name: 'Slack', identity: 'owner',
+    capabilities: { history: true, realtime: true, send: true, media: false },
+    risk: { level: 'low', note: 'A private Slack app reads your conversations and can send as you when granted chat:write.' },
+    setup: createSlackSetup(api),
+    connect: context => connectSlack(context, api),
+  })
+}

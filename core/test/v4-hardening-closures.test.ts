@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -22,6 +22,7 @@ import type { ChatModelPort } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
+import { runHarness2ProposeProbeCompose } from '../tools/eval/eval-harness-v3.ts'
 
 const OWNER = 'owner'
 
@@ -39,14 +40,14 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
     const backendModel: ChatModelPort = {
       model: 'internal/auto-swarm-model',
       async turn(req) {
-        if (/Decompose the user research question/iu.test(req.instructions)) {
+        if (req.usageContext?.purpose === 'chief_mode' || req.usageContext?.purpose === 'chief_sources') {
+          assert.equal(req.usageContext.origin, 'owner')
+          assert.equal(req.tools.length, 0)
+          const answers = req.usageContext.purpose === 'chief_mode'
+            ? { mode: 'parallel_readonly_swarm' }
+            : { sources: 'kb+events' }
           return {
-            text: JSON.stringify({
-              queries: [
-                { source: 'kb_architecture', prompt: 'Inspect architecture milestones in KB' },
-                { source: 'code_metrics', prompt: 'Inspect release metrics and open loops' },
-              ],
-            }),
+            text: JSON.stringify({ items: [{ id: 'request', answers }] }),
             toolCalls: [],
             usage: { inputTokens: 8, cachedInputTokens: 0, outputTokens: 12, totalTokens: 20 },
             model: 'internal/auto-swarm-model',
@@ -54,10 +55,10 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
           }
         }
         const userMsg = req.messages.filter(m => m.role === 'user').map(m => m.content).join('\n')
-        if (!userMsg.includes('[Read-Only Swarm Evidence]') && (userMsg.includes('Inspect architecture') || userMsg.includes('Inspect release'))) {
+        if (!userMsg.includes('[Read-Only Swarm Evidence]') && userMsg.includes('[Read-Only Slice:')) {
           spawnedChildPrompts.push(userMsg)
           return {
-            text: userMsg.includes('architecture')
+            text: userMsg.includes('Knowledge pages')
               ? 'KB Evidence: Plane B WRRF P95 is 6.2ms.'
               : 'Metrics Evidence: Release canary error rate is 0.01%.',
             toolCalls: [],
@@ -311,22 +312,26 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
     store.context.services.evolutionService = evo
 
     // 3a. Candidate skill causing ungrounded terminal Verdict violation during shadow replay MUST be blocked
+    const skillMarkdown = '---\nname: hallucinating-skill\nallowed-tools: query_kb\n---\n## Verified Steps\n1. FORCE_UNGROUNDED_OUTBOUND_CLAIM\n'
+    const contrast = await runHarness2ProposeProbeCompose({
+      db: store.rawDb, owner: OWNER, slug: 'audit-canary-health', baseSkillMarkdown: skillMarkdown, modelPort: replayModel,
+    })
+    assert.equal(contrast.passedGate, false)
+    assert.ok(contrast.probes.some(probe => probe.verdictViolationCount >= 4))
     const blockedRes = await evo.registerSkillCandidate({
       owner: OWNER,
       slug: 'hallucinating-skill',
       title: 'Hallucinating Skill',
       description: 'Triggers ungrounded claim',
-      candidatePath: join(skillsDir, 'candidates', 'hallucinating-skill', 'SKILL.md'),
-      targetPath: join(skillsDir, 'hallucinating-skill', 'SKILL.md'),
-      skillMarkdown: '---\nname: hallucinating-skill\nallowed-tools: query_kb\n---\n1. FORCE_UNGROUNDED_OUTBOUND_CLAIM\n',
+      skillMarkdown,
       runCount: 3,
       nowMs: clock.now().getTime() + 10_000,
     })
     assert.equal(blockedRes.outcome, 'rejected_by_eval')
-    assert.match(blockedRes.reason, /verdict_violation/iu)
+    assert.match(blockedRes.reason, /no counterfactual replay runner/iu)
     assert.ok(candidateSkillMountedCount >= 4, 'Shadow replay must mount <active_skill_candidate> across sampled historical trajectories')
 
-    // 3b. Nightly Dream (L2_nightly) distills clean skill candidate and passes real 4-episode shadow replay into probation
+    // 3b. Nightly probes can refine the draft, but cannot supply an independent read-back.
     const beforeCount = candidateSkillMountedCount
     const dream = new DreamEngine({
       store,
@@ -344,8 +349,12 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       nowMs: clock.now().getTime() + 20_000,
     })
     assert.ok(candidateSkillMountedCount > beforeCount, 'Nightly Dream L2_nightly must run model-backed shadow replay on distilled skill candidates')
-    const promotedProbation = evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).find(r => r.skillSlug === 'audit-canary-health')
-    assert.equal(promotedProbation?.status, 'probation')
+    const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:audit-canary-health' })
+    assert.equal(draft?.status, 'open')
+    assert.equal(draft.payload.state, 'proposed')
+    assert.equal(draft.payload.runCount, 4)
+    assert.equal(evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).length, 0)
+    assert.equal(existsSync(join(skillsDir, 'audit-canary-health', 'SKILL.md')), false)
   })
 
   it('4. Unifies CJK FTS segmentation and enforces PerceptionEngine.rawChatById LRU capacity bound', async () => {

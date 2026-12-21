@@ -44,7 +44,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
     const dir = mkdtempSync(join(tmpdir(), 'm9-packs-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
-    assert.deepEqual(DEFAULT_ENABLED_PACKS, ['coding', 'research', 'github'])
+    assert.deepEqual(DEFAULT_ENABLED_PACKS, ['coding', 'research', 'github', 'work'])
 
     const daemonWithoutCalendar = createSuperAgentDaemon({
       config: { owner: 'owner_m9', stateDir: join(dir, 's1'), apiPort: 0 },
@@ -52,7 +52,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
       token: 'm9-test-token-0001',
       hasModelCredentials: () => false,
     })
-    assert.deepEqual(daemonWithoutCalendar.packsEnabled, ['coding', 'research', 'github'])
+    assert.deepEqual(daemonWithoutCalendar.packsEnabled, ['coding', 'research', 'github', 'work'])
 
     const daemonWithCalendar = createSuperAgentDaemon({
       config: { owner: 'owner_m9', stateDir: join(dir, 's2'), apiPort: 0 },
@@ -60,7 +60,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
       token: 'm9-test-token-0002',
       hasModelCredentials: () => false,
     })
-    assert.deepEqual(daemonWithCalendar.packsEnabled, ['coding', 'research', 'github', 'personal-ops'])
+    assert.deepEqual(daemonWithCalendar.packsEnabled, ['coding', 'research', 'github', 'work', 'personal-ops'])
 
     const reg = new ScenarioPackRegistry()
     const detected = autoEnableDetectedPacks(reg, {
@@ -430,7 +430,6 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
         sources: [],
         caps: undefined,
         worker: undefined,
-        briefings: undefined,
         verifyBriefing: undefined,
         chats: undefined,
         documents: undefined,
@@ -462,7 +461,6 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
         sensorBus: undefined,
         workspaceWatcher: undefined,
         stallTimer: undefined,
-        dreamTimer: undefined,
         routineTimer: undefined,
         maintenanceTimer: undefined,
         maybeRunDeferredAgency: undefined,

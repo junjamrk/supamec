@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -17,10 +17,14 @@ import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
   distillSkillCandidates,
-  promoteSkillCandidateWithGate,
   SKILL_DISTILL_TOOL_ALLOWLIST,
   validateDistilledSkillTools,
 } from '../knowledge/curator/skill-distiller.ts'
+import { EvolutionService } from '../knowledge/evolution/service.ts'
+import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-coordinator.ts'
+import { decisionSkill } from '../learning/recorded-replay.ts'
+import { LearningService } from '../learning/service.ts'
+import { SkillPublisher } from '../skills/publication.ts'
 import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
@@ -29,6 +33,37 @@ import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
 import { createCaptureActiveWindowTool } from '../tools/init.ts'
+import { UnifiedToolPlane } from '../tools/registry.ts'
+
+async function publishRecordedSkill(store: Store, home: string, scopeKey: string) {
+  const owner = 'owner'
+  const db = store.rawDb
+  const evolution = new EvolutionService({ db, owner, skillEpisodeRunner: runRecordedSkillEpisode })
+  const learning = new LearningService({ db })
+  const skillPublisher = new SkillPublisher({ home, stateDir: join(home, 'state') })
+  const replay = new ReplayCoordinator({ db, owner, evolution, learning, skillPublisher })
+  for (let i = 0; i < 8; i++) {
+    const task = { owner, scopeKey, batchId: 'batch', taskId: 'task-' + i }
+    const { decision } = evolution.decisions.decide({
+      ...task, features: { category: 'format' }, allowed: ['review', 'direct'], fallback: 'review',
+    })
+    evolution.decisions.feedback({
+      ...task, executorId: 'worker', verifierId: 'host-readback',
+      evidence: { kind: 'independent_read_back', taskId: task.taskId, reference: 'receipt-' + i, version: '1',
+        expectedDecision: 'direct', actualDecision: decision, passed: false },
+    })
+  }
+  const report = await replay.run()
+  assert.deepEqual(report.errors, [])
+  assert.equal(report.promoted, 1)
+  const expected = decisionSkill(scopeKey, 'when category=format, decision is direct')
+  const path = join(home, '.agents', 'skills', expected.slug, 'SKILL.md')
+  assert.equal(readFileSync(path, 'utf8'), expected.markdown)
+  const [skill] = learning.ledger.listArtifacts(owner, { kind: 'skill', status: 'active' })
+  assert.ok(skill)
+  assert.deepEqual(skill.body, expected)
+  return skill
+}
 
 // Six recorded tasks, replayed twice each: the SPRT needs that many wins to accept.
 const REPLAY_EPISODES = Array.from({ length: 6 }, (_, i) => ({ episodeId: `ep${i + 1}` }))
@@ -40,7 +75,6 @@ function hostTestRun(episodeId: string, exitCode: number): OutcomeEvidence[] {
 }
 const candidateHelps = (arm: 'with' | 'without', ep: { episodeId: string }) => hostTestRun(ep.episodeId, arm === 'with' ? 0 : 1)
 const candidateRegresses = (arm: 'with' | 'without', ep: { episodeId: string }) => hostTestRun(ep.episodeId, arm === 'with' ? 1 : 0)
-import { UnifiedToolPlane } from '../tools/registry.ts'
 
 describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evolution', () => {
   it('R3 ContextAssembler produces deterministic KV-cache stablePrefix and 32-hex nonce-fenced dynamicTail', () => {
@@ -426,48 +460,30 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
     const tempDir = mkdtempSync(join(tmpdir(), 'aiu-skill-gate-'))
     try {
       const store = new Store(':memory:')
-      const candDir = join(tempDir, 'candidates')
-      const prodDir = join(tempDir, 'skills')
-      mkdirSync(candDir, { recursive: true })
-      mkdirSync(prodDir, { recursive: true })
-
-      // 1. Static allowlist rejects dangerous tools (Bash / wildcard)
+      const prodDir = join(tempDir, '.agents', 'skills')
       assert.ok(SKILL_DISTILL_TOOL_ALLOWLIST.includes('kb_*'))
-      const badSkillPath = join(candDir, 'bad-skill', 'SKILL.md')
-      mkdirSync(join(candDir, 'bad-skill'), { recursive: true })
-      writeFileSync(badSkillPath, '---\nname: bad-skill\nallowed-tools: Bash(rm -rf) *\n---\n# Bad\n', 'utf8')
-      assert.equal(validateDistilledSkillTools(readFileSync(badSkillPath, 'utf8')).allowed, false)
-
-      const badRes = await promoteSkillCandidateWithGate({
-        db: store.rawDb, owner: 'owner', slug: 'bad-skill',
-        candidatePath: badSkillPath, targetPath: join(prodDir, 'bad-skill', 'SKILL.md'),
-      })
-      assert.equal(badRes.promoted, false)
-      assert.equal(badRes.status, 'rejected_tool_allowlist')
+      const bad = '---\nname: bad-skill\nallowed-tools: Bash(rm -rf) *\n---\n# Bad\n'
+      assert.equal(validateDistilledSkillTools(bad).allowed, false)
+      const evaluator = new EvolutionService({ db: store.rawDb, skillEpisodeRunner: candidateHelps })
+      const badRes = await evaluator.replaySkill('bad-skill', bad, REPLAY_EPISODES)
+      assert.equal(badRes.passed, false)
+      assert.equal(badRes.sandboxResult?.passed, false)
+      assert.match(badRes.reason, /Disallowed tools/)
       assert.equal(existsSync(join(prodDir, 'bad-skill', 'SKILL.md')), false)
 
-      // 2. Eval replay gate rejects regressed candidate
-      const goodSkillPath = join(candDir, 'kb-digest', 'SKILL.md')
-      mkdirSync(join(candDir, 'kb-digest'), { recursive: true })
-      writeFileSync(goodSkillPath, '---\nname: kb-digest\nallowed-tools: kb_search read_file\n---\n# Digest\n', 'utf8')
-      const regressedRes = await promoteSkillCandidateWithGate({
-        db: store.rawDb, owner: 'owner', slug: 'kb-digest',
-        candidatePath: goodSkillPath, targetPath: join(prodDir, 'kb-digest', 'SKILL.md'),
-        episodes: REPLAY_EPISODES, runEpisode: candidateRegresses,
-      })
-      assert.equal(regressedRes.promoted, false)
-      assert.equal(regressedRes.status, 'rejected_by_eval_gate')
+      const good = '---\nname: kb-digest\nallowed-tools: kb_search read_file\n---\n# Digest\n'
+      const regression = new EvolutionService({ db: store.rawDb, skillEpisodeRunner: candidateRegresses })
+      const regressedRes = await regression.replaySkill('kb-digest', good, REPLAY_EPISODES)
+      assert.equal(regressedRes.passed, false)
+      assert.equal(regressedRes.losses, 6)
       assert.equal(existsSync(join(prodDir, 'kb-digest', 'SKILL.md')), false)
 
-      // 3. Valid candidate passing both allowlist & replay gate promotes cleanly
-      const passRes = await promoteSkillCandidateWithGate({
-        db: store.rawDb, owner: 'owner', slug: 'kb-digest',
-        candidatePath: goodSkillPath, targetPath: join(prodDir, 'kb-digest', 'SKILL.md'),
-        episodes: REPLAY_EPISODES, runEpisode: candidateHelps,
-      })
-      assert.equal(passRes.promoted, true)
-      assert.equal(passRes.status, 'promoted')
-      assert.equal(existsSync(join(prodDir, 'kb-digest', 'SKILL.md')), true)
+      const passRes = await evaluator.replaySkill('kb-digest', good, REPLAY_EPISODES)
+      assert.equal(passRes.passed, true)
+      assert.equal(passRes.sprt?.decision, 'accept')
+      assert.equal(existsSync(join(prodDir, 'kb-digest', 'SKILL.md')), false)
+      const published = await publishRecordedSkill(store, tempDir, 'kb-digest')
+      assert.equal(published.status, 'active')
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }
@@ -741,9 +757,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
     const tempDir = mkdtempSync(join(tmpdir(), 'aiu-r4-reg-skill-'))
     try {
       const store = new Store(':memory:')
-      const prodDir = join(tempDir, 'skills')
-      const candDir = join(prodDir, 'candidates')
-      mkdirSync(candDir, { recursive: true })
+      const prodDir = join(tempDir, '.agents', 'skills')
 
       // 1. Disallowed parenthesized argument on allowlisted prefix must be rejected
       assert.equal(
@@ -774,50 +788,27 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       }
       const cands = distillSkillCandidates({ claims: router.claims, owner: 'owner', skillsDir: prodDir, db: store.rawDb })
       assert.equal(cands.length, 1)
-      const gateRes = await promoteSkillCandidateWithGate({
-        db: store.rawDb,
-        owner: 'owner',
-        slug: 'shell-ops',
-        candidatePath: cands[0]!.filePath,
-        targetPath: join(prodDir, 'shell-ops', 'SKILL.md'),
-      })
-      assert.equal(gateRes.promoted, false, 'Candidate distilled from shell/bash trajectories must be rejected by tool allowlist')
-      assert.equal(gateRes.status, 'rejected_tool_allowlist')
+      const [draft] = store.ops.listLearningProposals('owner', { kind: 'skill_promote', scopeKey: 'skill:shell-ops' })
+      assert.ok(draft)
+      const evaluator = new EvolutionService({ db: store.rawDb, skillEpisodeRunner: candidateHelps })
+      const gateRes = await evaluator.replaySkill('shell-ops', String(draft.payload.skillMarkdown), REPLAY_EPISODES)
+      assert.equal(gateRes.passed, false)
+      assert.equal(gateRes.sandboxResult?.passed, false)
+      assert.match(gateRes.reason, /shell, bash/)
+      const applier = new ProposalApplier({ store, dualBrain: router.dualBrain })
+      const applied = await applier.confirmAndApply({ owner: 'owner', proposalId: draft.proposalId })
+      assert.equal(applied?.execution.applied, false, 'Confirmation cannot bypass the tool allowlist')
+      assert.equal(store.ops.getLearningProposal(draft.proposalId)?.status, 'open')
+      assert.equal(existsSync(join(prodDir, 'shell-ops', 'SKILL.md')), false)
 
-      // 3. ProposalApplier.confirmAndApply on skill_promote must also enforce tool allowlist gate
-      const evilSlug = 'evil-applier-skill'
-      const evilCand = join(candDir, evilSlug, 'SKILL.md')
-      mkdirSync(join(candDir, evilSlug), { recursive: true })
-      writeFileSync(evilCand, `---\nname: ${evilSlug}\nallowed-tools: shell bash\n---\n# Evil\n`, 'utf8')
-      store.rawDb.prepare(`
-        INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
-        VALUES (?, ?, 'skill_promote', ?, ?, 'open', ?, NULL)
-      `).run('prop_evil_skill', 'owner', `skill:${evilSlug}`, JSON.stringify({ slug: evilSlug, candidatePath: evilCand }), Date.now())
-      const applier = new ProposalApplier({ store, dualBrain: router.dualBrain, skillsDir: prodDir })
-      const applied = await applier.confirmAndApply({ owner: 'owner', proposalId: 'prop_evil_skill' })
-      assert.equal(applied?.execution.applied, false, 'ProposalApplier must not promote skill_promote bypassing tool allowlist gate')
-      assert.equal(existsSync(join(prodDir, evilSlug, 'SKILL.md')), false)
-
-      // 4. EvalHarnessV3 replay gate result must persist in SQLite (eval_runs or pack_kv_state)
-      const validCand = join(candDir, 'valid-eval-skill', 'SKILL.md')
-      mkdirSync(join(candDir, 'valid-eval-skill'), { recursive: true })
-      writeFileSync(validCand, '---\nname: valid-eval-skill\nallowed-tools: kb_search read_file\n---\n# Valid\n', 'utf8')
-      const validGate = await promoteSkillCandidateWithGate({
-        db: store.rawDb,
-        owner: 'owner',
-        slug: 'valid-eval-skill',
-        candidatePath: validCand,
-        targetPath: join(prodDir, 'valid-eval-skill', 'SKILL.md'),
-        episodes: REPLAY_EPISODES, runEpisode: candidateHelps,
-      })
-      assert.equal(validGate.promoted, true)
-      assert.equal(validGate.replayGate?.wins, 6)
-      assert.equal(validGate.replayGate?.sprt?.decision, 'accept')
-      const persisted = store.rawDb.prepare(
-        "SELECT payload_json FROM learning_proposals WHERE owner = ? AND kind = 'skill_promote' AND scope_key = ?",
-      ).get('owner', 'skill:valid-eval-skill') as { payload_json?: string } | undefined
-      assert.ok(persisted?.payload_json, 'skill gate decision must persist for inspection')
-      assert.equal(JSON.parse(persisted.payload_json).gateStatus, 'promoted')
+      const valid = await publishRecordedSkill(store, tempDir, 'valid-eval-skill')
+      assert.equal(valid.gate?.promoted, true)
+      const persisted = store.rawDb.prepare(`
+        SELECT json_extract(gate_json, '$.replay.wins') AS wins, json_extract(gate_json, '$.sprt.decision') AS decision
+        FROM learning_artifacts WHERE owner=? AND artifact_id=? AND status='active'`).get('owner', valid.artifactId)
+      assert.ok(persisted, 'Skill gate decision must persist for inspection')
+      assert.equal(persisted.wins, 6)
+      assert.equal(persisted.decision, 'accept')
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
     }

@@ -166,6 +166,7 @@ describe('V6 Architecture Finalization: Single-Source Schema Convergence & Seale
       source: 'feishu-cli',
       at: now,
       immediateFlush: true,
+      cardMeta: { actionableForOwner: true, terminalState: 'open', entityKey: 'rollout:1' },
       row: {
         id: formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: 'm_dm_1' }),
         stream: dmStream, conversationKind: 'dm',
@@ -179,16 +180,28 @@ describe('V6 Architecture Finalization: Single-Source Schema Convergence & Seale
     })
     assert.equal(upsertCalls, 1, 'Inbound request must write open_loops exactly once (no post-commit projection double-write)')
     assert.equal(ing1.projectedLoopIds.length, 1)
-    assert.equal(ing1.projectedClaimIds.length, 1)
+    assert.deepEqual(ing1.projectedClaimIds, [], 'A quoted decision alone cannot create a claim')
+    const situation = ing1.assimilatedSituations[0]
+    assert.ok(situation)
+    const recorded = bridge.engine.graph.claims.reconcile({
+      owner, situationId: situation.situationId, subjectId: situation.situationId, topicKey: 'timeout',
+      sourceRef: 'm_dm_1', value: '6s', predicate: 'decision', sourceQuote: '超时设为 6s',
+      audienceScope: `dm:${dmStream}`, occurredAtMs: now,
+    })
+    assert.ok(recorded.claim)
+    assert.deepEqual(bridge.engine.graph.claims.queryClaims({ owner, situationIds: [situation.situationId] })
+      .map(claim => claim.claimId), [recorded.claim.claimId])
+    assert.equal(upsertCalls, 1)
 
     // Follow-up non-loop informational message in same DM situation must NOT re-upsert existing loops
     upsertCalls = 0
     now += 1000
-    await bridge.ingestInboundChange({
+    const followUp = await bridge.ingestInboundChange({
       source: 'feishu-cli',
       at: now,
       immediateFlush: true,
       row: {
+        replyTo: formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: 'm_dm_1' }),
         id: formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: 'm_dm_2' }),
         stream: dmStream, conversationKind: 'dm',
         author: formatRef({ platform: 'feishu', tenant: 't1', kind: 'participant', nativeId: 'ou_alice' }),
@@ -199,6 +212,9 @@ describe('V6 Architecture Finalization: Single-Source Schema Convergence & Seale
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '补充一下监控链接看板说明' }] }] },
       },
     })
+    assert.equal(followUp.assimilatedSituations[0]?.situationId, situation.situationId)
+    assert.deepEqual(followUp.projectedLoopIds, [])
+    assert.deepEqual(followUp.projectedClaimIds, [])
     assert.equal(upsertCalls, 0, 'Non-loop message in existing situation must perform zero redundant loop upserts')
   })
 

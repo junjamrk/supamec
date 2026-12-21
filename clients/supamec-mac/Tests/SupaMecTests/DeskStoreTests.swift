@@ -115,8 +115,11 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let ep = try #require(result.episodes.first)
   #expect(ep.mergedCount == 2)
   #expect(ep.members.count == 2)
-  #expect(ep.title.contains("小林"))
-  #expect(ep.title.contains("2 项合并"))
+  #expect(ep.person == "小林")
+  let priorGroup = "ep_grp_\(DeskProjection.sha256Prefix("chat:发布 A:小林"))"
+  #expect(ep.originRefs.isSuperset(of: [ep.id, "obl_lin_1", "obl_lin_2", priorGroup]))
+  #expect(ep.plainDraftText.contains("核对周报"))
+  #expect(ep.plainDraftText.contains("确认灰度清单"))
   #expect(ep.wiki.allSatisfy { !$0.text.contains("。。") })
 }
 
@@ -166,12 +169,12 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let ep = try #require(result.episodes.first)
   let line = try #require(ep.wiki.first)
   #expect(line.observationRef == "observation/private/3")
-  #expect(line.refLabel == "observation #3")
+  #expect(line.refLabel == sessionText("macDeskEvidenceNumber", ["n": "3"]))
   #expect(!line.text.contains("。。"))
-  #expect(line.text.hasSuffix("。"))
+  #expect(line.text.contains("本人恢复了这项提醒"))
 }
 
-@Test func symmetricChatApprovalSolidEdgesAndAiCandidateEdge() throws {
+@Test func clueJoinsItsMembersWithoutInventingCrossProjectDependencies() throws {
   let aprFirst = try decodeJSON(
     LedgerPage.self,
     """
@@ -195,7 +198,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
         },
         {
           "id": "mr_17",
-          "project": "发布 A",
+          "project": "Unrelated",
           "state": "pending_me",
           "conclusion": "demo/work!17 · 待我评审",
           "systemOfRecord": "codebase-mr",
@@ -210,12 +213,20 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   )
   let proposals = ["chat_lin": try makeProposal(counterparty: "小林")]
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
+  let clue = ClueSummary(
+    id: "clue", title: "Release", lifecycle: "open", firstSeenAt: 1, lastActivityAt: 2,
+    streams: [], anchors: [], openLoops: [
+      .init(loopId: "apr_801", title: "Review", state: "pending_me", direction: "in"),
+      .init(loopId: "chat_lin", title: "Notes", state: "pending_me", direction: "in"),
+    ], relations: []
+  )
   let result = DeskProjection.build(
     page: aprFirst, details: [:], proposals: proposals, knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), now: now
+    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), clues: [clue], now: now
   )
-  #expect(result.edges.contains { $0.kind == .solid && $0.label == "同项目 · 发布 A" })
-  #expect(result.edges.contains { $0.kind == .dashed && $0.from == "ep_mr_17" && $0.to == "ep_apr_801" })
+  let chat = try #require(result.episodes.first { $0.primary.id == "chat_lin" })
+  #expect(result.edges.contains { $0.kind == .solid && $0.from == "ep_apr_801" && $0.to == chat.id })
+  #expect(!result.edges.contains { $0.from == "ep_mr_17" || $0.to == "ep_mr_17" })
 }
 
 @Test func conditionalWatchBlocksThenAutoWakesWithDraftIntact() throws {
@@ -226,6 +237,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
       "pending_me": [
         {
           "id": "mr_17",
+          "actionVersion": "mr-v2",
           "project": "发布 A",
           "state": "pending_me",
           "conclusion": "demo/work!17 · 待我评审",
@@ -259,23 +271,38 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   )
   let blockedApr = try #require(blocked.episodes.first { $0.id == "ep_apr_801" })
   #expect(blockedApr.status == .watching)
-  #expect(blockedApr.stageLabel == "待前置完成")
+  #expect(blockedApr.stageLabel == sessionText("macDeskBlocked"))
   #expect(blockedApr.blockedBy?.id == "ep_mr_17")
 
-  // Once prerequisite closes via WAL receipt or done_today, downstream approval wakes with full draft.
-  overlay.walReceipts = [
-    DeskWalReceipt(id: "wal1", idempotencyKey: "abc12345", episodeId: "ep_mr_17", targetLabel: "发布 A", text: "Approved", recordedAt: now)
-  ]
-  let woken = DeskProjection.build(
+  var receipt = DeskWalReceipt(id: "wal1", idempotencyKey: "abc12345", episodeId: "ep_mr_17",
+                               targetLabel: "发布 A", text: "Approved", recordedAt: now)
+  receipt.members = [DeskMemberVersion(.init(id: "mr_17", actionVersion: "mr-v1"))]
+  overlay.walReceipts = [receipt]
+  let stale = DeskProjection.build(
     page: pendingBoth, details: [:], proposals: [:], knowledgeById: [:],
+    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
+  )
+  #expect(stale.episodes.first { $0.id == "ep_apr_801" }?.blockedBy?.id == "ep_mr_17")
+  receipt.members = [DeskMemberVersion(.init(id: "mr_17", actionVersion: "mr-v2"))]
+  overlay.walReceipts = [receipt]
+  let delivered = DeskProjection.build(
+    page: pendingBoth, details: [:], proposals: [:], knowledgeById: [:],
+    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
+  )
+  #expect(delivered.episodes.first { $0.id == "ep_mr_17" }?.walReceipt?.id == "wal1")
+  #expect(delivered.episodes.first { $0.id == "ep_apr_801" }?.blockedBy?.id == "ep_mr_17")
+  let completed = LedgerPage(pending_me: Array(pendingBoth.pending_me.dropFirst()), waiting_other: [],
+                             done_today: Array(pendingBoth.pending_me.prefix(1)), life: [], snoozed: nil,
+                             verificationIncomplete: false)
+  let woken = DeskProjection.build(
+    page: completed, details: [:], proposals: [:], knowledgeById: [:],
     noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
   )
   let wokenApr = try #require(woken.episodes.first { $0.id == "ep_apr_801" })
   #expect(wokenApr.status == .pending)
-  #expect(wokenApr.stageLabel == "前置已完结")
+  #expect(wokenApr.stageLabel == sessionText("macDeskUnblocked"))
   #expect(wokenApr.blockedBy == nil)
-  #expect(wokenApr.suggestedWorker == .manus)
-  #expect(!(wokenApr.draftSegments ?? []).isEmpty)
+  #expect(wokenApr.plainDraftText.contains("APR_801"))
 }
 
 @Test func manualMergeCombinesEpisodesAndRankingPromotesStaleFirst() throws {
@@ -334,7 +361,10 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
     noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), now: now
   )
   let byLev = DeskProjection.rankPending(base.episodes, mode: .leverage)
+  #expect(byLev.map(\.id) == base.episodes.map(\.id))
   #expect(byLev.first?.id == "ep_mr_17")
+  let ready = DeskProjection.rankPending(base.episodes, mode: .leverage, ready: ["apr_801"])
+  #expect(ready.first?.id == "ep_apr_801")
   let byQuick = DeskProjection.rankPending(base.episodes, mode: .quick)
   #expect(byQuick.first?.systemOfRecord == "chat")
   let byDeadline = DeskProjection.rankPending(base.episodes, mode: .deadline)
@@ -342,7 +372,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
 
   // Stale item always floats to index 0, even in leverage mode.
   var overlay = DeskOverlay()
-  overlay.staleReasons["ep_apr_801"] = "收到新变更"
+  overlay.staleReasons["ep_mr_17"] = "收到新变更"
   let linId = try #require(base.episodes.first { $0.person == "小林" }?.id)
   let zhouId = try #require(base.episodes.first { $0.person == "小周" }?.id)
   overlay.merges = [(srcId: zhouId, dstId: linId)]
@@ -355,37 +385,38 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let combined = try #require(merged.episodes.first { $0.id == linId })
   #expect(combined.isManualMerge)
   #expect(combined.mergedCount == 2)
+  #expect(combined.originRefs.isSuperset(of: [linId, zhouId]))
   let staleFirst = DeskProjection.rankPending(merged.episodes, mode: .leverage)
-  #expect(staleFirst.first?.id == "ep_apr_801")
+  #expect(staleFirst.first?.id == "ep_mr_17")
 
   // Ensure forbidden jargon never appears in projected user-facing labels.
   for ep in merged.episodes {
-    let intel = DeskProjection.intel(for: ep, allPending: staleFirst, mode: .leverage, frozen: false)
-    let blob = [ep.title, ep.ownerLabel, ep.stageLabel, ep.tag, intel.signal, intel.why, intel.quickLabel].joined(separator: " ")
+    let blob = [ep.title, ep.ownerLabel, ep.stageLabel, ep.tag].joined(separator: " ")
     #expect(!blob.contains("球"))
   }
 }
 
 @MainActor
-@Test func deskSubViewExcludesFunnelAndCockpitRendersOffscreen() throws {
+@Test func sessionDeskOpensTheQueueFromCanvasAndRendersTheCockpitOffscreen() async throws {
+  let context = try SessionFixtures.context(port: 29499, using: AccountHTTP.self)
+  await context.refresh()
+  let inbox = context.reader
+  let sa = context.store
+  try #require(sa.navigation.current?.surface == "builtin:chief")
+  sa.navigation.showBrain(.learning)
+  #expect(sa.navigation.current?.surface == "builtin:brain" && sa.navigation.brainTab == .learning)
+  sa.navigation.showDesk()
+  #expect(sa.navigation.selection == .desk && inbox.desk.subView == .canvas)
+  let shell = NativeSessionDesk(reader: inbox, reduceMotion: true, messageSize: 15) { _, _ in AnyView(EmptyView()) }
+  let shellHost = NSHostingView(rootView: shell)
+  shellHost.frame = NSRect(x: 0, y: 0, width: 1280, height: 820)
+  shellHost.layoutSubtreeIfNeeded()
+  context.openEpisode("ep-selected")
+  #expect(sa.navigation.selection == .desk && inbox.desk.subView == .queue)
+  #expect(inbox.desk.selectedId == "ep-selected")
   let subViews: [DeskSubView] = [.queue, .canvas]
   #expect(subViews.map(\.rawValue) == ["queue", "canvas"])
 
-  let client = try CoreClient(
-    baseURL: URL(string: "http://127.0.0.1:29499")!,
-    token: "synthetic-test-token"
-  )
-  let inbox = CoreInbox(client: client)
-  let tempRoot = FileManager.default.temporaryDirectory
-    .appendingPathComponent("supamec-desk-ui-\(UUID().uuidString)", isDirectory: true)
-  defer { try? FileManager.default.removeItem(at: tempRoot) }
-  let sa = SuperAgentStore(
-    rootDirectory: tempRoot,
-    autoProbe: false,
-    vaultStorage: InMemoryVaultStorage(),
-    coreBaseURL: URL(string: "http://127.0.0.1:29499")!,
-    bearerToken: "synthetic-test-token"
-  )
   sa.harness.harnessRuns = [
     HarnessRun(runId: "run_1", owner: "owner", title: "Synthetic Audit", goal: "Check bounds", state: .running),
   ]

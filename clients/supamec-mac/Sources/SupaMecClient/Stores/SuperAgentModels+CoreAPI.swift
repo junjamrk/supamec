@@ -315,15 +315,6 @@ public struct HarnessDiffNote: Equatable, Identifiable, Sendable {
   public let sentAt: Int64?
 }
 
-public struct HarnessLiveEvent: Equatable, Identifiable, Sendable {
-  public let id: String
-  public let event: String
-  public let runId: String?
-  public let sessionId: String?
-  public let summary: String
-  public let receivedAt: Date
-}
-
 public struct HarnessTranscriptToolCall: Equatable, Identifiable, Sendable {
   public let id: String
   public let name: String
@@ -340,20 +331,6 @@ public struct HarnessTranscriptItem: Equatable, Identifiable, Sendable {
   public let toolName: String?
   public let isError: Bool
   public let createdAt: Int64?
-}
-
-public enum HarnessApprovalDecision: String, CaseIterable, Codable, Sendable {
-  case approveOnce = "approve_once"
-  case alwaysAllowRule = "always_allow_rule"
-  case deny = "deny"
-
-  public var label: String {
-    switch self {
-    case .approveOnce: return "单次允许"
-    case .alwaysAllowRule: return "始终允许规则"
-    case .deny: return "拒绝"
-    }
-  }
 }
 
 public struct HarnessApprovalEvent: Equatable, Identifiable, Sendable {
@@ -623,68 +600,6 @@ public struct LearningProposal: Codable, Equatable, Identifiable, Sendable {
     try c.encode(evidence, forKey: .evidence)
     try c.encode(status, forKey: .status)
     try c.encodeIfPresent(createdAt, forKey: .createdAt)
-  }
-}
-
-public struct PolicySimulateToolResult: Codable, Equatable, Sendable {
-  public let mode: String
-  public let decision: String
-  public let reason: String
-  public let matchedRules: [String]
-  public let taintRisk: Bool
-  public let effectiveSensitivity: String
-  public let egressAllowed: Bool
-
-  public init(
-    mode: String = "tool",
-    decision: String,
-    reason: String,
-    matchedRules: [String] = [],
-    taintRisk: Bool = false,
-    effectiveSensitivity: String = "normal",
-    egressAllowed: Bool = false
-  ) {
-    self.mode = mode
-    self.decision = decision
-    self.reason = reason
-    self.matchedRules = matchedRules
-    self.taintRisk = taintRisk
-    self.effectiveSensitivity = effectiveSensitivity
-    self.egressAllowed = egressAllowed
-  }
-}
-
-public struct PolicySimulateOutboundResult: Codable, Equatable, Sendable {
-  public let mode: String
-  public let initiativeLevel: Int
-  public let configuredLevel: String
-  public let effectiveLevel: String
-  public let redlineHits: [String]
-  public let loophole5TrustDowngrade: Bool
-  public let circuitBreakerRemainingQuota: Int
-  public let allowedWithoutApproval: Bool
-  public let reason: String
-
-  public init(
-    mode: String = "outbound",
-    initiativeLevel: Int,
-    configuredLevel: String,
-    effectiveLevel: String,
-    redlineHits: [String] = [],
-    loophole5TrustDowngrade: Bool = false,
-    circuitBreakerRemainingQuota: Int = 0,
-    allowedWithoutApproval: Bool = false,
-    reason: String
-  ) {
-    self.mode = mode
-    self.initiativeLevel = initiativeLevel
-    self.configuredLevel = configuredLevel
-    self.effectiveLevel = effectiveLevel
-    self.redlineHits = redlineHits
-    self.loophole5TrustDowngrade = loophole5TrustDowngrade
-    self.circuitBreakerRemainingQuota = circuitBreakerRemainingQuota
-    self.allowedWithoutApproval = allowedWithoutApproval
-    self.reason = reason
   }
 }
 

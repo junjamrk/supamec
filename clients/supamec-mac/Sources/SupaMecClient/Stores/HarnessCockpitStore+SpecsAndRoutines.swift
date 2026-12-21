@@ -740,7 +740,6 @@ extension HarnessCockpitStore {
         iconAsset: "agent_coder",
         enforcement: .approval,
         role: "MR Reviewer",
-        model: "gpt-5",
         sandbox: .readOnly,
         systemPrompt: "只读审查 MR 变更与回归风险。"
       ),
@@ -749,11 +748,9 @@ extension HarnessCockpitStore {
         name: "代码代理",
         kind: .configured,
         summary: "在隔离 worktree 内分析缺陷、修复代码与跑测试。",
-        defaultRuntimeId: "local:claude",
         iconAsset: "agent_coder",
         enforcement: .approval,
         role: "Coding Worker",
-        model: "claude-sonnet-4-5",
         sandbox: .workspaceWrite,
         systemPrompt: "在独立 worktree 中完成代码修改，先跑单测再提交 diff。"
       ),
@@ -762,11 +759,9 @@ extension HarnessCockpitStore {
         name: "个人幕僚",
         kind: .ephemeral,
         summary: "汇总上下文、整理知识页并草拟待审批回复。",
-        defaultRuntimeId: "local:claude",
         iconAsset: "agent_chief",
         enforcement: .hard,
         role: "Chief Assistant",
-        model: "claude-sonnet-4-5",
         sandbox: .readOnly,
         systemPrompt: "遵循只读原则，所有对外发言必须生成待审批草稿。"
       ),

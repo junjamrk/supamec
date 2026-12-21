@@ -29,6 +29,7 @@ public struct AbortChiefSessionResponse: Codable, Hashable, Sendable {
 
 public struct AskChiefBody: Codable, Hashable, Sendable {
   public var question: String
+  public var mainConversation: Bool?
   public var sensitivity: Sensitivity?
   public var requestId: String?
   public var request_id: String?
@@ -47,8 +48,9 @@ public struct AskChiefBody: Codable, Hashable, Sendable {
   public var provenance: Provenance?
   public var history: [HistoryItem]?
 
-  public init(question: String, sensitivity: Sensitivity? = nil, requestId: String? = nil, request_id: String? = nil, sessionId: String? = nil, session_id: String? = nil, scopeKey: String? = nil, scope_key: String? = nil, stream: Stream? = nil, project: String? = nil, appliesTo: [String]? = nil, applies_to: [String]? = nil, maxTurns: Int? = nil, timeoutMs: Int? = nil, maxTotalTokens: Int? = nil, provenance: Provenance? = nil, history: [HistoryItem]? = nil) {
+  public init(question: String, mainConversation: Bool? = nil, sensitivity: Sensitivity? = nil, requestId: String? = nil, request_id: String? = nil, sessionId: String? = nil, session_id: String? = nil, scopeKey: String? = nil, scope_key: String? = nil, stream: Stream? = nil, project: String? = nil, appliesTo: [String]? = nil, applies_to: [String]? = nil, maxTurns: Int? = nil, timeoutMs: Int? = nil, maxTotalTokens: Int? = nil, provenance: Provenance? = nil, history: [HistoryItem]? = nil) {
     self.question = question
+    self.mainConversation = mainConversation
     self.sensitivity = sensitivity
     self.requestId = requestId
     self.request_id = request_id

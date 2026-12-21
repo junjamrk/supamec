@@ -18,7 +18,15 @@ function resolveLoaderFromContext(
   throw new Error('SkillLoader is not configured on this host')
 }
 
-export function createSkillTools(loader?: SkillLoader): CanonicalToolDescriptor[] {
+type SkillGrants = (context: ToolExecutionContext) => readonly string[]
+
+export function createSkillTools(loader?: SkillLoader, grants?: SkillGrants): CanonicalToolDescriptor[] {
+  function check(ctx: ToolExecutionContext, name: string, tool: string) {
+    if (grants && (!grants(ctx).includes(name) || loader?.isToolAllowed(tool, [name]) === false)) {
+      throw new ToolPolicyBlockedError('policy_denied', tool, 'Skill not enabled for this session')
+    }
+  }
+
   const readSkillTool: CanonicalToolDescriptor<{ name?: string; action?: 'read' | 'list' }, unknown> = {
     name: 'read_skill',
     description: 'List installed SKILL.md playbooks or activate a skill by name (L1/L2 progressive disclosure).',
@@ -39,9 +47,11 @@ export function createSkillTools(loader?: SkillLoader): CanonicalToolDescriptor[
     async execute(input, ctx) {
       const activeLoader = resolveLoaderFromContext(loader, ctx)
       if (input.action === 'list' || !input.name) {
-        const skills = await (activeLoader.listSkills?.() ?? [])
+        const allowed = grants && new Set(grants(ctx))
+        const skills = (await (activeLoader.listSkills?.() ?? [])).filter(s => !allowed || allowed.has(s.name))
         return { ok: true, count: skills.length, skills }
       }
+      check(ctx, input.name, 'read_skill')
       const loaded = await (activeLoader.readSkill?.(input.name) ?? activeLoader.getSkill?.(input.name) ?? null)
       if (!loaded) {
         return { ok: false, error: `Skill not found: ${input.name}` }
@@ -72,6 +82,7 @@ export function createSkillTools(loader?: SkillLoader): CanonicalToolDescriptor[
     }).strict(),
     execute(input, ctx) {
       const activeLoader = resolveLoaderFromContext(loader, ctx) as SkillLoader
+      check(ctx, input.name, 'read_skill_reference')
       if (typeof activeLoader.readSkillReference !== 'function') {
         throw new Error('SkillLoader.readSkillReference is not available on this host')
       }
@@ -103,6 +114,7 @@ export function createSkillTools(loader?: SkillLoader): CanonicalToolDescriptor[
       timeoutMs: z.number().int().min(500).max(60_000).optional(),
     }).strict(),
     execute(input, ctx) {
+      check(ctx, input.name, 'run_skill_script')
       if (ctx.policyGate) {
         const verdict = ctx.policyGate.evaluateToolCall({
           owner: ctx.owner,
@@ -137,9 +149,9 @@ export function createSkillTools(loader?: SkillLoader): CanonicalToolDescriptor[
 export function registerSkillTools(
   registry: ToolRegistry,
   loader?: SkillLoader,
-  opts: { replace?: boolean } = {},
+  opts: { replace?: boolean; grants?: SkillGrants } = {},
 ): CanonicalToolDescriptor[] {
-  const tools = createSkillTools(loader)
-  registry.registerMany(tools, opts)
+  const tools = createSkillTools(loader, opts.grants)
+  registry.registerMany(tools, { replace: opts.replace })
   return tools
 }

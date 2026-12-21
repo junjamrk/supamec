@@ -39,7 +39,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         UNUserNotificationCenter.current().delegate = self
       }
       workspace.startReceipts()
-      workspace.startAccountChats()
+      workspace.startSessionWorkspace()
       showMain()
       if Bundle.main.bundleIdentifier == DesktopMigration.appDomain,
          DesktopMigration.needsPermissionNotice() {
@@ -174,9 +174,8 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     let info = response.notification.request.content.userInfo
     let clicked = response.actionIdentifier == UNNotificationDefaultActionIdentifier
     Task { @MainActor in
-      if clicked, info["receipt"] != nil {
-        if await self.coreWorkspace?.openReceipt(info) == true {
-          self.inbox?.personalInbox?.resetSuperAgentToNormal()
+      if clicked, info["alert"] != nil {
+        if await self.coreWorkspace?.openAlert(info) == true {
           self.showMain()
         }
       }

@@ -91,7 +91,7 @@ it('publishes only private wakeups for committed owner receipts and checks acces
   assert.equal((await publicReader.read()).done,true)
 })
 
-it('preserves the native draft on arrival and catches up once across two Pachat processes',
+it('keeps Watch updates in the inbox without a system banner or interrupting the native draft',
   { skip:!process.env.MEC_RECEIPT_GALLERY,timeout:100_000 }, async t => {
   let visible = true
   const clock = new VirtualClock()
@@ -146,9 +146,8 @@ it('preserves the native draft on arrival and catches up once across two Pachat 
   await second
   for (const [i,name] of ['active','resumed'].entries()) {
     const report=JSON.parse(readFileSync(join(dir,name+'.json'),'utf8'))
-    assert.equal(report.count,1)
-    assert.equal(report.decision,saved[i]!.decisionId)
-    assert.ok(report.id.endsWith('.'+saved[i]!.id))
+    assert.equal(report.count,0)
+    assert.equal(report.id,saved[i]!.id)
     assert.equal(report.draftPreserved,true)
   }
 })

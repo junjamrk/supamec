@@ -8,7 +8,7 @@ const pureCaches: Readonly<Record<string, string>> = {
   'packs/coding/code-intel/ast-parser.ts:initializedWasmBinaryPath': 'Cache key for the parser library WASM initialization.',
   'packs/coding/code-intel/ast-parser.ts:wasmInitPromise': 'Coalesces initialization of the same parser binary, clearing failed loads.',
 }
-const instanceStateTypes = new Set(['Map', 'Set', 'WeakMap', 'WeakSet', 'ParsedPageCache', 'CoreContext', 'RouterBudgetPool', 'BrainGitLocks', 'ReadSlots', 'ScenarioPackRegistry'])
+const instanceStateTypes = new Set(['Map', 'Set', 'WeakMap', 'WeakSet', 'ParsedPageCache', 'CoreContext', 'UsageLedger', 'BrainGitLocks', 'ReadSlots', 'ScenarioPackRegistry'])
 
 function unwrap(node: ts.Expression): ts.Expression {
   while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)

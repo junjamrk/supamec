@@ -77,7 +77,7 @@ export function learningArtifactId(input: {
   const identity = input.body.kind === 'playbook_bullet'
     ? input.body.text
     : input.body.kind === 'skill'
-      ? input.body.slug
+      ? JSON.stringify([input.body.slug, input.body.markdown])
       : input.body.kind === 'rule'
         ? `${input.body.scopeKey}\0${input.body.ruleText}`
         : input.body.kind === 'preference'

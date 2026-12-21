@@ -19,7 +19,7 @@ IM 网关    → 授权会话   → Change          ↗                   ↓
 | 授权本地执行和自动验收 | [CI 沙箱修复与个人承诺台账](LOCAL-WORKFLOWS.md) | 仅主机提供的能力，可生成独立副本。 |
 | 有分页、缺口或自定义数据源的集成 | 可信 ScenarioPack 的 [observationSource](../core/connectors/observation-source.ts) | 宿主分配安装身份、授权版本、档案范围和撤销方式。 |
 | 原生消息、回复、群成员与身份 | [IM 适配器](../packs/im-ingress/index.ts) 或平台包 | 依据实际可见会话、成员和授权记录。 |
-| 可执行插件、工具、外部动作 | 现有 [动态插件](../packs/dynamic-loader.ts)、MCP、受控外发路径 | 独立审查信任、沙箱、授予的动作、幂等与回读。安装观测应用不会赋予这些权限。 |
+| 可执行插件、工具、外部动作 | 现有 [动态插件](../packs/scenario-loader.ts)、MCP、受控外发路径 | 独立审查信任、沙箱、授予的动作、幂等与回读。安装观测应用不会赋予这些权限。 |
 
 ## 用户如何安装和停用
 
@@ -30,26 +30,68 @@ IM 网关    → 授权会话   → Change          ↗                   ↓
 
 **范围**　当前是单机、单个守护进程管理的应用目录。生产者由使用者另行运行。支持通过命令行签名、本地发布、从指定 HTTPS 位置同步和回滚候选包。见[发布与沙箱](APP-DISTRIBUTION.md)。未提供托管商店、支付或第三方代码自动执行。应用不能指定可执行入口、外部 URL、系统路径、交易账号、数据库权限或任意工具。
 
+## 信任与执行权限
+
+场景包使用同一份 [清单与校验规则](../core/extensions/scenario-manifest.ts)。开发时可从 [SDK](../core/sdk/index.ts) 引入 `scenarioManifestSchema` 与 `ScenarioManifest`。安装只认可本次批准的清单摘要。市场出现更新后，正在运行的界面、权限和任务保持原版本，直到批准更新。
+
+| 等级 | 宿主授予的范围 |
+|---|---|
+| `data` | 读取独立的观测日志，按声明触发无工具的专家。四个内置目录应用属于此类。 |
+| `declarative` | 可声明由宿主单独授权的 MCP 进程。宿主核对绝对路径、完整参数、沙箱和允许的域名。目录安装不授予 MCP 权限。 |
+| `sandboxed-ui` | 使用 `ui://<id>/index.html`，通过 MCP Apps 读取本会话、提交清单声明的模拟动作。确认窗口由宿主呈现。 |
+| `trusted-worker` | 运行内置工作进程，或按宿主授信标识或公钥和摘要加载工作进程。每项权限仍需宿主授予。 |
+
+工作进程与 MCP 包的入口清单名为 `scenario.json`。动态安装的目录名与场景 ID 相同。修改签名、权限、入口或内容后，须重新核对完整性和授权。参见[加载器](../packs/scenario-loader.ts)和[签名校验](../packs/scenario-loader-security.ts)。
+
 ## 开发者如何发行一个新场景
 
 将一份 UTF-8 JSON 清单保存为 `<stateDir>/apps/catalog/kiln.json`，再刷新市场。应用 ID 与文件名需相同，不能覆盖发行目录中的同名应用。新增应用无需编辑 Core 或内置场景包列表。
 
 ```json
 {
-  "protocol": "supamec.app.v1",
+  "protocol": "supamec.scenario.v1",
   "id": "kiln",
   "name": "窑炉温度",
   "author": "工坊",
   "version": "1.0.0",
   "description": "根据授权的温度观测记录提示读数异常。",
-  "source": { "protocol": "observation.v1", "pollIntervalMs": 30000 },
-  "agents": [
+  "trust": "data",
+  "sources": {
+    "reads": [], "brings": [],
+    "observation": { "protocol": "observation.v1", "pollIntervalMs": 30000 }
+  },
+  "sessions": [{ "kind": "app", "unit": "per-installation", "surface": "builtin:feed" }],
+  "tools": { "mcp": [] },
+  "actions": [], "automations": [], "skills": [],
+  "assistants": [
     { "id": "inspect", "name": "温度复核", "task": "核对读数与上限，只报告异常和缺失字段。" }
   ]
 }
 ```
 
-用空数组 `agents: []` 可以只做观测。每个应用最多声明四个不同 ID 的专家，轮询间隔为 10 秒到 24 小时。协议由 [appManifestV1](../core/extensions/app-manifest.ts) 校验，权限由宿主推导。应用清单映射到现有 ScenarioPack，专家映射到 AgentSpec。宿主固定了内置运行时、禁用工具、无共享记忆、严格发送模式和单轮预算。隔离专家的运行轨迹不进入工作记忆整理。
+用空数组 `assistants: []` 可以只做观测。每个应用最多声明四个不同 ID 的专家，轮询间隔为 10 秒到 24 小时。协议由 [catalogScenarioSchema](../core/extensions/scenario-manifest.ts) 校验，权限由宿主推导。应用清单映射到现有 ScenarioPack，专家映射到 AgentSpec。宿主固定了内置运行时、禁用工具、无共享记忆、严格发送模式和单轮预算。隔离专家的运行轨迹不进入工作记忆整理。
+
+### 给安装的场景安排定时任务
+
+要让上面的应用单独定时运行，把 `trust` 改为 `declarative`，将 `automations` 的值替换为下面的数组。也可用于 `sandboxed-ui`。应用安装提示会列出任务、执行助手、时间表达式与时区。
+
+```json
+[
+  {
+    "id": "daily",
+    "title": "窑炉日报",
+    "by": "inspect",
+    "when": { "kind": "cron", "scheduleExpr": "30 17 * * 1-5", "timeZone": "Asia/Singapore" },
+    "origin": "pack",
+    "instructions": "只总结本次任务中有依据的异常，没有新证据时保持静默。",
+    "runsIn": { "kind": "new" },
+    "resultsTo": { "session": true, "briefing": true },
+    "silentWhenIdle": true
+  }
+]
+```
+
+任务只能使用同一份清单已经声明的助手。每轮在新上下文里运行，不加载其他会话、工具或共享记忆，不向聊天发送。要按单条观测调用助手，用上面的观测触发器。结果可以进入应用自己的会话以及下一期幕僚简报。两个去向都关闭时只保留运行记录。每个任务有稳定的 ID，负责人可以暂停、恢复或手动运行一次。暂停期间手动运行不会重新启用定时器。停用应用会暂停任务并撤销执行权限。重新启用同一版本后保留之前的暂停状态。
 
 ### 生产者提交数据
 
@@ -94,11 +136,11 @@ node --input-type=module -e '
 
 | 字段 | 宿主执行的约束 |
 | --- | --- |
-| `agents[].when` | 按一个观测字段与声明的常量做严格相等比较。缺失或不等则跳过，本次依赖它的任务也会跳过。 |
-| `agents[].after` | 仅能引用清单中排在前面的不同专家。无依赖者同批派发。依赖者等待运行与会话匹配的结果，收到的上游正文仍视为不可信数据。 |
+| `assistants[].when` | 按一个观测字段与声明的常量做严格相等比较。缺失或不等则跳过，本次依赖它的任务也会跳过。 |
+| `assistants[].after` | 仅能引用清单中排在前面的不同专家。无依赖者同批派发。依赖者等待运行与会话匹配的结果，收到的上游正文仍视为不可信数据。 |
 | `memory.recent` | 由所有者授权，取同一所有者、来源、安装、清单版本和对象下时间更早的 1 至 8 条观测。只有验收通过的历史结果可进入下次上下文。专家无法搜索其他记忆。 |
 | `maxRunsPerHour` | 应用默认最多每小时 10 次专家派发，单轮、4096 token、60 秒。应用、全局或单例程额度不足时排队，复用已完成步骤。派工失败或回执异常会留下错误。 |
-| `workflow.capability`、`agents[].route`、`learning.autoBatchSize` | 受信任的主机能力在派工前选定路线，主机独立核验，达到样本门槛后自动评估。无法通过人工提交答案或提前闭批。 |
+| `workflow.capability`、`assistants[].route`、`learning.autoBatchSize` | 受信任的主机能力在派工前选定路线，主机独立核验，达到样本门槛后自动评估。无法通过人工提交答案或提前闭批。 |
 | `workflow.transfer` | 默认关闭。开启须批准 `history:verified`，允许同一安装和清单版本的不同任务复用宿主从验收结果提取的有限经验。与同对象近期历史 `history:subject` 分开。详见[长期记忆边界](VERIFIED-TRANSFER.md)。 |
 | `acceptance` | 指定需要已执行的专家、外部回读字段与期望值。所有者在「运行记录」填写独立依据、版本和实际值。记录者须核实依据的真实性。只有应用输出、缺少结果、复用证据或旧授权均不能通过。 |
 | `learning` | 以一个有界分类字段、允许的建议列表与回退选项生成建议。运行结束后冻结分类建议，独立复核需要给出正确选项。与验收条件矛盾的反馈会拒绝。通过下一批影子评估才可改变后续建议。不会据此自动发消息、重跑 CI 或执行交易。 |

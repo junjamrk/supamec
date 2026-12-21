@@ -1,28 +1,7 @@
 import AppKit
-import Combine
-import CryptoKit
 import Foundation
 import SwiftUI
-
-public enum DeskWorker: String, CaseIterable, Identifiable, Sendable {
-  case codex, claude, manus
-  public var id: String { rawValue }
-  public var name: String {
-    switch self {
-    case .codex: return "Codex"
-    case .claude: return "Claude"
-    case .manus: return "Manus"
-    }
-  }
-  public var role: String {
-    switch self {
-    case .codex: return "代码与 MR 评审"
-    case .claude: return "会话核对与起草"
-    case .manus: return "跨系统前置整理"
-    }
-  }
-  public var assetName: String { rawValue }
-}
+import SupaMecAPI
 
 public enum DeskSubView: String, Equatable {
   case queue, canvas
@@ -33,9 +12,9 @@ public enum DeskSortMode: String, CaseIterable, Identifiable {
   public var id: String { rawValue }
   var label: String {
     switch self {
-    case .leverage: return "解阻塞"
-    case .quick: return "先易后难"
-    case .deadline: return "按逾期"
+    case .leverage: return sessionText("sort_leverage")
+    case .quick: return sessionText("sort_quick")
+    case .deadline: return sessionText("sort_deadline")
     }
   }
 }
@@ -45,38 +24,18 @@ public enum DeskCanvasAxis: String, CaseIterable, Identifiable {
   public var id: String { rawValue }
   var label: String {
     switch self {
-    case .project: return L10n.text("按所属项目", "By Project")
-    case .person: return L10n.text("按协作人", "By Person")
-    case .stage: return L10n.text("按处理状态", "By Status")
+    case .project: return sessionText("desk_detail_by_project")
+    case .person: return sessionText("macDeskByPerson")
+    case .stage: return sessionText("desk_detail_by_status")
     }
   }
-}
-
-public enum DeskJobStatus: String, Equatable {
-  case idle, running, done, stale
-}
-
-public struct DeskWorkerJob: Identifiable, Equatable {
-  public let id: String
-  public let worker: DeskWorker
-  public let episodeId: String
-  public var status: DeskJobStatus
-  public var summary: String
-  public var bullets: [String]
-  public let boundRev: Int
-  public let startedAt: Date
-  public var finishedAt: Date?
-}
-
-public struct DeskAgentLog: Identifiable, Equatable {
-  public let id: String
-  public let at: Date
-  public let episodeId: String
-  public let episodeTitle: String
-  public var status: DeskJobStatus
-  public var title: String
-  public var detail: String
-  public let boundRev: Int
+  var zoneTitle: String {
+    switch self {
+    case .project: return sessionText("desk_detail_project")
+    case .person: return sessionText("desk_detail_person")
+    case .stage: return sessionText("desk_detail_stage")
+    }
+  }
 }
 
 public struct DeskEdge: Identifiable, Equatable {
@@ -97,6 +56,7 @@ public struct DeskWalReceipt: Identifiable, Equatable {
   public let recordedAt: Date
   public var autonomy: String?
   public var intentId: String?
+  var members: [DeskMemberVersion] = []
 
   public init(
     id: String,
@@ -123,9 +83,10 @@ public struct DeskWalReceipt: Identifiable, Equatable {
       return nil
     }
     switch level {
-    case "auto_undo": return "〔AI分身 · 60秒可撤回〕"
-    case "silent_auto": return "〔AI分身 · 静默〕"
-    case "observe", "draft", "ask": return "〔手动签发 · \(autonomyLevelLabel(level))〕"
+    case "auto_undo": return sessionText("level_auto_undo")
+    case "silent_auto": return sessionText("level_silent_auto")
+    case "observe", "draft", "ask":
+      return sessionText("macDeskManualApproval", ["level": sessionText("level_\(level)")])
     default: return "〔\(level)〕"
     }
   }
@@ -160,14 +121,6 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     self.verificationBadge = verificationBadge
     self.slowSourceLabel = slowSourceLabel
   }
-}
-
-struct DeskSimulatedMessage: Identifiable, Equatable {
-  let id: String
-  let episodeId: String
-  let author: String
-  let text: String
-  let at: Date
 }
 
 struct DeskKnowledgeSummary: Identifiable, Equatable {
@@ -231,97 +184,70 @@ enum DeskCoreBucket: String, Equatable {
   case pendingMe, waitingOther, snoozed, doneToday, life
 }
 
+struct DeskMemberVersion: Equatable, Sendable {
+  let id: String
+  let actionVersion: String?
+
+  init(_ item: PrepareDeliveryBody.ObligationValue) {
+    id = item.id
+    actionVersion = item.actionVersion
+  }
+
+  init(_ item: LedgerItem) {
+    id = item.id
+    actionVersion = item.actionVersion
+  }
+}
+
+/// A harness run started from a task (its originRef is the task's primary obligation), as the web's jobFor.
+struct DeskJob: Equatable {
+  enum Status: Equatable { case running, blocked, done }
+  let runId: String
+  let agent: String
+  let status: Status
+  let summary: String
+  let sessionId: String?
+}
+
 struct DeskEpisode: Identifiable, Equatable {
   let id: String
-  var title: String
+  let title: String
   let project: String
   let person: String
-  var ownerLabel: String
-  var status: DeskEpisodeStatus
+  let ownerLabel: String
+  let status: DeskEpisodeStatus
   let coreBucket: DeskCoreBucket
-  var stageLabel: String
+  let stageLabel: String
   var tag: String
   let ageHours: Int
   let urgency: Double
-  var mergedCount: Int
+  let mergedCount: Int
   let primary: LedgerItem
-  var members: [LedgerItem]
+  let members: [LedgerItem]
+  var memberVersions: [DeskMemberVersion] { members.map(DeskMemberVersion.init) }
   let systemOfRecord: String
-  let assetIcon: String?
-  let monogram: String
-  let monogramColor: Color
-  var subBadges: [String]
-  let suggestedWorker: DeskWorker?
-  let externalLink: (label: String, note: String)?
+  let streams: Set<String>
+  let subBadges: [String]
   let knowledge: DeskKnowledgeSummary?
-  var wiki: [DeskWikiLine]
-  let draftSegments: [DeskDraftSegment]?
-  let customDraft: String?
+  let wiki: [DeskWikiLine]
+  var draftSegments: [DeskDraftSegment]?
+  var customDraft: String?
   let targetLabel: String
-  let job: DeskWorkerJob?
   let staleReason: String?
-  var blockedBy: (id: String, title: String)?
   let contextRev: Int
-  let walReceipt: DeskWalReceipt?
-  let feedback: String?
+  var walReceipt: DeskWalReceipt?
+  var feedback: String?
   var timeline: [DeskTimelineRow]
-  var isManualMerge: Bool
-  var replyStatus: String? = nil
-  var unverifiedReplyRef: String? = nil
-  var ownerHasSentToTarget: Bool? = nil
-  var ownerHasPostedInTarget: Bool? = nil
-  var verificationBadge: String? = nil
-  var slowSourceLabel: String? = nil
-  var cancelledOob: Bool = false
+  let job: DeskJob?
+  /// The person, group or connection session the task belongs to (web sessionFor); its avatar draws the task.
+  let room: SessionRecord?
   var driftWarning: OutboundDriftWarning? = nil
 
-  var isAnsweredUnverified: Bool {
-    replyStatus == "answered_unverified" || primary.state == "answered_unverified"
-  }
-
-  static func == (lhs: DeskEpisode, rhs: DeskEpisode) -> Bool {
-    lhs.id == rhs.id && lhs.title == rhs.title && lhs.status == rhs.status
-      && lhs.stageLabel == rhs.stageLabel && lhs.tag == rhs.tag && lhs.mergedCount == rhs.mergedCount
-      && lhs.customDraft == rhs.customDraft && lhs.job == rhs.job && lhs.staleReason == rhs.staleReason
-      && lhs.blockedBy?.id == rhs.blockedBy?.id && lhs.walReceipt == rhs.walReceipt
-      && lhs.feedback == rhs.feedback && lhs.knowledge == rhs.knowledge
-      && lhs.members == rhs.members && lhs.timeline.count == rhs.timeline.count
-      && lhs.replyStatus == rhs.replyStatus && lhs.unverifiedReplyRef == rhs.unverifiedReplyRef
-      && lhs.ownerHasSentToTarget == rhs.ownerHasSentToTarget
-      && lhs.ownerHasPostedInTarget == rhs.ownerHasPostedInTarget
-      && lhs.verificationBadge == rhs.verificationBadge
-      && lhs.slowSourceLabel == rhs.slowSourceLabel
-      && lhs.cancelledOob == rhs.cancelledOob
-      && lhs.driftWarning == rhs.driftWarning
-  }
+  var isAnsweredUnverified: Bool { primary.state == "answered_unverified" }
 
   var plainDraftText: String {
     if let customDraft { return customDraft }
     return (draftSegments ?? []).map(\.text).joined()
-  }
-}
-
-struct DeskCardIntel: Equatable {
-  enum Tone { case purple, green, warn, neutral }
-  enum QuickAction: Equatable {
-    case dispatch(DeskWorker)
-    case openWorker(DeskWorker)
-    case approve
-    case watchPrerequisite(String)
-  }
-  let signal: String
-  let tone: Tone
-  let why: String
-  let quickLabel: String
-  let quickAction: QuickAction
-}
-
-struct DeskStrategy: Equatable {
-  let headline: String
-  let body: String
-  let batchIds: [(id: String, title: String, worker: DeskWorker)]
-  static func == (lhs: DeskStrategy, rhs: DeskStrategy) -> Bool {
-    lhs.headline == rhs.headline && lhs.body == rhs.body && lhs.batchIds.count == rhs.batchIds.count
   }
 }
 
@@ -380,55 +306,24 @@ public struct DeskRedLineHit: Decodable, Equatable, Sendable {
 }
 
 public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
-  public var id: String { idempotencyKey }
-  public let episodeId: String
-  public let idempotencyKey: String
-  public let draftRevision: Int
-  public let knowledgeRevisions: [String]
-  public let audience: [String]
-  public let grantVersion: String
-  public let expectedContextRev: Int
-  public let targetLabel: String
-  public let text: String
-  public let redLines: [DeskRedLineHit]
-  public let autonomy: String?
+  let source: EpisodeReply
+  let head: EpisodeReply.Head
+  let draft: SessionDelivery
 
-  public init(
-    episodeId: String,
-    idempotencyKey: String,
-    draftRevision: Int,
-    knowledgeRevisions: [String],
-    audience: [String],
-    grantVersion: String,
-    expectedContextRev: Int,
-    targetLabel: String,
-    text: String,
-    redLines: [DeskRedLineHit],
-    autonomy: String? = nil
-  ) {
-    self.episodeId = episodeId
-    self.idempotencyKey = idempotencyKey
-    self.draftRevision = draftRevision
-    self.knowledgeRevisions = knowledgeRevisions
-    self.audience = audience
-    self.grantVersion = grantVersion
-    self.expectedContextRev = expectedContextRev
-    self.targetLabel = targetLabel
-    self.text = text
-    self.redLines = redLines
-    self.autonomy = autonomy
+  var knownRedLines: Bool { draft.redLines.allSatisfy { NativeRoomRedLine(rawValue: $0) != nil } }
+  public var id: String { draft.id }
+  public var episodeId: String { source.episodeId }
+  public var idempotencyKey: String { draft.id }
+  public var draftRevision: Int { draft.version }
+  public var knowledgeRevisions: [String] { source.knowledgeRevisions ?? [] }
+  public var targetLabel: String { source.targetLabel }
+  public var text: String { draft.text }
+  public var autonomy: String? { draft.level.rawValue }
+  public var redLines: [DeskRedLineHit] {
+    draft.redLines.map { code in
+      DeskRedLineHit(code: code, reason: NativeRoomRedLine(rawValue: code)?.label ?? sessionText("mac_room_unknownRisk"))
+    }
   }
-}
-
-struct DeskOutboundMetadata {
-  let targetRef: String
-  let targetKind: String
-  let op: [String: Any]
-  let audience: [String]
-  let knowledgeRevisions: [String]
-  let provenance: [[String: String]]
-  let ownerHasSentToTarget: Bool
-  let ownerHasPostedInTarget: Bool
 }
 
 struct DeskHealthResponse: Decodable {
@@ -437,8 +332,15 @@ struct DeskHealthResponse: Decodable {
 
 struct DeskDraftResponse: Decodable {
   struct Intent: Decodable {
+    struct Operation: Decodable {
+      let text: String?
+    }
     let idempotencyKey: String
     let draftRevision: Int?
+    let contextRev: Int?
+    let target: String?
+    let op: Operation?
+    let effectiveText: String?
     let state: String?
     let redLines: [DeskRedLineHit]?
     let autonomy: String?
@@ -460,43 +362,6 @@ struct DeskDraftResponse: Decodable {
   }
 }
 
-struct DeskApproveResponse: Decodable {
-  struct Evidence: Decodable {
-    let kind: String
-    let reference: String?
-  }
-  struct Intent: Decodable {
-    let idempotencyKey: String?
-    let state: String?
-    let evidence: Evidence?
-    let receipt: String?
-  }
-  let intent: Intent?
-  let state: String?
-  let receipt: String?
-  let deeplink: String?
-
-  var confirmedReceipt: String? {
-    guard (intent?.state ?? state) == "confirmed" else { return nil }
-    return intent?.receipt ?? receipt
-  }
-
-  var statusMessage: String {
-    switch intent?.evidence?.kind {
-    case "provider_accepted": return "服务端已受理，等待结果核实"
-    case "not_configured": return "渠道尚未配置"
-    case "historical_unverified": return "历史结果待核实"
-    default:
-      switch intent?.state ?? state {
-      case "denied": return "执行被拒绝"
-      case "unsupported": return "渠道不支持该动作"
-      case "approved", "submitted": return "已提交，等待回执"
-      default: return "执行结果待核实"
-      }
-    }
-  }
-}
-
 struct DeskCancelIntentResponse: Decodable {
   struct Intent: Decodable {
     let idempotencyKey: String?
@@ -509,32 +374,14 @@ struct DeskCancelIntentResponse: Decodable {
 }
 
 struct DeskOverlay {
-  var frozen = false
-  var jobs: [String: DeskWorkerJob] = [:]
-  var agentLogs: [DeskWorker: [DeskAgentLog]] = SuperAgentStore.isDemoLaunch() ? DeskOverlay.seedLogs() : [:]
-  var watchLinks: [DeskEdge] = []
-  var dismissedEdges: Set<String> = []
-  var confirmedEdges: [String: String] = [:]
-  var merges: [(srcId: String, dstId: String)] = []
   var contextRevs: [String: Int] = [:]
   var staleReasons: [String: String] = [:]
-  var simulatedMessages: [DeskSimulatedMessage] = []
   var walReceipts: [DeskWalReceipt] = []
   var deferredToEvening: [String] = []
   var readIssues: Set<Int64> = []
-  var chiefMessages: [DeskChiefMessage] = []
   var customDrafts: [String: String] = [:]
   var feedback: [String: String] = [:]
   var driftWarnings: [String: OutboundDriftWarning] = [:]
-  var fadingOutIds: Set<String> = []
-
-  static func seedLogs(now: Date = Date()) -> [DeskWorker: [DeskAgentLog]] {
-    [
-      .codex: [DeskAgentLog(id: "seed-codex", at: now.addingTimeInterval(-2700), episodeId: "", episodeTitle: "代码与 MR 评审", status: .idle, title: "本机只读评审通道待命", detail: "在待办或关联看板中交给助手预审 MR 后，将基于实时信息生成评审要点并回填草稿。", boundRev: 1)],
-      .claude: [DeskAgentLog(id: "seed-claude", at: now.addingTimeInterval(-1800), episodeId: "", episodeTitle: "会话核对与文档", status: .idle, title: "本机核对与起草通道待命", detail: "支持把同一协作对象的多条聊天请求归并核对并生成带引用的回复草稿。", boundRev: 1)],
-      .manus: [DeskAgentLog(id: "seed-manus", at: now.addingTimeInterval(-1200), episodeId: "", episodeTitle: "跨系统前置整理", status: .idle, title: "本机前置清单通道待命", detail: "为审批单整理只读前置检查（不代点审批）。", boundRev: 1)],
-    ]
-  }
 }
 
 struct DeskNoticeRow: Decodable {
@@ -547,8 +394,6 @@ struct DeskNoticeRow: Decodable {
   let knowledgeRefs: [String]
 }
 struct DeskNoticePage: Decodable { let items: [DeskNoticeRow] }
-
-/// Pure clustering and ranking logic, isolated for deterministic unit tests.
 
 struct DeskAssetAvatar: View {
   let assetName: String?
