@@ -4,17 +4,6 @@ import type { DatabaseSync } from 'node:sqlite'
 import { stableId } from './record-keys.ts'
 import { ensureLivingKbSchema } from './migrations/index.ts'
 
-export interface KbPersonAliasRecord {
-  aliasId: string
-  owner: string
-  openId: string
-  canonicalName: string
-  alias: string
-  sourceRef: string
-  confidence: number
-  updatedAt: number
-}
-
 export type KbAnchorStatus = 'verified' | 'drifted' | 'healed' | 'stale'
 
 export interface KbAnchorRecord {
@@ -67,19 +56,6 @@ export interface KbSessionCommitRecord {
 
 function hasTable(db: DatabaseSync, tableName: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName))
-}
-
-function mapPersonAlias(r: Record<string, unknown>): KbPersonAliasRecord {
-  return {
-    aliasId: String(r.alias_id),
-    owner: String(r.owner),
-    openId: String(r.open_id),
-    canonicalName: String(r.canonical_name),
-    alias: String(r.alias),
-    sourceRef: String(r.source_ref),
-    confidence: Number(r.confidence),
-    updatedAt: Number(r.updated_at),
-  }
 }
 
 function mapKbAnchor(r: Record<string, unknown>): KbAnchorRecord {
@@ -166,74 +142,6 @@ export class KnowledgeJournal {
         updated_at = excluded.updated_at
     `).run(owner, paused ? 1 : 0, reason.trim(), at)
     return { owner, paused, reason: reason.trim(), updatedAt: at }
-  }
-
-  upsertPersonAlias(input: {
-    aliasId?: string
-    owner: string
-    openId: string
-    canonicalName: string
-    alias: string
-    sourceRef: string
-    confidence?: number
-    updatedAt: number
-  }): KbPersonAliasRecord {
-    ensureLivingKbSchema(this.db)
-    const openId = input.openId.trim()
-    const canonicalName = input.canonicalName.trim()
-    const alias = input.alias.trim()
-    if (!openId) throw new Error('openId is required')
-    if (!canonicalName) throw new Error('canonicalName is required')
-    if (!alias) throw new Error('alias is required')
-    const aliasId = input.aliasId ?? stableId('pal', [input.owner, openId, alias])
-    const confidence = input.confidence ?? 1.0
-    this.db.prepare(`
-      INSERT INTO kb_people_aliases(alias_id, owner, open_id, canonical_name, alias, source_ref, confidence, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(owner, open_id, alias) DO UPDATE SET
-        canonical_name = excluded.canonical_name,
-        source_ref = excluded.source_ref,
-        confidence = excluded.confidence,
-        updated_at = excluded.updated_at
-    `).run(aliasId, input.owner, openId, canonicalName, alias, input.sourceRef.trim(), confidence, input.updatedAt)
-    const row = this.db.prepare(`
-      SELECT * FROM kb_people_aliases WHERE owner = ? AND open_id = ? AND alias = ?
-    `).get(input.owner, openId, alias)!
-    return mapPersonAlias(row)
-  }
-
-  removePersonAliasesFromSource(owner: string, openId: string, sourceRef: string): void {
-    if (!hasTable(this.db, 'kb_people_aliases')) return
-    this.db.prepare('DELETE FROM kb_people_aliases WHERE owner = ? AND open_id = ? AND source_ref = ?')
-      .run(owner, openId.trim(), sourceRef.trim())
-  }
-
-  listPeopleByOpenId(owner: string, openId: string): KbPersonAliasRecord[] {
-    if (!hasTable(this.db, 'kb_people_aliases')) return []
-    const rows = this.db.prepare(`
-      SELECT * FROM kb_people_aliases WHERE owner = ? AND open_id = ? ORDER BY updated_at DESC, alias ASC
-    `).all(owner, openId.trim())
-    return rows.map(r => mapPersonAlias(r))
-  }
-
-  listPeopleAliases(owner: string): KbPersonAliasRecord[] {
-    if (!hasTable(this.db, 'kb_people_aliases')) return []
-    const rows = this.db.prepare(`
-      SELECT * FROM kb_people_aliases WHERE owner = ? ORDER BY open_id ASC, updated_at DESC, alias ASC
-    `).all(owner)
-    return rows.map(r => mapPersonAlias(r))
-  }
-
-  findPeopleByAlias(owner: string, query: string): KbPersonAliasRecord[] {
-    if (!hasTable(this.db, 'kb_people_aliases')) return []
-    const q = query.trim()
-    if (!q) return []
-    const rows = this.db.prepare(`
-      SELECT * FROM kb_people_aliases
-      WHERE owner = ? AND (alias = ? OR canonical_name = ?)
-      ORDER BY confidence DESC, updated_at DESC, open_id ASC
-    `).all(owner, q, q)
-    return rows.map(r => mapPersonAlias(r))
   }
 
   getKbAnchor(owner: string, anchorId: string): KbAnchorRecord | null {

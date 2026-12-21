@@ -1,15 +1,18 @@
+import { dailyCheckins } from '../proactivity/reading-checkin.ts'
+import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
+import { executeAutomation } from './execute-automation.ts'
+import type { BuiltinDependencies } from './automation-builtins.ts'
 import type { Ref } from '../domain.ts'
 import {
   isFirstPartyDreamModel,
-  type DreamConsolidator,
   type DreamEngine,
-  type DreamEvalRunner,
 } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
+import { notifySessionAlerts } from './session-alerts.ts'
 import type {
   DelegationCoordinator,
   RoutineDelegationTriggerOptions,
@@ -18,11 +21,10 @@ import type { RoutineRecord, RoutineScheduler } from '../proactivity/routines.ts
 import { runRetentionPrune } from '../storage/retention.ts'
 import type { Store } from '../storage/store.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
-import { projectPeople } from '../knowledge/people-projection.ts'
 
 export type RoutineTriggerExecOptions = RoutineDelegationTriggerOptions
 
-export function createRoutineExecutor(params: {
+export function createRoutineExecutor(params: BuiltinDependencies & {
   options: EngineOptions
   config: PersonalWorkerOptions | undefined
   store: Store
@@ -58,11 +60,47 @@ export function createRoutineExecutor(params: {
     })
   }
 
+  async function askChief(chiefRef: NonNullable<MutableBootRefs['chief']>, owner: string, promptText: string) {
+    const outboundGate = getOutboundGate()
+    const chiefFirstParty = Boolean(config?.chief?.model && isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes()))
+    const answer = await chiefRef.ask(
+      {
+        question: promptText,
+        ...(chiefFirstParty ? {} : { sensitivity: 'normal' as const }),
+      },
+      {
+        owner,
+        store,
+        clock: options.clock,
+        origin: 'system_observation',
+        ...(chiefFirstParty ? { firstPartyModel: true } : { maxSensitivity: 'normal' as const }),
+        ledger: refs.api?.ledger,
+        caps: refs.caps,
+        outboundGate,
+        dualBrain,
+        memoryRouter,
+        dreamEngine,
+        harness: refs.harness,
+        harnessTools: refs.harnessTools,
+        agentSpecSync: refs.specSync,
+        skillLoader: refs.skillLoader,
+        mcpClientHub: refs.mcpClientHub,
+        ...(options.security?.egressBroker ? { egressBroker: options.security.egressBroker } : {}),
+        ...(options.runtime?.workspaceDir ? { workspaceRoot: options.runtime.workspaceDir } : {}),
+        ...(config?.triageModel ? { triageModel: config.triageModel } : {}),
+        defaultProject: config?.chief?.defaultProject,
+        grantVersion: config?.outbound?.grantVersion,
+        streamSensitivity: config?.chief?.streamSensitivity,
+      },
+    )
+    return answer
+  }
+
   return async (
     routine: RoutineRecord,
     triggerOpts?: RoutineTriggerExecOptions,
   ): Promise<unknown> => {
-    if (delegationCoordinator) {
+    if (!routine.plan && delegationCoordinator) {
       const delegated = await delegationCoordinator.executeRoutineDelegation(routine, triggerOpts)
       if (delegated.kind !== 'unhandled') {
         return delegated
@@ -74,7 +112,7 @@ export function createRoutineExecutor(params: {
     const matchStream = typeof routine.match?.stream === 'string' ? routine.match.stream.trim() : ''
     const matchTarget = typeof routine.match?.target === 'string' ? routine.match.target.trim() : ''
     const sourceEvent = triggerOpts?.sourceEvent
-    const promptText = [matchPrompt || routine.title, ...(sourceEvent ? [
+    const promptText = [routine.plan?.instructions || matchPrompt || routine.title, ...(sourceEvent ? [
       'Source event reference: ' + JSON.stringify({
         id: sourceEvent.id,
         stream: sourceEvent.stream,
@@ -83,6 +121,14 @@ export function createRoutineExecutor(params: {
         ...(sourceEvent.revision ? { revision: sourceEvent.revision } : {}),
       }),
     ] : [])].join('\n')
+    if (routine.plan) {
+      if (!routine.agentSpecId) throw Error('Automation requires an assistant')
+      return executeAutomation(params, { ...routine, plan: routine.plan, agentSpecId: routine.agentSpecId }, promptText,
+        async prompt => {
+          if (!refs.chief) throw Error('Chief unavailable')
+          return (await askChief(refs.chief, routine.owner, prompt)).answer
+        })
+    }
     const harnessRef = refs.harness
 
     if (
@@ -116,37 +162,7 @@ export function createRoutineExecutor(params: {
     const chiefRef = refs.chief
     const outboundGate = getOutboundGate()
     if (chiefRef) {
-      const chiefFirstParty = Boolean(config?.chief?.model && isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes()))
-      const answer = await chiefRef.ask(
-        {
-          question: promptText,
-          ...(chiefFirstParty ? {} : { sensitivity: 'normal' as const }),
-        },
-        {
-          owner: routine.owner,
-          store,
-          clock: options.clock,
-          origin: 'system_observation',
-          ...(chiefFirstParty ? { firstPartyModel: true } : { maxSensitivity: 'normal' as const }),
-          ledger: refs.api?.ledger,
-          caps: refs.caps,
-          outboundGate,
-          dualBrain,
-          memoryRouter,
-          dreamEngine,
-          harness: refs.harness,
-          harnessTools: refs.harnessTools,
-          agentSpecSync: refs.specSync,
-          skillLoader: refs.skillLoader,
-          mcpClientHub: refs.mcpClientHub,
-          ...(options.security?.egressBroker ? { egressBroker: options.security.egressBroker } : {}),
-          ...(options.runtime?.workspaceDir ? { workspaceRoot: options.runtime.workspaceDir } : {}),
-          ...(config?.triageModel ? { triageModel: config.triageModel } : {}),
-          defaultProject: config?.chief?.defaultProject,
-          grantVersion: config?.outbound?.grantVersion,
-          streamSensitivity: config?.chief?.streamSensitivity,
-        },
-      )
+      const answer = await askChief(chiefRef, routine.owner, promptText)
       return {
         kind: 'chief',
         status: 'answered',
@@ -192,8 +208,6 @@ export function startEngineBackgroundTimers(params: {
   getOutboundGate: () => OutboundGate | undefined
   triggerRoutineExecution: (routine: RoutineRecord, triggerOpts?: RoutineTriggerExecOptions) => Promise<unknown>
   handleAmbientEvaluationResult: (res: AmbientBatchEvaluationResult, atMs: number) => Promise<void>
-  defaultDreamConsolidate: DreamConsolidator | undefined
-  defaultDreamEvalRunner: DreamEvalRunner
   dreamEngine: DreamEngine
 }): void {
   const {
@@ -209,9 +223,6 @@ export function startEngineBackgroundTimers(params: {
     getOutboundGate,
     triggerRoutineExecution,
     handleAmbientEvaluationResult,
-    defaultDreamConsolidate,
-    defaultDreamEvalRunner,
-    dreamEngine,
   } = params
 
   const stallPollMs = options.runtime?.stallPollIntervalMs ?? (options.dbPath !== ':memory:' ? 30_000 : 0)
@@ -231,27 +242,32 @@ export function startEngineBackgroundTimers(params: {
 
   const routineIntervalMs = config?.proactivity?.routineIntervalMs ?? (options.dbPath !== ':memory:' ? 60_000 : 0)
   if (routineIntervalMs > 0) {
+    const checkins = dailyCheckins(store, routineScheduler, ownerForKnowledge,
+      () => options.clock.now().getTime(), config?.chief?.streamSensitivity)
     let routineBusy = false
+    let lastCardScan = options.clock.now().getTime()
     refs.routineTimer = setInterval(() => {
       if (routineBusy) return
       routineBusy = true
       void (async () => {
         const tickNow = options.clock.now().getTime()
-        await routineScheduler.runCronTick(ownerForKnowledge, tickNow, {
-          onTrigger: async (routine, occurrenceIso) => {
-            try {
-              await triggerRoutineExecution(routine, {
-                nowMs: options.clock.now().getTime(),
-                occurrenceKey: occurrenceIso,
-              })
-              routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
-            } catch (err) {
-              routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
-              config?.onError?.(err)
-            }
-          },
-        })
-        await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
+        const onTrigger = async (routine: RoutineRecord, occurrenceIso: string) => {
+          try {
+            const outcome = await triggerRoutineExecution(routine, {
+              nowMs: options.clock.now().getTime(),
+              occurrenceKey: occurrenceIso,
+            })
+            if (isAutomationOutcome(outcome)) return outcome
+            routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
+          } catch (err) {
+            if (routine.plan) throw err
+            routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
+            config?.onError?.(err)
+          }
+        }
+        await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
+        const escalations = await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
+          onTrigger,
           timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
           onEscalate: async (esc) => {
             if (esc.emitted) {
@@ -260,55 +276,14 @@ export function startEngineBackgroundTimers(params: {
             }
           },
         })
-        const chief = refs.chief
-        await routineScheduler.runDailyCheckinScan(ownerForKnowledge, tickNow, {
-          ...(chief
-            ? {
-                evaluateCheckin: async ({ item, allowedTools }) => {
-                  const checkinFirstParty = Boolean(config?.chief?.model && isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes()))
-                  const res = await chief.ask(
-                    {
-                      question: `Daily check-in review for "${item.title}" (idle since ${new Date(item.idleSinceMs).toISOString()}). Decide whether to ask the owner or return NO_RESPONSE.`,
-                      ...(checkinFirstParty ? {} : { sensitivity: 'normal' as const }),
-                      limits: { maxTurns: 2 },
-                    },
-                    {
-                      owner: ownerForKnowledge,
-                      store,
-                      clock: options.clock,
-                      origin: 'system_observation',
-                      ...(checkinFirstParty ? { firstPartyModel: true } : { maxSensitivity: 'normal' as const }),
-                      ledger: refs.api?.ledger,
-                      caps: refs.caps,
-                      outboundGate: getOutboundGate(),
-                      dualBrain,
-                      memoryRouter,
-                      dreamEngine,
-                      harness: refs.harness,
-                      harnessTools: refs.harnessTools,
-                      agentSpecSync: refs.specSync,
-                      skillLoader: refs.skillLoader,
-                      mcpClientHub: refs.mcpClientHub,
-                      ...(options.security?.egressBroker ? { egressBroker: options.security.egressBroker } : {}),
-                      ...(options.runtime?.workspaceDir ? { workspaceRoot: options.runtime.workspaceDir } : {}),
-                      ...(config?.triageModel ? { triageModel: config.triageModel } : {}),
-                      defaultProject: config?.chief?.defaultProject,
-                      grantVersion: config?.outbound?.grantVersion,
-                      streamSensitivity: config?.chief?.streamSensitivity,
-                    },
-                  )
-                  const trimmed = res.answer.trim()
-                  if (!trimmed || /^NO_RESPONSE\b/i.test(trimmed)) {
-                    return { tool: 'NO_RESPONSE' as const }
-                  }
-                  return {
-                    tool: allowedTools.includes('ask_user') ? ('ask_user' as const) : ('NO_RESPONSE' as const),
-                    message: trimmed,
-                  }
-                },
-              }
-            : {}),
-        })
+        const nowMs = options.clock.now().getTime()
+        try {
+          notifySessionAlerts(params, lastCardScan, nowMs, escalations)
+        } catch (error) {
+          config?.onError?.(error)
+        }
+        lastCardScan = nowMs
+        await checkins(tickNow, onTrigger)
         const ambientResults = await ambientEngagement.flushReadyRooms(ownerForKnowledge, { nowMs: tickNow })
         for (const ambientResult of ambientResults) {
           await handleAmbientEvaluationResult(ambientResult, tickNow)
@@ -320,88 +295,11 @@ export function startEngineBackgroundTimers(params: {
     refs.routineTimer.unref?.()
   }
 
-  const dreamIntervalMs = options.knowledge?.dreamIntervalMs ?? 0
-  if (dreamIntervalMs > 0 && defaultDreamConsolidate) {
-    let dreamBusy = false
-    let lastDreamTickAt = options.clock.now().getTime()
-    const OVERDUE_NIGHTLY_MS = 24 * 3_600_000
-    const WEEKLY_INTERVAL_MS = 7 * 86_400_000
-
-    const runScheduledOrCatchUpDream = async (dNow: number, opts: { isWakeCatchUp?: boolean } = {}) => {
-      if (dreamBusy) return
-      dreamBusy = true
-      try {
-        const privateModelPort =
-          options.knowledge?.privateFirstParty !== false
-          && config?.chief?.model
-          && isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes())
-            ? config.chief.model
-            : undefined
-        if (opts.isWakeCatchUp) {
-          await dreamEngine.runWakeOrOverdueCatchUp({
-            owner: ownerForKnowledge,
-            overdueNightlyMs: OVERDUE_NIGHTLY_MS,
-            weeklyIntervalMs: WEEKLY_INTERVAL_MS,
-            workModelPort: config?.chief?.model,
-            ...(privateModelPort ? { privateModelPort } : {}),
-            evalRunner: defaultDreamEvalRunner,
-            nowMs: dNow,
-          })
-          return
-        }
-
-        await dreamEngine.runNightlyDualBrain({
-          owner: ownerForKnowledge,
-          minIntervalMs: 8 * 3_600_000,
-          workModelPort: config?.chief?.model,
-          ...(privateModelPort ? { privateModelPort } : {}),
-          evalRunner: defaultDreamEvalRunner,
-          nowMs: dNow,
-        })
-
-        const lastWeeklyAt = store.ops.getLastDreamRunAt(ownerForKnowledge, 'L3_weekly')
-        const runWeekly = lastWeeklyAt === null || dNow - lastWeeklyAt >= WEEKLY_INTERVAL_MS
-        if (runWeekly) {
-          await dreamEngine.runDream({
-            owner: ownerForKnowledge,
-            triggerKind: 'manual',
-            layer: 'L3_weekly',
-            brain: 'work',
-            evalRunner: defaultDreamEvalRunner,
-            nowMs: dNow,
-          })
-          if (privateModelPort) {
-            await dreamEngine.runDream({
-              owner: ownerForKnowledge,
-              triggerKind: 'manual',
-              layer: 'L3_weekly',
-              brain: 'private',
-              evalRunner: defaultDreamEvalRunner,
-              nowMs: dNow,
-            })
-          }
-        }
-      } finally {
-        dreamBusy = false
-      }
-    }
-
-    const effectiveTickMs = Math.max(5_000, dreamIntervalMs)
-    refs.dreamTimer = setInterval(() => {
-      const dNow = options.clock.now().getTime()
-      const wallGapMs = dNow - lastDreamTickAt
-      lastDreamTickAt = dNow
-      const wokeFromSleep = wallGapMs > effectiveTickMs + 5 * 60_000
-      void runScheduledOrCatchUpDream(dNow, { isWakeCatchUp: wokeFromSleep }).catch(err => config?.onError?.(err))
-    }, effectiveTickMs)
-    refs.dreamTimer.unref?.()
-  }
-
+  memoryRouter.people.start()
   if (options.dbPath !== ':memory:') {
     let lastExpireAt = 0
     let lastPruneAt = 0
     let lastClueConsolidationAt = 0
-    let peopleWatermark = ''
     store.preferences.usePlaybook(dualBrain.memfs)
     refs.maintenanceTimer = setInterval(() => {
       const mNow = options.clock.now().getTime()
@@ -411,16 +309,16 @@ export function startEngineBackgroundTimers(params: {
           lastExpireAt = mNow
           outboundGate.expireUnattended(ownerForKnowledge)
         }
-        if (outboundGate) await outboundGate.sweepAutoUndo(ownerForKnowledge)
+        for (const swept of outboundGate ? await outboundGate.sweepAutoUndo(ownerForKnowledge) : []) {
+          if (swept.error !== undefined) config?.onError?.(swept.error)
+        }
         if (mNow - lastPruneAt >= 3_600_000) {
           lastPruneAt = mNow
           runRetentionPrune(store.rawDb, {
             nowMs: mNow,
-            noisyRooms: config?.chatIntake?.scopes.map(s => s.stream) ?? [],
             vacuum: false,
           })
         }
-        peopleWatermark = projectPeople(store.rawDb, memoryRouter.people, ownerForKnowledge, peopleWatermark).watermark
         store.preferences.rebuildIfStale(ownerForKnowledge, 3_600_000, mNow)
         const perception = store.context.services.perceptionBridge
         if (perception && mNow - lastClueConsolidationAt >= 24 * 3_600_000) {

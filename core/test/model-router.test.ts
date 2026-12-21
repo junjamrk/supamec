@@ -1,24 +1,35 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { it } from 'node:test'
+import { it, type TestContext } from 'node:test'
+import { inspect } from 'node:util'
 import { z } from 'zod'
 import { ChiefAgent } from '../chief/agent.ts'
 import { createExtendedChiefTools, type MemoryRouterPort, type SkillLoaderPort } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
 import { HarnessEngine } from '../harness/engine.ts'
+import { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { AgentSpec } from '../harness/schema.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { StreamChunk } from '../ports.ts'
+import type { ChatTurnRequest, StreamChunk } from '../ports.ts'
 import {
   createModelRouter,
+  customProviderConfigSchema,
+  loadProvidersStore,
   ModelBudgetError,
   ModelPolicyViolationError,
+  providerCommandAuthSchema,
   providersStoreSchema,
   type ModelTelemetry,
 } from '../model/router.ts'
+import { loadAiSdk } from '../model/router/wire.ts'
+import { UsageLedger } from '../model/usage.ts'
 import {
   aggregateSseResponsesBody,
   HttpModel,
@@ -29,6 +40,187 @@ import {
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
+
+function fixtureLedger(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'router-ledger-'))
+  const store = new Store(join(root, 'usage.sqlite'))
+  const ledger = new UsageLedger({ db: store.rawDb, owner: 'fixture', now: Date.now })
+  t.after(() => {
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  return () => ledger
+}
+
+function accountReference(digit: string) {
+  return providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: [digit.repeat(64)] })
+}
+
+it('provider storage rejects secrets, unsafe command references and cross-state links', t => {
+  const root = mkdtempSync(join(tmpdir(), 'router-state-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const config = { id: 'approved', baseUrl: 'https://example.invalid/v4', revision: crypto.randomUUID() }
+  for (const invalid of [
+    { apiKey: '' }, { models: [{ id: 'example', apiKey: '' }] }, { envKey: 'HOME' },
+    { authCommand: { command: 'echo', args: ['a'.repeat(64)] } },
+    { authCommand: { ...accountReference('a'), timeoutMs: 100 } },
+    { authCommand: { ...accountReference('a'), args: ['short'] } },
+    { baseUrl: 'https://example.invalid/v4?query' }, { baseUrl: 'https://user@example.invalid' },
+    ...['Authorization', 'X-API-Key', 'Cookie', 'Proxy-Authorization', 'token', 'Host'].map(name =>
+      ({ httpHeaders: { [name]: 'rejected' } })),
+  ]) assert.equal(customProviderConfigSchema.safeParse({ ...config, ...invalid }).success, false)
+  assert.throws(() => createModelRouter({
+    providersStore: providersStoreSchema.parse({}),
+    customProviders: [{ ...config, id: 'openai', envKey: 'OPENAI_API_KEY' }],
+  }), ModelFailure)
+  const outside = join(root, 'other.json')
+  writeFileSync(outside, JSON.stringify({ customProviders: [config] }))
+  symlinkSync(outside, join(root, 'providers.json'))
+  assert.equal(loadProvidersStore(root), null)
+})
+
+it('provider attempts resolve bound keys on loopback, refuse echoes and redirects, and revoke old routes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'router-connection-'))
+  const path = join(root, 'providers.json')
+  const store = new Store(join(root, 'usage.sqlite'))
+  const ledger = new UsageLedger({ db: store.rawDb, owner: 'fixture', now: Date.now })
+  const attempts = () => store.rawDb.prepare('SELECT COUNT(*) n FROM model_usage').get()?.n
+  let key: string | undefined = randomBytes(24).toString('hex')
+  const history = [key]
+  const telemetry: ModelTelemetry[] = []
+  let mode: 'ok' | 'stream' | 'unauthorized' | 'redirect' | 'echo' | 'retry' | 'revoke' = 'ok'
+  let calls = 0
+  let misdirected = 0
+  let mismatches = 0
+  const server = createServer((req, res) => {
+    req.resume()
+    calls++
+    if (req.url !== '/v4/chat/completions') misdirected++
+    if (!key || req.headers.authorization !== 'Bearer ' + key) mismatches++
+    if (mode === 'retry' || mode === 'revoke') return res.writeHead(429).end()
+    if (mode === 'redirect') return res.writeHead(307, { location: '/forbidden' }).end()
+    if (mode === 'unauthorized') return res.writeHead(401, { 'x-error': key }).end(JSON.stringify({ error: key }))
+    if (mode === 'echo') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"error":"' + key?.slice(0, 8))
+      return setImmediate(() => res.end(key?.slice(8) + '"}'))
+    }
+    if (mode === 'stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      return res.end('data: {"choices":[{"index":0,"delta":{"content":"done"}}]}\n\ndata: [DONE]\n\n')
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      model: 'fixture', created: 1, choices: [{ index: 0, finish_reason: 'stop',
+        message: { role: 'assistant', content: '{"ok":true}' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+    }))
+  })
+  t.after(() => {
+    server.closeAllConnections()
+    server.close()
+    store.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const baseUrl = 'http://127.0.0.1:' + address.port + '/v4'
+  const source = { id: 'fixture', baseUrl, revision: crypto.randomUUID(), authCommand: accountReference('a') }
+  const select = (model: string) => writeFileSync(path, JSON.stringify({
+    customProviders: [source], roleBindings: { chief: { primary: { providerId: source.id, model } } },
+  }))
+  select('fixture')
+  let lookups = 0
+  const router = createModelRouter({
+    stateDir: root, role: 'chief', model: 'stale', getUsage: () => ledger,
+    hasSecret: (id, url, ref) => id === source.id && url === baseUrl && ref === 'a'.repeat(64) && !!key,
+    secretFor: (id, url, ref) => {
+      lookups++
+      return id === source.id && url === baseUrl && ref === 'a'.repeat(64) ? key : undefined
+    },
+    onTelemetry: entry => telemetry.push(entry),
+    sleep: async () => {
+      if (mode === 'revoke') key = undefined
+      else { key = randomBytes(24).toString('hex'); history.push(key) }
+      mode = 'ok'
+    },
+  })
+  const input: ChatTurnRequest = { instructions: 'test', messages: [], tools: [], sensitivity: 'normal' }
+  const turn = () => router.turn(input)
+  const structured = () => router.structured.generate({
+    purpose: 'chief', promptVersion: '1', sensitivity: 'normal', instructions: 'test', context: 'test',
+    schemaName: 'answer', output: z.object({ ok: z.boolean() }),
+  })
+  const sdk = router.resolveSdkModel('fixture', 'fixture')
+  const sdkCall = () => loadAiSdk().ai.generateText({ model: sdk, prompt: 'test' })
+  const clean = (data: unknown) => !history.some(item => inspect(data, { depth: null }).includes(item))
+  async function refused(call: () => Promise<unknown>) {
+    const safeFailure = await call().then(() => false, (error: unknown) => clean(error))
+    assert.ok(safeFailure, 'must refuse without revealing provider credentials')
+  }
+  assert.equal(router.model, 'fixture')
+  assert.equal(router.needsCredentials(), false)
+  assert.equal(router.getProviderStatuses().find(p => p.id === 'fixture')?.hasAuth, true)
+  assert.equal(lookups, 0)
+  assert.ok((await sdkCall()).text === '{"ok":true}')
+  mode = 'retry'
+  assert.ok((await turn()).text === '{"ok":true}')
+  assert.ok((await sdkCall()).text === '{"ok":true}')
+  mode = 'retry'
+  assert.ok((await structured()).ok)
+  mode = 'stream'
+  let output = ''
+  for await (const chunk of router.streamTurn(input)) if (chunk.type === 'text_delta') output += chunk.delta
+  assert.ok(output === 'done')
+  mode = 'unauthorized'
+  await refused(turn)
+  await refused(sdkCall)
+  mode = 'echo'
+  await refused(turn)
+  mode = 'redirect'
+  await refused(turn)
+  mode = 'revoke'
+  await refused(structured)
+  assert.equal(attempts(), calls)
+  const before = calls
+  assert.equal(router.needsCredentials(), true)
+  await refused(turn)
+  await refused(sdkCall)
+  assert.equal(calls, before)
+  assert.equal(attempts(), before)
+  key = history[0]
+  select('new-role')
+  router.reloadProviders()
+  assert.equal(router.structured.model, 'new-role')
+  await refused(sdkCall)
+  writeFileSync(path, JSON.stringify({
+    customProviders: [{ ...source, baseUrl: baseUrl + '/other' }, { id: 'other', baseUrl }],
+    roleBindings: { chief: {
+      primary: { providerId: source.id, model: 'fixture' }, fallbacks: [{ providerId: 'other', model: 'backup' }],
+    } },
+  }))
+  router.reloadProviders()
+  assert.equal(router.needsCredentials(), true)
+  await refused(turn)
+  await refused(structured)
+  assert.equal(attempts(), before, 'A copied reference cannot fall through to another provider')
+  const command = execFileSync('/bin/ps', ['-p', String(process.pid), '-o', 'command='], { encoding: 'utf8' })
+  assert.ok(clean(command))
+  for (const file of readdirSync(root)) {
+    const bytes = readFileSync(join(root, file))
+    assert.ok(!history.some(item => bytes.includes(item)), 'cleartext credential in state')
+  }
+  writeFileSync(path, '{}')
+  router.reloadProviders()
+  assert.equal(router.listProviders().includes('fixture'), false)
+  await refused(sdkCall)
+  assert.equal(calls, before)
+  assert.equal(misdirected, 0)
+  assert.equal(mismatches, 0)
+  assert.ok(clean([telemetry, router.getProviderStatuses(), readFileSync(path, 'utf8'), process.argv,
+    store.rawDb.prepare('SELECT * FROM model_usage').all()]))
+})
 
 it('honors 429 Retry-After integer seconds and HTTP dates, clamped safely', async () => {
   assert.equal(retryAfterDelayMs('3', 0, 0), 3000)
@@ -91,8 +283,7 @@ it('reads providers.json, re-reads the key per request, matches model casing, an
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const stateDir = join(root, 'state')
   mkdirSync(stateDir, { recursive: true })
-  const keyFile = join(root, 'api-key')
-  writeFileSync(keyFile, 'local-key-1\n', { mode: 0o600 })
+  let key = randomBytes(24).toString('hex')
 
   writeFileSync(join(stateDir, 'providers.json'), JSON.stringify({
     version: 1,
@@ -102,20 +293,24 @@ it('reads providers.json, re-reads the key per request, matches model casing, an
       id: 'local',
       kind: 'openai',
       baseUrl: 'http://127.0.0.1:8799/v1',
-      authCommand: { command: 'cat', args: [keyFile] },
+      authCommand: accountReference('a'),
       models: ['Qwen3-Coder'],
     }],
   }))
 
-  const seenAuth: string[] = []
+  const getUsage = fixtureLedger(t)
+  const seenAuth: boolean[] = []
   const seenUrls: string[] = []
   const router = createModelRouter({
-    stateDir,
+    stateDir, getUsage,
     role: 'chief',
+    hasSecret: id => id === 'local',
+    secretFor: (id, base, ref) => id === 'local' && base === 'http://127.0.0.1:8799/v1' &&
+      ref === 'a'.repeat(64) ? key : undefined,
     maxDailyCalls: 2,
     transport: async (url, init) => {
       seenUrls.push(String(url))
-      seenAuth.push(new Headers(init?.headers).get('authorization') ?? '')
+      seenAuth.push(new Headers(init?.headers).get('authorization') === 'Bearer ' + key)
       return Response.json({
         model: 'Qwen3-Coder',
         output: [
@@ -141,14 +336,14 @@ it('reads providers.json, re-reads the key per request, matches model casing, an
   assert.equal(turn1.usage.cachedInputTokens, 60)
 
   // A rotated key is picked up on the next request without a restart.
-  writeFileSync(keyFile, 'local-key-2\n', { mode: 0o600 })
+  key = randomBytes(24).toString('hex')
   await router.turn({
     instructions: 'hi',
     messages: [{ role: 'user', content: '再查一次' }],
     tools: [],
     sensitivity: 'normal',
   })
-  assert.deepEqual(seenAuth, ['Bearer local-key-1', 'Bearer local-key-2'])
+  assert.deepEqual(seenAuth, [true, true])
   assert.equal(seenUrls[0], 'http://127.0.0.1:8799/v1/responses')
 
   await assert.rejects(
@@ -159,7 +354,7 @@ it('reads providers.json, re-reads the key per request, matches model casing, an
   // A per-model veto overrides the provider's first-party status for l4 / unknown sessions.
   let vetoedCalls = 0
   const vetoed = createModelRouter({
-    stateDir,
+    stateDir, getUsage,
     isFirstPartyModel: () => false,
     transport: async () => { vetoedCalls += 1; return Response.json({}) },
   })
@@ -182,16 +377,7 @@ it('reads providers.json, re-reads the key per request, matches model casing, an
   assert.equal(vetoedCalls, 0)
 })
 
-it('selects the active provider from user configuration and trusts only loopback or opted-in providers with L4', t => {
-  const keys = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY'] as const
-  const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]))
-  t.after(() => {
-    for (const k of keys) {
-      if (saved[k] === undefined) delete process.env[k]
-      else process.env[k] = saved[k]
-    }
-  })
-  for (const k of keys) delete process.env[k]
+it('selects the active provider from user configuration and trusts only loopback providers with L4', () => {
   const emptyStore = providersStoreSchema.parse({})
 
   const bare = createModelRouter({ providersStore: emptyStore, role: 'chief' })
@@ -200,8 +386,11 @@ it('selects the active provider from user configuration and trusts only loopback
   assert.equal(bare.needsCredentials(), true)
   assert.equal(bare.firstParty, false)
 
-  process.env.ANTHROPIC_API_KEY = 'sk-ant-test'
-  const keyed = createModelRouter({ providersStore: emptyStore, role: 'chief' })
+  const keyed = createModelRouter({
+    providersStore: emptyStore, role: 'chief',
+    customProviders: [{ id: 'anthropic', authCommand: accountReference('b') }],
+    hasSecret: id => id === 'anthropic',
+  })
   assert.equal(keyed.resolveForRole('chief')[0]?.providerId, 'anthropic')
   assert.equal(keyed.firstParty, false)
 
@@ -217,7 +406,8 @@ it('selects the active provider from user configuration and trusts only loopback
     providersStore: emptyStore,
     customProviders: [{ id: 'corp', kind: 'openai-compatible', baseUrl: 'https://llm.corp.example/v1', defaultModel: 'm1', firstParty: true }],
   })
-  assert.equal(optedIn.firstParty, true)
+  assert.equal(optedIn.firstParty, false)
+  assert.throws(() => optedIn.resolveForRole('chief', 'l4'), ModelPolicyViolationError)
 
   const local = createModelRouter({
     providersStore: providersStoreSchema.parse({ activeProviderId: 'ollama', activeModel: 'llama3.3' }),
@@ -250,7 +440,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
         id: 'openai-ext',
         kind: 'openai',
         baseUrl: 'https://api.openai.example/v1',
-        apiKey: 'sk-openai-mock',
+        authCommand: accountReference('c'),
         wireApi: 'responses',
         defaultModel: 'gpt-5',
         firstParty: false,
@@ -261,7 +451,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
         id: 'claude-ext',
         kind: 'anthropic',
         baseUrl: 'https://api.anthropic.example/v1',
-        apiKey: 'sk-ant-mock',
+        authCommand: accountReference('d'),
         defaultModel: 'claude-sonnet-4-5',
         firstParty: false,
       },
@@ -269,7 +459,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
         id: 'deepseek-compat',
         kind: 'openai-compatible',
         baseUrl: 'https://api.deepseek.example/v1',
-        apiKey: 'sk-ds-mock',
+        authCommand: accountReference('e'),
         defaultModel: 'deepseek-chat',
         firstParty: false,
       },
@@ -288,22 +478,23 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
     },
   }))
 
-  const calls: Array<{ url: string, headers: Record<string, string>, body: Record<string, unknown> }> = []
+  const getUsage = fixtureLedger(t)
+  const calls: Array<{ url: string }> = []
+  const keys = new Map(['openai-ext', 'claude-ext', 'deepseek-compat'].map(id => [id, randomBytes(24).toString('hex')]))
   const telemetry: ModelTelemetry[] = []
   let failOpenAi = false
 
   const router = createModelRouter({
-    stateDir,
+    stateDir, getUsage,
     role: 'chief',
     sleep: async () => {},
+    secretFor: id => keys.get(id),
+    hasSecret: id => keys.has(id),
     onTelemetry: ev => telemetry.push(ev),
     transport: async (input, init) => {
       const url = String(input)
       const h = new Headers(init?.headers)
-      const headersObj: Record<string, string> = {}
-      h.forEach((v, k) => { headersObj[k] = v })
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-      calls.push({ url, headers: headersObj, body })
+      calls.push({ url })
 
       if (url.startsWith('https://api.openai.example/v1')) {
         if (failOpenAi) {
@@ -316,8 +507,8 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
         })
       }
       if (url.startsWith('https://api.anthropic.example/v1')) {
-        assert.equal(headersObj['x-api-key'], 'sk-ant-mock')
-        assert.equal(headersObj['anthropic-version'], '2023-06-01')
+        assert.ok(h.get('x-api-key') === keys.get('claude-ext'))
+        assert.equal(h.get('anthropic-version'), '2023-06-01')
         return Response.json({
           id: 'msg_1',
           model: 'claude-sonnet-4-5',
@@ -329,7 +520,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
         })
       }
       if (url.startsWith('https://api.deepseek.example/v1')) {
-        assert.equal(headersObj.authorization, 'Bearer sk-ds-mock')
+        assert.ok(h.get('authorization') === 'Bearer ' + keys.get('deepseek-compat'))
         return Response.json({
           model: 'deepseek-chat',
           choices: [{ message: { content: 'deepseek fallback ok' } }],
@@ -408,7 +599,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
 
   // 5. L4 Hard Gate also refuses to spill to non-firstParty fallback when firstParty primary fails
   const fpFailoverRouter = createModelRouter({
-    stateDir,
+    stateDir, getUsage,
     sleep: async () => {},
     roleBindings: {
       triage: {
@@ -436,7 +627,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
 
   // 6. Per-run token & cost budgets enforce circuit-breaker
   const costRouter = createModelRouter({
-    stateDir,
+    getUsage: fixtureLedger(t), role: 'chief', providersStore: providersStoreSchema.parse({}),
     customProviders: [{
       id: 'priced',
       kind: 'openai-compatible',
@@ -461,7 +652,7 @@ it('ModelRouter routes across openai, anthropic, and openai-compatible, honors p
   )
 })
 
-it('ModelRouter.streamTurn emits true incremental SSE chunks without whole-body buffering across Responses, Chat, and Anthropic streams', async () => {
+it('ModelRouter.streamTurn emits true incremental SSE chunks without whole-body buffering across Responses, Chat, and Anthropic streams', async t => {
   const enc = new TextEncoder()
 
   // 1. Controlled incremental Responses stream: chunk 1 arrives & yields BEFORE chunk 2 is pushed!
@@ -470,7 +661,7 @@ it('ModelRouter.streamTurn emits true incremental SSE chunks without whole-body 
     start(c) { controller = c },
   })
   const router = createModelRouter({
-    providersStore: providersStoreSchema.parse({}),
+    getUsage: fixtureLedger(t), providersStore: providersStoreSchema.parse({}),
     customProviders: [{ id: 'local', kind: 'openai', baseUrl: 'http://127.0.0.1:8799/v1', defaultModel: 'local-model' }],
     transport: async (_url, init) => {
       const reqBody = JSON.parse(String(init?.body ?? '{}')) as { stream?: boolean }
@@ -607,12 +798,11 @@ it('ChiefAgent supports askStream, per-ask model override, AgentSpec/Skill/KB to
     breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: false }),
   })
 
-  const syncedToDisk: string[] = []
-  const deletedFromDisk: string[] = []
-  const agentSpecSync = {
-    writeSpecToDisk: (spec: AgentSpec) => { syncedToDisk.push(spec.specId) },
-    deleteSpecFromDisk: (specId: string) => { deletedFromDisk.push(specId) },
-  }
+  const cleared: Array<[string, string]> = []
+  const agentSpecSync = new AgentSpecSyncService({
+    store: store.harness, agentsDir: join(root, 'agents'),
+    clearNotes: (owner, specId) => { cleared.push([owner, specId]) },
+  })
 
   const skillLoader: SkillLoaderPort = {
     listSkills: async () => [{ name: 'triage-runbook', description: 'Triage playbook' }],
@@ -703,7 +893,8 @@ it('ChiefAgent supports askStream, per-ask model override, AgentSpec/Skill/KB to
     tools: ['query_kb'],
   }, toolCtx) as { ok: boolean, spec: AgentSpec }
   assert.equal(defined.ok, true)
-  assert.deepEqual(syncedToDisk, ['spec_reviewer'])
+  const reviewerFile = agentSpecSync.specFilePath('spec_reviewer')
+  assert.match(readFileSync(reviewerFile, 'utf8'), /Code Reviewer/)
 
   const listed = await byName.get('list_agent_specs')!.execute({}, toolCtx) as { ok: boolean, specs: AgentSpec[] }
   assert.equal(listed.specs.some(s => s.specId === 'spec_reviewer'), true)
@@ -748,7 +939,10 @@ it('ChiefAgent supports askStream, per-ask model override, AgentSpec/Skill/KB to
 
   const delRes = await byName.get('delete_agent_spec')!.execute({ specId: 'spec_reviewer' }, toolCtx) as { ok: boolean }
   assert.equal(delRes.ok, true)
-  assert.deepEqual(deletedFromDisk, ['spec_reviewer'])
+  assert.deepEqual(cleared, [['owner', 'spec_reviewer']])
+  assert.equal(existsSync(reviewerFile), false)
+  assert.equal(store.harness.getAgentSpec('spec_reviewer'), null)
+  assert.ok(store.harness.getAgentSpec('spec_qa'))
 
   // 2. ChiefAgent.askStream with per-ask model override, streaming chunks, MemoryRouter grounding, and create_draft KB revision binding
   const seenModels: Array<string | undefined> = []
@@ -834,9 +1028,9 @@ it('ChiefAgent supports askStream, per-ask model override, AgentSpec/Skill/KB to
   assert.ok(intent.knowledgeRevisions.some(r => r.includes('claim:clm_freeze_1')))
 })
 
-it('ModelRouter bridges Vercel AI SDK ProviderV4 / LanguageModelV4 with L4 firstParty enforcement and budget tracking', async () => {
+it('ModelRouter bridges Vercel AI SDK ProviderV4 / LanguageModelV4 with L4 firstParty enforcement and budget tracking', async t => {
   const router = createModelRouter({
-    maxDailyCalls: 3,
+    getUsage: fixtureLedger(t), role: 'chief', maxDailyCalls: 2,
   })
 
   router.registerSdkProvider('mock-sdk', {
@@ -917,4 +1111,8 @@ it('ModelRouter bridges Vercel AI SDK ProviderV4 / LanguageModelV4 with L4 first
   const done = chunks.find(c => c.type === 'done')
   assert.ok(done && done.type === 'done')
   assert.equal(done.response?.text, 'sdk stream')
+  assert.equal(router.budget().tokens, 27)
+  const model = router.resolveSdkModel('mock-sdk', 'm-v4')
+  await assert.rejects(loadAiSdk().ai.generateText({ model, prompt: 'blocked' }), ModelBudgetError)
+  assert.equal(router.budget().calls, 2)
 })

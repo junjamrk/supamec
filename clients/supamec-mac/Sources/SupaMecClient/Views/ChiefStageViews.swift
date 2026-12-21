@@ -1,481 +1,626 @@
+import SupaMecAPI
 import SwiftUI
 
-/// Option C Chief Stage: Tier 1 Situation HUD (Surface 2), Tier 2 Priority Focus `#01`/`#02` (Surface 3), Tier 3 Feed & Composer.
-public struct PersonalAgentChatView: View {
+/// The superagent's home (web app.js renderChiefStage): header, status strip, then one stream — briefing, the top
+/// to-dos, the rest-of-tasks row, automations, the two attention lanes, the conversation and automation results.
+@MainActor
+struct PersonalAgentChatView: View {
+  let context: SessionContext
+  let session: SessionRecord
   @ObservedObject private var inbox: CoreInbox
   @ObservedObject private var desk: DeskStore
   @ObservedObject private var superAgent: SuperAgentStore
   @ObservedObject private var memory: DualBrainMemoryStore
   @ObservedObject private var harness: HarnessCockpitStore
   @ObservedObject private var chief: ChiefSessionStore
-  @ObservedObject private var voice: PresenceAndVoiceStore
-  private let english: Bool
-  private let onOpenDesk: (String?, DeskSubView) -> Void
+  @ObservedObject private var navigation: SessionNavigation
+  @ObservedObject private var input: ChiefDraft
+  @State private var intake: NativeIntakeSummary?
+  @State private var reviewing: EpisodeReply?
+  @State private var expanded: String?
+  @FocusState private var composing: Bool
 
-  @State private var input = ""
-  @State private var paperOpen = false
-  @State private var selectedSlot: Int64?
-  @State private var renamingHeader = false
-  @State private var headerNameDraft = ""
-  @State private var secondExpanded = false
-
-  public init(inbox: CoreInbox, english: Bool = false, onOpenDesk: @escaping (String?, DeskSubView) -> Void) {
-    self.inbox = inbox
-    self.desk = inbox.desk
-    let sa = inbox.superAgent
-    self.superAgent = sa
-    self.memory = sa.memory
-    self.harness = sa.harness
-    self.chief = sa.chief
-    self.voice = sa.voice
-    self.english = english
-    self.onOpenDesk = onOpenDesk
+  private struct HistoryKey: Equatable {
+    let input: ObjectIdentifier
+    let invalidation: UUID
+    let updatedAt: Int
   }
 
-  public var body: some View {
-    ZStack {
+  init(context: SessionContext, session: SessionRecord) {
+    self.context = context
+    self.session = session
+    inbox = context.reader
+    navigation = context.navigation
+    input = context.navigation.chiefDraft(context, session: session)
+    desk = context.desk
+    superAgent = context.store
+    memory = context.store.memory
+    harness = context.store.harness
+    chief = context.store.chief
+  }
+
+  var body: some View {
+    ZStack(alignment: .trailing) {
       VStack(spacing: 0) {
-        if desk.frozen { DeskFrozenBanner(desk: desk) }
         header
-        liveSituationalHud
-        ZStack(alignment: .topTrailing) {
-          VStack(spacing: 0) {
-            ScrollView {
-              VStack(alignment: .leading, spacing: 16) {
-                priorityFocusSection
-                if let note = desk.morningNote {
-                  morningNoteCard(note)
-                }
-                if !harness.pendingApprovals.isEmpty {
-                  PendingHarnessApprovalsCard(harness: harness)
-                }
-                if !desk.proposals.isEmpty {
-                  proposalsCard
-                }
-                ForEach(desk.briefings) { window in
-                  editionCard(window)
-                }
-                ForEach(inbox.notices) { notice in
-                  reminderCard(notice)
-                }
-                ForEach(desk.overlay.chiefMessages) { msg in
-                  chatBubble(msg)
-                }
-                ForEach(chief.proactiveTurns) { turn in
-                  chatBubble(DeskChiefMessage(
-                    id: turn.id,
-                    own: false,
-                    at: turn.receivedAt,
-                    text: turn.text,
-                    ref: turn.reason ?? turn.episodeId ?? turn.stream ?? "chief.proactive_turn"
-                  ))
-                }
-                if desk.briefings.isEmpty && inbox.notices.isEmpty && desk.overlay.chiefMessages.isEmpty && chief.proactiveTurns.isEmpty {
-                  Text(verbatim: "暂无简报或私人提醒。你可以在下方直接向 \(memory.profile.assistantName) 提问。")
-                    .font(Theme.font(13.5)).foregroundStyle(Theme.muted)
-                }
-              }
-              .padding(.horizontal, 26).padding(.vertical, 20)
-              .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            composerBar
-          }
-          if let decision = inbox.decision {
-            BriefingReason(decision: decision, api: desk.api, english: english) { inbox.closeDetail() }
-              .id(decision.id)
-              .transition(.move(edge: .trailing).combined(with: .opacity))
-          }
+        hud
+        Divider()
+        if let pending = desk.currentRedLineApproval, pending.source == reviewing {
+          DeskRedLineApprovalBanner(desk: desk, pending: pending)
+            .id(pending.id)
         }
+        if let undo = desk.pendingUndo, reviewing != nil, undo.isWal && undo.idempotencyKey == nil {
+          DeskUndoToast(undo: undo, progress: desk.undoProgress) {
+            desk.cancelUndo(runCancel: true)
+            reviewing = nil
+          }.padding(10)
+        }
+        conversation
+        composer
       }
-      .blur(radius: desk.privacyMasked ? 12 : 0)
-      .allowsHitTesting(!desk.privacyMasked)
-
-      if paperOpen {
-        NewspaperSheetView(
-          desk: desk,
-          selectedSlot: $selectedSlot,
-          onClose: { paperOpen = false },
-          onOpenDesk: { epId, sub in
-            paperOpen = false
-            onOpenDesk(epId, sub)
-          }
-        )
-        .transition(.opacity)
+      if let decision = inbox.decision {
+        BriefingReason(decision: decision, api: desk.api, english: L10n.isEnglish) { inbox.closeDetail() }
+          .id(decision.id).transition(.move(edge: .trailing).combined(with: .opacity))
       }
-
-      if desk.privacyMasked { DeskPrivacyOverlay(desk: desk) }
     }
-    .background(.white).foregroundStyle(Theme.ink).buttonStyle(.plain)
     .onAppear { desk.chiefUnread = false }
+    .task(id: HistoryKey(input: ObjectIdentifier(input), invalidation: navigation.invalidation, updatedAt: session.updatedAt)) {
+      await desk.reloadChiefMessages(input, in: context)
+    }
+    .task(id: HistoryKey(input: ObjectIdentifier(input), invalidation: navigation.invalidation, updatedAt: session.updatedAt)) {
+      if let summary = await NativeIntakeSummary.load(context, session: session) {
+        intake = summary
+      }
+    }
     .task {
       await inbox.refresh()
-      await desk.refresh()
       await harness.fetchPendingApprovalsFromCore()
-      if superAgent.isCoreAPIConfigured {
-        superAgent.ensureCoreEventsSubscribed()
-      }
-      if selectedSlot == nil { selectedSlot = desk.briefings.first?.slot }
+      await memory.fetchMemoryFromCore()
     }
   }
 
-  // MARK: - Header
+  // MARK: Header
 
   private var header: some View {
-    HStack(spacing: 12) {
-      Button {
-        superAgent.openProfile(tab: .assistant)
-      } label: {
-        SuperAssistantAvatarView(store: superAgent, size: 38)
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 12) {
+        identity
+        Spacer(minLength: 8)
+        actions
       }
-      .help("点击自定义助手形象")
-      VStack(alignment: .leading, spacing: 2) {
+      VStack(alignment: .leading, spacing: 10) {
+        identity
+        DeskFlowLayout(spacing: 7, lineSpacing: 7) { actions }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 10)
+  }
+
+  private var identity: some View {
+    HStack(spacing: 12) {
+      Button { superAgent.openProfile(tab: .assistant) } label: {
+        NativeLivingMecAvatar(memory: memory, size: 38)
+      }
+      .buttonStyle(.plain).help(sessionText("avatar_tip")).accessibilityLabel(sessionText("avatar_tip"))
+      VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 6) {
-          if renamingHeader {
-            TextField("助手名称", text: $headerNameDraft)
-              .textFieldStyle(.roundedBorder)
-              .font(Theme.font(15, .bold))
-              .frame(width: 150)
-              .onSubmit { commitHeaderRename() }
-          } else {
-            Text(verbatim: memory.profile.assistantName).font(Theme.font(18, .bold))
-            Button {
-              headerNameDraft = memory.profile.assistantName
-              renamingHeader = true
-            } label: {
-              Image(systemName: "pencil")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Theme.muted)
-            }
-            .help("点击修改你的专属 Agent 名字")
-          }
-          Button {
-            superAgent.openProfile(tab: .assistant)
-          } label: {
-            Badge(text: "Personal SuperAgent", foreground: Theme.agent, background: Theme.purple)
+          NativeMecName(memory: memory, size: 18)
+          Button { superAgent.openProfile(tab: .assistant) } label: {
+            Badge(text: sessionText("role_pill"), foreground: Theme.agent, background: Theme.purple)
           }
           .buttonStyle(.plain)
-          .help("点击自定义 \(memory.profile.assistantName) 的形象与角色")
+          .help(sessionText("role_pill_tip", ["name": memory.profile.assistantName]))
         }
-        Text(verbatim: "\(L10n.normalizeLegacyChinese(memory.profile.assistantRole)) · " + L10n.text("重点汇总、草稿核对与随时对话", "Briefings, reply drafts & direct chat"))
-          .font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
-      }
-      Spacer()
-      Button(L10n.text("记忆与技能", "Memory & Skills")) {
-        superAgent.openMe(section: .memory)
-      }.modifier(DeskPillStyle())
-      Button {
-        Task { _ = await voice.toggleVoiceCapture() }
-      } label: {
-        HStack(spacing: 4) {
-          Image(systemName: voice.voiceCaptureActive ? "waveform.circle.fill" : "waveform.circle")
-            .font(.system(size: 11.5))
-          Text(voice.voiceCaptureActive ? "停止语音" : "语音采集")
-        }
-        .font(Theme.font(11.5, .semibold))
-        .foregroundStyle(voice.voiceCaptureActive ? .white : Theme.ink)
-        .padding(.horizontal, 11).frame(height: 30)
-        .background(voice.voiceCaptureActive ? Color(rgb: 0xc0352b) : Color(rgb: 0xf2f2f5), in: Capsule())
-      }
-      if let first = desk.briefings.first {
-        Button {
-          selectedSlot = first.slot
-          paperOpen = true
-        } label: {
-          Text(L10n.text("查看今日简报", "Daily Digest")).font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
-            .padding(.horizontal, 12).frame(height: 30).background(Theme.purple, in: Capsule())
-        }
-      }
-      DeskLanguageButton()
-      DeskStopButton(desk: desk)
-      DeskPrivacyButton(desk: desk)
-    }
-    .padding(.horizontal, 20).frame(height: 68)
-    .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
-  }
-
-  private func commitHeaderRename() {
-    renamingHeader = false
-    let trimmed = headerNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed != memory.profile.assistantName else { return }
-    var next = memory.profile
-    next.assistantName = String(trimmed.prefix(28))
-    memory.saveProfile(next)
-  }
-
-  // MARK: - Tier 1: Situation HUD (Surface 2)
-
-  private var liveSituationalHud: some View {
-    let saved = max(12, desk.mergedSaved + 14)
-    let working = max(1, harness.harnessSessions.filter { $0.state == .running }.count)
-    let memCount = memory.memorySentences.count
-    let perceptionLabel: String = {
-      if let stats = desk.perceptionStats {
-        let rb = stats.releaseBoundary.map { " · \($0)" } ?? ""
-        return "已静默折叠 \(stats.phaticCollapsedCount) 条寒暄 · \(stats.stateLabel)\(rb)"
-      }
-      return "感知漏斗：已静默挡下 \(saved) 条杂音"
-    }()
-
-    return HStack(spacing: 8) {
-      hudChip(dot: Color(rgb: 0x14b8a6), text: perceptionLabel)
-      hudChip(dot: Theme.agent, text: "子 Agent：\(working) 个沙箱运行中")
-      hudChip(dot: Theme.green, text: "双脑记忆：Work \(memCount) 条 · L4 锁定")
-      Spacer(minLength: 4)
-      if desk.pendingCount > 0 {
-        Button(L10n.text("去待办查看全部 (\(desk.pendingCount)) →", "Open all tasks (\(desk.pendingCount)) →")) {
-          onOpenDesk(nil, .queue)
-        }
-        .font(Theme.font(11.5, .semibold))
-        .foregroundStyle(Theme.agent)
+        Text(verbatim: role + " · " + sessionText("session_chief_details"))
+          .font(Theme.font(12)).foregroundStyle(.secondary).lineLimit(1)
       }
     }
-    .padding(.horizontal, 20).padding(.vertical, 8)
-    .background(Color(rgb: 0xf7efe4))
-    .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    .fixedSize()
   }
 
-  private func hudChip(dot: Color, text: String) -> some View {
-    HStack(spacing: 5) {
-      Circle().fill(dot).frame(width: 6, height: 6)
-      Text(verbatim: text).font(Theme.font(11, .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+  private var role: String {
+    memory.profile.assistantRole.isEmpty ? sessionText("mec_default_role") : memory.profile.assistantRole
+  }
+
+  @ViewBuilder private var actions: some View {
+    DeskLanguageButton()
+    Button { superAgent.openSettings(tab: .remote) } label: {
+      Label(sessionText("btn_mobile_ui"), systemImage: "iphone").modifier(DeskPillStyle())
     }
-    .padding(.horizontal, 9).padding(.vertical, 4)
-    .background(.white, in: Capsule())
-    .overlay(Capsule().stroke(Color(rgb: 0xe5d8c8), lineWidth: 1))
+    .buttonStyle(.plain).help(sessionText("btn_mobile_tip"))
+    if let spec = session.specId {
+      Button { navigation.sheet = .setup(spec) } label: {
+        Label(sessionText("setup_title"), systemImage: "gearshape").modifier(DeskPillStyle())
+      }
+      .buttonStyle(.plain).accessibilityIdentifier("setup.open")
+    }
+    Button { navigation.showBriefings() } label: {
+      Text(sessionText("past_briefings")).font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+        .padding(.horizontal, 11).frame(height: 30).background(Theme.purple, in: Capsule())
+    }
+    .buttonStyle(.plain).accessibilityIdentifier("briefing.past")
+    DeskStopButton(desk: desk)
+    DeskPrivacyButton(desk: desk)
   }
 
-  // MARK: - Tier 2: Priority Focus Cards #01 & #02 (Surface 3)
+  // MARK: Status strip
 
-  @ViewBuilder
-  private var priorityFocusSection: some View {
-    let ranked = desk.rankedPending
-    if let top = ranked.first {
-      let fading = desk.fadingOutIds.contains(top.id)
-      VStack(alignment: .leading, spacing: 9) {
-        HStack(spacing: 6) {
-          Badge(text: L10n.text("最优先待处理 #01", "Top priority #01"), foreground: Theme.agent, background: Theme.purple)
-          Text(verbatim: top.title).font(Theme.font(14, .bold)).lineLimit(1)
-          Spacer()
-          if let badgeLabel = DeskSurfaceBadgeFormatter.verificationLabel(top.verificationBadge) {
-            Badge(text: badgeLabel, foreground: top.verificationBadge == "unverified" || top.verificationBadge == "slow_tail_converged" ? Color(rgb: 0x9a5b13) : Theme.green, background: top.verificationBadge == "unverified" || top.verificationBadge == "slow_tail_converged" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
-          }
-          if let slowLabel = DeskSurfaceBadgeFormatter.slowSourceBadge(top.slowSourceLabel) {
-            Badge(text: slowLabel, foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef5e1))
-          }
-          Badge(text: "SoR · \(top.systemOfRecord)", foreground: Theme.green, background: Color(rgb: 0xe6f7f4))
+  private var hud: some View {
+    let pending = desk.rankedPending.count
+    return HStack(alignment: .center, spacing: 10) {
+      DeskFlowLayout(spacing: 8, lineSpacing: 6) {
+        hudPill("hud_filter", n: desk.mergedSaved, dot: Theme.green)
+        hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
+        hudPill("hud_memory", n: memory.memorySentences.count, dot: nil)
+        VStack(spacing: 0) {
+          NativeSessionControls(context: context, title: sessionText("level_title"))
         }
-        Text(verbatim: top.wiki.first?.text ?? "\(top.stageLabel) · \(top.person)")
-          .font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(2)
-        HStack(spacing: 8) {
-          Button("派 Codex 预审") {
-            desk.dispatch(worker: .codex, episodeId: top.id, episodeTitle: top.title)
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("eager.global")
+      }
+      Spacer(minLength: 0)
+      if pending > 0 {
+        Button(sessionText("hud_go_tasks", ["n": String(pending)])) { openTasks() }
+          .buttonStyle(.link).font(Theme.font(12, .semibold))
+      }
+    }
+    .padding(.horizontal, 20).padding(.bottom, 6)
+  }
+
+  private func hudPill(_ key: String, n: Int, dot: Color?) -> some View {
+    HStack(spacing: 6) {
+      if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
+      strong(sessionText(key, ["n": String(n)]))
+    }
+    .font(Theme.font(11.5, .medium)).foregroundStyle(Theme.ink)
+    .padding(.horizontal, 10).frame(height: 26)
+    .overlay(Capsule().stroke(Theme.line, lineWidth: 1))
+  }
+
+  /// The shared strings mark the number with `<strong>`; render it bold instead of showing the tag.
+  private func strong(_ text: String) -> Text {
+    text.components(separatedBy: "<strong>").enumerated().reduce(Text(verbatim: "")) { result, part in
+      guard part.offset > 0, let end = part.element.range(of: "</strong>") else { return result + Text(verbatim: part.element) }
+      return result + Text(verbatim: String(part.element[..<end.lowerBound])).bold() +
+        Text(verbatim: String(part.element[end.upperBound...]))
+    }
+  }
+
+  private func openTasks() {
+    desk.subView = .queue
+    navigation.showDesk()
+  }
+
+  // MARK: Stream
+
+  private var conversation: some View {
+    ScrollViewReader { reader in
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          if let intake, intake.connection == SessionConnection(context, owner: session.owner) {
+            NativeFirstConnection(summary: intake, navigation: navigation)
           }
-          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
-          .padding(.horizontal, 12).frame(height: 28)
-          .background(Theme.purple, in: Capsule())
-          Button(L10n.text("核对草稿并发送 →", "Review & send →")) {
-            onOpenDesk(top.id, .queue)
-          }
-          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
-          .padding(.horizontal, 13).frame(height: 28)
-          .background(Theme.ink, in: Capsule())
-          Spacer()
-          if !memory.evolutionRules.isEmpty {
-            Button("自进化动态 (\(memory.evolutionRules.count))") {
-              superAgent.openMe(section: .memory)
+          NativeChiefBrief(context: context)
+          priorityTasks
+          NativeAutomationList(context: context, specID: nil)
+          lane(.needs, title: "need_you")
+          lane(.suggest, title: "suggestions")
+          ForEach(inbox.notices) { notice in reminder(notice) }
+          if input.isCurrent(context) {
+            if input.loadFailure != nil {
+              HStack(spacing: 6) {
+                Text(sessionText("chief_history_failed")).foregroundStyle(.secondary)
+                Button(sessionText("tree_retry")) {
+                  Task { await desk.reloadChiefMessages(input, in: context) }
+                }.buttonStyle(.link)
+              }.font(Theme.font(12))
             }
-            .font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted)
-          }
-        }
-      }
-      .padding(14)
-      .background(.white, in: RoundedRectangle(cornerRadius: 16))
-      .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.agent.opacity(0.35), lineWidth: 1.25))
-      .opacity(fading ? 0 : 1)
-      .scaleEffect(fading ? 0.97 : 1)
-      .animation(.easeOut(duration: 0.4), value: fading)
-    }
-    if ranked.count >= 2 {
-      let second = ranked[1]
-      let fading2 = desk.fadingOutIds.contains(second.id)
-      Button {
-        secondExpanded.toggle()
-      } label: {
-        HStack(spacing: 6) {
-          Badge(text: "#02", foreground: Theme.muted, background: Color(rgb: 0xf2ece3))
-          Text(verbatim: second.title).font(Theme.font(12.5, .semibold)).lineLimit(1)
-          if let badgeLabel = DeskSurfaceBadgeFormatter.verificationLabel(second.verificationBadge) {
-            Badge(text: badgeLabel, foreground: second.verificationBadge == "unverified" || second.verificationBadge == "slow_tail_converged" ? Color(rgb: 0x9a5b13) : Theme.green, background: second.verificationBadge == "unverified" || second.verificationBadge == "slow_tail_converged" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
-          }
-          if let slowLabel = DeskSurfaceBadgeFormatter.slowSourceBadge(second.slowSourceLabel) {
-            Badge(text: slowLabel, foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef5e1))
-          }
-          Spacer()
-          Text(secondExpanded ? "收起 ▴" : "展开处理 ▾").font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 9)
-        .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
-      }
-      .opacity(fading2 ? 0 : 1)
-      .animation(.easeOut(duration: 0.4), value: fading2)
-      if secondExpanded {
-        HStack {
-          Text(verbatim: second.wiki.first?.text ?? "\(second.stageLabel) · \(second.person)")
-            .font(Theme.font(12)).foregroundStyle(Theme.muted)
-          Spacer()
-          Button("处理此项 →") { onOpenDesk(second.id, .queue) }.modifier(DeskPillStyle())
-        }
-        .padding(.horizontal, 12).padding(.vertical, 8)
-        .background(Color(rgb: 0xfff9f2), in: RoundedRectangle(cornerRadius: 10))
-      }
-    }
-  }
-
-  // MARK: - Tier 3: Feed Cards & Composer
-
-  private func morningNoteCard(_ note: MorningNote) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 8) {
-        Image(systemName: "sun.max.fill").foregroundStyle(Color(rgb: 0xd4892a)).font(.system(size: 13))
-        Text(verbatim: note.title).font(Theme.font(13.5, .bold))
-        Badge(text: note.status, foreground: Theme.agent, background: Theme.purple)
-        Spacer()
-        Button("Keep") { Task { _ = await desk.keepMorningNote() } }
-          .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
-          .padding(.horizontal, 11).frame(height: 25)
-          .background(Theme.green, in: Capsule())
-        Button("Undo") { Task { _ = await desk.undoMorningNote() } }
-          .font(Theme.font(11.5, .semibold)).foregroundStyle(Color(rgb: 0xc0352b))
-          .padding(.horizontal, 11).frame(height: 25)
-          .background(Color(rgb: 0xfdeeed), in: Capsule())
-      }
-      if !note.summary.isEmpty {
-        Text(verbatim: note.summary).font(Theme.font(12.5)).foregroundStyle(Theme.ink)
-      }
-    }
-    .padding(14)
-    .background(Color(rgb: 0xfef9ef), in: RoundedRectangle(cornerRadius: 14))
-    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color(rgb: 0xe8c68e), lineWidth: 1))
-  }
-
-  private var proposalsCard: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text(verbatim: "待确认策略建议（\(desk.proposals.count)）")
-        .font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
-      ForEach(desk.proposals) { p in
-        HStack(spacing: 10) {
-          VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-              Badge(text: p.kind.displayTitle, foreground: Theme.agent, background: Theme.purple)
-              Text(verbatim: p.title).font(Theme.font(12.5, .semibold))
-            }
-            if !p.summary.isEmpty {
-              Text(verbatim: p.summary).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
-            }
-          }
-          Spacer()
-          Button("确认") { Task { _ = await desk.actOnProposal(id: p.id, action: "confirm") } }
-            .font(Theme.font(11, .semibold)).foregroundStyle(.white)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(Theme.ink, in: Capsule())
-          Button("忽略") { Task { _ = await desk.actOnProposal(id: p.id, action: "dismiss") } }
-            .font(Theme.font(11, .medium)).foregroundStyle(Theme.muted)
-            .padding(.horizontal, 9).frame(height: 24)
-            .background(Color(rgb: 0xf2f2f5), in: Capsule())
-        }
-        .padding(10)
-        .background(.white, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.line, lineWidth: 1))
-      }
-    }
-  }
-
-  private func editionCard(_ window: BriefingPage.Window) -> some View {
-    let read = desk.overlay.readIssues.contains(window.slot)
-    let stamp = window.stamp(window.slot, english: english)
-    let completedCount = window.items.filter { $0.group == "completed" }.count
-    let headline = completedCount > 0
-      ? L10n.text("本时段 \(completedCount) 项自动完成，当前 \(desk.pendingCount) 项待处理", "\(completedCount) completed automatically · \(desk.pendingCount) open tasks")
-      : L10n.text("本时段记录 \(window.items.count) 项更新，当前 \(desk.pendingCount) 项待处理", "\(window.items.count) updates in this window · \(desk.pendingCount) open tasks")
-
-    return HStack(alignment: .top, spacing: 11) {
-      SuperAssistantAvatarView(store: superAgent, size: 34)
-      VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 7) {
-          Text(verbatim: memory.profile.assistantName).font(Theme.font(13, .semibold))
-          Badge(text: L10n.text("简报", "Digest"), foreground: Theme.agent, background: Theme.purple)
-          Text(verbatim: stamp).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
-        }
-        VStack(alignment: .leading, spacing: 12) {
-          HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-              Text(verbatim: L10n.text("每日简报（\(stamp)）\(read ? " · 已读" : "")", "Daily Digest (\(stamp))\(read ? " · Read" : "")"))
-                .font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
-              Text(verbatim: headline)
-                .font(.system(size: 18, weight: .semibold, design: .serif))
-                .fixedSize(horizontal: false, vertical: true)
-              Text(verbatim: L10n.text("时段 \(window.stamp(window.since, english: english)) 至 \(window.stamp(window.cut, english: english)) · 更新 \(window.items.count) 项", "Window \(window.stamp(window.since, english: english)) – \(window.stamp(window.cut, english: english)) · \(window.items.count) updates"))
-                .font(Theme.font(12)).foregroundStyle(Theme.muted)
-            }
-            Spacer(minLength: 8)
-            DeskAssetAvatar(assetName: "group-news", label: "报", color: Theme.agent, size: 48, cornerRadius: 12)
-          }
-          Divider()
-          HStack(spacing: 8) {
-            Button {
-              selectedSlot = window.slot
-              paperOpen = true
-            } label: {
-              Text(L10n.text("阅读完整简报", "Open Full Digest")).font(Theme.font(12, .semibold)).foregroundStyle(.white)
-                .padding(.horizontal, 14).frame(height: 29).background(Theme.ink, in: Capsule())
-            }
-            Button(L10n.text("去待办处理", "Go to Tasks")) { onOpenDesk(nil, .queue) }.modifier(DeskPillStyle())
-          }
-        }
-        .padding(16).frame(maxWidth: 560, alignment: .leading)
-        .background(Color(rgb: 0xfcfaf6), in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.line, lineWidth: 1))
-        .shadow(color: .black.opacity(0.04), radius: 8, y: 2)
-      }
-    }
-  }
-
-  private func reminderCard(_ notice: CoreNotice) -> some View {
-    let dt = Date(timeIntervalSince1970: Double(notice.deliveredAt) / 1000)
-    let ep = desk.episodes.first { e in notice.reason.contains(e.title.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespaces) ?? "___") }
-    return HStack(alignment: .top, spacing: 11) {
-      SuperAssistantAvatarView(store: superAgent, size: 34)
-      VStack(alignment: .leading, spacing: 5) {
-        HStack(spacing: 7) {
-          Text(verbatim: memory.profile.assistantName).font(Theme.font(13, .semibold))
-          Badge(text: "Core 提醒 #\(notice.decisionId)", foreground: Theme.muted, background: Color(rgb: 0xf4f4f4))
-          Text(verbatim: DeskProjection.shortTime(dt)).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
-        }
-        VStack(alignment: .leading, spacing: 8) {
-          Text(verbatim: notice.reason).font(Theme.font(13.5, .semibold)).fixedSize(horizontal: false, vertical: true)
-          if !notice.knowledgeRefs.isEmpty {
-            Text(verbatim: "引用：\(notice.knowledgeRefs.joined(separator: "、"))")
-              .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
-          }
-          HStack(spacing: 8) {
-            if let ep {
-              Button {
-                onOpenDesk(ep.id, .queue)
-              } label: {
-                Text(L10n.text("去待办处理 →", "Open in Tasks →")).font(Theme.font(12, .semibold)).foregroundStyle(.white)
-                  .padding(.horizontal, 12).frame(height: 27).background(Theme.agent, in: Capsule())
+            ForEach(input.messages) { msg in
+              chatBubble(msg).id(msg.id)
+              if let progress = input.progress, progress.id == msg.id {
+                Text(verbatim: progress.text).font(.caption).foregroundStyle(.secondary)
               }
             }
-            Button("查看判断依据") {
-              Task { await inbox.select(notice) }
+            if !input.accessDenied {
+              ForEach(chief.proactiveTurns) { turn in
+                chatBubble(DeskChiefMessage(
+                  id: turn.id, own: false, at: turn.receivedAt, text: turn.text,
+                  ref: turn.reason ?? turn.episodeId ?? turn.stream
+                ))
+              }
             }
-            .font(Theme.font(12, .medium)).padding(.horizontal, 11).frame(height: 27)
-            .background(.white, in: Capsule()).overlay(Capsule().stroke(Theme.line, lineWidth: 1))
           }
+          NativeSessionResults(context: context, sessionID: session.id)
+          Color.clear.frame(height: 1).id("composer")
         }
-        .padding(14).frame(maxWidth: 560, alignment: .leading)
-        .background(Color(rgb: 0xfdece8), in: RoundedRectangle(cornerRadius: 16))
+        .frame(maxWidth: 780, alignment: .leading)
+        .padding(.horizontal, 22).padding(.vertical, 18)
+        .frame(maxWidth: .infinity)
+      }
+      .onChange(of: input.messages.last?.id) { _ in reader.scrollTo("composer", anchor: .bottom) }
+      .onChange(of: input.thinking) { thinking in
+        if !thinking { reader.scrollTo("composer", anchor: .bottom) }
+      }
+    }
+  }
+
+  private var pending: [DeskEpisode] { desk.rankedPending.filter { !desk.fadingOutIds.contains($0.id) } }
+
+  @ViewBuilder private var priorityTasks: some View {
+    let pending = pending
+    if let first = pending.first {
+      let next = pending.count > 1 ? pending[1] : nil
+      let shortcut = next.map { expanded == $0.id } == true ? next?.id : first.id
+      priorityCard(first, slot: 0, shortcut: shortcut == first.id).id(first.id)
+      if let next {
+        if expanded == next.id {
+          priorityCard(next, slot: 1, shortcut: shortcut == next.id).id(next.id)
+        } else {
+          foldRow(next)
+        }
+      }
+      if pending.count > 2 {
+        HStack(spacing: 10) {
+          Text(sessionText("rest_items_note", ["n": String(pending.count - 2)])).foregroundStyle(.secondary)
+          Spacer(minLength: 6)
+          Button(sessionText("rest_items_cta"), action: openTasks).buttonStyle(.link).font(Theme.font(12, .bold))
+        }
+        .font(Theme.font(12)).padding(.horizontal, 14).padding(.vertical, 8)
+        .background(Theme.ink.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+      }
+    }
+  }
+
+  private func foldRow(_ item: DeskEpisode) -> some View {
+    Button { expanded = item.id } label: {
+      HStack(spacing: 8) {
+        Badge(text: "#02", foreground: Theme.muted, background: Theme.ink.opacity(0.06))
+        Text(verbatim: item.title).font(Theme.font(13.5, .bold)).lineLimit(1)
+        Text(verbatim: "· " + (item.person.isEmpty ? item.systemOfRecord : item.person))
+          .font(Theme.font(12)).foregroundStyle(.secondary).lineLimit(1)
+        Spacer(minLength: 6)
+        Text(sessionText("btn_expand_inline")).font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
+      }
+      .padding(.horizontal, 14).padding(.vertical, 11)
+      .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .deskEpisodeDrag(item)
+    .accessibilityIdentifier("priority.expand." + item.id)
+  }
+
+  private func priorityCard(_ item: DeskEpisode, slot: Int, shortcut: Bool) -> some View {
+    let reply = desk.episodeReply(for: item, priority: slot)
+    let receipt = navigation.rows.lazy.compactMap { $0.taskReceiptKey(for: item) }.first
+      ?? (item.walReceipt == nil ? nil : "desk_reply_delivered")
+    let draft = reply.map(\.text) ?? ""
+    let helper = navigation.suggestedAssistant
+    return VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        Badge(text: sessionText(slot == 0 ? "prio_01" : "prio_02"), foreground: Theme.agent, background: Theme.purple)
+        Text(verbatim: item.title).font(Theme.font(14.5, .bold)).lineLimit(2)
+        Spacer(minLength: 6)
+        Badge(text: sessionText("synced_from", ["sor": item.systemOfRecord]), foreground: Theme.green,
+              background: Theme.green.opacity(0.1))
+        if slot == 1 {
+          Button(sessionText("btn_collapse")) {
+            stopPriorityReview(for: item.id)
+            expanded = nil
+          }
+          .buttonStyle(.link)
+          .accessibilityIdentifier("priority.collapse." + item.id)
+        }
+      }
+      Text(sessionText("card_default_desc")).font(Theme.font(12)).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+      if let reply, !draft.isEmpty {
+        VStack(alignment: .leading, spacing: 5) {
+          HStack {
+            Text(verbatim: reply.targetLabel).font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
+            Spacer(minLength: 6)
+            Text(sessionText("edit_by_voice_hint")).font(Theme.font(11.5)).foregroundStyle(.secondary)
+          }
+          Text(verbatim: draft).font(Theme.font(13))
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.purple.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+      }
+      HStack(spacing: 6) {
+        if let helper, let spec = helper.specId {
+          Menu {
+            ForEach(navigation.assistants.filter(navigation.isReady), id: \.id) { row in
+              if let id = row.specId {
+                Button(sessionCatalogLabel(row.title)) { superAgent.requestDispatch(specId: id, episodeId: item.id) }
+              }
+            }
+          } label: {
+            Text(sessionText("session_assign", ["agent": sessionCatalogLabel(helper.title)]))
+          } primaryAction: {
+            superAgent.requestDispatch(specId: spec, episodeId: item.id)
+          }
+          .menuStyle(.borderlessButton).fixedSize()
+          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          .padding(.horizontal, 11).frame(height: 29).background(Theme.purple, in: Capsule())
+          .accessibilityIdentifier("priority.assign." + item.id)
+        }
+        if item.draftSegments != nil {
+          Button(sessionText("btn_softer_tone")) {
+            desk.rewriteDraftViaChief(episode: item, instruction: sessionText("session_request"))
+          }
+          .buttonStyle(.plain).modifier(DeskPillStyle())
+          .disabled(draft.isEmpty)
+          .accessibilityIdentifier("priority.softer." + item.id)
+        }
+        Button(sessionText("btn_view_context")) { context.openEpisode(item.id) }
+          .buttonStyle(.plain).modifier(DeskPillStyle())
+          .accessibilityIdentifier("priority.context." + item.id)
+        Spacer(minLength: 6)
+        sendButton(item, slot: slot, reply: reply, receipt: receipt, shortcut: shortcut)
+      }
+    }
+    .padding(16)
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 15))
+    .overlay(RoundedRectangle(cornerRadius: 15).stroke(Theme.agent.opacity(0.24), lineWidth: 1))
+    .deskEpisodeDrag(item)
+    .onDisappear { stopPriorityReview(for: item.id) }
+    .onChange(of: reply) { value in
+      if value != reviewing { stopPriorityReview(for: item.id) }
+    }
+  }
+
+  /// The send control's label follows its state (web app.js approvalControl): a delivered reply names its receipt,
+  /// a ready draft confirms, otherwise it says why it cannot send.
+  @ViewBuilder
+  private func sendButton(_ item: DeskEpisode, slot: Int, reply: EpisodeReply?, receipt: String?, shortcut: Bool) -> some View {
+    let ready = receipt == nil && reply.map { !$0.text.isEmpty } == true
+    let label = receipt.map { sessionText($0) }
+      ?? (ready ? sessionText(shortcut ? "btn_confirm_send" : "btn_confirm_send_short")
+        : sessionText(desk.pause == .paused ? "btn_stopped" : "desk_action_unavailable"))
+    let button = Button {
+      guard let reply, desk.episodeReply(for: item, priority: slot) == reply else { return }
+      reviewing = reply
+      desk.startApproveBuffer(for: item, priority: slot)
+    } label: {
+      Text(verbatim: label).font(Theme.font(12, .semibold)).foregroundStyle(Theme.surface)
+        .padding(.horizontal, 15).frame(height: 30)
+        .background(Theme.ink.opacity(ready ? 1 : 0.35), in: Capsule())
+    }
+    .buttonStyle(.plain)
+    .disabled(!ready || desk.pendingUndo != nil || desk.currentRedLineApproval != nil || desk.episodeReplyBusy)
+    .accessibilityIdentifier("priority.send." + item.id)
+    if shortcut { button.keyboardShortcut(.return, modifiers: .command) } else { button }
+  }
+
+  private func stopPriorityReview(for id: String) {
+    guard reviewing?.episodeId == id else { return }
+    reviewing = nil
+    desk.dismissPendingRedLineApproval()
+  }
+
+  /// Sessions that want the owner, in two lanes (07 §4): needs you, and suggestions.
+  @ViewBuilder private func lane(_ attention: SessionRecord.Attention, title: String) -> some View {
+    let lane = attention == .needs ? "needs" : "suggest"
+    let rows = navigation.rows.filter { row in
+      row.owner == session.owner && row.kind != .superagent && row.attention == attention && !row.muted &&
+        (row.kind != .assistant || navigation.assistants.contains { $0.id == row.id })
+    }
+    if !rows.isEmpty {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(sessionText(title)).font(Theme.font(12.5, .bold)).foregroundStyle(.secondary)
+          .accessibilityAddTraits(.isHeader)
+        ForEach(rows, id: \.id) { row in
+          Button { navigation.open(row.id) } label: {
+            HStack(spacing: 10) {
+              Text(sessionCatalogLabel(row.title)).font(Theme.font(13.5, .bold)).lineLimit(1)
+              if let sub = row.subtitle ?? row.source.map(sessionSourceLabel) {
+                Text(sessionCatalogLabel(sub)).font(Theme.font(12)).foregroundStyle(.secondary).lineLimit(1)
+              }
+              Spacer(minLength: 6)
+              if attention == .needs {
+                NativeAttentionCount(count: max(row.attentionCount, 1))
+              } else {
+                Circle().fill(Theme.agent).frame(width: 7, height: 7)
+              }
+              Text(verbatim: "→").foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 11)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("lane.\(lane).\(row.id)")
+        }
+      }
+    }
+  }
+
+  private func reminder(_ notice: CoreNotice) -> some View {
+    HStack(alignment: .top, spacing: 10) {
+      SuperAssistantAvatarView(store: superAgent, size: 34)
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 6) {
+          Text(verbatim: memory.profile.assistantName).font(Theme.font(12.5, .semibold))
+          Badge(text: sessionText("core_reminder", ["id": String(notice.decisionId)]), foreground: Theme.muted,
+                background: Theme.ink.opacity(0.06))
+          Text(verbatim: DeskProjection.shortTime(Date(timeIntervalSince1970: Double(notice.deliveredAt) / 1000)))
+            .font(Theme.font(11)).foregroundStyle(Theme.muted)
+        }
+        VStack(alignment: .leading, spacing: 6) {
+          Text(verbatim: notice.reason).font(Theme.font(13, .semibold)).textSelection(.enabled)
+          Text(sessionText("ref_label", ["refs": notice.knowledgeRefs.isEmpty ? sessionText("none")
+                                                  : notice.knowledgeRefs.joined(separator: ", ")]))
+            .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+          Button(sessionText("btn_view_reason")) { Task { await inbox.select(notice) } }
+            .buttonStyle(.plain).modifier(DeskPillStyle())
+        }
+        .padding(12)
+        .background(Theme.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+      }
+    }
+  }
+
+  // MARK: Composer
+
+  private var composer: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      DeskFlowLayout(spacing: 6, lineSpacing: 6) {
+        ForEach(Array(chips.enumerated()), id: \.offset) { index, chip in
+          Button(chip.label, action: chip.run)
+            .buttonStyle(.plain)
+            .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.ink)
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(Theme.ink.opacity(0.06), in: Capsule())
+            .disabled(!ready)
+            .accessibilityIdentifier("chief.chip.\(index)")
+        }
+      }
+      HStack(spacing: 10) {
+        ZStack(alignment: .leading) {
+          Text(verbatim: placeholder)
+            .foregroundStyle(Theme.muted)
+            .lineLimit(2)
+            .opacity(input.text.isEmpty ? 1 : 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+          TextField("", text: $input.text)
+            .id(ObjectIdentifier(input))
+            .focused($composing)
+            .textFieldStyle(.plain).onSubmit { submit(input.text) }
+            .accessibilityLabel(placeholder)
+            .accessibilityIdentifier("chief.input")
+        }
+        .font(Theme.font(14))
+        if question.utf16.count > 4000 {
+          Text(sessionText("mac_assistant_tooLong", ["n": "4,000"])).font(.caption).foregroundStyle(.red)
+        }
+        Button { submit(input.text) } label: {
+          Image(systemName: input.thinking ? "ellipsis" : "arrow.up").font(.system(size: 13, weight: .bold))
+            .foregroundStyle(sendEnabled ? Theme.surface : .white).frame(width: 31, height: 31)
+            .background(sendEnabled ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!sendEnabled)
+        .accessibilityLabel(sessionText("session_send"))
+        .accessibilityIdentifier("chief.send")
+      }
+      .padding(.horizontal, 14).padding(.vertical, 10)
+      .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1.2))
+    }
+    .padding(12)
+    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.ink.opacity(0.7), lineWidth: 1))
+    .frame(maxWidth: 780)
+    .padding(.horizontal, 22).padding(.vertical, 12)
+    .frame(maxWidth: .infinity)
+  }
+
+  private struct Chip {
+    let label: String
+    let run: () -> Void
+  }
+
+  /// The omnibar's quick actions (web app.js renderChiefStage): hand the top to-do to the suggested assistant,
+  /// change the chat reminder window, remember a preference, ask why a task was raised.
+  private var chips: [Chip] {
+    var chips: [Chip] = []
+    let pending = pending
+    if let top = pending.first, let helper = navigation.suggestedAssistant, let spec = helper.specId {
+      chips.append(Chip(label: sessionText("session_assist", ["agent": sessionCatalogLabel(helper.title)])) {
+        superAgent.requestDispatch(specId: spec, episodeId: top.id)
+      })
+    }
+    let rules = desk.knowledge.values.sorted { $0.id < $1.id }
+    if let chat = rules.first(where: { $0.id.contains("聊天") }) ?? rules.first {
+      let hours = String(chat.hours == 48 ? 72 : 48)
+      chips.append(Chip(label: sessionText("qpa_change_sla", ["h": hours])) {
+        submit(sessionText("qpa_cmd_sla", ["h": hours]))
+      })
+    }
+    chips.append(Chip(label: sessionText("qpa_remember")) {
+      input.text = sessionText("session_remember") + input.text
+      composing = true
+    })
+    let reference = pending.lazy.compactMap { Self.taskReference($0.title) }.first ?? pending.first?.title
+    if let reference {
+      chips.append(Chip(label: sessionText("session_remind", ["task": reference])) {
+        submit(sessionText("session_question", ["task": reference]))
+      })
+    }
+    return chips
+  }
+
+  /// A ticket-style reference in a task title, such as APR_801 or MR-17.
+  private static func taskReference(_ title: String) -> String? {
+    guard let range = title.range(of: #"\b[A-Z]+[_-]\d+\b"#, options: .regularExpression) else { return nil }
+    return String(title[range])
+  }
+
+  private var placeholder: String {
+    let name = memory.profile.assistantName
+    guard let helper = navigation.suggestedAssistant else { return sessionText("session_no_agent", ["name": name]) }
+    return sessionText("session_default_prompt", ["name": name, "agent": sessionCatalogLabel(helper.title)])
+  }
+
+  private var question: String { input.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  private var ready: Bool {
+    input.isCurrent(context) && !input.accessDenied && !input.thinking && !navigation.failed && !desk.privacyMasked
+  }
+
+  private var sendEnabled: Bool { ready && !question.isEmpty && question.utf16.count <= 4000 }
+
+  /// Sends what the owner typed (web app.js send): `@assistant …` starts that assistant on a new task, `/记住 …`
+  /// writes a preference to the Brain, anything else goes to the superagent.
+  private func submit(_ raw: String) {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard ready, !text.isEmpty, text.utf16.count <= 4000, let current = navigation.current,
+          input.matches(context, session: current) else { return }
+    let clear = { if input.text.trimmingCharacters(in: .whitespacesAndNewlines) == text { input.text = "" } }
+    let mention = navigation.assistants.filter(navigation.isReady).first {
+      text.hasPrefix("@" + sessionCatalogLabel($0.title) + " ")
+    }
+    if let mention, let spec = mention.specId {
+      let prompt = String(text.dropFirst(sessionCatalogLabel(mention.title).count + 2))
+      run {
+        let id = try await desk.startAssistantTask(specId: spec, prompt: prompt, in: context)
+        clear()
+        await context.refresh()
+        superAgent.openSession(id)
+      }
+    } else if let range = text.range(of: #"^/?(?:记住|remember\b)[：:\s]*"#, options: [.regularExpression, .caseInsensitive]) {
+      let fact = String(text[range.upperBound...])
+      guard !fact.isEmpty else { composing = true; return }
+      run {
+        try await remember(fact)
+        clear()
+        await memory.fetchMemoryFromCore()
+      }
+    } else if desk.sendChiefMessage(text, input: input, in: context) {
+      clear()
+    }
+  }
+
+  /// A preference the owner states in the composer, written to the Brain as the web writes it (data/actions.js memoryAction).
+  private func remember(_ fact: String) async throws {
+    let slug = fact.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "-" }.joined()
+      .split(separator: "-").joined(separator: "-").prefix(48)
+    let key = "mac." + (slug.isEmpty ? "note" : String(slug)) + "." + String(Int(Date().timeIntervalSince1970 * 1000), radix: 36)
+    _ = try await context.client.send(CoreAPI.writeMemory(WriteMemoryBody(
+      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac")))
+  }
+
+  private func run(_ action: @escaping @MainActor () async throws -> Void) {
+    input.thinking = true
+    Task {
+      defer { input.thinking = false }
+      do { try await action() } catch {
+        superAgent.showToast(sessionText("mac_assistant_failed", ["message": error.localizedDescription]))
       }
     }
   }
@@ -486,7 +631,7 @@ public struct PersonalAgentChatView: View {
       if !msg.own { SuperAssistantAvatarView(store: superAgent, size: 34) }
       VStack(alignment: msg.own ? .trailing : .leading, spacing: 4) {
         HStack(spacing: 6) {
-          Text(verbatim: msg.own ? memory.profile.name : memory.profile.assistantName).font(Theme.font(12.5, .semibold))
+          Text(verbatim: msg.own ? (memory.profile.name.isEmpty ? sessionText("me_short") : memory.profile.name) : memory.profile.assistantName).font(Theme.font(12.5, .semibold))
           if let badgeLabel = DeskSurfaceBadgeFormatter.verificationLabel(msg.verificationBadge) {
             Badge(text: badgeLabel, foreground: msg.verificationBadge == "unverified" || msg.verificationBadge == "slow_tail_converged" ? Color(rgb: 0x9a5b13) : Theme.green, background: msg.verificationBadge == "unverified" || msg.verificationBadge == "slow_tail_converged" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
           }
@@ -494,23 +639,23 @@ public struct PersonalAgentChatView: View {
             Badge(text: slowLabel, foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef5e1))
           }
           if msg.isOfflineError {
-            Badge(text: "Core 离线", foreground: Color(rgb: 0xc0352b), background: Color(rgb: 0xfdeeed))
+            Badge(text: sessionText("macOffline"), foreground: Color(rgb: 0xc0352b), background: Color(rgb: 0xfdeeed))
           }
           Text(verbatim: DeskProjection.shortTime(msg.at)).font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
         VStack(alignment: .leading, spacing: 4) {
-          Text(verbatim: msg.text.isEmpty && desk.chiefThinking ? "思考与检索中…" : msg.text)
+          Text(verbatim: msg.text.isEmpty && input.thinking ? sessionText("macThinking") : msg.text)
             .font(Theme.font(14))
             .foregroundStyle(msg.isOfflineError ? Color(rgb: 0x7f1d1d) : Theme.ink)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
           if let ref = msg.ref, !msg.isOfflineError {
-            Text(verbatim: "依据：\(ref)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.agent)
+            Text(sessionText("ref_short", ["ref": ref])).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.agent)
           }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .background(
-          msg.isOfflineError ? Color(rgb: 0xfef2f2) : (msg.own ? Color(rgb: 0xe8f3ec) : Color(rgb: 0xf5f5f7)),
+          msg.isOfflineError ? Color.red.opacity(0.1) : (msg.own ? Theme.green.opacity(0.1) : Theme.muted.opacity(0.1)),
           in: Bubble(own: msg.own)
         )
         .overlay(
@@ -520,65 +665,5 @@ public struct PersonalAgentChatView: View {
       }
       if msg.own { SuperOwnerAvatarView(store: superAgent, size: 34) }
     }
-  }
-
-  private var composerBar: some View {
-    let kwChat = desk.knowledge.values.first(where: { $0.id.contains("聊天") }) ?? desk.knowledge.values.first
-    let nextH = kwChat.map { Int($0.hours) == 48 ? 72 : 48 } ?? 72
-
-    return VStack(alignment: .leading, spacing: 8) {
-      DeskFlowLayout(spacing: 7, lineSpacing: 6) {
-        Button {
-          desk.ownerSensitivityL4.toggle()
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: desk.ownerSensitivityL4 ? "lock.open.fill" : "lock.fill")
-              .font(.system(size: 10))
-            Text(desk.ownerSensitivityL4 ? "上下文权限: L4 全量" : "上下文权限: Normal")
-          }
-          .font(Theme.font(11.5, .semibold))
-          .foregroundStyle(desk.ownerSensitivityL4 ? Theme.agent : Theme.muted)
-          .padding(.horizontal, 10).frame(height: 26)
-          .background(desk.ownerSensitivityL4 ? Theme.purple : Color(rgb: 0xf2f2f5), in: Capsule())
-        }
-        if kwChat != nil {
-          Button("把聊天提醒时限改为 \(nextH) 小时（写 Core）") {
-            Task { await desk.sendChiefMessage("把聊天提醒时限改为 \(nextH) 小时") }
-          }.modifier(DeskPillStyle())
-        }
-        Button("让 Codex 先预审 MR!17") {
-          Task { await desk.sendChiefMessage("让 Codex 先预审 MR!17") }
-        }.modifier(DeskPillStyle())
-        Button("上次为什么提醒 APR_801？") {
-          Task { await desk.sendChiefMessage("上次为什么提醒 APR_801？") }
-        }.modifier(DeskPillStyle())
-      }
-      HStack(spacing: 10) {
-        TextField("向 \(memory.profile.assistantName) 追问依据、在线修订时限或委派任务…", text: $input)
-          .textFieldStyle(.plain).font(Theme.font(14))
-          .onSubmit { submit() }
-        Button(action: submit) {
-          Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
-            .foregroundStyle(.white).frame(width: 32, height: 32)
-            .background(input.trimmingCharacters(in: .whitespaces).isEmpty ? Color(rgb: 0xd0d0d5) : Theme.ink, in: Circle())
-        }.disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
-      }
-      .padding(.horizontal, 14).padding(.vertical, 10)
-      .background(.white, in: RoundedRectangle(cornerRadius: 18))
-      .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.ink, lineWidth: 1.15))
-    }
-    .padding(.horizontal, 26).padding(.bottom, 18).padding(.top, 8)
-  }
-
-  private func submit() {
-    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-    input = ""
-    if text.hasPrefix("记住") || text.hasPrefix("/记住") {
-      let clean = text.hasPrefix("/") ? String(text.dropFirst()) : text
-      memory.submitMemoryInput(clean)
-      return
-    }
-    Task { await desk.sendChiefMessage(text) }
   }
 }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { buildCanonicalPluginSigningPayload, computePluginDirectoryDigest } from '../../packs/dynamic-loader-security.ts'
+import { buildCanonicalScenarioSigningPayload, computeScenarioDirectoryDigest } from '../../packs/scenario-loader-security.ts'
 import { VirtualClock } from '../clock.ts'
 import { ChiefAgent } from '../chief/agent.ts'
 import { EvolutionService } from '../knowledge/evolution/service.ts'
@@ -28,23 +28,30 @@ test('signed external Pack polls a new ticket, projects an artifact and dispatch
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const spec = { id:'ticket-journal',version:'1.0.0' }
   writeFileSync(join(pkg,'index.mjs'),code)
-  const manifest = {...spec,kind:'connector',name:'Journal',permissions:['fs'],entrypoint:'index.mjs',publicKeyId:'developer'}
-  writeFileSync(join(pkg,'plugin.json'),JSON.stringify(manifest))
-  const hash = computePluginDirectoryDigest(pkg)
-  const signature = sign(null, buildCanonicalPluginSigningPayload(spec,hash),privateKey)
-  writeFileSync(join(pkg,'plugin.json'),JSON.stringify({...manifest,
+  const manifest = {
+    ...spec, protocol: 'supamec.scenario.v1', name: 'Journal', author: 'Fixture', description: 'Local ticket source',
+    trust: 'trusted-worker', publicKeyId: 'developer',
+    sources: { reads: [], brings: [spec.id] }, sessions: [], assistants: [], tools: { mcp: [] },
+    actions: [], automations: [], skills: [],
+    worker: { kind: 'connector', permissions: ['fs'], entrypoint: 'index.mjs', engineVersion: '^4.0.0', hooks: [] },
+  }
+  const pluginGrants = { [spec.id]: { permissions: ['fs'] as const } }
+  writeFileSync(join(pkg,'scenario.json'),JSON.stringify(manifest))
+  const hash = computeScenarioDirectoryDigest(pkg)
+  const signature = sign(null, buildCanonicalScenarioSigningPayload(spec,hash),privateKey)
+  writeFileSync(join(pkg,'scenario.json'),JSON.stringify({...manifest,
     integrity:'sha256-'+hash,signature:'ed25519:'+signature.toString('base64')}))
   const dbPath = join(dir,'state.sqlite'), journalPath = join(dir,'tickets.jsonl')
   writeFileSync(journalPath,'')
   const clock = new VirtualClock('2030-01-01T00:01:00Z')
   const engine = createEngine({dbPath, clock, packs:[], packIds:[spec.id], packConfigs:{[spec.id]:{journalPath}},
     trustedPublicKeys:{developer: publicKey.export({type:'spki',format:'pem'}).toString()},
-    connectors:{},capabilities:[],pluginsDir,apiPort:0})
+    pluginGrants,connectors:{},capabilities:[],pluginsDir,apiPort:0})
   await engine.start()
   t.after(() => engine.stop())
-  assert.ok(engine.packRegistry()?.get(spec.id))
+  assert.equal(engine.packRegistry()?.get(spec.id)?.manifest?.trust, 'trusted-worker')
   // The loader created by the engine enforces the directory checksum even for a signed pack.
-  const manifestPath = join(pkg, 'plugin.json')
+  const manifestPath = join(pkg, 'scenario.json')
   const sealedManifest = readFileSync(manifestPath, 'utf8')
   writeFileSync(manifestPath, JSON.stringify({...manifest, signature: 'ed25519:' + signature.toString('base64')}))
   try {
@@ -82,6 +89,7 @@ test('signed external Pack polls a new ticket, projects an artifact and dispatch
   await engine.stop()
   const daemon = createSuperAgentDaemon({clock, hasModelCredentials:() => false, profile:'minimal',
     config:{owner:'owner',stateDir:dir,dbPath,apiPort:0,observeOnly:true,packs:{enabled:[spec.id],
+      pluginGrants: { [spec.id]: { permissions: ['fs'] } },
       trustedPublicKeys:{developer:publicKey.export({type:'spki',format:'pem'}).toString()},config:{[spec.id]:{journalPath}}}}})
   t.after(() => daemon.stop())
   await daemon.start()

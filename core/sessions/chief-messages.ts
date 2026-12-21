@@ -1,0 +1,41 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import type { SessionMessage, SessionRecord } from './model.ts'
+
+const publicAnswer = z.object({
+  answer: z.string(), citations: z.array(z.string()).optional(),
+  verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+})
+
+const completed = "owner=? AND scope='chief_ask' AND main_question IS NOT NULL AND status='completed'"
+
+export function latestChiefMessage(db: DatabaseSync, owner: string) {
+  const row = db.prepare(`SELECT rowid,updated_at FROM durable_requests WHERE ${completed} ORDER BY rowid DESC LIMIT 1`).get(owner)
+  return { at: Number(row?.updated_at ?? 0), revision: Number(row?.rowid ?? 0) }
+}
+
+// Never expose the execution transcript, prompts, tool data or private rewrites in the room.
+export function chiefMessages(db: DatabaseSync, room: SessionRecord): SessionMessage[] {
+  const rows = db.prepare(`SELECT request_id,main_question,response_json,created_at,updated_at
+    FROM durable_requests WHERE ${completed} ORDER BY rowid DESC LIMIT 80`).all(room.owner)
+  const messages: SessionMessage[] = []
+  for (const row of rows.reverse()) {
+    if (typeof row.response_json !== 'string' || typeof row.main_question !== 'string') continue
+    let result: unknown
+    try { result = JSON.parse(row.response_json) } catch { continue }
+    const parsed = publicAnswer.safeParse(result)
+    if (!parsed.success) continue
+    const { answer, citations, verificationBadge, slowSourceLabel } = parsed.data
+    const stream = room.id
+    messages.push({
+      id: row.request_id + ':user', stream, author: room.owner, name: room.owner,
+      isSelf: true, text: row.main_question, at: Number(row.created_at),
+    }, {
+      id: row.request_id + ':assistant', stream, author: room.specId ?? room.id, name: room.title,
+      isSelf: false, text: answer, at: Number(row.updated_at),
+      ...(citations?.[0] && { reference: citations[0] }), ...(verificationBadge && { verificationBadge }),
+      ...(slowSourceLabel && { slowSourceLabel }),
+    })
+  }
+  return messages
+}

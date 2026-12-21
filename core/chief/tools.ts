@@ -1,3 +1,4 @@
+import { isScopedPage, type BrainFocus } from '../knowledge/scope.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
@@ -99,7 +100,11 @@ export interface MemoryRouterRetrieveLike {
 
 export interface MemoryRouterPort {
   readonly directory?: Pick<import('../knowledge/memory/directory.ts').MemoryDirectory, 'ready' | 'navigate' | 'outline' | 'signposts' | 'grep' | 'readPage' | 'listPages'>
+  writeNote?(input: import('../knowledge/assistant-notes.ts').AssistantNoteInput): import('../knowledge/scoped-documents.ts').DocumentRef
   retrieve?(input: {
+    focus?: BrainFocus
+    ownerQuerySession?: string
+    appliesTo?: readonly string[]
     query: string
     owner: string
     caller?: 'owner' | 'external'
@@ -111,6 +116,9 @@ export interface MemoryRouterPort {
     disableQueryExpansion?: boolean
   }): Promise<MemoryRouterRetrieveLike>
   search?(input: {
+    focus?: BrainFocus
+    ownerQuerySession?: string
+    appliesTo?: readonly string[]
     query: string
     owner?: string
     caller?: 'owner' | 'external'
@@ -122,6 +130,8 @@ export interface MemoryRouterPort {
     hits: readonly MemoryRouterHitLike[]
   }>
   assemblePromptContext?(input: {
+    focus?: BrainFocus
+    ownerQuerySession?: string
     query: string
     owner: string
     caller?: 'owner' | 'external'
@@ -148,8 +158,6 @@ export interface AgentSpecSyncPort {
   syncAll?(): unknown
   syncDbToFile?(specId: string): unknown
   deleteSpec?(specId: string, opts?: { soft?: boolean; nowMs?: number }): boolean
-  writeSpecToDisk?(spec: AgentSpec): Promise<unknown> | unknown
-  deleteSpecFromDisk?(specId: string): Promise<unknown> | unknown
   listSpecs?(owner: string): readonly AgentSpec[] | Promise<readonly AgentSpec[]>
   formatAvailableSubagentsPrompt?(owner: string): string
 }
@@ -290,7 +298,8 @@ export function registerChiefToolsInRegistry(
         for (const h of resObj.hits.slice(0, 6)) {
           if (!h || typeof h !== 'object') continue
           const hit = h as Record<string, unknown>
-          const ref = String(hit.slug ?? hit.id ?? hit.sourceRef ?? hit.claimId ?? '').trim()
+          const source = typeof hit.slug === 'string' && isScopedPage(hit.slug) ? hit.sourceRef : hit.slug
+          const ref = String(source ?? hit.id ?? hit.sourceRef ?? hit.claimId ?? '').trim()
           if (!ref) continue
           receipts.push({
             kind: typeof hit.claimId === 'string' || typeof hit.slug === 'string' ? 'knowledge' : 'local_tool',
@@ -330,7 +339,16 @@ export function registerChiefToolsInRegistry(
         const parsed = tool.inputSchema.parse(args ?? {})
         const resolved = resolveCtx?.()
         if (!resolved) throw new Error(`ChiefToolContext resolver required to invoke '${tool.name}'`)
-        return tool.execute(parsed, { ...resolved, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}) })
+        if (ctx.owner !== resolved.owner) throw new Error('Tool owner mismatch')
+        return tool.execute(parsed, {
+          ...resolved, runId: ctx.runId, sessionId: ctx.sessionId,
+          ...(ctx.origin === 'agent_inferred' ? { origin: ctx.origin } : {}),
+          maxSensitivity: ctx.maxSensitivity === 'normal' || resolved.maxSensitivity === 'normal'
+            ? 'normal' : ctx.maxSensitivity === 'unknown' ? 'unknown' : resolved.maxSensitivity,
+          onTaintObserved: ctx.onTaintObserved ?? resolved.onTaintObserved,
+          onMemoryCitation: ctx.onMemoryCitation ?? resolved.onMemoryCitation,
+          onCitation: ctx.onCitation ?? resolved.onCitation,
+        })
       },
     })
   }

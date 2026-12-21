@@ -14,21 +14,30 @@ import type {
   SituationEdgeRecord,
   SituationLoopRecord,
   SituationRecord,
-  StructuredModelPort,
-  TrustTag,
 } from '../types.ts'
 import { canonicalNodePair } from './situation-mappers.ts'
 import { SearchFtsIndex } from '../indexing/cjk-fts.ts'
-import type { IdentityMatcher } from '../indexing/identity-matcher.ts'
-import { blobToVector, embedText, updateExponentialCentroid, vectorToBlob } from '../indexing/local-vector.ts'
+import type { PeopleIdentity } from '../../pack-ports.ts'
+import { chatEpisodeId, type ChatEvidence } from '../ingest/disentangler.ts'
 import type { CrossSourceResolver, SituationMatchDecision } from '../ingest/artifact-resolver.ts'
 import { artifactAnchors } from '../clues/linker.ts'
-import { ClaimEvidence, extractClaimsFromText } from './claim-evidence.ts'
+import { ClaimEvidence } from './claim-evidence.ts'
 import { CsrPprGraph } from './csr-ppr.ts'
 import type { SituationLoops } from '../../proactivity/loop-ledger/situations.ts'
 import { extractChatLoopCandidates, extractArtifactLoopCandidates, type LoopMutationSummary } from './loop-candidates.ts'
 import { mapEdgeRow, mapEpisodeRow, mapSituationRow, maxSensitivity } from './situation-mappers.ts'
-import { ownerPersonIds } from '../../knowledge/people-view.ts'
+
+export type MatterEvidence = ChatEvidence | {
+  kind: 'artifact'
+  stream: string
+  eventId: string
+  /** Omitted for label-only decisions. A missing score never qualifies as high confidence. */
+  confidence?: number
+}
+
+function artifactEpisodeId(owner: string, eventId: string): string {
+  return 'ep_art_' + createHash('sha256').update(`${owner}|${eventId}`).digest('hex').slice(0, 16)
+}
 
 export interface GraphAssimilationEvent {
   situation: SituationRecord
@@ -42,17 +51,11 @@ export interface GraphAssimilationEvent {
   activeMeetingWindowId?: string | null
 }
 
-/**
- * Central Situation Graph Orchestrator:
- * - Assimilates clean `EpisodeRecord`s, `ArtifactPerceptionEvent`s, and `MeetingPerceptionEvent`s into unified `SituationRecord`s.
- * - Maintains 4D Bi-Temporal `situation_edges` (`BLOCKS`, `SUPERSEDES`, `CONTRADICTS`, `FULFILLS_LOOP`, `SELF_HEALS`, `CAUSED_BY_MEETING`, `RELATED_CANDIDATE`).
- * - Updates versioned A-MEM style `synthesized_context` without mutating raw `situation_episodes`.
- * - Supports 1-click `unlinkEdge` with permanent `blocked_edge_tombstones` anti-resurrection.
- */
+/** Preserve source evidence and only bind it using direct references or an authorized reading. */
 export class SituationGraph {
   private readonly db: DatabaseSync
   readonly fts: SearchFtsIndex
-  readonly identity: IdentityMatcher
+  readonly identity: PeopleIdentity
   readonly resolver: CrossSourceResolver
   readonly claims: ClaimEvidence
   readonly loops: SituationLoops
@@ -61,7 +64,7 @@ export class SituationGraph {
   constructor(opts: {
     db: DatabaseSync
     fts: SearchFtsIndex
-    identity: IdentityMatcher
+    identity: PeopleIdentity
     resolver: CrossSourceResolver
     loops: SituationLoops
     claimsStore: ClaimsStore
@@ -75,16 +78,16 @@ export class SituationGraph {
     this.ppr = new CsrPprGraph(opts.db)
   }
 
-  async prepareEpisodeAssimilation(
+  prepareEpisodeAssimilation(
     episode: EpisodeRecord,
-    opts: { rawChatEvents?: readonly ChatPerceptionEvent[]; activePostMeetingId?: string | null; model?: StructuredModelPort } = {},
-  ): Promise<{
+    opts: { rawChatEvents?: readonly ChatPerceptionEvent[]; activePostMeetingId?: string | null } = {},
+  ): {
     episode: EpisodeRecord
     decision: SituationMatchDecision
     rawChatEvents?: readonly ChatPerceptionEvent[]
     activePostMeetingId?: string | null
-  }> {
-    const decision = await this.resolver.resolveEpisodeLinks(episode, opts.model, opts.rawChatEvents?.[0]?.replyToEventId)
+  } {
+    const decision = this.resolver.resolveEpisodeLinks(episode, opts.rawChatEvents?.[0]?.replyToEventId)
     return { episode, decision, rawChatEvents: opts.rawChatEvents, activePostMeetingId: opts.activePostMeetingId }
   }
 
@@ -98,15 +101,15 @@ export class SituationGraph {
     const opts = { rawChatEvents: prepared.rawChatEvents, activePostMeetingId: prepared.activePostMeetingId }
     let situation: SituationRecord
 
-    if (decision.situationId && decision.trustTier !== 'candidate_weak') {
+    if (decision.situationId) {
       situation = this.updateExistingSituation(decision.situationId, episode)
     } else {
-      situation = this.createSituationFromEpisode(episode)
+      situation = this.createSituationFromEpisode(episode, { pending: this.awaitingReading(episode, opts.rawChatEvents?.[0]) })
     }
 
     const persistedEpisode: EpisodeRecord = { ...episode, situationId: situation.situationId }
     this.persistEpisode(persistedEpisode)
-    this.resolver.clues.commitEpisode(persistedEpisode, situation.situationId, decision.mergeSituationIds ?? [])
+    this.resolver.clues.commitEpisode(persistedEpisode, situation.situationId, decision.mergeSituationIds)
 
     // Primary membership edge
     this.addEdge({
@@ -114,8 +117,8 @@ export class SituationGraph {
       srcNode: `ep:${episode.episodeId}`,
       dstNode: `sit:${situation.situationId}`,
       relationKind: 'BELONGS_TO',
-      trustTier: decision.situationId ? decision.trustTier : 'hard_structural',
-      confidence: decision.confidence,
+      trustTier: 'hard_structural',
+      confidence: 1,
       rationale: decision.rationale,
       sourceEpisodeId: episode.episodeId,
       sourceAudienceScope: episode.audienceScope,
@@ -124,127 +127,6 @@ export class SituationGraph {
       createdAtMs: episode.endTs,
     })
 
-    // Gray-zone weak candidate edges (strictly isolated from PPR & auto-close!)
-    for (const weakSitId of decision.weakCandidateSituationIds) {
-      this.addEdge({
-        owner: episode.owner,
-        srcNode: `sit:${situation.situationId}`,
-        dstNode: `sit:${weakSitId}`,
-        relationKind: 'RELATED_CANDIDATE',
-        trustTier: 'candidate_weak',
-        confidence: decision.confidence,
-        rationale: decision.rationale,
-        sourceEpisodeId: episode.episodeId,
-        sourceAudienceScope: episode.audienceScope,
-        sensitivity: episode.sensitivity,
-        validFromMs: episode.endTs,
-        createdAtMs: episode.endTs,
-      })
-    }
-
-    // Artifact reference edges
-    for (const art of decision.linkedArtifacts) {
-      this.addEdge({
-        owner: episode.owner,
-        srcNode: `sit:${situation.situationId}`,
-        dstNode: `art:${art.artifactKey}`,
-        relationKind: art.trustTier === 'candidate_weak' ? 'RELATED_CANDIDATE' : 'REFERENCES',
-        trustTier: art.trustTier,
-        confidence: art.confidence,
-        rationale: art.rationale,
-        sourceEpisodeId: episode.episodeId,
-        sourceAudienceScope: episode.audienceScope,
-        sensitivity: episode.sensitivity,
-        validFromMs: episode.endTs,
-        createdAtMs: episode.endTs,
-      })
-      if (art.trustTier !== 'candidate_weak') {
-        this.db
-          .prepare('UPDATE artifacts_index SET situation_id = COALESCE(situation_id, ?) WHERE artifact_key = ?')
-          .run(situation.situationId, art.artifactKey)
-      }
-    }
-
-    // Post-meeting 12-min action window causal edge (`CAUSED_BY_MEETING`)
-    if (opts.activePostMeetingId) {
-      this.addEdge({
-        owner: episode.owner,
-        srcNode: `ep:${episode.episodeId}`,
-        dstNode: `meeting:${opts.activePostMeetingId}`,
-        relationKind: 'CAUSED_BY_MEETING',
-        trustTier: 'soft_inferred',
-        confidence: 0.9,
-        rationale: '会后 12 分钟黄金行动窗内触发的跟进动作',
-        sourceEpisodeId: episode.episodeId,
-        sourceAudienceScope: episode.audienceScope,
-        sensitivity: episode.sensitivity,
-        validFromMs: episode.endTs,
-        createdAtMs: episode.endTs,
-      })
-    }
-
-    // Extract & reconcile bi-temporal Claims (`topic_key` single-active supersession + cross-channel drift check!)
-    const supersededClaims: GraphAssimilationEvent['supersededClaims'] = []
-    const contestedClaims: SituationClaimRecord[] = []
-    const extractedClaims = extractClaimsFromText(episode.cleanDigest)
-
-    const claimTrustTag: TrustTag = episode.sourceKind === 'artifact_event' ? 'sor_authoritative' : 'agent_inferred'
-    for (const ec of extractedClaims) {
-      const res = this.claims.reconcile({
-        owner: episode.owner,
-        brain: episode.sensitivity === 'l4' ? 'private' : 'work',
-        situationId: situation.situationId,
-        subjectId: ec.subjectHint ?? situation.situationId,
-        predicate: ec.predicate,
-        topicKey: ec.topicKey,
-        value: ec.value,
-        effect: ec.effect,
-        trustTag: claimTrustTag,
-        sensitivity: episode.sensitivity,
-        audienceScope: episode.audienceScope,
-        occurredAtMs: episode.endTs,
-        recordedAtMs: episode.endTs,
-        sourceRef: `ep:${episode.episodeId}`,
-        sourceQuote: ec.quote,
-      })
-
-      if (res.action === 'SUPERSEDE' && res.claim && res.supersededClaims.length > 0) {
-        const distinctStreams = this.listDistinctStreamsInSituation(situation.situationId).filter(
-          (s) => s !== episode.streamId,
-        )
-        for (const oldC of res.supersededClaims) {
-          this.addEdge({
-            owner: episode.owner,
-            srcNode: `claim:${res.claim.claimId}`,
-            dstNode: `claim:${oldC.claimId}`,
-            relationKind: distinctStreams.length > 0 ? 'CONTRADICTS' : 'SUPERSEDES',
-            trustTier: 'hard_structural',
-            confidence: 0.96,
-            rationale: `议题 "${ec.topicKey}" 由 "${oldC.value}" 更新为 "${res.claim.value}"`,
-            sourceEpisodeId: episode.episodeId,
-            sourceAudienceScope: episode.audienceScope,
-            sensitivity: episode.sensitivity,
-            validFromMs: episode.endTs,
-            createdAtMs: episode.endTs,
-          })
-          supersededClaims.push({
-            oldClaim: oldC,
-            newClaim: res.claim,
-            crossChannelDriftStreams: distinctStreams,
-          })
-        }
-        if (ec.predicate === 'owner_of') {
-          const resolvedOwner = this.identity.resolveHandleOrId(ec.value) ?? ec.value
-          this.db
-            .prepare('UPDATE situations SET primary_dri_id = ? WHERE situation_id = ?')
-            .run(resolvedOwner, situation.situationId)
-        }
-      }
-      if (res.contestedClaims.length > 0) {
-        contestedClaims.push(...res.contestedClaims)
-      }
-    }
-
     // Process OpenLoops across the Situation
     const aggregatedLoops: LoopMutationSummary = {
       upsertedLoops: [],
@@ -252,16 +134,8 @@ export class SituationGraph {
       peerClaimedLoops: [],
       flippedToWaitingLoops: [],
     }
-    const allowCrossStream = decision.trustTier === 'hard_structural' || decision.confidence >= 0.82
-    const targets = decision.linkedArtifacts.filter(a => a.trustTier !== 'candidate_weak' && a.confidence >= 0.85)
-
     if (opts.rawChatEvents && opts.rawChatEvents.length > 0) {
       for (const chatEv of opts.rawChatEvents) {
-        const ownerActor = [...this.findOwnerIds(episode.owner)]
-        const ownerMentionedOrDm =
-          chatEv.audienceScope.startsWith('dm:') ||
-          (chatEv.mentions ?? []).some((m) => ownerActor.includes(this.identity.resolveHandleOrId(m, chatEv.accountId, chatEv.owner) ?? m)) ||
-          Boolean(chatEv.cardMeta)
         const matched = episode.sourceKind === 'meeting_window'
           ? this.loops.attachVoiceEvidence(chatEv, situation.situationId)
           : []
@@ -270,11 +144,9 @@ export class SituationGraph {
           this.mergeLoopSummaries(aggregatedLoops, { upsertedLoops: active, resolvedLoops: [], peerClaimedLoops: [], flippedToWaitingLoops: [] }, episode)
           continue
         }
-        const mut = this.loops.apply(extractChatLoopCandidates(chatEv, situation.situationId, this.loops.listLoops(chatEv.owner, { situationId: situation.situationId }), {
-          allowCrossStreamFulfillment: allowCrossStream,
-          linkedArtifactKey: targets.length === 1 ? targets[0]?.artifactKey : undefined,
-          ownerMentionedOrDm,
-        }))
+        if (!chatEv.cardMeta) continue
+        const current = this.loops.listLoops(chatEv.owner, { situationId: situation.situationId })
+        const mut = this.loops.apply(extractChatLoopCandidates(chatEv, situation.situationId, current))
         this.mergeLoopSummaries(aggregatedLoops, mut, episode)
       }
     }
@@ -285,30 +157,20 @@ export class SituationGraph {
     return {
       situation: this.getSituation(situation.situationId)!,
       episode: persistedEpisode,
-      trustTier: decision.trustTier,
-      confidence: decision.confidence,
+      trustTier: 'hard_structural',
+      confidence: 1,
       mergeRationale: decision.rationale,
-      supersededClaims,
-      contestedClaims,
+      supersededClaims: [],
+      contestedClaims: [],
       loopMutations: aggregatedLoops,
       activeMeetingWindowId: opts.activePostMeetingId,
     }
   }
 
-  async assimilateEpisode(
-    episode: EpisodeRecord,
-    opts: { rawChatEvents?: readonly ChatPerceptionEvent[]; activePostMeetingId?: string | null; model?: StructuredModelPort } = {},
-  ): Promise<GraphAssimilationEvent> {
-    return this.commitPreparedEpisode(await this.prepareEpisodeAssimilation(episode, opts))
-  }
-
-  async assimilateArtifact(
-    event: ArtifactPerceptionEvent,
-    model?: StructuredModelPort,
-  ): Promise<GraphAssimilationEvent> {
-    const { reverseMatchedAnchors, promise } = this.resolver.upsertArtifact(event)
+  assimilateArtifact(event: ArtifactPerceptionEvent): GraphAssimilationEvent {
+    this.resolver.upsertArtifact(event)
     const syntheticEp: EpisodeRecord = {
-      episodeId: `ep_art_${createHash('sha256').update(`${event.owner}|${event.eventId}`).digest('hex').slice(0, 16)}`,
+      episodeId: artifactEpisodeId(event.owner, event.eventId),
       owner: event.owner,
       situationId: null,
       sourceKind: 'artifact_event',
@@ -318,8 +180,8 @@ export class SituationGraph {
       startTs: event.timestampMs,
       endTs: event.timestampMs,
       participantIds: [
-        ...(event.authorId ? [this.identity.resolveHandleOrId(event.authorId) ?? event.authorId] : []),
-        ...(event.collaboratorIds ?? []).map((c) => this.identity.resolveHandleOrId(c) ?? c),
+        ...(event.authorId ? [this.identity.resolveHandleOrId(event.authorId, undefined, event.owner) ?? event.authorId] : []),
+        ...(event.collaboratorIds ?? []).map((c) => this.identity.resolveHandleOrId(c, undefined, event.owner) ?? c),
       ],
       eventRefs: [event.eventId],
       ackActors: [],
@@ -327,31 +189,8 @@ export class SituationGraph {
       disentangleMode: 'hard_anchor',
       anchors: artifactAnchors(event),
     }
-    let merge: string[] = []
-
-    // Check if reverse-matched pending promise anchor already points to a Situation!
-    let targetSituationId = promise?.situationId ?? reverseMatchedAnchors.find((a) => a.situationId)?.situationId ?? null
-    let trustTier: EdgeTrustTier = reverseMatchedAnchors.length > 0 ? 'soft_inferred' : 'hard_structural'
-    let rationale =
-      reverseMatchedAnchors[0]?.rationale ?? `制品状态变更 ${event.artifactKey} -> ${event.state}`
-
-    if (!targetSituationId) {
-      const existingArt = this.db
-        .prepare('SELECT situation_id FROM artifacts_index WHERE artifact_key = ?')
-        .get(event.artifactKey) as { situation_id?: string | null } | undefined
-      if (existingArt?.situation_id) {
-        targetSituationId = existingArt.situation_id
-      } else {
-        const resolved = await this.resolver.resolveEpisodeLinks(syntheticEp, model)
-        if (resolved.situationId && resolved.trustTier !== 'candidate_weak') {
-          merge = resolved.mergeSituationIds ?? []
-          targetSituationId = resolved.situationId
-          trustTier = resolved.trustTier
-          rationale = resolved.rationale
-        }
-      }
-    }
-
+    const { situationId: targetSituationId, mergeSituationIds: merge, rationale } = this.resolver.resolveEpisodeLinks(syntheticEp)
+    const trustTier = 'hard_structural'
     const situation = targetSituationId
       ? this.updateExistingSituation(targetSituationId, syntheticEp)
       : this.createSituationFromEpisode(syntheticEp)
@@ -360,8 +199,8 @@ export class SituationGraph {
     this.persistEpisode(syntheticEp)
     this.resolver.clues.commitEpisode(syntheticEp, situation.situationId, merge)
     this.db
-      .prepare('UPDATE artifacts_index SET situation_id = ? WHERE artifact_key = ?')
-      .run(situation.situationId, event.artifactKey)
+      .prepare('UPDATE artifacts_index SET situation_id = ? WHERE artifact_key = ? AND owner = ?')
+      .run(situation.situationId, event.artifactKey, event.owner)
 
     this.addEdge({
       owner: event.owner,
@@ -369,7 +208,7 @@ export class SituationGraph {
       dstNode: `sit:${situation.situationId}`,
       relationKind: 'BELONGS_TO',
       trustTier,
-      confidence: reverseMatchedAnchors[0]?.confidence ?? 0.95,
+      confidence: 1,
       rationale,
       sourceEpisodeId: syntheticEp.episodeId,
       sourceAudienceScope: event.audienceScope,
@@ -379,13 +218,13 @@ export class SituationGraph {
     })
 
     const ownerIds = this.findOwnerIds(event.owner)
-    const authorResolved = this.identity.resolveHandleOrId(event.authorId) ?? event.authorId ?? ''
+    const authorResolved = this.identity.resolveHandleOrId(event.authorId, undefined, event.owner) ?? event.authorId ?? ''
     const isOwnerRelated =
       ownerIds.includes(authorResolved) ||
-      (event.collaboratorIds ?? []).some((c) => ownerIds.includes(this.identity.resolveHandleOrId(c) ?? c))
+      (event.collaboratorIds ?? []).some((c) => ownerIds.includes(this.identity.resolveHandleOrId(c, undefined, event.owner) ?? c))
 
     const loops = this.loops.listLoops(event.owner, { situationId: situation.situationId })
-    const loopMutations = this.loops.apply(extractArtifactLoopCandidates(event, situation.situationId, loops, isOwnerRelated, promise?.sourceRef))
+    const loopMutations = this.loops.apply(extractArtifactLoopCandidates(event, situation.situationId, loops, isOwnerRelated))
     for (const rLoop of loopMutations.resolvedLoops) {
       this.addEdge({
         owner: event.owner,
@@ -410,7 +249,7 @@ export class SituationGraph {
       situation: this.getSituation(situation.situationId)!,
       episode: syntheticEp,
       trustTier,
-      confidence: reverseMatchedAnchors[0]?.confidence ?? 0.95,
+      confidence: 1,
       mergeRationale: rationale,
       supersededClaims: [],
       contestedClaims: [],
@@ -428,11 +267,8 @@ export class SituationGraph {
     return 'ep_mtg_' + createHash('sha256').update(`${event.owner}|${event.eventId}`).digest('hex').slice(0, 16)
   }
 
-  async prepareMeeting(
-    event: MeetingPerceptionEvent,
-    model?: StructuredModelPort,
-  ) {
-    const speaker = this.identity.resolveHandleOrId(event.speakerId) ?? event.speakerId
+  prepareMeeting(event: MeetingPerceptionEvent) {
+    const speaker = this.identity.resolveHandleOrId(event.speakerId, undefined, event.owner) ?? event.speakerId
     const ep: EpisodeRecord = {
       episodeId: this.meetingEpisodeId(event),
       owner: event.owner,
@@ -443,7 +279,7 @@ export class SituationGraph {
       sensitivity: event.sensitivity ?? 'normal',
       startTs: event.timestampMs,
       endTs: event.timestampMs,
-      participantIds: [...new Set([speaker, ...event.attendeeIds.map((a) => this.identity.resolveHandleOrId(a) ?? a)])],
+      participantIds: [...new Set([speaker, ...event.attendeeIds.map((a) => this.identity.resolveHandleOrId(a, undefined, event.owner) ?? a)])],
       eventRefs: [event.eventId],
       ackActors: [],
       cleanDigest: `[会议:${event.title}][${speaker}] ${event.text.trim()}`,
@@ -463,7 +299,7 @@ export class SituationGraph {
       mentions: event.attendeeIds,
       sensitivity: event.sensitivity,
     }
-    return this.prepareEpisodeAssimilation(ep, { rawChatEvents: [syntheticChat], model })
+    return this.prepareEpisodeAssimilation(ep, { rawChatEvents: [syntheticChat] })
   }
 
   /**
@@ -494,11 +330,11 @@ export class SituationGraph {
         const epId = epCandidate.slice(3)
         const sitId = sitCandidate.slice(4)
         const epRow = this.db
-          .prepare('SELECT * FROM situation_episodes WHERE episode_id = ? AND situation_id = ?')
-          .get(epId, sitId) as Record<string, unknown> | undefined
+          .prepare('SELECT * FROM situation_episodes WHERE episode_id = ? AND situation_id = ? AND owner = ?')
+          .get(epId, sitId, owner) as Record<string, unknown> | undefined
         if (epRow) {
           const detachedEp = mapEpisodeRow(epRow)
-          const freshSit = this.createSituationFromEpisode(detachedEp)
+          const freshSit = this.createSituationFromEpisode(detachedEp, { split: true })
           this.db
             .prepare('UPDATE situation_episodes SET situation_id = ? WHERE episode_id = ?')
             .run(freshSit.situationId, epId)
@@ -615,13 +451,79 @@ export class SituationGraph {
     return (this.db.prepare(sql).all(owner, nodeId, nodeId) as Array<Record<string, unknown>>).map(mapEdgeRow)
   }
 
-  private createSituationFromEpisode(episode: EpisodeRecord): SituationRecord {
-    const sitId = `sit_${createHash('sha256')
+  /** An absent episode is possible for events without a graph projection. Never infer a match by text or sender. */
+  private readingNode(owner: string, ref: MatterEvidence) {
+    const isArtifact = ref.kind === 'artifact'
+    const id = isArtifact ? artifactEpisodeId(owner, ref.eventId) : chatEpisodeId(owner, ref)
+    const row = this.db.prepare(`SELECT * FROM situation_episodes
+      WHERE owner=? AND episode_id=? AND stream_id=? AND source_kind=?
+        AND json_extract(event_refs_json,'$[0]')=?`)
+      .get(owner, id, ref.stream, isArtifact ? 'artifact_event' : 'im_subthread', ref.eventId)
+    if (typeof row?.situation_id !== 'string') return null
+    const situation = this.getSituation(this.resolver.clues.index.find(owner, row.situation_id))
+    return situation?.owner === owner ? { situation, episode: mapEpisodeRow(row) } : null
+  }
+
+  /** The caller owns the transaction and has rechecked access to both event references. */
+  bindReading(owner: string, source: MatterEvidence, match: MatterEvidence, at: number): void {
+    const from = this.readingNode(owner, source)
+    const into = this.readingNode(owner, match)
+    if (!from || !into) return
+    const preserveVisible = from.situation.lifecycle !== 'emerging' && into.situation.lifecycle === 'emerging'
+    const keep = preserveVisible ? from.situation.situationId : into.situation.situationId
+    const drop = preserveVisible ? into.situation.situationId : from.situation.situationId
+    const id = from.episode.episodeId
+    if (this.resolver.isTombstoned(owner, `ep:${id}`, `sit:${into.situation.situationId}`) ||
+        this.resolver.isTombstoned(owner, `ep:${into.episode.episodeId}`, `sit:${from.situation.situationId}`)) return
+    if (keep !== drop) {
+      if (!this.resolver.clues.index.union(owner, keep, drop, `same_matter via ${id}`, at)) return
+      this.loops.reassignSituation(drop, keep)
+      this.db.prepare('UPDATE situations SET max_sensitivity=? WHERE owner=? AND situation_id=?')
+        .run(maxSensitivity(from.situation.maxSensitivity, into.situation.maxSensitivity), owner, keep)
+      this.refreshSituationLifecycle(keep, at)
+    }
+    // The alias already records a discrete match. Only a reported score can create a scored reference.
+    if (match.kind === 'artifact' && match.confidence !== undefined && match.confidence >= 0 && match.confidence <= 1
+        && !this.db.prepare(`SELECT 1 FROM situation_edges
+      WHERE owner=? AND source_episode_id=? AND dst_node=? AND relation_kind='REFERENCES' AND t_expired_at IS NULL`)
+      .get(owner, id, `art:${match.stream}`)) {
+      this.addEdge({
+        owner, srcNode: `sit:${keep}`, dstNode: `art:${match.stream}`, relationKind: 'REFERENCES',
+        trustTier: 'soft_inferred', confidence: match.confidence,
+        rationale: 'same_matter', sourceEpisodeId: id, sourceAudienceScope: from.episode.audienceScope,
+        sensitivity: maxSensitivity(from.episode.sensitivity, into.episode.sensitivity), validFromMs: at, createdAtMs: at,
+      })
+    }
+    this.ppr.markDirty()
+  }
+
+  /** Only the installed account's exact, queued event is provisional. Manual seeds never enter this lane. */
+  private awaitingReading(episode: EpisodeRecord, chat?: ChatPerceptionEvent): boolean {
+    if (episode.sourceKind !== 'im_subthread' || !episode.accountId || !chat) return false
+    return !!this.db.prepare(`SELECT 1 FROM reading_items
+      WHERE owner=? AND member=? AND stream=? AND event=? AND (? IS NULL OR version=?) LIMIT 1`)
+      .get(episode.owner, episode.accountId, episode.streamId, chat.eventId, chat.grantVersion ?? null, chat.grantVersion ?? null)
+  }
+
+  /** Promote once, against the exact, authorized evidence. Never overwrite an existing clue's title. */
+  promoteReading(owner: string, source: MatterEvidence, heading: string): void {
+    const title = [...heading.trim().replace(/\s+/gu, ' ')].slice(0, 88).join('')
+    if (!title) return
+    const node = this.readingNode(owner, source)
+    if (!node || node.situation.lifecycle !== 'emerging') return
+    const { situationId, synthesizedContext } = node.situation
+    this.db.prepare(`UPDATE situations SET lifecycle='active', title=?, context_revision=context_revision+1
+      WHERE owner=? AND situation_id=? AND lifecycle='emerging'`).run(title, owner, situationId)
+    this.fts.upsert(`sit:${situationId}`, 'situation', owner, title, synthesizedContext)
+    this.ppr.markDirty()
+  }
+
+  private createSituationFromEpisode(episode: EpisodeRecord, opts: { split?: boolean, pending?: boolean } = {}): SituationRecord {
+    const sitId = opts.split ? 'sit_' + randomUUID() : `sit_${createHash('sha256')
       .update(`${episode.owner}|${episode.episodeId}|${episode.startTs}`)
       .digest('hex')
       .slice(0, 16)}`
     const title = episode.cleanDigest.replace(/^\[[^\]]+\]\s*/u, '').slice(0, 88)
-    const vec = embedText(episode.cleanDigest, this.fts.conceptGroups)
     const brain = episode.sensitivity === 'l4' && episode.audienceScope === 'local_private' ? 'private' : 'work'
 
     this.db
@@ -630,16 +532,17 @@ export class SituationGraph {
           situation_id, owner, brain, title, lifecycle, synthesized_context, context_revision,
           primary_dri_id, bottleneck_actor_id, max_sensitivity, project_key, embedding_blob,
           first_seen_at, last_activity_at, resolved_at
-        ) VALUES (?, ?, ?, ?, 'active', ?, 1, NULL, NULL, ?, NULL, ?, ?, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, ?, ?, ?, NULL)`,
       )
       .run(
         sitId,
         episode.owner,
         brain,
         title,
+        opts.pending ? 'emerging' : 'active',
         episode.cleanDigest.slice(0, 900),
         episode.sensitivity,
-        vectorToBlob(vec),
+        null,
         episode.startTs,
         episode.endTs,
       )
@@ -648,32 +551,26 @@ export class SituationGraph {
   }
 
   private updateExistingSituation(situationId: string, episode: EpisodeRecord): SituationRecord {
-    const row = this.db.prepare('SELECT * FROM situations WHERE situation_id = ?').get(situationId) as Record<
-      string,
-      unknown
-    >
-    const curVec = blobToVector(row.embedding_blob) ?? embedText(String(row.title), this.fts.conceptGroups)
-    const nextVec = updateExponentialCentroid(curVec, embedText(episode.cleanDigest, this.fts.conceptGroups), 0.32)
-    // A-MEM style versioned synthesized_context evolution (raw episodes stay immutable!)
-    const prevCtx = String(row.synthesized_context ?? '')
+    const current = this.getSituation(situationId)
+    if (!current || current.owner !== episode.owner) throw new Error('Missing owner situation')
+    const prevCtx = current.synthesizedContext
     const evolvedCtx = `${prevCtx}\n→ ${episode.cleanDigest.slice(0, 320)}`.trim().slice(-1800)
-    const nextSens = maxSensitivity(String(row.max_sensitivity) as SensitivityLevel, episode.sensitivity)
-    const nextLast = Math.max(Number(row.last_activity_at), episode.endTs)
+    const nextSens = maxSensitivity(current.maxSensitivity, episode.sensitivity)
+    const nextLast = Math.max(current.lastActivityAt, episode.endTs)
 
     this.db
       .prepare(
         `UPDATE situations
          SET synthesized_context = ?, context_revision = context_revision + 1,
-             max_sensitivity = ?, embedding_blob = ?, last_activity_at = ?
+             max_sensitivity = ?, embedding_blob = NULL, last_activity_at = ?
          WHERE situation_id = ?`,
       )
-      .run(evolvedCtx, nextSens, vectorToBlob(nextVec), nextLast, situationId)
-    this.fts.upsert(`sit:${situationId}`, 'situation', episode.owner, String(row.title), evolvedCtx)
+      .run(evolvedCtx, nextSens, nextLast, situationId)
+    this.fts.upsert(`sit:${situationId}`, 'situation', episode.owner, current.title, evolvedCtx)
     return this.getSituation(situationId)!
   }
 
   private persistEpisode(ep: EpisodeRecord): void {
-    const vec = embedText(ep.cleanDigest, this.fts.conceptGroups)
     this.db
       .prepare(
         `INSERT OR REPLACE INTO situation_episodes(
@@ -696,7 +593,7 @@ export class SituationGraph {
         JSON.stringify(ep.eventRefs),
         JSON.stringify(ep.ackActors),
         ep.cleanDigest,
-        vectorToBlob(vec),
+        null,
         ep.disentangleMode,
         ep.endTs,
       )
@@ -754,14 +651,7 @@ export class SituationGraph {
     }
   }
 
-  private listDistinctStreamsInSituation(situationId: string): string[] {
-    const rows = this.db
-      .prepare('SELECT DISTINCT stream_id FROM situation_episodes WHERE situation_id = ?')
-      .all(situationId) as Array<{ stream_id: string }>
-    return rows.map((r) => String(r.stream_id))
-  }
-
   private findOwnerIds(owner: string): string[] {
-    return [owner, ...ownerPersonIds(this.db, owner)]
+    return [owner, ...this.identity.ownerPersonIds(owner)]
   }
 }

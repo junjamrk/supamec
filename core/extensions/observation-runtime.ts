@@ -1,3 +1,4 @@
+import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import type { Clock } from '../clock.ts'
@@ -11,11 +12,13 @@ import type { RoutineRecord, RoutineScheduler } from '../proactivity/routines.ts
 import type { RoutineDelegationTriggerOptions } from '../proactivity/delegation-execution.ts'
 import { ObservationStore, type Observation } from '../storage/observations.ts'
 import type { Store } from '../storage/store.ts'
-import type { AppGrant, AppManifestV1 } from './app-manifest.ts'
+import type { AppGrant } from './scenario-compiler.ts'
+import type { CatalogScenario } from './scenario-manifest.ts'
 import type { AppHost, AppMarket, AppReview } from './app-market.ts'
 import type { PrepareLocalWorkflow } from './host-workflow.ts'
 
 type HostOptions = {
+  publishVerified?: () => Promise<void>
   clock:Clock; store:Store; owner:string; privateAccess:boolean; market?:AppMarket
   registry:ScenarioPackRegistry; scheduler:RoutineScheduler; bridge:PerceptionBridge; decisions:DecisionLoop
   trigger:(routine:RoutineRecord,options:RoutineDelegationTriggerOptions)=>Promise<unknown>
@@ -23,7 +26,7 @@ type HostOptions = {
   onError:(error:unknown)=>void
   localWorkflow?:PrepareLocalWorkflow
 }
-type Agent = AppManifestV1['agents'][number]
+type Assistant = CatalogScenario['assistants'][number]
 
 export class ObservationRuntime implements AppHost {
   private readonly deps:HostOptions
@@ -95,7 +98,10 @@ export class ObservationRuntime implements AppHost {
     if (!grant) {
       await scheduler.dispatchEvent(owner,{kind:'artifact',eventId:id,source,stream,text:signal.title},nowMs,{
         onTrigger:async routine=>{
-          if (valid() && !market?.isAppSpec(routine.agentSpecId)) await trigger(routine,{sourceEvent,nowMs})
+          if (valid() && !market?.isAppSpec(routine.agentSpecId)) {
+            const result = await trigger(routine,{sourceEvent,nowMs})
+            if (isAutomationOutcome(result)) return result
+          }
         },
       })
       return
@@ -130,7 +136,7 @@ export class ObservationRuntime implements AppHost {
       progress.plan=decisions.preview(scope,decisionInput())
       runner.log.update(item,'running')
     }
-    const agents=manifest.agents.filter(agent=>{
+    const assistants=manifest.assistants.filter(agent=>{
       if (agent.route && agent.route!==progress.plan?.decision ||
           agent.when && signal.fields[agent.when.field]!==agent.when.equals ||
           agent.after?.some(dep=>skipped.includes(dep))) {
@@ -139,7 +145,7 @@ export class ObservationRuntime implements AppHost {
       }
       return true
     })
-    const remaining=agents.filter(a=>!Object.hasOwn(results,a.id))
+    const remaining=assistants.filter(a=>!Object.hasOwn(results,a.id))
     const required=remaining.filter(a=>!Object.hasOwn(started,a.id)).length
     const limit=manifest.maxRunsPerHour ?? 10
     if (required>limit) throw new Error('Workflow exceeds hourly budget')
@@ -147,7 +153,7 @@ export class ObservationRuntime implements AppHost {
     const history=manifest.memory ? runner.log.history(signal,manifest.memory.recent) : undefined
     const recall=()=>workflow?.transfer && work?.features
       ? recallLesson(runner.log.lessons(Math.min(nowMs,Date.parse(signal.observedAt))),work.features) : undefined
-    const execute=async(agent:Agent)=>{
+    const execute=async(agent:Assistant)=>{
       if (!valid()) return
       const spec=runner.log.preset(pack.id,pack.id+'.'+agent.id)
       const routine=spec && scheduler.getRoutine('routine_spec_'+spec.specId+'_0')
@@ -246,6 +252,9 @@ export class ObservationRuntime implements AppHost {
         runner.log.update(item,passed?'verified':'rejected')
       })
       await maybeAdvance()
+      if (valid() && !outcome.replayed && expectedDecision) {
+        await this.deps.publishVerified?.().catch(this.deps.onError)
+      }
       return
     }
     // Existing advisory applications have no executable capability.

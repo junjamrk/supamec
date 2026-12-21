@@ -1,3 +1,6 @@
+import { publicBrainPath } from './memfs-guards.ts'
+import { recoverDocuments } from './scoped-documents.ts'
+import { isScopedPage } from './scope.ts'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -30,16 +33,14 @@ import {
   type WrittenPageResult,
 } from './dual-brain-pages.ts'
 import {
-  createGBrainAdapter,
-  type GBrainAdapterStats,
-  type GBrainIndexAdapter,
+  PageSearch,
+  type PageIndexStats,
   type KBIndexDocument,
   type KBSearchHit,
   type TypedWikilink,
   type WikilinkRelation,
-} from './gbrain-adapter.ts'
+} from './page-search.ts'
 import {
-  assertContainedPath,
   atomicWriteFileSync,
   MemFS,
   MemfsPreCommitError,
@@ -89,8 +90,8 @@ export class DualBrainKB {
   readonly baseDir: string
   readonly privateBrainDir: string
   readonly workBrainDir: string
-  readonly privateAdapter: GBrainIndexAdapter
-  readonly workAdapter: GBrainIndexAdapter
+  readonly privateAdapter: PageSearch
+  readonly workAdapter: PageSearch
   readonly pageCache = new ParsedPageCache()
   readonly memfs: MemFS
   readonly privatePageIndex: PageIndex
@@ -104,6 +105,8 @@ export class DualBrainKB {
   private closed = false
   private readonly closing = new AbortController()
   private readonly brainWriteQueues = new Map<BrainKind, Promise<void>>()
+  private readonly versionPages: boolean
+  private readonly writeFailures = new Map<BrainKind, unknown>()
   private writeQueueSeq = 0
   private readonly onClose?: () => void
 
@@ -112,6 +115,7 @@ export class DualBrainKB {
     this.baseDir = this.paths.baseDir
     this.privateBrainDir = this.paths.privateBrainDir
     this.workBrainDir = this.paths.workBrainDir
+    this.versionPages = options.versionPages !== false
     this.store = options.store
     this.claimExtractor = options.claimExtractor
     this.doc2QueryModel = options.doc2QueryModel
@@ -128,28 +132,19 @@ export class DualBrainKB {
     mkdirSync(this.privateBrainDir, { recursive: true, mode: 0o700 })
     mkdirSync(this.workBrainDir, { recursive: true, mode: 0o755 })
 
-    this.memfs = new MemFS(this.baseDir, options.store?.context.brainGitLocks, options.store?.context.styleLearningHistory)
+    this.memfs = new MemFS(this.baseDir, options.store?.context.brainGitLocks, options.store?.context.styleLearningHistory, this.versionPages)
     this.privatePageIndex = new PageIndex(this.privateBrainDir)
     this.workPageIndex = new PageIndex(this.workBrainDir)
 
-    const sensitiveEnvPrefixes = () => options.store?.context.packRegistry.allSensitiveEnvPatterns() ?? []
-    this.privateAdapter = createGBrainAdapter({
+    this.privateAdapter = new PageSearch({
       brain: 'private',
       dbPath: this.paths.privateKbPath,
       repoDir: this.privateBrainDir,
-      preferBunGBrain: options.preferBunGBrain,
-      sensitiveEnvPrefixes,
-      bunPath: options.bunPath,
-      gbrainEntrypoint: options.gbrainEntrypoint,
     })
-    this.workAdapter = createGBrainAdapter({
+    this.workAdapter = new PageSearch({
       brain: 'work',
       dbPath: this.paths.workKbPath,
       repoDir: this.workBrainDir,
-      preferBunGBrain: options.preferBunGBrain,
-      sensitiveEnvPrefixes,
-      bunPath: options.bunPath,
-      gbrainEntrypoint: options.gbrainEntrypoint,
     })
 
     this.claimsStore = this.store?.claims
@@ -161,7 +156,7 @@ export class DualBrainKB {
     this.claimsStore = claims
   }
 
-  adapterFor(brain: BrainKind): GBrainIndexAdapter {
+  adapterFor(brain: BrainKind): PageSearch {
     return brain === 'private' ? this.privateAdapter : this.workAdapter
   }
 
@@ -199,7 +194,7 @@ export class DualBrainKB {
     if (!existsSync(gitignorePath)) {
       this.memfs.gitLocks.runSync(repoDir, () => {
         if (existsSync(gitignorePath)) return
-        writeFileSync(gitignorePath, 'index/\n.gbrain-pglite/\n', 'utf8')
+        writeFileSync(gitignorePath, 'index/\n', 'utf8')
         runGit(repoDir, ['add', '.gitignore'])
         if (runGit(repoDir, ['status', '--porcelain', '--', '.gitignore'])) {
           runGit(repoDir, ['commit', '--only', '-m', `chore(memfs): gitignore derived index cache in ${brain}-brain`, '--', '.gitignore'])
@@ -278,6 +273,7 @@ export class DualBrainKB {
   async reindexBrain(brain: BrainKind): Promise<{ indexed: number }> {
     this.ensureGitRepo(brain)
     const repoDir = this.repoDirFor(brain)
+    if (brain === 'work') recoverDocuments(repoDir)
     const files = this.collectMarkdownFiles(repoDir)
     const docs: KBIndexDocument[] = []
     const treeInputs: Array<{ slug: string, relPath: string, markdown: string, updatedAtIso?: string }> = []
@@ -296,12 +292,19 @@ export class DualBrainKB {
     for (const fullPath of files) {
       const rel = relative(repoDir, fullPath).replace(/\\/g, '/')
       const slug = rel.replace(/\.md$/iu, '')
-      const raw = readFileSync(fullPath, 'utf8')
+      const raw = isScopedPage(slug) ? readFileSync(fullPath, 'utf8') : this.memfs.readFile(brain, rel)
+      if (raw === null) continue
       const parsed = parseDualZonePage(raw, {
         slug,
         brain,
         mtimeMs: statSync(fullPath).mtimeMs,
       })
+      if (isScopedPage(slug) || isScopedPage(parsed.slug)) {
+        if (brain === 'work' && slug === parsed.slug) {
+          docs.push({ ...this.toIndexDocument(parsed, raw), trustTag: 'third_party_untrusted', wikilinks: [], typedWikilinks: [] })
+        }
+        continue
+      }
       docs.push(this.toIndexDocument(parsed, raw, doc2qBySlug.get(slug)))
       treeInputs.push({
         slug,
@@ -319,12 +322,14 @@ export class DualBrainKB {
       throw new Error('Loophole 6 blocked: external caller cannot read private-brain')
     }
     const slug = normalizePageSlug(rawSlug)
+    if (isScopedPage(slug)) return null
     const repoDir = this.repoDirFor(brain)
     const filePath = join(repoDir, `${slug}.md`)
     if (!existsSync(filePath)) return null
-    const safePath = assertContainedPath(repoDir, filePath)
-    const raw = readFileSync(safePath, 'utf8')
-    return parseDualZonePage(raw, { slug, brain, mtimeMs: statSync(safePath).mtimeMs })
+    const raw = this.memfs.readFile(brain, slug + '.md')
+    if (!raw) return null
+    const page = parseDualZonePage(raw, { slug, brain, mtimeMs: statSync(filePath).mtimeMs })
+    return isScopedPage(page.slug) ? null : page
   }
 
   private enqueueBrainWrite(brain: BrainKind, task: () => Promise<void>): number {
@@ -341,7 +346,9 @@ export class DualBrainKB {
           if (!this.closed && existsSync(repoDir)) throw err
         }
       }, repoDir, this.closing.signal))
-      .catch(err => { if (!this.closed) throw err })
+      .catch(err => {
+        if (!this.closed && !this.writeFailures.has(brain)) this.writeFailures.set(brain, err)
+      })
       .finally(() => {
         if (this.brainWriteQueues.get(brain) === next) {
           this.brainWriteQueues.delete(brain)
@@ -365,6 +372,11 @@ export class DualBrainKB {
         if (current === pending) break
         pending = current
       }
+      if (this.writeFailures.has(b)) {
+        const error = this.writeFailures.get(b)
+        this.writeFailures.delete(b)
+        throw error
+      }
     }
   }
 
@@ -380,9 +392,10 @@ export class DualBrainKB {
       throw new Error('Loophole 6 blocked: L4 content cannot be stored in work-brain/')
     }
     const slug = normalizePageSlug(input.slug)
+    if (isScopedPage(slug)) throw new Error('Scoped writes require a session or assistant')
     const repoDir = this.repoDirFor(input.brain)
     const relativePath = `${slug}.md`
-    const filePath = assertContainedPath(repoDir, join(repoDir, relativePath))
+    const filePath = publicBrainPath(repoDir, join(repoDir, relativePath))
     const now = input.nowMs ?? this.nowMs()
     const nowIso = new Date(now).toISOString()
 
@@ -453,7 +466,7 @@ export class DualBrainKB {
       this.pageIndexFor(input.brain).indexFile(slug, relativePath, rendered, nowIso)
       if (this.closed) return
       await this.adapterFor(input.brain).upsertDocument(this.toIndexDocument(parsed, rendered, doc2q))
-      if (this.closed || !existsSync(join(repoDir, '.git'))) return
+      if (!this.versionPages || this.closed || !existsSync(join(repoDir, '.git'))) return
       await runGitAsync(repoDir, ['add', relativePath, ...indexRes.writtenRelPaths])
       const statusOut = await runGitAsync(repoDir, ['status', '--porcelain'])
       if (statusOut.length > 0 && !this.closed) {
@@ -492,13 +505,14 @@ export class DualBrainKB {
   async deletePage(brain: BrainKind, rawSlug: string, commitMessage?: string): Promise<boolean> {
     await this.init()
     const slug = normalizePageSlug(rawSlug)
+    if (isScopedPage(slug)) return false
     const repoDir = this.repoDirFor(brain)
     const relativePath = `${slug}.md`
     await this.flushBrainWrites(brain)
     return this.memfs.gitLocks.run(brain, async () => {
       const filePath = join(repoDir, relativePath)
       if (!existsSync(filePath)) return false
-      const safePath = assertContainedPath(repoDir, filePath)
+      const safePath = publicBrainPath(repoDir, filePath)
 
       rmSync(safePath)
       this.pageCache.invalidate(brain, slug)
@@ -550,7 +564,7 @@ export class DualBrainKB {
     return this.store.knowledgeJournal.listSessionCommits(owner, opts)
   }
 
-  async stats(): Promise<{ private: GBrainAdapterStats, work: GBrainAdapterStats }> {
+  async stats(): Promise<{ private: PageIndexStats, work: PageIndexStats }> {
     await this.init()
     await this.flushBrainWrites()
     const [priv, work] = await Promise.all([

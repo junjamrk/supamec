@@ -1,6 +1,6 @@
+import { decisionApi, sourceSelection } from '../connection-types.ts'
 import { z } from 'zod'
-import { ModelFailure } from '../structured.ts'
-import type { RouterBudgetPool, RouterBudgetTracker } from './budget.ts'
+import type { UsageLedger } from '../usage.ts'
 
 export interface LanguageModelV4Like {
   readonly specificationVersion: string
@@ -87,42 +87,52 @@ export type LogicalRole = (typeof LOGICAL_MODEL_ROLES)[number]
 
 export type ProviderDriverKind = 'openai' | 'openai-compatible' | 'anthropic'
 
-const providerCommandAuthSchema = z.object({
-  command: z.string().min(1),
-  args: z.array(z.string()).default([]),
-  timeoutMs: z.number().int().positive().max(30_000).optional(),
-})
+// A reference in the owner's key store. It is never passed to a process.
+export const providerCommandAuthSchema = z.object({
+  command: z.literal('supamec-provider-key'),
+  args: z.tuple([z.string().regex(/^[a-f0-9]{64}$/u)]),
+}).strict()
 
 const roleEntrySchema = z.object({
   providerId: z.string().min(1),
   model: z.string().min(1),
-})
+}).strict()
 
 const roleBindingSchema = z.object({
   primary: roleEntrySchema,
   fallbacks: z.array(roleEntrySchema).optional(),
-})
+}).strict()
 
-const customProviderConfigSchema = z.object({
+const metadataHeader = z.string().regex(/^(?:anthropic-(?:version|beta)|openai-(?:organization|project|beta)|x-title|http-referer)$/iu)
+
+export const customProviderConfigSchema = z.object({
   id: z.string().min(1),
   kind: z.enum(['openai', 'openai-compatible', 'anthropic', 'custom-responses']).optional(),
   name: z.string().optional(),
   enabled: z.boolean().optional(),
-  baseUrl: z.string().url().optional(),
+  baseUrl: z.string().url().refine(raw => {
+    if (!URL.canParse(raw)) return false
+    const url = new URL(raw)
+    return !url.username && !url.password && !/[?#]/u.test(raw)
+  }).optional(),
   wireApi: z.enum(['responses', 'chat', 'anthropic']).optional(),
   wireMode: z.enum(['responses', 'chat', 'anthropic']).optional(),
-  envKey: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
-  apiKey: z.string().optional(),
+  envKey: z.enum(['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY']).optional(),
   authCommand: providerCommandAuthSchema.optional(),
-  httpHeaders: z.record(z.string(), z.string()).optional(),
+  httpHeaders: z.record(metadataHeader, z.string().regex(/^[\x20-\x7e]{1,512}$/u)).optional(),
+  revision: z.string().optional(),
+  decision: decisionApi.optional(),
   defaultModel: z.string().optional(),
-  models: z.array(z.union([z.string().min(1), z.object({ id: z.string().min(1) }).passthrough()])).optional(),
+  models: z.array(z.union([z.string().min(1), z.object({ id: z.string().min(1) }).strict()])).optional(),
   firstParty: z.boolean().optional(),
   costPerMillionInputTokens: z.number().nonnegative().optional(),
   costPerMillionOutputTokens: z.number().nonnegative().optional(),
-}).passthrough()
+}).strict()
 
 export const providersStoreSchema = z.object({
+  reading: sourceSelection.optional(),
+  shadow: sourceSelection.optional(),
+  subscriptions: z.array(z.string()).optional(),
   version: z.number().int().positive().default(1),
   activeProviderId: z.string().min(1).optional(),
   activeModel: z.string().default(''),
@@ -131,7 +141,7 @@ export const providersStoreSchema = z.object({
   fallbacks: z.array(roleEntrySchema).optional(),
   customProviders: z.array(customProviderConfigSchema).default([]),
   sdkProviders: z.array(customProviderConfigSchema).optional(),
-}).passthrough()
+}).strict()
 
 export type ProvidersStoreSnapshot = z.infer<typeof providersStoreSchema>
 export type CustomProviderConfig = z.infer<typeof customProviderConfigSchema>
@@ -162,32 +172,26 @@ export class ModelBudgetError extends Error {
   }
 }
 
-export class ModelPolicyViolationError extends ModelFailure {
-  readonly code = 'policy_violation' as const
-  readonly providerId?: string
-  readonly model?: string
-  readonly sensitivity: 'normal' | 'l4' | 'unknown'
-
-  constructor(
-    message: string,
-    details: { providerId?: string, model?: string, sensitivity: 'normal' | 'l4' | 'unknown' },
-  ) {
-    super('route')
-    this.name = 'ModelPolicyViolationError'
-    this.message = message
-    this.providerId = details.providerId
-    this.model = details.model
-    this.sensitivity = details.sensitivity
-  }
-}
-
 export interface ModelPricing {
-  inputPerMillionUsd: number
-  outputPerMillionUsd: number
+  inputPerMillionUsd?: number
+  outputPerMillionUsd?: number
   cachedInputPerMillionUsd?: number
 }
 
-export interface ModelRouterOptions {
+const quantity = z.number().int().safe().nonnegative().optional()
+const amount = z.number().finite().nonnegative().optional()
+export const budgetLimits = z.object({
+  maxDailyCalls: quantity,
+  maxDailyTokens: quantity,
+  maxDailyCostUsd: amount,
+  maxRunTokens: quantity,
+  maxRunCostUsd: amount,
+})
+export type BudgetLimits = z.infer<typeof budgetLimits>
+
+export interface ModelRouterOptions extends BudgetLimits {
+  /** Required for execution. Route inspection and discovery never open a ledger. */
+  getUsage?: () => UsageLedger | undefined
   stateDir?: string
   providerId?: string
   model?: string
@@ -199,23 +203,12 @@ export interface ModelRouterOptions {
   roleOverrides?: Record<string, RoleRouteTarget | undefined>
   roleBindings?: Record<string, RoleRouteBinding | undefined>
   fallbacks?: readonly RoleRouteTarget[]
-  maxDailyCalls?: number
-  maxDailyTokens?: number
   /** Captures normal-sensitivity structured requests as model compatibility cases (local only). */
   compatCaptureDir?: string
-  /** API key the owner stored for a built-in provider (vault `<id>/api-key`); wins over the env key. */
-  secretFor?: (providerId: string) => string | undefined
-  maxDailyCostUsd?: number
-  maxRunTokens?: number
-  maxRunCostUsd?: number
-  /** Optional shared daily budget tracker (e.g. unified across triage + chief). */
-  budgetTracker?: RouterBudgetTracker
-  /** Optional named scope for sharing a daily budget tracker across routers. */
-  budgetScope?: string
-  budgetPool?: RouterBudgetPool
+  /** Resolve a bound account only for the request about to be sent. */
+  secretFor?: (id: string, baseUrl: string, account: string) => string | undefined
+  hasSecret?: (id: string, baseUrl: string, account: string) => boolean
   modelPresets?: () => ModelPresetConfig
-  /** Set false to disable automatic shared daily budget for triage/chief roles. */
-  shareDailyBudget?: boolean
   defaultPricing?: ModelPricing
   modelPricing?: Record<string, ModelPricing>
   transport?: typeof fetch
@@ -224,46 +217,20 @@ export interface ModelRouterOptions {
   onTelemetry?: (event: ModelTelemetry) => void
 }
 
-export interface ModelBudgetSnapshot {
-  day: string
-  calls: number
-  tokens: number
-  costUsd: number
-  maxCalls: number
-  maxTokens: number
-  maxCostUsd: number
-  run: {
-    runId: string
-    calls: number
-    tokens: number
-    costUsd: number
-    maxRunTokens: number
-    maxRunCostUsd: number
-  }
-}
-
 export interface NormalizedProvider {
   id: string
+  name?: string
   kind: ProviderDriverKind
   enabled: boolean
   baseUrl: string
   wireApi: 'responses' | 'chat' | 'anthropic'
-  envKey?: string
-  apiKey?: string
-  authCommand?: { command: string, args: string[], timeoutMs?: number }
+  envKey?: CustomProviderConfig['envKey']
+  authCommand?: CustomProviderConfig['authCommand']
   httpHeaders?: Record<string, string>
   defaultModel?: string
   models: string[]
   firstParty: boolean
   pricing?: ModelPricing
-}
-
-export interface BudgetLimits {
-  maxCalls: number
-  maxTokens: number
-  maxCostUsd: number
-  maxRunTokens: number
-  maxRunCostUsd: number
 }
 
 export interface ResolvedRouteCandidate {

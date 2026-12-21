@@ -8,7 +8,6 @@ import { HarnessEngine } from '../harness/engine.ts'
 import { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import type { ChatModelPort } from '../ports.ts'
-import type { ModelPort } from '../ports.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
@@ -30,13 +29,7 @@ describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
       async turn() {
         triageCalls += 1
         return {
-          text: JSON.stringify({
-            mode: 'generator_verifier_dag',
-            confidence: 0.91,
-            reason: 'Multi-module auth refactor requiring independent verification',
-            requiresVerification: true,
-            suggestedSubagentCount: 2,
-          }),
+          text: JSON.stringify({ items: [{ id: 'request', answers: { mode: 'generator_verifier_dag' } }] }),
           toolCalls: [],
           usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
           model: 'internal/triage-test',
@@ -115,20 +108,11 @@ describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
     assert.equal(normalizeWorkspacePermission('unknown_perm'), undefined)
   })
 
-  it('4. PerceptionBridge burst token bucket allows gray-zone triage during low-volume high-signal mornings', async (t) => {
+  it('4. PerceptionBridge preserves all 30 observations across restart without a second reading budget', async (t) => {
     const tmp = mkdtempSync(join(tmpdir(), 'phase0-bridge-burst-'))
     t.after(() => rmSync(tmp, { recursive: true, force: true }))
     let store = new Store(join(tmp, 'state.sqlite'))
     t.after(() => store.close())
-
-    let triageCalls = 0
-    const mockTriageModel: ModelPort = {
-      model: 'mock-triage',
-      async generate() {
-        triageCalls += 1
-        return { assignments: [] } as never
-      },
-    }
 
     let now = Date.UTC(2026, 11, 9, 1, 0, 0)
     const openBridge = () => new PerceptionBridge({
@@ -137,17 +121,16 @@ describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
       openLoops: new UnifiedLoopLedger(store.rawDb, { nowMs: () => now }),
       attentionEngine: new AttentionEngine(store.rawDb, { nowMs: () => now }),
       claimsStore: new ClaimsStore(store.rawDb, () => now),
-      triageModel: mockTriageModel,
-      triageDailyBudget: 5,
-      triageBurstCapacity: 4,
       clockMs: () => now,
     })
 
     let bridge = openBridge()
-    // Simulate 3 quiet morning interleaved gray-zone batches (~15 total events, 3 gray-zone calls = 20% > old 10% hard lock)
+    const size = () => store.rawDb.prepare('SELECT COUNT(*) AS n FROM situation_episodes').get()?.n
+    const calls = () => store.rawDb.prepare('SELECT COUNT(*) AS n FROM model_usage').get()?.n
     for (let batch = 0; batch < 6; batch += 1) {
       if (batch === 3) {
-        assert.equal(triageCalls, 3)
+        assert.equal(size(), 15)
+        assert.equal(calls(), 0)
         bridge.close()
         store.close()
         store = new Store(join(tmp, 'state.sqlite'))
@@ -221,8 +204,11 @@ describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
       await bridge.flushMicroBatch('owner')
     }
 
-    // Under the old `projectedRatio <= 0.1` check, call #2/#3 at totalIngestedCount <= 15 was blocked; burst bucket allows all 3
-    assert.equal(triageCalls, 5, 'restart must preserve the daily cap of five even if the burst bucket refills')
+    assert.equal(size(), 30)
+    assert.equal(calls(), 0)
+    assert.equal(store.rawDb.prepare('SELECT COUNT(*) AS n FROM attention_triage_budget').get()?.n, 0)
+    assert.equal(store.rawDb.prepare('SELECT COUNT(DISTINCT situation_id) AS n FROM situation_episodes').get()?.n, 18)
+    bridge.close()
     bridge.close()
   })
 

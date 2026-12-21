@@ -1,36 +1,39 @@
+import { join } from 'node:path'
+import { scenarioManifestSchema, type ScenarioManifest } from './extensions/scenario-manifest.ts'
+import { checkLocalPath, digest, packSkillPath, readSkillFile } from './skills/files.ts'
+import type { PackSkill, SkillLoader } from './skills/loader.ts'
+import type { VoiceServiceFactoryDeps, VoiceStreamPort } from './pack-voice-ports.ts'
+import type { PeopleDirectory, PeopleHost } from './people-ports.ts'
 import type { CoreContext } from './context.ts'
 import type { McpShapeTool } from './chief/tools.ts'
 import type { CardFallbackHandler, Recognizer } from './derive/recognizers/types.ts'
-import type { ActionIntent, Category, ExtensibleSendChannel } from './domain.ts'
+import type { ActionIntent, Category, ExtensibleSendChannel, Ref } from './domain.ts'
 import type { AgentSpecSeed } from './harness/agent-spec.ts'
 import type { AnyHookRegistration, HookBus } from './hooks/bus.ts'
-import type { DualBrainKB, WrittenPageResult } from './knowledge/dual-brain.ts'
-import type { TrustTag } from './knowledge/trust.ts'
-import type { DynamicPackLoaderBuildOptions, DynamicPackLoaderPort, DynamicPackManifestSummary, DynamicPackStatusSummary } from './extensions/dynamic-pack-ports.ts'
+import type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioSummary, ScenarioLoaderStatus } from './extensions/scenario-loader-ports.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { OutboundStore } from './outbound/intents.ts'
-import type { Capability, Clock, ModelPort, UserSessionConnector, WriteResult } from './ports.ts'
-import type { ConnectorManifest, ConnectorSetup } from './connectors/manifest.ts'
+import type { Capability, Clock, UserSessionConnector, WriteResult } from './ports.ts'
 import type { SecretVault } from './security/vault.ts'
 import type { CodeIntelStore } from './storage/code-intel-store.ts'
-import type { PackHostStorePort } from './pack-storage-ports.ts'
 import type { WorkspaceContextManager } from './workspace/context-manager.ts'
 
-export type { DynamicPackLoaderBuildOptions, DynamicPackLoaderPort, DynamicPackManifestSummary,
-  DynamicPackStatusSummary, PluginHostGrants } from './extensions/dynamic-pack-ports.ts'
+export * from './people-ports.ts'
+export type * from './pack-voice-ports.ts'
+export type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioSummary,
+  ScenarioLoaderStatus, PluginHostGrants } from './extensions/scenario-loader-ports.ts'
 export type { SourcePerception } from './perception/source-events.ts'
 export type { UserSessionConnector } from './ports.ts'
 export type { Change } from './domain.ts'
-export type { ConnectorAccount, ConnectorManifest, ConnectorSetup, ConnectorSetupContext, ConnectorSetupField,
+export type { ConnectorAccount, ConnectorSetup, ConnectorSetupContext, ConnectorSetupField,
   ConnectorSetupResult } from './connectors/manifest.ts'
 
 export interface PackCatalog {
   readonly builtinIds: readonly string[]
+  readonly builtinDir?: string
   readonly standaloneDefaults: readonly string[]
-  /** Declarative listings, readable without loading a pack or contacting a source. */
-  readonly connectorManifests?: readonly ConnectorManifest[]
   loadBuiltin(id: string, config?: Record<string, unknown>): ScenarioPack | null
-  createDynamicLoader(options: DynamicPackLoaderBuildOptions): DynamicPackLoaderPort
+  createDynamicLoader(options: ScenarioLoaderOptions): ScenarioLoaderPort
 }
 
 export interface ScenarioPackChannel {
@@ -91,13 +94,14 @@ export interface ChannelWriter {
   readonly displayName?: string
   previewDiff?(intent: ActionIntent): Promise<ChannelWriterPreview> | ChannelWriterPreview
   redlineCheck?(intent: ActionIntent): Promise<ChannelWriterRedlineResult> | ChannelWriterRedlineResult
-  write(intent: ActionIntent, grant?: string): Promise<WriteResult>
+  write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
   reconcile?(idempotencyKey: string): Promise<WriteResult>
 }
 
 export type DomainActionAdapter = ChannelWriter
 
 export interface PackRoutineSeed {
+  readonly plan?: import('./proactivity/automation-plan.ts').AutomationPlan
   readonly routineId?: string
   readonly kind: 'cron' | 'event' | 'watch_diff' | 'sla_due' | 'daily_checkin'
   readonly title: string
@@ -151,95 +155,6 @@ export interface PackRuntimeConnectorResult {
   readonly outboundConnector?: OutboundConnector
 }
 
-export interface VoiceTranscriptSegment {
-  speaker: string
-  track?: 'self' | 'remote'
-  startMs: number
-  endMs?: number
-  text: string
-  confidence?: number
-  seq?: number
-}
-
-export interface VoiceMeetingTranscript {
-  meetingId: string
-  title: string
-  owner: string
-  selfSpeaker?: string
-  startedAtIso: string
-  source?: 'macos_coreaudio_tap' | 'asr_local' | 'lark_vc_minutes' | (string & {})
-  participants?: readonly string[]
-  segments: readonly VoiceTranscriptSegment[]
-  summary?: string
-  tags?: readonly string[]
-}
-
-export interface VoiceStreamChunkInput {
-  owner?: string
-  meetingId: string
-  title?: string
-  selfSpeaker?: string
-  startedAtIso?: string
-  source?: string
-  seq?: number
-  track: 'self' | 'remote'
-  speaker?: string
-  startMs: number
-  endMs?: number
-  text: string
-  confidence?: number
-  isFinal?: boolean
-  final?: boolean
-  tags?: readonly string[]
-}
-
-export interface VoiceExtractedLoop {
-  loopId: string
-  dedupeKey: string
-  direction: 'i_owe' | 'owed_to_me' | 'waiting_on'
-  title: string
-  speaker: string
-  sourceQuote: string
-  entityKeys: string[]
-}
-
-export interface VoiceIngestResult {
-  meetingId: string
-  slug: string
-  page?: WrittenPageResult
-  openLoopsCreated: VoiceExtractedLoop[]
-  summaryMarkdown: string
-}
-
-export interface VoiceStreamPort {
-  ingestStreamChunk(chunk: VoiceStreamChunkInput): Promise<{
-    meetingId: string
-    track: 'self' | 'remote'
-    bufferedCount: number
-    finalized?: VoiceIngestResult
-  }>
-  finalizeStreamedMeeting(
-    owner: string,
-    meetingId: string,
-    opts?: { title?: string; summary?: string; tags?: readonly string[]; nowMs?: number },
-  ): Promise<VoiceIngestResult>
-  ingestTranscript(
-    transcript: VoiceMeetingTranscript,
-    opts?: { trustTag?: TrustTag; nowMs?: number; triageModel?: ModelPort },
-  ): Promise<VoiceIngestResult>
-}
-
-export type KnowledgePageWriter = Pick<DualBrainKB, 'writePage'>
-
-export interface VoiceServiceFactoryDeps {
-  readonly onTranscript?: (transcript: VoiceMeetingTranscript) => Promise<void>
-  readonly dualBrain?: KnowledgePageWriter
-  readonly store?: PackHostStorePort
-  readonly loopLedger?: LoopLedgerPort
-  readonly triageModel?: ModelPort
-  readonly nowMs?: () => number
-}
-
 export interface PackWebhookEventContext {
   readonly owner: string
   readonly headers?: Readonly<Record<string, string | string[] | undefined>>
@@ -264,7 +179,6 @@ export interface ConnectorCapability {
   readonly capabilities: readonly ScenarioPackCapabilityEntry[]
   readonly connectors: readonly ScenarioPackConnectorEntry[]
   readonly createRuntimeConnectors?: (ctx: PackRuntimeConnectorContext) => PackRuntimeConnectorResult | undefined
-  readonly connectorSetups?: readonly ConnectorSetup[]
 }
 
 export interface ToolCapability {
@@ -278,6 +192,10 @@ export interface ToolCapability {
 export interface RoutineCapability {
   readonly routines?: readonly PackRoutineSeed[]
   readonly agentPresets?: readonly AgentSpecSeed[]
+}
+
+export interface PeopleCapability {
+  readonly createPeopleDirectory: (host: PeopleHost) => PeopleDirectory
 }
 
 export interface VoiceCapability {
@@ -297,11 +215,12 @@ export interface PerceptionVocabulary {
 
 export interface ScenarioPack extends
   Partial<ChannelCapability>, Partial<RecognitionCapability>, Partial<ConnectorCapability>,
-  Partial<ToolCapability>, Partial<RoutineCapability>, Partial<VoiceCapability>, Partial<WebhookCapability> {
+  Partial<ToolCapability>, Partial<RoutineCapability>, Partial<VoiceCapability>, Partial<PeopleCapability>, Partial<WebhookCapability> {
   readonly id: string
   readonly displayName: string
   readonly version: string
   readonly description?: string
+  readonly manifest?: ScenarioManifest
   readonly observations?: readonly import('./connectors/observation-source.ts').ObservationEntry[]
   readonly packAuthorizedDomains?: readonly string[]
   readonly hooks?: readonly AnyHookRegistration[]
@@ -374,6 +293,30 @@ export interface LoopLedgerPort {
 
 export type PackRelease = (uninstall: boolean) => void | Promise<void>
 
+type PackSkillGrant =
+  | { readonly dir: string }
+  | { readonly snapshot: string; readonly digests: ReadonlyMap<string, string> }
+
+function grantedPackSkills(pack: ScenarioPack, manifest: ScenarioManifest, grant: PackSkillGrant): PackSkill[] {
+  if (manifest.trust !== 'trusted-worker' || manifest.enabled === false ||
+      manifest.id !== pack.id || manifest.version !== pack.version) return []
+  const verified = 'snapshot' in grant
+  if (verified && !manifest.worker.permissions.includes('fs')) return []
+  if (!verified && (manifest.integrity || manifest.signature)) return []
+  const dir = verified ? grant.snapshot : grant.dir
+  checkLocalPath(dir)
+  return manifest.skills.flatMap(entry => {
+    const relative = packSkillPath(entry)
+    const path = join(dir, relative)
+    if (verified) {
+      const revision = grant.digests.get(relative)
+      return revision ? [{ path, sourceId: pack.id, revision }] : []
+    }
+    const file = readSkillFile(path)
+    return file ? [{ path, sourceId: pack.id, revision: digest(file.data) }] : []
+  })
+}
+
 export class ScenarioPackRegistry {
   catalog?: PackCatalog
 
@@ -384,6 +327,10 @@ export class ScenarioPackRegistry {
   loadBuiltin(id: string, config?: Record<string, unknown>): ScenarioPack | null {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(id)) throw new Error(`Invalid extension pack id '${id}'`)
     return this.catalog?.loadBuiltin(id, config) ?? null
+  }
+
+  peopleCapability(): (ScenarioPack & PeopleCapability) | undefined {
+    return this.list().find((pack): pack is ScenarioPack & PeopleCapability => typeof pack.createPeopleDirectory === 'function')
   }
 
   voiceCapability(): VoiceCapability | undefined {
@@ -399,7 +346,34 @@ export class ScenarioPackRegistry {
     change(id: string, action: 'enable' | 'disable' | 'reload'): Promise<{ enabled: boolean; version?: string; restartRequired?: boolean }>
   }
   private readonly packs = new Map<string, ScenarioPack>()
-  private dynamicLoader?: DynamicPackLoaderPort
+  private readonly manifests = new Map<string, ScenarioManifest>()
+  private readonly skills = new Map<string, PackSkill[]>()
+  private skillLoader?: Pick<SkillLoader, 'setPackSkills'>
+
+  private updateSkills(id: string, skills: PackSkill[] = []): void {
+    if (skills.length) this.skills.set(id, skills)
+    else if (!this.skills.delete(id)) return
+    this.skillLoader?.setPackSkills([...this.skills.values()].flat())
+  }
+
+  bindSkillLoader(loader: Pick<SkillLoader, 'setPackSkills'>): () => void {
+    if (this.skills.size) {
+      this.skillLoader?.setPackSkills([])
+      loader.setPackSkills([...this.skills.values()].flat())
+    }
+    this.skillLoader = loader
+    return () => {
+      if (this.skillLoader !== loader) return
+      this.skillLoader = undefined
+      if (this.skills.size) loader.setPackSkills([])
+    }
+  }
+
+  manifest(id: string): ScenarioManifest | undefined {
+    const manifest = this.manifests.get(id)
+    return manifest && structuredClone(manifest)
+  }
+  private dynamicLoader?: ScenarioLoaderPort
   private readonly retireHandlers = new Map<ScenarioPack, Set<() => void>>()
 
   onRetired(pack: ScenarioPack, stop: () => void): void {
@@ -409,15 +383,24 @@ export class ScenarioPackRegistry {
     this.retireHandlers.set(pack, handlers)
   }
 
-  register(pack: ScenarioPack, opts: { replace?: boolean } = {}): ScenarioPack {
+  register(pack: ScenarioPack, opts: { replace?: boolean; skillGrant?: PackSkillGrant } = {}): ScenarioPack {
     if (!pack.id.trim()) {
       throw new Error('ScenarioPack id must be non-empty')
     }
     if (!opts.replace && this.packs.has(pack.id)) {
       throw new Error(`Duplicate ScenarioPack id: ${pack.id}`)
     }
+    const manifest = pack.manifest && scenarioManifestSchema.parse(pack.manifest)
+    if (manifest && manifest.id !== pack.id && !pack.id.startsWith('app.' + manifest.id + '.')) {
+      throw new Error('Scenario identifier does not match this registration')
+    }
+    const grant = opts.skillGrant ?? (this.catalog?.builtinDir && this.catalog.builtinIds.includes(pack.id)
+      ? { dir: join(this.catalog.builtinDir, pack.id) } : undefined)
+    const skills = manifest?.skills.length && grant ? grantedPackSkills(pack, manifest, grant) : []
     if (opts.replace && this.packs.get(pack.id) !== pack) this.unregister(pack.id)
+    if (manifest) this.manifests.set(pack.id, manifest)
     this.packs.set(pack.id, pack)
+    this.updateSkills(pack.id, skills)
     return pack
   }
 
@@ -426,7 +409,9 @@ export class ScenarioPackRegistry {
     if (!id) return false
     const pack = this.packs.get(id)
     if (!pack) return false
+    this.manifests.delete(id)
     this.packs.delete(id)
+    this.updateSkills(id)
     const handlers = this.retireHandlers.get(pack)
     this.retireHandlers.delete(pack)
     for (const stop of handlers ?? []) stop()
@@ -569,8 +554,8 @@ export class ScenarioPackRegistry {
 
   private async ensureDynamicLoader(
     pluginsDir?: string,
-    opts: Omit<DynamicPackLoaderBuildOptions, 'pluginsDir' | 'packRegistry'> = {},
-  ): Promise<DynamicPackLoaderPort> {
+    opts: Omit<ScenarioLoaderOptions, 'pluginsDir' | 'packRegistry'> = {},
+  ): Promise<ScenarioLoaderPort> {
     if (!this.dynamicLoader || (pluginsDir && this.dynamicLoader.pluginsDir !== pluginsDir)) {
       if (!this.catalog) throw new Error('A dynamic pack loader must be supplied by the host')
       this.dynamicLoader = this.catalog.createDynamicLoader({
@@ -584,7 +569,7 @@ export class ScenarioPackRegistry {
 
   async loadDynamicPacks(
     pluginsDir?: string,
-    opts: Omit<DynamicPackLoaderBuildOptions, 'pluginsDir' | 'packRegistry'> = {},
+    opts: Omit<ScenarioLoaderOptions, 'pluginsDir' | 'packRegistry'> = {},
   ): Promise<{ loaded: string[]; failed: Array<{ id: string; error: string }> }> {
     const loader = await this.ensureDynamicLoader(pluginsDir, opts)
     return await loader.loadAll()
@@ -592,7 +577,7 @@ export class ScenarioPackRegistry {
 
   async loadDynamicPack(
     pluginDir: string,
-    opts: Omit<DynamicPackLoaderBuildOptions, 'packRegistry'> = {},
+    opts: Omit<ScenarioLoaderOptions, 'packRegistry'> = {},
   ) {
     const loader = await this.ensureDynamicLoader(opts.pluginsDir, opts)
     return await loader.loadPack(pluginDir)
@@ -603,25 +588,25 @@ export class ScenarioPackRegistry {
     return await this.dynamicLoader.unloadPack(packId)
   }
 
-  async enableDynamicPack(packId: string): Promise<DynamicPackStatusSummary | null> {
+  async enableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
     if (!this.dynamicLoader) return null
     const status = await this.dynamicLoader.enablePack(packId)
     if (status?.loaded) this.runtime?.rememberDynamicChoice?.(packId, true)
     return status
   }
 
-  async disableDynamicPack(packId: string): Promise<DynamicPackStatusSummary | null> {
+  async disableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
     if (!this.dynamicLoader) return null
     const status = await this.dynamicLoader.disablePack(packId)
     if (status) this.runtime?.rememberDynamicChoice?.(packId, false)
     return status
   }
 
-  listDynamicPacks(): DynamicPackStatusSummary[] {
+  listDynamicPacks(): ScenarioLoaderStatus[] {
     return this.dynamicLoader?.listPacks() ?? []
   }
 
-  getDynamicLoader<T extends DynamicPackLoaderPort = DynamicPackLoaderPort>(): T | undefined {
+  getDynamicLoader<T extends ScenarioLoaderPort = ScenarioLoaderPort>(): T | undefined {
     return this.dynamicLoader as T | undefined
   }
 
@@ -662,14 +647,15 @@ export class ScenarioPackRegistry {
     }
   }
 
-  toPluginManifests(): DynamicPackManifestSummary[] {
+  scenarioSummaries(): ScenarioSummary[] {
     return this.list().map(pack => ({
       id: `pack.${pack.id}`,
       name: pack.displayName,
       version: pack.version,
       kind: 'pack' as const,
       description: pack.description,
-      permissions: [],
+      trust: pack.manifest?.trust ?? 'trusted-worker',
+      permissions: pack.manifest?.trust === 'trusted-worker' ? pack.manifest.worker.permissions : [],
     }))
   }
 

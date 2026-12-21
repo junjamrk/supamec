@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { ModelPort, ModelRequest } from '../ports.ts'
+import { interrupted, type AttemptMeter } from './router/accounting.ts'
 import {
   aggregateSseResponsesBody,
   DEFAULT_BACKOFF_MS,
@@ -73,6 +74,25 @@ export class ModelFailure extends Error {
   }
 }
 
+export class ModelPolicyViolationError extends ModelFailure {
+  readonly code = 'policy_violation' as const
+  readonly providerId?: string
+  readonly model?: string
+  readonly sensitivity: ModelRequest<unknown>['sensitivity']
+
+  constructor(
+    message: string,
+    details: { providerId?: string, model?: string, sensitivity: ModelRequest<unknown>['sensitivity'] },
+  ) {
+    super('route')
+    this.name = 'ModelPolicyViolationError'
+    this.message = message
+    this.providerId = details.providerId
+    this.model = details.model
+    this.sensitivity = details.sensitivity
+  }
+}
+
 function toStrictOpenAiSchema(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(toStrictOpenAiSchema)
   if (!node || typeof node !== 'object') return node
@@ -111,7 +131,7 @@ function schemaOf<T>(req: ModelRequest<T>) {
     !/^[a-zA-Z0-9_-]{1,64}$/.test(req.schemaName) ||
     !req.promptVersion.trim() ||
     !req.instructions.trim() ||
-    !['classify', 'knowledge', 'chief', 'draft', 'rule'].includes(req.purpose) ||
+    !['classify', 'decision', 'knowledge', 'chief', 'draft', 'rule'].includes(req.purpose) ||
     !['normal', 'unknown', 'l4'].includes(req.sensitivity)
   ) {
     throw new ModelFailure('route')
@@ -220,20 +240,30 @@ export class HttpModel implements ModelPort {
   private transport: typeof fetch
   private sleep: (ms: number) => Promise<unknown>
   private tokenProvider?: () => string | undefined
+  private beginAttempt?: (body: string) => AttemptMeter
+  private checkOutput?: (value: unknown) => void
   constructor(
     config: z.infer<typeof approvedModel>,
     transport: typeof fetch = fetch,
     sleep: (ms: number) => Promise<unknown> = delay,
     tokenProvider?: () => string | undefined,
+    beginAttempt?: (body: string) => AttemptMeter,
+    checkOutput?: (value: unknown) => void,
   ) {
     this.config = approvedModel.parse(config)
     this.model = this.config.model
     this.transport = transport
     this.sleep = sleep
     this.tokenProvider = tokenProvider
+    this.beginAttempt = beginAttempt
+    this.checkOutput = checkOutput
   }
   async generate<T>(req: ModelRequest<T>): Promise<T> {
-    if (!this.config.firstParty && req.sensitivity !== 'normal') throw new ModelFailure('route')
+    if (!this.config.firstParty && req.sensitivity !== 'normal') {
+      throw new ModelPolicyViolationError('A first-party provider is required', {
+        model: this.model, sensitivity: req.sensitivity,
+      })
+    }
     const token = this.tokenProvider?.() ?? (this.config.tokenEnv ? process.env[this.config.tokenEnv] : undefined)
     if (this.config.tokenEnv && !token) throw new ModelFailure('route')
     const schema = schemaOf(req)
@@ -274,6 +304,7 @@ export class HttpModel implements ModelPort {
           }
       const extSig = req.signal ?? req.abortSignal
       let payload: unknown
+      let meter: AttemptMeter | undefined
       for (;;) {
         if (extSig?.aborted) {
           throw extSig.reason instanceof Error ? extSig.reason : Object.assign(new Error('Aborted'), { name: 'AbortError' })
@@ -281,6 +312,7 @@ export class HttpModel implements ModelPort {
         let response: Response | undefined
         let retry = false
         let waitMs: number | undefined
+        meter = this.beginAttempt?.(body)
         try {
           response = await this.transport(this.config.endpoint, {
             method: 'POST',
@@ -300,6 +332,7 @@ export class HttpModel implements ModelPort {
             payload = wireApi === 'responses' ? await aggregateSseResponsesBody(response) : await response.json()
           }
         } catch (error) {
+          meter?.finish(interrupted(error, extSig) ? 'interrupted' : error instanceof SyntaxError ? 'invalid' : 'failed')
           if (extSig?.aborted) throw error
           if (error instanceof ModelFailure) throw error
           if (error instanceof SyntaxError && response?.ok) break
@@ -307,11 +340,13 @@ export class HttpModel implements ModelPort {
           retry = true
         }
         if (!retry) break
+        meter?.finish('failed')
         if (transient === 2) throw new ModelFailure('transport')
         const ms = waitMs ?? DEFAULT_BACKOFF_MS[transient]!
         transient++
         await this.sleep(ms)
       }
+      if (payload && typeof payload === 'object' && 'usage' in payload) meter?.wire(payload.usage)
       const extracted = wireApi === 'responses'
         ? readResponsesOutput(payload)
         : wireApi === 'anthropic'
@@ -321,12 +356,28 @@ export class HttpModel implements ModelPort {
               return e.success ? e.data.choices[0]!.message : null
             })()
       if (extracted) {
-        if (extracted.refusal) throw new ModelFailure('refused')
-        try {
-          const value = req.output.safeParse(JSON.parse(extractJsonText(extracted.content ?? '')))
-          if (value.success) return value.data
-        } catch { /* Retry once using the same schema. */ }
+        const check = (value: unknown) => {
+          try { this.checkOutput?.(value) } catch {
+            meter?.finish('invalid')
+            throw new ModelFailure('invalid_output')
+          }
+        }
+        check(extracted)
+        meter?.output(extracted.content ?? extracted.refusal ?? '')
+        if (extracted.refusal) {
+          meter?.finish('failed')
+          throw new ModelFailure('refused')
+        }
+        let parsed: unknown
+        try { parsed = JSON.parse(extractJsonText(extracted.content ?? '')) } catch { /* Reject malformed output below. */ }
+        const value = req.output.safeParse(parsed)
+        if (parsed !== undefined && value.success) {
+          check(value.data)
+          meter?.finish('ok')
+          return value.data
+        }
       }
+      meter?.finish('invalid')
       messages.push({ role: 'user', content: 'Return one JSON object matching the supplied schema and no surrounding text.' })
     }
     throw new ModelFailure('invalid_output')

@@ -1,0 +1,101 @@
+// Adapted from Cindy packages/lizi-im/src/createIM.ts (TransportDrain).
+// Copyright 2026 XD Inc. Apache-2.0, see third_party/cindy/LICENSE and NOTICE.
+// Modified to bind one owner installation to a scoped channel and drain pending deliveries before revocation.
+import { createHash } from 'node:crypto'
+import { parseRef, type Change, type Ref } from '../domain.ts'
+import type { OutboundChannelRouter } from '../outbound/router.ts'
+import type { ChannelWriter } from '../pack-ports.ts'
+import type { Probe, UserSessionConnector } from '../ports.ts'
+import type { SourceAdapter } from './source-adapter.ts'
+import { ConnectorSetupError } from './manifest.ts'
+
+export interface Link {
+  adapter: SourceAdapter
+  connector: UserSessionConnector
+  member: Ref
+  version: string
+  installation: string
+  writable: boolean
+}
+
+const channelId = (link: Link) => 'source.' + link.adapter.id
+const grantFor = (link: Link, target: Ref) => 'source:' + createHash('sha256')
+  .update(JSON.stringify([link.adapter.id, link.installation, link.member, link.version, target])).digest('hex')
+
+export class SourceDelivery {
+  private readonly tasks = new Set<Promise<unknown>>()
+  private readonly link: Link
+  private readonly router?: OutboundChannelRouter
+  private readonly writer: ChannelWriter
+  private active = true
+
+  constructor(link: Link, router?: OutboundChannelRouter) {
+    this.link = link
+    this.router = router
+    const channel = channelId(link)
+    if (router?.hasWriter(channel)) throw new Error('Source channel in use')
+    this.writer = {
+      channelId: channel,
+      write: async (intent, grant, automaticAudience) => {
+        const { op, idempotencyKey: key } = intent
+        if (!this.active || !op || !key || (op.kind !== 'send' && op.kind !== 'reply')) return { state: 'denied' }
+        const target = intent.target as Ref
+        if (!grant || grant !== grantFor(link, target)) return { state: 'denied' }
+        return this.track(this.verify(target).then(ok => ok && this.active
+          ? link.connector.write(target, op, key, link.version, automaticAudience)
+          : { state: 'denied' as const }))
+      },
+      reconcile: async key => !this.active ? { state: 'unknown' } : this.track(link.connector.reconcile(key)),
+    }
+    if (link.writable) router?.registerWriter(this.writer, { kind: 'im', isRiskChannel: link.adapter.risk.level === 'high' })
+  }
+
+  private track<T>(task: Promise<T>): Promise<T> {
+    this.tasks.add(task)
+    const done = () => this.tasks.delete(task)
+    void task.then(done, done)
+    return task
+  }
+
+  private async verify(target: Ref, audience = false): Promise<Probe | undefined> {
+    const { adapter, connector, version, member, writable } = this.link
+    if (!writable || adapter.identity !== 'owner' || !adapter.capabilities.send) return
+    const room = parseRef(target)
+    if (room.kind !== 'conversation' || room.platform !== adapter.platform || room.tenant !== parseRef(member).tenant) return
+    const current = await connector.me()
+    if (!this.active || current.owner !== member || current.grantVersion !== version) return
+    const probe = await connector.probe(target, { audience })
+    if (this.active && probe.actions.send === 'user') return probe
+  }
+
+  matches(target: Ref, channel: string, grant: string) {
+    return this.active && this.link.writable && this.writer.channelId === channel &&
+      this.router?.getWriter(channel) === this.writer && grantFor(this.link, target) === grant
+  }
+
+  async route(target: Ref) {
+    const current = this.active && this.link.writable && this.router?.getWriter(this.writer.channelId) === this.writer
+      ? await this.track(this.verify(target, true)) : undefined
+    if (!current) {
+      throw new ConnectorSetupError(403, 'Delivery unavailable for this account and conversation')
+    }
+    const { connector, member } = this.link
+    const confirmMessage = async (row: Change, automaticAudience?: readonly Ref[]) => {
+      if (!this.active || row.stream !== target || !connector.confirmMessages ||
+          (row.thread && current.actions.reply !== 'user')) return false
+      const visible = await this.track(connector.confirmMessages(member, [row], automaticAudience))
+      return this.active && visible.has(row.id)
+    }
+    return {
+      sendChannel: this.writer.channelId, grantVersion: grantFor(this.link, target), groupMembers: current.groupMembers,
+      outsideMembers: current.outsideMembers,
+      ...(connector.threadReplies && { confirmMessage }),
+    }
+  }
+
+  async retire() {
+    this.active = false
+    if (this.router?.getWriter(this.writer.channelId) === this.writer) this.router.unregisterWriter(this.writer.channelId)
+    while (this.tasks.size) await Promise.allSettled([...this.tasks])
+  }
+}

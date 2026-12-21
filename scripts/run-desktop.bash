@@ -62,13 +62,14 @@ EOF
 done
 
 APP_BIN="$REPO_ROOT/dist/SupaMec.app/Contents/MacOS/SupaMecMac"
+HELPER_BIN="$(dirname "$APP_BIN")/supamec-computer-use"
 if [[ "$REBUILD" -eq 0 && -x "$APP_BIN" ]]; then
   if [[ -n "$(find "$REPO_ROOT/clients/supamec-mac/Sources" "$REPO_ROOT/clients/supamec-mac/Package.swift" -newer "$APP_BIN" -print -quit 2>/dev/null)" ]]; then
     echo "[dev-desktop] Detected newer Swift sources; auto-rebuilding SupaMec.app..."
     REBUILD=1
   fi
 fi
-if [[ "$REBUILD" -eq 1 || ! -x "$APP_BIN" ]]; then
+if [[ "$REBUILD" -eq 1 || ! -x "$APP_BIN" || ( "$MODE_FLAG" == "--live" && ! -x "$HELPER_BIN" ) ]]; then
   echo "[dev-desktop] Building native SupaMec.app ($BUILD_CONFIG)..."
   bash "$REPO_ROOT/clients/supamec-mac/scripts/build-app.sh" "$BUILD_CONFIG" --out "$REPO_ROOT/dist"
 fi
@@ -92,7 +93,11 @@ if ! curl -sf --max-time 1 "$HEALTH_URL" >/dev/null 2>&1; then
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR" || true
   LOG_FILE="$STATE_DIR/core-desktop.log"
-  node "$REPO_ROOT/core/main.ts" --port "$PORT" --state-dir "$STATE_DIR" "$MODE_FLAG" >"$LOG_FILE" 2>&1 &
+  HELPER=""
+  if [[ "$MODE_FLAG" == "--live" && -x "$HELPER_BIN" ]]; then
+    HELPER="$HELPER_BIN"
+  fi
+  MEC_COMPUTER_HELPER="$HELPER" node "$REPO_ROOT/core/main.ts" --port "$PORT" --state-dir "$STATE_DIR" "$MODE_FLAG" >"$LOG_FILE" 2>&1 &
   DAEMON_PID=$!
   READY=0
   for _ in $(seq 1 60); do

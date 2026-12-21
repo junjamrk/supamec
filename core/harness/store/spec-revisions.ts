@@ -45,6 +45,13 @@ export class SpecRevisions {
     return row ? { origin: row.recovered ? 'recovered' : 'dispatch', revision: Number(row.revision), spec: JSON.parse(String(row.snapshot)) } : null
   }
 
+  // Re-granting a name must not revive a session that lost access in between.
+  skillsChangedSince({ spec, revision }: SpecRevision): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM agent_spec_revisions
+      WHERE owner=? AND spec_id=? AND revision>? AND json_extract(snapshot, '$.skills') IS NOT ? LIMIT 1`)
+      .get(spec.owner, spec.specId, revision, JSON.stringify(spec.skills) ?? null)
+  }
+
   list(owner: string, specId: string): SpecRevision[] {
     return this.db.prepare('SELECT revision,snapshot FROM agent_spec_revisions WHERE owner=? AND spec_id=? ORDER BY revision DESC')
       .all(owner,specId).map(r => ({ revision: Number(r.revision), spec: JSON.parse(String(r.snapshot)) }))

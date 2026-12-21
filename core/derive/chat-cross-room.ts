@@ -1,9 +1,8 @@
-import type { Judgment, PerceptionJudge } from '../perception/judge.ts'
 import type { Change,Ref } from '../domain.ts'
-import type { ModelPort,UserSessionConnector } from '../ports.ts'
+import type { UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { LinkedSignal } from '../storage/chat-links.ts'
-import { accepted,digest,line,requestOf,type ChatItem,type ChatLine,type ChatScope,type ChatSignal } from './chat-intake.ts'
+import { accepted,digest,line,type ChatVerdict,type ChatItem,type ChatLine,type ChatScope,type ChatSignal } from './chat-intake.ts'
 
 export type ChatLane={key:string,scope:ChatScope,client:UserSessionConnector}
 export type ChatAccess={version:string,kind:string}
@@ -20,17 +19,14 @@ type Reads={
 export type CrossEvent={signal:ChatSignal,line:ChatLine,bridge:Change,lane:ChatLane}
 export class CrossRoomChats {
   private store:Store
-  private lanes:ChatLane[]
+  private lanes:()=>ChatLane[]
   private reads:Reads
-  private readonly judge:PerceptionJudge
-  private model:ModelPort
-  constructor(store:Store,lanes:ChatLane[],reads:Reads,model:ModelPort,judge:PerceptionJudge){
-    this.judge=judge
-    this.store=store;this.lanes=lanes;this.reads=reads;this.model=model
+  constructor(store:Store,lanes:()=>ChatLane[],reads:Reads){
+    this.store=store;this.lanes=lanes;this.reads=reads
   }
   private origin(local:ChatLane,id:Ref) {
     const row=this.store.archive.forAccount(id,local.scope)
-    const lane=row && this.lanes.find(other=>sameProject(local,other) && other.scope.stream===row.stream)
+    const lane=row && this.lanes().find(other=>sameProject(local,other) && other.scope.stream===row.stream)
     return lane && row?{lane,row}:undefined
   }
   private matchesForward(bridge:Change,origin:Change) {
@@ -58,7 +54,7 @@ export class CrossRoomChats {
     return rows.every(r=>visible.has(r.id))
   }
   // Only a direct reply, a single native forwarded message and the original authorized account can form an edge.
-  async classify(l:ChatLane,access:ChatAccess,msg:ChatLine,judged:Map<string,Judgment>):Promise<LinkedSignal|undefined> {
+  async candidate(l:ChatLane,access:ChatAccess,msg:ChatLine) {
     if(!msg.replyTo || msg.own!==(msg.author===l.scope.sessionOwner))return
     const parents:Change[]=[],seen=new Set<Ref>()
     let bridge=this.store.archive.forAccount(msg.replyTo,l.scope)
@@ -86,34 +82,28 @@ export class CrossRoomChats {
     if(!source || !await this.confirmed(l,access,[bridge,...parents,source]))return
     const direct=parents.at(-1) ?? bridge
     const parent:ChatLine={id:direct.id,own:direct.isSelf,author:direct.author,at:direct.occurredAt,text:'',mentions:[]}
-    // Only the local utterance and opaque identity/direction go to the model. Foreign titles and history stay private.
-    const masked={...item,data:{...item.data,conclusion:''}}
-    const req=requestOf(l.scope,access.kind,[msg],[],[masked],new Map([[bridge.id,parent]]))
-    req.instructions+='\n本条回复通过已核实的消息引用链指向一份单条转发。若明确延续被转发事项，使用 open.id。另起话题时不要关联。'
-    const sensitivity=[l.scope.sensitivity,origin.lane.scope.sensitivity]
-    req.sensitivity=sensitivity.includes('l4')?'l4':sensitivity.includes('unknown')?'unknown':'normal'
-    req.promptVersion+='-forward-1'
-    // An original may arrive after the local reply has already been judged. Its independently verified grant
-    // and item are new evidence. A single-room receipt cannot decide the association with this item.
-    const scope=digest([l.key,origin.lane.key,grant.version,item.data.id])
-    const grading=await this.judge.evaluate(scope,access.version,[msg.id],this.model,()=>req)
-    if((await this.reads.access(origin.lane))?.version!==grant.version || !await this.confirmed(l,access,[bridge,...parents,source]))throw Error('Forwarded request changed')
-    judged.set(msg.id,grading)
-    const choices=grading.items.filter(v=>v.anchor===msg.id)
-    if(choices.length!==1 || choices[0]!.refersTo!==item.data.id || choices[0]!.kind==='life')return
-    const kind=choices[0]!.kind
-    if((kind==='request' && item.data.direction!=='owe_other') || (kind==='waiting' && item.data.direction!=='owed_by_other'))return
-    // The selected counterparty is known from both verified rooms, even when the owner forwarded the original herself.
-    const [signal]=accepted(l.scope,access.version,this.model.model,access.kind,[msg],[parent],[item],choices,{anchor:msg.id,peer:item.peer})
-    if(!signal || signal.item!==item.data.id)return
-    const current=await this.reads.base(origin.lane,grant,root.signal.item,msg.at)
-    if(current?.anchor!==item.anchor || current.data.state!==item.data.state || !await this.confirmed(l,access,[bridge,...parents,source]))throw Error('Forwarded request changed')
-    if(!current.data.evidence.every(e=>!!this.store.archive.forAccount(e.ref as Ref,origin.lane.scope)))throw Error('Original request changed')
-    signal.promptVersion=req.promptVersion
-    return {scope:origin.lane.key,version:grant.version,root:item.anchor,otherScope:l.key,otherVersion:access.version,bridge:bridge.id,parents:parents.map(p=>p.id),signal}
+    const apply = async (model: string, choices: readonly ChatVerdict[]): Promise<LinkedSignal|undefined> => {
+      if ((await this.reads.access(origin.lane))?.version !== grant.version ||
+          !await this.confirmed(l,access,[direct,...parents,source])) throw Error('Forwarded request changed')
+      if(choices.length!==1 || choices[0]!.refersTo!==item.data.id || choices[0]!.kind==='life')return
+      const kind=choices[0]!.kind
+      if((kind==='request' && item.data.direction!=='owe_other') || (kind==='waiting' && item.data.direction!=='owed_by_other'))return
+      // The selected counterparty is known from both verified rooms, even when the owner forwarded the original herself.
+      const [signal]=accepted(l.scope,access.version,model,access.kind,[msg],[parent],[item],[...choices],{anchor:msg.id,peer:item.peer})
+      if(!signal || signal.item!==item.data.id)return
+      const current=await this.reads.base(origin.lane,grant,root.signal.item,msg.at)
+      if(current?.anchor!==item.anchor || current.data.state!==item.data.state || !await this.confirmed(l,access,[bridge,...parents,source]))throw Error('Forwarded request changed')
+      if(!current.data.evidence.every(e=>!!this.store.archive.forAccount(e.ref as Ref,origin.lane.scope)))throw Error('Original request changed')
+      return {scope:origin.lane.key,version:grant.version,root:item.anchor,otherScope:l.key,otherVersion:access.version,bridge:bridge.id,parents:parents.map(p=>p.id),signal}
+    }
+    return {
+      scope: origin.lane.key, version: grant.version, event: item.anchor, item: item.data.id, peer: item.peer,
+      direction: item.data.direction, sensitivity: origin.lane.scope.sensitivity, apply,
+      origin: origin.lane, path: [bridge.id, ...parents.map(row => row.id)],
+    }
   }
   async evidence(l:ChatLane,version:string,item:ChatItem,strict:boolean,full:boolean) {
-    if(!this.lanes.some(other=>sameProject(l,other)))return {events:[] as CrossEvent[],complete:true,current:()=>true}
+    if(!this.lanes().some(other=>sameProject(l,other)))return {events:[] as CrossEvent[],complete:true,current:()=>true}
     const links=this.store.links.forRoot(l.key,version,item.anchor)
     const initial=this.bridges(l,item.anchor,item.peer)
     const events:CrossEvent[]=[],guards:Array<()=>boolean>=[]

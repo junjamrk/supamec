@@ -1,0 +1,219 @@
+import { adoption, type Adoption } from './decision-parts.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import type { Ref } from '../domain.ts'
+import type { ChatLane } from '../derive/chat-cross-room.ts'
+import type { ChatBatching } from '../storage/chat-intake.ts'
+import type { Finding } from './window.ts'
+import type { UnavailableReason } from './models.ts'
+import { judgment, rubricVersion, type Judgment } from './rubric.ts'
+
+const ref = z.string().transform(value => value as Ref)
+const candidates = z.array(z.object({ event: ref, scope: z.string(), version: z.string(), item: z.string().optional() })).max(2)
+export type Candidates = z.infer<typeof candidates>
+export type ReadingLane = 'live' | 'history'
+export type ReadingStage = 'judge' | 'deep' | 'digest' | 'graph'
+export type WorkKey = { scope: string; version: string }
+export type WorkBatch = WorkKey & { stage: ReadingStage; lane: ReadingLane; due: number; priority: number; newest?: number; ids: Ref[] }
+type WaitReason = UnavailableReason | 'projection'
+const waitColumn = { judge: 'judge_wait', deep: 'deep_wait', digest: 'digest_wait', graph: 'graph_wait' }
+
+const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
+const row = z.object({
+  rules: exclusion.nullable(),
+  event: ref, revision: z.string(), received: z.number(), occurred: z.string(),
+  direct: z.number(), lane: z.enum(['live', 'history']), session: z.string(), judge: z.string().nullable(),
+  judgment: z.string().nullable().transform(value => value && judgment.parse(JSON.parse(value)) || null),
+  adoption: z.string().nullable().transform(value => value ? adoption.parse(JSON.parse(value)) : undefined),
+  candidates: z.string().nullable().transform(value => value ? candidates.parse(JSON.parse(value)) : []),
+  judge_call: z.string().nullable(), projected_at: z.number().nullable(), judged_at: z.number().nullable(),
+  deep_at: z.number().nullable(), digest_at: z.number().nullable(), linked_at: z.number().nullable(),
+})
+export type WorkItem = z.infer<typeof row>
+export function workOrder(a: WorkBatch, b: WorkBatch) {
+  if (a.lane === 'history' && b.lane === 'history') {
+    const recency = (b.newest ?? 0) - (a.newest ?? 0)
+    if (recency !== 0) return recency
+  }
+  return a.priority - b.priority || a.due - b.due
+}
+
+/** Only references, decisions and receipts are retained. Evidence is re-authorized at each stage. */
+export class ReadingWork {
+  readonly db: DatabaseSync
+  constructor(db: DatabaseSync) { this.db = db }
+
+  containsAny(owner: string, source: string, member: Ref, stream: string, ids: readonly Ref[]): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM reading_items WHERE owner=? AND source=? AND member=? AND stream=?
+      AND event IN (SELECT value FROM json_each(?)) LIMIT 1`).get(owner, source, member, stream, JSON.stringify(ids))
+  }
+
+  register(l: ChatLane, version: string) {
+    const s = l.scope
+    this.db.prepare(`INSERT OR IGNORE INTO reading_items
+      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane)
+      SELECT ?,w.scope,w.version,w.event,?,?,?,?,COALESCE(CAST(json_extract(e.data,'$.rev') AS TEXT),''),?,
+        w.occurred,w.received,'history' FROM chat_work w JOIN events e ON e.id=w.event
+      WHERE w.scope=? AND w.version=? AND w.done=0`)
+      .run(s.owner, s.connector, s.sessionOwner, s.stream, s.session ?? s.stream, rubricVersion, l.key, version)
+    this.db.prepare(`UPDATE reading_items SET session=? WHERE scope=? AND version=? AND session<>?`)
+      .run(s.session ?? s.stream, l.key, version, s.session ?? s.stream)
+    // The initial poll may deliver changes before this lane is mounted.
+    // Rank only persisted edits and recalls for this room. Missing remote
+    // evidence is not a withdrawal, and model receipts remain untouched.
+    // CROSS JOIN keeps the changes first so SQLite probes the work primary key.
+    const stale = this.db.prepare(`WITH revisions AS (
+      SELECT e.id, e.kind, e.data->>'target' AS target,
+        row_number() OVER (PARTITION BY e.stream,e.data->>'target'
+          ORDER BY e.kind='message.recalled' DESC,e.occurred_at DESC,e.rowid DESC) AS position
+      FROM stream_alias a JOIN events e ON e.stream=a.alias
+      JOIN message_withdrawals m ON m.target=e.data->>'target' AND m.stream=e.stream
+      WHERE a.canonical=? AND e.kind IN ('message.edited','message.recalled')
+    ), replaced AS (
+      SELECT target AS event,target FROM revisions WHERE position=1
+      UNION ALL SELECT id,target FROM revisions WHERE position>1 AND kind='message.edited'
+    )
+    SELECT w.event FROM replaced d CROSS JOIN reading_items w ON w.event=d.event
+    JOIN message_receipts r ON r.event=d.target AND r.connector=w.source AND r.session_owner=w.member
+    WHERE w.scope=? AND w.version=? AND w.stream=? AND w.source=? AND w.member=? AND w.rules IS NULL`)
+      .all(s.stream, l.key, version, s.stream, s.connector, s.sessionOwner)
+    for (const item of stale) this.exclude({ scope: l.key, version }, ref.parse(item.event), 'withdrawn')
+  }
+
+  put(l: ChatLane, version: string, event: Ref, revision: string, occurred: string, received: number, live: boolean, direct: boolean) {
+    const s = l.scope
+    this.db.prepare(`INSERT OR IGNORE INTO reading_items
+      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(s.owner, l.key, version, event, s.connector, s.sessionOwner, s.stream,
+        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct))
+  }
+
+  get(key: WorkKey, id: Ref) {
+    const found = this.db.prepare('SELECT * FROM reading_items WHERE scope=? AND version=? AND event=?').get(key.scope, key.version, id)
+    return found && row.parse(found)
+  }
+
+  next(key: WorkKey, batch: ChatBatching, now: number, embedded = false): WorkBatch[] {
+    const jobs: WorkBatch[] = []
+    const take = (stage: ReadingStage, condition: string, priority: number, size: number, order: string, window = 0) => {
+      const pending = this.db.prepare(`SELECT event,received,next_digest,occurred,
+        json_extract(judge_checkpoint,'$.call') part FROM reading_items WHERE
+        scope=? AND version=? AND rules IS NULL AND ${waitColumn[stage]} IS NULL AND ${condition}
+        ORDER BY ${order} LIMIT ?`).all(key.scope, key.version, size)
+      const first = pending[0]
+      if (!first) return
+      const past = priority >= 10
+      const due = stage === 'digest' ? Number(first.next_digest)
+        : Number(first.received) + (past && stage === 'judge' ? batch.idleMs : pending.length >= size ? 0 : window)
+      jobs.push({ ...key, lane: past ? 'history' : 'live', stage, priority, due,
+        ...(past && { newest: Date.parse(String(first.occurred)) }),
+        ids: pending.filter(item => (stage !== 'digest' || item.next_digest === first.next_digest)
+          && (stage !== 'judge' || item.part === first.part)).map(item => String(item.event) as Ref) })
+    }
+    const oldest = 'received,occurred,event'
+    take('judge', "lane='live' AND judged_at IS NULL AND direct=1", 0, 1, oldest)
+    take('judge', "lane='live' AND judged_at IS NULL AND direct=0", 2, batch.size, oldest, batch.idleMs)
+    const recent = 'occurred DESC,event DESC'
+    take('judge', "lane='history' AND judged_at IS NULL", 12, batch.size, recent)
+    for (const past of [false, true]) {
+      const prefix = (past ? "lane='history'" : "lane='live'") + ' AND judged_at IS NOT NULL AND '
+      const order = past ? recent : oldest
+      const priority = past ? 10 : 0
+      take('graph', prefix + `projected_at IS NULL AND (digest_at IS NOT NULL OR json_extract(judgment,'$.needs_owner')
+        OR json_extract(judgment,'$.commitment') OR json_extract(judgment,'$.answered')
+        OR json_extract(judgment,'$.same_matter')='none')`, priority + 3, batch.size, order)
+      if (embedded) continue
+      const task = `EXISTS(SELECT 1 FROM reading_findings f WHERE f.scope=reading_items.scope
+        AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind IN ('task','commitment'))`
+      const deep = past ? task : `(direct=1 OR json_extract(judgment,'$.needs_owner') OR ${task})`
+      take('deep', prefix + 'deep_at IS NULL AND resolved_at IS NULL AND ' + deep, priority + 1, 1, order)
+      take('digest', prefix + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, 120, 'next_digest,' + order)
+    }
+    return jobs.sort((a,b) => Number(a.due > now) - Number(b.due > now) || workOrder(a,b))
+  }
+
+  window(job: WorkBatch, at: number, interval: number) {
+    if (job.lane === 'history') return at
+    const row = this.db.prepare(`SELECT min(next_digest) due FROM reading_items WHERE scope=? AND version=?
+      AND lane='live' AND rules IS NULL AND digest_at IS NULL AND next_digest>=?`).get(job.scope, job.version, at)
+    return Number(row?.due ?? at + interval)
+  }
+
+  // A later summary may improve the wording, but the original call discovered the fact.
+  finding(key: WorkKey, fact: Finding, at: number, call?: string) {
+    this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
+      SELECT owner,scope,version,event,?,?,?,?,?,? FROM reading_items WHERE scope=? AND version=? AND event=? AND rules IS NULL
+      ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary,quote=excluded.quote,
+        call=COALESCE(reading_findings.call,excluded.call)`)
+      .run(at, fact.kind, fact.summary, fact.quote, fact.related ?? '', call ?? null, key.scope, key.version, fact.id)
+    this.db.prepare('UPDATE reading_items SET projected_at=NULL WHERE scope=? AND version=? AND event=?')
+      .run(key.scope, key.version, fact.id)
+  }
+
+  findings(key: WorkKey, event: Ref) {
+    return this.db.prepare(`SELECT kind,summary,target FROM reading_findings WHERE scope=? AND version=? AND event=?
+      ORDER BY CASE kind WHEN 'task' THEN 0 WHEN 'commitment' THEN 1 WHEN 'change' THEN 2 ELSE 3 END`)
+      .all(key.scope, key.version, event)
+  }
+
+  finishStage(job: WorkBatch, stage: 'deep' | 'digest', at: number, call: string) {
+    const update = this.db.prepare(`UPDATE reading_items SET ${stage}_call=?,${stage}_at=?,${stage}_wait=NULL,
+      pending_call=NULL WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
+    for (const id of job.ids) update.run(call, at, job.scope, job.version, id)
+  }
+
+  resolved(job: WorkBatch, id: Ref, at: number) {
+    this.db.prepare(`UPDATE reading_items SET resolved_at=?,deep_wait=NULL WHERE scope=? AND version=? AND event=?
+      AND lane='history' AND rules IS NULL AND deep_at IS NULL`).run(at, job.scope, job.version, id)
+  }
+
+  projected(key: WorkKey, id: Ref, at: number) {
+    this.db.prepare(`UPDATE reading_items SET projected_at=?,linked_at=COALESCE(linked_at,?),graph_wait=NULL
+      WHERE scope=? AND version=? AND event=?`).run(at, at, key.scope, key.version, id)
+  }
+
+  wait(job: WorkBatch, reason: WaitReason) {
+    const update = this.db.prepare(`UPDATE reading_items SET ${waitColumn[job.stage]}=?, pending_call=NULL
+      WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
+    for (const id of job.ids) update.run(reason, job.scope, job.version, id)
+  }
+
+  grantRestored(owner: string, source: string, member: Ref, version: string) {
+    let changed = false
+    for (const column of Object.values(waitColumn)) {
+      const updates = this.db.prepare(`UPDATE reading_items SET ${column}=NULL
+        WHERE owner=? AND source=? AND member=? AND version=? AND ${column}='permission' AND rules IS NULL`)
+        .run(owner, source, member, version)
+      if (updates.changes) changed = true
+    }
+    return changed
+  }
+
+  wake(owner: string, reasons: readonly WaitReason[], session?: string) {
+    if (!reasons.length) return
+    for (const column of Object.values(waitColumn)) {
+      this.db.prepare(`UPDATE reading_items SET ${column}=NULL WHERE owner=? AND (? IS NULL OR session=?)
+        AND ${column} IN (SELECT value FROM json_each(?))`).run(owner, session ?? null, session ?? null, JSON.stringify(reasons))
+    }
+  }
+
+  exclude(key: WorkKey, id: Ref, rule: z.infer<typeof exclusion>) {
+    this.db.prepare(`UPDATE reading_items SET rules=?,draft=NULL,pending_call=NULL,judge_checkpoint=NULL,
+      judge_wait=NULL,deep_wait=NULL,digest_wait=NULL,graph_wait=NULL
+      WHERE scope=? AND version=? AND event=?`).run(rule, key.scope, key.version, id)
+    this.db.prepare('UPDATE chat_work SET done=1,retry_at=0 WHERE scope=? AND version=? AND event=?')
+      .run(key.scope, key.version, id)
+  }
+
+  start(job: WorkBatch, call: string) {
+    const save = this.db.prepare('UPDATE reading_items SET pending_call=? WHERE scope=? AND version=? AND event=? AND rules IS NULL')
+    for (const id of job.ids) save.run(call, job.scope, job.version, id)
+  }
+
+  accept(key: WorkKey, id: Ref, result: Judgment, refs: Candidates, judge: string, call: string | undefined, at: number, next: number, partner?: Adoption) {
+    this.db.prepare(`UPDATE reading_items SET judgment=?,judge=?,judged_at=?,candidates=?,judge_call=?,judge_wait=NULL,
+      next_digest=?,pending_call=NULL,judge_checkpoint=NULL,adoption=? WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
+      .run(JSON.stringify(result), judge, at, JSON.stringify(refs), call ?? null, next,
+        partner ? JSON.stringify(partner) : null, key.scope, key.version, id)
+  }
+}

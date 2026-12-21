@@ -242,6 +242,7 @@ export class HarnessAgentLoop {
     )
     const streamFn = createChatModelPortStreamFn(this.options.modelPort, {
       runId: this.options.runId,
+      usageContext: { origin: 'owner', purpose: this.options.usagePurpose ?? 'assistant', session: this.sessionId },
       tools,
       sensitivity: this.options.sensitivity ?? 'normal',
       effort: this.options.effort,

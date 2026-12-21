@@ -1,9 +1,9 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { constants, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { immutableSet } from '../../sdk/collections.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
 import {
+  type CustomProviderConfig,
   type LogicalRole,
   type ModelPresetConfig,
   providersStoreSchema,
@@ -15,11 +15,22 @@ export const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1'
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434/v1'
 
+export const standardCredentials = [
+  { id: 'openai', baseUrl: DEFAULT_OPENAI_BASE_URL, envKey: 'OPENAI_API_KEY' },
+  { id: 'anthropic', baseUrl: DEFAULT_ANTHROPIC_BASE_URL, envKey: 'ANTHROPIC_API_KEY' },
+  { id: 'openrouter', baseUrl: DEFAULT_OPENROUTER_BASE_URL, envKey: 'OPENROUTER_API_KEY' },
+] as const
+
+export function environmentKeyFor(id: string, baseUrl: string): CustomProviderConfig['envKey'] {
+  return standardCredentials.find(item => item.id === id && item.baseUrl === baseUrl)?.envKey
+}
+
 export function defaultStateDir(): string {
   return resolveStateDir()
 }
 
-export function normalizeBaseUrl(raw: string): string {
+export function normalizeBaseUrl(raw: string, revision?: string): string {
+  if (revision !== undefined) return raw
   const trimmed = raw.trim().replace(/\/+$/, '')
   return trimmed.endsWith('/v1') ? trimmed : `${trimmed}/v1`
 }
@@ -39,7 +50,7 @@ export function isLoopbackUrl(raw: string): boolean {
 export function isSafeLoopbackOrHttps(raw: string): boolean {
   try {
     const u = new URL(raw)
-    if (u.username || u.password || u.search || u.hash) return false
+    if (u.username || u.password || /[?#\\\x00-\x20]/u.test(raw)) return false
     if (u.protocol === 'https:') return true
     return u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname)
   } catch {
@@ -49,9 +60,12 @@ export function isSafeLoopbackOrHttps(raw: string): boolean {
 
 export function loadProvidersStore(stateDir = defaultStateDir()): ProvidersStoreSnapshot | null {
   const path = join(stateDir, 'providers.json')
-  if (!existsSync(path)) return null
   try {
-    const parsed = providersStoreSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
+    const file = lstatSync(path)
+    if (!file.isFile() || file.nlink !== 1) return null
+    const parsed = providersStoreSchema.safeParse(JSON.parse(readFileSync(path, {
+      encoding: 'utf8', flag: constants.O_RDONLY | constants.O_NOFOLLOW,
+    })))
     return parsed.success ? parsed.data : null
   } catch {
     return null
@@ -98,27 +112,3 @@ export function pickRoleModel(
   return catalogIds[0] ?? (presets.defaultModel?.trim() || 'default')
 }
 
-export function readDynamicSecret(
-  envKey?: string,
-  authCommand?: { command: string, args: string[], timeoutMs?: number },
-  explicitApiKey?: string,
-): string | undefined {
-  if (explicitApiKey?.trim()) return explicitApiKey.trim()
-  if (authCommand?.command) {
-    try {
-      const out = execFileSync(authCommand.command, authCommand.args, {
-        encoding: 'utf8',
-        timeout: authCommand.timeoutMs ?? 2_000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim()
-      if (out) return out
-    } catch {
-      // fall through to envKey
-    }
-  }
-  if (envKey) {
-    const val = process.env[envKey]?.trim()
-    if (val) return val
-  }
-  return undefined
-}

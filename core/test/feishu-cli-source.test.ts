@@ -18,7 +18,7 @@ import {
 import type { FeedClient } from '../../packs/feishu/connectors/feishu/connector.ts'
 import { PositionHistory } from '../../packs/feishu/connectors/feishu/history.ts'
 import { createLazyLarkxReadConnector } from '../../packs/feishu/connectors/feishu/live.ts'
-import { normalizeOfficialMessage, officialMessageSchema, type OfficialMessage } from '../../packs/feishu/connectors/feishu-cli/normalize.ts'
+import { normalizeOfficialMessage, officialEdit, officialMessageSchema, type OfficialMessage } from '../../packs/feishu/connectors/feishu-cli/normalize.ts'
 import { runReadConnectorContract } from './connector-contract.ts'
 
 const tenant = 'tenant-cn'
@@ -282,7 +282,7 @@ describe('normalizeOfficialMessage', () => {
     })
   })
 
-  it('maps deleted to message.recalled with no content and updated to message.edited', () => {
+  it('maps deleted to message.recalled with no content and updated to its current content plus an edit row', () => {
     const recalled = normalizeOfficialMessage(officialRow({
       message_id: 'om_del_1',
       create_time: createdMs,
@@ -294,13 +294,19 @@ describe('normalizeOfficialMessage', () => {
     assert.equal('content' in recalled, false)
     assert.equal(JSON.stringify(recalled).includes('secret withdrawn text'), false)
 
-    const edited = normalizeOfficialMessage(officialRow({
+    const row = officialRow({
       message_id: 'om_edit_1',
       create_time: createdMs,
       updated: true,
       body: { content: JSON.stringify({ text: 'edited text' }) },
-    }), ctx)
+    })
+    const created = normalizeOfficialMessage(row, ctx)
+    assert.equal(created.kind, 'message.created')
+    assert.equal(plainText(created.content!), 'edited text')
+    const edited = officialEdit(row, created)!
     assert.equal(edited.kind, 'message.edited')
+    assert.equal(edited.target, created.id)
+    assert.notEqual(edited.id, created.id)
     assert.equal(plainText(edited.content!), 'edited text')
   })
 
@@ -410,7 +416,7 @@ describe('FeishuCliSource degraded behavior and lifecycle', () => {
     assert.equal(degraded.gaps.length, 1)
     assert.equal(degraded.gaps[0]?.from, contractFrom)
     assert.equal(degraded.gaps[0]?.to, contractTo)
-    assert.match(degraded.gaps[0]!.reason, /upstream 503/)
+    assert.equal(degraded.gaps[0]?.reason, 'feishu_cli_backfill_failed')
     assert.deepEqual(await source.status(), { link: 'degraded' })
 
     failHistory = false

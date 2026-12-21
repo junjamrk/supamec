@@ -17,6 +17,7 @@ import {
   type Ref,
 } from '../domain.ts'
 import { writeResultSchema, type ManualDelivery, type WriteResult } from '../ports.ts'
+import { isSourceIntent } from './intent-policy.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
 import { extractDomainIntentText, extractOpText, type OutboundIntentRecord } from './intents.ts'
 
@@ -329,7 +330,7 @@ export class OutboundChannelRouter {
   }
 
   mayFallback(channel: ExtensibleSendChannel): boolean {
-    if (this.disabledPackChannels.has(channel)) return false
+    if (channel.startsWith('source.') || this.disabledPackChannels.has(channel)) return false
     const configured = this.configs.get(channel)
     if (configured?.kind && configured.kind !== 'im') return false
     return channel === this.defaults.manualChannel || channel === this.defaults.autoChannel || channel === this.defaults.riskAutoChannel
@@ -347,12 +348,20 @@ export class OutboundChannelRouter {
       opOverride?: OutboundOp
       channelOverride?: ExtensibleSendChannel
       fallbackConnector?: OutboundConnectorLike
+      checkedSourceWriter?: ChannelWriter
     } = {},
   ): Promise<WriteResult> {
     const channel = opts.channelOverride ?? intent.sendChannel ?? intent.actionIntent?.channel ?? this.defaults.manualChannel
     const writer = this.writers.get(channel)
     const op = opts.opOverride ?? intent.op
     if (this.invalidActionRoute(intent, channel) || (intent.op.kind === 'action') !== (op.kind === 'action')) {
+      return { state: 'denied' }
+    }
+    const source = isSourceIntent(intent) || channel.startsWith('source.')
+    if (source && (!writer || writer !== opts.checkedSourceWriter || channel !== intent.sendChannel ||
+        !channel.startsWith('source.') || !intent.grantVersion.startsWith('source:') || intent.state !== 'submitted' ||
+        intent.approvedAt === null || intent.actionIntent || intent.domainIntent ||
+        (op.kind !== 'send' && op.kind !== 'reply') || (intent.redLines.length && !intent.acknowledgedRedLines))) {
       return { state: 'denied' }
     }
     const manual = this.manualTargets.get(intent.target)
@@ -367,13 +376,15 @@ export class OutboundChannelRouter {
     }
     if (writer) {
       const actionIntent = this.toActionIntent({ ...intent, sendChannel: channel }, op)
-      if (writer.redlineCheck) {
+      // The gate checked this exact source writer before its final permission check and atomic claim.
+      if (!source && writer.redlineCheck) {
         const redline = await writer.redlineCheck(actionIntent)
         if (redline.blocked) {
           return { state: 'denied' }
         }
       }
-      const raw = await writer.write(actionIntent, intent.grantVersion)
+      const automaticAudience = source && intent.autonomy && isAutoLevel(intent.autonomy) ? intent.audience : undefined
+      const raw = await writer.write(actionIntent, intent.grantVersion, automaticAudience)
       return writeResultSchema.parse(raw)
     }
     if (intent.op.kind !== 'action' && opts.fallbackConnector && this.mayFallback(channel)) {

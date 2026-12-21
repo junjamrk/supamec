@@ -17,7 +17,6 @@ final class Inbox: ObservableObject {
       listener.coreClient = personalInbox?.api
     }
   }
-  @Published var accountFeed: AccountChatFeed?
   @Published private(set) var ledgerOpen = false
   @Published private(set) var remindersOpen = false
   var canOpenReminders: Bool { personalInbox != nil && identity == "me" }
@@ -29,14 +28,14 @@ final class Inbox: ObservableObject {
   }
   func openReminders(persist: Bool = true, ledger: Bool = false) {
     guard canOpenReminders else { return }
-    personalInbox?.resetSuperAgentToNormal()
+    if ledger { personalInbox?.superAgent.navigation.showDesk() }
+    else { personalInbox?.superAgent.navigation.showChief() }
     NSApp.keyWindow?.makeFirstResponder(nil)
     if persist {
       defaults.set(true, forKey: "v2.showPersonalReminders")
       defaults.set(ledger, forKey: "v2.showPersonalLedger")
     }
     ledgerOpen = ledger
-    if isAccountRoom(selected) { accountFeed?.hideHistory(); details=nil }
     remindersOpen = true
   }
   func leaveReminders() {
@@ -80,7 +79,7 @@ final class Inbox: ObservableObject {
       } ?? LocalWorkspace()
     selected = local.lastRoom ?? demo.chats.first?.id
   }
-  var allRooms: [Chat] { accountRooms + local.chats + demo.chats }
+  var allRooms: [Chat] { local.chats + demo.chats }
   var rooms: [Chat] {
     var list = allRooms
     if identity != "me" {
@@ -110,7 +109,6 @@ final class Inbox: ObservableObject {
   var room: Chat? { allRooms.first { $0.id == selected } }
   var timeline: [Message] {
     guard let selected else { return [] }
-    if isAccountRoom(selected) { return accountTimeline }
     let original = demo.messages.filter { $0.chatId == selected && !local.recalled.contains($0.id) }
     return Message.merge(original, local.added[selected] ?? [])
   }
@@ -146,7 +144,6 @@ final class Inbox: ObservableObject {
   func commit(_ change: ChatMutation) {
     switch change {
     case .upsert(var m):
-      guard !isAccountRoom(m.chatId) else { return }
       if m.position == 0 {
         let prior = (local.added[m.chatId] ?? []) + demo.messages.filter { $0.chatId == m.chatId }
         m.position =
@@ -156,14 +153,13 @@ final class Inbox: ObservableObject {
       local.added[m.chatId] = Message.merge(local.added[m.chatId] ?? [], [m])
       observeCommand(m)
     case .recall(let chatId, let id):
-      guard !isAccountRoom(chatId) else { return }
       local.added[chatId]?.removeAll { $0.id == id }
       local.recalled.insert(id)
     }
   }
   /// Agent commands typed into a local room run through Core; account rooms are read-only here.
   func commandScope(_ chatID: String) -> String? {
-    isAccountRoom(chatID) ? nil : "local/" + chatID
+    "local/" + chatID
   }
   func postAgent(_ agent: String, _ job: String, _ output: String, to room: String) {
     let id = "agent-" + job
@@ -195,7 +191,6 @@ final class Inbox: ObservableObject {
     } else if !returningToOwner {
       leaveReminders()
     }
-    if identity != id { accountFeed?.hideHistory(); if isAccountRoom(details?.id) { details=nil } }
     identity = id
     if returningToOwner, canOpenReminders, defaults.object(forKey: "v2.showPersonalReminders") as? Bool ?? true {
       let showLedger = defaults.object(forKey: "v2.showPersonalLedger") as? Bool ?? true
@@ -203,14 +198,11 @@ final class Inbox: ObservableObject {
       return
     }
     if !rooms.contains(where: { $0.id == selected }) { selected = rooms.first?.id }
-    if isAccountRoom(selected) { Task { await readSelectedAccountRoom() } }
   }
   func choose(_ chat: Chat) {
-    personalInbox?.resetSuperAgentToNormal()
     leaveReminders()
-    if selected != chat.id { accountFeed?.hideHistory(); details=nil }
+    if selected != chat.id { details = nil }
     selected = chat.id
-    if isAccountRoom(chat.id) { Task { await readSelectedAccountRoom() } }
     local.lastRoom = chat.id
     local.read.insert(chat.id)
   }

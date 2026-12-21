@@ -1,9 +1,10 @@
+import { isScopedPage } from './scope.ts'
 import type { StyleLearningHistory } from './curator/style-learner.ts'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import {
-  assertContainedPath,
+  assertContainedPath, publicBrainPath, readBrainFile,
   brainGitDirectory,
   AsyncMutex,
   atomicWriteFileSync,
@@ -77,8 +78,10 @@ export class MemFS {
   private readonly initializedBrains = new Set<BrainKind>()
 
   readonly gitLocks: BrainGitLocks
+  private readonly versionPages: boolean
 
-  constructor(baseDir?: string, gitLocks = new BrainGitLocks(), history: StyleLearningHistory = new Map()) {
+  constructor(baseDir?: string, gitLocks = new BrainGitLocks(), history: StyleLearningHistory = new Map(), versionPages = true) {
+    this.versionPages = versionPages
     this.styleLearningHistory = history
     this.gitLocks = gitLocks
     this.baseDir = resolve(baseDir ?? join(homedir(), '.mec', 'brains'))
@@ -128,7 +131,7 @@ export class MemFS {
 
     const createdFiles: string[] = []
     if (newRepository && !existsSync(join(repoDir, '.gitignore'))) {
-      writeFileSync(join(repoDir, '.gitignore'), 'index/\n.gbrain-pglite/\n', 'utf8')
+      writeFileSync(join(repoDir, '.gitignore'), 'index/\n', 'utf8')
       createdFiles.push('.gitignore')
     }
     const systemDir = join(repoDir, 'system')
@@ -181,7 +184,7 @@ export class MemFS {
     if (!newRepository) {
       try { hasHead = Boolean(runMemfsGit(repoDir, ['rev-parse', '--verify', 'HEAD'])) } catch { /* empty repository */ }
     }
-    if (!hasHead && createdFiles.length > 0) {
+    if (this.versionPages && !hasHead && createdFiles.length > 0) {
       runMemfsGit(repoDir, ['add', ...createdFiles])
       runMemfsGit(repoDir, ['commit', '-m', `chore(memfs): initialize ${brain}-brain`])
     }
@@ -199,7 +202,7 @@ export class MemFS {
     if (!relPath || relPath.includes('..') || relPath.startsWith('.')) {
       throw new Error(`Invalid MemFS relative path: '${input.relPath}'`)
     }
-    const filePath = assertContainedPath(repoDir, join(repoDir, relPath))
+    const filePath = publicBrainPath(repoDir, join(repoDir, relPath))
     const previousContent = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null
 
     const violations = validateMemfsWrite({
@@ -215,6 +218,7 @@ export class MemFS {
     }
 
     atomicWriteFileSync(filePath, input.content)
+    if (!this.versionPages) return { filePath, commitSha: '' }
     runMemfsGit(repoDir, ['add', relPath])
     const status = runMemfsGit(repoDir, ['status', '--porcelain'])
     if (status.length > 0) {
@@ -231,11 +235,8 @@ export class MemFS {
   readFile(brain: BrainKind, relPath: string): string | null {
     const repoDir = this.repoDirFor(brain)
     const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/u, '')
-    if (!cleanRel || cleanRel.includes('..')) return null
-    const full = join(repoDir, cleanRel)
-    if (!existsSync(full)) return null
-    const safeFull = assertContainedPath(repoDir, full)
-    return readFileSync(safeFull, 'utf8')
+    if (!cleanRel || cleanRel.includes('..') || /^(?:\.\/)*(?:\.git|index)(?:\/|$)/iu.test(cleanRel)) return null
+    return readBrainFile(repoDir, join(repoDir, cleanRel))
   }
 
   readCoreMemory(brain: BrainKind, opts: { maxChars?: number; excludeFiles?: readonly string[]; includeStylePlaybook?: boolean } = {}): {
@@ -266,9 +267,7 @@ export class MemFS {
     const files: string[] = []
     let totalChars = 0
     for (const rel of ordered) {
-      const full = join(repoDir, rel)
-      if (!existsSync(full)) continue
-      const text = readFileSync(full, 'utf8').trim()
+      const text = this.readFile(brain, rel)?.trim()
       if (!text) continue
       files.push(rel)
       const block = `### ${rel}\n${text}`
@@ -304,8 +303,9 @@ export class MemFS {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (entry.name.startsWith('.') || entry.name === 'index') continue
         const full = join(dir, entry.name)
-        if (entry.isDirectory()) walk(full)
-        else if (entry.isFile() && entry.name.endsWith('.md')) {
+        if (entry.isDirectory()) {
+          if (!isScopedPage(relative(repoDir, full))) walk(full)
+        } else if (entry.isFile() && entry.name.endsWith('.md')) {
           const rel = relative(repoDir, full).replace(/\\/g, '/')
           if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md' || rel.startsWith('system/')) continue
           mdFiles.push(rel)
@@ -316,14 +316,15 @@ export class MemFS {
     mdFiles.sort()
 
     const archivePath = join(repoDir, 'ARCHIVE.md')
-    const existingArchive = existsSync(archivePath) ? readFileSync(archivePath, 'utf8') : '# ARCHIVE\n'
+    const existingArchive = this.readFile(brain, 'ARCHIVE.md') ?? '# ARCHIVE\n'
     const appendedSections: string[] = []
     const archivedFiles: string[] = []
     let archivedEntries = 0
 
     for (const rel of mdFiles) {
       const full = join(repoDir, rel)
-      const raw = readFileSync(full, 'utf8')
+      const raw = this.readFile(brain, rel)
+      if (raw === null) continue
 
       const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/u.exec(raw)
       let fileUntilIso: string | null = null

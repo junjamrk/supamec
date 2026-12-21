@@ -1,0 +1,485 @@
+import { attributed, DecisionParts, type Adoption } from '../reading/decision-parts.ts'
+import { DispatchEvidence, isReadingEcho, type ReadingReference } from '../reading/evidence.ts'
+import { references } from '../reading/references.ts'
+import { projectReading } from '../reading/projection.ts'
+import { digestRequest, grounded, validHeading } from '../reading/window.ts'
+import { readDetail } from '../reading/detail.ts'
+import type { ReadingContext } from '../reading/models.ts'
+import { readJudgment } from '../reading/rubric.ts'
+import { actionFrom, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
+import type { Store } from '../storage/store.ts'
+import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
+import type { LinkedSignal } from '../storage/chat-links.ts'
+import { ruleItem } from '../rules/facts.ts'
+import type { Change, Ref } from '../domain.ts'
+import type { Clock, ModelPort } from '../ports.ts'
+import { artifactEvidence, artifactSensitivity, readingLine } from '../reading/artifacts.ts'
+import type { Candidates, ReadingWork, WorkBatch } from '../reading/work.ts'
+import type { SavedChatSignal } from '../storage/chat-intake.ts'
+import { sameProject, type CrossRoomChats, type ChatLane as Lane, type ChatAccess as Access } from './chat-cross-room.ts'
+import { accepted, chatEntity, intakeEligibility, transition, type ChatItem, type ChatLine, type ChatScope, type ChatVerdict } from './chat-intake.ts'
+
+interface Sources {
+  lanes(): readonly Lane[]
+  scope(lane: Lane, version: string): ChatScope | undefined
+  current(lane: Lane, version: string): boolean
+  readingLane(owner: string, scope: string, version: string): Lane | undefined
+  access(lane: Lane): Promise<Access | null>
+  verifiedRows(lane: Lane, ids: Ref[], access: Access): Promise<Change[]>
+  lines(lane: Lane, ids: Ref[], access: Access): Promise<Map<Ref, ChatLine>>
+  projected(lane: Lane, access: Access, asOf?: string): Promise<Map<string, ChatItem>>
+}
+
+interface Hooks {
+  permitsReading(lane: Lane, job: Pick<WorkBatch, 'stage'>): boolean
+  intervalMs(lane: Lane, job: WorkBatch): number
+  assess(lane: Lane, at: number): void
+  refuse(lane: Lane, lines: ChatLine[], sensitivity: ChatScope['sensitivity']): void
+  enroll(lane: Lane, version: string, signal: SavedChatSignal): void
+  linked(lane: Lane, version: string, row: LinkedSignal, at: number): void
+  resumeChecks(lane: Lane, version: string): void
+  changed?: () => void
+}
+
+/** One independent dispatch per batch. Grants, timers and watch lifetimes belong to
+ * the worker. Evidence, selected candidates and partial results belong to a batch. */
+export function createBatchReader(input: {
+  store: Store
+  clock: Clock
+  work: ReadingWork
+  cross: CrossRoomChats
+  model?: ModelPort
+  signal: AbortSignal
+  sources: Sources
+  hooks: Hooks
+}) {
+  const { store, clock, work, cross, model, signal, sources, hooks } = input
+
+  async function history(l: Lane, access: Access, fresh: ChatLine[], batch: Map<Ref, ChatLine>) {
+    const first = fresh[0]!
+    const contextIds = store.chats.preceding(l.key, access.version, first.at, first.position ?? 0, first.id)
+    const parents = fresh.flatMap(m => m.replyTo ? [m.replyTo] : [])
+    const threads = fresh.flatMap(m => {
+      const root = m.thread && store.chats.ownThread(l.key, access.version, m.thread, m.at)
+      return root ? [root] : []
+    })
+    const past = await sources.lines(l, [...new Set([...contextIds, ...parents, ...threads])], access)
+    const all = new Map([...past, ...batch])
+    return { contextIds, past, all }
+  }
+
+  function dispatchEvidence() {
+    return new DispatchEvidence(store, (lane, version) => sources.current(lane, version), async (lane, version, ids) => {
+      const access = await sources.access(lane)
+      return access?.version === version && (await sources.verifiedRows(lane, ids, access)).length === ids.length
+    }, (lane, version, id) => work.exclude({ scope: lane.key, version }, id, 'echo'))
+  }
+
+  async function prepare(l: Lane, job: WorkBatch, access: Access) {
+    const rows = await sources.verifiedRows(l, job.ids, access)
+    const scoped = sources.scope(l, job.version)
+    if (!scoped) throw Error('Reading permission changed')
+    const authorized = new Map<Ref, ChatLine>()
+    for (const id of job.ids) {
+      const row = rows.find(r => r.id === id)
+      const queued = work.get(job, id)
+      if (!row || !queued || String(row.rev ?? '') !== queued.revision) {
+        work.wait({ ...job, ids: [id] }, 'permission')
+        continue
+      }
+      if (scoped.muted || store.funnel.isMuted(l.scope.owner, { stream: l.scope.stream, sender: row.author })) {
+        work.exclude(job, id, 'muted')
+        continue
+      }
+      const message = readingLine(l, row)
+      if (!message) { work.exclude(job, id, 'unsupported'); continue }
+      if (isReadingEcho(store, l, row, message)) { work.exclude(job, id, 'echo'); continue }
+      authorized.set(id, message)
+    }
+    return authorized
+  }
+
+  async function renewedSubjects(l: Lane, job: WorkBatch, access: Access, evidence: DispatchEvidence) {
+    const renewed = await prepare(l, job, access)
+    if (!await evidence.confirmed('paid', { lane: l, subjects: new Set(job.ids) })) return
+    for (const id of job.ids) {
+      if (!evidence.retained(id)) renewed.delete(id)
+      else if (!renewed.has(id)) return
+    }
+    return renewed
+  }
+
+  async function outsideCandidates(l: Lane, fresh: ChatLine[]) {
+    const candidates = new Map<Ref, { lane: Lane; ref: Candidates[number]; title: string; sensitivity: ChatScope['sensitivity'] }>()
+    if (model) return candidates
+    const target = store.context.services.readingModels?.describe()
+    if (!target?.available) return candidates
+    for (const record of references(store, l, fresh)) {
+      if (record.messages.every(id => candidates.has(id))) continue
+      const { scope, version, event } = record
+      const other = sources.readingLane(l.scope.owner, scope, version)
+      if (!other || other.scope.connector === l.scope.connector) continue
+      const sensitivity = artifactSensitivity(store, other, [event])
+      // A remote reader may still read the current conversation without this private candidate.
+      if (sensitivity === 'l4' && !target.local) continue
+      try {
+        const grant = await sources.access(other)
+        if (!grant || grant.version !== version) continue
+        const [row] = await sources.verifiedRows(other, [event], grant)
+        if (!row || !sources.current(other, version) || !readingLine(other, row)?.text.includes(record.quote) ||
+          store.funnel.isMuted(l.scope.owner, { stream: other.scope.stream, sender: row.author })) continue
+        for (const id of record.messages) if (!candidates.has(id)) candidates.set(id, { lane: other, ref: { event, scope, version }, title: record.summary, sensitivity })
+      } catch { continue }
+    }
+    return candidates
+  }
+
+  async function prepareSubjects(l: Lane, access: Access, batch: Map<Ref, ChatLine>) {
+    const fresh = [...batch.values()]
+    const { past, all } = await history(l, access, fresh, batch)
+    const open = [...(await sources.projected(l, access, fresh[0]!.at)).values()].filter(i => i.data.state !== 'done')
+    const outside = await outsideCandidates(l, fresh)
+    const refs = new Map<Ref, Candidates>()
+    const subjects: Subject[] = []
+    const dependencies = new Map<Ref, ReadingReference[]>()
+    const evidence = dispatchEvidence()
+    const forwards = new Map<Ref, NonNullable<Awaited<ReturnType<CrossRoomChats['candidate']>>>>()
+    let sensitivity = artifactSensitivity(store, l, [...all.keys(), ...open.map(item => item.anchor)])
+    for (const message of fresh) {
+      const candidates: Candidates = [], titles: string[] = []
+      // The budget can narrow a request after sizing. Only the actual prefix
+      // may depend on a quoted parent, candidate or cross-room path.
+      const quoted: ReadingReference[] = []
+      const select = (...path: ReadingReference[]) => {
+        if (!path.every(ref => evidence.canQuote(ref))) return false
+        quoted.push(...path)
+        return true
+      }
+      const local = (id: Ref, peer?: Ref) => ({ lane: l, version: access.version, id, peer })
+      const forwarded = await cross.candidate(l, access, message)
+      if (forwarded && select(...forwarded.path.map(id => local(id)),
+        { lane: forwarded.origin, version: forwarded.version, id: forwarded.event, peer: forwarded.peer })) {
+        forwards.set(message.id, forwarded)
+        if (forwarded.sensitivity === 'l4' || (sensitivity === 'normal' && forwarded.sensitivity === 'unknown')) sensitivity = forwarded.sensitivity
+        const { scope, version, event, item } = forwarded
+        candidates.push({ scope, version, event, item })
+        titles.push('A verified forwarded item, direction ' + forwarded.direction + '. Only link an explicit continuation.')
+      }
+      const other = outside.get(message.id)
+      if (other && select({ lane: other.lane, version: other.ref.version, id: other.ref.event })) {
+        if (other.sensitivity === 'l4' || (sensitivity === 'normal' && other.sensitivity === 'unknown')) sensitivity = other.sensitivity
+        candidates.push(other.ref)
+        titles.push(other.title)
+      }
+      const parent = message.replyTo && all.get(message.replyTo)
+      const eligible = open.filter(i => i.data.pendingSince <= message.at)
+        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo) || b.data.pendingSince.localeCompare(a.data.pendingSince))
+      for (const item of eligible) {
+        if (candidates.length === 2) break
+        if (!select(local(item.anchor, item.peer))) continue
+        candidates.push({ event: item.anchor, scope: l.key, version: access.version, item: item.data.id })
+        titles.push(item.data.conclusion)
+      }
+      refs.set(message.id, candidates)
+      subjects.push({ line: message, candidates: titles, parent: parent && select(local(parent.id)) ? parent.text : undefined })
+      dependencies.set(message.id, quoted)
+    }
+    return { subjects, refs, open, forwards, past, all, sensitivity, evidence, dependencies }
+  }
+
+  async function graph(l: Lane, job: WorkBatch, batch: Map<Ref, ChatLine>) {
+    const now = clock.now().getTime()
+    const allowed = () => sources.current(l, job.version)
+    for (const message of batch.values()) {
+      await projectReading(store, work, l, job, message, now, async ref => {
+        const other = ref.scope === l.key ? l : sources.readingLane(l.scope.owner, ref.scope, ref.version)
+        if (!other || !sources.current(other, ref.version)) return
+        const grant = await sources.access(other)
+        if (!grant || grant.version !== ref.version) return
+        const [row] = await sources.verifiedRows(other, [ref.event], grant)
+        if (!row || !sources.current(other, ref.version) || store.funnel.isMuted(other.scope.owner, { stream: other.scope.stream, sender: row.author })) return
+        return artifactEvidence(other, row) ?? { accountId: other.scope.sessionOwner, stream: other.scope.stream, eventId: ref.event }
+      }, allowed)
+    }
+    hooks.changed?.()
+  }
+
+  async function knowledge(l: Lane, access: Access, before: string, evidence: DispatchEvidence) {
+    if (l.scope.sensitivity === 'l4') return
+    const candidates = store.rawDb.prepare(`SELECT f.event,f.summary,f.quote FROM reading_findings f
+      JOIN reading_items i USING(scope,version,event)
+      WHERE f.kind='knowledge' AND f.scope=? AND f.version=? AND i.rules IS NULL AND i.occurred<?
+      ORDER BY i.occurred DESC LIMIT 6`).all(l.key, access.version, before)
+    if (!candidates.length) return
+    const ids = candidates.map(row => String(row.event) as Ref)
+    if (artifactSensitivity(store, l, ids) === 'l4') return
+    const lines = await sources.lines(l, ids, access)
+    const memories = candidates.flatMap(row => {
+      const message = lines.get(String(row.event) as Ref)
+      if (!message?.text.includes(String(row.quote)) ||
+        !evidence.optional(l, access.version, message.id)) return []
+      return [{ section: 'untrusted_evidence', project: l.scope.project, key: message.at, value: String(row.summary) }]
+    })
+    if (memories.length) return { ownerAliases: [], entityAliases: [], activeRules: [], openLoops: [], memories }
+  }
+
+  async function extract(l: Lane, job: WorkBatch, access: Access, batch: Map<Ref, ChatLine>) {
+    const models = store.context.services.readingModels
+    if (!models) return work.wait(job, 'no_reading_source')
+    const evidence = dispatchEvidence()
+    const current = () => evidence.valid()
+    const check = async () => !excludeMuted(l, job) && sources.current(l, job.version) &&
+      (await prepare(l, job, access)).size === batch.size && current()
+    const now = () => clock.now().getTime()
+    const context: ReadingContext = {
+      source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, sensitivity: artifactSensitivity(store, l, batch.keys()),
+      signal, stillAllowed: current, permitsStage: () => hooks.permitsReading(l, job),
+      onStart: call => work.start(job, call),
+    }
+    if (job.stage === 'deep') {
+      evidence.include(l, access.version, batch.keys())
+      await readDetail(store, work, l.scope, job, batch.get(job.ids[0]!)!, models, context, check, now)
+      hooks.changed?.()
+      return
+    }
+    const open = [...(await sources.projected(l, access)).values()].filter(item => item.data.state !== 'done')
+      .slice(-20).filter(item => evidence.optional(l, access.version, item.anchor, item.peer))
+    context.sensitivity = artifactSensitivity(store, l, [...batch.keys(), ...open.map(i => i.anchor)])
+    const memory = await knowledge(l, access, [...batch.values()].map(line => line.at).sort()[0]!, evidence)
+    if (!hooks.permitsReading(l, job)) return work.wait(job, 'depth')
+    const request = (n: number) => digestRequest(l.scope, access.kind, new Map([...batch].slice(0, n)), open, memory)
+    const count = models.digestCount(batch.size, job.lane, request)
+    if (count < batch.size) {
+      batch = new Map([...batch].slice(0, count))
+      job = { ...job, ids: [...batch.keys()] }
+    }
+    evidence.include(l, access.version, batch.keys())
+    const result = await models.extract(request(count), { ...context, stillAllowed: phase => evidence.valid(phase) })
+    if (result.status === 'unavailable') {
+      if (result.reason === 'permission') await check()
+      return work.wait(job, result.reason)
+    }
+    const renewed = await renewedSubjects(l, job, access, evidence)
+    if (!renewed) return work.wait(job, 'permission')
+    if (!renewed.size) return
+    const at = now()
+    // Resolve wire indexes against the original paid window, never a re-numbered subset.
+    const findings = grounded(result.answers, batch, open,
+      (id, title) => validHeading(store, id, title, at), id => evidence.retained(id))
+    batch = renewed
+    job = { ...job, ids: [...batch.keys()] }
+    if (!findings) return work.wait(job, 'invalid_response')
+    const choices: ChatVerdict[] = []
+    for (const item of findings) {
+      if (item.kind !== 'task' && item.kind !== 'commitment') continue
+      const line = batch.get(item.id)!
+      const decision = work.get(job, item.id)?.judgment
+      if (!decision || store.chats.atAnchor(job.scope, job.version, item.id)) continue
+      const action = actionFrom(line, { ...decision, needs_owner: item.kind === 'task', commitment: item.kind === 'commitment' })
+      if (action) choices.push({ ...action, summary: item.summary, quote: item.quote })
+    }
+    store.transaction(() => {
+      if (choices.length) projectActions(l, access, [...batch.values()], open, new Map(), batch, choices, result.judge)
+      for (const item of findings) {
+        if ((item.kind === 'task' || item.kind === 'commitment') && !store.chats.atAnchor(job.scope, job.version, item.id)) continue
+        work.finding(job, item, at, result.call)
+      }
+      work.finishStage(job, 'digest', at, result.call)
+      if (job.lane === 'live') hooks.assess(l, at)
+    })
+    hooks.changed?.()
+  }
+
+  async function readBatch(l: Lane, job: WorkBatch) {
+    const { version } = job
+    const access = await sources.access(l)
+    if (!access || access.version !== version) { work.wait(job, 'permission'); return }
+    let batch = await prepare(l, job, access)
+    if (!batch.size) return
+    job = { ...job, ids: [...batch.keys()] }
+    if (job.stage === 'graph') return graph(l, job, batch)
+    if (!hooks.permitsReading(l, job)) return work.wait(job, 'depth')
+    if (job.stage !== 'judge') return extract(l, job, access, batch)
+    const { subjects, refs, open, forwards, past, all, sensitivity, evidence, dependencies } = await prepareSubjects(l, access, batch)
+    if (!sources.current(l, version)) { work.wait(job, 'permission'); return }
+    const models = store.context.services.readingModels
+    if (!hooks.permitsReading(l, job)) return work.wait(job, 'depth')
+    const request = conversationRequest(l.scope, access.kind, subjects)
+    const count = !model && models ? models.decisionCount(request, job.lane) : batch.size
+    if (count < batch.size) {
+      batch = new Map([...batch].slice(0, count))
+      job = { ...job, ids: [...batch.keys()] }
+    }
+    for (const id of batch.keys()) {
+      for (const ref of dependencies.get(id) ?? []) evidence.quote(ref)
+    }
+    evidence.include(l, version, batch.keys())
+    const result = await decideConversation(models, model, { ...request, items: request.items.slice(0, count) }, {
+      sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane,
+      signal, stillAllowed: phase => evidence.valid(phase), confirmEvidence: phase => evidence.confirmed(phase),
+      retained: id => evidence.retained(id),
+      parts: new DecisionParts(work.db, job, refs),
+      permitsStage: () => hooks.permitsReading(l, job), onStart: call => work.start(job, call),
+    })
+    if (result.status === 'unavailable') {
+      if (result.reason === 'permission' && !excludeMuted(l, job)) await prepare(l, job, access)
+      work.wait(job, result.reason)
+      if (result.reason === 'privacy') hooks.refuse(l, [...batch.values()], sensitivity)
+      return
+    }
+    const now = clock.now().getTime()
+    const renewed = await renewedSubjects(l, job, access, evidence)
+    if (!renewed) return work.wait(job, 'permission')
+    if (!renewed.size) return
+    batch = renewed
+    job = { ...job, ids: [...batch.keys()] }
+    const decisions = new Map(job.ids.map(id => [id, readJudgment(result.answers[id])]))
+    const linked = new Map<Ref, LinkedSignal>()
+    const choices: ChatVerdict[] = []
+    for (const [id, message] of batch) {
+      const answer = decisions.get(id)!
+      const candidate = refs.get(id)?.[answer.same_matter === 'A' ? 0 : answer.same_matter === 'B' ? 1 : -1]
+      const forward = forwards.get(id)
+      if (candidate && forward && candidate.scope === forward.scope) {
+        const action = actionFrom(message, answer, forward.item, forward.peer)
+        const row = action && await forward.apply(attributed(result, action.kind === 'commitment' ? 'commitment' : 'needs_owner').judge, [action])
+        if (row) { linked.set(id, row); continue }
+      }
+      const action = actionFrom(message, answer)
+      if (action && model && sources.current(l, version) && hooks.permitsReading(l, { stage: 'deep' })) {
+        // An embedded host extracts the title only after the versioned judgment.
+        const detail = await embeddedDetail(model, message, {
+          sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, signal,
+        }).catch(() => null)
+        if (detail) {
+          action.summary = detail.summary
+          action.quote = detail.quote
+          action.dueAt = detail.dueAt
+        } else work.wait({ ...job, stage: 'deep', ids: [id] }, 'invalid_response')
+      }
+      if (action) choices.push(action)
+    }
+    if (!evidence.valid()) { work.wait(job, 'permission'); return }
+    store.transaction(() => {
+      const next = work.window(job, now, hooks.intervalMs(l, job))
+      for (const [id, decision] of decisions) {
+        work.accept(job, id, decision, refs.get(id) ?? [], result.judge, result.call, now, next, result.adoption)
+      }
+      for (const row of linked.values()) if (store.links.record(row)) {
+        hooks.linked(l, version, row, now)
+      }
+      const selected = [...batch.values()].filter(m => !linked.has(m.id))
+      projectActions(l, access, selected, open, past, all, choices, result.judge, result.adoption)
+      for (const id of job.ids) {
+        const signal = linked.get(id)?.signal ?? store.chats.atAnchor(l.key, version, id)?.signal
+        if (!signal || signal.kind === 'resolution') continue
+        const kind = signal.kind === 'commitment' ? 'commitment' : 'task'
+        const source = attributed(result, kind === 'commitment' ? 'commitment' : 'needs_owner')
+        work.finding(job, { id, kind, summary: signal.summary, quote: signal.quote, related: null }, now, source.call)
+      }
+      store.chats.finish(l.key, version, job.ids)
+      hooks.resumeChecks(l, version)
+    })
+    hooks.changed?.()
+  }
+
+  function projectActions(l: Lane, access: Access, selected: ChatLine[], open: ChatItem[], past: Map<Ref, ChatLine>,
+    current: Map<Ref, ChatLine>, choices: ChatVerdict[], model: string, adoption?: Adoption) {
+    const { version } = access
+    const signals = accepted(l.scope, version, model, access.kind, selected, [...past.values()], open, choices, undefined, undefined, store.context.packRegistry.allUrgentCategories())
+    const roots = new Map(open.map(i => [i.data.id, i.anchor]))
+    const savedAnchors = new Set<Ref>()
+    const nowMs = clock.now().getTime()
+    for (const s of signals) {
+      if (adoption?.kinds.includes(s.kind === 'commitment' ? 'commitment' : 'needs_owner')) s.model = adoption.judge
+      const source = current.get(s.anchor)!, root = roots.get(s.item) ?? s.anchor
+      const verdictCtx = { allowedActionProtocols: store.context.packRegistry.mergedPolicyDefaults().allowedActionProtocols, now: new Date(nowMs), allowedEvents: new Set<string>([s.anchor]), entities: new Map() }
+      const validated = validateVerdict({ conclusion: s.summary, evidence: { events: [s.anchor], entities: [] } }, verdictCtx)
+      if (!validated.ok) {
+        const degraded = degradeChatTitle(source.text, s.anchor)
+        const recheck = validateVerdict(degraded.verdict, verdictCtx)
+        s.summary = recheck.ok ? degraded.verdict.conclusion : CHAT_FALLBACK_TITLE
+        if (validated.violations.some(v => v.code === 'ungrounded_state')) {
+          s.confidence = 'low'
+          if (s.kind !== 'resolution') s.tier = 'L3'
+        }
+      }
+      const elig = intakeEligibility(source, l.scope, access.kind, current)
+      const tier = s.tier ?? (s.kind === 'resolution' ? 'L0' : 'L2')
+      const confidence = s.confidence ?? 'high'
+      const urgency = s.urgency ?? 'soon'
+      store.funnel.recordObserve({
+        owner: l.scope.owner, project: l.scope.project, stream: l.scope.stream, anchor: s.anchor, kind: s.kind,
+        tier, confidence, urgency, wouldNotify: tier === 'L1' && !l.scope.observeOnly,
+        sensitivity: l.scope.sensitivity, sensitivityBlocked: false,
+        passthrough: !!source.replyTo && roots.has(source.replyTo),
+        summary: s.summary, quote: s.quote, reason: s.reason ?? '', dueAt: s.dueAt,
+        entityKey: chatEntity(s.item), model: s.model, promptVersion: s.promptVersion,
+        occurredAt: s.at, recordedAt: nowMs,
+      })
+      const proofs: Ref[] = []
+      if (source.replyTo && current.has(source.replyTo)) proofs.push(source.replyTo)
+      if (source.thread && access.kind !== 'dm' && !source.own && !source.mentions.includes(l.scope.sessionOwner)) {
+        const own = [...current.values()].find(p => p.own && (p.id === source.thread || p.thread === source.thread) && p.at <= source.at)
+        if (own) proofs.push(own.id)
+      }
+      const saved = { signal: s, root, proofs }
+      const isExtraForAnchor = savedAnchors.has(s.anchor) || (!!store.chats.atAnchor(l.key, version, s.anchor) && root === s.anchor)
+      if (tier === 'L3' || isExtraForAnchor) {
+        if (isExtraForAnchor) {
+          store.funnel.saveExtraChatSignal(l.key, version, s.id, s.item, s.anchor, root, saved)
+        }
+        if (s.kind !== 'resolution') {
+          const sourceKind = elig === 'broadcast' ? 'broadcast' : (elig === 'ambient_mention' || elig === 'unaddressed') ? 'ambient_mention' : 'chat_low_conf'
+          store.funnel.upsertCandidate({
+            owner: l.scope.owner, project: l.scope.project, tier: tier === 'L0' ? 'L3' : tier, sourceKind,
+            stream: l.scope.stream, anchor: s.anchor, entityKey: chatEntity(s.item), sender: source.author,
+            template: null, title: s.summary, quote: s.quote,
+            reason: s.reason ?? (sourceKind === 'broadcast' ? '@所有人 行动项（默认归入 L3 待核）' : '低置信度或同条拆分事项'),
+            confidence, urgency, dueAt: s.dueAt, evidence: [{ kind: 'event', ref: s.anchor }],
+            occurredAt: s.at, updatedAt: nowMs,
+          })
+        }
+        continue
+      }
+      savedAnchors.add(s.anchor)
+      if (l.scope.observeOnly) continue
+      const newRoot = root === s.anchor && !store.chats.atAnchor(l.key, version, root)
+      store.chats.save(l.key, version, saved)
+      if (s.kind === 'resolution') {
+        store.funnel.markCandidateDoneByEntity(l.scope.owner, chatEntity(s.item), nowMs)
+      }
+      if (newRoot) {
+        // Owner rules see a new request in the transaction that records it, before its Watch exists.
+        const created = transition(l.scope, s, source)
+        if (created && created.data.state !== 'done') store.personal.rules.apply(l.scope.owner,
+          ruleItem({ ...created.data, project: l.scope.project, counterparty: { ref: s.peer, name: '' } }), nowMs)
+      }
+      if (newRoot) for (const id of store.links.forwards(root)) {
+        const bridge = store.archive.forAccount(id, l.scope)
+        const other = bridge && sources.lanes().find(o => sameProject(l, o) && o.scope.stream === bridge.stream)
+        if (other) store.links.recheckReplies(id, other.key, version)
+      }
+      hooks.enroll(l, version, saved); roots.set(s.item, root)
+    }
+  }
+
+  // Preferences can change without a new room event. A muted subject must
+  // neither start a call nor remain stuck waiting for a source grant. Muting
+  // a quoted room does not change the subject's own rule.
+  function excludeMuted(l: Lane, job: WorkBatch) {
+    if (!sources.scope(l, job.version)?.muted) return false
+    store.transaction(() => {
+      for (const id of job.ids) {
+        if (work.get(job, id)?.rules === null) work.exclude(job, id, 'muted')
+      }
+    })
+    return true
+  }
+
+  return async (l: Lane, job: WorkBatch) => {
+    if (excludeMuted(l, job)) return
+    try { await readBatch(l, job) }
+    finally { excludeMuted(l, job) }
+  }
+}

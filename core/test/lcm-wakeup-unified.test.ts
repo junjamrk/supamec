@@ -30,7 +30,9 @@ import { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { createHarnessTools } from '../harness/tools.ts'
 import { HookBus } from '../hooks/bus.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
-import { ModelRouter, RouterBudgetPool } from '../model/router.ts'
+import { ModelBudgetError, ModelRouter } from '../model/router.ts'
+import { UsageLedger } from '../model/usage.ts'
+import { randomBytes } from 'node:crypto'
 import { estimateTokens } from '../model/tokens.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../ports.ts'
@@ -859,109 +861,74 @@ test('R6 AgentSpecSyncService: 3-layer discovery, fs.watch + 300ms debounce (no 
   })
 })
 
-test('ModelRouter: Anthropic generateStructured hits /v1/messages + headers, and triage+chief share daily budget with date-rollover reset & runId', async () => {
-  await withTempDir(async (dir) => {
-    const configPath = join(dir, 'providers.json')
-    writeFileSync(
-      configPath,
-      JSON.stringify({
-        version: 1,
-        activeProviderId: 'anthropic',
-        activeModel: 'claude-3-7-sonnet',
-        customProviders: [
-          {
-            id: 'anthropic',
-            kind: 'anthropic',
-            baseUrl: 'https://api.anthropic.com/v1',
-            apiKey: 'sk-ant-test',
-            wireApi: 'anthropic',
-            firstParty: true,
-            defaultModel: 'claude-3-7-sonnet',
-            models: [{ id: 'claude-3-7-sonnet' }],
-            costPerMillionInputTokens: 3,
-            costPerMillionOutputTokens: 15,
-          },
-        ],
-        roleBindings: {
-          triage: { primary: { providerId: 'anthropic', model: 'claude-3-7-sonnet' } },
-          chief: { primary: { providerId: 'anthropic', model: 'claude-3-7-sonnet' } },
-        },
-      }),
-      'utf8',
-    )
-
-    let seenUrl = ''
-    let seenHeaders: Record<string, string> = {}
+test('ModelRouter: Anthropic headers, isolated reading and owner receipts, daily rollover and cross-day runId', async () => {
+  await withTempDir(async dir => {
+    const key = randomBytes(24).toString('hex')
+    const target = { providerId: 'anthropic', model: 'claude-3-7-sonnet' }
+    writeFileSync(join(dir, 'providers.json'), JSON.stringify({
+      version: 1,
+      activeProviderId: target.providerId,
+      activeModel: target.model,
+      customProviders: [{
+        id: target.providerId, kind: 'anthropic', baseUrl: 'https://api.anthropic.com/v1',
+        authCommand: { command: 'supamec-provider-key', args: ['a'.repeat(64)] },
+        wireApi: 'anthropic', firstParty: false, defaultModel: target.model, models: [{ id: target.model }],
+        costPerMillionInputTokens: 3, costPerMillionOutputTokens: 15,
+      }],
+      roleBindings: { triage: { primary: target }, chief: { primary: target } },
+    }))
     let nowMs = Date.UTC(2026, 11, 7, 23, 59, 0)
-
-    const fakeFetch = async (url: string, init: { headers?: Record<string, string>; body?: string }) => {
-      seenUrl = url
-      seenHeaders = init.headers ?? {}
-      return {
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        async json() {
-          return {
-            model: 'claude-3-7-sonnet',
-            usage: { input_tokens: 100, output_tokens: 50 },
-            content: [{ type: 'tool_use', id: 'tu_1', name: 'structured_output', input: { label: 'work' } }],
-          }
-        },
+    const now = () => nowMs
+    const store = new Store(join(dir, 'm3-budget.sqlite'))
+    try {
+      const ledger = new UsageLedger({ db: store.rawDb, owner: 'fixture', now, timeZone: 'UTC' })
+      const transport: typeof fetch = async (url, init) => {
+        assert.equal(String(url), 'https://api.anthropic.com/v1/messages')
+        const headers = new Headers(init?.headers)
+        assert.ok(headers.get('x-api-key') === key)
+        assert.equal(headers.get('anthropic-version'), '2023-06-01')
+        return Response.json({
+          model: target.model,
+          usage: { input_tokens: 100, output_tokens: 50 },
+          content: [{ type: 'tool_use', id: 'tu_1', name: 'structured_output', input: { label: 'work' } }],
+        })
       }
+      const options = { stateDir: dir, transport, now, getUsage: () => ledger, secretFor: () => key, maxDailyCalls: 1 }
+      const triage = new ModelRouter({ ...options, role: 'triage' })
+      const chief = new ModelRouter({ ...options, role: 'chief' })
+      const runId = 'run_m3_1'
+      const request = {
+        purpose: 'decision', promptVersion: 'v1', sensitivity: 'normal', instructions: 'Classify concisely',
+        context: 'Work ticket', schemaName: 'LabelOut', output: z.object({ label: z.string() }), runId,
+      } as const
+      assert.equal((await triage.generateStructured(request)).label, 'work')
+      const reading = triage.budget(runId)
+      assert.equal(reading.day, '2026-12-07')
+      assert.ok(reading.costUsd > 0)
+      assert.equal(reading.run.runId, runId)
+      assert.equal(reading.run.calls, 1)
+      assert.equal(reading.run.tokens, 150)
+      assert.deepEqual(chief.budget(runId, 'reading'), reading)
+      assert.equal(chief.budget(runId).calls, 0)
+      const other = new UsageLedger({ db: store.rawDb, owner: 'other', now, timeZone: 'UTC' })
+      assert.equal(new ModelRouter({ ...options, getUsage: () => other }).budget(runId).calls, 0)
+
+      assert.equal((await chief.generateStructured(request)).label, 'work')
+      await assert.rejects(triage.generateStructured({
+        ...request, usageContext: { origin: 'owner', purpose: 'decision' },
+      }), ModelBudgetError)
+      assert.equal(chief.budget(runId).costUsd, reading.costUsd)
+      nowMs = Date.UTC(2026, 11, 8, 0, 1, 0)
+      const next = chief.budget(runId)
+      assert.equal(next.day, '2026-12-08')
+      assert.equal(next.costUsd, 0)
+      assert.equal(next.calls, 0)
+      assert.equal(next.run.calls, 1)
+      assert.equal((await chief.generateStructured(request)).label, 'work')
+      assert.equal(chief.budget(runId).run.calls, 2)
+    } finally {
+      store.close()
     }
-
-    const budgetPool = new RouterBudgetPool()
-    const triageRouter = new ModelRouter({
-      role: 'triage',
-      stateDir: dir,
-      transport: fakeFetch as unknown as typeof fetch,
-      now: () => nowMs,
-      shareDailyBudget: true,
-      budgetPool,
-      budgetScope: 'test-m3-shared-budget',
-    })
-    const chiefRouter = new ModelRouter({
-      role: 'chief',
-      stateDir: dir,
-      transport: fakeFetch as unknown as typeof fetch,
-      now: () => nowMs,
-      shareDailyBudget: true,
-      budgetPool,
-      budgetScope: 'test-m3-shared-budget',
-    })
-
-    const out = await triageRouter.generateStructured({
-      purpose: 'classify',
-      promptVersion: 'v1',
-      sensitivity: 'normal',
-      instructions: 'Classify concisely',
-      context: 'Work ticket',
-      schemaName: 'LabelOut',
-      output: z.object({ label: z.string() }),
-      runId: 'run_m3_1',
-    })
-    assert.equal(out.label, 'work')
-    assert.equal(seenUrl, 'https://api.anthropic.com/v1/messages')
-    assert.equal(seenHeaders['x-api-key'], 'sk-ant-test')
-    assert.equal(seenHeaders['anthropic-version'], '2023-06-01')
-
-    // Shared budget tracker reflects triage spend inside chief's shared tracker on same UTC day
-    const shared = budgetPool.get('test-m3-shared-budget')
-    assert.equal(new RouterBudgetPool().get('test-m3-shared-budget').snapshot().calls, 0)
-    const snapDay1 = shared.snapshot('run_m3_1')
-    assert.equal(snapDay1.day, '2026-12-07')
-    assert.ok(snapDay1.costUsd > 0)
-    assert.equal(snapDay1.run.runId, 'run_m3_1')
-    assert.equal(snapDay1.run.calls, 1)
-    assert.equal(chiefRouter.budget('run_m3_1').costUsd, snapDay1.costUsd)
-
-    // Roll over to next UTC day -> daily budget spend resets automatically
-    nowMs = Date.UTC(2026, 11, 8, 0, 1, 0)
-    const snapDay2 = chiefRouter.budget('run_m3_1')
-    assert.equal(snapDay2.day, '2026-12-08')
-    assert.equal(snapDay2.costUsd, 0)
-    assert.equal(snapDay2.calls, 0)
   })
 })
 
@@ -971,78 +938,33 @@ test('M6: effort forwarding (ModelRouter + HarnessAgentLoop), maxCostUsd budget 
     try {
       // 1. ModelRouter forwards effort -> Anthropic thinking & OpenAI reasoning_effort
       const seenPayloads: Array<{ url: string; body: Record<string, unknown> }> = []
-      const origAntKey = process.env.ANTHROPIC_API_KEY
-      const origOaiKey = process.env.OPENAI_API_KEY
-      process.env.ANTHROPIC_API_KEY = 'sk-ant-m6'
-      process.env.OPENAI_API_KEY = 'sk-oai-m6'
-      try {
-        const fakeFetch = async (url: string | URL, init?: RequestInit) => {
-          const parsedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-          seenPayloads.push({ url: String(url), body: parsedBody })
-          if (String(url).includes('anthropic')) {
-            return {
-              ok: true,
-              status: 200,
-              headers: { get: () => null },
-              async json() {
-                return {
-                  model: 'claude-3-7-sonnet',
-                  usage: { input_tokens: 100, output_tokens: 40 },
-                  content: [{ type: 'text', text: 'Anthropic reply' }],
-                }
-              },
-            }
-          }
-          return {
-            ok: true,
-            status: 200,
-            headers: { get: () => null },
-            async json() {
-              return {
-                model: 'o3-mini',
-                usage: { prompt_tokens: 100, completion_tokens: 40 },
-                choices: [{ message: { content: 'OpenAI reply', tool_calls: [] } }],
-              }
-            },
-          }
-        }
-
-        const antRouter = new ModelRouter({
-          role: 'chief',
-          stateDir: dir,
-          model: 'claude-3-7-sonnet',
-          transport: fakeFetch as unknown as typeof fetch,
+      const ledger = new UsageLedger({ db: store.rawDb, owner: 'fixture', now: Date.now })
+      const transport: typeof fetch = async (url, init) => {
+        const body = z.record(z.unknown()).parse(JSON.parse(String(init?.body ?? '{}')))
+        seenPayloads.push({ url: String(url), body })
+        return Response.json(String(url).includes('anthropic') ? {
+          model: 'claude-3-7-sonnet', usage: { input_tokens: 100, output_tokens: 40 },
+          content: [{ type: 'text', text: 'Anthropic reply' }],
+        } : {
+          model: 'o3-mini', usage: { input_tokens: 100, output_tokens: 40 },
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'OpenAI reply' }] }],
         })
-        await antRouter.turn({
-          instructions: 'Think carefully',
-          messages: [{ role: 'user', content: 'Hi' }],
-          tools: [],
-          sensitivity: 'normal',
-          effort: 'high',
-        })
-        assert.deepEqual(seenPayloads[0]!.body.thinking, { type: 'enabled', budget_tokens: 16384 })
-
-        const oaiRouter = new ModelRouter({
-          role: 'chief',
-          stateDir: dir,
-          model: 'o3-mini',
-          providerId: 'openai',
-          transport: fakeFetch as unknown as typeof fetch,
-        })
-        await oaiRouter.turn({
-          instructions: 'Think carefully',
-          messages: [{ role: 'user', content: 'Hi' }],
-          tools: [],
-          sensitivity: 'normal',
-          effort: 'max',
-        })
-        assert.deepEqual(seenPayloads[1]!.body.reasoning, { effort: 'high' })
-      } finally {
-        if (origAntKey === undefined) delete process.env.ANTHROPIC_API_KEY
-        else process.env.ANTHROPIC_API_KEY = origAntKey
-        if (origOaiKey === undefined) delete process.env.OPENAI_API_KEY
-        else process.env.OPENAI_API_KEY = origOaiKey
       }
+      const key = randomBytes(24).toString('hex')
+      const modelRouter = new ModelRouter({
+        role: 'chief', stateDir: dir, transport, getUsage: () => ledger, secretFor: () => key,
+        customProviders: ['anthropic', 'openai'].map(id => ({
+          id, authCommand: { command: 'supamec-provider-key', args: ['a'.repeat(64)] },
+        })),
+      })
+      const request: ChatTurnRequest = {
+        instructions: 'Think carefully', messages: [{ role: 'user', content: 'Hi' }], tools: [], sensitivity: 'normal',
+      }
+      await modelRouter.turn({ ...request, model: 'anthropic:claude-3-7-sonnet', effort: 'high' })
+      assert.deepEqual(seenPayloads[0]!.body.thinking, { type: 'enabled', budget_tokens: 16384 })
+      await modelRouter.turn({ ...request, model: 'openai:o3-mini', effort: 'max' })
+      assert.deepEqual(seenPayloads[1]!.body.reasoning, { effort: 'high' })
+      assert.equal(modelRouter.budget().tokens, 280)
 
       // 2. HarnessEngine passes effort, budget.maxCostUsd, and triageModel into loop & LCM
       const seenEfforts: Array<string | undefined> = []

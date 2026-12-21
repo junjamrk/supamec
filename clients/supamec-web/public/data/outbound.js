@@ -1,82 +1,111 @@
-/**
- * Sending a reply goes through Core's outbound gate: create a draft intent (`POST /api/drafts`),
- * which evaluates red lines and the owner's autonomy level, then approve that exact revision
- * (`POST /api/intents/{key}/approve`). Target, audience and provenance are derived the same way as
- * the Mac client (DeskProjection.outboundMetadata). Only `send` and `reply` ops are ever built:
- * the web client never marks messages read or reacts.
- */
+import { t } from '../i18n.js'
 
-const GRANT_VERSION = 'supamec-web-v1'
-
-const refParts = ref => {
-  const parts = typeof ref === 'string' ? ref.split('/') : []
-  if (parts.length !== 4 || !parts[0].startsWith('ref:') || parts[0].length <= 4 || !parts[1] || !parts[3] || parts.some(p => /\s/.test(p))) return null
-  return { platform: parts[0].slice(4), tenant: parts[1], kind: parts[2], nativeId: parts[3] }
+const redLineLabels = {
+  first_contact: 'delivery_first', commitment: 'delivery_commitment', sensitive_disclosure: 'delivery_sensitive',
+  large_audience: 'delivery_group', mention_all: 'delivery_all', external_members: 'delivery_external',
+  business_write: 'scenario_write_warning', git_push_or_mr: 'desk_reply_git',
 }
-const isRef = (ref, kind) => refParts(ref)?.kind === kind
+export const replyWarnings = codes => codes.map(code => ({
+  code, reason: t(Object.hasOwn(redLineLabels, code) ? redLineLabels[code] : 'delivery_check'),
+}))
+const nonempty = value => typeof value === 'string' && value.trim().length > 0
+const singleStream = (streams, target) => Array.isArray(streams) && streams.length === 1 && streams[0] === target
 
-function participantRef(raw, platform, tenant) {
-  const name = String(raw ?? '').trim()
-  if (!name) return null
-  if (isRef(name, 'participant')) return name
-  return `ref:${platform}/${tenant}/participant/${encodeURIComponent(name)}`
+// ChatWorker verifies chat availability when projecting the ledger. Only business
+// observations have the separate freshness clock.
+function currentMember(item) {
+  return item.freshness == null || item.freshness === 'FRESH' ||
+    (item.systemOfRecord === 'chat' && item.freshness === 'UNVERIFIED')
 }
 
-/** Everything `POST /api/drafts` needs for a reply on this episode, or an error message. */
-export function outboundRequest(ep, text) {
-  const primary = ep.members[0]
-  if (!primary) return { error: 'empty episode' }
-  const target = [primary.entityKey, ...primary.streams, ...Object.keys(primary.sourceNames)].find(r => isRef(r, 'conversation'))
-  if (!target) return { error: 'no_conversation' }
-  const { platform, tenant } = refParts(target)
-  const messageRef = [...primary.history].reverse().flatMap(h => h.evidence ?? []).map(e => e.ref).find(r => isRef(r, 'message'))
-    ?? primary.evidence.map(e => e.ref).find(r => isRef(r, 'message'))
-  const participants = Object.keys(primary.sourceNames).filter(r => isRef(r, 'participant') && r !== primary.owner)
-  const audience = new Set(participants)
-  if (primary.waitingFor) audience.add(participantRef(primary.waitingFor, platform, tenant))
-  if (!audience.size) audience.add(participantRef(ep.person || primary.id, platform, tenant))
-  audience.delete(null)
-  const provenance = []
-  const seen = new Set()
-  for (const m of ep.members) {
-    for (const ref of [m.entityKey, ...m.streams].filter(Boolean)) {
-      const kind = isRef(ref, 'conversation') ? 'conversation' : 'entity'
-      if (seen.has(kind + ref)) continue
-      seen.add(kind + ref)
-      provenance.push({ kind, ref, sensitivity: 'unknown' })
+function destination(ep, session) {
+  if (!session || session.id !== ep.roomId || !nonempty(session.owner) || !nonempty(session.title) ||
+    !['person', 'group'].includes(session.kind) ||
+    session.remote || session.canDeliver !== true || session.level === 'observe' || session.sessionLevel === 0 ||
+    !singleStream(session.streams, ep.originStream) || !Array.isArray(session.episodeIds)) return
+  const replies = session.obligationReplies ?? []
+  if (!Array.isArray(replies) || !replies.every(row => nonempty(row?.id))) return
+  const submitted = new Set(replies.map(row => row.id))
+  if (!ep.members.every(m => m.owner === session.owner &&
+    session.episodeIds.includes(m.id) && !submitted.has(m.id))) return
+  return JSON.stringify([session.id, session.owner, session.kind, session.streams[0], session.title,
+    session.sourceId ?? session.source?.id, session.level, session.updatedAt, session.episodeIds])
+}
+
+export function outboundRequest(ep, data, room) {
+  if (data?.connection?.mode !== 'local' || data.can?.send !== true || data.can.sessions !== true ||
+    !data.workspace?.sessionsAvailable || data.meta?.frozen !== false || data.meta.stopUnknown ||
+    ep?.status !== 'pending' || ep.staleReason || !nonempty(ep.roomId) || !nonempty(ep.originStream) ||
+    !/^ref:[^/\s]+\/[^/\s]+\/conversation\/[^/\s]+$/u.test(ep.originStream)) return
+  const members = ep.members
+  if (!Array.isArray(members) || !members.length || members.length > 100 || ep.primaryId !== members[0]?.id ||
+    !members.every(m => m?.state === 'pending_me' && !m.staleReason && currentMember(m) &&
+      nonempty(m.id) && m.id.length <= 512 && nonempty(m.actionVersion) && m.actionVersion.length <= 2048 &&
+      singleStream(m.streams, ep.originStream) && (!m.entityKey?.includes('/conversation/') || m.entityKey === ep.originStream)) ||
+    new Set(members.map(m => m.id)).size !== members.length ||
+    (ep.memberIds && (ep.memberIds.length !== members.length || members.some((m, i) => ep.memberIds[i] !== m.id)))) return
+  const matches = data.workspace.sessions.filter(s => s.id === ep.roomId ||
+    (['person', 'group'].includes(s.kind) && s.streams?.includes(ep.originStream)))
+  if (matches.length !== 1) return
+  const session = matches[0]
+  if (ep.targetLabel && ep.targetLabel.replace(/^(?:拟发往|发送至|To)\s*·\s*/, '') !== session.title) return
+  const target = destination(ep, session)
+  if (!target || (room && (room.delivery || !nonempty(room.replyRevision) || destination(ep, room) !== target ||
+    (room.replySession && destination(ep, room.replySession) !== target)))) return
+  const obligations = members.map(({ id, actionVersion }) => ({ id, actionVersion }))
+  const knowledgeRevisions = ep.knowledgeRef ? [ep.knowledgeRef.id + '@' + ep.knowledgeRef.revision] : undefined
+  const version = JSON.stringify([target, obligations, knowledgeRevisions, ep.id, ep.draftVersion, ep.ownership, ep.contextRev,
+    ep.targetLabel, ep.project, members.map(m => [m.entityKey, m.waitingFor]), ep.customDraft ?? ep.draftParts?.map(p => p.text).join('')])
+  return { sessionId: session.id, recipient: session.title, target, obligations, knowledgeRevisions, version }
+}
+
+export async function sendReply(core, data, { episodeId, text, replyRevision, isCurrent }, confirmRedLines) {
+  const episode = () => data.episodes.find(e => e.id === episodeId)
+  const ep = episode()
+  const request = outboundRequest(ep, data)
+  if (!request || !nonempty(text) || text.length > 4000) return { ok: false, error: 'conv_blocked' }
+  const current = () => outboundRequest(episode(), data)?.version === request.version && (!isCurrent || isCurrent())
+  const path = '/api/sessions/' + encodeURIComponent(request.sessionId)
+  const changed = { ok: false, error: 'desk_action_changed' }
+  const blocked = { ok: false, error: 'desk_reply_room_card' }
+  const detail = await core.get(path)
+  if (!current() || destination(ep, detail?.session) !== request.target) return changed
+  if (detail.delivery) return blocked
+  if (!nonempty(detail.replyRevision) || (replyRevision != null && replyRevision !== detail.replyRevision)) return changed
+  const draft = await core.post(path + '/deliveries', {
+    requestId: crypto.randomUUID(), text, replyRevision: detail.replyRevision, obligations: request.obligations,
+    ...(request.knowledgeRevisions && { knowledgeRevisions: request.knowledgeRevisions }),
+  })
+  if (draft?.state !== 'draft' || !['ask', 'draft'].includes(draft.level) || draft.undo || draft.channel || draft.messageId ||
+    !nonempty(draft.id) || draft.id === '.' || draft.id === '..' || !Number.isSafeInteger(draft.version) || draft.version < 1) {
+    return { ...draft, ok: false }
+  }
+  const { id, version, redLines } = draft
+  const decide = (decision, acknowledgedRedLines = false) =>
+    core.post(path + '/deliveries/' + encodeURIComponent(id) + '/decision', { decision, version, acknowledgedRedLines })
+  if (!current()) return changed
+  if (draft.text !== text || !Array.isArray(redLines) || !redLines.every(nonempty)) {
+    await decide('reject')
+    return changed
+  }
+  if (redLines.length) {
+    const confirmed = await confirmRedLines(replyWarnings(redLines), { recipient: request.recipient, text })
+    if (!current()) return changed
+    if (confirmed !== true) {
+      const result = await decide('reject')
+      const cancelled = result?.id === id && result.version === version && result.state === 'denied'
+      return { ...result, ok: false, cancelled, idempotencyKey: id }
     }
   }
-  const knowledgeRevisions = ep.knowledgeRef ? [`${ep.knowledgeRef.id}@${ep.knowledgeRef.revision}`] : []
-  return {
-    body: {
-      project: ep.project || 'default', sourceRef: primary.id, target, targetKind: participants.length > 1 ? 'group' : 'dm',
-      op: messageRef ? { kind: 'reply', text, target: messageRef } : { kind: 'send', text },
-      knowledgeRevisions, audience: [...audience].sort(), grantVersion: GRANT_VERSION, provenance,
-      actionKind: 'message', contextScopeKey: target, contextRev: ep.contextRev ?? 1,
-    },
+  const latest = await core.get(path)
+  if (!current() || destination(ep, latest?.session) !== request.target) return changed
+  if (latest.delivery || latest.replyRevision !== detail.replyRevision ||
+    latest.messages?.at(-1)?.id !== detail.messages?.at(-1)?.id) {
+    await decide('reject')
+    return latest.delivery ? blocked : changed
   }
-}
-
-/**
- * Drafts and, unless Core needs the owner to confirm red lines, approves. `confirmRedLines` is asked
- * with the hits and must return true for the send to go on.
- */
-export async function sendReply(core, ep, text, confirmRedLines) {
-  const request = outboundRequest(ep, text)
-  if (request.error) return { ok: false, error: request.error }
-  const draft = await core.post('/api/drafts', request.body)
-  const key = draft.intent.idempotencyKey
-  const redLines = draft.redLines ?? []
-  if (redLines.length && !(await confirmRedLines(redLines))) {
-    await core.post(`/api/intents/${encodeURIComponent(key)}/cancel`, {}).catch(() => undefined)
-    return { ok: false, cancelled: true, idempotencyKey: key }
-  }
-  if (draft.autonomy === 'auto_undo' || draft.autonomy === 'silent_auto') {
-    return { ok: true, idempotencyKey: key, state: draft.intent.state, autonomy: draft.autonomy }
-  }
-  const outcome = await core.post(`/api/intents/${encodeURIComponent(key)}/approve`, {
-    draftRevision: draft.intent.draftRevision, knowledgeRevisions: request.body.knowledgeRevisions, audience: request.body.audience,
-    grantVersion: GRANT_VERSION, expectedContextRev: request.body.contextRev, acknowledgedRedLines: redLines.length > 0,
-  })
-  return { ok: outcome.state !== 'denied', idempotencyKey: key, state: outcome.state, receipt: outcome.receipt ?? null, deeplink: outcome.deeplink ?? null }
+  const result = await decide('approve', redLines.length > 0)
+  const ok = result?.id === id && result.version === version && result.text === text && result.state === 'confirmed' &&
+    result.evidence === 'read_back' && nonempty(result.receipt)
+  return { ...result, ok, idempotencyKey: id }
 }

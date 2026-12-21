@@ -8,9 +8,21 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "learning"], query: CoreAPI.query(["limit": limit]))
   }
 
+  /// Owner learning activity, newest first. Times are Unix milliseconds.
+  /// `GET /api/learning/feed`
+  public static func getLearningFeed(limit: Int? = nil, cursor: String? = nil) -> CoreRequest<GetLearningFeedResponse> {
+    CoreRequest(method: .get, path: ["api", "learning", "feed"], query: CoreAPI.query(["limit": limit, "cursor": cursor]))
+  }
+
   /// Undoes one published generation of learned artifacts.
   /// `POST /api/learning/generations/{generationId}/rollback`
   public static func rollbackLearningGeneration(generationId: String, _ body: RollbackLearningGenerationBody) -> CoreRequest<RollbackLearningGenerationResponse> {
     CoreRequest(method: .post, path: ["api", "learning", "generations", generationId, "rollback"], body: body)
+  }
+
+  /// Undo one unchanged learning activity, including the whole publication for a replayed skill.
+  /// `POST /api/learning/feed/{id}/undo`
+  public static func undoLearningFeedItem(id: String) -> CoreRequest<UndoLearningFeedItemResponse> {
+    CoreRequest(method: .post, path: ["api", "learning", "feed", id, "undo"])
   }
 }

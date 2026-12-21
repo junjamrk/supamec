@@ -5,7 +5,7 @@ import {
 import type { GenerationRecord } from './generations.ts'
 
 /**
- * GBrain page shape for learned knowledge: the compiled truth of a topic on top, an
+ * Learned knowledge has the compiled truth of a topic on top, an
  * append-only timeline of the generations that produced it below. The page is a view;
  * the ledger stays the source of truth, so a page can always be rebuilt.
  */
@@ -37,7 +37,7 @@ export function renderLearningTopicPage(input: {
   generations?: readonly GenerationRecord[]
   nowIso?: string
 }): LearningTopicPage {
-  const active = input.artifacts.filter(artifact => artifact.status === 'active')
+  const active = input.artifacts.filter(artifact => artifact.status === 'active' && artifact.audience === input.audience)
   const bullets: string[] = []
   const preferences: string[] = []
   const rules: string[] = []

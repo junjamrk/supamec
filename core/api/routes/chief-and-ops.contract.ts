@@ -1,7 +1,12 @@
+import { unavailableReason } from '../../reading/policy.ts'
+import { usageQuery, usageReport } from '../../model/usage.ts'
+import { scenarioTrust } from '../../extensions/scenario-manifest.ts'
 import { z } from 'zod'
 import { UNVERIFIED_BADGE } from '../../contract/degrade.ts'
 import { rejectionCodes, verdictShapeSchema } from '../../contract/verdict.ts'
 import { LOGICAL_MODEL_ROLES } from '../../model/router/types.ts'
+import { automationFailureSchema, automationPlanSchema, automationResultSchema } from '../../proactivity/automation-plan.ts'
+import { averageUsageSchema, runUsageSchema } from '../../proactivity/routine-usage.ts'
 import { UNIFIED_LOOP_STATES } from '../../proactivity/loop-ledger/records.ts'
 import { defineRoute, sseEvents } from '../contract.ts'
 import { provenanceSchema } from '../context.ts'
@@ -20,7 +25,7 @@ const strings = z.array(z.string())
 
 export const pluginStatusSchema = z.object({
   id: z.string(), name: z.string(), version: z.string(), kind: z.string(), enabled: z.boolean(), loaded: z.boolean(),
-  trust: z.enum(['trusted', 'untrusted']), permissions: strings.readonly(), sourceDir: z.string(),
+  trust: scenarioTrust, permissions: strings.readonly(), sourceDir: z.string(),
   mcpServerId: z.string().optional(), error: z.string().optional(),
   origin: z.literal('builtin').optional().describe('Set on built-in scenario packs, which are listed when no dynamic plugin is loaded.'),
 })
@@ -185,6 +190,7 @@ export const voiceIngestResultSchema = z.object({
     entityKeys: strings,
   })),
   summaryMarkdown: z.string(),
+  waiting: unavailableReason.optional(),
 })
 
 const voiceCalibration = z.unknown().optional().describe('Calibration data the voice pack attached to the finalized meeting, if any.')
@@ -353,6 +359,7 @@ export const askChief = defineRoute({
   query: z.object({ stream: z.enum(['1']).optional() }),
   body: z.object({
     question: z.string().trim().min(1).max(4000),
+    mainConversation: z.boolean().optional(),
     sensitivity: z.enum(['normal', 'l4', 'unknown']).optional(),
     requestId: sessionId.optional(), request_id: sessionId.optional(),
     sessionId: sessionId.optional(), session_id: sessionId.optional(),
@@ -393,27 +400,41 @@ export const abortChiefSession = defineRoute({
 
 // Routines
 
+export { automationPlanSchema, automationResultSchema }
+
 export const routineSchema = z.object({
+  averageUsage: averageUsageSchema.optional(),
+  readingWait: z.string().optional(),
   routineId: z.string(), owner: z.string(), agentSpecId: z.string().nullable(),
-  kind: z.enum(['cron', 'event', 'watch_diff', 'sla_due', 'daily_checkin']), title: z.string(), scheduleExpr: z.string().nullable(),
+  kind: routineCreateRequest.shape.kind, title: z.string(), scheduleExpr: z.string().nullable(),
   match: z.record(z.unknown()).nullable(), state: z.enum(['active', 'paused', 'parked']),
+  plan: automationPlanSchema.optional().describe('Present for automations. Extension triggers may have no plan.'),
   calibrationStartedAt: timestamp.nullable(), calibrationPositive: z.number().int(), calibrationTotal: z.number().int(),
   lastRunAt: timestamp.nullable(), lastOccurrenceKey: z.string().nullable(), lastBaselineHash: z.string().nullable(),
   lastFailureAt: timestamp.nullable(), createdAt: timestamp, updatedAt: timestamp,
 })
 
 const routineParams = z.object({ routineId: z.string().min(1) })
-const routineRun = {
-  triggered_at: timestamp, result: z.unknown().optional().describe('What the routine executor returned.'),
+const runFields = {
+  usage: runUsageSchema.optional(),
+  readingWait: z.string().optional(),
+  owner: z.string(), routineId: z.string(), occurrenceKey: z.string(), startedAt: timestamp,
 }
+export const automationRunSchema = z.discriminatedUnion('state', [
+  z.object({ ...runFields, state: z.literal('running') }).strict(),
+  automationResultSchema.extend({ ...runFields, finishedAt: timestamp }),
+  automationFailureSchema.extend({ ...runFields, finishedAt: timestamp }),
+  z.object({ ...runFields, state: z.literal('waiting'), finishedAt: timestamp, readingWait: z.string() }).strict(),
+])
 
 export const listRoutines = defineRoute({
-  method: 'GET', path: '/api/routines', summary: 'The owner\'s routines.',
+  method: 'GET', path: '/api/routines', summary: 'Lists routines owned by the caller.',
+  query: z.object({ by: z.string().min(1).optional().describe('Exact agent spec ID.') }).strict(),
   response: z.object({ items: z.array(routineSchema) }),
 })
 
 export const createRoutine = defineRoute({
-  method: 'POST', path: '/api/routines', summary: 'Creates a routine, optionally bound to one of the owner\'s agent specs. Owner token only.',
+  method: 'POST', path: '/api/routines', summary: 'Creates an automation for an enabled assistant or chief.',
   body: routineCreateRequest, response: z.object({ routine: routineSchema }),
 })
 
@@ -424,24 +445,27 @@ export const getRoutine = defineRoute({
 
 export const updateRoutine = defineRoute({
   method: 'PATCH', path: '/api/routines/{routineId}',
-  summary: 'Updates, pauses, resumes or parks a routine; `run_now` triggers it like the run route. Owner token only.',
-  params: routineParams, body: routinePatchRequest,
-  response: z.object({
-    routine: routineSchema.nullable(),
-    triggered_at: routineRun.triggered_at.optional().describe('Present when action is run_now.'),
-    result: routineRun.result,
-  }),
+  summary: 'Updates a routine. Plan edits replace the full plan and preserve its origin.',
+  params: routineParams, body: routinePatchRequest, response: z.object({ routine: routineSchema }),
 })
 
 export const deleteRoutine = defineRoute({
-  method: 'DELETE', path: '/api/routines/{routineId}', summary: 'Deletes a routine. Owner token only.',
-  params: routineParams, response: z.object({ deleted: z.literal(true), routine_id: z.string() }),
+  method: 'DELETE', path: '/api/routines/{routineId}', summary: 'Deletes an owner-created automation.',
+  params: routineParams, response: z.object({ deleted: z.literal(true), routineId: z.string() }),
+})
+
+export const listRoutineRuns = defineRoute({
+  method: 'GET', path: '/api/routines/{routineId}/runs', summary: 'The latest 50 runs, newest first.',
+  params: routineParams, response: z.object({ items: z.array(automationRunSchema) }),
 })
 
 export const runRoutine = defineRoute({
   method: 'POST', path: '/api/routines/{routineId}/run',
-  summary: 'Triggers a routine now. Responds 500 with the routine when the executor fails, 503 when none is configured. Owner token only.',
-  params: routineParams, response: z.object({ routine: routineSchema.nullable(), ...routineRun }),
+  summary: 'Runs a routine now. Failed or interrupted executions return an error.',
+  params: routineParams, body: z.object({}).strict(),
+  response: z.object({ routine: routineSchema, triggered_at: timestamp, result: z.object({
+    state: z.enum(['completed','idle','waiting']), result: z.string(),
+  }).strict() }),
 })
 
 // Policy
@@ -464,10 +488,15 @@ export const grantPolicyElevation = defineRoute({
 
 // Models
 
+export const listModelUsage = defineRoute({
+  method: 'GET', path: '/api/models/usage', summary: 'Model attempts, measured or estimated tokens, and totals for the current owner.',
+  query: usageQuery, response: usageReport,
+})
+
 export const modelProviderStatusSchema = z.object({
-  id: z.string(), kind: z.enum(['openai', 'openai-compatible', 'anthropic']), enabled: z.boolean(), baseUrl: z.string(),
+  id: z.string(), name: z.string().optional(), kind: z.enum(['openai', 'openai-compatible', 'anthropic']), enabled: z.boolean(), baseUrl: z.string(),
   wireApi: z.enum(['responses', 'chat', 'anthropic']), defaultModel: z.string().nullable(), models: strings, firstParty: z.boolean(),
-  hasAuth: z.boolean().describe('An API key, key variable or auth command is configured.'),
+  hasAuth: z.boolean().describe('A credential is available through the configured keychain or environment.'),
 })
 
 export const listModelProviders = defineRoute({

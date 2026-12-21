@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -611,7 +611,7 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
       'Behavioral contrast matrix must flag Probe 3 regression',
     )
 
-    // 3b. End-to-end Nightly Dream (L2_nightly) rescues the struggling cluster via Harness² and registers into probation
+    // 3b. End-to-end Nightly Dream (L2_nightly) rescues the struggling cluster via Harness² as a SQL draft
     const evo = new EvolutionService({
       db: store.rawDb,
       owner: OWNER,
@@ -642,13 +642,15 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
     assert.ok(composeCalls >= 2, 'Nightly Dream must execute HARNESS2_COMPOSE')
     assert.ok(probeCalls >= 8)
 
-    const candFile = join(skillsDir, 'candidates', 'audit-canary-rollout', 'SKILL.md')
-    assert.equal(existsSync(candFile), true, 'Struggling trajectory cluster must be rescued into a composed SKILL.md candidate')
-    const writtenMd = readFileSync(candFile, 'utf8')
+    const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:audit-canary-rollout' })
+    assert.equal(draft?.status, 'open')
+    assert.equal(draft.payload.state, 'proposed')
+    const writtenMd = String(draft.payload.skillMarkdown)
     assert.ok(writtenMd.includes('MARKER_GUARDRAIL_PROBE_1'))
     assert.ok(writtenMd.includes('MARKER_ROUTING_PROBE_2'))
 
-    const probationRule = evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).find((r) => r.skillSlug === 'audit-canary-rollout')
-    assert.equal(probationRule?.status, 'probation')
+    assert.equal(existsSync(join(skillsDir, 'candidates', 'audit-canary-rollout', 'SKILL.md')), false)
+    assert.equal(existsSync(join(skillsDir, 'audit-canary-rollout', 'SKILL.md')), false)
+    assert.equal(evo.listRules(OWNER, { sourceKind: 'skill_candidate' }).length, 0)
   })
 })

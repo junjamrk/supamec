@@ -17,6 +17,7 @@ import {
   type ProviderCeiling,
   type WorkspaceMode,
 } from '../schema.ts'
+import { SpecRevisions } from './spec-revisions.ts'
 import {
   parseJsonSafe,
   parseStringArray,
@@ -38,10 +39,12 @@ export interface AllocateBudgetSliceResult {
 
 export class RunsAndSpecsStore {
   private readonly db: DatabaseSync
+  readonly specRevisions: SpecRevisions
   private budgetRemainingColCached?: boolean
 
   constructor(db: DatabaseSync) {
     this.db = db
+    this.specRevisions = new SpecRevisions(db)
   }
 
   private hasBudgetRemainingCol(): boolean {
@@ -268,6 +271,14 @@ export class RunsAndSpecsStore {
   // ---- Agent Specs ----
 
   upsertAgentSpec(input: UpsertAgentSpecInput): AgentSpec {
+    return withSavepoint(this.db, () => {
+      const spec = this.writeAgentSpec(input)
+      this.specRevisions.record(spec)
+      return spec
+    })
+  }
+
+  private writeAgentSpec(input: UpsertAgentSpecInput): AgentSpec {
     const now = input.nowMs ?? Date.now()
     const specId = input.specId?.trim() || `spec_${randomUUID()}`
     const model = input.model ?? ''
@@ -276,17 +287,16 @@ export class RunsAndSpecsStore {
     const toolsJson = JSON.stringify(input.tools ?? [])
 
     const existing = this.getAgentSpec(specId, { includeDeleted: true })
+    if (existing && existing.owner !== input.owner) throw new Error('AgentSpec belongs to another owner')
     const createdAt = existing?.createdAt ?? now
 
     const avatar = input.avatar !== undefined ? input.avatar : (existing?.avatar ?? null)
     const description = input.description !== undefined ? input.description : (existing?.description ?? null)
-    const command = input.command !== undefined ? input.command : (existing?.command ?? null)
-    const argsJson =
-      input.args !== undefined
-        ? JSON.stringify(input.args)
-        : existing?.args !== undefined
-          ? JSON.stringify(existing.args)
-          : null
+    // Overrides belong to one program. An unrelated patch preserves them within that program only.
+    const sameRuntime = existing?.runtimeId === input.runtimeId
+    const command = input.command !== undefined ? input.command : sameRuntime ? existing.command ?? null : null
+    const sameLaunch = sameRuntime && (existing.command ?? null) === command
+    const argsJson = JSON.stringify(input.args ?? (sameLaunch ? existing.args : undefined) ?? [])
     const workspaceMode = input.workspaceMode ?? existing?.workspaceMode ?? 'inherit'
     const defaultCwd = input.defaultCwd !== undefined ? input.defaultCwd : (existing?.defaultCwd ?? null)
     const workspacePermission = input.workspacePermission ?? existing?.workspacePermission ?? 'ask'

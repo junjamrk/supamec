@@ -1,3 +1,4 @@
+import { isScopedPage } from '../scope.ts'
 import { existsSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import type { KbSessionCommitRecord } from '../../storage/knowledge-journal.ts'
@@ -9,9 +10,9 @@ import type {
   TaskBriefCitation,
   TaskBriefResult,
 } from '../dual-brain-pages.ts'
-import type { GBrainIndexAdapter, KBSearchHit } from '../gbrain-adapter.ts'
+import type { PageSearch, KBSearchHit } from '../page-search.ts'
 import type { PageIndex, PageIndexGrepHit } from './page-index.ts'
-import type { PeopleIndex } from '../people-index.ts'
+import type { PeopleDirectory } from '../../pack-ports.ts'
 import {
   allowedBrainsForCaller,
   canAccessBrainSensitivity,
@@ -23,7 +24,7 @@ import {
 export interface DualBrainSearchHost {
   init(): Promise<void>
   flushBrainWrites(brain?: BrainKind): Promise<void>
-  adapterFor(brain: BrainKind): GBrainIndexAdapter
+  adapterFor(brain: BrainKind): PageSearch
   pageIndexFor(brain: BrainKind): PageIndex
   readPage(brain: BrainKind, rawSlug: string, caller?: BrainCallerKind): ParsedDualZonePage | null
   getSessionCommits(
@@ -31,7 +32,7 @@ export interface DualBrainSearchHost {
     opts?: { sessionId?: string, brain?: BrainKind, limit?: number },
   ): KbSessionCommitRecord[]
   anchors?: AnchorIndex
-  people?: PeopleIndex
+  people?: PeopleDirectory
 }
 
 async function searchDualBrainFlow(
@@ -115,7 +116,9 @@ async function searchDualBrainFlow(
     }),
   )
 
-  const merged = perBrainHits.flat()
+  const merged = perBrainHits.flat().filter(hit => !hit.slug.startsWith('people/') || (
+    !isExternal && host.people?.ownsPage(hit.slug) && input.appliesTo?.some(scope =>
+      host.people?.pageScope(scope) === hit.frontmatter?.applies_to)))
   merged.sort((a, b) =>
     b.score - a.score
     || b.updatedAt - a.updatedAt
@@ -150,6 +153,7 @@ async function briefDualBrainFlow(
 
   const { brainsQueried, hits } = await searchDualBrainFlow(host, {
     query: task,
+    appliesTo: opts.sessionId ? [opts.sessionId] : undefined,
     limit,
     caller,
     maxSensitivity,
@@ -163,6 +167,7 @@ async function briefDualBrainFlow(
   const matchedPeople: Array<{ openId: string, canonicalName: string, vipWeight: number }> = []
 
   for (const hit of hits) {
+    if (hit.slug.startsWith('people/') && !host.people?.ownsPage(hit.slug, opts.owner)) continue
     const fullPage = host.readPage(hit.brain, hit.slug, caller)
     const sectionContent = fullPage?.compiledTruth || hit.compiledTruth
     const citation: TaskBriefCitation = {
@@ -199,7 +204,7 @@ async function briefDualBrainFlow(
   }
 
   if (host.people && opts.owner && caller !== 'external') {
-    for (const person of host.people.scanQuery(opts.owner, task)) {
+    for (const person of host.people.scanQuery(opts.owner, task, undefined, opts.sessionId ? [opts.sessionId] : [])) {
       matchedPeople.push({ openId: person.openId, canonicalName: person.canonicalName, vipWeight: person.vipWeight })
     }
   }
@@ -242,7 +247,7 @@ function collectMarkdownSlugs(dir: string): string[] {
       if (entry.name.startsWith('.') || entry.name === 'index') continue
       const full = join(current, entry.name)
       if (entry.isDirectory()) {
-        walk(full)
+        if (!isScopedPage(relative(dir, full))) walk(full)
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
         const rel = relative(dir, full).replace(/\\/g, '/')
         if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md') continue
@@ -276,6 +281,7 @@ export class MemoryDirectory {
     const external = scope.caller === 'external'
     if (!allowedBrainsForCaller(scope.maxSensitivity, external).includes(brain)) return null
     const page = this.host.readPage(brain, slug, scope.caller)
+    if (page?.slug.startsWith('people/') && (external || !this.host.people?.ownsPage(page.slug))) return null
     return page && canAccessBrainSensitivity(page.sensitivity, scope.maxSensitivity, external) ? page : null
   }
 

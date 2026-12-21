@@ -29,7 +29,7 @@ export async function aggregateSseResponsesBody(response: Response): Promise<unk
   let model = 'unknown'
   let outputText = ''
   let completed: Record<string, unknown> | null = null
-  let usage: Record<string, unknown> = { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+  let usage: Record<string, unknown> | undefined
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line.startsWith('data:')) continue
@@ -46,13 +46,14 @@ export async function aggregateSseResponsesBody(response: Response): Promise<unk
       else if (type === 'response.completed' && resp && Array.isArray(resp.output)) completed = resp
     } catch { /* ignore malformed SSE comments/chunks */ }
   }
-  return completed ?? {
+  if (completed) return { ...completed, ...(usage && { usage }) }
+  return {
     id: responseId,
     object: 'response',
     model,
     status: 'completed',
     output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: outputText }] }],
-    usage,
+    ...(usage && { usage }),
   }
 }
 
@@ -139,6 +140,8 @@ export async function *iterateSseFrames(body: ReadableStream<Uint8Array>): Async
       }
     }
   } finally {
+    // Returning from the async iterator early must also stop the producer.
+    void reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
 }
@@ -171,7 +174,12 @@ function parseUsageRecord(raw: unknown): ChatTurnUsage | null {
 export async function *parseSseStream(
   response: Response,
   format: SseStreamFormat = 'auto',
+  onUsage?: (raw: unknown) => void,
 ): AsyncIterable<ParsedSseStreamEvent> {
+  const report = (raw: unknown) => {
+    onUsage?.(raw)
+    return parseUsageRecord(raw)
+  }
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
   const isEventStream = contentType.includes('text/event-stream')
   if (!isEventStream || !response.body) {
@@ -213,7 +221,7 @@ export async function *parseSseStream(
           }
         }
       }
-      usage = parseUsageRecord(payload.usage) ?? usage
+      usage = report(payload.usage) ?? usage
     } else if (Array.isArray(payload.choices)) {
       const first = (payload.choices[0] && typeof payload.choices[0] === 'object' ? payload.choices[0] : {}) as Record<string, unknown>
       const msg = (first.message && typeof first.message === 'object' ? first.message : {}) as Record<string, unknown>
@@ -233,7 +241,7 @@ export async function *parseSseStream(
           })
         }
       }
-      usage = parseUsageRecord(payload.usage) ?? usage
+      usage = report(payload.usage) ?? usage
     } else if (Array.isArray(payload.content)) {
       for (const rawBlock of payload.content) {
         if (!rawBlock || typeof rawBlock !== 'object') continue
@@ -251,7 +259,7 @@ export async function *parseSseStream(
           }
         }
       }
-      usage = parseUsageRecord(payload.usage) ?? usage
+      usage = report(payload.usage) ?? usage
     }
 
     if (reasoning) yield { type: 'reasoning_delta', delta: reasoning, ...(model ? { model } : {}) }
@@ -345,7 +353,7 @@ export async function *parseSseStream(
       const resp = evt.response && typeof evt.response === 'object' ? (evt.response as Record<string, unknown>) : undefined
       if (resp && typeof resp.model === 'string' && resp.model) model = resp.model
       if (resp?.usage) {
-        const parsedUsage = parseUsageRecord(resp.usage)
+        const parsedUsage = report(resp.usage)
         if (parsedUsage) {
           usage = parsedUsage
           yield { type: 'usage', usage, ...(model ? { model } : {}) }
@@ -455,7 +463,7 @@ export async function *parseSseStream(
         const msg = evt.message as Record<string, unknown>
         if (typeof msg.model === 'string' && msg.model) model = msg.model
         if (msg.usage) {
-          const parsedUsage = parseUsageRecord(msg.usage)
+          const parsedUsage = report(msg.usage)
           if (parsedUsage) {
             usage = {
               inputTokens: parsedUsage.inputTokens,
@@ -507,7 +515,7 @@ export async function *parseSseStream(
           yield { type: 'tool_call', call, ...(model ? { model } : {}) }
         }
       } else if (evtType === 'message_delta' && evt.usage) {
-        const deltaUsage = parseUsageRecord(evt.usage)
+        const deltaUsage = report(evt.usage)
         if (deltaUsage) {
           usage = {
             inputTokens: deltaUsage.inputTokens || usage.inputTokens,
@@ -529,7 +537,7 @@ export async function *parseSseStream(
     // Default / OpenAI Chat Completions SSE
     if (typeof evt.model === 'string' && evt.model) model = evt.model
     if (evt.usage) {
-      const parsedUsage = parseUsageRecord(evt.usage)
+      const parsedUsage = report(evt.usage)
       if (parsedUsage) {
         usage = parsedUsage
         yield { type: 'usage', usage, ...(model ? { model } : {}) }

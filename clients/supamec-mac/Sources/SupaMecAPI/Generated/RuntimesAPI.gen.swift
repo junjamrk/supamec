@@ -2,9 +2,27 @@
 import Foundation
 
 extension CoreAPI {
+  /// Cached program availability and assistant visibility for the owner.
+  /// `GET /api/runtimes/programs`
+  public static func listPrograms() -> CoreRequest<ListProgramsResponse> {
+    CoreRequest(method: .get, path: ["api", "runtimes", "programs"])
+  }
+
   /// Availability, canary result and capabilities of every registered runtime, plus the sandbox providers.
   /// `GET /api/runtimes/probe`
   public static func probeRuntimes() -> CoreRequest<ProbeRuntimesResponse> {
     CoreRequest(method: .get, path: ["api", "runtimes", "probe"])
+  }
+
+  /// Rescan installed programs and update the assistant roster.
+  /// `POST /api/runtimes/programs`
+  public static func refreshPrograms() -> CoreRequest<ListProgramsResponse> {
+    CoreRequest(method: .post, path: ["api", "runtimes", "programs"])
+  }
+
+  /// Show or hide a program assistant in the Dock.
+  /// `PATCH /api/runtimes/programs`
+  public static func setProgramVisibility(_ body: SetProgramVisibilityBody) -> CoreRequest<ListProgramsResponse> {
+    CoreRequest(method: .patch, path: ["api", "runtimes", "programs"], body: body)
   }
 }

@@ -39,6 +39,20 @@ export interface SharedTaskWithVerification extends SharedTask {
   verificationReceipt: ApiVerificationReceipt | null
 }
 
+export function isReceiptIndependentAndPassing(task: SharedTaskWithVerification): boolean {
+  const rec = task.verificationReceipt
+  if (!rec || rec.passed !== true) return false
+  if (typeof rec.verifierSessionId !== 'string' || !rec.verifierSessionId.trim()) return false
+  if (typeof rec.groundingScore === 'number' && rec.groundingScore < 0.5) return false
+  const claimedBy = task.claimedBySessionId?.trim() || ''
+  if (!claimedBy || rec.verifierSessionId.trim() === claimedBy) return false
+  return true
+}
+
+export function isTaskDependencySatisfied(task: SharedTaskWithVerification): boolean {
+  return task.status === 'done' && (!task.requiresVerification || isReceiptIndependentAndPassing(task))
+}
+
 export interface UpdateTaskWithVerificationResult {
   updated: boolean
   task: SharedTaskWithVerification | null
@@ -87,6 +101,9 @@ export class SessionsAndTasksStore {
   createSession(input: CreateSessionInput): HarnessSession {
     const now = input.nowMs ?? Date.now()
     const sessionId = input.sessionId?.trim() || `sess_${randomUUID()}`
+    if (input.parentSessionId && this.getSession(input.parentSessionId)?.runId !== input.runId) {
+      throw new Error('Parent session must belong to this run')
+    }
     const model = input.model ?? ''
     const providerCeiling =
       input.providerCeiling ?? resolveProviderSensitivityCeiling(model, input.runtimeId, undefined, this.packRegistry?.allFirstPartyModelPrefixes())
@@ -467,13 +484,44 @@ export class SessionsAndTasksStore {
 
   // ---- Shared Tasks (Atomic CAS DAG) ----
 
-  createTask(input: CreateTaskInput & {
-    requiresVerification?: boolean
-    verificationReceipt?: ApiVerificationReceipt | null
-  }): SharedTaskWithVerification {
+  createTask(input: CreateTaskInput): SharedTaskWithVerification {
+    return this.createTasks([input])[0]!
+  }
+
+  createTasks(inputs: readonly CreateTaskInput[]): SharedTaskWithVerification[] {
+    return withSavepoint(this.db, () => {
+      const tasks = inputs.map(input => this.insertTask(input))
+      const checked = new Set<string>()
+      for (const task of tasks) this.checkDependencies(task, checked)
+      return tasks
+    })
+  }
+
+  private checkDependencies(task: SharedTask, checked: Set<string>): void {
+    const visiting = new Set<string>()
+    const visit = (node: SharedTask) => {
+      if (checked.has(node.taskId)) return
+      if (visiting.has(node.taskId)) throw new Error('Task dependency cycle')
+      visiting.add(node.taskId)
+      for (const id of node.dependsOn) {
+        const dependency = this.getTask(id)
+        if (dependency?.runId !== task.runId) throw new Error('Dependency task must belong to this run')
+        visit(dependency)
+      }
+      visiting.delete(node.taskId)
+      checked.add(node.taskId)
+    }
+    visit(task)
+  }
+
+  private insertTask(input: CreateTaskInput): SharedTaskWithVerification {
     const now = input.nowMs ?? Date.now()
     const taskId = input.taskId?.trim() || `task_${randomUUID()}`
-    const dependsOn = normalizeTaintTags(input.dependsOn)
+    const dependsOn = [...new Set(input.dependsOn?.map(id => id.trim()))].sort()
+    if (dependsOn.includes('')) throw new Error('Dependency task id is required')
+    if (input.verificationReceipt && this.getSession(input.verificationReceipt.verifierSessionId)?.runId !== input.runId) {
+      throw new Error('Verifier must belong to this run')
+    }
     const reqVerif = input.requiresVerification ? 1 : 0
     const receiptJson = input.verificationReceipt ? JSON.stringify(input.verificationReceipt) : null
 
@@ -517,7 +565,36 @@ export class SessionsAndTasksStore {
     return rows.map((r) => this.mapTask(r))
   }
 
+  private activeDispatchSessionId(taskId: string): string | null {
+    const row = this.db.prepare(`SELECT session_id FROM harness_dispatches
+      WHERE task_id = ? AND settled_at IS NULL`).get(taskId)
+    return row ? String(row.session_id) : null
+  }
+
+  private dispatchBlocker(task: SharedTask, sessionId: string | null): string | null {
+    if (sessionId) {
+      const target = this.db.prepare(`
+        SELECT s.state, r.state AS run_state FROM sessions s JOIN runs r ON r.run_id = s.run_id
+        WHERE s.run_id = ? AND s.session_id = ?
+      `).get(task.runId, sessionId)
+      if (!target || target.run_state === 'stopped' || target.state === 'stopped') return 'inactive_session'
+      if (this.db.prepare(`SELECT 1 FROM harness_decision_gates
+        WHERE run_id = ? AND session_id = ? AND status = 'pending'`).get(task.runId, sessionId)) {
+        return 'pending_approval'
+      }
+      if (target.state === 'blocked') return 'blocked_session'
+    }
+    const assigned = this.activeDispatchSessionId(task.taskId)
+    if (assigned !== null && assigned !== sessionId) return 'dispatch_session_mismatch'
+    for (const id of task.dependsOn) {
+      const dep = this.getTask(id)
+      if (dep?.runId !== task.runId || !isTaskDependencySatisfied(dep)) return `unmet_dependency:${id}`
+    }
+    return null
+  }
+
   claimTask(input: {
+    runId?: string
     taskId: string
     sessionId: string
     expectedVersion?: number
@@ -526,7 +603,8 @@ export class SessionsAndTasksStore {
     const now = input.nowMs ?? Date.now()
     return withSavepoint(this.db, () => {
       const current = this.getTask(input.taskId)
-      if (!current) {
+      if (!current || (input.runId !== undefined && input.runId !== current.runId)
+        || this.getSession(input.sessionId)?.runId !== current.runId) {
         return { claimed: false, task: null, reason: 'task_not_found' }
       }
       if (current.status !== 'open') {
@@ -535,17 +613,14 @@ export class SessionsAndTasksStore {
       if (input.expectedVersion !== undefined && current.version !== input.expectedVersion) {
         return { claimed: false, task: current, reason: 'version_conflict' }
       }
-      for (const depId of current.dependsOn) {
-        const dep = this.getTask(depId)
-        if (!dep || dep.status !== 'done') {
-          return { claimed: false, task: current, reason: `unmet_dependency:${depId}` }
-        }
-      }
+      const blocker = this.dispatchBlocker(current, input.sessionId)
+      if (blocker) return { claimed: false, task: current, reason: blocker }
 
       const res = this.db.prepare(`
         UPDATE shared_tasks
         SET status = 'claimed',
             claimed_by_session_id = ?,
+            ${this.hasTaskVerificationCols() ? 'verification_receipt_json = NULL,' : ''}
             version = version + 1,
             updated_at = ?
         WHERE task_id = ?
@@ -562,6 +637,8 @@ export class SessionsAndTasksStore {
   }
 
   updateTask(input: {
+    runId?: string
+    sessionId?: string
     taskId: string
     expectedVersion: number
     status?: TaskStatus
@@ -574,7 +651,8 @@ export class SessionsAndTasksStore {
     const now = input.nowMs ?? Date.now()
     return withSavepoint(this.db, () => {
       const current = this.getTask(input.taskId)
-      if (!current) {
+      if (!current || (input.runId !== undefined && current.runId !== input.runId)
+        || (input.sessionId !== undefined && this.getSession(input.sessionId)?.runId !== current.runId)) {
         return { updated: false, task: null, reason: 'task_not_found' }
       }
       if (current.version !== input.expectedVersion) {
@@ -588,8 +666,30 @@ export class SessionsAndTasksStore {
           : nextStatus === 'open'
             ? null
             : current.claimedBySessionId
+      if (nextClaimedBy !== null && this.getSession(nextClaimedBy)?.runId !== current.runId) {
+        return { updated: false, task: current, reason: 'invalid_assignee' }
+      }
+      if (input.verificationReceipt && this.getSession(input.verificationReceipt.verifierSessionId)?.runId !== current.runId) {
+        return { updated: false, task: current, reason: 'invalid_verifier' }
+      }
+      const assigned = current.claimedBySessionId ?? this.activeDispatchSessionId(current.taskId)
+      if (input.sessionId !== undefined && assigned !== null && input.sessionId !== assigned
+        && !(current.status === 'ready_for_verification' && input.verificationReceipt?.verifierSessionId === input.sessionId)) {
+        return { updated: false, task: current, reason: 'dispatch_session_mismatch' }
+      }
+      if (nextStatus === 'claimed' || nextStatus === 'ready_for_verification' || nextStatus === 'done') {
+        if (!nextClaimedBy && nextStatus !== 'done') return { updated: false, task: current, reason: 'missing_assignee' }
+        if (current.status === 'open' && input.sessionId && nextClaimedBy && input.sessionId !== nextClaimedBy) {
+          return { updated: false, task: current, reason: 'dispatch_session_mismatch' }
+        }
+        const blocker = this.dispatchBlocker(current, nextClaimedBy)
+        if (blocker) return { updated: false, task: current, reason: blocker }
+      }
       const nextReqVerif = input.requiresVerification !== undefined ? input.requiresVerification : current.requiresVerification
-      const nextReceipt = input.verificationReceipt !== undefined ? input.verificationReceipt : current.verificationReceipt
+      const newAttempt = nextStatus === 'claimed' && current.status !== 'claimed' && current.status !== 'ready_for_verification'
+      const nextReceipt = nextStatus === 'open' || newAttempt
+        ? null
+        : input.verificationReceipt !== undefined ? input.verificationReceipt : current.verificationReceipt
       const nextReceiptJson = nextReceipt ? JSON.stringify(nextReceipt) : null
 
       const res = this.hasTaskVerificationCols()

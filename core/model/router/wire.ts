@@ -7,7 +7,6 @@ import type {
   ToolCallItem,
 } from '../../ports.ts'
 import { ModelFailure } from '../structured.ts'
-import { readDynamicSecret } from './discovery.ts'
 import type {
   AiSdkRuntime,
   NormalizedProvider,
@@ -290,16 +289,12 @@ export function buildHttpRequestForCandidate(
   const prov = providers.get(candidate.providerId)
   if (!prov) throw new ModelFailure('route')
 
-  const token = readDynamicSecret(prov.envKey, prov.authCommand, prov.apiKey)
-
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    ...(prov.httpHeaders ?? {}),
   }
 
   if (prov.kind === 'anthropic') {
     headers['anthropic-version'] = headers['anthropic-version'] ?? '2023-06-01'
-    if (token) headers['x-api-key'] = token
     const endpoint = `${prov.baseUrl}/messages`
     const thinkingBudgetTokens =
       req.effort === 'low' ? 1024
@@ -336,7 +331,6 @@ export function buildHttpRequestForCandidate(
     ? (req.effort === 'max' ? 'high' : req.effort)
     : undefined
 
-  if (token) headers.authorization = `Bearer ${token}`
   if (candidate.wireApi === 'responses') {
     const endpoint = `${prov.baseUrl}/responses`
     const body = JSON.stringify({
@@ -372,7 +366,7 @@ export function buildHttpRequestForCandidate(
         }
       : {}),
     ...(mappedReasoningEffort ? { reasoning_effort: mappedReasoningEffort } : {}),
-    ...(stream ? { stream: true } : {}),
+    ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
   })
   return { endpoint, headers, body }
 }

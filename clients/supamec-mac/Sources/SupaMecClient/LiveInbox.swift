@@ -15,11 +15,9 @@ public struct PersonalReceiptLink: Equatable {
 
 @MainActor
 final class LiveInbox {
-  private enum BannerFailure: Error { case retry }
   private weak var inbox: CoreInbox?
   private let api: CoreClient
   private let defaults: UserDefaults
-  private let onReceipt: @MainActor (PersonalReceiptLink) async throws -> Void
   private let checkpoint = "v2.lastReceipt"
   private var listener: Task<Void, Never>?
   private var worker: Task<Void, Never>?
@@ -29,11 +27,10 @@ final class LiveInbox {
   private var stopped = false
   private var connected = false
 
-  init(inbox: CoreInbox, defaults: UserDefaults, onReceipt: @escaping @MainActor (PersonalReceiptLink) async throws -> Void) {
+  init(inbox: CoreInbox, defaults: UserDefaults) {
     self.inbox = inbox
     api = inbox.api
     self.defaults = defaults
-    self.onReceipt = onReceipt
   }
 
   func start() {
@@ -92,7 +89,7 @@ final class LiveInbox {
           retry = nil
         } catch {
           guard !Task.isCancelled else { return }
-          if !(error is BannerFailure) { inbox?.liveFailure(error) }
+          inbox?.liveFailure(error)
           if retry == nil {
             retry = Task {
               try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -145,17 +142,6 @@ final class LiveInbox {
       return
     }
     try inbox.applyLive(snapshot.rows, issues:snapshot.issues, replace:replace)
-    let visible = Set(snapshot.rows.map(\.id))
-    if !baseline {
-      for item in delta.rows where visible.contains(item.id) {
-        try Task.checkCancellation()
-        if let link = PersonalReceiptLink(id:item.id,decisionID:item.decisionId) {
-          do { try await onReceipt(link) } catch { throw BannerFailure.retry }
-        }
-        try Task.checkCancellation()
-        defaults.set(item.id, forKey:checkpoint)
-      }
-    }
     defaults.set(delta.rows.last?.id ?? (baseline ? "" : (saved ?? "")), forKey:checkpoint)
   }
 }

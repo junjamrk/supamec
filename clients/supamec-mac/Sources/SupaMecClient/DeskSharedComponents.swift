@@ -47,7 +47,6 @@ enum DeskDrawerContent: Equatable {
   case rulesManager
   case ruleDetail(id: String)
   case externalHint(title: String, note: String)
-  case brainEvolution
   case driftQuote(OutboundDriftWarning, episodeId: String)
 }
 
@@ -66,7 +65,7 @@ struct DeskPillStyle: ViewModifier {
   func body(content: Content) -> some View {
     content.font(Theme.font(12, .medium)).foregroundStyle(Theme.ink)
       .padding(.horizontal, 11).frame(height: 30)
-      .background(Color(rgb: 0xf4f4f4), in: Capsule())
+      .background(Theme.ink.opacity(0.07), in: Capsule())
   }
 }
 
@@ -77,30 +76,35 @@ struct DeskLanguageButton: View {
     Button {
       appLanguage = L10n.isEnglish(language: appLanguage) ? "zh" : "en"
     } label: {
-      Text(L10n.isEnglish(language: appLanguage) ? "中文" : "EN")
+      Text(sessionText("mobile_switch_language"))
         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
         .foregroundStyle(Theme.ink)
         .padding(.horizontal, 10).frame(height: 30)
-        .background(Color(rgb: 0xf4f4f4), in: Capsule())
+        .background(Theme.ink.opacity(0.07), in: Capsule())
     }
-    .help(L10n.isEnglish(language: appLanguage) ? "切换为简体中文" : "Switch to English")
+    .help(sessionText("rail_lang_tip"))
+    .accessibilityIdentifier("header.language")
   }
 }
 
 struct DeskStopButton: View {
   @ObservedObject var desk: DeskStore
   var body: some View {
+    let paused = desk.pause == .paused
     Button {
-      desk.setFrozen(!desk.frozen)
+      desk.setFrozen(!paused)
     } label: {
       HStack(spacing: 5) {
-        Circle().fill(desk.frozen ? .white : Color(rgb: 0xc0352b)).frame(width: 7, height: 7)
-        Text(desk.frozen ? L10n.text("已暂停", "Paused") : L10n.text("暂停自动", "Pause")).font(Theme.font(12, .semibold))
+        Circle().fill(paused ? .white : Color(rgb: 0xc0352b)).frame(width: 7, height: 7)
+        Text(sessionText(paused ? "btn_stopped" : "btn_stop")).font(Theme.font(12, .semibold))
       }
-      .foregroundStyle(desk.frozen ? .white : Theme.ink)
+      .foregroundStyle(paused ? .white : Theme.ink)
       .padding(.horizontal, 12).frame(height: 30)
-      .background(desk.frozen ? Color(rgb: 0xc0352b) : Color(rgb: 0xf4f4f4), in: Capsule())
-    }.help(L10n.text("暂停全部待发送回复", "Pause all outbound replies"))
+      .background(paused ? Color(rgb: 0xc0352b) : Theme.ink.opacity(0.07), in: Capsule())
+    }
+    .help(sessionText(paused ? "resume_send" : "btn_stop_tip"))
+    .disabled(desk.pause == .changing)
+    .accessibilityIdentifier("desk.stop")
   }
 }
 
@@ -112,8 +116,11 @@ struct DeskPrivacyButton: View {
     } label: {
       Image(systemName: desk.privacyMasked ? "eye.slash" : "eye")
         .font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.muted)
-        .frame(width: 30, height: 30).background(Color(rgb: 0xf4f4f4), in: Circle())
-    }.help("手动隐私遮罩（默认窗口失焦保留画面）")
+        .frame(width: 30, height: 30).background(Theme.ink.opacity(0.07), in: Circle())
+    }
+    .help(sessionText("btn_privacy_tip"))
+    .accessibilityLabel(sessionText("btn_privacy_tip"))
+    .accessibilityIdentifier("privacy.mask")
   }
 }
 
@@ -121,52 +128,90 @@ struct DeskFrozenBanner: View {
   @ObservedObject var desk: DeskStore
   var body: some View {
     HStack {
-      Text(L10n.text("已暂停自动发送。5 秒倒计时队列已取消，仅保留只读核查、本地执行与改稿。", "Outbound sending paused. Countdown queues cancelled; read-only checks and draft editing remain active."))
-        .font(Theme.font(12, .medium)).foregroundStyle(Color(rgb: 0xc0352b))
-      Spacer()
-      Button(L10n.text("恢复发送", "Resume")) { desk.setFrozen(false) }
-        .font(Theme.font(12, .semibold)).foregroundStyle(Color(rgb: 0xc0352b))
-        .padding(.horizontal, 11).frame(height: 24)
-        .overlay(Capsule().stroke(Color(rgb: 0xc0352b), lineWidth: 1))
+      switch desk.pause {
+      case .active:
+        EmptyView()
+      case .paused:
+        Text(sessionText("frozen_banner"))
+        Spacer()
+        Button(sessionText("resume_send")) { desk.setFrozen(false) }.buttonStyle(.bordered)
+          .accessibilityIdentifier("desk.resume")
+      case .initial, .changing:
+        ProgressView().controlSize(.small)
+        Text(sessionText("pauseChecking"))
+      case .unconfirmed:
+        Text(sessionText("pauseUnknown"))
+        Spacer()
+        Button(sessionText("macRetry")) { Task { await desk.refreshFrozenState() } }.buttonStyle(.bordered)
+      }
     }
+    .font(Theme.font(12, .medium))
+    .foregroundStyle(Theme.ink)
     .padding(.horizontal, 18).padding(.vertical, 8)
-    .background(Color(rgb: 0xfdeeed))
-    .overlay(alignment: .bottom) { Rectangle().fill(Color(rgb: 0xc0352b).opacity(0.22)).frame(height: 1) }
+    .frame(maxWidth: .infinity)
+    .background(Color.red.opacity(0.1))
+    .overlay(alignment: .bottom) { Rectangle().fill(Color.red.opacity(0.22)).frame(height: 1) }
   }
 }
 
 struct DeskRedLineApprovalBanner: View {
   @ObservedObject var desk: DeskStore
   let pending: DeskPendingRedLineApproval
+  @State private var acknowledged = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
-        Image(systemName: "exclamationmark.shield.fill").foregroundStyle(Color(rgb: 0xc0352b))
-        Text(verbatim: "触发外发红线（\(pending.redLines.map(\.code).joined(separator: "、"))）· 需本人二次确认")
-          .font(Theme.font(12.5, .bold))
-          .foregroundStyle(Color(rgb: 0xc0352b))
+        Image(systemName: "exclamationmark.shield.fill").foregroundStyle(Theme.agent)
+        Text(sessionText("package_red_lines")).font(Theme.font(12.5, .bold))
+        Text(sessionText("delivery_check")).font(Theme.font(12))
         Spacer()
-        Button("取消") { desk.dismissPendingRedLineApproval() }
-          .font(Theme.font(11.5, .medium)).foregroundStyle(Theme.muted)
-          .padding(.horizontal, 10).frame(height: 24)
-          .background(.white, in: Capsule())
-        Button(L10n.text("确认并发送", "Confirm & Send")) {
-          Task { await desk.confirmPendingRedLineApproval() }
+        Button(sessionText("btn_cancel")) {
+          Task { @MainActor in
+            guard desk.currentRedLineApproval == pending else { return }
+            await desk.rejectPendingRedLineApproval()
+          }
         }
-        .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+        .font(Theme.font(11.5, .medium)).foregroundStyle(Theme.ink)
+        .padding(.horizontal, 10).frame(height: 24)
+        .background(Theme.surface, in: Capsule())
+        .disabled(desk.episodeReplyBusy)
+        Button(sessionText("delivery_submit")) {
+          Task { @MainActor in
+            guard desk.currentRedLineApproval == pending else { return }
+            await desk.confirmPendingRedLineApproval()
+          }
+        }
+        .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.surface)
         .padding(.horizontal, 12).frame(height: 24)
-        .background(Color(rgb: 0xc0352b), in: Capsule())
+        .background(Theme.ink, in: Capsule())
+        .disabled(!pending.knownRedLines || !acknowledged || desk.episodeReplyBusy)
+        .accessibilityIdentifier("desk.review.submit")
       }
-      ForEach(pending.redLines, id: \.code) { hit in
-        Text(verbatim: "• [\(hit.code)] \(hit.reason)")
-          .font(Theme.font(11.5))
-          .foregroundStyle(Color(rgb: 0x7f1d1d))
+      ScrollView {
+        VStack(alignment: .leading, spacing: 5) {
+          Text(verbatim: pending.targetLabel).font(Theme.font(12, .semibold))
+          Text(verbatim: pending.source.stream).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+          Text(verbatim: pending.text).font(Theme.font(13))
+            .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+          ForEach(pending.redLines, id: \.code) { hit in
+            Text(verbatim: "• \(hit.reason)").font(Theme.font(11.5))
+          }
+          if pending.knownRedLines {
+            Toggle(sessionText("delivery_ack"), isOn: $acknowledged).toggleStyle(.checkbox)
+              .accessibilityIdentifier("desk.review.acknowledge")
+          }
+        }
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
       }
+      .frame(maxHeight: 144)
     }
+    .foregroundStyle(Theme.ink)
     .padding(.horizontal, 18).padding(.vertical, 10)
-    .background(Color(rgb: 0xfef2f2))
-    .overlay(alignment: .bottom) { Rectangle().fill(Color(rgb: 0xc0352b).opacity(0.22)).frame(height: 1) }
+    .background(Theme.purple)
+    .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
   }
 }
 
@@ -174,18 +219,18 @@ struct DeskPrivacyOverlay: View {
   @ObservedObject var desk: DeskStore
   var body: some View {
     ZStack {
-      Color.white.opacity(0.65)
+      Theme.bg
       VStack(spacing: 12) {
-        Text("隐私遮罩已开启").font(Theme.font(15, .bold))
-        Text("窗口失焦时默认保留画面便于多屏对照。仅在锁屏、休眠或手动点击隐私按钮时遮罩。")
+        Text(sessionText("privacy_title")).font(Theme.font(15, .bold))
+        Text(sessionText("privacy_desc"))
           .font(Theme.font(12.5)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
-        Button("恢复显示") { desk.privacyMasked = false }
-          .font(Theme.font(12.5, .semibold)).foregroundStyle(.white)
+        Button(sessionText("privacy_resume")) { desk.privacyMasked = false }
+          .font(Theme.font(12.5, .semibold)).foregroundStyle(Theme.surface)
           .padding(.horizontal, 18).frame(height: 32)
           .background(Theme.ink, in: Capsule())
       }
       .padding(24).frame(maxWidth: 340)
-      .background(.white, in: RoundedRectangle(cornerRadius: 18))
+      .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18))
       .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.line, lineWidth: 1))
       .shadow(color: .black.opacity(0.12), radius: 22, y: 8)
     }
@@ -202,21 +247,22 @@ struct DeskUndoToast: View {
       HStack(spacing: 12) {
         Text(verbatim: "\(undo.text)（\(leftSec)s）").font(Theme.font(12, .semibold))
         Spacer(minLength: 8)
-        Button("撤回", action: onUndo)
-          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
+        Button(sessionText("conv_undo"), action: onUndo)
+          .accessibilityIdentifier("desk.undo")
+          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.surface)
           .padding(.horizontal, 12).frame(height: 26)
           .background(Theme.ink, in: Capsule())
       }
       GeometryReader { geo in
         ZStack(alignment: .leading) {
-          Capsule().fill(Color.black.opacity(0.08))
+          Capsule().fill(Theme.ink.opacity(0.08))
           Capsule().fill(Theme.agent).frame(width: max(0, geo.size.width * progress))
         }
       }.frame(height: 4)
     }
     .padding(.horizontal, 15).padding(.vertical, 12)
     .frame(width: 340)
-    .background(.white, in: RoundedRectangle(cornerRadius: 16))
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
     .shadow(color: .black.opacity(0.14), radius: 20, y: 8)
   }

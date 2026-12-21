@@ -130,7 +130,7 @@ struct RoomInfo: View {
           VStack(alignment: .leading, spacing: 4) {
             Text(inbox.allRooms.first(where: { $0.id == chat.id })?.title ?? chat.title).font(
               Theme.font(17, .semibold))
-            Text(inbox.isAccountRoom(chat.id) ? prefs.text("外部通道", "Channel") : prefs.text("本机工作区", "Local workspace"))
+            Text(prefs.text("本机工作区", "Local workspace"))
               .font(
                 Theme.font(12)
               ).foregroundStyle(Theme.muted)

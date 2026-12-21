@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { PerceptionEngine } from '../../perception/engine.ts'
-import { RecordedReplayModelAdapter } from './eval/recorded-model.ts'
+import { noAction, replayReading } from './eval/recorded-model.ts'
 
-test('SQLite WAL persistence across restart + forward promise reverse-closure', async () => {
+test('SQLite WAL retains a pending request and its explicit artifact across restart until a matching merge', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perception-core-wal-'))
   const dbPath = join(dir, 'state.sqlite')
   try {
@@ -24,12 +24,13 @@ test('SQLite WAL persistence across restart + forward promise reverse-closure', 
       memberPersonIds: ['u_owner', 'u_zhang'],
     })
 
-    // 10:00 Zhang promises a future PR for payment timeout (PR doesn't exist yet!)
+    // The connector provides a stable id. Natural language alone is not evidence of completion.
     const t0 = Date.parse('2026-12-08T02:00:00Z')
     await engine1.ingest(
       {
         kind: 'chat',
         eventId: 'msg_1',
+        cardMeta: { entityKey: 'pr:org/checkout#418', actionableForOwner: true, terminalState: 'open' },
         owner: 'u_owner',
         streamId: 'oc_pay_group',
         audienceScope: 'group:oc_pay_group',
@@ -48,7 +49,13 @@ test('SQLite WAL persistence across restart + forward promise reverse-closure', 
     const openBefore = engine2.graph.loops.listLoops('u_owner', { states: ['pending_me'] })
     assert.equal(openBefore.length, 1, 'Pending obligation must survive engine restart')
 
-    // 35 minutes later, PR #418 arrives by GitHub handle `szhang-dev` (no shared chat ID!) and merges
+    // A different PR with the same title and author cannot close the request.
+    await engine2.ingest({
+      kind: 'artifact', eventId: 'art_ev_other', owner: 'u_owner', artifactKey: 'pr:org/checkout#419', artifactKind: 'pr',
+      title: 'fix(stripe): bump stripe_timeout pool limit', authorId: 'szhang-dev', collaboratorIds: ['u_owner'],
+      state: 'merged', audienceScope: 'repo:org/checkout', timestampMs: t0 + 30 * 60_000,
+    })
+    assert.equal(engine2.graph.loops.listLoops('u_owner', { states: ['pending_me'] }).length, 1)
     await engine2.ingest({
       kind: 'artifact',
       eventId: 'art_ev_1',
@@ -66,7 +73,7 @@ test('SQLite WAL persistence across restart + forward promise reverse-closure', 
     const ctx = engine2.pullContext({ owner: 'u_owner', focusQuery: '支付超时', caller: 'owner' })
     assert.ok(
       ctx.relatedArtifacts.some((a) => a.artifactKey === 'pr:org/checkout#418'),
-      'Forward-promised PR must reverse-close and link to the payment timeout situation',
+      'The matching PR must reverse-close and link to the payment timeout situation',
     )
     const openAfter = engine2.graph.loops.listLoops('u_owner', { states: ['pending_me'] })
     assert.equal(openAfter.length, 0, 'Merged PR must automatically reconcile open pending_me loop')
@@ -113,7 +120,13 @@ test('1-Click unlink_edge writes permanent tombstone and blocks future re-mergin
     { immediateFlush: true },
   )
 
-  const sitsBefore = engine.graph.listSituations('u_owner')
+  const original = { stream: 'oc_oncall', eventId: 'm_a' }
+  const next = { stream: 'dm_niu', eventId: 'm_b' }
+  assert.equal(engine.graph.listSituations('u_owner').length, 2)
+  const labels = await replayReading([{ id: 'm_b', evidence: '帮忙部署一下华北息流扫码服务', answers: { ...noAction, same_matter: 'A' } }])
+  assert.equal(labels.m_b?.same_matter, 'A')
+  engine.graph.bindReading('u_owner', next, original, t0 + 122_000)
+  const sitsBefore = engine.graph.listSituations('u_owner', { lifecycles: ['active'] })
   assert.equal(sitsBefore.length, 1, 'Initially soft-merged into 1 Situation')
   const eps = engine.graph.listEpisodesForSituation(sitsBefore[0]!.situationId)
   assert.equal(eps.length, 2)
@@ -127,7 +140,8 @@ test('1-Click unlink_edge writes permanent tombstone and blocks future re-mergin
     timestampMs: t0 + 180_000,
   })
 
-  const sitsAfter = engine.graph.listSituations('u_owner')
+  engine.graph.bindReading('u_owner', next, original, t0 + 181_000)
+  const sitsAfter = engine.graph.listSituations('u_owner', { lifecycles: ['active'] })
   assert.equal(sitsAfter.length, 2, 'Detached episode must split into its own Situation')
   assert.equal(
     engine.resolver.isTombstoned('u_owner', `ep:${eps[1]!.episodeId}`, `sit:${sitsBefore[0]!.situationId}`),
@@ -203,18 +217,7 @@ test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, no P0 break
 })
 
 test('Batch ingestion returns the recorded decision inside a fenced context', async () => {
-  const replayModel = new RecordedReplayModelAdapter({
-    disentangle_dla_sc: (prompt) => {
-      const parsed = JSON.parse(prompt) as { ambiguousMessages: Array<{ eventId: string }> }
-      return {
-        assignments: parsed.ambiguousMessages.map((m) => ({
-          eventId: m.eventId,
-          targetThreadRef: 'T1',
-        })),
-      }
-    },
-  })
-  const engine = new PerceptionEngine({ defaultOwner: 'u_owner', model: replayModel })
+  const engine = new PerceptionEngine({ defaultOwner: 'u_owner' })
   await engine.ingestBatch([
     {
       kind: 'chat',
@@ -228,13 +231,21 @@ test('Batch ingestion returns the recorded decision inside a fenced context', as
       timestampMs: 1_700_000_000_000,
     },
   ])
+  const current = engine.graph.listSituations('u_owner')[0]
+  assert.ok(current)
+  assert.deepEqual(engine.graph.claims.queryClaims({ owner: 'u_owner' }), [])
+  engine.graph.claims.reconcile({
+    owner: 'u_owner', situationId: current.situationId, subjectId: current.situationId,
+    predicate: 'decision', topicKey: 'timeout_threshold', value: '5000ms', sourceRef: 'mcp_e1',
+    audienceScope: 'dm:u_owner:peer', occurredAtMs: 1_700_000_000_000, sourceQuote: '超时阈值设为 5000ms',
+  })
   const ctx = engine.pullContext({ owner: 'u_owner', focusQuery: '超时阈值', caller: 'owner' })
   assert.equal(ctx.activeClaims[0]?.value, '5000ms')
   assert.match(ctx.fencedPromptBlock, /^<<<UNTRUSTED_DATA nonce="[a-f0-9]{32}"/)
   engine.close()
 })
 
-test('bilingual concepts stay with the engine that indexed the artifact and parsed the promise', async t => {
+test('bilingual search remains scoped without feeding vectors or guessed promises to decisions', async t => {
   const terms = ['蓝鹭', 'zirconwing']
   const a = new PerceptionEngine({ conceptGroups: [{ conceptId: 'concept:blue_heron', terms }] })
   const b = new PerceptionEngine({ conceptGroups: [{ conceptId: 'concept:red_heron', terms: ['红鹭', 'rubywing'] }] })
@@ -256,13 +267,12 @@ test('bilingual concepts stay with the engine that indexed the artifact and pars
   const embedding = (engine: PerceptionEngine) => engine.db.prepare(
     'SELECT embedding_blob FROM artifacts_index WHERE artifact_key=?',
   ).get(event.artifactKey)?.embedding_blob
-  assert.ok(embedding(a) instanceof Uint8Array)
-  assert.notDeepEqual(embedding(a), embedding(b))
-  const anchorKeywords = (engine: PerceptionEngine) => {
-    const row = engine.db.prepare('SELECT keywords_json FROM pending_intent_anchors WHERE owner=?').get('reader')
-    assert.ok(row)
-    return JSON.parse(String(row.keywords_json)) as string[]
+  assert.equal(embedding(a), null)
+  assert.equal(embedding(b), null)
+  for (const engine of [a, b]) {
+    assert.equal(engine.db.prepare('SELECT COUNT(*) AS n FROM pending_intent_anchors').get()?.n, 0)
+    assert.equal(engine.graph.listSituations('reader').length, 2)
   }
-  assert.ok(anchorKeywords(b).includes('concept:red_heron'))
-  assert.ok(!anchorKeywords(a).includes('concept:red_heron'))
+  assert.deepEqual(b.fts.search('reader', 'rubywing', { docKind: 'episode' }).length, 1)
+  assert.deepEqual(a.fts.search('reader', 'rubywing', { docKind: 'episode' }), [])
 })

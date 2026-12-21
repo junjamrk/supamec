@@ -1,3 +1,4 @@
+import { allowsSkillTool, grantedSkills } from '../harness/skill-access.ts'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { Capabilities } from '../capabilities.ts'
 import { ChiefAgent } from '../chief/agent.ts'
@@ -15,6 +16,7 @@ import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine } from
 import {
   distillSemanticStyleFromCorrectionAsync,
   learnStyleFromCorrection,
+  resumePendingStyle,
 } from '../knowledge/curator/style-learner.ts'
 import { learningCodingHooks } from '../learning/coding-hooks.ts'
 import { LearningService } from '../learning/service.ts'
@@ -29,10 +31,14 @@ import { detectOutboundFollowupIntent } from '../proactivity/routines.ts'
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { registerSkillTools, type SkillLoader } from '../skills/loader.ts'
 import type { Store } from '../storage/store.ts'
+import { streamSchema } from '../domain.ts'
+import { SessionPreferences } from '../sessions/state.ts'
+import type { ReadingContext } from '../reading/models.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 export function wireHarnessAndChief(params: {
+  resolveStreamSession: (owner: string, stream: string) => string | undefined
   options: EngineOptions
   config: PersonalWorkerOptions | undefined
   store: Store
@@ -125,7 +131,10 @@ export function wireHarnessAndChief(params: {
     ...(config?.chief?.streamSensitivity ? { streamSensitivity: config.chief.streamSensitivity } : {}),
   })
   registerChiefToolsInRegistry(toolPlane, baseChiefTools, resolveToolRegistryCtx)
-  registerSkillTools(toolPlane, skillLoader, { replace: true })
+  registerSkillTools(toolPlane, skillLoader, {
+    replace: true,
+    grants: ctx => refs.harness ? grantedSkills(refs.harness.store, skillLoader, ctx.sessionId, ctx.owner) : [],
+  })
   const chiefTools: readonly McpShapeTool[] = baseChiefTools
   hookBus.register({
     id: 'engine:skill-allowed-tools',
@@ -134,11 +143,7 @@ export function wireHarnessAndChief(params: {
     failMode: 'closed',
     handler: (payload) => {
       if (!payload.sessionId || !refs.harness) return undefined
-      const sess = refs.harness.store.getSession(payload.sessionId)
-      if (!sess?.agentSpecId) return undefined
-      const spec = refs.harness.store.executionSpec(sess)
-      if (!spec?.skills || spec.skills.length === 0) return undefined
-      if (!skillLoader.isToolAllowed(payload.toolName, spec.skills, spec.tools)) {
+      if (!allowsSkillTool(refs.harness, payload)) {
         return {
           decision: 'deny',
           block: true,
@@ -181,6 +186,12 @@ export function wireHarnessAndChief(params: {
   const harness = new HarnessEngine({
     store: store.harness,
     appStore: store,
+    workspace: {
+      owner: ownerForKnowledge,
+      root: () => store.context.services.workspaceManager?.getActiveWorkspaceRoot() ?? options.runtime?.workspaceDir,
+      stateDir: options.paths?.stateDir,
+    },
+    resolveStreamSession: params.resolveStreamSession,
     dualBrain,
     runtimeRegistry,
     modelPort: config?.chief?.model,
@@ -198,7 +209,7 @@ export function wireHarnessAndChief(params: {
     ...(resolvedLoopbackProxyPort !== undefined ? { loopbackProxyPort: resolvedLoopbackProxyPort } : {}),
     ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
     ...(options.security?.sessionTokenSecret ? { sessionTokenSecret: options.security.sessionTokenSecret } : {}),
-    ...(options.security?.coreMcpServerUrl ? { coreMcpServerUrl: options.security.coreMcpServerUrl } : {}),
+    get coreMcpServerUrl() { return options.security?.coreMcpServerUrl ?? refs.coreMcpServerUrl },
     ...(options.security?.enableStdioMcpMount !== undefined ? { enableStdioMcpMount: options.security.enableStdioMcpMount } : {}),
     mcpDbPath: options.dbPath,
     mcpBrainsDir: dualBrain.baseDir,
@@ -233,20 +244,44 @@ export function wireHarnessAndChief(params: {
     nowMs: options.clock.now().getTime(),
   })
 
+  const readingAccess = (owner: string, scope: string, key?: string): ReadingContext | undefined => {
+    if (owner !== ownerForKnowledge) return
+    const intent = key ? store.outbound.getIntent(owner, key) : undefined
+    if (key && !intent) return
+    const target = streamSchema.safeParse(intent?.target ?? scope)
+    if (!target.success) return { sensitivity: intent?.provenance.some(p => p.sensitivity === 'l4') ? 'l4' : 'unknown' }
+    const session = params.resolveStreamSession(owner, target.data)
+    if (!session || new SessionPreferences(store.rawDb).list(owner).get(session)?.muted) return
+    const sensitivity = intent?.provenance.some(p => p.sensitivity === 'l4')
+      ? 'l4' : config?.chief?.streamSensitivity?.(target.data) ?? 'unknown'
+    return { session, sensitivity }
+  }
+  const styleOptions = () => ({
+    store, memfs: dualBrain.memfs, readingAccess, readingModels: store.context.services.readingModels,
+    onObservation: (principle: string, scopeKey: string) => {
+      evolutionService?.enqueueObservation({
+        owner: ownerForKnowledge, scopeKey, sourceKind: 'style_rule', ruleText: principle, nowMs: options.clock.now().getTime(),
+      })
+    },
+  })
+  store.context.services.onReadingResume.add(async () => { await resumePendingStyle(ownerForKnowledge, styleOptions()) })
+
   const handleStyleLearningSignal = (sig: {
+    signalId: string
     owner: string
     kind: string
     scopeKey?: string | null
     payload?: Record<string, unknown>
     createdAt?: string
   }) => {
+    if (sig.owner !== ownerForKnowledge) return
     if (sig.kind === 'draft_edited' || sig.kind === 'verbal_correction') {
       const payload = sig.payload ?? {}
       const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)
       const editedText = typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null)
       const correctionText = typeof payload.message === 'string' ? payload.message : null
       const signalNowMs = sig.createdAt ? Date.parse(sig.createdAt) || options.clock.now().getTime() : options.clock.now().getTime()
-      const syncRes = learnStyleFromCorrection({
+      learnStyleFromCorrection({
         owner: sig.owner,
         kind: sig.kind,
         scopeKey: sig.scopeKey ?? undefined,
@@ -257,27 +292,11 @@ export function wireHarnessAndChief(params: {
         attributionLedger: memoryRouter.attribution,
         nowMs: signalNowMs,
       })
-      const activeTriage = config?.triageModel ?? triageChatModel
-      if (!syncRes.updated && sig.kind === 'draft_edited' && syncRes.diffAnalysis?.isInstanceSpecificOnly && activeTriage) {
+      if (sig.kind === 'draft_edited' && originalText !== editedText) {
         queueMicrotask(() => {
           void distillSemanticStyleFromCorrectionAsync({
-            owner: sig.owner,
-            kind: 'draft_edited',
-            scopeKey: sig.scopeKey ?? undefined,
-            originalText,
-            editedText,
-            memfs: dualBrain.memfs,
-            triageModel: activeTriage,
-            nowMs: signalNowMs,
-            onObservation: (principle) => {
-              evolutionService?.enqueueObservation({
-                owner: sig.owner,
-                scopeKey: sig.scopeKey ?? 'owner',
-                sourceKind: 'style_rule',
-                ruleText: principle,
-                nowMs: signalNowMs,
-              })
-            },
+            ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',
+            scopeKey: sig.scopeKey, originalText, editedText, nowMs: signalNowMs,
           }).catch(err => config?.onError?.(err))
         })
       }
@@ -290,6 +309,7 @@ export function wireHarnessAndChief(params: {
   })
   memoryRouter.claims.setOnLearningSignal((sig) => {
     handleStyleLearningSignal({
+      signalId: sig.signalId,
       owner: sig.owner,
       kind: sig.kind,
       scopeKey: sig.scopeKey,
@@ -308,6 +328,8 @@ export function wireHarnessAndChief(params: {
         () => options.clock.now().getTime(),
         harness.bootEpoch,
         {
+          configuredOwner: ownerForKnowledge,
+          modelRouter: options.modelRouters?.chief ?? options.modelRouter,
           policyGate,
           hookBus,
           harness,

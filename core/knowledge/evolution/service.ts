@@ -1,5 +1,6 @@
 import { DecisionLoop } from './decision-loop.ts'
 import type { DatabaseSync } from 'node:sqlite'
+import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import type { DualBrainKB } from '../dual-brain.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { MemoryRouter } from '../memory-router.ts'
@@ -16,9 +17,11 @@ import {
 import {
   runSkillPromotionGate,
   type SkillEpisodeRunner,
+  type SkillPromotionGateResult,
   type SkillReplayEpisode,
 } from '../../learning/skill-gate.ts'
 import type { ChatModelPort } from '../../ports.ts'
+import type { ReplayReport } from '../../learning/replay-coordinator.ts'
 import type { SkillLoader } from '../../skills/loader.ts'
 import {
   EvolutionTriageBudget,
@@ -53,6 +56,11 @@ import type {
   QuickDismissalSignal,
 } from './types.ts'
 
+export interface EvolutionReplay {
+  run(): Promise<ReplayReport>
+  revertRule(rule: EvolutionRuleRecord, nowMs: number): void
+}
+
 export interface EvolutionServiceDeps {
   db: DatabaseSync
   owner?: string
@@ -80,7 +88,7 @@ export class EvolutionService {
   private readonly claimsStore?: ClaimsStore
   private readonly attribution?: MemoryAttributionLedger
   private readonly skillLoader?: Pick<SkillLoader, 'reload'>
-  private readonly skillsDir?: string
+  replay?: EvolutionReplay
   private readonly regressionDir?: string
   private readonly tombstoneFilePath?: string
   private readonly triageBudget?: EvolutionTriageBudget
@@ -100,7 +108,6 @@ export class EvolutionService {
     this.claimsStore = deps.claimsStore ?? deps.memoryRouter?.claims
     this.attribution = deps.attributionLedger ?? deps.memoryRouter?.attribution ?? new MemoryAttributionLedger(deps.db, deps.nowMs)
     this.skillLoader = deps.skillLoader
-    this.skillsDir = deps.skillsDir
     this.regressionDir = deps.regressionDir
     this.tombstoneFilePath = deps.tombstoneFilePath
     this.triageBudget = deps.triageDistill ? new EvolutionTriageBudget(deps.triageDistill) : undefined
@@ -131,8 +138,6 @@ export class EvolutionService {
       db: this.db,
       memfs: this.dualBrain?.memfs,
       claimsStore: this.claimsStore,
-      skillLoader: this.skillLoader,
-      skillsDir: this.skillsDir,
       nowMs: this.nowMs,
     }
   }
@@ -142,7 +147,24 @@ export class EvolutionService {
   }
 
   private revertRuleSideEffects(rule: EvolutionRuleRecord, nowMs = this.nowMs()): void {
+    this.replay?.revertRule(rule, nowMs)
     revertEvolutionRuleSideEffects(this.sideEffectDeps(), rule, nowMs)
+  }
+
+  reloadSkills(): void {
+    void Promise.resolve().then(() => this.skillLoader?.reload()).catch(() => {})
+  }
+
+  async replaySkill(slug: string, skillMarkdown: string, episodes: readonly SkillReplayEpisode[]): Promise<SkillPromotionGateResult> {
+    return runSkillPromotionGate({
+      slug, skillMarkdown, episodes, maxEpisodes: episodes.length, runEpisode: this.skillEpisodeRunner,
+      sandboxProbe: () => {
+        const check = validateDistilledSkillTools(skillMarkdown, SKILL_DISTILL_TOOL_ALLOWLIST)
+        const safe = !!skillMarkdown && check.allowed && !PRIVILEGE_ESCALATION_RE.test(skillMarkdown)
+          && !detectL4OrSecretLeak(skillMarkdown).leaked
+        return { passed: safe, reason: check.reason ?? (safe ? 'Static validation passed' : 'Unsafe skill content') }
+      },
+    })
   }
 
   async runZeroRegressionCheck(input: EvolutionRegressionCheckInput): Promise<EvolutionRegressionCheckResult> {
@@ -163,21 +185,11 @@ export class EvolutionService {
     }
     if (input.sourceKind === 'skill_candidate') {
       const md = typeof input.payload.skillMarkdown === 'string' ? input.payload.skillMarkdown : ''
-      if (md) {
-        const toolCheck = validateDistilledSkillTools(md, SKILL_DISTILL_TOOL_ALLOWLIST)
-        if (!toolCheck.allowed) {
-          return { passed: false, reason: toolCheck.reason ?? 'Disallowed skill tools', checkedAt: now }
-        }
-      }
       const slug = typeof input.payload.skillSlug === 'string' ? input.payload.skillSlug : 'skill-candidate'
       const episodes = Array.isArray(input.payload.episodes)
         ? input.payload.episodes as SkillReplayEpisode[]
         : []
-      const replay = await runSkillPromotionGate({
-        slug,
-        episodes,
-        ...(this.skillEpisodeRunner ? { runEpisode: this.skillEpisodeRunner } : {}),
-      })
+      const replay = await this.replaySkill(slug, md, episodes)
       if (!replay.passed) {
         return { passed: false, reason: replay.reason, checkedAt: now, details: { replay } }
       }
@@ -331,12 +343,9 @@ export class EvolutionService {
     scopeKey?: string
     title: string
     description: string
-    candidatePath: string
-    targetPath: string
     skillMarkdown: string
     runCount: number
     episodes?: readonly SkillReplayEpisode[]
-    runEpisode?: SkillEpisodeRunner
     nowMs?: number
   }): Promise<ObserveImplicitResult> {
     const now = opts.nowMs ?? this.nowMs()
@@ -353,8 +362,6 @@ export class EvolutionService {
         skillSlug: opts.slug,
         title: opts.title || `/${opts.slug}`,
         summary: opts.description,
-        candidatePath: opts.candidatePath,
-        targetPath: opts.targetPath,
         skillMarkdown: opts.skillMarkdown,
         runCount: opts.runCount,
         ...(opts.episodes ? { episodes: opts.episodes } : {}),
@@ -413,7 +420,7 @@ export class EvolutionService {
     ruleId: string,
     opts: { positive: boolean; scopeKey?: string; verdictDowngrade?: boolean; reason?: string; nowMs?: number },
   ): { rule: EvolutionRuleApiView | null; transitionedTo: EvolutionRuleStatus | null } {
-    const res = this.store.recordAdoption(owner, ruleId, opts)
+    const res = withStoreSavepoint(this.db, () => this.store.recordAdoption(owner, ruleId, opts))
     if (res.rule && (res.rule.status !== 'tombstoned' || res.transitionedTo)) {
       this.logAttribution(owner, ruleId, opts.scopeKey ?? res.rule.scopeKey,
         opts.verdictDowngrade ? 'rejected' : (opts.positive ? 'used_approved' : 'edited'), opts.nowMs)
@@ -430,12 +437,12 @@ export class EvolutionService {
   }
 
   blacklistRule(owner: string, ruleId: string, nowMs = this.nowMs(), reason?: string): EvolutionRuleApiView | null {
-    const r = this.store.blacklistRule(owner, ruleId, nowMs, reason)
+    const r = withStoreSavepoint(this.db, () => this.store.blacklistRule(owner, ruleId, nowMs, reason))
     return r ? toEvolutionRuleApiView(r) : null
   }
 
   undoRule(owner: string, ruleId: string, nowMs = this.nowMs()): EvolutionRuleApiView | null {
-    const r = this.store.undoRule(owner, ruleId, nowMs)
+    const r = withStoreSavepoint(this.db, () => this.store.undoRule(owner, ruleId, nowMs))
     return r ? toEvolutionRuleApiView(r) : null
   }
 

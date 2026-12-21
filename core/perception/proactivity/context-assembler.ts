@@ -140,7 +140,7 @@ export class AudienceTaintAssembler {
     const redlineWarnings = new Set<string>()
 
     const roster = query.caller === 'external_draft' && query.targetAudienceScope
-      ? this.findRosterForScope(query.owner, query.targetAudienceScope) : undefined
+      ? this.graph.identity.audience(query.owner, query.targetAudienceScope) : undefined
     const members = query.targetAudienceMembers
     const audienceMismatch = Boolean(query.hasExternalTenantMembers || roster?.blocked ||
       (members && (!members.length || !roster || members.some(m => !roster.members.has(m)))))
@@ -286,17 +286,6 @@ export class AudienceTaintAssembler {
       fencedPromptBlock: fenced,
       estimatedTokens: estimateTokens(fenced),
       latencyMs,
-    }
-  }
-
-  private findRosterForScope(owner: string, scope: AudienceScope) {
-    const rows = this.db.prepare(`SELECT members_json, external_members_json, sensitivity
-      FROM stream_rosters WHERE owner=? AND audience_scope=? LIMIT 2`).all(owner, scope)
-    const row = rows[0]
-    if (!row) return
-    return {
-      members: new Set(JSON.parse(String(row.members_json)) as string[]),
-      blocked: rows.length !== 1 || row.sensitivity !== 'normal' || JSON.parse(String(row.external_members_json)).length !== 0,
     }
   }
 }

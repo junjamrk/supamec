@@ -54,7 +54,7 @@ export function forwardedMessage(input:unknown,tenant:string):Ref|undefined {
   if(id && id!==feishuId(row.msg_id))return formatRef({platform:'feishu',tenant,kind:'message',nativeId:id})
 }
 
-function postBlocks(data: Row, ctx: FeishuContext): Block[] {
+function postBlocks(data: Row, ctx: FeishuContext, message: Ref): Block[] {
   const localized = record(data.zh_cn ?? data.en_us ?? data)
   const blocks: Block[] = []
   if (displayText(localized.title)) blocks.push(textBlock(text(localized.title)))
@@ -73,9 +73,13 @@ function postBlocks(data: Row, ctx: FeishuContext): Block[] {
         const id = feishuId(n.user_id)
         const name = displayText(n.user_name) || label || '@'
         spans.push(id ? { type: 'mention', ref: feishuRef(ctx, 'participant', id), label: name } : { type: 'text', text: name })
-      } else if (n.tag === 'img' && feishuId(n.image_key)) {
+      } else {
         flush()
-        blocks.push({ type: 'image', ref: feishuRef(ctx, 'entity', feishuId(n.image_key)!) })
+        const key = feishuId(n.tag === 'img' ? n.image_key ?? n.img_key : n.file_key)
+        const ref = key ? feishuRef(ctx, 'entity', key) : message
+        if (n.tag === 'img') blocks.push({ type: 'image', ref })
+        else if (n.tag === 'media' || n.tag === 'file') blocks.push({ type: 'file', ref, name: displayText(n.file_name) || label })
+        else blocks.push({ type: 'system', text: label })
       }
     }
     flush()
@@ -152,11 +156,11 @@ function contentBlocks(row: Row, kind: string, ctx: FeishuContext, message: Ref)
       return [normalizeFeishuCard({ content_data: row.content_data, content: text(row.content) }, { platform: 'feishu', tenant: ctx.tenant })]
     case 'TEXT': return [textWithMentions(displayText(data.text) || summary, data.mentions ?? row.mentions, ctx)]
     case 'POST': {
-      const blocks = postBlocks(record(data.post ?? data), ctx)
-      return blocks.length ? blocks : [textBlock(summary || '[富文本]')]
+      const blocks = postBlocks(record(data.post ?? data), ctx, message)
+      return blocks.length ? blocks : [{ type: 'system', text: summary || '[富文本]' }]
     }
     case 'SYSTEM': return [{ type: 'system', text: summary || '系统消息' }]
-    case 'STICKER': return [textBlock('[表情]')]
+    case 'STICKER': return [{ type: 'image', ref: message, alt: '[表情]' }]
     case 'FILE': case 'IMAGE': {
       const key = feishuId(kind === 'FILE' ? data.file_key : data.image_key ?? data.img_key)
       // The SDK also accepts the source message ID for attachment resolution.

@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { normalizeAgentMemoryScope, type AgentSpecSeed } from './agent-spec.ts'
+import { isChiefSpec } from './chief-spec.ts'
 import type { AgentSpec } from './schema.ts'
 import type { HarnessStore, UpsertAgentSpecInput } from './store.ts'
 import {
@@ -65,6 +66,7 @@ export class AgentSpecSyncService {
   private readonly onError?: (error: unknown) => void
   private routineScheduler?: AgentSpecRoutineSchedulerLike
   private readonly onSyncTriggers?: (spec: AgentSpec | null, specId: string) => void
+  private readonly clearNotes?: (owner: string, specId: string) => void
 
   private readonly watchManager: SpecWatchManager
   private readonly suppressedWriteHashes = new Map<string, string>()
@@ -80,6 +82,7 @@ export class AgentSpecSyncService {
     this.onSyncTriggers = opts.onSyncTriggers
     this.onConflict = opts.onConflict
     this.onError = opts.onError
+    this.clearNotes = opts.clearNotes
     this.watchManager = new SpecWatchManager({
       debounceMs: Math.max(10, opts.debounceMs ?? 300),
       onSyncFile: (fullPath) => {
@@ -100,7 +103,7 @@ export class AgentSpecSyncService {
   formatAvailableSubagentsPrompt(owner?: string): string {
     const specs = this.store
       .listAgentSpecs(owner, { includeDeleted: false, includeDisabled: false })
-      .filter((s) => s.enabled !== false && s.deletedAt == null)
+      .filter((s) => s.enabled !== false && s.deletedAt == null && !isChiefSpec(s))
       .sort((a, b) => a.specId.localeCompare(b.specId))
     if (specs.length === 0) return ''
     const lines = specs.map((s) => {
@@ -118,6 +121,15 @@ export class AgentSpecSyncService {
       onSyncTriggers: this.onSyncTriggers,
       onError: this.onError,
     })
+  }
+
+  /** The one way an assistant is deleted: its notes, its row, its triggers. Notes go first, so a crash in between
+   * leaves a live assistant without notes, never a later assistant of the same id with them. */
+  private retire(specId: string, owner: string, opts: { soft: boolean; nowMs: number }): boolean {
+    this.clearNotes?.(owner, specId)
+    const deleted = this.store.deleteAgentSpec(specId, opts)
+    if (deleted) this.removeSpecTriggers(specId, owner)
+    return deleted
   }
 
   private removeSpecTriggers(specId: string, owner = this.defaultOwner): void {
@@ -156,6 +168,12 @@ export class AgentSpecSyncService {
       defaultOwner: this.defaultOwner,
       mtimeMs: this.nowMs(),
     })
+    if (isChiefSpec(parsed)) {
+      throw new AgentSpecValidationError(parsed.specId, 'Import Chief through owner settings')
+    }
+    if (this.store.isProgramAssistant(parsed.owner, parsed.specId)) {
+      throw new AgentSpecValidationError(parsed.specId, 'Edit program assistants through owner settings')
+    }
     const layer = opts.targetLayer ?? 'global'
     const filePath = this.specFilePath(parsed.specId, layer)
     const saved = this.upsertParsedFileToDb(parsed, opts.writeToFile ? filePath : null)
@@ -287,10 +305,8 @@ export class AgentSpecSyncService {
         return { specId: fallbackSpecId, action: 'skipped', conflict: false }
       }
       const existing = this.store.getAgentSpec(fallbackSpecId, { includeDeleted: true })
-      if (existing && existing.deletedAt == null) {
-        const now = this.nowMs()
-        this.store.deleteAgentSpec(fallbackSpecId, { soft: true, nowMs: now })
-        this.removeSpecTriggers(fallbackSpecId, existing.owner)
+      if (existing && existing.deletedAt == null && !this.databaseOnly(existing)) {
+        this.retire(fallbackSpecId, existing.owner, { soft: true, nowMs: this.nowMs() })
         return { specId: fallbackSpecId, action: 'deleted_db', conflict: false, spec: null }
       }
       return { specId: fallbackSpecId, action: 'unchanged', conflict: false }
@@ -320,6 +336,10 @@ export class AgentSpecSyncService {
     }
 
     const existing = this.store.getAgentSpec(parsed.specId, { includeDeleted: true })
+    // Watched Markdown is outside the owner's authenticated edit and elevation checks.
+    if (isChiefSpec(parsed) || (existing && this.databaseOnly(existing))) {
+      return { specId: parsed.specId, action: 'skipped', conflict: false, spec: existing }
+    }
     if (!existing) {
       const saved = this.upsertParsedFileToDb(parsed, absPath)
       return {
@@ -341,8 +361,7 @@ export class AgentSpecSyncService {
 
     if (parsed.deletedAt != null) {
       if (parsed.updatedAt >= existing.updatedAt) {
-        this.store.deleteAgentSpec(parsed.specId, { soft: true, nowMs: parsed.deletedAt })
-        this.removeSpecTriggers(parsed.specId, existing.owner)
+        this.retire(parsed.specId, existing.owner, { soft: true, nowMs: parsed.deletedAt })
         unlinkSync(absPath)
         return { specId: parsed.specId, action: 'deleted_db', conflict: false, spec: null }
       }
@@ -422,8 +441,16 @@ export class AgentSpecSyncService {
     return { specId: parsed.specId, action: 'db_to_file', conflict: false, spec: written }
   }
 
+  private databaseOnly(spec: AgentSpec): boolean {
+    return isChiefSpec(spec) || this.store.isProgramAssistant(spec.owner, spec.specId)
+  }
+
   syncDbToFile(specId: string): AgentSpecSyncItemResult {
     const spec = this.store.getAgentSpec(specId, { includeDeleted: true })
+    if (spec && this.databaseOnly(spec)) {
+      this.syncSpecTriggers(spec)
+      return { specId, action: 'unchanged', conflict: false, spec }
+    }
     const filePath = spec?.sourcePath && spec.sourcePath.endsWith('.md') ? spec.sourcePath : this.specFilePath(specId)
     if (!spec) {
       this.removeSpecTriggers(specId)
@@ -470,6 +497,10 @@ export class AgentSpecSyncService {
   deleteSpec(specId: string, opts: { soft?: boolean; nowMs?: number } = {}): boolean {
     const now = opts.nowMs ?? this.nowMs()
     const existing = this.store.getAgentSpec(specId, { includeDeleted: true })
+    if (existing && isChiefSpec(existing)) return false
+    if (existing && this.store.isProgramAssistant(existing.owner, specId)) {
+      return this.retire(specId, existing.owner, { soft: opts.soft ?? true, nowMs: now })
+    }
     for (const candidate of [
       existing?.sourcePath ?? null,
       this.specFilePath(specId, 'global'),
@@ -479,11 +510,7 @@ export class AgentSpecSyncService {
         unlinkSync(candidate)
       }
     }
-    const deleted = this.store.deleteAgentSpec(specId, { soft: opts.soft ?? true, nowMs: now })
-    if (deleted) {
-      this.removeSpecTriggers(specId, existing?.owner ?? this.defaultOwner)
-    }
-    return deleted
+    return this.retire(specId, existing?.owner ?? this.defaultOwner, { soft: opts.soft ?? true, nowMs: now })
   }
 
   private syncDirectoryLayer(
@@ -516,6 +543,9 @@ export class AgentSpecSyncService {
   }
 
   publishPackPreset(preset: AgentSpecSeed): AgentSpec {
+    if (isChiefSpec({ specId: preset.specId.trim(), owner: preset.owner ?? this.defaultOwner })) {
+      throw new AgentSpecValidationError(preset.specId, 'Chief cannot be replaced by a pack preset')
+    }
     validateAgentSpecSandboxTier(preset.specId, preset.runtimeId, preset.sandboxTier)
     const now = preset.updatedAt ?? this.nowMs()
     const saved = this.store.upsertAgentSpec({
@@ -602,9 +632,8 @@ export class AgentSpecSyncService {
       if (seenSpecIds.has(spec.specId)) continue
       try {
         const expectedPath = spec.sourcePath ?? this.specFilePath(spec.specId)
-        if (spec.sourcePath && !existsSync(expectedPath)) {
-          this.store.deleteAgentSpec(spec.specId, { soft: true, nowMs: this.nowMs() })
-          this.removeSpecTriggers(spec.specId, spec.owner)
+        if (spec.sourcePath && !this.databaseOnly(spec) && !existsSync(expectedPath)) {
+          this.retire(spec.specId, spec.owner, { soft: true, nowMs: this.nowMs() })
           synced.push({ specId: spec.specId, action: 'deleted_db', conflict: false, spec: null })
         } else if (!seededPresetIds.has(spec.specId)) {
           const res = this.syncDbToFile(spec.specId)

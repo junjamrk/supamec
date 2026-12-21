@@ -78,7 +78,7 @@ export function detectToolEnvironment(opts: {
         ? 'srt'
         : 'seatbelt_ro'
 
-  const recommendedPacks = ['coding', 'research', 'voice']
+  const recommendedPacks = ['coding', 'research', 'work']
   if (binaries.gh || binaries.git) recommendedPacks.push('github')
   for (const probe of allProbes) {
     if (binaries[probe.bin]) recommendedPacks.push(probe.id)

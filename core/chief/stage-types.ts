@@ -14,6 +14,8 @@ import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { PerceptionStatsSnapshot } from '../proactivity/perception-bridge.ts'
 import type { ToolRegistry, GroundingReceipt as ContractGroundingReceipt } from '../tools/registry.ts'
 import type { ChiefHostFacts } from './host-facts.ts'
+import type { ChiefDispatch } from './dispatch.ts'
+import type { ModelRouter } from '../model/router.ts'
 import type { ChiefIntentClassification, RecommendedHarnessPlan } from './intent-router.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel, toModelToolSpecs } from './tools.ts'
 
@@ -94,6 +96,7 @@ export interface ChiefAskResult {
 export type ChiefStreamChunk = StreamChunk & { result?: ChiefAskResult }
 
 export interface ChiefAskInput {
+  mainConversation?: boolean
   question: string
   history?: readonly ChatTurnMessage[]
   sensitivity?: 'normal' | 'l4' | 'unknown'
@@ -132,6 +135,8 @@ export interface PostTurnEvolutionPayload {
 }
 
 export interface ChiefAgentOptions {
+  configuredOwner?: string
+  modelRouter?: ModelRouter
   policyGate?: UnifiedPolicyGate
   hookBus?: HookBus
   harness?: HarnessFacade
@@ -164,6 +169,7 @@ export interface TurnContextState {
   maxTotalTokens: number
   maxToolChars: number
   effectiveModel: string
+  dispatch: ChiefDispatch
   caller: 'owner' | 'external'
   isFirstPartyModel: boolean
   triageModel?: ChatModelPort | ModelPort
@@ -256,7 +262,7 @@ export interface SlowTailConvergenceResult {
 }
 
 export interface ActiveSessionEntry {
-  loop: HarnessAgentLoop
+  loop?: HarnessAgentLoop
   harness: HarnessFacade
   runId: string
   aborted: boolean

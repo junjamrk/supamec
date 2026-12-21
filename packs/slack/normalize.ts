@@ -9,7 +9,7 @@ export interface SlackContext {
   name?(userId: string): string | undefined
 }
 
-const tsPattern = /^\d{9,11}\.\d{1,9}$/u
+export const tsPattern = /^\d{9,11}\.\d{1,9}$/u
 const idPattern = /^[A-Z0-9]{2,}$/u
 /** Subtypes that carry conversation content. Membership and channel-settings notices are skipped. */
 const contentSubtypes: ReadonlySet<string> = immutableSet(['file_share', 'thread_broadcast', 'bot_message', 'me_message'])
@@ -20,8 +20,8 @@ export const slackMessageRef = (ctx: Pick<SlackContext, 'teamId'>, channel: stri
   slackRef(ctx, 'message', channel + '/' + ts)
 
 export const str = (value: unknown) => typeof value === 'string' ? value : undefined
-export const records = (value: unknown): SlackRecord[] =>
-  Array.isArray(value) ? value.filter((v): v is SlackRecord => Boolean(v) && typeof v === 'object') : []
+export const isRecord = (value: unknown): value is SlackRecord => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+export const records = (value: unknown): SlackRecord[] => Array.isArray(value) ? value.filter(isRecord) : []
 const time = (ts: string) => new Date(Math.floor(Number(ts) * 1000)).toISOString()
 export const unescape = (text: string) => text.replace(/&lt;/gu, '<').replace(/&gt;/gu, '>').replace(/&amp;/gu, '&')
 const safeUrl = (value: string | undefined) => value && /^(?:https?|mailto):/iu.test(value) ? value : undefined
@@ -50,23 +50,23 @@ export function slackSpans(text: string, ctx: SlackContext): Span[] {
   return spans
 }
 
-function blocks(message: SlackRecord, ctx: SlackContext): Block[] {
+function blocks(message: SlackRecord, ctx: SlackContext, messageRef: Ref): Block[] {
   const out: Block[] = []
   const text = str(message.text)
   if (text?.trim()) out.push({ type: 'text', spans: slackSpans(text, ctx) })
-  for (const file of records(message.files)) {
+  const files = records(message.files)
+  if (message.subtype === 'file_share' && !files.length) out.push({ type: 'file', ref: messageRef, name: '' })
+  for (const file of files) {
     const id = str(file.id)
-    if (!id) continue
-    const ref = slackRef(ctx, 'entity', 'file/' + id)
-    const name = str(file.name) ?? str(file.title) ?? id
+    const ref = id ? slackRef(ctx, 'entity', 'file/' + id) : messageRef
+    const name = str(file.name) ?? str(file.title) ?? id ?? ''
     out.push(str(file.mimetype)?.startsWith('image/') ? { type: 'image', ref, alt: name } : { type: 'file', ref, name })
   }
   for (const attachment of records(message.attachments)) {
     const url = safeUrl(str(attachment.title_link) ?? str(attachment.from_url) ?? str(attachment.original_url))
-    const title = str(attachment.title) ?? str(attachment.fallback) ?? url
-    if (!title) continue
     const body = str(attachment.text)
-    out.push({ type: 'card', title, body: body?.trim() ? [{ type: 'text', spans: slackSpans(body, ctx) }] : [],
+    const title = str(attachment.title) || str(attachment.fallback) || url || body || ''
+    out.push({ type: 'card', title, body: body?.trim() && body !== title ? [{ type: 'text', spans: slackSpans(body, ctx) }] : [],
       fields: [], links: url ? [{ label: title, url }] : [] })
   }
   return out
@@ -74,7 +74,9 @@ function blocks(message: SlackRecord, ctx: SlackContext): Block[] {
 
 function author(message: SlackRecord) {
   const user = str(message.user), bot = str(message.bot_id)
-  return { id: user ?? bot ?? 'USLACKBOT', bot: Boolean(bot) || message.subtype === 'bot_message' || !user }
+  if (bot && idPattern.test(bot)) return { id: bot, bot: true }
+  if (!user || !idPattern.test(user)) return { id: 'USLACKBOT', bot: true }
+  return { id: user, bot: Boolean(bot || message.bot_profile) || message.subtype === 'bot_message' || user === 'USLACKBOT' }
 }
 
 function base(message: SlackRecord, channel: string, ctx: SlackContext) {
@@ -93,20 +95,22 @@ function base(message: SlackRecord, channel: string, ctx: SlackContext) {
 /** Current message state as returned by conversations.history/replies. An edited message also
  * yields its latest revision, matching the live message_changed event id. */
 export function normalizeSlackMessage(message: SlackRecord, channel: string, ctx: SlackContext): Change[] {
+  if (message.channel && message.channel !== channel) return []
   const subtype = str(message.subtype)
   const { ts, common } = base(message, channel, ctx)
   const id = slackMessageRef(ctx, channel, ts)
   if (subtype === 'tombstone') {
     return [{ ...common, id: slackRef(ctx, 'message', channel + '/' + ts + '#deleted'), kind: 'message.recalled',
-      target: id, occurredAt: time(ts), raw: message }]
+      target: id, occurredAt: time(ts) }]
   }
   if (subtype && !contentSubtypes.has(subtype)) return []
-  const content = { blocks: blocks(message, ctx) }
-  const created: Change = { ...common, id, kind: 'message.created', occurredAt: time(ts), content, raw: message }
-  const edited = message.edited && typeof message.edited === 'object' ? str((message.edited as SlackRecord).ts) : undefined
+  if (!common.thread && (subtype === 'thread_broadcast' || (message.thread_ts !== undefined && message.thread_ts !== ts))) return []
+  const content = { blocks: blocks(message, ctx, id) }
+  const created: Change = { ...common, id, kind: 'message.created', occurredAt: time(ts), content }
+  const edited = isRecord(message.edited) ? str(message.edited.ts) : undefined
   if (!edited || !tsPattern.test(edited) || edited === ts) return [created]
   return [created, { ...common, id: slackRef(ctx, 'message', channel + '/' + ts + '@' + edited), kind: 'message.edited',
-    target: id, rev: edited, occurredAt: time(edited), content, raw: message }]
+    target: id, rev: edited, occurredAt: time(edited), content }]
 }
 
 /** Socket Mode `message` event, including message_changed and message_deleted. */
@@ -115,20 +119,36 @@ export function normalizeSlackEvent(event: SlackRecord, ctx: SlackContext): Chan
   if (!channel || !idPattern.test(channel)) return []
   switch (str(event.subtype)) {
     case 'message_changed': {
-      const message = event.message && typeof event.message === 'object' ? event.message as SlackRecord : undefined
-      // Unfurls and reply counters also arrive as message_changed, without an edit stamp.
-      if (!message?.edited) return []
-      return normalizeSlackMessage(message, channel, ctx).filter(row => row.kind === 'message.edited')
+      const message = isRecord(event.message) ? event.message : undefined
+      if (!message) return []
+      // A late preview is new content even if the sender did not edit the text. A reply count alone isn't.
+      const previous = isRecord(event.previous_message) ? event.previous_message : undefined
+      const stamp = str(event.event_ts) ?? str(event.ts)
+      const media = records(message.attachments).length || records(message.files).length || message.subtype === 'file_share'
+      const changed = media && (!previous || JSON.stringify([message.attachments, message.files]) !==
+        JSON.stringify([previous.attachments, previous.files]))
+      if (!changed || !stamp || !tsPattern.test(stamp)) {
+        if (!message.edited) return []
+        return normalizeSlackMessage(message, channel, ctx).filter(row => row.kind === 'message.edited')
+      }
+      // Preserve the live event ID. History keeps the text revision but loses
+      // the separate preview time, so bind both clocks in the revision token.
+      const edited = isRecord(message.edited) ? str(message.edited.ts) : undefined
+      const revision = { ...message, edited: { ts: stamp } }
+      const rows = normalizeSlackMessage(revision, channel, ctx).filter(row => row.kind === 'message.edited')
+      if (edited === stamp) return rows
+      const textVersion = message.edited === undefined ? 'initial' : edited && tsPattern.test(edited) ? edited : 'invalid'
+      return rows.map(row => ({ ...row, rev: 'preview:' + stamp + ':' + textVersion }))
     }
     case 'message_deleted': {
       const ts = str(event.deleted_ts)
       if (!ts || !tsPattern.test(ts)) return []
-      const previous = event.previous_message && typeof event.previous_message === 'object'
-        ? event.previous_message as SlackRecord : { ts }
+      const previous = isRecord(event.previous_message) ? event.previous_message : { ts }
+      if (previous.channel && previous.channel !== channel) return []
       const { common } = base({ ...previous, ts }, channel, ctx)
       const at = str(event.event_ts) ?? str(event.ts) ?? ts
       return [{ ...common, id: slackRef(ctx, 'message', channel + '/' + ts + '#deleted'), kind: 'message.recalled',
-        target: slackMessageRef(ctx, channel, ts), occurredAt: time(tsPattern.test(at) ? at : ts), raw: event }]
+        target: slackMessageRef(ctx, channel, ts), occurredAt: time(tsPattern.test(at) ? at : ts) }]
     }
     default:
       return normalizeSlackMessage(event, channel, ctx)

@@ -2,13 +2,13 @@
 import Foundation
 
 extension CoreAPI {
-  /// Creates a routine, optionally bound to one of the owner's agent specs. Owner token only.
+  /// Creates an automation for an enabled assistant or chief.
   /// `POST /api/routines`
   public static func createRoutine(_ body: RoutineCreateRequest) -> CoreRequest<CreateRoutineResponse> {
     CoreRequest(method: .post, path: ["api", "routines"], body: body)
   }
 
-  /// Deletes a routine. Owner token only.
+  /// Deletes an owner-created automation.
   /// `DELETE /api/routines/{routineId}`
   public static func deleteRoutine(routineId: String) -> CoreRequest<DeleteRoutineResponse> {
     CoreRequest(method: .delete, path: ["api", "routines", routineId])
@@ -20,19 +20,31 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "routines", routineId])
   }
 
-  /// The owner's routines.
+  /// Owner automation results and linked briefings, newest first.
+  /// `GET /api/routines/results`
+  public static func listAutomationResults() -> CoreRequest<ListAutomationResultsResponse> {
+    CoreRequest(method: .get, path: ["api", "routines", "results"])
+  }
+
+  /// The latest 50 runs, newest first.
+  /// `GET /api/routines/{routineId}/runs`
+  public static func listRoutineRuns(routineId: String) -> CoreRequest<ListRoutineRunsResponse> {
+    CoreRequest(method: .get, path: ["api", "routines", routineId, "runs"])
+  }
+
+  /// Lists routines owned by the caller.
   /// `GET /api/routines`
-  public static func listRoutines() -> CoreRequest<ListRoutinesResponse> {
-    CoreRequest(method: .get, path: ["api", "routines"])
+  public static func listRoutines(by: String? = nil) -> CoreRequest<ListRoutinesResponse> {
+    CoreRequest(method: .get, path: ["api", "routines"], query: CoreAPI.query(["by": by]))
   }
 
-  /// Triggers a routine now. Responds 500 with the routine when the executor fails, 503 when none is configured. Owner token only.
+  /// Runs a routine now. Failed or interrupted executions return an error.
   /// `POST /api/routines/{routineId}/run`
-  public static func runRoutine(routineId: String) -> CoreRequest<RunRoutineResponse> {
-    CoreRequest(method: .post, path: ["api", "routines", routineId, "run"])
+  public static func runRoutine(routineId: String, _ body: RunRoutineBody) -> CoreRequest<RunRoutineResponse> {
+    CoreRequest(method: .post, path: ["api", "routines", routineId, "run"], body: body)
   }
 
-  /// Updates, pauses, resumes or parks a routine; `run_now` triggers it like the run route. Owner token only.
+  /// Updates a routine. Plan edits replace the full plan and preserve its origin.
   /// `PATCH /api/routines/{routineId}`
   public static func updateRoutine(routineId: String, _ body: RoutinePatchRequest) -> CoreRequest<UpdateRoutineResponse> {
     CoreRequest(method: .patch, path: ["api", "routines", routineId], body: body)

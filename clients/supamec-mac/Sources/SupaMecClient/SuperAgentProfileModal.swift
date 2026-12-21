@@ -25,14 +25,14 @@ public struct SuperAgentProfileModal: View {
   public var body: some View {
     VStack(spacing: 0) {
       HStack {
-        Text("头像与身份设定").font(Theme.font(17, .bold))
+        Text(sessionText("profile_heading")).font(Theme.font(17, .bold))
         Spacer()
         Button(action: onClose) {
           Image(systemName: "xmark")
             .font(.system(size: 11.5, weight: .bold))
             .foregroundStyle(Theme.muted)
             .frame(width: 28, height: 28)
-            .background(Color(rgb: 0xf2f2f5), in: Circle())
+            .background(Theme.ink.opacity(0.06), in: Circle())
         }
         .keyboardShortcut(.cancelAction)
       }
@@ -44,17 +44,17 @@ public struct SuperAgentProfileModal: View {
           Button {
             store.profileTab = t
           } label: {
-            Text(verbatim: t.label)
+            Text(verbatim: sessionText(t == .me ? "profile_owner" : "profile_assistant"))
               .font(Theme.font(12.5, active ? .bold : .medium))
               .foregroundStyle(active ? Theme.ink : Theme.muted)
               .frame(maxWidth: .infinity).frame(height: 29)
-              .background(active ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .background(active ? Theme.surface : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
               .shadow(color: active ? .black.opacity(0.06) : .clear, radius: 2, y: 1)
           }
         }
       }
       .padding(3)
-      .background(Color(rgb: 0xf0f0f3), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .background(Theme.ink.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
       .padding(.horizontal, 22).padding(.bottom, 14)
 
       Divider()
@@ -62,9 +62,9 @@ public struct SuperAgentProfileModal: View {
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
           if let err = errorHint {
-            Text(verbatim: err).font(Theme.font(11.5)).foregroundStyle(Color(rgb: 0xc0352b))
+            Text(verbatim: err).font(Theme.font(11.5)).foregroundStyle(DeskColors.danger)
               .padding(9).frame(maxWidth: .infinity, alignment: .leading)
-              .background(Color(rgb: 0xfdeeed), in: RoundedRectangle(cornerRadius: 9))
+              .background(DeskColors.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
           }
           if store.profileTab == .me {
             meTab
@@ -78,18 +78,18 @@ public struct SuperAgentProfileModal: View {
       Divider()
 
       HStack(spacing: 8) {
-        Button("恢复默认") {
+        Button(sessionText("profile_reset")) {
           memory.resetProfileToDefault()
           loadDraft()
         }
         .font(Theme.font(12, .medium)).foregroundStyle(Theme.muted)
         Spacer()
-        Button("取消", action: onClose).modifier(DeskPillStyle())
-        Button("保存更改") {
+        Button(sessionText("btn_cancel"), action: onClose).modifier(DeskPillStyle())
+        Button(sessionText("profile_save")) {
           memory.saveProfile(draft, newOwnerImage: pendingOwnerJPEG, newAssistantImage: pendingAssistantJPEG)
           onClose()
         }
-        .font(Theme.font(12.5, .semibold)).foregroundStyle(.white)
+        .font(Theme.font(12.5, .semibold)).foregroundStyle(Theme.surface)
         .padding(.horizontal, 16).frame(height: 31)
         .background(Theme.ink, in: Capsule())
       }
@@ -97,8 +97,9 @@ public struct SuperAgentProfileModal: View {
     }
     .frame(width: 472)
     .frame(minHeight: 460, maxHeight: 640)
-    .background(.white, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    .compositingGroup()
     .shadow(color: .black.opacity(0.22), radius: 34, y: 14)
     .foregroundStyle(Theme.ink)
     .buttonStyle(.plain)
@@ -127,16 +128,16 @@ public struct SuperAgentProfileModal: View {
           .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
 
           VStack(alignment: .leading, spacing: 7) {
-            Text("个人头像").font(Theme.font(13.5, .bold))
-            Text("自动居中裁切为 160×160 JPEG，实时同步左侧栏与对话气泡。")
+            Text(sessionText("mac_profile_owner_avatar")).font(Theme.font(13.5, .bold))
+            Text(sessionText("mac_profile_crop_hint"))
               .font(Theme.font(11)).foregroundStyle(Theme.muted)
             HStack(spacing: 8) {
-              Button("上传本地图片…") { pickImage(forAssistant: false) }
-                .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+              Button(sessionText("profile_upload") + "…") { pickImage(forAssistant: false) }
+                .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.surface)
                 .padding(.horizontal, 12).frame(height: 27)
                 .background(Theme.ink, in: Capsule())
               if draft.avatarKind == .file {
-                Button("移除图片") {
+                Button(sessionText("profile_remove_image")) {
                   draft.avatarKind = .mono
                   pendingOwnerJPEG = nil
                   pendingOwnerPreview = nil
@@ -151,20 +152,20 @@ public struct SuperAgentProfileModal: View {
       tile {
         VStack(alignment: .leading, spacing: 10) {
           HStack {
-            Text("文字缩写（1–2 字）").font(Theme.font(12, .semibold))
+            Text(sessionText("profile_initials")).font(Theme.font(12, .semibold))
             Spacer()
-            TextField("我", text: $draft.avatarText)
+            TextField(sessionText("mac_profile_initials_example"), text: $draft.avatarText)
               .textFieldStyle(.plain)
               .font(Theme.font(13, .bold))
               .multilineTextAlignment(.center)
               .frame(width: 68, height: 28)
-              .background(.white, in: RoundedRectangle(cornerRadius: 8))
+              .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
               .onChange(of: draft.avatarText) { val in
                 if val.count > 2 { draft.avatarText = String(val.prefix(2)) }
               }
           }
 
-          Text("纯色预设").font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
+          Text(sessionText("mac_profile_solid_colors")).font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
           HStack(spacing: 11) {
             ForEach(SuperProfile.defaultSwatches, id: \.hex) { sw in
               let active = draft.avatarKind == .mono && draft.avatarColorHex.lowercased() == sw.hex.lowercased()
@@ -183,13 +184,13 @@ public struct SuperAgentProfileModal: View {
                     }
                   }
               }
-              .help(sw.name)
+              .help(swatchLabel(sw))
             }
             Spacer()
           }
           .padding(.vertical, 2)
 
-          Text("柔和渐变预设").font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
+          Text(sessionText("profile_gradients")).font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
           HStack(spacing: 9) {
             ForEach(OwnerAvatarPreset.allCases) { preset in
               let active = draft.avatarKind == .preset && draft.avatarPreset == preset
@@ -208,11 +209,12 @@ public struct SuperAgentProfileModal: View {
                         Circle().stroke(Theme.ink, lineWidth: 2).padding(-2)
                       }
                     }
-                  Text(verbatim: preset.label).font(Theme.font(10.5, active ? .bold : .regular)).foregroundStyle(active ? Theme.ink : Theme.muted)
+                  Text(verbatim: gradientLabel(preset))
+                    .font(Theme.font(10.5, active ? .bold : .regular)).foregroundStyle(active ? Theme.ink : Theme.muted)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
-                .background(active ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 10))
+                .background(active ? Theme.surface : .clear, in: RoundedRectangle(cornerRadius: 10))
               }
             }
           }
@@ -221,12 +223,33 @@ public struct SuperAgentProfileModal: View {
 
       tile {
         VStack(alignment: .leading, spacing: 9) {
-          inputRow("我的称呼", text: $draft.name)
-          inputRow("空间标题", text: $draft.title)
-          inputRow("角色 / 团队", text: $draft.role)
-          inputRow("深度工作时段", text: $draft.rhythm)
+          inputRow(sessionText("profile_name"), text: $draft.name)
+          inputRow(sessionText("profile_title"), text: $draft.title)
+          inputRow(sessionText("profile_role"), text: $draft.role)
+          inputRow(sessionText("profile_rhythm"), text: $draft.rhythm)
         }
       }
+    }
+  }
+
+  private func swatchLabel(_ swatch: (hex: String, name: String)) -> String {
+    switch swatch.hex {
+    case "#0f766e": return sessionText("profile_teal")
+    case "#e04f33": return sessionText("profile_vermilion")
+    case "#18181b": return sessionText("profile_ink")
+    case "#c86442": return sessionText("profile_clay")
+    case "#264673": return sessionText("profile_blue")
+    case "#eaa825": return sessionText("profile_ochre")
+    default: return swatch.name
+    }
+  }
+
+  private func gradientLabel(_ preset: OwnerAvatarPreset) -> String {
+    switch preset {
+    case .aurora: return sessionText("profile_vermilion")
+    case .mint: return sessionText("profile_mint")
+    case .dusk: return sessionText("profile_dusk")
+    case .slate: return sessionText("profile_blue")
     }
   }
 
@@ -243,16 +266,16 @@ public struct SuperAgentProfileModal: View {
           .shadow(color: .black.opacity(0.08), radius: 4, y: 2)
 
           VStack(alignment: .leading, spacing: 7) {
-            Text("助手头像").font(Theme.font(13.5, .bold))
-            Text("实时同步至侧栏卡片、⌘K 命令面板与私人对话气泡。")
+            Text(sessionText("mac_profile_assistant_avatar")).font(Theme.font(13.5, .bold))
+            Text(sessionText("mac_profile_assistant_avatar_hint"))
               .font(Theme.font(11)).foregroundStyle(Theme.muted)
             HStack(spacing: 8) {
-              Button("上传自定义图片…") { pickImage(forAssistant: true) }
-                .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+              Button(sessionText("profile_upload") + "…") { pickImage(forAssistant: true) }
+                .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.surface)
                 .padding(.horizontal, 12).frame(height: 27)
                 .background(Theme.ink, in: Capsule())
               if draft.assistantAvatarKind == .file {
-                Button("改用内置形象") {
+                Button(sessionText("profile_restore_asset")) {
                   draft.assistantAvatarKind = .asset
                   pendingAssistantJPEG = nil
                   pendingAssistantPreview = nil
@@ -266,28 +289,29 @@ public struct SuperAgentProfileModal: View {
 
       tile {
         VStack(alignment: .leading, spacing: 8) {
-          Text("SupaMec 内置形象").font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
+          Text(sessionText("profile_assets")).font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
           HStack(spacing: 8) {
             ForEach(SuperProfile.assistantAssets, id: \.id) { asset in
               let active = draft.assistantAvatarKind == .asset && draft.assistantAvatarAsset == asset.id
+              let label = asset.id == "hermes" ? sessionText("profile_badge") : asset.name
               Button {
                 draft.assistantAvatarKind = .asset
                 draft.assistantAvatarAsset = asset.id
                 pendingAssistantJPEG = nil
               } label: {
                 VStack(spacing: 5) {
-                  DeskAssetAvatar(assetName: asset.id, label: asset.name, color: Theme.agent, size: 38)
+                  DeskAssetAvatar(assetName: asset.id, label: label, color: Theme.agent, size: 38)
                     .overlay {
                       if active {
                         Circle().stroke(Theme.ink, lineWidth: 2).padding(-2)
                       }
                     }
-                  Text(verbatim: asset.name).font(Theme.font(10.5, active ? .bold : .regular))
+                  Text(verbatim: label).font(Theme.font(10.5, active ? .bold : .regular))
                     .foregroundStyle(active ? Theme.ink : Theme.muted)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-                .background(active ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 11))
+                .background(active ? Theme.surface : .clear, in: RoundedRectangle(cornerRadius: 11))
               }
             }
           }
@@ -296,8 +320,8 @@ public struct SuperAgentProfileModal: View {
 
       tile {
         VStack(alignment: .leading, spacing: 9) {
-          inputRow("助手名称", text: $draft.assistantName)
-          inputRow("定位说明", text: $draft.assistantRole)
+          inputRow(sessionText("profile_assistant_name"), text: $draft.assistantName)
+          inputRow(sessionText("profile_assistant_role"), text: $draft.assistantRole)
         }
       }
     }
@@ -309,7 +333,7 @@ public struct SuperAgentProfileModal: View {
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = false
-    panel.prompt = "选择图片"
+    panel.prompt = sessionText("mac_profile_choose_image")
     guard panel.runModal() == .OK, let url = panel.url else { return }
     do {
       let jpeg = try SuperImageHelper.cropToSquareJPEG(sourceURL: url, targetPixels: 160)
@@ -335,7 +359,7 @@ public struct SuperAgentProfileModal: View {
     }
     .padding(14)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color(rgb: 0xf2f2f5), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+    .background(Theme.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
     .fixedSize(horizontal: false, vertical: true)
   }
 
@@ -349,7 +373,7 @@ public struct SuperAgentProfileModal: View {
         .textFieldStyle(.plain)
         .font(Theme.font(12.5))
         .padding(.horizontal, 10).frame(height: 31)
-        .background(.white, in: RoundedRectangle(cornerRadius: 8))
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
     }
   }
 }

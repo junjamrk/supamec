@@ -1,6 +1,7 @@
 import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
 import { sensitivityFromTaintTags } from '../../harness/schema.ts'
-import type { ChatModelPort, ChatTurnUsage } from '../../ports.ts'
+import type { ChatTurnUsage } from '../../ports.ts'
+import { executeChiefAcpTurn } from '../acp-turn.ts'
 import {
   evaluateChiefBeforeToolCall,
   MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS,
@@ -69,7 +70,6 @@ export interface LoopExecutionStageInput {
   input: ChiefAskInput
   turn: TurnContextState
   plan: AdaptivePlanResult
-  model: ChatModelPort
   now: () => number
   activeSessions: Map<string, ActiveSessionEntry>
 }
@@ -85,7 +85,7 @@ export function computeSwarmFanoutTimeoutBudget(remainingTurnMs: number): number
 
 export class LoopExecutionStage {
   async execute(params: LoopExecutionStageInput): Promise<LoopExecutionOutput> {
-    const { input, turn, plan, model, now, activeSessions } = params
+    const { input, turn, plan, now, activeSessions } = params
     const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
     const failedCallsAndFixes: Array<{ tool: string; error: string; fix?: string }> = []
     const recentToolFailures = new Map<string, { tool: string; error: string }>()
@@ -123,6 +123,8 @@ export class LoopExecutionStage {
       }
     }
 
+    if (turn.dispatch.kind === 'acp') return executeChiefAcpTurn(params, effectivePrompt, slowTailMeta)
+
     const makeMeter = (turns: number): ChiefMeterSnapshot => ({
       turns, maxTurns: turn.maxTurns, inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens,
       outputTokens: usage.outputTokens, totalTokens: usage.totalTokens, maxTotalTokens: turn.maxTotalTokens,
@@ -140,9 +142,10 @@ export class LoopExecutionStage {
     })
 
     const onChunk = input.onChunk
-    const modelPortForLoop = createChiefLoopModelPort(model, turn.effectiveModel, onChunk)
+    const modelPortForLoop = createChiefLoopModelPort(turn.dispatch.port, turn.effectiveModel, onChunk)
     const persistedSess = turn.durableStore.getSession(turn.sessionId)
     const loop = new HarnessAgentLoop({
+      usagePurpose: 'chief',
       sessionId: turn.sessionId, runId: turn.runId, model: turn.effectiveModel, systemPrompt: turn.instructions,
       sensitivity: turn.resolvedCtx.maxSensitivity === 'normal'
         ? 'normal' : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'unknown')),
@@ -167,6 +170,19 @@ export class LoopExecutionStage {
         }
       },
       beforeToolCall: async (toolName, args) => {
+        const spec = turn.dispatch.spec
+        if (spec) {
+          const session = turn.durableStore.getSession(turn.sessionId)
+          if (!session || !turn.durableStore.getAgentSpec(spec.specId)?.enabled
+            || !turn.harness.resolveSessionAllowedTools(session, [toolName]).has(toolName)) {
+            return { block: true, reason: 'Tool is not permitted by the Chief spec' }
+          }
+          if (['read_skill', 'read_skill_reference', 'run_skill_script'].includes(toolName)
+            && args && typeof args === 'object' && 'name' in args && typeof args.name === 'string'
+            && !spec.skills?.includes(args.name.trim())) {
+            return { block: true, reason: 'Skill is not enabled for the Chief' }
+          }
+        }
         if (MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS.has(toolName)) {
           plan.ensureMutatingDag()
         }

@@ -1,11 +1,15 @@
-import { createDeterministicTriageModel, isOfflineOrTokenFailure } from './chat-intake-offline.ts'
-export { createDeterministicTriageModel } from './chat-intake-offline.ts'
-import { PerceptionJudge, ambientRequest, type Judgment } from '../perception/judge.ts'
-import type { ObservedAmbientMessage } from '../proactivity/ambient-engagement.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { createBatchReader } from './chat-reading.ts'
+import { permits, ReadingDepth, type DepthLevel } from '../reading/depth.ts'
+import { keyFor } from '../reading/policy.ts'
+import { confirmReading, readable, readingEvidence, readingLine, replaceRevision, seedArtifacts } from '../reading/artifacts.ts'
+import { ReadingWork, workOrder, type WorkBatch } from '../reading/work.ts'
+import type { AmbientVerdict, ObservedAmbientMessage } from '../proactivity/ambient-engagement.ts'
 import { alternateInternalRef } from '../legacy-ref-migration.ts'
 import { applyCalendarReceipt, calendarSourceRef } from './chat-calendar-receipt.ts'
 import type { SourceSnapshot,Watch } from '../watch/decide.ts'
 import { matchesSourceMessage } from '../connectors/verified-message.ts'
+import type { SourceTriage } from '../connectors/source-adapter.ts'
 import { type Change,type Ref } from '../domain.ts'
 import { businessEpoch,type OwnerAction } from '../storage/snoozes.ts'
 import { CrossRoomChats,sameProject,type ChatLane,type ChatAccess,type CrossEvent } from './chat-cross-room.ts'
@@ -15,84 +19,156 @@ import { withdrawal } from '../storage/message-context.ts'
 import type { Clock,ModelPort,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { ReplyBinding } from '../storage/reply-waits.ts'
-import type { SavedChatSignal } from '../storage/chat-intake.ts'
-import { accepted,chatEntity,chatPromptVersion,digest,intakeEligibility,line,loadIntakeMemoryContext,requestOf,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
-import { CHAT_FALLBACK_TITLE,degradeChatTitle,validateVerdict } from '../contract/validate.ts'
-import { ModelFailure } from '../model/structured.ts'
-import { ruleItem } from '../rules/facts.ts'
+import type { ChatBatching, SavedChatSignal } from '../storage/chat-intake.ts'
+import { chatEntity,chatPromptVersion,digest,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
 
 export interface ChatBatchErrorEvent {
   scope: string
   version: string
   events: Ref[]
-  attempts: number
-  dead: boolean
   error: string
 }
 export interface ChatIntakeConfig {
-  scopes: ChatScope[]
+  /** The chat triaged in this conversation, or undefined when no installed source manages its account. */
+  scopeFor: (connector: string, sessionOwner: Ref, stream: Ref) => ChatScope | undefined
   model?: ModelPort
-  triageModel?: ModelPort
-  deterministicFallback?: boolean
-  workBrainDir?: string
-  maxBatchRetries?: number
+  digestMs?: number
+  changed?: () => void
+  idleFlushMs?: number
+  /** ...or as soon as this many messages wait (default 40). */
+  maxBatchSize?: number
   onBatchError?: (event: ChatBatchErrorEvent) => void
+  /** Called once when a source's triage starts being refused, not per message or batch. */
+  onRefused?: (connector: string, reason: SourceTriage['reason']) => void
 }
 
 type Lane=ChatLane
 type Access=ChatAccess
 export const chatAgreement='chat-request-deadline'
 function watchId(l:Lane,version:string,item:string){return 'chat/'+digest([l.key,version,item,chatAgreement])}
-const retryMs=120_000
+export function laneKey(scope:ChatScope){
+  return digest([scope.owner,scope.project,scope.connector,scope.sessionOwner,scope.stream,scope.aliases,scope.sensitivity])
+}
 function unique<T>(values:Iterable<T>){return [...new Set(values)]}
 export class ChatWorker {
-  private readonly judge: PerceptionJudge
+  private readonly readBatch: ReturnType<typeof createBatchReader>
+  private readonly work:ReadingWork
+  private readonly depth:ReadingDepth
+  private readonly digestMs:number
+  private readonly changed?:()=>void
+  private readonly signal=new AbortController()
   private store:Store
   private clock:Clock
-  private model:ModelPort
-  private readonly recoverModel:(error:unknown)=>ModelPort|undefined
-  private workBrainDir?:string
-  private lanes:Lane[]
+  private readonly model?:ModelPort
+  private readonly scopeFor:ChatIntakeConfig['scopeFor']
+  private readonly connectors:Record<string,UserSessionConnector>
+  private rooms=new Map<string,Lane>()
+  private connected:(l:Lane)=>boolean
   private versions=new Map<string,string>()
+  private readonly readyGrants=new Set<string>()
   private cross:CrossRoomChats
   private deliveryGuards=new Map<string,()=>boolean>()
-  private maxBatchRetries:number
+  private readonly batching:ChatBatching
   private onBatchError?:(event:ChatBatchErrorEvent)=>void
+  private readonly onRefused?:ChatIntakeConfig['onRefused']
+  // Sensitivity belongs to the lane and the model to this worker. More messages cannot change either.
+  // The durable queue survives a restart with a different model. The refusal does not.
+  private readonly refused=new Set<string>()
   private replies:ChatReplies
-  private cancel?:()=>void
-  private running?:Promise<void>
+  private readonly slots:Record<WorkBatch['lane'],{cancel?:()=>void;running?:Promise<void>}>={live:{},history:{}}
   private stopped=true
   private available:(l:Lane,version:string,from:string)=>boolean
   constructor(store:Store,clock:Clock,config:ChatIntakeConfig,connectors:Record<string,UserSessionConnector>,
-    available:(l:Lane,version:string,from:string)=>boolean, judge = new PerceptionJudge(store.rawDb)) {
-    this.judge = judge
+    available:(l:Lane,version:string,from:string)=>boolean) {
+    this.work=new ReadingWork(store.rawDb)
+    this.depth=new ReadingDepth(store.rawDb)
+    this.changed=config.changed
+    this.digestMs=config.digestMs??15*60_000
     this.available=available
     this.replies=new ChatReplies(store)
-    this.store=store;this.clock=clock;this.model=config.triageModel ?? config.model ?? createDeterministicTriageModel()
-    this.recoverModel=error=>config.deterministicFallback!==false && isOfflineOrTokenFailure(error) ? createDeterministicTriageModel() : undefined
-    this.workBrainDir=config.workBrainDir
-    this.maxBatchRetries=Math.max(1,Math.floor(config.maxBatchRetries ?? 3))
+    this.store=store;this.clock=clock;this.model=config.model
     this.onBatchError=config.onBatchError
-    this.lanes=config.scopes.map(scope=>{
-      const client=connectors[scope.connector]
-      if(!client?.confirmMessages || !client.conversation)throw Error('Chat intake requires verifiable account history')
-      const key=digest([scope.owner,scope.project,scope.connector,scope.sessionOwner,scope.stream,scope.aliases,scope.sensitivity])
-      return {key,scope,client}
-    })
-    this.cross=new CrossRoomChats(store,this.lanes,{
+    this.onRefused=config.onRefused
+    this.batching={idleMs:config.idleFlushMs ?? 4_000,size:Math.max(1,Math.min(config.maxBatchSize ?? 40,56))}
+    this.scopeFor=config.scopeFor
+    this.connectors=connectors
+    this.connected=l=>readable(connectors[l.scope.connector])
+    this.cross=new CrossRoomChats(store,()=>this.lanes,{
       access:l=>this.access(l),base:async(l,a,id,at)=>(await this.projected(l,a,id,at)).get(id),
       interval:(l,a,row,full)=>this.interval(l,a,row,full),available:(l,v,at)=>this.available(l,v,at),
-    },this.model,this.judge)
-    const rooms=this.lanes.map(l=>JSON.stringify([l.scope.connector,l.scope.sessionOwner,l.scope.stream]))
-    if(new Set(rooms).size!==rooms.length)throw Error('Duplicate chat intake scope')
+    })
+    this.readBatch = createBatchReader({
+      store, clock, work: this.work, cross: this.cross, model: this.model, signal: this.signal.signal,
+      sources: {
+        lanes: () => this.lanes,
+        scope: (l, version) => {
+          const scoped = this.scope(l.scope.connector, l.scope.sessionOwner, l.scope.stream)
+          return !this.stopped && this.versions.get(l.key) === version && scoped && laneKey(scoped) === l.key ? scoped : undefined
+        },
+        current: (l, version) => this.current(l, version),
+        readingLane: (owner, scope, version) => this.readingLane(owner, scope, version),
+        access: l => this.access(l),
+        verifiedRows: (l, ids, access) => this.verifiedRows(l, ids, access),
+        lines: (l, ids, access) => this.lines(l, ids, access),
+        projected: (l, access, at) => this.projected(l, access, undefined, at),
+      },
+      hooks: {
+        permitsReading: (l, job) => this.permitsReading(l, job),
+        intervalMs: (l, job) => this.intervalMs(l, job),
+        assess: (l, at) => this.depth.assess(l.scope.owner, l.scope.session ?? l.scope.stream, this.digestMs, at),
+        refuse: (l, lines, sensitivity) => this.refuse(l, lines, sensitivity),
+        resumeChecks: (l, version) => this.resumeChecks(l, version),
+        enroll: (l, version, saved) => this.enroll(l, version, saved, true),
+        linked: (l, version, row, now) => {
+          this.signalOrigin(l, row.root, row.version, 'cross-signal/' + row.signal.id, now)
+          const duplicate = this.store.chats.atAnchor(l.key, version, row.signal.anchor)
+          if (duplicate?.root !== row.signal.anchor) return
+          const previous = watchId(l, version, duplicate.signal.item)
+          if (this.store.personal.watch(previous)) this.store.personal.signal(previous, 'merged/' + row.signal.id, now)
+        },
+        changed: config.changed,
+      },
+    })
+  }
+  /** The chat-triage scope of a conversation, if an installed source manages its account. */
+  scope(connector:string,sessionOwner:Ref,stream:Ref) { return this.scopeFor(connector,sessionOwner,stream) }
+  /** Lanes of conversations whose account an installed source still manages. Uninstalling drops them. */
+  private get lanes():Lane[] {
+    return [...this.rooms.values()].filter(l=>{
+      const scope=this.scopeFor(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
+      return scope!==undefined && laneKey(scope)===l.key
+    })
+  }
+  /** The conversation's lane, made when its account's installed source first registers or delivers it. */
+  private lane(source:string,owner:Ref,stream:Ref):Lane|undefined {
+    const scope=this.scopeFor(source,owner,stream)
+    if(!scope)return
+    const room=JSON.stringify([source,owner,stream]),key=laneKey(scope),known=this.rooms.get(room)
+    if(known?.key===key){known.scope=scope;return known}
+    const connectors=this.connectors
+    // A source installed from the market mounts its connector after start-up, so a lane reads the live one.
+    const lane:Lane={key,scope,get client(){
+      const client=connectors[scope.connector]
+      if(!client)throw Error('Reading requires a mounted source')
+      return client
+    }}
+    this.rooms.set(room,lane)
+    return lane
   }
   registered(source:string,owner:Ref,stream:Ref,version:string) {
-    const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===stream)
+    const l=this.lane(source,owner,stream)
     if(!l)return
     const now=this.clock.now().getTime()
+    const restored=this.versions.get(l.key)!==version
     this.versions.set(l.key,version)
     this.store.transaction(()=>{
-      this.store.chats.seed(l.key,version,source,owner,stream,now,now-(l.client.initialHistoryMs ?? 14*86_400_000))
+      if(!l.client.projectPerception)this.store.chats.seed(l.key,version,source,owner,stream,now,0)
+      seedArtifacts(this.store,l,version,now)
+      this.work.register(l,version)
+      if(restored)this.work.wake(l.scope.owner,['permission','privacy','no_reading_source'],l.scope.session??l.scope.stream)
+      // Outgoing messages have no inbound request to wait for. Their own reading remains independently pending.
+      this.store.rawDb.prepare(`UPDATE chat_work SET done=1 WHERE scope=? AND version=? AND done=0
+        AND EXISTS (SELECT 1 FROM events WHERE id=chat_work.event AND json_extract(data,'$.isSelf')=1)`).run(l.key,version)
       if(l.scope.reminders)for(const saved of this.store.chats.roots(l.key,version))this.enroll(l,version,saved,false)
     })
     this.arm()
@@ -108,8 +184,14 @@ export class ChatWorker {
     } else if(changed)this.store.personal.signal(id,'chat-signal/'+signal.id,at)
   }
   ready(source:string,owner:Ref,version:string) {
-    for(const l of this.lanes.filter(l=>l.scope.reminders && l.scope.connector===source && l.scope.sessionOwner===owner))
-      this.resumeChecks(l,version)
+    const lanes=this.lanes.filter(l=>l.scope.connector===source && l.scope.sessionOwner===owner)
+    // SourceRunner calls ready only on connect. Registration already woke the initial grant.
+    for(const workspace of unique(lanes.map(l=>l.scope.owner))){
+      const key=JSON.stringify([workspace,source,owner,version])
+      if(this.readyGrants.has(key) && this.work.grantRestored(workspace,source,owner,version))this.arm()
+      this.readyGrants.add(key)
+    }
+    for(const l of lanes)if(l.scope.reminders)this.resumeChecks(l,version)
   }
   private resumeChecks(l:Lane,version:string) {
     if(!l.scope.reminders || this.store.chats.hasUnclassified(l.key,version))return
@@ -119,10 +201,32 @@ export class ChatWorker {
       if(last?.choice==='verify')this.store.personal.signal(id,'chat-ready/'+last.id,at)
     }
   }
-  withdrawn(source:string,owner:Ref,stream:Ref,version:string,target:Ref,event:Ref) {
-    const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===stream)
+  /** Why triage is refused for this source's conversations, while any of them is. */
+  refusal(connector:string):SourceTriage['reason']|undefined {
+    return [...this.rooms.values()].some(l=>l.scope.connector===connector && this.refused.has(l.key) && this.connected(l))?'model_not_first_party':undefined
+  }
+  private refuse(l:Lane,lines:ChatLine[],sensitivity:ChatScope['sensitivity']) {
+    const nowMs=this.clock.now().getTime()
+    for(const m of lines){
+      this.store.funnel.recordObserve({
+        owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:m.id,kind:'sensitivity_blocked',
+        tier:'L0',confidence:'low',urgency:'fyi',wouldNotify:false,sensitivity,
+        sensitivityBlocked:true,passthrough:false,summary:'',quote:'',
+        reason:`敏感度 ${sensitivity} 被模型路由策略拦截（需 firstParty 模型）`,
+        dueAt:null,entityKey:null,model:this.model?.model??'',promptVersion:chatPromptVersion,
+        occurredAt:m.at,recordedAt:nowMs,
+      })
+    }
+    const first=!this.refusal(l.scope.connector)
+    this.refused.add(l.key)
+    if(first)this.onRefused?.(l.scope.connector,'model_not_first_party')
+  }
+  withdrawn(source:string,owner:Ref,stream:Ref,version:string,target:Ref,event:Ref,live=false) {
+    const l=this.lane(source,owner,stream)
     if(!l)return
-    this.store.chats.finish(l.key,version,[target])
+    this.work.exclude({scope:l.key,version},target,'withdrawn')
+    const revision=replaceRevision(this.store,this.work,l,version,target,event)
+    if(revision)this.ingest(source,owner,revision,this.clock.now().getTime(),version,live)
     for(const root of this.store.links.origins(target))this.signalOrigin(l,root,version,'cross-withdrawal/'+event,this.clock.now().getTime())
     if(l.scope.reminders)for(const item of unique([...this.store.chats.affected(l.key,version,target),...this.store.replies.chatAffected(l.key,version,target)])) {
       const id=watchId(l,version,item)
@@ -174,7 +278,7 @@ export class ChatWorker {
       const at=this.clock.now().getTime()
       if(origin?.signal.item===b.item && (await this.lines(l,[origin.root],access)).has(origin.root))
         return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:origin.signal.summary,ref:origin.root,sourceMessages:[origin.root],
-          checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,closed:true,measures:{merged:true,pending:false}}
+          checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+120_000,closed:true,measures:{merged:true,pending:false}}
       return null
     }
     const checked=access?.version===b.version && await this.checkedItem(l,access,b.item,verifyInterval)
@@ -183,7 +287,7 @@ export class ChatWorker {
     if(verifyInterval)this.deliveryGuards.set(watch.id,checked.current)
     const messages=item.data.evidence.map(e=>e.ref),last=messages.at(-1)!,at=this.clock.now().getTime()
     return {owner:watch.owner,project:watch.project,entity:watch.entity,entityLabel:item.data.conclusion,ref:last,sourceMessages:messages,
-      checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+retryMs,
+      checkedAt:at,recordedAt:at,observedAt:at,freshUntil:at+120_000,
       closed:item.data.state==='done',measures:{start:Date.parse(item.data.pendingSince),pending:item.data.state!=='done',
         ...(item.data.dueAt && {promiseDue:Date.parse(item.data.dueAt),estimated:item.deadlineBasis==='next_day_end'}),content:digest(item.data.history)}}
   }
@@ -243,11 +347,12 @@ export class ChatWorker {
     const current=await this.observation(watch,true)
     return !!current && !current.closed && current.ref===previous.ref && current.measures.content===previous.measures.content
   }
-  ingest(source:string,owner:Ref,row:Change,received:number,version:string) {
+  ingest(source:string,owner:Ref,row:Change,received:number,version:string,live=true) {
     const at=Date.parse(row.occurredAt)
-    if(at>received)return
-    const l=this.lanes.find(l=>l.scope.connector===source && l.scope.sessionOwner===owner && l.scope.stream===row.stream)
+    const l=this.lane(source,owner,row.stream)
     if(l){
+      const entry=readingLine(l,row)
+      if(!entry && l.client.projectPerception)return
       const root=row.forwardedFrom ?? (row.replyTo && this.store.archive.forAccount(row.replyTo,l.scope)?.forwardedFrom)
       const roots=root?[root]:row.replyTo?this.store.links.origins(row.replyTo):[]
       for(const original of roots)this.signalOrigin(l,original,version,'cross-message/'+row.id,received)
@@ -258,9 +363,11 @@ export class ChatWorker {
           this.store.funnel.bumpContextRev(l.scope.owner,chatEntity(itemId),row.id,received)
         }
       }
-      const entry=line(row)
       if(!entry)return
       this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
+      if(row.isSelf)this.store.chats.finish(l.key,version,[row.id])
+      this.work.put(l,version,row.id,String(row.rev??''),row.occurredAt,received,live,
+        !row.isSelf && (!!l.scope.direct || entry.mentions.includes(owner)))
       if(l.scope.reminders && row.replyTo && !row.isSelf)for(const id of this.store.replies.chatAffected(l.key,version,row.replyTo,row.author)){
         const watch=watchId(l,version,id)
         if(this.store.personal.watch(watch))this.store.personal.signal(watch,'chat-reply/'+row.id,received)
@@ -269,27 +376,40 @@ export class ChatWorker {
     }
   }
   private async access(l:Lane):Promise<Access|null> {
+    if(!this.connected(l))return null
     const member=await l.client.me()
     if(member.owner!==l.scope.sessionOwner || (await l.client.probe(l.scope.stream)).history==='none')return null
-    const room=await l.client.conversation!(l.scope.stream),again=await l.client.me()
+    const room=l.client.conversation ? await l.client.conversation(l.scope.stream)
+      : l.client.projectPerception ? {ref:l.scope.stream,kind:'group'} : undefined
+    const again=await l.client.me()
     if(!room || room.ref!==l.scope.stream || !['dm','group','topic'].includes(room.kind) ||
       again.owner!==member.owner || again.grantVersion!==member.grantVersion)return null
     return {version:member.grantVersion,kind:room.kind}
   }
   private async verifiedRows(l:Lane,ids:Ref[],access:Access) {
+    const client=l.client
+    const initial=this.scope(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
+    if(!initial || laneKey(initial)!==l.key)throw Error('Conversation authorization changed')
+    const muted=!!initial.muted
     const rows=unique(ids).flatMap(id=>{
-      const row=this.store.archive.forAccount(id,l.scope)
+      const row=readingEvidence(this.store,l,id)
       return row?.stream===l.scope.stream?[row]:[]
     })
-    const visible=rows.length ? await l.client.confirmMessages!(l.scope.sessionOwner,rows) : new Set<Ref>()
-    const current=await this.access(l)
-    if(current?.version!==access.version || current.kind!==access.kind)throw Error('Conversation authorization changed')
-    return rows.filter(row=>visible.has(row.id) && this.store.archive.forAccount(row.id,l.scope))
+    const recheck=async()=>{
+      if(client!==this.connectors[l.scope.connector])throw Error('Conversation authorization changed')
+      const current=await this.access(l)
+      const scope=this.scope(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
+      if(current?.version!==access.version || current.kind!==access.kind ||
+        !scope || laneKey(scope)!==l.key || muted!==!!scope.muted || client!==this.connectors[l.scope.connector])throw Error('Conversation authorization changed')
+    }
+    const visible=await confirmReading(l,rows,recheck,target=>this.store.archive.current(target,l.scope))
+    await recheck()
+    return rows.filter(row=>visible.has(row.id) && isDeepStrictEqual(row,readingEvidence(this.store,l,row.id)))
   }
   private async lines(l:Lane,ids:Ref[],access:Access) {
     const result=new Map<Ref,ChatLine>()
     for(const row of await this.verifiedRows(l,ids,access)) {
-      const item=line(row)
+      const item=readingLine(l,row)
       if(item)result.set(item.id,item)
     }
     return result
@@ -345,8 +465,8 @@ export class ChatWorker {
       const refs=unique(saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]))
       const visible=new Map<Ref,ChatLine>()
       for(const id of refs){
-        const row=this.store.archive.forAccount(id,l.scope)
-        const parsed=row && line(row)
+        const row=readingEvidence(this.store,l,id)
+        const parsed=row && readingLine(l,row)
         if(parsed)visible.set(parsed.id,parsed)
       }
       const items=this.project(l,saved,visible)
@@ -442,6 +562,9 @@ export class ChatWorker {
         const at=this.clock.now().getTime(),w=watchId(l,access.version,id)
         if(this.store.personal.snoozes.apply(owner,item.data,input,at,scope)) {
           if(binding)this.store.replies.save(owner,id,input.requestId,binding,checked.head)
+          if(l.scope.session)this.store.context.services.readingModels?.quality.feedback(
+            l.scope.connector,l.scope.session,item.anchor,input.action==='undo'?null:true,
+          )
           if(this.store.personal.watch(w))this.store.personal.signal(w,'owner-action/'+input.requestId,at)
         }
         return this.present(l,access,item)
@@ -465,7 +588,7 @@ export class ChatWorker {
   async messageGrant(owner:string,event:Change) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && l.scope.stream===event.stream)){
       const access=await this.access(l)
-      if(!access || !this.store.archive.forAccount(event.id,l.scope))continue
+      if(!access || !l.client.confirmMessages || !this.store.archive.forAccount(event.id,l.scope))continue
       const known=this.store.chats.atAnchor(l.key,access.version,event.id) || this.store.links.local(l.key,access.version,event.id).length ||
         (event.forwardedFrom && this.store.links.forBridge(l.key,access.version,event.id))
       if(known && (await l.client.confirmMessages!(l.scope.sessionOwner,[event])).has(event.id) &&
@@ -510,277 +633,157 @@ export class ChatWorker {
     }
     return null
   }
-  private async history(l:Lane,access:Access,fresh:ChatLine[],batch:Map<Ref,ChatLine>) {
-    const first=fresh[0]!
-    const contextIds=this.store.chats.preceding(l.key,access.version,first.at,first.position ?? 0,first.id)
-    const parents=fresh.flatMap(m=>m.replyTo?[m.replyTo]:[])
-    const threads=fresh.flatMap(m=>{
-      const root=m.thread && this.store.chats.ownThread(l.key,access.version,m.thread,m.at)
-      return root?[root]:[]
-    })
-    const past=await this.lines(l,unique([...contextIds,...parents,...threads]),access)
-    const all=new Map([...past,...batch])
-    return {contextIds,past,all}
-  }
-
-  /** A room observation with a configured intake lane uses the same account proof and model as intake. */
-  async judgeAmbient(batch: readonly ObservedAmbientMessage[]) {
-    const first = batch[0]
-    if (!first) return null
-    const grant = first.grant
-    const matches = this.lanes.filter(({scope}) => scope.owner === first.owner && scope.stream === first.stream &&
-      (!grant || (scope.connector === grant.connector && scope.sessionOwner === grant.member)))
-    if (!matches.length) return undefined
-    const lane = matches[0]!
-    const access = await this.access(lane)
-    if (!grant || !access || grant.version !== access.version || this.stopped) return null
-    const ids = batch.map(m => m.eventId as Ref)
-    const verified = await this.verifiedRows(lane,ids,access)
-    const rows = new Map(verified.flatMap(row => { const entry = line(row); return entry ? [[entry.id,entry] as const] : [] }))
-    const ambientOnly = batch.filter(m => !rows.has(m.eventId as Ref) && verified.some(row => row.id === m.eventId))
-    let other = null
-    if (ambientOnly.length) {
-      const decision = await this.judge.evaluate(lane.key,access.version,ambientOnly.map(m=>m.eventId),this.model,
-        missing=>({...ambientRequest(ambientOnly.filter(m=>missing.includes(m.eventId))),sensitivity:lane.scope.sensitivity}))
-      const visible = await this.verifiedRows(lane,ambientOnly.map(m=>m.eventId as Ref),access)
-      if (!this.stopped && visible.length === ambientOnly.length) other = decision.ambient
+  readingLane(owner:string,scope:string,version:string) {
+    for(const l of this.rooms.values()) {
+      if(l.scope.owner===owner && l.key===scope && this.current(l,version))return l
     }
-    const fresh = [...rows.values()]
-    if (!fresh.length) return other
-    const {contextIds,past,all} = await this.history(lane, access, fresh, rows)
-    const memory = loadIntakeMemoryContext(this.store,lane.scope,fresh,{workBrainDir:this.workBrainDir})
-    const open = [...(await this.projected(lane,access,undefined,fresh[0]!.at)).values()].filter(i => i.data.state !== 'done')
-    const context = contextIds.flatMap(id => past.has(id) ? [past.get(id)!] : [])
-    const forwards = new Map<string,Judgment>()
-    for (const line of fresh) await this.cross.classify(lane,access,line,forwards)
-    const evidence = [...all.keys(),...open.flatMap(i=>i.data.evidence.map(e=>e.ref as Ref))]
-    const decision = await this.judge.evaluate(lane.key,access.version,[...rows.keys()],this.model,missing =>
-      this.chatRequest(lane,access,requestOf(lane.scope,access.kind,fresh.filter(m=>missing.includes(m.id)),context,open,all,memory)),
-      evidence,this.recoverModel,forwards)
-    const proofs = unique([...decision.proofs as Ref[],...evidence])
-    const current = await this.lines(lane,proofs,access)
-    if (this.stopped || proofs.some(id => !current.has(id))) return null
-    return decision.ambient?.engage ? decision.ambient : other ?? decision.ambient
   }
 
-  private chatRequest(l:Lane,a:Access,req:ReturnType<typeof requestOf>) {
-    const context = JSON.parse(req.context) as {new:ChatLine[],messages?:unknown[]}
-    const observed = this.store.rawDb.prepare(`SELECT sor_evidence_json FROM ambient_observations WHERE owner=? AND stream=? AND event_id=? AND json_extract(grant_json,'$.connector')=? AND json_extract(grant_json,'$.member')=? AND json_extract(grant_json,'$.version')=?`)
-    context.messages = context.new.map(m => {
-      const row=observed.get(l.scope.owner,l.scope.stream,m.id,l.scope.connector,l.scope.sessionOwner,a.version)
-      return {eventId:m.id,sorEvidenceRefs:row ? JSON.parse(String(row.sor_evidence_json)) : []}
-    })
-    return {...req,context:JSON.stringify(context)}
+  private current(l:Lane,version:string) {
+    const s=this.scope(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
+    return !!s && !this.stopped && this.connected(l) && laneKey(s)===l.key &&
+      this.versions.get(l.key)===version && !s.muted
   }
 
-  private async process(l:Lane,version:string,ids:Ref[]) {
+  projectedInbound(owner:string) {
+    if(!this.work.db.prepare("SELECT 1 FROM reading_items WHERE owner=? AND graph_wait='projection'").get(owner))return
+    this.work.wake(owner,['projection'])
+    this.arm()
+  }
+
+  async judgeAmbient(batch:readonly ObservedAmbientMessage[]):Promise<AmbientVerdict|null|undefined> {
+    const first=batch[0]
+    if(!first)return null
+    const grant=first.grant
+    const l=this.lanes.find(({scope})=>scope.owner===first.owner && scope.stream===first.stream &&
+      (!grant || (scope.connector===grant.connector && scope.sessionOwner===grant.member)))
+    if(!l)return
     const access=await this.access(l)
-    if(!access || access.version!==version)throw Error('Chat scope unavailable')
-    const batch=await this.lines(l,ids,access)
-    const fresh=[...batch.values()]
-    if(!fresh.length)throw Error('Chat batch unavailable')
-    const {contextIds,past,all}=await this.history(l,access,fresh,batch)
-    const linkedAnchors=new Set<Ref>()
-    const forwards=new Map<string,Judgment>()
-    for(const m of fresh) {
-      const row=await this.cross.classify(l,access,m,forwards)
-      if(!row)continue
-      if(this.stopped)throw Error('Chat intake stopped')
-      linkedAnchors.add(m.id)
-      this.store.transaction(()=>{
-        if(this.store.links.record(row)){
-          const at=this.clock.now().getTime()
-          this.signalOrigin(l,row.root,row.version,'cross-signal/'+row.signal.id,at)
-          const duplicate=this.store.chats.atAnchor(l.key,access.version,row.signal.anchor)
-          if(duplicate?.root===row.signal.anchor){
-            const previous=watchId(l,access.version,duplicate.signal.item)
-            if(this.store.personal.watch(previous))this.store.personal.signal(previous,'merged/'+row.signal.id,at)
-          }
-        }
-      })
+    if(!grant || !access || grant.version!==access.version || !this.current(l,grant.version))return null
+    const ids=batch.map(m=>m.eventId as Ref)
+    const rows=await this.verifiedRows(l,ids,access)
+    if(rows.length!==ids.length)return null
+    const key={scope:l.key,version:grant.version}
+    if(this.slots.live.running)await this.slots.live.running
+    if(!this.current(l,grant.version))return null
+    if(!this.slots.live.running && ids.some(id=>!this.work.get(key,id)?.judgment)) {
+      const now=this.clock.now().getTime()
+      const job=this.work.next(key,this.batching,now,!!this.model).find(row=>
+        row.lane==='live' && row.stage==='judge' && row.due<=now && row.ids.some(id=>ids.includes(id)))
+      if(job)await this.run(l,job)
     }
-    const memoryCtx=loadIntakeMemoryContext(this.store,l.scope,fresh,{workBrainDir:this.workBrainDir})
-    const effectiveScope:ChatScope=memoryCtx.ownerAliases.length
-      ? {...l.scope,aliases:unique([...l.scope.aliases,...memoryCtx.ownerAliases])}
-      : l.scope
-    const selected:ChatLine[]=[]
-    const mutedLines:ChatLine[]=[]
-    for(const m of fresh){
-      if(linkedAnchors.has(m.id))continue
-      if(this.store.funnel.isMuted(effectiveScope.owner,{stream:effectiveScope.stream,sender:m.author})){
-        mutedLines.push(m)
-        continue
-      }
-      const elig=intakeEligibility(m,effectiveScope,access.kind,all,memoryCtx)
-      if(elig==='direct' || elig==='broadcast' || (effectiveScope.wideIntake===true && (elig==='ambient_mention' || elig==='unaddressed'))){
-        selected.push(m)
-      }
+    if(!this.current(l,grant.version) || (await this.verifiedRows(l,ids,access)).length!==ids.length)return null
+    const work=ids.map(id=>this.work.get(key,id))
+    if(work.some(row=>!row?.judgment))return null
+    const trigger=work.find(row=>row?.judgment?.should_speak && row.direct && row.lane==='live')
+    return {engage:!!trigger,reason:'conversation',triggerEventId:trigger?.event??null,sorEvidenceRefs:trigger?[trigger.event]:[]}
+  }
+
+  start(){
+    this.stopped=false
+    for(const owner of unique(this.lanes.map(l=>l.scope.owner))) {
+      this.work.wake(owner,['projection','permission','no_reading_source','privacy','paused','limit'])
     }
-    if(mutedLines.length){
-      const nowMs=this.clock.now().getTime()
-      for(const m of mutedLines){
-        this.store.funnel.recordObserve({
-          owner:effectiveScope.owner,project:effectiveScope.project,stream:effectiveScope.stream,anchor:m.id,kind:'muted',
-          tier:'L0',confidence:'high',urgency:'fyi',wouldNotify:false,sensitivity:effectiveScope.sensitivity,
-          sensitivityBlocked:false,passthrough:false,summary:'',quote:m.text.slice(0,120),
-          reason:'已命中快速静音规则',dueAt:null,entityKey:null,model:'',promptVersion:chatPromptVersion,
-          occurredAt:m.at,recordedAt:nowMs,
-        })
+    this.arm()
+  }
+
+  readingDepth(owner:string,session:string) {
+    return this.depth.state(owner,session,this.digestMs)
+  }
+
+  pinReadingDepth(owner:string,session:string,level:DepthLevel|null) {
+    const at=this.clock.now().getTime()
+    const state=this.store.transaction(()=>{
+      const next=this.depth.pin(owner,session,level,this.digestMs,at)
+      this.work.wake(owner,['depth'],session)
+      if(!next.pinned || permits(next.level,'digest')){
+        const cadence=this.effectiveInterval(next.intervalMs,'live')
+        this.store.rawDb.prepare(`UPDATE reading_items SET next_digest=MIN(next_digest,judged_at+?)
+          WHERE owner=? AND session=? AND lane='live' AND rules IS NULL AND digest_at IS NULL AND judged_at IS NOT NULL`)
+          .run(cadence,owner,session)
       }
-    }
-    if(selected.length) {
-      const open=[...(await this.projected(l,access,undefined,selected[0]!.at)).values()].filter(i=>i.data.state!=='done')
-      const context=contextIds.flatMap(id=>past.has(id)?[past.get(id)!]:[])
-      // Additional verified parents and thread membership authorize inclusion. Only the ten context lines reach the model.
-      let output:Judgment
-      try {
-        output=await this.judge.evaluate(l.key,version,selected.map(m => m.id),this.model,missing => {
-          const lines = selected.filter(m => missing.includes(m.id))
-          return this.chatRequest(l,access,requestOf(effectiveScope,access.kind,lines,context,open,all,memoryCtx))
-        }, [...all.keys(),...open.flatMap(i=>i.data.evidence.map(e=>e.ref as Ref))],this.recoverModel,forwards)
-      } catch(error) {
-        if(error instanceof ModelFailure && error.kind==='route'){
-          const nowMs=this.clock.now().getTime()
-          for(const m of selected){
-            this.store.funnel.recordObserve({
-              owner:effectiveScope.owner,project:effectiveScope.project,stream:effectiveScope.stream,anchor:m.id,kind:'sensitivity_blocked',
-              tier:'L0',confidence:'low',urgency:'fyi',wouldNotify:false,sensitivity:effectiveScope.sensitivity,
-              sensitivityBlocked:true,passthrough:false,summary:'',quote:'',
-              reason:`敏感度 ${effectiveScope.sensitivity} 被模型路由策略拦截（需 firstParty 模型）`,
-              dueAt:null,entityKey:null,model:this.model.model,promptVersion:chatPromptVersion,
-              occurredAt:m.at,recordedAt:nowMs,
-            })
-          }
-        }
-        throw error
-      }
-      const used=unique([...output.proofs as Ref[],...all.keys(),...open.flatMap(i=>i.data.evidence.map(e=>e.ref as Ref))])
-      const current=await this.lines(l,used,access)
-      if(this.stopped || used.some(id=>!current.has(id)))throw Error('Chat evidence changed')
-      const signals=accepted(effectiveScope,version,this.model.model,access.kind,selected,[...past.values()],open,output.items,undefined,memoryCtx,this.store.context.packRegistry.allUrgentCategories())
-      const roots=new Map(open.map(i=>[i.data.id,i.anchor]))
-      const savedAnchors=new Set<Ref>()
-      const nowMs=this.clock.now().getTime()
-      this.store.transaction(()=>{
-        for(const s of signals) {
-          s.model=output.models[s.anchor] ?? this.model.model
-          const source=current.get(s.anchor)!,root=roots.get(s.item) ?? s.anchor
-          const verdictCtx={allowedActionProtocols:this.store.context.packRegistry.mergedPolicyDefaults().allowedActionProtocols,now:new Date(nowMs),allowedEvents:new Set<string>([s.anchor]),entities:new Map()}
-          const validated=validateVerdict({conclusion:s.summary,evidence:{events:[s.anchor],entities:[]}},verdictCtx)
-          if(!validated.ok){
-            const degraded=degradeChatTitle(source.text,s.anchor)
-            const recheck=validateVerdict(degraded.verdict,verdictCtx)
-            s.summary=recheck.ok?degraded.verdict.conclusion:CHAT_FALLBACK_TITLE
-            if(validated.violations.some(v=>v.code==='ungrounded_state')){
-              s.confidence='low'
-              if(s.kind!=='resolution')s.tier='L3'
-            }
-          }
-          const elig=intakeEligibility(source,effectiveScope,access.kind,current,memoryCtx)
-          const tier=s.tier ?? (s.kind==='resolution'?'L0':'L2')
-          const confidence=s.confidence ?? 'high'
-          const urgency=s.urgency ?? 'soon'
-          this.store.funnel.recordObserve({
-            owner:l.scope.owner,project:l.scope.project,stream:l.scope.stream,anchor:s.anchor,kind:s.kind,
-            tier,confidence,urgency,wouldNotify:tier==='L1' && !l.scope.observeOnly,
-            sensitivity:l.scope.sensitivity,sensitivityBlocked:false,
-            passthrough:!!source.replyTo && roots.has(source.replyTo),
-            summary:s.summary,quote:s.quote,reason:s.reason ?? '',dueAt:s.dueAt,
-            entityKey:chatEntity(s.item),model:s.model,promptVersion:s.promptVersion,
-            occurredAt:s.at,recordedAt:nowMs,
-          })
-          const proofs:Ref[]=[]
-          if(source.replyTo && current.has(source.replyTo))proofs.push(source.replyTo)
-          if(source.thread && access.kind!=='dm' && !source.own && !source.mentions.includes(l.scope.sessionOwner)){
-            const own=[...current.values()].find(p=>p.own && (p.id===source.thread || p.thread===source.thread) && p.at<=source.at)
-            if(own)proofs.push(own.id)
-          }
-          const saved={signal:s,root,proofs}
-          const isExtraForAnchor=savedAnchors.has(s.anchor) || (!!this.store.chats.atAnchor(l.key,version,s.anchor) && root===s.anchor)
-          if(tier==='L3' || isExtraForAnchor){
-            if(isExtraForAnchor){
-              this.store.funnel.saveExtraChatSignal(l.key,version,s.id,s.item,s.anchor,root,saved)
-            }
-            if(s.kind!=='resolution'){
-              const sourceKind=elig==='broadcast'?'broadcast':(elig==='ambient_mention' || elig==='unaddressed')?'ambient_mention':'chat_low_conf'
-              this.store.funnel.upsertCandidate({
-                owner:l.scope.owner,project:l.scope.project,tier:tier==='L0'?'L3':tier,sourceKind,
-                stream:l.scope.stream,anchor:s.anchor,entityKey:chatEntity(s.item),sender:source.author,
-                template:null,title:s.summary,quote:s.quote,
-                reason:s.reason ?? (sourceKind==='broadcast'?'@所有人 行动项（默认归入 L3 待核）':'低置信度或同条拆分事项'),
-                confidence,urgency,dueAt:s.dueAt,evidence:[{kind:'event',ref:s.anchor}],
-                occurredAt:s.at,updatedAt:nowMs,
-              })
-            }
-            continue
-          }
-          savedAnchors.add(s.anchor)
-          if(l.scope.observeOnly)continue
-          const newRoot=root===s.anchor && !this.store.chats.atAnchor(l.key,version,root)
-          this.store.chats.save(l.key,version,saved)
-          if(s.kind==='resolution'){
-            this.store.funnel.markCandidateDoneByEntity(l.scope.owner,chatEntity(s.item),nowMs)
-          }
-          if(newRoot) {
-            // Owner rules see a new request in the transaction that records it, before its Watch exists.
-            const created=transition(l.scope,s,source)
-            if(created && created.data.state!=='done')this.store.personal.rules.apply(l.scope.owner,
-              ruleItem({...created.data,project:l.scope.project,counterparty:{ref:s.peer,name:''}}),nowMs)
-          }
-          if(newRoot)for(const id of this.store.links.forwards(root)){
-            const bridge=this.store.archive.forAccount(id,l.scope)
-            const other=bridge && this.lanes.find(o=>sameProject(l,o) && o.scope.stream===bridge.stream)
-            if(other)this.store.links.recheckReplies(id,other.key,version)
-          }
-          this.enroll(l,version,saved,true);roots.set(s.item,root)
-        }
-        this.store.funnel.clearBatchFailure(l.key,version,ids)
-        this.finish(l,version,ids,batch)
-      })
-    } else this.store.transaction(()=>{
-      this.store.funnel.clearBatchFailure(l.key,version,ids)
-      this.finish(l,version,ids,batch)
+      return next
     })
+    this.arm()
+    if(!state.pinned || state.level!=='rules'){
+      void this.store.context.services.onDepthChange?.(owner,session).catch(()=>console.warn('Conversation reading remains pending'))
+    }
+    this.changed?.()
+    return state
   }
-  private finish(l:Lane,version:string,ids:Ref[],batch:Map<Ref,ChatLine>){
-    this.store.chats.finish(l.key,version,[...batch.keys()])
-    this.store.chats.finish(l.key,version,ids.filter(id=>!batch.has(id)),this.clock.now().getTime()+retryMs)
-    this.resumeChecks(l,version)
+
+  private permitsReading(l:Lane,job:Pick<WorkBatch,'stage'>) {
+    const plan=this.readingDepth(l.scope.owner,l.scope.session??l.scope.stream)
+    // Automatic pacing never withholds a direct question or an owner task.
+    return !plan.pinned || permits(plan.level,job.stage)
   }
-  start(){this.stopped=false;this.arm()}
-  async stop(){this.stopped=true;this.cancel?.();await this.running}
+
+  private intervalMs(l:Lane,job:WorkBatch) {
+    const cadence=this.readingDepth(l.scope.owner,l.scope.session??l.scope.stream).intervalMs
+    return this.effectiveInterval(cadence,job.lane)
+  }
+
+  private effectiveInterval(cadence:number,lane:WorkBatch['lane']) {
+    const {readingModels,usage}=this.store.context.services
+    const pool=readingModels?.pool()
+    if(!pool || !usage)return cadence
+    const state=usage.limits.state(keyFor(pool.sourceKind,lane,pool.program))
+    const factor=state.mode==='slow'?usage.limits.configuration().settings.slowFactor:1
+    return Math.min(86_400_000,cadence*factor)
+  }
+
+  resume(owner:string,trigger:'source'|'limits'='source') {
+    const inflight=Object.values(this.slots).flatMap(slot=>slot.running?[slot.running]:[])
+    if(inflight.length){
+      void Promise.all(inflight).then(()=>{if(!this.stopped)this.wake(owner,trigger)})
+      return
+    }
+    this.wake(owner,trigger)
+  }
+
+  private wake(owner:string,trigger:'source'|'limits') {
+    if(trigger==='source'){
+      this.refused.clear()
+      this.work.wake(owner,['no_reading_source','provider_error','invalid_response','deadline','permission','unsupported','privacy'])
+    }
+    this.work.wake(owner,['paused','limit'])
+    this.arm()
+  }
+
+  async stop(){
+    this.stopped=true
+    this.signal.abort()
+    for(const slot of Object.values(this.slots))slot.cancel?.()
+    await Promise.all(Object.values(this.slots).map(slot=>slot.running))
+  }
+
   private arm() {
-    if(this.stopped || this.running)return
-    this.cancel?.()
+    if(this.stopped || (this.slots.live.running && this.slots.history.running))return
     const now=this.clock.now().getTime()
     const jobs=this.lanes.flatMap(l=>{
-      const version=this.versions.get(l.key),j=version && this.store.chats.next(l.key,version,now)
-      return j?[{l,...j}]:[]
+      const version=this.versions.get(l.key)
+      return !version || this.refused.has(l.key) ? [] :
+        this.work.next({scope:l.key,version},this.batching,now,!!this.model).map(job=>({l,job}))
     })
-    const next=jobs.sort((a,b)=>a.due-b.due)[0]
-    if(!next)return
-    this.cancel=this.clock.schedule(Math.max(0,next.due-now),async()=>{
-      if(this.stopped)return
-      if(!next.version){this.arm();return}
-      const version=next.version,ids=this.store.chats.batch(next.l.key,version,this.clock.now().getTime())
-      this.running=this.process(next.l,version,ids).catch(error=>{
-        const nowAt=this.clock.now().getTime()
-        const message=error instanceof Error?error.message:String(error)
-        const isTransientScope=message==='Chat scope unavailable' || message==='Chat batch unavailable' || message==='Chat evidence changed' || message==='Chat intake stopped'
-        if(isTransientScope){
-          this.store.chats.finish(next.l.key,version,ids,nowAt+retryMs)
-          return
-        }
-        const status=this.store.funnel.recordBatchFailure(next.l.key,version,ids,message,nowAt,this.maxBatchRetries)
-        if(status.dead){
-          this.store.chats.finish(next.l.key,version,ids)
-          this.resumeChecks(next.l,version)
-        } else {
-          this.store.chats.finish(next.l.key,version,ids,nowAt+retryMs*status.attempts)
-        }
-        this.onBatchError?.({scope:next.l.key,version,events:ids,attempts:status.attempts,dead:status.dead,error:message})
-      })
-      try{await this.running}finally{this.running=undefined;this.arm()}
+    // A slow archive request must never hold the live slot. Each lane is single-flight.
+    for(const lane of ['live','history'] as const){
+      const slot=this.slots[lane]
+      if(slot.running)continue
+      slot.cancel?.()
+      const next=jobs.filter(item=>item.job.lane===lane)
+        .sort((a,b)=>a.job.due>now || b.job.due>now ? a.job.due-b.job.due : workOrder(a.job,b.job))[0]
+      if(next)slot.cancel=this.clock.schedule(Math.max(0,next.job.due-now),()=>this.run(next.l,next.job))
+    }
+  }
+
+  private async run(l:Lane,job:WorkBatch) {
+    const slot=this.slots[job.lane]
+    if(this.stopped || slot.running)return
+    slot.cancel?.()
+    slot.running=this.readBatch(l,job).catch(()=>{
+      this.work.wait(job,'permission')
+      this.onBatchError?.({scope:l.key,version:job.version,events:job.ids,error:'reading_pending'})
     })
+    try{await slot.running}finally{slot.running=undefined;this.arm()}
   }
 }

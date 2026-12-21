@@ -11,6 +11,8 @@ const classifiableSQL=`e.kind='message.created' AND json_extract(e.data,'$.autho
     WHERE json_extract(b.value,'$.type')='text' AND trim(coalesce(json_extract(span.value,'$.text'),json_extract(span.value,'$.label'),''))!='')
   AND NOT EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b WHERE json_extract(b.value,'$.type')='card')`
 export type SavedChatSignal={signal:ChatSignal,root:Ref,proofs:Ref[]}
+export interface ChatBatching { idleMs: number; size: number }
+
 export class ChatQueue {
   private db:DatabaseSync
   constructor(db:DatabaseSync){this.db=db}
@@ -29,17 +31,18 @@ export class ChatQueue {
     this.db.prepare('INSERT OR IGNORE INTO chat_work(scope,version,event,received,occurred,pos) VALUES(?,?,?,?,?,?)')
       .run(scope,version,event,received,occurred,pos)
   }
-  next(scope:string,version:string,now:number) {
+  /** A batch is due once `size` messages wait, or `idleMs` after the last one. */
+  next(scope:string,version:string,now:number,{idleMs,size}:ChatBatching) {
     const row=this.db.prepare(
       'SELECT version,count(*) AS n,min(received) AS first,max(received) AS last FROM chat_work '+
       'WHERE scope=? AND version=? AND done=0 AND retry_at<=? GROUP BY version').get(scope,version,now)
-    if(row)return {version:String(row.version),due:Number(row.n)>=40?Number(row.first):Number(row.last)+120_000}
+    if(row)return {version:String(row.version),due:Number(row.n)>=size?Number(row.first):Number(row.last)+idleMs}
     const next=this.db.prepare('SELECT min(retry_at) AS at FROM chat_work WHERE scope=? AND version=? AND done=0').get(scope,version)
     if(next?.at!=null)return {version:null,due:Number(next.at)}
   }
-  batch(scope:string,version:string,now:number) {
-    return this.db.prepare('SELECT event FROM chat_work WHERE scope=? AND version=? AND done=0 AND retry_at<=? ORDER BY occurred,pos,event LIMIT 40')
-      .all(scope,version,now).map(r=>String(r.event) as Ref)
+  batch(scope:string,version:string,now:number,size:number) {
+    return this.db.prepare('SELECT event FROM chat_work WHERE scope=? AND version=? AND done=0 AND retry_at<=? ORDER BY occurred,pos,event LIMIT ?')
+      .all(scope,version,now,size).map(r=>String(r.event) as Ref)
   }
   preceding(scope:string,version:string,at:string,position:number,first:Ref) {
     return this.db.prepare('SELECT event FROM chat_work WHERE scope=? AND version=? AND (occurred,pos,event)<(?,?,?) ORDER BY occurred DESC,pos DESC,event DESC LIMIT 10')

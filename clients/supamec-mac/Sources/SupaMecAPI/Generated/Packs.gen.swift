@@ -58,6 +58,7 @@ public struct ScenarioPackChannel: Codable, Hashable, Sendable {
 }
 
 public struct ScenarioPackSummary: Codable, Hashable, Sendable {
+  public var trust: Trust
   public var id: String
   public var displayName: String
   public var version: String
@@ -70,7 +71,8 @@ public struct ScenarioPackSummary: Codable, Hashable, Sendable {
   public var hasWebhook: Bool
   public var uiLabels: [String: String]
 
-  public init(id: String, displayName: String, version: String, description: String? = nil, enabled: Bool, channels: [ScenarioPackChannel], categories: [ScenarioPackCategory], toolCount: Int, presetCount: Int, hasWebhook: Bool, uiLabels: [String: String]) {
+  public init(trust: Trust, id: String, displayName: String, version: String, description: String? = nil, enabled: Bool, channels: [ScenarioPackChannel], categories: [ScenarioPackCategory], toolCount: Int, presetCount: Int, hasWebhook: Bool, uiLabels: [String: String]) {
+    self.trust = trust
     self.id = id
     self.displayName = displayName
     self.version = version
@@ -82,5 +84,23 @@ public struct ScenarioPackSummary: Codable, Hashable, Sendable {
     self.presetCount = presetCount
     self.hasWebhook = hasWebhook
     self.uiLabels = uiLabels
+  }
+}
+
+extension ScenarioPackSummary {
+  public enum Trust: CoreStringEnum {
+    case data
+    case declarative
+    case sandboxedUi
+    case trustedWorker
+    case undocumented(String)
+
+    public static let wireValues: [(Trust, String)] = [
+      (.data, "data"),
+      (.declarative, "declarative"),
+      (.sandboxedUi, "sandboxed-ui"),
+      (.trustedWorker, "trusted-worker"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { prepareLocalWorkflow } from '../../packs/local-workflows/index.ts'
 import { VirtualClock } from '../clock.ts'
 import { AppMarket } from '../extensions/app-market.ts'
-import { appManifestV1 } from '../extensions/app-manifest.ts'
+import { catalogScenarioSchema } from '../extensions/scenario-manifest.ts'
 import { createEngine } from '../main.ts'
 import type { Observation } from '../storage/observations.ts'
 import { loopbackClient } from './loopback.ts'
@@ -224,7 +224,7 @@ test('stale selection, changing originals and linked inputs cannot become verifi
   assert.match(changed.item.progress.error!,/Source changed/)
   assert.equal(changed.item.progress.feedback,undefined)
   assert.ok(!readdirSync(app.dir).some(f=>f.includes('.verified.')))
-  const manifest=appManifestV1.parse(JSON.parse(readFileSync('apps/catalog/commitment-audit.json','utf8')))
+  const manifest=catalogScenarioSchema.parse(JSON.parse(readFileSync('apps/catalog/commitment-audit.json','utf8')))
   const grant={manifest,installation:'test',digest:app.digest,enabled:true}
   const path=join(app.dir,'linked.json')
   symlinkSync(changed.path,path)

@@ -261,6 +261,31 @@ extension AudienceWarning {
   }
 }
 
+/// Recheck of pending automatic sends after the setting was saved.
+public struct AutoUndoRecheck: Codable, Hashable, Sendable {
+  /// Pending automatic sends the new setting no longer allows, now held for approval.
+  public var held: [String]
+  /// Pending automatic sends that could not be held. They still cannot send: sending rechecks the setting.
+  public var failed: [FailedItem]
+
+  public init(held: [String], failed: [FailedItem]) {
+    self.held = held
+    self.failed = failed
+  }
+}
+
+extension AutoUndoRecheck {
+  public struct FailedItem: Codable, Hashable, Sendable {
+    public var id: String
+    public var error: String
+
+    public init(id: String, error: String) {
+      self.id = id
+      self.error = error
+    }
+  }
+}
+
 public indirect enum Block: Codable, Hashable, Sendable {
   case text(Text)
   case image(Image)
@@ -710,36 +735,20 @@ extension DocPatchDomainIntent {
   }
 }
 
-public indirect enum DomainActionIntent: Codable, Hashable, Sendable {
-  case imMessage(ImMessageDomainIntent)
-  case calendarEvent(CalendarEventDomainIntent)
-  case docPatch(DocPatchDomainIntent)
-  case forgePr(ForgePrDomainIntent)
-  case ticketTransition(TicketTransitionDomainIntent)
-  case mailSend(MailSendDomainIntent)
-  case undocumented(JSONValue)
+public struct Document: Codable, Hashable, Sendable {
+  public var id: String
+  public var revision: String
+  public var path: String
+  public var title: String
+  public var parts: Int
+  public var updatedAt: Int
 
-  public init(from decoder: Decoder) throws {
-    switch decoder.discriminator("kind") {
-    case "im.message": self = .imMessage(try ImMessageDomainIntent(from: decoder))
-    case "calendar.event": self = .calendarEvent(try CalendarEventDomainIntent(from: decoder))
-    case "doc.patch": self = .docPatch(try DocPatchDomainIntent(from: decoder))
-    case "forge.pr": self = .forgePr(try ForgePrDomainIntent(from: decoder))
-    case "ticket.transition": self = .ticketTransition(try TicketTransitionDomainIntent(from: decoder))
-    case "mail.send": self = .mailSend(try MailSendDomainIntent(from: decoder))
-    default: self = .undocumented(try JSONValue(from: decoder))
-    }
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .imMessage(let value): try value.encode(to: encoder)
-    case .calendarEvent(let value): try value.encode(to: encoder)
-    case .docPatch(let value): try value.encode(to: encoder)
-    case .forgePr(let value): try value.encode(to: encoder)
-    case .ticketTransition(let value): try value.encode(to: encoder)
-    case .mailSend(let value): try value.encode(to: encoder)
-    case .undocumented(let value): try value.encode(to: encoder)
-    }
+  public init(id: String, revision: String, path: String, title: String, parts: Int, updatedAt: Int) {
+    self.id = id
+    self.revision = revision
+    self.path = path
+    self.title = title
+    self.parts = parts
+    self.updatedAt = updatedAt
   }
 }

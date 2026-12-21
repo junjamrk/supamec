@@ -190,7 +190,7 @@ export function resolveRiskAutoSendColumnDb(db: DatabaseSync): string | null {
     .prepare("SELECT name FROM pragma_table_info('outbound_settings')")
     .all() as Array<{ name?: string }>
   return cols.find(c => c.name === 'allow_risk_auto_send')?.name
-    ?? cols.find(c => typeof c.name === 'string' && c.name.startsWith('allow_') && c.name.endsWith('_auto_send'))?.name
+    ?? cols.find(c => c.name === 'allow_larkx_auto_send')?.name
     ?? null
 }
 
@@ -280,7 +280,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
   if (hasV3SchemaDb(db) && hasAppliedCol) {
     db.prepare(`
       UPDATE personal_outbound_intents
-      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?,
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?,
           run_id = ?, visible_at = ?, expired = ?, rejected_explicit = ?, original_body = ?,
           kb_page_shas_json = ?, claim_revisions_json = ?, action_intent_json = ?, applied_rules_json = ?
       WHERE owner = ? AND idempotency_key = ?
@@ -290,6 +290,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
       normalizedRecord.submittedAt,
       normalizedRecord.resolvedAt,
       normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
       data,
       normalizedRecord.runId ?? null,
       normalizedRecord.visibleAt ?? null,
@@ -306,7 +307,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
   } else if (hasV3SchemaDb(db)) {
     db.prepare(`
       UPDATE personal_outbound_intents
-      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?,
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?,
           run_id = ?, visible_at = ?, expired = ?, rejected_explicit = ?, original_body = ?,
           kb_page_shas_json = ?, claim_revisions_json = ?, action_intent_json = ?
       WHERE owner = ? AND idempotency_key = ?
@@ -316,6 +317,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
       normalizedRecord.submittedAt,
       normalizedRecord.resolvedAt,
       normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
       data,
       normalizedRecord.runId ?? null,
       normalizedRecord.visibleAt ?? null,
@@ -331,7 +333,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
   } else if (hasAppliedCol) {
     db.prepare(`
       UPDATE personal_outbound_intents
-      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?, applied_rules_json = ?
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?, applied_rules_json = ?
       WHERE owner = ? AND idempotency_key = ?
     `).run(
       normalizedRecord.state,
@@ -339,6 +341,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
       normalizedRecord.submittedAt,
       normalizedRecord.resolvedAt,
       normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
       data,
       appliedRulesJson,
       normalizedRecord.owner,
@@ -347,7 +350,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
   } else {
     db.prepare(`
       UPDATE personal_outbound_intents
-      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, data = ?
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?
       WHERE owner = ? AND idempotency_key = ?
     `).run(
       normalizedRecord.state,
@@ -355,6 +358,7 @@ export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRe
       normalizedRecord.submittedAt,
       normalizedRecord.resolvedAt,
       normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
       data,
       normalizedRecord.owner,
       normalizedRecord.idempotencyKey,
@@ -407,6 +411,8 @@ export function insertDraftInTxDb(db: DatabaseSync, input: SaveDraftIntentInput,
     ...(input.contactRef !== undefined ? { contactRef: requireText(input.contactRef, 'contactRef') } : {}),
     ...(input.category !== undefined ? { category: requireText(input.category, 'category') } : {}),
     ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}),
+    ...(input.sourceAuto ? { sourceAuto: input.sourceAuto } : {}),
+    ...(input.sourceReply && { sourceReply: input.sourceReply }),
     ...(input.sendChannel !== undefined ? { sendChannel: input.sendChannel } : {}),
     ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
     ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: [...new Set(input.memoryTrustTags)].sort() } : {}),

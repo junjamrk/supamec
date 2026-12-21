@@ -155,7 +155,7 @@ export interface OrcaTidyUpReport {
 
 export interface SkillCandidateResult {
   slug: string
-  filePath: string
+  state: 'proposed'
   runCount: number
   brain: BrainKind
   title: string

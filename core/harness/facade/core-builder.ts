@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import type { ChatModelPort } from '../../ports.ts'
 import {
   terminateProcessGroup,
@@ -7,9 +8,11 @@ import {
   type RuntimeRegistry,
   type RuntimeSessionHandle,
 } from '../../runtime/adapter.ts'
+import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
+import { isWorktree } from '../checkpoint-tree.ts'
 import { packageTestCommand } from '../coding-evidence.ts'
-import type { WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
+import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
 import {
   EXTERNAL_CLI_RUNTIMES,
@@ -67,7 +70,6 @@ export function createHarnessCoreState(
   const launchingSessions = new Set<string>()
   const approvalWaiters = new Map<string, (outcome: ApprovalWaiterOutcome) => void>()
   const sessionToolsDeny = new Map<string, Set<string>>()
-  const deferredTaskBySession = new Map<string, string>()
   const inflightSpawns = new Map<string, Promise<SpawnResult>>()
   const inflightHandoffs = new Map<string, Promise<HandoffResult>>()
 
@@ -256,12 +258,12 @@ export function createHarnessCoreState(
           }
         }
       }
-      const pinned = store.getSessionSpec(node)
-      if (node.agentSpecId || pinned) {
-        const live = node.agentSpecId ? store.getAgentSpec(node.agentSpecId) : null
-        try { store.executionSpec(node) } catch { allowed.clear(); continue }
-        if (!live) { allowed.clear(); continue }
-        for (const spec of pinned ? [pinned, live] : [live]) {
+      let pinned: AgentSpec | null
+      try { pinned = store.executionSpec(node) } catch { return new Set() }
+      if (pinned) {
+        const live = store.getAgentSpec(pinned.specId)
+        if (!live?.enabled || pinned.specId !== node.agentSpecId || live.owner !== store.getRun(node.runId)?.owner) return new Set()
+        for (const spec of [pinned, live]) {
           if (spec.tools.length > 0 && !spec.tools.includes('*')) {
             allowed = new Set([...allowed].filter((t) => spec.tools.some((p) => matchesToolPattern(t, p))))
           }
@@ -274,6 +276,15 @@ export function createHarnessCoreState(
                 [...allowed].filter((t) => !toolsDeny.some((p) => matchesToolPattern(t, p))),
               )
             }
+          }
+        }
+        const loader = options.skillLoader
+        const grants = pinned.skills
+        if (loader && grants?.length) {
+          // A workspace change can remove a skill, but cannot lift its tool restrictions.
+          const active = loader.namesForWorkspace(grants, node.cwd)
+          for (const tool of allowed) {
+            if (!loader.isToolAllowed(tool, grants) || !loader.isToolAllowed(tool, active)) allowed.delete(tool)
           }
         }
       }
@@ -306,6 +317,23 @@ export function createHarnessCoreState(
     outboundExecutor: options.outboundExecutor,
     freezeRunOutboundIntents: options.freezeRunOutboundIntents,
     cancelRunHelpers: options.cancelRunHelpers,
+    resolveCwd: ({ owner, cwd, defaultCwd, parentCwd }) => {
+      const selected = [cwd, defaultCwd, parentCwd].find(path => path?.trim())
+      if (selected) return resolve(selected)
+      const workspace = options.workspace
+      if (!workspace) return process.cwd()
+      if (workspace.owner !== owner) {
+        throw new HarnessPolicyError('sandbox_violation', 'I7', 'No workspace configured for this owner')
+      }
+      const root = workspace.root()
+      // Core creates stateDir/workspace even when the CLI was started in a checkout.
+      if (!root || (workspace.stateDir && root === join(workspace.stateDir, 'workspace'))) {
+        const cli = process.cwd()
+        if (isWorktree(cli) && cli !== canonicalizePath(homedir())) return cli
+      }
+      if (!root) throw new HarnessPolicyError('invalid_state', 'I1', 'Choose a workspace before starting a session')
+      return resolve(root)
+    },
     worktreePreparer,
     remoteWorkspacePreparer,
     codingExecutor: { testCommand: packageTestCommand, ...options.codingExecutor },
@@ -314,6 +342,7 @@ export function createHarnessCoreState(
     memoryRouter: options.memoryRouter,
     dualBrain: options.dualBrain ?? options.memoryRouter?.dualBrain,
     appStore: options.appStore,
+    resolveStreamSession: options.resolveStreamSession,
     egressBroker: options.egressBroker,
     specSync: options.specSync,
     policyGate: options.policyGate,
@@ -325,7 +354,7 @@ export function createHarnessCoreState(
     loopbackProxyPort: options.loopbackProxyPort,
     caCertPath: options.caCertPath,
     sessionTokenSecret: options.sessionTokenSecret,
-    coreMcpServerUrl: options.coreMcpServerUrl,
+    get coreMcpServerUrl() { return options.coreMcpServerUrl },
     enableStdioMcpMount: options.enableStdioMcpMount ?? existsSync(join(process.cwd(), 'core', 'mcp', 'stdio.ts')),
     mcpDbPath: options.mcpDbPath,
     mcpBrainsDir: options.mcpBrainsDir,
@@ -342,7 +371,6 @@ export function createHarnessCoreState(
     launchingSessions,
     approvalWaiters,
     sessionToolsDeny,
-    deferredTaskBySession,
     inflightSpawns,
     inflightHandoffs,
     finishContracts: new Map(),

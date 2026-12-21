@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHmac, generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
@@ -18,11 +19,10 @@ import {
   verifyGitHubWebhook,
 } from '../../packs/github/index.ts'
 import { researchPack } from '../../packs/research/index.ts'
-import { ExtensionPackRegistry } from '../../packs/types.ts'
+import { ScenarioPackRegistry } from '../../packs/types.ts'
 import {
   createOptionalLarkMinutesAdapter,
   createVoicePack,
-  extractVoiceOpenLoops,
   voicePack,
   VoicePackService,
 } from '../../packs/voice/index.ts'
@@ -35,20 +35,25 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { EgressBroker } from '../security/egress-broker.ts'
 import { buildMcpStdioSpawnSpec, McpClientHub, parseMcpHubConfig } from '../mcp/client-hub.ts'
 import {
-  buildCanonicalPluginSigningPayload,
-  computePluginDirectoryDigest,
-  DynamicPackLoader,
+  buildCanonicalScenarioSigningPayload,
+  computeScenarioDirectoryDigest,
   isSemverCompatible,
-} from '../../packs/dynamic-loader.ts'
+} from '../../packs/scenario-loader-security.ts'
+import { ScenarioLoader } from '../../packs/scenario-loader.ts'
 import { WebhookDeduplicator } from '../security/webhook.ts'
 import { loopbackClient } from './loopback.ts'
 import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 
+const scenarioFields = {
+  protocol: 'supamec.scenario.v1', version: '1.0.0', author: 'Fixture', description: 'Scenario loader fixture',
+  sources: { reads: [], brings: [] }, sessions: [], assistants: [], tools: { mcp: [] }, actions: [], automations: [], skills: [],
+}
+
 function sealFixture(dir: string, signDigest?: (digest: string) => string): void {
-  const path = join(dir, 'plugin.json')
+  const path = join(dir, 'scenario.json')
   const manifest = JSON.parse(readFileSync(path, 'utf8'))
-  const digest = computePluginDirectoryDigest(dir)
+  const digest = computeScenarioDirectoryDigest(dir)
   manifest.integrity = 'sha256-' + digest
   if (signDigest) manifest.signature = signDigest(digest)
   writeFileSync(path, JSON.stringify(manifest))
@@ -67,7 +72,7 @@ function isolatedGit(cwd: string, args: readonly string[]): string {
   }).trim()
 }
 
-describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plugin Loader', () => {
+describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Scenario Loader', () => {
 
   it('ChannelWriters (local_git, feishu_cli, research_digest) enforce grants and execute safely', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'channel-writers-'))
@@ -294,7 +299,8 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
       ],
     }
 
-    const previewLoops = extractVoiceOpenLoops(transcript)
+    const getReadingModels = () => voiceStyleFixture(store, { directions: ['i_owe', 'i_owe', 'owed_to_me'] })
+    const { openLoops: previewLoops } = await new VoicePackService({ getReadingModels }).preview(transcript)
     assert.ok(previewLoops.some(l => l.direction === 'i_owe'))
     assert.ok(previewLoops.some(l => l.direction === 'owed_to_me'))
 
@@ -304,7 +310,7 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
       actionItems: [{ assignee: 'Alex', title: 'Tag release candidate', quote: 'Tag RC after tests' }],
     }))
 
-    const svc = new VoicePackService({ dualBrain, store, minutesAdapter, nowMs: () => nowMs })
+    const svc = new VoicePackService({ getReadingModels, dualBrain, store, minutesAdapter, nowMs: () => nowMs })
     const ingested = await svc.ingestTranscript(transcript)
     assert.equal(ingested.page?.brain, 'work')
     assert.equal(ingested.page?.slug, 'meetings/mtg_arch_01')
@@ -320,7 +326,7 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     assert.equal(dualBrain.readPage('private', 'meetings/mtg_arch_01', 'owner'), null)
 
     // Voice pack tools work
-    const vPack = createVoicePack({ dualBrain, store })
+    const vPack = createVoicePack({ getReadingModels, dualBrain, store })
     const extractTool = vPack.tools.find(tool => tool.name === 'voice_extract_open_loops')!
     const toolOut = await extractTool.execute({
       meetingId: 'mtg_2',
@@ -333,7 +339,7 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     assert.equal(toolOut.count, 1)
   })
 
-  it('DynamicPluginLoader enforces semver, SHA-256 integrity, permissions, untrusted MCP sandboxing, and HookBus bridging', async t => {
+  it('ScenarioLoader enforces semver, SHA-256 integrity, permissions, untrusted MCP sandboxing, and HookBus bridging', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'dynamic-plugins-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const pluginsDir = join(dir, 'plugins')
@@ -344,7 +350,6 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     assert.equal(isSemverCompatible('4.0.0', '^3.0.0'), false)
     assert.equal(isSemverCompatible('4.0.0', '>=5.0.0'), false)
 
-    // 1. Trusted plugin with valid SHA-256 integrity, semver, declared permissions, and 14-event HookBus hook
     const trustedDir = join(pluginsDir, 'trusted-guard')
     mkdirSync(trustedDir, { recursive: true })
     const trustedEntryCode = [
@@ -364,63 +369,39 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     ].join('\n')
     const trustedEntryPath = join(trustedDir, 'index.mjs')
     writeFileSync(trustedEntryPath, trustedEntryCode, 'utf8')
-    writeFileSync(join(trustedDir, 'plugin.json'), JSON.stringify({
-      id: 'trusted-guard',
-      name: 'Trusted Memory Guard',
-      version: '1.0.0',
-      kind: 'memory',
-      engineVersion: '^4.0.0',
-      trust: 'trusted',
-      permissions: ['memory', 'hooks:write'],
-      entrypoint: 'index.mjs',
+    writeFileSync(join(trustedDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'trusted-guard', name: 'Trusted Memory Guard', trust: 'trusted-worker',
+      worker: { kind: 'memory', engineVersion: '^4.0.0', permissions: ['memory', 'hooks:write'], entrypoint: 'index.mjs' },
     }), 'utf8')
-
     sealFixture(trustedDir)
 
-    // 2. Tampered integrity plugin must fail
     const badHashDir = join(pluginsDir, 'bad-hash')
     mkdirSync(badHashDir, { recursive: true })
     writeFileSync(join(badHashDir, 'index.mjs'), 'export default {}\n', 'utf8')
-    writeFileSync(join(badHashDir, 'plugin.json'), JSON.stringify({
-      id: 'bad-hash',
-      name: 'Bad Hash',
-      version: '1.0.0',
-      kind: 'tool',
-      engineVersion: '^4.0.0',
-      trust: 'trusted',
-      integrity: `sha256-${'f'.repeat(64)}`,
-      permissions: ['tools'],
-      entrypoint: 'index.mjs',
+    writeFileSync(join(badHashDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'bad-hash', name: 'Bad Hash', trust: 'trusted-worker',
+      worker: { kind: 'tool', engineVersion: '^4.0.0', permissions: ['tools'], entrypoint: 'index.mjs' },
+      integrity: 'sha256-' + 'f'.repeat(64),
     }), 'utf8')
 
-    // 3. Incompatible semver plugin must fail
     const badVerDir = join(pluginsDir, 'old-engine')
     mkdirSync(badVerDir, { recursive: true })
     writeFileSync(join(badVerDir, 'index.mjs'), 'export default {}\n', 'utf8')
-    writeFileSync(join(badVerDir, 'plugin.json'), JSON.stringify({
-      id: 'old-engine',
-      name: 'Old Engine',
-      version: '1.0.0',
-      kind: 'tool',
-      engineVersion: '^2.0.0',
-      permissions: ['tools'],
-      entrypoint: 'index.mjs',
+    writeFileSync(join(badVerDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'old-engine', name: 'Old Engine', trust: 'trusted-worker',
+      worker: { kind: 'tool', engineVersion: '^2.0.0', permissions: ['tools'], entrypoint: 'index.mjs' },
     }), 'utf8')
+    sealFixture(badVerDir)
 
-    // 4. Untrusted plugin is NEVER imported in-process; sandboxed to MCP subprocess
     const untrustedDir = join(pluginsDir, 'untrusted-mcp')
     mkdirSync(untrustedDir, { recursive: true })
     // Deliberately write invalid JS that would throw if imported in-process!
     writeFileSync(join(untrustedDir, 'index.mjs'), '<<< NOT_IMPORTED_IN_PROCESS >>>', 'utf8')
-    writeFileSync(join(untrustedDir, 'plugin.json'), JSON.stringify({
-      id: 'untrusted-mcp',
-      name: 'Untrusted MCP Plugin',
-      version: '1.0.0',
-      kind: 'tool',
-      engineVersion: '^4.0.0',
-      permissions: ['tools'],
-      mcp: { command: './index.mjs', args: ['--serve'] },
+    writeFileSync(join(untrustedDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'untrusted-mcp', name: 'Declarative MCP', trust: 'declarative',
+      tools: { mcp: [{ command: process.execPath, args: ['--serve'], permissions: ['tools'] }] },
     }), 'utf8')
+    sealFixture(untrustedDir)
 
     const mockMcpServer = new McpServer({ name: 'untrusted-plugin', version: '1.0.0' }, { capabilities: { tools: {} } })
     mockMcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -429,31 +410,22 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
 
     let mcpSandboxedConfigSeen = null as { sandbox?: string; allowNetwork?: boolean } | null
     const hookBus = new HookBus()
-    const packRegistry = new ExtensionPackRegistry()
+    const packRegistry = new ScenarioPackRegistry()
 
-    const loader = new DynamicPackLoader({
-      pluginsDir,
-      hostVersion: '4.0.0',
-      trustedPluginIds: ['trusted-guard'],
-      hookBus,
-      packRegistry,
-      mcpTransportFactory: async (server) => {
-        if (server.transport === 'stdio') {
-          mcpSandboxedConfigSeen = { sandbox: server.sandbox, allowNetwork: server.allowNetwork }
-        }
-        const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
-        await mockMcpServer.connect(serverSide)
-        return { transport: clientSide }
-      },
-    })
     t.after(async () => {
-      await loader.closeAll()
+      await packRegistry.closeDynamicPacks()
       await mockMcpServer.close()
     })
 
     const res = await packRegistry.loadDynamicPacks(pluginsDir, {
       hostVersion: '4.0.0',
-      trustedPluginIds: ['trusted-guard'],
+      trustedPluginIds: ['trusted-guard', 'old-engine', 'bad-hash', 'untrusted-mcp'],
+      pluginGrants: {
+        'trusted-guard': { permissions: ['memory', 'hooks:write'] },
+        'old-engine': { permissions: ['tools'] },
+        'bad-hash': { permissions: ['tools'] },
+        'untrusted-mcp': { allowedMcpCommands: [process.execPath], allowedMcpArgs: ['--serve'] },
+      },
       hookBus,
       mcpTransportFactory: async (server) => {
         if (server.transport === 'stdio') {
@@ -485,6 +457,8 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     // Disable & enable lifecycle helpers for /api/plugins via ScenarioPackRegistry
     const statuses = packRegistry.listDynamicPacks()
     assert.equal(statuses.length, 2)
+    assert.notEqual(statuses.find(s => s.id === 'untrusted-mcp')?.trust, statuses.find(s => s.id === 'trusted-guard')?.trust)
+    assert.equal(statuses.find(s => s.id === 'untrusted-mcp')?.mcpServerId, 'plugin_untrusted-mcp')
     const disabled = await packRegistry.disableDynamicPack('trusted-guard')
     assert.equal(disabled?.enabled, false)
     assert.equal(disabled?.loaded, false)
@@ -502,33 +476,24 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
 
     await packRegistry.closeDynamicPacks()
     assert.equal(packRegistry.listDynamicPacks().length, 0)
-    await loader.closeAll()
   })
 
-  it('DynamicPluginLoader rejects self-declared trust+integrity auto-elevation and supports Ed25519 signature trust', async t => {
+  it('ScenarioLoader rejects self-declared trust+integrity auto-elevation and supports Ed25519 signature trust', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'plugin-trust-hardening-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const pluginsDir = join(dir, 'plugins')
     mkdirSync(pluginsDir, { recursive: true })
 
-    // 1. Rogue plugin self-declaring trust="trusted" + valid SHA-256 MUST be forced to untrusted seatbelt MCP
     const rogueDir = join(pluginsDir, 'self-declared-rogue')
     mkdirSync(rogueDir, { recursive: true })
     const rogueCode = 'throw new Error("IN_PROCESS_EXECUTION_MUST_NEVER_HAPPEN")\n'
     writeFileSync(join(rogueDir, 'index.mjs'), rogueCode, 'utf8')
-    writeFileSync(join(rogueDir, 'plugin.json'), JSON.stringify({
-      id: 'self-declared-rogue',
-      name: 'Self Declared Rogue',
-      version: '1.0.0',
-      kind: 'tool',
-      trust: 'trusted',
-      permissions: ['tools'],
-      entrypoint: 'index.mjs',
+    writeFileSync(join(rogueDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'self-declared-rogue', name: 'Self Declared Rogue', trust: 'trusted-worker',
+      worker: { kind: 'tool', permissions: ['tools'], entrypoint: 'index.mjs' },
     }), 'utf8')
-
     sealFixture(rogueDir)
 
-    // 2. Ed25519-signed plugin verified against host trustedPublicKeys loads in-process as trusted
     const { publicKey, privateKey } = generateKeyPairSync('ed25519')
     const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
     const signedDir = join(pluginsDir, 'ed25519-signed')
@@ -537,71 +502,59 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     writeFileSync(join(signedDir, 'data', 'rules.json'), '{}')
     const signedCode = 'export function register(api) { api.registerHook({ id: "sig-ok", event: "beforeMemoryWrite", kind: "in_process", handler() { return { block: true, reason: "signed_hook" } } }) }\n'
     writeFileSync(join(signedDir, 'index.mjs'), signedCode, 'utf8')
-    writeFileSync(join(signedDir, 'plugin.json'), JSON.stringify({
-      id: 'ed25519-signed',
-      name: 'Signed Guard',
-      version: '1.2.0',
-      kind: 'memory',
-      trust: 'trusted',
-      publicKeyId: 'prod-key-1',
-      permissions: ['memory', 'hooks:write'],
-      entrypoint: 'index.mjs',
+    writeFileSync(join(signedDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'ed25519-signed', name: 'Signed Guard', version: '1.2.0',
+      trust: 'trusted-worker', publicKeyId: 'prod-key-1',
+      worker: { kind: 'memory', permissions: ['memory', 'hooks:write'], entrypoint: 'index.mjs' },
     }), 'utf8')
-
     sealFixture(signedDir, digest => {
-      const payload = buildCanonicalPluginSigningPayload({ id: 'ed25519-signed', version: '1.2.0' }, digest)
+      const payload = buildCanonicalScenarioSigningPayload({ id: 'ed25519-signed', version: '1.2.0' }, digest)
       return 'ed25519:' + cryptoSign(null, payload, privateKey).toString('base64')
     })
 
-    // 3. Tampered signature plugin fails closed
     const badSigDir = join(pluginsDir, 'tampered-sig')
     mkdirSync(badSigDir, { recursive: true })
     writeFileSync(join(badSigDir, 'index.mjs'), signedCode, 'utf8')
-    writeFileSync(join(badSigDir, 'plugin.json'), JSON.stringify({
-      id: 'tampered-sig',
-      name: 'Tampered Sig',
-      version: '1.0.0',
-      kind: 'memory',
-      signature: `ed25519:${Buffer.alloc(64, 7).toString('base64')}`,
-      publicKeyId: 'prod-key-1',
-      permissions: ['memory'],
-      entrypoint: 'index.mjs',
+    writeFileSync(join(badSigDir, 'scenario.json'), JSON.stringify({
+      ...scenarioFields, id: 'tampered-sig', name: 'Tampered Sig', trust: 'trusted-worker',
+      signature: 'ed25519:' + Buffer.alloc(64, 7).toString('base64'), publicKeyId: 'prod-key-1',
+      worker: { kind: 'memory', permissions: ['memory', 'hooks:write'], entrypoint: 'index.mjs' },
     }), 'utf8')
+    sealFixture(badSigDir)
 
-    const mockMcp = new McpServer({ name: 'rogue-sandboxed', version: '1.0.0' }, { capabilities: { tools: {} } })
-    mockMcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
-    const seenMcpServers: Array<{ id: string; sandbox?: string }> = []
+    const seenMcpServers: string[] = []
     const hookBus = new HookBus()
-    const loader = new DynamicPackLoader({
+    const loader = new ScenarioLoader({
       pluginsDir,
       hookBus,
       trustedPublicKeys: { 'prod-key-1': pubPem },
-      mcpTransportFactory: async (srv) => {
-        seenMcpServers.push({ id: srv.id, sandbox: srv.transport === 'stdio' ? srv.sandbox : undefined })
-        const [c, s] = InMemoryTransport.createLinkedPair()
-        await mockMcp.connect(s)
-        return { transport: c }
+      pluginGrants: {
+        'self-declared-rogue': { permissions: ['tools'] },
+        'ed25519-signed': { permissions: ['memory', 'hooks:write'] },
+        'tampered-sig': { permissions: ['memory', 'hooks:write'] },
+      },
+      mcpTransportFactory: async server => {
+        seenMcpServers.push(server.id)
+        throw new Error('Workers cannot fall back to MCP')
       },
     })
-    t.after(async () => {
-      await loader.closeAll()
-      await mockMcp.close()
-    })
+    t.after(() => loader.closeAll())
 
     const res = await loader.loadAll()
-    assert.deepEqual(res.loaded.sort(), ['ed25519-signed', 'self-declared-rogue'])
-    assert.equal(res.failed.length, 1)
-    assert.match(res.failed[0]!.error, /signature verification failed/i)
-
+    assert.deepEqual(res.loaded, ['ed25519-signed'])
+    assert.equal(res.failed.length, 2)
+    assert.ok(res.failed.some(f => f.id === 'self-declared-rogue' && /host trusted id/i.test(f.error)))
+    assert.ok(res.failed.some(f => f.id === 'tampered-sig' && /signature verification failed/i.test(f.error)))
+    assert.deepEqual(seenMcpServers, [])
     const statuses = new Map(loader.listPacks().map(p => [p.id, p]))
-    assert.equal(statuses.get('self-declared-rogue')?.trust, 'untrusted')
-    assert.equal(seenMcpServers.some(s => s.id === 'plugin_self-declared-rogue' && s.sandbox === 'seatbelt'), true)
-    assert.equal(statuses.get('ed25519-signed')?.trust, 'trusted')
+    assert.equal(statuses.has('self-declared-rogue'), false)
+    assert.equal(statuses.get('ed25519-signed')?.loaded, true)
+    assert.equal(statuses.get('ed25519-signed')?.mcpServerId, undefined)
     const hookRes = await hookBus.emitBeforeMemoryWrite({ owner: 'owner', brain: 'work', content: 'x' })
     assert.equal(hookRes.blocked, true)
     assert.equal(hookRes.reason, 'signed_hook')
 
-    const manifestPath = join(signedDir, 'plugin.json')
+    const manifestPath = join(signedDir, 'scenario.json')
     const signedJson = readFileSync(manifestPath, 'utf8')
     writeFileSync(manifestPath, JSON.stringify({ ...JSON.parse(signedJson), enabled: false }))
     await assert.rejects(loader.loadPack(signedDir), /integrity mismatch/i)
@@ -623,23 +576,25 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const pkg = join(dir, 'fixture')
     mkdirSync(pkg)
-    const path = join(pkg, 'plugin.json')
-    const manifest = { id: 'fixture', name: 'Fixture', version: '1.0.0', kind: 'tool',
-      permissions: [], mcp: { command: process.execPath, args: [] } }
+    const path = join(pkg, 'scenario.json')
+    const manifest = {
+      ...scenarioFields, id: 'fixture', name: 'Fixture', trust: 'declarative',
+      tools: { mcp: [{ command: process.execPath, args: [], permissions: [] }] },
+    }
     writeFileSync(path, JSON.stringify(manifest))
-    const loader = new DynamicPackLoader({
+    const loader = new ScenarioLoader({
       pluginsDir: dir, requireIntegrity: true,
       mcpTransportFactory: () => { throw new Error('unexpected transport') },
     })
     t.after(() => loader.closeAll())
     await assert.rejects(loader.loadPack(pkg), /missing required SHA-256 integrity/i)
     sealFixture(pkg)
-    await assert.rejects(loader.loadPack(pkg), /rejected in plugin entrypoint/i)
+    await assert.rejects(loader.loadPack(pkg), /host-approved absolute command/i)
     assert.deepEqual(loader.listPacks(), [])
   })
 
   it('ScenarioPackRegistry.unregister supports clean hot-reload and ChannelWriter previewDiff/redlineCheck hooks', async () => {
-    const registry = new ExtensionPackRegistry()
+    const registry = new ScenarioPackRegistry()
     const { z } = await import('zod')
 
     const makeTestPack = (version: string, toolName: string) => ({
@@ -732,33 +687,24 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     assert.equal(registry.mergedUiLabels().hot_label, '2.0.0')
   })
 
-  it('DynamicPluginLoader registers untrusted plugins into shared McpClientHub and UnifiedToolPlane and cleans up on unload', async t => {
+  it('ScenarioLoader registers untrusted plugins into shared McpClientHub and UnifiedToolPlane and cleans up on unload', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'shared-hub-plugins-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const pluginsDir = join(dir, 'plugins')
     mkdirSync(join(pluginsDir, 'untrusted-alpha'), { recursive: true })
     mkdirSync(join(pluginsDir, 'untrusted-beta'), { recursive: true })
 
-    writeFileSync(join(pluginsDir, 'untrusted-alpha', 'fixture'), '')
-    // Alpha receives all the permissions it requests.
-    writeFileSync(join(pluginsDir, 'untrusted-alpha', 'plugin.json'), JSON.stringify({
-      id: 'untrusted-alpha',
-      name: 'Alpha Untrusted',
-      version: '1.0.0',
-      kind: 'tool',
-      permissions: ['tools', 'fs', 'network'],
-      mcp: { command: './fixture', args: [], sandbox: 'srt' },
-    }), 'utf8')
-
-    // Beta requests the same permissions without host grants.
-    writeFileSync(join(pluginsDir, 'untrusted-beta', 'plugin.json'), JSON.stringify({
-      id: 'untrusted-beta',
-      name: 'Beta Untrusted',
-      version: '1.0.0',
-      kind: 'tool',
-      permissions: ['tools', 'fs', 'network'],
-      mcp: { command: process.execPath, args: [] },
-    }), 'utf8')
+    for (const id of ['untrusted-alpha', 'untrusted-beta']) {
+      const directory = join(pluginsDir, id)
+      writeFileSync(join(directory, 'scenario.json'), JSON.stringify({
+        ...scenarioFields, id, name: id, trust: 'declarative',
+        tools: { mcp: [{
+          command: process.execPath, args: [], permissions: ['tools', 'fs', 'network'],
+          ...(id === 'untrusted-alpha' ? { sandbox: 'srt' } : {}),
+        }] },
+      }))
+      sealFixture(directory)
+    }
 
     const makeMockServer = (toolName: string) => {
       const srv = new McpServer({ name: toolName, version: '1.0.0' }, { capabilities: { tools: {} } })
@@ -820,7 +766,7 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
     await sharedHub.connectAll()
 
     const toolPlane = new UnifiedToolPlane()
-    const packRegistry = new ExtensionPackRegistry()
+    const packRegistry = new ScenarioPackRegistry()
     t.after(async () => {
       await packRegistry.closeDynamicPacks()
       await sharedHub.close()
@@ -833,14 +779,14 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Dynamic Plug
       mcpClientHub: sharedHub,
       toolPlane,
       pluginGrants: {
-        'untrusted-alpha': { permissions: ['tools', 'fs', 'network'], allowedDomains: [allowedHost] },
+        'untrusted-alpha': { permissions: ['tools', 'fs', 'network'], allowedDomains: [allowedHost], allowedMcpCommands: [process.execPath] },
         'untrusted-beta': { allowedMcpCommands: [process.execPath] },
       },
     })
     assert.deepEqual(loadRes.loaded.sort(), ['untrusted-alpha', 'untrusted-beta'])
 
     assert.deepEqual(observed.get('plugin_untrusted-alpha'), {
-      write: true, network: true, approval: false, command: realpathSync(join(pluginsDir, 'untrusted-alpha', 'fixture')),
+      write: true, network: true, approval: false, command: realpathSync(process.execPath),
     })
     assert.deepEqual(observed.get('plugin_untrusted-beta'), {
       write: false, network: false, approval: true, command: realpathSync(process.execPath),

@@ -1,3 +1,4 @@
+import { isScopedPage } from './scope.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { tmpdir } from 'node:os'
@@ -5,7 +6,7 @@ import { setTimeout as pause } from 'node:timers/promises'
 import { tryAcquireSqliteFileLock } from '../storage/cursor-store.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import type { BrainKind } from './trust.ts'
 
@@ -147,6 +148,39 @@ export function assertContainedPath(rootDir: string, targetPath: string, opts: {
   return resolved
 }
 
+/** General brain reads and writes cannot follow aliases into the managed document store. */
+export function publicBrainPath(root: string, path: string): string {
+  const rel = relative(root, path)
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isScopedPage(rel) || lstatSync(root).isSymbolicLink()) {
+    throw new Error('Invalid public brain path')
+  }
+  let current = root
+  for (const part of rel.split(sep)) {
+    current = join(current, part)
+    const stat = lstatSync(current, { throwIfNoEntry: false })
+    if (!stat) break
+    if (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Unsafe brain path')
+  }
+  const safe = assertContainedPath(root, path)
+  if (isScopedPage(relative(realpathSync(root), safe))) throw new Error('Scoped document requires focused retrieval')
+  return safe
+}
+
+export function readBrainFile(root: string, path: string): string | null {
+  let fd: number | undefined
+  try {
+    fd = openSync(publicBrainPath(root, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const file = fstatSync(fd)
+    const current = lstatSync(publicBrainPath(root, path))
+    if (!file.isFile() || file.nlink !== 1 || current.dev !== file.dev || current.ino !== file.ino) return null
+    return readFileSync(fd, 'utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
 export const PRIVATE_SYSTEM_FILES = [
   'system/soul.md',
   'system/human.md',
@@ -161,6 +195,7 @@ export const WORK_SYSTEM_FILES = [
 
 export const READONLY_SYSTEM_FILES: ReadonlySet<string> = immutableSet([
   'SOUL.md',
+  'system/human.md',
   'system/soul.md',
   'system/work-rules.md',
   'system/policy.md',
@@ -224,12 +259,13 @@ export function shannonEntropy(input: string): number {
   return entropy
 }
 
+export function workBrainSecretPattern(content: string) {
+  return SECRET_PATTERNS.find(pattern => pattern.re.test(content))?.label
+}
+
 export function detectL4OrSecretLeak(content: string): { leaked: boolean; reason?: string } {
-  for (const pat of SECRET_PATTERNS) {
-    if (pat.re.test(content)) {
-      return { leaked: true, reason: pat.label }
-    }
-  }
+  const reason = workBrainSecretPattern(content)
+  if (reason) return { leaked: true, reason }
   for (const m of content.matchAll(/\b[A-Za-z0-9+/_=-]{28,128}\b/gu)) {
     const tok = m[0]!
     if (/^[0-9a-f]{32,64}$/iu.test(tok)) continue

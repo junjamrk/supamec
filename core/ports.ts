@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { freshnessSchema, instantSchema, refSchema } from './domain.ts'
+import type { UsageContext } from './model/usage.ts'
+import { freshnessSchema, instantSchema, participantRefSchema, refSchema } from './domain.ts'
 import type { Change, Conversation, Freshness, Initiative, Obligation, Observation, Op, Participant, Ref } from './domain.ts'
 import type { AutonomyLevel } from './policy/autonomy.ts'
 import type { BusinessGrant, EvidenceContract, EvidenceSubject } from './capability-evidence.ts'
@@ -12,6 +13,10 @@ export const unverifiedLocalGap = 'unverified_local_record'
 export type Gap = z.infer<typeof gapSchema>
 export interface Page<T> { items: T[], next?: string, gaps: Gap[] }
 export const probeSchema = z.object({
+  /** Complete current group roster, including the owner. Omit when membership cannot be verified. */
+  groupMembers: z.array(participantRefSchema).min(2).optional(),
+  /** Recipients the source reports as outside the owner's organisation (other workspace, guest, stranger). */
+  outsideMembers: z.array(participantRefSchema).min(1).optional(),
   live: z.enum(['push', 'poll', 'none']), history: z.enum(['range', 'snapshot', 'none']),
   actions: z.record(z.enum(['send', 'reply', 'edit', 'recall', 'react', 'markRead']), z.enum(['user', 'deeplink'])),
 })
@@ -40,11 +45,18 @@ export interface ManualDelivery {
   inspect(intent: OutboundIntentRecord): Promise<WriteResult>
 }
 export interface UserSessionConnector {
+  /** A thread reply must stay under its verified root, never fall back to a room post. */
+  readonly threadReplies?: true
+  readonly ownerDeliveryEnabled?: boolean
+  /** Release an active client while retaining the saved installation. */
+  close?(): Promise<void>
   readonly manualDelivery?: ManualDelivery
   /** Advance upstream acknowledgements only after the entire polling batch committed. */
   commitPoll?(): void
   /** Pure projection of the persisted public Change. null keeps the input archived only. */
   projectPerception?(row: Readonly<Change>): import('./perception/source-events.ts').SourcePerception | null
+  /** A mixed source explicitly exposes native conversation rows in addition to mapped artifacts. */
+  readonly readsConversation?: true
   readonly archiveAccess?: 'private'
   readonly deliveryMode?: 'push' | 'poll'
   readonly pollIntervalMs?: number
@@ -52,18 +64,26 @@ export interface UserSessionConnector {
   readonly watchResume?: 'history'
   me(): Promise<{ owner: Ref, grantVersion: string }>
   resolve(alias: Ref): Promise<Ref | null>
-  streams(page?: string): Promise<Page<Ref>>
-  probe(target: Ref): Promise<Probe>
+  /** Include every readable stream on a full archive scan. Always honor the connector's authorized scope. */
+  streams(page?: string, allHistory?: boolean): Promise<Page<Ref>>
+  probe(target: Ref, options?: { audience: boolean }): Promise<Probe>
   status(): Promise<{ link: Link }>
   watch(cursor?: string, signal?: AbortSignal): AsyncIterable<Change>
   backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>>
-  write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult>
+  /** The internal audience authorized by the gate. If present, reject any change observed before posting. */
+  write(target: Ref, op: Op, idempotencyKey: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
   reconcile(idempotencyKey: string): Promise<WriteResult>
   revoke(): Promise<void>
   conversation?(ref: Ref): Promise<Conversation | null>
   historyHead?(stream:Ref,sessionOwner:Ref,grantVersion:string):Promise<number|null>
   verifyHistoryWindow?(stream:Ref,owner:Ref,version:string,first:number,last:number,matches:(row:Change)=>boolean):Promise<boolean>
-  confirmMessages?(expectedOwner:Ref,rows:readonly Change[]):Promise<Set<Ref>>
+  /** Absent when backfill already indexes revisions by their own occurrence time. */
+  readonly readingEdits?:
+    | { readonly kind: 'creation-time' }
+    | { readonly kind: 'target'; read(input: { owner: Ref; stream: Ref; target: Ref; thread?: Ref; rev: string }): Promise<Change | null> }
+  /** Verify a reading page only. Delivery and reply review always use confirmMessages. */
+  confirmReadingMessages?(expectedOwner: Ref, rows: readonly Change[], recheck: () => Promise<void>): Promise<Set<Ref>>
+  confirmMessages?(expectedOwner: Ref, rows: readonly Change[], automaticAudience?: readonly Ref[]): Promise<Set<Ref>>
   participant?(ref: Ref): Promise<Participant | null>
 }
 export interface DiscoveryQuery { name: string, intervalSec: number, freshness: Freshness, slowScanMs?:number }
@@ -150,7 +170,8 @@ export interface PolicyGatePort {
   evaluateToolCall(input: EvaluateToolCallInput): ToolGateVerdict
 }
 export interface ModelRequest<T> {
-  purpose:'classify'|'knowledge'|'chief'|'draft'|'rule'
+  usageContext?: UsageContext
+  purpose:'decision'|'classify'|'knowledge'|'chief'|'draft'|'rule'
   promptVersion:string
   sensitivity:'normal'|'l4'|'unknown'
   instructions:string
@@ -183,6 +204,7 @@ export type ChatTurnMessage =
   | { role: 'tool', callId: string, name: string, output: string }
 
 export interface ChatTurnRequest {
+  usageContext?: UsageContext
   instructions: string
   messages: readonly ChatTurnMessage[]
   tools: readonly ToolDefinitionSpec[]

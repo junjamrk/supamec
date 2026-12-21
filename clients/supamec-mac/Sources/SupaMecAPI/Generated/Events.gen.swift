@@ -2,6 +2,9 @@
 import Foundation
 
 public enum ApiEvent: CoreServerEvent {
+  case sessionUpdated(SessionUpdated)
+  case sessionAlert(SessionAlert)
+  case sessionRemoved(SessionRemoved)
   case changeIngested(PublicChange)
   case observationRecorded(RecordedObservation)
   case connectorStatus(ConnectorStatus)
@@ -10,11 +13,64 @@ public enum ApiEvent: CoreServerEvent {
 
   public static func decode(name: String, data: Data) throws -> ApiEvent {
     switch name {
+    case "session.updated": return .sessionUpdated(try CoreJSON.decodeEvent(SessionUpdated.self, from: data))
+    case "session.alert": return .sessionAlert(try CoreJSON.decodeEvent(SessionAlert.self, from: data))
+    case "session.removed": return .sessionRemoved(try CoreJSON.decodeEvent(SessionRemoved.self, from: data))
     case "change.ingested": return .changeIngested(try CoreJSON.decodeEvent(PublicChange.self, from: data))
     case "observation.recorded": return .observationRecorded(try CoreJSON.decodeEvent(RecordedObservation.self, from: data))
     case "connector.status": return .connectorStatus(try CoreJSON.decodeEvent(ConnectorStatus.self, from: data))
     case "cancelled_oob": return .cancelledOob(try CoreJSON.decodeEvent(CancelledOob.self, from: data))
     default: return .undocumented(name: name, data: data)
+    }
+  }
+}
+
+extension ApiEvent {
+  public struct SessionUpdated: Codable, Hashable, Sendable {
+    public var id: String
+
+    public init(id: String) {
+      self.id = id
+    }
+  }
+}
+
+extension ApiEvent {
+  public struct SessionAlert: Codable, Hashable, Sendable {
+    public var id: String
+    public var kind: Kind
+    public var at: Int
+    public var sessionId: String?
+
+    public init(id: String, kind: Kind, at: Int, sessionId: String? = nil) {
+      self.id = id
+      self.kind = kind
+      self.at = at
+      self.sessionId = sessionId
+    }
+  }
+}
+
+extension ApiEvent.SessionAlert {
+  public enum Kind: CoreStringEnum {
+    case waiting
+    case deadline
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.waiting, "waiting"),
+      (.deadline, "deadline"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ApiEvent {
+  public struct SessionRemoved: Codable, Hashable, Sendable {
+    public var id: String
+
+    public init(id: String) {
+      self.id = id
     }
   }
 }

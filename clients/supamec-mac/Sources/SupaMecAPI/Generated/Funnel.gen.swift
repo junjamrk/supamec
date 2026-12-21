@@ -428,6 +428,7 @@ extension FunnelObligation {
     public var priorityReason: String
     public var history: [ObligationHistory]
     public var state: State
+    public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
     public var deadlineBasis: DeadlineBasis?
@@ -443,7 +444,7 @@ extension FunnelObligation {
     public var actionAsOf: String?
     public var undoUntil: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String? = nil, project: String? = nil, sourceTitle: SourceTitle? = nil, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String? = nil, project: String? = nil, sourceTitle: SourceTitle? = nil, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -460,6 +461,7 @@ extension FunnelObligation {
       self.priorityReason = priorityReason
       self.history = history
       self.state = state
+      self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
       self.deadlineBasis = deadlineBasis
@@ -555,6 +557,18 @@ extension FunnelObligation.Option1 {
       (.ignored, "ignored"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option1 {
+  public struct Counterparty: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
+    }
   }
 }
 
@@ -677,6 +691,7 @@ extension FunnelObligation {
     public var history: [ObligationHistory]
     public var state: String
     public var resolution: Resolution
+    public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
     public var deadlineBasis: DeadlineBasis?
@@ -692,7 +707,7 @@ extension FunnelObligation {
     public var actionAsOf: String?
     public var undoUntil: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String? = nil, project: String? = nil, sourceTitle: SourceTitle? = nil, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String? = nil, project: String? = nil, sourceTitle: SourceTitle? = nil, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -710,6 +725,7 @@ extension FunnelObligation {
       self.history = history
       self.state = "done"
       self.resolution = resolution
+      self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
       self.deadlineBasis = deadlineBasis
@@ -753,23 +769,5 @@ extension FunnelObligation.Option2 {
       self.kind = kind
       self.ref = ref
     }
-  }
-}
-
-extension FunnelObligation.Option2.EvidenceItem {
-  public enum Kind: CoreStringEnum {
-    case event
-    case observation
-    case reply
-    case manual
-    case undocumented(String)
-
-    public static let wireValues: [(Kind, String)] = [
-      (.event, "event"),
-      (.observation, "observation"),
-      (.reply, "reply"),
-      (.manual, "manual"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

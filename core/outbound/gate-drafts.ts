@@ -5,15 +5,14 @@ import {
   domainActionIntentToActionIntent,
   opSchema,
   entityRefSchema,
+  parseRef,
+  redLineCodeSchema,
 } from '../domain.ts'
-import { deriveActionOp, parseOutboundTarget } from './intent-policy.ts'
+import { deriveActionOp, isSourceIntent, parseOutboundTarget } from './intent-policy.ts'
 import type { OutboundDriftWarning } from '../pack-ports.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
 import { undisclosableSources } from './audience-grants.ts'
-import { capPlanByAutonomy } from './autonomy-cap.ts'
-import { outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
 import {
-  buildScopeChain,
   draftBodyForOp,
   resolveDraftPlanInternal,
   validateParticipants,
@@ -57,23 +56,24 @@ export function parseDraftOperation(input: CreateDraftInput) {
   const target = parseOutboundTarget(input.target, op)
   const inferredKind = domain ? actionKindFromDomainIntent(domain) : op.kind === 'action' ? 'business_write' : undefined
   const actionKind = input.actionKind && input.actionKind !== 'message' ? input.actionKind : inferredKind ?? input.actionKind
+  if (isSourceIntent({ ...input, sendChannel: channel }) && (
+    !channel?.startsWith('source.') || !input.grantVersion.startsWith('source:') ||
+    !input.project.startsWith('session/') || action || domain || (actionKind && actionKind !== 'message') ||
+    (op.kind !== 'send' && op.kind !== 'reply') || (targetKind !== 'dm' && targetKind !== 'group')
+  )) throw new OutboundError(400, 'invalid_state', 'Invalid source delivery')
   return { domain, action, channel, target, targetKind, op, actionKind }
 }
 
-export function buildAndSaveDraftFlow(
+export function prepareDraft(
   ctx: GateContext,
   input: CreateDraftInput,
-  options: { allowNonOwnerWhenDowngraded?: boolean; extraRedLines?: readonly string[] } = {},
-): { saved: OutboundIntentRecord, transportPlan: SendTransportPlan, driftWarning?: OutboundDriftWarning } {
+  options: { extraRedLines?: readonly string[]; dryRun?: boolean; initiativeOverride?: number } = {},
+) {
   const { domain: parsedDomainIntent, action: parsedActionIntent, channel: requestedChannel,
     target, targetKind, op, actionKind: effectiveActionKind } = parseDraftOperation(input)
-  const scopeChain = buildScopeChain({
-    target: input.target,
-    contactRef: input.contactRef ?? input.target,
-    category: input.category ?? 'general',
-    sendChannel: requestedChannel,
-    scopeChain: input.scopeChain,
-  })
+  const source = requestedChannel?.startsWith('source.')
+  const ownerTenant = input.ownerTenant ?? (source ? parseRef(target).tenant : undefined)
+  const ownerHasPostedInTarget = input.ownerHasPostedInTarget ?? (source ? input.ownerHasSentToTarget : undefined)
   const audience = validateParticipants(input.audience, 'audience')!
   const sourceMembers = validateParticipants(input.sourceMembers, 'sourceMembers')
   const externalMembers = validateParticipants(input.externalMembers, 'externalMembers')
@@ -92,20 +92,29 @@ export function buildAndSaveDraftFlow(
     resendIndex: 0,
   })
 
+  const inbound = []
+  if (source && input.inboundText) {
+    inbound.push({ id: input.inboundMessageId ?? input.sourceRef, text: input.inboundText }, ...input.inboundContext ?? [])
+  }
   const redLines = evaluateRedLines({
     target,
     targetKind,
     provenance,
     op,
+    inbound,
     ...(parsedDomainIntent !== undefined ? { domainIntent: parsedDomainIntent } : {}),
     audience,
     ...(effectiveActionKind !== undefined ? { actionKind: effectiveActionKind } : {}),
     ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
-    ...(input.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: input.ownerHasPostedInTarget } : {}),
+    ownerHasPostedInTarget,
     ...(externalMembers !== undefined ? { externalMembers } : {}),
-    ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
+    ownerTenant,
     ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
   })
+  if (input.sendChannel?.startsWith('source.') && targetKind === 'group' && audience.length < 2 &&
+      !redLines.some(hit => hit.code === 'large_audience')) {
+    redLines.push({ code: 'large_audience', reason: 'Group membership could not be verified', refs: [target] })
+  }
   const hiddenSources = undisclosableSources(ctx.store.hasV2Schema() ? ctx.store.rawDb : undefined, target, audience, provenance)
   if (hiddenSources.length && !redLines.some(r => r.code === 'sensitive_disclosure')) {
     redLines.push({ code: 'sensitive_disclosure', reason: 'Draft uses evidence from conversations this audience cannot see', refs: hiddenSources })
@@ -126,56 +135,40 @@ export function buildAndSaveDraftFlow(
   }
   if (options.extraRedLines) {
     for (const rawCode of options.extraRedLines) {
-      const known = parsedActionIntent?.redLines.find(c => c === rawCode)
-        ?? (['sensitive_disclosure', 'business_write', 'git_push_or_mr', 'first_contact', 'commitment', 'large_audience'].includes(rawCode)
-          ? (rawCode as OutboundIntentRecord['redLines'][number]['code'])
-          : undefined)
+      const known = redLineCodeSchema.safeParse(rawCode).data
       if (known && !redLines.some(r => r.code === known)) {
         redLines.push({ code: known, reason: `ChannelWriter redline ${known}`, refs: [target] })
       }
     }
   }
   const at = ctx.nowMs()
-  const planned = resolveDraftPlanInternal(ctx, {
-    owner: input.owner,
-    target,
-    sourceRef: input.sourceRef,
-    op,
-    idempotencyKey,
-    redLines,
-    ...(input.contactRef !== undefined ? { contactRef: input.contactRef } : {}),
-    ...(input.category !== undefined ? { category: input.category } : {}),
-    ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
-    ...(input.requestedLevel !== undefined ? { requestedLevel: input.requestedLevel } : {}),
-    ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
-    ...(input.requestedJitterMs !== undefined ? { requestedJitterMs: input.requestedJitterMs } : {}),
-    ...(requestedChannel !== undefined ? { sendChannel: requestedChannel } : {}),
-    ...(input.scopeChain !== undefined ? { scopeChain: input.scopeChain } : {}),
-    ...(input.inboundMessageId !== undefined ? { inboundMessageId: input.inboundMessageId } : {}),
-    ...(input.inboundReplyTo !== undefined ? { inboundReplyTo: input.inboundReplyTo } : {}),
-    ...(input.inboundAuthorKind !== undefined ? { inboundAuthorKind: input.inboundAuthorKind } : {}),
-    ...(input.inboundIsSelf !== undefined ? { inboundIsSelf: input.inboundIsSelf } : {}),
-    ...(input.inboundText !== undefined ? { inboundText: input.inboundText } : {}),
-    ...(input.recentTurns !== undefined ? { recentTurns: input.recentTurns } : {}),
-    ...(input.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: input.consecutiveBotTurns } : {}),
-    ...(input.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: input.maxConsecutiveBotTurns } : {}),
-    at,
+  const { plan: transportPlan, initiativeLevel, sourceAuto } = resolveDraftPlanInternal(ctx, {
+    ...input, target, targetKind, op, actionKind: effectiveActionKind, sendChannel: requestedChannel,
+    idempotencyKey, redLines, externalMembers, at, initiativeOverride: options.initiativeOverride,
   })
-  const { initiativeLevel } = planned
-  const transportPlan = input.initiatedBy === 'owner' ? planned.plan : capPlanByAutonomy(ctx.policyGate, input.owner, planned.plan, {
-    action: outboundAutonomyAction(op, targetKind, effectiveActionKind),
-    audience: outboundAutonomyAudience({
-      targetKind,
-      ...(externalMembers !== undefined ? { externalMembers } : {}),
-      ...(input.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: input.ownerHasSentToTarget } : {}),
-    }),
-  }).plan
+  return {
+    target, targetKind, op, effectiveActionKind, parsedActionIntent, parsedDomainIntent, requestedChannel,
+    audience, sourceMembers, ownerTenant, externalMembers, draftRevision, provenance, idempotencyKey, redLines,
+    at, transportPlan, initiativeLevel, sourceAuto,
+  }
+}
 
-  // At `observe` the agent may notice but not prepare anything; the owner can still draft.
+export function buildAndSaveDraftFlow(
+  ctx: GateContext,
+  input: CreateDraftInput,
+  options: { allowNonOwnerWhenDowngraded?: boolean; extraRedLines?: readonly string[] } = {},
+): { saved: OutboundIntentRecord, transportPlan: SendTransportPlan, driftWarning?: OutboundDriftWarning } {
+  const {
+    target, targetKind, op, effectiveActionKind, parsedActionIntent, parsedDomainIntent, requestedChannel,
+    audience, sourceMembers, ownerTenant, externalMembers, draftRevision, provenance, idempotencyKey, redLines,
+    at, transportPlan, initiativeLevel, sourceAuto,
+  } = prepareDraft(ctx, input, options)
+  if (transportPlan.level === 'observe' && (input.initiatedBy !== 'owner' || requestedChannel?.startsWith('source.'))) {
+    throw new OutboundError(403, 'p1_manual_only', 'Observation only')
+  }
   const agentDraftAllowed =
     input.initiatedBy === 'agent'
     && initiativeLevel >= 2
-    && transportPlan.level !== 'observe'
   if (
     input.initiatedBy !== 'owner'
     && !agentDraftAllowed
@@ -196,7 +189,7 @@ export function buildAndSaveDraftFlow(
     targetKind,
     targetMembers: audience,
     ...(sourceMembers !== undefined ? { sourceMembers } : {}),
-    ...(input.ownerTenant !== undefined ? { ownerTenant: input.ownerTenant } : {}),
+    ownerTenant,
     ...(externalMembers !== undefined ? { externalMembers } : {}),
   })
 
@@ -239,6 +232,8 @@ export function buildAndSaveDraftFlow(
       ...(includeModeAndChannel
         ? { autonomy: transportPlan.level, sendChannel: resolvedChannel }
         : {}),
+      ...(sourceAuto && isAutoLevel(transportPlan.level) ? { sourceAuto } : {}),
+      ...(input.sourceReply && { sourceReply: input.sourceReply }),
       ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
       ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: input.memoryTrustTags } : {}),
       ...(effectiveText !== undefined ? { effectiveText } : {}),

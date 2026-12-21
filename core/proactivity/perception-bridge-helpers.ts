@@ -1,4 +1,3 @@
-import { z } from 'zod'
 import type { IngestResult, PerceptionEngine } from '../perception/engine.ts'
 import type {
   AudienceScope,
@@ -6,14 +5,12 @@ import type {
   PerceptionEvent,
   ReleaseBoundaryKind,
   SituationClaimRecord,
-  StructuredModelPort,
   WorkflowStateKind,
 } from '../perception/types.ts'
 import { plainText, type Change, type Ref } from '../domain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import type { TrustTag as KbTrustTag } from '../knowledge/trust.ts'
-import type { ModelPort } from '../ports.ts'
-import { AttentionEngine, formatAttentionDay } from './attention.ts'
+import type { AttentionEngine } from './attention.ts'
 import type { DeferredAgencyCoordinator } from './deferred-agency.ts'
 import type { UnifiedLoopLedger } from './unified-loops.ts'
 
@@ -30,6 +27,7 @@ export interface PerceptionStatsSnapshot {
 }
 
 export interface PerceptionBridgeDeps {
+  people?: import('../pack-ports.ts').PeopleDirectory
   authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   vocabulary?: import('../pack-ports.ts').PerceptionVocabulary
   clock?: import('../clock.ts').Clock
@@ -41,10 +39,6 @@ export interface PerceptionBridgeDeps {
   attentionEngine: AttentionEngine
   deferredAgency?: DeferredAgencyCoordinator
   claimsStore?: ClaimsStore
-  triageModel?: ModelPort
-  triageDailyBudget?: number
-  triageBurstCapacity?: number
-  triageRefillPerEvent?: number
   clockMs?: () => number
   onSseEvent?: (event: string, data: unknown) => void
 }
@@ -184,52 +178,27 @@ export function collectAssimilatedIds(params: {
   engine: PerceptionEngine
   owner: string
   res: IngestResult
+  event?: PerceptionEvent
   sinceMs: number
 }): { loopIds: string[]; claimIds: string[] } {
-  const { engine, owner, res, sinceMs } = params
+  const { engine, owner, res, sinceMs, event } = params
   const loopIds: string[] = []
   const claimIds: string[] = []
   const sitIds = res.assimilatedSituations.map((s) => s.situationId)
-  if (sitIds.length === 0) return { loopIds, claimIds }
+  if (!sitIds.length || (event?.kind === 'chat' && !event.cardMeta)) return { loopIds, claimIds }
 
-  for (const loop of engine.graph.loops.listLoops(owner, { situationIds: sitIds })) loopIds.push(loop.loopId)
+  for (const loop of engine.graph.loops.listLoops(owner, { situationIds: sitIds })) {
+    if (event && loop.sourceRef !== event.eventId) continue
+    if (event?.kind === 'chat' && (loop.accountId !== event.accountId || loop.streamId !== event.streamId)) continue
+    loopIds.push(loop.loopId)
+  }
   const claims = engine.graph.claims.queryClaims({ owner, situationIds: sitIds })
   for (const sc of claims) {
+    if (event && sc.sourceRef !== event.eventId) continue
     if (sc.tRecordedAt < sinceMs && sc.tValidFrom < sinceMs) continue
     claimIds.push(sc.claimId)
   }
   return { loopIds, claimIds }
-}
-
-export function createBudgetedModelAdapter(
-  port: ModelPort,
-  quota: { reserveCall: (nowMs: number) => boolean; clockMs: () => number },
-): StructuredModelPort {
-  return {
-    providerName: port.model,
-    isLiveModel: true,
-    generateStructured: async <T>(req: Parameters<StructuredModelPort['generateStructured']>[0]): Promise<T> => {
-      const now = quota.clockMs()
-      if (!quota.reserveCall(now)) {
-        throw new Error('perception_triage_quota_exhausted')
-      }
-
-      const out = await port.generate({
-        purpose: 'classify',
-        promptVersion: 'perception-bridge-v1',
-        sensitivity: req.sensitivity ?? 'normal',
-        instructions: req.systemPrompt,
-        context: req.userPrompt,
-        schemaName: req.schemaName,
-        output: z.unknown() as z.ZodType<T>,
-      })
-      return req.parse(out) as T
-    },
-  }
-}
-
-export function resolveDayBucket(nowMs: number): string {
-  return formatAttentionDay(nowMs)
 }
 
 export function writeOwnerVerifiedRecords(params: {

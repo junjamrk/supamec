@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { formatDayUtcOrZoned } from './routine-evaluators.ts'
+import { matchesRoutineEvent } from './scheduler/events.ts'
 import {
   CHECKIN_AUTO_PARK_MS,
   CHECKIN_FAILURE_COOLDOWN_MS,
@@ -10,6 +11,7 @@ import {
   ensureRoutinesAndAttentionSchema,
   SLA_DRAFT_REMINDER_OVERDUE_MS,
   SLA_SOFT_WINDOW_MS,
+  type AutomationDispatchResult,
   type DailyCheckinItem,
   type DailyCheckinOutcome,
   type DailyCheckinTool,
@@ -29,6 +31,7 @@ export interface RoutineScanHost {
   listRoutines(owner: string, opts?: { kind?: RoutineRecord['kind']; state?: RoutineRecord['state'] }): RoutineRecord[]
   updateRoutine(routineId: string, patch: UpdateRoutineInput): RoutineRecord | null
   recordSuccess(routineId: string, at?: number): RoutineRecord | null
+  trigger?: (routine: RoutineRecord, key: string) => Promise<AutomationDispatchResult>
 }
 
 function resolveSlaStep(dueAtMs: number, nowMs: number): { step: SlaEscalationStep; tone: SlaEscalationTone } | null {
@@ -51,6 +54,20 @@ function hasSlaEscalationRecorded(db: DatabaseSync, owner: string, scopeKey: str
     .prepare('SELECT 1 FROM attention_ledger WHERE owner = ? AND scope_key = ? LIMIT 1')
     .get(owner, scopeKey)
   return Boolean(row)
+}
+
+export function deadlineAtRisk(loops: UnifiedLoopLedger, owner: string, escalation: SlaEscalationResult) {
+  if (!escalation.emitted || escalation.suppressedBy?.length) return
+  if (escalation.channel !== 'decide' && escalation.channel !== 'interrupt') return
+  const loop = escalation.source === 'open_loop' ? loops.getUnifiedLoop(escalation.itemId)
+    : escalation.source === 'funnel_candidate' && escalation.itemId.startsWith('fc:')
+      ? loops.candidateRecord(owner, escalation.itemId.slice(3)) : undefined
+  if (!loop || loop.owner !== owner || loop.unifiedState !== 'pending_me' || loop.direction !== 'i_owe' ||
+      loop.supersededById || loop.slaDueAt !== Date.parse(escalation.dueAtIso) ||
+      (loop.confidence && loop.confidence !== 'high') || (loop.tier && loop.tier !== 'L1')) return
+  if (loop.kind === 'candidate' && loop.tier === 'L1' && loop.confidence === 'high' &&
+      loop.metadata.sourceKind === 'recognized_card') return loop
+  if (['commitment', 'obligation', 'question', 'follow_up'].includes(loop.kind)) return loop
 }
 
 export async function runSlaDueScanFlow(
@@ -165,6 +182,15 @@ export async function runSlaDueScanFlow(
           nowMs,
         )
       await opts.onEscalate?.(escalation)
+      if (host.trigger) {
+        for (const routine of host.listRoutines(owner, { kind: 'sla_due', state: 'active' })) {
+          if (!routine.plan || !matchesRoutineEvent({ kind: 'event', match: routine.match }, {
+            kind: 'sla_due', source: item.source, category: resolved.step, text: item.title,
+            stream: item.stream ?? undefined, sender: item.counterparty ?? undefined,
+          })) continue
+          await host.trigger(routine, scopeKey)
+        }
+      }
     }
 
     results.push(escalation)
@@ -173,22 +199,27 @@ export async function runSlaDueScanFlow(
   return results
 }
 
+type CheckinResult = { tool: DailyCheckinTool; message?: string } | { unavailable: string }
+
 export async function runDailyCheckinItemsFlow(
   host: RoutineScanHost,
   owner: string,
   nowMs: number,
   opts: {
     items?: readonly DailyCheckinItem[]
+    pending?: (item: DailyCheckinItem) => boolean
+    pendingOnly?: boolean
     isBusy?: boolean
     deliverToInbox?: boolean
     onDeliverInbox?: (outcome: DailyCheckinOutcome) => Promise<void> | void
     evaluateCheckin?: (args: {
       item: DailyCheckinItem
       allowedTools: readonly DailyCheckinTool[]
-    }) => Promise<{ tool: DailyCheckinTool; message?: string }> | { tool: DailyCheckinTool; message?: string }
+    }) => Promise<CheckinResult> | CheckinResult
   },
 ): Promise<DailyCheckinOutcome[]> {
   const dbRoutines = host.listRoutines(owner, { kind: 'daily_checkin', state: 'active' })
+  const byId = new Map(dbRoutines.map(r => [r.routineId, r]))
   const items: DailyCheckinItem[] = [
     ...(opts.items ?? []),
     ...dbRoutines
@@ -206,6 +237,10 @@ export async function runDailyCheckinItemsFlow(
   const outcomes: DailyCheckinOutcome[] = []
 
   for (const item of items) {
+    const routine = item.routineId ? byId.get(item.routineId) : undefined
+    if (item.routineId && !routine) continue
+    const pending = !routine?.plan && opts.pending?.(item)
+    if (opts.pendingOnly && !pending) continue
     const idleMs = nowMs - item.idleSinceMs
     if (idleMs < CHECKIN_IDLE_THRESHOLD_MS) {
       outcomes.push({
@@ -218,7 +253,7 @@ export async function runDailyCheckinItemsFlow(
       continue
     }
 
-    if (idleMs >= CHECKIN_AUTO_PARK_MS) {
+    if (!pending && idleMs >= CHECKIN_AUTO_PARK_MS) {
       if (item.routineId) {
         host.updateRoutine(item.routineId, { state: 'parked', nowMs })
       }
@@ -265,9 +300,27 @@ export async function runDailyCheckinItemsFlow(
       continue
     }
 
+    if (routine?.plan) {
+      const key = 'checkin:' + formatDayUtcOrZoned(nowMs, routine.match?.timeZone)
+      const dispatch = await host.trigger?.(routine, key)
+      outcomes.push({
+        itemId: item.itemId, routineId: routine.routineId, allowedTools: DAILY_CHECKIN_ALLOWED_TOOLS,
+        action: dispatch && 'run' in dispatch ? dispatch.run.state : 'skipped',
+        reason: dispatch?.executed ? 'automation' : dispatch?.skippedReason ?? 'executor_unavailable',
+      })
+      continue
+    }
     const evalResult = opts.evaluateCheckin
       ? await opts.evaluateCheckin({ item, allowedTools: DAILY_CHECKIN_ALLOWED_TOOLS })
-      : { tool: 'NO_RESPONSE' as const }
+      : { unavailable: 'no_reading_source' }
+
+    if ('unavailable' in evalResult) {
+      outcomes.push({
+        itemId: item.itemId, ...(item.routineId ? { routineId: item.routineId } : {}),
+        action: 'skipped', reason: evalResult.unavailable, allowedTools: DAILY_CHECKIN_ALLOWED_TOOLS,
+      })
+      continue
+    }
 
     const selectedTool: DailyCheckinTool =
       evalResult.tool === 'ask_user' ? 'ask_user' : 'NO_RESPONSE'

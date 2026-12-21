@@ -4,7 +4,7 @@ import {
   isSensitivityPermitted,
   mergeTaintTags,
   sensitivityFromTaintTags,
-  type HarnessTrustTag,
+  type HarnessSession,
 } from './schema.ts'
 import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
 import {
@@ -13,6 +13,7 @@ import {
   type HandoffInput,
   type HandoffResult,
   type HarnessCoreState,
+  type PostBoardInput,
   type ReadBoardResult,
   type WaitConditionInput,
   type WaitResult,
@@ -22,6 +23,12 @@ import type { MailboxRunnerBridge, MailboxSpawnerBridge } from './mailbox/types.
 import { waitForMailboxCondition } from './mailbox/wait.ts'
 
 export type { MailboxRunnerBridge, MailboxSpawnerBridge }
+
+function canReadBoardMessage(reader: HarnessSession, taintTags: readonly string[]): boolean {
+  const sensitivity = sensitivityFromTaintTags(taintTags)
+  return !(sensitivity === 'l4' && isExternalCliRuntime(reader.runtimeId))
+    && isSensitivityPermitted(sensitivity, reader.providerCeiling)
+}
 
 export class MailboxRouter {
   private readonly core: HarnessCoreState
@@ -186,15 +193,7 @@ export class MailboxRouter {
 
   // ---- Board & Peer Messaging (I3 + L4 Redaction) ----
 
-  postBoard(input: {
-    runId: string
-    fromSessionId: string
-    toSessionId?: string | null
-    topic?: string
-    body: string
-    trustTag?: HarnessTrustTag
-    taintTags?: readonly string[]
-  }): ReturnType<HarnessStore['postBoardMessage']> {
+  postBoard(input: PostBoardInput): ReturnType<HarnessStore['postBoardMessage']> {
     const now = this.core.nowMs()
     const sender = this.core.store.getSession(input.fromSessionId)
     if (!sender || sender.runId !== input.runId) {
@@ -211,7 +210,8 @@ export class MailboxRouter {
       runId: input.runId,
       fromSessionId: input.fromSessionId,
       toSessionId: input.toSessionId ?? null,
-      topic: input.topic ?? 'general',
+      topic: input.topic,
+      kind: input.kind,
       body: input.body,
       trustTag: input.trustTag ?? 'agent_dreamed',
       taintTags: stampedTaint,
@@ -242,9 +242,10 @@ export class MailboxRouter {
       },
     })
 
-    if (msg.toSessionId && msg.toSessionId !== input.fromSessionId) {
+    const recipient = msg.toSessionId ? this.core.store.getSession(msg.toSessionId) : null
+    if (recipient && recipient.sessionId !== input.fromSessionId && canReadBoardMessage(recipient, msg.taintTags)) {
       this.enqueueWakeup({
-        targetSessionId: msg.toSessionId,
+        targetSessionId: recipient.sessionId,
         sourceSessionId: input.fromSessionId,
         priority: 5,
         kind: 'message_received',
@@ -292,13 +293,9 @@ export class MailboxRouter {
     const incomingTags: string[] = []
     let redactedCount = 0
     const redactedIds: string[] = []
-    const readerIsExternal = isExternalCliRuntime(reader.runtimeId)
 
     for (const msg of allMessages) {
-      const msgSens = sensitivityFromTaintTags(msg.taintTags, 'normal')
-      const blockedForExternal = readerIsExternal && msgSens === 'l4'
-      const blockedByCeiling = !isSensitivityPermitted(msgSens, reader.providerCeiling)
-      if (blockedForExternal || blockedByCeiling) {
+      if (!canReadBoardMessage(reader, msg.taintTags)) {
         redactedCount += 1
         redactedIds.push(msg.msgId)
         continue

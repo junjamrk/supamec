@@ -171,10 +171,13 @@ export class LearningLedger {
     sourceTasks: readonly string[], status?: LearningArtifactStatus, gate?: Record<string, unknown>, nowMs?: number,
   }): LearningArtifactRecord {
     const body = learningArtifactBodySchema.parse(input.body)
+    if (body.kind !== input.kind) throw new Error('Artifact kind and body disagree')
     const artifactId = learningArtifactId({ kind: input.kind, topic: input.topic, audience: input.audience, body })
     const at = input.nowMs ?? this.nowMs()
     return withStoreSavepoint(this.db, () => {
       const existing = this.getArtifact(input.owner, artifactId)
+      if (existing && (body.kind === 'rule' || body.kind === 'skill') &&
+          (existing.status === 'active' || existing.status === 'retired')) return existing
       const sourceTasks = [...new Set([...(existing?.sourceTasks ?? []), ...input.sourceTasks])].sort()
       this.db.prepare(`
         INSERT INTO learning_artifacts(owner, artifact_id, kind, topic, audience, body_json, source_tasks_json,
@@ -218,6 +221,11 @@ export class LearningLedger {
   recordGateResult(owner: string, artifactId: string, gate: Record<string, unknown>, nowMs?: number): void {
     this.db.prepare('UPDATE learning_artifacts SET gate_json = ?, updated_at = ? WHERE owner = ? AND artifact_id = ?')
       .run(JSON.stringify(gate), nowMs ?? this.nowMs(), owner, artifactId)
+  }
+
+  bindDecisionRule(owner: string, artifactId: string, ruleId: string): void {
+    this.db.prepare(`UPDATE learning_artifacts SET body_json=json_set(body_json, '$.ruleId', ?)
+      WHERE owner=? AND artifact_id=? AND kind='rule' AND status='active'`).run(ruleId, owner, artifactId)
   }
 
   /** Counters stay on the bullet so a harmful item can be demoted without re-deriving the page. */

@@ -1,14 +1,15 @@
 import { ClaimsStore } from '../claims-store.ts'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import type { RelationKind } from '../../perception/types.ts'
 import { segmentForCjkFts, splitCodeIdentifier } from '../cjk-fts.ts'
 import { normalizePageSlug, parseDualZonePage, type ParsedDualZonePage } from '../dual-brain-pages.ts'
-import { assertContainedPath } from '../memfs.ts'
+import { publicBrainPath, readBrainFile } from '../memfs-guards.ts'
+import { isScopedPage } from '../scope.ts'
 import { canAccessBrainSensitivity, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
 import { LOCAL_BILINGUAL_SYNONYMS } from './signals.ts'
 import type { NLEmbeddingRerankCandidate, NLEmbeddingReranker } from './types.ts'
@@ -313,6 +314,7 @@ export class ParsedPageCache {
     } catch {
       return null
     }
+    if (isScopedPage(slug)) return null
     const k = this.key(params.brain, slug)
     const cached = this.entries.get(k)
 
@@ -382,7 +384,7 @@ export class ParsedPageCache {
     }
     let safePath: string
     try {
-      safePath = assertContainedPath(params.repoDir, filePath)
+      safePath = publicBrainPath(params.repoDir, filePath)
     } catch {
       return null
     }
@@ -390,9 +392,11 @@ export class ParsedPageCache {
     if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
       return this.put(cached)
     }
-    const raw = readFileSync(safePath, 'utf8')
+    const raw = readBrainFile(params.repoDir, filePath)
+    if (raw === null) return null
     const contentHash = createHash('sha256').update(raw, 'utf8').digest('hex')
     const parsed = parseDualZonePage(raw, { slug, brain: params.brain, mtimeMs: st.mtimeMs })
+    if (isScopedPage(parsed.slug)) return null
     const extraTerms = [
       ...(parsed.frontmatter.aliases ? [parsed.frontmatter.aliases] : []),
       ...(parsed.frontmatter.bilingual_terms ? [parsed.frontmatter.bilingual_terms] : []),
@@ -416,7 +420,7 @@ export class ParsedPageCache {
     const stamp = `${this.epochByBrain[brain]}:${readDbMutationStamp(adapterDb)}`
     const prev = this.docManifestByBrain.get(brain)
     if (prev && prev.stamp === stamp) return prev
-    const rows = adapterDb.prepare('SELECT slug, sensitivity, trust_tag, content_hash FROM kb_docs ORDER BY updated_at DESC LIMIT 600')
+    const rows = adapterDb.prepare("SELECT slug, sensitivity, trust_tag, content_hash FROM kb_docs WHERE slug NOT GLOB 'scoped/*' ORDER BY updated_at DESC LIMIT 600")
       .all() as Array<{ slug: string; sensitivity: SensitivityLevel; trust_tag: TrustTag; content_hash?: string }>
     const hashBySlug = new Map<string, string>()
     for (const r of rows) if (typeof r.content_hash === 'string') hashBySlug.set(String(r.slug), r.content_hash)
@@ -686,11 +690,10 @@ export function readCsrGraphVersionStamp(params: { brain: BrainKind; owner: stri
     try { const r = db.prepare(sql).get(...(args as never[])) as { s?: string } | undefined; return r?.s ?? '' } catch { return '' }
   }
   const links = q(adapterDb, 'kb_links', "SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) AS s FROM kb_links", [])
-  const people = brain === 'work' ? q(coreDb, 'kb_people_v2', "SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) AS s FROM kb_people_v2 WHERE owner=?", [owner]) : ''
   const claims = ClaimsStore.openExisting(coreDb)?.graphSignature(owner, brain) ?? '0'
   const edges = q(coreDb, 'situation_edges', "SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) || ':' || COALESCE(MAX(t_valid_to),0) || ':' || COALESCE(MAX(t_expired_at),0) AS s FROM situation_edges WHERE owner=?", [owner])
   const tombs = q(coreDb, 'blocked_edge_tombstones', "SELECT COUNT(*) || ':' || COALESCE(MAX(rowid),0) AS s FROM blocked_edge_tombstones WHERE owner=?", [owner])
-  return `${links}|${people}|${claims}|${edges}|${tombs}`
+  return `${links}|${claims}|${edges}|${tombs}`
 }
 
 function mapWikilinkRelationToKind(rel: string | undefined): RelationKind {
@@ -707,6 +710,7 @@ export function populateCsrGraphDb(params: {
   brain: BrainKind
   owner: string
   graphDb: DatabaseSync
+  people?: readonly { personId: string; pageSlug: string }[]
   coreDb: DatabaseSync
   adapterDb: DatabaseSync | undefined
   oneHopBySlug: Map<string, Set<string>>
@@ -732,7 +736,7 @@ export function populateCsrGraphDb(params: {
     const knownSlugs = new Set<string>()
     const sens = brain === 'private' ? 'l4' : 'normal'
     if (adapterDb && hasTable(adapterDb, 'kb_docs')) {
-      for (const d of adapterDb.prepare('SELECT slug FROM kb_docs LIMIT 2000').all() as Array<{ slug: string }>) knownSlugs.add(String(d.slug))
+      for (const d of adapterDb.prepare("SELECT slug FROM kb_docs WHERE slug NOT GLOB 'scoped/*' LIMIT 2000").all() as Array<{ slug: string }>) knownSlugs.add(String(d.slug))
     }
     if (adapterDb && hasTable(adapterDb, 'kb_links')) {
       for (const l of adapterDb.prepare('SELECT from_slug, to_slug, relation_type, weight FROM kb_links').all() as Array<{ from_slug: string; to_slug: string; relation_type?: string; weight?: number }>) {
@@ -745,11 +749,11 @@ export function populateCsrGraphDb(params: {
         } catch { /* ignore invalid slug */ }
       }
     }
-    if (brain === 'work' && hasTable(coreDb, 'kb_people_v2')) {
-      for (const p of coreDb.prepare('SELECT person_id, page_slug FROM kb_people_v2 WHERE owner = ?').all(owner) as Array<{ person_id: string; page_slug: string }>) {
+    if (brain === 'work') {
+      for (const p of params.people ?? []) {
         try {
-          const slug = normalizePageSlug(String(p.page_slug))
-          insEdge.run(`pe_${++edgeSeq}`, owner, `person:${p.person_id}`, `page:${slug}`, 'BELONGS_TO', 'hard_structural', 0.95, 'normal')
+          const slug = normalizePageSlug(p.pageSlug)
+          insEdge.run(`pe_${++edgeSeq}`, owner, `person:${p.personId}`, `page:${slug}`, 'BELONGS_TO', 'hard_structural', 0.95, 'normal')
           if (slug.startsWith('people/')) insEdge.run(`pe_${++edgeSeq}`, owner, `person:${slug.slice(7)}`, `page:${slug}`, 'BELONGS_TO', 'hard_structural', 0.95, 'normal')
         } catch { /* ignore */ }
       }

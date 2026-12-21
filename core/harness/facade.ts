@@ -62,6 +62,7 @@ import {
   type LaunchSessionInput,
   type OutboundDispatchResult,
   type PendingPolicyApproval,
+  type PostBoardInput,
   type ReadBoardResult,
   type RegisteredEngineTool,
   type RunWorkflowInput,
@@ -82,6 +83,7 @@ export class HarnessFacade implements HarnessEngineLike {
   readonly maxConcurrentSessions: number
   readonly stallThresholdMs: number
   readonly maxNoProgressPolls: number
+  readonly resolveCwd: HarnessCoreState['resolveCwd']
   readonly memoryRouter?: MemoryRouter
   readonly specSync?: AgentSpecSyncService
   readonly policyGate?: UnifiedPolicyGate
@@ -122,6 +124,7 @@ export class HarnessFacade implements HarnessEngineLike {
       this.deltaBuffers,
     )
 
+    this.resolveCwd = this.core.resolveCwd
     this.mailbox = new MailboxRouter(this.core)
     this.runner = new SessionRunner(this.core, this.mailbox)
     this.spawner = new SessionSpawner(this.core, this.runner)
@@ -371,15 +374,7 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.runner.detectStalls(runId, opts)
   }
 
-  postBoard(input: {
-    runId: string
-    fromSessionId: string
-    toSessionId?: string | null
-    topic?: string
-    body: string
-    trustTag?: HarnessTrustTag
-    taintTags?: readonly string[]
-  }): ReturnType<HarnessStore['postBoardMessage']> {
+  postBoard(input: PostBoardInput): ReturnType<HarnessStore['postBoardMessage']> {
     return this.mailbox.postBoard(input)
   }
 

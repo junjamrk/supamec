@@ -140,6 +140,12 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "harness", "sessions", sessionId, "resume"])
   }
 
+  /// Reverts the latest workspace changes only when their after-images still match. Owner only.
+  /// `POST /api/harness/sessions/{sessionId}/rollback`
+  public static func rollbackHarnessCheckpoint(sessionId: String, _ body: RollbackHarnessCheckpointBody) -> CoreRequest<RollbackHarnessCheckpointResponse> {
+    CoreRequest(method: .post, path: ["api", "harness", "sessions", sessionId, "rollback"], body: body)
+  }
+
   /// Republishes an earlier revision of an agent spec. Owner token only.
   /// `POST /api/harness/specs/{specId}/rollback`
   public static func rollbackHarnessSpec(specId: String, _ body: RollbackHarnessSpecBody) -> CoreRequest<RollbackHarnessSpecResponse> {

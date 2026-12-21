@@ -1,5 +1,5 @@
 import type { SignalV1 } from '../connectors/observation-source.ts'
-import type { AppGrant } from './app-manifest.ts'
+import type { AppGrant } from './scenario-compiler.ts'
 import type { VerifiedLesson } from '../knowledge/evolution/transfer.ts'
 
 // Injected by the trusted host only. Neither manifests nor event producers supply

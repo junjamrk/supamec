@@ -14,12 +14,13 @@ import {
   type Op,
   type Page,
   parseRef,
+  type Participant,
   type Probe,
   type Ref,
   type UserSessionConnector,
   type WriteResult,
 } from '../../../../core/sdk/index.ts'
-import { normalizeOfficialMessage, officialMessageSchema, type OfficialMessage } from './normalize.ts'
+import { normalizeOfficialMessage, officialEdit, officialMessageSchema, type OfficialMessage } from './normalize.ts'
 import { FeishuNdjsonEventStreamSource, parseFeishuNdjsonLine, type FeishuNdjsonStreamOptions, type FeishuWatermarkCursorStore } from './stream-source.ts'
 
 const cliTimeoutMs = 8_000
@@ -59,6 +60,8 @@ const roomsDataSchema = z.object({
     name: z.string().nullish(),
     chat_mode: z.enum(['p2p', 'group', 'topic']),
     chat_status: z.string().optional(),
+    p2p_target_type: z.string().nullish(),
+    p2p_target_id: z.string().nullish(),
   })).max(defaultPageSize),
 })
 
@@ -89,6 +92,7 @@ export interface FeishuCliChat {
   chatId: string
   kind: 'dm' | 'group' | 'topic'
   title: string
+  peerId?: string
 }
 
 export interface FeishuCliTransport {
@@ -144,14 +148,6 @@ function nextPageToken(hasMore: boolean, rawToken: string | null | undefined, pr
   return parsed.data
 }
 
-function safeGapReason(error: unknown): string {
-  if (error instanceof Error && error.message.trim().length > 0) {
-    const cleaned = error.message.trim().replace(/[\r\n\0]+/gu, ' ').slice(0, 160)
-    return `feishu_cli_backfill_failed: ${cleaned}`
-  }
-  return 'feishu_cli_backfill_failed'
-}
-
 export function createFeishuCliTransport(profile: string, runner?: Runner): FeishuCliTransport {
   const profileOption = `--profile=${profileName.parse(profile)}`
   const commands = createFeishuCommands()
@@ -188,10 +184,13 @@ export function createFeishuCliTransport(profile: string, runner?: Runner): Feis
       const data = roomsDataSchema.parse(envelope.data)
       const items: FeishuCliChat[] = data.chats
         .filter(chat => !chat.chat_status || chat.chat_status === 'normal')
+        .filter(chat => chat.chat_mode !== 'p2p' || !chat.p2p_target_type || chat.p2p_target_type === 'user')
         .map(chat => ({
           chatId: chat.chat_id,
           kind: chat.chat_mode === 'p2p' ? 'dm' : chat.chat_mode,
           title: chat.name?.trim() || chat.chat_id,
+          ...(chat.chat_mode === 'p2p' && chat.p2p_target_id && /^ou_[\w-]+$/u.test(chat.p2p_target_id)
+            ? { peerId: chat.p2p_target_id } : {}),
         }))
       const next = nextPageToken(data.has_more, data.page_token, page)
       return next !== undefined ? { items, next } : { items }
@@ -229,6 +228,7 @@ export class FeishuCliSource implements UserSessionConnector {
   readonly archiveAccess = 'private' as const
   readonly deliveryMode: 'push' | 'poll'
   readonly pollIntervalMs: number
+  readonly readingEdits = { kind: 'creation-time' } satisfies UserSessionConnector['readingEdits']
   readonly initialHistoryMs: number
   private config: z.infer<typeof sourceConfigSchema>
   private transport: FeishuCliTransport
@@ -238,6 +238,7 @@ export class FeishuCliSource implements UserSessionConnector {
   private ocToNumeric = new Map<string, string>()
   private numericToOc = new Map<string, string>()
   private directory = new Map<string, Conversation>()
+  private people = new Map<Ref, Participant>()
   private link: Link = 'online'
   private revoked = false
 
@@ -346,15 +347,18 @@ export class FeishuCliSource implements UserSessionConnector {
     for (const chat of result.items) {
       const validId = chatID.parse(chat.chatId)
       const ref = this.ref('conversation', validId)
-      this.directory.set(validId, {
-        ref,
-        kind: chat.kind,
-        title: chat.title.trim() || validId,
-      })
+      const title = chat.title.trim() || validId
+      const peer = chat.kind === 'dm' && chat.peerId ? this.ref('participant', chat.peerId) : undefined
+      if (peer) this.people.set(peer, { ref: peer, displayName: title, kind: 'human' })
+      this.directory.set(validId, { ref, kind: chat.kind, title, ...(peer ? { members: [member.owner, peer] } : {}) })
       items.push(ref)
     }
     this.link = 'online'
     return result.next !== undefined ? { items, next: result.next, gaps: [] } : { items, gaps: [] }
+  }
+
+  async participant(ref: Ref): Promise<Participant | null> {
+    return this.people.get(ref) ?? null
   }
 
   async conversation(ref: Ref): Promise<Conversation | null> {
@@ -448,7 +452,8 @@ export class FeishuCliSource implements UserSessionConnector {
           stream,
         })
         const createdMs = Date.parse(change.occurredAt)
-        if (createdMs >= fromMs && createdMs <= toMs) items.push(change)
+        const edit = officialEdit(row, change)
+        if (createdMs >= fromMs && createdMs <= toMs) items.push(change, ...edit ? [edit] : [])
       }
       const gaps: Gap[] = (response.gaps ?? []).map(gap => {
         gapSchema.parse(gap)
@@ -464,7 +469,7 @@ export class FeishuCliSource implements UserSessionConnector {
       this.link = 'degraded'
       return {
         items: [],
-        gaps: [{ from: fromIso, to: toIso, reason: safeGapReason(error) }],
+        gaps: [{ from: fromIso, to: toIso, reason: 'feishu_cli_backfill_failed' }],
       }
     }
   }
@@ -484,6 +489,7 @@ export class FeishuCliSource implements UserSessionConnector {
     this.revoked = true
     this.link = 'revoked'
     this.directory.clear()
+    this.people.clear()
   }
 }
 
@@ -543,6 +549,7 @@ function createLazyFeishuCliConnector(
     deliveryMode: options.enablePushStream ? 'push' : 'poll',
     pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
     initialHistoryMs: DEFAULT_INITIAL_HISTORY_MS,
+    readingEdits: { kind: 'creation-time' },
     async me() {
       const src = await ensureSource()
       return src.me()
@@ -551,9 +558,9 @@ function createLazyFeishuCliConnector(
       if (revoked || !inner) return null
       return inner.resolve(alias)
     },
-    async streams(page?: string) {
-      const src = await ensureSource()
-      return src.streams(page)
+    async streams(page, allHistory) {
+      const src: UserSessionConnector = await ensureSource()
+      return src.streams(page, allHistory)
     },
     async conversation(ref: Ref) {
       if (revoked || !inner) return null

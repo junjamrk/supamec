@@ -75,7 +75,7 @@ node "$tool" check-adapter "$work/adapter.json" "$work/dev.pub" "$APPROVED_SHA25
 
 ## 格式与验证
 
-`supamec.release.v1` 封包有四个字段，分别为 `protocol`、`kind`、`body`、`signature`。`kind` 可为 `app` 或 `mcp-check`。`body` 使用无填充 base64url，解码后最大 64 KiB。Ed25519 签名覆盖 UTF-8 编码的 `supamec.release.v1\n<kind>\n<body>`，末尾没有换行，签名同样采用无填充 base64url。应用正文使用 [appManifestV1](../core/extensions/app-manifest.ts) 解析后的紧凑 JSON，适配器正文保留原始字节。
+`supamec.release.v1` 封包有四个字段，分别为 `protocol`、`kind`、`body`、`signature`。`kind` 可为 `app` 或 `mcp-check`。`body` 使用无填充 base64url，解码后最大 64 KiB。Ed25519 签名覆盖 UTF-8 编码的 `supamec.release.v1\n<kind>\n<body>`，末尾没有换行，签名同样采用无填充 base64url。应用正文使用 [catalogScenarioSchema](../core/extensions/scenario-manifest.ts) 解析后的紧凑 JSON，适配器正文保留原始字节。
 
 ```sh
 node --test core/test/app-distribution.test.ts core/test/app-market.test.ts

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { SearchFtsIndex } from '../perception/indexing/cjk-fts.ts'
 
 export interface ErasureReport {
   events: number
@@ -10,6 +11,7 @@ export interface ErasureReport {
 
 export interface SourceErasureDeps {
   owner: string
+  member?: string
   loops?: { eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number }
 }
 
@@ -26,31 +28,83 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
   const nested = db.isTransaction
   db.exec(nested ? 'SAVEPOINT source_erasure' : 'BEGIN IMMEDIATE')
   try {
-    const ids = (db.prepare(`SELECT DISTINCT event FROM message_receipts WHERE connector=?
-        AND event NOT IN (SELECT event FROM message_receipts WHERE connector<>?)`).all(connector, connector) as Array<{ event: string }>)
-      .map(r => r.event)
-    db.prepare('DELETE FROM message_receipts WHERE connector=?').run(connector)
-    for (const table of ['pending_inbound_projections']) {
-      if (hasTable(db, table)) db.prepare(`DELETE FROM ${table} WHERE source=?`).run(connector)
+    const member = deps.member ?? null
+    const ids = db.prepare(`DELETE FROM message_receipts
+      WHERE connector=? AND (? IS NULL OR session_owner=?) RETURNING event`)
+      .all(connector, member, member)
+    const stillShared = db.prepare('SELECT 1 FROM message_receipts WHERE event=? LIMIT 1')
+    const forgotten = [...new Set(ids.map(row => String(row.event)))].filter(id => !stillShared.get(id))
+    // An edit inherits the account receipts of the original message. Keep all
+    // revisions while another account can still read that original.
+    const revisions = db.prepare(`SELECT e.id FROM events e JOIN events original ON original.id=e.data->>'target'
+      WHERE e.kind IN ('message.edited','message.recalled') AND e.stream=original.stream
+        AND original.id IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM message_receipts WHERE event=e.id)`).all(JSON.stringify(forgotten))
+    for (const row of revisions) forgotten.push(String(row.id))
+    if (hasTable(db, 'reading_archives')) {
+      report.derivedRows += Number(db.prepare(`DELETE FROM reading_archives
+        WHERE owner=? AND source=? AND (? IS NULL OR member=?)`).run(deps.owner, connector, member, member).changes)
     }
-    for (const table of ['cursors', 'gaps', 'account_checkpoints', 'account_labels']) {
-      if (hasTable(db, table)) report.derivedRows += Number(db.prepare(`DELETE FROM ${table} WHERE connector=?`).run(connector).changes ?? 0)
+    if (hasTable(db, 'reading_items')) {
+      const sessions = db.prepare(`SELECT DISTINCT session FROM reading_items
+        WHERE owner=? AND source=? AND (? IS NULL OR member=?)`).all(deps.owner, connector, member, member)
+      report.derivedRows += Number(db.prepare(`DELETE FROM reading_items
+        WHERE owner=? AND source=? AND (? IS NULL OR member=?)`).run(deps.owner, connector, member, member).changes)
+      for (const table of ['reading_depth', 'reading_depth_changes']) {
+        if (!sessions.length || !hasTable(db, table)) continue
+        report.derivedRows += Number(db.prepare(`DELETE FROM ${table} WHERE owner=?
+          AND session IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS (SELECT 1 FROM reading_items i WHERE i.owner=${table}.owner AND i.session=${table}.session)`)
+          .run(deps.owner, JSON.stringify(sessions.map(row => row.session))).changes)
+      }
+      if (forgotten.length) {
+        const targets = JSON.stringify(forgotten)
+        // Candidate positions are meaningful: removing A must never silently promote B to A.
+        report.derivedRows += Number(db.prepare(`UPDATE reading_items SET candidates=NULL WHERE owner=?
+          AND EXISTS(SELECT 1 FROM json_each(candidates) c
+            WHERE c.value->>'event' IN (SELECT value FROM json_each(?)))`).run(deps.owner, targets).changes)
+        report.derivedRows += Number(db.prepare(`DELETE FROM reading_findings WHERE owner=? AND kind='link'
+          AND target IN (SELECT value FROM json_each(?))`).run(deps.owner, targets).changes)
+      }
+    }
+    if (hasTable(db, 'pending_inbound_projections')) {
+      db.prepare('DELETE FROM pending_inbound_projections WHERE source=? AND (? IS NULL OR member=?)')
+        .run(connector, member, member)
+    }
+    if (hasTable(db, 'event_mailbox')) {
+      db.prepare('DELETE FROM event_mailbox WHERE owner=? AND source_id=? AND (? IS NULL OR account_id=?)')
+        .run(deps.owner, connector, member, member)
+    }
+    const keys = new Set<string>()
+    if (hasTable(db, 'account_checkpoints')) {
+      for (const row of db.prepare(`DELETE FROM account_checkpoints WHERE connector=?
+        AND (? IS NULL OR session_owner=?) RETURNING storage_key`).all(connector, member, member)) {
+        keys.add(String(row.storage_key))
+      }
+    }
+    if (!member) keys.add(connector)
+    for (const [table, column] of [['cursors', 'connector'], ['gaps', 'connector'], ['sync_cursors_v2', 'connector_id']] as const) {
+      if (!hasTable(db, table)) continue
+      const drop = db.prepare(`DELETE FROM ${table} WHERE ${column}=?`)
+      for (const key of keys) report.derivedRows += Number(drop.run(key).changes)
+    }
+    if (hasTable(db, 'account_labels')) {
+      report.derivedRows += Number(db.prepare('DELETE FROM account_labels WHERE connector=? AND (? IS NULL OR session_owner=?)')
+        .run(connector, member, member).changes)
     }
 
     const touchedStreams = new Set<string>()
     const referencing = eventReferences(db)
-    for (let i = 0; i < ids.length; i += BATCH) {
-      const chunk = ids.slice(i, i + BATCH)
+    for (let i = 0; i < forgotten.length; i += BATCH) {
+      const chunk = forgotten.slice(i, i + BATCH)
       const marks = chunk.map(() => '?').join(',')
       for (const { table, column } of referencing) {
         report.derivedRows += Number(db.prepare(`DELETE FROM ${table} WHERE ${column} IN (${marks})`).run(...chunk).changes ?? 0)
       }
       if (hasTable(db, 'situation_episodes')) {
-        const episodes = db.prepare(`SELECT DISTINCT e.episode_id FROM situation_episodes e, json_each(e.event_refs_json) r
-            WHERE e.owner=? AND r.value IN (${marks})`).all(deps.owner, ...chunk) as Array<{ episode_id: string }>
-        const drop = db.prepare('DELETE FROM situation_episodes WHERE episode_id=?')
-        for (const ep of episodes) report.episodes += Number(drop.run(ep.episode_id).changes ?? 0)
+        report.episodes += eraseEpisodes(db, deps.owner, chunk)
       }
+      if (hasTable(db, 'message_withdrawals')) db.prepare(`DELETE FROM message_withdrawals WHERE target IN (${marks})`).run(...chunk)
       report.loops += deps.loops?.eraseBySourceRefs(deps.owner, chunk) ?? 0
       for (const row of db.prepare(`SELECT DISTINCT stream FROM events WHERE id IN (${marks})`).all(...chunk) as Array<{ stream: string }>) touchedStreams.add(row.stream)
       report.events += Number(db.prepare(`DELETE FROM events WHERE id IN (${marks})`).run(...chunk).changes ?? 0)
@@ -67,6 +121,55 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
 
 function hasTable(db: DatabaseSync, name: string): boolean {
   return Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(name))
+}
+
+function eraseEpisodes(db: DatabaseSync, owner: string, events: string[]) {
+  const episodes = db.prepare(`DELETE FROM situation_episodes WHERE owner=? AND EXISTS(
+    SELECT 1 FROM json_each(event_refs_json) r WHERE r.value IN (SELECT value FROM json_each(?)))
+    RETURNING episode_id,stream_id,source_kind,situation_id`).all(owner, JSON.stringify(events))
+  if (!episodes.length) return 0
+  const dropEdges = db.prepare(`DELETE FROM situation_edges WHERE owner=?
+    AND (source_episode_id=? OR src_node=? OR dst_node=?)`)
+  const dropSearch = hasTable(db, 'search_fts') && db.prepare('DELETE FROM search_fts WHERE owner=? AND doc_id=?')
+  const streams = new Set<string>()
+  for (const episode of episodes) {
+    const node = 'ep:' + episode.episode_id
+    streams.add(String(episode.stream_id))
+    dropEdges.run(owner, String(episode.episode_id), node, node)
+    if (dropSearch) dropSearch.run(owner, node)
+  }
+  const retained = db.prepare('SELECT 1 FROM situation_episodes WHERE owner=? AND stream_id=? LIMIT 1')
+  for (const stream of streams) {
+    if (retained.get(owner, stream)) continue
+    if (hasTable(db, 'clue_anchors')) db.prepare('DELETE FROM clue_anchors WHERE owner=? AND stream_id=?').run(owner, stream)
+    if (!episodes.some(row => row.stream_id === stream && row.source_kind === 'artifact_event')) continue
+    db.prepare('DELETE FROM artifacts_index WHERE owner=? AND artifact_key=?').run(owner, stream)
+    const node = 'art:' + stream
+    db.prepare('DELETE FROM situation_edges WHERE owner=? AND (src_node=? OR dst_node=?)').run(owner, node, node)
+    if (dropSearch) dropSearch.run(owner, node)
+  }
+  // A merged clue can outlive the source that supplied its original title
+  // and digest. Rebuild the searchable text from surviving evidence only.
+  const index = dropSearch && new SearchFtsIndex(db)
+  const remaining = db.prepare(`SELECT clean_digest FROM situation_episodes WHERE owner=?
+    AND situation_id=? ORDER BY end_ts DESC,episode_id DESC LIMIT 20`)
+  const refresh = db.prepare(`UPDATE situations SET synthesized_context=?,title=?,context_revision=context_revision+1
+    WHERE owner=? AND situation_id=?`)
+  for (const id of new Set(episodes.flatMap(row => typeof row.situation_id === 'string' ? [row.situation_id] : []))) {
+    const surviving = remaining.all(owner, id).map(row => String(row.clean_digest))
+    const title = (surviving[0] ?? '').replace(/^\[[^\]]+\]\s*/u, '').slice(0, 88)
+    const context = surviving.reverse().join('\n→ ').slice(-1800)
+    refresh.run(context, title, owner, id)
+    if (index && context) index.upsert('sit:' + id, 'situation', owner, title, context)
+    if (hasTable(db, 'situation_aliases')) {
+      const aliases = db.prepare('SELECT alias_id FROM situation_aliases WHERE owner=? AND situation_id=?').all(owner, id)
+      for (const alias of aliases) {
+        refresh.run('', '', owner, String(alias.alias_id))
+        if (index) index.remove('sit:' + alias.alias_id, owner)
+      }
+    }
+  }
+  return episodes.length
 }
 
 /** Every (table, column) with a foreign key to events(id). */
@@ -90,6 +193,7 @@ function pruneEmptySituations(db: DatabaseSync, owner: string): number {
       AND NOT EXISTS (SELECT 1 FROM artifacts_index a WHERE a.situation_id=s.situation_id)`).all(owner) as Array<{ situation_id: string }>
   for (const { situation_id: id } of empty) {
     const node = `sit:${id}`
+    if (hasTable(db, 'search_fts')) db.prepare('DELETE FROM search_fts WHERE owner=? AND doc_id=?').run(owner, node)
     db.prepare('DELETE FROM situation_edges WHERE owner=? AND (src_node=? OR dst_node=?)').run(owner, node, node)
     if (hasTable(db, 'clue_anchors')) db.prepare('DELETE FROM clue_anchors WHERE owner=? AND node=?').run(owner, node)
     if (hasTable(db, 'situation_aliases')) db.prepare('DELETE FROM situation_aliases WHERE owner=? AND (situation_id=? OR alias_id=?)').run(owner, id, id)

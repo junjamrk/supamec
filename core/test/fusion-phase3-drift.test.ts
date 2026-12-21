@@ -588,9 +588,10 @@ describe('Phase 3 M3.3: Outbound Drift Guard, previewDiff & Style/Attribution In
     assert.ok(intake.publicSafeRules.length >= 1)
     assert.equal(intake.publicSafeRules.some(r => /private|L4|50000|内部|底价/iu.test(r)), false)
 
-    // work-brain style-playbook receives ONLY public-safe tone rules, never L4/private markers
+    // A protected edit cannot teach a rule synchronously, even when it also shortens the text.
     const workStyle = router.memfs.readFile('work', 'system/style-playbook.md') ?? ''
-    assert.ok(workStyle.includes('draft_edited:scope:release'))
+    assert.equal(intake.styleResult?.updated, false)
+    assert.ok(!workStyle.includes('draft_edited:scope:release'))
     assert.equal(workStyle.includes('50000'), false)
     assert.equal(workStyle.includes('内部底价'), false)
     assert.equal(workStyle.includes('<private>'), false)

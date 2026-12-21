@@ -26,9 +26,10 @@ import {
 } from '../mcp/server.ts'
 import { MessageContextAPI } from './message-context.ts'
 import type { CardSource } from '../watch/card-source.ts'
+import { SessionEvents } from './session-events.ts'
 import { InboxEvents } from '../notifications/events.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../security/http-csrf.ts'
-import { verifySessionToken } from '../security/session-token.ts'
+import { verifySessionToken, type SessionTokenClaims } from '../security/session-token.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { handleSuperAgentRoute, type SuperAgentApiDeps } from './agent-routes.ts'
 
@@ -79,7 +80,11 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
   }
   const readBriefings=async()=>personal && ledger && verifyBriefing ? store.briefings.recent(personal.owner,ledger,clock,checkBriefing) : []
   const clients = new Set<ServerResponse>()
-  const inboxEvents = new InboxEvents()
+  const eventOwner = personal?.owner ?? superDeps.owner
+  const sessionEvents = new SessionEvents(superDeps, eventOwner)
+  const inboxEvents = new InboxEvents(owner => {
+    if (owner === eventOwner) sessionEvents.invalidate()
+  })
   const active = new Set<Promise<void>>()
   const mcpToken = superDeps.mcpToken?.trim() || superDeps.authToken?.trim() || personal?.token?.trim() || randomBytes(24).toString('hex')
   let mcpHandler: CoreMcpHttpHandler | null = null
@@ -112,12 +117,11 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     return mcpHandler
   }
   const getSessionMcpHandler = (
-    claims: { sessionId: string; jti?: string | undefined; maxSensitivity: 'normal' | 'unknown' | 'l4'; allowedTools: readonly string[] },
+    claims: SessionTokenClaims,
     sessionBearerToken: string,
   ): CoreMcpHttpHandler => {
     const allowedSet = new Set(claims.allowedTools)
-    const sortedAllowed = [...allowedSet].sort()
-    const cacheKey = `${claims.sessionId}|${claims.jti ?? ''}|${claims.maxSensitivity}|${sortedAllowed.join(',')}`
+    const cacheKey = createHash('sha256').update(sessionBearerToken).digest('hex')
     const existing = sessionMcpHandlers.get(cacheKey)
     if (existing) return existing
     if (sessionMcpHandlers.size >= 64) {
@@ -133,7 +137,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       ? undefined
       : (allowedSet.has('*') ? allExtTools : allExtTools.filter(t => allowedSet.has(t.name)))
     const scopedHandler = createCoreMcpHttpHandler({
-      owner: superDeps.owner ?? personal?.owner ?? 'owner',
+      owner: claims.owner,
+      binding: { sessionId: claims.sessionId, runId: claims.runId },
       store,
       clock,
       ledger,
@@ -146,7 +151,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       harness: superDeps.harness,
       skillLoader: superDeps.skillLoader,
       policyGate: superDeps.policyGate,
-      ...(activeToolPlane ? { toolPlane: activeToolPlane, allowedTools: claims.allowedTools } : {}),
+      ...(activeToolPlane ? { toolPlane: activeToolPlane } : {}),
+      allowedTools: claims.allowedTools,
       origin: 'agent_inferred',
       maxSensitivity: claims.maxSensitivity,
       taintTags: claims.maxSensitivity === 'l4' ? ['l4'] : [],
@@ -221,7 +227,9 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const authRequired = Boolean(personal || superDeps.authToken || superDeps.sessionTokenSecret)
     if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger,readBriefings,superDeps.outboundGate,superDeps.memoryRouter)) return
     if (await handleSuperAgentRoute(req, res, path, url, personal, superDeps)) return
-    if (store.privateArchive() && !isHealth && !isWebhook) {
+    const privateArchive = store.privateArchive()
+    const eventsOnly = ownerTokenMatched && path.length === 3 && path[2] === 'events' && req.method === 'GET'
+    if (privateArchive && !isHealth && !isWebhook && !eventsOnly) {
       return json(res, apiErrorSchema, { error: 'Not found' }, 404)
     }
     if (authRequired && !isHealth && !isWebhook) {
@@ -260,6 +268,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
         case 'events':
           res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
           res.write(': connected\n\n')
+          if (ownerTokenMatched) sessionEvents.subscribe(res)
+          if (privateArchive) return
           for (const source of sources) res.write(frame({ type: 'connector.status', data: source.status() }))
           clients.add(res)
           res.on('close', () => clients.delete(res))
@@ -302,6 +312,11 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
   }
   /** Handles one request. The owner listener and the remote-access listener (core/remote) both use it. */
   const dispatch = (req: IncomingMessage, res: ServerResponse) => {
+    if (req.method && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+      res.once('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) sessionEvents.invalidate()
+      })
+    }
     const work = route(req, res).catch(error => {
       json(res, apiErrorSchema, { error: error instanceof BadRequest ? error.message : 'Internal server error' },
         error instanceof BadRequest ? 400 : 500)
@@ -323,7 +338,10 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       void superDeps.remoteAccess?.start()
       return `http://127.0.0.1:${address.port}`
     },
+    sessionAlert: sessionEvents.alert.bind(sessionEvents),
     publish(event: ApiEvent) {
+      if (event.type === 'session.alert') return
+      sessionEvents.invalidate()
       if (!clients.size) return
       if (store.privateArchive()) {
         for (const res of clients) res.end()
@@ -337,6 +355,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       }
     },
     publishCustom(type: string, data: unknown) {
+      if (type === 'session.alert') return
+      sessionEvents.invalidate()
       if (!clients.size) return
       const message = sseFrame({ type, data })
       for (const res of clients) {
@@ -346,6 +366,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     async close() {
       await superDeps.remoteAccess?.close().catch(() => undefined)
       inboxEvents.close()
+      await sessionEvents.close()
       if (mcpHandler) await mcpHandler.close().catch(() => {})
       if (sessionMcpHandlers.size > 0) {
         await Promise.all([...sessionMcpHandlers.values()].map(h => h.close().catch(() => {})))

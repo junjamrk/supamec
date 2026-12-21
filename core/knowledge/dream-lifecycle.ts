@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
+import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
 import { extractRegressionPhrasesFromDiff } from '../tools/eval/eval-harness-v3.ts'
 import {
@@ -104,6 +106,30 @@ export function runL0RealtimeChecksFlow(
   }
 }
 
+export class DreamConflictError extends Error {}
+
+export function canRevertDreamRun(store: Store, dualBrain: DualBrainKB, run: KbDreamRunRecord): boolean {
+  if (run.status !== 'committed' || run.revertedAt !== null || !run.headSha || !/^[\w-]+$/u.test(run.dreamId)) return false
+  const brain = inferBrainFromBranch(run.branchName)
+  const promotions = store.rawDb.prepare(`
+    SELECT c.decay_tier, c.status, c.last_upvoted_at, s.observed_at,
+      EXISTS (SELECT 1 FROM kb_claim_sources later
+        WHERE later.claim_id=c.claim_id AND later.observed_at>s.observed_at) AS changed
+    FROM kb_claims c JOIN kb_claim_sources s ON s.id='promotion:' || c.claim_id
+    WHERE c.owner=? AND c.brain=? AND s.source_ref IN (?, ?)
+  `).all(run.owner, brain, `dream:${run.dreamId}:event_1w`, `dream:${run.dreamId}:commitment_3m`)
+  if (promotions.some(p => p.status !== 'active' || p.decay_tier !== 'durable_1y' ||
+      p.changed || String(p.last_upvoted_at ?? '') > String(p.observed_at))) return false
+  if (run.headSha === run.baseSha) return promotions.length > 0
+  const repo = dualBrain.repoDirFor(brain)
+  try {
+    return runGit(repo, ['rev-parse', 'HEAD']) === run.headSha
+      && !runGit(repo, ['--no-optional-locks', 'status', '--porcelain'])
+  } catch {
+    return false
+  }
+}
+
 export async function revertDreamRunFlow(
   host: {
     store: Store
@@ -115,17 +141,19 @@ export async function revertDreamRunFlow(
   },
   owner: string,
   dreamId: string,
-  opts: { reason?: string, nowMs?: number } = {},
+  opts: { reason?: string, nowMs?: number, expected?: KbDreamRunRecord } = {},
 ): Promise<RevertDreamResult> {
   const run = host.store.knowledgeJournal.getDreamRun(owner, dreamId)
+  if (opts.expected && !isDeepStrictEqual(run, opts.expected)) throw new DreamConflictError('Dream run has changed')
   if (!run) {
     throw new Error(`Dream run not found: ${dreamId}`)
   }
-  if (!run.headSha || run.headSha === run.baseSha) {
+  const brain = inferBrainFromBranch(run.branchName)
+  const changedPages = run.headSha !== run.baseSha
+  if (!run.headSha || (!changedPages && !host.store.claims.hasDreamPromotions(owner, brain, dreamId))) {
     throw new Error(`Dream run '${dreamId}' has no commit to revert`)
   }
 
-  const brain = inferBrainFromBranch(run.branchName)
   const repoDir = host.dualBrain.repoDirFor(brain)
   const now = opts.nowMs ?? host.nowMs()
   const nowIso = new Date(now).toISOString()
@@ -133,18 +161,27 @@ export async function revertDreamRunFlow(
 
   await host.dualBrain.flushBrainWrites(brain)
   return host.dualBrain.memfs.gitLocks.run(brain, async () => {
+    if (opts.expected) {
+      const current = host.store.knowledgeJournal.getDreamRun(owner, dreamId)
+      if (!current || !isDeepStrictEqual(current, opts.expected) || !canRevertDreamRun(host.store, host.dualBrain, current)) {
+        throw new DreamConflictError('Dream run has changed')
+      }
+    }
     let revertCommitSha = run.headSha!
     let diffText = ''
     try {
-      diffText = runGit(repoDir, ['diff', run.baseSha, run.headSha!])
+      if (changedPages) diffText = runGit(repoDir, ['diff', run.baseSha, run.headSha!])
     } catch {
       diffText = run.diffSummary
     }
 
     if (run.status !== 'manual_reverted' && run.status !== 'auto_reverted') {
-      revertGitCommit(repoDir, run.headSha!)
-      revertCommitSha = runGit(repoDir, ['rev-parse', 'HEAD'])
-      await host.dualBrain.reindexBrain(brain)
+      if (changedPages) {
+        revertGitCommit(repoDir, run.headSha!)
+        revertCommitSha = runGit(repoDir, ['rev-parse', 'HEAD'])
+        await host.dualBrain.reindexBrain(brain)
+      }
+      if (host.getDb()) host.store.claims.revertDreamPromotions(owner, brain, dreamId)
     }
 
     const revertedPhrases = extractRegressionPhrasesFromDiff(diffText)

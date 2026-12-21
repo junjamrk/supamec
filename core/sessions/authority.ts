@@ -1,0 +1,68 @@
+import { isDeepStrictEqual } from 'node:util'
+import type { Clock } from '../clock.ts'
+import type { SourceService } from '../connectors/source-service.ts'
+import type { SessionCheck, SessionPermit } from '../outbound/gate-types.ts'
+import type { OutboundIntentRecord } from '../outbound/intents.ts'
+import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, stricterLevel } from '../policy/autonomy.ts'
+import type { PersonalLedger } from '../personal/ledger.ts'
+import type { UnifiedPolicyGate } from '../policy/gate.ts'
+import type { Store } from '../storage/store.ts'
+import { cardOf } from './cards.ts'
+import { belongs, matchesThread, resolveDelivery, type Conversation } from './delivery.ts'
+import { sessionDirectory } from './providers.ts'
+import { currentReply } from './reply-context.ts'
+import { SessionPreferences } from './state.ts'
+
+export type Authority = {
+  store: Store
+  clock: Clock
+  sourceService?: SourceService
+  policyGate: UnifiedPolicyGate
+  ledger?: PersonalLedger
+}
+
+export async function conversation(deps: Authority, owner: string, id: string): Promise<Conversation | undefined> {
+  const entry = (await sessionDirectory(deps, owner)).get(id)
+  if (entry && (entry.seed.kind === 'person' || entry.seed.kind === 'group')) {
+    return { record: entry.record, seed: entry.seed }
+  }
+}
+
+/** Whether the conversation's current level, mute and matrix still allow this automatic send. Local reads only. */
+function settingsAllow(deps: Authority, owner: string, { record }: Conversation, intent: OutboundIntentRecord) {
+  const auto = intent.sourceAuto
+  if (!auto || !intent.autonomy || !isAutoLevel(intent.autonomy) || record.muted || record.level !== auto.sessionLevel) return false
+  const { level } = deps.policyGate.resolveAutonomy(owner, outboundAutonomyAction(intent.op, intent.targetKind),
+    outboundAutonomyAudience(intent), { sessionLevel: record.level, actingModel: auto.inboundModel })
+  return stricterLevel(level, intent.autonomy) === intent.autonomy
+}
+
+/** `settings` checks only what a settings change decides; it reads no source, so a settings request never waits on one. */
+export async function sessionAllowed(
+  deps: Authority, owner: string, intent: OutboundIntentRecord, mode: SessionCheck,
+): Promise<SessionPermit> {
+  const sources = deps.sourceService
+  if (intent.owner !== owner || !intent.project.startsWith('session/') || !sources) return false
+  const entry = await conversation(deps, owner, intent.project.slice('session/'.length))
+  if (!entry || !belongs(entry, intent) || entry.record.level === 'observe') return false
+  if (mode === 'settings') return settingsAllow(deps, owner, entry, intent) ? () => true : false
+  const delivery = await resolveDelivery(sources, entry)
+  const { route, audience } = delivery
+  if (route.grantVersion !== intent.grantVersion || route.sendChannel !== intent.sendChannel
+    || !isDeepStrictEqual(intent.audience, audience)) return false
+  // A member can become external without changing their ID. Recheck membership and affiliation.
+  if (mode === 'auto' && delivery.outsideMembers.length) return false
+  if (!await matchesThread(deps.store, entry, delivery, intent, mode === 'auto')) return false
+  const permit = () => {
+    const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
+    return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !prefs?.muted) &&
+      currentReply(deps.store, sources, entry, intent)
+  }
+  if (!permit()) return false
+  if (mode === 'approve') return permit
+  const card = cardOf(intent)
+  if (entry.seed.kind === 'group' && audience.length < 2) return false
+  if (!card || card.messageId !== intent.sourceAuto?.inboundMessageId || card.channel !== 'needs'
+    || intent.redLines.length > 0 || !settingsAllow(deps, owner, entry, intent)) return false
+  return permit
+}

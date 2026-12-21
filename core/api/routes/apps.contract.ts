@@ -1,3 +1,4 @@
+import { scenarioTrust } from '../../extensions/scenario-manifest.ts'
 import { z } from 'zod'
 import { defineRoute } from '../contract.ts'
 import { eventReceipt, lookupEvent, publishEvent } from '../../extensions/app-events.ts'
@@ -8,6 +9,7 @@ const appPredicate = z.object({ field: z.string(), equals: z.union([z.string(), 
 
 /** A catalog or installed application, with the permissions the owner approves by digest. */
 export const appCatalogEntrySchema = z.object({
+  trust: scenarioTrust,
   id: z.string(),
   name: z.string(),
   description: z.string(),

@@ -1,13 +1,14 @@
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatModelPort } from '../ports.ts'
+import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
 import {
   createDefaultDreamEvalRunner,
   createLlmDreamConsolidator,
   isDreamConsolidationAllowed,
 } from './dream-helpers.ts'
-import { revertDreamRunFlow, runL0RealtimeChecksFlow } from './dream-lifecycle.ts'
+import { canRevertDreamRun, revertDreamRunFlow, runL0RealtimeChecksFlow } from './dream-lifecycle.ts'
 import {
   DREAM_NIGHTLY_MAX_CPU_LOAD_RATIO,
   DREAM_NIGHTLY_MIN_BATTERY_PERCENT,
@@ -35,6 +36,7 @@ import {
   type RunDreamResult,
   type WeeklyDreamSummary,
 } from './dream-types.ts'
+import type { NightlyReading } from './nightly-reading.ts'
 import { runDreamInWorktree } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
 import {
@@ -49,6 +51,7 @@ import {
 import type { SkillToolRegistryLike } from './ace-curator.ts'
 import type { BrainKind } from './trust.ts'
 
+export { DREAM_FACT_PROMOTION } from './dream-types.ts'
 export {
   applyProposal,
   createDefaultDreamEvalRunner,
@@ -92,6 +95,7 @@ export class DreamEngine {
   private readonly nowMs: () => number
   private readonly regressionDir: string
   private readonly tombstoneFilePath: string
+  private readonly nightlyReading?: NightlyReading
   private readonly defaultConsolidate?: DreamConsolidator
   private readonly defaultEvalRunner?: DreamEvalRunner
   private readonly skillsDir: string
@@ -106,6 +110,7 @@ export class DreamEngine {
     nowMs?: () => number
     regressionDir?: string
     tombstoneFilePath?: string
+    nightlyReading?: NightlyReading
     defaultConsolidate?: DreamConsolidator
     defaultEvalRunner?: DreamEvalRunner
     stateDir?: string
@@ -120,6 +125,7 @@ export class DreamEngine {
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.regressionDir = options.regressionDir ?? join(this.dualBrain.baseDir, 'dream-regressions')
     this.tombstoneFilePath = options.tombstoneFilePath ?? join(this.dualBrain.baseDir, 'readd-tombstones.json')
+    this.nightlyReading = options.nightlyReading
     this.defaultConsolidate = options.defaultConsolidate
     this.defaultEvalRunner = options.defaultEvalRunner
     this.skillsDir = resolveProposalSkillsDir({
@@ -176,7 +182,7 @@ export class DreamEngine {
       triggerKind: 'nightly',
       layer: 'L2_nightly',
       brain: 'work',
-      modelPort: opts.workModelPort ?? opts.modelPort,
+      modelPort: opts.workModelPort ?? (opts.modelPort === undefined && Object.hasOwn(opts, 'workModelPort') ? null : opts.modelPort),
     })
 
     const rawPrivateCandidate = opts.privateModelPort ?? opts.modelPort
@@ -190,10 +196,11 @@ export class DreamEngine {
       triggerKind: 'nightly',
       layer: 'L2_nightly',
       brain: 'private',
-      modelPort: resolvedPrivateModel,
+      modelPort: resolvedPrivateModel ?? null,
     })
 
     const totalUpdated = (workRes.run?.pagesUpdated ?? 0) + (privateRes.run?.pagesUpdated ?? 0)
+    const promoted = (workRes.promotedClaimIds?.length ?? 0) + (privateRes.promotedClaimIds?.length ?? 0)
     const skippedBoth = workRes.skipped && privateRes.skipped
     const skipReason = skippedBoth && workRes.reason === 'min_interval_not_elapsed' && privateRes.reason === 'min_interval_not_elapsed'
       ? 'min_interval_not_elapsed'
@@ -203,7 +210,7 @@ export class DreamEngine {
       ...(skipReason ? { reason: skipReason } : {}),
       work: workRes,
       private: privateRes,
-      morningNote: formatMorningNoteSummary({ pagesUpdated: totalUpdated }),
+      morningNote: formatMorningNoteSummary({ pagesUpdated: totalUpdated }, promoted),
     }
   }
 
@@ -356,6 +363,7 @@ export class DreamEngine {
         nowMs: this.nowMs,
         regressionDir: this.regressionDir,
         tombstoneFilePath: this.tombstoneFilePath,
+        nightlyReading: this.nightlyReading,
         defaultConsolidate: this.defaultConsolidate,
         defaultEvalRunner: this.defaultEvalRunner,
         skillsDir: this.skillsDir,
@@ -443,10 +451,14 @@ export class DreamEngine {
     }
   }
 
+  canRevertDreamRun(run: KbDreamRunRecord): boolean {
+    return canRevertDreamRun(this.store, this.dualBrain, run)
+  }
+
   revertDreamRun(
     owner: string,
     dreamId: string,
-    opts: { reason?: string, nowMs?: number } = {},
+    opts: { reason?: string, nowMs?: number, expected?: KbDreamRunRecord } = {},
   ): Promise<RevertDreamResult> {
     return revertDreamRunFlow(
       {

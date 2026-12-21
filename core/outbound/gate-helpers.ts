@@ -1,6 +1,7 @@
 import { participantRefSchema, streamSchema } from '../domain.ts'
 import type { ExtensibleSendChannel, OutboundOp, Ref } from '../domain.ts'
-import { isAutoLevel, type AutonomyLevel } from '../policy/autonomy.ts'
+import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, resolveAutonomy, stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
+import type { ChannelWriter } from '../pack-ports.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
 import type { MemFS } from '../knowledge/memfs.ts'
@@ -14,10 +15,15 @@ import {
   type ConversationTurnSample,
 } from '../proactivity/anti-pingpong.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
+import { capPlanByAutonomy } from './autonomy-cap.ts'
+import { isSourceIntent } from './intent-policy.ts'
+import type { SourceAutoContext, TargetKind } from './intent-types.ts'
 import type { AutoSendBreaker } from './breaker.ts'
 import type { OutboundEchoRegistry } from './echo.ts'
 import type {
   ApprovalInput,
+  CreateDraftInput,
+  OutboundGateDeps,
   KnowledgeRevisionProvider,
   OutboundConnector,
 } from './gate-types.ts'
@@ -37,6 +43,8 @@ export interface GateContext {
   autoSendConnector: OutboundConnector
   breaker: AutoSendBreaker
   drafts?: DraftRepository
+  sessionAllowed?: OutboundGateDeps['sessionAllowed']
+  sourceRecovering?: (channel: string) => boolean
   snapshotProvider?: import('./gate-types.ts').SnapshotProvider
   contextRevProvider?: import('./gate-types.ts').ContextRevProvider
   knowledgeRevisionProvider?: KnowledgeRevisionProvider
@@ -99,7 +107,7 @@ export function downgradePlanToManual(
     ...base,
     level: 'ask',
     requiresHumanApproval: true,
-    channel: defaultManualChannel(ctx),
+    channel: base.channel?.startsWith('source.') ? base.channel : defaultManualChannel(ctx),
     command: 'pack',
     appendAiCloneSuffix: false,
     suffix: '',
@@ -238,7 +246,7 @@ export async function reconcileSubmitted(
   intent: OutboundIntentRecord,
   connector: OutboundConnector = ctx.connector,
 ): Promise<WriteResult> {
-  const fallback = isChatDelivery(ctx, intent) ? connector : undefined
+  const fallback = !isSourceIntent(intent) && isChatDelivery(ctx, intent) ? connector : undefined
   if (!ctx.channelRouter) return fallback ? safeReconcile(intent.idempotencyKey, fallback) : { state: 'unknown' }
   try {
     return await ctx.channelRouter.reconcile(intent, { fallbackConnector: fallback })
@@ -252,6 +260,7 @@ export async function dispatchSubmitted(
   intent: OutboundIntentRecord,
   options?: {
     connector?: OutboundConnector
+    checkedSourceWriter?: ChannelWriter
     opOverride?: OutboundOp
     sendChannel?: ExtensibleSendChannel
   },
@@ -259,7 +268,7 @@ export async function dispatchSubmitted(
   const conn = options?.connector ?? ctx.connector
   const op = options?.opOverride ?? intent.op
   const sendChannel = options?.sendChannel ?? intent.sendChannel ?? intent.actionIntent?.channel ?? defaultManualChannel(ctx)
-  const fallback = isChatDelivery(ctx, intent, sendChannel) ? conn : undefined
+  const fallback = !isSourceIntent(intent) && isChatDelivery(ctx, intent, sendChannel) ? conn : undefined
   let result: WriteResult
   let lastError: string | undefined
   try {
@@ -268,6 +277,7 @@ export async function dispatchSubmitted(
         opOverride: op,
         channelOverride: sendChannel,
         fallbackConnector: fallback,
+        checkedSourceWriter: options?.checkedSourceWriter,
       })
     } else if (!fallback || op.kind === 'action') {
       result = { state: 'unsupported' }
@@ -367,6 +377,12 @@ export function buildScopeChain(params: {
   sendChannel?: ExtensibleSendChannel
   scopeChain?: readonly ScopeKey[]
 }): ScopeKey[] {
+  if (params.sendChannel?.startsWith('source.')) {
+    return [...new Set([
+      `contact:${params.contactRef ?? params.target}`, `category:${params.category ?? 'general'}`,
+      `channel:${params.sendChannel}`, params.contactRef ?? params.target, params.target, ...(params.scopeChain ?? []), 'global',
+    ])]
+  }
   if (params.scopeChain && params.scopeChain.length > 0) {
     return [...params.scopeChain]
   }
@@ -426,36 +442,32 @@ export async function isKnowledgeStale(
   return false
 }
 
+export function autoBlockReason(
+  ctx: GateContext,
+  intent: { owner: string; target: Ref; sendChannel?: string; sourceAuto?: SourceAutoContext },
+  at: number,
+): string | undefined {
+  const { owner, target, sendChannel, sourceAuto } = intent
+  const decision = ctx.breaker.canAutoSend(owner, target, at)
+  if (!decision.allowed && decision.reason === 'breaker_tripped') return decision.reason
+  if (ctx.channelRouter?.requiresManualDelivery(target)) return 'manual_delivery_only'
+  if (sendChannel?.startsWith('source.')) {
+    if (!sourceAuto || !ctx.sessionAllowed || !ctx.channelRouter?.hasWriter(sendChannel)) return 'source_manual_only'
+  } else if (!decision.allowed) return decision.reason
+  return undefined
+}
+
 export function resolveDraftPlanInternal(
   ctx: GateContext,
-  params: {
-    owner: string
-    target: Ref
-    sourceRef: string
+  params: Omit<CreateDraftInput, 'op' | 'targetKind'> & {
     op: OutboundOp
+    targetKind: TargetKind
     idempotencyKey: string
     redLines: ReturnType<typeof evaluateRedLines>
-    contactRef?: string
-    category?: string
-    isChildSession?: boolean
-    requestedLevel?: AutonomyLevel
-    memoryTrustTags?: readonly string[]
-    requestedJitterMs?: number
-    sendChannel?: ExtensibleSendChannel
-    scopeChain?: readonly ScopeKey[]
-    inboundMessageId?: string
-    inboundReplyTo?: string
-    inboundAuthorKind?: 'human' | 'bot' | 'agent'
-    inboundIsSelf?: boolean
-    inboundText?: string
-    recentTurns?: readonly ConversationTurnSample[]
-    consecutiveBotTurns?: number
-    maxConsecutiveBotTurns?: number
     at: number
-    dryRun?: boolean
     initiativeOverride?: number
   },
-): { plan: SendTransportPlan; initiativeLevel: number } {
+): { plan: SendTransportPlan; initiativeLevel: number; sourceAuto?: SourceAutoContext } {
   const contactRef = params.contactRef ?? params.target
   const category = params.category ?? 'general'
   const scopeChain = buildScopeChain({ target: params.target, contactRef, category, sendChannel: params.sendChannel, scopeChain: params.scopeChain })
@@ -463,51 +475,67 @@ export function resolveDraftPlanInternal(
   const initiativeLevel = params.initiativeOverride !== undefined
     ? normalizeDialInitiative(params.initiativeOverride)
     : dials?.initiative.value ?? 3
-  // Level grants for IM sends do not authorize writes to other systems.
+  const cell = params.sendChannel === 'computer.use'
+    ? { action: 'computer_use', audience: 'self' } as const : {
+    action: outboundAutonomyAction(params.op, params.targetKind, params.actionKind),
+    audience: outboundAutonomyAudience(params),
+  }
+  const capGeneric = (plan: SendTransportPlan) => params.initiatedBy === 'owner'
+    ? plan : capPlanByAutonomy(ctx.policyGate, params.owner, plan, cell).plan
+  // IM permissions never authorize writes to other systems.
   if (params.op.kind === 'action' && params.sendChannel) {
     return {
-      plan: {
-        level: params.requestedLevel === 'observe' || params.requestedLevel === 'draft' ? params.requestedLevel : 'ask',
+      plan: capGeneric({
+        level: stricterLevel(params.requestedLevel ?? 'ask', 'ask'),
         channel: params.sendChannel, command: 'pack', requiresHumanApproval: true,
         appendAiCloneSuffix: false, suffix: '', jitterMs: 0,
-      },
+      }),
       initiativeLevel,
     }
   }
-  const policy = { level: dials?.autonomyLevel.value ?? DEFAULT_SEND_LEVEL, initiative: initiativeLevel }
-
-  const breakerDecision = ctx.breaker.canAutoSend(params.owner, params.target, params.at)
-  const allowRiskAutoSend = ctx.store.getAllowRiskAutoSend(params.owner)
-  const text = extractOpText(params.op)
-  const plan = resolveSendPolicy({
-    policy,
-    ...(ctx.channelRouter !== undefined ? { channelRouter: ctx.channelRouter } : {}),
-    ...(params.sendChannel !== undefined ? { channel: params.sendChannel } : {}),
-    ...(params.requestedLevel !== undefined ? { requestedLevel: params.requestedLevel } : {}),
-    ...(params.isChildSession !== undefined ? { isChildSession: params.isChildSession } : {}),
-    redLines: params.redLines,
-    ...(params.memoryTrustTags !== undefined ? { memoryTrustTags: params.memoryTrustTags } : {}),
-    breakerAllowed: breakerDecision.allowed,
-    allowRiskAutoSend,
-    ...(params.requestedJitterMs !== undefined ? { requestedJitterMs: params.requestedJitterMs } : {}),
-    idempotencyKey: params.idempotencyKey,
-    chatId: params.target,
-    ...(params.op.kind === 'reply' && params.op.target !== undefined ? { replyMessageId: params.op.target } : {}),
-    text,
-  })
-  if (ctx.channelRouter?.requiresManualDelivery(params.target) && isAutoLevel(plan.level)) {
-    return { plan: downgradePlanToManual(ctx, 'manual_delivery_only', plan.level), initiativeLevel }
-  }
-  if (isAutoLevel(plan.level) && !params.sendChannel) {
-    const antiPingPong = evaluateAutoSendAntiPingPong(ctx, params)
-    if (!antiPingPong.allowAutoReply) {
-      return {
-        plan: downgradePlanToManual(ctx, `anti_pingpong_${antiPingPong.reason}`, plan.level),
-        initiativeLevel,
+  const source = params.sendChannel?.startsWith('source.')
+  const sessionLevel = source && params.initiatedBy === 'agent' && params.op.kind === 'send'
+    ? params.sessionLevel : undefined
+  let sourceAuto: SourceAutoContext | undefined
+  let level = dials?.autonomyLevel.value ?? DEFAULT_SEND_LEVEL
+  if (sessionLevel !== undefined) {
+    const { inboundMessageId, inboundModel, inboundAuthorKind, inboundReplyTo } = params
+    if (inboundMessageId && inboundAuthorKind && params.inboundText !== undefined && !params.inboundIsSelf) {
+      sourceAuto = {
+        sessionLevel, inboundMessageId, inboundAuthorKind,
+        ...(inboundModel && { inboundModel }), ...(inboundReplyTo && { inboundReplyTo }),
       }
     }
+    const { untrustedInput } = params
+    level = (ctx.policyGate?.resolveAutonomy(params.owner, cell.action, cell.audience, { sessionLevel, untrustedInput, actingModel: inboundModel })
+      ?? resolveAutonomy(undefined, cell.action, cell.audience, { sessionLevel, untrustedInput })).level
+  } else if (source) {
+    level = stricterLevel(stricterLevel(level, 'ask'), params.sessionLevel ?? 'ask')
   }
-  return { plan, initiativeLevel }
+
+  if (source && params.sendChannel?.endsWith('.desktop')) {
+    level = stricterLevel(level, ctx.policyGate?.resolveAutonomy(params.owner, 'computer_use', 'self').level ?? 'ask')
+  }
+  const block = autoBlockReason(ctx, { ...params, sourceAuto }, params.at)
+  const allowRiskAutoSend = ctx.store.getAllowRiskAutoSend(params.owner)
+  let plan = resolveSendPolicy({
+    policy: { level, initiative: initiativeLevel },
+    channelRouter: ctx.channelRouter, channel: params.sendChannel,
+    requestedLevel: params.requestedLevel, isChildSession: params.isChildSession,
+    redLines: params.redLines, memoryTrustTags: params.memoryTrustTags,
+    breakerAllowed: !block, allowRiskAutoSend, requestedJitterMs: params.requestedJitterMs,
+    idempotencyKey: params.idempotencyKey, chatId: params.target,
+    replyMessageId: params.op.kind === 'reply' ? params.op.target : undefined,
+    text: extractOpText(params.op),
+  })
+  if (sessionLevel === undefined) plan = capGeneric(plan)
+  if (isAutoLevel(plan.level)) {
+    const antiPingPong = evaluateAutoSendAntiPingPong(ctx, params)
+    if (!antiPingPong.allowAutoReply) {
+      plan = downgradePlanToManual(ctx, `anti_pingpong_${antiPingPong.reason}`, plan.level, plan)
+    }
+  }
+  return { plan, initiativeLevel, sourceAuto }
 }
 
 export function recordApproveSignals(

@@ -243,9 +243,8 @@ private func writeSyntheticPNG(to url: URL, width: Int, height: Int) throws {
   defer { try? FileManager.default.removeItem(at: root) }
 
   let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: InMemoryVaultStorage(), demoMode: false)
-  store.requestDispatch(runtimeId: "local:codex", episodeId: "ep_linked")
-  #expect(store.pendingDispatch?.runtimeId == "local:codex")
-  #expect(store.pendingDispatch?.episodeId == "ep_linked")
+  store.requestDispatch(specId: "missing-spec", episodeId: "ep_linked")
+  #expect(store.pendingDispatch == nil)
 
   store.harness.harnessRuns = [
     HarnessRun(runId: "run_linked", owner: "owner", title: "Linked", goal: "g", state: .running, originStream: "episode", originRef: "ep_linked")

@@ -2,7 +2,12 @@ import { z } from 'zod'
 import { freshnessOf } from '../../capabilities.ts'
 import { buildFunnelView } from '../../derive/funnel.ts'
 import type { Ref } from '../../domain.ts'
-import { extractMemoryTrustTags, type MemoryCitation, type TrustTag } from '../../knowledge/trust.ts'
+import { NoteRefusedError } from '../../knowledge/assistant-notes.ts'
+import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
+import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
+import { inferMemorySensitivity } from '../../knowledge/memory/signals.ts'
+import { isSafeProfileField } from '../../knowledge/owner-profile.ts'
+import { extractMemoryTrustTags, isPrivateMemoryScope, type BrainKind, type MemoryCitation, type TrustTag } from '../../knowledge/trust.ts'
 import type { CreateDraftInput } from '../../outbound/gate.ts'
 import { OutboundError, type ProvenanceItem } from '../../outbound/intents.ts'
 import type { MemorySection } from '../../storage/owner-memory.ts'
@@ -18,6 +23,7 @@ import {
   isStreamAllowed,
   listObligationsSchema,
   manageMemorySchema,
+  toolMemory,
   resolveChiefReadCaller,
   scrubLegacyTierTokens,
   searchEventsSchema,
@@ -29,6 +35,23 @@ export {
   isSensitivityAllowed,
   isStreamAllowed,
   resolveChiefReadCaller,
+}
+
+type MemoryFields = {
+  project: string
+  key: string
+  value: unknown
+  section?: MemorySection
+  sourceRef?: string
+  brain?: BrainKind
+  sensitivity?: SensitivityLevel
+}
+
+function workMemoryForUndo({ store, owner }: ChiefToolContext, id: string): MemoryFields | null {
+  if (!store.ownerMemory.isOwnerMemoryWritesRetired()) return store.ownerMemory.getMemory(owner, id)
+  if (!id.startsWith('clm_')) return null
+  const claim = store.claims.getClaim(owner, id)
+  return claim && { ...claim, project: claim.subjectId, key: claim.qualifier || claim.predicate }
 }
 
 export function createDeskChiefTools(): readonly McpShapeTool[] {
@@ -273,17 +296,25 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
 
   const manageMemory: McpShapeTool<z.infer<typeof manageMemorySchema>> = {
     name: 'manage_memory',
-    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；来自外部消息的推断一律进入待确认学习队列，绝不直接改写规则。',
+    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。',
     inputSchema: manageMemorySchema,
     readOnly: false,
     execute(input, ctx) {
+      const access = toolMemory(ctx)
+      if (!access) return { ok: false, blocked: true }
       const at = ctx.clock.now().getTime()
+      const memory = ctx.store.ownerMemory
+      const scope = { caller: access.caller, maxSensitivity: access.maxSens, project: access.projectSlug }
+      const allowed = (row: MemoryFields, maxSensitivity: SensitivityLevel = access.maxSens) => {
+        if (maxSensitivity === 'l4') return true
+        const sensitivity = row.brain === 'private' || isPrivateMemoryScope(row.project) ? 'l4' : inferMemorySensitivity(row)
+        return isMemoryRecordAllowed({ ...row, sourceRef: row.sourceRef ?? '', sensitivity }, { ...ctx, maxSensitivity })
+      }
+      const canChange = (row: MemoryFields) => (!scope.project || row.project === scope.project) && allowed(row)
       if (input.action === 'list') {
-        const allItems = ctx.store.ownerMemory.listMemory(ctx.owner, {
-          section: input.section as MemorySection | undefined,
-          project: input.project,
-        })
-        const items = allItems.filter(rec => isMemoryRecordAllowed(rec, ctx))
+        const items = memory.listMemory(ctx.owner, {
+          ...scope, section: input.section, project: scope.project ?? input.project,
+        }).filter(rec => allowed(rec))
         for (const rec of items) {
           const trustTag: TrustTag = rec.sourceRef.startsWith('dream:')
             ? 'agent_dreamed'
@@ -292,36 +323,54 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
               : 'owner_verified'
           ctx.onMemoryCitation?.({
             trustTag,
-            sensitivity: isMemoryRecordAllowed(rec, { ...ctx, maxSensitivity: 'normal' }) ? 'normal' : 'l4',
+            sensitivity: allowed(rec, 'normal') ? 'normal' : 'l4',
             slug: `${rec.section}/${rec.project}/${rec.key}`,
             sourceRef: rec.sourceRef,
           })
         }
-        return { items, pendingLearnings: ctx.store.ownerMemory.listLearnings(ctx.owner, 'pending').length }
+        return { items }
       }
       if (input.action === 'undo') {
         if (ctx.origin !== 'owner_local') return { ok: false, error: '只有本人本地会话可直接撤销记忆' }
         if (!input.memoryId) return { ok: false, error: 'undo 需要提供 memoryId' }
-        const undone = ctx.store.ownerMemory.undoMemory(ctx.owner, input.memoryId, at)
+        if (scope.maxSensitivity !== 'l4' || scope.project) {
+          const current = workMemoryForUndo(ctx, input.memoryId)
+          if (!current || !canChange(current)) return { ok: false, blocked: true }
+        }
+        const undone = memory.undoMemory(ctx.owner, input.memoryId, at)
         return undone ? { ok: true, record: undone } : { ok: false, error: '未找到该记忆条目' }
       }
-      if (!input.section || !input.key || !input.value) {
+      const { section, key, value } = input
+      if (!section || !key || !value) {
         return { ok: false, error: 'write 需要提供 section、key 和 value' }
       }
-      const res = ctx.store.ownerMemory.writeMemory({
-        owner: ctx.owner,
-        section: input.section,
-        project: input.project ?? 'global',
-        key: input.key,
-        value: input.value,
-        reason: input.reason,
-        sourceRef: input.sourceRef ?? (ctx.origin === 'agent_inferred' ? 'agent:inferred' : undefined),
-        origin: ctx.origin,
-        at,
-      })
-      return res.applied
-        ? { ok: true, mode: 'applied_direct', record: res.record }
-        : { ok: true, mode: 'queued_for_review', proposal: res.proposal }
+      const project = input.project ?? 'global'
+      if (ctx.origin !== 'owner_local') {
+        // Not the owner: the write is the session's assistant's own note, read only by its later runs.
+        const specId = access.focus?.specId
+        if (!specId || !ctx.memoryRouter?.writeNote || section === 'user' || section === 'soul') return { ok: false, blocked: true }
+        if (scope.project && project !== scope.project) return { ok: false, blocked: true }
+        try {
+          const note = ctx.memoryRouter.writeNote({
+            owner: ctx.owner, specId, writerClearance: access.maxSens, section, project, key, value, at,
+          })
+          return { ok: true, mode: 'assistant_note', note: { specId, ...note } }
+        } catch (error) {
+          if (error instanceof NoteRefusedError || error instanceof MemfsPreCommitError || error instanceof DocumentConversionError) {
+            return { ok: false, blocked: true }
+          }
+          throw error
+        }
+      }
+      const record = {
+        owner: ctx.owner, section, project, key, value,
+        reason: input.reason, sourceRef: input.sourceRef, origin: ctx.origin, at,
+      }
+      if (!canChange(record)) return { ok: false, blocked: true }
+      if ((section === 'user' || section === 'soul') && !isSafeProfileField(project, key, value)) {
+        return { ok: false, blocked: true }
+      }
+      return { ok: true, mode: 'applied_direct', record: memory.writeMemory(record).record }
     },
   }
 

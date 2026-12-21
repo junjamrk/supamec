@@ -26,7 +26,8 @@
     "web:typecheck": "tsc -p clients/supamec-web",
     "api:contract": "node scripts/api-contract/main.ts",
     "api:check": "node scripts/api-contract/main.ts --check && tsc -p clients/web-sdk",
-    "typecheck": "npm run core:typecheck && npm run web:typecheck && npm run api:check",
+    "session:resources": "node scripts/session-model/mac-resources.mjs",
+    "typecheck": "npm run core:typecheck && npm run web:typecheck && npm run api:check && npm run session:resources -- --check",
     "start": "npm run core:start",
     "test": "npm run test:all",
     "test:all": "npm run typecheck && npm run core:test && npm run app:test",
@@ -47,7 +48,6 @@
     "@slack/web-api": "^8.8.0",
     "ai": "^7.0.186",
     "ajv": "^8.20.0",
-    "telegram": "^2.26.22",
     "web-tree-sitter": "^0.27.2",
     "yaml": "^2.7.0",
     "zod": "^3.24.2",
@@ -56,5 +56,13 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.8.2"
+  },
+  "peerDependencies": {
+    "@mtcute/node": "^0.32.9"
+  },
+  "peerDependenciesMeta": {
+    "@mtcute/node": {
+      "optional": true
+    }
   }
 }

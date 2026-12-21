@@ -8,6 +8,7 @@ import { segmentForCjkFts } from '../cjk-fts.ts'
 import { ClaimsStore, type LearningSignalRecord } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind, SensitivityLevel } from '../trust.ts'
+import type { NightlyScope } from '../nightly-scope.ts'
 import {
   EXPEL_INITIAL_SCORE,
   OWNER_LOCKED_END_RE,
@@ -377,6 +378,7 @@ export function collectReflectorInputs(opts: {
   owner: string
   brain: BrainKind
   streamSensitivity?: (stream: string) => SensitivityLevel
+  scope?: NightlyScope
   limit?: number
 }): ReflectorInputBundle {
   const isPrivate = opts.brain === 'private'
@@ -389,7 +391,8 @@ export function collectReflectorInputs(opts: {
     brain: opts.brain,
     unprocessedOnly: true,
     limit: cap,
-  }).filter(sig => isPrivate || sig.sensitivity !== 'l4')
+  }).filter(sig => (!opts.scope || opts.scope.signal(sig)) &&
+    (isPrivate || (sig.sensitivity !== 'l4' && (!sig.scopeKey || opts.streamSensitivity?.(sig.scopeKey) !== 'l4'))))
 
   const learningSignals: LearningSignalRecord[] = [...primarySignals]
   if (isPrivate) {
@@ -401,6 +404,7 @@ export function collectReflectorInputs(opts: {
       limit: cap,
     }).filter(sig =>
       !seenIds.has(sig.signalId)
+      && (!opts.scope || opts.scope.signal(sig))
       && sig.sensitivity !== 'l4'
       && PRIVATE_SYSTEM_SIGNAL_KINDS.has(sig.kind),
     )
@@ -423,6 +427,7 @@ export function collectReflectorInputs(opts: {
       `).all(cap) as Array<Record<string, unknown>>
       for (const r of eventRows) {
         const stream = String(r.stream)
+        if (opts.scope && !opts.scope.reference(String(r.id))) continue
         const sens = opts.streamSensitivity ? opts.streamSensitivity(stream) : 'normal'
         if (!isPrivate && sens === 'l4') continue
         const rawText = String(r.plain_text ?? '')
@@ -448,7 +453,9 @@ export function collectReflectorInputs(opts: {
     try {
       const ledger = opts.store.ledger(new Date(0).toISOString())
       for (const ob of [...ledger.pending_me, ...ledger.waiting_other].slice(0, 25)) {
-        if (!isPrivate && detectL4OrSecretLeak(ob.conclusion).leaked) continue
+        if (opts.scope && !ob.streams.every(opts.scope.reference)) continue
+        if (!isPrivate && (detectL4OrSecretLeak(ob.conclusion).leaked ||
+            ob.streams.some(stream => opts.streamSensitivity?.(stream) === 'l4'))) continue
         obligations.push({
           id: ob.id,
           state: ob.state,
@@ -504,6 +511,7 @@ export function collectReflectorInputs(opts: {
         LIMIT 10
       `).all(opts.owner) as Array<Record<string, unknown>>
       for (const rr of runRows) {
+        if (opts.scope && !opts.scope.trajectory(String(rr.run_id))) continue
         const title = String(rr.title ?? '')
         const goal = String(rr.goal ?? '')
         if (!isPrivate && detectL4OrSecretLeak(`${title}\n${goal}`).leaked) continue
@@ -525,6 +533,7 @@ export function collectReflectorInputs(opts: {
   const ignoreRules: ReflectorInputBundle['ignoreRules'] = []
   try {
     for (const r of opts.store.personal.rules.list(opts.owner).slice(0, 25)) {
+      if (opts.scope && !opts.scope.reference(r.project)) continue
       if (!isPrivate && detectL4OrSecretLeak(r.description).leaked) continue
       ignoreRules.push({
         id: r.id,
@@ -550,7 +559,7 @@ export function collectReflectorInputs(opts: {
       return opts.streamSensitivity(m.sourceRef) === 'normal'
     }
     return true
-  }).slice(0, 40).map(m => ({
+  }).slice(0, 40).filter(m => !opts.scope || [m.project, m.sourceRef].every(opts.scope.reference)).map(m => ({
     section: m.section,
     project: m.project,
     key: m.key,
@@ -564,7 +573,8 @@ export function collectReflectorInputs(opts: {
     if (!opts.streamSensitivity || opts.streamSensitivity(c.stream) !== 'normal') return false
     const combined = `${c.project}\0${c.title}\0${c.quote}\0${c.reason}`
     return !/\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) && !detectL4OrSecretLeak(combined).leaked
-  }).slice(0, 25).map(c => ({
+  }).slice(0, 25).filter(c => !opts.scope ||
+    [c.stream, c.sender, c.anchor, ...c.evidence.map(e => e.ref)].every(opts.scope.reference)).map(c => ({
     title: c.title.slice(0, 160),
     sourceKind: c.sourceKind,
     project: c.project,

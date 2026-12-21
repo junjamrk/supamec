@@ -3,20 +3,23 @@ import type {
   ChatModelPort,
   ChatTurnRequest,
   ChatTurnResponse,
-  ChatTurnUsage,
   ModelPort,
   ModelRequest,
   StreamChunk,
 } from '../ports.ts'
-import { ModelFailure } from './structured.ts'
+import { ModelFailure, ModelPolicyViolationError } from './structured.ts'
 import { captureCompatCase } from './compat/cases.ts'
-import { RouterBudgetPool, RouterBudgetTracker } from './router/budget.ts'
+import { hasProviderSecret } from './credentials.ts'
+import { budgetSnapshot, type ModelBudgetSnapshot } from './router/budget.ts'
+import { usageContextFor } from './router/accounting.ts'
+import { providerPricing } from './router/pricing.ts'
+import type { UsageContext, UsageLedger } from './usage.ts'
 import {
   DEFAULT_ANTHROPIC_BASE_URL,
   DEFAULT_OLLAMA_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENROUTER_BASE_URL,
-  defaultStateDir,
+  environmentKeyFor,
   isLoopbackUrl,
   isSafeLoopbackOrHttps,
   loadProvidersStore,
@@ -30,24 +33,22 @@ import {
   generateStructuredWithRouter,
   type RouterExecutionContext,
 } from './router/http-transport.ts'
+import { resolveSdkModelForRouter } from './router/sdk-transport.ts'
 import {
-  buildRegistryForRouter,
-  resolveSdkModelForRouter,
-} from './router/sdk-transport.ts'
-import {
+  budgetLimits,
   type BudgetLimits,
+  customProviderConfigSchema,
   type CustomProviderConfig,
   type LanguageModelV4Like,
   LOGICAL_MODEL_ROLES,
   type LogicalRole,
   ModelBudgetError,
-  type ModelBudgetSnapshot,
-  ModelPolicyViolationError,
   type ModelPresetConfig,
   type ModelPricing,
   type ModelRouterOptions,
   type NormalizedProvider,
   type ProviderDriverKind,
+  providerCommandAuthSchema,
   providersStoreSchema,
   type ProvidersStoreSnapshot,
   type ProviderV4Like,
@@ -58,15 +59,15 @@ import {
 } from './router/types.ts'
 
 export {
-  RouterBudgetPool,
+  customProviderConfigSchema,
   loadProvidersStore,
   LOGICAL_MODEL_ROLES,
   ModelBudgetError,
   ModelPolicyViolationError,
   pickRoleModel,
+  providerCommandAuthSchema,
   providersStoreSchema,
   resolveModelSlug,
-  RouterBudgetTracker,
   type BudgetLimits,
   type CustomProviderConfig,
   type LanguageModelV4Like,
@@ -86,8 +87,8 @@ export {
 
 /**
  * Templates for well-known providers. Each one becomes usable once the user supplies
- * its key (or, for the local server, runs it). Only loopback endpoints are trusted
- * with L4 data unless the user marks a provider `firstParty` in providers.json.
+ * its key (or, for the local server, runs it). A managed provider cannot promote
+ * a remote endpoint to first-party by setting a flag in providers.json.
  */
 const BUILTIN_PROVIDERS: readonly NormalizedProvider[] = [
   {
@@ -128,7 +129,6 @@ export class ModelRouter implements ChatModelPort {
   private readonly now: () => number
   private readonly providers = new Map<string, NormalizedProvider>()
   private readonly sdkProviders = new Map<string, { provider: ProviderV4Like, firstParty: boolean }>()
-  private readonly budgetTracker: RouterBudgetTracker
   private readonly budgetLimits: BudgetLimits
   private activeProviderId: string
 
@@ -140,34 +140,14 @@ export class ModelRouter implements ChatModelPort {
     this.sleep = options.sleep ?? delay
     this.now = options.now ?? (() => Date.now())
 
-    this.budgetLimits = {
-      maxCalls: options.maxDailyCalls ?? 2_000,
-      maxTokens: options.maxDailyTokens ?? 8_000_000,
-      maxCostUsd: options.maxDailyCostUsd ?? Infinity,
-      maxRunTokens: options.maxRunTokens ?? Infinity,
-      maxRunCostUsd: options.maxRunCostUsd ?? Infinity,
-    }
-    const shouldAutoShare =
-      options.shareDailyBudget === true
-      || (options.shareDailyBudget !== false
-        && options.transport === undefined
-        && options.now === undefined
-        && (this.role === 'triage' || this.role === 'chief'))
-    const budgetOptions = { ...this.budgetLimits, now: this.now }
-    const scope = options.budgetScope || (shouldAutoShare
-      ? `models:${options.stateDir ?? defaultStateDir()}`
-      : undefined)
-    this.budgetTracker = options.budgetTracker
-      ?? (scope && options.budgetPool
-        ? options.budgetPool.get(scope, budgetOptions)
-        : new RouterBudgetTracker(budgetOptions))
+    this.budgetLimits = budgetLimits.parse(options)
 
     this.model = ''
     this.firstParty = false
     this.activeProviderId = BUILTIN_PROVIDERS[0]!.id
     const routerRef = this
     this.structured = {
-      model: '',
+      get model() { return routerRef.model },
       async generate<T>(req: ModelRequest<T>): Promise<T> {
         const out = await routerRef.generateStructured(req)
         const captureDir = routerRef.options.compatCaptureDir
@@ -189,10 +169,9 @@ export class ModelRouter implements ChatModelPort {
       now: this.now,
       providers: this.providers,
       sdkProviders: this.sdkProviders,
-      budgetTracker: this.budgetTracker,
+      requireUsage: () => this.requireUsage(),
       budgetLimits: this.budgetLimits,
       isRouteFirstParty: (providerId, modelId) => this.isRouteFirstParty(providerId, modelId),
-      computeCostUsd: (providerId, modelId, usage) => this.computeCostUsd(providerId, modelId, usage),
       resolveRouteChain: (explicitModel, sensitivity, roleOverride) =>
         this.resolveRouteChain(explicitModel, sensitivity, roleOverride),
       assertFirstPartyGate: (route, sensitivity) => this.assertFirstPartyGate(route, sensitivity),
@@ -202,8 +181,7 @@ export class ModelRouter implements ChatModelPort {
   private initProviders(): void {
     this.providers.clear()
     for (const builtin of BUILTIN_PROVIDERS) {
-      const apiKey = this.options.secretFor?.(builtin.id)?.trim()
-      this.providers.set(builtin.id, { ...builtin, models: [], ...(apiKey ? { apiKey } : {}) })
+      this.providers.set(builtin.id, { ...builtin, models: [] })
     }
     const configured = [
       ...(this.store?.customProviders ?? []),
@@ -215,7 +193,6 @@ export class ModelRouter implements ChatModelPort {
     const defaultRoute = this.resolveRouteChain(undefined, 'normal')[0]
     this.model = defaultRoute?.model ?? ''
     this.firstParty = defaultRoute?.firstParty ?? false
-    ;(this.structured as { model: string }).model = this.model
   }
 
   /**
@@ -232,27 +209,33 @@ export class ModelRouter implements ChatModelPort {
       .map(cfg => cfg.id.trim().toLowerCase())
       .find(id => this.providers.has(id))
     if (firstConfigured) return firstConfigured
-    const keyed = BUILTIN_PROVIDERS.find(p => this.providers.get(p.id)?.apiKey || (p.envKey && process.env[p.envKey]?.trim()))
-    return keyed?.id ?? BUILTIN_PROVIDERS[0]!.id
+    const available = [...this.providers.values()]
+    return available.find(p => hasProviderSecret(p, this.options))?.id ?? available[0]?.id ?? ''
   }
 
   reloadProviders() {
-    this.store = this.options.providersStore ?? loadProvidersStore(this.options.stateDir)
+    this.store = this.options.stateDir ? loadProvidersStore(this.options.stateDir)
+      : this.options.providersStore ?? loadProvidersStore()
+    this.sdkProviders.clear()
     this.initProviders()
     return { activeProviderId: this.activeProviderId, model: this.model, firstParty: this.firstParty, providers: this.getProviderStatuses() }
   }
 
-  /** True when the default route leaves the machine, so a key must exist before calling it. */
+  /** Check the actual role target, including local servers that require an explicit key. */
   needsCredentials(): boolean {
-    const active = this.providers.get(this.activeProviderId)
-    return !active || !isLoopbackUrl(active.baseUrl)
+    const route = this.resolveRouteChain()[0]
+    if (!route) return true
+    if (route.kind === 'sdk') return false
+    const active = this.providers.get(route.providerId)
+    if (!active) return true
+    return (!!active.authCommand || !isLoopbackUrl(active.baseUrl)) && !hasProviderSecret(active, this.options)
   }
 
-  getProviderStatuses() {
+  getProviderStatuses(includeNames = false) {
     return [...this.providers.values()].map((p) => ({
-      id: p.id, kind: p.kind, enabled: p.enabled, baseUrl: p.baseUrl, wireApi: p.wireApi,
+      id: p.id, ...(includeNames && p.name && { name: p.name }), kind: p.kind, enabled: p.enabled, baseUrl: p.baseUrl, wireApi: p.wireApi,
       defaultModel: p.defaultModel ?? null, models: [...p.models], firstParty: p.firstParty,
-      hasAuth: Boolean(p.apiKey || p.envKey || p.authCommand),
+      hasAuth: hasProviderSecret(p, this.options),
     }))
   }
 
@@ -260,7 +243,10 @@ export class ModelRouter implements ChatModelPort {
     return this.resolveRouteChain(undefined, sensitivity, role)
   }
 
-  registerProvider(cfg: CustomProviderConfig): void {
+  registerProvider(input: CustomProviderConfig): void {
+    const parsed = customProviderConfigSchema.safeParse(input)
+    if (!parsed.success) throw new ModelFailure('route')
+    const cfg = parsed.data
     const id = cfg.id.trim().toLowerCase()
     if (!id) return
     if (cfg.enabled === false) {
@@ -271,7 +257,9 @@ export class ModelRouter implements ChatModelPort {
     const kind: ProviderDriverKind = cfg.kind === 'custom-responses'
       ? 'openai'
       : cfg.kind ?? existing?.kind ?? 'openai-compatible'
-    const normalizedBase = normalizeBaseUrl(cfg.baseUrl ?? existing?.baseUrl ?? defaultBaseUrl(kind))
+    const normalizedBase = normalizeBaseUrl(cfg.baseUrl ?? existing?.baseUrl ?? defaultBaseUrl(kind), cfg.revision)
+    const envKey = environmentKeyFor(id, normalizedBase)
+    if (cfg.envKey && cfg.envKey !== envKey) throw new ModelFailure('route')
     if (!isSafeLoopbackOrHttps(normalizedBase)) {
       throw new ModelFailure('route')
     }
@@ -287,28 +275,20 @@ export class ModelRouter implements ChatModelPort {
       if (mId && !models.includes(mId)) models.push(mId)
     }
 
-    const pricing: ModelPricing | undefined =
-      cfg.costPerMillionInputTokens !== undefined || cfg.costPerMillionOutputTokens !== undefined
-        ? {
-            inputPerMillionUsd: cfg.costPerMillionInputTokens ?? 0,
-            outputPerMillionUsd: cfg.costPerMillionOutputTokens ?? 0,
-          }
-        : undefined
-
     this.providers.set(id, {
       id,
+      name: cfg.name?.trim() || existing?.name,
       kind,
       enabled: true,
       baseUrl: normalizedBase,
       wireApi,
-      envKey: cfg.envKey ?? existing?.envKey,
-      apiKey: cfg.apiKey ?? existing?.apiKey,
-      authCommand: cfg.authCommand ?? existing?.authCommand,
-      httpHeaders: { ...(existing?.httpHeaders ?? {}), ...(cfg.httpHeaders ?? {}) },
+      envKey: cfg.authCommand ? undefined : envKey,
+      authCommand: cfg.authCommand,
+      httpHeaders: cfg.httpHeaders,
       defaultModel: cfg.defaultModel ?? existing?.defaultModel,
       models: models.length > 0 ? models : (existing?.models ?? []),
-      firstParty: cfg.firstParty ?? isLoopbackUrl(normalizedBase),
-      pricing: pricing ?? existing?.pricing,
+      firstParty: isLoopbackUrl(normalizedBase) && cfg.firstParty !== false,
+      pricing: providerPricing(cfg),
     })
   }
 
@@ -322,8 +302,14 @@ export class ModelRouter implements ChatModelPort {
     return [...new Set([...this.providers.keys(), ...this.sdkProviders.keys()])]
   }
 
-  budget(runId?: string): ModelBudgetSnapshot {
-    return this.budgetTracker.snapshot(runId, this.budgetLimits)
+  requireUsage(): UsageLedger {
+    const usage = this.options.getUsage?.()
+    if (!usage) throw new ModelFailure('route')
+    return usage
+  }
+
+  budget(runId = 'default', origin: UsageContext['origin'] = usageContextFor(this, {}).origin): ModelBudgetSnapshot {
+    return budgetSnapshot(this.requireUsage(), runId, origin)
   }
 
   private isRouteFirstParty(providerId: string, modelId: string): boolean {
@@ -416,8 +402,8 @@ export class ModelRouter implements ChatModelPort {
     roleOverride?: LogicalRole,
   ): ResolvedRouteCandidate[] {
     const activeRole = roleOverride ?? this.role
-    const roleBindings = { ...(this.store?.roleBindings ?? {}), ...(this.options.roleBindings ?? {}) }
-    const roleOverrides = { ...(this.store?.roleOverrides ?? {}), ...(this.options.roleOverrides ?? {}) }
+    const roleBindings = { ...(this.options.roleBindings ?? {}), ...(this.store?.roleBindings ?? {}) }
+    const roleOverrides = { ...(this.options.roleOverrides ?? {}), ...(this.store?.roleOverrides ?? {}) }
     const globalFallbacks = [
       ...(this.options.fallbacks ?? []),
       ...(this.store?.fallbacks ?? []),
@@ -426,7 +412,7 @@ export class ModelRouter implements ChatModelPort {
     const targets: RoleRouteTarget[] = []
     if (explicitModel?.trim()) {
       targets.push(this.resolveExplicitTarget(explicitModel))
-    } else if (this.options.model?.trim()) {
+    } else if (this.options.model?.trim() && !roleBindings[activeRole]?.primary) {
       targets.push(this.resolveExplicitTarget(this.options.model))
     } else {
       const binding = roleBindings[activeRole]
@@ -465,11 +451,6 @@ export class ModelRouter implements ChatModelPort {
     return sensitivity === 'normal' ? deduped : deduped.filter(c => c.firstParty)
   }
 
-  /** Builds a Vercel AI SDK `ProviderRegistry` wrapping built-in + custom + SDK providers. */
-  buildRegistry() {
-    return buildRegistryForRouter(this.executionContext)
-  }
-
   /** Resolves a budget- & telemetry-wrapped Vercel AI SDK `LanguageModelV4`. */
   resolveSdkModel(
     providerId: string,
@@ -479,31 +460,15 @@ export class ModelRouter implements ChatModelPort {
     return resolveSdkModelForRouter(this.executionContext, providerId, modelId, opts)
   }
 
-  private computeCostUsd(providerId: string, modelId: string, usage: ChatTurnUsage): number {
-    const pricing =
-      this.options.modelPricing?.[modelId]
-      ?? this.options.modelPricing?.[`${providerId}:${modelId}`]
-      ?? this.providers.get(providerId)?.pricing
-      ?? this.options.defaultPricing
-    if (!pricing) return 0
-    const nonCachedIn = Math.max(0, usage.inputTokens - usage.cachedInputTokens)
-    const cachedRate = pricing.cachedInputPerMillionUsd ?? pricing.inputPerMillionUsd
-    return (
-      (nonCachedIn * pricing.inputPerMillionUsd)
-      + (usage.cachedInputTokens * cachedRate)
-      + (usage.outputTokens * pricing.outputPerMillionUsd)
-    ) / 1_000_000
-  }
-
   generateStructured<T>(req: ModelRequest<T> & { runId?: string }): Promise<T> {
     return generateStructuredWithRouter(this.executionContext, req)
   }
 
-  turn(request: ChatTurnRequest): Promise<ChatTurnResponse> {
+  turn(request: ChatTurnRequest & { runId?: string }): Promise<ChatTurnResponse> {
     return executeTurnWithRouter(this.executionContext, request)
   }
 
-  streamTurn(request: ChatTurnRequest): AsyncIterable<StreamChunk> {
+  streamTurn(request: ChatTurnRequest & { runId?: string }): AsyncIterable<StreamChunk> {
     return executeStreamTurnWithRouter(this.executionContext, request)
   }
 }

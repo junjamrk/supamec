@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,6 +7,7 @@ import { describe, it } from 'node:test'
 import { classifyChiefIntent } from '../chief/intent-router.ts'
 import { computeSwarmFanoutTimeoutBudget } from '../chief/stages/loop-execution.ts'
 import { SystemClock } from '../clock.ts'
+import { AttentionEngine } from '../proactivity/attention.ts'
 import { createEngine } from '../main.ts'
 import {
   formatVerifierToolTrace,
@@ -13,6 +15,7 @@ import {
 } from '../harness/dag-auto-verifier.ts'
 import {
   analyzeDraftEditDiff,
+  distillSemanticStyleFromCorrectionAsync,
   learnStyleFromCorrection,
 } from '../knowledge/curator/style-learner.ts'
 import { EvolutionService } from '../knowledge/evolution/index.ts'
@@ -179,32 +182,26 @@ describe('V5 SOTA Deep Optimizations (SuperAgent, Continuous Perception, Self-Ev
     // 4b. Structural BLUF + explicit deadline + tentative-question removal IS extracted & projected to work-brain
     const structOrig = '接口联调目前已经跑通了，我们看看是不是先推进灰度比较好吗？'
     const structEdit = '结论：接口联调已跑通，请 @zhangsan 于截止 18:00 前推进灰度发布。'
-    const structRes1 = learnStyleFromCorrection({
-      owner: 'owner',
-      kind: 'draft_edited',
-      originalText: structOrig,
-      editedText: structEdit,
-      memfs: router.memfs,
+    const { signalId } = store.claims.recordLearningSignal({
+      owner: 'owner', kind: 'draft_edited', payload: { originalText: structOrig, editedText: structEdit },
+    })
+    const models = voiceStyleFixture(store, { principles: [
+      'Lead with the bottom-line conclusion first (BLUF)', 'State an explicit deadline for each action',
+    ] })
+    const distill = () => distillSemanticStyleFromCorrectionAsync({
+      store, signalId, readingModels: models, owner: 'owner', kind: 'draft_edited',
+      originalText: structOrig, editedText: structEdit, memfs: router.memfs,
       attributionLedger: router.attribution,
       citedSources: [{ brain: 'work', sourceKind: 'page', sourceId: 'work:guide/release' }],
       nowMs: 1_700_000_010_000,
     })
+    const [structRes1, structRes2] = await Promise.all([distill(), distill()])
     assert.equal(structRes1.updated, true)
     assert.ok((structRes1.publicRulesAdded?.length ?? 0) >= 2)
     const workPlaybook = router.memfs.readFile('work', 'system/style-playbook.md') ?? ''
     assert.ok(workPlaybook.includes('BLUF'))
 
     // 4c. Duplicate callback firing within dedupe window is idempotent (does not double-penalize attribution)
-    const structRes2 = learnStyleFromCorrection({
-      owner: 'owner',
-      kind: 'draft_edited',
-      originalText: structOrig,
-      editedText: structEdit,
-      memfs: router.memfs,
-      attributionLedger: router.attribution,
-      citedSources: [{ brain: 'work', sourceKind: 'page', sourceId: 'work:guide/release' }],
-      nowMs: 1_700_000_010_500,
-    })
     assert.deepEqual(structRes2.rulesAdded, structRes1.rulesAdded)
     assert.equal(router.attribution.getReliability('owner', 'page', 'work:guide/release').totalLogged, 1)
   })
@@ -213,14 +210,19 @@ describe('V5 SOTA Deep Optimizations (SuperAgent, Continuous Perception, Self-Ev
     const dir = mkdtempSync(join(tmpdir(), 'v5-di-perception-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
+    const ledger = new Store(':memory:')
+    t.after(() => ledger.close())
+    const attention = new AttentionEngine(ledger.rawDb).evaluate({
+      owner: 'owner', intent: 'decision', category: 'dm_urgent', isBoss: true, presence: { canNotify: true },
+    })
     let notifiedBrand = ''
     const dispatcher = new ProactiveDecisionDispatcher({
       macosNotifications: true,
       notifier: (title) => { notifiedBrand = title },
     })
     dispatcher.handle(
-      { action: 'notify_now', reason: 'P0 urgent', level: 2, burstCount: 1, mergedRefs: ['ref:1'] },
-      { kind: 'candidate', ref: 'ref:1', title: 'Urgent Alert' },
+      { action: 'notify_now', attention, reason: 'P0 urgent', level: 2, burstCount: 1, mergedRefs: ['ref:1'] },
+      { kind: 'candidate', alert: 'waiting', ref: 'ref:1', title: 'Urgent Alert' },
     )
     assert.equal(notifiedBrand, 'SupaMec')
 

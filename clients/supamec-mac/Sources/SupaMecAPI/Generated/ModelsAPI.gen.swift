@@ -2,15 +2,123 @@
 import Foundation
 
 extension CoreAPI {
+  /// Save a provider and store its optional write-only credential in Keychain.
+  /// `POST /api/models/connections`
+  public static func addConnection(_ body: AddConnectionBody) -> CoreRequest<AddConnectionResponse> {
+    CoreRequest(method: .post, path: ["api", "models", "connections"], body: body)
+  }
+
+  /// Set the thinking, reading or shadow source. Reading constitutes trust for ordinary conversations.
+  /// `PUT /api/models/connections/uses`
+  public static func assignConnection(_ body: AssignConnectionBody) -> CoreRequest<AssignConnectionResponse> {
+    CoreRequest(method: .put, path: ["api", "models", "connections", "uses"], body: body)
+  }
+
+  /// Provider presets without model defaults.
+  /// `GET /api/models/connections/catalog`
+  public static func connectionCatalog() -> CoreRequest<ConnectionCatalogResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "connections", "catalog"])
+  }
+
+  /// Reading level, cadence and recent results for each source conversation.
+  /// `GET /api/models/reading/depth`
+  public static func getReadingDepth() -> CoreRequest<GetReadingDepthResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "reading", "depth"])
+  }
+
+  /// Estimate daily reading before connecting a source and follow the separate archive queue.
+  /// `GET /api/models/reading/history`
+  public static func getReadingHistory() -> CoreRequest<GetReadingHistoryResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "reading", "history"])
+  }
+
+  /// Show reserved and settled usage, current reading depth and pending work.
+  /// `GET /api/models/reading/limits`
+  public static func getReadingLimits() -> CoreRequest<GetReadingLimitsResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "reading", "limits"])
+  }
+
+  /// Review paired decisions and current responsibility for each question.
+  /// `GET /api/models/reading/quality`
+  public static func getReadingQuality() -> CoreRequest<GetReadingQualityResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "reading", "quality"])
+  }
+
+  /// Reading results and usage by source, with owner-initiated usage shown separately.
+  /// `GET /api/models/reading/receipts`
+  public static func getReadingReceipts(days: String? = nil, stage: String? = nil, model: String? = nil) -> CoreRequest<GetReadingReceiptsResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "reading", "receipts"], query: CoreAPI.query(["days": days, "stage": stage, "model": model]))
+  }
+
+  /// Infer the URL and protocol, optionally fetch the model list without inference.
+  /// `POST /api/models/connections/inspect`
+  public static func inspectConnection(_ body: InspectConnectionBody) -> CoreRequest<InspectConnectionResponse> {
+    CoreRequest(method: .post, path: ["api", "models", "connections", "inspect"], body: body)
+  }
+
+  /// Owner connections and selected sources. No probes or credentials.
+  /// `GET /api/models/connections`
+  public static func listConnections() -> CoreRequest<AssignConnectionResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "connections"])
+  }
+
   /// Configured model providers and the model each logical role resolves to.
   /// `GET /api/models/providers`
   public static func listModelProviders() -> CoreRequest<ListModelProvidersResponse> {
     CoreRequest(method: .get, path: ["api", "models", "providers"])
   }
 
+  /// Model attempts, measured or estimated tokens, and totals for the current owner.
+  /// `GET /api/models/usage`
+  public static func listModelUsage(days: String? = nil, model: String? = nil, stage: String? = nil, before: String? = nil, limit: String? = nil) -> CoreRequest<ListModelUsageResponse> {
+    CoreRequest(method: .get, path: ["api", "models", "usage"], query: CoreAPI.query(["days": days, "model": model, "stage": stage, "before": before, "limit": limit]))
+  }
+
+  /// Run one paid batch of the bilingual benchmark. Resume at the returned offset.
+  /// `POST /api/models/reading/measure`
+  public static func measureReader(_ body: MeasureReaderBody) -> CoreRequest<MeasureReaderResponse> {
+    CoreRequest(method: .post, path: ["api", "models", "reading", "measure"], body: body)
+  }
+
+  /// Pin the reading level of an owner conversation. Null resumes automatic allocation.
+  /// `PATCH /api/models/reading/depth`
+  public static func pinReadingDepth(_ body: PinReadingDepthBody) -> CoreRequest<PinReadingDepthResponse> {
+    CoreRequest(method: .patch, path: ["api", "models", "reading", "depth"], body: body)
+  }
+
   /// Rereads providers.json in every model router. Owner token only.
   /// `POST /api/models/providers/reload`
   public static func reloadModelProviders() -> CoreRequest<ReloadModelProvidersResponse> {
     CoreRequest(method: .post, path: ["api", "models", "providers", "reload"])
+  }
+
+  /// Forget a provider, its credential and its assignments.
+  /// `DELETE /api/models/connections/{id}`
+  public static func removeConnection(id: String, revision: String) -> CoreRequest<AssignConnectionResponse> {
+    CoreRequest(method: .delete, path: ["api", "models", "connections", id], query: CoreAPI.query(["revision": revision]))
+  }
+
+  /// Replace a provider at a known revision. URL changes revoke credentials and trust.
+  /// `PUT /api/models/connections/{id}`
+  public static func replaceConnection(id: String, _ body: ReplaceConnectionBody) -> CoreRequest<AddConnectionResponse> {
+    CoreRequest(method: .put, path: ["api", "models", "connections", id], body: body)
+  }
+
+  /// Look for model servers on fixed loopback ports.
+  /// `POST /api/models/connections/local`
+  public static func scanLocalServices() -> CoreRequest<ScanLocalServicesResponse> {
+    CoreRequest(method: .post, path: ["api", "models", "connections", "local"])
+  }
+
+  /// Run a short paid test against a saved provider.
+  /// `POST /api/models/connections/test`
+  public static func testConnection(_ body: TestConnectionBody) -> CoreRequest<TestConnectionResponse> {
+    CoreRequest(method: .post, path: ["api", "models", "connections", "test"], body: body)
+  }
+
+  /// Change reading allowances or pause reading. Owner conversations are independent.
+  /// `PATCH /api/models/reading/limits`
+  public static func updateReadingLimits(_ body: UpdateReadingLimitsBody) -> CoreRequest<GetReadingLimitsResponse> {
+    CoreRequest(method: .patch, path: ["api", "models", "reading", "limits"], body: body)
   }
 }

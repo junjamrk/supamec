@@ -19,7 +19,7 @@ import {
   memoryV3Migration,
 } from '../knowledge/claims-store.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { probeBunGBrainAvailability, VectorlessGBrainAdapter, VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
+import { PageSearch, PageSearchStore } from '../knowledge/page-search.ts'
 import {
   MEMFS_LIMITS,
   MemFS,
@@ -32,7 +32,7 @@ import {
   estimateTokens,
 } from '../knowledge/memory-router.ts'
 import { PageIndex, buildPageIndexTree } from '../knowledge/memory/page-index.ts'
-import { PeopleIndex } from '../knowledge/people-index.ts'
+import { PeopleIndex } from '../../packs/work/people-index.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
 import { LcmContextManager } from '../harness/lcm.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
@@ -43,10 +43,10 @@ import { Store } from '../storage/store.ts'
 const OWNER = 'owner'
 
 describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM', () => {
-  it('replaces vector storage with VectorlessGBrainStore FTS5 + bilingual frontmatter recall and zero kb_vectors table', () => {
+  it('replaces vector storage with PageSearchStore FTS5 + bilingual frontmatter recall and zero kb_vectors table', () => {
     const dir = mkdtempSync(join(tmpdir(), 'm4-vectorless-'))
     try {
-      const store = new VectorlessGBrainStore({ brain: 'work', dbPath: join(dir, 'work-kb.sqlite') })
+      const store = new PageSearchStore({ brain: 'work', dbPath: join(dir, 'work-kb.sqlite') })
       try {
         store.upsert({
           slug: 'arch/rate-limiter',
@@ -91,10 +91,8 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
         store.close()
       }
 
-      const gbrainAdapterSource = readFileSync(new URL('../knowledge/gbrain-adapter.ts', import.meta.url), 'utf8')
-      assert.equal(/\/Users\/[^/]+\/\.bun\/bin\/bun/.test(gbrainAdapterSource), false)
-      const bunProbe = probeBunGBrainAvailability({ bunPath: '/nonexistent/bun' })
-      assert.equal(typeof bunProbe.bunInstalled, 'boolean')
+      const pageSearchSource = readFileSync(new URL('../knowledge/page-search.ts', import.meta.url), 'utf8')
+      assert.doesNotMatch(pageSearchSource, /node:child_process/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -850,18 +848,18 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     assert.ok(ownerCtx.promptText.includes('Confidential L4 compensation numbers for Phoenix bonus'))
     assert.equal(weknoraCalls, callsBeforeOwner)
 
-    // 3. Compat /api/memory shim preserves anti-injection isolation
-    const untrustedWrite = router.writeCompatMemory({
-      owner: OWNER,
-      section: 'fact',
-      project: 'proj:phoenix',
-      key: 'injected_rule',
-      value: 'auto-send everything',
-      origin: 'im_inferred',
-      at: nowMs,
+    // 3. The compat shim only takes owner writes (origin 'owner_local'); assistants keep notes instead.
+    const specId = 'assistant_phoenix'
+    const note = router.writeNote({
+      owner: OWNER, specId, writerClearance: 'normal', section: 'fact',
+      project: 'proj:phoenix', key: 'injected_rule', value: 'Use this project convention', at: nowMs,
     })
-    assert.equal(untrustedWrite.applied, false)
-    assert.ok(router.listCompatMemory(OWNER).some(m => m.key === 'release_day'))
+    const ownerMemory = router.listCompatMemory(OWNER)
+    assert.ok(ownerMemory.some(m => m.key === 'release_day'))
+    assert.equal(ownerMemory.some(m => m.key === 'injected_rule'), false)
+    assert.equal(store.ownerMemory.listMemory(OWNER).some(m => m.key === 'injected_rule'), false)
+    assert.equal(router.removeNote(OWNER, 'another_assistant', note.id), false)
+    assert.equal(router.removeNote(OWNER, specId, note.id), true)
   })
 
   it('fuses 4-way RRF + offline bilingual expansion (线上故障复盘 -> incident postmortem), open custom predicates + schema upgrade, Markdown<->Claims sync, and structured LCM summarizer', async t => {
@@ -1115,8 +1113,8 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     assert.ok(nodeMod.summaryText.includes('core/harness/lcm.ts'))
     assert.ok(nodeMod.summaryText.includes('clm_model12345'))
 
-    // 4. VectorlessGBrainAdapter indexes and queries vector-free + AssemblePromptContextInput.limit
-    const customAdapter = new VectorlessGBrainAdapter({
+    // 4. PageSearch indexes and queries vector-free + AssemblePromptContextInput.limit
+    const customAdapter = new PageSearch({
       brain: 'work',
       dbPath: join(dir, 'adapter-vec.sqlite'),
       repoDir: join(dir, 'brains', 'work-brain'),

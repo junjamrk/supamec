@@ -47,19 +47,24 @@ export function buildPersonalWorkerConfig(params: {
     clock,
   } = params
 
-  const fullProfileChatIntake = cfg.chatIntake && cfg.chatIntake.scopes.length > 0
-    ? {
-        model: triageModel,
-        scopes: cfg.chatIntake.scopes,
-        ...(cfg.chatIntake.idleFlushMs !== undefined ? { idleFlushMs: cfg.chatIntake.idleFlushMs } : {}),
-        ...(cfg.chatIntake.maxBatchSize !== undefined ? { maxBatchSize: cfg.chatIntake.maxBatchSize } : {}),
-      }
-    : undefined
+  const briefing = cfg.proactivity.briefingEnabled && cfg.proactivity.briefingTimes.length
+    ? assembled?.personalWorker.briefing ?? { timeZone: cfg.timeZone, times: cfg.proactivity.briefingTimes }
+    : { timeZone: cfg.timeZone, times: [] }
+
+  const fullProfileChatIntake = {
+    ...(options.triageModel ? { model: options.triageModel } : {}),
+    ...(cfg.chatIntake?.digestMs !== undefined ? { digestMs: cfg.chatIntake.digestMs } : {}),
+    ...(cfg.chatIntake?.idleFlushMs !== undefined ? { idleFlushMs: cfg.chatIntake.idleFlushMs } : {}),
+    ...(cfg.chatIntake?.maxBatchSize !== undefined ? { maxBatchSize: cfg.chatIntake.maxBatchSize } : {}),
+  }
 
   if (cfg.profile === 'minimal') {
     return {
       owner: cfg.owner,
+      reading: cfg.reading,
+      briefing,
       frontAppTracker,
+      ...(options.triageModel && { triageModel }),
       policy: {
         knowledgeEnabled: true,
         settings: () => ({ version: 'super-agent-v4-minimal', privateEnabled: true }),
@@ -80,11 +85,32 @@ export function buildPersonalWorkerConfig(params: {
     }
   }
 
+  const alertsEnabled = cfg.proactivity.macosNotifications ?? Boolean(options.liveCliMode)
+  const alerts: Pick<NonNullable<EngineOptions['personalWorker']>, 'proactivity' | 'onProactiveDecision'> = {
+    proactivity: {
+      timeZone: cfg.timeZone,
+      quietHours: cfg.proactivity.quietHours,
+      ...(cfg.proactivity.burstCooldownMs !== undefined ? { burstCooldownMs: cfg.proactivity.burstCooldownMs } : {}),
+      allowP0Breakthrough: cfg.proactivity.allowP0Breakthrough,
+      getFrontApp: () => frontAppTracker.current(),
+      ...assembled?.personalWorker.proactivity,
+      alertDelivery: alertsEnabled ? (options.notifier ? 'host' : 'native') : undefined,
+    },
+    onProactiveDecision: (decision, ctx) => {
+      assembled?.personalWorker.onProactiveDecision?.(decision, ctx)
+      proactiveDispatcher.handle(decision, { kind: ctx.kind, ref: ctx.ref, title: ctx.title, alert: ctx.alert }, clock.now().getTime())
+    },
+  }
+
   if (cfg.profile === 'personal' && assembled) {
     return {
       ...assembled.personalWorker,
+      reading: cfg.reading,
+      ...alerts,
+      briefing,
       frontAppTracker,
       triageModel: assembled.personalWorker.triageModel ?? triageModel,
+      chatIntake: assembled.personalWorker.chatIntake ?? fullProfileChatIntake,
       ...(options.cardRouter && assembled.personalWorker.cardRouter ? {
         cardRouter: {
           ...assembled.personalWorker.cardRouter,
@@ -96,17 +122,12 @@ export function buildPersonalWorkerConfig(params: {
 
   return {
     owner: cfg.owner,
+    reading: cfg.reading,
     frontAppTracker,
-    ...(assembled?.personalWorker.briefing
-      ? { briefing: assembled.personalWorker.briefing }
-      : cfg.proactivity.briefingEnabled && cfg.proactivity.briefingTimes.length > 0
-        ? { briefing: { timeZone: cfg.timeZone, times: cfg.proactivity.briefingTimes } }
-        : {}),
+    briefing,
     capabilities: syncCapabilities,
     triageModel,
-    ...((assembled?.personalWorker.chatIntake ?? fullProfileChatIntake)
-      ? { chatIntake: assembled?.personalWorker.chatIntake ?? fullProfileChatIntake }
-      : {}),
+    chatIntake: assembled?.personalWorker.chatIntake ?? fullProfileChatIntake,
     ...((assembled?.personalWorker.documents ?? cfg.documents)
       ? { documents: assembled?.personalWorker.documents ?? cfg.documents }
       : {}),
@@ -119,16 +140,7 @@ export function buildPersonalWorkerConfig(params: {
     ...((assembled?.personalWorker.cardBindings ?? cfg.cardBindings)
       ? { cardBindings: assembled?.personalWorker.cardBindings ?? cfg.cardBindings }
       : {}),
-    proactivity: {
-      timeZone: cfg.timeZone,
-      quietHours: cfg.proactivity.quietHours,
-      ...(cfg.proactivity.burstCooldownMs !== undefined ? { burstCooldownMs: cfg.proactivity.burstCooldownMs } : {}),
-      allowP0Breakthrough: cfg.proactivity.allowP0Breakthrough,
-      getFrontApp: () => frontAppTracker.current(),
-    },
-    onProactiveDecision: (decision, ctx) => {
-      proactiveDispatcher.handle(decision, { kind: ctx.kind, ref: ctx.ref, title: ctx.title }, clock.now().getTime())
-    },
+    ...alerts,
     policy: assembled?.personalWorker.policy ?? {
       knowledgeEnabled: true,
       settings: () => ({ version: 'super-agent-v4', privateEnabled: true }),

@@ -1,15 +1,27 @@
 {
-  "protocol": "supamec.app.v1",
+  "protocol": "supamec.scenario.v1",
   "id": "commitment-audit",
   "name": "个人承诺台账",
   "version": "1.1.0",
   "author": "SupaMec",
   "description": "从本地记录区分我承诺的事和我等别人的事，按版本去重、核对截止时间，另存通过核对的副本。",
-  "source": {
-    "protocol": "observation.v1",
-    "pollIntervalMs": 10000
+  "trust": "data",
+  "sources": {
+    "reads": [],
+    "brings": [],
+    "observation": {
+      "protocol": "observation.v1",
+      "pollIntervalMs": 10000
+    }
   },
-  "agents": [
+  "sessions": [
+    {
+      "kind": "app",
+      "unit": "per-installation",
+      "surface": "builtin:feed"
+    }
+  ],
+  "assistants": [
     {
       "id": "propose",
       "name": "整理承诺",
@@ -25,6 +37,12 @@
       "route": "review"
     }
   ],
+  "tools": {
+    "mcp": []
+  },
+  "actions": [],
+  "automations": [],
+  "skills": [],
   "workflow": {
     "capability": "commitment-audit",
     "transfer": true

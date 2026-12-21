@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { CsrPprGraph } from '../../perception/graph/csr-ppr.ts'
 import { initializeCsrScratch } from '../../storage/migrations/perception-schema.ts'
-import type { IndexedPersonEntry } from '../people-index.ts'
+import type { IndexedPersonEntry, PeopleDirectory } from '../../pack-ports.ts'
 import type { BrainKind } from '../trust.ts'
 import { WRRF_K, WRRF_WEIGHTS } from './signals.ts'
 import { populateCsrGraphDb, readCsrGraphVersionStamp, readDbMutationStamp } from './sketch-and-cache.ts'
@@ -15,6 +15,7 @@ export class BrainCsrGraphSlot {
   dirty = true
   builtOwner = ''
   lastGraphStamp = ''
+  private lastPeopleVersion = ''
   lastPageEpoch = -1
   lastCoreMutationStamp = ''
   lastAdapterMutationStamp = ''
@@ -23,7 +24,10 @@ export class BrainCsrGraphSlot {
   lastPprMs = 0
   lastRebuildMs = 0
 
-  constructor(brain: BrainKind) {
+  private readonly people?: PeopleDirectory
+
+  constructor(brain: BrainKind, people?: PeopleDirectory) {
+    this.people = people
     this.brain = brain
     this.graphDb = new DatabaseSync(':memory:')
     initializeCsrScratch(this.graphDb)
@@ -55,10 +59,12 @@ export class BrainCsrGraphSlot {
     }
     const coreStamp = readDbMutationStamp(coreDb)
     const adapterStamp = readDbMutationStamp(adapterDb)
+    const peopleVersion = this.people?.version() ?? ''
     const unchangedFast = !this.dirty
       && this.builtOwner === owner
       && this.lastPageEpoch === pageEpoch
       && coreStamp !== 'err'
+      && peopleVersion === this.lastPeopleVersion
       && coreStamp === this.lastCoreMutationStamp
       && adapterStamp === this.lastAdapterMutationStamp
     const graphStamp = unchangedFast
@@ -67,6 +73,7 @@ export class BrainCsrGraphSlot {
     const stale = this.dirty
       || this.builtOwner !== owner
       || this.lastPageEpoch !== pageEpoch
+      || peopleVersion !== this.lastPeopleVersion
       || this.lastGraphStamp !== graphStamp
 
     if (stale) {
@@ -78,11 +85,13 @@ export class BrainCsrGraphSlot {
         coreDb,
         adapterDb,
         oneHopBySlug: this.oneHopBySlug,
+        people: this.people?.pageLinks(owner),
       })
       this.csr.markDirty()
       this.csr.rebuild(owner)
       this.dirty = false
       this.builtOwner = owner
+      this.lastPeopleVersion = peopleVersion
       this.lastGraphStamp = graphStamp
       this.lastPageEpoch = pageEpoch
       this.rebuilds += 1

@@ -21,6 +21,7 @@ extension PrivateObligation {
     public var state: String
     public var resumeState: ResumeState
     public var until: Until
+    public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
     public var deadlineBasis: DeadlineBasis?
@@ -36,7 +37,7 @@ extension PrivateObligation {
     public var actionAsOf: String?
     public var undoUntil: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -55,6 +56,7 @@ extension PrivateObligation {
       self.state = "snoozed"
       self.resumeState = resumeState
       self.until = until
+      self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
       self.deadlineBasis = deadlineBasis
@@ -186,6 +188,18 @@ extension PrivateObligation.Option3.Until {
 
     public init(condition: String) {
       self.condition = condition
+    }
+  }
+}
+
+extension PrivateObligation.Option3 {
+  public struct Counterparty: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
     }
   }
 }
@@ -679,98 +693,84 @@ public struct RevertDreamResponse: Codable, Hashable, Sendable {
   }
 }
 
-public struct ReviewLearning: Codable, Hashable, Sendable {
-  public var id: String
-  public var owner: String
-  public var section: MemorySection
-  public var project: String
-  public var key: String
-  public var proposedValue: String
-  public var reason: String
-  public var sourceRef: String
-  public var origin: Origin
-  public var status: Status
-  public var createdAt: Double
-  public var decidedAt: Double?
+public indirect enum RuleCondition: Codable, Hashable, Sendable {
+  case option1(Option1)
+  case option2(Option2)
 
-  public init(id: String, owner: String, section: MemorySection, project: String, key: String, proposedValue: String, reason: String, sourceRef: String, origin: Origin, status: Status, createdAt: Double, decidedAt: Double? = nil) {
-    self.id = id
-    self.owner = owner
-    self.section = section
-    self.project = project
-    self.key = key
-    self.proposedValue = proposedValue
-    self.reason = reason
-    self.sourceRef = sourceRef
-    self.origin = origin
-    self.status = status
-    self.createdAt = createdAt
-    self.decidedAt = decidedAt
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case id
-    case owner
-    case section
-    case project
-    case key
-    case proposedValue
-    case reason
-    case sourceRef
-    case origin
-    case status
-    case createdAt
-    case decidedAt
+  public init(from decoder: Decoder) throws {
+    if let value = try? Option1(from: decoder) { self = .option1(value); return }
+    self = .option2(try Option2(from: decoder))
   }
 
   public func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(self.id, forKey: .id)
-    try container.encode(self.owner, forKey: .owner)
-    try container.encode(self.section, forKey: .section)
-    try container.encode(self.project, forKey: .project)
-    try container.encode(self.key, forKey: .key)
-    try container.encode(self.proposedValue, forKey: .proposedValue)
-    try container.encode(self.reason, forKey: .reason)
-    try container.encode(self.sourceRef, forKey: .sourceRef)
-    try container.encode(self.origin, forKey: .origin)
-    try container.encode(self.status, forKey: .status)
-    try container.encode(self.createdAt, forKey: .createdAt)
-    try container.encode(self.decidedAt, forKey: .decidedAt)
+    switch self {
+    case .option1(let value): try value.encode(to: encoder)
+    case .option2(let value): try value.encode(to: encoder)
+    }
   }
 }
 
-extension ReviewLearning {
-  public enum Origin: CoreStringEnum {
-    case ownerLocal
-    case imInferred
-    case agentInferred
-    case systemObservation
+extension RuleCondition {
+  public struct Option1: Codable, Hashable, Sendable {
+    public var field: Field
+    public var op: OpValue
+    public var value: String
+    public var scope: Scope?
+
+    public init(field: Field, op: OpValue, value: String, scope: Scope? = nil) {
+      self.field = field
+      self.op = op
+      self.value = value
+      self.scope = scope
+    }
+  }
+}
+
+extension RuleCondition.Option1 {
+  public enum Field: CoreStringEnum {
+    case category
+    case counterparty
+    case conversation
+    case recognizer
+    case entityType
+    case title
     case undocumented(String)
 
-    public static let wireValues: [(Origin, String)] = [
-      (.ownerLocal, "owner_local"),
-      (.imInferred, "im_inferred"),
-      (.agentInferred, "agent_inferred"),
-      (.systemObservation, "system_observation"),
+    public static let wireValues: [(Field, String)] = [
+      (.category, "category"),
+      (.counterparty, "counterparty"),
+      (.conversation, "conversation"),
+      (.recognizer, "recognizer"),
+      (.entityType, "entityType"),
+      (.title, "title"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
-extension ReviewLearning {
-  public enum Status: CoreStringEnum {
-    case pending
-    case accepted
-    case noteOnly
-    case dismissed
+extension RuleCondition.Option1 {
+  public enum OpValue: CoreStringEnum {
+    case eq
+    case contains
     case undocumented(String)
 
-    public static let wireValues: [(Status, String)] = [
-      (.pending, "pending"),
-      (.accepted, "accepted"),
-      (.noteOnly, "note_only"),
-      (.dismissed, "dismissed"),
+    public static let wireValues: [(OpValue, String)] = [
+      (.eq, "eq"),
+      (.contains, "contains"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RuleCondition.Option1 {
+  public enum Scope: CoreStringEnum {
+    case `any`
+    case all
+    case undocumented(String)
+
+    public static let wireValues: [(Scope, String)] = [
+      (.any, "any"),
+      (.all, "all"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }

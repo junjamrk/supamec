@@ -12,7 +12,7 @@ import type { ModelRequest } from '../../ports.ts'
  */
 export const compatCaseSchema = z.object({
   id: z.string().min(1),
-  purpose: z.enum(['classify', 'knowledge', 'chief', 'draft', 'rule']),
+  purpose: z.enum(['classify', 'decision', 'knowledge', 'chief', 'draft', 'rule']),
   promptVersion: z.string().min(1),
   schemaName: z.string().min(1),
   instructions: z.string(),

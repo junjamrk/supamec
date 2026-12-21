@@ -1,12 +1,14 @@
+import type { BrainFocus } from '../scope.ts'
 import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import type { KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'
 import type { ClaimStatus, ClaimsStore, KbClaimRecord } from '../claims-store.ts'
 import type { BrainCallerKind, DualBrainKB, DualBrainOptions } from '../dual-brain.ts'
-import type { IndexedPersonEntry } from '../people-index.ts'
+import type { IndexedPersonEntry, PeopleDirectory } from '../../pack-ports.ts'
 import type { BrainKind, SensitivityLevel, TrustTag } from '../trust.ts'
 import type { WeKnoraSidecarPlugin } from '../weknora-plugin.ts'
+import type { ScopedVectors } from './scoped-vectors.ts'
 
 export type RetrievalStage =
   | 'entity_anchor'
@@ -31,6 +33,8 @@ export interface PageCandidateAcc {
   updatedAt: number
   wikilinks: string[]
   rrfScore: number
+  compiled?: boolean
+  backlinks?: number
   bestSectionScore: number
   stages: Set<RetrievalStage>
 }
@@ -97,9 +101,11 @@ export interface CsrPprBrainStats {
 }
 
 export interface MemoryRouterOptions {
+  people?: PeopleDirectory
   store: Store
   dualBrain?: DualBrainKB
   dualBrainOptions?: DualBrainOptions
+  scopedVectors?: ScopedVectors
   weknora?: WeKnoraSidecarPlugin
   triageModel?: ChatModelPort & { firstParty?: boolean }
   nlEmbeddingReranker?: NLEmbeddingReranker
@@ -110,6 +116,9 @@ export interface MemoryRouterOptions {
 }
 
 export interface RetrieveMemoryInput {
+  focus?: BrainFocus
+  /** Only an explicit owner request may expand a query with the thinking model. */
+  ownerQuerySession?: string
   owner: string
   accountId?: string
   query: string
@@ -168,6 +177,8 @@ export interface RetrieveMemoryResult {
 }
 
 export interface AssemblePromptContextInput {
+  focus?: BrainFocus
+  ownerQuerySession?: string
   owner: string
   query: string
   caller?: BrainCallerKind

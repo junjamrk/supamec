@@ -403,7 +403,7 @@ test('MemoryRouter & CjkFtsIndex retrieve CJK and code identifiers without embed
   })
 })
 
-test('Lazy larkx connector degrades fail-closed offline and ProactiveDecisionDispatcher triggers notifier on notify_now', async () => {
+test('Lazy larkx connector degrades fail-closed offline and unclassified candidates cannot generate native notifications', async () => {
   const echoHub = createEchoHub()
   const offlineConn = createLazyLarkxReadConnector({
     tenant: 'feishu',
@@ -457,8 +457,7 @@ test('Lazy larkx connector degrades fail-closed offline and ProactiveDecisionDis
     { action: 'defer_to_digest', level: 1, reason: 'quiet_hours' },
     { kind: 'candidate', ref: 'r2', title: 'FYI Note' },
   )
-  assert.equal(delivered.length, 1)
-  assert.equal(delivered[0]!.body, 'P0 Oncall Alert')
+  assert.deepEqual(delivered, [])
   assert.equal(dispatcher.recent().length, 2)
 })
 

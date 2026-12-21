@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - SupaMec 40×24 #18181B Capsule Toggle
+// MARK: - SupaMec 40×24 Capsule Toggle
 
 public struct SupaMecCapsuleToggle: View {
   @Binding var isOn: Bool
@@ -23,10 +23,10 @@ public struct SupaMecCapsuleToggle: View {
     } label: {
       ZStack(alignment: isOn ? .trailing : .leading) {
         Capsule()
-          .fill(isOn ? Theme.ink : Color(rgb: 0xd8d8de))
+          .fill(isOn ? Theme.ink : Theme.muted.opacity(0.35))
           .frame(width: 40, height: 24)
         Circle()
-          .fill(.white)
+          .fill(Theme.surface)
           .frame(width: 20, height: 20)
           .shadow(color: .black.opacity(0.14), radius: 1.5, y: 0.8)
           .padding(2)
@@ -154,14 +154,14 @@ public struct SuperAgentSettingsModal: View {
     VStack(spacing: 0) {
       // Header
       HStack {
-        Text("设置").font(Theme.font(17, .bold))
+        Text(sessionText("profile_settings")).font(Theme.font(17, .bold))
         Spacer()
         Button(action: onClose) {
           Image(systemName: "xmark")
             .font(.system(size: 11.5, weight: .bold))
             .foregroundStyle(Theme.muted)
             .frame(width: 28, height: 28)
-            .background(Color(rgb: 0xf2f2f5), in: Circle())
+            .background(Theme.ink.opacity(0.06), in: Circle())
         }
         .keyboardShortcut(.cancelAction)
       }
@@ -176,7 +176,7 @@ public struct SuperAgentSettingsModal: View {
           Button {
             store.settingsTab = tab
           } label: {
-            Text(verbatim: tab.label)
+            Text(verbatim: tabLabel(tab))
               .font(Theme.font(12, active ? .bold : .medium))
               .foregroundStyle(active ? Theme.ink : Theme.muted)
               .lineLimit(1)
@@ -184,13 +184,13 @@ public struct SuperAgentSettingsModal: View {
               .padding(.horizontal, 11)
               .frame(maxWidth: .infinity)
               .frame(height: 29)
-              .background(active ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+              .background(active ? Theme.surface : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
               .shadow(color: active ? .black.opacity(0.06) : .clear, radius: 2, y: 1)
           }
         }
       }
       .padding(3)
-      .background(Color(rgb: 0xf0f0f3), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .background(Theme.ink.opacity(0.07), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
       .padding(.horizontal, 22)
       .padding(.bottom, 14)
 
@@ -207,7 +207,7 @@ public struct SuperAgentSettingsModal: View {
           case .about: aboutTab
           }
           if let problem = bridge.errorMessage {
-            Text(verbatim: problem).font(Theme.font(12)).foregroundStyle(Color(rgb: 0xc9372c))
+            Text(verbatim: problem).font(Theme.font(12)).foregroundStyle(DeskColors.danger)
               .textSelection(.enabled)
           }
         }
@@ -216,15 +216,22 @@ public struct SuperAgentSettingsModal: View {
     }
     .frame(width: 492)
     .frame(minHeight: 420, maxHeight: 590)
-    .background(.white, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    .compositingGroup()
     .shadow(color: .black.opacity(0.22), radius: 34, y: 14)
     .foregroundStyle(Theme.ink)
     .buttonStyle(.plain)
-    .sheet(isPresented: $store.policySimulatorOpen) {
-      PolicySimulatorView(store: store) {
-        store.policySimulatorOpen = false
-      }
+  }
+
+  private func tabLabel(_ tab: SuperSettingsTab) -> String {
+    switch tab {
+    case .general: return sessionText("profile_general")
+    case .appearance: return sessionText("profile_appearance")
+    case .vault: return sessionText("settings_vault")
+    case .privacy: return sessionText("profile_privacy")
+    case .remote: return sessionText("mac_prefs_remote")
+    case .about: return sessionText("mac_prefs_about")
     }
   }
 
@@ -238,21 +245,24 @@ public struct SuperAgentSettingsModal: View {
           SuperOwnerAvatarView(store: store, size: 44)
             .overlay(Circle().stroke(.white, lineWidth: 2))
           VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: "\(memory.profile.name) · \(memory.profile.title)")
+            Text(verbatim: [memory.profile.name.isEmpty ? sessionText("me_short") : memory.profile.name, memory.profile.title]
+              .filter { !$0.isEmpty }.joined(separator: " · "))
               .font(Theme.font(13.5, .bold)).lineLimit(1)
-            Text(verbatim: "助手：\(memory.profile.assistantName) · 同步至 Identity.md")
+            Text(verbatim: sessionText("mac_prefs_profile_summary", ["name": memory.profile.assistantName]))
               .font(Theme.font(11.5)).foregroundStyle(Theme.muted).lineLimit(1)
           }
           Spacer()
-          Text("更换头像")
+          Text(sessionText("mac_prefs_change_avatar"))
             .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
             .padding(.horizontal, 11).frame(height: 27)
-            .background(.white.opacity(0.92), in: Capsule())
+            .background(Theme.surface.opacity(0.92), in: Capsule())
         }
         .padding(14)
         .background(
           LinearGradient(
-            colors: [Color(rgb: 0xfff1e8), Color(rgb: 0xf7eefc), Color(rgb: 0xedf0ff)],
+            colors: DeskColors.isDark
+              ? [Theme.agent.opacity(0.13), Theme.purple, Theme.ink.opacity(0.06)]
+              : [Color(rgb: 0xfff1e8), Color(rgb: 0xf7eefc), Color(rgb: 0xedf0ff)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
           ),
@@ -262,34 +272,35 @@ public struct SuperAgentSettingsModal: View {
       }
 
       settingsTile {
-        toggleRow("在菜单栏显示图标", subtitle: "方便快速唤回主窗口与未读提醒", isOn: bridge.showInMenuBar)
+        toggleRow(sessionText("mac_prefs_menu_bar"), subtitle: sessionText("mac_prefs_menu_bar_hint"), isOn: bridge.showInMenuBar)
         Divider().padding(.vertical, 4)
         if bridge.notificationsBlocked {
           HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-              Text("桌面通知").font(Theme.font(13, .semibold))
-              Text("已在系统设置中关闭").font(Theme.font(11)).foregroundStyle(Color(rgb: 0xc9372c))
+              Text(sessionText("mac_prefs_notifications")).font(Theme.font(13, .semibold))
+              Text(sessionText("mac_prefs_notifications_blocked")).font(Theme.font(11)).foregroundStyle(DeskColors.danger)
             }
             Spacer()
             if let open = bridge.onOpenNotificationSettings {
-              Button("打开系统设置", action: open)
+              Button(sessionText("mac_prefs_open_system_settings"), action: open)
                 .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
             }
           }
         } else {
-          toggleRow("桌面通知", subtitle: "收到本机 Core 个人提醒时发送系统横幅", isOn: Binding(
+          toggleRow(sessionText("mac_prefs_notifications"), subtitle: sessionText("mac_prefs_notifications_hint"), isOn: Binding(
             get: { bridge.notifications },
             set: { bridge.onToggleNotifications($0) }
           ))
         }
         Divider().padding(.vertical, 4)
-        toggleRow("提醒提示音", subtitle: "新提醒到达时播放默认系统提示音", isOn: bridge.sound)
+        toggleRow(sessionText("mac_prefs_sound"), subtitle: sessionText("mac_prefs_sound_hint"), isOn: bridge.sound)
         Divider().padding(.vertical, 4)
-        toggleRow("自动展开长消息", subtitle: "在只读会话中完整显示长文本", isOn: bridge.expandLongMessages)
+        toggleRow(sessionText("mac_prefs_expand_messages"),
+                  subtitle: sessionText("mac_prefs_expand_messages_hint"), isOn: bridge.expandLongMessages)
         Divider().padding(.vertical, 4)
         toggleRow(
-          L10n.text("允许助手读取私密上下文 (L4 隐私权限)", "Allow Personal Agent to read L4 private context"),
-          subtitle: "允许本人直接访问私密上下文（l4）；关闭则降为普通视图（normal）",
+          sessionText("mac_prefs_private_context"),
+          subtitle: sessionText("mac_prefs_private_context_hint"),
           isOn: Binding(
             get: { desk.ownerSensitivityL4 },
             set: {
@@ -303,9 +314,9 @@ public struct SuperAgentSettingsModal: View {
       if bridge.openAtLogin != nil || bridge.onChooseDownloadFolder != nil {
         settingsTile {
           if let openAtLogin = bridge.openAtLogin {
-            toggleRow("开机启动", subtitle: "登录 macOS 后自动打开 SupaMec", isOn: openAtLogin)
+            toggleRow(sessionText("mac_prefs_open_at_login"), subtitle: sessionText("mac_prefs_open_at_login_hint"), isOn: openAtLogin)
             if bridge.openAtLoginNeedsApproval, let approve = bridge.onApproveLoginItem {
-              Button("在系统设置中批准登录项", action: approve)
+              Button(sessionText("mac_prefs_approve_login_item"), action: approve)
                 .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
             }
           }
@@ -315,13 +326,13 @@ public struct SuperAgentSettingsModal: View {
           if let choose = bridge.onChooseDownloadFolder {
             HStack(spacing: 10) {
               VStack(alignment: .leading, spacing: 2) {
-                Text("下载位置").font(Theme.font(13, .semibold))
+                Text(sessionText("mac_prefs_download_folder")).font(Theme.font(13, .semibold))
                 Text(verbatim: bridge.downloadFolder ?? "")
                   .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
                   .lineLimit(1).truncationMode(.middle)
               }
               Spacer()
-              Button("更改…", action: choose)
+              Button(sessionText("mac_prefs_change_folder"), action: choose)
                 .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
             }
           }
@@ -331,14 +342,14 @@ public struct SuperAgentSettingsModal: View {
       settingsTile {
         HStack {
           VStack(alignment: .leading, spacing: 2) {
-            Text("界面语言").font(Theme.font(13, .semibold))
-            Text("影响 SupaMec 原生宿主菜单与时间格式").font(Theme.font(11)).foregroundStyle(Theme.muted)
+            Text(sessionText("profile_language")).font(Theme.font(13, .semibold))
+            Text(sessionText("mac_prefs_language_hint")).font(Theme.font(11)).foregroundStyle(Theme.muted)
           }
           Spacer()
           Picker("", selection: bridge.language) {
-            Text("跟随系统").tag("system")
-            Text("简体中文").tag("zh")
-            Text("English").tag("en")
+            Text(sessionText("profile_lang_system")).tag("system")
+            Text(sessionText("profile_lang_zh")).tag("zh")
+            Text(sessionText("profile_lang_en")).tag("en")
           }
           .labelsHidden().frame(width: 112)
         }
@@ -353,7 +364,7 @@ public struct SuperAgentSettingsModal: View {
       settingsTile {
         VStack(alignment: .leading, spacing: 9) {
           HStack {
-            Text("消息字号").font(Theme.font(13, .semibold))
+            Text(sessionText("mac_prefs_message_size")).font(Theme.font(13, .semibold))
             Spacer()
             Text(verbatim: String(format: "%.1f pt", bridge.messageFontSize.wrappedValue))
               .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -361,19 +372,19 @@ public struct SuperAgentSettingsModal: View {
           }
           Slider(value: bridge.messageFontSize, in: 12...22, step: 0.5)
             .tint(Theme.ink)
-          Text("示例预览：按约定 48 小时时限，今天下班前给出明确结论。")
+          Text(sessionText("mac_prefs_message_preview"))
             .font(Theme.font(bridge.messageFontSize.wrappedValue))
-            .foregroundStyle(Color(rgb: 0x3a3a42))
+            .foregroundStyle(Theme.ink)
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white, in: RoundedRectangle(cornerRadius: 10))
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10))
         }
       }
 
       settingsTile {
-        toggleRow("减少动态效果", subtitle: "停用左侧 CLI 悬停精灵帧动画与呼吸光环", isOn: bridge.reduceMotion)
+        toggleRow(sessionText("profile_motion"), subtitle: sessionText("profile_motion_hint"), isOn: bridge.reduceMotion)
         Divider().padding(.vertical, 4)
-        toggleRow("折叠左侧运行时轨", subtitle: "收起为 4px 状态色边条（快捷键 ⌘⇧B）", isOn: $store.dockCollapsed)
+        toggleRow(sessionText("macCollapseDock"), subtitle: sessionText("mac_prefs_dock_hint"), isOn: $store.dockCollapsed)
       }
     }
   }
@@ -382,19 +393,20 @@ public struct SuperAgentSettingsModal: View {
     Group {
       HStack(alignment: .top, spacing: 9) {
         Image(systemName: "lock.shield.fill").foregroundStyle(Theme.green).padding(.top, 2)
-        Text("零暴露凭证保险箱：模型上下文与提示词永远不可见，仅由本机代理层注入。凭证默认存入 macOS Keychain（旧版 ~/.mec/vault.json 明文迁移后自动擦除）。")
+        Text(sessionText("mac_prefs_vault_hint"))
           .font(Theme.font(11.5)).foregroundStyle(Theme.green)
           .fixedSize(horizontal: false, vertical: true)
       }
       .padding(12)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color(rgb: 0xe8f3ec), in: RoundedRectangle(cornerRadius: 13))
+      .background(Theme.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 13))
 
       HStack {
-        Text(verbatim: "已登记凭证（\(policy.vault.count)）").font(Theme.font(12, .bold)).foregroundStyle(Theme.muted)
+        Text(verbatim: sessionText("mac_prefs_credentials", ["n": String(policy.vault.count)]))
+          .font(Theme.font(12, .bold)).foregroundStyle(Theme.muted)
         Spacer()
-        Button(addingVault ? "收起" : "+ 添加凭证") { addingVault.toggle() }
-          .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+        Button(sessionText(addingVault ? "docs_hide" : "mac_prefs_add_credential")) { addingVault.toggle() }
+          .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.surface)
           .padding(.horizontal, 11).frame(height: 26)
           .background(Theme.ink, in: Capsule())
       }
@@ -403,35 +415,35 @@ public struct SuperAgentSettingsModal: View {
         settingsTile {
           VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-              TextField("凭证名称（如 GitHub PAT）", text: $vName)
+              TextField(sessionText("mac_prefs_credential_name"), text: $vName)
                 .textFieldStyle(.plain).font(Theme.font(12.5))
                 .padding(.horizontal, 9).frame(height: 30)
-                .background(.white, in: RoundedRectangle(cornerRadius: 8))
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
               Picker("", selection: $vKind) {
                 ForEach(VaultSecretKind.allCases) { k in Text(verbatim: k.label).tag(k) }
               }
               .labelsHidden().frame(width: 96)
             }
-            TextField("授权作用域（如 仅 bj02 只读拉取）", text: $vScope)
+            TextField(sessionText("mac_prefs_credential_scope"), text: $vScope)
               .textFieldStyle(.plain).font(Theme.font(12))
               .padding(.horizontal, 9).frame(height: 30)
-              .background(.white, in: RoundedRectangle(cornerRadius: 8))
-            SecureField("粘贴密钥原文（默认存入 macOS Keychain，列表立即脱敏）", text: $vRaw)
+              .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
+            SecureField(sessionText("mac_prefs_credential_value"), text: $vRaw)
               .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
               .padding(.horizontal, 9).frame(height: 30)
-              .background(.white, in: RoundedRectangle(cornerRadius: 8))
+              .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
             HStack {
               Spacer()
-              Button("存入 Vault") {
+              Button(sessionText("mac_prefs_save_credential")) {
                 policy.addVaultSecret(name: vName, kind: vKind, scope: vScope, rawSecret: vRaw)
                 vName = ""
                 vScope = ""
                 vRaw = ""
                 addingVault = false
               }
-              .font(Theme.font(11.5, .semibold)).foregroundStyle(.white)
+              .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.surface)
               .padding(.horizontal, 13).frame(height: 27)
-              .background((vName.isEmpty || vRaw.isEmpty) ? Color(rgb: 0xd0d0d5) : Theme.green, in: Capsule())
+              .background((vName.isEmpty || vRaw.isEmpty) ? Theme.muted.opacity(0.4) : Theme.green, in: Capsule())
               .disabled(vName.trimmingCharacters(in: .whitespaces).isEmpty || vRaw.trimmingCharacters(in: .whitespaces).isEmpty)
             }
           }
@@ -452,15 +464,15 @@ public struct SuperAgentSettingsModal: View {
               }
               Text(verbatim: secret.masked)
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(Color(rgb: 0x3a3a42))
+                .foregroundStyle(Theme.ink)
               Text(verbatim: "\(secret.scope) · \(secret.expiresLabel)")
                 .font(Theme.font(10.5)).foregroundStyle(Theme.muted)
             }
             Spacer()
-            Button("移除") {
+            Button(sessionText("settings_remove")) {
               policy.deleteVaultSecret(secret.id)
             }
-            .font(Theme.font(11, .medium)).foregroundStyle(Color(rgb: 0xc0352b))
+            .font(Theme.font(11, .medium)).foregroundStyle(DeskColors.danger)
           }
         }
       }
@@ -468,7 +480,7 @@ public struct SuperAgentSettingsModal: View {
   }
 
   private var privacyTab: some View {
-    let fullID = bridge.accountID ?? "未连接通道账号"
+    let fullID = bridge.accountID ?? sessionText("mac_prefs_no_account")
     let shortID: String = {
       guard let id = bridge.accountID, id.count > 16 else { return fullID }
       return "\(id.prefix(8))…\(id.suffix(6))"
@@ -477,7 +489,7 @@ public struct SuperAgentSettingsModal: View {
       settingsTile {
         VStack(alignment: .leading, spacing: 9) {
           HStack {
-            Text("本机 Core 地址").font(Theme.font(12.5, .semibold))
+            Text(sessionText("mac_prefs_core_address")).font(Theme.font(12.5, .semibold))
             Spacer()
             Text(verbatim: bridge.coreURL)
               .font(.system(size: 11, design: .monospaced))
@@ -487,17 +499,17 @@ public struct SuperAgentSettingsModal: View {
           }
           Divider()
           HStack(spacing: 8) {
-            Text("通道账号 ID").font(Theme.font(12.5, .semibold))
+            Text(sessionText("source_account_id")).font(Theme.font(12.5, .semibold))
             Spacer()
             Text(verbatim: shortID)
               .font(.system(size: 11, design: .monospaced))
               .foregroundStyle(Theme.muted)
               .help(fullID)
             if let raw = bridge.accountID, !raw.isEmpty {
-              Button("复制") {
+              Button(sessionText("mac_prefs_copy")) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(raw, forType: .string)
-                store.showToast("已复制账号 ID")
+                store.showToast(sessionText("mac_prefs_account_copied"))
               }
               .font(Theme.font(10.5, .semibold)).foregroundStyle(Theme.agent)
             }
@@ -507,8 +519,8 @@ public struct SuperAgentSettingsModal: View {
 
       settingsTile {
         toggleRow(
-          "窗口失焦自动隐藏会话",
-          subtitle: "默认关闭以便多屏对照；锁屏与休眠始终自动遮罩",
+          sessionText("profile_blur"),
+          subtitle: sessionText("mac_prefs_blur_hint"),
           isOn: Binding(
             get: { bridge.strictHideOnResign },
             set: { _ in bridge.onToggleStrictHide() }
@@ -517,27 +529,9 @@ public struct SuperAgentSettingsModal: View {
       }
 
       settingsTile {
-        HStack(spacing: 10) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text("白盒策略沙箱推演").font(Theme.font(13, .semibold))
-            Text("零副作用验证工具审批门禁与外发红线 (POST /api/policy/simulate)")
-              .font(Theme.font(11)).foregroundStyle(Theme.muted)
-          }
-          Spacer()
-          Button("打开推演器") {
-            store.policySimulatorOpen = true
-          }
-          .font(Theme.font(11.5, .semibold))
-          .foregroundStyle(.white)
-          .padding(.horizontal, 12).frame(height: 27)
-          .background(Theme.agent, in: Capsule())
-        }
-      }
-
-      settingsTile {
-        DisclosureGroup("本地 WAL 外发记录（\(desk.walCount)）", isExpanded: $showWal) {
+        DisclosureGroup(sessionText("macDeskReceipts", ["n": String(desk.walCount)]), isExpanded: $showWal) {
           if desk.overlay.walReceipts.isEmpty {
-            Text("暂无已批准记录。外发草稿均受 5 秒本地撤回缓冲与 WAL 门禁保护。")
+            Text(sessionText("mac_prefs_receipts_empty"))
               .font(Theme.font(11.5)).foregroundStyle(Theme.muted).padding(.top, 6)
           } else {
             VStack(alignment: .leading, spacing: 6) {
@@ -546,10 +540,11 @@ public struct SuperAgentSettingsModal: View {
                   Text(verbatim: "\(w.targetLabel) · \(DeskProjection.shortTime(w.recordedAt))")
                     .font(Theme.font(11, .semibold))
                   Text(verbatim: w.text).font(Theme.font(11.5)).lineLimit(2)
-                  Text(verbatim: "key: \(w.idempotencyKey.prefix(12))…").font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
+                  Text(verbatim: sessionText("mac_prefs_receipt_key", ["key": String(w.idempotencyKey.prefix(12))]))
+                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.muted)
                 }
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.white, in: RoundedRectangle(cornerRadius: 8))
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 8))
               }
             }
             .padding(.top, 6)
@@ -559,7 +554,7 @@ public struct SuperAgentSettingsModal: View {
 
         Divider().padding(.vertical, 4)
 
-        DisclosureGroup("Hub 审批与运行审计（\(policy.hubAuditLog.count)）", isExpanded: $showAudit) {
+        DisclosureGroup(sessionText("mac_prefs_audit_log", ["n": String(policy.hubAuditLog.count)]), isExpanded: $showAudit) {
           VStack(alignment: .leading, spacing: 5) {
             ForEach(policy.hubAuditLog.prefix(12)) { row in
               HStack(alignment: .top, spacing: 6) {
@@ -579,24 +574,24 @@ public struct SuperAgentSettingsModal: View {
 
   private var aboutTab: some View {
     let shortcuts: [(String, String)] = [
-      ("⌘0", "打开 / 退出「我」Super Agent 空间"),
-      ("⌘K", "唤起全局命令面板"),
-      ("⌘,", "打开软件设置与 Vault"),
-      ("⌘⇧B", "折叠 / 展开左侧运行时轨"),
-      ("⌘1 / ⌘2", L10n.text("切到待办列表 / 关联看板", "Switch to Tasks List / Board")),
-      ("⌘3", L10n.text("打开个人助手对话与每日简报", "Open Personal Agent & Daily Digest")),
-      ("⌃1 – ⌃9", "按顺序聚焦左侧 CLI 运行时槽"),
+      ("⌘0", sessionText("shortcut_brain")),
+      ("⌘K", sessionText("shortcut_palette")),
+      ("⌘,", sessionText("shortcut_market")),
+      ("⌘⇧B", sessionText("shortcut_dock")),
+      ("⌘1 / ⌘2", sessionText("shortcut_desk")),
+      ("⌘3", sessionText("shortcut_chief")),
+      ("⌃1 – ⌃9", sessionText("shortcut_focus")),
     ]
     return Group {
       settingsTile {
         HStack {
           VStack(alignment: .leading, spacing: 2) {
-            Text("SupaMec · Super Agent").font(Theme.font(14, .bold))
-            Text(verbatim: "纯 SwiftUI macOS 13+ 原生壳 · \(bridge.versionLabel)")
+            Text(sessionText("mac_settings_about")).font(Theme.font(14, .bold))
+            Text(verbatim: sessionText("mac_prefs_version", ["version": bridge.versionLabel]))
               .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
           }
           Spacer()
-          Badge(text: "纯 SwiftUI", foreground: Theme.green, background: Color(rgb: 0xe8f3ec))
+          Badge(text: sessionText("mac_prefs_native_badge"), foreground: Theme.green, background: Theme.green.opacity(0.1))
         }
       }
 
@@ -604,7 +599,7 @@ public struct SuperAgentSettingsModal: View {
 
       settingsTile {
         VStack(alignment: .leading, spacing: 6) {
-          Text("快捷键").font(Theme.font(12, .bold)).foregroundStyle(Theme.muted)
+          Text(sessionText("mac_prefs_shortcuts")).font(Theme.font(12, .bold)).foregroundStyle(Theme.muted)
           ForEach(shortcuts, id: \.0) { pair in
             HStack {
               Text(verbatim: pair.1).font(Theme.font(12))
@@ -613,25 +608,25 @@ public struct SuperAgentSettingsModal: View {
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(Theme.ink)
                 .padding(.horizontal, 7).frame(height: 20)
-                .background(.white, in: RoundedRectangle(cornerRadius: 5))
+                .background(Theme.surface, in: RoundedRectangle(cornerRadius: 5))
             }
           }
         }
       }
 
       HStack(spacing: 10) {
-        Button("刷新 Core API 状态") {
+        Button(sessionText("mac_prefs_refresh_core")) {
           Task { await store.refreshFromCore() }
         }.modifier(DeskPillStyle())
         Spacer()
-        Button(L10n.text("重置待办本地临时状态", "Reset local task state")) {
+        Button(sessionText("mac_prefs_reset_tasks")) {
           bridge.onResetDemo()
         }
-        .font(Theme.font(12, .semibold)).foregroundStyle(Color(rgb: 0x9a5b13))
+        .font(Theme.font(12, .semibold)).foregroundStyle(DeskColors.warning)
         .padding(.horizontal, 12).frame(height: 30)
-        .background(Color(rgb: 0xfef6e7), in: Capsule())
+        .background(DeskColors.warningBackground, in: Capsule())
       }
-      Text("所有资料、记忆、策略与会话均通过 Core HTTP/SSE 实时同步，不在客户端本地写入运行状态。")
+      Text(sessionText("mac_prefs_core_sync"))
         .font(Theme.font(10.5)).foregroundStyle(Theme.muted)
     }
   }
@@ -642,7 +637,7 @@ public struct SuperAgentSettingsModal: View {
     }
     .padding(14)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color(rgb: 0xf2f2f5), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+    .background(Theme.ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
   }
 
   private func toggleRow(_ title: String, subtitle: String, isOn: Binding<Bool>) -> some View {

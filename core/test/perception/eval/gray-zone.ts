@@ -1,30 +1,8 @@
 import { PerceptionEngine } from '../../../perception/engine.ts'
-import type { StructuredModelPort } from '../../../perception/types.ts'
+import { noAction, replayReading } from './recorded-model.ts'
 
-export async function runGrayZoneTierBScenario(model: StructuredModelPort): Promise<{
-  providerName: string
-  isLiveModel: boolean
-  dlaScInvoked: boolean
-  judgeInvoked: boolean
-  disentangledSubthreads: number
-  linkedTargetPr: boolean
-  rejectedDistractorPr: boolean
-  latencyMs: number
-}> {
-  let dlaScCalls = 0
-  let judgeCalls = 0
-  const instrumentedModel: StructuredModelPort = {
-    providerName: model.providerName,
-    isLiveModel: model.isLiveModel,
-    async generateStructured(req) {
-      if (req.purpose === 'disentangle_dla_sc') dlaScCalls += 1
-      if (req.purpose === 'artifact_judge') judgeCalls += 1
-      return model.generateStructured(req)
-    },
-  }
-
-  const t0 = performance.now()
-  const engine = new PerceptionEngine({ defaultOwner: 'u_owner', model: instrumentedModel })
+export async function runMatchingScenario() {
+  const engine = new PerceptionEngine({ defaultOwner: 'u_owner' })
   engine.registerActor({ personId: 'u_owner', canonicalName: '马俊杰', isOwner: true })
   engine.registerActor({ personId: 'u_zhang', canonicalName: '张三', handles: ['szhang'] })
   engine.registerActor({ personId: 'u_li', canonicalName: '李四', handles: ['lisi'] })
@@ -58,9 +36,7 @@ export async function runGrayZoneTierBScenario(model: StructuredModelPort): Prom
     timestampMs: baseTs - 300_000,
   })
 
-  // T1 (Gateway latency) & T2 (DB slow query) open concurrently in the same war-room without @mentions,
-  // both mentioning @马俊杰 (`u_owner`). Then `u_owner` replies without @mention or replyTo ("刚抓包确认是上游证书握手重协商卡住了")
-  // — `u_owner` is a participant in BOTH T1 & T2 within 8s (`score ~0.48` on both, `margin < 0.05` -> Stage-3 DLA+SC Gray Zone!)
+  // Two topics are active. Neither the speaker nor timing disambiguates the follow-up.
   await engine.ingest({
     kind: 'chat',
     eventId: 'gz_1',
@@ -99,10 +75,21 @@ export async function runGrayZoneTierBScenario(model: StructuredModelPort): Prom
 
   await engine.flushWarmMicroBatch()
 
-  const eps = engine.db
-    .prepare("SELECT episode_id, clean_digest, disentangle_mode FROM situation_episodes WHERE stream_id = 'oc_gray_room'")
-    .all() as Array<{ episode_id: string; clean_digest: string; disentangle_mode: string }>
-
+  const room = 'oc_gray_room'
+  const count = () => engine.db.prepare('SELECT count(DISTINCT situation_id) AS n FROM situation_episodes WHERE stream_id=?')
+    .get(room)?.n
+  const tail = { stream: room, eventId: 'gz_3_ambig' }
+  const before = count()
+  let calls = 0
+  const labels = await replayReading([
+    { id: 'topic', evidence: '刚抓包确认是上游证书握手重协商卡住了。 A: 入口网关 B: 订单慢查询', answers: { ...noAction, same_matter: 'A' } },
+    { id: 'artifact', evidence: '证书握手重协商。 A: export invoice B: TLS handshake', answers: { ...noAction, same_matter: 'B' } },
+  ], async () => { calls++ })
+  if (labels.topic?.same_matter === 'A') engine.graph.bindReading('u_owner', tail, { stream: room, eventId: 'gz_1' }, baseTs + 9_000)
+  if (labels.artifact?.same_matter === 'B') engine.graph.bindReading('u_owner', tail, {
+    kind: 'artifact', stream: 'pr:infra/gateway#502', eventId: 'gz_art_target',
+  }, baseTs + 9_000)
+  const after = count()
   const ctx = engine.pullContext({ owner: 'u_owner', focusQuery: '入口网关 证书握手', caller: 'owner' })
   const linkedTargetPr = ctx.relatedArtifacts.some(
     (a) => a.artifactKey === 'pr:infra/gateway#502' && a.trustTier !== 'candidate_weak',
@@ -112,14 +99,5 @@ export async function runGrayZoneTierBScenario(model: StructuredModelPort): Prom
   )
 
   engine.close()
-  return {
-    providerName: model.providerName,
-    isLiveModel: model.isLiveModel,
-    dlaScInvoked: dlaScCalls > 0,
-    judgeInvoked: judgeCalls > 0,
-    disentangledSubthreads: eps.length,
-    linkedTargetPr,
-    rejectedDistractorPr,
-    latencyMs: Number((performance.now() - t0).toFixed(2)),
-  }
+  return { calls, before, after, linkedTargetPr, rejectedDistractorPr }
 }

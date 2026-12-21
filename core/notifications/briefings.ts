@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { Obligation } from '../domain.ts'
-import { briefingMigration, BriefingStore, changeGroup, scheduleBriefings } from './briefing-store.ts'
+import { briefingMigration, BriefingStore, changeGroup, captureBriefing } from './briefing-store.ts'
 import {
   buildUnifiedBriefing,
   buildUnifiedBriefingAsync,
@@ -32,7 +32,7 @@ export {
   detectBriefingScenarioTrigger,
   ensureUnifiedBriefingsSchema,
   formatBriefingSseFrame,
-  scheduleBriefings,
+  captureBriefing,
 }
 export type {
   BriefingScenarioTrigger,

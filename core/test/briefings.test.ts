@@ -124,17 +124,9 @@ it('builds versioned UnifiedBriefing covering all Plane B/C/Harness/Gap sections
     createdAt: nowMs - 3_600_000,
   })
 
-  // Seed review_learnings + UnifiedPolicyGate learning_proposals
-  store.ownerMemory.proposeLearning({
-    owner,
-    section: 'fact',
-    key: 'deploy_day',
-    proposedValue: '每周四上线',
-    reason: '群消息多次提及',
-    sourceRef: msg('m_learn'),
-    origin: 'im_inferred',
-    at: nowMs - 1_800_000,
-  })
+  // Seed a review_learnings row from before assistant notes (no writer files new ones) + UnifiedPolicyGate learning_proposals
+  store.rawDb.prepare("INSERT INTO review_learnings(id, owner, section, project, key, proposed_value, reason, source_ref, origin, status, created_at, decided_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,NULL)")
+    .run('lrn_brief_1', owner, 'fact', 'global', 'deploy_day', '每周四上线', '群消息多次提及', msg('m_learn'), 'im_inferred', nowMs - 1_800_000)
   const gate = new UnifiedPolicyGate(db, { nowMs: () => nowMs })
   for (let i = 0; i < 10; i += 1) {
     gate.recordLearningSignal({
@@ -290,7 +282,9 @@ it('builds versioned UnifiedBriefing covering all Plane B/C/Harness/Gap sections
   assert.equal(firstEmit.briefing.counts.kb_dream_runs, 1)
   assert.equal(firstEmit.briefing.sections.kb_dream_runs[0]?.diffRef, '/api/kb/dream/dream_1/diff')
   assert.equal(firstEmit.briefing.sections.kb_dream_runs[0]?.revertRef, '/api/kb/dream/dream_1/revert')
-  assert.equal(firstEmit.briefing.counts.learning_proposals, 2) // 1 learning_proposal + 1 review_learning
+  assert.equal(firstEmit.briefing.counts.learning_proposals, 1)
+  assert.deepEqual(firstEmit.briefing.sections.learning_proposals.map(row => row.proposalId), ['prop_brief_1'])
+  assert.equal(Object.hasOwn(firstEmit.briefing.counts, 'pending_learnings'), false)
   assert.equal(firstEmit.briefing.counts.harness_runs, 1)
   assert.equal(firstEmit.briefing.counts.open_gaps, 1)
   assert.equal(firstEmit.briefing.counts.dead_letter_batches, 1)

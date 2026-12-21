@@ -20,6 +20,7 @@ public struct AppCatalog: Codable, Hashable, Sendable {
 }
 
 public struct AppCatalogEntry: Codable, Hashable, Sendable {
+  public var trust: Trust
   public var id: String
   public var name: String
   public var description: String
@@ -49,7 +50,8 @@ public struct AppCatalogEntry: Codable, Hashable, Sendable {
   public var localInputDir: String?
   public var localExecutionAvailable: Bool?
 
-  public init(id: String, name: String, description: String, version: String, author: String, publisher: String? = nil, memory: Memory? = nil, acceptance: Acceptance? = nil, learning: Learning? = nil, workflow: Workflow? = nil, producerEnabled: Bool, maxRunsPerHour: Int, installedDigest: String? = nil, agents: [Agent], pollIntervalMs: Int, permissions: [String], digest: String, installed: Bool, enabled: Bool, active: Bool, restartRequired: Bool, updateAvailable: Bool, installedVersion: String? = nil, journalPath: String, localInputDir: String? = nil, localExecutionAvailable: Bool? = nil) {
+  public init(trust: Trust, id: String, name: String, description: String, version: String, author: String, publisher: String? = nil, memory: Memory? = nil, acceptance: Acceptance? = nil, learning: Learning? = nil, workflow: Workflow? = nil, producerEnabled: Bool, maxRunsPerHour: Int, installedDigest: String? = nil, agents: [Agent], pollIntervalMs: Int, permissions: [String], digest: String, installed: Bool, enabled: Bool, active: Bool, restartRequired: Bool, updateAvailable: Bool, installedVersion: String? = nil, journalPath: String, localInputDir: String? = nil, localExecutionAvailable: Bool? = nil) {
+    self.trust = trust
     self.id = id
     self.name = name
     self.description = description
@@ -76,6 +78,24 @@ public struct AppCatalogEntry: Codable, Hashable, Sendable {
     self.journalPath = journalPath
     self.localInputDir = localInputDir
     self.localExecutionAvailable = localExecutionAvailable
+  }
+}
+
+extension AppCatalogEntry {
+  public enum Trust: CoreStringEnum {
+    case data
+    case declarative
+    case sandboxedUi
+    case trustedWorker
+    case undocumented(String)
+
+    public static let wireValues: [(Trust, String)] = [
+      (.data, "data"),
+      (.declarative, "declarative"),
+      (.sandboxedUi, "sandboxed-ui"),
+      (.trustedWorker, "trusted-worker"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 

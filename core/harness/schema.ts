@@ -1,6 +1,7 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { ORCHESTRATION_MESSAGE_KINDS } from '../storage/migrations/066-orchestration.ts'
 import { agentSessionLevelSchema, stricterSessionLevel, type AgentSessionLevel } from '../policy/autonomy.ts'
 import type { RuntimeSensitivity } from '../runtime/types.ts'
 import {
@@ -346,6 +347,10 @@ export const harnessSessionSchema = z.object({
   forkMode: forkModeSchema.nullable().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
+  /** Sent by the runs routes once DiffService has read the working tree; never stored. */
+  branch: z.string().optional().describe('The branch checked out in the working tree; absent when detached or unknown.'),
+  diffStat: z.object({ additions: z.number().int().nonnegative(), deletions: z.number().int().nonnegative() }).strict().optional()
+    .describe('Lines added and removed in the working tree, against the same base as the session diff.'),
 })
 export type HarnessSession = z.infer<typeof harnessSessionSchema>
 
@@ -361,6 +366,10 @@ export const harnessEventSchema = z.object({
 })
 export type HarnessEvent = z.infer<typeof harnessEventSchema>
 
+export { ORCHESTRATION_MESSAGE_KINDS }
+export const orchestrationMessageKindSchema = z.enum(ORCHESTRATION_MESSAGE_KINDS)
+export type OrchestrationMessageKind = z.infer<typeof orchestrationMessageKindSchema>
+
 export const boardMessageSchema = z.object({
   msgId: z.string().min(1),
   runId: z.string().min(1),
@@ -375,6 +384,7 @@ export const boardMessageSchema = z.object({
   createdAt: z.number().int(),
 })
 export type BoardMessage = z.infer<typeof boardMessageSchema>
+export type OrchestrationMessage = BoardMessage & { kind: OrchestrationMessageKind }
 
 export const sharedTaskSchema = z.object({
   taskId: z.string().min(1),
@@ -460,6 +470,7 @@ export type DurableRequestScope = 'chief_ask' | 'harness_spawn'
 export type DurableRequestStatus = 'in_flight' | 'completed' | 'failed'
 
 export interface DurableRequestRecord {
+  mainQuestion: string | null
   owner: string
   scope: DurableRequestScope
   requestId: string
@@ -503,3 +514,11 @@ export function ensureAgentSpecsSchema(db: DatabaseSync | { exec(sql: string): u
 export function ensureHarnessV4Schema(db: DatabaseSync | { exec(sql: string): unknown }): void {
   ensureHarnessV4SchemaMigration(db)
 }
+
+export const checkpointSummary = z.object({
+  id: z.string(),
+  phase: z.enum(['capturing', 'ready', 'reverting', 'reverted', 'unavailable']),
+  files: z.array(z.string()),
+  startedAt: z.number().int(),
+})
+export type CheckpointSummary = z.infer<typeof checkpointSummary>

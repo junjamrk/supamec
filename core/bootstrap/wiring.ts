@@ -1,4 +1,5 @@
 import { ScenarioPackRuntime } from '../extensions/scenario-pack-runtime.ts'
+import { streamSchema } from '../domain.ts'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -13,6 +14,7 @@ import { WorktreeManager } from '../workspace/worktree-manager.ts'
 import { SystemClock } from '../clock.ts'
 import { DiffService } from '../harness/diff-service.ts'
 import { AgentSpecSyncService } from '../harness/spec-sync.ts'
+import { seedChiefSpec } from '../harness/chief-spec.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
   createDefaultDreamEvalRunner,
@@ -22,7 +24,9 @@ import {
   type DreamEvalRunner,
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
+import { createPeopleDirectory } from './people.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
+import { openScopedVectors } from '../knowledge/memory/scoped-vectors.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -30,6 +34,8 @@ import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ModelPort } from '../ports.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
+import { ProgramDirectory } from '../runtime/programs.ts'
+import { ProgramAssistants } from '../runtime/program-assistants.ts'
 import { MicroVmRuntimeAdapter } from '../runtime/microvm-adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import { SkillLoader } from '../skills/loader.ts'
@@ -58,31 +64,22 @@ export function adaptTriageToChatModelPort(model: ModelPort | ChatModelPort): Ch
       const context = request.messages
         .map(m => `[${m.role}] ${m.role === 'tool' ? `${m.name}: ${m.output}` : m.content}`)
         .join('\n')
-      try {
-        const res = await generateFn({
-          purpose: 'classify',
-          promptVersion: 'triage-adapter-v1',
-          sensitivity: request.sensitivity,
-          instructions: request.instructions,
-          context,
-          schemaName: 'TriageTextResponse',
-          output: textSchema,
-        })
-        return {
-          text: res.text,
-          toolCalls: [],
-          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 },
-          model: model.model,
-          latencyMs: Math.max(0, Date.now() - t0),
-        }
-      } catch (err) {
-        return {
-          text: err instanceof Error ? err.message : String(err),
-          toolCalls: [],
-          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 },
-          model: model.model,
-          latencyMs: Math.max(0, Date.now() - t0),
-        }
+      const res = await generateFn({
+        purpose: 'knowledge',
+        promptVersion: 'triage-adapter-v1',
+        usageContext: request.usageContext,
+        sensitivity: request.sensitivity,
+        instructions: request.instructions,
+        context,
+        schemaName: 'TriageTextResponse',
+        output: textSchema,
+      })
+      return {
+        text: res.text,
+        toolCalls: [],
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        model: model.model,
+        latencyMs: Math.max(0, Date.now() - t0),
       }
     },
   }
@@ -117,13 +114,19 @@ export async function wireCoreSubsystems(params: {
   config: PersonalWorkerOptions | undefined
   store: Store
   ownerForKnowledge: string
+  sourceService?: () => import('../connectors/source-service.ts').SourceService | undefined
 }): Promise<WiredCoreSubsystems> {
   const { options, config, store, ownerForKnowledge } = params
 
   const stateDir = options.dbPath === ':memory:' ? undefined : dirname(options.dbPath)
+  let tempBrainsDir: string | undefined
+  const brainsBaseDir = options.knowledge?.baseDir
+    ?? (stateDir ? join(stateDir, 'brains') : (tempBrainsDir = mkdtempSync(join(tmpdir(), 'aiu-brains-'))))
   const policyGate = store.context.services.policyGate = new UnifiedPolicyGate(store.rawDb, {
+    protectedPaths: [brainsBaseDir, options.knowledge?.privateKbPath, options.knowledge?.workKbPath]
+      .filter((path): path is string => Boolean(path && path !== ':memory:')),
     nowMs: () => options.clock.now().getTime(),
-    ...(stateDir ? { modelTier: () => readCompatTier(stateDir, config?.chief?.model.model ?? '') } : {}),
+    modelTier: (model = config?.chief?.model.model) => stateDir && model ? readCompatTier(stateDir, model) : undefined,
   })
 
   const packRegistry = store.context.packRegistry
@@ -199,32 +202,16 @@ export async function wireCoreSubsystems(params: {
     ]),
   ]
 
-  let tempBrainsDir: string | undefined
-  const brainsBaseDir = options.knowledge?.baseDir
-    ?? (options.dbPath !== ':memory:'
-      ? join(dirname(options.dbPath), 'brains')
-      : (tempBrainsDir = mkdtempSync(join(tmpdir(), 'aiu-brains-'))))
+  const scopedVectors = openScopedVectors(process.env.MEC_SQLITE_VEC_PATH)
   const dualBrain = new DualBrainKB({
     baseDir: brainsBaseDir,
+    onClose: () => scopedVectors?.close(),
     privateKbPath: options.knowledge?.privateKbPath,
+    versionPages: options.knowledge?.versionPages,
     workKbPath: options.knowledge?.workKbPath,
     store,
-    preferBunGBrain: options.knowledge?.preferBunGBrain,
     nowMs: () => options.clock.now().getTime(),
   })
-  const triageChatModel = config?.triageModel
-    ? adaptTriageToChatModelPort(config.triageModel)
-    : undefined
-  const memoryRouter = new MemoryRouter({
-    store,
-    dualBrain,
-    ...(triageChatModel ? { triageModel: triageChatModel } : {}),
-    nowMs: () => options.clock.now().getTime(),
-  })
-  await memoryRouter.init(ownerForKnowledge)
-  store.ownerMemory.attachMemoryRouter(memoryRouter, { retireOwnerMemoryWrites: true })
-  store.personal.attachMemoryRouter(memoryRouter, { retireLegacyKnowledgeWrites: true })
-
   const hookBus = new HookBus()
   const toolPlane = new UnifiedToolPlane()
 
@@ -276,22 +263,60 @@ export async function wireCoreSubsystems(params: {
     if (!packRegistry.get(id) && !disabledPacks.has(id)) throw new Error('Requested scenario pack could not be loaded: ' + id)
   }
 
+  const triageChatModel = config?.triageModel
+    ? adaptTriageToChatModelPort(config.triageModel)
+    : undefined
+  const people = createPeopleDirectory({
+    store, owner: ownerForKnowledge, dualBrain, sourceService: params.sourceService,
+    nowMs: () => options.clock.now().getTime(), onError: config?.onError,
+  })
+  packCleanups.push(() => people.stop())
+  const memoryRouter = new MemoryRouter({
+    people,
+    store,
+    dualBrain,
+    scopedVectors,
+    ...(triageChatModel ? { triageModel: triageChatModel } : {}),
+    nowMs: () => options.clock.now().getTime(),
+  })
+  await memoryRouter.init(ownerForKnowledge)
+  store.ownerMemory.attachMemoryRouter(memoryRouter, { retireOwnerMemoryWrites: true })
+  store.personal.attachMemoryRouter(memoryRouter, { retireLegacyKnowledgeWrites: true })
+
   const voicePackEntry = packRegistry.voiceCapability()
   const voiceService: VoiceStreamPort | undefined = voicePackEntry?.createVoiceService({
     dualBrain,
     store: { packKv: store.packKv },
     loopLedger: store.openLoops,
     onTranscript: async transcript => { await store.context.services.perceptionBridge?.ingestVoiceTranscript(transcript) },
-    ...(config?.triageModel ? { triageModel: config.triageModel } : {}),
+    getReadingModels: () => store.context.services.readingModels,
+    readingAccess: (owner, stream) => {
+      if (owner !== ownerForKnowledge) return
+      const ref = streamSchema.safeParse(stream)
+      if (ref.success) return config?.chief?.streamSensitivity?.(ref.data) ?? 'unknown'
+    },
+    readTranscript: slug => dualBrain.readPage('work', slug),
     nowMs: () => options.clock.now().getTime(),
   })
+  if (voiceService?.resumePending) {
+    store.context.services.onReadingResume.add(async () => { await voiceService.resumePending?.(ownerForKnowledge) })
+  }
 
   const skillLoader = new SkillLoader({
+    stateDir: options.paths?.stateDir ?? stateDir,
     ...(options.skills?.workspaceDir ? { workspaceDir: options.skills.workspaceDir } : {}),
     ...(options.skills?.userSkillsDir ? { userSkillsDir: options.skills.userSkillsDir } : {}),
     ...(options.skills?.builtinPlaybooksDir ? { builtinPlaybooksDir: options.skills.builtinPlaybooksDir } : {}),
     watch: options.skills?.watch ?? true,
   })
+  if (options.paths && options.dbPath !== ':memory:') {
+    try {
+      skillLoader.publishBuiltins(skillLoader.publisher)
+    } catch (error) {
+      config?.onError?.(error)
+    }
+  }
+  packCleanups.push(packRegistry.bindSkillLoader(skillLoader))
   workspaceContextManager.bindRuntime({ skillLoader })
   const proposalApplier = new ProposalApplier({ store, dualBrain, skillLoader, policyGate })
 
@@ -307,9 +332,22 @@ export async function wireCoreSubsystems(params: {
   })
 
   const runtimeRegistry = options.runtime?.runtimeRegistry ?? new RuntimeRegistry()
-  if (!runtimeRegistry.has('acp')) runtimeRegistry.register(new AcpRuntimeAdapter())
+  const getUsage = () => store.context.services.usage
+  if (!runtimeRegistry.has('acp')) runtimeRegistry.register(new AcpRuntimeAdapter({ getUsage }))
   for (const agent of options.runtime?.acpAgents ?? []) {
-    if (!runtimeRegistry.has(agent.id)) runtimeRegistry.register(new AcpRuntimeAdapter(agent))
+    if (!runtimeRegistry.has(agent.id)) runtimeRegistry.register(new AcpRuntimeAdapter({ ...agent, getUsage }))
+  }
+  if (options.runtime?.programDiscovery) {
+    const assistants = new ProgramAssistants({
+      store, owner: ownerForKnowledge, runtime: runtimeRegistry, now: () => options.clock.now().getTime(),
+    })
+    const programs = new ProgramDirectory({
+      ...options.runtime.programDiscovery,
+      reconcile: (statuses, agents) => assistants.reconcile(statuses, agents),
+    })
+    store.context.services.programAssistants = assistants
+    store.context.services.programs = programs
+    await programs.refresh()
   }
   if (!runtimeRegistry.has('pty')) runtimeRegistry.register(new PtyRuntimeAdapter())
   if (!runtimeRegistry.has('microvm')) {
@@ -369,6 +407,7 @@ export async function wireCoreSubsystems(params: {
     dualBrain,
     nowMs: () => options.clock.now().getTime(),
     regressionDir,
+    nightlyReading: { streamSensitivity: config?.chief?.streamSensitivity },
     defaultConsolidate: defaultDreamConsolidate,
     defaultEvalRunner: defaultDreamEvalRunner,
     deviceStateProvider: readDeviceStateFromPresence,
@@ -416,8 +455,9 @@ export function wireAgentSpecSync(params: {
   packRegistry: ScenarioPackRegistry
   routineScheduler: import('../proactivity/routines.ts').RoutineScheduler
   ownerForKnowledge: string
+  memoryRouter: MemoryRouter
 }): { specSync: AgentSpecSyncService; tempAgentsDir: string | undefined; seeded: Set<string> } {
-  const { options, config, store, packRegistry, routineScheduler, ownerForKnowledge } = params
+  const { options, config, store, packRegistry, routineScheduler, ownerForKnowledge, memoryRouter } = params
   let tempAgentsDir: string | undefined
   const agentsDir = options.runtime?.agentsDir
     ?? (options.dbPath !== ':memory:'
@@ -432,7 +472,11 @@ export function wireAgentSpecSync(params: {
     defaultOwner: ownerForKnowledge,
     nowMs: () => options.clock.now().getTime(),
     onError: config?.onError,
+    clearNotes: (owner, specId) => memoryRouter.clearNotes(owner, specId),
   })
+  if (config?.chief) {
+    seedChiefSpec(store.harness, ownerForKnowledge, options.initialChiefModel ?? config.chief.model.model, options.clock.now().getTime())
+  }
   const report = specSync.syncAll()
   if (options.runtime?.watchAgentSpecs) {
     specSync.startWatch()

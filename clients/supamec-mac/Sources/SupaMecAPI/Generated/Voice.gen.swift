@@ -191,13 +191,15 @@ public struct VoiceIngestResult: Codable, Hashable, Sendable {
   public var page: Page?
   public var openLoopsCreated: [OpenLoopsCreatedItem]
   public var summaryMarkdown: String
+  public var waiting: Waiting?
 
-  public init(meetingId: String, slug: String, page: Page? = nil, openLoopsCreated: [OpenLoopsCreatedItem], summaryMarkdown: String) {
+  public init(meetingId: String, slug: String, page: Page? = nil, openLoopsCreated: [OpenLoopsCreatedItem], summaryMarkdown: String, waiting: Waiting? = nil) {
     self.meetingId = meetingId
     self.slug = slug
     self.page = page
     self.openLoopsCreated = openLoopsCreated
     self.summaryMarkdown = summaryMarkdown
+    self.waiting = waiting
   }
 }
 
@@ -263,6 +265,36 @@ extension VoiceIngestResult.OpenLoopsCreatedItem {
       (.iOwe, "i_owe"),
       (.owedToMe, "owed_to_me"),
       (.waitingOn, "waiting_on"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension VoiceIngestResult {
+  public enum Waiting: CoreStringEnum {
+    case noReadingSource
+    case limit
+    case paused
+    case deadline
+    case invalidResponse
+    case providerError
+    case privacy
+    case permission
+    case unsupported
+    case depth
+    case undocumented(String)
+
+    public static let wireValues: [(Waiting, String)] = [
+      (.noReadingSource, "no_reading_source"),
+      (.limit, "limit"),
+      (.paused, "paused"),
+      (.deadline, "deadline"),
+      (.invalidResponse, "invalid_response"),
+      (.providerError, "provider_error"),
+      (.privacy, "privacy"),
+      (.permission, "permission"),
+      (.unsupported, "unsupported"),
+      (.depth, "depth"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }

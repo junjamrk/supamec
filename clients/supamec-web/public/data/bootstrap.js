@@ -1,15 +1,16 @@
 /**
  * One refresh of everything the desk renders, read from Core in parallel. Each read degrades on its
- * own: a route the caller may not use (a paired phone, see core/remote/route-policy.ts) or a feature
- * that is not configured leaves its part empty instead of failing the page.
+ * own. Brain sections distinguish failed reads from empty results and skipped local-only routes.
  */
 import { buildDeskSnapshot } from './desk-model.js'
 import { buildMeView } from './me-model.js'
 import { buildRuntimeView } from './runtime-model.js'
+import { buildWorkspace } from './workspace.js'
+import { indexSessions } from './session-model.js'
+import { chiefMessages } from './chief.js'
 import { localState } from './local-state.js'
 
 const PROBE_TTL_MS = 60_000
-const TRANSCRIPT_SESSIONS = 6
 
 /** Runtime probing runs canaries; reuse its answer for a minute. */
 const probeCache = { at: 0, value: null }
@@ -36,23 +37,11 @@ async function knowledgeFor(core, notifications) {
   return Object.fromEntries(entries.filter(([, kw]) => kw))
 }
 
-/** Transcripts and working-tree diffs of the most recent sessions, live ones first. */
-async function sessionDetails(core, sessions) {
-  const recent = [...sessions].sort((a, b) => (b.state === 'stopped' ? 0 : 1) - (a.state === 'stopped' ? 0 : 1)).slice(0, TRANSCRIPT_SESSIONS)
-  const read = async (s, part) => [s.sessionId, (await settle(core.get(`/api/harness/sessions/${encodeURIComponent(s.sessionId)}/${part}`), null)).value]
-  const [transcripts, diffs] = await Promise.all([
-    Promise.all(recent.map(s => read(s, 'transcript'))),
-    Promise.all(recent.filter(s => s.worktreePath).map(s => read(s, 'diff'))),
-  ])
-  const present = entries => Object.fromEntries(entries.filter(([, v]) => v))
-  return { transcripts: present(transcripts), diffs: present(diffs) }
-}
-
 const LOG_STATUS = { working: 'running', blocked: 'running', done: 'done', failed: 'stale' }
 
 /** Per-runtime activity: its harness sessions, newest first. */
 function agentLogsOf(runtime, episodes) {
-  const logs = {}
+  const logs = Object.create(null)
   for (const s of [...runtime.sessions].sort((a, b) => b.updatedAt - a.updatedAt)) {
     const last = s.turns.at(-1)
     ;(logs[s.runtimeId] ??= []).push({
@@ -63,38 +52,52 @@ function agentLogsOf(runtime, episodes) {
   return logs
 }
 
-export async function loadBootstrap(core, connection) {
+export async function loadBootstrap(core, connection, openedRun) {
   const emptyLedger = { pending_me: [], waiting_other: [], done_today: [], life: [], snoozed: [] }
-  const [ledger, notifications, briefings, rules, chats, feed, stop, harness, approvals, specs, clues, routines, memory, memoryStatus, connectors, runtimes] =
+  const [ledger, notifications, briefings, rules, sessions, feed, stop, harness, approvals, specs, clues, routines, results, memory, memoryStatus, runtimes, pages] =
     await Promise.all([
       settle(core.get('/api/ledger'), emptyLedger),
       settle(core.get('/api/notifications'), { items: [] }),
       settle(core.get('/api/briefings'), { windows: [] }),
       settle(core.get('/api/rules'), { items: [] }),
-      settle(core.get('/api/account/chats'), { enabled: false, items: [] }),
+      settle(core.get('/api/sessions'), { sessions: [] }),
       settle(core.get('/api/account/feed'), { sources: [] }),
-      settle(core.get('/api/stop'), { stopped: false }),
+      settle(core.get('/api/stop'), null),
       settle(core.get('/api/harness/runs'), { runs: [], sessions: [], specs: [] }),
       settle(core.get('/api/harness/approvals'), { approvals: [] }),
       settle(core.get('/api/harness/specs'), null),
       settle(core.get('/api/clues', { limit: 100 }), { clues: [] }),
-      settle(core.get('/api/routines'), { items: [] }),
+      settle(core.get('/api/routines'), null),
+      settle(core.get('/api/routines/results'), null),
       settle(core.get('/api/memory'), { items: [] }),
       settle(core.get('/api/memory/status'), null),
-      settle(core.get('/api/connectors'), { items: [] }),
       settle(probe(core), { runtimes: {}, providers: {} }),
+      connection.mode === 'local' ? settle(core.get('/api/brain/pages'), { items: [] }) : null,
     ])
   const notificationItems = notifications.value.items ?? []
-  const [knowledge, { transcripts, diffs }] = await Promise.all([
-    knowledgeFor(core, Array.isArray(notificationItems) ? notificationItems : []),
-    sessionDetails(core, harness.value.sessions ?? []),
-  ])
-  const local = localState.read()
+  const knowledge = await knowledgeFor(core, Array.isArray(notificationItems) ? notificationItems : [])
+  const index = indexSessions(sessions.value.sessions)
+  if (openedRun && !harness.value.runs.some(r => r.runId === openedRun.run.runId) &&
+      index.records.some(s => s.kind === 'worktree' && s.owner === openedRun.run.owner && s.runIds?.includes(openedRun.run.runId))) {
+    harness.value = {
+      ...harness.value, runs: [...harness.value.runs, openedRun.run], sessions: [...harness.value.sessions, ...openedRun.sessions],
+    }
+  }
+  const roster = specs.value?.specs ?? harness.value.specs ?? []
+  const chiefs = index.records.filter(row => row.kind === 'superagent')
+  const room = chiefs.length === 1 ? chiefs[0] : null
+  const owner = typeof room?.owner === 'string' && room.owner.trim() && room.id &&
+    index.records.every(row => row.owner === room.owner) && (!stop.ok || stop.value?.owner === room.owner)
+    ? room.owner : null
+  const local = localState(owner, connection.mode).read()
   const runtime = buildRuntimeView({
     probe: runtimes.value, harness: harness.value, approvals: approvals.value.approvals ?? [],
-    specs: specs.value?.specs ?? harness.value.specs ?? [], transcripts, diffs, local,
+    specs: roster, local,
+    chiefSpecId: room?.specId,
+    assistantIds: new Set(index.records.filter(s => s.kind === 'assistant').map(s => s.specId)),
   })
   const raw = {
+    owner,
     coreUrl: connection.mode === 'local' ? 'http://127.0.0.1:8766' : location.origin,
     fetchedAt: Date.now(),
     ledgerAvailable: ledger.ok,
@@ -102,28 +105,46 @@ export async function loadBootstrap(core, connection) {
     notifications: Array.isArray(notificationItems) ? notificationItems : [],
     knowledge,
     briefings: briefings.value.windows ?? [],
+    routines: routines.value?.items ?? null,
+    results: results.value?.items ?? null,
+    nextBriefingAt: results.value?.nextBriefingAt,
     rules: rules.value.items ?? [],
-    chats: { enabled: false, items: [], ...chats.value },
+    sessions: index,
+    memoryAvailable: memory.ok,
+    pagesAvailable: pages?.ok,
+    pages: pages?.value?.items ?? [],
+    people: pages?.value?.people ?? [],
     feedSources: feed.value.sources ?? [],
-    stop: stop.value,
+    stop: stop.ok && typeof stop.value?.stopped === 'boolean' && stop.value.stopped === stop.value.on
+      && index.records.every(row => row.owner === stop.value.owner) ? stop.value : null,
     harness: { runs: harness.value.runs ?? [], sessions: harness.value.sessions ?? [] },
     clues: clues.value.clues ?? [],
-    defaultAgent: runtime.runtimes.find(r => r.auth === 'ok')?.id ?? null,
+    defaultAgent: runtime.runtimes.find(r => !r.hidden && r.auth === 'ok')?.id ?? null,
   }
   const desk = buildDeskSnapshot(raw, local)
+  for (const session of runtime.sessions) {
+    const ep = desk.episodes.find(e => e.primaryId === session.originRef)
+    session.episodeId = ep?.id ?? null
+    session.episodeTitle = ep?.title ?? null
+  }
+  const me = buildMeView({
+    memory: memory.value.items ?? [], memoryStatus: memoryStatus.value,
+    profile: local.profile,
+  })
+  const [workspace, messages] = await Promise.all([
+    buildWorkspace({ core, connection, runtime, me, desk, specs: roster, raw }),
+    chiefMessages(core, owner && room),
+  ])
+  workspace.chief.messages = messages
+  workspace.chief.scope = owner && JSON.stringify([connection.mode, raw.coreUrl, owner, room.id])
   return {
-    ...desk,
-    runtime,
-    me: buildMeView({
-      routines: routines.value.items ?? [], memory: memory.value.items ?? [], memoryStatus: memoryStatus.value,
-      connectors: connectors.value.items ?? [], profile: local.profile,
-    }),
-    agents: runtime.runtimes.map(r => ({ id: r.id, name: r.name, role: r.authHint || r.version || 'ACP', img: r.preset === 'custom' ? 'supamec' : r.preset })),
+    ...desk, runtime, me, workspace: { ...workspace, sessionsAvailable: sessions.ok },
+    agents: runtime.runtimes.map(r => ({ id: r.id, name: r.name, role: r.authHint || r.version || 'ACP', preset: r.preset, img: r.preset === 'custom' ? 'supamec' : r.preset })),
     agentLogs: agentLogsOf(runtime, desk.episodes),
     connection: { mode: connection.mode },
     /** Which writes this caller may make, mirroring core/remote/route-policy.ts for paired devices. */
     can: connection.mode === 'local'
-      ? { send: true, chief: true, harness: true, specs: true, routines: true, memory: true, rules: true, stop: true }
-      : { send: true, chief: true, harness: true, specs: false, routines: true, memory: true, rules: true, stop: true },
+      ? { send: true, chief: messages !== null, harness: true, specs: true, sessions: sessions.ok, routines: true, memory: true, rules: true, stop: true }
+      : { send: true, chief: messages !== null, harness: true, specs: false, sessions: false, routines: false, memory: true, rules: true, stop: true },
   }
 }

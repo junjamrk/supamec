@@ -1,5 +1,5 @@
 import { normalizeMecHeaders, readMecFetchHeader } from '../../bootstrap/legacy-compat.ts'
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
@@ -84,11 +84,13 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
   interface NodeSession {
     transport: StreamableHTTPServerTransport
     mcp: CoreMcpServerHandle
+    principal: string
     lastSeenAt: number
   }
   interface WebSession {
     transport: WebStandardStreamableHTTPServerTransport
     mcp: CoreMcpServerHandle
+    principal: string
     lastSeenAt: number
   }
 
@@ -133,8 +135,9 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
     return expiredNode.length + expiredWeb.length
   }
 
-  const authorizeRequest = (presented: string | null): { ok: true; serverOptions: CoreMcpServerOptions } | { ok: false; error: string } => {
+  const authorizeRequest = (presented: string | null): { ok: true; serverOptions: CoreMcpServerOptions; principal: string } | { ok: false; error: string } => {
     if (!presented) return { ok: false, error: 'Unauthorized MCP session token' }
+    const principal = createHash('sha256').update(presented).digest('hex')
     if (options.sessionTokenSecret && presented.startsWith(SESSION_TOKEN_PREFIX)) {
       const verified = verifySessionToken(presented, options.sessionTokenSecret, {
         ...(options.db ? { db: options.db } : {}),
@@ -147,15 +150,18 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       const allowedTools = intersectAllowedTools(options.allowedTools, verified.claims.allowedTools)
       return {
         ok: true,
+        principal,
         serverOptions: {
           ...options,
+          binding: { sessionId: verified.claims.sessionId, runId: verified.claims.runId },
+          origin: 'agent_inferred',
           owner: verified.claims.owner,
           maxSensitivity: tighterSensitivity(options.maxSensitivity, verified.claims.maxSensitivity),
           ...(allowedTools !== undefined ? { allowedTools } : {}),
         },
       }
     }
-    return safeTokenMatch(presented, token) ? { ok: true, serverOptions: options } : { ok: false, error: 'Unauthorized MCP session token' }
+    return safeTokenMatch(presented, token) ? { ok: true, principal, serverOptions: options } : { ok: false, error: 'Unauthorized MCP session token' }
   }
 
   return {
@@ -175,6 +181,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       const sessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId
       if (sessionId && nodeSessions.has(sessionId)) {
         const existing = nodeSessions.get(sessionId)!
+        if (existing.principal !== auth.principal) { res.writeHead(403); res.end(); return }
         existing.lastSeenAt = nowMs()
         await existing.transport.handleRequest(req, res, parsedBody)
         return
@@ -193,7 +200,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator,
         enableJsonResponse,
-        onsessioninitialized: (sid) => { nodeSessions.set(sid, { transport, mcp, lastSeenAt: nowMs() }) },
+        onsessioninitialized: (sid) => { nodeSessions.set(sid, { transport, mcp, principal: auth.principal, lastSeenAt: nowMs() }) },
         onsessionclosed: (sid) => { void cleanupNodeSession(sid) },
       })
       transport.onclose = () => { if (transport.sessionId) void cleanupNodeSession(transport.sessionId) }
@@ -209,6 +216,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       const sessionId = req.headers.get('mcp-session-id') ?? undefined
       if (sessionId && webSessions.has(sessionId)) {
         const existing = webSessions.get(sessionId)!
+        if (existing.principal !== auth.principal) return new Response(null, { status: 403 })
         existing.lastSeenAt = nowMs()
         return existing.transport.handleRequest(req)
       }
@@ -225,7 +233,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator,
         enableJsonResponse,
-        onsessioninitialized: (sid) => { webSessions.set(sid, { transport, mcp, lastSeenAt: nowMs() }) },
+        onsessioninitialized: (sid) => { webSessions.set(sid, { transport, mcp, principal: auth.principal, lastSeenAt: nowMs() }) },
         onsessionclosed: (sid) => { void cleanupWebSession(sid) },
       })
       transport.onclose = () => { if (transport.sessionId) void cleanupWebSession(transport.sessionId) }

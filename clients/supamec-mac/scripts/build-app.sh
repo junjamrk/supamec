@@ -1,5 +1,5 @@
 #!/bin/bash
-# Self-contained monorepo builder for SupaMec.app (pure SwiftUI/AppKit, zero WebKit, no external upstream path).
+# Self-contained monorepo builder for SupaMec.app (SwiftUI/AppKit with a sandboxed package surface).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -50,7 +50,8 @@ while [[ $# -gt 0 ]]; do
 Usage: build-app.sh [--debug|--release] [--out <dir>] [--gallery] [--bundle-core] [--notarize]
 
 Builds the signed native macOS app bundle (`SupaMec.app`) directly from the
-in-repo SwiftPM package `clients/supamec-mac` (`SupaMecMac` + `SupaMecClient`).
+in-repo SwiftPM package `clients/supamec-mac` (`SupaMecMac`, `SupaMecClient`,
+`supamec-computer-use` and `supamec-provider-keychain`).
 Default output directory: <repo>/dist
 
   --bundle-core  Ship Node and Core inside the app; it starts Core itself when
@@ -113,7 +114,7 @@ if [[ "$GALLERY" -eq 1 ]]; then
   xcrun swiftc -swift-version 5 -parse-as-library ${SWIFT_OPT_FLAGS[@]+"${SWIFT_OPT_FLAGS[@]}"} \
     -target "$(uname -m)-apple-macosx13.0" \
     -module-cache-path "$BIN_PATH/ModuleCache" \
-    -I "$BIN_PATH/Modules" \
+    -I "$BIN_PATH" -I "$BIN_PATH/Modules" \
     "$STAGE_DIR"/*.swift \
     "$BIN_PATH/libSupaMecClient.a" \
     -o "$BUNDLE/MacOS/SupaMecMac"
@@ -122,6 +123,12 @@ else
   BIN_PATH=$(swift build ${SWIFT_SANDBOX_FLAGS[@]+"${SWIFT_SANDBOX_FLAGS[@]}"} -c "$CONFIG" --show-bin-path)
   cp "$BIN_PATH/SupaMecMac" "$BUNDLE/MacOS/SupaMecMac"
 fi
+
+swift build ${SWIFT_SANDBOX_FLAGS[@]+"${SWIFT_SANDBOX_FLAGS[@]}"} -c "$CONFIG" --product supamec-computer-use
+cp "$BIN_PATH/supamec-computer-use" "$BUNDLE/MacOS/supamec-computer-use"
+swift build ${SWIFT_SANDBOX_FLAGS[@]+"${SWIFT_SANDBOX_FLAGS[@]}"} -c "$CONFIG" --product supamec-provider-keychain
+cp "$BIN_PATH/supamec-provider-keychain" "$BUNDLE/MacOS/supamec-provider-keychain"
+cp "$REPO_ROOT/third_party/orca/LICENSE" "$BUNDLE/Resources/supamec-computer-use-LICENSE.txt"
 
 # Copy bundled native assets + sprites + SwiftPM resource bundle (if present).
 cp -R "$PKG_DIR/Resources/." "$BUNDLE/Resources/"
@@ -178,7 +185,9 @@ SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   SIGN_FLAGS+=(--options runtime --timestamp)
 fi
-# Sign inside-out: native addons, then the Node runtime, then the app.
+# Sign bundled executables before sealing the app.
+codesign "${SIGN_FLAGS[@]}" --identifier "$BUNDLE_ID.computer-use" "$BUNDLE/MacOS/supamec-computer-use"
+codesign "${SIGN_FLAGS[@]}" --identifier "$BUNDLE_ID.provider-keychain" "$BUNDLE/MacOS/supamec-provider-keychain"
 if [[ -d "$BUNDLE/Resources/core-runtime" ]]; then
   while IFS= read -r -d '' native; do
     codesign "${SIGN_FLAGS[@]}" "$native"
@@ -188,8 +197,13 @@ fi
 codesign "${SIGN_FLAGS[@]}" --entitlements "$SCRIPT_DIR/app.entitlements" --identifier "$BUNDLE_ID" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 
-if otool -L "$BUNDLE/MacOS/SupaMecMac" | grep -qi webkit; then
-  echo "ERROR: unexpected WebKit linkage in $BUNDLE/MacOS/SupaMecMac" >&2
+# Only third-party package surfaces may use WebKit. The rest of the shell is native.
+if grep -Ern --include='*.swift' 'import[[:space:]]+WebKit' Sources | grep -v '^Sources/SupaMecClient/NativeSandbox.swift:'; then
+  echo "ERROR: WebKit must be confined to NativeSandbox.swift" >&2
+  exit 1
+fi
+if ! otool -L "$BUNDLE/MacOS/SupaMecMac" | grep -i 'WebKit.framework/' >/dev/null; then
+  echo "ERROR: missing package surface support in $BUNDLE/MacOS/SupaMecMac" >&2
   exit 1
 fi
 

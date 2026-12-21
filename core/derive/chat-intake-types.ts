@@ -6,7 +6,7 @@ import type { HookBus } from '../hooks/bus.ts'
 import type { ConfidenceLevel, FunnelTier, UrgencyLevel } from './funnel.ts'
 import { hostTimeZone } from '../clock.ts'
 
-export const chatPromptVersion = 'owner-chat-v2'
+export { rubricVersion as chatPromptVersion } from '../reading/rubric.ts'
 export const DEFAULT_TIME_ZONE = hostTimeZone()
 
 export const chatOutput = z.object({
@@ -36,12 +36,11 @@ export type ChatScope = {
   sensitivity: 'normal' | 'unknown' | 'l4'
   reminders?: boolean
   timeZone?: string
-  /** When true, also evaluate ambient group messages into L3 low-confidence candidates. */
-  wideIntake?: boolean
+  session?: string
+  direct?: boolean
+  muted?: boolean
   /** DeepSeek-style observe mode: record shadow verdicts without emitting live notifications. */
   observeOnly?: boolean
-  /** Optional path to `work-brain` markdown KB directory for alias/context lookup. */
-  workBrainDir?: string
   /** Optional SQLite DB containing `outbound_echo_registry` for 1-hop anti-ping-pong checks. */
   echoDb?: DatabaseSync
   /** Optional HookBus for emitting `outbound.owner_replied` when owner lines arrive. */

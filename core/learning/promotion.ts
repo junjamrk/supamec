@@ -6,6 +6,7 @@ import {
 } from './replay.ts'
 import { runSprt, type SprtConfig, type SprtResult } from './sprt.ts'
 import type { LearningLedger } from './store.ts'
+import type { SkillPromotionGateResult } from './skill-gate.ts'
 
 /** Three checks that cannot all come from the same run, the same file or the same claim. */
 export const MIN_INDEPENDENT_MACHINE_SOURCES = 3
@@ -27,6 +28,7 @@ export interface PromotionGateInput {
   run?: CounterfactualRunner
   /** Defaults to the recorded inputs of the tasks that justified the artifact. */
   cases?: readonly ReplayCase[]
+  skillGate?: SkillPromotionGateResult
   sprt?: SprtConfig
   maxCases?: number
   nowMs?: number
@@ -57,7 +59,7 @@ export async function runPromotionGate(input: PromotionGateInput): Promise<Promo
   const finish = (result: PromotionGateResult): PromotionGateResult => {
     ledger.recordGateResult(owner, artifact.artifactId, {
       promoted: result.promoted, reason: result.reason, sources: result.independentSources,
-      ...(result.replay ? { replay: { wins: result.replay.wins, losses: result.replay.losses, ties: result.replay.ties, abstentions: result.replay.abstentions, byKind: result.replay.byKind } } : {}),
+      ...(result.replay ? { replay: result.replay } : {}),
       ...(result.sprt ? { sprt: result.sprt } : {}),
       checkedAt: input.nowMs ?? Date.now(),
     }, input.nowMs)
@@ -105,10 +107,21 @@ export async function runPromotionGate(input: PromotionGateInput): Promise<Promo
   if (replay.wins + replay.losses === 0) {
     return finish({ promoted: false, reason: 'replay produced no decidable pairs', independentSources, replay, sprt: null })
   }
-  if (artifact.kind === 'rule' && replay.losses > 0) {
-    return finish({ promoted: false, reason: `rule regressed ${replay.losses} replayed task(s)`, independentSources, replay, sprt: null })
-  }
   const sprt = runSprt(replay.wins, replay.losses, input.sprt)
+  if ((artifact.kind === 'rule' || artifact.kind === 'skill') && replay.losses > 0) {
+    return finish({ promoted: false, reason: `${artifact.kind} regressed ${replay.losses} replayed task(s)`, independentSources, replay, sprt })
+  }
+  const skill = input.skillGate
+  if (skill) {
+    const matches = skill.cases?.length === replay.cases.length && replay.cases.every((pair, index) => {
+      const other = skill.cases?.[index]
+      return other?.taskId === pair.taskId && other.withPassed === pair.withPassed && other.withoutPassed === pair.withoutPassed
+    })
+    if (!skill.passed || skill.sprt?.decision !== 'accept' || skill.losses || !matches) {
+      return finish({ promoted: false, reason: skill.passed ? 'Skill and rule replay disagree' : skill.reason,
+        independentSources, replay, sprt })
+    }
+  }
   return finish({
     promoted: sprt.decision === 'accept',
     reason: `sprt ${sprt.decision} (wins=${replay.wins} losses=${replay.losses} llr=${sprt.logLikelihoodRatio.toFixed(2)} bound=${sprt.upperBound.toFixed(2)})`,

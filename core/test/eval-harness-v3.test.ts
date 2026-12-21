@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
+import { z } from 'zod'
 import { formatRef } from '../domain.ts'
 import {
   analyzeDraftEditDiff,
   applyAceDeltas,
   collectReflectorInputs,
   distillSkillCandidates,
+  distillSkillCandidatesAsync,
   EXPEL_INITIAL_SCORE,
   formatLineAnchor,
   normalizeTrajectoryPatternSlug,
@@ -489,18 +488,21 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.ok(l3Res.weeklySummary!.archivedEntriesCount >= 1)
     assert.ok(l3Res.weeklySummary!.distilledSkills.some(s => s.slug === 'release-canary-check'))
 
-    const candidateSkillPath = join(skillsDir, 'candidates', 'release-canary-check', 'SKILL.md')
-    assert.ok(existsSync(candidateSkillPath))
-    const skillMd = readFileSync(candidateSkillPath, 'utf8')
+    const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:release-canary-check' })
+    assert.equal(draft?.status, 'open')
+    assert.equal(draft.payload.state, 'proposed')
+    const skillMd = String(draft.payload.skillMarkdown)
     assert.ok(skillMd.includes('name: release-canary-check'))
     assert.ok(skillMd.includes('Run core:typecheck'))
-    assert.equal(existsSync(join(skillsDir, 'candidates', 'one-off-task', 'SKILL.md')), false)
+    assert.equal(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:one-off-task' }).length, 0)
+    assert.equal(existsSync(join(skillsDir, 'candidates')), false)
 
     const archiveContent = router.memfs.readFile('work', 'ARCHIVE.md') ?? ''
     assert.ok(archiveContent.includes('Expired freeze note'))
 
     // Verify distillSkillCandidates standalone idempotency
     const distilledAgain = distillSkillCandidates({
+      db: store.rawDb,
       claims: router.claims,
       owner: OWNER,
       brain: 'work',
@@ -508,6 +510,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       nowMs,
     })
     assert.equal(distilledAgain.length, 1)
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: draft.scopeKey }), [draft])
   })
 
   it('runs embedding-free EvalHarnessV3 comparative benchmark (vs no_memory & raw_grep), quote_verify, McNemar flips, lexical revert guard (>= 0.75), and undo regression YAML', async (t) => {
@@ -867,9 +870,11 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.ok(diff.originalLength > 320)
     assert.ok(diff.toneTrims.length > 0, 'Expected tone trim extracted')
     assert.ok(diff.formattingShifts.length > 0, 'Expected formatting shift extracted')
-    assert.ok(diff.sensitiveRedactions.some(r => r.includes('$42000') || r.includes('internal-phoenix-v2')), 'Expected sensitive redaction past char 260')
+    assert.ok(diff.removedLines.some(r => r.includes('$42000') && r.includes('internal-phoenix-v2')), 'Expected full source diff past char 260')
+    assert.ok(diff.sensitiveRedactions.length > 0)
+    assert(!diff.sensitiveRedactions.some(r => r.includes('$42000') || r.includes('internal-phoenix-v2')), 'Never quote a protected value in a rule')
 
-    // 3. Controlled evolution: style-playbook/coding-soul/human are evolvable; SOUL/work-rules/policy stay locked
+    // 3. Style and coding edits are allowed. Owner identity, SOUL, work rules and policy stay locked.
     const nowMs = Date.parse('2026-12-07T02:00:00.000Z')
     router.claims.recordLearningSignal({
       signalId: 'sig_edit_long_1',
@@ -906,13 +911,25 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     })
     assert.equal(dualRes.skipped, false)
     assert.equal(dualRes.private.run?.status, 'committed')
-    const stylePage = router.dualBrain.readPage('private', 'system/style-playbook', 'owner')!
-    assert.ok(
-      stylePage.compiledTruth.includes('internal-phoenix-v2') || stylePage.compiledTruth.includes('$42000') || stylePage.compiledTruth.includes('Condensed') || stylePage.compiledTruth.includes('bullet'),
-      `Expected style-playbook.md to evolve from full draft_edited diff, got: ${stylePage.compiledTruth}`,
-    )
+    const styleFile = 'system/style-playbook.md'
+    const assertPublishedStyle = (expected: readonly string[]) => {
+      const page = router.dualBrain.readPage('private', 'system/style-playbook', 'owner')
+      assert.ok(page)
+      const markdown = readFileSync(join(router.dualBrain.privateBrainDir, styleFile), 'utf8')
+      // The source diff may include removed values. Neither the rules nor the page history may quote them.
+      for (const text of [page.compiledTruth, markdown]) {
+        assert.ok(!/internal-phoenix-v2|\$42000|\$9999|内部成本/iu.test(text), 'The style playbook disclosed protected draft content')
+      }
+      const lines = page.compiledTruth.split('\n')
+      const heading = lines.indexOf('## Learned Outbound Style Shifts')
+      assert.ok(heading >= 0)
+      assert.deepEqual(lines.slice(heading + 1), expected.map(rule => `- [score:${EXPEL_INITIAL_SCORE}] ${rule}`))
+    }
+    const firstEdits = ['Removed a line of the original draft', 'List item count changed']
+    assert.ok(dualRes.private.aceResult?.changedFiles.includes(styleFile))
+    assertPublishedStyle(firstEdits)
 
-    // Reflect code_review_feedback, verbal_correction, tool_policy_rejected into coding-soul / human + verify locked pages stay blocked
+    // Route the correction to its intended page, then verify the owner-only write boundary.
     const synthBundle = collectReflectorInputs({ store, claims: router.claims, owner: OWNER, brain: 'private' })
     synthBundle.learningSignals.push(
       {
@@ -953,6 +970,10 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       },
     )
     const detDeltas = reflectSignalsDeterministically(synthBundle)
+    const ownerFile = join(router.dualBrain.privateBrainDir, 'system', 'human.md')
+    const previousOwnerFile = readFileSync(ownerFile)
+    assert.ok(detDeltas.some(op => op.op === 'ADD_BULLET' && op.slug === 'system/human'
+      && op.text === 'Owner prefers morning summaries before 09:30.'))
     const aceRes = applyAceDeltas({
       targetRepoDir: router.dualBrain.privateBrainDir,
       brain: 'private',
@@ -965,10 +986,21 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
         { op: 'ADD_BULLET', slug: 'autonomy/send-mode/policy', text: 'Attempt to mutate policy' },
       ],
     })
+    // The aggregate includes edits attempted before the final file guard. Check every actual outcome.
     assert.ok(aceRes.appliedCount >= 3)
-    assert.equal(aceRes.blockedCount, 2, 'Locked soul and policy slugs must remain blocked')
-    assert.ok(readFileSync(join(router.dualBrain.privateBrainDir, 'system', 'coding-soul.md'), 'utf8').includes('Always keep git worktree clean on revert.'))
-    assert.ok(readFileSync(join(router.dualBrain.privateBrainDir, 'system', 'human.md'), 'utf8').includes('Owner prefers morning summaries before 09:30.'))
+    assert.equal(aceRes.blockedCount, 3)
+    assert.deepEqual(aceRes.outcomes.map(({ op, slug, status, reason }) => [op, slug, status, reason]), [
+      ['ADD_BULLET', 'system/coding-soul', 'applied', undefined],
+      ['ADD_BULLET', 'system/human', 'blocked', 'readonly_system_file'],
+      ['ADD_BULLET', 'system/coding-soul', 'applied', undefined],
+      ['ADD_BULLET', 'system/soul', 'blocked', 'protected_system_page'],
+      ['ADD_BULLET', 'autonomy/send-mode/policy', 'blocked', 'protected_system_page'],
+    ])
+    assert.ok(previousOwnerFile.equals(readFileSync(ownerFile)), 'Owner identity must stay byte-identical')
+    assert.deepEqual(aceRes.changedFiles, ['system/coding-soul.md'])
+    const coding = readFileSync(join(router.dualBrain.privateBrainDir, 'system', 'coding-soul.md'), 'utf8')
+    assert.ok(coding.includes('[core/knowledge/dream.ts] Always keep git worktree clean on revert.'))
+    assert.ok(coding.includes('Require explicit scope/approval before calling `git_push_force` (Never force push to main)'))
 
     const memfsCheck = new MemFS(join(stateDir, 'brains'))
     assert.throws(
@@ -981,7 +1013,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       (err: unknown) => err instanceof MemfsPreCommitError && err.violations.some(v => v.code === 'readonly_system_file'),
     )
 
-    // 4. Semantic patternSlug clustering (never UUID runId!) + unified <stateDir>/skills + ProposalApplier reload()
+    // 4. Cluster the two verified runs by task and keep trajectory prose out of published summaries.
     const slugA = normalizeTrajectoryPatternSlug({
       patternSlug: '550e8400-e29b-41d4-a716-446655440000',
       scopeKey: 'run_abc1234567',
@@ -1010,7 +1042,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
         goal: 'Triage gateway timeout logs and verify healthcheck',
         steps: ['Inspect gateway error logs', 'Run healthcheck endpoint'],
         failedCallsAndFixes: [{ tool: 'read_logs', error: 'missing range', fix: 'use last 15m' }],
-        outcome: 'success',
+        verdict: 'verified',
       },
       createdAt: new Date(nowMs + 5000).toISOString(),
     })
@@ -1025,7 +1057,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
         taskCategory: 'incident',
         goal: 'Triage gateway timeout logs and verify healthcheck',
         steps: ['Inspect gateway error logs', 'Confirm p99 latency recovery'],
-        outcome: 'success',
+        verdict: 'verified',
       },
       createdAt: new Date(nowMs + 6000).toISOString(),
     })
@@ -1037,48 +1069,67 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       brain: 'work',
     })
     assert.equal(l3SkillRes.run?.status, 'committed')
-    assert.ok(l3SkillRes.weeklySummary?.distilledSkills.some(s => s.slug === slugA && s.runCount === 2))
-    const candSkillPath = join(stateDir, 'skills', 'candidates', slugA, 'SKILL.md')
-    assert.ok(existsSync(candSkillPath), `Expected candidate skill at ${candSkillPath}`)
-    assert.ok(readFileSync(candSkillPath, 'utf8').includes('use last 15m'))
+    const expectedSkills = [{ slug: slugA, state: 'proposed', runCount: 2, brain: 'work', title: slugA }]
+    assert.deepEqual(l3SkillRes.weeklySummary?.distilledSkills, expectedSkills)
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
 
-    let reloadCalls = 0
-    const nestedSeatbelt = (() => {
-      if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) return false
-      const p = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-      return p.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(p.stderr ?? '')
-    })()
-    const shadowSandboxRunner: SandboxCommandRunner | undefined = nestedSeatbelt
-      ? async (cmd, args, opts) => {
-          const inner = cmd.endsWith('sandbox-exec') && args[0] === '-f' ? { bin: args[2]!, argv: args.slice(3) } : { bin: cmd, argv: [...args] }
-          const r = spawnSync(inner.bin, inner.argv, { cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: opts.timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] })
-          return { exitCode: r.status ?? (r.error ? 1 : 0), stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
-        }
-      : undefined
-    const applier = new ProposalApplier({
-      store,
-      dualBrain: router.dualBrain,
-      stateDir,
-      ...(shadowSandboxRunner ? { shadowSandboxRunner } : {}),
-      skillLoader: {
-        reload() {
-          reloadCalls += 1
-          return []
+    // Observe the actual draft at the in-memory refinement boundary before the distiller strips its body.
+    const draftInput = z.object({ slug: z.literal(slugA), baseSkillMarkdown: z.string() })
+    const drafts: string[] = []
+    const preview = await distillSkillCandidatesAsync({
+      claims: router.claims, owner: OWNER, brain: 'work', db: store.rawDb, nowMs: nowMs + 6500,
+      enableHarness2Compose: true,
+      triageModel: {
+        model: 'fixture',
+        async turn(request) {
+          for (const message of request.messages) {
+            if (message.role !== 'user' || !message.content.startsWith('{')) continue
+            const parsed = draftInput.safeParse(JSON.parse(message.content))
+            if (parsed.success) drafts.push(parsed.data.baseSkillMarkdown)
+          }
+          return {
+            text: request.usageContext?.purpose === 'pattern_name' ? slugA : '{}',
+            toolCalls: [], model: 'fixture', latencyMs: 1,
+            usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
+          }
         },
       },
     })
-    const db = (store as unknown as { db: DatabaseSync }).db
-    const skillPropRow = db.prepare("SELECT * FROM learning_proposals WHERE kind = 'skill_promote' AND scope_key = ?")
-      .get(`skill:${slugA}`) as Record<string, unknown>
-    assert.ok(skillPropRow)
-    const confirmRes = await applier.confirmAndApply({
-      owner: OWNER,
-      proposalId: String(skillPropRow.proposal_id),
-      nowMs: nowMs + 7000,
+    assert.deepEqual(preview, expectedSkills)
+    assert.equal(drafts.length, 1)
+    const [draftMarkdown] = drafts
+    assert.ok(draftMarkdown)
+    assert.match(draftMarkdown, /Pitfall \(read_logs\): missing range -> Fix: use last 15m/u)
+    assert.ok(draftMarkdown.includes('sig_uuid_traj_1') && draftMarkdown.includes('sig_uuid_traj_2'))
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+    assert.equal(existsSync(join(stateDir, 'skills', 'candidates', slugA, 'SKILL.md')), false)
+    assert.equal(existsSync(join(stateDir, 'skills', slugA, 'SKILL.md')), false)
+
+    // A legacy proposal already in storage still cannot bypass machine replay through manual approval.
+    const skillProp = store.ops.insertLearningProposal({
+      owner: OWNER, proposalId: 'legacy-incident', kind: 'skill_promote', scopeKey: 'skill:' + slugA,
+      payload: {
+        slug: slugA, brain: 'work', state: 'proposed',
+        skillMarkdown: `---\nname: ${slugA}\nstatus: candidate\n---\n## Verified Steps\n1. Check incident status.\n`,
+      },
+      createdAt: nowMs + 6600,
     })
-    assert.equal(confirmRes?.execution.applied, true)
-    assert.equal(reloadCalls, 1, 'ProposalApplier must invoke skillLoader.reload() on skill_promote')
-    assert.ok(existsSync(join(stateDir, 'skills', slugA, 'SKILL.md')))
+    assert.ok(skillProp)
+    assert.equal(skillProp.payload.state, 'proposed')
+    assert.equal(skillProp.status, 'open')
+
+    let reloadCalls = 0
+    const applier = new ProposalApplier({
+      store, dualBrain: router.dualBrain, skillLoader: { reload() { reloadCalls++ } },
+    })
+    const confirmRes = await applier.confirmAndApply({
+      owner: OWNER, proposalId: skillProp.proposalId, nowMs: nowMs + 7000,
+    })
+    assert.equal(confirmRes?.execution.applied, false)
+    assert.equal(confirmRes?.execution.detail, 'skill_requires_machine_replay')
+    assert.equal(reloadCalls, 0)
+    assert.deepEqual(store.ops.getLearningProposal(skillProp.proposalId), skillProp)
+    assert.equal(existsSync(join(stateDir, 'skills', slugA, 'SKILL.md')), false)
 
     // 5. >95-page topics/*/INDEX.md sharding has ZERO false penalty in EvalHarnessV3 / createDefaultDreamEvalRunner
     for (let i = 1; i <= 98; i += 1) {
@@ -1212,7 +1263,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     })
     assert.equal(fallbackRes.run?.status, 'committed')
     assert.ok((fallbackRes.aceResult?.appliedCount ?? 0) >= 1)
-    assert.ok(router.dualBrain.readPage('private', 'system/style-playbook', 'owner')?.compiledTruth.includes('$9999')
-      || router.dualBrain.readPage('private', 'system/style-playbook', 'owner')?.compiledTruth.includes('bullet'))
+    assert.ok(fallbackRes.aceResult?.changedFiles.includes(styleFile))
+    assertPublishedStyle([...firstEdits, 'Condensed draft by 56%'])
   })
 })

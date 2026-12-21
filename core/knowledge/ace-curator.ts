@@ -55,11 +55,8 @@ export {
   SKILL_DISTILL_TOOL_ALLOWLIST,
   distillSkillCandidates,
   distillSkillCandidatesAsync,
-  isReadOnlyDistilledSkill,
-  promoteSkillCandidateWithGate,
   validateDistilledSkillTools,
   type DistilledSkillToolValidation,
-  type PromoteSkillCandidateGateResult,
   type SkillToolRegistryLike,
 } from './curator/skill-distiller.ts'
 

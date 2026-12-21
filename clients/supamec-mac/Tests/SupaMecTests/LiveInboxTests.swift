@@ -46,48 +46,27 @@ private final class ReceiptPages: URLProtocol, @unchecked Sendable {
   }
 }
 
-@Test @MainActor func inboxBaselineDrainsAllPagesAndSubsequentSessionsOnlyAnnounceNewReceipts() async throws {
+@Test @MainActor func inboxBaselineDrainsAllPagesAndCursorsTrackNewReceipts() async throws {
   let domain = "supamec.test." + UUID().uuidString, defaults = UserDefaults(suiteName:domain)!
   defer { defaults.removePersistentDomain(forName:domain) }
-  var announced: [Int] = []
   func open(_ port: Int) throws -> (CoreInbox,LiveInbox) {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.protocolClasses = [ReceiptPages.self]
     let reader = CoreInbox(client:try CoreClient(baseURL:URL(string:"http://127.0.0.1:\(port)")!,token:"sample",configuration:cfg))
-    return (reader,LiveInbox(inbox:reader,defaults:defaults) { announced.append($0.decisionID) })
+    return (reader,LiveInbox(inbox:reader,defaults:defaults))
   }
   let (initial,first) = try open(21801)
   await first.refresh()
-  #expect(initial.notices.map(\.decisionId) == [3,2,1] && announced.isEmpty)
+  #expect(initial.notices.map(\.decisionId) == [3,2,1] && defaults.string(forKey:"v2.lastReceipt") == ReceiptPages.id(3))
   first.stop()
   let (resumed,second) = try open(21802)
   await second.refresh()
   await second.refresh()
-  #expect(resumed.notices.map(\.decisionId) == [4,3,2,1] && announced == [4])
+  #expect(resumed.notices.map(\.decisionId) == [4,3,2,1] && defaults.string(forKey:"v2.lastReceipt") == ReceiptPages.id(4))
   second.stop()
   // A previously saved cursor from a replaced database must rebaseline the account.
   let (replaced,third) = try open(21801)
   await third.refresh()
-  #expect(replaced.notices.map(\.decisionId) == [3,2,1] && announced == [4])
+  #expect(replaced.notices.map(\.decisionId) == [3,2,1] && defaults.string(forKey:"v2.lastReceipt") == ReceiptPages.id(3))
   third.stop()
-}
-
-@Test @MainActor func bannerFailureRetriesOnlyTheUnacknowledgedSuffix() async throws {
-  let domain = "supamec.test." + UUID().uuidString, defaults = UserDefaults(suiteName:domain)!
-  defer { defaults.removePersistentDomain(forName:domain) }
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [ReceiptPages.self]
-  let reader = CoreInbox(client:try CoreClient(baseURL:URL(string:"http://127.0.0.1:21802")!,token:"sample",configuration:cfg))
-  defaults.set(ReceiptPages.id(1),forKey:"v2.lastReceipt")
-  var attempts: [Int] = [], accepted: [Int] = [], failOnce = true
-  let sync = LiveInbox(inbox:reader,defaults:defaults) { link in
-    attempts.append(link.decisionID)
-    if link.decisionID == 3 && failOnce { failOnce = false; throw URLError(.timedOut) }
-    accepted.append(link.decisionID)
-  }
-  defer { sync.stop() }
-  await sync.refresh()
-  #expect(accepted == [2] && defaults.string(forKey:"v2.lastReceipt") == ReceiptPages.id(2))
-  await sync.refresh()
-  #expect(attempts == [2,3,3,4] && accepted == [2,3,4] && !reader.liveOffline)
 }

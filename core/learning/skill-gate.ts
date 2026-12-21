@@ -1,5 +1,7 @@
 import type { OutcomeEvidence } from '../evidence/outcome.ts'
-import { runPairedCounterfactualReplay, type ReplayArm } from './replay.ts'
+import type { LearningArtifactBody } from './artifacts.ts'
+import type { RecordedDecision } from './recorded-replay.ts'
+import { runPairedCounterfactualReplay, type ReplayArm, type PairedCaseResult } from './replay.ts'
 import { runSprt, type SprtConfig, type SprtResult } from './sprt.ts'
 
 /** One recorded task a candidate skill can be replayed against. */
@@ -10,6 +12,7 @@ export interface SkillReplayEpisode {
   toolsUsed?: readonly string[]
   scopeKey?: string | null
   patternSlug?: string
+  decision?: RecordedDecision
 }
 
 /**
@@ -20,6 +23,7 @@ export interface SkillReplayEpisode {
 export type SkillEpisodeRunner = (
   arm: ReplayArm,
   episode: SkillReplayEpisode,
+  skill?: Extract<LearningArtifactBody, { kind: 'skill' }>,
 ) => Promise<readonly OutcomeEvidence[]> | readonly OutcomeEvidence[]
 
 export interface SkillSandboxCheck {
@@ -38,6 +42,7 @@ export interface SkillPromotionGateResult {
   abstentions: number
   sprt: SprtResult | null
   sandboxResult?: SkillSandboxCheck
+  cases?: PairedCaseResult[]
 }
 
 /**
@@ -47,6 +52,7 @@ export interface SkillPromotionGateResult {
  */
 export async function runSkillPromotionGate(opts: {
   slug: string
+  skillMarkdown?: string
   episodes: readonly SkillReplayEpisode[]
   runEpisode?: SkillEpisodeRunner
   sandboxProbe?: () => Promise<SkillSandboxCheck> | SkillSandboxCheck
@@ -61,32 +67,41 @@ export async function runSkillPromotionGate(opts: {
   if (sandboxResult && !sandboxResult.passed) {
     return { passed: false, reason: sandboxResult.reason, ...base }
   }
-  if (!opts.runEpisode) {
+  const run = opts.runEpisode
+  if (!run) {
     return { passed: false, reason: `no counterfactual replay runner for /${opts.slug}`, ...base }
   }
   if (opts.episodes.length === 0) {
     return { passed: false, reason: `no recorded episodes to replay for /${opts.slug}`, ...base }
   }
 
+  const episodes = new Map(opts.episodes.map(episode => [episode.episodeId, episode]))
   const replay = await runPairedCounterfactualReplay({
-    cases: opts.episodes.map(episode => ({
+    cases: [...episodes.values()].map(episode => ({
       taskId: episode.episodeId,
       taskKind: episode.patternSlug ?? `skill:${opts.slug}`,
-      audience: 'shared',
-      input: { episode },
+      audience: episode.scopeKey ?? 'shared',
+      input: {},
     })),
-    run: (arm, task) => opts.runEpisode!(arm, (task.input as { episode: SkillReplayEpisode }).episode),
+    run: (arm, task) => {
+      const episode = episodes.get(task.taskId)
+      return episode ? run(arm, episode, opts.skillMarkdown
+        ? { kind: 'skill', slug: opts.slug, markdown: opts.skillMarkdown } : undefined) : []
+    },
     ...(opts.maxEpisodes !== undefined ? { maxCases: opts.maxEpisodes } : {}),
   })
 
   const counts = {
-    episodesChecked: replay.cases.length, wins: replay.wins, losses: replay.losses,
+    episodesChecked: replay.cases.length, cases: replay.cases, wins: replay.wins, losses: replay.losses,
     ties: replay.ties, abstentions: replay.abstentions, ...(sandboxResult ? { sandboxResult } : {}),
   }
   if (replay.wins + replay.losses === 0) {
     return { passed: false, reason: `replay produced no decidable pairs for /${opts.slug}`, sprt: null, ...counts }
   }
   const sprt = runSprt(replay.wins, replay.losses, opts.sprt)
+  if (replay.losses > 0) {
+    return { passed: false, reason: `skill regressed ${replay.losses} replayed task(s)`, sprt, ...counts }
+  }
   return {
     passed: sprt.decision === 'accept',
     reason: `sprt ${sprt.decision} for /${opts.slug} (wins=${replay.wins} losses=${replay.losses} llr=${sprt.logLikelihoodRatio.toFixed(2)} bound=${sprt.upperBound.toFixed(2)})`,

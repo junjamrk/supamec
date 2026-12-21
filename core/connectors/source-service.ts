@@ -1,0 +1,388 @@
+import { parseRef, type Ref } from '../domain.ts'
+import type { Clock, Link as ConnectionLink, UserSessionConnector } from '../ports.ts'
+import type { SecretVault } from '../security/vault.ts'
+import type { OutboundChannelRouter } from '../outbound/router.ts'
+import { ConnectorSetupError, type ConnectorAccount } from './manifest.ts'
+import { defineSource, transitionSource, type SourceAdapter, type SourceEvent, type SourceState, type SourceTriage } from './source-adapter.ts'
+import { SourceDelivery, type Link } from './source-delivery.ts'
+import { authorizationFailed, pollBackoffMs } from './source-runner.ts'
+import type { SourceStore } from './source-store.ts'
+
+export interface SourceCatalog {
+  adapters: readonly SourceAdapter[] | (() => readonly SourceAdapter[])
+  live: boolean
+  writeEnabled: boolean
+  configs?: Record<string, Record<string, unknown>>
+}
+
+interface Feed {
+  start(): Promise<void>
+  ready(): boolean
+  link?(): ConnectionLink
+  resumeProjections?(): void
+  stop(): Promise<void>
+}
+
+interface SourceHost extends SourceCatalog {
+  owner: string
+  store: SourceStore
+  clock: Clock
+  vault: SecretVault
+  router?: OutboundChannelRouter
+  mount(name: string, connector: UserSessionConnector, accountId: Ref, version: string, onConnectionChange: () => void): Feed
+  erase(name: string, member: string): void
+  busy?(name: string): boolean
+  /** Set while chat triage is refused for this connector. */
+  triage?(connectorId: string): SourceTriage | undefined
+}
+
+type Mounted = { link: Link; delivery?: SourceDelivery; draining?: Promise<void>; feed?: Feed }
+type Entry = { adapter: SourceAdapter; state: SourceState; mounted?: Mounted; pending?: Promise<void>; cancelRetry?: () => void }
+type Restore = { installation: string; failures: number; version?: string }
+
+function apply(entry: Entry, event: SourceEvent) {
+  entry.state = transitionSource(entry.state, event)
+}
+
+function cancelRetry(entry?: Entry) {
+  if (!entry?.cancelRetry) return
+  entry.cancelRetry()
+  delete entry.cancelRetry
+}
+
+function feedFailure(link?: ConnectionLink) {
+  switch (link) {
+    case 'revoked': return 'authorization'
+    case 'offline': return 'transport'
+  }
+}
+
+function offlineAtStartup(error: unknown) {
+  if (error instanceof ConnectorSetupError) return [429, 502, 503].includes(error.status)
+  if (!(error instanceof Error)) return false
+  const cause = error.cause instanceof Error ? error.cause : error
+  return error.name === 'TimeoutError' || ('code' in cause && typeof cause.code === 'string' &&
+    ['ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT'].includes(cause.code))
+}
+
+function currentState({ state, mounted }: Entry): SourceState {
+  if (state.phase !== 'connected' || !mounted?.feed || mounted.feed.ready()) return state
+  const reason = feedFailure(mounted.feed.link?.())
+  return reason ? { phase: 'failed', reason } : { phase: 'connecting' }
+}
+
+function recovering(entry: Entry) {
+  const { phase } = currentState(entry)
+  return !!entry.cancelRetry || phase === 'available' || phase === 'connecting'
+}
+
+function listing(entry: Entry, triage?: SourceTriage) {
+  const { adapter, mounted } = entry
+  const state = currentState(entry)
+  const { connect, setup, ...description } = adapter
+  const writeEnabled = state.phase === 'connected' && Boolean(mounted?.delivery && mounted.link.writable)
+  return { ...description, ...state, writeEnabled, ...(state.phase === 'connected' && triage && { triage }) }
+}
+
+export class SourceService {
+  private catalog?: Map<string, Entry>
+  private readonly host: SourceHost
+  private readonly abort = new AbortController()
+
+  constructor(host: SourceHost) {
+    this.host = host
+  }
+
+  private get entries() {
+    if (this.catalog) return this.catalog
+    const entries = new Map<string, Entry>()
+    const connectors = new Set<string>()
+    const { adapters } = this.host
+    for (const input of typeof adapters === 'function' ? adapters() : adapters) {
+      const adapter = defineSource(input)
+      if (entries.has(adapter.id) || connectors.has(adapter.connectorId)) throw new Error('Duplicate source')
+      entries.set(adapter.id, { adapter, state: { phase: 'available' } })
+      connectors.add(adapter.connectorId)
+    }
+    this.catalog = entries
+    return entries
+  }
+
+  installed() {
+    return this.catalog || this.host.store.hasInstallations() ? this.list() : []
+  }
+
+  managesInbound(source: string, member: Ref, connector: UserSessionConnector) {
+    if (!this.catalog) return false
+    for (const { adapter, mounted } of this.catalog.values()) {
+      if (adapter.connectorId === source && mounted?.link.connector === connector && mounted.link.member === member) return true
+    }
+    return false
+  }
+
+  /** Local grant check for an owner viewing a previously read message. */
+  hasReadingGrant(source: string, member: Ref, version: string): boolean {
+    if (!this.catalog || this.abort.signal.aborted) return false
+    for (const entry of this.catalog.values()) {
+      const link = entry.mounted?.link
+      if (entry.adapter.connectorId !== source || !link || link.member !== member ||
+          link.version !== version || currentState(entry).phase !== 'connected') continue
+      const active = this.host.store.get(entry.adapter.id)
+      return !!active && !active.retiring && active.installation === link.installation && active.member === member
+    }
+    return false
+  }
+
+  isRecovering(channel: string) {
+    if (this.abort.signal.aborted || !channel.startsWith('source.')) return false
+    const id = channel.slice('source.'.length)
+    const installation = this.host.store.get(id)
+    if (!installation || installation.retiring) return false
+    const entry = this.entries.get(id)
+    if (!entry) return false
+    if (recovering(entry)) return true
+    const readers = entry.adapter.deliversFor
+    if (!readers || !entry.mounted || entry.mounted.delivery) return false
+    return [...this.entries.values()].some(reader => {
+      if (!readers.includes(reader.adapter.connectorId) || !recovering(reader)) return false
+      const saved = this.host.store.get(reader.adapter.id)
+      return saved?.member === installation.member && !saved.retiring
+    })
+  }
+
+  list() {
+    return [...this.entries.values()].map(entry => this.listing(entry))
+  }
+
+  private listing(entry: Entry) {
+    return listing(entry, this.host.triage?.(entry.adapter.connectorId))
+  }
+
+  private async serial<T>(id: string, perform: (entry: Entry) => Promise<T>): Promise<T> {
+    const entry = this.entries.get(id)
+    if (!entry) throw new ConnectorSetupError(404, 'Unknown source')
+    const operation = (entry.pending ?? Promise.resolve()).then(() => {
+      if (this.abort.signal.aborted) throw new ConnectorSetupError(503, 'Source service is stopping')
+      return perform(entry)
+    })
+    const pending = operation.then(() => {}, () => {})
+    entry.pending = pending
+    try { return await operation } finally {
+      if (entry.pending === pending) delete entry.pending
+    }
+  }
+
+  private retry(entry: Entry, account: ConnectorAccount, restore: Restore, interval?: number) {
+    const { adapter } = entry
+    const { store, clock, vault } = this.host
+    const failures = restore.failures + 1
+    const cancel = clock.schedule(pollBackoffMs(interval, failures), async () => {
+      await this.serial(adapter.id, async current => {
+        if (current.cancelRetry !== cancel) return
+        delete current.cancelRetry
+        const saved = store.get(adapter.id)
+        if (!saved || saved.retiring || saved.installation !== restore.installation) return
+        if (adapter.setup.account(vault)?.id !== account.id) return apply(current, { type: 'error', reason: 'authorization' })
+        await this.open(current, account, { ...restore, failures })
+      }).catch(() => {})
+    })
+    entry.cancelRetry = cancel
+  }
+
+  private syncDeliveries = () => {
+    if (this.abort.signal.aborted) return
+    const ready = new Map<string, Mounted>()
+    for (const entry of this.entries.values()) {
+      if (entry.mounted && currentState(entry).phase === 'connected') ready.set(entry.adapter.connectorId, entry.mounted)
+    }
+    for (const { adapter, mounted } of this.entries.values()) {
+      if (!mounted?.link.writable) continue
+      const { link } = mounted
+      const readersReady = (adapter.deliversFor ?? []).every(name => ready.get(name)?.link.member === link.member)
+      if (ready.has(adapter.connectorId) && readersReady) {
+        mounted.delivery ??= new SourceDelivery(link, this.host.router)
+      } else if (mounted.delivery) {
+        mounted.draining = Promise.all([mounted.draining, mounted.delivery.retire()]).then(() => {})
+        delete mounted.delivery
+      }
+    }
+  }
+
+  private async open(entry: Entry, account: ConnectorAccount, restore?: Restore) {
+    const { adapter } = entry
+    const { owner, clock, vault, live, writeEnabled, configs, store, router } = this.host
+    apply(entry, { type: 'start' })
+    const config = configs?.[adapter.id] ?? configs?.[adapter.connectorId] ?? configs?.[adapter.platform]
+    let client: UserSessionConnector | undefined
+    let feed: Feed | undefined
+    try {
+      const connector = client = await adapter.connect({ owner, clock, vault, live, writeEnabled, config })
+      const { owner: member, grantVersion: version } = await connector.me()
+      const identity = parseRef(member)
+      if (identity.kind !== 'participant' || identity.platform !== adapter.platform ||
+          !version || (restore?.version && restore.version !== version)) {
+        throw new ConnectorSetupError(409, 'Source identity changed')
+      }
+      const verifyAccount = () => {
+        const saved = adapter.setup.account(vault)
+        if (restore && !saved) throw new ConnectorSetupError(401, 'Source authorization changed')
+        if (saved?.id !== account.id) throw new ConnectorSetupError(409, 'Source identity changed')
+        const prior = store.get(adapter.id)
+        if ((prior && (prior.retiring || prior.member !== member)) || (restore && prior?.installation !== restore.installation)) {
+          throw new ConnectorSetupError(409, 'Disconnect the previous account first')
+        }
+      }
+      verifyAccount()
+      if (restore) restore.version ??= version
+      if (adapter.capabilities.history || adapter.capabilities.realtime) {
+        feed = this.host.mount(adapter.connectorId, connector, member, version, this.syncDeliveries)
+        await feed.start()
+        verifyAccount()
+        if (!feed.ready()) throw new ConnectorSetupError(502, 'Source history is unavailable')
+      }
+      this.abort.signal.throwIfAborted()
+      const installation = store.install(adapter.id, member, clock.now().getTime())
+      const writable = Boolean(router && writeEnabled && connector.ownerDeliveryEnabled && adapter.identity === 'owner' && adapter.capabilities.send)
+      if (writable) store.register(adapter.id, adapter.name)
+      entry.mounted = { link: { adapter, connector, member, version, installation, writable }, feed }
+      apply(entry, { type: 'ready', account })
+      this.syncDeliveries()
+      feed?.resumeProjections?.()
+    } catch (error) {
+      const link = feed?.link?.()
+      const reason = authorizationFailed(error) ? 'authorization'
+        : error instanceof ConnectorSetupError && error.status === 409 ? 'account'
+        : feed ? feedFailure(link) ?? 'archive' : 'transport'
+      apply(entry, { type: 'error', reason })
+      if (entry.mounted) await this.stop(entry)
+      else await feed?.stop()
+      await client?.close?.().catch(() => {})
+      const retryable = feed ? link === 'offline' || link === 'degraded' : offlineAtStartup(error)
+      if (restore && retryable && reason !== 'authorization' && reason !== 'account' && !this.abort.signal.aborted) {
+        return this.retry(entry, account, restore, client?.pollIntervalMs)
+      }
+      if (error instanceof ConnectorSetupError) throw error
+      throw new ConnectorSetupError(502, 'Could not connect to the source')
+    }
+  }
+
+  install(id: string, input: unknown) {
+    cancelRetry(this.catalog?.get(id))
+    return this.serial(id, async entry => {
+      const { adapter } = entry
+      const state = currentState(entry)
+      if (state.phase === 'connected') return { source: this.listing(entry), result: { state: 'connected' as const, account: state.account } }
+      if (state.phase === 'connecting') throw new ConnectorSetupError(409, 'Source is reconnecting')
+      if (adapter.missingDependency) throw new ConnectorSetupError(503, 'Required source runtime is unavailable')
+      if (this.host.store.get(id)?.retiring) throw new ConnectorSetupError(409, 'Finish disconnecting this source first')
+      if (state.phase === 'failed') {
+        apply(entry, { type: 'error', reason: state.reason })
+        const connector = entry.mounted?.link.connector
+        await this.stop(entry)
+        await connector?.close?.()
+      }
+      if (this.host.busy?.(adapter.connectorId)) throw new ConnectorSetupError(409, 'This source is configured by the host')
+      apply(entry, { type: 'configure' })
+      try {
+        const result = await adapter.setup.submit(input, { vault: this.host.vault, signal: this.abort.signal })
+        if (result.state === 'connected') await this.open(entry, result.account)
+        return { source: this.listing(entry), result }
+      } catch (error) {
+        if (entry.state.phase === 'setup') apply(entry, { type: 'error', reason: 'authorization' })
+        if (error instanceof ConnectorSetupError) throw error
+        throw new ConnectorSetupError(502, 'Source authorization failed')
+      }
+    })
+  }
+
+  private async stop(entry: Entry) {
+    cancelRetry(entry)
+    const mounted = entry.mounted
+    if (!mounted) return
+    await Promise.all([mounted.delivery?.retire(), mounted.draining])
+    await mounted.feed?.stop()
+    delete entry.mounted
+  }
+
+  disconnect(id: string) {
+    cancelRetry(this.catalog?.get(id))
+    return this.serial(id, async entry => {
+      const { adapter, mounted } = entry
+      const { store, vault } = this.host
+      apply(entry, { type: 'stop' })
+      try {
+        this.syncDeliveries()
+        const prior = store.get(id)
+        store.retire(id)
+        await this.stop(entry)
+        await mounted?.link.connector.revoke()
+        await adapter.setup.disconnect({ vault })
+        if (prior) this.host.erase(adapter.connectorId, prior.member)
+        store.remove(id)
+        apply(entry, { type: 'retired' })
+        return { source: this.listing(entry) }
+      } catch {
+        apply(entry, { type: 'error', reason: 'retirement' })
+        throw new ConnectorSetupError(503, 'Source cleanup is incomplete. Retry disconnecting.')
+      }
+    })
+  }
+
+  async restore() {
+    if (!this.host.store.hasInstallations()) return
+    await Promise.all([...this.entries.keys()].map(async id => {
+      const prior = this.host.store.get(id)
+      if (!prior) return
+      try {
+        if (prior.retiring) await this.disconnect(id)
+        else await this.serial(id, async entry => {
+          if (entry.state.phase !== 'available') return
+          if (entry.adapter.missingDependency) return apply(entry, { type: 'error', reason: 'transport' })
+          const account = entry.adapter.setup.account(this.host.vault)
+          if (!account) return apply(entry, { type: 'error', reason: 'authorization' })
+          await this.open(entry, account, { installation: prior.installation, failures: 0 })
+        })
+      } catch {
+        const entry = this.entries.get(id)!
+        if (entry.state.phase !== 'failed') apply(entry, { type: 'error', reason: 'transport' })
+      }
+    }))
+  }
+
+  private sender(readers: readonly string[], member: string) {
+    const matches = [...this.entries.values()].flatMap(entry => {
+      const { adapter, mounted } = entry
+      if (!mounted?.delivery || !mounted.link.writable || mounted.link.member !== member || currentState(entry).phase !== 'connected') return []
+      if (!readers.some(name => name === adapter.connectorId || adapter.deliversFor?.includes(name))) return []
+      return [{ rank: ['low', 'medium', 'high'].indexOf(adapter.risk.level), delivery: mounted.delivery }]
+    }).sort((a, b) => a.rank - b.rank)
+    if (matches.length && matches[0]?.rank !== matches[1]?.rank) return matches[0]!.delivery
+  }
+
+  canDeliver(readers: readonly string[], member: string) {
+    return this.sender(readers, member) !== undefined
+  }
+
+  matchesDelivery(readers: readonly string[], member: string, target: Ref, channel: string, grant: string) {
+    return this.sender(readers, member)?.matches(target, channel, grant) === true
+  }
+
+  async route(readers: readonly string[], member: string, target: Ref) {
+    const sender = this.sender(readers, member)
+    if (!sender) throw new ConnectorSetupError(403, 'No unique sender is authorized for this conversation')
+    const route = await sender.route(target)
+    if (sender !== this.sender(readers, member)) throw new ConnectorSetupError(403, 'Source disconnected')
+    return route
+  }
+
+  async close() {
+    this.abort.abort()
+    if (!this.catalog) return
+    await Promise.all([...this.entries.values()].map(async entry => {
+      await entry.pending
+      const connector = entry.mounted?.link.connector
+      await this.stop(entry)
+      await connector?.close?.()
+    }))
+  }
+}

@@ -1,3 +1,4 @@
+import { canonicalizePath } from '../runtime/sandbox/env.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { ensureMemoryV3Schema } from '../knowledge/claims-store.ts'
@@ -85,6 +86,8 @@ export type {
   ToolRuleScopeLevel,
 }
 
+type AutonomyRequest = Omit<AutonomyCaps, 'modelTier'> & { actingModel?: string }
+
 export interface AgentSpecElevationGrant {
   readonly grantId: string
   readonly owner: string
@@ -98,8 +101,9 @@ type InitiativeListener = (owner: string) => void
 
 export class UnifiedPolicyGate implements PolicyGatePort {
   private readonly db: DatabaseSync
+  private readonly protectedPaths: readonly string[]
   private readonly nowMs: () => number
-  private readonly modelTier?: () => AutonomyCaps['modelTier']
+  private readonly modelTier?: (model?: string) => AutonomyCaps['modelTier']
   private readonly initiativeListeners = new Set<InitiativeListener>()
   private readonly pendingSpecElevations = new Map<string, AgentSpecElevationGrant[]>()
   private onLearningSignal?: (signal: {
@@ -111,15 +115,17 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     db: DatabaseSync,
     opts: {
       nowMs?: () => number
+      protectedPaths?: readonly string[]
       onLearningSignal?: (signal: {
         signalId: string; owner: string; kind: LearningSignalKind; scopeKey: string | null
         brain: 'private' | 'work'; sensitivity: 'normal' | 'l4' | 'unknown'; payload: Record<string, unknown>; createdAt: string
       }) => void
       /** Compatibility tier of the acting model; weak models cap autonomy. */
-      modelTier?: () => AutonomyCaps['modelTier']
+      modelTier?: (model?: string) => AutonomyCaps['modelTier']
     } = {},
   ) {
     this.db = db
+    this.protectedPaths = (opts.protectedPaths ?? []).map(canonicalizePath)
     this.modelTier = opts.modelTier
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.onLearningSignal = opts.onLearningSignal
@@ -195,7 +201,7 @@ export class UnifiedPolicyGate implements PolicyGatePort {
   autonomyMatrix(owner: string): AutonomyMatrix {
     const raw = this.resolveDials(owner, []).extra.autonomy?.value
     const parsed = autonomyMatrixSchema.safeParse(raw)
-    return parsed.success ? parsed.data as AutonomyMatrix : {}
+    return parsed.success ? parsed.data : {}
   }
 
   setAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience, level: AutonomyLevel | null): AutonomyMatrix {
@@ -208,9 +214,23 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     return next
   }
 
-  resolveAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience, caps: Omit<AutonomyCaps, 'modelTier'> = {}): ResolvedAutonomy {
-    const modelTier = this.modelTier?.()
-    return resolveAutonomy(this.autonomyMatrix(owner), action, audience, { ...caps, ...(modelTier ? { modelTier } : {}) })
+  sessionDefault(owner: string): AutonomyLevel {
+    const dial = this.resolveDials(owner, ['sessions']).autonomyLevel
+    return dial.source === 'sessions' ? dial.value : FACTORY_DEFAULTS.autonomyLevel
+  }
+
+  resolveAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience): ResolvedAutonomy & { source: 'owner' | 'factory' }
+  resolveAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience, caps?: AutonomyRequest): ResolvedAutonomy
+  resolveAutonomy(owner: string, action: AutonomyAction, audience: AutonomyAudience, { actingModel, ...caps }: AutonomyRequest = {}): ResolvedAutonomy {
+    const modelTier = this.modelTier?.(actingModel)
+    const matrix = this.autonomyMatrix(owner)
+    const useReplyRule = 'sessionLevel' in caps && (action === 'reply_1to1' || action === 'group_post')
+      && matrix['scenario.work.reply']?.[audience] !== undefined
+    const shared = (action === 'reply_1to1' && audience === 'known_1to1') || (action === 'group_post' && audience === 'group')
+    return resolveAutonomy(matrix, useReplyRule ? 'scenario.work.reply' : action, audience, {
+      ...caps, ...(shared && caps.defaultLevel === undefined ? { defaultLevel: this.sessionDefault(owner) } : {}),
+      ...(modelTier ? { modelTier } : {}),
+    })
   }
 
   onInitiativeChange(listener: InitiativeListener): () => void {
@@ -228,6 +248,11 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     if (value === null) sanitizedValue = null
     else if (normalizedField === 'autonomyLevel') sanitizedValue = normalizeDialLevel(value)
     else if (normalizedField === 'initiative') sanitizedValue = normalizeDialInitiative(value)
+    else if (normalizedField === 'autonomy') {
+      const matrix = autonomyMatrixSchema.safeParse(value)
+      if (!matrix.success) throw new OutboundError(400, 'invalid_state', 'Invalid autonomy matrix')
+      sanitizedValue = matrix.data
+    }
     const valueJson = JSON.stringify(sanitizedValue)
     const record = this.write(() => {
       this.db.prepare(`
@@ -301,7 +326,7 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     const owner = requireNonEmptyPolicyStr(input.owner, 'owner')
     const dials = this.resolveDials(owner, input.scopeChain ?? [])
     const allRules = this.listToolRules(owner)
-    const argScan = inspectToolArgs(input)
+    const argScan = inspectToolArgs(input, this.protectedPaths)
     const effectiveInput: EvaluateToolCallInput = argScan.derivedSite ? { ...input, site: argScan.derivedSite } : input
     const taintSet = new Set((input.taintTags ?? []).map(t => t.trim().toLowerCase()))
     const taintNarrowed = [...taintSet].some(t => UNTRUSTED_TAINT_TAGS.has(t))

@@ -1,9 +1,11 @@
+import { ownerProfile, removeOwnerProfileField, updateOwnerProfile } from '../owner-profile.ts'
 import { ClaimsStore } from '../claims-store.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
-import type { MemoryOrigin, MemorySection, OwnerMemoryRecord, ReviewLearningRecord } from '../../storage/owner-memory.ts'
+import { withStoreSavepoint } from '../../storage/savepoint.ts'
+import type { MemorySection, OwnerMemoryRecord, OwnerMemoryWrite } from '../../storage/owner-memory.ts'
 import type { AnchorIndex, KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'
 import { splitCodeIdentifier } from '../cjk-fts.ts'
 import type { ClaimStatus, KbClaimRecord } from '../claims-store.ts'
@@ -195,6 +197,7 @@ export interface CompatDeps {
   db: DatabaseSync
   dualBrain: DualBrainKB
   memfs: MemFS
+  profileOwner?: string
   claims: ClaimsStore
   nowMs: () => number
 }
@@ -277,6 +280,10 @@ export function listCompatMemoryImpl(
   const out: Array<OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel }> = []
   const isExternal = opts.caller === 'external'
   const maxSensitivity: SensitivityLevel = isExternal ? (opts.maxSensitivity === 'unknown' ? 'unknown' : 'normal') : (opts.maxSensitivity ?? 'l4')
+  if (!isExternal && maxSensitivity === 'l4' && deps.profileOwner === owner) {
+    out.push(...ownerProfile(deps.memfs, owner).filter(row =>
+      (!opts.section || row.section === opts.section) && (!opts.project || row.project === opts.project || row.project === 'global')))
+  }
   const claimRows = deps.claims.queryClaims({
     owner, brains: allowedBrainsForCaller(maxSensitivity, isExternal),
     status: opts.includeReverted ? 'all' : 'open', maxSensitivity, isExternalCaller: isExternal, limit: 500,
@@ -306,18 +313,8 @@ export function listCompatMemoryImpl(
 
 export function writeCompatMemoryImpl(
   deps: CompatDeps,
-  input: { owner: string; section: MemorySection; project?: string; key: string; value: string; reason?: string; sourceRef?: string; origin: MemoryOrigin; at: number },
-): { applied: true, record: OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel } } | { applied: false, proposal: ReviewLearningRecord } {
-  if (input.origin !== 'owner_local') {
-    const res = deps.store.ownerMemory.writeMemory(input)
-    deps.claims.recordLearningSignal({
-      owner: input.owner, kind: 'claim_corrected', scopeKey: input.project ?? 'global',
-      brain: 'work', sensitivity: 'normal',
-      payload: { section: input.section, key: input.key, value: input.value, origin: input.origin, sourceRef: input.sourceRef ?? 'im:inferred' },
-      createdAt: new Date(input.at).toISOString(),
-    })
-    return res
-  }
+  input: OwnerMemoryWrite,
+): { applied: true, record: OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel } } {
   const project = (input.project ?? 'global').trim() || 'global'
   const key = input.key.trim()
   const value = input.value.trim()
@@ -328,12 +325,9 @@ export function writeCompatMemoryImpl(
   const sensitivity: SensitivityLevel = targetBrain === 'private' ? 'l4' : 'normal'
   let writtenClaimId: string | undefined
   if (input.section === 'user' || input.section === 'soul') {
-    const relPath = input.section === 'user' ? 'system/human.md' : 'system/soul.md'
-    const cur = deps.memfs.readFile('private', relPath) ?? `# ${input.section}\n`
-    const line = `- [${project}] **${key}**: ${value}`
-    if (!cur.includes(line)) {
-      deps.memfs.writeAndCommit({ brain: 'private', relPath, content: `${cur.trimEnd()}\n${line}\n`, writer: 'owner', commitMessage: `memfs(compat): update ${relPath} (${key})` })
-    }
+    if (input.owner !== deps.profileOwner) throw new Error('Private profile unavailable')
+    const record = updateOwnerProfile(deps.memfs, { owner: input.owner, section: input.section, project, key }, value, input.at)
+    return { applied: true, record }
   } else {
     writtenClaimId = deps.claims.reconcileClaim({
       owner: input.owner, brain: targetBrain, subjectId: project,
@@ -355,17 +349,31 @@ export function writeCompatMemoryImpl(
 }
 
 export function undoCompatMemoryImpl(deps: CompatDeps, owner: string, id: string, at: number): OwnerMemoryRecord | null {
-  if (id.startsWith('clm_')) {
-    const retracted = deps.claims.retractClaim(owner, id, { atIso: new Date(at).toISOString() })
-    if (!retracted) return null
-    return {
-      id: retracted.claimId, owner: retracted.owner, section: 'fact', project: retracted.subjectId,
-      key: retracted.qualifier || retracted.predicate,
-      value: typeof retracted.value === 'string' ? retracted.value : retracted.valueJson,
-      revision: 1, status: 'reverted', sourceRef: retracted.sourceRef, updatedAt: at,
-    }
+  const row = deps.claims.getEvidenceRow(owner, id)
+  if (!row) {
+    return id.startsWith('profile_') && owner === deps.profileOwner ? removeOwnerProfileField(deps.memfs, owner, id) : null
   }
-  return deps.store.ownerMemory.undoMemory(owner, id, at)
+  const projects = deps.claims.projectClaims
+  const claim = projects.parseRevision(row.legacy_claim_json)
+  if (!claim && !id.startsWith('clm_')) return null
+  const retracted = withStoreSavepoint(deps.db, () => {
+    if (claim) {
+      if (row.status !== 'active') return null
+      const prior = row.supersedes_id && deps.claims.getEvidenceRow(owner, String(row.supersedes_id))
+      const previous = prior && prior.status === 'superseded' ? projects.parseRevision(prior.legacy_claim_json) : null
+      const undo = projects.ownerUndo({ owner, claim, previous, at })
+      if (!undo) return null
+      deps.store.personal.remember(undo, at)
+    }
+    return deps.claims.retractClaim(owner, id, { atIso: new Date(at).toISOString() })
+  })
+  if (!retracted) return null
+  return {
+    id, owner, section: claim ? 'memory' : 'fact', project: retracted.subjectId,
+    key: retracted.qualifier || retracted.predicate,
+    value: typeof retracted.value === 'string' ? retracted.value : retracted.valueJson,
+    revision: claim?.revision ?? 1, status: 'reverted', sourceRef: retracted.sourceRef, updatedAt: at,
+  }
 }
 
 export function retrieveClaimsAndConflicts(params: {
@@ -589,6 +597,7 @@ export async function expandQueryWithTriageModelImpl(params: {
   }
   try {
     const resp = await modelPort.turn({
+      usageContext: { origin: 'reading', stage: 'digest', purpose: 'memory_conflict' },
       instructions: 'Expand the search query into up to 6 concise bilingual/synonym search keywords or phrases. Return strict JSON: {"terms":["..."]}.',
       messages: [{ role: 'user', content: query }],
       tools: [],

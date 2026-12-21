@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -10,7 +11,7 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
-import { createFrontAppTracker, createMacOsNotifier, isImOrSupaMecApp } from '../proactivity/live.ts'
+import { createFrontAppTracker, isImOrSupaMecApp } from '../proactivity/live.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { wireProactivitySubsystems } from '../bootstrap/proactivity.ts'
@@ -25,7 +26,6 @@ import { createFeishuPack } from '../../packs/feishu/index.ts'
 import { FeishuNdjsonEventStreamSource } from '../../packs/feishu/connectors/feishu-cli/stream-source.ts'
 import { createOptionalLarkMinutesAdapter, VoicePackService } from '../../packs/voice/index.ts'
 import { handleSuperAgentRoute } from '../api/router.ts'
-import type { ModelPort } from '../ports.ts'
 import type { MutableBootRefs } from '../bootstrap/types.ts'
 
 class MockSpawnProcess extends EventEmitter implements NdjsonSpawnLike {
@@ -185,7 +185,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     missingSrc.stop()
   })
 
-  it('2. PerceptionBridge SAVEPOINT projection, owner_verified dominance, rollback atomicity, >= 90% zero-token & quota fallback', async (t) => {
+  it('2. PerceptionBridge SAVEPOINT projection, owner_verified dominance, rollback atomicity, all evidence retained without extra model calls', async (t) => {
     const store = setupStore(t, 'pb-savepoint-')
     const owner = 'owner-main'
     let now = Date.parse('2026-12-09T04:00:00.000Z')
@@ -193,23 +193,12 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     const attentionEngine = new AttentionEngine(store.rawDb, { nowMs: () => now })
     const claimsStore = new ClaimsStore(store.rawDb, () => now)
 
-    let modelCalls = 0
-    const mockModel: ModelPort = {
-      model: 'mock-triage',
-      generate: (async () => {
-        modelCalls += 1
-        return { label: 'new_situation', confidence: 0.7 }
-      }) as ModelPort['generate'],
-    }
-
     const bridge = new PerceptionBridge({
       db: store.rawDb,
       owner,
       openLoops,
       attentionEngine,
       claimsStore,
-      triageModel: mockModel,
-      triageDailyBudget: 2,
       clockMs: () => now,
     })
 
@@ -229,7 +218,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     assert.ok(reg.kbClaimId)
     assert.ok(reg.loopId)
 
-    // Batch of 14 inbound events -> phatic noise & clear requests stay deterministic (>= 90% 0-token)
+    // Every message remains available to the reading worker.
     const phaticInputs = ['收到', 'ok', '谢谢', '👍', '了解', '好的', '+1', '收到谢谢', '明白', '行', 'thx', 'roger']
     for (let i = 0; i < phaticInputs.length; i++) {
       now += 1000
@@ -246,6 +235,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
       source: 'feishu-cli',
       at: now,
       immediateFlush: true,
+      cardMeta: { actionableForOwner: true, entityKey: 'deployment:99', terminalState: 'open' },
       row: makeChatChange({
         id: 'act_1',
         stream: 'dm_release',
@@ -259,7 +249,9 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
 
     const stats = bridge.getPerceptionStats(owner)
     assert.equal(stats.deterministicRatio >= 0.9, true, `Expected >= 0.9, got ${stats.deterministicRatio}`)
-    assert.equal(stats.phaticCollapsedCount >= 10, true)
+    assert.equal(stats.phaticCollapsedCount, 0)
+    assert.equal(store.rawDb.prepare('SELECT COUNT(*) AS n FROM situation_episodes WHERE stream_id=?')
+      .get('ref:feishu/t1/conversation/oc_chitchat')?.n, phaticInputs.length)
 
     // Inferred claim attempt MUST NOT overwrite owner_verified in kb_claims or situation_claims
     const inferredSitAttempt = bridge.engine.graph.claims.reconcile({
@@ -299,28 +291,16 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     assert.equal(kbTruth[0]?.trustTag, 'owner_verified')
     assert.equal(kbTruth[0]?.value, 'Freeze release Friday 18:00')
 
-    // Quota exhaustion / model error degrades cleanly to deterministic mode
-    const failingBudgetBridge = new PerceptionBridge({
-      db: store.rawDb,
-      owner,
-      openLoops,
-      attentionEngine,
-      claimsStore,
-      triageModel: {
-        model: 'broken-model',
-        generate: async () => { throw new Error('upstream_down') },
-      },
-      triageDailyBudget: 0,
-      clockMs: () => now,
-    })
-    const safeRes = await failingBudgetBridge.ingestInboundChange({
+    // The bridge has no fallback when a reading is unavailable.
+    const safeRes = await bridge.ingestInboundChange({
       source: 'feishu-cli',
       at: now + 500,
       immediateFlush: true,
       row: makeChatChange({ id: 'quota_0', stream: 'oc_q', author: 'ou_x', text: 'Follow up on spec review', atMs: now + 500 }),
     })
     assert.equal(safeRes.zeroToken, true)
-    assert.equal(modelCalls <= 2, true)
+    assert.equal(bridge.getPerceptionStats().triageModelCallsCount, 0)
+    assert.deepEqual(safeRes.projectedLoopIds, [])
 
     // Rollback atomicity: verify failure inside SAVEPOINT rolls back cleanly without corrupting open_loops or closing db
     const loopsBeforeFail = openLoops.listLoops(owner).length
@@ -331,6 +311,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
         source: 'feishu-cli',
         at: now + 1500,
         immediateFlush: true,
+        cardMeta: { actionableForOwner: true, entityKey: 'rollback:1', terminalState: 'open' },
         row: makeChatChange({ id: 'fail_1', stream: 'oc_fail', author: 'ou_pm', mentionRef: owner, text: 'Please handle deployment rollback right now', atMs: now + 1500 }),
       }),
     )
@@ -397,6 +378,11 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
       },
     })
 
+    const sourceRef = formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: 'm_ask' })
+    const task = openLoops.situations.upsertLoop({
+      owner, streamId: stream, audienceScope: `dm:${stream}`, situationId: null, dedupeKey: 'latency', timestampMs: now,
+      state: 'pending_me', direction: 'i_owe', title: 'Check API latency numbers', sourceRef, sourceQuote: 'Please confirm API latency numbers by 3pm?',
+    })
     let abortedInsideWorker = false
     const slowPreResearch = deferredAgency.process({
       owner,
@@ -434,7 +420,11 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     assert.equal(cancelRes.abortedPreResearchCount >= 1, true)
     assert.equal(cardAfter, null)
     assert.equal(deferredAgency.getActiveCard(owner, stream, now + 500), null)
-    assert.equal(cancelRes.clearedLoopIds.length >= 1, true)
+    assert.deepEqual(cancelRes.clearedLoopIds, [])
+    assert.equal(openLoops.getLoop(task.loopId)?.state, 'pending_me')
+    assert.equal(bridge.applyReading({ owner, stream, msgTs: now + 500, eventId: 'm_self_1', isSelf: true,
+      replyTo: sourceRef, answered: true }), 'applied')
+    assert.equal(openLoops.getLoop(task.loopId)?.state, 'done')
 
     const oobSse = sseEvents.find((e) => e.event === 'cancelled_oob')
     assert.ok(oobSse)
@@ -563,6 +553,7 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
 
     // Graceful no-op when offline / minutes absent
     const offlineVoice = new VoicePackService({
+      getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe'] }),
       dualBrain,
       store,
       minutesAdapter: createOptionalLarkMinutesAdapter(async () => { throw new Error('offline') }),
@@ -579,16 +570,13 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     assert.equal(offRes.calibration?.calibrated, false)
     assert.equal(offRes.openLoopsCreated.length >= 1, true)
 
-    // Linux / headless probe & notifier graceful degradation
+    // Linux / headless probe graceful degradation
     const prevHeadless = process.env.MEC_HEADLESS
     process.env.MEC_HEADLESS = '1'
     t.after(() => {
       if (prevHeadless === undefined) delete process.env.MEC_HEADLESS
       else process.env.MEC_HEADLESS = prevHeadless
     })
-    const notifier = createMacOsNotifier()
-    assert.doesNotThrow(() => notifier('Test', 'Hello'))
-
     const tracker = createFrontAppTracker()
     assert.equal(tracker.current(), undefined)
     assert.equal(tracker.isNativeProbeActive(), false)

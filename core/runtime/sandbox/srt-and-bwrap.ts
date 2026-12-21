@@ -135,9 +135,6 @@ export function buildSrtSandboxConfig(opts: {
   const writeCandidates: string[] = []
   if (effectiveAllowWrite) {
     writeCandidates.push(opts.cwd)
-    if (blocklist.workBrainDir) {
-      writeCandidates.push(blocklist.workBrainDir)
-    }
     if (opts.sessionTmpDir) {
       assertNotPrivateBrain(opts.sessionTmpDir, runtimeId, opts.sandboxTier ?? 'srt')
       writeCandidates.push(opts.sessionTmpDir)
@@ -150,17 +147,6 @@ export function buildSrtSandboxConfig(opts: {
     }
   }
   const allowWrite = dedupePaths(writeCandidates)
-
-  const denyWriteCandidates = blocklist.blockedDirs.filter((dir) => {
-    if (
-      effectiveAllowWrite &&
-      blocklist.workBrainDir &&
-      (dir === resolve(blocklist.mecDir) || dir === canonicalizePath(blocklist.mecDir))
-    ) {
-      return false
-    }
-    return true
-  })
 
   const settings: SrtSettingsConfig = {
     network: {
@@ -176,7 +162,7 @@ export function buildSrtSandboxConfig(opts: {
     filesystem: {
       denyRead,
       allowWrite,
-      denyWrite: dedupePaths([...denyWriteCandidates, blocklist.privateBrainDir]),
+      denyWrite: blocklist.blockedDirs,
     },
   }
 
@@ -325,12 +311,13 @@ export function buildLinuxBwrapSandboxSpec(opts: {
   })
 
   const cwd = resolve(opts.cwd)
+  const mounts = [cwd, opts.sessionTmpDir, opts.isolatedHomeDir, opts.caCertPath, ...(opts.extraReadAllowlist ?? [])]
   for (const blocked of blocklist.blockedDirs) {
-    if (isPathInside(cwd, blocked)) {
+    if (mounts.some(path => path && (isPathInside(path, blocked) || isPathInside(blocked, path)))) {
       throw new RuntimeSandboxError('policy_violation', {
         runtimeId,
         tier,
-        detail: `Workspace '${cwd}' overlaps blocked sensitive directory '${blocked}'`,
+        detail: `Mount overlaps blocked sensitive directory '${blocked}'`,
       })
     }
   }
@@ -363,9 +350,6 @@ export function buildLinuxBwrapSandboxSpec(opts: {
     assertNotPrivateBrain(opts.isolatedHomeDir, runtimeId, tier)
     const isoHomeAbs = resolve(opts.isolatedHomeDir)
     bwrapArgs.push('--bind', isoHomeAbs, isoHomeAbs)
-  }
-  if (blocklist.workBrainDir) {
-    bwrapArgs.push('--ro-bind', blocklist.workBrainDir, blocklist.workBrainDir)
   }
   if (opts.caCertPath) {
     assertNotPrivateBrain(opts.caCertPath, runtimeId, tier)

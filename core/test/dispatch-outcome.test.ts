@@ -123,23 +123,22 @@ test('a verified ticket, calendar UID or scoped PR may close its own loop, never
 
 test('chat completion requires an unambiguous target and completion evidence, even when the classifier overclaims', async t => {
   const { store } = fixture(t)
-  const loops = new UnifiedLoopLedger(store.rawDb, { triageModel: {
-    model: 'overconfident', async generate<T>() { return {classification: 'substantive_clear'} as unknown as T },
-  } })
+  const loops = new UnifiedLoopLedger(store.rawDb)
   const seed = (key: string) => loops.upsertLoop({ owner, stream, state: 'pending_me', direction: 'i_owe',
     title: key, dedupeKey: key, entityKeys: [key, 'shared'], triggerMsgTs: 10, nowMs: 10 })
   const a = seed('slides'), b = seed('room')
-  const base = { owner, stream, direction: 'out' as const, msgTs: 20, messageId: event }
+  const base = { owner, stream, direction: 'out' as const, msgTs: 20, messageId: event, answered: true }
   const text = '周报已发送给你了'
   const target = { dedupeKey: 'slides', entityKeys: ['slides'] }
   for (const draft of ['收到', '我来处理，明天再发', '还没完成了', 'Not done yet', 'Is it done?', 'Working on it', 'Can you help me?']) {
-    assert.deepEqual((await loops.applyThreadMessageAsync({ ...base, text: draft, ...target })).affectedLoops, [], draft)
+    assert.deepEqual(loops.applyThreadMessage({ ...base, text: draft, ...target, answered: false }).affectedLoops, [], draft)
+    assert.deepEqual(loops.applyThreadMessage({ ...base, text: draft, ...target, answered: undefined }).affectedLoops, [], draft)
   }
   assert.equal(loops.applyThreadMessage({ ...base, text, entityKeys: ['shared'] }).affectedLoops.length, 0)
   assert.equal(loops.applyThreadMessage({ ...base, text, dedupeKey: 'slides', entityKeys: ['room'] }).affectedLoops.length, 0)
   assert.equal(loops.applyThreadMessage({ ...base, text }).affectedLoops.length, 0)
   assert.equal(loops.applyThreadMessage({ ...base, text, ...target, msgTs: 10 }).affectedLoops.length, 0)
-  assert.deepEqual((await loops.applyThreadMessageAsync({ ...base, text, ...target })).affectedLoops.map(r => r.loopId), [a.loopId])
+  assert.deepEqual(loops.applyThreadMessage({ ...base, text, ...target }).affectedLoops.map(r => r.loopId), [a.loopId])
   loops.handleOutboundSelfReply({ owner, stream, msgTs: 20, messageId: event, text })
   loops.handleOutboundSelfReply({ owner, stream, msgTs: 21 })
   assert.equal(loops.getLoop(a.loopId)!.state, 'done')
@@ -152,24 +151,32 @@ test('one situation may contain independent requests, cards and artifacts, each 
   const list = () => ledger.listLoops(owner, { situationId: 's' })
   const input: ChatPerceptionEvent = { kind: 'chat', owner, streamId: stream, audienceScope: 'dm:demo',
     senderId: 'peer', eventId: event, isSelf: false, timestampMs: 1, text: 'Please review this change' }
-  const chat = (patch: Partial<ChatPerceptionEvent>, linkedArtifactKey?: string) =>
-    ledger.apply(extractChatLoopCandidates({ ...input, ...patch }, 's', list(), {
-      ownerMentionedOrDm: true, allowCrossStreamFulfillment: true, linkedArtifactKey,
-    })).resolvedLoops.map(l => l.sourceRef)
+  const chat = (patch: Partial<ChatPerceptionEvent>) =>
+    ledger.apply(extractChatLoopCandidates({ ...input, ...patch }, 's', list())).resolvedLoops.map(l => l.sourceRef)
 
-  for (const id of ['A', 'B', 'C']) chat({ eventId: id }, 'ticket:' + id)
+  // The reading queue created these three requests in one situation.
+  for (const id of ['A', 'B', 'C']) ledger.upsertLoop({
+    owner, streamId: stream, audienceScope: 'dm:demo', situationId: 's', state: 'pending_me', direction: 'i_owe',
+    title: input.text, sourceQuote: input.text, sourceRef: id, entityKey: 'ticket:' + id, dedupeKey: id, timestampMs: 1,
+  })
   const reply = { isSelf: true, senderId: owner, text: 'Done', timestampMs: 2 }
   assert.deepEqual(chat(reply), [])
   assert.deepEqual(chat({ ...reply, replyToEventId: 'A', text: '还没完成' }), [])
   assert.deepEqual(chat({ ...reply, replyToEventId: 'missing' }), [])
-  assert.deepEqual(chat({ ...reply, replyToEventId: 'A' }), ['A'])
+  assert.deepEqual(chat({ ...reply, replyToEventId: 'A' }), [])
+  const answer = (id: string, answered: boolean) => openLoops.applyThreadMessage({
+    owner, stream, msgTs: 2, direction: 'out', entityKeys: [id], answered, messageId: 'answer',
+  }).affectedLoops.map(loop => ledger.getById(loop.loopId)?.sourceRef)
+  assert.deepEqual(answer('A', false), [])
+  assert.deepEqual(answer('missing', true), [])
+  assert.deepEqual(answer('A', true), ['A'])
   const ticket = { kind: 'artifact' as const, artifactKind: 'ticket' as const, owner, eventId: 'receipt',
     title: input.text, state: 'closed' as const, audienceScope: 'local_private' as const, timestampMs: 3 }
   const closeTicket = (artifactKey: string) => ledger.apply(extractArtifactLoopCandidates(
     { ...ticket, artifactKey }, 's', list(), true)).resolvedLoops.map(l => l.sourceRef)
   assert.deepEqual(closeTicket('ticket:other'), [])
   assert.deepEqual(closeTicket('ticket:B'), ['B'])
-  for (const id of ['D', 'E']) chat({ eventId: id, cardMeta: { entityKey: id, terminalState: 'open' } })
+  for (const id of ['D', 'E']) chat({ eventId: id, cardMeta: { entityKey: id, terminalState: 'open', actionableForOwner: true } })
   assert.deepEqual(chat({ cardMeta: { terminalState: 'resolved' }, timestampMs: 4 }), [])
   assert.deepEqual(chat({ cardMeta: { entityKey: 'D', terminalState: 'resolved' }, timestampMs: 4 }), ['D'])
   assert.deepEqual(list().filter(l => l.state === 'pending_me').map(l => l.sourceRef).sort(), ['C', 'E'])

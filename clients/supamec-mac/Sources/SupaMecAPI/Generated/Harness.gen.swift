@@ -486,17 +486,64 @@ public struct GetHarnessSessionTranscriptResponse: Codable, Hashable, Sendable {
   public var sessionId: String
   public var transcript: [HarnessTranscriptMessage]
   public var checkpoints: [HarnessToolCheckpoint]
+  public var workspaceCheckpoint: WorkspaceCheckpoint?
 
-  public init(sessionId: String, transcript: [HarnessTranscriptMessage], checkpoints: [HarnessToolCheckpoint]) {
+  public init(sessionId: String, transcript: [HarnessTranscriptMessage], checkpoints: [HarnessToolCheckpoint], workspaceCheckpoint: WorkspaceCheckpoint? = nil) {
     self.sessionId = sessionId
     self.transcript = transcript
     self.checkpoints = checkpoints
+    self.workspaceCheckpoint = workspaceCheckpoint
   }
 
   enum CodingKeys: String, CodingKey {
     case sessionId = "session_id"
     case transcript
     case checkpoints
+    case workspaceCheckpoint
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.sessionId, forKey: .sessionId)
+    try container.encode(self.transcript, forKey: .transcript)
+    try container.encode(self.checkpoints, forKey: .checkpoints)
+    try container.encode(self.workspaceCheckpoint, forKey: .workspaceCheckpoint)
+  }
+}
+
+extension GetHarnessSessionTranscriptResponse {
+  public struct WorkspaceCheckpoint: Codable, Hashable, Sendable {
+    public var id: String
+    public var phase: Phase
+    public var files: [String]
+    public var startedAt: Int
+
+    public init(id: String, phase: Phase, files: [String], startedAt: Int) {
+      self.id = id
+      self.phase = phase
+      self.files = files
+      self.startedAt = startedAt
+    }
+  }
+}
+
+extension GetHarnessSessionTranscriptResponse.WorkspaceCheckpoint {
+  public enum Phase: CoreStringEnum {
+    case capturing
+    case ready
+    case reverting
+    case reverted
+    case unavailable
+    case undocumented(String)
+
+    public static let wireValues: [(Phase, String)] = [
+      (.capturing, "capturing"),
+      (.ready, "ready"),
+      (.reverting, "reverting"),
+      (.reverted, "reverted"),
+      (.unavailable, "unavailable"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
@@ -711,62 +758,5 @@ extension HarnessApprovalResolveRequest {
       (.deny, "deny"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct HarnessBoardMessage: Codable, Hashable, Sendable {
-  public var msgId: String
-  public var runId: String
-  public var fromSessionId: String
-  public var toSessionId: String?
-  public var topic: String
-  public var body: String
-  public var trustTag: TrustTagValue
-  public var taintTags: [String]
-  public var deliveredAt: Int?
-  public var ackedAt: Int?
-  public var createdAt: Int
-
-  public init(msgId: String, runId: String, fromSessionId: String, toSessionId: String? = nil, topic: String, body: String, trustTag: TrustTagValue, taintTags: [String], deliveredAt: Int? = nil, ackedAt: Int? = nil, createdAt: Int) {
-    self.msgId = msgId
-    self.runId = runId
-    self.fromSessionId = fromSessionId
-    self.toSessionId = toSessionId
-    self.topic = topic
-    self.body = body
-    self.trustTag = trustTag
-    self.taintTags = taintTags
-    self.deliveredAt = deliveredAt
-    self.ackedAt = ackedAt
-    self.createdAt = createdAt
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case msgId
-    case runId
-    case fromSessionId
-    case toSessionId
-    case topic
-    case body
-    case trustTag
-    case taintTags
-    case deliveredAt
-    case ackedAt
-    case createdAt
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(self.msgId, forKey: .msgId)
-    try container.encode(self.runId, forKey: .runId)
-    try container.encode(self.fromSessionId, forKey: .fromSessionId)
-    try container.encode(self.toSessionId, forKey: .toSessionId)
-    try container.encode(self.topic, forKey: .topic)
-    try container.encode(self.body, forKey: .body)
-    try container.encode(self.trustTag, forKey: .trustTag)
-    try container.encode(self.taintTags, forKey: .taintTags)
-    try container.encode(self.deliveredAt, forKey: .deliveredAt)
-    try container.encode(self.ackedAt, forKey: .ackedAt)
-    try container.encode(self.createdAt, forKey: .createdAt)
   }
 }

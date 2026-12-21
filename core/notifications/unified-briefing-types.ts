@@ -49,7 +49,7 @@ export interface UnifiedBriefingDreamRun {
 
 export interface UnifiedBriefingLearningProposal {
   proposalId: string
-  source: 'learning_proposals' | 'review_learnings'
+  source: 'learning_proposals'
   kind: string
   scopeKey: string
   status: string

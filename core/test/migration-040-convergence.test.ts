@@ -1,3 +1,4 @@
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -143,7 +144,7 @@ describe('M3 Single-Track Convergence (Migration 040 + UnifiedLoopLedger + Brain
     const nowMs = Date.parse('2026-12-08T10:00:00.000Z')
 
     // 1. VoicePackService -> open_loops
-    const voice = new VoicePackService({ store, nowMs: () => nowMs })
+    const voice = new VoicePackService({ store, getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe'] }), nowMs: () => nowMs })
     await voice.ingestTranscript({
       meetingId: 'mtg_1',
       owner: OWNER,

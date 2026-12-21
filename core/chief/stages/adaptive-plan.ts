@@ -1,6 +1,6 @@
-import { z } from 'zod'
 import { precreateGenerateVerifyPair } from '../../harness/dag-scheduler.ts'
-import { containsAnyAsciiWord, containsAnyPhrase } from '../lexicon-match.ts'
+import { findHelperSpec, listHelperSpecs } from '../../harness/helper-spec.ts'
+import { ownerChoice } from '../owner-decision.ts'
 import { runConcurrentSubtasksWithSlowTailAbort } from '../loop-helpers.ts'
 import type {
   AdaptivePlanResult,
@@ -16,85 +16,60 @@ import { READONLY_WORKER_TOOLS_DENY } from '../tools/harness-tools.ts'
 
 export { runConcurrentSubtasksWithSlowTailAbort }
 
-const swarmSubqueriesSchema = z.object({
-  queries: z.array(z.object({
-    source: z.string().trim().min(1).max(60),
-    prompt: z.string().trim().min(1).max(400),
-  })).min(2).max(3),
-})
+// Source labels and helper instructions are supplied by the host. A choice
+// cannot create a tool, a permission, a prompt, or a destination.
+const readonlySources = [
+  {
+    id: 'kb', description: 'Knowledge pages, claims and prior decisions',
+    accepts: (name: string) => ['query_kb', 'query_knowledge_base', 'memory_search', 'memory_read', 'memory_grep'].includes(name),
+  },
+  {
+    id: 'events', description: 'Open obligations, recent events and thread history',
+    accepts: (name: string) => ['list_obligations', 'search_events', 'get_entity_status', 'get_thread'].includes(name),
+  },
+  {
+    id: 'repository', description: 'Repository history, files and source definitions',
+    accepts: (name: string) => name === 'file_read' || ['repo_', 'code_', 'git_'].some(prefix => name.startsWith(prefix)),
+  },
+  {
+    id: 'external', description: 'Connected read-only sources, documents and metrics',
+    accepts: (name: string) => ['search_web', 'research', 'digest'].includes(name) || name.startsWith('github_'),
+  },
+]
 
-export function routeReadonlySwarmSourcesDeterministically(
-  question: string,
-  toolNames: readonly string[],
-  maxHelpers = 3,
-): SwarmReadonlySubquery[] {
-  const q = question.slice(0, 500)
-  const qLower = q.toLowerCase()
-  const toolSet = new Set(toolNames)
-  const candidates: SwarmReadonlySubquery[] = []
-
-  const hasCodeTools = [...toolSet].some(
-    (n) => n === 'file_read' || n.startsWith('repo_') || n.startsWith('code_') || n.startsWith('git_'),
-  )
-  const hasKbTools = toolSet.has('query_kb') || toolSet.has('query_knowledge_base') || toolSet.has('memory_search')
-  const hasLoopTools = [...toolSet].some((n) =>
-    containsAnyPhrase(n.toLowerCase(), ['loop', 'obligation', 'desk', 'event']),
-  )
-  const hasExternalRead = [...toolSet].some((n) => {
-    const nl = n.toLowerCase()
-    return nl.endsWith('_read') || containsAnyPhrase(nl, ['github', 'research', 'digest', 'search_web'])
-  })
-
-  if (
-    hasKbTools ||
-    containsAnyPhrase(qLower, ['文档', '知识', '历史', '复盘', '方案', '结论']) ||
-    containsAnyAsciiWord(qLower, ['kb', 'memory', 'doc'])
-  ) {
-    candidates.push({
-      source: 'kb',
-      prompt: `[Read-Only Slice: Knowledge & Claims] Retrieve verified pages, active claims, and historical decisions relevant to: ${q}`,
-    })
-  }
-  if (
-    hasCodeTools &&
-    (containsAnyPhrase(qLower, ['代码', '仓库', '实现', '模块', '分支', '提交', '单测']) ||
-      containsAnyAsciiWord(qLower, ['repo', 'code', 'pr', 'mr', 'diff', 'commit']))
-  ) {
-    candidates.push({
-      source: 'repository',
-      prompt: `[Read-Only Slice: Repository & Git] Inspect repository symbols, recent commits, and source definitions relevant to: ${q}`,
-    })
-  }
-  if (
-    hasLoopTools ||
-    containsAnyPhrase(qLower, ['进展', '进度', '待办', '风险', '状态', '项目']) ||
-    containsAnyAsciiWord(qLower, ['status', 'progress', 'blocker', 'loop'])
-  ) {
-    candidates.push({
-      source: 'obligations_and_events',
-      prompt: `[Read-Only Slice: Loops & Timeline Events] Gather open loops, pending commitments, and recent timeline events for: ${q}`,
-    })
-  }
-  if (hasExternalRead) {
-    candidates.push({
-      source: 'cross_system_sources',
-      prompt: `[Read-Only Slice: External SoR] Check connected read-only channels/documents/metrics for: ${q}`,
-    })
-  }
-
-  if (candidates.length < 2) {
-    if (!candidates.some(c => c.source === 'kb')) {
-      candidates.push({ source: 'kb', prompt: `[Read-Only Slice: Knowledge Base] Search active claims and pages for: ${q}` })
-    }
-    if (!candidates.some(c => c.source === 'obligations_and_events')) {
-      candidates.push({ source: 'events', prompt: `[Read-Only Slice: Recent Events & Loops] Search recent events and open loops for: ${q}` })
-    }
-    if (candidates.length < 2) {
-      candidates.push({ source: 'synthesis_context', prompt: `[Read-Only Slice: Cross-Verification] Verify supporting evidence and counter-facts for: ${q}` })
+function sourceCombinations(turn: TurnContextState, cap: number) {
+  const tools = turn.turnTools.filter(tool => tool.readOnly === true)
+  const sources = readonlySources.filter(source => tools.some(tool => source.accepts(tool.name)))
+  const choices = new Map<string, typeof sources>()
+  function add(group: typeof sources, available: typeof sources) {
+    if (group.length >= 2) choices.set(group.map(source => source.id).join('+'), group)
+    if (group.length < cap) {
+      for (const [index, next] of available.entries()) add([...group, next], available.slice(index + 1))
     }
   }
+  add([], sources)
+  return choices
+}
 
-  return candidates.slice(0, Math.max(2, Math.min(3, maxHelpers)))
+// With no planning model, an explicit owner directive can still be executed
+// if there is exactly one permitted combination. Never infer a source or
+// fall back to this branch after an unavailable decision.
+function directedResearch(turn: TurnContextState): boolean {
+  if (turn.caller !== 'owner' || turn.resolvedCtx.origin !== 'owner_local' ||
+      turn.getTurnSensitivity() !== 'normal' || turn.intentClassification.status !== 'planned') return false
+  const request = turn.question.trim().toLowerCase()
+  let body = request
+  if (request.startsWith('请')) body = request.slice(1).trimStart()
+  if (request.startsWith('please') && !request.charAt(6).trim()) body = request.slice(6).trimStart()
+  let directive = ''
+  for (const character of body) {
+    if ('，,:：。.!！、\n'.includes(character)) break
+    directive += character
+  }
+  return [
+    '跨系统调研', '跨来源调研', '多来源调研', '跨平台调研', '跨系统调查',
+    'research across systems', 'research across sources', 'cross-source research', 'cross-system research',
+  ].includes(directive.trimEnd())
 }
 
 export interface AdaptivePlanInput {
@@ -151,65 +126,29 @@ export class AdaptivePlanStage {
 
     const deriveReadonlySubqueries = async (opts: { timeoutMs?: number } = {}): Promise<SwarmReadonlySubquery[]> => {
       const cap = Math.max(2, Math.min(3, readonlyHelperSpec.maxHelpers))
-      const fallback = routeReadonlySwarmSourcesDeterministically(
-        turn.question,
-        turn.turnTools.filter(t => t.readOnly !== false).map(t => t.name),
-        cap,
-      )
-      const sens = turn.getTurnSensitivity()
-      if (!turn.triageModel || (sens === 'l4' && !turn.isTriageFirstParty)) {
-        return fallback
+      if (!readonlyHelperSpec.enabled) return []
+      const choices = sourceCombinations(turn, cap)
+      if (!choices.size) return []
+      const queries = (key: string) => (choices.get(key) ?? []).map(source => ({
+        source: source.id,
+        prompt: '[Read-Only Slice: ' + source.description + '] Find evidence for: ' + turn.question.slice(0, 500),
+      }))
+      if (!turn.triageModel) {
+        const [only] = choices.keys()
+        return choices.size === 1 && only && directedResearch(turn) ? queries(only) : []
       }
-      const budgetMs = Math.max(300, Math.min(2_500, opts.timeoutMs ?? 2_000))
-      const instructions = [
-        `Decompose the user research question into 2 to ${cap} independent read-only sub-queries across distinct evidence sources (e.g. kb, repository, events, metrics).`,
-        'Return strict JSON: {"queries":[{"source":"...","prompt":"..."}]}.',
-      ].join('\n')
-      try {
-        const model = turn.triageModel
-        const parsed = await Promise.race<z.infer<typeof swarmSubqueriesSchema> | null>([
-          (async () => {
-            if ('generate' in model && typeof model.generate === 'function') {
-              return await model.generate({
-                purpose: 'classify',
-                promptVersion: 'swarm-decompose-v1',
-                sensitivity: sens,
-                instructions,
-                context: turn.question.slice(0, 1_000),
-                schemaName: 'SwarmReadonlySubqueries',
-                output: swarmSubqueriesSchema,
-              })
-            }
-            if ('turn' in model && typeof model.turn === 'function') {
-              const resp = await model.turn({
-                instructions,
-                messages: [{ role: 'user', content: turn.question.slice(0, 1_000) }],
-                tools: [],
-                sensitivity: sens,
-                timeoutMs: budgetMs,
-              })
-              const firstBrace = resp.text.indexOf('{')
-              const lastBrace = resp.text.lastIndexOf('}')
-              if (firstBrace === -1 || lastBrace <= firstBrace) return null
-              const safe = swarmSubqueriesSchema.safeParse(
-                JSON.parse(resp.text.slice(firstBrace, lastBrace + 1)),
-              )
-              return safe.success ? safe.data : null
-            }
-            return null
-          })(),
-          new Promise<null>((resolve) => {
-            const t = setTimeout(() => resolve(null), budgetMs)
-            t.unref?.()
-          }),
-        ])
-        if (parsed && parsed.queries.length >= 2) {
-          return parsed.queries.slice(0, cap)
-        }
-      } catch {
-        // Fallback to deterministic source router
-      }
-      return fallback
+      const criteria = Object.fromEntries([...choices].map(([label, sources]) => [
+        label, sources.map(source => source.description).join(' + '),
+      ]))
+      const decision = await ownerChoice({
+        key: 'sources', rubricVersion: 'chief-sources-v1',
+        instructions: 'Choose the smallest relevant combination of independent read-only sources for this question.',
+        criteria: { none: 'No combination is appropriate. Keep the request in the main loop.', ...criteria },
+        evidence: turn.question.slice(0, 1_000), model: turn.triageModel,
+        sensitivity: turn.getTurnSensitivity(), firstParty: turn.isTriageFirstParty,
+        timeoutMs: Math.max(300, Math.min(2_500, opts.timeoutMs ?? 2_000)), session: turn.sessionId,
+      })
+      return decision.status === 'answered' ? queries(decision.choice) : []
     }
 
     const fanoutReadonlyHelpers = async (opts: {
@@ -227,6 +166,10 @@ export class AdaptivePlanStage {
           abortSignal: opts.abortSignal,
           slowTailFraction: slowTailAbortFraction,
         })
+      }
+      // An empty selection must not fall through to invented default sources.
+      if (opts.queries?.length === 0 || opts.abortSignal?.aborted) {
+        return runConcurrentSubtasksWithSlowTailAbort([], { timeoutMs: opts.timeoutMs })
       }
       if (opts.helperRunner) {
         const deadlineMs = Math.max(1, Math.floor(opts.timeoutMs * slowTailAbortFraction))
@@ -287,26 +230,21 @@ export class AdaptivePlanStage {
 
       const plannedQueries: SwarmReadonlySubquery[] = opts.queries && opts.queries.length > 0
         ? opts.queries.slice(0, readonlyHelperSpec.maxHelpers)
-        : ((opts.sources && opts.sources.length > 0 ? opts.sources : ['kb', 'events'])
+        : ((opts.sources ?? [])
             .slice(0, Math.min(readonlyHelperSpec.maxHelpers, Math.max(1, opts.sources?.length ?? 2)))
             .map(src => ({
               source: src,
               prompt: `Read-only research for source '${src}': ${turn.question.slice(0, 600)}`,
             })))
-      if (!turn.harness.hasExecutionBackend()) {
-        return {
-          converged: true,
-          timedOut: false,
-          timedOutSources: [],
-          evidenceSummaries: [],
-          citations: [],
-          completedCount: 0,
-          totalCount: 0,
-        }
-      }
-      const subtasks: ChiefSwarmSubtask[] = plannedQueries.map((qItem, idx) => ({
+      const specs = listHelperSpecs(turn.durableStore, turn.resolvedCtx.owner)
+      const launches = plannedQueries.map((query, idx) => {
+        const role = readonlyHelperSpec.workerRoles[idx % readonlyHelperSpec.workerRoles.length] ?? 'researcher'
+        const spec = findHelperSpec(specs, role)
+        return { query, role, spec }
+      }).filter(({ spec }) => turn.harness.hasExecutionBackend() || (spec && turn.harness.canLaunchRuntime(spec.runtimeId)))
+      const subtasks: ChiefSwarmSubtask[] = launches.map(({ query, role, spec }, idx) => ({
         id: `ro_helper_${idx + 1}`,
-        sourceLabel: qItem.source,
+        sourceLabel: query.source,
         run: async (signal) => {
           if (signal.aborted) return { ok: false, summary: '' }
           const spawned = await turn.harness.spawn({
@@ -314,13 +252,15 @@ export class AdaptivePlanStage {
             parentSessionId: turn.sessionId,
             source: 'agent',
             mode: 'single',
-            role: readonlyHelperSpec.workerRoles[idx % readonlyHelperSpec.workerRoles.length] ?? 'researcher',
-            sandboxTier: 'seatbelt_ro',
-            readOnly: true,
+            kind: 'helper',
+            role,
+            ...(spec ? { agentSpecId: spec.specId } : {}),
+            sandboxTier: readonlyHelperSpec.sandboxTier,
+            readOnly: readonlyHelperSpec.readOnly,
             toolsDeny: [...readonlyHelperSpec.toolsDeny],
             taintTags: [...turn.turnTaintTags],
             maxSensitivity: turn.getTurnSensitivity(),
-            prompt: qItem.prompt,
+            prompt: query.prompt,
             autoStart: true,
             postResultToBoard: true,
           })
@@ -330,7 +270,7 @@ export class AdaptivePlanStage {
           const idle = await turn.harness.waitForSessionIdle(child.sessionId, waitBudget)
           if (!idle || signal.aborted) {
             await turn.harness.interruptSession(child.sessionId, 'slow_tail_timeout').catch(() => {})
-            throw new Error(`slow_tail_timeout:${qItem.source}`)
+            throw new Error(`slow_tail_timeout:${query.source}`)
           }
           const latest = turn.durableStore.getSession(child.sessionId)
           return { ok: true, summary: latest?.summary ?? '' }

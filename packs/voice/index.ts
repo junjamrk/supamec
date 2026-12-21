@@ -6,12 +6,11 @@ import type {
   KnowledgePageWriter,
   GroundingReceipt,
   McpShapeTool,
-  ModelPort,
-  PackHostStorePort,
   TrustTag,
   WrittenPageResult,
 } from '../../core/sdk/index.ts'
-import type { LoopLedgerPort, PackKVStore, BuiltinScenarioPack } from '../types.ts'
+import type { LoopLedgerPort, PackKVStore, BuiltinScenarioPack, VoiceServiceFactoryDeps, VoiceIngestResult as VoiceResult } from '../types.ts'
+import { renderSegment, VoiceJudgments, type VoiceCommitment, type VoiceDecisions } from './reading.ts'
 
 export interface VoiceTranscriptSegment {
   speaker: string
@@ -106,6 +105,7 @@ export interface VoiceIngestResult {
   openLoopsCreated: VoiceExtractedLoop[]
   summaryMarkdown: string
   calibration?: VoiceCalibrationStats
+  waiting?: VoiceResult['waiting']
 }
 
 function escapeRegExp(raw: string): string {
@@ -212,97 +212,24 @@ function normalizeSlug(raw: string): string {
   return raw.trim().toLowerCase().replace(/[^a-z0-9/_-]+/g, '-').replace(/\/+/g, '/').replace(/^\/+|\/+$/g, '') || 'meeting-note'
 }
 
-const COMMITMENT_PATTERNS = [
-  /(?:i'll|i will|we'll|let me|我来|我会|我今天|我明天|我稍后|我负责|待我|我确认)\s*([^。.!！\n]{3,80})/iu,
-  /(?:todo|action item|follow up|follow-up|待办|行动项)[:：]\s*([^。.!！\n]{3,80})/iu,
-  /(?:can you|could you|please|麻烦你|请你|需要你)\s*([^。.!！?\n]{3,80})/iu,
-]
-
-export function extractVoiceOpenLoops(transcript: VoiceMeetingTranscript): VoiceExtractedLoop[] {
-  const selfName = (transcript.selfSpeaker ?? transcript.owner).trim().toLowerCase()
-  const loops: VoiceExtractedLoop[] = []
-  const seen = new Set<string>()
-  for (const seg of transcript.segments) {
-    const text = seg.text.trim()
-    if (!text) continue
-    for (const pattern of COMMITMENT_PATTERNS) {
-      const m = pattern.exec(text)
-      if (!m) continue
-      const extracted = (m[1] ?? text).trim()
-      const speakerLower = seg.speaker.trim().toLowerCase()
-      const isSelf = seg.track === 'self' || speakerLower === selfName || speakerLower === 'me' || speakerLower === 'self'
-      const isAskingMe = /(?:can you|could you|please|麻烦你|请你|需要你)/iu.test(text) && !isSelf
-      const direction: VoiceExtractedLoop['direction'] = (isSelf || isAskingMe) ? 'i_owe' : 'owed_to_me'
-      const title = `${seg.speaker}: ${extracted}`.slice(0, 120)
-      const dedupeKey = `voice:${transcript.meetingId}:${sha256Hex(`${direction}\0${title}`).slice(0, 16)}`
-      if (seen.has(dedupeKey)) break
-      seen.add(dedupeKey)
-      loops.push({
-        loopId: `loop_${sha256Hex(dedupeKey).slice(0, 16)}`,
-        dedupeKey,
-        direction,
-        title,
-        speaker: seg.speaker,
-        sourceQuote: text.slice(0, 280),
-        entityKeys: [`meeting:${transcript.meetingId}`, `speaker:${normalizeSlug(seg.speaker)}`],
-      })
-      break
-    }
+function loopFromQuote(meetingId: string, evidence: VoiceCommitment): VoiceExtractedLoop {
+  const { direction, speaker, text } = evidence
+  const title = `${speaker}: ${text}`.slice(0, 120)
+  const dedupeKey = `voice:${meetingId}:${sha256Hex(direction + '\0' + title).slice(0, 16)}`
+  return {
+    loopId: `loop_${sha256Hex(dedupeKey).slice(0, 16)}`,
+    dedupeKey, direction, title, speaker, sourceQuote: text.slice(0, 280),
+    entityKeys: [`meeting:${meetingId}`, `speaker:${normalizeSlug(speaker)}`],
   }
-  return loops
 }
 
-const voiceSemanticLoopOutputSchema = z.object({
-  commitments: z.array(
-    z.object({
-      speaker: z.string().trim().min(1),
-      direction: z.enum(['i_owe', 'owed_to_me', 'waiting_on']),
-      title: z.string().trim().min(1).max(160),
-      quote: z.string().trim().min(1).max(280),
-    }).strict(),
-  ).max(50),
-}).strict()
-
-export async function extractVoiceOpenLoopsAsync(
-  transcript: VoiceMeetingTranscript,
-  opts: { triageModel?: ModelPort } = {},
-): Promise<VoiceExtractedLoop[]> {
-  const deterministic = extractVoiceOpenLoops(transcript)
-  if (!opts.triageModel || transcript.segments.length === 0 ||
-      detectL4OrSecretLeak(formatVoiceTranscriptMarkdown(transcript, [])).leaked) return deterministic
-  const merged = [...deterministic]
-  const seenKeys = new Set(merged.map(l => l.dedupeKey))
-  const seenNormalizedTitles = new Set(merged.map(l => `${l.direction}\0${l.title.toLowerCase()}`))
-  try {
-    const transcriptLines = transcript.segments.slice(0, 120)
-      .map(s => `[${Math.floor(s.startMs / 1000)}s] ${s.speaker}${s.track ? ` (${s.track})` : ''}: ${s.text.trim()}`).join('\n')
-    const out = await opts.triageModel.generate({
-      purpose: 'classify',
-      promptVersion: 'v1',
-      sensitivity: 'normal',
-      schemaName: 'voice_open_loops',
-      instructions: [
-        'Extract concrete commitments, action items, or follow-ups from the meeting transcript.',
-        `Owner/self speaker: ${transcript.selfSpeaker ?? transcript.owner}.`,
-        'Use direction "i_owe" if owner/self promised or was asked to do something, "owed_to_me" if another participant promised something, or "waiting_on" if blocked on an external party.',
-      ].join('\n'),
-      context: `Meeting: ${transcript.title}\n\n${transcriptLines}`,
-      output: voiceSemanticLoopOutputSchema,
-    })
-    for (const item of out.commitments) {
-      const title = `${item.speaker}: ${item.title}`.slice(0, 120)
-      const normKey = `${item.direction}\0${title.toLowerCase()}`
-      const dedupeKey = `voice:${transcript.meetingId}:${sha256Hex(`${item.direction}\0${title}`).slice(0, 16)}`
-      if (seenKeys.has(dedupeKey) || seenNormalizedTitles.has(normKey)) continue
-      seenKeys.add(dedupeKey); seenNormalizedTitles.add(normKey)
-      merged.push({
-        loopId: `loop_${sha256Hex(dedupeKey).slice(0, 16)}`,
-        dedupeKey, direction: item.direction, title, speaker: item.speaker, sourceQuote: item.quote.slice(0, 280),
-        entityKeys: [`meeting:${transcript.meetingId}`, `speaker:${normalizeSlug(item.speaker)}`],
-      })
-    }
-  } catch { /* fallback to deterministic extraction */ }
-  return merged
+function loopsFromQuotes(meetingId: string, commitments: VoiceCommitment[]) {
+  const unique = new Map<string, VoiceExtractedLoop>()
+  for (const commitment of commitments) {
+    const loop = loopFromQuote(meetingId, commitment)
+    unique.set(loop.dedupeKey, loop)
+  }
+  return [...unique.values()]
 }
 
 export function formatVoiceTranscriptMarkdown(
@@ -324,11 +251,7 @@ export function formatVoiceTranscriptMarkdown(
     for (const l of loops) lines.push(`- [${l.direction}] **${l.title}** — "${l.sourceQuote}"`)
   }
   lines.push('', '## Transcript')
-  for (const seg of transcript.segments) {
-    const sec = Math.floor(seg.startMs / 1000)
-    const trackTag = seg.track ? ` [${seg.track}]` : ''
-    lines.push(`- **[${sec}s]${trackTag} ${seg.speaker}**: ${seg.text.trim()}`)
-  }
+  for (const seg of transcript.segments) lines.push(renderSegment(seg))
   lines.push('')
   return lines.join('\n')
 }
@@ -339,7 +262,7 @@ export class VoicePackService {
   private readonly loopLedger?: LoopLedgerPort
   private readonly onTranscript?: (transcript: VoiceMeetingTranscript) => Promise<void>
   private minutesAdapter?: MeetingMinutesAdapter
-  private readonly triageModel?: ModelPort
+  private readonly judgments: VoiceJudgments
   private readonly nowMs: () => number
   private readonly onCalibrated?: (payload: {
     owner: string
@@ -351,15 +274,9 @@ export class VoicePackService {
   }) => void | Promise<void>
   private readonly streamCache = new Map<string, BufferedVoiceSession>()
 
-  constructor(opts: {
-    dualBrain?: KnowledgePageWriter
-    store?: PackHostStorePort
+  constructor(opts: VoiceServiceFactoryDeps & {
     packKv?: PackKVStore
-    loopLedger?: LoopLedgerPort
     minutesAdapter?: MeetingMinutesAdapter
-    triageModel?: ModelPort
-    nowMs?: () => number
-    onTranscript?: VoicePackService['onTranscript']
     onCalibrated?: VoicePackService['onCalibrated']
   } = {}) {
     this.dualBrain = opts.dualBrain
@@ -367,7 +284,7 @@ export class VoicePackService {
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.loopLedger = opts.loopLedger ?? opts.store?.openLoops
     this.minutesAdapter = opts.minutesAdapter
-    this.triageModel = opts.triageModel
+    this.judgments = new VoiceJudgments(opts, this.packKv)
     this.onCalibrated = opts.onCalibrated
     this.onTranscript = opts.onTranscript
   }
@@ -466,9 +383,48 @@ export class VoicePackService {
     return result
   }
 
+  private async decide(transcript: VoiceMeetingTranscript, save: boolean): Promise<VoiceDecisions> {
+    if (detectL4OrSecretLeak(formatVoiceTranscriptMarkdown(transcript, [])).leaked) {
+      return { commitments: [], waiting: 'privacy' }
+    }
+    return this.judgments.run(transcript, save)
+  }
+
+  async preview(transcript: VoiceMeetingTranscript) {
+    const result = await this.decide(transcript, false)
+    return { openLoops: loopsFromQuotes(transcript.meetingId, result.commitments), waiting: result.waiting }
+  }
+
+  async resumePending(owner: string): Promise<number> {
+    return this.judgments.resumePending(owner, (meetingId, commitments) => {
+      this.persistLoops(owner, meetingId, loopsFromQuotes(meetingId, commitments), this.nowMs())
+    })
+  }
+
+  private persistLoops(owner: string, meetingId: string, loops: VoiceExtractedLoop[], now: number) {
+    if (this.loopLedger && loops.length > 0) {
+      for (const loop of loops) {
+        const upserted = this.loopLedger.upsertLoop({
+          loopId: loop.loopId,
+          owner,
+          kind: loop.direction === 'i_owe' ? 'commitment' : 'waiting_for',
+          title: loop.title,
+          summary: loop.sourceQuote,
+          sourceRef: `voice:${meetingId}`,
+          counterparty: loop.speaker,
+          metadata: { dedupeKey: loop.dedupeKey, entityKeys: loop.entityKeys, meetingId },
+        })
+        loop.loopId = upserted.loopId
+        for (const entityKey of loop.entityKeys) {
+          this.loopLedger.linkEntity?.(upserted.loopId, entityKey, 'meeting_participant', now)
+        }
+      }
+    }
+  }
+
   async ingestTranscript(
     transcript: VoiceMeetingTranscript,
-    opts: { trustTag?: TrustTag; nowMs?: number; triageModel?: ModelPort; minutesSummary?: MeetingMinutesSummary | null } = {},
+    opts: { trustTag?: TrustTag; nowMs?: number; minutesSummary?: MeetingMinutesSummary | null } = {},
   ): Promise<VoiceIngestResult> {
     const now = opts.nowMs ?? this.nowMs()
     const minutesSummary = opts.minutesSummary !== undefined
@@ -476,7 +432,8 @@ export class VoicePackService {
       : (this.minutesAdapter ? await this.minutesAdapter.fetchSummary(transcript.meetingId).catch(() => null) : null)
     const calibratedResult = calibrateTranscriptWithMinutes(transcript, minutesSummary)
     const activeTranscript = calibratedResult.transcript
-    const loops = await extractVoiceOpenLoopsAsync(activeTranscript, { triageModel: opts.triageModel ?? this.triageModel })
+    const decisions = await this.decide(activeTranscript, true)
+    const loops = loopsFromQuotes(activeTranscript.meetingId, decisions.commitments)
     if (minutesSummary) {
       for (const item of minutesSummary.actionItems) {
         const speaker = item.assignee?.trim() || 'unassigned'
@@ -507,24 +464,8 @@ export class VoicePackService {
       })
     }
 
-    if (this.loopLedger && loops.length > 0) {
-      for (const loop of loops) {
-        const upserted = this.loopLedger.upsertLoop({
-          loopId: loop.loopId,
-          owner: activeTranscript.owner,
-          kind: loop.direction === 'i_owe' ? 'commitment' : 'waiting_for',
-          title: loop.title,
-          summary: loop.sourceQuote,
-          sourceRef: `voice:${activeTranscript.meetingId}`,
-          counterparty: loop.speaker,
-          metadata: { dedupeKey: loop.dedupeKey, entityKeys: loop.entityKeys, meetingId: activeTranscript.meetingId },
-        })
-        loop.loopId = upserted.loopId
-        for (const entityKey of loop.entityKeys) {
-          this.loopLedger.linkEntity?.(upserted.loopId, entityKey, 'meeting_participant', now)
-        }
-      }
-    }
+    this.persistLoops(activeTranscript.owner, activeTranscript.meetingId, loops, now)
+    this.judgments.checkpoint(activeTranscript, slug, summaryMarkdown, decisions.waiting)
 
     await this.onTranscript?.(activeTranscript)
     if (minutesSummary && this.onCalibrated) {
@@ -545,6 +486,7 @@ export class VoicePackService {
       openLoopsCreated: loops,
       summaryMarkdown,
       calibration: calibratedResult.stats,
+      ...(decisions.waiting ? { waiting: decisions.waiting } : {}),
     }
   }
 }
@@ -558,17 +500,15 @@ type VoicePackTool<I, O> = McpShapeTool<I, O> &
 
 export function createVoicePackTools(
   service?: VoicePackService, defaults?: ConstructorParameters<typeof VoicePackService>[0],
+  wired?: WeakMap<PackKVStore, VoicePackService>,
 ): readonly McpShapeTool[] {
-  const resolveService = (ctx: unknown): VoicePackService => {
-    const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as {
-      dualBrain?: KnowledgePageWriter; store?: PackHostStorePort; loopLedger?: LoopLedgerPort; triageModel?: ModelPort; clock?: { now(): Date }
-      perceptionBridge?: { ingestVoiceTranscript(transcript: VoiceMeetingTranscript): Promise<void> }
-    }
+  const resolveService = (ctx: Parameters<McpShapeTool['execute']>[1]): VoicePackService => {
     if (service) return service
+    const current = ctx.store?.packKv && wired?.get(ctx.store.packKv)
+    if (current) return current
     return new VoicePackService({
-      onTranscript: rec.perceptionBridge?.ingestVoiceTranscript.bind(rec.perceptionBridge),
-      dualBrain: rec.dualBrain, store: rec.store, loopLedger: rec.loopLedger,
-      triageModel: rec.triageModel, nowMs: () => rec.clock?.now().getTime() ?? Date.now(),
+      onTranscript: ctx.perceptionBridge?.ingestVoiceTranscript.bind(ctx.perceptionBridge),
+      dualBrain: ctx.dualBrain, store: ctx.store, nowMs: () => ctx.clock?.now().getTime() ?? Date.now(),
       ...defaults,
     })
   }
@@ -595,35 +535,35 @@ export function createVoicePackTools(
       segments: z.array(segmentSchema).min(1).max(2000), summary: z.string().optional(), tags: z.array(z.string().trim().min(1)).optional(),
     }).strict(),
     async execute(input, ctx) {
-      const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as { owner?: string; triageModel?: ModelPort; clock?: { now(): Date }; onCitation?: (ref: string) => void }
-      const res = await resolveService(ctx).ingestTranscript({ ...input, owner: rec.owner ?? 'owner' }, { nowMs: rec.clock?.now().getTime() ?? Date.now(), triageModel: rec.triageModel })
-      if (res.page) rec.onCitation?.(`work:${res.page.slug}`)
+      const res = await resolveService(ctx).ingestTranscript({ ...input, owner: ctx.owner ?? 'owner' })
+      if (res.page) ctx.onCitation?.(`work:${res.page.slug}`)
       return { ok: true, ...res }
     },
   }
 
   const voiceExtractOpenLoops: VoicePackTool<{
     meetingId: string; title: string; selfSpeaker?: string; startedAtIso: string; segments: Array<z.infer<typeof segmentSchema>>
-  }, { ok: true; count: number; openLoops: VoiceExtractedLoop[] }> = {
+  }, { ok: true; count: number; openLoops: VoiceExtractedLoop[] } | { ok: false; reason: NonNullable<VoiceResult['waiting']> }> = {
     name: 'voice_extract_open_loops',
-    description: 'Extract commitment/follow-up open loops from meeting transcript segments using optional triageModel or deterministic fallback (read-only).',
+    description: 'Extract commitment/follow-up open loops from meeting transcript segments using the assigned reading source (read-only).',
     readOnly: true, source: 'pack:voice', category: 'read', defaultPolicy: 'always_allow', sandboxRequirement: 'in_process_safe', replay: 'safe',
-    groundingExtractor: (args, res): readonly GroundingReceipt[] => [{ kind: 'entity', ref: `meeting:${args.meetingId}`, summary: `openLoops=${res.count}` }],
+    groundingExtractor: (args, res): readonly GroundingReceipt[] => [{ kind: 'entity', ref: `meeting:${args.meetingId}`, summary: res.ok ? `openLoops=${res.count}` : 'waiting' }],
     inputSchema: z.object({
       meetingId: z.string().trim().min(1).max(120), title: z.string().trim().min(1).max(200), selfSpeaker: z.string().trim().min(1).optional(),
       startedAtIso: z.string().trim().min(1), segments: z.array(segmentSchema).min(1).max(2000),
     }).strict(),
     async execute(input, ctx) {
-      const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as { owner?: string; triageModel?: ModelPort }
-      const loops = await extractVoiceOpenLoopsAsync({ ...input, owner: rec.owner ?? 'owner' }, { triageModel: rec.triageModel })
-      return { ok: true, count: loops.length, openLoops: loops }
+      const result = await resolveService(ctx).preview({ ...input, owner: ctx.owner ?? 'owner' })
+      if (result.waiting) return { ok: false, reason: result.waiting }
+      return { ok: true, count: result.openLoops.length, openLoops: result.openLoops }
     },
   }
 
-  return [voiceIngestTranscript as McpShapeTool, voiceExtractOpenLoops as McpShapeTool]
+  return [voiceIngestTranscript, voiceExtractOpenLoops]
 }
 
-export function createVoicePack(opts?: { dualBrain?: KnowledgePageWriter; store?: PackHostStorePort; loopLedger?: LoopLedgerPort; minutesAdapter?: MeetingMinutesAdapter; triageModel?: ModelPort }): BuiltinScenarioPack {
+export function createVoicePack(opts?: ConstructorParameters<typeof VoicePackService>[0]): BuiltinScenarioPack {
+  const wired = new WeakMap<PackKVStore, VoicePackService>()
   return {
     id: 'voice',
     displayName: 'Meeting Voice & Transcript Pack (R8)',
@@ -632,7 +572,7 @@ export function createVoicePack(opts?: { dualBrain?: KnowledgePageWriter; store?
     channels: [],
     categories: [{ id: 'commitment', label: 'Meeting Commitments', description: 'Follow-ups and action items extracted from meeting transcripts' }],
     recognizers: [], capabilities: [], connectors: [],
-    tools: createVoicePackTools(undefined, opts),
+    tools: createVoicePackTools(undefined, opts, wired),
     agentPresets: [{
       specId: 'voice-meeting-scribe', name: 'Meeting Voice Scribe', role: 'scribe', runtimeId: 'internal', model: '',
       sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', workspaceMode: 'inherit', workspacePermission: 'read_only',
@@ -645,7 +585,11 @@ export function createVoicePack(opts?: { dualBrain?: KnowledgePageWriter; store?
       match: { eventKind: 'voice.transcript.ready', source: 'voice' }, agentSpecId: 'voice-meeting-scribe', enabled: true,
     }],
     uiLabels: { 'pack.voice.name': 'Meeting Voice & Transcripts', 'category.commitment': '会议待办与承诺' },
-    createVoiceService: (deps) => new VoicePackService({ ...deps, ...opts }),
+    createVoiceService: (deps) => {
+      const service = new VoicePackService({ ...deps, ...opts })
+      if (deps.store?.packKv) wired.set(deps.store.packKv, service)
+      return service
+    },
   }
 }
 

@@ -5,7 +5,6 @@ import type { Obligation } from '../domain.ts'
 import type { PersonalLedger } from '../personal/ledger.ts'
 import type { SavedDecision } from '../watch/repository.ts'
 import { briefingMigration } from '../storage/migrations/index.ts'
-import { briefingSlots, type BriefingSchedule } from './briefing-time.ts'
 
 export { briefingMigration }
 
@@ -168,72 +167,22 @@ export class BriefingStore {
   }
 }
 
-export function scheduleBriefings(
-  owner: string,
-  clock: Clock,
-  settings: BriefingSchedule,
-  store: BriefingStore,
-  ledger: PersonalLedger,
-  check: Check,
-  drain: () => Promise<void>,
-  onError?: (error: unknown) => void,
+export async function captureBriefing(
+  owner: string, clock: Clock, zone: string, store: BriefingStore, ledger: PersonalLedger,
+  check: Check, drain?: () => Promise<void>,
 ) {
-  let stopped = false
-  let cancel: (() => void) | undefined
-  let active: Promise<void> | undefined
-  const now = () => clock.now().getTime()
-  let since = store.open(owner, now())
-  function arm(at: number) {
-    if (!stopped) {
-      cancel = clock.schedule(Math.min(2_147_483_647, Math.max(0, at - now())), () => {
-        active = tick()
-        return active
-      })
-    }
+  const since = store.open(owner, clock.now().getTime())
+  await drain?.()
+  const scanAt = clock.now()
+  const slot = scanAt.getTime()
+  if (slot <= since) return
+  const { groups, verificationIncomplete } = await ledger.read(owner, scanAt, undefined, since)
+  const checks: Checked[] = []
+  for (const id of store.pending(owner)) {
+    const valid = await check(id)
+    if (valid) checks.push(valid)
   }
-  async function tick() {
-    let retry = false
-    try {
-      const slots = briefingSlots(now(), settings)
-      if (slots.latest > since) {
-        await drain()
-        const scanAt = clock.now()
-        const { groups, verificationIncomplete } = await ledger.read(owner, scanAt, undefined, since)
-        retry = verificationIncomplete
-        const checks: Checked[] = []
-        for (const id of store.pending(owner)) {
-          const valid = await check(id)
-          if (valid) checks.push(valid)
-        }
-        if (stopped) return
-        store.commit(
-          owner,
-          slots.latest,
-          since,
-          scanAt.getTime(),
-          Object.values(groups).flat(),
-          checks,
-          settings.timeZone,
-          !verificationIncomplete,
-        )
-        since = store.open(owner, now())
-      }
-    } catch (error) {
-      retry = true
-      onError?.(error)
-    } finally {
-      if (!stopped) arm(retry ? now() + 900_000 : briefingSlots(Math.max(now(), since), settings).next)
-    }
-  }
-  return {
-    start() {
-      active = tick()
-      return active
-    },
-    async stop() {
-      stopped = true
-      cancel?.()
-      await active
-    },
-  }
+  store.commit(owner, slot, since, slot, Object.values(groups).flat(), checks, zone, !verificationIncomplete)
+  const windows = await store.recent(owner, ledger, clock, check)
+  return windows.find(window => window.slot === slot)
 }

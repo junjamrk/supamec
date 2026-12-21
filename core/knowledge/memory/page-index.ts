@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { segmentForCjkFts, splitCodeIdentifier } from '../cjk-fts.ts'
-import { assertContainedPath } from '../memfs.ts'
+import { readBrainFile } from '../memfs-guards.ts'
+import { isScopedPage } from '../scope.ts'
 
 export interface PageIndexAnchor {
   file_path: string
@@ -414,15 +415,9 @@ export function extractMarkdownSection(
   startLine: number,
   endLine: number,
 ): string {
-  const full = join(repoDir, filePath)
-  if (!existsSync(full)) return ''
-  let safeFull: string
-  try {
-    safeFull = assertContainedPath(repoDir, full)
-  } catch {
-    return ''
-  }
-  const lines = readFileSync(safeFull, 'utf8').split(/\r?\n/u)
+  const body = readBrainFile(repoDir, join(repoDir, filePath))
+  if (!body) return ''
+  const lines = body.split(/\r?\n/u)
   const s = Math.max(1, startLine) - 1
   const e = Math.min(lines.length, Math.max(startLine, endLine))
   return lines.slice(s, e).join('\n').trim()
@@ -458,19 +453,14 @@ export class PageIndex {
     const signposts: MemorySignpost[] = []
     const memPath = join(this.repoDir, 'MEMORY.md')
     if (existsSync(memPath)) {
-      const memSignposts = parseMemorySignposts(readFileSync(memPath, 'utf8'))
+      const memSignposts = parseMemorySignposts(readBrainFile(this.repoDir, memPath) ?? '')
       signposts.push(...memSignposts)
       // Traverse domain INDEX.md signposts (MEMORY.md -> topics/<domain>/INDEX.md)
       for (const sp of memSignposts) {
         if (/^topics\/[^/]+\/INDEX$/iu.test(sp.slug)) {
           const idxFile = join(this.repoDir, `${sp.slug}.md`)
           if (existsSync(idxFile)) {
-            try {
-              const safeIdx = assertContainedPath(this.repoDir, idxFile)
-              signposts.push(...parseMemorySignposts(readFileSync(safeIdx, 'utf8')))
-            } catch {
-              // ignore uncontained signpost
-            }
+            signposts.push(...parseMemorySignposts(readBrainFile(this.repoDir, idxFile) ?? ''))
           }
         }
       }
@@ -495,6 +485,7 @@ export class PageIndex {
   }
 
   readTree(slug: string): PageIndexTree | null {
+    if (isScopedPage(slug)) return null
     const p = this.treePathForSlug(slug)
     return this.readTreeFileCached(p)
   }
@@ -748,8 +739,9 @@ export class PageIndex {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (entry.name.startsWith('.') || entry.name === 'index') continue
         const full = join(dir, entry.name)
-        if (entry.isDirectory()) walk(full)
-        else if (entry.isFile() && entry.name.endsWith('.md')) {
+        if (entry.isDirectory()) {
+          if (!isScopedPage(relative(this.repoDir, full))) walk(full)
+        } else if (entry.isFile() && entry.name.endsWith('.md')) {
           const rel = relative(this.repoDir, full).replace(/\\/g, '/')
           if (rel !== 'ARCHIVE.md' && !rel.startsWith('system/')) mdFiles.push(rel)
         }
@@ -762,9 +754,8 @@ export class PageIndex {
       if (hits.length >= limit) break
       const slug = rel.replace(/\.md$/iu, '')
       if (opts.allowedSlugs && !opts.allowedSlugs.has(slug)) continue
-      let safeFull: string
-      try { safeFull = assertContainedPath(this.repoDir, join(this.repoDir, rel)) } catch { continue }
-      const raw = readFileSync(safeFull, 'utf8')
+      const raw = readBrainFile(this.repoDir, join(this.repoDir, rel))
+      if (raw === null) continue
       const lines = raw.split(/\r?\n/u)
       const tree = this.readTree(slug) ?? buildPageIndexTree({ slug, filePath: rel, markdown: raw })
       const flatNodes = flattenTreeNodes(tree.nodes)

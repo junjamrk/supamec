@@ -12,8 +12,6 @@ public final class PolicyAndVaultStore: ObservableObject {
   @Published public var policyDials: PolicyDialResolved?
   @Published public var policyDialRows: [PolicyDialRow] = []
   @Published public var policyDialScopeKey: String = "owner"
-  @Published public var lastPolicyToolResult: PolicySimulateToolResult?
-  @Published public var lastPolicyOutboundResult: PolicySimulateOutboundResult?
 
   @Published public var activePacks: [LoadedPackInfo] = []
   @Published public var availablePacks: [LoadedPackInfo] = []
@@ -546,83 +544,6 @@ public final class PolicyAndVaultStore: ObservableObject {
   }
 
   // MARK: - White-Box Policy Simulator (POST /api/policy/simulate)
-
-  public func simulateToolPolicy(
-    toolName: String,
-    args: [String: Any]? = nil,
-    caller: String? = nil,
-    agentSpecId: String? = nil,
-    sensitivity: String? = nil,
-    approvalGranted: Bool? = nil
-  ) async throws -> PolicySimulateToolResult {
-    let cleanTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanTool.isEmpty else {
-      throw NSError(domain: "SuperAgent", code: 400, userInfo: [NSLocalizedDescriptionKey: "toolName is required"])
-    }
-    var payload: [String: Any] = ["mode": "tool", "toolName": cleanTool]
-    if let args, !args.isEmpty { payload["args"] = args }
-    if let caller = caller?.trimmingCharacters(in: .whitespacesAndNewlines), !caller.isEmpty { payload["caller"] = caller }
-    if let spec = agentSpecId?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty { payload["agentSpecId"] = spec }
-    if let sens = sensitivity?.trimmingCharacters(in: .whitespacesAndNewlines), !sens.isEmpty { payload["sensitivity"] = sens }
-    if let approvalGranted { payload["approvalGranted"] = approvalGranted }
-    let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "policy", "simulate"], jsonBody: payload)
-    let decoded = try JSONDecoder().decode(PolicySimulateToolResult.self, from: data)
-    lastPolicyToolResult = decoded
-    return decoded
-  }
-
-  public func simulateOutboundPolicy(
-    scopeKey: String? = nil,
-    stream: String? = nil,
-    text: String? = nil,
-    op: String? = nil,
-    audience: String? = nil,
-    trustTags: [String]? = nil,
-    targetKind: String? = nil,
-    initiativeOverride: Int? = nil,
-    levelOverride: String? = nil
-  ) async throws -> PolicySimulateOutboundResult {
-    var payload: [String: Any] = ["mode": "outbound"]
-    if let v = scopeKey?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["scopeKey"] = v }
-    if let v = stream?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["stream"] = v }
-    if let text { payload["text"] = text }
-    if let v = op?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["op"] = v }
-    if let v = audience?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["audience"] = v }
-    if let trustTags, !trustTags.isEmpty { payload["trustTags"] = trustTags }
-    if let v = targetKind?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["targetKind"] = v }
-    if let initiativeOverride { payload["initiativeOverride"] = initiativeOverride }
-    if let v = levelOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { payload["levelOverride"] = v }
-
-    let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "policy", "simulate"], jsonBody: payload)
-    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw CoreError.badResponse
-    }
-    let initLevel: Int = {
-      if let n = obj["initiativeLevel"] as? Int { return n }
-      if let s = (obj["initiativeLevel"] as? String)?.lowercased() {
-        switch s {
-        case "strict": return 0
-        case "normal": return 1
-        case "proactive": return 2
-        default: return Int(s) ?? 1
-        }
-      }
-      return 1
-    }()
-    let res = PolicySimulateOutboundResult(
-      mode: (obj["mode"] as? String) ?? "outbound",
-      initiativeLevel: initLevel,
-      configuredLevel: (obj["configuredLevel"] as? String) ?? "ask",
-      effectiveLevel: (obj["effectiveLevel"] as? String) ?? "ask",
-      redlineHits: (obj["redlineHits"] as? [String]) ?? [],
-      loophole5TrustDowngrade: (obj["loophole5TrustDowngrade"] as? Bool) ?? false,
-      circuitBreakerRemainingQuota: (obj["circuitBreakerRemainingQuota"] as? Int) ?? 0,
-      allowedWithoutApproval: (obj["allowedWithoutApproval"] as? Bool) ?? false,
-      reason: (obj["reason"] as? String) ?? ""
-    )
-    lastPolicyOutboundResult = res
-    return res
-  }
 
   private func seedDemoPolicyState() {
     connectors = [

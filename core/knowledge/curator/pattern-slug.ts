@@ -108,6 +108,7 @@ export async function normalizePatternSlugWithModel(
   const fallback = normalizeTrajectoryPatternSlug(input)
   try {
     const resp = await modelPort.turn({
+      usageContext: { origin: 'reading', stage: 'digest', purpose: 'pattern_name' },
       instructions: 'Return ONLY a short 2-4 word kebab-case task pattern slug (e.g., "deploy-canary-check", "fix-auth-tests") describing this reusable workflow. No JSON, no explanation.',
       messages: [{
         role: 'user',

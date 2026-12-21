@@ -97,7 +97,7 @@ export const conversationSchema = z.object({
   members: z.array(participantRefSchema).optional(),
 })
 export type Conversation = z.infer<typeof conversationSchema>
-/** Exact keys a directory reports for a person; people sharing one are merged automatically. */
+/** Source-reported contact attributes are not identity links. */
 export const participantKeysSchema = z.object({
   email: z.string().min(1), phone: z.string().min(1), directory: z.string().min(1), union_id: z.string().min(1),
 }).partial()

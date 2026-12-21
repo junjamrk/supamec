@@ -2,25 +2,31 @@ import type { ServerResponse } from 'node:http'
 import { reply, type RouteResponse } from '../contract.ts'
 import { proposalActionRequest } from '../schemas.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
+import { isSkillRule } from '../../knowledge/evolution/store.ts'
 import { ProposalApplier } from '../../knowledge/dream.ts'
 import { analyzeDraftEditDiff } from '../../knowledge/curator/style-learner.ts'
 import { proposalKindSchema, proposalStatusSchema, type ProposalRecord } from '../../knowledge/signals.ts'
 import { OutboundError } from '../../outbound/intents.ts'
-import type { ReviewLearningRecord } from '../../storage/owner-memory.ts'
 import {
   ApiError,
   readJson,
   readJsonOptional,
   resolveEvolutionService,
+  resolveRequestProvenance,
   respond,
   type ApiRouteContext,
   type SuperAgentApiDeps,
 } from '../context.ts'
 import {
-  blacklistEvolutionRule, confirmProposal, createExplicitEvolutionRule, createProposal, decideLearning, dismissProposal,
+  blacklistEvolutionRule, confirmProposal, createExplicitEvolutionRule, createProposal, dismissProposal,
   keepDreamProposal, listLearnings, listProposals, lockEvolutionRule, recordLearningSignal, rejectProposal,
   undoDreamProposal, undoEvolutionRule,
 } from './proposals.contract.ts'
+
+function rejectSkillPublication(res: ServerResponse): true {
+  respond(res, 409, { code: 'skill_requires_machine_replay', error: 'Skill publication requires machine replay' })
+  return true
+}
 
 async function confirmAndApplyLearningProposal(
   deps: SuperAgentApiDeps,
@@ -34,6 +40,10 @@ async function confirmAndApplyLearningProposal(
     respond(res, 404, { error: `Learning proposal not found: ${proposalId}` })
     return null
   }
+  if (proposal.kind === 'skill_promote') {
+    rejectSkillPublication(res)
+    return null
+  }
   if (proposal.status !== 'open') {
     return { proposal, execution: { applied: false, detail: `already_${proposal.status}` } }
   }
@@ -41,8 +51,6 @@ async function confirmAndApplyLearningProposal(
   const applier = new ProposalApplier({
     store: deps.store,
     dualBrain: activeDualBrain ?? ({} as DualBrainKB),
-    ...(deps.skillsDir ? { skillsDir: deps.skillsDir } : {}),
-    ...(deps.skillLoader ? { skillLoader: deps.skillLoader } : {}),
   })
   try {
     const out = await applier.confirmAndApply({ owner, proposalId, nowMs })
@@ -61,23 +69,26 @@ async function confirmAndApplyLearningProposal(
 }
 
 export async function handleProposalsAndLearningsRoutes(resource: string, ctx: ApiRouteContext): Promise<boolean> {
+  if (resource !== 'proposals' && resource !== 'learnings') return false
   const { req, res, path, url, deps, auth, owner, now, nowMs } = ctx
+  if (!auth.isOwnerToken || auth.owner !== owner || resolveRequestProvenance(req, auth).untrusted) {
+    respond(res, 403, { error: 'Trusted owner token required', code: 'owner_token_required' })
+    return true
+  }
 
   if (resource === 'proposals') {
-    if (!auth.isOwnerToken) {
-      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
-      return true
-    }
     const evoService = resolveEvolutionService(deps, owner)
     if (path.length === 5 && path[3] === 'evolution' && path[4] === 'explicit') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const parsed = createExplicitEvolutionRule.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid explicit evolution rule payload')
       const d = parsed.data
+      const sourceKind = d.sourceKind ?? d.source_kind ?? 'preference'
+      if (isSkillRule(sourceKind, d.payload)) return rejectSkillPublication(res)
       const rule = evoService.applyExplicitRule({
         owner,
         scopeKey: (d.scopeKey ?? d.scope_key)?.trim() || 'owner',
-        sourceKind: d.sourceKind ?? d.source_kind ?? 'preference',
+        sourceKind,
         ...(d.title ? { title: d.title } : {}),
         ruleText: (d.ruleText ?? d.rule_text)!,
         ...(d.lock !== undefined ? { lock: d.lock } : {}),
@@ -93,6 +104,9 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       const ruleId = decodeURIComponent(path[4])
       const action = path[5]
+      if (action === 'lock' && evoService.store.getRule(owner, ruleId)?.sourceKind === 'skill_candidate') {
+        return rejectSkillPublication(res)
+      }
       const body = blacklistEvolutionRule.spec.body.safeParse(await readJsonOptional(req))
       const reason = body.success ? body.data.reason?.trim() : undefined
       const rule = action === 'lock'
@@ -185,6 +199,7 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
       }
       const kindParsed = proposalKindSchema.safeParse(obj.kind)
       if (!kindParsed.success) throw new ApiError(400, 'Invalid proposal kind')
+      if (kindParsed.data === 'skill_promote') return rejectSkillPublication(res)
       const scopeKey = typeof obj.scopeKey === 'string' ? obj.scopeKey.trim() : typeof obj.scope_key === 'string' ? obj.scope_key.trim() : 'owner'
       const payloadObj = obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)
         ? obj.payload as Record<string, unknown>
@@ -229,24 +244,16 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
 
   if (resource === 'learnings') {
     if (path.length === 3 && req.method === 'GET') {
-      const rawStatus = url.searchParams.get('status') ?? 'pending'
-      const status = ['pending', 'accepted', 'note_only', 'dismissed', 'all'].includes(rawStatus)
-        ? rawStatus as ReviewLearningRecord['status'] | 'all'
-        : 'pending'
-      const items = deps.store.ownerMemory.listLearnings(owner, status)
+      const query = listLearnings.spec.query.safeParse({ status: url.searchParams.get('status') ?? undefined })
+      if (!query.success) throw new ApiError(400, 'Invalid status')
       const signals = deps.policyGate
         ? deps.policyGate.listLearningSignals(owner, { limit: 100 })
         : deps.memoryRouter?.claims.queryLearningSignals({ owner, limit: 100 }) ?? []
-      const proposalStatus = rawStatus === 'open' || rawStatus === 'accepted' || rawStatus === 'dismissed'
-        ? rawStatus
-        : rawStatus === 'pending'
-          ? 'open'
-          : undefined
       const proposals = deps.policyGate
-        ? deps.policyGate.listLearningProposals(owner, proposalStatus ? { status: proposalStatus } : undefined)
+        ? deps.policyGate.listLearningProposals(owner, { status: query.data.status ?? 'open' })
         : []
       const evolutionRules = resolveEvolutionService(deps, owner).listRules(owner)
-      reply(res, listLearnings, { items, signals, proposals, evolutionRules })
+      reply(res, listLearnings, { signals, proposals, evolutionRules })
       return true
     }
     if (path.length === 3 && req.method === 'POST') {
@@ -255,10 +262,6 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
       const d = parsed.data
       const proposalId = d.proposal_id ?? d.proposalId
       if (proposalId && d.action) {
-        if (!auth.isOwnerToken) {
-          respond(res, 403, { error: 'Owner token required to confirm or dismiss proposals', code: 'owner_token_required' })
-          return true
-        }
         if (!deps.policyGate) {
           respond(res, 503, { error: 'UnifiedPolicyGate is not configured on this host' })
           return true
@@ -323,19 +326,6 @@ export async function handleProposalsAndLearningsRoutes(resource: string, ctx: A
         return true
       }
       respond(res, 503, { error: 'PolicyGate / MemoryRouter is not configured on this host' })
-      return true
-    }
-    if (path.length === 5 && path[4] === 'decide' && path[3]) {
-      if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      if (!auth.isOwnerToken) {
-        respond(res, 403, { error: 'Owner token required to decide learnings', code: 'owner_token_required' })
-        return true
-      }
-      const parsed = decideLearning.spec.body.safeParse(await readJson(req))
-      if (!parsed.success) throw new ApiError(400, 'Invalid learning decision')
-      const result = deps.store.ownerMemory.decideLearning(owner, path[3], parsed.data.decision, nowMs)
-      if (!result) { respond(res, 404, { error: 'Pending learning not found' }); return true }
-      reply(res, decideLearning, result)
       return true
     }
     respond(res, 404, { error: 'Not found' })

@@ -1,11 +1,7 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SkillLoader } from '../../skills/loader.ts'
 import { isSafeDisclosureRegex } from '../ace-curator.ts'
 import type { ClaimsStore } from '../claims-store.ts'
-import { SKILL_DISTILL_TOOL_ALLOWLIST, validateDistilledSkillTools } from '../curator/skill-distiller.ts'
 import { learnStyleFromCorrection } from '../curator/style-learner.ts'
 import { parseDualZonePage, renderDualZonePage } from '../dual-brain.ts'
 import type { MemFS } from '../memfs.ts'
@@ -225,8 +221,6 @@ export interface EvolutionSideEffectDeps {
   db: DatabaseSync
   memfs?: MemFS
   claimsStore?: ClaimsStore
-  skillLoader?: Pick<SkillLoader, 'reload'>
-  skillsDir?: string
   nowMs?: () => number
 }
 
@@ -263,25 +257,6 @@ export function applyEvolutionRuleSideEffects(
       } catch { /* non-fatal */ }
     }
   }
-  if (rule.sourceKind === 'skill_candidate') {
-    const slug = typeof p.skillSlug === 'string' ? p.skillSlug.trim() : ''
-    const candPath = typeof p.candidatePath === 'string' ? p.candidatePath.trim() : ''
-    const targetPath = typeof p.targetPath === 'string'
-      ? p.targetPath.trim()
-      : (deps.skillsDir && slug ? join(deps.skillsDir, slug, 'SKILL.md') : '')
-    if (slug && targetPath && (rule.status === 'active' || rule.status === 'owner_locked')) {
-      const raw = typeof p.skillMarkdown === 'string' && p.skillMarkdown.trim()
-        ? p.skillMarkdown
-        : (candPath && existsSync(candPath) ? readFileSync(candPath, 'utf8') : '')
-      if (raw && validateDistilledSkillTools(raw, SKILL_DISTILL_TOOL_ALLOWLIST).allowed) {
-        try {
-          mkdirSync(dirname(targetPath), { recursive: true })
-          writeFileSync(targetPath, raw.replace(/^status:\s*candidate$/mu, 'status: active'), 'utf8')
-          void Promise.resolve(deps.skillLoader?.reload()).catch(() => {})
-        } catch { /* non-fatal */ }
-      }
-    }
-  }
 }
 
 export function revertEvolutionRuleSideEffects(
@@ -292,18 +267,6 @@ export function revertEvolutionRuleSideEffects(
   const p = rule.payload
   if (rule.sourceKind === 'style_rule' && deps.memfs) {
     removeStyleRuleFromMemfs(deps.memfs, rule.ruleId, rule.ruleText, nowMs)
-  }
-  if (rule.sourceKind === 'skill_candidate') {
-    const slug = typeof p.skillSlug === 'string' ? p.skillSlug.trim() : ''
-    const targetPath = typeof p.targetPath === 'string'
-      ? p.targetPath.trim()
-      : (deps.skillsDir && slug ? join(deps.skillsDir, slug, 'SKILL.md') : '')
-    if (targetPath && existsSync(targetPath)) {
-      try {
-        rmSync(targetPath, { force: true })
-        void Promise.resolve(deps.skillLoader?.reload()).catch(() => {})
-      } catch { /* non-fatal */ }
-    }
   }
   if (rule.sourceKind === 'disclosure_rule' && typeof p.pattern === 'string' && p.pattern.trim()) {
     try {

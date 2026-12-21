@@ -12,6 +12,12 @@ public enum CliPreset: String, Codable, CaseIterable, Equatable, Sendable {
     case .custom: return "CLI"
     }
   }
+  /// The preset a program id names, such as "acp:demo-codex" → codex.
+  init(program: String) {
+    let parts = program.lowercased().split { !$0.isLetter && !$0.isNumber }
+    self = parts.reversed().compactMap { CliPreset(rawValue: String($0)) }.first ?? .custom
+  }
+
   public var hasHoverSprite: Bool { self == .codex || self == .claude }
   public var isPixelSprite: Bool { self == .claude }
   public var frameCount: Int { self == .claude ? 16 : 14 }

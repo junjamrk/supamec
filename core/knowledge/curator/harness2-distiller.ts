@@ -1,6 +1,3 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatModelPort } from '../../ports.ts'
 import {
@@ -8,14 +5,15 @@ import {
   type Harness2ComposeResult,
   type SkillCandidateReplayEpisode,
 } from '../../tools/eval/eval-harness-v3.ts'
-import { ClaimsStore } from '../claims-store.ts'
+import type { ClaimsStore, LearningSignalRecord } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind } from '../trust.ts'
-import { SKILL_CANDIDATE_MIN_RUNS, type SkillCandidateResult } from './schemas.ts'
+import { SKILL_CANDIDATE_MIN_RUNS } from './schemas.ts'
 import { isVerifiedTrajectory } from '../signals.ts'
 import {
   SKILL_DISTILL_TOOL_ALLOWLIST,
   validateDistilledSkillTools,
+  type SkillDraft,
   type SkillEvolutionGatePort,
   type SkillToolRegistryLike,
 } from './skill-distiller.ts'
@@ -23,10 +21,9 @@ import { normalizeTrajectoryPatternSlug } from './pattern-slug.ts'
 
 export interface RefineDistilledCandidatesWithHarness2Options {
   claims: ClaimsStore
+  trajectories?: readonly LearningSignalRecord[]
   owner: string
   brain?: BrainKind
-  skillsDir?: string
-  stateDir?: string
   minRuns?: number
   db?: DatabaseSync
   nowMs?: number
@@ -34,14 +31,14 @@ export interface RefineDistilledCandidatesWithHarness2Options {
   toolRegistry?: SkillToolRegistryLike
   evolutionService?: SkillEvolutionGatePort
   resolvedSlugBySignalId?: ReadonlyMap<string, string>
-  existingCandidates: readonly SkillCandidateResult[]
+  existingCandidates: readonly SkillDraft[]
   episodesOverride?: readonly SkillCandidateReplayEpisode[]
   probeCount?: number
   agentSpecTarget?: { role: string; systemPrompt: string }
 }
 
 export interface RefineDistilledCandidatesWithHarness2Output {
-  candidates: SkillCandidateResult[]
+  candidates: SkillDraft[]
   composeReports: Map<string, Harness2ComposeResult>
 }
 
@@ -53,18 +50,15 @@ export interface RefineDistilledCandidatesWithHarness2Output {
 export async function refineDistilledCandidatesWithHarness2(
   opts: RefineDistilledCandidatesWithHarness2Options,
 ): Promise<RefineDistilledCandidatesWithHarness2Output> {
-  const skillsRoot =
-    opts.skillsDir ?? (opts.stateDir ? join(opts.stateDir, 'skills') : join(homedir(), '.mec', 'skills'))
-  const candidatesRoot = join(skillsRoot, 'candidates')
   const minRuns = Math.max(2, opts.minRuns ?? SKILL_CANDIDATE_MIN_RUNS)
   const now = opts.nowMs ?? Date.now()
   const nowIso = new Date(now).toISOString()
 
-  const candidateBySlug = new Map<string, SkillCandidateResult>(
+  const candidateBySlug = new Map<string, SkillDraft>(
     opts.existingCandidates.map((c) => [c.slug, c]),
   )
 
-  const signals = opts.claims.queryLearningSignals({
+  const signals = opts.trajectories ?? opts.claims.queryLearningSignals({
     owner: opts.owner,
     ...(opts.brain ? { brain: opts.brain } : {}),
     kind: 'harness_trajectory',
@@ -151,15 +145,11 @@ export async function refineDistilledCandidatesWithHarness2(
     const mergedSteps = [...new Set(runs.flatMap((r) => r.steps))]
     const mergedTools = [...new Set(runs.flatMap((r) => r.toolsUsed))]
     const guardrails = [...new Set(runs.flatMap((r) => r.guardrails))]
-    const skillDir = join(candidatesRoot, slug)
-    const skillPath = join(skillDir, 'SKILL.md')
-    mkdirSync(skillDir, { recursive: true })
-
     const draftMd = [
       '---',
       `name: ${slug}`,
-      `description: ${primary.description.replace(/\r?\n/g, ' ')}`,
-      ...(mergedTools.length > 0 ? [`allowed-tools: ${mergedTools.join(' ')}`] : []),
+      `description: ${JSON.stringify(primary.description)}`,
+      ...(mergedTools.length > 0 ? [`allowed-tools: ${JSON.stringify(mergedTools.join(' '))}`] : []),
       'status: candidate',
       `brain: ${brain}`,
       `source_runs: ${runs.length}`,
@@ -187,10 +177,10 @@ export async function refineDistilledCandidatesWithHarness2(
     if (!validateDistilledSkillTools(draftMd, SKILL_DISTILL_TOOL_ALLOWLIST, opts.toolRegistry).allowed) {
       continue
     }
-    writeFileSync(skillPath, draftMd, 'utf8')
     candidateBySlug.set(slug, {
       slug,
-      filePath: skillPath,
+      state: 'proposed',
+      skillMarkdown: draftMd,
       runCount: runs.length,
       brain,
       title: primary.title,
@@ -201,13 +191,11 @@ export async function refineDistilledCandidatesWithHarness2(
   const allCandidates = [...candidateBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
 
   for (const cand of allCandidates) {
-    if (!existsSync(cand.filePath)) continue
-    const baseMd = readFileSync(cand.filePath, 'utf8')
     const composeRes = await runHarness2ProposeProbeCompose({
       db: opts.db,
       owner: opts.owner,
       slug: cand.slug,
-      baseSkillMarkdown: baseMd,
+      baseSkillMarkdown: cand.skillMarkdown,
       ...(opts.agentSpecTarget ? { agentSpecTarget: opts.agentSpecTarget } : {}),
       brain: cand.brain,
       modelPort: opts.modelPort,
@@ -221,7 +209,7 @@ export async function refineDistilledCandidatesWithHarness2(
     })
     composeReports.set(cand.slug, composeRes)
     if (composeRes.passedGate && composeRes.composedSkillMarkdown.trim()) {
-      writeFileSync(cand.filePath, composeRes.composedSkillMarkdown, 'utf8')
+      cand.skillMarkdown = composeRes.composedSkillMarkdown
     }
   }
 

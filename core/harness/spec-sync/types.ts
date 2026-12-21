@@ -107,4 +107,6 @@ export interface AgentSpecSyncOptions {
   onSyncTriggers?: (spec: AgentSpec | null, specId: string) => void
   onConflict?: (info: { specId: string; conflictPath: string; winner: 'file' | 'db' }) => void
   onError?: (error: unknown) => void
+  /** Removes an assistant's notes. Called when the assistant is deleted, before its row is. */
+  clearNotes?: (owner: string, specId: string) => void
 }

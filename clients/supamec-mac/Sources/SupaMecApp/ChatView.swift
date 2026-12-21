@@ -33,62 +33,18 @@ struct ChatView: View {
     HStack(spacing: 0) {
       let reduceAll = reduced || prefs.reduceMotion
       if let reader = inbox.personalInbox {
-        SuperAgentRuntimeDock(store: reader.superAgent, reduceMotion: reduceAll) {
-          if inbox.identity != "me" { inbox.selectIdentity("me") }
-        }
-        SuperAgentSidebarHost(superAgent: reader.superAgent, reduceMotion: reduceAll, onExitMe: {
-          if inbox.identity != "me" { inbox.selectIdentity("me") }
-        }) {
-          sidebar
+        NativeSessionDesk(
+          reader: reader, reduceMotion: reduceAll, messageSize: prefs.messageFontSize
+        ) { item, width in
+          let role = item.role == "human" ? "Human" : item.role == "bot" ? prefs.text("机器人", "Bot") : "Agent"
+          let message = Message(id: item.id, chatId: item.stream, sender: item.author, name: item.name, own: item.own,
+            text: item.text, type: "text", position: 0, time: Double(item.at), role: role)
+          return AnyView(MessageRow(message: message, maxMessageWidth: width, actions: actions,
+            ownerName: inbox.ownerName, readOnlySource: true))
         }
       } else {
         sidebar.frame(width: 280)
-      }
-      let activeWorker = (inbox.personalInbox != nil && inbox.identity != "me") ? DeskWorker(rawValue: inbox.identity) : nil
-      let hideConversation = inbox.remindersOpen || activeWorker != nil
-      let mainStage = ZStack {
-        conversation.opacity(hideConversation ? 0 : 1).disabled(hideConversation)
-          .allowsHitTesting(!hideConversation).accessibilityHidden(hideConversation)
-        if let worker = activeWorker, let reader = inbox.personalInbox {
-          WorkerAgentThreadView(worker: worker, inbox: reader) { epId in
-            withAnimation(motion) {
-              inbox.selectIdentity("me")
-              reader.desk.selectedId = epId
-              reader.desk.subView = .queue
-              inbox.openReminders(ledger: true)
-            }
-          }
-        } else if inbox.remindersOpen, inbox.canOpenReminders, let reader = inbox.personalInbox {
-          let sourceRow: (SourceMessage, CGFloat) -> AnyView = { item, width in
-              let role = item.role == "human" ? "Human" : item.role == "bot" ? prefs.text("机器人", "Bot") : "Agent"
-              let message = Message(id:item.id,chatId:item.stream,sender:item.author,name:item.name,own:item.own,
-                text:item.text,type:"text",position:0,time:Double(item.at),role:role)
-              return AnyView(MessageRow(message:message,maxMessageWidth:width,actions:actions,
-                ownerName:inbox.ownerName,readOnlySource:true))
-          }
-          if inbox.ledgerOpen {
-            PersonalDeskConversation(inbox: reader, messageSize: prefs.messageFontSize,
-              english: prefs.text("zh", "en") == "en", reduceMotion: prefs.reduceMotion,
-              sourceRow: sourceRow) { worker in
-                withAnimation(motion) { inbox.selectIdentity(worker.rawValue) }
-              }
-          } else {
-            PersonalAgentChatView(inbox: reader, english: prefs.text("zh", "en") == "en") { epId, sub in
-              withAnimation(motion) {
-                if let epId { reader.desk.selectedId = epId }
-                reader.desk.subView = sub
-                inbox.openReminders(ledger: true)
-              }
-            }
-          }
-        }
-      }
-      if let reader = inbox.personalInbox {
-        SuperAgentStageHost(inbox: inbox, superAgent: reader.superAgent, reader: reader, reduceMotion: reduceAll) {
-          mainStage
-        }
-      } else {
-        mainStage
+        conversation
       }
     }
     // Language and theme are read statically by L10n/Theme; re-key the tree so a switch repaints everything.
@@ -125,10 +81,10 @@ struct ChatView: View {
       case .cockpit(_, let runtimeFilter):
         VStack(spacing: 0) {
           HStack {
-            Text(prefs.text("Dynamic Harness 驾驶舱", "Dynamic Harness Cockpit"))
+            Text(sessionText("executionDetails"))
               .font(Theme.font(15, .bold))
             Spacer()
-            Button(prefs.text("关闭", "Close")) { panel = nil }
+            Button(sessionText("settings_close")) { panel = nil }
               .keyboardShortcut(.cancelAction)
           }
           .padding(.horizontal, 18)
@@ -144,7 +100,7 @@ struct ChatView: View {
               .padding(16)
             }
           } else {
-            Text(prefs.text("请先连接本机 Core 工作区以打开 Agent 驾驶舱。", "Connect local Core workspace to open the Agent Cockpit."))
+            Text(sessionText("executionUnavailable"))
               .font(Theme.font(13))
               .foregroundStyle(Theme.muted)
               .padding(28)
@@ -153,7 +109,7 @@ struct ChatView: View {
         .frame(minWidth: 720, minHeight: 520)
       case .chart:
         VStack(alignment: .trailing) {
-          Button(prefs.text("关闭", "Close")) { panel = nil }.keyboardShortcut(.cancelAction)
+          Button(sessionText("settings_close")) { panel = nil }.keyboardShortcut(.cancelAction)
           if let pic = Picture.image("chart") {
             Image(nsImage: pic).resizable().interpolation(.high).scaledToFit().frame(width: 540)
           }
@@ -178,56 +134,17 @@ struct ChatView: View {
   }
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 0) {
-      if let reader = inbox.personalInbox {
-        HStack(spacing: 6) {
-          Picture(WorkbenchThemeStore.shared.active.isDark ? "wordmark-dark" : "wordmark", 114, 29)
-          Spacer(minLength: 4)
-          SuperAgentBrandStatusView(inbox: reader, store: reader.superAgent, desk: reader.desk)
-        }
-        .padding(.leading, 20)
-        .padding(.trailing, 14)
-        .padding(.top, 20)
-        .frame(height: 64, alignment: .top)
-      } else {
-        Picture(WorkbenchThemeStore.shared.active.isDark ? "wordmark-dark" : "wordmark", 137, 35).padding(.leading, 24).padding(.top, 19).frame(
-          height: 67, alignment: .top)
-      }
+      Picture(WorkbenchThemeStore.shared.active.isDark ? "wordmark-dark" : "wordmark", 137, 35)
+        .padding(.leading, 24).padding(.top, 19).frame(height: 67, alignment: .top)
       ScrollView {
         VStack(spacing: 0) {
-          if inbox.hasPersonalDesk, let reader = inbox.personalInbox {
-            SuperAgentNormalPinnedHost(
-              inbox: inbox,
-              superAgent: reader.superAgent,
-              reader: reader,
-              reduceMotion: reduced || prefs.reduceMotion,
-              english: prefs.text("zh", "en") == "en"
-            )
-          } else {
-            Button {
-              inbox.groupEditor = GroupDestination(chat: nil)
-            } label: {
-              listAction(
-                inbox.accountFeed?.enabled == true
-                  ? prefs.text("创建本机群组", "Create local group")
-                  : prefs.text("创建群组", "Create group"))
-            }.padding(.horizontal, 3).padding(.bottom, 6)
-          }
-          if inbox.rooms.isEmpty && !inbox.hasPersonalDesk {
-            hint(prefs.text("还没有会话", "No chats yet"))
-          }
-          if inbox.hasPersonalDesk && !inbox.rooms.isEmpty {
-            DeskSidebarLabel(text: prefs.text("外部会话", "Channel chats"))
-          }
+          Button {
+            inbox.groupEditor = GroupDestination(chat: nil)
+          } label: {
+            listAction(prefs.text("创建群组", "Create group"))
+          }.padding(.horizontal, 3).padding(.bottom, 6)
+          if inbox.rooms.isEmpty { hint(prefs.text("还没有会话", "No chats yet")) }
           ForEach(inbox.rooms) { chat in roomRow(chat) }
-          if let feed=inbox.accountFeed, inbox.canOpenReminders, feed.enabled || feed.directoryError != nil {
-            if let problem=feed.directoryError { hint(problem) }
-            if feed.hasMoreRooms {
-              Button(prefs.text("更多外部会话", "More channel chats")) { Task { await feed.directory(more:true) } }
-                .font(Theme.font(12)).foregroundStyle(Theme.agent).padding(.top,8).disabled(feed.loadingRooms)
-            }
-            Button(prefs.text("刷新会话", "Refresh chats")) { Task { await feed.directory(); await inbox.readSelectedAccountRoom() } }
-              .font(Theme.font(12)).foregroundStyle(Theme.muted).padding(.top,8).disabled(feed.loadingRooms)
-          }
         }.padding(.horizontal, 13).padding(.bottom, 16)
       }
     }.background(Theme.sidebar).overlay(alignment: .trailing) {
@@ -248,7 +165,7 @@ struct ChatView: View {
     Text(text).font(Theme.font(13)).foregroundStyle(Theme.muted).padding()
   }
   private func roomRow(_ c: Chat) -> some View {
-    let chosen = !inbox.remindersOpen && c.id == inbox.selected && (inbox.personalInbox?.superAgent.route ?? .normal) == .normal
+    let chosen = !inbox.remindersOpen && c.id == inbox.selected
     return Button {
       withAnimation(motion) { inbox.choose(c) }
     } label: {

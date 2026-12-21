@@ -93,12 +93,12 @@ export async function waitForMailboxCondition(
       }
     } else if (input.waitFor === 'task_done' && input.targetTaskId) {
       const task = core.store.getTask(input.targetTaskId)
-      if (task && task.status === 'done') {
+      if (task?.runId === input.runId && task.status === 'done') {
         return { matched: true, timedOut: false, tokensConsumed: 0, task }
       }
     } else if (input.waitFor === 'session_state' && input.targetSessionId && input.targetState) {
       const sess = core.store.getSession(input.targetSessionId)
-      if (sess && sess.state === input.targetState) {
+      if (sess?.runId === input.runId && sess.state === input.targetState) {
         return { matched: true, timedOut: false, tokensConsumed: 0, session: sess }
       }
     } else if (afterSeq > 0) {
@@ -185,23 +185,15 @@ export async function waitForMailboxCondition(
           return
         }
         if ((input.waitFor === 'task_done' || input.waitFor === 'task_update') && input.targetTaskId) {
-          finish({
-            matched: true,
-            timedOut: false,
-            tokensConsumed: 0,
-            event,
-            task: core.store.getTask(input.targetTaskId),
-          })
+          const task = core.store.getTask(input.targetTaskId)
+          if (task && task.runId !== input.runId) return
+          finish({ matched: true, timedOut: false, tokensConsumed: 0, event, task })
           return
         }
         if (input.waitFor === 'session_state' && input.targetSessionId) {
-          finish({
-            matched: true,
-            timedOut: false,
-            tokensConsumed: 0,
-            event,
-            session: core.store.getSession(input.targetSessionId),
-          })
+          const session = core.store.getSession(input.targetSessionId)
+          if (session && session.runId !== input.runId) return
+          finish({ matched: true, timedOut: false, tokensConsumed: 0, event, session })
           return
         }
         finish({ matched: true, timedOut: false, tokensConsumed: 0, event })

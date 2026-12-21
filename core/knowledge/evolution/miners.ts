@@ -255,6 +255,7 @@ export class EvolutionTriageBudget {
     this.usedToday += 1
     try {
       const resp = await this.port.model.turn({
+        usageContext: { origin: 'reading', stage: 'digest', purpose: 'learn_rule' },
         instructions: 'Distill a single concise reusable rule (<= 120 chars) as JSON {"ruleText": string, "sourceKind": "style_rule" | "preference"} or {"skip": true}.',
         messages: [{
           role: 'user',

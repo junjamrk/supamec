@@ -1,7 +1,9 @@
 import type { ClientConnection } from '@agentclientprotocol/sdk'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import type { UsageLedger } from '../../model/usage.ts'
 import type { AsyncEventQueue, RuntimeEvent, RuntimeSessionHandle } from '../adapter.ts'
 import type { SandboxBinaryResolver } from '../sandbox.ts'
+import type { AcpToolScope, AcpWorkspace } from './client-policy.ts'
 import type { SelectControl } from './protocol.ts'
 
 export type SpawnProcessFn = (
@@ -10,7 +12,7 @@ export type SpawnProcessFn = (
   options: SpawnOptions,
 ) => ChildProcess
 
-/** One ACP agent the owner registered (for example `codex-acp` or `claude-agent-acp`). */
+/** One ACP agent registered by the owner. */
 export interface AcpAgentConfig {
   /** Registry id; user agents register as `acp:<name>`. */
   id: string
@@ -23,6 +25,7 @@ export interface AcpAgentConfig {
 }
 
 export interface AcpRuntimeAdapterOptions extends Partial<AcpAgentConfig> {
+  getUsage?: () => UsageLedger | undefined
   rpcTimeoutMs?: number
   /** How long a cancelled turn may take to report `cancelled` before the process is torn down. */
   cancelGraceMs?: number
@@ -37,6 +40,8 @@ export interface AcpTurn {
   readonly controller: AbortController
   /** Permission prompts of this turn still being answered. */
   readonly permissions: Set<Promise<unknown>>
+  readonly toolScopes: Map<string, AcpToolScope>
+  readonly writeGrants: Map<string, string>
   done: Promise<void>
   text: string
   endedBy?: TurnEnd
@@ -45,11 +50,11 @@ export interface AcpTurn {
 
 export interface AcpSessionState {
   handle: RuntimeSessionHandle
+  usagePurpose: 'chief' | 'assistant'
   child: ChildProcess
   connection: ClientConnection
   queue: AsyncEventQueue<RuntimeEvent>
-  /** Root every agent file request is confined to. */
-  root: string
+  workspace: AcpWorkspace
   nativeSessionId: string
   /** True while `session/load` replays history the host has already seen. */
   replaying: boolean

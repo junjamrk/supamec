@@ -1,0 +1,96 @@
+import { chiefMessages } from '../../sessions/chief-messages.ts'
+import { handleBrain } from './brain.ts'
+import { ownerResults } from '../../reading/brief.ts'
+import { handleSessionDeliveries } from './session-deliveries.ts'
+import { deliveryView } from '../../sessions/delivery.ts'
+import { replyContext } from '../../sessions/reply-context.ts'
+import { applicationMessages } from '../../sessions/applications.ts'
+import { handleSessionActions } from './session-actions.ts'
+import { reply } from '../contract.ts'
+import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
+import { dispatchSession, getSession, listSessions, patchSession } from './sessions.contract.ts'
+import { sessionDirectory } from '../../sessions/providers.ts'
+import { dispatchTree } from '../../sessions/dispatch.ts'
+import { SessionPreferences } from '../../sessions/state.ts'
+import { sessionMessages } from '../../sessions/streams.ts'
+
+export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
+  const { auth, owner, path, req, res, deps, url, nowMs } = ctx
+  if (!auth.isOwnerToken) throw new ApiError(403, 'Owner token required')
+  if (path.length === 3 && req.method === 'GET') {
+    const query = listSessions.spec.query.safeParse(Object.fromEntries(url.searchParams))
+    if (!query.success) throw new ApiError(400, 'Invalid session filter')
+    const { scenario, attention, ...references } = query.data
+    const directory = await sessionDirectory(deps, owner)
+    const ids = Object.keys(references).length ? new Set(directory.attribute(references)) : undefined
+    const sessions = directory.list().filter(row => (!scenario || row.scenario === scenario)
+      && (!attention || row.attention === attention) && (!ids || ids.has(row.id)))
+    reply(res, listSessions, { sessions })
+    return true
+  }
+  const id = path[3]
+  if (id && path[4] === 'knowledge') return handleBrain(ctx)
+  if (id && path[4] === 'deliveries') return handleSessionDeliveries(ctx, id)
+  if (id && (path[4] === 'surface' || path[4] === 'actions')) return handleSessionActions(ctx, id)
+  if (id && req.method === 'POST' && path.length === 5 && path[4] === 'dispatch') {
+    const parsed = dispatchSession.spec.body.safeParse(await readJson(req))
+    if (!parsed.success) throw new ApiError(400, 'Invalid session dispatch')
+    if (!deps.harness) throw new ApiError(503, 'Harness unavailable')
+    const directory = await sessionDirectory(deps, owner)
+    const entry = directory.get(id)
+    if (!entry || entry.seed.kind !== 'worktree') throw new ApiError(404, 'Worktree unavailable')
+    const assistant = parsed.data.assistantId ?? entry.record.foregroundSpecId
+    if (!assistant || !directory.hasAssistant(assistant)) throw new ApiError(400, 'Select an enabled assistant')
+    const result = await dispatchTree(deps.harness, entry.record, entry.seed, assistant, parsed.data)
+    if (!result) throw new ApiError(409, 'No active foreground assistant on this worktree')
+    reply(res, dispatchSession, result)
+    return true
+  }
+  if (path.length !== 4 || !id) throw new ApiError(404, 'Unknown session route')
+  const patch = req.method === 'PATCH' && patchSession.spec.body.safeParse(await readJson(req))
+  if (patch && (!patch.success || !Object.keys(patch.data).length)) throw new ApiError(400, 'Invalid session patch')
+  const directory = await sessionDirectory(deps, owner)
+  const entry = directory.get(id)
+  if (!entry) throw new ApiError(404, 'Session not found')
+  const { record, seed } = entry
+  if (req.method === 'GET') {
+    const person = seed.kind === 'person' && deps.memoryRouter?.people.forSession(owner, seed)
+    const received = person ? person.evidence.filter(event => event.direction === 'inbound').length : 0
+    const messages = 'streams' in seed ? sessionMessages(deps.store, seed)
+      : seed.kind === 'app' ? applicationMessages(deps.appMarket, owner, seed)
+      : seed.kind === 'superagent' ? chiefMessages(deps.store.rawDb, record) : []
+    const context = (seed.kind === 'person' || seed.kind === 'group') && deps.outboundGate
+      ? replyContext(deps.store, deps.sourceService, { record, seed }) : undefined
+    reply(res, getSession, {
+      ...(person && { person: {
+        displayName: person.displayName, aliases: person.aliases, title: person.title, organization: person.organization,
+        waitingOnMe: person.waitingOnMe, waitingOnThem: person.waitingOnThem,
+        received, sent: person.evidence.length - received, evidence: person.evidence.slice(0, 128),
+      } }),
+      session: record, related: directory.related(id), results: ownerResults(deps, owner, nowMs, { sessionId: id }),
+      messages,
+      ...(context && {
+        replyRevision: context.revision,
+        delivery: context.card && deliveryView(context.card, deps.outboundGate),
+      }),
+      ...(seed.kind === 'worktree' && { cwd: seed.cwd }),
+    })
+    return true
+  }
+  if (!patch || !patch.success) throw new ApiError(405, 'Method not allowed')
+  const { foregroundSpecId, pinned } = patch.data
+  if (foregroundSpecId !== undefined && (record.kind !== 'worktree' ||
+    (foregroundSpecId !== null && !directory.hasAssistant(foregroundSpecId)))) {
+    throw new ApiError(400, 'Select an enabled assistant for a worktree')
+  }
+  if (pinned === false && (record.kind === 'superagent' || record.kind === 'brain')) {
+    throw new ApiError(400, 'This session is always pinned')
+  }
+  new SessionPreferences(deps.store.rawDb).apply(record, patch.data, nowMs)
+  // The change is saved. Pending automatic sends it no longer allows turn into ask now, not at the next sweep.
+  const recheck = await deps.outboundGate?.recheckAutoUndo(owner)
+  const session =(await sessionDirectory(deps, owner)).get(id)?.record
+  if (!session) throw new ApiError(404, 'Session no longer available')
+  reply(res, patchSession, { session, ...(recheck && { recheck }) })
+  return true
+}

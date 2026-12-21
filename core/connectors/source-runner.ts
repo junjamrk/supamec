@@ -1,4 +1,5 @@
 import type { SourceHooks } from './source-hooks.ts'
+import { ConnectorSetupError } from './manifest.ts'
 import type { SensorBus } from './sensor-bus.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { HookBus } from '../hooks/bus.ts'
@@ -26,6 +27,7 @@ export interface SourceRunnerOptions {
   mailbox?: EventMailboxStore
   owner?: string
   accountId?: string
+  expectedGrant?: Awaited<ReturnType<UserSessionConnector['me']>>
   sensorBus?: SensorBus
   hookBus?: HookBus
 }
@@ -39,7 +41,7 @@ export interface SourceRunnerConfig extends SourceRunnerOptions {
   onArchived?: OnArchivedChange
   onRegistered?: (source: string, member: Ref, stream: Ref, version: string) => void
   privateEvents?: {
-    withdrawn: (source: string, member: Ref, stream: Ref, version: string, target: Ref, event: Ref) => void
+    withdrawn: (source: string, member: Ref, stream: Ref, version: string, target: Ref, event: Ref, live: boolean) => void
     ready: (source: string, member: Ref, version: string) => void
   }
 }
@@ -68,6 +70,17 @@ export interface PlatformDedupeHook {
 const overlapMs = 60_000
 const pollMs = 5_000
 const defaultPollModeIntervalMs = 60_000
+
+export function pollBackoffMs(interval: number | undefined, failures: number) {
+  const base = interval !== undefined && Number.isFinite(interval) && interval >= 1
+    ? Math.floor(interval) : defaultPollModeIntervalMs
+  return Math.min(base * 2 ** Math.min(failures, 5), Math.max(base * 8, 5 * 60_000))
+}
+
+export function authorizationFailed(error: unknown) {
+  return error instanceof ConnectorSetupError && (error.status === 401 || error.status === 403)
+}
+
 interface Session {
   abort: AbortController
   reader?: AsyncIterator<Change>
@@ -75,19 +88,22 @@ interface Session {
   buffer?: Change[]
   done?: Promise<void>
 }
-export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number, grantVersion:string) => void
+export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number, grantVersion: string, live: boolean) => void
 
 export class SourceRunner {
   readonly name: string
+  onConnectionChange?: () => void
   private connector: UserSessionConnector & SourceSyncDescriptorOverrides; private clock: Clock; private store: Store
   private publish: (event: ApiEvent) => void; private onArchived?: OnArchivedChange
   private onRegistered?: (source:string,member:Ref,stream:Ref,version:string)=>void
-  private privateEvents?: {withdrawn:(source:string,member:Ref,stream:Ref,version:string,target:Ref,event:Ref)=>void,ready:(source:string,member:Ref,version:string)=>void}
+  private privateEvents?: SourceRunnerConfig['privateEvents']
   private hookBus?: HookBus
+  private pollWatermark = Number.POSITIVE_INFINITY
   private configuredInitialSyncMode?: InitialSyncMode
   private mailbox?: EventMailboxStore
   private configuredOwner?: string
   private accountId = 'default'
+  private expectedGrant?: SourceRunnerOptions['expectedGrant']
   private sensorBus?: SensorBus
   private initialSyncCompleted = false
   private readonly audience = new Map<Ref, Conversation['kind']>()
@@ -97,8 +113,8 @@ export class SourceRunner {
   private consecutiveFailures = 0; private lostSince?: string; private lastStatus?: string
   private sessionOwner?: Ref; private grantVersion?: string; private cursorSource: string
   available(stream:Ref,member:Ref,version:string,from:string) {
-    return this.sessionOwner===member && this.grantVersion===version && !!this.session && !this.session.catchingUp &&
-      !this.error && this.link==='online' && !this.store.gaps(this.cursorSource).some(g=>(!g.stream || g.stream===stream) && g.to>=from)
+    return this.sessionOwner===member && this.grantVersion===version && this.connectionStatus().ready &&
+      !this.store.gaps(this.cursorSource).some(g=>(!g.stream || g.stream===stream) && g.to>=from)
   }
 
   constructor(config: SourceRunnerConfig)
@@ -162,6 +178,7 @@ export class SourceRunner {
     if (opts.mailbox !== undefined) this.mailbox = opts.mailbox
     if (opts.owner !== undefined) this.configuredOwner = opts.owner
     if (opts.accountId !== undefined) this.accountId = opts.accountId.trim() || 'default'
+    if (opts.expectedGrant) this.expectedGrant = opts.expectedGrant
     if (opts.sensorBus !== undefined) this.sensorBus = opts.sensorBus
   }
   get initialSyncMode(): InitialSyncMode {
@@ -216,7 +233,8 @@ export class SourceRunner {
     if (!this.hookBus) return
     void this.hookBus.emit('onEventIngested', { source: this.name, stream: change.stream, change, receivedAt: receivedAtMs }).catch(() => {})
   }
-  private ingest(row: Change, canonical: Ref, live: boolean, at: string, suppressWake = false): { inserted: boolean; shouldWake: boolean } {
+  private ingest(row: Change, canonical: Ref, live: boolean, at: string, suppressWake = false,
+    revision?: { reported: true } | { readingLive: boolean }): { inserted: boolean; shouldWake: boolean } {
     const owner = this.sessionOwner
     const alreadyInMailbox = this.isAlreadyHandledInMailbox(row.id)
     let firstReceipt = false
@@ -232,47 +250,46 @@ export class SourceRunner {
       this.connector.watchResume !== 'history',
     )
     const shouldWake = !suppressWake && inserted && !alreadyInMailbox
-    if (shouldWake && this.mailbox) {
-      this.mailbox.ingestOrGet({
+    // A second verified receipt must survive removal of the first source, without a second wake.
+    if (this.mailbox && (shouldWake || (firstReceipt && !suppressWake && !alreadyInMailbox))) {
+      const receipt: IngestMailboxEventInput = {
         owner: this.effectiveOwner(),
         sourceId: this.name,
         accountId: this.accountId,
         logicalEventKey: row.id,
         streamRef: canonical,
         trustOrigin: row.isSelf ? 'owner_trusted' : 'external_untrusted',
-        status: 'ingested',
+        status: shouldWake ? 'ingested' : 'baseline_skipped',
+        ...(!shouldWake && { routeDecision: 'shared_receipt' }),
         payload: { ...row, stream: canonical },
         nowMs: Date.parse(at),
-      })
+      }
+      this.mailbox.ingestOrGet(receipt)
     }
     if (shouldWake && firstReceipt && owner && this.grantVersion) {
-      this.onArchived?.(this.name, owner, { ...row, stream: canonical }, Date.parse(at), this.grantVersion)
+      this.onArchived?.(this.name, owner, { ...row, stream: canonical }, Date.parse(at), this.grantVersion, live)
     }
     const target = withdrawal(row, this.store.context.sourceHooks)
     if (shouldWake && owner && this.grantVersion && target) {
-      this.privateEvents?.withdrawn(this.name, owner, canonical, this.grantVersion, target, row.id)
+      this.privateEvents?.withdrawn(this.name, owner, canonical, this.grantVersion, target, row.id,
+        revision && 'readingLive' in revision ? revision.readingLive : live)
     }
+    // Sent again under the same id with new text: handled like any edit the source reports itself.
+    const edit = inserted || (revision && 'reported' in revision) ? undefined : this.store.archive.resentEdit(row, at)
+    // A synthetic edit inherits the reading lane but must never advance the wire cursor.
+    if (edit) return this.ingest(edit, canonical, false, at, suppressWake, { readingLive: live })
     return { inserted, shouldWake }
   }
   get isPrivate() { return this.connector.archiveAccess === 'private' }
   private get isPollMode() { return this.connector.deliveryMode === 'poll' }
-  private basePollMs(): number {
-    if (!this.isPollMode) return pollMs
-    const configured = this.connector.pollIntervalMs
-    return configured !== undefined && Number.isFinite(configured) && configured > 0
-      ? Math.floor(configured)
-      : defaultPollModeIntervalMs
-  }
-  private nextTickDelayMs(): number {
-    const base = this.basePollMs()
-    if (!this.isPollMode || this.consecutiveFailures <= 0) return base
-    const exp = Math.min(this.consecutiveFailures, 5)
-    const maxBackoff = Math.max(base * 8, 5 * 60_000)
-    return Math.min(base * Math.pow(2, exp), maxBackoff)
+  private get managedPoll() { return this.expectedGrant !== undefined && this.isPollMode }
+  private get finished() { return this.stopped || (this.expectedGrant !== undefined && this.link === 'revoked') }
+  connectionStatus() {
+    return { link: this.link, ready: !this.stopped && !!this.session && !this.session.catchingUp && !this.error && this.link === 'online' }
   }
   feedStatus() {
     const gaps=this.store.gaps(this.cursorSource)
-    return {name:this.name, link:this.link, ready:!!this.session && !this.session.catchingUp && !this.error && this.link==='online',
+    return {name:this.name, ...this.connectionStatus(),
       openGaps:gaps.length,localVerification:gaps.some(g=>g.reason===unverifiedLocalGap)}
   }
   status() {
@@ -287,13 +304,16 @@ export class SourceRunner {
   }
   private async sameSession() {
     const member=await this.connector.me()
-    return member.owner===this.sessionOwner && member.grantVersion===this.grantVersion
+    const same = member.owner === this.sessionOwner && member.grantVersion === this.grantVersion
+    if (!same && this.expectedGrant) throw new ConnectorSetupError(401, 'Source grant changed during receipt')
+    return same
   }
   private async verifySession() {
     if (this.stopped || !await this.sameSession() || this.stopped) throw new WatchCursorExpired('Connector session changed during receipt')
   }
   private announce() {
     if (this.stopped) return
+    this.onConnectionChange?.()
     const data = this.status(), serialized = JSON.stringify(data)
     if (serialized !== this.lastStatus) this.publish({ type: 'connector.status', data })
     this.lastStatus = serialized
@@ -320,7 +340,9 @@ export class SourceRunner {
     await this.verifySession()
     this.store.directory(alias, known, this.clock.now().toISOString())
     this.store.archive.label({connector:this.name,sessionOwner:this.sessionOwner!},known.ref,known.title)
-    if(this.sessionOwner && this.grantVersion)this.onRegistered?.(this.name,this.sessionOwner,canonical,this.grantVersion)
+    if (this.sessionOwner && this.grantVersion && !(this.managedPoll && this.session?.catchingUp)) {
+      this.onRegistered?.(this.name, this.sessionOwner, canonical, this.grantVersion)
+    }
     this.aliases.set(alias, canonical)
     return canonical
   }
@@ -431,14 +453,24 @@ export class SourceRunner {
     const session = this.session
     if (!session) return
     this.session = undefined
+    this.onConnectionChange?.()
     session.abort.abort()
     try { await session.reader?.return?.() } finally { await session.done }
   }
+  private get archiveAll() {
+    return !!this.expectedGrant || !!(this.onArchived && this.store.context.services.readingLane)
+  }
   private async backfill(canonical: Ref, until: string, baselineOnly = false) {
     const saved = this.store.checkpoint(this.cursorSource, canonical)
-    const first = this.connector.initialHistoryMs === undefined ? 0 : Date.parse(until) - this.connector.initialHistoryMs
+    // An old forward checkpoint alone does not prove that history before the old cutoff was scanned.
+    const archive = this.archiveAll && this.sessionOwner && this.grantVersion
+      ? [this.effectiveOwner(), this.name, this.sessionOwner, this.grantVersion, canonical] : undefined
+    const extend = archive && !this.store.rawDb.prepare(`SELECT 1 FROM reading_archives
+      WHERE owner=? AND source=? AND member=? AND version=? AND stream=?`).get(...archive)
+    const first = archive || this.connector.initialHistoryMs === undefined ? 0 : Date.parse(until) - this.connector.initialHistoryMs
     const initialFrom = new Date(Math.max(0, first)).toISOString()
-    const from = new Date(Math.max(0, saved ? Date.parse(saved.source_updated_at) - overlapMs : first)).toISOString()
+    const from = saved && !extend
+      ? new Date(Math.max(0, Date.parse(saved.source_updated_at) - overlapMs)).toISOString() : initialFrom
     const { history } = await this.connector.probe(canonical)
     if (history === 'none') {
       await this.verifySession()
@@ -449,16 +481,25 @@ export class SourceRunner {
     try {
       await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined }, baselineOnly)
     } catch (error) {
-      if (!this.isCursorExpiredError(error)) throw error
+      if (this.stopped || !this.isCursorExpiredError(error)) throw error
       await this.scan(canonical, initialFrom, until, { watermark: initialFrom, cursor: undefined }, baselineOnly)
+    }
+    if (archive && extend && !this.stopped) {
+      this.store.rawDb.prepare(`INSERT OR IGNORE INTO reading_archives
+        (owner,source,member,version,stream,scanned_at) VALUES(?,?,?,?,?,?)`).run(...archive, this.clock.now().getTime())
     }
     return this.store.gapWindowsBefore(this.cursorSource, canonical, from)
   }
   private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }, baselineOnly = false) {
     const reported = new Map<string, Gap>()
     let page: string | undefined, cursor = forward?.cursor
+    const pages = new Set<string>()
     do {
       const result = await this.connector.backfill(canonical, from, until, page)
+      if (result.next) {
+        if (pages.has(result.next)) throw new Error('Source history pagination did not advance')
+        pages.add(result.next)
+      }
       for (const gap of result.gaps) reported.set(JSON.stringify([gap.from, gap.to, gap.reason]), gap)
       const rows = result.items.map(row => this.parseChange(row))
       const mapped: Ref[] = []
@@ -470,6 +511,10 @@ export class SourceRunner {
       }
       await this.verifySession()
       const duplicateOfficialIds = this.duplicateOfficialIdsForBatch(rows, mapped)
+      // An overlapping page may repeat the original post alongside its native
+      // edit. A synthetic edit dated at receipt would obscure the actual revision.
+      const revised = new Set(rows.flatMap(row => row.kind === 'message.edited' && row.target && row.content
+        ? [JSON.stringify([row.stream, row.author, row.target])] : []))
       const at = this.clock.now().toISOString()
       const receivedAtMs = Date.parse(at)
       const added = this.store.transaction(() => {
@@ -479,7 +524,9 @@ export class SourceRunner {
           const stream = mapped[i]!
           const canonicalRow = { ...row, stream }
           if (!duplicateOfficialIds.has(row.id)) {
-            const { shouldWake } = this.ingest(row, stream, false, at, baselineOnly)
+            const reported = row.kind === 'message.created' && revised.has(JSON.stringify([row.stream, row.author, row.id]))
+            const { shouldWake } = this.ingest(row, stream, !!forward && this.isPollMode && Date.parse(row.occurredAt) >= this.pollWatermark,
+              at, baselineOnly, reported ? { reported: true } : undefined)
             if (baselineOnly) {
               baselineEntries.push({
                 owner: this.effectiveOwner(),
@@ -523,9 +570,14 @@ export class SourceRunner {
   }
   private async collectStreams(until: string): Promise<Set<Ref>> {
     const streams = new Set<Ref>()
+    const pages = new Set<string>()
     let page: string | undefined
     do {
-      const result = await this.connector.streams(page)
+      const result = await this.connector.streams(page, this.archiveAll)
+      if (result.next) {
+        if (pages.has(result.next)) throw new Error('Source list pagination did not advance')
+        pages.add(result.next)
+      }
       await this.verifySession()
       if (result.gaps.length) this.store.transaction(() => {
         for (const gap of result.gaps) this.store.gap(this.cursorSource, '', gap, until)
@@ -538,10 +590,17 @@ export class SourceRunner {
   private async connect() {
     if (this.lostSince) this.recordInterruption()
     this.lostSince = undefined
-    const member=await this.connector.me()
+    const member = await this.connector.me()
+    const expected = this.expectedGrant
+    if (expected && (member.owner !== expected.owner || member.grantVersion !== expected.grantVersion)) {
+      this.link = 'revoked'
+      this.error = 'Source grant changed before subscription'
+      return
+    }
     this.sessionOwner=member.owner
     this.grantVersion=member.grantVersion
     this.cursorSource=this.store.accountCheckpoint(this.name,member.owner)
+    this.pollWatermark = Number.POSITIVE_INFINITY
     const until = this.clock.now().toISOString()
     const abort = new AbortController()
     let session: Session
@@ -594,13 +653,21 @@ export class SourceRunner {
       await this.live(row)
     }
     session.buffer = undefined
-    session.catchingUp = false
-    this.privateEvents?.ready(this.name,member.owner,member.grantVersion)
-    this.repairAfter = this.clock.now().getTime() + 60_000
     if (this.isPollMode) {
+      this.pollWatermark = Date.parse(until)
       if (!this.stopped) this.connector.commitPoll?.()
       this.link = (await this.connector.status()).link
     }
+    if (this.stopped) return
+    if (this.managedPoll && this.link !== 'online') return this.disconnect()
+    session.catchingUp = false
+    if (this.managedPoll) {
+      for (const stream of new Set(this.aliases.values())) {
+        this.onRegistered?.(this.name, member.owner, stream, member.grantVersion)
+      }
+    }
+    this.privateEvents?.ready(this.name,member.owner,member.grantVersion)
+    this.repairAfter = this.clock.now().getTime() + 60_000
   }
   private async pollSync() {
     if (!this.isPollMode || !this.session || this.session.catchingUp || this.stopped) return
@@ -616,6 +683,7 @@ export class SourceRunner {
       if (this.stopped) return
       await this.scan(gap.stream, gap.from, gap.to)
     }
+    this.pollWatermark = Date.parse(until)
     if (!this.stopped) this.connector.commitPoll?.()
     this.link = (await this.connector.status()).link
   }
@@ -639,12 +707,13 @@ export class SourceRunner {
     } else await this.scan(window.stream,window.from,window.to)
   }
   private async check() {
-    if (this.stopped) return
+    if (this.finished) return
     try {
       const { link } = await this.connector.status()
       const retry = this.error !== undefined
       this.link = link
       this.error = undefined
+      if (link === 'degraded') this.onConnectionChange?.()
       if (retry || link === 'offline' || link === 'revoked') {
         if (this.session || this.lostSince) this.recordInterruption()
         await this.disconnect()
@@ -660,11 +729,12 @@ export class SourceRunner {
         else this.consecutiveFailures++
       }
     } catch (error) {
-      this.link = 'degraded'
+      this.link = this.expectedGrant && authorizationFailed(error) ? 'revoked' : 'degraded'
       this.error = String(error)
       this.consecutiveFailures++
       await this.disconnect()
     }
+    if (this.finished) this.cancelPoll?.()
     this.announce()
   }
   refresh() {
@@ -674,7 +744,9 @@ export class SourceRunner {
   async start() {
     const tick = async () => {
       await this.refresh()
-      if (!this.stopped) this.cancelPoll = this.clock.schedule(this.nextTickDelayMs(), tick)
+      if (this.finished) return
+      const delay = this.isPollMode ? pollBackoffMs(this.connector.pollIntervalMs, this.consecutiveFailures) : pollMs
+      this.cancelPoll = this.clock.schedule(delay, tick)
     }
     await tick()
   }

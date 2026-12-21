@@ -9,57 +9,12 @@ import UniformTypeIdentifiers
 // MARK: - Navigation & Tabs
 
 public struct PendingEpisodeDispatch: Equatable, Identifiable, Sendable {
-  public var id: String { "\(runtimeId)::\(episodeId)" }
-  public let runtimeId: String
+  public var id: String { "\(specId)::\(episodeId)" }
+  public let specId: String
   public let episodeId: String
-  public init(runtimeId: String, episodeId: String) {
-    self.runtimeId = runtimeId
+  public init(specId: String, episodeId: String) {
+    self.specId = specId
     self.episodeId = episodeId
-  }
-}
-
-public enum SuperRoute: Equatable, Sendable {
-  case normal
-  case me
-  case runtime(String)
-  case session(String)
-}
-
-public enum SuperMeSection: String, CaseIterable, Identifiable, Sendable {
-  case clues, preferences, pages, routines, skills, connectors, memory
-  public var id: String { rawValue }
-  public var title: String {
-    switch self {
-    case .clues: return L10n.text("线索", "Clues")
-    case .preferences: return L10n.text("偏好", "Preferences")
-    case .pages: return L10n.text("追踪页与文件", "Pages & Files")
-    case .routines: return L10n.text("自动化", "Routines")
-    case .skills: return L10n.text("技能与 Agent", "Skills & Agents")
-    case .connectors: return L10n.text("连接器", "Connectors")
-    case .memory: return L10n.text("记忆与知识", "Memory & Knowledge")
-    }
-  }
-  public var subtitle: String {
-    switch self {
-    case .clues: return L10n.text("线索 · 证据 · 关联", "Clues · Evidence · Links")
-    case .preferences: return L10n.text("风格 · 起草 · 关注", "Style · Drafting · Attention")
-    case .pages: return "Pages · Files"
-    case .routines: return L10n.text("定时 · 事件 · 过滤", "Schedule · Events · Rules")
-    case .skills: return L10n.text("SKILL.md · 模板", "SKILL.md · Specs")
-    case .connectors: return L10n.text("应用市场 · 权限", "Market · Access")
-    case .memory: return L10n.text("画像 · .md · 约定", "Profile · .md · Conventions")
-    }
-  }
-  public var sfSymbol: String {
-    switch self {
-    case .clues: return "point.3.connected.trianglepath.dotted"
-    case .preferences: return "slider.horizontal.3"
-    case .pages: return "rectangle.grid.2x2"
-    case .routines: return "clock.arrow.2.circlepath"
-    case .skills: return "sparkles"
-    case .connectors: return "powerplug"
-    case .memory: return "book.closed"
-    }
   }
 }
 
@@ -81,7 +36,6 @@ public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
 public enum SuperProfileTab: String, CaseIterable, Identifiable, Sendable {
   case me, assistant
   public var id: String { rawValue }
-  public var label: String { self == .me ? L10n.text("我的资料", "My Profile") : L10n.text("助手形象", "Assistant") }
 }
 
 // MARK: - Profile & Identity (Identity.md)
@@ -154,18 +108,18 @@ public struct SuperProfile: Codable, Equatable, Sendable {
 
   public static func initial(now: Date = Date()) -> SuperProfile {
     SuperProfile(
-      name: "我",
-      title: "我的 Super Agent",
-      role: "技术负责人 · 研发平台",
-      rhythm: "09:30 - 12:00",
-      timezone: "Asia/Shanghai (UTC+8)",
+      name: "",
+      title: "",
+      role: "",
+      rhythm: "",
+      timezone: TimeZone.current.identifier,
       avatarKind: .mono,
-      avatarText: "我",
+      avatarText: "",
       avatarColorHex: "#17634e",
       avatarPreset: .aurora,
       avatarFileName: nil,
       assistantName: "Mec",
-      assistantRole: "你的 Mec",
+      assistantRole: "",
       assistantAvatarKind: .asset,
       assistantAvatarAsset: "supamec",
       assistantAvatarFileName: nil,

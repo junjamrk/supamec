@@ -31,138 +31,7 @@ export function formatDayUtcOrZoned(tsMs: number, timeZone?: string): string {
   return fmt.format(new Date(tsMs))
 }
 
-function zonedDateParts(tsMs: number, timeZone = 'UTC'): {
-  year: number
-  month: number
-  day: number
-  hour: number
-  minute: number
-  dayOfWeek: number
-} {
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    calendar: 'iso8601',
-    numberingSystem: 'latn',
-    hourCycle: 'h23',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-  })
-  const map = new Map(fmt.formatToParts(new Date(tsMs)).map((p) => [p.type, p.value]))
-  const weekdayMap: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  }
-  return {
-    year: Number(map.get('year') ?? 1970),
-    month: Number(map.get('month') ?? 1),
-    day: Number(map.get('day') ?? 1),
-    hour: Number(map.get('hour') ?? 0) % 24,
-    minute: Number(map.get('minute') ?? 0),
-    dayOfWeek: weekdayMap[map.get('weekday') ?? ''] ?? new Date(tsMs).getUTCDay(),
-  }
-}
-
-function matchCronField(expr: string, value: number, min: number, max: number): boolean {
-  const trimmed = expr.trim()
-  if (trimmed === '*') return true
-  const parts = trimmed.split(',')
-  for (const part of parts) {
-    const seg = part.trim()
-    if (!seg) continue
-    if (seg.startsWith('*/')) {
-      const step = Number(seg.slice(2))
-      if (Number.isInteger(step) && step > 0 && (value - min) % step === 0) {
-        return true
-      }
-      continue
-    }
-    if (seg.includes('-')) {
-      const [rangePart, stepPart] = seg.split('/')
-      const [loRaw, hiRaw] = (rangePart ?? '').split('-')
-      const lo = Number(loRaw)
-      const hi = Number(hiRaw)
-      const step = stepPart ? Number(stepPart) : 1
-      if (
-        Number.isInteger(lo) &&
-        Number.isInteger(hi) &&
-        Number.isInteger(step) &&
-        step > 0 &&
-        lo >= min &&
-        hi <= max &&
-        value >= lo &&
-        value <= hi &&
-        (value - lo) % step === 0
-      ) {
-        return true
-      }
-      continue
-    }
-    const exact = Number(seg)
-    if (Number.isInteger(exact) && exact === value) {
-      return true
-    }
-  }
-  return false
-}
-
-export function evaluateCronMatch(
-  scheduleExpr: string,
-  nowMs: number,
-  timeZone = 'UTC',
-): { matches: boolean; occurrenceIso: string } {
-  const truncated = Math.floor(nowMs / 60_000) * 60_000
-  const occurrenceIso = new Date(truncated).toISOString()
-  const expr = scheduleExpr.trim()
-  if (!expr) return { matches: false, occurrenceIso }
-
-  const p = zonedDateParts(truncated, timeZone)
-
-  if (expr === '@hourly') {
-    return { matches: p.minute === 0, occurrenceIso }
-  }
-  if (expr === '@daily') {
-    return { matches: p.hour === 0 && p.minute === 0, occurrenceIso }
-  }
-  const hhmm = /^(\d{1,2}):(\d{2})$/u.exec(expr)
-  if (hhmm) {
-    const h = Number(hhmm[1])
-    const m = Number(hhmm[2])
-    return { matches: p.hour === h && p.minute === m, occurrenceIso }
-  }
-  const everyMatch = /^@every\s+(\d+)\s*(m|min|h|hr)$/iu.exec(expr)
-  if (everyMatch) {
-    const n = Math.max(1, Number(everyMatch[1]))
-    const unit = (everyMatch[2] ?? 'm').toLowerCase()
-    const totalMinutes = Math.floor(truncated / 60_000)
-    const stepMinutes = unit.startsWith('h') ? n * 60 : n
-    return { matches: totalMinutes % stepMinutes === 0, occurrenceIso }
-  }
-
-  const fields = expr.split(/\s+/u)
-  if (fields.length !== 5) {
-    return { matches: false, occurrenceIso }
-  }
-  const [fMin, fHour, fDom, fMonth, fDow] = fields as [string, string, string, string, string]
-  const dowMatch =
-    matchCronField(fDow, p.dayOfWeek, 0, 7) ||
-    (p.dayOfWeek === 0 && matchCronField(fDow, 7, 0, 7))
-  const matches =
-    matchCronField(fMin, p.minute, 0, 59) &&
-    matchCronField(fHour, p.hour, 0, 23) &&
-    matchCronField(fDom, p.day, 1, 31) &&
-    matchCronField(fMonth, p.month, 1, 12) &&
-    dowMatch
-  return { matches, occurrenceIso }
-}
+export { evaluateCronMatch } from './scheduler/cron.ts'
 
 const OUTBOUND_WAITING_PATTERNS = [
   /(?:等|等待)(?:你|你们|对方|他|她)?.{0,12}(?:回复|确认|反馈|审批|消息)/iu,
@@ -215,12 +84,9 @@ function extractFollowupDueIso(text: string, nowMs: number): string | null {
   return null
 }
 
-/**
- * Sniffs outbound message text for follow-up / reply-wait / commitment intents and builds
- * a 1-click white-box watch confirmation capsule (NEVER silently creates a watch or sends messages).
- */
 export function detectOutboundFollowupIntent(input: {
   text: string
+  chiefSpecId?: string
   target?: string | null
   stream?: string | null
   nowMs?: number
@@ -241,6 +107,8 @@ export function detectOutboundFollowupIntent(input: {
   const kind: 'waiting_reply' | 'commitment_followup' = isWaiting ? 'waiting_reply' : 'commitment_followup'
   const dueAt = extractFollowupDueIso(text, nowMs)
   const target = input.target ?? input.stream ?? null
+  const stream = input.stream ?? target
+  const label = '一键开启跟进 Watch'
   const snippet = text.replace(/\s+/gu, ' ').slice(0, 60)
   const summary =
     kind === 'waiting_reply'
@@ -262,19 +130,20 @@ export function detectOutboundFollowupIntent(input: {
       dueAt,
       target,
     },
-    confirmAction: {
-      label: '一键开启跟进 Watch',
+    confirmAction: input.chiefSpecId && stream ? {
+      label,
       endpoint: '/api/routines',
       payload: {
         kind: 'sla_due',
         title: summary,
-        match: {
-          followupKind: kind,
-          target,
-          dueAt,
+        agentSpecId: input.chiefSpecId,
+        match: { stream },
+        plan: {
+          origin: 'owner', instructions: summary, runsIn: { kind: 'new' },
+          resultsTo: { session: true, briefing: false }, silentWhenIdle: true,
         },
       },
-    },
+    } : { label },
     dismissAction: {
       label: '暂不关注',
     },

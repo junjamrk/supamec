@@ -15,6 +15,12 @@ import type { BrainKind, SensitivityLevel } from './trust.ts'
 export type DreamLayer = 'L0_realtime' | 'L1_session_end' | 'L2_nightly' | 'L3_weekly'
 
 export const MAX_NIGHTLY_DREAM_EDITS = 50
+export const DREAM_FACT_PROMOTION = {
+  minConfidence: 0.9,
+  minSources: 2,
+  maxAgeDays: 30,
+  limit: MAX_NIGHTLY_DREAM_EDITS,
+} as const
 export const DREAM_NIGHTLY_MIN_IDLE_SECONDS = 900
 export const DREAM_NIGHTLY_MIN_BATTERY_PERCENT = 30
 export const DREAM_NIGHTLY_MAX_CPU_LOAD_RATIO = 0.65
@@ -106,6 +112,8 @@ export function evaluateNightlyDeviceGuard(
 
 export interface RunDreamInput {
   owner: string
+  routineRun?: string
+  stillAllowed?: () => boolean
   triggerKind: KbDreamTriggerKind
   layer?: DreamLayer
   brain?: BrainKind
@@ -113,7 +121,8 @@ export interface RunDreamInput {
   deltas?: readonly AceDeltaOperation[]
   consolidate?: (ctx: DreamConsolidateContext) => Promise<void> | void
   evalRunner?: DreamEvalRunner
-  modelPort?: ChatModelPort & { firstParty?: boolean }
+  /** Null selects local consolidation even when a default model is configured. */
+  modelPort?: (ChatModelPort & { firstParty?: boolean }) | null
   sessionId?: string
   cliKind?: string
   requireIdleAndCharging?: boolean
@@ -156,6 +165,7 @@ export interface RunDreamResult {
   l0Check?: L0RealtimeCheckResult
   weeklySummary?: WeeklyDreamSummary
   shadowGate?: ShadowReplayGateResult
+  promotedClaimIds?: readonly string[]
 }
 
 export interface NightlyDualBrainResult {
@@ -187,12 +197,14 @@ export interface RevertDreamResult {
 
 export type DreamConsolidator = (ctx: DreamConsolidateContext) => Promise<void> | void
 
-export function formatDreamBriefSummary(run: Pick<KbDreamRunRecord, 'pagesUpdated'>): string {
+export function formatDreamBriefSummary(run: Pick<KbDreamRunRecord, 'pagesUpdated'>, promoted = 0): string {
+  if (promoted) return `昨晚更新 ${run.pagesUpdated} 页，巩固 ${promoted} 条事实，可一键撤销`
   return `昨晚自动更新了 ${run.pagesUpdated} 页，查看 diff / 一键撤销 (git revert)`
 }
 
-export function formatMorningNoteSummary(run: Pick<KbDreamRunRecord, 'pagesUpdated'>): string {
-  return `昨晚更新 ${run.pagesUpdated} 页 · [看 diff] [逐项保留/一键撤销]`
+export function formatMorningNoteSummary(run: Pick<KbDreamRunRecord, 'pagesUpdated'>, promoted = 0): string {
+  const facts = promoted ? `，巩固 ${promoted} 条事实` : ''
+  return `昨晚更新 ${run.pagesUpdated} 页${facts} · [看 diff] [逐项保留/一键撤销]`
 }
 
 export function inferDreamLayer(triggerKind: KbDreamTriggerKind, explicitLayer?: DreamLayer): DreamLayer {

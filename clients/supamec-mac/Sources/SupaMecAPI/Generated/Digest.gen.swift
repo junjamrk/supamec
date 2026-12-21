@@ -160,11 +160,10 @@ extension GetLatestDigestResponse {
     public var sensitivityBlocked: Int
     public var oweOther: Int
     public var owedByOther: Int
-    public var pendingLearnings: Int
     public var openGaps: Int
     public var deadLetterBatches: Int
 
-    public init(interrupt: Int, ledger: Int, brief: Int, suppress: Int, doneToday: Int, snoozed: Int, totalOpen: Int, sensitivityBlocked: Int, oweOther: Int, owedByOther: Int, pendingLearnings: Int, openGaps: Int, deadLetterBatches: Int) {
+    public init(interrupt: Int, ledger: Int, brief: Int, suppress: Int, doneToday: Int, snoozed: Int, totalOpen: Int, sensitivityBlocked: Int, oweOther: Int, owedByOther: Int, openGaps: Int, deadLetterBatches: Int) {
       self.interrupt = interrupt
       self.ledger = ledger
       self.brief = brief
@@ -175,7 +174,6 @@ extension GetLatestDigestResponse {
       self.sensitivityBlocked = sensitivityBlocked
       self.oweOther = oweOther
       self.owedByOther = owedByOther
-      self.pendingLearnings = pendingLearnings
       self.openGaps = openGaps
       self.deadLetterBatches = deadLetterBatches
     }
@@ -191,7 +189,6 @@ extension GetLatestDigestResponse {
       case sensitivityBlocked = "sensitivity_blocked"
       case oweOther = "owe_other"
       case owedByOther = "owed_by_other"
-      case pendingLearnings = "pending_learnings"
       case openGaps = "open_gaps"
       case deadLetterBatches = "dead_letter_batches"
     }
@@ -203,20 +200,11 @@ extension GetLatestDigestResponse {
     public var interrupt: [InterruptItem]
     public var ledger: Ledger
     public var brief: [BriefItem]
-    public var pendingLearnings: [PendingLearning]
 
-    public init(interrupt: [InterruptItem], ledger: Ledger, brief: [BriefItem], pendingLearnings: [PendingLearning]) {
+    public init(interrupt: [InterruptItem], ledger: Ledger, brief: [BriefItem]) {
       self.interrupt = interrupt
       self.ledger = ledger
       self.brief = brief
-      self.pendingLearnings = pendingLearnings
-    }
-
-    enum CodingKeys: String, CodingKey {
-      case interrupt
-      case ledger
-      case brief
-      case pendingLearnings = "pending_learnings"
     }
   }
 }
@@ -372,24 +360,6 @@ extension GetLatestDigestResponse.Sections {
       self.title = title
       self.category = category
       self.disposition = "brief"
-      self.reason = reason
-    }
-  }
-}
-
-extension GetLatestDigestResponse.Sections {
-  public struct PendingLearning: Codable, Hashable, Sendable {
-    public var id: String
-    public var section: String
-    public var key: String
-    public var proposedValue: String
-    public var reason: String
-
-    public init(id: String, section: String, key: String, proposedValue: String, reason: String) {
-      self.id = id
-      self.section = section
-      self.key = key
-      self.proposedValue = proposedValue
       self.reason = reason
     }
   }
@@ -756,7 +726,7 @@ extension UnifiedBriefingItem {
 
 public struct UnifiedBriefingLearningProposal: Codable, Hashable, Sendable {
   public var proposalId: String
-  public var source: Source
+  public var source: String
   public var kind: String
   public var scopeKey: String
   public var status: String
@@ -764,7 +734,7 @@ public struct UnifiedBriefingLearningProposal: Codable, Hashable, Sendable {
   public var payload: [String: JSONValue]
   public var createdAt: Int
 
-  public init(proposalId: String, source: Source, kind: String, scopeKey: String, status: String, summary: String, payload: [String: JSONValue], createdAt: Int) {
+  public init(proposalId: String, source: String, kind: String, scopeKey: String, status: String, summary: String, payload: [String: JSONValue], createdAt: Int) {
     self.proposalId = proposalId
     self.source = source
     self.kind = kind

@@ -1,10 +1,9 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   type Change,
   type Clock,
   type Conversation,
   formatRef,
-  type Gap,
   type Link,
   type Page,
   parseRef,
@@ -16,6 +15,7 @@ import {
   type WriteResult,
 } from '../../core/sdk/index.ts'
 import { GitHubAuthError, GitHubRateLimited, type GitHubRest } from './rest.ts'
+import { GitHubSearch } from './search.ts'
 
 /**
  * Read-only GitHub source. Every issue or pull request the owner is involved in is one conversation
@@ -28,7 +28,6 @@ export const GITHUB_INITIAL_HISTORY_MS = 90 * 86_400_000
 const TENANT = 'github.com'
 const ME_TTL_MS = 60_000
 const SEARCH_OVERLAP_MS = 5 * 60_000
-const SEARCH_MAX_PAGES = 10
 
 type User = { login?: string | null, type?: string | null, id?: number }
 type SearchItem = {
@@ -57,6 +56,7 @@ export interface GitHubStatePayload {
 }
 
 export interface GitHubReadConnectorOptions {
+  login?: string
   rest: GitHubRest
   clock: Clock
   /** Optional `owner/repo` allowlist. Empty means everything the owner is involved in. */
@@ -70,29 +70,46 @@ const personRef = (login: string) => ref('participant', login.toLowerCase())
 const messageRef = (item: Pick<Item, 'repo' | 'number'>, suffix: string) => ref('message', `${item.repo}#${item.number}/${suffix}`)
 const isBot = (u?: User | null) => !!u && (u.type === 'Bot' || !!u.login?.endsWith('[bot]'))
 const text = (value: string) => ({ blocks: [{ type: 'text' as const, spans: [{ type: 'text' as const, text: value }] }] })
-const iso = (ms: number) => new Date(ms).toISOString()
+interface SearchScan {
+  search: GitHubSearch
+  grant: string
+  next: string
+  until: number
+  archive: boolean
+  seen: Set<Ref>
+}
 
 export class GitHubReadConnector implements UserSessionConnector {
+  readonly readsConversation = true as const
   readonly archiveAccess = 'private' as const
   readonly deliveryMode = 'poll' as const
   readonly pollIntervalMs = 60_000
   readonly initialHistoryMs = GITHUB_INITIAL_HISTORY_MS
   private readonly rest: GitHubRest
   private readonly clock: Clock
+  private readonly login?: string
   private readonly repositories: readonly string[]
   private member?: { login: string, owner: Ref, grantVersion: string, at: number }
   private items = new Map<Ref, Item>()
   private since?: number
-  private pendingSince?: number
+  private archived = false
+  private pending?: { since: number, archive: boolean }
+  private scan?: SearchScan
   private revoked = false
 
   constructor(opts: GitHubReadConnectorOptions) {
+    this.login = opts.login
     this.rest = opts.rest
     this.clock = opts.clock
     this.repositories = [...new Set(opts.repositories ?? [])].sort()
     for (const repo of this.repositories) {
-      if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u.test(repo)) throw new Error(`Invalid GitHub repository '${repo}'`)
+      if (!this.permits(repo)) throw new Error('Invalid GitHub repository')
     }
+  }
+
+  private permits(repo: string) {
+    return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u.test(repo) && !repo.split('/').some(part => part === '.' || part === '..') &&
+      (!this.repositories.length || this.repositories.some(item => item.toLowerCase() === repo.toLowerCase()))
   }
 
   async me() {
@@ -100,11 +117,14 @@ export class GitHubReadConnector implements UserSessionConnector {
     const now = this.clock.now().getTime()
     if (this.member && now - this.member.at < ME_TTL_MS) return { owner: this.member.owner, grantVersion: this.member.grantVersion }
     const user = await this.rest.get<User>('/user')
+    if (this.login && user.login?.toLowerCase() !== this.login) throw new GitHubAuthError('GitHub login changed')
     if (!user.login) throw new GitHubAuthError('GitHub token has no user')
     const grantVersion = createHash('sha256').update(JSON.stringify([TENANT, user.id ?? user.login, this.repositories])).digest('hex').slice(0, 32)
     if (this.member && this.member.grantVersion !== grantVersion) {
       this.items.clear()
       this.since = undefined
+      this.pending = this.scan = undefined
+      this.archived = false
     }
     this.member = { login: user.login, owner: personRef(user.login), grantVersion, at: now }
     return { owner: this.member.owner, grantVersion }
@@ -126,38 +146,53 @@ export class GitHubReadConnector implements UserSessionConnector {
     } catch { return null }
   }
 
-  /** Issues and PRs involving the owner, updated since the last committed poll (first run: 90 days). */
-  async streams(): Promise<Page<Ref>> {
-    await this.me()
-    const now = this.clock.now().getTime()
-    const since = this.since ?? now - this.initialHistoryMs
-    const qualifiers = [`involves:${this.member!.login}`, `updated:>=${iso(since).replace(/\.\d{3}Z$/u, 'Z')}`,
-      ...this.repositories.map(repo => `repo:${repo}`)]
-    const found = await this.rest.paginate<SearchItem>('/search/issues', { q: qualifiers.join(' '), sort: 'updated', order: 'desc' },
-      { itemsKey: 'items', maxPages: SEARCH_MAX_PAGES })
+  /** A poll is committed only after the caller consumes every search page and backfills the resulting streams. */
+  async streams(page?: string, allHistory = false): Promise<Page<Ref>> {
+    const { grantVersion } = await this.me()
+    if (page === undefined) {
+      const until = this.clock.now().getTime()
+      const from = allHistory && !this.archived ? 0 : this.since ?? until - this.initialHistoryMs
+      if (!this.member) throw new GitHubAuthError('GitHub account unavailable')
+      this.pending = undefined
+      this.scan = {
+        search: new GitHubSearch({ login: this.member.login, repositories: this.repositories, from, until }),
+        grant: grantVersion, next: '', until, archive: allHistory, seen: new Set(),
+      }
+    }
+    const scan = this.scan
+    if (!scan || scan.grant !== grantVersion || (page !== undefined && (!page || page !== scan.next))) {
+      throw new Error('Invalid GitHub directory continuation')
+    }
+    scan.next = ''
+    const { hits, gaps, more } = await scan.search.read(this.rest)
+    if ((await this.me()).grantVersion !== scan.grant || this.scan !== scan) throw new GitHubAuthError('GitHub account changed')
     const refs: Ref[] = []
-    for (const hit of found) {
+    for (const hit of hits) {
       const repo = hit.repository_url.replace(/^https:\/\/api\.github\.com\/repos\//u, '')
-      if (!/^[^/]+\/[^/]+$/u.test(repo)) continue
+      if (!this.permits(repo)) continue
       const stream = githubStreamRef(repo, hit.number)
+      if (scan.seen.has(stream)) continue
+      scan.seen.add(stream)
       this.items.set(stream, {
         repo, number: hit.number, isPr: !!hit.pull_request, title: hit.title, url: hit.html_url,
         updatedAt: Date.parse(hit.updated_at), author: hit.user?.login ?? 'ghost',
       })
       refs.push(stream)
     }
-    const gaps: Gap[] = []
-    const oldest = found.at(-1)
-    if (found.length >= SEARCH_MAX_PAGES * 100 && oldest && Date.parse(oldest.updated_at) > since) {
-      gaps.push({ from: iso(since), to: new Date(Date.parse(oldest.updated_at)).toISOString(), reason: 'github_search_cap' })
+    if (more) {
+      scan.next = randomUUID()
+      return { items: refs, gaps, next: scan.next }
     }
-    this.pendingSince = now - SEARCH_OVERLAP_MS
+    this.scan = undefined
+    this.pending = { since: scan.until - SEARCH_OVERLAP_MS, archive: scan.archive }
     return { items: refs, gaps }
   }
 
   commitPoll() {
-    if (this.pendingSince !== undefined) this.since = this.pendingSince
-    this.pendingSince = undefined
+    if (!this.pending) return
+    this.since = this.pending.since
+    this.archived ||= this.pending.archive
+    this.pending = undefined
   }
 
   async conversation(stream: Ref): Promise<Conversation | null> {
@@ -229,11 +264,12 @@ export class GitHubReadConnector implements UserSessionConnector {
     this.revoked = true
     this.items.clear()
     this.member = undefined
+    this.pending = this.scan = undefined
   }
 
   private async lookup(stream: Ref): Promise<Item | null> {
     const match = /^([^/]+\/[^#]+)#(\d+)$/u.exec(parseRef(stream).nativeId)
-    if (!match) return null
+    if (!match || !match[1] || !this.permits(match[1])) return null
     const hit = await this.rest.get<SearchItem>(`/repos/${match[1]}/issues/${match[2]}`)
     const item: Item = { repo: match[1]!, number: hit.number, isPr: !!hit.pull_request, title: hit.title, url: hit.html_url,
       updatedAt: Date.parse(hit.updated_at), author: hit.user?.login ?? 'ghost' }
@@ -336,7 +372,7 @@ export class GitHubReadConnector implements UserSessionConnector {
     updated: string | undefined, content: Change['content'], threading: Pick<Change, 'thread' | 'replyTo'>): Change[] {
     const rows = this.row(item, suffix, author, created, { kind: 'message.created', content, ...threading })
     const editedAt = updated ? Date.parse(updated) : NaN
-    if (!created || !Number.isFinite(editedAt) || editedAt <= Date.parse(created) + 1_000) return rows
+    if (!created || !rows.length || !Number.isFinite(editedAt) || editedAt <= Date.parse(created)) return rows
     return [...rows, ...this.row(item, `${suffix}@${editedAt}`, author, updated, {
       kind: 'message.edited', target: messageRef(item, suffix), rev: updated, content,
     })]

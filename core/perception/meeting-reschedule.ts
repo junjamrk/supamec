@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { PeopleIdentity } from '../pack-ports.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { entityRefSchema, parseRef } from '../domain.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -26,7 +27,9 @@ export class MeetingReschedules {
   private readonly owner:string
   private readonly loops:SituationLoops
   private readonly authorize?:AuthorizeSharedMatter
-  constructor(db:DatabaseSync,owner:string,loops:SituationLoops,authorize?:AuthorizeSharedMatter) {
+  private readonly identity?: PeopleIdentity
+  constructor(db:DatabaseSync,owner:string,loops:SituationLoops,authorize?:AuthorizeSharedMatter, identity?: PeopleIdentity) {
+    this.identity = identity
     this.db=db; this.owner=owner; this.loops=loops; this.authorize=authorize
   }
 
@@ -35,7 +38,7 @@ export class MeetingReschedules {
       const {leftLoopId,rightLoopId,calendar}=request
       const a=this.loops.getById(leftLoopId), b=this.loops.getById(rightLoopId)
       if (!a || !b || !calendar.trim()) return null
-      const matter=readSharedMatter(this.db,this.owner,this.authorize,a,b)
+      const matter=readSharedMatter(this.db,this.owner,this.authorize,a,b,this.identity)
       if (!matter) return null
       const row=this.db.prepare("SELECT p.entity,p.project,p.read_id,e.grant_digest,e.contract,e.fields FROM responsibility_loops p JOIN private_evidence e ON e.read_id=p.read_id WHERE p.owner=? AND p.id=? AND p.revision=? AND p.type='calendar.event' AND p.phase='pending_me'")
         .get(this.owner,matter.obligationId,matter.revision)

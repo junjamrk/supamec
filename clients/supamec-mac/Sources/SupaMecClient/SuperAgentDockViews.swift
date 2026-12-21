@@ -52,7 +52,7 @@ public struct SuperOwnerAvatarPreview: View {
     let raw = profile.avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
     if !raw.isEmpty { return String(raw.prefix(2)) }
     let fallback = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-    return fallback.isEmpty ? "我" : String(fallback.prefix(1))
+    return fallback.isEmpty ? String(sessionText("me_short").prefix(2)) : String(fallback.prefix(1))
   }
 
   private var monogramSize: CGFloat {
@@ -165,6 +165,10 @@ final class SpritePlayerCoordinator: ObservableObject {
     if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
   }
 
+  func frame(for runtimeId: String, reduceMotion: Bool) -> Int? {
+    !reduceMotion && activeRuntimeId == runtimeId ? frameIndex : nil
+  }
+
   func hoverChanged(runtimeId: String, preset: CliPreset, inside: Bool, reduceMotion: Bool) {
     guard preset.hasHoverSprite else { return }
     if !inside {
@@ -266,9 +270,8 @@ private enum SpriteSheetCache {
 struct CliSpriteIconView: View {
   let preset: CliPreset
   let size: CGFloat
-  var runtimeId: String? = nil
-  var coordinator: SpritePlayerCoordinator? = nil
-  var reduceMotion: Bool = false
+  // A value change must reach this view when the player's frame advances.
+  var frameIndex: Int? = nil
   var muted: Bool = false
 
   var body: some View {
@@ -301,11 +304,10 @@ struct CliSpriteIconView: View {
   }
 
   private var currentSpriteImage: CGImage? {
-    if !reduceMotion, let runtimeId, let coordinator,
-       coordinator.activeRuntimeId == runtimeId {
+    if let frameIndex {
       let frames = SpriteSheetCache.frames(for: preset)
       if !frames.isEmpty {
-        return frames[coordinator.frameIndex % frames.count]
+        return frames[frameIndex % frames.count]
       }
     }
     return SpriteSheetCache.loadCG("\(preset.rawValue)-cut.png")
@@ -361,209 +363,5 @@ struct EnforcementMicroPill: View {
       }
       .help(level.tooltip)
       .fixedSize()
-  }
-}
-
-// MARK: - 4B Warm Pastel Left Runtime Dock (64px expanded, 4px edge collapsed)
-
-public struct SuperAgentRuntimeDock: View {
-  @ObservedObject var store: SuperAgentStore
-  @ObservedObject var harness: HarnessCockpitStore
-  @ObservedObject var memory: DualBrainMemoryStore
-  let reduceMotion: Bool
-  let onReturnNormal: () -> Void
-
-  @StateObject private var spritePlayer = SpritePlayerCoordinator()
-  @State private var stripHover = false
-  @State private var gearHover = false
-  @State private var spinPhase: Double = 0
-  @State private var pulsePhase: Bool = false
-
-  public init(store: SuperAgentStore, reduceMotion: Bool, onReturnNormal: @escaping () -> Void) {
-    self.store = store
-    self.harness = store.harness
-    self.memory = store.memory
-    self.reduceMotion = reduceMotion
-    self.onReturnNormal = onReturnNormal
-  }
-
-  public var body: some View {
-    if store.dockCollapsed {
-      Button {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-          store.dockCollapsed = false
-        }
-      } label: {
-        Rectangle()
-          .fill(store.dockEdgeColor())
-          .frame(width: stripHover ? 8 : 4)
-          .frame(maxHeight: .infinity)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .onHover { stripHover = $0 }
-      .help("展开左侧运行时轨 (⌘⇧B)")
-      .accessibilityLabel("展开左侧运行时轨")
-    } else {
-      expandedDock
-        .frame(width: 64)
-        .onAppear {
-          if !reduceMotion {
-            withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) { spinPhase = 360 }
-            withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) { pulsePhase = true }
-          }
-        }
-        .onChange(of: reduceMotion) { reduced in
-          if reduced { spritePlayer.stopAll() }
-        }
-    }
-  }
-
-  private var expandedDock: some View {
-    VStack(spacing: 0) {
-      Color.clear.frame(height: 36)
-
-      ScrollView(.vertical, showsIndicators: false) {
-        VStack(spacing: 0) {
-          ForEach(Array(visibleHostGroups.enumerated()), id: \.element.host.id) { idx, group in
-            if idx > 0 {
-              Rectangle()
-                .fill(Color.black.opacity(0.09))
-                .frame(width: 28, height: 1)
-                .padding(.vertical, 8)
-            }
-            Text(verbatim: group.host.shortLabel)
-              .font(Theme.font(10, .semibold))
-              .foregroundStyle(Color(rgb: 0x7c7880))
-              .lineLimit(1)
-              .padding(.bottom, 6)
-
-            VStack(spacing: 9) {
-              ForEach(group.runtimes) { rt in
-                DockRuntimeSlot(
-                  runtime: rt,
-                  host: group.host,
-                  store: store,
-                  harness: harness,
-                  spritePlayer: spritePlayer,
-                  reduceMotion: reduceMotion,
-                  spinPhase: spinPhase,
-                  pulsePhase: pulsePhase
-                )
-              }
-            }
-          }
-
-          Rectangle()
-            .fill(Color.black.opacity(0.09))
-            .frame(width: 28, height: 1)
-            .padding(.top, 11)
-            .padding(.bottom, 9)
-
-          Button {
-            store.addCliOpen = true
-          } label: {
-            Image(systemName: "plus")
-              .font(.system(size: 16, weight: .light))
-              .foregroundStyle(Color(rgb: 0x5c5863))
-              .frame(width: 40, height: 40)
-              .background(Color.white.opacity(0.45), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-              .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                  .strokeBorder(Color(rgb: 0xa59da5), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-              )
-              .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-          }
-          .buttonStyle(.plain)
-          .help("接入本机 CLI 或远程主机")
-          .accessibilityLabel("接入本机 CLI 或远程主机")
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.bottom, 12)
-      }
-
-      Spacer(minLength: 8)
-
-      // Bottom rail: crisp wireframe Settings gear -> thin divider -> single circular Owner Avatar ("我").
-      VStack(spacing: 10) {
-        Button {
-          store.openSettings(tab: .general)
-        } label: {
-          Image(systemName: "gearshape")
-            .font(.system(size: 18, weight: .regular))
-            .foregroundStyle(store.settingsOpen ? Theme.ink : Color(rgb: 0x4b4752))
-            .rotationEffect(.degrees(gearHover && !reduceMotion ? 28 : 0))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: gearHover)
-            .frame(width: 36, height: 36)
-            .background(
-              (gearHover || store.settingsOpen) ? Color.white.opacity(0.65) : .clear,
-              in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { gearHover = $0 }
-        .help("软件设置 (⌘,)")
-        .accessibilityLabel("软件设置")
-
-        Rectangle()
-          .fill(Color.black.opacity(0.11))
-          .frame(width: 26, height: 1)
-
-        let meActive = store.route == .me
-        Button {
-          withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-            if meActive {
-              store.exitMe()
-              if store.route == .normal { onReturnNormal() }
-            } else {
-              store.openMe()
-            }
-          }
-        } label: {
-          ZStack {
-            SuperOwnerAvatarView(store: store, size: 36)
-              .overlay {
-                if meActive {
-                  Circle().stroke(.white, lineWidth: 2).padding(-1)
-                  Circle().stroke(Theme.ink, lineWidth: 2).padding(-3)
-                }
-              }
-          }
-          .frame(width: 64, height: 42)
-          .overlay(alignment: .leading) {
-            if meActive {
-              Capsule().fill(Theme.ink).frame(width: 4, height: 22).offset(x: 1)
-            }
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("\(memory.profile.name) · Super Agent 空间 (⌘0)，右键换头像")
-        .accessibilityLabel("我")
-        .contextMenu {
-          Button("更换头像与资料…") { store.openProfile(tab: .me) }
-          Button("定制助手形象…") { store.openProfile(tab: .assistant) }
-          Divider()
-          Button(meActive ? "返回日常工作区" : "打开「我」空间 (⌘0)") { store.toggleMe() }
-          Button("Vault 凭证保险箱") { store.openSettings(tab: .vault) }
-          Button("软件设置 (⌘,)") { store.openSettings(tab: .general) }
-          Divider()
-          Button("折叠左侧运行时轨 (⌘⇧B)") { store.dockCollapsed = true }
-        }
-      }
-      .padding(.bottom, 14)
-    }
-    .background(Theme.rail)
-    .overlay(alignment: .trailing) {
-      Rectangle().fill(Color.black.opacity(0.055)).frame(width: 1)
-    }
-  }
-
-  private var visibleHostGroups: [(host: SuperHost, runtimes: [SuperRuntime])] {
-    harness.hosts.compactMap { h in
-      let list = harness.runtimes.filter { $0.hostId == h.id && !$0.hidden }
-      return list.isEmpty ? nil : (h, list)
-    }
   }
 }

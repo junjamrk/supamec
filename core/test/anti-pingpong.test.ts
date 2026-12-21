@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
+import { z } from 'zod'
 import { VirtualClock } from '../clock.ts'
 import {
   accepted,
@@ -14,11 +15,14 @@ import {
   type ChatLine,
   type ChatScope,
 } from '../derive/chat-intake.ts'
-import { ChatWorker } from '../derive/chat-worker.ts'
+import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
 import { formatRef, type Change } from '../domain.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
-import type { ModelPort, UserSessionConnector } from '../ports.ts'
+import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
+import { isReadingEcho } from '../reading/evidence.ts'
+import { questions, rubricVersion, type Judgment } from '../reading/rubric.ts'
+import { ReadingWork } from '../reading/work.ts'
 import {
   AI_AVATAR_MARKER,
   countConsecutiveBotTurns,
@@ -256,7 +260,6 @@ describe('1-hop anti-ping-pong guard', () => {
       stream: dm,
       aliases: [],
       sensitivity: 'normal',
-      wideIntake: true,
     }
 
     const aiMarkerLine: ChatLine = {
@@ -327,7 +330,7 @@ describe('1-hop anti-ping-pong guard', () => {
     assert.equal(acceptedSignals.length, 1)
     assert.equal(acceptedSignals[0]?.anchor, humanReplyToEcho.id)
 
-    // End-to-end ChatWorker check: echoed messages never reach the triage model!
+    // Only the human request may reach judgment or detail extraction.
     const workerDir = mkdtempSync(join(tmpdir(), 'anti-pingpong-worker-'))
     t.after(() => rmSync(workerDir, { recursive: true, force: true }))
     const workerStore = new Store(join(workerDir, 'worker.sqlite'))
@@ -339,7 +342,7 @@ describe('1-hop anti-ping-pong guard', () => {
       owner,
       messageId: msg('echo_worker_1'),
       stream: dm,
-      text: `已发送的自动回复 ${AI_AVATAR_MARKER}`,
+      text: '已发送的自动回复',
       sourceIntentId: 'intent_w1',
       sendChannel: 'lark_cli_auto',
       createdAt: nowMs,
@@ -355,7 +358,8 @@ describe('1-hop anti-ping-pong guard', () => {
         isSelf: true,
         occurredAt: new Date(nowMs + 100).toISOString(),
         cursor: JSON.stringify(['dm_1', 1, msg('echo_worker_1')]),
-        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: `已发送的自动回复 ${AI_AVATAR_MARKER}` }] }] },
+        // The service rewrote the text. Only the registered ID can match.
+        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '平台改写的自动回复' }] }] },
       },
       {
         id: msg('peer_marker_1'),
@@ -370,6 +374,7 @@ describe('1-hop anti-ping-pong guard', () => {
       },
       {
         id: msg('human_live_1'),
+        replyTo: msg('echo_worker_1'),
         kind: 'message.created',
         stream: dm,
         author: peer,
@@ -378,6 +383,18 @@ describe('1-hop anti-ping-pong guard', () => {
         occurredAt: new Date(nowMs + 300).toISOString(),
         cursor: JSON.stringify(['dm_1', 3, msg('human_live_1')]),
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请帮我确认上线时间' }] }] },
+      },
+      {
+        id: msg('bot_reply_worker'),
+        replyTo: msg('echo_worker_1'),
+        kind: 'message.created',
+        stream: dm,
+        author: bot,
+        authorKind: 'bot',
+        isSelf: false,
+        occurredAt: new Date(nowMs + 400).toISOString(),
+        cursor: JSON.stringify(['dm_1', 4, msg('bot_reply_worker')]),
+        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '机器人自动回复' }] }] },
       },
     ]
     for (const r of rows) {
@@ -399,33 +416,100 @@ describe('1-hop anti-ping-pong guard', () => {
       async revoke() {},
       async confirmMessages(_owner, inputRows) { return new Set(inputRows.map(r => r.id)) },
     }
-    const modelSeenAnchors: string[] = []
+    const human = msg('human_live_1')
+    const answers: Judgment = {
+      needs_owner: true, worth_knowing: false, commitment: false, urgency: 'normal',
+      same_matter: 'none', answered: false, should_speak: true,
+    }
+    const detail = { summary: '确认上线时间', quote: '请帮我确认上线时间', dueAt: null, replyText: null }
+    // Neither an ID collision outside this stream nor a matching text owned by another user is an echo here.
+    const otherStream = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'conversation', nativeId: 'dm_other' })
+    workerStore.echoRegistry.record({ owner, messageId: human, stream: otherStream, text: detail.quote,
+      sourceIntentId: 'other-stream', sendChannel: 'lark_cli_auto', createdAt: nowMs })
+    workerStore.echoRegistry.record({ owner: 'other-owner', messageId: msg('other_owner'), stream: dm, text: detail.quote,
+      sourceIntentId: 'other-owner', sendChannel: 'lark_cli_auto', createdAt: nowMs })
+    const calls: Pick<ModelRequest<unknown>, 'schemaName' | 'promptVersion' | 'usageContext' | 'context'>[] = []
     const spyModel: ModelPort = {
-      model: 'spy-triage',
+      model: 'spy-judge',
       async generate(req) {
-        const parsed = JSON.parse(req.context) as { new?: ChatLine[] }
-        for (const item of parsed.new ?? []) modelSeenAnchors.push(item.id)
-        return req.output.parse({ items: [] })
+        calls.push(req)
+        if (req.usageContext?.stage === 'deep') return req.output.parse(detail)
+        return req.output.parse({ items: [{ id: human, answers }] })
       },
     }
 
     const worker = new ChatWorker(
       workerStore,
       clock,
-      { scopes: [{ ...scope, wideIntake: false }], model: spyModel, deterministicFallback: false },
+      { scopeFor: (c, o, s) => c === scope.connector && o === scope.sessionOwner && s === scope.stream ? scope : undefined,
+        model: spyModel },
       { 'feishu-cli': client },
       () => true,
     )
     worker.registered('feishu-cli', me, dm, 'v1')
     for (const r of rows) {
-      assert.ok(line(r))
+      assert.ok(line(r, { includeBots: true }))
       worker.ingest('feishu-cli', me, r, clock.now().getTime(), 'v1')
     }
     worker.start()
     await clock.advanceBy(130_000)
+    // A replay of the same grant cannot re-judge or duplicate the accepted request.
+    for (const r of rows) worker.ingest('feishu-cli', me, r, clock.now().getTime(), 'v1')
+    await clock.advanceBy(130_000)
     await worker.stop()
 
-    assert.deepEqual(modelSeenAnchors, [msg('human_live_1')])
+    const [judge] = calls
+    assert.ok(judge)
+    const prompt = z.object({
+      items: z.array(z.object({ id: z.string(), evidence: z.string() })),
+      questions: z.unknown(),
+    }).strict().parse(JSON.parse(judge.context))
+    assert.deepEqual(prompt.questions, questions)
+    assert.deepEqual(prompt.items.map(item => item.id), [human])
+    const [subject] = prompt.items
+    assert.ok(subject)
+    assert.equal(Object.hasOwn(JSON.parse(subject.evidence), 'parent'), false)
+    assert.deepEqual(calls.map(req => [req.usageContext?.stage, req.schemaName, req.promptVersion]), [
+      ['judge', 'decision_labels', rubricVersion],
+      ['deep', 'task_evidence', 'conversation-1-detail'],
+    ])
+    for (const request of calls) {
+      assert.ok(request.context.includes(detail.quote))
+      assert.ok(!request.context.includes(AI_AVATAR_MARKER))
+      assert.ok(!request.context.includes('平台改写的自动回复'))
+    }
+
+    const key = { scope: laneKey(scope), version: 'v1' }
+    const work = new ReadingWork(workerStore.rawDb)
+    assert.deepEqual(work.get(key, human)?.judgment, answers)
+    assert.equal(work.get(key, human)?.judge, spyModel.model)
+    for (const row of rows) {
+      if (row.id === human) continue
+      const entry = work.get(key, row.id)
+      assert.equal(entry?.rules, 'echo')
+      assert.equal(entry?.judgment, null)
+      assert.equal(entry?.judged_at, null)
+      assert.ok(workerStore.archive.forAccount(row.id, scope))
+    }
+    const saved = workerStore.chats.signals(key.scope, key.version)
+    assert.deepEqual(saved.map(({ signal }) => [signal.anchor, signal.kind, signal.summary, signal.promptVersion]), [
+      [human, 'request', detail.summary, rubricVersion],
+    ])
+    assert.deepEqual(workerStore.funnel.listObserve(owner).map(row => row.anchor), [human])
+    assert.equal(workerStore.chats.hasUnclassified(key.scope, key.version), false)
+
+    const lane = { key: key.scope, scope, client }
+    const own: Change = {
+      id: msg('own_commitment'), kind: 'message.created', stream: dm, author: me, authorKind: 'human',
+      isSelf: true, occurredAt: atIso,
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '我明天提交发布单' }] }] },
+    }
+    assert.equal(isReadingEcho(workerStore, lane, own), false)
+    assert.equal(isReadingEcho(workerStore, lane, { ...own, author: bot, authorKind: 'bot', isSelf: false }), false)
+    const edit: Change = { ...own, kind: 'message.edited', target: msg('echo_worker_1') }
+    assert.equal(isReadingEcho(workerStore, lane, edit), true)
+    const artifact: Change = { ...own, id: msg('echo_worker_1'), kind: 'source.observed' }
+    assert.equal(isReadingEcho(workerStore, lane, artifact), false)
   })
 
   it('blocks OutboundGate.executeAutoSend on 1-hop echoes, AI markers, bot replies to echoes, and consecutive bot turns', async t => {

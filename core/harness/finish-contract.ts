@@ -378,6 +378,8 @@ export function createFinishContractLoopTool(opts: {
       if (targetTask && targetTask.status === 'claimed' && targetTask.claimedBySessionId === session.sessionId) {
         const nextStatus = targetTask.requiresVerification ? 'ready_for_verification' : 'done'
         const updated = core.store.updateTask({
+          runId: session.runId,
+          sessionId: session.sessionId,
           taskId: targetTask.taskId,
           expectedVersion: targetTask.version,
           status: nextStatus,
@@ -407,6 +409,7 @@ export function createFinishContractLoopTool(opts: {
               },
             },
           })
+          if (updated.task.status === 'done') core.onTaskCompleted?.(updated.task, session.sessionId, now)
         }
       }
 

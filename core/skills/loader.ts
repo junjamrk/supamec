@@ -1,23 +1,30 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, watch, type FSWatcher } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
+import { resolveMecPaths } from '../storage/paths.ts'
 import type { SkillLoaderPort } from '../tools/registry.ts'
+import { digest, entryAt, readSkillFile, skillDirectory, skillFiles } from './files.ts'
 import {
   defaultSkillRoots,
   isInsideDirectory,
   isToolAllowedByActiveSkills,
   listRelativeFiles,
   matchesAllowedToolPattern,
-  parseAllowedToolsFrontmatter,
-  parseMetadataFrontmatter,
   parseSkillMarkdown,
+  readSkillSummary,
+  skillRoots,
 } from './parse.ts'
+import { publishedSummary } from './publication-state.ts'
+import { SkillConflictError, type SkillPublication, SkillPublisher } from './publication.ts'
 import { executeSandboxedSkillScript } from './script-runner.ts'
 import { createSkillTools, registerSkillTools } from './tools.ts'
 import type {
   SkillActivation,
   SkillEntry,
   SkillLoaderOptions,
+  PackSkill,
+  SkillRoot,
+  SkillSource,
   SkillScriptCommandRunner,
   SkillScriptEntry,
   SkillSummary,
@@ -34,6 +41,9 @@ export type {
   SkillActivation,
   SkillEntry,
   SkillLoaderOptions,
+  PackSkill,
+  SkillRoot,
+  SkillSource,
   SkillScriptCommandRunner,
   SkillScriptEntry,
   SkillSummary,
@@ -41,10 +51,11 @@ export type {
 
 /** Progressive-disclosure Agent Skills loader (`SKILL.md`). */
 export class SkillLoader implements SkillLoaderPort {
-  private roots: Array<{ dir: string; layer: 'workspace' | 'user' | 'builtin' }>
-  private readonly hasExplicitRoots: boolean
-  private readonly userSkillsDir?: string
-  private readonly builtinPlaybooksDir?: string
+  private roots: SkillRoot[]
+  readonly publisher: SkillPublisher
+  private readonly stateDir: string
+  private options: SkillLoaderOptions
+  private watching = false
   private readonly debounceMs: number
   private readonly onChange?: (skills: readonly SkillSummary[]) => void
   private readonly onError?: (err: unknown) => void
@@ -56,14 +67,10 @@ export class SkillLoader implements SkillLoaderPort {
   private closed = false
 
   constructor(options: SkillLoaderOptions = {}) {
-    this.hasExplicitRoots = Boolean(options.roots)
-    this.userSkillsDir = options.userSkillsDir
-    this.builtinPlaybooksDir = options.builtinPlaybooksDir
-    this.roots = options.roots ? [...options.roots] : defaultSkillRoots({
-      workspaceDir: options.workspaceDir,
-      userSkillsDir: options.userSkillsDir,
-      builtinPlaybooksDir: options.builtinPlaybooksDir,
-    })
+    this.options = { ...options }
+    this.stateDir = resolveMecPaths({ homeDir: options.home, stateDir: options.stateDir }).stateDir
+    this.publisher = new SkillPublisher({ home: options.home, stateDir: this.stateDir })
+    this.roots = skillRoots(options)
     this.debounceMs = Math.max(10, Math.floor(options.debounceMs ?? 80))
     this.onChange = options.onChange
     this.onError = options.onError
@@ -76,94 +83,98 @@ export class SkillLoader implements SkillLoaderPort {
   }
 
   setWorkspaceDir(workspaceDir?: string | null): SkillSummary[] {
-    if (!this.hasExplicitRoots) {
-      this.roots = defaultSkillRoots({
-        ...(workspaceDir ? { workspaceDir } : {}),
-        userSkillsDir: this.userSkillsDir,
-        builtinPlaybooksDir: this.builtinPlaybooksDir,
-      })
-    }
+    return this.configure({ ...this.options, workspaceDir: workspaceDir ?? undefined })
+  }
+
+  /** Replace the set of trusted, locally installed pack skills. */
+  setPackSkills(packSkills: readonly PackSkill[]): SkillSummary[] {
+    return this.configure({ ...this.options, packSkills: [...packSkills] })
+  }
+
+  private configure(options: SkillLoaderOptions) {
+    this.roots = skillRoots(options)
+    this.options = options
     const next = this.reload()
-    if (this.watchers.length > 0 && !this.closed) {
-      this.stopWatching()
-      this.startWatching()
-    }
+    if (this.watching) this.startWatching()
     return next
   }
 
-  /** L1 Discovery: re-scans configured roots and parses YAML frontmatter. */
-  reload(): SkillSummary[] {
-    const discovered = new Map<string, SkillSummary>()
+  private packRevision(skill: SkillRoot | SkillSummary) {
+    if (skill.source !== 'pack') return
+    const path = 'path' in skill ? skill.path : skill.dir
+    return this.options.packSkills?.find(item => item.sourceId === skill.sourceId && item.path === path)?.revision
+  }
 
-    for (const root of this.roots) {
-      if (!existsSync(root.dir)) continue
-      const candidates: string[] = []
-      const directSkill = join(root.dir, 'SKILL.md')
-      if (existsSync(directSkill)) {
-        candidates.push(directSkill)
-      }
+  private discover(roots: readonly SkillRoot[]) {
+    const priority: Record<SkillSource, number> = {
+      shared: 0, cli: 0, learned: 1, pack: 2, builtin: 3, workspace: 4,
+    }
+    const discovered = new Map<string, SkillSummary>()
+    for (const root of roots) {
       try {
-        for (const entry of readdirSync(root.dir, { withFileTypes: true })) {
-          if (entry.name.startsWith('.')) continue
-          if (entry.isDirectory() || entry.isSymbolicLink()) {
-            const subSkill = join(root.dir, entry.name, 'SKILL.md')
-            if (existsSync(subSkill)) {
-              candidates.push(subSkill)
+        for (const path of skillFiles(root.dir)) {
+          try {
+            const summary = readSkillSummary(path, root, this.packRevision(root))
+            if (!summary) continue
+            const skill = publishedSummary(summary, this.stateDir)
+            const previous = discovered.get(skill.name)
+            if (!previous || priority[skill.source] < priority[previous.source]) {
+              discovered.set(skill.name, skill)
             }
+          } catch (err) {
+            this.onError?.(err)
           }
         }
       } catch (err) {
         this.onError?.(err)
       }
+    }
+    return discovered
+  }
 
-      for (const skillFile of candidates) {
-        try {
-          const st = statSync(skillFile)
-          if (!st.isFile()) continue
-          const raw = readFileSync(skillFile, 'utf8')
-          const { frontmatter } = parseSkillMarkdown(raw)
-          const rawName = typeof frontmatter.name === 'string' ? frontmatter.name.trim() : ''
-          const name = rawName || basename(dirname(skillFile))
-          if (!name || discovered.has(name)) continue
-          const description = typeof frontmatter.description === 'string'
-            ? frontmatter.description.trim()
-            : ''
-          const tags = Array.isArray(frontmatter.tags)
-            ? frontmatter.tags.filter((t): t is string => typeof t === 'string')
-            : []
-          const allowedTools = parseAllowedToolsFrontmatter(frontmatter)
-          const version = typeof frontmatter.version === 'string' ? frontmatter.version.trim() : undefined
-          const license = typeof frontmatter.license === 'string' ? frontmatter.license.trim() : undefined
-          const compatibility = typeof frontmatter.compatibility === 'string' ? frontmatter.compatibility.trim() : undefined
-          const metadata = parseMetadataFrontmatter(frontmatter.metadata)
+  reload(): SkillSummary[] {
+    this.index = this.discover(this.roots)
+    return this.listSkills()
+  }
 
-          discovered.set(name, {
-            name,
-            description,
-            layer: root.layer,
-            path: skillFile,
-            dir: dirname(skillFile),
-            tags,
-            ...(version ? { version } : {}),
-            ...(license ? { license } : {}),
-            ...(compatibility ? { compatibility } : {}),
-            ...(metadata ? { metadata } : {}),
-            ...(allowedTools !== undefined ? { allowedTools } : {}),
-            updatedAt: Math.floor(st.mtimeMs),
-          })
-        } catch (err) {
-          this.onError?.(err)
-        }
+  publishBuiltins(publisher: SkillPublisher): SkillPublication[] {
+    const builtins = this.discover(this.roots.filter(root => root.layer === 'builtin'))
+    const published: SkillPublication[] = []
+    for (const skill of builtins.values()) {
+      const active = this.index.get(skill.name)
+      if (active?.source === 'cli' || active?.source === 'shared') continue
+      try {
+        published.push(publisher.publishBuiltin(skill))
+      } catch (error) {
+        if (!(error instanceof SkillConflictError)) throw error
+        this.onError?.(error)
       }
     }
-
-    this.index = discovered
-    return this.listSkills()
+    this.configure(this.options)
+    return published
   }
 
   /** L1 Discovery output: lightweight metadata list sorted by name. */
   listSkills(): SkillSummary[] {
     return [...this.index.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  namesForWorkspace(names: readonly string[], cwd: string): string[] {
+    const workspace = this.options.workspaceDir
+    let inside = false
+    if (workspace && isAbsolute(cwd)) {
+      try {
+        const root = realpathSync(workspace)
+        const current = realpathSync(cwd)
+        inside = root === current || isInsideDirectory(current, root)
+      } catch {
+        // A missing checkout cannot offer workspace skills.
+      }
+    }
+    return names.filter(name => {
+      const skill = this.index.get(name)
+      return skill && (skill.source !== 'workspace' || inside)
+    })
   }
 
   /** L1 Discovery prompt formatting: injects only `name` + `description` into system prompt. */
@@ -183,10 +194,12 @@ export class SkillLoader implements SkillLoaderPort {
    */
   readSkill(name: string): SkillActivation | null {
     const summary = this.index.get(name.trim())
-    if (!summary || !existsSync(summary.path)) return null
-    const raw = readFileSync(summary.path, 'utf8')
-    const parsed = parseSkillMarkdown(raw)
-    const references = listRelativeFiles(summary.dir, 'references')
+    if (!summary) return null
+    const file = readSkillFile(summary.path)
+    const revision = this.packRevision(summary)
+    if (!file || (revision && digest(file.data) !== revision)) return null
+    const parsed = parseSkillMarkdown(file.data.toString('utf8'))
+    const references = revision ? [] : listRelativeFiles(summary.dir, 'references')
     const scripts = this.listSkillScripts(summary.name)
     return {
       ...summary,
@@ -205,31 +218,25 @@ export class SkillLoader implements SkillLoaderPort {
   /** L3 Execution: safely resolves and reads a reference/asset file inside skill dir. */
   readSkillReference(name: string, relPath: string): { path: string; relPath: string; content: string } {
     const safePath = this.resolveSafeSkillPath(name, relPath)
-    const st = statSync(safePath.fullPath)
-    if (!st.isFile()) {
+    const file = readSkillFile(safePath.fullPath)
+    if (!file) {
       throw new Error(`Skill reference is not a file: ${relPath}`)
     }
     return {
       path: safePath.fullPath,
       relPath: safePath.relPath,
-      content: readFileSync(safePath.fullPath, 'utf8'),
+      content: file.data.toString('utf8'),
     }
   }
 
   /** L3 Execution: lists script files under `<skillDir>/scripts/`. */
   listSkillScripts(name: string): SkillScriptEntry[] {
     const summary = this.index.get(name.trim())
-    if (!summary) return []
+    if (!summary || this.packRevision(summary)) return []
     const relScripts = listRelativeFiles(summary.dir, 'scripts')
     return relScripts.map(relPath => {
       const fullPath = join(summary.dir, relPath)
-      let executable = false
-      try {
-        const st = statSync(fullPath)
-        executable = (st.mode & 0o111) !== 0
-      } catch {
-        executable = false
-      }
+      const executable = ((entryAt(fullPath)?.mode ?? 0) & 0o111) !== 0
       return {
         name: basename(relPath),
         relPath,
@@ -244,27 +251,22 @@ export class SkillLoader implements SkillLoaderPort {
     if (!summary) {
       throw new Error(`Unknown skill: ${name}`)
     }
+    if (this.packRevision(summary)) throw new Error('Pack skill grant only covers SKILL.md')
     if (!relPath || relPath.includes('\0') || isAbsolute(relPath)) {
       throw new Error(`Unsafe skill relative path: '${relPath}'`)
     }
     const normalizedRel = relPath.replace(/\\/g, '/')
-    if (normalizedRel.split('/').some(seg => seg === '..' || seg === '')) {
+    if (/^[A-Za-z]:/u.test(normalizedRel) || normalizedRel.split('/').some(seg => seg === '..' || seg === '.' || !seg)) {
       throw new Error(`Path traversal rejected in skill reference: '${relPath}'`)
     }
 
-    const baseReal = realpathSync(summary.dir)
-    const candidate = resolve(baseReal, normalizedRel)
-    if (!existsSync(candidate)) {
-      throw new Error(`Skill resource not found: ${relPath}`)
+    const fullPath = resolve(summary.dir, normalizedRel)
+    if (!isInsideDirectory(fullPath, summary.dir) || !skillDirectory(dirname(fullPath))) {
+      throw new Error(`Unsafe skill path: ${relPath}`)
     }
-    const targetReal = realpathSync(candidate)
-    if (!isInsideDirectory(targetReal, baseReal)) {
-      throw new Error(`Symlink/path escape rejected for skill '${name}': '${relPath}'`)
-    }
-    return {
-      fullPath: targetReal,
-      relPath: relative(baseReal, targetReal).replace(/\\/g, '/'),
-    }
+    const entry = entryAt(fullPath)
+    if (!entry?.isFile() || entry.nlink !== 1) throw new Error(`Unsafe or missing skill resource: ${relPath}`)
+    return { fullPath, relPath: normalizedRel }
   }
 
   isToolAllowed(
@@ -316,11 +318,12 @@ export class SkillLoader implements SkillLoaderPort {
   startWatching(): void {
     if (this.closed) return
     this.stopWatching()
+    this.watching = true
     const watchedPaths = new Set<string>()
     const watchTree = (dirPath: string) => {
-      if (!existsSync(dirPath)) return
       let realDir: string
       try {
+        if (!skillDirectory(dirPath)) return
         realDir = realpathSync(dirPath)
       } catch {
         return
@@ -356,8 +359,8 @@ export class SkillLoader implements SkillLoaderPort {
     }
 
     for (const root of this.roots) {
-      if (!existsSync(root.dir)) continue
-      watchTree(root.dir)
+      if (this.packRevision(root)) continue
+      watchTree(basename(root.dir) === 'SKILL.md' ? dirname(root.dir) : root.dir)
     }
   }
 
@@ -392,6 +395,7 @@ export class SkillLoader implements SkillLoaderPort {
 
   close(): void {
     this.closed = true
+    this.watching = false
     this.stopWatching()
   }
 }

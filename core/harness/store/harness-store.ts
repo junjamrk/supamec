@@ -8,12 +8,14 @@ import type {
   DurableTranscriptMessage, DurableTranscriptToolCall, HarnessEvent, HarnessRun, HarnessSession,
   HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
+import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'
+import { WorkspaceCheckpoints } from './workspace-checkpoints.ts'
 import { HarnessApprovalStore } from './approvals.ts'
-import { SpecRevisions, specDefinition } from './spec-revisions.ts'
+import { OrchestrationStore } from './orchestration.ts'
+import { type SpecRevisions, specDefinition } from './spec-revisions.ts'
 import { BoardAndWakeupsStore } from './board-and-wakeups.ts'
 import { RunsAndSpecsStore, type AllocateBudgetSliceResult, type HarnessRunWithBudget } from './runs-and-specs.ts'
 import { SessionsAndTasksStore, type SharedTaskWithVerification, type UpdateTaskWithVerificationResult } from './sessions-and-tasks.ts'
-import type { ApiVerificationReceipt } from '../../api/schemas.ts'
 import { TranscriptsAndEventsStore } from './transcripts-and-events.ts'
 import {
   withSavepoint,
@@ -38,6 +40,8 @@ export class HarnessStore {
   private readonly db: DatabaseSync
   readonly specRevisions: SpecRevisions
   readonly approvals: HarnessApprovalStore
+  readonly workspaceCheckpoints: WorkspaceCheckpoints
+  readonly orchestration: OrchestrationStore
   private readonly runsAndSpecs: RunsAndSpecsStore
   private readonly sessionsAndTasks: SessionsAndTasksStore
   private readonly slicedSessionSet = new Set<string>()
@@ -61,10 +65,15 @@ export class HarnessStore {
     this.boardAndWakeups = new BoardAndWakeupsStore(db)
     this.runsAndSpecs.ensureV3SchemaIfNeeded()
     this.runsAndSpecs.ensureV4SchemaIfNeeded()
-    this.specRevisions = new SpecRevisions(db)
+    this.specRevisions = this.runsAndSpecs.specRevisions
     this.approvals = new HarnessApprovalStore(db)
+    this.workspaceCheckpoints = new WorkspaceCheckpoints(db)
+    this.orchestration = new OrchestrationStore(db)
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='sessions' AND type='table'").get()) {
       this.runInTransaction(() => {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='harness_dispatches'").get()) {
+          ensureOrchestrationSchema(db)
+        }
         for (const spec of this.runsAndSpecs.listAgentSpecs(undefined, { includeDeleted: true })) this.specRevisions.record(spec)
         const unpinned = db.prepare(`SELECT s.session_id,s.agent_spec_id FROM sessions s
           JOIN agent_specs a ON a.spec_id=s.agent_spec_id JOIN runs r ON r.run_id=s.run_id AND a.owner=r.owner
@@ -298,17 +307,17 @@ export class HarnessStore {
   // ---- Agent Specs ----
 
   upsertAgentSpec(input: UpsertAgentSpecInput): AgentSpec {
-    return this.runInTransaction(() => {
-      const previous = input.specId ? this.getAgentSpec(input.specId, { includeDeleted: true }) : null
-      if (previous && previous.owner !== input.owner) throw new Error('AgentSpec belongs to another owner')
-      const spec = this.runsAndSpecs.upsertAgentSpec(input)
-      this.specRevisions.record(spec)
-      return spec
-    })
+    return this.runsAndSpecs.upsertAgentSpec(input)
   }
 
   getAgentSpec(specId: string, opts: { includeDeleted?: boolean } = {}): AgentSpec | null {
     return this.runsAndSpecs.getAgentSpec(specId, opts)
+  }
+
+  isProgramAssistant(owner: string, specId: string): boolean {
+    // Standalone harness stores can be opened without the product migrations.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='program_assistants' AND type='table'").get()) return false
+    return !!this.db.prepare('SELECT 1 FROM program_assistants WHERE owner=? AND spec_id=?').get(owner, specId)
   }
 
   listAgentSpecs(owner?: string, opts: { includeDeleted?: boolean; includeDisabled?: boolean } = {}): AgentSpec[] {
@@ -326,14 +335,16 @@ export class HarnessStore {
   }
 
   executionSpec(session: HarnessSession): AgentSpec | null {
-    const pinned = this.getSessionSpec(session)
-    if (!session.agentSpecId && !pinned) return null
+    const pin = this.specRevisions.pinned(session.sessionId)
+    if (!session.agentSpecId && !pin) return null
     const live = session.agentSpecId ? this.getAgentSpec(session.agentSpecId) : null
-    if (!pinned || !live || pinned.owner !== live.owner) throw new Error('AgentSpec no longer available')
+    if (!pin || !live || pin.spec.owner !== live.owner) throw new Error('AgentSpec no longer available')
+    const pinned = pin.spec
     // Changes to isolation or data access require a fresh session with a new grant.
     const fields = ['memoryScope', 'maxSensitivity', 'egress', 'sandboxTier', 'workspacePermission',
       'defaultCwd', 'workspaceMode', 'mcpServers', 'autonomy', 'runtimeId', 'command', 'args', 'skills'] as const
-    if (fields.some(field => JSON.stringify(pinned[field]) !== JSON.stringify(live[field]))) {
+    if (fields.some(field => JSON.stringify(pinned[field]) !== JSON.stringify(live[field])) ||
+        this.specRevisions.skillsChangedSince(pin)) {
       throw new Error('AgentSpec execution permissions changed; start a new session')
     }
     return pinned
@@ -462,10 +473,11 @@ export class HarnessStore {
 
   // ---- Shared Tasks ----
 
-  createTask(input: CreateTaskInput & {
-    requiresVerification?: boolean
-    verificationReceipt?: ApiVerificationReceipt | null
-  }): SharedTaskWithVerification {
+  createTasks(inputs: readonly CreateTaskInput[]): SharedTaskWithVerification[] {
+    return this.sessionsAndTasks.createTasks(inputs)
+  }
+
+  createTask(input: CreateTaskInput): SharedTaskWithVerification {
     return this.sessionsAndTasks.createTask(input)
   }
 
@@ -477,25 +489,11 @@ export class HarnessStore {
     return this.sessionsAndTasks.listTasks(runId, opts)
   }
 
-  claimTask(input: {
-    taskId: string
-    sessionId: string
-    expectedVersion?: number
-    nowMs?: number
-  }): ClaimTaskResult {
+  claimTask(input: Parameters<SessionsAndTasksStore['claimTask']>[0]): ClaimTaskResult {
     return this.sessionsAndTasks.claimTask(input)
   }
 
-  updateTask(input: {
-    taskId: string
-    expectedVersion: number
-    status?: TaskStatus
-    resultSummary?: string | null
-    claimedBySessionId?: string | null
-    requiresVerification?: boolean
-    verificationReceipt?: ApiVerificationReceipt | null
-    nowMs?: number
-  }): UpdateTaskWithVerificationResult {
+  updateTask(input: Parameters<SessionsAndTasksStore['updateTask']>[0]): UpdateTaskWithVerificationResult {
     return this.sessionsAndTasks.updateTask(input)
   }
 
@@ -563,6 +561,7 @@ export class HarnessStore {
   }
 
   upsertDurableRequest(input: {
+    mainQuestion?: string
     owner: string
     scope: DurableRequestScope
     requestId: string
@@ -589,6 +588,7 @@ export class HarnessStore {
         || this.hasResumableTranscript(s.sessionId))
 
     return this.runInTransaction(() => {
+      this.workspaceCheckpoints.recover()
       const activeRuns = this.db
         .prepare("SELECT * FROM runs WHERE state IN ('running','waiting','blocked')")
         .all()

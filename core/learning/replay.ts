@@ -55,9 +55,12 @@ export async function runPairedCounterfactualReplay(opts: {
   run: CounterfactualRunner
   maxCases?: number
 }): Promise<PairedReplayResult> {
-  const limit = Math.max(1, Math.min(200, Math.trunc(opts.maxCases ?? 50)))
-  const result: PairedReplayResult = { cases: [], wins: 0, losses: 0, ties: 0, abstentions: 0, byKind: {} }
+  const limit = Math.max(1, Math.trunc(opts.maxCases ?? 50))
+  const result: PairedReplayResult = { cases: [], wins: 0, losses: 0, ties: 0, abstentions: 0, byKind: Object.create(null) }
+  const seen = new Set<string>()
   for (const task of opts.cases.slice(0, limit)) {
+    if (seen.has(task.taskId)) continue
+    seen.add(task.taskId)
     // Run the baseline arm first so a candidate cannot observe its own earlier pass.
     const withoutPassed = passedByMachine(await opts.run('without', task))
     const withPassed = passedByMachine(await opts.run('with', task))

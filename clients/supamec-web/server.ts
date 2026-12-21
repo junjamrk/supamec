@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { readFileSync } from 'node:fs'
 import { serveStatic, webSite } from '../../core/remote/static-site.ts'
 import { coreTarget, proxyToCore } from './core-proxy.ts'
 
@@ -16,6 +17,13 @@ import { coreTarget, proxyToCore } from './core-proxy.ts'
 const port = Number(process.env.SUPAMEC_WEB_PORT ?? 5178)
 const core = coreTarget()
 const site = webSite()
+// srcdoc inherits its parent's CSP. Only this opaque, local proxy can host inline app scripts.
+const sandbox = readFileSync(new URL('./public/app-sandbox.html', import.meta.url))
+const sandboxPolicy = [
+  "sandbox allow-scripts", "frame-ancestors 'self'", "default-src 'none'", "frame-src 'none'",
+  "script-src 'unsafe-inline'", "style-src 'unsafe-inline'", "connect-src 'none'", "form-action 'none'",
+  "base-uri 'none'", "object-src 'none'", "worker-src 'none'",
+].join('; ')
 
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
@@ -38,6 +46,14 @@ const server = createServer((req, res) => {
     pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
   } catch {
     return json(res, 400, { error: 'Invalid path' })
+  }
+  if (pathname === '/app-sandbox.html' && (req.method === 'GET' || req.method === 'HEAD')) {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+      'Content-Security-Policy': sandboxPolicy, 'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff', 'X-DNS-Prefetch-Control': 'off',
+    })
+    return res.end(req.method === 'HEAD' ? undefined : sandbox)
   }
   if (pathname.startsWith('/core/api/')) {
     const search = new URL(req.url ?? '/', 'http://127.0.0.1').search

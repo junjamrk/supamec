@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
+import { InMemoryTestVault } from '../security/vault.ts'
 import {
   defaultBannedPhrases,
   findBannedPhrases,
@@ -743,13 +744,13 @@ describe('fallback helpers', () => {
     ])
     const connector: UserSessionConnector = {
       archiveAccess: 'private',
-      watchResume: 'history',
+      deliveryMode: 'poll',
       async me() { return { owner: me, grantVersion: 'g1' } },
       async resolve(ref) { return ref },
       async streams() { return { items: [room], gaps: [] } },
       async conversation() { return conv },
       async participant(ref) { return participants.get(ref) ?? null },
-      async probe() { return { live: 'push', history: 'range', actions: {} } },
+      async probe() { return { live: 'none', history: 'range', actions: {} } },
       async status() { return { link: 'online' } },
       async *watch() {},
       async backfill() { return { items: [change], gaps: [] } },
@@ -761,10 +762,12 @@ describe('fallback helpers', () => {
       async revoke() {},
     }
 
+    let triageCalls = 0
     let chiefTurn = 0
     const badChatModel: ModelPort = {
       model: 'mock-triage',
       async generate<T>(req: ModelRequest<T>): Promise<T> {
+        triageCalls += 1
         return req.output.parse({
           items: [{
             kind: 'request',
@@ -796,8 +799,24 @@ describe('fallback helpers', () => {
       },
     }
 
+    const account = { id: me, label: 'Owner' }
     const engine = createEngine({
-      connectors: { larkx: connector },
+      connectors: {},
+      security: { vault: new InMemoryTestVault() },
+      sourceCatalog: {
+        live: false, writeEnabled: false,
+        adapters: [{
+          id: 'feishu.test', connectorId: 'larkx', name: 'Test inbox', platform: 'feishu', identity: 'owner',
+          capabilities: { history: true, realtime: false, send: false, media: false },
+          risk: { level: 'low', note: 'Local test data' },
+          connect: () => connector,
+          setup: {
+            connectorId: 'larkx', account: () => account,
+            async submit() { return { state: 'connected', account } },
+            async disconnect() {},
+          },
+        }],
+      },
       capabilities: [],
       clock,
       dbPath: join(dir, 'state.sqlite'),
@@ -811,19 +830,8 @@ describe('fallback helpers', () => {
           canRead: () => true,
           readSource: async () => null,
         },
-        chatIntake: {
-          model: badChatModel,
-          scopes: [{
-            owner,
-            project: 'P',
-            connector: 'larkx',
-            sessionOwner: me,
-            stream: room,
-            aliases: [],
-            sensitivity: 'normal',
-            reminders: true,
-          }],
-        },
+        proactivity: { initialSyncMode: 'backfill' },
+        chatIntake: { model: badChatModel },
         chief: { model: badChiefModel, defaultProject: 'P' },
       },
     })
@@ -842,16 +850,19 @@ describe('fallback helpers', () => {
     assert.match(askBody.answer, /未查证/)
     assert.equal(askBody.answer.includes('仅供参考'), false)
 
-    // Advance clock to let ChatWorker process the batch and verify degraded chat title in /api/obligations or /api/ledger!
+    assert.equal(triageCalls, 0)
+    const installed = await request(`${url}/api/sources/feishu.test/install`, {
+      method: 'POST', headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' }, body: '{}',
+    })
+    assert.equal(installed.status, 200, await installed.text())
+    // Triage starts only after the source owns the archive.
     await clock.advanceBy(125_000)
     await new Promise<void>(resolve => setImmediate(resolve))
     const ledgerRes = await request(`${url}/api/ledger`, { headers: { 'X-Mec-Token': token } })
     assert.equal(ledgerRes.status, 200)
     const ledgerBody = await ledgerRes.json() as { pending_me: Array<{ conclusion: string }> }
-    if (ledgerBody.pending_me.length > 0) {
-      assert.equal(ledgerBody.pending_me[0]!.conclusion, '请帮我看下发布单')
-      assert.equal(ledgerBody.pending_me[0]!.conclusion.includes('仅供参考'), false)
-    }
+    assert.equal(triageCalls, 1)
+    assert.deepEqual(ledgerBody.pending_me.map(item => item.conclusion), ['请帮我看下发布单'])
   })
 })
 

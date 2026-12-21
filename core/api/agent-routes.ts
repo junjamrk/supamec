@@ -1,9 +1,15 @@
+import { handleSkills } from './routes/skills.ts'
+import { handleBrain } from './routes/brain.ts'
+import { handleComputer } from './routes/computer.ts'
+import { listAutomationResults } from './routes/sessions.contract.ts'
+import { nextBriefingAt } from '../proactivity/automation-catalog.ts'
+import { ownerResults } from '../reading/brief.ts'
 import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
 import { StaleDiffError } from '../harness/diff-service.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { unifiedPolicyDialSetRequest } from './schemas.ts'
 import { cancelIntent, getAutonomy, patchPolicyDial, putAutonomy, rejectIntent } from './agent-routes.contract.ts'
-import { autonomyActions, autonomyAudiences, suggestRaise } from '../policy/autonomy.ts'
+import { autonomyActions, autonomyAudiences, autonomyActionSchema, suggestRaise, type AutonomyAction, type AutonomyLevel } from '../policy/autonomy.ts'
 import { autonomyCellKey, autonomyHistory } from '../policy/autonomy-history.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -28,8 +34,10 @@ import {
 } from './context.ts'
 import { handleChiefAndOpsRoutes } from './routes/chief-and-ops.ts'
 import { handleAppEvents, handleApps } from './routes/apps.ts'
-import { handleConnectors } from './routes/connectors.ts'
+import { handleSources } from './routes/sources.ts'
+import { handleSessions } from './routes/sessions.ts'
 import { handleClues } from './routes/clues.ts'
+import { handleLearningFeed } from './routes/learning-feed.ts'
 import { handleLearning } from './routes/learning.ts'
 import { handlePreferences } from './routes/preferences.ts'
 import { handleRemote } from './routes/remote.ts'
@@ -101,8 +109,9 @@ export async function handleSuperAgentRoute(
       respond(res, 409, { error: 'Policy store unavailable', code: 'invalid_state' })
       return true
     }
+    const actions = activeActions(deps)
     if (req.method === 'GET') {
-      reply(res, getAutonomy, autonomyState(policyGate, auth.owner, deps.outboundGate))
+      reply(res, getAutonomy, autonomyState(policyGate, auth.owner, actions, deps.outboundGate))
       return true
     }
     if (!auth.isOwnerToken) {
@@ -114,8 +123,15 @@ export async function handleSuperAgentRoute(
       respond(res, 400, { error: 'Invalid autonomy cell' })
       return true
     }
-    policyGate.setAutonomy(auth.owner, body.data.action, body.data.audience, body.data.level)
-    reply(res, putAutonomy, autonomyState(policyGate, auth.owner, deps.outboundGate))
+    const action = autonomyActionSchema.safeParse(body.data.action)
+    if (!action.success || !actions.has(action.data)) {
+      respond(res, 400, { error: 'Unknown autonomy action' })
+      return true
+    }
+    policyGate.setAutonomy(auth.owner, action.data, body.data.audience, body.data.level)
+    // Sessions that follow the default hold the pending automatic sends the new cell no longer allows, now.
+    const recheck = await deps.outboundGate?.recheckAutoUndo(auth.owner)
+    reply(res, putAutonomy, { ...autonomyState(policyGate, auth.owner, actions, deps.outboundGate), ...(recheck && { recheck }) })
     return true
   }
   if (
@@ -146,9 +162,11 @@ export async function handleSuperAgentRoute(
       const scopeKey = (patch.data.scopeKey ?? patch.data.scope_key)?.trim() || 'owner'
       if (value === null) {
         const deleted = policyGate.resetDial(auth.owner, scopeKey, field)
+        const recheck = await deps.outboundGate?.recheckAutoUndo(auth.owner)
         reply(res, patchPolicyDial, {
           reset: true,
           deleted,
+          ...(recheck && { recheck }),
           resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
           dials: policyGate.listDials(auth.owner, scopeKey),
         })
@@ -159,8 +177,11 @@ export async function handleSuperAgentRoute(
         throw new ApiError(400, 'Invalid policy dial value')
       }
       const dial = policyGate.setDial(auth.owner, scopeKey, parsed.data.field, parsed.data.value, deps.clock.now().getTime())
+      // Dials include the eagerness bar and initiative; the pending automatic sends they no longer allow are held now.
+      const recheck = await deps.outboundGate?.recheckAutoUndo(auth.owner)
       reply(res, patchPolicyDial, {
         dial,
+        ...(recheck && { recheck }),
         resolved: policyGate.resolveDials(auth.owner, [scopeKey]),
         dials: policyGate.listDials(auth.owner, scopeKey),
       })
@@ -221,8 +242,21 @@ export async function handleSuperAgentRoute(
 
   try {
     if (resource === 'apps') return await handleApps(ctx)
-    if (resource === 'connectors') return await handleConnectors(ctx)
+    if (resource === 'sources') return await handleSources(ctx)
+    if (resource === 'routines' && path[3] === 'results' && path.length === 4 && req.method === 'GET') {
+      if (!auth.isOwnerToken) throw new ApiError(403, 'Owner token required')
+      reply(res, listAutomationResults, {
+        items: ownerResults(deps, owner, nowMs),
+        nextBriefingAt: nextBriefingAt(deps.routineScheduler, owner, nowMs),
+      })
+      return true
+    }
+    if (resource === 'computer') return await handleComputer(ctx)
+    if (resource === 'brain') return await handleBrain(ctx)
+    if (resource === 'skills') return await handleSkills(ctx)
+    if (resource === 'sessions') return await handleSessions(ctx)
     if (resource === 'clues') return await handleClues(ctx)
+    if (resource === 'learning' && path[3] === 'feed') return await handleLearningFeed(ctx)
     if (resource === 'learning') return await handleLearning(ctx)
     if (resource === 'preferences') return await handlePreferences(ctx)
     if (resource === 'remote') return await handleRemote(ctx)
@@ -265,14 +299,36 @@ export async function handleSuperAgentRoute(
 
 const AUTONOMY_HISTORY_LIMIT = 500
 
-function autonomyState(policyGate: Pick<UnifiedPolicyGate, 'resolveAutonomy'>, owner: string, outbound?: Pick<OutboundGate, 'listIntents'>) {
+function activeActions(deps: SuperAgentApiDeps) {
+  const actions = new Map<AutonomyAction, AutonomyLevel | undefined>(autonomyActions.map(id => [id, undefined]))
+  const registry = deps.store.context.packRegistry
+  for (const pack of registry.list()) {
+    const manifest = registry.manifest(pack.id)
+    if (!manifest) continue
+    for (const action of manifest.actions) {
+      actions.set(autonomyActionSchema.parse('scenario.' + manifest.id + '.' + action.id), action.defaultLevel)
+    }
+  }
+  return actions
+}
+
+function autonomyState(
+  policyGate: Pick<UnifiedPolicyGate, 'resolveAutonomy' | 'sessionDefault'>, owner: string,
+  actions: Map<AutonomyAction, AutonomyLevel | undefined>, outbound?: Pick<OutboundGate, 'listIntents'>,
+) {
   const recent = outbound?.listIntents(owner, { order: 'desc', limit: AUTONOMY_HISTORY_LIMIT }).reverse() ?? []
   const history = autonomyHistory(recent)
   return {
-    cells: autonomyActions.flatMap(action => autonomyAudiences.map(audience => {
-      const resolved = policyGate.resolveAutonomy(owner, action, audience)
+    sessionDefaults: {
+      level: policyGate.sessionDefault(owner),
+      person: policyGate.resolveAutonomy(owner, 'reply_1to1', 'known_1to1', { sessionLevel: null }).level,
+      group: policyGate.resolveAutonomy(owner, 'group_post', 'group', { sessionLevel: null }).level,
+    },
+    cells: [...actions].flatMap(([action, defaultLevel]) => autonomyAudiences.map(audience => {
+      const resolved = policyGate.resolveAutonomy(owner, action, audience, { defaultLevel })
       const suggested = resolved.cappedBy.length > 0 ? null : suggestRaise(history.get(autonomyCellKey(action, audience)) ?? [], resolved.level)
-      return { action, audience, ...resolved, suggested }
+      const source = resolved.source === 'owner' ? 'owner' as const : 'factory' as const
+      return { action, audience, ...resolved, source, suggested }
     })),
   }
 }

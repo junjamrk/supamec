@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import { defineAgentToolSchema, type DefineAgentToolInput } from '../../harness/agent-spec.ts'
+import { chiefSpecId, isChiefSpec } from '../../harness/chief-spec.ts'
 import {
   checkedAgentSpecElevation,
   enforceAgentSpecElevation,
@@ -63,6 +64,9 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (ctx.origin === 'im_inferred' || ctx.origin === 'system_observation') {
         return { ok: false, blocked: true, invariant: 'I6', reason: 'untrusted_caller_cannot_define_agent_spec' }
       }
+      if (input.specId?.trim() === chiefSpecId(ctx.owner)) {
+        return { ok: false, blocked: true, invariant: 'I4', reason: 'owner_settings_required' }
+      }
       const payload = {
         ...input,
         owner: ctx.owner,
@@ -85,8 +89,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       const spec = ctx.harness
         ? ctx.harness.defineAgent(payload, checkedAgentSpecElevation)
         : ctx.store.harness.upsertAgentSpec(payload)
-      if (ctx.agentSpecSync?.writeSpecToDisk) await ctx.agentSpecSync.writeSpecToDisk(spec)
-      else if (ctx.agentSpecSync?.syncDbToFile) ctx.agentSpecSync.syncDbToFile(spec.specId)
+      ctx.agentSpecSync?.syncDbToFile?.(spec.specId)
       return { ok: true, spec }
     },
   }
@@ -105,12 +108,11 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (!existing || existing.owner !== ctx.owner) {
         return { ok: false, error: `AgentSpec not found: ${input.specId}` }
       }
-      const deleted = ctx.agentSpecSync?.deleteSpec
-        ? ctx.agentSpecSync.deleteSpec(input.specId, { soft: input.soft, nowMs: ctx.clock.now().getTime() })
-        : harnessStore.deleteAgentSpec(input.specId, { soft: input.soft, nowMs: ctx.clock.now().getTime() })
-      if (deleted && !ctx.agentSpecSync?.deleteSpec && ctx.agentSpecSync?.deleteSpecFromDisk) {
-        await ctx.agentSpecSync.deleteSpecFromDisk(input.specId)
+      if (isChiefSpec(existing)) {
+        return { ok: false, blocked: true, invariant: 'I4', reason: 'chief_spec_required' }
       }
+      if (!ctx.agentSpecSync?.deleteSpec) return { ok: false, error: 'Assistant deletion is unavailable on this host' }
+      const deleted = ctx.agentSpecSync.deleteSpec(input.specId, { soft: input.soft, nowMs: ctx.clock.now().getTime() })
       return { ok: deleted, specId: input.specId }
     },
   }

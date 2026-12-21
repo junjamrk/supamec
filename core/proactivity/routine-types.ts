@@ -1,4 +1,7 @@
+import type { Publication } from './automation-results.ts'
 import type { DatabaseSync } from 'node:sqlite'
+import type { AutomationPlan } from './automation-plan.ts'
+import type { EventTriggerFilters } from './scheduler/events.ts'
 import {
   ensureRoutinesAndAttentionSchema as ensureRoutinesAndAttentionSchemaMigration,
   ROUTINES_AND_ATTENTION_SQL,
@@ -27,7 +30,22 @@ export function ensureRoutinesAndAttentionSchema(db: DatabaseSync): void {
   ensureRoutinesAndAttentionSchemaMigration(db)
 }
 
-export interface RoutineMatchConfig {
+export { automationPlanSchema, type AutomationPlan, type AutomationDelivery } from './automation-plan.ts'
+
+export type ScheduledAutomation = RoutineRecord & { agentSpecId: string; plan: AutomationPlan }
+
+export type AutomationOutcome =
+  | { state: 'completed' | 'idle'; result: string; publication?: Publication }
+  | { state: 'failed' | 'interrupted'; reason: string }
+
+export type AutomationRun = {
+  owner: string
+  routineId: string
+  occurrenceKey: string
+  startedAt: number
+} & ({ state: 'running' } | (AutomationOutcome & { finishedAt: number }))
+
+export interface RoutineMatchConfig extends EventTriggerFilters {
   eventKind?: string
   source?: string
   stream?: string
@@ -46,6 +64,7 @@ export interface RoutineRecord {
   routineId: string
   owner: string
   agentSpecId: string | null
+  plan?: AutomationPlan
   kind: RoutineKind
   title: string
   scheduleExpr: string | null
@@ -66,6 +85,7 @@ export interface CreateRoutineInput {
   routineId?: string
   owner: string
   agentSpecId?: string | null
+  plan?: AutomationPlan | null
   kind: RoutineKind
   title: string
   scheduleExpr?: string | null
@@ -78,6 +98,7 @@ export interface UpdateRoutineInput {
   kind?: RoutineKind
   title?: string
   agentSpecId?: string | null
+  plan?: AutomationPlan | null
   scheduleExpr?: string | null
   match?: RoutineMatchConfig | null
   state?: RoutineState
@@ -86,17 +107,20 @@ export interface UpdateRoutineInput {
   nowMs?: number
 }
 
+export type AutomationTriggerResult = AutomationOutcome | void | Promise<AutomationOutcome | void>
+
+type RunSkipReason = 'duplicate_occurrence' | 'previous_round_active' | 'inactive' | 'cooldown'
+export type SkippedAutomation = { executed: false; skippedReason: RunSkipReason }
+export type AutomationDispatchResult =
+  | SkippedAutomation
+  | { executed: false; skippedReason: 'execution_failed'; run: Extract<AutomationRun, { reason: string }> }
+  | { executed: true; run: Extract<AutomationRun, { result: string }> }
+
 export interface CronTickResult {
   routineId: string
   occurrenceKey: string
   executed: boolean
-  skippedReason?:
-    | 'not_due'
-    | 'duplicate_occurrence'
-    | 'previous_round_active'
-    | 'inactive'
-    | 'execution_failed'
-    | 'quota_exceeded'
+  skippedReason?: RunSkipReason | 'execution_failed' | 'not_due' | 'quota_exceeded'
 }
 
 export interface EventTriggerInput {
@@ -114,7 +138,8 @@ export interface EventDispatchResult {
   routineId: string
   matched: boolean
   executed: boolean
-  skippedReason?: 'not_matched' | 'previous_round_active' | 'cooldown' | 'inactive'
+  result?: Pick<Extract<AutomationOutcome, { result: string }>, 'state' | 'result'>
+  skippedReason?: RunSkipReason | 'not_matched' | 'execution_failed' | 'quota_exceeded'
 }
 
 export interface WatchDiffResult<T = unknown> {
@@ -164,7 +189,7 @@ export interface DailyCheckinItem {
 export interface DailyCheckinOutcome {
   itemId: string
   routineId?: string
-  action: 'ask_user' | 'no_response' | 'parked' | 'skipped'
+  action: 'ask_user' | 'no_response' | 'parked' | 'skipped' | AutomationOutcome['state']
   reason: string
   allowedTools: readonly DailyCheckinTool[]
   deliveredToInbox?: boolean
@@ -185,11 +210,10 @@ export interface FollowupWatchCapsule {
     dueAt: string | null
     target: string | null
   }
-  confirmAction: {
-    label: string
-    endpoint: string
-    payload: Record<string, unknown>
-  }
+  confirmAction: { label: string } & (
+    | { endpoint: '/api/routines'; payload: Record<string, unknown> }
+    | { endpoint?: never; payload?: never }
+  )
   dismissAction: {
     label: string
   }

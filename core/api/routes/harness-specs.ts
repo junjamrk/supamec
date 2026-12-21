@@ -1,4 +1,8 @@
+import { CheckpointConflict } from '../../harness/checkpoint-tree.ts'
+import { CheckpointBusy } from '../../harness/store/workspace-checkpoints.ts'
 import { checkedAgentSpecElevation } from '../../harness/facade/lifecycle.ts'
+import { isChiefSpec } from '../../harness/chief-spec.ts'
+import { chiefProviderModel } from '../../chief/dispatch.ts'
 import {
   harnessDiffNoteCreateRequest,
   harnessDiffNoteSendRequest,
@@ -12,7 +16,7 @@ import { reply } from '../contract.ts'
 import {
   createHarnessDiffNote, createHarnessSpec, deleteHarnessSpec, dryRunHarnessSpec, exportHarnessSpec, getHarnessSessionDiff,
   getHarnessSessionTranscript, getHarnessSpec, importHarnessSpec, killHarnessSession, listHarnessDiffNotes, listHarnessSpecRevisions,
-  listHarnessSpecs, resumeHarnessSession, rollbackHarnessSpec, sendHarnessDiffNotes, steerHarnessSession, switchHarnessSessionModel,
+  listHarnessSpecs, resumeHarnessSession, rollbackHarnessCheckpoint, rollbackHarnessSpec, sendHarnessDiffNotes, steerHarnessSession, switchHarnessSessionModel,
   updateHarnessSpec,
 } from './harness-specs.contract.ts'
 import { normalizeEgressInput, type AgentEffort, type AgentSpecEgress } from '../../harness/agent-spec.ts'
@@ -27,7 +31,6 @@ import {
 import { parseSpecMarkdown, serializeSpecMarkdown } from '../../harness/spec-sync.ts'
 import {
   projectSpecTriggerRoutines,
-  removeSpecTriggersWithScheduler,
   syncSpecTriggersWithScheduler,
 } from '../../harness/spec-sync/triggers.ts'
 import {
@@ -54,7 +57,7 @@ function isResolvedModelFirstParty(deps: SuperAgentApiDeps, rawModel: string, ru
   const router = deps.modelRouter ?? deps.modelRouters?.chief
   if (router) {
     try {
-      const candidate = router.resolveRouteChain(model || undefined, 'normal')[0]
+      const candidate = router.resolveRouteChain(chiefProviderModel(runtimeId, model) || undefined, 'normal')[0]
       if (!candidate || candidate.firstParty !== true) return false
       return true
     } catch {
@@ -72,6 +75,10 @@ function validateSpecSecurityAndElevation(
   params: { specId?: string; runtimeId: string; model: string; maxSensitivity: string; needsL4Elevation: boolean; needsSshElevation: boolean },
 ): { ok: true } | { ok: false; status: number; error: string; code: string } {
   const { deps, req, owner } = ctx
+  const existing = params.specId ? deps.harness?.store.getAgentSpec(params.specId.trim(), { includeDeleted: true }) : null
+  if (existing && existing.owner !== owner) {
+    return { ok: false, status: 404, error: 'Agent spec not found', code: 'not_found' }
+  }
   if (params.maxSensitivity === 'l4' && !isResolvedModelFirstParty(deps, params.model, params.runtimeId)) {
     return {
       ok: false,
@@ -171,7 +178,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     if (urlSpecId !== undefined && bodySpecId !== undefined && bodySpecId !== urlSpecId) {
       throw new ApiError(400, `spec_id '${bodySpecId}' does not match URL spec id '${urlSpecId}'`)
     }
-    const targetSpecId = urlSpecId ?? bodySpecId
+    const targetSpecId = (urlSpecId ?? bodySpecId)?.trim()
     const reqRuntimeId = (d.runtime_id ?? d.runtimeId)!
     const reqMaxSens = d.max_sensitivity ?? d.maxSensitivity ?? 'normal'
     const gateCheck = validateSpecSecurityAndElevation(ctx, {
@@ -441,16 +448,16 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
         owner,
         name: d.name ?? existing.name,
         role: d.role ?? existing.role,
-        runtimeId: d.runtime_id ?? d.runtimeId ?? existing.runtimeId,
-        model: d.model ?? existing.model,
+        runtimeId: nextRuntimeId,
+        model: nextModel,
         sandboxTier: d.sandbox_tier ?? d.sandboxTier ?? existing.sandboxTier,
         maxSensitivity: d.max_sensitivity ?? d.maxSensitivity ?? existing.maxSensitivity,
         systemPrompt: d.system_prompt ?? d.systemPrompt ?? existing.systemPrompt,
         tools: d.tools ?? existing.tools,
         avatar: d.avatar !== undefined ? d.avatar : existing.avatar,
         description: d.description !== undefined ? d.description : existing.description,
-        command: d.command !== undefined ? d.command : existing.command,
-        args: d.args ?? existing.args,
+        command: d.command,
+        args: d.args,
         workspaceMode: (d.workspace_mode ?? d.workspaceMode ?? existing.workspaceMode) as WorkspaceMode | undefined,
         defaultCwd: (d.default_cwd ?? d.defaultCwd) !== undefined ? (d.default_cwd ?? d.defaultCwd) : existing.defaultCwd,
         workspacePermission: d.workspace_permission ?? d.workspacePermission ?? existing.workspacePermission,
@@ -477,14 +484,18 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
         respond(res, 403, { error: 'Owner token required to delete agent specs', code: 'owner_token_required' })
         return true
       }
-      const deleted = deps.specSync
-        ? deps.specSync.deleteSpec(specId, { soft: true, nowMs })
-        : deps.harness.store.deleteAgentSpec(specId, { soft: true, nowMs })
-      if (!deleted) {
+      if (isChiefSpec(existing)) {
+        respond(res, 409, { error: 'The Chief cannot be deleted. Disable it in settings instead.', code: 'chief_spec_required' })
+        return true
+      }
+      if (!deps.specSync) {
+        respond(res, 503, { error: 'Assistant deletion is unavailable on this host' })
+        return true
+      }
+      if (!deps.specSync.deleteSpec(specId, { soft: true, nowMs })) {
         respond(res, 404, { error: 'Agent spec not found' })
         return true
       }
-      removeSpecTriggersWithScheduler(specId, owner, { scheduler: resolveSpecScheduler(deps) })
       reply(res, deleteHarnessSpec, { deleted: true, spec_id: specId })
       return true
     }
@@ -593,6 +604,29 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     return true
   }
 
+  if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'rollback') {
+    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required' }); return true }
+    const session = deps.harness.store.getSession(path[4])
+    if (!session || deps.harness.store.getRun(session.runId)?.owner !== owner) throw new ApiError(404, 'Session not found')
+    const parsed = rollbackHarnessCheckpoint.spec.body.safeParse(await readJson(req))
+    if (!parsed.success) throw new ApiError(400, 'Missing or invalid checkpoint')
+    if (session.hasLiveExec || session.state === 'running') throw new ApiError(409, 'Session is still running')
+    try {
+      const checkpoint = await deps.harness.store.workspaceCheckpoints.rollback(
+        session.sessionId, parsed.data.checkpointId, session.worktreePath ?? session.cwd,
+      )
+      reply(res, rollbackHarnessCheckpoint, { checkpoint })
+    } catch (error) {
+      if (error instanceof CheckpointConflict) {
+        respond(res, 409, { error: 'Workspace changed', code: 'checkpoint_conflict', files: error.files })
+      } else if (error instanceof CheckpointBusy) {
+        respond(res, 409, { error: 'Checkpoint unavailable', code: 'checkpoint_busy' })
+      } else throw error
+    }
+    return true
+  }
+
   if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'transcript') {
     if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
     if (!hasSessionToolPermission(auth, ['harness_control', 'harness_read', 'read_board'])) {
@@ -611,7 +645,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     }
     const transcript = deps.harness.store.loadTranscript(existingSess.sessionId)
     const checkpoints = deps.harness.store.listToolCheckpoints(existingSess.sessionId)
-    reply(res, getHarnessSessionTranscript, { session_id: existingSess.sessionId, transcript, checkpoints })
+    const workspaceCheckpoint = auth.isOwnerToken ? deps.harness.store.workspaceCheckpoints.latest(existingSess.sessionId) : null
+    reply(res, getHarnessSessionTranscript, { session_id: existingSess.sessionId, transcript, checkpoints, workspaceCheckpoint })
     return true
   }
 

@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore, type KbClaimRecord } from '../knowledge/claims-store.ts'
-import type { ModelPort } from '../ports.ts'
 import { ensureOpenLoopsSchema as ensureOpenLoopsSchemaMigration } from '../storage/migrations/index.ts'
 import {
   directionToKind,
@@ -21,9 +20,8 @@ import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
 import { NOT_RESPONSIBILITY_SQL } from '../storage/migrations/064-responsibility-loops.ts'
-import { classifyThreadReply, classifyThreadReplyWithModel, type ActiveLoopCard, type CommitmentExtractorFn, type ExtractionResult,
-  type SourceFreshnessReport, type SourceFreshnessStatus, type ThreadMessageClassification, type ThreadMessageInput,
-  type ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
+import type { ActiveLoopCard, CommitmentExtractorFn, ExtractionResult,
+  SourceFreshnessReport, SourceFreshnessStatus, ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
 export * from './loop-ledger/records.ts'
 export * from './loop-ledger/thread-classification.ts'
 
@@ -34,13 +32,11 @@ export class UnifiedLoopLedger extends LoopRecords {
   /** Obligations established by reading a system of record; written only by `Responsibilities`. */
   readonly responsibilities: ResponsibilityLoops
   private readonly claims?: ClaimsStore
-  private readonly triageModel?: ModelPort
   private readonly processedRevs = new Map<string, string>()
 
-  constructor(db: DatabaseSync, opts: { nowMs?: () => number; claims?: ClaimsStore; triageModel?: ModelPort; packKv?: PackKVStore } = {}) {
+  constructor(db: DatabaseSync, opts: { nowMs?: () => number; claims?: ClaimsStore; packKv?: PackKVStore } = {}) {
     super(db, opts)
     this.claims = opts.claims ?? (ClaimsStore.openExisting(db, this.nowMs) ?? undefined)
-    this.triageModel = opts.triageModel
     this.situations = new SituationLoops(db, this)
     this.responsibilities = new ResponsibilityLoops(db, this.nowMs)
   }
@@ -209,28 +205,19 @@ export class UnifiedLoopLedger extends LoopRecords {
   }
 
   applyThreadMessage(input: ThreadMessageInput): ThreadTransitionResult {
-    return this.applyClassifiedThreadMessage(input, classifyThreadReply(input.text, input.direction))
-  }
-
-  async applyThreadMessageAsync(input: ThreadMessageInput, opts: { sensitivity?: 'normal' | 'l4' | 'unknown' } = {}): Promise<ThreadTransitionResult> {
-    const classification = await classifyThreadReplyWithModel(input.text, input.direction, this.triageModel, opts.sensitivity ?? 'normal')
-    return this.applyClassifiedThreadMessage(input, classification)
-  }
-
-  private applyClassifiedThreadMessage(input: ThreadMessageInput, classification: ThreadMessageClassification): ThreadTransitionResult {
+    const classification = input.answered === undefined ? 'waiting' : input.answered ? 'answered' : 'not_answered'
     const now = input.msgTs
     const result: ThreadTransitionResult = { classification, affectedLoops: [], waitTimersReset: false }
     const key = input.dedupeKey?.trim()
     const entities = input.entityKeys?.map(k => k.trim()).filter(k => k && k !== input.stream)
-    if ((!key && !entities?.length) || classification === 'neutral' || classification === 'pure_ack') return result
-    if (input.direction === 'out' && classification !== 'substantive_clear') return result
+    if (classification !== 'answered' || (!key && !entities?.length)) return result
 
     return this.withTx(() => {
       // A stream locates the conversation, never the individual obligation.
       const targets = this.listUnifiedLoops(input.owner, { stream: input.stream, states: ['pending_me', 'waiting_other'], includeSuperseded: true })
         .filter(loop => {
           if (loop.kind === 'obligation' || loop.originSource === 'obligations') return false
-          if (loop.metadata.accountId && loop.metadata.accountId !== input.accountId) return false
+          if (loop.metadata.accountId !== input.accountId) return false
           if (key && key !== loop.dedupeKey) return false
           if (!entities?.length) return true
           const refs = [loop.sourceRef, loop.entityKey, ...this.directEntityKeys(loop.loopId)]
@@ -238,9 +225,7 @@ export class UnifiedLoopLedger extends LoopRecords {
         })
       const loop = targets[0]
       if (!loop || targets.length !== 1 || now <= (loop.triggerMsgTs ?? loop.openedAt) || now < loop.updatedAt) return result
-      if (classification === 'nudge') {
-        this.db.prepare('UPDATE open_loops SET updated_at = ? WHERE loop_id = ?').run(now, loop.loopId)
-      } else if (input.direction === 'out' && loop.state === 'pending_me') {
+      if (input.direction === 'out' && loop.state === 'pending_me') {
         this.transitionState(input.owner, loop.loopId, 'done', { resolution: 'self_reply', nowMs: now })
         if (input.messageId) this.linkEntity(loop.loopId, input.messageId, 'cleared_by_self_reply', now)
       } else if (input.direction === 'in' && loop.state === 'waiting_other') {

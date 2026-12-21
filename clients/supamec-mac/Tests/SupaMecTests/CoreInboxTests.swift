@@ -180,6 +180,22 @@ private final class SyntheticCore: URLProtocol, @unchecked Sendable {
         reply(200, ["items": [notice("notice-1", 71, "发布窗口已接近，核验结果仍未返回。")],
                     "nextCursor": "opaque +/#&", "hasMore": true])
       } else if after == "opaque +/#&" {
+        if port == 21421 && reads == 4 {
+          reply(403, [:])
+          return
+        }
+        if port == 21422 {
+          var other = notice("notice-2", 86, "Other account")
+          other["owner"] = "other-owner"
+          reply(200, ["items": [other], "hasMore": false])
+          return
+        }
+        if port == 21423 {
+          Self.lock.withLock {
+            Self.delayed[port] = { reply(200, ["items": [notice("notice-2", 86, "Late")], "hasMore": false]) }
+          }
+          return
+        }
         reply(200, ["items": [notice("notice-1", 71, "重复"), notice("notice-2", 86, "另一条提醒")],
                     "nextCursor": "notice-2", "hasMore": false])
       } else { reply(400, [:]) }
@@ -325,6 +341,41 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.httpBody == nil && $0.value(forHTTPHeaderField: "X-MEC-Token") == "synthetic-launch-token" })
   #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && !($0.url?.absoluteString.contains("token") ?? true) })
   #expect(requests[2].url?.absoluteString.contains("%2B") == true)
+}
+
+@MainActor @Test func pagedReceiptsCannotSurviveRevocationOrMixOwners() async throws {
+  for port in [21421, 21422, 21423] {
+    let inbox = try CoreInbox(client: synthetic(port))
+    await inbox.refresh()
+    await inbox.select(try #require(inbox.notices.first))
+    try #require(inbox.hasMore && inbox.decision?.id == 71)
+    let visibility = inbox.receiptVisibility
+    switch port {
+    case 21421:
+      await inbox.loadMore()
+      try #require(inbox.notices.map(\.decisionId) == [86, 71] && !inbox.hasMore)
+      await inbox.refresh()
+      let lists = SyntheticCore.log(port).filter { $0.url?.path == "/api/notifications" }
+      #expect(lists.map { $0.url?.query != nil } == [false, true, false, true])
+    case 21422:
+      await inbox.loadMore()
+    default:
+      let pending = Task { await inbox.loadMore() }
+      defer { SyntheticCore.completeDelayed(port) }
+      try await SessionFixtures.waitUntil { SyntheticCore.hasDelayed(port) }
+      inbox.liveFailure(CoreError.forbidden)
+      SyntheticCore.completeDelayed(port)
+      await pending.value
+    }
+    let failure = port == 21422 ? CoreError.identityChanged : .forbidden
+    #expect(inbox.receiptVisibility != visibility)
+    #expect(inbox.listError == failure.localizedDescription && inbox.detailError == failure.localizedDescription)
+    #expect(inbox.notices.isEmpty && inbox.selected == nil && inbox.decision == nil)
+    #expect(!inbox.hasMore && !inbox.loading && !inbox.loadingDetail)
+    let count = SyntheticCore.log(port).count
+    await inbox.loadMore()
+    #expect(SyntheticCore.log(port).count == count)
+  }
 }
 
 @MainActor @Test func authorizationAndIncompatibleDetailsHaveExplicitStates() async throws {

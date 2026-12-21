@@ -1,115 +1,59 @@
-import {
-  type BudgetLimits,
-  ModelBudgetError,
-  type ModelBudgetSnapshot,
-} from './types.ts'
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import { withStoreSavepoint } from '../../storage/savepoint.ts'
+import type { UsageAttempt, UsageContext, UsageLedger, UsageTicket } from '../usage.ts'
+import { ModelBudgetError, type BudgetLimits } from './types.ts'
 
-export class RouterBudgetTracker {
-  private day = ''
-  private calls = 0
-  private tokens = 0
-  private costUsd = 0
-  private readonly defaultLimits: BudgetLimits
-  private readonly now: () => number
-  private readonly runs = new Map<string, { calls: number, tokens: number, costUsd: number }>()
+type Origin = UsageContext['origin']
+const count = z.number().int().nonnegative().safe()
+const totals = z.object({ calls: count, tokens: count, costUsd: z.number().finite().nonnegative(), pending: count })
+const runKeyFor = (id: string) => createHash('sha256').update(id).digest('hex')
 
-  constructor(opts: {
-    maxCalls?: number
-    maxTokens?: number
-    maxCostUsd?: number
-    maxRunTokens?: number
-    maxRunCostUsd?: number
-    now?: () => number
-  } = {}) {
-    this.defaultLimits = {
-      maxCalls: opts.maxCalls ?? 2_000,
-      maxTokens: opts.maxTokens ?? 8_000_000,
-      maxCostUsd: opts.maxCostUsd ?? Infinity,
-      maxRunTokens: opts.maxRunTokens ?? Infinity,
-      maxRunCostUsd: opts.maxRunCostUsd ?? Infinity,
-    }
-    this.now = opts.now ?? (() => Date.now())
-  }
+/** Each send counts once, including failed attempts and in-flight reservations. */
+function sum(ledger: UsageLedger, origin: Origin, scope: 'day' | 'runKey', value: string) {
+  return totals.parse(ledger.db.prepare(`SELECT COUNT(*) calls, COALESCE(SUM(input + output),0) tokens,
+    COALESCE(SUM(costUsd),0) costUsd, COUNT(*) FILTER (WHERE outcome='pending') pending
+    FROM model_usage WHERE owner=? AND origin=? AND ${scope}=?`).get(ledger.owner, origin, value))
+}
 
-  private roll() {
-    const key = new Date(this.now()).toISOString().slice(0, 10)
-    if (key !== this.day) {
-      this.day = key
-      this.calls = 0
-      this.tokens = 0
-      this.costUsd = 0
-    }
-  }
+export function budgetSnapshot(ledger: UsageLedger, runId: string, origin: Origin) {
+  const day = ledger.day()
+  return withStoreSavepoint(ledger.db, () => ({
+    origin, day, ...sum(ledger, origin, 'day', day),
+    run: { runId, ...sum(ledger, origin, 'runKey', runKeyFor(runId)) },
+  }))
+}
+export type ModelBudgetSnapshot = ReturnType<typeof budgetSnapshot>
 
-  check(runId = 'default', limits: BudgetLimits = this.defaultLimits) {
-    this.roll()
-    if (this.calls >= limits.maxCalls) {
-      throw new ModelBudgetError(`Daily model call limit reached (${limits.maxCalls})`)
-    }
-    if (this.tokens >= limits.maxTokens) {
-      throw new ModelBudgetError(`Daily model token limit reached (${limits.maxTokens})`)
-    }
-    if (Number.isFinite(limits.maxCostUsd) && this.costUsd >= limits.maxCostUsd) {
-      throw new ModelBudgetError(`Daily model cost limit reached ($${limits.maxCostUsd.toFixed(4)})`)
-    }
-    const run = this.runs.get(runId)
-    if (run) {
-      if (Number.isFinite(limits.maxRunTokens) && run.tokens >= limits.maxRunTokens) {
-        throw new ModelBudgetError(`Run '${runId}' token budget exceeded (${limits.maxRunTokens})`)
-      }
-      if (Number.isFinite(limits.maxRunCostUsd) && run.costUsd >= limits.maxRunCostUsd) {
-        throw new ModelBudgetError(`Run '${runId}' cost budget exceeded ($${limits.maxRunCostUsd.toFixed(4)})`)
-      }
-    }
-  }
-
-  record(totalTokens: number, costUsd = 0, runId = 'default') {
-    this.roll()
-    this.calls += 1
-    const cleanTokens = Number.isFinite(totalTokens) && totalTokens > 0 ? Math.floor(totalTokens) : 0
-    const cleanCost = Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0
-    this.tokens += cleanTokens
-    this.costUsd += cleanCost
-    const prev = this.runs.get(runId) ?? { calls: 0, tokens: 0, costUsd: 0 }
-    this.runs.set(runId, {
-      calls: prev.calls + 1,
-      tokens: prev.tokens + cleanTokens,
-      costUsd: prev.costUsd + cleanCost,
-    })
-  }
-
-  snapshot(runId = 'default', limits: BudgetLimits = this.defaultLimits): ModelBudgetSnapshot {
-    this.roll()
-    const run = this.runs.get(runId) ?? { calls: 0, tokens: 0, costUsd: 0 }
-    return {
-      day: this.day,
-      calls: this.calls,
-      tokens: this.tokens,
-      costUsd: this.costUsd,
-      maxCalls: limits.maxCalls,
-      maxTokens: limits.maxTokens,
-      maxCostUsd: limits.maxCostUsd,
-      run: {
-        runId,
-        calls: run.calls,
-        tokens: run.tokens,
-        costUsd: run.costUsd,
-        maxRunTokens: limits.maxRunTokens,
-        maxRunCostUsd: limits.maxRunCostUsd,
-      },
-    }
+function checkSpend(usage: z.infer<typeof totals>, scope: 'Daily' | 'Run', tokens?: number, cost?: number) {
+  if (tokens !== undefined && usage.tokens >= tokens) throw new ModelBudgetError(`${scope} model token limit reached (${tokens})`)
+  if (cost !== undefined && usage.costUsd >= cost) throw new ModelBudgetError(`${scope} model cost limit reached ($${cost})`)
+  // Concurrent sends must not both rely on an unsettled receipt being free.
+  if (usage.pending && (tokens !== undefined || cost !== undefined)) {
+    throw new ModelBudgetError(`${scope} model spend awaiting settlement`)
   }
 }
 
-export class RouterBudgetPool {
-  private readonly trackers = new Map<string, RouterBudgetTracker>()
+export function beginRoutedAttempt(
+  ledger: UsageLedger, limits: BudgetLimits, runId: string, attempt: Omit<UsageAttempt, 'runKey'>,
+): UsageTicket {
+  const runKey = runKeyFor(runId)
+  const entry = { ...attempt, runKey }
+  const { maxDailyCalls, maxDailyTokens, maxDailyCostUsd, maxRunTokens, maxRunCostUsd } = limits
+  const daily = maxDailyCalls !== undefined || maxDailyTokens !== undefined || maxDailyCostUsd !== undefined
+  const run = maxRunTokens !== undefined || maxRunCostUsd !== undefined
+  // ReadingLimits owns reading admission, including the persisted depth change on refusal.
+  if (attempt.context.origin === 'reading' || (!daily && !run)) return ledger.begin(entry)
 
-  get(scopeKey: string, options: ConstructorParameters<typeof RouterBudgetTracker>[0] = {}): RouterBudgetTracker {
-    let tracker = this.trackers.get(scopeKey)
-    if (!tracker) {
-      tracker = new RouterBudgetTracker(options)
-      this.trackers.set(scopeKey, tracker)
+  return withStoreSavepoint(ledger.db, () => {
+    if (daily) {
+      const day = sum(ledger, 'owner', 'day', ledger.day())
+      if (maxDailyCalls !== undefined && day.calls >= maxDailyCalls) {
+        throw new ModelBudgetError(`Daily model call limit reached (${maxDailyCalls})`)
+      }
+      checkSpend(day, 'Daily', maxDailyTokens, maxDailyCostUsd)
     }
-    return tracker
-  }
+    if (run) checkSpend(sum(ledger, 'owner', 'runKey', runKey), 'Run', maxRunTokens, maxRunCostUsd)
+    return ledger.begin(entry)
+  })
 }

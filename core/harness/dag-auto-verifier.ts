@@ -1,6 +1,7 @@
 import { immutableSet } from '../sdk/collections.ts'
 import { detectL4OrSecretLeak } from '../knowledge/memfs.ts'
 import type { MailboxRunnerBridge } from './mailbox.ts'
+import { findHelperSpec, listHelperSpecs } from './helper-spec.ts'
 import {
   getSessionFinishedOutput,
   type JsonSchemaContract,
@@ -237,7 +238,7 @@ export async function executeAutonomousDagVerification(
   if (scheduler.hasIndependentVerificationReceipt(input.runId)) {
     return { executed: false, approved: true, reason: 'already_verified' }
   }
-  if (!spawner || !runner || !core.modelPort) {
+  if (!spawner || !runner) {
     return { executed: false, approved: false, reason: 'no_execution_backend' }
   }
   const run = core.store.getRun(input.runId)
@@ -247,6 +248,11 @@ export async function executeAutonomousDagVerification(
 
   const tasks = core.store.listTasks(input.runId)
   let verifyTask = tasks.find(t => t.requiresVerification && t.status !== 'cancelled')
+  const verifierRole = input.verifierRole ?? verifyTask?.requiredRole ?? 'verifier'
+  const spec = findHelperSpec(listHelperSpecs(core.store, run.owner), verifierRole)
+  if (!core.modelPort && !(spec && core.resolveRuntimeAdapter(spec.runtimeId))) {
+    return { executed: false, approved: false, reason: 'no_execution_backend' }
+  }
   let generateTask = verifyTask
     ? tasks.find(t => verifyTask!.dependsOn.includes(t.taskId))
     : tasks.find(t => !t.requiresVerification && t.status !== 'cancelled')
@@ -262,7 +268,7 @@ export async function executeAutonomousDagVerification(
       generateRequiredRole: 'generator',
       verifyTitle: `Verify: ${input.question.slice(0, 80)}`,
       verifyDescription: `Independent verifier required for run ${input.runId}`,
-      verifyRequiredRole: input.verifierRole ?? 'verifier',
+      verifyRequiredRole: verifierRole,
       generateRequiresVerification: false,
     })
     generateTask = pair.generateTask
@@ -328,7 +334,6 @@ export async function executeAutonomousDagVerification(
   const childWork = await reviewChildWork(core, input.runId)
 
   // 3. Spawn an independent read-only verifier subagent session with strict finish(VERIFIER_FINISH_SCHEMA) contract
-  const verifierRole = input.verifierRole ?? 'verifier'
   const spawned = await spawner.spawn({
     runId: input.runId,
     parentSessionId: input.generatorSessionId,
@@ -336,6 +341,7 @@ export async function executeAutonomousDagVerification(
     source: 'agent',
     mode: 'single',
     role: verifierRole,
+    ...(spec ? { agentSpecId: spec.specId } : {}),
     sandboxTier: 'seatbelt_ro',
     readOnly: true,
     toolsDeny: [...VERIFIER_READONLY_TOOLS_DENY],

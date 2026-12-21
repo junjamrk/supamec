@@ -17,7 +17,12 @@ private final class MockOutboundCore: URLProtocol, @unchecked Sendable {
   static func install(port: Int, handler: @escaping (String, String, [String: Any]?) -> (Int, Any)) {
     lock.withLock {
       callsByPort[port] = []
-      handlers[port] = handler
+      handlers[port] = { method, path, body in
+        if method == "GET" && path == "/api/stop" {
+          return (200, ["owner": "fixture", "stopped": false, "on": false, "updatedAt": 1])
+        }
+        return handler(method, path, body)
+      }
     }
   }
 
@@ -78,270 +83,237 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
   return DeskStore(client: client, inbox: nil)
 }
 
-@MainActor
-@Test func outboundWorksWithoutFunnelAndUsesValidOpKindAudienceAndTargetKind() async throws {
-  let port = 29401
-  let msgRef = "ref:feishu/t1/message/om_msg_100"
-  let convRef = "ref:feishu/t1/conversation/oc_group_alpha"
-  let peerARef = "ref:feishu/t1/participant/ou_peer_a"
-  let peerBRef = "ref:feishu/t1/participant/ou_peer_b"
+private struct ReplyFixture {
+  let group: Bool
+  var stream: String { "ref:feishu/t1/conversation/" + (group ? "oc_group_alpha" : "oc_dm_1") }
+  let message = "ref:feishu/t1/message/om_msg_100"
+  let peerA = "ref:feishu/t1/participant/ou_peer_a"
+  let peerB = "ref:feishu/t1/participant/ou_peer_b"
+  let prepare = "/api/sessions/room/deliveries"
+  let decide = "/api/sessions/room/deliveries/delivery-1/decision"
+  let text = "Confirm the release window."
 
-  MockOutboundCore.install(port: port) { method, path, _ in
-    if method == "GET" && path == "/api/health" {
-      return (200, ["ok": true])
+  func delivery(_ state: String, redLines: [String] = [], evidence: String? = nil) -> [String: Any] {
+    var value: [String: Any] = [
+      "id": "delivery-1", "version": 3, "state": state, "level": "ask", "text": text,
+      "createdAt": 1, "redLines": redLines,
+    ]
+    if let evidence {
+      value["evidence"] = evidence
+      value["receipt"] = "ref:test/local/message/confirmed-approval"
     }
-    if method == "GET" && path == "/api/ledger" {
-      let item: [String: Any] = [
-        "id": "obl_grp_1",
-        "owner": "ref:feishu/t1/participant/ou_owner",
-        "project": "proj_alpha",
-        "entityKey": convRef,
-        "state": "pending_me",
-        "conclusion": "确认发布排期",
-        "systemOfRecord": "chat",
-        "sourceNames": [
-          peerARef: "peer_a",
-          peerBRef: "peer_b",
-        ],
-        "history": [
-          [
-            "state": "pending_me",
-            "occurredAt": "2026-12-04T08:00:00Z",
-            "reason": "请确认发布排期",
-            "evidence": [["kind": "event", "ref": msgRef]],
-          ],
-        ],
-      ]
-      return (200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
-    }
-    if method == "GET" && path == "/api/obligations/obl_grp_1" {
-      return (404, ["error": "not found"])
-    }
-    if method == "GET" && path == "/api/obligations/obl_grp_1/rule" {
-      return (200, [
-        "origin": "obl_grp_1",
-        "project": "proj_alpha",
-        "conditions": [
-          [
-            "leaf": ["field": "counterparty", "op": "eq", "value": peerARef],
-            "label": "对方是「peer_a」",
-            "selected": true,
-          ],
-          [
-            "leaf": ["field": "conversation", "op": "eq", "value": convRef],
-            "label": "会话「proj_alpha 群」",
-            "selected": true,
-          ],
-        ],
-      ])
-    }
-    if method == "GET" && path == "/api/funnel" {
-      // Funnel intentionally absent (removed in v2)! Core outbound must NOT depend on funnelPage != nil.
-      return (404, ["error": "funnel removed"])
-    }
-    if method == "POST" && path == "/api/drafts" {
-      return (201, [
-        "intent": [
-          "idempotencyKey": "ikey_clean_001",
-          "draftRevision": 1,
-          "state": "draft",
-          "redLines": [] as [[String: Any]],
-        ],
-        "redLines": [] as [[String: Any]],
-        "audienceWarnings": [] as [[String: Any]],
-      ])
-    }
-    if method == "POST" && path == "/api/intents/ikey_clean_001/approve" {
-      return (200, [
-        "intent": ["idempotencyKey": "ikey_clean_001", "state": "submitted"],
-        "state": "submitted",
-      ])
-    }
-    return (404, ["error": "unexpected \(method) \(path)"])
+    return value
   }
 
-  let desk = try makeMockDeskStore(port: port)
-  await desk.refresh()
+  @MainActor
+  func open(port: Int, post: @escaping (String) -> (Int, Any)) async throws -> SessionContext {
+    let room: [String: Any] = [
+      "id": "room", "owner": "fixture", "scenario": "work", "kind": group ? "group" : "person",
+      "title": group ? "Release group" : "Peer A", "surface": "builtin:conversation",
+      "attention": "quiet", "attentionCount": 0, "muted": false, "pinned": false, "updatedAt": 1,
+      "canDeliver": true, "level": "ask", "streams": [stream], "episodeIds": ["obl-1"],
+    ]
+    let item: [String: Any] = [
+      "id": "obl-1", "owner": "fixture", "project": "release", "entityKey": stream, "streams": [stream],
+      "state": "pending_me", "actionVersion": "action-v2", "systemOfRecord": "chat",
+      "conclusion": "Confirm release", "sourceNames": group ? [peerA: "A", peerB: "B"] : [peerA: "A"],
+      "history": [["state": "pending_me", "occurredAt": "2026-12-04T08:00:00Z", "reason": "Release",
+                   "evidence": [["kind": "event", "ref": message]]]],
+    ]
+    let last: [String: Any] = [
+      "id": message, "stream": stream, "author": peerA, "name": "A", "text": "Ready?", "isSelf": false, "at": 1,
+    ]
+    MockOutboundCore.install(port: port) { method, path, _ in
+      if method == "POST" { return post(path) }
+      switch path {
+      case "/api/sessions":
+        return (200, ["sessions": [SessionFixtures.chief, room]])
+      case "/api/sessions/room":
+        return (200, ["session": room, "replyRevision": "reply-v4", "messages": [last], "related": [], "results": []])
+      case "/api/ledger":
+        return (200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
+      default:
+        return (404, ["error": "not found"])
+      }
+    }
+    let context = try SessionFixtures.context(port: port, using: MockOutboundCore.self)
+    await context.refresh()
+    context.navigation.showDesk()
+    await context.desk.refreshFrozenState()
+    await context.desk.refresh()
+    let episode = try #require(context.desk.selectedEpisode)
+    context.desk.setCustomDraft(text, for: episode.id)
+    return context
+  }
+}
 
-  #expect(desk.coreApiReady == true)
-  let ep = try #require(desk.episodes.first)
+@MainActor
+@Test func outboundWorksWithoutFunnelAndBindsTheGroupReplyToTheSessionAndTask() async throws {
+  let port = 29401
+  let fixture = ReplyFixture(group: true)
+  let context = try await fixture.open(port: port) { path in
+    if path == fixture.prepare { return (201, fixture.delivery("draft")) }
+    if path == fixture.decide { return (200, fixture.delivery("submitted")) }
+    return (404, [:])
+  }
+  defer { context.reader.closeSessionWorkspace() }
+  let desk = context.desk
+  #expect(desk.coreApiReady && !desk.frozen)
+  let ep = try #require(desk.selectedEpisode)
+  let metadata = DeskProjection.outboundMetadata(for: ep, proposal: nil)
+  #expect(metadata.targetKind == "group" && metadata.targetRef == fixture.stream)
+  #expect(!metadata.ownerHasSentToTarget && !metadata.ownerHasPostedInTarget)
+  #expect(metadata.provenance == [["kind": "conversation", "ref": fixture.stream, "sensitivity": "unknown"]])
+  #expect(metadata.op["kind"] as? String == "reply" && metadata.op["target"] as? String == fixture.message)
+  #expect(metadata.audience == [fixture.peerA, fixture.peerB])
 
+  desk.privacyMasked = true
   await desk.submitOutbound(for: ep)
-
+  #expect(!MockOutboundCore.calls(port: port).contains { $0.method == "POST" })
+  desk.privacyMasked = false
+  await desk.submitOutbound(for: ep)
   let calls = MockOutboundCore.calls(port: port)
-  let rawDraftCall = calls.first { $0.method == "POST" && $0.path == "/api/drafts" }
-  let draftCall = try #require(rawDraftCall)
-  let draftBody = try #require(draftCall.bodyJSON)
-  #expect((draftBody["targetKind"] as? String) == "group")
-  #expect((draftBody["target"] as? String) == convRef)
-  #expect((draftBody["ownerHasSentToTarget"] as? Bool) == false)
-  #expect((draftBody["ownerHasPostedInTarget"] as? Bool) == false)
-  let provenance = try #require(draftBody["provenance"] as? [[String: Any]])
-  #expect(!provenance.isEmpty)
-  #expect(provenance.allSatisfy { ($0["sensitivity"] as? String) == "unknown" })
-
-  let op = try #require(draftBody["op"] as? [String: Any])
-  #expect((op["kind"] as? String) == "reply")
-  #expect((op["target"] as? String) == msgRef)
-
-  let audience = try #require(draftBody["audience"] as? [String])
-  #expect(!audience.isEmpty)
-  #expect(audience.contains(peerARef))
-  #expect(audience.contains(peerBRef))
-
-  let rawApproveCall = calls.first { $0.method == "POST" && $0.path == "/api/intents/ikey_clean_001/approve" }
-  let approveCall = try #require(rawApproveCall)
-  let approveBody = try #require(approveCall.bodyJSON)
-  #expect((approveBody["acknowledgedRedLines"] as? Bool) == false)
-
-  #expect(desk.pendingRedLineApproval == nil)
-  #expect(desk.errorMessage == nil)
-  #expect(desk.overlay.walReceipts.isEmpty)
-  #expect(desk.superAgentToast == "已提交，等待回执")
+  #expect(!calls.contains { $0.path == "/api/funnel" })
+  let posts = calls.filter { $0.method == "POST" }
+  try #require(posts.map(\.path) == [fixture.prepare, fixture.decide])
+  let draft = try #require(posts[0].bodyJSON)
+  #expect(Set(draft.keys) == ["text", "replyRevision", "obligations", "requestId"])
+  #expect(UUID(uuidString: draft["requestId"] as? String ?? "") != nil)
+  #expect(draft["text"] as? String == fixture.text)
+  #expect(draft["replyRevision"] as? String == "reply-v4")
+  #expect(draft["obligations"] as? [[String: String]] == [["id": "obl-1", "actionVersion": "action-v2"]])
+  let decision = try #require(posts[1].bodyJSON)
+  #expect(decision["decision"] as? String == "approve")
+  #expect(decision["version"] as? Int == 3)
+  #expect(decision["acknowledgedRedLines"] as? Bool == false)
+  #expect(desk.pendingRedLineApproval == nil && desk.overlay.walReceipts.isEmpty)
+  #expect(desk.superAgentToast == sessionText("macDeskSubmitted"))
+  #expect(desk.errorMessage == sessionText("macDeskSubmitted"))
+  #expect(desk.selectedEpisode?.staleReason == sessionText("macDeskSubmitted"))
+  await desk.submitOutbound(for: ep)
+  #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.count == 2)
 }
 
 @MainActor
 @Test func redLinesRequireExplicitOwnerConfirmationBeforeApprove() async throws {
   let port = 29402
-  MockOutboundCore.install(port: port) { method, path, _ in
-    if method == "GET" && path == "/api/health" {
-      return (200, ["ok": true])
-    }
-    if method == "GET" && path == "/api/ledger" {
-      let item: [String: Any] = [
-        "id": "obl_dm_1",
-        "owner": "ref:feishu/t1/participant/ou_owner",
-        "project": "proj_beta",
-        "entityKey": "ref:feishu/t1/conversation/oc_dm_1",
-        "state": "pending_me",
-        "conclusion": "同步指标结论",
-        "systemOfRecord": "chat",
-        "history": [
-          ["state": "pending_me", "occurredAt": "2026-12-04T09:00:00Z", "reason": "请确认指标"],
-        ],
-      ]
-      return (200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
-    }
-    if method == "POST" && path == "/api/drafts" {
-      return (201, [
-        "intent": [
-          "idempotencyKey": "ikey_redline_002",
-          "draftRevision": 1,
-          "state": "draft",
-          "redLines": [
-            [
-              "code": "sensitive_disclosure",
-              "reason": "Draft uses unknown sensitivity provenance",
-              "refs": ["ref:feishu/t1/conversation/oc_secret"],
-            ],
-          ],
-        ],
-        "redLines": [
-          [
-            "code": "sensitive_disclosure",
-            "reason": "Draft uses unknown sensitivity provenance",
-            "refs": ["ref:feishu/t1/conversation/oc_secret"],
-          ],
-        ],
-      ])
-    }
-    if method == "POST" && path == "/api/intents/ikey_redline_002/approve" {
-      return (200, ["state": "confirmed", "receipt": "ref:test/local/message/confirmed-approval"])
-    }
-    return (404, ["error": "not found"])
+  let fixture = ReplyFixture(group: false)
+  let risks = ["sensitive_disclosure"]
+  let context = try await fixture.open(port: port) { path in
+    if path == fixture.prepare { return (201, fixture.delivery("draft", redLines: risks)) }
+    if path == fixture.decide { return (200, fixture.delivery("confirmed", redLines: risks, evidence: "read_back")) }
+    return (404, [:])
   }
-
-  let desk = try makeMockDeskStore(port: port)
-  await desk.refresh()
-  let ep = try #require(desk.episodes.first)
-
+  defer { context.reader.closeSessionWorkspace() }
+  let desk = context.desk
+  let ep = try #require(desk.selectedEpisode)
+  let metadata = DeskProjection.outboundMetadata(for: ep, proposal: nil)
+  #expect(metadata.targetKind == "dm" && metadata.audience == [fixture.peerA])
   await desk.submitOutbound(for: ep)
-
-  // Must NOT auto-approve when redLines are present!
-  let callsBeforeConfirm = MockOutboundCore.calls(port: port)
-  #expect(!callsBeforeConfirm.contains(where: { $0.path.contains("/approve") }))
+  #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
   #expect(desk.overlay.walReceipts.isEmpty)
-  let pending = try #require(desk.pendingRedLineApproval)
-  #expect(pending.idempotencyKey == "ikey_redline_002")
-  #expect(pending.redLines.map(\.code) == ["sensitive_disclosure"])
-
-  // Second explicit owner confirmation sends acknowledgedRedLines = true.
+  let pending = try #require(desk.currentRedLineApproval)
+  #expect(pending.id == "delivery-1" && pending.draftRevision == 3)
+  #expect(pending.redLines.map(\.code) == risks)
+  #expect(pending.text == fixture.text && pending.head.last?.id == fixture.message)
+  #expect(pending.source.stream == fixture.stream && pending.source.session.kind == .person)
   await desk.confirmPendingRedLineApproval()
-  let callsAfterConfirm = MockOutboundCore.calls(port: port)
-  let rawApproveCall = callsAfterConfirm.first { $0.path == "/api/intents/ikey_redline_002/approve" }
-  let approveCall = try #require(rawApproveCall)
-  #expect((approveCall.bodyJSON?["acknowledgedRedLines"] as? Bool) == true)
-  #expect(desk.pendingRedLineApproval == nil)
-  #expect(desk.overlay.walReceipts.first?.id == "ref:test/local/message/confirmed-approval")
+  let calls = MockOutboundCore.calls(port: port)
+  #expect(calls.filter { $0.method == "POST" }.map(\.path) == [fixture.prepare, fixture.decide])
+  let approve = try #require(calls.first { $0.path == fixture.decide }?.bodyJSON)
+  #expect(approve["decision"] as? String == "approve" && approve["version"] as? Int == 3)
+  #expect(approve["acknowledgedRedLines"] as? Bool == true)
+  #expect(desk.pendingRedLineApproval == nil && desk.errorMessage == nil)
+  #expect(desk.overlay.walReceipts.map(\.id) == ["ref:test/local/message/confirmed-approval"])
+  #expect(desk.overlay.walReceipts.first?.members == ep.memberVersions)
+  #expect(desk.selectedEpisode?.status == .pending)
+  #expect(desk.selectedEpisode?.draftSegments == nil)
+  let afterReply = try #require(desk.selectedEpisode)
+  #expect(desk.episodeReply(for: afterReply) == nil)
 }
 
 @MainActor
 @Test func http400And409SurfaceVisiblyWithoutCreatingFakeWalReceipt() async throws {
-  let port = 29403
-  MockOutboundCore.install(port: port) { method, path, _ in
-    if method == "GET" && path == "/api/health" {
-      return (200, ["ok": true])
+  let fixture = ReplyFixture(group: false)
+  for status in [400, 409] {
+    let port = status == 400 ? 29403 : 29404
+    let context = try await fixture.open(port: port) { path in
+      if path == fixture.prepare {
+        if status == 400 { return (400, ["error": "Invalid draft request"]) }
+        return (201, fixture.delivery("draft"))
+      }
+      if path == fixture.decide { return (409, ["error": "stale_approval"]) }
+      return (404, [:])
     }
-    if method == "GET" && path == "/api/ledger" {
-      let item: [String: Any] = [
-        "id": "obl_err_1",
-        "project": "proj_gamma",
-        "state": "pending_me",
-        "conclusion": "测试失败透传",
-        "systemOfRecord": "chat",
-        "history": [
-          ["state": "pending_me", "occurredAt": "2026-12-04T09:00:00Z", "reason": "请确认"],
-        ],
-      ]
-      return (200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
+    defer { context.reader.closeSessionWorkspace() }
+    let desk = context.desk
+    let ep = try #require(desk.selectedEpisode)
+    await desk.submitOutbound(for: ep)
+    let posts = MockOutboundCore.calls(port: port).filter { $0.method == "POST" }
+    #expect(posts.map(\.path) == (status == 400 ? [fixture.prepare] : [fixture.prepare, fixture.decide]))
+    #expect(desk.overlay.walReceipts.isEmpty)
+    #expect(desk.errorMessage?.contains(String(status)) == true)
+    #expect(desk.superAgentToast == desk.errorMessage)
+    if status == 409 {
+      #expect(desk.overlay.staleReasons[ep.id] == sessionText("macLedgerConflict409"))
+      #expect(desk.selectedEpisode?.staleReason == desk.errorMessage)
     }
-    if method == "POST" && path == "/api/drafts" {
-      return (400, ["error": "Invalid draft request"])
-    }
-    return (404, ["error": "not found"])
   }
+}
 
-  let desk = try makeMockDeskStore(port: port)
-  await desk.refresh()
-  let ep = try #require(desk.episodes.first)
-
-  await desk.submitOutbound(for: ep)
-  #expect(desk.overlay.walReceipts.isEmpty)
-  #expect(desk.errorMessage?.contains("400") == true)
-  #expect(desk.superAgentToast?.contains("400") == true)
-
-  // Now verify 409 stale_approval surfaces into staleReasons without creating a WAL receipt
-  let port409 = 29404
-  MockOutboundCore.install(port: port409) { method, path, _ in
-    if method == "GET" && path == "/api/health" { return (200, ["ok": true]) }
-    if method == "GET" && path == "/api/ledger" {
-      let item: [String: Any] = [
-        "id": "obl_409_1",
-        "project": "proj_delta",
-        "state": "pending_me",
-        "conclusion": "测试 409",
-        "systemOfRecord": "chat",
-        "history": [["state": "pending_me", "occurredAt": "2026-12-04T09:00:00Z", "reason": "请确认"]],
-      ]
-      return (200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
+@MainActor
+@Test func unrecognizedRiskAndRevokedVisibilityCannotAuthorizeDelivery() async throws {
+  let fixture = ReplyFixture(group: false)
+  for port in [29407, 29408] {
+    let risks = port == 29407 ? ["future_risk"] : ["first_contact"]
+    let context = try await fixture.open(port: port) { path in
+      if path == fixture.prepare { return (201, fixture.delivery("draft", redLines: risks)) }
+      return (404, [:])
     }
-    if method == "POST" && path == "/api/drafts" {
-      return (201, ["intent": ["idempotencyKey": "ikey_409", "draftRevision": 1, "state": "draft", "redLines": []]])
+    defer { context.reader.closeSessionWorkspace() }
+    let desk = context.desk
+    let ep = try #require(desk.selectedEpisode)
+    await desk.submitOutbound(for: ep)
+    let pending = try #require(desk.currentRedLineApproval)
+    #expect(pending.redLines.map(\.code) == risks)
+    if port == 29408 {
+      context.reader.liveFailure(CoreError.forbidden)
+      #expect(desk.currentRedLineApproval == nil)
     }
-    if method == "POST" && path == "/api/intents/ikey_409/approve" {
-      return (409, ["error": "stale_approval", "code": "stale_approval"])
-    }
-    return (404, ["error": "not found"])
+    await desk.confirmPendingRedLineApproval()
+    if port == 29407 { #expect(desk.errorMessage == sessionText("mac_room_unknownRisk")) }
+    #expect(desk.overlay.walReceipts.isEmpty)
+    #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
   }
+}
 
-  let desk409 = try makeMockDeskStore(port: port409)
-  await desk409.refresh()
-  let ep409 = try #require(desk409.episodes.first)
-  await desk409.submitOutbound(for: ep409)
-
-  #expect(desk409.overlay.walReceipts.isEmpty)
-  #expect(desk409.overlay.staleReasons[ep409.id]?.contains("409") == true)
-  #expect(desk409.errorMessage?.contains("409") == true)
+@MainActor
+@Test func taskDeliveryRejectsAnUndoCardAndRequiresReadBackForAReceipt() async throws {
+  let fixture = ReplyFixture(group: false)
+  for port in [29409, 29410] {
+    let undoCard = port == 29409
+    let context = try await fixture.open(port: port) { path in
+      if path == fixture.prepare {
+        var draft = fixture.delivery("draft")
+        if undoCard {
+          draft["level"] = "auto_undo"
+          draft["undo"] = ["phase": "waiting", "remainingMs": 60_000, "visibleMs": 0]
+        }
+        return (201, draft)
+      }
+      if path == fixture.decide { return (200, fixture.delivery("confirmed", evidence: "provider_accepted")) }
+      return (404, [:])
+    }
+    defer { context.reader.closeSessionWorkspace() }
+    let desk = context.desk
+    let episode = try #require(desk.selectedEpisode)
+    await desk.submitOutbound(for: episode)
+    let posts = MockOutboundCore.calls(port: port).filter { $0.method == "POST" }
+    #expect(posts.map(\.path) == (undoCard ? [fixture.prepare] : [fixture.prepare, fixture.decide]))
+    #expect(desk.errorMessage == sessionText(undoCard ? "delivery_changed" : "macDeskAccepted"))
+    #expect(desk.pendingUndo == nil && desk.overlay.walReceipts.isEmpty)
+    #expect(desk.selectedEpisode?.status == .pending)
+  }
 }
 
 @Test func outboundMetadataDerivesTopicDmGroupAndNonEmptyAudience() throws {
@@ -563,7 +535,13 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
 @MainActor
 @Test func setFrozenAndSendChiefMessageWorkViaCoreApiReadyWithoutFunnel() async throws {
   let port = 29406
-  MockOutboundCore.install(port: port) { method, path, _ in
+  MockOutboundCore.install(port: port) { method, path, body in
+    if method == "GET" && path == "/api/sessions" {
+      return (200, ["sessions": [SessionFixtures.chief]])
+    }
+    if method == "GET" && path == "/api/sessions/chief" {
+      return (200, ["session": SessionFixtures.chief, "results": [], "related": [], "messages": []])
+    }
     if method == "GET" && path == "/api/funnel" {
       return (404, ["error": "funnel removed"])
     }
@@ -571,13 +549,10 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
       return (200, ["ok": true])
     }
     if method == "POST" && path == "/api/stop" {
-      return (200, ["ok": true])
+      return (200, ["owner": "fixture", "stopped": true, "on": true, "updatedAt": 2])
     }
-    if method == "POST" && path == "/api/chief/ask" {
-      return (200, [
-        "answer": "当前有 1 项待处理事项，已按 Core 实查汇总。",
-        "citations": ["desk/summary"],
-      ])
+    if method == "POST" && path == "/api/chief/ask", let id = body?["requestId"] as? String {
+      return (200, SessionFixtures.chiefAnswer("当前有 1 项待处理事项，已按 Core 实查汇总。", requestID: id))
     }
     if method == "GET" && path == "/api/desk" {
       return (200, ["pending_me": [], "waiting_other": [], "brief": [], "suppressed_count": 0])
@@ -585,14 +560,23 @@ private func makeMockDeskStore(port: Int) throws -> DeskStore {
     return (404, ["error": "not found"])
   }
 
-  let desk = try makeMockDeskStore(port: port)
+  let context = try SessionFixtures.context(port: port, using: MockOutboundCore.self)
+  await context.refresh()
+  let chief = try #require(context.navigation.current)
+  let input = context.navigation.chiefDraft(context, session: chief)
+  let desk = context.desk
   let stopped = await desk.syncFrozenState(true)
   #expect(stopped == true)
   #expect(desk.coreApiReady == true)
   #expect(desk.frozen == true)
 
-  await desk.sendChiefMessage("总结当前待办")
-  #expect(desk.overlay.chiefMessages.last?.text.contains("当前有 1 项待处理事项") == true)
+  try #require(desk.sendChiefMessage("总结当前待办", input: input, in: context))
+  try await SessionFixtures.waitUntil { !input.thinking }
+  #expect(input.messages.map(\.own) == [true, false])
+  #expect(input.messages.last?.text == "当前有 1 项待处理事项，已按 Core 实查汇总。")
+  #expect(input.messages.last?.ref == "desk/summary")
+  #expect(input.loadFailure == nil && desk.chiefOfflineError == nil)
+  #expect(desk.frozen)
 
   let calls = MockOutboundCore.calls(port: port)
   #expect(calls.contains { $0.method == "POST" && $0.path == "/api/stop" && ($0.bodyJSON?["stopped"] as? Bool) == true })

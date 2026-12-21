@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import {
   type Change,
@@ -355,6 +356,45 @@ interface GiteaPullEventPayload {
   updatedAt: string
 }
 
+const pullLimit = 50
+const revision = z.object({ ref: z.string().nullish(), sha: z.string().nullish() })
+const pullPage = z.array(z.object({
+  number: z.number().int().positive(), title: z.string().nullish(), state: z.string(), merged: z.boolean().optional(),
+  merged_at: z.string().nullish(), updated_at: z.string().nullish(), created_at: z.string().nullish(),
+  user: z.object({ login: z.string().nullish() }).nullish(), merge_commit_sha: z.string().nullish(),
+  head: revision.nullish(), base: revision.nullish(), html_url: z.string().nullish(),
+})).max(pullLimit)
+
+interface PullScan {
+  from: string
+  until: string
+  page: number
+  token: string
+  seen: Set<number>
+}
+
+/** Never send the authorization header to a URL supplied by the server. */
+function pullContinuation(headers: Headers, endpoint: string, scan: PullScan, count: number) {
+  const link = headers.get('link')
+  const next = link?.split(',').find(value => /\brel\s*=\s*"?next\b/iu.test(value))
+  const total = headers.get('x-total-count')
+  if (total !== null && !/^\d+$/u.test(total)) return 'incomplete'
+  if (next) {
+    const target = /<([^>]+)>/u.exec(next)?.[1]
+    if (!target || !URL.canParse(target, endpoint)) return 'incomplete'
+    const url = new URL(target, endpoint)
+    if (url.origin + url.pathname !== endpoint || url.username || url.password ||
+        url.searchParams.get('page') !== String(scan.page + 1)) return 'incomplete'
+    return count ? 'more' : 'incomplete'
+  }
+  if (total !== null) {
+    if (scan.seen.size >= Number(total)) return 'done'
+    return count ? 'more' : 'incomplete'
+  }
+  // Servers may clamp the page size without reporting a total. Only an empty page establishes the end.
+  return link || !count ? 'done' : 'more'
+}
+
 export function createGiteaPullsConnector(options: GiteaPullsConnectorOptions): UserSessionConnector {
   const url = new URL(options.origin)
   if (
@@ -367,6 +407,8 @@ export function createGiteaPullsConnector(options: GiteaPullsConnectorOptions): 
     throw new Error('Invalid repository')
   }
   const fetchFn = options.fetchImpl ?? fetch
+  const endpoint = `${url.origin}/api/v1/repos/${options.repo}/pulls`
+  let continuation: PullScan | undefined
   const pollIntervalMs = Math.max(250, Math.floor(options.pollIntervalMs ?? 2_000))
   const streamRef = formatRef({
     platform: 'gitea',
@@ -419,9 +461,16 @@ export function createGiteaPullsConnector(options: GiteaPullsConnectorOptions): 
     async *watch() {
       // Poll-mode connector uses backfill() via SourceRunner.pollSync().
     },
-    async backfill(_stream: Ref, from: string, until: string) {
+    async backfill(stream: Ref, from: string, until: string, token?: string) {
+      const scan: PullScan | undefined = token === undefined
+        ? { from, until, page: 1, token: '', seen: new Set() } : continuation
+      if (stream !== streamRef || !scan || scan.from !== from || scan.until !== until || (token !== undefined && token !== scan.token)) {
+        throw new Error('Invalid Gitea history continuation')
+      }
+      continuation = undefined
+      const gap = { from, to: until, reason: 'Gitea pull request history incomplete' }
       const authHeader = options.authorization ?? process.env.SUPAMEC_GITEA_AUTHORIZATION
-      const response = await fetchFn(`${url.origin}/api/v1/repos/${options.repo}/pulls?state=all`, {
+      const response = await fetchFn(`${endpoint}?state=all&limit=${pullLimit}&page=${scan.page}`, {
         method: 'GET',
         redirect: 'error',
         signal: AbortSignal.timeout(15000),
@@ -431,18 +480,21 @@ export function createGiteaPullsConnector(options: GiteaPullsConnectorOptions): 
         },
       })
       if (response.status === 404) {
-        return { items: [], gaps: [] }
+        return { items: [], gaps: [gap] }
       }
       if (!response.ok) {
         throw new Error('Gitea pulls feed returned HTTP ' + response.status)
       }
-      const pulls = (await response.json()) as Pull[]
+      const pulls = pullPage.safeParse(await response.json())
+      if (!pulls.success) return { items: [], gaps: [gap] }
       const fromMs = Date.parse(from)
       const untilMs = Date.parse(until)
       const items: Change[] = []
 
-      for (const p of Array.isArray(pulls) ? pulls : []) {
-        if (!p || !Number.isSafeInteger(p.number) || p.number < 1) continue
+      const before = scan.seen.size
+      for (const p of pulls.data) {
+        if (scan.seen.has(p.number)) continue
+        scan.seen.add(p.number)
         const state: 'open' | 'closed' | 'merged' = p.merged
           ? 'merged'
           : p.state === 'open'
@@ -506,7 +558,12 @@ export function createGiteaPullsConnector(options: GiteaPullsConnectorOptions): 
       }
 
       items.sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt))
-      return { items, gaps: [] }
+      const count = scan.seen.size - before
+      const result = pullContinuation(response.headers, endpoint, scan, count)
+      const gaps = result === 'incomplete' || count !== pulls.data.length ? [gap] : []
+      if (result !== 'more') return { items, gaps }
+      continuation = { ...scan, page: scan.page + 1, token: randomUUID() }
+      return { items, gaps, next: continuation.token }
     },
     projectPerception(change: Readonly<Change>): SourcePerception | null {
       const firstBlock = change.content?.blocks?.[0]

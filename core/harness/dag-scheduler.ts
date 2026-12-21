@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import { validateTaskVerificationGrounding } from '../contract/validate.ts'
 import { extractCanonicalRuntimeId, isExternalCliRuntime, type SharedTask } from './schema.ts'
-import type { SharedTaskWithVerification, UpdateTaskWithVerificationResult } from './store/sessions-and-tasks.ts'
+import {
+  isReceiptIndependentAndPassing,
+  isTaskDependencySatisfied,
+  type SharedTaskWithVerification,
+  type UpdateTaskWithVerificationResult,
+} from './store/sessions-and-tasks.ts'
 import type { HarnessStore } from './store.ts'
 import { HarnessPolicyError, type HarnessCoreState } from './types.ts'
 import type { MailboxRunnerBridge, MailboxRouter } from './mailbox.ts'
@@ -13,6 +18,7 @@ import {
   type AutonomousVerificationResult,
 } from './dag-auto-verifier.ts'
 import { isSessionBlockedByUnmetFinishContract } from './finish-contract.ts'
+import { findHelperSpec, listHelperSpecs } from './helper-spec.ts'
 
 export type { AutonomousVerificationInput, AutonomousVerificationResult }
 
@@ -48,16 +54,6 @@ export interface VerificationOutboundLockStore {
   revertToDraft(owner: string, key: string, reason: string, nowMs: number): unknown
 }
 
-function isReceiptIndependentAndPassing(task: SharedTaskWithVerification): boolean {
-  const rec = task.verificationReceipt
-  if (!rec || rec.passed !== true) return false
-  if (typeof rec.verifierSessionId !== 'string' || !rec.verifierSessionId.trim()) return false
-  if (typeof rec.groundingScore === 'number' && rec.groundingScore < 0.5) return false
-  const claimedBy = task.claimedBySessionId?.trim() || ''
-  if (!claimedBy || rec.verifierSessionId.trim() === claimedBy) return false
-  return true
-}
-
 export function precreateGenerateVerifyPair(
   scheduler: TaskDagScheduler,
   input: CreateGenerateVerifyPairInput,
@@ -74,6 +70,7 @@ export class TaskDagScheduler {
   constructor(core: HarnessCoreState, mailbox: MailboxRouter) {
     this.core = core
     this.mailbox = mailbox
+    core.onTaskCompleted = this.detectAndWakeUnlockedTasks.bind(this)
   }
 
   bind(deps: { runner?: MailboxRunnerBridge; spawner?: SessionSpawner }): void {
@@ -96,6 +93,9 @@ export class TaskDagScheduler {
     const run = this.core.store.getRun(input.runId)
     if (!run) {
       throw new HarnessPolicyError('not_found', 'I1', `Run not found: ${input.runId}`)
+    }
+    if (input.sessionId !== undefined && this.core.store.getSession(input.sessionId)?.runId !== input.runId) {
+      throw new HarnessPolicyError('not_found', 'I1', 'Task creator not found in run')
     }
     const task = this.core.store.createTask({
       taskId: input.taskId,
@@ -220,6 +220,7 @@ export class TaskDagScheduler {
   }): ReturnType<HarnessStore['claimTask']> {
     const now = this.core.nowMs()
     const res = this.core.store.claimTask({
+      runId: input.runId,
       taskId: input.taskId,
       sessionId: input.sessionId,
       expectedVersion: input.expectedVersion,
@@ -264,15 +265,18 @@ export class TaskDagScheduler {
   }): UpdateTaskWithVerificationResult {
     const now = this.core.nowMs()
     const current = this.core.store.getTask(input.taskId)
+    if (!current || current.runId !== input.runId
+      || (input.sessionId !== undefined && this.core.store.getSession(input.sessionId)?.runId !== input.runId)) {
+      return { updated: false, task: null, reason: 'task_not_found' }
+    }
     if (
-      current &&
       (input.status === 'ready_for_verification' || input.status === 'done') &&
       isSessionBlockedByUnmetFinishContract(this.core, input.sessionId ?? current.claimedBySessionId ?? undefined)
     ) {
       const reason = `Task '${current.taskId}' cannot advance to '${input.status}' until session calls a valid finish(outputSchema) contract`
       return { updated: false, task: current, errorCode: 'verification_required', reason }
     }
-    if (current && current.requiresVerification && input.requiresVerification === false) {
+    if (current.requiresVerification && input.requiresVerification === false) {
       this.core.emitAndRecordEvent({
         runId: input.runId,
         sessionId: input.sessionId ?? null,
@@ -292,14 +296,14 @@ export class TaskDagScheduler {
       }
     }
     if (
-      current
-      && (input.status === 'claimed' || input.status === 'ready_for_verification' || input.status === 'done')
+      (input.status === 'claimed' || input.status === 'ready_for_verification' || input.status === 'done')
       && current.dependsOn.length > 0
     ) {
       for (const depId of current.dependsOn) {
         const dep = this.core.store.getTask(depId)
-        if (!dep || dep.status !== 'done') {
-          const reason = `Task '${current.taskId}' cannot transition to '${input.status}' with unmet dependency '${depId}' (status='${dep?.status ?? 'missing'}')`
+        if (dep?.runId !== input.runId || dep.status !== 'done') {
+          const status = dep?.runId === input.runId ? dep.status : 'missing'
+          const reason = `Task '${current.taskId}' cannot transition to '${input.status}' with unmet dependency '${depId}' (status='${status}')`
           this.core.emitAndRecordEvent({
             runId: input.runId,
             sessionId: input.sessionId ?? null,
@@ -322,7 +326,7 @@ export class TaskDagScheduler {
         }
       }
     }
-    if (input.status === 'ready_for_verification' && current && current.status !== 'claimed') {
+    if (input.status === 'ready_for_verification' && current.status !== 'claimed') {
       const reason = `Task '${current.taskId}' must be claimed before ready_for_verification (got '${current.status}')`
       this.core.emitAndRecordEvent({
         runId: input.runId,
@@ -333,7 +337,7 @@ export class TaskDagScheduler {
       })
       return { updated: false, task: current, errorCode: 'verification_required', reason }
     }
-    if (input.status === 'done' && current) {
+    if (input.status === 'done') {
       const effectiveRequiresVerification = current.requiresVerification || input.requiresVerification === true
       const effectiveReceipt = input.verificationReceipt !== undefined ? input.verificationReceipt : current.verificationReceipt
       if (effectiveRequiresVerification && current.status !== 'ready_for_verification') {
@@ -406,6 +410,8 @@ export class TaskDagScheduler {
       }
     }
     const res = this.core.store.updateTask({
+      runId: input.runId,
+      sessionId: input.sessionId,
       taskId: input.taskId,
       expectedVersion: input.expectedVersion,
       status: input.status,
@@ -437,8 +443,8 @@ export class TaskDagScheduler {
           },
         },
       })
-      if (res.task.status === 'done') {
-        this.detectAndWakeUnlockedTasks(input.runId, res.task, input.sessionId ?? null, now)
+      if (res.task.status === 'done' && current.status !== 'done') {
+        this.detectAndWakeUnlockedTasks(res.task, input.sessionId ?? null, now)
       }
       if (res.task.status === 'done' || res.task.status === 'cancelled') {
         this.core.maybeTransitionRunToWaiting(input.runId, now)
@@ -461,7 +467,7 @@ export class TaskDagScheduler {
   }): UpdateTaskWithVerificationResult {
     const now = this.core.nowMs()
     const current = this.core.store.getTask(input.taskId)
-    if (!current) {
+    if (!current || current.runId !== input.runId || this.core.store.getSession(input.verifierSessionId)?.runId !== input.runId) {
       return { updated: false, task: null, reason: 'task_not_found' }
     }
     if (current.status !== 'ready_for_verification') {
@@ -586,13 +592,13 @@ export class TaskDagScheduler {
   }
 
   private detectAndWakeUnlockedTasks(
-    runId: string,
     completedTask: SharedTask,
     sourceSessionId: string | null,
     nowMs: number,
   ): void {
+    const { runId } = completedTask
     const allTasks = this.core.store.listTasks(runId)
-    const doneIds = new Set(allTasks.filter((t) => t.status === 'done').map((t) => t.taskId))
+    const doneIds = new Set(allTasks.filter(isTaskDependencySatisfied).map(t => t.taskId))
     const newlyUnlocked = allTasks.filter(
       (t) =>
         t.status === 'open' &&
@@ -601,7 +607,13 @@ export class TaskDagScheduler {
     )
     if (newlyUnlocked.length === 0) return
 
+    const run = this.core.store.getRun(runId)
+    if (!run || run.state === 'stopped' || run.outboxFrozen) return
+    const reservations = this.core.store.orchestration.listDispatches({ runId, owner: run.owner, activeOnly: true })
+      .filter(dispatch => dispatch.status === 'pending')
+    const reservedSessions = new Set(reservations.map(dispatch => dispatch.sessionId))
     const runSessions = this.core.store.listSessions({ runId }).filter((s) => s.state !== 'stopped')
+    const specs = listHelperSpecs(this.core.store, run.owner)
     const rootCoord =
       runSessions.find((s) => s.kind === 'chief' || s.kind === 'coordinator' || s.role === 'chief_coordinator' || s.depth === 0) ??
       null
@@ -639,77 +651,36 @@ export class TaskDagScheduler {
       const buildTaskPrompt = (t: SharedTask): string =>
         `Execute unlocked task "${t.title}" (taskId: ${t.taskId}).${t.description ? `\n\nDescription:\n${t.description}` : ''}\n\nUpstream task completed: "${completedTask.title}" (${completedTask.taskId})${completedTask.resultSummary ? ` — ${completedTask.resultSummary}` : ''}`
 
-      // 1. Check if a session was specifically deferred for this task via spawn(mode: 'tasks')
-      const deferredMarker = `[deferred_task:${unlocked.taskId}]`
-      const deferredSession = runSessions.find(
-        (s) =>
-          s.state === 'waiting' &&
-          !this.core.executions.has(s.sessionId) &&
-          (this.core.deferredTaskBySession.get(s.sessionId) === unlocked.taskId ||
-            (typeof s.summary === 'string' && s.summary.includes(deferredMarker))),
-      )
-
-      if (deferredSession && this.runner && canExecute(deferredSession)) {
+      const reservation = reservations.find(dispatch => dispatch.taskId === unlocked.taskId)
+      const target = runSessions.find(s => {
+        if (s.state !== 'waiting' || this.core.executions.has(s.sessionId)) return false
+        if (reservation) return s.sessionId === reservation.sessionId
+        if (s.agentSpecId && !specs.some(spec => spec.specId === s.agentSpecId)) return false
+        return s.role === unlocked.requiredRole && s.kind !== 'chief'
+          && s.sessionId !== sourceSessionId && !reservedSessions.has(s.sessionId)
+      })
+      if (target && this.runner && canExecute(target)) {
         const claimed = this.claimTask({
           runId,
           taskId: unlocked.taskId,
-          sessionId: deferredSession.sessionId,
-          expectedVersion: unlocked.version,
-        })
-        if (claimed.claimed) {
-          this.core.deferredTaskBySession.delete(deferredSession.sessionId)
-          const cleanSummary = deferredSession.summary
-            ? deferredSession.summary.replace(deferredMarker, '').trim()
-            : `Assigned task: ${unlocked.title}`
-          this.core.store.updateSession(
-            deferredSession.sessionId,
-            { summary: cleanSummary || `Assigned task: ${unlocked.title}` },
-            this.core.nowMs(),
-          )
-          const runner = this.runner
-          const prompt = buildTaskPrompt(unlocked)
-          queueMicrotask(() => {
-            void runner.launchSession(deferredSession.sessionId, { prompt }).catch(() => {})
-          })
-          continue
-        }
-      }
-
-      // 2. Check for an available waiting role-matched worker or auto-spawn an enabled matching AgentSpec
-      const roleTarget = unlocked.requiredRole
-        ? runSessions.find(
-            (s) =>
-              s.role === unlocked.requiredRole &&
-              s.state === 'waiting' &&
-              s.kind !== 'chief' &&
-              s.sessionId !== sourceSessionId &&
-              !this.core.deferredTaskBySession.has(s.sessionId) &&
-              !(typeof s.summary === 'string' && s.summary.includes('[deferred_task:')) &&
-              !this.core.executions.has(s.sessionId),
-          )
-        : undefined
-
-      if (roleTarget && this.runner && canExecute(roleTarget)) {
-        const claimed = this.claimTask({
-          runId,
-          taskId: unlocked.taskId,
-          sessionId: roleTarget.sessionId,
+          sessionId: target.sessionId,
           expectedVersion: unlocked.version,
         })
         if (claimed.claimed) {
           const runner = this.runner
           const prompt = buildTaskPrompt(unlocked)
           queueMicrotask(() => {
-            void runner.launchSession(roleTarget.sessionId, { prompt }).catch(() => {})
+            if (this.core.closed) return
+            const latest = this.core.store.getTask(unlocked.taskId)
+            if (latest?.status !== 'claimed' || latest.claimedBySessionId !== target.sessionId) return
+            void runner.launchSession(target.sessionId, { prompt }).catch(() => {})
           })
           continue
         }
       }
 
-      if (!roleTarget && unlocked.requiredRole && this.spawner && this.runner && rootCoord) {
-        const matchingSpec = this.core.store
-          .listAgentSpecs(undefined, { includeDisabled: false })
-          .find((s) => s.specId === unlocked.requiredRole || s.role === unlocked.requiredRole)
+      if (!reservation && !target && unlocked.requiredRole && this.spawner && this.runner && rootCoord) {
+        const matchingSpec = specs.find(s => s.specId === unlocked.requiredRole) ?? findHelperSpec(specs, unlocked.requiredRole)
         if (matchingSpec) {
           const spawner = this.spawner
           const runner = this.runner
@@ -750,10 +721,7 @@ export class TaskDagScheduler {
         }
       }
 
-      const fallbackRoleTarget = unlocked.requiredRole
-        ? runSessions.find((s) => s.role === unlocked.requiredRole && s.state === 'waiting' && s.sessionId !== sourceSessionId)
-        : undefined
-      const wakeTarget = fallbackRoleTarget ?? rootCoord
+      const wakeTarget = target ?? rootCoord
       if (wakeTarget && wakeTarget.sessionId !== sourceSessionId) {
         this.mailbox.enqueueWakeup({
           targetSessionId: wakeTarget.sessionId,

@@ -1,22 +1,9 @@
-import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { parse as parseYaml } from 'yaml'
 import type { ChatModelPort } from '../../ports.ts'
-import { ensurePolicyAndChannelsSchema } from '../../outbound/intents.ts'
 import { matchesAllowedToolPattern } from '../../skills/loader.ts'
-import {
-  runSkillPromotionGate,
-  type SkillEpisodeRunner,
-  type SkillSandboxCheck,
-  type SkillPromotionGateResult,
-  type SkillReplayEpisode,
-} from '../../learning/skill-gate.ts'
-import type { SkillCandidateReplayEpisode } from '../../tools/eval/eval-harness-v3.ts'
 import { isVerifiedTrajectory } from '../signals.ts'
-import { ClaimsStore } from '../claims-store.ts'
+import type { ClaimsStore, LearningSignalRecord } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind } from '../trust.ts'
 import { SKILL_CANDIDATE_MIN_RUNS, type SkillCandidateResult } from './schemas.ts'
@@ -27,29 +14,20 @@ import { refineDistilledCandidatesWithHarness2 } from './harness2-distiller.ts'
 
 export interface SkillEvolutionGatePort {
   isSkillTombstoned(owner: string, slug: string, nowMs?: number): { tombstoned: boolean; tombstonedUntil?: number; ruleId?: string }
-  registerSkillCandidate(opts: {
-    owner: string; slug: string; scopeKey?: string; title: string; description: string
-    candidatePath: string; targetPath: string; skillMarkdown: string; runCount: number
-    episodes?: readonly SkillReplayEpisode[]; runEpisode?: SkillEpisodeRunner; nowMs?: number
-  }): Promise<unknown>
 }
 
 function isSkillTombstonedInStore(
-  db: DatabaseSync | undefined, owner: string, slug: string, nowMs: number, port?: SkillEvolutionGatePort,
+  db: DatabaseSync, owner: string, slug: string, nowMs: number, port?: SkillEvolutionGatePort,
 ): boolean {
-  if (port?.isSkillTombstoned(owner, slug, nowMs).tombstoned) return true
-  if (!db) return false
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evolution_rules'").get()) return false
-    const rows = db.prepare(
-      "SELECT scope_key, payload_json FROM evolution_rules WHERE owner = ? AND source_kind = 'skill_candidate' AND status = 'tombstoned' AND tombstoned_until IS NOT NULL AND tombstoned_until > ?",
-    ).all(owner, Math.trunc(nowMs)) as Array<{ scope_key: string; payload_json: string }>
-    return rows.some((r) => {
-      if (r.scope_key === `skill:${slug}`) return true
-      try { return (JSON.parse(r.payload_json) as { skillSlug?: string }).skillSlug === slug } catch { return false }
-    })
-  } catch { return false }
+  if (port) return port.isSkillTombstoned(owner, slug, nowMs).tombstoned
+  return !!db.prepare(`SELECT 1 FROM evolution_rules
+    WHERE owner=? AND status='tombstoned' AND tombstoned_until>?
+      AND (source_kind='skill_candidate' OR json_type(payload_json,'$.replayGeneration')='text')
+      AND (scope_key=? OR json_extract(payload_json,'$.skillSlug')=?) LIMIT 1`)
+    .get(owner, Math.trunc(nowMs), 'skill:' + slug, slug)
 }
+
+export type SkillDraft = SkillCandidateResult & { skillMarkdown: string }
 
 interface TrajectoryEntry {
   signalId: string
@@ -84,10 +62,10 @@ function formatFailedCallsGuardrails(raw: unknown): string[] {
 
 export interface DistillSkillCandidatesOptions {
   claims: ClaimsStore
+  trajectories?: readonly LearningSignalRecord[]
   owner: string
   brain?: BrainKind
   skillsDir?: string
-  stateDir?: string
   minSatisfiedRuns?: number
   db?: DatabaseSync
   nowMs?: number
@@ -96,12 +74,9 @@ export interface DistillSkillCandidatesOptions {
 
 function buildDistilledSkillCandidates(
   opts: DistillSkillCandidatesOptions & { resolvedSlugBySignalId?: ReadonlyMap<string, string> },
-): SkillCandidateResult[] {
-  const skillsRoot = opts.skillsDir
-    ?? (opts.stateDir ? join(opts.stateDir, 'skills') : join(homedir(), '.mec', 'skills'))
-  const candidatesRoot = join(skillsRoot, 'candidates')
+): SkillDraft[] {
   const minRuns = Math.max(2, opts.minSatisfiedRuns ?? SKILL_CANDIDATE_MIN_RUNS)
-  const signals = opts.claims.queryLearningSignals({
+  const signals = opts.trajectories ?? opts.claims.queryLearningSignals({
     owner: opts.owner,
     ...(opts.brain ? { brain: opts.brain } : {}),
     kind: 'harness_trajectory',
@@ -160,12 +135,11 @@ function buildDistilledSkillCandidates(
     grouped.set(slug, list)
   }
 
-  const results: SkillCandidateResult[] = []
+  const results: SkillDraft[] = []
   const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString()
 
   for (const [slug, runs] of grouped.entries()) {
     if (runs.length < minRuns) continue
-    if (isSkillTombstonedInStore(opts.db, opts.owner, slug, opts.nowMs ?? Date.now(), opts.evolutionService)) continue
     const primary = runs[0]!
     const hasPrivate = runs.some(r => r.brain === 'private')
     const brain: BrainKind = hasPrivate ? 'private' : 'work'
@@ -182,15 +156,11 @@ function buildDistilledSkillCandidates(
     }
     const guardrails = [...new Set(runs.flatMap(r => r.guardrails))]
     const mergedTools = [...new Set(runs.flatMap(r => r.toolsUsed))]
-    const skillDir = join(candidatesRoot, slug)
-    const skillPath = join(skillDir, 'SKILL.md')
-    mkdirSync(skillDir, { recursive: true })
-
     const content = [
       '---',
       `name: ${slug}`,
-      `description: ${primary.description.replace(/\r?\n/g, ' ')}`,
-      ...(mergedTools.length > 0 ? [`allowed-tools: ${mergedTools.join(' ')}`] : []),
+      `description: ${JSON.stringify(primary.description)}`,
+      ...(mergedTools.length > 0 ? [`allowed-tools: ${JSON.stringify(mergedTools.join(' '))}`] : []),
       'status: candidate',
       `brain: ${brain}`,
       `source_runs: ${runs.length}`,
@@ -215,41 +185,10 @@ function buildDistilledSkillCandidates(
       '',
     ].join('\n')
 
-    writeFileSync(skillPath, content, 'utf8')
-    if (opts.db) {
-      try {
-        ensurePolicyAndChannelsSchema(opts.db)
-        const scopeKey = `skill:${slug}`
-        const existingProp = opts.db.prepare(`
-          SELECT 1 FROM learning_proposals
-          WHERE owner = ? AND kind = 'skill_promote' AND scope_key = ? AND status IN ('open', 'accepted', 'dismissed')
-        `).get(opts.owner, scopeKey)
-        if (!existingProp) {
-          opts.db.prepare(`
-            INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
-            VALUES (?, ?, 'skill_promote', ?, ?, 'open', ?, NULL)
-          `).run(
-            `prop_${randomUUID()}`,
-            opts.owner,
-            scopeKey,
-            JSON.stringify({
-              slug,
-              title: primary.title,
-              candidatePath: skillPath,
-              targetPath: join(skillsRoot, slug, 'SKILL.md'),
-              runCount: runs.length,
-              brain,
-            }),
-            opts.nowMs ?? Date.now(),
-          )
-        }
-      } catch {
-        // learning_proposals optional
-      }
-    }
     results.push({
       slug,
-      filePath: skillPath,
+      state: 'proposed',
+      skillMarkdown: content,
       runCount: runs.length,
       brain,
       title: primary.title,
@@ -260,14 +199,23 @@ function buildDistilledSkillCandidates(
   return results
 }
 
-/**
- * Distills draft `SKILL.md` candidates into `<skillsDir>/candidates/<slug>/SKILL.md`
- * (default `<stateDir>/skills/candidates/<slug>/SKILL.md` or `~/.mec/skills/candidates/<slug>/SKILL.md`)
- * whenever `learning_signals` (`harness_trajectory`) shows `>= 2` verifier-confirmed multi-step runs
- * clustered by semantic `patternSlug` (never by random UUID `runId`).
- */
+// Trajectory prose can inform the dream summary. Only recorded decisions have a machine replay.
+function summarizeDrafts(opts: DistillSkillCandidatesOptions, drafts: readonly SkillDraft[]): SkillCandidateResult[] {
+  const { db, owner } = opts
+  if (!db) return []
+  const now = opts.nowMs ?? Date.now()
+  const results: SkillCandidateResult[] = []
+  for (const draft of drafts) {
+    const { skillMarkdown, ...summary } = draft
+    if (skillMarkdown.length > 48_000 || draft.brain === 'work' && detectL4OrSecretLeak(skillMarkdown).leaked ||
+        isSkillTombstonedInStore(db, owner, draft.slug, now, opts.evolutionService)) continue
+    results.push(summary)
+  }
+  return results
+}
+
 export function distillSkillCandidates(opts: DistillSkillCandidatesOptions): SkillCandidateResult[] {
-  return buildDistilledSkillCandidates(opts)
+  return summarizeDrafts(opts, buildDistilledSkillCandidates(opts))
 }
 
 export interface SkillToolRegistryLike {
@@ -277,22 +225,16 @@ export interface SkillToolRegistryLike {
 export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOptions & {
   triageModel?: ChatModelPort
   toolRegistry?: SkillToolRegistryLike
-  autoPromoteReadOnly?: boolean
-  probationOnly?: boolean
   enableHarness2Compose?: boolean
   harness2ProbeCount?: number
   agentSpecTarget?: { role: string; systemPrompt: string }
-  scopeKey?: string
-  /** Recorded tasks the candidate is replayed against, and the host runner that replays them. */
-  episodes?: readonly SkillReplayEpisode[]
-  runEpisode?: SkillEpisodeRunner
 }): Promise<SkillCandidateResult[]> {
-  let candidates: SkillCandidateResult[]
+  let candidates: SkillDraft[]
   let resolvedSlugBySignalId: Map<string, string> | undefined
   if (!opts.triageModel) {
     candidates = buildDistilledSkillCandidates(opts)
   } else {
-    const signals = opts.claims.queryLearningSignals({
+    const signals = opts.trajectories ?? opts.claims.queryLearningSignals({
       owner: opts.owner,
       ...(opts.brain ? { brain: opts.brain } : {}),
       kind: 'harness_trajectory',
@@ -324,10 +266,9 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
   if (opts.enableHarness2Compose) {
     const refined = await refineDistilledCandidatesWithHarness2({
       claims: opts.claims,
+      trajectories: opts.trajectories,
       owner: opts.owner,
       brain: opts.brain,
-      skillsDir: opts.skillsDir,
-      stateDir: opts.stateDir,
       minRuns: opts.minSatisfiedRuns,
       db: opts.db,
       nowMs: opts.nowMs,
@@ -336,60 +277,13 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
       evolutionService: opts.evolutionService,
       resolvedSlugBySignalId,
       existingCandidates: candidates,
-      ...(opts.episodes ? { episodesOverride: opts.episodes as readonly SkillCandidateReplayEpisode[] } : {}),
       probeCount: opts.harness2ProbeCount,
       agentSpecTarget: opts.agentSpecTarget,
     })
     candidates = refined.candidates
   }
 
-  if (opts.evolutionService || opts.probationOnly) {
-    const skillsRoot = opts.skillsDir ?? (opts.stateDir ? join(opts.stateDir, 'skills') : join(homedir(), '.mec', 'skills'))
-    for (const cand of candidates) {
-      if (!existsSync(cand.filePath)) continue
-      const raw = readFileSync(cand.filePath, 'utf8')
-      if (!validateDistilledSkillTools(raw, SKILL_DISTILL_TOOL_ALLOWLIST, opts.toolRegistry).allowed) continue
-      if (opts.evolutionService) {
-        await opts.evolutionService.registerSkillCandidate({
-          owner: opts.owner, slug: cand.slug, scopeKey: opts.scopeKey ?? `skill:${cand.slug}`,
-          title: cand.title, description: `Distilled workflow /${cand.slug} (${cand.runCount} runs)`,
-          candidatePath: cand.filePath, targetPath: join(skillsRoot, cand.slug, 'SKILL.md'),
-          skillMarkdown: raw, runCount: cand.runCount,
-          ...(opts.episodes ? { episodes: opts.episodes } : {}),
-          ...(opts.runEpisode ? { runEpisode: opts.runEpisode } : {}),
-          nowMs: opts.nowMs,
-        })
-      }
-    }
-    return candidates
-  }
-
-  if (opts.autoPromoteReadOnly !== false) {
-    const skillsRoot = opts.skillsDir
-      ?? (opts.stateDir ? join(opts.stateDir, 'skills') : join(homedir(), '.mec', 'skills'))
-    for (const cand of candidates) {
-      if (!existsSync(cand.filePath)) continue
-      const raw = readFileSync(cand.filePath, 'utf8')
-      if (!isReadOnlyDistilledSkill(raw, opts.toolRegistry)) {
-        // Contains write/draft/orchestration tools -> remains 'open' in learning_proposals for 1-click owner approval
-        continue
-      }
-      await promoteSkillCandidateWithGate({
-        db: opts.db,
-        owner: opts.owner,
-        slug: cand.slug,
-        brain: cand.brain,
-        candidatePath: cand.filePath,
-        targetPath: join(skillsRoot, cand.slug, 'SKILL.md'),
-        toolRegistry: opts.toolRegistry,
-        ...(opts.episodes ? { episodes: opts.episodes } : {}),
-        ...(opts.runEpisode ? { runEpisode: opts.runEpisode } : {}),
-        nowMs: opts.nowMs,
-      })
-    }
-  }
-
-  return candidates
+  return summarizeDrafts(opts, candidates)
 }
 
 export const SKILL_DISTILL_READONLY_TOOL_PATTERNS: readonly string[] = [
@@ -510,161 +404,4 @@ export function validateDistilledSkillTools(
     disallowedTools: uniqueDisallowed,
     ...(uniqueDisallowed.length > 0 ? { reason: `Disallowed tools or unsafe directives: ${uniqueDisallowed.join(', ')}` } : {}),
   }
-}
-
-export function isReadOnlyDistilledSkill(
-  rawSkillContent: string,
-  toolRegistry?: SkillToolRegistryLike,
-): boolean {
-  const check = validateDistilledSkillTools(rawSkillContent, SKILL_DISTILL_TOOL_ALLOWLIST, toolRegistry)
-  if (!check.allowed || check.declaredTools.length === 0) return false
-  const registryMap = new Map<string, boolean>()
-  if (toolRegistry) {
-    for (const t of toolRegistry.list()) registryMap.set(t.name, t.readOnly)
-  }
-  return check.declaredTools.every((tool) => {
-    const parenIdx = tool.indexOf('(')
-    const base = parenIdx >= 0 ? tool.slice(0, parenIdx).trim() : tool
-    const fromReg = registryMap.get(base)
-    if (fromReg !== undefined) return fromReg === true
-    return SKILL_DISTILL_READONLY_TOOL_PATTERNS.some((pat) => matchesAllowedToolPattern(base, pat))
-  })
-}
-
-export interface PromoteSkillCandidateGateResult {
-  promoted: boolean
-  status: 'promoted' | 'rejected_tool_allowlist' | 'rejected_by_eval_gate' | 'rejected_tombstoned'
-  disallowedTools?: string[]
-  replayGate?: SkillPromotionGateResult
-  targetPath?: string
-  reason: string
-}
-
-function recordSkillGateDecision(params: {
-  db?: DatabaseSync
-  owner: string
-  slug: string
-  sqliteStatus: 'accepted' | 'dismissed'
-  gateStatus: PromoteSkillCandidateGateResult['status']
-  candidatePath: string
-  targetPath: string
-  reason: string
-  disallowedTools?: string[]
-  replayGate?: SkillPromotionGateResult
-  nowMs: number
-}): void {
-  if (!params.db) return
-  try {
-    ensurePolicyAndChannelsSchema(params.db)
-    const scopeKey = `skill:${params.slug}`
-    const payload = JSON.stringify({
-      slug: params.slug,
-      candidatePath: params.candidatePath,
-      targetPath: params.targetPath,
-      gateStatus: params.gateStatus,
-      reason: params.reason,
-      ...(params.disallowedTools ? { disallowedTools: params.disallowedTools } : {}),
-      ...(params.replayGate ? { replayGate: params.replayGate } : {}),
-    })
-    const existing = params.db.prepare(`
-      SELECT proposal_id FROM learning_proposals
-      WHERE owner = ? AND kind = 'skill_promote' AND scope_key = ?
-      ORDER BY created_at DESC LIMIT 1
-    `).get(params.owner, scopeKey) as { proposal_id?: string } | undefined
-    if (existing?.proposal_id) {
-      params.db.prepare(`
-        UPDATE learning_proposals
-        SET status = ?, payload_json = ?, resolved_at = ?
-        WHERE proposal_id = ?
-      `).run(params.sqliteStatus, payload, params.nowMs, existing.proposal_id)
-    } else {
-      params.db.prepare(`
-        INSERT INTO learning_proposals(proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
-        VALUES (?, ?, 'skill_promote', ?, ?, ?, ?, ?)
-      `).run(`prop_${randomUUID()}`, params.owner, scopeKey, payload, params.sqliteStatus, params.nowMs, params.nowMs)
-    }
-  } catch { /* learning_proposals optional */ }
-}
-
-export async function promoteSkillCandidateWithGate(opts: {
-  db?: DatabaseSync
-  owner: string
-  slug: string
-  brain?: BrainKind
-  candidatePath: string
-  targetPath: string
-  /** Recorded tasks to replay the candidate against. */
-  episodes?: readonly SkillReplayEpisode[]
-  /** Replays one recorded task with and without the candidate and returns host evidence. */
-  runEpisode?: SkillEpisodeRunner
-  sandboxProbe?: () => Promise<SkillSandboxCheck> | SkillSandboxCheck
-  /**
-   * `automatic` is the learner's own path and must clear the replay gate. `owner_confirmed`
-   * is an explicit owner action, which still passes the tool allowlist and sandbox probe but
-   * does not pretend to carry replay evidence.
-   */
-  trigger?: 'automatic' | 'owner_confirmed'
-  allowlist?: readonly string[]
-  toolRegistry?: SkillToolRegistryLike
-  evolutionService?: SkillEvolutionGatePort
-  nowMs?: number
-}): Promise<PromoteSkillCandidateGateResult> {
-  const nowMs = opts.nowMs ?? Date.now()
-  if (!existsSync(opts.candidatePath)) {
-    throw new Error(`Candidate skill file not found: ${opts.candidatePath}`)
-  }
-  if (isSkillTombstonedInStore(opts.db, opts.owner, opts.slug, nowMs, opts.evolutionService)) {
-    return { promoted: false, status: 'rejected_tombstoned', reason: `Skill '${opts.slug}' is tombstoned (14d cooldown)` }
-  }
-  const content = readFileSync(opts.candidatePath, 'utf8')
-  const toolCheck = validateDistilledSkillTools(content, opts.allowlist, opts.toolRegistry)
-  if (!toolCheck.allowed) {
-    const reason = toolCheck.reason ?? 'Tool allowlist rejected'
-    recordSkillGateDecision({
-      db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'dismissed',
-      gateStatus: 'rejected_tool_allowlist', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
-      reason, disallowedTools: toolCheck.disallowedTools, nowMs,
-    })
-    return { promoted: false, status: 'rejected_tool_allowlist', disallowedTools: toolCheck.disallowedTools, reason }
-  }
-
-  const ownerConfirmed = opts.trigger === 'owner_confirmed'
-  const replayGate = ownerConfirmed && !opts.runEpisode
-    ? undefined
-    : await runSkillPromotionGate({
-      slug: opts.slug,
-      episodes: opts.episodes ?? [],
-      ...(opts.runEpisode ? { runEpisode: opts.runEpisode } : {}),
-      ...(opts.sandboxProbe ? { sandboxProbe: opts.sandboxProbe } : {}),
-    })
-  if (replayGate && !replayGate.passed) {
-    recordSkillGateDecision({
-      db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'dismissed',
-      gateStatus: 'rejected_by_eval_gate', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
-      reason: replayGate.reason, replayGate, nowMs,
-    })
-    return { promoted: false, status: 'rejected_by_eval_gate', replayGate, reason: replayGate.reason }
-  }
-  if (!replayGate && ownerConfirmed && opts.sandboxProbe) {
-    const sandbox = await opts.sandboxProbe()
-    if (!sandbox.passed) {
-      recordSkillGateDecision({
-        db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'dismissed',
-        gateStatus: 'rejected_by_eval_gate', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
-        reason: sandbox.reason, nowMs,
-      })
-      return { promoted: false, status: 'rejected_by_eval_gate', reason: sandbox.reason }
-    }
-  }
-  const reason = replayGate?.reason ?? `owner confirmed /${opts.slug} without replay evidence`
-
-  mkdirSync(dirname(opts.targetPath), { recursive: true })
-  const activeContent = content.replace(/^status:\s*candidate$/mu, 'status: active')
-  writeFileSync(opts.targetPath, activeContent, 'utf8')
-  recordSkillGateDecision({
-    db: opts.db, owner: opts.owner, slug: opts.slug, sqliteStatus: 'accepted',
-    gateStatus: 'promoted', candidatePath: opts.candidatePath, targetPath: opts.targetPath,
-    reason, ...(replayGate ? { replayGate } : {}), nowMs,
-  })
-  return { promoted: true, status: 'promoted', ...(replayGate ? { replayGate } : {}), targetPath: opts.targetPath, reason }
 }

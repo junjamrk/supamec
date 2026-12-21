@@ -1,3 +1,4 @@
+import { sessionMemory } from '../../sessions/memory.ts'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import {
@@ -42,6 +43,7 @@ import {
 } from './extended-tools.ts'
 
 export interface CoreMcpServerOptions {
+  binding?: { sessionId: string; runId: string }
   owner: string
   store: Store
   clock?: Clock
@@ -139,6 +141,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   const sessionCitedTrustTags = new Set<TrustTag>()
 
   const context: ChiefToolContext = {
+    ...options.binding,
     owner: options.owner,
     store: options.store,
     clock: options.clock ?? new SystemClock(),
@@ -189,12 +192,21 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     },
   )
 
-  const staticToolMap = new Map<string, McpShapeTool>(initialTools.map(t => [t.name, t]))
+  function activeTools(): readonly McpShapeTool[] {
+    const tools = isDynamicToolSource() ? resolveTools() : initialTools
+    const { binding, harness } = options
+    if (!binding || !harness) return tools
+    const session = harness.store.getSession(binding.sessionId)
+    const run = harness.store.getRun(binding.runId)
+    if (!session || session.runId !== binding.runId || session.state === 'stopped') return []
+    if (!run || run.owner !== options.owner || run.state === 'stopped' || run.outboxFrozen) return []
+    const allowed = harness.resolveSessionAllowedTools(session, tools.map(tool => tool.name))
+    return tools.filter(tool => allowed.has(tool.name))
+  }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const activeTools = isDynamicToolSource() ? resolveTools() : initialTools
     return {
-      tools: activeTools.map(tool => ({
+      tools: activeTools().map(tool => ({
         name: tool.name,
         description: tool.description,
         inputSchema: toMcpToolSchema(tool),
@@ -207,9 +219,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   })
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const tool = isDynamicToolSource()
-      ? resolveTools().find(t => t.name === request.params.name)
-      : staticToolMap.get(request.params.name)
+    const tool = activeTools().find(t => t.name === request.params.name)
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
     if (toolCeiling && !isSensitivityPermitted(toolCeiling, maxSensCeiling)) {
@@ -301,12 +311,21 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     }
   })
 
+  function resourceDirectory() {
+    if (options.binding) {
+      if (options.allowedTools && !options.allowedTools.some(name => name === '*' || name === 'memory_read')) return
+      if (options.harness && !activeTools().some(tool => tool.name === 'memory_read')) return
+      if (!sessionMemory(context.store.harness, context)) return
+    }
+    return context.memoryRouter?.directory
+  }
+
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
     const resources: Resource[] = []
     const maxSens = context.maxSensitivity ?? 'normal'
     const isOwnerL4 = context.origin === 'owner_local' && maxSens === 'l4'
 
-    const directory = context.memoryRouter?.directory
+    const directory = resourceDirectory()
     const scope = { caller: context.origin === 'owner_local' ? 'owner' : 'external', maxSensitivity: maxSens } as const
     if (directory) {
       for (const slug of directory.listPages('work', scope)) {
@@ -333,6 +352,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     try {
       const runs = harnessStore.listRuns({ owner: context.owner, limit: 25 })
       for (const run of runs) {
+        if (context.runId && context.runId !== run.runId) continue
         resources.push({
           uri: `harness://runs/${run.runId}`,
           name: `run:${run.runId}`,
@@ -352,7 +372,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     const maxSens = context.maxSensitivity ?? 'normal'
 
     if (uri.startsWith('kb://')) {
-      if (!context.memoryRouter?.directory) {
+      const directory = resourceDirectory()
+      if (!directory) {
         throw new McpError(ErrorCode.InvalidRequest, 'DualBrainKB is not configured on this MCP server')
       }
       const match = /^kb:\/\/(work|private)\/(.+)$/u.exec(uri)
@@ -365,7 +386,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       if (brain === 'private' && (caller !== 'owner' || maxSens !== 'l4')) {
         throw new McpError(ErrorCode.InvalidRequest, 'Access to kb://private/... is blocked by sensitivity ceiling')
       }
-      const page = context.memoryRouter.directory.readPage(brain, slug, { caller, maxSensitivity: maxSens })
+      const page = directory.readPage(brain, slug, { caller, maxSensitivity: maxSens })
       if (!page) {
         throw new McpError(ErrorCode.InvalidRequest, `KB page not found: ${uri}`)
       }
@@ -404,7 +425,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       }
       const harnessStore = context.harness?.store ?? context.store.harness
       const run = harnessStore.getRun(runId)
-      if (!run || run.owner !== context.owner) {
+      if (!run || run.owner !== context.owner || (context.runId && context.runId !== runId)) {
         throw new McpError(ErrorCode.InvalidRequest, `Harness run not found: ${runId}`)
       }
       const sessions = harnessStore.listSessions({ runId: run.runId })
@@ -472,7 +493,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   return {
     server,
     get tools(): readonly McpShapeTool[] {
-      return isDynamicToolSource() ? resolveTools() : initialTools
+      return activeTools()
     },
     context,
     notifyCapabilitiesChanged,

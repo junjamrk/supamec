@@ -32,7 +32,7 @@ import { HarnessStore } from '../harness/store.ts'
 import { createApi } from '../api/router.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { VectorlessGBrainStore } from '../knowledge/gbrain-adapter.ts'
+import { PageSearchStore } from '../knowledge/page-search.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../ports.ts'
@@ -999,7 +999,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       t.after(() => store.close())
 
       // Verify vectorless local FTS5 store works with zero kb_vectors table
-      const kbShim = new VectorlessGBrainStore({ brain: 'work', dbPath: join(dir, 'vec-check.sqlite') })
+      const kbShim = new PageSearchStore({ brain: 'work', dbPath: join(dir, 'vec-check.sqlite') })
       t.after(() => kbShim.close())
       assert.equal(kbShim.stats().docCount, 0)
       kbShim.upsert({

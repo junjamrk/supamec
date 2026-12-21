@@ -1,28 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import type { ArtifactPerceptionEvent, ChatPerceptionEvent, EpisodeRecord, RelationKind } from '../types.ts'
-import { type Anchor, anchorsFromRefs, extractAnchorSpans } from './anchors.ts'
+import { type Anchor, anchorsFromRefs, extractAnchors } from './anchors.ts'
 import { ClueIndex } from './clue-index.ts'
 
-/** Explicit relation cues. Anchors inside them relate two clues instead of identifying one. */
-const BLOCKS_CUE = /(?:blocked\s+by|depends\s+on|waiting\s+(?:on|for)|阻塞于|被.{0,6}阻塞|依赖于?|卡在)\s*[:：]?\s*$/iu
-const FOLLOWS_CUE = /(?:follow[-\s]?up\s+(?:to|of|on)|continu(?:es|ation\s+of)|supersedes|replaces|接续|跟进|延续)\s*[:：]?\s*$/iu
-const CUE_WINDOW = 48
-
 export interface RelatedAnchors { identity: Anchor[], blocks: Anchor[], follows: Anchor[] }
-
-/** Splits a text's anchors into identity anchors and those named as a blocker or predecessor. */
-export function classifyAnchors(text: string): RelatedAnchors {
-  const identity = new Set<Anchor>(), blocks = new Set<Anchor>(), follows = new Set<Anchor>()
-  for (const { anchor, index } of extractAnchorSpans(text)) {
-    const before = text.slice(Math.max(0, index - CUE_WINDOW), index)
-    if (BLOCKS_CUE.test(before)) blocks.add(anchor)
-    else if (FOLLOWS_CUE.test(before)) follows.add(anchor)
-    else identity.add(anchor)
-  }
-  for (const a of [...blocks, ...follows]) identity.delete(a)
-  return { identity: [...identity], blocks: [...blocks], follows: [...follows] }
-}
 
 export interface ClueResolution {
   situationId: string
@@ -36,27 +18,40 @@ export interface EpisodeAnchors extends RelatedAnchors {
   threads: Anchor[]
 }
 
-/** Anchors of a buffered sub-thread, taken from full texts (the digest is truncated). */
-export function episodeAnchors(messages: readonly Pick<ChatPerceptionEvent, 'text' | 'threadRootId' | 'replyToEventId'>[]): EpisodeAnchors {
-  const identity = new Set<Anchor>(), blocks = new Set<Anchor>(), follows = new Set<Anchor>(), threads = new Set<Anchor>()
-  for (const m of messages) {
-    const related = classifyAnchors(m.text)
-    related.identity.forEach(a => identity.add(a))
-    related.blocks.forEach(a => blocks.add(a))
-    related.follows.forEach(a => follows.add(a))
-    if (m.threadRootId) threads.add(`thread:${m.threadRootId}`)
-    if (m.replyToEventId) threads.add(`thread:${m.replyToEventId}`)
-  }
-  return { identity: [...identity], blocks: [...blocks], follows: [...follows], threads: [...threads] }
+type AnchorSource = Pick<ChatPerceptionEvent, 'text' | 'threadRootId' | 'replyToEventId' | 'forwardedFromEventId' | 'accountId' | 'cardMeta'> &
+  Partial<Pick<ChatPerceptionEvent, 'streamId'>>
+
+function thread(ref: string, source: Pick<AnchorSource, 'accountId' | 'streamId'>): Anchor {
+  return source.accountId || source.streamId
+    ? `thread:${JSON.stringify([source.accountId, source.streamId, ref])}`
+    : `thread:${ref}`
 }
 
-/** Artifacts declare their refs (URL, `owner/repo#n`, SHAs, thread roots); all are identity anchors. */
+/** Multiple ids in prose may name different things. Only source metadata can declare their relationship. */
+export function episodeAnchors(messages: readonly AnchorSource[]): EpisodeAnchors {
+  const identity = new Set<Anchor>(), threads = new Set<Anchor>()
+  for (const message of messages) {
+    const card = message.cardMeta?.entityKey
+    if (card) identity.add(`thread:entity:${card}`)
+    else {
+      const [anchor, ...others] = extractAnchors(message.text)
+      if (anchor && others.length === 0) identity.add(anchor)
+    }
+    for (const ref of [message.threadRootId, message.replyToEventId, message.forwardedFromEventId]) {
+      if (ref) threads.add(thread(ref, message))
+    }
+  }
+  return { identity: [...identity], blocks: [], follows: [], threads: [...threads] }
+}
+
+/** Artifacts declare their stable ids and references directly. */
 export function artifactAnchors(event: Pick<ArtifactPerceptionEvent, 'artifactKey' | 'explicitRefs'>): EpisodeAnchors {
-  return { identity: anchorsFromRefs([event.artifactKey, ...(event.explicitRefs ?? [])]), blocks: [], follows: [], threads: [] }
+  const refs = anchorsFromRefs([event.artifactKey, ...(event.explicitRefs ?? [])])
+  return { identity: [`thread:entity:${event.artifactKey}`, ...refs], blocks: [], follows: [], threads: [] }
 }
 
 /**
- * Stage 0 of clue resolution: native threads and hard anchors, before any retrieval or model.
+ * Link only source references and hard identifiers.
  * Writes happen only in `commitEpisode`/`recordArtifact`, inside the caller's sync transaction.
  */
 export class ClueLinker {
@@ -83,7 +78,7 @@ export class ClueLinker {
     if (!anchors) return
     for (const other of merge) this.index.union(episode.owner, situationId, other, `shared anchor via ${episode.episodeId}`, episode.endTs)
     const canonical = this.index.find(episode.owner, situationId)
-    const own = [...anchors.identity, ...anchors.threads, ...episode.eventRefs.map(ref => `thread:${ref}` as Anchor)]
+    const own = [...anchors.identity, ...anchors.threads, ...episode.eventRefs.map(ref => thread(ref, episode))]
     this.index.record(episode.owner, `sit:${canonical}`, own, episode.streamId, episode.endTs)
     this.relate(episode, canonical, anchors.blocks, 'BLOCKS')
     this.relate(episode, canonical, anchors.follows, 'FOLLOWS')

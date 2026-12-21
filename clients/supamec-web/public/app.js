@@ -1,30 +1,38 @@
+import { approvalLocation, rankPending } from './data/desk-model.js'
+import { askPrivately } from './data/chief.js'
 import { createRuntimeController } from './runtime-ui.js'
-import { createMeController, renderAssistantAvatarHtml, renderOwnerAvatarHtml } from './me-ui.js'
+import { PICTURES } from './data/pictures.js'
+import { createProfileController, renderAssistantAvatarHtml, renderOwnerAvatarHtml } from './profile-ui.js'
+import { createWorkspace } from './workspace-ui.js'
+import { chiefSetupId, cliIconHtml, icon, setupButton } from './session-view.js'
 import { createThemeEngine, compileThemeVars, isThemeDark, isThemeHighContrast } from './theme-engine.js'
-import { t, tx, isEn, toggleLanguage, onLanguageChange } from './i18n.js'
-import { createDeskApi, confirmRedLinesWithDialog } from './data/desk-api.js'
+import { t, themeText, isEn, toggleLanguage, onLanguageChange } from './i18n.js'
+import { createDeskApi } from './data/desk-api.js'
+import { confirmTaskReply } from './delivery-review.js'
+import { outboundRequest } from './data/outbound.js'
 
 const themeEngine = createThemeEngine()
 
-/** Coding agents are the ACP runtimes registered in Core (`/api/runtimes/probe`), refreshed with the desk. */
-const AGENTS = {}
+const AGENTS = Object.create(null)
 function agentOf(id) {
   return AGENTS[id] || { id: id || 'agent', name: id || 'Agent', role: 'ACP', img: 'supamec' }
+}
+function agentAvatar(id, size) {
+  const ag = agentOf(id)
+  return PICTURES.has(ag.img) ? avatarHtml({ img: ag.img, label: ag.name }, size) : cliIconHtml(ag.preset ?? 'custom', ag.name, size)
 }
 function syncAgents(list) {
   for (const key of Object.keys(AGENTS)) delete AGENTS[key]
   for (const ag of list || []) AGENTS[ag.id] = ag
 }
 
+const veil = document.getElementById('privacy-veil')
 const ui = {
   data: null,
-  identity: 'me',
-  route: 'chief',         // 'chief' (#1 Personal Agent Home) | 'desk' (#2 Ledger & Canvas) | 'room:<id>' | 'agent:<id>'
+  route: 'chief',
   renamingAssistant: false, // false | 'sidebar' | 'header'
   expandedFoldEpId: null,
-  brainDrawerOpen: false,
-  brainDrawerTab: 'memory',
-  deskSub: 'queue',       // 'queue' | 'canvas'
+  deskSub: 'canvas',
   selectedId: null,
   mobileDetail: false,
   queueMode: 'leverage',  // 'leverage' | 'quick' | 'deadline'
@@ -35,34 +43,15 @@ const ui = {
   axis: 'project',        // 'project' | 'person' | 'stage'
   zoom: 1,
   pins: {},
-  privacy: false,
-  chiefUnread: true,
-  selectedIssue: null,
-  roomMessages: {},       // roomId -> items[]
-  roomLoading: {},
-  roomDrafts: loadDrafts(),
+  get privacy() { return veil.open },
+  chiefUnread: false,
   sseLive: false,
   pollTimer: null,
   ruleState: null,        // { originId, proposal, selectedIndices, dryRun, ackIds, busy, error }
-  undoTimer: null,
   undoAction: null,
 }
 
 const $ = (id) => document.getElementById(id)
-
-function loadDrafts() {
-  try {
-    return JSON.parse(localStorage.getItem('supamec.desk.drafts.v1') || '{}')
-  } catch {
-    return {}
-  }
-}
-function saveDraft(roomId, text) {
-  ui.roomDrafts[roomId] = text
-  try {
-    localStorage.setItem('supamec.desk.drafts.v1', JSON.stringify(ui.roomDrafts))
-  } catch { /* ignore storage quota */ }
-}
 
 function esc(str) {
   return String(str ?? '')
@@ -86,6 +75,15 @@ function fmtTime(ms) {
   return new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
+function nextEveningIso() {
+  const clock = ui.data.workspace.chief.eveningTime || '18:30'
+  const [hour, minute] = clock.split(':').map(Number)
+  const date = new Date()
+  date.setHours(hour, minute, 0, 0)
+  if (date.getTime() <= Date.now()) date.setDate(date.getDate() + 1)
+  return date.toISOString()
+}
+
 function tomorrowMorningIso() {
   const d = new Date()
   d.setDate(d.getDate() + 1)
@@ -98,7 +96,8 @@ function tomorrowMorningIso() {
 
 const deskApi = await createDeskApi({
   getData: () => ui.data,
-  confirmRedLines: (hits) => confirmRedLinesWithDialog(hits, isEn()),
+  activeExecution: () => ui.route.startsWith('session:') ? ui.route.slice(8) : undefined,
+  confirmRedLines: (risks, reply) => confirmTaskReply(esc, risks, reply),
 })
 const apiGet = (path) => deskApi.apiGet(path)
 const apiPost = (path, body = {}) => deskApi.apiPost(path, body)
@@ -117,55 +116,93 @@ function assistantAv(size = 36) {
   return renderAssistantAvatarHtml(ui.data?.me?.profile, size, esc)
 }
 function ownerDisplayName() {
-  return tx(ui.data?.me?.profile?.name || t('me_short'))
+  return ui.data?.me?.profile?.name || t('me_short')
 }
 function assistantDisplayName() {
   return ui.data?.me?.profile?.assistantName || 'Mec'
 }
 
 function avatarHtml(opts, size = 40) {
+  if (opts?.cli) return cliIconHtml(opts.cli, opts.label, size)
   if (opts?.img) {
     return `<img src="/assets/${esc(opts.img)}.png" alt="${esc(opts.label || '')}" class="avatar-img" style="width:${size}px;height:${size}px;" />`
   }
   const bg = opts?.color || '#17634e'
-  const ch = (opts?.monogram || opts?.label || '我').slice(0, 1)
-  return `<span class="avatar-mono" style="width:${size}px;height:${size}px;background:${esc(bg)};font-size:${Math.max(12, Math.round(size * 0.42))}px;">${esc(ch)}</span>`
+  const initial = Array.from(opts?.label || t('me_short'))[0]
+  const ch = opts?.monogram || initial
+  // The prototype uses 40% for title initials and 42% for a distinct room mark.
+  const scale = Array.from(ch).length > 1 ? 0.36 : ch === initial ? 0.4 : 0.42
+  return `<span class="avatar-mono" style="width:${size}px;height:${size}px;background:${esc(bg)};font-size:${Math.max(12, Math.round(size * scale))}px;">${esc(ch)}</span>`
 }
 
-function showUndo(text, onCommit, onCancel, seconds = 5) {
-  clearUndo(false)
+function showUndo(text, onCommit, onCancel, seconds = 5, approval = null) {
+  if (ui.undoAction) return setBannerError(t('desk_action_busy'))
+  const action = { approval, onCancel, timer: null }
+  ui.undoAction = action
   $('undo-text').textContent = `${text}（${seconds}s）`
   $('undo-bar').style.width = '100%'
   $('undo-toast').classList.remove('hidden')
-  const start = Date.now()
   const total = seconds * 1000
-  ui.undoAction = { onCommit, onCancel }
-  ui.undoTimer = setInterval(() => {
-    const left = Math.max(0, total - (Date.now() - start))
+  action.remaining = total
+  action.since = ui.privacy || document.hidden ? null : Date.now()
+  action.timer = setInterval(async () => {
+    if (ui.undoAction !== action || !action.timer || action.since === null || document.hidden || ui.privacy) return
+    const left = Math.max(0, action.remaining - (Date.now() - action.since))
     $('undo-bar').style.width = `${(left / total) * 100}%`
     $('undo-text').textContent = `${text}（${Math.ceil(left / 1000)}s）`
     if (left <= 0) {
-      clearInterval(ui.undoTimer); ui.undoTimer = null
+      clearInterval(action.timer)
+      action.timer = null
       $('undo-toast').classList.add('hidden')
-      const fn = ui.undoAction?.onCommit; ui.undoAction = null
-      if (fn) void fn()
+      try { await onCommit() } finally { ui.undoAction = null }
     }
   }, 100)
 }
 
-function clearUndo(runCancel = true) {
-  if (ui.undoTimer) { clearInterval(ui.undoTimer); ui.undoTimer = null }
+function clearUndo() {
+  const action = ui.undoAction
+  if (!action?.timer) return
+  clearInterval(action.timer)
   $('undo-toast').classList.add('hidden')
-  if (runCancel && ui.undoAction?.onCancel) void ui.undoAction.onCancel()
   ui.undoAction = null
+  void action.onCancel?.()
 }
 
+let lastRefresh = 0
+let lastApplied = 0
+const draftEdits = new Map()
+const rewrites = new Map()
+let chiefRequest
 async function refresh() {
+  const request = ++lastRefresh
   try {
     const nextData = await apiGet('/desk/bootstrap')
+    if (request < lastApplied) return
+    lastApplied = request
+    if (ui.data && ui.data.workspace.chief.scope !== nextData.workspace.chief.scope) {
+      draftEdits.clear()
+      rewrites.clear()
+      chiefRequest = null
+      ui.chiefDraft = ''
+      ui.renamingAssistant = false
+      ui.route = 'chief'
+      ui.selectedId = null
+      clearUndo()
+      profileCtrl.closeProfileModal()
+      profileCtrl.closeSettingsModal()
+      rtCtrl.closeModals()
+      rtCtrl.resetClientDrafts()
+      workspace.closeSetup()
+      $('modal-palette').classList.add('hidden')
+      $('palette-input').value = ''
+    }
+    for (const [id, edit] of draftEdits) {
+      if (request > edit.through || !updateDraft(nextData, id, edit.version, edit.text)) draftEdits.delete(id)
+    }
     ui.data = nextData
     syncAgents(nextData.agents)
     setBannerError('')
+    cancelChangedApproval()
     const hasRunning =
       ui.data.episodes.some((e) => e.job?.status === 'running') ||
       (ui.data.runtime?.sessions || []).some((s) => s.status === 'working')
@@ -178,10 +215,19 @@ async function refresh() {
     } else if (!hasRunning && ui.pollTimer) {
       clearInterval(ui.pollTimer); ui.pollTimer = null
     }
-    if (!ui.selectedIssue && ui.data.editions.length) ui.selectedIssue = ui.data.editions[0].id
+    const active = document.activeElement
+    const input = ['custom-draft-box', 'pa-input', 'sess-turn-input', 'rt-draft-cwd', 'rt-draft-prompt'].includes(active?.id) ? active : null
     renderAll()
+    if (input) {
+      const field = $(input.id)
+      if (field && !field.disabled && field.dataset.episode === input.dataset.episode && field.value === input.value) {
+        field.focus({ preventScroll: true })
+        field.setSelectionRange(input.selectionStart, input.selectionEnd)
+      }
+    }
   } catch (err) {
-    setBannerError(`无法连接本机 Core：${err.message}`)
+    if (request !== lastRefresh) return
+    setBannerError(t('session_connection_error', { msg: err.message }))
   }
 }
 
@@ -191,7 +237,7 @@ function connectSse() {
     const dot = $('sse-dot')
     if (dot) {
       dot.classList.toggle('live', ok)
-      dot.title = ok ? 'Core 实时事件已连接' : 'Core 实时事件重连中'
+      dot.title = t(ok ? 'sse_live' : 'sse_reconnecting')
     }
     rtCtrl?.renderDock()
   })
@@ -200,15 +246,32 @@ function connectSse() {
 function applyStaticLocaleDom() {
   document.title = t('app_title_desk')
   const bg = $('boot-greeting-text'); if (bg) bg.textContent = t('boot_greeting')
-  const fb = $('frozen-banner-text'); if (fb) fb.textContent = t('frozen_banner')
-  const uf = $('btn-unfreeze'); if (uf) uf.textContent = t('resume_send')
+  const unknown = ui.data?.meta.stopUnknown
+  $('frozen-banner-text').textContent = t(unknown ? 'pauseUnknown' : 'frozen_banner')
+  $('btn-unfreeze').textContent = t(unknown ? 'macRetry' : 'resume_send')
+  $('btn-unfreeze').disabled = pauseChanging
   const langBtn = $('btn-dock-lang')
   if (langBtn) {
     langBtn.textContent = isEn() ? '中' : 'EN'
     langBtn.title = t('rail_lang_tip')
+    langBtn.setAttribute('aria-label', t('railLanguage'))
   }
-  const thBtn = $('btn-dock-theme'); if (thBtn) thBtn.title = t('rail_theme_tip')
-  const stBtn = $('btn-app-settings'); if (stBtn) stBtn.title = t('rail_settings_tip')
+  $('btn-dock-theme').title = t('rail_theme_tip')
+  $('btn-dock-theme').setAttribute('aria-label', t('railTheme'))
+  $('modal-theme-picker').setAttribute('aria-label', t('railTheme'))
+  $('dock-telemetry').setAttribute('aria-label', t('dockTelemetry'))
+  $('dock-edge-strip').title = t('railShow') + ' (⌘⇧B)'
+  $('dock-edge-strip').setAttribute('aria-label', t('railShow'))
+  const stBtn = $('btn-app-settings')
+  stBtn.title = t('setup_toggle') + ' (⌘,)'
+  stBtn.setAttribute('aria-label', t('setup_toggle'))
+  $('runtime-dock').setAttribute('aria-label', t('session_nav'))
+  $('dispatch-close').textContent = t('session_cancel')
+  $('info-close').textContent = t('session_close')
+  $('rule-title').textContent = t('desk_detail_rule_title')
+  $('rule-close').textContent = t('session_close')
+  $('rules-list-title').textContent = t('desk_detail_rules_title')
+  $('rules-list-close').textContent = t('session_close')
   const dt = $('drawer-title'); if (dt) dt.textContent = t('drawer_context_title')
   const ds = $('drawer-sub'); if (ds) ds.textContent = t('drawer_context_sub')
   const dc = $('drawer-close'); if (dc) dc.textContent = t('btn_close_esc')
@@ -220,51 +283,23 @@ function renderAll() {
   if (!ui.data) return
   $('frozen-banner').classList.toggle('hidden', !ui.data.meta.frozen)
   rtCtrl.renderDock()
-  meCtrl.syncDockMe()
+  profileCtrl.syncDockMe()
   renderSidebar()
   renderStage()
-  renderMecBrainDrawer()
+  workspace.renderSetup()
   drawLivingMecCanvases()
   themeEngine.syncWordmarkImages(themeEngine.getState().isDark)
-}
-
-function renderRail() {
-  const items = [
-    { id: 'me', label: '我', monogram: '我', color: '#17634e' },
-    ...Object.values(AGENTS).map((ag) => ({ id: ag.id, label: ag.name, img: ag.img })),
-  ]
-  $('rail-identities').innerHTML = items.map((it) => {
-    const active = ui.identity === it.id
-    const running = it.id !== 'me' && ui.data.episodes.some((e) => e.job?.agent === it.id && e.job?.status === 'running')
-    return `
-      <button data-ident="${it.id}" class="rail-item">
-        ${active ? '<span class="rail-active-bar"></span>' : ''}
-        <span class="rail-avatar-ring ${active ? 'active' : ''}">
-          ${avatarHtml(it, 42)}
-          ${running ? '<span class="rail-spin-dot"></span>' : ''}
-        </span>
-        <span class="rail-label">${esc(it.label)}</span>
-      </button>
-    `
-  }).join('')
-  document.querySelectorAll('[data-ident]').forEach((b) => {
-    b.onclick = () => {
-      ui.identity = b.dataset.ident
-      ui.route = ui.identity === 'me' ? 'desk' : `agent:${ui.identity}`
-      renderAll()
-    }
-  })
 }
 
 function buildMecPulseLines() {
   const d = ui.data
   if (!d) return [t('boot_greeting')]
-  const saved = Math.max(12, (d.meta?.mergedSaved || 1) + 14)
+  const saved = d.meta.filteredCount ?? d.meta.mergedSaved
   const working = (d.runtime?.sessions || []).find((s) => s.status === 'working' || s.status === 'blocked')
-  const memCnt = d.me?.memorySentences?.length || 6
+  const memCnt = d.me?.memorySentences?.length ?? 0
   return [
     t('pulse_filter', { n: saved }),
-    working ? t('pulse_subagent', { title: tx(working.title) }) : t('pulse_sandbox_ready'),
+    working ? t('pulse_subagent', { title: working.title }) : t('pulse_sandbox_ready'),
     t('pulse_memory', { n: memCnt }),
   ]
 }
@@ -327,92 +362,29 @@ async function commitInlineAssistantRename(rawName) {
     renderAll()
     return
   }
-  await apiPost('/desk/me/identity', { assistantName: next })
+  try { await apiPost('/desk/me/identity', { assistantName: next }) }
+  catch (error) { renderAll(); return setBannerError(error.message) }
   await refresh()
-}
-
-function renderMecBrainDrawer() {
-  document.getElementById('mec-brain-drawer')?.remove()
-  if (!ui.brainDrawerOpen || !ui.data) return
-  const me = ui.data.me
-  const tab = ui.brainDrawerTab || 'memory'
-  const memRows = (me?.memorySentences || []).slice(0, 6)
-  const specs = ui.data.runtime?.specs || []
-  const skills = specs.slice(0, 5).map((sp) => ({ name: sp.name, sourceLabel: sp.defaultRuntime, desc: sp.summary }))
-  const conns = (me?.connectors || []).slice(0, 5)
-
-  const drawer = document.createElement('aside')
-  drawer.id = 'mec-brain-drawer'
-  drawer.className = 'mec-brain-drawer'
-  drawer.innerHTML = `
-    <div style="padding:14px 16px;background:var(--sm-hud-bg);border-bottom:1px solid var(--pc-line);display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <div class="row" style="gap:10px">
-        ${assistantAv(34)}
-        <div>
-          <div style="font-size:14px;font-weight:700">${esc(t('brain_drawer_title', { name: assistantDisplayName() }))}</div>
-          <div class="text-xs muted">${esc(t('brain_drawer_sub'))}</div>
-        </div>
-      </div>
-      <button id="mec-brain-close" class="btn-pill">${esc(t('btn_collapse'))}</button>
-    </div>
-    <div style="padding:9px 16px;border-bottom:1px solid var(--pc-line);display:flex;gap:6px;background:var(--sm-surface-1)">
-      <button data-mbtab="memory" class="${tab === 'memory' ? 'btn-ink-sm' : 'btn-pill'}">${esc(t('tab_memory_cnt', { n: me?.memorySentences?.length || 0 }))}</button>
-      <button data-mbtab="skills" class="${tab === 'skills' ? 'btn-ink-sm' : 'btn-pill'}">${esc(t('tab_skills_cnt', { n: specs.length }))}</button>
-      <button data-mbtab="connectors" class="${tab === 'connectors' ? 'btn-ink-sm' : 'btn-pill'}">${esc(t('tab_conns_cnt', { n: me?.connectors?.length || 0 }))}</button>
-    </div>
-    <div style="flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:10px">
-      ${tab === 'memory' ? `
-        <img src="/assets/dream-cycle.gif" alt="" style="width:100%;border-radius:12px;border:1px solid var(--pc-line)" />
-        ${memRows.map((m) => `
-          <div style="padding:10px 12px;border-radius:12px;background:var(--sm-surface-1);border:1px solid var(--pc-line);font-size:12.5px">
-            <div style="font-weight:600">${esc(tx(m.text))}</div>
-            <div class="text-xs muted" style="margin-top:3px">${esc(tx(m.source))}</div>
-          </div>
-        `).join('')}
-        <button id="mec-open-full-mem" class="btn-ink" style="margin-top:4px">${esc(t('btn_open_full_md'))}</button>
-      ` : tab === 'skills' ? `
-        ${skills.map((sk) => `
-          <div style="padding:11px 12px;border-radius:12px;background:var(--sm-surface-1);border:1px solid var(--pc-line)">
-            <div class="between"><span class="bold text-sm">${esc(tx(sk.name))}</span><span class="badge badge-green">${esc(tx(sk.sourceLabel || '已启用'))}</span></div>
-            <div class="text-xs muted" style="margin-top:4px">${esc(tx(sk.desc))}</div>
-          </div>
-        `).join('')}
-        <button id="mec-open-full-skills" class="btn-pill">${esc(t('btn_open_full_skills'))}</button>
-      ` : `
-        ${conns.map((c) => `
-          <div style="padding:11px 12px;border-radius:12px;background:var(--sm-surface-1);border:1px solid var(--pc-line)">
-            <div class="between"><span class="bold text-sm">${esc(tx(c.name))}</span><span class="badge badge-purple">${esc(tx(c.level))}</span></div>
-            <div class="text-xs muted" style="margin-top:4px">${esc(tx(c.statusText))} · ${esc(tx(c.accountHint))}</div>
-          </div>
-        `).join('')}
-        <button id="mec-open-full-conn" class="btn-pill">${esc(t('btn_open_full_conns'))}</button>
-      `}
-    </div>
-  `
-  document.body.appendChild(drawer)
-  document.getElementById('mec-brain-close').onclick = () => { ui.brainDrawerOpen = false; renderMecBrainDrawer() }
-  drawer.querySelectorAll('[data-mbtab]').forEach((b) => {
-    b.onclick = () => { ui.brainDrawerTab = b.dataset.mbtab; renderMecBrainDrawer() }
-  })
-  document.getElementById('mec-open-full-mem')?.addEventListener('click', () => { ui.brainDrawerOpen = false; renderMecBrainDrawer(); meCtrl.openMeStage('memory') })
-  document.getElementById('mec-open-full-skills')?.addEventListener('click', () => { ui.brainDrawerOpen = false; renderMecBrainDrawer(); ui.route = 'library'; renderAll() })
-  document.getElementById('mec-open-full-conn')?.addEventListener('click', () => { ui.brainDrawerOpen = false; renderMecBrainDrawer(); meCtrl.openMeStage('connectors') })
 }
 
 function renderSidebar() {
   const box = $('sidebar-scroll')
-  const rooms = ui.data.chats?.items ?? []
+  const { chief } = ui.data.workspace
   const pendingCnt = ui.data.episodes.filter((e) => e.status === 'pending').length
   const runningCnt =
     ui.data.episodes.filter((e) => e.job?.status === 'running').length +
     (ui.data.runtime?.sessions || []).filter((s) => s.status === 'working').length
   const blockedCnt = (ui.data.runtime?.sessions || []).filter((s) => s.status === 'blocked' || s.ptyNeedsOtp).length
-  const latestEd = ui.data.editions[0]
   const pulseLines = buildMecPulseLines()
-  const chiefActive = ui.route === 'chief'
+  const chiefActive = ui.route === 'chief' || ui.route === 'briefings'
+  const locale = isEn() ? 'en-US' : 'zh-CN'
+  const next = chief.nextBriefingAt ? new Date(chief.nextBriefingAt) : null
+  const nextTitle = next && t('next_briefing', {
+    stamp: next.toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' }),
+  })
+  const briefingTime = chief.briefingTime || next?.toLocaleTimeString(locale, { timeStyle: 'short', hourCycle: 'h23' }) || ''
 
   box.innerHTML = `
-    <!-- #1 Primary Core Slot: Living Personal Agent Hero Card (Option C) -->
     <div id="mec-hero-card" class="mec-hero-card ${chiefActive ? 'active' : ''}" role="button" tabindex="0">
       ${chiefActive ? '<span class="side-bar"></span>' : ''}
       <div class="mec-hero-sheen"></div>
@@ -434,7 +406,7 @@ function renderSidebar() {
             <span class="mec-live-tag">${esc(ui.chiefUnread ? t('live_new_report') : t('live_badge'))}</span>
           </div>
           <div class="side-sub truncate" style="margin-top:2px">
-            ${latestEd ? esc(t('mec_sub_ready', { tab: tx(latestEd.tab) })) : esc(t('mec_sub_default'))}
+            ${chief.briefingTime ? esc(t('mec_sub_ready', { tab: t('brief_name') })) : esc(t('mec_sub_default'))}
           </div>
         </div>
       </div>
@@ -447,48 +419,25 @@ function renderSidebar() {
       </div>
 
       <div class="mec-hero-shortcuts">
-        <button type="button" class="mec-hero-chip" data-mec-brain="memory">${esc(t('mec_chip_memory'))}</button>
-        <button type="button" class="mec-hero-chip" data-mec-brain="skills">${esc(t('mec_chip_skills'))}</button>
-        <button type="button" class="mec-hero-chip" data-mec-paper>${esc(t('mec_chip_digest'))}</button>
+        <span class="mec-hero-chip sx-hero-chip"><b>${Number(chief.needs)}</b> ${t('need_you')}</span>
+        <span class="mec-hero-chip sx-hero-chip"><b>${Number(chief.suggested)}</b> ${t('suggestions')}</span>
+        <span class="mec-hero-chip sx-hero-chip"${nextTitle ? ` title="${esc(nextTitle)}"` : ''}>${t('brief_name')} ${esc(briefingTime)}</span>
       </div>
     </div>
 
-    <!-- #2 Secondary Slot: 待办 / Tasks (List & Dependency Board) -->
     <button data-route="desk" class="pinned-card mec-desk-secondary-card ${ui.route === 'desk' ? 'active' : ''}">
       ${ui.route === 'desk' ? '<span class="side-bar"></span>' : ''}
-      <span class="icon-circle-purple">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 12h6l2 3h2l2-3h6"/></svg>
-      </span>
+      <span class="icon-circle-purple">${icon('canvas', 18)}</span>
       <div class="side-body">
         <div class="between">
-          <span class="side-title">${esc(t('tasks_title'))}</span>
+          <span class="side-title">${esc(t('clues_tasks'))}</span>
           ${pendingCnt > 0 ? `<span class="count-pill">${pendingCnt}</span>` : `<span class="text-xs bold" style="color:var(--pc-green)">${esc(t('tasks_all_clear'))}</span>`}
         </div>
         <div class="side-sub">${esc(blockedCnt ? t('tasks_sub_blocked', { n: blockedCnt }) : runningCnt ? t('tasks_sub_running', { n: runningCnt }) : t('tasks_sub_default'))}</div>
       </div>
     </button>
 
-    ${rtCtrl.renderSidebarSessionsHtml()}
-
-    <div class="side-section-label">${esc(t('feishu_chats'))}</div>
-    ${rooms.map((r) => {
-      const key = `room:${r.id}`
-      const draft = ui.roomDrafts[r.id]
-      const hasPending = ui.data.episodes.some((e) => e.roomId === r.id && e.status === 'pending')
-      return `
-        <button data-route="${esc(key)}" class="side-row ${ui.route === key ? 'active' : ''}">
-          ${ui.route === key ? '<span class="side-bar"></span>' : ''}
-          ${avatarHtml(roomAvatar(r), 40)}
-          <div class="side-body">
-            <div class="between">
-              <span class="side-title">${esc(tx(r.name))}</span>
-              ${hasPending ? `<span class="dot-purple" title="${esc(t('has_pending_dot'))}"></span>` : ''}
-            </div>
-            <div class="side-sub">${draft ? `<span style="color:var(--pc-agent)">${esc(t('draft_tag'))}</span> ${esc(draft)}` : esc(r.kind === 'group' ? t('feishu_group_ro') : t('feishu_dm_ro'))}</div>
-          </div>
-        </button>
-      `
-    }).join('')}
+    ${workspace.sidebar()}
   `
 
   const heroCard = document.getElementById('mec-hero-card')
@@ -496,8 +445,7 @@ function renderSidebar() {
     const wasAlreadyChief = ui.route === 'chief'
     ui.route = 'chief'
     ui.chiefUnread = false
-    ui.identity = 'me'
-    if (ui.brainDrawerOpen) ui.brainDrawerOpen = false
+    workspace.closeSetup()
     $('source-drawer')?.classList.add('hidden')
     renderAll()
     requestAnimationFrame(() => {
@@ -514,7 +462,7 @@ function renderSidebar() {
   }
   if (heroCard) {
     heroCard.onclick = (e) => {
-      if (e.target.closest('input') || e.target.closest('[data-mec-rename]') || e.target.closest('[data-mec-brain]') || e.target.closest('[data-mec-paper]') || e.target.closest('[data-mec-customize]')) return
+      if (e.target.closest('input') || e.target.closest('[data-mec-rename]') || e.target.closest('[data-mec-customize]')) return
       activateChiefHome()
     }
     heroCard.onkeydown = (e) => {
@@ -528,12 +476,12 @@ function renderSidebar() {
   const brandLogo = document.querySelector('.sidebar-brand .wordmark')
   if (brandLogo) {
     brandLogo.style.cursor = 'pointer'
-    brandLogo.title = `回到 ${assistantDisplayName()} 主舞台`
+    brandLogo.title = t('brand_home', { name: assistantDisplayName() })
     brandLogo.onclick = () => activateChiefHome()
   }
   box.querySelector('[data-mec-customize]')?.addEventListener('click', (e) => {
     e.stopPropagation()
-    meCtrl.openProfileModal('assistant')
+    profileCtrl.openProfileModal('assistant')
   })
   const startSidebarRename = (e) => {
     e.stopPropagation()
@@ -554,43 +502,46 @@ function renderSidebar() {
     }
     sideInp.onblur = () => { if (!canceled) void commitInlineAssistantRename(sideInp.value) }
   }
-  box.querySelectorAll('[data-mec-brain]').forEach((b) => {
-    b.onclick = (e) => {
-      e.stopPropagation()
-      ui.brainDrawerTab = b.dataset.mecBrain
-      ui.brainDrawerOpen = true
-      renderMecBrainDrawer()
-    }
-  })
-  box.querySelector('[data-mec-paper]')?.addEventListener('click', (e) => {
-    e.stopPropagation()
-    if (latestEd) openPaper(latestEd.id)
-    else { ui.route = 'chief'; renderAll() }
-  })
-
-  box.querySelectorAll('[data-route]').forEach((b) => {
-    b.onclick = () => {
-      const target = b.dataset.route
-      if (target === 'library') { ui.route = 'library'; renderAll(); return }
-      ui.route = target
-      if (ui.route === 'chief') ui.chiefUnread = false
-      ui.identity = ui.route.startsWith('agent:') ? ui.route.slice(6) : 'me'
-      if (ui.route.startsWith('room:')) void ensureRoomMessages(ui.route.slice(5))
-      renderAll()
+  box.querySelectorAll('[data-route]').forEach(button => {
+    button.onclick = () => {
+      const target = button.dataset.route
+      workspace.closeSetup()
+      if (target.startsWith('session:')) rtCtrl.openSessionStage(target.slice(8))
+      else workspace.go(target)
     }
   })
   drawLivingMecCanvases()
 }
 
-function roomAvatar(r) {
-  if (r.kind === 'group') return { img: 'group-launch', label: r.name }
-  if (r.name === '小林') return { monogram: '林', color: '#8f4736' }
-  if (r.name === '小周') return { monogram: '周', color: '#3b5f8a' }
-  return { monogram: r.name.slice(0, 1), color: '#e04f33' }
+let pauseChanging = false
+async function changePause(frozen) {
+  if (pauseChanging) return
+  pauseChanging = true
+  if (frozen) {
+    if (ui.undoAction?.approval) clearUndo()
+    if (ui.route === 'chief' || (ui.route === 'desk' && ui.deskSub === 'queue')) renderStage()
+  }
+  $('btn-unfreeze').disabled = true
+  if ($('btn-stop')) $('btn-stop').disabled = true
+  try {
+    const saved = await apiPost('/desk/outbound/stop', { frozen })
+    if (saved?.stopped !== frozen || saved.on !== frozen) throw Error(t('pauseUnconfirmed'))
+    ui.data.meta.frozen = frozen
+    ui.data.meta.stopUnknown = false
+  } catch {
+    ui.data.meta.frozen = true
+    ui.data.meta.stopUnknown = true
+  } finally {
+    lastApplied = ++lastRefresh
+    pauseChanging = false
+    renderAll()
+  }
+  await refresh()
+  if (ui.data.meta.stopUnknown || ui.data.meta.frozen !== frozen) setBannerError(t('pauseUnconfirmed'))
 }
 
 function stopBtnHtml() {
-  return ui.data.meta.frozen
+  return ui.data.meta.frozen && !ui.data.meta.stopUnknown
     ? `<button id="btn-stop" class="btn-danger"><span class="dot-white"></span>${esc(t('btn_stopped'))}</button>`
     : `<button id="btn-stop" class="btn-pill" title="${esc(t('btn_stop_tip'))}"><span class="dot-red"></span>${esc(t('btn_stop'))}</button>`
 }
@@ -599,46 +550,54 @@ function privacyBtnHtml() {
   return `<button id="btn-privacy" class="btn-icon-circle" title="${esc(t('btn_privacy_tip'))}" aria-label="${esc(t('btn_privacy_tip'))}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>`
 }
 
+function syncUndoVisibility() {
+  const action = ui.undoAction
+  if (!action?.timer) return
+  if (ui.privacy || document.hidden) {
+    if (action.since !== null) action.remaining -= Math.max(0, Date.now() - action.since)
+    action.since = null
+  } else if (action.since === null) action.since = Date.now()
+}
+
+function showVeil() {
+  if (ui.privacy) return
+  $('privacy-title').textContent = t('privacy_title')
+  $('privacy-desc').textContent = t('privacy_desc')
+  $('btn-privacy-off').textContent = t('privacy_resume')
+  veil.showModal()
+  syncUndoVisibility()
+}
+
 function bindStageChrome() {
   const stopBtn = $('btn-stop')
   if (stopBtn) {
-    stopBtn.onclick = async () => {
-      const next = !ui.data.meta.frozen
-      if (next) clearUndo(true)
-      await apiPost('/desk/outbound/stop', { frozen: next })
-      await refresh()
-    }
+    stopBtn.disabled = pauseChanging
+    stopBtn.onclick = () => changePause(ui.data.meta.stopUnknown || !ui.data.meta.frozen)
   }
   const privBtn = $('btn-privacy')
-  if (privBtn) {
-    privBtn.onclick = () => {
-      ui.privacy = !ui.privacy
-      $('stage-wrap').classList.toggle('privacy-blur', ui.privacy)
-      $('privacy-veil').classList.toggle('hidden', !ui.privacy)
-    }
-  }
+  if (privBtn) privBtn.onclick = showVeil
 }
 
 function renderStage() {
+  cancelChangedApproval()
+  $('source-drawer').classList.add('hidden')
   if (ui.route === 'desk') renderDeskStage()
-  else if (ui.route === 'me') meCtrl.renderMeStage()
   else if (ui.route === 'chief') renderChiefStage()
-  else if (ui.route === 'library') { rtCtrl.renderAgentLibraryStage(); return }
-  else if (ui.route.startsWith('runtime:')) rtCtrl.renderRuntimeStage(ui.route.slice(8))
-  else if (ui.route.startsWith('session:')) rtCtrl.renderSessionStage(ui.route.slice(8))
-  else if (ui.route.startsWith('room:')) renderRoomStage(ui.route.slice(5))
-  else if (ui.route.startsWith('agent:')) renderAgentStage(ui.route.slice(6))
+  else if (ui.route.startsWith('runtime:')) {
+    rtCtrl.renderRuntimeStage(ui.route.slice(8))
+    if (ui.route.startsWith('runtime:')) workspace.assistantResults()
+  } else if (ui.route.startsWith('session:')) rtCtrl.renderSessionStage(ui.route.slice(8))
+  else workspace.renderPage()
   bindStageChrome()
 }
 
-/* ==================== DESK STAGE (Queue + Canvas secondary switch) ==================== */
 function renderDeskStage() {
   const incomplete = ui.data.meta.verificationIncomplete
   const mergedPart = ui.data.meta.mergedSaved > 0 ? t('tasks_merged_part', { n: ui.data.meta.mergedSaved }) : ''
   $('stage-header').innerHTML = `
     <div>
       <div class="row">
-        <h1 class="stage-title">${esc(t('tasks_title'))}</h1>
+        <h1 class="stage-title">${esc(t('clues_tasks'))}</h1>
         <span class="badge ${incomplete ? 'badge-warn' : 'badge-green'}">
           <span class="dot-green" style="${incomplete ? 'background:var(--pc-warn)' : ''}"></span>
           ${esc(incomplete ? t('tasks_sync_partial') : t('tasks_synced_ok'))}
@@ -649,9 +608,9 @@ function renderDeskStage() {
     <div class="row-wrap">
       <div class="pill-switch">
         <button data-sub="queue" class="${ui.deskSub === 'queue' ? 'active' : ''}">${esc(t('sub_list'))}</button>
-        <button data-sub="canvas" class="${ui.deskSub === 'canvas' ? 'active' : ''}">${esc(t('sub_board'))}</button>
+        <button data-sub="canvas" class="${ui.deskSub === 'canvas' ? 'active' : ''}">${esc(t('clues_canvas'))}</button>
       </div>
-      <button id="btn-refresh" class="btn-icon-circle" title="Refresh" aria-label="Refresh">↻</button>
+      <button id="btn-refresh" class="btn-icon-circle" title="${esc(t('computer_refresh'))}" aria-label="${esc(t('computer_refresh'))}">↻</button>
       ${stopBtnHtml()}
       ${privacyBtnHtml()}
     </div>
@@ -665,23 +624,9 @@ function renderDeskStage() {
   else renderDeskCanvas()
 }
 
-function rankPending(list, mode) {
-  const scoreLev = (e) => (e.mergedCount > 1 ? 1 : e.knowledgeRef ? 2 : 3)
-  const scoreQuick = (e) => (e.mergedCount > 1 ? 1 : e.roomId ? 2 : 3)
-  return [...list].sort((a, b) => {
-    if (Boolean(a.staleReason) !== Boolean(b.staleReason)) return a.staleReason ? -1 : 1
-    if (mode === 'deadline') return b.ageHours - a.ageHours
-    const aReady = a.job?.status === 'done' ? 0 : 1
-    const bReady = b.job?.status === 'done' ? 0 : 1
-    if (aReady !== bReady) return aReady - bReady
-    if (mode === 'quick') return scoreQuick(a) - scoreQuick(b)
-    return scoreLev(a) - scoreLev(b)
-  })
-}
-
 function describeIntel(ep, allPending, mode) {
   const en = isEn()
-  const person = tx(ep.person)
+  const person = ep.person
   if (ep.staleReason) {
     return {
       signal: en ? 'Paused · New update' : '新消息已暂停',
@@ -702,11 +647,13 @@ function describeIntel(ep, allPending, mode) {
     }
   }
   if (ep.job?.status === 'done') {
+    const send = approvalControl(ep)
     return {
       signal: en ? 'Draft updated' : '草稿已更新',
       cls: 'badge-green',
-      why: en ? 'Draft updated with latest findings; ready to send' : '草稿已填入最新核对结果，确认后即可发送',
-      qLabel: ui.data.meta.frozen ? (en ? 'Paused' : '已暂停') : (en ? 'Confirm & Send' : '确认发送'),
+      why: send.disabled ? t('desk_action_review') : (en ? 'Draft updated with latest findings; ready to send' : '草稿已填入最新核对结果，确认后即可发送'),
+      qLabel: send.label,
+      disabled: send.disabled,
       qAct: 'approve',
     }
   }
@@ -746,10 +693,10 @@ function buildStrategy(pending) {
   }
   const stale = pending.find((e) => e.staleReason)
   const running = pending.filter((e) => e.job?.status === 'running')
-  const ready = pending.filter((e) => e.job?.status === 'done')
+  const ready = pending.filter((e) => e.job?.status === 'done' && !approvalControl(e).disabled)
   const batch = pending.filter((e) => !e.job && e.suggestedAgent).slice(0, 3)
   if (stale) {
-    const sTitle = tx(stale.title).split('·').pop()?.trim()
+    const sTitle = stale.title.split('·').pop()?.trim()
     return {
       headline: en ? `Re-run first: ${sTitle}` : `先更新草稿：${sTitle}`,
       body: en ? 'A new message arrived — previous draft was paused and moved to the top.' : '刚收到对方的新消息，已暂停旧草稿并将其排到第一位。',
@@ -759,7 +706,7 @@ function buildStrategy(pending) {
   if (running.length) {
     const names = [...new Set(running.map((e) => agentOf(e.job.agent).name))].join(en ? ', ' : '、')
     const other = pending.find((e) => e.job?.status !== 'running')
-    const oTitle = other ? tx(other.title).split('·').pop()?.trim() : ''
+    const oTitle = other ? other.title.split('·').pop()?.trim() : ''
     return {
       headline: en ? `${names} working in background` : `${names} 正在后台准备`,
       body: other ? (en ? `Meanwhile, you can review "${oTitle}".` : `等待期间，可以先处理「${oTitle}」。`) : (en ? 'Results will update the reply draft automatically.' : '完成后会自动填入回复草稿。'),
@@ -774,7 +721,7 @@ function buildStrategy(pending) {
     }
   }
   if (ready.length > 0) {
-    const rTitle = tx(ready[0].title).split('·').pop()?.trim()
+    const rTitle = ready[0].title.split('·').pop()?.trim()
     return {
       headline: en ? `${ready.length} ready — review & send` : `${ready.length} 项已就绪，可优先发送`,
       body: en ? `"${rTitle}" has been verified and is ready for your confirmation.` : `「${rTitle}」已完成核对，可直接确认发送。`,
@@ -782,7 +729,7 @@ function buildStrategy(pending) {
     }
   }
   const top = pending[0]
-  const short = tx(top.title).split('·').pop()?.trim() || tx(top.title)
+  const short = top.title.split('·').pop()?.trim() || top.title
   if (ui.queueMode === 'quick') {
     return {
       headline: en ? `Quickest win: ${short}` : `先清最快的一项：${short}`,
@@ -807,6 +754,7 @@ function buildStrategy(pending) {
 }
 
 function renderDeskQueue() {
+  cancelChangedApproval()
   const rawPending = ui.data.episodes.filter((e) => e.status === 'pending')
   const pending = rankPending(rawPending, ui.queueMode)
   const watching = ui.data.episodes.filter((e) => e.status === 'watching')
@@ -831,14 +779,14 @@ function renderDeskQueue() {
             <span class="mono bold muted">${rank}</span>
             <span class="badge ${intel.cls} truncate">${esc(intel.signal)}</span>
           </div>
-          <span class="muted">${esc(tx(ep.person))}</span>
+          <span class="muted">${esc(ep.person)}</span>
         </div>
-        <div class="q-title">${esc(tx(ep.title))}</div>
+        <div class="q-title">${esc(ep.title)}</div>
         <div class="q-why">${esc(intel.why)}</div>
         ${ep.job?.status === 'running' ? '<div class="progress-track"><div class="progress-fill purple-fill pulse-bar"></div></div>' : ''}
         <div class="between">
-          <button data-qact="${intel.qAct}" data-qid="${esc(ep.id)}" data-qagent="${intel.qAgent || ''}" ${intel.qAct === 'approve' && ui.data.meta.frozen ? 'disabled' : ''} class="${intel.qAct === 'approve' ? 'btn-ink-sm' : `btn-chip ${intel.qAct === 'dispatch' ? 'accent' : ''}`}">
-            ${intel.qAct === 'dispatch' && intel.qAgent ? avatarHtml({ img: intel.qAgent }, 15) : ''}
+          <button data-qact="${intel.qAct}" data-qid="${esc(ep.id)}" data-qagent="${esc(intel.qAgent)}" ${intel.disabled ? 'disabled' : ''} class="${intel.qAct === 'approve' ? 'btn-ink-sm' : `btn-chip ${intel.qAct === 'dispatch' ? 'accent' : ''}`}">
+            ${intel.qAct === 'dispatch' && intel.qAgent ? agentAvatar(intel.qAgent, 15) : ''}
             <span>${esc(intel.qLabel)}</span>
           </button>
           <span class="text-xs mono muted">${ep.ageHours}h</span>
@@ -850,10 +798,10 @@ function renderDeskQueue() {
   const compactHtml = (ep) => `
     <button data-ep="${esc(ep.id)}" class="compact-row ${ep.id === ui.selectedId ? 'active' : ''}">
       <div style="min-width:0">
-        <div class="bold truncate">${esc(tx(ep.title))}</div>
-        <div class="muted truncate">${esc(tx(ep.tag))}</div>
+        <div class="bold truncate">${esc(ep.title)}</div>
+        <div class="muted truncate">${esc(ep.tag)}</div>
       </div>
-      <span class="badge ${ep.status === 'done' ? 'badge-green' : 'badge-neutral'}">${esc(tx(ep.stageLabel))}</span>
+      <span class="badge ${ep.status === 'done' ? 'badge-green' : 'badge-neutral'}">${esc(ep.stageLabel)}</span>
     </button>
   `
 
@@ -867,8 +815,8 @@ function renderDeskQueue() {
           </div>
           <span class="mono muted">${esc(isEn() ? `${pending.length} open` : `${pending.length} 项待处理`)}</span>
         </div>
-        <div class="strategy-head">${esc(tx(strat.headline))}</div>
-        <div class="text-xs muted leading">${esc(tx(strat.body))}</div>
+        <div class="strategy-head">${esc(strat.headline)}</div>
+        <div class="text-xs muted leading">${esc(strat.body)}</div>
         ${strat.batch.length >= 2 ? `<button id="btn-batch-prep" class="btn-agent">${esc(isEn() ? `Pre-check ${strat.batch.length} items in parallel` : `一键并行预检 ${strat.batch.length} 项`)}</button>` : ''}
       </div>
 
@@ -886,35 +834,35 @@ function renderDeskQueue() {
       </div>
 
       <div class="shield-card">
-        <button id="t-shield" class="shield-toggle">
-          <span class="row" style="gap:6px;min-width:0"><span class="dot-green"></span><span class="truncate">${esc(isEn() ? `Handled quietly (${shieldedCount})` : `已自动收纳 ${shieldedCount} 项`)}</span></span>
-          <span class="muted">${esc(ui.shieldOpen ? (isEn() ? 'Hide ▾' : '收起 ▾') : (isEn() ? 'View ▸' : '查看 ▸'))}</span>
+        <button id="t-shield" class="shield-toggle" aria-expanded="${ui.shieldOpen}">
+          <span class="row" style="gap:6px;min-width:0"><span class="dot-green"></span><span class="truncate">${esc(t('desk_detail_quiet', { n: shieldedCount }))}</span></span>
+          <span class="muted">${esc(ui.shieldOpen ? `${t('docs_hide')} ▾` : `${t('rtui_view')} ▸`)}</span>
         </button>
         <div class="row-wrap" style="gap:5px">
-          ${ui.data.meta.mergedSaved ? `<span class="badge badge-neutral">${esc(isEn() ? `Grouped ${ui.data.meta.mergedSaved}` : `合并省 ${ui.data.meta.mergedSaved}`)}</span>` : ''}
-          <span class="badge badge-neutral">${esc(isEn() ? `Done ${done.length}` : `已完成 ${done.length}`)}</span>
-          <span class="badge badge-neutral">${esc(isEn() ? `Waiting ${watching.length}` : `等待/推迟 ${watching.length}`)}</span>
+          ${ui.data.meta.mergedSaved ? `<span class="badge badge-neutral">${esc(t('desk_detail_grouped', { n: ui.data.meta.mergedSaved }))}</span>` : ''}
+          <span class="badge badge-neutral">${esc(t('desk_detail_done', { n: done.length }))}</span>
+          <span class="badge badge-neutral">${esc(t('desk_detail_waiting', { n: watching.length }))}</span>
         </div>
         <div class="${ui.shieldOpen ? '' : 'hidden'} stack-sm" style="padding-top:8px;border-top:1px solid var(--pc-line);">
-          ${watching.length ? `<div class="text-xs muted bold">${esc(isEn() ? 'Waiting / Snoozed / Blocked' : '等待对方 / 已推迟 / 等待前置')}</div><div>${watching.map(compactHtml).join('')}</div>` : ''}
-          ${done.length ? `<div class="text-xs muted bold">${esc(isEn() ? 'Completed Today' : '今日已完成')}</div><div>${done.map(compactHtml).join('')}</div>` : ''}
+          ${watching.length ? `<div class="text-xs muted bold">${esc(t('desk_detail_waiting_group'))}</div><div>${watching.map(compactHtml).join('')}</div>` : ''}
+          ${done.length ? `<div class="text-xs muted bold">${esc(t('desk_detail_completed_today'))}</div><div>${done.map(compactHtml).join('')}</div>` : ''}
         </div>
       </div>
 
       ${showTip ? `
         <div class="tip-card">
           <div class="between">
-            <span class="bold" style="color:var(--pc-agent)">${esc(isEn() ? 'Mute Rule Suggestion' : '自动过滤建议')}</span>
-            <button id="btn-dismiss-tip" class="btn-link muted">${esc(isEn() ? 'Dismiss' : '忽略')}</button>
+            <span class="bold" style="color:var(--pc-agent)">${esc(t('desk_detail_rule_tip'))}</span>
+            <button id="btn-dismiss-tip" class="btn-link muted">${esc(t('learning_dismiss'))}</button>
           </div>
-          <div class="muted leading">${esc(isEn() ? `${tx(mergedEp.person)} sent ${mergedEp.mergedCount} similar requests — preview a 7-day mute rule?` : `${mergedEp.person} 有 ${mergedEp.mergedCount} 条同类重复提醒，是否预览 7 天自动过滤效果？`)}</div>
-          <div><button id="btn-tip-run" class="btn-purple">${esc(isEn() ? 'Preview 7-day dry run' : '预览 7 天效果')}</button></div>
+          <div class="muted leading">${esc(mergedEp.person)} ${esc(t('desk_detail_rule_prompt', { n: mergedEp.mergedCount }))}</div>
+          <div><button id="btn-tip-run" class="btn-purple">${esc(t('desk_detail_rule_preview'))}</button></div>
         </div>
       ` : ''}
 
       <div class="between text-xs muted" style="padding:2px 4px;">
-        <span>${esc(isEn() ? 'Mute Rules' : '自动过滤规则')}</span>
-        <button id="btn-manage-rules" class="btn-link">${esc(isEn() ? `${ui.data.rules.length} rules · Manage` : `${ui.data.rules.length} 条 · 管理`)}</button>
+        <span>${esc(t('desk_detail_rules'))}</span>
+        <button id="btn-manage-rules" class="btn-link">${esc(t('desk_detail_manage_rules', { n: ui.data.rules.length }))}</button>
       </div>
     </aside>
 
@@ -941,13 +889,12 @@ function renderDeskQueue() {
       const ep = ui.data.episodes.find((x) => x.id === qid)
       if (!ep) return
       if (act === 'dispatch') {
-        ui.selectedId = qid
         await apiPost('/desk/jobs/dispatch', { agent: b.dataset.qagent, episodeId: qid, episodeTitle: ep.title })
         await refresh()
       } else if (act === 'agent') {
-        ui.identity = b.dataset.qagent; ui.route = `agent:${b.dataset.qagent}`; renderAll()
+        rtCtrl.openRuntimePanel(b.dataset.qagent)
       } else if (act === 'approve') {
-        ui.selectedId = qid; triggerApprove(ep)
+        triggerApprove(ep)
       } else if (act === 'open') {
         ui.selectedId = qid; ui.mobileDetail = true; renderDeskQueue()
       }
@@ -974,26 +921,26 @@ function renderEpisodeDetail() {
   const ep = ui.data.episodes.find((e) => e.id === ui.selectedId)
   const box = $('detail-inner')
   if (!box) return
-  if (!ep) { box.innerHTML = `<div class="empty-box">${esc(isEn() ? 'No task selected.' : '暂无选中事项。')}</div>`; return }
+  if (!ep) { box.innerHTML = `<div class="empty-box">${esc(t('desk_detail_no_selection'))}</div>`; return }
 
   const primaryMember = ep.members[0]
   const citeMap = {}
   if (ep.draftParts) ep.draftParts.forEach((p) => { if (p.cite) citeMap[p.cite.id] = p.cite })
   const activeCite = ui.activeCite ? citeMap[ui.activeCite] : null
-  const canSend = !ui.data.meta.frozen && !ep.staleReason
+  const send = approvalControl(ep, true)
   const undoAllowed = primaryMember?.undoUntil && Date.parse(primaryMember.undoUntil) > Date.now()
 
   box.innerHTML = `
-    ${window.innerWidth <= 960 ? `<div><button id="btn-back-q" class="btn-pill">${esc(isEn() ? '← Back to list' : '← 返回列表')}</button></div>` : ''}
+    ${window.innerWidth <= 960 ? `<div><button id="btn-back-q" class="btn-pill">${esc(t('desk_detail_back'))}</button></div>` : ''}
 
     <div>
       <div class="row-wrap text-xs">
-        <span class="badge ${ep.status === 'pending' ? 'badge-purple' : ep.status === 'done' ? 'badge-green' : 'badge-neutral'}">${esc(tx(ep.stageLabel))}</span>
-        <span class="muted">${esc(tx(ep.ownerLabel))}</span>
-        ${ep.subBadges.map((s) => `<span class="badge badge-neutral">${esc(tx(s))}</span>`).join('')}
-        <button id="btn-to-canvas" class="btn-link ml-auto">${esc(isEn() ? 'Locate on Board →' : '在关联看板中定位 →')}</button>
+        <span class="badge ${ep.status === 'pending' ? 'badge-purple' : ep.status === 'done' ? 'badge-green' : 'badge-neutral'}">${esc(ep.stageLabel)}</span>
+        <span class="muted">${esc(ep.ownerLabel)}</span>
+        ${ep.subBadges.map((s) => `<span class="badge badge-neutral">${esc(s)}</span>`).join('')}
+        <button id="btn-to-canvas" class="btn-link ml-auto">${esc(t('desk_detail_locate'))}</button>
       </div>
-      <h2 class="detail-h2">${esc(tx(ep.title))}</h2>
+      <h2 class="detail-h2">${esc(ep.title)}</h2>
     </div>
 
     ${ep.staleReason ? `
@@ -1006,8 +953,8 @@ function renderEpisodeDetail() {
     <!-- Summary & Context -->
     <section class="panel-neutral">
       <div class="between text-xs muted">
-        <span class="bold" style="color:var(--pc-ink)">${esc(isEn() ? 'Context & Summary' : '背景与要点')}</span>
-        <span>${esc(isEn() ? 'Linked to original messages & repo state' : '已关联原始消息与系统记录')}</span>
+        <span class="bold" style="color:var(--pc-ink)">${esc(t('desk_detail_context'))}</span>
+        <span>${esc(t('desk_detail_linked'))}</span>
       </div>
       <div class="stack-sm text-sm leading">
         ${ep.wiki.map((w, i) => `
@@ -1025,47 +972,48 @@ function renderEpisodeDetail() {
       <!-- Step 1: Delegation & Execution -->
       <section class="panel-card">
         <div class="between text-xs">
-          <span class="bold">${esc(isEn() ? '① Delegate & Pre-check' : '① 交给助手准备')}</span>
-          <span class="muted">${esc(isEn() ? 'Read-only check · Results update reply draft' : '只读核查 · 结果自动更新回复草稿')}</span>
+          <span class="bold">${esc(t('desk_detail_delegate'))}</span>
+          <span class="muted">${esc(t('desk_detail_precheck'))}</span>
         </div>
         <div class="row-wrap">
           ${Object.values(AGENTS).map((ag) => `
-            <button data-dispatch="${ag.id}" class="btn-chip ${ep.suggestedAgent === ag.id ? 'rec' : ''}">
-              ${avatarHtml({ img: ag.img }, 18)}
-              <span>${esc(isEn() ? `Ask ${ag.name}${ep.suggestedAgent === ag.id ? ' (Suggested)' : ''}` : `交给 ${ag.name}${ep.suggestedAgent === ag.id ? '（推荐）' : ''}`)}</span>
+            <button data-dispatch="${esc(ag.id)}" class="btn-chip ${ep.suggestedAgent === ag.id ? 'rec' : ''}">
+              ${agentAvatar(ag.id, 18)}
+              <span>${esc(t(ep.suggestedAgent === ag.id ? 'desk_detail_ask_suggested' : 'desk_detail_ask', { name: ag.name }))}</span>
             </button>
           `).join('')}
-          ${ep.externalLink ? `<button id="btn-ext-link" class="btn-ink-sm">${esc(tx(ep.externalLink.label))}</button>` : ''}
+          ${ep.externalLink ? `<button id="btn-ext-link" class="btn-ink-sm">${esc(ep.externalLink.label)}</button>` : ''}
         </div>
         ${ep.job ? `
           <div class="job-strip ${ep.job.status === 'stale' ? 'stale' : ''}">
             <div class="between">
               <div class="row bold">
-                ${avatarHtml({ img: ep.job.agent }, 20)}
-                <span>${esc(tx(ep.job.summary))}</span>
+                ${agentAvatar(ep.job.agent, 20)}
+                <span>${esc(ep.job.summary)}</span>
               </div>
-              <button data-goto-agent="${ep.job.agent}" class="btn-link">${esc(isEn() ? 'Open session →' : '打开执行会话 →')}</button>
+              <button data-goto-agent="${esc(ep.job.agent)}" class="btn-link">${esc(t('desk_detail_open_run'))}</button>
             </div>
             ${ep.job.status === 'running' ? '<div class="progress-track"><div class="progress-fill purple-fill pulse-bar"></div></div>' : ''}
-            ${ep.job.bullets?.length ? `<ul>${ep.job.bullets.map((b) => `<li>${esc(tx(b))}</li>`).join('')}</ul>` : ''}
+            ${ep.job.bullets?.length ? `<ul>${ep.job.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
           </div>
-        ` : `<div class="text-xs muted">${esc(isEn() ? 'Click an assistant above to pre-check, or drag a task card onto a left-rail CLI slot.' : '点击上方按钮快速预检，或把左侧事项卡片拖到最左侧 CLI 运行槽中处理。')}</div>`}
+        ` : `<div class="text-xs muted">${esc(t('desk_dispatch_hint'))}</div>`}
         ${rtCtrl.renderEpisodeSessionsHtml(ep)}
       </section>
 
       <!-- Step 2: Cited Reply Draft & Actions -->
+      ${ep.replyStatusKey ? `<div class="panel-card bold">${esc(t(ep.replyStatusKey))}</div>` : ''}
       ${ep.draftParts ? `
         <section class="panel-card elevated">
           <div class="between row-wrap text-xs" style="gap:6px;">
             <div class="row" style="gap:8px;min-width:0;">
-              <span class="bold" style="white-space:nowrap;">${esc(isEn() ? '② Reply Draft' : '② 回复草稿')}</span>
-              <span class="muted truncate">${esc(tx(ep.targetLabel))}</span>
+              <span class="bold" style="white-space:nowrap;">② ${esc(t('conv_draft'))}</span>
+              <span class="muted truncate">${esc(ep.targetLabel)}</span>
             </div>
-            <span class="muted" style="white-space:nowrap;">${esc(isEn() ? 'Click underlined text to view source' : '点击虚线查看原文来源或调整约定')}</span>
+            <span class="muted" style="white-space:nowrap;">${esc(t('desk_detail_cite_hint'))}</span>
           </div>
 
           ${ep.customDraft !== null
-            ? `<textarea id="custom-draft-box" rows="3" class="composer-textarea">${esc(ep.customDraft)}</textarea>`
+            ? `<textarea id="custom-draft-box" data-episode="${esc(ep.id)}" rows="3" class="composer-textarea"></textarea>`
             : `<div class="composer-box ${ep.staleReason ? 'dim' : ''}">${ep.draftParts.map((p) => p.cite
                 ? `<span data-cite="${esc(p.cite.id)}" class="cite-span ${ui.activeCite === p.cite.id ? 'active' : ''}">${esc(p.text)}</span>`
                 : `<span>${esc(p.text)}</span>`).join('')}</div>`
@@ -1080,10 +1028,10 @@ function renderEpisodeDetail() {
               <div class="row-wrap">
                 ${activeCite.knowledgeId && activeCite.canEditKnowledge ? `
                   <button id="btn-revise-kw" data-kid="${esc(activeCite.knowledgeId)}" data-krev="${activeCite.knowledgeRev}" data-khours="${activeCite.knowledgeHours}" class="btn-agent">
-                    真实修订为 ${activeCite.knowledgeHours === 48 ? 72 : 48} 小时
+                    ${esc(t('desk_detail_revise_hours', { hours: activeCite.knowledgeHours === 48 ? 72 : 48 }))}
                   </button>` : ''}
-                ${activeCite.obsId ? `<button data-inspect-obs="${esc(activeCite.obligationId)}:${esc(activeCite.obsId)}" class="btn-chip">查看业务查证</button>` : ''}
-                ${activeCite.eventRef ? `<button data-inspect-msg="${esc(activeCite.obligationId)}|${esc(activeCite.eventRef)}" class="btn-chip">定位原消息</button>` : ''}
+                ${activeCite.obsId ? `<button data-inspect-obs="${esc(activeCite.obligationId)}:${esc(activeCite.obsId)}" class="btn-chip">${esc(t('desk_detail_view_observation'))}</button>` : ''}
+                ${activeCite.eventRef ? `<button data-inspect-msg="${esc(activeCite.obligationId)}|${esc(activeCite.eventRef)}" class="btn-chip">${esc(t('desk_detail_find_message'))}</button>` : ''}
               </div>
             </div>
           ` : ''}
@@ -1091,39 +1039,39 @@ function renderEpisodeDetail() {
           ${ep.feedback ? `<div class="text-xs bold" style="color:var(--pc-green)">${esc(ep.feedback)}</div>` : ''}
 
           <div class="row-wrap">
-            <input id="chief-inline-input" type="text" class="inline-input" placeholder="${esc(isEn() ? 'Ask AI to refine draft, e.g. "Friendlier tone"…' : '输入修改意见，如「语气更温和」')}" />
+            <input id="chief-inline-input" type="text" class="inline-input" placeholder="${esc(t('desk_detail_revise_hint'))}" />
             <button data-tone="soft" class="btn-pill">${esc(isEn() ? 'Friendlier' : '语气更温和')}</button>
             <button data-tone="short" class="btn-pill">${esc(isEn() ? 'One-liner' : '精简成一句')}</button>
-            ${ep.customDraft !== null ? `<button id="btn-restore-cite" class="btn-pill">${esc(isEn() ? 'Restore cited draft' : '恢复原草稿')}</button>` : ''}
+            ${ep.customDraft !== null ? `<button id="btn-restore-cite" class="btn-pill">${esc(t('macDeskRestoreDraft'))}</button>` : ''}
           </div>
 
           <div class="action-bar">
-            <button id="btn-approve" ${canSend ? '' : 'disabled'} class="btn-ink">${esc(ep.staleReason ? (isEn() ? 'Context updated · Re-run first' : '有新消息 · 请先重新生成') : t('btn_confirm_send'))}</button>
+            <button id="btn-approve" ${send.disabled ? 'disabled' : ''} class="btn-ink">${esc(send.label)}</button>
             <div style="position:relative">
               <button id="btn-snooze" class="btn-pill">${esc(isEn() ? 'Snooze ▾' : '稍后提醒 ▾')}</button>
               <div id="snooze-menu" class="popover-menu ${ui.snoozeOpen ? '' : 'hidden'}">
                 <button data-snz="1h">${esc(isEn() ? 'In 1 hour' : '1 小时后提醒')}</button>
                 <button data-snz="tomorrow">${esc(isEn() ? 'Tomorrow 09:30' : '明早 09:30')}</button>
                 <button data-snz="complete">${esc(isEn() ? 'Until resolved' : '等事项办结')}</button>
-                ${(primaryMember?.replyTargets ?? []).map((rt) => `<button data-snz="reply:${esc(rt.token)}">${esc(isEn() ? `Wait for reply: ${tx(rt.label)}` : `等对方回复：${rt.label}`)}</button>`).join('')}
+                ${(primaryMember?.replyTargets ?? []).map((rt) => `<button data-snz="reply:${esc(rt.token)}">${esc(isEn() ? `Wait for reply: ${rt.label}` : `等对方回复：${rt.label}`)}</button>`).join('')}
                 <button data-snz="evening">${esc(isEn() ? 'Move to evening digest' : '收进晚间简报')}</button>
               </div>
             </div>
-            <button id="btn-ignore-rule" class="btn-pill muted">${esc(isEn() ? 'Mute similar…' : '以后这类少提醒…')}</button>
-            <span class="text-xs muted ml-auto">${esc(isEn() ? '5s undo before it leaves' : '发出前 5 秒内可撤回')}</span>
+            <button id="btn-ignore-rule" class="btn-pill muted">${esc(t('desk_detail_mute_similar'))}</button>
+            ${!send.disabled ? `<span class="text-xs muted ml-auto">${esc(isEn() ? '5s undo before it leaves' : '发出前 5 秒内可撤回')}</span>` : ''}
           </div>
         </section>` : ''}
     ` : `
       <section class="panel-dashed">
         <span>
           ${ep.blockedBy ? `条件 Watch 生效中：等待「${esc(ep.blockedBy.title)}」完结后自动唤醒。`
-            : ep.coreBucket === 'snoozed' ? `已在 Core 真实推迟（${esc(ep.tag)}）。`
-            : ep.status === 'done' ? '已由记录系统实查确认完结并归入简报。'
-            : 'Core 正在静默盯盘，到期前不打扰。'}
+            : ep.coreBucket === 'snoozed' ? esc(t('desk_detail_snoozed', { tag: ep.tag }))
+            : ep.status === 'done' ? esc(t('desk_detail_completed'))
+            : esc(t('desk_detail_monitoring'))}
         </span>
         <div class="row-wrap">
-          ${undoAllowed ? '<button id="btn-core-undo" class="btn-purple">撤销推迟（Core）</button>' : ''}
-          ${ep.coreBucket === 'snoozed' ? '<button id="btn-core-resume" class="btn-ink-sm">立即恢复（Core）</button>' : ''}
+          ${undoAllowed ? `<button id="btn-core-undo" class="btn-purple">${esc(t('desk_detail_undo_snooze'))}</button>` : ''}
+          ${ep.coreBucket === 'snoozed' ? `<button id="btn-core-resume" class="btn-ink-sm">${esc(t('desk_detail_resume'))}</button>` : ''}
         </div>
       </section>
     `}
@@ -1131,21 +1079,21 @@ function renderEpisodeDetail() {
     <!-- Progress & Handoff Timeline -->
     <section class="stack-sm">
       <div class="between text-xs muted">
-        <span class="bold" style="color:var(--pc-ink)">${esc(isEn() ? `Activity & History (${ep.timeline.length})` : `消息与进展记录（${ep.timeline.length}）`)}</span>
-        <span>${esc(isEn() ? 'Synced from original threads & repo' : '同步自原始会话与系统状态')}</span>
+        <span class="bold" style="color:var(--pc-ink)">${esc(t('desk_detail_history', { n: ep.timeline.length }))}</span>
+        <span>${esc(t('desk_detail_synced'))}</span>
       </div>
       <div class="timeline">
-        ${ep.timeline.map((t) => `
+        ${ep.timeline.map((entry) => `
           <div class="tl-item">
             <span class="tl-dot"></span>
             <div class="row-wrap text-xs muted">
-              <span class="mono">${esc(t.at)}</span>
-              <span class="bold" style="color:var(--pc-ink)">${esc(t.actor)}</span>
-              <span class="badge badge-neutral">${esc(t.kind)}</span>
-              ${t.obsId ? `<button data-inspect-obs="${esc(t.obligationId)}:${esc(t.obsId)}" class="btn-link">查看业务查证</button>` : ''}
-              ${t.eventRef ? `<button data-inspect-msg="${esc(t.obligationId)}|${esc(t.eventRef)}" class="btn-link">查看原对话</button>` : ''}
+              <span class="mono">${esc(entry.at)}</span>
+              <span class="bold" style="color:var(--pc-ink)">${esc(entry.actor)}</span>
+              <span class="badge badge-neutral">${esc(entry.kind)}</span>
+              ${entry.obsId ? `<button data-inspect-obs="${esc(entry.obligationId)}:${esc(entry.obsId)}" class="btn-link">${esc(t('desk_detail_view_observation'))}</button>` : ''}
+              ${entry.eventRef ? `<button data-inspect-msg="${esc(entry.obligationId)}|${esc(entry.eventRef)}" class="btn-link">${esc(t('desk_detail_view_thread'))}</button>` : ''}
             </div>
-            <p class="tl-text">${esc(t.text)}</p>
+            <p class="tl-text">${esc(entry.text)}</p>
           </div>
         `).join('')}
       </div>
@@ -1170,7 +1118,7 @@ function renderEpisodeDetail() {
     b.onclick = () => {
       const a = b.dataset.gotoAgent
       if (AGENTS[a]) rtCtrl.openRuntimePanel(a)
-      else { ui.route = 'library'; renderAll() }
+      else { workspace.settings('assistants') }
     }
   })
   rtCtrl.bindEpisodeSessionsEvents(ep, box)
@@ -1194,6 +1142,7 @@ function renderEpisodeDetail() {
         })
         await apiPost('/desk/draft', {
           episodeId: ep.id,
+          draftVersion: ep.draftVersion,
           text: null,
           feedback: `真实 Core 知识已修订：${kid} 更新为 ${nextHours} 小时（v${res.version.revision}），影响关注 ${res.impact.watches.length} 条。`,
         })
@@ -1217,33 +1166,34 @@ function renderEpisodeDetail() {
       void openMessageDrawer(oblId, eventRef)
     }
   })
-  document.querySelectorAll('[data-tone]').forEach((b) => {
-    b.onclick = async () => {
-      const text = b.dataset.tone === 'soft'
-        ? `${ep.person}辛苦！关于「${ep.title.split('·').pop()?.trim()}」我这边已核对最新进展，稍后同步你确认结论～`
-        : `收到，${ep.title.split('·').pop()?.trim()} 我已安排核查，稍后同步结论。`
-      await apiPost('/desk/draft', { episodeId: ep.id, text, feedback: `Personal Agent 已按「${b.textContent}」原地改稿。` })
-      await refresh()
-    }
+  document.querySelectorAll('[data-tone]').forEach(b => {
+    b.onclick = () => reviseDraft(ep, b.textContent.trim())
   })
   const ci = $('chief-inline-input')
-  if (ci) ci.onkeydown = async (ev) => {
-    if (ev.key === 'Enter' && ci.value.trim()) {
-      const cmd = ci.value.trim()
-      await apiPost('/desk/draft', {
-        episodeId: ep.id,
-        text: `（按「${cmd}」调整）${ep.person}，关于「${ep.title.split('·').pop()?.trim()}」我已核对最新状态，稍后同步明确结论。`,
-        feedback: `已按「${cmd}」原地改稿。`,
-      })
-      await refresh()
+  if (ci) ci.onkeydown = event => {
+    if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.isComposing && ci.value.trim()) void reviseDraft(ep, ci.value.trim())
+  }
+  const appr = $('btn-approve')
+  const cbox = $('custom-draft-box')
+  const displayed = getDraftPlainText(ep)
+  if (appr) appr.onclick = () => triggerApprove(ep, cbox?.value ?? displayed)
+  if (cbox) {
+    cbox.value = displayed
+    cbox.oninput = cbox.onchange = () => {
+      if (!cbox.isConnected || ep.customDraft === cbox.value) return
+      void saveDraft(ep, cbox.value).catch(error => setBannerError(error.message))
+      const next = approvalControl(ep, true)
+      appr.disabled = next.disabled
+      appr.textContent = next.label
+      const quick = document.querySelector('.q-card.active [data-qact="approve"]')
+      if (quick) {
+        quick.disabled = next.disabled
+        quick.querySelector('span').textContent = next.disabled ? next.label : t('btn_confirm_send_short')
+      }
     }
   }
-  const cbox = $('custom-draft-box')
-  if (cbox) cbox.onchange = () => void apiPost('/desk/draft', { episodeId: ep.id, text: cbox.value })
   const rest = $('btn-restore-cite')
-  if (rest) rest.onclick = async () => { await apiPost('/desk/draft', { episodeId: ep.id, text: null }); await refresh() }
-  const appr = $('btn-approve')
-  if (appr) appr.onclick = () => triggerApprove(ep)
+  if (rest) rest.onclick = async () => { await saveDraft(ep, null); await refresh() }
   const snz = $('btn-snooze')
   if (snz) snz.onclick = () => { ui.snoozeOpen = !ui.snoozeOpen; renderEpisodeDetail() }
   document.querySelectorAll('[data-snz]').forEach((o) => {
@@ -1251,7 +1201,7 @@ function renderEpisodeDetail() {
       ui.snoozeOpen = false
       const val = o.dataset.snz
       if (val === 'evening') {
-        await applyCoreSnooze(ep, { time: tomorrowMorningIso() }, '收进晚报并推迟至明早')
+        await applyCoreSnooze(ep, { time: nextEveningIso() }, t('session_earlier'))
         return
       }
       if (val === '1h') await applyCoreSnooze(ep, { afterSeconds: 3600 }, '推迟 1 小时')
@@ -1269,6 +1219,7 @@ function renderEpisodeDetail() {
 }
 
 async function applyCoreSnooze(ep, until, label) {
+  if (ui.undoAction) return setBannerError(t('desk_action_busy'))
   try {
     const actionable = ep.members.filter((m) => m.actionVersion && (m.state === 'pending_me' || m.state === 'waiting_other'))
     for (const m of actionable) {
@@ -1297,49 +1248,139 @@ async function applyCoreAction(ep, action) {
 }
 
 function getDraftPlainText(ep) {
-  if (ep.customDraft !== null) return ep.customDraft
-  return (ep.draftParts || []).map((p) => p.text).join('')
+  return ep.customDraft ?? (ep.draftParts || []).map((p) => p.text).join('')
 }
 
-function triggerApprove(ep) {
-  if (ui.data.meta.frozen || !ep || ep.status !== 'pending' || ep.staleReason) return
-  const key = uuid()
-  const text = getDraftPlainText(ep)
+function updateDraft(data, id, version, text) {
+  const ep = data.episodes.find(e => e.id === id)
+  if (!ep || ep.draftVersion !== version) return false
+  ep.customDraft = text
+  for (const row of data.workspace.sessions) {
+    if (row.episodeId === id && row.draft) row.draft.text = getDraftPlainText(ep)
+  }
+  return true
+}
+
+async function saveDraft(ep, text) {
+  if (!updateDraft(ui.data, ep.id, ep.draftVersion, text)) throw Error(t('session_draft_changed'))
+  draftEdits.set(ep.id, { text, version: ep.draftVersion, through: lastRefresh })
+  cancelChangedApproval()
+  return apiPost('/desk/draft', { episodeId: ep.id, draftVersion: ep.draftVersion, text })
+}
+
+async function reviseDraft(ep, instruction, edit) {
+  const draft = edit?.text ?? (ep && getDraftPlainText(ep))
+  if (!draft?.trim()) return setBannerError(t('session_draft_empty'))
+  if (ui.privacy || rewrites.has(ep.id)) return
+  if (!ui.data.meta.owner || ep.members.some(m => m.owner !== ui.data.meta.owner)) {
+    return setBannerError(t('session_draft_changed'))
+  }
+  const request = {}
+  rewrites.set(ep.id, request)
+  const version = task => JSON.stringify([task.draftVersion, task.primaryId, task.roomId, task.originStream, task.status,
+    task.members.map(m => [m.id, m.owner, m.actionVersion]), getDraftPlainText(task)])
+  const before = version(ep)
+  try {
+    const question = [t('session_revise'), instruction, draft].join('\n\n')
+    const answer = (await askPrivately(apiPost, question, ep.originStream)).trim()
+    if (rewrites.get(ep.id) !== request) return
+    if (answer.length > 4000) return setBannerError(t('mac_room_replyLimit'))
+    const current = ui.data.episodes.find(e => e.id === ep.id)
+    if (!current || current.staleReason || version(current) !== before || (edit && !edit.current())) {
+      return setBannerError(t('session_draft_changed'))
+    }
+    await saveDraft(current, answer)
+    await refresh()
+  } catch (error) {
+    if (rewrites.get(ep.id) === request) setBannerError(error.message)
+  } finally {
+    if (rewrites.get(ep.id) === request) rewrites.delete(ep.id)
+  }
+}
+
+function sendingEnabled() {
+  return !pauseChanging && ui.data?.can?.send === true && ui.data.meta?.frozen === false && !ui.data.meta.stopUnknown
+}
+
+function approvalControl(ep, shortcut = false) {
+  if (ep.replyStatusKey) return { disabled: true, label: t(ep.replyStatusKey) }
+  if (sendingEnabled() && getDraftPlainText(ep).trim() && outboundRequest(ep, ui.data)) {
+    return { disabled: false, label: t(shortcut ? 'btn_confirm_send' : 'btn_confirm_send_short') }
+  }
+  let label = t('desk_action_unavailable')
+  if (ui.data.meta.frozen && !ui.data.meta.stopUnknown) label = t('btn_stopped')
+  else if (ep.staleReason) label = isEn() ? 'Context updated · Re-run first' : '有新消息 · 请先重新生成'
+  return { disabled: true, label }
+}
+
+function matchesApproval({ id, version, text, location, edited, cancelled }) {
+  if (cancelled || !location || approvalLocation(id, ui.route, ui) !== location) return false
+  const current = ui.data.episodes.find(e => e.id === id)
+  const editor = document.querySelector('[data-conv-draft]')
+  if (!sendingEnabled() || outboundRequest(current, ui.data)?.version !== version) return false
+  return edited ? editor?.dataset.episode === id && editor.value === text : editor?.dataset.episode !== id || editor.value === text
+}
+
+function cancelChangedApproval() {
+  const action = ui.undoAction
+  if (action?.approval && !action.approval.cancelled && !matchesApproval(action.approval)) {
+    action.approval.cancelled = true
+    clearUndo()
+    setBannerError(t('desk_action_changed'))
+  }
+}
+
+function replyTarget(ep) {
+  return String(ep.targetLabel || ep.person || '').replace(/^(?:拟发往|发送至|To)\s*·\s*/, '')
+}
+
+function triggerApprove(ep, text = ep && getDraftPlainText(ep), room) {
+  if (!ep || !text?.trim()) return setBannerError(t('session_no_send'))
+  if (text !== getDraftPlainText(ep) && document.querySelector('[data-conv-draft]')?.dataset.episode !== ep.id) {
+    return setBannerError(t('desk_action_changed'))
+  }
+  const request = outboundRequest(ep, ui.data, room)
+  if (!request) return setBannerError(t('conv_blocked'))
+  const approval = {
+    id: ep.id, version: request.version, text,
+    location: approvalLocation(ep.id, ui.route, ui),
+    edited: document.querySelector('[data-conv-draft]')?.dataset.episode === ep.id,
+  }
+  const isCurrent = () => matchesApproval(approval)
+  if (!isCurrent()) return setBannerError(t('conv_blocked'))
   showUndo(
-    t('undo_sending_to', { target: tx(ep.person) }),
+    t('undo_sending_to', { target: request.recipient }),
     async () => {
+      if (!isCurrent()) return setBannerError(t('desk_action_changed'))
       try {
-        const res = await apiPost('/desk/outbound/approve', { idempotencyKey: key, episodeId: ep.id, targetLabel: ep.targetLabel, text })
-        if (res.error === 'no_conversation') {
-          setBannerError(isEn() ? 'This item has no conversation to reply in.' : '这条事项没有可回复的会话。')
-          return
-        }
-        if (res.ok) await apiPost('/desk/draft', { episodeId: ep.id, text: null })
+        const res = await apiPost('/desk/outbound/approve', { episodeId: ep.id, text, replyRevision: room?.replyRevision, isCurrent })
+        if (res.ok && isCurrent() && ep.customDraft === text) await saveDraft(ep, null)
         ui.shieldOpen = true
         await refresh()
+        if (!res.ok) setBannerError(t(res.cancelled ? 'toast_undone' : res.error ?? 'delivery_unknown'))
       } catch (err) {
         setBannerError(t('core_error', { msg: err.message }))
       }
     },
-    () => {},
+    null,
     5,
+    approval,
   )
 }
 
 /* ==================== 2D FUNCTIONAL SPATIAL CANVAS ==================== */
 function computeCanvasLayout(episodes, axis) {
-  const en = isEn()
   const groups = new Map()
   for (const ep of episodes) {
     const k = axis === 'project'
-      ? tx(ep.project)
+      ? ep.project
       : axis === 'person'
-        ? tx(ep.person)
+        ? ep.person
         : (ep.status === 'pending'
-          ? (en ? 'To Do / In Progress' : '待处理 / 推进中')
+          ? t('desk_detail_pending_zone')
           : ep.status === 'watching'
-            ? (en ? 'Waiting / Snoozed / Blocked' : '等待对方 / 推迟 / 前置')
-            : (en ? 'Completed' : '已完成'))
+            ? t('desk_detail_waiting_zone')
+            : t('rtui_done'))
     if (!groups.has(k)) groups.set(k, [])
     groups.get(k).push(ep)
   }
@@ -1353,7 +1394,7 @@ function computeCanvasLayout(episodes, axis) {
     const w = cols * 296 + 24
     const rows = Math.ceil(list.length / cols)
     const h = Math.max(460, rows * 186 + 78)
-    const axisLabel = axis === 'project' ? (en ? 'Project' : '项目') : axis === 'person' ? (en ? 'Collaborator' : '协作人') : (en ? 'Stage' : '阶段')
+    const axisLabel = t(axis === 'project' ? 'desk_detail_project' : axis === 'person' ? 'desk_detail_person' : 'desk_detail_stage')
     zones.push({ x: xCursor, y: 24, w, h, label: `${axisLabel} · ${k}` })
     list.forEach((ep, idx) => {
       const col = idx % cols
@@ -1366,15 +1407,14 @@ function computeCanvasLayout(episodes, axis) {
 }
 
 function renderDeskCanvas() {
-  const en = isEn()
   const layout = computeCanvasLayout(ui.data.episodes, ui.axis)
   $('stage-body').innerHTML = `
     <div class="canvas-col">
       <div class="canvas-bar text-xs">
         <div class="pill-switch">
-          <button data-axis="project" class="${ui.axis === 'project' ? 'active' : ''}">${esc(en ? 'By Project' : '按所属项目')}</button>
-          <button data-axis="person" class="${ui.axis === 'person' ? 'active' : ''}">${esc(en ? 'By Person' : '按协作人')}</button>
-          <button data-axis="stage" class="${ui.axis === 'stage' ? 'active' : ''}">${esc(en ? 'By Status' : '按处理状态')}</button>
+          <button data-axis="project" class="${ui.axis === 'project' ? 'active' : ''}">${esc(t('desk_detail_by_project'))}</button>
+          <button data-axis="person" class="${ui.axis === 'person' ? 'active' : ''}">${esc(t('macDeskByPerson'))}</button>
+          <button data-axis="stage" class="${ui.axis === 'stage' ? 'active' : ''}">${esc(t('desk_detail_by_status'))}</button>
         </div>
         <div class="row-wrap">
           <span class="btn-pill">
@@ -1382,7 +1422,7 @@ function renderDeskCanvas() {
             <span class="mono" style="width:38px;text-align:center;">${Math.round(ui.zoom * 100)}%</span>
             <button id="z-in" style="border:0;background:transparent;cursor:pointer;">+</button>
           </span>
-          <button id="btn-relayout" class="btn-pill">${esc(en ? 'Reset layout' : '重置排布')}</button>
+          <button id="btn-relayout" class="btn-pill">${esc(t('desk_detail_reset_layout'))}</button>
         </div>
       </div>
 
@@ -1396,11 +1436,11 @@ function renderDeskCanvas() {
         </div>
 
         <div class="canvas-dock">
-          <span class="muted hide-sm">拖卡片到下方派活或写 Core：</span>
-          ${Object.values(AGENTS).slice(0, 3).map((ag) => `<div data-dock="${esc(ag.id)}" class="dock-slot purple">${avatarHtml({ img: ag.img }, 17)}<span>${esc(en ? `Send to ${ag.name}` : `派给 ${ag.name}`)}</span></div>`).join('')}
-          <div data-dock="tomorrow" class="dock-slot green">推到明早 09:30</div>
-          <div data-dock="evening" class="dock-slot neutral">收进晚报</div>
-          <div data-dock="ignore" class="dock-slot danger">忽略建规则</div>
+          <span class="muted hide-sm">${t('session_drop')}</span>
+          ${Object.values(AGENTS).slice(0, 3).map((ag) => `<div data-dock="${esc(ag.id)}" class="dock-slot purple">${agentAvatar(ag.id, 17)}<span>${esc(t('desk_detail_send_to'))} ${esc(ag.name)}</span></div>`).join('')}
+          <div data-dock="tomorrow" class="dock-slot green">${t('session_tomorrow')}</div>
+          <div data-dock="evening" class="dock-slot neutral">${t('session_evening')}</div>
+          <div data-dock="ignore" class="dock-slot danger">${t('session_ignore')}</div>
         </div>
       </div>
     </div>
@@ -1415,8 +1455,8 @@ function renderDeskCanvas() {
         <div class="between text-xs">
           <span class="badge ${ep.status === 'pending' ? 'badge-purple' : ep.status === 'done' ? 'badge-green' : 'badge-neutral'}">${esc(ep.stageLabel)}</span>
           <div class="row" style="gap:4px">
-            ${ep.job ? avatarHtml({ img: ep.job.agent }, 18) : ''}
-            ${pinned ? `<button data-unpin="${esc(ep.id)}" class="btn-micro" title="取消钉住">已钉</button>` : ''}
+            ${ep.job ? agentAvatar(ep.job.agent, 18) : ''}
+            ${pinned ? `<button data-unpin="${esc(ep.id)}" class="btn-micro" title="${esc(t('desk_detail_unpin'))}">${esc(t('desk_detail_pinned'))}</button>` : ''}
           </div>
         </div>
         <div class="row" style="margin-top:8px;">
@@ -1431,7 +1471,7 @@ function renderDeskCanvas() {
         </div>
         <div class="between text-xs muted" style="margin-top:7px;">
           <span>${esc(ep.person)} · ${ep.ageHours}h</span>
-          <button data-open-ep="${esc(ep.id)}" class="btn-link">展开处理</button>
+          <button data-open-ep="${esc(ep.id)}" class="btn-link">${esc(t('desk_detail_open_task'))}</button>
         </div>
       </div>
     `
@@ -1524,7 +1564,7 @@ function renderDeskCanvas() {
           const r = s.getBoundingClientRect()
           const hit = ev.clientX >= r.left - 8 && ev.clientX <= r.right + 8 && ev.clientY >= r.top - 12 && ev.clientY <= r.bottom + 12
           s.classList.toggle('over', hit)
-          if (hit) hoverDock = s.dataset.dock
+          if (hit) hoverDock = s.dataset.rt || s.dataset.dock
         })
       }
       const onUp = async () => {
@@ -1538,12 +1578,12 @@ function renderDeskCanvas() {
         if (hoverDock && ep) {
           delete ui.pins[id]
           if (AGENTS[hoverDock]) {
-            await apiPost('/desk/jobs/dispatch', { agent: hoverDock, episodeId: id, episodeTitle: ep.title })
-            await refresh()
+            renderDeskCanvas()
+            rtCtrl.dispatchTo(id, hoverDock)
           } else if (hoverDock === 'tomorrow') {
             await applyCoreSnooze(ep, { time: tomorrowMorningIso() }, '推迟至明早 09:30')
           } else if (hoverDock === 'evening') {
-                await applyCoreSnooze(ep, { time: tomorrowMorningIso() }, '收进晚报')
+            await applyCoreSnooze(ep, { time: nextEveningIso() }, t('session_earlier'))
           } else if (hoverDock === 'ignore') {
             renderDeskCanvas()
             void openRuleModal(ep.primaryId)
@@ -1559,19 +1599,103 @@ function renderDeskCanvas() {
 }
 
 /* ==================== PERSONAL AGENT (#1 CORE STAGE: HUD + TOP 1-2 FOCUS + OMNIBAR) ==================== */
+function renderChiefAttention({ workspace, runtime }) {
+  if (!workspace.sessionsAvailable) return ''
+  const sessions = new Map(workspace.sessions.map(row => [row.id, row]))
+  const chief = sessions.get(workspace.chief.sessionId)
+  if (!chief?.owner) return ''
+  const visible = [...sessions.values()].filter(row =>
+    row.owner === chief.owner && row.kind !== 'superagent' && !row.muted &&
+    (row.kind !== 'assistant' || runtime.runtimes.some(r => r.id === row.specId && !r.hidden)))
+  const text = value => esc(Array.isArray(value) ? value[isEn() ? 1 : 0] : value)
+  const lane = (attention, label) => {
+    const rows = visible.filter(row => row.attention === attention)
+    if (!rows.length) return ''
+    return `<section class="stack-sm sx-brief-pending" aria-labelledby="chief-${attention}">
+      <h2 class="sx-group-title" id="chief-${attention}">${esc(t(label))}</h2>
+      ${rows.map(row => `<button type="button" class="sx-brief-line" data-sx-session="${esc(row.id)}">
+        <strong class="truncate">${text(row.name)}</strong>
+        <span>${text(row.sub ?? row.source)}</span>
+        <span class="row">${attention === 'needs' ? `<span class="count-pill">${esc(row.count)}</span>` : '<span class="dot-purple"></span>'}
+          <span aria-hidden="true">→</span></span>
+      </button>`).join('')}
+    </section>`
+  }
+  return lane('needs', 'need_you') + lane('suggest', 'suggestions')
+}
+
+function finishChiefRequest(request) {
+  if (chiefRequest !== request) return
+  chiefRequest = null
+  const send = $('pa-send')
+  if (send) {
+    send.disabled = false
+    send.textContent = '↑'
+  }
+}
+
+// The card only has delegated navigation. Never reuse it across accounts or
+// permission changes, even when the resulting text happens to be identical.
+const briefingScopes = new WeakMap()
+
+// Keep the focused branch connected while refreshing everything on either side.
+function refreshSiblings(current, next) {
+  // Include text and comment nodes. Insert from the outside in so all
+  // approval and composer controls come from the newly rendered markup.
+  while (current.previousSibling) current.previousSibling.remove()
+  while (current.nextSibling) current.nextSibling.remove()
+  while (next.previousSibling) current.before(next.parentNode.firstChild)
+  while (next.nextSibling) current.after(next.parentNode.lastChild)
+}
+
+function renderChiefBody(markup) {
+  const stage = $('stage-body')
+  const template = stage.ownerDocument?.createElement('template')
+  if (!template) {
+    stage.innerHTML = markup
+    return
+  }
+  template.innerHTML = markup
+  const selector = '.mec-core-stage > #chief-scroll > .mec-stream-inner > .mec-lead-card'
+  const current = stage.querySelector(selector)
+  const next = template.content.querySelector(selector)
+  const { chief, sessionsAvailable, automationResults } = ui.data.workspace
+  const scope = sessionsAvailable && automationResults && chief.scope && ui.data.can.chief
+    ? JSON.stringify([chief.scope, ui.data.can]) : null
+  if (scope && current && next && briefingScopes.get(current) === scope) {
+    // The replay animation belongs to the existing card, not the briefing.
+    const snapshot = current.cloneNode(true)
+    snapshot.classList.remove('mec-card-flash')
+    if (snapshot.isEqualNode(next)) {
+      const scroll = current.closest('#chief-scroll')
+      const top = scroll.scrollTop
+      refreshSiblings(current, next)
+      refreshSiblings(scroll, next.closest('#chief-scroll'))
+      scroll.scrollTop = top
+      return
+    }
+  }
+  if (scope && next) briefingScopes.set(next, scope)
+  stage.replaceChildren(template.content)
+}
+
 function renderChiefStage() {
   ui.chiefUnread = false
-  const latest = ui.data.editions[0]
   const kwChat = ui.data.knowledge.find((k) => k.id.includes('聊天')) || ui.data.knowledge[0]
   const nextH = kwChat?.hours === 48 ? 72 : 48
   const pending = rankPending(ui.data.episodes.filter((e) => e.status === 'pending'), ui.queueMode)
   const topEp = pending[0] || null
   const secondEp = pending[1] || null
+  const shortcutEp = secondEp && ui.expandedFoldEpId === secondEp.id ? secondEp : topEp
   const restCount = Math.max(0, pending.length - 2)
-  const saved = Math.max(12, (ui.data.meta?.mergedSaved || 1) + 14)
+  const saved = ui.data.meta.filteredCount ?? ui.data.meta.mergedSaved
   const workingSessions = (ui.data.runtime?.sessions || []).filter((s) => s.status === 'working' || s.status === 'blocked')
-  const memCount = ui.data.me?.memorySentences?.length || 6
+  const memCount = ui.data.me?.memorySentences?.length ?? 0
   const agentName = assistantDisplayName()
+  const available = ui.data.runtime.runtimes.filter(r => r.auth === 'ok' && !r.hidden)
+  const delegate = item => available.find(r => r.id === item?.suggestedAgent) || available[0]
+  const helper = delegate(topEp)
+  const reference = pending.map(e => e.title.match(/\b[A-Z]+[_-]\d+\b/)?.[0]).find(Boolean) || topEp?.title
 
   $('stage-header').innerHTML = `
     <div class="row" style="gap:12px;">
@@ -1587,7 +1711,7 @@ function renderChiefStage() {
           }
           <button type="button" id="mec-hdr-role-pill" class="badge badge-purple mec-clickable-badge" title="${esc(t('role_pill_tip', { name: agentName }))}">${esc(t('role_pill'))}</button>
         </div>
-        <div class="text-xs muted">${esc(tx(ui.data.me?.profile?.assistantRole || t('mec_default_role')))} · ${esc(isEn() ? 'Daily priorities, task drafts & direct chat' : '今日重点汇总、待办处理与随时对话')}</div>
+        <div class="text-xs muted">${esc(ui.data.me?.profile?.assistantRole || t('mec_default_role'))} · ${esc(t('session_chief_details'))}</div>
       </div>
     </div>
     <div class="row-wrap">
@@ -1596,8 +1720,8 @@ function renderChiefStage() {
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
         <span>${esc(t('btn_mobile_ui'))}</span>
       </a>
-      <button id="btn-mec-open-brain" class="btn-pill" style="font-weight:600">${esc(t('btn_mem_skills'))}</button>
-      ${latest ? `<button id="btn-open-latest" class="btn-purple">${esc(t('btn_open_digest'))}</button>` : ''}
+      ${setupButton(chiefSetupId(ui.data.workspace), esc)}
+      <button id="btn-open-latest" data-briefing class="btn-purple">${esc(t('past_briefings'))}</button>
       ${stopBtnHtml()}
       ${privacyBtnHtml()}
     </div>
@@ -1606,8 +1730,8 @@ function renderChiefStage() {
     toggleLanguage()
     renderAll()
   })
-  $('mec-hdr-av-btn')?.addEventListener('click', () => meCtrl.openProfileModal('assistant'))
-  $('mec-hdr-role-pill')?.addEventListener('click', () => meCtrl.openProfileModal('assistant'))
+  $('mec-hdr-av-btn')?.addEventListener('click', () => profileCtrl.openProfileModal('assistant'))
+  $('mec-hdr-role-pill')?.addEventListener('click', () => profileCtrl.openProfileModal('assistant'))
   const startHeaderRename = () => {
     ui.renamingAssistant = 'header'
     renderAll()
@@ -1625,64 +1749,56 @@ function renderChiefStage() {
     }
     hdrInp.onblur = () => { if (!canceled) void commitInlineAssistantRename(hdrInp.value) }
   }
-  $('btn-mec-open-brain')?.addEventListener('click', () => {
-    ui.brainDrawerOpen = !ui.brainDrawerOpen
-    renderMecBrainDrawer()
-  })
-  const openBtn = $('btn-open-latest')
-  if (openBtn && latest) openBtn.onclick = () => openPaper(latest.id)
 
   const stream = []
   for (const n of ui.data.notifications) stream.push({ type: 'notif', at: n.deliveredAt, n })
-  for (const r of ui.data.chiefReplies) stream.push({ type: 'reply', at: r.at, r })
+  const messages = ui.data.workspace.chief.messages
+  for (const r of messages ?? []) stream.push({ type: 'reply', at: r.at, r })
 
   const renderExpandedDecisionCard = (ep, rankLabel) => {
-    const draftText = tx(ep.customDraft || getDraftPlainText(ep))
-    const cleanTarget = tx(String(ep.targetLabel || ep.person || '').replace(/^(?:拟发往|发送至)\s*·\s*/, '').replace(/\s*（.*$/, ''))
+    const delegateTo = delegate(ep)
+    const draftText = getDraftPlainText(ep)
+    const send = approvalControl(ep, ep === shortcutEp)
     return `
       <article class="mec-focus-card">
         <div class="between">
           <div class="row" style="gap:7px;">
             <span class="badge badge-purple">${esc(rankLabel)}</span>
-            <strong style="font-size:14.5px;">${esc(tx(ep.title))}</strong>
+            <strong style="font-size:14.5px;">${esc(ep.title)}</strong>
           </div>
           <span class="badge badge-green">${esc(t('synced_from', { sor: ep.systemOfRecord }))}</span>
         </div>
-        <div class="text-xs muted" style="line-height:1.5;">${esc(ep.summary ? tx(ep.summary) : t('card_default_desc'))}</div>
+        <div class="text-xs muted" style="line-height:1.5;">${esc(ep.summary ? ep.summary : t('card_default_desc'))}</div>
         ${draftText ? `
           <div class="mec-draft-box">
             <div class="between" style="margin-bottom:4px;">
-              <span class="text-xs bold" style="color:var(--pc-agent)">${esc(t('send_to_prefix', { target: cleanTarget }))}</span>
+              <span class="text-xs bold" style="color:var(--pc-agent)">${esc(t('send_to_prefix', { target: replyTarget(ep) }))}</span>
               <span class="text-xs muted">${esc(t('edit_by_voice_hint'))}</span>
             </div>
-            <div>${esc(draftText)}</div>
+            <div class="sx-auto-text">${esc(draftText)}</div>
           </div>
         ` : ''}
         <div class="between" style="flex-wrap:wrap;gap:8px;padding-top:2px;">
           <div class="row-wrap" style="gap:6px;">
-            <button data-mec-dispatch="${esc(ep.id)}" data-mec-agent="codex" class="btn-purple" style="height:29px;padding:0 12px;">${esc(t('btn_ask_codex'))}</button>
-            <button data-mec-rewrite="${esc(ep.id)}" class="btn-pill" style="height:29px;">${esc(t('btn_softer_tone'))}</button>
+            ${delegateTo ? `<button data-mec-dispatch="${esc(ep.id)}" data-mec-agent="${esc(delegateTo.id)}" class="btn-purple" style="height:29px;padding:0 12px;">${esc(t('session_assign', { agent: delegateTo.name }))}</button>` : ''}
+            ${ep.replyStatusKey ? '' : `<button data-mec-rewrite="${esc(ep.id)}" class="btn-pill" style="height:29px;">${esc(t('btn_softer_tone'))}</button>`}
             <button data-go-desk="${esc(ep.id)}" class="btn-pill" style="height:29px;">${esc(t('btn_view_context'))}</button>
           </div>
-          <button data-mec-approve="${esc(ep.id)}" class="btn-ink-sm" style="height:30px;padding:0 15px;">${esc(t('btn_confirm_send'))}</button>
+          <button data-mec-approve="${esc(ep.id)}" ${ep === shortcutEp ? 'id="btn-approve"' : ''} ${send.disabled ? 'disabled' : ''} class="btn-ink-sm" style="height:30px;padding:0 15px;">${esc(send.label)}</button>
         </div>
       </article>
     `
   }
 
-  const headlineSentence = latest ? (tx(latest.headline) + (isEn() ? '.' : '。')) : ''
-  const leadHtml = topEp
-    ? t('briefing_lead_has_top', { headline: esc(headlineSentence), saved, top: esc(tx(topEp.title)) })
-    : t('briefing_lead_clear', { headline: esc(headlineSentence), saved })
-
-  $('stage-body').innerHTML = `
+  renderChiefBody(`
     <div class="mec-core-stage">
       <!-- Tier 1: Live Situational Pulse HUD -->
       <div class="mec-live-hud">
         <div class="row-wrap" style="gap:8px;">
           <span class="mec-hud-pill"><span class="mec-hud-dot"></span><span>${t('hud_filter', { n: saved })}</span></span>
-          <span class="mec-hud-pill"><span class="mec-hud-dot verm"></span><span>${t('hud_sandbox', { n: workingSessions.length || 1 })}</span></span>
+          <span class="mec-hud-pill"><span class="mec-hud-dot verm"></span><span>${t('hud_sandbox', { n: workingSessions.length })}</span></span>
           <span class="mec-hud-pill"><span>${t('hud_memory', { n: memCount })}</span></span>
+          ${workspace.eagerBar('global', { label: t('level_title') })}
         </div>
         ${pending.length > 0 ? `<button data-go-desk="" class="btn-link" style="font-size:12px;">${esc(t('hud_go_tasks', { n: pending.length }))}</button>` : ''}
       </div>
@@ -1690,19 +1806,7 @@ function renderChiefStage() {
       <!-- Tier 2: Proactive Report + Top 1-2 Priority Cards + Conversation Stream -->
       <div id="chief-scroll" class="mec-stream-scroll">
         <div class="mec-stream-inner">
-          <div class="mec-lead-card">
-            ${renderLivingAssistantAvatar(44)}
-            <div style="flex:1;min-width:0;">
-              <div class="between" style="margin-bottom:4px;">
-                <div class="row" style="gap:7px;">
-                  <strong style="font-size:14.5px;">${esc(t('briefing_title', { name: agentName }))}</strong>
-                  ${latest ? `<span class="badge badge-neutral">${esc(tx(latest.tab))}</span>` : ''}
-                </div>
-                ${latest ? `<button data-open-iss="${esc(latest.id)}" class="btn-link" style="font-size:12px;">${esc(t('read_full_digest'))}</button>` : ''}
-              </div>
-              <div class="text-sm leading" style="color:var(--pc-ink);">${leadHtml}</div>
-            </div>
-          </div>
+          ${workspace.chiefBriefing()}
 
           ${topEp ? renderExpandedDecisionCard(topEp, t('prio_01')) : ''}
 
@@ -1713,8 +1817,8 @@ function renderChiefStage() {
                 <div class="mec-fold-card" data-mec-expand="${esc(secondEp.id)}">
                   <div class="row" style="gap:8px;min-width:0;">
                     <span class="badge badge-neutral">#02</span>
-                    <strong class="truncate" style="font-size:13.5px;">${esc(tx(secondEp.title))}</strong>
-                    <span class="text-xs muted truncate">· ${esc(tx(secondEp.person || secondEp.systemOfRecord))}</span>
+                    <strong class="truncate" style="font-size:13.5px;">${esc(secondEp.title)}</strong>
+                    <span class="text-xs muted truncate">· ${esc(secondEp.person || secondEp.systemOfRecord)}</span>
                   </div>
                   <span class="text-xs bold" style="color:var(--pc-agent);white-space:nowrap;">${esc(t('btn_expand_inline'))}</span>
                 </div>
@@ -1728,6 +1832,8 @@ function renderChiefStage() {
             </div>
           ` : ''}
 
+          ${workspace.automations()}
+          ${renderChiefAttention(ui.data)}
           ${stream.map((s) => {
             if (s.type === 'notif') {
               return `
@@ -1736,28 +1842,31 @@ function renderChiefStage() {
                   <div class="stack-sm" style="gap:5px;">
                     <div class="row text-xs"><span class="bold">${esc(agentName)}</span><span class="badge badge-neutral">${esc(t('core_reminder', { id: s.n.decisionId }))}</span><span class="muted">${fmtTime(s.n.deliveredAt)}</span></div>
                     <div class="bubble-notice">
-                      <div class="text-sm bold">${esc(tx(s.n.reason))}</div>
-                      <div class="text-xs mono muted">${esc(t('ref_label', { refs: (s.n.knowledgeRefs || []).map(tx).join(', ') || t('none') }))}</div>
+                      <div class="text-sm bold">${esc(s.n.reason)}</div>
+                      <div class="text-xs mono muted">${esc(t('ref_label', { refs: (s.n.knowledgeRefs || []).join(', ') || t('none') }))}</div>
                       <div class="row-wrap">
                         ${s.n.episodeId ? `<button data-go-desk="${esc(s.n.episodeId)}" class="btn-agent">${esc(t('btn_view_item'))}</button>` : ''}
-                        <button data-dec="${s.n.decisionId}" class="btn-chip">${esc(t('btn_view_reason'))}</button>
+                        <button data-dec="${esc(s.n.decisionId)}" class="btn-chip">${esc(t('btn_view_reason'))}</button>
                       </div>
                     </div>
                   </div>
                 </div>`
             }
             return `
-              <div class="chat-row ${s.r.own ? 'own' : ''}">
-                ${s.r.own ? ownerAv(34) : assistantAv(34)}
-                <div class="stack-sm" style="gap:4px;align-items:${s.r.own ? 'flex-end' : 'flex-start'}">
-                  <div class="row text-xs"><span class="bold">${esc(s.r.own ? ownerDisplayName() : agentName)}</span><span class="muted">${fmtTime(s.r.at)}</span></div>
-                  <div class="${s.r.own ? 'bubble-human' : 'bubble-neutral'}">
-                    ${esc(tx(s.r.text))}
-                    ${s.r.ref ? `<div class="text-xs mono" style="color:var(--pc-agent);margin-top:4px;">${esc(t('ref_short', { ref: tx(s.r.ref) }))}</div>` : ''}
+              <div class="chat-row ${s.r.isSelf ? 'own' : ''}">
+                ${s.r.isSelf ? ownerAv(34) : assistantAv(34)}
+                <div class="stack-sm" style="gap:4px;align-items:${s.r.isSelf ? 'flex-end' : 'flex-start'}">
+                  <div class="row text-xs"><span class="bold">${esc(s.r.isSelf ? ownerDisplayName() : agentName)}</span><span class="muted">${fmtTime(s.r.at)}</span></div>
+                  <div class="${s.r.isSelf ? 'bubble-human' : 'bubble-neutral'}">
+                    <div class="sx-auto-text">${esc(s.r.text)}</div>
+                    ${s.r.reference ? `<div class="text-xs mono" style="color:var(--pc-agent);margin-top:4px;">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
+                    ${[s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
                   </div>
                 </div>
               </div>`
           }).join('')}
+          ${messages === null ? `<div role="alert" class="text-xs muted">${esc(t('chief_history_failed'))} <button class="btn-link" id="chief-retry">${t('tree_retry')}</button></div>` : ''}
+          ${workspace.chiefResults()}
         </div>
       </div>
 
@@ -1765,354 +1874,159 @@ function renderChiefStage() {
       <div class="mec-omnibar-wrap">
         <div class="mec-omnibar">
           <div class="row-wrap" style="gap:6px;">
-            ${topEp ? `<button data-qpa="${esc(t('qpa_cmd_codex', { title: topEp.title }))}" class="mec-omni-chip">${esc(t('qpa_codex_top'))}</button>` : ''}
+            ${topEp && helper ? `<button data-mec-dispatch="${esc(topEp.id)}" data-mec-agent="${esc(helper.id)}" class="mec-omni-chip">${esc(t('session_assist', { agent: helper.name }))}</button>` : ''}
             ${kwChat ? `<button data-qpa="${esc(t('qpa_cmd_sla', { h: nextH }))}" class="mec-omni-chip">${esc(t('qpa_change_sla', { h: nextH }))}</button>` : ''}
-            <button data-qpa="${esc(t('qpa_cmd_remember'))}" class="mec-omni-chip">${esc(t('qpa_remember'))}</button>
-            <button data-qpa="${esc(t('qpa_cmd_apr'))}" class="mec-omni-chip">${esc(t('qpa_why_apr'))}</button>
+            <button data-add-memory class="mec-omni-chip">${esc(t('qpa_remember'))}</button>
+            ${reference ? `<button data-qpa="${esc(t('session_question', { task: reference }))}" class="mec-omni-chip">${esc(t('session_remind', { task: reference }))}</button>` : ''}
           </div>
           <div class="composer-row" style="margin:0;">
-            <input id="pa-input" type="text" placeholder="${esc(t('omnibar_placeholder', { name: agentName }))}" />
-            <button id="pa-send" class="send-circle">↑</button>
+            <input id="pa-input" type="text" value="${esc(ui.chiefDraft ?? '')}" placeholder="${esc(t(helper ? 'session_default_prompt' : 'session_no_agent', { name: agentName, agent: helper?.name }))}" />
+            <button id="pa-send" class="send-circle" ${chiefRequest ? 'disabled' : ''} aria-label="${esc(t('session_send'))}">${chiefRequest ? '…' : '↑'}</button>
           </div>
         </div>
       </div>
     </div>
-  `
-  document.querySelectorAll('[data-open-iss]').forEach((b) => { b.onclick = () => openPaper(b.dataset.openIss) })
+  `)
   document.querySelectorAll('[data-go-desk]').forEach((b) => {
     b.onclick = () => { if (b.dataset.goDesk) ui.selectedId = b.dataset.goDesk; ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() }
   })
   document.querySelectorAll('[data-mec-expand]').forEach((b) => {
-    b.onclick = () => { ui.expandedFoldEpId = b.dataset.mecExpand; renderAll() }
-  })
-  document.querySelectorAll('[data-mec-dispatch]').forEach((b) => {
-    b.onclick = async () => {
-      const ep = ui.data.episodes.find((x) => x.id === b.dataset.mecDispatch)
-      await apiPost('/desk/jobs/dispatch', {
-        episodeId: b.dataset.mecDispatch,
-        episodeTitle: ep?.title || b.dataset.mecDispatch,
-        agent: b.dataset.mecAgent || ep?.suggestedAgent,
-      })
-      await refresh()
+    b.onclick = () => {
+      ui.expandedFoldEpId = b.dataset.mecExpand
+      renderAll()
+      $('btn-approve')?.closest('.mec-focus-card')?.scrollIntoView({ block: 'nearest' })
     }
   })
-  document.querySelectorAll('[data-mec-rewrite]').forEach((b) => {
-    b.onclick = async () => {
-      const ep = ui.data.episodes.find((x) => x.id === b.dataset.mecRewrite)
-      if (!ep) return
-      const nextText = `辛苦看下，${ep.title.split('·').pop() || '该项'} 我已安排 Codex 做只读预核，确认后第一时间同步结论～`
-      await apiPost('/desk/draft', { episodeId: ep.id, text: nextText, feedback: `${agentName} 已原地将草稿调整为温和语气。` })
-      await refresh()
-    }
+  document.querySelectorAll('[data-mec-dispatch]').forEach(b => {
+    b.onclick = () => rtCtrl.dispatchTo(b.dataset.mecDispatch, b.dataset.mecAgent)
+  })
+  document.querySelectorAll('[data-mec-rewrite]').forEach(b => {
+    b.onclick = () => reviseDraft(ui.data.episodes.find(ep => ep.id === b.dataset.mecRewrite), t('session_request'))
   })
   document.querySelectorAll('[data-mec-approve]').forEach((b) => {
-    b.onclick = () => {
-      const ep = ui.data.episodes.find((x) => x.id === b.dataset.mecApprove)
-      if (ep) triggerApprove(ep)
-    }
+    const ep = pending.find(x => x.id === b.dataset.mecApprove)
+    if (!ep) return
+    const displayed = getDraftPlainText(ep)
+    b.onclick = () => triggerApprove(ep, displayed)
   })
   document.querySelectorAll('[data-dec]').forEach((b) => { b.onclick = () => void openDecisionDrawer(Number(b.dataset.dec)) })
-  const send = async (text) => {
+  $('chief-retry')?.addEventListener('click', () => void refresh())
+  const send = async text => {
     const trimmed = String(text || '').trim()
-    if (!trimmed) return
-    if (trimmed.startsWith('记住') || trimmed.startsWith('/记住')) {
-      await apiPost('/desk/me/memory', { action: 'chat', input: trimmed.replace(/^\//, '') })
-    } else {
-      await apiPost('/desk/chief/message', { text: trimmed })
+    if (!trimmed || ui.privacy || chiefRequest || $('pa-send').disabled) return
+    const request = chiefRequest = {}
+    const mention = available.find(r => trimmed.startsWith('@' + r.name + ' '))
+    $('pa-send').disabled = true
+    $('pa-send').textContent = '…'
+    try {
+      if (mention) {
+        const result = await apiPost('/desk/sessions', { runtimeId: mention.id, prompt: trimmed.slice(mention.name.length + 2) })
+        if (chiefRequest !== request) return
+        if (ui.chiefDraft?.trim() === trimmed) ui.chiefDraft = ''
+        await refresh()
+        if (chiefRequest === request) return rtCtrl.openSessionStage(result.session.id)
+        return
+      }
+      if (/^\/?(?:记住|remember\b)/i.test(trimmed)) {
+        const input = trimmed.replace(/^\/?(?:记住|remember\b)[：:\s]*/i, '')
+        if (!input) return $('pa-input').focus()
+        await apiPost('/desk/me/memory', { action: 'chat', input })
+      } else {
+        await apiPost('/desk/chief/message', { text: trimmed })
+      }
+      if (chiefRequest !== request) return
+      if (ui.chiefDraft?.trim() === trimmed) ui.chiefDraft = ''
+      await refresh()
+      if (chiefRequest !== request) return
+      const sc = $('chief-scroll')
+      if (sc) sc.scrollTop = sc.scrollHeight
+    } catch (error) {
+      if (chiefRequest === request) setBannerError(error.message)
+    } finally {
+      finishChiefRequest(request)
     }
-    await refresh()
-    const sc = $('chief-scroll'); if (sc) sc.scrollTop = sc.scrollHeight
   }
-  document.querySelectorAll('[data-qpa]').forEach((b) => { b.onclick = () => void send(b.dataset.qpa) })
+  document.querySelector('[data-add-memory]').onclick = () => {
+    const input = $('pa-input')
+    input.value = t('session_remember') + input.value
+    ui.chiefDraft = input.value
+    input.focus()
+  }
+  document.querySelectorAll('[data-qpa]').forEach(b => { b.onclick = () => void send(b.dataset.qpa) })
   $('pa-send').onclick = () => void send($('pa-input').value)
-  $('pa-input').onkeydown = (e) => { if (e.key === 'Enter') void send($('pa-input').value) }
+  $('pa-input').oninput = e => { ui.chiefDraft = e.target.value }
+  $('pa-input').onkeydown = e => { if (e.key === 'Enter' && !e.repeat && !e.metaKey && !e.ctrlKey && !e.isComposing) void send(e.target.value) }
   drawLivingMecCanvases()
 }
 
-function openPaper(issueId) {
-  ui.selectedIssue = issueId
-  renderPaperOverlay()
-  $('paper-overlay').classList.remove('hidden')
-}
-
-function renderPaperOverlay() {
-  $('issue-tabs').innerHTML = ui.data.editions.map((ed) => `
-    <button data-iss="${esc(ed.id)}" class="${ui.selectedIssue === ed.id ? 'btn-ink-sm' : 'btn-pill'}">${esc(ed.tab)}${ui.data.readIssues[ed.id] ? ' · 已阅' : ''}</button>
-  `).join('')
-  document.querySelectorAll('[data-iss]').forEach((b) => { b.onclick = () => { ui.selectedIssue = b.dataset.iss; renderPaperOverlay() } })
-
-  const ed = ui.data.editions.find((e) => e.id === ui.selectedIssue) || ui.data.editions[0]
-  if (!ed) return
-  const read = Boolean(ui.data.readIssues[ed.id])
-  $('paper-sheet').innerHTML = `
-    <div class="masthead">
-      <div class="text-xs muted" style="letter-spacing:0.2em;text-transform:uppercase;">${esc(t('digest_eyebrow'))}</div>
-      <h1 class="serif">${esc(t('digest_title'))}</h1>
-      <div class="text-xs muted">${esc(tx(ed.vol))}</div>
-    </div>
-    <div class="paper-grid">
-      <div class="stack-md">
-        <div class="stack-sm">
-          <div class="text-xs bold" style="color:var(--pc-agent)">${esc(t('digest_lead_tag'))}</div>
-          <h2 class="serif" style="margin:0;font-size:22px;line-height:1.35;">${esc(tx(ed.headline))}</h2>
-          <p class="text-sm muted leading" style="margin:0;">${esc(tx(ed.lead))}</p>
-        </div>
-
-        ${ed.items.length ? `
-          <div class="stack-sm" style="padding-top:14px;border-top:1px solid var(--pc-line);">
-            <div class="text-xs bold muted">${esc(t('digest_changes_tag'))}</div>
-            ${ed.items.map((it) => `
-              <div class="paper-item">
-                <div>
-                  <span class="badge ${it.group === 'completed' ? 'badge-green' : 'badge-purple'}">${esc(it.group === 'completed' ? (isEn() ? 'Completed' : '已完成') : it.group === 'escalated' ? (isEn() ? 'Escalated' : '需关注') : (isEn() ? 'New' : '新增'))}</span>
-                  <span class="text-sm bold" style="margin-left:6px;">${esc(tx(it.conclusion))}</span>
-                </div>
-                ${it.episodeId ? `<button data-p-desk="${esc(it.episodeId)}" class="btn-link">${esc(t('digest_open_in_tasks'))}</button>` : ''}
-              </div>
-            `).join('')}
-          </div>` : ''}
-
-        <div class="stack-sm" style="padding-top:14px;border-top:1px solid var(--pc-line);">
-          <div class="text-xs bold muted">${esc(t('digest_todo_tag'))}</div>
-          ${ed.topPending.length ? ed.topPending.map((it, i) => `
-            <div class="paper-item">
-              <div>
-                <div class="text-sm bold"><span class="serif" style="margin-right:6px;">${i + 1}.</span>${esc(tx(it.title))}</div>
-                <div class="text-xs muted" style="margin-top:2px;">${esc(tx(it.meta))}</div>
-              </div>
-              <div class="row">
-                <button data-p-desk="${esc(it.episodeId)}" class="btn-purple">${esc(t('digest_open_in_tasks'))}</button>
-                <button data-p-canvas="${esc(it.episodeId)}" class="btn-pill">${esc(t('digest_locate_board'))}</button>
-              </div>
-            </div>
-          `).join('') : `<div class="empty-box">${esc(t('digest_empty_todo'))}</div>`}
-        </div>
-      </div>
-
-      <aside class="paper-side">
-        <div class="stack-sm">
-          <div class="text-xs bold muted">${esc(t('digest_quiet_tag'))}</div>
-          <ul class="text-xs muted leading" style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:8px;">
-            ${ed.quiet.map((q) => `<li>${esc(tx(q))}</li>`).join('')}
-          </ul>
-        </div>
-        <div class="stack-sm" style="padding-top:14px;border-top:1px solid var(--pc-line);">
-          <button id="btn-read-done" class="${read ? 'btn-green' : 'btn-ink'}">${esc(read ? (isEn() ? 'Marked as Read' : '已标记为已读') : (isEn() ? 'Mark as Read' : '标记为已读'))}</button>
-        </div>
-      </aside>
-    </div>
-  `
-  document.querySelectorAll('[data-p-desk]').forEach((b) => {
-    b.onclick = () => { $('paper-overlay').classList.add('hidden'); ui.selectedId = b.dataset.pDesk; ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() }
-  })
-  document.querySelectorAll('[data-p-canvas]').forEach((b) => {
-    b.onclick = () => {
-      const target = b.dataset.pCanvas
-      $('paper-overlay').classList.add('hidden'); ui.route = 'desk'; ui.deskSub = 'canvas'; renderAll()
-      setTimeout(() => { const n = document.querySelector(`[data-node-id="${CSS.escape(target)}"]`); if (n) { n.classList.add('pulse-focus'); setTimeout(() => n.classList.remove('pulse-focus'), 2500) } }, 80)
-    }
-  })
-  $('btn-read-done').onclick = async () => {
-    await apiPost('/desk/editions/read', { id: ed.id, read: !read })
-    await refresh()
-    renderPaperOverlay()
-  }
-}
-
-/* ==================== REAL FEISHU ACCOUNT CHATS ==================== */
-async function ensureRoomMessages(roomId) {
-  const session = ui.data?.chats?.session
-  if (!session || ui.roomLoading[roomId]) return
-  ui.roomLoading[roomId] = true
-  try {
-    const res = await apiGet(`/core/account/chats/${encodeURIComponent(roomId)}/messages?session=${encodeURIComponent(session)}`)
-    ui.roomMessages[roomId] = [...(res.items || [])].reverse()
-  } catch (err) {
-    setBannerError(`读取会话 ${roomId} 失败：${err.message}`)
-  } finally {
-    ui.roomLoading[roomId] = false
-    if (ui.route === `room:${roomId}`) renderRoomStage(roomId)
-  }
-}
-
-function renderRoomStage(roomId) {
-  const room = (ui.data.chats?.items || []).find((r) => r.id === roomId)
-  if (!room) { $('stage-body').innerHTML = '<div class="empty-box" style="margin:24px;">会话不可见。</div>'; return }
-  const linked = ui.data.episodes.find((e) => e.roomId === roomId && e.status === 'pending')
-  const coreMsgs = ui.roomMessages[roomId]
-
-  $('stage-header').innerHTML = `
-    <div>
-      <h1 class="stage-title">${esc(room.name)}</h1>
-      <div class="text-xs muted">飞书 · 真实 Core 只读历史与本地草稿（${esc(room.id)}）</div>
-    </div>
-    <div class="row-wrap">
-      ${linked ? `<button id="btn-room-ep" class="btn-purple">${esc(isEn() ? 'Linked open task → Go to Tasks' : '关联待处理事项 → 去待办')}</button>` : ''}
-      <button id="btn-room-reload" class="btn-pill">刷新历史</button>
-      ${stopBtnHtml()}
-      ${privacyBtnHtml()}
-    </div>
-  `
-  const rEp = $('btn-room-ep')
-  if (rEp && linked) rEp.onclick = () => { ui.selectedId = linked.id; ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() }
-  $('btn-room-reload').onclick = () => void ensureRoomMessages(roomId)
-
-  $('stage-body').innerHTML = `
-    <div class="chat-col">
-      <div class="chat-scroll">
-        ${!coreMsgs
-          ? '<div class="text-xs muted">正在从本机 Core 加载官方会话历史…</div>'
-          : [
-              ...coreMsgs.map((m) => `
-                <div class="chat-row">
-                  ${m.own ? ownerAv(36) : avatarHtml(roomAvatar(room), 36)}
-                  <div class="stack-sm" style="gap:4px;">
-                    <div class="row text-xs">
-                      <span class="bold">${esc(m.name || m.author)}</span>
-                      <span class="badge ${m.role === 'bot' ? 'badge-solid-purple' : 'badge-solid-green'}">${m.role === 'bot' ? 'Bot' : 'Human'}</span>
-                      <span class="muted">${fmtTime(Date.parse(m.displayTime))}</span>
-                    </div>
-                    <div class="${m.role === 'bot' ? 'bubble-neutral' : 'bubble-human'}">${esc(m.text ?? `[${m.kind}]`)}</div>
-                  </div>
-                </div>
-              `),
-            ].join('')}
-      </div>
-      <div class="chat-foot">
-        <div class="row text-xs muted">${ownerAv(18)}<span>发言身份 <strong>${esc(ownerDisplayName())}</strong> · 本地草稿持久化于浏览器 localStorage</span></div>
-        <div class="composer-row">
-          <input id="room-draft-in" type="text" value="${esc(ui.roomDrafts[roomId] || '')}" placeholder="在此会话保存草稿（切换视图或刷新页面保留）" />
-          <span class="send-circle disabled" title="只读草稿模式">↑</span>
-        </div>
-      </div>
-    </div>
-  `
-  $('room-draft-in').oninput = (e) => { saveDraft(roomId, e.target.value); renderSidebar() }
-}
-
-/* ==================== WORKER AGENT EXECUTION THREAD ==================== */
-function renderAgentStage(agentId) {
-  const ag = agentOf(agentId)
-  if (!ag) return
-  const logs = ui.data.agentLogs?.[agentId] ?? []
-  const rec = ui.data.episodes.find((e) => e.status === 'pending' && e.suggestedAgent === agentId) || ui.data.episodes.find((e) => e.status === 'pending')
-  $('stage-header').innerHTML = `
-    <div class="row" style="gap:12px;">
-      ${avatarHtml({ img: ag.img }, 38)}
-      <div>
-        <div class="row"><h1 class="stage-title">${esc(ag.name)}</h1><span class="badge badge-purple">本机 Worker</span></div>
-        <div class="text-xs muted">${esc(ag.role)} · ${esc(isEn() ? 'Results update task reply drafts' : '结果自动更新待办回复草稿')}</div>
-      </div>
-    </div>
-    <div class="row-wrap">
-      ${rec ? `<button id="btn-run-ag" class="btn-agent">执行：${esc(rec.title.split('·').pop()?.trim())}</button>` : ''}
-      ${stopBtnHtml()}
-      ${privacyBtnHtml()}
-    </div>
-  `
-  const runBtn = $('btn-run-ag')
-  if (runBtn && rec) runBtn.onclick = async () => { await apiPost('/desk/jobs/dispatch', { agent: agentId, episodeId: rec.id, episodeTitle: rec.title }); await refresh() }
-
-  $('stage-body').innerHTML = `
-    <div class="desk-detail">
-      <div class="detail-inner">
-        <div class="panel-neutral text-xs muted leading">
-          ${esc(isEn()
-            ? 'Each run is a Core harness run on this ACP runtime, sandboxed and bound to the source item. Tool calls that need approval stop and wait for you.'
-            : '每次执行都是 Core 在该 ACP 运行时上启动的沙箱任务，并绑定来源事项；需要审批的工具调用会停下来等你确认。')}
-        </div>
-        ${logs.map((l) => `
-          <div class="panel-card">
-            <div class="between text-xs">
-              <span class="bold">${esc(l.title)}</span>
-              <span class="badge ${l.status === 'done' ? 'badge-green' : l.status === 'running' ? 'badge-purple' : l.status === 'stale' ? 'badge-warn' : 'badge-neutral'}">
-                ${l.status === 'done' ? '已完成 · 已回填草稿' : l.status === 'running' ? '运行中…' : l.status === 'stale' ? '输入已过期' : '待命'}
-              </span>
-            </div>
-            <div class="text-xs muted leading">${esc(l.detail)}</div>
-            <div class="between text-xs muted">
-              <span class="mono">${fmtTime(l.at)} · rev.${l.boundRev}</span>
-              ${l.episodeId ? `<button data-ag-ep="${esc(l.episodeId)}" class="btn-link">${esc(isEn() ? 'Open in Tasks →' : '回待办查看 →')}</button>` : ''}
-            </div>
-          </div>
-        `).join('')}
-      </div>
-    </div>
-  `
-  document.querySelectorAll('[data-ag-ep]').forEach((b) => {
-    b.onclick = () => { ui.identity = 'me'; ui.selectedId = b.dataset.agEp; ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() }
-  })
-}
-
-/* ==================== REAL EVIDENCE DRAWERS ==================== */
 async function openObservationDrawer(oblId, obsId) {
-  $('drawer-title').textContent = `业务查证 #${obsId}`
-  $('drawer-sub').textContent = '来自本机 Core /api/obligations/.../observations'
-  $('drawer-body').innerHTML = '<div class="text-xs muted">读取中…</div>'
+  $('drawer-title').textContent = t('desk_detail_observation', { id: obsId })
+  $('drawer-sub').textContent = t('desk_detail_source', { path: '/api/obligations/.../observations' })
+  $('drawer-body').innerHTML = `<div class="text-xs muted">${esc(t('desk_detail_loading'))}</div>`
   $('source-drawer').classList.remove('hidden')
   try {
     const d = await apiGet(`/core/obligations/${oblId}/observations/${obsId}`)
     $('drawer-body').innerHTML = `
-      <div class="badge badge-green">SoR 实时查证 · ${esc(d.capability)}</div>
-      <div class="text-xs muted mono">实体：${esc(d.entity)}</div>
-      <div class="text-xs muted">观测时间：${fmtTime(d.observedAt)} · 核验时间：${fmtTime(d.checkedAt)}</div>
+      <div class="badge badge-green">${esc(t('desk_detail_live_check'))} · ${esc(d.capability)}</div>
+      <div class="text-xs muted mono">${esc(t('desk_detail_entity'))}${esc(d.entity)}</div>
+      <div class="text-xs muted">${esc(t('desk_detail_check_times', { observed: fmtTime(d.observedAt), checked: fmtTime(d.checkedAt) }))}</div>
       <div class="stack-sm">
-        ${(d.fields || []).map((f) => `<div class="kv-row"><span class="muted">${esc(f.label?.zh || f.key)}</span><span class="bold mono">${esc(typeof f.value === 'boolean' ? (f.value ? '是' : '否') : f.value)}</span></div>`).join('')}
+        ${(d.fields || []).map((f) => `<div class="kv-row"><span class="muted">${esc(f.label?.[isEn() ? 'en' : 'zh'] || f.key)}</span><span class="bold mono">${esc(typeof f.value === 'boolean' ? t(f.value ? 'mac_settings_yes' : 'mac_settings_no') : f.value)}</span></div>`).join('')}
       </div>
     `
   } catch (err) {
-    $('drawer-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">读取失败：${esc(err.message)}</div>`
+    $('drawer-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">${esc(t('desk_detail_read_failed'))}${esc(err.message)}</div>`
   }
 }
 
 async function openMessageDrawer(oblId, eventRef) {
-  $('drawer-title').textContent = '原对话定位'
-  $('drawer-sub').textContent = '来自本机 Core /api/obligations/.../message'
-  $('drawer-body').innerHTML = '<div class="text-xs muted">读取中…</div>'
+  $('drawer-title').textContent = t('desk_detail_message_location')
+  $('drawer-sub').textContent = t('desk_detail_source', { path: '/api/obligations/.../message' })
+  $('drawer-body').innerHTML = `<div class="text-xs muted">${esc(t('desk_detail_loading'))}</div>`
   $('source-drawer').classList.remove('hidden')
   try {
     const d = await apiGet(`/core/obligations/${oblId}/message?event=${encodeURIComponent(eventRef)}`)
-    $('drawer-title').textContent = `原对话 · ${d.title}`
+    $('drawer-title').textContent = `${t('desk_detail_original_thread')} · ${d.title}`
     $('drawer-body').innerHTML = (d.items || []).map((m) => {
       const hit = m.id === d.focus
       return `
         <div class="msg-anchor ${hit ? 'hit' : ''}">
           <div class="between text-xs muted"><span class="bold" style="color:var(--pc-ink)">${esc(m.name)}</span><span>${fmtTime(m.at)}</span></div>
           <div class="text-sm">${esc(m.text)}</div>
-          ${hit ? '<div class="text-xs bold" style="color:var(--pc-agent)">▲ 当前引用锚点</div>' : ''}
+          ${hit ? `<div class="text-xs bold" style="color:var(--pc-agent)">${esc(t('desk_detail_cited_message'))}</div>` : ''}
         </div>
       `
     }).join('')
   } catch (err) {
-    $('drawer-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">读取失败：${esc(err.message)}</div>`
+    $('drawer-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">${esc(t('desk_detail_read_failed'))}${esc(err.message)}</div>`
   }
 }
 
 async function openDecisionDrawer(decId) {
-  $('drawer-title').textContent = `判断依据 #${decId}`
-  $('drawer-sub').textContent = '来自本机 Core /api/decisions'
-  $('drawer-body').innerHTML = '<div class="text-xs muted">读取中…</div>'
+  $('drawer-title').textContent = t('desk_detail_decision_title', { id: decId })
+  $('drawer-sub').textContent = t('desk_detail_source', { path: '/api/decisions' })
+  $('drawer-body').innerHTML = `<div class="text-xs muted">${esc(t('desk_detail_loading'))}</div>`
   $('source-drawer').classList.remove('hidden')
   try {
     const d = await apiGet(`/core/decisions/${decId}`)
     $('drawer-body').innerHTML = `
-      <div class="kv-row"><span class="muted">项目</span><span class="bold">${esc(d.project)}</span></div>
-      <div class="kv-row"><span class="muted">决定</span><span class="bold">${esc(d.choice)}</span></div>
-      <div class="kv-row"><span class="muted">判断时间</span><span class="mono">${fmtTime(d.asOf)}</span></div>
+      <div class="kv-row"><span class="muted">${esc(t('desk_detail_project'))}</span><span class="bold">${esc(d.project)}</span></div>
+      <div class="kv-row"><span class="muted">${esc(t('desk_detail_decision'))}</span><span class="bold">${esc(d.choice)}</span></div>
+      <div class="kv-row"><span class="muted">${esc(t('desk_detail_decision_time'))}</span><span class="mono">${fmtTime(d.asOf)}</span></div>
       <div class="panel-neutral text-xs leading">${esc(d.reason)}</div>
-      <div class="text-xs bold">知识引用</div>
-      ${(d.knowledgeRefs || []).map((k) => `<div class="kv-row"><span class="mono">${esc(k)}</span></div>`).join('') || '<div class="text-xs muted">无</div>'}
-      <div class="text-xs bold">${esc(isEn() ? 'Original Sources' : '原文与来源引用')}</div>
-      ${(d.evidenceRefs || []).map((e) => `<div class="kv-row"><span class="mono truncate">${esc(e)}</span></div>`).join('') || '<div class="text-xs muted">无</div>'}
+      <div class="text-xs bold">${esc(t('desk_detail_knowledge_refs'))}</div>
+      ${(d.knowledgeRefs || []).map((k) => `<div class="kv-row"><span class="mono">${esc(k)}</span></div>`).join('') || `<div class="text-xs muted">${esc(t('none'))}</div>`}
+      <div class="text-xs bold">${esc(t('desk_detail_original_sources'))}</div>
+      ${(d.evidenceRefs || []).map((e) => `<div class="kv-row"><span class="mono truncate">${esc(e)}</span></div>`).join('') || `<div class="text-xs muted">${esc(t('none'))}</div>`}
     `
   } catch (err) {
-    $('drawer-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">读取失败：${esc(err.message)}</div>`
+    $('drawer-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">${esc(t('desk_detail_read_failed'))}${esc(err.message)}</div>`
   }
 }
 
 /* ==================== REAL E3 RULE DRY-RUN & MANAGER ==================== */
 async function openRuleModal(originId) {
-  $('rule-modal-body').innerHTML = '<div class="text-xs muted">正在向 Core 请求规则提案…</div>'
+  $('rule-modal-body').innerHTML = `<div class="text-xs muted">${esc(t('desk_detail_rule_loading'))}</div>`
   $('modal-rule').classList.remove('hidden')
   try {
     const proposal = await apiGet(`/core/obligations/${originId}/rule`)
@@ -2120,7 +2034,7 @@ async function openRuleModal(originId) {
     ui.ruleState = { originId, proposal, selected, dryRun: null, ack: new Set(), busy: false, error: '' }
     await runRuleDryRun()
   } catch (err) {
-    $('rule-modal-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">无法获取规则提案：${esc(err.message)}</div>`
+    $('rule-modal-body').innerHTML = `<div class="text-xs" style="color:var(--pc-danger)">${esc(t('desk_detail_rule_failed'))}${esc(err.message)}</div>`
   }
 }
 
@@ -2128,7 +2042,7 @@ async function runRuleDryRun() {
   const rs = ui.ruleState
   if (!rs) return
   const leaves = rs.proposal.conditions.filter((_, i) => rs.selected.has(i)).map((c) => c.leaf)
-  if (!leaves.length) { rs.dryRun = null; rs.error = '至少保留 1 条条件。'; renderRuleModal(); return }
+  if (!leaves.length) { rs.dryRun = null; rs.error = t('desk_detail_rule_required'); renderRuleModal(); return }
   rs.busy = true; rs.error = ''; renderRuleModal()
   try {
     const dr = await apiPost('/core/rules/dry-run', { origin: rs.originId, predicate: { all: leaves } })
@@ -2148,7 +2062,7 @@ function renderRuleModal() {
   const dr = rs.dryRun
   const allAcked = dr && (dr.affected || []).every((a) => rs.ack.has(a.id))
   $('rule-modal-body').innerHTML = `
-    <div class="text-xs bold">选择匹配条件（实时调用 Core /api/rules/dry-run）</div>
+    <div class="text-xs bold">${esc(t('desk_detail_rule_conditions'))}</div>
     <div class="stack-sm" style="gap:6px;">
       ${rs.proposal.conditions.map((c, i) => `
         <label class="check-row">
@@ -2158,10 +2072,10 @@ function renderRuleModal() {
       `).join('')}
     </div>
     ${rs.error ? `<div class="text-xs" style="color:var(--pc-danger)">${esc(rs.error)}</div>` : ''}
-    ${rs.busy ? '<div class="text-xs muted">正在干跑最近 7 天记录…</div>' : dr ? `
+    ${rs.busy ? `<div class="text-xs muted">${esc(t('desk_detail_rule_busy'))}</div>` : dr ? `
       <div class="panel-neutral text-xs stack-sm" style="gap:6px;">
         <div class="bold">${esc(dr.description)}</div>
-        <div class="muted">共扫描 ${dr.total} 条 · 将一并忽略 ${(dr.affected || []).length} 条未结事项 · proof <span class="mono">${esc(dr.proof.slice(0, 10))}</span></div>
+        <div class="muted">${esc(t('desk_detail_rule_results', { total: dr.total, affected: (dr.affected || []).length }))} <span class="mono">${esc(dr.proof.slice(0, 10))}</span></div>
         ${(dr.affected || []).map((a) => `
           <label class="check-row" style="background:#fff;">
             <input type="checkbox" data-rack="${esc(a.id)}" ${rs.ack.has(a.id) ? 'checked' : ''} />
@@ -2171,8 +2085,8 @@ function renderRuleModal() {
       </div>
     ` : ''}
     <div class="modal-foot">
-      <button id="r-cancel" class="btn-pill">取消</button>
-      <button id="r-activate" ${!dr || rs.busy || !allAcked ? 'disabled' : ''} class="btn-ink">启用规则（写入 Core）</button>
+      <button id="r-cancel" class="btn-pill">${esc(t('session_cancel'))}</button>
+      <button id="r-activate" ${!dr || rs.busy || !allAcked ? 'disabled' : ''} class="btn-ink">${esc(t('desk_detail_rule_activate'))}</button>
     </div>
   `
   document.querySelectorAll('[data-rc]').forEach((cb) => {
@@ -2214,18 +2128,18 @@ function openRulesManager() {
         <div class="panel-card" style="padding:12px 14px;gap:8px;">
           <div class="between text-xs">
             <span class="bold">${esc(r.description)}</span>
-            <span class="badge ${r.status === 'active' ? 'badge-green' : 'badge-neutral'}">${r.status === 'active' ? '生效中' : '已停用'}</span>
+            <span class="badge ${r.status === 'active' ? 'badge-green' : 'badge-neutral'}">${esc(t(r.status === 'active' ? 'profile_active' : 'settings_disabled'))}</span>
           </div>
           <div class="between text-xs muted">
-            <span>已忽略 ${r.effects} 项 · v${r.version}</span>
+            <span>${esc(t('desk_detail_rule_effects', { n: r.effects, version: r.version }))}</span>
             <div class="row">
-              ${r.status === 'active' ? `<button data-rdis="${esc(r.id)}" data-rver="${r.version}" class="btn-pill">停用</button>` : ''}
-              <button data-rdel="${esc(r.id)}" data-rver="${r.version}" class="btn-outline-danger">删除</button>
+              ${r.status === 'active' ? `<button data-rdis="${esc(r.id)}" data-rver="${r.version}" class="btn-pill">${esc(t('package_disable'))}</button>` : ''}
+              <button data-rdel="${esc(r.id)}" data-rver="${r.version}" class="btn-outline-danger">${esc(t('profile_delete'))}</button>
             </div>
           </div>
         </div>
       `).join('')
-    : `<div class="empty-box">${esc(isEn() ? 'No active mute rules yet. Click "Mute similar…" on any task to create one.' : '暂无已启用过滤规则。可在任意待办事项中点「以后这类少提醒…」创建。')}</div>`
+    : `<div class="empty-box">${esc(t('desk_detail_rules_empty'))}</div>`
   $('modal-rules-list').classList.remove('hidden')
   document.querySelectorAll('[data-rdis]').forEach((b) => {
     b.onclick = async () => {
@@ -2261,7 +2175,7 @@ function closeThemeQuickPick(commitId = null) {
   $('btn-dock-theme')?.classList.remove('active')
   if (commitId) {
     const applied = themeEngine.commitTheme(commitId)
-    meCtrl?.notifyThemeCommitted?.(`颜色主题已切换为：${applied.name}`)
+    profileCtrl?.notifyThemeCommitted?.(`颜色主题已切换为：${applied.name}`)
   } else {
     themeEngine.cancelPreview()
   }
@@ -2323,11 +2237,11 @@ function renderThemeQuickPick(focusInput = false) {
               </span>
               <div style="min-width:0;flex:1">
                 <div class="row" style="gap:6px">
-                  <span class="bold truncate" style="font-size:13px">${esc(tx(tItem.name))}</span>
+                  <span class="bold truncate" style="font-size:13px">${esc(themeText(tItem))}</span>
                   ${committed ? `<span class="badge badge-green" style="font-size:10px;padding:1px 6px">${esc(t('qp_active_badge'))}</span>` : ''}
                   ${!tItem.builtin ? '<span class="badge badge-purple" style="font-size:10px;padding:1px 6px">JSON</span>' : ''}
                 </div>
-                <div class="text-xs muted truncate" style="margin-top:1px">${esc(tx(tItem.subtitle || tItem.id))}</div>
+                <div class="text-xs muted truncate" style="margin-top:1px">${esc(themeText(tItem, 'subtitle') || tItem.id)}</div>
               </div>
             </div>
             <span class="mono text-xs muted" style="flex-shrink:0">${esc(tItem.uiTheme || tItem.type)}</span>
@@ -2434,7 +2348,7 @@ function renderThemeQuickPick(focusInput = false) {
   })
   $('vsc-qp-open-studio')?.addEventListener('click', () => {
     closeThemeQuickPick(themeEngine.getActiveThemeId())
-    meCtrl.openSettingsModal('appearance')
+    profileCtrl.openSettingsModal('appearance')
   })
   modal.onclick = (e) => {
     if (e.target === modal) closeThemeQuickPick(null)
@@ -2445,20 +2359,20 @@ function openPalette() {
   const curTheme = themeEngine.getActiveTheme()
   const aName = assistantDisplayName()
   const cmds = [
-    { label: t('cmd_theme', { name: tx(curTheme.name) }), hint: '⌘K ⌘T', kw: 'theme color dark light 主题 换肤 颜色 深色 浅色', fn: () => { openThemeQuickPick() } },
+    { label: t('cmd_theme', { name: themeText(curTheme) }), hint: '⌘K ⌘T', kw: 'theme color dark light 主题 换肤 颜色 深色 浅色', fn: () => { openThemeQuickPick() } },
     { label: t('cmd_lang_toggle'), hint: '🌐', kw: 'language english chinese 语言 英文 中文 i18n', fn: () => { toggleLanguage(); renderAll() } },
     { label: t('cmd_mobile'), hint: '📱', kw: 'mobile phone ios 手机 移动 随身', fn: () => { window.location.href = '/mobile' } },
-    { label: t('cmd_theme_json'), hint: '⌘,', kw: 'theme json vscode appearance 外观 导入 自定义', fn: () => { meCtrl.openSettingsModal('appearance') } },
-    { label: t('cmd_me_space'), hint: '⌘0', kw: 'me space 我', fn: () => { meCtrl.toggleMeStage() } },
-    { label: t('cmd_routines'), hint: '↵', kw: 'routines 自动任务', fn: () => { meCtrl.openMeStage('routines') } },
-    { label: t('cmd_skills'), hint: '↵', kw: 'skills agent 技能 模板', fn: () => { ui.route = 'library'; renderAll() } },
-    { label: t('cmd_conns'), hint: '↵', kw: 'connectors 连接 应用', fn: () => { meCtrl.openMeStage('connectors') } },
-    { label: t('cmd_memory'), hint: '↵', kw: 'memory soul 记忆 偏好', fn: () => { meCtrl.openMeStage('memory') } },
+    { label: t('cmd_theme_json'), hint: '↵', kw: 'theme json vscode appearance 外观 导入 自定义', fn: () => { profileCtrl.openSettingsModal('appearance') } },
+    { label: t('brain_title'), hint: '⌘0', kw: 'brain 大脑', fn: () => workspace.brain() },
+    { label: t('cmd_routines'), hint: '↵', kw: 'routines 自动任务', fn: () => { workspace.go('chief'); document.querySelector('.sx-autos')?.scrollIntoView() } },
+    { label: t('cmd_skills'), hint: '↵', kw: 'skills 技能', fn: () => { workspace.brain('skills') } },
+    { label: t('cmd_conns'), hint: '↵', kw: 'sources connectors 来源 连接', fn: () => { workspace.settings('sources') } },
+    { label: t('cmd_memory'), hint: '↵', kw: 'memory soul 记忆 偏好', fn: () => { workspace.brain('you') } },
     { label: t('cmd_tasks_list'), hint: '⌘1', kw: 'tasks list 待办 列表', fn: () => { ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() } },
     { label: t('cmd_tasks_board'), hint: '⌘2', kw: 'board canvas 关联看板', fn: () => { ui.route = 'desk'; ui.deskSub = 'canvas'; renderAll() } },
     { label: t('cmd_mec_home', { name: aName }), hint: '⌘3', kw: 'mec chief personal agent', fn: () => { ui.route = 'chief'; ui.chiefUnread = false; renderAll() } },
-    { label: t('cmd_profile'), hint: '↵', kw: 'avatar profile 头像 名字', fn: () => { meCtrl.openProfileModal('me') } },
-    { label: t('cmd_settings'), hint: '⌘,', kw: 'settings 设置', fn: () => { meCtrl.openSettingsModal('general') } },
+    { label: t('cmd_profile'), hint: '↵', kw: 'avatar profile 头像 名字', fn: () => { profileCtrl.openProfileModal('me') } },
+    { label: t('cmd_settings'), hint: '⌘,', kw: 'settings market 设置 市场', fn: () => { workspace.settings() } },
     { label: t('cmd_toggle_rail'), hint: '⌘⇧B', kw: 'dock rail 左轨', fn: () => { rtCtrl.toggleDockCollapse() } },
   ]
   $('palette-input').placeholder = t('palette_placeholder', { name: aName })
@@ -2473,12 +2387,43 @@ function openPalette() {
     $('palette-list').querySelectorAll('[data-pcmd]').forEach((b) => {
       b.onclick = async () => { $('modal-palette').classList.add('hidden'); await cmds[Number(b.dataset.pcmd)].fn() }
     })
+    if (!matched.length && filter.trimStart().startsWith('>')) {
+      $('palette-list').innerHTML = `<p class="text-xs muted" role="status">${esc(t('palette_no_match'))}</p>`
+    }
     return matched
   }
   $('palette-input').value = ''
   paintCmds('')
-  $('palette-input').oninput = () => paintCmds($('palette-input').value)
-  $('modal-palette').dataset.matchedFirst = '0'
+  const input = $('palette-input')
+  input.oninput = () => paintCmds(input.value)
+  input.onkeydown = async event => {
+    if (event.key !== 'Enter' || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+      event.isComposing || event.keyCode === 229 || ui.privacy) return
+    event.preventDefault()
+    const text = input.value.trim()
+    if (!text || event.repeat || $('modal-palette').classList.contains('hidden')) return
+    if (text.startsWith('>')) {
+      const [first] = paintCmds(text)
+      if (!first || text === '>') return
+      $('modal-palette').classList.add('hidden')
+      return first.fn()
+    }
+    if (chiefRequest) return setBannerError(t('mac_assistant_wait'))
+    const request = chiefRequest = {}
+    $('modal-palette').classList.add('hidden')
+    try {
+      await apiPost('/desk/chief/message', { text })
+      if (chiefRequest !== request) return
+      workspace.go('chief')
+      await refresh()
+    } catch (error) {
+      if (chiefRequest === request) {
+        if (!ui.chiefDraft) ui.chiefDraft = text
+        workspace.go('chief')
+        setBannerError(error.message)
+      }
+    } finally { finishChiefRequest(request) }
+  }
   $('modal-palette').classList.remove('hidden')
   $('palette-input').focus()
 }
@@ -2486,25 +2431,19 @@ function openPalette() {
 /* ==================== GLOBAL BINDINGS ==================== */
 const btnPalette = $('btn-palette')
 if (btnPalette) btnPalette.onclick = openPalette
-$('palette-input').onkeydown = async (e) => {
-  if (e.key === 'Enter' && $('palette-input').value.trim()) {
-    const text = $('palette-input').value.trim()
-    $('modal-palette').classList.add('hidden')
-    await apiPost('/desk/chief/message', { text })
-    ui.route = 'chief'; ui.chiefUnread = false
-    await refresh()
-  }
-}
 $('modal-palette').onclick = (e) => { if (e.target === $('modal-palette')) $('modal-palette').classList.add('hidden') }
 $('drawer-close').onclick = () => $('source-drawer').classList.add('hidden')
-$('paper-close').onclick = () => $('paper-overlay').classList.add('hidden')
-$('paper-overlay').onclick = (e) => { if (e.target === $('paper-overlay')) $('paper-overlay').classList.add('hidden') }
 $('rule-close').onclick = () => $('modal-rule').classList.add('hidden')
 $('rules-list-close').onclick = () => $('modal-rules-list').classList.add('hidden')
 $('info-close').onclick = () => $('modal-info').classList.add('hidden')
-$('btn-unfreeze').onclick = async () => { await apiPost('/desk/outbound/stop', { frozen: false }); await refresh() }
-$('btn-privacy-off').onclick = () => { ui.privacy = false; $('stage-wrap').classList.remove('privacy-blur'); $('privacy-veil').classList.add('hidden') }
-$('undo-btn').onclick = () => clearUndo(true)
+$('btn-unfreeze').onclick = () => ui.data.meta.stopUnknown ? refresh() : changePause(false)
+veil.addEventListener('cancel', event => event.preventDefault())
+$('btn-privacy-off').onclick = () => {
+  veil.close()
+  syncUndoVisibility()
+}
+document.addEventListener('visibilitychange', syncUndoVisibility)
+$('undo-btn').onclick = () => clearUndo()
 
 $('btn-dock-lang')?.addEventListener('click', () => {
   toggleLanguage()
@@ -2519,20 +2458,54 @@ onLanguageChange(() => {
   void refresh()
 })
 
-let meCtrl = null
+let profileCtrl = null
 const rtCtrl = createRuntimeController({
-  $, ui, esc, fmtTime, apiPost, refresh, renderAll, stopBtnHtml, privacyBtnHtml, openInfoModal, avatarHtml,
-  onDockCollapseChange: (collapsed) => meCtrl?.syncDockCollapsedFromRail(collapsed),
+  $, ui, esc, fmtTime, apiGet, apiPost, refresh, renderAll, stopBtnHtml, privacyBtnHtml, openInfoModal, avatarHtml,
+  onAssistants: () => workspace.settings('assistants'),
+  onNewAssistant: () => workspace.newAssistant(),
+  onDockCollapseChange: (collapsed) => profileCtrl?.syncDockCollapsedFromRail(collapsed),
 })
-meCtrl = createMeController({
-  $, ui, esc, uuid, fmtTime, apiPost, refresh, renderAll, stopBtnHtml, privacyBtnHtml, showUndo, openPaper, bindStageChrome, rtCtrl,
-  themeEngine, openThemeQuickPick,
+profileCtrl = createProfileController({
+  $, ui, esc, uuid, fmtTime, apiPost, refresh, renderAll, stopBtnHtml, privacyBtnHtml, showUndo, bindStageChrome, rtCtrl,
+  themeEngine, openThemeQuickPick, showVeil,
 })
-meCtrl.applyInitialDockPref()
+profileCtrl.applyInitialDockPref()
+const workspace = createWorkspace({
+  $, ui, esc, apiGet, apiPost, apiWrite: deskApi.apiWrite, refresh, renderAll,
+  avatarHtml, renderLivingAssistantAvatar, drawLivingMecCanvases, assistantDisplayName,
+  openInfo: openInfoModal, openSettings: profileCtrl.openSettingsModal, openRules: openRulesManager,
+  error: setBannerError, rtCtrl, reviseDraft,
+  triggerApprove,
+})
+$('btn-app-settings').onclick = () => workspace.settings()
+
+function approveShortcut(e) {
+  if (e.defaultPrevented || (ui.route !== 'chief' && !(ui.route === 'desk' && ui.deskSub === 'queue'))) return
+  e.preventDefault()
+  if (e.repeat || e.isComposing || e.altKey || e.shiftKey || document.hidden || ui.privacy || !sendingEnabled()) return
+  const editing = el => el?.isContentEditable || el?.closest?.('input, textarea, select, [contenteditable], [role="textbox"]')
+  if (editing(e.target) || editing(document.activeElement)) return
+  if (document.querySelector(`dialog[open], #mec-boot-splash, #sx-setup,
+    :is(.modal-backdrop, [role="dialog"], [role="alertdialog"], [aria-modal="true"], .drawer,
+        .popover-menu, .floating-menu, .dock-overflow-pop, .menubar-pop, .micro-toast, .undo-toast):not(.hidden):not([hidden])`)) return
+  const button = $('btn-approve')
+  if (!button || button.disabled || button.closest('.hidden, [hidden], [inert]')) return
+  if (e.target?.closest?.('button') && e.target !== button) return
+  const draft = button.closest('.panel-card, .mec-focus-card')?.querySelector('#custom-draft-box, .composer-box, .mec-draft-box')
+  if (!draft) return
+  const box = draft.getBoundingClientRect()
+  if (!draft.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))) return
+  button.click()
+}
 
 let cmdKChordUntil = 0
 document.addEventListener('keydown', (e) => {
   const mod = e.metaKey || e.ctrlKey
+  if (ui.privacy) {
+    if (mod || e.altKey || e.repeat || e.key === 'Escape') e.preventDefault()
+    return
+  }
+  if (e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return
   if (themePickerState.open && e.key === 'Escape') {
     e.preventDefault()
     closeThemeQuickPick(null)
@@ -2553,25 +2526,21 @@ document.addEventListener('keydown', (e) => {
   if (mod && e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); rtCtrl.toggleDockCollapse() }
   else if (e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)) { e.preventDefault(); rtCtrl.focusSlotByNumber(Number(e.key)) }
   else if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); cmdKChordUntil = Date.now() + 2200; openPalette() }
-  else if (mod && e.key === ',') { e.preventDefault(); meCtrl.openSettingsModal() }
-  else if (mod && e.key === '0') { e.preventDefault(); meCtrl.toggleMeStage() }
+  else if (mod && e.key === ',') { e.preventDefault(); workspace.settings() }
+  else if (mod && e.key === '0') { e.preventDefault(); $('modal-palette').classList.add('hidden'); workspace.brain() }
   else if (mod && e.key === '1') { e.preventDefault(); ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() }
   else if (mod && e.key === '2') { e.preventDefault(); ui.route = 'desk'; ui.deskSub = 'canvas'; renderAll() }
   else if (mod && e.key === '3') { e.preventDefault(); ui.route = 'chief'; ui.chiefUnread = false; renderAll() }
-  else if (mod && e.key === 'Enter' && ui.route === 'desk' && ui.deskSub === 'queue') {
-    e.preventDefault()
-    const ep = ui.data?.episodes?.find((x) => x.id === ui.selectedId)
-    if (ep && ep.status === 'pending' && !ep.staleReason) triggerApprove(ep)
-  } else if (e.key === 'Escape') {
+  else if (mod && e.key === 'Enter') approveShortcut(e)
+  else if (e.key === 'Escape') {
     $('modal-palette').classList.add('hidden')
     $('source-drawer').classList.add('hidden')
-    $('paper-overlay').classList.add('hidden')
     $('modal-rule').classList.add('hidden')
     $('modal-rules-list').classList.add('hidden')
-    $('modal-merge').classList.add('hidden')
+    workspace.closeSetup()
     $('modal-info').classList.add('hidden')
-    meCtrl.closeProfileModal()
-    meCtrl.closeSettingsModal()
+    profileCtrl.closeProfileModal()
+    profileCtrl.closeSettingsModal()
     rtCtrl.closeModals()
     const ep = $('edge-pop'); if (ep) ep.classList.add('hidden')
   }

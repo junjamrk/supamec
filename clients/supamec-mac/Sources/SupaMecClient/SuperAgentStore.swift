@@ -9,7 +9,6 @@ import SwiftUI
 @MainActor
 public final class SuperAgentStore: ObservableObject {
   public let transport: CoreConnection
-  public lazy var onboarding = OnboardingCoordinator(connection: transport)
   public let chief: ChiefSessionStore
   public let harness: HarnessCockpitStore
   public let memory: DualBrainMemoryStore
@@ -21,10 +20,7 @@ public final class SuperAgentStore: ObservableObject {
   public let demoMode: Bool
 
   // MARK: - Navigation & Modal UI State Only
-  @Published public var route: SuperRoute = .normal
-  @Published public var lastNonMeRoute: SuperRoute = .normal
-  @Published public var meSection: SuperMeSection = .clues
-  @Published public var selectedPageId: String?
+  public let navigation = SessionNavigation()
   private let userDefaults: UserDefaults
   @Published public var dockCollapsed: Bool = false {
     didSet { userDefaults.set(dockCollapsed, forKey: "superagent.dockCollapsed") }
@@ -33,10 +29,8 @@ public final class SuperAgentStore: ObservableObject {
   @Published public var settingsTab: SuperSettingsTab = .general
   @Published public var profileOpen: Bool = false
   @Published public var profileTab: SuperProfileTab = .me
-  @Published public var policySimulatorOpen: Bool = false
   @Published public var addCliOpen: Bool = false
   @Published public var pendingDispatch: PendingEpisodeDispatch?
-  @Published public var createPageRequested: Bool = false
   @Published public var toastMessage: String?
 
   private var toastTask: Task<Void, Never>?
@@ -110,11 +104,11 @@ public final class SuperAgentStore: ObservableObject {
     wireDomainCallbacks()
 
     if autoProbe {
+      voice.startCoreEvents()
       Task { @MainActor [weak self] in
         guard let self else { return }
         if self.transport.isCoreAPIConfigured {
           await self.refreshFromCore()
-          self.voice.startCoreEvents()
         } else {
           await self.harness.probeLocalCLIs()
         }
@@ -131,6 +125,10 @@ public final class SuperAgentStore: ObservableObject {
     }
     transport.onAudit = auditSink
     chief.toastHandler = toastSink
+    navigation.onClearChief = { [weak chief] in
+      chief?.proactiveTurns = []
+      chief?.clearConversation()
+    }
     harness.onAudit = auditSink
     harness.onToast = toastSink
     harness.onProactiveTurnSSE = { [weak self] evName, dataStr in
@@ -139,6 +137,7 @@ public final class SuperAgentStore: ObservableObject {
     memory.onAudit = auditSink
     memory.onToast = toastSink
     policy.onToast = toastSink
+    voice.onSessionChange = { [weak self] in self?.navigation.invalidate() }
     voice.onAudit = auditSink
     voice.onToast = toastSink
     voice.ownerNameProvider = { [weak self] in
@@ -169,7 +168,13 @@ public final class SuperAgentStore: ObservableObject {
     bearerToken: String?,
     urlSessionConfiguration: URLSessionConfiguration? = nil
   ) {
+    let previous = transport.configurationID
     transport.configure(baseURL: baseURL, bearerToken: bearerToken, urlSessionConfiguration: urlSessionConfiguration)
+    if previous != transport.configurationID {
+      navigation.onClearChief?()
+      harness.stopHarnessEventStream()
+      voice.connectionDidChange()
+    }
   }
 
   public func refreshFromCore() async {
@@ -215,40 +220,14 @@ public final class SuperAgentStore: ObservableObject {
     return rest.isEmpty ? nil : rest
   }
 
-  public func requestDispatch(runtimeId: String, episodeId: String) {
-    pendingDispatch = PendingEpisodeDispatch(runtimeId: runtimeId, episodeId: episodeId)
-  }
-
-  public func toggleMe() {
-    if route == .me {
-      route = lastNonMeRoute
-    } else {
-      lastNonMeRoute = route
-      route = .me
-    }
-  }
-
-  public func openMe(section: SuperMeSection? = nil, pageId: String? = nil) {
-    if route != .me {
-      lastNonMeRoute = route
-    }
-    if let section { meSection = section }
-    if let pageId { selectedPageId = pageId }
-    route = .me
-  }
-
-  public func exitMe() {
-    route = lastNonMeRoute
-  }
-
-  public func openRuntime(_ id: String) {
-    route = .runtime(id)
-    lastNonMeRoute = route
+  public func requestDispatch(specId: String, episodeId: String) {
+    guard navigation.assistants.contains(where: { $0.specId == specId }) else { return }
+    pendingDispatch = PendingEpisodeDispatch(specId: specId, episodeId: episodeId)
+    navigation.showAssistant(specId)
   }
 
   public func openSession(_ id: String) {
-    route = .session(id)
-    lastNonMeRoute = route
+    navigation.showExecution(id)
   }
 
   public func openSettings(tab: SuperSettingsTab = .general) {

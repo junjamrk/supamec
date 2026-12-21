@@ -5,15 +5,14 @@ import {
   sensitivityFromTaintTags,
   type HarnessRun,
   type HarnessSession,
-  type HarnessTrustTag,
 } from '../schema.ts'
-import type { HarnessStore } from '../store.ts'
 import {
   HarnessPolicyError,
   type AddressingResolution,
   type HandoffInput,
   type HandoffResult,
   type HarnessCoreState,
+  type HarnessEngineLike,
 } from '../types.ts'
 import type { MailboxRunnerBridge, MailboxSpawnerBridge } from './types.ts'
 
@@ -21,6 +20,7 @@ export function resolveAddressingTargetInCore(
   core: HarnessCoreState,
   input: { runId: string; owner: string; target: string },
 ): AddressingResolution | null {
+  if (core.store.getRun(input.runId)?.owner !== input.owner) return null
   const trimmed = input.target.trim()
   if (!trimmed) return null
   const lower = trimmed.toLowerCase()
@@ -80,15 +80,7 @@ export async function executeMailboxHandoff(
     core: HarnessCoreState
     runner?: MailboxRunnerBridge
     spawner?: MailboxSpawnerBridge
-    postBoard: (input: {
-      runId: string
-      fromSessionId: string
-      toSessionId?: string | null
-      topic?: string
-      body: string
-      trustTag?: HarnessTrustTag
-      taintTags?: readonly string[]
-    }) => ReturnType<HarnessStore['postBoardMessage']>
+    postBoard: HarnessEngineLike['postBoard']
   },
   input: HandoffInput,
   run: HarnessRun,

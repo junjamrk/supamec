@@ -1,0 +1,202 @@
+import { askPrivately } from './data/chief.js'
+import { t } from './i18n.js'
+import { deliveryDialog } from './delivery-review.js'
+import { replyWarnings } from './data/outbound.js'
+
+const enc = encodeURIComponent
+
+function activeRoom(ctx, session) {
+  const { ui, state } = ctx
+  return ui.data.connection?.mode === 'local' && ui.route === 'view:' + session.id &&
+    state.room?.id === session.id && state.room.owner === session.owner
+}
+
+function manualDraft(draft) {
+  return draft?.state === 'draft' && draft.id && draft.version > 0 && !draft.undo &&
+    (draft.level === 'ask' || draft.level === 'draft')
+}
+
+function matchesReply(session, { messages, delivery, replyRevision }) {
+  if (!replyRevision || replyRevision !== session.replyRevision) return false
+  const original = session.delivery
+  const last = messages?.at(-1)?.id
+  if (last !== session.messages?.at(-1)?.id) return false
+  if (!original) return !delivery
+  return manualDraft(original) && manualDraft(delivery) && delivery.id === original.id &&
+    delivery.version === original.version && delivery.level === original.level &&
+    delivery.text === original.text && delivery.channel === original.channel && delivery.messageId === original.messageId &&
+    (!delivery.messageId || delivery.messageId === last)
+}
+
+async function replyCurrent(ctx, session) {
+  if (!activeRoom(ctx, session)) return false
+  const latest = await ctx.apiGet('/core/sessions/' + enc(session.id))
+  return activeRoom(ctx, session) && latest.session.id === session.id && latest.session.owner === session.owner &&
+    latest.session.canDeliver && latest.session.level !== 'observe' && matchesReply(session, latest) &&
+    matchesReply(session, ctx.state.room.session)
+}
+
+export async function reviseDelivery(ctx, session, { text, instruction }) {
+  if (!text.trim()) throw Error(t('session_draft_empty'))
+  const question = t('mac_room_rewrite').replace(/\{(instruction|draft)\}/g, (_, key) => key === 'draft' ? text : instruction)
+  if (question.length > 4000) throw Error(t('mac_room_replyLimit'))
+  if (!manualDraft(session.delivery) || !activeRoom(ctx, session)) throw Error(t('delivery_changed'))
+  const answer = (await askPrivately(ctx.apiPost, question, session.streams[0])).trim()
+  if (answer.length > 4000) throw Error(t('mac_room_replyLimit'))
+  if (!await replyCurrent(ctx, session)) throw Error(t('delivery_changed'))
+  return answer
+}
+
+export async function reviewDelivery(ctx, session, text, done, existing) {
+  const { apiPost, esc, ui } = ctx
+  const room = ctx.state.room
+  if (!await replyCurrent(ctx, session)) throw Error(t('delivery_changed'))
+  if (room !== ctx.state.room || room.review || ui.data.meta?.frozen) throw Error(t('conv_blocked'))
+  const path = '/core/sessions/' + enc(session.id) + '/deliveries'
+  const draft = existing ?? await apiPost(path, { text, requestId: crypto.randomUUID(), replyRevision: session.replyRevision })
+  if (!manualDraft(draft) || !Array.isArray(draft.redLines) ||
+    (!existing && (draft.channel || draft.messageId || draft.id === session.delivery?.id))) throw Error(t('delivery_changed'))
+  const decide = (decision, acknowledgedRedLines = false) =>
+    apiPost(path + '/' + enc(draft.id) + '/decision', { decision, version: draft.version, acknowledgedRedLines })
+  function discard() {
+    if (!existing && ctx.ws.sessions.some(s => s.id === session.id && s.owner === session.owner) &&
+      ui.data.connection?.mode === 'local') return decide('reject')
+  }
+  if (room !== ctx.state.room || !activeRoom(ctx, session) || room.review) return discard()
+  const { modal, form, ack, submit, cancel, close } = deliveryDialog(esc, {
+    recipient: session.name, source: session.source, text: draft.text,
+  }, replyWarnings(draft.redLines))
+  modal.dataset.delivery = draft.id
+  room.review = modal
+  let pending = false
+  let reviewed = false
+  ack?.addEventListener('change', () => { submit.disabled = pending || !ack.checked })
+  modal.addEventListener('cancel', event => { if (pending) event.preventDefault() })
+  modal.addEventListener('close', () => {
+    if (room.review === modal) room.review = undefined
+    if (!reviewed && !pending) void ctx.run(discard)
+  }, { once: true })
+  form.addEventListener('submit', async event => {
+    event.preventDefault()
+    if (pending || reviewed || (ack && !ack.checked)) return
+    pending = submit.disabled = cancel.disabled = close.disabled = true
+    try {
+      if (!await replyCurrent(ctx, session) || room.review !== modal || !modal.open || ui.data.meta?.frozen) {
+        form.querySelector('[role="alert"]').textContent = t('delivery_changed')
+        return
+      }
+      if (ack && !ack.checked) return
+      const result = await decide('approve', !!ack?.checked)
+      reviewed = true
+      if (result.id !== draft.id || result.version !== draft.version || result.state !== 'confirmed' || result.evidence !== 'read_back' ||
+          result.text !== draft.text || typeof result.receipt !== 'string' || !result.receipt.trim()) {
+        form.querySelector('[role="alert"]').textContent = t(result.state === 'denied' ? 'conv_blocked' : 'delivery_unknown')
+        return
+      }
+      modal.close()
+      await done()
+    } catch (error) {
+      form.querySelector('[role="alert"]').textContent = error.status === 409 ? t('delivery_changed') : t('delivery_unknown')
+    } finally {
+      pending = cancel.disabled = close.disabled = false
+    }
+  })
+}
+
+export async function decideCard(ctx, session, decision, continuousMs) {
+  if (!activeRoom(ctx, session)) throw Error(t('conv_blocked'))
+  const { id, version } = session.delivery
+  const path = '/core/sessions/' + enc(session.id) + '/deliveries/' + enc(id) + '/decision'
+  return ctx.apiPost(path, { decision, version, continuousMs })
+}
+
+// An action can be visible at the bottom of a clipped or covered card even when the
+// message above it cannot be read. Check each required part against the scrollport.
+function inView(element) {
+  const { x, y, width, height } = element.getBoundingClientRect()
+  if (!(width > 0 && height > 0) || element.checkVisibility?.({ opacityProperty: true }) === false) return false
+  const hit = (dx, dy) => element.contains(document.elementFromPoint(x + dx, y + dy))
+  const inset = Math.min(12, width / 2)
+  return hit(width / 2, height / 2) && hit(inset, 2) && hit(width - inset, 2) &&
+    hit(inset, height - 2) && hit(width - inset, height - 2)
+}
+
+export function bindVisibleCard(ctx, root, session) {
+  const card = root.querySelector('.sx-undo-card')
+  const remaining = card?.querySelector('.mono')
+  const message = card?.querySelector('.mec-draft-box')
+  const bar = card?.querySelector('.sx-undo-bar > span')
+  const cancel = card?.querySelector('[data-conv="undo"]')
+  if (!card || !remaining || !message?.textContent.trim() || !bar || !cancel) return
+  function visible() {
+    if (ctx.ui.data.meta?.frozen || ctx.ui.privacy || document.hidden || !document.hasFocus() || document.querySelector('dialog[open]')) return false
+    return !cancel.disabled && inView(remaining) && inView(message) && inView(cancel)
+  }
+  function show(undo) {
+    const seconds = Math.max(0, Math.ceil(undo.remainingMs / 1000))
+    remaining.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+    bar.style.width = Math.min(100, undo.remainingMs * 100 / (undo.remainingMs + undo.visibleMs || 1)) + '%'
+    bar.style.animation = 'none'
+  }
+  const draft = session.delivery
+  const last = session.messages.at(-1)
+  if (!activeRoom(ctx, session) || !session.canDeliver || session.muted || session.sessionLevel === 0 ||
+    draft.state !== 'draft' || draft.channel !== 'needs' || draft.level !== 'auto_undo' || draft.redLines.length ||
+    !last || last.mine || last.id !== draft.messageId || !['waiting', 'counting'].includes(session.undo.phase)) {
+    remaining.textContent = t('delivery_paused')
+    bar.style.animation = 'none'
+    return
+  }
+  const listeners = new AbortController()
+  let visibleSince
+  let lastCheck = 0
+  let nextPulse = 0
+  let pending = false
+  function interrupt() {
+    visibleSince = undefined
+    nextPulse = 0
+  }
+  async function pulse(continuousMs) {
+    pending = true
+    try {
+      const next = await decideCard(ctx, session, 'visible', continuousMs)
+      if (!card.isConnected) return
+      if (next.id !== draft.id || next.version !== draft.version || next.level !== 'auto_undo' ||
+        next.state !== 'draft' || !next.undo || next.undo.phase === 'closed') {
+        listeners.abort()
+        await ctx.reloadSession()
+        return
+      }
+      show(next.undo)
+    } catch {
+      interrupt()
+      nextPulse = performance.now() + 1800
+      if (card.isConnected) remaining.textContent = t('delivery_paused')
+    } finally {
+      pending = false
+    }
+  }
+  function observe() {
+    if (listeners.signal.aborted) return
+    if (!card.isConnected) return listeners.abort()
+    const now = performance.now()
+    const readable = visible()
+    if (!readable || now - lastCheck > 1000) interrupt()
+    lastCheck = now
+    if (readable) {
+      visibleSince ??= now
+      if (!pending && now >= nextPulse) {
+        nextPulse = now + 1800
+        void pulse(Math.min(4000, Math.floor(now - visibleSince)))
+      }
+    }
+    if (!listeners.signal.aborted) setTimeout(observe, 200)
+  }
+  const options = { signal: listeners.signal }
+  window.addEventListener('blur', interrupt, options)
+  window.addEventListener('pagehide', interrupt, options)
+  document.addEventListener('visibilitychange', interrupt, options)
+  document.addEventListener('scroll', () => { if (!visible()) interrupt() }, { ...options, capture: true })
+  show(session.undo)
+  observe()
+}

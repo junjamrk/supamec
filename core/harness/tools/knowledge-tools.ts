@@ -1,3 +1,4 @@
+import { sessionMemory } from '../../sessions/memory.ts'
 import { stricterLevel, type AutonomyLevel } from '../../policy/autonomy.ts'
 import type { z } from 'zod'
 import type { SensitivityLevel } from '../../chief/tools.ts'
@@ -77,18 +78,17 @@ export function createKnowledgeAndDraftTools(
     async execute(input, ctx) {
       const memoryRouter = ctx.memoryRouter ?? opts.memoryRouter
       const dualBrain = memoryRouter?.dualBrain ?? ctx.dualBrain ?? opts.dualBrain
-      const session = ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null
-      const caller = session && session.runtimeId === 'internal' && session.maxSensitivity === 'l4'
-        ? 'owner'
-        : 'external'
-      const maxSensitivity: SensitivityLevel = caller === 'external'
-        ? 'normal'
-        : (session?.maxSensitivity ?? 'normal')
+      const access = sessionMemory(engine.store, ctx)
+      if (!access) return { available: false, citations: [], memoryTrustTags: [] }
+      const caller = access.allowPrivate ? 'owner' : 'external'
+      const maxSensitivity = access.allowPrivate ? 'l4' : 'normal'
       const key = citationKey(ctx)
 
       if (memoryRouter) {
         const retrieved = await memoryRouter.retrieve({
           owner: ctx.owner,
+          focus: access.focus,
+          appliesTo: access.projectSlug ? [access.projectSlug] : undefined,
           query: input.query,
           caller,
           maxSensitivity,

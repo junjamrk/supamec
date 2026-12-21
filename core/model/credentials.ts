@@ -1,92 +1,42 @@
-import { execFileSync } from 'node:child_process'
-import type { SecretVault } from '../security/vault.ts'
-import { loadProvidersStore } from './router.ts'
+import { environmentKeyFor, loadProvidersStore, normalizeBaseUrl, standardCredentials } from './router/discovery.ts'
+import type { ModelRouterOptions, NormalizedProvider } from './router/types.ts'
 
 export interface ProviderCredentialCheckOptions {
   stateDir?: string
   env?: NodeJS.ProcessEnv
-  vault?: SecretVault
-  allowAuthCommand?: boolean
+  hasSecret?: ModelRouterOptions['hasSecret']
 }
 
-const STANDARD_PROVIDER_ENV_KEYS = [
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'OPENROUTER_API_KEY',
-] as const
+type CredentialSource = Pick<NormalizedProvider, 'id' | 'baseUrl' | 'authCommand' | 'envKey'>
 
-/** Where the owner's API key for a built-in provider lives in the vault. */
-export const providerVaultKey = (providerId: string) => `${providerId}/api-key`
-
-const STANDARD_VAULT_PROVIDER_KEYS = ['openai', 'anthropic', 'openrouter'].map(providerVaultKey)
-
-function safeVaultHasSecret(vault: SecretVault | undefined, key: string): boolean {
-  if (!vault) return false
-  try {
-    const val = vault.getSecret(key)
-    return typeof val === 'string' && val.trim().length > 0
-  } catch {
-    return false
+/** Looking up readiness must not materialize a key from the owner's keychain. */
+export function hasProviderSecret(provider: CredentialSource, options: ProviderCredentialCheckOptions): boolean {
+  const { id, baseUrl, authCommand, envKey } = provider
+  if (authCommand) {
+    try {
+      return options.hasSecret?.(id, baseUrl, authCommand.args[0]) === true
+    } catch {
+      return false
+    }
   }
+  if (!envKey || envKey !== environmentKeyFor(id, baseUrl)) return false
+  return Boolean((options.env ?? process.env)[envKey]?.trim())
 }
 
-/**
- * Checks whether *any* configured model provider has credentials available across
- * `providers.json` (`customProviders` / `sdkProviders`), standard provider env vars,
- * or the SecretVault.
- */
+/** Only the selected state directory and the three standard provider endpoints participate. */
 export function hasConfiguredProviderToken(options: ProviderCredentialCheckOptions = {}): boolean {
-  const env = options.env ?? process.env
-
-  // 1. SecretVault stored provider keys
-  for (const vaultKey of STANDARD_VAULT_PROVIDER_KEYS) {
-    if (safeVaultHasSecret(options.vault, vaultKey)) {
-      return true
+  const store = loadProvidersStore(options.stateDir)
+  const configured = new Map<string, CredentialSource>(standardCredentials.map(item => [item.id, item]))
+  for (const provider of [...(store?.customProviders ?? []), ...(store?.sdkProviders ?? [])]) {
+    const id = provider.id.trim().toLowerCase()
+    const base = provider.baseUrl ?? configured.get(id)?.baseUrl
+    if (!base || provider.enabled === false) {
+      configured.delete(id)
+      continue
     }
+    const baseUrl = normalizeBaseUrl(base, provider.revision)
+    const envKey = provider.envKey ?? environmentKeyFor(id, baseUrl)
+    configured.set(id, { id, baseUrl, envKey, authCommand: provider.authCommand })
   }
-
-  // 2. Standard environment variable API keys
-  for (const envKey of STANDARD_PROVIDER_ENV_KEYS) {
-    const val = env[envKey]?.trim()
-    if (val) return true
-  }
-
-  // 3. Configured providers in providers.json (stateDir or default ~/.mec)
-  const storeCandidates = [
-    loadProvidersStore(options.stateDir),
-    options.stateDir ? loadProvidersStore() : null,
-  ]
-  for (const store of storeCandidates) {
-    if (!store) continue
-    const providers = [
-      ...(store.customProviders ?? []),
-      ...(store.sdkProviders ?? []),
-    ]
-    for (const provider of providers) {
-      if (provider.enabled === false) continue
-      if (typeof provider.apiKey === 'string' && provider.apiKey.trim().length > 0) {
-        return true
-      }
-      if (provider.envKey && env[provider.envKey]?.trim()) {
-        return true
-      }
-      if (safeVaultHasSecret(options.vault, `${provider.id}/api-key`) || safeVaultHasSecret(options.vault, provider.id)) {
-        return true
-      }
-      if (options.allowAuthCommand && provider.authCommand?.command) {
-        try {
-          const out = execFileSync(provider.authCommand.command, provider.authCommand.args ?? [], {
-            encoding: 'utf8',
-            timeout: provider.authCommand.timeoutMs ?? 2_000,
-            stdio: ['ignore', 'pipe', 'ignore'],
-          }).trim()
-          if (out) return true
-        } catch {
-          // ignore failing authCommand probe and check next provider
-        }
-      }
-    }
-  }
-
-  return false
+  return [...configured.values()].some(provider => hasProviderSecret(provider, options))
 }
