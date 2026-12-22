@@ -11609,7 +11609,8 @@
                   },
                   "timeoutMs": {
                     "type": "integer",
-                    "minimum": 1
+                    "minimum": 1,
+                    "maximum": 2147483647
                   },
                   "maxCostUsd": {
                     "type": "number",
@@ -12871,17 +12872,17 @@
           "maxTurns": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 16
+            "maximum": 9007199254740991
           },
           "timeoutMs": {
             "type": "integer",
             "minimum": 1000,
-            "maximum": 120000
+            "maximum": 2147483647
           },
           "maxTotalTokens": {
             "type": "integer",
             "minimum": 1000,
-            "maximum": 200000
+            "maximum": 9007199254740991
           },
           "provenance": {
             "type": "object",
@@ -22937,7 +22938,8 @@
                   },
                   "timeoutMs": {
                     "type": "integer",
-                    "minimum": 1
+                    "minimum": 1,
+                    "maximum": 2147483647
                   },
                   "maxCostUsd": {
                     "type": "number",
@@ -23964,7 +23966,8 @@
                   },
                   "timeoutMs": {
                     "type": "integer",
-                    "minimum": 1
+                    "minimum": 1,
+                    "maximum": 2147483647
                   },
                   "maxCostUsd": {
                     "type": "number",

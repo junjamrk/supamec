@@ -409,7 +409,8 @@ async function serveWeb(core, stopping) {
 const coordinator = {
   model: 'fixture-coordinator',
   async turn({ messages, model }) {
-    const prompt = messages.findLast(message => message.role === 'user')?.content ?? ''
+    const content = messages.findLast(message => message.role === 'user')?.content ?? ''
+    const prompt = content.startsWith('[本轮上下文]\n') ? content.split('\n\n[本轮提问]\n').at(-1) : content
     if (verifySources && prompt.includes('[slow-chief]')) await new Promise(resolve => setTimeout(resolve, 900))
     const evidence = prompt.split('[Read-Only Swarm Evidence]').at(1)?.trim() ?? ''
     return {

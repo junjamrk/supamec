@@ -1,3 +1,4 @@
+import { chiefTurnLimits } from '../../harness/turn-limits.ts'
 import { mainRevision, mainThread } from '../main-conversation.ts'
 import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
@@ -32,9 +33,6 @@ import {
   type SensitivityLevel,
 } from '../tools.ts'
 
-const DEFAULT_MAX_TURNS = 8
-const DEFAULT_TIMEOUT_MS = 45_000
-const DEFAULT_MAX_TOTAL_TOKENS = 64_000
 const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 8_000
 
 export interface TurnContextStageInput {
@@ -126,12 +124,7 @@ export class TurnContextStage {
       firstParty: spec ? selected.firstParty : params.baseCtx.firstPartyModel ?? selected.firstParty,
     }, store.context.packRegistry.allFirstPartyModelPrefixes())
     const { baseCtx, noBrain } = scopeChiefContext(params.baseCtx, spec, isFirstPartyModel)
-    const maxTurns = Math.min(spec?.budget?.maxTurns ?? Infinity, 20,
-      Math.max(1, Math.floor(input.limits?.maxTurns ?? DEFAULT_MAX_TURNS)))
-    const timeoutMs = Math.min(spec?.budget?.timeoutMs ?? Infinity, 180_000,
-      Math.max(1_000, Math.floor(input.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS)))
-    const maxTotalTokens = Math.min(spec?.budget?.maxTokens ?? Infinity,
-      Math.max(1_000, Math.floor(input.limits?.maxTotalTokens ?? DEFAULT_MAX_TOTAL_TOKENS)))
+    const { maxTurns, timeoutMs, maxTotalTokens } = chiefTurnLimits(spec?.budget, input.limits, selected.kind)
     const maxToolChars = Math.max(500, Math.floor(input.limits?.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS))
     const startedAt = params.now()
 

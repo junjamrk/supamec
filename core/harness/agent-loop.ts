@@ -537,7 +537,7 @@ export class HarnessAgentLoop {
         this.stoppedReason = 'timeout'
         abortController.abort()
         this.agent.abort()
-      }, this.timeoutMs)
+      }, Math.max(1, this.timeoutMs - Math.max(0, this.nowMs() - this.startedAt)))
       timer.unref?.()
     }
     try {
@@ -589,8 +589,8 @@ export class HarnessAgentLoop {
     }
   }
 
-  async run(prompt: string): Promise<HarnessAgentLoopResult> {
-    this.resetCounters()
+  async run(prompt: string, opts?: { sameTurn: boolean }): Promise<HarnessAgentLoopResult> {
+    if (!opts?.sameTurn) this.resetCounters()
     const now = this.nowMs()
     const interruptedTools: string[] = []
 

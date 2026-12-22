@@ -316,8 +316,12 @@ export class LoopExecutionStage {
             '[Verification Gate · Auto-Repair] HOST_FACTS 宿主事实门禁检测到本轮已实际执行高风险变更或存在待验证任务，但尚未获得独立 Verifier 的通过收据（VerificationReceipt: verifierSessionId !== claimedBySessionId）。',
             '请立即派发/完成独立 verifier 验证并获取通过收据后再输出最终结论。',
           ].join('\n')
-          const repairRes = await loop.run(repairPrompt)
-          loopRes = { ...repairRes, text: repairRes.text.trim() || loopRes.text, turns: Math.max(loopRes.turns + 1, repairRes.turns) }
+          if (now() - turn.startedAt >= turn.timeoutMs) {
+            loopRes.stoppedReason = 'timeout'
+          } else {
+            const repairRes = await loop.run(repairPrompt, { sameTurn: true })
+            loopRes = { ...repairRes, text: repairRes.text.trim() || loopRes.text }
+          }
         }
       }
     } finally {

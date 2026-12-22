@@ -81,7 +81,7 @@ export const agentMemoryScopeSchema = z.string().trim().min(1).refine(
 export const agentSpecBudgetSchema = z.object({
   maxTokens: z.number().int().min(0).optional(),
   maxTurns: z.number().int().min(1).optional(),
-  timeoutMs: z.number().int().min(1).optional(),
+  timeoutMs: z.number().int().min(1).max(2_147_483_647).optional(),
   maxCostUsd: z.number().nonnegative().optional(),
 }).passthrough()
 export type AgentSpecBudget = z.infer<typeof agentSpecBudgetSchema>

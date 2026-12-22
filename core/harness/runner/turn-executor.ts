@@ -1,3 +1,4 @@
+import { limitNotice } from '../turn-limits.ts'
 import { HarnessAgentLoop } from '../agent-loop.ts'
 import {
   createFinishContractLoopTool,
@@ -17,6 +18,64 @@ import {
   recordRunningSessionFailure,
   wrapSessionModelPort,
 } from './shared.ts'
+
+export function prepareSessionBudget(
+  core: HarnessCoreState,
+  session: HarnessSession,
+  run: HarnessRun,
+  now: number,
+  resumed: boolean,
+) {
+  const activeSession = core.store.reallocateReturnedBudgetSlice(session.sessionId, now) ?? session
+  const sessionSpec = core.store.executionSpec(activeSession)
+  const maxCostUsd = sessionSpec?.budget?.maxCostUsd
+  const sliceSrc = core.store.getSessionBudgetSliceSource(activeSession.sessionId)
+  const effectiveBudget = core.store.getEffectiveSessionBudgetTokens(activeSession.sessionId, activeSession)
+  const childAllocated = core.store.getDirectParentSlicedChildrenBudget(activeSession.sessionId)
+  const latestRun = core.store.getRun(run.runId) ?? run
+  const runRem = (latestRun as { budgetTokensRemaining?: number }).budgetTokensRemaining ?? Math.max(0, latestRun.budgetTokens - latestRun.usedTokens)
+  const effectiveSessionCap =
+    activeSession.budgetTokens > 0
+      ? sliceSrc === 'none'
+        ? Math.min(effectiveBudget, activeSession.usedTokens + runRem)
+        : Math.max(activeSession.usedTokens, effectiveBudget - childAllocated)
+      : 0
+  const tokenBudgetHit = activeSession.budgetTokens > 0 && activeSession.usedTokens >= effectiveSessionCap
+  const costBudgetHit =
+    maxCostUsd !== undefined && maxCostUsd > 0 && (activeSession.costUsd ?? 0) >= maxCostUsd
+  if (tokenBudgetHit || costBudgetHit) {
+    const note = limitNotice('budget_exceeded', 0, costBudgetHit)
+    if (activeSession.summary !== note) core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: note }, now)
+    const blocked = core.store.updateSession(
+      activeSession.sessionId,
+      { state: 'blocked', blockedReason: 'budget_exceeded', summary: note },
+      now,
+    )!
+    core.emitAndRecordEvent({
+      runId: activeSession.runId,
+      sessionId: activeSession.sessionId,
+      kind: 'loop.finished',
+      taintTags: blocked.taintTags,
+      payload: {
+        stoppedReason: 'budget_exceeded',
+        resumed,
+        replayedTools: [],
+        interruptedTools: [],
+        turns: 0,
+        totalTokens: 0,
+        chars: 0,
+      },
+      nowMs: now,
+      canonicalSse: {
+        event: 'session.state',
+        payload: { state: 'blocked', blockedReason: 'budget_exceeded' },
+      },
+    })
+    return { blocked }
+  }
+
+  return { activeSession, sessionSpec, maxCostUsd, effectiveSessionCap }
+}
 
 export function startInternalLoopExecution(
   core: HarnessCoreState,
@@ -43,52 +102,9 @@ export function startInternalLoopExecution(
   }
 
   const now = core.nowMs()
-  const activeSession = core.store.reallocateReturnedBudgetSlice(session.sessionId, now) ?? session
-  const sessionSpec = core.store.executionSpec(activeSession)
-  const maxCostUsd = sessionSpec?.budget?.maxCostUsd
-  const sliceSrc = core.store.getSessionBudgetSliceSource(activeSession.sessionId)
-  const effectiveBudget = core.store.getEffectiveSessionBudgetTokens(activeSession.sessionId, activeSession)
-  const childAllocated = core.store.getDirectParentSlicedChildrenBudget(activeSession.sessionId)
-  const latestRun = core.store.getRun(run.runId) ?? run
-  const runRem = (latestRun as { budgetTokensRemaining?: number }).budgetTokensRemaining ?? Math.max(0, latestRun.budgetTokens - latestRun.usedTokens)
-  const effectiveSessionCap =
-    activeSession.budgetTokens > 0
-      ? sliceSrc === 'none'
-        ? Math.min(effectiveBudget, activeSession.usedTokens + runRem)
-        : Math.max(activeSession.usedTokens, effectiveBudget - childAllocated)
-      : 0
-  const tokenBudgetHit = activeSession.budgetTokens > 0 && activeSession.usedTokens >= effectiveSessionCap
-  const costBudgetHit =
-    maxCostUsd !== undefined && maxCostUsd > 0 && (activeSession.costUsd ?? 0) >= maxCostUsd
-  if (tokenBudgetHit || costBudgetHit) {
-    const blocked = core.store.updateSession(
-      activeSession.sessionId,
-      { state: 'blocked', blockedReason: 'budget_exceeded' },
-      now,
-    )!
-    core.emitAndRecordEvent({
-      runId: activeSession.runId,
-      sessionId: activeSession.sessionId,
-      kind: 'loop.finished',
-      taintTags: blocked.taintTags,
-      payload: {
-        stoppedReason: 'budget_exceeded',
-        resumed: cfg.mode === 'resume',
-        replayedTools: [],
-        interruptedTools: [],
-        turns: 0,
-        totalTokens: 0,
-        chars: 0,
-      },
-      nowMs: now,
-      canonicalSse: {
-        event: 'session.state',
-        payload: { state: 'blocked', blockedReason: 'budget_exceeded' },
-      },
-    })
-    return blocked
-  }
-
+  const budget = prepareSessionBudget(core, session, run, now, cfg.mode === 'resume')
+  if (budget.blocked) return budget.blocked
+  const { activeSession, sessionSpec, maxCostUsd, effectiveSessionCap } = budget
   const remainingBudget =
     activeSession.budgetTokens > 0 ? Math.max(1, effectiveSessionCap - activeSession.usedTokens) : 0
 
@@ -398,8 +414,11 @@ export function startInternalLoopExecution(
       const current = core.store.getSession(session.sessionId)
       if (!current) return
 
+      const notice = !sessionApprovalBlocked && current.state !== 'stopped'
+        ? limitNotice(result.stoppedReason, result.turns, Boolean(maxCostUsd && (result.costUsd ?? 0) >= maxCostUsd)) : ''
       let nextState = current.state
       core.store.runInTransaction(() => {
+        if (notice) core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: notice }, doneAt)
         if (sessionApprovalBlocked && current.state !== 'stopped') {
           core.store.updateSession(
             session.sessionId,
@@ -457,7 +476,7 @@ export function startInternalLoopExecution(
                 hasLiveExec: false,
                 abortIntent: null,
                 blockedReason: (result.errorMessage ?? result.stoppedReason).slice(0, 400),
-                summary: result.text.trim().slice(0, 600) || current.summary,
+                summary: notice || result.text.trim().slice(0, 600) || current.summary,
               },
               doneAt,
             )
@@ -474,7 +493,7 @@ export function startInternalLoopExecution(
               hasLiveExec: false,
               abortIntent: null,
               blockedReason: unmetReason.slice(0, 400),
-              summary: result.text.trim().slice(0, 600) || current.summary,
+              summary: notice || result.text.trim().slice(0, 600) || current.summary,
             },
             doneAt,
           )
@@ -488,7 +507,7 @@ export function startInternalLoopExecution(
               hasLiveExec: false,
               abortIntent: null,
               blockedReason: null,
-              summary: finalText.slice(0, 600) || current.summary,
+              summary: notice || finalText.slice(0, 600) || current.summary,
             },
             doneAt,
           )

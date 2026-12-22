@@ -1,3 +1,4 @@
+import { limitNotice, tighterLimit } from '../turn-limits.ts'
 import { createAcpMcpMountConfig } from '../../mcp/server.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
 import { signSessionToken } from '../../security/session-token.ts'
@@ -78,7 +79,7 @@ export async function startExternalAdapterHandle(
     ...(mintedToken ? { MEC_SESSION_TOKEN: mintedToken, MEC_MCP_SESSION_TOKEN: mintedToken } : {}),
   }
 
-  const specTimeoutMs = opts.timeoutMs ?? spec?.budget?.timeoutMs
+  const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
   const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
   let handle: RuntimeSessionHandle
   let turnBaseSha: string | undefined
@@ -373,7 +374,11 @@ export function attachExternalRuntimeExecution(
               : typeof extUsage?.totalTokens === 'number' && Number.isFinite(extUsage.totalTokens)
                 ? Math.max(0, Math.floor(extUsage.totalTokens))
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
-          const finalText = ev.text?.trim() || outputText.trim()
+          const overTokens = current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
+          const stop = ev.stopReason === 'max_turn_requests' ? 'max_turns'
+            : overTokens ? 'max_tokens' : ev.stopReason
+          const notice = persistChat && stop ? limitNotice(stop, 1) : ''
+          const finalText = [ev.text?.trim() || outputText.trim(), notice].filter(Boolean).join('\n\n')
           core.store.runInTransaction(() => {
             if (persistChat && finalText) {
               core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: finalText }, evNow)
@@ -403,7 +408,7 @@ export function attachExternalRuntimeExecution(
                   abortIntent: null,
                   model: pendingModel,
                   ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
-                  summary: finalText ? finalText.slice(0, 600) : current.summary,
+                  summary: notice || finalText.slice(0, 600) || current.summary,
                   blockedReason: null,
                 },
                 evNow,
@@ -452,7 +457,7 @@ export function attachExternalRuntimeExecution(
               trustTag: 'agent_dreamed',
             })
           }
-          emitExtTrajectory('success', finalText || current.summary || '', turnEvidence)
+          emitExtTrajectory(notice ? 'stopped' : 'success', finalText || current.summary || '', turnEvidence)
           core.store.returnSessionUnusedBudget(session.sessionId, evNow)
           break
         } else if (ev.type === 'aborted') {
@@ -520,11 +525,15 @@ export function attachExternalRuntimeExecution(
           if (ev.fatal !== false) {
             terminalHandled = true
             core.flushDeltaBuffer(session.sessionId)
+            const notice = persistChat && ev.code === 'timeout' ? limitNotice('timeout', 1) : ''
             core.store.runInTransaction(() => {
               if (current.state !== 'stopped') {
+                if (notice) core.store.appendTranscriptMessage(session.sessionId, {
+                  role: 'assistant', content: [outputText.trim(), notice].filter(Boolean).join('\n\n'),
+                }, evNow)
                 core.store.updateSession(
                   session.sessionId,
-                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400) },
+                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400), ...(notice && { summary: notice }) },
                   evNow,
                 )
               }

@@ -1,3 +1,4 @@
+import { tighterLimit } from '../turn-limits.ts'
 import { grantedSkills } from '../skill-access.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { isChiefSpec } from '../chief-spec.ts'
@@ -17,15 +18,11 @@ import {
   type PendingPolicyApproval,
   type StallDetectionReport,
 } from '../types.ts'
-import {
-  listPendingApprovalsOp,
-  resolvePendingApprovalOp,
-  switchModelOp,
-} from './approvals-and-model.ts'
+import { listPendingApprovalsOp, resolvePendingApprovalOp, switchModelOp } from './approvals-and-model.ts'
 import { attachExternalRuntimeExecution, startExternalAdapterHandle } from './external-runtime.ts'
 import { configureSessionFinishContract } from '../finish-contract.ts'
 import { buildMemoryScopePrompt, isClosedSqliteError } from './shared.ts'
-import { startInternalLoopExecution } from './turn-executor.ts'
+import { prepareSessionBudget, startInternalLoopExecution } from './turn-executor.ts'
 
 export class SessionRunner {
   private readonly core: HarnessCoreState
@@ -180,6 +177,11 @@ export class SessionRunner {
 
     try {
       if (adapter) {
+        if (!chief) {
+          const budget = prepareSessionBudget(this.core, session, run, now, false)
+          if (budget.blocked) return this.bindExecutionTokenCleanup(sessionId, run.runId, budget.blocked)
+          session = budget.activeSession
+        }
         const started = await startExternalAdapterHandle(this.core, this.mailbox, {
           session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt,
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
@@ -199,8 +201,8 @@ export class SessionRunner {
         })
       }
 
-      const specMaxTurns = input.maxTurns ?? spec?.budget?.maxTurns ?? 6
-      const specTimeoutMs = input.timeoutMs ?? spec?.budget?.timeoutMs
+      const specMaxTurns = tighterLimit(spec?.budget?.maxTurns, input.maxTurns) ?? 6
+      const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, input.timeoutMs)
       const turnAbort = new AbortController()
       this.turnAbortControllers.set(session.sessionId, turnAbort)
       const intLaunched = startInternalLoopExecution(this.core, this.mailbox, session, run, {
@@ -328,9 +330,9 @@ export class SessionRunner {
       const resumed = startInternalLoopExecution(this.core, this.mailbox, session, run, {
         mode: followUpPrompt.length > 0 ? 'run' : 'resume',
         prompt: followUpPrompt, systemPrompt,
-        maxTurns: opts.maxTurns ?? spec?.budget?.maxTurns ?? 6,
+        maxTurns: tighterLimit(spec?.budget?.maxTurns, opts.maxTurns) ?? 6,
         postToBoard: opts.postResultToBoard !== false,
-        timeoutMs: opts.timeoutMs ?? spec?.budget?.timeoutMs,
+        timeoutMs: tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs),
         abortSignal: turnAbort.signal,
         onLoopEvent: opts.onEvent,
       })

@@ -1,3 +1,4 @@
+import { tighterLimit } from './turn-limits.ts'
 import { canonicalizePath, isPathInside } from '../runtime/sandbox/env.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { SandboxTier } from '../runtime/adapter.ts'
@@ -244,7 +245,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
 
   const parentSliceSrc = parent ? core.store.getSessionBudgetSliceSource(parent.sessionId) : 'none'
   const parentHoldsSlice = Boolean(parent && source !== 'owner_ui' && parentSliceSrc !== 'none')
-  let perChildBudget = input.budgetTokens ?? spec?.budget?.maxTokens
+  let perChildBudget = tighterLimit(spec?.budget?.maxTokens || undefined, input.budgetTokens || undefined)
   if (parent && source !== 'owner_ui') {
     const parentEffectiveBudget = parentHoldsSlice
       ? core.store.getEffectiveSessionBudgetTokens(parent.sessionId, parent)
@@ -383,10 +384,10 @@ export async function launchSpawnedChildSession(params: {
     return await launchSession(sess.sessionId, {
       prompt: launchPrompt,
       systemPrompt: effectiveChildSystemPrompt,
-      maxTurns: input.maxTurns ?? spec?.budget?.maxTurns,
+      maxTurns: input.maxTurns,
       postResultToBoard: input.postResultToBoard,
       skipCanaryProbe: input.skipCanaryProbe,
-      timeoutMs: input.timeoutMs ?? spec?.budget?.timeoutMs,
+      timeoutMs: input.timeoutMs,
       ...(input.outputSchema ? { outputSchema: input.outputSchema, strictOutputSchema: input.strictOutputSchema } : {}),
       ...(taskForShard?.taskId ?? input.assignedTaskId ? { assignedTaskId: taskForShard?.taskId ?? input.assignedTaskId } : {}),
     })
