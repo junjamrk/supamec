@@ -2,7 +2,6 @@ import { existsSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { compileContrastivePreferenceSync, type CompiledContrastiveRule } from '../../knowledge/curator/contrastive-compiler.ts'
-import { learnStyleFromCorrection } from '../../knowledge/curator/style-learner.ts'
 import { DualBrainKB, renderDualZonePage } from '../../knowledge/dual-brain.ts'
 import { EvolutionService } from '../../knowledge/evolution/index.ts'
 import { mineDraftEditedSignals } from '../../knowledge/evolution/miners.ts'
@@ -54,6 +53,36 @@ export function levenshteinChars(a: string, b: string): number {
     prev = curr
   }
   return prev[n]!
+}
+
+// G1 is the pre-session control. Freeze its four tone heuristics (4c16001)
+// here so today's scoped learning cannot silently change the control group.
+function legacyToneRules(originalText: string, editedText: string): string[] {
+  const HEDGING_OR_PLEASANTRY_RE = /(?:您好|请问|不好意思|抱歉打扰|麻烦您|如果方便的话|非常感谢|顺祝商祺|敬请指正|please\s+let\s+me\s+know|sorry\s+to\s+bother|kindly|if\s+you\s+don't\s+mind|hopefully|just\s+wanted\s+to)/giu
+  const SALUTATION_LINE_RE = /^(?:hi|hello|dear|hey|您好|你好|各位|老师|同学)[\s,，:：!！]*.*$/iu
+  const SIGNOFF_LINE_RE = /^(?:best|regards|thanks|thank\s+you|cheers|sincerely|谢谢|感谢|顺祝|此致|祝好)[,，!！.\s]*$/iu
+  const orig = originalText.trim()
+  const edit = editedText.trim()
+  const origLines = orig ? orig.split(/\r?\n/u).map(l => l.trim()).filter(Boolean) : []
+  const editLines = edit ? edit.split(/\r?\n/u).map(l => l.trim()).filter(Boolean) : []
+  const toneTrims: string[] = []
+  if (orig.length > 0 && edit.length > 0 && edit.length < orig.length * 0.78) {
+    const pct = Math.round((1 - edit.length / orig.length) * 100)
+    toneTrims.push(`Condensed draft by ~${pct}% (${orig.length} -> ${edit.length} chars); prefer concise direct phrasing`)
+  }
+  const origHedges = orig.match(HEDGING_OR_PLEASANTRY_RE) ?? []
+  const editHedges = edit.match(HEDGING_OR_PLEASANTRY_RE) ?? []
+  if (origHedges.length > editHedges.length) {
+    const trimmedTerms = [...new Set(origHedges.map(t => t.trim()))].slice(0, 4)
+    toneTrims.push(`Trimmed filler/hedging phrases (${trimmedTerms.join(', ')}) for more direct tone`)
+  }
+  if (origLines.some(l => SALUTATION_LINE_RE.test(l)) && !editLines.some(l => SALUTATION_LINE_RE.test(l))) {
+    toneTrims.push('Omit formal greeting/salutation line when messaging directly')
+  }
+  if (origLines.some(l => SIGNOFF_LINE_RE.test(l)) && !editLines.some(l => SIGNOFF_LINE_RE.test(l))) {
+    toneTrims.push('Omit formal sign-off closing line')
+  }
+  return toneTrims
 }
 
 function computeLegacyG1Multiplier(mean: number, sampleCount: number): number {
@@ -236,20 +265,14 @@ export async function runContinualLearningAbBenchmark(): Promise<ContinualBenchm
           dualBrain.reindexBrain('work')
         }
 
+        let legacyUnscopedRules: string[] = []
         const scopedCoreMemory = new Map<string, string[]>()
         const scopedContrastiveMap = new Map<string, CompiledContrastiveRule[]>()
 
         // ---- Turn 1: Feedback & Preference Intake ----
         if (groupId === 'G1_regex_current') {
           if (sc.turn1.editedDraft) {
-            learnStyleFromCorrection({
-              owner: scenarioOwner,
-              kind: 'draft_edited',
-              scopeKey: sc.primaryScope,
-              originalText: sc.turn1.originalDraft,
-              editedText: sc.turn1.editedDraft,
-              memfs: dualBrain.memfs,
-            })
+            legacyUnscopedRules = legacyToneRules(sc.turn1.originalDraft, sc.turn1.editedDraft)
             const mined = mineDraftEditedSignals({
               owner: scenarioOwner,
               idempotencyKey: `idem_${sc.id}`,
@@ -381,7 +404,7 @@ export async function runContinualLearningAbBenchmark(): Promise<ContinualBenchm
 
         const turn2Out = synthesizeDraftFromContext({
           scenario: sc,
-          promptContext: assembled2.promptText,
+          promptContext: [assembled2.promptText, ...legacyUnscopedRules].join('\n'),
           topHitExcerpt: topExcerpt,
           scopedContrastiveRules: scopedContrastiveMap.get(sc.primaryScope) ?? [],
           scopedCoreBlock: scopedCoreMemory.get(sc.primaryScope) ?? [],
@@ -399,7 +422,7 @@ export async function runContinualLearningAbBenchmark(): Promise<ContinualBenchm
         }
 
         // ---- Turn 3: Cross-Scope Anti-Contamination Check in crossScope ----
-        let crossPromptText = (
+        const crossPromptText = (
           await router.assemblePromptContext({
             owner: scenarioOwner,
             caller: 'owner',
@@ -409,14 +432,10 @@ export async function runContinualLearningAbBenchmark(): Promise<ContinualBenchm
             disableQueryExpansion: true,
           })
         ).promptText
-        if (groupId === 'G1_regex_current') {
-          const legacyUnscopedPlaybook = dualBrain.memfs.readFile('work', 'system/style-playbook.md') ?? ''
-          crossPromptText = `${crossPromptText}\n${legacyUnscopedPlaybook}`
-        }
 
         const turn3Out = synthesizeDraftFromContext({
           scenario: sc,
-          promptContext: crossPromptText,
+          promptContext: [crossPromptText, ...legacyUnscopedRules].join('\n'),
           topHitExcerpt: '',
           scopedContrastiveRules: scopedContrastiveMap.get(sc.crossScope) ?? [],
           scopedCoreBlock: scopedCoreMemory.get(sc.crossScope) ?? [],
