@@ -435,6 +435,12 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
 
       const turnTaint = ctx.getTurnTaint?.()
       const provenance: ProvenanceItem[] = [{ kind: 'conversation', ref: input.target, sensitivity: targetSensitivity }]
+      if (ctx.citedEventRefs?.size) {
+        const target = ctx.store.canonical(input.target) ?? input.target
+        for (const ref of ctx.store.archive.citedStreams(ctx.citedEventRefs)) {
+          if (ref !== target) provenance.push({ kind: 'conversation', ref, sensitivity: ctx.streamSensitivity?.(ref) ?? 'unknown' })
+        }
+      }
       if (turnTaint && turnTaint.maxSensitivity === 'l4') {
         const l4Refs = turnTaint.taintTags.filter(
           t => t.startsWith('kb:') || t.startsWith('memory:') || t.startsWith('claim:')

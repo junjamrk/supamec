@@ -170,6 +170,7 @@ export interface ToolExecutionContext {
   }) => void
   readonly getTurnTaint?: ChiefToolContext['getTurnTaint']
   readonly onTaintObserved?: (sensitivity: SensitivityLevel, tags?: readonly string[]) => void
+  readonly citedEventRefs?: ChiefToolContext['citedEventRefs']
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
   readonly previousResult?: unknown

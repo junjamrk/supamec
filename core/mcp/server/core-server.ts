@@ -81,6 +81,7 @@ export interface CoreMcpServerOptions {
   onMemoryCitation?: (citation: MemoryCitation) => void
   getCitedMemoryTrustTags?: () => readonly TrustTag[]
   tools?: readonly McpShapeTool[]
+  citedEventRefs?: Set<string>
   onCitation?: (ref: string) => void
   onDraftCreated?: (idempotencyKey: string) => void
   packRuntime?: {
@@ -149,6 +150,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   const resolveTools = () => binding && harness ? sourceTools().map(rosterTool) : sourceTools()
   const initialTools = resolveTools()
   const sessionCitedTrustTags = new Set<TrustTag>()
+  const citedEventRefs = options.citedEventRefs ?? new Set<string>()
 
   const context: ChiefToolContext = {
     ...options.binding,
@@ -192,7 +194,11 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       }
       return [...merged]
     },
-    ...(options.onCitation ? { onCitation: options.onCitation } : {}),
+    citedEventRefs,
+    onCitation(ref) {
+      if (ref.startsWith('ref:')) citedEventRefs.add(ref)
+      options.onCitation?.(ref)
+    },
     ...(options.onDraftCreated ? { onDraftCreated: options.onDraftCreated } : {}),
   }
 

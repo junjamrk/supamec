@@ -139,6 +139,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const scopedHandler = createCoreMcpHttpHandler({
       owner: claims.owner,
       binding: { sessionId: claims.sessionId, runId: claims.runId },
+      // A program can reconnect during one execution. Its next execution gets a new token.
+      citedEventRefs: new Set(),
       store,
       clock,
       ledger,

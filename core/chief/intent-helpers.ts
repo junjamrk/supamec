@@ -336,6 +336,7 @@ export function buildChiefTurnContext(params: {
       }
     },
     getCitedMemoryTrustTags: () => [...new Set([...params.citedTrustTags, ...(baseCtx.getCitedMemoryTrustTags?.() ?? [])])],
+    citedEventRefs: params.citedEventRefs,
     onCitation: ref => {
       if (!ref) return
       params.citations.add(ref)
