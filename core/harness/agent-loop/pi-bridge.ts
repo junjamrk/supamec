@@ -320,7 +320,7 @@ export function createChatModelPortStreamFn(
               if (!scheduled && prompt.utilization >= (opts.compactionThreshold70 ?? 0.70)) {
                 scheduled = true
                 void lcm.scheduleAsyncCompaction(instructions, {
-                  observedInputTokens: supportsCache ? prompt.estimatedTokens : observedInputTokens,
+                  observedInputTokens: prompt.estimatedTokens,
                 })
               }
               return prompt.messages
