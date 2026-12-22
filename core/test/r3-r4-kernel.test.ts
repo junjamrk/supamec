@@ -827,14 +827,15 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
     const toolPlane = new UnifiedToolPlane()
     toolPlane.register(createCaptureActiveWindowTool())
 
-    let seenInstructions = ''
+    let currentUserMessage = ''
     let seenTools: string[] = []
     let askMode: 'swarm' | 'dag' = 'swarm'
     let turnInAsk = 0
     const mockModel: ChatModelPort = {
       model: 'test-chief',
       async turn(req) {
-        seenInstructions = req.instructions
+        assert.doesNotMatch(req.instructions, /activeRepoPath|gitBranch/u)
+        currentUserMessage = req.messages.findLast(m => m.role === 'user')?.content ?? ''
         seenTools = req.tools.map((t) => t.name)
         turnInAsk += 1
         if (turnInAsk === 1 && askMode === 'swarm') {
@@ -895,8 +896,8 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       { owner: 'owner', store, clock, origin: 'owner_local', harness },
     )
     assert.equal(swarmRes.intentMode, 'parallel_readonly_swarm')
-    assert.ok(seenInstructions.includes('activeRepoPath=/workspace/aiu-spy'))
-    assert.ok(seenInstructions.includes('gitBranch=feat/r3-r4'))
+    assert.ok(currentUserMessage.includes('activeRepoPath=/workspace/aiu-spy'))
+    assert.ok(currentUserMessage.includes('gitBranch=feat/r3-r4'))
     assert.ok(seenTools.includes('capture_active_window'))
     assert.equal(toolPlane.getDescriptor('capture_active_window')?.source, 'core')
 

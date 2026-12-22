@@ -980,11 +980,13 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   // 4. ChiefAgent: ConversationalEvidenceContract preserves code/JSON + emits verbal_correction + semantic patternSlug + continueFromWakeup
   const seenSignals: Array<{ kind: string; payload: Record<string, unknown> }> = []
   let capturedInstructions = ''
+  let capturedContext = ''
   let proactiveTurnAnswer = ''
   const chiefModel: ChatModelPort = {
     model: 'aiden/aiu-chief-fp',
     async turn(req: ChatTurnRequest) {
       capturedInstructions = req.instructions
+      capturedContext = req.messages.findLast(m => m.role === 'user')?.content ?? ''
       const last = req.messages[req.messages.length - 1]
       const txt = last && 'content' in last ? last.content : ''
       if (txt.includes('Wakeup')) {
@@ -1058,7 +1060,9 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
 
   assert.equal(routerCalledWithCaller, 'owner')
   assert.deepEqual(routerCalledWithAppliesTo, ['proj-alpha'])
-  assert.ok(capturedInstructions.includes(rawMemoryCtx))
+  assert.ok(capturedContext.includes(rawMemoryCtx))
+  assert.ok(!capturedInstructions.includes(rawMemoryCtx))
+  assert.ok(!capturedContext.includes('LEGACY_DOUBLE_INJECT_VALUE'))
   assert.ok(capturedInstructions.includes(subagentsXml))
   assert.ok(!capturedInstructions.includes('LEGACY_DOUBLE_INJECT_VALUE'))
   assert.ok(askRes.answer.includes('```ts'))

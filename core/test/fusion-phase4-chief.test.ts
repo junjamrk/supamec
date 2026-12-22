@@ -102,6 +102,7 @@ describe('Phase 4 M4.1 — ChiefAgent 4-Stage Pipeline & Adaptive DAG Orchestrat
       attentionEngine: attention,
       clockMs: () => clock.now().getTime(),
     })
+    t.after(() => bridge.close())
     store.context.services.perceptionBridge = bridge
     await bridge.ingestInboundChange({
       kind: 'chat',
@@ -633,13 +634,14 @@ describe('Phase 4 M4.1 — ChiefAgent 4-Stage Pipeline & Adaptive DAG Orchestrat
       },
     })
 
-    let seenSystemPrompt = ''
+    let currentUserMessage = ''
     let step = 0
     const chiefModel: ChatModelPort & { firstParty: boolean } = {
       model: 'internal/chief-fp',
       firstParty: true,
       async turn(req) {
-        seenSystemPrompt = req.instructions
+        assert.doesNotMatch(req.instructions, /Always state latency numbers first/u)
+        currentUserMessage = req.messages.findLast(m => m.role === 'user')?.content ?? ''
         step += 1
         if (step === 1) {
           return {
@@ -694,7 +696,7 @@ describe('Phase 4 M4.1 — ChiefAgent 4-Stage Pipeline & Adaptive DAG Orchestrat
     )
 
     assert.equal(externalTriageCalls, 0, 'Resumed L4 session MUST merge taint BEFORE IntentRouter so third-party triageModel is never called')
-    assert.ok(seenSystemPrompt.includes('Always state latency numbers first'), 'Active EvolutionRule must be injected into TurnContext prompt')
+    assert.ok(currentUserMessage.includes('Always state latency numbers first'), 'Active EvolutionRule must be injected into TurnContext prompt')
     const createdIntent = store.outbound.listIntents(OWNER)[0]!
     assert.ok(createdIntent.redLines.some(r => r.code === 'sensitive_disclosure'), 'L4-tainted turn create_draft must carry L4 provenance triggering sensitive_disclosure')
     assert.equal(res.validation?.outcome, 'accepted')

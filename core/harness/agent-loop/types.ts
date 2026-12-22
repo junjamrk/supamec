@@ -4,7 +4,8 @@ import type {
   DurableToolCheckpoint,
   DurableToolStatus,
   DurableTranscriptMessage,
-  DurableTranscriptToolCall,
+  ModelPromptContext,
+  TranscriptAppend,
   ToolReplayPolicy,
 } from '../schema.ts'
 
@@ -13,17 +14,10 @@ export type { ToolReplayPolicy }
 export interface DurableLoopStore {
   appendTranscriptMessage(
     sessionId: string,
-    msg: {
-      role: 'user' | 'assistant' | 'tool'
-      content: string
-      toolCalls?: readonly DurableTranscriptToolCall[]
-      toolCallId?: string
-      toolName?: string
-      isError?: boolean
-    },
+    msg: TranscriptAppend,
     nowMs?: number,
   ): number
-  loadTranscript(sessionId: string): DurableTranscriptMessage[]
+  loadTranscript(sessionId: string, modelScope?: string): DurableTranscriptMessage[]
   beginToolCheckpoint(input: {
     sessionId: string
     toolCallId: string
@@ -153,6 +147,7 @@ export interface HarnessAgentLoopOptions {
   model: string
   effort?: 'low' | 'medium' | 'high' | 'max'
   systemPrompt?: string
+  modelContext?: ModelPromptContext
   stylePlaybook?: string
   sensitivity?: 'normal' | 'l4' | 'unknown'
   modelPort: ChatModelPort

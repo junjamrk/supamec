@@ -256,7 +256,7 @@ export class HarnessAgentLoop {
       getLastInputTokens: () => this.lastTurnInputTokens,
       lcm: this.options.lcm,
       loadTranscript: this.durableStore
-        ? () => this.durableStore!.loadTranscript(this.sessionId)
+        ? () => this.durableStore!.loadTranscript(this.sessionId, this.options.modelContext?.scope)
         : undefined,
       onReasoningDelta: (delta) => this.emit({ type: 'reasoning_delta', delta }),
       onContextCompacted: (info) => this.emit({ type: 'context_compacted', ...info }),
@@ -627,10 +627,10 @@ export class HarnessAgentLoop {
           }
         }
       }
-      this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: prompt }, this.nowMs())
+      this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: prompt, modelContext: this.options.modelContext }, this.nowMs())
     }
 
-    return this.executeWithTimer(() => this.agent.prompt(prompt), {
+    return this.executeWithTimer(() => this.agent.prompt((this.options.modelContext?.prefix ?? '') + prompt), {
       resumed: false,
       replayedTools: [],
       interruptedTools,

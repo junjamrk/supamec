@@ -1,3 +1,4 @@
+import { sessionContextMigration } from './088-session-context.ts'
 import { usageLatencyMigration } from './087-usage-latency.ts'
 import { readingPartsMigration } from './086-reading-parts.ts'
 import { routineWaitMigration } from './085-reading-routine-waits.ts'
@@ -346,6 +347,7 @@ export const MIGRATIONS: readonly Migration[] = [
   routineWaitMigration,
   readingPartsMigration,
   usageLatencyMigration,
+  sessionContextMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -412,6 +414,7 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       db.exec(routineWaitMigration.sql)
       readingPartsMigration.run!(db)
       usageLatencyMigration.run!(db)
+      sessionContextMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)

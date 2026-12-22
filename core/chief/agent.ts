@@ -272,7 +272,7 @@ export class ChiefAgent {
         ) {
           try {
             const synthMessages = buildToolFreeSynthesisMessages(
-              turn.durableStore.loadTranscript(turn.sessionId),
+              turn.durableStore.loadTranscript(turn.sessionId, turn.modelContext.scope),
               turn.question,
             )
             const synthSensitivity = turn.resolvedCtx.maxSensitivity === 'normal'

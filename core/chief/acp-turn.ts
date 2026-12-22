@@ -16,7 +16,7 @@ async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<s
     const skill = await loader.readSkill(name)
     const body = (typeof skill === 'string' ? skill : skill?.content)?.slice(0, remaining)
     if (!body) continue
-    blocks.push(wrapUntrustedData(body, { source: `skill:${name}` }).wrapped)
+    blocks.push(wrapUntrustedData(body, { nonce: turn.contextNonce, source: `skill:${name}` }).wrapped)
     remaining -= body.length
   }
   return blocks.join('\n\n')
@@ -44,11 +44,11 @@ export async function executeChiefAcpTurn(
   try {
     input.abortSignal?.throwIfAborted()
     const history = input.history?.length && !previous.nativeSessionId
-      ? wrapUntrustedData(JSON.stringify(input.history), { source: 'conversation_history' }).wrapped : ''
+      ? wrapUntrustedData(JSON.stringify(input.history), { nonce: turn.contextNonce, source: 'conversation_history' }).wrapped : ''
     const systemPrompt = await acpInstructions(turn)
     input.abortSignal?.throwIfAborted()
     await harness.launchSession(sessionId, {
-      prompt: history ? `${history}\n\n${prompt}` : prompt,
+      prompt: [history, turn.modelContext.prefix + prompt].filter(Boolean).join('\n\n'),
       systemPrompt, timeoutMs: remaining(), postResultToBoard: false,
       async onEvent(event) {
         if (!event || typeof event !== 'object' || !('type' in event)) return

@@ -145,7 +145,7 @@ export class LoopExecutionStage {
     const modelPortForLoop = createChiefLoopModelPort(turn.dispatch.port, turn.effectiveModel, onChunk)
     const persistedSess = turn.durableStore.getSession(turn.sessionId)
     const loop = new HarnessAgentLoop({
-      usagePurpose: 'chief',
+      usagePurpose: 'chief', modelContext: turn.modelContext,
       sessionId: turn.sessionId, runId: turn.runId, model: turn.effectiveModel, systemPrompt: turn.instructions,
       sensitivity: turn.resolvedCtx.maxSensitivity === 'normal'
         ? 'normal' : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'unknown')),

@@ -92,12 +92,13 @@ describe('Gate 2 Challenger Shard 2 — Regression Probes', () => {
       commitMessage: 'seed L4 private human profile',
     })
 
-    let capturedInstructions = ''
+    let currentUserMessage = ''
     const firstPartyModel: ChatModelPort & { firstParty?: boolean } = {
       model: 'aiden/chief-v1',
       firstParty: true,
       async turn(req) {
-        capturedInstructions = req.instructions
+        assert.doesNotMatch(req.instructions, /L4_PRIVATE_MARKER_XYZ/u)
+        currentUserMessage = req.messages.findLast(m => m.role === 'user')?.content ?? ''
         return {
           text: '建议先查看今日待办。',
           toolCalls: [],
@@ -121,7 +122,7 @@ describe('Gate 2 Challenger Shard 2 — Regression Probes', () => {
       },
     )
 
-    assert.ok(capturedInstructions.includes('L4_PRIVATE_MARKER_XYZ'), 'expected private CoreMemory injection for firstParty system_observation')
+    assert.ok(currentUserMessage.includes('L4_PRIVATE_MARKER_XYZ'), 'expected private CoreMemory injection for firstParty system_observation')
     const sess = store.harness.getSession(res.sessionId!)
     assert.ok(sess, 'expected harness session record')
     assert.equal(sess.maxSensitivity, 'l4', `expected session maxSensitivity='l4', got '${sess.maxSensitivity}'`)

@@ -337,12 +337,17 @@ export class TurnContextStage {
     const turnTools = candidateTools.filter(t => allowed.has(t.name))
     const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
     const assembled = this.contextAssembler.assemble({
-      question,
+      question, nonce: durableStore.contextNonce(sessionId),
       toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock, rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,
       workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: new Date(startedAt).toISOString(),
-    }).fullInstructions
-    const instructions = [spec?.systemPrompt?.trim(), assembled].filter(Boolean).join('\n\n')
+    })
+    const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
+    const modelContext = {
+      prefix: `[本轮上下文]\n${assembled.dynamicTail}\n\n[本轮提问]\n`,
+      scope: JSON.stringify([owner, baseCtx.origin, caller, kbMaxSens, isFirstPartyModel, !noBrain && !!baseCtx.memoryRouter,
+        baseCtx.appliesTo, baseCtx.defaultProject, baseCtx.workspaceRoot]),
+    }
     const lcmModelPort: ChatModelPort | undefined = rawTriage && 'turn' in rawTriage ? rawTriage : undefined
     const lcm = new LcmContextManager({ store: durableStore, sessionId, modelPort: lcmModelPort ?? modelPort, threshold70: 0.70, now: params.now })
 
@@ -371,7 +376,7 @@ export class TurnContextStage {
         hasLiveHarnessBackend,
         durableStore, harness, policyGate, hookBus, toolRegistry, lcm, intentClassification, harnessPlan,
         ...(perceptionStats ? { perceptionStats } : {}),
-        instructions, turnTools, turnToolSpecs, resolvedCtx, citations, retrievedAttributionTargets,
+        instructions, modelContext, contextNonce: assembled.nonce, turnTools, turnToolSpecs, resolvedCtx, citations, retrievedAttributionTargets,
         draftKeys, toolCalls, groundingReceipts, citedTrustTags, citedObligations, citedEntityKeys, citedEventRefs,
         citedDecisionRefs, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordedCallIds, rehydratedCallIds,
         turnTaintTags, evolutionScopeKey, appliedRuleIds, getTurnSensitivity: () => turnSensitivity, recordTurnTaint,

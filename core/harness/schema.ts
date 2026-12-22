@@ -439,6 +439,16 @@ export interface DurableTranscriptToolCall {
   argumentsJson: string
 }
 
+export interface ModelPromptContext {
+  scope: string
+  prefix: string
+}
+
+export type TranscriptAppend = Omit<DurableTranscriptMessage, 'sessionId' | 'seq' | 'createdAt' | 'toolCalls'> & {
+  toolCalls?: readonly DurableTranscriptToolCall[]
+  modelContext?: ModelPromptContext
+}
+
 export interface DurableTranscriptMessage {
   sessionId: string
   seq: number

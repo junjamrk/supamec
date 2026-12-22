@@ -5,7 +5,7 @@ import { isProcessAlive } from '../../runtime/adapter.ts'
 import type {
   AgentSpec, BoardMessage, BoardMessageAck, DiffNote, DiffNoteStatus,
   DurableRequestRecord, DurableRequestScope, DurableRequestStatus, DurableToolCheckpoint, DurableToolStatus,
-  DurableTranscriptMessage, DurableTranscriptToolCall, HarnessEvent, HarnessRun, HarnessSession,
+  DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessRun, HarnessSession,
   HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
 import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'
@@ -502,23 +502,20 @@ export class HarnessStore {
 
   // ---- Durable Transcript, Checkpoints & Requests ----
 
+  contextNonce(sessionId: string): string {
+    return this.transcriptsAndEvents.contextNonce(sessionId)
+  }
+
   appendTranscriptMessage(
     sessionId: string,
-    msg: {
-      role: 'user' | 'assistant' | 'tool'
-      content: string
-      toolCalls?: readonly DurableTranscriptToolCall[]
-      toolCallId?: string
-      toolName?: string
-      isError?: boolean
-    },
+    msg: TranscriptAppend,
     nowMs = Date.now(),
   ): number {
     return this.transcriptsAndEvents.appendTranscriptMessage(sessionId, msg, nowMs)
   }
 
-  loadTranscript(sessionId: string): DurableTranscriptMessage[] {
-    return this.transcriptsAndEvents.loadTranscript(sessionId)
+  loadTranscript(sessionId: string, modelScope?: string): DurableTranscriptMessage[] {
+    return this.transcriptsAndEvents.loadTranscript(sessionId, modelScope)
   }
 
   hasResumableTranscript(sessionId: string): boolean {

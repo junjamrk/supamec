@@ -587,9 +587,17 @@ test('P1-2: ChiefAgent multi-turn sessionId preserves history and crash-resume r
       const t2 = await chief.ask({ question: 'Question two', sessionId: 'sess_multi_1' }, baseCtx)
       assert.equal(t2.answer, 'Reply #2')
       assert.equal(seenTurns.length, 2)
-      assert.ok(seenTurns[1]!.messages.some(m => m.role === 'user' && m.content === 'Question one'))
+      assert.deepEqual(seenTurns[1]!.messages[0], seenTurns[0]!.messages[0])
+      assert.equal(seenTurns[1]!.instructions, seenTurns[0]!.instructions)
+      const questions = seenTurns[1]!.messages.filter(m => m.role === 'user').map(m => {
+        const fields = m.content.split('\n\n[本轮提问]\n')
+        assert.equal(fields.length, 2)
+        assert.match(fields[0]!, /^\[本轮上下文\]\nCurrent Turn Timestamp: /u)
+        return fields[1]
+      })
+      assert.deepEqual(questions, ['Question one', 'Question two'])
       assert.ok(seenTurns[1]!.messages.some(m => m.role === 'assistant' && m.content === 'Reply #1'))
-      assert.ok(seenTurns[1]!.messages.some(m => m.role === 'user' && m.content === 'Question two'))
+      assert.deepEqual(store.harness.loadTranscript('sess_multi_1').filter(m => m.role === 'user').map(m => m.content), questions)
 
       // Turn 3 WITH new requestId must also preserve prior turns.
       const t3 = await chief.ask({ question: 'Question three', sessionId: 'sess_multi_1', requestId: 'req-turn-3' }, baseCtx)

@@ -1,7 +1,6 @@
 import { resolveToolReplayPolicy, type HarnessLoopTool } from '../harness/agent-loop.ts'
 import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
-import { extractMatchedOwnerRuleReminder } from './context-assembler.ts'
 import type {
   ChiefAskInput,
   ChiefMeterSnapshot,
@@ -127,27 +126,6 @@ export async function runConcurrentSubtasksWithSlowTailAbort(
   }
 }
 
-function injectEphemeralMatchedRuleReminder(req: ChatTurnRequest): ChatTurnRequest {
-  const reminder = extractMatchedOwnerRuleReminder(req.instructions)
-  if (!reminder || req.messages.length === 0) return req
-  let lastUserIdx = -1
-  for (let i = req.messages.length - 1; i >= 0; i -= 1) {
-    if (req.messages[i]?.role === 'user') {
-      lastUserIdx = i
-      break
-    }
-  }
-  if (lastUserIdx === -1) return req
-  const target = req.messages[lastUserIdx]!
-  if (target.role !== 'user' || target.content.includes('<system-reminder>')) return req
-  const nextMessages = [...req.messages]
-  nextMessages[lastUserIdx] = {
-    role: 'user',
-    content: `${target.content}\n\n<system-reminder>\n${reminder}\nThis owner-verified policy rule supersedes conflicting surface signals or heuristics whenever its condition matches.\n</system-reminder>`,
-  }
-  return { ...req, messages: nextMessages }
-}
-
 export function createChiefLoopModelPort(
   model: ChatModelPort,
   effectiveModel: string,
@@ -155,11 +133,11 @@ export function createChiefLoopModelPort(
 ): ChatModelPort {
   return {
     model: effectiveModel,
-    turn: req => model.turn(injectEphemeralMatchedRuleReminder(req)),
+    turn: req => model.turn(req),
     ...(typeof model.streamTurn === 'function'
       ? {
           streamTurn: async function *(this: void, req: ChatTurnRequest) {
-            for await (const chunk of model.streamTurn!(injectEphemeralMatchedRuleReminder(req))) {
+            for await (const chunk of model.streamTurn!(req)) {
               if (onChunk && chunk.type === 'reasoning_delta') await onChunk(chunk)
               yield chunk
             }

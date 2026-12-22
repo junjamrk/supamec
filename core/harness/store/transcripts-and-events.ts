@@ -8,6 +8,7 @@ import {
   type DurableToolCheckpoint,
   type DurableToolStatus,
   type DurableTranscriptMessage,
+  type TranscriptAppend,
   type DurableTranscriptToolCall,
   type HarnessEvent,
   type ToolReplayPolicy,
@@ -110,16 +111,21 @@ export class TranscriptsAndEventsStore {
 
   // ---- Durable Transcript, Tool Checkpoints & Request Idempotency (Path A) ----
 
+  contextNonce(sessionId: string): string {
+    const row = this.db.prepare('SELECT context_nonce FROM sessions WHERE session_id = ?').get(sessionId)
+    if (!row) throw new Error('Unknown session')
+    if (row.context_nonce) return String(row.context_nonce)
+    const saved = this.db.prepare(`
+      UPDATE sessions SET context_nonce = COALESCE(context_nonce, lower(hex(randomblob(16))))
+      WHERE session_id = ? RETURNING context_nonce
+    `).get(sessionId)
+    if (!saved) throw new Error('Unknown session')
+    return String(saved.context_nonce)
+  }
+
   appendTranscriptMessage(
     sessionId: string,
-    msg: {
-      role: 'user' | 'assistant' | 'tool'
-      content: string
-      toolCalls?: readonly DurableTranscriptToolCall[]
-      toolCallId?: string
-      toolName?: string
-      isError?: boolean
-    },
+    msg: TranscriptAppend,
     nowMs = Date.now(),
   ): number {
     return withSavepoint(this.db, () => {
@@ -129,8 +135,9 @@ export class TranscriptsAndEventsStore {
       const seq = Number(row?.max_seq ?? 0) + 1
       this.db.prepare(`
         INSERT INTO durable_transcript (
-          session_id, seq, role, content, tool_calls_json, tool_call_id, tool_name, is_error, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          session_id, seq, role, content, tool_calls_json, tool_call_id, tool_name, is_error, created_at,
+          model_prefix, model_scope
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         sessionId,
         seq,
@@ -141,16 +148,24 @@ export class TranscriptsAndEventsStore {
         msg.toolName ?? null,
         msg.isError ? 1 : 0,
         nowMs,
+        msg.modelContext?.prefix ?? null,
+        msg.modelContext?.scope ?? null,
       )
       return seq
     })
   }
 
-  loadTranscript(sessionId: string): DurableTranscriptMessage[] {
+  loadTranscript(sessionId: string, modelScope?: string): DurableTranscriptMessage[] {
     const rows = this.db
       .prepare('SELECT * FROM durable_transcript WHERE session_id = ? ORDER BY seq ASC')
       .all(sessionId)
-    return rows.map((r) => this.mapTranscriptMessage(r))
+    return rows.map(row => {
+      const message = this.mapTranscriptMessage(row)
+      if (message.role === 'user' && modelScope && row.model_scope === modelScope && typeof row.model_prefix === 'string') {
+        message.content = row.model_prefix + message.content
+      }
+      return message
+    })
   }
 
   hasResumableTranscript(sessionId: string): boolean {
