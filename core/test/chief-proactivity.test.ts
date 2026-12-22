@@ -694,7 +694,7 @@ it('enforces AmbientEngagement policies, quiescence batching, atomic observed->r
   assert.equal(noSorRes.reason, 'missing_sor_evidence_fail_silent')
   assert.equal(judge.getObservation(owner, room, 'ev_no_sor')?.status, 'collapsed')
 
-  // Judge unavailable -> fails silent & atomically collapses pending observation
+  // An unavailable reader leaves the row pending until an explicit resume.
   nowMs += 16_000
   judge.observeMessage({
     owner,
@@ -707,7 +707,19 @@ it('enforces AmbientEngagement policies, quiescence batching, atomic observed->r
   })
   const noJudgeRes = await judge.evaluateRoom(owner, room, { nowMs: nowMs + 15_000 })
   assert.equal(noJudgeRes.engaged, false)
-  assert.equal(noJudgeRes.reason, 'judge_unavailable_fail_silent')
+  assert.equal(noJudgeRes.reason, 'waiting_for_reader')
+  assert.equal(noJudgeRes.evaluated, false)
+  assert.equal(noJudgeRes.collapsed, false)
+  assert.equal(judge.getObservation(owner, room, 'ev_no_judge')?.status, 'observed')
+  assert.deepEqual(await judge.flushReadyRooms(owner, { nowMs: nowMs + 16_000 }), [])
+  judge.resumePending(owner)
+  const retried = await judge.evaluateRoom(owner, room, {
+    nowMs: nowMs + 17_000,
+    judge: () => ({ engage: false, reason: 'unrelated', triggerEventId: null }),
+  })
+  assert.equal(retried.collapsed, true)
+  assert.equal(retried.engaged, false)
+  assert.equal(retried.reason, 'unrelated')
   assert.equal(judge.getObservation(owner, room, 'ev_no_judge')?.status, 'collapsed')
 
   // Add message with valid SoR evidence -> atomically flips observed -> received

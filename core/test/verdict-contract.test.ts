@@ -43,11 +43,12 @@ import {
   validateVerdict,
 } from '../contract/validate.ts'
 import type { EntityFreshnessEntry, VerdictContext } from '../contract/validate.ts'
-import { formatRef, type Change, type Conversation, type Freshness, type Participant, type Ref } from '../domain.ts'
+import type { Freshness, Ref } from '../domain.ts'
+import { readingSource } from './reading-source-fixture.ts'
 import { createEngine } from '../main.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { ModelFailure, RecordedModel, modelRecordKey } from '../model/structured.ts'
-import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
+import type { ModelPort, ModelRequest } from '../ports.ts'
 import { loopbackClient } from './loopback.ts'
 
 const NOW = new Date('2026-12-04T12:00:00.000Z')
@@ -719,49 +720,9 @@ describe('fallback helpers', () => {
     const dir = mkdtempSync(join(tmpdir(), 'engine-verdict-wire-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const clock = new VirtualClock('2026-12-05T04:00:00.000Z')
-    const tenant = 'demo'
     const owner = 'owner_test'
     const token = 'verdict-wire-token-123'
-    const me = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '1001' })
-    const peer = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '2002' })
-    const room = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_chat_1' })
-    const msgRef = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: 'om_1' })
-
-    const change: Change = {
-      id: msgRef,
-      kind: 'message.created',
-      stream: room,
-      author: peer,
-      authorKind: 'human',
-      isSelf: false,
-      occurredAt: '2026-12-05T03:00:00.000Z',
-      cursor: JSON.stringify([room, 1, msgRef]),
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请帮我看下发布单' }] }] },
-    }
-    const conv: Conversation = { ref: room, kind: 'dm', title: 'peer_dm', members: [me, peer] }
-    const participants = new Map<Ref, Participant>([
-      [me, { ref: me, displayName: 'Owner', kind: 'human' }],
-      [peer, { ref: peer, displayName: 'Peer', kind: 'human' }],
-    ])
-    const connector: UserSessionConnector = {
-      archiveAccess: 'private',
-      deliveryMode: 'poll',
-      async me() { return { owner: me, grantVersion: 'g1' } },
-      async resolve(ref) { return ref },
-      async streams() { return { items: [room], gaps: [] } },
-      async conversation() { return conv },
-      async participant(ref) { return participants.get(ref) ?? null },
-      async probe() { return { live: 'none', history: 'range', actions: {} } },
-      async status() { return { link: 'online' } },
-      async *watch() {},
-      async backfill() { return { items: [change], gaps: [] } },
-      async historyHead() { return 1 },
-      async verifyHistoryWindow() { return true },
-      async confirmMessages(_owner, rows) { return new Set(rows.map(r => r.id)) },
-      async write() { return { state: 'unsupported' } },
-      async reconcile() { return { state: 'unknown' } },
-      async revoke() {},
-    }
+    const { adapter, msgRef } = readingSource('请帮我看下发布单', 'dm')
 
     let triageCalls = 0
     let deepCalls = 0
@@ -799,23 +760,12 @@ describe('fallback helpers', () => {
       },
     }
 
-    const account = { id: me, label: 'Owner' }
     const engine = createEngine({
       connectors: {},
       security: { vault: new InMemoryTestVault() },
       sourceCatalog: {
         live: false, writeEnabled: false,
-        adapters: [{
-          id: 'feishu.test', connectorId: 'larkx', name: 'Test inbox', platform: 'feishu', identity: 'owner',
-          capabilities: { history: true, realtime: false, send: false, media: false },
-          risk: { level: 'low', note: 'Local test data' },
-          connect: () => connector,
-          setup: {
-            connectorId: 'larkx', account: () => account,
-            async submit() { return { state: 'connected', account } },
-            async disconnect() {},
-          },
-        }],
+        adapters: [adapter],
       },
       capabilities: [],
       clock,

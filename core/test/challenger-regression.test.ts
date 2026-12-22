@@ -448,13 +448,22 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       },
     }
 
-    const privRes = await dream.runDream({
+    const nightly = () => dream.runDream({
       owner: OWNER,
       triggerKind: 'nightly',
       layer: 'L2_nightly',
       brain: 'private',
       modelPort: firstPartyModel,
     })
+    const empty = await nightly()
+    assert.equal(empty.run?.status, 'committed')
+    assert.equal(receivedToolsLen, -1)
+    await kb.writePage({
+      brain: 'private', slug: 'notes/private-journal', title: 'Private Journal',
+      compiledTruth: 'Keep a morning block for planning.', caller: 'owner', sensitivity: 'l4',
+      nowMs: Date.now(),
+    })
+    const privRes = await nightly()
     assert.equal(privRes.skipped, false)
     assert.equal(privRes.run?.status, 'committed')
     assert.equal(receivedToolsLen, 0)
@@ -710,15 +719,24 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     const baseUrl = await api.listen(0)
     t.after(() => api.close())
 
+    const harness = new HarnessEngine({ store: store.harness })
+    const { rootSession } = harness.startRun({
+      owner: OWNER, title: 'Memory isolation',
+      rootSession: { runtimeId: 'internal', cwd: dir, maxSensitivity: 'normal', sandboxTier: 'seatbelt_ro' },
+    })
+    assert.ok(rootSession)
     const lowTok = signSessionToken({
-      sessionId: 's_mem_1',
-      runId: 'r_mem_1',
+      sessionId: rootSession.sessionId,
+      runId: rootSession.runId,
       owner: OWNER,
       maxSensitivity: 'normal',
       allowedTools: ['read_board'],
       jti: 'jti-mem-1',
     }, secret)
 
+    const ownerRes = await request(`${baseUrl}/api/memory`, { headers: { 'x-mec-token': 'ch-reg-owner-tok' } })
+    assert.equal(ownerRes.status, 200)
+    assert.match(await ownerRes.text(), /Annual comp 999k/u)
     const memRes = await request(`${baseUrl}/api/memory`, {
       headers: { 'x-mec-session-token': lowTok },
     })
@@ -736,6 +754,10 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       body: JSON.stringify({ paused: true, reason: 'unauthorized' }),
     })
     assert.equal(pauseRes.status, 403, 'POST /api/memory/pause must reject session_token with 403')
+    store.harness.updateSession(rootSession.sessionId, { state: 'stopped' })
+    const stopped = await request(`${baseUrl}/api/memory`, { headers: { 'x-mec-session-token': lowTok } })
+    assert.equal(stopped.status, 403)
+    assert.doesNotMatch(await stopped.text(), /salary|999k/u)
   })
 
   it('R-10 (P0-2): POST /mcp rejects revoked jti session_token and prevents session_token escalation to owner MCP tools', async (t) => {
@@ -874,8 +896,13 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     t.after(() => api.close())
 
     const { run } = harness.startRun({ owner: OWNER, title: 'R-12 Hardening Run' })
+    const spec = store.harness.upsertAgentSpec({
+      specId: 'parent', owner: OWNER, name: 'Parent', runtimeId: 'internal', role: 'worker',
+      sandboxTier: 'seatbelt_ro', workspacePermission: 'ask', tools: ['spawn', 'post_board'],
+    })
     const parentSess = store.harness.createSession({
       runId: run.runId,
+      agentSpecId: spec.specId,
       runtimeId: 'internal',
       role: 'worker',
       cwd: dir,
@@ -896,7 +923,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     }, secret)
 
     // 1a) Attempt sandboxTier escalation ('seatbelt_rw' > parent 'seatbelt_ro') with spoofed source: 'owner_ui'
-    const escSandboxRes = await request(`${baseUrl}/api/harness/runs/${run.runId}/agents`, {
+    const escalate = () => request(`${baseUrl}/api/harness/runs/${run.runId}/agents`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -911,6 +938,11 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
         skip_canary_probe: true,
       }),
     })
+    const waiting = await escalate()
+    assert.equal(waiting.status, 403)
+    assert.deepEqual(await waiting.json(), { error: 'Foreground session with spawn permission required' })
+    store.harness.updateSession(parentSess.sessionId, { state: 'running' })
+    const escSandboxRes = await escalate()
     assert.equal(escSandboxRes.status, 403)
     const escSandboxBody = await escSandboxRes.json() as { code?: string }
     assert.equal(escSandboxBody.code, 'privilege_escalation')

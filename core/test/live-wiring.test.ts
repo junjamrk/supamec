@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { seedChiefSpec } from '../harness/chief-spec.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -243,11 +244,14 @@ test('createExtendedChiefTools lets ChiefAgent spawn subagents and write KB whil
         },
       ])
 
+      seedChiefSpec(store.harness, 'owner', chiefModel.model, Date.now())
       const chief = new ChiefAgent(chiefModel, createExtendedChiefTools())
       const res = await chief.ask(
         { question: '记录缓存策略并派个子 agent 核查' },
         { owner: 'owner', store, clock: new SystemClock(), origin: 'owner_local', dualBrain, harness },
       )
+      assert.deepEqual(res.toolCalls.map(call => call.ok), [false, true, true])
+      assert.equal(res.toolCalls[0]?.summary, 'protected_system_page')
       assert.equal(res.toolCalls.length, 3)
       assert.equal(res.stoppedReason, 'completed')
       assert.equal(res.validation?.outcome, 'accepted')

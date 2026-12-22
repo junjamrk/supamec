@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { contractDigest, grantDigest, type EvidenceContract } from '../capability-evidence.ts'
 import { deskResponse } from '../api/schemas.ts'
@@ -262,7 +263,7 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
     assert.equal(body.suppressed_count, 3)
   })
 
-  it('prevents origin=owner_local spoofing on /api/memory and /api/chief/ask via provenance routing to proposeLearning', async t => {
+  it('rejects untrusted edits to the private profile over /api/memory and /api/chief/ask without queuing owner work', async t => {
     const request = await loopbackClient(t)
     const dir = mkdtempSync(join(tmpdir(), 'desk-prov-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -294,7 +295,7 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
           }
         }
         return {
-          text: '已记录学习建议，等待你确认。',
+          text: '未更改个人资料。',
           model: 'mock-chief',
           latencyMs: 2,
           usage: { inputTokens: 20, cachedInputTokens: 0, outputTokens: 10, totalTokens: 30 },
@@ -364,10 +365,9 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
           ...(caseSpec.provenance ? { provenance: caseSpec.provenance } : {}),
         }),
       })
-      assert.equal(res.status, 200, caseSpec.label)
-      const json = await res.json() as { applied: boolean, proposal?: { status: string } }
-      assert.equal(json.applied, false, `${caseSpec.label} must route via proposeLearning`)
-      assert.equal(json.proposal?.status, 'pending')
+      assert.equal(res.status, 403, caseSpec.label)
+      assert.deepEqual(await res.json(), { error: caseSpec.useSessionToken
+        ? 'Session has no brain access' : 'Only the local owner can change the private profile' }, caseSpec.label)
     }
 
     // Active owner_memory must still be empty!
@@ -375,7 +375,6 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
     const memList = await memListRes.json() as { items: unknown[] }
     assert.equal(memList.items.length, 0)
 
-    // 2. Chief ask with agent_run provenance also isolates manage_memory to review_learnings!
     const askRes = await request(`${url}/api/chief/ask`, {
       method: 'POST',
       headers: { 'X-MEC-Token': token, 'Content-Type': 'application/json' },
@@ -385,12 +384,22 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
       }),
     })
     assert.equal(askRes.status, 200)
+    const { toolCalls } = await askRes.json() as { toolCalls: { name: string, ok: boolean, args: unknown }[] }
+    assert.deepEqual(toolCalls.map(({ name, ok }) => ({ name, ok })), [{ name: 'manage_memory', ok: false }])
+    assert.match(JSON.stringify(toolCalls[0]!.args), /injected_rule/u)
     const memAfterChief = await (await request(`${url}/api/memory`, { headers: { 'X-MEC-Token': token } })).json() as { items: unknown[] }
     assert.equal(memAfterChief.items.length, 0)
 
-    const learnings = await (await request(`${url}/api/learnings?status=pending`, { headers: { 'X-MEC-Token': token } })).json() as { items: Array<{ key: string }> }
-    assert.equal(learnings.items.length, 6)
-    assert.ok(learnings.items.some(l => l.key === 'injected_rule'))
+    assert.equal(untrustedCases.length + toolCalls.length, 6)
+    const legacy = await request(`${url}/api/learnings?status=pending`, { headers: { 'X-MEC-Token': token } })
+    assert.equal(legacy.status, 400)
+    const db = new DatabaseSync(join(dir, 'prov.sqlite'), { readOnly: true })
+    try {
+      assert.equal(db.prepare('SELECT count(*) AS n FROM review_learnings').get()?.n, 0)
+      assert.equal(db.prepare('SELECT count(*) AS n FROM learning_proposals').get()?.n, 0)
+    } finally {
+      db.close()
+    }
 
     // 3. Genuine authenticated owner_local write applies directly!
     const ownerWriteRes = await request(`${url}/api/memory`, {

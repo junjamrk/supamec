@@ -29,6 +29,7 @@ import { createEngine } from '../main.ts'
 import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
+import { UnifiedToolPlane } from '../tools/registry.ts'
 import { createApi } from '../api/router.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
@@ -54,7 +55,7 @@ import {
 } from '../runtime/sandbox.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { EgressBroker } from '../security/egress-broker.ts'
-import { signSessionToken } from '../security/session-token.ts'
+import { signSessionToken, verifySessionToken } from '../security/session-token.ts'
 import { InMemoryTestVault } from '../security/vault.ts'
 import { SkillLoader } from '../skills/loader.ts'
 import { Store } from '../storage/store.ts'
@@ -532,23 +533,32 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       const baseUrl = await api.listen(0)
       t.after(() => api.close())
 
-      const sessionTok = signSessionToken(
-        {
-          sessionId: 'sess_ext_1',
-          runId: 'run_ext_1',
-          owner: OWNER,
-          maxSensitivity: 'normal',
-          allowedTools: ['memory_read'],
-        },
-        TEST_SESSION_SECRET,
-      )
+      const harness = new HarnessEngine({ store: store.harness })
+      const spec = store.harness.upsertAgentSpec({
+        owner: OWNER, specId: 'notes', name: 'Notes', role: 'worker', runtimeId: 'internal',
+        sandboxTier: 'seatbelt_rw', workspacePermission: 'ask', memoryScope: 'work',
+        tools: ['memory_search', 'manage_memory'],
+      })
+      const { rootSession } = harness.startRun({
+        owner: OWNER, title: 'Assistant notes',
+        rootSession: { agentSpecId: spec.specId, cwd: dir, maxSensitivity: 'normal' },
+      })
+      assert.ok(rootSession)
+      const sessionTok = signSessionToken({
+        sessionId: rootSession.sessionId, runId: rootSession.runId, owner: OWNER,
+        maxSensitivity: 'normal', allowedTools: ['memory_search', 'manage_memory'],
+      }, TEST_SESSION_SECRET)
+      const unbound = signSessionToken({
+        sessionId: 'sess_ext_1', runId: 'run_ext_1', owner: OWNER,
+        maxSensitivity: 'normal', allowedTools: ['memory_read'],
+      }, TEST_SESSION_SECRET)
 
       // 1. Session token + spoofed `x-mec-source: owner_local` on POST /api/memory must NOT apply as owner_local
-      const spoofMemRes = await fetch(`${baseUrl}/api/memory`, {
+      const write = (token: string) => fetch(`${baseUrl}/api/memory`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-mec-token': sessionTok,
+          'x-mec-token': token,
           'x-mec-source': 'owner_local',
           'x-mec-provenance': JSON.stringify({ source: 'owner_local', untrusted: false }),
         },
@@ -560,10 +570,16 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           provenance: { source: 'owner_local', untrusted: false },
         }),
       })
+      const denied = await write(unbound)
+      assert.equal(denied.status, 403)
+      assert.deepEqual(await denied.json(), { error: 'Session has no brain access' })
+      const spoofMemRes = await write(sessionTok)
       assert.equal(spoofMemRes.status, 200)
-      const spoofMemJson = await spoofMemRes.json() as { applied: boolean; proposal?: { origin: string } }
+      const spoofMemJson = await spoofMemRes.json() as { applied: boolean; note: { specId: string; title: string } }
       assert.equal(spoofMemJson.applied, false, 'Spoofed x-mec-source must NOT apply memory directly as owner_local')
-      assert.equal(spoofMemJson.proposal?.origin, 'agent_inferred')
+      assert.equal(spoofMemJson.note.specId, spec.specId)
+      assert.equal(spoofMemJson.note.title, 'spoofed_rule')
+      assert.deepEqual(store.ownerMemory.listMemory(OWNER), [])
 
       // 2. Session token + spoofed `x-mec-source: owner_local` on GET /api/memory/search?brain=private must NOT read private-brain
       const spoofSearchRes = await fetch(`${baseUrl}/api/memory/search?q=PRIVATE_TOKEN_XYZ&brain=private`, {
@@ -610,9 +626,10 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           value: 'attacker rule',
         }),
       })
-      assert.equal(untrustedSpoofRes.status, 200)
-      const untrustedSpoofJson = await untrustedSpoofRes.json() as { applied: boolean }
-      assert.equal(untrustedSpoofJson.applied, false)
+      assert.equal(untrustedSpoofRes.status, 403)
+      assert.deepEqual(await untrustedSpoofRes.json(), { error: 'Untrusted memory writes need an assistant session' })
+      assert.deepEqual(store.ownerMemory.listMemory(OWNER), [])
+      assert.equal(store.rawDb.prepare('SELECT count(*) AS n FROM review_learnings').get()?.n, 0)
 
       // 5. Probe core/http.ts non-super-agent route with a forged/invalid token when sessionTokenSecret is configured!
       const forgedCoreRes = await fetch(`${baseUrl}/api/conversations`, {
@@ -1711,7 +1728,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.ok(askJson.answer.includes('MCP hub probe verified'))
     })
 
-    it('PATCH /api/routines/:id action=run_now invokes onTriggerRoutine and records success/failure', async (t) => {
+    it('POST /api/routines/:id/run invokes onTriggerRoutine and records success/failure', async (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'challenger-routines-http-'))
       t.after(() => rmSync(dir, { recursive: true, force: true }))
       const store = new Store(join(dir, 'state.sqlite'))
@@ -1747,7 +1764,8 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       t.after(() => api.close())
 
       await clock.advanceBy(10_000)
-      const okRes = await fetch(`${baseUrl}/api/routines/${created.routineId}`, {
+      const url = `${baseUrl}/api/routines/${created.routineId}`
+      const legacy = await fetch(url, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -1755,27 +1773,29 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         },
         body: JSON.stringify({ action: 'run_now' }),
       })
+      assert.equal(legacy.status, 400)
+      assert.deepEqual(triggeredIds, [])
+      const run = () => fetch(url + '/run', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-mec-token': TEST_TOKEN }, body: '{}',
+      })
+      const okRes = await run()
       assert.equal(okRes.status, 200)
       const okJson = await okRes.json() as {
         routine: { lastRunAt: number | null }
         triggered_at: number
-        result?: { spawnedRunId?: string }
+        result: { state: string; result: string }
       }
       assert.deepEqual(triggeredIds, [created.routineId])
-      assert.equal(okJson.result?.spawnedRunId, 'run_triggered_1')
+      assert.equal(okJson.triggered_at, clock.now().getTime())
+      assert.equal(okJson.result.state, 'completed')
+      assert.deepEqual(JSON.parse(okJson.result.result), { spawnedRunId: 'run_triggered_1' })
       assert.equal(okJson.routine.lastRunAt, clock.now().getTime())
 
       // Failure path records lastFailureAt & returns 500
       shouldFail = true
       await clock.advanceBy(5_000)
-      const failRes = await fetch(`${baseUrl}/api/routines/${created.routineId}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-mec-token': TEST_TOKEN,
-        },
-        body: JSON.stringify({ action: 'run_now' }),
-      })
+      const failRes = await run()
+      assert.deepEqual(triggeredIds, [created.routineId, created.routineId])
       assert.equal(failRes.status, 500)
       const failJson = await failRes.json() as { error: string; routine: { lastFailureAt: number | null } }
       assert.equal(failJson.error, 'trigger failed')
@@ -1820,47 +1840,58 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       const acpAdapter = new AcpRuntimeAdapter({ command: process.execPath, args: [mockAcpScript] })
       const registry = new RuntimeRegistry()
       registry.register(acpAdapter)
+      async function launch(toolRegistry?: UnifiedToolPlane) {
+        const engine = new HarnessEngine({
+          ...(toolRegistry && { toolRegistry }),
+          store: hStore,
+          runtimeRegistry: registry,
+          coreMcpServerUrl: 'http://127.0.0.1:9999/mcp',
+          sessionTokenSecret: TEST_SESSION_SECRET,
+          runCanaryProbeOnSpawn: false,
+        })
 
-      const engine = new HarnessEngine({
-        store: hStore,
-        runtimeRegistry: registry,
-        coreMcpServerUrl: 'http://127.0.0.1:9999/mcp',
-        sessionTokenSecret: TEST_SESSION_SECRET,
-        runCanaryProbeOnSpawn: false,
-      })
+        rmSync(capturePath, { force: true })
+        const { run } = engine.startRun({ owner: OWNER, title: 'ACP Core MCP Mount Probe' })
+        const spawned = await engine.spawn({
+          runId: run.runId,
+          mode: 'single',
+          runtimeId: 'acp',
+          sandboxTier: 'seatbelt_ro',
+          cwd: dir,
+          role: 'acp_worker',
+          prompt: 'Inspect Core MCP mount',
+          autoStart: true,
+          skipCanaryProbe: true,
+          postResultToBoard: false,
+        })
+        const sid = spawned.sessions[0]!.sessionId
+        assert.equal(await engine.waitForSessionIdle(sid, 5_000), true)
 
-      const { run } = engine.startRun({ owner: OWNER, title: 'ACP Core MCP Mount Probe' })
-      const spawned = await engine.spawn({
-        runId: run.runId,
-        mode: 'single',
-        runtimeId: 'acp',
-        sandboxTier: 'seatbelt_ro',
-        cwd: dir,
-        role: 'acp_worker',
-        prompt: 'Inspect Core MCP mount',
-        autoStart: true,
-        skipCanaryProbe: true,
-        postResultToBoard: false,
-      })
-      const sid = spawned.sessions[0]!.sessionId
-      assert.equal(await engine.waitForSessionIdle(sid, 5_000), true)
-
-      assert.equal(existsSync(capturePath), true, 'Mock ACP process must have received session/new')
-      const captured = JSON.parse(readFileSync(capturePath, 'utf8')) as {
-        cwd: string
-        mcpServers: Array<{ name: string; type: string; url: string; headers?: Array<{ name: string; value: string }> }>
+        assert.equal(existsSync(capturePath), true, 'Mock ACP process must have received session/new')
+        return JSON.parse(readFileSync(capturePath, 'utf8')) as {
+          cwd: string
+          mcpServers: Array<{ name: string; type: string; url: string; headers?: Array<{ name: string; value: string }> }>
+        }
       }
+      assert.deepEqual((await launch()).mcpServers, [])
+      const captured = await launch(new UnifiedToolPlane())
       assert.ok(Array.isArray(captured.mcpServers) && captured.mcpServers.length === 1)
       const coreMcp = captured.mcpServers[0]!
       assert.equal(coreMcp.name, 'mec-core')
       assert.equal(coreMcp.type, 'http')
       assert.equal(coreMcp.url, 'http://127.0.0.1:9999/mcp')
       assert.ok(coreMcp.headers?.some((h) => h.name === 'Authorization' && h.value.startsWith('Bearer aiust_v1.')))
+      const auth = coreMcp.headers?.find(h => h.name === 'Authorization')
+      assert.ok(auth)
+      const verified = verifySessionToken(auth.value.slice('Bearer '.length), TEST_SESSION_SECRET)
+      assert.ok(verified.ok)
+      assert.equal(verified.claims.owner, OWNER)
+      assert.deepEqual(verified.claims.allowedTools.toSorted(), ['lcm_describe', 'lcm_expand', 'lcm_grep'])
     })
   })
 
   describe('6. Challenger Shard 2 Regression Probes (AmbientEngagement, ToolRegistry, Cross-Brain RRF)', () => {
-    it('BUG-AMBIENT-THROW-ROW-LEAK: AmbientEngagement.evaluateRoom collapses observed rows on judge exception (zero row leak)', async (t) => {
+    it('BUG-AMBIENT-THROW-ROW-LEAK: AmbientEngagement.evaluateRoom defers a judge exception until the reader resumes (zero row leak)', async (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'challenger-ambient-throw-'))
       t.after(() => rmSync(dir, { recursive: true, force: true }))
       const store = new Store(join(dir, 'ambient.sqlite'))
@@ -1868,11 +1899,13 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       const db = (store as unknown as { db: DatabaseSync }).db
       const nowMs = Date.parse('2026-12-07T07:00:00.000Z')
 
+      let attempts = 0
       const judge = new AmbientEngagement(db, {
         defaultGroupPolicy: 'every_message',
         quiescenceMs: 0,
         nowMs: () => nowMs,
         judge: async () => {
+          attempts++
           throw new Error('upstream_triage_timeout')
         },
       })
@@ -1885,14 +1918,27 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         nowMs,
       })
 
-      const evalRes = await judge.evaluateRoom(OWNER, 'room:throw-leak', { nowMs })
+      const failed = await judge.evaluateRoom(OWNER, 'room:throw-leak', { nowMs })
+      assert.equal(failed.evaluated, false)
+      assert.equal(failed.engaged, false)
+      assert.equal(failed.collapsed, false)
+      assert.equal(failed.reason, 'waiting_for_reader')
+      assert.equal(judge.getObservation(OWNER, failed.stream, 'evt_throw_1')?.status, 'observed')
+      assert.deepEqual(await judge.flushReadyRooms(OWNER, { nowMs, force: true }), [])
+      assert.equal(attempts, 1)
+      judge.resumePending(OWNER)
+      const evalRes = await judge.evaluateRoom(OWNER, failed.stream, { nowMs, judge: (batch) => {
+        assert.deepEqual(batch.map(row => row.eventId), ['evt_throw_1'])
+        return { engage: false, reason: 'declined_after_retry', triggerEventId: null }
+      } })
+      assert.equal(evalRes.evaluated, true)
       assert.equal(evalRes.collapsed, true)
-      assert.equal(evalRes.reason, 'judge_error_fail_silent')
+      assert.equal(evalRes.reason, 'declined_after_retry')
 
       const leaked = db.prepare(
         "SELECT COUNT(*) AS n FROM ambient_observations WHERE owner = ? AND stream = 'room:throw-leak' AND status = 'observed'",
       ).get(OWNER) as { n: number }
-      assert.equal(leaked.n, 0, 'Throwing judge must collapse buffered observed rows instead of leaking status=observed')
+      assert.equal(leaked.n, 0, 'After a decision the queue must contain no observed rows')
     })
 
     it('BUG-ENGINE-TOOLREGISTRY-NO-RESOLVECTX: createEngine ToolRegistry executes pack tools (research_watch) via runWorkflow', async (t) => {

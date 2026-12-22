@@ -38,6 +38,8 @@ import type { Capability, UserSessionConnector } from '../ports.ts'
 import { Store } from '../storage/store.ts'
 import type { HarnessCoreState } from '../harness/types.ts'
 import { at, dir, message, start, stream } from './fixture.ts'
+import { chiefSpecId } from '../harness/chief-spec.ts'
+import { readingSource } from './reading-source-fixture.ts'
 import { loopbackClient } from './loopback.ts'
 
 async function setup(t: TestContext, seconds = 0, makeCaps?: (clock: VirtualClock) => Capability[]) {
@@ -610,7 +612,21 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and d
   writeFileSync(manifestPath, JSON.stringify({ ...manifest, integrity: computeScenarioDirectoryDigest(pluginDir) }))
 
   const triageCalls: string[] = []
+  const clock = new VirtualClock('2026-12-05T04:00:00.000Z')
+  const text = 'anyone looking at this build failure?'
+  const { adapter, room, msgRef, me, peer } = readingSource(text, 'group')
   const daemon = createSuperAgentDaemon({
+    sourceAdapters: [adapter],
+    clock,
+    chiefModel: {
+      model: 'fixture/chief',
+      async turn() {
+        return {
+          text: 'Change report', toolCalls: [], model: 'fixture/chief', latencyMs: 1,
+          usage: { inputTokens: 10, outputTokens: 2, cachedInputTokens: 0, totalTokens: 12 },
+        }
+      },
+    },
     config: {
       owner: 'owner_v4',
       stateDir: folder,
@@ -622,13 +638,12 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and d
     hasModelCredentials: () => false,
     triageModel: {
       model: 'Aiden/triage-test',
-      async generate<T>(req: { context: string }) {
+      async generate(req) {
         triageCalls.push(req.context)
-        return {
-          engage: false,
-          reason: 'no_action_needed',
-          triggerEventId: null,
-        } as T
+        return req.output.parse({ items: [{ id: msgRef, answers: {
+          needs_owner: false, commitment: false, worth_knowing: false, urgency: 'normal',
+          same_matter: 'none', answered: false, should_speak: false,
+        } }] })
       },
     },
   })
@@ -727,10 +742,29 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and d
       nowMs: 1_000,
     })
     assert.equal(obsRes.accepted, true)
-    const evalRes = await daemon.ambientEngagement()!.evaluateRoom('owner_v4', 'room_quiet', { force: true, nowMs: 2_000 })
-    assert.equal(evalRes.evaluated, true)
+    const ambient = daemon.ambientEngagement()!
+    const pending = await ambient.evaluateRoom('owner_v4', 'room_quiet', { force: true, nowMs: 2_000 })
+    assert.equal(pending.reason, 'waiting_for_reader')
+    assert.equal(pending.engaged, false)
+    assert.equal(triageCalls.length, 0)
+
+    const installed = await request(`${url}/api/sources/${adapter.id}/install`, { method: 'POST', headers, body: '{}' })
+    assert.equal(installed.status, 200, await installed.text())
+    ambient.setGroupPolicy('owner_v4', room, { groupPolicy: 'every_message' })
+    const recorded = ambient.observeMessage({
+      owner: 'owner_v4', stream: room, eventId: msgRef, senderId: peer, text,
+      grant: { connector: adapter.connectorId, member: me, version: 'g1' },
+    })
+    assert.equal(recorded.accepted, true)
+    await clock.advanceBy(125_000)
+    const evalRes = await ambient.evaluateRoom('owner_v4', room, { force: true })
+    assert.equal(evalRes.evaluated, true, JSON.stringify(evalRes))
     assert.equal(evalRes.engaged, false)
+    assert.equal(evalRes.reason, 'conversation')
     assert.equal(triageCalls.length, 1)
+    const items = JSON.parse(triageCalls[0]!).items
+    assert.deepEqual(items.map((item: { id: string }) => item.id), [msgRef])
+    assert.equal(JSON.parse(items[0].evidence).text, text)
 
     // 6. GET/POST /api/plugins & GET/POST /api/proposals
     const pluginsGet = await request(`${url}/api/plugins`, { headers: { 'X-Mec-Token': token } })
@@ -819,22 +853,32 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and d
     assert.equal(abortSessRes.status, 200)
 
     // 9. POST /api/routines/:id/run + GET /api/harness/runs/:id/events streams canonical session.delta & session.state
-    const createRoutineRes = await request(`${url}/api/routines`, {
+    const legacyRoutine = await request(`${url}/api/routines`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ kind: 'cron', scheduleExpr: '0 * * * *', title: 'Wave3 POST run test', enabled: true }),
     })
-    assert.equal(createRoutineRes.status, 200)
+    assert.equal(legacyRoutine.status, 400)
+    const createRoutineRes = await request(`${url}/api/routines`, {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        kind: 'cron', scheduleExpr: '0 * * * *', title: 'Wave3 POST run test', agentSpecId: chiefSpecId('owner_v4'),
+        plan: { origin: 'owner', instructions: 'Report changes', runsIn: { kind: 'new' }, resultsTo: { session: true, briefing: false } },
+      }),
+    })
+    assert.equal(createRoutineRes.status, 200, await createRoutineRes.clone().text())
     const createdRoutine = (await createRoutineRes.json() as { routine: { routineId: string } }).routine
     const runRoutinePostRes = await request(`${url}/api/routines/${encodeURIComponent(createdRoutine.routineId)}/run`, {
       method: 'POST',
       headers,
+      body: '{}',
     })
-    assert.equal(runRoutinePostRes.status, 200)
-    const runRoutinePostBody = await runRoutinePostRes.json() as { routine: { routineId: string; lastRunAt: number | null }; triggered_at: number }
+    assert.equal(runRoutinePostRes.status, 200, await runRoutinePostRes.clone().text())
+    const runRoutinePostBody = await runRoutinePostRes.json() as { routine: { routineId: string; lastRunAt: number | null }; triggered_at: number; result: { state: string; result: string } }
     assert.equal(runRoutinePostBody.routine.routineId, createdRoutine.routineId)
     assert.equal(typeof runRoutinePostBody.routine.lastRunAt, 'number')
     assert.equal(typeof runRoutinePostBody.triggered_at, 'number')
+    assert.deepEqual(runRoutinePostBody.result, { state: 'completed', result: 'Change report' })
 
     const sseRunRes = await request(`${url}/api/harness/runs`, {
       method: 'POST',
