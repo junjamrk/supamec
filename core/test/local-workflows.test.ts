@@ -30,10 +30,11 @@ async function setup(t:TestContext,id:string,answer:(review:boolean,prompt:strin
   const calls:string[]=[]
   const errors:unknown[]=[]
   const deferred:string[]=[]
+  const workspaceDir = mkdtempSync(join(stateDir, 'workspace-'))
   const boot=()=>createEngine({dbPath:join(stateDir,'store.sqlite'),clock,apiPort:0,connectors:{},packs:[],
     capabilities:[],appMarket:market,localWorkflow:readOnly ? undefined : prepareLocalWorkflow,
     personalAccess:{owner,token:'test-workflow-owner',canView:()=>false},
-    runtime:{agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
+    runtime:{workspaceDir,agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
     personalWorker:{owner,onError:err=>errors.push(err),proactivity:{routineIntervalMs:0},policy:{knowledgeEnabled:false,
       settings:()=>({version:'v1',privateEnabled:false}),canRead:()=>false,readSource:async()=>null},
       chief:{model:{model:'local/fixture',async turn(req){

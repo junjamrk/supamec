@@ -191,8 +191,9 @@ test('an external application observes, dispatches to its bounded worker once, a
   appendFileSync(path,signal(10))
   const calls: ChatTurnRequest[] = []
   const token = 'test-owner-token'
+  const workspaceDir = mkdtempSync(join(stateDir, 'workspace-'))
   const engine = createEngine({dbPath,clock,apiPort:0,connectors:{},packs:[],capabilities:[],appMarket:market,
-    personalAccess:{owner,token,canView:()=>false},runtime:{agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
+    personalAccess:{owner,token,canView:()=>false},runtime:{workspaceDir,agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
     personalWorker:{owner,proactivity:{routineIntervalMs:0},policy:{knowledgeEnabled:false,
       settings:()=>({version:'v1',privateEnabled:false}),canRead:()=>false,readSource:async()=>null},
       chief:{model:{model:'local/fixture', async turn(req) {
@@ -248,8 +249,9 @@ test('hot workflow keeps evidence, memory, learning and grants scoped across a r
   const digest=market.list()[0]!.digest
   const calls:string[]=[]
   const errors:unknown[]=[]
+  const workspaceDir = mkdtempSync(join(stateDir, 'workspace-'))
   const boot=()=>createEngine({dbPath,clock,apiPort:0,connectors:{},packs:[],capabilities:[],appMarket:market,
-    personalAccess:{owner,token,canView:()=>false},runtime:{agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
+    personalAccess:{owner,token,canView:()=>false},runtime:{workspaceDir,agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
     personalWorker:{owner,onError:err=>errors.push(err),proactivity:{routineIntervalMs:0},policy:{knowledgeEnabled:false,
       settings:()=>({version:'v1',privateEnabled:false}),canRead:()=>false,readSource:async()=>null},
       chief:{model:{model:'local/fixture',async turn(req){
