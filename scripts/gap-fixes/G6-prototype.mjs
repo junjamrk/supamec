@@ -83,7 +83,7 @@ async function fixture(url,lang,theme,width,height) {
     await sheet(page,defaults,lang)
     await close(page)
     await open('codex',['20','18000','91'])
-    console.log('幕僚及三位助手分别保存，重载、八个越界输入、单项清空、恢复默认通过')
+    console.log('幕僚及三位助手分别保存，重载、九个越界输入（含 Token 为 0）、单项清空、恢复默认通过')
   })
 }
 

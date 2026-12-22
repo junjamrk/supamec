@@ -17,8 +17,8 @@ export function chiefTurnLimits(budget: AgentSpecBudget | null | undefined, requ
     Math.max(1, Math.floor(override === undefined ? setting ?? fallback : Math.min(setting ?? requestCap, override)))
   return {
     maxTurns: resolve(budget?.maxTurns, request?.maxTurns, 8, 16),
-    maxTotalTokens: resolve(budget?.maxTokens, request?.maxTotalTokens, 64_000, 200_000),
-    timeoutMs: resolve(budget?.timeoutMs, request?.timeoutMs, fallbackMs, 120_000),
+    maxTotalTokens: resolve(budget?.maxTokens || undefined, request?.maxTotalTokens, 64_000, 200_000),
+    timeoutMs: resolve(budget?.timeoutMs, request?.timeoutMs, fallbackMs, runtime === 'acp' ? fallbackMs : 120_000),
   }
 }
 
