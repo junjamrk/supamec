@@ -25,7 +25,7 @@ async function peer() {
       const short = question.includes('G6-short')
       const start = performance.now()
       if (short) chunk('只读材料甲已核对。')
-      await delay(slow ? 90000 : short ? 5000 : 10)
+      await delay(question.includes('G18-125') ? 125000 : slow ? 90000 : short ? 5000 : 10)
       chunk('核对结束 ' + Math.floor(performance.now() - start) + ' ms')
       const stopReason = question.includes('G6-steps') ? 'max_turn_requests' : question.includes('G6-tokens') ? 'max_tokens' : 'end_turn'
       send({ id, result: { stopReason, usage: { inputTokens: 51, outputTokens: 5, cachedReadTokens: 7 } } })
@@ -81,15 +81,17 @@ async function verify({ api, workspace, web, rows }) {
     return
   }
   const short = process.argv.includes('--short')
-  const noOverride = process.argv.includes('--unset')
+  const request600 = process.argv.includes('--request-600')
+  const noOverride = request600 || process.argv.includes('--unset')
   if (short) budget.timeoutMs = 1500
   await patch(noOverride ? null : budget)
   console.log('设定', (await api(spec)).spec.budget)
-  const question = short ? 'G6-short' : 'G6-90'
+  const question = request600 ? 'G18-125' : short ? 'G6-short' : 'G6-90'
   const start = performance.now()
   const res = await fetch(web + '/core/api/chief/ask', {
     method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
-    body: JSON.stringify({ mainConversation: true, requestId: 'g6', question }), signal: AbortSignal.timeout(152000),
+    body: JSON.stringify({ mainConversation: true, requestId: 'g6', question, timeoutMs: request600 ? 600000 : undefined }),
+    signal: AbortSignal.timeout(152000),
   })
   const reply = await res.json()
   const elapsed = Math.round(performance.now() - start)
@@ -117,7 +119,13 @@ async function verify({ api, workspace, web, rows }) {
   } else {
     assert.equal(reply.stoppedReason, 'completed')
     assert(elapsed >= 90000)
-    assert.match(reply.answer, /核对结束 9\d{4} ms/)
+    if (request600) {
+      assert.equal(reply.meter.timeoutMs, 180000)
+      assert(elapsed >= 125000)
+      assert.match(reply.answer, /核对结束 125\d{3} ms/)
+    } else {
+      assert.match(reply.answer, /核对结束 9\d{4} ms/)
+    }
     assert(events.includes('runtime.completed'))
     assert(!events.includes('runtime.interrupted'))
     assert.equal(receipts[0].outcome, 'ok')
