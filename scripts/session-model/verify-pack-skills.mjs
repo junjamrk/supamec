@@ -173,9 +173,11 @@ async function verifyPackSkills() {
   await assert.rejects(registry.loadDynamicPack(linked), /Unsafe skill file/)
   const { worker, ...plain } = local
   assert.equal(scenarioManifestSchema.safeParse({ ...plain, trust: 'data' }).success, false)
-  const catalog = { ...plain, trust: 'declarative', sources: { ...plain.sources,
+  const unavailable = { ...plain, trust: 'declarative', sources: { ...plain.sources,
     observation: { protocol: 'observation.v1', pollIntervalMs: 10000 } },
     sessions: [{ kind: 'app', unit: 'per-installation', surface: 'builtin:page' }] }
+  assert.throws(() => catalogScenarioSchema.parse({ ...unavailable, skills: [] }), /builtin:page/u)
+  const catalog = { ...unavailable, sessions: [{ ...unavailable.sessions[0], surface: 'builtin:feed' }] }
   assert.equal(catalogScenarioSchema.safeParse({ ...catalog, skills: [] }).success, true)
   assert.equal(catalogScenarioSchema.safeParse(catalog).success, false)
   for (const unsafe of ['../outside', '/tmp/other', 'x/../other', 'x\\..\\other']) {
