@@ -224,7 +224,7 @@ export class BoardAndWakeupsStore {
       .all().map(row => String(row.target_session_id))
   }
 
-  claimWakeupBatch(target: string): WakeupQueueItem[] {
+  claimWakeupBatch(target: string, include: (item: WakeupQueueItem) => boolean): WakeupQueueItem[] {
     return withSavepoint(this.db, () => {
       const saved = this.db.prepare('SELECT ids FROM wakeup_batches WHERE target=?').get(target)
       if (saved) {
@@ -233,7 +233,7 @@ export class BoardAndWakeupsStore {
         if (rows.length) return rows.map(row => this.mapWakeupQueueItem(row))
         this.db.prepare('DELETE FROM wakeup_batches WHERE target=?').run(target)
       }
-      const items = this.listPendingWakeups(target)
+      const items = this.listPendingWakeups(target).filter(include)
       if (items.length) this.db.prepare('INSERT INTO wakeup_batches(target,ids) VALUES(?,?)')
         .run(target, JSON.stringify(items.map(item => item.id)))
       return items

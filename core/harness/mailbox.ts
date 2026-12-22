@@ -34,6 +34,7 @@ export class MailboxRouter {
   private readonly core: HarnessCoreState
   private readonly coalesceTimers = new Map<string, NodeJS.Timeout>()
   private readonly deliveries = new Map<string, Promise<number>>()
+  private readonly inlineWaiters = new Map<string, number>()
   private runner?: MailboxRunnerBridge
   private spawner?: MailboxSpawnerBridge
 
@@ -111,8 +112,24 @@ export class MailboxRouter {
     return count
   }
 
+  async waitForInlineResult(childId: string, timeoutMs: number): Promise<void> {
+    this.inlineWaiters.set(childId, (this.inlineWaiters.get(childId) ?? 0) + 1)
+    try {
+      await this.runner?.waitForSessionIdle?.(childId, timeoutMs)
+    } finally {
+      const remaining = (this.inlineWaiters.get(childId) ?? 1) - 1
+      if (remaining) this.inlineWaiters.set(childId, remaining)
+      else this.inlineWaiters.delete(childId)
+    }
+  }
+
   private async deliver(tid: string): Promise<number> {
-    const rawItems = this.core.store.claimWakeupBatch(tid)
+    // A child records its result before the execution unwinds. Let a synchronous caller take it first.
+    const rawItems = this.core.store.claimWakeupBatch(tid, item => {
+      if (item.kind !== 'child_completed' || !item.sourceSessionId || !this.inlineWaiters.has(item.sourceSessionId)) return true
+      this.schedule(tid)
+      return false
+    })
     if (!rawItems.length) return 0
     const now = this.core.nowMs()
     // Deduplicate items sharing the same dedupeKey while keeping full provenance count
@@ -147,7 +164,8 @@ export class MailboxRouter {
         ? `Wakeup event [${coalesced[0]!.kind}]: ${lines[0]}`
         : `Coalesced wakeup batch (${coalesced.length} events):\n${lines.join('\n')}`
 
-    if (target.kind === 'chief' && this.core.chiefContinuation && target.state === 'running') {
+    if ((target.kind === 'chief' && this.core.chiefContinuation && target.state === 'running') ||
+        (target.state === 'waiting' && this.core.executions.has(tid))) {
       this.schedule(tid)
       return 0
     }
@@ -242,7 +260,7 @@ export class MailboxRouter {
       },
     })
 
-    const recipient = msg.toSessionId ? this.core.store.getSession(msg.toSessionId) : null
+    const recipient = input.wakeRecipient !== false && msg.toSessionId ? this.core.store.getSession(msg.toSessionId) : null
     if (recipient && recipient.sessionId !== input.fromSessionId && canReadBoardMessage(recipient, msg.taintTags)) {
       this.enqueueWakeup({
         targetSessionId: recipient.sessionId,

@@ -1,4 +1,4 @@
-import { hasHelperBinding, listHelperSpecs } from '../harness/helper-spec.ts'
+import { hasHelperBinding, helperSessionLabel, listHelperSpecs } from '../harness/helper-spec.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
 import type { AgentSpec } from '../harness/schema.ts'
 import { wrapUntrustedData } from './context-assembler.ts'
@@ -70,7 +70,7 @@ export function readonlyTask(
       const spawned = await turn.harness.spawn({
         budgetTokens: spec.budget?.maxTokens ? budgetTokens : undefined,
         runId: turn.runId, parentSessionId: turn.sessionId, agentSpecId: spec.specId,
-        source: 'agent', mode: 'single', kind: 'helper', sandboxTier: policy.sandboxTier,
+        source: 'agent', mode: 'single', kind: 'helper', role: helperSessionLabel(spec), sandboxTier: policy.sandboxTier,
         readOnly: policy.readOnly, toolsDeny: [...policy.toolsDeny],
         taintTags: [...turn.turnTaintTags], maxSensitivity: turn.getTurnSensitivity(),
         prompt: query.prompt, autoStart: true, postResultToBoard: true,

@@ -45,7 +45,7 @@ function ownerActivity(db: DatabaseSync, owner: string) {
     updatedAt: Number(row.updated_at),
     cwd: migratedWorktreePath(String(row.worktree_path ?? row.cwd)),
     remote: row.workspace_mode === 'remote',
-    explicitTree: !!row.worktree_path,
+    explicitTree: !!row.worktree_path, helper: row.kind === 'helper',
     task: typeof row.run_title === 'string' && row.run_title.trim() ? row.run_title.trim() : undefined,
   }))
 }
@@ -88,7 +88,7 @@ export function agentSeeds(db: DatabaseSync, harness: HarnessEngine | undefined,
     if (!head) continue
     const { cwd, remote } = head
     const rows = [...new Set(trees.map(s => s.runId))].flatMap(id => byRun.get(id) ?? [])
-    const foreground = trees.find(s => typeof s.spec === 'string' && roster.has(s.spec))?.spec
+    const foreground = trees.find(s => !s.helper && typeof s.spec === 'string' && roster.has(s.spec))?.spec
     // Named for the task of its newest top-level run (rows are newest first); the folder only when none has one.
     const task = trees.find(s => s.root && s.task)?.task
     result.push({

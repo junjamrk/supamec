@@ -65,6 +65,7 @@ async function handle(servers, prompt, native) {
     visible: Boolean(choice), fields: Object.keys(choice ?? {}).sort(), leaked: JSON.stringify(listed).includes('G9-私有指令'),
   }
   const first = await call('invoke_subagent', { specId: choice?.specId ?? child, prompt: 'G9-初查', waitForResultMs: 2500 })
+  if (prompt.includes('等一次信箱合并')) await pause(850)
   const next = first.sessionId && await call('send_message', { sessionId: first.sessionId, message: 'G9-再查', waitForResultMs: prompt.includes('不等候') ? 0 : prompt.includes('短等候') ? 35 : 2500 })
   const compact = item => item && ({
     ok: item.ok, state: item.state, summary: item.summary, sessionId: item.sessionId,
@@ -106,7 +107,7 @@ async function verify({ api, workspace, stateDir, rows }) {
   const treeMode = process.argv.includes('--tree')
   const asyncMode = process.argv.includes('--async')
   const quick = asyncMode || process.argv.includes('--short')
-  const question = asyncMode ? 'G9-前台 不等候' : quick ? 'G9-前台 短等候' : 'G9-前台'
+  const question = process.argv.includes('--delay') ? 'G9-前台 等一次信箱合并' : asyncMode ? 'G9-前台 不等候' : quick ? 'G9-前台 短等候' : 'G9-前台'
   const foreground = treeMode ? lead : chief.specId
   const settings = { workspacePermission: 'ask', sandboxTier: 'seatbelt_rw', tools: allowed, toolsDeny: [], defaultCwd: workspace }
   await api('harness/specs/' + child, 'PATCH', { ...settings, description, systemPrompt: 'G9-私有指令。' })
@@ -156,8 +157,19 @@ async function verify({ api, workspace, stateDir, rows }) {
       sessionId = job.sessionId
       const message = await until(async () => {
         const { transcript } = await api('harness/sessions/' + job.sessionId + '/transcript')
-        return transcript.find(m => m.role === 'assistant' && m.content.startsWith('{'))
-      }, '工作树前台的结论', 15000)
+        const report = transcript.find(m => m.role === 'assistant' && m.content.startsWith('{'))
+        if (!report && transcript.some(m => m.role === 'assistant')) {
+          console.log('预期回复前已经出现的答复', transcript.filter(m => m.role === 'assistant').map(m => m.content.slice(0, 96)))
+          console.log('父子会话变化', rows("SELECT session_id,kind FROM harness_events WHERE run_id=? AND kind IN ('wakeup.delivered','runtime.completed','session.steered')", job.runId))
+          assert.fail('在前台收到派工和追问回执之前，交互已结束')
+        }
+        return report
+      }, '工作树前台的结论', 15000).catch(error => {
+        console.table(rows('SELECT substr(session_id,1,10) AS id,agent_spec_id,state,blocked_reason,has_live_exec,turns,substr(summary,1,100) AS summary FROM sessions WHERE run_id=?', job.runId))
+        console.table(rows('SELECT substr(session_id,1,10) AS id,kind,created_at,substr(payload_json,1,100) AS payload FROM harness_events WHERE run_id=? ORDER BY seq', job.runId))
+        console.table(rows('SELECT substr(target_session_id,1,10) AS target,kind,created_at,delivered_at FROM wakeup_queue'))
+        throw error
+      })
       answer = message.content
     } else {
       const reply = await api('chief/ask', 'POST', { mainConversation: true, requestId: 'G9-1', question })
@@ -205,6 +217,17 @@ async function verify({ api, workspace, stateDir, rows }) {
   assert.deepEqual(report.roster.fields, ['description', 'name', 'specId'])
   assert.equal(rows("SELECT count(*) AS n FROM harness_approvals WHERE status='pending'")[0].n, 0)
   assert.equal(rows('SELECT count(*) AS n FROM sessions WHERE parent_session_id=?', report.first.sessionId)[0].n, 0)
+  if (process.argv.includes('--watch')) {
+    await pause(1700)
+    const childId = children[0].session_id
+    const calls = rows('SELECT agent_spec_id,turns,summary FROM sessions WHERE session_id IN (?,?)', sessionId, childId)
+    const notices = rows("SELECT session_id, payload_json FROM harness_events WHERE kind='wakeup.delivered' AND session_id IN (?,?)", sessionId, childId)
+    console.log('信箱合并三轮后', calls, notices)
+    assert.equal(calls.find(item => item.agent_spec_id === child).turns, 2)
+    assert.equal(notices.length, Number(quick))
+    if (quick) assert.equal(notices[0].session_id, sessionId)
+    assert.equal(rows('SELECT count(*) AS n FROM wakeup_queue WHERE delivered_at IS NULL AND target_session_id IN (?,?)', sessionId, childId)[0].n, 0)
+  }
   console.log(treeMode ? '工作树' : '幕僚', '名册脱敏，派工一次，复用程序原会话追问。后台不再派工，待批和外发均为零。')
 }
 

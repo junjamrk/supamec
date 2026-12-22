@@ -778,7 +778,7 @@ export class HarnessStore {
   // ---- Durable Wakeup Queue ----
 
   pendingWakeupTargets() { return this.boardAndWakeups.pendingWakeupTargets() }
-  claimWakeupBatch(target: string) { return this.boardAndWakeups.claimWakeupBatch(target) }
+  claimWakeupBatch(...args: Parameters<BoardAndWakeupsStore['claimWakeupBatch']>) { return this.boardAndWakeups.claimWakeupBatch(...args) }
 
   enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem {
     return this.boardAndWakeups.enqueueWakeup(input)

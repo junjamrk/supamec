@@ -27,6 +27,12 @@ export function hasHelperBinding(spec: AgentSpec): boolean {
   return Boolean(spec.model.trim() || extractCanonicalRuntimeId(spec.runtimeId) === 'acp')
 }
 
+// Existing session readers use the canonical label even when a roster entry has a different internal tag.
+export function helperSessionLabel(spec: AgentSpec): string {
+  const name = normalize(spec.name)
+  return helperTerms.find(term => term.names.includes(name))?.names[0] ?? spec.role
+}
+
 export function findHelperSpec(specs: readonly AgentSpec[], role: string): AgentSpec | null {
   const key = normalize(role)
   if (!key) return null

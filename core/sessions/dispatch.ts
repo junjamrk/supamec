@@ -29,26 +29,35 @@ export async function dispatchTree(
   record: SessionRecord,
   tree: Extract<SessionSeed, { kind: 'worktree' }>,
   assistant: string,
-  request: { prompt: string; requestId?: string },
+  request: { prompt: string; requestId?: string; background?: boolean },
 ) {
   const background = assistant !== record.foregroundSpecId
   if (tree.key[0] !== 'local') return
   const current = tree.runIds.map(id => harness.store.getRun(id))
     .filter(run => run && run.owner === record.owner && run.state !== 'stopped' && !run.outboxFrozen)
   const foreground = current.flatMap(run => run ? harness.store.listSessions({ runId: run.runId }) : [])
-    .filter(s => s.state !== 'stopped' && !s.parentSessionId && (s.worktreePath ?? s.cwd) === tree.cwd
-      && s.agentSpecId === record.foregroundSpecId)
+    .filter(s => s.state !== 'stopped' && !s.parentSessionId && s.kind !== 'helper' &&
+      (s.worktreePath ?? s.cwd) === tree.cwd && s.agentSpecId === record.foregroundSpecId &&
+      (!request.background || (s.state === 'running' && s.hasLiveExec && !s.abortIntent)))
     .sort((a, b) => b.updatedAt - a.updatedAt)[0]
-  if (background && !foreground) return
-  const runId = foreground?.runId ?? current[0]?.runId ?? harness.startRun({
+  // An older form can still carry a stale child selection after its foreground changed.
+  if (background && !foreground && !request.background) return
+  const direct = background && !foreground
+  const requestId = request.requestId && (request.background
+    ? JSON.stringify([record.id, 'background', assistant, request.requestId])
+    : record.id + ':' + request.requestId)
+  const prior = direct && requestId ? harness.store.getDurableRequest(record.owner, 'harness_spawn', requestId) : null
+  const existing = direct ? (prior?.status !== 'failed' ? prior?.runId : null) : foreground?.runId ?? current[0]?.runId
+  const runId = existing ?? harness.startRun({
     owner: record.owner, title: tree.title, goal: request.prompt.slice(0, 4000), originRef: record.id,
   }).run.runId
   const result = await harness.spawn({
     runId, source: 'owner_ui', mode: 'single', agentSpecId: assistant, worktreeSessionId: record.id,
+    ...(direct && { kind: 'helper' as const }),
     ...(background && foreground && { parentSessionId: foreground.sessionId }),
     workspaceMode: 'inherit', cwd: tree.cwd, prompt: request.prompt,
     autoStart: true, postResultToBoard: true,
-    ...(request.requestId && { requestId: record.id + ':' + request.requestId }),
+    requestId,
   })
   const launched = result.sessions[0]
   if (launched) return { runId: launched.runId, sessionId: launched.sessionId }

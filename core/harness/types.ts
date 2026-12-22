@@ -128,7 +128,7 @@ export interface CanonicalSseEvent {
 }
 
 export type PendingPolicyApproval = HarnessApproval
-export type PostBoardInput = Omit<PostBoardMessageInput, 'msgId' | 'nowMs'>
+export type PostBoardInput = Omit<PostBoardMessageInput, 'msgId' | 'nowMs'> & { wakeRecipient?: boolean }
 
 /** How a live waiter is released: the owner decided, or the request was cancelled. */
 export type ApprovalWaiterOutcome = 'approved' | 'rejected' | 'cancelled'

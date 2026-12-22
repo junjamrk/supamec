@@ -201,6 +201,7 @@ const slack = (learn || verifySources || cards || paper || chatTriage || process
 // The switch takes effect on restart, with the existing queue and the same source account.
 async function triageForStart(getUsage, triageParty) {
   if (counts) return counts.model
+  if (!process.argv[2]) return demoPlanning
   if (!chatTriage) return cards ? slack.fixtureJudge : undefined
   if (!triageParty) {
     const { chatPromptVersion } = await import('../../core/derive/chat-intake-types.ts')
@@ -403,6 +404,25 @@ async function serveWeb(core, stopping) {
       await worker.terminate()
     }
   }
+}
+
+// The plain demo has no provider. Answer only the typed planning requests for its local roster.
+const demoPlanning = {
+  model: 'fixture-planner',
+  async generate({ usageContext, context, output, schemaName }) {
+    if (!usageContext?.purpose?.startsWith('chief_')) throw Error('Other decisions are disabled')
+    const { questions, items: [request] } = JSON.parse(context.replace(/^\[user\] /u, ''))
+    const choice = () => {
+      if (questions.mode) return { mode: request.evidence.includes('跨系统调研') ? 'parallel_readonly_swarm' : 'fast_path' }
+      if (questions.sources) return { sources: 'kb+events' }
+      if (!questions.helper) throw Error('Unsupported decision')
+      const { source, assistants } = JSON.parse(request.evidence)
+      const description = { kb: '资料研究', events: '发布指标分析' }[source]
+      return { helper: Object.keys(assistants).find(id => assistants[id] === description) ?? 'none' }
+    }
+    const response = { items: [{ id: request.id, answers: choice() }] }
+    return output.parse(schemaName === 'TriageTextResponse' ? { text: JSON.stringify(response) } : response)
+  },
 }
 
 // The coordinator is a deterministic test port. Its only evidence is the real helper output.

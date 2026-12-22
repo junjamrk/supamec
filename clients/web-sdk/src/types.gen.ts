@@ -1417,6 +1417,7 @@ export type DispatchSessionBody = {
   prompt: string
   requestId?: string
   assistantId?: string
+  background?: boolean
 }
 
 export type DispatchSessionResponse = {

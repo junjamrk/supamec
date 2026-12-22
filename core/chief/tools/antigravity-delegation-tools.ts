@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import {
+  type HarnessSession,
   isExternalCliRuntime,
   isSensitivityPermitted,
   maxSensitivityLevel,
@@ -9,6 +10,13 @@ import {
 import { workflowAgentStepSchema } from '../../harness/tools/schemas.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
+
+function collectInline(ctx: ChiefToolContext, child: HarnessSession, waitMs: number) {
+  if (!waitMs || !ctx.sessionId || child.parentSessionId !== ctx.sessionId || child.state !== 'waiting' || !child.summary) return
+  const completed = ctx.harness?.listPendingWakeups(ctx.sessionId).findLast(item =>
+    item.kind === 'child_completed' && item.sourceSessionId === child.sessionId && item.payload.summary === child.summary?.slice(0, 300))
+  if (completed) ctx.harness?.store.markWakeupsDelivered([completed.id], ctx.clock.now().getTime())
+}
 
 function resolveOrStartChiefRun(
   ctx: ChiefToolContext,
@@ -183,26 +191,17 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
           outputSchema: input.outputSchema,
           strict: true,
         })
-        const launchPromise = harness.launchSession(child.sessionId, {
+        await harness.launchSession(child.sessionId, {
           prompt: input.prompt,
           postResultToBoard: true,
         })
-        if (input.waitForResultMs > 0) {
-          await Promise.race([
-            launchPromise,
-            new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, input.waitForResultMs)
-              timer.unref?.()
-            }),
-          ])
-        } else {
-          void launchPromise.catch(() => {})
-        }
-      } else if (input.waitForResultMs > 0) {
-        await harness.waitForSessionIdle(child.sessionId, input.waitForResultMs)
+      }
+      if (input.waitForResultMs > 0) {
+        await harness.mailbox.waitForInlineResult(child.sessionId, input.waitForResultMs)
       }
 
       const latest = harness.store.getSession(child.sessionId) ?? child
+      if (!spawned.deduplicated) collectInline(ctx, latest, input.waitForResultMs)
       const finishedOutput = harness.getFinishedOutput(child.sessionId)
       return {
         ok: true,
@@ -292,6 +291,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
           fromSessionId: senderId,
           toSessionId: targetSessionId,
           topic: 'send_message',
+          wakeRecipient: false, // The steer or resume below delivers this message.
           body: input.message,
           ...(mergedTags.length > 0 ? { taintTags: mergedTags } : {}),
         })
@@ -311,22 +311,18 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         await harness.steerSession(targetSessionId, input.message, 'steer')
       } else {
         deliveryMode = 'resumed'
-        const resumePromise = harness.resumeSession(targetSessionId, {
+        await harness.resumeSession(targetSessionId, {
           prompt: input.message,
           postResultToBoard: true,
         })
-        if (input.waitForResultMs > 0) {
-          await resumePromise
-        } else {
-          void resumePromise.catch(() => {})
-        }
       }
 
       if (input.waitForResultMs > 0) {
-        await harness.waitForSessionIdle(targetSessionId, input.waitForResultMs)
+        await harness.mailbox.waitForInlineResult(targetSessionId, input.waitForResultMs)
       }
 
       const latest = harness.store.getSession(targetSessionId) ?? targetSession
+      collectInline(ctx, latest, input.waitForResultMs)
       const asyncBackground = input.waitForResultMs === 0 || latest.state === 'running'
       const finishedOutput = asyncBackground ? undefined : harness.getFinishedOutput(targetSessionId)
       return {
