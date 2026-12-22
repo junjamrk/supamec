@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 
-def run_file(source, log, gallery):
+def run_file(source, log, gallery, gitea):
     with tempfile.TemporaryDirectory(prefix="supamec-G20-", dir="/tmp") as tmp:
         root = Path(tmp)
         for name in ("home", "tmp", "state", "bin"):
@@ -23,6 +23,8 @@ def run_file(source, log, gallery):
         if gallery and source.name == "engine-watch.test.ts":
             env.update(MEC_RECEIPT_GALLERY=str(gallery), MEC_RECEIPT_PICTURES=str(log.parent))
         command = ["node", "--test", "--test-reporter=spec", str(source)]
+        if gitea and source.name == "p3-gitea-review.test.ts":
+            command = ["node", "scripts/gap-fixes/G20-forge.mjs", str(gitea)]
         with log.open("x") as output:
             print(*command, file=output, flush=True)
             code = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT).returncode
@@ -36,6 +38,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--gallery", type=Path, help="原生回执测试程序")
+    parser.add_argument("--gitea", type=Path, help="本机 Gitea 可执行文件，用于创建一次性回环仓库")
     args = parser.parse_args()
     root = Path("core/test")
     first = [root / f"{name}.test.ts" for name in ("outbound-gate", "m6-budget-elevation-regressions")]
@@ -48,7 +51,7 @@ def main():
         for source in first + [f for f in files if f not in first]:
             log = (args.out / source.relative_to(root)).with_suffix(".log")
             log.parent.mkdir(parents=True, exist_ok=True)
-            row = run_file(source, log, args.gallery.resolve() if args.gallery else None)
+            row = run_file(source, log, args.gallery.resolve() if args.gallery else None, args.gitea)
             print(source, *row, sep="\t", file=table, flush=True)
             results.append((source, row))
             if row[0] or any(row[4:]) or None in row:
