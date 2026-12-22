@@ -87,12 +87,17 @@ test('a signed UI is a proposal and every additional permission needs a newly ap
   market.change('sample','install',first.digest)
   market.mount('alice')
   const resource='ui://sample/index.html'
-  write({version:'2.0.0',trust:'sandboxed-ui',ui:{resource,html:'<p>Summary</p>'},
-    sessions:[{kind:'app',unit:'per-installation',surface:resource}],
-    actions:[{id:'submit',kind:'order',audience:'from-session',defaultLevel:'ask'}]})
+  const ui={version:'2.0.0',trust:'sandboxed-ui',ui:{resource,html:'<p>Summary</p>'},
+    sessions:[{kind:'app',unit:'per-installation',surface:resource}]}
+  const order={id:'submit',kind:'order',audience:'from-session',defaultLevel:'ask'}
+  write({...ui,actions:[order]})
+  assert.throws(()=>publishApp(src,key,repo),/delivery/)
+  write({...ui,actions:[{...order,delivery:'source'}]})
+  assert.throws(()=>publishApp(src,key,repo),/Catalog scenarios/)
+  write({...ui,actions:[{...order,delivery:'simulation'}]})
   const next=publishApp(src,key,repo)
   assert.deepEqual(next.permissions,['observations:read','agents:trigger','history:subject',
-    'ui:sandboxed','action:submit:order:ask'])
+    'ui:sandboxed','action:submit:order:simulation:ask'])
   assert.deepEqual(await syncApp(state,latest,pub),next)
   assert.deepEqual(market.list()[0]?.permissions,next.permissions)
   assert.equal(market.activeGrants()[0]?.manifest.trust,'data')
@@ -243,6 +248,7 @@ test('remote sync uses bounded HTTPS, verified host and explicit application ide
   const get = https.get
   let resolveHost: https.RequestOptions['lookup']
   t.mock.method(https,'get',(url:URL, opts:https.RequestOptions, cb:(r:IncomingMessage)=>void)=>{
+    assert.ok(url.hostname==='market.test' || url.hostname==='wrong.test')
     assert.equal(opts.rejectUnauthorized,true)
     assert.equal(opts.agent,false)
     assert.ok(opts.lookup)
@@ -255,11 +261,21 @@ test('remote sync uses bounded HTTPS, verified host and explicit application ide
     await assert.rejects(verifyAppRelease(unsafe,pub),/public HTTPS/)
   }
   await assert.rejects(syncApp(state,url,pub),/requires an application id/)
-  await assert.rejects(syncApp(state,url,pub,'wrong'),/identity/)
-  await assert.rejects(verifyAppRelease('https://wrong.test/app',pub),/certificate|cert's altnames/i)
-  await assert.rejects(verifyAppRelease('https://market.test/redirect',pub),/response/)
-  await assert.rejects(verifyAppRelease('https://market.test/large',pub),/limit/)
-  assert.deepEqual(await syncApp(state,url,pub,'sample'),first)
+  if (process.env.MEC_NETWORK_DISABLED==='1') {
+    await assert.rejects(syncApp(state,url,pub,'sample'),/Network disabled/)
+    assert.equal(resolveHost,undefined)
+  }
+  // 仅在同步创建上面固定到 127.0.0.1 的请求时切换。异步收包前已恢复禁网。
+  const loopback = <T>(start:()=>Promise<T>) => {
+    if (process.env.MEC_NETWORK_DISABLED!=='1') return start()
+    process.env.MEC_NETWORK_DISABLED='0'
+    try { return start() } finally { process.env.MEC_NETWORK_DISABLED='1' }
+  }
+  await assert.rejects(loopback(()=>syncApp(state,url,pub,'wrong')),/identity/)
+  await assert.rejects(loopback(()=>verifyAppRelease('https://wrong.test/app',pub)),/certificate|cert's altnames/i)
+  await assert.rejects(loopback(()=>verifyAppRelease('https://market.test/redirect',pub)),/response/)
+  await assert.rejects(loopback(()=>verifyAppRelease('https://market.test/large',pub)),/limit/)
+  assert.deepEqual(await loopback(()=>syncApp(state,url,pub,'sample')),first)
   await assert.rejects(new Promise<void>((resolve,reject)=>{
     resolveHost!('127.0.0.1',{all:true},err=>err ? reject(err) : resolve())
   }),/host not allowed/)

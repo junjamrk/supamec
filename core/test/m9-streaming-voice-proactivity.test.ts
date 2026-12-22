@@ -190,6 +190,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
     assert.equal((await streaming.status()).link, 'online')
     assert.equal((await streaming.probe(formatRef({ platform: 'feishu', tenant: 'local', kind: 'conversation', nativeId: chatId }))).live, 'push')
 
+    const { owner: member, grantVersion } = await streaming.me()
     // Flip larkx offline -> fails over to verified feishu-cli fallback!
     larkxOnline = false
     const fbStatus = await streaming.status()
@@ -208,23 +209,17 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
     larkxOnline = true
     const feishuStreamingPack = createFeishuPack({ larkxTransport: fakeLarkxTransport })
     const streamRef = formatRef({ platform: 'feishu', tenant: 'local', kind: 'conversation', nativeId: chatId })
+    const pushed = formatRef({ platform: 'feishu', tenant: 'local', kind: 'message', nativeId: '790000000002' })
+    let oldCalls = 0, judgments = 0
     const daemon = createSuperAgentDaemon({
       packs: [feishuStreamingPack],
       triageModel: {
-        id: 'fake-m9-triage',
-        async generate(req: { context?: string }) {
-          const ctx = req.context ? JSON.parse(req.context) as { messages?: Array<{ eventId: string }> } : {}
-          const lastMsg = ctx.messages?.[ctx.messages.length - 1]
-          const triggerEventId = lastMsg?.eventId ?? `ref:feishu/local/message/790000000002`
-          return {
-            engage: true,
-            reason: 'Feishu message requires owner confirmation',
-            triggerEventId,
-            sorEvidenceRefs: [triggerEventId],
-            replyText: '收到，下午 3 点确认',
-          }
+        model: 'fake-m9-triage',
+        async generate() {
+          oldCalls++
+          throw new Error('No implicit reading through the legacy triage model')
         },
-      } as never,
+      },
       config: {
         owner: 'owner_m9',
         tenant: 'local',
@@ -245,7 +240,8 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
     assert.ok(daemon.connectors.includes('feishu-read'))
     const baseUrl = await daemon.start()
     try {
-      daemon.ambientEngagement()!.setGroupPolicy('owner_m9', streamRef, { groupPolicy: 'every_message' })
+      const ambient = daemon.ambientEngagement()!
+      ambient.setGroupPolicy('owner_m9', streamRef, { groupPolicy: 'every_message' })
       releasePush()
       const deadline = Date.now() + 3_000
       while (!pushResolved && Date.now() < deadline) {
@@ -255,16 +251,37 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
       let loopsJson: { items: Array<{ title: string }> } = { items: [] }
       const flushDeadline = Date.now() + 5_000
       while (Date.now() < flushDeadline) {
-        await daemon.ambientEngagement()!.evaluateRoom('owner_m9', streamRef, { force: true })
+        await ambient.evaluateRoom('owner_m9', streamRef, { force: true })
         const loopsRes = await request(`${baseUrl}/api/open-loops`, {
           headers: { 'X-Mec-Token': 'm9-feishu-token-1234' },
         })
         assert.equal(loopsRes.status, 200)
         loopsJson = await loopsRes.json() as { items: Array<{ title: string }> }
         if (loopsJson.items.some(item => item.title.includes('Live push message from larkx'))) break
+        // 09 §4.12：未指定阅读方时保留待判。只对实际推送且授权相同的消息提供夹具判断。
+        const observed = ambient.getObservation('owner_m9', streamRef, pushed)
+        if (observed?.reason === 'waiting_for_reader') {
+          assert.equal(observed.status, 'observed')
+          assert.deepEqual(observed.grant, { connector: 'feishu-read', member, version: grantVersion })
+          ambient.resumePending('owner_m9')
+          const result = await ambient.evaluateRoom('owner_m9', streamRef, {
+            force: true,
+            judge(batch) {
+              const message = batch.find(item => item.eventId === pushed)
+              if (!message) return null
+              judgments++
+              return { engage: true, reason: 'Feishu message requires owner confirmation',
+                triggerEventId: message.eventId, sorEvidenceRefs: [message.eventId], replyText: '收到，下午 3 点确认' }
+            },
+          })
+          assert.deepEqual(result.promotedIds, [pushed])
+        }
         await new Promise(r => setTimeout(r, 150))
       }
       assert.ok(pushResolved, 'Fake LarkxStreamTransport.listen should have pushed into SourceRunner -> SensorBus')
+      assert.equal(oldCalls, 0)
+      assert.equal(judgments, 1)
+      assert.equal(ambient.getObservation('owner_m9', streamRef, pushed)?.status, 'received')
       assert.ok(loopsJson.items.length >= 1, 'Streaming Feishu push/backfill should project open loops through SensorBus')
       assert.ok(loopsJson.items.some(item => item.title.includes('Live push message from larkx')))
     } finally {

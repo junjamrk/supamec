@@ -12,6 +12,7 @@ import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import type { EvidenceReceipt } from '../capability-evidence.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
+import { PeopleIndex } from '../../packs/work/people-index.ts'
 import { MemoryRouter } from '../knowledge/memory/router.ts'
 import { PerceptionEngine } from '../perception/engine.ts'
 import type { AuthorizeSharedMatter } from '../perception/shared-matter.ts'
@@ -22,9 +23,9 @@ async function matterFixture(t:TestContext, calendar?:{entityKey:Ref,receipt:Evi
   const store = new Store(':memory:')
   const baseDir = mkdtempSync(join(tmpdir(), 'shared-matter-'))
   const router = new MemoryRouter({ store, dualBrainOptions: { baseDir } })
-  const { people } = router
+  const people = new PeopleIndex({ store, owner, dualBrain:router.dualBrain })
   const grants = new Map<string, NonNullable<ReturnType<AuthorizeSharedMatter>>>()
-  const engine = new PerceptionEngine({ db: store.rawDb, defaultOwner: owner,
+  const engine = new PerceptionEngine({ db: store.rawDb, defaultOwner: owner, people,
     authorizeSharedMatter: (who, source) => who === owner ? grants.get(source) ?? null : null })
   t.after(() => { engine.close(); router.dualBrain.close(); store.close(); rmSync(baseDir, { recursive: true, force: true }) })
   await router.init(owner)
@@ -56,15 +57,39 @@ async function matterFixture(t:TestContext, calendar?:{entityKey:Ref,receipt:Evi
     const grant = { confirmedBy:owner, sourceRef:id, connector:platform, accountId, grantVersion:'v1', obligationId, revision:4 }
     grants.set(id, grant)
     await engine.ingest({ kind:'chat', owner, accountId, grantVersion:'v1', streamId:stream, eventId:id, audienceScope,
-      isSelf:false, senderId, text, timestampMs:Date.parse(at) }, { immediateFlush:true })
-    const loop = engine.graph.loops.listLoops(owner).find(l => l.sourceRef === id)!
+      isSelf:false, senderId, text, timestampMs:Date.parse(at),
+      // 两个私聊没有共同的原生卡片编号。业务实体只在上面带授权的信号里。
+      cardMeta:{category:'request', actionableForOwner:true} }, { immediateFlush:true })
+    const loop = engine.graph.loops.listLoops(owner).find(l => l.sourceRef === id)
+    assert.ok(loop)
+    assert.equal(loop.state, 'pending_me')
+    assert.equal(loop.accountId, accountId)
     return { accountId, senderId, stream, audienceScope, grant, personId:sender.personId, loop }
   }
-  return {dm,engine,grants,people,record,obligationId,owner,store}
+  type DM = Awaited<ReturnType<typeof dm>>
+  const local = (m:DM) => ({ owner, accountId:m.accountId, participantRef:m.senderId, personId:m.personId })
+  // 07 Q3 不允许新建跨平台关联。按 verify-people.mjs 回放旧库已确认的关系，
+  // 名片和撤销仍按各自来源的 origin_person_id。撤销后只能由本人重新确认本地身份。
+  const imported = store.rawDb.prepare(`UPDATE kb_person_identities SET person_id=?, verified_source=?
+    WHERE owner=? AND account_id=? AND external_id=? AND origin_person_id=?`)
+  const importLink = (a:DM, m:DM, source:'owner_confirmed'|'exact_key'='owner_confirmed') => {
+    assert.notEqual(m.personId,a.personId)
+    assert.throws(() => people.linkIdentity({...local(m),personId:a.personId,verifiedSource:'owner_confirmed'}),
+      /conflicting account identity/)
+    const args = [owner,m.accountId,m.senderId,m.personId]
+    if (!people.resolve(local(m))) {
+      imported.run(m.personId,'api_exact',...args)
+      assert.equal(people.resolve(local(m)),null)
+      people.linkIdentity({...local(m),verifiedSource:'owner_confirmed'})
+    }
+    assert.equal(imported.run(a.personId,source,...args).changes,1)
+    assert.equal(people.identity.resolveHandleOrId(m.senderId,m.accountId,owner),m.personId)
+  }
+  return {dm,engine,grants,people,record,obligationId,owner,store,local,importLink}
 }
 
 test('owner may inspect two independently authorized DMs about a single current responsibility without merging or disclosing them', async t => {
-  const {dm,engine,grants,people,record,obligationId,owner}=await matterFixture(t)
+  const {dm,engine,grants,people,record,obligationId,owner,local,importLink}=await matterFixture(t)
   const a = await dm('first'), b = await dm('second'), foreign = await dm('third','other')
   assert.notEqual(a.loop.situationId,b.loop.situationId)
   const read = () => engine.sharedBusinessMatter(a.loop.loopId,b.loop.loopId)
@@ -72,8 +97,9 @@ test('owner may inspect two independently authorized DMs about a single current 
     streamId:m.stream, audienceScope:m.audienceScope, memberPersonIds:[owner,a.personId,...members] })
   for (const m of [a,b,foreign]) roster(m)
   assert.equal(read(),null,'same names and titles do not prove identity')
-  const link = (m: typeof b) => ({ owner, accountId:m.accountId, participantRef:m.senderId, personId:a.personId })
-  for (const m of [b,foreign]) people.linkIdentity({ ...link(m), verifiedSource:'owner_confirmed' })
+  importLink(a,b,'exact_key')
+  assert.equal(read(),null,'an old unconfirmed match does not prove identity')
+  for (const m of [b,foreign]) importLink(a,m)
   assert.deepEqual(read(),{obligationId, revision:4})
   assert.equal(engine.sharedBusinessMatter(a.loop.loopId,foreign.loop.loopId),null)
   const draft = (target: typeof a, members:string[]) => engine.pullContext({ owner, caller:'external_draft', streamId:a.stream,
@@ -88,9 +114,9 @@ test('owner may inspect two independently authorized DMs about a single current 
   grants.set(b.grant.sourceRef,{...b.grant,grantVersion:'expired'})
   assert.equal(read(),null)
   grants.set(b.grant.sourceRef,b.grant)
-  assert.equal(people.revokeIdentity(link(b)),true)
+  assert.equal(people.revokeIdentity(local(b)),true)
   assert.equal(read(),null)
-  people.linkIdentity({ ...link(b), verifiedSource:'owner_confirmed' })
+  importLink(a,b)
   assert.ok(read())
   record(5)
   assert.equal(read(),null)
@@ -136,10 +162,10 @@ test('two approved private threads reschedule only a pinned personal reservation
   const receipt:EvidenceReceipt={contract:'calendar/v1',grant:'grant-1',fields:[
     {key:'title',kind:'text',value:'Planning',label},{key:'etag',kind:'text',value:previous.etag,label},
     {key:'start',kind:'instant',value:Date.parse(startIso),label},{key:'end',kind:'instant',value:Date.parse(endIso),label}]}
-  const {dm,engine,grants,people,owner,store}=await matterFixture(t,{entityKey,receipt})
+  const {dm,engine,grants,people,owner,store,local,importLink}=await matterFixture(t,{entityKey,receipt})
   const a=await dm('slack','T1'),b=await dm('telegram','T2')
-  const link={owner,accountId:b.accountId,participantRef:b.senderId,personId:a.personId}
-  people.linkIdentity({...link,verifiedSource:'owner_confirmed'})
+  const link=local(b)
+  importLink(a,b)
   for(const m of [a,b]) {
     engine.registerStreamRoster({streamId:m.stream,audienceScope:m.audienceScope,memberPersonIds:[owner,a.personId]})
     grants.set(m.grant.sourceRef,{...m.grant,businessTenant:transport.calendarAccount})
@@ -156,9 +182,9 @@ test('two approved private threads reschedule only a pinned personal reservation
   assert.ok(review)
   const consent={confirmedBy:owner,digest:review.digest}
   await assert.rejects(meetings.approve(gate,{...request,endIso:'2030-01-03T03:00:00Z'},consent))
-  people.revokeIdentity(link)
+  assert.equal(people.revokeIdentity(link),true)
   await assert.rejects(meetings.approve(gate,request,consent))
-  people.linkIdentity({...link,verifiedSource:'owner_confirmed'})
+  importLink(a,b)
   if (!live) {
     assert.equal(puts,1)
     const old=etag
