@@ -51,7 +51,7 @@ export interface SdkTransportContext {
   readonly transport: typeof fetch
   readonly now: () => number
   readonly providers: ReadonlyMap<string, NormalizedProvider>
-  readonly sdkProviders: ReadonlyMap<string, { provider: ProviderV4Like, firstParty: boolean }>
+  readonly sdkProviders: ReadonlyMap<string, { provider: ProviderV4Like, firstParty: boolean, cacheReportedModels?: Set<string> }>
   requireUsage(): UsageLedger
   readonly budgetLimits: BudgetLimits
   isRouteFirstParty(providerId: string, modelId: string): boolean
@@ -308,6 +308,11 @@ function buildSdkEffortOptions(effort?: ChatTurnRequest['effort']): Record<strin
   }
 }
 
+function sdkMessages(ctx: SdkTransportContext, candidate: ResolvedRouteCandidate, req: ChatTurnRequest) {
+  const reported = ctx.sdkProviders.get(candidate.providerId)?.cacheReportedModels?.has(candidate.model)
+  return toAiSdkMessages(req.selectMessages?.(!!reported) ?? req.messages)
+}
+
 export async function executeSdkTurnForRouter(
   ctx: SdkTransportContext,
   candidate: ResolvedRouteCandidate,
@@ -331,7 +336,7 @@ export async function executeSdkTurnForRouter(
   const res = await ai.generateText({
     model: sdkModel,
     system: req.instructions || undefined,
-    messages: toAiSdkMessages(req.messages),
+    messages: sdkMessages(ctx, candidate, req),
     tools: req.tools.length > 0 ? toAiSdkTools(req.tools) : undefined,
     ...(providerOptions ? { providerOptions } : {}),
     abortSignal,
@@ -375,7 +380,7 @@ export async function *executeSdkStreamTurnForRouter(
   const res = ai.streamText({
     model: sdkModel,
     system: req.instructions || undefined,
-    messages: toAiSdkMessages(req.messages),
+    messages: sdkMessages(ctx, candidate, req),
     tools: req.tools.length > 0 ? toAiSdkTools(req.tools) : undefined,
     ...(providerOptions ? { providerOptions } : {}),
     abortSignal,

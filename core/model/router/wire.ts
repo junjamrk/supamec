@@ -6,7 +6,8 @@ import type {
   StreamChunk,
   ToolCallItem,
 } from '../../ports.ts'
-import { breakpoint, cachedText, cacheMessages, chatMessages, responsesCache } from '../prompt-cache.ts'
+import { breakpoint, cachedText, cacheMessages, chatMessages, explicitChat, responsesCache } from '../prompt-cache.ts'
+import { DEFAULT_OPENAI_BASE_URL } from './discovery.ts'
 import { ModelFailure } from '../structured.ts'
 import type {
   AiSdkRuntime,
@@ -290,6 +291,12 @@ export function buildHttpRequestForCandidate(
   const prov = providers.get(candidate.providerId)
   if (!prov) throw new ModelFailure('route')
 
+  const automatic = responsesCache(prov.baseUrl, candidate.model)
+  const supportsCache = prov.kind === 'anthropic' || prov.baseUrl === DEFAULT_OPENAI_BASE_URL ||
+    'cache_control' in automatic || (candidate.wireApi === 'chat' && explicitChat(prov.baseUrl, candidate.model)) ||
+    !!prov.cacheReportedModels?.has(candidate.model)
+  const messages = req.selectMessages?.(supportsCache) ?? req.messages
+
   const headers: Record<string, string> = {
     'content-type': 'application/json',
   }
@@ -310,7 +317,8 @@ export function buildHttpRequestForCandidate(
       model: candidate.model,
       max_tokens: maxTokens,
       ...(req.instructions ? { system: cachedText(req.instructions) } : {}),
-      messages: cacheMessages(encodeAnthropicMessages(req.messages)),
+      ...(req.selectMessages ? breakpoint() : {}),
+      messages: req.selectMessages ? encodeAnthropicMessages(messages) : cacheMessages(encodeAnthropicMessages(messages)),
       ...(req.tools.length
         ? {
             tools: req.tools.map((t, index) => ({
@@ -338,8 +346,8 @@ export function buildHttpRequestForCandidate(
     const body = JSON.stringify({
       model: candidate.model,
       instructions: req.instructions,
-      input: encodeResponsesInput(req.messages),
-      ...responsesCache(prov.baseUrl, candidate.model),
+      input: encodeResponsesInput(messages),
+      ...automatic,
       ...(req.tools.length
         ? {
             tools: req.tools.map(t => ({
@@ -359,7 +367,8 @@ export function buildHttpRequestForCandidate(
   const endpoint = `${prov.baseUrl}/chat/completions`
   const body = JSON.stringify({
     model: candidate.model,
-    messages: chatMessages(prov.baseUrl, candidate.model, encodeChatMessages(req.instructions, req.messages)),
+    ...(req.selectMessages ? automatic : {}),
+    messages: chatMessages(prov.baseUrl, candidate.model, encodeChatMessages(req.instructions, messages), undefined, !!req.selectMessages),
     ...(req.tools.length
       ? {
           tools: req.tools.map(t => ({

@@ -53,7 +53,10 @@ export function beginAttempt(ctx: SdkTransportContext, route: Route, request: At
     ?? ctx.options.modelPricing?.[providerId + ':' + model]
     ?? ctx.providers.get(providerId)?.pricing
     ?? ctx.options.defaultPricing
-  return meterTicket(ticket, body, pricing)
+  const connection = ctx.sdkProviders.get(providerId) ?? ctx.providers.get(providerId)
+  return meterTicket(ticket, body, pricing, () => {
+    if (connection) (connection.cacheReportedModels ??= new Set<string>()).add(model)
+  })
 }
 
 export function chatUsage(reading: Quantified): ChatTurnUsage {
@@ -69,6 +72,7 @@ export function meterTicket(
   ticket: UsageTicket,
   body: string,
   pricing: ModelPricing | undefined,
+  onCacheReported?: () => void,
 ): AttemptMeter {
   const inputEstimate = Math.ceil(Buffer.byteLength(body) / 3)
   let outputBytes = 0
@@ -127,6 +131,7 @@ export function meterTicket(
         ...(costUsd !== undefined ? { costUsd } : {}),
       }
       ticket.settle(outcome, settled)
+      if (outcome === 'ok' && settled.kind === 'measured' && settled.cacheReported) onCacheReported?.()
       return settled
     },
   }

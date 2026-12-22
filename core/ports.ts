@@ -207,6 +207,7 @@ export interface ChatTurnRequest {
   usageContext?: UsageContext
   instructions: string
   messages: readonly ChatTurnMessage[]
+  selectMessages?: (supportsCache: boolean) => readonly ChatTurnMessage[]
   tools: readonly ToolDefinitionSpec[]
   sensitivity: 'normal' | 'l4' | 'unknown'
   timeoutMs?: number

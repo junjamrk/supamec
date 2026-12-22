@@ -12,7 +12,7 @@ function openRouter(url: string) {
   return URL.parse(url)?.hostname === 'openrouter.ai'
 }
 
-function explicitChat(url: string, model: string) {
+export function explicitChat(url: string, model: string) {
   if (!openRouter(url)) return false
   const id = model.split(':')[0] ?? model
   return id.startsWith('anthropic/') || [
@@ -25,17 +25,20 @@ export function responsesCache(url: string, model: string) {
   return openRouter(url) && model.startsWith('anthropic/') ? breakpoint() : {}
 }
 
-export function chatMessages(url: string, model: string, messages: Message[], prefixLength?: number) {
-  return explicitChat(url, model) ? cacheMessages(messages, prefixLength) : messages
+export function chatMessages(url: string, model: string, messages: Message[], prefixLength?: number, stableHistory = false) {
+  if (!explicitChat(url, model)) return messages
+  // A moving content marker would rewrite every previously sent answer.
+  const boundary = stableHistory ? messages.findIndex(m => m.role === 'assistant' && m.content) : undefined
+  return cacheMessages(messages, prefixLength, boundary)
 }
 
-export function cacheMessages(messages: Message[], prefixLength?: number) {
+export function cacheMessages(messages: Message[], prefixLength?: number, boundary = messages.length - 2) {
   return messages.map((message, index) => {
     const { role, content } = message
     if (index === messages.length - 1 && prefixLength && typeof content === 'string' && prefixLength < content.length) {
       return { ...message, content: [...cachedText(content.slice(0, prefixLength)), { type: 'text', text: content.slice(prefixLength) }] }
     }
-    if (role !== 'system' && index !== messages.length - 2) return message
+    if (role !== 'system' && index !== boundary) return message
     if (!content || role === 'tool') return message
     if (typeof content === 'string') return { ...message, content: cachedText(content) }
     const last = content.at(-1)

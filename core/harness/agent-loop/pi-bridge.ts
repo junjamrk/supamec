@@ -303,18 +303,27 @@ export function createChatModelPortStreamFn(
         )
         const rawMessages = toChatTurnMessages(transcript.messages)
         let effectiveMessages = rawMessages
+        let selectMessages: ChatTurnRequest['selectMessages']
+        let selected = false
 
         if (opts.lcm && opts.loadTranscript) {
+          const lcm = opts.lcm
           const persistedTranscript = opts.loadTranscript()
-          if (persistedTranscript.length > 0 || opts.lcm.hasInheritedForkPrefix()) {
-            const assembled = opts.lcm.assembleMessages(instructions, persistedTranscript, {
-              observedInputTokens: opts.getLastInputTokens?.(),
-            })
+          if (persistedTranscript.length > 0 || lcm.hasInheritedForkPrefix()) {
+            const observedInputTokens = opts.getLastInputTokens?.()
+            const assembled = lcm.assembleMessages(instructions, persistedTranscript, { observedInputTokens })
             effectiveMessages = assembled.messages
-            if (assembled.utilization >= (opts.compactionThreshold70 ?? 0.70)) {
-              void opts.lcm.scheduleAsyncCompaction(instructions, {
-                observedInputTokens: opts.getLastInputTokens?.(),
-              })
+            let scheduled = false
+            selectMessages = supportsCache => {
+              selected = true
+              const prompt = supportsCache ? assembled.forCache() : assembled
+              if (!scheduled && prompt.utilization >= (opts.compactionThreshold70 ?? 0.70)) {
+                scheduled = true
+                void lcm.scheduleAsyncCompaction(instructions, {
+                  observedInputTokens: supportsCache ? prompt.estimatedTokens : observedInputTokens,
+                })
+              }
+              return prompt.messages
             }
           }
         } else if (!opts.lcm) {
@@ -343,7 +352,8 @@ export function createChatModelPortStreamFn(
         const turnSignal = streamOptions?.signal
         const requestPayload: ChatTurnRequest & { model?: string; runId?: string } = {
           instructions,
-          messages: mergeAdjacentSameRoleMessages(effectiveMessages),
+          messages: selectMessages ? effectiveMessages : mergeAdjacentSameRoleMessages(effectiveMessages),
+          ...(selectMessages ? { selectMessages } : {}),
           usageContext: opts.usageContext ?? { origin: 'owner', purpose: 'assistant' },
           tools: toolSpecs,
           sensitivity: opts.sensitivity ?? 'normal',
@@ -352,6 +362,18 @@ export function createChatModelPortStreamFn(
           ...(opts.runId ? { runId: opts.runId } : {}),
           ...(remaining !== undefined ? { timeoutMs: Math.max(1_000, remaining) } : {}),
           ...(turnSignal ? { signal: turnSignal, abortSignal: turnSignal } : {}),
+        }
+
+        const onResponse = (text: string, toolCalls: ToolCallItem[]) => {
+          if (!selected) selectMessages?.(false)
+          opts.onAssistantResponse?.({
+            text,
+            toolCalls: toolCalls.map(tc => ({
+              callId: tc.callId,
+              name: tc.name,
+              argumentsJson: tc.argumentsJson || '{}',
+            })),
+          })
         }
 
         if (typeof modelPort.streamTurn === 'function') {
@@ -435,14 +457,7 @@ export function createChatModelPortStreamFn(
             }
           }
 
-          opts.onAssistantResponse?.({
-            text,
-            toolCalls: toolCalls.map((tc) => ({
-              callId: tc.callId,
-              name: tc.name,
-              argumentsJson: tc.argumentsJson || '{}',
-            })),
-          })
+          onResponse(text, toolCalls)
 
           const content: Array<TextContent | ToolCall> = []
           if (text) content.push({ type: 'text', text })
@@ -491,14 +506,7 @@ export function createChatModelPortStreamFn(
 
         const response = await raceWithAbort(modelPort.turn(requestPayload), turnSignal)
 
-        opts.onAssistantResponse?.({
-          text: response.text,
-          toolCalls: response.toolCalls.map((tc) => ({
-            callId: tc.callId,
-            name: tc.name,
-            argumentsJson: tc.argumentsJson || '{}',
-          })),
-        })
+        onResponse(response.text, response.toolCalls)
 
         const content: Array<TextContent | ToolCall> = []
         if (response.text) content.push({ type: 'text', text: response.text })

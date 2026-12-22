@@ -55,6 +55,12 @@ export interface LcmCompactionEvent {
   rollupNodesCreated: number
 }
 
+interface LcmPrompt {
+  messages: ChatTurnMessage[]
+  estimatedTokens: number
+  utilization: number
+}
+
 export interface LcmContextManagerOptions {
   store: HarnessStore
   sessionId: string
@@ -142,11 +148,9 @@ export class LcmContextManager {
     instructions: string,
     transcript: readonly DurableTranscriptMessage[],
     opts: { observedInputTokens?: number } = {},
-  ): {
-    messages: ChatTurnMessage[]
+  ): LcmPrompt & {
     summaryNodes: SummaryNodeRecord[]
-    estimatedTokens: number
-    utilization: number
+    forCache: () => LcmPrompt
   } {
     const inherited = assembleInheritedLcmPrefix(this.store, this.sessionId)
     const activeNodes = this.store.listSummaryNodes(this.sessionId, { unparentedOnly: true })
@@ -176,7 +180,7 @@ export class LcmContextManager {
       eligible++
       if (eligible % this.foldBatchSize === 0) staleBoundary = i + 1
     }
-    const foldedAll: ChatTurnMessage[] = combinedRaw.map((m, idx) => {
+    const foldedAll: ChatTurnMessage[] = !staleBoundary ? combinedRaw : combinedRaw.map((m, idx) => {
       if (idx < staleBoundary && m.role === 'tool' && m.output.length > 200) {
         const preserved = formatPreservedSafetyMetadataBlock(extractSafetyMetadata(m.output, m.name))
         return {
@@ -187,16 +191,17 @@ export class LcmContextManager {
       return m
     })
 
-    const merged = mergeAdjacentSameRoleMessages(foldedAll)
-    const estimatedTokens = Math.max(
-      opts.observedInputTokens ?? 0,
-      estimateChatTurnTokens(instructions, merged),
-    )
+    const measure = (items: ChatTurnMessage[]): LcmPrompt => {
+      const messages = mergeAdjacentSameRoleMessages(items)
+      const estimatedTokens = Math.max(opts.observedInputTokens ?? 0, estimateChatTurnTokens(instructions, messages))
+      return { messages, estimatedTokens, utilization: estimatedTokens / this.contextWindowTokens }
+    }
+    const prompt = measure(foldedAll)
+    let unfolded = staleBoundary ? undefined : prompt
     return {
-      messages: merged,
+      ...prompt,
       summaryNodes: [...inherited.summaryNodes, ...activeNodes],
-      estimatedTokens,
-      utilization: estimatedTokens / this.contextWindowTokens,
+      forCache: () => unfolded ??= measure(combinedRaw),
     }
   }
 
