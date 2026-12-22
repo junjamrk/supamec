@@ -1,6 +1,7 @@
 import { isEn } from '/i18n.js'
 import { group, item, side, pill, frame } from '/session-view.js'
 import { worktreePage } from './tree-dispatch.js'
+import { runBoard, bindRunBoard } from './checks.js'
 
 const L = (zh, en) => isEn() ? en : zh
 
@@ -12,10 +13,24 @@ export function sampleTrees() {
       id: 'lead_' + id, title, goal, kind: 'worker', specId: 'local:codex', runId: run.runId,
       status: busy ? 'working' : 'done', hasLiveExec: busy, cwd, branch, updatedAt: 1,
     }
+    const review = {
+      ...lead, id: 'review_' + id, parentSessionId: lead.id, specId: busy ? 'local:opencode' : 'local:claude',
+      goal: busy ? L('复现光标偏移', 'Reproduce pointer drift') : L('核对相同时间的顺序', 'Check ties'),
+      status: 'done', hasLiveExec: false,
+    }
+    const runs = [run], executions = [lead, review]
+    if (id === 'tree_release') {
+      const runId = 'prior_order'
+      const title = L('语法检查', 'Syntax check')
+      runs.push({ ...run, runId, title, goal: title })
+      const prior = { runId, goal: title, updatedAt: 0 }
+      executions.push({ ...lead, ...prior, id: 'lead_prior_order' },
+        { ...review, ...prior, id: 'review_prior_order', parentSessionId: 'lead_prior_order' })
+    }
     return {
       id, name: title, title, parent: 'supamec', repository: 'supamec', glyph: 'code', kind: 'worktree', scenario: 'code',
       source: L('本地样例', 'Local example'), owner: run.owner, cwd, foregroundSpecId: lead.specId,
-      runs: [run], runIds: [run.runId], executions: [lead],
+      runs, runIds: runs.map(row => row.runId), executions,
     }
   }
   return [
@@ -76,7 +91,8 @@ export function sampleWorktree(app, state, tree, header, eagerBar, assistantName
   }
   const ctx = {
     state, ui, ws: app.ui.data.workspace, header, eagerBar, assistantName, sessionTools: () => '',
-    group, item, side, pill, frame, text: app.esc, esc: app.esc,
+    group, item, side, pill, text: app.esc, esc: app.esc,
+    frame: (hud, stream, bar, inspector) => frame(hud, runBoard(ctx, tree) + stream, bar, inspector),
     run: fn => fn(), refresh: app.renderAll, renderAll: app.renderAll,
     patchSession(_id, change) { tree.foregroundSpecId = change.foregroundSpecId ?? 'local:codex' },
     apiPost(_url, body) { return sampleDispatch(tree, body) },
@@ -87,6 +103,7 @@ export function sampleWorktree(app, state, tree, header, eagerBar, assistantName
     ...view,
     bind(root) {
       view.bind(root)
+      bindRunBoard(root, ctx, tree)
       for (const button of root.querySelectorAll('[data-sx-session]')) {
         button.onclick = event => {
           event.stopPropagation()
