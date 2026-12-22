@@ -9,6 +9,7 @@
 //   3. adds the eagerness bar (how proactive the twin is), global on the home screen and per session
 // Variants:  A 分组 by scenario   B 筛选 one attention-ordered list with scenario chips   C 焦点 now / everything else
 
+import { showDemoLimits } from './turn-limits.js'
 import { replySuggestion } from './reply-suggestions.js'
 
 // 已启动的原型服务器可能仍在引用旧版入口名。只在它读取入口参数时提供占位。
@@ -604,8 +605,8 @@ function autosSection() {
 }
 
 function renderSetup() {
-  document.getElementById('sx-setup')?.remove()
-  if (!sx.setup) return
+  document.getElementById('sx-demo-setup')?.remove()
+  if (!sx.setup) return showDemoLimits(null)
   const id = sx.setup
   const key = setupKey(id)
   const s = SETUPS[key]
@@ -613,7 +614,9 @@ function renderSetup() {
   const mine = AUTOS.filter((a) => a.by === key)
   const row = (title, body, action = '') => `<section class="sx-setup-row"><h5><span>${title}</span>${action}</h5>${body}</section>`
   const el = document.createElement('aside')
-  el.id = 'sx-setup'
+  el.id = 'sx-demo-setup'
+  el.setAttribute('role', 'dialog')
+  el.setAttribute('aria-label', L('设定', 'Setup') + ' · ' + assistantName(id))
   el.className = 'mec-brain-drawer sx-setup'
   el.innerHTML = `
     <div class="sx-setup-head">
@@ -630,8 +633,9 @@ function renderSetup() {
       ${row(L('自动任务', 'Automations'), mine.length ? mine.map((a) => autoRow(a, { showBy: false })).join('') : `<div class="text-xs muted">${L('还没有', 'None yet')}</div>`, act(L('新建', 'New')))}
     </div>`
   document.body.appendChild(el)
+  showDemoLimits(el, id === 'mec' || id.includes(':') ? id : 'local:' + id)
   el.querySelector('[data-sx-setup-close]').onclick = () => { sx.setup = null; renderSetup() }
-  el.querySelectorAll('[data-sx-scope]').forEach((b) => { b.onclick = () => { sx.scopes[key] = b.dataset.sxScope; renderSetup() } })
+  el.querySelectorAll('[data-sx-scope]').forEach((b) => { b.onclick = event => { event.stopPropagation(); sx.scopes[key] = b.dataset.sxScope; renderSetup() } })
   bindEager(el)
   bindLinks(el)
 }
@@ -643,8 +647,8 @@ function bindLinks(root) {
   root.querySelectorAll('[data-sx-brain-tab]').forEach((el) => { el.onclick = () => { sx.brainTab = el.dataset.sxBrainTab; app.renderAll() } })
   root.querySelectorAll('[data-sx-brain-open]').forEach((el) => { el.onclick = () => { sx.brainTab = el.dataset.sxBrainOpen; sx.setup = null; app.ui.route = 'sx:brain'; app.renderAll() } })
   root.querySelectorAll('[data-sx-skill-src]').forEach((el) => { el.onclick = () => { sx.skillSrc = el.dataset.sxSkillSrc; app.renderAll() } })
-  root.querySelectorAll('[data-sx-setup]').forEach((el) => { el.onclick = () => { sx.setup = el.dataset.sxSetup; renderSetup() } })
-  root.querySelectorAll('[data-sx-settings-tab]').forEach((el) => { el.onclick = () => { sx.settingsTab = el.dataset.sxSettingsTab; app.renderAll() } })
+  root.querySelectorAll('[data-sx-setup]').forEach((el) => { el.onclick = event => { event.stopPropagation(); sx.setup = el.dataset.sxSetup; renderSetup() } })
+  root.querySelectorAll('[data-sx-settings-tab]').forEach((el) => { el.onclick = event => { event.stopPropagation(); sx.settingsTab = el.dataset.sxSettingsTab; app.renderAll() } })
   root.querySelectorAll('[data-sx-settings-open]').forEach((el) => { el.onclick = () => { sx.settingsTab = el.dataset.sxSettingsOpen; app.ui.route = 'sx:settings'; app.renderAll() } })
   root.querySelectorAll('[data-sx-real-settings]').forEach((el) => { el.onclick = () => app.meCtrl ? app.meCtrl.openSettingsModal() : app.$('btn-app-settings').onclick() })
 }
@@ -847,6 +851,11 @@ export function install(host) {
   app.replace.renderSidebar(() => { renderSidebar(); renderSwitcher() })
   app.replace.renderStage(renderStage)
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && sx.setup && !event.isComposing) {
+      sx.setup = null
+      renderSetup()
+      return
+    }
     if (event.target.closest('input, textarea, select, [contenteditable]') || event.metaKey || event.ctrlKey || event.altKey) return
     if (event.key === 'ArrowLeft') step(-1)
     if (event.key === 'ArrowRight') step(1)
@@ -864,6 +873,10 @@ export function install(host) {
     app.renderAll()
   }, true)
   const open = params.get('session')
+  if (open === 'settings' && Object.hasOwn(SETUPS, params.get('setup'))) {
+    sx.settingsTab = 'assistants'
+    sx.setup = params.get('setup')
+  }
   if (open && (sessionById(open) || ['brain', 'settings'].includes(open))) app.ui.route = `sx:${open}`
   if (app.ui.data) app.renderAll()
 }
