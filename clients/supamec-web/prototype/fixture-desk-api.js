@@ -2,6 +2,9 @@
 // The real client reaches its data only through createDeskApi, so this one file turns the whole
 // app into a demo: reads return fixture.json, writes succeed without doing anything.
 
+import { indexSessions } from '/data/session-model.js'
+import { buildWorkspace } from '/data/workspace.js'
+
 let cached
 async function bootstrap() {
   cached ??= await (await fetch('/proto/fixture.json', { cache: 'no-store' })).json()
@@ -24,6 +27,13 @@ async function bootstrap() {
     { id: 'sx-repo-pr', from: 'ep_2f3c26983dc0', to: 'ep_sx_pr214', kind: 'solid', label: '同仓库' },
   )
   data.agents ??= data.runtime.runtimes.map((r) => ({ id: r.id, name: r.name, role: r.authHint || r.version || 'ACP', img: r.preset === 'custom' ? 'supamec' : r.preset }))
+  data.workspace = await buildWorkspace({
+    core: { get: async () => ({}) }, connection: data.connection,
+    runtime: data.runtime, desk: data, me: { memorySentences: [] }, specs: [],
+    raw: { sessions: indexSessions([]), briefings: [], pages: [], routines: [], results: [] },
+  })
+  data.workspace.sessionsAvailable = true
+  data.workspace.chief.messages = []
   return data
 }
 

@@ -19,7 +19,13 @@ export class PerceptionJudge {
 
   private readonly db: DatabaseSync
 
-  constructor(db: DatabaseSync) { this.db = db; migrateJudgeReceipts(db) }
+  private readonly now: () => number
+
+  constructor(db: DatabaseSync, now: () => number = Date.now) {
+    this.db = db
+    this.now = now
+    migrateJudgeReceipts(db)
+  }
 
   async evaluate(
     scope: string, version: string, anchors: readonly string[], model: ModelPort,
@@ -50,7 +56,7 @@ export class PerceptionJudge {
           const save = this.db.prepare('INSERT OR IGNORE INTO perception_judgments VALUES(?,?,?,?)')
           for (const id of missing) {
             const ambient = combined.ambient
-            const verdict = { models: { [id]: model.model }, proofs: [...proofs], items: combined.items.filter(i => i.anchor === id),
+            const verdict = { judgedAt: this.now(), models: { [id]: model.model }, proofs: [...proofs], items: combined.items.filter(i => i.anchor === id),
               ambient: ambient && (!ambient.engage || ambient.triggerEventId === id) ? ambient : null }
             result.set(id, verdict)
             save.run(scope, version, id, JSON.stringify(verdict))

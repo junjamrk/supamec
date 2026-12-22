@@ -13,6 +13,7 @@ import { canDeliver, deliveryDraft } from './delivery.ts'
 import { sessionDirectory } from './providers.ts'
 import { unansweredSpan } from './reply-context.ts'
 import { sessionMessages } from './streams.ts'
+import { judgmentScope, recordMissedReply } from './missed-replies.ts'
 
 type Inbound = Authority & {
   sourceService: SourceService
@@ -49,6 +50,7 @@ export async function handleInbound(deps: Inbound) {
     .find(entry => entry && 'streams' in entry.seed && entry.seed.key[2] === member
       && (entry.seed.readers ?? [entry.seed.source.id]).includes(source))
   if (!target || !('streams' in target.seed) || target.seed.kind === 'connection') return
+  if (row.isSelf) recordMissedReply(deps, target.record)
   const writable = canDeliver(sourceService, target.seed)
   if (!writable && !deps.waiting) return
   const { record, seed } = target
@@ -70,7 +72,7 @@ export async function handleInbound(deps: Inbound) {
   const policy = deps.policyGate.resolveAutonomy(owner, seed.kind === 'person' ? 'reply_1to1' : 'group_post',
     seed.kind === 'person' ? 'known_1to1' : 'group', { sessionLevel: record.level, actingModel: model.model })
   if (policy.level === 'observe' || !await deps.verify() || !latest()) return
-  const result = await judge.evaluate(JSON.stringify(['session', owner, source, member, row.stream]), version, [row.id], model, () => {
+  const result = await judge.evaluate(judgmentScope(deps), version, [row.id], model, () => {
     const request = ambientRequest([{
       owner, stream: row.stream, eventId: row.id, senderId: row.author, authorKind: row.authorKind, text,
       mentions: sourceMentions, replyTo: row.replyTo ?? null, sorEvidenceRefs: [row.id], status: 'received',

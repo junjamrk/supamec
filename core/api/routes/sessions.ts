@@ -1,6 +1,7 @@
 import { chiefMessages } from '../../sessions/chief-messages.ts'
 import { handleBrain } from './brain.ts'
 import { ownerResults } from '../../reading/brief.ts'
+import { missedReplySuggestion } from '../../sessions/missed-replies.ts'
 import { handleSessionDeliveries } from './session-deliveries.ts'
 import { deliveryView } from '../../sessions/delivery.ts'
 import { replyContext } from '../../sessions/reply-context.ts'
@@ -76,7 +77,8 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
         waitingOnMe: person.waitingOnMe, waitingOnThem: person.waitingOnThem,
         received, sent: person.evidence.length - received, evidence: person.evidence.slice(0, 128),
       } }),
-      session: record, related: directory.related(id), results: ownerResults(deps, owner, nowMs, { sessionId: id }),
+      session: record, related: directory.related(id),
+      results: [...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
       messages,
       ...(context && {
         replyRevision: context.revision,

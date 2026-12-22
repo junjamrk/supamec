@@ -9,6 +9,12 @@
 //   3. adds the eagerness bar (how proactive the twin is), global on the home screen and per session
 // Variants:  A 分组 by scenario   B 筛选 one attention-ordered list with scenario chips   C 焦点 now / everything else
 
+import { replySuggestion } from './reply-suggestions.js'
+
+// 已启动的原型服务器可能仍在引用旧版入口名。只在它读取入口参数时提供占位。
+const previousHook = ['tx', 'meCtrl', 'roomAvatar'].filter(name => !(name in globalThis))
+for (const name of previousHook) globalThis[name] = null
+
 let app
 const params = new URLSearchParams(location.search)
 const VARIANTS = { A: ['分组', 'By scenario'], B: ['筛选', 'Filter chips'], C: ['焦点', 'Focus first'] }
@@ -106,7 +112,7 @@ function bindEager(root) {
 
 function sessionAvatar(s, size = 40) {
   const room = app.ui.data?.chats?.items?.find((r) => r.id === s.id)
-  if (room) return app.avatarHtml(app.roomAvatar(room), size)
+  if (room) return app.avatarHtml({ label: room.name, color: s.color }, size)
   if (s.glyph) return `<span class="sx-glyph" style="width:${size}px;height:${size}px">${svg(GLYPH[s.glyph], Math.round(size * 0.48))}</span>`
   return `<span class="avatar-mono" style="width:${size}px;height:${size}px;background:${s.color || '#264673'};font-size:${Math.round(size * 0.4)}px">${app.esc(T(s.name).slice(0, 1))}</span>`
 }
@@ -324,6 +330,14 @@ function appPerson(s) {
   } else if (s.attention === 'quiet') {
     hud = `<div class="row-wrap">${pill(L('没有未结的事', 'Nothing open'))}</div>`
     stream = `<div class="mec-fold-card"><span class="muted">${L('上次来往是昨天，没有待办。', 'Last contact was yesterday; nothing is open.')}</span></div>`
+    const level = sx.levels[s.id] ?? sx.levels.global
+    if (s.id === 'tg_zhao' && level > 0 && level < 4) {
+      stream += replySuggestion(app.esc, s.id, [{
+        id: 'missed-replies/' + s.id, sessionId: s.id, kind: 'suggestion', session: true,
+        title: L('主动程度建议', 'Proactivity suggestion'),
+        text: L('这个会话里有 3 次分身没有准备草稿，你随后自己回复了。可以考虑调高这个会话的主动程度。', 'You replied yourself three times when there was no draft. Consider raising proactivity for this conversation.'),
+      }])
+    }
   } else {
     hud = `<div class="row-wrap">${pill(L('等你 <strong>1</strong> 件', '<strong>1</strong> waiting on you'), 'verm')}${pill(L('你在等 1 件', 'You are waiting on 1'), 'amber')}${pill(L('上次来往 14 分钟前', 'Last contact 14 min ago'))}</div>
       <button class="btn-link" data-sx-canvas>${L('在线索画布中定位 →', 'Locate on the clue canvas →')}</button>`
@@ -632,7 +646,7 @@ function bindLinks(root) {
   root.querySelectorAll('[data-sx-setup]').forEach((el) => { el.onclick = () => { sx.setup = el.dataset.sxSetup; renderSetup() } })
   root.querySelectorAll('[data-sx-settings-tab]').forEach((el) => { el.onclick = () => { sx.settingsTab = el.dataset.sxSettingsTab; app.renderAll() } })
   root.querySelectorAll('[data-sx-settings-open]').forEach((el) => { el.onclick = () => { sx.settingsTab = el.dataset.sxSettingsOpen; app.ui.route = 'sx:settings'; app.renderAll() } })
-  root.querySelectorAll('[data-sx-real-settings]').forEach((el) => { el.onclick = () => app.meCtrl.openSettingsModal() })
+  root.querySelectorAll('[data-sx-real-settings]').forEach((el) => { el.onclick = () => app.meCtrl ? app.meCtrl.openSettingsModal() : app.$('btn-app-settings').onclick() })
 }
 
 // ---------- settings and market: what is plugged in, who uses which model, how far it may go ----------
@@ -827,6 +841,7 @@ function step(delta) {
 }
 
 export function install(host) {
+  for (const name of previousHook) delete globalThis[name]
   app = host
   window.__mec = host
   app.replace.renderSidebar(() => { renderSidebar(); renderSwitcher() })
@@ -840,7 +855,7 @@ export function install(host) {
   document.addEventListener('click', (event) => {
     const me = event.target.closest('#btn-dock-me')
     const gear = event.target.closest('#btn-app-settings')
-    if (!me && !gear) return
+    if ((!me && !gear) || (me && !app.meCtrl)) return
     event.stopImmediatePropagation()
     event.preventDefault()
     if (me) return app.meCtrl.openProfileModal('me')

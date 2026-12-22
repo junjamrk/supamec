@@ -31,7 +31,7 @@ const TYPES: Record<string, string> = {
 const HOOK = `
 ;// PROTOTYPE hook, added by clients/supamec-web/prototype/server.ts (not in the real file)
 import('/proto/sessions.js').then((m) => m.install({
-  ui, $, esc, t, tx, isEn, avatarHtml, roomAvatar, rtCtrl, meCtrl, renderLivingAssistantAvatar,
+  ui, $, esc, t, isEn, avatarHtml, rtCtrl, meCtrl: profileCtrl, renderLivingAssistantAvatar,
   renderAll: () => renderAll(),
   original: { renderSidebar, renderStage },
   replace: { renderSidebar: (fn) => { renderSidebar = fn }, renderStage: (fn) => { renderStage = fn } },
