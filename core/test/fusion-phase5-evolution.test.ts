@@ -20,6 +20,7 @@ import { OutboundStore } from '../outbound/intents.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
+import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 
 const OWNER = 'owner'
 
@@ -362,7 +363,7 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     assert.equal(third.rule?.adoptionCount, 3)
     assert.equal(third.rule?.status, 'probation', '66.7% positive rate (< 80%) must remain in probation')
 
-    // 4d. Distillation alone can only propose a skill.
+    // 4d. Distillation alone yields a summary. Legacy drafts still require machine replay.
     for (let i = 0; i < 2; i += 1) {
       router.claims.recordLearningSignal({
         owner: OWNER, kind: 'harness_trajectory', brain: 'work', sensitivity: 'normal',
@@ -388,6 +389,11 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
       nowMs: clock.now().getTime() + 5000,
     })
     assert.equal(distilled.length, 1)
+    const { preview, draftMarkdown } = await previewSkillDraft(store, 'check-build-health', clock.now().getTime() + 5000)
+    assert.deepEqual(preview, distilled)
+    assert.equal(distilled[0]?.runCount, 2)
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+    insertLegacySkillDraft(store, OWNER, distilled[0], draftMarkdown, clock.now().getTime() + 5000)
     const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:check-build-health' })
     assert.equal(draft?.status, 'open')
     assert.equal(draft.payload.state, 'proposed')
@@ -538,7 +544,9 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     const propJson = await propRes.json() as { items: unknown[]; evolutionRules: Array<{ id: string; status: string; distinctScopes: string[] }> }
     assert.ok(propJson.evolutionRules.some(r => r.id === ruleId && r.status === 'active'))
 
-    const learnRes = await apiFetch(`${baseUrl}/api/learnings?status=all`, { headers })
+    const retiredFilter = await apiFetch(`${baseUrl}/api/learnings?status=all`, { headers })
+    assert.equal(retiredFilter.status, 400)
+    const learnRes = await apiFetch(`${baseUrl}/api/learnings`, { headers })
     assert.equal(learnRes.status, 200)
     const learnJson = await learnRes.json() as { evolutionRules: Array<{ id: string; ruleText: string; positiveRate: number }> }
     assert.ok(learnJson.evolutionRules.some(r => r.id === ruleId && r.positiveRate === 1))

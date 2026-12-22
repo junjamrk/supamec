@@ -28,7 +28,7 @@ import { HarnessEngine } from '../harness/engine.ts'
 import { WORKSPACE_MODES as SCHEMA_WORKSPACE_MODES, type AgentSpec as SchemaAgentSpec } from '../harness/schema.ts'
 import { HOOK_EVENT_NAMES, HookBus } from '../hooks/bus.ts'
 import { createApi } from '../api/router.ts'
-import { learningSignalSchema, PROPOSAL_KINDS } from '../knowledge/signals.ts'
+import { learningSignalSchema, proposalKindSchema, PROPOSAL_KINDS } from '../knowledge/signals.ts'
 import { hasConfiguredProviderToken } from '../model/credentials.ts'
 import { estimateTokens } from '../model/tokens.ts'
 import type { PolicyGatePort } from '../ports.ts'
@@ -694,7 +694,23 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
     assert.equal(legacyInitiativeFromLevel(0), 'strict')
     assert.equal(legacyInitiativeFromLevel(4), 'proactive')
 
-    assert.equal(PROPOSAL_KINDS.length, 6)
+    const legacy = new DatabaseSync(':memory:')
+    try {
+      migrate(legacy, MIGRATIONS.filter(m => m.id < '060'))
+      const insert = legacy.prepare(`INSERT INTO learning_proposals
+        (proposal_id, owner, kind, scope_key, payload_json, status, created_at)
+        VALUES (?, 'owner', ?, 'global', '{}', 'open', 1)`)
+      const remaining = () => legacy.prepare('SELECT kind FROM proposals ORDER BY kind').all().map(row => row.kind)
+      const retired = ['person_merge', 'send_mode_promotion']
+      for (const kind of [...PROPOSAL_KINDS, ...retired]) insert.run(kind, kind)
+      assert.equal(remaining().length, 6)
+      migrate(legacy, MIGRATIONS)
+      assert.deepEqual(remaining(), ['disclosure_rule', 'dream_owner_locked', 'initiative_demotion', 'skill_promote'])
+      assert.deepEqual([...PROPOSAL_KINDS].sort(), remaining())
+      for (const kind of retired) assert.equal(proposalKindSchema.safeParse(kind).success, false)
+    } finally {
+      legacy.close()
+    }
     const sig = learningSignalSchema.parse({
       kind: 'harness_trajectory',
       owner: OWNER,

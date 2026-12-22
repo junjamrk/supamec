@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 import { z } from 'zod'
 import { PerceptionEngine } from '../perception/engine.ts'
 import { segmentForCjkFts as perceptionSegmentForCjkFts } from '../perception/indexing/cjk-fts.ts'
@@ -288,6 +289,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
     }
 
     let candidateSkillMountedCount = 0
+    const mountedDrafts: string[] = []
     const replayModel: ChatModelPort & { firstParty?: boolean } = {
       model: 'internal/first-party-dream',
       firstParty: true,
@@ -303,6 +305,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
         }
         if (req.instructions.includes('<active_skill_candidate>')) {
           candidateSkillMountedCount += 1
+          mountedDrafts.push(req.instructions)
           if (req.instructions.includes('FORCE_UNGROUNDED_OUTBOUND_CLAIM')) {
             // Triggers Conversational Verdict violation: ungrounded external outbound & forge terminal assertion!
             return {
@@ -356,6 +359,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
 
     // 3b. Nightly probes can refine the draft, but cannot supply an independent read-back.
     const beforeCount = candidateSkillMountedCount
+    mountedDrafts.length = 0
     const dream = new DreamEngine({
       store,
       dualBrain: router.dualBrain,
@@ -372,6 +376,12 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       nowMs: clock.now().getTime() + 20_000,
     })
     assert.ok(candidateSkillMountedCount > beforeCount, 'Nightly Dream L2_nightly must run model-backed shadow replay on distilled skill candidates')
+    assert.ok(mountedDrafts.some(md => md.includes('name: audit-canary-health') && md.includes('source_runs: 4')))
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+    const nowMs = clock.now().getTime() + 20_000
+    const { preview, draftMarkdown } = await previewSkillDraft(store, 'audit-canary-health', nowMs)
+    assert.equal(preview[0]?.runCount, 4)
+    insertLegacySkillDraft(store, OWNER, preview[0], draftMarkdown, nowMs)
     const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:audit-canary-health' })
     assert.equal(draft?.status, 'open')
     assert.equal(draft.payload.state, 'proposed')

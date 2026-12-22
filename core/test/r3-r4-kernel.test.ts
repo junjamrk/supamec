@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 import { ChiefAgent } from '../chief/agent.ts'
 import { ContextAssembler } from '../chief/context-assembler.ts'
 import { IntentRouter } from '../chief/intent-router.ts'
@@ -25,7 +26,8 @@ import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-c
 import { decisionSkill } from '../learning/recorded-replay.ts'
 import { LearningService } from '../learning/service.ts'
 import { SkillPublisher } from '../skills/publication.ts'
-import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
+import { distillSemanticStyleFromCorrectionAsync, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
+import { voiceStyleFixture } from './voice-style-fixture.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -348,7 +350,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
     assert.ok(asmText.includes('sensitivity:l4'))
   })
 
-  it('R4 MemoryRouter surfaces bitemporal conflicts, applies MemoryAttributionLedger, and learns style rules immediately on draft_edited & verbal_correction', async () => {
+  it('R4 MemoryRouter surfaces bitemporal conflicts, applies MemoryAttributionLedger, and learns style rules from judged draft_edited & explicit verbal_correction', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'aiu-r4-kernel-'))
     try {
       const store = new Store(':memory:')
@@ -383,7 +385,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       assert.ok(ctxRes.promptText.includes('[CONFLICTING_CLAIMS]'))
       assert.ok(ctxRes.promptText.includes('<conflicting_claims>'))
 
-      // 3. Real-time draft_edited -> immediate style-playbook.md update + outbound.owner_replied hook
+      // 3. Real-time draft_edited records the change. Only a reusable style decision may update the playbook.
       let ownerRepliedEvents = 0
       ;(hookBus as unknown as {
         register(h: { id: string; event: string; kind: 'in_process'; failMode: 'open'; handler: () => void }): void
@@ -420,12 +422,31 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
         acknowledgedRedLines: true,
       })
       assert.ok(ownerRepliedEvents >= 1)
+      const [edit] = gate.getDraftEditIntakeSignals('owner')
+      assert.ok(edit?.styleResult)
+      assert.equal(edit.styleResult.updated, false)
+      assert.ok(edit.diff.removedLines.some(line => line.includes('您好')))
+      assert.ok(!router.memfs.readFile('private', 'system/style-playbook.md')?.includes('draft_edited'))
+      const principle = 'Use short, direct sentences without formal greetings'
+      const learned = await distillSemanticStyleFromCorrectionAsync({
+        owner: edit.owner, kind: 'draft_edited', scopeKey: edit.scopeKey, nowMs: edit.at,
+        originalText: edit.originalText, editedText: edit.editedText, memfs: router.memfs,
+        readingModels: voiceStyleFixture(store, { principles: [principle] }),
+      })
+      assert.equal(learned.updated, true)
       const playbookAfterEdit = router.memfs.readFile('private', 'system/style-playbook.md') ?? ''
       assert.ok(playbookAfterEdit.includes('draft_edited'))
 
       // 4. Next turn for owner sees the newly learned rule immediately in prompt assembly
-      const nextCtx = await router.assemblePromptContext({ owner: 'owner', query: '写消息草稿', caller: 'owner', brains: ['work'] })
+      const nextCtx = await router.assemblePromptContext({
+        owner: 'owner', query: '写消息草稿', caller: 'owner', brains: ['work'], appliesTo: [edit.scopeKey],
+      })
       assert.ok(nextCtx.promptText.includes('system/style-playbook'))
+      assert.ok(nextCtx.promptText.includes(principle))
+      const otherCtx = await router.assemblePromptContext({
+        owner: 'owner', query: '写消息草稿', caller: 'owner', brains: ['work'], appliesTo: ['external:other'],
+      })
+      assert.ok(!otherCtx.promptText.includes(principle))
 
       // 5. verbal_correction via ChiefAgent immediately updates style-playbook.md and Chief works without scoreMemoryRelevance
       const mockModel: ChatModelPort = {
@@ -788,6 +809,10 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       }
       const cands = distillSkillCandidates({ claims: router.claims, owner: 'owner', skillsDir: prodDir, db: store.rawDb })
       assert.equal(cands.length, 1)
+      const nowMs = Date.parse('2026-12-08T01:03:00.000Z')
+      const { preview, draftMarkdown } = await previewSkillDraft(store, 'shell-ops', nowMs)
+      assert.deepEqual(preview, cands)
+      insertLegacySkillDraft(store, 'owner', cands[0]!, draftMarkdown, nowMs)
       const [draft] = store.ops.listLearningProposals('owner', { kind: 'skill_promote', scopeKey: 'skill:shell-ops' })
       assert.ok(draft)
       const evaluator = new EvolutionService({ db: store.rawDb, skillEpisodeRunner: candidateHelps })

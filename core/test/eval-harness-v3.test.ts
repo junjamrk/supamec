@@ -3,14 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { z } from 'zod'
+import { previewSkillDraft } from './skill-draft-fixture.ts'
 import { formatRef } from '../domain.ts'
 import {
   analyzeDraftEditDiff,
   applyAceDeltas,
   collectReflectorInputs,
   distillSkillCandidates,
-  distillSkillCandidatesAsync,
   EXPEL_INITIAL_SCORE,
   formatLineAnchor,
   normalizeTrajectoryPatternSlug,
@@ -42,35 +41,6 @@ import {
 } from '../tools/eval/eval-harness-v3.ts'
 
 const OWNER = 'owner'
-
-// 候选正文只在推敲时发给模型，周报和学习动态只保留摘要。
-async function previewSkillDraft(store: Store, slug: string, nowMs: number) {
-  const draftInput = z.object({ slug: z.literal(slug), baseSkillMarkdown: z.string() })
-  const drafts: string[] = []
-  const preview = await distillSkillCandidatesAsync({
-    claims: store.claims, owner: OWNER, brain: 'work', db: store.rawDb, nowMs,
-    enableHarness2Compose: true,
-    triageModel: {
-      model: 'fixture',
-      async turn(request) {
-        for (const message of request.messages) {
-          if (message.role !== 'user' || !message.content.startsWith('{')) continue
-          const parsed = draftInput.safeParse(JSON.parse(message.content))
-          if (parsed.success) drafts.push(parsed.data.baseSkillMarkdown)
-        }
-        return {
-          text: request.usageContext?.purpose === 'pattern_name' ? slug : '{}',
-          toolCalls: [], model: 'fixture', latencyMs: 1,
-          usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
-        }
-      },
-    },
-  })
-  assert.equal(drafts.length, 1)
-  const [draftMarkdown] = drafts
-  assert.ok(draftMarkdown)
-  return { preview, draftMarkdown }
-}
 
 describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3', () => {
   it('applies atomic ACE JSON deltas without overwriting pages, scores ExpeL rules (2 -> +1 -> -1 -> 0 pruned), and blocks 14d re-additions', async (t) => {
