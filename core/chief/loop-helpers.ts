@@ -37,6 +37,7 @@ export async function runConcurrentSubtasksWithSlowTailAbort(
     timeoutMs: number
     abortSignal?: AbortSignal
     slowTailFraction?: number
+    background?: boolean
   },
 ): Promise<SlowTailConvergenceResult> {
   if (subtasks.length === 0) {
@@ -110,7 +111,9 @@ export async function runConcurrentSubtasksWithSlowTailAbort(
 
   const timedOutSources = subtasks.filter((s) => timedOutIds.has(s.id)).map((s) => s.sourceLabel)
   const effectiveTimedOut = timedOut && timedOutSources.length > 0
-  const slowSourceLabel = effectiveTimedOut ? `慢源超时已收敛: ${timedOutSources.join(', ')}` : undefined
+  const slowSourceLabel = effectiveTimedOut
+    ? (opts.background ? '仍在后台调研：' : '慢源超时已收敛: ') + timedOutSources.join(', ')
+    : undefined
   if (slowSourceLabel) {
     evidenceSummaries.push(`[${slowSourceLabel}]`)
   }

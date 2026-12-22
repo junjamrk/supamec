@@ -39628,6 +39628,23 @@
             "properties": {
               "type": {
                 "type": "string",
+                "const": "chief.helper_choice"
+              },
+              "data": {
+                "$ref": "#/components/schemas/HarnessEvent"
+              }
+            },
+            "required": [
+              "type",
+              "data"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
                 "const": "lcm.compacted"
               },
               "data": {

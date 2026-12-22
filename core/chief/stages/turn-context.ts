@@ -1,5 +1,5 @@
 import { chiefTurnLimits } from '../../harness/turn-limits.ts'
-import { mainRevision, mainThread } from '../main-conversation.ts'
+import { mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
 import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChiefObligationSummary } from '../../contract/validate.ts'
@@ -76,10 +76,11 @@ export class TurnContextStage {
     let shouldResume = false
     let sessionId = input.sessionId?.trim() || ''
 
+    const visibleQuestion = mainQuestion(input, params.baseCtx.summarizingWakeup)
     const revision = input.mainConversation ? mainRevision(durableStore, owner) : undefined
     const prior = requestId ? durableStore.getDurableRequest(owner, 'chief_ask', requestId) : null
     if (requestId) {
-      if (prior && prior.mainQuestion !== (input.mainConversation ? question : null)) {
+      if (prior && prior.mainQuestion !== visibleQuestion) {
         throw new ChiefSpecError(409, 'Chief request ID already used')
       }
       if (prior?.status === 'completed' && prior.responseJson) {
@@ -355,7 +356,7 @@ export class TurnContextStage {
     if (requestId) {
       durableStore.upsertDurableRequest({
         owner, scope: 'chief_ask', requestId, status: 'in_flight', bootEpoch, sessionId, nowMs: startedAt,
-        ...(input.mainConversation && { mainQuestion: question }),
+        ...(visibleQuestion !== null && { mainQuestion: visibleQuestion }),
       })
     }
 

@@ -6,6 +6,12 @@ import { ChiefSpecError } from './dispatch.ts'
 
 export const mainSessionPrefix = 'chief_main_'
 
+// A follow-up is visible on its own. Only an owner question selects the next execution thread.
+export function mainQuestion(input: { mainConversation?: boolean; sessionId?: string; question: string }, summarizing?: boolean) {
+  if (input.mainConversation) return input.question.trim()
+  return summarizing && input.sessionId?.startsWith(mainSessionPrefix) ? '' : null
+}
+
 export function mainRevision(store: HarnessStore, owner: string): number {
   const current = store.specRevisions.latest(owner, chiefSpecId(owner))
   if (!current) throw new ChiefSpecError(409, 'Chief has no active configuration')
@@ -20,7 +26,7 @@ export function mainThread(
 ): string {
   const prefix = `${mainSessionPrefix}${chiefSpecId(owner)}_${revision}_`
   const last = db.prepare(`SELECT status, session_id, request_id FROM durable_requests
-    WHERE owner=? AND scope='chief_ask' AND main_question IS NOT NULL ORDER BY rowid DESC LIMIT 1`).get(owner)
+    WHERE owner=? AND scope='chief_ask' AND main_question <> '' ORDER BY rowid DESC LIMIT 1`).get(owner)
   const id = typeof last?.session_id === 'string' && last.session_id.startsWith(prefix) ? last.session_id : undefined
   if (prior && (prior.status !== 'in_flight' || last?.status !== 'in_flight' || last.request_id !== requestId || prior.sessionId !== id)) {
     throw new ChiefSpecError(409, 'Start a new Chief request')

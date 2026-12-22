@@ -35,11 +35,27 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
     const clock = new VirtualClock('2026-12-09T10:00:00.000Z')
 
     const spawnedChildPrompts: string[] = []
+    const descriptions = { kb: '核实知识页、决定与主张', events: '核实日程和事件记录' }
     let chiefSawSwarmEvidence = false
 
     const backendModel: ChatModelPort = {
       model: 'internal/auto-swarm-model',
       async turn(req) {
+        if (req.usageContext?.purpose === 'chief_helper') {
+          assert.equal(req.usageContext.origin, 'owner')
+          assert.equal(req.tools.length, 0)
+          const last = req.messages.at(-1)
+          assert(last?.role === 'user')
+          const task = JSON.parse(last.content)
+          const { assistants, source } = JSON.parse(task.items[0].evidence)
+          const helper = Object.keys(assistants).find(key => assistants[key] === descriptions[source as keyof typeof descriptions])
+          assert(helper)
+          return {
+            text: JSON.stringify({ items: [{ id: 'request', answers: { helper } }] }), toolCalls: [],
+            usage: { inputTokens: 8, cachedInputTokens: 0, outputTokens: 12, totalTokens: 20 },
+            model: this.model, latencyMs: 1,
+          }
+        }
         if (req.usageContext?.purpose === 'chief_mode' || req.usageContext?.purpose === 'chief_sources') {
           assert.equal(req.usageContext.origin, 'owner')
           assert.equal(req.tools.length, 0)
@@ -94,6 +110,12 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       { harness, triageModel: backendModel },
     )
 
+    for (const [specId, description] of Object.entries(descriptions)) {
+      store.harness.upsertAgentSpec({
+        specId, description, owner: OWNER, model: backendModel.model, role: 'worker', runtimeId: 'internal', sandboxTier: 'seatbelt_rw',
+        name: specId === 'kb' ? '档案助手' : '进展助手',
+      })
+    }
     // Note: NO `swarmSubtasks` passed — exercises standard HTTP /api/chief/ask shape!
     const res = await chief.ask(
       { question: '对比所有项目架构指标与线上发布进展并全面汇总调研' },
@@ -108,6 +130,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       .filter(s => s.parentSessionId === res.sessionId)
     assert.equal(workers.length, 2)
     assert.ok(workers.every(w => w.sandboxTier === 'seatbelt_ro'))
+    assert.deepEqual(workers.map(w => w.agentSpecId).sort(), ['events', 'kb'])
   })
 
   it('2. ChiefAgent generator_verifier_dag automatically spawns an independent verifier session and issues VerificationReceipt', async (t) => {

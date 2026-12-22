@@ -75,7 +75,6 @@ export interface RecommendedHarnessPlan {
   spawnMode: 'none' | 'n' | 'tasks'
   requiresVerification: boolean
   verifierRole?: string
-  workerRoles: string[]
   readOnlyWorkers: boolean
 }
 
@@ -410,7 +409,6 @@ export class IntentRouter {
         spawnMode: 'tasks',
         requiresVerification: true,
         verifierRole: classification.verifierRole ?? 'verifier',
-        workerRoles: ['generator', classification.verifierRole ?? 'verifier'],
         readOnlyWorkers: false,
       }
     }
@@ -420,10 +418,6 @@ export class IntentRouter {
         shouldSpawn: true,
         spawnMode: 'n',
         requiresVerification: classification.requiresVerification,
-        workerRoles: ['researcher', 'analyst', 'kb_reader'].slice(
-          0,
-          Math.max(2, classification.suggestedSubagentCount),
-        ),
         readOnlyWorkers: true,
       }
     }
@@ -432,7 +426,6 @@ export class IntentRouter {
       shouldSpawn: false,
       spawnMode: 'none',
       requiresVerification: classification.requiresVerification,
-      workerRoles: [],
       readOnlyWorkers: true,
     }
   }

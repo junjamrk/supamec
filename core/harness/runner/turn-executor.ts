@@ -525,6 +525,7 @@ export function startInternalLoopExecution(
         const finished = core.store.getSession(session.sessionId)
         if (
           !sessionApprovalBlocked &&
+          !(current.kind === 'helper' && result.stoppedReason === 'aborted') &&
           current.parentSessionId &&
           (nextState === 'waiting' || nextState === 'blocked')
         ) {

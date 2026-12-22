@@ -8,8 +8,10 @@ import {
   createSanitizedChunkForwarder,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
   stripLeakedToolCallXml,
+  wrapUntrustedData,
 } from './context-assembler.ts'
 import { ChiefSpecError } from './dispatch.ts'
+import { mainQuestion } from './main-conversation.ts'
 import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
@@ -129,7 +131,9 @@ export class ChiefAgent {
     const wakeupLines = wakeups.map(
       (w, idx) => `${idx + 1}. [${w.kind}${w.sourceSessionId ? ` from ${w.sourceSessionId}` : ''}] ${JSON.stringify(w.payload ?? {}).slice(0, 400)}`,
     )
-    const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', ...wakeupLines].join('\n')
+    const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', wrapUntrustedData(wakeupLines.join('\n'), {
+      nonce: ctx.store.harness.contextNonce(sessionId), source: 'wakeup',
+    }).wrapped].join('\n')
     const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
     const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked')
     const result = await this.ask({ question: prompt, sessionId, requestId: `wakeup_${batch}`, runId: durableSession.runId, limits: { maxTurns: 6 } }, { ...ctx, summarizingWakeup })
@@ -146,12 +150,12 @@ export class ChiefAgent {
     if (requestId) {
       const inflightKey = `${baseCtx.owner}\0chief_ask\0${requestId}`
       const pending = this.inflightRequests.get(inflightKey)
-      const question = input.mainConversation ? input.question.trim() : undefined
+      const question = mainQuestion(input, baseCtx.summarizingWakeup) ?? undefined
       if (pending) {
         if (question !== pending.question) throw new ChiefSpecError(409, 'Chief request ID already used')
         return { ...(await pending.result), requestId, deduplicated: true }
       }
-      if (input.mainConversation) {
+      if (question !== undefined) {
         if (this.activeConversations.has(baseCtx.owner)) throw new ChiefSpecError(409, 'Chief is still answering')
         this.activeConversations.add(baseCtx.owner)
       }
@@ -161,7 +165,7 @@ export class ChiefAgent {
         return await result
       } finally {
         this.inflightRequests.delete(inflightKey)
-        if (input.mainConversation) this.activeConversations.delete(baseCtx.owner)
+        if (question !== undefined) this.activeConversations.delete(baseCtx.owner)
       }
     }
     return this.executeAsk(input, baseCtx, undefined)

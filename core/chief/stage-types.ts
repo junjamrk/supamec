@@ -224,7 +224,6 @@ export interface ReadonlyHelperFanoutSpec {
   readOnly: true
   toolsDeny: readonly string[]
   maxHelpers: number
-  workerRoles: readonly string[]
   noVerifierDagNode: true
 }
 

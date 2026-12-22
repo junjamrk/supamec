@@ -5885,6 +5885,9 @@ export type StreamHarnessRunEventsEvent = {
   type: "budget.sliced"
   data: HarnessEvent
 } | {
+  type: "chief.helper_choice"
+  data: HarnessEvent
+} | {
   type: "lcm.compacted"
   data: HarnessEvent
 } | {
