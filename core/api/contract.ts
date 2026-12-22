@@ -61,8 +61,8 @@ export const apiErrorSchema = z.object({
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
 
 /** Sends the route's success response. The value is checked against the response schema at compile time. */
-export function reply<R extends Route>(res: ServerResponse, route: R, value: RouteResponse<R>): void {
-  res.writeHead(route.spec.status ?? 200, JSON_HEADERS)
+export function reply<R extends Route>(res: ServerResponse, route: R, value: RouteResponse<R>, headers?: Record<string, string>): void {
+  res.writeHead(route.spec.status ?? 200, headers ? { ...headers, ...JSON_HEADERS } : JSON_HEADERS)
   res.end(JSON.stringify(value))
 }
 

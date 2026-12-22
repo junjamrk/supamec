@@ -61,7 +61,7 @@ export interface Extraction<T> {
   stage: 'digest' | 'deep'
   instruction: string
   evidence: unknown
-  output: z.ZodType<T>
+  output: z.ZodType<T, z.ZodTypeDef, unknown>
   tokens: number
 }
 
