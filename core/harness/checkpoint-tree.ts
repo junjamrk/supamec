@@ -2,6 +2,7 @@
 // Copyright (c) 2026 T3 Tools Inc.
 // Changes: capture dirty and unborn worktrees into a separate tree store.
 // Roll back only the changed regular files after checking every postimage.
+import { immutableSet } from '../sdk/collections.ts'
 import { createHash } from 'node:crypto'
 import {
   closeSync, constants, copyFileSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync,
@@ -61,7 +62,7 @@ function repositoryPath(root: string, stateRoot: string): string {
   return repository
 }
 
-const excludedNames = new Set([
+const excludedNames = immutableSet([
   '.git', '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.netrc', '.npmrc', '.pypirc', '.pgpass', '.git-credentials',
 ])
 const sensitiveName = /^(?:\.env|\.checkpoint-|id_(?:rsa|dsa|ecdsa|ed25519)|\.?(?:secrets?|credentials?|tokens?|vault)(?:[._-]|$))/iu

@@ -9,7 +9,7 @@ import type { builtinInstructions } from '../proactivity/automation-catalog.ts'
 import type { Publication } from '../proactivity/automation-results.ts'
 import type { AutomationOutcome, ScheduledAutomation } from '../proactivity/routines.ts'
 import { routineUsageKey } from '../proactivity/routine-usage.ts'
-import { readRoutine } from '../proactivity/scheduler/storage.ts'
+import { automationAuthority, packRunsSince } from '../proactivity/scheduler/storage.ts'
 import { sessionId } from '../sessions/model.ts'
 import { suggestionsPaused } from '../sessions/cards.ts'
 import { canDeliver, deliveryDraft, prepareDelivery, type Conversation } from '../sessions/delivery.ts'
@@ -25,37 +25,29 @@ function authority(deps: BuiltinDependencies, routine: ScheduledAutomation) {
   if (!harness || harness.store !== deps.store.harness || !spec?.enabled || spec.owner !== owner || spec.deletedAt != null ||
       owner !== deps.config?.owner || !lastOccurrenceKey) throw Error('Automation owner or assistant unavailable')
 
-  const select = deps.store.rawDb.prepare(`SELECT r.*, a.claim_id FROM routines r JOIN automation_runs a
-    ON a.owner = r.owner AND a.routine_id = r.routine_id AND a.occurrence_key = r.last_occurrence_key
-    WHERE r.owner = ? AND r.routine_id = ? AND a.state = 'running' AND a.started_at = r.last_run_at`)
-  const binding = routine.plan.origin === 'pack' && deps.store.rawDb.prepare(`
-    SELECT p.revision, p.pack FROM pack_routine_owners r JOIN pack_preset_owners p USING(owner, pack)
-    WHERE r.owner = ? AND r.id = ? AND p.id = ? AND r.resume_state IS NULL`)
-  const claim = select.get(owner, routineId)?.claim_id
+  const { current, binding } = automationAuthority(deps.store.rawDb, owner, routineId, agentSpecId, routine.plan.origin === 'pack')
+  const claim = current()?.claim
   const app = agentSpecId.startsWith('app.') && binding ? deps.options.appMarket?.activeGrants().find(grant =>
-    binding.get(owner, routineId, agentSpecId)?.pack === 'app.' + grant.manifest.id + '.' + grant.digest.slice(0, 16)) : undefined
+    binding()?.pack === 'app.' + grant.manifest.id + '.' + grant.digest.slice(0, 16)) : undefined
   if (agentSpecId.startsWith('app.') && !app) throw Error('Approved application unavailable')
   if (app) {
-    const used = deps.store.rawDb.prepare(`
-      SELECT COUNT(*) AS n FROM automation_runs a JOIN pack_routine_owners r
-      ON r.owner = a.owner AND r.id = a.routine_id WHERE a.owner = ? AND r.pack = ?
-      AND a.started_at > ? AND a.state != 'failed'`).get(owner,
-        'app.' + app.manifest.id + '.' + app.digest.slice(0, 16), (routine.lastRunAt ?? 0) - 3_600_000)
-    if (Number(used?.n) > (app.manifest.maxRunsPerHour ?? 10)) throw Error('Application scheduling budget reached')
+    const used = packRunsSince(deps.store.rawDb, owner,
+      'app.' + app.manifest.id + '.' + app.digest.slice(0, 16), (routine.lastRunAt ?? 0) - 3_600_000)
+    if (used > (app.manifest.maxRunsPerHour ?? 10)) throw Error('Application scheduling budget reached')
   }
   function check() {
-    const row = select.get(owner, routineId)
+    const row = current()
     if (app && !deps.options.appMarket?.activeGrants().some(current => current.installation === app.installation && current.digest === app.digest)) {
       throw Error('Approved application unavailable')
     }
     if (binding) {
-      const revision = binding.get(owner, routineId, agentSpecId)?.revision
+      const revision = binding()?.revision
       if (!revision || agentSpecId === chiefSpecId(owner) ||
           revision !== deps.store.harness.specRevisions.latest(owner, agentSpecId)?.revision) {
         throw Error('Pack automation unavailable')
       }
     }
-    if (!row || !claim || row.claim_id !== claim || !isDeepStrictEqual(readRoutine(row), routine) ||
+    if (!row || !claim || row.claim !== claim || !isDeepStrictEqual(row.routine, routine) ||
         deps.config?.owner !== owner || deps.refs.harness !== harness ||
         (routine.plan.resultsTo.chat && (deps.refs.sourceService !== sourceService || deps.refs.outboundGate !== outboundGate)) ||
         !isDeepStrictEqual(deps.store.harness.getAgentSpec(agentSpecId), spec)) {

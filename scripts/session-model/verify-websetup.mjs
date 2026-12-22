@@ -8,19 +8,18 @@ import { settingsPage } from '../../clients/supamec-web/public/settings-ui.js'
 import { EXTERNAL_CLI_RUNTIMES, isExternalCliRuntime } from '../../core/harness/runtime-ids.ts'
 import { withDemo } from './demo-driver.mjs'
 
-const storage = new Map()
-Object.defineProperty(globalThis, 'localStorage', { value: {
-  getItem: key => storage.get(key) ?? null,
-  setItem: (key, value) => storage.set(key, value),
-} })
-
-// Capture only the setup markup in memory. No browser or DOM is needed.
-globalThis.document = {
-  createElement: () => ({ setAttribute() {}, querySelector: () => ({}) }),
-  body: { appendChild() {} },
-}
-
 await withDemo([], async ({ api }) => {
+  const storage = new Map()
+  Object.defineProperty(globalThis, 'localStorage', { value: {
+    getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  } })
+
+  // Capture only the setup markup in memory. No browser or DOM is needed.
+  globalThis.document = {
+    createElement: () => ({ setAttribute() {}, querySelector: () => ({}) }),
+    body: { appendChild() {} },
+  }
   const app = (await api('apps')).items.find(row => row.id === 'build-watch')
   await api('apps/build-watch/install', 'POST', { digest: app.digest })
   await api('harness/specs', 'POST', {

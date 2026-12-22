@@ -49,7 +49,7 @@ const { workPack } = await import('../../packs/work/index.ts')
 const { createSlackSource } = await import('../../packs/slack/index.ts')
 const { normalizeSlackEvent } = await import('../../packs/slack/normalize.ts')
 const { slackReadScopes, slackWriteScope } = await import('../../packs/slack/manifest.ts')
-const { fixtureJudge } = await import('./slack-fixture.mjs')
+const { fixtureJudge } = (await import('./slack-fixture.mjs')).createSlackFixture()
 
 const { owner } = group
 const store = new Store(join(stateDir, 'super-agent.sqlite'))
@@ -62,100 +62,106 @@ const parent = stamp(-4000), other = stamp(-3000)
 const ref = ts => 'ref:slack/TDEMO/message/CLAUNCH%2F' + ts
 const roots = [parent, other].map(ts => ({ ts, channel, user: 'UKAI', text: 'Topic', thread_ts: ts }))
 const messages = [...roots], posts = [], reads = []
-let queue, connector, readThread, timeout
-const slack = {
-  async *events(signal) {
-    queue = createEventQueue(signal)
-    yield* queue
-  },
-  async call(method, args = {}) {
-    const room = { id: channel, name: 'launch-review', is_member: true, is_channel: true,
-      is_shared: false, is_ext_shared: false, is_pending_ext_shared: false }
-    switch (method) {
-      case 'auth.test': return { team_id: team, user_id: self, response_metadata: { scopes: [...slackReadScopes, slackWriteScope] } }
-      case 'apps.connections.open': return { ok: true }
-      case 'users.conversations': return { channels: [room] }
-      case 'conversations.info': return { channel: room }
-      case 'conversations.members': return { members: [self, 'UKAI'], response_metadata: { next_cursor: '' } }
-      case 'users.info': return { user: { id: args.user, name: args.user } }
-      case 'conversations.history':
-      case 'conversations.replies': {
-        reads.push({ method, ...args })
-        const rows = messages.filter(m => m.channel === args.channel && m.ts >= args.oldest && m.ts <= args.latest)
-        if (method === 'conversations.history') return { messages: rows.filter(m => !m.thread_ts || m.thread_ts === m.ts) }
-        const root = roots.find(m => m.ts === args.ts)
-        const replies = rows.filter(m => m.thread_ts === args.ts && m !== root).map(m =>
-          m.user === self && readThread !== undefined ? { ...m, thread_ts: readThread ?? undefined } : m)
-        return { messages: root ? [root, ...replies] : [] }
+
+async function verifyThreads() {
+  let queue, connector, readThread, timeout
+  const slack = {
+    async *events(signal) {
+      queue = createEventQueue(signal)
+      yield* queue
+    },
+    async call(method, args = {}) {
+      const room = { id: channel, name: 'launch-review', is_member: true, is_channel: true,
+        is_shared: false, is_ext_shared: false, is_pending_ext_shared: false }
+      switch (method) {
+        case 'auth.test': return { team_id: team, user_id: self, response_metadata: { scopes: [...slackReadScopes, slackWriteScope] } }
+        case 'apps.connections.open': return { ok: true }
+        case 'users.conversations': return { channels: [room] }
+        case 'conversations.info': return { channel: room }
+        case 'conversations.members': return { members: [self, 'UKAI'], response_metadata: { next_cursor: '' } }
+        case 'users.info': return { user: { id: args.user, name: args.user } }
+        case 'conversations.history':
+        case 'conversations.replies': {
+          reads.push({ method, ...args })
+          const rows = messages.filter(m => m.channel === args.channel && m.ts >= args.oldest && m.ts <= args.latest)
+          if (method === 'conversations.history') return { messages: rows.filter(m => !m.thread_ts || m.thread_ts === m.ts) }
+          const root = roots.find(m => m.ts === args.ts)
+          const replies = rows.filter(m => m.thread_ts === args.ts && m !== root).map(m =>
+            m.user === self && readThread !== undefined ? { ...m, thread_ts: readThread ?? undefined } : m)
+          return { messages: root ? [root, ...replies] : [] }
+        }
+        case 'chat.postMessage': {
+          posts.push(args)
+          const ts = stamp(1)
+          messages.push({ ...args, ts, team, user: self })
+          if (timeout) throw Error('Post response lost')
+          return { ok: true, ts, channel: args.channel }
+        }
+        default: throw Error(method)
       }
-      case 'chat.postMessage': {
-        posts.push(args)
-        const ts = stamp(1)
-        messages.push({ ...args, ts, team, user: self })
-        if (timeout) throw Error('Post response lost')
-        return { ok: true, ts, channel: args.channel }
-      }
-      default: throw Error(method)
-    }
-  },
-}
-const router = new OutboundChannelRouter()
-const sourceService = new SourceService({
-  owner, clock, router, vault: new InMemoryTestVault(), live: false, writeEnabled: true,
-  adapters: [createSlackSource(() => slack)], store: new SourceStore(store.rawDb, owner),
-  mount(name, client, accountId) {
-    connector = client
-    const runner = new SourceRunner({ name, connector, clock, store, owner, accountId, mailbox: store.mailbox, publish() {} })
-    return { start: () => runner.start(), ready: () => runner.feedStatus().ready, stop: () => runner.stop() }
-  },
-})
-const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: now })
-const deps = { store, clock, sourceService, policyGate }
-const gate = new OutboundGate({
-  clock, policyGate, store: store.outbound, breaker: store.breaker, connector: createFailClosedOutboundConnector(),
-  channelRouter: router, sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode),
-})
-const entry = () => conversation(deps, owner, group.id)
-const approve = async draft => decideDelivery(gate, sourceService, await entry(), draft.id, {
-  decision: 'approve', version: draft.version, acknowledgedRedLines: true,
-}, store, now())
-async function prepare(id) {
-  const current = await entry()
-  const draft = await deliveryDraft(store, sourceService, current, 'Owner reply', id, 'ask')
-  return prepareDelivery(gate, draft, current)
-}
-
-async function rejectDirectApproval(draft) {
-  const intent = gate.getIntent(owner, draft.id)
-  await assert.rejects(gate.approveAndSubmit(owner, draft.id, {
-    ...bindingOf(intent), acknowledgedRedLines: true,
-  }), { status: 403 })
-  assert.equal(gate.getIntent(owner, draft.id).state, 'draft')
-}
-
-async function receive(thread) {
-  await clock.advanceBy(1500)
-  const event = { type: 'message', channel, team, user: 'UKAI', text: '<@UDEMO> Check the link?', ts: stamp(),
-    ...(thread && { thread_ts: thread }) }
-  messages.push(event)
-  queue.push({ teamId: team, event, async ack() {} })
-  const { owner: member, grantVersion: version } = await connector.me()
-  const row = await until(() => store.archive.forAccount(ref(event.ts), { connector: 'slack', sessionOwner: member }), 'inbound receipt')
-  assert.equal(row.thread, thread ? ref(thread) : undefined)
-  assert.equal(row.replyTo, row.thread)
-  return { event, row, member, version }
-}
-
-async function respond(inbound) {
-  const { member, row } = inbound
-  await handleInbound({
-    ...deps, ...inbound, source: 'slack', owner, gate, judge: new PerceptionJudge(store.rawDb),
-    model: fixtureJudge, sensitivity: 'normal', at: now(), changed() {},
-    verify: async () => (await connector.confirmMessages(member, [row])).has(row.id),
+    },
+  }
+  const router = new OutboundChannelRouter()
+  const sourceService = new SourceService({
+    owner, clock, router, vault: new InMemoryTestVault(), live: false, writeEnabled: true,
+    adapters: [createSlackSource(() => slack)], store: new SourceStore(store.rawDb, owner),
+    mount(name, client, accountId) {
+      connector = client
+      const runner = new SourceRunner({ name, connector, clock, store, owner, accountId, mailbox: store.mailbox, publish() {} })
+      return { start: () => runner.start(), ready: () => runner.feedStatus().ready, stop: () => runner.stop() }
+    },
   })
-}
+  const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: now })
+  const deps = { store, clock, sourceService, policyGate }
+  const gate = new OutboundGate({
+    clock, policyGate, store: store.outbound, breaker: store.breaker, connector: createFailClosedOutboundConnector(),
+    channelRouter: router, sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode),
+  })
+  const entry = () => conversation(deps, owner, group.id)
+  const approve = async draft => decideDelivery(gate, sourceService, await entry(), draft.id, {
+    decision: 'approve', version: draft.version, acknowledgedRedLines: true,
+  }, store, now())
+  async function prepare(id) {
+    const current = await entry()
+    const draft = await deliveryDraft(store, sourceService, current, 'Owner reply', id, 'ask')
+    return prepareDelivery(gate, draft, current)
+  }
 
-try {
+  async function rejectDirectApproval(draft) {
+    const intent = gate.getIntent(owner, draft.id)
+    await assert.rejects(gate.approveAndSubmit(owner, draft.id, {
+      ...bindingOf(intent), acknowledgedRedLines: true,
+    }), { status: 403 })
+    assert.equal(gate.getIntent(owner, draft.id).state, 'draft')
+  }
+
+  async function receive(thread) {
+    await clock.advanceBy(1500)
+    const event = { type: 'message', channel, team, user: 'UKAI', text: '<@UDEMO> Check the link?', ts: stamp(),
+      ...(thread && { thread_ts: thread }) }
+    messages.push(event)
+    queue.push({ teamId: team, event, async ack() {} })
+    const { owner: member, grantVersion: version } = await connector.me()
+    const row = await until(() => store.archive.forAccount(ref(event.ts), { connector: 'slack', sessionOwner: member }), 'inbound receipt')
+    assert.equal(row.thread, thread ? ref(thread) : undefined)
+    assert.equal(row.replyTo, row.thread)
+    return { event, row, member, version }
+  }
+
+  async function respond(inbound) {
+    const { member, row } = inbound
+    await handleInbound({
+      ...deps, ...inbound, source: 'slack', owner, gate, judge: new PerceptionJudge(store.rawDb),
+      model: fixtureJudge, sensitivity: 'normal', at: now(), changed() {},
+      verify: async () => (await connector.confirmMessages(member, [row])).has(row.id),
+    })
+  }
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(async () => {
+    await sourceService.close()
+    store.close()
+  })
+
   await sourceService.install('slack.user', { userToken: 'xoxp-fixture', appToken: 'xapp-fixture' })
   const preferences = new SessionPreferences(store.rawDb)
   preferences.apply(group, { level: 'silent_auto' }, now())
@@ -293,7 +299,6 @@ try {
   assert(!('thread_ts' in posts.at(-1)))
   assert.equal(reads.at(-1).method, 'conversations.history')
   console.log('ordinary silent_auto OK')
-} finally {
-  await sourceService.close()
-  store.close()
 }
+
+await verifyThreads()

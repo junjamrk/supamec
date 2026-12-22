@@ -203,3 +203,27 @@ export class AutomationRunStore {
     })
   }
 }
+
+export function automationAuthority(db: DatabaseSync, owner: string, routineId: string, agentSpecId: string, fromPack: boolean) {
+  const select = db.prepare(`SELECT r.*, a.claim_id FROM routines r JOIN automation_runs a
+    ON a.owner = r.owner AND a.routine_id = r.routine_id AND a.occurrence_key = r.last_occurrence_key
+    WHERE r.owner = ? AND r.routine_id = ? AND a.state = 'running' AND a.started_at = r.last_run_at`)
+  const binding = fromPack && db.prepare(`
+    SELECT p.revision, p.pack FROM pack_routine_owners r JOIN pack_preset_owners p USING(owner, pack)
+    WHERE r.owner = ? AND r.id = ? AND p.id = ? AND r.resume_state IS NULL`)
+  return {
+    current() {
+      const row = select.get(owner, routineId)
+      return row && { claim: row.claim_id, routine: readRoutine(row) }
+    },
+    binding: binding ? () => binding.get(owner, routineId, agentSpecId) : undefined,
+  }
+}
+
+export function packRunsSince(db: DatabaseSync, owner: string, pack: string, since: number) {
+  const used = db.prepare(`
+      SELECT COUNT(*) AS n FROM automation_runs a JOIN pack_routine_owners r
+      ON r.owner = a.owner AND r.id = a.routine_id WHERE a.owner = ? AND r.pack = ?
+      AND a.started_at > ? AND a.state != 'failed'`).get(owner, pack, since)
+  return Number(used?.n)
+}

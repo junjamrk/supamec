@@ -1,29 +1,32 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 
-let blockedImports = 0
-let runtimeProbes = 0
-const missingModule = new URL('./absent-mtcute.mjs', import.meta.url).href
-registerHooks({
-  load(url, context, next) {
-    if (url === missingModule) {
-      blockedImports++
-      throw new Error('Unexpected runtime load')
-    }
-    return next(url, context)
-  },
-  resolve(specifier, context, next) {
-    if (specifier === '@mtcute/node') {
-      runtimeProbes++
-      return { shortCircuit: true, url: missingModule }
-    }
-    if (/^(?:telegram|@mtcute|@slack|@larksuiteoapi)(?:\/|$)/u.test(specifier)) {
-      blockedImports++
-      throw new Error('Third-party messaging imports disabled')
-    }
-    return next(specifier, context)
-  },
-})
+function guardImports() {
+  const imports = { blockedImports: 0, runtimeProbes: 0 }
+  const missingModule = new URL('./absent-mtcute.mjs', import.meta.url).href
+  registerHooks({
+    load(url, context, next) {
+      if (url === missingModule) {
+        imports.blockedImports++
+        throw new Error('Unexpected runtime load')
+      }
+      return next(url, context)
+    },
+    resolve(specifier, context, next) {
+      if (specifier === '@mtcute/node') {
+        imports.runtimeProbes++
+        return { shortCircuit: true, url: missingModule }
+      }
+      if (/^(?:telegram|@mtcute|@slack|@larksuiteoapi)(?:\/|$)/u.test(specifier)) {
+        imports.blockedImports++
+        throw new Error('Third-party messaging imports disabled')
+      }
+      return next(specifier, context)
+    },
+  })
+  return imports
+}
+const imports = guardImports()
 const { normalizeTelegramMessage, telegramDeletion } = await import('../../packs/telegram/normalize.ts')
 
 const account = { selfId: '1001' }
@@ -68,20 +71,24 @@ const { createTelegramSource } = await import('../../packs/telegram/index.ts')
 const { TelegramApiError } = await import('../../packs/telegram/api.ts')
 const { createTelegramSetup } = await import('../../packs/telegram/setup.ts')
 
-const values = new Map()
-const vault = {
-  getSecret: key => values.get(key) ?? null,
-  hasSecret: key => values.has(key),
-  setSecret: (key, value) => values.set(key, value),
-  deleteSecret: key => values.delete(key),
+function createAccount() {
+  const values = new Map()
+  const vault = {
+    getSecret: key => values.get(key) ?? null,
+    hasSecret: key => values.has(key),
+    setSecret: (key, value) => values.set(key, value),
+    deleteSecret: key => values.delete(key),
+  }
+  return { values, vault, closed: 0, loggedOut: 0, now: message.date * 1000 }
 }
+const fixture = createAccount()
+const { values, vault } = fixture
 const self = { id: '1001', label: 'Fixture owner' }
 const credentials = { step: 'credentials', apiId: 9876, apiHash: 'a'.repeat(32), phone: '+15550001234' }
 const loginCode = { step: 'code', code: '12345' }
 const password = { step: 'password', password: 'fake-2fa-secret' }
 const hidden = [credentials.phone, credentials.apiHash, loginCode.code, password.password, 'fake-session-data', 'fake-login-hash']
 const safe = value => hidden.every(secret => !String(value).includes(secret))
-let closed = 0, loggedOut = 0, now = message.date * 1000
 const login = () => ({
   async sendCode(phone) {
     assert.equal(phone, credentials.phone)
@@ -98,20 +105,17 @@ const login = () => ({
   },
   async me() { return self },
   async session() { return 'fake-session-data' },
-  async close() { closed++ },
-  async logOut() { loggedOut++ },
+  async close() { fixture.closed++ },
+  async logOut() { fixture.loggedOut++ },
 })
 const dm = 'ref:telegram/1001/conversation/2002'
 const excluded = 'ref:telegram/1001/conversation/3003'
 const broadcast = 'ref:telegram/1001/conversation/-1001234567891'
 const bot = 'ref:telegram/1001/conversation/4004'
-let identity = self
 const sent = []
-let lookup = [message]
-let history = [message]
-let failure, duringSend
 const api = {
-  async me() { return identity },
+  identity: self, lookup: [message], historyItems: [message], failure: undefined, duringSend: undefined,
+  async me() { return api.identity },
   async dialogs() {
     return [
       { id: peer, kind: 'group', title: 'Forum', forum: true },
@@ -123,12 +127,12 @@ const api = {
   },
   async history(id, page) {
     assert.equal(id, peer)
-    return history.slice(0, page.limit)
+    return api.historyItems.slice(0, page.limit)
   },
   async messages(id, ids) {
     assert.equal(id, peer)
     assert.deepEqual(ids, [7])
-    return lookup
+    return api.lookup
   },
   async *updates() {
     yield { kind: 'new', message: { ...message, peer: '3003' } }
@@ -139,14 +143,14 @@ const api = {
   },
   async send(id, text, key) {
     sent.push({ id, text, key })
-    if (failure) throw failure
-    duringSend?.()
+    if (api.failure) throw api.failure
+    api.duringSend?.()
     return { ...message, peer: id, text, out: true, sender: self.id, media: undefined, replyTo: undefined }
   },
-  async close() { closed++ },
+  async close() { fixture.closed++ },
 }
 const context = {
-  vault, owner: 'host-owner', writeEnabled: true, live: false, clock: { now: () => new Date(now) },
+  vault, owner: 'host-owner', writeEnabled: true, live: false, clock: { now: () => new Date(fixture.now) },
   config: { excludePeers: ['3003'], includeBroadcastChannels: true },
 }
 const source = createTelegramSource({ api: () => api, login })
@@ -161,10 +165,10 @@ vault.setSecret('telegram/session', JSON.stringify({
 assert.throws(() => source.connect(context), error => error.status === 409 && safe(error.message))
 assert.equal(source.setup.account(vault), null)
 assert.equal(values.size, 0)
-assert.equal(runtimeProbes, 0)
+assert.equal(imports.runtimeProbes, 0)
 const noRuntime = createTelegramSource()
 assert.equal(noRuntime.missingDependency, '@mtcute/node')
-assert.equal(runtimeProbes, 1)
+assert.equal(imports.runtimeProbes, 1)
 assert.throws(() => noRuntime.connect(context))
 const submit = async request => {
   const result = await source.setup.submit(request, { vault })
@@ -174,7 +178,7 @@ const submit = async request => {
 assert.equal((await submit({})).step, 'credentials')
 assert.equal((await submit(credentials)).step, 'code')
 assert.equal((await submit({ step: 'cancel' })).step, 'credentials')
-assert.equal(closed, 1)
+assert.equal(fixture.closed, 1)
 await assert.rejects(submit(loginCode), { status: 409 })
 assert.equal((await submit(credentials)).step, 'code')
 await assert.rejects(submit({ ...loginCode, code: '00000' }), { status: 401 })
@@ -183,10 +187,10 @@ await assert.rejects(submit({ ...password, password: 'wrong' }), { status: 401 }
 assert.equal(values.size, 0)
 assert.deepEqual(await submit(password), { state: 'connected', account: self })
 assert.deepEqual(source.setup.account(vault), self)
-assert.equal(closed, 2)
-const timed = createTelegramSetup(login, () => now)
+assert.equal(fixture.closed, 2)
+const timed = createTelegramSetup(login, () => fixture.now)
 await timed.submit(credentials, { vault })
-now += 600_001
+fixture.now += 600_001
 await assert.rejects(timed.submit(loginCode, { vault }), { status: 409 })
 const leaking = createTelegramSetup(() => ({ ...login(), async sendCode() { throw new Error(hidden.join(' ')) } }))
 await assert.rejects(leaking.submit(credentials, { vault }), error => error.status === 502 && safe(error.message))
@@ -219,11 +223,16 @@ assert.equal(await connector.historyHead(stream, owner, grant), 7)
 assert.equal(await connector.historyHead(stream, owner, 'old'), null)
 assert.equal(await connector.verifyHistoryWindow(stream, owner, grant, 7, 7, row => row.id === post), true)
 assert.equal(await connector.verifyHistoryWindow(stream, owner, grant, 7, 7, () => false), false)
-assert.deepEqual(await connector.confirmMessages(owner, archive.items), new Set([post]))
-assert.deepEqual(await connector.confirmMessages(created.author, archive.items), new Set())
-lookup = [{ ...message, text: 'changed' }]
-assert.deepEqual(await connector.confirmMessages(owner, archive.items), new Set())
-history = [{ ...message, peer: '2002' }]
+async function verifyConfirmations() {
+  assert.deepEqual(await connector.confirmMessages(owner, archive.items), new Set([post]))
+  assert.deepEqual(await connector.confirmMessages(created.author, archive.items), new Set())
+  api.lookup = [{ ...message, text: 'changed' }]
+  assert.deepEqual(await connector.confirmMessages(owner, archive.items), new Set())
+}
+
+await verifyConfirmations()
+
+api.historyItems = [{ ...message, peer: '2002' }]
 await assert.rejects(connector.backfill(stream, from, to))
 await assert.rejects(connector.backfill(excluded, from, to))
 const events = await Array.fromAsync(connector.watch())
@@ -254,12 +263,12 @@ assert.equal((await deliver('  ')).state, 'denied')
 assert.equal((await deliver('blocked', stream, { ...op, text: ' ' })).state, 'denied')
 assert.equal((await deliver('blocked', stream, { ...op, target: post })).state, 'denied')
 assert.equal((await deliver('blocked', stream, { ...op, mentions: [owner] })).state, 'unsupported')
-identity = { ...self, id: '9999' }
+api.identity = { ...self, id: '9999' }
 assert.equal((await deliver('wrong-account')).state, 'denied')
-identity = self
+api.identity = self
 assert.equal(sent.length, 0)
 const outgoing = { ...message, sender: self.id, out: true, text: op.text, media: undefined, replyTo: undefined }
-lookup = [outgoing]
+api.lookup = [outgoing]
 const confirmed = { state: 'confirmed', receipt: post, evidence: { kind: 'read_back', reference: post, version: '7' } }
 const concurrent = await Promise.all([deliver('same'), deliver('same'), deliver('different')])
 assert.deepEqual(concurrent, [confirmed, confirmed, { state: 'denied' }])
@@ -274,33 +283,33 @@ assert.deepEqual(await connector.reconcile('same'), confirmed)
 assert.equal((await connector.reconcile('missing')).state, 'unknown')
 assert.equal(sent.length, 1)
 
-now += 5_000
-lookup = []
+fixture.now += 5_000
+api.lookup = []
 assert.equal((await deliver('pending')).state, 'unknown')
 for (const wrong of [{ peer: '2002' }, { out: false }, { sender: '2002' }, { text: 'changed' }, { media: message.media }, { replyTo: message.replyTo }, { editDate: message.date + 1 }, { id: 8 }]) {
-  lookup = [{ ...outgoing, ...wrong }]
+  api.lookup = [{ ...outgoing, ...wrong }]
   assert.equal((await connector.reconcile('pending')).state, 'unknown')
 }
-lookup = [outgoing]
+api.lookup = [outgoing]
 assert.deepEqual(await connector.reconcile('pending'), confirmed)
 assert.equal(sent.length, 2)
-identity = { ...self, id: '9999' }
+api.identity = { ...self, id: '9999' }
 assert.equal((await connector.reconcile('pending')).state, 'unknown')
 assert.equal(await connector.historyHead(stream, owner, grant), null)
 assert.equal((await connector.confirmMessages(owner, archive.items)).size, 0)
-identity = self
-now += 5_000
-failure = new TelegramApiError('FLOOD_WAIT', 10)
+api.identity = self
+fixture.now += 5_000
+api.failure = new TelegramApiError('FLOOD_WAIT', 10)
 assert.equal((await deliver('timeout')).state, 'unknown')
-failure = undefined
-now += 5_000
+api.failure = undefined
+fixture.now += 5_000
 assert.equal((await deliver('blocked-by-flood')).state, 'denied')
-now += 5_000
+fixture.now += 5_000
 assert.equal((await deliver('timeout')).state, 'unknown')
 assert.equal(sent.length, 3)
 const vaultKey = 'telegram/session'
 const current = JSON.parse(vault.getSecret(vaultKey))
-duringSend = () => vault.setSecret(vaultKey, JSON.stringify({ ...current, session: 'replacement' }))
+api.duringSend = () => vault.setSecret(vaultKey, JSON.stringify({ ...current, session: 'replacement' }))
 assert.equal((await deliver('rotated')).state, 'unknown')
 assert.equal((await connector.reconcile('same')).state, 'unknown')
 assert.equal((await deliver('stale')).state, 'denied')
@@ -310,9 +319,9 @@ await connector.revoke()
 await readonly.revoke()
 assert.equal((await deliver('revoked')).state, 'denied')
 await source.setup.disconnect({ vault })
-assert.equal(loggedOut, 1)
+assert.equal(fixture.loggedOut, 1)
 assert.equal(source.setup.account(vault), null)
 assert.equal(values.size, 0)
-assert.equal(blockedImports, 0)
-assert.equal(runtimeProbes, 1)
+assert.equal(imports.blockedImports, 0)
+assert.equal(imports.runtimeProbes, 1)
 console.log('Telegram owner-only writes, rate limits, idempotency, reconciliation and revocation OK')

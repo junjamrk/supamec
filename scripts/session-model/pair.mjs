@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const args = process.argv.slice(2)
-const flags = new Set(args.filter(a => a.startsWith('--')))
+const flags = args.filter(a => a.startsWith('--'))
 const [base, after, out, ...names] = args.filter(a => !a.startsWith('--'))
-const crop = flags.has('--crop')
-const margin = Number([...flags].find(f => f.startsWith('--margin='))?.split('=')[1] ?? 24)
+const crop = flags.includes('--crop')
+const margin = Number(flags.find(f => f.startsWith('--margin='))?.split('=')[1] ?? 24)
 // --box=x0,y0,x1,y1 shows a fixed region instead of the differing box.
-const fixedBox = [...flags].find(f => f.startsWith('--box='))?.slice(6).split(',').map(Number)
+const fixedBox = flags.find(f => f.startsWith('--box='))?.slice(6).split(',').map(Number)
 const temp = mkdtempSync(join(tmpdir(), 'pair-'))
 mkdirSync(out, { recursive: true })
 
@@ -54,7 +54,7 @@ function encode(path, { width, height, rgb }) {
 
 const images = readdirSync(base).filter(n => /\.(jpg|png)$/.test(n)).sort()
 const list = names.length ? names.map(n => images.find(i => i === n || i.replace(/\.(jpg|png)$/, '') === n) ?? n) : images
-try {
+function writeComparisons() {
   for (const name of list) {
     const a = decode(join(base, name))
     const b = decode(join(after, name))
@@ -90,6 +90,10 @@ try {
     encode(file, total)
     process.stdout.write([name, minX, minY, maxX, maxY, file].join('\t') + '\n')
   }
+}
+
+try {
+  writeComparisons()
 } finally {
   rmSync(temp, { recursive: true })
 }

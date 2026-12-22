@@ -2,6 +2,8 @@
 // packages/maker-scheduler/src/engine/monthlyClamp.ts (17b5d3c3).
 // Copyright 2026 XD Inc. Licensed under Apache-2.0.
 // Changed to share the same UTC minute, calendar clamp and DST rules for matching and previews.
+import { wallTimeFormatter } from '../../notifications/briefing-time.ts'
+
 type CronField = readonly number[]
 
 interface ParsedCron {
@@ -104,28 +106,6 @@ function parseDecimalInteger(value: string): number {
   return /^\d+$/.test(value) ? Number(value) : Number.NaN
 }
 
-const FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>()
-
-function getFormatter(tz: string): Intl.DateTimeFormat {
-  let f = FORMATTER_CACHE.get(tz)
-  if (!f) {
-    f = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-      weekday: 'short',
-      hourCycle: 'h23',
-    })
-    if (FORMATTER_CACHE.size >= 128) FORMATTER_CACHE.clear()
-    FORMATTER_CACHE.set(tz, f)
-  }
-  return f
-}
-
 interface WallClock {
   y: number
   mo: number
@@ -136,18 +116,8 @@ interface WallClock {
   dow: number
 }
 
-const DOW_MAP: Record<string, number> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-}
-
 function wallClock(epochMs: number, tz: string): WallClock {
-  const parts = getFormatter(tz).formatToParts(epochMs)
+  const parts = wallTimeFormatter(tz).formatToParts(epochMs)
   const map: Record<string, string> = {}
   for (const p of parts) {
     if (p.type !== 'literal') {
@@ -163,7 +133,7 @@ function wallClock(epochMs: number, tz: string): WallClock {
     h,
     mi: Number(map.minute),
     s: Number(map.second),
-    dow: DOW_MAP[map.weekday ?? ''] ?? 0,
+    dow: new Date(Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day))).getUTCDay(),
   }
 }
 
@@ -239,7 +209,7 @@ function parseSchedule(expr: string) {
 
 export function validSchedule(expr: string | null, timeZone = 'UTC'): boolean {
   try {
-    getFormatter(timeZone)
+    wallTimeFormatter(timeZone)
     if (expr !== null) parseSchedule(expr.trim())
     return true
   } catch {

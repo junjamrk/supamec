@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
-import { bundleId, isTextInput } from '../../core/computer/protocol.ts'
-import { computerActionSchema, type ComputerAction, type ComputerProvider, type ComputerState } from '../../core/computer/provider.ts'
+import {
+  bundleId, isTextInput, computerActionSchema, type ComputerAction, type ComputerProvider, type ComputerState,
+} from '../../core/sdk/computer.ts'
 import { sha256Hex } from '../../core/sdk/index.ts'
 import { deliverySchema, readDesktopReceipt, readerTarget, readMessage, submissionSchema } from './desktop-reader.ts'
 import {

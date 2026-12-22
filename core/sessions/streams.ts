@@ -6,11 +6,6 @@ import type { Store } from '../storage/store.ts'
 import { sessionId, type SessionMessage, type StreamSeed } from './model.ts'
 import { contacts, directory, recent, type Room } from './archive.ts'
 
-const platforms = new Map([
-  ['feishu', 'Feishu'], ['slack', 'Slack'], ['telegram', 'Telegram'],
-  ['dingtalk', 'DingTalk'], ['wechat', 'WeChat'], ['wecom', 'WeCom'],
-])
-
 type Account = { id: string; label: string; login: string }
 
 function connection(owner: string, account: Account, pack: ScenarioManifest, surface: string, tenant = 'github.com'): StreamSeed {
@@ -55,6 +50,7 @@ export function streamSeeds(
   if (!owner) return []
   const registry = store.context.packRegistry
   const work = registry.manifest('work')
+  const platforms = registry.get('work')?.archivePlatforms
   const forge = registry.manifest('github')
   const review = forge?.sessions.find(s => s.kind === 'connection')
   if (!work && !review) return []
@@ -90,9 +86,9 @@ export function streamSeeds(
       if (connected && connected.login !== login) continue
       seed = connection(owner, connected ?? { id: connector, label: forge.name, login }, forge, review.surface, tenant)
     } else {
-      if (!work || (!platforms.has(platform) && source?.kind !== 'im') ||
+      if (!work || (!platforms?.has(platform) && source?.kind !== 'im') ||
           !(work.sources.reads.includes('im.*') || work.sources.reads.includes(connector))) continue
-      const label = source?.displayName || platforms.get(platform) || connector
+      const label = source?.displayName || platforms?.get(platform) || connector
       if (!last && conversation.members?.length && conversation.members.every(ref =>
         ref === account || (people.get(ref)?.kind ?? 'human') !== 'human')) continue
       const peers = members(room, owner, last)

@@ -1,7 +1,8 @@
 // The demo's English content. The product shows Core's text as sent and never translates it; an English demo
 // therefore needs English data. Strings come from the prototype's English (prototype/sessions.js SESSIONS) and the
 // demo entries of the dictionary the client used to apply (removed from public/i18n.js tx()).
-const EXACT = new Map([
+import { immutableMap } from '../../../core/sdk/collections.ts'
+const EXACT = immutableMap([
   ['问了你两件事 · 回复已拟好', 'Asked you two things · reply drafted'], ['发布负责人', 'Release owner'],
   ['等你看灰度发布单 · 49 小时', 'Waiting on the rollout sheet · 49 h'], ['测试负责人', 'QA lead'],
   ['分身已回复 · 0:42 内可撤回', 'Twin replied · undo within 0:42'], ['运营', 'Operations'],

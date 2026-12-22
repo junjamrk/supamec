@@ -20,9 +20,20 @@ db.exec(`
     last_ms INTEGER NOT NULL, visible_ms INTEGER NOT NULL, PRIMARY KEY(owner, intent_key)
   ) STRICT
 `)
-let now = Date.UTC(2026, 0, 1)
-let tier = 'certified'
-const policyGate = new UnifiedPolicyGate(db, { nowMs: () => now, modelTier: () => tier })
+function createPolicyFixture(db) {
+  let now = Date.UTC(2026, 0, 1)
+  let tier = 'certified'
+  let serial = 0
+  const nowMs = () => now
+  return {
+    policyGate: new UnifiedPolicyGate(db, { nowMs, modelTier: () => tier }),
+    clock: { now: () => new Date(now) }, nowMs,
+    advance(ms) { now += ms },
+    setTier(value) { tier = value },
+    nextId: () => ++serial,
+  }
+}
+const { policyGate, clock, nowMs, advance, setTier, nextId } = createPolicyFixture(db)
 const resolve = (caps = {}) => policyGate.resolveAutonomy(owner, 'reply_1to1', 'known_1to1', caps)
 const setLevel = level => policyGate.setAutonomy(owner, 'reply_1to1', 'known_1to1', level)
 
@@ -86,14 +97,13 @@ const connector = {
   async reconcile() { return { state: 'unknown' } },
 }
 const makeGate = (deps = {}) => new OutboundGate({
-  store, connector, clock: { now: () => new Date(now) }, policyGate, channelRouter: router,
+  store, connector, clock, policyGate, channelRouter: router,
   breaker: new AutoSendBreaker(db), sessionAllowed: () => () => true,
   sleep: async ms => { throw Error('Unexpected wait: ' + ms) }, ...deps,
 })
 const gate = makeGate()
-let serial = 0
 function draft(sessionLevel, fields = {}) {
-  const id = ++serial
+  const id = nextId()
   const target = fields.target ?? room + id
   return {
     owner, sessionLevel, initiatedBy: 'agent', project: 'session/fixture:person:' + id,
@@ -163,20 +173,23 @@ assert.equal(pending.transportPlan.level, 'auto_undo')
 assert.equal(pending.transportPlan.requiresHumanApproval, false)
 assert.equal(pending.executed, false)
 assert.deepEqual(gate.undoStatus(owner, key), { phase: 'waiting', remainingMs: 60_000, visibleMs: 0 })
-now += 10_000
+advance(10_000)
 assert.equal((await gate.tryExecuteAutoUndo(owner, key)).reason, 'awaiting_visible_at')
 const pulse = (key, ms = 2_000, targetGate = gate) => {
-  now += ms
+  advance(ms)
   targetGate.markVisible(owner, key, Math.min(ms, 4000))
+}
+function pulses(key, count) {
+  for (let i = 0; i < count; i++) pulse(key)
 }
 const earlyApproval = () => assert.rejects(approve(gate, pending.intent, true), { status: 409, code: 'conflict' })
 await earlyApproval()
 pulse(key, 0)
 pulse(key)
 pulse(key, 0)
-now += 1_000
+advance(1_000)
 assert.deepEqual(gate.undoStatus(owner, key), { phase: 'counting', remainingMs: 58_000, visibleMs: 2_000 })
-now += 600_000
+advance(600_000)
 assert.deepEqual(gate.undoStatus(owner, key), { phase: 'waiting', remainingMs: 58_000, visibleMs: 2_000 })
 assert.equal((await gate.tryExecuteAutoUndo(owner, key, { maxWaitWithoutVisibleMs: 0 })).intent.autonomy, 'auto_undo')
 await earlyApproval()
@@ -185,7 +198,7 @@ pulse(key, 0, resumed)
 pulse(key, 4_001)
 assert.deepEqual(resumed.undoStatus(owner, key), { phase: 'counting', remainingMs: 58_000, visibleMs: 2_000 })
 pulse(key, 4_000)
-for (let i = 0; i < 26; i++) pulse(key)
+pulses(key, 26)
 pulse(key, 1_999)
 assert.deepEqual(gate.undoStatus(owner, key), { phase: 'counting', remainingMs: 1, visibleMs: 59_999 })
 await earlyApproval()
@@ -206,11 +219,11 @@ pulse(key, 4_000)
 assert.deepEqual(gate.undoStatus(owner, key), { phase: 'closed', remainingMs: 0, visibleMs: 60_000 })
 assert.equal(gate.undoStatus('another-owner', key).phase, 'closed')
 const unseen = gate.createDraft(draft('auto_undo'))
-now += 60_000
+advance(60_000)
 assert.equal((await gate.tryExecuteAutoUndo(owner, unseen.idempotencyKey)).intent.autonomy, 'auto_undo')
 await assert.rejects(approve(gate, unseen), { status: 409 })
 pulse(unseen.idempotencyKey, 0)
-now += 60_000
+advance(60_000)
 assert.equal((await gate.tryExecuteAutoUndo(owner, unseen.idempotencyKey)).executed, false)
 assert.equal(gate.undoStatus(owner, unseen.idempotencyKey).visibleMs, 0)
 gate.rejectDraft(owner, unseen.idempotencyKey)
@@ -252,11 +265,11 @@ for (const fields of [
   assert.equal(result.executed, false)
   assert.equal(result.intent.autonomy, 'ask')
 }
-tier = 'degraded'
+setTier('degraded')
 assert.equal((await gate.executeAutoSend(draft('silent_auto'))).intent.autonomy, 'ask')
-tier = 'unsupported'
+setTier('unsupported')
 assert.equal((await gate.executeAutoSend(draft('silent_auto'))).intent.autonomy, 'draft')
-tier = 'certified'
+setTier('certified')
 policyGate.setDial(owner, 'owner', 'initiative', 0)
 assert.equal((await gate.executeAutoSend(draft('silent_auto'))).intent.autonomy, 'draft')
 policyGate.resetDial(owner, 'owner', 'initiative')
@@ -267,7 +280,7 @@ function elapsed(input) {
   const item = gate.createDraft(input)
   assert.equal(item.autonomy, 'auto_undo')
   pulse(item.idempotencyKey, 0)
-  for (let i = 0; i < 30; i++) pulse(item.idempotencyKey)
+  pulses(item.idempotencyKey, 30)
   return item.idempotencyKey
 }
 
@@ -291,8 +304,8 @@ const cancelling = makeGate({ sessionAllowed: async (row, mode) => {
 } })
 assert.equal((await cancelling.tryExecuteAutoUndo(owner, cancelledKey)).intent.state, 'denied')
 const approving = await gate.createDraftAsync(request())
-let started = Promise.withResolvers()
-let release = Promise.withResolvers()
+const started = Promise.withResolvers()
+const release = Promise.withResolvers()
 const paused = makeGate({ sessionAllowed: async (row, mode) => {
   started.resolve(mode)
   return release.promise
@@ -303,15 +316,20 @@ gate.rejectDraft(owner, approving.idempotencyKey)
 release.resolve(() => true)
 assert.equal((await approval).state, 'denied')
 assert.equal(gate.getIntent(owner, approving.idempotencyKey).state, 'denied')
-let allowed = true
-const delayed = makeGate({
-  sessionAllowed: () => allowed && (() => allowed),
-  sleep: async () => { allowed = false },
-})
-assert.equal((await delayed.executeAutoSend(draft('silent_auto', { requestedJitterMs: 1 }))).intent.autonomy, 'ask')
-allowed = true
-assert.equal((await delayed.tryExecuteAutoUndo(owner, elapsed(draft('auto_undo', { requestedJitterMs: 1 })))).executed, false)
-assert.equal(writes.length, 3)
+async function verifyDelayedRevocation() {
+  let allowed = true
+  const delayed = makeGate({
+    sessionAllowed: () => allowed && (() => allowed),
+    sleep: async () => { allowed = false },
+  })
+  assert.equal((await delayed.executeAutoSend(draft('silent_auto', { requestedJitterMs: 1 }))).intent.autonomy, 'ask')
+  allowed = true
+  assert.equal((await delayed.tryExecuteAutoUndo(owner, elapsed(draft('auto_undo', { requestedJitterMs: 1 })))).executed, false)
+  assert.equal(writes.length, 3)
+}
+
+await verifyDelayedRevocation()
+
 console.log('PASS current level changes, revocation, callback failure, rejection during approval and delayed auto')
 
 for (const level of ['auto_undo', 'silent_auto']) {
@@ -323,7 +341,7 @@ gate.setAllowRiskAutoSend(owner, false)
 assert.equal((await gate.tryExecuteAutoUndo(owner, revokedRisk)).intent.autonomy, 'ask')
 gate.setAllowRiskAutoSend(owner, true)
 const waits = []
-const risky = makeGate({ sleep: async ms => { waits.push(ms); now += ms } })
+const risky = makeGate({ sleep: async ms => { waits.push(ms); advance(ms) } })
 const approvedRisk = await risky.tryExecuteAutoUndo(owner, elapsed(draft('auto_undo', { sendChannel: risk })))
 assert.equal(approvedRisk.intent.state, 'confirmed')
 assert.equal(writes.at(-1).action.channel, risk)
@@ -342,19 +360,19 @@ const legacyDraft = () => legacy.createDraft(draft(undefined, {
 }))
 const timed = legacyDraft()
 legacy.markVisible(owner, timed.idempotencyKey)
-now += 60_000
+advance(60_000)
 assert.equal(legacy.undoStatus(owner, timed.idempotencyKey).phase, 'elapsed')
 assert.equal((await legacy.tryExecuteAutoUndo(owner, timed.idempotencyKey)).executed, true)
 assert.equal(writes.at(-1).action.channel, legacyChannel)
 const unmarked = legacyDraft()
-now += 60_000
+advance(60_000)
 assert.equal((await legacy.tryExecuteAutoUndo(owner, unmarked.idempotencyKey)).intent.autonomy, 'ask')
 assert.equal(writes.length, 5)
 policyGate.resetDial(owner, 'owner', 'autonomyLevel')
 console.log('PASS legacy wall clock and unseen fallback')
 const revision = gate.createDraft(draft('auto_undo'))
 db.prepare('INSERT INTO session_undo_visibility VALUES (?, ?, ?, ?, ?)')
-  .run(owner, revision.idempotencyKey, 99, now, 60_000)
+  .run(owner, revision.idempotencyKey, 99, nowMs(), 60_000)
 assert.equal(gate.undoStatus(owner, revision.idempotencyKey).visibleMs, 0)
 pulse(revision.idempotencyKey, 0)
 assert.equal(gate.undoStatus(owner, revision.idempotencyKey).remainingMs, 60_000)
@@ -393,7 +411,7 @@ assert.equal(writes.length, 7)
 console.log('PASS current disclosure rules, redaction evidence, rewritten commitment and actual breaker trip')
 
 const revoked = await gate.createDraftAsync(request())
-store.markApproved(owner, revoked.idempotencyKey, bindingOf(revoked), now)
+store.markApproved(owner, revoked.idempotencyKey, bindingOf(revoked), nowMs())
 const recovery = await noCallback.recoverOnStartup(owner)
 assert.equal(recovery.reverted.find(row => row.idempotencyKey === revoked.idempotencyKey)?.state, 'draft')
 const removedChannel = 'source.fixture.removed'

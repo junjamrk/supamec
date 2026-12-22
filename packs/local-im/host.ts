@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { bundleId } from '../../core/computer/protocol.ts'
-import type { ComputerProvider } from '../../core/computer/provider.ts'
+import { bundleId, type ComputerProvider } from '../../core/sdk/computer.ts'
 import type { DesktopHost } from '../sources.ts'
 import { readerTarget } from './desktop-reader.ts'
 import { createDesktopDelivery, type DesktopBinding } from './desktop.ts'

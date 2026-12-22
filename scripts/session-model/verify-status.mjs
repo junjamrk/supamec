@@ -28,77 +28,86 @@ const member = 'ref:fixture/local/participant/me'
 const target = 'ref:fixture/local/conversation/room'
 const account = { id: 'me', label: 'Fixture' }
 const writes = []
-let link = 'online', version = 'original', closed = 0
-let runner, queue, pendingProbe, pendingSend
-const adapter = {
-  id, connectorId: 'fixture', platform: 'fixture', name: 'Fixture', identity: 'owner',
-  risk: { level: 'low', note: 'In memory' },
-  capabilities: { history: true, realtime: true, send: true, media: false },
-  setup: {
-    account: () => account,
-    async submit(input) {
-      if (input.renew) return { state: 'input_required', step: 'renew', fields: [] }
-      return { state: 'connected', account }
+
+async function verifyStatus() {
+  let link = 'online', version = 'original', closed = 0
+  let runner, queue, pendingProbe, pendingSend
+  const adapter = {
+    id, connectorId: 'fixture', platform: 'fixture', name: 'Fixture', identity: 'owner',
+    risk: { level: 'low', note: 'In memory' },
+    capabilities: { history: true, realtime: true, send: true, media: false },
+    setup: {
+      account: () => account,
+      async submit(input) {
+        if (input.renew) return { state: 'input_required', step: 'renew', fields: [] }
+        return { state: 'connected', account }
+      },
+      async disconnect() { assert.fail('Retry must preserve credentials') },
     },
-    async disconnect() { assert.fail('Retry must preserve credentials') },
-  },
-  connect() {
-    return {
-      ownerDeliveryEnabled: true,
-      async me() { return { owner: member, grantVersion: version } },
-      async status() { return { link } },
-      watch(_, signal) {
-        queue = createEventQueue(signal)
-        return queue
-      },
-      async streams() { return { items: [target], gaps: [] } },
-      async resolve(ref) { return ref },
-      async backfill() { return { items: [], gaps: [] } },
-      async probe() {
-        if (pendingProbe) {
-          pendingProbe.started++
-          await pendingProbe.promise
-        }
-        return { live: 'push', history: 'range', actions: { send: 'user' } }
-      },
-      async write(_, op, key) {
-        writes.push(key)
-        await pendingSend?.promise
-        return { state: 'confirmed', receipt: 'ref:fixture/local/message/test' }
-      },
-      async close() { closed++ },
-      async revoke() { assert.fail('Retry must preserve the account') },
-    }
-  },
-}
-const host = {
-  adapters: [adapter], owner: 'owner', live: false, writeEnabled: true, clock, store, router,
-  busy: () => !!runner,
-  erase() { assert.fail('Retry must preserve the archive') },
-  mount(name, connector, owner, grantVersion, onConnectionChange) {
-    assert(!runner)
-    runner = new SourceRunner({ name, connector, expectedGrant: { owner, grantVersion }, clock, store: db, publish() {} })
-    runner.onConnectionChange = onConnectionChange
-    return {
-      start: () => runner.start(),
-      ready: () => runner.feedStatus().ready,
-      link: () => runner.feedStatus().link,
-      async stop() { await runner.stop(); runner = undefined },
-    }
-  },
-}
-let service = new SourceService(host)
-const route = () => service.route(readers, member, target)
-const intent = key => ({ target, op: { kind: 'send', text: 'offline fixture' }, idempotencyKey: key })
-const matches = grant => service.matchesDelivery(readers, member, target, channel, grant)
-const snapshot = () => {
-  const [{ phase, reason, writeEnabled }] = service.list()
-  return { phase, reason, writeEnabled, canDeliver: service.canDeliver(readers, member), recovering: service.isRecovering(channel) }
-}
-const connected = { phase: 'connected', reason: undefined, writeEnabled: true, canDeliver: true, recovering: false }
-const recovering = { phase: 'connecting', reason: undefined, writeEnabled: false, canDeliver: false, recovering: true }
-const unauthorized = { phase: 'failed', reason: 'authorization', writeEnabled: false, canDeliver: false, recovering: false }
-try {
+    connect() {
+      return {
+        ownerDeliveryEnabled: true,
+        async me() { return { owner: member, grantVersion: version } },
+        async status() { return { link } },
+        watch(_, signal) {
+          queue = createEventQueue(signal)
+          return queue
+        },
+        async streams() { return { items: [target], gaps: [] } },
+        async resolve(ref) { return ref },
+        async backfill() { return { items: [], gaps: [] } },
+        async probe() {
+          if (pendingProbe) {
+            pendingProbe.started++
+            await pendingProbe.promise
+          }
+          return { live: 'push', history: 'range', actions: { send: 'user' } }
+        },
+        async write(_, op, key) {
+          writes.push(key)
+          await pendingSend?.promise
+          return { state: 'confirmed', receipt: 'ref:fixture/local/message/test' }
+        },
+        async close() { closed++ },
+        async revoke() { assert.fail('Retry must preserve the account') },
+      }
+    },
+  }
+  const host = {
+    adapters: [adapter], owner: 'owner', live: false, writeEnabled: true, clock, store, router,
+    busy: () => !!runner,
+    erase() { assert.fail('Retry must preserve the archive') },
+    mount(name, connector, owner, grantVersion, onConnectionChange) {
+      assert(!runner)
+      runner = new SourceRunner({ name, connector, expectedGrant: { owner, grantVersion }, clock, store: db, publish() {} })
+      runner.onConnectionChange = onConnectionChange
+      return {
+        start: () => runner.start(),
+        ready: () => runner.feedStatus().ready,
+        link: () => runner.feedStatus().link,
+        async stop() { await runner.stop(); runner = undefined },
+      }
+    },
+  }
+  let service = new SourceService(host)
+  const route = () => service.route(readers, member, target)
+  const intent = key => ({ target, op: { kind: 'send', text: 'offline fixture' }, idempotencyKey: key })
+  const matches = grant => service.matchesDelivery(readers, member, target, channel, grant)
+  const snapshot = () => {
+    const [{ phase, reason, writeEnabled }] = service.list()
+    return { phase, reason, writeEnabled, canDeliver: service.canDeliver(readers, member), recovering: service.isRecovering(channel) }
+  }
+  const connected = { phase: 'connected', reason: undefined, writeEnabled: true, canDeliver: true, recovering: false }
+  const recovering = { phase: 'connecting', reason: undefined, writeEnabled: false, canDeliver: false, recovering: true }
+  const unauthorized = { phase: 'failed', reason: 'authorization', writeEnabled: false, canDeliver: false, recovering: false }
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(async () => {
+    pendingProbe?.resolve()
+    pendingSend?.resolve()
+    await service.close()
+    db.close()
+  })
+
   await service.install(id, {})
   const original = store.get(id)
   const { grantVersion } = await route()
@@ -197,12 +206,9 @@ try {
   assert.deepEqual(snapshot(), unauthorized)
   assert(!router.hasWriter(channel))
   console.log('PASS changed grant and revoked startup')
-} finally {
-  pendingProbe?.resolve()
-  pendingSend?.resolve()
-  await service.close()
-  db.close()
 }
+
+await verifyStatus()
 
 await withDemo(['--verify-sources'], async ({ api, command }) => {
   const slack = async () => (await api('sources')).items.find(item => item.id === 'slack.user')

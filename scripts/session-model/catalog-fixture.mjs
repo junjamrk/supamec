@@ -8,23 +8,31 @@ import { basename, dirname, join } from 'node:path'
 
 const launch = childProcess.spawn
 const nativeSpawn = childProcess.ChildProcess.prototype.spawn
-let approved
-function blocked() {
-  throw new Error('Unexpected catalog subprocess')
+function restrictLaunch() {
+  let approved
+  function blocked() {
+    throw new Error('Unexpected catalog subprocess')
+  }
+  for (const name of ['exec', 'execSync', 'execFile', 'execFileSync', 'spawn', 'spawnSync', 'fork']) {
+    childProcess[name] = blocked
+  }
+  // A direct ChildProcess call must not bypass the exported spawn guard.
+  childProcess.ChildProcess.prototype.spawn = function (request) {
+    const permit = approved
+    approved = undefined
+    if (!permit) blocked()
+    assert.equal(request.file, sandbox)
+    assert.equal(request.cwd, permit.cwd)
+    assert.deepEqual(request.args, [sandbox, ...permit.argv])
+    return nativeSpawn.call(this, request)
+  }
+  return (argv, options) => {
+    approved = { cwd: options.cwd, argv }
+    try { return launch(sandbox, argv, options) }
+    finally { approved = undefined }
+  }
 }
-for (const name of ['exec', 'execSync', 'execFile', 'execFileSync', 'spawn', 'spawnSync', 'fork']) {
-  childProcess[name] = blocked
-}
-// A direct ChildProcess call must not bypass the exported spawn guard.
-childProcess.ChildProcess.prototype.spawn = function (request) {
-  const permit = approved
-  approved = undefined
-  if (!permit) blocked()
-  assert.equal(request.file, sandbox)
-  assert.equal(request.cwd, permit.cwd)
-  assert.deepEqual(request.args, [sandbox, ...permit.argv])
-  return nativeSpawn.call(this, request)
-}
+const launchChecked = restrictLaunch()
 syncBuiltinESMExports()
 
 const sandbox = '/usr/bin/sandbox-exec'
@@ -79,10 +87,7 @@ export async function arithmeticSandbox(root) {
     assert(profile.includes('(deny default)') && profile.endsWith('(deny network*)\n'))
     // Pass the checked profile bytes inline. No shell, second profile read or unsandboxed fallback.
     const argv = ['-p', profile, ...command]
-    let child
-    approved = { cwd, argv }
-    try { child = launch(sandbox, argv, { cwd, env, stdio }) }
-    finally { approved = undefined }
+    const child = launchChecked(argv, { cwd, env, stdio })
     let stdout = ''
     child.stdout.on('data', chunk => { stdout += chunk })
     child.on('close', code => process.send?.({ operator, code, stdout: stdout.trim() }))

@@ -39,16 +39,20 @@ childProcess.execFileSync = (file, [prefix, dir, command, flag, value]) => {
   if (command === 'rev-parse' && flag === '--verify' && value === 'HEAD') return ''
   blocked()
 }
-let dispatch
-http.createServer = handler => Object.assign(new EventEmitter(), {
-  listen(port, host) {
-    assert.equal(port, 0)
-    assert.equal(host, '127.0.0.1')
-    dispatch = handler
-    this.emit('listening')
-  },
-  address: () => ({ port: 0 }),
-})
+function captureServer() {
+  let dispatch
+  http.createServer = handler => Object.assign(new EventEmitter(), {
+    listen(port, host) {
+      assert.equal(port, 0)
+      assert.equal(host, '127.0.0.1')
+      dispatch = handler
+      this.emit('listening')
+    },
+    address: () => ({ port: 0 }),
+  })
+  return (req, res) => dispatch(req, res)
+}
+const dispatch = captureServer()
 syncBuiltinESMExports()
 registerHooks({
   resolve(specifier, context, next) {

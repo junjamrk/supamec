@@ -12,7 +12,7 @@ export type BriefingSchedule=Pick<z.infer<typeof briefingConfig>,'times'|'timeZo
 
 const day=86_400_000,hour=3_600_000
 const formatters=new Map<string,Intl.DateTimeFormat>()
-function formatter(zone:string){
+export function wallTimeFormatter(zone:string){
   let fmt=formatters.get(zone)
   if(!fmt){
     fmt=new Intl.DateTimeFormat('en-US',{timeZone:zone,calendar:'iso8601',numberingSystem:'latn',hourCycle:'h23',
@@ -28,7 +28,7 @@ function wall(at:number,fmt:Intl.DateTimeFormat){
   return Date.UTC(p.year!,p.month!-1,p.day!,p.hour!%24,p.minute!,p.second!)
 }
 export function briefingSlots(now:number,settings:BriefingSchedule){
-  const fmt=formatter(settings.timeZone)
+  const fmt=wallTimeFormatter(settings.timeZone)
   const start=Math.floor(wall(now,fmt)/day)*day
   const offsets=new Set<number>()
   for(let at=start-4*day;at<=start+4*day;at+=6*hour)offsets.add(wall(at,fmt)-at)

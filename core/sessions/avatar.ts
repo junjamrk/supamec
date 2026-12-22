@@ -1,3 +1,4 @@
+import { immutableSet } from '../sdk/collections.ts'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 
@@ -24,7 +25,7 @@ function colorOf(identity: string) {
   return '#' + [0, 8, 4].map(n => Math.round(channel(n) * 255).toString(16).padStart(2, '0')).join('')
 }
 
-const familiar = new Set(['小', '老', '阿'])
+const familiar = immutableSet(['小', '老', '阿'])
 const han = /\p{Script=Han}/u
 
 /** The character that tells this name apart: a Chinese given name after a familiar prefix (小林 → 林), else the

@@ -52,13 +52,26 @@ function install(id, content, { entry = 'export function register() {}', permiss
 
 const local = manifest('local', ['guides/one', 'guides/two/SKILL.md'])
 const pack = { id: local.id, displayName: local.name, version: local.version, manifest: local }
-const registry = new ScenarioPackRegistry({
-  builtinDir, builtinIds: [local.id], standaloneDefaults: [local.id],
-  loadBuiltin: id => id === local.id ? pack : null,
-  createDynamicLoader: options => new ScenarioLoader(options),
-})
-let wired, store
-try {
+
+async function verifyPackSkills() {
+  const registry = new ScenarioPackRegistry({
+    builtinDir, builtinIds: [local.id], standaloneDefaults: [local.id],
+    loadBuiltin: id => id === local.id ? pack : null,
+    createDynamicLoader: options => new ScenarioLoader(options),
+  })
+  let wired, store
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(async () => {
+    mock.restoreAll()
+    await registry.closeDynamicPacks()
+    await wired?.disposePackBindings()
+    wired?.skillLoader.close()
+    await wired?.mcpClientHub.close()
+    wired?.dualBrain.close()
+    store?.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
   process.env.HOME = root
   process.env.TMPDIR = root
   process.env.MEC_STATE_DIR = paths.stateDir
@@ -207,13 +220,6 @@ try {
   await wired.disposePackBindings()
   assert.deepEqual(active(), [])
   console.log('PASS pack skills: host registration, trust, grants, isolation, digest binding, replacement and retirement')
-} finally {
-  mock.restoreAll()
-  await registry.closeDynamicPacks()
-  await wired?.disposePackBindings()
-  wired?.skillLoader.close()
-  await wired?.mcpClientHub.close()
-  wired?.dualBrain.close()
-  store?.close()
-  rmSync(root, { recursive: true, force: true })
 }
+
+await verifyPackSkills()

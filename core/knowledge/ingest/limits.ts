@@ -1,5 +1,6 @@
 // Plain-text guards adapted from gbrain adab2626, src/core/converters/plain-text.ts.
 // Copyright (c) 2026 Garry Tan (MIT). Added BOM-aware decoding and content-free errors.
+import { immutableSet } from '../../sdk/collections.ts'
 export type DocumentConversionErrorCode =
   | 'unsafe_path' | 'secret' | 'binary' | 'unsupported' | 'empty' | 'malformed' | 'too_large'
 
@@ -20,7 +21,7 @@ export function fail(code: DocumentConversionErrorCode): never {
 export const MAX_INPUT_BYTES = 8 * 1024 * 1024
 export const MAX_TEXT_CHARS = 2_000_000
 
-const cjkCharsets = new Set(['gb2312', 'gbk', 'gb18030', 'big5', 'shift_jis', 'shift-jis', 'euc-jp', 'euc-kr'])
+const cjkCharsets = immutableSet(['gb2312', 'gbk', 'gb18030', 'big5', 'shift_jis', 'shift-jis', 'euc-jp', 'euc-kr'])
 
 export function decodeText(bytes: Uint8Array, charset = ''): string {
   const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'

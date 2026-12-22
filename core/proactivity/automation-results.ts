@@ -66,3 +66,18 @@ export function readResults(db: DatabaseSync, owner: string, filter?: { sessionI
     return row.included_in === null ? result : { ...result, briefing: false }
   })
 }
+
+export function* pendingBriefingResults(db: DatabaseSync, owner: string) {
+  const pending = db.prepare(`SELECT id, session_id, content FROM automation_results
+    WHERE owner = ? AND in_briefing = 1 AND included_in IS NULL ORDER BY at, rowid`).iterate(owner)
+  for (const row of pending) {
+    const item = storedResult.parse(JSON.parse(String(row.content)))
+    if (item.id === row.id && item.sessionId === row.session_id && item.kind !== 'briefing') yield item
+  }
+}
+
+export function lastResultAt(db: DatabaseSync, owner: string, routineId: string) {
+  const row = db.prepare(`SELECT max(at) AS at FROM automation_results
+    WHERE owner = ? AND routine_id = ?`).get(owner, routineId)
+  return Number(row?.at ?? 0)
+}

@@ -9,8 +9,10 @@ import type { RuntimeEvent, RuntimePermissionBridge, RuntimeStartInput } from '.
 
 const MOCK_AGENT = `
 import fs from 'node:fs'
+import { join } from 'node:path'
 import readline from 'node:readline'
 const scenario = process.env.MOCK_SCENARIO
+const path = scenario === 'outside' ? '/w/a.ts' : join(process.cwd(), 'a.ts')
 const caps = JSON.parse(process.env.MOCK_CAPS || '{}')
 const log = []
 const record = (entry) => { log.push(entry); fs.writeFileSync(process.env.MOCK_LOG, JSON.stringify(log)) }
@@ -36,7 +38,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const reply = (result) => send({ jsonrpc: '2.0', id: msg.id, result })
   if (msg.method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: caps })
   if (msg.method === 'session/new') {
-    return reply({ sessionId: 'nat_1', modes: { currentModeId: 'default', availableModes: [
+    return reply({ sessionId: 'nat_1', modes: { currentModeId: 'acceptEdits', availableModes: [
       { id: 'default', name: 'Default' }, { id: 'acceptEdits', name: 'Accept edits' }, { id: 'bypassPermissions', name: 'Bypass' },
     ] } })
   }
@@ -54,8 +56,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     const sid = msg.params.sessionId
     update(sid, { sessionUpdate: 'plan', entries: [{ content: 'edit a.ts', priority: 'high', status: 'in_progress' }] })
     update(sid, { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'Edit a.ts', kind: 'edit', status: 'pending',
-      locations: [{ path: '/w/a.ts', line: 3 }], content: [{ type: 'diff', path: '/w/a.ts', oldText: 'a', newText: 'b' }] })
-    if (scenario === 'permission' || scenario === 'cancel') {
+      locations: [{ path, line: 3 }], content: [{ type: 'diff', path, oldText: 'a', newText: 'b' }] })
+    if (scenario === 'permission' || scenario === 'cancel' || scenario === 'outside') {
       await ask('session/request_permission', { sessionId: sid, toolCall: { toolCallId: 'tc1', title: 'Edit a.ts', kind: 'edit' }, options: [
         { optionId: 'always', name: 'Always', kind: 'allow_always' },
         { optionId: 'once', name: 'Once', kind: 'allow_once' },
@@ -107,8 +109,8 @@ async function collect(events: AsyncIterable<RuntimeEvent>, until: (e: RuntimeEv
 
 describe('AcpRuntimeAdapter over the ACP SDK', () => {
   it('declares only implemented client capabilities, picks an asking mode, and surfaces plan, tool, usage and stop reason', async (t) => {
-    const { adapter, base, readLog } = setup(t, 'basic')
-    const handle = await adapter.start(base)
+    const { adapter, base, readLog, dir } = setup(t, 'basic')
+    const handle = await adapter.start({ ...base, permissionBridge: async () => 'reject' })
     t.after(() => adapter.dispose(handle))
     const events = await collect(adapter.events(handle), (e) => e.type === 'completed')
     const log = readLog()
@@ -117,7 +119,7 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
     assert.deepEqual(init.clientCapabilities, { fs: { readTextFile: true, writeTextFile: true } })
     const created = log.find((e) => e.method === 'session/new')!.params!
     assert.equal('systemPrompt' in created, false, 'systemPrompt is only sent when the agent advertises it')
-    assert.deepEqual(log.find((e) => e.method === 'session/set_mode')!.params, { sessionId: 'nat_1', modeId: 'acceptEdits' })
+    assert.deepEqual(log.find((e) => e.method === 'session/set_mode')!.params, { sessionId: 'nat_1', modeId: 'default' })
     const prompt = log.find((e) => e.method === 'session/prompt')!.params!
     assert.deepEqual(prompt.prompt, [{ type: 'text', text: 'Follow repo rules.\n\nchange a.ts' }])
 
@@ -126,8 +128,8 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
     const call = events.find((e) => e.type === 'tool_call')
     assert.ok(call && call.type === 'tool_call')
     assert.equal(call.kind, 'edit')
-    assert.deepEqual(call.locations, [{ path: '/w/a.ts', line: 3 }])
-    assert.deepEqual(call.diffs, [{ path: '/w/a.ts', oldText: 'a', newText: 'b' }])
+    assert.deepEqual(call.locations, [{ path: join(dir, 'a.ts'), line: 3 }])
+    assert.deepEqual(call.diffs, [{ path: join(dir, 'a.ts'), oldText: 'a', newText: 'b' }])
     assert.ok(events.some((e) => e.type === 'tool_result' && e.callId === 'tc1' && e.isError === false))
     assert.ok(events.some((e) => e.type === 'usage' && e.used === 1200 && e.costUsd === 0.01))
     const done = events.at(-1)
@@ -138,7 +140,7 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
 
   it('sends the spec-shaped system prompt when advertised and withholds fs writes in read-only sessions', async (t) => {
     const { adapter, base, readLog } = setup(t, 'basic', { sessionCapabilities: { systemPrompt: {} } })
-    const handle = await adapter.start({ ...base, workspacePermission: 'read_only' })
+    const handle = await adapter.start({ ...base, workspacePermission: 'read_only', permissionBridge: async () => 'allow' })
     t.after(() => adapter.dispose(handle))
     await collect(adapter.events(handle), (e) => e.type === 'completed')
     const log = readLog()
@@ -166,7 +168,16 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
     const rejectHandle = await rejecting.adapter.start(rejecting.base)
     t.after(() => rejecting.adapter.dispose(rejectHandle))
     await collect(rejecting.adapter.events(rejectHandle), (e) => e.type === 'completed')
+    assert.deepEqual(rejecting.readLog().find(e => e.method === 'initialize')!.params!.clientCapabilities,
+      { fs: { readTextFile: true, writeTextFile: false } })
     assert.deepEqual(rejecting.readLog().find((e) => e.response !== undefined)!.response, { outcome: { outcome: 'selected', optionId: 'no' } })
+
+    const outside = setup(t, 'outside')
+    const outsideHandle = await outside.adapter.start({ ...outside.base, permissionBridge })
+    t.after(() => outside.adapter.dispose(outsideHandle))
+    await collect(outside.adapter.events(outsideHandle), e => e.type === 'completed')
+    assert.deepEqual(asked, ['edit:tc1:Edit a.ts'])
+    assert.deepEqual(outside.readLog().find(e => e.response !== undefined)!.response, { outcome: { outcome: 'selected', optionId: 'no' } })
   })
 
   it('cancels cooperatively: pending permission answered cancelled, then session/cancel, then the cancelled stop reason', async (t) => {
@@ -220,8 +231,12 @@ describe('ACP protocol helpers', () => {
   })
 
   it('refuses modes that skip permission prompts', () => {
-    assert.deepEqual(chooseSessionMode('auto', ['auto', 'read-only', 'full-access'], 'accept_edits'), { modeId: 'auto', change: false })
+    assert.deepEqual(chooseSessionMode('auto', ['auto', 'read-only', 'full-access'], 'accept_edits'), { modeId: 'read-only', change: true })
     assert.deepEqual(chooseSessionMode('auto', ['auto', 'read-only', 'full-access'], 'read_only'), { modeId: 'read-only', change: true })
+    for (const mode of ['auto', 'acceptEdits', 'workspace-write']) {
+      assert.throws(() => chooseSessionMode(mode, [mode], 'accept_edits'), /skip permission prompts/)
+      assert.throws(() => chooseSessionMode('default', ['default', mode], 'accept_edits', mode), /skips permission prompts/)
+    }
     assert.throws(() => chooseSessionMode('bypassPermissions', ['bypassPermissions'], 'ask'), /skip permission prompts/)
     assert.throws(() => chooseSessionMode('default', ['default', 'bypassPermissions'], 'ask', 'bypassPermissions'), /skips permission prompts/)
   })
@@ -232,9 +247,11 @@ describe('ACP protocol helpers', () => {
     const root = join(dir, 'worktree')
     mkdirSync(root)
     symlinkSync(dir, join(root, 'escape'))
+    symlinkSync(root, join(root, 'alias'))
     assert.equal(resolveInsideRoot(root, join(root, 'src', 'new.ts')), join(root, 'src', 'new.ts'))
     assert.throws(() => resolveInsideRoot(root, join(dir, 'secret.txt')), /outside the session workspace/)
     assert.throws(() => resolveInsideRoot(root, join(root, 'escape', 'secret.txt')), /outside the session workspace/)
+    assert.throws(() => resolveInsideRoot(root, join(root, 'alias', 'a.ts')), /symlinks/i)
     assert.throws(() => resolveInsideRoot(root, 'relative.ts'), /must be absolute/)
   })
 })

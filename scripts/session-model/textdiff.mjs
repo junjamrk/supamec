@@ -8,9 +8,9 @@ const [base, after] = process.argv.slice(2)
 const read = dir => new Map(JSON.parse(readFileSync(join(dir, 'pages.json'), 'utf8')).map(p => [p.name, p]))
 const a = read(base), b = read(after)
 const lines = page => [page.title ?? '', ...(page.body ?? '').split('\n')].map(l => l.trim()).filter(Boolean)
-for (const [name, left] of a) {
+a.forEach((left, name) => {
   const right = b.get(name)
-  if (!right) { console.log('=== ' + name + ' (missing in product)'); continue }
+  if (!right) { console.log('=== ' + name + ' (missing in product)'); return }
   const l = lines(left), r = lines(right)
   const inR = new Map(), inL = new Map()
   for (const x of r) inR.set(x, (inR.get(x) ?? 0) + 1)
@@ -20,4 +20,4 @@ for (const [name, left] of a) {
   console.log(`=== ${name}  same ${l.length - minus.length}/${l.length}`)
   for (const x of minus) console.log('- ' + x.slice(0, 160))
   for (const x of plus) console.log('+ ' + x.slice(0, 160))
-}
+})

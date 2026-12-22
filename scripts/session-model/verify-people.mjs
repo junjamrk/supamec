@@ -112,7 +112,7 @@ function verifySharedMatter(engine, people, first, pid, telegram, counterpart) {
   assert.equal(people.resolve({ accountId: telegram, participantRef: counterpart }), null)
 }
 
-try {
+async function verifyDirectory() {
   const previous = new DatabaseSync(':memory:')
   try {
     migrate(previous, MIGRATIONS.filter(m => parseInt(m.id, 10) < 75))
@@ -308,6 +308,10 @@ try {
   }
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
   console.log('Verified migration replay, source visibility, distinct sessions and archive isolation.')
+}
+
+try {
+  await verifyDirectory()
 } finally {
   await dualBrain.flushBrainWrites()
   dualBrain.close()

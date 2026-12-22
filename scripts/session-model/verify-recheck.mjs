@@ -94,7 +94,7 @@ const owner = 'owner'
 const member = ref('participant', 'owner')
 const text = value => ({ type: 'text', spans: [{ type: 'text', text: value }] })
 const store = new Store(':memory:')
-try {
+async function verifyRecheckCost() {
   store.context.packRegistry.register(workPack)
   const clock = new VirtualClock(Date.now())
   const now = () => clock.now().getTime()
@@ -152,4 +152,8 @@ try {
   const heldMs = Math.round(performance.now() - started)
   assert.deepEqual([held.held.length, routes, writes.length, pending()], [100, 0, 0, 0])
   console.log('PASS 100 pending cards: recheck read no source and sent nothing;', ms, 'ms when allowed,', heldMs, 'ms to hold all after a mute')
+}
+
+try {
+  await verifyRecheckCost()
 } finally { store.close() }

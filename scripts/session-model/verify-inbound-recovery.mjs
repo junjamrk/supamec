@@ -23,84 +23,91 @@ const member = 'ref:slack/team/participant/local'
 const peer = 'ref:slack/team/participant/peer'
 const stream = 'ref:slack/team/conversation/dm'
 const dir = mkdtempSync(join(tmpdir(), 'inbound-recovery-'))
-let now = Date.UTC(2026, 0, 1)
-let writes = 0
-const clock = { now: () => new Date(now) }
 
-function open(start = async () => {}, version = 'one') {
-  const store = new Store(join(dir, 'owner.sqlite'))
-  store.context.packRegistry.register(workPack)
-  const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: () => now })
-  const channelRouter = new OutboundChannelRouter()
-  const installations = new SourceStore(store.rawDb, owner)
-  const connector = {
-    ownerDeliveryEnabled: true,
-    me: async () => ({ owner: member, grantVersion: version }),
-    probe: async () => ({ actions: { send: 'user' } }),
-    write: async () => { writes++; throw Error('Unexpected write') },
+async function verifyRecovery() {
+  let now = Date.UTC(2026, 0, 1)
+  let writes = 0
+  const clock = { now: () => new Date(now) }
+
+  function open(start = async () => {}, version = 'one') {
+    const store = new Store(join(dir, 'owner.sqlite'))
+    store.context.packRegistry.register(workPack)
+    const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: () => now })
+    const channelRouter = new OutboundChannelRouter()
+    const installations = new SourceStore(store.rawDb, owner)
+    const connector = {
+      ownerDeliveryEnabled: true,
+      me: async () => ({ owner: member, grantVersion: version }),
+      probe: async () => ({ actions: { send: 'user' } }),
+      write: async () => { writes++; throw Error('Unexpected write') },
+    }
+    const adapter = {
+      id: 'fixture.user', platform: 'slack', connectorId: source, name: 'Offline', identity: 'owner',
+      capabilities: { history: true, realtime: true, send: true, media: false },
+      risk: { level: 'low', note: 'Offline' }, setup: { account: () => ({ id: owner, label: owner }) },
+      connect: () => connector,
+    }
+    const sourceService = new SourceService({
+      owner, clock, store: installations, adapters: [adapter], router: channelRouter, live: false, writeEnabled: true,
+      mount: () => ({ start, stop: async () => {}, ready: () => true }),
+    })
+    const deps = { store, clock, sourceService, policyGate, owner, source, member, version }
+    const gate = new OutboundGate({
+      clock, store: store.outbound, breaker: store.breaker, channelRouter, policyGate, connector,
+      sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode).catch(() => false),
+    })
+    gate.setSourceRecoveryCheck(channel => sourceService.isRecovering(channel))
+    return { ...deps, gate, installations, connector, close: async () => { await sourceService.close(); store.close() } }
   }
-  const adapter = {
-    id: 'fixture.user', platform: 'slack', connectorId: source, name: 'Offline', identity: 'owner',
-    capabilities: { history: true, realtime: true, send: true, media: false },
-    risk: { level: 'low', note: 'Offline' }, setup: { account: () => ({ id: owner, label: owner }) },
-    connect: () => connector,
+
+  function receive(store, n, isSelf = false) {
+    now += 1000
+    const row = {
+      id: 'ref:slack/team/message/' + n, stream, author: isSelf ? member : peer, authorKind: 'human', isSelf,
+      kind: 'message.created', occurredAt: clock.now().toISOString(),
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: 'Message ' + n }] }] },
+    }
+    store.ingest(source, row, stream, true, row.occurredAt, member)
+    return row
   }
-  const sourceService = new SourceService({
-    owner, clock, store: installations, adapters: [adapter], router: channelRouter, live: false, writeEnabled: true,
-    mount: () => ({ start, stop: async () => {}, ready: () => true }),
-  })
-  const deps = { store, clock, sourceService, policyGate, owner, source, member, version }
-  const gate = new OutboundGate({
-    clock, store: store.outbound, breaker: store.breaker, channelRouter, policyGate, connector,
-    sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode).catch(() => false),
-  })
-  gate.setSourceRecoveryCheck(channel => sourceService.isRecovering(channel))
-  return { ...deps, gate, installations, connector, close: async () => { await sourceService.close(); store.close() } }
-}
 
-function receive(store, n, isSelf = false) {
-  now += 1000
-  const row = {
-    id: 'ref:slack/team/message/' + n, stream, author: isSelf ? member : peer, authorKind: 'human', isSelf,
-    kind: 'message.created', occurredAt: clock.now().toISOString(),
-    content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: 'Message ' + n }] }] },
+  async function observations(deps, row) {
+    let count = 0
+    const pipeline = new PerceptionPipeline({
+      disentangler: { ingestChat: () => ({ flushedEpisodes: [], disposition: 'accepted' }) },
+      presence: { getCurrentState: () => ({}) },
+    })
+    const ambient = {
+      shouldObserveRoom: () => true, getStreamPolicy: () => ({ rawGroupPolicy: 'every_message' }),
+      observeMessage: () => { count++; return { accepted: false } },
+    }
+    const sessionManaged = deps.sourceService.managesInbound(source, member, deps.connector)
+    await pipeline.ingest({ kind: 'chat', owner, accountId: member, streamId: stream, eventId: row.id }, {
+      sourceFrame: { row, owner, ambient, sessionManaged, listening: 'every_message', receivedAt: now },
+    })
+    return count
   }
-  store.ingest(source, row, stream, true, row.occurredAt, member)
-  return row
-}
 
-async function observations(deps, row) {
-  let count = 0
-  const pipeline = new PerceptionPipeline({
-    disentangler: { ingestChat: () => ({ flushedEpisodes: [], disposition: 'accepted' }) },
-    presence: { getCurrentState: () => ({}) },
-  })
-  const ambient = {
-    shouldObserveRoom: () => true, getStreamPolicy: () => ({ rawGroupPolicy: 'every_message' }),
-    observeMessage: () => { count++; return { accepted: false } },
+  async function inbound(deps, n) {
+    const row = receive(deps.store, n)
+    const ambient = { engage: true, attention: 'needs', triggerEventId: row.id, replyText: 'Thanks' }
+    await handleInbound({
+      ...deps, row, at: now, sensitivity: 'normal', verify: async () => true, changed: () => {},
+      model: { model: 'fixture' }, judge: { evaluate: async () => ({ ambient, models: { [row.id]: 'fixture' } }) },
+    })
+    const drafts = deps.gate.listIntents(owner, { state: 'draft' })
+    assert.equal(drafts.length, 1)
+    assert.equal(drafts[0].autonomy, 'auto_undo')
+    return drafts[0].idempotencyKey
   }
-  const sessionManaged = deps.sourceService.managesInbound(source, member, deps.connector)
-  await pipeline.ingest({ kind: 'chat', owner, accountId: member, streamId: stream, eventId: row.id }, {
-    sourceFrame: { row, owner, ambient, sessionManaged, listening: 'every_message', receivedAt: now },
-  })
-  return count
-}
 
-async function inbound(deps, n) {
-  const row = receive(deps.store, n)
-  const ambient = { engage: true, attention: 'needs', triggerEventId: row.id, replyText: 'Thanks' }
-  await handleInbound({
-    ...deps, row, at: now, sensitivity: 'normal', verify: async () => true, changed: () => {},
-    model: { model: 'fixture' }, judge: { evaluate: async () => ({ ambient, models: { [row.id]: 'fixture' } }) },
+  let deps = open()
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(async () => {
+    await deps.close()
+    rmSync(dir, { recursive: true, force: true })
   })
-  const drafts = deps.gate.listIntents(owner, { state: 'draft' })
-  assert.equal(drafts.length, 1)
-  assert.equal(drafts[0].autonomy, 'auto_undo')
-  return drafts[0].idempotencyKey
-}
 
-let deps = open()
-try {
   const { store, installations, sourceService, policyGate } = deps
   store.directory(stream, { ref: stream, kind: 'dm', title: 'DM', members: [peer, member] }, clock.now().toISOString())
   receive(store, 0, true)
@@ -183,7 +190,6 @@ try {
   assert.equal(deps.gate.getIntent(owner, changedGrantId).autonomy, 'ask')
   assert.equal(writes, 0)
   console.log('PASS: catalog ownership, supersession, restart visibility, cancellation and grant change. Zero writes.')
-} finally {
-  await deps.close()
-  rmSync(dir, { recursive: true, force: true })
 }
+
+await verifyRecovery()

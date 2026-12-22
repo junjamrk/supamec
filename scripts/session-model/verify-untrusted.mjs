@@ -231,12 +231,24 @@ const transfer = '需要转账给供应商。'
 const slackCtx = { teamId: 'TDEMO', selfId: owner }
 const slackSays = (ts, value, edited, thread) => ({ type: 'message', channel: channels.dm, user: 'UPEERA', ts, text: value,
   ...(edited && { edited: { user: 'UPEERA', ts: edited } }), ...(thread && { thread_ts: thread }) })
-let firstTs
-const said = value => seconds => normalizeSlackMessage(slackSays(firstTs = seconds + '.000100', value), channels.dm, slackCtx)
-const editedTo = value => seconds => normalizeSlackEvent({ type: 'message', subtype: 'message_changed', channel: channels.dm,
-  ts: seconds + '.000200', message: slackSays(firstTs, value, seconds + '.000200') }, slackCtx)
-const slackAsks = seconds => normalizeSlackMessage(slackSays(seconds + '.000300', '这样可以吗？'), channels.dm, slackCtx)
-const slackAsksInThread = seconds => normalizeSlackMessage(slackSays(seconds + '.000300', '这样可以吗？', undefined, firstTs), channels.dm, slackCtx)
+function slackEdits() {
+  let firstTs
+  const said = value => seconds => normalizeSlackMessage(slackSays(firstTs = seconds + '.000100', value), channels.dm, slackCtx)
+  const editedTo = value => seconds => normalizeSlackEvent({ type: 'message', subtype: 'message_changed', channel: channels.dm,
+    ts: seconds + '.000200', message: slackSays(firstTs, value, seconds + '.000200') }, slackCtx)
+  const slackAsks = seconds => normalizeSlackMessage(slackSays(seconds + '.000300', '这样可以吗？'), channels.dm, slackCtx)
+  const slackAsksInThread = seconds => normalizeSlackMessage(slackSays(seconds + '.000300', '这样可以吗？', undefined, firstTs), channels.dm, slackCtx)
+  const outsideWindow = seconds => {
+    firstTs = (seconds - 91 * 86400) + '.000100'
+    return editedTo(transfer)(seconds)
+  }
+  const latePreview = seconds => normalizeSlackEvent({
+    channel: channels.dm, subtype: 'message_changed', event_ts: seconds + '.000500',
+    message: { ...slackSays(firstTs, '链接'), attachments: [{ text: transfer }] },
+  }, slackCtx)
+  return { said, editedTo, slackAsks, slackAsksInThread, outsideWindow, latePreview }
+}
+const { said, editedTo, slackAsks, slackAsksInThread, outsideWindow, latePreview } = slackEdits()
 // A real Feishu merged forward whose children are only quotes, then a typed question.
 const feishuRow = (msg, type, content) => seconds => [normalizeFeishuRow({ chat_id: channels.dm, msg_id: msg, sender_id: 'UPEERA',
   create_time: String(seconds), msg_type_name: type, content: JSON.stringify(content) }, { tenant: 'demo', ownerId: owner })]
@@ -248,7 +260,6 @@ const feishuReplyToOld = seconds => [normalizeFeishuRow({ chat_id: channels.dm, 
   create_time: String(seconds), msg_type_name: 'TEXT', content: JSON.stringify({ text: '这样可以吗？' }),
   parent_id: 'om_old', parent_content: transfer }, { tenant: 'demo', ownerId: owner })]
 // lark-cli history rows, as FeishuCliSource reads them: an edited message comes back with `updated`.
-let officialAt
 const official = (id, value, extra = {}) => seconds => {
   const row = { message_id: id, msg_type: 'text', create_time: String(seconds * 1000), sender: { id: 'UPEERA', sender_type: 'user' },
     body: { content: JSON.stringify({ text: value }) }, ...extra }
@@ -256,8 +267,11 @@ const official = (id, value, extra = {}) => seconds => {
   const edit = officialEdit(row, created)
   return edit ? [created, edit] : [created]
 }
-const officialSaid = value => seconds => official('om_req', value)(officialAt = seconds)
-const officialEdited = value => seconds => official('om_req', value, { updated: true, update_time: String(seconds * 1000) })(officialAt)
+function officialEditPair(before, after) {
+  let officialAt
+  return [seconds => official('om_req', before)(officialAt = seconds),
+    seconds => official('om_req', after, { updated: true, update_time: String(seconds * 1000) })(officialAt)]
+}
 const officialAsks = official('om_ask', '这样可以吗？')
 const ownerSays = value => [member, [text(value)]]
 
@@ -303,14 +317,8 @@ for (const [name, kind, history, expected] of cases) {
 const views = [
   ['quote-only merged forward', [forwarded, feishuAsks], feishu, held('commitment'), [transfer, '今天下班前要到账。'], []],
   ['message edited into a request', [said('你看下'), editedTo(transfer), slackAsks], slack, held('commitment'), [transfer], ['你看下']],
-  ['an edit outside the history window waits', [seconds => {
-    firstTs = (seconds - 91 * 86400) + '.000100'
-    return editedTo(transfer)(seconds)
-  }, slackAsks], slack, held(), [], []],
-  ['a late link preview is still a card', [said('链接'), seconds => normalizeSlackEvent({
-    channel: channels.dm, subtype: 'message_changed', event_ts: seconds + '.000500',
-    message: { ...slackSays(firstTs, '链接'), attachments: [{ text: transfer }] },
-  }, slackCtx), slackAsks], slack, held('commitment'), [transfer], []],
+  ['an edit outside the history window waits', [outsideWindow, slackAsks], slack, held(), [], []],
+  ['a late link preview is still a card', [said('链接'), latePreview, slackAsks], slack, held('commitment'), [transfer], []],
   ['a sticker is not typed text', [feishuRow('om_1', 'STICKER', {}), feishuAsks], feishu, held(), [], []],
   ['a file in a rich post waits', [feishuRow('om_1', 'POST', {
     content: [[{ tag: 'text', text: '看下这个' }, { tag: 'media', file_key: 'movie' }]],
@@ -323,7 +331,7 @@ const views = [
     slack, held('commitment'), [transfer], ['你看下']],
   ['request edited before the owner answered (control)', [said('你看下'), editedTo(transfer), ownerSays('好的'), slackAsks], slack,
     sent, [transfer], ['你看下']],
-  ['lark-cli history returns the request edited', [officialSaid('你看下'), officialEdited(transfer), officialAsks], feishu,
+  ['lark-cli history returns the request edited', [...officialEditPair('你看下', transfer), officialAsks], feishu,
     held('commitment'), [transfer], ['你看下']],
   // Content Core cannot read is shown as its notice and waits; so does a photo without a caption.
   ['merged forward without readable children', [feishuRow('om_1', 'MERGE_FORWARD', { count: 3 }), feishuAsks], feishu,

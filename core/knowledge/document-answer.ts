@@ -1,8 +1,9 @@
+import { immutableSet } from '../sdk/collections.ts'
 import { segmentForCjkFts } from './cjk-fts.ts'
 import { LOCAL_BILINGUAL_SYNONYMS } from './memory/signals.ts'
 import type { DocumentExcerpt } from './scoped-documents.ts'
 
-const filler = new Set(['多少', '什么', '在哪', '哪里', '如何', '几个', '哪天', '是谁', '请问',
+const filler = immutableSet(['多少', '什么', '在哪', '哪里', '如何', '几个', '哪天', '是谁', '请问',
   '时间是', 'when', 'what', 'which', 'does', 'the', 'who', 'how', 'many', 'from', 'where', 'for', 'is', 'are'])
 
 function tokens(source: string) {

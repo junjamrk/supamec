@@ -103,7 +103,7 @@ const probes = {
   integrity: 'sha512-' + digest('sha512', 'base64'),
   longCode: ('export const hash = "' + digest('sha512') + '"\n').repeat(200),
 }
-for (const [name, sample] of Object.entries(probes)) {
+Object.entries(probes).forEach(([name, sample]) => {
   const result = convert('src/public.ts', sample)
   assert.equal(result.text, sample)
   checkChunks(result)
@@ -114,7 +114,7 @@ for (const [name, sample] of Object.entries(probes)) {
     assert.equal(issues.has('max_file_chars'), false)
     if (issues.size) console.log('MemFS', brain, name, [...issues].join(','))
   }
-}
+})
 
 assert.equal(convert('notes.txt', Buffer.from('d6d0cec4', 'hex'), 'text/plain; charset=GB18030').text, '中文')
 const table = convert('data.csv', '\ufeffname,remark\r\n范,"a, b and ""c"""\r\nAda,"line one\r\nline two"')

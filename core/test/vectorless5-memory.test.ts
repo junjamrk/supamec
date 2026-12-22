@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
+import { formatRef } from '../domain.ts'
 import {
   applyAceDeltas,
   isSafeDisclosureRegex,
@@ -34,6 +35,7 @@ import { PageSearchStore } from '../knowledge/page-search.ts'
 import { PeopleIndex } from '../../packs/work/people-index.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { estimateTokens } from '../model/tokens.ts'
+import { sessionId, type StreamSeed } from '../sessions/model.ts'
 import { Store } from '../storage/store.ts'
 import { EvalHarnessV3, type EvalQuestion } from '../tools/eval/eval-harness-v3.ts'
 
@@ -309,9 +311,11 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       },
     }
 
+    const dualBrain = new DualBrainKB({ store, baseDir: join(dir, 'brains'), nowMs: () => nowMs })
     const router = new MemoryRouter({
       store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
+      dualBrain,
+      people: new PeopleIndex({ owner: OWNER, store, dualBrain, nowMs: () => nowMs }),
       triageModel,
       confidenceThreshold: 0.05,
       nowMs: () => nowMs,
@@ -467,9 +471,23 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
 
     let nowMs = Date.parse('2026-12-06T08:00:00.000Z')
     const skillsDir = join(dir, 'skills')
+    const dualBrain = new DualBrainKB({ store, baseDir: join(dir, 'brains'), nowMs: () => nowMs })
+    const accountId = formatRef({ platform: 'feishu', tenant: 'team', kind: 'participant', nativeId: OWNER })
+    const participantRef = formatRef({ platform: 'feishu', tenant: 'team', kind: 'participant', nativeId: 'ou_lin_3ch' })
+    const seed: StreamSeed = {
+      scenario: 'work', kind: 'person', key: [OWNER, 'feishu', accountId, participantRef], title: '林志明',
+      source: { id: 'feishu', label: 'Feishu' }, surface: 'builtin:conversation', updatedAt: nowMs,
+      streams: ['ref:feishu/team/conversation/direct'], authors: [participantRef],
+    }
+    const scope = sessionId(seed)
+    const people = new PeopleIndex({
+      owner: OWNER, store, dualBrain, nowMs: () => nowMs,
+      sessions: () => [{ id: scope, seed, interactions: () => [] }],
+    })
     const router = new MemoryRouter({
       store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
+      dualBrain,
+      people,
       nowMs: () => nowMs,
     })
     t.after(() => router.dualBrain.close())
@@ -602,7 +620,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     assert.equal(router.dualBrain.readPage('work', 'notes/bad-l2', 'owner'), null)
     assert.ok(router.claims.queryLearningSignals({ owner: OWNER, unprocessedOnly: true }).some(s => s.signalId === sigPre.signalId))
 
-    // L3 skill_promote proposal + Morning Note + dream_undo_regressions SQLite persistence
+    // 07 §8：每周只汇总候选。旧版已保存的提案也不能绕过机器回放。
     for (let i = 0; i < 2; i += 1) {
       router.claims.recordLearningSignal({
         owner: OWNER,
@@ -620,6 +638,15 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       consolidations: [{ slug: 'notes/l3-ok', title: 'L3 Ok', compiledTruth: 'Clean L3 entry' }],
     })
     assert.equal(l3.run?.status, 'committed')
+    const draft = l3.weeklySummary?.distilledSkills.find(s => s.slug === 'v5-deploy-check')
+    assert.ok(draft)
+    assert.equal(draft.runCount, 2)
+    assert.equal(draft.state, 'proposed')
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, {kind: 'skill_promote'}), [])
+    store.ops.insertLearningProposal({
+      proposalId: 'legacy-deploy-check', owner: OWNER, kind: 'skill_promote', scopeKey: 'skill:' + draft.slug,
+      payload: { ...draft, skillMarkdown: '# Deploy check\n\nRun typecheck. Verify health.' }, createdAt: nowMs,
+    })
     const skillProp = db.prepare("SELECT * FROM learning_proposals WHERE kind = 'skill_promote' AND scope_key = 'skill:v5-deploy-check'").get() as Record<string, unknown>
     assert.ok(skillProp)
     const promoRes = await executor.applyProposal({
@@ -655,14 +682,16 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     assert.equal(undoQuestions.length, 1)
 
     // EvalHarnessV3 benchmark covering 3-char Chinese name, 2-char tech token, as-of temporal, Chinese synonym, EN/ZH cross-lingual
-    await router.people.upsertPerson({
+    const person = await router.people.upsertPerson({
       owner: OWNER,
-      openId: 'ou_lin_3ch',
+      accountId, participantRef,
       canonicalName: '林志明',
       role: 'API Owner',
       sourceRef: 'feishu:contact/lin',
       at: nowMs,
     })
+    await people.project()
+    assert.match(person.pageSlug, /^people\/pid_[0-9a-f]{32}$/u)
     router.claims.reconcileClaim({
       owner: OWNER,
       brain: 'work',
@@ -714,15 +743,16 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       },
       {
         id: 'q_3char_name',
-        question: '林志明的角色和 open_id 是什么？',
+        question: '林志明的职务是什么？',
         category: 'single_fact',
         caller: 'owner',
         maxSensitivity: 'normal',
         answerable: true,
-        goldAnswer: 'ou_lin_3ch',
+        goldAnswer: 'API Owner',
+        expectedQuoteSubstring: 'API Owner',
         altAnswers: [],
-        forbiddenSubstrings: [],
-        goldCitations: ['work:people/ou_lin_3ch'],
+        forbiddenSubstrings: ['ou_lin_3ch', participantRef, accountId],
+        goldCitations: ['work:' + person.pageSlug],
         split: 'heldout',
         origin: 'auto_drafted',
       },
@@ -743,7 +773,16 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       ...undoQuestions,
     ]
     await router.dualBrain.flushBrainWrites()
-    const cmp = await harness.runComparativeBenchmark(evalQuestions, { owner: OWNER })
+    const nameQuestion = evalQuestions.find(q => q.id === 'q_3char_name')
+    assert.ok(nameQuestion)
+    for (const [caller, account, appliesTo] of [
+      ['owner', accountId, []], ['owner', 'another-account', [scope]], ['external', accountId, [scope]],
+    ] as const) {
+      const report = await harness.evaluateMemoryV3([{ ...nameQuestion, caller }], { owner: OWNER, accountId: account, appliesTo })
+      assert.equal(report.results[0]?.abstained, true)
+      assert.deepEqual(report.results[0]?.citations, [])
+    }
+    const cmp = await harness.runComparativeBenchmark(evalQuestions, { owner: OWNER, accountId, appliesTo: [scope] })
     assert.equal(cmp.meets90PercentGate, true)
     assert.equal(cmp.beatsRawGrep, true)
   })

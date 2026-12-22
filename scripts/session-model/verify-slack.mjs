@@ -160,158 +160,162 @@ const disabled = await install({ enabled: false })
 assert.deepEqual((await disabled.connector.probe(dm)).actions, {})
 await denied(disabled.connector.write(dm, send, 'disabled', await grantFor(disabled.connector)))
 
-let peer = { id: 'UPEER' }, membership = channels[1]
-const changing = await install({ override(method, args) {
-  if (method === 'users.info') return { user: peer }
-  if (method === 'conversations.info' && args.channel === 'CREVIEW') return { channel: membership }
-} })
-const changingGrant = await grantFor(changing.connector)
-await changing.connector.streams()
-assert.equal((await changing.connector.probe(dm)).actions.send, 'user')
-assert.equal((await changing.connector.probe(group)).actions.send, 'user')
-// An owner may review an external destination. An automatic reply to the same IDs may not
-// rely on an earlier internal roster if the source now reports a different workspace.
-peer = { id: 'UPEER', team_id: 'TOTHER' }
-await denied(changing.connector.write(dm, send, 'external-auto', changingGrant, [original.author]))
-membership = { ...channels[1], is_shared: true, is_ext_shared: true }
-await denied(changing.connector.write(group, send, 'shared-auto', changingGrant, [reply.author, original.author]))
-for (const flags of [{ is_read_only: true }, { is_member: false }, { is_archived: true }, { team_id: 'TOTHER' }]) {
-  membership = { ...channels[1], ...flags }
-  assert.deepEqual((await changing.connector.probe(group)).actions, {})
-  await denied(changing.connector.write(group, send, 'flags-' + Object.keys(flags)[0], changingGrant))
-}
-for (const flags of [{ is_bot: true }, { deleted: true }, { id: 'UOTHER' }]) {
-  peer = { id: 'UPEER', ...flags }
-  assert.deepEqual((await changing.connector.probe(dm)).actions, {})
-  await denied(changing.connector.write(dm, send, 'peer-' + Object.keys(flags)[0], changingGrant))
-}
-assert.ok(!changing.calls.some(call => call.method === 'chat.postMessage'))
-let disconnect
-const interrupted = await install({ async override(method) {
-  if (method === 'conversations.info') await disconnect()
-} })
-disconnect = () => interrupted.source.setup.disconnect(interrupted.context)
-const before = await grantFor(interrupted.connector)
-await denied(interrupted.connector.write(dm, send, 'disconnect', before))
-assert.equal((await interrupted.connector.status()).link, 'revoked')
-await assert.rejects(interrupted.connector.me())
-await assert.rejects(interrupted.connector.backfill(dm, from, to))
-assert.equal((await interrupted.connector.probe(dm)).history, 'none')
-assert.ok(!interrupted.calls.some(call => ['chat.postMessage', 'conversations.history'].includes(call.method)))
-const stale = new InMemoryTestVault()
-stale.setSecret(slackVaultKey, JSON.stringify({ token: tokens.userToken }))
-await assert.rejects(async () => changing.source.connect({ ...changing.context, vault: stale }),
-  error => error.status === 401 && /Reconnect Slack/u.test(error.message) && !error.message.includes(tokens.userToken))
-assert.equal(stale.hasSecret(slackVaultKey), false)
-for (const failed of [
-  () => { throw new Error(tokens.userToken) },
-  () => ({ async call() { return { ok: false, error: tokens.userToken } } }),
-  () => ({ async call() { return { team_id: 'TCHECK', user_id: 'UOWNER', team: tokens.appToken,
-    response_metadata: { scopes: [...slackReadScopes] } } } }),
-]) {
-  const bad = createSlackSource(failed)
-  const vault = new InMemoryTestVault()
-  await assert.rejects(bad.setup.submit(tokens, { vault }), error =>
-    error.status >= 400 && ![tokens.userToken, tokens.appToken].some(secret => String(error).includes(secret)))
-  assert.equal(bad.setup.account(vault), null)
-}
-
-const outgoing = []
-let behavior, history
-const writer = await install({ override(method, args, auth) {
-  if (method === 'chat.postMessage') {
-    outgoing.push(args)
-    const ts = (clock.now().getTime() / 1000).toFixed(6)
-    history = { ts, user: auth.user_id, channel: args.channel, client_msg_id: args.client_msg_id, text: 'Ready &amp; reviewed' }
-    if (behavior === 'timeout') throw new Error(tokens.userToken)
-    if (behavior === 'rate') return { ok: false, error: 'ratelimited' }
-    return { ok: true, channel: args.channel, ts }
+async function verifyDeliveryGuards() {
+  let peer = { id: 'UPEER' }, membership = channels[1]
+  const changing = await install({ override(method, args) {
+    if (method === 'users.info') return { user: peer }
+    if (method === 'conversations.info' && args.channel === 'CREVIEW') return { channel: membership }
+  } })
+  const changingGrant = await grantFor(changing.connector)
+  await changing.connector.streams()
+  assert.equal((await changing.connector.probe(dm)).actions.send, 'user')
+  assert.equal((await changing.connector.probe(group)).actions.send, 'user')
+  // An owner may review an external destination. An automatic reply to the same IDs may not
+  // rely on an earlier internal roster if the source now reports a different workspace.
+  peer = { id: 'UPEER', team_id: 'TOTHER' }
+  await denied(changing.connector.write(dm, send, 'external-auto', changingGrant, [original.author]))
+  membership = { ...channels[1], is_shared: true, is_ext_shared: true }
+  await denied(changing.connector.write(group, send, 'shared-auto', changingGrant, [reply.author, original.author]))
+  for (const flags of [{ is_read_only: true }, { is_member: false }, { is_archived: true }, { team_id: 'TOTHER' }]) {
+    membership = { ...channels[1], ...flags }
+    assert.deepEqual((await changing.connector.probe(group)).actions, {})
+    await denied(changing.connector.write(group, send, 'flags-' + Object.keys(flags)[0], changingGrant))
   }
-  if (method === 'conversations.history' && history) {
-    if (behavior === 'delay') return { messages: [] }
-    return { messages: [history] }
+  for (const flags of [{ is_bot: true }, { deleted: true }, { id: 'UOTHER' }]) {
+    peer = { id: 'UPEER', ...flags }
+    assert.deepEqual((await changing.connector.probe(dm)).actions, {})
+    await denied(changing.connector.write(dm, send, 'peer-' + Object.keys(flags)[0], changingGrant))
   }
-} })
-const { connector } = writer
-assert.equal(connector.ownerDeliveryEnabled, true)
-const grant = await grantFor(connector)
-assert.deepEqual((await connector.probe(dm)).actions, { send: 'user', reply: 'user' })
-assert.deepEqual(await connector.confirmMessages((await connector.me()).owner, [row]), new Set([row.id]))
-assert.equal((await connector.confirmMessages(original.author, [row])).size, 0)
-for (const target of [excluded, original.author, original.id, dm.replace('TCHECK', 'TOTHER'),
-  dm.replace('slack', 'other'), dm.replace('DPEER', '%44PEER'), dm.replace('DPEER', 'UPEER'),
-  ...['CLEFT', 'CARCHIVE', 'CUNKNOWN'].map(id => dm.replace('DPEER', id))]) {
-  await denied(connector.write(target, send, 'invalid-' + target, grant))
-}
-await denied(connector.write(dm, send, 'bad-grant', 'local-v1'))
-await denied(connector.write(dm, send, '', grant))
-for (const invalid of [{ text: ' ' }, { text: 'x'.repeat(4001) }, { mentions: [original.author] },
-  { text: '<!channel>' }, { text: '<@UOTHER>' }, { target: original.id }]) {
-  await denied(connector.write(dm, { ...send, ...invalid }, 'invalid', grant))
-}
-assert.equal((await connector.write(dm, { kind: 'react', emoji: 'wave' }, 'x', grant)).state, 'unsupported')
-assert.equal(outgoing.length, 0)
-const [first, duplicate] = await Promise.all([connector.write(dm, send, 'dup', grant), connector.write(dm, send, 'dup', grant)])
-assert.deepEqual(first, duplicate)
-assert.equal(first.state, 'confirmed')
-assert.deepEqual(first.evidence, { kind: 'read_back', reference: first.receipt, version: history.ts })
-assert.equal(outgoing.length, 1)
-assert.equal(outgoing[0].channel, 'DPEER')
-assert.equal(outgoing[0].text, send.text)
-assert.equal(outgoing[0].mrkdwn, false)
-assert.match(outgoing[0].client_msg_id, /^[0-9a-f-]{36}$/u)
-assert.ok(writer.calls.every(call => call.token === (call.method === 'apps.connections.open' ? 'app' : 'user')))
-await denied(connector.write(group, send, 'dup', grant))
-await denied(connector.write(dm, { ...send, text: 'Changed' }, 'dup', grant))
-await denied(connector.write(dm, send, 'too-fast', grant))
-assert.equal(outgoing.length, 1)
+  assert.ok(!changing.calls.some(call => call.method === 'chat.postMessage'))
+  let disconnect
+  const interrupted = await install({ async override(method) {
+    if (method === 'conversations.info') await disconnect()
+  } })
+  disconnect = () => interrupted.source.setup.disconnect(interrupted.context)
+  const before = await grantFor(interrupted.connector)
+  await denied(interrupted.connector.write(dm, send, 'disconnect', before))
+  assert.equal((await interrupted.connector.status()).link, 'revoked')
+  await assert.rejects(interrupted.connector.me())
+  await assert.rejects(interrupted.connector.backfill(dm, from, to))
+  assert.equal((await interrupted.connector.probe(dm)).history, 'none')
+  assert.ok(!interrupted.calls.some(call => ['chat.postMessage', 'conversations.history'].includes(call.method)))
+  const stale = new InMemoryTestVault()
+  stale.setSecret(slackVaultKey, JSON.stringify({ token: tokens.userToken }))
+  await assert.rejects(async () => changing.source.connect({ ...changing.context, vault: stale }),
+    error => error.status === 401 && /Reconnect Slack/u.test(error.message) && !error.message.includes(tokens.userToken))
+  assert.equal(stale.hasSecret(slackVaultKey), false)
+  for (const failed of [
+    () => { throw new Error(tokens.userToken) },
+    () => ({ async call() { return { ok: false, error: tokens.userToken } } }),
+    () => ({ async call() { return { team_id: 'TCHECK', user_id: 'UOWNER', team: tokens.appToken,
+      response_metadata: { scopes: [...slackReadScopes] } } } }),
+  ]) {
+    const bad = createSlackSource(failed)
+    const vault = new InMemoryTestVault()
+    await assert.rejects(bad.setup.submit(tokens, { vault }), error =>
+      error.status >= 400 && ![tokens.userToken, tokens.appToken].some(secret => String(error).includes(secret)))
+    assert.equal(bad.setup.account(vault), null)
+  }
 
-behavior = 'delay'
-const delayed = await connector.write(group, send, 'later', grant)
-assert.equal(delayed.state, 'unknown')
-assert.equal(delayed.evidence.kind, 'provider_accepted')
-behavior = undefined
-const correct = history
-for (const wrong of [{ user: 'UPEER' }, { text: 'Wrong' }, { channel: 'DPEER' }, { team: 'TWRONG' },
-  { edited: {} }, { bot_id: 'BBOT' }, { ts: message.ts }, { client_msg_id: 'other' }]) {
-  history = { ...correct, ...wrong }
-  assert.equal((await connector.reconcile('later')).state, 'unknown')
-}
-history = correct
-assert.equal((await connector.reconcile('later')).state, 'confirmed')
-assert.equal((await connector.reconcile('missing')).state, 'unknown')
-assert.equal(outgoing.length, 2)
-await clock.advanceBy(1000)
-behavior = 'timeout'
-assert.deepEqual(await connector.write(dm, send, 'timeout', grant), { state: 'unknown' })
-assert.equal((await connector.write(dm, send, 'timeout', grant)).state, 'unknown')
-const timedOut = history
-history = { ...timedOut, ts: message.ts }
-assert.equal((await connector.reconcile('timeout')).state, 'unknown')
-history = timedOut
-assert.equal((await connector.reconcile('timeout')).state, 'confirmed')
-assert.equal(outgoing.length, 3)
-behavior = 'rate'
-await denied(connector.write(group, send, 'rate', grant))
-await denied(connector.reconcile('rate'))
-assert.equal(outgoing.length, 4)
-writer.auth.user_id = 'UOTHER'
-await clock.advanceBy(1000)
-await denied(connector.write(dm, send, 'identity', grant))
-writer.auth.user_id = team.selfId
-writer.auth.response_metadata.scopes = [...slackReadScopes]
-await denied(connector.write(dm, send, 'scopes', grant))
-assert.equal(outgoing.length, 4)
-await writer.source.setup.disconnect(writer.context)
-assert.equal(writer.source.setup.account(writer.context.vault), null)
-await denied(connector.write(dm, send, 'gone', grant))
-await connector.revoke()
-assert.equal((await connector.status()).link, 'revoked')
-assert.equal((await connector.reconcile('dup')).state, 'unknown')
-assert.deepEqual(attempted, [])
-console.log('Slack grant, access, attribution, rate, duplicate prevention and independent read-back passed')
+  const outgoing = []
+  let behavior, history
+  const writer = await install({ override(method, args, auth) {
+    if (method === 'chat.postMessage') {
+      outgoing.push(args)
+      const ts = (clock.now().getTime() / 1000).toFixed(6)
+      history = { ts, user: auth.user_id, channel: args.channel, client_msg_id: args.client_msg_id, text: 'Ready &amp; reviewed' }
+      if (behavior === 'timeout') throw new Error(tokens.userToken)
+      if (behavior === 'rate') return { ok: false, error: 'ratelimited' }
+      return { ok: true, channel: args.channel, ts }
+    }
+    if (method === 'conversations.history' && history) {
+      if (behavior === 'delay') return { messages: [] }
+      return { messages: [history] }
+    }
+  } })
+  const { connector } = writer
+  assert.equal(connector.ownerDeliveryEnabled, true)
+  const grant = await grantFor(connector)
+  assert.deepEqual((await connector.probe(dm)).actions, { send: 'user', reply: 'user' })
+  assert.deepEqual(await connector.confirmMessages((await connector.me()).owner, [row]), new Set([row.id]))
+  assert.equal((await connector.confirmMessages(original.author, [row])).size, 0)
+  for (const target of [excluded, original.author, original.id, dm.replace('TCHECK', 'TOTHER'),
+    dm.replace('slack', 'other'), dm.replace('DPEER', '%44PEER'), dm.replace('DPEER', 'UPEER'),
+    ...['CLEFT', 'CARCHIVE', 'CUNKNOWN'].map(id => dm.replace('DPEER', id))]) {
+    await denied(connector.write(target, send, 'invalid-' + target, grant))
+  }
+  await denied(connector.write(dm, send, 'bad-grant', 'local-v1'))
+  await denied(connector.write(dm, send, '', grant))
+  for (const invalid of [{ text: ' ' }, { text: 'x'.repeat(4001) }, { mentions: [original.author] },
+    { text: '<!channel>' }, { text: '<@UOTHER>' }, { target: original.id }]) {
+    await denied(connector.write(dm, { ...send, ...invalid }, 'invalid', grant))
+  }
+  assert.equal((await connector.write(dm, { kind: 'react', emoji: 'wave' }, 'x', grant)).state, 'unsupported')
+  assert.equal(outgoing.length, 0)
+  const [first, duplicate] = await Promise.all([connector.write(dm, send, 'dup', grant), connector.write(dm, send, 'dup', grant)])
+  assert.deepEqual(first, duplicate)
+  assert.equal(first.state, 'confirmed')
+  assert.deepEqual(first.evidence, { kind: 'read_back', reference: first.receipt, version: history.ts })
+  assert.equal(outgoing.length, 1)
+  assert.equal(outgoing[0].channel, 'DPEER')
+  assert.equal(outgoing[0].text, send.text)
+  assert.equal(outgoing[0].mrkdwn, false)
+  assert.match(outgoing[0].client_msg_id, /^[0-9a-f-]{36}$/u)
+  assert.ok(writer.calls.every(call => call.token === (call.method === 'apps.connections.open' ? 'app' : 'user')))
+  await denied(connector.write(group, send, 'dup', grant))
+  await denied(connector.write(dm, { ...send, text: 'Changed' }, 'dup', grant))
+  await denied(connector.write(dm, send, 'too-fast', grant))
+  assert.equal(outgoing.length, 1)
 
-const { createFixtureSlackSource, deliveries, injectSlackMessage } = await import('./slack-fixture.mjs')
+  behavior = 'delay'
+  const delayed = await connector.write(group, send, 'later', grant)
+  assert.equal(delayed.state, 'unknown')
+  assert.equal(delayed.evidence.kind, 'provider_accepted')
+  behavior = undefined
+  const correct = history
+  for (const wrong of [{ user: 'UPEER' }, { text: 'Wrong' }, { channel: 'DPEER' }, { team: 'TWRONG' },
+    { edited: {} }, { bot_id: 'BBOT' }, { ts: message.ts }, { client_msg_id: 'other' }]) {
+    history = { ...correct, ...wrong }
+    assert.equal((await connector.reconcile('later')).state, 'unknown')
+  }
+  history = correct
+  assert.equal((await connector.reconcile('later')).state, 'confirmed')
+  assert.equal((await connector.reconcile('missing')).state, 'unknown')
+  assert.equal(outgoing.length, 2)
+  await clock.advanceBy(1000)
+  behavior = 'timeout'
+  assert.deepEqual(await connector.write(dm, send, 'timeout', grant), { state: 'unknown' })
+  assert.equal((await connector.write(dm, send, 'timeout', grant)).state, 'unknown')
+  const timedOut = history
+  history = { ...timedOut, ts: message.ts }
+  assert.equal((await connector.reconcile('timeout')).state, 'unknown')
+  history = timedOut
+  assert.equal((await connector.reconcile('timeout')).state, 'confirmed')
+  assert.equal(outgoing.length, 3)
+  behavior = 'rate'
+  await denied(connector.write(group, send, 'rate', grant))
+  await denied(connector.reconcile('rate'))
+  assert.equal(outgoing.length, 4)
+  writer.auth.user_id = 'UOTHER'
+  await clock.advanceBy(1000)
+  await denied(connector.write(dm, send, 'identity', grant))
+  writer.auth.user_id = team.selfId
+  writer.auth.response_metadata.scopes = [...slackReadScopes]
+  await denied(connector.write(dm, send, 'scopes', grant))
+  assert.equal(outgoing.length, 4)
+  await writer.source.setup.disconnect(writer.context)
+  assert.equal(writer.source.setup.account(writer.context.vault), null)
+  await denied(connector.write(dm, send, 'gone', grant))
+  await connector.revoke()
+  assert.equal((await connector.status()).link, 'revoked')
+  assert.equal((await connector.reconcile('dup')).state, 'unknown')
+  assert.deepEqual(attempted, [])
+  console.log('Slack grant, access, attribution, rate, duplicate prevention and independent read-back passed')
+}
+
+await verifyDeliveryGuards()
+
+const { createFixtureSlackSource, deliveries, injectSlackMessage } = (await import('./slack-fixture.mjs')).createSlackFixture()
 const fixture = createFixtureSlackSource()
 const state = { owner, clock, live: false, writeEnabled: true, vault: new InMemoryTestVault() }
 const connected = await fixture.setup.submit({}, state)

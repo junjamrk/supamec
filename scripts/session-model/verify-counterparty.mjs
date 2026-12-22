@@ -8,13 +8,13 @@ import { buildDeskSnapshot } from '../../clients/supamec-web/public/data/desk-mo
 import { indexSessions } from '../../clients/supamec-web/public/data/session-model.js'
 import { localState } from '../../clients/supamec-web/public/data/local-state.js'
 
-const storage = new Map()
-globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
 const participant = id => 'ref:slack/TDEMO/participant/' + id
 const dm = 'ref:slack/TDEMO/conversation/DSUQING'
 const channel = 'ref:slack/TDEMO/conversation/CLAUNCH'
 
 await withDemo(['--verify-sources', '--chat-triage'], async ({ api, command }) => {
+  const storage = new Map()
+  globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
   await api('sources/slack.user/install', 'POST', {})
   await until(async () => (await api('sessions')).sessions.some(s => s.source?.id === 'slack' && s.kind === 'group'), 'Slack sessions')
   await sleep(1000)

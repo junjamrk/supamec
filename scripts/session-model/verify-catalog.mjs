@@ -15,7 +15,6 @@ const ids = ['build-watch', 'ci-triage', 'ci-repair', 'commitment-audit']
 const protocol = 'supamec.events.v1'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const hex = /^[a-f0-9]{64}$/
-let stage = 'demo startup'
 
 // Only fixed check labels and HTTP status codes may reach the terminal.
 class Failure extends Error {}
@@ -31,7 +30,7 @@ function localPath(root, path) {
   return path
 }
 
-async function withDemo(run) {
+async function withDemo(host, run) {
   check(process.platform === 'darwin', 'requires macOS sandbox-exec')
   process.umask(0o077)
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'vc-')))
@@ -78,8 +77,8 @@ async function withDemo(run) {
         check(response.statusCode === status, 'unexpected HTTP ' + response.statusCode)
         return JSON.parse(data)
       }
-      await run({ db, request, stateDir })
-      stage = 'demo shutdown'
+      await run(Object.assign(host, { db, request, stateDir }))
+      host.stage = 'demo shutdown'
     } finally {
       db.close()
     }
@@ -94,7 +93,7 @@ async function withDemo(run) {
     rmSync(root, { recursive: true, force: true })
   }
   check(code === 0, 'demo did not stop cleanly')
-  stage = 'macOS sandbox-exec results'
+  host.stage = 'macOS sandbox-exec results'
   same(arithmetic, [
     { operator: '-', code: 0, stdout: '[["number",5],["number",-9]]' },
     { operator: '*', code: 0, stdout: '[["number",36],["number",-14]]' },
@@ -103,8 +102,9 @@ async function withDemo(run) {
   console.log('sandbox-exec verified. Subtraction returned [5,-9], multiplication [36,-14] and addition [13,5].')
 }
 
-async function install(request, id) {
-  stage = id + ' install'
+async function install(host, id) {
+  const { request } = host
+  host.stage = id + ' install'
   const market = await request('apps')
   const offered = market.items.find(app => app.id === id)
   check(offered && !offered.installed && hex.test(offered.digest), 'expected a fresh bundled app')
@@ -114,15 +114,16 @@ async function install(request, id) {
   const app = installed.items.find(item => item.id === id)
   check(app.installed && app.enabled && app.active && app.installedDigest === offered.digest &&
     app.digest === offered.digest && app.version === offered.version, 'installation did not activate the approved digest')
-  stage = id + ' producer'
+  host.stage = id + ' producer'
   const grant = await request('apps/' + id + '/producer', approval)
   check(!grant.revoked && grant.id === id && grant.digest === app.digest && hex.test(grant.token), 'producer grant')
   const events = 'app-events/' + id + '/'
   return { app, publish: (action, body, status) => request(events + action, { protocol, ...body }, grant.token, status) }
 }
 
-async function appSessions(request, apps) {
-  stage = 'app sessions'
+async function appSessions(host, apps) {
+  const { request } = host
+  host.stage = 'app sessions'
   const { sessions } = await request('sessions')
   const visible = sessions.filter(s => s.kind === 'app' && ids.includes(s.packId))
   same(visible.map(s => s.packId).sort(), apps.map(a => a.id).sort(), 'one session per active app')
@@ -165,13 +166,13 @@ function results(db, app, eventId, signal, status, expected) {
 
 async function observe(host, entry, signal, status, expected) {
   const { app, publish } = entry
-  stage = app.id + ' publish'
+  host.stage = app.id + ' publish'
   const { subject, revision } = signal
   const receipt = await publish('publish', { signal })
   const { eventId } = receipt
   check(receipt.persisted && receipt.protocol === protocol && receipt.digest === app.digest &&
     receipt.version === app.version && eventId, 'publish receipt')
-  stage = app.id + ' trigger'
+  host.stage = app.id + ' trigger'
   const deadline = Date.now() + 15_000
   for (;;) {
     const current = await publish('receipt', { subject, revision })
@@ -191,7 +192,7 @@ async function observe(host, entry, signal, status, expected) {
     check(Date.now() < deadline, 'trigger timed out')
     await wait(50)
   }
-  stage = app.id + ' results'
+  host.stage = app.id + ' results'
   const observed = results(host.db, app, eventId, signal, status, expected)
   const activity = await host.request('apps/' + app.id + '/activity')
   const item = activity.items.find(i => i.id === eventId)
@@ -216,7 +217,7 @@ function signal(subject, revision, fields, ago = 0) {
 
 async function feedback(host, entry, input, eventId, reference, version, expectedDecision) {
   const { app, publish } = entry
-  stage = app.id + ' evidence'
+  host.stage = app.id + ' evidence'
   const receipt = await publish('receipt', { subject: input.subject, revision: input.revision })
   check(receipt.eventId === eventId && receipt.status === 'verified' &&
     receipt.evidenceId === sha(JSON.stringify([eventId, reference, version])), 'evidence receipt')
@@ -267,7 +268,7 @@ async function advisory(host, watch, triage) {
 
 async function workflow(host, entry, { category, data, agents, extension, expected, decision }) {
   const { app } = entry
-  stage = app.id + ' local input'
+  host.stage = app.id + ' local input'
   check(app.localExecutionAvailable && app.workflow?.capability === app.id, 'demo must enable the local workflow fixture')
   const dir = localPath(host.stateDir, app.localInputDir)
   const subject = app.id
@@ -276,7 +277,7 @@ async function workflow(host, entry, { category, data, agents, extension, expect
   writeFileSync(file, original, { flag: 'wx', mode: 0o600 })
   const input = signal(subject, sha(original), { category })
   const { eventId } = await observe(host, entry, input, 'verified', agents)
-  stage = app.id + ' published copy'
+  host.stage = app.id + ' published copy'
   const reference = subject + '.' + input.revision + '.verified.' + extension
   const copy = localPath(dir, join(dir, reference))
   check(lstatSync(copy).isFile() && lstatSync(file).isFile() && readFileSync(file, 'utf8') === original,
@@ -289,11 +290,11 @@ async function workflow(host, entry, { category, data, agents, extension, expect
 
 async function verify(host) {
   const { db, request } = host
-  await appSessions(request, [])
+  await appSessions(host, [])
   const entries = []
-  for (const id of ids) entries.push(await install(request, id))
+  for (const id of ids) entries.push(await install(host, id))
   const apps = entries.map(e => e.app)
-  const before = await appSessions(request, apps)
+  const before = await appSessions(host, apps)
   console.log('Installed all four bundled apps through Web. Four app sessions are visible.')
   const [watch, triage, repair, audit] = entries
   await advisory(host, watch, triage)
@@ -318,8 +319,8 @@ async function verify(host) {
     extension: 'mjs', decision: 'review', expected: 'export default (a, b) => a + b\n',
   })
 
-  same(await appSessions(request, apps), before, 'app sessions changed with each run')
-  stage = 'delivery totals'
+  same(await appSessions(host, apps), before, 'app sessions changed with each run')
+  host.stage = 'delivery totals'
   const counts = db.prepare(`
     WITH observed AS (SELECT event_id FROM app_observations WHERE grant_version IN (?,?,?,?))
     SELECT (SELECT count(*) FROM observed) observations,
@@ -328,7 +329,7 @@ async function verify(host) {
   `).get(...apps.map(app => app.digest))
   check(counts.observations === 5 && counts.delegations === 7 && counts.runs === 7, 'missing or duplicate deliveries')
   for (const { app, publish } of entries) {
-    stage = app.id + ' disable'
+    host.stage = app.id + ' disable'
     const market = await request('apps/' + app.id + '/disable', { digest: app.digest })
     const disabled = market.items.find(item => item.id === app.id)
     check(disabled.installed && !disabled.enabled && !disabled.active && !disabled.producerEnabled, 'disabled app')
@@ -338,15 +339,20 @@ async function verify(host) {
     `).get(app.digest)
     await publish('receipt', { subject, revision }, 403)
   }
-  await appSessions(request, [])
+  await appSessions(host, [])
 }
 
-try {
-  await withDemo(verify)
-  console.log('PASS. Five observations, seven runs, four retired apps and no active producer grants.')
-} catch (error) {
-  const location = error.stack?.match(/verify-catalog\.mjs:(\d+)/)?.[1]
-  const reason = error instanceof Failure ? error.message : 'check failed'
-  console.error('FAIL at ' + stage + ' (line ' + (location ?? '?') + ') ' + reason)
-  process.exitCode = 1
+async function verifyCatalog() {
+  const host = { stage: 'demo startup' }
+  try {
+    await withDemo(host, verify)
+    console.log('PASS. Five observations, seven runs, four retired apps and no active producer grants.')
+  } catch (error) {
+    const location = error.stack?.match(/verify-catalog\.mjs:(\d+)/)?.[1]
+    const reason = error instanceof Failure ? error.message : 'check failed'
+    console.error('FAIL at ' + host.stage + ' (line ' + (location ?? '?') + ') ' + reason)
+    process.exitCode = 1
+  }
 }
+
+await verifyCatalog()

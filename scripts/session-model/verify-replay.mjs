@@ -19,79 +19,85 @@ import { runSkillPromotionGate } from '../../core/learning/skill-gate.ts'
 
 const state = mkdtempDisposableSync(join(tmpdir(), 'verify-replay-'))
 const database = join(state.path, 'replay.sqlite')
-let store = new Store(database)
-let db = store.rawDb
-const owner = 'replay-check'
-let time = 1_800_000_000_000
-const nowMs = () => time++
-let evolution, learning, replay
-const home = join(state.path, 'home')
-const files = new SkillPublisher({ home, stateDir: join(state.path, 'state') })
-const sharedPath = name => join(home, '.agents', 'skills', name, 'SKILL.md')
-const installed = new Map()
-let reloads = 0
-let failPublish = false
-let changeRevision = false
-let failRollback = false
-const skillPublisher = {
-  publish({ name, markdown, revision, source }) {
-    assert.equal(source, 'learned')
-    assert.equal(installed.has(name), false)
-    if (failPublish) throw new Error('publisher unavailable')
-    const published = files.publish({ name, markdown, revision: changeRevision ? 'stored-' + revision : revision, source })
-    assert.equal(published.path, sharedPath(name))
-    assert.equal(readFileSync(published.path, 'utf8'), markdown)
-    installed.set(name, { ...published, markdown })
-    return published
-  },
-  rollback(name, revision, beforeRemoval) {
-    assert.equal(installed.get(name)?.revision, revision)
-    if (failRollback) throw new Error('rollback unavailable')
-    files.rollback(name, revision, beforeRemoval)
-    assert.equal(existsSync(sharedPath(name)), false)
-    installed.delete(name)
-  },
-}
-function connect(skillEpisodeRunner = runRecordedSkillEpisode) {
-  evolution = new EvolutionService({ db, owner, nowMs, skillEpisodeRunner, skillLoader: { reload() { reloads++ } } })
-  store.context.services.evolutionService = evolution
-  learning = new LearningService({ db, nowMs })
-  replay = new ReplayCoordinator({ db, owner, learning, evolution, skillPublisher, nowMs })
-}
-connect()
-const scope = scopeKey => ({ owner, scopeKey })
-const input = (category = 'format') => ({ features: { category }, allowed: ['direct', 'review'], fallback: 'review' })
-function record(key, index, expectedDecision = 'direct', category = 'format', verifierId = 'host-readback', taskId = 'job-' + index) {
-  const task = { ...key, batchId: evolution.decisions.currentBatch(key) ?? 'batch-' + index, taskId }
-  const { decision } = evolution.decisions.decide({ ...task, ...input(category) })
-  evolution.decisions.feedback({
-    ...task, executorId: 'local-worker', verifierId,
-    evidence: { kind: 'independent_read_back', taskId: task.taskId, reference: 'result-' + index,
-      version: 'version-' + index, expectedDecision, actualDecision: decision, passed: decision === expectedDecision },
-  })
-}
-async function post(resource, suffix, body) {
-  const req = Readable.from([JSON.stringify(body)])
-  req.headers = { 'content-type': 'application/json' }
-  req.method = 'POST'
-  const response = {}
-  const res = {
-    writeHead(status) { response.status = status },
-    end(data) { response.body = JSON.parse(data) },
+
+async function verifyReplay() {
+  let store = new Store(database)
+  let db = store.rawDb
+  const owner = 'replay-check'
+  let time = 1_800_000_000_000
+  const nowMs = () => time++
+  let evolution, learning, replay
+  const home = join(state.path, 'home')
+  const files = new SkillPublisher({ home, stateDir: join(state.path, 'state') })
+  const sharedPath = name => join(home, '.agents', 'skills', name, 'SKILL.md')
+  const installed = new Map()
+  let reloads = 0
+  let failPublish = false
+  let changeRevision = false
+  let failRollback = false
+  const skillPublisher = {
+    publish({ name, markdown, revision, source }) {
+      assert.equal(source, 'learned')
+      assert.equal(installed.has(name), false)
+      if (failPublish) throw new Error('publisher unavailable')
+      const published = files.publish({ name, markdown, revision: changeRevision ? 'stored-' + revision : revision, source })
+      assert.equal(published.path, sharedPath(name))
+      assert.equal(readFileSync(published.path, 'utf8'), markdown)
+      installed.set(name, { ...published, markdown })
+      return published
+    },
+    rollback(name, revision, beforeRemoval) {
+      assert.equal(installed.get(name)?.revision, revision)
+      if (failRollback) throw new Error('rollback unavailable')
+      files.rollback(name, revision, beforeRemoval)
+      assert.equal(existsSync(sharedPath(name)), false)
+      installed.delete(name)
+    },
   }
-  const handled = await handleProposalsAndLearningsRoutes(resource, {
-    req, res, owner, nowMs: nowMs(), path: ['', 'api', resource, ...suffix],
-    auth: { isOwnerToken: true, owner }, deps: { store, policyGate: store.context.services.policyGate, evolutionService: evolution },
+  function connect(skillEpisodeRunner = runRecordedSkillEpisode) {
+    evolution = new EvolutionService({ db, owner, nowMs, skillEpisodeRunner, skillLoader: { reload() { reloads++ } } })
+    store.context.services.evolutionService = evolution
+    learning = new LearningService({ db, nowMs })
+    replay = new ReplayCoordinator({ db, owner, learning, evolution, skillPublisher, nowMs })
+  }
+  connect()
+  const scope = scopeKey => ({ owner, scopeKey })
+  const input = (category = 'format') => ({ features: { category }, allowed: ['direct', 'review'], fallback: 'review' })
+  function record(key, index, expectedDecision = 'direct', category = 'format', verifierId = 'host-readback', taskId = 'job-' + index) {
+    const task = { ...key, batchId: evolution.decisions.currentBatch(key) ?? 'batch-' + index, taskId }
+    const { decision } = evolution.decisions.decide({ ...task, ...input(category) })
+    evolution.decisions.feedback({
+      ...task, executorId: 'local-worker', verifierId,
+      evidence: { kind: 'independent_read_back', taskId: task.taskId, reference: 'result-' + index,
+        version: 'version-' + index, expectedDecision, actualDecision: decision, passed: decision === expectedDecision },
+    })
+  }
+  async function post(resource, suffix, body) {
+    const req = Readable.from([JSON.stringify(body)])
+    req.headers = { 'content-type': 'application/json' }
+    req.method = 'POST'
+    const response = {}
+    const res = {
+      writeHead(status) { response.status = status },
+      end(data) { response.body = JSON.parse(data) },
+    }
+    const handled = await handleProposalsAndLearningsRoutes(resource, {
+      req, res, owner, nowMs: nowMs(), path: ['', 'api', resource, ...suffix],
+      auth: { isOwnerToken: true, owner }, deps: { store, policyGate: store.context.services.policyGate, evolutionService: evolution },
+    })
+    assert.equal(handled, true)
+    return response
+  }
+
+  function fill(key, n, start = 0) {
+    for (let i = start; i < start + n; i++) record(key, i)
+  }
+  using cleanup = new DisposableStack()
+  cleanup.defer(() => {
+    store.close()
+    state.remove()
   })
-  assert.equal(handled, true)
-  return response
-}
 
-function fill(key, n, start = 0) {
-  for (let i = start; i < start + n; i++) record(key, i)
-}
-
-try {
   const key = scope('app.replay.machine')
   fill(key, 12)
   record(key, 12, 'review', 'security')
@@ -572,7 +578,6 @@ try {
   assert.equal(installed.size, 0)
   assert.equal(learning.ledger.activeEntryCount(owner), 0)
   console.log('Without a runner nothing published. Restoring replay installed only the verified content, retaining the closed draft without using its content.')
-} finally {
-  store.close()
-  state.remove()
 }
+
+await verifyReplay()

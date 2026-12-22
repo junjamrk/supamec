@@ -1,3 +1,4 @@
+import { immutableMap } from '../../core/sdk/collections.ts'
 import { PeopleIndex } from './people-index.ts'
 import { scenarioManifestSchema, type ScenarioPack } from '../../core/sdk/index.ts'
 
@@ -16,6 +17,10 @@ const manifest = scenarioManifestSchema.parse({
 })
 
 export const workPack: ScenarioPack = {
+  archivePlatforms: immutableMap<string, string>([
+    ['feishu', 'Feishu'], ['slack', 'Slack'], ['telegram', 'Telegram'],
+    ['dingtalk', 'DingTalk'], ['wechat', 'WeChat'], ['wecom', 'WeCom'],
+  ]),
   createPeopleDirectory: host => new PeopleIndex(host),
   id: manifest.id, displayName: manifest.name, version: manifest.version, description: manifest.description, manifest,
 }

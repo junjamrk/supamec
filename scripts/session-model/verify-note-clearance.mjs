@@ -85,7 +85,7 @@ function brainFor(store) {
 }
 
 // 2. The Chief: a routine turn reads the private brain and tries to keep it as a note; later turns are inbound or on a third-party model.
-{
+async function verifyChiefClearance() {
   const store = new Store(':memory:')
   const router = brainFor(store)
   const brain = router.dualBrain
@@ -151,3 +151,5 @@ function brainFor(store) {
   assert.equal(store.rawDb.prepare('SELECT COUNT(*) n FROM review_learnings').get().n, 0)
   console.log('PASS an inbound Chief turn at normal still keeps a plain note that its next turn reads, and nothing waits on the owner')
 }
+
+await verifyChiefClearance()

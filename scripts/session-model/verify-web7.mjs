@@ -74,6 +74,7 @@ const reads = {
 }
 const writes = []
 const core = {
+  scopedRoutines: routines,
   async get(path) {
     if (!Object.hasOwn(reads, path)) throw Error('Unavailable')
     return reads[path]
@@ -153,7 +154,6 @@ assert.equal(writes.length, 0)
 console.log('PASS  exact plan payloads, destinations, lifecycle, run responses and local-only writes')
 
 // Keep the browser boundary small. The production controllers render into these hosts.
-let click, sheet, replies, form, status, alert, refreshed = 0
 globalThis.FormData = class extends Map {
   constructor(form) { super(Object.entries(form.values ?? {})) }
 }
@@ -163,21 +163,21 @@ const stage = {
 }
 const panel = {
   querySelector() { return null },
-  insertBefore(node) { replies = node.innerHTML },
+  insertBefore(node) { panel.replies = node.innerHTML },
 }
 globalThis.document = {
   getElementById: () => null,
-  addEventListener(name, fn) { if (name === 'click') click = fn },
+  addEventListener(name, fn) { if (name === 'click') document.click = fn },
   body: { appendChild(node) {
-    if (sheet) sheet.isConnected = false
-    sheet = node
-    sheet.isConnected = true
+    if (document.sheet) document.sheet.isConnected = false
+    document.sheet = node
+    document.sheet.isConnected = true
   }, append() {} },
   createElement(tag) {
     if (tag === 'dialog') {
-      status = { append(...nodes) { this.open = nodes.at(-1) } }
-      alert = {}
-      form = {
+      const status = { append(...nodes) { this.open = nodes.at(-1) } }
+      const alert = {}
+      const form = {
         elements: {
           frequency: { value: 'weekdays' }, time: { parentElement: {} }, scheduleExpr: { parentElement: {} },
           session: { checked: true }, briefing: { checked: true }, chat: { value: '' },
@@ -188,6 +188,7 @@ globalThis.document = {
           return { focus() {} }
         },
       }
+      Object.assign(document, { form, status, alert })
       return {
         setAttribute() {}, addEventListener() {}, dataset: {}, showModal() { this.open = true }, close() { this.open = false },
         querySelector(selector) { return selector === 'form' ? form : { addEventListener() {} } },
@@ -196,21 +197,20 @@ globalThis.document = {
     return { dataset: {}, setAttribute() {}, remove() {}, querySelector() { return {} } }
   },
 }
-const ui = { data: local, route: 'chief' }
+const ui = { data: local, route: 'chief', refreshed: 0 }
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const requests = []
-let scopedRoutines = routines
 const workspace = createWorkspace({
   ui, esc, $: id => id === 'stage-body' ? stage : id === 'stage-header' ? {} : null,
   apiPost: (path, body) => runDeskAction(core, ui.data, path, body),
-  async refresh() { refreshed++ },
+  async refresh() { ui.refreshed++ },
   renderAll() { if (ui.route === 'briefings') workspace.renderPage() },
   assistantDisplayName: () => 'Mec', renderLivingAssistantAvatar: () => '<canvas></canvas>', drawLivingMecCanvases() {},
   apiGet(path) {
     requests.push(path)
     if (path.startsWith('/core/routines?by=')) {
       const by = decodeURIComponent(path.split('=')[1])
-      return Promise.resolve({ items: scopedRoutines.filter(r => r.agentSpecId === by) })
+      return Promise.resolve({ items: core.scopedRoutines.filter(r => r.agentSpecId === by) })
     }
     const row = rows.find(s => '/core/sessions/' + encodeURIComponent(s.id) === path)
     return Promise.resolve({ session: row, results: [{ ...entry, sessionId: row.id, text: 'Session detail ' + row.id }] })
@@ -218,10 +218,10 @@ const workspace = createWorkspace({
   rtCtrl: { openRuntimePanel(id) { ui.route = 'runtime:' + id } },
 })
 function press(dataset) {
-  click({ target: { closest() { return { dataset } } } })
+  document.click({ target: { closest() { return { dataset } } } })
 }
 function command(routine) {
-  form.onclick({ target: { closest() { return { dataset: { routine } } } } })
+  document.form.onclick({ target: { closest() { return { dataset: { routine } } } } })
 }
 assert.match(workspace.automations(), /Daily &lt;check&gt;/)
 assert.match(workspace.automations(), /chief-brief/)
@@ -229,64 +229,64 @@ assert.ok(workspace.automations().indexOf('chief-brief') < workspace.automations
 assert.match(workspace.automations(), /pack-check/)
 await workspace.openSetup(agent)
 assert.equal(requests.at(-1), '/core/routines?by=' + agent)
-assert.match(sheet.innerHTML, /data-auto-by="spec.alpha"/)
-assert.match(sheet.innerHTML, /Daily &lt;check&gt;/)
-assert.doesNotMatch(sheet.innerHTML, /pack-check|chief-brief/)
+assert.match(document.sheet.innerHTML, /data-auto-by="spec.alpha"/)
+assert.match(document.sheet.innerHTML, /Daily &lt;check&gt;/)
+assert.doesNotMatch(document.sheet.innerHTML, /pack-check|chief-brief/)
 press({ sxAuto: '', autoBy: agent })
-assert.match(form.innerHTML, /value="spec.alpha" selected/)
-for (const name of ['session', 'briefing', 'silentWhenIdle']) assert.ok(form.innerHTML.includes('name="' + name + '" checked'))
-const select = name => form.innerHTML.split('name="' + name + '"')[1].split('</select>')[0]
+assert.match(document.form.innerHTML, /value="spec.alpha" selected/)
+for (const name of ['session', 'briefing', 'silentWhenIdle']) assert.ok(document.form.innerHTML.includes('name="' + name + '" checked'))
+const select = name => document.form.innerHTML.split('name="' + name + '"')[1].split('</select>')[0]
 assert.ok(select('runsIn').includes(mine.id) && select('runsIn').includes(tree.id))
 assert.ok(!select('runsIn').includes(theirs.id) && !select('runsIn').includes(home.id))
 assert.ok(select('chat').includes(person.id) && select('chat').includes(team.id) && !select('chat').includes(mine.id))
-form.values = values
-form.onsubmit({ preventDefault() {} })
-form.onsubmit({ preventDefault() {} })
+document.form.values = values
+document.form.onsubmit({ preventDefault() {} })
+document.form.onsubmit({ preventDefault() {} })
 await setImmediate()
-assert.equal(refreshed, 1)
+assert.equal(ui.refreshed, 1)
 assert.deepEqual(writes.splice(0), [['POST', '/api/routines', created, undefined]])
 await workspace.openSetup(chief)
 assert.equal(requests.at(-1), '/core/routines?by=' + chief)
-assert.match(sheet.innerHTML, /chief-brief/)
-assert.doesNotMatch(sheet.innerHTML, /Daily &lt;check&gt;|pack-check/)
+assert.match(document.sheet.innerHTML, /chief-brief/)
+assert.doesNotMatch(document.sheet.innerHTML, /Daily &lt;check&gt;|pack-check/)
 press({ sxAuto: routineId })
-assert.match(form.innerHTML, /data-routine="confirm"/)
+assert.match(document.form.innerHTML, /data-routine="confirm"/)
 command('confirm')
 assert.equal(writes.length, 0)
-assert.match(form.innerHTML, /data-routine="delete"/)
+assert.match(document.form.innerHTML, /data-routine="delete"/)
 command('view')
 command('edit')
-assert.match(form.innerHTML, /Check the queue/)
-assert.match(form.innerHTML, /value="08:15"/)
-assert.match(form.innerHTML, /value="Asia\/Singapore"/)
+assert.match(document.form.innerHTML, /Check the queue/)
+assert.match(document.form.innerHTML, /value="08:15"/)
+assert.match(document.form.innerHTML, /value="Asia\/Singapore"/)
 press({ sxAuto: routineId })
 core.runResponse = { routine, triggered_at: 4500, result: { state: 'failed', result: 'bad response' } }
 command('run')
 await setImmediate()
-assert.equal(status.textContent, '')
-assert.equal(alert.textContent, t('auto_run_unconfirmed'))
-assert.equal(refreshed, 1)
+assert.equal(document.status.textContent, '')
+assert.equal(document.alert.textContent, t('auto_run_unconfirmed'))
+assert.equal(ui.refreshed, 1)
 core.runResponse.result = { state: 'idle', result: '' }
 command('run')
 await setImmediate()
-assert.equal(status.textContent, t('auto_idle'))
-assert.equal(status.open, undefined)
+assert.equal(document.status.textContent, t('auto_idle'))
+assert.equal(document.status.open, undefined)
 core.runResponse.result = { state: 'completed', result: 'Queue <ready>' }
 command('run')
 await setImmediate()
-assert.equal(status.textContent, 'Queue <ready>')
-assert.equal(status.open.textContent, t('session_open'))
-status.open.onclick()
+assert.equal(document.status.textContent, 'Queue <ready>')
+assert.equal(document.status.open.textContent, t('session_open'))
+document.status.open.onclick()
 assert.equal(ui.route, 'runtime:' + agent)
-assert.equal(refreshed, 3)
+assert.equal(ui.refreshed, 3)
 assert.equal(writes.splice(0).length, 3)
 press({ sxAuto: builtin.routineId })
-assert.doesNotMatch(form.innerHTML, /data-routine="confirm"/)
-assert.match(form.innerHTML, /data-routine="edit"/)
+assert.doesNotMatch(document.form.innerHTML, /data-routine="confirm"/)
+assert.match(document.form.innerHTML, /data-routine="edit"/)
 ui.data = remote
 assert.doesNotMatch(workspace.automations(), /data-sx-auto=""/)
 press({ sxAuto: routineId })
-assert.doesNotMatch(form.innerHTML, /data-routine=/)
+assert.doesNotMatch(document.form.innerHTML, /data-routine=/)
 ui.data = local
 const lead = workspace.chiefBriefing()
 assert.match(lead, /New briefing/)
@@ -308,15 +308,15 @@ assert.doesNotMatch(stage.innerHTML, /Pending only|Assistant only|Undelivered/)
 press({ sxSession: mine.id })
 assert.equal(ui.route, 'runtime:' + agent)
 workspace.assistantResults()
-assert.match(replies, /Queue &lt;ready&gt;/)
-assert.match(replies, /Assistant only/)
-assert.doesNotMatch(replies, /Other assistant|Pending only|Undelivered/)
+assert.match(panel.replies, /Queue &lt;ready&gt;/)
+assert.match(panel.replies, /Assistant only/)
+assert.doesNotMatch(panel.replies, /Other assistant|Pending only|Undelivered/)
 press({ sxSession: theirs.id })
 workspace.assistantResults()
 await setImmediate()
 assert.equal(requests.at(-1), '/core/sessions/' + encodeURIComponent(theirs.id))
-assert.ok(replies.includes('Session detail ' + theirs.id) && !replies.includes('Session detail ' + mine.id))
-scopedRoutines = [builtin, pack, { ...routine, updatedAt: 10001 }]
+assert.ok(panel.replies.includes('Session detail ' + theirs.id) && !panel.replies.includes('Session detail ' + mine.id))
+core.scopedRoutines = [builtin, pack, { ...routine, updatedAt: 10001 }]
 await workspace.openSetup(agent)
-assert.equal(refreshed, 4)
+assert.equal(ui.refreshed, 4)
 console.log('PASS  scoped setup, editor defaults, run feedback, history, assistant detail and stale selection')

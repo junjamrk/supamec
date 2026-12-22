@@ -11,42 +11,41 @@ import { createWorkspace } from '../../clients/supamec-web/public/workspace-ui.j
 
 // Evaluate function declarations only. No app startup, browser, or outbound actions.
 const app = readFileSync(new URL('../../clients/supamec-web/public/app.js', import.meta.url), 'utf8')
-const fields = { 'stage-header': {}, 'stage-body': {}, 'pa-input': {}, 'pa-send': {} }
-const clicks = []
-const ui = { route: 'chief', queueMode: 'leverage' }
-const document = {
-  getElementById: id => fields[id], querySelectorAll: () => [], querySelector: () => ({}),
-  addEventListener(type, fn) { if (type === 'click') clicks.push(fn) },
-}
-const scope = { ui, document, $: document.getElementById, isEn, t, chiefSetupId, cliIconHtml, setupButton, rankPending,
-  outboundRequest, pauseChanging: false, mecSheetImage: null, chiefRequest: null, draftEdits: new Map(), rewrites: new Map() }
-runInNewContext(app.match(/^function \w+\(.*?^\}/gms).join('\n'), scope)
-globalThis.document = document
-try {
-  scope.workspace = createWorkspace({ ...scope, renderAll() {} })
-} finally {
-  delete globalThis.document
-}
-
-function render() {
-  ui.route = 'chief'
-  scope.renderChiefStage()
-  return fields['stage-body'].innerHTML
-}
-
-function links(html, heading) {
-  const group = html.match(/<section\b[^>]*>.*?<\/section>/gs)?.find(section => section.includes('>' + heading + '<'))
-  const buttons = (group ?? '').matchAll(/<button\b[^>]*data-sx-session="([^"]+)"[^>]*>(.*?)<\/button>/gs)
-  return [...buttons].map(([, id, body]) => {
-    const row = ui.data.workspace.sessions.find(s => s.id === id)
-    assert(body.includes(scope.esc(row.title)))
-    assert(body.includes(scope.esc(row.subtitle ?? row.source)))
-    if (row.attention === 'needs') assert(body.includes('>' + row.attentionCount + '<'))
-    return id
-  })
-}
-
 await withDemo([], async ({ api }) => {
+  const fields = { 'stage-header': {}, 'stage-body': {}, 'pa-input': {}, 'pa-send': {} }
+  const clicks = []
+  const ui = { route: 'chief', queueMode: 'leverage' }
+  const document = {
+    getElementById: id => fields[id], querySelectorAll: () => [], querySelector: () => ({}),
+    addEventListener(type, fn) { if (type === 'click') clicks.push(fn) },
+  }
+  const scope = { ui, document, $: document.getElementById, isEn, t, chiefSetupId, cliIconHtml, setupButton, rankPending,
+    outboundRequest, pauseChanging: false, mecSheetImage: null, chiefRequest: null, draftEdits: new Map(), rewrites: new Map() }
+  runInNewContext(app.match(/^function \w+\(.*?^\}/gms).join('\n'), scope)
+  globalThis.document = document
+  try {
+    scope.workspace = createWorkspace({ ...scope, renderAll() {} })
+  } finally {
+    delete globalThis.document
+  }
+
+  function render() {
+    ui.route = 'chief'
+    scope.renderChiefStage()
+    return fields['stage-body'].innerHTML
+  }
+
+  function links(html, heading) {
+    const group = html.match(/<section\b[^>]*>.*?<\/section>/gs)?.find(section => section.includes('>' + heading + '<'))
+    const buttons = (group ?? '').matchAll(/<button\b[^>]*data-sx-session="([^"]+)"[^>]*>(.*?)<\/button>/gs)
+    return [...buttons].map(([, id, body]) => {
+      const row = ui.data.workspace.sessions.find(s => s.id === id)
+      assert(body.includes(scope.esc(row.title)))
+      assert(body.includes(scope.esc(row.subtitle ?? row.source)))
+      if (row.attention === 'needs') assert(body.includes('>' + row.attentionCount + '<'))
+      return id
+    })
+  }
   const core = { get: (path, query) => api(path.slice(5) + (query ? '?' + new URLSearchParams(query) : '')) }
   const read = () => loadBootstrap(core, { mode: 'local' })
   await api('proposals', 'POST', { kind: 'disclosure_rule' }, 201)

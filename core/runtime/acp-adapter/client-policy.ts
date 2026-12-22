@@ -24,7 +24,8 @@ function inside(root: string, target: string): boolean {
 
 /** Only the configured cwd and its physical spelling are trusted aliases (e.g. /tmp on macOS). */
 export function resolveInsideRoot(workspace: AcpWorkspace | string, path: string): string {
-  if (!isAbsolute(path) || path.includes('\0') || path.split(sep).includes('..')) {
+  if (!isAbsolute(path)) throw new Error('ACP file paths must be absolute')
+  if (path.includes('\0') || path.split(sep).includes('..')) {
     throw new Error('Invalid ACP workspace path')
   }
   const { cwd, root } = typeof workspace === 'string' ? acpWorkspace(workspace) : workspace
@@ -39,7 +40,7 @@ export function resolveInsideRoot(workspace: AcpWorkspace | string, path: string
     const candidate = join(existing, part)
     const entry = lstatSync(candidate, { throwIfNoEntry: false })
     if (!entry) break
-    if (entry.isSymbolicLink()) throw new Error('ACP workspace paths cannot cross symlinks')
+    if (entry.isSymbolicLink()) throw new Error('Paths through symlinks are outside the session workspace')
     existing = candidate
   }
   if (realpathSync.native(existing) !== existing) throw new Error('ACP workspace path changed')

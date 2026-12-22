@@ -236,7 +236,10 @@ export class MemFS {
     const repoDir = this.repoDirFor(brain)
     const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/u, '')
     if (!cleanRel || cleanRel.includes('..') || /^(?:\.\/)*(?:\.git|index)(?:\/|$)/iu.test(cleanRel)) return null
-    return readBrainFile(repoDir, join(repoDir, cleanRel))
+    const path = join(repoDir, cleanRel)
+    const content = readBrainFile(repoDir, path)
+    if (content === null && existsSync(path)) assertContainedPath(repoDir, path)
+    return content
   }
 
   readCoreMemory(brain: BrainKind, opts: { maxChars?: number; excludeFiles?: readonly string[]; includeStylePlaybook?: boolean } = {}): {

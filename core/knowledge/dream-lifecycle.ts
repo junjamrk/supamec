@@ -111,16 +111,9 @@ export class DreamConflictError extends Error {}
 export function canRevertDreamRun(store: Store, dualBrain: DualBrainKB, run: KbDreamRunRecord): boolean {
   if (run.status !== 'committed' || run.revertedAt !== null || !run.headSha || !/^[\w-]+$/u.test(run.dreamId)) return false
   const brain = inferBrainFromBranch(run.branchName)
-  const promotions = store.rawDb.prepare(`
-    SELECT c.decay_tier, c.status, c.last_upvoted_at, s.observed_at,
-      EXISTS (SELECT 1 FROM kb_claim_sources later
-        WHERE later.claim_id=c.claim_id AND later.observed_at>s.observed_at) AS changed
-    FROM kb_claims c JOIN kb_claim_sources s ON s.id='promotion:' || c.claim_id
-    WHERE c.owner=? AND c.brain=? AND s.source_ref IN (?, ?)
-  `).all(run.owner, brain, `dream:${run.dreamId}:event_1w`, `dream:${run.dreamId}:commitment_3m`)
-  if (promotions.some(p => p.status !== 'active' || p.decay_tier !== 'durable_1y' ||
-      p.changed || String(p.last_upvoted_at ?? '') > String(p.observed_at))) return false
-  if (run.headSha === run.baseSha) return promotions.length > 0
+  const promotions = store.claims.dreamPromotionState(run.owner, brain, run.dreamId)
+  if (promotions === 'changed') return false
+  if (run.headSha === run.baseSha) return promotions === 'unchanged'
   const repo = dualBrain.repoDirFor(brain)
   try {
     return runGit(repo, ['rev-parse', 'HEAD']) === run.headSha

@@ -46,11 +46,31 @@ export interface SkillReplay {
 }
 
 // Only the in-flight replay can publish. A stored or caller-supplied verdict is not proof.
-const pendingReplays = new WeakMap<SkillReplay, ReplayCoordinatorOptions>()
+const issuer = Symbol('replay')
+
+class ActiveReplay implements SkillReplay {
+  readonly artifactId: string
+  readonly gate: SkillPromotionGateResult
+  #deps?: ReplayCoordinatorOptions
+
+  constructor(key: typeof issuer, deps: ReplayCoordinatorOptions, artifactId: string, gate: SkillPromotionGateResult) {
+    if (key !== issuer) throw new Error('Skill publication requires machine replay')
+    this.#deps = deps
+    this.artifactId = artifactId
+    this.gate = gate
+    Object.freeze(this)
+  }
+
+  close() { this.#deps = undefined }
+
+  static permits(target: GenerationLedger | EvolutionService['store'], replay: SkillReplay) {
+    const deps = #deps in replay && replay.#deps
+    return deps && (target === deps.learning.generations || target === deps.evolution.store)
+  }
+}
 
 export function requireSkillReplay(target: GenerationLedger | EvolutionService['store'], replay?: SkillReplay): void {
-  const deps = replay && pendingReplays.get(replay)
-  if (!deps || (target !== deps.learning.generations && target !== deps.evolution.store)) {
+  if (!replay || typeof replay !== 'object' || !ActiveReplay.permits(target, replay)) {
     throw new Error('Skill publication requires machine replay')
   }
 }
@@ -147,15 +167,14 @@ export class ReplayCoordinator implements EvolutionReplay {
       return null
     }
     const gate = await evolution.replaySkill(skill.body.slug, skill.body.markdown, heldOut.map(t => t.episode()))
-    const replay = { artifactId: skill.artifactId, gate }
-    pendingReplays.set(replay, this.deps)
+    const replay = new ActiveReplay(issuer, this.deps, skill.artifactId, gate)
     try {
       const result = await learning.promote({
         owner, artifactId: rule.artifactId, run, cases: heldOut.map(t => t.replayCase()), skill: replay, nowMs: at,
       })
       return result.generation
     } finally {
-      pendingReplays.delete(replay)
+      replay.close()
     }
   }
 

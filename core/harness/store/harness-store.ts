@@ -15,6 +15,7 @@ import { OrchestrationStore } from './orchestration.ts'
 import { type SpecRevisions, specDefinition } from './spec-revisions.ts'
 import { BoardAndWakeupsStore } from './board-and-wakeups.ts'
 import { RunsAndSpecsStore, type AllocateBudgetSliceResult, type HarnessRunWithBudget } from './runs-and-specs.ts'
+import { DiffNoteStore } from './diff-notes.ts'
 import { SessionsAndTasksStore, type SharedTaskWithVerification, type UpdateTaskWithVerificationResult } from './sessions-and-tasks.ts'
 import { TranscriptsAndEventsStore } from './transcripts-and-events.ts'
 import {
@@ -43,6 +44,7 @@ export class HarnessStore {
   readonly workspaceCheckpoints: WorkspaceCheckpoints
   readonly orchestration: OrchestrationStore
   private readonly runsAndSpecs: RunsAndSpecsStore
+  private readonly diffNotes: DiffNoteStore
   private readonly sessionsAndTasks: SessionsAndTasksStore
   private readonly slicedSessionSet = new Set<string>()
   private readonly returnedBudgetBySession = new Map<string, number>()
@@ -53,6 +55,7 @@ export class HarnessStore {
     this.packRegistry = packRegistry
     this.db = db
     this.runsAndSpecs = new RunsAndSpecsStore(db)
+    this.diffNotes = new DiffNoteStore(db)
     this.sessionsAndTasks = new SessionsAndTasksStore(db, (runId, delta, nowMs, sessionId) => {
       const updated = this.runsAndSpecs.addRunTokens(runId, delta, nowMs)
       if (delta > 0 && sessionId && this.getSessionBudgetSliceSource(sessionId) === 'none') {
@@ -711,23 +714,23 @@ export class HarnessStore {
   // ---- Diff Notes ----
 
   createDiffNote(input: CreateDiffNoteInput): DiffNote {
-    return this.sessionsAndTasks.createDiffNote(input)
+    return this.diffNotes.createDiffNote(input)
   }
 
   getDiffNote(noteId: string): DiffNote | null {
-    return this.sessionsAndTasks.getDiffNote(noteId)
+    return this.diffNotes.getDiffNote(noteId)
   }
 
   listDiffNotes(sessionId: string, opts: { status?: DiffNoteStatus } = {}): DiffNote[] {
-    return this.sessionsAndTasks.listDiffNotes(sessionId, opts)
+    return this.diffNotes.listDiffNotes(sessionId, opts)
   }
 
   markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
-    return this.sessionsAndTasks.markDiffNotesSent(noteIds, nowMs)
+    return this.diffNotes.markDiffNotesSent(noteIds, nowMs)
   }
 
   resolveDiffNote(noteId: string): DiffNote | null {
-    return this.sessionsAndTasks.resolveDiffNote(noteId)
+    return this.diffNotes.resolveDiffNote(noteId)
   }
 
   // ---- LCM Summary Nodes & Transcript Slice/Search ----

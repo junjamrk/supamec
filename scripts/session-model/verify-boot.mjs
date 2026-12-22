@@ -64,33 +64,40 @@ const initial = readdirSync(root, { recursive: true }).sort()
 const original = process.cwd()
 const store = new Store(':memory:')
 const owner = 'workspace-owner'
-let selected = workspace
-const probes = []
-const options = {
-  store: store.harness, workspace: { owner, stateDir, root: () => selected },
-  mcpDbPath: join(stateDir, 'core.sqlite'), maxConcurrentSessions: 30,
-  runtimeRegistry: new Map([['acp:local', {
-    async probe({ cwd }) {
-      probes.push(cwd)
-      selected = repo
-      return { available: true, canaryPassed: true }
+
+async function verifyWorkspace() {
+  let selected = workspace
+  const probes = []
+  const options = {
+    store: store.harness, workspace: { owner, stateDir, root: () => selected },
+    mcpDbPath: join(stateDir, 'core.sqlite'), maxConcurrentSessions: 30,
+    runtimeRegistry: new Map([['acp:local', {
+      async probe({ cwd }) {
+        probes.push(cwd)
+        selected = repo
+        return { available: true, canaryPassed: true }
+      },
+    }]]),
+    modelPort: {
+      model: 'fixture',
+      async turn() {
+        const usage = { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 }
+        return { model: 'fixture', text: 'local result', toolCalls: [], usage, latencyMs: 0 }
+      },
     },
-  }]]),
-  modelPort: {
-    model: 'fixture',
-    async turn() {
-      const usage = { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 }
-      return { model: 'fixture', text: 'local result', toolCalls: [], usage, latencyMs: 0 }
-    },
-  },
-}
-const prepare = mode => ({ repoCwd, sessionId }) => ({
-  worktreePath: join(repoCwd, mode, sessionId), usedGitWorktree: mode === 'worktree',
-})
-const harness = new HarnessEngine({
-  ...options, worktreePreparer: prepare('worktree'), remoteWorkspacePreparer: prepare('remote'),
-})
-try {
+  }
+  const prepare = mode => ({ repoCwd, sessionId }) => ({
+    worktreePath: join(repoCwd, mode, sessionId), usedGitWorktree: mode === 'worktree',
+  })
+  const harness = new HarnessEngine({
+    ...options, worktreePreparer: prepare('worktree'), remoteWorkspacePreparer: prepare('remote'),
+  })
+  using cleanup = new DisposableStack()
+  cleanup.defer(() => {
+    process.chdir(original)
+    store.close()
+  })
+
   process.chdir(bundle)
   const { run, rootSession } = harness.startRun({ owner, title: 'Coordinator', rootSession: {} })
   assert.equal(rootSession.cwd, workspace)
@@ -158,7 +165,6 @@ try {
   selected = repo
   await assert.rejects(runAssistantTask(harness, task, target, 'Different workspace'), /Assistant task unavailable/)
   console.log('assistant memory and task continuation: ok')
-} finally {
-  process.chdir(original)
-  store.close()
 }
+
+await verifyWorkspace()

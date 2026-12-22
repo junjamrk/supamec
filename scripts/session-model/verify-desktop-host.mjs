@@ -1,29 +1,33 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 
-let desktopLoaded = false
-const blocked = []
-// Loading transport code is forbidden. Resolving it is not: the Telegram source probes whether its runtime is
-// installed with import.meta.resolve, which never loads the module.
-const transport = /\/node_modules\/(?:@slack\/|@mtcute\/|@larksuiteoapi\/|telegram\/)/
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    const result = nextResolve(specifier, context)
-    if (result.url.endsWith('/packs/local-im/desktop.ts')) desktopLoaded = true
-    return result
-  },
-  load(url, context, nextLoad) {
-    if (transport.test(url)) {
-      blocked.push(url)
-      throw new Error('IM transport forbidden in this fixture')
-    }
-    return nextLoad(url, context)
-  },
-})
-globalThis.fetch = async () => {
-  blocked.push('fetch')
-  throw new Error('Only the injected reader is available')
+function blockTransport() {
+  let desktopLoaded = false
+  const blocked = []
+  // Loading transport code is forbidden. Resolving it is not: the Telegram source probes whether its runtime is
+  // installed with import.meta.resolve, which never loads the module.
+  const transport = /\/node_modules\/(?:@slack\/|@mtcute\/|@larksuiteoapi\/|telegram\/)/
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const result = nextResolve(specifier, context)
+      if (result.url.endsWith('/packs/local-im/desktop.ts')) desktopLoaded = true
+      return result
+    },
+    load(url, context, nextLoad) {
+      if (transport.test(url)) {
+        blocked.push(url)
+        throw new Error('IM transport forbidden in this fixture')
+      }
+      return nextLoad(url, context)
+    },
+  })
+  globalThis.fetch = async () => {
+    blocked.push('fetch')
+    throw new Error('Only the injected reader is available')
+  }
+  return { blocked, desktopLoaded: () => desktopLoaded }
 }
+const { blocked, desktopLoaded } = blockTransport()
 const { createSourceAdapters } = await import('../../packs/sources.ts')
 
 const fields = {
@@ -147,7 +151,7 @@ function fixture(platform = 'wechat') {
   assert.equal((await injected.desktop.setup.submit(f.bind, f.context)).state, 'connected')
   assert.equal((await injected.desktop.connect(f.context)).ownerDeliveryEnabled, true)
   assert.deepEqual(f.actions, [])
-  assert.equal(desktopLoaded, false)
+  assert.equal(desktopLoaded(), false)
 }
 assert.deepEqual(blocked, [])
 console.log('Desktop catalog, setup boundaries and injected callback verified offline.')
@@ -201,7 +205,7 @@ for (const platform of ['wechat', 'wecom']) {
 assert.deepEqual(blocked, [])
 console.log('Desktop host verified for both fixture accounts, reader receipts, restart and idempotency.')
 
-assert.equal(desktopLoaded, true)
+assert.equal(desktopLoaded(), true)
 
 {
   const f = fixture()
@@ -317,7 +321,7 @@ console.log('Revocation during input prevents the send click. Reinstalling the r
   assert.equal(f.rows.length, 2)
 }
 
-{
+async function verifySharedProvider() {
   const { createLocalSources } = await import('../../packs/local-im/index.ts')
   const platforms = { wechat: fixture(), wecom: fixture('wecom') }
   const byApp = new Map(Object.values(platforms).map(f => [f.mapping.appId, f.host.provider]))
@@ -350,5 +354,6 @@ console.log('Revocation during input prevents the send click. Reinstalling the r
     assert.equal((await sender.status()).link, 'online')
   }))
 }
+await verifySharedProvider()
 assert.deepEqual(blocked, [])
 console.log('Missing read-back stays unconfirmed. Both sources can share one provider during concurrent connection.')

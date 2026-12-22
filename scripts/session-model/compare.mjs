@@ -18,7 +18,7 @@ function pixels(path) {
   assert.equal(width * 3 % 4, 0)
   return { width, height: -bmp.readInt32LE(22), data: bmp.subarray(bmp.readUInt32LE(10)) }
 }
-try {
+function compareImages() {
   const files = dir => readdirSync(dir).filter(name => /\.(jpg|png)$/.test(name)).sort()
   const expected = files(base)
   assert(expected.length > 0)
@@ -43,6 +43,10 @@ try {
     process.stdout.write([name, count, ...(count ? [minX, minY, maxX, maxY] : [])].join('\t') + '\n')
     if (count) process.exitCode = 1
   }
+}
+
+try {
+  compareImages()
 } finally {
   rmSync(temp, { recursive: true })
 }

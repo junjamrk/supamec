@@ -186,7 +186,7 @@ public final class BundledCore {
   /// GUI apps get a minimal PATH. Core spawns git, gh, python3 and ACP agents, so use the login shell's PATH.
   static func coreEnvironment(nodeDir: URL, base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
     // Launcher settings would override the state directory's own token and address.
-    var environment = base.filter { key, _ in !["MEC_CORE_TOKEN", "MEC_CORE_URL", "AIU_CORE_TOKEN", "AIU_CORE_URL"].contains(key) }
+    var environment = base.filter { key, _ in !DesktopMigration.coreLaunchKeys.contains(key) }
     let fallback = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     var path = loginShellPath() ?? (base["PATH"].map { $0.split(separator: ":").map(String.init) } ?? fallback)
     for dir in fallback where !path.contains(dir) { path.append(dir) }

@@ -1,3 +1,4 @@
+import { legacyRiskFlag } from '../storage/migrations/outbound-and-proactivity.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import {
@@ -190,7 +191,7 @@ export function resolveRiskAutoSendColumnDb(db: DatabaseSync): string | null {
     .prepare("SELECT name FROM pragma_table_info('outbound_settings')")
     .all() as Array<{ name?: string }>
   return cols.find(c => c.name === 'allow_risk_auto_send')?.name
-    ?? cols.find(c => c.name === 'allow_larkx_auto_send')?.name
+    ?? cols.find(c => c.name === legacyRiskFlag)?.name
     ?? null
 }
 
