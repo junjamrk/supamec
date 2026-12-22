@@ -39,7 +39,7 @@ export function hasV2SchemaDb(db: DatabaseSync): boolean {
   )
   if (!hasEcho) return false
   return Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='policy_dials'").get(),
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_breaker_v2'").get(),
   )
 }
 
