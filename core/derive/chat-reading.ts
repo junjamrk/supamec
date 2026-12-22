@@ -351,7 +351,7 @@ export function createBatchReader(input: {
         const detail = await embeddedDetail(model, message, {
           sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, signal,
         }).catch(() => null)
-        if (detail) {
+        if (detail && validHeading(store, id, detail.summary, now)) {
           action.summary = detail.summary
           action.quote = detail.quote
           action.dueAt = detail.dueAt
