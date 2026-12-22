@@ -109,6 +109,7 @@ export class UsageLedger {
       return gate
     })
     if ('blocked' in admission) throw new ConnectionError(admission.blocked, 429)
+    const started = performance.now()
     return {
       id,
       settle: (result, reading) => withStoreSavepoint(this.db, () => {
@@ -117,8 +118,9 @@ export class UsageLedger {
         const metered = c.origin === 'reading' && attempt.sourceKind === 'metered'
         const charged = (metered && reading.kind !== 'measured') ? Math.max(admission.reserved, tokens) : tokens
         const update = this.db.prepare(`UPDATE model_usage SET outcome=?,measurement=?,input=?,output=?,cached=?,costUsd=?,
-          charged=? WHERE id=? AND owner=? AND outcome='pending'`)
-          .run(result, reading.kind, usage.input, usage.output, usage.cached, usage.costUsd ?? null, charged, id, this.owner)
+          charged=?,elapsedMs=? WHERE id=? AND owner=? AND outcome='pending'`)
+          .run(result, reading.kind, usage.input, usage.output, usage.cached, usage.costUsd ?? null, charged,
+            Math.round(performance.now() - started), id, this.owner)
         if (update.changes) this.limits.settled(attempt, metered && charged > admission.reserved)
       }),
     }
