@@ -339,11 +339,15 @@ describe('Gate 2 R4 Regressions: Budget Slice Conservation, stylePlaybook Dedup/
       systemPrompt: 'Review carefully.',
     })
 
-    const { run, rootSession } = engine.startRun({
+    const start = (cwd: string) => engine.startRun({
       owner: OWNER,
       title: 'Style Playbook Deferred & Dedup Run',
-      rootSession: { runtimeId: 'internal', cwd: tmp, sandboxTier: 'seatbelt_rw' },
+      rootSession: { runtimeId: 'internal', cwd, sandboxTier: 'seatbelt_rw' },
     })
+    assert.throws(() => start(tmp), { code: 'sandbox_violation', invariant: 'I7' })
+    const workspace = join(tmp, 'workspace')
+    mkdirSync(workspace)
+    const { run, rootSession } = start(workspace)
 
     // 1. Deferred autoStart: false child with memoryScope='owner' -> stylePlaybook preserved, injected ONCE, no work:system/style-playbook dupe
     const deferredAuto = (await engine.spawn({
@@ -379,36 +383,45 @@ describe('Gate 2 R4 Regressions: Budget Slice Conservation, stylePlaybook Dedup/
     assert.equal(countOccurrences(seenInstructions[1]!, '<style_playbook>'), 1)
     assert.equal(seenInstructions[1]!.includes('work:system/style-playbook'), false)
 
-    // 3. Deferred DAG task (unmet dependency) with memoryScope='isolated' -> keeps stylePlaybook on auto-launch
-    const tasksSpawn = await engine.spawn({
-      runId: run.runId,
-      parentSessionId: rootSession!.sessionId,
-      mode: 'tasks',
-      agentSpecId: isoSpec.specId,
-      autoStart: false,
-      tasks: [
-        { taskId: 'dag_t1', title: 'Upstream task' },
-        { taskId: 'dag_t2', title: 'Downstream task', dependsOn: ['dag_t1'] },
-      ],
-    })
-    assert.equal(tasksSpawn.sessions[1]!.state, 'waiting')
-    const t1 = engine.store.getTask('dag_t1')!
-    engine.claimTask({ runId: run.runId, taskId: 'dag_t1', sessionId: tasksSpawn.sessions[0]!.sessionId, expectedVersion: t1.version })
-    const t1Claimed = engine.store.getTask('dag_t1')!
-    engine.updateTask({
-      runId: run.runId,
-      taskId: 'dag_t1',
-      sessionId: tasksSpawn.sessions[0]!.sessionId,
-      expectedVersion: t1Claimed.version,
-      status: 'done',
-      resultSummary: 'Upstream finished',
-    })
-    // Wait for microtask DAG launch + completion
-    await new Promise((r) => setTimeout(r, 50))
-    assert.equal(await engine.waitForSessionIdle(tasksSpawn.sessions[1]!.sessionId, 5_000), true)
+    async function runDeferredTask(agentSpecId: string) {
+      const upstream = agentSpecId + '_upstream'
+      const tasksSpawn = await engine.spawn({
+        runId: run.runId,
+        parentSessionId: rootSession!.sessionId,
+        mode: 'tasks',
+        agentSpecId,
+        autoStart: false,
+        tasks: [
+          { taskId: upstream, title: 'Upstream task' },
+          { taskId: agentSpecId + '_downstream', title: 'Downstream task', dependsOn: [upstream] },
+        ],
+      })
+      assert.equal(tasksSpawn.sessions[1]!.state, 'waiting')
+      const t1 = engine.store.getTask(upstream)!
+      engine.claimTask({ runId: run.runId, taskId: upstream, sessionId: tasksSpawn.sessions[0]!.sessionId, expectedVersion: t1.version })
+      const t1Claimed = engine.store.getTask(upstream)!
+      engine.updateTask({
+        runId: run.runId,
+        taskId: upstream,
+        sessionId: tasksSpawn.sessions[0]!.sessionId,
+        expectedVersion: t1Claimed.version,
+        status: 'done',
+        resultSummary: 'Upstream finished',
+      })
+      // Wait for microtask DAG launch + completion
+      await new Promise((r) => setTimeout(r, 50))
+      assert.equal(await engine.waitForSessionIdle(tasksSpawn.sessions[1]!.sessionId, 5_000), true)
+    }
+
+    await runDeferredTask(ownerSpec.specId)
     assert.equal(seenInstructions.length, 3)
     assert.equal(countOccurrences(seenInstructions[2]!, '<style_playbook>'), 1)
     assert.ok(seenInstructions[2]!.includes('Always use crisp bullet points.'))
+
+    assert.doesNotMatch(seenInstructions[2]!, /TOP_SECRET_STYLE|work:system\/style-playbook/u)
+    await runDeferredTask(isoSpec.specId)
+    assert.equal(seenInstructions.length, 4)
+    assert.doesNotMatch(seenInstructions[3]!, /<style_playbook>|Always use crisp bullet points|TOP_SECRET_STYLE/u)
 
     // 4. Direct buildMemoryScopePrompt strips <style_playbook> returned by a custom router when existingSystemPrompt already contains it
     const customCore = (engine as unknown as { core: Parameters<typeof buildMemoryScopePrompt>[0] }).core
