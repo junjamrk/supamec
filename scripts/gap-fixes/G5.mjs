@@ -6,14 +6,14 @@ import { buildHttpRequestForCandidate } from '../../core/model/router/wire.ts'
 import { estimateTokens } from '../../core/model/tokens.ts'
 import { usageCostUsd } from '../../core/model/router/pricing.ts'
 
-function readStep(i, length) {
+export function readStep(i, length) {
   return {
     step: i, sensitivity: 'l4', claimId: 'clm_evidence_' + i, draftKey: 'draft_proof_' + i,
     body: ('第' + i + '份报告。Sources and decisions 123456789. ').repeat(length),
   }
 }
 
-function meter(requests) {
+export function meter(requests) {
   const rows = []
   const changes = []
   const cost = (input, cached, rate) => usageCostUsd(
@@ -134,4 +134,4 @@ async function main() {
   }
   console.log('通过。每组 12 次真实执行、逐字节与压缩次数、重建、展开和越权、标记以及 70% 临界值。')
 }
-await main()
+if (import.meta.main !== false) await main()
