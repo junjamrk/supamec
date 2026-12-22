@@ -10,7 +10,7 @@ import {
 
 type NativeFormat = 'openai' | 'systemone'
 type NativeRequest = { operation: 'decisions' | 'systemone', body: Record<string, unknown> }
-type ChatDecision = { prompt: string, instruction: string, schema: Record<string, unknown> }
+type ChatDecision = { prefixLength: number, prompt: string, instruction: string, schema: Record<string, unknown> }
 
 function expanded(req: DecisionRequest) {
   const entries = Object.entries(req.questions)
@@ -50,13 +50,13 @@ export function nativeRequest(req: DecisionRequest, format: NativeFormat): Nativ
   const fields = expanded(request)
   const state = { items: request.items }
   if (format === 'openai') return {
-    operation: 'decisions', body: { input: JSON.stringify(state), questions: fields.map(openAIQuestion) },
+    operation: 'decisions', body: { questions: fields.map(openAIQuestion), input: JSON.stringify(state) },
   }
   if (format !== 'systemone') return invalidDecision()
   const questions = Object.fromEntries(fields.map(({ name, question, instructions }) => [
     name, { type: question.type === 'boolean' ? 'noul' : question.type, instructions, criteria: question.criteria },
   ]))
-  return { operation: 'systemone', body: { state, questions } }
+  return { operation: 'systemone', body: { questions, state } }
 }
 
 const count = z.number().int().safe().nonnegative()
@@ -164,7 +164,7 @@ export function chatDecision(req: DecisionRequest): ChatDecision {
   // IDs and evidence travel only in the prompt, never in a CLI schema argument or file.
   const row = objectSchema({ id: { type: 'string' }, answers: objectSchema(properties) })
   const schema = objectSchema({ items: { type: 'array', items: row, minItems: items.length, maxItems: items.length } })
-  return { prompt: JSON.stringify({ items, questions }), instruction, schema }
+  return { prompt: JSON.stringify({ questions, items }), prefixLength: JSON.stringify({ questions }).length - 1, instruction, schema }
 }
 
 const chatResponse = z.object({

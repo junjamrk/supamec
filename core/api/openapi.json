@@ -27324,6 +27324,18 @@
                   "minimum": -9007199254740991,
                   "maximum": 9007199254740991
                 },
+                "cacheHitRatio": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "seq": {
                   "type": "integer",
                   "minimum": -9007199254740991,
@@ -27405,6 +27417,7 @@
                 "input",
                 "output",
                 "cached",
+                "cacheHitRatio",
                 "seq",
                 "id",
                 "at",

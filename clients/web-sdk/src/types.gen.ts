@@ -3327,6 +3327,7 @@ export type ListModelUsageResponse = {
     input: number
     output: number
     cached: number
+    cacheHitRatio: number | null
     seq: number
     id: string
     at: number

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { parseArgs } from 'node:util'
 import { formatAttentionDay } from '../../core/proactivity/attention-math.ts'
+import { cacheHitRatioSQL } from '../../core/model/usage.ts'
 import { readingReceipts } from '../../core/reading/receipts.ts'
 import { resolveMecPaths } from '../../core/storage/paths.ts'
 
@@ -31,8 +32,12 @@ function chiefTurns(db, owner, day, zone) {
 }
 
 function workday(db, day, zone, owner) {
+  const reported = db.prepare("SELECT 1 FROM pragma_table_info('model_usage') WHERE name='cacheReported'").get()
+  const ratio = reported ? cacheHitRatioSQL : "CASE WHEN measurement='measured' AND cached>0 AND input>0 THEN 1.0*cached/input END"
+  const turn = db.prepare(`SELECT request_id FROM durable_requests WHERE owner=? AND scope='chief_ask' AND status='completed'
+    AND session_id=? AND ? BETWEEN created_at AND updated_at AND json_extract(response_json,'$.meter.turns')=1 LIMIT 2`)
   const raw = db.prepare(`SELECT seq, at, origin, purpose, stage, lane, role, provider, program, model,
-    sourceKind, session, outcome, measurement, input, cached, output, costUsd, elapsedMs
+    sourceKind, session, outcome, measurement, input, cached, output, costUsd, elapsedMs, ${ratio} AS cacheHitRatio
     FROM model_usage WHERE owner=? AND day=? ORDER BY seq`).all(owner, day)
   if (!raw.length) throw Error('这天没有用量记录。请核对日期、本人和 Core 的状态目录。')
   if (raw.some(r => formatAttentionDay(r.at, zone) !== day)) throw Error('时区与账本日期不符。用 --zone 指定幕僚的时区。')
@@ -40,6 +45,11 @@ function workday(db, day, zone, owner) {
   const sessions = new Map()
   const items = raw.map(({ session, provider, model, program, ...row }) => {
     const item = { ...row, channel: fingerprint([provider, model, program]) }
+    if (row.origin === 'owner' && row.purpose === 'chief' && session) {
+      item.session = fingerprint([owner, session])
+      const turns = turn.all(owner, session, row.at)
+      if (turns.length === 1) item.turn = fingerprint([owner, session, turns[0].request_id])
+    }
     if (row.measurement === 'unreported') item.input = item.cached = item.output = null
     const key = JSON.stringify([row.origin, row.purpose, row.stage])
     if (!purposes.has(key)) purposes.set(key, [])

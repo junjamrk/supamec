@@ -1,5 +1,6 @@
 import { checkProviderOutput } from './router/provider-output.ts'
 import { z } from 'zod'
+import { cachedText, cacheMessages, chatMessages, responsesCache } from './prompt-cache.ts'
 import { ConnectionError, modelId, type ConnectionView } from './connection-types.ts'
 import { interrupted, meterTicket } from './router/accounting.ts'
 import { providerPricing } from './router/pricing.ts'
@@ -120,17 +121,20 @@ const responses = z.object({
   output_text: z.string().optional(), output: z.array(z.object({ content: z.array(textBlock).optional() })).optional(),
 })
 
-export function compactPrompt(wire: ConnectionView['wireApi'], prompt: string, instruction: string, tokens: number) {
+export function compactPrompt(
+  { wireApi: wire, baseUrl }: Pick<ConnectionView, 'wireApi' | 'baseUrl'>, model: string,
+  { prompt, instruction, prefixLength }: { prompt: string; instruction: string; prefixLength?: number }, tokens: number,
+) {
   const messages = [{ role: 'user', content: prompt }]
   if (wire === 'anthropic') {
-    return { operation: 'messages' as const, body: { system: instruction, messages, max_tokens: tokens } }
+    return { operation: 'messages' as const, body: { system: cachedText(instruction), messages: cacheMessages(messages, prefixLength), max_tokens: tokens } }
   }
   if (wire === 'responses') {
-    return { operation: 'responses' as const, body: { instructions: instruction, input: messages, max_output_tokens: tokens, store: false } }
+    return { operation: 'responses' as const, body: { instructions: instruction, ...responsesCache(baseUrl, model), input: messages, max_output_tokens: tokens, store: false } }
   }
   return {
     operation: 'chat/completions' as const,
-    body: { messages: [{ role: 'system', content: instruction }, ...messages], max_tokens: tokens },
+    body: { messages: chatMessages(baseUrl, model, [{ role: 'system', content: instruction }, ...messages], prefixLength), max_tokens: tokens },
   }
 }
 

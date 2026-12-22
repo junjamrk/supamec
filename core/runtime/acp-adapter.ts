@@ -74,7 +74,7 @@ function promptUsage(response: PromptResponse | undefined): UsageReading {
   const { inputTokens: input, outputTokens: output, cachedReadTokens } = receipt.data.usage
   const cached = cachedReadTokens ?? 0
   if (cached > input || !Number.isSafeInteger(input + output)) return { kind: 'unreported' }
-  return { kind: 'measured', input, output, cached }
+  return { kind: 'measured', input, output, cached, cacheReported: cachedReadTokens != null }
 }
 
 /**

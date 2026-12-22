@@ -24,7 +24,7 @@ const context = z.object({
 })
 export type UsageContext = z.infer<typeof context>
 export type UsageReading = { kind: 'unreported' }
-  | { kind: 'measured' | 'estimated'; input: number; output: number; cached: number; costUsd?: number }
+  | { kind: 'measured' | 'estimated'; input: number; output: number; cached: number; cacheReported?: boolean; costUsd?: number }
 export interface UsageAttempt {
   provider: string
   runKey?: string
@@ -45,7 +45,9 @@ const attribution = z.object({
   sourceKind, provider: z.string(), model: z.string(), program: z.string().nullable(),
   measurement: z.enum(['measured', 'estimated', 'unreported']),
 })
+export const cacheHitRatioSQL = "CASE WHEN cacheReported=1 AND measurement='measured' AND input>0 THEN 1.0*cached/input END"
 const usageRow = attribution.merge(metering).extend({
+  cacheHitRatio: z.number().min(0).max(1).nullable(),
   seq: nonnegative, id: z.string(), at: nonnegative, owner: z.string(), day: z.string(),
   outcome: outcome.or(z.literal('pending')), session: z.string().nullable(), purpose: z.string(),
   costUsd: cost.nullable(), reserved: nonnegative, charged: nonnegative,
@@ -118,16 +120,16 @@ export class UsageLedger {
         const metered = c.origin === 'reading' && attempt.sourceKind === 'metered'
         const charged = (metered && reading.kind !== 'measured') ? Math.max(admission.reserved, tokens) : tokens
         const update = this.db.prepare(`UPDATE model_usage SET outcome=?,measurement=?,input=?,output=?,cached=?,costUsd=?,
-          charged=?,elapsedMs=? WHERE id=? AND owner=? AND outcome='pending'`)
+          charged=?,elapsedMs=?,cacheReported=? WHERE id=? AND owner=? AND outcome='pending'`)
           .run(result, reading.kind, usage.input, usage.output, usage.cached, usage.costUsd ?? null, charged,
-            Math.round(performance.now() - started), id, this.owner)
+            Math.round(performance.now() - started), Number(reading.kind === 'measured' && (reading.cacheReported ?? reading.cached > 0)), id, this.owner)
         if (update.changes) this.limits.settled(attempt, metered && charged > admission.reserved)
       }),
     }
   }
 
   receipt(id: string) {
-    const row = this.db.prepare('SELECT * FROM model_usage WHERE id=? AND owner=?').get(id, this.owner)
+    const row = this.db.prepare('SELECT *, ' + cacheHitRatioSQL + ' AS cacheHitRatio FROM model_usage WHERE id=? AND owner=?').get(id, this.owner)
     return row ? usageRow.parse(row) : undefined
   }
 
@@ -145,7 +147,7 @@ export class UsageLedger {
     const limit = Number(query.limit ?? 100)
     if (query.before) { filter += ' AND seq < ?'; args.push(query.before) }
     const items = usageRow.array().parse(this.db.prepare(
-      'SELECT * FROM model_usage WHERE ' + filter + ' ORDER BY seq DESC LIMIT ?').all(...args, limit + 1))
+      'SELECT *, ' + cacheHitRatioSQL + ' AS cacheHitRatio FROM model_usage WHERE ' + filter + ' ORDER BY seq DESC LIMIT ?').all(...args, limit + 1))
     const more = items.length > limit
     if (more) items.pop()
     return { from, through, totals, groups, items, next: more ? String(items.at(-1)?.seq) : null }

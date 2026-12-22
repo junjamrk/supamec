@@ -41,7 +41,7 @@ function cliUsage(raw: unknown): UsageReading {
   const output = u.output_tokens
   const cached = u.cached_input_tokens ?? u.cache_read_input_tokens ?? 0
   if (!Number.isSafeInteger(input + output) || cached > input) return { kind: 'unreported' }
-  return { kind: 'measured', input, output, cached }
+  return { kind: 'measured', input, output, cached, cacheReported: (u.cached_input_tokens ?? u.cache_read_input_tokens) != null }
 }
 
 interface SingleCall<T> {

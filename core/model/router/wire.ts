@@ -6,6 +6,7 @@ import type {
   StreamChunk,
   ToolCallItem,
 } from '../../ports.ts'
+import { breakpoint, cachedText, cacheMessages, chatMessages, responsesCache } from '../prompt-cache.ts'
 import { ModelFailure } from '../structured.ts'
 import type {
   AiSdkRuntime,
@@ -177,8 +178,8 @@ export function encodeResponsesInput(messages: readonly ChatTurnMessage[]): unkn
   return items
 }
 
-export function encodeChatMessages(instructions: string, messages: readonly ChatTurnMessage[]): unknown[] {
-  const out: unknown[] = instructions ? [{ role: 'system', content: instructions }] : []
+export function encodeChatMessages(instructions: string, messages: readonly ChatTurnMessage[]) {
+  const out: { role: string; content: string | null; tool_calls?: object[]; tool_call_id?: string }[] = instructions ? [{ role: 'system', content: instructions }] : []
   for (const m of messages) {
     if (m.role === 'user') out.push({ role: 'user', content: m.content })
     else if (m.role === 'assistant') {
@@ -202,13 +203,13 @@ export function encodeChatMessages(instructions: string, messages: readonly Chat
   return out
 }
 
-export function encodeAnthropicMessages(messages: readonly ChatTurnMessage[]): unknown[] {
-  const out: unknown[] = []
+export function encodeAnthropicMessages(messages: readonly ChatTurnMessage[]) {
+  const out: { role: string; content: string | object[] }[] = []
   for (const m of messages) {
     if (m.role === 'user') {
       out.push({ role: 'user', content: m.content })
     } else if (m.role === 'assistant') {
-      const content: unknown[] = []
+      const content: object[] = []
       if (m.content) content.push({ type: 'text', text: m.content })
       for (const tc of m.toolCalls ?? []) {
         content.push({
@@ -308,11 +309,12 @@ export function buildHttpRequestForCandidate(
     const body = JSON.stringify({
       model: candidate.model,
       max_tokens: maxTokens,
-      ...(req.instructions ? { system: req.instructions } : {}),
-      messages: encodeAnthropicMessages(req.messages),
+      ...(req.instructions ? { system: cachedText(req.instructions) } : {}),
+      messages: cacheMessages(encodeAnthropicMessages(req.messages)),
       ...(req.tools.length
         ? {
-            tools: req.tools.map(t => ({
+            tools: req.tools.map((t, index) => ({
+              ...(!req.instructions && index === req.tools.length - 1 ? breakpoint() : {}),
               name: t.name,
               description: t.description,
               input_schema: t.parameters,
@@ -337,6 +339,7 @@ export function buildHttpRequestForCandidate(
       model: candidate.model,
       instructions: req.instructions,
       input: encodeResponsesInput(req.messages),
+      ...responsesCache(prov.baseUrl, candidate.model),
       ...(req.tools.length
         ? {
             tools: req.tools.map(t => ({
@@ -356,7 +359,7 @@ export function buildHttpRequestForCandidate(
   const endpoint = `${prov.baseUrl}/chat/completions`
   const body = JSON.stringify({
     model: candidate.model,
-    messages: encodeChatMessages(req.instructions, req.messages),
+    messages: chatMessages(prov.baseUrl, candidate.model, encodeChatMessages(req.instructions, req.messages)),
     ...(req.tools.length
       ? {
           tools: req.tools.map(t => ({
