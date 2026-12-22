@@ -1,0 +1,48 @@
+.sx-app:has([data-release-contents]) { grid-template-rows: minmax(0, 1fr); }
+.sx-stage:has([data-release-contents]) { height: auto; }
+.sx-stage:has([data-release-contents]) .mec-stream-inner { max-width: 1000px; }
+[data-release-owner] { color: var(--pc-ink); background: var(--sm-surface-1); height: 30px; }
+[data-release-contents] { font-size: 13px; line-height: 1.5; container-type: inline-size; }
+[data-release-contents] button { cursor: pointer; padding: 0; font-size: 14px; font-weight: 600; border: none; background: transparent; text-align: start; }
+[data-open-record]:hover, [data-open-record]:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.release-id, [data-release-contents] time { font-variant-numeric: tabular-nums; color: var(--pc-muted); white-space: nowrap; }
+.release-id { font-family: ui-monospace, monospace; font-size: 12px; }
+.release-state { display: inline-flex; gap: 7px; align-items: center; }
+.release-state::before { content: ''; width: 9px; height: 9px; flex-shrink: 0; border-radius: 50%; border: 1.5px solid var(--pc-muted); box-sizing: border-box; }
+.release-state.doing::before { border-color: #ce821e; background: linear-gradient(to right, #ce821e 50%, transparent 50%); }
+.release-state.done::before { border-color: var(--pc-green); background: var(--pc-green); }
+.release-table { width: 100%; background: var(--sm-surface-1); border-radius: 14px; border: 1px solid var(--pc-line); border-spacing: 0; text-align: start; }
+.release-table th, .release-table td { padding: 15px 16px; text-align: start; border-bottom: 1px solid var(--pc-line); }
+.release-table th, .release-table [data-release-sort] { color: var(--pc-muted); font-size: 12px; font-weight: 600; }
+.release-table tr:last-child td { border: 0; }
+.release-table td:first-child .release-id { display: inline-block; min-width: 4.4em; }
+.release-table td:last-child, .release-table th:last-child { text-align: end; }
+.release-table tbody tr:focus-within, .release-table tbody tr:hover { background: var(--sm-surface-2); }
+.release-board { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 16px; }
+.release-board h2 { display: flex; gap: 9px; align-items: center; margin: 0 0 12px 3px; font-size: 14px; }
+[data-lane-count] { color: var(--pc-muted); background: var(--pc-pill-bg); font-size: 12px; border-radius: 20px; padding: 1px 7px; }
+.release-board article { position: relative; margin-bottom: 13px; background: var(--sm-surface-1); padding: 16px; border-radius: 14px; border: 1px solid var(--pc-line); }
+.release-board article:is(:hover,:focus-within) { border-color: var(--pc-muted); }
+.release-board [data-open-record]::after { position: absolute; inset: 0; content: ''; }
+.release-board .release-id { margin-bottom: 6px; }
+.release-board p { color: var(--pc-muted); margin: 8px 0 16px; line-height: 1.6; }
+.release-board footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 7px; justify-content: space-between; font-size: 12px; border-top: 1px solid var(--pc-line); padding-top: 11px; }
+[data-empty-lane] { color: var(--pc-muted); text-align: center; font-size: 13px; padding: 28px 10px; border: 1px dashed var(--pc-line); border-radius: 14px; }
+.release-detail { width: min(430px,92vw); background: var(--sm-surface-1); color: var(--pc-ink); padding: 20px; box-shadow: var(--sm-shadow-modal); border-radius: 16px; border: 1px solid var(--pc-line); }
+.release-detail::backdrop { background: rgba(15,16,20,.3); }
+.release-detail h2 { font-size: 18px; margin: 12px 0 10px; }
+.release-detail .row-wrap { color: var(--pc-muted); font-size: 13px; }
+.release-detail p { line-height: 1.7; margin-bottom: 0; }
+@container (max-width: 700px) {
+  .release-board { gap: 9px; }
+  .release-board article { padding: 12px; }
+  .release-table :is(th,td) { padding: 11px 8px; }
+  .release-table td:first-child .release-id { display: block; }
+}
+@container (max-width: 530px) {
+  .release-board { grid-template-columns: minmax(0,1fr); }
+  .release-table { font-size: 12px; table-layout: fixed; overflow-wrap: anywhere; }
+  .release-table :is(th,td) { padding: 9px 5px; }
+  .release-table :is(th,td):first-child { width: 32%; }
+  .release-table time { white-space: normal; }
+}

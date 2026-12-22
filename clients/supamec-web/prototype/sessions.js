@@ -10,6 +10,7 @@
 // Variants:  A 分组 by scenario   B 筛选 one attention-ordered list with scenario chips   C 焦点 now / everything else
 
 import { sampleWorktree } from './worktree-sample.js'
+import { releasePage } from './release.js'
 import { showDemoLimits } from './turn-limits.js'
 import { replySuggestion } from './reply-suggestions.js'
 
@@ -30,6 +31,7 @@ const sx = {
   setup: null, // id of the assistant whose setup sheet is open
   settingsTab: 'market', // which part of settings and market is open
   treeDrafts: new Map(), savingTrees: new Set(),
+  release: { view: params.get('view') === 'board' ? 'board' : 'table', owner: '', ascending: true },
   scopes: {}, // memory scope chosen per assistant in the setup sheet
 }
 const L = (zh, en) => (app.isEn() ? en : zh)
@@ -65,6 +67,8 @@ const SESSIONS = [
     sub: ['你承诺周四给灰度结论', 'You promised a rollout call by Thursday'] },
   { id: 'gh', scenario: 'github', kind: 'github', name: ['GitHub', 'GitHub'], source: ['已连接 · @you', 'Connected · @you'], attention: 'needs', count: 3, glyph: 'git',
     sub: ['3 个评审等你 · 1 个 CI 失败', '3 reviews waiting · 1 CI failing'] },
+  { id: 'release', scenario: 'apps', kind: 'app', name: ['发布 A 清单', 'Release A checklist'], source: ['本地样例', 'Local sample'], attention: 'quiet', glyph: 'list',
+    sub: ['表格和看板 · 共 6 项', 'Table and board · 6 tasks'] },
   { id: 'trade', scenario: 'apps', kind: 'app', name: ['模拟交易', 'Paper trading'], source: ['第三方场景包', 'Third-party pack'], attention: 'suggest', glyph: 'chart',
     sub: ['建议一笔模拟单 · 等你批准', 'Proposes a paper order · awaiting approval'] },
 ]
@@ -74,6 +78,7 @@ const RANK = { needs: 0, auto: 1, suggest: 2, working: 3, quiet: 4 }
 const svg = (d, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`
 const GLYPH = {
   git: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V10a4 4 0 0 0-4-4h-2"/>',
+  list: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M9 9v11M3 14.5h18"/>',
   chart: '<path d="M4 19V5M4 19h16M8 15l3-4 3 2 4-6"/>',
   code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13 5l-2 14"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -248,6 +253,7 @@ function renderSidebar() {
     box.querySelector('[data-sx-code-slot]')?.replaceWith(repositories)
   }
 
+  if (app.ui.route === 'sx:release') box.querySelector('.sx-row.active')?.scrollIntoView({ block: 'center' })
   bindLinks(box)
   box.querySelectorAll('[data-sx-collapse]').forEach((el) => {
     el.onclick = event => { event.stopPropagation(); const id = el.dataset.sxCollapse; sx.collapsed.has(id) ? sx.collapsed.delete(id) : sx.collapsed.add(id); app.renderAll() }
@@ -411,6 +417,7 @@ function appGithub(s) {
 }
 
 function appPack(s) {
+  if (s.id === 'release') return releasePage(s, sx.release, header, frame)
   const hud = `<div class="row-wrap">${pill(L('这块界面由场景包自己提供', 'This surface is supplied by the pack'), 'amber')}${pill(L('运行在沙箱里，只能调用本会话的接口', 'Sandboxed; can call only this session’s API'))}</div>`
   const stream = `
     <div class="sx-webframe">
