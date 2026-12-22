@@ -9,6 +9,7 @@
 //   3. adds the eagerness bar (how proactive the twin is), global on the home screen and per session
 // Variants:  A 分组 by scenario   B 筛选 one attention-ordered list with scenario chips   C 焦点 now / everything else
 
+import { sampleWorktree } from './worktree-sample.js'
 import { showDemoLimits } from './turn-limits.js'
 import { replySuggestion } from './reply-suggestions.js'
 
@@ -28,6 +29,7 @@ const sx = {
   skillSrc: 'all', // source filter on the skills list
   setup: null, // id of the assistant whose setup sheet is open
   settingsTab: 'market', // which part of settings and market is open
+  treeDrafts: new Map(), savingTrees: new Set(),
   scopes: {}, // memory scope chosen per assistant in the setup sheet
 }
 const L = (zh, en) => (app.isEn() ? en : zh)
@@ -66,7 +68,7 @@ const SESSIONS = [
   { id: 'trade', scenario: 'apps', kind: 'app', name: ['模拟交易', 'Paper trading'], source: ['第三方场景包', 'Third-party pack'], attention: 'suggest', glyph: 'chart',
     sub: ['建议一笔模拟单 · 等你批准', 'Proposes a paper order · awaiting approval'] },
 ]
-const sessionById = (id) => SESSIONS.find((s) => s.id === id)
+const sessionById = (id) => SESSIONS.find((s) => s.id === id) ?? app.ui.data?.workspace.sessions.find(s => s.kind === 'worktree' && s.id === id)
 const RANK = { needs: 0, auto: 1, suggest: 2, working: 3, quiet: 4 }
 
 const svg = (d, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`
@@ -199,8 +201,8 @@ function renderSidebar() {
   if (!box || !app.ui.data) return
   const hero = box.querySelector('#mec-hero-card')
   const desk = box.querySelector('.mec-desk-secondary-card')
-  const sessRows = [...box.querySelectorAll('.side-sess-row')]
-  const codeBlocked = sessRows.filter((r) => r.classList.contains('is-blocked')).length
+  const repositories = box.querySelector('.sx-repositories')
+  const codeBlocked = box.querySelectorAll('.side-sess-row.is-blocked').length
   ;[...box.children].forEach((child) => { if (child !== hero && child !== desk) child.remove() })
 
   // The task card becomes the way into the clue canvas.
@@ -239,32 +241,16 @@ function renderSidebar() {
   box.insertAdjacentHTML('beforeend', `<div class="sx-list sx-variant-${sx.variant}">${body}
     <button class="sx-add" data-sx-settings-open="market">${svg(GLYPH.plus, 14)} ${L('接入一个场景或来源', 'Add a scenario or source')}</button></div>`)
 
-  // Code sessions keep the real rows (and their click handlers), grouped under their codebase.
-  const slot = box.querySelector('[data-sx-code-slot]')
-  if (slot) {
-    const groups = new Map()
-    const sessions = app.ui.data.runtime?.sessions || []
-    sessRows.forEach((rowEl) => {
-      const title = rowEl.querySelector('.side-sess-title')?.textContent?.trim()
-      const s = sessions.find((x) => x.title === title)
-      const base = (s?.worktree?.path || s?.cwd || 'workspace').replace(/\/+$/, '').split('/').slice(-2, -1)[0] || 'workspace'
-      const name = /worktrees?$/.test(base) ? (s?.worktree?.path || '').split('/').slice(-2, -1)[0] : base
-      const key = s?.worktree ? name || base : 'supamec'
-      if (!groups.has(key)) groups.set(key, [])
-      groups.get(key).push(rowEl)
-    })
-    for (const [name, rows] of groups) {
-      slot.insertAdjacentHTML('beforeend', `<div class="sx-codebase">${svg(GLYPH.code, 13)}<span>${app.esc(name)}</span></div>`)
-      const nest = document.createElement('div')
-      nest.className = 'sx-nest'
-      rows.forEach((r) => nest.appendChild(r))
-      slot.appendChild(nest)
+  if (repositories) {
+    for (const row of repositories.querySelectorAll('[data-sx-session]')) {
+      row.classList.toggle('active', app.ui.route === 'sx:' + row.dataset.sxSession)
     }
+    box.querySelector('[data-sx-code-slot]')?.replaceWith(repositories)
   }
 
   bindLinks(box)
   box.querySelectorAll('[data-sx-collapse]').forEach((el) => {
-    el.onclick = () => { const id = el.dataset.sxCollapse; sx.collapsed.has(id) ? sx.collapsed.delete(id) : sx.collapsed.add(id); app.renderAll() }
+    el.onclick = event => { event.stopPropagation(); const id = el.dataset.sxCollapse; sx.collapsed.has(id) ? sx.collapsed.delete(id) : sx.collapsed.add(id); app.renderAll() }
   })
   box.querySelectorAll('[data-sx-scenario]').forEach((el) => {
     el.onclick = () => { sx.scenario = el.dataset.sxScenario; app.renderAll() }
@@ -642,7 +628,7 @@ function renderSetup() {
 
 // Links shared by every prototype screen: open a session, the clue canvas, a brain tab, or a setup sheet.
 function bindLinks(root) {
-  root.querySelectorAll('[data-sx-session]').forEach((el) => { el.onclick = () => { app.ui.route = `sx:${el.dataset.sxSession}`; app.renderAll() } })
+  root.querySelectorAll('[data-sx-session]').forEach((el) => { el.onclick = event => { event.stopPropagation(); app.ui.route = `sx:${el.dataset.sxSession}`; app.renderAll() } })
   root.querySelectorAll('[data-sx-canvas]').forEach((el) => { el.onclick = () => { app.ui.route = 'desk'; app.ui.deskSub = 'canvas'; app.renderAll() } })
   root.querySelectorAll('[data-sx-brain-tab]').forEach((el) => { el.onclick = () => { sx.brainTab = el.dataset.sxBrainTab; app.renderAll() } })
   root.querySelectorAll('[data-sx-brain-open]').forEach((el) => { el.onclick = () => { sx.brainTab = el.dataset.sxBrainOpen; sx.setup = null; app.ui.route = 'sx:brain'; app.renderAll() } })
@@ -771,7 +757,8 @@ function renderStage() {
   }
   const id = route.slice(3)
   const s = sessionById(id)
-  const view = id === 'brain' ? appBrain() : id === 'settings' ? appSettings() : APPS[s.kind](s)
+  const view = id === 'brain' ? appBrain() : id === 'settings' ? appSettings()
+    : s.kind === 'worktree' ? sampleWorktree(app, sx, s, header, eagerBar, assistantName) : APPS[s.kind](s)
   app.$('source-drawer')?.classList.add('hidden')
   const head = app.$('stage-header')
   const body = app.$('stage-body')
@@ -781,6 +768,7 @@ function renderStage() {
     bindEager(root)
     bindLinks(root)
   })
+  view.bind?.(app.$('stage-wrap'))
   renderSetup()
 }
 

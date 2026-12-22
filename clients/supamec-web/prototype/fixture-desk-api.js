@@ -2,6 +2,8 @@
 // The real client reaches its data only through createDeskApi, so this one file turns the whole
 // app into a demo: reads return fixture.json, writes succeed without doing anything.
 
+import { isEn } from '/i18n.js'
+import { sampleTrees } from '/proto/worktree-sample.js'
 import { indexSessions } from '/data/session-model.js'
 import { buildWorkspace } from '/data/workspace.js'
 
@@ -14,7 +16,9 @@ async function bootstrap() {
   data.connection = { mode: 'local' }
   data.can = { send: true, chief: true, harness: true, specs: true, routines: true, memory: true, rules: true, stop: true }
   // The dock holds your standing assistants, so the demo runtimes carry assistant names.
-  const ASSISTANTS = { codex: '工程师', claude: '分析师', opencode: '研究员' }
+  const ASSISTANTS = isEn()
+    ? { codex: 'Engineer', claude: 'Analyst', opencode: 'Researcher' }
+    : { codex: '工程师', claude: '分析师', opencode: '研究员' }
   for (const r of data.runtime.runtimes) r.name = ASSISTANTS[r.preset] ?? r.name
   // Two items from other scenarios, so the clue canvas shows links that cross sessions.
   const like = (fromId, patch) => ({ ...structuredClone(data.episodes.find((e) => e.id === fromId) ?? data.episodes[0]), ...patch, primaryId: patch.id, memberIds: [patch.id] })
@@ -32,6 +36,7 @@ async function bootstrap() {
     runtime: data.runtime, desk: data, me: { memorySentences: [] }, specs: [],
     raw: { sessions: indexSessions([]), briefings: [], pages: [], routines: [], results: [] },
   })
+  data.workspace.sessions.push(...sampleTrees())
   data.workspace.sessionsAvailable = true
   data.workspace.chief.messages = []
   return data
