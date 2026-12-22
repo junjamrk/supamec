@@ -158,6 +158,9 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       taintTags: claims.maxSensitivity === 'l4' ? ['l4'] : [],
       ...(scopedTools ? { tools: scopedTools } : {}),
       token: sessionBearerToken,
+      sessionTokenSecret: superDeps.sessionTokenSecret,
+      db: store.rawDb,
+      expectedOwner: claims.owner,
       allowNonLoopback: true,
       nowMs: () => clock.now().getTime(),
     })

@@ -2,6 +2,11 @@ import type { DatabaseSync } from 'node:sqlite'
 import { harnessApprovalsSql } from '../../storage/migrations/055-acp-approvals.ts'
 import { decisionGatesSql } from '../../storage/migrations/066-orchestration.ts'
 
+// These approvals are issued by the ACP bridge for one live MCP request only.
+export function isMcpApproval(id: string): boolean {
+  return id.startsWith('appr_mcp_')
+}
+
 export type HarnessApprovalStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
 export type HarnessApprovalSource = 'loop' | 'acp'
 
@@ -93,8 +98,10 @@ export class HarnessApprovalStore {
 
   /** Settles a pending approval once; returns null when it was already settled. */
   decide(approvalId: string, status: Exclude<HarnessApprovalStatus, 'pending'>, at: number, reason?: string): HarnessApproval | null {
-    const res = this.db.prepare(`UPDATE harness_approvals SET status = ?, decision_reason = ?, decided_at = ?
-      WHERE approval_id = (SELECT approval_id FROM harness_decision_gates WHERE approval_id = ? AND status = 'pending')`).run(status, reason ?? null, at, approvalId)
+    const consumed = status === 'approved' && isMcpApproval(approvalId) ? at : null
+    const res = this.db.prepare(`UPDATE harness_approvals SET status = ?, decision_reason = ?, decided_at = ?,
+      consumed_at = COALESCE(?, consumed_at)
+      WHERE approval_id = (SELECT approval_id FROM harness_decision_gates WHERE approval_id = ? AND status = 'pending')`).run(status, reason ?? null, at, consumed, approvalId)
     return Number(res.changes) > 0 ? this.get(approvalId) : null
   }
 

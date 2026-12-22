@@ -10,7 +10,7 @@ import type {
 } from '../schema.ts'
 import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'
 import { WorkspaceCheckpoints } from './workspace-checkpoints.ts'
-import { HarnessApprovalStore } from './approvals.ts'
+import { HarnessApprovalStore, isMcpApproval } from './approvals.ts'
 import { OrchestrationStore } from './orchestration.ts'
 import { type SpecRevisions, specDefinition } from './spec-revisions.ts'
 import { BoardAndWakeupsStore } from './board-and-wakeups.ts'
@@ -589,6 +589,15 @@ export class HarnessStore {
 
     return this.runInTransaction(() => {
       this.workspaceCheckpoints.recover()
+      for (const pending of this.approvals.listPending()) {
+        if (!isMcpApproval(pending.approvalId)) continue
+        this.approvals.decide(pending.approvalId, 'cancelled', now, 'request_closed')
+        const session = this.getSession(pending.sessionId)
+        if (session?.blockedReason === 'policy_approval_required' &&
+            !this.approvals.listPending({ sessionId: pending.sessionId }).length) {
+          this.updateSession(pending.sessionId, { blockedReason: null }, now)
+        }
+      }
       const activeRuns = this.db
         .prepare("SELECT * FROM runs WHERE state IN ('running','waiting','blocked')")
         .all()

@@ -704,7 +704,10 @@ export interface HarnessCoreState {
   readonly runtimeHandles: Map<string, RuntimeSessionHandle>
   readonly launchingSessions: Set<string>
   /** Live agent requests blocked on an owner decision, keyed by approvalId. */
-  readonly approvalWaiters: Map<string, (outcome: ApprovalWaiterOutcome) => void>
+  readonly approvalWaiters: Map<string, {
+    settle: (outcome: ApprovalWaiterOutcome) => void
+    expired?: () => boolean
+  }>
   readonly finishContracts: Map<string, SessionFinishContractState>
   readonly sessionStyles: Map<string, SessionStylePlaybookState>
   readonly sessionToolsDeny: Map<string, Set<string>>

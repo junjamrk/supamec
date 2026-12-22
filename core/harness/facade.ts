@@ -27,6 +27,7 @@ import {
 import { LcmContextManager } from './lcm.ts'
 import { executeForkSessionOnSpawner } from './lcm-fork.ts'
 import { MailboxRouter } from './mailbox.ts'
+import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
 import {
   extractCanonicalRuntimeId,
@@ -287,6 +288,10 @@ export class HarnessFacade implements HarnessEngineLike {
     },
   ): Promise<HarnessSession> {
     return this.runner.resumeSession(sessionId, opts)
+  }
+
+  requestMcpApproval(input: Parameters<typeof waitForMcpApproval>[2], signal: AbortSignal) {
+    return waitForMcpApproval(this.core, this.mailbox, input, signal)
   }
 
   resolvePendingApproval(

@@ -31,7 +31,6 @@ import {
   type HandoffResult,
   type HarnessCoreState,
   type HarnessEngineOptions,
-  type ApprovalWaiterOutcome,
   type RegisteredEngineTool,
   type SessionProgressTracker,
   type SpawnResult,
@@ -68,7 +67,7 @@ export function createHarnessCoreState(
   const lcmManagers = new Map<string, LcmContextManager>()
   const runtimeHandles = new Map<string, RuntimeSessionHandle>()
   const launchingSessions = new Set<string>()
-  const approvalWaiters = new Map<string, (outcome: ApprovalWaiterOutcome) => void>()
+  const approvalWaiters: HarnessCoreState['approvalWaiters'] = new Map()
   const sessionToolsDeny = new Map<string, Set<string>>()
   const inflightSpawns = new Map<string, Promise<SpawnResult>>()
   const inflightHandoffs = new Map<string, Promise<HandoffResult>>()

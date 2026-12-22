@@ -1,3 +1,4 @@
+import { checkMcpPolicy } from './policy.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
@@ -67,6 +68,9 @@ export interface CoreMcpServerOptions {
   allowedTools?: readonly string[]
   toolsDeny?: readonly string[]
   policyGate?: PolicyGatePort
+  approvalTimeoutMs?: number
+  connectionSignal?: () => AbortSignal | undefined
+  authorizationCurrent?: () => boolean
   taintTags?: readonly string[]
   /** When true (or when `harness` is provided and `tools` is omitted), expose extended controlled tools. */
   extendedTools?: boolean
@@ -101,6 +105,7 @@ export interface CoreMcpServerHandle {
 }
 
 export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServerHandle {
+  if (options.binding && !options.policyGate) options = { ...options, policyGate: options.harness?.policyGate }
   const useExtended = options.extendedTools ?? Boolean(options.harness)
   const maxSensCeiling = options.maxSensitivity ?? 'normal'
   const getPackRuntime = (): CoreMcpServerOptions['packRuntime'] =>
@@ -218,7 +223,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     }
   })
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const tool = activeTools().find(t => t.name === request.params.name)
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
@@ -239,51 +244,14 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       )
     }
 
-    if (options.policyGate) {
-      const parsedObj = (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data))
-        ? (parsed.data as Record<string, unknown>)
-        : {}
-      const targetUrl = typeof parsedObj.url === 'string'
-        ? parsedObj.url
-        : typeof parsedObj.targetUrl === 'string'
-          ? parsedObj.targetUrl
-          : undefined
-      const cwd = typeof parsedObj.cwd === 'string'
-        ? parsedObj.cwd
-        : typeof parsedObj.workspaceRoot === 'string'
-          ? parsedObj.workspaceRoot
-          : undefined
-      const verdict = options.policyGate.evaluateToolCall({
-        owner: options.owner,
-        tool: tool.name,
-        args: parsedObj,
-        toolKind: tool.readOnly ? 'read' : 'write',
-        cwd,
-        targetUrl,
-        taintTags: options.taintTags,
-      })
-      // P0-4 fail-closed: block both 'deny' and 'require_approval'
-      if (verdict.decision !== 'always_allow') {
-        const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
-        return {
-          isError: true,
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              ok: false,
-              blocked: true,
-              decision: verdict.decision,
-              code,
-              error: verdict.reason,
-            }),
-          }],
-        }
-      }
-    }
-
     try {
+      const connection = options.connectionSignal?.()
+      const signal = connection ? AbortSignal.any([extra.signal, connection]) : extra.signal
+      const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
+      if ('error' in checked) return checked.error
+      if (signal.aborted) throw new Error('MCP request cancelled')
       const execContext: ChiefToolContext = options.policyGate
-        ? { ...context, policyGate: options.policyGate as ChiefToolContext['policyGate'] }
+        ? { ...context, policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
         : context
       const result = await tool.execute(parsed.data, execContext)
       const structuredContent =

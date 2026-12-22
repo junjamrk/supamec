@@ -1,3 +1,4 @@
+import { cancelMcpApprovals } from './acp-permissions.ts'
 import { tighterLimit } from '../turn-limits.ts'
 import { grantedSkills } from '../skill-access.ts'
 import type { MailboxRouter } from '../mailbox.ts'
@@ -44,6 +45,7 @@ export class SessionRunner {
   }
 
   private abortSessionTurnSignal(sessionId: string, reason: string): void {
+    cancelMcpApprovals(this.core, sessionId)
     const ctrl = this.turnAbortControllers.get(sessionId)
     if (ctrl && !ctrl.signal.aborted) {
       ctrl.abort(Object.assign(new Error(reason), { name: 'AbortError' }))
@@ -70,10 +72,9 @@ export class SessionRunner {
     const rawExec = this.core.executions.get(sessionId)
     if (rawExec) {
       const wrapped = rawExec.finally(() => {
+        cancelMcpApprovals(this.core, sessionId)
         if (this.core.executions.get(sessionId) === wrapped) this.core.executions.delete(sessionId)
-        if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) {
-          this.turnAbortControllers.delete(sessionId)
-        }
+        if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) this.turnAbortControllers.delete(sessionId)
         let reason = 'session_finished'
         if (!this.core.closed) {
           try {
@@ -432,6 +433,7 @@ export class SessionRunner {
         if (!isClosedSqliteError(err)) throw err
       }
     }
+    cancelMcpApprovals(this.core)
     this.core.closed = true
     this.mailbox.close()
     try {

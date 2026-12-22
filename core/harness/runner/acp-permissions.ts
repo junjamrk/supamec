@@ -4,6 +4,7 @@ import { isAcpMutationKind } from '../../runtime/acp-adapter/client-policy.ts'
 import { immutableSet } from '../../sdk/collections.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import type { HarnessRun, HarnessSession } from '../schema.ts'
+import { isMcpApproval } from '../store/approvals.ts'
 import type { ApprovalWaiterOutcome, HarnessCoreState } from '../types.ts'
 
 const READ_ONLY_KINDS = immutableSet(['read', 'search', 'think'])
@@ -71,24 +72,9 @@ export function createAcpPermissionBridge(
     if (signal.aborted) return settle('reject', 'turn_cancelled')
 
     const approvalId = `appr_${randomUUID()}`
-    const outcome = await new Promise<ApprovalWaiterOutcome>((resolve) => {
-      const onAbort = () => {
-        const now = core.nowMs()
-        core.approvalWaiters.delete(approvalId)
-        core.store.approvals.decide(approvalId, 'cancelled', now, 'turn_cancelled')
-        const current = core.store.getSession(session.sessionId)
-        if (current?.state === 'blocked' && current.blockedReason === 'policy_approval_required') {
-          core.store.updateSession(session.sessionId, { state: 'running', blockedReason: null }, now)
-        }
-        resolve('cancelled')
-      }
-      core.approvalWaiters.set(approvalId, (decided) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(decided)
-      })
-      signal.addEventListener('abort', onAbort, { once: true })
-      requestOwnerApproval(core, mailbox, { session, run: ctx.run, request, toolName, args, reason: verdict.reason, approvalId })
-    })
+    const outcome = await waitForOwnerApproval(core, mailbox, {
+      session, run: ctx.run, request, toolName, args, reason: verdict.reason, approvalId,
+    }, signal)
     return settle(outcome === 'approved' ? 'allow' : 'reject', `owner_${outcome}`, approvalId)
   }
 }
@@ -103,19 +89,78 @@ function permissionArgs(request: RuntimePermissionRequest): Record<string, unkno
   }
 }
 
-function requestOwnerApproval(
-  core: HarnessCoreState,
-  mailbox: MailboxRouter,
-  input: {
-    session: HarnessSession
-    run: HarnessRun
-    request: RuntimePermissionRequest
-    toolName: string
-    args: Record<string, unknown>
-    reason: string
-    approvalId: string
-  },
-): void {
+interface ApprovalInput {
+  session: HarnessSession
+  run: HarnessRun
+  request: { nativeSessionId?: string; toolCallId: string; title: string }
+  toolName: string
+  args: Record<string, unknown>
+  reason: string
+  approvalId: string
+  expired?: () => boolean
+}
+
+export function cancelMcpApprovals(core: HarnessCoreState, sessionId?: string): void {
+  if (!core.approvalWaiters.size || core.closed) return
+  for (const { approvalId } of core.store.approvals.listPending({ sessionId })) {
+    if (isMcpApproval(approvalId)) core.approvalWaiters.get(approvalId)?.settle('cancelled')
+  }
+}
+
+export function waitForMcpApproval(
+  core: HarnessCoreState, mailbox: MailboxRouter,
+  input: Pick<ApprovalInput, 'toolName' | 'args' | 'reason'> & { owner: string; sessionId: string; runId: string; expired: () => boolean },
+  signal: AbortSignal,
+): Promise<ApprovalWaiterOutcome> {
+  const session = core.store.getSession(input.sessionId)
+  const run = core.store.getRun(input.runId)
+  if (core.closed || !run || run.owner !== input.owner || run.state === 'stopped' || run.outboxFrozen ||
+      !session || session.runId !== run.runId || session.abortIntent ||
+      (session.state !== 'running' && !(session.state === 'blocked' && session.blockedReason === 'policy_approval_required'))) {
+    return Promise.resolve('cancelled')
+  }
+  const id = randomUUID()
+  return waitForOwnerApproval(core, mailbox, {
+    ...input, session, run, approvalId: 'appr_mcp_' + id,
+    request: { toolCallId: 'mcp:' + id, title: 'MCP · ' + input.toolName, nativeSessionId: session.nativeSessionId ?? undefined },
+  }, signal)
+}
+
+function waitForOwnerApproval(
+  core: HarnessCoreState, mailbox: MailboxRouter, input: ApprovalInput, signal: AbortSignal,
+): Promise<ApprovalWaiterOutcome> {
+  if (signal.aborted) return Promise.resolve('cancelled')
+  const { session, approvalId } = input
+  const { sessionId } = session
+  return new Promise<ApprovalWaiterOutcome>((resolve, reject) => {
+    const onAbort = () => finish('cancelled')
+    const finish = (outcome: ApprovalWaiterOutcome) => {
+      signal.removeEventListener('abort', onAbort)
+      core.approvalWaiters.delete(approvalId)
+      if (outcome === 'cancelled' && !core.closed) {
+        const now = core.nowMs()
+        core.store.approvals.decide(approvalId, 'cancelled', now,
+          (input.expired?.() || signal.reason?.name === 'TimeoutError') ? 'approval_timeout' : 'turn_cancelled')
+        const current = core.store.getSession(sessionId)
+        if (current?.state === 'blocked' && current.blockedReason === 'policy_approval_required' &&
+            !core.store.approvals.listPending({ sessionId }).length) {
+          core.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)
+        }
+      }
+      resolve(outcome)
+    }
+    core.approvalWaiters.set(approvalId, { settle: finish, expired: input.expired })
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      requestOwnerApproval(core, mailbox, input)
+    } catch (error) {
+      reject(error)
+      onAbort()
+    }
+  })
+}
+
+function requestOwnerApproval(core: HarnessCoreState, mailbox: MailboxRouter, input: ApprovalInput): void {
   const { session, request, toolName, approvalId } = input
   const now = core.nowMs()
   core.store.approvals.create({
@@ -137,7 +182,7 @@ function requestOwnerApproval(
     {
       state: 'blocked',
       blockedReason: 'policy_approval_required',
-      summary: `Blocked awaiting approval for ${request.title}: ${input.reason}`.slice(0, 400),
+      ...(!isMcpApproval(approvalId) && { summary: `Blocked awaiting approval for ${request.title}: ${input.reason}`.slice(0, 400) }),
     },
     now,
   ) ?? session
