@@ -184,7 +184,7 @@ export class SessionRunner {
           session = budget.activeSession
         }
         const started = await startExternalAdapterHandle(this.core, this.mailbox, {
-          session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt,
+          session, run, spec, adapter, prompt, systemPrompt,
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
         })
         const extLaunched = attachExternalRuntimeExecution(this.core, this.mailbox, {

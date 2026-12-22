@@ -10,6 +10,7 @@ import {
   type RuntimeSessionHandle,
 } from '../../runtime/adapter.ts'
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
+import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
 import { packageTestCommand } from '../coding-evidence.ts'
@@ -434,6 +435,11 @@ export function createHarnessCoreState(
     },
     validateSandboxFloor: (runtimeId, sandboxTier) => {
       const canonical = extractCanonicalRuntimeId(runtimeId)
+      const adapterId = resolveRuntimeAdapter(runtimeId)?.id ?? canonical
+      if ((isAcpAdapterId(adapterId) && !ACP_TIERS.includes(sandboxTier))
+        || ((canonical === 'codex' || canonical === 'claude') && sandboxTier === 'srt')) {
+        throw new HarnessPolicyError('sandbox_violation', 'I7', `${runtimeId} does not support sandbox tier ${sandboxTier}`)
+      }
       if ((canonical === 'pty' || canonical === 'opencode') && sandboxTier !== 'srt' && sandboxTier !== 'seatbelt_egress' && sandboxTier !== 'microvm' && sandboxTier !== 'ssh_remote') {
         throw new HarnessPolicyError(
           'sandbox_violation',

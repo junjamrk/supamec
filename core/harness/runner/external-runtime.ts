@@ -1,12 +1,13 @@
 import { limitNotice, tighterLimit } from '../turn-limits.ts'
 import { createAcpMcpMountConfig } from '../../mcp/server.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
+import { isAcpAdapterId } from '../../runtime/types.ts'
 import { signSessionToken } from '../../security/session-token.ts'
 import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
 import { isChiefSpec } from '../chief-spec.ts'
-import { extractCanonicalRuntimeId, type AgentSpec, type HarnessRun, type HarnessSession } from '../schema.ts'
+import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../coding-evidence.ts'
 import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
@@ -21,7 +22,6 @@ export async function startExternalAdapterHandle(
     run: HarnessRun
     spec: AgentSpec | null
     adapter: RuntimeAdapter
-    canonicalRuntime: string
     prompt: string
     systemPrompt: string
     effectiveModel: string
@@ -29,12 +29,12 @@ export async function startExternalAdapterHandle(
     skipCanaryProbe?: boolean
   },
 ): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string; checkpoint?: TurnCheckpoint }> {
-  const { session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt, effectiveModel } = opts
+  const { session, run, spec, adapter, prompt, systemPrompt, effectiveModel } = opts
   assertAgentWorkspace(core, session.cwd)
   if (session.worktreePath) assertAgentWorkspace(core, session.worktreePath)
   core.launchingSessions.add(session.sessionId)
   const sessionMaxSens: 'normal' | 'unknown' = session.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
-  const isAcp = canonicalRuntime === 'acp'
+  const isAcp = isAcpAdapterId(adapter.id)
   const permission = normalizeWorkspacePermission(session.desiredPermission ?? spec?.workspacePermission)
     ?? (session.sandboxTier === 'seatbelt_ro' ? 'read_only' : 'ask')
   const mcpUrl = isAcp ? core.coreMcpServerUrl : undefined
@@ -191,6 +191,7 @@ export function attachExternalRuntimeExecution(
   }
 
   core.runtimeHandles.set(session.sessionId, handle)
+  const isAcp = isAcpAdapterId(adapter.id)
   const running = core.store.updateSession(
     session.sessionId,
     {
@@ -198,7 +199,7 @@ export function attachExternalRuntimeExecution(
       hasLiveExec: true,
       abortIntent: null,
       model: effectiveModel || handle.appliedModel || session.model,
-      appliedModel: handle.appliedModel ?? (extractCanonicalRuntimeId(session.runtimeId) === 'acp' ? null : effectiveModel || null),
+      appliedModel: handle.appliedModel ?? (isAcp ? null : effectiveModel || null),
       appliedEvidence: handle.appliedModel ? 'acp_session_config' : handle.appliedEvidence ?? 'runtime_start',
       pid: handle.pid ?? null,
       pgid: handle.pgid ?? null,
@@ -227,7 +228,6 @@ export function attachExternalRuntimeExecution(
   })
 
   const execPromise = (async () => {
-    const isAcp = extractCanonicalRuntimeId(session.runtimeId) === 'acp'
     // Chief ASK owns its transcript and strips the recalled history from the question.
     const persistChat = isAcp && !(spec && isChiefSpec(spec))
     let outputText = ''

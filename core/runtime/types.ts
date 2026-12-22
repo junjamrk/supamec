@@ -1,6 +1,14 @@
 export const SANDBOX_TIERS = ['seatbelt_ro', 'seatbelt_egress', 'seatbelt_rw', 'srt', 'microvm', 'ssh_remote'] as const
 export type SandboxTier = (typeof SANDBOX_TIERS)[number]
 
+/** Tiers are bookkeeping here: the agent's own sandbox and the session worktree are the boundary. */
+export const ACP_TIERS: readonly SandboxTier[] = Object.freeze(['seatbelt_ro', 'seatbelt_egress', 'seatbelt_rw'])
+
+// 旧规格中的程序名也可能经 RuntimeRegistry 解析到已安装的 ACP 程序。
+export function isAcpAdapterId(id: string): boolean {
+  return id === 'acp' || id.startsWith('acp:')
+}
+
 export const RUNTIME_SENSITIVITIES = ['normal', 'l4', 'unknown'] as const
 export type RuntimeSensitivity = (typeof RUNTIME_SENSITIVITIES)[number]
 

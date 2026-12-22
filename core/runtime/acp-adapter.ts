@@ -47,15 +47,13 @@ import {
   type RuntimeStartInput,
   type RuntimeSteerInput,
   type RuntimeSwitchModelResult,
-  type SandboxTier,
 } from './adapter.ts'
 import { assertSensitivityAllowed, defaultBinaryResolver, sanitizeChildEnv, type SandboxBinaryResolver } from './sandbox.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
+import { ACP_TIERS } from './types.ts'
 
 export type { AcpAgentConfig, AcpRuntimeAdapterOptions, SpawnProcessFn } from './acp-adapter/types.ts'
 
-/** Tiers are bookkeeping here: the agent's own sandbox and the session worktree are the boundary. */
-const ACP_TIERS: readonly SandboxTier[] = Object.freeze(['seatbelt_ro', 'seatbelt_egress', 'seatbelt_rw'])
 const IDENTITY_ENV_KEYS: readonly string[] = Object.freeze(['USER', 'LOGNAME', 'SHELL'])
 
 // Only a prompt receipt describes the cost of this turn. A usage_update is

@@ -2,7 +2,7 @@ import { tighterLimit } from './turn-limits.ts'
 import { canonicalizePath, isPathInside } from '../runtime/sandbox/env.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { SandboxTier } from '../runtime/adapter.ts'
-import type { RuntimeSensitivity } from '../runtime/types.ts'
+import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { findHelperSpec, isHelperSpec, listHelperSpecs } from './helper-spec.ts'
 import { setSessionStylePlaybookState } from './runner/shared.ts'
@@ -145,7 +145,9 @@ export async function resolveAndValidateSpawnPolicy(params: {
   const defaultPortModel = core.modelPort?.model?.trim()
   const defaultModel = defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes())
     ? defaultPortModel : 'internal/default'
-  const inherited = extractCanonicalRuntimeId(targetRuntimeId) === 'acp' ? '' : parent?.model?.trim() || defaultModel
+  const adapter = core.resolveRuntimeAdapter(targetRuntimeId)
+  const adapterId = adapter?.id ?? extractCanonicalRuntimeId(targetRuntimeId)
+  const inherited = isAcpAdapterId(adapterId) ? '' : parent?.model?.trim() || defaultModel
   const targetModel = preferred?.model?.trim() || fallback?.model?.trim() || inherited
   const targetProviderCeiling = resolveProviderSensitivityCeiling(
     targetModel,
@@ -165,7 +167,6 @@ export async function resolveAndValidateSpawnPolicy(params: {
   core.validateSandboxFloor(targetRuntimeId, targetSandboxTier)
 
   if (core.runCanaryProbeOnSpawn && !input.skipCanaryProbe) {
-    const adapter = core.resolveRuntimeAdapter(targetRuntimeId)
     if (adapter) {
       const probe = await adapter.probe({
         cwd: baseCwd,
