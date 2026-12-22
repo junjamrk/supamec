@@ -61,6 +61,7 @@ export interface LcmContextManagerOptions {
   contextWindowTokens?: number
   threshold70?: number
   keepRecentMessages?: number
+  foldBatchSize?: number
   rollupThreshold?: number
   summarizer?: (promptText: string, level: number) => Promise<string> | string
   modelPort?: ChatModelPort
@@ -74,6 +75,7 @@ export class LcmContextManager {
   private readonly contextWindowTokens: number
   private readonly threshold70: number
   private readonly keepRecentMessages: number
+  private readonly foldBatchSize: number
   private readonly rollupThreshold: number
   private readonly summarizer: (promptText: string, level: number) => Promise<string> | string
   private readonly now: () => number
@@ -86,6 +88,8 @@ export class LcmContextManager {
     this.contextWindowTokens = Math.max(500, opts.contextWindowTokens ?? 128_000)
     this.threshold70 = opts.threshold70 ?? 0.70
     this.keepRecentMessages = Math.max(2, opts.keepRecentMessages ?? 6)
+    const batch = opts.foldBatchSize ?? 2
+    this.foldBatchSize = Number.isSafeInteger(batch) && batch >= 2 ? batch : 2
     this.rollupThreshold = Math.max(2, opts.rollupThreshold ?? 4)
     const rawSummarizer = opts.summarizer
       ?? (opts.modelPort ? createModelLcmSummarizer(opts.modelPort) : buildStructuredDeterministicSummary)
@@ -163,8 +167,15 @@ export class LcmContextManager {
     const rawTail = durableToChatTurnMessages(tailTranscript)
     const combinedRaw = [...inherited.messages, ...summaryMessages, ...rawTail]
 
-    // Tier 1: fold stale large tool outputs (> 200 chars) outside recent window, preserving safety metadata
-    const staleBoundary = Math.max(0, combinedRaw.length - this.keepRecentMessages)
+    // Derive completed Tier-1 batches from the append-only prefix, including after a restart.
+    let staleBoundary = 0
+    let eligible = 0
+    for (let i = 0; i < combinedRaw.length - this.keepRecentMessages; i++) {
+      const message = combinedRaw[i]!
+      if (message.role !== 'tool' || message.output.length <= 200) continue
+      eligible++
+      if (eligible % this.foldBatchSize === 0) staleBoundary = i + 1
+    }
     const foldedAll: ChatTurnMessage[] = combinedRaw.map((m, idx) => {
       if (idx < staleBoundary && m.role === 'tool' && m.output.length > 200) {
         const preserved = formatPreservedSafetyMetadataBlock(extractSafetyMetadata(m.output, m.name))
