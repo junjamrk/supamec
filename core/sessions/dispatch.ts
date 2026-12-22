@@ -1,5 +1,28 @@
+import type { HarnessSession } from '../harness/schema.ts'
+import { SessionDirectory } from './directory.ts'
+import { productSessionId } from './memory.ts'
+import { agentSeeds } from './runs.ts'
+import { SessionPreferences } from './state.ts'
+import type { Store } from '../storage/store.ts'
 import type { HarnessEngine } from '../harness/engine.ts'
 import type { SessionRecord, SessionSeed } from './model.ts'
+
+export function canDelegate(
+  { store, harness }: { store: Store; harness?: HarnessEngine }, owner: string, session: HarnessSession,
+): boolean {
+  if (!harness || !session.agentSpecId || session.depth || session.parentSessionId || session.abortIntent ||
+      session.desiredPermission === 'read_only' || session.appliedPermission === 'read_only' ||
+      session.kind === 'helper' || session.role === 'helper' ||
+      (session.state !== 'running' && !(session.state === 'blocked' && session.blockedReason === 'policy_approval_required'))) return false
+  const spec = harness.store.getAgentSpec(session.agentSpecId)
+  if (!spec?.enabled || spec.owner !== owner || spec.workspacePermission === 'read_only') return false
+  const id = productSessionId(harness.store, session)
+  if (!id) return false
+  if (!id.startsWith('code:worktree:')) return id.startsWith('core:assistant:') || session.kind === 'chief'
+  const agents = { list: (actor: string) => agentSeeds(store.rawDb, harness, actor, 0) }
+  const directory = new SessionDirectory(owner, [agents], new SessionPreferences(store.rawDb))
+  return directory.get(id)?.record.foregroundSpecId === session.agentSpecId
+}
 
 export async function dispatchTree(
   harness: HarnessEngine,

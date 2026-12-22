@@ -211,7 +211,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         role: latest.role,
         state: latest.state,
         worktreePath: latest.worktreePath,
-        asyncBackground: input.waitForResultMs === 0 && latest.state === 'running',
+        asyncBackground: latest.state === 'running',
         summary: latest.summary,
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
@@ -309,15 +309,11 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
       if (targetSession.state === 'running' && targetSession.hasLiveExec) {
         deliveryMode = 'steered'
         await harness.steerSession(targetSessionId, input.message, 'steer')
-        if (input.waitForResultMs > 0) {
-          await harness.waitForSessionIdle(targetSessionId, input.waitForResultMs)
-        }
       } else {
         deliveryMode = 'resumed'
         const resumePromise = harness.resumeSession(targetSessionId, {
           prompt: input.message,
           postResultToBoard: true,
-          ...(input.waitForResultMs > 0 ? { timeoutMs: input.waitForResultMs } : {}),
         })
         if (input.waitForResultMs > 0) {
           await resumePromise
@@ -326,8 +322,13 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         }
       }
 
+      if (input.waitForResultMs > 0) {
+        await harness.waitForSessionIdle(targetSessionId, input.waitForResultMs)
+      }
+
       const latest = harness.store.getSession(targetSessionId) ?? targetSession
-      const finishedOutput = harness.getFinishedOutput(targetSessionId)
+      const asyncBackground = input.waitForResultMs === 0 || latest.state === 'running'
+      const finishedOutput = asyncBackground ? undefined : harness.getFinishedOutput(targetSessionId)
       return {
         ok: true,
         runId: run.runId,
@@ -335,7 +336,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         reusedSession: true,
         deliveryMode,
         state: latest.state,
-        summary: latest.summary,
+        asyncBackground,
+        summary: asyncBackground ? null : latest.summary,
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },

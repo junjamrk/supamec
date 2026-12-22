@@ -1,3 +1,6 @@
+import { canDelegate } from '../../sessions/dispatch.ts'
+import { checkDelegate, rosterTool } from './delegation.ts'
+import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
 import { checkMcpPolicy } from './policy.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -112,7 +115,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     options.packRuntime ?? (options.store?.context?.packRegistry?.runtime as CoreMcpServerOptions['packRuntime'])
   const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools)
 
-  const resolveTools = (): readonly McpShapeTool[] => {
+  const sourceTools = (): readonly McpShapeTool[] => {
     if (options.tools) {
       return filterStandaloneMcpTools(options.tools, options.allowedTools, options.toolsDeny, maxSensCeiling)
     }
@@ -142,11 +145,24 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     }
     return filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
   }
+  const { binding, harness } = options
+  const resolveTools = () => binding && harness ? sourceTools().map(rosterTool) : sourceTools()
   const initialTools = resolveTools()
   const sessionCitedTrustTags = new Set<TrustTag>()
 
   const context: ChiefToolContext = {
     ...options.binding,
+    ...(binding && harness && {
+      getTurnTaint() {
+        const session = harness.store.getSession(binding.sessionId)
+        const taintTags = [...new Set([...(options.taintTags ?? []), ...(session?.taintTags ?? [])])]
+        return { taintTags, maxSensitivity: sensitivityFromTaintTags(taintTags, session?.maxSensitivity) }
+      },
+      onTaintObserved(sensitivity, tags = []) {
+        const incoming = sensitivity === 'normal' ? tags : [...tags, sensitivity]
+        if (incoming.length) harness.store.addSessionTaint(binding.sessionId, incoming, context.clock.now().getTime())
+      },
+    }),
     owner: options.owner,
     store: options.store,
     clock: options.clock ?? new SystemClock(),
@@ -197,15 +213,18 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     },
   )
 
-  function activeTools(): readonly McpShapeTool[] {
-    const tools = isDynamicToolSource() ? resolveTools() : initialTools
-    const { binding, harness } = options
-    if (!binding || !harness) return tools
+  function activeTools(requested?: string): readonly McpShapeTool[] {
+    const all = isDynamicToolSource() ? resolveTools() : initialTools
+    const tools = requested === undefined ? all : all.filter(t => t.name === requested)
+    if (!binding || !harness) return tools.filter(t => !['list_agent_specs', 'invoke_subagent', 'send_message'].includes(t.name))
     const session = harness.store.getSession(binding.sessionId)
     const run = harness.store.getRun(binding.runId)
     if (!session || session.runId !== binding.runId || session.state === 'stopped') return []
     if (!run || run.owner !== options.owner || run.state === 'stopped' || run.outboxFrozen) return []
     const allowed = harness.resolveSessionAllowedTools(session, tools.map(tool => tool.name))
+    if ([...HELPER_STRIPPED_TOOLS].some(name => allowed.has(name)) && !canDelegate(options, options.owner, session)) {
+      for (const name of HELPER_STRIPPED_TOOLS) allowed.delete(name)
+    }
     return tools.filter(tool => allowed.has(tool.name))
   }
 
@@ -224,7 +243,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   })
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const tool = activeTools().find(t => t.name === request.params.name)
+    const tool = activeTools(request.params.name)[0]
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
     if (toolCeiling && !isSensitivityPermitted(toolCeiling, maxSensCeiling)) {
@@ -247,9 +266,11 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     try {
       const connection = options.connectionSignal?.()
       const signal = connection ? AbortSignal.any([extra.signal, connection]) : extra.signal
+      checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
       const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
       if ('error' in checked) return checked.error
       if (signal.aborted) throw new Error('MCP request cancelled')
+      checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
       const execContext: ChiefToolContext = options.policyGate
         ? { ...context, policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
         : context

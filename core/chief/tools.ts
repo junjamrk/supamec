@@ -345,6 +345,7 @@ export function registerChiefToolsInRegistry(
           ...(ctx.origin === 'agent_inferred' ? { origin: ctx.origin } : {}),
           maxSensitivity: ctx.maxSensitivity === 'normal' || resolved.maxSensitivity === 'normal'
             ? 'normal' : ctx.maxSensitivity === 'unknown' ? 'unknown' : resolved.maxSensitivity,
+          getTurnTaint: ctx.getTurnTaint ?? resolved.getTurnTaint,
           onTaintObserved: ctx.onTaintObserved ?? resolved.onTaintObserved,
           onMemoryCitation: ctx.onMemoryCitation ?? resolved.onMemoryCitation,
           onCitation: ctx.onCitation ?? resolved.onCitation,

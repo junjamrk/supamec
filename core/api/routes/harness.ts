@@ -17,6 +17,7 @@ import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMod
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
 import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
+import { canDelegate } from '../../sessions/dispatch.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
   ApiError,
@@ -435,6 +436,13 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     }
     const parsed = harnessAddAgentRequest.safeParse(await readJson(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid add-agent payload')
+    if (!auth.isOwnerToken) {
+      const caller = deps.harness.store.getSession(auth.sessionClaims!.sessionId)
+      if (!caller || caller.runId !== run.runId || !canDelegate(deps, owner, caller) ||
+          !deps.harness.resolveSessionAllowedTools(caller, ['spawn']).has('spawn')) {
+        throw new ApiError(403, 'Foreground session with spawn permission required')
+      }
+    }
     const spawned = await deps.harness.spawn({
       runId: run.runId,
       ...(auth.isOwnerToken ? {} : { parentSessionId: auth.sessionClaims!.sessionId }),

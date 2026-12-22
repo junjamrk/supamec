@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import { defineAgentToolSchema, type DefineAgentToolInput } from '../../harness/agent-spec.ts'
+import { hasHelperBinding, listHelperSpecs } from '../../harness/helper-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../../harness/chief-spec.ts'
 import {
   checkedAgentSpecElevation,
@@ -44,6 +45,14 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
     readOnly: true,
     inputSchema: z.object({ includeDeleted: z.boolean().optional() }).strict(),
     async execute(input, ctx) {
+      if (ctx.sessionId) {
+        const store = ctx.harness?.store ?? ctx.store.harness
+        const self = store.getSession(ctx.sessionId)?.agentSpecId
+        const specs = listHelperSpecs(store, ctx.owner)
+          .filter(spec => spec.specId !== self && hasHelperBinding(spec))
+          .map(({ specId, name, description }) => ({ specId, name, description }))
+        return { ok: true, count: specs.length, specs }
+      }
       if (ctx.agentSpecSync?.listSpecs && !input.includeDeleted) {
         const specs = await ctx.agentSpecSync.listSpecs(ctx.owner)
         return { ok: true, count: specs.length, specs }
@@ -245,7 +254,8 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         if (existingRun.owner !== ctx.owner) return { ok: false, error: 'Run owner mismatch' }
         runId = existingRun.runId
         const sessions = ctx.harness.store.listSessions({ runId })
-        parentSessionId = sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId ?? null
+        parentSessionId = sessions.find(s => s.sessionId === ctx.sessionId)?.sessionId
+          ?? sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId ?? null
         if (parentSessionId && (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal')) {
           ctx.harness.store.addSessionTaint(
             parentSessionId,

@@ -1,6 +1,6 @@
-import { listHelperSpecs } from '../harness/helper-spec.ts'
+import { hasHelperBinding, listHelperSpecs } from '../harness/helper-spec.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
-import { extractCanonicalRuntimeId, type AgentSpec } from '../harness/schema.ts'
+import type { AgentSpec } from '../harness/schema.ts'
 import { wrapUntrustedData } from './context-assembler.ts'
 import { ownerChoice } from './owner-decision.ts'
 import type { ChiefSwarmSubtask, ReadonlyHelperFanoutSpec, SwarmReadonlySubquery, TurnContextState } from './stage-types.ts'
@@ -19,7 +19,7 @@ export async function assignReadonlyHelpers(
   const { triageModel: model, durableStore: store, resolvedCtx: ctx } = turn
   const rubricVersion = 'chief-helper-v1'
   const available = listHelperSpecs(store, ctx.owner)
-    .filter(s => s.description?.trim() && (s.model.trim() || extractCanonicalRuntimeId(s.runtimeId) === 'acp') &&
+    .filter(s => s.description?.trim() && hasHelperBinding(s) &&
       turn.harness.canLaunchRuntime(s.runtimeId))
   const roster = new Map(available.map((s, i) => ['a' + i, s] as const))
   const assistants = Object.fromEntries([...roster].map(([key, s]) => [key, s.description]))

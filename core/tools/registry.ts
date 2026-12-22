@@ -168,6 +168,7 @@ export interface ToolExecutionContext {
     pageSha?: string
     commitSha?: string
   }) => void
+  readonly getTurnTaint?: ChiefToolContext['getTurnTaint']
   readonly onTaintObserved?: (sensitivity: SensitivityLevel, tags?: readonly string[]) => void
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
@@ -235,7 +236,8 @@ const SANDBOX_REQUIREMENT_RANK: Readonly<Record<ToolSandboxRequirement, number>>
   microvm: 3,
 }
 
-const HELPER_STRIPPED_TOOLS = immutableSet<string>([
+export const HELPER_STRIPPED_TOOLS = immutableSet<string>([
+  'invoke_subagent', 'send_message', 'list_agent_specs', 'run_workflow',
   'define_agent',
   'spawn',
   'harness_spawn',

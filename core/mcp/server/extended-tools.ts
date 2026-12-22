@@ -165,7 +165,8 @@ export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
   }
 
   const selected: McpShapeTool[] = [...base]
-  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board', 'read_skill']) {
+  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board', 'read_skill',
+    'list_agent_specs', 'invoke_subagent', 'send_message']) {
     const tool = byName.get(name)
     if (tool) selected.push(tool)
   }

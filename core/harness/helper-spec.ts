@@ -1,7 +1,7 @@
 import { resolve, sep } from 'node:path'
 import { resolveMecPaths } from '../storage/paths.ts'
 import { isChiefSpec } from './chief-spec.ts'
-import type { AgentSpec } from './schema.ts'
+import { extractCanonicalRuntimeId, type AgentSpec } from './schema.ts'
 import type { HarnessStore } from './store.ts'
 
 const helperTerms = [
@@ -21,6 +21,10 @@ export function isHelperSpec(spec: AgentSpec): boolean {
 
 export function listHelperSpecs(store: Pick<HarnessStore, 'listAgentSpecs'>, owner: string): AgentSpec[] {
   return store.listAgentSpecs(owner, { includeDeleted: false, includeDisabled: false }).filter(isHelperSpec)
+}
+
+export function hasHelperBinding(spec: AgentSpec): boolean {
+  return Boolean(spec.model.trim() || extractCanonicalRuntimeId(spec.runtimeId) === 'acp')
 }
 
 export function findHelperSpec(specs: readonly AgentSpec[], role: string): AgentSpec | null {

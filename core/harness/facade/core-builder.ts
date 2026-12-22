@@ -1,3 +1,4 @@
+import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -252,7 +253,7 @@ export function createHarnessCoreState(
           )
         }
         if (denyOverrides.has('__READ_ONLY__')) {
-          for (const writeName of ['write_file', 'edit_file', 'apply_patch', 'git_commit', 'git_push', 'create_draft', 'submit_draft', 'execute_external_action', 'record_reversible_write', 'define_agent', 'spawn', 'harness_spawn', 'run_workflow', 'task_create', 'task_claim', 'task_update', 'switch_model']) {
+          for (const writeName of ['write_file', 'edit_file', 'apply_patch', 'git_commit', 'git_push', 'create_draft', 'submit_draft', 'execute_external_action', 'record_reversible_write', 'define_agent', 'spawn', 'harness_spawn', 'invoke_subagent', 'send_message', 'run_workflow', 'task_create', 'task_claim', 'task_update', 'switch_model']) {
             allowed.delete(writeName)
           }
         }
@@ -289,11 +290,8 @@ export function createHarnessCoreState(
       }
     }
 
-    if (session.kind === 'helper' || session.role === 'helper') {
-      allowed.delete('define_agent')
-      allowed.delete('spawn')
-      allowed.delete('harness_spawn')
-      allowed.delete('handoff_to_agent')
+    if (session.parentSessionId || session.depth || session.kind === 'helper' || session.role === 'helper') {
+      for (const name of HELPER_STRIPPED_TOOLS) allowed.delete(name)
     }
     return allowed
   }
