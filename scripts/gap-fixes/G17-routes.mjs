@@ -10,7 +10,7 @@ assert.equal(process.env.MEC_NETWORK_DISABLED, '1')
 function request(model, history = []) {
   const user = content => ({ role: 'user', content })
   return { model, instructions: '固定', sensitivity: 'normal', tools: [],
-    messages: [user('折叠'), ...history], messagesForCache: () => [user('完整'), ...history] }
+    messages: [user('折叠'), ...history], selectMessages: supported => [user(supported ? '完整' : '折叠'), ...history] }
 }
 
 test('只按实际协议、已有断点和原生地址判断，未知兼容地址不得仅凭路径或模型名开启', () => {

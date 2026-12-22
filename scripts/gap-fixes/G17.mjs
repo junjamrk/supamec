@@ -5,6 +5,8 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Store } from '../../core/storage/store.ts'
+import { bindChiefModel } from '../../core/chief/dispatch.ts'
+import { wrapSessionModelPort } from '../../core/harness/runner/shared.ts'
 import { HarnessAgentLoop } from '../../core/harness/agent-loop.ts'
 import { LcmContextManager, createLcmTools } from '../../core/harness/lcm.ts'
 import { createModelRouter } from '../../core/model/router.ts'
@@ -39,7 +41,7 @@ function respond(res, provider, body, i) {
   res.end('data: ' + JSON.stringify({ model, choices: [], usage }) + '\n\ndata: [DONE]\n\n')
 }
 
-async function sample(label, { route = () => 'silent', foldBatchSize, window, plain, fallback } = {}) {
+async function sample(label, { route = () => 'silent', foldBatchSize, window, plain, fallback, short } = {}) {
   const db = new Store(':memory:')
   const store = db.harness
   const ledger = new UsageLedger({ db: db.rawDb, owner: 'owner', now: () => Date.now() })
@@ -76,17 +78,24 @@ async function sample(label, { route = () => 'silent', foldBatchSize, window, pl
     const { sessionId } = store.createSession({ runId: run.runId, runtimeId: 'internal', role: 'worker',
       cwd: process.env.TMPDIR, sandboxTier: 'seatbelt_rw', bootEpoch: 'test', budgetTokens: 2000000 })
     const summaries = []
+    const prompts = []
+    const report = i => short ? { ...readStep(i, 40), body: 'x'.repeat(108) } : readStep(i, 40)
     const lcm = new LcmContextManager({ store, sessionId, foldBatchSize, contextWindowTokens: window,
-      summarizer: () => '已核对', onCompacted: ({ node }) => summaries.push(node) })
-    const modelPort = plain ? { model: router.model, turn: req => router.turn(req) } : router
+      summarizer: prompt => { prompts.push(prompt); return '已核对' }, onCompacted: ({ node }) => summaries.push(node) })
+    let modelPort = plain ? { model: router.model, turn: req => router.turn(req) } : router
+    if (short) {
+      const dispatch = bindChiefModel({ kind: 'model', spec: {}, model: route(1) + ':fixture', port: modelPort }, () => 'normal')
+      modelPort = wrapSessionModelPort(dispatch.port, new AbortController().signal)
+    }
     const loop = new HarnessAgentLoop({
+      modelContext: short ? { scope: 'owner', prefix: '仅本模型可见。' } : undefined,
       sessionId, modelPort, model: route(1) + ':fixture', maxTurns: 12, budgetTokens: 2000000, lcm, durableStore: store,
       systemPrompt: '按顺序检查材料，保留所有证据编号。', tools: [{
         name: 'read', description: '取第 i 份材料', readOnly: true,
         parameters: { type: 'object', properties: { i: { type: 'integer' } }, required: ['i'] },
         async execute({ i }) {
           if (route(i) !== route(i + 1)) loop.switchModel(route(i + 1) + ':fixture')
-          return readStep(i, 40)
+          return report(i)
         },
       }],
     })
@@ -115,11 +124,18 @@ async function sample(label, { route = () => 'silent', foldBatchSize, window, pl
     const expand = createLcmTools(store).find(t => t.name === 'lcm_expand')
     for (const [index, tool] of tools.entries()) {
       const range = { startSeq: tool.seq, endSeq: tool.seq, includeTranscript: true }
-      assert.equal(expand.execute(range, sessionId).transcript[0].content, JSON.stringify(readStep(index + 1, 40)))
+      assert.equal(expand.execute(range, sessionId).transcript[0].content, JSON.stringify(report(index + 1)))
       assert.throws(() => expand.execute({ ...range, sessionId: 'outside' }, sessionId), /current session/)
     }
     assert.equal(store.listSummaryNodes(sessionId).length, summaries.length)
     if (!window) assert.equal(summaries.length, 0)
+    if (short) {
+      assert(raw[0].includes('仅本模型可见。'))
+      assert.equal(tools[0].content.length, 201)
+      assert.equal(prompts.length, 1)
+      assert(prompts[0].includes('检查十二份报告。'))
+      assert(!prompts[0].includes('仅本模型可见。'))
+    }
     for (const node of summaries) {
       assert(node.metadata.taintTags.includes('sensitivity:l4'))
       assert.deepEqual(expand.execute({ nodeId: node.nodeId, includeTranscript: true }, sessionId).transcript.map(m => m.content),
@@ -209,4 +225,16 @@ test('按实际发送长度触发 70% 压缩，并能安全展开', async () => 
   assert.ok(first(control) > 1)
   assert.equal(first(cached), first(control))
   assert.ok(cached.summaries.length > 0)
+})
+
+test('短工具结果折叠后反而更长时，按选中视图的水位调度，摘要排除私有上下文', async () => {
+  const first = t => t.raw.findIndex(line => line.includes('LCM Summary node=')) + 1
+  const opts = { window: 920, short: true }
+  const folded = await sample('短输出未报', opts)
+  const full = await sample('短输出未折', { ...opts, foldBatchSize: 9 })
+  const cached = await sample('短输出缓存', { ...opts, route: () => 'report' })
+  console.log('窗口 920，首次携带摘要的请求，折叠、完整、实报', first(folded), first(full), first(cached))
+  assert.equal(first(folded), 11)
+  assert.equal(first(full), 12)
+  assert.equal(first(cached), first(full))
 })
