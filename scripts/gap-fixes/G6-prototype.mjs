@@ -46,7 +46,7 @@ async function fixture(url,lang,theme,width,height) {
     }
     await viaSettings()
     await snapshot(page,dir,'默认上限')
-    for(const [i,bad] of [[0,'0'],[0,'1.1'],[0,'9007199254740992'],[1,'-1'],[1,'1.5'],[2,'0'],[2,'2147483.648'],[2,'0.0001']]){
+    for(const [i,bad] of [[0,'0'],[0,'1.1'],[0,'9007199254740992'],[1,'0'],[1,'-1'],[1,'1.5'],[2,'0'],[2,'2147483.648'],[2,'0.0001']]){
       await field(page,i).fill(bad)
       assert(!await field(page,i).evaluate(e=>e.checkValidity()),fields[i]+' 不应接受 '+bad)
       await field(page,i).fill('')
