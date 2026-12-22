@@ -2,6 +2,7 @@ import { createFeishuPack } from '../../packs/feishu/index.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
@@ -763,25 +764,24 @@ describe('fallback helpers', () => {
     }
 
     let triageCalls = 0
+    let deepCalls = 0
     let chiefTurn = 0
     const badChatModel: ModelPort = {
       model: 'mock-triage',
       async generate<T>(req: ModelRequest<T>): Promise<T> {
-        triageCalls += 1
-        return req.output.parse({
-          items: [{
-            kind: 'request',
-            anchor: msgRef,
-            refersTo: null,
-            // Ungrounded state + banned phrase -> must degrade via degradeChatTitle!
-            summary: '发布单已通过，仅供参考',
-            quote: '请帮我看下发布单',
-            counterparty: peer,
-            dueAt: null,
-            confidence: 'high',
-            urgency: 'today',
-          }],
-        })
+        if (req.usageContext?.stage === 'deep') {
+          deepCalls++
+          return req.output.parse({
+            summary: '发布单已通过，仅供参考', quote: '请帮我看下发布单',
+            dueAt: '2026-12-05T09:00:00.000Z', replyText: null,
+          })
+        }
+        triageCalls++
+        assert.deepEqual(JSON.parse(req.context).items.map((item: { id: string }) => item.id), [msgRef])
+        return req.output.parse({ items: [{ id: msgRef, answers: {
+          needs_owner: true, worth_knowing: false, commitment: false, urgency: 'normal',
+          same_matter: 'none', answered: false, should_speak: false,
+        } }] })
       },
     }
     const badChiefModel: ChatModelPort = {
@@ -862,7 +862,18 @@ describe('fallback helpers', () => {
     assert.equal(ledgerRes.status, 200)
     const ledgerBody = await ledgerRes.json() as { pending_me: Array<{ conclusion: string }> }
     assert.equal(triageCalls, 1)
+    assert.equal(deepCalls, 1)
     assert.deepEqual(ledgerBody.pending_me.map(item => item.conclusion), ['请帮我看下发布单'])
+    const db = new DatabaseSync(join(dir, 'state.sqlite'), { readOnly: true })
+    try {
+      const observed = db.prepare('SELECT summary, quote, due_at, would_notify FROM observe_decisions WHERE owner=? AND anchor=?')
+        .all(owner, msgRef)
+      assert.deepEqual(observed.map(row => ({ ...row })), [{
+        summary: '请帮我看下发布单', quote: '请帮我看下发布单', due_at: null, would_notify: 0,
+      }])
+    } finally {
+      db.close()
+    }
   })
 })
 
