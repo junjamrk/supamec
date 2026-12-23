@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
@@ -128,11 +128,26 @@ describe('更新前就保存好的密钥连接', () => {
   })
 
   it('程序还没装好时幕僚说的是人话，而不是一句 route', () => {
-    const failure = new ProgramMissingError()
-    assert.ok(failure instanceof ModelFailure)
-    assert.equal(failure.kind, 'route', '仍按路由失败处理，不改变调用方的判断')
-    assert.doesNotMatch(failure.message, /Structured model/u, '本人读到的不能是内部代号')
-    assert.match(failure.message, /本机程序/u)
+    for (const failure of [new ProgramMissingError(true), new ProgramMissingError(false)]) {
+      assert.ok(failure instanceof ModelFailure)
+      assert.equal(failure.kind, 'route', '仍按路由失败处理，不改变调用方的判断')
+      assert.doesNotMatch(failure.message, /Structured model/u, '本人读到的不能是内部代号')
+      assert.match(failure.message, /本机程序/u)
+    }
+    // 只有真的在装才能说在装；没在装就要说没装上，并告诉本人怎么再来一次。
+    assert.match(new ProgramMissingError(true).message, /正在/u)
+    assert.doesNotMatch(new ProgramMissingError(false).message, /正在/u)
+    assert.match(new ProgramMissingError(false).message, /试答/u)
+  })
+
+  it('接入表单里的这句话也不许说正在装，它是装失败之后才出现的', () => {
+    const i18n = readFileSync(new URL('../../clients/supamec-web/public/i18n.js', import.meta.url), 'utf8')
+    const texts = [...i18n.matchAll(/connect_program_missing: "([^"]*)"/gu)].map(match => match[1]!)
+    assert.ok(texts.length >= 2, '少了语言')
+    for (const text of texts) {
+      assert.doesNotMatch(text, /正在|Installing it now/u, '装失败之后不能还说在装：' + text)
+      assert.match(text, /试答|Test/u, '没有告诉本人怎么再来一次：' + text)
+    }
   })
 
   it('没有在用的连接不触发安装', async t => {

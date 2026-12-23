@@ -21,8 +21,9 @@ function route<T>(ctx: RouterExecutionContext, request: Turn | Request<T>) {
   const { providerId:id, model } = target
   const provider = ctx.providers.get(id)
   if (!provider || !provider.enabled || guessProvider(provider.baseUrl)?.baseUrl !== provider.baseUrl) throw new ModelFailure('route')
-  const program = keyProgram(ctx.options.getPrograms?.(), provider)
-  if (!program) throw new ProgramMissingError()
+  const programs = ctx.options.getPrograms?.()
+  const program = keyProgram(programs, provider)
+  if (!program) throw new ProgramMissingError(programs?.installing() === true)
   const { authCommand, baseUrl, wireApi } = provider
   const local = isLocalEndpoint(baseUrl)
   const secret = authCommand && ctx.options.secretFor?.(id, baseUrl, authCommand.args[0])

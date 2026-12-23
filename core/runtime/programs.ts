@@ -127,6 +127,11 @@ export class ProgramDirectory {
     return this.pending
   }
 
+  /** 只有确实在装的时候界面才能说「正在补装」。 */
+  installing(id?: Installable): boolean {
+    return id ? this.installs.has(id) : this.installs.size > 0
+  }
+
   install(id: Installable): Promise<void> {
     const current = this.installs.get(id)
     if (current) return current
