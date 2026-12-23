@@ -121,7 +121,8 @@ function rescheduledDeadline(atMs: number, text: string, claimedIso: string | nu
     return { dueAt: new Date(claimedMs).toISOString(), basis: (dated ? 'explicit' : 'inferred') as DeadlineBasis }
   }
   const pieces = text.split(/(?:改到|改为|改成|推迟到|提前到|延后到|延期到|顺延到|挪到|改在)/u)
-  const tail = pieces.at(-1)!
+  // “晚点再细说”不是晚上；“零点”就是 0 点。
+  const tail = pieces.at(-1)!.replace(/(?<![今明当])晚[点些]/gu, '').replace(/零点/gu, '0点')
   const offset = relativeOffset(tail)
   if (offset !== undefined) return { dueAt: new Date(atMs + offset).toISOString(), basis: 'relative' as DeadlineBasis }
   const head = pieces.slice(0, -1).join('')
@@ -154,9 +155,9 @@ function rescheduledDeadline(atMs: number, text: string, claimedIso: string | nu
   const start = named ?? clauseDay(head, base) ?? base
   const day = endOfDay ? addDays(start, 1) : start
   // 没点名日子的「凌晨1点」指接下来的那个凌晨，当天的早已过去。
-  const days = !named && /凌晨/u.test(tail) ? [day, addDays(day, 1)] : [day]
+  const days = !named && !endOfDay && (hour === 0 || /凌晨/u.test(tail)) ? [day, addDays(day, 1)] : [day]
   const basis: DeadlineBasis = /\d{1,2}月\d{1,2}[日号]|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/u.test(tail) ? 'explicit' : 'relative'
-  for (const on of days) for (const candidate of period || hour >= 12 ? [hour] : [hour, hour + 12]) {
+  for (const on of days) for (const candidate of period || hour === 0 || hour >= 12 ? [hour] : [hour, hour + 12]) {
     const dueAt = zonedWallClockToIso(on.year, on.month, on.day, candidate, minute, timeZone)
     if (Date.parse(dueAt) > atMs && Date.parse(dueAt) <= atMs + MAX_FUTURE_MS) return { dueAt, basis }
   }
