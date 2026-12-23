@@ -211,6 +211,8 @@ export function attachExternalRuntimeExecution(
   }
 
   core.runtimeHandles.set(session.sessionId, handle)
+  // Whether this turn carried on the program's own session, before the launch overwrote the record.
+  const resumedNativeSession = Boolean(session.nativeSessionId?.trim())
   const isAcp = isAcpAdapterId(adapter.id)
   const running = core.store.updateSession(
     session.sessionId,
@@ -396,11 +398,16 @@ export function attachExternalRuntimeExecution(
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
           const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
             && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
-          // A usage_update reports the cost of every turn so far, so only its growth belongs to this turn.
+          // A usage_update reports the cost of the native session. A program that resumes one reports
+          // the total so far, so only its growth belongs to this turn; one that opens a new session
+          // every turn reports this turn alone, and a count that fell back is a fresh one too.
           const reportedCostUsd = contextUsage?.costUsd
-          const costDelta = typeof reportedCostUsd === 'number' && Number.isFinite(reportedCostUsd)
-            ? Math.max(0, reportedCostUsd - (current.costUsd ?? 0))
-            : 0
+          const priorCostUsd = current.costUsd ?? 0
+          const costDelta = typeof reportedCostUsd !== 'number' || !Number.isFinite(reportedCostUsd)
+            ? 0
+            : resumedNativeSession && reportedCostUsd >= priorCostUsd
+              ? reportedCostUsd - priorCostUsd
+              : Math.max(0, reportedCostUsd)
           const maxCostUsd = spec?.budget?.maxCostUsd
           const overCost = maxCostUsd !== undefined && maxCostUsd > 0
             && (current.costUsd ?? 0) + costDelta >= maxCostUsd

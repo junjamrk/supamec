@@ -271,6 +271,62 @@ describe('ACP agents in the harness', () => {
     )
   })
 
+  for (const shape of ['a running total', 'a fresh count each turn'] as const) {
+    it(`adds up what a program reports as ${shape}`, async (t) => {
+      const { dir, hStore } = openHarnessStore(t)
+      const keepsNativeSession = shape === 'a running total'
+      let reported = 0
+      const turns: string[] = []
+      const registry = new RuntimeRegistry()
+      registry.register({
+        id: 'acp:priced',
+        async probe() { return { ok: true, available: true, runtimeId: 'acp:priced', canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
+        async start(req) {
+          turns.push(req.prompt ?? '')
+          // Pi opens a new native session every turn and never hands its id back to be stored.
+          return {
+            sessionId: req.sessionId, runId: req.runId, runtimeId: 'acp:priced', sandboxTier: req.sandboxTier,
+            ...(keepsNativeSession ? { nativeSessionId: 'nat-priced' } : {}),
+          }
+        },
+        async steer() {},
+        events(handle): AsyncIterable<RuntimeEvent> {
+          return { async *[Symbol.asyncIterator]() {
+            const base = { sessionId: handle.sessionId, runId: handle.runId, runtimeId: 'acp:priced', ts: new Date().toISOString() }
+            reported = keepsNativeSession ? reported + 0.4 : 0.4
+            yield { type: 'usage', ...base, used: 10, size: 100, costUsd: reported }
+            yield { type: 'completed', ...base, text: 'ok', stopReason: 'end_turn' }
+          } }
+        },
+        async abort() {},
+        async dispose() {},
+      } satisfies RuntimeAdapter)
+      const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+      hStore.upsertAgentSpec({
+        owner: OWNER, specId: 'priced', name: 'Priced', description: 'reports a cost', role: 'custom',
+        runtimeId: 'acp:priced', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { maxCostUsd: 1 },
+      })
+      const { run } = engine.startRun({ owner: OWNER, title: 'cost shape' })
+      const sessionId = (await engine.spawn({
+        runId: run.runId, mode: 'single', agentSpecId: 'priced', source: 'owner_ui', cwd: dir,
+        prompt: 'turn 1', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+      })).sessions[0]!.sessionId
+      assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+      for (let i = 2; i <= 6; i += 1) {
+        const steered = await engine.steerSession(sessionId, 'turn ' + i)
+        if (steered.state === 'blocked') break
+        assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+      }
+      const session = hStore.getSession(sessionId)!
+      assert.equal(
+        Number((session.costUsd ?? 0).toFixed(2)), Number((turns.length * 0.4).toFixed(2)),
+        `every turn of $0.40 must be counted once (${turns.length} turns ran)`,
+      )
+      assert.equal(session.blockedReason, 'budget_exceeded', "the owner's cost limit must stop it")
+      assert.equal(turns.length, 3, 'three turns of $0.40 reach a $1.00 limit')
+    })
+  }
+
   it('revokes the session token when the program fails to launch', async (t) => {
     const { dir, hStore } = openHarnessStore(t)
     const secret = 'acp-harness-session-token-secret-32'
