@@ -24,7 +24,10 @@ function verified(claims: z.infer<typeof claim>[], passages: Map<string, Documen
   const sentences = new Intl.Segmenter(undefined, { granularity: 'sentence' })
   for (const item of claims) {
     const statement = item.statement.trim()
-    if (!statement || /[\r\n]|\[\s*\d+\s*\]/u.test(statement) || [...sentences.segment(statement)].length !== 1) continue
+    if (!statement || /[\r\n]|\[\s*\d+\s*\]/u.test(statement)) continue
+    // Segmentation splits after an abbreviation or an inner quotation, so a verbatim quote counts as one sentence.
+    const quoted = item.citations.some(({ quote }) => quote.includes(statement))
+    if (!quoted && [...sentences.segment(statement)].length !== 1) continue
     const citations: DocumentExcerpt[] = []
     for (const { passage, quote } of item.citations) {
       const part = passages.get(passage)

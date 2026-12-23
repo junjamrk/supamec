@@ -269,17 +269,23 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       )
     }
 
+    // Aborts once this call returns, so no authorization granted for it outlives it.
+    const call = new AbortController()
     try {
       const connection = options.connectionSignal?.()
-      const signal = connection ? AbortSignal.any([extra.signal, connection]) : extra.signal
+      const signal = AbortSignal.any(connection ? [extra.signal, connection, call.signal] : [extra.signal, call.signal])
       checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
       const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
       if ('error' in checked) return checked.error
       if (signal.aborted) throw new Error('MCP request cancelled')
       checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
-      const execContext: ChiefToolContext = options.policyGate
-        ? { ...context, policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
-        : context
+      const execContext: ChiefToolContext = {
+        ...context,
+        signal,
+        ...(options.policyGate
+          ? { policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
+          : {}),
+      }
       const result = await tool.execute(parsed.data, execContext)
       const structuredContent =
         result && typeof result === 'object' && !Array.isArray(result)
@@ -303,6 +309,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
           }),
         }],
       }
+    } finally {
+      call.abort()
     }
   })
 

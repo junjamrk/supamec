@@ -8,13 +8,17 @@ import {
   enforceAgentSpecElevation,
 } from '../../harness/facade/lifecycle.ts'
 import {
+  canSessionReadTaint,
   isExternalCliRuntime,
   isSensitivityPermitted,
   sensitivityFromTaintTags,
+  sessionSensitivityTags,
+  WITHHELD_RESULT,
   workspaceModeV4Schema,
 } from '../../harness/schema.ts'
 import type { McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { createAntigravityDelegationTools } from './antigravity-delegation-tools.ts'
+import { collectInline, waitInline } from './inline-result.ts'
 
 export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
   'write_file',
@@ -306,11 +310,13 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         prompt: input.prompt, autoStart: shouldStart, postResultToBoard: true, requestId: input.requestId,
       })
 
-      if (shouldStart && (input.waitForResultMs ?? 0) > 0) {
-        await Promise.all(spawned.sessions.map(s => ctx.harness!.waitForSessionIdle(s.sessionId, input.waitForResultMs!)))
+      const waitMs = shouldStart ? (input.waitForResultMs ?? 0) : 0
+      if (waitMs > 0) {
+        await Promise.all(spawned.sessions.map(s => waitInline(ctx, ctx.harness!, s.sessionId, waitMs)))
       }
 
       const latestSessions = spawned.sessions.map(s => ctx.harness!.store.getSession(s.sessionId) ?? s)
+      if (!spawned.deduplicated) for (const s of latestSessions) collectInline(ctx, s, waitMs)
       const boardMessages = parentSessionId
         ? ctx.harness.readBoard({ runId, sessionId: parentSessionId, limit: 20 }).messages
         : ctx.harness.store.readBoardMessages(runId, { limit: 20 })
@@ -356,25 +362,29 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       const sessions = ctx.harness.store.listSessions({ runId: run.runId })
-      const rootOrFirst = sessions.find(s => s.depth === 0) ?? sessions[0]
+      // Read and post as the calling session, so redaction uses its own clearance.
+      const actor = sessions.find(s => s.sessionId === ctx.sessionId) ?? sessions.find(s => s.depth === 0) ?? sessions[0]
       if (input.action === 'post') {
         if (!input.body) return { ok: false, error: 'body is required for post' }
-        if (!rootOrFirst) return { ok: false, error: 'No session exists in run to post from' }
+        if (!actor) return { ok: false, error: 'No session exists in run to post from' }
         const extraTags = [...turnTaint.taintTags, ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : [])]
         const posted = ctx.harness.postBoard({
-          runId: run.runId, fromSessionId: rootOrFirst.sessionId, toSessionId: input.toSessionId ?? null,
+          runId: run.runId, fromSessionId: actor.sessionId, toSessionId: input.toSessionId ?? null,
           topic: input.topic ?? 'general', body: input.body, ...(extraTags.length > 0 ? { taintTags: extraTags } : {}),
         })
         return { ok: true, message: posted }
       }
-      if (!rootOrFirst) return { ok: true, runId: run.runId, messages: [] }
-      const readRes = ctx.harness.readBoard({ runId: run.runId, sessionId: rootOrFirst.sessionId, topic: input.topic, limit: input.limit ?? 30 })
+      if (!actor) return { ok: true, runId: run.runId, messages: [] }
+      const readRes = ctx.harness.readBoard({ runId: run.runId, sessionId: actor.sessionId, topic: input.topic, limit: input.limit ?? 30 })
       for (const m of readRes.messages) {
         const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
         if (msgSens !== 'normal' || m.taintTags.length > 0) ctx.onTaintObserved?.(msgSens, m.taintTags)
         ctx.onMemoryCitation?.({ trustTag: m.trustTag, sensitivity: msgSens, sourceRef: `board:${m.msgId}` })
       }
-      return { ok: true, runId: run.runId, messages: readRes.messages, mergedTaintTags: readRes.mergedTaintTags }
+      return {
+        ok: true, runId: run.runId, messages: readRes.messages, mergedTaintTags: readRes.mergedTaintTags,
+        ...(readRes.redactedCount > 0 ? { redactedCount: readRes.redactedCount, withheld: WITHHELD_RESULT } : {}),
+      }
     },
   }
 
@@ -399,13 +409,19 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
       if (input.action === 'list_runs') {
         const runs = ctx.harness.store.listRuns({ owner: ctx.owner, limit: 20 })
+        const reader = ctx.sessionId ? ctx.harness.store.getSession(ctx.sessionId) : null
         return {
           ok: true,
           runs: runs.map(r => ({
             runId: r.runId, title: r.title, state: r.state, outboxFrozen: r.outboxFrozen,
-            sessions: ctx.harness!.store.listSessions({ runId: r.runId }).map(s => ({
-              sessionId: s.sessionId, role: s.role, runtimeId: s.runtimeId, model: s.model, state: s.state, summary: s.summary,
-            })),
+            sessions: ctx.harness!.store.listSessions({ runId: r.runId }).map(s => {
+              const readable = !reader || canSessionReadTaint(reader, sessionSensitivityTags(s))
+              return {
+                sessionId: s.sessionId, role: s.role, runtimeId: s.runtimeId, model: s.model, state: s.state,
+                summary: readable ? s.summary : null,
+                ...(readable ? {} : { withheld: WITHHELD_RESULT }),
+              }
+            }),
           })),
         }
       }

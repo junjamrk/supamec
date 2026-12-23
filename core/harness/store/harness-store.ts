@@ -8,6 +8,7 @@ import type {
   DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessRun, HarnessSession,
   HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
+import { revokeToken } from '../../security/session-token.ts'
 import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'
 import { WorkspaceCheckpoints } from './workspace-checkpoints.ts'
 import { HarnessApprovalStore, isMcpApproval } from './approvals.ts'
@@ -87,6 +88,10 @@ export class HarnessStore {
         }
       })
     }
+  }
+
+  revokeSessionToken({ ttlSeconds, ...token }: { jti: string; sessionId: string; runId: string; ttlSeconds: number }): void {
+    revokeToken(this.db, { ...token, expiresAt: Math.ceil(Date.now() / 1000) + ttlSeconds })
   }
 
   runInTransaction<T>(work: () => T): T {

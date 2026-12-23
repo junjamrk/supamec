@@ -1,21 +1,24 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import {
-  type HarnessSession,
+  canSessionReadTaint,
   isExternalCliRuntime,
   isSensitivityPermitted,
   maxSensitivityLevel,
   sensitivityFromTaintTags,
+  sessionSensitivityTags,
+  WITHHELD_RESULT,
+  type HarnessSession,
 } from '../../harness/schema.ts'
 import { workflowAgentStepSchema } from '../../harness/tools/schemas.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
+import { collectInline, waitInline } from './inline-result.ts'
 
-function collectInline(ctx: ChiefToolContext, child: HarnessSession, waitMs: number) {
-  if (!waitMs || !ctx.sessionId || child.parentSessionId !== ctx.sessionId || child.state !== 'waiting' || !child.summary) return
-  const completed = ctx.harness?.listPendingWakeups(ctx.sessionId).findLast(item =>
-    item.kind === 'child_completed' && item.sourceSessionId === child.sessionId && item.payload.summary === child.summary?.slice(0, 300))
-  if (completed) ctx.harness?.store.markWakeupsDelivered([completed.id], ctx.clock.now().getTime())
+/** Whether the calling session may read this helper's own result. */
+function canReadResult(ctx: ChiefToolContext, child: HarnessSession): boolean {
+  const reader = ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null
+  return !reader || canSessionReadTaint(reader, sessionSensitivityTags(child))
 }
 
 function resolveOrStartChiefRun(
@@ -196,13 +199,12 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
           postResultToBoard: true,
         })
       }
-      if (input.waitForResultMs > 0) {
-        await harness.mailbox.waitForInlineResult(child.sessionId, input.waitForResultMs)
-      }
+      await waitInline(ctx, harness, child.sessionId, input.waitForResultMs)
 
       const latest = harness.store.getSession(child.sessionId) ?? child
       if (!spawned.deduplicated) collectInline(ctx, latest, input.waitForResultMs)
-      const finishedOutput = harness.getFinishedOutput(child.sessionId)
+      const readable = canReadResult(ctx, latest)
+      const finishedOutput = readable ? harness.getFinishedOutput(child.sessionId) : undefined
       return {
         ok: true,
         runId: resolved.runId,
@@ -211,7 +213,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         state: latest.state,
         worktreePath: latest.worktreePath,
         asyncBackground: latest.state === 'running',
-        summary: latest.summary,
+        summary: readable ? latest.summary : null,
+        ...(readable ? {} : { withheld: WITHHELD_RESULT }),
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },
@@ -317,14 +320,13 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         })
       }
 
-      if (input.waitForResultMs > 0) {
-        await harness.mailbox.waitForInlineResult(targetSessionId, input.waitForResultMs)
-      }
+      await waitInline(ctx, harness, targetSessionId, input.waitForResultMs)
 
       const latest = harness.store.getSession(targetSessionId) ?? targetSession
       collectInline(ctx, latest, input.waitForResultMs)
       const asyncBackground = input.waitForResultMs === 0 || latest.state === 'running'
-      const finishedOutput = asyncBackground ? undefined : harness.getFinishedOutput(targetSessionId)
+      const readable = canReadResult(ctx, latest)
+      const finishedOutput = asyncBackground || !readable ? undefined : harness.getFinishedOutput(targetSessionId)
       return {
         ok: true,
         runId: run.runId,
@@ -333,7 +335,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         deliveryMode,
         state: latest.state,
         asyncBackground,
-        summary: asyncBackground ? null : latest.summary,
+        summary: asyncBackground || !readable ? null : latest.summary,
+        ...(readable ? {} : { withheld: WITHHELD_RESULT }),
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },
@@ -357,6 +360,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
 
       const wfRes = await harness.runWorkflow({
         runId: resolved.runId,
+        // The calling session owns the workflow, so its agent steps inherit its taint and privileges.
+        ...(resolved.parentSessionId ? { sessionId: resolved.parentSessionId } : {}),
         mode: input.mode,
         failFast: input.failFast,
         handles: input.handles,

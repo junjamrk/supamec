@@ -13,6 +13,7 @@ import {
   createBeforeToolCallGuard,
   deduplicateStylePlaybookBlocks,
   emitTrajectoryLearningSignal,
+  enforcesTokenCap,
   isClosedSqliteError,
   projectInternalLoopTools,
   recordRunningSessionFailure,
@@ -25,6 +26,7 @@ export function prepareSessionBudget(
   run: HarnessRun,
   now: number,
   resumed: boolean,
+  opts: { external?: boolean; prompt?: string } = {},
 ) {
   const activeSession = core.store.reallocateReturnedBudgetSlice(session.sessionId, now) ?? session
   const sessionSpec = core.store.executionSpec(activeSession)
@@ -40,12 +42,16 @@ export function prepareSessionBudget(
         ? Math.min(effectiveBudget, activeSession.usedTokens + runRem)
         : Math.max(activeSession.usedTokens, effectiveBudget - childAllocated)
       : 0
-  const tokenBudgetHit = activeSession.budgetTokens > 0 && activeSession.usedTokens >= effectiveSessionCap
+  const tokenBudgetHit = enforcesTokenCap(sessionSpec, sliceSrc, opts.external)
+    && activeSession.budgetTokens > 0 && activeSession.usedTokens >= effectiveSessionCap
   const costBudgetHit =
     maxCostUsd !== undefined && maxCostUsd > 0 && (activeSession.costUsd ?? 0) >= maxCostUsd
   if (tokenBudgetHit || costBudgetHit) {
     const note = limitNotice('budget_exceeded', 0, costBudgetHit)
-    if (activeSession.summary !== note) core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: note }, now)
+    if (opts.prompt) core.store.appendTranscriptMessage(session.sessionId, { role: 'user', content: opts.prompt }, now)
+    if (opts.prompt || activeSession.summary !== note) {
+      core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: note }, now)
+    }
     const blocked = core.store.updateSession(
       activeSession.sessionId,
       { state: 'blocked', blockedReason: 'budget_exceeded', summary: note },
@@ -102,7 +108,7 @@ export function startInternalLoopExecution(
   }
 
   const now = core.nowMs()
-  const budget = prepareSessionBudget(core, session, run, now, cfg.mode === 'resume')
+  const budget = prepareSessionBudget(core, session, run, now, cfg.mode === 'resume', { prompt: cfg.prompt })
   if (budget.blocked) return budget.blocked
   const { activeSession, sessionSpec, maxCostUsd, effectiveSessionCap } = budget
   const remainingBudget =

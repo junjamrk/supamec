@@ -68,16 +68,14 @@ export async function checkMcpPolicy(
   if (latest.decision === 'deny' || (latest.decision === 'require_approval' && latest.reason !== verdict.reason)) return { error: blocked(latest.reason) }
 
   if (!descriptor) return {}
-  // Only the registry's immediate evaluation of these same arguments can use the live decision.
-  // Nested calls go through the original gate, as does every explicit deny.
-  let spent = false
+  // Every evaluation of this one call may use the live decision, including the tool's own re-check.
+  // The signal ends it when this call returns, so another tool, other arguments, a later call and
+  // every explicit deny go through the original gate.
   return {
     registryGate: {
       evaluateToolCall(input) {
-        const first = !spent
-        spent = true
         const result = policyGate.evaluateToolCall(input)
-        if (!first || result.decision !== 'require_approval') return result
+        if (result.decision !== 'require_approval') return result
         if (signal.aborted || expired() || input.owner !== owner || input.tool !== tool.name ||
             !isDeepStrictEqual(input.args, args)) return result
         return { ...result, decision: 'always_allow', reason: 'approved_once' }

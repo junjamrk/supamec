@@ -87,12 +87,11 @@ export class SessionRunner {
           }
         }
         this.revokeEgressTokens({ sessionId, runId, reason })
+        this.mailbox.scheduleFlush(sessionId)
       })
       this.core.executions.set(sessionId, wrapped)
     } else {
-      if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) {
-        this.turnAbortControllers.delete(sessionId)
-      }
+      if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) this.turnAbortControllers.delete(sessionId)
       if (launched.state === 'blocked' || launched.state === 'stopped') {
         this.revokeEgressTokens({ sessionId, runId, reason: launched.blockedReason ?? `session_${launched.state}` })
       }
@@ -179,7 +178,7 @@ export class SessionRunner {
     try {
       if (adapter) {
         if (!chief) {
-          const budget = prepareSessionBudget(this.core, session, run, now, false)
+          const budget = prepareSessionBudget(this.core, session, run, now, false, { external: true, prompt })
           if (budget.blocked) return this.bindExecutionTokenCleanup(sessionId, run.runId, budget.blocked)
           session = budget.activeSession
         }
@@ -188,7 +187,7 @@ export class SessionRunner {
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
         })
         const extLaunched = attachExternalRuntimeExecution(this.core, this.mailbox, {
-          session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun,
+          session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun, revokeToken: started.revokeToken,
           prompt, effectiveModel, postToBoard, nowMs: now, checkpoint: started.checkpoint,
           onEvent: chief ? input.onEvent : undefined,
           ...(started.turnBaseSha ? { turnBaseSha: started.turnBaseSha } : {}),
