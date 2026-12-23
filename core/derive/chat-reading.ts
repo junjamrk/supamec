@@ -205,6 +205,8 @@ export function createBatchReader(input: {
           candidates.filter(c => c.scope === l.key && c.version === access.version).map(c => c.event),
           dispatchEvidence(), () => clock.now()) : undefined
       if (material) pages.set(message.id, material)
+      const cards = material?.sensitivity
+      if (cards === 'l4' || (sensitivity === 'normal' && cards === 'unknown')) sensitivity = cards
       subjects.push({ line: message, candidates: titles, responsible, ...material?.context,
         parent: parent && select(local(parent.id)) ? parent.text : undefined })
       dependencies.set(message.id, quoted)
@@ -252,9 +254,10 @@ export function createBatchReader(input: {
     evidence: DispatchEvidence) {
     const { past } = await history(l, access, [line], new Map([[line.id, line]]))
     const recent = [...past.values()].filter(m => evidence.optional(l, access.version, m.id))
-    const { cards, local, outside, frameCurrent } = await twinCards(store, sources, l, access.version, line, { entry }, evidence, () => clock.now())
+    const { cards, local, outside, sensitivity, frameCurrent } = await twinCards(store, sources, l, access.version, line, { entry }, evidence, () => clock.now())
     const refs = new Set([...local, ...recent.map(m => m.id)])
-    context.sensitivity = artifactSensitivity(store, l, refs)
+    const own = artifactSensitivity(store, l, refs)
+    context.sensitivity = sensitivity === 'l4' || (own === 'normal' && sensitivity === 'unknown') ? sensitivity : own
     const untrusted = outside || [...refs].some(id => {
       const row = store.archive.forAccount(id, l.scope)
       return !row || !typedBySender(row)
