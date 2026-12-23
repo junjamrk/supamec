@@ -43,12 +43,12 @@ export async function resolveDelivery(sources: SourceService, { seed }: Conversa
   if (!canDeliver(sources, seed)) throw new OutboundError(403, 'invalid_state', 'Select a connected conversation')
   const target = refSchema.parse(seed.streams[0])
   const member = participantRefSchema.parse(seed.key[2])
-  const { groupMembers, outsideMembers = [], confirmMessage, ...route } =
+  const { groupMembers, outsideMembers = [], confirmMessage, confirmHead, ...route } =
     await sources.route(seed.readers ?? [seed.source.id], member, target)
   // Recent authors are presentation data. Only a live roster can authorize group automation.
   const recipients = seed.kind === 'person' ? seed.authors : groupMembers?.includes(member) ? groupMembers : []
   const audience = [...new Set(recipients.map(ref => participantRefSchema.parse(ref)))].sort()
-  return { route, target, member, audience, outsideMembers, confirmMessage }
+  return { route, target, member, audience, outsideMembers, confirmMessage, confirmHead }
 }
 
 function replySource({ provenance }: Pick<CreateDraftInput, 'provenance'>) {
@@ -66,12 +66,23 @@ function threadOrigin(store: Store, seed: StreamSeed, member: Ref, last: Session
   if (!row.isSelf || row.thread) return row
 }
 
+/** 回答某条来信的自动发送：先让来源证明本地看到的最新一条仍是会话里最新的一条。 */
+async function headIsCurrent(
+  store: Store, seed: StreamSeed, member: Ref, confirmHead: Awaited<ReturnType<typeof resolveDelivery>>['confirmHead'],
+) {
+  const last = sessionMessages(store, seed, 1)[0]
+  if (!confirmHead || !last) return false
+  const row = store.archive.forAccount(messageRefSchema.parse(last.id), { connector: seed.source.id, sessionOwner: member })
+  return !!row && await confirmHead(row)
+}
+
 export async function matchesThread(
   store: Store, { seed }: Conversation, delivery: Awaited<ReturnType<typeof resolveDelivery>>, row: OutboundIntentRecord, automatic = false,
 ) {
   const { member, confirmMessage } = delivery
-  if (!confirmMessage) return row.op.kind !== 'reply'
   const card = cardOf(row)
+  if (automatic && card?.messageId && !await headIsCurrent(store, seed, member, delivery.confirmHead)) return false
+  if (!confirmMessage) return row.op.kind !== 'reply'
   if (card && !card.messageId) {
     return row.op.kind === 'send' && row.runId?.startsWith('automation-') === true &&
       row.provenance.some(item => item.kind === 'entity' && item.ref === row.sourceRef)

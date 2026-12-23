@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { parseRef, type Change, type Ref } from '../domain.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { ChannelWriter } from '../pack-ports.ts'
-import type { Probe, UserSessionConnector } from '../ports.ts'
+import type { Clock, Probe, UserSessionConnector } from '../ports.ts'
 import type { SourceAdapter } from './source-adapter.ts'
 import { ConnectorSetupError } from './manifest.ts'
 
@@ -18,6 +18,7 @@ export interface Link {
   writable: boolean
 }
 
+const headLookaheadMs = 86_400_000
 const channelId = (link: Link) => 'source.' + link.adapter.id
 const grantFor = (link: Link, target: Ref) => 'source:' + createHash('sha256')
   .update(JSON.stringify([link.adapter.id, link.installation, link.member, link.version, target])).digest('hex')
@@ -25,12 +26,14 @@ const grantFor = (link: Link, target: Ref) => 'source:' + createHash('sha256')
 export class SourceDelivery {
   private readonly tasks = new Set<Promise<unknown>>()
   private readonly link: Link
+  private readonly clock: Clock
   private readonly router?: OutboundChannelRouter
   private readonly writer: ChannelWriter
   private active = true
 
-  constructor(link: Link, router?: OutboundChannelRouter) {
+  constructor(link: Link, clock: Clock, router?: OutboundChannelRouter) {
     this.link = link
+    this.clock = clock
     this.router = router
     const channel = channelId(link)
     if (router?.hasWriter(channel)) throw new Error('Source channel in use')
@@ -87,9 +90,17 @@ export class SourceDelivery {
       const visible = await this.track(connector.confirmMessages(member, [row], automaticAudience))
       return this.active && visible.has(row.id)
     }
+    // 无人看着就发出之前，由来源本身证明这条之后没有更新的消息。读不到就当读不出，由调用方降为询问。
+    // 窗口上界留一天余量：来源给出的时刻可能略微领先本机时钟，少读一条就会误判。
+    const confirmHead = async (row: Change) => {
+      const to = new Date(this.clock.now().getTime() + headLookaheadMs).toISOString()
+      if (!this.active || row.stream !== target || to < row.occurredAt) return false
+      const { items, next } = await this.track(connector.backfill(target, row.occurredAt, to))
+      return this.active && !next && items.length > 0 && items.every(item => item.id === row.id)
+    }
     return {
       sendChannel: this.writer.channelId, grantVersion: grantFor(this.link, target), groupMembers: current.groupMembers,
-      outsideMembers: current.outsideMembers,
+      outsideMembers: current.outsideMembers, confirmHead,
       ...(connector.threadReplies && { confirmMessage }),
     }
   }

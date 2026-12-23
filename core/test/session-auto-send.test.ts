@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { VirtualClock } from '../clock.ts'
+import type { Change, Ref } from '../domain.ts'
+import { handleInbound } from '../sessions/inbound.ts'
+import { sessionAllowed } from '../sessions/authority.ts'
+import { sessionDirectory } from '../sessions/providers.ts'
+import { SessionPreferences } from '../sessions/state.ts'
+import { OutboundGate } from '../outbound/gate.ts'
+import { OutboundChannelRouter } from '../outbound/router.ts'
+import { PerceptionJudge } from '../perception/judge.ts'
+import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
+import { SourceDelivery } from '../connectors/source-delivery.ts'
+import { Store } from '../storage/store.ts'
+import { workPack } from '../../packs/work/index.ts'
+
+const owner = 'owner'
+const ref = (kind: string, id: string): Ref => ('ref:slack/demo/' + kind + '/' + id) as Ref
+const member = ref('participant', 'owner')
+const peer = ref('participant', 'suqing')
+const dm = ref('conversation', 'dm-suqing')
+const text = (value: string) => ({ type: 'text' as const, spans: [{ type: 'text' as const, text: value }] })
+
+/** One direct conversation on an automatic level, with the owner's own reply already in history. */
+function conversation(t: { after(fn: () => void): void }, reply: string) {
+  const store = new Store(':memory:')
+  t.after(() => store.close())
+  store.context.packRegistry.register(workPack)
+  const clock = new VirtualClock(Date.parse('2026-12-10T04:00:00.000Z'))
+  const now = () => clock.now().getTime()
+  const sent: string[] = []
+  const history: Change[] = []
+  const channelRouter = new OutboundChannelRouter()
+  channelRouter.registerWriter({
+    channelId: 'source.fixture',
+    async write(intent) {
+      const posted = intent.op?.kind === 'send' ? intent.op.text : ''
+      sent.push(posted)
+      return { state: 'confirmed', receipt: ref('message', 'receipt-' + sent.length) }
+    },
+  })
+  // The source answers from its own history, which can hold a row the live feed never delivered.
+  const confirmHead = async (row: Change) => history.at(-1)?.id === row.id
+  const route = { confirmHead: undefined as undefined | typeof confirmHead }
+  const sourceService = {
+    installed: () => [],
+    canDeliver: () => true,
+    matchesDelivery: () => true,
+    route: async () => ({ sendChannel: 'source.fixture', grantVersion: 'source:fixture', ...route }),
+  }
+  const gate = new OutboundGate({
+    store: store.outbound, clock, breaker: store.breaker, channelRouter,
+    connector: { write: assert.fail, reconcile: assert.fail },
+    sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode),
+  })
+  const deps = { store, clock, sourceService, gate, policyGate: gate.getPolicyGate() } as unknown as
+    Parameters<typeof sessionAllowed>[0] & Record<string, unknown>
+  store.directory(dm, { ref: dm, kind: 'dm', title: '苏晴', members: [member, peer] }, clock.now().toISOString())
+
+  const add = (author: Ref, body: string): Change => {
+    const row: Change = {
+      id: ref('message', 'm' + (history.length + 1)), stream: dm, author, authorKind: 'human',
+      isSelf: author === member, kind: 'message.created', conversationKind: 'dm',
+      occurredAt: clock.now().toISOString(), content: { blocks: [text(body)] },
+    }
+    history.push(row)
+    return row
+  }
+  const archive = (row: Change) => {
+    assert.ok(store.transaction(() => store.ingest('slack', row, dm, true, row.occurredAt, member)))
+  }
+
+  async function arm() {
+    for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
+      await clock.advanceBy(1000)
+      archive(add(author, body))
+    }
+    const directory = await sessionDirectory(deps, owner)
+    const record = directory.get(directory.attribute({ stream: dm })[0]!)!.record
+    new SessionPreferences(store.rawDb).apply(record, { level: 'auto_undo' }, now())
+    await clock.advanceBy(1000)
+    const row = add(peer, '说明书是哪一版？')
+    archive(row)
+    route.confirmHead = confirmHead
+    const key = await handleInbound({
+      ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
+      judge: new PerceptionJudge(store.rawDb), verify: async () => true, changed() {},
+      model: { model: 'fixed', async generate() {
+        return { items: [], ambient: { engage: true, attention: 'needs', triggerEventId: row.id, reason: 'r', replyText: reply } }
+      } },
+    } as never)
+    assert.ok(key, '应已拟好自动草稿')
+    assert.equal(gate.getIntent(owner, key)?.autonomy, 'auto_undo')
+    return { key, record }
+  }
+
+  return { store, clock, gate, sent, add, archive, arm, route, now }
+}
+
+describe('unattended session sends', () => {
+  it('holds an auto_undo reply at ask when the source holds a newer message, and sends when the source confirms the head', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { key } = await lab.arm()
+
+    // The peer withdrew the question while the machine slept: the source has it, the local archive does not.
+    lab.add(peer, '不用回了，我已经查到了。')
+    await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    const held = await lab.gate.tryExecuteAutoUndo(owner, key)
+    assert.equal(held.executed, false)
+    assert.equal(held.reason, 'session_not_allowed')
+    assert.deepEqual([held.intent.state, held.intent.autonomy], ['draft', 'ask'])
+    assert.deepEqual(lab.sent, [], '会话已经往前走，不能自动发出')
+
+    // The same draft on a conversation whose head the source confirms still goes out on time.
+    const fresh = conversation(t, '蓝色版本。')
+    const armed = await fresh.arm()
+    await fresh.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    const done = await fresh.gate.tryExecuteAutoUndo(owner, armed.key)
+    assert.equal(done.executed, true)
+    assert.equal(done.intent.state, 'confirmed')
+    assert.deepEqual(fresh.sent.map(value => value.includes('蓝色版本。')), [true])
+  })
+
+  it('reports the conversation head from the source history and fails closed when the read throws', async () => {
+    const rows: Change[] = [
+      { id: ref('message', 'h1'), stream: dm, author: peer, authorKind: 'human', isSelf: false,
+        kind: 'message.created', occurredAt: '2026-12-10T04:00:01.000Z', content: { blocks: [text('说明书是哪一版？')] } },
+      { id: ref('message', 'h2'), stream: dm, author: peer, authorKind: 'human', isSelf: false,
+        kind: 'message.created', occurredAt: '2026-12-10T04:00:30.000Z', content: { blocks: [text('不用回了。')] } },
+    ]
+    let visible = 1
+    let fail = false
+    const connector = {
+      async me() { return { owner: member, grantVersion: 'v1' } },
+      async probe() { return { live: 'push', history: 'range', actions: { send: 'user' } } },
+      async backfill(stream: Ref, from: string, to: string) {
+        if (fail) throw new Error('history unavailable')
+        assert.ok(to > from, '窗口上界应在消息之后')
+        return { items: rows.slice(0, visible).filter(row => row.occurredAt >= from && row.occurredAt <= to), gaps: [] }
+      },
+    }
+    const adapter = {
+      id: 'fixture.user', platform: 'slack', connectorId: 'slack', name: 'Fixture', identity: 'owner',
+      capabilities: { history: true, realtime: true, send: true, media: false },
+      risk: { level: 'low', note: 'test' },
+    }
+    const link = { adapter, connector, member, version: 'v1', installation: 'i1', writable: true }
+    const router = new OutboundChannelRouter()
+    const clock = new VirtualClock(Date.parse('2026-12-10T04:01:00.000Z'))
+    const delivery = new SourceDelivery(link as never, clock, router)
+    const route = await delivery.route(dm)
+    assert.equal(await route.confirmHead(rows[0]!), true)
+    visible = 2
+    assert.equal(await route.confirmHead(rows[0]!), false, '来源已有更新的一条')
+    assert.equal(await route.confirmHead(rows[1]!), true)
+    visible = 1
+    fail = true
+    assert.equal(await route.confirmHead(rows[0]!).catch(() => false), false, '读不到历史就当读不出')
+    await delivery.retire()
+  })
+
+  it('holds an auto_undo reply at ask when the source cannot report its head', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { key } = await lab.arm()
+    lab.route.confirmHead = undefined
+    await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    const held = await lab.gate.tryExecuteAutoUndo(owner, key)
+    assert.deepEqual([held.executed, held.intent.autonomy, held.reason], [false, 'ask', 'session_not_allowed'])
+    assert.deepEqual(lab.sent, [])
+  })
+})
