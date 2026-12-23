@@ -5,7 +5,7 @@ import type { ChatTurnRequest, ChatTurnResponse, ModelRequest, StreamChunk } fro
 import { oneShot } from '../../reading/one-shot.ts'
 import { keyProgram } from '../../runtime/programs/key.ts'
 import { guessProvider, isLocalEndpoint } from '../provider-catalog.ts'
-import { ModelFailure } from '../structured.ts'
+import { ModelFailure, ProgramMissingError } from '../structured.ts'
 import { chatUsage, usageContextFor } from './accounting.ts'
 import type { RouterExecutionContext } from './http-transport.ts'
 
@@ -22,7 +22,7 @@ function route<T>(ctx: RouterExecutionContext, request: Turn | Request<T>) {
   const provider = ctx.providers.get(id)
   if (!provider || !provider.enabled || guessProvider(provider.baseUrl)?.baseUrl !== provider.baseUrl) throw new ModelFailure('route')
   const program = keyProgram(ctx.options.getPrograms?.(), provider)
-  if (!program) throw new ModelFailure('route')
+  if (!program) throw new ProgramMissingError()
   const { authCommand, baseUrl, wireApi } = provider
   const local = isLocalEndpoint(baseUrl)
   const secret = authCommand && ctx.options.secretFor?.(id, baseUrl, authCommand.args[0])

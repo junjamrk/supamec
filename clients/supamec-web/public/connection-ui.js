@@ -14,7 +14,7 @@ export function connectionError(error) {
   const key = {
     provider_changed: 'connect_changed', provider_url: 'connect_invalid_url', credential_unavailable: 'connect_keychain_error',
     key_rejected: 'connect_key_invalid', model_in_use: 'connect_model_in_use', sensitive_local_only: 'connect_sensitivity',
-    subscription_notice: 'connect_subscription', same_source: 'connect_same', program_unavailable: 'connect_unavailable',
+    subscription_notice: 'connect_subscription', same_source: 'connect_same', program_unavailable: 'connect_program_missing',
   }[error?.body?.code]
   return t(key ?? 'connect_failed')
 }
