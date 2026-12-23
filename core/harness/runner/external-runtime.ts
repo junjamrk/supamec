@@ -397,7 +397,7 @@ export function attachExternalRuntimeExecution(
           const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
             && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
           // A usage_update reports the cost of every turn so far, so only its growth belongs to this turn.
-          const reportedCostUsd = (contextUsage as { costUsd?: number } | null)?.costUsd
+          const reportedCostUsd = contextUsage?.costUsd
           const costDelta = typeof reportedCostUsd === 'number' && Number.isFinite(reportedCostUsd)
             ? Math.max(0, reportedCostUsd - (current.costUsd ?? 0))
             : 0

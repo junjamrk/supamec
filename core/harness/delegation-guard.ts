@@ -59,7 +59,7 @@ function callerSensitivity(caller: DelegationActor): 'normal' | 'unknown' | 'l4'
   return sensitivityFromTaintTags(caller.taintTags, caller.session?.maxSensitivity)
 }
 
-export function isSameOrDescendantSession(
+function isSameOrDescendantSession(
   store: Pick<HarnessStore, 'getSession'>,
   ancestorId: string,
   target: HarnessSession,
