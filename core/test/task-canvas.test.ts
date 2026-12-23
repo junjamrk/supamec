@@ -30,11 +30,19 @@ function board(t: TestContext, titles: Record<string, string>) {
       phase: 'pending_me', revision: 1, ticket: 1, changed: now.toISOString(), readId: 1, data: record(id, title),
     })
   }
+  // 来源读不到时账本照样留着这条记录，只是这一次看不见，并报告核实不全。
+  const unreadable = new Set<string>()
+  const ignored = new Set<string>()
+  let incomplete = false
   const ledger = {
     async read(target: string, _now: Date, id?: string, since?: number) {
       const rows = store.responsibilities.candidates(target, new Date(since ?? 0).toISOString(), id)
-        .map(row => ({ ...(row.data as object), project: row.project }))
-      return id ? { detail: rows[0] } : { groups: { pending_me: rows }, verificationIncomplete: false }
+        .filter(row => !unreadable.has(row.id))
+        .map(row => ({ ...(row.data as object), id: row.id, project: row.project }))
+      return id ? { detail: rows[0] } : {
+        groups: { pending_me: rows.filter(row => !ignored.has(row.id)) },
+        ignored: rows.filter(row => ignored.has(row.id)), verificationIncomplete: incomplete,
+      }
     },
   } as unknown as Parameters<typeof taskCanvas>[1]
   store.context.services.taskLedger = () => ledger
@@ -48,7 +56,12 @@ function board(t: TestContext, titles: Record<string, string>) {
     loops.update(id, { phase: 'released', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!) })
   const finish = (id: string, at: string) =>
     loops.update(id, { phase: 'done', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!, at) })
-  return { store, view, act, prune, release, finish }
+  const hide = (id: string, verification: 'incomplete' | 'complete' = 'incomplete') => {
+    unreadable.add(id)
+    incomplete = verification === 'incomplete'
+  }
+  const ignore = (id: string) => { ignored.add(id) }
+  return { store, view, act, prune, release, finish, hide, ignore }
 }
 
 describe('任务画布的等待线', () => {
@@ -114,6 +127,65 @@ describe('任务画布的等待线', () => {
     const permit = await taskPermit(store, owner, { item: second }, Date.now())
     assert.equal(permit?.ticket.releasedAt, Date.parse(merged), '合并的改动同样说得出办结时刻')
     assert.deepEqual([...permit!.completed], [], '聊天之外的办结没有可核对的回复原话')
+  })
+
+  it('来源只是暂时读不到时不接受清理，也不放行后件', async t => {
+    const [first, second, third] = [idOf('A'), idOf('B'), idOf('C')]
+    const { store, act, prune, hide } = board(t,
+      { [first]: 'Review PR 12', [second]: 'Send release note', [third]: 'Close the ticket' })
+    await act('link', first, second)
+    await act('link', second, third)
+    hide(first)
+
+    await assert.rejects(prune(second), (error: CanvasConflict) => {
+      assert.equal(error.status, 409)
+      assert.ok(!error.message.includes(first), '错误里不能出现看不见的任务编号')
+      return true
+    })
+    assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [first], '这条线还得留着')
+    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
+  })
+
+  it('另一件只是看不见、还在账本里时，清理不动它', async t => {
+    const [first, second] = [idOf('A'), idOf('B')]
+    const { store, act, prune, hide } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
+    await act('link', first, second)
+    // 核实本身是齐的，这一件只是被忽略或看不见，并没有离开账本。
+    hide(first, 'complete')
+
+    await assert.rejects(prune(second), (error: CanvasConflict) => error.status === 409 && !error.message.includes(first))
+    assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [first])
+    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
+  })
+
+  it('本人自己忽略了前件时，可以清掉它挡着的线', async t => {
+    const [first, second] = [idOf('A'), idOf('B')]
+    const { store, view, act, prune, ignore } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
+    await act('link', first, second)
+    ignore(first)
+    assert.equal((await view()).cards.find(card => card.id === second)?.readiness, 'waiting', '忽略本身不放行后件')
+    const cleared = await prune(second)
+    assert.equal(cleared.cards.find(card => card.id === second)?.readiness, 'ready')
+    assert.ok(!JSON.stringify(cleared).includes(first))
+    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
+  })
+
+  it('清理只动挡着这张卡的线，它自己作为前件的那条留给后件', async t => {
+    const [first, second, third] = [idOf('A'), idOf('B'), idOf('C')]
+    const { store, act, prune, release, hide } = board(t,
+      { [first]: 'Review PR 12', [second]: 'Send release note', [third]: 'Close the ticket' })
+    await act('link', first, second)
+    await act('link', second, third)
+    release(first)
+    hide(third, 'complete')
+
+    const cleared = await prune(second)
+    assert.equal(cleared.cards.find(card => card.id === second)?.readiness, 'ready')
+    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
+    // 后件还在等这张卡，这条线不归它清。
+    const links = new TaskLines(store.rawDb, owner)
+    assert.deepEqual(links.requires(third), [second], '把后件的等待线也删掉了')
+    assert.equal(await taskPermit(store, owner, { item: third }, Date.now()), undefined)
   })
 
   it('两端都看不见时不接受删除，连线仍要求两端都在', async t => {

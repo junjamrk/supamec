@@ -47,12 +47,14 @@ function webCard() {
   const message = node({ textContent: '这句话会自动发出' })
   const bar = node()
   const cancel = node()
+  const heading = node({ textContent: '还能撤回' })
   const card = {
     isConnected: true,
     querySelector(selector: string) {
       if (selector === '.mono') return remaining
       if (selector === '.mec-draft-box') return message
       if (selector === '.sx-undo-bar > span') return bar
+      if (selector === 'strong') return heading
       return cancel
     },
   }
@@ -65,10 +67,10 @@ function webCard() {
     document, window: { addEventListener() {} },
     localStorage: { getItem: () => null, setItem() {} },
   })
-  return { card, remaining, bar, document, root: { querySelector: () => card } }
+  return { card, remaining, bar, heading, cancel, document, root: { querySelector: () => card } }
 }
 
-function undoSession(phase: 'counting' | 'waiting', remainingMs: number) {
+function undoSession(phase: 'counting' | 'waiting' | 'elapsed' | 'closed', remainingMs: number) {
   return {
     id: 's1', owner: 'me', canDeliver: true, muted: false, sessionLevel: 2, replyRevision: 'r1', streams: ['st'],
     messages: [{ id: 'm1', mine: false }],
@@ -136,6 +138,62 @@ describe('撤回倒计时的说法', () => {
     }
   })
 
+  it('Core 报 counting 的每一种情形都照常倒数，哪怕这张卡不能上报可见时长', async () => {
+    const { bindVisibleCard } = await loadWeb<WebDelivery>('../../clients/supamec-web/public/session-delivery.js')
+    const { t } = await loadWeb<WebMessages>('../../clients/supamec-web/public/i18n.js')
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['追问本人自己那条消息', { messages: [{ id: 'm1', mine: true }] }],
+      ['后面又来了更新的消息', { messages: [{ id: 'm1', mine: false }, { id: 'm2', mine: false }] }],
+      ['来源正在重连', { canDeliver: false }],
+      ['这个会话已静音', { muted: true }],
+    ]
+    for (const [label, patch] of cases) {
+      const { card, remaining, root } = webCard()
+      const session = { ...undoSession('counting', 3_400), ...patch }
+      const ctx = {
+        ui: { route: 'view:s1', privacy: false, data: { connection: { mode: 'local' } } },
+        state: { room: { id: 's1', owner: 'me', session } },
+        apiGet: () => { throw new Error('这一轮不该读会话') },
+        apiPost: () => { throw new Error('这一轮不该上报') },
+        reloadSession: () => {},
+      }
+      try {
+        bindVisibleCard(ctx, root, session)
+        assert.equal(remaining.textContent, '0:04', label + '：一打开就说错了')
+        await wait(1_200)
+        assert.equal(remaining.textContent, '0:03', label + '：倒计时停住了')
+        assert.notEqual(remaining.textContent, t('delivery_paused'), label)
+      } finally {
+        card.isConnected = false
+        await wait(300)
+      }
+    }
+  })
+
+  it('撤回时间已过时说时间已过，不说计时暂停', async () => {
+    const { bindVisibleCard } = await loadWeb<WebDelivery>('../../clients/supamec-web/public/session-delivery.js')
+    const { t } = await loadWeb<WebMessages>('../../clients/supamec-web/public/i18n.js')
+    const { card, remaining, heading, cancel, root } = webCard()
+    const session = undoSession('elapsed', 0)
+    const ctx = {
+      ui: { route: 'view:s1', privacy: false, data: { connection: { mode: 'local' } } },
+      state: { room: { id: 's1', owner: 'me', session } },
+      apiGet: () => { throw new Error('这一轮不该读会话') },
+      apiPost: () => { throw new Error('这一轮不该上报') },
+      reloadSession: () => {},
+    }
+    try {
+      bindVisibleCard(ctx, root, session)
+      assert.equal(remaining.textContent, '0:00')
+      assert.equal(heading.textContent, t('conv_undo_expired'))
+      assert.equal(cancel.disabled, true, '时间已过还让本人点撤回')
+      assert.notEqual(remaining.textContent, t('delivery_paused'))
+    } finally {
+      card.isConnected = false
+      await wait(300)
+    }
+  })
+
   it('Mac 的撤回卡片不再在临时错误时说计时暂停', () => {
     const delivery = read('../../clients/supamec-mac/Sources/SupaMecClient/NativeRoomDelivery.swift')
     assert.doesNotMatch(delivery, /NativeRoomNotice\("delivery_paused"\)/u, '临时错误仍在谎报计时暂停')
@@ -143,5 +201,8 @@ describe('撤回倒计时的说法', () => {
     assert.match(model, /undoDeadline/u, '本地截止时间没有记下来')
     const card = read('../../clients/supamec-mac/Sources/SupaMecClient/NativeRoomReview.swift')
     assert.match(card, /room\.undoRemainingMs/u, '卡片上的秒数仍然只跟着可见时的上报走')
+    // Core 只有报 waiting 时倒计时才真的没走，这句话也只能挂在这一个阶段上。
+    assert.match(card, /undo\.phase == \.waiting && !expired\n?\s*\{?\s*\n?\s*Label\(sessionText\("delivery_paused"\)/u,
+      '暂停这句话没有绑在 waiting 上')
   })
 })

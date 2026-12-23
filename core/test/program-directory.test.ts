@@ -179,6 +179,17 @@ describe('本机程序目录', () => {
     assert.deepEqual(await open('granted', 'agent'), ['start read-only', 'set_mode agent'])
   })
 
+  it('只有真的在装的时候才说在装', { skip: !darwin }, async t => {
+    const { state } = isolated(t)
+    const directory = new ProgramDirectory({ stateDir: state, isolated: true, bundled: false, reconcile() {} })
+    await directory.refresh()
+    assert.equal(directory.installing(), false)
+    const pending = directory.install('pi').then(() => 'done', () => 'failed')
+    assert.equal(directory.installing(), true, '装着的时候要认得出来')
+    assert.equal(await pending, 'failed', '离线装不上')
+    assert.equal(directory.installing(), false, '装完或失败之后不能还说在装')
+  })
+
   it('只装在产品目录里的程序，登录命令可以直接运行', { skip: !darwin }, async t => {
     const { state, script } = isolated(t)
     await installed(state, 'codex', script)
