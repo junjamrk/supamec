@@ -326,13 +326,17 @@ export class Capabilities {
         await this.businessGrant(cap,subject)!==receipt.grant || !this.enabled(name)) return null
     return {title:contract.title,version:contract.version}
   }
-  async confirmEvidence(name:string,subject:EvidenceSubject,receipt:Pick<EvidenceReceipt,'contract'|'grant'>,matches:(item:Observation)=>boolean) {
+  /** `replaced` 表示来源正常作答，但本人已经换过授权，这份旧凭据以后也不会再核实得上。 */
+  async confirmEvidence(name:string,subject:EvidenceSubject,receipt:Pick<EvidenceReceipt,'contract'|'grant'>,matches:(item:Observation)=>boolean,
+    replaced?:()=>void) {
     const cap=this.adapters.get(name), contract=this.contracts.get(name)?.get(subject.entityType)
     if (!this.enabled(name) || !cap || !contract || contractDigest(name,contract)!==receipt.contract) return false
     if (!cap.getAuthorized) return (await this.evidenceTitle(name,subject,receipt))!==null
     const {observation,grant}=await cap.getAuthorized(subject)
     const item=observationSchema.parse(observation)
-    return item.status==='ok' && this.enabled(name) && grantDigest(grant)===receipt.grant && item.evidenceVersion===contract.version &&
+    const live=grantDigest(grant)
+    if (live && live!==receipt.grant && item.status==='ok' && item.entityKey===subject.entityKey) replaced?.()
+    return item.status==='ok' && this.enabled(name) && live===receipt.grant && item.evidenceVersion===contract.version &&
       item.source.capability===name && item.entityType===subject.entityType && item.entityKey===subject.entityKey &&
       projectFields(contract,item.fields)!==null && matches(item)
   }

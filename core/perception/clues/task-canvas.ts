@@ -134,7 +134,7 @@ export async function taskCanvas(store:Store,ledger:PersonalLedger,owner:string,
         if(view.ignored.some(item=>item.id===other) || view.gone.includes(other))return true
         if(store.responsibilities.candidates(owner,'',other).length)return false
         const chats=store.chats.scopesOf(owner,other)
-        return !chats.length || !view.verificationIncomplete && !!ledger.chats?.connectedTo(chats)
+        return !chats.length || !view.chatsIncomplete && !!ledger.chats?.connectedTo(chats)
       },
     })
     if(gating)cancelBlocked(store,owner,now.getTime())
