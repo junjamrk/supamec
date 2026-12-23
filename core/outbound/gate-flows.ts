@@ -43,6 +43,7 @@ import {
   type SendTransportPlan,
 } from './send-plan.ts'
 import { AUTO_UNDO_WINDOW_MS, isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, stricterLevel } from '../policy/autonomy.ts'
+import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import { undoStatusOf } from './undo.ts'
 
@@ -432,6 +433,10 @@ export async function tryExecuteAutoUndoFlow(
     case 'counting':
       return { executed: false, reason: 'undo_window_active', remainingMs: status.remainingMs, intent: current }
     case 'elapsed':
+      // 过了无人看管的保留期才轮到它，说明本人早已离开这段对话：交回询问，不再自动发出。
+      if (current.sourceAuto && ctx.nowMs() - current.createdAt > UNATTENDED_EXPIRATION_MS) {
+        return autoRefusal(ctx, current, 'auto_undo_overdue')
+      }
       return submitAuto(ctx, current)
   }
 }

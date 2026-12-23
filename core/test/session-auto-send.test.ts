@@ -10,6 +10,7 @@ import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { PerceptionJudge } from '../perception/judge.ts'
 import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
+import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
 import { Store } from '../storage/store.ts'
 import { workPack } from '../../packs/work/index.ts'
@@ -70,7 +71,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     assert.ok(store.transaction(() => store.ingest('slack', row, dm, true, row.occurredAt, member)))
   }
 
-  async function arm() {
+  /** `queuedMs` is how long the message waited in the reading queue before the twin read it. */
+  async function arm(prepared?: { queuedMs: number; replyRisk?: string }) {
     for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
       await clock.advanceBy(1000)
       archive(add(author, body))
@@ -81,6 +83,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     await clock.advanceBy(1000)
     const row = add(peer, '说明书是哪一版？')
     archive(row)
+    const receivedAt = now()
+    if (prepared) await clock.advanceBy(prepared.queuedMs)
     route.confirmHead = confirmHead
     const key = await handleInbound({
       ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
@@ -88,10 +92,13 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
       model: { model: 'fixed', async generate() {
         return { items: [], ambient: { engage: true, attention: 'needs', triggerEventId: row.id, reason: 'r', replyText: reply } }
       } },
+    } as never, prepared && {
+      owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt,
+      replyText: reply, model: 'fixture-a', needsOwner: true, current: () => true, stillAllowed: () => true,
+      replyRisk: prepared.replyRisk,
     } as never)
-    assert.ok(key, '应已拟好自动草稿')
-    assert.equal(gate.getIntent(owner, key)?.autonomy, 'auto_undo')
-    return { key, record }
+    assert.ok(key, '应已拟好草稿')
+    return { key, record, row }
   }
 
   return { store, clock, gate, sent, add, archive, arm, route, now }
@@ -101,6 +108,7 @@ describe('unattended session sends', () => {
   it('holds an auto_undo reply at ask when the source holds a newer message, and sends when the source confirms the head', async t => {
     const lab = conversation(t, '蓝色版本。')
     const { key } = await lab.arm()
+    assert.equal(lab.gate.getIntent(owner, key)?.autonomy, 'auto_undo')
 
     // The peer withdrew the question while the machine slept: the source has it, the local archive does not.
     lab.add(peer, '不用回了，我已经查到了。')
@@ -167,5 +175,24 @@ describe('unattended session sends', () => {
     const held = await lab.gate.tryExecuteAutoUndo(owner, key)
     assert.deepEqual([held.executed, held.intent.autonomy, held.reason], [false, 'ask', 'session_not_allowed'])
     assert.deepEqual(lab.sent, [])
+  })
+})
+
+describe('overdue and backlogged automatic replies', () => {
+  it('holds an auto_undo reply at ask once it is past the unattended retention window', async t => {
+    const lab = conversation(t, '在的，你现在过来吧。')
+    const { key } = await lab.arm()
+    await lab.clock.advanceBy(UNATTENDED_EXPIRATION_MS + 1000)
+    const held = await lab.gate.tryExecuteAutoUndo(owner, key)
+    assert.deepEqual([held.executed, held.reason], [false, 'auto_undo_overdue'])
+    assert.deepEqual([held.intent.state, held.intent.autonomy], ['draft', 'ask'])
+    assert.deepEqual(lab.sent, [], '三天后开机不能再替本人答应')
+
+    // Just inside the window it still goes out, so an ordinary away send is untouched.
+    const fresh = conversation(t, '在的，你现在过来吧。')
+    const armed = await fresh.arm()
+    await fresh.clock.advanceBy(UNATTENDED_EXPIRATION_MS - 1000)
+    const done = await fresh.gate.tryExecuteAutoUndo(owner, armed.key)
+    assert.deepEqual([done.executed, done.intent.state], [true, 'confirmed'])
   })
 })
