@@ -191,11 +191,12 @@ export function createBatchReader(input: {
         titles.push(item.data.conclusion)
       }
       refs.set(message.id, candidates)
-      const roles = live && candidates.map(c => {
+      // 停机期间收到的消息同样可能是「办完了」。只有起草回复仍然限于实时。
+      const roles = candidates.map(c => {
         const item = c.scope === l.key && eligible.find(i => i.data.id === c.item)
         return item ? item.data.direction === 'owe_other' ? 'owner' : item.peer === message.author ? 'speaker' : 'other' : null
       })
-      const responsible = roles && roles.some(Boolean) ? roles : undefined
+      const responsible = roles.some(Boolean) ? roles : undefined
       const material = live && (!l.client.projectPerception || l.client.readsConversation)
         ? await wakePages(store, materials, l, access.version, message,
           candidates.filter(c => c.scope === l.key && c.version === access.version).map(c => c.event),
