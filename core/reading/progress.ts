@@ -76,7 +76,7 @@ export function completed(raw: string) {
   if (/失败|发错|撤回|等待|[等待](?:审|批|确认|回复|结果|反馈|通知|消息|财务|法务|领导|老板)|延期|顺延|(?:审核|处理|进行|签署)中|不了|\bwaiting\b(?!\s+(?:on|for)\s+(?:you|your)\b)|\b(?:failed|failure|pending|wrong|instead|\w+n['’]t)\b/iu.test(text)) return false
   // 「已审过，有问题」：报了问题就还没了结。
   // 「有问题随时找我」是客气话，报问题的才是没了结。
-  if (/[，,、。;；\s](?:还)?有(?:些|个|点|几个)?(?:问题|疑问|异议)(?!\s*(?:随时|随後|再|就|请|可以|尽管|找|联系|联络|叫|说|问|告诉|反馈|沟通|call))/u.test(text)) return false
+  if (/[，,、。;；\s](?:但是?|不过|可是|只是)?(?:还)?有(?:些|个|点|几个)?(?:问题|疑问|异议)(?!\s*(?:随时|随後|再|就|请|可以|尽管|找|联系|联络|叫|说|问|告诉|反馈|沟通|call))/u.test(text)) return false
   // 「交给你了」是转手，「发给法务」是给了别人，都不是把东西交到本人手上。
   if (/交给[你您]了|吗|(?:发给|回复|提交|寄给|交给|抄送)(?:老板|领导|同事|客户|财务|法务|人事|行政|供应商|小[\p{Script=Han}])/u.test(text)) return false
   return !/没|并非|不[是会能打]|未|还差|还在|还剩|还有|一半|大半|多半|大部分|部分|差不多|发给?[他她它]|\b(?:not|never|will|later|haven't|didn't|partially)\b/iu.test(text)
