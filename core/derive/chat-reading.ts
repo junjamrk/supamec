@@ -182,14 +182,19 @@ export function createBatchReader(input: {
         titles.push(other.title)
       }
       const parent = message.replyTo && all.get(message.replyTo)
-      // 只给两个候选。说清楚事由的那件排在最近的前面，否则较早的事永远选不到。
+      // 只给两个候选。说清楚事由的那件先挑进来，否则三件以上时较早的事永远选不到。
       const named = (item: ChatItem) => Number(namesSubject(message.text, item.data.conclusion))
-      const eligible = open.filter(i => i.data.pendingSince <= message.at)
-        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo)
-          || named(b) - named(a) || b.data.pendingSince.localeCompare(a.data.pendingSince))
-      for (const item of eligible) {
-        if (candidates.length === 2) break
+      const asked = (a: ChatItem, b: ChatItem) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo)
+        || b.data.pendingSince.localeCompare(a.data.pendingSince)
+      const eligible = open.filter(i => i.data.pendingSince <= message.at).sort(asked)
+      const picked: ChatItem[] = []
+      for (const item of [...eligible].sort((a, b) => named(b) - named(a))) {
+        if (candidates.length + picked.length === 2) break
         if (!select(local(item.anchor, item.peer))) continue
+        picked.push(item)
+      }
+      // 挑中之后仍按原来的次序报出：引用的那件在前，其次最近。挑选顺序不改变甲乙。
+      for (const item of picked.sort(asked)) {
         candidates.push({ event: item.anchor, scope: l.key, version: access.version, item: item.data.id })
         titles.push(item.data.conclusion)
       }

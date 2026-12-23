@@ -140,10 +140,17 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const risk = prepared?.replyRisk
   // 新授权从这一次设置开始。早已入队的消息，不能因判断较慢而取得更高等级。
   const atReceipt = prepared && new SessionPreferences(store.rawDb).list(owner).get(record.id)?.autonomyAt
-  // 在队列里等了很久才读到的来信，答案已经不一定还对得上，交给本人过目。
-  const needsReview = !!prepared && (risk === undefined || risk === 'unsure' ||
+  // 在队列里等了很久才读到的来信，答案已经不一定还对得上，交给本人过目。积压从这条回复何时
+  // 答得上算起：催办由时钟触发，不按积压算；等前件的回复从放行它的那次办结算起。
+  // 本机休眠后的第一次轮询会把几小时前的来信当成刚收到，按发出与收到里更早的一刻算。
+  const wrote = Date.parse(row.occurredAt)
+  const arrived = Math.min(prepared?.receivedAt ?? at, Number.isSafeInteger(wrote) ? wrote : at)
+  const released = Number(prepared?.task?.releasedAt)
+  const answerableAt = Math.max(arrived, Number.isSafeInteger(released) ? released : 0)
+  // 拟稿只在实时通道里做。放行这条回复的办结若是补读到的（可能在别处会话里），照样交本人过目。
+  const needsReview = !!prepared && (risk === undefined || risk === 'unsure' || prepared.task?.recovered === true ||
     atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
-    at - prepared.receivedAt > UNATTENDED_EXPIRATION_MS)
+    (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
   const resultSend = await gate.executeAutoSend({
     ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,
     inboundRisk: risk === 'commitment' || risk === 'sensitive_disclosure' ? risk : undefined,

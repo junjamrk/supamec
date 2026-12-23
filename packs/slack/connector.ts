@@ -316,6 +316,21 @@ export class SlackUserConnector implements UserSessionConnector {
     return rows
   }
 
+  /** 房间历史不列线程里的回复。这一条在线程里时，另读它所在的线程才答得出队尾。 */
+  async confirmHead(stream: Ref, row: Change, to: string, expectedOwner: Ref, grantVersion: string): Promise<boolean> {
+    const channel = this.channel(stream)
+    if (!channel || row.stream !== stream || row.kind !== 'message.created' || to < row.occurredAt) return false
+    const member = await this.me()
+    if (expectedOwner !== member.owner || grantVersion !== member.grantVersion) return false
+    const { items, next, gaps } = await this.backfill(stream, row.occurredAt, to)
+    if (next || gaps.length > 0 || items.some(item => item.id !== row.id)) return false
+    if (!row.thread) return items.length > 0
+    const thread = messageTime(this.ctx, channel, row.thread)
+    if (!thread) return false
+    const replies = await this.replies(channel, thread, slackTs(row.occurredAt), slackTs(to))
+    return replies.length > 0 && replies.every(item => item.id === row.id)
+  }
+
   async backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>> {
     const channel = this.channel(stream)
     const start = Date.parse(from), end = Date.parse(to)

@@ -1,9 +1,11 @@
 import { refSchema, type Change, type Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
 import { fingerprint, TaskLines } from '../storage/task-lines.ts'
-import type { WorkKey } from './work.ts'
+import { ReadingWork, type WorkKey } from './work.ts'
 
-export type TaskTicket = WorkKey & { item: string; anchor: Ref; proof?: string; completion?: Ref }
+/** `recovered` 表示放行它的那次办结是补读到的原话，不能按实时判断的等级发出。 */
+export type TaskTicket = WorkKey & { item: string; anchor: Ref; proof?: string; completion?: Ref
+  releasedAt?: number; recovered?: boolean }
 
 // 只存任务、原话和核对时的依赖版本。来源检查仍然由账本做。
 function progress(store: Store, owner: string, id: string) {
@@ -38,21 +40,36 @@ export async function taskPermit<T extends Pick<TaskTicket, 'item' | 'completion
   const ticket = { ...task, proof: proof(store, owner, parents) }
   const completed = new Set<string>()
   const current = () => taskCurrent(store, owner, ticket)
+  // 这条后件是在最后一个前件办结时才答得上的。办结在聊天之外（合并的改动、日程、本人自己改的那笔）
+  // 同样有时刻，取账本这件事的最后一次状态变化。有一个说不出时刻，就当放行时刻未知。
+  const finished: number[] = []
+  // 拟稿只在实时通道里做。只要有一个前件是补读到的原话关掉的（哪怕在别处会话里），
+  // 或者那条原话的通道说不清，这条后件就只能交本人过目。聊天之外的办结不受影响。
+  let recovered = false
   if (parents.length) {
     const ledger = store.context.services.taskLedger?.()
     if (!ledger) return
     // 聚合前件要全部办结。静音、忽略、已到期或暂时查不到，都不是办结凭据。
     for (const id of parents) {
       const { detail } = await ledger.read(owner, new Date(now), id, 0)
-      if (!detail || detail.state !== 'done' || !progress(store, owner, id)) return
-      if (detail.resolution.kind === 'reply') completed.add(detail.resolution.ref)
+      const verified = progress(store, owner, id)
+      if (!detail || detail.state !== 'done' || !verified) return
+      if (detail.resolution.kind === 'reply') {
+        completed.add(detail.resolution.ref)
+        const lane = 'scope' in verified
+          ? new ReadingWork(store.rawDb).get({ scope: String(verified.scope), version: String(verified.version) },
+            detail.resolution.ref)?.lane : undefined
+        if (lane !== 'live') recovered = true
+      }
+      finished.push(Date.parse(detail.history.at(-1)?.occurredAt ?? ''))
     }
     if (ticket.completion && !completed.has(ticket.completion)) return
     const target = (await ledger.read(owner, new Date(now), task.item, 0)).detail
     if (!target || target.state === 'done' || target.state === 'snoozed' || target.state === 'ignored' || !current()) return
   }
   if (ticket.completion && !parents.length) return
-  return { ticket, current, completed }
+  const releasedAt = finished.length && finished.every(value => Number.isSafeInteger(value)) ? Math.max(...finished) : undefined
+  return { ticket: { ...ticket, releasedAt, ...(recovered && { recovered: true }) }, current, completed }
 }
 
 /** 本人从待办列表勾选的回复同样需要检查，未关联任务的普通发言不受影响。 */
