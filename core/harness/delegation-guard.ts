@@ -49,7 +49,7 @@ export function delegationActor(
 }
 
 /** The owner's own agent coordinates every assistant; a program or a helper reaches only its own subtree. */
-function coordinatesEveryAssistant(caller: DelegationActor): boolean {
+export function coordinatesEveryAssistant(caller: DelegationActor): boolean {
   const self = caller.session
   if (!self) return true
   return (self.kind === 'chief' || self.role === 'chief_coordinator') && !isExternalCliRuntime(self.runtimeId)

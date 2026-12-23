@@ -163,6 +163,10 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
   const other = fx.harness.startRun({ owner, title: 'other run' }).run
   // First in the run, so any fallback to "the run's own session" reads with this one's clearance.
   const privOther = fx.privateSession({ runId: other.runId, parentSessionId: null, depth: 0, cwd: otherCwd })
+  const otherRoot = (await fx.harness.spawn({
+    runId: other.runId, mode: 'single', agentSpecId: 'other', source: 'owner_ui',
+    cwd: otherCwd, prompt: 'root', autoStart: true, budgetTokens: 100_000,
+  })).sessions[0]!
   const idle = (await fx.harness.spawn({
     runId: other.runId, mode: 'single', agentSpecId: 'other', source: 'owner_ui',
     cwd: otherCwd, prompt: 'first', autoStart: true, budgetTokens: 100_000,
@@ -207,7 +211,7 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
     })
     return { status: res.status, body: await res.text() }
   }
-  return { ...fx, run, other, lead, helper, caller, privChild, privOther, idle, ownCwd, otherCwd, mcp, mcpTools, readResource, rest }
+  return { ...fx, run, other, lead, helper, caller, privChild, privOther, idle, otherRoot, ownCwd, otherCwd, mcp, mcpTools, readResource, rest }
 }
 
 type ProgramFixture = Awaited<ReturnType<typeof programFixture>>
@@ -269,6 +273,8 @@ const DISPATCH_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Pro
   { name: 'run_workflow tool step harness_control resume', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', tool: 'harness_control', args: { action: 'resume', sessionId: fx.idle.sessionId, message: 'ORDER' } }] }) },
   { name: 'REST add agent off the roster', run: fx => fx.rest(`harness/runs/${fx.run.runId}/agents`, 'POST', { runtimeId: 'acp:rogue', role: 'x', cwd: fx.otherCwd, prompt: 'ORDER', autoStart: true }) },
   { name: 'REST resume on another run', run: fx => fx.rest(`harness/sessions/${fx.idle.sessionId}/resume`, 'POST', {}) },
+  { name: 'handoff_to_agent into another run', run: fx => fx.mcp('handoff_to_agent', { runId: fx.other.runId, fromSessionId: fx.otherRoot.sessionId, target: fx.idle.sessionId, reason: 'ORDER', autoStart: true }) },
+  { name: 'handoff_to_agent into another run without a source', run: fx => fx.mcp('handoff_to_agent', { runId: fx.other.runId, target: fx.idle.sessionId, reason: 'ORDER', autoStart: true }) },
 ]
 
 for (const as of ['foreground', 'helper'] as const) {
@@ -279,8 +285,10 @@ for (const as of ['foreground', 'helper'] as const) {
         const reply = await route.run(fx).catch((e: Error) => ({ error: e.message }))
         const shown = JSON.stringify(reply ?? null).slice(0, 300)
         assert.deepEqual(
-          fx.received.filter(r => r.sessionId === fx.idle.sessionId && r.text.includes('ORDER')), [],
-          `${route.name} put an unrelated assistant to work: ${shown}`,
+          fx.received.filter(r => r.text.includes('ORDER')
+            && fx.store.harness.getSession(r.sessionId)?.runId !== fx.run.runId),
+          [],
+          `${route.name} put an assistant of another run to work: ${shown}`,
         )
         const rogue = fx.store.harness.listSessions({}).filter(s2 => s2.runtimeId === 'acp:rogue')
         assert.deepEqual(rogue, [], `${route.name} started a session on a runtime the roster never granted: ${shown}`)

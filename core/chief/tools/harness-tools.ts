@@ -9,6 +9,7 @@ import {
 } from '../../harness/facade/lifecycle.ts'
 import {
   canReadSessionText,
+  coordinatesEveryAssistant,
   delegationActor,
   refuseDispatch,
   refuseTextDelivery,
@@ -165,11 +166,23 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
       const run = ctx.harness.store.getRun(input.runId)
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
+      const caller = callerOf(ctx)
+      // A program or a helper hands off only from itself, inside its own run, to what it may dispatch.
+      const bounded = caller.session && !coordinatesEveryAssistant(caller) ? caller.session : null
+      if (bounded && bounded.runId !== run.runId) {
+        return { ok: false, blocked: true, invariant: 'I4', reason: `handoff_to_agent refused: run '${run.runId}' is not this session's run` }
+      }
       const sessions = ctx.harness.store.listSessions({ runId: run.runId })
-      const fromSessionId = input.fromSessionId
+      const fromSessionId = bounded?.sessionId
+        ?? input.fromSessionId
         ?? sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId
         ?? sessions.find(s => s.state !== 'stopped')?.sessionId
       if (!fromSessionId) return { ok: false, error: `No active source session found in run '${run.runId}'` }
+      const resolved = ctx.harness.resolveAddressingTarget({ runId: run.runId, owner: ctx.owner, target: input.target })
+      const refusal = resolved?.session
+        ? refuseDispatch(ctx.harness.store, ctx.owner, caller, { action: 'handoff_to_agent', target: resolved.session })
+        : refuseDispatch(ctx.harness.store, ctx.owner, caller, { action: 'handoff_to_agent', specId: resolved?.spec?.specId })
+      if (refusal) return { ok: false, blocked: true, invariant: 'I4', reason: refusal.reason }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       if (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal') {
         ctx.harness.store.addSessionTaint(
