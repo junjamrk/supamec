@@ -48,11 +48,9 @@ export async function startExternalAdapterHandle(
     ? allowed.filter(name => !['read_skill', 'read_skill_reference', 'run_skill_script'].includes(name))
     : allowed
   const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
-  // A turn runs as long as its time limit allows, a workday when none is set; the end of the execution revokes it.
-  const tokenTtlSeconds = Math.max(
-    DEFAULT_SESSION_TOKEN_TTL_SECONDS,
-    Math.ceil((specTimeoutMs ?? 12 * 3_600_000) / 1000) + 300,
-  )
+  // Every steer restarts the turn's time limit, so no limit bounds the token. It lasts a workday and
+  // the end of the execution revokes it, on every path the turn can end.
+  const tokenTtlSeconds = Math.max(DEFAULT_SESSION_TOKEN_TTL_SECONDS, 12 * 3_600)
   const jti = randomUUID()
   const mintedToken = resolvedExternalTools.length > 0 && core.sessionTokenSecret
     ? signSessionToken(

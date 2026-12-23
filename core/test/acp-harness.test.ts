@@ -202,6 +202,47 @@ describe('ACP agents in the harness', () => {
       'the token outlives the turn limit the owner set')
   })
 
+  it('keeps the token alive past a short limit, because a steer restarts that limit', async (t) => {
+    const { dir, hStore } = openHarnessStore(t)
+    const secret = 'acp-harness-session-token-secret-32'
+    const timeoutMs = 2_000
+    let minted: string | undefined
+    const registry = new RuntimeRegistry()
+    registry.register({
+      id: 'acp:stub',
+      async probe() { return { ok: true, available: true, runtimeId: 'acp:stub', canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
+      async start(req) {
+        minted = req.envAllowlist?.MEC_SESSION_TOKEN
+        return { sessionId: req.sessionId, runId: req.runId, runtimeId: 'acp:stub', sandboxTier: req.sandboxTier }
+      },
+      async steer() {},
+      events(handle): AsyncIterable<RuntimeEvent> {
+        return { async *[Symbol.asyncIterator]() {
+          yield { type: 'completed', sessionId: handle.sessionId, runId: handle.runId, runtimeId: 'acp:stub', ts: new Date().toISOString(), text: 'ok' }
+        } }
+      },
+      async abort() {},
+      async dispose() {},
+    } satisfies RuntimeAdapter)
+    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    hStore.upsertAgentSpec({
+      owner: OWNER, specId: 'short-turn', name: 'Short Turn', description: 'two seconds per turn', role: 'custom',
+      runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { timeoutMs },
+    })
+    const { run } = engine.startRun({ owner: OWNER, title: 'steered limit' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'short-turn', source: 'owner_ui', cwd: dir,
+      prompt: 'work briefly', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    assert.equal(await engine.waitForSessionIdle(spawned.sessions[0]!.sessionId, 10_000), true)
+    const verified = verifySessionToken(minted, secret)
+    assert.ok(verified.ok && verified.claims.iat !== undefined)
+    assert.ok(
+      verified.ok && verified.claims.exp - verified.claims.iat! >= 12 * 3_600,
+      'every steer restarts the limit, so the token lasts a workday and ends by revocation instead',
+    )
+  })
+
   it('revokes the session token when the program fails to launch', async (t) => {
     const { dir, hStore } = openHarnessStore(t)
     const secret = 'acp-harness-session-token-secret-32'
