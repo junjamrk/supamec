@@ -68,6 +68,77 @@ function addDays(parts: { year: number, month: number, day: number }, days: numb
   return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() }
 }
 
+function relativeOffset(text: string): number | undefined {
+  if (/半小时(?:以?内|后|之后)/u.test(text)) return 30 * 60_000
+  const relative = /(?:^|[^\d])([1-9]\d{0,2}|[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*(分钟|小时)(?:以?内|后|之后)/u.exec(text)
+  if (relative) return numeral(relative[1]!) * (relative[2] === '小时' ? 3_600_000 : 60_000)
+}
+
+type Calendar = { year: number, month: number, day: number }
+
+/** 从一句话里取出日期。认不出就交给调用方决定。 */
+function clauseDay(clause: string, base: Calendar & { weekday: number }): Calendar | undefined {
+  const ymd = /(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/u.exec(clause)
+  if (ymd && Number(ymd[2]) >= 1 && Number(ymd[2]) <= 12 && Number(ymd[3]) >= 1 && Number(ymd[3]) <= 31) {
+    return { year: Number(ymd[1]), month: Number(ymd[2]), day: Number(ymd[3]) }
+  }
+  if (/后天/u.test(clause)) return addDays(base, 2)
+  if (/明天|明早|明晚|明日|次日/u.test(clause)) return addDays(base, 1)
+  if (/今天|今日|今晚|今早|今晨/u.test(clause)) return base
+  const nextWeek = /下(?:个)?周([一二三四五六日天])|下星期([一二三四五六日天])/u.exec(clause)
+  const week = nextWeek ?? /(?<!上)(?:本周|这周|周|星期)([一二三四五六日天])/u.exec(clause)
+  if (week) {
+    const target = WEEKDAY_MAP[(week[1] ?? week[2])!]!
+    const monday = (weekday: number) => weekday === 0 ? 6 : weekday - 1
+    return addDays(base, nextWeek ? 7 - monday(base.weekday) + monday(target) : (target - base.weekday + 7) % 7)
+  }
+  const md = /(\d{1,2})月(\d{1,2})[日号]/u.exec(clause)
+  if (md && Number(md[1]) >= 1 && Number(md[1]) <= 12 && Number(md[2]) >= 1 && Number(md[2]) <= 31) {
+    return { year: base.year + (Number(md[1]) < base.month ? 1 : 0), month: Number(md[1]), day: Number(md[2]) }
+  }
+  const dom = /(?<![\d月])(\d{1,2})[日号]/u.exec(clause)
+  if (dom && Number(dom[1]) >= 1 && Number(dom[1]) <= 31) {
+    const day = Number(dom[1])
+    if (day >= base.day) return { year: base.year, month: base.month, day }
+    const rolled = new Date(Date.UTC(base.year, base.month, day))
+    return { year: rolled.getUTCFullYear(), month: rolled.getUTCMonth() + 1, day: rolled.getUTCDate() }
+  }
+}
+
+/**
+ * 改期只看改动后的那句话：日期缺省时沿用原句的日期，裸时刻按下午惯例，
+ * 解析不出晚于发话时刻的时间就不记期限，免得刚改好的事立刻变成已过期。
+ */
+function rescheduledDeadline(atMs: number, text: string, claimedIso: string | null, timeZone: string) {
+  if (/(?:待定|再定|不确定|可能|没有改|不改|取消|暂缓)/u.test(text)) return { dueAt: null }
+  const claimedMs = claimedIso ? Date.parse(claimedIso) : Number.NaN
+  if (Number.isFinite(claimedMs) && claimedMs > atMs && claimedMs <= atMs + MAX_FUTURE_MS) {
+    const dated = text.includes(claimedIso!) || /\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/u.test(text)
+    return { dueAt: new Date(claimedMs).toISOString(), basis: (dated ? 'explicit' : 'inferred') as DeadlineBasis }
+  }
+  const pieces = text.split(/(?:改到|改为|改成|推迟到|提前到|延后到|延期到|顺延到|挪到|改在)/u)
+  const tail = pieces.at(-1)!
+  const offset = relativeOffset(tail)
+  if (offset !== undefined) return { dueAt: new Date(atMs + offset).toISOString(), basis: 'relative' as DeadlineBasis }
+  const clock = /(?<![\d:：])([012]?\d|[一二两三四五六七八九]?十[一二]?|[一二两三四五六七八九])(?:[:：]([0-5]\d)|点(半|[0-5]?\d)?分?)/u.exec(tail)
+  if (!clock) return { dueAt: null }
+  let hour = numeral(clock[1]!)
+  if (!(hour >= 0 && hour < 24)) return { dueAt: null }
+  const minute = clock[3] === '半' ? 30 : Number(clock[2] ?? clock[3] ?? 0)
+  const period = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail) ? 'pm'
+    : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
+  if (period === 'pm' && hour < 12) hour += 12
+  else if (!period && hour <= 6) hour += 12
+  const base = getZonedParts(new Date(atMs), timeZone)
+  const day = clauseDay(tail, base) ?? clauseDay(pieces.slice(0, -1).join(''), base) ?? base
+  const basis: DeadlineBasis = /\d{1,2}月\d{1,2}[日号]|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/u.test(tail) ? 'explicit' : 'relative'
+  for (const candidate of period || hour >= 12 ? [hour] : [hour, hour + 12]) {
+    const dueAt = zonedWallClockToIso(day.year, day.month, day.day, candidate, minute, timeZone)
+    if (Date.parse(dueAt) > atMs && Date.parse(dueAt) <= atMs + MAX_FUTURE_MS) return { dueAt, basis }
+  }
+  return { dueAt: null }
+}
+
 /**
  * Resolves explicit ISO deadlines and Chinese/English relative deadlines in an explicit IANA timezone
  * (never depending on the machine's local timezone).
@@ -82,12 +153,7 @@ export function parseGroundedDeadline(
   const atMs = Date.parse(atIso)
   if (!Number.isFinite(atMs)) return { dueAt: null }
 
-  if (rescheduled) {
-    // 只看改动后的新时间。一般聊天里的会议时刻不能据此当作期限。
-    if (/(?:待定|再定|不确定|可能|没有改|不改|取消|暂缓)/u.test(text)) return { dueAt: null }
-    const replacement = text.split(/(?:改到|改为|改成|推迟到|提前到|延后到|改在)/u).at(-1)!
-    text = replacement.replace(/(点(?:半|[0-5]?\d分?)?|[:：][0-5]\d)(?=[。，,！!\s]|$)/u, '$1前')
-  }
+  if (rescheduled) return rescheduledDeadline(atMs, text, claimedIso, timeZone)
   if (claimedIso) {
     const claimedMs = Date.parse(claimedIso)
     if (Number.isFinite(claimedMs) && claimedMs >= atMs - 60_000 && claimedMs <= atMs + MAX_FUTURE_MS) {
@@ -96,12 +162,8 @@ export function parseGroundedDeadline(
     }
   }
 
-  if (/半小时(?:以?内|后|之后)/u.test(text)) return { dueAt: new Date(atMs + 30 * 60_000).toISOString(), basis:'relative' }
-  const relative = /(?:^|[^\d])([1-9]\d{0,2}|[一二三四五六七八九两]?十[一二三四五六七八九]?|[一二三四五六七八九两])\s*(分钟|小时)(?:以?内|后|之后)/u.exec(text)
-  if (relative) {
-    const amount = numeral(relative[1]!)
-    return { dueAt: new Date(atMs + amount * (relative[2] === '小时' ? 3_600_000 : 60_000)).toISOString(), basis: 'relative' }
-  }
+  const offset = relativeOffset(text)
+  if (offset !== undefined) return { dueAt: new Date(atMs + offset).toISOString(), basis: 'relative' }
   const base = getZonedParts(new Date(atMs), timeZone)
   const make = (d: { year: number, month: number, day: number }, hour: number, minute = 0, basis: DeadlineBasis = 'relative') => ({
     dueAt: zonedWallClockToIso(d.year, d.month, d.day, hour, minute, timeZone),

@@ -71,11 +71,14 @@ function reason(store: Store, lane: ChatLane, row: Change, line: ChatLine, entry
   }
   if (entry.rules || (!entry.deep_at && saved?.signal.progress !== 'rescheduled') ||
       !entry.judgment || entry.judgment.should_speak) return
-  if (elapsed >= 0 && elapsed < 3_600_000 && /(?:改到|改为|改成|推迟到|提前到|改在|rescheduled to|moved to).{0,30}(?:点|时|\d:\d\d|[ap]m)/iu.test(line.text)
+  if (elapsed >= 0 && elapsed < 3_600_000 && /(?:改到|改为|改成|推迟到|延后到|延期到|顺延到|挪到|提前到|改在|rescheduled to|moved to).{0,30}(?:点|时|\d:\d\d|[ap]m)/iu.test(line.text)
       && !/(?:不改|没改|取消|还没|待定|假如|如果)/u.test(line.text)) {
     return { ...anchor, kind: 'time', item: saved?.signal.item }
   }
-  if (saved?.signal.kind === 'commitment' && (saved.signal.dueAt ? Date.parse(saved.signal.dueAt) <= now : elapsed >= DEFAULT_WAITING_OTHER_MS)) {
+  // 设定时就已过期的期限不能当催办依据，退回按等待时长催。
+  const due = saved?.signal.dueAt && Date.parse(saved.signal.dueAt) > Date.parse(line.at)
+    ? Date.parse(saved.signal.dueAt) : undefined
+  if (saved?.signal.kind === 'commitment' && (due ? due <= now : elapsed >= DEFAULT_WAITING_OTHER_MS)) {
     return { ...anchor, kind: 'reminder', item: saved.signal.item }
   }
 }
