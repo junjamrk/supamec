@@ -54,7 +54,7 @@ export function completed(raw: string) {
   if (/[不别勿]|无需|取消|懒得|要$|尽力|保证|肯定|包在|负责|想办法|设法|我来|我去|我们来|交给我/u.test(before)) return false
   if (/(?:快(?:要|能)?$|正要|就要|即将|马上|差点|差一步|几乎|就差|预计|估计|应该|大概|看起来|打算|争取|希望|尽量|尽快|准备|我(?:们)?会|有望|有待|稍后|一会|明天|后天|等下)/u.test(before)) return false
   if (future.test(after) || (future.test(before) && !/[已刚]/u.test(before))) return false
-  if (timeOfDay.test(before) && !/了/u.test(action[0]) && !/[已刚]/u.test(before)) return false
+  if (timeOfDay.test(before) && !/了/u.test(action[0]) && !/[已刚]/u.test(before + action[0])) return false
   // 「我以为发你了」「好像发你了」是没把握或记错，不能凭它关单。
   if (/以为|好像|似乎|感觉|记得|可能|也许|大约|说不定|没准|不确定/u.test(before) ||
     /\b(?:maybe|seem(?:s|ed)?|thought|not sure|unsure|looks? like|looked like)\b/iu.test(before)) return false
@@ -64,16 +64,19 @@ export function completed(raw: string) {
   if (/(?:等|先|待|一旦)[^,。!?]{0,24}$/u.test(before) || /(?:完成|办好|签完|发给你|确认)(?:后|再|才|就|会|时)|[么吧嘛呢][。!,.\s]*$/u.test(text)) return false
   // 「合同签了再发你」：办完的是前一步，东西要等那一步才交到本人手上。
   if (/[了完好]\s*(?:再|就|才)[^,。!?]{0,8}(?:发|交|给|寄|传|报|送|提交)/u.test(text)) return false
-  if (/告诉|通知|叫我|喊我|发我|给我|再说|才能|我就|就[发给]|继续/u.test(after)) return false
+  // 「有问题告诉我」里的告诉说的是问题，不是这件事还差一步，先把这半句摘掉再看。
+  const pending = after.replace(/(?:还)?有(?:些|个|点|几个)?(?:问题|疑问|异议)[^。!?]*/u, '')
+  if (/告诉|通知|叫我|喊我|发我|给我|再说|才能|我就|就[发给]|继续/u.test(pending)) return false
   if (/说(?!明)|表示|转告|通知我|据称/u.test(before) || byOther.test(before) ||
     /^(?:他|她|对方|同事)(?:们)?(?:刚|已|早|之前|发|传|交|签|完|处理)/u.test(text)) return false
   if (/^(?!(?:Have|Has|Had|Just|The|We|It|Sent|Done)\b)[A-Z][a-z]+(?:\s+(?:has|have|had|already|just))*\s*$/u.test(before)) return false
   if (/\b(?:almost|nearly|please|needs? to|plan(?:ning)? to|think|guess|believe|probably|possibly|apparently|expected|should|could|can|once|after|when|until|about to|going to|said|says|reported|let me|i'?[ld]|get(?:ting)? (?:it|this)|to be|waiting|trying|want|need)\b|^(?:is|are|do|does|did|has|have|was|were)\s+\S|^(?:he|she|they)\b/iu.test(before)) return false
   if ([...text.matchAll(/(\d+(?:\.\d+)?)\s*%/gu)].some(match => Number(match[1]) !== 100)) return false
   // 「已提交，等审核」「waiting for finance」：这一步办完了，事情还卡在下一步。
-  if (/失败|发错|撤回|等待|[等待](?:审|批|确认|回复|结果|反馈|通知|消息|财务|法务|领导|老板)|延期|顺延|(?:审核|处理|进行|签署)中|不了|\b(?:failed|failure|pending|waiting|wrong|instead|\w+n['’]t)\b/iu.test(text)) return false
+  if (/失败|发错|撤回|等待|[等待](?:审|批|确认|回复|结果|反馈|通知|消息|财务|法务|领导|老板)|延期|顺延|(?:审核|处理|进行|签署)中|不了|\bwaiting\b(?!\s+(?:on|for)\s+(?:you|your)\b)|\b(?:failed|failure|pending|wrong|instead|\w+n['’]t)\b/iu.test(text)) return false
   // 「已审过，有问题」：报了问题就还没了结。
-  if (/[，,、。;；\s](?:还)?有(?:些|个|点|几个)?(?:问题|疑问|异议)/u.test(text)) return false
+  // 「有问题随时找我」是客气话，报问题的才是没了结。
+  if (/[，,、。;；\s](?:但是?|不过|可是|只是)?(?:还)?有(?:些|个|点|几个)?(?:问题|疑问|异议)(?!\s*(?:随时|随後|再|就|请|可以|尽管|找|联系|联络|叫|说|问|告诉|反馈|沟通|call))/u.test(text)) return false
   // 「交给你了」是转手，「发给法务」是给了别人，都不是把东西交到本人手上。
   if (/交给[你您]了|吗|(?:发给|回复|提交|寄给|交给|抄送)(?:老板|领导|同事|客户|财务|法务|人事|行政|供应商|小[\p{Script=Han}])/u.test(text)) return false
   return !/没|并非|不[是会能打]|未|还差|还在|还剩|还有|一半|大半|多半|大部分|部分|差不多|发给?[他她它]|\b(?:not|never|will|later|haven't|didn't|partially)\b/iu.test(text)

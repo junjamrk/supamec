@@ -152,7 +152,9 @@ export class ReadingWork {
       ? { ...key, stage:'digest', lane:'live', due:cut, priority:4, ids: rows.map(r => String(r.event) as Ref) }
       : undefined
     if (!onlyNew) {
-      const failed = pending('digest_wait IN (SELECT value FROM json_each(?))', JSON.stringify(retryableWaits))
+      // 认重试看的是失败次数，不是等待原因：重启和来源重连都会把等待原因清空。
+      const failed = pending('digest_tries>0 AND (digest_wait IS NULL OR digest_wait IN (SELECT value FROM json_each(?)))',
+        JSON.stringify(retryableWaits))
       const left = failed.findIndex(row => Number(row.tries) < digestRetries)
       const spent = left === -1 ? failed : failed.slice(0, left)
       if (spent.length) this.abandon(key, spent.map(row => String(row.event) as Ref), cut)
@@ -160,7 +162,7 @@ export class ReadingWork {
       // 整段重试一次，之后每次把这段对半拆开，直到读完或放弃。
       if (rest.length) return batch(rest.slice(0, Math.ceil(rest.length / 2 ** (Number(rest[0]!.tries) - 1))))
     }
-    return batch(pending('digest_wait IS NULL'))
+    return batch(pending('COALESCE(digest_tries,0)=0 AND digest_wait IS NULL'))
   }
 
   /** 放弃这一段：不再重试，并留下一条只说数量的记录，让简报里看得见这里没读完。 */
@@ -171,7 +173,7 @@ export class ReadingWork {
     this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
       SELECT owner,scope,version,event,?,'unread',?,'','',NULL FROM reading_items
       WHERE scope=? AND version=? AND event=? AND rules IS NULL
-      ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary,recorded=excluded.recorded`)
+      ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary`)
       .run(at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下', key.scope, key.version, ids[0]!)
   }
 

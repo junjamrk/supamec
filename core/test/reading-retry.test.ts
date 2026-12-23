@@ -9,7 +9,8 @@ import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
 import type { ChatScope } from '../derive/chat-intake.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
-import { ReadingWork, type WorkBatch } from '../reading/work.ts'
+import { issueDate } from '../reading/brief.ts'
+import { ReadingWork, retryableWaits, type WorkBatch } from '../reading/work.ts'
 import { Store } from '../storage/store.ts'
 
 const owner = 'owner'
@@ -96,6 +97,42 @@ describe('读取重试', () => {
     })
   })
 
+  it('重启或来源重连后，重试、拆分和放弃的状态都还在', () => {
+    withWork((work, store, ids, add) => {
+      const first = work.briefing(key, at + 120_000)
+      work.wait(first as WorkBatch, 'provider_error')
+      // 重启和来源重新挂上都会清掉可重试的等待原因。
+      work.wake(owner, retryableWaits)
+      const fresh = add(2)
+      const retry = work.briefing(key, at + 7_200_000)
+      assert.deepEqual(retry?.ids, ids, '失败的那段仍单独重试，不和新消息并在一起')
+      assert.deepEqual(work.briefing(key, at + 7_200_000, true)?.ids, fresh)
+      work.wait(retry as WorkBatch, 'provider_error')
+      work.wake(owner, retryableWaits)
+      assert.deepEqual(work.briefing(key, at + 10_800_000)?.ids, ids.slice(0, 2), '重启也不让重试次数清零')
+      assert.equal(store.rawDb.prepare('SELECT max(digest_tries) t FROM reading_items').get()!.t, 2)
+    })
+  })
+
+  it('放弃过的那段重启后仍然放弃，提示也只留一条', () => {
+    withWork((work, store, ids) => {
+      for (let round = 0; round < 4; round += 1) {
+        const job = work.briefing(key, at + 120_000 + round)
+        work.wait(job as WorkBatch, 'provider_error')
+        work.wake(owner, retryableWaits)
+      }
+      const note = () => store.rawDb.prepare("SELECT event,recorded FROM reading_findings WHERE kind='unread'").all()
+      const after = work.briefing(key, at + 600_000)
+      assert.ok(after && !after.ids.includes(ids[0]!), '用尽次数的那段不再重试')
+      assert.deepEqual(note().map(r => r.event), [ids[0]])
+      const recorded = note()[0]!.recorded
+      work.wake(owner, retryableWaits)
+      const again = work.briefing(key, at + 900_000)
+      assert.ok(!again?.ids.includes(ids[0]!), '重启后不会再捡回放弃的那段')
+      assert.deepEqual(note().map(r => r.recorded), [recorded], '提示只报一次，不是每天一条')
+    })
+  })
+
   it('重试次数用尽就放弃那一段，并在简报里留下说明', () => {
     withWork((work, store, ids) => {
       for (let round = 0; round < 4; round += 1) {
@@ -160,5 +197,27 @@ describe('重启后的判断重试', () => {
     // 真实启动顺序：先 start，来源随后挂上会话。
     boot()
     assert.equal(judging(), 1)
+  })
+})
+
+// 一天一次的简报截到当天，重试过的那段消息比这期简报早一天以上。
+describe('重试窗口的简报行', () => {
+  const zone = 'Asia/Shanghai'
+  const cut = Date.parse('2026-12-11T01:00:00.000Z')
+  const day = 24 * 60 * 60 * 1000
+
+  it('重试成功后，上一天那段消息的简报行照样显示，并带上消息当天的日期', () => {
+    const placed = issueDate(cut, cut - 60_000, cut - day - 3_600_000, true, zone)
+    assert.deepEqual(placed, { date: '12月10日' })
+  })
+
+  it('没重试过的旧消息仍然不进这期简报', () => {
+    assert.equal(issueDate(cut, cut - 60_000, cut - day - 3_600_000, false, zone), undefined)
+  })
+
+  it('当天的消息不加日期，记录过早或时间在截点之后的都不进来', () => {
+    assert.deepEqual(issueDate(cut, cut - 60_000, cut - 3_600_000, false, zone), { date: null })
+    assert.equal(issueDate(cut, cut - 2 * day, cut - 3_600_000, true, zone), undefined)
+    assert.equal(issueDate(cut, cut - 60_000, cut + 60_000, true, zone), undefined)
   })
 })

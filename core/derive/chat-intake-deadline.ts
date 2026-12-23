@@ -129,18 +129,22 @@ function rescheduledDeadline(atMs: number, text: string, claimedIso: string | nu
   const clock = /(?<![\d:：])([012]?\d|[一二两三四五六七八九]?十[一二]?|[一二两三四五六七八九])(?:[:：]([0-5]\d)|点(半|[0-5]?\d)?分?)/u.exec(tail)
   if (!clock) {
     // 只报了日子就按这里的下班前惯例算，不能把原来的期限留着不动。
-    // 但句子里若已提到原定的日子或时刻，说的是“同一时间换一天”，原时刻无从得知，只能留空。
-    if (clauseDay(head, base) || /[\d一二两三四五六七八九十]\s*[点時时]/u.test(head)) return { dueAt: null }
+    // 前半句点了原定的时刻（“下午3点的会改到周五”）才是“同一时间换一天”，原时刻无从得知，只能留空。
+    if (/[\d一二两三四五六七八九十]\s*[点時时]/u.test(head)) return { dueAt: null }
     const plain = parseGroundedDeadline(new Date(atMs).toISOString(), tail, null, timeZone)
-    const dueMs = plain.dueAt ? Date.parse(plain.dueAt) : Number.NaN
-    return dueMs > atMs && dueMs <= atMs + MAX_FUTURE_MS ? plain : { dueAt: null }
+    const named = plain.dueAt ? undefined : clauseDay(tail, base)
+    const result = named
+      ? { dueAt: zonedWallClockToIso(named.year, named.month, named.day, 18, 0, timeZone), basis: 'relative' as DeadlineBasis }
+      : plain
+    const dueMs = result.dueAt ? Date.parse(result.dueAt) : Number.NaN
+    return dueMs > atMs && dueMs <= atMs + MAX_FUTURE_MS ? result : { dueAt: null }
   }
   let hour = numeral(clock[1]!)
   const minute = clock[3] === '半' ? 30 : Number(clock[2] ?? clock[3] ?? 0)
   const evening = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail)
   const period = evening ? 'pm' : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
-  // 「今晚12点」「明晚12点」「24点」说的是那一天结束时的零点，不是正午。
-  const endOfDay = hour === 24 || (hour === 12 && evening && !/中午/u.test(tail))
+  // 「今晚12点」「今晚0点」「明晚0点」「24点」说的是那一天结束时的零点，不是正午。
+  const endOfDay = hour === 24 || ((hour === 12 || hour === 0) && evening && !/中午/u.test(tail))
   if (endOfDay) hour = 0
   else if (period === 'pm' && hour < 12) hour += 12
   else if (!period && hour <= 6) hour += 12

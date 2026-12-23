@@ -57,6 +57,19 @@ function accessFor({ store, sourceService, streamSensitivity }: Access, owner: s
   }
 }
 
+/** 这条发现放不放进截到 cut 的这期简报，以及正文要不要带上消息当天的日期。
+ * 重试过的那段消息比这期简报早，但本人一次都没见过，所以只按记录时间判断。 */
+export function issueDate(cut: number, recorded: number, occurred: number, retried: boolean, timeZone?: string) {
+  if (recorded < cut - day || occurred > cut || (!retried && occurred < cut - day)) return
+  const label = (ms: number) => {
+    const parts = new Map(new Intl.DateTimeFormat('en-US', { timeZone, month: 'numeric', day: 'numeric' })
+      .formatToParts(new Date(ms)).map(part => [part.type, part.value]))
+    return parts.get('month') + '月' + parts.get('day') + '日'
+  }
+  const date = label(occurred)
+  return { date: date === label(cut) ? null : date }
+}
+
 // Reading content is never persisted to automation results or sent to a customization or chat target.
 export function readingBriefLines(
   deps: Access, owner: string, now: number, editions: readonly AutomationResult[] = [],
@@ -68,8 +81,10 @@ export function readingBriefLines(
   const entries = usage?.owner === owner ? modelNotes(db, owner, window) : []
   if (!readingLane) return entries
   const since = Math.max(window.after + 1, Math.min(window.first, now) - day)
+  const zone = usage?.owner === owner ? usage.timeZone : undefined
   const rows = db.prepare(`
-    SELECT f.event,f.summary,f.quote,f.recorded,i.source,i.member,i.stream,i.session,i.scope,i.version,i.revision,i.occurred
+    SELECT f.event,f.summary,f.quote,f.recorded,i.source,i.member,i.stream,i.session,i.scope,i.version,i.revision,i.occurred,
+      COALESCE(i.digest_tries,0) tries
     FROM reading_findings f JOIN reading_items i USING(owner,scope,version,event)
     WHERE f.owner=? AND f.kind='brief' AND f.target='' AND f.recorded BETWEEN ? AND ?
       AND i.rules IS NULL AND i.lane='live' AND i.rubric=? AND i.digest_at IS NOT NULL
@@ -116,10 +131,11 @@ export function readingBriefLines(
     if (!issue) continue
     const { cut, publication } = issue
     const at = Date.parse(row.occurred)
-    if (recorded < cut - day || at < cut - day || at > cut) continue
+    const placed = issueDate(cut, recorded, at, Number(raw.tries) > 0, zone)
+    if (!placed) continue
     const source = authorize(row)
     if (!source?.message.text.includes(row.quote) || detectL4OrSecretLeak(row.summary).leaked) continue
-    const text = row.summary.replace(/\s+/gu, ' ')
+    const text = (placed.date ? placed.date + ' · ' : '') + row.summary.replace(/\s+/gu, ' ')
     const duplicate = digest([publication, session, text])
     if (seen.has(event) || seen.has(duplicate)) continue
     seen.add(event)
