@@ -13,10 +13,12 @@ import {
   updateHarnessTask, verifyHarnessTask, type HarnessEventFrame,
 } from './harness.contract.ts'
 import type { DiffService } from '../../harness/diff-service.ts'
+import { isExternalCliRuntime } from '../../harness/schema.ts'
 import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMode } from '../../harness/schema.ts'
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
 import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
+import { delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
 import { canDelegate } from '../../sessions/dispatch.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
@@ -455,6 +457,20 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
           !deps.harness.resolveSessionAllowedTools(caller, ['spawn']).has('spawn')) {
         throw new ApiError(403, 'Foreground session with spawn permission required')
       }
+      // A connected program picks from the roster here too, so this route is not a way around it.
+      const refusal = isExternalCliRuntime(caller.runtimeId)
+        ? refuseDispatch(deps.harness.store, owner, delegationActor(caller), {
+            action: 'spawn',
+            specId: parsed.data.spec_id ?? parsed.data.specId,
+            bindingOverrides: {
+              runtimeId: parsed.data.runtime_id ?? parsed.data.runtimeId,
+              model: parsed.data.model,
+              cwd: parsed.data.cwd,
+              sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier,
+            },
+          })
+        : null
+      if (refusal) { respond(res, 403, { error: refusal.reason, code: 'tool_not_allowed' }); return true }
     }
     const spawned = await deps.harness.spawn({
       runId: run.runId,

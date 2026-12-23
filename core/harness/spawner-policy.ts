@@ -5,7 +5,7 @@ import type { SandboxTier } from '../runtime/adapter.ts'
 import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { findHelperSpec, isHelperSpec, listHelperSpecs } from './helper-spec.ts'
-import { setSessionStylePlaybookState } from './runner/shared.ts'
+import { enforcesTokenCap, setSessionStylePlaybookState } from './runner/shared.ts'
 import {
   clampChildAutonomy,
   extractCanonicalRuntimeId,
@@ -38,6 +38,15 @@ export function assertAgentWorkspace(core: HarnessCoreState, cwd: string) {
   if (protectedPaths.some(path => path && path !== ':memory:' && (isPathInside(path, cwd) || isPathInside(cwd, path)))) {
     throw new HarnessPolicyError('sandbox_violation', 'I7', 'Workspace overlaps protected memory storage')
   }
+}
+
+/**
+ * Whether this session works in a folder of its own. The Chief and the run coordinator it starts sit
+ * wherever the host put them, which is the agent's state folder by default, not a checkout.
+ */
+export function worksInCodeFolder(session: HarnessSession): boolean {
+  if (session.worktreePath) return true
+  return session.kind !== 'chief' && session.role !== 'chief_coordinator'
 }
 
 export interface ResolvedSpawnPolicy {
@@ -88,8 +97,10 @@ export async function resolveAndValidateSpawnPolicy(params: {
 }): Promise<ResolvedSpawnPolicy> {
   const { core, run, parent, input, source, now } = params
   const spec = resolveSpawnAgentSpec(core, run, input)
-  // A helper the caller dispatched works in the caller's folder; its own default folder is for the owner's dispatch.
-  const inheritsCaller = source === 'agent' && parent && (input.workspaceMode ?? spec?.workspaceMode ?? 'inherit') === 'inherit'
+  // A helper dispatched from a code folder or worktree works there; a coordination session has no such folder,
+  // so the assistant's own default folder stands.
+  const inheritsCaller = source === 'agent' && parent && worksInCodeFolder(parent)
+    && (input.workspaceMode ?? spec?.workspaceMode ?? 'inherit') === 'inherit'
   const callerCwd = inheritsCaller ? parent.worktreePath ?? parent.cwd : undefined
   const baseCwd = core.resolveCwd({
     owner: run.owner, cwd: input.cwd ?? callerCwd, defaultCwd: spec?.defaultCwd, parentCwd: parent?.cwd,
@@ -272,11 +283,15 @@ export async function resolveAndValidateSpawnPolicy(params: {
     const rawParentRemaining = Math.max(0, parentEffectiveBudget - parent.usedTokens - siblingAllocated)
     const parentRemaining = parentHoldsSlice ? rawParentRemaining : Math.min(rawParentRemaining, runRem)
     if (perChildBudget !== undefined) {
-      if (perChildBudget * spawnCount > parentRemaining) {
+      // An automatic share does not stop the program itself, so it must not stop the helpers it pays for.
+      const parentSpec = parent.agentSpecId ? core.store.getAgentSpec(parent.agentSpecId) : null
+      const shareOnly = isExternalCliRuntime(parent.runtimeId) && !enforcesTokenCap(parentSpec, parentSliceSrc, true)
+      const allowance = shareOnly ? Math.max(parentRemaining, runRem) : parentRemaining
+      if (perChildBudget * spawnCount > allowance) {
         throw new HarnessPolicyError(
           'budget_exceeded',
           'I4',
-          `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${parentRemaining})`,
+          `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${allowance})`,
         )
       }
     } else if (!parentHoldsSlice) {

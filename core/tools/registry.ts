@@ -245,6 +245,8 @@ export const HELPER_STRIPPED_TOOLS = immutableSet<string>([
   'spawn',
   'harness_spawn',
   'handoff_to_agent',
+  // Its resume and steer actions start an existing assistant, which is dispatching by another name.
+  'harness_control',
 ])
 
 const DESTRUCTIVE_ORCHESTRATION_RE = /\b(kill|delete|abort|stop_run|destroy)\b/i

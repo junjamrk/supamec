@@ -200,10 +200,11 @@ export class SessionsAndTasksStore {
     return this.listSessions({ parentSessionId })
   }
 
+  /** Children still at work. A child that has finished its turn no longer holds a fan-out slot. */
   countRunChildren(runId: string): number {
     const row = this.db.prepare(`
       SELECT COUNT(*) AS count FROM sessions
-      WHERE run_id = ? AND parent_session_id IS NOT NULL
+      WHERE run_id = ? AND parent_session_id IS NOT NULL AND state IN ('running', 'blocked')
     `).get(runId)
     return Number(row?.count ?? 0)
   }

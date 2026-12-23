@@ -69,11 +69,9 @@ export async function startExternalAdapterHandle(
     ? allowed.filter(name => !['read_skill', 'read_skill_reference', 'run_skill_script'].includes(name))
     : allowed
   const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
-  // A turn runs as long as its time limit allows, a workday when none is set; the end of the execution revokes it.
-  const tokenTtlSeconds = Math.max(
-    DEFAULT_SESSION_TOKEN_TTL_SECONDS,
-    Math.ceil((specTimeoutMs ?? 12 * 3_600_000) / 1000) + 300,
-  )
+  // Every steer restarts the turn's time limit, so no limit bounds the token. It lasts a workday and
+  // the end of the execution revokes it, on every path the turn can end.
+  const tokenTtlSeconds = Math.max(DEFAULT_SESSION_TOKEN_TTL_SECONDS, 12 * 3_600)
   const jti = randomUUID()
   const mintedToken = resolvedExternalTools.length > 0 && core.sessionTokenSecret
     ? signSessionToken(
@@ -419,9 +417,17 @@ export function attachExternalRuntimeExecution(
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
           const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
             && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
+          // A usage_update reports the cost of every turn so far, so only its growth belongs to this turn.
+          const reportedCostUsd = contextUsage?.costUsd
+          const costDelta = typeof reportedCostUsd === 'number' && Number.isFinite(reportedCostUsd)
+            ? Math.max(0, reportedCostUsd - (current.costUsd ?? 0))
+            : 0
+          const maxCostUsd = spec?.budget?.maxCostUsd
+          const overCost = maxCostUsd !== undefined && maxCostUsd > 0
+            && (current.costUsd ?? 0) + costDelta >= maxCostUsd
           const stop = ev.stopReason === 'max_turn_requests' ? 'max_turns'
-            : overTokens ? 'max_tokens' : ev.stopReason
-          const notice = persistChat && stop ? limitNotice(stop, 1) : ''
+            : overTokens ? 'max_tokens' : overCost ? 'budget_exceeded' : ev.stopReason
+          const notice = persistChat && stop ? limitNotice(stop, 1, overCost) : ''
           const finalText = [ev.text?.trim() || outputText.trim(), notice].filter(Boolean).join('\n\n')
           core.store.runInTransaction(() => {
             if (persistChat && finalText) {
@@ -436,6 +442,7 @@ export function attachExternalRuntimeExecution(
                 outputTokens: extUsage?.outputTokens ?? 0,
                 totalTokens: rawTotalTokens,
                 turnsDelta: 1,
+                ...(costDelta > 0 ? { costUsd: costDelta } : {}),
               },
               evNow,
             )

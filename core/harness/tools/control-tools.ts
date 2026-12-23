@@ -2,6 +2,7 @@ import type { z } from 'zod'
 import { defineAgentToolSchema } from '../agent-spec.ts'
 import { HarnessPolicyError, type HarnessEngine } from '../engine.ts'
 import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../lcm.ts'
+import { delegationActor, sessionReplyView } from '../delegation-guard.ts'
 import { isExternalCliRuntime, sensitivityFromTaintTags } from '../schema.ts'
 import {
   handoffToAgentSchema,
@@ -194,6 +195,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
     readOnly: false,
     async execute(input, ctx) {
       if (input.action === 'list_runs') {
+        const caller = delegationActor(ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null)
         const runs = engine.store.listRuns({ owner: ctx.owner, limit: 20 })
         return {
           ok: true,
@@ -202,7 +204,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
             title: r.title,
             state: r.state,
             outboxFrozen: r.outboxFrozen,
-            sessions: engine.store.listSessions({ runId: r.runId }),
+            sessions: engine.store.listSessions({ runId: r.runId }).map(s => sessionReplyView(caller, s)),
           })),
         }
       }

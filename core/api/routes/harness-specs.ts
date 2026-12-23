@@ -39,6 +39,7 @@ import {
   RoutineScheduler,
   type EventTriggerInput,
 } from '../../proactivity/routines.ts'
+import { refuseDispatch, refuseTextDelivery, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
   ApiError,
@@ -46,6 +47,7 @@ import {
   headerValue,
   readJson,
   readJsonOptional,
+  requestActor,
   respond,
   type ApiRouteContext,
   type SuperAgentApiDeps,
@@ -166,6 +168,10 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
   if (!deps.harness) return false
   const harness = deps.harness
   const publishChecked = (input: Parameters<typeof harness.defineAgent>[0]) => harness.defineAgent(input, checkedAgentSpecElevation)
+  const ownedSession = (sessionId: string) => {
+    const session = harness.store.getSession(sessionId)
+    return session && harness.store.getRun(session.runId)?.owner === owner ? session : null
+  }
   const handleSpecUpsert = async (urlSpecId?: string): Promise<boolean> => {
     if (!auth.isOwnerToken) {
       respond(res, 403, { error: 'Owner token required to write agent specs', code: 'owner_token_required' })
@@ -509,12 +515,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Owner token required to steer sessions via HTTP', code: 'owner_token_required' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     const parsed = harnessSteerRequest.safeParse(await readJson(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid steer payload')
     const action = parsed.data.action ?? 'steer'
@@ -535,16 +537,15 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Session token lacks harness_control permission', code: 'tool_not_allowed' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     if (!auth.isOwnerToken && auth.sessionClaims?.runId !== existingSess.runId) {
       respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
       return true
     }
+    const switchActor = requestActor(deps, auth)
+    const switchRefusal = refuseDispatch(deps.harness.store, owner, switchActor, { action: 'switch_model', target: existingSess })
+    if (switchRefusal) { respond(res, 403, { error: switchRefusal.reason, code: 'forbidden' }); return true }
     const parsed = harnessSwitchModelRequest.safeParse(await readJson(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid switch-model payload')
     const targetModel = (parsed.data.model ?? parsed.data.targetModel ?? parsed.data.target_model)!
@@ -557,7 +558,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       targetModel,
       targetProviderCeiling: targetCeiling,
     })
-    reply(res, switchHarnessSessionModel, { session })
+    reply(res, switchHarnessSessionModel, { session: sessionReplyView(switchActor, session) })
     return true
   }
 
@@ -567,18 +568,18 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Session token lacks harness_control permission', code: 'tool_not_allowed' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     if (!auth.isOwnerToken && auth.sessionClaims?.runId !== existingSess.runId) {
       respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
       return true
     }
+    const resumeActor = requestActor(deps, auth)
+    const resumeRefusal = refuseDispatch(deps.harness.store, owner, resumeActor, { action: 'resume', target: existingSess })
+      ?? refuseTextDelivery(deps.harness.store, resumeActor, existingSess)
+    if (resumeRefusal) { respond(res, 403, { error: resumeRefusal.reason, code: 'forbidden' }); return true }
     const session = await deps.harness.resumeSession(existingSess.sessionId)
-    reply(res, resumeHarnessSession, { ok: true, session })
+    reply(res, resumeHarnessSession, { ok: true, session: sessionReplyView(resumeActor, session) })
     return true
   }
 
@@ -588,12 +589,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Owner token required to kill sessions', code: 'owner_token_required' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     const parsed = harnessKillSessionRequest.safeParse(await readJsonOptional(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid kill payload')
     const stopped = await deps.harness.killSession(existingSess.sessionId, {
@@ -633,12 +630,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Session token lacks transcript read permission', code: 'tool_not_allowed' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     if (!auth.isOwnerToken && (auth.sessionClaims?.runId !== existingSess.runId || isL4Record(existingSess))) {
       respond(res, 403, { error: 'Forbidden for L4 or foreign session', code: 'sensitivity_exceeded' })
       return true
@@ -656,12 +649,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Session token lacks diff read permission', code: 'tool_not_allowed' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     if (!auth.isOwnerToken && (auth.sessionClaims?.runId !== existingSess.runId || isL4Record(existingSess))) {
       respond(res, 403, { error: 'Forbidden for L4 or foreign session', code: 'sensitivity_exceeded' })
       return true
@@ -681,12 +670,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Session token lacks diff-notes permission', code: 'tool_not_allowed' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     if (!auth.isOwnerToken && (auth.sessionClaims?.runId !== existingSess.runId || isL4Record(existingSess))) {
       respond(res, 403, { error: 'Forbidden for L4 or foreign session', code: 'sensitivity_exceeded' })
       return true
@@ -727,7 +712,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       const feedbackPayload = {
         noteId: note.noteId,
         sessionId: existingSess.sessionId,
-        runId: parentRun.runId,
+        runId: existingSess.runId,
         filePath,
         lineStart: startLine,
         lineEnd: endLine,
@@ -767,12 +752,8 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 403, { error: 'Owner token required to send diff-notes', code: 'owner_token_required' })
       return true
     }
-    const existingSess = deps.harness.store.getSession(path[4])
-    const parentRun = existingSess ? deps.harness.store.getRun(existingSess.runId) : null
-    if (!existingSess || !parentRun || parentRun.owner !== owner) {
-      respond(res, 404, { error: 'Harness session not found' })
-      return true
-    }
+    const existingSess = ownedSession(path[4])
+    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
     if (!deps.diffService) {
       respond(res, 503, { error: 'DiffService is not configured on this host' })
       return true

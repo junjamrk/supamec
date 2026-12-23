@@ -74,6 +74,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'nat_1', update: {
       sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fixed the bug in a.ts' },
     } } })
+    if (process.env.MOCK_COST) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'nat_1', update: {
+        sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: Number(process.env.MOCK_COST), currency: 'USD' },
+      } } })
+    }
     if (process.env.MOCK_STALL) return
     return reply({ stopReason: 'end_turn', usage: { inputTokens: 38000, outputTokens: 1200, totalTokens: 39200 } })
   }
@@ -87,6 +92,7 @@ function startUsageAgent(
   stall = false,
   ephemeral = false,
   loadFails = false,
+  reportedCostUsd?: number,
 ): { engine: HarnessEngine; hStore: HarnessStore; prompts: () => string[]; dir: string } {
   const { dir, hStore } = openHarnessStore(t)
   const script = join(dir, 'usage-agent.mjs')
@@ -96,7 +102,12 @@ function startUsageAgent(
   const registry = new RuntimeRegistry()
   registry.register(new AcpRuntimeAdapter({
     id: 'acp:usage', command: process.execPath, args: [script],
-    env: { MOCK_LOG: logPath, ...(stall ? { MOCK_STALL: '1' } : {}), ...(loadFails ? { MOCK_LOAD_FAIL: '1' } : {}) },
+    env: {
+      MOCK_LOG: logPath,
+      ...(stall ? { MOCK_STALL: '1' } : {}),
+      ...(reportedCostUsd !== undefined ? { MOCK_COST: String(reportedCostUsd) } : {}),
+      ...(loadFails ? { MOCK_LOAD_FAIL: '1' } : {}),
+    },
     ...(ephemeral ? { ephemeral } : {}),
   }))
   const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
@@ -194,6 +205,24 @@ describe('ACP agents in the harness', () => {
     assert.match(transcript.at(-1)!.content, /提高上限后可继续/)
   })
 
+  it('stops the program at the cost limit the owner set', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, { maxCostUsd: 0.5 }, false, false, false, 2)
+    const { run } = engine.startRun({ owner: OWNER, title: 'cost limit' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: 'fix the bug', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.ok((hStore.getSession(sessionId)!.costUsd ?? 0) >= 2, 'the cost the program reported is kept on the session')
+
+    const steered = await engine.steerSession(sessionId, 'now update the docs')
+    assert.equal(steered.state, 'blocked')
+    assert.equal(steered.blockedReason, 'budget_exceeded')
+    assert.deepEqual(prompts().length, 1, 'the program never gets the second turn')
+    assert.match(hStore.loadTranscript(sessionId).at(-1)!.content, /费用上限/)
+  })
+
   it('keeps the partial answer in the summary when a turn stops at the time limit', async (t) => {
     const { engine, hStore, dir } = startUsageAgent(t, { timeoutMs: 400 }, true)
     const { run } = engine.startRun({ owner: OWNER, title: 'time limit' })
@@ -253,6 +282,47 @@ describe('ACP agents in the harness', () => {
     assert.ok(verified.ok && verified.claims.iat !== undefined)
     assert.ok(verified.ok && verified.claims.exp - verified.claims.iat! > timeoutMs / 1000,
       'the token outlives the turn limit the owner set')
+  })
+
+  it('keeps the token alive past a short limit, because a steer restarts that limit', async (t) => {
+    const { dir, hStore } = openHarnessStore(t)
+    const secret = 'acp-harness-session-token-secret-32'
+    const timeoutMs = 2_000
+    let minted: string | undefined
+    const registry = new RuntimeRegistry()
+    registry.register({
+      id: 'acp:stub',
+      async probe() { return { ok: true, available: true, runtimeId: 'acp:stub', canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
+      async start(req) {
+        minted = req.envAllowlist?.MEC_SESSION_TOKEN
+        return { sessionId: req.sessionId, runId: req.runId, runtimeId: 'acp:stub', sandboxTier: req.sandboxTier }
+      },
+      async steer() {},
+      events(handle): AsyncIterable<RuntimeEvent> {
+        return { async *[Symbol.asyncIterator]() {
+          yield { type: 'completed', sessionId: handle.sessionId, runId: handle.runId, runtimeId: 'acp:stub', ts: new Date().toISOString(), text: 'ok' }
+        } }
+      },
+      async abort() {},
+      async dispose() {},
+    } satisfies RuntimeAdapter)
+    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    hStore.upsertAgentSpec({
+      owner: OWNER, specId: 'short-turn', name: 'Short Turn', description: 'two seconds per turn', role: 'custom',
+      runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { timeoutMs },
+    })
+    const { run } = engine.startRun({ owner: OWNER, title: 'steered limit' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'short-turn', source: 'owner_ui', cwd: dir,
+      prompt: 'work briefly', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    assert.equal(await engine.waitForSessionIdle(spawned.sessions[0]!.sessionId, 10_000), true)
+    const verified = verifySessionToken(minted, secret)
+    assert.ok(verified.ok && verified.claims.iat !== undefined)
+    assert.ok(
+      verified.ok && verified.claims.exp - verified.claims.iat! >= 12 * 3_600,
+      'every steer restarts the limit, so the token lasts a workday and ends by revocation instead',
+    )
   })
 
   it('revokes the session token when the program fails to launch', async (t) => {
