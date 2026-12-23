@@ -122,12 +122,13 @@ function launcher(target: string) {
   return '#!/bin/sh\nexec ' + prefix + '"${0%/*}/../node_modules/' + target + '" "$@"\n'
 }
 
-async function launchers(id: Installable, cwd: string) {
+async function launchers(id: Installable, cwd: string, replace = false) {
   const bin = await privateDir(join(cwd, 'bin'))
   for (const [name, target] of Object.entries(entries(id))) {
     const path = join(cwd, 'node_modules', target)
     if (!owned(path, 'file')) throw Error('缺少程序')
     if (!target.endsWith('.js')) await chmod(path, 0o700)
+    if (replace) await rm(join(bin, name), { force:true })
     await writeFile(join(bin, name), launcher(target), { mode:0o700, flag:'wx' })
   }
 }
@@ -137,9 +138,14 @@ export async function installProgram(stateDir: string, id: Installable, offline:
   const state = realpathSync(stateDir)
   const root = await privateDir(join(state, 'programs'))
   const dest = join(root, id)
+  const complete = () => Object.keys(entries(id)).every(name => managedCommand(state, name))
   if (lstatSync(dest, { throwIfNoEntry:false })) {
-    if (Object.keys(entries(id)).every(name => managedCommand(state, name))) return
-    throw Error('已有同名目录，未覆盖')
+    if (complete()) return
+    // 搬动 App 或升级 Node 会改掉启动文件里的 Node 路径。目录仍是产品自己的就重写。
+    await privateDir(dest)
+    await launchers(id, dest, true)
+    if (!complete()) throw Error('已有同名目录，未覆盖')
+    return
   }
   const tmp = await mkdtemp(join(root, '.install-'))
   try {
