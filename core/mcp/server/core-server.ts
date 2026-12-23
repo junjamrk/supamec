@@ -277,9 +277,13 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       if ('error' in checked) return checked.error
       if (signal.aborted) throw new Error('MCP request cancelled')
       checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
-      const execContext: ChiefToolContext = options.policyGate
-        ? { ...context, policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
-        : context
+      const execContext: ChiefToolContext = {
+        ...context,
+        signal,
+        ...(options.policyGate
+          ? { policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
+          : {}),
+      }
       const result = await tool.execute(parsed.data, execContext)
       const structuredContent =
         result && typeof result === 'object' && !Array.isArray(result)

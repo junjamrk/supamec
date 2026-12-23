@@ -174,6 +174,8 @@ export interface ToolExecutionContext {
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
   readonly previousResult?: unknown
+  /** Aborts when the caller stops waiting for this tool call. */
+  readonly signal?: AbortSignal
   readonly connector?: string
   readonly category?: string
   readonly site?: string
@@ -768,6 +770,7 @@ export class UnifiedToolPlane extends ToolRegistry {
           ...(chiefCtx as unknown as Record<string, unknown>),
           runId: chiefCtx.runId ?? 'mcp', owner: chiefCtx.owner, sessionId: chiefCtx.sessionId, origin: chiefCtx.origin,
           maxSensitivity: chiefCtx.maxSensitivity, taintTags: chiefCtx.getTurnTaint?.().taintTags, policyGate: chiefCtx.policyGate,
+          signal: chiefCtx.signal,
           hookBus: chiefCtx.hookBus, memoryRouter: chiefCtx.memoryRouter, dualBrain: chiefCtx.dualBrain, outboundGate: chiefCtx.outboundGate,
           skillLoader: chiefCtx.skillLoader, store: chiefCtx.store, clock: chiefCtx.clock, caps: chiefCtx.caps, ledger: chiefCtx.ledger,
           streamSensitivity: chiefCtx.streamSensitivity, entitySensitivity: chiefCtx.entitySensitivity, excludedStreams: chiefCtx.excludedStreams,
