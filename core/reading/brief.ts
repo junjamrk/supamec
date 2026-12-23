@@ -77,6 +77,18 @@ export function readingBriefLines(
     ORDER BY f.recorded,f.event`).iterate(owner, since, now, rubricVersion)
   let access: ReturnType<typeof accessFor> | undefined
   const authorize = (row: z.infer<typeof reference>) => (access ??= accessFor(deps, owner))(row)
+  // 放弃重试的那段不能悄悄消失：只报数量和会话，不带原文。
+  for (const raw of db.prepare(`SELECT f.recorded,f.summary,i.event,i.source,i.member,i.stream,i.session,i.scope,
+      i.version,i.revision,i.occurred FROM reading_findings f JOIN reading_items i USING(owner,scope,version,event)
+    WHERE f.owner=? AND f.kind='unread' AND f.recorded BETWEEN ? AND ? AND i.rules IS NULL AND i.rubric=?
+    ORDER BY f.recorded,f.event`).iterate(owner, since, now, rubricVersion)) {
+    const row = reference.safeParse(raw).data
+    const issue = row && window.placement(Number(raw.recorded))
+    const source = issue && authorize(row)
+    if (!row || !issue || !source) continue
+    entries.push({ id: 'unread-' + digest([owner, row.event]), at: Number(raw.recorded),
+      publication: issue.publication, sessionId: row.session, title: source.title, text: String(raw.summary) })
+  }
   // 只在本人查看时投影已确认的自动发送，不把消息副本写到定时任务里。
   for (const raw of db.prepare(`SELECT * FROM reading_items WHERE owner=? AND draft IS NOT NULL
     AND (rules IS NULL OR rules='echo') AND notified_at BETWEEN ? AND ?`).iterate(owner, since, now)) {

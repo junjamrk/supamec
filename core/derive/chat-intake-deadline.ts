@@ -82,15 +82,19 @@ function clauseDay(clause: string, base: Calendar & { weekday: number }): Calend
   if (ymd && Number(ymd[2]) >= 1 && Number(ymd[2]) <= 12 && Number(ymd[3]) >= 1 && Number(ymd[3]) <= 31) {
     return { year: Number(ymd[1]), month: Number(ymd[2]), day: Number(ymd[3]) }
   }
+  if (/大后天/u.test(clause)) return addDays(base, 3)
   if (/后天/u.test(clause)) return addDays(base, 2)
   if (/明天|明早|明晚|明日|次日/u.test(clause)) return addDays(base, 1)
   if (/今天|今日|今晚|今早|今晨/u.test(clause)) return base
-  const nextWeek = /下(?:个)?周([一二三四五六日天])|下星期([一二三四五六日天])/u.exec(clause)
+  // 「下下周三」要先于「下周三」认出来，否则会落到下周。
+  const laterWeek = /下下(?:个)?(?:周|星期)([一二三四五六日天])/u.exec(clause)
+  const nextWeek = laterWeek ?? /下(?:个)?周([一二三四五六日天])|下星期([一二三四五六日天])/u.exec(clause)
   const week = nextWeek ?? /(?<!上)(?:本周|这周|周|星期)([一二三四五六日天])/u.exec(clause)
   if (week) {
     const target = WEEKDAY_MAP[(week[1] ?? week[2])!]!
     const monday = (weekday: number) => weekday === 0 ? 6 : weekday - 1
-    return addDays(base, nextWeek ? 7 - monday(base.weekday) + monday(target) : (target - base.weekday + 7) % 7)
+    const ahead = (laterWeek ? 14 : 7) - monday(base.weekday) + monday(target)
+    return addDays(base, nextWeek ? ahead : (target - base.weekday + 7) % 7)
   }
   const md = /(\d{1,2})月(\d{1,2})[日号]/u.exec(clause)
   if (md && Number(md[1]) >= 1 && Number(md[1]) <= 12 && Number(md[2]) >= 1 && Number(md[2]) <= 31) {
@@ -120,20 +124,35 @@ function rescheduledDeadline(atMs: number, text: string, claimedIso: string | nu
   const tail = pieces.at(-1)!
   const offset = relativeOffset(tail)
   if (offset !== undefined) return { dueAt: new Date(atMs + offset).toISOString(), basis: 'relative' as DeadlineBasis }
-  const clock = /(?<![\d:：])([012]?\d|[一二两三四五六七八九]?十[一二]?|[一二两三四五六七八九])(?:[:：]([0-5]\d)|点(半|[0-5]?\d)?分?)/u.exec(tail)
-  if (!clock) return { dueAt: null }
-  let hour = numeral(clock[1]!)
-  if (!(hour >= 0 && hour < 24)) return { dueAt: null }
-  const minute = clock[3] === '半' ? 30 : Number(clock[2] ?? clock[3] ?? 0)
-  const period = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail) ? 'pm'
-    : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
-  if (period === 'pm' && hour < 12) hour += 12
-  else if (!period && hour <= 6) hour += 12
+  const head = pieces.slice(0, -1).join('')
   const base = getZonedParts(new Date(atMs), timeZone)
-  const day = clauseDay(tail, base) ?? clauseDay(pieces.slice(0, -1).join(''), base) ?? base
+  const clock = /(?<![\d:：])([012]?\d|[一二两三四五六七八九]?十[一二]?|[一二两三四五六七八九])(?:[:：]([0-5]\d)|点(半|[0-5]?\d)?分?)/u.exec(tail)
+  if (!clock) {
+    // 只报了日子就按这里的下班前惯例算，不能把原来的期限留着不动。
+    // 但句子里若已提到原定的日子或时刻，说的是“同一时间换一天”，原时刻无从得知，只能留空。
+    if (clauseDay(head, base) || /[\d一二两三四五六七八九十]\s*[点時时]/u.test(head)) return { dueAt: null }
+    const plain = parseGroundedDeadline(new Date(atMs).toISOString(), tail, null, timeZone)
+    const dueMs = plain.dueAt ? Date.parse(plain.dueAt) : Number.NaN
+    return dueMs > atMs && dueMs <= atMs + MAX_FUTURE_MS ? plain : { dueAt: null }
+  }
+  let hour = numeral(clock[1]!)
+  const minute = clock[3] === '半' ? 30 : Number(clock[2] ?? clock[3] ?? 0)
+  const evening = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail)
+  const period = evening ? 'pm' : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
+  // 「今晚12点」「明晚12点」「24点」说的是那一天结束时的零点，不是正午。
+  const endOfDay = hour === 24 || (hour === 12 && evening && !/中午/u.test(tail))
+  if (endOfDay) hour = 0
+  else if (period === 'pm' && hour < 12) hour += 12
+  else if (!period && hour <= 6) hour += 12
+  if (!(hour >= 0 && hour < 24)) return { dueAt: null }
+  const named = clauseDay(tail, base)
+  const start = named ?? clauseDay(head, base) ?? base
+  const day = endOfDay ? addDays(start, 1) : start
+  // 没点名日子的「凌晨1点」指接下来的那个凌晨，当天的早已过去。
+  const days = !named && /凌晨/u.test(tail) ? [day, addDays(day, 1)] : [day]
   const basis: DeadlineBasis = /\d{1,2}月\d{1,2}[日号]|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/u.test(tail) ? 'explicit' : 'relative'
-  for (const candidate of period || hour >= 12 ? [hour] : [hour, hour + 12]) {
-    const dueAt = zonedWallClockToIso(day.year, day.month, day.day, candidate, minute, timeZone)
+  for (const on of days) for (const candidate of period || hour >= 12 ? [hour] : [hour, hour + 12]) {
+    const dueAt = zonedWallClockToIso(on.year, on.month, on.day, candidate, minute, timeZone)
     if (Date.parse(dueAt) > atMs && Date.parse(dueAt) <= atMs + MAX_FUTURE_MS) return { dueAt, basis }
   }
   return { dueAt: null }
@@ -198,15 +217,20 @@ export function parseGroundedDeadline(
   if (/(?:明天(?:下班之?前|给你|发你|发我|前|完成|搞定|出))/u.test(text)) {
     return make(addDays(base, 1), 18, 0, 'next_day_end')
   }
+  // 大后天、下下周先认，否则落在后天和下周。
+  if (/大后天/u.test(text)) {
+    return make(addDays(base, 3), 18)
+  }
   if (/后天(?:下班之?前|前|给你|发你|完成)?/u.test(text)) {
     return make(addDays(base, 2), 18)
   }
-  const nextWeekMatch = /下周([一二三四五六日天])/u.exec(text)
+  const laterWeekMatch = /下下(?:个)?(?:周|星期)([一二三四五六日天])/u.exec(text)
+  const nextWeekMatch = laterWeekMatch ?? /下周([一二三四五六日天])/u.exec(text)
   if (nextWeekMatch?.[1]) {
     const targetWd = WEEKDAY_MAP[nextWeekMatch[1]]!
     const currentMonOffset = base.weekday === 0 ? 6 : base.weekday - 1
     const targetMonOffset = targetWd === 0 ? 6 : targetWd - 1
-    const delta = (7 - currentMonOffset) + targetMonOffset
+    const delta = (laterWeekMatch ? 14 : 7) - currentMonOffset + targetMonOffset
     return make(addDays(base, delta), 18)
   }
   const thisWeekMatch = /(?:本周|这周|周|星期)([一二三四五六日天])(?:下班之?前|之?前|给你|发你|完成|内)?/u.exec(text)

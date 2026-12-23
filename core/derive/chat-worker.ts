@@ -715,9 +715,13 @@ export class ChatWorker {
         (session && session!==l.scope.session))continue
       const version=this.versions.get(l.key)
       if(!version || this.refused.has(l.key) || !this.current(l,version))continue
-      while(this.slots.live.running)await this.slots.live.running
-      const job=this.work.briefing({scope:l.key,version},cut)
-      if(job && !this.stopped)await this.run(l,job)
+      // 先重试上次失败的那段，再读这次的新消息，两段各自一次调用。
+      for(const onlyNew of [false,true]){
+        while(this.slots.live.running)await this.slots.live.running
+        if(this.stopped)break
+        const job=this.work.briefing({scope:l.key,version},cut,onlyNew)
+        if(job)await this.run(l,job)
+      }
     }
   }
 

@@ -1,3 +1,4 @@
+import { readingDigestTriesMigration } from './097-reading-digest-tries.ts'
 import { sessionAutonomyMigration } from './096-session-autonomy.ts'
 import { taskFrameIndexMigration } from './095-task-frame-index.ts'
 import { taskScheduleMigration } from './094-task-schedule.ts'
@@ -364,6 +365,7 @@ export const MIGRATIONS: readonly Migration[] = [
   taskScheduleMigration,
   taskFrameIndexMigration,
   sessionAutonomyMigration,
+  readingDigestTriesMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -439,6 +441,7 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       taskScheduleMigration.run!(db)
       db.exec(taskFrameIndexMigration.sql)
       sessionAutonomyMigration.run!(db)
+      readingDigestTriesMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)
