@@ -50,11 +50,19 @@ function resolveSlaStep(dueAtMs: number, nowMs: number): { step: SlaEscalationSt
   return { step: 'T+24h', tone: 'draft_reminder' }
 }
 
-function hasSlaEscalationRecorded(db: DatabaseSync, owner: string, scopeKey: string): boolean {
+function hasSlaEscalationRecorded(
+  db: DatabaseSync, owner: string, scopeKey: string, legacyKey: string, dueAtIso: string,
+): boolean {
   const row = db
     .prepare('SELECT 1 FROM attention_ledger WHERE owner = ? AND scope_key = ? LIMIT 1')
     .get(owner, scopeKey)
-  return Boolean(row)
+  if (row) return true
+  // 键里加入期限之前写下的旧记录：期限没变就是同一次升级，升级过的不再升级一次。
+  const legacy = db
+    .prepare(`SELECT 1 FROM attention_ledger
+      WHERE owner = ? AND scope_key = ? AND json_extract(payload_json, '$.dueAtIso') = ? LIMIT 1`)
+    .get(owner, legacyKey, dueAtIso)
+  return Boolean(legacy)
 }
 
 export function deadlineAtRisk(loops: UnifiedLoopLedger, owner: string, escalation: SlaEscalationResult) {
@@ -94,8 +102,9 @@ export async function runSlaDueScanFlow(
     const resolved = resolveSlaStep(item.dueAtMs, nowMs)
     if (!resolved) continue
     const scopeKey = `sla:${item.itemId}:${item.dueAtMs}:${resolved.step}`
-    const alreadyEmitted = hasSlaEscalationRecorded(host.db, owner, scopeKey)
     const dueAtIso = new Date(item.dueAtMs).toISOString()
+    const alreadyEmitted = hasSlaEscalationRecorded(
+      host.db, owner, scopeKey, `sla:${item.itemId}:${resolved.step}`, dueAtIso)
 
     const draftReminderText =
       resolved.step === 'T+24h'
