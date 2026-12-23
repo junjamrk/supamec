@@ -129,9 +129,13 @@ export async function taskCanvas(store:Store,ledger:PersonalLedger,owner:string,
     const parent='from' in action && state.cards.find(c=>c.id===action.from)
     new TaskLines(store.rawDb,owner).edit(action,state.version,new Set(state.cards.map(c=>c.id)),now.getTime(),{
       ...(parent ? {schedule:parent.scheduledAt??parent.dueAt} : {}),
-      verified:!view.verificationIncomplete,
-      // 真的离开账本、已经交回去或本人自己忽略的才算走了；只是这一次读不到或被隐藏的仍在候选里。
-      released:other=>view.ignored.some(item=>item.id===other) || !store.responsibilities.candidates(owner,'',other).length,
+      // 本人忽略的、来源说没有了的、已经离开账本的才算走了。登录过期、聊天还没接上的只是此刻看不见。
+      released:other=>{
+        if(view.ignored.some(item=>item.id===other) || view.gone.includes(other))return true
+        if(store.responsibilities.candidates(owner,'',other).length)return false
+        const chats=store.chats.scopesOf(owner,other)
+        return !chats.length || !view.verificationIncomplete && !!ledger.chats?.connectedTo(chats)
+      },
     })
     if(gating)cancelBlocked(store,owner,now.getTime())
     return project()

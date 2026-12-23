@@ -85,7 +85,7 @@ export class ProgramMissingError extends ModelFailure {
     this.name = 'ProgramMissingError'
     this.message = installing
       ? '这台机器上要用的本机程序正在后台补装，装好后再问一次。'
-      : '这台机器上还缺少转接这个连接要用的本机程序，这次没有装上。到模型连接里点一次「试答」，产品会再装一次。'
+      : '这台机器上还缺少转接这个连接要用的本机程序，这次没有装上。到模型连接里点一次「发送测试消息」，产品会再装一次。'
   }
 }
 

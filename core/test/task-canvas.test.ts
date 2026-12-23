@@ -33,6 +33,8 @@ function board(t: TestContext, titles: Record<string, string>) {
   // 来源读不到时账本照样留着这条记录，只是这一次看不见，并报告核实不全。
   const unreadable = new Set<string>()
   const ignored = new Set<string>()
+  const gone = new Set<string>()
+  const chatsAwaiting = new Set<string>()
   let incomplete = false
   const ledger = {
     async read(target: string, _now: Date, id?: string, since?: number) {
@@ -41,7 +43,7 @@ function board(t: TestContext, titles: Record<string, string>) {
         .map(row => ({ ...(row.data as object), id: row.id, project: row.project }))
       return id ? { detail: rows[0] } : {
         groups: { pending_me: rows.filter(row => !ignored.has(row.id)) },
-        ignored: rows.filter(row => ignored.has(row.id)), verificationIncomplete: incomplete,
+        ignored: rows.filter(row => ignored.has(row.id)), gone: [...gone], verificationIncomplete: incomplete,
       }
     },
   } as unknown as Parameters<typeof taskCanvas>[1]

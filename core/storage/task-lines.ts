@@ -140,13 +140,13 @@ export class TaskLines {
       const other=row.to===item ? row.from : row.kind==='conflict' && row.from===item ? row.to : undefined
       if(other===undefined || cards.has(other))continue
       // 编号本人看不到，错误里也不能出现。
-      if(!released(other))throw new CanvasConflict(409,'另一件任务还在账本里，暂时不能清掉这条线')
+      if(!released(other))throw new CanvasConflict(409,'还不能确认另一件任务已经不在了，等来源连上核实后再清理')
       remove.run(at,this.owner,row.from,row.to,row.kind)
     }
   }
 
   edit(input:CanvasAction,version:string,cards:ReadonlySet<string>,at:number,
-    options:{schedule?:string;verified?:boolean;released?:(item:string)=>boolean}={}) {
+    options:{schedule?:string;released?:(item:string)=>boolean}={}) {
     if(this.replay(input.requestId,input))return
     if(version!==input.baseVersion)throw new CanvasConflict(409,'画布已更新')
     const check=(item:string)=>{if(!cards.has(item))throw new CanvasConflict(404,'未找到卡片')}
@@ -154,10 +154,7 @@ export class TaskLines {
       check(input.card)
       if(input.action==='detach'){
         this.db.prepare('INSERT OR IGNORE INTO task_detachments(owner,item,detached_at) VALUES(?,?,?)').run(this.owner,input.card,at)
-      }else if(input.action==='prune'){
-        if(options.verified===false)throw new CanvasConflict(409,'来源暂时查不到，先等核实齐了再清理')
-        this.prune(input.card,cards,at,options.released ?? (()=>false))
-      }
+      }else if(input.action==='prune')this.prune(input.card,cards,at,options.released ?? (()=>false))
       else this.db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(this.owner,input.card)
     } else {
       const line=normalized(input)

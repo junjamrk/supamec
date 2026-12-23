@@ -272,9 +272,11 @@ export class PersonalLedger {
       {snoozed:[],pending_me:[],waiting_other:[],done_today:[],life:[]}
     let detail:PrivateObligation|undefined, verificationIncomplete=false
     const ignored:PrivateObligation[]=[]
+    // 来源明确说没有了，或本人已经停用这个来源。登录过期、暂时读不到都不算。
+    const gone:string[]=[]
     const verify=async (row:typeof rows[number])=>{
       const receipt=this.store.evidence(row.readId)
-      if (!receipt || !this.caps.enabled(row.capability))return
+      if (!receipt || !this.caps.enabled(row.capability)){gone.push(row.id);return}
       const subject={owner,project:row.project,entityKey:row.entity,entityType:row.type}
       let changed=false
       try {
@@ -302,6 +304,7 @@ export class PersonalLedger {
       } catch(error) {
         if (!(error && typeof error==='object' && 'kind' in error &&
             ['not_found','auth_required','auth_missing_scope'].includes(String(error.kind)))) verificationIncomplete=true
+        else if('kind' in error && error.kind==='not_found')gone.push(row.id)
       }
     }
     for(let i=0;i<rows.length;i+=3){
@@ -329,7 +332,7 @@ export class PersonalLedger {
         else if(item.state==='done' && item.history.at(-1)!.occurredAt>=start)groups.done_today.push(item)
       }
     }
-    return {groups,detail,verificationIncomplete,ignored}
+    return {groups,detail,verificationIncomplete,ignored,gone}
   }
 }
 
