@@ -1,6 +1,6 @@
 import { cancelBlocked, resumeTasks, taskPermit } from '../reading/task-gate.ts'
 import { saveRelation } from '../reading/task-relations.ts'
-import { progressAction } from '../reading/progress.ts'
+import { namesSubject, progressAction } from '../reading/progress.ts'
 import { dueFollowUps, followUpActive } from '../reading/follow-up.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { attributed, DecisionParts, type Adoption } from '../reading/decision-parts.ts'
@@ -182,8 +182,11 @@ export function createBatchReader(input: {
         titles.push(other.title)
       }
       const parent = message.replyTo && all.get(message.replyTo)
+      // 只给两个候选。说清楚事由的那件排在最近的前面，否则较早的事永远选不到。
+      const named = (item: ChatItem) => Number(namesSubject(message.text, item.data.conclusion))
       const eligible = open.filter(i => i.data.pendingSince <= message.at)
-        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo) || b.data.pendingSince.localeCompare(a.data.pendingSince))
+        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo)
+          || named(b) - named(a) || b.data.pendingSince.localeCompare(a.data.pendingSince))
       for (const item of eligible) {
         if (candidates.length === 2) break
         if (!select(local(item.anchor, item.peer))) continue
@@ -191,16 +194,19 @@ export function createBatchReader(input: {
         titles.push(item.data.conclusion)
       }
       refs.set(message.id, candidates)
-      const roles = live && candidates.map(c => {
+      // 停机期间收到的消息同样可能是「办完了」。只有起草回复仍然限于实时。
+      const roles = candidates.map(c => {
         const item = c.scope === l.key && eligible.find(i => i.data.id === c.item)
         return item ? item.data.direction === 'owe_other' ? 'owner' : item.peer === message.author ? 'speaker' : 'other' : null
       })
-      const responsible = roles && roles.some(Boolean) ? roles : undefined
+      const responsible = roles.some(Boolean) ? roles : undefined
       const material = live && (!l.client.projectPerception || l.client.readsConversation)
         ? await wakePages(store, materials, l, access.version, message,
           candidates.filter(c => c.scope === l.key && c.version === access.version).map(c => c.event),
           dispatchEvidence(), () => clock.now()) : undefined
       if (material) pages.set(message.id, material)
+      const cards = material?.sensitivity
+      if (cards === 'l4' || (sensitivity === 'normal' && cards === 'unknown')) sensitivity = cards
       subjects.push({ line: message, candidates: titles, responsible, ...material?.context,
         parent: parent && select(local(parent.id)) ? parent.text : undefined })
       dependencies.set(message.id, quoted)
@@ -248,9 +254,10 @@ export function createBatchReader(input: {
     evidence: DispatchEvidence) {
     const { past } = await history(l, access, [line], new Map([[line.id, line]]))
     const recent = [...past.values()].filter(m => evidence.optional(l, access.version, m.id))
-    const { cards, local, outside, frameCurrent } = await twinCards(store, sources, l, access.version, line, { entry }, evidence, () => clock.now())
+    const { cards, local, outside, sensitivity, frameCurrent } = await twinCards(store, sources, l, access.version, line, { entry }, evidence, () => clock.now())
     const refs = new Set([...local, ...recent.map(m => m.id)])
-    context.sensitivity = artifactSensitivity(store, l, refs)
+    const own = artifactSensitivity(store, l, refs)
+    context.sensitivity = sensitivity === 'l4' || (own === 'normal' && sensitivity === 'unknown') ? sensitivity : own
     const untrusted = outside || [...refs].some(id => {
       const row = store.archive.forAccount(id, l.scope)
       return !row || !typedBySender(row)

@@ -4,6 +4,8 @@ import { evaluateIntakeAntiPingPong, type ChatLine } from '../derive/chat-intake
 import { evaluateAntiPingPong } from '../proactivity/anti-pingpong.ts'
 import type { Store } from '../storage/store.ts'
 import { readingEvidence, readingLine } from './artifacts.ts'
+import { writtenByOwner } from './follow-up.ts'
+import { completed } from './progress.ts'
 
 /** Apply the same chat-only guard to reading subjects and quoted evidence. */
 export function isReadingEcho(store: Store, lane: ChatLane, row: Change, message?: ChatLine) {
@@ -16,6 +18,10 @@ export function isReadingEcho(store: Store, lane: ChatLane, row: Change, message
   const verdict = evaluateIntakeAntiPingPong(subject, { owner, stream, echoDb }, new Map())
   if (verdict.allowIntake) return false
   if (verdict.markerDetected) return true
+  // 本人在产品里亲手发出、来源已回读的那句交付，和在聊天软件里打的同一句话一样算数。
+  // 只放行说了交付的那几条，其余自发消息仍算回声，不占判断额度。
+  if (line.own && completed(line.text) &&
+    writtenByOwner(store, owner, lane.scope.session ?? stream, subject.id, line.text)) return false
 
   // The shared guard matches IDs by owner. Only a collision in a different stream
   // needs a second check, retaining the in-room text and reply checks.

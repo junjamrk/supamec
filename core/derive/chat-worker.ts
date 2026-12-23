@@ -6,7 +6,7 @@ import { createBatchReader } from './chat-reading.ts'
 import { permits, ReadingDepth, type DepthLevel } from '../reading/depth.ts'
 import { keyFor } from '../reading/policy.ts'
 import { confirmReading, readable, readingEvidence, readingLine, replaceRevision, seedArtifacts } from '../reading/artifacts.ts'
-import { ReadingWork, workOrder, type WorkBatch } from '../reading/work.ts'
+import { ReadingWork, retryableWaits, workOrder, type WorkBatch } from '../reading/work.ts'
 import type { AmbientVerdict, ObservedAmbientMessage } from '../proactivity/ambient-engagement.ts'
 import { alternateInternalRef } from '../legacy-ref-migration.ts'
 import { applyCalendarReceipt, calendarSourceRef } from './chat-calendar-receipt.ts'
@@ -186,6 +186,8 @@ export class ChatWorker {
       seedArtifacts(this.store,l,version,now)
       this.work.register(l,version)
       if(restored)this.work.wake(l.scope.owner,['permission','privacy','no_reading_source'],l.scope.session??l.scope.stream)
+      // 一次失败的调用不能让这条消息永远停在这里。来源每次挂上时重排一轮，且只重排一轮。
+      this.work.wake(l.scope.owner,retryableWaits,l.scope.session??l.scope.stream)
       // Outgoing messages have no inbound request to wait for. Their own reading remains independently pending.
       this.store.rawDb.prepare(`UPDATE chat_work SET done=1 WHERE scope=? AND version=? AND done=0
         AND EXISTS (SELECT 1 FROM events WHERE id=chat_work.event AND json_extract(data,'$.isSelf')=1)`).run(l.key,version)
@@ -385,7 +387,7 @@ export class ChatWorker {
         entry.thread && this.store.chats.ownThread(l.key,version,entry.thread,entry.at))
       const reason=live && !l.client.projectPerception ? wakeReason(this.store,{
         ...l.scope,account:owner,own:entry.own,mentions:entry.mentions,text:entry.text,at:entry.at,now:received,
-        direct:!!l.scope.direct,replyToOwner:reply,
+        author:entry.author,direct:!!l.scope.direct,replyToOwner:reply,
       },()=>this.views.openAt(l,version,entry)) : undefined
       const direct=!row.isSelf && (!!l.scope.direct || entry.mentions.includes(owner))
       if(row.isSelf || reason==='briefing')this.store.chats.finish(l.key,version,[row.id])

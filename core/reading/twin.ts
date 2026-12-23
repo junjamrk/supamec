@@ -15,6 +15,8 @@ import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
 import { chatEpisodeId } from '../perception/ingest/disentangler.ts'
 import type { Store } from '../storage/store.ts'
 
+const strictness = { normal: 0, unknown: 1, l4: 2 }
+
 function usableFact(c: KbClaimRecord) {
   return c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
     c.trustTag === 'owner_verified' && !c.holderId && typeof c.value === 'string' &&
@@ -161,14 +163,20 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
 
   const cards: TwinContext['cards'] = []
   let outside = false
+  // 别处会话的任务标题会进入这次判断，所以它的级别也要跟着带出去。
+  let sensitivity: ChatScope['sensitivity'] | undefined
   const lookup = 'entry' in focus || frames.length || focus.candidates.length
   for (const [target, group] of lookup ? groups : []) {
     const grant = await sources.access(target)
     if (grant?.version !== group.version || target.scope.muted) continue
-    if (target !== lane && artifactSensitivity(store, target, group.ids) === 'l4') continue
+    const level = artifactSensitivity(store, target, group.ids)
+    if (target !== lane && level === 'l4') continue
     for (const [id, item] of await sources.projected(target, grant)) {
       if (!group.ids.has(item.anchor) || apart(id) && id !== task?.signal.item || !evidence.optional(target, grant.version, item.anchor, item.peer)) continue
-      if (target !== lane) outside = true
+      if (target !== lane) {
+        outside = true
+        if (!sensitivity || strictness[level] > strictness[sensitivity]) sensitivity = level
+      }
       cards.push({ current: target === lane && (item.anchor === line.id || item.progress?.event === line.id), title: item.data.conclusion,
         state: item.data.state, dueAt: item.data.dueAt })
     }
@@ -194,13 +202,13 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
     return [...relevant].every(id => links.isDetached(id) === detached.has(id)) &&
       (!records.length || isDeepStrictEqual(records, links.frameRecords(links.frameIds(roots))))
   }
-  return { cards, outside, local: groups.get(lane)!.ids, frameCurrent }
+  return { cards, outside, sensitivity, local: groups.get(lane)!.ids, frameCurrent }
 }
 
 /** 唤醒时只读对方资料和相关任务。本人工作页、语气和近文留到拟稿。 */
 export async function wakePages(store: Store, sources: Sources, lane: ChatLane, version: string,
   line: ChatLine, candidates: Ref[], evidence: DispatchEvidence, now: () => Date) {
-  const { cards, frameCurrent } = await twinCards(store, sources, lane, version, line, { candidates }, evidence, now)
+  const { cards, sensitivity, frameCurrent } = await twinCards(store, sources, lane, version, line, { candidates }, evidence, now)
   const read = () => {
     if (line.own || line.authorKind && line.authorKind !== 'human') return
     const { person, claimRevisions } = pages(store, lane.scope, line.author, now().getTime())
@@ -209,6 +217,7 @@ export async function wakePages(store: Store, sources: Sources, lane: ChatLane, 
   const page = read()
   return {
     context: { person: page?.person, cards: cards.length ? cards : undefined },
+    sensitivity,
     current: () => frameCurrent() && isDeepStrictEqual(read(), page),
     evidence,
   }
