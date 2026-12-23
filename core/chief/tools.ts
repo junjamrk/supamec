@@ -245,6 +245,8 @@ export interface ChiefToolContext {
   readonly citedEventRefs?: ReadonlySet<string>
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
+  /** Aborts when the caller stops waiting for this tool call. */
+  readonly signal?: AbortSignal
 }
 
 export function createChiefTools(): readonly McpShapeTool[] {
@@ -346,6 +348,7 @@ export function registerChiefToolsInRegistry(
           ...(ctx.origin === 'agent_inferred' ? { origin: ctx.origin } : {}),
           maxSensitivity: ctx.maxSensitivity === 'normal' || resolved.maxSensitivity === 'normal'
             ? 'normal' : ctx.maxSensitivity === 'unknown' ? 'unknown' : resolved.maxSensitivity,
+          signal: ctx.signal ?? resolved.signal,
           getTurnTaint: ctx.getTurnTaint ?? resolved.getTurnTaint,
           onTaintObserved: ctx.onTaintObserved ?? resolved.onTaintObserved,
           onMemoryCitation: ctx.onMemoryCitation ?? resolved.onMemoryCitation,
