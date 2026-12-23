@@ -214,6 +214,12 @@ async function submitAuto(
   if (intent.autonomy === 'auto_undo' && undoStatusOf(ctx.store.rawDb, intent, ctx.nowMs()).phase !== 'elapsed') {
     return { executed: false, intent, reason: 'undo_window_active' }
   }
+  // 另一条刚发出，来源的连发间隔还没走完。等下一轮扫描重试，静默自动的交回询问，都不作废。
+  if (intent.sourceAuto && (writer?.autoSendDelayMs?.(target) ?? 0) > 0) {
+    return intent.autonomy === 'auto_undo'
+      ? { executed: false, intent, reason: 'awaiting_send_interval' }
+      : refuse('awaiting_send_interval')
+  }
 
   const at = ctx.nowMs()
   const claim = ctx.store.claimSubmission(intent, bindingOf(intent), op, at, permit, false)

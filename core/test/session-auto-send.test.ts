@@ -13,6 +13,7 @@ import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
 import { Store } from '../storage/store.ts'
+import { TelegramUserConnector } from '../../packs/telegram/connector.ts'
 import { workPack } from '../../packs/work/index.ts'
 
 const owner = 'owner'
@@ -32,8 +33,10 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
   const sent: string[] = []
   const history: Change[] = []
   const channelRouter = new OutboundChannelRouter()
+  const writer = { delayMs: 0 }
   channelRouter.registerWriter({
     channelId: 'source.fixture',
+    autoSendDelayMs: () => writer.delayMs,
     async write(intent) {
       const posted = intent.op?.kind === 'send' ? intent.op.text : ''
       sent.push(posted)
@@ -101,7 +104,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     return { key, record, row }
   }
 
-  return { store, clock, gate, sent, add, archive, arm, route, now }
+  return { store, clock, gate, sent, add, archive, arm, route, writer, now }
 }
 
 describe('unattended session sends', () => {
@@ -239,5 +242,54 @@ describe('quick mutes stop a pending automatic reply', () => {
     const recheck = await lab.gate.recheckAutoUndo(owner)
     assert.deepEqual([recheck.held, recheck.failed], [[key], []])
     assert.equal(lab.gate.getIntent(owner, key)?.autonomy, 'ask')
+  })
+})
+
+describe('consecutive automatic sends wait out the source interval', () => {
+  it('retries a pending reply instead of denying it while the source still owes an interval', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { key } = await lab.arm()
+    lab.writer.delayMs = 1200
+    await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    const waiting = await lab.gate.tryExecuteAutoUndo(owner, key)
+    assert.deepEqual([waiting.executed, waiting.reason], [false, 'awaiting_send_interval'])
+    assert.deepEqual([waiting.intent.state, waiting.intent.autonomy], ['draft', 'auto_undo'])
+    assert.equal(lab.sent.length, 0, '间隔未满不抢发')
+
+    lab.writer.delayMs = 0
+    const [swept] = await lab.gate.sweepAutoUndo(owner)
+    assert.equal(swept?.executed, true)
+    assert.deepEqual(lab.sent.map(value => value.includes('蓝色版本。')), [true])
+  })
+
+  it('reports the Telegram send interval so the gate can wait before its final recheck', async () => {
+    const posted: string[] = []
+    let now = Date.UTC(2026, 11, 10, 2)
+    const api = {
+      me: async () => ({ id: '1', label: 'me' }),
+      dialogs: async () => [{ id: '11', kind: 'user', title: 'A' }],
+      history: async () => [],
+      messages: async () => [],
+      send: async (peerId: string, text: string) => {
+        posted.push(text)
+        return { id: posted.length, peer: peerId, date: Math.floor(now / 1000), sender: '1', out: true, text, entities: [] }
+      },
+      async *updates() {},
+      close: async () => {},
+    }
+    const connector = new TelegramUserConnector({
+      installation: { userId: '1', label: 'me', apiId: 1, session: 's' },
+      config: { excludePeers: [], includeBroadcastChannels: false },
+      api, owner, writeEnabled: true, isCurrent: () => true, now: () => now,
+    } as never)
+    const [target] = (await connector.streams()).items
+    const { grantVersion } = await connector.me()
+    assert.equal(connector.autoSendDelayMs(target!), 0)
+    const first = await connector.write(target!, { kind: 'send', text: '收到了。' }, 'key-1', grantVersion)
+    assert.equal(first.state === 'denied', false)
+    const owed = connector.autoSendDelayMs(target!)
+    assert.ok(owed > 0 && owed <= 5000, '连发间隔应如实报出，实际 ' + owed)
+    now += owed
+    assert.equal(connector.autoSendDelayMs(target!), 0)
   })
 })
