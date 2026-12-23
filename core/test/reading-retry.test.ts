@@ -9,7 +9,7 @@ import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
 import type { ChatScope } from '../derive/chat-intake.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
-import { ReadingWork, type WorkBatch } from '../reading/work.ts'
+import { ReadingWork, retryableWaits, type WorkBatch } from '../reading/work.ts'
 import { Store } from '../storage/store.ts'
 
 const owner = 'owner'
@@ -93,6 +93,42 @@ describe('读取重试', () => {
       assert.deepEqual(second?.ids, ids)
       work.wait(second as WorkBatch, 'deadline')
       assert.deepEqual(work.briefing(key, at + 10_800_000)?.ids, ids.slice(0, 2))
+    })
+  })
+
+  it('重启或来源重连后，重试、拆分和放弃的状态都还在', () => {
+    withWork((work, store, ids, add) => {
+      const first = work.briefing(key, at + 120_000)
+      work.wait(first as WorkBatch, 'provider_error')
+      // 重启和来源重新挂上都会清掉可重试的等待原因。
+      work.wake(owner, retryableWaits)
+      const fresh = add(2)
+      const retry = work.briefing(key, at + 7_200_000)
+      assert.deepEqual(retry?.ids, ids, '失败的那段仍单独重试，不和新消息并在一起')
+      assert.deepEqual(work.briefing(key, at + 7_200_000, true)?.ids, fresh)
+      work.wait(retry as WorkBatch, 'provider_error')
+      work.wake(owner, retryableWaits)
+      assert.deepEqual(work.briefing(key, at + 10_800_000)?.ids, ids.slice(0, 2), '重启也不让重试次数清零')
+      assert.equal(store.rawDb.prepare('SELECT max(digest_tries) t FROM reading_items').get()!.t, 2)
+    })
+  })
+
+  it('放弃过的那段重启后仍然放弃，提示也只留一条', () => {
+    withWork((work, store, ids) => {
+      for (let round = 0; round < 4; round += 1) {
+        const job = work.briefing(key, at + 120_000 + round)
+        work.wait(job as WorkBatch, 'provider_error')
+        work.wake(owner, retryableWaits)
+      }
+      const note = () => store.rawDb.prepare("SELECT event,recorded FROM reading_findings WHERE kind='unread'").all()
+      const after = work.briefing(key, at + 600_000)
+      assert.ok(after && !after.ids.includes(ids[0]!), '用尽次数的那段不再重试')
+      assert.deepEqual(note().map(r => r.event), [ids[0]])
+      const recorded = note()[0]!.recorded
+      work.wake(owner, retryableWaits)
+      const again = work.briefing(key, at + 900_000)
+      assert.ok(!again?.ids.includes(ids[0]!), '重启后不会再捡回放弃的那段')
+      assert.deepEqual(note().map(r => r.recorded), [recorded], '提示只报一次，不是每天一条')
     })
   })
 
