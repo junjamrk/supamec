@@ -1535,6 +1535,41 @@ describe('commitment red line on everyday acceptances', () => {
       ['Let\'s meet at 3 tomorrow', 'Sounds good'],
       ['Who can take this ticket?', 'I can.'],
       ['Do you have the slides?', 'Yes, sending them over in a bit'],
+      ['辛苦辛苦！顺便把日志级别也调一下', '好的'],
+      ['车位先借我停一晚', '停吧'],
+      ['咱们把周会砍掉行吗', '行啊，从哪周开始？'],
+      ['这批样机你们回收', '没问题'],
+      ['多谢，那尾款就走你那边流程', '可以'],
+      ['新人入职手续你盯一下', 'OK'],
+      ['Appreciate it! Mind adding me to the doc?', 'Sure thing'],
+      ['We could use a hand with the booth.', 'Happy to'],
+      ['晚上的直播你露个脸', '行，几点？'],
+      ['发布会主持人就定你了', '好嘞'],
+      ['讲义里那段案例能授权我们用吗', '能'],
+      ['周五聚餐算你一个？', '必须的，哪家店？'],
+      ['照旧给老客户九折', '没问题'],
+      ['Leave the keys with me then', 'Okay'],
+      ['麻烦了！样品多寄一套', '收到'],
+      ['孩子放学你接还是我接', '我接'],
+      ['让法务那边先出个意见', '好'],
+      ['Split the bill three ways?', 'Works for us'],
+      ['下一版的需求文档由你们出？', '我们出'],
+      ['要是下雨就改室内', '成'],
+      ['You fine with moving the demo up a day?', 'Totally fine'],
+      ['把那台旧服务器停了吧', '停'],
+      ['Can your side foot the hosting bill?', 'Of course, which account?'],
+      ['机票我先垫，回头你报给我', '好的'],
+      ['谢谢！今天能把报告发我吗？', '可以。'],
+      ['晚上一起吃饭？', '行啊，几点？'],
+      ['Thanks! Can you also send the slides?', 'Sure.'],
+      ['周六能来参加吗？', '可以，地址是这个 https://map.example.com/a'],
+      ['这版可以发布吗', '可以发布，https://docs.example.com/r'],
+      ['客户那边你去谈', '可以'],
+      ['Save me a seat', 'Sure'],
+      ['I\'m assuming you\'ll handle the legal side', 'Correct'],
+      ['改成每周两次例会如何', '可以'],
+      ['出问题算谁的', '算我们的'],
+      ['他那块谁顶', '我顶'],
       ['报告好了吗？', '还没，晚点发你。'],
       ['合同签了吗？', '马上签。'],
       ['文件收到了吗？', '收到，晚点回你。'],
@@ -1601,6 +1636,32 @@ describe('commitment red line on everyday acceptances', () => {
     }
 
     const informational = [
+      ['谢谢你的耐心解答！', '不客气，有问题再问。'],
+      ['灰度发布已经完成。', '收到。'],
+      ['我刚把周报发群里了', '好的，看到了。'],
+      ['今天地铁好挤', '是啊。'],
+      ['这个按钮为什么是灰的', '没有编辑权限时会变灰。'],
+      ['上周的数据有异常吗', '没有异常。'],
+      ['Thanks for the quick fix!', 'Glad it helped.'],
+      ['Prod is back up.', 'Great.'],
+      ['文档里的截图是旧版吗', '是旧版，新版在附录。'],
+      ['昨天的面试怎么样', '聊得不错，基础扎实。'],
+      ['Is the library MIT licensed?', 'It is, see the LICENSE file.'],
+      ['客户已经签完字了', '好的。'],
+      ['这个月的账单出了吗', '出了，在邮箱里。'],
+      ['Who wrote the parser?', 'Mei did, back in spring.'],
+      ['部署到哪一步了', '镜像推完了，正在滚动更新。'],
+      ['离职同事的账号关了没', '关了。'],
+      ['What is the retry limit?', 'Five attempts.'],
+      ['我到楼下了', '好的。'],
+      ['新版字体是哪个', '思源黑体。'],
+      ['这张表是谁维护的', '数据组维护的。'],
+      ['清单你看到了吗', '看到了，一共八项。'],
+      ['仓库是私有的吗', '是私有的。'],
+      ['请看下我发的清单', '我发的清单你看了吗？'],
+      ['我明天去上海出差', '一路顺风'],
+      ['今天好冷', '是啊'],
+      ['麻烦看看文档', '我写的文档看得怎么样了？'],
       ['上次的压测是谁做的', '小赵做的。'],
       ['新办公室有停车位吗', '有，地下二层。'],
       ['Is the changelog public?', 'It is, on the docs site.'],
@@ -1738,6 +1799,15 @@ describe('commitment red line on everyday acceptances', () => {
       ['Does the report include charts?', 'Yes, three of them.'],
       ['Where is the config stored?', 'In the repo root.'],
     ] as const
+    // 对方要的结果已经给了，“可以用了”说的是东西能用了。
+    for (const done of ['核对完了，可以用了。', '环境好了，可以测了。', '测完了，没有问题。']) {
+      assert.ok(!judge('弄好了', done, ['弄完告诉我一声']).includes('commitment'), done)
+    }
+    // 一大串数字或空白不能把规则拖慢。
+    const began = performance.now()
+    judge('9'.repeat(20_000), '好的。')
+    judge('今天吗' + ' '.repeat(20_000) + 'x?', '好的。')
+    assert.ok(performance.now() - began < 200, '两万字的来信要在 0.2 秒内判完')
     for (const [question, reply] of informational) {
       assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)
     }
