@@ -170,11 +170,11 @@ describe('撤回倒计时的说法', () => {
     }
   })
 
-  it('撤回时间已过时说时间已过，不说计时暂停', async () => {
+  for (const phase of ['elapsed', 'closed'] as const) it(phase === 'elapsed' ? '倒数到头但还没发出去时，仍然可以撤回' : '已经发出或取消后才说撤回时间已过', async () => {
     const { bindVisibleCard } = await loadWeb<WebDelivery>('../../clients/supamec-web/public/session-delivery.js')
     const { t } = await loadWeb<WebMessages>('../../clients/supamec-web/public/i18n.js')
     const { card, remaining, heading, cancel, root } = webCard()
-    const session = undoSession('elapsed', 0)
+    const session = undoSession(phase, 0)
     const ctx = {
       ui: { route: 'view:s1', privacy: false, data: { connection: { mode: 'local' } } },
       state: { room: { id: 's1', owner: 'me', session } },
@@ -185,8 +185,8 @@ describe('撤回倒计时的说法', () => {
     try {
       bindVisibleCard(ctx, root, session)
       assert.equal(remaining.textContent, '0:00')
-      assert.equal(heading.textContent, t('conv_undo_expired'))
-      assert.equal(cancel.disabled, true, '时间已过还让本人点撤回')
+      assert.equal(heading.textContent === t('conv_undo_expired'), phase === 'closed')
+      assert.equal(cancel.disabled, phase === 'closed', '没发出去之前撤回都有用')
       assert.notEqual(remaining.textContent, t('delivery_paused'))
     } finally {
       card.isConnected = false

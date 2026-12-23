@@ -17,7 +17,8 @@ struct NativeRoomUndoCard: View {
 
   var body: some View {
     let duration = Double(undo.remainingMs) + Double(undo.visibleMs)
-    let expired = undo.phase == .closed || undo.phase == .elapsed
+    // 到了 0:00 也可能还在等来源恢复。没发出去之前都能撤回。
+    let expired = undo.phase == .closed
     NativeRoomPanel(tint: .orange) {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {

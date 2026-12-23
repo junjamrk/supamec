@@ -143,14 +143,14 @@ export function bindVisibleCard(ctx, root, session) {
     bar.style.animation = 'none'
   }
   // 卡片只照 Core 说的写：counting 按真实时间走，不论这张卡能不能上报可见时长；
-  // 只有 waiting 的计时才真的靠本人看着；过了窗口就不是暂停，而是撤不回了。
+  // 只有 waiting 的计时才真的靠本人看着；到了 0:00 也可能还在等来源恢复，没发出去之前都能撤回。
   let phase = session.undo.phase
   function show(undo) {
     const total = undo.remainingMs + undo.visibleMs
     phase = undo.phase
     clock = undo.phase === 'counting' ? { deadline: performance.now() + undo.remainingMs, total } : undefined
     paint(undo.remainingMs, total)
-    if (undo.phase === 'counting' || undo.phase === 'waiting') return
+    if (undo.phase !== 'closed') return
     if (heading) heading.textContent = t('conv_undo_expired')
     cancel.disabled = true
   }

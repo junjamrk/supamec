@@ -137,7 +137,7 @@ describe('更新前就保存好的密钥连接', () => {
     // 只有真的在装才能说在装；没在装就要说没装上，并告诉本人怎么再来一次。
     assert.match(new ProgramMissingError(true).message, /正在/u)
     assert.doesNotMatch(new ProgramMissingError(false).message, /正在/u)
-    assert.match(new ProgramMissingError(false).message, /试答/u)
+    assert.match(new ProgramMissingError(false).message, /「发送测试消息」/u, '要说界面上真有的那个按钮')
   })
 
   it('接入表单里的这句话也不许说正在装，它是装失败之后才出现的', () => {
@@ -146,7 +146,7 @@ describe('更新前就保存好的密钥连接', () => {
     assert.ok(texts.length >= 2, '少了语言')
     for (const text of texts) {
       assert.doesNotMatch(text, /正在|Installing it now/u, '装失败之后不能还说在装：' + text)
-      assert.match(text, /试答|Test/u, '没有告诉本人怎么再来一次：' + text)
+      assert.match(text, /「发送测试消息」|Test/u, '没有告诉本人怎么再来一次：' + text)
     }
   })
 

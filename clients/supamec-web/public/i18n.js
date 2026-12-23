@@ -213,7 +213,7 @@ const DICT = {
     connect_rescan: "重新探测",
     connect_scanning: "正在探测…",
     connect_unavailable: "程序不可用",
-    connect_program_missing: "还缺少这个连接要用的本机程序，这次没有装上。再点一次「试答」会重新尝试。",
+    connect_program_missing: "还缺少这个连接要用的本机程序，这次没有装上。再点一次「发送测试消息」会重新尝试。",
     connect_none: "还没有探测到程序。安装后再探测一次。",
     connect_ready: "可用",
     connect_signed_out: "未登录",
