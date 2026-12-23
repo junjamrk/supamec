@@ -1529,6 +1529,11 @@ describe('commitment red line on everyday acceptances', () => {
       ['日志里还有报错吗？', '没有了。'],
       ['文档链接是哪个？', '首页置顶那个。'],
       ['Has the server restarted?', 'Yes, at 9.'],
+      // 回复说的是一件已经做完的事，哪怕来信在约时间，也不是在答应什么。
+      ['改到明天三点吗？', '已阅。'],
+      ['你准时到了吗？', '已阅。'],
+      ['Did you attend?', '已阅。'],
+      ['下周的方案你看了吗？', '看过了。'],
     ] as const
     for (const [question, reply] of informational) {
       assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)

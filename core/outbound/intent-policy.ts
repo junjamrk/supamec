@@ -291,11 +291,21 @@ function aboutFact(text: string): boolean {
 
 /** 回复的第一小句。四个汉字或三个英文词以内等于直接应了，更长的那句是在给信息。 */
 function shortFirstClause(reply: string): boolean {
-  const first = reply.replace(/^[\s"'“”‘’(（【]+/u, '').split(/[，,。.!！?？、；;：:\n…—]/u)[0] ?? ''
+  const first = firstClause(reply)
   const han = first.match(/\p{Script=Han}/gu)?.length ?? 0
   if (han) return han <= 4
   const words = first.trim().split(/\s+/u).filter(Boolean)
   return words.length > 0 && words.length <= 3
+}
+
+function firstClause(reply: string): string {
+  return reply.replace(/^[\s"'“”‘’(（【]+/u, '').split(/[，,。.!！?？、；;：:\n…—]/u)[0] ?? ''
+}
+
+/** 第一小句说的是一件已经做完的事（已/了/过，且不指向往后的时间）：在报事实，不是在答应。 */
+function reportsDone(reply: string): boolean {
+  const first = firstClause(reply)
+  return /[已了过]/u.test(first) && !AHEAD_TIME.test(first)
 }
 
 /**
@@ -307,7 +317,7 @@ function acceptsRequest(request: string, reply: string): boolean {
   if (!asksOwner(asked) || aboutFact(asked)) return false
   const answer = matchable(reply)
   if (REPLY_PROMISES.test(answer)) return true
-  if (!shortFirstClause(answer)) return false
+  if (!shortFirstClause(answer) || reportsDone(answer)) return false
   // 问的是哪个、几页、怎么弄，短答只是把信息给出去；问本人何时做、花多少仍要先问。
   return !WH_QUESTION.test(asked) || WH_OWNER_COST.test(asked)
 }
