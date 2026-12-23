@@ -1,9 +1,10 @@
 import {
+  canSessionReadTaint,
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
-  isSensitivityPermitted,
   mergeTaintTags,
   sensitivityFromTaintTags,
+  sessionSensitivityTags,
   type HarnessSession,
 } from './schema.ts'
 import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
@@ -23,12 +24,6 @@ import type { MailboxRunnerBridge, MailboxSpawnerBridge } from './mailbox/types.
 import { waitForMailboxCondition } from './mailbox/wait.ts'
 
 export type { MailboxRunnerBridge, MailboxSpawnerBridge }
-
-function canReadBoardMessage(reader: HarnessSession, taintTags: readonly string[]): boolean {
-  const sensitivity = sensitivityFromTaintTags(taintTags)
-  return !(sensitivity === 'l4' && isExternalCliRuntime(reader.runtimeId))
-    && isSensitivityPermitted(sensitivity, reader.providerCeiling)
-}
 
 export class MailboxRouter {
   private readonly core: HarnessCoreState
@@ -123,6 +118,14 @@ export class MailboxRouter {
     }
   }
 
+  /** Keeps a private source's own words out of a notice its target may not read. */
+  private visiblePayload(target: HarnessSession, item: WakeupQueueItem): Record<string, unknown> {
+    const source = item.sourceSessionId ? this.core.store.getSession(item.sourceSessionId) : null
+    if (!source || canSessionReadTaint(target, sessionSensitivityTags(source))) return item.payload
+    const { summary: _summary, preview: _preview, ...rest } = item.payload
+    return { ...rest, withheld: 'private result, readable by the owner only' }
+  }
+
   private async deliver(tid: string): Promise<number> {
     // A child records its result before the execution unwinds. Let a synchronous caller take it first.
     const rawItems = this.core.store.claimWakeupBatch(tid, item => {
@@ -157,7 +160,7 @@ export class MailboxRouter {
 
     const lines = coalesced.map((c) => {
       const src = c.sourceSessionId ? `from=${c.sourceSessionId}` : 'source=system'
-      return `- [${c.kind}] (${src}): ${JSON.stringify(c.payload)}`
+      return `- [${c.kind}] (${src}): ${JSON.stringify(this.visiblePayload(target, c))}`
     })
     const notice =
       coalesced.length === 1
@@ -261,7 +264,7 @@ export class MailboxRouter {
     })
 
     const recipient = input.wakeRecipient !== false && msg.toSessionId ? this.core.store.getSession(msg.toSessionId) : null
-    if (recipient && recipient.sessionId !== input.fromSessionId && canReadBoardMessage(recipient, msg.taintTags)) {
+    if (recipient && recipient.sessionId !== input.fromSessionId && canSessionReadTaint(recipient, msg.taintTags)) {
       this.enqueueWakeup({
         targetSessionId: recipient.sessionId,
         sourceSessionId: input.fromSessionId,
@@ -313,7 +316,7 @@ export class MailboxRouter {
     const redactedIds: string[] = []
 
     for (const msg of allMessages) {
-      if (!canReadBoardMessage(reader, msg.taintTags)) {
+      if (!canSessionReadTaint(reader, msg.taintTags)) {
         redactedCount += 1
         redactedIds.push(msg.msgId)
         continue

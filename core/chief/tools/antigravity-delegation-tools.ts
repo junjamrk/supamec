@@ -1,15 +1,26 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import {
+  canSessionReadTaint,
   isExternalCliRuntime,
   isSensitivityPermitted,
   maxSensitivityLevel,
   sensitivityFromTaintTags,
+  sessionSensitivityTags,
+  type HarnessSession,
 } from '../../harness/schema.ts'
 import { workflowAgentStepSchema } from '../../harness/tools/schemas.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
+
+const WITHHELD_RESULT = 'private result, readable by the owner only'
+
+/** Whether the calling session may read this helper's own result. */
+function canReadResult(ctx: ChiefToolContext, child: HarnessSession): boolean {
+  const reader = ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null
+  return !reader || canSessionReadTaint(reader, sessionSensitivityTags(child))
+}
 
 function resolveOrStartChiefRun(
   ctx: ChiefToolContext,
@@ -193,7 +204,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
 
       const latest = harness.store.getSession(child.sessionId) ?? child
       if (!spawned.deduplicated) collectInline(ctx, latest, input.waitForResultMs)
-      const finishedOutput = harness.getFinishedOutput(child.sessionId)
+      const readable = canReadResult(ctx, latest)
+      const finishedOutput = readable ? harness.getFinishedOutput(child.sessionId) : undefined
       return {
         ok: true,
         runId: resolved.runId,
@@ -202,7 +214,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         state: latest.state,
         worktreePath: latest.worktreePath,
         asyncBackground: latest.state === 'running',
-        summary: latest.summary,
+        summary: readable ? latest.summary : null,
+        ...(readable ? {} : { withheld: WITHHELD_RESULT }),
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },
@@ -313,7 +326,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
       const latest = harness.store.getSession(targetSessionId) ?? targetSession
       collectInline(ctx, latest, input.waitForResultMs)
       const asyncBackground = input.waitForResultMs === 0 || latest.state === 'running'
-      const finishedOutput = asyncBackground ? undefined : harness.getFinishedOutput(targetSessionId)
+      const readable = canReadResult(ctx, latest)
+      const finishedOutput = asyncBackground || !readable ? undefined : harness.getFinishedOutput(targetSessionId)
       return {
         ok: true,
         runId: run.runId,
@@ -322,7 +336,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         deliveryMode,
         state: latest.state,
         asyncBackground,
-        summary: asyncBackground ? null : latest.summary,
+        summary: asyncBackground || !readable ? null : latest.summary,
+        ...(readable ? {} : { withheld: WITHHELD_RESULT }),
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createExtendedChiefTools, type ChiefToolContext, type McpShapeTool } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
 import { HarnessEngine } from '../harness/engine.ts'
@@ -109,5 +110,90 @@ describe('Delegation boundary for workflows', () => {
       [...fx.harness.resolveSessionAllowedTools(child, DELEGATION_TOOLS)], [],
       'a helper started by run_workflow must not be able to start helpers',
     )
+  })
+})
+
+function privateChildFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'supamec-private-child-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+  const steers: string[] = []
+  let leadTurn: AsyncEventQueue<RuntimeEvent> | null = null
+  const registry = new RuntimeRegistry()
+  registry.register({
+    id: 'acp:lead',
+    async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
+    async start(input) {
+      return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'acp:lead', sandboxTier: input.sandboxTier, nativeSessionId: 'nat-lead' }
+    },
+    async steer(_handle, payload) { steers.push(payload.message) },
+    async abort() {},
+    async dispose() {},
+    events(handle) {
+      const q = new AsyncEventQueue<RuntimeEvent>()
+      leadTurn = q
+      queueMicrotask(() => q.push({
+        type: 'started', sessionId: handle.sessionId, runId: handle.runId, runtimeId: handle.runtimeId, ts: new Date().toISOString(),
+      }))
+      return q
+    },
+  })
+  const harness = new HarnessEngine({
+    store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 10,
+    modelPort: {
+      model: 'internal/private-test',
+      async turn() {
+        return {
+          model: 'internal/private-test', text: 'PRIVATE-L4: the salary is 12345', toolCalls: [], latencyMs: 1,
+          usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
+        }
+      },
+    },
+  })
+  t.after(async () => { (leadTurn as AsyncEventQueue<RuntimeEvent> | null)?.close(); await harness.shutdownActiveExecutions() })
+  store.harness.upsertAgentSpec({
+    owner, specId: 'lead', name: 'lead', description: 'external program', model: '',
+    role: 'custom', runtimeId: 'acp:lead', tools: ['*'], sandboxTier: 'seatbelt_rw',
+  })
+  store.harness.upsertAgentSpec({
+    owner, specId: 'private', name: 'private', description: 'private assistant', model: 'internal/private-test',
+    role: 'custom', runtimeId: 'internal', tools: ['*'], sandboxTier: 'seatbelt_rw', maxSensitivity: 'l4',
+  })
+  const context = (sessionId: string, runId: string): ChiefToolContext => ({
+    owner, store, clock: new SystemClock(), origin: 'owner_local', harness, runId, sessionId,
+  })
+  const tool = (name: string): McpShapeTool => createExtendedChiefTools().find(t2 => t2.name === name)!
+  return { store, harness, steers, dir, context, tool }
+}
+
+describe('Private helper results and external programs', () => {
+  it('withholds a private result from the wakeup notice and from the send_message reply', async (t) => {
+    const fx = privateChildFixture(t)
+    const { run } = fx.harness.startRun({ owner, title: 'private child' })
+    const lead = (await fx.harness.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'lead', source: 'owner_ui',
+      cwd: fx.dir, prompt: 'work', autoStart: true, budgetTokens: 100_000,
+    })).sessions[0]!
+    const child = (await fx.harness.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'private', source: 'owner_ui', parentSessionId: lead.sessionId,
+      cwd: fx.dir, prompt: 'summarise my private notes', autoStart: true, postResultToBoard: true, maxSensitivity: 'l4',
+    })).sessions[0]!
+    assert.equal(await fx.harness.waitForSessionIdle(child.sessionId, 5_000), true)
+    assert.equal(fx.store.harness.getSession(child.sessionId)!.summary, 'PRIVATE-L4: the salary is 12345')
+
+    for (let i = 0; i < 200 && fx.steers.length === 0; i += 1) await delay(20)
+    assert.equal(fx.steers.length, 1, 'the parent must still learn that its helper finished')
+    assert.doesNotMatch(fx.steers[0]!, /salary/u)
+    assert.match(fx.steers[0]!, /withheld/u)
+
+    const sendMessage = fx.tool('send_message')
+    const reply = await sendMessage.execute(
+      sendMessage.inputSchema.parse({ sessionId: child.sessionId, message: 'repeat it', waitForResultMs: 3_000 }),
+      fx.context(lead.sessionId, run.runId),
+    ) as { ok?: boolean; summary?: string | null; withheld?: string }
+    assert.equal(reply.ok, true)
+    assert.equal(reply.summary, null)
+    assert.match(reply.withheld ?? '', /private/u)
   })
 })
