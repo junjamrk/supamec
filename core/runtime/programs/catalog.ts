@@ -74,7 +74,10 @@ export const programTable: readonly ProgramEntry[] = [
     versionArgs,
     acp: {
       kind: 'adapter', command: 'codex-acp', args: [], executableEnv: 'CODEX_PATH',
-      install: 'npm install -g @agentclientprotocol/codex-acp', env: { NO_BROWSER: 'true' },
+      install: 'npm install -g @agentclientprotocol/codex-acp',
+      // Q91：可写模式的第一次 thread/start 会把工作目录记成受信任项目，写进本人的 config.toml。
+      // 第一次请求就用只读，产品原本也只停在只读；本人授权过的模式仍由 set_mode 切过去。
+      env: { NO_BROWSER: 'true', INITIAL_AGENT_MODE: 'read-only' },
     },
     loginStatus: { args: ['login', 'status'], parse: 'exit-code' }, loginCommand: 'codex login',
     oneShot: {
