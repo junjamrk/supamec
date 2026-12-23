@@ -43,7 +43,8 @@ struct NativeRoomUndoCard: View {
           .buttonStyle(.bordered)
       }
       .disabled(room.busy || expired)
-      if room.undoPaused && !expired {
+      // 只有 Core 报 waiting 时倒计时才真的没走。自动撤回按真实时间，窗口在不在前台都会发出。
+      if undo.phase == .waiting && !expired {
         Label(sessionText("delivery_paused"), systemImage: "pause.circle")
           .font(.caption).foregroundStyle(.secondary)
       }
