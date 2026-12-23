@@ -25,24 +25,28 @@ const version = 'v1'
 const key = { scope: lane.key, version }
 const at = Date.parse('2026-12-23T02:00:00.000Z')
 
-function withWork(run: (work: ReadingWork, store: Store, ids: Ref[]) => void, count = 3) {
+function withWork(run: (work: ReadingWork, store: Store, ids: Ref[], add: (count: number) => Ref[]) => void, count = 3) {
   const dir = mkdtempSync(join(tmpdir(), 'reading-retry-'))
   const store = new Store(join(dir, 'state.sqlite'))
   try {
     store.directory(group, { ref: group, kind: 'group', title: 'G' }, new Date(at).toISOString())
-    const ids: Ref[] = []
     const work = new ReadingWork(store.rawDb)
-    for (let i = 0; i < count; i += 1) {
-      const id = msg('m' + i)
-      const occurred = new Date(at + i * 1_000).toISOString()
-      const row: Change = { id, kind: 'message.created', stream: group, author: peer, authorKind: 'human',
-        isSelf: false, occurredAt: occurred,
-        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请整理蓝桥说明书' }] }] } }
-      store.ingest('feishu-cli', row, group, true, occurred, me)
-      work.put(lane, version, id, '', occurred, at + i * 1_000, true, false, 'briefing', at + 60_000)
-      ids.push(id)
+    let next = 0
+    const add = (many: number) => {
+      const made: Ref[] = []
+      for (let i = 0; i < many; i += 1, next += 1) {
+        const id = msg('m' + next)
+        const occurred = new Date(at + next * 1_000).toISOString()
+        const row: Change = { id, kind: 'message.created', stream: group, author: peer, authorKind: 'human',
+          isSelf: false, occurredAt: occurred,
+          content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请整理蓝桥说明书' }] }] } }
+        store.ingest('feishu-cli', row, group, true, occurred, me)
+        work.put(lane, version, id, '', occurred, at + next * 1_000, true, false, 'briefing', at + 60_000)
+        made.push(id)
+      }
+      return made
     }
-    run(work, store, ids)
+    run(work, store, add(count), add)
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 }
 
@@ -65,6 +69,50 @@ describe('读取重试', () => {
       assert.deepEqual(first?.ids, ids)
       work.wait(first as WorkBatch, 'limit')
       assert.equal(work.briefing(key, at + 7_200_000), undefined)
+    })
+  })
+
+  it('失败的那段单独重试，不和新消息并成一次调用', () => {
+    withWork((work, _store, ids, add) => {
+      const first = work.briefing(key, at + 120_000)
+      assert.deepEqual(first?.ids, ids)
+      work.wait(first as WorkBatch, 'provider_error')
+      const fresh = add(2)
+      const retry = work.briefing(key, at + 7_200_000)
+      assert.deepEqual(retry?.ids, ids)
+      work.finishStage(retry as WorkBatch, 'digest', at + 7_200_001, 'call-2')
+      assert.deepEqual(work.briefing(key, at + 7_200_002)?.ids, fresh)
+    })
+  })
+
+  it('再失败就把那段对半拆开', () => {
+    withWork((work, _store, ids) => {
+      const first = work.briefing(key, at + 120_000)
+      work.wait(first as WorkBatch, 'deadline')
+      const second = work.briefing(key, at + 7_200_000)
+      assert.deepEqual(second?.ids, ids)
+      work.wait(second as WorkBatch, 'deadline')
+      assert.deepEqual(work.briefing(key, at + 10_800_000)?.ids, ids.slice(0, 2))
+    })
+  })
+
+  it('重试次数用尽就放弃那一段，并在简报里留下说明', () => {
+    withWork((work, store, ids) => {
+      for (let round = 0; round < 4; round += 1) {
+        const job = work.briefing(key, at + 120_000 + round)
+        assert.ok(job, '第 ' + round + ' 轮仍应重试')
+        assert.ok(job.ids.includes(ids[0]!), '每轮都从失败窗口的头部重试')
+        work.wait(job, 'provider_error')
+      }
+      const after = work.briefing(key, at + 600_000)
+      assert.ok(after && !after.ids.includes(ids[0]!), '用尽次数的那段不再重试')
+      const state = store.rawDb.prepare('SELECT digest_wait,digest_at FROM reading_items WHERE event=?').get(ids[0]!)!
+      assert.equal(state.digest_wait, 'unreadable')
+      assert.equal(state.digest_at, null)
+      const notes = store.rawDb.prepare("SELECT event,summary FROM reading_findings WHERE kind='unread'").all()
+      assert.equal(notes.length, 1)
+      assert.equal(notes[0]!.event, ids[0])
+      assert.match(String(notes[0]!.summary), /没能读完/u)
     })
   })
 

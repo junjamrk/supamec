@@ -20,6 +20,8 @@ type WaitReason = UnavailableReason | 'projection' | 'prerequisite'
 const waitColumn = { judge: 'judge_wait', deep: 'deep_wait', digest: 'digest_wait', graph: 'graph_wait' }
 /** 一次失败的调用不能让这段窗口从此消失。下一次简报或下一次启动重新取。 */
 export const retryableWaits = ['provider_error', 'deadline', 'invalid_response'] as const
+/** 同一段窗口最多送四次：整段一次，之后每次对半拆。再失败就放弃，不能把这个群的简报一直卡住。 */
+const digestRetries = 4
 
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
@@ -138,14 +140,39 @@ export class ReadingWork {
   }
 
   // 一次取出本次简报截点之前的全部变化。不再逐条填充判断。
-  briefing(key: WorkKey, cut: number): WorkBatch | undefined {
-    const ids = this.db.prepare(`SELECT event FROM reading_items WHERE scope=? AND version=? AND lane='live'
-        AND rules IS NULL AND digest_at IS NULL AND received<=?
-        AND (digest_wait IS NULL OR digest_wait IN (SELECT value FROM json_each(?)))
+  // 失败过的那段自己重试，不和新消息并成一次调用，否则窗口只会越积越大。
+  briefing(key: WorkKey, cut: number, onlyNew = false): WorkBatch | undefined {
+    const pending = (clause: string, bind?: string) => this.db.prepare(`SELECT event,COALESCE(digest_tries,0) tries
+        FROM reading_items WHERE scope=? AND version=? AND lane='live'
+        AND rules IS NULL AND digest_at IS NULL AND received<=? AND ${clause}
         AND (wake_reason='briefing' OR judged_at IS NOT NULL)
         ORDER BY received,occurred,event`)
-      .all(key.scope, key.version, cut, JSON.stringify(retryableWaits)).map(r => String(r.event) as Ref)
-    if (ids.length) return { ...key, stage:'digest', lane:'live', due:cut, priority:4, ids }
+      .all(key.scope, key.version, cut, ...bind === undefined ? [] : [bind])
+    const batch = (rows: readonly Record<string, unknown>[]): WorkBatch | undefined => rows.length
+      ? { ...key, stage:'digest', lane:'live', due:cut, priority:4, ids: rows.map(r => String(r.event) as Ref) }
+      : undefined
+    if (!onlyNew) {
+      const failed = pending('digest_wait IN (SELECT value FROM json_each(?))', JSON.stringify(retryableWaits))
+      const left = failed.findIndex(row => Number(row.tries) < digestRetries)
+      const spent = left === -1 ? failed : failed.slice(0, left)
+      if (spent.length) this.abandon(key, spent.map(row => String(row.event) as Ref), cut)
+      const rest = failed.slice(spent.length)
+      // 整段重试一次，之后每次把这段对半拆开，直到读完或放弃。
+      if (rest.length) return batch(rest.slice(0, Math.ceil(rest.length / 2 ** (Number(rest[0]!.tries) - 1))))
+    }
+    return batch(pending('digest_wait IS NULL'))
+  }
+
+  /** 放弃这一段：不再重试，并留下一条只说数量的记录，让简报里看得见这里没读完。 */
+  private abandon(key: WorkKey, ids: readonly Ref[], at: number) {
+    const stop = this.db.prepare(`UPDATE reading_items SET digest_wait='unreadable',pending_call=NULL
+      WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
+    for (const id of ids) stop.run(key.scope, key.version, id)
+    this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
+      SELECT owner,scope,version,event,?,'unread',?,'','',NULL FROM reading_items
+      WHERE scope=? AND version=? AND event=? AND rules IS NULL
+      ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary,recorded=excluded.recorded`)
+      .run(at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下', key.scope, key.version, ids[0]!)
   }
 
   window(job: WorkKey & { lane: ReadingLane }, at: number, interval: number) {
@@ -189,8 +216,11 @@ export class ReadingWork {
   }
 
   wait(job: WorkBatch, reason: WaitReason) {
+    // 当天的摘读失败一次就记一次，次数用尽才由简报放弃这一段。
+    const counted = job.stage === 'digest' && job.lane === 'live'
+      && (retryableWaits as readonly string[]).includes(reason)
     const update = this.db.prepare(`UPDATE reading_items SET ${waitColumn[job.stage]}=?, pending_call=NULL
-      WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
+      ${counted ? ',digest_tries=COALESCE(digest_tries,0)+1' : ''} WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of job.ids) update.run(reason, job.scope, job.version, id)
   }
 
