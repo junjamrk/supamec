@@ -95,8 +95,9 @@ export class SourceDelivery {
     const confirmHead = async (row: Change) => {
       const to = new Date(this.clock.now().getTime() + headLookaheadMs).toISOString()
       if (!this.active || row.stream !== target || to < row.occurredAt) return false
-      const { items, next } = await this.track(connector.backfill(target, row.occurredAt, to))
-      return this.active && !next && items.length > 0 && items.every(item => item.id === row.id)
+      const { items, next, gaps } = await this.track(connector.backfill(target, row.occurredAt, to))
+      // 来源自己标出的缺口就是「这段没读全」，不能用来证明后面没有更新的消息。
+      return this.active && !next && !gaps.length && items.length > 0 && items.every(item => item.id === row.id)
     }
     return {
       sendChannel: this.writer.channelId, grantVersion: grantFor(this.link, target), groupMembers: current.groupMembers,

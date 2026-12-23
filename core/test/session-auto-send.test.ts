@@ -158,13 +158,14 @@ describe('unattended session sends', () => {
     ]
     let visible = 1
     let fail = false
+    let gaps: { from: string; to: string; reason: string }[] = []
     const connector = {
       async me() { return { owner: member, grantVersion: 'v1' } },
       async probe() { return { live: 'push', history: 'range', actions: { send: 'user' } } },
       async backfill(stream: Ref, from: string, to: string) {
         if (fail) throw new Error('history unavailable')
         assert.ok(to > from, '窗口上界应在消息之后')
-        return { items: rows.slice(0, visible).filter(row => row.occurredAt >= from && row.occurredAt <= to), gaps: [] }
+        return { items: rows.slice(0, visible).filter(row => row.occurredAt >= from && row.occurredAt <= to), gaps }
       },
     }
     const adapter = {
@@ -182,6 +183,10 @@ describe('unattended session sends', () => {
     assert.equal(await route.confirmHead(rows[0]!), false, '来源已有更新的一条')
     assert.equal(await route.confirmHead(rows[1]!), true)
     visible = 1
+    // 来源自己说这一页没读全，就不能拿它证明后面没有更新的消息。
+    gaps = [{ from: rows[0]!.occurredAt, to: '2026-12-11T04:01:00.000Z', reason: 'history could not be verified' }]
+    assert.equal(await route.confirmHead(rows[0]!), false, '来源报了缺口就不算读到队尾')
+    gaps = []
     fail = true
     assert.equal(await route.confirmHead(rows[0]!).catch(() => false), false, '读不到历史就当读不出')
     await delivery.retire()
