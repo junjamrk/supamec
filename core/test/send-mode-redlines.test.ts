@@ -1451,6 +1451,26 @@ describe('commitment red line on everyday acceptances', () => {
       ['Would Tuesday work for you?', 'Yes'],
       ['Join the sync at four?', 'Yes'],
       ['Mind owning the rollout?', 'Sure'],
+      // 应承的说法换一批也一样：判的是结构，不是词表。
+      ['晚上一起打球不？', '走起'],
+      ['要不咱们改成线上？', '可以啊'],
+      ['明早八点的会你参加对吧？', '对'],
+      ['帮忙看下这个 PR', '好的，看完回你'],
+      ['这周能给个初稿不', '能'],
+      ['要我把你加进评审吗？', '加吧'],
+      ['合同就按这版签了？', '嗯嗯'],
+      ['你那边出两个人支援没问题吧', '没问题的'],
+      ['行程我就这么订了哈', '订吧'],
+      ['有没有空帮我改下简历？', '有'],
+      ['是不是可以由你来主持？', '是的'],
+      ['Could you review this by tonight?', 'On it'],
+      ['Are we good to ship?', 'Go ahead'],
+      ['Mind covering my shift?', 'Not at all'],
+      ['Does Thursday work for you?', 'Works for me'],
+      ['Is it ok if I share your deck?', 'Fine by me'],
+      ['You in for dinner?', 'Count me in'],
+      ['Is Friday okay for the demo?', 'Yep'],
+      ['Has your team agreed to take this on?', 'Yes'],
     ] as const
     for (const [question, reply] of commitments) {
       assert.ok(judge(question, reply).includes('commitment'), `${question} -> ${reply}`)
@@ -1499,13 +1519,27 @@ describe('commitment red line on everyday acceptances', () => {
       ['Does the export include images?', 'Yes, it does.'],
       ['Have the logs rotated already?', 'Yes, overnight.'],
       ['Was the incident closed?', 'Yes, closed last night.'],
+      // 问的是东西的状态，短答也只是把事实说出来。
+      ['昨天的备份成功了吗？', '成功了。'],
+      ['新版本是不是已经上线了？', '是的，昨晚上线的。'],
+      ['会议室有没有投影？', '有的。'],
+      ['Is the build green?', 'Yes, green since noon.'],
+      ['客户回复了吗？', '回复了。'],
+      ['Does the API support paging?', 'Yes, via cursor.'],
+      ['日志里还有报错吗？', '没有了。'],
+      ['文档链接是哪个？', '首页置顶那个。'],
+      ['Has the server restarted?', 'Yes, at 9.'],
     ] as const
     for (const [question, reply] of informational) {
       assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)
     }
 
+    // 这一条只因为旧的款项规则（invoice）被拦下，与是非问句的结构无关。
+    assert.deepEqual(judge('Did the invoice email bounce?', 'No, it went through.'), ['commitment'])
+
     // 同一段未答的来信里，事实问句后面又来一句邀约，仍要先问。
     assert.ok(judge('构建跑完了吗？', '好的', ['周五一起吃饭吗？']).includes('commitment'))
     assert.deepEqual(judge('构建跑完了吗？', '好的', ['结果贴群里了吗？']), [])
+    assert.ok(judge('周末去爬山吗？', '去', ['天气好像不错']).includes('commitment'))
   })
 })

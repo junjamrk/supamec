@@ -247,31 +247,69 @@ const COMMITMENT_PATTERNS: readonly RegExp[] = [
   /\b(?:(?:i|we)(?:['’]ll|\s+will)\b[^.?!]{0,40}\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)|lend|loan|borrow|bucks|wire|i\s+promise|promised|guarantee[ds]?|count\s+on\s+(?:me|us|you)|sign(?:ed|ing)?\s+(?:the\s+)?(?:\S+\s+){0,2}(?:contract|deal|agreement|renewal|po)|before\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eod|end\s+of))\b/iu,
 ]
 
-/** 这条来信在问本人或要本人做什么：问句、"吗/吧/么"收尾，或"麻烦/帮我/发我"这类祈使。 */
-const ASKS_OWNER = /[?？]|[吗嘛么吧][\s。!！…~]*$|[行好]不[行好]|麻烦|帮(?:我|忙|个忙|我们)|请(?:你|您|帮|提供|确认|回复|告知|发|给|安排)|给我|发我|发给我|交给我|来一下|\bplease\b|\bwould\s+you\s+mind\b/iu
-/**
- * 问的只是一件已经成立或已经发生的事，成立与否不取决于本人答不答应，所以一句"好"是在陈述
- * 事实。邀约、约时间、定方案、定价、批准、派活，以及看不准的写法，都不在此列，一律先问。
- */
-const ASKS_ABOUT_FACT = new RegExp([
-  '了[吗嘛么]|是不是|有没有|支持[^，。？！?!\\n]{0,10}[吗嘛]',
-  '(?:^|[.!?;,]\\s*)(?:did|has|have)\\b',
-  '(?:^|[.!?;,]\\s*)(?:is|are|was|were|does|do)\\s+(?!you\\b|we\\b|u\\b)',
-].join('|'), 'iu')
-/** 回复以一句应承开头。要求紧跟标点或结束，"好久不见""可以吗"不算。长的写法排在短的前面。 */
-const REPLY_ACCEPTS = /^[\s"'“”‘’(（【]*(?:当然可以|可以的|可以|好的|好呀|好啊|好吧|好嘞|好滴|好|行的|行吧|行|没问题|没事|必须的|成|中|收到|来的|嗯+|ok|okay|sure|yes|yeah|yep|certainly|absolutely|will\s+do|on\s+it|of\s+course)(?=[\s,，。、!！?？:：…~-]|$)/iu
+/** 问句的形状：问号、吗/嘛/么/吧/哈/不/没 收尾，或"行不行"这类 A 不 A。 */
+const ASK_SHAPE = /[?？]|[吗嘛么吧哈][\s。!！…~]*$|[没不][\s。!！…~]*$|([\p{Script=Han}])不\1/u
+/** 祈使式的请求：要本人做一件事，不一定带问号。 */
+const REQUEST_SHAPE = /麻烦|帮(?:我|忙|个忙|我们)|给我|发我|发给我|交给我|告诉我|告知我|来一下|请(?:你|您|帮|提供|确认|回复|告知|发|给|安排|核对|说|看|改|签|批)|\bplease\b|\bwould\s+you\s+mind\b/iu
+/** 话里牵涉本人这边的人。 */
+const OWNER_PARTY = /你|您|咱|我们|一起|\b(?:you|your|yours|we|us|our)\b/iu
+/** 在问本人能不能、愿不愿意、同不同意。"链接还能打开吗"里的"能"说的是东西，不算。 */
+const OWNER_CONSENT = /(?:^|[，。！？?!,、;；\s])(?:能|可以|能否|可否|方便|要不要|要不|愿意|同意|批准|接受)|(?:能|可以|可否|能否|方便)[^。？！?!]{0,6}(?:帮|给|发|交|来|去|做|改|签|接|参加|主持|负责|安排|过来|出席|确认|批准|告诉)|[行好](?:不[行好])?[吗嘛]|[行好]不[行好]?|\b(?:can|could|would|will|shall|may)\s+(?:you|we|i)\b|\bmind\b|\bok(?:ay)?\s+(?:to|if|with|for)\b|\bworks?\s+for\s+you\b|\bwant\s+to\b|\b(?:up|in)\s+for\b/iu
+/** 在定一个安排。 */
+const OWNER_PLAN = /就按|就这么|就这样|这么定|改成|改到|定在|约在|订在/u
+/** 还没到的时间。已经办完的事（"了吗"）即便提到今天，问的仍是过去。 */
+const AHEAD_TIME = /明[天早晚]|后天|今[天晚]|晚上|上午|下午|中午|周末|下周|本周|这周|下个?月|待会|回头|稍后|过会|周[一二三四五六日天]|星期[一二三四五六日天]|\b(?:tomorrow|tonight|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend|next\s+week|this\s+week)\b/iu
+const COMPLETED = /了[吗嘛么]|了[?？]|过[吗嘛么]|\b(?:did|has|have|had|was|were)\b/iu
+/** 只问本人收没收到、看没看过：东西是别人给的，答"收到"并没有许诺什么。 */
+const ALREADY_SEEN = /(?:收到|收没收|看|见|读|听说|知道)[^。！？?!]{0,4}[了过]|\b(?:did|has|have)\b[^.?!]{0,30}\b(?:receive[d]?|get|got|see|seen|read|review(?:ed)?|open(?:ed)?|check(?:ed)?)\b/iu
+/** 只问本人此刻在不在。 */
+const PRESENT_STATE = /在不在|(?:^|[^不])在[^，。？！?!\n]{0,6}[吗嘛么]/u
+/** 英文问句以助动词或疑问词开头时问的多半是事物；"Join the sync at four?"这类是邀约。 */
+const ENGLISH_OPENER = /^[\s"'“”‘’(（【]*(?:did|has|have|had|is|are|am|was|were|does|do|which|what|where|who|whom|how|when|why|the|there)\b/iu
+/** 问的是信息，不是要本人答应什么。问本人何时做、花多少，不在此列。 */
+const WH_QUESTION = /什么|哪|谁|几|多少|怎么|\b(?:what|which|where|who|whom|how)\b/iu
+const WH_OWNER_COST = /什么时候|何时|几点|几号|多久|多少钱|\bwhen\b|how\s+(?:much|many|soon|long)/iu
 /** 回复本身就是一句交付或赴约的承诺。 */
 const REPLY_PROMISES = /发你|发给你|给你|交给你|送到|带过去|马上|立刻|这就|稍后|晚点|回头/u
 
+/** 这条来信在要一个是非答复或一个动作。 */
+function asksOwner(text: string): boolean {
+  return ASK_SHAPE.test(text) || REQUEST_SHAPE.test(text)
+}
+
 /**
- * 应承一句问话或请求，默认就是承诺，无论起草程序把这条回复标成什么。只有问的是一件
- * 已成立或已发生的事实时才放行：请求的写法列不完，所以默认先问，例外才一条条认。
+ * 问的是一件已经成立或已经发生的事，成立与否不取决于本人答不答应。牵涉本人要做什么、
+ * 同不同意、什么时候、或本人这边的人，都不算；只问本人收没收到、看没看过、此刻在不在，仍算。
+ */
+function aboutFact(text: string): boolean {
+  const consent = OWNER_CONSENT.test(text) || OWNER_PLAN.test(text) || REQUEST_SHAPE.test(text)
+  const stake = consent || OWNER_PARTY.test(text) || (AHEAD_TIME.test(text) && !COMPLETED.test(text))
+    || (!/\p{Script=Han}/u.test(text) && /[?？]/u.test(text) && !ENGLISH_OPENER.test(text))
+  if (!stake) return true
+  return (ALREADY_SEEN.test(text) || PRESENT_STATE.test(text)) && !consent && !AHEAD_TIME.test(text)
+}
+
+/** 回复的第一小句。四个汉字或三个英文词以内等于直接应了，更长的那句是在给信息。 */
+function shortFirstClause(reply: string): boolean {
+  const first = reply.replace(/^[\s"'“”‘’(（【]+/u, '').split(/[，,。.!！?？、；;：:\n…—]/u)[0] ?? ''
+  const han = first.match(/\p{Script=Han}/gu)?.length ?? 0
+  if (han) return han <= 4
+  const words = first.trim().split(/\s+/u).filter(Boolean)
+  return words.length > 0 && words.length <= 3
+}
+
+/**
+ * 答应一句问话或请求，默认就是承诺，无论起草程序把这条回复标成什么，也无论用的是哪个词。
+ * 只有来信问的是事实，或者回复的第一小句长到是在陈述信息，才放行。看不准就先问。
  */
 function acceptsRequest(request: string, reply: string): boolean {
   const asked = matchable(request)
-  if (!ASKS_OWNER.test(asked) || ASKS_ABOUT_FACT.test(asked)) return false
+  if (!asksOwner(asked) || aboutFact(asked)) return false
   const answer = matchable(reply)
-  return REPLY_ACCEPTS.test(answer) || REPLY_PROMISES.test(answer)
+  if (REPLY_PROMISES.test(answer)) return true
+  if (!shortFirstClause(answer)) return false
+  // 问的是哪个、几页、怎么弄，短答只是把信息给出去；问本人何时做、花多少仍要先问。
+  return !WH_QUESTION.test(asked) || WH_OWNER_COST.test(asked)
 }
 
 const MENTION_ALL_PATTERN = /(?:@(?:all\b|channel\b|here\b|everyone\b|所有人|全体成员)|<!(?:channel|here|everyone)>)/iu
