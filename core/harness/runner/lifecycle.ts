@@ -179,7 +179,7 @@ export class SessionRunner {
     try {
       if (adapter) {
         if (!chief) {
-          const budget = prepareSessionBudget(this.core, session, run, now, false)
+          const budget = prepareSessionBudget(this.core, session, run, now, false, { external: true, prompt })
           if (budget.blocked) return this.bindExecutionTokenCleanup(sessionId, run.runId, budget.blocked)
           session = budget.activeSession
         }

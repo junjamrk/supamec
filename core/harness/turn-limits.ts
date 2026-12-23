@@ -29,6 +29,7 @@ export function limitNotice(reason: string, steps: number, cost = false) {
         : undefined
   if (!label) return ''
   const progress = steps ? '第 ' + steps + ' 步' : '本轮开始前'
-  return '已在' + progress + '暂停，达到' + label + '上限。' +
-    (cost ? '有剩余费用额度后可继续。' : '可以在本会话继续。')
+  const resume = reason === 'max_turns' || reason === 'timeout' ? '可以在本会话继续。'
+    : cost ? '有剩余费用额度后可继续。' : '提高上限后可继续。'
+  return '已在' + progress + '暂停，达到' + label + '上限。' + resume
 }

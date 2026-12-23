@@ -55,7 +55,105 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 })
 `
 
+const USAGE_AGENT = `
+import fs from 'node:fs'
+import readline from 'node:readline'
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line)
+  const reply = (result) => send({ jsonrpc: '2.0', id: msg.id, result })
+  if (msg.method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } })
+  if (msg.method === 'session/new') return reply({ sessionId: 'nat_1' })
+  if (msg.method === 'session/load') return reply({})
+  if (msg.method === 'session/prompt') {
+    fs.appendFileSync(process.env.MOCK_LOG, JSON.stringify(msg.params.prompt.map((p) => p.text).join('')) + '\\n')
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'nat_1', update: {
+      sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fixed the bug in a.ts' },
+    } } })
+    if (process.env.MOCK_STALL) return
+    return reply({ stopReason: 'end_turn', usage: { inputTokens: 38000, outputTokens: 1200, totalTokens: 39200 } })
+  }
+  if (msg.id != null) reply({})
+})
+`
+
+function startUsageAgent(
+  t: { after: (fn: () => void) => void },
+  budget?: { maxTokens?: number; maxCostUsd?: number; timeoutMs?: number },
+  stall = false,
+): { engine: HarnessEngine; hStore: HarnessStore; prompts: () => string[]; dir: string } {
+  const { dir, hStore } = openHarnessStore(t)
+  const script = join(dir, 'usage-agent.mjs')
+  const logPath = join(dir, 'prompts.log')
+  writeFileSync(script, USAGE_AGENT, 'utf8')
+  writeFileSync(logPath, '', 'utf8')
+  const registry = new RuntimeRegistry()
+  registry.register(new AcpRuntimeAdapter({
+    id: 'acp:usage', command: process.execPath, args: [script],
+    env: { MOCK_LOG: logPath, ...(stall ? { MOCK_STALL: '1' } : {}) },
+  }))
+  const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+  hStore.upsertAgentSpec({
+    owner: OWNER, specId: 'coder', name: 'coder', description: 'coder', role: 'custom', runtimeId: 'acp:usage',
+    model: '', tools: [], sandboxTier: 'seatbelt_rw', ...(budget ? { budget } : {}),
+  })
+  return { engine, hStore, dir, prompts: () => readFileSync(logPath, 'utf8').split('\n').filter(Boolean) }
+}
+
 describe('ACP agents in the harness', () => {
+  it('keeps answering after an automatically sliced budget is spent, and keeps the result in the summary', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t)
+    const { run } = engine.startRun({ owner: OWNER, title: 'auto slice' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: 'fix the bug', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    const afterFirst = hStore.getSession(sessionId)!
+    assert.ok(afterFirst.usedTokens >= afterFirst.budgetTokens, 'the automatic slice is spent')
+    assert.match(afterFirst.summary ?? '', /fixed the bug in a\.ts/)
+
+    await engine.steerSession(sessionId, 'now update the docs')
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.deepEqual(prompts().map((p) => p.includes('update the docs')), [false, true])
+    assert.notEqual(hStore.getSession(sessionId)!.blockedReason, 'budget_exceeded')
+    assert.ok(hStore.loadTranscript(sessionId).some((m) => m.role === 'user' && m.content.includes('update the docs')))
+  })
+
+  it('still refuses a launch over an owner token limit, keeps the owner message and promises no continuation here', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, { maxTokens: 30_000 })
+    const { run } = engine.startRun({ owner: OWNER, title: 'owner limit' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: 'fix the bug', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+
+    const steered = await engine.steerSession(sessionId, 'now update the docs')
+    assert.equal(steered.state, 'blocked')
+    assert.equal(steered.blockedReason, 'budget_exceeded')
+    assert.deepEqual(prompts().length, 1)
+    const transcript = hStore.loadTranscript(sessionId)
+    assert.ok(transcript.some((m) => m.role === 'user' && m.content.includes('update the docs')))
+    assert.match(transcript.at(-1)!.content, /提高上限后可继续/)
+  })
+
+  it('keeps the partial answer in the summary when a turn stops at the time limit', async (t) => {
+    const { engine, hStore, dir } = startUsageAgent(t, { timeoutMs: 400 }, true)
+    const { run } = engine.startRun({ owner: OWNER, title: 'time limit' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: 'fix the bug', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    const summary = hStore.getSession(sessionId)!.summary ?? ''
+    assert.match(summary, /fixed the bug in a\.ts/)
+    assert.match(summary, /时间上限/)
+  })
+
   it('persists an agent permission prompt as an owner approval and answers allow_once once the owner approves', async (t) => {
     const { dir, hStore } = openHarnessStore(t)
     const script = join(dir, 'agent.mjs')

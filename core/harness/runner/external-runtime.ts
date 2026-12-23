@@ -12,7 +12,9 @@ import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../coding-evidence.ts'
 import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
 import { createAcpPermissionBridge } from './acp-permissions.ts'
-import { computeExternalAllowedTools, emitTrajectoryLearningSignal, isClosedSqliteError, recordRunningSessionFailure } from './shared.ts'
+import {
+  computeExternalAllowedTools, emitTrajectoryLearningSignal, enforcesTokenCap, isClosedSqliteError, recordRunningSessionFailure,
+} from './shared.ts'
 
 export async function startExternalAdapterHandle(
   core: HarnessCoreState,
@@ -374,7 +376,8 @@ export function attachExternalRuntimeExecution(
               : typeof extUsage?.totalTokens === 'number' && Number.isFinite(extUsage.totalTokens)
                 ? Math.max(0, Math.floor(extUsage.totalTokens))
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
-          const overTokens = current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
+          const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
+            && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
           const stop = ev.stopReason === 'max_turn_requests' ? 'max_turns'
             : overTokens ? 'max_tokens' : ev.stopReason
           const notice = persistChat && stop ? limitNotice(stop, 1) : ''
@@ -408,7 +411,7 @@ export function attachExternalRuntimeExecution(
                   abortIntent: null,
                   model: pendingModel,
                   ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
-                  summary: notice || finalText.slice(0, 600) || current.summary,
+                  summary: finalText.slice(0, 600) || current.summary,
                   blockedReason: null,
                 },
                 evNow,
@@ -526,14 +529,15 @@ export function attachExternalRuntimeExecution(
             terminalHandled = true
             core.flushDeltaBuffer(session.sessionId)
             const notice = persistChat && ev.code === 'timeout' ? limitNotice('timeout', 1) : ''
+            const stopText = notice ? [outputText.trim(), notice].filter(Boolean).join('\n\n') : ''
             core.store.runInTransaction(() => {
               if (current.state !== 'stopped') {
-                if (notice) core.store.appendTranscriptMessage(session.sessionId, {
-                  role: 'assistant', content: [outputText.trim(), notice].filter(Boolean).join('\n\n'),
+                if (stopText) core.store.appendTranscriptMessage(session.sessionId, {
+                  role: 'assistant', content: stopText,
                 }, evNow)
                 core.store.updateSession(
                   session.sessionId,
-                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400), ...(notice && { summary: notice }) },
+                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400), ...(stopText && { summary: stopText.slice(0, 600) }) },
                   evNow,
                 )
               }
