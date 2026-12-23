@@ -6,6 +6,7 @@ import type { SourceService } from '../connectors/source-service.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import { ambientRequest, type PerceptionJudge } from '../perception/judge.ts'
 import { outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
+import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import type { ModelPort } from '../ports.ts'
 import { collapseNoResponse } from '../proactivity/ambient-engagement.ts'
 import { hasAiAvatarMarker } from '../proactivity/anti-pingpong.ts'
@@ -139,8 +140,10 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const risk = prepared?.replyRisk
   // 新授权从这一次设置开始。早已入队的消息，不能因判断较慢而取得更高等级。
   const atReceipt = prepared && new SessionPreferences(store.rawDb).list(owner).get(record.id)?.autonomyAt
+  // 在队列里等了很久才读到的来信，答案已经不一定还对得上，交给本人过目。
   const needsReview = !!prepared && (risk === undefined || risk === 'unsure' ||
-    atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt)
+    atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
+    at - prepared.receivedAt > UNATTENDED_EXPIRATION_MS)
   const resultSend = await gate.executeAutoSend({
     ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,
     inboundRisk: risk === 'commitment' || risk === 'sensitive_disclosure' ? risk : undefined,

@@ -35,9 +35,17 @@ async function run(mode) {
       console.log('无人可见，演示时钟推进 42 秒',check)
       assert(check.remainingMs>15000 && check.remainingMs<=18000)
       assert.equal((await receipts()).length,1)
+      // Q83 要的是本人不在也按真实时间发出，不是逾期很久再补发。超过无人看管的保留期就交回询问。
       await inject(command,[],8*3600000)
       assert.equal((await current()).undo.phase,'elapsed')
       await restart(ctx)
+      await until(async()=> (await current()).level==='ask','逾期交回询问')
+      assert.equal((await receipts()).length,1)
+      await delay(16500)
+      assert.equal((await receipts()).length,1)
+      assert.equal((await current()).state,'denied')
+      console.log('逾期 8 小时后不再自动发出：先交回询问，再按无人看管规则作废，全程没有发送')
+      return
     } else if(mode==='cancel'){
       assert.equal((await decide(ctx,d,'reject')).state,'denied')
       await inject(command,[],8*3600000)
