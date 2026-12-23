@@ -135,9 +135,28 @@ describe('停机后恢复的消息', () => {
   })
 })
 
+describe('候选的顺序', () => {
+  it('两件未了结时仍先给最近的一件，说清楚事由不改变字母', async () => {
+    await conversation(text => text.includes('已经发你了') ? { ...done, same_matter: 'B' } : promise,
+      async ({ send, store, judged }) => {
+        for (const subject of ['合同', '发票']) await send(subject + '我待会发你')
+        const key = { scope: laneKey(scope), version }
+        assert.equal(store.chats.signals(key.scope, version).length, 2)
+        judged.length = 0
+        await send('合同已经发你了')
+        assert.deepEqual(judged.at(-1)?.candidates.map(title => title?.slice(0, 2)), ['发票', '合同'],
+          '甲是最近的一件，乙是较早的那件' + JSON.stringify(judged))
+        const closed = store.chats.signals(key.scope, version).filter(row => row.signal.kind === 'resolution')
+        assert.equal(closed.length, 1)
+        const contract = store.chats.signals(key.scope, version).find(row => row.signal.summary.startsWith('合同我'))
+        assert.equal(closed[0]?.signal.item, contract?.signal.item)
+      })
+  })
+})
+
 describe('三件以上未了结', () => {
   it('说清楚事由时，较早的那件也能被认出并关闭', async () => {
-    await conversation(text => text.includes('已经发你了') ? done : promise, async ({ send, store, judged }) => {
+    await conversation(text => text.includes('已经发你了') ? { ...done, same_matter: 'B' } : promise, async ({ send, store, judged }) => {
       for (const subject of ['合同', '发票', '行程单']) await send(subject + '我待会发你')
       const key = { scope: laneKey(scope), version }
       assert.equal(store.chats.signals(key.scope, version).length, 3)
