@@ -13,7 +13,7 @@ import {
 import { guessProvider, isLocalEndpoint } from './provider-catalog.ts'
 import type { ProviderAccess } from './provider-access.ts'
 import { oneShot } from '../reading/one-shot.ts'
-import { keyProgram, agentModels } from '../runtime/programs/key.ts'
+import { keyProgram, agentModels, ensureKeyProgram } from '../runtime/programs/key.ts'
 import { providerPricing } from './router/pricing.ts'
 import { checkProviderOutput } from './router/provider-output.ts'
 import { ModelBudgetError, type BudgetLimits, providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './router/types.ts'
@@ -244,7 +244,7 @@ export class ProviderConnections {
     catch { throw new ConnectionError('credential_in_metadata') }
     const before = JSON.stringify([this.read(), this.thinking()])
     const directory = this.options.store.context.services.programs
-    const route = keyProgram(directory, { wireApi })
+    const route = await ensureKeyProgram(directory, { wireApi })
     if (!route) throw new ConnectionError('program_unavailable', 409)
     const models = input.model ? [input.model] : (await agentModels(directory, baseUrl, wireApi, secret)).models
     const model = models.find(availableChatModel)

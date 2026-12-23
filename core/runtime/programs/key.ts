@@ -13,6 +13,19 @@ import { piReadOnly, type ProgramReader } from './catalog.ts'
 type Wire = ConnectionView['wireApi']
 type Service = Pick<ConnectionView, 'wireApi' | 'agent'>
 
+// Q89/Q90：只给了密钥的本人不必自己装程序，产品把缺的那个装进自己的目录。
+async function provide(directory: ProgramDirectory, id: KeyAgent) {
+  try { await directory.install(id) } catch { throw new ConnectionError('program_unavailable', 409) }
+  return directory.keyReader(id)
+}
+
+export async function ensureKeyProgram(directory: ProgramDirectory | undefined, service: Service) {
+  const route = keyProgram(directory, service)
+  if (route || !directory) return route
+  await provide(directory, service.agent ?? 'pi')
+  return keyProgram(directory, service)
+}
+
 export function keyProgram(directory: ProgramDirectory | undefined, service: Service) {
   const preferred: KeyAgent = service.wireApi === 'anthropic' ? 'claude-code' : service.wireApi === 'responses' ? 'codex' : 'pi'
   // 试答时选定的程序不可因为安装顺序发生变化而悄悄切换。
@@ -39,8 +52,8 @@ const run = promisify(execFile)
 
 // 只有代理接收凭据。目录请求也在 Pi 自己的隔离进程里完成。
 export async function agentModels(directory: ProgramDirectory | undefined, baseUrl: string, wire: Wire, secret?: string) {
-  const reader = directory?.keyReader('pi')
-  if (!reader) throw new ConnectionError('catalog_agent_missing', 409)
+  const reader = directory?.keyReader('pi') ?? (directory && await provide(directory, 'pi'))
+  if (!reader) throw new ConnectionError('program_unavailable', 409)
   const cwd = mkdtempSync(join(tmpdir(), 'supamec-models-'))
   try {
     const extension = fileURLToPath(new URL('./pi-catalog.mjs', import.meta.url))
