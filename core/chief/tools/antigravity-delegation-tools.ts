@@ -14,7 +14,7 @@ import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
 
-const WITHHELD_RESULT = 'private result, readable by the owner only'
+export const WITHHELD_RESULT = 'private result, readable by the owner only'
 
 /** Whether the calling session may read this helper's own result. */
 function canReadResult(ctx: ChiefToolContext, child: HarnessSession): boolean {

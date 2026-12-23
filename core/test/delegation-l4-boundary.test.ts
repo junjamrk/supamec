@@ -197,3 +197,43 @@ describe('Private helper results and external programs', () => {
     assert.match(reply.withheld ?? '', /private/u)
   })
 })
+
+describe('Run visibility for a connected program', () => {
+  it('reads the board and lists runs with the calling session clearance', async (t) => {
+    const fx = privateChildFixture(t)
+    const { run } = fx.harness.startRun({ owner, title: 'shared run' })
+    const priv = (await fx.harness.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'private', source: 'owner_ui',
+      cwd: fx.dir, prompt: 'summarise my private notes', autoStart: true, postResultToBoard: true, maxSensitivity: 'l4',
+    })).sessions[0]!
+    assert.equal(await fx.harness.waitForSessionIdle(priv.sessionId, 5_000), true)
+    const lead = (await fx.harness.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'lead', source: 'owner_ui',
+      cwd: fx.dir, prompt: 'work', autoStart: true, budgetTokens: 100_000,
+    })).sessions[0]!
+    assert.equal(fx.store.harness.listSessions({ runId: run.runId })[0]!.sessionId, priv.sessionId)
+
+    const board = fx.tool('harness_board')
+    const asLead = await board.execute(
+      board.inputSchema.parse({ runId: run.runId, action: 'read' }),
+      fx.context(lead.sessionId, run.runId),
+    ) as { messages?: Array<{ body: string }>; redactedCount?: number; withheld?: string }
+    assert.deepEqual(asLead.messages, [])
+    assert.equal(asLead.redactedCount, 1)
+    assert.match(asLead.withheld ?? '', /private/u)
+
+    const asPrivate = await board.execute(
+      board.inputSchema.parse({ runId: run.runId, action: 'read' }),
+      fx.context(priv.sessionId, run.runId),
+    ) as { messages?: Array<{ body: string }> }
+    assert.ok(asPrivate.messages?.some(m => m.body.includes('salary')), 'the private assistant still reads its own board')
+
+    const control = fx.tool('harness_control')
+    const listed = await control.execute(
+      control.inputSchema.parse({ action: 'list_runs' }),
+      fx.context(lead.sessionId, run.runId),
+    ) as { runs?: Array<{ sessions: Array<{ sessionId: string; summary: string | null }> }> }
+    const privateRow = listed.runs?.[0]?.sessions.find(s => s.sessionId === priv.sessionId)
+    assert.equal(privateRow?.summary, null)
+  })
+})
