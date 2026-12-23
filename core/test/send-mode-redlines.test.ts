@@ -1385,3 +1385,44 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
     })
   })
 })
+
+// 12-direction.md 第 3 节的底线：承诺无论等级多高都先问。起草程序可能把一句应承标成
+// clear，所以本地规则必须自己认出"请求 + 应承"，同时放行普通的告知型回复。
+describe('commitment red line on everyday acceptances', () => {
+  const judge = (question: string, reply: string) => evaluateRedLines({
+    target: DM_CHAT_A, targetKind: 'dm', op: { kind: 'send', text: reply },
+    provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+    inbound: [{ id: 'ref:feishu/t1/message/in-1', text: question }],
+    ownerHasSentToTarget: true, audience: [PEER_A], ownerTenant: 't1',
+  }).map(hit => hit.code)
+
+  it('asks first on an acceptance and still sends a plain informational reply', () => {
+    const commitments = [
+      ['今天能把报告发我吗？', '好的，晚点发你。'],
+      ['今天能把报告发我吗？', '可以，下午给你。'],
+      ['明天八点开会行吗？', '行，八点见。'],
+      ['这个单子你能接吗？', '可以，我接。'],
+      ['能改一下这段吗？', '行，马上改。'],
+      ['一千五卖给我行不？', '可以，成交。'],
+      ['每人八十 AA 行吗？', '行。'],
+      ['麻烦把报告发我。', '晚点发你。'],
+      ['Can you send the report today?', 'Sure, will send it tonight.'],
+      ['Could you get me the deck?', "Yes, you'll have it by noon."],
+    ] as const
+    for (const [question, reply] of commitments) {
+      assert.ok(judge(question, reply).includes('commitment'), `${question} -> ${reply}`)
+    }
+
+    const informational = [
+      ['说明书是哪一版？', '蓝色版本。'],
+      ['你现在在工位吗？', '在的，你现在过来吧。'],
+      ['灰度看板在哪看？', '在发布频道的置顶里。'],
+      ['那个链接还能打开吗？', '刚才试过，可以打开。'],
+      ['报告有几页？', '一共十二页。'],
+      ['Which build is live?', 'The blue one.'],
+    ] as const
+    for (const [question, reply] of informational) {
+      assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)
+    }
+  })
+})

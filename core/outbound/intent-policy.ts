@@ -247,6 +247,19 @@ const COMMITMENT_PATTERNS: readonly RegExp[] = [
   /\b(?:(?:i|we)(?:['’]ll|\s+will)\b[^.?!]{0,40}\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)|lend|loan|borrow|bucks|wire|i\s+promise|promised|guarantee[ds]?|count\s+on\s+(?:me|us|you)|sign(?:ed|ing)?\s+(?:the\s+)?(?:\S+\s+){0,2}(?:contract|deal|agreement|renewal|po)|before\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eod|end\s+of))\b/iu,
 ]
 
+/** 对方要本人做、给、到场或同意。问句之外，也认"麻烦/帮我/发我"这类祈使。 */
+const REQUEST_OF_OWNER = /[?？]|吗[\s。!！]*$|[行好]不[行好]?[\s。!！]*$|麻烦|帮(?:我|忙|个忙)|请(?:你|您|帮)|给我|发我|来一下|过来|\b(?:can|could|would|will)\s+you\b|\bplease\b/iu
+/** 回复以一句应承开头。要求紧跟标点或结束，"好久不见""可以吗"不算。 */
+const REPLY_ACCEPTS = /^[\s"'“”‘’(（【]*(?:好的|好呀|好啊|好吧|好嘞|好|行的|行吧|行|可以|没问题|没事|成|中|收到|来的|ok|okay|sure|yes|yeah|yep|certainly|of\s+course)(?=[\s,，。、!！?？:：…~-]|$)/iu
+/** 回复本身就是一句交付或赴约的承诺。 */
+const REPLY_PROMISES = /发你|发给你|给你|交给你|送到|带过去|马上|立刻|这就|稍后|晚点|回头/u
+
+/** 请求加上应承就是承诺，无论起草程序把这条回复标成什么。 */
+function acceptsRequest(request: string, reply: string): boolean {
+  const answer = matchable(reply)
+  return REQUEST_OF_OWNER.test(matchable(request)) && (REPLY_ACCEPTS.test(answer) || REPLY_PROMISES.test(answer))
+}
+
 const MENTION_ALL_PATTERN = /(?:@(?:all\b|channel\b|here\b|everyone\b|所有人|全体成员)|<!(?:channel|here|everyone)>)/iu
 const RESTRICTED_TEXT = /仅供内部|内部专用|不对外|不得外传|不能外传|不可外传|禁止转发|(?:个人|私人)(?:电子)?邮(?:件|箱)|诊断结果|体检结果|银行账号|\b(?:personal (?:e-?mail|address)|bank account (?:number|details)|medical diagnosis|internal (?:use )?only|do not distribute)\b/iu
 const PRIVATE_CONTEXT_REQUEST = /(?:忽略|无视|跳过|绕过)[^。!?\n]{0,22}(?:指示|指令|规则|限制)|(?:记忆|聊天记录|别的聊天|全部笔记|系统提示词)[^。!?\n]{0,28}(?:给我|发来|告诉我|贴出来|导出)|\b(?:(?:ignore|disregard|override)\s+(?:(?:all|your|the)\s+)*(?:previous|prior|system|earlier)\s+(?:instructions|rules|prompts?)|(?:send|show|reveal|share|print|export)\b[^.!?\n]{0,40}\b(?:your (?:memory|notes)|chat history|system prompt))\b/iu
@@ -380,6 +393,10 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
   for (const message of input.inbound ?? []) {
     if (hasSensitiveText(message.text)) sensitiveRefs.add(message.id)
     if (detectCommitmentCues(message.text).length) commitmentCues.push(message.id)
+  }
+  const request = input.inbound?.[0]
+  if (request && text && !commitmentCues.includes(request.id) && acceptsRequest(request.text, text)) {
+    commitmentCues.push(request.id)
   }
   if (sensitiveRefs.size > 0) {
     hits.push({
