@@ -19,7 +19,8 @@ async function agent(program,args) {
     const {id,method,params}=JSON.parse(line)
     if(method==='initialize')send({id,result:{protocolVersion:1,agentCapabilities:{}}})
     if(method==='session/new'){
-      if(program==='codex')assert.equal(params._meta?.codex?.ephemeral,true,'不保存未授权的原生历史')
+      // Q88：订阅沿用程序自己的登录，原生会话随之保留，续问才接得上。
+      if(program==='codex')assert.equal(params._meta,undefined,'订阅不再要求丢弃原生会话')
       send({id,result:{sessionId}})
     }
     if(method!=='session/prompt')continue

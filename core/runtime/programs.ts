@@ -60,7 +60,7 @@ async function discover(entry: ProgramEntry, path: SearchPath, installed?: strin
   const agent = (binary: string, extra?: Record<string, string>): Discovered['agent'] => ({
     id: 'acp:' + id, command: binary, args: acp.args, env: { ...env, ...extra },
     spawnFn: id === 'pi' ? spawnReadOnlyPi : spawnWithProtectedSettings,
-    ephemeral: id === 'pi' || id === 'codex',
+    ephemeral: id === 'pi',
     binaryResolver: name => name === binary && path.available(binary)
       && (binary === command || path.available(command)) ? binary : null,
   })
