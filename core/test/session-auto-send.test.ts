@@ -312,12 +312,14 @@ describe('consecutive automatic sends wait out the source interval', () => {
   it('reports the Telegram send interval so the gate can wait before its final recheck', async () => {
     const posted: string[] = []
     let now = Date.UTC(2026, 11, 10, 2)
+    let hold: Promise<void> | undefined
     const api = {
       me: async () => ({ id: '1', label: 'me' }),
       dialogs: async () => [{ id: '11', kind: 'user', title: 'A' }],
       history: async () => [],
       messages: async () => [],
       send: async (peerId: string, text: string) => {
+        await hold
         posted.push(text)
         return { id: posted.length, peer: peerId, date: Math.floor(now / 1000), sender: '1', out: true, text, entities: [] }
       },
@@ -338,5 +340,14 @@ describe('consecutive automatic sends wait out the source interval', () => {
     assert.ok(owed > 0 && owed <= 5000, '连发间隔应如实报出，实际 ' + owed)
     now += owed
     assert.equal(connector.autoSendDelayMs(target!), 0)
+
+    // 第一条还在路上时，第二条要先等一个间隔，不能当成可以立刻发，否则写入会被直接拒掉。
+    let release = () => {}
+    hold = new Promise<void>(resolve => { release = resolve })
+    const flight = connector.write(target!, { kind: 'send', text: '再回一条。' }, 'key-2', grantVersion)
+    const inflight = connector.autoSendDelayMs(target!)
+    assert.ok(inflight > 0 && inflight <= 5000, '上一条仍在发送就要报出等待，实际 ' + inflight)
+    release()
+    assert.equal((await flight).state === 'denied', false)
   })
 })
