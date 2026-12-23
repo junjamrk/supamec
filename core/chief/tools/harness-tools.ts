@@ -9,6 +9,7 @@ import {
 } from '../../harness/facade/lifecycle.ts'
 import {
   canReadSessionText,
+  canReadTaggedText,
   coordinatesEveryAssistant,
   delegationActor,
   refuseDispatch,
@@ -55,6 +56,23 @@ function callerOf(ctx: ChiefToolContext): DelegationActor {
     ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
   ]
   return delegationActor(ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null, extra)
+}
+
+/** Reads a run the caller is not in, keeping the caller's own clearance over the messages. */
+function readForeignBoard(
+  ctx: ChiefToolContext,
+  runId: string,
+  caller: DelegationActor,
+  topic: string | undefined,
+  limit: number,
+) {
+  const all = (ctx.harness?.store.readBoardMessages(runId, { topic, limit }) ?? [])
+  const messages = all.filter(m => canReadTaggedText(caller, m.taintTags))
+  return {
+    messages,
+    redactedCount: all.length - messages.length,
+    mergedTaintTags: [...new Set(messages.flatMap(m => m.taintTags))],
+  }
 }
 
 export function createHarnessChiefTools(): readonly McpShapeTool[] {
@@ -396,7 +414,9 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       const sessions = ctx.harness.store.listSessions({ runId: run.runId })
       // Read and post as the calling session, so redaction uses its own clearance.
       const actor = sessions.find(s => s.sessionId === ctx.sessionId) ?? sessions.find(s => s.depth === 0) ?? sessions[0]
-      if (ctx.sessionId && actor?.sessionId !== ctx.sessionId) {
+      const caller = callerOf(ctx)
+      const foreignRun = Boolean(ctx.sessionId) && actor?.sessionId !== ctx.sessionId
+      if (foreignRun && !coordinatesEveryAssistant(caller)) {
         // Falling back to a session of the run would read with that session's clearance, not the caller's.
         return { ok: false, blocked: true, invariant: 'I4', reason: `Board refused: this session is not in run '${run.runId}'` }
       }
@@ -411,7 +431,10 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         return { ok: true, message: posted }
       }
       if (!actor) return { ok: true, runId: run.runId, messages: [] }
-      const readRes = ctx.harness.readBoard({ runId: run.runId, sessionId: actor.sessionId, topic: input.topic, limit: input.limit ?? 30 })
+      // The owner's own agent reaches another run's board, but still reads it with its own clearance.
+      const readRes = foreignRun
+        ? readForeignBoard(ctx, run.runId, caller, input.topic, input.limit ?? 30)
+        : ctx.harness.readBoard({ runId: run.runId, sessionId: actor.sessionId, topic: input.topic, limit: input.limit ?? 30 })
       for (const m of readRes.messages) {
         const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
         if (msgSens !== 'normal' || m.taintTags.length > 0) ctx.onTaintObserved?.(msgSens, m.taintTags)
