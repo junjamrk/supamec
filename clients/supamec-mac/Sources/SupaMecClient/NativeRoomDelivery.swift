@@ -270,7 +270,6 @@ extension NativeRoomModel {
         }
         updateCard(next)
         undoPaused = undo.phase != .counting
-        if undo.phase == .elapsed { notice = NativeRoomNotice("delivery_unknown") }
       } catch {
         guard !Task.isCancelled, current else { return }
         if let core = error as? CoreError, !core.temporary {

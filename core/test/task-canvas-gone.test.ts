@@ -22,11 +22,13 @@ function lab(t: TestContext, chats?: (store: Store) => ChatWorker) {
   const records = new Map<string, { fact: unknown }>()
   const failing = new Map<string, string>()
   const off = new Set<string>()
+  const regranted = new Set<string>()
   const caps = {
     enabled: (capability: string) => !off.has(capability), title: () => ({ zh: 'x', en: 'x' }), legacyConclusionEn: (value: string) => value,
-    async confirmEvidence(_: string, subject: { entityKey: string }, _receipt: unknown, verify: (item: unknown) => boolean) {
+    async confirmEvidence(_: string, subject: { entityKey: string }, _receipt: unknown, verify: (item: unknown) => boolean, replaced?: () => void) {
       const kind = failing.get(subject.entityKey)
       if (kind) throw Object.assign(new Error(kind), { kind })
+      if (regranted.has(subject.entityKey)) { replaced?.(); return false }
       return verify(records.get(subject.entityKey))
     },
     responsibility: (_: string, item: { fact: unknown }) => item.fact,
@@ -51,19 +53,20 @@ function lab(t: TestContext, chats?: (store: Store) => ChatWorker) {
   const wait = async (from: string, to: string) => { await taskCanvas(store, ledger, owner, now,
     { requestId: randomUUID(), baseVersion: (await taskCanvas(store, ledger, owner, now)).version, action: 'link', kind: 'wait', from, to }) }
   const permitted = async (item: string) => !!await taskPermit(store, owner, { item }, now.getTime())
-  return { store, put, prune, wait, permitted, failing, off, key }
+  return { store, put, prune, wait, permitted, failing, off, regranted, key }
 }
 const refused = (error: CanvasConflict) => error.status === 409
 
 describe('清掉失效的等待线', () => {
   for (const [what, clears] of [
-    ['not_found', true], ['switched_off', true], ['auth_required', false], ['auth_missing_scope', false], ['network', false],
+    ['not_found', true], ['switched_off', true], ['signed_in_again', true], ['auth_required', false], ['auth_missing_scope', false], ['network', false],
   ] as const) {
     it(`前件${what}时${clears ? '可以清' : '不能清'}`, async t => {
       const fx = lab(t)
       const first = fx.put('A', 'other'), second = fx.put('B')
       await fx.wait(first, second)
       if (what === 'switched_off') fx.off.add('other')
+      else if (what === 'signed_in_again') fx.regranted.add(fx.key('A'))
       else fx.failing.set(fx.key('A'), what)
       assert.equal(await fx.permitted(second), false, '本人动手之前闸门一直关着')
       if (clears) await fx.prune(second)
