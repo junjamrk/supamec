@@ -366,11 +366,13 @@ extension UpdateTaskCanvasBody.Option2 {
   public enum Action: CoreStringEnum {
     case detach
     case restore
+    case prune
     case undocumented(String)
 
     public static let wireValues: [(Action, String)] = [
       (.detach, "detach"),
       (.restore, "restore"),
+      (.prune, "prune"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }

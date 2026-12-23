@@ -8,7 +8,7 @@ export type TaskLine = z.infer<typeof lineSchema>
 const request = { requestId:z.string().uuid(), baseVersion:id }
 export const canvasAction = z.union([
   lineSchema.extend({ ...request, action:z.enum(['link','unlink']) }).strict(),
-  z.object({ ...request, action:z.enum(['detach','restore']), card:id }).strict(),
+  z.object({ ...request, action:z.enum(['detach','restore','prune']), card:id }).strict(),
 ])
 export type CanvasAction = z.infer<typeof canvasAction>
 export type SavedLine = TaskLine & { origin:'agent'|'owner'|'reply'|'removed'; event:string|null; scheduledAt:string|null }
@@ -127,6 +127,18 @@ export class TaskLines {
       .run(this.owner,requestId,fingerprint(request),at)
   }
 
+  /** 另一端已经离开账本时，本人看不到那个编号，也要能一次删掉这张卡片上失效的线。 */
+  private prune(item:string,cards:ReadonlySet<string>,at:number) {
+    const remove=this.db.prepare(`UPDATE task_lines SET origin='removed',event=NULL,scheduled_at=NULL,changed_at=?
+      WHERE owner=? AND predecessor=? AND successor=? AND kind=?`)
+    for(const row of this.list()){
+      if(row.origin==='removed')continue
+      const other=row.from===item ? row.to : row.to===item ? row.from : undefined
+      if(other===undefined || cards.has(other))continue
+      remove.run(at,this.owner,row.from,row.to,row.kind)
+    }
+  }
+
   edit(input:CanvasAction,version:string,cards:ReadonlySet<string>,at:number,schedule?:string) {
     if(this.replay(input.requestId,input))return
     if(version!==input.baseVersion)throw new CanvasConflict(409,'画布已更新')
@@ -135,7 +147,8 @@ export class TaskLines {
       check(input.card)
       if(input.action==='detach'){
         this.db.prepare('INSERT OR IGNORE INTO task_detachments(owner,item,detached_at) VALUES(?,?,?)').run(this.owner,input.card,at)
-      }else this.db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(this.owner,input.card)
+      }else if(input.action==='prune')this.prune(input.card,cards,at)
+      else this.db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(this.owner,input.card)
     } else {
       const line=normalized(input)
       // 另一端离开账本后这条线仍然挡着后件，本人必须还能删掉它。

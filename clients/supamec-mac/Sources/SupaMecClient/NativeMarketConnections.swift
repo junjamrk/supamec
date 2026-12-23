@@ -64,7 +64,7 @@ final class NativeConnectionAction: ObservableObject {
       "credential_unavailable": "connect_keychain_error", "key_rejected": "connect_key_invalid",
       "model_in_use": "connect_model_in_use", "sensitive_local_only": "connect_sensitivity",
       "subscription_notice": "connect_subscription", "same_source": "connect_same",
-      "program_unavailable": "connect_unavailable",
+      "program_unavailable": "connect_program_missing",
     ]
     return sessionText(keys[code] ?? failure)
   }

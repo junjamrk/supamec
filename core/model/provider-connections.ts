@@ -199,6 +199,34 @@ export class ProviderConnections {
     return this.read()[role]
   }
 
+  private inUse(settings: FileState): Set<string> {
+    const ids = new Set<string>()
+    if (settings.activeProviderId) ids.add(settings.activeProviderId)
+    for (const entry of Object.values(settings.roleBindings ?? {})) {
+      if (!entry) continue
+      ids.add(entry.primary.providerId)
+      for (const fallback of entry.fallbacks ?? []) ids.add(fallback.providerId)
+    }
+    for (const entry of Object.values(settings.roleOverrides ?? {})) if (entry) ids.add(entry.providerId)
+    for (const fallback of settings.fallbacks ?? []) ids.add(fallback.providerId)
+    for (const choice of [settings.reading, settings.shadow]) if (choice?.kind === 'provider') ids.add(choice.id)
+    return ids
+  }
+
+  /** 更新之前保存的连接也要有程序可用。开机时在后台补一次，装不上就等本人试答或下次开机。 */
+  async ensurePrograms(): Promise<void> {
+    const directory = this.options.store.context.services.programs
+    if (!directory) return
+    let settings: FileState
+    try { settings = this.read() } catch { return }
+    const ids = this.inUse(settings)
+    for (const p of settings.customProviders) {
+      if (!p.revision || p.enabled === false || !ids.has(p.id)) continue
+      try { await ensureKeyProgram(directory, { wireApi: p.wireApi ?? 'chat', ...(p.agent ? { agent: p.agent } : {}) }) }
+      catch { /* 本人点试答时还会再试一次，这里不反复重装 */ }
+    }
+  }
+
   describe(id: string) {
     const provider = this.read().customProviders.find(row => row.id === id && row.enabled !== false && row.revision)
     if (!provider) throw new ConnectionError('provider_missing', 404)
@@ -359,7 +387,8 @@ export class ProviderConnections {
   private async probe(provider: ConnectionView, model: string, secret?: string) {
     const { usage: ledger, programs } = this.options.store.context.services
     if (!ledger || !provider.models.includes(model)) throw new ConnectionError('model_unavailable', 409)
-    const route = keyProgram(programs, provider)
+    // 试答是本人在等结果的时刻，缺的程序就在这里补齐，不必让他回去重列模型。
+    const route = await ensureKeyProgram(programs, provider)
     if (!route) throw new ConnectionError('program_unavailable', 409)
     const budget = this.options.budget && { limits: this.options.budget, runId: 'provider_test' }
     try {

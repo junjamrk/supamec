@@ -60,9 +60,9 @@ export function projectCanvas(store:Store,owner:string,visible:CardInput[],verif
   const schedule=meetingFacts(db,owner,items,drawing)
   const states=new Map(items.map(item=>[item.id,item.state]))
   const cards=items.map(item=>{
-    const parents=links.requires(item.id)
-    const waitingFor=parents.filter(id=>states.get(id)!=='done')
-    const unverifiedWait=parents.some(id=>!states.has(id))
+    // 看不见的前件只报一个标记。等待线和冲突线都挡着后件，闸门按同一份前件判断。
+    const waitingFor=links.requires(item.id).filter(id=>states.has(id) && states.get(id)!=='done')
+    const unverifiedWait=links.barriers(item.id).some(id=>!states.has(id))
     const readiness:'waiting'|'ready'|'paused'|'done'=item.state==='done'?'done':item.state==='snoozed'?'paused':
       waitingFor.length || unverifiedWait ? 'waiting' : 'ready'
     const frame=group.get(item.id)
@@ -123,14 +123,15 @@ export async function taskCanvas(store:Store,ledger:PersonalLedger,owner:string,
   const closures=ledger.chats ? await taskClosures(store,owner,ledger.chats,items) : []
   const project=()=>projectCanvas(store,owner,items,view.verificationIncomplete,closures)
   if(!action)return project()
+  const gating='kind' in action ? action.kind!=='order' : action.action==='prune'
   const edited=store.transaction(()=>{
     const state=project()
     const parent='from' in action && state.cards.find(c=>c.id===action.from)
     new TaskLines(store.rawDb,owner).edit(action,state.version,new Set(state.cards.map(c=>c.id)),now.getTime(),
       parent ? parent.scheduledAt??parent.dueAt : undefined)
-    if('kind' in action && action.kind!=='order')cancelBlocked(store,owner,now.getTime())
+    if(gating)cancelBlocked(store,owner,now.getTime())
     return project()
   })
-  if('kind' in action && action.kind!=='order')ledger.chats?.resumeTasks(owner)
+  if(gating)ledger.chats?.resumeTasks(owner)
   return edited
 }

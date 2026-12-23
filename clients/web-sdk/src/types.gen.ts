@@ -6538,7 +6538,7 @@ export type UpdateTaskCanvasBody = {
 } | {
   requestId: string
   baseVersion: string
-  action: "detach" | "restore"
+  action: "detach" | "restore" | "prune"
   card: string
 }
 

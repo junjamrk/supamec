@@ -33,7 +33,7 @@ function sample() {
       progress: { kind: 'rescheduled', event: 'example/moved', quote: '发布会改到周四下午三点。' },
     }),
     card('invite', '更新嘉宾邀请函', '冬季发布', '小周', date(23, '10:00')),
-    card('notes', '整理用户访谈纪要', '产品研究', '陈默', date(25, '11:30')),
+    card('notes', '整理用户访谈纪要', '产品研究', '陈默', date(25, '11:30'), 'chat', { unverifiedWait: true }),
     card('review', '设计评审', '冬季发布', '小周', date(23, '14:00'), 'calendar', { end: '15:00' }),
     card('sync', '渠道例会', '蓝桥', '赵宁', date(23, '14:30'), 'calendar', { end: '15:30' }),
     card('fix', '复核登录页改动', '产品研究', '小林', date(24, '16:00'), 'github', { state: 'waiting_other' }),
@@ -85,6 +85,8 @@ function preview() {
         if (card.id === 'meeting') card.dueAt = original
       } else if (card && ['detach', 'restore'].includes(action)) {
         card.detached = action === 'detach'
+      } else if (card && action === 'prune') {
+        card.unverifiedWait = false
       } else if (byId.has(from) && byId.has(to) && from !== to && Object.hasOwn(kinds, kind)) {
         const i = lines.findIndex(l => equalLine(l, op))
         if (action === 'unlink' && i >= 0) lines.splice(i, 1)
@@ -94,7 +96,7 @@ function preview() {
     const needs = new Set()
     for (const c of cards) {
       c.waitingFor = lines.filter(l => l.kind === 'wait' && l.to === c.id && byId.get(l.from).state !== 'done').map(l => l.from)
-      c.readiness = c.state === 'done' ? 'done' : c.waitingFor.length ? 'waiting' : 'ready'
+      c.readiness = c.state === 'done' ? 'done' : c.waitingFor.length || c.unverifiedWait ? 'waiting' : 'ready'
       if (c.id === 'pay' && c.readiness === 'ready') {
         needs.add(c.id)
         c.evidence.push({ kind: 'draft', ref: 'example/draft' })

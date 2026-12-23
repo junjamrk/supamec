@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it, type TestContext } from 'node:test'
 import { ConnectionError } from '../model/connection-types.ts'
+import { ModelFailure, ProgramMissingError } from '../model/structured.ts'
+import type { ProviderAccess } from '../model/provider-access.ts'
+import { ProviderConnections } from '../model/provider-connections.ts'
+import { UsageLedger } from '../model/usage.ts'
 import type { ProgramDirectory } from '../runtime/programs.ts'
 import { agentModels, ensureKeyProgram } from '../runtime/programs/key.ts'
+import { Store } from '../storage/store.ts'
 
 function directory(installed: string[], installable = true) {
   const ready = new Set(installed)
@@ -53,5 +61,74 @@ describe('密钥接入需要的程序', () => {
       await assert.rejects(attempt, (error: ConnectionError) =>
         error instanceof ConnectionError && error.message === 'program_unavailable' && error.status === 409)
     }
+  })
+})
+
+const REVISION = '6f1d3b0c-2a4e-4a9b-9c7d-5e8f0a1b2c3d'
+
+/** 更新之前保存的连接：providers.json 里有钥匙和角色绑定，机器上却一个程序都没有。 */
+function saved(t: TestContext, installed: string[] = [], inUse = true, installable = true) {
+  const dir = mkdtempSync(join(tmpdir(), 'key-program-'))
+  const store = new Store(':memory:')
+  t.after(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { asked, directory: programs } = directory(installed, installable)
+  store.context.services.programs = programs
+  store.context.services.usage = new UsageLedger({ db: store.rawDb, owner: 'me', now: () => 1 })
+  writeFileSync(join(dir, 'providers.json'), JSON.stringify({
+    activeModel: inUse ? 'loop-chat' : '',
+    ...(inUse ? { activeProviderId: 'p-1', roleBindings: { chief: { primary: { providerId: 'p-1', model: 'loop-chat' } } } } : {}),
+    customProviders: [{
+      id: 'p-1', name: 'Loop', baseUrl: 'http://127.0.0.1:9/v1', wireApi: 'chat', enabled: true,
+      models: ['loop-chat'], defaultModel: 'loop-chat', revision: REVISION,
+      authCommand: { command: 'supamec-provider-key', args: ['a'.repeat(64)] },
+    }],
+  }))
+  const access = {
+    account: () => 'a'.repeat(64), has: () => true, get: () => 'FAKE-KEY', require: () => 'FAKE-KEY', change() {},
+  } as unknown as ProviderAccess
+  const connections = new ProviderConnections({
+    store, owner: 'me', stateDir: dir, access, now: () => 1, reload() {},
+  })
+  return { connections, asked }
+}
+
+describe('更新前就保存好的密钥连接', () => {
+  it('开机时在后台把这些连接缺的程序补上', async t => {
+    const { connections, asked } = saved(t)
+    await connections.ensurePrograms()
+    assert.deepEqual(asked, ['pi'])
+    // 已经补过就不再装，开机只试一次，不在循环里重试。
+    await connections.ensurePrograms()
+    assert.deepEqual(asked, ['pi'])
+  })
+
+  it('程序还没装好时幕僚说的是人话，而不是一句 route', () => {
+    const failure = new ProgramMissingError()
+    assert.ok(failure instanceof ModelFailure)
+    assert.equal(failure.kind, 'route', '仍按路由失败处理，不改变调用方的判断')
+    assert.doesNotMatch(failure.message, /Structured model/u, '本人读到的不能是内部代号')
+    assert.match(failure.message, /本机程序/u)
+  })
+
+  it('没有在用的连接不触发安装', async t => {
+    const { connections, asked } = saved(t, [], false)
+    await connections.ensurePrograms()
+    assert.deepEqual(asked, [])
+  })
+
+  it('本人点试答时也会补装，装不上才回报程序不可用', async t => {
+    const { connections, asked } = saved(t)
+    // 补装成功后试答继续往下走，这里的桩程序答不出 OK，所以仍然失败。
+    await assert.rejects(() => connections.test({ id: 'p-1', revision: REVISION, model: 'loop-chat' }))
+    assert.deepEqual(asked, ['pi'], '试答没有尝试补装')
+
+    const blocked = saved(t, [], true, false)
+    await assert.rejects(() => blocked.connections.test({ id: 'p-1', revision: REVISION, model: 'loop-chat' }),
+      (error: ConnectionError) => error instanceof ConnectionError &&
+        error.message === 'program_unavailable' && error.status === 409)
+    assert.deepEqual(blocked.asked, ['pi'])
   })
 })

@@ -35,6 +35,28 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 })
 `
 
+// 报出自己拿到的起始模式，并按 codex-acp 2.17.0 的模式编号作答。
+const MODE_AGENT = `
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n')
+const ids = ['read-only', 'workspace-write', 'agent', 'agent-full-access']
+const start = ids.includes(process.env.INITIAL_AGENT_MODE) ? process.env.INITIAL_AGENT_MODE : 'agent'
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === 'session/new') appendFileSync(process.env.MOCK_LOG, 'start ' + start + '\\n')
+  if (msg.method === 'session/set_mode') appendFileSync(process.env.MOCK_LOG, 'set_mode ' + msg.params.modeId + '\\n')
+  if (msg.id === undefined) return
+  if (msg.method === 'initialize') return send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } })
+  if (msg.method === 'session/new') {
+    return send({ id: msg.id, result: { sessionId: 'native-1',
+      modes: { currentModeId: start, availableModes: ids.map((id) => ({ id, name: id })) } } })
+  }
+  if (msg.method === 'session/prompt') return send({ id: msg.id, result: { stopReason: 'end_turn' } })
+  send({ id: msg.id, result: {} })
+})
+`
+
 const CODEX_STUB = `#!/bin/sh
 set -eu
 case "\${1:-}" in
@@ -115,6 +137,46 @@ describe('本机程序目录', () => {
     const methods = readFileSync(log, 'utf8').trim().split('\n')
     assert.equal(methods.filter(line => line.startsWith('session/new')).length, 1, '续问另开了线索：' + methods.join('、'))
     assert.ok(methods.includes('session/load native-1'), '续问没有载入原生会话：' + methods.join('、'))
+  })
+
+  it('Codex 的会话一开始就是只读，本人授权过的模式仍然切得过去', { skip: !darwin }, async t => {
+    const { root, script } = isolated(t)
+    const agent = join(root, 'agent.mjs')
+    writeFileSync(agent, MODE_AGENT)
+    script(join(root, 'bin', 'codex'), CODEX_STUB.replace('exit 7', 'exit 0').replace("echo 'not logged in' >&2; exit 1", 'exit 0'))
+    script(join(root, 'bin', 'codex-acp'),
+      '#!/bin/sh\nexec ' + JSON.stringify(process.execPath) + ' ' + JSON.stringify(agent) + ' "$@"\n')
+    let codex: AcpAgentConfig | undefined
+    const directory = new ProgramDirectory({
+      isolated: true, bundled: false,
+      reconcile(_, agents) { codex = agents.find(entry => entry.id === 'acp:codex') },
+    })
+    await directory.refresh()
+    assert.ok(codex, '探测到 Codex 助手')
+
+    const open = async (label: string, mode?: string) => {
+      const log = join(root, label + '.log')
+      writeFileSync(log, '')
+      const registry = new RuntimeRegistry()
+      registry.register(new AcpRuntimeAdapter({ ...codex!, ...(mode ? { mode } : {}), env: { ...codex!.env, MOCK_LOG: log } }))
+      mkdirSync(join(root, label, 'work'), { recursive: true })
+      const engine = new HarnessEngine({
+        store: harnessStore(t, join(root, label)), runtimeRegistry: registry, runCanaryProbeOnSpawn: false,
+      })
+      const { run } = engine.startRun({ owner: 'owner', title: label })
+      const spawned = await engine.spawn({
+        runId: run.runId, mode: 'single', runtimeId: 'acp:codex', sandboxTier: 'seatbelt_rw',
+        cwd: join(root, label, 'work'), role: 'coder', prompt: '改一下这个文件', autoStart: true,
+        skipCanaryProbe: true, postResultToBoard: false,
+      })
+      assert.equal(await engine.waitForSessionIdle(spawned.sessions[0]!.sessionId, 8_000), true)
+      return readFileSync(log, 'utf8').trim().split('\n')
+    }
+
+    // Q91：workspace-write 的第一次 thread/start 会把工作目录写进本人的 config.toml，所以
+    // 第一次请求就必须是只读，产品原本也只停在只读。
+    assert.deepEqual(await open('plain'), ['start read-only'])
+    assert.deepEqual(await open('granted', 'agent'), ['start read-only', 'set_mode agent'])
   })
 
   it('只装在产品目录里的程序，登录命令可以直接运行', { skip: !darwin }, async t => {

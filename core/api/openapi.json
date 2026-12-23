@@ -42961,7 +42961,8 @@
                 "type": "string",
                 "enum": [
                   "detach",
-                  "restore"
+                  "restore",
+                  "prune"
                 ]
               },
               "card": {

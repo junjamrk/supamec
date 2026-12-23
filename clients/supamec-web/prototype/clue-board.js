@@ -202,6 +202,7 @@ function mount(root,head,signal,requests) {
     }
     if(op==='undo')return change({action:'undo_progress',card:id,event:card(id).progress.event},'已撤回这次判断。')
     if(op==='detach'||op==='restore')return change({action:op,card:id},op==='detach'?'已移出线索。':'已恢复归组。')
+    if(op==='prune')return change({action:'prune',card:id},'已清掉指向看不见的任务的线，分身不会补回。')
     if(op==='select'){
       if(chosen.has(id))chosen.delete(id)
       else chosen.add(id)

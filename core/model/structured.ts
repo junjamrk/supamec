@@ -75,6 +75,15 @@ export class ModelFailure extends Error {
   }
 }
 
+/** 缺的是本机程序，不是路由配错。本人要看得懂这句话，而不是一句 route。 */
+export class ProgramMissingError extends ModelFailure {
+  constructor() {
+    super('route')
+    this.name = 'ProgramMissingError'
+    this.message = '这台机器上还缺少转接这个连接要用的本机程序，产品正在后台补装，装好后再问一次。'
+  }
+}
+
 export class ModelPolicyViolationError extends ModelFailure {
   readonly code = 'policy_violation' as const
   readonly providerId?: string

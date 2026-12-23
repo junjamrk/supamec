@@ -44,6 +44,8 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
       })
       const { connections, programs } = store.context.services
       if (programs) store.context.services.readingModels = new ReadingModels({ connections, programs, ledger: usage })
+      // 更新之前保存的连接可能还缺本机程序。后台补一次，不挡启动，也不反复重试。
+      void connections?.ensurePrograms().catch(() => {})
     }
   }
 
