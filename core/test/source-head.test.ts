@@ -4,6 +4,8 @@ import { SourceDelivery } from '../connectors/source-delivery.ts'
 import type { Change, Ref } from '../domain.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { createLarkAgentSource } from '../../packs/office-sources/lark-agent.ts'
+import { SlackUserConnector } from '../../packs/slack/connector.ts'
+import { slackReadScopes, slackWriteScope } from '../../packs/slack/manifest.ts'
 
 /** 本机内存里的保管库，隔离检查不写任何真实凭据。 */
 function vault() {
@@ -81,5 +83,54 @@ describe('来源自己回答队尾', () => {
     assert.ok(source.calls.length > 0, '补读应当读过历史')
     assert.ok(source.calls.every(start => start === 'tail' || start > 1),
       '问过队尾之后，补读仍应从保存的位置继续，不回到位置 1：' + JSON.stringify(source.calls))
+  })
+})
+
+describe('最新的一条在线程里', () => {
+  it('Slack 的线程回复也能确认是队尾，更新的室内消息仍拦住', async () => {
+    const now = Date.parse('2026-12-10T04:10:00.000Z')
+    const ts = (ms: number) => (ms / 1000).toFixed(6)
+    const root = { type: 'message', channel: 'DPEER1', user: 'UPEER', ts: ts(now - 3_600_000), text: 'root', team: 'T1' }
+    const reply = { ...root, ts: ts(now - 5_000), text: '封面是什么颜色？', thread_ts: root.ts }
+    const later = { ...root, ts: ts(now - 1_000), text: '另说一句。' }
+    let roomRows: Record<string, unknown>[] = [root]
+    const api = {
+      async call(method: string, args: Record<string, string> = {}) {
+        const inWindow = (m: { ts: string }) => Number(m.ts) >= Number(args.oldest) && Number(m.ts) <= Number(args.latest)
+        if (method === 'auth.test') {
+          return { ok: true, team_id: 'T1', user_id: 'UME', response_metadata: { scopes: [...slackReadScopes, slackWriteScope] } }
+        }
+        if (method === 'conversations.info') return { ok: true, channel: { id: 'DPEER1', is_im: true, user: 'UPEER' } }
+        if (method === 'users.info') return { ok: true, user: { id: args.user, team_id: 'T1', profile: { display_name: 'Lin' } } }
+        // 房间历史不列线程里的回复，只报根消息及其最后一条回复的时刻。
+        if (method === 'conversations.history') {
+          return { ok: true, has_more: false, messages: roomRows.filter(inWindow as never)
+            .map(m => (m === root ? { ...root, thread_ts: root.ts, reply_count: 1, latest_reply: reply.ts } : m)) }
+        }
+        if (method === 'conversations.replies') return { ok: true, has_more: false, messages: [root, reply].filter(m => m === root || inWindow(m)) }
+        throw new Error('unexpected ' + method)
+      },
+      async *events() {},
+    }
+    const connector = new SlackUserConnector({
+      installation: { teamId: 'T1', userId: 'UME', scopes: [...slackReadScopes, slackWriteScope], userToken: 'xoxp-x', appToken: 'xapp-x' },
+      config: { excludeConversations: [] }, api, owner: 'o', writeEnabled: true, now: () => now, current: () => true,
+    } as never)
+    const stream = 'ref:slack/T1/conversation/DPEER1' as Ref
+    const { owner: member, grantVersion: version } = await connector.me()
+    const window = (ms: number) => new Date(ms).toISOString()
+    const seen = (await connector.backfill(stream, window(now - 7_200_000), window(now))).items
+    const threaded = seen.find(row => row.thread)
+    assert.ok(threaded, '线程回复应当读得到')
+
+    const adapter = { id: 'slack.user', platform: 'slack', connectorId: 'slack', name: 'Slack', identity: 'owner',
+      capabilities: { history: true, realtime: true, send: true, media: false }, risk: { level: 'low', note: 'test' } }
+    const link = { adapter, connector, member, version, installation: 'i1', writable: true }
+    const clock = { now: () => new Date(now) }
+    const route = await new SourceDelivery(link as never, clock as never, new OutboundChannelRouter()).route(stream)
+    assert.equal(await route.confirmHead(threaded), true, '线程里的最新一条就是队尾')
+
+    roomRows = [root, later]
+    assert.equal(await route.confirmHead(threaded), false, '房间里又有更新的一条就不算队尾')
   })
 })
