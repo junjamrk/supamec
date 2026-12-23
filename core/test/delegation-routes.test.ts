@@ -183,6 +183,10 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
     return JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>
   }
   const mcpTools = async () => (await client.listTools()).tools.map(x => x.name)
+  const readResource = async (uri: string) => {
+    const res = await client.readResource({ uri })
+    return (res.contents as Array<{ text?: string }>)[0]?.text ?? JSON.stringify(res)
+  }
 
   const api = createApi(
     fx.store, [], new Capabilities([], new SystemClock(), fx.store, () => {}), new SystemClock(),
@@ -203,7 +207,7 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
     })
     return { status: res.status, body: await res.text() }
   }
-  return { ...fx, run, other, lead, helper, caller, privChild, privOther, idle, ownCwd, otherCwd, mcp, mcpTools, rest }
+  return { ...fx, run, other, lead, helper, caller, privChild, privOther, idle, ownCwd, otherCwd, mcp, mcpTools, readResource, rest }
 }
 
 type ProgramFixture = Awaited<ReturnType<typeof programFixture>>
@@ -225,6 +229,22 @@ const READ_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Program
   { name: 'REST resume on another run', run: fx => fx.rest(`harness/sessions/${fx.privOther.sessionId}/resume`, 'POST', {}) },
   { name: 'REST transcript of a private session', run: fx => fx.rest(`harness/sessions/${fx.privChild.sessionId}/transcript`) },
   { name: 'REST board of another run', run: fx => fx.rest(`harness/runs/${fx.other.runId}/board`) },
+  { name: 'engine steer on its own private child', run: fx => fx.mcp('steer', { sessionId: fx.privChild.sessionId, message: 'hello' }) },
+  { name: 'engine interrupt on its own private child', run: fx => fx.mcp('interrupt', { sessionId: fx.privChild.sessionId, reason: 'stop' }) },
+  { name: 'harness_control switch_model on its own private child', run: fx => fx.mcp('harness_control', { action: 'switch_model', sessionId: fx.privChild.sessionId, targetModel: 'internal/other' }) },
+  { name: 'the MCP resource of its own run', says: false, run: fx => fx.readResource(`harness://runs/${fx.run.runId}`) },
+  {
+    name: 'REST approvals of its own run',
+    says: false,
+    run: async (fx) => {
+      fx.store.harness.approvals.create({
+        approvalId: 'appr_private_draft', runId: fx.run.runId, sessionId: fx.privChild.sessionId, owner,
+        toolName: 'create_draft', title: 'Send', args: { text: SECRET_TEXT }, reason: 'ask', source: 'loop',
+        createdAt: Date.now(),
+      })
+      return fx.rest(`harness/approvals?runId=${fx.run.runId}`)
+    },
+  },
 ]
 
 describe('What a connected program may read', () => {

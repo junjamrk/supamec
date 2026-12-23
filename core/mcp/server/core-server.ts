@@ -23,6 +23,7 @@ import {
 import { SystemClock, type Clock } from '../../clock.ts'
 import type { Ref } from '../../domain.ts'
 import type { HarnessEngine } from '../../harness/engine.ts'
+import { delegationActor, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
 import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../../knowledge/trust.ts'
@@ -431,7 +432,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       if (!run || run.owner !== context.owner || (context.runId && context.runId !== runId)) {
         throw new McpError(ErrorCode.InvalidRequest, `Harness run not found: ${runId}`)
       }
-      const sessions = harnessStore.listSessions({ runId: run.runId })
+      const reader = delegationActor(binding ? harnessStore.getSession(binding.sessionId) : null)
+      const sessions = harnessStore.listSessions({ runId: run.runId }).map(s => sessionReplyView(reader, s))
       const tasks = harnessStore.listTasks(run.runId)
       const boardMessages = harnessStore.readBoardMessages(run.runId, { limit: 50 }).filter(m => {
         const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
