@@ -130,8 +130,8 @@ export async function taskCanvas(store:Store,ledger:PersonalLedger,owner:string,
     new TaskLines(store.rawDb,owner).edit(action,state.version,new Set(state.cards.map(c=>c.id)),now.getTime(),{
       ...(parent ? {schedule:parent.scheduledAt??parent.dueAt} : {}),
       verified:!view.verificationIncomplete,
-      // 真的离开账本或已经交回去的才算走了；只是这一次读不到、被忽略或被隐藏的仍在候选里。
-      released:other=>!store.responsibilities.candidates(owner,'',other).length,
+      // 真的离开账本、已经交回去或本人自己忽略的才算走了；只是这一次读不到或被隐藏的仍在候选里。
+      released:other=>view.ignored.some(item=>item.id===other) || !store.responsibilities.candidates(owner,'',other).length,
     })
     if(gating)cancelBlocked(store,owner,now.getTime())
     return project()

@@ -32,13 +32,17 @@ function board(t: TestContext, titles: Record<string, string>) {
   }
   // 来源读不到时账本照样留着这条记录，只是这一次看不见，并报告核实不全。
   const unreadable = new Set<string>()
+  const ignored = new Set<string>()
   let incomplete = false
   const ledger = {
     async read(target: string, _now: Date, id?: string, since?: number) {
       const rows = store.responsibilities.candidates(target, new Date(since ?? 0).toISOString(), id)
         .filter(row => !unreadable.has(row.id))
-        .map(row => ({ ...(row.data as object), project: row.project }))
-      return id ? { detail: rows[0] } : { groups: { pending_me: rows }, verificationIncomplete: incomplete }
+        .map(row => ({ ...(row.data as object), id: row.id, project: row.project }))
+      return id ? { detail: rows[0] } : {
+        groups: { pending_me: rows.filter(row => !ignored.has(row.id)) },
+        ignored: rows.filter(row => ignored.has(row.id)), verificationIncomplete: incomplete,
+      }
     },
   } as unknown as Parameters<typeof taskCanvas>[1]
   store.context.services.taskLedger = () => ledger
@@ -56,7 +60,8 @@ function board(t: TestContext, titles: Record<string, string>) {
     unreadable.add(id)
     incomplete = verification === 'incomplete'
   }
-  return { store, view, act, prune, release, finish, hide }
+  const ignore = (id: string) => { ignored.add(id) }
+  return { store, view, act, prune, release, finish, hide, ignore }
 }
 
 describe('任务画布的等待线', () => {
@@ -151,6 +156,18 @@ describe('任务画布的等待线', () => {
     await assert.rejects(prune(second), (error: CanvasConflict) => error.status === 409 && !error.message.includes(first))
     assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [first])
     assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
+  })
+
+  it('本人自己忽略了前件时，可以清掉它挡着的线', async t => {
+    const [first, second] = [idOf('A'), idOf('B')]
+    const { store, view, act, prune, ignore } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
+    await act('link', first, second)
+    ignore(first)
+    assert.equal((await view()).cards.find(card => card.id === second)?.readiness, 'waiting', '忽略本身不放行后件')
+    const cleared = await prune(second)
+    assert.equal(cleared.cards.find(card => card.id === second)?.readiness, 'ready')
+    assert.ok(!JSON.stringify(cleared).includes(first))
+    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
   })
 
   it('清理只动挡着这张卡的线，它自己作为前件的那条留给后件', async t => {
