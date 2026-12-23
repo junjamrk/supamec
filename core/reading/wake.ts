@@ -18,8 +18,10 @@ export function watchInstruction(db: DatabaseSync, owner: string, text: string) 
   }
   const match = /^(?:请)?(?:帮我|替我)?(不再盯|别再盯|取消关注|盯住|盯一下|盯着|留意|盯)\s*[「“"]?([^\n。！？!?]{1,80}?)[」”"]?[。！!]?$/u.exec(text)
   if (!match) return
-  const term = clean(match[2]!)
-  if (!term || detectL4OrSecretLeak(term).leaked) return '没有设置关注词。请使用不含敏感内容的名称。'
+  // 存的是要比对的名字。“一下”“的事”这类填充词留着就再也对不上任何消息。
+  const term = clean(match[2]!).replace(/^(?:一下|一点|点|着|下|住)+/u, '').replace(/(?:的)?(?:事情|事|消息|进展|情况|动态)+$/u, '')
+  if (term.length < 2) return '没有设置关注词。请说清楚要盯的名字。'
+  if (detectL4OrSecretLeak(term).leaked) return '没有设置关注词。请使用不含敏感内容的名称。'
   if (['不再盯','别再盯','取消关注'].includes(match[1]!)) {
     db.prepare('DELETE FROM reading_watches WHERE owner=? AND term=?').run(owner, term)
     return '不再留意「' + term + '」。'
@@ -30,7 +32,7 @@ export function watchInstruction(db: DatabaseSync, owner: string, text: string) 
 
 type Arrival = {
   owner: string; stream: string; session?: string; text: string; at: string; now: number; timeZone?: string
-  own: boolean; direct: boolean; mentions: readonly string[]; account: Ref; replyToOwner: boolean
+  own: boolean; direct: boolean; mentions: readonly string[]; account: Ref; author?: Ref; replyToOwner: boolean
 }
 
 export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'clue' | undefined) {
@@ -41,8 +43,10 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
   // 只认本人单独指定的整群关注，默认继承的群策略不能让所有群都送判。
   if (db.prepare("SELECT 1 FROM ambient_policies WHERE owner=? AND stream=? AND group_policy='every_message'")
       .get(row.owner,row.stream)) return 'watch'
-  if (db.prepare('SELECT 1 FROM reading_watches WHERE owner=? AND instr(?,term)>0 LIMIT 1')
-      .get(row.owner, clean(row.text))) return 'watch'
+  // 盯一个人时，这个人自己发的消息也要算，所以名字和正文一起比对。
+  const watched = db.prepare('SELECT 1 FROM reading_watches WHERE owner=? AND instr(?,term)>0 LIMIT 1')
+  const author = row.author && store.participantName(row.author)
+  if (watched.get(row.owner, clean(row.text)) || (author && watched.get(row.owner, clean(author)))) return 'watch'
   // 「十分钟后到」只是行程。群里要先说出期限，才值得立刻送判。
   if (/(?:截止|到期|到点|之前|以内|(?:分钟|小时)(?:以?内|前)|午前|点前|[0-9]\s*前|due\b|deadline|within|\bby\b)/iu.test(row.text)) {
     const { dueAt } = parseGroundedDeadline(row.at, row.text, null, row.timeZone)

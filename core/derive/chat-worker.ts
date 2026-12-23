@@ -385,7 +385,7 @@ export class ChatWorker {
         entry.thread && this.store.chats.ownThread(l.key,version,entry.thread,entry.at))
       const reason=live && !l.client.projectPerception ? wakeReason(this.store,{
         ...l.scope,account:owner,own:entry.own,mentions:entry.mentions,text:entry.text,at:entry.at,now:received,
-        direct:!!l.scope.direct,replyToOwner:reply,
+        author:entry.author,direct:!!l.scope.direct,replyToOwner:reply,
       },()=>this.views.openAt(l,version,entry)) : undefined
       const direct=!row.isSelf && (!!l.scope.direct || entry.mentions.includes(owner))
       if(row.isSelf || reason==='briefing')this.store.chats.finish(l.key,version,[row.id])

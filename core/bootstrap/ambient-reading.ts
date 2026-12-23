@@ -95,7 +95,7 @@ export function wireAmbientReading(input: {
           const parent = event.replyTo && store.archive.forProjection(event.replyTo, account)
           return wakeReason(store, { owner:first.owner, stream:stream.data, session, account:member.data,
             own:false, direct:room?.kind==='dm', replyToOwner:!!parent?.isSelf && parent.stream===stream.data,
-            text:m.text, mentions:m.mentions, at:event.occurredAt, now:clock.now().getTime() }) !== 'briefing'
+            author:event.author, text:m.text, mentions:m.mentions, at:event.occurredAt, now:clock.now().getTime() }) !== 'briefing'
         })
         if (muted() || !active.length) return { engage:false, reason:'muted', triggerEventId:null }
         const permitsStage = () => canJudge(first.owner, session)
