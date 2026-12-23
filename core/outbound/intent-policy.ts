@@ -254,7 +254,7 @@ const REQUEST_SHAPE = /^\s*need\s+|\b(?:can|could|would|will)\s+you\b|(?:你|您
 /** 话里牵涉本人这边的人。 */
 const OWNER_PARTY = /你|您|咱|我们|一起|\b(?:you|your|yours|we|us|our)\b/iu
 /** 在问本人能不能、愿不愿意、同不同意。"链接还能打开吗"里的"能"说的是东西，不算。 */
-const OWNER_CONSENT = /(?:^|[，。！？?!,、;；\s])(?:能|可以|能否|可否|方便|要不要|要不|愿意|同意|批准|接受)|(?:能|可以|可否|能否|方便)[^。？！?!]{0,6}(?:帮|给|发|交|来|去|做|改|签|接|参加|主持|负责|安排|过来|出席|确认|批准|告诉)|(?:可以|行|成|能|接受|批|同意|没问题|没意见|ok|okay)[吗嘛吧][\s。!！?？]*$|[行好]不[行好]?|\b(?:can|could|would|will|shall|may)\s+(?:you|we|i)\b|\bmind\b|\bok(?:ay)?\s*(?:[?？]|\s(?:to|if|with|for)\b)|\bfine\s*[?？]|\bacceptable\b|\bworks?\s+for\s+you\b|\b(?:does|would|will)\s+\w+\s+work\b|\bsuits?\s+(?:you|me)\b|\bwant\s+to\b|\b(?:up|in)\s+for\b/iu
+const OWNER_CONSENT = /能不能|可不可以|要不要|愿不愿意|(?:^|[，。！？?!,、;；\s])(?:能|可以|能否|可否|方便|要不要|要不|愿意|同意|批准|接受)|(?:能|可以|可否|能否|方便)[^。？！?!]{0,6}(?:帮|给|发|交|来|去|做|改|签|接|参加|主持|负责|安排|过来|出席|确认|批准|告诉)|(?:可以|行|成|能|接受|批|同意|没问题|没意见|ok|okay)[吗嘛吧][\s。!！?？]*$|[行好]不[行好]?|\b(?:can|could|would|will|shall|may)\s+(?:you|we|i)\b|\bmind\b|\bok(?:ay)?\s*(?:[?？]|\s(?:to|if|with|for)\b)|\bfine\s*[?？]|\bacceptable\b|\bworks?\s+for\s+you\b|\b(?:does|would|will)\s+\w+\s+work\b|\bsuits?\s+(?:you|me)\b|\bwant\s+to\b|\b(?:up|in)\s+for\b/iu
 /** 在定一个安排。 */
 const OWNER_PLAN = /就按|就这么|就这样|这么定|改成|改到|定在|约在|订在|按这[个版份套]/u
 /**
@@ -299,6 +299,12 @@ const REPLY_CONSENT_ACTION = new RegExp('(?:可以|能|没问题|愿意|同意|�
 /** 让对方等一等，等的就是本人要做的那件事。 */
 const ASKS_TO_WAIT = /等我|稍等|等一下|等下|等会|\bgive\s+me\s+(?:a|an|another|\d+)\b|\bhold\s+on\b/iu
 const ENGLISH_PROMISE = /\b(?:i|we)\s*(?:['’]ll|\s+will|\s+can|\s+shall|\s+am\s+going\s+to)\b|\bwill\s+(?:do|send|check|sign|reply|come|join|get|take|look|fix|share|call|ping|handle|review|update|attend|be\s+there)\b|\blet\s+me\b|\b(?:sending|doing|checking|signing|coming|joining|fixing|getting)\b[^.?!]{0,24}\b(?:later|tonight|tomorrow|soon)\b|\bon\s+it\b/iu
+/** 省了主语、以 will 起头的英文小句，说的是本人：“still running, will drop it in the channel”。 */
+const ENGLISH_BARE_WILL = /^\s*(?:and\s+|so\s+|but\s+)?will\s+(?!be\b)[a-z]+/iu
+/** 时刻加上做完做好，就是给了期限：“今天测完”“周三前写好”。 */
+const DUE_RESULT = /[\p{Script=Han}](?:完|好|出来)\s*$/u
+/** 对方要的是一句话，不是一件事：“请说一下……”“告诉我……”。把那句话说出来就答完了。 */
+const ASKS_TO_BE_TOLD = /告诉我|告知|请说|说(?:一)?下|讲(?:一)?下|\btell\s+(?:me|us)\b|\blet\s+(?:me|us)\s+know\b/iu
 /** 这一小句说的是已经做完的事。 */
 const DONE_CLAUSE = /^[\s"'“”‘’(（【]*(?:已|刚)|[了过][。!！~\s]*$|昨|前天|上周|上个?月|刚才|之前|早上|早些|\b(?:yesterday|already|last\s+\w+|this\s+morning)\b/iu
 
@@ -342,10 +348,10 @@ function firstClause(reply: string): string {
  */
 function promisesLater(reply: string): boolean {
   for (const clause of reply.split(/[，,。.!！?？、；;：:\n…—]/u)) {
-    if (ENGLISH_PROMISE.test(clause) || ASKS_TO_WAIT.test(clause)) return true
+    if (ENGLISH_PROMISE.test(clause) || ENGLISH_BARE_WILL.test(clause) || ASKS_TO_WAIT.test(clause)) return true
     if (DONE_CLAUSE.test(clause)) continue
     if (TO_PEER.test(clause) || OWNER_DOES.test(clause) || REPLY_CONSENT_ACTION.test(clause)) return true
-    if (LATER_TIME.test(clause) && LATER_ACTION.test(clause)) return true
+    if (LATER_TIME.test(clause) && (LATER_ACTION.test(clause) || DUE_RESULT.test(clause))) return true
   }
   return false
 }
@@ -353,12 +359,14 @@ function promisesLater(reply: string): boolean {
 /** 第一小句说的是一件已经做完的事（已/了/过，且不指向往后的时间）：在报事实，不是在答应。 */
 function reportsDone(reply: string): boolean {
   const first = firstClause(reply)
+  // “我们接了”“我去了”答的是接不接、去不去，这个“了”是应下来，不是做完了。
+  if (/^(?:我|咱们?|我们)[^已刚过完好]{1,3}了\s*$/u.test(first)) return false
   return /[已了过]/u.test(first) && !AHEAD_TIME.test(first)
 }
 
 /**
  * 答应一句问话或请求，默认就是承诺，无论起草程序把这条回复标成什么，也无论用的是哪个词。
- * 只有来信问的是事实，或者回复的第一小句长到是在陈述信息，才放行。看不准就先问。
+ * 只有来信问的是事实、要的只是一句话，或者回复在反问对方，才放行。看不准就先问。
  */
 function acceptsRequest(request: string, reply: string): boolean {
   // 回复里许下的事，对方问的是什么都一样算数：问进度而答"晚点发你"，许的仍是一件没做的事。
@@ -368,9 +376,12 @@ function acceptsRequest(request: string, reply: string): boolean {
   if (!asksOwner(asked) || aboutFact(asked)) return false
   // 问的是本人什么时候办，报一个往后的时刻就是许下了期限。
   if (TIMING_QUESTION.test(asked) && LATER_TIME.test(answer)) return true
-  if (!shortFirstClause(answer) || reportsDone(answer)) return false
+  if (reportsDone(answer)) return false
+  const short = shortFirstClause(answer)
   // 问的是哪个、几页、怎么弄，短答只是把信息给出去；问本人何时做、花多少仍要先问。
-  return !WH_QUESTION.test(asked) || WH_OWNER_COST.test(asked)
+  if (WH_QUESTION.test(asked) || WH_OWNER_COST.test(asked)) return short && WH_OWNER_COST.test(asked)
+  // 对方要本人点头或动手，答话再长也先问。只有把对方要的那句话说出来，或者反过来问对方，才不算应下。
+  return short || !(ASKS_TO_BE_TOLD.test(asked) || /[?？]\s*$/u.test(answer))
 }
 
 const MENTION_ALL_PATTERN = /(?:@(?:all\b|channel\b|here\b|everyone\b|所有人|全体成员)|<!(?:channel|here|everyone)>)/iu
