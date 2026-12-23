@@ -457,7 +457,7 @@ function acceptsRequest(request: string, reply: string): boolean {
   const nods = NOD.test(first) || (/^\s*[^\s了过没不]{1,2}吧?\s*$/u.test(first) && /\p{Script=Han}/u.test(first) && asked.includes(first.trim()[0]!))
   // 对方不是在问。除非只是在说自己的事，否则点头就是答应；别的短答是在接话。
   if (!asksOwner(asked)) return (nods || VOLUNTEERS.test(first)) && !justNews(asked)
-  if (nods && (ASKS_TO_DECIDE.test(asked) || (AHEAD_TIME.test(asked) && /能|可以|会/u.test(asked) && !COMPLETED.test(asked)))) return true
+  if (nods && (ASKS_TO_DECIDE.test(asked) || (AHEAD_TIME.test(asked) && /能|可以|会(?!议)/u.test(asked) && !COMPLETED.test(asked) && !IS_IT_SO.test(asked)))) return true
   if (aboutFact(asked)) return false
   // 问的是本人什么时候办，报一个往后的时刻就是许下了期限。
   if (TIMING_QUESTION.test(asked) && LATER_TIME.test(answer)) return true
