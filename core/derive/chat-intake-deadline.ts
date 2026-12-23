@@ -120,17 +120,25 @@ function rescheduledDeadline(atMs: number, text: string, claimedIso: string | nu
   const tail = pieces.at(-1)!
   const offset = relativeOffset(tail)
   if (offset !== undefined) return { dueAt: new Date(atMs + offset).toISOString(), basis: 'relative' as DeadlineBasis }
+  const head = pieces.slice(0, -1).join('')
+  const base = getZonedParts(new Date(atMs), timeZone)
   const clock = /(?<![\d:：])([012]?\d|[一二两三四五六七八九]?十[一二]?|[一二两三四五六七八九])(?:[:：]([0-5]\d)|点(半|[0-5]?\d)?分?)/u.exec(tail)
-  if (!clock) return { dueAt: null }
+  if (!clock) {
+    // 只报了日子就按这里的下班前惯例算，不能把原来的期限留着不动。
+    // 但句子里若已提到原定的日子或时刻，说的是“同一时间换一天”，原时刻无从得知，只能留空。
+    if (clauseDay(head, base) || /[\d一二两三四五六七八九十]\s*[点時时]/u.test(head)) return { dueAt: null }
+    const plain = parseGroundedDeadline(new Date(atMs).toISOString(), tail, null, timeZone)
+    const dueMs = plain.dueAt ? Date.parse(plain.dueAt) : Number.NaN
+    return dueMs > atMs && dueMs <= atMs + MAX_FUTURE_MS ? plain : { dueAt: null }
+  }
   let hour = numeral(clock[1]!)
-  if (!(hour >= 0 && hour < 24)) return { dueAt: null }
   const minute = clock[3] === '半' ? 30 : Number(clock[2] ?? clock[3] ?? 0)
-  const period = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail) ? 'pm'
-    : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
+  const evening = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail)
+  const period = evening ? 'pm' : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
   if (period === 'pm' && hour < 12) hour += 12
   else if (!period && hour <= 6) hour += 12
-  const base = getZonedParts(new Date(atMs), timeZone)
-  const day = clauseDay(tail, base) ?? clauseDay(pieces.slice(0, -1).join(''), base) ?? base
+  if (!(hour >= 0 && hour < 24)) return { dueAt: null }
+  const day = clauseDay(tail, base) ?? clauseDay(head, base) ?? base
   const basis: DeadlineBasis = /\d{1,2}月\d{1,2}[日号]|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/u.test(tail) ? 'explicit' : 'relative'
   for (const candidate of period || hour >= 12 ? [hour] : [hour, hour + 12]) {
     const dueAt = zonedWallClockToIso(day.year, day.month, day.day, candidate, minute, timeZone)
