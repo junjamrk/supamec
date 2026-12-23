@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
+import { ProgramDirectory } from '../runtime/programs.ts'
 import { installProgram, managedCommand } from '../runtime/programs/install.ts'
 
 const darwin = process.platform === 'darwin'
@@ -49,6 +51,19 @@ async function installed(state: string, id: 'codex' | 'pi', script: (path: strin
 }
 
 describe('本机程序目录', () => {
+  it('只装在产品目录里的程序，登录命令可以直接运行', { skip: !darwin }, async t => {
+    const { state, script } = isolated(t)
+    await installed(state, 'codex', script)
+    const directory = new ProgramDirectory({ stateDir: state, isolated: true, bundled: false, reconcile() {} })
+    await directory.refresh()
+    const status = directory.list().find(program => program.id === 'codex')
+    assert.equal(status?.state, 'signed_out')
+    const command = status.action?.command
+    assert.ok(command)
+    const run = spawnSync('/bin/sh', ['-c', command], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' })
+    assert.equal(run.status, 7, '登录命令没有运行起来：' + command + ' · ' + run.stderr)
+  })
+
   it('Node 换了位置后重装会重写启动文件，而不是拒绝覆盖', { skip: !darwin }, async t => {
     const { root, state, script } = isolated(t)
     const dest = await installed(state, 'pi', script)

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { AcpAgentConfig, AcpRuntimeAdapterOptions } from './acp-adapter.ts'
 import { programTable, type ProgramEntry, type ProgramReader } from './programs/catalog.ts'
-import { installProgram, type Installable } from './programs/install.ts'
+import { installProgram, quoted, type Installable } from './programs/install.ts'
 import { spawnWithProtectedSettings } from './programs/launch.ts'
 import { spawnReadOnlyPi } from './programs/pi.ts'
 import { searchPath, type SearchPath } from './programs/probe.ts'
@@ -73,9 +73,12 @@ async function discover(entry: ProgramEntry, path: SearchPath, installed?: strin
   }
   const keyReader = version
     ? { ...entry.oneShot, command, searchPath: path.agentEnv.PATH } : undefined
+  // 产品目录不进 PATH。装在里面的程序要给完整路径，否则终端只会回答找不到命令。
+  const loginCommand = command === path.managed(entry.detect[0])
+    ? [quoted(command), ...entry.loginCommand.split(' ').slice(1)].join(' ') : entry.loginCommand
   if (login === 'signed_out') return {
     keyReader,
-    status: { ...found, state: 'signed_out', action: { kind: 'login', command: entry.loginCommand } },
+    status: { ...found, state: 'signed_out', action: { kind: 'login', command: loginCommand } },
   }
   // Reading uses the CLI directly. A missing ACP adapter affects assistants only.
   const adapter = path.find([entry.acp.command], entry.acp.command)

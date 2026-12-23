@@ -113,7 +113,7 @@ async function antigravity(cwd: string, cache: string, offline: boolean) {
   await rm(archive)
 }
 
-function quoted(text: string) {
+export function quoted(text: string) {
   return "'" + text.replaceAll("'", "'\\''") + "'"
 }
 
