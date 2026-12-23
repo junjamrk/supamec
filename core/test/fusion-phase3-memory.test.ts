@@ -26,7 +26,6 @@ function percentile(sorted: readonly number[], p: number): number {
 describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P95 <= 15ms', () => {
   it('1. integrates CsrPprGraph over MemFS kb_links, people, and situation_edges (excluding candidate_weak & tombstones) with dirty invalidation and < 2ms convergence', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'p3-csrppr-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
 
@@ -37,6 +36,8 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       nowMs: () => nowMs,
     })
     t.after(() => router.dualBrain.close())
+    // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
     await router.init(OWNER)
 
     // Write linked MemFS pages
@@ -215,7 +216,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
 
   it('2. supports 256-dim bilingual projection fallback and optional NLEmbedding reranker (no-op on Linux/unavailable & fast_path)', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'p3-nl-fallback-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
 
@@ -259,6 +259,8 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       nlEmbeddingReranker: mockNlReranker,
     })
     t.after(() => router.dualBrain.close())
+    // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
     await router.init(OWNER)
 
     // Verify kb_vectors never exists
@@ -333,7 +335,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
 
   it('3. enforces 3-tier claim formatting: active-only primary truth + 1-line [历史演进] footnote and [CONFLICTING_CLAIMS] side-by-side', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'p3-claims-fmt-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
 
@@ -343,6 +344,8 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       nowMs: () => Date.parse('2026-12-09T00:00:00.000Z'),
     })
     t.after(() => router.dualBrain.close())
+    // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
     await router.init(OWNER)
 
     // Tier 1: Supersede single-cardinality claim
@@ -435,7 +438,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
 
   it('4. fast_path benchmark: N=20 warmup + N=100 queries achieves P95 <= 15ms, llmCallCount === 0, and PPR < 2ms', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'p3-fastpath-bench-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
 
@@ -467,6 +469,8 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       },
     })
     t.after(() => router.dualBrain.close())
+    // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
     await router.init(OWNER)
 
     // Seed realistic 24-page dual-brain KB + people + claims + situation_edges
