@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 
 const dir = mkdtempSync(join(tmpdir(), 'live-motion-'))
 const output = join(dir, 'frame.bmp')
-try {
+function checkMotion() {
   for (const series of process.argv.slice(2)) {
     const boxes = JSON.parse(readFileSync(join(series, 'boxes.json'), 'utf8'))
     const hashes = new Set()
@@ -29,6 +29,10 @@ try {
     console.log(JSON.stringify({ series, center, hashes: [...hashes] }))
     assert(hashes.size >= 3, 'Fewer than three distinct frames inside a stationary icon')
   }
+}
+
+try {
+  checkMotion()
 } finally {
   rmSync(dir, { recursive: true })
 }

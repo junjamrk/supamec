@@ -296,23 +296,25 @@ export const getLatestDigest = defineRoute({
   }),
 })
 
+const packsPath = '/api/packs'
+
 export const listPacks = defineRoute({
-  method: 'GET', path: '/api/packs', summary: 'Active scenario packs, and every pack that could be enabled.',
+  method: 'GET', path: packsPath, summary: 'Active scenario packs, and every pack that could be enabled.',
   response: z.object({ items: z.array(scenarioPackSummarySchema), available: z.array(scenarioPackSummarySchema) }),
 })
 
 export const enablePack = defineRoute({
-  method: 'POST', path: '/api/packs/{packId}/enable', summary: 'Enables a scenario pack. Responds 202 when Core must restart.',
+  method: 'POST', path: `${packsPath}/{packId}/enable`, summary: 'Enables a scenario pack. Responds 202 when Core must restart.',
   response: scenarioPackChangeSchema,
 })
 
 export const disablePack = defineRoute({
-  method: 'POST', path: '/api/packs/{packId}/disable', summary: 'Disables an active scenario pack. Responds 202 when Core must restart.',
+  method: 'POST', path: `${packsPath}/{packId}/disable`, summary: 'Disables an active scenario pack. Responds 202 when Core must restart.',
   response: scenarioPackChangeSchema,
 })
 
 export const reloadPack = defineRoute({
-  method: 'POST', path: '/api/packs/{packId}/reload', summary: 'Reloads a scenario pack. Responds 202 when Core must restart.',
+  method: 'POST', path: `${packsPath}/{packId}/reload`, summary: 'Reloads a scenario pack. Responds 202 when Core must restart.',
   response: scenarioPackChangeSchema,
 })
 

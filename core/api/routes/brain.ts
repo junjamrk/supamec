@@ -1,21 +1,84 @@
+import type { UnavailableReason } from '../../reading/models.ts'
+import { refSchema } from '../../domain.ts'
+import type { SessionRecord } from '../../sessions/model.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { decodeSource } from '../../knowledge/document-source.ts'
 import { answerFromDocuments } from '../../knowledge/document-answer.ts'
-import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
-import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
+import { synthesizeDocuments } from '../../knowledge/document-synthesis.ts'
+import { containsSecret, DocumentConversionError } from '../../knowledge/ingest/document.ts'
+import { detectL4OrSecretLeak, MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import type { DocumentScope } from '../../knowledge/scope.ts'
 import { indexDocument, listDocuments, readExcerpt } from '../../knowledge/scoped-documents.ts'
 import { reply } from '../contract.ts'
-import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
+import { ApiError, readJson, resolveRequestProvenance, type ApiRouteContext } from '../context.ts'
 import {
   askDocuments, assistantNotes, importDocument, listBrainPages, readDocumentPart, removeAssistantNote, sessionDocuments,
 } from './brain.contract.ts'
 
 async function resolve(ctx: ApiRouteContext, scope: DocumentScope) {
   // Any assistant the owner has, enabled or not: a disabled assistant's notes stay listable and removable.
-  const found = scope.kind === 'session' ? (await sessionDirectory(ctx.deps, ctx.owner)).get(scope.sessionId)
+  const record = scope.kind === 'session' ? (await sessionDirectory(ctx.deps, ctx.owner)).get(scope.sessionId)?.record : undefined
+  const found = scope.kind === 'session' ? record
     : !scope.specId.startsWith('app.') && ctx.deps.harness?.store.getAgentSpec(scope.specId)?.owner === ctx.owner
   if (!found) throw new ApiError(404, 'Knowledge scope unavailable')
+  return record
+}
+
+function localOnly(ctx: ApiRouteContext, scope: DocumentScope, session?: SessionRecord) {
+  if (scope.kind === 'assistant') return true
+  const ids = [session?.specId, session?.foregroundSpecId]
+  for (const id of ids) {
+    if (!id) continue
+    const spec = ctx.deps.harness?.store.getAgentSpec(id)
+    if (spec?.owner !== ctx.owner || spec.maxSensitivity !== 'normal') return true
+  }
+  return session?.streams?.some(stream => {
+    const ref = refSchema.safeParse(stream)
+    return !ref.success || ctx.deps.streamSensitivity?.(ref.data) !== 'normal'
+  }) ?? false
+}
+
+async function ask(ctx: ApiRouteContext, scope: DocumentScope, query: string) {
+  const { auth, deps, owner, req, res } = ctx
+  const session = await resolve(ctx, scope)
+  const router = deps.memoryRouter!
+  const db = router.dualBrain.workAdapter.getDatabase()
+  const { readingModels: models, usage } = deps.store.context.services
+  const limit = 10
+  function fallback(reason: UnavailableReason) {
+    const answer = answerFromDocuments(query, router.searchDocuments(owner, scope, query, limit))
+    reply(res, askDocuments, answer, { 'X-Mec-Brain-Fallback': reason })
+  }
+  if (auth.owner !== owner || resolveRequestProvenance(req, auth).untrusted) return fallback('permission')
+  if (!models || usage?.owner !== owner) return fallback('no_reading_source')
+  const reader = models.describe()
+  if (!reader) return fallback('no_reading_source')
+  if (!reader.available) return fallback('provider_error')
+  if (usage.limits.configuration().settings.paused) return fallback('paused')
+  const restricted = localOnly(ctx, scope, session)
+  if ((restricted && !reader.local) || containsSecret(query) || detectL4OrSecretLeak(query).leaked) return fallback('privacy')
+  const excerpts = router.questionPassages(owner, scope, query, limit)
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  const stillAllowed = () => !res.destroyed && excerpts.every(part =>
+    readExcerpt(db, owner, scope, part.id, part.part, part.revision, 'reading')?.text === part.text)
+  const current = async () => {
+    const latest = await resolve(ctx, scope)
+    return localOnly(ctx, scope, latest) === restricted && models.describe()?.judge === reader.judge && stillAllowed()
+  }
+  res.once('close', abort)
+  try {
+    const result = await synthesizeDocuments(models, {
+      session: session?.id, origin: 'reading', use: 'reading', sensitivity: restricted ? 'l4' : 'normal',
+      signal: controller.signal, stillAllowed,
+    }, query, excerpts, current)
+    if (!await current()) return fallback('permission')
+    if (usage.limits.configuration().settings.paused) return fallback('paused')
+    if ('reason' in result) return fallback(result.reason)
+    reply(res, askDocuments, result)
+  } finally {
+    res.off('close', abort)
+  }
 }
 
 export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
@@ -96,9 +159,7 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
     const input = askDocuments.spec.body.safeParse(await readJson(req))
     if (!input.success) throw new ApiError(400, 'Invalid question')
     const { scope, query } = input.data
-    await resolve(ctx, scope)
-    const passages = router.searchDocuments(owner, scope, query, 10)
-    reply(res, askDocuments, answerFromDocuments(query, passages))
+    await ask(ctx, scope, query)
     return true
   }
   throw new ApiError(404, 'Unknown knowledge route')

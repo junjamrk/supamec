@@ -35,103 +35,110 @@ const installations = new SourceStore(store.rawDb, owner)
 const router = new OutboundChannelRouter()
 const events = [], arrivals = [], polls = [], writes = []
 const rows = []
-let offline = false, link = 'online', version = 'v1', saved = account, checks = 0, opens = 0
-let blockHistory, active, connectError, identityError, received
-function message(key) {
-  const row = {
-    id: 'ref:fixture/demo/message/' + key, kind: 'message.created', stream: room,
-    author: 'ref:fixture/demo/participant/other', authorKind: 'human', isSelf: false,
-    occurredAt: clock.now().toISOString(), content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: key }] }] },
-  }
-  rows.push(row)
-  return row.id
-}
-const adapter = {
-  id, connectorId: name, platform: name, name: 'Fixture', identity: 'owner',
-  capabilities: { history: true, realtime: false, send: true, media: false },
-  risk: { level: 'low', note: 'Offline only' },
-  setup: {
-    account: () => saved,
-    submit: async () => ({ state: 'connected', account }),
-    async disconnect() {},
-  },
-  connect() {
-    opens++
-    if (connectError) throw connectError
-    return {
-      archiveAccess: 'private', deliveryMode: 'poll', pollIntervalMs: 30_000, ownerDeliveryEnabled: true,
-      async me() {
-        if (identityError) throw identityError
-        return { owner: member, grantVersion: version }
-      },
-      async status() { checks++; return { link } },
-      async streams() {
-        polls.push(clock.now().getTime())
-        if (offline) throw Error('First poll offline')
-        return { items: [room], gaps: [] }
-      },
-      resolve: async ref => ref,
-      probe: async () => ({ live: 'poll', history: 'range', actions: { send: 'user' } }),
-      async backfill(_stream, from, to) {
-        await blockHistory?.()
-        return { items: rows.filter(row => row.occurredAt >= from && row.occurredAt <= to), gaps: [] }
-      },
-      async write(...args) { writes.push(args); return { state: 'confirmed' } },
-      async revoke() {},
+
+async function verifyReconnect() {
+  let offline = false, link = 'online', version = 'v1', saved = account, checks = 0, opens = 0
+  let blockHistory, active, connectError, identityError, received
+  function message(key) {
+    const row = {
+      id: 'ref:fixture/demo/message/' + key, kind: 'message.created', stream: room,
+      author: 'ref:fixture/demo/participant/other', authorKind: 'human', isSelf: false,
+      occurredAt: clock.now().toISOString(), content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: key }] }] },
     }
-  },
-}
-function start(adapters = [adapter]) {
-  const runtimeConnectors = {}
-  const sensorBus = new SensorBus({ clock })
-  const { createRunner } = createSourcesAndWorkspaceWatcher({
-    options: { clock }, ownerForKnowledge: owner, runtimeConnectors, store, sensorBus,
-    publish(event) {
-      events.push(event)
-      if (event.type === 'change.ingested') received?.resolve(event.data.id)
+    rows.push(row)
+    return row.id
+  }
+  const adapter = {
+    id, connectorId: name, platform: name, name: 'Fixture', identity: 'owner',
+    capabilities: { history: true, realtime: false, send: true, media: false },
+    risk: { level: 'low', note: 'Offline only' },
+    setup: {
+      account: () => saved,
+      submit: async () => ({ state: 'connected', account }),
+      async disconnect() {},
     },
-    processInboundChange: async (_source, _member, row, _at, _version, live) => arrivals.push([row.id, live]),
-  })
-  return new SourceService({
-    adapters, live: false, writeEnabled: true, owner, store: installations, clock, router, vault: {},
-    mount(source, connector, owner, grantVersion, changed) {
-      assert.equal(runtimeConnectors[source], undefined)
-      const { runner, resumeProjections } = createRunner(source, connector, { owner, grantVersion })
-      active = runner
-      runner.onConnectionChange = changed
-      runtimeConnectors[source] = connector
+    connect() {
+      opens++
+      if (connectError) throw connectError
       return {
-        start: () => runner.start(), ready: () => runner.connectionStatus().ready,
-        link: () => runner.connectionStatus().link, resumeProjections,
-        async stop() { await runner.stop(); delete runtimeConnectors[source] },
+        archiveAccess: 'private', deliveryMode: 'poll', pollIntervalMs: 30_000, ownerDeliveryEnabled: true,
+        async me() {
+          if (identityError) throw identityError
+          return { owner: member, grantVersion: version }
+        },
+        async status() { checks++; return { link } },
+        async streams() {
+          polls.push(clock.now().getTime())
+          if (offline) throw Error('First poll offline')
+          return { items: [room], gaps: [] }
+        },
+        resolve: async ref => ref,
+        probe: async () => ({ live: 'poll', history: 'range', actions: { send: 'user' } }),
+        async backfill(_stream, from, to) {
+          await blockHistory?.()
+          return { items: rows.filter(row => row.occurredAt >= from && row.occurredAt <= to), gaps: [] }
+        },
+        async write(...args) { writes.push(args); return { state: 'confirmed' } },
+        async revoke() {},
       }
     },
-    erase(source, member) { eraseSourceEvents(store.rawDb, source, { owner, member }); rows.length = 0 },
-  })
-}
+  }
+  function start(adapters = [adapter]) {
+    const runtimeConnectors = {}
+    const sensorBus = new SensorBus({ clock })
+    const { createRunner } = createSourcesAndWorkspaceWatcher({
+      options: { clock }, ownerForKnowledge: owner, runtimeConnectors, store, sensorBus,
+      publish(event) {
+        events.push(event)
+        if (event.type === 'change.ingested') received?.resolve(event.data.id)
+      },
+      processInboundChange: async (_source, _member, row, _at, _version, live) => arrivals.push([row.id, live]),
+    })
+    return new SourceService({
+      adapters, live: false, writeEnabled: true, owner, store: installations, clock, router, vault: {},
+      mount(source, connector, owner, grantVersion, changed) {
+        assert.equal(runtimeConnectors[source], undefined)
+        const { runner, resumeProjections } = createRunner(source, connector, { owner, grantVersion })
+        active = runner
+        runner.onConnectionChange = changed
+        runtimeConnectors[source] = connector
+        return {
+          start: () => runner.start(), ready: () => runner.connectionStatus().ready,
+          link: () => runner.connectionStatus().link, resumeProjections,
+          async stop() { await runner.stop(); delete runtimeConnectors[source] },
+        }
+      },
+      erase(source, member) { eraseSourceEvents(store.rawDb, source, { owner, member }); rows.length = 0 },
+    })
+  }
 
-const intent = { target: room, op: { kind: 'send', text: 'fixture' }, idempotencyKey: 'fixed' }
-let service = start()
-const listing = () => service.list().find(source => source.id === id)
-async function restart(adapters) {
-  await service.close()
-  service = start(adapters)
-  await service.restore()
-}
-async function unavailable() {
-  assert.notEqual(listing().phase, 'connected')
-  assert.equal(listing().writeEnabled, false)
-  assert.equal(service.canDeliver([name], member), false)
-  assert.equal(router.hasWriter(channel), false)
-  assert.equal(active.available(room, member, version, clock.now().toISOString()), false)
-  await assert.rejects(service.route([name], member, room), { status: 403 })
-}
-async function noRetry() {
-  const before = [opens, checks, polls.length]
-  await clock.advanceBy(900_000)
-  assert.deepEqual([opens, checks, polls.length], before)
-}
-try {
+  const intent = { target: room, op: { kind: 'send', text: 'fixture' }, idempotencyKey: 'fixed' }
+  let service = start()
+  const listing = () => service.list().find(source => source.id === id)
+  async function restart(adapters) {
+    await service.close()
+    service = start(adapters)
+    await service.restore()
+  }
+  async function unavailable() {
+    assert.notEqual(listing().phase, 'connected')
+    assert.equal(listing().writeEnabled, false)
+    assert.equal(service.canDeliver([name], member), false)
+    assert.equal(router.hasWriter(channel), false)
+    assert.equal(active.available(room, member, version, clock.now().toISOString()), false)
+    await assert.rejects(service.route([name], member, room), { status: 403 })
+  }
+  async function noRetry() {
+    const before = [opens, checks, polls.length]
+    await clock.advanceBy(900_000)
+    assert.deepEqual([opens, checks, polls.length], before)
+  }
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(async () => {
+    await service.close()
+    store.close()
+  })
+
   await service.install(id, {})
   assert.equal(listing().writeEnabled, true)
   const original = installations.get(id)
@@ -375,7 +382,6 @@ try {
   await unavailable()
   await noRetry()
   console.log('push arrival during startup: released once after ready; degraded -> online -> revoked')
-} finally {
-  await service.close()
-  store.close()
 }
+
+await verifyReconnect()

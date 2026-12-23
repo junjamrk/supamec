@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { changeSchema, plainText } from '../core/domain.ts'
+import { immutableSet } from '../core/sdk/collections.ts'
 import { migrate } from '../core/storage/migrate.ts'
 import { PERCEPTION_CORE_STANDALONE_CLAIMS_LOOPS_SQL } from '../core/storage/migrations/perception-schema.ts'
 import { MIGRATIONS } from '../core/storage/migrations/index.ts'
@@ -57,7 +58,7 @@ function seedFixture(db: DatabaseSync) {
 const retired = ['proactive_proposals', 'attention_posteriors', 'attention_deferred_proposals',
   'situation_claims', 'situation_loops', 'knowledge_claims', 'claim_sources'] as const
 /** Retired without a successor (062 dropped the attention proposal stack); only their absence is checked. */
-const discarded = new Set<string>(['proactive_proposals', 'attention_posteriors', 'attention_deferred_proposals'])
+const discarded = immutableSet<string>(['proactive_proposals', 'attention_posteriors', 'attention_deferred_proposals'])
 
 function snapshotLineage(db: DatabaseSync, counts: Map<string, number>) {
   return new Map(retired.map(table => [table, counts.has(table) && !discarded.has(table)

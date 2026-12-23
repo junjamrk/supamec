@@ -224,16 +224,20 @@ export class BoardAndWakeupsStore {
       .all().map(row => String(row.target_session_id))
   }
 
-  claimWakeupBatch(target: string): WakeupQueueItem[] {
+  claimWakeupBatch(target: string, include: (item: WakeupQueueItem) => boolean): WakeupQueueItem[] {
     return withSavepoint(this.db, () => {
       const saved = this.db.prepare('SELECT ids FROM wakeup_batches WHERE target=?').get(target)
       if (saved) {
         const rows = this.db.prepare(`SELECT * FROM wakeup_queue WHERE target_session_id=? AND delivered_at IS NULL
           AND id IN (SELECT value FROM json_each(?)) ORDER BY priority DESC, created_at, id`).all(target, String(saved.ids))
-        if (rows.length) return rows.map(row => this.mapWakeupQueueItem(row))
+        if (rows.length) {
+          // The batch was put together earlier; what the target is doing may have changed since.
+          const items = rows.map(row => this.mapWakeupQueueItem(row))
+          return items.every(include) ? items : []
+        }
         this.db.prepare('DELETE FROM wakeup_batches WHERE target=?').run(target)
       }
-      const items = this.listPendingWakeups(target)
+      const items = this.listPendingWakeups(target).filter(include)
       if (items.length) this.db.prepare('INSERT INTO wakeup_batches(target,ids) VALUES(?,?)')
         .run(target, JSON.stringify(items.map(item => item.id)))
       return items

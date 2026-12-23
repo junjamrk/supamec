@@ -802,6 +802,7 @@ test('R6 AgentSpecSyncService: 3-layer discovery, fs.watch + 300ms debounce (no 
       const layered = store.harness.getAgentSpec('spec-layered')!
       assert.equal(layered.name, 'Workspace Layered')
       assert.equal(layered.workspaceMode, 'worktree')
+      assert.equal(layered.workspacePermission, 'workspace_write')
       assert.equal(layered.effort, 'high')
       assert.deepEqual(layered.egress, { allowedDomains: ['api.example.com'], secrets: ['MY_API_KEY'] })
       assert.equal(layered.command, '/usr/local/bin/codex-custom')
@@ -851,7 +852,7 @@ test('R6 AgentSpecSyncService: 3-layer discovery, fs.watch + 300ms debounce (no 
       assert.equal(await engine.waitForSessionIdle(spRes.sessions[0]!.sessionId, 5_000), true)
       assert.equal(seenStartInput?.command, '/usr/local/bin/codex-custom')
       assert.deepEqual(seenStartInput?.args, ['--fast'])
-      assert.equal(seenStartInput?.workspacePermission, 'workspace_write')
+      assert.equal(seenStartInput?.workspacePermission, 'accept_edits')
       assert.deepEqual(seenStartInput?.egress, { allowedDomains: ['api.example.com'], secrets: ['MY_API_KEY'] })
 
       sync.close()

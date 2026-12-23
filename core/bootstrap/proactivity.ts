@@ -172,7 +172,7 @@ export function wireProactivitySubsystems(params: {
     nowMs: () => options.clock.now().getTime(),
     loops: store.openLoops,
   })
-  const perceptionJudge = new PerceptionJudge(store.rawDb)
+  const perceptionJudge = new PerceptionJudge(store.rawDb, () => options.clock.now().getTime())
   const ambientModel = config?.chatIntake ? config.chatIntake.model : config?.triageModel
   const { ambientEngagement, latestAmbientReplies } = wireAmbientReading({ store, ownerForKnowledge, refs, config, clock: options.clock })
 

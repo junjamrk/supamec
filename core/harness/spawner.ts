@@ -48,7 +48,10 @@ export class SessionSpawner {
     if (!run) {
       throw new HarnessPolicyError('not_found', 'I1', `Run not found: ${input.runId}`)
     }
-    const requestId = input.requestId?.trim() || undefined
+    const key = input.requestId?.trim() || undefined
+    const requestId = key && input.parentSessionId && (input.source ?? 'agent') === 'agent'
+      ? JSON.stringify([input.parentSessionId, input.agentSpecId, key])
+      : key
     if (requestId) {
       const inflightKey = `${run.owner}\0harness_spawn\0${requestId}`
       const active = this.core.inflightSpawns.get(inflightKey)

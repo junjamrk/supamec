@@ -1,16 +1,21 @@
+import { limitNotice, tighterLimit } from '../turn-limits.ts'
 import { createAcpMcpMountConfig } from '../../mcp/server.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
-import { signSessionToken } from '../../security/session-token.ts'
+import { isAcpAdapterId } from '../../runtime/types.ts'
+import { randomUUID } from 'node:crypto'
+import { DEFAULT_SESSION_TOKEN_TTL_SECONDS, signSessionToken } from '../../security/session-token.ts'
 import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
 import { isChiefSpec } from '../chief-spec.ts'
-import { extractCanonicalRuntimeId, type AgentSpec, type HarnessRun, type HarnessSession } from '../schema.ts'
+import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../coding-evidence.ts'
 import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
 import { createAcpPermissionBridge } from './acp-permissions.ts'
-import { computeExternalAllowedTools, emitTrajectoryLearningSignal, isClosedSqliteError, recordRunningSessionFailure } from './shared.ts'
+import {
+  computeExternalAllowedTools, emitTrajectoryLearningSignal, enforcesTokenCap, isClosedSqliteError, recordRunningSessionFailure,
+} from './shared.ts'
 
 export async function startExternalAdapterHandle(
   core: HarnessCoreState,
@@ -20,20 +25,19 @@ export async function startExternalAdapterHandle(
     run: HarnessRun
     spec: AgentSpec | null
     adapter: RuntimeAdapter
-    canonicalRuntime: string
     prompt: string
     systemPrompt: string
     effectiveModel: string
     timeoutMs?: number
     skipCanaryProbe?: boolean
   },
-): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string; checkpoint?: TurnCheckpoint }> {
-  const { session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt, effectiveModel } = opts
+): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string; checkpoint?: TurnCheckpoint; revokeToken: () => void }> {
+  const { session, run, spec, adapter, prompt, systemPrompt, effectiveModel } = opts
   assertAgentWorkspace(core, session.cwd)
   if (session.worktreePath) assertAgentWorkspace(core, session.worktreePath)
   core.launchingSessions.add(session.sessionId)
   const sessionMaxSens: 'normal' | 'unknown' = session.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
-  const isAcp = canonicalRuntime === 'acp'
+  const isAcp = isAcpAdapterId(adapter.id)
   const permission = normalizeWorkspacePermission(session.desiredPermission ?? spec?.workspacePermission)
     ?? (session.sandboxTier === 'seatbelt_ro' ? 'read_only' : 'ask')
   const mcpUrl = isAcp ? core.coreMcpServerUrl : undefined
@@ -43,6 +47,11 @@ export async function startExternalAdapterHandle(
   const resolvedExternalTools = chief
     ? allowed.filter(name => !['read_skill', 'read_skill_reference', 'run_skill_script'].includes(name))
     : allowed
+  const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
+  // Every steer restarts the turn's time limit, so no limit bounds the token. It lasts a workday and
+  // the end of the execution revokes it, on every path the turn can end.
+  const tokenTtlSeconds = Math.max(DEFAULT_SESSION_TOKEN_TTL_SECONDS, 12 * 3_600)
+  const jti = randomUUID()
   const mintedToken = resolvedExternalTools.length > 0 && core.sessionTokenSecret
     ? signSessionToken(
         {
@@ -51,6 +60,8 @@ export async function startExternalAdapterHandle(
           owner: run.owner,
           maxSensitivity: sessionMaxSens,
           allowedTools: resolvedExternalTools,
+          ttlSeconds: tokenTtlSeconds,
+          jti,
           ...(spec?.egress?.allowedDomains && spec.egress.allowedDomains.length > 0
             ? { allowedDomains: spec.egress.allowedDomains }
             : {}),
@@ -61,6 +72,14 @@ export async function startExternalAdapterHandle(
         core.sessionTokenSecret,
       )
     : undefined
+  const revokeToken = () => {
+    if (!mintedToken || core.closed) return
+    try {
+      core.store.revokeSessionToken({ jti, sessionId: session.sessionId, runId: session.runId, ttlSeconds: tokenTtlSeconds })
+    } catch (error) {
+      if (!isClosedSqliteError(error)) throw error
+    }
+  }
   // Only a signed HTTP mount can bind tools to the active session and its memory policy.
   const mcpMount =
     mcpUrl && mintedToken
@@ -78,7 +97,6 @@ export async function startExternalAdapterHandle(
     ...(mintedToken ? { MEC_SESSION_TOKEN: mintedToken, MEC_MCP_SESSION_TOKEN: mintedToken } : {}),
   }
 
-  const specTimeoutMs = opts.timeoutMs ?? spec?.budget?.timeoutMs
   const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
   let handle: RuntimeSessionHandle
   let turnBaseSha: string | undefined
@@ -121,6 +139,7 @@ export async function startExternalAdapterHandle(
       ...(specTimeoutMs !== undefined ? { timeoutMs: specTimeoutMs } : {}),
     })
   } catch (error) {
+    revokeToken()
     if (checkpoint) await core.store.workspaceCheckpoints.complete(checkpoint)
     throw error
   } finally {
@@ -136,6 +155,7 @@ export async function startExternalAdapterHandle(
     !postStartSession ||
     postStartSession.state === 'stopped'
   ) {
+    revokeToken()
     try {
       await adapter.abort(handle, 'Session or run stopped during launch')
     } catch {
@@ -154,7 +174,7 @@ export async function startExternalAdapterHandle(
     )
   }
 
-  return { handle, postStartRun, checkpoint, ...(turnBaseSha ? { turnBaseSha } : {}) }
+  return { handle, postStartRun, checkpoint, revokeToken, ...(turnBaseSha ? { turnBaseSha } : {}) }
 }
 
 export function attachExternalRuntimeExecution(
@@ -174,6 +194,7 @@ export function attachExternalRuntimeExecution(
     nowMs: number
     turnBaseSha?: string
     checkpoint?: TurnCheckpoint
+    revokeToken: () => void
   },
 ): HarnessSession {
   const { session, run, spec, adapter, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
@@ -190,6 +211,10 @@ export function attachExternalRuntimeExecution(
   }
 
   core.runtimeHandles.set(session.sessionId, handle)
+  // Whether this turn carried on the program's own session. A program that cannot resume opens a new one.
+  const resumedNativeSession = Boolean(session.nativeSessionId?.trim())
+    && (handle.nativeSessionId ?? session.nativeSessionId) === session.nativeSessionId
+  const isAcp = isAcpAdapterId(adapter.id)
   const running = core.store.updateSession(
     session.sessionId,
     {
@@ -197,7 +222,7 @@ export function attachExternalRuntimeExecution(
       hasLiveExec: true,
       abortIntent: null,
       model: effectiveModel || handle.appliedModel || session.model,
-      appliedModel: handle.appliedModel ?? (extractCanonicalRuntimeId(session.runtimeId) === 'acp' ? null : effectiveModel || null),
+      appliedModel: handle.appliedModel ?? (isAcp ? null : effectiveModel || null),
       appliedEvidence: handle.appliedModel ? 'acp_session_config' : handle.appliedEvidence ?? 'runtime_start',
       pid: handle.pid ?? null,
       pgid: handle.pgid ?? null,
@@ -226,7 +251,6 @@ export function attachExternalRuntimeExecution(
   })
 
   const execPromise = (async () => {
-    const isAcp = extractCanonicalRuntimeId(session.runtimeId) === 'acp'
     // Chief ASK owns its transcript and strips the recalled history from the question.
     const persistChat = isAcp && !(spec && isChiefSpec(spec))
     let outputText = ''
@@ -373,7 +397,25 @@ export function attachExternalRuntimeExecution(
               : typeof extUsage?.totalTokens === 'number' && Number.isFinite(extUsage.totalTokens)
                 ? Math.max(0, Math.floor(extUsage.totalTokens))
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
-          const finalText = ev.text?.trim() || outputText.trim()
+          const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
+            && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
+          // A usage_update reports the cost of the native session. A program that resumes one reports
+          // the total so far, so only its growth belongs to this turn; one that opens a new session
+          // every turn reports this turn alone, and a count that fell back is a fresh one too.
+          const reportedCostUsd = contextUsage?.costUsd
+          const priorCostUsd = current.costUsd ?? 0
+          const costDelta = typeof reportedCostUsd !== 'number' || !Number.isFinite(reportedCostUsd)
+            ? 0
+            : resumedNativeSession && reportedCostUsd >= priorCostUsd
+              ? reportedCostUsd - priorCostUsd
+              : Math.max(0, reportedCostUsd)
+          const maxCostUsd = spec?.budget?.maxCostUsd
+          const overCost = maxCostUsd !== undefined && maxCostUsd > 0
+            && (current.costUsd ?? 0) + costDelta >= maxCostUsd
+          const stop = ev.stopReason === 'max_turn_requests' ? 'max_turns'
+            : overTokens ? 'max_tokens' : overCost ? 'budget_exceeded' : ev.stopReason
+          const notice = persistChat && stop ? limitNotice(stop, 1, overCost) : ''
+          const finalText = [ev.text?.trim() || outputText.trim(), notice].filter(Boolean).join('\n\n')
           core.store.runInTransaction(() => {
             if (persistChat && finalText) {
               core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: finalText }, evNow)
@@ -387,6 +429,7 @@ export function attachExternalRuntimeExecution(
                 outputTokens: extUsage?.outputTokens ?? 0,
                 totalTokens: rawTotalTokens,
                 turnsDelta: 1,
+                ...(costDelta > 0 ? { costUsd: costDelta } : {}),
               },
               evNow,
             )
@@ -403,7 +446,7 @@ export function attachExternalRuntimeExecution(
                   abortIntent: null,
                   model: pendingModel,
                   ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
-                  summary: finalText ? finalText.slice(0, 600) : current.summary,
+                  summary: finalText.slice(0, 600) || current.summary,
                   blockedReason: null,
                 },
                 evNow,
@@ -452,7 +495,7 @@ export function attachExternalRuntimeExecution(
               trustTag: 'agent_dreamed',
             })
           }
-          emitExtTrajectory('success', finalText || current.summary || '', turnEvidence)
+          emitExtTrajectory(notice ? 'stopped' : 'success', finalText || current.summary || '', turnEvidence)
           core.store.returnSessionUnusedBudget(session.sessionId, evNow)
           break
         } else if (ev.type === 'aborted') {
@@ -520,11 +563,16 @@ export function attachExternalRuntimeExecution(
           if (ev.fatal !== false) {
             terminalHandled = true
             core.flushDeltaBuffer(session.sessionId)
+            const notice = persistChat && ev.code === 'timeout' ? limitNotice('timeout', 1) : ''
+            const stopText = notice ? [outputText.trim(), notice].filter(Boolean).join('\n\n') : ''
             core.store.runInTransaction(() => {
               if (current.state !== 'stopped') {
+                if (stopText) core.store.appendTranscriptMessage(session.sessionId, {
+                  role: 'assistant', content: stopText,
+                }, evNow)
                 core.store.updateSession(
                   session.sessionId,
-                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400) },
+                  { state: 'blocked', hasLiveExec: false, abortIntent: null, blockedReason: ev.message.slice(0, 400), ...(stopText && { summary: stopText.slice(0, 600) }) },
                   evNow,
                 )
               }
@@ -565,6 +613,7 @@ export function attachExternalRuntimeExecution(
         recordRunningSessionFailure(core, mailbox, session.sessionId, msg)
       }
     } finally {
+      opts.revokeToken()
       core.flushDeltaBuffer(session.sessionId)
       core.runtimeHandles.delete(session.sessionId)
       if (!core.closed) {

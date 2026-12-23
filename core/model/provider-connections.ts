@@ -309,7 +309,7 @@ export class ProviderConnections {
     if (!ledger || !provider.models.includes(input.model)) throw new ConnectionError('model_unavailable', 409)
     await callProvider({
       provider, secret, model: input.model, ledger, context: { origin: 'owner', purpose: 'provider_test' },
-      ...compactPrompt(provider.wireApi, 'OK', 'Reply with OK.', 32),
+      ...compactPrompt(provider, input.model, { prompt: 'OK', instruction: 'Reply with OK.' }, 32),
       decode: value => compactText(provider.wireApi, value),
     })
     const reader = this.selection('reading')

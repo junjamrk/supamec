@@ -68,7 +68,7 @@ export const canonicalSseEventSchema = z.object({
 /** `HarnessEvent.kind` is an open string; this mirrors every kind the harness records. */
 const HARNESS_EVENT_KINDS = [
   'agent_spec.defined', 'approval.required', 'approval.resolved', 'board.posted', 'board.read',
-  'budget.resliced', 'budget.returned', 'budget.sliced', 'lcm.compacted', 'lcm.fork_anchor',
+  'budget.resliced', 'budget.returned', 'budget.sliced', 'chief.helper_choice', 'lcm.compacted', 'lcm.fork_anchor',
   'loop.finished', 'loop.launched', 'loop.resumed', 'loop.tool_end', 'loop.tool_interrupted', 'loop.tool_replayed', 'loop.tool_start',
   'outbound.dispatched', 'owner.notification', 'recovery.resumed_waiting', 'recovery.stopped', 'run.started', 'run.stopped',
   'runtime.aborted', 'runtime.completed', 'runtime.error', 'runtime.failed', 'runtime.interrupted', 'runtime.launched',

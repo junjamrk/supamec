@@ -447,6 +447,7 @@ extension ListModelUsageResponse {
     public var input: Int
     public var output: Int
     public var cached: Int
+    public var cacheHitRatio: Double?
     public var seq: Int
     public var id: String
     public var at: Int
@@ -459,7 +460,7 @@ extension ListModelUsageResponse {
     public var reserved: Int
     public var charged: Int
 
-    public init(origin: Origin, stage: Stage? = nil, lane: Lane? = nil, role: Role? = nil, source: String? = nil, sourceKind: SourceKind, provider: String, model: String, program: String? = nil, measurement: Measurement, input: Int, output: Int, cached: Int, seq: Int, id: String, at: Int, owner: String, day: String, outcome: Outcome, session: String? = nil, purpose: String, costUsd: Double? = nil, reserved: Int, charged: Int) {
+    public init(origin: Origin, stage: Stage? = nil, lane: Lane? = nil, role: Role? = nil, source: String? = nil, sourceKind: SourceKind, provider: String, model: String, program: String? = nil, measurement: Measurement, input: Int, output: Int, cached: Int, cacheHitRatio: Double? = nil, seq: Int, id: String, at: Int, owner: String, day: String, outcome: Outcome, session: String? = nil, purpose: String, costUsd: Double? = nil, reserved: Int, charged: Int) {
       self.origin = origin
       self.stage = stage
       self.lane = lane
@@ -473,6 +474,7 @@ extension ListModelUsageResponse {
       self.input = input
       self.output = output
       self.cached = cached
+      self.cacheHitRatio = cacheHitRatio
       self.seq = seq
       self.id = id
       self.at = at
@@ -500,6 +502,7 @@ extension ListModelUsageResponse {
       case input
       case output
       case cached
+      case cacheHitRatio
       case seq
       case id
       case at
@@ -528,6 +531,7 @@ extension ListModelUsageResponse {
       try container.encode(self.input, forKey: .input)
       try container.encode(self.output, forKey: .output)
       try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.cacheHitRatio, forKey: .cacheHitRatio)
       try container.encode(self.seq, forKey: .seq)
       try container.encode(self.id, forKey: .id)
       try container.encode(self.at, forKey: .at)

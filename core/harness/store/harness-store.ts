@@ -5,16 +5,18 @@ import { isProcessAlive } from '../../runtime/adapter.ts'
 import type {
   AgentSpec, BoardMessage, BoardMessageAck, DiffNote, DiffNoteStatus,
   DurableRequestRecord, DurableRequestScope, DurableRequestStatus, DurableToolCheckpoint, DurableToolStatus,
-  DurableTranscriptMessage, DurableTranscriptToolCall, HarnessEvent, HarnessRun, HarnessSession,
+  DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessRun, HarnessSession,
   HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
+import { revokeToken } from '../../security/session-token.ts'
 import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'
 import { WorkspaceCheckpoints } from './workspace-checkpoints.ts'
-import { HarnessApprovalStore } from './approvals.ts'
+import { HarnessApprovalStore, isMcpApproval } from './approvals.ts'
 import { OrchestrationStore } from './orchestration.ts'
 import { type SpecRevisions, specDefinition } from './spec-revisions.ts'
 import { BoardAndWakeupsStore } from './board-and-wakeups.ts'
 import { RunsAndSpecsStore, type AllocateBudgetSliceResult, type HarnessRunWithBudget } from './runs-and-specs.ts'
+import { DiffNoteStore } from './diff-notes.ts'
 import { SessionsAndTasksStore, type SharedTaskWithVerification, type UpdateTaskWithVerificationResult } from './sessions-and-tasks.ts'
 import { TranscriptsAndEventsStore } from './transcripts-and-events.ts'
 import {
@@ -43,6 +45,7 @@ export class HarnessStore {
   readonly workspaceCheckpoints: WorkspaceCheckpoints
   readonly orchestration: OrchestrationStore
   private readonly runsAndSpecs: RunsAndSpecsStore
+  private readonly diffNotes: DiffNoteStore
   private readonly sessionsAndTasks: SessionsAndTasksStore
   private readonly slicedSessionSet = new Set<string>()
   private readonly returnedBudgetBySession = new Map<string, number>()
@@ -53,6 +56,7 @@ export class HarnessStore {
     this.packRegistry = packRegistry
     this.db = db
     this.runsAndSpecs = new RunsAndSpecsStore(db)
+    this.diffNotes = new DiffNoteStore(db)
     this.sessionsAndTasks = new SessionsAndTasksStore(db, (runId, delta, nowMs, sessionId) => {
       const updated = this.runsAndSpecs.addRunTokens(runId, delta, nowMs)
       if (delta > 0 && sessionId && this.getSessionBudgetSliceSource(sessionId) === 'none') {
@@ -84,6 +88,10 @@ export class HarnessStore {
         }
       })
     }
+  }
+
+  revokeSessionToken({ ttlSeconds, ...token }: { jti: string; sessionId: string; runId: string; ttlSeconds: number }): void {
+    revokeToken(this.db, { ...token, expiresAt: Math.ceil(Date.now() / 1000) + ttlSeconds })
   }
 
   runInTransaction<T>(work: () => T): T {
@@ -499,23 +507,20 @@ export class HarnessStore {
 
   // ---- Durable Transcript, Checkpoints & Requests ----
 
+  contextNonce(sessionId: string): string {
+    return this.transcriptsAndEvents.contextNonce(sessionId)
+  }
+
   appendTranscriptMessage(
     sessionId: string,
-    msg: {
-      role: 'user' | 'assistant' | 'tool'
-      content: string
-      toolCalls?: readonly DurableTranscriptToolCall[]
-      toolCallId?: string
-      toolName?: string
-      isError?: boolean
-    },
+    msg: TranscriptAppend,
     nowMs = Date.now(),
   ): number {
     return this.transcriptsAndEvents.appendTranscriptMessage(sessionId, msg, nowMs)
   }
 
-  loadTranscript(sessionId: string): DurableTranscriptMessage[] {
-    return this.transcriptsAndEvents.loadTranscript(sessionId)
+  loadTranscript(sessionId: string, modelScope?: string): DurableTranscriptMessage[] {
+    return this.transcriptsAndEvents.loadTranscript(sessionId, modelScope)
   }
 
   hasResumableTranscript(sessionId: string): boolean {
@@ -589,6 +594,15 @@ export class HarnessStore {
 
     return this.runInTransaction(() => {
       this.workspaceCheckpoints.recover()
+      for (const pending of this.approvals.listPending()) {
+        if (!isMcpApproval(pending.approvalId)) continue
+        this.approvals.decide(pending.approvalId, 'cancelled', now, 'request_closed')
+        const session = this.getSession(pending.sessionId)
+        if (session?.blockedReason === 'policy_approval_required' &&
+            !this.approvals.listPending({ sessionId: pending.sessionId }).length) {
+          this.updateSession(pending.sessionId, { blockedReason: null }, now)
+        }
+      }
       const activeRuns = this.db
         .prepare("SELECT * FROM runs WHERE state IN ('running','waiting','blocked')")
         .all()
@@ -711,23 +725,23 @@ export class HarnessStore {
   // ---- Diff Notes ----
 
   createDiffNote(input: CreateDiffNoteInput): DiffNote {
-    return this.sessionsAndTasks.createDiffNote(input)
+    return this.diffNotes.createDiffNote(input)
   }
 
   getDiffNote(noteId: string): DiffNote | null {
-    return this.sessionsAndTasks.getDiffNote(noteId)
+    return this.diffNotes.getDiffNote(noteId)
   }
 
   listDiffNotes(sessionId: string, opts: { status?: DiffNoteStatus } = {}): DiffNote[] {
-    return this.sessionsAndTasks.listDiffNotes(sessionId, opts)
+    return this.diffNotes.listDiffNotes(sessionId, opts)
   }
 
   markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
-    return this.sessionsAndTasks.markDiffNotesSent(noteIds, nowMs)
+    return this.diffNotes.markDiffNotesSent(noteIds, nowMs)
   }
 
   resolveDiffNote(noteId: string): DiffNote | null {
-    return this.sessionsAndTasks.resolveDiffNote(noteId)
+    return this.diffNotes.resolveDiffNote(noteId)
   }
 
   // ---- LCM Summary Nodes & Transcript Slice/Search ----
@@ -769,7 +783,7 @@ export class HarnessStore {
   // ---- Durable Wakeup Queue ----
 
   pendingWakeupTargets() { return this.boardAndWakeups.pendingWakeupTargets() }
-  claimWakeupBatch(target: string) { return this.boardAndWakeups.claimWakeupBatch(target) }
+  claimWakeupBatch(...args: Parameters<BoardAndWakeupsStore['claimWakeupBatch']>) { return this.boardAndWakeups.claimWakeupBatch(...args) }
 
   enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem {
     return this.boardAndWakeups.enqueueWakeup(input)

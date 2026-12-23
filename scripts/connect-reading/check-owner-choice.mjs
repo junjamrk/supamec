@@ -20,6 +20,13 @@ assert(HOME && stateDir && TMPDIR && join(TMPDIR, '..', 'home') === HOME && join
 const question = '对比两个项目的知识库记录和最近待办，梳理时间线。'
 const response = answers => ({ items: [{ id: 'request', answers }] })
 
+function foregroundQuestion(text) {
+  const fields = text.split('\n\n[本轮提问]\n')
+  assert.equal(fields.length, 2)
+  assert.match(fields[0], /^\[本轮上下文\]\nCurrent Turn Timestamp: /u)
+  return fields[1]
+}
+
 async function exerciseOwnerIntent() {
   const requests = []
   const server = await startFixture({
@@ -203,7 +210,10 @@ async function exerciseOwnerIntent() {
     const run = await chief.ask({ question }, { owner, store, clock, origin: 'owner_local' })
     assert.equal(failures, 1)
     assert.equal(captured.length, 1)
-    assert(captured[0].messages.some(m => m.role === 'user' && m.content === question))
+    const user = captured[0].messages.filter(m => m.role === 'user')
+    assert.equal(user.length, 1)
+    assert.equal(foregroundQuestion(user[0].content), question)
+    assert(!user[0].content.includes('<orchestration_guidance hint='))
     assert(!captured[0].instructions.includes('<orchestration_guidance hint='))
     assert.equal(store.harness.listSessions({ runId: run.runId }).length, 1)
     assert.equal(rows().length, 4)
@@ -234,7 +244,7 @@ async function exerciseOwnerDaemon() {
         assert.deepEqual(command.items, [{ id: 'request', evidence: ask }])
         return response({ mode: 'fast_path' })
       }
-      if (last === ask) originals++
+      if (!command && foregroundQuestion(last) === ask) originals++
       return 'Foreground fixture answer.'
     },
   })

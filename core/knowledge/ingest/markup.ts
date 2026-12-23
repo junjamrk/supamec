@@ -1,9 +1,10 @@
 // HTML text and entity handling adapted from gbrain adab2626, src/core/converters/html.ts.
 // Copyright (c) 2026 Garry Tan (MIT). Scan once, omit active elements and
 // attributes, and accept only intrinsic character references in Office XML.
+import { immutableMap, immutableSet } from '../../sdk/collections.ts'
 import { fail, TextOutput } from './limits.ts'
 
-const entities = new Map([
+const entities = immutableMap<string, string>([
   ['lt', '<'], ['gt', '>'], ['amp', '&'], ['quot', '"'], ['apos', "'"], ['nbsp', ' '],
   ['mdash', '—'], ['ndash', '–'], ['hellip', '…'], ['copy', '©'],
 ])
@@ -23,7 +24,7 @@ type Token =
   | { kind: 'close', name: string }
   | { kind: 'text', value: string }
 
-const omitted = new Set(['script', 'style', 'noscript', 'iframe', 'object', 'template', 'svg', 'canvas', 'applet'])
+const omitted = immutableSet(['script', 'style', 'noscript', 'iframe', 'object', 'template', 'svg', 'canvas', 'applet'])
 
 function tagEnd(source: string, start: number): number {
   let quote = ''
@@ -104,7 +105,7 @@ export function* markup(source: string, xmlRoot?: string): Generator<Token> {
   if (xmlRoot && (!rootSeen || stack.length)) fail('malformed')
 }
 
-const blocks = new Set(['p', 'div', 'br', 'li', 'tr', 'section', 'article', 'blockquote', 'pre', 'hr', 'header', 'footer'])
+const blocks = immutableSet(['p', 'div', 'br', 'li', 'tr', 'section', 'article', 'blockquote', 'pre', 'hr', 'header', 'footer'])
 
 export function htmlText(source: string): { title: string, text: string } {
   const output = new TextOutput()

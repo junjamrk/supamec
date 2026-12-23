@@ -23,7 +23,8 @@ if [[ -n "$foreign" ]]; then
 fi
 
 rm -rf "$DEST"
-mkdir -p "$DEST/bin" "$DEST/app/apps"
+mkdir -p "$DEST/bin" "$DEST/app/apps" "$DEST/app/config"
+cp "$REPO_ROOT/config/protected-apps.ts" "$DEST/app/config/"
 install -m 0755 "$NODE_BIN" "$DEST/bin/node"
 
 rsync -a --delete \

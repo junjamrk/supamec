@@ -47,15 +47,13 @@ import {
   type RuntimeStartInput,
   type RuntimeSteerInput,
   type RuntimeSwitchModelResult,
-  type SandboxTier,
 } from './adapter.ts'
 import { assertSensitivityAllowed, defaultBinaryResolver, sanitizeChildEnv, type SandboxBinaryResolver } from './sandbox.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
+import { ACP_TIERS } from './types.ts'
 
 export type { AcpAgentConfig, AcpRuntimeAdapterOptions, SpawnProcessFn } from './acp-adapter/types.ts'
 
-/** Tiers are bookkeeping here: the agent's own sandbox and the session worktree are the boundary. */
-const ACP_TIERS: readonly SandboxTier[] = Object.freeze(['seatbelt_ro', 'seatbelt_egress', 'seatbelt_rw'])
 const IDENTITY_ENV_KEYS: readonly string[] = Object.freeze(['USER', 'LOGNAME', 'SHELL'])
 
 // Only a prompt receipt describes the cost of this turn. A usage_update is
@@ -74,7 +72,7 @@ function promptUsage(response: PromptResponse | undefined): UsageReading {
   const { inputTokens: input, outputTokens: output, cachedReadTokens } = receipt.data.usage
   const cached = cachedReadTokens ?? 0
   if (cached > input || !Number.isSafeInteger(input + output)) return { kind: 'unreported' }
-  return { kind: 'measured', input, output, cached }
+  return { kind: 'measured', input, output, cached, cacheReported: cachedReadTokens != null }
 }
 
 /**
@@ -392,6 +390,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         if (!state || state.disposed || state.replaying || params.sessionId !== state.nativeSessionId) return
         const update = params.update
         const turn = state.turn
+        if (turn?.endedBy) return
         if (turn && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
           const previous = turn.toolScopes.get(update.toolCallId)
           const next = update.status === 'completed' || update.status === 'failed' ? undefined : acpToolScope(update, previous)
@@ -516,12 +515,14 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     state.turn = turn
     if (state.turnTimeoutMs && state.turnTimeoutMs > 0) {
       state.timeoutTimer = setTimeout(() => {
-        void this.endTurn(state, 'timeout', `ACP turn timed out after ${state.turnTimeoutMs}ms`)
+        void this.endTurn(state, 'timeout', `ACP turn timed out after ${state.turnTimeoutMs}ms`).then(settled => {
+          if (!settled && state.turn === turn) state.connection.close()
+        })
       }, state.turnTimeoutMs)
       state.timeoutTimer.unref?.()
     }
     turn.done = this.sendPrompt(state, turn, prompt)
-      .then((res) => this.finishTurn(state, turn, res.stopReason), (err: unknown) => this.finishTurn(state, turn, null, err))
+      .then((res) => this.finishTurn(state, turn, res), (err: unknown) => this.finishTurn(state, turn, undefined, err))
   }
 
   private async sendPrompt(state: AcpSessionState, turn: AcpTurn, prompt: ContentBlock[]): Promise<PromptResponse> {
@@ -546,7 +547,8 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  private finishTurn(state: AcpSessionState, turn: AcpTurn, stopReason: string | null, err?: unknown): void {
+  private finishTurn(state: AcpSessionState, turn: AcpTurn, response: PromptResponse | undefined, err?: unknown): void {
+    const stopReason = response?.stopReason ?? null
     turn.controller.abort('turn finished')
     if (state.turn === turn) {
       state.turn = null
@@ -566,9 +568,14 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     } else if (stopReason === 'refusal') {
       this.push(state, { type: 'error', code: 'refusal', message: 'agent refused to continue the turn', fatal: true })
     } else {
+      const reading = promptUsage(response)
       this.push(state, {
         type: 'completed',
         text: turn.text,
+        ...(reading.kind === 'measured' ? { usage: {
+          inputTokens: reading.input, cachedInputTokens: reading.cached, outputTokens: reading.output,
+          totalTokens: reading.input + reading.output,
+        } } : {}),
         stopReason,
         nativeSessionId: state.nativeSessionId,
       })
@@ -592,7 +599,8 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const settled = await Promise.race([
       turn.done.then(() => true),
       new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), this.cancelGraceMs)
+        const grace = endedBy === 'steer' ? this.cancelGraceMs : Math.min(this.cancelGraceMs, state.turnTimeoutMs ?? Infinity)
+        timer = setTimeout(() => resolve(false), grace)
         timer.unref?.()
       }),
     ])

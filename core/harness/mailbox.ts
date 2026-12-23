@@ -1,9 +1,11 @@
+import { canReadSessionText, delegationActor } from './delegation-guard.ts'
 import {
+  canSessionReadTaint,
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
-  isSensitivityPermitted,
   mergeTaintTags,
   sensitivityFromTaintTags,
+  WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
 import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
@@ -24,16 +26,16 @@ import { waitForMailboxCondition } from './mailbox/wait.ts'
 
 export type { MailboxRunnerBridge, MailboxSpawnerBridge }
 
-function canReadBoardMessage(reader: HarnessSession, taintTags: readonly string[]): boolean {
-  const sensitivity = sensitivityFromTaintTags(taintTags)
-  return !(sensitivity === 'l4' && isExternalCliRuntime(reader.runtimeId))
-    && isSensitivityPermitted(sensitivity, reader.providerCeiling)
-}
-
 export class MailboxRouter {
   private readonly core: HarnessCoreState
   private readonly coalesceTimers = new Map<string, NodeJS.Timeout>()
   private readonly deliveries = new Map<string, Promise<number>>()
+  /** Children a synchronous caller is waiting for right now; refcounted. */
+  private readonly inlineWaiters = new Map<string, number>()
+  /** Workflow steps. Their news never steers a caller mid-turn; it goes out once that turn is over. */
+  private readonly workflowSteps = new Set<string>()
+  /** Callers with a workflow still open; refcounted, because workflows nest. */
+  private readonly openWorkflows = new Map<string, number>()
   private runner?: MailboxRunnerBridge
   private spawner?: MailboxSpawnerBridge
 
@@ -85,6 +87,12 @@ export class MailboxRouter {
     for (const target of this.core.store.pendingWakeupTargets()) this.schedule(target)
   }
 
+  // deliver() turns a blocked target away, so retry once whatever blocked it is over.
+  scheduleFlush(targetSessionId: string): void {
+    if (this.core.closed) return
+    if (this.core.store.listPendingWakeups(targetSessionId).length) this.schedule(targetSessionId)
+  }
+
   async drain(): Promise<void> {
     await Promise.allSettled([...this.deliveries.values()])
   }
@@ -111,8 +119,60 @@ export class MailboxRouter {
     return count
   }
 
+  async waitForInlineResult(childId: string, timeoutMs: number): Promise<void> {
+    this.inlineWaiters.set(childId, (this.inlineWaiters.get(childId) ?? 0) + 1)
+    try {
+      await this.runner?.waitForSessionIdle?.(childId, timeoutMs)
+    } finally {
+      const remaining = (this.inlineWaiters.get(childId) ?? 1) - 1
+      if (remaining) this.inlineWaiters.set(childId, remaining)
+      else this.inlineWaiters.delete(childId)
+    }
+  }
+
+  markWorkflowStep(sessionId: string): void {
+    this.workflowSteps.add(sessionId)
+  }
+
+  openWorkflow(callerId: string): () => void {
+    this.openWorkflows.set(callerId, (this.openWorkflows.get(callerId) ?? 0) + 1)
+    return () => {
+      const remaining = (this.openWorkflows.get(callerId) ?? 1) - 1
+      if (remaining) this.openWorkflows.set(callerId, remaining)
+      else this.openWorkflows.delete(callerId)
+    }
+  }
+
+  /**
+   * Marks a child's completion wakeup as delivered because the caller's own reply already carries
+   * that result. Returns false when nothing matched, so an abandoned result still wakes the caller.
+   */
+  collectInlineResult(parentSessionId: string, child: HarnessSession): boolean {
+    if (child.parentSessionId !== parentSessionId || child.state !== 'waiting' || !child.summary) return false
+    const preview = child.summary.slice(0, 300)
+    const completed = this.core.store.listPendingWakeups(parentSessionId).findLast(item =>
+      item.kind === 'child_completed' && item.sourceSessionId === child.sessionId && item.payload.summary === preview)
+    if (!completed) return false
+    return this.core.store.markWakeupsDelivered([completed.id], this.core.nowMs()) > 0
+  }
+
+  /** Keeps a private source's own words out of a notice its target may not read. */
+  private visiblePayload(target: HarnessSession, item: WakeupQueueItem): Record<string, unknown> {
+    const source = item.sourceSessionId ? this.core.store.getSession(item.sourceSessionId) : null
+    if (!source || canReadSessionText(delegationActor(target), source)) return item.payload
+    const { summary: _summary, preview: _preview, ...rest } = item.payload
+    return { ...rest, withheld: WITHHELD_RESULT }
+  }
+
   private async deliver(tid: string): Promise<number> {
-    const rawItems = this.core.store.claimWakeupBatch(tid)
+    const midTurn = this.openWorkflows.has(tid) || this.core.store.getSession(tid)?.state === 'running'
+    // A child records its result before the execution unwinds. Let a synchronous caller take it first.
+    const rawItems = this.core.store.claimWakeupBatch(tid, item => {
+      const source = item.sourceSessionId
+      if (!source || !(this.inlineWaiters.has(source) || (midTurn && this.workflowSteps.has(source)))) return true
+      this.schedule(tid)
+      return false
+    })
     if (!rawItems.length) return 0
     const now = this.core.nowMs()
     // Deduplicate items sharing the same dedupeKey while keeping full provenance count
@@ -140,14 +200,15 @@ export class MailboxRouter {
 
     const lines = coalesced.map((c) => {
       const src = c.sourceSessionId ? `from=${c.sourceSessionId}` : 'source=system'
-      return `- [${c.kind}] (${src}): ${JSON.stringify(c.payload)}`
+      return `- [${c.kind}] (${src}): ${JSON.stringify(this.visiblePayload(target, c))}`
     })
     const notice =
       coalesced.length === 1
         ? `Wakeup event [${coalesced[0]!.kind}]: ${lines[0]}`
         : `Coalesced wakeup batch (${coalesced.length} events):\n${lines.join('\n')}`
 
-    if (target.kind === 'chief' && this.core.chiefContinuation && target.state === 'running') {
+    if ((target.kind === 'chief' && this.core.chiefContinuation && target.state === 'running') ||
+        (target.state === 'waiting' && this.core.executions.has(tid))) {
       this.schedule(tid)
       return 0
     }
@@ -242,8 +303,8 @@ export class MailboxRouter {
       },
     })
 
-    const recipient = msg.toSessionId ? this.core.store.getSession(msg.toSessionId) : null
-    if (recipient && recipient.sessionId !== input.fromSessionId && canReadBoardMessage(recipient, msg.taintTags)) {
+    const recipient = input.wakeRecipient !== false && msg.toSessionId ? this.core.store.getSession(msg.toSessionId) : null
+    if (recipient && recipient.sessionId !== input.fromSessionId && canSessionReadTaint(recipient, msg.taintTags)) {
       this.enqueueWakeup({
         targetSessionId: recipient.sessionId,
         sourceSessionId: input.fromSessionId,
@@ -295,7 +356,7 @@ export class MailboxRouter {
     const redactedIds: string[] = []
 
     for (const msg of allMessages) {
-      if (!canReadBoardMessage(reader, msg.taintTags)) {
+      if (!canSessionReadTaint(reader, msg.taintTags)) {
         redactedCount += 1
         redactedIds.push(msg.msgId)
         continue

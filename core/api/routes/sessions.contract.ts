@@ -34,6 +34,7 @@ export const dispatchSession = defineRoute({
     prompt: z.string().trim().min(1).max(16000),
     requestId: z.string().trim().min(1).max(200).optional(),
     assistantId: z.string().min(1).max(256).optional(),
+    background: z.boolean().optional(),
   }).strict(),
   response: z.object({ runId: z.string(), sessionId: z.string() }),
 })

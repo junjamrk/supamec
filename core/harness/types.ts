@@ -128,7 +128,7 @@ export interface CanonicalSseEvent {
 }
 
 export type PendingPolicyApproval = HarnessApproval
-export type PostBoardInput = Omit<PostBoardMessageInput, 'msgId' | 'nowMs'>
+export type PostBoardInput = Omit<PostBoardMessageInput, 'msgId' | 'nowMs'> & { wakeRecipient?: boolean }
 
 /** How a live waiter is released: the owner decided, or the request was cancelled. */
 export type ApprovalWaiterOutcome = 'approved' | 'rejected' | 'cancelled'
@@ -212,6 +212,12 @@ export interface HarnessEngineLike {
   killSession(sessionId: string, opts?: { reason?: string; cascadeChildren?: boolean }): Promise<HarnessSession[]>
   canLaunchRuntime?(runtimeId?: string): boolean
   waitForSessionIdle?(sessionId: string, timeoutMs?: number): Promise<boolean>
+  /** Waits for a child while holding back its completion wakeup, so the caller can take it inline. */
+  waitForInlineResult?(sessionId: string, timeoutMs: number): Promise<void>
+  /** From now on this session's news waits for the caller's turn to end instead of steering it. */
+  markWorkflowStep?(sessionId: string): void
+  /** The same holds while this caller has a workflow open. Returns the call that closes it. */
+  openWorkflow?(callerId: string): () => void
   wait(input: WaitConditionInput): Promise<WaitResult>
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult>
   handoffToAgent(input: HandoffInput): Promise<HandoffResult>
@@ -552,6 +558,8 @@ export interface RunWorkflowInput {
   failFast?: boolean
   handles?: Readonly<Record<string, string>>
   steps: readonly WorkflowStepInput[]
+  /** Aborts with the caller's request, so a workflow nobody is waiting for stops. */
+  signal?: AbortSignal
 }
 
 export interface WorkflowStepOutcome {
@@ -704,7 +712,10 @@ export interface HarnessCoreState {
   readonly runtimeHandles: Map<string, RuntimeSessionHandle>
   readonly launchingSessions: Set<string>
   /** Live agent requests blocked on an owner decision, keyed by approvalId. */
-  readonly approvalWaiters: Map<string, (outcome: ApprovalWaiterOutcome) => void>
+  readonly approvalWaiters: Map<string, {
+    settle: (outcome: ApprovalWaiterOutcome) => void
+    expired?: () => boolean
+  }>
   readonly finishContracts: Map<string, SessionFinishContractState>
   readonly sessionStyles: Map<string, SessionStylePlaybookState>
   readonly sessionToolsDeny: Map<string, Set<string>>

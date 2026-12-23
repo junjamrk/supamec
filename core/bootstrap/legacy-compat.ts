@@ -45,9 +45,11 @@ export function canonicalMecEnv<T extends string | undefined>(
   return out
 }
 
+export const legacyHeaderPrefix = 'x-aiu-'
+
 export function canonicalHeaderName(name: string): string {
   const lower = name.toLowerCase()
-  if (!lower.startsWith('x-aiu-')) return lower
+  if (!lower.startsWith(legacyHeaderPrefix)) return lower
   warnLegacyInput()
   return 'x-mec-' + lower.slice(6)
 }
@@ -62,7 +64,7 @@ export function normalizeMecHeaders(headers: Record<string, string | string[] | 
 }
 
 export function readMecFetchHeader(headers: Headers, name: `x-mec-${string}`): string | undefined {
-  const old = headers.get('x-aiu-' + name.slice(6))
+  const old = headers.get(legacyHeaderPrefix + name.slice(6))
   if (old !== null) warnLegacyInput()
   return headers.get(name) ?? old ?? undefined
 }

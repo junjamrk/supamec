@@ -1,19 +1,30 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import { defineAgentToolSchema, type DefineAgentToolInput } from '../../harness/agent-spec.ts'
+import { hasHelperBinding, listHelperSpecs } from '../../harness/helper-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../../harness/chief-spec.ts'
 import {
   checkedAgentSpecElevation,
   enforceAgentSpecElevation,
 } from '../../harness/facade/lifecycle.ts'
 import {
-  isExternalCliRuntime,
-  isSensitivityPermitted,
+  canReadSessionText,
+  canReadTaggedText,
+  coordinatesEveryAssistant,
+  delegationActor,
+  refuseDispatch,
+  refuseTextDelivery,
+  sessionReplyView,
+  type DelegationActor,
+} from '../../harness/delegation-guard.ts'
+import {
   sensitivityFromTaintTags,
+  WITHHELD_RESULT,
   workspaceModeV4Schema,
 } from '../../harness/schema.ts'
-import type { McpShapeTool, SensitivityLevel } from '../tools.ts'
+import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { createAntigravityDelegationTools } from './antigravity-delegation-tools.ts'
+import { collectInline, waitInline } from './inline-result.ts'
 
 export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
   'write_file',
@@ -37,6 +48,33 @@ export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
   'switch_model',
 ]
 
+/** The caller behind a Chief tool call: its bound session plus this turn's taint. */
+function callerOf(ctx: ChiefToolContext): DelegationActor {
+  const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
+  const extra = [
+    ...turnTaint.taintTags,
+    ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+  ]
+  return delegationActor(ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null, extra)
+}
+
+/** Reads a run the caller is not in, keeping the caller's own clearance over the messages. */
+function readForeignBoard(
+  ctx: ChiefToolContext,
+  runId: string,
+  caller: DelegationActor,
+  topic: string | undefined,
+  limit: number,
+) {
+  const all = (ctx.harness?.store.readBoardMessages(runId, { topic, limit }) ?? [])
+  const messages = all.filter(m => canReadTaggedText(caller, m.taintTags))
+  return {
+    messages,
+    redactedCount: all.length - messages.length,
+    mergedTaintTags: [...new Set(messages.flatMap(m => m.taintTags))],
+  }
+}
+
 export function createHarnessChiefTools(): readonly McpShapeTool[] {
   const listAgentSpecs: McpShapeTool<{ includeDeleted?: boolean }> = {
     name: 'list_agent_specs',
@@ -44,6 +82,14 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
     readOnly: true,
     inputSchema: z.object({ includeDeleted: z.boolean().optional() }).strict(),
     async execute(input, ctx) {
+      if (ctx.sessionId) {
+        const store = ctx.harness?.store ?? ctx.store.harness
+        const self = store.getSession(ctx.sessionId)?.agentSpecId
+        const specs = listHelperSpecs(store, ctx.owner)
+          .filter(spec => spec.specId !== self && hasHelperBinding(spec))
+          .map(({ specId, name, description }) => ({ specId, name, description }))
+        return { ok: true, count: specs.length, specs }
+      }
       if (ctx.agentSpecSync?.listSpecs && !input.includeDeleted) {
         const specs = await ctx.agentSpecSync.listSpecs(ctx.owner)
         return { ok: true, count: specs.length, specs }
@@ -138,11 +184,23 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
       const run = ctx.harness.store.getRun(input.runId)
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
+      const caller = callerOf(ctx)
+      // A program or a helper hands off only from itself, inside its own run, to what it may dispatch.
+      const bounded = caller.session && !coordinatesEveryAssistant(caller) ? caller.session : null
+      if (bounded && bounded.runId !== run.runId) {
+        return { ok: false, blocked: true, invariant: 'I4', reason: `handoff_to_agent refused: run '${run.runId}' is not this session's run` }
+      }
       const sessions = ctx.harness.store.listSessions({ runId: run.runId })
-      const fromSessionId = input.fromSessionId
+      const fromSessionId = bounded?.sessionId
+        ?? input.fromSessionId
         ?? sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId
         ?? sessions.find(s => s.state !== 'stopped')?.sessionId
       if (!fromSessionId) return { ok: false, error: `No active source session found in run '${run.runId}'` }
+      const resolved = ctx.harness.resolveAddressingTarget({ runId: run.runId, owner: ctx.owner, target: input.target })
+      const refusal = resolved?.session
+        ? refuseDispatch(ctx.harness.store, ctx.owner, caller, { action: 'handoff_to_agent', target: resolved.session })
+        : refuseDispatch(ctx.harness.store, ctx.owner, caller, { action: 'handoff_to_agent', specId: resolved?.spec?.specId })
+      if (refusal) return { ok: false, blocked: true, invariant: 'I4', reason: refusal.reason }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       if (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal') {
         ctx.harness.store.addSessionTaint(
@@ -245,7 +303,8 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         if (existingRun.owner !== ctx.owner) return { ok: false, error: 'Run owner mismatch' }
         runId = existingRun.runId
         const sessions = ctx.harness.store.listSessions({ runId })
-        parentSessionId = sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId ?? null
+        parentSessionId = sessions.find(s => s.sessionId === ctx.sessionId)?.sessionId
+          ?? sessions.find(s => s.depth === 0 && s.state !== 'stopped')?.sessionId ?? null
         if (parentSessionId && (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal')) {
           ctx.harness.store.addSessionTaint(
             parentSessionId,
@@ -296,11 +355,13 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         prompt: input.prompt, autoStart: shouldStart, postResultToBoard: true, requestId: input.requestId,
       })
 
-      if (shouldStart && (input.waitForResultMs ?? 0) > 0) {
-        await Promise.all(spawned.sessions.map(s => ctx.harness!.waitForSessionIdle(s.sessionId, input.waitForResultMs!)))
+      const waitMs = shouldStart ? (input.waitForResultMs ?? 0) : 0
+      if (waitMs > 0) {
+        await Promise.all(spawned.sessions.map(s => waitInline(ctx, ctx.harness!, s.sessionId, waitMs)))
       }
 
       const latestSessions = spawned.sessions.map(s => ctx.harness!.store.getSession(s.sessionId) ?? s)
+      if (!spawned.deduplicated) for (const s of latestSessions) collectInline(ctx, s, waitMs)
       const boardMessages = parentSessionId
         ? ctx.harness.readBoard({ runId, sessionId: parentSessionId, limit: 20 }).messages
         : ctx.harness.store.readBoardMessages(runId, { limit: 20 })
@@ -309,14 +370,19 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         if (msgSens !== 'normal' || m.taintTags.length > 0) ctx.onTaintObserved?.(msgSens, m.taintTags)
         ctx.onMemoryCitation?.({ trustTag: m.trustTag, sensitivity: msgSens, sourceRef: `board:${m.msgId}` })
       }
+      const caller = callerOf(ctx)
       return {
         ok: true,
         runId,
-        sessions: latestSessions.map(s => ({
-          sessionId: s.sessionId, agentSpecId: s.agentSpecId, role: s.role, runtimeId: s.runtimeId,
-          model: s.model, state: s.state, summary: s.summary, blockedReason: s.blockedReason,
-          worktreePath: s.worktreePath, pid: s.pid, usedTokens: s.usedTokens,
-        })),
+        sessions: latestSessions.map(s => {
+          const view = sessionReplyView(caller, s)
+          return {
+            sessionId: s.sessionId, agentSpecId: s.agentSpecId, role: s.role, runtimeId: s.runtimeId,
+            model: s.model, state: s.state, summary: view.summary, blockedReason: s.blockedReason,
+            worktreePath: s.worktreePath, pid: s.pid, usedTokens: s.usedTokens,
+            ...(view.withheld ? { withheld: view.withheld } : {}),
+          }
+        }),
         tasks: spawned.tasks,
         boardMessages: boardMessages.map(m => ({
           msgId: m.msgId, fromSessionId: m.fromSessionId, topic: m.topic,
@@ -346,25 +412,38 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       const sessions = ctx.harness.store.listSessions({ runId: run.runId })
-      const rootOrFirst = sessions.find(s => s.depth === 0) ?? sessions[0]
+      // Read and post as the calling session, so redaction uses its own clearance.
+      const actor = sessions.find(s => s.sessionId === ctx.sessionId) ?? sessions.find(s => s.depth === 0) ?? sessions[0]
+      const caller = callerOf(ctx)
+      const foreignRun = Boolean(ctx.sessionId) && actor?.sessionId !== ctx.sessionId
+      if (foreignRun && !coordinatesEveryAssistant(caller)) {
+        // Falling back to a session of the run would read with that session's clearance, not the caller's.
+        return { ok: false, blocked: true, invariant: 'I4', reason: `Board refused: this session is not in run '${run.runId}'` }
+      }
       if (input.action === 'post') {
         if (!input.body) return { ok: false, error: 'body is required for post' }
-        if (!rootOrFirst) return { ok: false, error: 'No session exists in run to post from' }
+        if (!actor) return { ok: false, error: 'No session exists in run to post from' }
         const extraTags = [...turnTaint.taintTags, ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : [])]
         const posted = ctx.harness.postBoard({
-          runId: run.runId, fromSessionId: rootOrFirst.sessionId, toSessionId: input.toSessionId ?? null,
+          runId: run.runId, fromSessionId: actor.sessionId, toSessionId: input.toSessionId ?? null,
           topic: input.topic ?? 'general', body: input.body, ...(extraTags.length > 0 ? { taintTags: extraTags } : {}),
         })
         return { ok: true, message: posted }
       }
-      if (!rootOrFirst) return { ok: true, runId: run.runId, messages: [] }
-      const readRes = ctx.harness.readBoard({ runId: run.runId, sessionId: rootOrFirst.sessionId, topic: input.topic, limit: input.limit ?? 30 })
+      if (!actor) return { ok: true, runId: run.runId, messages: [] }
+      // The owner's own agent reaches another run's board, but still reads it with its own clearance.
+      const readRes = foreignRun
+        ? readForeignBoard(ctx, run.runId, caller, input.topic, input.limit ?? 30)
+        : ctx.harness.readBoard({ runId: run.runId, sessionId: actor.sessionId, topic: input.topic, limit: input.limit ?? 30 })
       for (const m of readRes.messages) {
         const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
         if (msgSens !== 'normal' || m.taintTags.length > 0) ctx.onTaintObserved?.(msgSens, m.taintTags)
         ctx.onMemoryCitation?.({ trustTag: m.trustTag, sensitivity: msgSens, sourceRef: `board:${m.msgId}` })
       }
-      return { ok: true, runId: run.runId, messages: readRes.messages, mergedTaintTags: readRes.mergedTaintTags }
+      return {
+        ok: true, runId: run.runId, messages: readRes.messages, mergedTaintTags: readRes.mergedTaintTags,
+        ...(readRes.redactedCount > 0 ? { redactedCount: readRes.redactedCount, withheld: WITHHELD_RESULT } : {}),
+      }
     },
   }
 
@@ -387,15 +466,19 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
     }).strict(),
     async execute(input, ctx) {
       if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      const caller = callerOf(ctx)
       if (input.action === 'list_runs') {
-        const runs = ctx.harness.store.listRuns({ owner: ctx.owner, limit: 20 })
         return {
           ok: true,
-          runs: runs.map(r => ({
+          runs: ctx.harness.store.listRuns({ owner: ctx.owner, limit: 20 }).map(r => ({
             runId: r.runId, title: r.title, state: r.state, outboxFrozen: r.outboxFrozen,
-            sessions: ctx.harness!.store.listSessions({ runId: r.runId }).map(s => ({
-              sessionId: s.sessionId, role: s.role, runtimeId: s.runtimeId, model: s.model, state: s.state, summary: s.summary,
-            })),
+            sessions: ctx.harness!.store.listSessions({ runId: r.runId }).map(s => {
+              const view = sessionReplyView(caller, s)
+              return {
+                sessionId: s.sessionId, role: s.role, runtimeId: s.runtimeId, model: s.model, state: s.state,
+                summary: view.summary, ...(view.withheld ? { withheld: view.withheld } : {}),
+              }
+            }),
           })),
         }
       }
@@ -403,6 +486,9 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         if (!input.runId) return { ok: false, error: 'runId is required' }
         const run = ctx.harness.store.getRun(input.runId)
         if (!run || run.owner !== ctx.owner) return { ok: false, error: 'Run not found' }
+        if (caller.session && run.runId !== caller.session.runId && !coordinatesEveryAssistant(caller)) {
+          return { ok: false, blocked: true, invariant: 'I4', reason: `stop_run refused: run '${run.runId}' is not this session's run` }
+        }
         const stopped = await ctx.harness.stopRun(run.runId, input.reason ?? input.message ?? 'Stopped by Chief')
         return { ok: true, run: stopped.run, stoppedCount: stopped.stoppedSessions.length }
       }
@@ -410,53 +496,33 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       const sess = ctx.harness.store.getSession(input.sessionId)
       const parentRun = sess ? ctx.harness.store.getRun(sess.runId) : null
       if (!sess || !parentRun || parentRun.owner !== ctx.owner) return { ok: false, error: 'Session not found' }
+      const refusedDispatch = refuseDispatch(ctx.harness.store, ctx.owner, caller, { action: input.action, target: sess })
+      if (refusedDispatch) return { ok: false, blocked: true, invariant: 'I4', reason: refusedDispatch.reason }
+      const resumePrompt = input.prompt ?? input.message
+      const carriesText = input.action === 'steer' || (input.action === 'resume' && Boolean(resumePrompt))
+      if (carriesText || input.action === 'resume') {
+        const refusedText = refuseTextDelivery(ctx.harness.store, caller, sess)
+        if (refusedText) return { ok: false, blocked: true, invariant: 'I3', loophole: 'L2', reason: refusedText.reason }
+      }
       if (input.action === 'steer') {
         if (!input.message) return { ok: false, error: 'message is required' }
-        const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
-        if ((turnTaint.maxSensitivity === 'l4' && isExternalCliRuntime(sess.runtimeId)) || !isSensitivityPermitted(turnTaint.maxSensitivity, sess.providerCeiling)) {
-          return {
-            ok: false, blocked: true, invariant: 'I3', loophole: 'L2',
-            reason: `Loophole 2 blocked: cannot steer session '${sess.sessionId}' (runtime '${sess.runtimeId}', ceiling '${sess.providerCeiling}') from '${turnTaint.maxSensitivity}'-tainted Chief turn`,
-          }
-        }
-        if (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal') {
-          ctx.harness.store.addSessionTaint(
-            sess.sessionId,
-            [...turnTaint.taintTags, ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : [])],
-            ctx.clock.now().getTime(),
-          )
-        }
-        return { ok: true, session: await ctx.harness.steerSession(sess.sessionId, input.message, 'steer') }
+        return { ok: true, session: sessionReplyView(caller, await ctx.harness.steerSession(sess.sessionId, input.message, 'steer')) }
       }
       if (input.action === 'interrupt') {
-        return { ok: true, session: await ctx.harness.interruptSession(sess.sessionId, input.reason ?? input.message ?? 'Interrupted by Chief') }
+        const session = await ctx.harness.interruptSession(sess.sessionId, input.reason ?? input.message ?? 'Interrupted by Chief')
+        return { ok: true, session: sessionReplyView(caller, session) }
       }
       if (input.action === 'resume') {
-        const resumePrompt = input.prompt ?? input.message
-        const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
-        if (
-          (resumePrompt || (turnTaint.maxSensitivity === 'l4' && isExternalCliRuntime(sess.runtimeId)))
-          && ((turnTaint.maxSensitivity === 'l4' && isExternalCliRuntime(sess.runtimeId)) || !isSensitivityPermitted(turnTaint.maxSensitivity, sess.providerCeiling))
-        ) {
-          return {
-            ok: false, blocked: true, invariant: 'I3', loophole: 'L2',
-            reason: `Loophole 2 blocked: cannot resume session '${sess.sessionId}' (runtime '${sess.runtimeId}', ceiling '${sess.providerCeiling}') from '${turnTaint.maxSensitivity}'-tainted Chief turn`,
-          }
-        }
-        if (resumePrompt && (turnTaint.taintTags.length > 0 || turnTaint.maxSensitivity !== 'normal')) {
-          ctx.harness.store.addSessionTaint(
-            sess.sessionId,
-            [...turnTaint.taintTags, ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : [])],
-            ctx.clock.now().getTime(),
-          )
-        }
-        return { ok: true, session: await ctx.harness.resumeSession(sess.sessionId, { ...(resumePrompt ? { prompt: resumePrompt } : {}) }) }
+        const session = await ctx.harness.resumeSession(sess.sessionId, { ...(resumePrompt ? { prompt: resumePrompt } : {}) })
+        return { ok: true, session: sessionReplyView(caller, session) }
       }
       if (input.action === 'kill') {
-        return { ok: true, killedSessions: await ctx.harness.killSession(sess.sessionId, { reason: input.reason ?? input.message ?? 'Killed by Chief', cascadeChildren: input.cascadeChildren }) }
+        const killed = await ctx.harness.killSession(sess.sessionId, { reason: input.reason ?? input.message ?? 'Killed by Chief', cascadeChildren: input.cascadeChildren })
+        return { ok: true, killedSessions: killed.map(s => sessionReplyView(caller, s)) }
       }
       if (!input.targetModel) return { ok: false, error: 'targetModel is required' }
-      return { ok: true, session: ctx.harness.switchModel({ sessionId: sess.sessionId, targetModel: input.targetModel }) }
+      const switched = ctx.harness.switchModel({ sessionId: sess.sessionId, targetModel: input.targetModel })
+      return { ok: true, session: sessionReplyView(caller, switched) }
     },
   }
 

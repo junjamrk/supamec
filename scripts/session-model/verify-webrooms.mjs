@@ -55,33 +55,32 @@ const stage = {
     return this.buttons?.find(b => selector === '[data-conv="' + b.dataset.conv + '"]')
   },
 }
-let modal
-globalThis.window = new EventTarget()
-globalThis.document = Object.assign(new EventTarget(), {
-  getElementById: id => id === 'privacy-veil' ? {open:false} : null,
-  hasFocus: () => true, elementFromPoint: (_, y) => Object.values(stage.undo.nodes)[Math.floor(y / 12)],
-  querySelector: () => modal?.open && modal,
-  body: { append() {} },
-  createElement(tag) {
-    assert.equal(tag, 'dialog')
-    const controls = {}
-    modal = Object.assign(new Control(), {
-      querySelector(key) {
-        if (key === '[data-ack]' && !this.innerHTML.includes('data-ack')) return null
-        return controls[key] ??= new Control()
-      },
-      classList: { add(name) { assert.equal(name, 'sx-delivery-review') } },
-      showModal() { this.open = true },
-      close() { this.open = false; this.dispatchEvent(new Event('close')) },
-      remove() {},
-      submit() { this.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true })) },
-    })
-    modal.querySelector('form').querySelector = key => modal.querySelector(key)
-    return modal
-  },
-})
-
 await withDemo([], async ({ api }) => {
+  let modal
+  globalThis.window = new EventTarget()
+  globalThis.document = Object.assign(new EventTarget(), {
+    getElementById: id => id === 'privacy-veil' ? {open:false} : null,
+    hasFocus: () => true, elementFromPoint: (_, y) => Object.values(stage.undo.nodes)[Math.floor(y / 12)],
+    querySelector: () => modal?.open && modal,
+    body: { append() {} },
+    createElement(tag) {
+      assert.equal(tag, 'dialog')
+      const controls = {}
+      modal = Object.assign(new Control(), {
+        querySelector(key) {
+          if (key === '[data-ack]' && !this.innerHTML.includes('data-ack')) return null
+          return controls[key] ??= new Control()
+        },
+        classList: { add(name) { assert.equal(name, 'sx-delivery-review') } },
+        showModal() { this.open = true },
+        close() { this.open = false; this.dispatchEvent(new Event('close')) },
+        remove() {},
+        submit() { this.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true })) },
+      })
+      modal.querySelector('form').querySelector = key => modal.querySelector(key)
+      return modal
+    },
+  })
   const { sessions } = await api('sessions')
   const rows = sessionRows(indexSessions(sessions), { episodes: [] }, { sessions: [] })
   const person = rows.find(s => s.kind === 'person')

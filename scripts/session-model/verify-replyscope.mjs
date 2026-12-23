@@ -5,9 +5,9 @@ import { indexSessions } from '../../clients/supamec-web/public/data/session-mod
 import { localState } from '../../clients/supamec-web/public/data/local-state.js'
 import { runDeskAction } from '../../clients/supamec-web/public/data/actions.js'
 
-const storage = new Map()
-globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
 await withDemo([], async ({ api }) => {
+  const storage = new Map()
+  globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
   const { pending_me: [sample] } = await api('ledger')
   const { owner } = sample
   const local = localState(owner, 'local')

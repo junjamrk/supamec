@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { Migration } from './runner.ts'
 
+export const legacyRiskFlag = 'allow_larkx_auto_send'
+
 export const outboundMigration: Migration = {
   id: '025-outbound-gate',
   dependsOn: ['005-intents'],
@@ -92,7 +94,7 @@ export const outboundV2Migration: Migration = {
     );
     CREATE INDEX send_mode_promotion_window ON send_mode_promotion_events(owner, contact_ref, category, at);
 
-    ALTER TABLE outbound_settings ADD COLUMN allow_larkx_auto_send INTEGER NOT NULL DEFAULT 0 CHECK (allow_larkx_auto_send IN (0, 1));
+    ALTER TABLE outbound_settings ADD COLUMN ${legacyRiskFlag} INTEGER NOT NULL DEFAULT 0 CHECK (${legacyRiskFlag} IN (0, 1));
   `,
 }
 

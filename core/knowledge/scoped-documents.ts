@@ -68,10 +68,11 @@ export function listDocuments(db: DatabaseSync, owner: string, scope: DocumentSc
   })
 }
 
-export function readExcerpt(db: DatabaseSync, owner: string, scope: DocumentScope, id: string, part: number, revision: string) {
+export function readExcerpt(db: DatabaseSync, owner: string, scope: DocumentScope, id: string, part: number,
+  revision: string, use: 'owner' | 'reading' = 'owner') {
   const slug = documentSlug(owner, scope, id, part)
   const row = db.prepare("SELECT * FROM kb_docs WHERE slug = ? AND sensitivity = 'normal'").get(slug)
-  if (!row) return null
+  if (!row || (use === 'reading' && row.trust_tag !== 'third_party_untrusted')) return null
   const excerpt = documentRow(row)
   return excerpt.id === id && excerpt.revision === revision && excerpt.part === part ? excerpt : null
 }

@@ -13,13 +13,12 @@ for (const file of ['app', 'mobile', 'profile-ui', 'workspace-ui', 'conversation
   new Script('(async () => {\n' + source.replace(/^import .+$/gm, '').replace(/^export /gm, '') + '\n})', { filename: file })
 }
 
-const storage = new Map([['supamec.web.local.v1', JSON.stringify({
-  profile: { name: 'unscoped' }, drafts: { draft: 'old' }, chiefReplies: [{ text: 'legacy' }],
-})]])
-globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
-globalThis.location = { origin: 'http://127.0.0.1' }
-
 await withDemo([], async ({ api }) => {
+  const storage = new Map([['supamec.web.local.v1', JSON.stringify({
+    profile: { name: 'unscoped' }, drafts: { draft: 'old' }, chiefReplies: [{ text: 'legacy' }],
+  })]])
+  globalThis.localStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) }
+  globalThis.location = { origin: 'http://127.0.0.1' }
   const posts = []
   const core = {
     get: path => api(path.slice(5)),

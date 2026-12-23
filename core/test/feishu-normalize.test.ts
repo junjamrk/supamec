@@ -182,7 +182,8 @@ it('normalizes §7.6 message variants, preserves literal mentions, and handles u
     { type: 'link', label: 'b', url: 'https://example.invalid' }, mention, { type: 'text', text: 'c' }] }])
   assert.deepEqual(blocks('FILE', { file_key: 'k', file_name: '演示表' }), [{ type: 'file', ref: feishuRef(ctx, 'entity', 'k'), name: '演示表' }])
   assert.deepEqual(blocks('IMAGE', {}), [{ type: 'image', ref: feishuRef(ctx, 'message', id) }])
-  assert.deepEqual(blocks('STICKER', {}), [{ type: 'text', spans: [{ type: 'text', text: '[表情]' }] }])
+  assert.deepEqual(blocks('TEXT', { text: '[表情]' }), [{ type: 'text', spans: [{ type: 'text', text: '[表情]' }] }])
+  assert.deepEqual(blocks('STICKER', {}), [{ type: 'image', ref: feishuRef(ctx, 'message', id), alt: '[表情]' }])
   assert.deepEqual(blocks('MERGE_FORWARD', { messages: [{ msg_id: 'ch', content: '引述' }] }), [{ type: 'quote', ref: feishuRef(ctx, 'message', 'ch'), text: '引述' }])
   assert.deepEqual(blocks('MERGE_FORWARD', { count: 3 }), [{ type: 'system', text: '[合并转发 3 条]' }])
   assert.deepEqual(blocks('SHARE_CALENDAR_EVENT', { title: '会议', start_time: '10:00', location: '演示室' }), [

@@ -1,4 +1,5 @@
-const recorded = new Map([
+import { immutableMap } from '../../core/sdk/collections.ts'
+const recorded = immutableMap([
   ['请帮我核对发布清单里的版本号，回复我应该用哪一版。', '核对发布清单版本号'],
   ['请帮我确认发布说明里的链接能否打开。', '确认发布说明链接'],
   ['请帮我看下灰度看板的告警。', '查看灰度看板告警'],
@@ -11,7 +12,7 @@ const recorded = new Map([
 export const waitingText = '压测报告我周四发你。'
 export const waitingPlanText = '周五前我会给你排期表。'
 export const waitingGroupText = '我来把验收记录整理好发你。'
-const waiting = new Map([[waitingText, '压测报告'], [waitingPlanText, '排期表'], [waitingGroupText, '验收记录']])
+const waiting = immutableMap([[waitingText, '压测报告'], [waitingPlanText, '排期表'], [waitingGroupText, '验收记录']])
 
 // A fixed host port for --chat-triage, with separate label and evidence extraction responses.
 function answer(context) {

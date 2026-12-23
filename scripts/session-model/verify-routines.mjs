@@ -16,67 +16,74 @@ import { workPack } from '../../packs/work/index.ts'
 const state = mkdtempSync(join(tmpdir(), 'verify-routines-'))
 const db = join(state, 'store.sqlite')
 const owner = 'routine-owner'
-let nowMs = Date.parse('2026-12-18T01:00:23Z')
-const openScheduler = store => RoutineScheduler.fromStore(store, { nowMs: () => nowMs })
 
-function routineApi(deps) {
-  return async (method, suffix, data, expected = 200, options = {}) => {
-    const url = new URL('/api/routines' + suffix, 'http://localhost')
-    const req = Readable.from(data === undefined ? [] : [JSON.stringify(data)])
-    req.method = method
-    req.headers = { 'content-type': 'application/json', 'idempotency-key': options.key }
-    let status, body
-    const res = { writeHead(code) { status = code }, end(json) { body = JSON.parse(json) } }
-    const path = url.pathname.split('/').map(decodeURIComponent)
-    const auth = { owner, isOwnerToken: !options.sessionToken }
-    try {
-      assert.equal(await handleChiefAndOpsRoutes('routines', { req, res, path, url, auth, owner, deps, nowMs }), true)
-    } catch (error) {
-      if (!(error instanceof ApiError)) throw error
-      status = error.status
-      body = { error: error.message }
+async function verifyRoutines() {
+  let nowMs = Date.parse('2026-12-18T01:00:23Z')
+  const openScheduler = store => RoutineScheduler.fromStore(store, { nowMs: () => nowMs })
+
+  function routineApi(deps) {
+    return async (method, suffix, data, expected = 200, options = {}) => {
+      const url = new URL('/api/routines' + suffix, 'http://localhost')
+      const req = Readable.from(data === undefined ? [] : [JSON.stringify(data)])
+      req.method = method
+      req.headers = { 'content-type': 'application/json', 'idempotency-key': options.key }
+      let status, body
+      const res = { writeHead(code) { status = code }, end(json) { body = JSON.parse(json) } }
+      const path = url.pathname.split('/').map(decodeURIComponent)
+      const auth = { owner, isOwnerToken: !options.sessionToken }
+      try {
+        assert.equal(await handleChiefAndOpsRoutes('routines', { req, res, path, url, auth, owner, deps, nowMs }), true)
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error
+        status = error.status
+        body = { error: error.message }
+      }
+      assert.equal(status, expected, method + ' ' + suffix + ' ' + JSON.stringify(body))
+      if (status === 200) {
+        const pattern = path.length === 3 ? '/api/routines' : '/api/routines/{routineId}' + (path[4] ? '/' + path[4] : '')
+        const route = Object.values(contract).find(r => r.spec?.path === pattern && r.spec.method === method)
+        assert.deepEqual(route.spec.response.parse(body), body)
+      }
+      return body
     }
-    assert.equal(status, expected, method + ' ' + suffix + ' ' + JSON.stringify(body))
-    if (status === 200) {
-      const pattern = path.length === 3 ? '/api/routines' : '/api/routines/{routineId}' + (path[4] ? '/' + path[4] : '')
-      const route = Object.values(contract).find(r => r.spec?.path === pattern && r.spec.method === method)
-      assert.deepEqual(route.spec.response.parse(body), body)
+  }
+
+  async function apiFixture(store, scheduler) {
+    store.context.packRegistry.register(workPack)
+    const deps = {
+      store, clock: { now: () => new Date(nowMs) }, routineScheduler: scheduler,
+      sourceService: { installed: () => [], canDeliver: () => true },
+      harness: { store: store.harness, listPendingApprovals: () => [] },
     }
-    return body
+    const assistant = (specId, enabled = true) => store.harness.upsertAgentSpec({
+      specId, owner, enabled, name: specId, runtimeId: 'internal', role: 'worker', workspaceMode: 'inherit', autonomy: 'ask', sandboxTier: 'seatbelt_ro', nowMs,
+    })
+    assistant('helper')
+    assistant('helper-extra')
+    assistant('disabled', false)
+    assistant('deleted')
+    store.harness.deleteAgentSpec('deleted', { soft: true, nowMs })
+    const run = store.harness.createRun({ owner, title: 'Local worktree', nowMs })
+    store.harness.createSession({
+      runId: run.runId, agentSpecId: 'helper', runtimeId: 'internal', role: 'worker', cwd: state,
+      worktreePath: state, bootEpoch: 'local', sandboxTier: 'seatbelt_ro', nowMs,
+    })
+    for (const kind of ['dm', 'group']) {
+      const ref = 'ref:slack/local/conversation/' + kind
+      store.directory(ref, { ref, kind, title: kind, members: ['ref:slack/local/participant/peer'] }, new Date(nowMs).toISOString())
+    }
+    const directory = await sessionDirectory(deps, owner)
+    const id = (kind, specId) => directory.list().find(s => s.kind === kind && (!specId || s.specId === specId)).id
+    return { deps, assistant, id, api: routineApi(deps) }
   }
-}
 
-async function apiFixture(store, scheduler) {
-  store.context.packRegistry.register(workPack)
-  const deps = {
-    store, clock: { now: () => new Date(nowMs) }, routineScheduler: scheduler,
-    sourceService: { installed: () => [], canDeliver: () => true },
-    harness: { store: store.harness, listPendingApprovals: () => [] },
-  }
-  const assistant = (specId, enabled = true) => store.harness.upsertAgentSpec({
-    specId, owner, enabled, name: specId, runtimeId: 'internal', role: 'worker', workspaceMode: 'inherit', autonomy: 'ask', sandboxTier: 'seatbelt_ro', nowMs,
+  let store = new Store(db)
+  using cleanup = new DisposableStack()
+  cleanup.defer(() => {
+    store.close()
+    rmSync(state, { recursive: true, force: true })
   })
-  assistant('helper')
-  assistant('helper-extra')
-  assistant('disabled', false)
-  assistant('deleted')
-  store.harness.deleteAgentSpec('deleted', { soft: true, nowMs })
-  const run = store.harness.createRun({ owner, title: 'Local worktree', nowMs })
-  store.harness.createSession({
-    runId: run.runId, agentSpecId: 'helper', runtimeId: 'internal', role: 'worker', cwd: state,
-    worktreePath: state, bootEpoch: 'local', sandboxTier: 'seatbelt_ro', nowMs,
-  })
-  for (const kind of ['dm', 'group']) {
-    const ref = 'ref:slack/local/conversation/' + kind
-    store.directory(ref, { ref, kind, title: kind, members: ['ref:slack/local/participant/peer'] }, new Date(nowMs).toISOString())
-  }
-  const directory = await sessionDirectory(deps, owner)
-  const id = (kind, specId) => directory.list().find(s => s.kind === kind && (!specId || s.specId === specId)).id
-  return { deps, assistant, id, api: routineApi(deps) }
-}
 
-let store = new Store(db)
-try {
   const scheduler = openScheduler(store)
   const chief = seedChiefSpec(store.harness, owner, '', nowMs)
   const extension = scheduler.createRoutine({
@@ -329,7 +336,6 @@ try {
   assert.equal(confirmAction.endpoint, '/api/routines')
   assert.deepEqual((await api('POST', '', confirmAction.payload)).routine.match, { stream: 'selected' })
   console.log('PASS watch changes, scoped SLA escalations and daily check-ins use the same run ledger')
-} finally {
-  store.close()
-  rmSync(state, { recursive: true, force: true })
 }
+
+await verifyRoutines()

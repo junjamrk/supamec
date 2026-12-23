@@ -8,8 +8,10 @@ import {
   createSanitizedChunkForwarder,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
   stripLeakedToolCallXml,
+  wrapUntrustedData,
 } from './context-assembler.ts'
 import { ChiefSpecError } from './dispatch.ts'
+import { mainQuestion } from './main-conversation.ts'
 import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
@@ -129,7 +131,9 @@ export class ChiefAgent {
     const wakeupLines = wakeups.map(
       (w, idx) => `${idx + 1}. [${w.kind}${w.sourceSessionId ? ` from ${w.sourceSessionId}` : ''}] ${JSON.stringify(w.payload ?? {}).slice(0, 400)}`,
     )
-    const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', ...wakeupLines].join('\n')
+    const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', wrapUntrustedData(wakeupLines.join('\n'), {
+      nonce: ctx.store.harness.contextNonce(sessionId), source: 'wakeup',
+    }).wrapped].join('\n')
     const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
     const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked')
     const result = await this.ask({ question: prompt, sessionId, requestId: `wakeup_${batch}`, runId: durableSession.runId, limits: { maxTurns: 6 } }, { ...ctx, summarizingWakeup })
@@ -146,12 +150,12 @@ export class ChiefAgent {
     if (requestId) {
       const inflightKey = `${baseCtx.owner}\0chief_ask\0${requestId}`
       const pending = this.inflightRequests.get(inflightKey)
-      const question = input.mainConversation ? input.question.trim() : undefined
+      const question = mainQuestion(input, baseCtx.summarizingWakeup) ?? undefined
       if (pending) {
         if (question !== pending.question) throw new ChiefSpecError(409, 'Chief request ID already used')
         return { ...(await pending.result), requestId, deduplicated: true }
       }
-      if (input.mainConversation) {
+      if (question !== undefined) {
         if (this.activeConversations.has(baseCtx.owner)) throw new ChiefSpecError(409, 'Chief is still answering')
         this.activeConversations.add(baseCtx.owner)
       }
@@ -161,7 +165,7 @@ export class ChiefAgent {
         return await result
       } finally {
         this.inflightRequests.delete(inflightKey)
-        if (input.mainConversation) this.activeConversations.delete(baseCtx.owner)
+        if (question !== undefined) this.activeConversations.delete(baseCtx.owner)
       }
     }
     return this.executeAsk(input, baseCtx, undefined)
@@ -265,36 +269,41 @@ export class ChiefAgent {
           && turn.dispatch.kind === 'model'
           && !exec.aborted
           && !exec.approvalBlockedReason
-          && exec.loopRes.stoppedReason !== 'error'
-          && exec.loopRes.stoppedReason !== 'timeout'
-          && exec.loopRes.stoppedReason !== 'aborted'
-          && exec.loopRes.stoppedReason !== 'budget_exceeded'
+          && exec.loopRes.stoppedReason === 'completed'
         ) {
-          try {
-            const synthMessages = buildToolFreeSynthesisMessages(
-              turn.durableStore.loadTranscript(turn.sessionId),
-              turn.question,
-            )
-            const synthSensitivity = turn.resolvedCtx.maxSensitivity === 'normal'
-              ? 'normal'
-              : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'normal'))
-            const synthResp = await turn.dispatch.port.turn({
-              instructions: turn.instructions,
-              messages: synthMessages,
-              tools: [],
-              sensitivity: synthSensitivity,
-              model: turn.effectiveModel,
-              timeoutMs: Math.max(1_000, turn.timeoutMs - Math.max(0, this.now() - turn.startedAt)),
-            })
-            exec.usage.inputTokens += synthResp.usage.inputTokens
-            exec.usage.cachedInputTokens += synthResp.usage.cachedInputTokens
-            exec.usage.outputTokens += synthResp.usage.outputTokens
-            exec.usage.totalTokens += synthResp.usage.totalTokens
-            const synthClean = stripLeakedToolCallXml(synthResp.text).cleaned
-            exec.loopRes.text = synthClean || (turn.draftKeys.length > 0 ? '草稿已生成，等待你确认后才会发送。' : '')
-          } catch {
-            if (turn.draftKeys.length > 0) {
-              exec.loopRes.text = '草稿已生成，等待你确认后才会发送。'
+          const remainingMs = turn.timeoutMs - Math.max(0, this.now() - turn.startedAt)
+          if (exec.loopRes.turns >= turn.maxTurns) exec.loopRes.stoppedReason = 'max_turns'
+          else if (remainingMs <= 0) exec.loopRes.stoppedReason = 'timeout'
+          else {
+            try {
+              const synthMessages = buildToolFreeSynthesisMessages(
+                turn.durableStore.loadTranscript(turn.sessionId, turn.modelContext.scope),
+                turn.question,
+              )
+              const synthSensitivity = turn.resolvedCtx.maxSensitivity === 'normal'
+                ? 'normal'
+                : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'normal'))
+              const synthResp = await turn.dispatch.port.turn({
+                instructions: turn.instructions,
+                messages: synthMessages,
+                tools: [],
+                sensitivity: synthSensitivity,
+                model: turn.effectiveModel,
+                timeoutMs: remainingMs,
+              })
+              exec.loopRes.turns++
+              exec.usage.inputTokens += synthResp.usage.inputTokens
+              exec.usage.cachedInputTokens += synthResp.usage.cachedInputTokens
+              exec.usage.outputTokens += synthResp.usage.outputTokens
+              exec.usage.totalTokens += synthResp.usage.totalTokens
+              if (exec.usage.totalTokens >= turn.maxTotalTokens) exec.loopRes.stoppedReason = 'budget_exceeded'
+              if (this.now() - turn.startedAt >= turn.timeoutMs) exec.loopRes.stoppedReason = 'timeout'
+              const synthClean = stripLeakedToolCallXml(synthResp.text).cleaned
+              exec.loopRes.text = synthClean || (turn.draftKeys.length > 0 ? '草稿已生成，等待你确认后才会发送。' : '')
+            } catch {
+              if (turn.draftKeys.length > 0) {
+                exec.loopRes.text = '草稿已生成，等待你确认后才会发送。'
+              }
             }
           }
         }

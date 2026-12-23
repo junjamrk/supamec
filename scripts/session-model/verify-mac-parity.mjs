@@ -5,6 +5,7 @@
 // node scripts/session-model/verify-mac-parity.mjs <check binary> <output dir> [zh|en] [light|dark] [wide|compact] [--switch --against=<dir>]
 //   --switch            launch in the other language and switch to [zh|en] through the app's own control while it runs
 //   --against=<dir>     compare each page's accessible text (texts.json) with a fresh launch's walk in <dir>
+import { immutableMap } from '../../core/sdk/collections.ts'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { nativeProgram } from './native-program.mjs'
@@ -32,7 +33,7 @@ assert(port >= 5440 && port <= 5459, 'Mac parity ports are 5440–5459')
 // and groups, so fill the rest with Core's own derivation, as a real Core would answer.
 const { sessionAvatar } = await import('../../core/sessions/avatar.ts')
 const responses = parityResponses(language)
-const specAvatar = new Map((responses['/api/harness/specs']?.specs ?? []).map(spec => [spec.specId, spec.avatar]))
+const specAvatar = immutableMap((responses['/api/harness/specs']?.specs ?? []).map(spec => [spec.specId, spec.avatar]))
 const withAvatar = record => record && !record.avatar
   ? { ...record, avatar: sessionAvatar({ id: record.id, kind: record.kind, title: record.title, key: [record.id], avatar: specAvatar.get(record.specId) }) }
   : record
@@ -40,7 +41,7 @@ for (const [key, body] of Object.entries(responses)) {
   if (key === '/api/sessions') body.sessions = body.sessions.map(withAvatar)
   else if (/^\/api\/sessions\/[^/]+$/u.test(key) && body?.session) body.session = withAvatar(body.session)
 }
-const recorded = new Map(Object.entries(responses))
+const recorded = immutableMap(Object.entries(responses))
 const PAGES = [
   'chief', 'setup-chief', 'assistant-codex', 'setup-codex', 'assistant-claude', 'setup-claude', 'assistant-opencode',
   'setup-opencode', 'brain-you', 'brain-knowledge', 'brain-skills', 'brain-cli', 'brain-learning', 'oc_demo_lin',

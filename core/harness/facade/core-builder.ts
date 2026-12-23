@@ -1,3 +1,4 @@
+import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -9,6 +10,7 @@ import {
   type RuntimeSessionHandle,
 } from '../../runtime/adapter.ts'
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
+import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
 import { packageTestCommand } from '../coding-evidence.ts'
@@ -31,7 +33,6 @@ import {
   type HandoffResult,
   type HarnessCoreState,
   type HarnessEngineOptions,
-  type ApprovalWaiterOutcome,
   type RegisteredEngineTool,
   type SessionProgressTracker,
   type SpawnResult,
@@ -68,7 +69,7 @@ export function createHarnessCoreState(
   const lcmManagers = new Map<string, LcmContextManager>()
   const runtimeHandles = new Map<string, RuntimeSessionHandle>()
   const launchingSessions = new Set<string>()
-  const approvalWaiters = new Map<string, (outcome: ApprovalWaiterOutcome) => void>()
+  const approvalWaiters: HarnessCoreState['approvalWaiters'] = new Map()
   const sessionToolsDeny = new Map<string, Set<string>>()
   const inflightSpawns = new Map<string, Promise<SpawnResult>>()
   const inflightHandoffs = new Map<string, Promise<HandoffResult>>()
@@ -253,7 +254,7 @@ export function createHarnessCoreState(
           )
         }
         if (denyOverrides.has('__READ_ONLY__')) {
-          for (const writeName of ['write_file', 'edit_file', 'apply_patch', 'git_commit', 'git_push', 'create_draft', 'submit_draft', 'execute_external_action', 'record_reversible_write', 'define_agent', 'spawn', 'harness_spawn', 'run_workflow', 'task_create', 'task_claim', 'task_update', 'switch_model']) {
+          for (const writeName of ['write_file', 'edit_file', 'apply_patch', 'git_commit', 'git_push', 'create_draft', 'submit_draft', 'execute_external_action', 'record_reversible_write', 'define_agent', 'spawn', 'harness_spawn', 'invoke_subagent', 'send_message', 'run_workflow', 'task_create', 'task_claim', 'task_update', 'switch_model']) {
             allowed.delete(writeName)
           }
         }
@@ -290,11 +291,8 @@ export function createHarnessCoreState(
       }
     }
 
-    if (session.kind === 'helper' || session.role === 'helper') {
-      allowed.delete('define_agent')
-      allowed.delete('spawn')
-      allowed.delete('harness_spawn')
-      allowed.delete('handoff_to_agent')
+    if (session.parentSessionId || session.depth || session.kind === 'helper' || session.role === 'helper') {
+      for (const name of HELPER_STRIPPED_TOOLS) allowed.delete(name)
     }
     return allowed
   }
@@ -437,6 +435,11 @@ export function createHarnessCoreState(
     },
     validateSandboxFloor: (runtimeId, sandboxTier) => {
       const canonical = extractCanonicalRuntimeId(runtimeId)
+      const adapterId = resolveRuntimeAdapter(runtimeId)?.id ?? canonical
+      if ((isAcpAdapterId(adapterId) && !ACP_TIERS.includes(sandboxTier))
+        || ((canonical === 'codex' || canonical === 'claude') && sandboxTier === 'srt')) {
+        throw new HarnessPolicyError('sandbox_violation', 'I7', `${runtimeId} does not support sandbox tier ${sandboxTier}`)
+      }
       if ((canonical === 'pty' || canonical === 'opencode') && sandboxTier !== 'srt' && sandboxTier !== 'seatbelt_egress' && sandboxTier !== 'microvm' && sandboxTier !== 'ssh_remote') {
         throw new HarnessPolicyError(
           'sandbox_violation',

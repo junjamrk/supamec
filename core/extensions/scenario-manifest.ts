@@ -22,15 +22,21 @@ const sessionUnits = {
   superagent: 'singleton', brain: 'singleton', assistant: 'per-assistant', person: 'per-counterpart-per-source',
   group: 'per-stream', connection: 'per-connection', worktree: 'per-worktree', app: 'per-installation',
 } as const satisfies Record<z.infer<typeof sessionKind>, string>
+export const appSurfaces = Object.freeze(['builtin:feed', 'builtin:review'])
+const sessionSurfaces: Readonly<Record<z.infer<typeof sessionKind>, readonly string[]>> = {
+  superagent: ['builtin:chief'], brain: ['builtin:brain'], assistant: ['builtin:assistant'],
+  person: ['builtin:conversation'], group: ['builtin:conversation'], connection: ['builtin:review'],
+  worktree: ['builtin:worktree'], app: appSurfaces,
+}
 const session = z.object({
   kind: sessionKind, unit: z.enum(['singleton', 'per-assistant', 'per-counterpart-per-source', 'per-stream',
     'per-connection', 'per-worktree', 'per-installation']),
-  surface: z.union([
-    z.enum(['builtin:conversation', 'builtin:feed', 'builtin:board', 'builtin:review', 'builtin:canvas',
-      'builtin:table', 'builtin:page', 'builtin:chief', 'builtin:brain', 'builtin:assistant', 'builtin:worktree']),
-    z.string().startsWith('ui://').max(256),
-  ]),
-}).strict()
+  surface: z.string().max(256),
+}).strict().superRefine(({ kind, surface }, ctx) => {
+  if (sessionSurfaces[kind].includes(surface) || (kind === 'app' && surface.startsWith('ui://'))) return
+  const name = /^builtin:[a-z0-9-]{1,64}$/u.test(surface) ? surface : 'this surface'
+  ctx.addIssue({ code: 'custom', path: ['surface'], message: 'No renderer for ' + name + ' in ' + kind + ' sessions' })
+})
 export const scenarioActionSchema = z.object({
   id: identifier, audience: z.literal('from-session'), defaultLevel: autonomyLevelSchema,
   kind: z.enum(['reply', 'review', 'order', 'local_work']), delivery: z.enum(['source', 'simulation']),

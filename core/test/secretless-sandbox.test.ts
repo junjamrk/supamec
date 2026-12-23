@@ -5,6 +5,7 @@ import { promisify } from 'node:util'
 import { X509Certificate } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -235,6 +236,7 @@ describe('Secretless Sandbox, TLS MITM EgressBroker & R5 Runtime Contracts', () 
         join(workspace, '.env'),
         join(workspace, '.env.local'),
         join(privateBrainDir, 'diary.md'),
+        join(workBrainDir, 'work.md'),
         join(mecDir, 'vault.enc.json'),
         join(mecDir, 'super-agent.sqlite'),
       ]
@@ -272,7 +274,9 @@ describe('Secretless Sandbox, TLS MITM EgressBroker & R5 Runtime Contracts', () 
       assert.match(profile, /\(deny default\)/)
       assert.match(profile, /\(deny file-read\* \(regex/)
       assert.ok(profile.includes(`(allow file-read* (subpath "${workspace}"))`))
-      assert.ok(profile.includes(`(allow file-read* (subpath "${workBrainDir}"))`))
+      assert.ok(profile.includes(`(allow file-read* (subpath "${sessionTmpDir}"))`))
+      assert.ok(profile.includes(`(deny file-read* (subpath "${workBrainDir}"))`))
+      assert.equal(profile.includes(`(allow file-read* (subpath "${workBrainDir}"))`), false)
       assert.ok(profile.includes('vault\\.enc\\.json'))
       assert.ok(profile.includes('super-agent\\.sqlite'))
       assert.ok(profile.includes('private-brain'))
@@ -290,11 +294,11 @@ describe('Secretless Sandbox, TLS MITM EgressBroker & R5 Runtime Contracts', () 
         assert.equal(okWork.status, 0, okWork.stderr)
         assert.equal(okWork.stdout, 'WORKSPACE_OK')
 
-        const okBrain = spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '/bin/cat', join(workBrainDir, 'work.md')], {
+        const okTmp = spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '/bin/cat', join(sessionTmpDir, 'scratch.txt')], {
           encoding: 'utf8',
         })
-        assert.equal(okBrain.status, 0, okBrain.stderr)
-        assert.equal(okBrain.stdout, 'WORK_OK')
+        assert.equal(okTmp.status, 0, okTmp.stderr)
+        assert.equal(okTmp.stdout, 'TMP_OK')
 
         for (const secretPath of sensitiveFiles) {
           const denied = spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '/bin/cat', secretPath], {
@@ -355,8 +359,10 @@ describe('Secretless Sandbox, TLS MITM EgressBroker & R5 Runtime Contracts', () 
         (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
       )
 
-      const spec = buildLinuxBwrapSandboxSpec({
+      const readDir = mkdtempSync(join(tmp, 'read-'))
+      const build = (readPath: string) => buildLinuxBwrapSandboxSpec({
         cwd: workDir,
+        extraReadAllowlist: [readPath],
         command: '/usr/bin/node',
         args: ['-v'],
         homeDir,
@@ -365,11 +371,15 @@ describe('Secretless Sandbox, TLS MITM EgressBroker & R5 Runtime Contracts', () 
         rlimits: { maxCpuSeconds: 90, maxMemoryMb: 512, maxProcs: 24, maxOpenFiles: 256 },
         binaryResolver: (bin) => (bin === 'bwrap' ? '/usr/bin/bwrap' : null),
       })
+      assert.throws(() => build(workBrainDir), { code: 'policy_violation', message: /Mount overlaps blocked/ })
+      const spec = build(readDir)
       assert.equal(spec.bwrapBinary, '/usr/bin/bwrap')
       assert.ok(spec.args.includes('--unshare-all'))
       assert.ok(spec.args.includes('--die-with-parent'))
       assert.ok(spec.args.includes('--ro-bind'))
-      assert.ok(spec.args.includes(workBrainDir))
+      assert.ok(spec.blockedDirs.includes(workBrainDir))
+      assert.equal(spec.args.includes(workBrainDir), false)
+      assert.equal(spec.args[spec.args.indexOf(readDir) - 1], '--ro-bind')
       assert.ok(spec.args.includes('--bind'))
       assert.ok(spec.args.includes(workDir))
       assert.ok(spec.args.includes('/bin/sh'))
@@ -811,8 +821,8 @@ child.on('close', (code) => process.exit(code ?? 0));
     // 2. Linux bwrap spec includes --unshare-net, UDS bind, socat bridge, caCertPath ro-bind, and loopback proxy env
     const udsSock = join(tmp, 'egress.sock')
     writeFileSync(udsSock, '', 'utf8')
-    const bwrapSpec = buildLinuxBwrapSandboxSpec({
-      cwd: tmp,
+    const build = (cwd: string, caCertPath: string) => buildLinuxBwrapSandboxSpec({
+      cwd,
       command: '/usr/bin/node',
       args: ['-v'],
       homeDir: fakeHome,
@@ -822,18 +832,27 @@ child.on('close', (code) => process.exit(code ?? 0));
       socatBridgePort: 18123,
       binaryResolver: (bin) => (bin === 'bwrap' ? '/usr/bin/bwrap' : bin === 'socat' ? '/usr/bin/socat' : null),
     })
+    const workspace = mkdtempSync(join(tmp, 'workspace-'))
+    const publicCa = join(tmp, 'ca.pem')
+    copyFileSync(caCertPath, publicCa)
+    const overlap = { code: 'policy_violation', message: /Mount overlaps blocked sensitive directory/ }
+    assert.throws(() => build(tmp, caCertPath), overlap)
+    assert.throws(() => build(tmp, publicCa), overlap)
+    assert.throws(() => build(workspace, caCertPath), overlap)
+    const bwrapSpec = build(workspace, publicCa)
     assert.equal(bwrapSpec.unshareNet, true)
     assert.ok(bwrapSpec.args.includes('--unshare-net'))
     assert.ok(bwrapSpec.args.includes(udsSock))
-    assert.ok(bwrapSpec.args.includes(caCertPath))
+    assert.ok(bwrapSpec.args.includes(publicCa))
+    assert.equal(bwrapSpec.args[bwrapSpec.args.indexOf(publicCa) - 1], '--ro-bind')
     assert.match(bwrapSpec.args.join(' '), /TCP-LISTEN:18123,bind=127\.0\.0\.1,fork,reuseaddr UNIX-CONNECT:/)
     assert.equal(bwrapSpec.env.HTTP_PROXY, 'http://mec:aiust_v1.test.tok@127.0.0.1:18123')
     assert.equal(bwrapSpec.env.HTTPS_PROXY, 'http://mec:aiust_v1.test.tok@127.0.0.1:18123')
     assert.equal(bwrapSpec.env.http_proxy, bwrapSpec.env.HTTP_PROXY)
     assert.equal(bwrapSpec.env.https_proxy, bwrapSpec.env.HTTPS_PROXY)
-    assert.equal(bwrapSpec.env.SSL_CERT_FILE, caCertPath)
-    assert.equal(bwrapSpec.env.NODE_EXTRA_CA_CERTS, caCertPath)
-    assert.equal(bwrapSpec.env.GIT_SSL_CAINFO, caCertPath)
+    assert.equal(bwrapSpec.env.SSL_CERT_FILE, publicCa)
+    assert.equal(bwrapSpec.env.NODE_EXTRA_CA_CERTS, publicCa)
+    assert.equal(bwrapSpec.env.GIT_SSL_CAINFO, publicCa)
     assert.equal(bwrapSpec.env.MEC_EGRESS_PROXY_PORT, '18123')
 
     // 3. runSandboxedCommand fails closed (ZERO env_only fallback) when sandbox binary missing or unsupported platform
@@ -886,12 +905,12 @@ child.on('close', (code) => process.exit(code ?? 0));
     assert.equal(macCalls[0]!.env.MEC_EGRESS_PROXY_PORT, '41234')
 
     const linuxRes = await runSandboxedCommand({
-      cwd: tmp,
+      cwd: workspace,
       command: '/bin/echo',
       args: ['ok'],
       platform: 'linux',
       udsProxySocketPath: udsSock,
-      caCertPath,
+      caCertPath: publicCa,
       binaryResolver: (bin) => (bin === 'bwrap' ? '/usr/bin/bwrap' : bin === 'socat' ? '/usr/bin/socat' : null),
       commandRunner: async (cmd, args) => {
         assert.equal(cmd, '/usr/bin/bwrap')

@@ -5,6 +5,7 @@ public enum DesktopMigration {
   private static let migrationKey = "supamec.preferencesMigration.v1"
   private static let permissionNoticeKey = "supamec.privacyNoticeAcknowledged.v1"
 
+  static let coreLaunchKeys: Set<String> = ["MEC_CORE_TOKEN", "MEC_CORE_URL", "AIU_CORE_TOKEN", "AIU_CORE_URL"]
   public static let currentLaunchEnvironment = launchEnvironment(in: ProcessInfo.processInfo.environment)
 
   private static let warnAboutPreviousEnvironment: Void = {

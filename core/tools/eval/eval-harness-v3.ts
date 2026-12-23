@@ -5,7 +5,7 @@ import { tokenizeForLexicalMatch } from '../../knowledge/ace-curator.ts'
 import { segmentForCjkFts } from '../../knowledge/cjk-fts.ts'
 import type { KbClaimRecord } from '../../knowledge/claims-store.ts'
 import type { BrainCallerKind } from '../../knowledge/dual-brain.ts'
-import type { MemoryRouter, RetrieveMemoryResult } from '../../knowledge/memory-router.ts'
+import type { MemoryRouter, RetrieveMemoryInput, RetrieveMemoryResult } from '../../knowledge/memory-router.ts'
 import type { BrainKind, SensitivityLevel } from '../../knowledge/trust.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import { runRawGrepBaselineResults } from './v3-baselines.ts'
@@ -112,6 +112,8 @@ export {
   type SkillShadowSandboxResult,
   type SystemEvalReport,
 }
+
+type EvaluationOptions = Pick<RetrieveMemoryInput, 'accountId' | 'appliesTo'> & { owner?: string, useLlmJudge?: boolean }
 
 function minRequiredTokens(len: number): number {
   return len >= 3 ? 2 : 1
@@ -424,7 +426,7 @@ export class EvalHarnessV3 {
 
   async evaluateMemoryV3(
     questions: readonly EvalQuestion[],
-    opts: { owner?: string, useLlmJudge?: boolean } = {},
+    opts: EvaluationOptions = {},
   ): Promise<SystemEvalReport> {
     const owner = opts.owner ?? 'owner'
     await this.router.init(owner)
@@ -436,6 +438,8 @@ export class EvalHarnessV3 {
 
       const retrieval = await this.router.retrieve({
         owner,
+        accountId: opts.accountId,
+        appliesTo: opts.appliesTo,
         query: q.question,
         caller,
         maxSensitivity,
@@ -515,7 +519,7 @@ export class EvalHarnessV3 {
 
   async runComparativeBenchmark(
     questions: readonly EvalQuestion[],
-    opts: { owner?: string, useLlmJudge?: boolean } = {},
+    opts: EvaluationOptions = {},
   ): Promise<ComparativeEvalSummary> {
     const noMemory = this.runNoMemoryBaseline(questions)
     const rawGrep = this.runRawGrepBaseline(questions, opts)

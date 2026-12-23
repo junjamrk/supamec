@@ -342,18 +342,19 @@ describe('Dynamic Harness Engine (B3)', () => {
       })
       assert.equal(rootSession!.providerCeiling, 'unknown')
 
-      // Sandbox floor rejects nested srt on local:codex and non-srt on local:opencode
-      await assert.rejects(
-        () => engine.spawn({
-          runId: run.runId,
-          source: 'owner_ui',
-          mode: 'single',
-          runtimeId: 'local:codex',
-          sandboxTier: 'srt',
-          cwd: '/tmp',
-        }),
-        (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation' && err.invariant === 'I7',
-      )
+      for (const runtimeId of ['local:codex', 'local:claude', 'acp:fixture']) {
+        await assert.rejects(
+          () => engine.spawn({
+            runId: run.runId,
+            source: 'owner_ui',
+            mode: 'single',
+            runtimeId,
+            sandboxTier: 'srt',
+            cwd: '/tmp',
+          }),
+          (err: unknown) => err instanceof HarnessPolicyError && err.code === 'sandbox_violation' && err.invariant === 'I7',
+        )
+      }
       await assert.rejects(
         () => engine.spawn({
           runId: run.runId,
@@ -1168,7 +1169,7 @@ describe('Dynamic Harness Engine (B3)', () => {
       const startedInputs: Array<Record<string, unknown>> = []
       const registry = new RuntimeRegistry()
       const fakeCodex: RuntimeAdapter = {
-        id: 'codex',
+        id: 'acp:codex',
         async probe(): Promise<RuntimeProbeResult> {
           return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_rw'] }
         },
@@ -1177,7 +1178,7 @@ describe('Dynamic Harness Engine (B3)', () => {
           return {
             sessionId: input.sessionId,
             runId: input.runId,
-            runtimeId: 'codex',
+            runtimeId: this.id,
             sandboxTier: input.sandboxTier,
             nativeSessionId: 'codex-native-1',
           }
@@ -1192,7 +1193,7 @@ describe('Dynamic Harness Engine (B3)', () => {
               type: 'started',
               sessionId: handle.sessionId,
               runId: handle.runId,
-              runtimeId: 'codex',
+              runtimeId: handle.runtimeId,
               ts: new Date().toISOString(),
               nativeSessionId: 'codex-native-1',
             })
@@ -1200,7 +1201,7 @@ describe('Dynamic Harness Engine (B3)', () => {
               type: 'completed',
               sessionId: handle.sessionId,
               runId: handle.runId,
-              runtimeId: 'codex',
+              runtimeId: handle.runtimeId,
               ts: new Date().toISOString(),
               text: 'Codex done',
               nativeSessionId: 'codex-native-1',
@@ -1222,7 +1223,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         loopbackProxyPort: 18443,
         caCertPath: join(dir, 'ca.pem'),
         sessionTokenSecret: 'm6-secret',
-        enableStdioMcpMount: true,
+        coreMcpServerUrl: 'http://127.0.0.1:18444/mcp',
         runCanaryProbeOnSpawn: false,
       })
 
@@ -1281,20 +1282,22 @@ describe('Dynamic Harness Engine (B3)', () => {
         owner: 'owner',
         name: 'Codex Ext Default Egress',
         role: 'coder',
-        runtimeId: 'codex',
+        runtimeId: 'acp:codex',
         sandboxTier: 'seatbelt_rw',
         maxSensitivity: 'normal',
         tools: ['code_edit', 'read_skill'],
-        memoryScope: 'run',
+        memoryScope: 'work',
         egress: { allowedDomains: [], secrets: [] },
         enabled: true,
       })
 
-      const { run, rootSession } = engine.startRun({
+      const start = (cwd: string) => engine.startRun({
         owner: 'owner',
         title: 'M6 Tool & Memory Test',
-        rootSession: { runtimeId: 'internal', role: 'chief_coordinator', cwd: dir, sandboxTier: 'seatbelt_rw' },
+        rootSession: { runtimeId: 'internal', role: 'chief_coordinator', cwd, sandboxTier: 'seatbelt_rw' },
       })
+      assert.throws(() => start(dir), { code: 'sandbox_violation', invariant: 'I7', message: /protected memory/ })
+      const { run, rootSession } = start(mkdtempSync(join(dir, 'workspace-')))
 
       const sInherit = await engine.spawn({
         runId: run.runId,
@@ -1363,10 +1366,43 @@ describe('Dynamic Harness Engine (B3)', () => {
         assert.equal(verifiedDefaultToken.claims.allowedDomains, undefined)
         assert.equal(verifiedDefaultToken.claims.egressAllowedSecrets, undefined)
       }
-      const extraArgs = startedInputs[0]!.extraArgs as string[] | undefined
-      assert.ok(Array.isArray(extraArgs) && extraArgs.some((a) => a.includes('mcp_servers.')), 'Expected Codex -c mcp_servers arg')
-      assert.match(String(startedInputs[0]!.systemPrompt), /Rule 1: Never leak credentials/)
+      // 新旧名称均解析到同一 ACP 程序。只许在会话内挂载签名 HTTP 服务。
+      for (const { sessions } of [sCodex, sCodexDefault]) {
+        assert.equal(store.harness.getSession(sessions[0]!.sessionId)!.appliedModel, null)
+      }
+      assert.deepEqual(startedInputs.map(input => input.model), [undefined, undefined])
+      assert.deepEqual(startedInputs.map(input => input.workspacePermission), ['ask', 'ask'])
+      const transcripts = [sCodex, sCodexDefault].map(result =>
+        store.harness.loadTranscript(result.sessions[0]!.sessionId).map(message => message.content))
+      assert.deepEqual(transcripts, [['Run codex task', 'Codex done'], ['Run codex task with default egress', 'Codex done']])
+      assert.deepEqual(startedInputs.map(input => Array.isArray(input.mcpServers)), [true, true])
+      for (const [index, token] of [egressToken, defaultEgressToken].entries()) {
+        assert.equal(startedInputs[index]!.extraArgs, undefined)
+        assert.deepEqual(startedInputs[index]!.mcpServers, [{
+          type: 'http',
+          name: 'mec-core',
+          url: 'http://127.0.0.1:18444/mcp',
+          headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
+        }])
+      }
+      assert.match(String(startedInputs[0]!.systemPrompt), /Done:Inspect code/)
+      assert.doesNotMatch(String(startedInputs[0]!.systemPrompt), /Rule 1: Never leak credentials/)
       assert.doesNotMatch(String(startedInputs[0]!.systemPrompt), /Active sprint: M6 migration/)
+      assert.match(String(startedInputs[1]!.systemPrompt), /Rule 1: Never leak credentials/)
+      assert.doesNotMatch(String(startedInputs[1]!.systemPrompt), /Active sprint: M6 migration/)
+
+      // 同名的直接适配器优先，不得凭请求名授予 ACP 挂载。
+      registry.register({ ...fakeCodex, id: 'codex' })
+      const independent = start(rootSession!.cwd)
+      const direct = await engine.spawn({
+        runId: independent.run.runId, parentSessionId: independent.rootSession!.sessionId, mode: 'single',
+        agentSpecId: 'codex-ext', prompt: 'Direct adapter', autoStart: true,
+      })
+      assert.equal(await engine.waitForSessionIdle(direct.sessions[0]!.sessionId, 5_000), true)
+      assert.equal(startedInputs.length, 3)
+      assert.equal(startedInputs[2]!.mcpServers, undefined)
+      assert.equal(startedInputs[2]!.extraArgs, undefined)
+      assert.equal(startedInputs[2]!.model, independent.rootSession!.model)
 
       // 4. DAG auto-claim & auto-launch for deferred dependent task
       const dagSpawn = await engine.spawn({
@@ -1383,7 +1419,9 @@ describe('Dynamic Harness Engine (B3)', () => {
       const t1Session = dagSpawn.sessions[0]!
       const t2Session = dagSpawn.sessions[1]!
       assert.equal(t2Session.state, 'waiting')
-      assert.match(t2Session.summary ?? '', /\[deferred_task:m6_t2\]/)
+      assert.equal(t2Session.summary, 'Assigned task: Step 2 Deploy')
+      const pending = store.harness.orchestration.listDispatches({ runId: run.runId, owner: 'owner', taskId: 'm6_t2' })
+      assert.deepEqual(pending.map(d => [d.sessionId, d.status]), [[t2Session.sessionId, 'pending']])
       const t1Record = store.harness.getTask('m6_t1')!
       engine.updateTask({
         runId: run.runId,

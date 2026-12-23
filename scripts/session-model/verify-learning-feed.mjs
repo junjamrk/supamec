@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { getLearningFeed, undoLearningFeedItem } from '../../core/api/routes/learning-feed.contract.ts'
 import { handleLearningFeed } from '../../core/api/routes/learning-feed.ts'
+import { VirtualClock } from '../../core/clock.ts'
 import { DreamEngine, DREAM_FACT_PROMOTION } from '../../core/knowledge/dream.ts'
 import { DualBrainKB } from '../../core/knowledge/dual-brain.ts'
 import { EvolutionService } from '../../core/knowledge/evolution/service.ts'
@@ -23,8 +24,8 @@ const stateDir = join(home, 'state')
 mkdirSync(join(home, '.claude'))
 const owner = 'local-owner'
 const start = Date.UTC(2026, 6, 1)
-let now = start
-const nowMs = () => now
+const clock = new VirtualClock(start)
+const nowMs = () => clock.now().getTime()
 const store = new Store(join(home, 'ledger.sqlite'))
 const db = store.rawDb
 const dualBrain = new DualBrainKB({ store, baseDir: join(home, 'brains'), nowMs })
@@ -38,7 +39,7 @@ const evolutionService = new EvolutionService({
   regressionDir: join(home, 'regressions'), tombstoneFilePath: join(home, 'tombstones.json'),
 })
 const replay = new ReplayCoordinator({ owner, db, learning, evolution: evolutionService, skillPublisher: skillLoader.publisher, nowMs })
-const deps = { owner, store, memoryRouter, policyGate, dreamEngine, evolutionService, learning, skillLoader, clock: { now: () => new Date(now) } }
+const deps = { owner, store, memoryRouter, policyGate, dreamEngine, evolutionService, learning, skillLoader, clock }
 
 async function request(method, suffix, expected = 200, options = {}) {
   const url = new URL('/api/learning/feed' + suffix, 'http://localhost')
@@ -51,7 +52,7 @@ async function request(method, suffix, expected = 200, options = {}) {
   const auth = { owner: principal, sessionClaims: null, isOwnerToken: !options.session }
   assert.equal(await handleLearningFeed({
     req, res, path: url.pathname.split('/'), url, owner: principal, auth,
-    deps: { ...deps, ...options.deps }, nowMs: options.at ?? now, now: new Date(now),
+    deps: { ...deps, ...options.deps }, nowMs: options.at ?? nowMs(), now: clock.now(),
   }), true)
   assert.ok([expected].flat().includes(status), method + ' ' + suffix + ' ' + status + ' ' + JSON.stringify(body).slice(0, 250))
   if (status === 200) {
@@ -71,7 +72,7 @@ async function find(source, sourceId) {
 }
 
 // An owner-filed proposal is the one row left that waits on the owner.
-function propose(key, at = now) {
+function propose(key, at = nowMs()) {
   const proposalId = 'proposal-' + key
   store.ops.insertLearningProposal({ owner, proposalId, kind: 'disclosure_rule', scopeKey: 'project', payload: { title: key }, createdAt: at })
   return { id: proposalId }
@@ -79,7 +80,7 @@ function propose(key, at = now) {
 
 function feedback(index) {
   store.claims.recordLearningSignal({
-    owner, kind: 'funnel_feedback', createdAt: new Date(now).toISOString(),
+    owner, kind: 'funnel_feedback', createdAt: clock.now().toISOString(),
     payload: { action: 'promote', candidateId: 'change-' + index, sender: 'sender' },
   })
 }
@@ -125,7 +126,7 @@ async function verifyReplay() {
   const generation = () => learning.generations.get(owner, generationId)
   const states = () => item.artifacts.map(a => learning.ledger.getArtifact(owner, a.artifactId).status)
 
-  await undo(item, 409, { at: now + ROLLBACK_WINDOW_MS + 1 })
+  await undo(item, 409, { at: nowMs() + ROLLBACK_WINDOW_MS + 1 })
   await undo(item, 409, { deps: { learning: undefined } })
   await undo(item, 404, { owner: 'another-owner' })
   assert.equal(generation().revertedBySeq, null)
@@ -141,7 +142,7 @@ async function verifyReplay() {
   assert.deepEqual(states(), ['active', 'active'])
   assert.equal(store.packKv.list(owner, 'kb', 'learning_feed_undo:generation:').length, 0)
   skillLoader.publisher.rollback(item.skillSlug, 'newer')
-  now++
+  await clock.advanceBy(1)
   assert.deepEqual(await undo(item), { ok: true, id: item.id })
   await undo(item, 409)
   assert.deepEqual(states(), ['retired', 'retired'])
@@ -161,8 +162,8 @@ async function verifyReplay() {
 async function verifyDream() {
   const brain = 'work'
   const dreamId = 'dream_facts'
-  const promotion = { owner, brain, dreamId, nowMs: now, ...DREAM_FACT_PROMOTION }
-  const at = new Date(now).toISOString()
+  const promotion = { owner, brain, dreamId, nowMs: nowMs(), ...DREAM_FACT_PROMOTION }
+  const at = clock.now().toISOString()
   const claim = { owner, brain, subjectId: 'project', predicate: 'status_note', qualifier: 'state', value: 'ready',
     effect: 'changes', trustTag: 'owner_verified', sensitivity: 'normal', decayTier: 'event_1w', confidence: 0.95,
     recordedAt: at, occurredAt: at }
@@ -173,7 +174,7 @@ async function verifyDream() {
   const base = {
     owner, dreamId, triggerKind: 'nightly', branchName: 'dream/work/' + dreamId, layer: 'L2_nightly',
     baseSha: 'a'.repeat(40), headSha: 'a'.repeat(40), status: 'committed', worktreePath: home,
-    diffSummary: 'One fact promoted', createdAt: now,
+    diffSummary: 'One fact promoted', createdAt: nowMs(),
   }
   runs.insertDreamRun(base)
   runs.insertDreamRun({ ...base, dreamId: 'dream_empty', diffSummary: 'No changes' })
@@ -211,7 +212,8 @@ async function verifyDream() {
   runs.insertDreamRun({ ...base, dreamId: next, branchName: 'dream/work/' + next })
   const stale = await find('dream', next)
   assert.equal(stale.canUndo, true)
-  store.claims.upvoteClaim(owner, protectedId, new Date(++now).toISOString())
+  await clock.advanceBy(1)
+  store.claims.upvoteClaim(owner, protectedId, clock.now().toISOString())
   await undo(stale, 409)
   assert.equal(store.claims.getClaim(owner, protectedId).decayTier, 'durable_1y')
   assert.equal(runs.getDreamRun(owner, next).status, 'committed')
@@ -240,7 +242,7 @@ async function verifyRule() {
   assert.equal(evolutionService.listEvents(owner, ruleId).filter(event => event.eventKind === 'undone').length, 1)
   const explicit = evolutionService.applyExplicitRule({ owner, ruleText: 'User preference' })
   const stale = await find('rule', explicit.ruleId)
-  evolutionService.lockRule(owner, explicit.ruleId, now)
+  evolutionService.lockRule(owner, explicit.ruleId, nowMs())
   await undo(stale, 409)
   assert.equal(evolutionService.store.getRule(owner, explicit.ruleId).status, 'owner_locked')
 }
@@ -249,7 +251,7 @@ async function verifyPages() {
   const pending = propose('pending')
   const sharedId = 'same/id:naïve'
   const proposal = { owner, proposalId: sharedId, kind: 'disclosure_rule', scopeKey: 'local',
-    payload: { title: 'Proposed change', pattern: 'raw-input-private' }, createdAt: now }
+    payload: { title: 'Proposed change', pattern: 'raw-input-private' }, createdAt: nowMs() }
   store.ops.insertLearningProposal(proposal)
   store.ops.insertLearningProposal({ ...proposal, owner: 'another-owner', proposalId: 'other-secret' })
   learning.ledger.recordTask({ owner, taskId: sharedId, taskKind: 'verify', audience: 'work', input: { text: 'raw-input-private' } })
@@ -257,7 +259,7 @@ async function verifyPages() {
     topic: 'draft', audience: 'work', sourceTasks: [] })
   feedback(1)
   feedback(2)
-  store.preferences.rebuild(owner, now)
+  store.preferences.rebuild(owner, nowMs())
   const items = await all()
   assert.equal(items.length, 5)
   assert.equal(items.filter(item => item.sourceId === sharedId).length, 2)
@@ -281,7 +283,8 @@ async function verifyPages() {
   for (const query of ['?limit=0', '?limit=201', '?cursor=bogus', '?owner=another-owner']) await get(query, 400)
   await undo({ id: 'invalid' }, 400)
   const first = await get('?limit=2')
-  propose('newer', ++now)
+  await clock.advanceBy(1)
+  propose('newer', nowMs())
   const second = await get('?limit=2&cursor=' + first.nextCursor)
   const third = await get('?limit=2&cursor=' + second.nextCursor)
   assert.equal(third.nextCursor, null)
@@ -296,12 +299,12 @@ async function verifyPages() {
 
   const pref = items.find(item => item.source === 'preference')
   feedback(3)
-  store.preferences.rebuild(owner, now)
+  store.preferences.rebuild(owner, nowMs())
   await undo(pref, 409)
   const current = await find('preference', pref.sourceId)
   assert.equal(store.preferences.get(owner, pref.sourceId).retractedAt, null)
   await undo(current)
-  store.preferences.rebuild(owner, now)
+  store.preferences.rebuild(owner, nowMs())
   assert.equal(store.preferences.list(owner).length, 0)
   assert.equal((await find('preference', pref.sourceId)).state, 'undone')
   store.preferences.restore(owner, pref.sourceId)
@@ -312,11 +315,11 @@ async function verifyPages() {
 }
 
 async function verifyIndependentGenerations() {
-  now += PUBLISH_VALVE_WINDOW_MS + 1
+  await clock.advanceBy(PUBLISH_VALVE_WINDOW_MS + 1)
   const sourceTasks = ['signal-a', 'signal-b']
   for (const taskId of sourceTasks) {
     learning.ledger.recordTask({ owner, taskId, audience: 'work', taskKind: 'draft', input: {} })
-    learning.recordEvidence(owner, taskId, [{ kind: 'read_back', subject: taskId, observedAt: now,
+    learning.recordEvidence(owner, taskId, [{ kind: 'read_back', subject: taskId, observedAt: nowMs(),
       source: taskId, reference: taskId, version: '1' }])
   }
   async function publish(topic) {

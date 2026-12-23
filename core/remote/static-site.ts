@@ -2,7 +2,7 @@ import { createReadStream, existsSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { immutableMap } from '../sdk/collections.ts'
+import { immutableMap, immutableSet } from '../sdk/collections.ts'
 
 /**
  * Static files of the web client (`clients/supamec-web`). The same site is served by the local web
@@ -58,9 +58,9 @@ export interface StaticSite {
   readonly mounts: readonly Mount[]
 }
 
-const CODE = new Set(['.html', '.js', '.css'])
-const ART = new Set(['.png', '.gif', '.svg', '.ttf', '.woff2'])
-const BRAND = new Set([...ART, '.css', '.json'])
+const CODE = immutableSet(['.html', '.js', '.css'])
+const ART = immutableSet(['.png', '.gif', '.svg', '.ttf', '.woff2'])
+const BRAND = immutableSet([...ART, '.css', '.json'])
 
 function site(dirs: WebClientDirs, rootPage: string): StaticSite {
   const page = (dir: string, file: string) => join(dir, file)

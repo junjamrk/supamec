@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import type { ComputerProvider } from '../core/computer/provider.ts'
+import type { ComputerProvider } from '../core/sdk/computer.ts'
 import type { SecretVault, SourceAdapter } from '../core/sdk/index.ts'
 import type { LocalComputerUse } from './local-im/index.ts'
 

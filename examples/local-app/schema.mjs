@@ -1,6 +1,6 @@
 // Export the host's current wire schemas for other languages without copying manifest definitions.
 import { zodToJsonSchema } from 'zod-to-json-schema'
-import { catalogScenarioSchema } from '../../core/extensions/scenario-manifest.ts'
+import { appSurfaces, catalogScenarioSchema } from '../../core/extensions/scenario-manifest.ts'
 import { eventReceipt, lookupEvent, publishEvent } from '../../core/extensions/app-events.ts'
 
 const schemas = {manifest:catalogScenarioSchema,publish:publishEvent,receipt:lookupEvent,response:eventReceipt}
@@ -24,7 +24,7 @@ if (name==='manifest') {
       const pattern = '^ui://' + p.id.pattern.slice(1,-1) + '/index\\.html$'
       session.surface = p.ui.properties.resource = {type:'string',pattern}
     } else {
-      session.surface = session.surface.anyOf.find(s => s.enum)
+      session.surface = {type:'string',enum:appSurfaces}
     }
   }
 }

@@ -3,6 +3,7 @@ import { spawnSync, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -115,7 +116,7 @@ async function collectEvents(
 }
 
 describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
-  it('enforces 8-directory $HOME blocklist with work-brain exception and blocks private-brain via real Seatbelt', () => {
+  it('真实 Seatbelt 禁止直接读取工作和私密记忆目录，保留普通工作区访问', () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'b1-blocklist-')))
     try {
       const fakeHome = join(tmp, 'home')
@@ -144,6 +145,8 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
 
       mkdirSync(workBrainDir, { recursive: true })
       writeFileSync(join(workBrainDir, 'allowed.md'), 'WORK_BRAIN_OK', 'utf8')
+      const allowed = join(tmp, 'allowed.md')
+      copyFileSync(join(workBrainDir, 'allowed.md'), allowed)
       for (const dir of blockedPaths) {
         mkdirSync(dir, { recursive: true })
         writeFileSync(join(dir, 'secret.txt'), 'BLOCKED_SECRET', 'utf8')
@@ -159,6 +162,7 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       assert.ok(blocklist.blockedDirs.includes(mecDir))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.aiu-spy')))
       assert.ok(blocklist.blockedDirs.includes(privateBrainDir))
+      assert.ok(blocklist.blockedDirs.includes(workBrainDir))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.ssh')))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.aws')))
       assert.ok(blocklist.blockedDirs.includes(join(fakeHome, '.config', 'gh')))
@@ -205,6 +209,8 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
       assert.ok(rwProfile.includes(`(deny file-write* (subpath "${join(fakeHome, '.ssh')}"))`))
       assert.ok(rwProfile.includes(`(deny file-write* (subpath "${privateBrainDir}"))`))
 
+      assert.ok(rwProfile.includes('(deny file-write* (subpath "' + workBrainDir + '"))'))
+
       // Verify SBPL syntax always compiles cleanly (exit 65 indicates SBPL syntax error)
       const syntaxCheck = spawnSync('/usr/bin/sandbox-exec', ['-p', rwProfile, '/usr/bin/true'], {
         encoding: 'utf8',
@@ -216,10 +222,17 @@ describe('Tiered Sandboxing & 8-Dir Blocklist (B1)', () => {
           '-p',
           profile,
           '/bin/cat',
-          join(workBrainDir, 'allowed.md'),
+          allowed,
         ], { encoding: 'utf8' })
         assert.equal(allowedRun.status, 0)
         assert.equal(allowedRun.stdout, 'WORK_BRAIN_OK')
+
+        const denied = spawnSync('/usr/bin/sandbox-exec', [
+          '-p', profile, '/bin/cat', join(workBrainDir, 'allowed.md'),
+        ], { encoding: 'utf8' })
+        assert.notEqual(denied.status, 0)
+        assert.equal(denied.stdout, '')
+        assert.match(denied.stderr, /Operation not permitted|Permission denied/i)
 
         for (const dir of blockedPaths) {
           const deniedRun = spawnSync('/usr/bin/sandbox-exec', [
@@ -791,10 +804,10 @@ child.on('close', (c) => process.exit(c ?? 0));
         return child
       },
     })
-    const pLinuxHandle = await ptyLinux.start({
+    const start = (cwd: string, caCertPath: string) => ptyLinux.start({
       sessionId: 's_pty_linux',
       runId: 'r_1',
-      cwd: tmp,
+      cwd,
       homeDir: fakeHome,
       command: '/bin/sh',
       prompt: 'hi',
@@ -804,12 +817,21 @@ child.on('close', (c) => process.exit(c ?? 0));
       egressSessionToken: 'aiust_v1.linux.pty',
       skipCanary: true,
     })
+    const workspace = mkdtempSync(join(tmp, 'workspace-'))
+    const publicCa = join(tmp, 'ca.pem')
+    copyFileSync(caCertPath, publicCa)
+    const overlap = { code: 'policy_violation', message: /Mount overlaps blocked sensitive directory/ }
+    await assert.rejects(() => start(tmp, caCertPath), overlap)
+    await assert.rejects(() => start(tmp, publicCa), overlap)
+    await assert.rejects(() => start(workspace, caCertPath), overlap)
+    assert.equal(ptyLinuxSpawns.length, 0)
+    const pLinuxHandle = await start(workspace, publicCa)
     await collectEvents(ptyLinux.events(pLinuxHandle), (e) => e.type === 'exited')
     assert.equal(ptyLinuxSpawns.length, 1)
     assert.equal(ptyLinuxSpawns[0]!.cmd, '/usr/bin/bwrap')
     assert.ok(ptyLinuxSpawns[0]!.args.includes('--unshare-net'))
     assert.ok(ptyLinuxSpawns[0]!.args.includes(udsSock))
-    assert.equal(ptyLinuxSpawns[0]!.env.SSL_CERT_FILE, caCertPath)
+    assert.equal(ptyLinuxSpawns[0]!.env.SSL_CERT_FILE, publicCa)
     assert.equal(ptyLinuxSpawns[0]!.env.MEC_EGRESS_PROXY_PORT, '18080')
   })
 })

@@ -1,3 +1,4 @@
+import { createVectorCache } from '../../storage/migrations/temporary.ts'
 import { lstatSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -29,7 +30,7 @@ export function openScopedVectors(path: string | undefined) {
 export type ScopedVectors = ReturnType<typeof createScopedVectors>
 
 export function createScopedVectors({ index, embed }: LocalVectorPort) {
-  index.exec('CREATE TABLE vectors(doc_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, embedding BLOB)')
+  createVectorCache(index)
   const cached = index.prepare('SELECT doc_id, content_hash FROM vectors WHERE doc_id GLOB ?')
   const save = index.prepare('INSERT OR REPLACE INTO vectors VALUES (?, ?, ?)')
   const remove = index.prepare('DELETE FROM vectors WHERE doc_id = ?')

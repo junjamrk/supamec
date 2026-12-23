@@ -23,7 +23,7 @@ const rawUsage = z.object({
   input_tokens: count, output_tokens: count, total_tokens: count,
   prompt_tokens: count, completion_tokens: count,
   input_tokens_details: details, prompt_tokens_details: details,
-  cache_read_input_tokens: count, cache_creation_input_tokens: count,
+  cache_read_input_tokens: count, cache_creation_input_tokens: count, prompt_cache_hit_tokens: count,
 })
 
 /** Incremental reports replace the last value of a field, never sum snapshots. */
@@ -53,7 +53,10 @@ export function beginAttempt(ctx: SdkTransportContext, route: Route, request: At
     ?? ctx.options.modelPricing?.[providerId + ':' + model]
     ?? ctx.providers.get(providerId)?.pricing
     ?? ctx.options.defaultPricing
-  return meterTicket(ticket, body, pricing)
+  const connection = ctx.sdkProviders.get(providerId) ?? ctx.providers.get(providerId)
+  return meterTicket(ticket, body, pricing, () => {
+    if (connection) (connection.cacheReportedModels ??= new Set<string>()).add(model)
+  })
 }
 
 export function chatUsage(reading: Quantified): ChatTurnUsage {
@@ -69,12 +72,13 @@ export function meterTicket(
   ticket: UsageTicket,
   body: string,
   pricing: ModelPricing | undefined,
+  onCacheReported?: () => void,
 ): AttemptMeter {
   const inputEstimate = Math.ceil(Buffer.byteLength(body) / 3)
   let outputBytes = 0
   let input: number | undefined
   let output: number | undefined
-  let cached = 0
+  let cached: number | undefined
   let settled: Quantified | undefined
 
   function applyWire(u: z.infer<typeof rawUsage>) {
@@ -84,7 +88,7 @@ export function meterTicket(
       const inclusive = tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
       if (Number.isSafeInteger(inclusive)) input = inclusive
     }
-    cached = u.cache_read_input_tokens ?? u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? cached
+    cached = u.cache_read_input_tokens ?? u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? cached
     output = u.output_tokens ?? u.completion_tokens ?? output
     if (u.total_tokens != null) {
       if (input === undefined && output !== undefined && u.total_tokens >= output) input = u.total_tokens - output
@@ -115,17 +119,19 @@ export function meterTicket(
     output(text) { outputBytes += Buffer.byteLength(text) },
     finish(outcome) {
       if (settled) return settled
-      const inputTokens = input ?? Math.max(inputEstimate, cached)
+      const inputTokens = input ?? Math.max(inputEstimate, cached ?? 0)
       const outputTokens = output ?? Math.ceil(outputBytes / 3)
-      const cachedInputTokens = Math.min(inputTokens, cached)
+      const cachedInputTokens = Math.min(inputTokens, cached ?? 0)
       const counts = { input: inputTokens, output: outputTokens, cached: cachedInputTokens }
       const costUsd = usageCostUsd(pricing, counts)
       settled = {
         kind: input !== undefined && output !== undefined ? 'measured' : 'estimated',
         ...counts,
+        cacheReported: cached !== undefined && cached <= inputTokens,
         ...(costUsd !== undefined ? { costUsd } : {}),
       }
       ticket.settle(outcome, settled)
+      if (outcome === 'ok' && settled.kind === 'measured' && settled.cacheReported) onCacheReported?.()
       return settled
     },
   }

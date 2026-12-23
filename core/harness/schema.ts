@@ -203,6 +203,26 @@ export function sensitivityFromTaintTags(
   return effective
 }
 
+/** The taint tags that describe what a session's own result may contain. */
+export function sessionSensitivityTags(
+  session: { readonly taintTags: readonly string[]; readonly maxSensitivity: RuntimeSensitivity },
+): string[] {
+  return mergeTaintTags(session.taintTags, session.maxSensitivity === 'normal' ? [] : [session.maxSensitivity])
+}
+
+/** Told to a caller in place of content it may not read. */
+export const WITHHELD_RESULT = 'private result, readable by the owner only'
+
+/** Whether a session may receive content carrying these taint tags. */
+export function canSessionReadTaint(
+  reader: { readonly runtimeId: string; readonly providerCeiling: ProviderCeiling },
+  taintTags: readonly string[],
+): boolean {
+  const sensitivity = sensitivityFromTaintTags(taintTags)
+  return !(sensitivity === 'l4' && isExternalCliRuntime(reader.runtimeId))
+    && isSensitivityPermitted(sensitivity, reader.providerCeiling)
+}
+
 export function isFirstPartyModelPrefix(model: string, prefixes: readonly string[] = []): boolean {
   const lowerModel = model.trim().toLowerCase()
   if (
@@ -437,6 +457,16 @@ export interface DurableTranscriptToolCall {
   callId: string
   name: string
   argumentsJson: string
+}
+
+export interface ModelPromptContext {
+  scope: string
+  prefix: string
+}
+
+export type TranscriptAppend = Omit<DurableTranscriptMessage, 'sessionId' | 'seq' | 'createdAt' | 'toolCalls'> & {
+  toolCalls?: readonly DurableTranscriptToolCall[]
+  modelContext?: ModelPromptContext
 }
 
 export interface DurableTranscriptMessage {

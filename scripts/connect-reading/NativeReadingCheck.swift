@@ -170,7 +170,10 @@ extension NativeSessionCheck {
     try check(hasText("fixture-a", in: editor), "Model preserved")
     try captureSheet("edit-model", panel: editor)
     try await press("settings.provider.save", in: editor)
-    try await awaitReading("Provider updated") { self.window.attachedSheet == nil && self.hasText("Loopback 2") }
+    try await awaitReading("Provider updated") {
+      self.window.attachedSheet == nil && self.hasText("Loopback 2")
+        && self.controls().contains { $0.identifier == "settings.model.use.reading" && $0.enabled }
+    }
     try await press("settings.model.use.reading")
     let reader = try await checkedSheet()
     _ = try await find("settings.assignment.trust", in: reader)

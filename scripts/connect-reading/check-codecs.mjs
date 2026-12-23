@@ -111,8 +111,9 @@ async function checkCodecs() {
     console.log('PASS both native transports,', req.items.length, 'bilingual items × seven questions, fixture probabilities and ordered score anchors')
 
     for (const wire of ['chat', 'anthropic', 'responses']) {
+      const provider = { ...target.provider, wireApi: wire }
       const answers = await callProvider({
-        ...target, provider: { ...target.provider, wireApi: wire }, ...compactPrompt(wire, chat.prompt, chat.instruction, 4096),
+        ...target, provider, ...compactPrompt(provider, model, chat, 4096),
         decode: payload => decodeChat(req, JSON.parse(compactText(wire, payload))),
       })
       check(answers, false)
@@ -141,7 +142,7 @@ async function checkCodecs() {
     console.log('PASS three chat request shapes and both temporary CLI programs, null probabilities and nine separately metered attempts')
     incomplete = true
     await assert.rejects(callProvider({
-      ...target, ...compactPrompt('chat', chat.prompt, chat.instruction, 4096),
+      ...target, ...compactPrompt(target.provider, model, chat, 4096),
       decode: raw => decodeChat(req, JSON.parse(compactText('chat', raw))),
     }), error => error.message === 'provider_invalid')
     assert.equal(server.calls.length, 8)

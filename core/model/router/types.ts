@@ -218,6 +218,7 @@ export interface ModelRouterOptions extends BudgetLimits {
 }
 
 export interface NormalizedProvider {
+  cacheReportedModels?: Set<string>
   id: string
   name?: string
   kind: ProviderDriverKind

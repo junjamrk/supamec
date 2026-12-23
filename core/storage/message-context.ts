@@ -146,6 +146,14 @@ export class MessageArchive {
   withdrawn(ref:Ref,stream:Ref) {
     return !!this.db.prepare('SELECT 1 FROM message_withdrawals m JOIN stream_alias a ON a.alias=m.stream WHERE m.target=? AND a.canonical=?').get(ref,stream)
   }
+  // A recall hides the body, but cannot undo a read that already contributed to this draft.
+  citedStreams(events: ReadonlySet<string>): Ref[] {
+    if (!events.size) return []
+    return this.db.prepare(`SELECT DISTINCT coalesce(a.canonical, e.stream) AS stream
+      FROM events e LEFT JOIN stream_alias a ON a.alias=e.stream
+      WHERE e.kind='message.created' AND e.id IN (SELECT value FROM json_each(?))
+      ORDER BY stream`).all(JSON.stringify([...events])).map(row => row.stream as Ref)
+  }
   event(ref: Ref, kind: 'message.created' | 'source.observed' = 'message.created'): Change | null {
     const row = this.db.prepare(`SELECT e.data,a.canonical FROM events e JOIN stream_alias a ON a.alias=e.stream
       WHERE e.id=? AND e.kind=? AND ${availableMessageSQL}`).get(ref,kind)

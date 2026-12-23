@@ -298,9 +298,9 @@ export async function startRadicaleServer(runDir) {
   }
 }
 
-export async function startGiteaServer(runDir) {
-  if (!existsSync(GITEA_BIN)) {
-    throw new Error(`Missing Gitea binary: ${GITEA_BIN}`)
+export async function startGiteaServer(runDir, binary = GITEA_BIN) {
+  if (!existsSync(binary)) {
+    throw new Error(`Missing Gitea binary: ${binary}`)
   }
   const port = await allocateFreePort()
   const giteaDir = join(runDir, 'gitea')
@@ -369,7 +369,7 @@ export async function startGiteaServer(runDir) {
   }
 
   const runAdmin = (args) => {
-    const res = spawnSync(GITEA_BIN, ['--config', appIniPath, '--work-path', workPath, '--custom-path', customPath, ...args], {
+    const res = spawnSync(binary, ['--config', appIniPath, '--work-path', workPath, '--custom-path', customPath, ...args], {
       cwd: giteaDir,
       env: giteaEnv,
       encoding: 'utf8',
@@ -411,7 +411,7 @@ export async function startGiteaServer(runDir) {
   ])
 
   const proc = spawn(
-    GITEA_BIN,
+    binary,
     ['web', '--config', appIniPath, '--work-path', workPath, '--custom-path', customPath],
     {
       cwd: giteaDir,

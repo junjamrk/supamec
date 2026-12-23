@@ -109,9 +109,13 @@ export function rehydrateChiefStateFromPersistedTools(
   for (const ckpt of checkpoints) if (ckpt.resultJson) absorbMeta(ckpt.resultJson, ckpt.toolName)
   const entries: Array<{ callId: string; toolName: string; content: string; isError: boolean }> = []
   const seenInRows = new Set<string>()
+  const currentCalls = new Set<string>()
   for (const row of rows) {
+    if (row.role === 'user') currentCalls.clear()
+    for (const call of row.toolCalls ?? []) currentCalls.add(call.callId)
     if (row.role !== 'tool' || !row.toolName) continue
     const callId = row.toolCallId ?? `seq_${row.seq}`
+    currentCalls.add(callId)
     seenInRows.add(callId)
     entries.push({ callId, toolName: row.toolName, content: row.content, isError: Boolean(row.isError) })
   }
@@ -233,6 +237,9 @@ export function rehydrateChiefStateFromPersistedTools(
         }
       }
     }
-    if (opts.includeGroundingAndDrafts) collectToolGrounding(entry.toolName, parsed, opts.citedObligations, opts.citedEntityKeys, opts.citedEventRefs)
+    // Taint survives across questions. The evidence used for this draft belongs to the resumed question.
+    if (opts.includeGroundingAndDrafts && currentCalls.has(entry.callId)) {
+      collectToolGrounding(entry.toolName, parsed, opts.citedObligations, opts.citedEntityKeys, opts.citedEventRefs)
+    }
   }
 }

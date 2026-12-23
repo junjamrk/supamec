@@ -9,7 +9,6 @@ const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<'
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
 const attr = (tag, name) => tag.match(new RegExp(name + '="([^"]*)"'))?.[1]
 const button = (tag, dataset) => Object.assign(new EventTarget(), { tag, dataset, click() { this.dispatchEvent(new Event('click')) } })
-let modal
 class Form extends EventTarget {
   set innerHTML(html) {
     this.html = html
@@ -58,36 +57,37 @@ const storage = []
 globalThis.localStorage = { getItem: () => null, setItem: (...args) => storage.push(args) }
 globalThis.window = new EventTarget()
 globalThis.location = { hash: '', origin: 'https://example.invalid' }
+const body = { append(dialog) { this.modal = dialog } }
 globalThis.document = Object.assign(new EventTarget(), {
   getElementById: () => null,
-  documentElement: { dataset: {} }, body: { append(dialog) { modal = dialog } },
+  documentElement: { dataset: {} }, body,
   createElement: name => { assert.equal(name, 'dialog'); return new Dialog() },
 })
 const header = { querySelector: () => null }
 const stage = { querySelector: () => null }
-let actions = []
 const root = {
+  actions: [],
   querySelectorAll(selector) {
     if (selector === '[data-sx-dock-show]') { assert(!stage.innerHTML.includes('data-sx-dock-show')); return [] }
     assert.equal(selector, '[data-sx-settings-action]')
-    actions = Array.from(stage.innerHTML.matchAll(/<button\b[^>]*data-sx-settings-action="(\d+)"[^>]*>/g),
+    root.actions = Array.from(stage.innerHTML.matchAll(/<button\b[^>]*data-sx-settings-action="(\d+)"[^>]*>/g),
       ([tag, sxSettingsAction]) => button(tag, { sxSettingsAction }))
-    return actions
+    return root.actions
   },
 }
 function click(key) {
-  const action = actions.find(action => action.tag.includes(key))
+  const action = root.actions.find(action => action.tag.includes(key))
   assert(action, key)
   action.click()
 }
 const install = id => click(`data-sx-source-install="${id}"`)
 const confirm = () => {
-  const ack = modal.form.querySelector('[data-sx-source-ack]')
-  assert(ack && !ack.checked && modal.form.submitter.disabled)
+  const ack = body.modal.form.querySelector('[data-sx-source-ack]')
+  assert(ack && !ack.checked && body.modal.form.submitter.disabled)
   ack.checked = true
   ack.dispatchEvent(new Event('change'))
-  assert(!modal.form.submitter.disabled)
-  modal.form.submit()
+  assert(!body.modal.form.submitter.disabled)
+  body.modal.form.submit()
 }
 
 const ids = ['slack.user', 'telegram.user', 'feishu.cli', 'feishu.larkagentx', 'dingtalk.dws', 'wechat.reader',
@@ -104,8 +104,7 @@ const session = kind => ({ id: 'fixture-' + kind, kind, title: 'Fixture ' + kind
 const requests = []
 const posts = []
 const replies = []
-let sourceList = () => Response.json({ items: rows })
-let stream
+const transport = { sourceList: () => Response.json({ items: rows }), stream: undefined }
 const json = value => Response.json(value)
 const step = (source, step, fields, extras) => () => {
   source.phase = 'setup'
@@ -124,17 +123,16 @@ globalThis.fetch = async (url, options) => {
     return replies.shift()()
   }
   if (url === '/core/api/health') return json({})
-  if (url === '/core/api/sources') return sourceList()
+  if (url === '/core/api/sources') return transport.sourceList()
   if (url === '/core/api/sessions') return json({ sessions })
   if (url === '/core/api/apps') return json({ items: [{ id: 'foo', name: 'Fixture app', permissions: [], version: '1', digest: 'abc' }] })
-  if (url === '/core/api/events') return new Response(new ReadableStream({ start(controller) { stream = controller } }))
+  if (url === '/core/api/events') return new Response(new ReadableStream({ start(controller) { transport.stream = controller } }))
   return new Response(null, { status: 404 })
 }
 const ui = { route: 'settings' }
 const api = await createDeskApi({ getData: () => ui.data })
-let sidebar
 const renderAll = () => {
-  sidebar = workspace.sidebar()
+  ui.sidebar = workspace.sidebar()
   workspace.renderPage()
 }
 const refresh = async () => {
@@ -148,13 +146,13 @@ const workspace = createWorkspace({
   rtCtrl: {}, avatarHtml: () => '', drawLivingMecCanvases() {},
 })
 setLanguageMode('zh')
-sourceList = () => json({ items: [{ ...slack, id: '..' }] })
+transport.sourceList = () => json({ items: [{ ...slack, id: '..' }] })
 await refresh()
 assert.match(stage.innerHTML, /正在读取来源/)
 await tick()
 assert.match(stage.innerHTML, /无法读取来源/)
 assert.match(stage.innerHTML, /Fixture app/)
-sourceList = () => json({ items: rows })
+transport.sourceList = () => json({ items: rows })
 click('data-sx-sources-retry')
 await tick()
 for (const id of ids) assert(stage.innerHTML.includes(`data-sx-source="${id}"`))
@@ -163,13 +161,13 @@ assert.match(stage.innerHTML, /有账号风险/)
 assert.match(stage.innerHTML, /飞书 · 官方命令行/)
 assert.match(stage.innerHTML, /企业微信 · 本地读取/)
 assert.doesNotMatch(stage.innerHTML, /Raw |source_/)
-assert(actions.some(action => !action.tag.includes('data-sx-source-')))
+assert(root.actions.some(action => !action.tag.includes('data-sx-source-')))
 for (const id of ['wechat.pad', 'feishu.larkagentx', 'telegram.user']) {
   install(id)
-  assert.match(modal.form.html, /封号|封禁/)
-  modal.form.submit()
-  modal.dismiss.click()
-  assert(!modal.open)
+  assert.match(body.modal.form.html, /封号|封禁/)
+  body.modal.form.submit()
+  body.modal.dismiss.click()
+  assert(!body.modal.open)
   assert.equal(posts.length, 0)
 }
 const tokenStep = step(slack, 'tokens', [['appToken', true], ['userToken', true]], {
@@ -179,52 +177,52 @@ replies.push(tokenStep)
 install('slack.user')
 await tick()
 assert.deepEqual(posts, [['/core/api/sources/slack.user/install', {}]])
-assert.match(modal.form.html, /应用级令牌/)
-assert.match(modal.form.html, /sample.json/)
-assert.match(modal.form.html, /rel="noopener noreferrer"/)
-assert.doesNotMatch(modal.form.html, /<script>|Raw field|source_/)
-assert(modal.form.inputs.every(i => i.type === 'password'))
+assert.match(body.modal.form.html, /应用级令牌/)
+assert.match(body.modal.form.html, /sample.json/)
+assert.match(body.modal.form.html, /rel="noopener noreferrer"/)
+assert.doesNotMatch(body.modal.form.html, /<script>|Raw field|source_/)
+assert(body.modal.form.inputs.every(i => i.type === 'password'))
 const values = { userToken: 'FAKE_PRIVATE_USER', appToken: 'FAKE_PRIVATE_APP' }
-const fields = modal.form.inputs
-modal.form.fill(values)
+const fields = body.modal.form.inputs
+body.modal.form.fill(values)
 replies.push(() => Response.json({ error: values.userToken }, { status: 401 }))
-modal.form.submit()
-modal.form.submit()
+body.modal.form.submit()
+body.modal.form.submit()
 assert(fields.every(input => !input.value))
 await tick()
 assert.equal(posts.length, 2)
 assert.deepEqual(posts.at(-1), ['/core/api/sources/slack.user/install', { step: 'tokens', ...values }])
-assert.match(modal.form.alert.textContent, /验证未通过/)
-assert.doesNotMatch(JSON.stringify([modal.form.alert.textContent, ui, stage.innerHTML, storage, errors]), /FAKE_PRIVATE_/)
+assert.match(body.modal.form.alert.textContent, /验证未通过/)
+assert.doesNotMatch(JSON.stringify([body.modal.form.alert.textContent, ui, stage.innerHTML, storage, errors]), /FAKE_PRIVATE_/)
 replies.push(() => { sessions.push(session('person')); return connected(slack)() })
-modal.form.fill(values)
-modal.form.submit()
+body.modal.form.fill(values)
+body.modal.form.submit()
 await tick()
-assert(!modal.open)
+assert(!body.modal.open)
 workspace.settings('sources')
 await tick()
 assert.match(stage.innerHTML, /Fixture &lt;account&gt;/)
 assert.match(stage.innerHTML, /发送未启用/)
 workspace.settings('market')
 await tick()
-assert.match(sidebar, /data-sx-session="fixture-person"/)
+assert.match(ui.sidebar, /data-sx-session="fixture-person"/)
 const stop = api.watch(refresh)
 await delay(900)
 const initialRevision = ui.data.workspace.sessions.find(row => row.id === 'fixture-person').eventRevision
 assert.equal(initialRevision, 1, 'Refresh the catalog when first connected')
 sessions.push(session('group'))
-stream.enqueue(new TextEncoder().encode('event: session.updated\ndata: {"id":"fixture-group"}\n\n'))
+transport.stream.enqueue(new TextEncoder().encode('event: session.updated\ndata: {"id":"fixture-group"}\n\n'))
 await delay(400)
-stream.enqueue(new TextEncoder().encode('event: session.updated\ndata: {"id":"fixture-person"}\n\n'))
+transport.stream.enqueue(new TextEncoder().encode('event: session.updated\ndata: {"id":"fixture-person"}\n\n'))
 await delay(450)
-assert.match(sidebar, /data-sx-session="fixture-group"/)
+assert.match(ui.sidebar, /data-sx-session="fixture-group"/)
 assert.equal(ui.data.workspace.sessions.find(row => row.id === 'fixture-person').eventRevision, initialRevision + 1)
 assert.equal(requests.filter(path => path === '/core/api/events').length, 1)
 const beforeGap = ui.data.workspace.sessions.find(row => row.id === 'fixture-person')
-stream.close()
+transport.stream.close()
 await delay(3000)
 stop()
-stream.close()
+transport.stream.close()
 assert.equal(requests.filter(path => path === '/core/api/events').length, 2)
 const afterGap = ui.data.workspace.sessions.find(row => row.id === 'fixture-person')
 assert.equal(afterGap.updatedAt, beforeGap.updatedAt)
@@ -240,17 +238,17 @@ await tick()
 assert.match(stage.innerHTML, /Used by Work · produced sessions for 1 person and 1 group/)
 const disconnect = () => click('data-sx-source-disconnect="slack.user"')
 disconnect()
-assert.match(modal.form.html, /cannot be undone/)
-modal.dismiss.click()
+assert.match(body.modal.form.html, /cannot be undone/)
+body.modal.dismiss.click()
 assert.equal(posts.length, 3)
 disconnect()
 slack.account = { id: 'other', label: 'Other' }
 await refresh()
 await tick()
-modal.form.submit()
-assert.match(modal.form.alert.textContent, /source has changed/)
+body.modal.form.submit()
+assert.match(body.modal.form.alert.textContent, /source has changed/)
 assert.equal(posts.length, 3)
-modal.dismiss.click()
+body.modal.dismiss.click()
 disconnect()
 replies.push(() => {
   slack.phase = 'available'
@@ -258,10 +256,10 @@ replies.push(() => {
   sessions.length = 0
   return json({ source: slack })
 })
-modal.form.submit()
+body.modal.form.submit()
 await tick()
 assert.deepEqual(posts.at(-1), ['/core/api/sources/slack.user/disconnect', {}])
-assert.doesNotMatch(sidebar, /fixture-group|fixture-person/)
+assert.doesNotMatch(ui.sidebar, /fixture-group|fixture-person/)
 assert.match(stage.innerHTML, /No connected accounts/)
 
 workspace.settings('market')
@@ -274,7 +272,7 @@ const telegram = rows[1]
 replies.push(step(telegram, 'credentials', [['apiId', false], ['apiHash', true], ['phone', false]]),
   step(telegram, 'code', [['code', true]]), step(telegram, 'password', [['password', true]]), connected(telegram))
 install('telegram.user')
-assert.match(modal.form.html, /permanent ban/)
+assert.match(body.modal.form.html, /permanent ban/)
 assert.equal(posts.length, 4)
 confirm()
 await tick()
@@ -284,47 +282,47 @@ for (const [name, text, values] of [
   ['code', /Login code/, { code: 'FAKE_PRIVATE_CODE' }],
   ['password', /Two-step verification password/, { password: ' FAKE_PRIVATE_PASSWORD ' }],
 ]) {
-  assert.match(modal.form.html, text)
-  modal.form.fill(values)
-  const inputs = modal.form.inputs
-  modal.form.submit()
+  assert.match(body.modal.form.html, text)
+  body.modal.form.fill(values)
+  const inputs = body.modal.form.inputs
+  body.modal.form.submit()
   await tick()
   assert(inputs.every(input => !input.value))
   assert.deepEqual(posts.at(-1), ['/core/api/sources/telegram.user/install', { step: name, ...values }])
 }
-assert(!modal.open)
+assert(!body.modal.open)
 assert.doesNotMatch(JSON.stringify([ui, storage, stage, errors]), /FAKE_PRIVATE_/)
 replies.push(step(rows[10], 'connect', [['token', true]]), connected(rows[10]))
 install('github.user')
 await tick()
-assert.match(modal.form.html, /GitHub token \(optional\)/)
-assert.doesNotMatch(modal.form.html, / required/)
-modal.form.submit()
+assert.match(body.modal.form.html, /GitHub token \(optional\)/)
+assert.doesNotMatch(body.modal.form.html, / required/)
+body.modal.form.submit()
 await tick()
 assert.deepEqual(posts.at(-1), ['/core/api/sources/github.user/install', { step: 'connect', token: '' }])
 const pending = Promise.withResolvers()
 replies.push(() => pending.promise)
 install('wechat.pad')
 confirm()
-modal.dismiss.click()
+body.modal.dismiss.click()
 pending.resolve(step(rows[6], 'scan', [])())
 await tick()
-assert(!modal.open)
+assert(!body.modal.open)
 const count = posts.length
 install('wechat.pad')
-assert(!modal.form.inputs[0].checked)
-modal.dismiss.click()
+assert(!body.modal.form.inputs[0].checked)
+body.modal.dismiss.click()
 assert.equal(posts.length, count)
 replies.push(() => Response.json({ error: 'FAKE_PRIVATE_DIAGNOSTIC' }, { status: 403 }))
 install('feishu.larkagentx')
 confirm()
 await tick()
-assert.match(modal.form.alert.textContent, /Access denied/)
-assert.equal(modal.form.inputs[0].checked, false)
-assert(modal.form.submitter.disabled)
-modal.form.submit()
+assert.match(body.modal.form.alert.textContent, /Access denied/)
+assert.equal(body.modal.form.inputs[0].checked, false)
+assert(body.modal.form.submitter.disabled)
+body.modal.form.submit()
 assert.equal(posts.length, count + 1)
-modal.dismiss.click()
+body.modal.dismiss.click()
 
 rows[2].phase = 'connecting'
 rows[3].phase = 'disconnecting'
@@ -341,25 +339,25 @@ replies.push(step(rows[4], 'login', [['accountId', false]], {
 }))
 install('dingtalk.dws')
 await tick()
-assert.match(modal.form.html, /Go &lt;now&gt;/)
-assert.doesNotMatch(modal.form.html, /<img>|javascript:/)
-modal.form.fill({ accountId: 'FAKE_PRIVATE_ACCOUNT' })
-const previous = modal.form.inputs[0]
+assert.match(body.modal.form.html, /Go &lt;now&gt;/)
+assert.doesNotMatch(body.modal.form.html, /<img>|javascript:/)
+body.modal.form.fill({ accountId: 'FAKE_PRIVATE_ACCOUNT' })
+const previous = body.modal.form.inputs[0]
 await refresh()
 await tick()
-assert.equal(modal.form.inputs[0].value, 'FAKE_PRIVATE_ACCOUNT')
-modal.dismiss.click()
+assert.equal(body.modal.form.inputs[0].value, 'FAKE_PRIVATE_ACCOUNT')
+body.modal.dismiss.click()
 assert.equal(previous.value, '')
 
-const appButton = actions.find(action => !action.tag.includes('data-sx-source-'))
+const appButton = root.actions.find(action => !action.tag.includes('data-sx-source-'))
 appButton.click()
-assert.match(modal.form.html, /foo/)
-assert.match(modal.form.html, /abc/)
+assert.match(body.modal.form.html, /foo/)
+assert.match(body.modal.form.html, /abc/)
 replies.push(() => json({}))
-modal.form.submit()
+body.modal.form.submit()
 await tick()
 assert.deepEqual(posts.at(-1), ['/core/api/apps/foo/install', { digest: 'abc' }])
-assert(!modal.open)
+assert(!body.modal.open)
 const reads = requests.filter(path => path === '/core/api/sources').length
 const writes = posts.length
 ui.data.connection.mode = 'remote'

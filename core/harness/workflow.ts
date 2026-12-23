@@ -1,9 +1,15 @@
 import {
+  canReadSessionText,
+  delegationActor,
+  refuseDispatch,
+  refuseTextDelivery,
+} from './delegation-guard.ts'
+import {
   configureSessionFinishContract,
   getSessionFinishedOutput,
   isSessionBlockedByUnmetFinishContract,
 } from './finish-contract.ts'
-import type { HarnessRun, HarnessSession, SpawnSource } from './schema.ts'
+import { WITHHELD_RESULT, type HarnessRun, type HarnessSession, type SpawnSource } from './schema.ts'
 import {
   FORBIDDEN_SHELL_TOOLS,
   HarnessPolicyError,
@@ -16,6 +22,8 @@ import {
   type WorkflowAgentStepSpec,
   type WorkflowStepOutcome,
 } from './types.ts'
+
+const STEP_OUTCOMES: readonly string[] = ['child_completed', 'child_blocked', 'approval_required']
 
 export class WorkflowExecutor {
   private readonly core: HarnessCoreState
@@ -145,6 +153,15 @@ export class WorkflowExecutor {
     const isAgentTurn = input.isAgentTurn ?? (source !== 'owner_ui')
     const agentHandles = new Map<string, string>(Object.entries(input.handles ?? {}))
     const stepOutputsById = new Map<string, unknown>()
+    const stepSessions = new Set<string>()
+    // The outcome each step had raised when this workflow took it. A step's messages, an earlier result
+    // that was still pending and anything later are not in this reply, so they are still owed.
+    const told = new Map<string, string[]>()
+    const owedBefore = new Set<string>()
+    const pendingFrom = (stepId: string) => input.sessionId
+      ? this.core.store.listPendingWakeups(input.sessionId).filter(item => item.sourceSessionId === stepId) : []
+    const saidBy = (stepId: string) => pendingFrom(stepId)
+      .filter(item => STEP_OUTCOMES.includes(item.kind) && !owedBefore.has(item.id)).map(item => item.id)
     const ctx: EngineToolInvocationContext = {
       engine,
       runId: input.runId,
@@ -160,6 +177,7 @@ export class WorkflowExecutor {
       stepIndex: number,
       branchSessions?: Set<string>,
     ): Promise<unknown> => {
+      this.assertRequestAlive(input.signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow branch aborted due to sibling failure')
       }
@@ -220,6 +238,7 @@ export class WorkflowExecutor {
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
+      this.assertRequestAlive(input.signal)
       const handle = agentSpec.handle.trim()
       const resolvedPrompt = String(this.resolveTemplateValue(agentSpec.prompt, prevOutput, stepOutputsById))
       const latestSession = input.sessionId ? this.core.store.getSession(input.sessionId) : session
@@ -231,8 +250,29 @@ export class WorkflowExecutor {
       let reusedSession = false
 
       if (existingSess && existingSess.runId === run.runId && existingSess.state !== 'stopped') {
+        // A reused handle resumes a session the caller named, so it faces the same two checks as a steer.
+        const caller = delegationActor(latestSession)
+        const refusedDispatch = refuseDispatch(this.core.store, run.owner, caller, {
+          action: `Workflow agent step '${handle}'`, target: existingSess,
+        })
+        if (refusedDispatch) {
+          throw new HarnessPolicyError('privilege_escalation', 'I4', refusedDispatch.reason)
+        }
+        const refusedText = refuseTextDelivery(this.core.store, caller, existingSess)
+        if (refusedText) {
+          this.core.emitAndRecordEvent({
+            runId: run.runId,
+            sessionId: input.sessionId ?? null,
+            kind: 'security.loophole2_blocked',
+            taintTags: caller.taintTags,
+            payload: { stepIndex, handle, targetSessionId: existingSess.sessionId, reason: refusedText.reason },
+            nowMs: this.core.nowMs(),
+          })
+          throw new HarnessPolicyError('taint_violation', 'I3', refusedText.reason, 'L2')
+        }
         targetSessionId = existingSess.sessionId
         reusedSession = true
+        for (const item of pendingFrom(targetSessionId)) owedBefore.add(item.id)
         branchSessions?.add(targetSessionId)
         if (agentSpec.outputSchema) {
           configureSessionFinishContract(this.core, targetSessionId, {
@@ -273,14 +313,28 @@ export class WorkflowExecutor {
         branchSessions?.add(targetSessionId)
       }
 
+      stepSessions.add(targetSessionId)
+      engine.markWorkflowStep?.(targetSessionId)
       if (engine.waitForSessionIdle) {
-        await engine.waitForSessionIdle(targetSessionId, agentSpec.timeoutMs ?? 30_000)
+        await this.raceRequestAbort(engine.waitForSessionIdle(targetSessionId, agentSpec.timeoutMs ?? 30_000), input.signal)
       }
+      told.set(targetSessionId, [...told.get(targetSessionId) ?? [], ...saidBy(targetSessionId)])
+      this.assertRequestAlive(input.signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
 
       const afterSess = this.core.store.getSession(targetSessionId)
+      if (this.core.store.approvals.listPending({ sessionId: targetSessionId }).length > 0) {
+        throw new Error(
+          `Workflow agent '${handle}' (${targetSessionId}) is waiting for the owner's approval${input.sessionId ? '; its result will follow once the owner answers' : ''}`,
+        )
+      }
+      if (afterSess?.state === 'running' || this.core.executions.has(targetSessionId)) {
+        throw new Error(
+          `Workflow agent '${handle}' (${targetSessionId}) did not finish within its time limit${input.sessionId ? '; its result will follow when it does' : ''}`,
+        )
+      }
       if (
         agentSpec.outputSchema &&
         agentSpec.strictOutputSchema !== false &&
@@ -298,123 +352,164 @@ export class WorkflowExecutor {
         )
       }
 
+      // The step result is this session's own words, so the caller only gets them if it may read them.
+      if (afterSess && !canReadSessionText(delegationActor(latestSession), afterSess)) {
+        return {
+          output: { withheld: WITHHELD_RESULT, sessionId: targetSessionId },
+          sessionId: targetSessionId,
+          reusedSession,
+        }
+      }
       const finishedOutput = getSessionFinishedOutput(this.core, targetSessionId)
       if (finishedOutput !== undefined) {
         return { output: finishedOutput, sessionId: targetSessionId, reusedSession }
       }
       const transcript = this.core.store.loadTranscript(targetSessionId)
       const latestAssistant = [...transcript].reverse().find(m => m.role === 'assistant')?.content
-      const text = (typeof latestAssistant === 'string' && latestAssistant.trim()) || afterSess?.summary || ''
+      const text = (typeof latestAssistant === 'string' && latestAssistant.trim()) || afterSess?.summary?.trim() || ''
+      if (!text) {
+        throw new Error(`Workflow agent '${handle}' (${targetSessionId}) returned no result`)
+      }
       return { output: { text, sessionId: targetSessionId }, sessionId: targetSessionId, reusedSession }
     }
 
-    let results: WorkflowStepOutcome[]
-    if (input.mode === 'parallel') {
-      const failFast = input.failFast !== false
-      const abortController = new AbortController()
-      const branchSessionsByIdx = new Map<number, Set<string>>()
-      let firstFailureHandled = false
+    const closeWorkflow = input.sessionId ? engine.openWorkflow?.(input.sessionId) : undefined
+    try {
+      let results: WorkflowStepOutcome[]
+      if (input.mode === 'parallel') {
+        const failFast = input.failFast !== false
+        const abortController = new AbortController()
+        const branchSessionsByIdx = new Map<number, Set<string>>()
+        let firstFailureHandled = false
 
-      const abortSiblings = async (failedIdx: number): Promise<void> => {
-        if (firstFailureHandled) return
-        firstFailureHandled = true
-        abortController.abort()
-        const siblingSessionIds = new Set<string>()
-        for (const [bIdx, set] of branchSessionsByIdx.entries()) {
-          if (bIdx === failedIdx) continue
-          for (const sid of set) siblingSessionIds.add(sid)
-        }
-        if (siblingSessionIds.size > 0) {
-          await Promise.allSettled(
-            [...siblingSessionIds].map((sid) => {
-              const s = this.core.store.getSession(sid)
-              if (!s || s.state === 'stopped') return Promise.resolve()
-              return engine.interruptSession(sid, 'workflow_parallel_fail_fast')
-            }),
-          )
-          this.core.emitAndRecordEvent({
-            runId: input.runId,
-            sessionId: input.sessionId ?? null,
-            kind: 'workflow.parallel_sibling_aborted',
-            payload: { failedStepIndex: failedIdx, abortedSessionIds: [...siblingSessionIds] },
-            nowMs: this.core.nowMs(),
-          })
-        }
-      }
-
-      const branchCtx: EngineToolInvocationContext = { ...ctx, abortSignal: abortController.signal }
-      results = await Promise.all(
-        input.steps.map(async (step, idx): Promise<WorkflowStepOutcome> => {
-          const id = step.id ?? `step_${idx}`
-          const branchSessions = new Set<string>()
-          branchSessionsByIdx.set(idx, branchSessions)
-          const label = step.agent ? `agent:${step.agent.handle.trim()}` : (step.tool ?? '').trim()
-          try {
-            if (step.agent) {
-              const res = await executeAgentStep(step.agent, undefined, branchCtx, idx, branchSessions)
-              stepOutputsById.set(id, res.output)
-              return { id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession }
-            }
-            const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, undefined, stepOutputsById) as Record<string, unknown>
-            const output = await executeToolStep(label, resolvedArgs, branchCtx, idx, branchSessions)
-            stepOutputsById.set(id, output)
-            return { id, tool: label, output }
-          } catch (err) {
-            if (failFast) {
-              await abortSiblings(idx)
-              throw err
-            }
-            return { id, tool: label, output: null, error: err instanceof Error ? err.message : String(err) }
+        const abortSiblings = async (failedIdx: number): Promise<void> => {
+          if (firstFailureHandled) return
+          firstFailureHandled = true
+          abortController.abort()
+          const siblingSessionIds = new Set<string>()
+          for (const [bIdx, set] of branchSessionsByIdx.entries()) {
+            if (bIdx === failedIdx) continue
+            for (const sid of set) siblingSessionIds.add(sid)
           }
-        }),
-      )
-    } else {
-      results = []
-      let prevOutput: unknown = undefined
-      for (let idx = 0; idx < input.steps.length; idx++) {
-        const step = input.steps[idx]!
-        const id = step.id ?? `step_${idx}`
-        if (step.agent) {
-          const label = `agent:${step.agent.handle.trim()}`
-          const res = await executeAgentStep(step.agent, prevOutput, ctx, idx)
-          prevOutput = res.output
-          stepOutputsById.set(id, res.output)
-          results.push({ id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession })
-          continue
+          if (siblingSessionIds.size > 0) {
+            await Promise.allSettled(
+              [...siblingSessionIds].map((sid) => {
+                const s = this.core.store.getSession(sid)
+                if (!s || s.state === 'stopped') return Promise.resolve()
+                return engine.interruptSession(sid, 'workflow_parallel_fail_fast')
+              }),
+            )
+            this.core.emitAndRecordEvent({
+              runId: input.runId,
+              sessionId: input.sessionId ?? null,
+              kind: 'workflow.parallel_sibling_aborted',
+              payload: { failedStepIndex: failedIdx, abortedSessionIds: [...siblingSessionIds] },
+              nowMs: this.core.nowMs(),
+            })
+          }
         }
-        const toolName = (step.tool ?? '').trim()
-        const engineTool = this.core.tools.get(toolName)
-        const acceptsPrev = engineTool ? engineTool.acceptsPreviousResult !== false : true
-        const stepCtx: EngineToolInvocationContext = {
-          ...ctx,
-          ...(prevOutput !== undefined ? { previousResult: prevOutput } : {}),
+
+        const branchCtx: EngineToolInvocationContext = { ...ctx, abortSignal: abortController.signal }
+        results = await Promise.all(
+          input.steps.map(async (step, idx): Promise<WorkflowStepOutcome> => {
+            const id = step.id ?? `step_${idx}`
+            const branchSessions = new Set<string>()
+            branchSessionsByIdx.set(idx, branchSessions)
+            const label = step.agent ? `agent:${step.agent.handle.trim()}` : (step.tool ?? '').trim()
+            try {
+              if (step.agent) {
+                const res = await executeAgentStep(step.agent, undefined, branchCtx, idx, branchSessions)
+                stepOutputsById.set(id, res.output)
+                return { id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession }
+              }
+              const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, undefined, stepOutputsById) as Record<string, unknown>
+              const output = await executeToolStep(label, resolvedArgs, branchCtx, idx, branchSessions)
+              stepOutputsById.set(id, output)
+              return { id, tool: label, output }
+            } catch (err) {
+              if (failFast) {
+                await abortSiblings(idx)
+                throw err
+              }
+              return { id, tool: label, output: null, error: err instanceof Error ? err.message : String(err) }
+            }
+          }),
+        )
+      } else {
+        results = []
+        let prevOutput: unknown = undefined
+        for (let idx = 0; idx < input.steps.length; idx++) {
+          const step = input.steps[idx]!
+          const id = step.id ?? `step_${idx}`
+          if (step.agent) {
+            const label = `agent:${step.agent.handle.trim()}`
+            const res = await executeAgentStep(step.agent, prevOutput, ctx, idx)
+            prevOutput = res.output
+            stepOutputsById.set(id, res.output)
+            results.push({ id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession })
+            continue
+          }
+          const toolName = (step.tool ?? '').trim()
+          const engineTool = this.core.tools.get(toolName)
+          const acceptsPrev = engineTool ? engineTool.acceptsPreviousResult !== false : true
+          const stepCtx: EngineToolInvocationContext = {
+            ...ctx,
+            ...(prevOutput !== undefined ? { previousResult: prevOutput } : {}),
+          }
+          const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, prevOutput, stepOutputsById) as Record<string, unknown>
+          const args: Record<string, unknown> =
+            acceptsPrev && prevOutput !== undefined && resolvedArgs.previousResult === undefined
+              ? { ...resolvedArgs, previousResult: prevOutput }
+              : resolvedArgs
+          const output = await executeToolStep(toolName, args, stepCtx, idx)
+          prevOutput = output
+          stepOutputsById.set(id, output)
+          results.push({ id, tool: toolName, output })
         }
-        const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, prevOutput, stepOutputsById) as Record<string, unknown>
-        const args: Record<string, unknown> =
-          acceptsPrev && prevOutput !== undefined && resolvedArgs.previousResult === undefined
-            ? { ...resolvedArgs, previousResult: prevOutput }
-            : resolvedArgs
-        const output = await executeToolStep(toolName, args, stepCtx, idx)
-        prevOutput = output
-        stepOutputsById.set(id, output)
-        results.push({ id, tool: toolName, output })
       }
-    }
 
-    const handlesOut = Object.fromEntries(agentHandles.entries())
-    this.core.emitAndRecordEvent({
-      runId: input.runId,
-      sessionId: input.sessionId ?? null,
-      kind: 'workflow.completed',
-      payload: { mode: input.mode, stepCount: results.length, handles: Object.keys(handlesOut) },
-      nowMs: this.core.nowMs(),
-    })
+      const handlesOut = Object.fromEntries(agentHandles.entries())
+      this.core.emitAndRecordEvent({
+        runId: input.runId,
+        sessionId: input.sessionId ?? null,
+        kind: 'workflow.completed',
+        payload: { mode: input.mode, stepCount: results.length, handles: Object.keys(handlesOut) },
+        nowMs: this.core.nowMs(),
+      })
 
-    return {
-      mode: input.mode,
-      results,
-      ...(agentHandles.size > 0 ? { handles: handlesOut } : {}),
+      return {
+        mode: input.mode,
+        results,
+        ...(agentHandles.size > 0 ? { handles: handlesOut } : {}),
+      }
+    } finally {
+      // An aborted request told the caller nothing, so everything its steps said is still owed.
+      if (!input.signal?.aborted) {
+        const covered = [...stepSessions].flatMap(id => told.get(id) ?? saidBy(id))
+        if (covered.length) this.core.store.markWakeupsDelivered(covered, this.core.nowMs())
+      }
+      closeWorkflow?.()
     }
+  }
+
+  /** Nobody is listening any more, so the workflow stops instead of running the rest of the steps. */
+  private assertRequestAlive(signal: AbortSignal | undefined): void {
+    if (signal?.aborted) {
+      throw new HarnessPolicyError('invalid_state', 'I7', 'Workflow stopped because the caller aborted the request')
+    }
+  }
+
+  private async raceRequestAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<void> {
+    if (!signal) {
+      await work
+      return
+    }
+    // The request may have ended while the step was still starting; an abort is only announced once.
+    if (signal.aborted) return
+    await Promise.race([
+      work,
+      new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+    ])
   }
 
   private async evaluateStepGates(

@@ -3,6 +3,7 @@ import type { Verdict, VerdictViolation } from '../contract/verdict.ts'
 import type { HarnessAgentLoop } from '../harness/agent-loop.ts'
 import type { HarnessFacade } from '../harness/facade.ts'
 import type { LcmContextManager } from '../harness/lcm.ts'
+import type { ModelPromptContext } from '../harness/schema.ts'
 import type { HarnessStore } from '../harness/store.ts'
 import type { SharedTaskWithVerification } from '../harness/store/sessions-and-tasks.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -185,6 +186,8 @@ export interface TurnContextState {
   harnessPlan: RecommendedHarnessPlan
   perceptionStats?: PerceptionStatsSnapshot
   instructions: string
+  modelContext: ModelPromptContext
+  contextNonce: string
   turnTools: readonly McpShapeTool[]
   turnToolSpecs: ReturnType<typeof toModelToolSpecs>
   resolvedCtx: ChiefToolContext
@@ -221,7 +224,6 @@ export interface ReadonlyHelperFanoutSpec {
   readOnly: true
   toolsDeny: readonly string[]
   maxHelpers: number
-  workerRoles: readonly string[]
   noVerifierDagNode: true
 }
 

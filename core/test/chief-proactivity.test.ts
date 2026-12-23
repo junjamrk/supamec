@@ -694,7 +694,7 @@ it('enforces AmbientEngagement policies, quiescence batching, atomic observed->r
   assert.equal(noSorRes.reason, 'missing_sor_evidence_fail_silent')
   assert.equal(judge.getObservation(owner, room, 'ev_no_sor')?.status, 'collapsed')
 
-  // Judge unavailable -> fails silent & atomically collapses pending observation
+  // An unavailable reader leaves the row pending until an explicit resume.
   nowMs += 16_000
   judge.observeMessage({
     owner,
@@ -707,7 +707,19 @@ it('enforces AmbientEngagement policies, quiescence batching, atomic observed->r
   })
   const noJudgeRes = await judge.evaluateRoom(owner, room, { nowMs: nowMs + 15_000 })
   assert.equal(noJudgeRes.engaged, false)
-  assert.equal(noJudgeRes.reason, 'judge_unavailable_fail_silent')
+  assert.equal(noJudgeRes.reason, 'waiting_for_reader')
+  assert.equal(noJudgeRes.evaluated, false)
+  assert.equal(noJudgeRes.collapsed, false)
+  assert.equal(judge.getObservation(owner, room, 'ev_no_judge')?.status, 'observed')
+  assert.deepEqual(await judge.flushReadyRooms(owner, { nowMs: nowMs + 16_000 }), [])
+  judge.resumePending(owner)
+  const retried = await judge.evaluateRoom(owner, room, {
+    nowMs: nowMs + 17_000,
+    judge: () => ({ engage: false, reason: 'unrelated', triggerEventId: null }),
+  })
+  assert.equal(retried.collapsed, true)
+  assert.equal(retried.engaged, false)
+  assert.equal(retried.reason, 'unrelated')
   assert.equal(judge.getObservation(owner, room, 'ev_no_judge')?.status, 'collapsed')
 
   // Add message with valid SoR evidence -> atomically flips observed -> received
@@ -980,11 +992,13 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   // 4. ChiefAgent: ConversationalEvidenceContract preserves code/JSON + emits verbal_correction + semantic patternSlug + continueFromWakeup
   const seenSignals: Array<{ kind: string; payload: Record<string, unknown> }> = []
   let capturedInstructions = ''
+  let capturedContext = ''
   let proactiveTurnAnswer = ''
   const chiefModel: ChatModelPort = {
     model: 'aiden/aiu-chief-fp',
     async turn(req: ChatTurnRequest) {
       capturedInstructions = req.instructions
+      capturedContext = req.messages.findLast(m => m.role === 'user')?.content ?? ''
       const last = req.messages[req.messages.length - 1]
       const txt = last && 'content' in last ? last.content : ''
       if (txt.includes('Wakeup')) {
@@ -1058,7 +1072,9 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
 
   assert.equal(routerCalledWithCaller, 'owner')
   assert.deepEqual(routerCalledWithAppliesTo, ['proj-alpha'])
-  assert.ok(capturedInstructions.includes(rawMemoryCtx))
+  assert.ok(capturedContext.includes(rawMemoryCtx))
+  assert.ok(!capturedInstructions.includes(rawMemoryCtx))
+  assert.ok(!capturedContext.includes('LEGACY_DOUBLE_INJECT_VALUE'))
   assert.ok(capturedInstructions.includes(subagentsXml))
   assert.ok(!capturedInstructions.includes('LEGACY_DOUBLE_INJECT_VALUE'))
   assert.ok(askRes.answer.includes('```ts'))

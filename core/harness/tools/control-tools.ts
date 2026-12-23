@@ -2,7 +2,8 @@ import type { z } from 'zod'
 import { defineAgentToolSchema } from '../agent-spec.ts'
 import { HarnessPolicyError, type HarnessEngine } from '../engine.ts'
 import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../lcm.ts'
-import { isExternalCliRuntime, sensitivityFromTaintTags } from '../schema.ts'
+import { delegationActor, sessionReplyView } from '../delegation-guard.ts'
+import { isExternalCliRuntime, sensitivityFromTaintTags, type HarnessSession } from '../schema.ts'
 import {
   handoffToAgentSchema,
   harnessControlSchema,
@@ -18,7 +19,22 @@ import {
   enforceSteerTaintPolicy,
   requireBoundSessionId,
   type HarnessTool,
+  type HarnessToolContext,
 } from './types.ts'
+
+/** Every session record a control tool hands back goes through the shared read check. */
+async function replyView<T extends HarnessSession | readonly HarnessSession[]>(
+  engine: HarnessEngine,
+  ctx: HarnessToolContext,
+  work: T | Promise<T>,
+): Promise<T> {
+  const value = await work
+  const caller = delegationActor(ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null)
+  const view = Array.isArray(value)
+    ? (value as readonly HarnessSession[]).map(s => sessionReplyView(caller, s))
+    : sessionReplyView(caller, value as HarnessSession)
+  return view as T
+}
 
 export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTool[] {
   const defineAgent: HarnessTool<z.infer<typeof defineAgentToolSchema>> = {
@@ -92,7 +108,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
       if (input.action !== 'interrupt') {
         enforceSteerTaintPolicy(engine, caller, target)
       }
-      return engine.steerSession(input.sessionId, input.message, input.action)
+      return replyView(engine, ctx, engine.steerSession(input.sessionId, input.message, input.action))
     },
   }
 
@@ -103,7 +119,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
     readOnly: false,
     execute(input, ctx) {
       assertControlAuthorization(engine, ctx, input.sessionId, 'interrupt')
-      return engine.interruptSession(input.sessionId, input.reason)
+      return replyView(engine, ctx, engine.interruptSession(input.sessionId, input.reason))
     },
   }
 
@@ -120,11 +136,11 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
       if (!sessionId) {
         throw new Error('switch_model requires sessionId or active ctx.sessionId')
       }
-      return engine.switchModel({
+      return replyView(engine, ctx, engine.switchModel({
         sessionId,
         targetModel: input.targetModel,
         targetProviderCeiling: isAgent ? undefined : input.targetProviderCeiling,
-      })
+      }))
     },
   }
 
@@ -135,10 +151,10 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
     readOnly: false,
     execute(input, ctx) {
       assertControlAuthorization(engine, ctx, input.sessionId, 'kill')
-      return engine.killSession(input.sessionId, {
+      return replyView(engine, ctx, engine.killSession(input.sessionId, {
         reason: input.reason,
         cascadeChildren: input.cascadeChildren,
-      })
+      }))
     },
   }
 
@@ -194,6 +210,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
     readOnly: false,
     async execute(input, ctx) {
       if (input.action === 'list_runs') {
+        const caller = delegationActor(ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null)
         const runs = engine.store.listRuns({ owner: ctx.owner, limit: 20 })
         return {
           ok: true,
@@ -202,7 +219,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
             title: r.title,
             state: r.state,
             outboxFrozen: r.outboxFrozen,
-            sessions: engine.store.listSessions({ runId: r.runId }),
+            sessions: engine.store.listSessions({ runId: r.runId }).map(s => sessionReplyView(caller, s)),
           })),
         }
       }
@@ -222,12 +239,12 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
         if (!input.message) throw new Error('harness_control steer requires message')
         const { target, caller } = assertControlAuthorization(engine, ctx, targetSessionId, 'steer')
         enforceSteerTaintPolicy(engine, caller, target)
-        const session = await engine.steerSession(targetSessionId, input.message, 'steer')
+        const session = await replyView(engine, ctx, engine.steerSession(targetSessionId, input.message, 'steer'))
         return { ok: true, session }
       }
       if (input.action === 'interrupt') {
         assertControlAuthorization(engine, ctx, targetSessionId, 'interrupt')
-        const session = await engine.interruptSession(targetSessionId, input.reason ?? input.message ?? 'Interrupted')
+        const session = await replyView(engine, ctx, engine.interruptSession(targetSessionId, input.reason ?? input.message ?? 'Interrupted'))
         return { ok: true, session }
       }
       if (input.action === 'resume') {
@@ -239,25 +256,25 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
         ) {
           enforceSteerTaintPolicy(engine, caller, target)
         }
-        const session = await engine.resumeSession(targetSessionId, {
+        const session = await replyView(engine, ctx, engine.resumeSession(targetSessionId, {
           ...(resumePrompt ? { prompt: resumePrompt } : {}),
-        })
+        }))
         return { ok: true, session }
       }
       if (input.action === 'kill') {
         assertControlAuthorization(engine, ctx, targetSessionId, 'kill')
-        const stopped = await engine.killSession(targetSessionId, {
+        const stopped = await replyView(engine, ctx, engine.killSession(targetSessionId, {
           reason: input.reason ?? input.message,
           cascadeChildren: input.cascadeChildren,
-        })
+        }))
         return { ok: true, stoppedSessions: stopped }
       }
       if (!input.targetModel) throw new Error('harness_control switch_model requires targetModel')
       assertControlAuthorization(engine, ctx, targetSessionId, 'switch_model')
-      const session = engine.switchModel({
+      const session = await replyView(engine, ctx, engine.switchModel({
         sessionId: targetSessionId,
         targetModel: input.targetModel,
-      })
+      }))
       return { ok: true, session }
     },
   }

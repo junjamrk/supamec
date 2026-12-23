@@ -52,13 +52,26 @@ function install(id, content, { entry = 'export function register() {}', permiss
 
 const local = manifest('local', ['guides/one', 'guides/two/SKILL.md'])
 const pack = { id: local.id, displayName: local.name, version: local.version, manifest: local }
-const registry = new ScenarioPackRegistry({
-  builtinDir, builtinIds: [local.id], standaloneDefaults: [local.id],
-  loadBuiltin: id => id === local.id ? pack : null,
-  createDynamicLoader: options => new ScenarioLoader(options),
-})
-let wired, store
-try {
+
+async function verifyPackSkills() {
+  const registry = new ScenarioPackRegistry({
+    builtinDir, builtinIds: [local.id], standaloneDefaults: [local.id],
+    loadBuiltin: id => id === local.id ? pack : null,
+    createDynamicLoader: options => new ScenarioLoader(options),
+  })
+  let wired, store
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(async () => {
+    mock.restoreAll()
+    await registry.closeDynamicPacks()
+    await wired?.disposePackBindings()
+    wired?.skillLoader.close()
+    await wired?.mcpClientHub.close()
+    wired?.dualBrain.close()
+    store?.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
   process.env.HOME = root
   process.env.TMPDIR = root
   process.env.MEC_STATE_DIR = paths.stateDir
@@ -160,9 +173,11 @@ try {
   await assert.rejects(registry.loadDynamicPack(linked), /Unsafe skill file/)
   const { worker, ...plain } = local
   assert.equal(scenarioManifestSchema.safeParse({ ...plain, trust: 'data' }).success, false)
-  const catalog = { ...plain, trust: 'declarative', sources: { ...plain.sources,
+  const unavailable = { ...plain, trust: 'declarative', sources: { ...plain.sources,
     observation: { protocol: 'observation.v1', pollIntervalMs: 10000 } },
     sessions: [{ kind: 'app', unit: 'per-installation', surface: 'builtin:page' }] }
+  assert.throws(() => catalogScenarioSchema.parse({ ...unavailable, skills: [] }), /builtin:page/u)
+  const catalog = { ...unavailable, sessions: [{ ...unavailable.sessions[0], surface: 'builtin:feed' }] }
   assert.equal(catalogScenarioSchema.safeParse({ ...catalog, skills: [] }).success, true)
   assert.equal(catalogScenarioSchema.safeParse(catalog).success, false)
   for (const unsafe of ['../outside', '/tmp/other', 'x/../other', 'x\\..\\other']) {
@@ -207,13 +222,6 @@ try {
   await wired.disposePackBindings()
   assert.deepEqual(active(), [])
   console.log('PASS pack skills: host registration, trust, grants, isolation, digest binding, replacement and retirement')
-} finally {
-  mock.restoreAll()
-  await registry.closeDynamicPacks()
-  await wired?.disposePackBindings()
-  wired?.skillLoader.close()
-  await wired?.mcpClientHub.close()
-  wired?.dualBrain.close()
-  store?.close()
-  rmSync(root, { recursive: true, force: true })
 }
+
+await verifyPackSkills()

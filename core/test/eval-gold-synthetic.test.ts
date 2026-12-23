@@ -263,11 +263,13 @@ it('ChiefAgent ranks all memory beyond item #20 within <=2000 tokens, enforces s
     }, dm1, false, clock.now().toISOString(), me)
 
     const capturedInstructions: string[] = []
+    const currentMessages: string[] = []
     let turnIndex = 0
     const ungroundedModel: ChatModelPort = {
       model: 'synth-chief-v1',
       async turn(req: ChatTurnRequest) {
         capturedInstructions.push(req.instructions)
+        currentMessages.push(req.messages.findLast(m => m.role === 'user')?.content ?? '')
         turnIndex += 1
         if (turnIndex === 1) {
           return {
@@ -294,7 +296,9 @@ it('ChiefAgent ranks all memory beyond item #20 within <=2000 tokens, enforces s
       { question: 'project-zephyr 灰度观测窗口和发布单状态是什么？' },
       { owner, store, clock, memoryRouter, origin: 'owner_local', defaultProject: 'project-zephyr', maxSensitivity: 'normal' },
     )
-    assert.ok(capturedInstructions[0]!.includes('project_zephyr_observation_window'))
+    assert.ok(currentMessages[0]!.includes('project_zephyr_observation_window'))
+    assert.ok(!capturedInstructions[0]!.includes('project_zephyr_observation_window'))
+    assert.ok(currentMessages.every(text => !text.includes('l4_secret_token_policy')))
     assert.equal(capturedInstructions[0]!.includes('l4_secret_token_policy'), false)
     assert.equal(res.validation?.outcome, 'degraded')
     assert.equal(res.validation?.badge, UNVERIFIED_BADGE)

@@ -1,4 +1,5 @@
-import { isScopedPage, type BrainFocus } from '../scope.ts'
+import { questionPassages } from './document-sections.ts'
+import { isScopedPage, type BrainFocus, type DocumentScope } from '../scope.ts'
 import { scopedMatches, pageOfMatch } from './scoped-lane.ts'
 import { MemoryDirectory } from './directory.ts'
 import type { Claim } from '../select.ts'
@@ -402,6 +403,11 @@ export class MemoryRouter {
     const db = this.dualBrain.workAdapter.getDatabase()
     return scopedMatches(db, owner, focus, query, limit, this.scopedVectors).map(({ excerpt, stages }) =>
       stages.has('sparse_sketch') ? { ...excerpt, vectorMatch: true } : excerpt)
+  }
+
+  questionPassages(owner: string, scope: DocumentScope, query: string, limit: number) {
+    const db = this.dualBrain.workAdapter.getDatabase()
+    return questionPassages(db, owner, scope, query, () => this.searchDocuments(owner, scope, query, limit), limit)
   }
 
   async retrieve(input: RetrieveMemoryInput): Promise<CachedRetrieveOutcome> {

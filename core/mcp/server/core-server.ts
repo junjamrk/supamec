@@ -1,3 +1,7 @@
+import { canDelegate } from '../../sessions/dispatch.ts'
+import { checkDelegate, rosterTool } from './delegation.ts'
+import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
+import { checkMcpPolicy } from './policy.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
@@ -19,6 +23,7 @@ import {
 import { SystemClock, type Clock } from '../../clock.ts'
 import type { Ref } from '../../domain.ts'
 import type { HarnessEngine } from '../../harness/engine.ts'
+import { delegationActor, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
 import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../../knowledge/trust.ts'
@@ -67,6 +72,9 @@ export interface CoreMcpServerOptions {
   allowedTools?: readonly string[]
   toolsDeny?: readonly string[]
   policyGate?: PolicyGatePort
+  approvalTimeoutMs?: number
+  connectionSignal?: () => AbortSignal | undefined
+  authorizationCurrent?: () => boolean
   taintTags?: readonly string[]
   /** When true (or when `harness` is provided and `tools` is omitted), expose extended controlled tools. */
   extendedTools?: boolean
@@ -74,6 +82,7 @@ export interface CoreMcpServerOptions {
   onMemoryCitation?: (citation: MemoryCitation) => void
   getCitedMemoryTrustTags?: () => readonly TrustTag[]
   tools?: readonly McpShapeTool[]
+  citedEventRefs?: Set<string>
   onCitation?: (ref: string) => void
   onDraftCreated?: (idempotencyKey: string) => void
   packRuntime?: {
@@ -101,13 +110,14 @@ export interface CoreMcpServerHandle {
 }
 
 export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServerHandle {
+  if (options.binding && !options.policyGate) options = { ...options, policyGate: options.harness?.policyGate }
   const useExtended = options.extendedTools ?? Boolean(options.harness)
   const maxSensCeiling = options.maxSensitivity ?? 'normal'
   const getPackRuntime = (): CoreMcpServerOptions['packRuntime'] =>
     options.packRuntime ?? (options.store?.context?.packRegistry?.runtime as CoreMcpServerOptions['packRuntime'])
   const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools)
 
-  const resolveTools = (): readonly McpShapeTool[] => {
+  const sourceTools = (): readonly McpShapeTool[] => {
     if (options.tools) {
       return filterStandaloneMcpTools(options.tools, options.allowedTools, options.toolsDeny, maxSensCeiling)
     }
@@ -137,11 +147,25 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     }
     return filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
   }
+  const { binding, harness } = options
+  const resolveTools = () => binding && harness ? sourceTools().map(rosterTool) : sourceTools()
   const initialTools = resolveTools()
   const sessionCitedTrustTags = new Set<TrustTag>()
+  const citedEventRefs = options.citedEventRefs ?? new Set<string>()
 
   const context: ChiefToolContext = {
     ...options.binding,
+    ...(binding && harness && {
+      getTurnTaint() {
+        const session = harness.store.getSession(binding.sessionId)
+        const taintTags = [...new Set([...(options.taintTags ?? []), ...(session?.taintTags ?? [])])]
+        return { taintTags, maxSensitivity: sensitivityFromTaintTags(taintTags, session?.maxSensitivity) }
+      },
+      onTaintObserved(sensitivity, tags = []) {
+        const incoming = sensitivity === 'normal' ? tags : [...tags, sensitivity]
+        if (incoming.length) harness.store.addSessionTaint(binding.sessionId, incoming, context.clock.now().getTime())
+      },
+    }),
     owner: options.owner,
     store: options.store,
     clock: options.clock ?? new SystemClock(),
@@ -171,7 +195,11 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       }
       return [...merged]
     },
-    ...(options.onCitation ? { onCitation: options.onCitation } : {}),
+    citedEventRefs,
+    onCitation(ref) {
+      if (ref.startsWith('ref:')) citedEventRefs.add(ref)
+      options.onCitation?.(ref)
+    },
     ...(options.onDraftCreated ? { onDraftCreated: options.onDraftCreated } : {}),
   }
 
@@ -192,15 +220,18 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     },
   )
 
-  function activeTools(): readonly McpShapeTool[] {
-    const tools = isDynamicToolSource() ? resolveTools() : initialTools
-    const { binding, harness } = options
-    if (!binding || !harness) return tools
+  function activeTools(requested?: string): readonly McpShapeTool[] {
+    const all = isDynamicToolSource() ? resolveTools() : initialTools
+    const tools = requested === undefined ? all : all.filter(t => t.name === requested)
+    if (!binding || !harness) return tools.filter(t => !['list_agent_specs', 'invoke_subagent', 'send_message'].includes(t.name))
     const session = harness.store.getSession(binding.sessionId)
     const run = harness.store.getRun(binding.runId)
     if (!session || session.runId !== binding.runId || session.state === 'stopped') return []
     if (!run || run.owner !== options.owner || run.state === 'stopped' || run.outboxFrozen) return []
     const allowed = harness.resolveSessionAllowedTools(session, tools.map(tool => tool.name))
+    if ([...HELPER_STRIPPED_TOOLS].some(name => allowed.has(name)) && !canDelegate(options, options.owner, session)) {
+      for (const name of HELPER_STRIPPED_TOOLS) allowed.delete(name)
+    }
     return tools.filter(tool => allowed.has(tool.name))
   }
 
@@ -218,8 +249,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     }
   })
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const tool = activeTools().find(t => t.name === request.params.name)
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const tool = activeTools(request.params.name)[0]
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
     if (toolCeiling && !isSensitivityPermitted(toolCeiling, maxSensCeiling)) {
@@ -239,52 +270,23 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       )
     }
 
-    if (options.policyGate) {
-      const parsedObj = (parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data))
-        ? (parsed.data as Record<string, unknown>)
-        : {}
-      const targetUrl = typeof parsedObj.url === 'string'
-        ? parsedObj.url
-        : typeof parsedObj.targetUrl === 'string'
-          ? parsedObj.targetUrl
-          : undefined
-      const cwd = typeof parsedObj.cwd === 'string'
-        ? parsedObj.cwd
-        : typeof parsedObj.workspaceRoot === 'string'
-          ? parsedObj.workspaceRoot
-          : undefined
-      const verdict = options.policyGate.evaluateToolCall({
-        owner: options.owner,
-        tool: tool.name,
-        args: parsedObj,
-        toolKind: tool.readOnly ? 'read' : 'write',
-        cwd,
-        targetUrl,
-        taintTags: options.taintTags,
-      })
-      // P0-4 fail-closed: block both 'deny' and 'require_approval'
-      if (verdict.decision !== 'always_allow') {
-        const code = verdict.decision === 'require_approval' ? 'policy_approval_required' : 'policy_denied'
-        return {
-          isError: true,
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              ok: false,
-              blocked: true,
-              decision: verdict.decision,
-              code,
-              error: verdict.reason,
-            }),
-          }],
-        }
-      }
-    }
-
+    // Aborts once this call returns, so no authorization granted for it outlives it.
+    const call = new AbortController()
     try {
-      const execContext: ChiefToolContext = options.policyGate
-        ? { ...context, policyGate: options.policyGate as ChiefToolContext['policyGate'] }
-        : context
+      const connection = options.connectionSignal?.()
+      const signal = AbortSignal.any(connection ? [extra.signal, connection, call.signal] : [extra.signal, call.signal])
+      checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
+      const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
+      if ('error' in checked) return checked.error
+      if (signal.aborted) throw new Error('MCP request cancelled')
+      checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
+      const execContext: ChiefToolContext = {
+        ...context,
+        signal,
+        ...(options.policyGate
+          ? { policyGate: (checked.registryGate ?? options.policyGate) as ChiefToolContext['policyGate'] }
+          : {}),
+      }
       const result = await tool.execute(parsed.data, execContext)
       const structuredContent =
         result && typeof result === 'object' && !Array.isArray(result)
@@ -308,6 +310,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
           }),
         }],
       }
+    } finally {
+      call.abort()
     }
   })
 
@@ -428,7 +432,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       if (!run || run.owner !== context.owner || (context.runId && context.runId !== runId)) {
         throw new McpError(ErrorCode.InvalidRequest, `Harness run not found: ${runId}`)
       }
-      const sessions = harnessStore.listSessions({ runId: run.runId })
+      const reader = delegationActor(binding ? harnessStore.getSession(binding.sessionId) : null)
+      const sessions = harnessStore.listSessions({ runId: run.runId }).map(s => sessionReplyView(reader, s))
       const tasks = harnessStore.listTasks(run.runId)
       const boardMessages = harnessStore.readBoardMessages(run.runId, { limit: 50 }).filter(m => {
         const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')

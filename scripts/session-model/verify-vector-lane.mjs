@@ -53,7 +53,7 @@ async function post(memoryRouter, action, body) {
   return response
 }
 
-try {
+async function verifyVectorLane() {
   assert.equal(typeof index.loadExtension, 'function')
   index.enableLoadExtension(false)
   for (const db of [store.rawDb, reader.workAdapter.getDatabase(), reader.privateAdapter.getDatabase()]) {
@@ -193,6 +193,10 @@ try {
   assert.equal(index.isOpen, false)
   console.log(JSON.stringify({ node: process.version, sqlite: process.versions.sqlite, nativeExtensionLoaded: false,
     fallback: 'ok', scopedRetrieval: 'ok', incremental: 'ok', invalidation: 'ok', citations: 'ok' }))
+}
+
+try {
+  await verifyVectorLane()
 } finally {
   if (index.isOpen) index.close()
   reader.close()

@@ -174,13 +174,13 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     assert.ok(trigramHits.length >= 1)
 
     // Lane 4: low-confidence (< minConfidence) triggers at most 1 triageModel rewrite & caches in kb_query_rewrites + LRU
-    const lowConf1 = await router.retrieve({
-      owner: OWNER,
-      caller: 'owner',
-      query: 'xqzv999',
-      brains: ['work'],
-      minConfidence: 0.99,
-    })
+    const lowConfidence = {
+      owner: OWNER, caller: 'owner', query: 'xqzv999', brains: ['work'], minConfidence: 0.99,
+    } satisfies Parameters<typeof router.retrieve>[0]
+    await router.retrieve(lowConfidence)
+    assert.equal(rewriteCalls, 0, 'Implicit prompt retrieval must not bill an owner query')
+    const foreground = { ...lowConfidence, ownerQuerySession: 'owner-query' }
+    const lowConf1 = await router.retrieve(foreground)
     assert.equal(rewriteCalls, 1)
     assert.ok((lowConf1.expandedQueries ?? []).length >= 1)
     assert.ok(lowConf1.sections.some(h => h.slug === 'architecture/quantum-fallback'))
@@ -188,7 +188,7 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     const rwRow = db.prepare('SELECT terms_json FROM kb_query_rewrites WHERE query = ?').get('xqzv999') as { terms_json: string } | undefined
     assert.ok(rwRow && rwRow.terms_json.includes('量子熔断回退'))
 
-    await router.retrieve({ owner: OWNER, caller: 'owner', query: 'xqzv999', brains: ['work'], minConfidence: 0.99 })
+    await router.retrieve(foreground)
     assert.equal(rewriteCalls, 1, 'Second identical low-confidence query must hit persistent/LRU rewrite cache')
 
     // Lane 3: PageIndex whole-section grep + memory_tree_nav & memory_grep chief tools
@@ -428,12 +428,16 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
 
     // Dreaming: private brain MUST ignore non-firstParty modelPort & fall back to zero-LLM deterministic mode
     let thirdPartyTurnCount = 0
+    const requests: string[] = []
     const thirdPartyModel = {
       model: 'gpt-4o-third-party',
       firstParty: false,
-      async turn() {
+      async turn(request: unknown) {
         thirdPartyTurnCount += 1
+        requests.push(JSON.stringify(request))
         return {
+          model: 'gpt-4o-third-party', latencyMs: 1, toolCalls: [],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 3, totalTokens: 13 },
           text: JSON.stringify({
             deltas: [{
               op: 'ADD_BULLET',
@@ -458,18 +462,30 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
       brain: 'private',
       sensitivity: 'l4',
       scopeKey: 'pref:tone',
-      createdAt: new Date(nowMs - 1000).toISOString(),
+      createdAt: new Date(nowMs - 9 * 3_600_000 - 1000).toISOString(),
       payload: { message: 'Remember private family dinner Friday 7pm', target: 'style' },
     })
 
+    const privateOnly = await engine.runNightlyDualBrain({
+      owner: OWNER, nowMs: nowMs - 9 * 3_600_000, requireIdleAndCharging: true, modelPort: thirdPartyModel,
+    })
+    assert.equal(privateOnly.private.run?.status, 'committed')
+    assert.equal(thirdPartyTurnCount, 0, 'Private signals and an empty work index do not authorize a request')
+    await router.dualBrain.writePage({
+      brain: 'work', slug: 'ops/updates', title: 'Status updates', trustTag: 'owner_verified',
+      compiledTruth: 'Work digest sample for nightly review', sensitivity: 'normal', nowMs: nowMs - 500,
+    })
     const dualRes = await engine.runNightlyDualBrain({
       owner: OWNER,
       nowMs,
       requireIdleAndCharging: true,
-      modelPort: thirdPartyModel as never,
+      modelPort: thirdPartyModel,
     })
     // thirdPartyModel was called ONLY for work brain (1 call), NEVER for private brain
     assert.equal(thirdPartyTurnCount, 1, 'Private brain LLM dreaming must reject non-firstParty models and use zero-LLM deterministic fallback')
+    assert.deepEqual(JSON.parse(requests[0]!).tools, [])
+    assert.match(requests[0]!, /Work digest sample for nightly review/)
+    assert.doesNotMatch(requests[0]!, /family dinner|raw secret note|Private Style/)
     assert.equal(dualRes.work.run?.status, 'committed')
     const workStyle = router.memfs.readFile('work', 'system/style-playbook.md') ?? ''
     assert.ok(workStyle.includes('Keep status updates under 3 bullets'))

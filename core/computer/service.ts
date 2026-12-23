@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { isProtectedApp } from '../../config/protected-apps.ts'
 import { formatRef, type ActionIntent } from '../domain.ts'
 import { buildScopeChain } from '../outbound/gate-helpers.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -39,7 +40,6 @@ const ref = (appId: string) => formatRef({ platform: 'local', tenant: 'desktop',
 const grant = (snapshot: Snapshot) => createHash('sha256').update(JSON.stringify(snapshot)).digest('hex')
 const denied = () => new OutboundError(403, 'invalid_state', 'Computer operation unavailable')
 const expired = () => new OutboundError(409, 'stale_approval', 'Observe the application again')
-const protectedApp = /^(?:com\.apple\.(?:systempreferences|systemsettings|securityagent|terminal|keychainaccess|passwords|messages|ichat|mail)|com\.tencent\.(?:xinwechat|weworkmac)|com\.tinyspeck\.slackmacgap|org\.telegram\.|com\.supamec\.|com\.1password\.|com\.alibaba\.dingtalk|com\.electron\.lark|com\.larksuite\.)/iu
 
 type Host = {
   owner: string
@@ -78,7 +78,7 @@ export class ComputerService {
     if (this.state.phase === 'closed' || !this.provider) return false
     const { provider, allowlist } = this.access.read()
     if (provider !== 'mac' || !allowlist.includes(appId)) return false
-    if (desktop !== this.host.desktopApps.includes(appId) || (!desktop && protectedApp.test(appId))) return false
+    if (desktop !== this.host.desktopApps.includes(appId) || (!desktop && isProtectedApp(appId))) return false
     const { level } = this.host.policy.resolveAutonomy(this.owner, 'computer_use', 'self')
     if (!write) return true
     if (desktop && level !== 'silent_auto' && level !== 'auto_undo' && level !== 'ask') return false
@@ -117,7 +117,7 @@ export class ComputerService {
   }
 
   configure(change: z.infer<typeof accessChange>) {
-    if ('appId' in change && change.allowed && protectedApp.test(change.appId)
+    if ('appId' in change && change.allowed && isProtectedApp(change.appId)
       && !this.host.desktopApps.includes(change.appId)) throw denied()
     this.access.update(change)
     this.clearPending()

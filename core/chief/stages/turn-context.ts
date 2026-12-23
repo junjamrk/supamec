@@ -1,4 +1,5 @@
-import { mainRevision, mainThread } from '../main-conversation.ts'
+import { chiefTurnLimits } from '../../harness/turn-limits.ts'
+import { mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
 import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChiefObligationSummary } from '../../contract/validate.ts'
@@ -32,9 +33,6 @@ import {
   type SensitivityLevel,
 } from '../tools.ts'
 
-const DEFAULT_MAX_TURNS = 8
-const DEFAULT_TIMEOUT_MS = 45_000
-const DEFAULT_MAX_TOTAL_TOKENS = 64_000
 const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 8_000
 
 export interface TurnContextStageInput {
@@ -78,10 +76,11 @@ export class TurnContextStage {
     let shouldResume = false
     let sessionId = input.sessionId?.trim() || ''
 
+    const visibleQuestion = mainQuestion(input, params.baseCtx.summarizingWakeup)
     const revision = input.mainConversation ? mainRevision(durableStore, owner) : undefined
     const prior = requestId ? durableStore.getDurableRequest(owner, 'chief_ask', requestId) : null
     if (requestId) {
-      if (prior && prior.mainQuestion !== (input.mainConversation ? question : null)) {
+      if (prior && prior.mainQuestion !== visibleQuestion) {
         throw new ChiefSpecError(409, 'Chief request ID already used')
       }
       if (prior?.status === 'completed' && prior.responseJson) {
@@ -126,12 +125,7 @@ export class TurnContextStage {
       firstParty: spec ? selected.firstParty : params.baseCtx.firstPartyModel ?? selected.firstParty,
     }, store.context.packRegistry.allFirstPartyModelPrefixes())
     const { baseCtx, noBrain } = scopeChiefContext(params.baseCtx, spec, isFirstPartyModel)
-    const maxTurns = Math.min(spec?.budget?.maxTurns ?? Infinity, 20,
-      Math.max(1, Math.floor(input.limits?.maxTurns ?? DEFAULT_MAX_TURNS)))
-    const timeoutMs = Math.min(spec?.budget?.timeoutMs ?? Infinity, 180_000,
-      Math.max(1_000, Math.floor(input.limits?.timeoutMs ?? DEFAULT_TIMEOUT_MS)))
-    const maxTotalTokens = Math.min(spec?.budget?.maxTokens ?? Infinity,
-      Math.max(1_000, Math.floor(input.limits?.maxTotalTokens ?? DEFAULT_MAX_TOTAL_TOKENS)))
+    const { maxTurns, timeoutMs, maxTotalTokens } = chiefTurnLimits(spec?.budget, input.limits, selected.kind)
     const maxToolChars = Math.max(500, Math.floor(input.limits?.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS))
     const startedAt = params.now()
 
@@ -337,12 +331,17 @@ export class TurnContextStage {
     const turnTools = candidateTools.filter(t => allowed.has(t.name))
     const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
     const assembled = this.contextAssembler.assemble({
-      question,
+      question, nonce: durableStore.contextNonce(sessionId),
       toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock, rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,
       workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: new Date(startedAt).toISOString(),
-    }).fullInstructions
-    const instructions = [spec?.systemPrompt?.trim(), assembled].filter(Boolean).join('\n\n')
+    })
+    const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
+    const modelContext = {
+      prefix: `[本轮上下文]\n${assembled.dynamicTail}\n\n[本轮提问]\n`,
+      scope: JSON.stringify([owner, baseCtx.origin, caller, kbMaxSens, isFirstPartyModel, !noBrain && !!baseCtx.memoryRouter,
+        baseCtx.appliesTo, baseCtx.defaultProject, baseCtx.workspaceRoot]),
+    }
     const lcmModelPort: ChatModelPort | undefined = rawTriage && 'turn' in rawTriage ? rawTriage : undefined
     const lcm = new LcmContextManager({ store: durableStore, sessionId, modelPort: lcmModelPort ?? modelPort, threshold70: 0.70, now: params.now })
 
@@ -357,7 +356,7 @@ export class TurnContextStage {
     if (requestId) {
       durableStore.upsertDurableRequest({
         owner, scope: 'chief_ask', requestId, status: 'in_flight', bootEpoch, sessionId, nowMs: startedAt,
-        ...(input.mainConversation && { mainQuestion: question }),
+        ...(visibleQuestion !== null && { mainQuestion: visibleQuestion }),
       })
     }
 
@@ -371,7 +370,7 @@ export class TurnContextStage {
         hasLiveHarnessBackend,
         durableStore, harness, policyGate, hookBus, toolRegistry, lcm, intentClassification, harnessPlan,
         ...(perceptionStats ? { perceptionStats } : {}),
-        instructions, turnTools, turnToolSpecs, resolvedCtx, citations, retrievedAttributionTargets,
+        instructions, modelContext, contextNonce: assembled.nonce, turnTools, turnToolSpecs, resolvedCtx, citations, retrievedAttributionTargets,
         draftKeys, toolCalls, groundingReceipts, citedTrustTags, citedObligations, citedEntityKeys, citedEventRefs,
         citedDecisionRefs, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordedCallIds, rehydratedCallIds,
         turnTaintTags, evolutionScopeKey, appliedRuleIds, getTurnSensitivity: () => turnSensitivity, recordTurnTaint,

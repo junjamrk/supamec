@@ -1,6 +1,6 @@
 import { dispatchSessionId } from '../../sessions/memory.ts'
 import type { UnifiedPolicyGate } from '../../policy/gate.ts'
-import type { SandboxTier } from '../../runtime/adapter.ts'
+import { isAcpAdapterId, type SandboxTier } from '../../runtime/types.ts'
 import type { WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import { chiefSpecId } from '../chief-spec.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
@@ -82,7 +82,8 @@ export function startRunWithRootSession(
   const workspaceMode: WorkspaceMode | WorkspaceModeV4 = rs.workspaceMode ?? 'inherit'
   core.validateWorkspaceMode(workspaceMode)
   const defaultPortModel = (core.modelPort as { model?: string } | undefined)?.model?.trim()
-  const model = rs.model?.trim() || (extractCanonicalRuntimeId(runtimeId) === 'acp'
+  const adapterId = core.resolveRuntimeAdapter(runtimeId)?.id ?? extractCanonicalRuntimeId(runtimeId)
+  const model = rs.model?.trim() || (isAcpAdapterId(adapterId)
     ? ''
     : defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes()) ? defaultPortModel : 'internal/default')
   const providerCeiling = resolveProviderSensitivityCeiling(model, runtimeId, rs.providerCeiling, core.store.packRegistry?.allFirstPartyModelPrefixes())

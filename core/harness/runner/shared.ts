@@ -18,6 +18,15 @@ export function isClosedSqliteError(err: unknown): boolean {
   return /database is not open/iu.test(err instanceof Error ? err.message : String(err))
 }
 
+// An automatically allocated slice is the internal loop's fair share; only an owner limit stops an external program.
+export function enforcesTokenCap(
+  spec: AgentSpec | null | undefined,
+  sliceSource: 'none' | 'run' | 'parent',
+  external?: boolean,
+): boolean {
+  return !external || sliceSource === 'none' || Boolean(spec?.budget?.maxTokens)
+}
+
 export function wrapSessionModelPort(base: ChatModelPort, abortSignal?: AbortSignal): ChatModelPort {
   if (!abortSignal) return base
   const mergeSig = (reqSig?: AbortSignal): AbortSignal =>

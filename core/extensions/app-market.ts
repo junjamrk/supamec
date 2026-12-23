@@ -100,7 +100,8 @@ export class AppMarket {
     }
   }
 
-  private catalog() {
+  private catalog(requested?: string) {
+    let surfaceError: string | undefined
     this.publishers.clear()
     const result = new Map<string,CatalogScenario>()
     for (const dir of [this.bundled,this.catalogDir]) {
@@ -113,9 +114,15 @@ export class AppMarket {
           const fingerprint = dir === this.catalogDir ? catalogPublisher(dir,app) : undefined
           if (fingerprint) this.publishers.set(id,fingerprint)
           result.set(app.id,app)
-        } catch { this.invalid(path) }
+        } catch (error) {
+          this.invalid(path)
+          if (id === requested && error instanceof z.ZodError) {
+            surfaceError ??= error.issues.find(issue => issue.code === 'custom' && issue.path.at(-1) === 'surface')?.message
+          }
+        }
       }
     }
+    if (requested && surfaceError && !result.has(requested)) throw new Error(surfaceError)
     return result
   }
 
@@ -179,7 +186,8 @@ export class AppMarket {
   // host immediately retire its runner and schedules using the normal pack lifecycle.
   change(id:string, action:Action, digest:string): ScenarioPack | undefined {
     const installed = this.installed().get(id)
-    const manifest = this.catalog().get(id) ?? installed?.manifest
+    const offer = this.catalog(action === 'install' || action === 'update' ? id : undefined)
+    const manifest = offer.get(id) ?? installed?.manifest
     if (!manifest || offerDigest(manifest,installed) !== digest) throw new Error('Application changed. Refresh and review the permissions.')
     if ((action === 'install') === !!installed) throw new Error('Application installation state changed')
     if (action === 'enable' && installed?.digest !== digest) throw new Error('Review the update before enabling')

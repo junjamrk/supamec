@@ -7,7 +7,7 @@ import type { Unavailable } from '../reading/models.ts'
 import type { SensitivityLevel } from './tools.ts'
 
 interface OwnerChoiceInput {
-  key: 'mode' | 'sources'
+  key: 'mode' | 'sources' | 'helper'
   rubricVersion: string
   instructions: string
   criteria: Readonly<Record<string, string>>

@@ -487,7 +487,7 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
 
     assert.equal(capturedAdapterStart?.command, '/usr/local/bin/codex-custom')
     assert.deepEqual(capturedAdapterStart?.args, ['--sandbox', 'workspace-write', '--json'])
-    assert.equal(capturedAdapterStart?.workspacePermission, 'workspace_write')
+    assert.equal(capturedAdapterStart?.workspacePermission, 'accept_edits')
     assert.equal(capturedAdapterStart?.sandboxTier, 'seatbelt_rw')
     assert.equal(capturedAdapterStart?.maxSensitivity, 'normal')
     assert.deepEqual(capturedAdapterStart?.egress, {
@@ -501,6 +501,13 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
       maxCostUsd: 0.5,
     })
     assert.match(String(capturedAdapterStart?.systemPrompt ?? ''), /Updated contract system prompt\./)
+    assert.doesNotMatch(String(capturedAdapterStart?.systemPrompt ?? ''), /spec-skill/)
+
+    const sameWorkspace = await extEngine.spawn({
+      runId: extRun.runId, mode: 'single', agentSpecId: 'full-contract-spec',
+      workspaceMode: 'inherit', cwd: workspaceDir, prompt: 'Use the project skill',
+    })
+    assert.equal(await extEngine.waitForSessionIdle(sameWorkspace.sessions[0]!.sessionId, 5_000), true)
     assert.match(String(capturedAdapterStart?.systemPrompt ?? ''), /spec-skill: Skill injected from AgentSpec/)
 
     // Verify internal Runner enforces tools, toolsDeny, skills, mcpServers, and budget

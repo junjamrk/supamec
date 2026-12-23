@@ -30,10 +30,11 @@ async function setup(t:TestContext,id:string,answer:(review:boolean,prompt:strin
   const calls:string[]=[]
   const errors:unknown[]=[]
   const deferred:string[]=[]
+  const workspaceDir = mkdtempSync(join(stateDir, 'workspace-'))
   const boot=()=>createEngine({dbPath:join(stateDir,'store.sqlite'),clock,apiPort:0,connectors:{},packs:[],
     capabilities:[],appMarket:market,localWorkflow:readOnly ? undefined : prepareLocalWorkflow,
     personalAccess:{owner,token:'test-workflow-owner',canView:()=>false},
-    runtime:{agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
+    runtime:{workspaceDir,agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
     personalWorker:{owner,onError:err=>errors.push(err),proactivity:{routineIntervalMs:0},policy:{knowledgeEnabled:false,
       settings:()=>({version:'v1',privateEnabled:false}),canRead:()=>false,readSource:async()=>null},
       chief:{model:{model:'local/fixture',async turn(req){
@@ -106,21 +107,30 @@ test('no IM: verified ledger copies change actual dispatch after holdout, surviv
   const id='commitment-audit'
   const app=await setup(t,id,()=>latest)
   const {market,digest}=app
-  for(let i=1;i<=9;i++) {
+  // Two distinct subjects fit the rule and six later host readbacks must win before it can run.
+  for(let i=1;i<=11;i++) {
     const {item,path,raw}=await app.submit('ledger-'+i,{rows})
     assert.equal(item.progress.recall,undefined,'relabeling the same output is not independent support')
     assert.equal(item.status,'verified',JSON.stringify(item.progress))
     assert.equal(readFileSync(path,'utf8'),raw)
     const copy=JSON.parse(readFileSync(join(app.dir,item.progress.feedback!.reference),'utf8'))
     assert.deepEqual(copy,[{...rows[1],kind:'commitment'},{...rows[3],kind:'waiting_for'}])
-    const route=i<=6?'review':'direct'
+    const route=i<=8?'review':'direct'
     assert.equal(item.progress.plan?.decision,route)
     assert.equal(item.progress.decision?.decision,route)
-    assert.deepEqual(Object.keys(item.progress.results!),i<=6?['propose','review']:['propose'])
+    assert.deepEqual(Object.keys(item.progress.results!),i<=8?['propose','review']:['propose'])
+    if (i<8) assert.equal(app.activity().learning.selected,null)
     if (i===3 || i===6) {
       await app.restart()
       assert.equal(app.activity().items.length,i)
       assert.equal(app.calls.length,i*2)
+    }
+    if (i===9) {
+      assert.equal(app.calls.length,17)
+      const selected=app.activity().learning.selected
+      assert.ok(selected)
+      await app.restart()
+      assert.equal(app.activity().learning.selected,selected)
     }
     if (i===1) {
       await assert.rejects(market.review(id,{operation:'verify',digest,eventId:item.id,fields:{verified:true},
@@ -129,10 +139,11 @@ test('no IM: verified ledger copies change actual dispatch after holdout, surviv
   }
   assert.ok(app.activity().learning.selected)
   await market.review(id,{operation:'rollback',digest,reason:'restore second review'})
-  const {item}=await app.submit('ledger-10',{rows})
+  assert.equal(app.activity().learning.selected,null)
+  const {item}=await app.submit('ledger-12',{rows})
   assert.equal(item.progress.plan?.decision,'review')
   assert.deepEqual(Object.keys(item.progress.results!),['propose','review'])
-  assert.equal(app.calls.length,17)
+  assert.equal(app.calls.length,21)
   assert.deepEqual(app.deferred,['ledger-4','ledger-7','ledger-10'])
   assert.deepEqual(app.errors,[])
 })

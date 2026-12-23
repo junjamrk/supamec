@@ -77,12 +77,14 @@ describe('SuperAgent v4 End-to-End Acceptance Integration', () => {
     let chiefGate = new Promise<void>(r => { chiefGateRelease = r })
     let blockChiefFirstTurn = false
     let chiefTurnCount = 0
+    const wakeupPrompts: string[] = []
 
     const chiefModel: ChatModelPort = {
       model: 'openai/gpt-5',
       async turn(req: ChatTurnRequest) {
         chiefTurnCount += 1
         const lastUser = [...req.messages].reverse().find(m => m.role === 'user')?.content ?? ''
+        if (lastUser.includes('[child_completed from ')) wakeupPrompts.push(lastUser)
         if (blockChiefFirstTurn && lastUser.includes('LONG_CHIEF_TURN')) {
           blockChiefFirstTurn = false
           await chiefGate
@@ -265,13 +267,25 @@ describe('SuperAgent v4 End-to-End Acceptance Integration', () => {
     await chiefAsk2
 
     // Async Mailbox 500ms coalescing wakeup from parallel subagents onto Chief root session
-    const { run: mbRun, rootSession: mbRoot } = harness.startRun({
+    const { rootSession: unbound } = harness.startRun({
       owner: OWNER,
       title: 'Mailbox Coalesce Run',
       rootSession: { runtimeId: 'internal', kind: 'chief', role: 'chief', cwd: repoDir, sandboxTier: 'seatbelt_rw' },
     })
+    const ask = (sessionId?: string) => request(`${baseUrl}/api/chief/ask`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ question: 'Mailbox Coalesce Run', sessionId }),
+    })
+    assert.equal((await ask(unbound!.sessionId)).status, 409)
+    const opened = await ask()
+    assert.equal(opened.status, 200)
+    const mbRun = await opened.json() as { sessionId: string; runId: string }
+    const mbRoot = harness.store.getSession(mbRun.sessionId)
     assert.equal(mbRoot!.kind, 'chief')
     assert.equal(mbRoot!.state, 'waiting')
+    assert.equal(mbRoot!.runId, mbRun.runId)
+    assert.ok(mbRoot!.agentSpecId)
 
     const turnsBeforeChildren = chiefTurnCount
     const parallelSpawn = await harness.spawn({
@@ -292,7 +306,13 @@ describe('SuperAgent v4 End-to-End Acceptance Integration', () => {
     assert.equal(pending.length, 0, JSON.stringify({ pending: pending.map(w => [w.kind, w.payload]), events: harness.store.listEvents(mbRun.runId, { limit: 40 }).map(e => e.kind) }))
     assert.ok(chiefTurnCount > turnsBeforeChildren, 'Coalesced child_completed wakeups must wake Chief root session')
     const wakeupEvents = harness.store.listEvents(mbRun.runId, { limit: 200 }).filter(e => e.kind === 'wakeup.delivered')
-    assert.ok(wakeupEvents.length >= 1)
+    assert.equal(wakeupEvents.length, 1)
+    assert.equal(wakeupEvents[0]!.sessionId, mbRoot!.sessionId)
+    assert.deepEqual(wakeupEvents[0]!.payload, {
+      coalescedCount: 2, uniqueCount: 2, kinds: ['child_completed', 'child_completed'], targetState: 'waiting',
+    })
+    assert.equal(wakeupPrompts.length, 1)
+    for (const child of parallelSpawn.sessions) assert.ok(wakeupPrompts[0]!.includes(child.sessionId))
 
     // 3. open_loops 1-conversation 1-live-card + outbound self-reply instant clear + 24h stale refusal
     const openLoops = engine.openLoops()!
@@ -332,7 +352,7 @@ describe('SuperAgent v4 End-to-End Acceptance Integration', () => {
     assert.equal(openLoops.listActiveCards(OWNER, { stream: convStream }).length, 1)
     assert.equal(openLoops.getLoop(loopB.loopId)?.supersededById, loopA.loopId)
 
-    // A confirmed reply closes the referenced review, leaving the separate CI task on the card.
+    // 回执只确认消息送达。读到这条回复并判定已答后，才可关闭具体请求。
     await clock.advanceBy(5_000)
     const aliceRef = formatRef({ platform: 'github', tenant: 'acme', kind: 'participant', nativeId: 'alice' })
     const outboundGate = engine.outboundGate()!
@@ -359,6 +379,14 @@ describe('SuperAgent v4 End-to-End Acceptance Integration', () => {
     })
     assert.equal(sent.state, 'confirmed')
     assert.equal(sentPayloads.length, 1)
+    assert.equal(openLoops.getLoop(loopA.loopId)?.state, 'pending_me')
+    assert.equal(openLoops.getLoop(loopB.loopId)?.state, 'pending_me')
+    assert.ok(sent.op.kind === 'reply' && sent.op.target && sent.receipt)
+    const answer = openLoops.applyThreadMessage({
+      owner: OWNER, stream: convStream, direction: 'out', entityKeys: [sent.op.target],
+      text: sentPayloads[0]!.text, messageId: sent.receipt, msgTs: clock.now().getTime(), answered: true,
+    })
+    assert.deepEqual(answer.affectedLoops.map(loop => loop.loopId), [loopA.loopId])
     assert.equal(openLoops.getLoop(loopA.loopId)?.state, 'done')
     assert.equal(openLoops.getLoop(loopB.loopId)?.state, 'pending_me')
     assert.deepEqual(openLoops.listActiveCards(OWNER, { stream: convStream }).map(c => c.primaryLoop.loopId), [loopB.loopId])

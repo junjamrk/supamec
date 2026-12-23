@@ -198,6 +198,34 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     assert.equal(countOccurrences(seenSystems[1]!, '<style_playbook>'), 1)
   })
 
+  it('runs a delegated helper where its caller works, and keeps the default folder for the owner', async (t) => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'spawn-cwd-')))
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
+    const worktree = join(tmp, 'worktree')
+    const checkout = join(tmp, 'checkout')
+    mkdirSync(worktree)
+    mkdirSync(checkout)
+    const store = new Store(':memory:')
+    t.after(() => store.close())
+    store.harness.upsertAgentSpec({
+      owner: OWNER, specId: 'folder-helper', name: 'Folder Helper', description: 'helper with a default folder',
+      role: 'helper', runtimeId: 'internal', model: '', tools: [], sandboxTier: 'seatbelt_ro', defaultCwd: checkout,
+    })
+    const engine = new HarnessEngine({ store: store.harness })
+    const { run, rootSession } = engine.startRun({
+      owner: OWNER, title: 'Helper workspace', rootSession: { runtimeId: 'internal', cwd: worktree, sandboxTier: 'seatbelt_rw' },
+    })
+    const delegated = await engine.spawn({
+      runId: run.runId, parentSessionId: rootSession!.sessionId, mode: 'single', agentSpecId: 'folder-helper',
+      source: 'agent', prompt: 'edit the files here', autoStart: false,
+    })
+    assert.equal(delegated.sessions[0]!.cwd, worktree)
+    const ownerDispatch = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'folder-helper', source: 'owner_ui', prompt: 'check the notes', autoStart: false,
+    })
+    assert.equal(ownerDispatch.sessions[0]!.cwd, checkout)
+  })
+
   it('2. Mandatory 4-state task lifecycle (open -> claimed -> ready_for_verification -> done/reject) and task_verify tool', () => {
     const store = new Store(':memory:')
     const engine = new HarnessEngine({ store: store.harness })

@@ -9,6 +9,15 @@
 //   3. adds the eagerness bar (how proactive the twin is), global on the home screen and per session
 // Variants:  A 分组 by scenario   B 筛选 one attention-ordered list with scenario chips   C 焦点 now / everything else
 
+import { sampleWorktree } from './worktree-sample.js'
+import { releasePage } from './release.js'
+import { showDemoLimits } from './turn-limits.js'
+import { replySuggestion } from './reply-suggestions.js'
+
+// 已启动的原型服务器可能仍在引用旧版入口名。只在它读取入口参数时提供占位。
+const previousHook = ['tx', 'meCtrl', 'roomAvatar'].filter(name => !(name in globalThis))
+for (const name of previousHook) globalThis[name] = null
+
 let app
 const params = new URLSearchParams(location.search)
 const VARIANTS = { A: ['分组', 'By scenario'], B: ['筛选', 'Filter chips'], C: ['焦点', 'Focus first'] }
@@ -21,6 +30,8 @@ const sx = {
   skillSrc: 'all', // source filter on the skills list
   setup: null, // id of the assistant whose setup sheet is open
   settingsTab: 'market', // which part of settings and market is open
+  treeDrafts: new Map(), savingTrees: new Set(),
+  release: { view: params.get('view') === 'board' ? 'board' : 'table', owner: '', ascending: true },
   scopes: {}, // memory scope chosen per assistant in the setup sheet
 }
 const L = (zh, en) => (app.isEn() ? en : zh)
@@ -56,15 +67,18 @@ const SESSIONS = [
     sub: ['你承诺周四给灰度结论', 'You promised a rollout call by Thursday'] },
   { id: 'gh', scenario: 'github', kind: 'github', name: ['GitHub', 'GitHub'], source: ['已连接 · @you', 'Connected · @you'], attention: 'needs', count: 3, glyph: 'git',
     sub: ['3 个评审等你 · 1 个 CI 失败', '3 reviews waiting · 1 CI failing'] },
+  { id: 'release', scenario: 'apps', kind: 'app', name: ['发布 A 清单', 'Release A checklist'], source: ['本地样例', 'Local sample'], attention: 'quiet', glyph: 'list',
+    sub: ['表格和看板 · 共 6 项', 'Table and board · 6 tasks'] },
   { id: 'trade', scenario: 'apps', kind: 'app', name: ['模拟交易', 'Paper trading'], source: ['第三方场景包', 'Third-party pack'], attention: 'suggest', glyph: 'chart',
     sub: ['建议一笔模拟单 · 等你批准', 'Proposes a paper order · awaiting approval'] },
 ]
-const sessionById = (id) => SESSIONS.find((s) => s.id === id)
+const sessionById = (id) => SESSIONS.find((s) => s.id === id) ?? app.ui.data?.workspace.sessions.find(s => s.kind === 'worktree' && s.id === id)
 const RANK = { needs: 0, auto: 1, suggest: 2, working: 3, quiet: 4 }
 
 const svg = (d, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`
 const GLYPH = {
   git: '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V10a4 4 0 0 0-4-4h-2"/>',
+  list: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M9 9v11M3 14.5h18"/>',
   chart: '<path d="M4 19V5M4 19h16M8 15l3-4 3 2 4-6"/>',
   code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13 5l-2 14"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -106,7 +120,7 @@ function bindEager(root) {
 
 function sessionAvatar(s, size = 40) {
   const room = app.ui.data?.chats?.items?.find((r) => r.id === s.id)
-  if (room) return app.avatarHtml(app.roomAvatar(room), size)
+  if (room) return app.avatarHtml({ label: room.name, color: s.color }, size)
   if (s.glyph) return `<span class="sx-glyph" style="width:${size}px;height:${size}px">${svg(GLYPH[s.glyph], Math.round(size * 0.48))}</span>`
   return `<span class="avatar-mono" style="width:${size}px;height:${size}px;background:${s.color || '#264673'};font-size:${Math.round(size * 0.4)}px">${app.esc(T(s.name).slice(0, 1))}</span>`
 }
@@ -192,8 +206,8 @@ function renderSidebar() {
   if (!box || !app.ui.data) return
   const hero = box.querySelector('#mec-hero-card')
   const desk = box.querySelector('.mec-desk-secondary-card')
-  const sessRows = [...box.querySelectorAll('.side-sess-row')]
-  const codeBlocked = sessRows.filter((r) => r.classList.contains('is-blocked')).length
+  const repositories = box.querySelector('.sx-repositories')
+  const codeBlocked = box.querySelectorAll('.side-sess-row.is-blocked').length
   ;[...box.children].forEach((child) => { if (child !== hero && child !== desk) child.remove() })
 
   // The task card becomes the way into the clue canvas.
@@ -232,32 +246,17 @@ function renderSidebar() {
   box.insertAdjacentHTML('beforeend', `<div class="sx-list sx-variant-${sx.variant}">${body}
     <button class="sx-add" data-sx-settings-open="market">${svg(GLYPH.plus, 14)} ${L('接入一个场景或来源', 'Add a scenario or source')}</button></div>`)
 
-  // Code sessions keep the real rows (and their click handlers), grouped under their codebase.
-  const slot = box.querySelector('[data-sx-code-slot]')
-  if (slot) {
-    const groups = new Map()
-    const sessions = app.ui.data.runtime?.sessions || []
-    sessRows.forEach((rowEl) => {
-      const title = rowEl.querySelector('.side-sess-title')?.textContent?.trim()
-      const s = sessions.find((x) => x.title === title)
-      const base = (s?.worktree?.path || s?.cwd || 'workspace').replace(/\/+$/, '').split('/').slice(-2, -1)[0] || 'workspace'
-      const name = /worktrees?$/.test(base) ? (s?.worktree?.path || '').split('/').slice(-2, -1)[0] : base
-      const key = s?.worktree ? name || base : 'supamec'
-      if (!groups.has(key)) groups.set(key, [])
-      groups.get(key).push(rowEl)
-    })
-    for (const [name, rows] of groups) {
-      slot.insertAdjacentHTML('beforeend', `<div class="sx-codebase">${svg(GLYPH.code, 13)}<span>${app.esc(name)}</span></div>`)
-      const nest = document.createElement('div')
-      nest.className = 'sx-nest'
-      rows.forEach((r) => nest.appendChild(r))
-      slot.appendChild(nest)
+  if (repositories) {
+    for (const row of repositories.querySelectorAll('[data-sx-session]')) {
+      row.classList.toggle('active', app.ui.route === 'sx:' + row.dataset.sxSession)
     }
+    box.querySelector('[data-sx-code-slot]')?.replaceWith(repositories)
   }
 
+  if (app.ui.route === 'sx:release') box.querySelector('.sx-row.active')?.scrollIntoView({ block: 'center' })
   bindLinks(box)
   box.querySelectorAll('[data-sx-collapse]').forEach((el) => {
-    el.onclick = () => { const id = el.dataset.sxCollapse; sx.collapsed.has(id) ? sx.collapsed.delete(id) : sx.collapsed.add(id); app.renderAll() }
+    el.onclick = event => { event.stopPropagation(); const id = el.dataset.sxCollapse; sx.collapsed.has(id) ? sx.collapsed.delete(id) : sx.collapsed.add(id); app.renderAll() }
   })
   box.querySelectorAll('[data-sx-scenario]').forEach((el) => {
     el.onclick = () => { sx.scenario = el.dataset.sxScenario; app.renderAll() }
@@ -324,6 +323,14 @@ function appPerson(s) {
   } else if (s.attention === 'quiet') {
     hud = `<div class="row-wrap">${pill(L('没有未结的事', 'Nothing open'))}</div>`
     stream = `<div class="mec-fold-card"><span class="muted">${L('上次来往是昨天，没有待办。', 'Last contact was yesterday; nothing is open.')}</span></div>`
+    const level = sx.levels[s.id] ?? sx.levels.global
+    if (s.id === 'tg_zhao' && level > 0 && level < 4) {
+      stream += replySuggestion(app.esc, s.id, [{
+        id: 'missed-replies/' + s.id, sessionId: s.id, kind: 'suggestion', session: true,
+        title: L('主动程度建议', 'Proactivity suggestion'),
+        text: L('这个会话里有 3 次分身没有准备草稿，你随后自己回复了。可以考虑调高这个会话的主动程度。', 'You replied yourself three times when there was no draft. Consider raising proactivity for this conversation.'),
+      }])
+    }
   } else {
     hud = `<div class="row-wrap">${pill(L('等你 <strong>1</strong> 件', '<strong>1</strong> waiting on you'), 'verm')}${pill(L('你在等 1 件', 'You are waiting on 1'), 'amber')}${pill(L('上次来往 14 分钟前', 'Last contact 14 min ago'))}</div>
       <button class="btn-link" data-sx-canvas>${L('在线索画布中定位 →', 'Locate on the clue canvas →')}</button>`
@@ -410,6 +417,7 @@ function appGithub(s) {
 }
 
 function appPack(s) {
+  if (s.id === 'release') return releasePage(s, sx.release, header, frame)
   const hud = `<div class="row-wrap">${pill(L('这块界面由场景包自己提供', 'This surface is supplied by the pack'), 'amber')}${pill(L('运行在沙箱里，只能调用本会话的接口', 'Sandboxed; can call only this session’s API'))}</div>`
   const stream = `
     <div class="sx-webframe">
@@ -590,8 +598,8 @@ function autosSection() {
 }
 
 function renderSetup() {
-  document.getElementById('sx-setup')?.remove()
-  if (!sx.setup) return
+  document.getElementById('sx-demo-setup')?.remove()
+  if (!sx.setup) return showDemoLimits(null)
   const id = sx.setup
   const key = setupKey(id)
   const s = SETUPS[key]
@@ -599,7 +607,9 @@ function renderSetup() {
   const mine = AUTOS.filter((a) => a.by === key)
   const row = (title, body, action = '') => `<section class="sx-setup-row"><h5><span>${title}</span>${action}</h5>${body}</section>`
   const el = document.createElement('aside')
-  el.id = 'sx-setup'
+  el.id = 'sx-demo-setup'
+  el.setAttribute('role', 'dialog')
+  el.setAttribute('aria-label', L('设定', 'Setup') + ' · ' + assistantName(id))
   el.className = 'mec-brain-drawer sx-setup'
   el.innerHTML = `
     <div class="sx-setup-head">
@@ -616,23 +626,24 @@ function renderSetup() {
       ${row(L('自动任务', 'Automations'), mine.length ? mine.map((a) => autoRow(a, { showBy: false })).join('') : `<div class="text-xs muted">${L('还没有', 'None yet')}</div>`, act(L('新建', 'New')))}
     </div>`
   document.body.appendChild(el)
+  showDemoLimits(el, id === 'mec' || id.includes(':') ? id : 'local:' + id)
   el.querySelector('[data-sx-setup-close]').onclick = () => { sx.setup = null; renderSetup() }
-  el.querySelectorAll('[data-sx-scope]').forEach((b) => { b.onclick = () => { sx.scopes[key] = b.dataset.sxScope; renderSetup() } })
+  el.querySelectorAll('[data-sx-scope]').forEach((b) => { b.onclick = event => { event.stopPropagation(); sx.scopes[key] = b.dataset.sxScope; renderSetup() } })
   bindEager(el)
   bindLinks(el)
 }
 
 // Links shared by every prototype screen: open a session, the clue canvas, a brain tab, or a setup sheet.
 function bindLinks(root) {
-  root.querySelectorAll('[data-sx-session]').forEach((el) => { el.onclick = () => { app.ui.route = `sx:${el.dataset.sxSession}`; app.renderAll() } })
+  root.querySelectorAll('[data-sx-session]').forEach((el) => { el.onclick = event => { event.stopPropagation(); app.ui.route = `sx:${el.dataset.sxSession}`; app.renderAll() } })
   root.querySelectorAll('[data-sx-canvas]').forEach((el) => { el.onclick = () => { app.ui.route = 'desk'; app.ui.deskSub = 'canvas'; app.renderAll() } })
   root.querySelectorAll('[data-sx-brain-tab]').forEach((el) => { el.onclick = () => { sx.brainTab = el.dataset.sxBrainTab; app.renderAll() } })
   root.querySelectorAll('[data-sx-brain-open]').forEach((el) => { el.onclick = () => { sx.brainTab = el.dataset.sxBrainOpen; sx.setup = null; app.ui.route = 'sx:brain'; app.renderAll() } })
   root.querySelectorAll('[data-sx-skill-src]').forEach((el) => { el.onclick = () => { sx.skillSrc = el.dataset.sxSkillSrc; app.renderAll() } })
-  root.querySelectorAll('[data-sx-setup]').forEach((el) => { el.onclick = () => { sx.setup = el.dataset.sxSetup; renderSetup() } })
-  root.querySelectorAll('[data-sx-settings-tab]').forEach((el) => { el.onclick = () => { sx.settingsTab = el.dataset.sxSettingsTab; app.renderAll() } })
+  root.querySelectorAll('[data-sx-setup]').forEach((el) => { el.onclick = event => { event.stopPropagation(); sx.setup = el.dataset.sxSetup; renderSetup() } })
+  root.querySelectorAll('[data-sx-settings-tab]').forEach((el) => { el.onclick = event => { event.stopPropagation(); sx.settingsTab = el.dataset.sxSettingsTab; app.renderAll() } })
   root.querySelectorAll('[data-sx-settings-open]').forEach((el) => { el.onclick = () => { sx.settingsTab = el.dataset.sxSettingsOpen; app.ui.route = 'sx:settings'; app.renderAll() } })
-  root.querySelectorAll('[data-sx-real-settings]').forEach((el) => { el.onclick = () => app.meCtrl.openSettingsModal() })
+  root.querySelectorAll('[data-sx-real-settings]').forEach((el) => { el.onclick = () => app.meCtrl ? app.meCtrl.openSettingsModal() : app.$('btn-app-settings').onclick() })
 }
 
 // ---------- settings and market: what is plugged in, who uses which model, how far it may go ----------
@@ -753,7 +764,8 @@ function renderStage() {
   }
   const id = route.slice(3)
   const s = sessionById(id)
-  const view = id === 'brain' ? appBrain() : id === 'settings' ? appSettings() : APPS[s.kind](s)
+  const view = id === 'brain' ? appBrain() : id === 'settings' ? appSettings()
+    : s.kind === 'worktree' ? sampleWorktree(app, sx, s, header, eagerBar, assistantName) : APPS[s.kind](s)
   app.$('source-drawer')?.classList.add('hidden')
   const head = app.$('stage-header')
   const body = app.$('stage-body')
@@ -763,6 +775,7 @@ function renderStage() {
     bindEager(root)
     bindLinks(root)
   })
+  view.bind?.(app.$('stage-wrap'))
   renderSetup()
 }
 
@@ -827,11 +840,17 @@ function step(delta) {
 }
 
 export function install(host) {
+  for (const name of previousHook) delete globalThis[name]
   app = host
   window.__mec = host
   app.replace.renderSidebar(() => { renderSidebar(); renderSwitcher() })
   app.replace.renderStage(renderStage)
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && sx.setup && !event.isComposing) {
+      sx.setup = null
+      renderSetup()
+      return
+    }
     if (event.target.closest('input, textarea, select, [contenteditable]') || event.metaKey || event.ctrlKey || event.altKey) return
     if (event.key === 'ArrowLeft') step(-1)
     if (event.key === 'ArrowRight') step(1)
@@ -840,7 +859,7 @@ export function install(host) {
   document.addEventListener('click', (event) => {
     const me = event.target.closest('#btn-dock-me')
     const gear = event.target.closest('#btn-app-settings')
-    if (!me && !gear) return
+    if ((!me && !gear) || (me && !app.meCtrl)) return
     event.stopImmediatePropagation()
     event.preventDefault()
     if (me) return app.meCtrl.openProfileModal('me')
@@ -849,6 +868,10 @@ export function install(host) {
     app.renderAll()
   }, true)
   const open = params.get('session')
+  if (open === 'settings' && Object.hasOwn(SETUPS, params.get('setup'))) {
+    sx.settingsTab = 'assistants'
+    sx.setup = params.get('setup')
+  }
   if (open && (sessionById(open) || ['brain', 'settings'].includes(open))) app.ui.route = `sx:${open}`
   if (app.ui.data) app.renderAll()
 }

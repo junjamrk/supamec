@@ -37,6 +37,7 @@ function agentFixture() {
   return state
 }
 
+const expectedMessages = ids => new Set(ids)
 async function checkAgentReads(source) {
   const { owner, grantVersion } = await source.me()
   assert.equal(owner, ref('participant', '11'))
@@ -55,7 +56,7 @@ async function checkAgentReads(source) {
   assert.equal(await source.historyHead(room, owner, grantVersion), 1)
   assert.equal(await source.historyHead(room, owner, 'wrong'), null)
   assert.equal(await source.verifyHistoryWindow(room, owner, grantVersion, 1, 1, current => current.id === row.id), true)
-  assert.deepEqual(await source.confirmMessages(owner, [row]), new Set([row.id]))
+  assert.deepEqual(await source.confirmMessages(owner, [row]), expectedMessages([row.id]))
   assert.equal((await source.confirmMessages(row.author, [row])).size, 0)
   const live = await Array.fromAsync(source.watch())
   assert.deepEqual(live.map(item => item.id), [row.id])
@@ -258,7 +259,7 @@ assert.equal((await official.conversation(dm)).kind, 'dm')
 const me = await official.me()
 const history = await official.backfill(team, from, to)
 assert.deepEqual(history.items.map(row => row.id), [ref('message', 'om_first')])
-assert.deepEqual(await official.confirmMessages(me.owner, history.items), new Set([ref('message', 'om_first')]))
+assert.deepEqual(await official.confirmMessages(me.owner, history.items), expectedMessages([ref('message', 'om_first')]))
 const live = await firstEvent(official)
 assert.equal(plainText(live.content), 'Live Hi')
 assert.equal(live.author, ref('participant', 'ou_peer'))
@@ -387,7 +388,7 @@ const dtHistory = await dt.backfill(group, from, to)
 assert.equal(plainText(dtHistory.items[0].content), 'group body')
 assert.equal((await dt.backfill(group, from, to, dtHistory.next)).items.length, 0)
 await assert.rejects(dt.backfill(direct, from, to, dtHistory.next))
-assert.deepEqual(await dt.confirmMessages(self.owner, dtHistory.items), new Set([dtRef('message', 'm0')]))
+assert.deepEqual(await dt.confirmMessages(self.owner, dtHistory.items), expectedMessages([dtRef('message', 'm0')]))
 ding.loop = true
 const first = await dt.backfill(group, from, to)
 const second = await dt.backfill(group, from, to, first.next)
@@ -407,7 +408,7 @@ const mentioned = change => change.content.blocks.flatMap(b => b.spans.filter(s 
 assert.deepEqual(mentioned(directMention), [self.owner])
 assert.deepEqual(mentioned(unrelated), [])
 ding.rows.push({ ...ding.rows[0], messageId: 'mLive', text: 'hello 👋' })
-assert.deepEqual(await dt.confirmMessages(self.owner, [directMention]), new Set([directMention.id]))
+assert.deepEqual(await dt.confirmMessages(self.owner, [directMention]), expectedMessages([directMention.id]))
 ding.rows.at(-1).text = 'changed'
 assert.equal((await dt.confirmMessages(self.owner, [directMention])).size, 0)
 ding.rows.pop()
@@ -469,57 +470,61 @@ for (const create of Object.values(office)) {
   await assert.rejects(async () => adapter.connect(ctx), /disabled/u)
 }
 
-const prior = agentFixture()
-const switched = agentFixture()
-switched.userId = '77'
-switched.send = async () => { switched.sent.push('unexpected') }
-let current = prior
-const swapped = office.createLarkAgentSource(() => current)
-const accountContext = context()
-const fixed = await setupSource(swapped, accountContext, 'account', 'default', '11')
-const original = await fixed.me()
-await fixed.streams()
-current = switched
-const write = target => target.write(room, { kind: 'send', text: 'blocked' }, 'test', original.grantVersion)
-assert.equal((await write(fixed)).state, 'denied')
-assert.equal(switched.sent.length, 0)
-assert.equal(switched.closed, 1)
-current = prior
-await swapped.setup.submit({ account: 'default' }, accountContext)
-assert.equal((await fixed.status()).link, 'revoked')
-assert.equal(await fixed.historyHead(room, original.owner, original.grantVersion), null)
-assert.equal((await fixed.probe(room)).history, 'none')
-await assert.rejects(fixed.me())
-await assert.rejects(fixed.backfill(room, from, to))
-assert.equal((await write(fixed)).state, 'denied')
-await fixed.revoke()
+async function verifyAccountReplacement() {
+  const prior = agentFixture()
+  const switched = agentFixture()
+  switched.userId = '77'
+  switched.send = async () => { switched.sent.push('unexpected') }
+  let current = prior
+  const swapped = office.createLarkAgentSource(() => current)
+  const accountContext = context()
+  const fixed = await setupSource(swapped, accountContext, 'account', 'default', '11')
+  const original = await fixed.me()
+  await fixed.streams()
+  current = switched
+  const write = target => target.write(room, { kind: 'send', text: 'blocked' }, 'test', original.grantVersion)
+  assert.equal((await write(fixed)).state, 'denied')
+  assert.equal(switched.sent.length, 0)
+  assert.equal(switched.closed, 1)
+  current = prior
+  await swapped.setup.submit({ account: 'default' }, accountContext)
+  assert.equal((await fixed.status()).link, 'revoked')
+  assert.equal(await fixed.historyHead(room, original.owner, original.grantVersion), null)
+  assert.equal((await fixed.probe(room)).history, 'none')
+  await assert.rejects(fixed.me())
+  await assert.rejects(fixed.backfill(room, from, to))
+  assert.equal((await write(fixed)).state, 'denied')
+  await fixed.revoke()
 
-const readOnly = await swapped.connect({ ...accountContext, writeEnabled: false })
-await readOnly.streams()
-assert.deepEqual((await readOnly.probe(room)).actions, {})
-assert.equal((await write(readOnly)).state, 'denied')
-assert.equal(prior.sent.length, 0)
-await readOnly.revoke()
-console.log('Offline construction, disabled writes, replaced bindings and fresh bridge identity passed.')
+  const readOnly = await swapped.connect({ ...accountContext, writeEnabled: false })
+  await readOnly.streams()
+  assert.deepEqual((await readOnly.probe(room)).actions, {})
+  assert.equal((await write(readOnly)).state, 'denied')
+  assert.equal(prior.sent.length, 0)
+  await readOnly.revoke()
+  console.log('Offline construction, disabled writes, replaced bindings and fresh bridge identity passed.')
 
-const blocked = dingFixture()
-let launches = 0
-blocked.subscribe = () => {
-  launches++
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(), stderr: new PassThrough(), stdout: new PassThrough(),
-    kill() { return true },
-  })
-  queueMicrotask(() => {
-    child.stderr.write(JSON.stringify({ retryable: false, message: secret }) + '\n')
-    child.emit('close', 4)
-  })
-  return child
+  const blocked = dingFixture()
+  let launches = 0
+  blocked.subscribe = () => {
+    launches++
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stderr: new PassThrough(), stdout: new PassThrough(),
+      kill() { return true },
+    })
+    queueMicrotask(() => {
+      child.stderr.write(JSON.stringify({ retryable: false, message: secret }) + '\n')
+      child.emit('close', 4)
+    })
+    return child
+  }
+  const held = await setupSource(office.createDingTalkSource(() => blocked), context(), 'profile', 'corp:001', '001')
+  await assert.rejects(held.watch().next(), err => !String(err).includes(secret))
+  assert.equal((await held.status()).link, 'offline')
+  await assert.rejects(held.watch().next())
+  assert.equal(launches, 4)
+  await held.revoke()
+  console.log('DingTalk rejected startup did not restart subscriptions or expose diagnostics.')
 }
-const held = await setupSource(office.createDingTalkSource(() => blocked), context(), 'profile', 'corp:001', '001')
-await assert.rejects(held.watch().next(), err => !String(err).includes(secret))
-assert.equal((await held.status()).link, 'offline')
-await assert.rejects(held.watch().next())
-assert.equal(launches, 4)
-await held.revoke()
-console.log('DingTalk rejected startup did not restart subscriptions or expose diagnostics.')
+
+await verifyAccountReplacement()

@@ -21,6 +21,7 @@ test('desktop launcher normalizes the entire environment before parsing options 
     import { writeFileSync } from 'node:fs'
     const snapshot = {
       args: process.argv.slice(2),
+      helper: process.env.MEC_COMPUTER_HELPER,
       tokenMatches: process.env.MEC_CORE_TOKEN === process.env.EXPECTED_TOKEN,
       hasOldName: Object.keys(process.env).some(key => key.startsWith('AIU_')),
       stateDir: process.env.MEC_STATE_DIR,
@@ -35,6 +36,8 @@ test('desktop launcher normalizes the entire environment before parsing options 
     writeFileSync(process.env.CAPTURE + '/app.json', JSON.stringify(snapshot))
     process.exit(23)
   `, { mode: 0o755 })
+  const helper = join(dirname(app), 'supamec-computer-use')
+  writeFileSync(helper, '#!/bin/bash\nexit 1\n', { mode: 0o755 })
   writeFileSync(join(root, 'bin/curl'), '#!/bin/bash\n[[ -s "$CAPTURE/daemon.json" ]]\n', { mode: 0o755 })
 
   for (const canonical of [false, true]) {
@@ -62,6 +65,7 @@ test('desktop launcher normalizes the entire environment before parsing options 
     const daemon = JSON.parse(readFileSync(join(capture, 'daemon.json'), 'utf8'))
     const client = JSON.parse(readFileSync(join(capture, 'app.json'), 'utf8'))
     assert.deepEqual(daemon.args, ['--port', cliPort, '--state-dir', cliState, canonical ? '--live' : '--observe-only'])
+    assert.equal(daemon.helper, canonical ? helper : '')
     assert.deepEqual(client.args, ['--core', 'http://127.0.0.1:' + cliPort])
     assert.equal(daemon.stateDir, state)
     assert.equal(client.stateDir, cliState)

@@ -3,14 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { z } from 'zod'
+import { previewSkillDraft } from './skill-draft-fixture.ts'
 import { formatRef } from '../domain.ts'
 import {
   analyzeDraftEditDiff,
   applyAceDeltas,
   collectReflectorInputs,
   distillSkillCandidates,
-  distillSkillCandidatesAsync,
   EXPEL_INITIAL_SCORE,
   formatLineAnchor,
   normalizeTrajectoryPatternSlug,
@@ -488,6 +487,16 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.ok(l3Res.weeklySummary!.archivedEntriesCount >= 1)
     assert.ok(l3Res.weeklySummary!.distilledSkills.some(s => s.slug === 'release-canary-check'))
 
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+    const { preview, draftMarkdown } = await previewSkillDraft(store, 'release-canary-check', nowMs)
+    assert.deepEqual(preview, l3Res.weeklySummary.distilledSkills)
+    assert.equal(preview.length, 1)
+    assert.equal(preview[0]?.runCount, 2)
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+    store.ops.insertLearningProposal({
+      owner: OWNER, proposalId: 'legacy-release', kind: 'skill_promote', scopeKey: 'skill:release-canary-check',
+      payload: { ...preview[0], skillMarkdown: draftMarkdown }, createdAt: nowMs,
+    })
     const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:release-canary-check' })
     assert.equal(draft?.status, 'open')
     assert.equal(draft.payload.state, 'proposed')
@@ -510,6 +519,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       nowMs,
     })
     assert.equal(distilledAgain.length, 1)
+    assert.deepEqual(distilledAgain, preview)
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: draft.scopeKey }), [draft])
   })
 
@@ -1073,32 +1083,8 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.deepEqual(l3SkillRes.weeklySummary?.distilledSkills, expectedSkills)
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
 
-    // Observe the actual draft at the in-memory refinement boundary before the distiller strips its body.
-    const draftInput = z.object({ slug: z.literal(slugA), baseSkillMarkdown: z.string() })
-    const drafts: string[] = []
-    const preview = await distillSkillCandidatesAsync({
-      claims: router.claims, owner: OWNER, brain: 'work', db: store.rawDb, nowMs: nowMs + 6500,
-      enableHarness2Compose: true,
-      triageModel: {
-        model: 'fixture',
-        async turn(request) {
-          for (const message of request.messages) {
-            if (message.role !== 'user' || !message.content.startsWith('{')) continue
-            const parsed = draftInput.safeParse(JSON.parse(message.content))
-            if (parsed.success) drafts.push(parsed.data.baseSkillMarkdown)
-          }
-          return {
-            text: request.usageContext?.purpose === 'pattern_name' ? slugA : '{}',
-            toolCalls: [], model: 'fixture', latencyMs: 1,
-            usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
-          }
-        },
-      },
-    })
+    const { preview, draftMarkdown } = await previewSkillDraft(store, slugA, nowMs + 6500)
     assert.deepEqual(preview, expectedSkills)
-    assert.equal(drafts.length, 1)
-    const [draftMarkdown] = drafts
-    assert.ok(draftMarkdown)
     assert.match(draftMarkdown, /Pitfall \(read_logs\): missing range -> Fix: use last 15m/u)
     assert.ok(draftMarkdown.includes('sig_uuid_traj_1') && draftMarkdown.includes('sig_uuid_traj_2'))
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])

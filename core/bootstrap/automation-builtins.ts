@@ -6,7 +6,7 @@ import { isFirstPartyDreamModel, type DreamEngine, type DreamEvalRunner } from '
 import { captureBriefing, type UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { ChatModelPort } from '../ports.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
-import { automationResult, type BriefingLine } from '../proactivity/automation-results.ts'
+import { lastResultAt, pendingBriefingResults, type BriefingLine } from '../proactivity/automation-results.ts'
 import type { ScheduledAutomation } from '../proactivity/routines.ts'
 import { readingBriefLines } from '../reading/brief.ts'
 import type { SessionDirectory } from '../sessions/directory.ts'
@@ -33,15 +33,11 @@ export async function assembleBriefing(
   const { owner } = routine
   if (owner !== config?.owner) throw Error('Automation owner unavailable')
   // The UI preview is paged. A published issue must drain every linkable contribution.
-  const pending = store.rawDb.prepare(`SELECT id, session_id, content FROM automation_results
-    WHERE owner = ? AND in_briefing = 1 AND included_in IS NULL ORDER BY at, rowid`).iterate(owner)
   const included: string[] = []
   const lines: BriefingLine[] = []
-  for (const row of pending) {
-    const item = automationResult.parse(JSON.parse(String(row.content)))
+  for (const item of pendingBriefingResults(store.rawDb, owner)) {
     const source = directory.get(item.sessionId)?.record
-    if (item.id !== row.id || item.sessionId !== row.session_id || source?.owner !== owner ||
-        (source.specId && source.specId !== item.agentSpecId) || item.kind === 'briefing') continue
+    if (source?.owner !== owner || (source.specId && source.specId !== item.agentSpecId)) continue
     lines.push({ sessionId: item.sessionId, title: item.title, text: oneLine(item.text) })
     included.push(item.id)
   }
@@ -68,11 +64,10 @@ export async function assembleBriefing(
 }
 
 export function suggestions(store: Store, directory: SessionDirectory, owner: string, routineId: string) {
-  const last = store.rawDb.prepare(`SELECT max(at) AS at FROM automation_results
-    WHERE owner = ? AND routine_id = ?`).get(owner, routineId)
+  const last = lastResultAt(store.rawDb, owner, routineId)
   return directory.list().filter(session => session.owner === owner && !session.muted && session.kind !== 'superagent'
     && (session.attention === 'suggest' || session.attention === 'needs')
-    && session.updatedAt > Number(last?.at ?? 0))
+    && session.updatedAt > last)
     .map(session => ({
       sessionId: session.id, title: session.title, text: oneLine(session.subtitle ?? session.title),
     }))

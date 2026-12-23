@@ -52,7 +52,7 @@ test('standalone engine defaults and explicit empty selection have independent r
   const empty = createEngine({ ...options, packs: [] })
   t.after(() => Promise.all([standalone.stop(), empty.stop()]).then(() => {}))
   await Promise.all([standalone.start(), empty.start()])
-  assert.deepEqual(standalone.packRegistry()!.list().map(pack => pack.id), ['coding', 'github', 'research'])
+  assert.deepEqual(standalone.packRegistry()!.list().map(pack => pack.id), ['coding', 'github', 'research', 'work'])
   assert.deepEqual(empty.packRegistry()!.list(), [])
   assert.notEqual(standalone.packRegistry()!.loadBuiltin('coding'), empty.packRegistry()!.loadBuiltin('coding'))
 })

@@ -256,7 +256,7 @@ export class HarnessAgentLoop {
       getLastInputTokens: () => this.lastTurnInputTokens,
       lcm: this.options.lcm,
       loadTranscript: this.durableStore
-        ? () => this.durableStore!.loadTranscript(this.sessionId)
+        ? () => this.durableStore!.loadTranscript(this.sessionId, this.options.modelContext?.scope)
         : undefined,
       onReasoningDelta: (delta) => this.emit({ type: 'reasoning_delta', delta }),
       onContextCompacted: (info) => this.emit({ type: 'context_compacted', ...info }),
@@ -537,7 +537,7 @@ export class HarnessAgentLoop {
         this.stoppedReason = 'timeout'
         abortController.abort()
         this.agent.abort()
-      }, this.timeoutMs)
+      }, Math.max(1, this.timeoutMs - Math.max(0, this.nowMs() - this.startedAt)))
       timer.unref?.()
     }
     try {
@@ -589,8 +589,8 @@ export class HarnessAgentLoop {
     }
   }
 
-  async run(prompt: string): Promise<HarnessAgentLoopResult> {
-    this.resetCounters()
+  async run(prompt: string, opts?: { sameTurn: boolean }): Promise<HarnessAgentLoopResult> {
+    if (!opts?.sameTurn) this.resetCounters()
     const now = this.nowMs()
     const interruptedTools: string[] = []
 
@@ -627,10 +627,10 @@ export class HarnessAgentLoop {
           }
         }
       }
-      this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: prompt }, this.nowMs())
+      this.durableStore.appendTranscriptMessage(this.sessionId, { role: 'user', content: prompt, modelContext: this.options.modelContext }, this.nowMs())
     }
 
-    return this.executeWithTimer(() => this.agent.prompt(prompt), {
+    return this.executeWithTimer(() => this.agent.prompt((this.options.modelContext?.prefix ?? '') + prompt), {
       resumed: false,
       replayedTools: [],
       interruptedTools,

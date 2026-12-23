@@ -61,11 +61,13 @@ public struct DispatchSessionBody: Codable, Hashable, Sendable {
   public var prompt: String
   public var requestId: String?
   public var assistantId: String?
+  public var background: Bool?
 
-  public init(prompt: String, requestId: String? = nil, assistantId: String? = nil) {
+  public init(prompt: String, requestId: String? = nil, assistantId: String? = nil, background: Bool? = nil) {
     self.prompt = prompt
     self.requestId = requestId
     self.assistantId = assistantId
+    self.background = background
   }
 }
 

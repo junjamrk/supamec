@@ -124,7 +124,9 @@ async function verify() {
     }
     check(await router.retrieve({ owner, query, caller: 'external' }))
     await chief.ask({ question: query, sessionId: workerId }, { ...context, harness, appliesTo: [workerId] })
-    check(requests.at(-1)?.instructions, 'CHIEF_DOC', 'CHIEF_NOTE')
+    check(requests.at(-1).instructions)
+    check(requests.at(-1).messages.at(-1).content, 'CHIEF_DOC', 'CHIEF_NOTE')
+    check(requests.at(-1).messages, 'CHIEF_DOC', 'CHIEF_NOTE')
     const binding = session => ({ runId: session.runId, sessionId: session.sessionId, owner })
     const tool = (name, input, ctx) => {
       if (name !== 'query_knowledge_base') return plane.get(name).execute(input, ctx)
@@ -299,7 +301,8 @@ async function verify() {
     const before = external.length
     await chief.ask({ question: query, sessionId: 'chief-acp' }, { ...context, harness })
     assert.equal(external.length, before + 1)
-    check(external.at(-1).systemPrompt, 'CHIEF_DOC', 'CHIEF_NOTE')
+    check(external.at(-1).systemPrompt)
+    check(external.at(-1).prompt, 'CHIEF_DOC', 'CHIEF_NOTE')
     const file = join(brain.workBrainDir, secret + '.md')
     symlinkSync(file, join(brain.workBrainDir, 'alias.md'))
     symlinkSync(join(brain.workBrainDir, 'scoped'), join(brain.workBrainDir, 'shortcut'))

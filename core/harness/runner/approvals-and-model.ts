@@ -12,7 +12,15 @@ import {
   type LaunchSessionInput,
   type PendingPolicyApproval,
 } from '../types.ts'
+import { isMcpApproval } from '../store/approvals.ts'
 import { emitLearningSignal } from './shared.ts'
+
+// The event loop can run the decision handler before an overdue timeout callback.
+function expireApprovals(core: HarnessCoreState): void {
+  for (const waiter of core.approvalWaiters.values()) {
+    if (waiter.expired?.()) waiter.settle('cancelled')
+  }
+}
 
 export async function resolvePendingApprovalOp(
   core: HarnessCoreState,
@@ -25,6 +33,7 @@ export async function resolvePendingApprovalOp(
   if (!session) {
     throw new HarnessPolicyError('not_found', 'I4', `Session not found: ${sessionId}`)
   }
+  expireApprovals(core)
   const pending = opts.approvalId
     ? core.store.approvals.get(opts.approvalId)
     : core.store.approvals.listPending({ sessionId }).at(-1) ?? null
@@ -34,6 +43,13 @@ export async function resolvePendingApprovalOp(
   if (pending.sessionId !== sessionId) {
     throw new HarnessPolicyError('invalid_state', 'I4', `Approval id mismatch for session '${sessionId}'`)
   }
+  const waiter = core.approvalWaiters.get(pending.approvalId)
+  if (isMcpApproval(pending.approvalId) && (!waiter || session.state !== 'blocked' ||
+      session.blockedReason !== 'policy_approval_required' || session.abortIntent)) {
+    core.store.approvals.decide(pending.approvalId, 'cancelled', now, 'request_closed')
+    waiter?.settle('cancelled')
+    throw new HarnessPolicyError('invalid_state', 'I4', 'MCP request is no longer active')
+  }
   if (!core.store.approvals.decide(pending.approvalId, opts.approved ? 'approved' : 'rejected', now, opts.reason)) {
     throw new HarnessPolicyError('invalid_state', 'I4', `Approval '${pending.approvalId}' was already settled`)
   }
@@ -41,15 +57,14 @@ export async function resolvePendingApprovalOp(
   const resolvedPayload = { approvalId: pending.approvalId, toolName: pending.toolName, approved: opts.approved, ...(opts.reason ? { reason: opts.reason } : {}) }
   if (!opts.approved) emitApprovalRejectedSignal(core, session, pending, opts.reason)
 
-  const waiter = core.approvalWaiters.get(pending.approvalId)
   if (waiter) {
-    core.approvalWaiters.delete(pending.approvalId)
-    if (opts.approved) core.store.approvals.markConsumed(pending.approvalId, now)
-    waiter(opts.approved ? 'approved' : 'rejected')
-    const running = core.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
+    if (opts.approved && !isMcpApproval(pending.approvalId)) core.store.approvals.markConsumed(pending.approvalId, now)
+    waiter.settle(opts.approved ? 'approved' : 'rejected')
+    const running = core.store.approvals.listPending({ sessionId }).length
+      ? session : core.store.updateSession(sessionId, { state: 'running', blockedReason: null }, now)!
     core.emitAndRecordEvent({
       runId: session.runId, sessionId, kind: 'approval.resolved', taintTags: running.taintTags, payload: resolvedPayload, nowMs: now,
-      canonicalSse: { event: 'session.state', payload: { state: 'running', blockedReason: null } },
+      canonicalSse: { event: 'session.state', payload: { state: running.state, blockedReason: running.blockedReason } },
     })
     return running
   }
@@ -103,6 +118,7 @@ function emitApprovalRejectedSignal(core: HarnessCoreState, session: HarnessSess
 }
 
 export function listPendingApprovalsOp(core: HarnessCoreState, runId?: string): PendingPolicyApproval[] {
+  expireApprovals(core)
   return core.store.approvals.listPending(runId ? { runId } : {})
 }
 

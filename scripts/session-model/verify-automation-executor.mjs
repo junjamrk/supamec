@@ -18,98 +18,104 @@ const owner = 'automation-fixture'
 const state = realpathSync(mkdtempSync(join(tmpdir(), 'executor-')))
 const store = new Store(':memory:')
 const db = store.rawDb
-let now = Date.UTC(2026, 0, 1)
-const clock = { now: () => new Date(now) }
-const scheduler = RoutineScheduler.fromStore(store, { nowMs: () => now })
-const chief = seedChiefSpec(store.harness, owner, 'fixture-model', now)
-const assistant = store.harness.upsertAgentSpec({
-  owner, specId: 'helper', name: 'Helper', role: 'worker', runtimeId: 'internal', model: 'fixture-worker',
-  defaultCwd: state, sandboxTier: 'seatbelt_ro', nowMs: now,
-})
-const [brief, look, dream] = seedAutomations(scheduler, { owner, chiefSpecId: chief.specId, timeZone: 'UTC', nowMs: now })
-const requests = []
-let respond = () => ({ text: 'Edited summary', toolCalls: [] })
-const model = {
-  model: 'fixture-model',
-  async turn(request) {
-    requests.push(request)
-    return respond(request)
-  },
-}
-const unexpected = () => assert.fail('Unexpected side effect')
-const turns = []
-const approvals = []
-let answer = 'Work complete'
-let failLaunch = false
-function reply(session) {
-  turns.push(session)
-  store.harness.postBoardMessage({
-    runId: session.runId, fromSessionId: session.sessionId, topic: 'result', body: answer, nowMs: ++now,
-  })
-  return session
-}
-function worker(runId, spec, cwd = state) {
-  return store.harness.createSession({
-    runId, agentSpecId: spec.specId, runtimeId: spec.runtimeId, model: spec.model,
-    role: 'worker', sandboxTier: spec.sandboxTier, cwd, bootEpoch: 'fixture', state: 'waiting', nowMs: ++now,
-  })
-}
-const harness = {
-  store: store.harness, listPendingApprovals: () => approvals,
-  // As HarnessFacade (core/harness/facade/core-builder.ts): the first configured directory, resolved.
-  resolveCwd: ({ cwd, defaultCwd, parentCwd }) => resolve([cwd, defaultCwd, parentCwd].find(path => path?.trim())),
-  startRun: input => ({ run: store.harness.createRun({ ...input, nowMs: ++now }) }),
-  async spawn({ runId, agentSpecId, cwd, requestId }) {
-    if (failLaunch) {
-      store.harness.upsertDurableRequest({
-        owner, requestId, scope: 'harness_spawn', status: 'failed', runId, nowMs: now,
-      })
-      throw Error('Fixture launch failure')
-    }
-    const session = worker(runId, store.harness.getAgentSpec(agentSpecId), cwd)
-    store.harness.upsertDurableRequest({
-      owner, requestId, scope: 'harness_spawn', status: 'completed', sessionId: session.sessionId, runId, nowMs: now,
-    })
-    return { sessions: [reply(session)] }
-  },
-  async resumeSession(id) { return reply(store.harness.getSession(id)) },
-  async waitForSessionIdle() { return true },
-}
-const deps = {
-  store, options: { clock }, config: { owner, chief: { model } }, refs: { harness },
-  dreamEngine: { runNightlyDualBrain: unexpected, runDream: unexpected },
-  briefingService: { emit: unexpected },
-}
-const directory = () => sessionDirectory({ store, harness, clock, sourceService: deps.refs.sourceService }, owner)
-const edit = (routine, patch) => scheduler.updateRoutine(routine.routineId, {
-  plan: { ...scheduler.getRoutine(routine.routineId).plan, ...patch }, nowMs: ++now,
-})
-async function run(routine, key = 'manual:' + ++now) {
-  return scheduler.runNow({
-    owner, routineId: routine.routineId, occurrenceKey: key, nowMs: ++now,
-    async onTrigger(fired) {
-      const readOnly = fired.routineId === look.routineId
-      if (readOnly) db.exec('PRAGMA query_only=ON')
-      try {
-        return await executeAutomation(deps, fired, fired.plan.instructions, unexpected)
-      } finally {
-        if (readOnly) db.exec('PRAGMA query_only=OFF')
-      }
-    },
-  })
-}
-async function complete(routine) {
-  const outcome = await run(routine)
-  assert.ok(outcome.executed, JSON.stringify(outcome))
-  return outcome.run
-}
-async function reject(routine, reason) {
-  const outcome = await run(routine)
-  assert.equal(outcome.skippedReason, 'execution_failed', JSON.stringify(outcome))
-  assert.match(outcome.run.reason, reason)
-}
 
-try {
+async function verifyExecution() {
+  let now = Date.UTC(2026, 0, 1)
+  const clock = { now: () => new Date(now) }
+  const scheduler = RoutineScheduler.fromStore(store, { nowMs: () => now })
+  const chief = seedChiefSpec(store.harness, owner, 'fixture-model', now)
+  const assistant = store.harness.upsertAgentSpec({
+    owner, specId: 'helper', name: 'Helper', role: 'worker', runtimeId: 'internal', model: 'fixture-worker',
+    defaultCwd: state, sandboxTier: 'seatbelt_ro', nowMs: now,
+  })
+  const [brief, look, dream] = seedAutomations(scheduler, { owner, chiefSpecId: chief.specId, timeZone: 'UTC', nowMs: now })
+  const requests = []
+  let respond = () => ({ text: 'Edited summary', toolCalls: [] })
+  const model = {
+    model: 'fixture-model',
+    async turn(request) {
+      requests.push(request)
+      return respond(request)
+    },
+  }
+  const unexpected = () => assert.fail('Unexpected side effect')
+  const turns = []
+  const approvals = []
+  let answer = 'Work complete'
+  let failLaunch = false
+  function reply(session) {
+    turns.push(session)
+    store.harness.postBoardMessage({
+      runId: session.runId, fromSessionId: session.sessionId, topic: 'result', body: answer, nowMs: ++now,
+    })
+    return session
+  }
+  function worker(runId, spec, cwd = state) {
+    return store.harness.createSession({
+      runId, agentSpecId: spec.specId, runtimeId: spec.runtimeId, model: spec.model,
+      role: 'worker', sandboxTier: spec.sandboxTier, cwd, bootEpoch: 'fixture', state: 'waiting', nowMs: ++now,
+    })
+  }
+  const harness = {
+    store: store.harness, listPendingApprovals: () => approvals,
+    // As HarnessFacade (core/harness/facade/core-builder.ts): the first configured directory, resolved.
+    resolveCwd: ({ cwd, defaultCwd, parentCwd }) => resolve([cwd, defaultCwd, parentCwd].find(path => path?.trim())),
+    startRun: input => ({ run: store.harness.createRun({ ...input, nowMs: ++now }) }),
+    async spawn({ runId, agentSpecId, cwd, requestId }) {
+      if (failLaunch) {
+        store.harness.upsertDurableRequest({
+          owner, requestId, scope: 'harness_spawn', status: 'failed', runId, nowMs: now,
+        })
+        throw Error('Fixture launch failure')
+      }
+      const session = worker(runId, store.harness.getAgentSpec(agentSpecId), cwd)
+      store.harness.upsertDurableRequest({
+        owner, requestId, scope: 'harness_spawn', status: 'completed', sessionId: session.sessionId, runId, nowMs: now,
+      })
+      return { sessions: [reply(session)] }
+    },
+    async resumeSession(id) { return reply(store.harness.getSession(id)) },
+    async waitForSessionIdle() { return true },
+  }
+  const deps = {
+    store, options: { clock }, config: { owner, chief: { model } }, refs: { harness },
+    dreamEngine: { runNightlyDualBrain: unexpected, runDream: unexpected },
+    briefingService: { emit: unexpected },
+  }
+  const directory = () => sessionDirectory({ store, harness, clock, sourceService: deps.refs.sourceService }, owner)
+  const edit = (routine, patch) => scheduler.updateRoutine(routine.routineId, {
+    plan: { ...scheduler.getRoutine(routine.routineId).plan, ...patch }, nowMs: ++now,
+  })
+  async function run(routine, key = 'manual:' + ++now) {
+    return scheduler.runNow({
+      owner, routineId: routine.routineId, occurrenceKey: key, nowMs: ++now,
+      async onTrigger(fired) {
+        const readOnly = fired.routineId === look.routineId
+        if (readOnly) db.exec('PRAGMA query_only=ON')
+        try {
+          return await executeAutomation(deps, fired, fired.plan.instructions, unexpected)
+        } finally {
+          if (readOnly) db.exec('PRAGMA query_only=OFF')
+        }
+      },
+    })
+  }
+  async function complete(routine) {
+    const outcome = await run(routine)
+    assert.ok(outcome.executed, JSON.stringify(outcome))
+    return outcome.run
+  }
+  async function reject(routine, reason) {
+    const outcome = await run(routine)
+    assert.equal(outcome.skippedReason, 'execution_failed', JSON.stringify(outcome))
+    assert.match(outcome.run.reason, reason)
+  }
+  using cleanup = new DisposableStack()
+  cleanup.defer(() => {
+    store.close()
+    rmSync(state, { recursive: true, force: true })
+  })
+
   const self = (await directory()).list().find(row => row.specId === assistant.specId)
   const results = () => readResults(db, owner)
   const add = (index, sessionId = self.id) => publishResult(db, {
@@ -380,7 +386,6 @@ try {
   pagesUpdated = 0
   assert.equal((await complete(dream)).state, 'idle')
   console.log('PASS learning destination and empty upkeep using a fixture port only')
-} finally {
-  store.close()
-  rmSync(state, { recursive: true, force: true })
 }
+
+await verifyExecution()

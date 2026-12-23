@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { normalizeMecHeaders, readMecFetchHeader } from '../../bootstrap/legacy-compat.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -94,6 +95,24 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
     lastSeenAt: number
   }
 
+  // The SDK handles notifications/cancelled. Raw HTTP clients can just close one POST
+  // while keeping other requests on the same MCP session alive.
+  const connection = new AsyncLocalStorage<AbortSignal>()
+  const createServer = (opts: CoreMcpServerOptions) =>
+    createCoreMcpServer({ ...opts, connectionSignal: () => connection.getStore() })
+  const handleNode = (transport: StreamableHTTPServerTransport, req: IncomingMessage, res: ServerResponse, parsedBody?: unknown) => {
+    const controller = new AbortController()
+    const closed = new Promise<void>(resolve => res.once('close', () => {
+      if (!res.writableEnded) controller.abort()
+      resolve()
+    }))
+    if (res.destroyed) return Promise.resolve()
+    // A cancelled SDK call emits no JSON response, so its handler alone may never settle.
+    return Promise.race([closed, connection.run(controller.signal, () => transport.handleRequest(req, res, parsedBody))])
+  }
+  const handleWeb = (transport: WebStandardStreamableHTTPServerTransport, req: Request) =>
+    connection.run(req.signal, () => transport.handleRequest(req))
+
   const nodeSessions = new Map<string, NodeSession>()
   const webSessions = new Map<string, WebSession>()
   let closed = false
@@ -153,6 +172,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         principal,
         serverOptions: {
           ...options,
+          authorizationCurrent: () => authorizeRequest(presented).ok,
           binding: { sessionId: verified.claims.sessionId, runId: verified.claims.runId },
           origin: 'agent_inferred',
           owner: verified.claims.owner,
@@ -183,20 +203,20 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         const existing = nodeSessions.get(sessionId)!
         if (existing.principal !== auth.principal) { res.writeHead(403); res.end(); return }
         existing.lastSeenAt = nowMs()
-        await existing.transport.handleRequest(req, res, parsedBody)
+        await handleNode(existing.transport, req, res, parsedBody)
         return
       }
       if (!sessionIdGenerator) {
-        const mcp = createCoreMcpServer(auth.serverOptions)
+        const mcp = createServer(auth.serverOptions)
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse })
         await mcp.connect(transport)
-        try { await transport.handleRequest(req, res, parsedBody) } finally { await mcp.close() }
+        try { await handleNode(transport, req, res, parsedBody) } finally { await mcp.close() }
         return
       }
       if (nodeSessions.size + webSessions.size >= maxSessions) {
         res.writeHead(429, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Maximum MCP HTTP sessions reached' })); return
       }
-      const mcp = createCoreMcpServer(auth.serverOptions)
+      const mcp = createServer(auth.serverOptions)
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator,
         enableJsonResponse,
@@ -205,7 +225,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       })
       transport.onclose = () => { if (transport.sessionId) void cleanupNodeSession(transport.sessionId) }
       await mcp.connect(transport)
-      await transport.handleRequest(req, res, parsedBody)
+      await handleNode(transport, req, res, parsedBody)
     },
 
     async handleWebRequest(req: Request): Promise<Response> {
@@ -218,18 +238,18 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
         const existing = webSessions.get(sessionId)!
         if (existing.principal !== auth.principal) return new Response(null, { status: 403 })
         existing.lastSeenAt = nowMs()
-        return existing.transport.handleRequest(req)
+        return handleWeb(existing.transport, req)
       }
       if (!sessionIdGenerator) {
-        const mcp = createCoreMcpServer(auth.serverOptions)
+        const mcp = createServer(auth.serverOptions)
         const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse })
         await mcp.connect(transport)
-        try { return await transport.handleRequest(req) } finally { await mcp.close() }
+        try { return await handleWeb(transport, req) } finally { await mcp.close() }
       }
       if (nodeSessions.size + webSessions.size >= maxSessions) {
         return new Response(JSON.stringify({ error: 'Maximum MCP HTTP sessions reached' }), { status: 429, headers: { 'Content-Type': 'application/json' } })
       }
-      const mcp = createCoreMcpServer(auth.serverOptions)
+      const mcp = createServer(auth.serverOptions)
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator,
         enableJsonResponse,
@@ -238,7 +258,7 @@ export function createCoreMcpHttpHandler(options: CoreMcpHttpHandlerOptions): Co
       })
       transport.onclose = () => { if (transport.sessionId) void cleanupWebSession(transport.sessionId) }
       await mcp.connect(transport)
-      return transport.handleRequest(req)
+      return handleWeb(transport, req)
     },
 
     async close() {

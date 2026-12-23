@@ -16,7 +16,7 @@ async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<s
     const skill = await loader.readSkill(name)
     const body = (typeof skill === 'string' ? skill : skill?.content)?.slice(0, remaining)
     if (!body) continue
-    blocks.push(wrapUntrustedData(body, { source: `skill:${name}` }).wrapped)
+    blocks.push(wrapUntrustedData(body, { nonce: turn.contextNonce, source: `skill:${name}` }).wrapped)
     remaining -= body.length
   }
   return blocks.join('\n\n')
@@ -44,11 +44,11 @@ export async function executeChiefAcpTurn(
   try {
     input.abortSignal?.throwIfAborted()
     const history = input.history?.length && !previous.nativeSessionId
-      ? wrapUntrustedData(JSON.stringify(input.history), { source: 'conversation_history' }).wrapped : ''
+      ? wrapUntrustedData(JSON.stringify(input.history), { nonce: turn.contextNonce, source: 'conversation_history' }).wrapped : ''
     const systemPrompt = await acpInstructions(turn)
     input.abortSignal?.throwIfAborted()
     await harness.launchSession(sessionId, {
-      prompt: history ? `${history}\n\n${prompt}` : prompt,
+      prompt: [history, turn.modelContext.prefix + prompt].filter(Boolean).join('\n\n'),
       systemPrompt, timeoutMs: remaining(), postResultToBoard: false,
       async onEvent(event) {
         if (!event || typeof event !== 'object' || !('type' in event)) return
@@ -59,7 +59,11 @@ export async function executeChiefAcpTurn(
           await input.onChunk?.({ type: reasoning ? 'reasoning_delta' : 'text_delta', delta: text })
         } else if (event.type === 'completed') {
           result.text = text || result.text
-          result.stoppedReason = 'stopReason' in event && event.stopReason === 'max_tokens' ? 'budget_exceeded' : 'completed'
+          const reason = 'stopReason' in event ? event.stopReason : undefined
+          result.stoppedReason = reason === 'max_tokens' ? 'budget_exceeded'
+            : reason === 'max_turn_requests' ? 'max_turns' : 'completed'
+        } else if (event.type === 'error' && 'code' in event && event.code === 'timeout') {
+          result.stoppedReason = 'timeout'
         } else if (event.type === 'aborted') {
           result.stoppedReason = 'aborted'
         }
@@ -80,16 +84,16 @@ export async function executeChiefAcpTurn(
   }
   const current = durableStore.getSession(sessionId) ?? previous
   if (current.appliedModel) turn.effectiveModel = current.appliedModel
-  if (result.stoppedReason === 'error' || current.state === 'blocked') {
+  if (result.stoppedReason === 'error' || (current.state === 'blocked' && result.stoppedReason !== 'timeout')) {
     result.stoppedReason = 'error'
     result.errorMessage ??= current.blockedReason ?? 'ACP agent did not return an answer'
     if (current.state === 'running') {
       durableStore.updateSession(sessionId, { state: 'blocked', hasLiveExec: false, blockedReason: result.errorMessage }, now())
     }
-  } else if (result.stoppedReason === 'completed' || result.stoppedReason === 'budget_exceeded') {
+  } else if (result.stoppedReason !== 'aborted') {
     durableStore.runInTransaction(() => {
       durableStore.appendTranscriptMessage(sessionId, { role: 'user', content: turn.question }, now())
-      durableStore.appendTranscriptMessage(sessionId, { role: 'assistant', content: result.text }, now())
+      if (result.text) durableStore.appendTranscriptMessage(sessionId, { role: 'assistant', content: result.text }, now())
     })
   }
   const usage = {
@@ -97,6 +101,9 @@ export async function executeChiefAcpTurn(
     cachedInputTokens: (current.cachedInputTokens ?? 0) - (previous.cachedInputTokens ?? 0),
     outputTokens: (current.outputTokens ?? 0) - (previous.outputTokens ?? 0),
     totalTokens: current.usedTokens - previous.usedTokens,
+  }
+  if (result.stoppedReason === 'completed' && usage.totalTokens >= turn.maxTotalTokens) {
+    result.stoppedReason = 'budget_exceeded'
   }
   return {
     loopRes: result, usage, aborted: active.aborted, failedCallsAndFixes: [], recentToolFailures: new Map(),

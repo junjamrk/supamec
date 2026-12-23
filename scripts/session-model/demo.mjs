@@ -64,7 +64,6 @@ for (const path of ['.git/refs/heads', '.git/objects']) mkdirSync(join(workspace
 writeFileSync(join(workspace, '.git/HEAD'), 'ref: refs/heads/main\n')
 writeFileSync(join(workspace, 'sample.txt'), 'sample before\n')
 writeFileSync(join(workspace, 'dirty.txt'), 'keep my local edit\n')
-const brainDirs = new Set()
 const fixtures = programLab && await import('../connect-reading/fixture-program.mjs')
 const programs = fixtures && fixtures.installPrograms(bin, { programs: ['codex', 'claude'] })
 const fixtureBinary = file => programs && Object.values(programs.paths).includes(file) && realpathSync(file) === file
@@ -139,7 +138,7 @@ childProcess.spawn = (file, args, options) => {
 }
 // Checkpoints use Git plumbing in a private object store. The source Git directory is read-only.
 const privateStore = join(stateDir, 'checkpoints') + '/'
-const privateOperations = new Set(['init', 'hash-object', 'update-index', 'write-tree', 'update-ref', 'diff-tree', 'cat-file'])
+const privateOperations = Object.freeze(['init', 'hash-object', 'update-index', 'write-tree', 'update-ref', 'diff-tree', 'cat-file'])
 const gitPrefix = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never']
 childProcess.execFile = (file, args, options, callback) => {
   if (fixtureBinary(file) && !options?.shell) return runFile(file, args, { ...options, env: fixtureEnv }, callback)
@@ -155,18 +154,23 @@ childProcess.execFile[promisify.custom] = (file, args, options) => {
   } else {
     if (!realpathSync(options.cwd).startsWith(privateStore)) blocked()
     const index = rest[0]?.startsWith('--git-dir=' + privateStore) ? 1 : 0
-    if (!privateOperations.has(rest[index]) || rest.some(a => a.includes('..'))) blocked()
+    if (!privateOperations.includes(rest[index]) || rest.some(a => a.includes('..'))) blocked()
   }
   return execute('/usr/bin/git', args, options)
 }
-childProcess.execFileSync = (file, args = [], options) => {
-  const [at, dir, command, flag, value] = args
-  const read = (command === 'config' && flag === '--get-regexp' && value === '^user[.](name|email)$')
-    || (command === 'rev-parse' && flag === '--verify' && value === 'HEAD')
-  if (file !== 'git' || args.length !== 5 || at !== '-C' || !brainDirs.has(dir) || !read) blocked()
-  if (catalog) return command === 'config' ? 'user.name Demo\nuser.email demo@example.invalid\n' : ''
-  return execFileSync('/usr/bin/git', args, options)
+function restrictBrainReads() {
+  const brainDirs = new Set()
+  childProcess.execFileSync = (file, args = [], options) => {
+    const [at, dir, command, flag, value] = args
+    const read = (command === 'config' && flag === '--get-regexp' && value === '^user[.](name|email)$')
+      || (command === 'rev-parse' && flag === '--verify' && value === 'HEAD')
+    if (file !== 'git' || args.length !== 5 || at !== '-C' || !brainDirs.has(dir) || !read) blocked()
+    if (catalog) return command === 'config' ? 'user.name Demo\nuser.email demo@example.invalid\n' : ''
+    return execFileSync('/usr/bin/git', args, options)
+  }
+  return dir => brainDirs.add(dir)
 }
+const registerBrain = restrictBrainReads()
 if (catalog) {
   childProcess.execFile = blocked
   childProcess.spawn = await catalog.arithmeticSandbox(root)
@@ -182,16 +186,6 @@ registerHooks({
 })
 const { createSuperAgentDaemon, createFailClosedOutboundConnector } = await import('../../core/main.ts')
 const verifySources = process.argv.includes('--verify-sources')
-const streams = new Set()
-let opened = 0
-if (verifySources) {
-  subscribe('http.server.request.start', ({ request, response }) => {
-    if (request.url !== '/api/events' || request.method !== 'GET') return
-    opened++
-    streams.add(response)
-    response.once('close', () => streams.delete(response))
-  })
-}
 const computer = process.argv.includes('--computer') ? await import('./computer-fixture.mjs') : undefined
 const cards = process.argv.includes('--cards')
 const paper = process.argv.includes('--paper')
@@ -202,12 +196,12 @@ const chatTriage = process.argv.includes('--chat-triage')
 const chatFixture = chatTriage ? await import('./chat-fixture.mjs') : undefined
 // The researcher may call Core with its own session token, so checks can drive a real assistant's memory writes.
 const assistantNotes = process.argv.includes('--assistant-notes')
-const slack = (learn || verifySources || cards || paper || chatTriage || process.argv.includes('--sources')) ? await import('./slack-fixture.mjs') : undefined
+const slack = (learn || verifySources || cards || paper || chatTriage || process.argv.includes('--sources')) ? (await import('./slack-fixture.mjs')).createSlackFixture() : undefined
 // Exercise the real route selection and HTTP model client. Only the transport is recorded.
 // The switch takes effect on restart, with the existing queue and the same source account.
-let triageParty = process.argv.find(a => a.startsWith('--triage-party='))?.slice(15)
-async function triageForStart(getUsage) {
+async function triageForStart(getUsage, triageParty) {
   if (counts) return counts.model
+  if (!process.argv[2]) return demoPlanning
   if (!chatTriage) return cards ? slack.fixtureJudge : undefined
   if (!triageParty) {
     const { chatPromptVersion } = await import('../../core/derive/chat-intake-types.ts')
@@ -253,7 +247,7 @@ const { defaultSystemBlockContent, PRIVATE_SYSTEM_FILES, WORK_SYSTEM_FILES } = a
 // Supply empty, unborn repositories and Core's own system files so it only reads Git metadata.
 function prepareBrains(paths) {
   for (const [brain, dir] of Object.entries({ work: paths.workBrainDir, private: paths.privateBrainDir })) {
-    brainDirs.add(dir)
+    registerBrain(dir)
     for (const path of ['.git/refs/heads', '.git/objects', 'system']) mkdirSync(join(dir, path), { recursive: true })
     writeFileSync(join(dir, '.git/HEAD'), 'ref: refs/heads/main\n')
     writeFileSync(join(dir, '.git/config'), '[user]\nname = Demo\nemail = demo@example.invalid\n')
@@ -384,10 +378,7 @@ async function freeWebPort() {
   return port
 }
 
-let stopping = Promise.withResolvers()
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => stopping.resolve())
-
-async function serveWeb(core) {
+async function serveWeb(core, stopping) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const port = await freeWebPort()
     const web = 'http://127.0.0.1:' + port
@@ -415,11 +406,31 @@ async function serveWeb(core) {
   }
 }
 
+// The plain demo has no provider. Answer only the typed planning requests for its local roster.
+const demoPlanning = {
+  model: 'fixture-planner',
+  async generate({ usageContext, context, output, schemaName }) {
+    if (!usageContext?.purpose?.startsWith('chief_')) throw Error('Other decisions are disabled')
+    const { questions, items: [request] } = JSON.parse(context.replace(/^\[user\] /u, ''))
+    const choice = () => {
+      if (questions.mode) return { mode: request.evidence.includes('跨系统调研') ? 'parallel_readonly_swarm' : 'fast_path' }
+      if (questions.sources) return { sources: 'kb+events' }
+      if (!questions.helper) throw Error('Unsupported decision')
+      const { source, assistants } = JSON.parse(request.evidence)
+      const description = { kb: '资料研究', events: '发布指标分析' }[source]
+      return { helper: Object.keys(assistants).find(id => assistants[id] === description) ?? 'none' }
+    }
+    const response = { items: [{ id: request.id, answers: choice() }] }
+    return output.parse(schemaName === 'TriageTextResponse' ? { text: JSON.stringify(response) } : response)
+  },
+}
+
 // The coordinator is a deterministic test port. Its only evidence is the real helper output.
 const coordinator = {
   model: 'fixture-coordinator',
   async turn({ messages, model }) {
-    const prompt = messages.findLast(message => message.role === 'user')?.content ?? ''
+    const content = messages.findLast(message => message.role === 'user')?.content ?? ''
+    const prompt = content.startsWith('[本轮上下文]\n') ? content.split('\n\n[本轮提问]\n').at(-1) : content
     if (verifySources && prompt.includes('[slow-chief]')) await new Promise(resolve => setTimeout(resolve, 900))
     const evidence = prompt.split('[Read-Only Swarm Evidence]').at(1)?.trim() ?? ''
     return {
@@ -431,23 +442,19 @@ const coordinator = {
 
 // Advance only the injected daemon clock. Keep real event-loop scheduling and all host budgets.
 const { SystemClock } = await import('../../core/clock.ts')
-let elapsed = 0
 class LedgerClock extends SystemClock {
-  now() { return new Date(super.now().getTime() + elapsed) }
+  elapsed = 0
+  now() { return new Date(super.now().getTime() + this.elapsed) }
 }
-const ledgerClock = new LedgerClock()
-let failRetirement = false
-let restarted = false
-const fixtureVault = new Map()
-async function demoSources() {
+async function demoSources(demo) {
   if (!slack) return [githubSource]
   const { createSourceAdapters } = await import('../../packs/sources.ts')
   const { ConnectorSetupError } = await import('../../core/connectors/manifest.ts')
   const fixed = slack.createFixtureSlackSource(readingLab ? { empty: true, archive } : undefined)
   const disconnect = fixed.setup.disconnect.bind(fixed.setup)
   fixed.setup.disconnect = context => {
-    if (failRetirement) {
-      failRetirement = false
+    if (demo.failRetirement) {
+      demo.failRetirement = false
       throw new Error('Interrupted retirement')
     }
     return disconnect(context)
@@ -464,9 +471,9 @@ async function demoSources() {
   })
 }
 
-const sourceAdapters = await demoSources()
-async function run() {
-  const triageModel = await triageForStart(() => daemon.roleRouters.triage.requireUsage())
+async function run(demo, sourceAdapters, stopping) {
+  const { streams, fixtureVault, ledgerClock } = demo
+  const triageModel = await triageForStart(() => daemon.roleRouters.triage.requireUsage(), demo.triageParty)
   const daemon = createSuperAgentDaemon({
     sourceAdapters,
     versionBrainPages: false,
@@ -497,7 +504,7 @@ async function run() {
   assert(daemon.vault instanceof InMemoryTestVault && daemon.writeEnabled === Boolean(slack) && (fresh && provider || !daemon.hasModelCredentials))
   assert.equal(daemon.paths.stateDir, stateDir)
   assert.deepEqual(daemon.connectors, [])
-  if (!restarted) {
+  if (!demo.restarted) {
     prepareBrains(daemon.paths)
     if (!fresh) seed(daemon.dbPath)
   }
@@ -590,7 +597,7 @@ async function run() {
           slack.injectSlackMessage('dm', '连接中断时收到的消息：变更记录编号 708。')
         }
         if (verifySources && (command === 'gap-dm' || command === 'streams')) {
-          console.log(JSON.stringify({ opened, active: [...streams].filter(stream => !stream.writableEnded).length }))
+          console.log(JSON.stringify({ opened: demo.opened, active: [...streams].filter(stream => !stream.writableEnded).length }))
         }
         if (verifySources && command.startsWith('audience-')) slack.setAudience(command.slice(9))
         if (cards && Object.hasOwn(slack.cardPrompts, command)) slack.injectSlackMessage('dm', slack.cardPrompts[command])
@@ -608,10 +615,10 @@ async function run() {
         if (chatTriage && command === 'waiting-group') slack.injectSlackMessage('group', '<@UDEMO> ' + chatFixture.waitingGroupText)
         if (command === 'receipts') writeFileSync(join(stateDir, 'receipts.json'), JSON.stringify(slack.deliveries))
         if (cards && command === 'judge-log') writeFileSync(join(stateDir, 'judge-requests.json'), JSON.stringify(slack.judgeRequests))
-        if (command === 'next-hour' && learn) elapsed += 3_610_000
-        if (command === 'triage-first-party' && triageParty) triageParty = 'first'
+        if (command === 'next-hour' && learn) ledgerClock.elapsed += 3_610_000
+        if (command === 'triage-first-party' && demo.triageParty) demo.triageParty = 'first'
         if (command === 'restart') stopping.resolve('restart')
-        if (command === 'fail-retire' && verifySources) failRetirement = true
+        if (command === 'fail-retire' && verifySources) demo.failRetirement = true
         // Fault injection for the settings re-check: the next writes that turn a pending send into ask fail.
         if (verifySources && (command === 'break-downgrade' || command === 'heal-downgrade')) {
           const intents = daemon.outboundGate().ctx.store
@@ -638,7 +645,7 @@ async function run() {
       } catch { console.error('Connect the fixture first') }
     })
     try {
-      const reason = await serveWeb(core)
+      const reason = await serveWeb(core, stopping)
       if (reason === 'restart') {
         fixtureVault.clear()
         for (const key of ['slack/installation', 'github/account']) {
@@ -653,11 +660,31 @@ async function run() {
   }
 }
 
-try {
-  while (await run() === 'restart') {
-    restarted = true
+async function startDemo() {
+  const demo = {
+    streams: new Set(), opened: 0, fixtureVault: new Map(), ledgerClock: new LedgerClock(),
+    triageParty: process.argv.find(a => a.startsWith('--triage-party='))?.slice(15),
+    failRetirement: false, restarted: false,
+  }
+  if (verifySources) {
+    subscribe('http.server.request.start', ({ request, response }) => {
+      if (request.url !== '/api/events' || request.method !== 'GET') return
+      demo.opened++
+      demo.streams.add(response)
+      response.once('close', () => demo.streams.delete(response))
+    })
+  }
+  let stopping = Promise.withResolvers()
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => stopping.resolve())
+  const sourceAdapters = await demoSources(demo)
+  while (await run(demo, sourceAdapters, stopping) === 'restart') {
+    demo.restarted = true
     stopping = Promise.withResolvers()
   }
+}
+
+try {
+  await startDemo()
 } finally {
   if (provider) await provider.close()
 }

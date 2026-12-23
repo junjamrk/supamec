@@ -1223,6 +1223,7 @@ describe('PR E1 outbound gate', () => {
       const legacyDb = new DatabaseSync(dbPath)
       try {
         migrate(legacyDb, [intentMigration, outboundMigration])
+        assert.equal(new OutboundStore(legacyDb).hasV2Schema(), false)
         legacyDb
           .prepare('INSERT INTO outbound_breaker(owner, consecutive_auto, tripped_at, updated_at) VALUES (?, ?, ?, ?)')
           .run(OWNER, 2, 1_000, 1_000)
@@ -1310,6 +1311,7 @@ describe('PR E1 outbound gate', () => {
         ensurePolicyAndChannelsSchema(db)
 
         const store = new OutboundStore(db)
+        assert.equal(store.hasV2Schema(), true)
         assert.equal(store.hasV3Schema(), true)
         const channels = store.listChannels().map(c => c.channelId)
         for (const expected of ['lark_cli_auto', 'larkx_manual', 'larkx_auto_risk', 'github_pr', 'codebase_mr', 'research_digest']) {

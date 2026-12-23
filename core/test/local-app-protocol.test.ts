@@ -73,8 +73,9 @@ test('local Python producer retries a lost acknowledgement and retrieves only sc
   writeFileSync(join(market.catalogDir,'other.json'),JSON.stringify({...app,id:'other'}))
   const digest = (id='sample')=>market.list().find(item=>item.id===id)!.digest
   let runs=0
+  const workspaceDir = mkdtempSync(join(stateDir, 'workspace-'))
   const boot = ()=>createEngine({dbPath,clock,apiPort:0,connectors:{},packs:[],capabilities:[],appMarket:market,
-    personalAccess:{owner,token:ownerToken,canView:()=>false},runtime:{agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
+    personalAccess:{owner,token:ownerToken,canView:()=>false},runtime:{workspaceDir,agentsDir:join(stateDir,'agents'),watchAgentSpecs:false},
     personalWorker:{owner,proactivity:{routineIntervalMs:0},policy:{knowledgeEnabled:false,
       settings:()=>({version:'v1',privateEnabled:false}),canRead:()=>false,readSource:async()=>null},
       chief:{model:{model:'local/fixture',async turn(){

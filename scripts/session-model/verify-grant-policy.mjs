@@ -55,11 +55,11 @@ for (const name of ['local_read', 'local_extra', 'local_denied', 'other']) {
     execute() { executed.push(name); return { ok: true } },
   })
 }
-let calls = []
 const model = {
+  calls: [],
   model: 'local-fixture',
   async turn() {
-    const toolCalls = calls.splice(0)
+    const toolCalls = this.calls.splice(0)
     return { text: toolCalls.length ? '' : 'done', toolCalls, model: this.model, latencyMs: 0,
       usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
   },
@@ -100,10 +100,10 @@ async function grant(specId, name, expectedRevision = revision(specId), skillRev
 }
 async function execute(s, ...names) {
   executed.length = 0
-  calls = names.map(name => ({ name, callId: s.sessionId + name, argumentsJson: '{}' }))
+  model.calls = names.map(name => ({ name, callId: s.sessionId + name, argumentsJson: '{}' }))
   await harness.launchSession(s.sessionId, { prompt: 'Local checks', postResultToBoard: false })
   assert.ok(await harness.waitForSessionIdle(s.sessionId, 5000))
-  assert.equal(calls.length, 0)
+  assert.equal(model.calls.length, 0)
   return executed.slice().sort()
 }
 

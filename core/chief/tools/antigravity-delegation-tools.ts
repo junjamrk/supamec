@@ -1,14 +1,34 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import {
-  isExternalCliRuntime,
-  isSensitivityPermitted,
-  maxSensitivityLevel,
-  sensitivityFromTaintTags,
+  canReadSessionText,
+  delegationActor,
+  refuseTextDelivery,
+  type DelegationActor,
+} from '../../harness/delegation-guard.ts'
+import {
+  WITHHELD_RESULT,
+  type HarnessSession,
 } from '../../harness/schema.ts'
 import { workflowAgentStepSchema } from '../../harness/tools/schemas.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
+import { collectInline, waitInline } from './inline-result.ts'
+
+/** The caller behind this tool call: its bound session plus this turn's taint. */
+function callerOf(ctx: ChiefToolContext): DelegationActor {
+  const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
+  const extra = [
+    ...turnTaint.taintTags,
+    ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+  ]
+  return delegationActor(ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null, extra)
+}
+
+/** Whether the calling session may read this helper's own result. */
+function canReadResult(ctx: ChiefToolContext, child: HarnessSession): boolean {
+  return canReadSessionText(callerOf(ctx), child)
+}
 
 function resolveOrStartChiefRun(
   ctx: ChiefToolContext,
@@ -183,27 +203,17 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
           outputSchema: input.outputSchema,
           strict: true,
         })
-        const launchPromise = harness.launchSession(child.sessionId, {
+        await harness.launchSession(child.sessionId, {
           prompt: input.prompt,
           postResultToBoard: true,
         })
-        if (input.waitForResultMs > 0) {
-          await Promise.race([
-            launchPromise,
-            new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, input.waitForResultMs)
-              timer.unref?.()
-            }),
-          ])
-        } else {
-          void launchPromise.catch(() => {})
-        }
-      } else if (input.waitForResultMs > 0) {
-        await harness.waitForSessionIdle(child.sessionId, input.waitForResultMs)
       }
+      await waitInline(ctx, harness, child.sessionId, input.waitForResultMs)
 
       const latest = harness.store.getSession(child.sessionId) ?? child
-      const finishedOutput = harness.getFinishedOutput(child.sessionId)
+      if (!spawned.deduplicated) collectInline(ctx, latest, input.waitForResultMs)
+      const readable = canReadResult(ctx, latest)
+      const finishedOutput = readable ? harness.getFinishedOutput(child.sessionId) : undefined
       return {
         ok: true,
         runId: resolved.runId,
@@ -211,8 +221,9 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         role: latest.role,
         state: latest.state,
         worktreePath: latest.worktreePath,
-        asyncBackground: input.waitForResultMs === 0 && latest.state === 'running',
-        summary: latest.summary,
+        asyncBackground: latest.state === 'running',
+        summary: readable ? latest.summary : null,
+        ...(readable ? {} : { withheld: WITHHELD_RESULT }),
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },
@@ -243,43 +254,17 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         return { ok: false, error: `Subagent session '${targetSessionId}' is permanently stopped; invoke a new subagent instead` }
       }
 
-      const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
-      const mergedTags = [
-        ...targetSession.taintTags,
-        ...turnTaint.taintTags,
-        ...(turnTaint.maxSensitivity === 'l4'
-          ? ['l4']
-          : turnTaint.maxSensitivity === 'unknown'
-            ? ['unknown']
-            : []),
-      ]
-      const targetSens: SensitivityLevel =
-        targetSession.maxSensitivity === 'l4'
-          ? 'l4'
-          : targetSession.maxSensitivity === 'unknown'
-            ? 'unknown'
-            : 'normal'
-      const effectiveSens = maxSensitivityLevel(
-        turnTaint.maxSensitivity,
-        maxSensitivityLevel(targetSens, sensitivityFromTaintTags(mergedTags, 'normal')),
-      )
-      if (
-        (effectiveSens === 'l4' && isExternalCliRuntime(targetSession.runtimeId)) ||
-        !isSensitivityPermitted(effectiveSens, targetSession.providerCeiling)
-      ) {
-        return {
-          ok: false,
-          blocked: true,
-          invariant: 'I3',
-          loophole: 'L2',
-          reason: `Taint ceiling violation: cannot deliver '${effectiveSens}' message to subagent '${targetSessionId}' (runtime '${targetSession.runtimeId}', ceiling '${targetSession.providerCeiling}')`,
-        }
+      const caller = callerOf(ctx)
+      // The target's own taint travels with the message, so judge the pair the way every route does.
+      const sender: DelegationActor = {
+        session: caller.session,
+        taintTags: [...caller.taintTags, ...targetSession.taintTags],
       }
-
-      const nowMs = ctx.clock.now().getTime()
-      if (mergedTags.length > targetSession.taintTags.length) {
-        harness.store.addSessionTaint(targetSessionId, mergedTags, nowMs)
+      const refused = refuseTextDelivery(harness.store, sender, targetSession)
+      if (refused) {
+        return { ok: false, blocked: true, invariant: 'I3', loophole: 'L2', reason: refused.reason }
       }
+      const mergedTags = [...targetSession.taintTags, ...caller.taintTags]
 
       const sessions = harness.store.listSessions({ runId: run.runId })
       const senderId =
@@ -292,6 +277,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
           fromSessionId: senderId,
           toSessionId: targetSessionId,
           topic: 'send_message',
+          wakeRecipient: false, // The steer or resume below delivers this message.
           body: input.message,
           ...(mergedTags.length > 0 ? { taintTags: mergedTags } : {}),
         })
@@ -309,25 +295,21 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
       if (targetSession.state === 'running' && targetSession.hasLiveExec) {
         deliveryMode = 'steered'
         await harness.steerSession(targetSessionId, input.message, 'steer')
-        if (input.waitForResultMs > 0) {
-          await harness.waitForSessionIdle(targetSessionId, input.waitForResultMs)
-        }
       } else {
         deliveryMode = 'resumed'
-        const resumePromise = harness.resumeSession(targetSessionId, {
+        await harness.resumeSession(targetSessionId, {
           prompt: input.message,
           postResultToBoard: true,
-          ...(input.waitForResultMs > 0 ? { timeoutMs: input.waitForResultMs } : {}),
         })
-        if (input.waitForResultMs > 0) {
-          await resumePromise
-        } else {
-          void resumePromise.catch(() => {})
-        }
       }
 
+      await waitInline(ctx, harness, targetSessionId, input.waitForResultMs)
+
       const latest = harness.store.getSession(targetSessionId) ?? targetSession
-      const finishedOutput = harness.getFinishedOutput(targetSessionId)
+      collectInline(ctx, latest, input.waitForResultMs)
+      const asyncBackground = input.waitForResultMs === 0 || latest.state === 'running'
+      const readable = canReadResult(ctx, latest)
+      const finishedOutput = asyncBackground || !readable ? undefined : harness.getFinishedOutput(targetSessionId)
       return {
         ok: true,
         runId: run.runId,
@@ -335,7 +317,9 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         reusedSession: true,
         deliveryMode,
         state: latest.state,
-        summary: latest.summary,
+        asyncBackground,
+        summary: asyncBackground || !readable ? null : latest.summary,
+        ...(readable ? {} : { withheld: WITHHELD_RESULT }),
         ...(finishedOutput !== undefined ? { finishedOutput } : {}),
       }
     },
@@ -359,10 +343,13 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
 
       const wfRes = await harness.runWorkflow({
         runId: resolved.runId,
+        // The calling session owns the workflow, so its agent steps inherit its taint and privileges.
+        ...(resolved.parentSessionId ? { sessionId: resolved.parentSessionId } : {}),
         mode: input.mode,
         failFast: input.failFast,
         handles: input.handles,
         steps: input.steps,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
       return {
         ok: true,

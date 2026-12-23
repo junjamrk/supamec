@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
+import { mock } from 'node:test'
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -9,8 +10,8 @@ registerHooks({
     return nextResolve(specifier, context)
   },
 })
-let ambient = 0
-globalThis.fetch = () => { ambient++; throw new Error('Network disabled.') }
+const ambient = mock.fn(() => { throw new Error('Network disabled.') })
+globalThis.fetch = ambient
 
 const { createLocalSources } = await import('../../packs/local-im/index.ts')
 const { InMemoryTestVault } = await import('../../core/security/vault.ts')
@@ -46,13 +47,15 @@ const group = {
   media: [{ type: 'image', id: 'media1', alt: 'Photo' }, { type: 'file', id: 'media2', name: 'chart.pdf' }],
 }
 const rows = [first, second, group, { ...first, room: 'dm2', sender: 'bot' }]
-const calls = [], receipts = new Map()
-const writes = () => calls.filter(c => c.op === 'write')
 const scope = source => ({
   tenant: source.startsWith('wechat.') ? 'personal' : 'corp1', accountId: 'self', grantId: source + '-grant',
 })
-let override
-function gateway(request) {
+function createGateway() {
+  const calls = [], receipts = new Map()
+  return { calls, receipts, respond, override: undefined }
+}
+function respond(request) {
+  const { calls, receipts, override } = this
   const { source, op, roomId } = request
   calls.push(request)
   const records = rows.filter(row => row.room === roomId)
@@ -101,6 +104,9 @@ function gateway(request) {
   return override ? override(response) : response
 }
 
+const gateway = createGateway()
+const { calls } = gateway
+const writes = () => calls.filter(c => c.op === 'write')
 const options = {
   async fetch(url, init) {
     assert.equal(url, 'http://127.0.0.1:45123/supamec/local-im/v1')
@@ -112,13 +118,13 @@ const options = {
     assert(!init.signal.aborted)
     const request = JSON.parse(init.body)
     assert(!request.source.endsWith('.desktop'))
-    return Response.json(gateway(request))
+    return Response.json(gateway.respond(request))
   },
   async computerUse(request, signal) {
     assert(!signal.aborted)
     assert(request.source.endsWith('.desktop'))
     assert(!JSON.stringify(request).includes(token))
-    return gateway(request)
+    return gateway.respond(request)
   },
 }
 const sources = createLocalSources(options)
@@ -188,13 +194,13 @@ async function verifyReader(s) {
   assert.deepEqual(three.content.blocks.map(b => b.type), ['image', 'file'])
   assert.equal(parseRef(three.content.blocks[1].ref).nativeId, '["self","room@chatroom","third","media2"]')
   async function groupMention(row) {
-    override = response => response.op === 'history' ? {
+    gateway.override = response => response.op === 'history' ? {
       ...response, result: { ...response.result, rows: [{ ...group, text: '@self check', ...row }] },
     } : response
     try {
       const [incoming] = (await connector.backfill(channel, from, to)).items
       return changeSchema.parse(incoming).content.blocks[0].spans.filter(s => s.type === 'mention').map(s => s.ref)
-    } finally { override = undefined }
+    } finally { gateway.override = undefined }
   }
   assert.deepEqual(await groupMention({}), [])
   assert.deepEqual(await groupMention({ mentionIds: ['self', 'self'] }), [owner])
@@ -213,23 +219,23 @@ async function verifyReader(s) {
   assert.deepEqual(await connector.confirmMessages(owner, [one, two, three]), new Set([one.id, two.id, three.id]))
   assert.equal((await connector.confirmMessages(owner, [{ ...one, content: two.content }])).size, 0)
   assert.equal((await connector.confirmMessages(one.author, [one])).size, 0)
-  override = response => response.op === 'window' ? { ...response, result: { roomId: 'dm1', rows: [first, first] } } : response
+  gateway.override = response => response.op === 'window' ? { ...response, result: { roomId: 'dm1', rows: [first, first] } } : response
   assert.equal(await window(), false)
-  override = response => response.op === 'history' ? { ...response, scope: { ...response.scope, grantId: 'changed' } } : response
+  gateway.override = response => response.op === 'history' ? { ...response, scope: { ...response.scope, grantId: 'changed' } } : response
   await assert.rejects(connector.backfill(dm, from, to), safe)
   for (const bad of [
     group, { ...first, sender: 'other' }, { ...first, text: token }, { ...first, raw: token },
     { ...first, media: [{ type: 'image', id: 'http://user:password@host' }] },
   ]) {
-    override = response => response.op === 'history' ? { ...response, result: { ...response.result, rows: [bad] } } : response
+    gateway.override = response => response.op === 'history' ? { ...response, result: { ...response.result, rows: [bad] } } : response
     await assert.rejects(connector.backfill(dm, from, to), safe)
   }
-  override = undefined
+  gateway.override = undefined
   assert.equal((await connector.write(dm, { kind: 'send', text: 'Hello' }, 'key', grantVersion)).state, 'unsupported')
-  override = response => response.op === 'history'
+  gateway.override = response => response.op === 'history'
     ? { ...response, result: { roomId: 'dm1', rows: [], more: false, gaps: [{ from, to, reason: 'expired' }] } } : response
   assert.deepEqual((await connector.backfill(dm, from, to)).gaps, [{ from, to, reason: 'expired' }])
-  override = undefined
+  gateway.override = undefined
   const store = new Store(':memory:')
   store.protectArchive()
   store.context.packRegistry.register(workPack)
@@ -272,17 +278,17 @@ async function verifyDelivery(s, connector, archive) {
   assert.equal((await send('bad', { ...reply, target: three.id })).state, 'denied')
   assert.equal((await send('bad', { ...message, mentions: [one.author] })).state, 'unsupported')
   assert.equal((await send('bad', { ...message, target: three.id })).state, 'unsupported')
-  override = response => response.op === 'resolve' ? { ...response, result: { ...response.result, peerId: 'other' } } : response
+  gateway.override = response => response.op === 'resolve' ? { ...response, result: { ...response.result, peerId: 'other' } } : response
   assert.equal((await send('bad')).state, 'denied')
-  override = response => {
+  gateway.override = response => {
     if (response.op === 'directory') response.result.rooms[0].peerId = 'other'
     return response
   }
   assert.equal((await send('remapped')).state, 'denied')
   assert.equal((await send('remapped-again')).state, 'denied')
-  override = response => response.op === 'resolve' ? { ...response, scope: { ...response.scope, grantId: 'other' } } : response
+  gateway.override = response => response.op === 'resolve' ? { ...response, scope: { ...response.scope, grantId: 'other' } } : response
   assert.equal((await send('other-grant')).state, 'denied')
-  override = undefined
+  gateway.override = undefined
   assert.equal(writes().length, initial)
   const [sent, parallel] = await Promise.all([send('k1', reply), send('k1', reply)])
   assert(['confirmed', 'unknown'].includes(parallel.state))
@@ -306,61 +312,61 @@ async function verifyDelivery(s, connector, archive) {
     { sender: 'other' }, { text: 'edited' }, { target: { kind: 'group', roomId: 'room@chatroom' } },
     { grantVersion: 'different' }, { binding: '0'.repeat(64) }, { idempotencyKey: 'k2' }, { replyTo: 'another' },
   ]) {
-    override = response => response.op === 'receipt' ? { ...response, result: { ...response.result, ...change } } : response
+    gateway.override = response => response.op === 'receipt' ? { ...response, result: { ...response.result, ...change } } : response
     assert.equal((await renewed.reconcile('k1')).state, 'unknown')
   }
-  override = response => response.op === 'receipt' ? { ...response, result: null } : response
+  gateway.override = response => response.op === 'receipt' ? { ...response, result: null } : response
   assert.equal((await send('k3')).state, 'unknown')
   assert.equal((await send('k3')).state, 'unknown')
   assert.equal(writes().length, initial + 3)
-  override = undefined
+  gateway.override = undefined
   assert.equal((await renewed.reconcile('k3')).state, 'confirmed')
-  override = response => {
+  gateway.override = response => {
     if (response.op === 'write') throw new Error(token)
     return response
   }
   assert.deepEqual(await send('k4'), { state: 'unknown' })
-  override = undefined
+  gateway.override = undefined
   assert.equal((await connector.reconcile('k4')).state, 'confirmed')
   const old = await s.connect(ctx)
-  override = response => response.op === 'session' && response.source === s.id
+  gateway.override = response => response.op === 'session' && response.source === s.id
     ? { ...response, result: { ...response.result, accountId: 'other' } } : response
   assert.equal((await old.write(dm, message, 'k5', grantVersion)).state, 'denied')
-  override = undefined
+  gateway.override = undefined
   assert.equal((await old.status()).link, 'revoked')
   await connector.revoke()
   assert.equal((await send('k6')).state, 'denied')
   assert.equal(writes().length, initial + 4)
 }
 
-for (const platform of ['wechat', 'wecom']) {
+async function verifyPlatform(platform) {
   const reader = source(platform + '.reader')
   const archive = await verifyReader(reader)
   const desktop = source(platform + '.desktop')
   assert.deepEqual(desktop.deliversFor, [reader.connectorId])
   await assert.rejects(submit(desktop, { ...user, accountId: 'other' }), safe)
-  override = response => response.source === desktop.id
+  gateway.override = response => response.source === desktop.id
     ? { ...response, result: { ...response.result, tenant: 'other' } } : response
   await assert.rejects(submit(desktop, user), safe)
-  override = undefined
+  gateway.override = undefined
   const computer = await install(desktop, user)
   const later = formatRef({ ...parseRef(archive.dm), nativeId: '["self","later"]' })
-  override = response => {
+  gateway.override = response => {
     if (response.op === 'directory') response.result.rooms.push({ roomId: 'later', kind: 'dm', peerId: 'other' })
     return response
   }
   assert.equal((await computer.probe(later)).actions.send, 'user')
-  override = response => {
+  gateway.override = response => {
     if (response.op === 'directory') response.result.rooms = []
     return response
   }
   await computer.probe(formatRef({ ...parseRef(archive.dm), nativeId: '["self","new"]' }))
-  override = response => {
+  gateway.override = response => {
     if (response.op === 'directory') response.result.rooms[0].peerId = 'other'
     return response
   }
   await assert.rejects(computer.probe(archive.dm), safe)
-  override = undefined
+  gateway.override = undefined
   assert.equal((await computer.probe(archive.dm)).actions.send, 'user')
   assert.deepEqual((await computer.streams()).items, [])
   await assert.rejects(computer.backfill(archive.dm, from, to), safe)
@@ -373,9 +379,9 @@ for (const platform of ['wechat', 'wecom']) {
     assert.equal(qr.step, 'qr')
     assert(!JSON.stringify(qr).includes(token) && !JSON.stringify(qr).includes('qr1'))
     const check = { step: 'qr' }
-    override = response => response.op === 'qr.check' ? { ...response, result: { state: 'pending' } } : response
+    gateway.override = response => response.op === 'qr.check' ? { ...response, result: { state: 'pending' } } : response
     assert.equal((await submit(pad, check)).step, 'qr')
-    override = undefined
+    gateway.override = undefined
     const client = await install(pad, check)
     await assert.rejects(submit(pad, check), safe)
     assert.deepEqual((await client.streams()).items, (await archive.connector.streams()).items)
@@ -435,6 +441,7 @@ for (const platform of ['wechat', 'wecom']) {
   await reader.setup.disconnect({ vault })
   assert.equal((await archive.connector.status()).link, 'revoked')
 }
-assert.equal(ambient, 0)
+for (const platform of ['wechat', 'wecom']) await verifyPlatform(platform)
+assert.equal(ambient.mock.callCount(), 0)
 assert.deepEqual(vault.listKeys(), [])
 console.log('PASS local IM: five sources, private person/group sessions on both readers, QR, live events, delivery binding and read-back. No network.')

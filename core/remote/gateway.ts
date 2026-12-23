@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { legacyHeaderPrefix } from '../bootstrap/legacy-compat.ts'
 import type { RemoteDevice } from './devices.ts'
 import { remoteRouteAllowed } from './route-policy.ts'
 import { serveStatic, type StaticSite } from './static-site.ts'
@@ -37,7 +38,7 @@ export function remoteDeviceOf(req: IncomingMessage): string | null {
 
 const ALLOWED_HEADERS = 'authorization, x-mec-token, content-type, accept, last-event-id, cache-control'
 const ALLOWED_METHODS = 'GET, POST, PUT, PATCH, DELETE, OPTIONS'
-const STRIPPED_PREFIXES = ['x-mec-', 'x-aiu-', 'tailscale-', 'x-forwarded-', 'sec-fetch-']
+const STRIPPED_PREFIXES = ['x-mec-', legacyHeaderPrefix, 'tailscale-', 'x-forwarded-', 'sec-fetch-']
 const STRIPPED_HEADERS = ['authorization', 'cookie', 'origin', 'referer', 'forwarded', 'x-real-ip']
 
 /** Failed sign-ins: per client and in total, so guessing tokens stalls quickly. */

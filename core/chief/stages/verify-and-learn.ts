@@ -1,3 +1,4 @@
+import { limitNotice } from '../../harness/turn-limits.ts'
 import { UNVERIFIED_BADGE } from '../../contract/validate.ts'
 import type { VerdictViolation } from '../../contract/verdict.ts'
 import { learningSignalSchema, type LearningSignal } from '../../knowledge/signals.ts'
@@ -107,11 +108,8 @@ export class VerifyAndLearnStage {
       loopRes.stoppedReason === 'budget_exceeded' ? 'max_tokens'
         : loopRes.stoppedReason === 'aborted' ? 'timeout' : loopRes.stoppedReason
 
-    let rawAnswer = lastText || (
-      stoppedReason === 'timeout' ? '已达到本次查询时间上限，请缩小问题范围后重试。'
-        : stoppedReason === 'max_tokens' ? '已达到本次查询 token 预算上限，请缩小问题范围后重试。'
-          : '已完成最大轮次工具检索，但尚未生成最终答复，请参考引用记录或进一步限定问题。'
-    )
+    const notice = limitNotice(loopRes.stoppedReason, turns)
+    let rawAnswer = lastText || notice || (aborted ? '已中断本轮，可以继续。' : '本轮没有生成答复，可继续提问。')
     if (slowTailMeta?.timedOut && slowTailMeta.slowSourceLabel && !rawAnswer.includes(slowTailMeta.slowSourceLabel)) {
       rawAnswer = `${rawAnswer}\n[${slowTailMeta.slowSourceLabel}]`
     }
@@ -122,6 +120,8 @@ export class VerifyAndLearnStage {
           turn.draftKeys, turn.toolCalls, turn.citedDecisionRefs, turn.groundingReceipts, [...turn.citations],
         )
       : { answer: rawAnswer, validation: { outcome: 'accepted' as const, violations: [] as VerdictViolation[] } }
+
+    if (notice && lastText) validated.answer += '\n\n' + notice
 
     let verificationBadge: ChiefVerificationBadge | undefined
     let slowSourceLabel: string | undefined

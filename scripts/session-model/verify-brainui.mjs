@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { immutableMap } from '../../core/sdk/collections.ts'
 import { withDemo } from './demo-driver.mjs'
 import { loadBootstrap } from '../../clients/supamec-web/public/data/bootstrap.js'
 import { CoreError } from '../../clients/supamec-web/public/data/transport.js'
@@ -6,18 +7,22 @@ import { brainPage } from '../../clients/supamec-web/public/brain-ui.js'
 import * as view from '../../clients/supamec-web/public/session-view.js'
 import { setLanguageMode, t } from '../../clients/supamec-web/public/i18n.js'
 
-const responses = new Map()
-await withDemo([], async ({ api }) => {
-  await loadBootstrap({
-    async get(path, query) {
-      const suffix = query ? '?' + new URLSearchParams(query) : ''
-      const result = await api(path.slice('/api/'.length) + suffix)
-      responses.set(path, result)
-      return result
-    },
-  }, { mode: 'local' })
-})
+async function snapshot() {
+  const responses = new Map()
+  await withDemo([], async ({ api }) => {
+    await loadBootstrap({
+      async get(path, query) {
+        const suffix = query ? '?' + new URLSearchParams(query) : ''
+        const result = await api(path.slice('/api/'.length) + suffix)
+        responses.set(path, result)
+        return result
+      },
+    }, { mode: 'local' })
+  })
+  return immutableMap(responses)
+}
 
+const responses = await snapshot()
 const routes = {
   skills: '/api/skills', knowledge: '/api/brain/pages', learning: '/api/learning/feed',
   memory: '/api/memory', preferences: '/api/preferences',
@@ -62,14 +67,16 @@ function controls({ stream, bind }) {
   return { input, send, retry: buttons.find(button => button.label === t('brain_retry')) }
 }
 
-const empty = new Map(responses)
-empty.set(routes.skills, { items: [], assistants: [] })
-empty.set(routes.knowledge, { items: [], people: [] })
-empty.set(routes.learning, { items: [], nextCursor: null })
-empty.set(routes.memory, { items: [] })
-empty.set(routes.preferences, { preferences: [] })
+const empty = immutableMap([
+  ...responses,
+  [routes.skills, { items: [], assistants: [] }],
+  [routes.knowledge, { items: [], people: [] }],
+  [routes.learning, { items: [], nextCursor: null }],
+  [routes.memory, { items: [] }],
+  [routes.preferences, { preferences: [] }],
+])
 
-for (const language of ['zh', 'en']) {
+async function verifyLanguage(language) {
   setLanguageMode(language)
   const good = await load([], empty)
   for (const [section, path] of Object.entries(routes)) {
@@ -97,6 +104,7 @@ for (const language of ['zh', 'en']) {
     assert.equal(page(refreshed, tab).hud, baseline.hud)
   }
 }
+for (const language of ['zh', 'en']) await verifyLanguage(language)
 console.log('Brain sections distinguish failed reads from empty results.')
 
 const unavailable = await load(Object.values(routes))
@@ -118,12 +126,14 @@ for (const tab of ['you', 'skills', 'knowledge', 'learning']) {
 
 const brain = responses.get('/api/sessions').sessions.find(row => row.kind === 'brain')
 assert(brain)
-const other = new Map(empty)
-other.set('/api/sessions', { sessions: [{ ...brain, owner: 'another-owner' }] })
-other.set(routes.memory, { items: [{ owner: 'another-owner', section: 'user', key: 'identity',
-  id: 'identity', status: 'active', value: 'Other identity' }] })
-other.set(routes.preferences, { preferences: [{ preferenceId: 'style', kind: 'style',
-  statement: 'Other preference', evidence: [] }] })
+const other = immutableMap([
+  ...empty,
+  ['/api/sessions', { sessions: [{ ...brain, owner: 'another-owner' }] }],
+  [routes.memory, { items: [{ owner: 'another-owner', section: 'user', key: 'identity',
+    id: 'identity', status: 'active', value: 'Other identity' }] }],
+  [routes.preferences, { preferences: [{ preferenceId: 'style', kind: 'style',
+    statement: 'Other preference', evidence: [] }] }],
+])
 const [first, second, noMemory] = await Promise.all([
   load([routes.skills]), load([routes.preferences], other), load([routes.memory], other),
 ])
@@ -135,7 +145,7 @@ assert.match(page(noMemory, 'you').stream, /Other preference/)
 assert(!page(noMemory, 'you').stream.includes(t('brain_edit_identity')))
 assert(!page(noMemory, 'you').stream.includes('Other identity'))
 
-for (const data of [noMemory, second]) {
+async function verifyFailedWrite(data) {
   const calls = []
   let pending
   const { input, send } = controls(page(data, 'you', {
@@ -149,4 +159,5 @@ for (const data of [noMemory, second]) {
   assert.deepEqual(calls, data === noMemory ? [] : ['/desk/me/memory'])
   assert(input.value.endsWith('example') && !send.disabled)
 }
+for (const data of [noMemory, second]) await verifyFailedWrite(data)
 console.log('Retry, remote skips, separate owners and failed memory writes passed.')

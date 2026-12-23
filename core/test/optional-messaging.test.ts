@@ -27,7 +27,7 @@ function environment(t: TestContext) {
 
 test('live CLI composition has no dependency on messaging modules, account SDKs or probes', t => {
   const { stateDir, configPath } = environment(t)
-  assert.deepEqual(loadCoreMainConfig(configPath).packs.enabled, ['coding', 'research', 'github', 'voice'])
+  assert.deepEqual(loadCoreMainConfig(configPath).packs.enabled, ['coding', 'research', 'github', 'work'])
   // A fresh module graph catches eager imports that an in-process test could miss.
   const script = `
     import { registerHooks } from 'node:module'
@@ -81,7 +81,7 @@ test('init preserves explicit empty lists and legacy generated selections withou
   const warnings: string[] = []
   t.mock.method(console, 'warn', (msg: string) => warnings.push(msg))
   const paused = createSuperAgentDaemon({ ...options, config })
-  assert.deepEqual(paused.packsEnabled, ['coding', 'research', 'voice', 'github'])
+  assert.deepEqual(paused.packsEnabled, ['coding', 'research', 'voice', 'github', 'work'])
   assert.deepEqual(paused.connectors, [])
   assert.ok(warnings.some(line => line.includes('connectors.feishu') && line.includes('restart')))
   assert.equal(readFileSync(configPath, 'utf8'), before)
@@ -140,7 +140,7 @@ test('owner choices take effect before connectors are built, including configure
   const journalPath = join(stateDir, 'events.jsonl')
   writeFileSync(journalPath, '')
   const account = { tenant: 'T', accountId: 'A', journalPath, rooms: [{ id: 'R', kind: 'dm' }] }
-  const connectors = { 'im-ingress': { slack: account } }
+  const connectors = { 'im-ingress': { slack: account, dingtalk: account } }
   const start = () => createSuperAgentDaemon({ ...options, config: { ...config, packs: { enabled: [] }, connectors } })
   const toggle = async (base: string, action: string) => {
     const response = await request(base + '/api/packs/im-ingress/' + action, {
@@ -160,26 +160,31 @@ test('owner choices take effect before connectors are built, including configure
     for (const id of ['feishu', 'im-ingress']) assert.equal(available.find(pack => pack.id === id)?.enabled, false)
     await toggle(base, 'enable')
   } finally { await first.stop() }
+  const retired = createSuperAgentDaemon({ ...options, config: {
+    ...config, packs: { enabled: [] }, connectors: { 'im-ingress': { slack: account } },
+  } })
+  assert.deepEqual(retired.packsEnabled, ['im-ingress'])
+  assert.deepEqual(retired.connectors, [])
   const active = start()
   try {
     assert.deepEqual(active.packsEnabled, ['im-ingress'])
-    assert.deepEqual(active.connectors, ['im-slack'])
+    assert.deepEqual(active.connectors, ['im-dingtalk'])
     const base = await active.start()
     assert.equal(active.packRegistry()?.get('im-ingress')?.id, 'im-ingress')
     await toggle(base, 'disable')
   } finally { await active.stop() }
   const disabled = createSuperAgentDaemon({ ...options, config: {
-    ...config, packs: { enabled: ['im-ingress'], config: { 'im-ingress': { slack: { invalid: true } } } },
-    connectors: { 'im-ingress': { slack: { ...account, journalPath: undefined, live: { credentialEnv: 'MEC_IM_SLACK_MISSING' } } } },
+    ...config, packs: { enabled: ['im-ingress'], config: { 'im-ingress': { dingtalk: { invalid: true } } } },
+    connectors: { 'im-ingress': { dingtalk: { ...account, journalPath: undefined, live: { credentialEnv: 'MEC_IM_DINGTALK_MISSING' } } } },
   } })
   assert.deepEqual(disabled.packsEnabled, [])
   assert.deepEqual(disabled.connectors, [])
   const other = createSuperAgentDaemon({ ...options, config: { ...config, owner: 'bob', connectors } })
-  assert.deepEqual(other.connectors, ['im-slack'])
+  assert.deepEqual(other.connectors, ['im-dingtalk'])
   const configured = createSuperAgentDaemon({ ...options, config: { ...config, owner: 'bob',
-    packs: { enabled: ['im-ingress'], config: { 'im-ingress': { slack: account } } },
+    packs: { enabled: ['im-ingress'], config: connectors },
   } })
-  assert.deepEqual(configured.connectors, ['im-slack'])
+  assert.deepEqual(configured.connectors, ['im-dingtalk'])
 })
 
 test('pre-migration databases are untouched and unreadable choices prevent connector assembly', t => {
@@ -206,7 +211,7 @@ test('connector disable cannot be bypassed by a second pack configuration', asyn
   writeFileSync(journalPath, '')
   const account = { tenant: 'T', accountId: 'A', journalPath, rooms: [{ id: 'R', kind: 'dm' }] }
   const daemon = createSuperAgentDaemon({ ...options, config: {
-    ...config, packs: { enabled: ['im-ingress'], config: { 'im-ingress': { slack: account } } },
+    ...config, packs: { enabled: ['im-ingress'], config: { 'im-ingress': { slack: account, dingtalk: account } } },
     connectors: { 'im-ingress': { enabled: false } },
   } })
   try {

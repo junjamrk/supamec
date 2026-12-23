@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
+import { mock } from 'node:test'
 import { until } from './demo-driver.mjs'
 
 const web = new URL('../../clients/supamec-web/public/', import.meta.url)
-const nodes = new Map()
-const modals = []
-const intervals = new Set()
-const observations = []
-let now = 10000
-let prompts = 0
+class TestWindow extends EventTarget {
+  nodes = new Map()
+  modals = []
+  intervals = new Set()
+  observations = []
+  now = 10000
+  prompts = 0
+}
+globalThis.window = new TestWindow()
+const { nodes, modals, intervals, observations } = window
 
 class Element extends EventTarget {
   constructor(tag, id, classes = '') {
@@ -65,7 +70,6 @@ readNodes(html)
 const veil = $('privacy-veil')
 const reveal = $('btn-privacy-off')
 if (/<dialog[^>]*id="privacy-veil"[^>]*>[^]*?<button[^>]*id="btn-privacy-off"[^>]*autofocus/.test(html)) veil.autofocus = reveal
-globalThis.window = new EventTarget()
 globalThis.document = Object.assign(new Element('document'), {
   documentElement: new Element('html'), body: new Element('body'),
   getElementById: $, createElement: tag => new Element(tag), hasFocus: () => true,
@@ -78,9 +82,9 @@ globalThis.setInterval = callback => { intervals.add(callback); return callback 
 globalThis.clearInterval = callback => intervals.delete(callback)
 globalThis.setTimeout = (callback, ms) => { if (ms === 200) observations.push(callback) }
 const realNow = Date.now
-Date.now = () => now
-Object.defineProperty(globalThis, 'performance', { value: { now: () => now } })
-window.confirm = () => { prompts++; return true }
+Date.now = () => window.now
+Object.defineProperty(globalThis, 'performance', { value: { now: () => window.now } })
+window.confirm = () => { window.prompts++; return true }
 
 registerHooks({
   load(url, context, next) {
@@ -101,7 +105,7 @@ readNodes(privacyBtnHtml())
 bindStageChrome()
 const lock = () => $('btn-privacy').onclick()
 const tick = ms => {
-  now += ms
+  window.now += ms
   for (const fn of intervals) fn()
 }
 function key(key, mods = {}) {
@@ -110,13 +114,13 @@ function key(key, mods = {}) {
   return event.defaultPrevented
 }
 const paletteHidden = () => $('modal-palette').classList.contains('hidden')
-let commits = 0
-showUndo('Private', () => commits++)
+const commit = mock.fn()
+showUndo('Private', commit)
 tick(1500)
 lock()
 key('k', { metaKey: true })
 tick(6000)
-const locked = { top: modals.at(-1)?.id ?? null, paletteHidden: paletteHidden(), commits }
+const locked = { top: modals.at(-1)?.id ?? null, paletteHidden: paletteHidden(), commits: commit.mock.callCount() }
 console.log(JSON.stringify(locked))
 assert.deepEqual(locked, { top: 'privacy-veil', paletteHidden: true, commits: 0 })
 assert.equal(ui.privacy, true)
@@ -133,21 +137,21 @@ assert.equal($('undo-bar').style.width, '70%')
 reveal.onclick()
 assert.equal(ui.privacy, false)
 tick(3499)
-assert.equal(commits, 0)
+assert.equal(commit.mock.callCount(), 0)
 tick(1)
-assert.equal(commits, 1)
+assert.equal(commit.mock.callCount(), 1)
 await Promise.resolve()
 assert.equal(ui.undoAction, null)
-let cancels = 0
+const cancel = mock.fn()
 lock()
-showUndo('Later', () => commits++, () => cancels++)
-now += 9000
+showUndo('Later', commit, cancel)
+window.now += 9000
 reveal.onclick()
 tick(100)
 assert.equal($('undo-bar').style.width, '98%')
 $('undo-btn').onclick()
 tick(5000)
-assert.deepEqual([commits, cancels], [1, 1])
+assert.deepEqual([commit.mock.callCount(), cancel.mock.callCount()], [1, 1])
 Date.now = realNow
 key('k', { metaKey: true })
 assert.equal(paletteHidden(), false)
@@ -192,7 +196,7 @@ const late = settingsModal('Later', '')
 // Red lines are confirmed in a dialog (delivery-review.js), and only when there are some (data/outbound.js).
 const redLines = deskApi.confirmRedLines([{ reason: 'Money' }], { recipient: 'Later', text: '' })
 await Promise.resolve()
-assert.equal(prompts, 0)
+assert.equal(window.prompts, 0)
 assert.equal(modals.at(-1), veil)
 assert(draft.open)
 key('Escape')
@@ -201,7 +205,7 @@ reveal.onclick()
 lock()
 await Promise.resolve()
 assert.equal(modals.at(-1), veil)
-assert.equal(prompts, 0)
+assert.equal(window.prompts, 0)
 reveal.onclick()
 await until(() => late.open, 'deferred dialog')
 const review = modals.at(-1)
@@ -209,7 +213,7 @@ assert.notEqual(review, late)
 review.querySelector('[data-ack]').checked = true
 review.querySelector('form').dispatchEvent(new Event('submit', { cancelable: true }))
 assert.equal(await redLines, true)
-assert.equal(prompts, 0)
+assert.equal(window.prompts, 0)
 late.close()
 assert.deepEqual(decisions, [])
 draft.close()
@@ -217,8 +221,7 @@ assert.deepEqual(decisions, ['reject'])
 assert.equal(modals.length, 0)
 
 const docs = workspace.documents.open(session)
-let drops = 0
-docs.upload = () => { drops++ }
+docs.upload = mock.fn()
 function drop() {
   const dataTransfer = { types: ['Files'], items: [], files: [{ name: 'local.txt' }] }
   const event = Object.assign(new Event('drop', { cancelable: true }), { dataTransfer })
@@ -227,10 +230,10 @@ function drop() {
 }
 window.dispatchEvent(new Event('blur'))
 drop()
-assert.equal(drops, 0)
+assert.equal(docs.upload.mock.callCount(), 0)
 reveal.onclick()
 drop()
-assert.equal(drops, 1)
+assert.equal(docs.upload.mock.callCount(), 1)
 docs.box.close()
 
 const pulses = []
@@ -243,8 +246,7 @@ required.forEach((part, i) => {
   part.contains = el => el === part
   part.getBoundingClientRect = () => ({ height: 20, width: 64, x: 0, y: i * 20 })
 })
-let covered
-document.elementFromPoint = (_, y) => Math.floor(y / 20) === covered ? null : required[Math.floor(y / 20)]
+document.elementFromPoint = (_, y) => Math.floor(y / 20) === document.covered ? null : required[Math.floor(y / 20)]
 const undo = { remainingMs: 60000, visibleMs: 0, phase: 'waiting' }
 const delivery = { id: 'draft', version: 1, messageId: 'inbound', level: 'auto_undo',
   channel: 'needs', redLines: [], state: 'draft', undo }
@@ -252,12 +254,14 @@ bindVisibleCard({ ui, state, apiPost: async (_, body) => {
   pulses.push(body.continuousMs)
   return delivery
 } }, root, { ...session, delivery, undo })
-async function observe(ms) {
-  await new Promise(resolve => setImmediate(resolve))
-  now += ms
-  observations.shift()()
+async function observe(ms, count = 1) {
+  for (let i = 0; i < count; i++) {
+    await new Promise(resolve => setImmediate(resolve))
+    window.now += ms
+    observations.shift()()
+  }
 }
-for (let i = 0; i < 3; i++) await observe(600)
+await observe(600, 3)
 assert.deepEqual(pulses, [0, 1800])
 lock()
 await observe(200)
@@ -271,11 +275,11 @@ reveal.onclick()
 await observe(200)
 assert.deepEqual(pulses, [0, 1800, 0, 0])
 for (const index of [0, 1, 2]) {
-  covered = index
+  document.covered = index
   const count = pulses.length
-  for (let i = 0; i < 4; i++) await observe(600)
+  await observe(600, 4)
   assert.equal(pulses.length, count)
-  covered = undefined
+  document.covered = undefined
   await observe(200)
   assert.equal(pulses.length, count + 1)
   assert.equal(pulses.at(-1), 0)

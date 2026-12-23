@@ -114,8 +114,9 @@ export function createCoordinationTools(
     replay: 'unsafe',
     execute(input, ctx) {
       const forSessionId =
-        ctx.isAgentTurn === true && input.waitFor === 'board_message'
-          ? requireBoundSessionId(ctx, 'wait')
+        ctx.isAgentTurn === true
+          // An agent reads with its own clearance, never with that of a session it names.
+          ? (input.waitFor === 'board_message' ? requireBoundSessionId(ctx, 'wait') : ctx.sessionId)
           : (input.forSessionId ?? ctx.sessionId)
       return engine.wait({
         runId: ctx.runId,

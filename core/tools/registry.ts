@@ -168,10 +168,14 @@ export interface ToolExecutionContext {
     pageSha?: string
     commitSha?: string
   }) => void
+  readonly getTurnTaint?: ChiefToolContext['getTurnTaint']
   readonly onTaintObserved?: (sensitivity: SensitivityLevel, tags?: readonly string[]) => void
+  readonly citedEventRefs?: ChiefToolContext['citedEventRefs']
   readonly onCitation?: (ref: string) => void
   readonly onDraftCreated?: (idempotencyKey: string) => void
   readonly previousResult?: unknown
+  /** Aborts when the caller stops waiting for this tool call. */
+  readonly signal?: AbortSignal
   readonly connector?: string
   readonly category?: string
   readonly site?: string
@@ -235,11 +239,14 @@ const SANDBOX_REQUIREMENT_RANK: Readonly<Record<ToolSandboxRequirement, number>>
   microvm: 3,
 }
 
-const HELPER_STRIPPED_TOOLS = immutableSet<string>([
+export const HELPER_STRIPPED_TOOLS = immutableSet<string>([
+  'invoke_subagent', 'send_message', 'list_agent_specs', 'run_workflow',
   'define_agent',
   'spawn',
   'harness_spawn',
   'handoff_to_agent',
+  // Its resume and steer actions start an existing assistant, which is dispatching by another name.
+  'harness_control',
 ])
 
 const DESTRUCTIVE_ORCHESTRATION_RE = /\b(kill|delete|abort|stop_run|destroy)\b/i
@@ -765,6 +772,7 @@ export class UnifiedToolPlane extends ToolRegistry {
           ...(chiefCtx as unknown as Record<string, unknown>),
           runId: chiefCtx.runId ?? 'mcp', owner: chiefCtx.owner, sessionId: chiefCtx.sessionId, origin: chiefCtx.origin,
           maxSensitivity: chiefCtx.maxSensitivity, taintTags: chiefCtx.getTurnTaint?.().taintTags, policyGate: chiefCtx.policyGate,
+          signal: chiefCtx.signal,
           hookBus: chiefCtx.hookBus, memoryRouter: chiefCtx.memoryRouter, dualBrain: chiefCtx.dualBrain, outboundGate: chiefCtx.outboundGate,
           skillLoader: chiefCtx.skillLoader, store: chiefCtx.store, clock: chiefCtx.clock, caps: chiefCtx.caps, ledger: chiefCtx.ledger,
           streamSensitivity: chiefCtx.streamSensitivity, entitySensitivity: chiefCtx.entitySensitivity, excludedStreams: chiefCtx.excludedStreams,

@@ -13,10 +13,13 @@ import {
   updateHarnessTask, verifyHarnessTask, type HarnessEventFrame,
 } from './harness.contract.ts'
 import type { DiffService } from '../../harness/diff-service.ts'
+import { isExternalCliRuntime } from '../../harness/schema.ts'
 import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMode } from '../../harness/schema.ts'
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
 import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
+import { canReadSessionText, delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
+import { canDelegate } from '../../sessions/dispatch.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
   ApiError,
@@ -24,6 +27,7 @@ import {
   headerValue,
   readJson,
   readJsonOptional,
+  requestActor,
   resolveRequestProvenance,
   respond,
   type ApiRouteContext,
@@ -283,12 +287,20 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
       return true
     }
+    const reader = requestActor(deps, auth)
+    // Events of a private session often carry no tag of their own, so the session they came from decides.
+    const readable = (ev: { sessionId?: string | null }) => {
+      if (auth.isOwnerToken) return true
+      if (isL4Record(ev)) return false
+      const source = ev.sessionId ? deps.harness?.store.getSession(ev.sessionId) : null
+      return !source || canReadSessionText(reader, source)
+    }
     const rawLastId = headerValue(req.headers['last-event-id']) ?? url.searchParams.get('afterSeq')
     const parsedAfterSeq = rawLastId !== undefined ? Number(rawLastId) : 0
     const afterSeq = Number.isFinite(parsedAfterSeq) && parsedAfterSeq > 0 ? Math.floor(parsedAfterSeq) : 0
     if (url.searchParams.get('format') === 'json') {
       const allEvents = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 500 })
-      const events = auth.isOwnerToken ? allEvents : allEvents.filter(ev => !isL4Record(ev))
+      const events = allEvents.filter(readable)
       reply(res, streamHarnessRunEvents, { events })
       return true
     }
@@ -298,7 +310,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     let lastSentSeq = afterSeq
     const backlog = deps.harness.store.listEvents(run.runId, { afterSeq, limit: 1000 })
     for (const ev of backlog) {
-      if (!auth.isOwnerToken && isL4Record(ev)) continue
+      if (!readable(ev)) continue
       lastSentSeq = Math.max(lastSentSeq, ev.seq)
       sendRecorded(ev)
     }
@@ -308,7 +320,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     }
     const unsubscribe = deps.harness.subscribeEvents((ev) => {
       if (ev.runId !== run.runId || ev.seq <= lastSentSeq) return
-      if (!auth.isOwnerToken && isL4Record(ev)) return
+      if (!readable(ev)) return
       lastSentSeq = ev.seq
       if (!res.writableEnded) {
         sendRecorded(ev)
@@ -316,13 +328,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     })
     const unsubscribeSse = deps.harness.subscribeSseEvents((sseEv) => {
       if (sseEv.runId !== run.runId) return
-      if (!auth.isOwnerToken) {
-        if (isL4Record(sseEv)) return
-        if (sseEv.sessionId) {
-          const sess = deps.harness?.store.getSession(sseEv.sessionId)
-          if (sess && isL4Record(sess)) return
-        }
-      }
+      if (!readable(sseEv)) return
       if (!res.writableEnded) {
         send({ type: sseEv.event, data: sseEv }, !sseEv.ephemeral && typeof sseEv.seq === 'number' ? sseEv.seq : undefined)
       }
@@ -435,6 +441,27 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     }
     const parsed = harnessAddAgentRequest.safeParse(await readJson(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid add-agent payload')
+    if (!auth.isOwnerToken) {
+      const caller = deps.harness.store.getSession(auth.sessionClaims!.sessionId)
+      if (!caller || caller.runId !== run.runId || !canDelegate(deps, owner, caller) ||
+          !deps.harness.resolveSessionAllowedTools(caller, ['spawn']).has('spawn')) {
+        throw new ApiError(403, 'Foreground session with spawn permission required')
+      }
+      // A connected program picks from the roster here too, so this route is not a way around it.
+      const refusal = isExternalCliRuntime(caller.runtimeId)
+        ? refuseDispatch(deps.harness.store, owner, delegationActor(caller), {
+            action: 'spawn',
+            specId: parsed.data.spec_id ?? parsed.data.specId,
+            bindingOverrides: {
+              runtimeId: parsed.data.runtime_id ?? parsed.data.runtimeId,
+              model: parsed.data.model,
+              cwd: parsed.data.cwd,
+              sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier,
+            },
+          })
+        : null
+      if (refusal) { respond(res, 403, { error: refusal.reason, code: 'tool_not_allowed' }); return true }
+    }
     const spawned = await deps.harness.spawn({
       runId: run.runId,
       ...(auth.isOwnerToken ? {} : { parentSessionId: auth.sessionClaims!.sessionId }),
@@ -474,11 +501,14 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       return true
     }
     const runIdFilter = url.searchParams.get('runId')?.trim() || url.searchParams.get('run_id')?.trim() || undefined
+    const approvalActor = requestActor(deps, auth)
     const pending = deps.harness.listPendingApprovals(runIdFilter).filter((item) => {
       const run = deps.harness?.store.getRun(item.runId)
       if (!run || run.owner !== owner) return false
       if (!auth.isOwnerToken && auth.sessionClaims?.runId !== item.runId) return false
-      return true
+      // A pending call carries the arguments the private assistant wrote, so it needs the same check.
+      const subject = deps.harness?.store.getSession(item.sessionId)
+      return !subject || canReadSessionText(approvalActor, subject)
     })
     reply(res, listHarnessApprovals, { approvals: pending })
     return true

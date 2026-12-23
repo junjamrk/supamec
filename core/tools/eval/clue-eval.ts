@@ -176,7 +176,7 @@ export function replayLog(dbPath: string, owner: string) {
   }
 }
 
-if (import.meta.main) {
+function runEvaluation() {
   const { values } = parseArgs({ options: {
     db: { type: 'string' }, owner: { type: 'string', default: 'owner' },
     seed: { type: 'string', default: '7' }, clues: { type: 'string', default: '60' },
@@ -200,3 +200,5 @@ if (import.meta.main) {
     console.log(JSON.stringify({ messages: world.messages.length, ...score, relationPrecision, hubs: full.hubs, f1DropWithout: ablation }, null, 2))
   }
 }
+
+if (import.meta.main) runEvaluation()

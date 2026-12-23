@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 import { VirtualClock } from '../clock.ts'
 import {
   HarnessEngine,
@@ -377,7 +378,7 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
     assert.deepEqual(outA, { strategy: 'plan_a', inheritedFactFound: true, sawPostForkMutation: false })
     assert.deepEqual(outB, { strategy: 'plan_b', inheritedFactFound: true, sawPostForkMutation: false })
 
-    // Verify fork-aware lcm_grep & lcm_expand find pre-fork parent facts without seeing post-fork mutations
+    // Fork search sees the prefix. Only the owning session can expand the parent node.
     const lcmTools = createLcmTools(store.harness)
     const grepTool = lcmTools.find((tl) => tl.name === 'lcm_grep')!
     const expandTool = lcmTools.find((tl) => tl.name === 'lcm_expand')!
@@ -395,10 +396,15 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
     assert.equal(postForkGrep.summaryMatches.length, 0)
     assert.equal(postForkGrep.transcriptMatches.length, 0)
 
-    const expanded = expandTool.execute({ nodeId: compactedNode!.nodeId }, branchA.sessionId) as {
+    assert.throws(() => expandTool.execute({ nodeId: compactedNode.nodeId }, branchA.sessionId), /Summary node not found/)
+    assert.throws(() => expandTool.execute({
+      sessionId: parent.sessionId, startSeq: 1, endSeq: 12,
+    }, branchA.sessionId), /LCM access requires the current session/)
+    const expanded = expandTool.execute({ nodeId: compactedNode.nodeId }, parent.sessionId) as {
       transcript: Array<{ content: string }>
     }
     assert.ok(expanded.transcript.some((m) => m.content.includes('ANCHOR_EARLY_FACT_771')))
+    assert.equal(expanded.transcript.some(m => m.content.includes('POST_FORK_MUTATION_999')), false)
     assert.ok(run.runId)
   })
 
@@ -471,6 +477,7 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
     let proposeCalls = 0
     let composeCalls = 0
     let probeCalls = 0
+    const mountedDrafts: string[] = []
 
     const harness2Model: ChatModelPort & { firstParty?: boolean } = {
       model: 'internal/harness2-dream-model',
@@ -540,6 +547,8 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
 
         // Baseline or Probe execution turn
         probeCalls += 1
+        const candidate = /<active_skill_candidate>\n([\s\S]+)\n<\/active_skill_candidate>/u.exec(req.instructions)?.[1]
+        if (candidate) mountedDrafts.push(candidate)
         const userMsg = req.messages.map((m) => (m.role === 'user' ? m.content : '')).join('\n')
         const citeMatch = /work:ops\/rollout-\d+/u.exec(userMsg)?.[0] ?? 'work:ops/rollout-1'
 
@@ -611,7 +620,8 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
       'Behavioral contrast matrix must flag Probe 3 regression',
     )
 
-    // 3b. End-to-end Nightly Dream (L2_nightly) rescues the struggling cluster via Harness² as a SQL draft
+    // 3b. End-to-end Nightly Dream (L2_nightly) replays the composed candidate without queuing a proposal.
+    mountedDrafts.length = 0
     const evo = new EvolutionService({
       db: store.rawDb,
       owner: OWNER,
@@ -642,6 +652,16 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
     assert.ok(composeCalls >= 2, 'Nightly Dream must execute HARNESS2_COMPOSE')
     assert.ok(probeCalls >= 8)
 
+    const composed = mountedDrafts.find(md => md.includes('MARKER_GUARDRAIL_PROBE_1') && md.includes('MARKER_ROUTING_PROBE_2'))
+    assert.ok(composed)
+    assert.match(composed, /source_runs: 3/)
+    assert.ok(!composed.includes('TRIGGER_HALLUCINATED_SEND'))
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+
+    const nowMs = clock.now().getTime() + 15_000
+    const { preview } = await previewSkillDraft(store, 'audit-canary-rollout', nowMs)
+    assert.equal(preview[0]?.runCount, 3)
+    insertLegacySkillDraft(store, OWNER, preview[0], composed, nowMs)
     const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:audit-canary-rollout' })
     assert.equal(draft?.status, 'open')
     assert.equal(draft.payload.state, 'proposed')

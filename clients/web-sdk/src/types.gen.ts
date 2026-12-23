@@ -1417,6 +1417,7 @@ export type DispatchSessionBody = {
   prompt: string
   requestId?: string
   assistantId?: string
+  background?: boolean
 }
 
 export type DispatchSessionResponse = {
@@ -3327,6 +3328,7 @@ export type ListModelUsageResponse = {
     input: number
     output: number
     cached: number
+    cacheHitRatio: number | null
     seq: number
     id: string
     at: number
@@ -5882,6 +5884,9 @@ export type StreamHarnessRunEventsEvent = {
   data: HarnessEvent
 } | {
   type: "budget.sliced"
+  data: HarnessEvent
+} | {
+  type: "chief.helper_choice"
   data: HarnessEvent
 } | {
   type: "lcm.compacted"

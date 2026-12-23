@@ -195,6 +195,7 @@ export interface RoutineCapability {
 }
 
 export interface PeopleCapability {
+  readonly archivePlatforms?: ReadonlyMap<string, string>
   readonly createPeopleDirectory: (host: PeopleHost) => PeopleDirectory
 }
 

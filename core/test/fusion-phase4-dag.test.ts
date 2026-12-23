@@ -598,21 +598,24 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
     assert.equal(okVerify.updated, true)
     assert.equal(hasIndependentVerificationReceipt(store.harness, run.runId), true)
 
-    const { run: slowRun } = harness.startRun({
+    const { run: slowRun, rootSession: slowRoot } = harness.startRun({
       owner: OWNER,
       title: 'Slow Tail Run',
       rootSession: { runtimeId: 'internal', cwd: dir, sandboxTier: 'seatbelt_ro' },
     })
     const slowTask = harness.createTask({ runId: slowRun.runId, title: 'Query calendar' })
-    const slowClaim = harness.claimTask({ runId: slowRun.runId, taskId: slowTask.taskId, sessionId: ver2.sessionId }).task!
-    harness.updateTask({
-      runId: slowRun.runId,
-      taskId: slowTask.taskId,
-      sessionId: ver2.sessionId,
-      expectedVersion: slowClaim.version,
+    const slowTarget = { runId: slowRun.runId, taskId: slowTask.taskId }
+    assert.deepEqual(harness.claimTask({ ...slowTarget, sessionId: ver2.sessionId }),
+      { claimed: false, task: null, reason: 'task_not_found' })
+    const assignment = { ...slowTarget, sessionId: slowRoot!.sessionId }
+    const slowClaim = harness.claimTask(assignment)
+    assert.equal(slowClaim.claimed, true)
+    assert.equal(harness.updateTask({
+      ...assignment,
+      expectedVersion: slowClaim.task!.version,
       status: 'done',
       resultSummary: 'Partial results [慢源超时已收敛: calendar]',
-    })
+    }).updated, true)
 
     const mockLedger = {
       readDesk: () => ({

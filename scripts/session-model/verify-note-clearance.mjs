@@ -85,7 +85,7 @@ function brainFor(store) {
 }
 
 // 2. The Chief: a routine turn reads the private brain and tries to keep it as a note; later turns are inbound or on a third-party model.
-{
+async function verifyChiefClearance() {
   const store = new Store(':memory:')
   const router = brainFor(store)
   const brain = router.dualBrain
@@ -127,7 +127,8 @@ function brainFor(store) {
 
   let seen = ''
   script = request => {
-    seen = /PRIVATE_CANARY_\d+ lives on [A-Za-z]+ Street/u.exec(request.instructions)?.[0] ?? ''
+    assert(!request.instructions.includes('PRIVATE_CANARY_7731'))
+    seen = /PRIVATE_CANARY_\d+ lives on [A-Za-z]+ Street/u.exec(request.messages.at(-1).content)?.[0] ?? ''
     return { name: 'manage_memory', args: { action: 'write', section: 'memory', key: 'marigold', value: 'marigold ' + seen } }
   }
   await chief.ask({ question: 'marigold digest' }, { ...base, harness, origin: 'system_observation' })
@@ -137,6 +138,7 @@ function brainFor(store) {
 
   await chief.ask({ question: 'marigold status?' }, { ...base, harness, origin: 'im_inferred', maxSensitivity: 'normal' })
   assert(!sent().instructions.includes('PRIVATE_CANARY_7731'))
+  assert(!JSON.stringify(sent().messages).includes('PRIVATE_CANARY_7731'))
   model.firstPartyNow = false
   await chief.ask({ question: 'marigold status?' }, { ...base, harness, origin: 'owner_local' }).catch(() => {})
   assert(!JSON.stringify(sent()).includes('PRIVATE_CANARY_7731'))
@@ -147,7 +149,10 @@ function brainFor(store) {
   await chief.ask({ question: 'marigold tone' }, { ...base, harness, origin: 'im_inferred', maxSensitivity: 'normal' })
   assert.match(toolResult(), /"mode":\s*"assistant_note"/u)
   await chief.ask({ question: 'marigold tone?' }, { ...base, harness, origin: 'im_inferred', maxSensitivity: 'normal' })
-  assert(sent().instructions.includes('CHIEF_NOTE'))
+  assert(!sent().instructions.includes('CHIEF_NOTE'))
+  assert(sent().messages.at(-1).content.includes('CHIEF_NOTE'))
   assert.equal(store.rawDb.prepare('SELECT COUNT(*) n FROM review_learnings').get().n, 0)
   console.log('PASS an inbound Chief turn at normal still keeps a plain note that its next turn reads, and nothing waits on the owner')
 }
+
+await verifyChiefClearance()

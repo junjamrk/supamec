@@ -1,11 +1,12 @@
+import { immutableSet } from '../sdk/collections.ts'
 import { segmentForCjkFts } from './cjk-fts.ts'
 import { LOCAL_BILINGUAL_SYNONYMS } from './memory/signals.ts'
 import type { DocumentExcerpt } from './scoped-documents.ts'
 
-const filler = new Set(['多少', '什么', '在哪', '哪里', '如何', '几个', '哪天', '是谁', '请问',
+const filler = immutableSet(['多少', '什么', '在哪', '哪里', '如何', '几个', '哪天', '是谁', '请问',
   '时间是', 'when', 'what', 'which', 'does', 'the', 'who', 'how', 'many', 'from', 'where', 'for', 'is', 'are'])
 
-function tokens(source: string) {
+export function documentTerms(source: string) {
   const parts = segmentForCjkFts(source.toLowerCase(), { forQuery: true }).split(/\s+/u)
   return new Set(parts.filter(t => t.length >= 2 && !filler.has(t)))
 }
@@ -15,23 +16,23 @@ function matchesPhrase(words: ReadonlySet<string>, phrase: ReadonlySet<string>) 
 }
 
 function translations(words: ReadonlySet<string>) {
-  const matches = (phrase: string) => matchesPhrase(words, tokens(phrase))
+  const matches = (phrase: string) => matchesPhrase(words, documentTerms(phrase))
   return LOCAL_BILINGUAL_SYNONYMS.flatMap(([left, right]) => {
     if (left.some(matches)) return right
     if (right.some(matches)) return left
     return []
-  }).map(tokens)
+  }).map(documentTerms)
 }
 
 /** Extractive fallback: each answer is a substring of the first cited passage. */
 export function answerFromDocuments(query: string, passages: readonly (DocumentExcerpt & { vectorMatch?: boolean })[]) {
-  const words = tokens(query)
+  const words = documentTerms(query)
   const terms = [...words]
   const synonyms = passages.some(p => p.vectorMatch) ? translations(words) : []
   const answers = passages.flatMap(({ vectorMatch, ...passage }, order) => {
     const lines = passage.text.split(/\n+|(?<=[。！？])|(?<=[.!?])\s+/u)
     const candidates = lines.map((line, idx) => {
-      const lineWords = tokens(line)
+      const lineWords = documentTerms(line)
       const direct = terms.filter(term => lineWords.has(term)).length
       const count = direct || (vectorMatch && synonyms.some(t => matchesPhrase(lineWords, t)) ? 0.5 : 0)
       const sentence = line.trim().replace(/^#{1,6}\s+/u, '')

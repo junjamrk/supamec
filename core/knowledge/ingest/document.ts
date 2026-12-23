@@ -1,3 +1,4 @@
+import { immutableSet } from '../../sdk/collections.ts'
 import { chunkText, shortTitle, type DocumentChunk } from './chunks.ts'
 import { htmlText } from './markup.ts'
 import { officeText } from './office.ts'
@@ -17,7 +18,7 @@ export interface ConvertedDocument {
   chunks: DocumentChunk[]
 }
 
-const ignored = new Set(['node_modules', '__pycache__', 'dist', 'target', 'coverage', 'vendor'])
+const ignored = immutableSet(['node_modules', '__pycache__', 'dist', 'target', 'coverage', 'vendor'])
 const credentials = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|netrc|kubeconfig|client[_-]?secret|api[_-]?keys?|credentials?|secrets?|passwords?|tokens?|service[-_]?account|private[-_]?key)(?:[._-]|$)/iu
 const keys = /\.(?:env|key|pem|p12|pfx|ppk|kdbx?|jks|keychain|keystore|gpg|asc|crt|der)(?:\.|$)/iu
 const binaryFile = /\.(?:svg|bin|exe|dylib|dll|so|class|o|wasm|pyc|jar|apk|dmg|gz|xz|bz2|zst|tgz|tar|zip|rar|7z|pdf|doc|ppt|xls|docm|pptm|xlsm|rtf|sqlite3?|db|png|jpe?g|gif|webp|avif|heic|ico|bmp|tiff?|mp[34]|mov|wav|webm|woff2?|ttf|otf)$/iu

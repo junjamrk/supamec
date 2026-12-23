@@ -27,6 +27,7 @@ import {
 import { LcmContextManager } from './lcm.ts'
 import { executeForkSessionOnSpawner } from './lcm-fork.ts'
 import { MailboxRouter } from './mailbox.ts'
+import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
 import {
   extractCanonicalRuntimeId,
@@ -289,6 +290,10 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.runner.resumeSession(sessionId, opts)
   }
 
+  requestMcpApproval(input: Parameters<typeof waitForMcpApproval>[2], signal: AbortSignal) {
+    return waitForMcpApproval(this.core, this.mailbox, input, signal)
+  }
+
   resolvePendingApproval(
     sessionId: string,
     opts: { approved: boolean; approvalId?: string; reason?: string; resumeAfterApprove?: boolean },
@@ -302,6 +307,18 @@ export class HarnessFacade implements HarnessEngineLike {
 
   waitForSessionIdle(sessionId: string, timeoutMs = 30_000): Promise<boolean> {
     return this.runner.waitForSessionIdle(sessionId, timeoutMs)
+  }
+
+  waitForInlineResult(sessionId: string, timeoutMs: number): Promise<void> {
+    return this.mailbox.waitForInlineResult(sessionId, timeoutMs)
+  }
+
+  markWorkflowStep(sessionId: string): void {
+    this.mailbox.markWorkflowStep(sessionId)
+  }
+
+  openWorkflow(callerId: string): () => void {
+    return this.mailbox.openWorkflow(callerId)
   }
 
   isSessionActivelyExecuting(sessionId: string): boolean {

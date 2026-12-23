@@ -29,13 +29,12 @@ const functions = ['esc', 'fmtTime', 'applyStaticLocaleDom', 'computeCanvasLayou
   'sendingEnabled', 'approvalControl', 'cancelChangedApproval', 'getDraftPlainText', 'openObservationDrawer', 'openMessageDrawer',
   'openDecisionDrawer', 'openRuleModal', 'runRuleDryRun', 'renderRuleModal', 'openRulesManager']
 const code = functions.map(name => app.match(new RegExp('^(?:async )?function ' + name + '\\([\\s\\S]*?^}', 'm'))[0]).join('\n')
-const nodes = new Map()
-function $(id) {
-  if (!nodes.has(id)) nodes.set(id, { setAttribute() {}, classList: { remove() {} }, querySelectorAll: () => [] })
-  return nodes.get(id)
-}
-
 await withDemo([], async ({ api }) => {
+  const nodes = new Map()
+  function $(id) {
+    if (!nodes.has(id)) nodes.set(id, { setAttribute() {}, classList: { remove() {} }, querySelectorAll: () => [] })
+    return nodes.get(id)
+  }
   const ledger = await api('ledger')
   const raw = { ledger, sessions: indexSessions([]), harness: { runs: [] }, knowledge: {}, fetchedAt: Date.now(),
     notifications: [], rules: [], clues: [], briefings: [] }

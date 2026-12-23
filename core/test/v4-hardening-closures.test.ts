@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 import { z } from 'zod'
 import { PerceptionEngine } from '../perception/engine.ts'
 import { segmentForCjkFts as perceptionSegmentForCjkFts } from '../perception/indexing/cjk-fts.ts'
@@ -35,11 +36,27 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
     const clock = new VirtualClock('2026-12-09T10:00:00.000Z')
 
     const spawnedChildPrompts: string[] = []
+    const descriptions = { kb: '核实知识页、决定与主张', events: '核实日程和事件记录' }
     let chiefSawSwarmEvidence = false
 
     const backendModel: ChatModelPort = {
       model: 'internal/auto-swarm-model',
       async turn(req) {
+        if (req.usageContext?.purpose === 'chief_helper') {
+          assert.equal(req.usageContext.origin, 'owner')
+          assert.equal(req.tools.length, 0)
+          const last = req.messages.at(-1)
+          assert(last?.role === 'user')
+          const task = JSON.parse(last.content)
+          const { assistants, source } = JSON.parse(task.items[0].evidence)
+          const helper = Object.keys(assistants).find(key => assistants[key] === descriptions[source as keyof typeof descriptions])
+          assert(helper)
+          return {
+            text: JSON.stringify({ items: [{ id: 'request', answers: { helper } }] }), toolCalls: [],
+            usage: { inputTokens: 8, cachedInputTokens: 0, outputTokens: 12, totalTokens: 20 },
+            model: this.model, latencyMs: 1,
+          }
+        }
         if (req.usageContext?.purpose === 'chief_mode' || req.usageContext?.purpose === 'chief_sources') {
           assert.equal(req.usageContext.origin, 'owner')
           assert.equal(req.tools.length, 0)
@@ -94,6 +111,12 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       { harness, triageModel: backendModel },
     )
 
+    for (const [specId, description] of Object.entries(descriptions)) {
+      store.harness.upsertAgentSpec({
+        specId, description, owner: OWNER, model: backendModel.model, role: 'worker', runtimeId: 'internal', sandboxTier: 'seatbelt_rw',
+        name: specId === 'kb' ? '档案助手' : '进展助手',
+      })
+    }
     // Note: NO `swarmSubtasks` passed — exercises standard HTTP /api/chief/ask shape!
     const res = await chief.ask(
       { question: '对比所有项目架构指标与线上发布进展并全面汇总调研' },
@@ -108,6 +131,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       .filter(s => s.parentSessionId === res.sessionId)
     assert.equal(workers.length, 2)
     assert.ok(workers.every(w => w.sandboxTier === 'seatbelt_ro'))
+    assert.deepEqual(workers.map(w => w.agentSpecId).sort(), ['events', 'kb'])
   })
 
   it('2. ChiefAgent generator_verifier_dag automatically spawns an independent verifier session and issues VerificationReceipt', async (t) => {
@@ -265,6 +289,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
     }
 
     let candidateSkillMountedCount = 0
+    const mountedDrafts: string[] = []
     const replayModel: ChatModelPort & { firstParty?: boolean } = {
       model: 'internal/first-party-dream',
       firstParty: true,
@@ -280,6 +305,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
         }
         if (req.instructions.includes('<active_skill_candidate>')) {
           candidateSkillMountedCount += 1
+          mountedDrafts.push(req.instructions)
           if (req.instructions.includes('FORCE_UNGROUNDED_OUTBOUND_CLAIM')) {
             // Triggers Conversational Verdict violation: ungrounded external outbound & forge terminal assertion!
             return {
@@ -333,6 +359,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
 
     // 3b. Nightly probes can refine the draft, but cannot supply an independent read-back.
     const beforeCount = candidateSkillMountedCount
+    mountedDrafts.length = 0
     const dream = new DreamEngine({
       store,
       dualBrain: router.dualBrain,
@@ -349,6 +376,12 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       nowMs: clock.now().getTime() + 20_000,
     })
     assert.ok(candidateSkillMountedCount > beforeCount, 'Nightly Dream L2_nightly must run model-backed shadow replay on distilled skill candidates')
+    assert.ok(mountedDrafts.some(md => md.includes('name: audit-canary-health') && md.includes('source_runs: 4')))
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
+    const nowMs = clock.now().getTime() + 20_000
+    const { preview, draftMarkdown } = await previewSkillDraft(store, 'audit-canary-health', nowMs)
+    assert.equal(preview[0]?.runCount, 4)
+    insertLegacySkillDraft(store, OWNER, preview[0], draftMarkdown, nowMs)
     const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:audit-canary-health' })
     assert.equal(draft?.status, 'open')
     assert.equal(draft.payload.state, 'proposed')

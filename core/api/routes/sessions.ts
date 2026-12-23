@@ -1,6 +1,7 @@
 import { chiefMessages } from '../../sessions/chief-messages.ts'
 import { handleBrain } from './brain.ts'
 import { ownerResults } from '../../reading/brief.ts'
+import { missedReplySuggestion } from '../../sessions/missed-replies.ts'
 import { handleSessionDeliveries } from './session-deliveries.ts'
 import { deliveryView } from '../../sessions/delivery.ts'
 import { replyContext } from '../../sessions/reply-context.ts'
@@ -10,6 +11,7 @@ import { reply } from '../contract.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
 import { dispatchSession, getSession, listSessions, patchSession } from './sessions.contract.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
+import { hasHelperBinding } from '../../harness/helper-spec.ts'
 import { dispatchTree } from '../../sessions/dispatch.ts'
 import { SessionPreferences } from '../../sessions/state.ts'
 import { sessionMessages } from '../../sessions/streams.ts'
@@ -39,8 +41,16 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
     const directory = await sessionDirectory(deps, owner)
     const entry = directory.get(id)
     if (!entry || entry.seed.kind !== 'worktree') throw new ApiError(404, 'Worktree unavailable')
+    if (parsed.data.background && !parsed.data.assistantId) throw new ApiError(400, 'Choose a background assistant')
     const assistant = parsed.data.assistantId ?? entry.record.foregroundSpecId
     if (!assistant || !directory.hasAssistant(assistant)) throw new ApiError(400, 'Select an enabled assistant')
+    if (parsed.data.background) {
+      if (assistant === entry.record.foregroundSpecId) throw new ApiError(409, 'Assistant is now in the foreground')
+      const spec = deps.harness.store.getAgentSpec(assistant)
+      if (!spec || !hasHelperBinding(spec) || !deps.harness.canLaunchRuntime(spec.runtimeId)) {
+        throw new ApiError(400, 'Select an assistant with a configured program and model')
+      }
+    }
     const result = await dispatchTree(deps.harness, entry.record, entry.seed, assistant, parsed.data)
     if (!result) throw new ApiError(409, 'No active foreground assistant on this worktree')
     reply(res, dispatchSession, result)
@@ -67,7 +77,8 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
         waitingOnMe: person.waitingOnMe, waitingOnThem: person.waitingOnThem,
         received, sent: person.evidence.length - received, evidence: person.evidence.slice(0, 128),
       } }),
-      session: record, related: directory.related(id), results: ownerResults(deps, owner, nowMs, { sessionId: id }),
+      session: record, related: directory.related(id),
+      results: [...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
       messages,
       ...(context && {
         replyRevision: context.revision,

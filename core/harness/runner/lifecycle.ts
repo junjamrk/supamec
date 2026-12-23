@@ -1,3 +1,5 @@
+import { cancelMcpApprovals } from './acp-permissions.ts'
+import { tighterLimit } from '../turn-limits.ts'
 import { grantedSkills } from '../skill-access.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { isChiefSpec } from '../chief-spec.ts'
@@ -17,15 +19,11 @@ import {
   type PendingPolicyApproval,
   type StallDetectionReport,
 } from '../types.ts'
-import {
-  listPendingApprovalsOp,
-  resolvePendingApprovalOp,
-  switchModelOp,
-} from './approvals-and-model.ts'
+import { listPendingApprovalsOp, resolvePendingApprovalOp, switchModelOp } from './approvals-and-model.ts'
 import { attachExternalRuntimeExecution, startExternalAdapterHandle } from './external-runtime.ts'
 import { configureSessionFinishContract } from '../finish-contract.ts'
 import { buildMemoryScopePrompt, isClosedSqliteError } from './shared.ts'
-import { startInternalLoopExecution } from './turn-executor.ts'
+import { prepareSessionBudget, startInternalLoopExecution } from './turn-executor.ts'
 
 export class SessionRunner {
   private readonly core: HarnessCoreState
@@ -47,6 +45,7 @@ export class SessionRunner {
   }
 
   private abortSessionTurnSignal(sessionId: string, reason: string): void {
+    cancelMcpApprovals(this.core, sessionId)
     const ctrl = this.turnAbortControllers.get(sessionId)
     if (ctrl && !ctrl.signal.aborted) {
       ctrl.abort(Object.assign(new Error(reason), { name: 'AbortError' }))
@@ -73,10 +72,9 @@ export class SessionRunner {
     const rawExec = this.core.executions.get(sessionId)
     if (rawExec) {
       const wrapped = rawExec.finally(() => {
+        cancelMcpApprovals(this.core, sessionId)
         if (this.core.executions.get(sessionId) === wrapped) this.core.executions.delete(sessionId)
-        if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) {
-          this.turnAbortControllers.delete(sessionId)
-        }
+        if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) this.turnAbortControllers.delete(sessionId)
         let reason = 'session_finished'
         if (!this.core.closed) {
           try {
@@ -89,12 +87,11 @@ export class SessionRunner {
           }
         }
         this.revokeEgressTokens({ sessionId, runId, reason })
+        this.mailbox.scheduleFlush(sessionId)
       })
       this.core.executions.set(sessionId, wrapped)
     } else {
-      if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) {
-        this.turnAbortControllers.delete(sessionId)
-      }
+      if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) this.turnAbortControllers.delete(sessionId)
       if (launched.state === 'blocked' || launched.state === 'stopped') {
         this.revokeEgressTokens({ sessionId, runId, reason: launched.blockedReason ?? `session_${launched.state}` })
       }
@@ -180,12 +177,17 @@ export class SessionRunner {
 
     try {
       if (adapter) {
+        if (!chief) {
+          const budget = prepareSessionBudget(this.core, session, run, now, false, { external: true, prompt })
+          if (budget.blocked) return this.bindExecutionTokenCleanup(sessionId, run.runId, budget.blocked)
+          session = budget.activeSession
+        }
         const started = await startExternalAdapterHandle(this.core, this.mailbox, {
-          session, run, spec, adapter, canonicalRuntime, prompt, systemPrompt,
+          session, run, spec, adapter, prompt, systemPrompt,
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
         })
         const extLaunched = attachExternalRuntimeExecution(this.core, this.mailbox, {
-          session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun,
+          session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun, revokeToken: started.revokeToken,
           prompt, effectiveModel, postToBoard, nowMs: now, checkpoint: started.checkpoint,
           onEvent: chief ? input.onEvent : undefined,
           ...(started.turnBaseSha ? { turnBaseSha: started.turnBaseSha } : {}),
@@ -199,8 +201,8 @@ export class SessionRunner {
         })
       }
 
-      const specMaxTurns = input.maxTurns ?? spec?.budget?.maxTurns ?? 6
-      const specTimeoutMs = input.timeoutMs ?? spec?.budget?.timeoutMs
+      const specMaxTurns = tighterLimit(spec?.budget?.maxTurns, input.maxTurns) ?? 6
+      const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, input.timeoutMs)
       const turnAbort = new AbortController()
       this.turnAbortControllers.set(session.sessionId, turnAbort)
       const intLaunched = startInternalLoopExecution(this.core, this.mailbox, session, run, {
@@ -328,9 +330,9 @@ export class SessionRunner {
       const resumed = startInternalLoopExecution(this.core, this.mailbox, session, run, {
         mode: followUpPrompt.length > 0 ? 'run' : 'resume',
         prompt: followUpPrompt, systemPrompt,
-        maxTurns: opts.maxTurns ?? spec?.budget?.maxTurns ?? 6,
+        maxTurns: tighterLimit(spec?.budget?.maxTurns, opts.maxTurns) ?? 6,
         postToBoard: opts.postResultToBoard !== false,
-        timeoutMs: opts.timeoutMs ?? spec?.budget?.timeoutMs,
+        timeoutMs: tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs),
         abortSignal: turnAbort.signal,
         onLoopEvent: opts.onEvent,
       })
@@ -430,6 +432,7 @@ export class SessionRunner {
         if (!isClosedSqliteError(err)) throw err
       }
     }
+    cancelMcpApprovals(this.core)
     this.core.closed = true
     this.mailbox.close()
     try {

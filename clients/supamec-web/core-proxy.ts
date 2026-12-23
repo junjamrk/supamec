@@ -35,7 +35,7 @@ export function coreTarget(env: NodeJS.ProcessEnv = process.env): CoreTarget {
 
 /** Request headers worth forwarding; everything else (cookies, credentials, origin) stays behind. */
 const FORWARDED_REQUEST = ['accept', 'content-type', 'content-length', 'last-event-id', 'idempotency-key', 'if-match', 'cache-control']
-const FORWARDED_RESPONSE = ['content-type', 'cache-control', 'etag', 'retry-after', 'x-mec-request-id']
+const FORWARDED_RESPONSE = ['content-type', 'cache-control', 'etag', 'retry-after', 'x-mec-request-id', 'x-mec-brain-fallback']
 
 export function proxyToCore(req: IncomingMessage, res: ServerResponse, target: CoreTarget, corePath: string): void {
   const token = target.token()

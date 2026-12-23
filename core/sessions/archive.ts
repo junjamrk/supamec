@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { watchArchiveChanges } from '../storage/migrations/temporary.ts'
 import {
   conversationSchema, formatRef, parseRef, participantRefSchema, participantSchema, plainText, publicChangeSchema,
   type Block, type Change, type Conversation, type Participant, type Ref,
@@ -211,27 +211,7 @@ export function unresolvedEdit(store: Store, seed: StreamSeed, since: number) {
 // Track committed writes on this connection only, and recheck all scopes after an external commit.
 export function observeArchive(store: Store) {
   const db = store.rawDb
-  const table = 'session_dirty_' + randomBytes(8).toString('hex')
-  const watches = [
-    ['events', 'stream'], ['message_withdrawals', 'stream'],
-    ['message_receipts', 'event'], ['event_mailbox', 'stream_ref'],
-  ] as const
-  const triggers: { name: string; sql: string }[] = []
-  for (const [source, column] of watches) {
-    for (const op of ['INSERT', 'UPDATE', 'DELETE']) {
-      const name = table + '_' + source + '_' + op
-      const rows = op === 'UPDATE' ? ['OLD', 'NEW'] : [op === 'DELETE' ? 'OLD' : 'NEW']
-      const write = rows.map(row => {
-        const ref = row + '.' + column
-        const stream = column === 'event' ? '(SELECT stream FROM events WHERE id=' + ref + ')' : ref
-        return `INSERT INTO ${table} VALUES (${stream}) ON CONFLICT DO NOTHING;`
-      }).join('\n')
-      const action = source === 'event_mailbox' && op === 'UPDATE'
-        ? 'UPDATE OF owner, source_id, account_id, logical_event_key, stream_ref' : op
-      triggers.push({ name, sql: `CREATE TEMP TRIGGER ${name} AFTER ${action} ON main.${source} BEGIN ${write} END;` })
-    }
-  }
-  db.exec(`CREATE TEMP TABLE ${table}(stream TEXT PRIMARY KEY); ${triggers.map(t => t.sql).join('\n')}`)
+  const { table, close } = watchArchiveChanges(db)
   const version = db.prepare('PRAGMA main.data_version')
   const pending = db.prepare(`SELECT 1 FROM ${table} LIMIT 1`)
   const canonical = db.prepare(`SELECT DISTINCT a.canonical FROM ${table} d JOIN stream_alias a ON a.alias=d.stream`)
@@ -248,8 +228,6 @@ export function observeArchive(store: Store) {
       last = current
       return result
     },
-    close() {
-      db.exec(triggers.map(t => 'DROP TRIGGER temp.' + t.name + ';').join('\n') + 'DROP TABLE temp.' + table)
-    },
+    close,
   }
 }

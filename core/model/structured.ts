@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { ModelPort, ModelRequest } from '../ports.ts'
+import { cachedText, chatMessages, responsesCache } from './prompt-cache.ts'
 import { interrupted, type AttemptMeter } from './router/accounting.ts'
 import {
   aggregateSseResponsesBody,
@@ -279,6 +280,7 @@ export class HttpModel implements ModelPort {
         ? JSON.stringify({
             model: this.model,
             instructions: req.instructions,
+            ...responsesCache(this.config.endpoint, this.model),
             input: messages.filter(m => m.role === 'user').map(m => ({ role: 'user', content: [{ type: 'input_text', text: m.content }] })),
             text: { format: { type: 'json_schema', name: req.schemaName, strict: true, schema: wireSchema } },
           })
@@ -286,10 +288,10 @@ export class HttpModel implements ModelPort {
           ? JSON.stringify({
               model: this.model,
               max_tokens: 4096,
-              system: `${req.instructions}\n\nReturn ONLY a valid JSON object matching JSON schema (${req.schemaName}): ${JSON.stringify(schema)}`,
+              system: cachedText(`${req.instructions}\n\nReturn ONLY a valid JSON object matching JSON schema (${req.schemaName}): ${JSON.stringify(schema)}`),
               messages: messages.filter(m => m.role === 'user').map(m => ({ role: 'user', content: m.content })),
             })
-          : JSON.stringify({ model: this.model, messages, response_format: { type: 'json_schema', json_schema: { name: req.schemaName, strict: true, schema } } })
+          : JSON.stringify({ model: this.model, messages: chatMessages(this.config.endpoint, this.model, messages), response_format: { type: 'json_schema', json_schema: { name: req.schemaName, strict: true, schema } } })
       const headers: Record<string, string> = wireApi === 'anthropic'
         ? {
             'content-type': 'application/json',

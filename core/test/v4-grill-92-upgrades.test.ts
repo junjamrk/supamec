@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 import { z } from 'zod'
 import { LifecycleRegistry } from '../bootstrap/lifecycle.ts'
 import { ChiefAgent } from '../chief/agent.ts'
@@ -615,7 +616,14 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.ok(distilled.some(c => c.slug === 'audit-rpc-latency'))
     assert.ok(distilled.some(c => c.slug === 'draft-rpc-escalation'))
 
+    assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
     for (const slug of ['audit-rpc-latency', 'draft-rpc-escalation']) {
+      const { preview, draftMarkdown } = await previewSkillDraft(store, slug, clock.now().getTime(), OWNER)
+      assert.deepEqual(preview, distilled)
+      const summary = distilled.find(c => c.slug === slug)
+      assert.equal(summary?.runCount, 3)
+      assert.match(draftMarkdown, slug === 'audit-rpc-latency' ? /repo_search/ : /create_draft/)
+      insertLegacySkillDraft(store, OWNER, summary, draftMarkdown, clock.now().getTime())
       const [draft] = store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:' + slug })
       assert.equal(draft?.status, 'open')
       assert.equal(draft.payload.state, 'proposed')

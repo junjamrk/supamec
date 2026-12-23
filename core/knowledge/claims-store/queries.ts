@@ -94,6 +94,19 @@ export class ClaimQueries {
     return candidates
   }
 
+  dreamPromotionState(owner: string, brain: BrainKind, dreamId: string) {
+    const promotions = this.db.prepare(`
+      SELECT c.decay_tier, c.status, c.last_upvoted_at, s.observed_at,
+        EXISTS (SELECT 1 FROM kb_claim_sources later
+          WHERE later.claim_id=c.claim_id AND later.observed_at>s.observed_at) AS changed
+      FROM kb_claims c JOIN kb_claim_sources s ON s.id='promotion:' || c.claim_id
+      WHERE c.owner=? AND c.brain=? AND s.source_ref IN (?, ?)
+    `).all(owner, brain, `dream:${dreamId}:event_1w`, `dream:${dreamId}:commitment_3m`)
+    if (promotions.some(p => p.status !== 'active' || p.decay_tier !== 'durable_1y' ||
+        p.changed || String(p.last_upvoted_at ?? '') > String(p.observed_at))) return 'changed'
+    return promotions.length ? 'unchanged' : 'none'
+  }
+
   hasDreamPromotions(owner: string, brain: BrainKind, dreamId: string): boolean {
     return Boolean(this.db.prepare(`
       SELECT 1 FROM kb_claims c JOIN kb_claim_sources s ON s.id = 'promotion:' || c.claim_id

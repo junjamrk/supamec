@@ -27,10 +27,11 @@ export function chiefMessages(db: DatabaseSync, room: SessionRecord): SessionMes
     if (!parsed.success) continue
     const { answer, citations, verificationBadge, slowSourceLabel } = parsed.data
     const stream = room.id
-    messages.push({
+    if (row.main_question) messages.push({
       id: row.request_id + ':user', stream, author: room.owner, name: room.owner,
       isSelf: true, text: row.main_question, at: Number(row.created_at),
-    }, {
+    })
+    messages.push({
       id: row.request_id + ':assistant', stream, author: room.specId ?? room.id, name: room.title,
       isSelf: false, text: answer, at: Number(row.updated_at),
       ...(citations?.[0] && { reference: citations[0] }), ...(verificationBadge && { verificationBadge }),

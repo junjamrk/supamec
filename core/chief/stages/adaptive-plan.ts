@@ -1,5 +1,5 @@
 import { precreateGenerateVerifyPair } from '../../harness/dag-scheduler.ts'
-import { findHelperSpec, listHelperSpecs } from '../../harness/helper-spec.ts'
+import { assignReadonlyHelpers, readonlyTask } from '../readonly-helpers.ts'
 import { ownerChoice } from '../owner-decision.ts'
 import { runConcurrentSubtasksWithSlowTailAbort } from '../loop-helpers.ts'
 import type {
@@ -118,9 +118,6 @@ export class AdaptivePlanStage {
       readOnly: true,
       toolsDeny: READONLY_WORKER_TOOLS_DENY,
       maxHelpers: Math.max(2, Math.min(4, turn.intentClassification.suggestedSubagentCount || 3)),
-      workerRoles: mode === 'parallel_readonly_swarm'
-        ? turn.harnessPlan.workerRoles
-        : ['researcher', 'kb_reader'],
       noVerifierDagNode: true,
     }
 
@@ -236,51 +233,17 @@ export class AdaptivePlanStage {
               source: src,
               prompt: `Read-only research for source '${src}': ${turn.question.slice(0, 600)}`,
             })))
-      const specs = listHelperSpecs(turn.durableStore, turn.resolvedCtx.owner)
-      const launches = plannedQueries.map((query, idx) => {
-        const role = readonlyHelperSpec.workerRoles[idx % readonlyHelperSpec.workerRoles.length] ?? 'researcher'
-        const spec = findHelperSpec(specs, role)
-        return { query, role, spec }
-      }).filter(({ spec }) => turn.harness.hasExecutionBackend() || (spec && turn.harness.canLaunchRuntime(spec.runtimeId)))
-      const subtasks: ChiefSwarmSubtask[] = launches.map(({ query, role, spec }, idx) => ({
-        id: `ro_helper_${idx + 1}`,
-        sourceLabel: query.source,
-        run: async (signal) => {
-          if (signal.aborted) return { ok: false, summary: '' }
-          const spawned = await turn.harness.spawn({
-            runId: turn.runId,
-            parentSessionId: turn.sessionId,
-            source: 'agent',
-            mode: 'single',
-            kind: 'helper',
-            role,
-            ...(spec ? { agentSpecId: spec.specId } : {}),
-            sandboxTier: readonlyHelperSpec.sandboxTier,
-            readOnly: readonlyHelperSpec.readOnly,
-            toolsDeny: [...readonlyHelperSpec.toolsDeny],
-            taintTags: [...turn.turnTaintTags],
-            maxSensitivity: turn.getTurnSensitivity(),
-            prompt: query.prompt,
-            autoStart: true,
-            postResultToBoard: true,
-          })
-          const child = spawned.sessions[0]
-          if (!child) return { ok: false, summary: '' }
-          const waitBudget = Math.max(50, Math.floor(opts.timeoutMs * slowTailAbortFraction))
-          const idle = await turn.harness.waitForSessionIdle(child.sessionId, waitBudget)
-          if (!idle || signal.aborted) {
-            await turn.harness.interruptSession(child.sessionId, 'slow_tail_timeout').catch(() => {})
-            throw new Error(`slow_tail_timeout:${query.source}`)
-          }
-          const latest = turn.durableStore.getSession(child.sessionId)
-          return { ok: true, summary: latest?.summary ?? '' }
-        },
-      }))
-      return runConcurrentSubtasksWithSlowTailAbort(subtasks, {
-        timeoutMs: opts.timeoutMs,
-        abortSignal: opts.abortSignal,
-        slowTailFraction: slowTailAbortFraction,
-      })
+      const deadline = performance.now() + opts.timeoutMs * slowTailAbortFraction
+      const assignments = await assignReadonlyHelpers(turn, plannedQueries,
+        Math.max(1, Math.min(2_500, Math.floor(opts.timeoutMs * 0.20))), opts.abortSignal)
+      const remaining = Math.floor(deadline - performance.now())
+      if (remaining < 1 || opts.abortSignal?.aborted || !assignments.length) {
+        return runConcurrentSubtasksWithSlowTailAbort([], { timeoutMs: 0 })
+      }
+      return runConcurrentSubtasksWithSlowTailAbort(
+        assignments.map(task => readonlyTask(turn, task, readonlyHelperSpec, remaining)),
+        { timeoutMs: remaining, abortSignal: opts.abortSignal, slowTailFraction: 1, background: true },
+      )
     }
 
     return {
