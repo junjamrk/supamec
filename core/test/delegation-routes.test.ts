@@ -163,6 +163,10 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
   const other = fx.harness.startRun({ owner, title: 'other run' }).run
   // First in the run, so any fallback to "the run's own session" reads with this one's clearance.
   const privOther = fx.privateSession({ runId: other.runId, parentSessionId: null, depth: 0, cwd: otherCwd })
+  const otherRoot = (await fx.harness.spawn({
+    runId: other.runId, mode: 'single', agentSpecId: 'other', source: 'owner_ui',
+    cwd: otherCwd, prompt: 'root', autoStart: true, budgetTokens: 100_000,
+  })).sessions[0]!
   const idle = (await fx.harness.spawn({
     runId: other.runId, mode: 'single', agentSpecId: 'other', source: 'owner_ui',
     cwd: otherCwd, prompt: 'first', autoStart: true, budgetTokens: 100_000,
@@ -183,6 +187,10 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
     return JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>
   }
   const mcpTools = async () => (await client.listTools()).tools.map(x => x.name)
+  const readResource = async (uri: string) => {
+    const res = await client.readResource({ uri })
+    return (res.contents as Array<{ text?: string }>)[0]?.text ?? JSON.stringify(res)
+  }
 
   const api = createApi(
     fx.store, [], new Capabilities([], new SystemClock(), fx.store, () => {}), new SystemClock(),
@@ -203,7 +211,7 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
     })
     return { status: res.status, body: await res.text() }
   }
-  return { ...fx, run, other, lead, helper, caller, privChild, privOther, idle, ownCwd, otherCwd, mcp, mcpTools, rest }
+  return { ...fx, run, other, lead, helper, caller, privChild, privOther, idle, otherRoot, ownCwd, otherCwd, mcp, mcpTools, readResource, rest }
 }
 
 type ProgramFixture = Awaited<ReturnType<typeof programFixture>>
@@ -225,6 +233,22 @@ const READ_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Program
   { name: 'REST resume on another run', run: fx => fx.rest(`harness/sessions/${fx.privOther.sessionId}/resume`, 'POST', {}) },
   { name: 'REST transcript of a private session', run: fx => fx.rest(`harness/sessions/${fx.privChild.sessionId}/transcript`) },
   { name: 'REST board of another run', run: fx => fx.rest(`harness/runs/${fx.other.runId}/board`) },
+  { name: 'engine steer on its own private child', run: fx => fx.mcp('steer', { sessionId: fx.privChild.sessionId, message: 'hello' }) },
+  { name: 'engine interrupt on its own private child', run: fx => fx.mcp('interrupt', { sessionId: fx.privChild.sessionId, reason: 'stop' }) },
+  { name: 'harness_control switch_model on its own private child', run: fx => fx.mcp('harness_control', { action: 'switch_model', sessionId: fx.privChild.sessionId, targetModel: 'internal/other' }) },
+  { name: 'the MCP resource of its own run', says: false, run: fx => fx.readResource(`harness://runs/${fx.run.runId}`) },
+  {
+    name: 'REST approvals of its own run',
+    says: false,
+    run: async (fx) => {
+      fx.store.harness.approvals.create({
+        approvalId: 'appr_private_draft', runId: fx.run.runId, sessionId: fx.privChild.sessionId, owner,
+        toolName: 'create_draft', title: 'Send', args: { text: SECRET_TEXT }, reason: 'ask', source: 'loop',
+        createdAt: Date.now(),
+      })
+      return fx.rest(`harness/approvals?runId=${fx.run.runId}`)
+    },
+  },
 ]
 
 describe('What a connected program may read', () => {
@@ -249,6 +273,8 @@ const DISPATCH_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Pro
   { name: 'run_workflow tool step harness_control resume', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', tool: 'harness_control', args: { action: 'resume', sessionId: fx.idle.sessionId, message: 'ORDER' } }] }) },
   { name: 'REST add agent off the roster', run: fx => fx.rest(`harness/runs/${fx.run.runId}/agents`, 'POST', { runtimeId: 'acp:rogue', role: 'x', cwd: fx.otherCwd, prompt: 'ORDER', autoStart: true }) },
   { name: 'REST resume on another run', run: fx => fx.rest(`harness/sessions/${fx.idle.sessionId}/resume`, 'POST', {}) },
+  { name: 'handoff_to_agent into another run', run: fx => fx.mcp('handoff_to_agent', { runId: fx.other.runId, fromSessionId: fx.otherRoot.sessionId, target: fx.idle.sessionId, reason: 'ORDER', autoStart: true }) },
+  { name: 'handoff_to_agent into another run without a source', run: fx => fx.mcp('handoff_to_agent', { runId: fx.other.runId, target: fx.idle.sessionId, reason: 'ORDER', autoStart: true }) },
 ]
 
 for (const as of ['foreground', 'helper'] as const) {
@@ -259,8 +285,10 @@ for (const as of ['foreground', 'helper'] as const) {
         const reply = await route.run(fx).catch((e: Error) => ({ error: e.message }))
         const shown = JSON.stringify(reply ?? null).slice(0, 300)
         assert.deepEqual(
-          fx.received.filter(r => r.sessionId === fx.idle.sessionId && r.text.includes('ORDER')), [],
-          `${route.name} put an unrelated assistant to work: ${shown}`,
+          fx.received.filter(r => r.text.includes('ORDER')
+            && fx.store.harness.getSession(r.sessionId)?.runId !== fx.run.runId),
+          [],
+          `${route.name} put an assistant of another run to work: ${shown}`,
         )
         const rogue = fx.store.harness.listSessions({}).filter(s2 => s2.runtimeId === 'acp:rogue')
         assert.deepEqual(rogue, [], `${route.name} started a session on a runtime the roster never granted: ${shown}`)
@@ -275,6 +303,31 @@ for (const as of ['foreground', 'helper'] as const) {
     }
   })
 }
+
+describe('Waiting for a private helper', () => {
+  it('matches when it finishes and withholds its words', async (t) => {
+    const fx = await programFixture(t, 'foreground')
+    const now = Date.now()
+    fx.store.harness.updateSession(fx.privChild.sessionId, { state: 'running' }, now)
+    setTimeout(() => {
+      fx.store.harness.updateSession(fx.privChild.sessionId, { state: 'waiting' }, Date.now())
+      fx.harness.postBoard({
+        runId: fx.run.runId, fromSessionId: fx.privChild.sessionId, toSessionId: null,
+        topic: 'result', body: SECRET_TEXT, wakeRecipient: false,
+      })
+    }, 200)
+    const started = Date.now()
+    const reply = await fx.mcp('wait', {
+      runId: fx.run.runId, waitFor: 'session_state', targetSessionId: fx.privChild.sessionId,
+      targetState: 'waiting', timeoutMs: 4_000,
+    }) as { matched?: boolean; timedOut?: boolean; session?: { withheld?: string; summary?: string | null } }
+    assert.equal(reply.matched, true, 'the wait must match when the private helper finishes')
+    assert.ok(Date.now() - started < 2_000, 'it must not run to its timeout')
+    assert.equal(reply.session?.summary, null)
+    assert.match(reply.session?.withheld ?? '', /private/u)
+    assertNoPrivateText('wait for a private helper to finish', reply, true)
+  })
+})
 
 describe('What a helper keeps', () => {
   it('has no tool that starts or resumes another assistant', async (t) => {

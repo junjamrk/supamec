@@ -18,7 +18,7 @@ import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMod
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
 import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
-import { delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
+import { canReadSessionText, delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
 import { canDelegate } from '../../sessions/dispatch.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
@@ -27,6 +27,7 @@ import {
   headerValue,
   readJson,
   readJsonOptional,
+  requestActor,
   resolveRequestProvenance,
   respond,
   type ApiRouteContext,
@@ -511,11 +512,14 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       return true
     }
     const runIdFilter = url.searchParams.get('runId')?.trim() || url.searchParams.get('run_id')?.trim() || undefined
+    const approvalActor = requestActor(deps, auth)
     const pending = deps.harness.listPendingApprovals(runIdFilter).filter((item) => {
       const run = deps.harness?.store.getRun(item.runId)
       if (!run || run.owner !== owner) return false
       if (!auth.isOwnerToken && auth.sessionClaims?.runId !== item.runId) return false
-      return true
+      // A pending call carries the arguments the private assistant wrote, so it needs the same check.
+      const subject = deps.harness?.store.getSession(item.sessionId)
+      return !subject || canReadSessionText(approvalActor, subject)
     })
     reply(res, listHarnessApprovals, { approvals: pending })
     return true

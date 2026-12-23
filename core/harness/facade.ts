@@ -317,6 +317,14 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.mailbox.collectInlineResult(parentSessionId, child)
   }
 
+  holdSourceWakeups(sessionId: string): void {
+    this.mailbox.holdSourceWakeups(sessionId)
+  }
+
+  releaseSourceWakeups(sessionId: string, targetSessionId: string | null, collected: boolean): void {
+    this.mailbox.releaseSourceWakeups(sessionId, targetSessionId, collected)
+  }
+
   isSessionActivelyExecuting(sessionId: string): boolean {
     return this.runner.isSessionActivelyExecuting(sessionId)
   }

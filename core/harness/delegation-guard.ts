@@ -48,11 +48,22 @@ export function delegationActor(
   }
 }
 
-/** The owner's own agent coordinates every assistant; a program or a helper reaches only its own subtree. */
-function coordinatesEveryAssistant(caller: DelegationActor): boolean {
+/**
+ * The owner's own agent coordinates every assistant; a program or a helper reaches only its own
+ * subtree. Only the session a Chief turn itself runs in qualifies: depth zero with no parent, which
+ * nothing an agent can spawn ever is, so a helper cannot buy the reach by calling itself a Chief.
+ */
+export function coordinatesEveryAssistant(caller: DelegationActor): boolean {
   const self = caller.session
   if (!self) return true
-  return (self.kind === 'chief' || self.role === 'chief_coordinator') && !isExternalCliRuntime(self.runtimeId)
+  if (self.depth !== 0 || self.parentSessionId) return false
+  return self.kind === 'chief' || self.role === 'chief_coordinator'
+}
+
+/** Question 1, for text that is not a whole session: may the caller be shown content tagged like this? */
+export function canReadTaggedText(caller: DelegationActor, taintTags: readonly string[]): boolean {
+  const reader = caller.session
+  return !reader || canSessionReadTaint(reader, taintTags)
 }
 
 function callerSensitivity(caller: DelegationActor): 'normal' | 'unknown' | 'l4' {
@@ -77,9 +88,8 @@ function isSameOrDescendantSession(
 
 /** Question 1: may this caller be shown text that `subject` produced? */
 export function canReadSessionText(caller: DelegationActor, subject: HarnessSession): boolean {
-  const reader = caller.session
-  if (!reader || reader.sessionId === subject.sessionId) return true
-  return canSessionReadTaint(reader, sessionSensitivityTags(subject))
+  if (caller.session?.sessionId === subject.sessionId) return true
+  return canReadTaggedText(caller, sessionSensitivityTags(subject))
 }
 
 /** A session record for a reply, with its own words dropped and marked withheld when private. */
@@ -127,9 +137,10 @@ export function refuseDispatch(
   caller: DelegationActor,
   request: DispatchRequest,
 ): DelegationRefusal | null {
-  if (coordinatesEveryAssistant(caller)) return null
-  const self = caller.session!
+  const self = caller.session
+  if (!self) return null
   if ('target' in request) {
+    if (coordinatesEveryAssistant(caller)) return null
     const { target } = request
     if (target.runId !== self.runId) {
       return { reason: `${request.action} refused: session '${target.sessionId}' belongs to another run` }
@@ -141,6 +152,8 @@ export function refuseDispatch(
     }
     return null
   }
+  // A new session still comes from the roster when the caller is a program, a Chief among them.
+  if (!isExternalCliRuntime(self.runtimeId)) return null
   if (request.bindingOverrides && BINDING_OVERRIDES.some(key => request.bindingOverrides![key] !== undefined)) {
     return { reason: 'Use a roster specId in the current session without overriding its binding' }
   }
