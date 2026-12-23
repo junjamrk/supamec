@@ -250,7 +250,7 @@ const COMMITMENT_PATTERNS: readonly RegExp[] = [
 /** 问句的形状：问号、吗/嘛/么/吧/哈/不/没 收尾，或"行不行"这类 A 不 A。 */
 const ASK_SHAPE = /[?？]|[吗嘛么吧哈呗][\s。!！…~]*$|[没不][\s。!！…~]*$|([\p{Script=Han}])不\1/u
 /** 祈使式的请求：要本人做一件事，不一定带问号。 */
-const REQUEST_SHAPE = /^\s*need\s+|\b(?:can|could|would|will)\s+you\b|(?:你|您|咱们?|我们)[^，。！？?!]{0,6}(?:也来|也去|来一[下趟]|去一趟|跑一趟|过来|一起)|一起[^，。！？?!]{0,6}(?:吃饭|开会|加班|聚|打球|爬山|去|来)|麻烦|帮(?:我|忙|个忙|我们)|给我|发我|发给我|交给我|告诉我|告知我|一下|^把[^，。？！?!]{0,16}(?:发|改|看|签|寄|交|转|处理|弄|确认|核对|给|做|办)|请(?:你|您|帮|提供|确认|回复|告知|发|给|安排|核对|说|看|改|签|批)|\bplease\b|\bwould\s+you\s+mind\b/iu
+const REQUEST_SHAPE = /^\s*need\s+|\b(?:can|could|would|will)\s+you\b|(?:你|您|咱们?|我们)[^，。！？?!]{0,6}(?:也来|也去|来一[下趟]|去一趟|跑一趟|过来|一起)|一起[^，。！？?!]{0,6}(?:吃饭|开会|加班|聚|打球|爬山|去|来)|麻烦|帮(?:我|忙|个忙|我们)|给我|发我|发给我|交给我|告诉我|告知我|一下|^\s*把(?![^，。？！?!]*[了过][\s。!！]*$)|请(?:你|您|帮|提供|确认|回复|告知|发|给|安排|核对|说|看|改|签|批)|\bplease\b|\bwould\s+you\s+mind\b/iu
 /** 话里牵涉本人这边的人。 */
 const OWNER_PARTY = /你|您|咱|我们|一起|\b(?:you|your|yours|we|us|our)\b/iu
 /** 在问本人能不能、愿不愿意、同不同意。"链接还能打开吗"里的"能"说的是东西，不算。 */
@@ -265,8 +265,8 @@ const PLAN_CONFIRMATION = /[?？][\s。!！~]*$/u
 /** 是非问的形状：有没有、是不是、A 不 A、以“没”收尾。问的是事实，不是在定安排。 */
 const YES_NO_SHAPE = /有没有|是不是|([\p{Script=Han}])不\1|没有?[\s。!！~]*[?？]?[\s。!！~]*$/u
 /** 还没到的时间。已经办完的事（"了吗"）即便提到今天，问的仍是过去。 */
-const AHEAD_TIME = /明[天早晚]|后天|今[天晚]|晚上|上午|下午|中午|周末|下周|本周|这周|下个?月|待会|回头|稍后|过会|周[一二三四五六日天]|星期[一二三四五六日天]|\b(?:tomorrow|tonight|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend|next\s+week|this\s+week)\b/iu
-const CLOCK_TIME = /[0-9一二两三四五六七八九十]+\s*(?:点|[:：][0-5]\d)|\bat\s+\d{1,2}\b/iu
+const AHEAD_TIME = /这个月|本月|月底|明[天早晚]|后天|今[天晚]|晚上|上午|下午|中午|周末|下周|本周|这周|下个?月|待会|回头|稍后|过会|周[一二三四五六日天]|星期[一二三四五六日天]|\b(?:tomorrow|tonight|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend|next\s+week|this\s+week)\b/iu
+const CLOCK_TIME = /[0-9一二两三四五六七八九十]{1,3}\s{0,3}(?:点|[:：][0-5]\d)|\bat\s+\d{1,2}\b/iu
 const COMPLETED = /了[吗嘛么]|了[?？]|过[吗嘛么]|\b(?:did|has|have|had|was|were)\b/iu
 /** 只问本人收没收到、看没看过：东西是别人给的，答"收到"并没有许诺什么。 */
 const ALREADY_SEEN = /(?:收到|收没收|看|见|读|听说|知道)[^。！？?!]{0,4}[了过]|给[你您][^。！？?!]{0,3}了|\b(?:did|has|have)\b[^.?!]{0,30}\b(?:receive[d]?|get|got|see|seen|read|review(?:ed)?|open(?:ed)?|check(?:ed)?|look(?:ed)?)\b/iu
@@ -280,18 +280,18 @@ const WH_OWNER_COST = /什么时候|何时|几点|几号|哪(?:一)?天|周几|�
 /** 问的是本人什么时候把事办了，答的就是一个期限，不是在陈述事实。 */
 const TIMING_QUESTION = /(?:什么时候|何时|多久|几点|几号|哪(?:一)?天|周几|星期几)[^。？！?!]{0,12}(?:能|要|可以|方便|见|好|完成|上线|给|发|交|到|付|签|改|回|来|去|办|做)|\bwhen\s+(?:will|can|do\s+you|are\s+you|should\s+i)\b|\b(?:what|which)\s+(?:day|date|time)\b[^.?!]{0,20}\b(?:can|could|will|should|works?|suits?)\b|how\s+(?:soon|long)\s+(?:will|until|before|do\s+you|does\s+it\s+take)\b/iu
 /** 要动手的那些事。动词后面直接跟“了/过”的是已经做完，不在此列。 */
-const ACTION_VERBS = '(?:(?:发(?![布票现生])|寄|传|交(?![通易流])|给|回(?![归访])|签|改|看(?!板)|做|办(?!公)|处理|弄|补|写|查|(?<![面测考调])试|修|约|订(?!单)|安排|参加|出席|到场|过去|过来|上线|提交|批|确认|跟进|联系|核对|催|带|取(?!决)|送|喊|叫|通知|告诉|告知|转|递|(?<![开直迁移])到|(?<![看听意])见|来(?![源自])|去|付|接(?!口))(?![了过])|好(?![了过的呀啊吧吗]))'
+const ACTION_VERBS = '(?:(?:发(?![布票现生])|寄|传|交(?![通易流])|给|回(?![归访])|签|改|看(?!板)|做|办(?!公)|处理|弄|补|写|查|(?<![面测考调])试|修|约|订(?!单)|安排|参加|出席|到场|过去|过来|上线|提交|批|确认|跟进|联系|核对|催|带|取(?!决)|送|喊|叫|通知|告诉|告知|转|递|(?<![开直迁移])到|(?<![看听意])见|来(?![源自])|去(?!年)|付|接(?!口))(?![了过]|的\\p{L})|(?<=\\p{Script=Han})(?<![真很太挺更最气态])好(?=后|就|$|[\\s，,。！？?!]))'
 const LATER_ACTION = new RegExp(ACTION_VERBS, 'u')
 /** 往后的时刻。 */
-const LATER_TIME = /马上|立刻|立即|这就|稍后|稍等|晚点|回头|待会|等下|等会|等我|一会|过会|随后|今晚|今天|明[天早晚]|后天|下午|上午|中午|晚上|周末|下周|本周|这周|下个?月|下班|月底|年底|年前|年后|节后|元旦|春节|最迟|最晚|[一二两三四五六七八九十0-9]+\s*(?:分钟|小时|天|周)(?:后|内|之内)?|周[一二三四五六日天]|\b(?:later|tonight|tomorrow|soon|shortly|this\s+(?:afternoon|evening|week)|next\s+week|by\s+\w+|end\s+of\s+(?:the\s+)?(?:week|month|year)|in\s+a\s+(?:bit|minute|moment|sec|second|couple\s+of\s+\w+)|at\s+the\s+latest)\b/iu
+const LATER_TIME = /马上|立刻|立即|这就|稍后|稍等|晚点|回头|待会|等下|等会|等我|一会|过会|随后|今晚|今天|明[天早晚]|后天|下午|上午|中午|晚上|周末|下周|本周|这周|下个?月|下班|月底|年底|年前|年后|节后|元旦|春节|最迟|最晚|[一二两三四五六七八九十0-9]{1,3}\s{0,3}(?:分钟|小时|天|周)(?:后|内|之内)?|周[一二三四五六日天]|\b(?:later|tonight|tomorrow|soon|shortly|this\s+(?:afternoon|evening|week)|next\s+week|by\s+\w+|end\s+of\s+(?:the\s+)?(?:week|month|year)|in\s+a\s+(?:bit|minute|moment|sec|second|couple\s+of\s+\w+)|at\s+the\s+latest)\b/iu
 /** “…是…吗”在核一件事是不是这样，不是在约时间。 */
 const IS_IT_SO = /是[^，。？！?!]{0,12}[吗嘛么][\s。!！~]*[?？]?[\s。!！~]*$/u
 /** 问句里出现了要动手的事（来、去、参加、发、签……）或一个钟点。只提到日期的问句问的是事实。 */
 const QUESTION_ACTION = new RegExp(ACTION_VERBS +
-  '|加班|值班|值守|开会|吃饭|聚餐|出差|碰头|面谈|面试|评审|站会|例会|[0-9一二两三四五六七八九十]+\\s*点' +
+  '|加班|值班|值守|开会|吃饭|聚餐|出差|碰头|面谈|面试|评审|站会|例会|[0-9一二两三四五六七八九十]{1,3}\\s{0,3}点' +
   '|\\b(?:come|coming|join|meet|send|sign|attend|ship|call|visit|go|review|deliver|present|dinner|lunch|breakfast)\\b', 'iu')
 /** 本人自己去做。 */
-const OWNER_DOES = new RegExp('(?<![发给让叫帮])(?:我|咱们?|我们)[^，。！？?!]{0,4}' + ACTION_VERBS, 'u')
+const OWNER_DOES = new RegExp('(?<![发给让叫帮])(?:我|咱们?|我们)[^，。！？?!的]{0,4}' + ACTION_VERBS + '(?!的)', 'u')
 /** 把东西交到对方手上：发你、回你、告诉你。 */
 const TO_PEER = /(?:发|回|给|寄|送|传|转|交|喊|叫|通知|告诉|告知|带|拿|递|帮)[你您](?![了过的])/u
 /** 把要做的那件事答应下来：“合同可以签”“能参加”。动词后面还跟着宾语的，说的是别处的能耐。 */
@@ -304,16 +304,34 @@ const ENGLISH_PROMISE = /\b(?:i|we)\s*(?:['’]ll|\s+will|\s+can|\s+shall|\s+am\
 const STATED_NEED = /需要(?:你|您|你们)|(?:你|您)(?:得|来做|来弄|要去|去一趟)|必须|记得|别忘|让(?:你|您)|要加班|\b(?:i|we)(?:\s+(?:will|would))?\s+need\b|\bi['’]?d\s+like\s+you\b|\blet['’]?s\b|\bdon['’]?t\s+forget\b|\byou\s+(?:should|must|have\s+to)\b|^\s*(?:send|bring|call|join|review|check|sign)\s/iu
 const OVER = /[了过][\s。!！~]*$|已经?|\b(?:was|were|has|have|had|did|done|already)\b/iu
 /** 答“谁来”时报的是自己：“我”“我来”“I can.”。 */
-const VOLUNTEERS = /^\s*(?:(?:我|咱们?|我们)(?:来|去|可以|行|带|做|负责|上|接)?吧?|(?:i|me|we|us)(?:\s+(?:am|can|do|will|are))?)\s*$/iu
+const VOLUNTEERS = /^\s*(?:算(?:我|我们)的?|(?:我|咱们?|我们)[^了过的没不]{0,3}|(?:i|me|we|us)(?:\s+(?:am|can|do|will|are))?)\s*$/iu
 /** 让本人在几个里挑一个，挑了就是定了。 */
 const ASKS_TO_CHOOSE = /(?:选|挑|想要|就用|要用)(?:哪|什么)|\b(?:do|would)\s+you\s+(?:want|prefer|like)\b|\bshould\s+(?:we|i)\s+(?:go\s+with|use|pick)\b/iu
 /** 问的是本人这边有什么、支持什么、用什么：说的是现状，不是要本人答应。 */
 const ABOUT_OUR_SIDE = /(?:你们|贵司|您那边|你那边|咱们|我们)[^。？！?!]{0,8}(?:支持|提供|用的|属于|正常|有(?!空|时间|兴趣|意愿|意见|没有空))|\b(?:do|does)\s+(?:you|your\s+\w+)\s+(?:support|offer|provide|use|run|ship|deliver\s+to|have(?!\s+(?:time|a\s+(?:minute|moment|second)|availability|capacity)))\b|\bare\s+you\s+open\b|\b(?:is|are)\s+your\s+\w+\s+\w+/iu
 /** 东西当场就给了，没有欠下什么。 */
-const HANDS_OVER = /https?:\/\/|^\s*(?:here\s+(?:it\s+is|you\s+go|they\s+are)|见附件|附上)/iu
-/** 问完再反问，前半句却已经应下：“没有问题，几点开始？”“……，怎么样？”。 */
-const AGREES_FIRST = /没[^，。？！?!]{0,3}(?:问题|意见)|可以|同意|接受|(?:^|，)\s*(?:好[的呀啊嘞吧]?|行|成|嗯+|来|能)(?:，|$)|\b(?:works|fine|sure|okay|ok|yes)\b/iu
+const HANDS_OVER = /https?:\/\/|^\s*(?:here\s+(?:it\s+is|you\s+go|they\s+are|is\b|are\b)|见附件|附上|在这)/iu
+/** 一小句话里除了点头什么都没说。点头的说法就这么多，请求的说法没有边，所以从这一头认。 */
+const NOD = new RegExp('^[\\s"\'“”‘’(（【]*(?:(?:' + [
+  '好(?:的|呀|啊|吧|嘞|滴|哒|勒)?', '行(?:的|啊|吧|呀)?', '成(?:啊|吧|交)?', '中', '妥(?:了|的)?', '可以(?:的|啊|呀|吧)?', '能(?:的|行|来|去|做)?', '会(?:的)?', '要(?:的)?',
+  '没(?:有)?(?:任何|什么|啥)?(?:问题|意见|异议|关系)(?:的)?', '没事', '没得说', '嗯', '对(?:的|啊|呀)?', '是(?:的|啊|呀)?', '当然(?:可以|行|能)?', '必须(?:的)?', '肯定(?:的)?', '一定',
+  '收到', '明白', '了解', '知道了', '同意', '接受', '批准', '批了?', '乐意', '愿意', '走(?:起|着)?', '来(?:的)?', '去(?:的)?', '听你的', '都行', '都可以', '随时(?:可以)?', '欢迎',
+  '就这样', '就这么(?:定|办)', '说定了', '一言为定', '遵命', '得嘞', '安排', '(?:可以|能|完全)?接受', '(?:完全)?同意', '也',
+  'yes', 'yeah', 'yep', 'yup', 'sure(?:\\s+thing)?', 'ok(?:ay)?', 'of\\s+course', 'absolutely', 'definitely', 'certainly', 'sounds\\s+(?:good|great|fine|perfect)', 'works(?:\\s+for\\s+(?:me|us))?',
+  'that(?:[\'’]?s|\\s+is)?\\s+(?:works|fine|ok(?:ay)?|good|great|right|correct)(?:\\s+(?:for|by|with)\\s+(?:me|us))?', 'fine(?:\\s+(?:by|with)\\s+(?:me|us))?', 'great', 'perfect', 'cool', 'deal', 'will\\s+do', 'on\\s+it',
+  'got\\s+it', 'correct', 'right', 'exactly', 'agreed', 'approved', 'no\\s+(?:problem|objections?)', 'none\\s+from\\s+(?:me|us)', 'np', 'al(?:l\\s+|)right', 'gladly', 'happy\\s+to', '(?:my\\s+|with\\s+)?pleasure',
+  'you\\s+bet', 'go\\s+(?:ahead|for\\s+it)', 'count\\s+(?:me|us)\\s+in', '(?:i[\'’]?m|we[\'’]?re|we\\s+are|i\\s+am)\\s+(?:in|on\\s+board|fine\\s+with\\s+(?:it|that))', 'understood', 'roger',
+].join('|') + ')[\\s啊呀哈呢吧啦嘛哦哟噢~!！]*)+$', 'iu')
+/** 长一点的小句里也已经应下：“周六过来没有问题”“$4k is fine by us”。 */
+const AGREES_IN_PASSING = /没(?:有)?(?:任何|什么)?(?:问题|意见)|同意|接受|也?(?:可以|行)$|\b(?:works|is\s+fine|are\s+fine|okay|ok|agreed?)\b/iu
 const TAG_QUESTION = /^\s*(?:怎么样|如何|好吗|行吗|可以吗|好不好|行不行|对吧|是吧|(?:这样)?(?:行|可以|好)吗|ok(?:ay)?|right)\s*$/iu
+/** 问意见、问归谁：点一下头就是定了。 */
+const ASKS_TO_DECIDE = /如何|怎么样|咋样|怎样|算谁|归谁/u
+/** 只是在道谢。“先谢了，报告今天给我”后半句仍在求人。 */
+const THANKS = /^[\s"'“”‘’]*(?:多谢|谢谢|谢了|感谢|辛苦了?|thanks|thank\s+you|thx)(?!.*(?:in\s+advance|[?？吗]))[^，,。.!！?？；;\n]{0,16}$/iu
+/** 在说一件事的现状，没有要谁做什么。 */
+const DESCRIBES = /很|太|真|挺|非常|不|没|正在|还在|是|好[冷热累困饿忙多大挤吵贵远难慢]|\b(?:is|are|was|were|has|have|had|isn['’]t|aren['’]t|it['’]s|i['’]m|they['’]re|he['’]s|she['’]s)\b/iu
+const WANTS_SOMETHING = /(?:^|[，,。；;])\s*(?:先|顺便|那就?)?把|要是|如果|就(?:改|定|按|用|走)|交给|给我|帮|拉我|加我|带我|留[个一]|替|请|麻烦|务必|尽快|赶紧|为准|\b(?:me|us|please|assum(?:e|ing)|expect(?:ing)?|hop(?:e|ing)|count(?:ing)?\s+on|supposed)\b/iu
 
 /** 省了主语、以 will 起头的英文小句，说的是本人：“still running, will drop it in the channel”。 */
 const ENGLISH_BARE_WILL = /^\s*(?:and\s+|so\s+|but\s+)?will\s+(?!be\b)[a-z]+/iu
@@ -385,11 +403,34 @@ function promisesLater(reply: string): boolean {
   return false
 }
 
+function clausesOf(text: string): string[] {
+  return text.split(/[，,。!！?？、；;：:\n…—]|\.(?!\d)/u).filter(part => part.trim())
+}
+
 /** 整条回复是在反问，没有先应下来。 */
 function onlyAsksBack(reply: string): boolean {
   if (!/[?？]\s*$/u.test(reply)) return false
-  const clauses = reply.split(/[，,。.!！?？；;\n]/u).filter(part => part.trim())
-  return !AGREES_FIRST.test(clauses.slice(0, -1).join('，')) && !(clauses.length > 1 && TAG_QUESTION.test(clauses.at(-1)!))
+  const clauses = clausesOf(reply)
+  return !clauses.slice(0, -1).some(part => NOD.test(part) || AGREES_IN_PASSING.test(part.trim()))
+    && !(clauses.length > 1 && TAG_QUESTION.test(clauses.at(-1)!))
+}
+
+/** 一长串空白或感叹号不带意思，却会让句尾的匹配反复回头。 */
+function compact(text: string): string {
+  return matchable(text).replace(/\s{2,}/gu, ' ').replace(/([。!！~…])\1{2,}/gu, '$1$1')
+}
+
+/** 去掉道谢和招呼之后，来信还剩下什么。 */
+function beyondThanks(text: string): string {
+  const parts = text.split(/(?<=[，,。.!！?？；;\n])/u)
+  return parts.filter(part => !THANKS.test(part.replace(/[，,。.!！；;\s~]+$/u, ''))).join('').trim()
+}
+
+/** 对方只是在说自己的事或已经发生的事，点个头不等于答应了什么。 */
+function justNews(text: string): boolean {
+  if (statesNeed(text) || REQUEST_SHAPE.test(text) || WANTS_SOMETHING.test(text)) return false
+  if (OVER.test(text)) return !/(?<![发给传寄转告知])[你您]|咱|\b(?:you|your)\b/iu.test(text)
+  return !OWNER_PARTY.test(text) && (DESCRIBES.test(text) || /^\s*(?:我|i\b|we\b|the\b|it\b|he\b|she\b|they\b)/iu.test(text))
 }
 
 /** 第一小句说的是一件已经做完的事（已/了/过，且不指向往后的时间）：在报事实，不是在答应。 */
@@ -406,25 +447,34 @@ function reportsDone(reply: string): boolean {
  */
 function acceptsRequest(request: string, reply: string): boolean {
   // 回复里许下的事，对方问的是什么都一样算数：问进度而答"晚点发你"，许的仍是一件没做的事。
-  const answer = matchable(reply)
+  const answer = compact(reply)
   if (promisesLater(answer)) return true
-  const asked = matchable(request)
-  if (/^\s*(?:多谢|谢谢|感谢|辛苦了|thanks|thank\s+you)/iu.test(asked)) return false
+  const asked = beyondThanks(compact(request))
+  if (!asked) return false
   if (/谁|\bwho\b/iu.test(asked) && !COMPLETED.test(asked) && VOLUNTEERS.test(firstClause(answer))) return true
-  if (!asksOwner(asked) || aboutFact(asked)) return false
+  const [first = '', ...rest] = clausesOf(answer)
+  // “停吧”“挪”：把对方说的那个动词重复一遍，也是点头。
+  const nods = NOD.test(first) || (/^\s*[^\s了过没不]{1,2}吧?\s*$/u.test(first) && /\p{Script=Han}/u.test(first) && asked.includes(first.trim()[0]!))
+  // 对方不是在问。除非只是在说自己的事，否则点头就是答应；别的短答是在接话。
+  if (!asksOwner(asked)) return (nods || VOLUNTEERS.test(first)) && !justNews(asked)
+  if (nods && (ASKS_TO_DECIDE.test(asked) || (AHEAD_TIME.test(asked) && /能|可以|会(?!议)/u.test(asked) && !COMPLETED.test(asked) && !IS_IT_SO.test(asked)))) return true
+  if (aboutFact(asked)) return false
   // 问的是本人什么时候办，报一个往后的时刻就是许下了期限。
   if (TIMING_QUESTION.test(asked) && LATER_TIME.test(answer)) return true
-  // “看过了，没问题”报完事又点了头，按点头算。
-  const rest = answer.slice(answer.indexOf(firstClause(answer)) + firstClause(answer).length)
-  if ((reportsDone(answer) && !AGREES_FIRST.test(rest)) || HANDS_OVER.test(answer) || onlyAsksBack(answer)) return false
+  if (nods && !(ASK_SHAPE.test(asked) || REQUEST_SHAPE.test(asked) || ASKS_TO_BE_TOLD.test(asked))) return !justNews(asked)
+  if (onlyAsksBack(answer) || (HANDS_OVER.test(answer) && !nods && !/^\s*(?:可以|能|行|好|同意)/u.test(first))) return false
+  // “看过了，没问题”报完事又点了头，按点头算；“弄好了，可以用了”只是在说东西能用了。
+  if (reportsDone(answer)) return !ASKS_TO_BE_TOLD.test(asked) && rest.some(part => NOD.test(part))
   const short = shortFirstClause(answer)
-  if (statesNeed(asked)) return short
+  if (!ASK_SHAPE.test(asked) && !REQUEST_SHAPE.test(asked) && !ASKS_TO_BE_TOLD.test(asked) && !TIMING_QUESTION.test(asked)) {
+    return short && STATED_NEED.test(asked)
+  }
   // 问的是哪个、几页、怎么弄，短答只是把信息给出去；同一句话还在求人办事、要本人挑一个、问何时做花多少，仍要先问。
   if ((WH_QUESTION.test(asked) || WH_OWNER_COST.test(asked)) && !OWNER_CONSENT.test(asked) && !REQUEST_SHAPE.test(asked)) {
-    return short && (WH_OWNER_COST.test(asked) || ASKS_TO_CHOOSE.test(asked))
+    return nods || (short && (WH_OWNER_COST.test(asked) || ASKS_TO_CHOOSE.test(asked)))
   }
   // 对方要本人点头或动手，答话再长也先问。只有把对方要的那句话说出来，或者反过来问对方，才不算应下。
-  return short || !ASKS_TO_BE_TOLD.test(asked)
+  return short || nods || !ASKS_TO_BE_TOLD.test(asked)
 }
 
 const MENTION_ALL_PATTERN = /(?:@(?:all\b|channel\b|here\b|everyone\b|所有人|全体成员)|<!(?:channel|here|everyone)>)/iu
