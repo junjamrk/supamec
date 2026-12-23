@@ -132,11 +132,19 @@ export function bindVisibleCard(ctx, root, session) {
     if (ctx.ui.data.meta?.frozen || ctx.ui.privacy || document.hidden || !document.hasFocus() || document.querySelector('dialog[open]')) return false
     return !cancel.disabled && inView(remaining) && inView(message) && inView(cancel)
   }
-  function show(undo) {
-    const seconds = Math.max(0, Math.ceil(undo.remainingMs / 1000))
+  // Core counts an automatic send in real time, so the card keeps its own deadline and keeps
+  // showing the truth while it is behind another window.
+  let clock
+  function paint(remainingMs, total) {
+    const seconds = Math.max(0, Math.ceil(remainingMs / 1000))
     remaining.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
-    bar.style.width = Math.min(100, undo.remainingMs * 100 / (undo.remainingMs + undo.visibleMs || 1)) + '%'
+    bar.style.width = Math.min(100, remainingMs * 100 / (total || 1)) + '%'
     bar.style.animation = 'none'
+  }
+  function show(undo) {
+    const total = undo.remainingMs + undo.visibleMs
+    clock = undo.phase === 'counting' ? { deadline: performance.now() + undo.remainingMs, total } : undefined
+    paint(undo.remainingMs, total)
   }
   const draft = session.delivery
   const last = session.messages.at(-1)
@@ -171,7 +179,8 @@ export function bindVisibleCard(ctx, root, session) {
     } catch {
       interrupt()
       nextPulse = performance.now() + 1800
-      if (card.isConnected) remaining.textContent = t('delivery_paused')
+      // 只有真的靠可见时长计时才可能暂停。自动发送仍按真实时间走，不能谎称已暂停。
+      if (!clock && card.isConnected) remaining.textContent = t('delivery_paused')
     } finally {
       pending = false
     }
@@ -180,6 +189,7 @@ export function bindVisibleCard(ctx, root, session) {
     if (listeners.signal.aborted) return
     if (!card.isConnected) return listeners.abort()
     const now = performance.now()
+    if (clock) paint(Math.max(0, clock.deadline - now), clock.total)
     const readable = visible()
     if (!readable || now - lastCheck > 1000) interrupt()
     lastCheck = now

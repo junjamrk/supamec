@@ -7,8 +7,11 @@ struct NativeRoomUndoCard: View {
   let card: SessionDelivery
   let undo: SessionDelivery.Undo
 
+  /// 可见时的上报之间也要照常倒数，所以优先用卡片自己按真实时间算出的剩余。
+  private var remainingMs: Int { room.undoRemainingMs ?? undo.remainingMs }
+
   private var remaining: String {
-    let seconds = Int(ceil(Double(max(0, undo.remainingMs)) / 1000))
+    let seconds = Int(ceil(Double(max(0, remainingMs)) / 1000))
     return String(format: "%d:%02d", seconds / 60, seconds % 60)
   }
 
@@ -29,7 +32,7 @@ struct NativeRoomUndoCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       .background(NativeRoomUndoPreview(visibility: room.visibility, card: card).accessibilityHidden(true))
-      ProgressView(value: duration > 0 ? min(1, max(0, Double(undo.remainingMs) / duration)) : 0)
+      ProgressView(value: duration > 0 ? min(1, max(0, Double(remainingMs) / duration)) : 0)
         .tint(.orange)
         .accessibilityLabel(sessionText("conv_undo_window"))
         .accessibilityValue(remaining)
