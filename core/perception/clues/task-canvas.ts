@@ -61,7 +61,7 @@ export function projectCanvas(store:Store,owner:string,visible:CardInput[],verif
   const states=new Map(items.map(item=>[item.id,item.state]))
   const cards=items.map(item=>{
     const parents=links.requires(item.id)
-    const waitingFor=parents.filter(id=>states.has(id) && states.get(id)!=='done')
+    const waitingFor=parents.filter(id=>states.get(id)!=='done')
     const unverifiedWait=parents.some(id=>!states.has(id))
     const readiness:'waiting'|'ready'|'paused'|'done'=item.state==='done'?'done':item.state==='snoozed'?'paused':
       waitingFor.length || unverifiedWait ? 'waiting' : 'ready'

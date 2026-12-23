@@ -138,8 +138,9 @@ export class TaskLines {
       }else this.db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(this.owner,input.card)
     } else {
       const line=normalized(input)
-      check(line.from)
-      check(line.to)
+      // 另一端离开账本后这条线仍然挡着后件，本人必须还能删掉它。
+      if(input.action==='link'){check(line.from);check(line.to)}
+      else if(!cards.has(line.from) && !cards.has(line.to))check(line.from)
       if(line.from===line.to || input.action==='link' && this.cycle(line))throw new CanvasConflict(409,'任务不能循环等待')
       this.db.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,event,changed_at,scheduled_at)
         VALUES(?,?,?,?,?,NULL,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
