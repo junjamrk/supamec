@@ -9,6 +9,7 @@ import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
 import type { ChatScope } from '../derive/chat-intake.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
+import { issueDate } from '../reading/brief.ts'
 import { ReadingWork, retryableWaits, type WorkBatch } from '../reading/work.ts'
 import { Store } from '../storage/store.ts'
 
@@ -196,5 +197,27 @@ describe('重启后的判断重试', () => {
     // 真实启动顺序：先 start，来源随后挂上会话。
     boot()
     assert.equal(judging(), 1)
+  })
+})
+
+// 一天一次的简报截到当天，重试过的那段消息比这期简报早一天以上。
+describe('重试窗口的简报行', () => {
+  const zone = 'Asia/Shanghai'
+  const cut = Date.parse('2026-12-11T01:00:00.000Z')
+  const day = 24 * 60 * 60 * 1000
+
+  it('重试成功后，上一天那段消息的简报行照样显示，并带上消息当天的日期', () => {
+    const placed = issueDate(cut, cut - 60_000, cut - day - 3_600_000, true, zone)
+    assert.deepEqual(placed, { date: '12月10日' })
+  })
+
+  it('没重试过的旧消息仍然不进这期简报', () => {
+    assert.equal(issueDate(cut, cut - 60_000, cut - day - 3_600_000, false, zone), undefined)
+  })
+
+  it('当天的消息不加日期，记录过早或时间在截点之后的都不进来', () => {
+    assert.deepEqual(issueDate(cut, cut - 60_000, cut - 3_600_000, false, zone), { date: null })
+    assert.equal(issueDate(cut, cut - 2 * day, cut - 3_600_000, true, zone), undefined)
+    assert.equal(issueDate(cut, cut - 60_000, cut + 60_000, true, zone), undefined)
   })
 })
