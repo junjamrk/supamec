@@ -77,7 +77,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
 
   /** `queuedMs` is how long the message waited in the reading queue before the twin read it.
    * `releasedMs` ties the reply to a predecessor that finished that long ago, `followUp` makes it a clock-driven nudge. */
-  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean; sleptMs?: number }) {
+  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean
+    sleptMs?: number; historyLane?: boolean }) {
     for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
       await clock.advanceBy(1000)
       archive(add(author, body))
@@ -94,9 +95,11 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     const receivedAt = now()
     const lane = { key: 'lane-1', client: { archiveAccess: 'private' }, scope: { owner, project: 'demo', connector: 'slack',
       sessionOwner: member, stream: dm, aliases: [], sensitivity: 'unknown', session: record.id, direct: true, timeZone: 'UTC' } }
-    if (prepared?.followUp) {
-      store.context.services.readingLane = () => lane as never
-      new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt, true, true, 'direct')
+    if (prepared?.followUp) store.context.services.readingLane = () => lane as never
+    // 催办和前件办结的那一条在阅读队列里都有行。`historyLane` 表示它是停机后补读到的。
+    if (prepared?.followUp || prepared?.releasedMs !== undefined) {
+      new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt,
+        !prepared.historyLane, true, 'direct')
     }
     if (prepared) await clock.advanceBy(prepared.queuedMs)
     route.confirmHead = confirmHead
@@ -240,6 +243,13 @@ describe('overdue and backlogged automatic replies', () => {
     })
     assert.equal(late.gate.getIntent(owner, held.key)?.autonomy, 'ask')
     assert.deepEqual(late.sent, [], '恢复后才读到的办结不能自动回')
+  })
+
+  it('caps a released reply at ask when the completion that released it was read from the history lane', async t => {
+    const offline = conversation(t, '在的，你现在过来吧。')
+    const recovered = await offline.arm({ queuedMs: 1000, replyRisk: 'clear', releasedMs: 1000, historyLane: true })
+    assert.equal(offline.gate.getIntent(owner, recovered.key)?.autonomy, 'ask')
+    assert.deepEqual(offline.sent, [], '停机期间写下的办结，再新也不能放行自动发出')
   })
 
   it('caps a reply at ask when the message was written past the window ago, however fresh the poll is', async t => {
