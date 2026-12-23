@@ -169,6 +169,27 @@ describe('Inline workflow results', () => {
     }
   }
 
+  it('runs every step of a long pipeline, because finished steps free the run allowance', async (t) => {
+    const fx = harnessFixture(t, 0, { orchestration: true })
+    const tool = fx.tool('run_workflow')
+    const result = await tool.execute(
+      tool.inputSchema.parse({
+        mode: 'pipeline',
+        steps: Array.from({ length: 7 }, (_, i) => ({
+          id: `s${i}`,
+          agent: { handle: `h${i}`, agentSpecId: 'child', prompt: `CHILD JOB ${i}`, timeoutMs: 5_000 },
+        })),
+      }),
+      fx.context(),
+    ) as { ok?: boolean; error?: string; results?: Array<{ id: string }> }
+    assert.equal(result.ok, true, `a seven-step pipeline must finish: ${result.error ?? ''}`)
+    assert.equal(result.results?.length, 7)
+    assert.equal(
+      fx.store.harness.listSessions({ runId: fx.run.runId }).filter(s => s.agentSpecId === 'child').length, 7,
+      'each step ran as its own child of the caller',
+    )
+  })
+
   it('stops the workflow and keeps the wakeup when the caller aborts the request', async (t) => {
     const fx = harnessFixture(t, 50, { wakeupCoalesceMs: 300, orchestration: true })
     const abort = new AbortController()
