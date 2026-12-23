@@ -608,13 +608,18 @@ const server = createServer(async (req, res) => {
     if (
       req.method === 'GET' &&
       (pathname === '/' || pathname === '/index.html' ||
+       pathname === '/parallel-run' || pathname === '/parallel-run.html' ||
+       pathname === '/liquid-glass' || pathname === '/liquid-glass.html' ||
        pathname === '/mobile' || pathname === '/mobile/' || pathname === '/mobile.html' ||
        pathname === '/styles.css' || pathname === '/mobile.css' ||
        pathname === '/app.js' || pathname === '/mobile.js' ||
-       pathname === '/runtime-ui.js' || pathname === '/me-ui.js' || pathname === '/theme-engine.js' || pathname === '/i18n.js')
+       pathname === '/runtime-ui.js' || pathname === '/me-ui.js' || pathname === '/theme-engine.js' || pathname === '/i18n.js' ||
+       pathname === '/parallel-run.js' || pathname === '/liquid-glass.js')
     ) {
       const rel =
         pathname === '/' ? 'index.html' :
+        pathname === '/parallel-run' ? 'parallel-run.html' :
+        pathname === '/liquid-glass' ? 'liquid-glass.html' :
         (pathname === '/mobile' || pathname === '/mobile/') ? 'mobile.html' :
         pathname.slice(1)
       const filePath = join(PUBLIC_DIR, rel)

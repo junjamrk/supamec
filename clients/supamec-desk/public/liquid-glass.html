@@ -1,0 +1,512 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Liquid Glass — WebGL2 Refraction &amp; Spring Physics Prototype</title>
+  <style>
+    :root {
+      --ink: #0f172a;
+      --ink-soft: rgba(15, 23, 42, 0.72);
+      --glass-border: rgba(255, 255, 255, 0.45);
+      --radius-card: 24px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      color: var(--ink);
+      overflow-x: hidden;
+      background: #e9eef7;
+    }
+
+    body.dark-scene {
+      --ink: #f8fafc;
+      --ink-soft: rgba(248, 250, 252, 0.72);
+      background: #090d16;
+    }
+
+    /* Fullscreen WebGL2 refraction canvas (renders backdrop + all refractive lenses) */
+    #gl-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    /* DOM layer sits cleanly above WebGL2; glass elements have transparent bg so WebGL2 shines through */
+    .stage {
+      position: relative;
+      z-index: 2;
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 36px 24px 80px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand-title {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+    }
+
+    .brand-sub {
+      font-size: 13px;
+      color: var(--ink-soft);
+      margin-top: 4px;
+    }
+
+    /* Glass surface primitive (WebGL2 renders the real refraction underneath) */
+    .glass {
+      position: relative;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.36);
+      box-shadow:
+        0 12px 32px -12px rgba(15, 23, 42, 0.16),
+        inset 0 1px 0 rgba(255, 255, 255, 0.48);
+      user-select: none;
+    }
+
+    body.dark-scene .glass {
+      background: rgba(255, 255, 255, 0.03);
+      border-color: rgba(255, 255, 255, 0.22);
+      box-shadow:
+        0 14px 36px -12px rgba(0, 0, 0, 0.55),
+        inset 0 1px 0 rgba(255, 255, 255, 0.25);
+    }
+
+    /* Fallback when WebGL2 is unavailable */
+    body.no-webgl .glass {
+      backdrop-filter: blur(18px) saturate(180%);
+      -webkit-backdrop-filter: blur(18px) saturate(180%);
+      background: rgba(255, 255, 255, 0.28);
+    }
+
+    /* Segmented Tabs with sliding glass indicator */
+    .tabs-shell {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      padding: 4px;
+      border-radius: 999px;
+      gap: 2px;
+    }
+
+    .tab-indicator {
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      height: calc(100% - 8px);
+      border-radius: 999px;
+      pointer-events: none;
+      background: rgba(255, 255, 255, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.55);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.1);
+    }
+
+    .tab-btn {
+      position: relative;
+      z-index: 1;
+      border: 0;
+      background: transparent;
+      color: var(--ink-soft);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 7px 16px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: color 180ms ease;
+    }
+
+    .tab-btn.active { color: var(--ink); }
+
+    /* Grid Layout */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+
+    .card {
+      border-radius: var(--radius-card);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .card-tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.25);
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    /* Glass Pill Buttons */
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .glass-btn {
+      border-radius: 999px;
+      padding: 10px 20px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      will-change: transform;
+    }
+
+    .glass-btn.accent {
+      background: rgba(37, 99, 235, 0.14);
+      border-color: rgba(147, 197, 253, 0.55);
+    }
+
+    /* Spring Toggle Switches */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 0;
+    }
+
+    .switch-label {
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .switch-desc {
+      font-size: 11.5px;
+      color: var(--ink-soft);
+      margin-top: 2px;
+    }
+
+    .glass-switch {
+      position: relative;
+      width: 56px;
+      height: 32px;
+      border-radius: 999px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 220ms ease;
+    }
+
+    .glass-switch.on {
+      background: rgba(34, 197, 94, 0.22);
+      border-color: rgba(134, 239, 172, 0.6);
+    }
+
+    .switch-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.88);
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.2);
+      pointer-events: none;
+      will-change: transform;
+    }
+
+    /* Refractive Slider */
+    .slider-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .slider-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+
+    .slider-val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-soft);
+    }
+
+    .glass-slider {
+      position: relative;
+      height: 34px;
+      border-radius: 999px;
+      cursor: grab;
+      display: flex;
+      align-items: center;
+      padding: 0 6px;
+      touch-action: none;
+    }
+
+    .glass-slider:active { cursor: grabbing; }
+
+    .slider-track-fill {
+      position: absolute;
+      left: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.45);
+      pointer-events: none;
+    }
+
+    .slider-knob {
+      position: relative;
+      width: 40px;
+      height: 24px;
+      border-radius: 999px;
+      pointer-events: none;
+      will-change: transform;
+    }
+
+    /* Slide-to-Confirm */
+    .confirm-track {
+      position: relative;
+      height: 52px;
+      border-radius: 999px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 4px;
+      overflow: hidden;
+      touch-action: none;
+    }
+
+    .confirm-track.confirmed {
+      background: rgba(34, 197, 94, 0.24);
+      border-color: rgba(134, 239, 172, 0.65);
+    }
+
+    .confirm-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-soft);
+      pointer-events: none;
+      letter-spacing: -0.01em;
+    }
+
+    .confirm-knob {
+      position: absolute;
+      left: 4px;
+      top: 4px;
+      width: 44px;
+      height: 44px;
+      border-radius: 999px;
+      display: grid;
+      place-items: center;
+      cursor: grab;
+      font-weight: 700;
+      font-size: 16px;
+      color: var(--ink);
+      will-change: transform;
+    }
+
+    .confirm-knob:active { cursor: grabbing; }
+
+    /* Draggable Free-Floating Lens */
+    .floating-lens {
+      position: fixed;
+      right: 34px;
+      bottom: 34px;
+      width: 248px;
+      border-radius: 26px;
+      padding: 16px 18px;
+      z-index: 20;
+      cursor: grab;
+      touch-action: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .floating-lens:active { cursor: grabbing; }
+
+    .lens-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-soft);
+    }
+
+    .lens-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #22c55e;
+    }
+
+    .status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--ink-soft);
+      padding: 0 4px;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gl-canvas" aria-hidden="true"></canvas>
+
+  <main class="stage">
+    <header class="topbar">
+      <div>
+        <h1 class="brand-title">Liquid Glass · WebGL2 Lens UI</h1>
+        <p class="brand-sub">Real-time optical refraction, chromatic dispersion &amp; spring physics (drag the floating lens or play with controls)</p>
+      </div>
+
+      <!-- Scene Switcher Tabs -->
+      <div class="glass tabs-shell" data-glass data-radius="999" id="scene-tabs">
+        <div class="tab-indicator glass" data-glass data-radius="999" id="tab-indicator"></div>
+        <button class="tab-btn active" data-scene="sunset">Sunset Mesh</button>
+        <button class="tab-btn" data-scene="editorial">Editorial Grid</button>
+        <button class="tab-btn" data-scene="dark">Dark Aurora</button>
+      </div>
+    </header>
+
+    <div class="grid">
+      <!-- Card 1: Buttons & Slide to Confirm -->
+      <section class="glass card" data-glass data-radius="24">
+        <div class="card-head">
+          <h2 class="card-title">Tactile Glass Buttons</h2>
+          <span class="card-tag">Spring 380 / 22</span>
+        </div>
+        <div class="btn-row">
+          <button class="glass glass-btn" data-glass data-radius="999" data-spring-btn>
+            <span>✦</span><span>Explore Lens</span>
+          </button>
+          <button class="glass glass-btn accent" data-glass data-radius="999" data-spring-btn>
+            <span>Confirm Action</span>
+          </button>
+          <button class="glass glass-btn" data-glass data-radius="999" data-spring-btn id="btn-pulse">
+            <span>Pulse All</span>
+          </button>
+        </div>
+
+        <div class="card-head" style="margin-top:6px">
+          <h3 class="card-title" style="font-size:13.5px">Slide to Confirm</h3>
+          <span class="card-tag" id="confirm-state">Ready</span>
+        </div>
+        <div class="glass confirm-track" data-glass data-radius="999" id="confirm-track">
+          <span class="confirm-label" id="confirm-label">Slide to confirm →</span>
+          <div class="glass confirm-knob" data-glass data-radius="999" id="confirm-knob">→</div>
+        </div>
+      </section>
+
+      <!-- Card 2: Live Optical Shader Controls -->
+      <section class="glass card" data-glass data-radius="24">
+        <div class="card-head">
+          <h2 class="card-title">Live WebGL2 Optics</h2>
+          <span class="card-tag" id="gl-badge">WebGL2 Active</span>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div class="switch-label">Optical Refraction</div>
+            <div class="switch-desc">Bend background light via SDF lens normals</div>
+          </div>
+          <div class="glass glass-switch on" data-glass data-radius="999" role="switch" aria-checked="true" tabindex="0" id="sw-refract">
+            <div class="switch-thumb"></div>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div class="switch-label">Chromatic Dispersion</div>
+            <div class="switch-desc">RGB prism split along curved glass edges</div>
+          </div>
+          <div class="glass glass-switch on" data-glass data-radius="999" role="switch" aria-checked="true" tabindex="0" id="sw-chroma">
+            <div class="switch-thumb"></div>
+          </div>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-meta">
+            <span>Refraction Strength</span>
+            <span class="slider-val" id="val-refract">1.00×</span>
+          </div>
+          <div class="glass glass-slider" data-glass data-radius="999" id="sl-refract" data-value="0.65">
+            <div class="slider-track-fill"></div>
+            <div class="glass slider-knob" data-glass data-radius="999"></div>
+          </div>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-meta">
+            <span>Frosted Dispersion Blur</span>
+            <span class="slider-val" id="val-blur">6.0 px</span>
+          </div>
+          <div class="glass glass-slider" data-glass data-radius="999" id="sl-blur" data-value="0.40">
+            <div class="slider-track-fill"></div>
+            <div class="glass slider-knob" data-glass data-radius="999"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="status-strip">
+      <span id="perf-info">Single-pass WebGL2 renderer · pauses automatically when springs rest</span>
+      <span>Inspired by <strong>bilalgursen/liquid-glass</strong></span>
+    </div>
+  </main>
+
+  <!-- Free-floating Draggable Magnifying Lens -->
+  <aside class="glass floating-lens" data-glass data-radius="26" id="floating-lens">
+    <div class="lens-badge"><span class="lens-dot"></span><span>Draggable Lens</span></div>
+    <div style="font-size:14.5px;font-weight:700;letter-spacing:-0.015em">Drag me over text &amp; shapes</div>
+    <div style="font-size:12px;color:var(--ink-soft);line-height:1.4">
+      Watch the curved SDF bevel refract typography and color edges in real time.
+    </div>
+  </aside>
+
+  <script type="module" src="/liquid-glass.js"></script>
+</body>
+</html>

@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Parallel Run Visualization — Interactive Prototype</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --shell-bg: #f5f5f7;
+      --panel-bg: #ffffff;
+      --ink: #18181b;
+      --muted: #71717a;
+      --subtle: #a1a1aa;
+      --line: #e4e4e7;
+      --line-soft: #efefef;
+      --blue-bg: #eff6ff;
+      --blue-fg: #2563eb;
+      --blue-dot: #3b82f6;
+      --green-bg: #ecfdf5;
+      --green-fg: #15803d;
+      --green-line: #22c55e;
+      --amber-bg: #fffbeb;
+      --amber-fg: #b45309;
+      --badge-num-bg: #f4f4f5;
+      --radius-outer: 22px;
+      --radius-inner: 16px;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 36px 20px 48px;
+      gap: 20px;
+    }
+
+    /* Subtle demo controls above the card */
+    .demo-toolbar {
+      width: 100%;
+      max-width: 560px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      background: #f4f4f5;
+      padding: 3px;
+      border-radius: 999px;
+      border: 1px solid rgba(0, 0, 0, 0.05);
+    }
+
+    .pill-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease;
+    }
+
+    .pill-btn:hover { color: var(--ink); }
+    .pill-btn.active {
+      background: #ffffff;
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    /* Main Parallel Run Card */
+    .run-card {
+      width: 100%;
+      max-width: 560px;
+      background: var(--shell-bg);
+      border-radius: var(--radius-outer);
+      border: 1px solid rgba(0, 0, 0, 0.06);
+      box-shadow:
+        0 18px 44px -16px rgba(0, 0, 0, 0.09),
+        0 2px 8px -2px rgba(0, 0, 0, 0.04);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: all 320ms var(--ease-out);
+    }
+
+    /* Header */
+    .run-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 2px 4px;
+    }
+
+    .run-brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+    }
+
+    .run-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: #18181b;
+      color: #ffffff;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+    }
+
+    .run-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.25;
+      color: var(--ink);
+    }
+
+    .run-subtitle {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.3;
+      margin-top: 1px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      transition: background 240ms ease, color 240ms ease;
+    }
+
+    .status-pill.working {
+      background: var(--blue-bg);
+      color: var(--blue-fg);
+    }
+
+    .status-pill.done {
+      background: var(--green-bg);
+      color: var(--green-fg);
+    }
+
+    .status-pill.stopped {
+      background: var(--amber-bg);
+      color: var(--amber-fg);
+    }
+
+    .pulse-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: currentColor;
+      animation: pulseDot 1.35s ease-in-out infinite;
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.42; transform: scale(0.82); }
+    }
+
+    /* Inner White Execution Tree Panel */
+    .tree-panel {
+      background: var(--panel-bg);
+      border-radius: var(--radius-inner);
+      border: 1px solid rgba(0, 0, 0, 0.06);
+      padding: 16px 16px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    /* Root Prompt */
+    .root-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .root-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--ink);
+      margin-top: 6px;
+      margin-left: 4px;
+      flex-shrink: 0;
+    }
+
+    .root-prompt {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink);
+      line-height: 1.42;
+      letter-spacing: -0.01em;
+    }
+
+    /* Split Node */
+    .split-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding-left: 1px;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 260ms var(--ease-out), transform 260ms var(--ease-out);
+    }
+
+    .split-row.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Branches Tree Container */
+    .branches {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding-left: 20px;
+    }
+
+    /* Vertical trunk line from split icon down */
+    .branches::before {
+      content: "";
+      position: absolute;
+      left: 7.5px;
+      top: -4px;
+      bottom: 18px;
+      width: 1.25px;
+      background: var(--line);
+      transition: background 300ms ease;
+    }
+
+    .branches.all-done::before {
+      background: #86efac;
+    }
+
+    .branch {
+      position: relative;
+      padding: 4px 0 4px 6px;
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 280ms var(--ease-out), transform 280ms var(--ease-out);
+    }
+
+    .branch.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Curved L-shaped connector per branch */
+    .branch-elbow {
+      position: absolute;
+      left: -12.5px;
+      top: -2px;
+      width: 14px;
+      height: 17px;
+      border-left: 1.25px solid var(--line);
+      border-bottom: 1.25px solid var(--line);
+      border-bottom-left-radius: 8px;
+      pointer-events: none;
+      transition: border-color 300ms ease;
+    }
+
+    .branch.done .branch-elbow {
+      border-color: #4ade80;
+    }
+
+    .branch-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+      padding: 3px 4px;
+      margin: -3px -4px;
+      border-radius: 8px;
+      transition: background 140ms ease;
+    }
+
+    .branch-head:hover {
+      background: rgba(0, 0, 0, 0.025);
+    }
+
+    .branch-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .node-glyph {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+    }
+
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border-radius: 999px;
+      border: 1.75px solid #dbeafe;
+      border-top-color: var(--blue-fg);
+      animation: spin 0.72s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .check-circle {
+      width: 15px;
+      height: 15px;
+      border-radius: 999px;
+      background: #16a34a;
+      color: #ffffff;
+      display: grid;
+      place-items: center;
+      animation: popIn 240ms var(--ease-out);
+    }
+
+    .stop-circle {
+      width: 15px;
+      height: 15px;
+      border-radius: 999px;
+      background: #e4e4e7;
+      color: #52525b;
+      display: grid;
+      place-items: center;
+    }
+
+    @keyframes popIn {
+      0% { transform: scale(0.65); opacity: 0.3; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+
+    .branch-title {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      letter-spacing: -0.01em;
+    }
+
+    .branch.done .branch-title {
+      font-weight: 600;
+    }
+
+    .branch-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--subtle);
+      font-variant-numeric: tabular-nums;
+      font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+    }
+
+    .chevron {
+      width: 12px;
+      height: 12px;
+      color: var(--subtle);
+      transition: transform 220ms var(--ease-out);
+    }
+
+    .branch.expanded .chevron {
+      transform: rotate(90deg);
+    }
+
+    /* Smooth Accordion Sub-steps */
+    .accordion {
+      display: grid;
+      grid-template-rows: 0fr;
+      transition: grid-template-rows 300ms var(--ease-out), opacity 240ms ease;
+      opacity: 0;
+    }
+
+    .branch.expanded .accordion {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+
+    .accordion-inner {
+      overflow: hidden;
+    }
+
+    .substeps {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 6px 0 3px 22px;
+      margin-left: 7px;
+      border-left: 1.25px solid var(--line-soft);
+    }
+
+    .substep {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.35;
+      opacity: 0;
+      transform: translateY(3px);
+      transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
+    }
+
+    .substep.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .substep.retry {
+      color: var(--amber-fg);
+    }
+
+    .substep-ico {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      color: var(--subtle);
+    }
+
+    .substep.retry .substep-ico {
+      color: #d97706;
+    }
+
+    /* Collapsed Green Summary Line */
+    .takeaway-wrap {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows 280ms var(--ease-out), opacity 240ms ease;
+    }
+
+    .branch.done .takeaway-wrap {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+
+    .takeaway-inner {
+      overflow: hidden;
+    }
+
+    .takeaway {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 0 2px 24px;
+      font-size: 12px;
+      font-weight: 500;
+      color: #16a34a;
+      line-height: 1.35;
+    }
+
+    /* Final Synthesis / Answer Section */
+    .answer-section {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transition: grid-template-rows 340ms var(--ease-out), opacity 280ms ease;
+    }
+
+    .answer-section.visible {
+      grid-template-rows: 1fr;
+      opacity: 1;
+    }
+
+    .answer-inner {
+      overflow: hidden;
+    }
+
+    .answer-block {
+      padding-top: 6px;
+      border-top: 1px solid var(--line-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .answer-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .answer-lead {
+      padding-left: 24px;
+      font-size: 13px;
+      color: var(--ink);
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 240ms var(--ease-out), transform 240ms var(--ease-out);
+    }
+
+    .answer-lead.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .answer-points {
+      padding-left: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .answer-point {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.5px;
+      color: #3f3f46;
+      line-height: 1.4;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 260ms var(--ease-out), transform 260ms var(--ease-out);
+    }
+
+    .answer-point.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    .num-badge {
+      width: 17px;
+      height: 17px;
+      border-radius: 5px;
+      background: var(--badge-num-bg);
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 600;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Footer Bar */
+    .run-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 2px 4px 0;
+    }
+
+    .metrics {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .metric {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      position: relative;
+    }
+
+    .metric + .metric::before {
+      content: "";
+      position: absolute;
+      left: -8px;
+      top: 4px;
+      bottom: 4px;
+      width: 1px;
+      background: #e4e4e7;
+    }
+
+    .metric-label {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.2;
+    }
+
+    .metric-val {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+      font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+      line-height: 1.3;
+    }
+
+    .action-btn {
+      border: 0;
+      background: #18181b;
+      color: #ffffff;
+      font-size: 12.5px;
+      font-weight: 600;
+      height: 34px;
+      min-width: 84px;
+      padding: 0 20px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: transform 140ms ease, background 160ms ease, opacity 160ms ease;
+    }
+
+    .action-btn:hover {
+      background: #27272a;
+    }
+
+    .action-btn:active {
+      transform: scale(0.97);
+    }
+
+    .hint-caption {
+      font-size: 11.5px;
+      color: var(--subtle);
+      text-align: center;
+      max-width: 560px;
+    }
+  </style>
+</head>
+<body>
+  <div class="demo-toolbar">
+    <div class="pill-group" id="scenario-pills">
+      <button class="pill-btn active" data-scenario="ebike">E-bike Research</button>
+      <button class="pill-btn" data-scenario="supamec">Codebase Audit</button>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <div class="pill-group" id="speed-pills">
+        <button class="pill-btn active" data-speed="1">1×</button>
+        <button class="pill-btn" data-speed="1.8">1.8×</button>
+      </div>
+      <div class="pill-group" id="lang-pills">
+        <button class="pill-btn active" data-lang="en">EN</button>
+        <button class="pill-btn" data-lang="zh">中文</button>
+      </div>
+    </div>
+  </div>
+
+  <section class="run-card" aria-live="polite">
+    <header class="run-header">
+      <div class="run-brand">
+        <div class="run-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h8" />
+            <circle cx="16.5" cy="14.5" r="3.5" />
+            <path d="m19 17 2.5 2.5" />
+            <path d="M8 7h5" />
+            <path d="M8 11h3" />
+          </svg>
+        </div>
+        <div>
+          <div class="run-title" id="hdr-title">Research run</div>
+          <div class="run-subtitle" id="hdr-sub">3 agents in parallel</div>
+        </div>
+      </div>
+      <div class="status-pill working" id="status-pill">
+        <span class="pulse-dot" id="status-dot"></span>
+        <span id="status-text">Planning</span>
+      </div>
+    </header>
+
+    <div class="tree-panel">
+      <div class="root-row">
+        <span class="root-dot" aria-hidden="true"></span>
+        <div class="root-prompt" id="root-prompt"></div>
+      </div>
+
+      <div class="split-row" id="split-row">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="6" y1="3" x2="6" y2="15" />
+          <circle cx="18" cy="6" r="3" />
+          <circle cx="6" cy="18" r="3" />
+          <path d="M18 9a9 9 0 0 1-9 9" />
+        </svg>
+        <span id="split-text"></span>
+      </div>
+
+      <div class="branches" id="branches"></div>
+
+      <div class="answer-section" id="answer-section">
+        <div class="answer-inner">
+          <div class="answer-block">
+            <div class="answer-head">
+              <span class="node-glyph" id="answer-glyph"></span>
+              <span id="answer-heading"></span>
+            </div>
+            <div class="answer-lead" id="answer-lead"></div>
+            <div class="answer-points" id="answer-points"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="run-footer">
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-label" id="lbl-time">Time</span>
+          <span class="metric-val" id="val-time">0.0s</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label" id="lbl-sources">Sources</span>
+          <span class="metric-val" id="val-sources">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label" id="lbl-tokens">Tokens</span>
+          <span class="metric-val" id="val-tokens">0</span>
+        </div>
+      </div>
+      <button class="action-btn" id="action-btn">Stop</button>
+    </footer>
+  </section>
+
+  <p class="hint-caption" id="hint-caption">
+    Click any task row after completion to expand/collapse its live trace steps.
+  </p>
+
+  <script type="module" src="/parallel-run.js"></script>
+</body>
+</html>
