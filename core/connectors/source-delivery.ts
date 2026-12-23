@@ -95,6 +95,11 @@ export class SourceDelivery {
     const confirmHead = async (row: Change) => {
       const to = new Date(this.clock.now().getTime() + headLookaheadMs).toISOString()
       if (!this.active || row.stream !== target || to < row.occurredAt) return false
+      // 按位置或按线程取历史的来源，翻窗口答不出这个问题，由它自己回答。
+      if (connector.confirmHead) {
+        const confirmed = await this.track(connector.confirmHead(target, row, to, member, this.link.version))
+        return this.active && confirmed
+      }
       const { items, next, gaps } = await this.track(connector.backfill(target, row.occurredAt, to))
       // 来源自己标出的缺口就是「这段没读全」，不能用来证明后面没有更新的消息。
       return this.active && !next && !gaps.length && items.length > 0 && items.every(item => item.id === row.id)
