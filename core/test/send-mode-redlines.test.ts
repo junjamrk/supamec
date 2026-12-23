@@ -1418,6 +1418,39 @@ describe('commitment red line on everyday acceptances', () => {
       ['Can you review the deck?', 'Will do, before noon.'],
       ['Could you fix the link?', "On it, I'll ping you."],
       ['Can you join at eight?', 'Absolutely, see you then.'],
+      // 邀约、约时间、定方案、定价、批准、派活：一句应承就把本人绑住了，再短也先问。
+      ['明天一起吃饭吗？', '好的'],
+      ['周五来开会吗？', '来的'],
+      ['周五下午你来吗？', '嗯'],
+      ['这个你来做？', '行'],
+      ['你负责这个吧？', '好'],
+      ['Are you free Friday at 3?', 'Yes'],
+      ['Shall we meet at 3?', 'Sure'],
+      ['Want to join us?', 'Yes'],
+      ['ok to merge?', 'Yes'],
+      ['可以合并吗？', '可以'],
+      ['今天能把报告发我吗？', '可以'],
+      ['我们定周三？', '好'],
+      ['Can we go with option B?', 'Yes'],
+      ['那就按 B 方案？', '行'],
+      ['这个价格你接受吗？', '可以'],
+      ['下周你值班？', '好的'],
+      ['下周三的评审你参加吗？', '好的'],
+      ['晚上七点开吗？', '可以'],
+      ['这个任务分给你？', '行'],
+      ['报价按八折走？', '好的'],
+      ['周末加个班？', '嗯'],
+      ['我把客户拉给你对接？', '可以'],
+      ['咱们改到周四行吗？', '行'],
+      ['你来主持这次会？', '好'],
+      ['这事你来拍板？', '可以'],
+      ['新同事的带教交给你？', '好的'],
+      ['Can we lock the scope today?', 'Yes'],
+      ['Shall I put you down for Friday?', 'Sure'],
+      ['Are you ok with 20% off?', 'Yes'],
+      ['Would Tuesday work for you?', 'Yes'],
+      ['Join the sync at four?', 'Yes'],
+      ['Mind owning the rollout?', 'Sure'],
     ] as const
     for (const [question, reply] of commitments) {
       assert.ok(judge(question, reply).includes('commitment'), `${question} -> ${reply}`)
@@ -1448,9 +1481,31 @@ describe('commitment red line on everyday acceptances', () => {
       ['构建跑完了吗？', '跑完了，全绿。'],
       ['Did the deploy finish?', 'Yes, all green.'],
       ['Is the dashboard still up?', 'Yes, it is up.'],
+      ['Is the server up?', 'Yes.'],
+      // 问的是已经成立或已经发生的事，一句"好"只是在陈述事实，不是答应什么。
+      ['昨天的报表导出了吗？', '嗯，昨天就导出了。'],
+      ['周报附件补齐了吗？', '嗯，补齐了。'],
+      ['系统支持批量导入吗？', '可以，后台能传表格。'],
+      ['这个版本有没有修复那个崩溃？', '嗯，已经修了。'],
+      ['会议纪要发群里了吗？', '收到，已经发了。'],
+      ['客户是不是已经签字了？', '嗯，签完了。'],
+      ['构建产物上传了吗？', '嗯，上传了。'],
+      ['那份材料他们退回了吗？', '收到，已经退回了。'],
+      ['新人的账号开通了吗？', '嗯，开通了。'],
+      ['文档里有没有写限额？', '嗯，写了。'],
+      ['Has the migration finished?', 'Yes, it finished at noon.'],
+      ['Did you review the PR yesterday?', 'Yes, I looked at it yesterday.'],
+      ['Is the staging box reachable?', 'Yes, it is.'],
+      ['Does the export include images?', 'Yes, it does.'],
+      ['Have the logs rotated already?', 'Yes, overnight.'],
+      ['Was the incident closed?', 'Yes, closed last night.'],
     ] as const
     for (const [question, reply] of informational) {
       assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)
     }
+
+    // 同一段未答的来信里，事实问句后面又来一句邀约，仍要先问。
+    assert.ok(judge('构建跑完了吗？', '好的', ['周五一起吃饭吗？']).includes('commitment'))
+    assert.deepEqual(judge('构建跑完了吗？', '好的', ['结果贴群里了吗？']), [])
   })
 })
