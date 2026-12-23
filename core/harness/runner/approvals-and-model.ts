@@ -87,9 +87,8 @@ export async function resolvePendingApprovalOp(
     runId: session.runId, sessionId, kind: 'approval.resolved', taintTags: waiting.taintTags, payload: resolvedPayload, nowMs: now,
     canonicalSse: { event: 'session.state', payload: { state: 'waiting', blockedReason: null } },
   })
-  const resumable = isExternalCliRuntime(session.runtimeId)
-    ? Boolean(session.nativeSessionId)
-    : core.store.hasResumableTranscript(sessionId)
+  // 不保存原生会话的程序靠本机记录接续，批准之后同样走这条路。
+  const resumable = Boolean(session.nativeSessionId) || core.store.hasResumableTranscript(sessionId)
   if (opts.resumeAfterApprove !== false && resumable) {
     return relaunchSession(sessionId, {
       prompt: `[Policy Approval Granted] Owner approved one call of '${pending.toolName}' (${pending.approvalId}). Continue and execute now.`,

@@ -82,6 +82,7 @@ function startUsageAgent(
   t: { after: (fn: () => void) => void },
   budget?: { maxTokens?: number; maxCostUsd?: number; timeoutMs?: number },
   stall = false,
+  ephemeral = false,
 ): { engine: HarnessEngine; hStore: HarnessStore; prompts: () => string[]; dir: string } {
   const { dir, hStore } = openHarnessStore(t)
   const script = join(dir, 'usage-agent.mjs')
@@ -92,6 +93,7 @@ function startUsageAgent(
   registry.register(new AcpRuntimeAdapter({
     id: 'acp:usage', command: process.execPath, args: [script],
     env: { MOCK_LOG: logPath, ...(stall ? { MOCK_STALL: '1' } : {}) },
+    ...(ephemeral ? { ephemeral } : {}),
   }))
   const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
   hStore.upsertAgentSpec({
@@ -120,6 +122,33 @@ describe('ACP agents in the harness', () => {
     assert.deepEqual(prompts().map((p) => p.includes('update the docs')), [false, true])
     assert.notEqual(hStore.getSession(sessionId)!.blockedReason, 'budget_exceeded')
     assert.ok(hStore.loadTranscript(sessionId).some((m) => m.role === 'user' && m.content.includes('update the docs')))
+  })
+
+  it('不保存原生会话的程序，续问带上先前的对话，定时任务第二次也续得上', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, undefined, false, true)
+    const { run } = engine.startRun({ owner: OWNER, title: 'pi follow-up' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: '列出三个缺陷', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.equal(hStore.getSession(sessionId)!.nativeSessionId, null, '这类程序本来就不存原生会话')
+    assert.doesNotMatch(prompts()[0]!, /UNTRUSTED_DATA/u, '第一轮没有先前的对话')
+
+    await engine.steerSession(sessionId, '现在修第二个')
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    const second = prompts()[1] ?? ''
+    assert.match(second, /现在修第二个/u)
+    assert.match(second, /fixed the bug in a\.ts/u, '续问没有带上先前的回答')
+    assert.match(second, /列出三个缺陷/u, '续问没有带上先前的问题')
+    assert.match(second, /UNTRUSTED_DATA nonce=/u, '先前的对话要当成不可信数据')
+
+    // 定时任务的第二次运行走这条路，原先它直接报「没有可续的原生会话」。
+    await engine.resumeSession(sessionId, { prompt: '继续上次的事', postResultToBoard: false })
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.match(prompts()[2] ?? '', /继续上次的事/u)
+    assert.match(prompts()[2] ?? '', /UNTRUSTED_DATA nonce=/u)
   })
 
   it('still refuses a launch over an owner token limit, keeps the owner message and promises no continuation here', async (t) => {

@@ -284,7 +284,8 @@ export class SessionRunner {
             `No RuntimeAdapter registered for external runtime '${session.runtimeId}'; failing closed without local fallback`,
           )
         }
-        if (session.nativeSessionId && session.nativeSessionId.trim().length > 0) {
+        // 没有原生会话时，启动那一步会把本机存着的前几轮带上，定时任务的第二次运行也接得上。
+        if (session.nativeSessionId?.trim() || this.core.store.hasResumableTranscript(session.sessionId)) {
           return this.launchSession(session.sessionId, {
             prompt: opts.prompt?.trim() || 'Continue.',
             systemPrompt: opts.systemPrompt,
@@ -294,11 +295,8 @@ export class SessionRunner {
             onEvent: opts.onEvent,
           })
         }
-        throw new HarnessPolicyError(
-          'invalid_state',
-          'I1',
-          `External session '${session.sessionId}' has no resumable nativeSessionId`,
-        )
+        throw new HarnessPolicyError('invalid_state', 'I1',
+          `External session '${session.sessionId}' has no resumable nativeSessionId or transcript`)
       }
 
       const followUpPrompt = opts.prompt?.trim() ?? ''

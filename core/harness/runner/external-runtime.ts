@@ -8,7 +8,8 @@ import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
 import { isChiefSpec } from '../chief-spec.ts'
-import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
+import { canSessionReadTaint, sessionSensitivityTags, type AgentSpec, type HarnessRun, type HarnessSession } from '../schema.ts'
+import { wrapUntrustedData } from '../../chief/context-assembler.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../coding-evidence.ts'
 import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
@@ -16,6 +17,24 @@ import { createAcpPermissionBridge } from './acp-permissions.ts'
 import {
   computeExternalAllowedTools, emitTrajectoryLearningSignal, enforcesTokenCap, isClosedSqliteError, recordRunningSessionFailure,
 } from './shared.ts'
+
+/**
+ * 不保存原生会话的程序，续问时只能由产品把本机存着的前几轮带上。口径与 chief/acp-turn.ts 一致：
+ * 最近 20 轮、每轮 4000 字，整段当作不可信数据，本会话读不到的敏感内容一概不带。
+ */
+function withPriorTurns(core: HarnessCoreState, session: HarnessSession, prompt: string): string {
+  if (session.nativeSessionId?.trim()) return prompt
+  if (!canSessionReadTaint(session, sessionSensitivityTags(session))) return prompt
+  const prior = core.store.loadTranscript(session.sessionId)
+    .filter(row => row.role === 'user' || row.role === 'assistant')
+    .slice(-20)
+    .map(row => ({ role: row.role, content: row.content.slice(0, 4000) }))
+  if (prior.length === 0) return prompt
+  const history = wrapUntrustedData(JSON.stringify(prior), {
+    nonce: core.store.contextNonce(session.sessionId), source: 'conversation_history',
+  }).wrapped
+  return `${history}\n\n${prompt}`
+}
 
 export async function startExternalAdapterHandle(
   core: HarnessCoreState,
@@ -120,7 +139,7 @@ export async function startExternalAdapterHandle(
       cwd: session.cwd,
       ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
-      prompt,
+      prompt: withPriorTurns(core, session, prompt),
       systemPrompt,
       sandboxTier: session.sandboxTier,
       maxSensitivity: session.maxSensitivity,
