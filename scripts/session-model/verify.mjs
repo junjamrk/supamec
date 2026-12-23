@@ -24,7 +24,7 @@ async function checkLaunch() {
   assert.deepEqual([...programs.keys()].sort(), [
     'claude-code', 'codex', 'grok', 'opencode', 'opencode2', 'omp', 'antigravity', 'copilot',
     'kimi', 'cursor', 'hermes', 'kiro', 'goose', 'aug', 'kilo', 'mimo-code', 'gemini', 'droid',
-    'qwen-code', 'cline', 'devin', 'codebuddy', 'dsh', 'qoder-cn',
+    'qwen-code', 'cline', 'devin', 'codebuddy', 'dsh', 'qoder-cn', 'pi',
   ].sort())
   for (const {id, detect, acp, homepage, versionArgs} of programs.values()) {
     const command = acp.kind === 'adapter' ? acp.command : detect[0]
@@ -42,6 +42,13 @@ async function checkLaunch() {
   assert.deepEqual(programs.get('dsh').acp.args, ['--profile', 'acp'])
   assert.equal(programs.get('claude-code').acp.command, 'claude-agent-acp')
   assert.equal(programs.get('codex').acp.command, 'codex-acp')
+  assert.equal(programs.get('pi').acp.command, 'pi-acp')
+  assert.equal(programs.get('pi').acp.executableEnv, 'PI_ACP_PI_COMMAND')
+  assert.deepEqual(programs.get('pi').acp.env, { PI_OFFLINE:'1', PI_SKIP_VERSION_CHECK:'1' })
+  for (const option of ['--offline', '--no-tools', '--no-session', '--no-extensions', '--no-mcp']) {
+    assert(programs.get('pi').oneShot.args.includes(option))
+    assert(programs.get('pi').loginStatus.args.includes(option))
+  }
   for (const preset of ['kiro', 'dsh', '__proto__', 'constructor', 'unknown']) {
     assert(!acpLaunchSchema.safeParse({name:'test', preset}).success)
     assert(!acpLaunchSchema.safeParse({name:'test', preset, command:'custom'}).success)

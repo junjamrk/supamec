@@ -1,3 +1,4 @@
+import { showAiLabel } from '../sessions/state.ts'
 import { participantRefSchema, streamSchema } from '../domain.ts'
 import type { ExtensibleSendChannel, OutboundOp, Ref } from '../domain.ts'
 import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, resolveAutonomy, stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
@@ -90,6 +91,12 @@ export function toRevisionMap(
 
 export function defaultManualChannel(ctx: Pick<GateContext, 'channelRouter'>): ExtensibleSendChannel {
   return ctx.channelRouter?.getDefaults().manualChannel ?? 'manual'
+}
+
+export function labelForSend(ctx: GateContext, intent: OutboundIntentRecord) {
+  const channel = intent.sendChannel ?? defaultAutoChannel(ctx)
+  return ctx.channelRouter?.getChannelConfig(channel)?.appendAiCloneSuffix !== false
+    && (!intent.sourceAuto || showAiLabel(ctx.store.rawDb, intent.owner, intent.project))
 }
 
 export function defaultAutoChannel(ctx: Pick<GateContext, 'channelRouter'>): ExtensibleSendChannel {
@@ -500,7 +507,10 @@ export function resolveDraftPlanInternal(
   let level = dials?.autonomyLevel.value ?? DEFAULT_SEND_LEVEL
   if (sessionLevel !== undefined) {
     const { inboundMessageId, inboundModel, inboundAuthorKind, inboundReplyTo } = params
-    if (inboundMessageId && inboundAuthorKind && params.inboundText !== undefined && !params.inboundIsSelf) {
+    const followUp = params.sourceReply?.followUp
+    const reminder = followUp?.kind === 'reminder' && followUp.event === inboundMessageId
+    const completion = params.sourceReply?.task?.completion === inboundMessageId && params.sourceReply?.task?.proof
+    if (inboundMessageId && inboundAuthorKind && params.inboundText !== undefined && (!params.inboundIsSelf || reminder || completion)) {
       sourceAuto = {
         sessionLevel, inboundMessageId, inboundAuthorKind,
         ...(inboundModel && { inboundModel }), ...(inboundReplyTo && { inboundReplyTo }),
@@ -520,6 +530,7 @@ export function resolveDraftPlanInternal(
   const allowRiskAutoSend = ctx.store.getAllowRiskAutoSend(params.owner)
   let plan = resolveSendPolicy({
     policy: { level, initiative: initiativeLevel },
+    showAiLabel: !sourceAuto || showAiLabel(ctx.store.rawDb, params.owner, params.project),
     channelRouter: ctx.channelRouter, channel: params.sendChannel,
     requestedLevel: params.requestedLevel, isChildSession: params.isChildSession,
     redLines: params.redLines, memoryTrustTags: params.memoryTrustTags,

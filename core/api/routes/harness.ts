@@ -8,7 +8,7 @@ import {
 import { openEventStream, reply, type RouteResponse } from '../contract.ts'
 import {
   createHarnessRun, createHarnessTask, getHarnessRun, listHarnessApprovals, listHarnessBoardMessages, listHarnessRuns, listHarnessTasks,
-  listPrograms, refreshPrograms, setProgramVisibility,
+  provisionProgram, listPrograms, refreshPrograms, setProgramVisibility,
   postHarnessBoardMessage, probeRuntimes, resolveHarnessApproval, spawnHarnessAgent, stopHarnessRun, streamHarnessRunEvents,
   updateHarnessTask, verifyHarnessTask, type HarnessEventFrame,
 } from './harness.contract.ts'
@@ -126,6 +126,19 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
 
   if (resource === 'runtimes') {
     const { programs, programAssistants } = deps.store.context.services
+    if (path.length === 5 && path[3] === 'programs' && path[4] === 'install') {
+      if (req.method !== 'POST') throw new ApiError(405, 'Method not allowed')
+      if (!auth.isOwnerToken || auth.owner !== owner || resolveRequestProvenance(req, auth).untrusted) {
+        throw new ApiError(403, 'Owner token required')
+      }
+      if (!programs || !programAssistants) throw new ApiError(503, 'Program discovery unavailable')
+      const parsed = provisionProgram.spec.body.safeParse(await readJson(req))
+      if (!parsed.success) throw new ApiError(400, 'Invalid program')
+      try { await programs.install(parsed.data.id) }
+      catch { throw new ApiError(503, 'program_install_failed') }
+      reply(res, provisionProgram, { programs: programAssistants.view() })
+      return true
+    }
     if (path.length === 4 && path[3] === 'programs') {
       if (!auth.isOwnerToken) throw new ApiError(403, 'Owner token required')
       if (!programs || !programAssistants) throw new ApiError(503, 'Program discovery unavailable')

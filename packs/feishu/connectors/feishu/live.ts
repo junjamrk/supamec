@@ -185,6 +185,15 @@ export function createLazyLarkxReadConnector(settings: LarkxRuntimeSettings): Us
         return false
       }
     },
+    async confirmHead(stream: Ref, row: Change, to: string, owner: Ref, version: string): Promise<boolean> {
+      if (revoked) return false
+      try {
+        const conn = await ensureInner()
+        return typeof conn.confirmHead === 'function' ? await conn.confirmHead(stream, row, to, owner, version) : false
+      } catch {
+        return false
+      }
+    },
     async confirmMessages(expectedOwner: Ref, rows: readonly Change[]): Promise<Set<Ref>> {
       if (revoked) return new Set()
       try {

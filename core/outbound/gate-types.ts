@@ -147,9 +147,12 @@ export interface CreateDraftInput {
   inboundContext?: readonly { id: string; text: string }[]
   /** The answered messages hold words no participant typed, or more than was scored. Caps the session level at ask. */
   untrustedInput?: boolean
+  stillAllowed?: () => boolean
   inboundAuthorKind?: 'human' | 'bot' | 'agent'
   inboundIsSelf?: boolean
   inboundText?: string
+  /** 同一轮拟稿只能追加红线，不能撤销规则命中。 */
+  inboundRisk?: 'commitment' | 'sensitive_disclosure'
   recentTurns?: readonly ConversationTurnSample[]
   consecutiveBotTurns?: number
   maxConsecutiveBotTurns?: number

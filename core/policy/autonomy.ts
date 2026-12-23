@@ -7,7 +7,7 @@ import { z } from 'zod'
  *   observe      notice only, no draft
  *   draft        prepare it, the owner sends it
  *   ask          prepare it, send after the owner approves
- *   auto_undo    send after a visible undo window
+ *   auto_undo    send after the undo window
  *   silent_auto  send immediately, report afterwards
  */
 export const autonomyLevels = ['observe', 'draft', 'ask', 'auto_undo', 'silent_auto'] as const
@@ -37,7 +37,7 @@ export function isAutoLevel(level: AutonomyLevel): level is 'auto_undo' | 'silen
   return level === 'auto_undo' || level === 'silent_auto'
 }
 
-/** How long an `auto_undo` send stays visible and cancellable before it goes out. */
+/** How long an `auto_undo` send stays cancellable before it goes out. */
 export const AUTO_UNDO_WINDOW_MS = 60_000
 
 /**

@@ -32,6 +32,20 @@ export const qualityReport = z.object({
 const hash = (x:unknown) => createHash('sha256').update(JSON.stringify(x)).digest('hex')
 const sampleId = (source:string|undefined, session:string|undefined, id:string) => hash([source,session,id])
 const names = judgmentKind.options
+// 姓名和其他卡片可能使用另一种语言。评分只看本条消息。
+function languageOf(evidence:string) {
+  let text=evidence
+  if(evidence.startsWith('{')){
+    try {
+      const message:unknown=JSON.parse(evidence)
+      if(message && typeof message==='object' && 'text' in message && typeof message.text==='string')text=message.text
+    } catch { /* 普通文本也可以以左花括号开头。 */ }
+  }
+  return /\p{Script=Han}/u.test(text)?'zh':'en'
+}
+function measuredAnswers(row:Answers[string]|undefined) {
+  return readJudgment(row && Object.fromEntries(names.map(k=>[k,row[k]!])))
+}
 type Target = NonNullable<ReturnType<ReadingModels['describe']>>
 type Pair = { incumbent:Target; challenger:Target }
 type Run = (req:DecisionRequest, ctx:ReadingContext)=>Promise<DecisionResult>
@@ -196,8 +210,8 @@ export class JudgeQuality {
   private record(pair:Pair,request:DecisionRequest,ctx:ReadingContext,primary:Extract<DecisionResult,{status:'answered'}>,secondary:Extract<DecisionResult,{status:'answered'}>) {
     const {db,now}=this.ledger
     const comparisons=request.items.map(({id,evidence})=>({
-      id:sampleId(ctx.source,ctx.session,id),language:/\p{Script=Han}/u.test(evidence)?'zh':'en',
-      expected:readJudgment(primary.answers[id]),observed:readJudgment(secondary.answers[id]),
+      id:sampleId(ctx.source,ctx.session,id),language:languageOf(evidence),
+      expected:measuredAnswers(primary.answers[id]),observed:measuredAnswers(secondary.answers[id]),
     }))
     withStoreSavepoint(db,()=>{
       const put=db.prepare(`INSERT OR IGNORE INTO reading_pairs(owner,rubric,incumbent,challenger,sample,language,observed_at,
@@ -209,22 +223,25 @@ export class JudgeQuality {
   }
 
   async decide(request:DecisionRequest,ctx:ReadingContext):Promise<DecisionResult> {
+    const extra=request.questions.progress && request.questions.relation ? ['progress','relation'] : []
     if(ctx.use || request.purpose!=='conversation' || request.rubricVersion!==rubricVersion ||
-      !names.every(k=>request.questions[k]) || Object.keys(request.questions).length!==names.length)return this.issue(request,ctx)
+      !names.every(k=>request.questions[k]) || Object.keys(request.questions).length!==names.length+extra.length)return this.issue(request,ctx)
     const pair=this.pair()
     if(!pair || (!pair.challenger.local && ctx.sensitivity!=='normal') ||
       (!pair.incumbent.local && ctx.sensitivity==='l4'))return this.issue(request,ctx)
-    const languages=new Set(request.items.map(item=>/\p{Script=Han}/u.test(item.evidence)?'zh':'en'))
+    const languages=new Set(request.items.map(item=>languageOf(item.evidence)))
     const active=new Set(this.promotions(pair).filter(row=>row.status==='promoted' &&
       [...languages].every(language=>row.scores.some(s=>s.language===language && s.pass))).map(row=>row.kind))
     const compare=ctx.compare ?? parseInt(hash([pair.challenger.judge,ctx.session,request.items[0]?.id]).slice(0,8),16)%10===0
-    const primaryKeys=names.filter(k=>compare||!active.has(k))
+    // 新题没有独立的合格记录。所指的卡片和处理结果必须来自同一轮，不能把 A 的进展用在 B 上。
+    if(extra.length)active.delete('same_matter')
+    const primaryKeys=[...names.filter(k=>compare||!active.has(k)),...extra]
     const secondaryKeys=names.filter(k=>compare||active.has(k))
     const partial=active.size>0 && active.size<names.length ? ctx.parts : undefined
     const first=subset(request,primaryKeys)
     const route={
       reader:pair.incumbent.judge,partner:pair.challenger.judge,kinds:[...active],
-      native:pair.incumbent.format==='openai'||pair.incumbent.format==='systemone',
+      native:false, // Q87 后只能由代理作文本选择，没有原生分数。
     }
     const { retained } = ctx
     const currentItems = () => retained ? request.items.filter(item => retained(item.id)) : request.items
@@ -256,8 +273,9 @@ export class JudgeQuality {
     if(secondary?.status!=='answered')return {status:'unavailable',reason:'provider_error'}
     if(active.size===names.length)return secondary
     if(primary?.status!=='answered')return {status:'unavailable',reason:'provider_error'}
-    const answers:Answers=Object.fromEntries(items.map(({id})=>[id,Object.fromEntries(
-      names.map(k=>[k,(active.has(k)?secondary:primary).answers[id]![k]!]))]))
+    const answers:Answers=Object.fromEntries(items.map(({id})=>[id,{
+      ...primary.answers[id], ...Object.fromEntries([...active].map(k=>[k,secondary.answers[id]![k]!])),
+    }]))
     return {...primary,answers,adoption:{judge:secondary.judge,call:secondary.call,kinds:route.kinds}}
   }
 }

@@ -64,12 +64,13 @@ public struct AddConnectionResponse: Codable, Hashable, Sendable {
   public var defaultModel: String?
   public var costPerMillionInputTokens: Double?
   public var costPerMillionOutputTokens: Double?
+  public var agent: Agent?
   public var id: String
   public var revision: String
   public var keyStored: Bool
   public var local: Bool
 
-  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, id: String, revision: String, keyStored: Bool, local: Bool) {
+  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, agent: Agent? = nil, id: String, revision: String, keyStored: Bool, local: Bool) {
     self.name = name
     self.baseUrl = baseUrl
     self.wireApi = wireApi
@@ -78,6 +79,7 @@ public struct AddConnectionResponse: Codable, Hashable, Sendable {
     self.defaultModel = defaultModel
     self.costPerMillionInputTokens = costPerMillionInputTokens
     self.costPerMillionOutputTokens = costPerMillionOutputTokens
+    self.agent = agent
     self.id = id
     self.revision = revision
     self.keyStored = keyStored
@@ -110,6 +112,22 @@ extension AddConnectionResponse {
     public static let wireValues: [(Decision, String)] = [
       (.openai, "openai"),
       (.systemone, "systemone"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension AddConnectionResponse {
+  public enum Agent: CoreStringEnum {
+    case claudeCode
+    case codex
+    case pi
+    case undocumented(String)
+
+    public static let wireValues: [(Agent, String)] = [
+      (.claudeCode, "claude-code"),
+      (.codex, "codex"),
+      (.pi, "pi"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
@@ -374,6 +392,64 @@ extension AssignConnectionResponse.Shadow {
       case .string_(let value): try value.encode(to: encoder)
       }
     }
+  }
+}
+
+public struct ConnectWithKeyBody: Codable, Hashable, Sendable {
+  public var name: String
+  public var baseUrl: String
+  public var wireApi: WireApi
+  public var secret: String
+  public var model: String?
+
+  public init(name: String, baseUrl: String, wireApi: WireApi, secret: String, model: String? = nil) {
+    self.name = name
+    self.baseUrl = baseUrl
+    self.wireApi = wireApi
+    self.secret = secret
+    self.model = model
+  }
+}
+
+extension ConnectWithKeyBody {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ConnectWithKeyResponse: Codable, Hashable, Sendable {
+  public var provider: AddConnectionResponse
+  public var agent: Agent
+
+  public init(provider: AddConnectionResponse, agent: Agent) {
+    self.provider = provider
+    self.agent = agent
+  }
+}
+
+extension ConnectWithKeyResponse {
+  public enum Agent: CoreStringEnum {
+    case claudeCode
+    case codex
+    case pi
+    case undocumented(String)
+
+    public static let wireValues: [(Agent, String)] = [
+      (.claudeCode, "claude-code"),
+      (.codex, "codex"),
+      (.pi, "pi"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
@@ -680,90 +756,5 @@ public struct GetReadingLimitsResponse: Codable, Hashable, Sendable {
     try container.encode(self.current, forKey: .current)
     try container.encode(self.changes, forKey: .changes)
     try container.encode(self.waiting, forKey: .waiting)
-  }
-}
-
-extension GetReadingLimitsResponse {
-  public struct Settings: Codable, Hashable, Sendable {
-    public var paused: Bool?
-    public var dailyTokens: Int?
-    public var historyTokens: Int?
-    public var subscriptionPercent: Int?
-    public var subscriptionHistoryPercent: Int?
-    public var reservePercent: Int?
-    public var estimatedCalls: Int?
-    public var windowMinutes: Int?
-    public var slowFactor: Int?
-
-    public init(paused: Bool? = nil, dailyTokens: Int? = nil, historyTokens: Int? = nil, subscriptionPercent: Int? = nil, subscriptionHistoryPercent: Int? = nil, reservePercent: Int? = nil, estimatedCalls: Int? = nil, windowMinutes: Int? = nil, slowFactor: Int? = nil) {
-      self.paused = paused
-      self.dailyTokens = dailyTokens
-      self.historyTokens = historyTokens
-      self.subscriptionPercent = subscriptionPercent
-      self.subscriptionHistoryPercent = subscriptionHistoryPercent
-      self.reservePercent = reservePercent
-      self.estimatedCalls = estimatedCalls
-      self.windowMinutes = windowMinutes
-      self.slowFactor = slowFactor
-    }
-  }
-}
-
-extension GetReadingLimitsResponse {
-  public struct CurrentItem: Codable, Hashable, Sendable {
-    public var pool: String
-    public var sourceKind: SourceKind
-    public var lane: Lane
-    public var mode: Mode
-    public var used: Double
-    public var reserved: Double
-    public var ceiling: Double?
-    public var renews: Double?
-    public var unit: Unit
-    public var estimated: Bool
-    public var reportedPercent: Double?
-
-    public init(pool: String, sourceKind: SourceKind, lane: Lane, mode: Mode, used: Double, reserved: Double, ceiling: Double? = nil, renews: Double? = nil, unit: Unit, estimated: Bool, reportedPercent: Double? = nil) {
-      self.pool = pool
-      self.sourceKind = sourceKind
-      self.lane = lane
-      self.mode = mode
-      self.used = used
-      self.reserved = reserved
-      self.ceiling = ceiling
-      self.renews = renews
-      self.unit = unit
-      self.estimated = estimated
-      self.reportedPercent = reportedPercent
-    }
-
-    enum CodingKeys: String, CodingKey {
-      case pool
-      case sourceKind
-      case lane
-      case mode
-      case used
-      case reserved
-      case ceiling
-      case renews
-      case unit
-      case estimated
-      case reportedPercent
-    }
-
-    public func encode(to encoder: Encoder) throws {
-      var container = encoder.container(keyedBy: CodingKeys.self)
-      try container.encode(self.pool, forKey: .pool)
-      try container.encode(self.sourceKind, forKey: .sourceKind)
-      try container.encode(self.lane, forKey: .lane)
-      try container.encode(self.mode, forKey: .mode)
-      try container.encode(self.used, forKey: .used)
-      try container.encode(self.reserved, forKey: .reserved)
-      try container.encode(self.ceiling, forKey: .ceiling)
-      try container.encode(self.renews, forKey: .renews)
-      try container.encode(self.unit, forKey: .unit)
-      try container.encode(self.estimated, forKey: .estimated)
-      try container.encode(self.reportedPercent, forKey: .reportedPercent)
-    }
   }
 }

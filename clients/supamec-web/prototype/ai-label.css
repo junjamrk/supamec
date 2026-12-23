@@ -1,0 +1,17 @@
+.sx-label-setting button {
+  display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 12px;
+  border: 0; color: var(--pc-ink); background: transparent; padding: 1px 0 5px;
+  font: inherit; font-weight: 650; font-size: 13px; cursor: pointer; text-align: start;
+}
+.sx-label-setting button:focus-visible { outline: 2px solid var(--pc-agent); outline-offset: 3px; border-radius: 4px; }
+.sx-label-setting button:disabled { opacity: .55; cursor: progress; }
+.sx-label-track { flex: 0 0 32px; border-radius: 10px; height: 19px; background: var(--pc-muted); }
+.sx-label-track::after {
+  content: ''; display: block; width: 15px; height: 15px; margin: 2px; background: white;
+  border-radius: 50%; box-shadow: 0 1px 3px #0003;
+}
+.sx-label-setting [aria-checked=true] .sx-label-track { background: var(--pc-agent); }
+.sx-label-setting [aria-checked=true] .sx-label-track::after { transform: translateX(13px); }
+#twin-label-note { color: var(--pc-muted); font-size: 12px; }
+.sx-label-sample { padding: 8px 10px; margin-top: 9px; border-radius: 10px; background: var(--pc-pill-bg); font-size: 12px; }
+.sx-label-sample span { color: var(--pc-muted); white-space: nowrap; }

@@ -11,6 +11,7 @@ import { runDailyCheckinItemsFlow, runSlaDueScanFlow, type RoutineScanHost } fro
 import {
   automationPlanSchema,
   CHECKIN_SCAN_INTERVAL_MS,
+  DEFAULT_WAITING_OTHER_MS,
   ensureRoutinesAndAttentionSchema,
   type AutomationDispatchResult,
   type AutomationOutcome,
@@ -68,7 +69,7 @@ export class RoutineScheduler {
     this.db = db
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.defaultPendingMeSlaMs = Math.max(60_000, opts.defaultPendingMeSlaMs ?? 24 * 3_600_000)
-    this.defaultWaitingOtherSlaMs = Math.max(60_000, opts.defaultWaitingOtherSlaMs ?? 48 * 3_600_000)
+    this.defaultWaitingOtherSlaMs = Math.max(60_000, opts.defaultWaitingOtherSlaMs ?? DEFAULT_WAITING_OTHER_MS)
     ensureRoutinesAndAttentionSchema(this.db)
     ensureAutomationRunsSchema(this.db)
     this.runs = new AutomationRunStore(this.db, this.nowMs)

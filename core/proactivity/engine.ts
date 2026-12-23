@@ -18,6 +18,7 @@ import {
   AttentionEngine,
   isDeepCodingApp,
   isStrictP0Whitelisted,
+  type AlertEvidence,
   type AttentionConfidence,
   type AttentionDecision,
   type AttentionIntentKind,
@@ -135,7 +136,7 @@ export interface ProactivityPolicy {
   presence?: Partial<PresenceSnapshot>
   /** Optional shared AttentionEngine instance. */
   attentionEngine?: AttentionEngine
-  /** When true, enforces AttentionEngine 7-day calibration gate during trigger evaluation. */
+  /** @deprecated 旧宿主可继续传入，实际打断不再依赖评分。 */
   enforceCalibration?: boolean
   /** Optional UnifiedPolicyGate for aligned dial/send-mode checks. */
   policyGate?: UnifiedPolicyGate
@@ -146,6 +147,7 @@ export interface ProactivityPolicy {
 export interface ProactiveCandidateInput {
   owner: string
   trigger: ProactiveTriggerKind
+  alert?: AlertEvidence
   tier?: FunnelTier
   disposition?: FunnelDisposition
   groupKey: string
@@ -306,7 +308,6 @@ export function evaluateProactiveTrigger(
         }
       : undefined
 
-  const enforceCalibration = policy.enforceCalibration !== false
   const effectiveIntent: AttentionIntentKind =
     input.intent ?? (disposition === 'interrupt' ? 'decision' : disposition === 'ledger' ? 'question' : 'inform')
   const whitelistedP0 = isStrictP0Whitelisted({
@@ -323,6 +324,7 @@ export function evaluateProactiveTrigger(
       senderId: input.senderId,
       accountId: input.accountId,
       category: input.category,
+      appContext: input.alert?.account,
       template: input.template,
       sourceKind: input.sourceKind,
       severity: input.severity,
@@ -342,7 +344,6 @@ export function evaluateProactiveTrigger(
     },
     {
       recordLedger: false,
-      enforceCalibration,
     },
   )
 
@@ -375,7 +376,7 @@ export function evaluateProactiveTrigger(
     return { action: 'drawer_only', level: 1, reason: '低置信度/待核项永不弹窗，仅收入简报折叠区' }
   }
   if (disposition === 'ledger') {
-    return { action: 'defer_to_digest', level: 2, reason: '今日台账仅在早/午/晚简报汇总，不即时打断' }
+    return { action: 'defer_to_digest', level: 2, reason: '今日台账在简报汇总，不即时打断' }
   }
 
   const tz = policy.timeZone ?? DEFAULT_TIME_ZONE
@@ -385,6 +386,7 @@ export function evaluateProactiveTrigger(
   const recordCoalesced = (reason: string): string | undefined =>
     attention?.recordCoalescedDigest(input.owner, {
       scopeKey: input.groupKey,
+      due: input.alert?.due,
       channel: 'digest',
       score: attentionDecision?.score ?? null,
       title: input.title,
@@ -406,7 +408,7 @@ export function evaluateProactiveTrigger(
   }
 
   const effectiveFrontApp = presenceOverride?.frontApp ?? attention?.getLatestPresenceSnapshot(input.owner)?.frontApp
-  if (!p0Breakthrough && isDeepCodingApp(effectiveFrontApp)) {
+  if (!p0Breakthrough && isDeepCodingApp(effectiveFrontApp) && attentionDecision?.urgency !== 3) {
     const reason = `深度编码专注中（${effectiveFrontApp}），非 P0 项降级为简报`
     const coalescedDigestId = recordCoalesced(reason)
     return {
@@ -431,6 +433,7 @@ export function evaluateProactiveTrigger(
     }
     const coalescedDigestId = attention?.recordCoalescedDigest(input.owner, {
       scopeKey: input.groupKey,
+      due: input.alert?.due,
       channel: attentionDecision.channel,
       score: attentionDecision.score ?? null,
       title: input.title,
@@ -464,6 +467,7 @@ export function evaluateProactiveTrigger(
   }
 
   attention?.recordInterrupt(input.owner, {
+    alert: input.alert,
     scopeKey: input.groupKey,
     delivery: attentionDecision?.delivery ?? 'remote',
     score: attentionDecision?.score ?? (p0Breakthrough ? 18 : 9),

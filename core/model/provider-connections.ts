@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -7,24 +8,42 @@ import type { Store } from '../storage/store.ts'
 import {
   ConnectionError, connectionView, modelInspection, sourceSelection, type ConnectionState, type ConnectionView,
   type SourceSelection, type createConnectionBody, type replaceConnectionBody, type inspectConnectionBody,
-  type testConnectionBody, type usageAssignment,
+  type testConnectionBody, type usageAssignment, type connectWithKeyBody, type KeyAgent,
 } from './connection-types.ts'
 import { guessProvider, isLocalEndpoint } from './provider-catalog.ts'
 import type { ProviderAccess } from './provider-access.ts'
-import { callProvider, compactPrompt, compactText, fetchProviderModels } from './provider-call.ts'
-import { providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './router/types.ts'
+import { oneShot } from '../reading/one-shot.ts'
+import { keyProgram, agentModels, ensureKeyProgram } from '../runtime/programs/key.ts'
+import { providerPricing } from './router/pricing.ts'
+import { checkProviderOutput } from './router/provider-output.ts'
+import { ModelBudgetError, type BudgetLimits, providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './router/types.ts'
 
 interface Options {
   stateDir: string
   store: Store
   owner: string
   access: ProviderAccess
+  budget?: BudgetLimits
   now: () => number
   reload: () => void
 }
 type Save = z.infer<typeof createConnectionBody> | z.infer<typeof replaceConnectionBody>
 type Update = { id: string; revision: string; clearSecret?: boolean }
 type FileState = ProvidersStoreSnapshot
+
+// 自动选择只考虑文本问答。目录顺序由提供方决定，禁止误选嵌入、语音和极小档。
+function availableChatModel(model: string) {
+  return !/(embed|rerank|moderation|whisper|transcri|image|vision-only|tts|audio|realtime|dall-e|video|(^|[-_/.:])(nano|mini|tiny|small|[0-7]b)([-_/.:]|$))/iu.test(model)
+}
+
+function selectChief(settings: FileState, selected: SourceSelection | null) {
+  settings.roleBindings ??= {}
+  if (selected?.kind === 'provider') {
+    settings.roleBindings.chief = { primary: { providerId: selected.id, model: selected.model } }
+    settings.activeModel = selected.model
+    settings.activeProviderId = selected.id
+  } else delete settings.roleBindings.chief
+}
 
 function matches(choice: SourceSelection | undefined | null, id: string) {
   return choice?.kind === 'provider' && choice.id === id
@@ -53,6 +72,12 @@ function atRevision(settings: FileState, id: string, revision?: string): CustomP
   if (!p) throw new ConnectionError('provider_missing', 404)
   if (!revision || p.revision !== revision) throw new ConnectionError('provider_changed', 409)
   return p
+}
+
+// 编辑版本每次递增。仅费率发生变化时，在途请求继续使用原费率和授权。
+function providerGrant(p: CustomProviderConfig) {
+  const { revision, grantVersion, costPerMillionInputTokens, costPerMillionOutputTokens, ...grant } = p
+  return Object.fromEntries(Object.entries(grant).filter(([, value]) => value !== undefined))
 }
 
 function modelIds(p: CustomProviderConfig) {
@@ -140,7 +165,7 @@ export class ProviderConnections {
     const baseUrl = p.baseUrl ?? ''
     const keyStored = !!p.authCommand && this.options.access.has(p.id, baseUrl, p.authCommand.args[0])
     return connectionView.parse({
-      id: p.id, name: p.name ?? p.id, baseUrl, wireApi: p.wireApi ?? 'chat', decision: p.decision,
+      id: p.id, name: p.name ?? p.id, baseUrl, wireApi: p.wireApi ?? 'chat', decision: p.decision, agent: p.agent,
       models: modelIds(p), defaultModel: p.defaultModel, revision: p.revision, keyStored, local: isLocalEndpoint(baseUrl),
       costPerMillionInputTokens: p.costPerMillionInputTokens, costPerMillionOutputTokens: p.costPerMillionOutputTokens,
     })
@@ -174,10 +199,45 @@ export class ProviderConnections {
     return this.read()[role]
   }
 
+  private inUse(settings: FileState): Set<string> {
+    const ids = new Set<string>()
+    if (settings.activeProviderId) ids.add(settings.activeProviderId)
+    for (const entry of Object.values(settings.roleBindings ?? {})) {
+      if (!entry) continue
+      ids.add(entry.primary.providerId)
+      for (const fallback of entry.fallbacks ?? []) ids.add(fallback.providerId)
+    }
+    for (const entry of Object.values(settings.roleOverrides ?? {})) if (entry) ids.add(entry.providerId)
+    for (const fallback of settings.fallbacks ?? []) ids.add(fallback.providerId)
+    for (const choice of [settings.reading, settings.shadow]) if (choice?.kind === 'provider') ids.add(choice.id)
+    return ids
+  }
+
+  /** 更新之前保存的连接也要有程序可用。开机时在后台补一次，装不上就等本人试答或下次开机。 */
+  async ensurePrograms(): Promise<void> {
+    const directory = this.options.store.context.services.programs
+    if (!directory) return
+    let settings: FileState
+    try { settings = this.read() } catch { return }
+    const ids = this.inUse(settings)
+    let installed = false
+    for (const p of settings.customProviders) {
+      if (!p.revision || p.enabled === false || !ids.has(p.id)) continue
+      const service = { wireApi: p.wireApi ?? 'chat', ...(p.agent ? { agent: p.agent } : {}) }
+      try {
+        const missing = !keyProgram(directory, service)
+        if (await ensureKeyProgram(directory, service) && missing) installed = true
+      } catch { /* 本人点试答时还会再试一次，这里不反复重装 */ }
+    }
+    // 装的这段时间里收到的来信都判断失败挂着了，补齐之后叫阅读接着读这一次。
+    // 其中放太久的那些由 core/sessions 的时限规则改成询问，不会自动发出去。
+    if (installed) this.options.store.context.services.resumeReading()
+  }
+
   describe(id: string) {
     const provider = this.read().customProviders.find(row => row.id === id && row.enabled !== false && row.revision)
     if (!provider) throw new ConnectionError('provider_missing', 404)
-    return this.view(provider)
+    return { ...this.view(provider), grantVersion: provider.grantVersion ?? provider.revision }
   }
 
   // Callers resolve the credential immediately before a request. No credential in state() or a cache.
@@ -206,17 +266,42 @@ export class ProviderConnections {
         secret = this.options.access.require(saved.id, endpoint.baseUrl, saved.authCommand.args[0])
       }
     }
-    const info = await fetchProviderModels(endpoint.baseUrl, wireApi, secret)
+    const info = await agentModels(this.options.store.context.services.programs, endpoint.baseUrl, wireApi, secret)
     return modelInspection.parse({ ...endpoint, wireApi, models: info.models, decision: info.decision ?? endpoint.decision })
   }
 
-  save(input: Save, update?: Update): ConnectionView {
+  async connect(input: z.infer<typeof connectWithKeyBody>) {
+    const endpoint = guessProvider(input.baseUrl)
+    if (!endpoint) throw new ConnectionError('provider_url')
+    const { name, wireApi, secret } = input
+    const { baseUrl } = endpoint
+    try { checkProviderOutput(secret, [input.baseUrl, baseUrl, name, input.model]) }
+    catch { throw new ConnectionError('credential_in_metadata') }
+    const before = JSON.stringify([this.read(), this.thinking()])
+    const directory = this.options.store.context.services.programs
+    const route = await ensureKeyProgram(directory, { wireApi })
+    if (!route) throw new ConnectionError('program_unavailable', 409)
+    const models = input.model ? [input.model] : (await agentModels(directory, baseUrl, wireApi, secret)).models
+    const model = models.find(availableChatModel)
+    if (!model) throw new ConnectionError('model_unavailable', 409)
+    const id = 'p-' + randomUUID()
+    const target = { id, name, baseUrl, models, defaultModel:model, wireApi, agent:route.program,
+      keyStored:false, revision:randomUUID(), local:isLocalEndpoint(baseUrl) }
+    await this.probe(target, model, secret)
+    // 试答期间如果本人另选了连接，不能覆盖后来的选择。
+    if (before !== JSON.stringify([this.read(), this.thinking()])) throw new ConnectionError('provider_changed', 409)
+    const provider = this.save({ name, baseUrl, wireApi, secret, models, defaultModel:model }, undefined,
+      { id, agent: route.program, model })
+    return { agent:route.program, provider }
+  }
+
+  save(input: Save, update?: Update, activate?: { id:string; agent:KeyAgent; model:string }): ConnectionView {
     const settings = this.read()
     const previous = update && atRevision(settings, update.id, update.revision)
     const endpoint = guessProvider(input.baseUrl)
     if (!endpoint) throw new ConnectionError('provider_url')
     const { baseUrl } = endpoint
-    const id = previous?.id ?? 'p-' + randomUUID()
+    const id = previous?.id ?? activate?.id ?? 'p-' + randomUUID()
     const changed = previous && previous.baseUrl !== baseUrl
     const models = [...new Set([...(input.defaultModel ? [input.defaultModel] : []), ...input.models])]
     if (!models.length) throw new ConnectionError('model_required')
@@ -224,12 +309,16 @@ export class ProviderConnections {
     const keep = !changed && !update?.clearSecret && previous?.authCommand
     const provider: CustomProviderConfig = {
       id, revision: randomUUID(), name: input.name, baseUrl, models, defaultModel: input.defaultModel ?? models[0],
+      agent: activate?.agent ?? (!changed && previous?.wireApi === input.wireApi ? previous.agent : undefined),
       kind: input.wireApi === 'anthropic' ? 'anthropic' : 'openai-compatible', wireApi: input.wireApi,
       decision: input.decision ?? endpoint.decision, enabled: true, firstParty: isLocalEndpoint(baseUrl),
       costPerMillionInputTokens: input.costPerMillionInputTokens, costPerMillionOutputTokens: input.costPerMillionOutputTokens,
       ...(keep || input.secret ? { authCommand: {
         command: 'supamec-provider-key', args: [this.options.access.account(id, baseUrl)],
       } } : {}),
+    }
+    if (previous && !input.secret && !update?.clearSecret && isDeepStrictEqual(providerGrant(previous), providerGrant(provider))) {
+      provider.grantVersion = previous.grantVersion ?? previous.revision
     }
     const oldSecret = previous?.authCommand && previous.baseUrl
       ? this.options.access.require(id, previous.baseUrl, previous.authCommand.args[0]) : undefined
@@ -255,6 +344,10 @@ export class ProviderConnections {
         }
       }
     } else settings.customProviders.push(provider)
+    if (activate) {
+      chief = { kind:'provider', id, model:activate.model }
+      selectChief(settings, chief)
+    }
     this.commit(settings, changes, chief)
     return this.view(provider)
   }
@@ -286,12 +379,7 @@ export class ProviderConnections {
       if (!row || !modelIds(row).includes(selected.model)) throw new ConnectionError('model_unavailable', 409)
     }
     if (purpose === 'thinking') {
-      settings.roleBindings ??= {}
-      if (selected?.kind === 'provider') {
-        settings.roleBindings.chief = { primary: { providerId: selected.id, model: selected.model } }
-        settings.activeModel = selected.model
-        settings.activeProviderId = selected.id
-      } else delete settings.roleBindings.chief
+      selectChief(settings, selected)
       this.commit(settings, [], selected)
     } else {
       settings[purpose] = selected ?? undefined
@@ -303,15 +391,29 @@ export class ProviderConnections {
     }
   }
 
+  private async probe(provider: ConnectionView, model: string, secret?: string) {
+    const { usage: ledger, programs } = this.options.store.context.services
+    if (!ledger || !provider.models.includes(model)) throw new ConnectionError('model_unavailable', 409)
+    // 试答是本人在等结果的时刻，缺的程序就在这里补齐，不必让他回去重列模型。
+    const route = await ensureKeyProgram(programs, provider)
+    if (!route) throw new ConnectionError('program_unavailable', 409)
+    const budget = this.options.budget && { limits: this.options.budget, runId: 'provider_test' }
+    try {
+      await oneShot({
+        ...route, key: { ...provider, secret, budget, pricing: providerPricing(provider) }, model, ledger,
+        context: { origin: 'owner', purpose: 'provider_test' }, signal: AbortSignal.timeout(30_000), outputBound: 32,
+        prompt: 'OK', instruction: '只回复 OK，不调用工具。', decode: value => z.string().trim().regex(/^OK[.!。]?$/iu).parse(value),
+      })
+    } catch (error) {
+      if (error instanceof ModelBudgetError) throw new ConnectionError('limit', 429)
+      throw error
+    }
+  }
+
   async test(input: z.infer<typeof testConnectionBody>) {
     const { provider, secret } = this.target(input.id, input.revision)
-    const ledger = this.options.store.context.services.usage
-    if (!ledger || !provider.models.includes(input.model)) throw new ConnectionError('model_unavailable', 409)
-    await callProvider({
-      provider, secret, model: input.model, ledger, context: { origin: 'owner', purpose: 'provider_test' },
-      ...compactPrompt(provider, input.model, { prompt: 'OK', instruction: 'Reply with OK.' }, 32),
-      decode: value => compactText(provider.wireApi, value),
-    })
+    await this.probe(provider, input.model, secret)
+    atRevision(this.read(), input.id, input.revision)
     const reader = this.selection('reading')
     if (reader?.kind === 'provider' && reader.id === input.id && reader.model === input.model) {
       this.options.store.context.services.resumeReading()

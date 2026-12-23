@@ -10,7 +10,7 @@ const traffic = [...day.flatMap(wave => wave.rows), { text: oversized }].map(({ 
     expected: {
       needs_owner: Boolean(fact?.task), worth_knowing: Boolean(fact?.important), commitment: false,
       urgency: fact?.urgency ?? (fact ? 'normal' : 'low'), same_matter: fact?.matter ? 'A' : 'none',
-      answered: false, should_speak: Boolean(fact?.addressed),
+      progress:'unrelated', relation:'none', answered: false, should_speak: Boolean(fact?.addressed),
     },
   }
 })
@@ -57,7 +57,7 @@ export function accuracyOf(value) {
   return value
 }
 
-const choices = { urgency: ['low', 'normal', 'high'], same_matter: ['none', 'A', 'B'] }
+const choices = { relation:['none','after_A'], progress:['unrelated','progress','done','rescheduled'], urgency: ['low', 'normal', 'high'], same_matter: ['none', 'A', 'B'] }
 function verdict(item, key, accuracy) {
   const { value, rank, size, daily } = fieldFor(item.evidence, key)
   if (key === 'same_matter' && value === 'A' && item.evidence.startsWith('{') && daily) {

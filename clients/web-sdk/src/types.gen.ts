@@ -33,6 +33,11 @@ export type AccountChatRoom = {
 export type ActOnObligationBody = {
   requestId: string
   baseVersion: string
+  action: "undo_progress"
+  event: string
+} | {
+  requestId: string
+  baseVersion: string
   action: "snooze"
   until: {
     time: string
@@ -138,6 +143,7 @@ export type AddConnectionResponse = {
   defaultModel?: string
   costPerMillionInputTokens?: number
   costPerMillionOutputTokens?: number
+  agent?: "claude-code" | "codex" | "pi"
   id: string
   revision: string
   keyStored: boolean
@@ -1046,6 +1052,19 @@ export type ConfigureComputerResponse = {
   }[]
 }
 
+export type ConnectWithKeyBody = {
+  name: string
+  baseUrl: string
+  wireApi: "chat" | "responses" | "anthropic"
+  secret: string
+  model?: string
+}
+
+export type ConnectWithKeyResponse = {
+  provider: AddConnectionResponse
+  agent: "claude-code" | "codex" | "pi"
+}
+
 export type ConnectionCatalogResponse = {
   presets: {
     id: string
@@ -1425,6 +1444,23 @@ export type DispatchSessionResponse = {
   sessionId: string
 }
 
+export type DispatchTaskCanvasBody = {
+  requestId: string
+  baseVersion: string
+  cards: string[]
+  assistantId: string
+  acknowledgedRedLines?: boolean
+}
+
+export type DispatchTaskCanvasResponse = {
+  runId: string
+  tasks: {
+    card: string
+    taskId: string
+    sessionId: string
+  }[]
+}
+
 export type DocPatchDomainIntent = {
   kind: "doc.patch"
   channel: string
@@ -1675,6 +1711,11 @@ export type FunnelItem = {
 
 /** An obligation. The private ledger fields are present when the materialized ledger is configured. */
 export type FunnelObligation = Obligation & {
+  progress?: {
+    kind: "done" | "progress" | "rescheduled"
+    event: string
+    quote: string
+  }
   counterparty?: {
     ref: string
     name: string
@@ -4542,6 +4583,11 @@ export type PreviewIntentResponse = {
 }
 
 export type PrivateObligation = Obligation & {
+  progress?: {
+    kind: "done" | "progress" | "rescheduled"
+    event: string
+    quote: string
+  }
   counterparty?: {
     ref: string
     name: string
@@ -4718,6 +4764,10 @@ export type ProposeSessionActionBody = {
   input: Record<string, string | number | boolean>
   digest: string
   requestId: string
+}
+
+export type ProvisionProgramBody = {
+  id: "pi" | "codex" | "claude-code" | "antigravity"
 }
 
 export type PublicChange = {
@@ -5651,6 +5701,7 @@ export type SessionMessage = {
 }
 
 export type SessionPatch = {
+  aiLabel?: boolean
   level?: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
   muted?: boolean
   pinned?: boolean
@@ -5673,6 +5724,7 @@ export type SessionRecord = {
   attention: "needs" | "undoable" | "suggest" | "working" | "quiet"
   attentionCount: number
   level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
+  aiLabel?: boolean
   canDeliver?: boolean
   remote?: boolean
   obligationReplies?: {
@@ -6109,6 +6161,59 @@ export type TailscaleStatus = {
   error: string | null
 }
 
+export type TaskCanvas = {
+  version: string
+  verificationIncomplete: boolean
+  cards: {
+    id: string
+    title: string
+    state: "pending_me" | "waiting_other" | "done" | "ignored" | "snoozed"
+    category: string
+    project: string
+    source: string
+    streams: string[]
+    pendingSince: string
+    dueAt?: string
+    scheduledAt?: string
+    person?: {
+      ref: string
+      name: string
+    }
+    actionVersion?: string
+    progress?: {
+      kind: "done" | "progress" | "rescheduled"
+      event: string
+      quote: string
+    }
+    scheduleChanges: {
+      from: string
+      previous: string
+      current: string
+    }[]
+    readiness: "waiting" | "ready" | "paused" | "done"
+    waitingFor: string[]
+    unverifiedWait: boolean
+    evidence: {
+      kind: string
+      ref: string
+    }[]
+    detached: boolean
+  }[]
+  needsOwner: string[]
+  frames: {
+    id: string
+    title: string
+    cards: string[]
+  }[]
+  lines: {
+    from: string
+    to: string
+    kind: "wait" | "order" | "conflict"
+    origin: "agent" | "owner" | "reply" | "overlap" | "closure"
+    event?: string
+  }[]
+}
+
 export type TestConnectionBody = {
   id: string
   revision: string
@@ -6421,6 +6526,20 @@ export type UpdateReadingLimitsBody = {
 
 export type UpdateRoutineResponse = {
   routine: Routine
+}
+
+export type UpdateTaskCanvasBody = {
+  from: string
+  to: string
+  kind: "wait" | "order" | "conflict"
+  requestId: string
+  baseVersion: string
+  action: "link" | "unlink"
+} | {
+  requestId: string
+  baseVersion: string
+  action: "detach" | "restore" | "prune"
+  card: string
 }
 
 export type UpsertMcpServerResponse = {

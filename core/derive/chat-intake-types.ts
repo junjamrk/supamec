@@ -24,7 +24,7 @@ export const chatOutput = z.object({
   }).strict()).max(120),
 }).strict()
 
-export type ChatVerdict = z.infer<typeof chatOutput>['items'][number]
+export type ChatVerdict = z.infer<typeof chatOutput>['items'][number] & { progress?: ChatProgress }
 export type ChatScope = {
   listening?: 'every_message' | 'mentions_only'
   owner: string
@@ -92,7 +92,9 @@ export type ChatLine = {
   authorKind?: 'human' | 'bot' | 'agent'
 }
 export type DeadlineBasis = 'explicit' | 'next_day_end' | 'relative' | 'inferred'
+export type ChatProgress = 'done' | 'progress' | 'rescheduled'
 export type ChatItem = {
+  progress?: { kind: ChatProgress; event: Ref; quote: string }
   peer: Ref
   anchor: Ref
   deadlineBasis?: DeadlineBasis
@@ -102,6 +104,7 @@ export type ChatItem = {
   data: Obligation
 }
 export type ChatSignal = {
+  progress?: ChatProgress
   id: string
   anchor: Ref
   item: string

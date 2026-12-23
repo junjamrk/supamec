@@ -50,11 +50,12 @@ export function createSlackFixture() {
 
   function setAudience(name) { state.audience = name }
 
-  function injectSlackMessage(room = 'dm', text = followups[room]) {
+  function injectSlackMessage(room = 'dm', text = followups[room], options = {}) {
     if (room !== 'dm' && room !== 'group') throw new Error('Expected dm or group')
     if (!state.inbox) throw new Error('Connect the Slack fixture first')
     if (typeof text !== 'string' || !text.trim()) throw new Error('Expected message text')
-    return state.inbox(rooms[room].id, room === 'dm' ? 'USUQING' : 'UKAI', text)
+    const user = options.own ? self : room === 'dm' ? 'USUQING' : 'UKAI'
+    return state.inbox(rooms[room].id, user, text, 0, undefined, options.thread ? {thread_ts:options.thread} : {})
   }
 
   // Su Qing shares a bot's message from a channel the owner is not in. Slack embeds it as an attachment.
@@ -211,6 +212,12 @@ function createSource(state, { empty = false, archive = [] } = {}) {
             response_metadata: { next_cursor: state.audience === 'partial' ? 'more' : '' } }
         }
         case 'users.info': return { ok: true, user: { id: args.user, team_id: teamId, profile: { display_name: names[args.user] } } }
+        case 'conversations.replies': {
+          const root = messages.find(row => row.channel === args.channel && row.ts === args.ts)
+          const replies = messages.filter(row => row.channel === args.channel && row.thread_ts === args.ts &&
+            Number(row.ts) >= Number(args.oldest) && Number(row.ts) <= Number(args.latest))
+          return { ok:true, messages:root ? [root,...replies] : [], has_more:false, response_metadata:{next_cursor:''} }
+        }
         case 'conversations.history': {
           const selected = messages.filter(row => row.channel === args.channel &&
             Number(row.ts) >= Number(args.oldest) && Number(row.ts) <= Number(args.latest)).reverse()

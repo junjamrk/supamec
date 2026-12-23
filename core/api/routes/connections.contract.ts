@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { defineRoute } from '../contract.ts'
 import {
-  connectionState, connectionView, createConnectionBody, inspectConnectionBody, localService, modelInspection,
+  connectWithKeyBody, keyAgent, connectionState, connectionView, createConnectionBody, inspectConnectionBody, localService, modelInspection,
   providerId, replaceConnectionBody, testConnectionBody, usageAssignment,
 } from '../../model/connection-types.ts'
 import { providerPresetSchema } from '../../model/provider-catalog.ts'
@@ -22,6 +22,10 @@ export const scanLocalServices = defineRoute({
 export const inspectConnection = defineRoute({
   method: 'POST', path: '/api/models/connections/inspect', summary: 'Infer the URL and protocol, optionally fetch the model list without inference.',
   body: inspectConnectionBody, response: modelInspection,
+})
+export const connectWithKey = defineRoute({
+  method: 'POST', path: '/api/models/connections/connect', summary: '由本机代理试答，成功后保存到钥匙串并用于幕僚。',
+  body: connectWithKeyBody, response: z.object({ provider: connectionView, agent: keyAgent }),
 })
 export const addConnection = defineRoute({
   method: 'POST', path: '/api/models/connections', summary: 'Save a provider and store its optional write-only credential in Keychain.',

@@ -7,6 +7,7 @@ import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from '.
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { Store } from '../storage/store.ts'
 import type { DeliveryDecision, SessionMessage, SessionRecord, StreamSeed } from './model.ts'
+import { replyPermit } from '../reading/task-gate.ts'
 import { pendingReply } from './reply-obligations.ts'
 import { currentReply, ownerSpoke, replyContext, replyHead } from './reply-context.ts'
 import { sessionChanges, sessionMessages } from './streams.ts'
@@ -32,7 +33,7 @@ export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
     ...(card && { channel: card.channel, messageId: card.messageId }),
     ...(row.autonomy === 'auto_undo' && gate && { undo: gate.undoStatus(row.owner, row.idempotencyKey) }),
     id: row.idempotencyKey, state: row.state, level: row.autonomy ?? 'ask' as const,
-    text: row.effectiveText ?? (row.op.kind === 'send' || row.op.kind === 'reply' ? row.op.text : ''),
+    text: gate?.pendingSessionText(row) ?? row.effectiveText ?? (row.op.kind === 'send' || row.op.kind === 'reply' ? row.op.text : ''),
     redLines: row.redLines.map(hit => hit.code), version: row.draftRevision,
     createdAt: row.createdAt, receipt: row.receipt, evidence: row.evidence?.kind,
   }
@@ -42,12 +43,12 @@ export async function resolveDelivery(sources: SourceService, { seed }: Conversa
   if (!canDeliver(sources, seed)) throw new OutboundError(403, 'invalid_state', 'Select a connected conversation')
   const target = refSchema.parse(seed.streams[0])
   const member = participantRefSchema.parse(seed.key[2])
-  const { groupMembers, outsideMembers = [], confirmMessage, ...route } =
+  const { groupMembers, outsideMembers = [], confirmMessage, confirmHead, ...route } =
     await sources.route(seed.readers ?? [seed.source.id], member, target)
   // Recent authors are presentation data. Only a live roster can authorize group automation.
   const recipients = seed.kind === 'person' ? seed.authors : groupMembers?.includes(member) ? groupMembers : []
   const audience = [...new Set(recipients.map(ref => participantRefSchema.parse(ref)))].sort()
-  return { route, target, member, audience, outsideMembers, confirmMessage }
+  return { route, target, member, audience, outsideMembers, confirmMessage, confirmHead }
 }
 
 function replySource({ provenance }: Pick<CreateDraftInput, 'provenance'>) {
@@ -65,12 +66,23 @@ function threadOrigin(store: Store, seed: StreamSeed, member: Ref, last: Session
   if (!row.isSelf || row.thread) return row
 }
 
+/** 回答某条来信的自动发送：先让来源证明本地看到的最新一条仍是会话里最新的一条。 */
+async function headIsCurrent(
+  store: Store, seed: StreamSeed, member: Ref, confirmHead: Awaited<ReturnType<typeof resolveDelivery>>['confirmHead'],
+) {
+  const last = sessionMessages(store, seed, 1)[0]
+  if (!confirmHead || !last) return false
+  const row = store.archive.forAccount(messageRefSchema.parse(last.id), { connector: seed.source.id, sessionOwner: member })
+  return !!row && await confirmHead(row)
+}
+
 export async function matchesThread(
   store: Store, { seed }: Conversation, delivery: Awaited<ReturnType<typeof resolveDelivery>>, row: OutboundIntentRecord, automatic = false,
 ) {
   const { member, confirmMessage } = delivery
-  if (!confirmMessage) return row.op.kind !== 'reply'
   const card = cardOf(row)
+  if (automatic && card?.messageId && !await headIsCurrent(store, seed, member, delivery.confirmHead)) return false
+  if (!confirmMessage) return row.op.kind !== 'reply'
   if (card && !card.messageId) {
     return row.op.kind === 'send' && row.runId?.startsWith('automation-') === true &&
       row.provenance.some(item => item.kind === 'entity' && item.ref === row.sourceRef)
@@ -84,12 +96,21 @@ export async function matchesThread(
   if (original?.thread) {
     if (row.op.kind !== 'reply' || !row.op.inThread || row.op.target !== original.thread || source !== original.id) return false
   } else if (row.op.kind !== 'send' || source || row.sourceAuto?.inboundReplyTo) return false
+  const completion = row.sourceReply?.task?.completion
+  if (!original && (row.sourceReply?.followUp?.kind === 'reminder' || (completion && completion === card?.messageId)) && latest()?.isSelf) {
+    const head = latest()
+    if (!head || head.id !== card?.messageId) return false
+    const sent = store.archive.forAccount(messageRefSchema.parse(head.id), { connector: seed.source.id, sessionOwner: member })
+    return !!sent && sent.isSelf && sent.author === member && sent.stream === row.target &&
+      await confirmMessage(sent, automatic ? row.audience : undefined) && latest()?.id === sent.id
+  }
   if (!original) return !card?.messageId
   if (card?.messageId && card.messageId !== original.id) return false
   return await confirmMessage(original, automatic ? row.audience : undefined) && latest()?.id === original.id
 }
 
 type ReplyReview = {
+  now: number
   replyRevision: string
   obligations?: NonNullable<OutboundIntentRecord['sourceReply']>['obligations']
   knowledgeRevisions?: readonly string[]
@@ -105,7 +126,8 @@ export async function deliveryDraft(
   const last = history.at(-1)?.message
   const context = purpose === 'reply' ? replyContext(store, sources, entry) : undefined
   const obligations = review?.obligations
-  if (obligations && (context?.card || !pendingReply(store, entry, obligations))) {
+  if (review && obligations && (context?.card || !pendingReply(store, entry, obligations) ||
+      !(await replyPermit(store, record.owner, obligations, review.now))?.())) {
     throw new OutboundError(409, 'stale_approval', 'Review the current items in the conversation')
   }
   if (review && review.replyRevision !== context?.revision) {
@@ -187,6 +209,10 @@ export async function decideDelivery(
   const { route, audience } = delivery
   if (route.sendChannel !== row.sendChannel || route.grantVersion !== row.grantVersion || !isDeepStrictEqual(audience, row.audience)) {
     throw new OutboundError(409, 'stale_approval', 'Sender or audience changed')
+  }
+  const items = row.sourceReply?.obligations
+  if (items && !(await replyPermit(store, owner, items, nowMs))?.()) {
+    throw new OutboundError(409, 'stale_approval', '请先核对前件和冲突，再回复这组待办')
   }
   if (!await matchesThread(store, entry, delivery, row) || !currentReply(store, sources, entry, row)) {
     throw new OutboundError(409, 'stale_approval', 'Reply target changed or could not be verified')

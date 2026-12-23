@@ -33,6 +33,7 @@ import {
   generateStructuredWithRouter,
   type RouterExecutionContext,
 } from './router/http-transport.ts'
+import { agentStructured, agentTurn, agentStream } from './router/agent-transport.ts'
 import { resolveSdkModelForRouter } from './router/sdk-transport.ts'
 import {
   budgetLimits,
@@ -284,6 +285,8 @@ export class ModelRouter implements ChatModelPort {
       wireApi,
       envKey: cfg.authCommand ? undefined : envKey,
       authCommand: cfg.authCommand,
+      agent: cfg.agent,
+      grantVersion: cfg.grantVersion ?? cfg.revision,
       httpHeaders: cfg.httpHeaders,
       defaultModel: cfg.defaultModel ?? existing?.defaultModel,
       models: models.length > 0 ? models : (existing?.models ?? []),
@@ -307,6 +310,8 @@ export class ModelRouter implements ChatModelPort {
     if (!usage) throw new ModelFailure('route')
     return usage
   }
+
+  get routedBudget(): Readonly<BudgetLimits> { return { ...this.budgetLimits } }
 
   budget(runId = 'default', origin: UsageContext['origin'] = usageContextFor(this, {}).origin): ModelBudgetSnapshot {
     return budgetSnapshot(this.requireUsage(), runId, origin)
@@ -457,18 +462,22 @@ export class ModelRouter implements ChatModelPort {
     modelId: string,
     opts: { sensitivity?: 'normal' | 'l4' | 'unknown', runId?: string } = {},
   ): LanguageModelV4Like {
+    if (this.options.getPrograms) throw new ModelFailure('route')
     return resolveSdkModelForRouter(this.executionContext, providerId, modelId, opts)
   }
 
   generateStructured<T>(req: ModelRequest<T> & { runId?: string }): Promise<T> {
+    if (this.options.getPrograms) return agentStructured(this.executionContext, req)
     return generateStructuredWithRouter(this.executionContext, req)
   }
 
   turn(request: ChatTurnRequest & { runId?: string }): Promise<ChatTurnResponse> {
+    if (this.options.getPrograms) return agentTurn(this.executionContext, request)
     return executeTurnWithRouter(this.executionContext, request)
   }
 
   streamTurn(request: ChatTurnRequest & { runId?: string }): AsyncIterable<StreamChunk> {
+    if (this.options.getPrograms) return agentStream(this.executionContext, request)
     return executeStreamTurnWithRouter(this.executionContext, request)
   }
 }

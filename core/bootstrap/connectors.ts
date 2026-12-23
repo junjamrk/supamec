@@ -1,3 +1,4 @@
+import { twinRevisions } from '../reading/twin.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { existsSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
@@ -472,12 +473,14 @@ export async function wireOutboundChannelRouterAndGate(params: {
         }
       },
       knowledgeRevisionProvider: (intent) => {
-        const claimRevisions: Record<string, string> = {}
         const rawClaims = intent.claimRevisions
         const claimIds = Array.isArray(rawClaims)
           ? rawClaims
           : (rawClaims && typeof rawClaims === 'object' ? Object.keys(rawClaims) : [])
-        for (const cid of claimIds) {
+        const sessionFacts = intent.sourceReply && !Array.isArray(rawClaims)
+        const claimRevisions: Record<string, string> = sessionFacts
+          ? twinRevisions(store, intent.owner, claimIds, options.clock.now()) : {}
+        if (!sessionFacts) for (const cid of claimIds) {
           const claim = memoryRouter.claims.getClaim(intent.owner, cid)
           claimRevisions[cid] = claim ? `${claim.status}:${claim.tRecordedAt}` : 'missing'
         }

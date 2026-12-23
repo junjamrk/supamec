@@ -575,12 +575,14 @@ extension SessionMessage {
 }
 
 public struct SessionPatch: Codable, Hashable, Sendable {
+  public var aiLabel: Bool?
   public var level: Level?
   public var muted: Bool?
   public var pinned: Bool?
   public var foregroundSpecId: String?
 
-  public init(level: Level? = nil, muted: Bool? = nil, pinned: Bool? = nil, foregroundSpecId: String? = nil) {
+  public init(aiLabel: Bool? = nil, level: Level? = nil, muted: Bool? = nil, pinned: Bool? = nil, foregroundSpecId: String? = nil) {
+    self.aiLabel = aiLabel
     self.level = level
     self.muted = muted
     self.pinned = pinned
@@ -621,6 +623,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
   public var attention: Attention
   public var attentionCount: Int
   public var level: Level?
+  public var aiLabel: Bool?
   public var canDeliver: Bool?
   public var remote: Bool?
   public var obligationReplies: [ObligationReply]?
@@ -637,7 +640,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
   public var authors: [String]?
   public var episodeIds: [String]?
 
-  public init(id: String, owner: String, scenario: String, kind: Kind, title: String, subtitle: String? = nil, source: Source? = nil, parent: String? = nil, surface: String, attention: Attention, attentionCount: Int, level: Level? = nil, canDeliver: Bool? = nil, remote: Bool? = nil, obligationReplies: [ObligationReply]? = nil, muted: Bool, pinned: Bool, updatedAt: Int, avatar: Avatar, memberCount: Int? = nil, specId: String? = nil, packId: String? = nil, foregroundSpecId: String? = nil, runIds: [String]? = nil, streams: [String]? = nil, authors: [String]? = nil, episodeIds: [String]? = nil) {
+  public init(id: String, owner: String, scenario: String, kind: Kind, title: String, subtitle: String? = nil, source: Source? = nil, parent: String? = nil, surface: String, attention: Attention, attentionCount: Int, level: Level? = nil, aiLabel: Bool? = nil, canDeliver: Bool? = nil, remote: Bool? = nil, obligationReplies: [ObligationReply]? = nil, muted: Bool, pinned: Bool, updatedAt: Int, avatar: Avatar, memberCount: Int? = nil, specId: String? = nil, packId: String? = nil, foregroundSpecId: String? = nil, runIds: [String]? = nil, streams: [String]? = nil, authors: [String]? = nil, episodeIds: [String]? = nil) {
     self.id = id
     self.owner = owner
     self.scenario = scenario
@@ -650,6 +653,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     self.attention = attention
     self.attentionCount = attentionCount
     self.level = level
+    self.aiLabel = aiLabel
     self.canDeliver = canDeliver
     self.remote = remote
     self.obligationReplies = obligationReplies
@@ -680,6 +684,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     case attention
     case attentionCount
     case level
+    case aiLabel
     case canDeliver
     case remote
     case obligationReplies
@@ -711,6 +716,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     try container.encode(self.attention, forKey: .attention)
     try container.encode(self.attentionCount, forKey: .attentionCount)
     try container.encode(self.level, forKey: .level)
+    try container.encodeIfPresent(self.aiLabel, forKey: .aiLabel)
     try container.encodeIfPresent(self.canDeliver, forKey: .canDeliver)
     try container.encodeIfPresent(self.remote, forKey: .remote)
     try container.encodeIfPresent(self.obligationReplies, forKey: .obligationReplies)

@@ -81,6 +81,12 @@ export class ChatQueue {
   hasItem(scope:string,item:string) {
     return !!this.db.prepare('SELECT 1 FROM chat_signals WHERE scope=? AND item=? LIMIT 1').get(scope,item)
   }
+  /** 本人名下记着这件事的会话。来源被移除时阅读记录一并删掉，这里就查不到了。 */
+  scopesOf(owner:string,item:string) {
+    return this.db.prepare(`SELECT DISTINCT c.scope FROM chat_signals c JOIN reading_items i
+      ON i.scope=c.scope AND i.version=c.version AND i.event=c.root WHERE i.owner=? AND c.item=?`)
+      .all(owner,item).map(row=>String(row.scope))
+  }
   roots(scope:string,version:string) {
     return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND root=anchor')
       .all(scope,version).map(row=>JSON.parse(String(row.data)) as SavedChatSignal)
@@ -97,7 +103,12 @@ export class ChatQueue {
       "(SELECT 1 FROM json_each(data,'$.proofs') WHERE value=?))").all(scope,version,ref,ref,ref).map(row=>String(row.item))
   }
   signals(scope:string,version:string,item?:string,asOf?:string):SavedChatSignal[] {
-    return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND (? IS NULL OR item=?) AND (? IS NULL OR json_extract(data,\'$.signal.at\')<=?) ORDER BY json_extract(data,\'$.signal.at\'),json_extract(data,\'$.signal.position\'),anchor')
+    return this.db.prepare(`SELECT data FROM chat_signals s WHERE scope=? AND version=? AND (? IS NULL OR item=?)
+      AND (? IS NULL OR json_extract(data,'$.signal.at')<=?)
+      AND (json_extract(data,'$.signal.progress') IS NULL OR NOT EXISTS (
+        SELECT 1 FROM obligation_actions a WHERE a.obligation=s.item AND a.chat_scope=s.scope AND a.chat_version=s.version
+          AND a.chat_root=s.root AND a.payload->>'action'='undo_progress' AND a.payload->>'event'=s.anchor))
+      ORDER BY json_extract(data,'$.signal.at'),json_extract(data,'$.signal.position'),anchor`)
       .all(scope,version,item ?? null,item ?? null,asOf ?? null,asOf ?? null).map(r=>JSON.parse(String(r.data)) as SavedChatSignal)
   }
   save(scope:string,version:string,item:SavedChatSignal) {

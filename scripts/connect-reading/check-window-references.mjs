@@ -94,7 +94,7 @@ async function checkReferences() {
     }
     return response
   }
-  const core = await isolate({allow: [fixture.url]})
+  const core = await isolate({allow: [fixture.url], metered: true})
 
   let store
   try {

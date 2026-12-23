@@ -110,11 +110,11 @@ export function wireProactivitySubsystems(params: {
   const openLoops = store.openLoops
   const attentionEngine = new AttentionEngine(store.rawDb, {
     people: memoryRouter.people,
-    suppressPerceptionInterrupt(owner, scope, ref, isP0, now) {
+    suppressPerceptionInterrupt(owner, scope, ref, isP0, now, near) {
       const policy = config?.proactivity
       const breakthrough = isP0 && policy?.allowP0Breakthrough !== false
       if (!breakthrough && isWithinQuietHours(now, policy?.quietHours ?? '22:30-08:30', policy?.timeZone)) return 'quiet_hours'
-      if (!breakthrough && isDeepCodingApp(policy?.getFrontApp?.() ?? policy?.frontApp)) return 'deep_coding'
+      if (!breakthrough && !near && isDeepCodingApp(policy?.getFrontApp?.() ?? policy?.frontApp)) return 'deep_coding'
       const windowMs = Math.max(1_000, Math.floor(policy?.burstCooldownMs ?? 600_000))
       return store.funnel.checkAndRecordCooldown(owner, scope, ref, now, windowMs).emit ? undefined : 'burst_cooldown'
     },
@@ -167,6 +167,11 @@ export function wireProactivitySubsystems(params: {
     },
   })
   store.context.services.perceptionBridge = perceptionBridge
+  store.context.services.twinDirectory = {
+    person: (owner, handle) => owner === ownerForKnowledge ? memoryRouter.people.resolve(handle) : null,
+    style: owner => owner === ownerForKnowledge
+      ? sanitizeStylePlaybookSnippet(dualBrain.memfs.readFile('work', 'system/style-playbook.md')) : '',
+  }
 
   const routineScheduler = new RoutineScheduler(store.rawDb, {
     nowMs: () => options.clock.now().getTime(),
@@ -511,7 +516,7 @@ export function wireProactivitySubsystems(params: {
       changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
       waiting: config?.proactivity?.alertDelivery ? id => {
         if (service.managesInbound(source, member, connector)) {
-          notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs }, id, row.id, options.clock.now().getTime())
+          notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
         }
       } : undefined,
       verify: async () => {
@@ -524,6 +529,7 @@ export function wireProactivitySubsystems(params: {
     }
   }
 
+  store.context.services.taskLedger = () => refs.api?.ledger
   store.context.services.readingDraft = async draft => {
     const { owner, connector: source, member, stream, event, version } = draft
     if (owner !== ownerForKnowledge) return
@@ -741,6 +747,7 @@ export function wireProactivitySubsystems(params: {
       const service = refs.sourceService
       if (service) getOutboundGate()?.setSourceRecoveryCheck(channel => service.isRecovering(channel))
       startEngineBackgroundTimers({
+        attentionEngine,
         options,
         config,
         store,

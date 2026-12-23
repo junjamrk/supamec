@@ -62,6 +62,9 @@ export function coreApi(core: CoreTransport) {
     /** Provider presets without model defaults. `GET /api/models/connections/catalog` */
     connectionCatalog: () =>
       core.json<T.ConnectionCatalogResponse>("GET", `/api/models/connections/catalog`),
+    /** 由本机代理试答，成功后保存到钥匙串并用于幕僚。 `POST /api/models/connections/connect` */
+    connectWithKey: (body: T.ConnectWithKeyBody) =>
+      core.json<T.ConnectWithKeyResponse>("POST", `/api/models/connections/connect`, { body }),
     /** Records an owner correction as a new revision. `POST /api/knowledge/{knowledgeId}/revisions` */
     correctKnowledge: (params: { knowledgeId: string }, body: T.PersonalCorrectionRequest) =>
       core.json<T.PersonalCorrectionResponse>("POST", `/api/knowledge/${encodeURIComponent(String(params.knowledgeId))}/revisions`, { body }),
@@ -131,6 +134,9 @@ export function coreApi(core: CoreTransport) {
     /** Dispatch work to the foreground or a background assistant on the same worktree. `POST /api/sessions/{sessionId}/dispatch` */
     dispatchSession: (params: { sessionId: string }, body: T.DispatchSessionBody) =>
       core.json<T.DispatchSessionResponse>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/dispatch`, { body }),
+    /** 按任务先后派给本人的助手。 `POST /api/canvas/dispatch` */
+    dispatchTaskCanvas: (body: T.DispatchTaskCanvasBody) =>
+      core.json<T.DispatchTaskCanvasResponse>("POST", `/api/canvas/dispatch`, { body }),
     /** Which active triggers of an agent spec would fire for an event or a time. `POST /api/harness/specs/{specId}/dry-run` */
     dryRunHarnessSpec: (params: { specId: string }, body: T.DryRunHarnessSpecBody) =>
       core.json<T.DryRunHarnessSpecResponse>("POST", `/api/harness/specs/${encodeURIComponent(String(params.specId))}/dry-run`, { body }),
@@ -299,6 +305,9 @@ export function coreApi(core: CoreTransport) {
     /** Connector, capability and storage status after refreshing every source. `GET /api/status` */
     getStatus: () =>
       core.json<T.StatusResponse>("GET", `/api/status`),
+    /** 返回本人的任务、线索框和任务关系。 `GET /api/canvas` */
+    getTaskCanvas: () =>
+      core.json<T.TaskCanvas>("GET", `/api/canvas`),
     /** Grants an agent spec an elevated capability for its next run. Owner token only. `POST /api/policy/elevations` */
     grantPolicyElevation: (body: T.PolicyElevationGrantRequest) =>
       core.json<T.GrantPolicyElevationResponse>("POST", `/api/policy/elevations`, { body }),
@@ -497,6 +506,9 @@ export function coreApi(core: CoreTransport) {
     /** Propose a manifest-declared action through the outbound gate. `POST /api/sessions/{sessionId}/actions` */
     proposeSessionAction: (params: { sessionId: string }, body: T.ProposeSessionActionBody) =>
       core.json<T.SessionActionResult>("POST", `/api/sessions/${encodeURIComponent(String(params.sessionId))}/actions`, { body }),
+    /** 在产品目录里安装指定程序和转接，重新探测。 `POST /api/runtimes/programs/install` */
+    provisionProgram: (body: T.ProvisionProgramBody) =>
+      core.json<T.ListProgramsResponse>("POST", `/api/runtimes/programs/install`, { body }),
     /** Publishes an observation from a local producer. Authenticated by `X-MEC-Producer`, loopback only. `POST /api/app-events/{appId}/publish` */
     publishAppEvent: (params: { appId: string }, body: T.AppEventPublishRequest) =>
       core.json<T.AppEventReceipt>("POST", `/api/app-events/${encodeURIComponent(String(params.appId))}/publish`, { body }),
@@ -725,6 +737,9 @@ export function coreApi(core: CoreTransport) {
     /** Updates a routine. Plan edits replace the full plan and preserve its origin. `PATCH /api/routines/{routineId}` */
     updateRoutine: (params: { routineId: string }, body: T.RoutinePatchRequest) =>
       core.json<T.UpdateRoutineResponse>("PATCH", `/api/routines/${encodeURIComponent(String(params.routineId))}`, { body }),
+    /** 本人连线、删线或将任务移出线索框。 `POST /api/canvas/actions` */
+    updateTaskCanvas: (body: T.UpdateTaskCanvasBody) =>
+      core.json<T.TaskCanvas>("POST", `/api/canvas/actions`, { body }),
     /** Creates the agent spec when it does not exist (name, role and runtime_id required), otherwise patches it like PATCH. Owner token only. `PUT /api/harness/specs/{specId}` */
     upsertHarnessSpec: (params: { specId: string }, body: T.HarnessPatchSpecRequest) =>
       core.json<T.AgentSpecWriteResult>("PUT", `/api/harness/specs/${encodeURIComponent(String(params.specId))}`, { body }),

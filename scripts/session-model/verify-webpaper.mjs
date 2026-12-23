@@ -1,18 +1,16 @@
-// Drive the shipping web client in headless Microsoft Edge against an isolated demo:
+// 在隔离演示中用无界面浏览器核对正式网页。
 // install the external paper package from the market, deny one order and approve one through the host gate.
 // Usage: node scripts/session-model/verify-webpaper.mjs [zh|en] [screenshot directory]
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { launchBrowser } from './edge.mjs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 import { until, withDemo } from './demo-driver.mjs'
 
 const [language = 'zh', directory = 'webpaper-' + language] = process.argv.slice(2)
 assert(['zh', 'en'].includes(language))
-const EDGE = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
 const PORT = 5381
-assert(existsSync(EDGE), 'Microsoft Edge is required')
 const output = resolve(directory)
 mkdirSync(output, { recursive: true })
 
@@ -74,16 +72,17 @@ class Devtools {
 await withDemo(['--paper', '--verify-sources'], async ({ api, rows, root, web }) => {
   const profile = join(root, 'edge')
   mkdirSync(profile)
-  const browser = spawn(EDGE, [
-    '--headless=new', '--remote-debugging-port=' + PORT, '--user-data-dir=' + profile, '--use-mock-keychain',
+  const browser = await launchBrowser([
+    '--remote-debugging-port=' + PORT,
     '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-extensions', '--disable-component-update',
     '--disable-background-networking', '--disable-domain-reliability', '--no-pings',
-    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1', '--window-size=1440,1000', 'about:blank',
-  ], { stdio: 'ignore', env: { HOME: profile, TMPDIR: root, PATH: '/usr/bin:/bin' } })
+    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1', '--window-size=1440,1000',
+  ], { HOME: profile, TMPDIR: root, PATH: '/usr/bin:/bin', MEC_NETWORK_DISABLED: '1' })
   try {
     const version = await until(async () => {
       try { return await (await fetch('http://127.0.0.1:' + PORT + '/json/version')).json() } catch { return null }
-    }, 'Edge DevTools', 30000)
+    }, '浏览器调试接口', 30000)
+    assert.match(version.Browser, /Chrome|Edg/u, '需要支持调试接口的无界面浏览器')
     const devtools = new Devtools(version.webSocketDebuggerUrl)
     await devtools.opened()
     const { targetId } = await devtools.send('Target.createTarget', { url: 'about:blank' })
@@ -214,6 +213,6 @@ await withDemo(['--paper', '--verify-sources'], async ({ api, rows, root, web })
     assert.deepEqual(devtools.errors, [], 'Browser errors while hosting the package')
     devtools.socket.close()
   } finally {
-    browser.kill('SIGTERM')
+    await browser.close()
   }
 })

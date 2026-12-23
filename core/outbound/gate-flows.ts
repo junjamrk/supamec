@@ -9,6 +9,7 @@ import {
   downgradePlanToManual,
   evaluateAutoSendAntiPingPong,
   isChatDelivery,
+  labelForSend,
   isKnowledgeStale,
   isLinkedDraftStale,
   recordApproveSignals,
@@ -42,6 +43,7 @@ import {
   type SendTransportPlan,
 } from './send-plan.ts'
 import { AUTO_UNDO_WINDOW_MS, isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, stricterLevel } from '../policy/autonomy.ts'
+import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import { undoStatusOf } from './undo.ts'
 
@@ -160,7 +162,11 @@ async function submitAuto(
   const jitterMs = isRiskChannel(ctx, channel, intent)
     ? Math.max(DEFAULT_RISK_AUTO_MIN_JITTER_MS, config?.minJitterMs ?? 0, intent.jitterMs ?? 0)
     : intent.jitterMs ?? 0
-  if (jitterMs > 0) await ctx.sleep(jitterMs)
+  // 在复查原文和权限之前等完来源的最短间隔。此时仍是草稿，尚未占用发送权。
+  const writer = ctx.channelRouter?.getWriter(channel)
+  const delay = intent.sourceAuto ? writer?.autoSendDelayMs?.(target) ?? 0 : 0
+  const wait = Math.max(delay, jitterMs)
+  if (wait > 0) await ctx.sleep(wait)
 
   if (await isKnowledgeStale(ctx.knowledgeRevisionProvider, intent)) return refuse('stale_knowledge')
   if (ctx.snapshotProvider) {
@@ -189,9 +195,9 @@ async function submitAuto(
   if (disclosure?.redacted && (op.kind === 'send' || op.kind === 'reply' || op.kind === 'edit')) {
     op = { ...op, text: disclosure.redactedText }
   }
-  if (config?.appendAiCloneSuffix !== false) op = applyAiCloneSuffixToOp(op)
+  const label = labelForSend(ctx, intent)
+  if (label) op = applyAiCloneSuffixToOp(op)
 
-  const writer = ctx.channelRouter?.getWriter(channel)
   const check = await ctx.channelRouter?.checkRedlines(intent, { opOverride: op, channelOverride: channel })
   if (check?.blocked || check?.redLines.length) return refuse(check.reason ?? 'blocked_by_channel_redline')
   const permit = await sessionPermits(ctx, intent, 'auto')
@@ -201,10 +207,18 @@ async function submitAuto(
     const latest = ctx.policyGate?.checkDisclosureRules(owner, extractOpText(hooked.op), scope)
     if (latest?.blocked || latest?.redactedText !== disclosure?.redactedText) return refuse('disclosure_rule_changed')
   }
+  if (input?.stillAllowed?.() === false) return refuse('stale_context')
+  if (labelForSend(ctx, intent) !== label) return refuse('settings_changed')
   const finalBlock = autoPolicyBlock(ctx, intent, input)
   if (finalBlock) return refuse(finalBlock)
   if (intent.autonomy === 'auto_undo' && undoStatusOf(ctx.store.rawDb, intent, ctx.nowMs()).phase !== 'elapsed') {
     return { executed: false, intent, reason: 'undo_window_active' }
+  }
+  // 另一条刚发出，来源的连发间隔还没走完。等下一轮扫描重试，静默自动的交回询问，都不作废。
+  if (intent.sourceAuto && (writer?.autoSendDelayMs?.(target) ?? 0) > 0) {
+    return intent.autonomy === 'auto_undo'
+      ? { executed: false, intent, reason: 'awaiting_send_interval' }
+      : refuse('awaiting_send_interval')
   }
 
   const at = ctx.nowMs()
@@ -265,7 +279,7 @@ export async function runApproveAndSubmitFlow(
 
   if (existing.sourceAuto && existing.autonomy === 'auto_undo' &&
       undoStatusOf(ctx.store.rawDb, existing, ctx.nowMs()).phase !== 'elapsed') {
-    throw new OutboundError(409, 'conflict', 'The visible undo window has not elapsed')
+    throw new OutboundError(409, 'conflict', 'The undo window has not elapsed')
   }
   if (!await sessionPermits(ctx, existing, 'approve')) {
     throw new OutboundError(403, 'invalid_state', 'Session delivery unavailable')
@@ -425,6 +439,10 @@ export async function tryExecuteAutoUndoFlow(
     case 'counting':
       return { executed: false, reason: 'undo_window_active', remainingMs: status.remainingMs, intent: current }
     case 'elapsed':
+      // 过了无人看管的保留期才轮到它，说明本人早已离开这段对话：交回询问，不再自动发出。
+      if (current.sourceAuto && ctx.nowMs() - current.createdAt > UNATTENDED_EXPIRATION_MS) {
+        return autoRefusal(ctx, current, 'auto_undo_overdue')
+      }
       return submitAuto(ctx, current)
   }
 }

@@ -94,6 +94,7 @@ export interface ChannelWriter {
   readonly displayName?: string
   previewDiff?(intent: ActionIntent): Promise<ChannelWriterPreview> | ChannelWriterPreview
   redlineCheck?(intent: ActionIntent): Promise<ChannelWriterRedlineResult> | ChannelWriterRedlineResult
+  autoSendDelayMs?(target: Ref): number
   write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
   reconcile?(idempotencyKey: string): Promise<WriteResult>
 }

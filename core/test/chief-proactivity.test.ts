@@ -782,7 +782,8 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     nowMs: () => nowMs,
   })
 
-  // Before 7-day calibration >=80% unlocks -> non-P0 interrupts stay digest-only (calibrationPending=true)
+  // Q81 去掉了打扰闸门的评分锁：全新安装、一条评价都没有，紧急的事项也照样打断。
+  // 这一条不写台账，免得占用下面要核对的当日打断名额。
   const preCal = attention.evaluate({
     owner,
     senderId: peer,
@@ -793,13 +794,15 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     ref: 'm_precal',
     title: 'VIP 请求审批',
     now: nowMs,
-  })
+  }, { recordLedger: false })
   assert.equal(preCal.vipWeight, 2.5)
   assert.equal(preCal.score, 15) // 2.5 * 3 * 2 * 1
   assert.equal(preCal.rawChannel, 'interrupt')
-  assert.equal(preCal.calibrationPending, true)
-  assert.equal(preCal.channel, 'digest')
-  assert.ok(preCal.coalescedDigestId)
+  assert.equal(attention.getCalibrationStatus(owner, nowMs).totalSamples, 0)
+  assert.equal(preCal.calibrationPending, false)
+  assert.equal(preCal.channel, 'interrupt')
+  assert.equal(preCal.coalescedDigestId, undefined)
+  assert.deepEqual(preCal.suppressedBy, [])
 
   // Seed 9 positive + 1 negative = 90% (>=80%) across 10 calibration samples -> unlocks!
   for (let i = 0; i < 9; i += 1) {
@@ -884,9 +887,11 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   })
   assert.equal(p0Breakthrough.channel, 'interrupt')
 
-  // Coalesced items are preserved in CoalescedDigestSummary (never silently dropped)
+  // Coalesced items are preserved in CoalescedDigestSummary (never silently dropped). Q81 removed the
+  // rating lock, so the fresh-install VIP item above is no longer one of them.
   const coalesced = attention.getCoalescedDigestSummary(owner)
-  assert.ok(coalesced.totalCount >= 3)
+  assert.equal(coalesced.totalCount, 2)
+  assert.deepEqual(coalesced.entries.map(entry => entry.ref).sort(), ['m_mtg', 'm_q_8'])
 
   // Deferred Agency: Level 4 dispatches read-only helper and keeps <=1 active card per conversation, autoSent=false
   const coordinator = new DeferredAgencyCoordinator(store)
@@ -1114,4 +1119,41 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
     },
   ])
   assert.ok(proactiveTurnAnswer.includes('已收到后台子任务汇报'))
+})
+
+// 升级到带期限的台账键之后，旧键写下的记录必须仍然算数，否则第一次扫描会把每条逾期
+// 事项重新升级一遍，当天的打断名额被旧事项占满，真正快到期的那件反而只进摘要。
+it('does not escalate an overdue item again when only the pre-upgrade ledger key recorded it', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sla-legacy-key-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = new Store(join(dir, 'state.sqlite'))
+  t.after(() => store.close())
+  const db = (store as unknown as { db: DatabaseSync }).db
+  ensureRoutinesAndAttentionSchema(db)
+
+  const nowMs = Date.parse('2026-12-23T02:00:00.000Z')
+  const dueAtMs = nowMs - 11 * 86_400_000
+  const scheduler = new RoutineScheduler(db, { nowMs: () => nowMs, loops: store.openLoops })
+  const loop = store.openLoops.upsertLoop({
+    owner, dedupeKey: 'legacy-overdue', state: 'pending_me', direction: 'i_owe', kind: 'commitment',
+    title: '旧的逾期事项', dueAt: dueAtMs, slaDueAt: dueAtMs, confidence: 'high', tier: 'L1', nowMs: dueAtMs - 86_400_000,
+  })
+  const itemId = loop.loopId
+  db.prepare(`INSERT INTO attention_ledger (entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at)
+    VALUES (?, ?, ?, 'coalesced_digest', ?, 'decide', NULL, NULL, ?, ?)`)
+    .run('sla_legacy_1', owner, '2026-12-12', `sla:${itemId}:T+24h`,
+      JSON.stringify({ itemId, step: 'T+24h', dueAtIso: new Date(dueAtMs).toISOString() }), dueAtMs + 86_400_000)
+
+  const again = await scheduler.runSlaDueScan(owner, nowMs, { timeZone: 'UTC' })
+  const overdue = again.filter(item => item.itemId === itemId)
+  assert.deepEqual(overdue.map(item => [item.step, item.emitted]), [['T+24h', false]])
+
+  // A new due time is a new escalation, so a rescheduled commitment is still reported once.
+  store.openLoops.upsertLoop({
+    owner, dedupeKey: 'legacy-overdue', state: 'pending_me', direction: 'i_owe', kind: 'commitment',
+    title: '旧的逾期事项', dueAt: nowMs - 2 * 86_400_000, slaDueAt: nowMs - 2 * 86_400_000,
+    confidence: 'high', tier: 'L1', nowMs,
+  })
+  const moved = await scheduler.runSlaDueScan(owner, nowMs, { timeZone: 'UTC' })
+  assert.deepEqual(moved.filter(item => item.itemId === itemId).map(item => item.emitted), [true])
 })

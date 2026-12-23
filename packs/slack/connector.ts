@@ -316,6 +316,21 @@ export class SlackUserConnector implements UserSessionConnector {
     return rows
   }
 
+  /** 房间历史不列线程里的回复。这一条在线程里时，另读它所在的线程才答得出队尾。 */
+  async confirmHead(stream: Ref, row: Change, to: string, expectedOwner: Ref, grantVersion: string): Promise<boolean> {
+    const channel = this.channel(stream)
+    if (!channel || row.stream !== stream || row.kind !== 'message.created' || to < row.occurredAt) return false
+    const member = await this.me()
+    if (expectedOwner !== member.owner || grantVersion !== member.grantVersion) return false
+    const { items, next, gaps } = await this.backfill(stream, row.occurredAt, to)
+    if (next || gaps.length > 0 || items.some(item => item.id !== row.id)) return false
+    if (!row.thread) return items.length > 0
+    const thread = messageTime(this.ctx, channel, row.thread)
+    if (!thread) return false
+    const replies = await this.replies(channel, thread, slackTs(row.occurredAt), slackTs(to))
+    return replies.length > 0 && replies.every(item => item.id === row.id)
+  }
+
   async backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>> {
     const channel = this.channel(stream)
     const start = Date.parse(from), end = Date.parse(to)
@@ -548,6 +563,16 @@ export class SlackUserConnector implements UserSessionConnector {
     } catch { return new Set() }
   }
 
+  private postDelay(channel: string, now: number) {
+    const last = this.#lastPost.get(channel)
+    return last === undefined ? 0 : Math.max(0, last + 1000 - now)
+  }
+
+  autoSendDelayMs(target: Ref) {
+    const channel = this.channel(target)
+    return channel ? this.postDelay(channel, this.now()) : 0
+  }
+
   async write(target: Ref, op: Op, key: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult> {
     const channel = this.channel(target)
     if (!channel || !this.writable || grant !== this.grant || !this.active() ||
@@ -589,8 +614,7 @@ export class SlackUserConnector implements UserSessionConnector {
       }
       if (automaticAudience && !await this.sameAudience(channel, room, automaticAudience)) return { state: 'denied' }
       const now = this.now()
-      const last = this.#lastPost.get(channel)
-      if (!this.active() || (last !== undefined && now - last < 1000)) return { state: 'denied' }
+      if (!this.active() || this.postDelay(channel, now) > 0) return { state: 'denied' }
       this.#lastPost.set(channel, now)
       post.sentAt = now
       const sent = await slackCall(this.#api, 'chat.postMessage', {

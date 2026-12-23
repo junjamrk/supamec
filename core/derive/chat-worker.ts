@@ -1,9 +1,12 @@
+import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
+import { wakeReason } from '../reading/wake.ts'
+import { ChatViews } from './chat-views.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { createBatchReader } from './chat-reading.ts'
 import { permits, ReadingDepth, type DepthLevel } from '../reading/depth.ts'
 import { keyFor } from '../reading/policy.ts'
 import { confirmReading, readable, readingEvidence, readingLine, replaceRevision, seedArtifacts } from '../reading/artifacts.ts'
-import { ReadingWork, workOrder, type WorkBatch } from '../reading/work.ts'
+import { ReadingWork, retryableWaits, workOrder, type WorkBatch } from '../reading/work.ts'
 import type { AmbientVerdict, ObservedAmbientMessage } from '../proactivity/ambient-engagement.ts'
 import { alternateInternalRef } from '../legacy-ref-migration.ts'
 import { applyCalendarReceipt, calendarSourceRef } from './chat-calendar-receipt.ts'
@@ -12,7 +15,7 @@ import { matchesSourceMessage } from '../connectors/verified-message.ts'
 import type { SourceTriage } from '../connectors/source-adapter.ts'
 import { type Change,type Ref } from '../domain.ts'
 import { businessEpoch,type OwnerAction } from '../storage/snoozes.ts'
-import { CrossRoomChats,sameProject,type ChatLane,type ChatAccess,type CrossEvent } from './chat-cross-room.ts'
+import { CrossRoomChats,sameProject,type ChatLane,type ChatAccess } from './chat-cross-room.ts'
 import { ChatReplies } from './chat-replies.ts'
 import { CorrectionError } from '../knowledge/correction.ts'
 import { withdrawal } from '../storage/message-context.ts'
@@ -20,7 +23,7 @@ import type { Clock,ModelPort,UserSessionConnector } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { ReplyBinding } from '../storage/reply-waits.ts'
 import type { ChatBatching, SavedChatSignal } from '../storage/chat-intake.ts'
-import { chatEntity,chatPromptVersion,digest,transition,type ChatItem,type ChatLine,type ChatScope } from './chat-intake.ts'
+import { chatEntity,chatPromptVersion,digest,type ChatLine,type ChatScope } from './chat-intake.ts'
 
 export interface ChatBatchErrorEvent {
   scope: string
@@ -51,10 +54,20 @@ export function laneKey(scope:ChatScope){
 }
 function unique<T>(values:Iterable<T>){return [...new Set(values)]}
 export class ChatWorker {
+  private following = false
+  async followUp(owner: string) {
+    if (this.stopped || this.following) return
+    this.following = true
+    try { this.resumeTasks(owner); await this.readBatch.followUp(owner) } finally { this.following = false }
+  }
+  resumeTasks(owner:string) {
+    if(!this.stopped && resumeTasks(this.store,owner))this.arm()
+  }
   private readonly readBatch: ReturnType<typeof createBatchReader>
   private readonly work:ReadingWork
   private readonly depth:ReadingDepth
   private readonly digestMs:number
+  private readonly customWindow:boolean
   private readonly changed?:()=>void
   private readonly signal=new AbortController()
   private store:Store
@@ -66,6 +79,7 @@ export class ChatWorker {
   private connected:(l:Lane)=>boolean
   private versions=new Map<string,string>()
   private readonly readyGrants=new Set<string>()
+  private readonly views: ChatViews
   private cross:CrossRoomChats
   private deliveryGuards=new Map<string,()=>boolean>()
   private readonly batching:ChatBatching
@@ -84,6 +98,7 @@ export class ChatWorker {
     this.depth=new ReadingDepth(store.rawDb)
     this.changed=config.changed
     this.digestMs=config.digestMs??15*60_000
+    this.customWindow=config.digestMs!==undefined
     this.available=available
     this.replies=new ChatReplies(store)
     this.store=store;this.clock=clock;this.model=config.model
@@ -94,8 +109,13 @@ export class ChatWorker {
     this.connectors=connectors
     this.connected=l=>readable(connectors[l.scope.connector])
     this.cross=new CrossRoomChats(store,()=>this.lanes,{
-      access:l=>this.access(l),base:async(l,a,id,at)=>(await this.projected(l,a,id,at)).get(id),
+      access:l=>this.access(l),base:async(l,a,id,at)=>(await this.views.projected(l,a,id,at)).get(id),
       interval:(l,a,row,full)=>this.interval(l,a,row,full),available:(l,v,at)=>this.available(l,v,at),
+    })
+    this.views=new ChatViews({
+      store,clock,cross:this.cross,replies:this.replies,versions:this.versions,
+      lanes:()=>this.lanes,readingLane:(owner,scope,version)=>this.readingLane(owner,scope,version),
+      access:l=>this.access(l),lines:(l,ids,access)=>this.lines(l,ids,access),available,
     })
     this.readBatch = createBatchReader({
       store, clock, work: this.work, cross: this.cross, model: this.model, signal: this.signal.signal,
@@ -110,7 +130,7 @@ export class ChatWorker {
         access: l => this.access(l),
         verifiedRows: (l, ids, access) => this.verifiedRows(l, ids, access),
         lines: (l, ids, access) => this.lines(l, ids, access),
-        projected: (l, access, at) => this.projected(l, access, undefined, at),
+        projected: (l, access, at) => this.views.projected(l, access, undefined, at),
       },
       hooks: {
         permitsReading: (l, job) => this.permitsReading(l, job),
@@ -166,6 +186,8 @@ export class ChatWorker {
       seedArtifacts(this.store,l,version,now)
       this.work.register(l,version)
       if(restored)this.work.wake(l.scope.owner,['permission','privacy','no_reading_source'],l.scope.session??l.scope.stream)
+      // 一次失败的调用不能让这条消息永远停在这里。来源每次挂上时重排一轮，且只重排一轮。
+      this.work.wake(l.scope.owner,retryableWaits,l.scope.session??l.scope.stream)
       // Outgoing messages have no inbound request to wait for. Their own reading remains independently pending.
       this.store.rawDb.prepare(`UPDATE chat_work SET done=1 WHERE scope=? AND version=? AND done=0
         AND EXISTS (SELECT 1 FROM events WHERE id=chat_work.event AND json_extract(data,'$.isSelf')=1)`).run(l.key,version)
@@ -233,10 +255,6 @@ export class ChatWorker {
       if(this.store.personal.watch(id))this.store.personal.signal(id,'chat-withdrawal/'+event,this.clock.now().getTime())
     }
   }
-  private isLinked(l:Lane,version:string,anchor:Ref) {
-    return this.store.links.local(l.key,version,anchor).some(edge=>
-      edge.version===version && this.lanes.some(o=>sameProject(l,o) && o.key===edge.scope))
-  }
   private signalOrigin(l:Lane,root:Ref,version:string,reason:string,at:number) {
     for(const other of this.lanes.filter(other=>sameProject(l,other))){
       const saved=this.store.chats.atAnchor(other.key,version,root)
@@ -259,7 +277,7 @@ export class ChatWorker {
       if(!bound)return null
       const {l,b}=bound,access=await this.access(l)
       if(!access || access.version!==b.version)return null
-      const item=(await this.projected(l,access,b.item)).get(b.item)
+      const item=(await this.views.projected(l,access,b.item)).get(b.item)
       const history=new Set(item?.data.evidence.map(e=>e.ref))
       if(item?.anchor!==watch.goalRef || !refs.every(r=>history.has(r)))return null
       if(refs.length===1){
@@ -273,7 +291,7 @@ export class ChatWorker {
     const bound=this.binding(watch)
     if(!bound)return null
     const {l,b}=bound,access=await this.access(l)
-    if(access?.version===b.version && this.isLinked(l,access.version,watch.goalRef as Ref)) {
+    if(access?.version===b.version && this.views.isLinked(l,access.version,watch.goalRef as Ref)) {
       const origin=this.store.chats.atAnchor(l.key,access.version,watch.goalRef as Ref)
       const at=this.clock.now().getTime()
       if(origin?.signal.item===b.item && (await this.lines(l,[origin.root],access)).has(origin.root))
@@ -297,15 +315,15 @@ export class ChatWorker {
     const refs=unique(saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]))
     const visible=await this.lines(l,refs,access)
     if(refs.some(r=>!visible.has(r) && !this.store.archive.withdrawn(r,l.scope.stream)))return null
-    const item=this.project(l,saved,visible).get(id),root=item && visible.get(item.anchor)
+    const item=this.views.project(l,saved,visible).get(id),root=item && visible.get(item.anchor)
     if(!item || !root?.position || item.data.category==='life')return null
     const origin=this.store.archive.forAccount(item.anchor,l.scope)
     const head=origin && await this.interval(l,access,origin,verifyInterval)
     if(head==null)return null
     const extra=await this.cross.evidence(l,access.version,item,true,verifyInterval)
     if(!extra.complete)return null
-    const merged=this.project(l,saved,visible,extra.events).get(id)
-    if(!merged || this.isLinked(l,access.version,merged.anchor))return null
+    const merged=this.views.project(l,saved,visible,extra.events).get(id)
+    if(!merged || this.views.isLinked(l,access.version,merged.anchor))return null
     const current=()=>this.available(l,access.version,root.at) && !this.store.chats.hasUnclassified(l.key,access.version) &&
       refs.every(r=>visible.has(r)===!!this.store.archive.forAccount(r,l.scope)) &&
       digest(saved)===digest(this.store.chats.signals(l.key,access.version,id))
@@ -365,9 +383,17 @@ export class ChatWorker {
       }
       if(!entry)return
       this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
-      if(row.isSelf)this.store.chats.finish(l.key,version,[row.id])
-      this.work.put(l,version,row.id,String(row.rev??''),row.occurredAt,received,live,
-        !row.isSelf && (!!l.scope.direct || entry.mentions.includes(owner)))
+      const reply=!!(entry.replyTo && readingEvidence(this.store,l,entry.replyTo)?.isSelf ||
+        entry.thread && this.store.chats.ownThread(l.key,version,entry.thread,entry.at))
+      const reason=live && !l.client.projectPerception ? wakeReason(this.store,{
+        ...l.scope,account:owner,own:entry.own,mentions:entry.mentions,text:entry.text,at:entry.at,now:received,
+        author:entry.author,direct:!!l.scope.direct,replyToOwner:reply,
+      },()=>this.views.openAt(l,version,entry)) : undefined
+      const direct=!row.isSelf && (!!l.scope.direct || entry.mentions.includes(owner))
+      if(row.isSelf || reason==='briefing')this.store.chats.finish(l.key,version,[row.id])
+      const digestAt=reason==='briefing' && this.customWindow && !this.model
+        ? this.work.window({scope:l.key,version,lane:'live'},received,this.digestMs) : undefined
+      this.work.put(l,version,row.id,String(row.rev??''),row.occurredAt,received,live,direct,reason,digestAt)
       if(l.scope.reminders && row.replyTo && !row.isSelf)for(const id of this.store.replies.chatAffected(l.key,version,row.replyTo,row.author)){
         const watch=watchId(l,version,id)
         if(this.store.personal.watch(watch))this.store.personal.signal(watch,'chat-reply/'+row.id,received)
@@ -406,6 +432,11 @@ export class ChatWorker {
     await recheck()
     return rows.filter(row=>visible.has(row.id) && isDeepStrictEqual(row,readingEvidence(this.store,l,row.id)))
   }
+  async verifiedArtifact(l:Lane,version:string,id:Ref) {
+    const access=await this.access(l)
+    if(!l.client.projectPerception || access?.version!==version)return
+    return (await this.verifiedRows(l,[id],access))[0]
+  }
   private async lines(l:Lane,ids:Ref[],access:Access) {
     const result=new Map<Ref,ChatLine>()
     for(const row of await this.verifiedRows(l,ids,access)) {
@@ -414,84 +445,23 @@ export class ChatWorker {
     }
     return result
   }
-  private project(l:Lane,saved:SavedChatSignal[],visible:Map<Ref,ChatLine>,cross:CrossEvent[]=[]) {
-    const items=new Map<string,ChatItem>()
-    const foreign=new Map(cross.map(e=>[e.signal.anchor,e]))
-    const ordered=[...saved,...cross.map(e=>({signal:e.signal,root:e.bridge.forwardedFrom!,proofs:[]}))]
-      .sort((a,b)=>a.signal.at.localeCompare(b.signal.at) || Number(b.root===b.signal.anchor)-Number(a.root===a.signal.anchor) ||
-        (a.signal.position ?? 0)-(b.signal.position ?? 0) || a.signal.anchor.localeCompare(b.signal.anchor))
-    for(const {signal,root,proofs} of ordered){
-      const other=foreign.get(signal.anchor)
-      if(other){
-        const old=items.get(signal.item)
-        if(!old || old.anchor!==root)continue
-        const next=transition(other.lane.scope,signal,other.line,old)
-        if(next){
-          next.data.streams=unique([...old.data.streams,other.lane.scope.stream])
-          next.data.evidence.push({kind:'event',ref:other.bridge.id})
-          items.set(signal.item,next)
-        }
-        continue
-      }
-      const src=visible.get(signal.anchor),old=items.get(signal.item)
-      if(!src || !proofs.every(p=>visible.has(p)) || root!==signal.anchor && !old)continue
-      const next=transition(l.scope,signal,src,old)
-      if(next){if(old)next.data.streams=old.data.streams;items.set(signal.item,next)}
-    }
-    return items
-  }
-  private async projected(l:Lane,access:Access,item?:string,asOf?:string) {
-    const saved=this.store.chats.signals(l.key,access.version,item,asOf)
-    const visible=await this.lines(l,saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]),access)
-    const base=this.project(l,saved,visible)
-    if(asOf){
-      for(const [id,item] of base)if(this.isLinked(l,access.version,item.anchor))base.delete(id)
-      return base
-    }
-    const cross:CrossEvent[]=[]
-    for(const item of base.values())cross.push(...(await this.cross.evidence(l,access.version,item,false,false)).events)
-    const result=cross.length?this.project(l,saved,visible,cross):base
-    for(const [id,item] of result)if(this.isLinked(l,access.version,item.anchor))result.delete(id)
-    return result
-  }
-  /** Pure-read materialized projection from local SQLite archive (zero live connector calls). */
-  readCached(owner:string) {
-    const rows:ReturnType<ChatWorker['present']>[]=[]
-    for(const l of this.lanes.filter(l=>l.scope.owner===owner)){
-      const version=this.versions.get(l.key)
-      if(!version)continue
-      const saved=this.store.chats.signals(l.key,version)
-      if(!saved.length)continue
-      const refs=unique(saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]))
-      const visible=new Map<Ref,ChatLine>()
-      for(const id of refs){
-        const row=readingEvidence(this.store,l,id)
-        const parsed=row && readingLine(l,row)
-        if(parsed)visible.set(parsed.id,parsed)
-      }
-      const items=this.project(l,saved,visible)
-      const access:Access={version,kind:'group'}
-      for(const item of items.values()){
-        if(this.isLinked(l,version,item.anchor))continue
-        rows.push(this.present(l,access,item))
-      }
-    }
-    return rows
-  }
+  readCached(owner:string) {return this.views.readCached(owner)}
+  alertCandidates(owner:string,now:number,until:number){return this.views.alertCandidates(owner,now,until)}
+  alertItem(owner:string,id:string){return this.views.alertItem(owner,id)}
   async read(owner:string,id?:string) {
-    const rows:ReturnType<ChatWorker['present']>[]=[],sources=this.lanes.filter(l=>l.scope.owner===owner)
+    const rows:ReturnType<ChatViews['present']>[]=[],sources=this.lanes.filter(l=>l.scope.owner===owner)
     let incomplete=false
     for(const l of sources) {
       try {
         const access=await this.access(l)
         if(!access){incomplete=true;continue}
         incomplete ||= this.store.chats.needsRetry(l.key,access.version)
-        for(const item of (await this.projected(l,access,id)).values()){
+        for(const item of (await this.views.projected(l,access,id)).values()){
           if(item.data.state!=='done' && this.store.replies.current(owner,item.data.id,{scope:l.key,version:access.version,root:item.anchor,epoch:businessEpoch(item.data)})) {
             const checked=await this.checkedItem(l,access,item.data.id,true)
             if(!checked){incomplete=true;continue}
-            rows.push(this.present(l,access,checked.item))
-          } else rows.push(this.present(l,access,item))
+            rows.push(this.views.present(l,access,checked.item))
+          } else rows.push(this.views.present(l,access,item))
         }
       } catch {incomplete=true}
     }
@@ -501,12 +471,14 @@ export class ChatWorker {
   knownItems(owner:string,project:string) {
     return this.store.chats.items(this.lanes.filter(l=>l.scope.owner===owner && l.scope.project===project).map(l=>l.key))
   }
+  /** 这几个会话里有没有已经接上的。没接上时看不见一件事，不等于它没有了。 */
+  connectedTo(scopes:readonly string[]) {return scopes.some(scope=>this.versions.has(scope))}
   async calendarReservation(owner:string,id:string) {
     for (const lane of this.lanes.filter(l => l.scope.owner===owner && this.store.chats.hasItem(l.key,id))) {
       const access = await this.access(lane)
       if (!access) continue
       const checked = await this.checkedItem(lane,access,id,true)
-      if (checked?.current()) return { ...this.present(lane,access,checked.item),
+      if (checked?.current()) return { ...this.views.present(lane,access,checked.item),
         calendarSourceRef:calendarSourceRef(checked.item.data,lane.key,access.version) }
     }
     return undefined
@@ -528,7 +500,7 @@ export class ChatWorker {
     try {
       const {l,b}=bound,access=await this.access(l)
       if(!access || access.version!==b.version)return null
-      const item=(await this.projected(l,access,b.item)).get(b.item)
+      const item=(await this.views.projected(l,access,b.item)).get(b.item)
       return item?.anchor===watch.goalRef?await this.replies.evidence(l,access,item,seq,mayRead):null
     } catch {return null}
   }
@@ -539,10 +511,43 @@ export class ChatWorker {
       throw new CorrectionError(503,'Chat verification temporarily unavailable')
     }
   }
+  // 只撤回本人见到的那一次判断。复核原文和版本，不执行发送，也不要求来源支持扫全量历史。
+  private async undoProgress(l:Lane,access:Access,id:string,input:Extract<OwnerAction,{action:'undo_progress'}>) {
+    const {owner}=l.scope
+    const saved=this.store.chats.signals(l.key,access.version,id)
+    const visible=await this.lines(l,saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]),access)
+    const item=this.views.project(l,saved,visible).get(id)
+    if(!item || this.views.isLinked(l,access.version,item.anchor))throw new CorrectionError(409,'Item changed')
+    const scope={scope:l.key,version:access.version,root:item.anchor}
+    const extra=await this.cross.evidence(l,access.version,item,false,false)
+    if(extra.events.length || !extra.complete)throw new CorrectionError(409,'Item changed')
+    return this.store.transaction(()=>{
+      if(!this.available(l,access.version,item.data.pendingSince) || !extra.current() ||
+        !isDeepStrictEqual(saved,this.store.chats.signals(l.key,access.version,id)) ||
+        !visible.has(item.anchor) || [...visible.keys()].some(id=>!readingEvidence(this.store,l,id)))
+        throw new CorrectionError(409,'Chat history changed')
+      const actions=this.store.personal.snoozes
+      if(actions.replay(owner,id,input,scope))return this.views.present(l,access,item)
+      if(item.progress?.event!==input.event)throw new CorrectionError(409,'Progress changed')
+      const at=this.clock.now().getTime()
+      actions.apply(owner,item.data,input,at,scope)
+      const restored=this.views.project(l,this.store.chats.signals(l.key,access.version,id),visible).get(id)
+      if(!restored || restored.progress?.event===input.event)throw new CorrectionError(409,'Progress changed')
+      cancelBlocked(this.store,owner,at)
+      const draft=this.work.get(scope,input.event)?.draft
+      const intent=draft && this.store.outbound.getIntent(owner,draft)
+      if(intent && intent.sourceReply?.followUp?.item===id && intent.sourceReply.followUp.event===input.event)
+        this.store.outbound.discardDraft(owner,intent.idempotencyKey,at,'progress_undone')
+      const w=watchId(l,access.version,id)
+      if(this.store.personal.watch(w))this.store.personal.signal(w,'owner-action/'+input.requestId,at)
+      return this.views.present(l,access,restored)
+    })
+  }
   private async applyAction(owner:string,id:string,input:OwnerAction) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && this.store.chats.hasItem(l.key,id))) {
       const access=await this.access(l)
       if(!access || !this.store.chats.signals(l.key,access.version,id).length)continue
+      if(input.action==='undo_progress')return this.undoProgress(l,access,id,input)
       const checked=await this.checkedItem(l,access,id,true)
       if(!checked)throw new CorrectionError(409,'Chat history changed')
       const {item}=checked
@@ -567,23 +572,10 @@ export class ChatWorker {
           )
           if(this.store.personal.watch(w))this.store.personal.signal(w,'owner-action/'+input.requestId,at)
         }
-        return this.present(l,access,item)
+        return this.views.present(l,access,item)
       })
     }
     throw new CorrectionError(404,'Not found')
-  }
-  private present(l:Lane,access:Access,item:ChatItem) {
-    const source = calendarSourceRef(item.data,l.key,access.version)
-    const fulfilled = item.data.category==='life' ? item.data : applyCalendarReceipt(this.store.outbound,l.scope.owner,l.scope.project,source,item.data)
-    const data=item.data.category==='life'?item.data:this.store.personal.snoozes.project(fulfilled,this.clock.now().getTime(),{scope:l.key,version:access.version,root:item.anchor})
-    const waitingFor=data.state==='snoozed' && 'condition' in data.until && data.until.condition==='reply' ? this.replies.peerLabel(l,item) : undefined
-    const sourceNames=data.streams.length>1?Object.fromEntries(data.evidence.flatMap(e=>{
-      const row=this.store.archive.forAccount(e.ref as Ref,l.scope)
-      return row && data.streams.includes(row.stream)?[[e.ref,this.store.archive.accountName(l.scope,row.stream)]]:[]
-    })):undefined
-    const counterparty={ref:item.peer as string,name:this.replies.peerLabel(l,item)}
-    const rooms=Object.fromEntries(data.streams.map(s=>[s,this.store.archive.accountName(l.scope,s)]))
-    return {...data,sourceNames,waitingFor,deadlineBasis:item.deadlineBasis,confidence:item.confidence,urgency:item.urgency,tier:item.tier,owner:l.scope.owner,project:l.scope.project,counterparty,rooms,sourceTitle:{zh:'会话原文',en:'Conversation'}}
   }
   async messageGrant(owner:string,event:Change) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && l.scope.stream===event.stream)){
@@ -609,7 +601,7 @@ export class ChatWorker {
           return s && s.root===r?[s.signal.item]:[]
         })])
         for(const id of candidates){
-          const item=(await this.projected(lane,grant,id)).get(id)
+          const item=(await this.views.projected(lane,grant,id)).get(id)
           if(item?.data.streams.includes(stream) && item.data.evidence.some(e=>e.ref===event))ids.add(id)
         }
       } catch { /* An unavailable room cannot authorize an association. */ }
@@ -622,7 +614,7 @@ export class ChatWorker {
         if(!this.store.chats.hasItem(l.key,id))continue
         const access=await this.access(l)
         if(!access)continue
-        const item=(await this.projected(l,access,id)).get(id)
+        const item=(await this.views.projected(l,access,id)).get(id)
         if(!item?.data.evidence.some(e=>e.ref===event))continue
         const cited=this.store.archive.forAccount(event,l.scope)
         if(!cited || !item.data.streams.includes(cited.stream))continue
@@ -673,7 +665,7 @@ export class ChatWorker {
       if(job)await this.run(l,job)
     }
     if(!this.current(l,grant.version) || (await this.verifiedRows(l,ids,access)).length!==ids.length)return null
-    const work=ids.map(id=>this.work.get(key,id))
+    const work=ids.map(id=>this.work.get(key,id)).filter(row=>row?.wake_reason!=='briefing')
     if(work.some(row=>!row?.judgment))return null
     const trigger=work.find(row=>row?.judgment?.should_speak && row.direct && row.lane==='live')
     return {engage:!!trigger,reason:'conversation',triggerEventId:trigger?.event??null,sorEvidenceRefs:trigger?[trigger.event]:[]}
@@ -718,7 +710,25 @@ export class ChatWorker {
     return !plan.pinned || permits(plan.level,job.stage)
   }
 
+  async brief(owner:string,session?:string) {
+    const cut=this.clock.now().getTime()
+    for(const l of this.lanes) {
+      if(l.scope.owner!==owner || l.scope.direct || l.client.projectPerception ||
+        (session && session!==l.scope.session))continue
+      const version=this.versions.get(l.key)
+      if(!version || this.refused.has(l.key) || !this.current(l,version))continue
+      // 先重试上次失败的那段，再读这次的新消息，两段各自一次调用。
+      for(const onlyNew of [false,true]){
+        while(this.slots.live.running)await this.slots.live.running
+        if(this.stopped)break
+        const job=this.work.briefing({scope:l.key,version},cut,onlyNew)
+        if(job)await this.run(l,job)
+      }
+    }
+  }
+
   private intervalMs(l:Lane,job:WorkBatch) {
+    if(job.lane==='live' && !l.scope.direct && !l.client.projectPerception && !this.customWindow)return
     const cadence=this.readingDepth(l.scope.owner,l.scope.session??l.scope.stream).intervalMs
     return this.effectiveInterval(cadence,job.lane)
   }
@@ -780,7 +790,7 @@ export class ChatWorker {
     const slot=this.slots[job.lane]
     if(this.stopped || slot.running)return
     slot.cancel?.()
-    slot.running=this.readBatch(l,job).catch(()=>{
+    slot.running=this.readBatch.read(l,job).catch(()=>{
       this.work.wait(job,'permission')
       this.onBatchError?.({scope:l.key,version:job.version,events:job.ids,error:'reading_pending'})
     })

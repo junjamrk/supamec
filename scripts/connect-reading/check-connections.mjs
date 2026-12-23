@@ -21,7 +21,7 @@ async function checkConnections() {
       return true
     },
     capabilities: { decisions: true },
-    respond: () => 'Fixture reply 1462',
+    respond: body => body.messages?.at(-1)?.content === 'OK' ? 'OK' : 'Fixture reply 1462',
   })
   const newServer = await startFixture({ authorize(req) { transferred ||= !!req.headers.authorization; return true } })
   const core = await isolate({ allow: [server.url, newServer.url] })

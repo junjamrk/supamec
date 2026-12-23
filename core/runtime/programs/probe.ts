@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process'
 import { accessSync, constants, lstatSync, realpathSync, statSync } from 'node:fs'
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
+import { programLaunch } from './launch.ts'
+import { managedCommand } from './install.ts'
 import { isProgramCommand } from '../acp-launch.ts'
 import type { ProgramEntry } from './catalog.ts'
 
@@ -11,6 +13,7 @@ type Env = Readonly<Record<string, string>>
 
 export interface SearchPath {
   agentEnv: Readonly<{ PATH: string }>
+  managed(name: string): string | undefined
   find(names: readonly string[], overrideKey: string): string | undefined
   available(command: string): boolean
   version(command: string, args: readonly string[], env?: Env): Promise<string | undefined>
@@ -27,7 +30,8 @@ interface Result {
 function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv, timeout = 5_000): Promise<Result | undefined> {
   return new Promise(done => {
     try {
-      const child = execFile(command, args, {
+      const launch = programLaunch(command, args, env.HOME)
+      const child = execFile(launch.command, launch.args, {
         env, cwd: env.HOME, timeout, killSignal: 'SIGKILL', maxBuffer: 32 * 1024, encoding: 'utf8',
       }, (error, stdout, stderr) => {
         if (error && (error.killed || typeof error.code !== 'number')) return done(undefined)
@@ -113,6 +117,10 @@ const loginStatus = z.object({ loggedIn: z.boolean() })
 
 function parseLogin(result: Result | undefined, format: LoginCheck['parse']): Login {
   if (!result || (result.code !== 0 && result.code !== 1)) return 'unknown'
+  if (format === 'pi-models') {
+    if (/^No models available\b/imu.test(result.stdout + '\n' + result.stderr)) return 'signed_out'
+    return result.code === 0 && /^provider\s+model\s+context[^\n]*\n\S+\s+\S+\s+/imu.test(result.stdout) ? 'ready' : 'unknown'
+  }
   if (format === 'exit-code') {
     if (result.code === 0) return 'ready'
     return /\bnot logged in\b/iu.test(result.stderr + '\n' + result.stdout) ? 'signed_out' : 'unknown'
@@ -127,6 +135,7 @@ function parseLogin(result: Result | undefined, format: LoginCheck['parse']): Lo
 }
 
 interface SearchOptions {
+  stateDir?: string
   isolated: boolean
   bundled: boolean
   overrides?: Record<string, string>
@@ -141,9 +150,16 @@ export async function searchPath(options: SearchOptions): Promise<SearchPath> {
   const childPath = isolated ? isolatedDirectories(inherited) : [...new Set([...inherited, ...login])]
   const lookup = [...new Set([...childPath, ...(isolated || !HOME ? [] : installDirectories(HOME))])]
   env.PATH = childPath.join(delimiter)
+  const state = isolated ? temporary(options.stateDir) : options.stateDir
+  const managed = (name: string) => {
+    if (!state || (isolated && state !== temporary(process.env.MEC_STATE_DIR))) return
+    const command = managedCommand(state, name)
+    return command && executable(command, isolated) ? command : undefined
+  }
   return {
-    agentEnv: { PATH: env.PATH },
+    agentEnv: { PATH: env.PATH }, managed,
     available(command) {
+      if (state && command.startsWith(join(realpathSync(state), 'programs') + sep)) return managed(basename(command)) === command
       return (!isolated || lookup.includes(dirname(command))) && executable(command, isolated)
     },
     find(names, overrideKey) {
@@ -155,7 +171,7 @@ export async function searchPath(options: SearchOptions): Promise<SearchPath> {
       }
       const custom = options.overrides?.[overrideKey]
       if (!isolated && custom && executable(custom, false)) return custom
-      return undefined
+      return managed(names[0] ?? '')
     },
     async version(command, args, extra) {
       const result = await run(command, args, { ...env, ...extra })

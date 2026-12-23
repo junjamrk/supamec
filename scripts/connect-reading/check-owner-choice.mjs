@@ -229,11 +229,20 @@ async function exerciseOwnerIntent() {
 // over HTTP for both the structured decision and the final answer.
 async function exerciseOwnerDaemon() {
   const ask = question
+  const declined = process.argv.includes('--declined-intent')
   let decisions = 0
   let originals = 0
   const endpoint = await startFixture({
     respond(body) {
       const last = body.messages.findLast(m => m.role === 'user')?.content
+      // 经 Pi 时，结构约束在系统指令中，幕僚的原会话在单轮输入中。
+      const system = body.messages.find(m => m.role === 'system')?.content
+      const shape = system?.split('\n仅返回符合以下结构的 JSON。\n')[1]
+      if (shape && JSON.parse(shape).properties?.text?.type === 'string') {
+        assert.deepEqual(JSON.parse(shape).required, ['text'])
+        assert(last.startsWith('[user] '))
+        return { text: JSON.stringify({ terms: ['timeline', 'history'] }) }
+      }
       if (body.response_format?.json_schema?.name === 'TriageTextResponse') {
         return { text: JSON.stringify({ terms: ['timeline', 'history'] }) }
       }
@@ -242,7 +251,17 @@ async function exerciseOwnerDaemon() {
       if (command?.questions?.mode) {
         decisions++
         assert.deepEqual(command.items, [{ id: 'request', evidence: ask }])
-        return response({ mode: 'fast_path' })
+        return declined ? { items: [] } : response({ mode: 'fast_path' })
+      }
+      if (Array.isArray(command)) {
+        const turns = command.filter(m => m.role === 'user')
+        assert.equal(turns.length, 1)
+        assert.equal(foregroundQuestion(turns[0].content), ask)
+        if (declined) assert(!turns[0].content.includes('<orchestration_guidance hint='))
+        else assert.deepEqual(turns[0].content.match(/<orchestration_guidance hint="[^"]+">/gu), ['<orchestration_guidance hint="fast_path">'])
+        assert(!foregroundQuestion(turns[0].content).includes('<orchestration_guidance hint='))
+        console.log('原文核对', turns.length, declined ? '判断失败，无提示' : '只含 fast_path 提示')
+        originals++
       }
       if (!command && foregroundQuestion(last) === ask) originals++
       return 'Foreground fixture answer.'

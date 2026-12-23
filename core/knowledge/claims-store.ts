@@ -4,6 +4,7 @@ import { ProjectClaims } from './claims-store/project.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import {
+  claimAt,
   getClaimDb,
   listSlotClaimsDb,
   queryClaimsInDb,
@@ -180,6 +181,12 @@ export class ClaimsStore extends ClaimQueries {
 
   getClaim(owner: string, claimId: string): KbClaimRecord | null {
     return getClaimDb(this.db, owner, claimId)
+  }
+
+  /** 到期清理可能还没跑。按给定时点判断这条证据是否仍有效。 */
+  getClaimAt(owner: string, claimId: string, at: string): KbClaimRecord | null {
+    const row = this.getEvidenceRow(owner, claimId)
+    return row ? claimAt(row, at, at) : null
   }
 
   listSlotClaims(

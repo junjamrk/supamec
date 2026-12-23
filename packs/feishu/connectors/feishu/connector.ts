@@ -212,6 +212,17 @@ export class FeishuReadConnector implements UserSessionConnector {
     return actual.owner===sessionOwner && actual.grantVersion===grantVersion && tail.length===1 && head?.chat_id===room &&
       Number.isSafeInteger(head.position) && head.position>0 ? head.position:null
   }
+  /** 按位置问队尾：取最后一位，核对就是这一条，读完再确认位置没动。不碰续读游标。 */
+  async confirmHead(stream:Ref,row:Change,_to:string,sessionOwner:Ref,grantVersion:string) {
+    const room=this.room(stream)
+    if(!room || row.stream!==stream || row.kind!=='message.created')return false
+    const head=await this.historyHead(stream,sessionOwner,grantVersion)
+    if(head===null)return false
+    const page=await this.client.history(room,{start:head,count:1}),raw=page[0]
+    if(page.length!==1 || !raw || raw.chat_id!==room || raw.position!==head)return false
+    try { if(normalizeFeishuRow(raw,this.context).id!==row.id)return false } catch { return false }
+    return await this.historyHead(stream,sessionOwner,grantVersion)===head
+  }
   async verifyHistoryWindow(stream:Ref,owner:Ref,version:string,first:number,last:number,matches:(row:Change)=>boolean) {
     const room=this.room(stream)
     if(!room || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first<1 || last<first)return false

@@ -270,11 +270,13 @@ export class PersonalLedger {
     const rows=this.store.responsibilities.candidates(owner,start,id)
     const groups:{snoozed:PrivateObligation[],pending_me:PrivateObligation[],waiting_other:PrivateObligation[],done_today:PrivateObligation[],life:PrivateObligation[]}=
       {snoozed:[],pending_me:[],waiting_other:[],done_today:[],life:[]}
-    let detail:PrivateObligation|undefined, verificationIncomplete=false
+    let detail:PrivateObligation|undefined, verificationIncomplete=false, chatsIncomplete=false
     const ignored:PrivateObligation[]=[]
+    // 来源明确说没有了、本人已经停用这个来源，或重新登录后旧凭据作废。登录过期、暂时读不到都不算。
+    const gone:string[]=[]
     const verify=async (row:typeof rows[number])=>{
       const receipt=this.store.evidence(row.readId)
-      if (!receipt || !this.caps.enabled(row.capability))return
+      if (!receipt || !this.caps.enabled(row.capability)){gone.push(row.id);return}
       const subject={owner,project:row.project,entityKey:row.entity,entityType:row.type}
       let changed=false
       try {
@@ -284,7 +286,7 @@ export class PersonalLedger {
           if (fact.revision<row.revision) { verificationIncomplete=true; return false }
           changed=fact.phase!==row.phase || fact.conclusion!==row.data.conclusion || fact.revision!==row.revision
           return true
-        })
+        },()=>{gone.push(row.id)})
         if (!allowed) return
         if (changed) {
           const updated=await this.caps.checked(row.entity,row.capability,row.type,subject)
@@ -302,6 +304,7 @@ export class PersonalLedger {
       } catch(error) {
         if (!(error && typeof error==='object' && 'kind' in error &&
             ['not_found','auth_required','auth_missing_scope'].includes(String(error.kind)))) verificationIncomplete=true
+        else if('kind' in error && error.kind==='not_found')gone.push(row.id)
       }
     }
     for(let i=0;i<rows.length;i+=3){
@@ -318,7 +321,8 @@ export class PersonalLedger {
     }
     if(this.chats) {
       const chat=await this.chats.read(owner,id)
-      verificationIncomplete ||= chat.incomplete
+      chatsIncomplete=chat.incomplete
+      verificationIncomplete ||= chatsIncomplete
       for(const row of chat.rows){
         const item=this.ignore(owner,row)
         if(id)detail=item
@@ -329,7 +333,7 @@ export class PersonalLedger {
         else if(item.state==='done' && item.history.at(-1)!.occurredAt>=start)groups.done_today.push(item)
       }
     }
-    return {groups,detail,verificationIncomplete,ignored}
+    return {groups,detail,verificationIncomplete,chatsIncomplete,ignored,gone}
   }
 }
 

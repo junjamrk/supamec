@@ -25,6 +25,7 @@ export interface ResolveSendPolicyInput {
   requestedLevel?: AutonomyLevel
   channel?: ExtensibleSendChannel
   channelRouter?: OutboundChannelRouter
+  showAiLabel?: boolean
   manualChannel?: ExtensibleSendChannel
   autoChannel?: ExtensibleSendChannel
   riskAutoChannel?: ExtensibleSendChannel
@@ -146,11 +147,12 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
         ? Math.floor(input.requestedJitterMs)
         : (isRisk ? minRiskJitter : 0)
     const jitterMs = isRisk ? Math.max(minRiskJitter, requestedJitter) : Math.max(0, requestedJitter)
+    const appendAiCloneSuffix = channelCfg?.appendAiCloneSuffix !== false && input.showAiLabel !== false
     const cliArgs =
       channelCfg?.buildTransportArgs && input.idempotencyKey && input.chatId
         ? channelCfg.buildTransportArgs({
             target: input.chatId,
-            text: applyAiCloneSuffix(input.text ?? ''),
+            text: appendAiCloneSuffix ? applyAiCloneSuffix(input.text ?? '') : input.text ?? '',
             idempotencyKey: deriveChannelIdempotencyKey(input.idempotencyKey, 0),
             ...(input.replyMessageId !== undefined ? { replyMessageId: input.replyMessageId } : {}),
           })
@@ -161,8 +163,8 @@ export function resolveSendPolicy(input: ResolveSendPolicyInput): SendTransportP
       channel: resolvedChannel,
       command: 'pack',
       ...(cliArgs !== undefined ? { cliArgs } : {}),
-      appendAiCloneSuffix: channelCfg?.appendAiCloneSuffix ?? true,
-      suffix: AI_CLONE_SUFFIX,
+      appendAiCloneSuffix,
+      suffix: appendAiCloneSuffix ? AI_CLONE_SUFFIX : '',
       ...undoWindowMeta,
       jitterMs,
       ...(isRisk ? { banRiskWarning: channelCfg?.banRiskWarning ?? DEFAULT_RISK_AUTO_BAN_WARNING } : {}),

@@ -269,16 +269,14 @@ extension NativeRoomModel {
           throw CoreError.badResponse
         }
         updateCard(next)
-        if notice?.key == "delivery_paused" { notice = nil }
         undoPaused = undo.phase != .counting
-        if undo.phase == .elapsed { notice = NativeRoomNotice("delivery_unknown") }
       } catch {
         guard !Task.isCancelled, current else { return }
         if let core = error as? CoreError, !core.temporary {
           blockOutbound("delivery_changed")
         } else {
+          // 自动发送仍按真实时间走，一次上报失败不等于计时暂停，不能这么说。
           pauseUndo()
-          notice = NativeRoomNotice("delivery_paused")
         }
       }
     }

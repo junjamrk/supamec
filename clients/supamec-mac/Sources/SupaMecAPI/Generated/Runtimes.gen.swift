@@ -580,6 +580,32 @@ extension ProbeRuntimesResponse.Providers.SshRemote {
   }
 }
 
+public struct ProvisionProgramBody: Codable, Hashable, Sendable {
+  public var id: Id
+
+  public init(id: Id) {
+    self.id = id
+  }
+}
+
+extension ProvisionProgramBody {
+  public enum Id: CoreStringEnum {
+    case pi
+    case codex
+    case claudeCode
+    case antigravity
+    case undocumented(String)
+
+    public static let wireValues: [(Id, String)] = [
+      (.pi, "pi"),
+      (.codex, "codex"),
+      (.claudeCode, "claude-code"),
+      (.antigravity, "antigravity"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
 public struct SetProgramVisibilityBody: Codable, Hashable, Sendable {
   public var id: String
   public var hidden: Bool

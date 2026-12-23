@@ -9,6 +9,7 @@ import { VirtualClock } from '../clock.ts'
 import { FeishuCliSource, type FeishuCliTransport } from '../../packs/feishu/connectors/feishu-cli/connector.ts'
 import { registerFeishuDedupeHook } from '../../packs/feishu/connectors/feishu-cli/dedupe.ts'
 import { ReplayConnector } from '../connectors/replay.ts'
+import { failOnReconnect } from '../../packs/slack/api.ts'
 import { formatRef, type Change, type Observation, type Ref } from '../domain.ts'
 import { DreamEngine } from '../knowledge/dream.ts'
 import { DualBrainKB, runGit } from '../knowledge/dual-brain.ts'
@@ -572,4 +573,56 @@ it('isolates git env in DualBrainKB/DreamEngine, guards owner-locked pages, and 
   assert.equal(reverted.run.status, 'manual_reverted')
   assert.equal(kb.readPage('work', 'notes/merge-test', 'owner'), null)
   assert.ok(readFileSync(join(kb.repoDirFor('work'), 'CONCURRENT.md'), 'utf8').includes('Concurrent main edit'))
+})
+
+// A source whose SDK reconnects on its own must still report the blind window, or messages
+// missed while the socket was down stay unknown and an automatic reply answers a stale head.
+class DropReplay extends GapReplay {
+  readonly archiveAccess = 'private' as const
+  private reject?: (error: Error) => void
+
+  drop() { this.reject?.(new Error('socket reconnected without notice')) }
+
+  override watch(cursor?: string, signal?: AbortSignal) {
+    const inner = super.watch(cursor, signal)
+    return {
+      [Symbol.asyncIterator]() { return this },
+      next: () => Promise.race([inner.next(), new Promise<never>((_, reject) => { this.reject = reject })]),
+      return: () => inner.return?.() ?? Promise.resolve({ done: true as const, value: undefined }),
+    }
+  }
+}
+
+it('turns a Slack SDK reconnect into a stream failure, and records plus repairs the gap it leaves', async t => {
+  const failures: unknown[] = []
+  const queue = { fail: (error: unknown) => failures.push(error) }
+  const listeners = new Map<string, () => void>()
+  failOnReconnect({ on: (event, listener) => listeners.set(event, listener) }, queue)
+  assert.deepEqual([...listeners.keys()], ['reconnecting', 'disconnected'])
+  listeners.get('reconnecting')!()
+  assert.equal(failures.length, 1)
+  assert.match(String(failures[0]), /Slack API error/u)
+
+  const clock = new VirtualClock(at(120))
+  const store = new Store(':memory:')
+  const connector = new DropReplay(dir, clock)
+  connector.repaired = true
+  const runner = new SourceRunner('replay', connector, clock, store, () => {})
+  t.after(async () => { await runner.stop(); store.close() })
+  await runner.start()
+  await runner.refresh()
+  assert.deepEqual(runner.status().gaps, [])
+
+  await clock.advanceBy(60_000)
+  connector.drop()
+  await new Promise(resolve => setImmediate(resolve))
+  const lost = runner.status().gaps
+  assert.deepEqual([...new Set(lost.map(gap => gap.reason))], ['Live feed interrupted'])
+  assert.ok(lost.some(gap => gap.stream === alpha), '每个已知会话都记下掉线窗口')
+
+  connector.calls.length = 0
+  await runner.refresh()
+  assert.deepEqual(runner.status().gaps, [])
+  const window = lost.find(gap => gap.stream === alpha)!
+  assert.ok(connector.calls.some(call => call.stream === alpha && call.from <= window.from), '补读了掉线窗口')
 })

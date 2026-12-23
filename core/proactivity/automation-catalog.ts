@@ -9,7 +9,7 @@ export function nextBriefingAt(scheduler: RoutineScheduler | undefined, owner: s
   return nextScheduledMinute(briefing.scheduleExpr, nowMs, briefing.match.timeZone)
 }
 
-const defaultBriefingTimes = ['09:00', '13:30', '18:30']
+const defaultBriefingTimes = ['09:00']
 
 export const builtinInstructions = {
   briefing: 'Summarize new requests, people waiting for me, deadlines at risk, suggestions and automation results since the last briefing. Link each line to its session.',

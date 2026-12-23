@@ -36,6 +36,7 @@ import { handleChiefAndOpsRoutes } from './routes/chief-and-ops.ts'
 import { handleAppEvents, handleApps } from './routes/apps.ts'
 import { handleSources } from './routes/sources.ts'
 import { handleSessions } from './routes/sessions.ts'
+import { handleCanvas } from './routes/canvas.ts'
 import { handleClues } from './routes/clues.ts'
 import { handleLearningFeed } from './routes/learning-feed.ts'
 import { handleLearning } from './routes/learning.ts'
@@ -255,6 +256,7 @@ export async function handleSuperAgentRoute(
     if (resource === 'brain') return await handleBrain(ctx)
     if (resource === 'skills') return await handleSkills(ctx)
     if (resource === 'sessions') return await handleSessions(ctx)
+    if (resource === 'canvas') return await handleCanvas(ctx)
     if (resource === 'clues') return await handleClues(ctx)
     if (resource === 'learning' && path[3] === 'feed') return await handleLearningFeed(ctx)
     if (resource === 'learning') return await handleLearning(ctx)

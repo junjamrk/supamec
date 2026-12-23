@@ -200,7 +200,7 @@ export class SourceService {
       const { link } = mounted
       const readersReady = (adapter.deliversFor ?? []).every(name => ready.get(name)?.link.member === link.member)
       if (ready.has(adapter.connectorId) && readersReady) {
-        mounted.delivery ??= new SourceDelivery(link, this.host.router)
+        mounted.delivery ??= new SourceDelivery(link, this.host.clock, this.host.router)
       } else if (mounted.delivery) {
         mounted.draining = Promise.all([mounted.draining, mounted.delivery.retire()]).then(() => {})
         delete mounted.delivery
