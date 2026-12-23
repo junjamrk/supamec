@@ -548,6 +548,16 @@ export class SlackUserConnector implements UserSessionConnector {
     } catch { return new Set() }
   }
 
+  private postDelay(channel: string, now: number) {
+    const last = this.#lastPost.get(channel)
+    return last === undefined ? 0 : Math.max(0, last + 1000 - now)
+  }
+
+  autoSendDelayMs(target: Ref) {
+    const channel = this.channel(target)
+    return channel ? this.postDelay(channel, this.now()) : 0
+  }
+
   async write(target: Ref, op: Op, key: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult> {
     const channel = this.channel(target)
     if (!channel || !this.writable || grant !== this.grant || !this.active() ||
@@ -589,8 +599,7 @@ export class SlackUserConnector implements UserSessionConnector {
       }
       if (automaticAudience && !await this.sameAudience(channel, room, automaticAudience)) return { state: 'denied' }
       const now = this.now()
-      const last = this.#lastPost.get(channel)
-      if (!this.active() || (last !== undefined && now - last < 1000)) return { state: 'denied' }
+      if (!this.active() || this.postDelay(channel, now) > 0) return { state: 'denied' }
       this.#lastPost.set(channel, now)
       post.sentAt = now
       const sent = await slackCall(this.#api, 'chat.postMessage', {

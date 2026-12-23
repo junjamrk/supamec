@@ -1,3 +1,5 @@
+import { alertInstruction } from '../../proactivity/alert-feedback.ts'
+import { requestedBriefing, watchInstruction } from '../../reading/wake.ts'
 import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
 import { sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { ChatTurnUsage } from '../../ports.ts'
@@ -99,6 +101,21 @@ export class LoopExecutionStage {
     const heterogeneousSources = new Set<string>()
     let slowTailMeta: SlowTailConvergenceResult | undefined
 
+    if (input.mainConversation && turn.resolvedCtx.origin === 'owner_local' && !turn.resolvedCtx.summarizingWakeup) {
+      const { store, owner } = turn.resolvedCtx
+      const room = requestedBriefing(turn.question)
+      const text = room ? await store.context.services.briefGroup?.(owner, room)
+        : alertInstruction(store.context.services.policyGate, owner, turn.question)
+          ?? watchInstruction(store.rawDb, owner, turn.question)
+      if (text) {
+        turn.durableStore.runInTransaction(() => {
+          turn.durableStore.appendTranscriptMessage(turn.sessionId, { role:'user', content:turn.question }, now())
+          turn.durableStore.appendTranscriptMessage(turn.sessionId, { role:'assistant', content:text }, now())
+        })
+        return { loopRes: { text, turns:0, stoppedReason:'completed', resumed:turn.shouldResume,
+          replayedTools:[], interruptedTools:[] }, usage, aborted:false, failedCallsAndFixes, recentToolFailures, escalationsUsed }
+      }
+    }
     let effectivePrompt = turn.question
     const hasExplicitSwarm = Boolean(input.swarmSubtasks && input.swarmSubtasks.length > 0)
     const canAutoSwarm = hasExplicitSwarm || Boolean(input.readonlyHelperRunner) || turn.hasLiveHarnessBackend

@@ -164,6 +164,8 @@ export interface SourceAutoContext {
 /** Immutable conversation state reviewed with a reply. No message content is duplicated. */
 export type SourceReply = {
   head: string
+  task?: import('../reading/task-gate.ts').TaskTicket
+  followUp?: import('../reading/follow-up.ts').FollowUp
   obligations?: ReadonlyArray<{ id: string; actionVersion: string }>
   replaces?: { id: string; version: number }
 }

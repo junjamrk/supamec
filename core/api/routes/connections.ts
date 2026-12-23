@@ -4,7 +4,7 @@ import { providerPresets, localServices } from '../../model/provider-catalog.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import {
-  addConnection, assignConnection, connectionCatalog, inspectConnection, listConnections,
+  addConnection, connectWithKey, assignConnection, connectionCatalog, inspectConnection, listConnections,
   removeConnection, replaceConnection, scanLocalServices, testConnection,
 } from './connections.contract.ts'
 
@@ -29,6 +29,8 @@ export async function handleConnections({ req, res, deps, auth, path, url, owner
       reply(res, scanLocalServices, { services: await localServices() })
     } else if (req.method === 'POST' && id === 'inspect') {
       reply(res, inspectConnection, await manager.inspect(validate(inspectConnection.spec.body, await readJson(req))))
+    } else if (req.method === 'POST' && id === 'connect') {
+      reply(res, connectWithKey, await manager.connect(validate(connectWithKey.spec.body, await readJson(req))))
     } else if (req.method === 'POST' && id === 'test') {
       await manager.test(validate(testConnection.spec.body, await readJson(req)))
       reply(res, testConnection, { ok: true })

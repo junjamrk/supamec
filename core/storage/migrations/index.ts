@@ -1,3 +1,9 @@
+import { sessionAutonomyMigration } from './096-session-autonomy.ts'
+import { taskFrameIndexMigration } from './095-task-frame-index.ts'
+import { taskScheduleMigration } from './094-task-schedule.ts'
+import { taskCanvasMigration } from './093-task-canvas.ts'
+import { readingWakeMigration } from './092-reading-wake.ts'
+import { aiLabelMigration } from './091-session-ai-label.ts'
 import { missedRepliesMigration } from './090-session-missed-replies.ts'
 import { cacheCounterMigration } from './089-cache-counter.ts'
 import { sessionContextMigration } from './088-session-context.ts'
@@ -352,6 +358,12 @@ export const MIGRATIONS: readonly Migration[] = [
   sessionContextMigration,
   cacheCounterMigration,
   missedRepliesMigration,
+  aiLabelMigration,
+  readingWakeMigration,
+  taskCanvasMigration,
+  taskScheduleMigration,
+  taskFrameIndexMigration,
+  sessionAutonomyMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -421,6 +433,12 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       sessionContextMigration.run!(db)
       cacheCounterMigration.run!(db)
       db.exec(missedRepliesMigration.sql)
+      aiLabelMigration.run!(db)
+      readingWakeMigration.run!(db)
+      db.exec(taskCanvasMigration.sql)
+      taskScheduleMigration.run!(db)
+      db.exec(taskFrameIndexMigration.sql)
+      sessionAutonomyMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)

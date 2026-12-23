@@ -231,6 +231,7 @@ export interface MutableBootRefs {
   workspaceWatcher: FSWatcher | undefined
   stallTimer: NodeJS.Timeout | undefined
   routineTimer: NodeJS.Timeout | undefined
+  stopUndoTimers?: () => void
   maintenanceTimer: NodeJS.Timeout | undefined
   maybeRunDeferredAgency: ((input: {
     stream: string

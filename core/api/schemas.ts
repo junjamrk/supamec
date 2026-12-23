@@ -36,6 +36,7 @@ export const ledgerResponse = z.object({
   done_today: z.array(obligationSchema), life: z.array(obligationSchema), verificationIncomplete:z.boolean().optional(),
 })
 const privateObligation=obligationSchema.and(z.object({
+  progress: z.object({ kind: z.enum(['done','progress','rescheduled']), event: z.string(), quote: z.string() }).optional(),
   counterparty: z.object({ ref: z.string(), name: z.string() }).optional(),
   sourceNames:z.record(z.string()).optional(),waitingFor:z.string().max(80).optional(),deadlineBasis:z.enum(['explicit','next_day_end','relative','inferred']).optional(),confidence:z.enum(['high','medium','low']).optional(),urgency:z.enum(['immediate','today','soon','fyi']).optional(),tier:z.enum(['L0','L1','L2','L3']).optional(),freshness:z.enum(['FRESH','SWR','EXPIRED','UNVERIFIED']).optional(),checkedAt:instantSchema.nullable().optional(),owner:z.string(),project:z.string(),sourceTitle:z.object({zh:z.string(),en:z.string()}),actionVersion:z.string().optional(),actionAsOf:instantSchema.optional(),undoUntil:instantSchema.optional()}))
 export const personalLedgerResponse=ledgerResponse.extend({

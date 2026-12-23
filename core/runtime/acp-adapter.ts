@@ -85,6 +85,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
   private readonly command: string | undefined
   private readonly args: readonly string[]
   private readonly env: Readonly<Record<string, string>>
+  private readonly ephemeral: boolean
   private readonly mode: string | undefined
   private readonly rpcTimeoutMs: number
   private readonly cancelGraceMs: number
@@ -98,6 +99,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     this.command = opts.command
     this.args = opts.args ?? []
     this.env = opts.env ?? {}
+    this.ephemeral = opts.ephemeral ?? false
     this.mode = opts.mode
     this.rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000
@@ -226,8 +228,8 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     })
 
     try {
-      const prompt = await this.openSession(session, input, permission)
-      this.push(session, { type: 'started', pid: handle.pid, pgid: handle.pgid, nativeSessionId: session.nativeSessionId })
+      const prompt = await this.openSession(session, this.ephemeral ? { ...input, nativeSessionId: undefined } : input, permission)
+      this.push(session, { type: 'started', pid: handle.pid, pgid: handle.pgid, nativeSessionId: handle.nativeSessionId })
       this.runTurn(session, prompt)
       return handle
     } catch {
@@ -472,11 +474,12 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     } else {
       const created: NewSessionResponse = await this.rpc('session/new', (options) => agent.request('session/new', {
         cwd: state.workspace.cwd, mcpServers, ...(spec ? { systemPrompt: spec } : {}),
+        ...(this.ephemeral && this.id === 'acp:codex' && { _meta: { codex: { ephemeral: true } } }),
       }, options))
       state.nativeSessionId = created.sessionId
       opened = created
     }
-    state.handle.nativeSessionId = state.nativeSessionId
+    if (!this.ephemeral) state.handle.nativeSessionId = state.nativeSessionId
 
     const mode = modeControl(opened.modes, opened.configOptions)
     if (mode) {
@@ -577,7 +580,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
           totalTokens: reading.input + reading.output,
         } } : {}),
         stopReason,
-        nativeSessionId: state.nativeSessionId,
+        nativeSessionId: state.handle.nativeSessionId,
       })
     }
   }

@@ -3,6 +3,8 @@ import { z } from 'zod'
 export const providerId = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,79}$/u)
 export const modelId = z.string().trim().min(1).max(240).regex(/^[^\s\x00-\x1f\x7f]+$/u)
 export const wireApi = z.enum(['chat', 'responses', 'anthropic'])
+export const keyAgent = z.enum(['claude-code', 'codex', 'pi'])
+export type KeyAgent = z.infer<typeof keyAgent>
 export const decisionApi = z.enum(['openai', 'systemone'])
 export const sourceSelection = z.object({
   kind: z.enum(['provider', 'program']),
@@ -36,7 +38,9 @@ export const inspectConnectionBody = z.object({
   revision: revision.optional(), inferOnly: z.boolean().optional(),
 }).strict()
 export const testConnectionBody = z.object({ id: providerId, revision, model: modelId }).strict()
+export const connectWithKeyBody = z.object({ name, baseUrl: url, wireApi, secret, model: modelId.optional() }).strict()
 export const connectionView = providerDetails.extend({
+  agent: keyAgent.optional(),
   id: providerId, revision, keyStored: z.boolean(), local: z.boolean(),
 })
 export type ConnectionView = z.infer<typeof connectionView>

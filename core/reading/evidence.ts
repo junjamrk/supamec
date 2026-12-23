@@ -44,6 +44,8 @@ export class DispatchEvidence {
   private readonly confirm: Confirm
   private readonly grants = new Map<ChatLane, Grant>()
   private readonly excluded = new Set<string>()
+  private readonly records: (() => Promise<boolean>)[] = []
+  private readonly checks: (() => boolean)[] = []
   private readonly excludeEcho: ExcludeEcho
 
   constructor(store: Store, current: Current, confirm: Confirm, excludeEcho: ExcludeEcho) {
@@ -89,6 +91,7 @@ export class DispatchEvidence {
   }
 
   valid(phase?: 'paid') {
+    if (this.checks.some(check => !check())) return false
     for (const { lane, version, events, references, peers } of this.grants.values()) {
       if (!this.current(lane, version)) return false
       for (const sender of peers) if (this.store.funnel.isMuted(lane.scope.owner, { sender })) return false
@@ -106,6 +109,22 @@ export class DispatchEvidence {
     return true
   }
 
+  includeRecord(confirm: () => Promise<boolean>) {
+    this.records.push(confirm)
+  }
+
+  // 额度裁剪后才合并。引用的原文在同一个来源只需核对一次，不能当成可丢弃的独立消息。
+  includeMaterial(source: DispatchEvidence, current: () => boolean) {
+    this.checks.push(current, ...source.checks)
+    this.records.push(...source.records)
+    for (const { lane, version, events, peers } of source.grants.values()) {
+      const grant = this.include(lane, version, events)
+      if (grant.version !== version) this.checks.push(() => false)
+      for (const event of events) grant.references.add(event)
+      for (const peer of peers) grant.peers.add(peer)
+    }
+  }
+
   async confirmed(phase?: 'paid', checked?: { lane: ChatLane; subjects: ReadonlySet<Ref> }) {
     if (!this.valid(phase)) return false
     for (const { lane, version, events } of this.grants.values()) {
@@ -114,6 +133,7 @@ export class DispatchEvidence {
       const remaining = [...events].filter(id => lane !== checked?.lane || !checked.subjects.has(id))
       if (remaining.length && !await this.confirm(lane, version, remaining)) return false
     }
+    for (const confirm of this.records) if (!await confirm()) return false
     return this.valid(phase)
   }
 }

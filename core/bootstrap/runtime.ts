@@ -215,6 +215,8 @@ export function createEngine(options: EngineOptions) {
     lifecycle.defer('timers_and_workspace_watchers', () => {
       if (refs.stallTimer) { clearInterval(refs.stallTimer); refs.stallTimer = undefined }
       if (refs.routineTimer) { clearInterval(refs.routineTimer); refs.routineTimer = undefined }
+      refs.stopUndoTimers?.()
+      refs.stopUndoTimers = undefined
       if (refs.maintenanceTimer) { clearInterval(refs.maintenanceTimer); refs.maintenanceTimer = undefined }
       if (refs.workspaceWatcher) { try { refs.workspaceWatcher.close() } catch { /* ignore */ } refs.workspaceWatcher = undefined }
       workspaceSensor?.dispose()

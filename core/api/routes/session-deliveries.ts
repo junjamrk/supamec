@@ -24,7 +24,7 @@ export async function handleSessionDeliveries(ctx: ApiRouteContext, id: string) 
       if (!parsed.success) throw new ApiError(400, 'Invalid delivery')
       const { text, requestId, ...review } = parsed.data
       const draft = await deliveries.deliveryDraft(
-        deps.store, service, entry, text, requestId, entry.record.level ?? 'ask', 'reply', review,
+        deps.store, service, entry, text, requestId, entry.record.level ?? 'ask', 'reply', { ...review, now: ctx.nowMs },
       )
       reply(res, prepareDelivery, await deliveries.prepareDelivery(gate, draft, entry))
     } else if (path.length === 7 && path[5] && path[6] === 'decision' && req.method === 'POST') {

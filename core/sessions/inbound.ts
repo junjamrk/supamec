@@ -1,3 +1,5 @@
+import type { ReadingDraft } from '../reading/draft.ts'
+import { SessionPreferences } from './state.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { plainText, type Change, type Ref } from '../domain.ts'
 import type { SourceService } from '../connectors/source-service.ts'
@@ -11,7 +13,7 @@ import { conversation, type Authority } from './authority.ts'
 import { cardOf, suggestionsPaused } from './cards.ts'
 import { canDeliver, deliveryDraft } from './delivery.ts'
 import { sessionDirectory } from './providers.ts'
-import { unansweredSpan } from './reply-context.ts'
+import { currentReply, unansweredSpan, typedBySender } from './reply-context.ts'
 import { sessionMessages } from './streams.ts'
 import { judgmentScope, recordMissedReply } from './missed-replies.ts'
 
@@ -32,17 +34,12 @@ type Inbound = Authority & {
   waiting?: (id: string) => void
 }
 
-/** Every block is text its author typed: no shared or forwarded message, link preview, quote or attachment. */
-function typedBySender(change: Change) {
-  return !change.forwardedFrom && !!change.content?.blocks.length && change.content.blocks.every(block => block.type === 'text')
-}
-
 function mentions(row: Change) {
   return (row.content?.blocks ?? []).flatMap(block => block.type === 'text'
     ? block.spans.flatMap(span => span.type === 'mention' ? [span.ref] : []) : [])
 }
 
-export async function handleInbound(deps: Inbound) {
+export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { current: () => boolean }) {
   const { owner, member, source, version, at, row, store, sourceService, model, gate, clock, judge } = deps
   if (row.kind !== 'message.created') return
   const directory = await sessionDirectory(deps, owner)
@@ -50,7 +47,8 @@ export async function handleInbound(deps: Inbound) {
     .find(entry => entry && 'streams' in entry.seed && entry.seed.key[2] === member
       && (entry.seed.readers ?? [entry.seed.source.id]).includes(source))
   if (!target || !('streams' in target.seed) || target.seed.kind === 'connection') return
-  if (row.isSelf) recordMissedReply(deps, target.record)
+  if (prepared && !prepared.current()) return
+  if (row.isSelf && !prepared) recordMissedReply(deps, target.record)
   const writable = canDeliver(sourceService, target.seed)
   if (!writable && !deps.waiting) return
   const { record, seed } = target
@@ -63,16 +61,23 @@ export async function handleInbound(deps: Inbound) {
     gate.discardDraft(owner, old.idempotencyKey, 'superseded_by_message')
     deps.changed()
   }
-  if (!model || row.isSelf || row.authorKind !== 'human' || record.muted || record.level === 'observe') return
+  const followUp = prepared?.followUp
+  const completed = prepared?.task?.completion === row.id && !!prepared.task.proof && prepared.task.anchor !== row.id
+  if (followUp && (followUp.event !== row.id || (record.level !== 'auto_undo' && record.level !== 'silent_auto'))) return
+  if ((!model && !prepared) || (row.isSelf && followUp?.kind !== 'reminder' && !completed) || row.authorKind !== 'human' || record.muted || record.level === 'observe') return
   const text = row.content ? plainText(row.content).trim() : ''
   if (!text || hasAiAvatarMarker(text)) return
   const sourceMentions = mentions(row)
   if (seed.kind === 'group' && !sourceMentions.includes(member)) return
   const latest = () => sessionMessages(store, seed, 1)[0]?.id === row.id
   const policy = deps.policyGate.resolveAutonomy(owner, seed.kind === 'person' ? 'reply_1to1' : 'group_post',
-    seed.kind === 'person' ? 'known_1to1' : 'group', { sessionLevel: record.level, actingModel: model.model })
+    seed.kind === 'person' ? 'known_1to1' : 'group', { sessionLevel: record.level, actingModel: prepared?.model ?? model?.model })
   if (policy.level === 'observe' || !await deps.verify() || !latest()) return
-  const result = await judge.evaluate(judgmentScope(deps), version, [row.id], model, () => {
+  const result = prepared ? {
+    models: { [row.id]: prepared.model },
+    ambient: { engage: true, triggerEventId: row.id, replyText: prepared.replyText,
+      attention: prepared.needsOwner ? 'needs' as const : 'suggest' as const },
+  } : await judge.evaluate(judgmentScope(deps), version, [row.id], model!, () => {
     const request = ambientRequest([{
       owner, stream: row.stream, eventId: row.id, senderId: row.author, authorKind: row.authorKind, text,
       mentions: sourceMentions, replyTo: row.replyTo ?? null, sorEvidenceRefs: [row.id], status: 'received',
@@ -96,32 +101,68 @@ export async function handleInbound(deps: Inbound) {
     return
   }
   const draft = await deliveryDraft(store, sourceService, entry, reply.text, row.id, 'ask', 'inbound')
+  if (prepared?.task && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, task: prepared.task }
+  if (followUp && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, followUp }
   const targetKind = seed.kind === 'person' ? 'dm' : 'group'
-  const inboundModel = result.models[row.id] ?? model.model
+  const inboundModel = result.models[row.id] ?? model?.model
   const level = deps.policyGate.resolveAutonomy(owner, outboundAutonomyAction({ kind: 'send' }, targetKind),
     outboundAutonomyAudience({ ...draft, targetKind }), { sessionLevel: entry.record.level, actingModel: inboundModel }).level
   if (level === 'observe' || !latest()) return
   const sourceRef = JSON.stringify(['inbound', record.id, row.id, channel])
-  if (gate.listIntents(owner, { sourceRef, limit: 1 }).length) return
+  const previous = gate.listIntents(owner, { sourceRef })
+  // 只允许重拟因改线自动取消的同一请求。本人撤回、已送出、结果未明均封存原件。
+  if (previous.some(old => !prepared?.task || old.state !== 'denied' || old.rejectedExplicit ||
+    old.revertedReason !== 'prerequisite_changed' || old.sourceReply?.task?.anchor !== prepared.task.anchor ||
+    old.sourceReply.task.item !== prepared.task.item || old.sourceReply.task.version !== prepared.task.version)) return
+  if (previous.length) draft.draftRevision = 1 + Math.max(...previous.map(old => old.draftRevision))
   // Use the same snapshot for scoring and for the final permit. A newly edited triggering message
   // must not inherit the judgment of the text the model originally saw.
   const { span, parents, missingParent, edit, backlog } = unansweredSpan(store, seed)
-  const trigger = span.find(({ message }) => message.id === row.id)?.change
+  const trigger = (followUp || completed) && row.isSelf ? store.archive.current(row.id, { connector: source, sessionOwner: member }) :
+    span.find(({ message }) => message.id === row.id)?.change
   const inboundContext = [...span.map(item => item.change), ...parents].flatMap(change => {
     if (change.id === row.id || !change.content) return []
     const text = plainText(change.content)
     return text.trim() ? [{ id: change.id, text }] : []
   })
-  const untrustedInput = backlog || missingParent || !!edit || !trigger || !isDeepStrictEqual(row.content, trigger.content)
+  // 前件的完成消息不会抹去原始请求里的金额、承诺、链接等风险。
+  const request = prepared?.task && prepared.task.anchor !== row.id ?
+    store.archive.forAccount(prepared.task.anchor, { connector: source, sessionOwner: member }) : undefined
+  if (prepared?.task && prepared.task.anchor !== row.id) {
+    if (!completed || !request?.content || request.isSelf || request.stream !== row.stream || request.thread !== row.thread ||
+        (row.isSelf ? row.author !== member : request.author !== row.author)) return
+    if (!inboundContext.some(c => c.id === request.id)) inboundContext.push({ id: request.id, text: plainText(request.content) })
+  }
+  const untrustedInput = (!!request && !typedBySender(request)) || backlog || missingParent || !!edit || !trigger || !isDeepStrictEqual(row.content, trigger.content)
     || !typedBySender(row) || span.some(item => !typedBySender(item.change)) || parents.some(parent => !typedBySender(parent))
-  await gate.executeAutoSend({
-    ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level, untrustedInput,
+  if (prepared && (!await deps.verify() || !latest() || !prepared.current())) return
+  const risk = prepared?.replyRisk
+  // 新授权从这一次设置开始。早已入队的消息，不能因判断较慢而取得更高等级。
+  const atReceipt = prepared && new SessionPreferences(store.rawDb).list(owner).get(record.id)?.autonomyAt
+  const needsReview = !!prepared && (risk === undefined || risk === 'unsure' ||
+    atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt)
+  const resultSend = await gate.executeAutoSend({
+    ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,
+    inboundRisk: risk === 'commitment' || risk === 'sensitive_disclosure' ? risk : undefined,
+    untrustedInput: untrustedInput || prepared?.untrusted || deps.sensitivity === 'l4',
+    claimRevisions: prepared?.claimRevisions, stillAllowed: prepared?.current,
     provenance: draft.provenance?.map(item => ({ ...item, sensitivity: deps.sensitivity })),
-    requestedLevel: channel === 'suggest' ? 'ask' : undefined, inboundMessageId: row.id,
+    requestedLevel: channel === 'suggest' || needsReview || (prepared && (!prepared.stillAllowed || !entry.record.level)) ? 'ask' : undefined, inboundMessageId: row.id,
     inboundModel,
-    inboundAuthorKind: row.authorKind, inboundIsSelf: false, inboundText: text,
+    inboundAuthorKind: row.authorKind, inboundIsSelf: row.isSelf, inboundText: text,
     ...(row.replyTo && { inboundReplyTo: row.replyTo }),
     ...(inboundContext.length && { inboundContext }),
   })
+  const { intent } = resultSend
+  if (prepared && intent.state === 'draft') {
+    const prefs = new SessionPreferences(store.rawDb).list(owner).get(record.id)
+    if (!prepared.current() || prefs?.muted || (prefs?.level ?? null) !== record.level ||
+        !currentReply(store, sourceService, entry, intent)) {
+      gate.discardDraft(owner, intent.idempotencyKey, 'superseded_by_message')
+      deps.changed()
+      return
+    }
+  }
   deps.changed()
+  return intent.state === 'draft' || intent.state === 'confirmed' ? intent.idempotencyKey : undefined
 }

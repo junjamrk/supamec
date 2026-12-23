@@ -9,6 +9,9 @@
 //   3. adds the eagerness bar (how proactive the twin is), global on the home screen and per session
 // Variants:  A 分组 by scenario   B 筛选 one attention-ordered list with scenario chips   C 焦点 now / everything else
 
+import { createCanvas } from './clue-board.js'
+import { agentsPane, bindAgents } from './agent-access.js'
+import { demoLabel, labelControl, bindLabel } from './ai-label.js'
 import { sampleWorktree } from './worktree-sample.js'
 import { releasePage } from './release.js'
 import { showDemoLimits } from './turn-limits.js'
@@ -29,7 +32,7 @@ const sx = {
   brainTab: 'you', // which part of the brain is open
   skillSrc: 'all', // source filter on the skills list
   setup: null, // id of the assistant whose setup sheet is open
-  settingsTab: 'market', // which part of settings and market is open
+  settingsTab: params.get('tab') === 'models' ? 'models' : 'market', // which part of settings and market is open
   treeDrafts: new Map(), savingTrees: new Set(),
   release: { view: params.get('view') === 'board' ? 'board' : 'table', owner: '', ascending: true },
   scopes: {}, // memory scope chosen per assistant in the setup sheet
@@ -349,7 +352,7 @@ function appPerson(s) {
       </article>
       <div class="mec-fold-card"><div class="row"><span class="badge badge-neutral">${L('你在等', 'Waiting')}</span><strong class="truncate">${L('压测报告', 'Load-test report')}</strong><span class="text-xs muted truncate">· ${L('3 天前说今天给', 'promised for today, 3 days ago')}</span></div><span class="text-xs bold">${L('要不要催一下 ▾', 'Nudge? ▾')}</span></div>`
   }
-  const inspector =
+  const inspector = labelControl(demoLabel(s.id)) +
     side(L('名片 · 从来往里推导', 'Card · derived from traffic'), `<dl class="sx-kv">
       <dt>${L('来源', 'Source')}</dt><dd>${app.esc(T(s.source))}</dd>
       <dt>${L('角色', 'Role')}</dt><dd>${app.esc(T(s.role))}</dd>
@@ -378,7 +381,7 @@ function appGroup(s) {
       <div class="text-xs muted">${L('要我起草一条进度说明吗？238 人的大群：不管这里设多高，都只会先问你。', 'Shall I draft a progress note? With 238 people it asks you first, whatever this is set to.')}</div>
       <div class="row-wrap"><button class="btn-ink">${L('开始', 'Start')}</button><button class="btn-pill">${L('忽略', 'Dismiss')}</button><button class="btn-pill">${L('30 天内不再提', 'Dismiss for 30 days')}</button></div>
     </article>`
-  const inspector =
+  const inspector = labelControl(demoLabel(s.id)) +
     side(L('在这个话题里的人', 'People in this thread'), `<ul class="sx-links">
       <li><span>${L('小林', 'Xiao Lin')}</span>${link('oc_demo_lin', L('打开', 'Open'))}</li>
       <li><span>${L('小周', 'Xiao Zhou')}</span>${link('oc_demo_zhou', L('打开', 'Open'))}</li></ul>`) +
@@ -703,17 +706,6 @@ function settingsAssistants() {
     <button class="sx-add">${svg(GLYPH.plus, 14)} ${L('新建助手', 'New assistant')}</button>`
 }
 
-function settingsModels() {
-  const row = (name, models, used) => item({ title: name, badge: tagBadge('badge-neutral', L('你的密钥', 'Your key')), desc: models, meta: used, actions: act(L('管理', 'Manage')) })
-  return `
-    <div class="mec-fold-card sx-note"><span>${L('产品不内置任何模型。这里只登记你自己的提供方；哪个助手用哪个，在它的设定里选。', 'No model is built in. Only your own providers are listed here; each assistant picks one in its setup.')}</span></div>
-    ${group(L('你配置的提供方', 'Providers you configured'))}
-    ${row(L('提供方 A', 'Provider A'), 'Opus · Fable', L('研究员用 Opus；分析师用 Fable', 'Researcher uses Opus; Analyst uses Fable'))}
-    ${row(L('提供方 B', 'Provider B'), L('1 个模型', '1 model'), L('幕僚的主模型', 'The superagent’s main model'))}
-    ${row(L('本机模型', 'Local model'), L('1 个模型', '1 model'), L('只用于私密内容的整理', 'Used only to tidy private content'))}
-    <button class="sx-add">${svg(GLYPH.plus, 14)} ${L('添加提供方', 'Add a provider')}</button>`
-}
-
 function settingsEager() {
   return `
     <div class="mec-fold-card sx-note"><span>${L('平时只用首页那一条。这里是它背后的明细：每种动作对每类对象放手到哪一级。', 'Day to day you use the one bar on the home page. This is the detail behind it: how far each action may go for each audience.')}</span>${eagerBar('global', { label: L('总默认', 'Default') })}</div>
@@ -736,7 +728,7 @@ function settingsMore() {
 }
 
 function appSettings() {
-  const tabs = { market: settingsMarket, sources: settingsSources, assistants: settingsAssistants, models: settingsModels, eager: settingsEager, more: settingsMore }
+  const tabs = { market: settingsMarket, sources: settingsSources, assistants: settingsAssistants, models: agentsPane, eager: settingsEager, more: settingsMore }
   const hud = `<div class="row-wrap">${pill(L('场景包 <strong>4</strong> 个', '<strong>4</strong> packs'))}${pill(L('来源 <strong>4</strong> 个已连接', '<strong>4</strong> sources connected'))}${pill(L('助手 <strong>4</strong> 个', '<strong>4</strong> assistants'))}</div>`
   return {
     header: `
@@ -748,13 +740,17 @@ function appSettings() {
         </div>
       </div>
       <div class="row-wrap sx-head-right"><div class="pill-switch">${SETTINGS_TABS.map(([id, name]) => `<button data-sx-settings-tab="${id}" class="${sx.settingsTab === id ? 'active' : ''}">${T(name)}</button>`).join('')}</div></div>`,
-    body: frame(hud, tabs[sx.settingsTab](), '', null),
+    body: frame(sx.settingsTab === 'models' ? pill('安装不改变会话授权') : hud, tabs[sx.settingsTab](), '', null),
+    bind: sx.settingsTab === 'models' ? bindAgents : undefined,
   }
 }
 
 const APPS = { person: appPerson, group: appGroup, github: appGithub, app: appPack }
 
+const clueCanvas = createCanvas()
+
 function renderStage() {
+  clueCanvas.unmount()
   const route = app.ui.route || ''
   if (!route.startsWith('sx:')) {
     app.original.renderStage()
@@ -775,6 +771,7 @@ function renderStage() {
     bindEager(root)
     bindLinks(root)
   })
+  bindLabel(body, id)
   view.bind?.(app.$('stage-wrap'))
   renderSetup()
 }
@@ -811,6 +808,7 @@ function decorateReal() {
   if (app.ui.route === 'desk') {
     const title = document.querySelector('#stage-header .stage-title')
     if (title && /待办|Tasks/.test(title.textContent)) title.firstChild.textContent = L('线索与待办', 'Clues and tasks')
+    if (app.ui.deskSub === 'canvas') clueCanvas.mount(app.$('stage-body'), head)
     document.querySelectorAll('#stage-header [data-sub="canvas"]').forEach((b) => { b.textContent = L('线索画布', 'Clue canvas') })
   }
 }
@@ -851,7 +849,7 @@ export function install(host) {
       renderSetup()
       return
     }
-    if (event.target.closest('input, textarea, select, [contenteditable]') || event.metaKey || event.ctrlKey || event.altKey) return
+    if (event.target.closest('input, textarea, select, [contenteditable], [data-twin-canvas]') || event.metaKey || event.ctrlKey || event.altKey) return
     if (event.key === 'ArrowLeft') step(-1)
     if (event.key === 'ArrowRight') step(1)
   })
@@ -873,5 +871,6 @@ export function install(host) {
     sx.setup = params.get('setup')
   }
   if (open && (sessionById(open) || ['brain', 'settings'].includes(open))) app.ui.route = `sx:${open}`
+  if (open === 'canvas') { app.ui.route = 'desk'; app.ui.deskSub = 'canvas' }
   if (app.ui.data) app.renderAll()
 }

@@ -77,6 +77,24 @@ export function readingBriefLines(
     ORDER BY f.recorded,f.event`).iterate(owner, since, now, rubricVersion)
   let access: ReturnType<typeof accessFor> | undefined
   const authorize = (row: z.infer<typeof reference>) => (access ??= accessFor(deps, owner))(row)
+  // 只在本人查看时投影已确认的自动发送，不把消息副本写到定时任务里。
+  for (const raw of db.prepare(`SELECT * FROM reading_items WHERE owner=? AND draft IS NOT NULL
+    AND (rules IS NULL OR rules='echo') AND notified_at BETWEEN ? AND ?`).iterate(owner, since, now)) {
+    const row = reference.safeParse(raw).data
+    const sent = deps.store.outbound.getIntent(owner, String(raw.draft))
+    if (!row || !sent || sent.state !== 'confirmed' || sent.autonomy !== 'silent_auto' ||
+        sent.sourceAuto?.inboundMessageId !== row.event || sent.target !== row.stream || sent.op.kind !== 'send') continue
+    const followUp = sent.sourceReply?.followUp
+    if (raw.rules === 'echo' && (!followUp?.receipt || followUp.event !== row.event)) continue
+    const at = sent.resolvedAt ?? sent.updatedAt
+    const issue = window.placement(at)
+    const source = issue && authorize(row)
+    const text = sent.effectiveText ?? sent.op.text
+    if (source && issue && !detectL4OrSecretLeak(text).leaked) {
+      entries.push({ id: 'sent-' + sent.idempotencyKey, at, publication: issue.publication, sessionId: row.session,
+        title: source.title, text: (followUp ? '分身已跟进 · ' : '分身已回复 · ') + text.slice(0, 240) })
+    }
+  }
   const seen = new Set<string>()
   for (const raw of rows) {
     const row = finding.safeParse(raw).data

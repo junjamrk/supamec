@@ -1,0 +1,34 @@
+.ag-root { color: var(--pc-ink); font-size: 13px; min-width: 0; display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+.ag-root [hidden], .ag-root :empty:is(output, .ag-notice) { display: none }
+.ag-root :is(h2, h3, p) { margin: 0 }
+.ag-root h2 { font-size: 17px }
+.ag-root h3 { font-size: 14px }
+.ag-head, .ag-submit, .ag-root [data-ask] { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; min-width: 0 }
+.ag-head > div { min-width: 0; overflow-wrap: anywhere }
+.ag-panel, .ag-current { background: var(--sm-surface-1); padding: 17px 18px; border: 1px solid var(--pc-line); border-radius: 16px; display: grid; gap: 12px; grid-template-columns: minmax(0,1fr) }
+.ag-current { border-color: color-mix(in srgb, var(--pc-agent) 32%, var(--pc-line)); background: color-mix(in srgb, var(--pc-agent) 4%, var(--sm-surface-1)) }
+.ag-tag, .ag-good { padding: 4px 8px; font-size: 12px; font-weight: 650; border-radius: 9px; color: var(--pc-muted); background: var(--sm-hover-bg) }
+.ag-good, .ag-notice { color: var(--pc-agent); font-weight: 650 }
+.ag-notice { padding: 0 4px; font-size: 12.5px }
+.ag-notice[data-error="true"] { color: var(--pc-warn) }
+.ag-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,214px),1fr)); gap: 12px; min-width: 0 }
+.ag-root :is(select, input) { color: var(--pc-ink); background: var(--sm-surface-1); border-radius: 10px; box-sizing: border-box; border: 1px solid var(--pc-line); min-width: 0; width: 100%; padding: 9px 11px; font: inherit; font-weight: 450; height: 38px }
+.ag-root label { display: grid; gap: 6px; min-width: 0; font-size: 12.5px; font-weight: 650 }
+.ag-root :is(input,button,select,summary):focus-visible { outline: 2px solid var(--pc-agent); outline-offset: 2px }
+.ag-btn { color: var(--pc-ink); background: var(--sm-hover-bg); border: 1px solid var(--pc-line); padding: 7px 12px; border-radius: 20px; cursor: pointer; font: inherit; font-weight: 600; font-size: 12.5px; white-space: nowrap }
+.ag-btn:hover { border-color: var(--pc-ink) }
+.ag-btn.ag-primary { background: var(--pc-ink); color: var(--sm-on-ink); padding: 9px 16px }
+.ag-root :disabled { opacity: .62; cursor: progress }
+.ag-caption, .ag-root summary { color: var(--pc-muted); font-size: 12px; font-weight: 500; line-height: 1.55 }
+.ag-root summary { cursor: pointer }
+.ag-root details[open] summary { margin-bottom: 9px }
+.ag-submit { border-top: 1px dashed var(--pc-line); padding-top: 13px }
+.ag-submit > div { flex: 1 1 260px; min-width: 0 }
+.ag-submit .ag-caption { margin-top: 4px }
+.ag-program { display: grid; grid-template-columns: 8px minmax(0,1fr) auto; align-items: center; gap: 10px; padding: 10px 0 }
+.ag-program + .ag-program { border-top: 1px solid var(--pc-line) }
+.ag-program:last-child { padding-bottom: 0 }
+.ag-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--pc-line) }
+.ag-dot[data-on="true"] { background: var(--pc-agent) }
+.ag-root [data-ask] input { flex: 1 1 190px }
+.ag-root output { font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere }

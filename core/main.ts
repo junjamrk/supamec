@@ -296,6 +296,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         stateDir,
         model: roleModel(role),
         getUsage: () => context.services.usage,
+        getPrograms: () => context.services.programs,
         modelPresets: () => context.packRegistry.modelRoutingPresets(),
         maxDailyCalls: cfg.gateway.maxDailyCalls,
         maxDailyTokens: cfg.gateway.maxDailyTokens,

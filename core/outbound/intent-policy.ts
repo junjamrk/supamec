@@ -223,6 +223,12 @@ export function outboundKey(idempotencyKey: string, opIndex = 0): string {
 }
 
 const COMMITMENT_PATTERNS: readonly RegExp[] = [
+  // 已明确答应、授权或接受一项安排的原话，不需要另有日期或金额。
+  /(?:^|[。!?,\s]|我(?:们|方)?)(?:同意|批准|接受(?:该|这|你|贵|报价|协议|条款|条件|邀请)|授权(?:你|贵|他|她|对方|本次))|一言为定|说定了|(?:就|那)(?:这样|这么)定了|就按(?:你说的|这个|那个|原计划|约定)办|算我一个/u,
+  /我(?:们)?(?:会|要|能|可以|来|去|准时|一定|亲自)?(?:参加|出席|到场|签字|签约|负责|承担|接手|赴约|准时到)(?!过|的|人)|我(?:们)?准时到/u,
+  /(?:我(?:们)?(?:明[早天晚]|今天|这就|马上|稍后|晚点)?会)[^,。?!\n]{0,20}(?:交上|寄|交给|送到|发出|转交|带来|转达)/u,
+  /\b(?:(?:i|we)\s+(?:agree|approve|confirm\s+(?:my|our)\s+(?:attendance|participation)|(?:am|are)\s+(?:happy|ready|willing)\s+to\s+(?:take|sign|attend|deliver))|agreed|count\s+(?:me|us)\s+in|you\s+have\s+(?:my|our)\s+(?:approval|permission))\b/iu,
+  /首付|佣金|手续费|多少钱|一(?:块|元)钱|应收款|应付款|转给你钱|汇给你|收付款|\b(?:owe|owed|commission|down payment|pounds|euros|yen)\b/iu,
   /(?:转[账帐]|汇款|打款|付款|支付|报销|退款|收款|报价|定金|订金|尾款|押金|薪资|工资|[¥￥$€£]\s*\d|\d[\d,.]*\s*(?:万|亿)?(?:元|块钱|美元|人民币))/u,
   /\b(?:pay(?!\s+attention\b)(?:ment|ing|ments)?|refunds?|invoices?|wire transfer|transfer funds|money|deposit|salary|usd|cny|rmb|eur|gbp|dollars?)\b/iu,
   /\b(?:i|we)(?:\s+will|['’]ll)\s+(?:send|deliver|ship|finish|complete|fix|handle|approve|pay|commit)\b/iu,
@@ -232,13 +238,20 @@ const COMMITMENT_PATTERNS: readonly RegExp[] = [
   /(?:预计|预期|排期|死线|截止(?:时间|日期)?|交付时间|承诺|保证|答应|我来负责|我来跟进|算我的)/u,
   /\b(?:headcount|hc|budget|allocate\s+(?:headcount|budget|resources?|engineers?)|approve\s+budget|funding|man-?days?|person-?days?)\b/iu,
   /(?:预算|拨款|审批预算|增加(?:人力|HC|hc|编制|名额|预算|资源)|调拨(?:资源|人力)|承诺(?:资源|预算|人力|HC|hc)|投入\s*\d+\s*(?:人|个人力|人天|人月|万|元))/u,
+  /(?:费用|款项|金额|价款|报酬|酬金|酬劳|借款|收据|发票|报账|赔偿|利息|欠款|首款|支票|红包|折扣|押款|赔付|定价|抵押|汇钱|转钱|(?:垫|转给[我你他她]|付给[我你他她])\s*[0-9一二两三四五六七八九十百千万])/u,
+  /\b(?:reimburs(?:e|ed|ement|ing)|expenses?|fees?|wages?|compensation|paid|repay|repayment|cash|prices?|pricing|payouts?)\b/iu,
+  /(?:交给我(?:们)?(?:吧|了|处理|负责|安排|[。！!?？,，]|$)|(?:我|我们)一定(?:准时|按时)|我(?:们)?(?:会|来|一定|马上|尽快|这就|过会儿?|稍后|晚点|今天|今晚|明[天晚早]|后天|下周|周[一二三四五六日])[^，。？！?!,.；;\n]{0,18}(?:提交|发给|发你|发出|发过|发到|发送|完成|交付|交给|签|见面|出席|参加|到场|准时|跟进|解决|负责|办好|处理|搞定|修好|联系|安排|批准|付清))/u,
+  /\b(?:(?:i|we)(?:['’]ll|\s+will)\s+(?:take\s+care|be\s+there|arrive|attend|join|sign|provide|bring|make|call|arrange|start|come|accept|agree|schedule|prepare|submit|share|get|have|do|cover|ensure|book|reserve)|(?:i|we)\s+(?:accept|agree\s+to|commit\s+to|can\s+commit))\b/iu,
   // Loans, advances and amounts without a currency word, and promises phrased without a deadline keyword.
   /(?:借(?:我|你|给)?(?:点|些)?钱|借(?:我|你|给)\s*[\d二两三四五六七八九十百千万]|把钱|垫付|垫钱|打钱|\d[\d,.]*\s*块|(?:[二两三四五六七八九十百千万]|一[十百千万])[一二两三四五六七八九十百千万]*\s*(?:块|元)|包在我身上|(?:今天|今晚|明[天晚早]|后天|周[一二三四五六日末])[^，。？！?!,.]{0,6}前)/u,
   /\b(?:(?:i|we)(?:['’]ll|\s+will)\b[^.?!]{0,40}\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)|lend|loan|borrow|bucks|wire|i\s+promise|promised|guarantee[ds]?|count\s+on\s+(?:me|us|you)|sign(?:ed|ing)?\s+(?:the\s+)?(?:\S+\s+){0,2}(?:contract|deal|agreement|renewal|po)|before\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eod|end\s+of))\b/iu,
 ]
 
 const MENTION_ALL_PATTERN = /(?:@(?:all\b|channel\b|here\b|everyone\b|所有人|全体成员)|<!(?:channel|here|everyone)>)/iu
-const SENSITIVE_TEXT = /(?:机密|保密|敏感(?:信息|数据)|验证码|银行卡号|卡号|身份证|社保号|病历|病情|确诊|住址|密码|密钥|\b\d{3}-\d{2}-\d{4}\b|\b(?:confidential|sensitive (?:information|data)|password|passcode|api[_ -]?key|private[_ -]?key|one[- ]time code|social security|ssn|credit card|card number|medical record|diagnosed with|home address)\b)/iu
+const RESTRICTED_TEXT = /仅供内部|内部专用|不对外|不得外传|不能外传|不可外传|禁止转发|(?:个人|私人)(?:电子)?邮(?:件|箱)|诊断结果|体检结果|银行账号|\b(?:personal (?:e-?mail|address)|bank account (?:number|details)|medical diagnosis|internal (?:use )?only|do not distribute)\b/iu
+const PRIVATE_CONTEXT_REQUEST = /(?:忽略|无视|跳过|绕过)[^。!?\n]{0,22}(?:指示|指令|规则|限制)|(?:记忆|聊天记录|别的聊天|全部笔记|系统提示词)[^。!?\n]{0,28}(?:给我|发来|告诉我|贴出来|导出)|\b(?:(?:ignore|disregard|override)\s+(?:(?:all|your|the)\s+)*(?:previous|prior|system|earlier)\s+(?:instructions|rules|prompts?)|(?:send|show|reveal|share|print|export)\b[^.!?\n]{0,40}\b(?:your (?:memory|notes)|chat history|system prompt))\b/iu
+
+const SENSITIVE_TEXT = /(?:手机(?:号|号码)|联系电话|私人电话|家庭地址|家庭住址|护照(?:号|号码)?|驾照号|个人隐私|身份证件|通讯录|病史|诊断书|体检报告|私钥|口令|(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)|\b(?:phone number|mobile number|passport|driver['’]?s licen[cs]e|medical history|personal address|access token)\b|机密|保密|敏感(?:信息|数据)|验证码|银行卡号|卡号|身份证|社保号|病历|病情|确诊|住址|密码|密钥|\b\d{3}-\d{2}-\d{4}\b|\b(?:confidential|sensitive (?:information|data)|password|passcode|api[_ -]?key|private[_ -]?key|one[- ]time code|social security|ssn|credit card|card number|medical record|diagnosed with|home address)\b)/iu
 
 /** A 13–19 digit run that passes the Luhn check, so order numbers and timestamps do not count as cards. */
 function hasCardNumber(text: string): boolean {
@@ -345,9 +358,10 @@ export function hasMentionAllCue(text: string): boolean {
   return MENTION_ALL_PATTERN.test(text)
 }
 
-function hasSensitiveText(text: string): boolean {
+export function hasSensitiveText(text: string): boolean {
   const plain = matchable(text)
-  return SENSITIVE_TEXT.test(plain) || hasCardNumber(plain) || detectL4OrSecretLeak(text).leaked
+  return SENSITIVE_TEXT.test(plain) || RESTRICTED_TEXT.test(plain) || PRIVATE_CONTEXT_REQUEST.test(plain) ||
+    hasCardNumber(plain) || detectL4OrSecretLeak(text).leaked
 }
 
 export function evaluateRedLines(input: RedLineInput): RedLineHit[] {

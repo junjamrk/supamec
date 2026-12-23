@@ -1,3 +1,4 @@
+import { followUpActive } from '../reading/follow-up.ts'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { participantRefSchema, type Change } from '../domain.ts'
@@ -10,6 +11,12 @@ import type { Conversation } from './delivery.ts'
 import type { SessionMessage, StreamSeed } from './model.ts'
 import { pendingReply } from './reply-obligations.ts'
 import { sessionChanges, sessionMessages } from './streams.ts'
+
+export function typedBySender(change: Change) {
+  return !change.forwardedFrom && !!change.content?.blocks.length && change.content.blocks.every(block =>
+    block.type === 'text' && block.spans.every(span => span.type === 'mention' ||
+      (span.type === 'text' && !/(?:https?:\/\/|www\.)/iu.test(span.text))))
+}
 
 const UNANSWERED_LIMIT = 20
 
@@ -78,6 +85,8 @@ export function currentReply(
   if (card && !card.messageId) return true // Scheduled publications have no inbound message.
   const last = sessionMessages(store, entry.seed, 1)[0]
   if (!intent.sourceReply || intent.sourceReply.head !== replyHead(store, entry.seed)) return false
+  const followUp = intent.sourceReply.followUp
+  if (followUp && (followUp.event !== card?.messageId || !followUpActive(store, intent.owner, entry.record.id, followUp))) return false
   if (card) return card.messageId === last?.id
   const current = replyContext(store, sources, entry)
   if (!isDeepStrictEqual(current.sourceReply.replaces, intent.sourceReply.replaces)) return false

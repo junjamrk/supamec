@@ -7,11 +7,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export async function isolate({ allow = [] } = {}) {
+export async function isolate({ allow = [], metered = false } = {}) {
   process.umask(0o077)
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'reading-core-')))
   const home = join(root, 'home'), stateDir = join(root, 'state'), bin = join(root, 'bin'), workspace = join(root, 'workspace')
   for (const path of [home, stateDir, bin, workspace]) mkdirSync(path)
+  if (process.env.MEC_TEST_LOOPBACK_PI === '1' && allow.length) {
+    const { installLoopbackPi, meteredFixture } = await import('../twin-direction/loopback-pi.mjs')
+    const bridge = metered ? await meteredFixture() : undefined
+    installLoopbackPi(bin, bridge ? [...allow, bridge] : allow, bridge)
+  }
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, { HOME: home, MEC_STATE_DIR: stateDir, PATH: bin, TMPDIR: root, MEC_NETWORK_DISABLED: '1',
     CODEX_HOME: join(home, '.codex'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' })

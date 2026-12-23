@@ -11,18 +11,15 @@ interface Launch {
 interface AdapterLaunch extends Launch {
   kind: 'adapter'
   command: string
-  executableEnv: 'CLAUDE_CODE_EXECUTABLE' | 'CODEX_PATH'
+  executableEnv: 'CLAUDE_CODE_EXECUTABLE' | 'CODEX_PATH' | 'PI_ACP_PI_COMMAND'
   install: string
 }
 
-export interface ProgramReader {
-  command: string
-  searchPath: string
-  kind: 'claude' | 'codex'
-  args: readonly string[]
-  modelFlag: string
-  schemaFlag: string
-}
+type ReaderFlags = { args: readonly string[]; modelFlag: string } & (
+  | { kind: 'pi' }
+  | { kind: 'claude' | 'codex'; schemaFlag: string }
+)
+export type ProgramReader = ReaderFlags & { command: string; searchPath: string; verifiedCodex?: () => boolean }
 
 interface Program {
   id: string
@@ -36,8 +33,8 @@ export type ProgramEntry = Program & (
   | { acp: Launch & { kind: 'native' } }
   | {
       acp: AdapterLaunch
-      oneShot: Omit<ProgramReader, 'command' | 'searchPath'>
-      loginStatus: { args: readonly string[], parse: 'claude-json' | 'exit-code' }
+      oneShot: ReaderFlags
+      loginStatus: { args: readonly string[], parse: 'claude-json' | 'exit-code' | 'pi-models' }
       loginCommand: string
       minimum?: { version: string, upgrade: string }
     }
@@ -52,6 +49,10 @@ function native(
 ): ProgramEntry {
   return { id, label, detect, homepage, versionArgs, acp: { kind: 'native', args, env } }
 }
+
+// 只做问答。版本探测、单次阅读和 ACP 子进程都不加载工作区内的扩展和工具。
+export const piReadOnly = ['--offline', '--no-approve', '--no-session', '--no-tools', '--no-extensions', '--no-mcp',
+  '--no-context-files', '--no-skills', '--no-prompt-templates', '--no-themes'] as const
 
 export const programTable: readonly ProgramEntry[] = [
   {
@@ -81,6 +82,16 @@ export const programTable: readonly ProgramEntry[] = [
       args: ['exec', '--json', '--ephemeral', '--sandbox', 'read-only', '--skip-git-repo-check',
         '--ignore-user-config', '--ignore-rules'],
     },
+  },
+  {
+    id: 'pi', label: 'Pi', detect: ['pi'], homepage: 'https://pi.dev/',
+    versionArgs, minimum: { version: '1.11.0', upgrade: 'npm install @earendil-works/pi-coding-agent@1.11.0' },
+    acp: {
+      kind: 'adapter', command: 'pi-acp', args: [], executableEnv: 'PI_ACP_PI_COMMAND',
+      install: 'npm install pi-acp@0.0.36', env: { PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1' },
+    },
+    loginStatus: { args: [...piReadOnly, '--list-models'], parse: 'pi-models' },
+    loginCommand: 'pi', oneShot: { kind: 'pi', modelFlag: '--model', args: [...piReadOnly, '--print', '--mode', 'json'] },
   },
   native('grok', 'Grok', ['grok'], 'https://x.ai/', ['agent', 'stdio']),
   native('opencode', 'OpenCode', ['opencode'], 'https://opencode.ai/docs/', ['acp'], openCodeEnv),

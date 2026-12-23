@@ -90,6 +90,9 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
   }
   if (!patch || !patch.success) throw new ApiError(405, 'Method not allowed')
   const { foregroundSpecId, pinned } = patch.data
+  if (patch.data.aiLabel !== undefined && record.kind !== 'person' && record.kind !== 'group') {
+    throw new ApiError(400, '请在个人或群会话中设置分身标记')
+  }
   if (foregroundSpecId !== undefined && (record.kind !== 'worktree' ||
     (foregroundSpecId !== null && !directory.hasAssistant(foregroundSpecId)))) {
     throw new ApiError(400, 'Select an enabled assistant for a worktree')

@@ -26,6 +26,12 @@ rm -rf "$DEST"
 mkdir -p "$DEST/bin" "$DEST/app/apps" "$DEST/app/config"
 cp "$REPO_ROOT/config/protected-apps.ts" "$DEST/app/config/"
 install -m 0755 "$NODE_BIN" "$DEST/bin/node"
+# 程序安装只用随 Node 一起发布的 npm，不读取本人环境中的 npm 配置。
+npm_dir="$(dirname "$NODE_BIN")/../lib/node_modules/npm"
+test -f "$npm_dir/bin/npm-cli.js" || { echo "Node 缺少配套 npm" >&2; exit 1; }
+mkdir -p "$DEST/lib/node_modules"
+cp -R "$npm_dir" "$DEST/lib/node_modules/npm"
+"$DEST/bin/node" "$DEST/lib/node_modules/npm/bin/npm-cli.js" --version >/dev/null
 
 rsync -a --delete \
   --exclude 'test/' --exclude '*.test.ts' --exclude 'tools/eval/fixtures/' --exclude '.DS_Store' \

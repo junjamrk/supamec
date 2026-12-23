@@ -6,13 +6,13 @@ import { MemoryAttributionLedger, type MemoryAttributionSourceKind } from '../kn
 import type { BrainKind } from '../knowledge/trust.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { withStoreSavepoint } from '../storage/savepoint.ts'
 import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
 import type { BreakerState, StreamBreakerDetails } from './breaker.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
 import { OutboundEchoRegistry } from './echo.ts'
 import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
-import { undoStatusOf, type UndoStatus } from './undo.ts'
+import type { Clock } from '../clock.ts'
+import { pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
 import { persistIntentUpdateDb } from './intent-store-channels.ts'
 import {
   executeAutoSendFlow,
@@ -23,6 +23,7 @@ import {
 } from './gate-flows.ts'
 import {
   isChatDelivery,
+  labelForSend,
   type GateContext,
 } from './gate-helpers.ts'
 import {
@@ -58,7 +59,7 @@ import type {
   StopState,
 } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
-import { DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
+import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
 
 export {
   type UndoStatus,
@@ -143,6 +144,7 @@ function collectCitedSources(
 
 export class OutboundGate {
   private readonly ctx: GateContext
+  private armUndo?: (intent: OutboundIntentRecord) => void
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
   private readonly attributionLedger?: MemoryAttributionLedger
   private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
@@ -227,6 +229,7 @@ export class OutboundGate {
     options: { allowNonOwnerWhenDowngraded?: boolean; extraRedLines?: readonly string[] } = {},
   ): { saved: OutboundIntentRecord, transportPlan: SendTransportPlan, driftWarning?: OutboundDriftWarning } {
     const res = buildAndSaveDraftFlow(this.ctx, input, options)
+    this.armUndo?.(res.saved)
     if (res.saved.appliedRules !== undefined || !isChatDelivery(this.ctx, res.saved)) return res
     const defaultScopeKey = input.contextScopeKey ?? input.contactRef ?? input.target
     const draftText = res.saved.effectiveText ?? (extractOpText(res.saved.op) || extractDomainIntentText(res.saved.domainIntent))
@@ -515,16 +518,7 @@ export class OutboundGate {
   }
 
   discardDraft(owner: string, key: string, reason: string): OutboundIntentRecord {
-    const db = this.ctx.store.rawDb
-    return withStoreSavepoint(db, () => {
-      const current = this.getIntent(owner, key)
-      if (!current) throw new OutboundError(404, 'not_found', 'Outbound intent not found')
-      if (current.state !== 'draft') return current
-      const at = this.ctx.nowMs()
-      return persistIntentUpdateDb(db, {
-        ...current, state: 'denied', rejectedExplicit: false, revertedReason: reason, resolvedAt: at, updatedAt: at,
-      })
-    })
+    return this.ctx.store.discardDraft(owner,key,this.ctx.nowMs(),reason)
   }
 
   rejectDraft(owner: string, key: string, reason = 'rejected_explicit'): OutboundIntentRecord {
@@ -559,6 +553,11 @@ export class OutboundGate {
     this.ctx.sourceRecovering = check
   }
 
+  pendingSessionText(intent: OutboundIntentRecord) {
+    if (!pendingSessionSend(intent) || intent.op.kind !== 'send') return
+    return labelForSend(this.ctx, intent) ? applyAiCloneSuffix(intent.op.text) : intent.op.text
+  }
+
   async tryExecuteAutoUndo(
     owner: string,
     key: string,
@@ -567,7 +566,35 @@ export class OutboundGate {
     return tryExecuteAutoUndoFlow(this.ctx, owner, key, opts)
   }
 
-  /** Sends every `auto_undo` draft whose visible undo window has passed; the rest wait or fall back to ask.
+  /** 从持久化的创建时间恢复。计时器只触发复核，提交权始终由存储事务领取。 */
+  startUndoTimers(owner: string, clock: Clock, onError?: (error: unknown) => void) {
+    const timers = new Map<string, () => void>()
+    const arm = (intent: OutboundIntentRecord) => {
+      const key = intent.idempotencyKey
+      if (intent.owner !== owner || !pendingSessionSend(intent) || timers.has(key)) return
+      const { remainingMs } = this.undoStatus(owner, key)
+      timers.set(key, clock.schedule(remainingMs, async () => {
+        timers.delete(key)
+        try {
+          const result = await this.tryExecuteAutoUndo(owner, key)
+          // 来源恢复中的到期卡片交给同一轮顺序清扫。各卡独立重试会让后卡抢先越过前卡的失败处理。
+          if (this.armUndo === arm && result.reason === 'undo_window_active') arm(result.intent)
+        } catch (error) {
+          if (this.armUndo === arm && !this.ctx.store.isStopped(owner)) this.holdFailed(intent)
+          onError?.(error)
+        }
+      }))
+    }
+    this.armUndo = arm
+    for (const intent of this.ctx.store.listIntents(owner, { state: 'draft' })) arm(intent)
+    return () => {
+      this.armUndo = undefined
+      for (const cancel of timers.values()) cancel()
+      timers.clear()
+    }
+  }
+
+  /** Sends every `auto_undo` draft whose undo window has passed; the rest wait or fall back to ask.
    * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go. */
   async sweepAutoUndo(owner: string): Promise<ExecuteAutoUndoResult[]> {
     if (this.ctx.store.isStopped(owner)) return []

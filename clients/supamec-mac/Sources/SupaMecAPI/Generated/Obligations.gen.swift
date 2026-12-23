@@ -2,6 +2,7 @@
 import Foundation
 
 public indirect enum ActOnObligationBody: Codable, Hashable, Sendable {
+  case undoProgress(UndoProgress)
   case snooze(Snooze)
   case resume(Resume)
   case undo(Undo)
@@ -9,6 +10,7 @@ public indirect enum ActOnObligationBody: Codable, Hashable, Sendable {
 
   public init(from decoder: Decoder) throws {
     switch decoder.discriminator("action") {
+    case "undo_progress": self = .undoProgress(try UndoProgress(from: decoder))
     case "snooze": self = .snooze(try Snooze(from: decoder))
     case "resume": self = .resume(try Resume(from: decoder))
     case "undo": self = .undo(try Undo(from: decoder))
@@ -18,10 +20,27 @@ public indirect enum ActOnObligationBody: Codable, Hashable, Sendable {
 
   public func encode(to encoder: Encoder) throws {
     switch self {
+    case .undoProgress(let value): try value.encode(to: encoder)
     case .snooze(let value): try value.encode(to: encoder)
     case .resume(let value): try value.encode(to: encoder)
     case .undo(let value): try value.encode(to: encoder)
     case .undocumented(let value): try value.encode(to: encoder)
+    }
+  }
+}
+
+extension ActOnObligationBody {
+  public struct UndoProgress: Codable, Hashable, Sendable {
+    public var requestId: String
+    public var baseVersion: String
+    public var action: String
+    public var event: String
+
+    public init(requestId: String, baseVersion: String, event: String) {
+      self.requestId = requestId
+      self.baseVersion = baseVersion
+      self.action = "undo_progress"
+      self.event = event
     }
   }
 }
@@ -357,6 +376,7 @@ extension ObligationDetail {
     public var priorityReason: String
     public var history: [ObligationHistory]
     public var state: State
+    public var progress: Progress?
     public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
@@ -379,7 +399,7 @@ extension ObligationDetail {
     public var replyTargets: [ReplyTarget]?
     public var calendarReservationAccount: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -396,6 +416,7 @@ extension ObligationDetail {
       self.priorityReason = priorityReason
       self.history = history
       self.state = state
+      self.progress = progress
       self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
@@ -495,6 +516,36 @@ extension ObligationDetail.Option1 {
       (.pendingMe, "pending_me"),
       (.waitingOther, "waiting_other"),
       (.ignored, "ignored"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ObligationDetail.Option1 {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var event: String
+    public var quote: String
+
+    public init(kind: Kind, event: String, quote: String) {
+      self.kind = kind
+      self.event = event
+      self.quote = quote
+    }
+  }
+}
+
+extension ObligationDetail.Option1.Progress {
+  public enum Kind: CoreStringEnum {
+    case done
+    case progress
+    case rescheduled
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.done, "done"),
+      (.progress, "progress"),
+      (.rescheduled, "rescheduled"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
@@ -656,117 +707,6 @@ extension ObligationDetail.Option1 {
       self.sentAt = sentAt
       self.excerpt = excerpt
       self.qualifier = qualifier
-    }
-  }
-}
-
-extension ObligationDetail {
-  public struct Option2: Codable, Hashable, Sendable {
-    public var id: String
-    public var direction: Direction
-    public var category: String
-    public var conclusion: String
-    public var conclusionEn: String?
-    public var systemOfRecord: String
-    public var entityKey: String
-    public var dueAt: String?
-    public var slaSec: Double?
-    public var pendingSince: String
-    public var evidence: [EvidenceItem]
-    public var streams: [String]
-    public var priority: Priority
-    public var priorityReason: String
-    public var history: [ObligationHistory]
-    public var state: String
-    public var resolution: Resolution
-    public var counterparty: Counterparty?
-    public var sourceNames: [String: String]?
-    public var waitingFor: String?
-    public var deadlineBasis: DeadlineBasis?
-    public var confidence: Confidence?
-    public var urgency: Urgency?
-    public var tier: Tier?
-    public var freshness: FreshnessValue?
-    public var checkedAt: String?
-    public var owner: String
-    public var project: String
-    public var sourceTitle: SourceTitle
-    public var actionVersion: String?
-    public var actionAsOf: String?
-    public var undoUntil: String?
-    public var entityType: String?
-    /// Conversation names by stream ref.
-    public var rooms: [String: String]?
-    public var ignoredBy: IgnoredBy?
-    public var replyTargets: [ReplyTarget]?
-    public var calendarReservationAccount: String?
-
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
-      self.id = id
-      self.direction = direction
-      self.category = category
-      self.conclusion = conclusion
-      self.conclusionEn = conclusionEn
-      self.systemOfRecord = systemOfRecord
-      self.entityKey = entityKey
-      self.dueAt = dueAt
-      self.slaSec = slaSec
-      self.pendingSince = pendingSince
-      self.evidence = evidence
-      self.streams = streams
-      self.priority = priority
-      self.priorityReason = priorityReason
-      self.history = history
-      self.state = "done"
-      self.resolution = resolution
-      self.counterparty = counterparty
-      self.sourceNames = sourceNames
-      self.waitingFor = waitingFor
-      self.deadlineBasis = deadlineBasis
-      self.confidence = confidence
-      self.urgency = urgency
-      self.tier = tier
-      self.freshness = freshness
-      self.checkedAt = checkedAt
-      self.owner = owner
-      self.project = project
-      self.sourceTitle = sourceTitle
-      self.actionVersion = actionVersion
-      self.actionAsOf = actionAsOf
-      self.undoUntil = undoUntil
-      self.entityType = entityType
-      self.rooms = rooms
-      self.ignoredBy = ignoredBy
-      self.replyTargets = replyTargets
-      self.calendarReservationAccount = calendarReservationAccount
-    }
-  }
-}
-
-extension ObligationDetail.Option2 {
-  public enum Direction: CoreStringEnum {
-    case oweOther
-    case owedByOther
-    case waiting
-    case undocumented(String)
-
-    public static let wireValues: [(Direction, String)] = [
-      (.oweOther, "owe_other"),
-      (.owedByOther, "owed_by_other"),
-      (.waiting, "waiting"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension ObligationDetail.Option2 {
-  public struct EvidenceItem: Codable, Hashable, Sendable {
-    public var kind: Kind
-    public var ref: String
-
-    public init(kind: Kind, ref: String) {
-      self.kind = kind
-      self.ref = ref
     }
   }
 }

@@ -49,6 +49,7 @@ function resolveApiModelRouters(deps: SuperAgentApiDeps): ModelRouter[] {
         role: 'chief',
         stateDir: deps.paths?.stateDir ?? resolveStateDir(),
         getUsage: () => deps.store.context.services.usage,
+        getPrograms: () => deps.store.context.services.programs,
         modelPresets: () => deps.store.context.packRegistry.modelRoutingPresets(),
       })
     deps.store.context.services.modelRouter = router

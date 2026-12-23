@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { DEADLINE_ALERT_MS, DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY } from './attention-math.ts'
 import { formatDayUtcOrZoned } from './routine-evaluators.ts'
 import { matchesRoutineEvent } from './scheduler/events.ts'
 import {
@@ -57,7 +58,7 @@ function hasSlaEscalationRecorded(db: DatabaseSync, owner: string, scopeKey: str
 }
 
 export function deadlineAtRisk(loops: UnifiedLoopLedger, owner: string, escalation: SlaEscalationResult) {
-  if (!escalation.emitted || escalation.suppressedBy?.length) return
+  if ((!escalation.emitted && escalation.step !== 'T-2h') || escalation.suppressedBy?.length) return
   if (escalation.channel !== 'decide' && escalation.channel !== 'interrupt') return
   const loop = escalation.source === 'open_loop' ? loops.getUnifiedLoop(escalation.itemId)
     : escalation.source === 'funnel_candidate' && escalation.itemId.startsWith('fc:')
@@ -87,12 +88,12 @@ export async function runSlaDueScanFlow(
   const items = [...host.collectSlaCandidates(owner), ...(opts.extraItems ?? [])]
   const results: SlaEscalationResult[] = []
   const day = formatDayUtcOrZoned(nowMs, opts.timeZone)
-  const quotaCap = Math.max(0, opts.interruptPerWorkday ?? 8)
+  const quotaCap = Math.max(0, opts.interruptPerWorkday ?? DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY)
 
   for (const item of items) {
     const resolved = resolveSlaStep(item.dueAtMs, nowMs)
     if (!resolved) continue
-    const scopeKey = `sla:${item.itemId}:${resolved.step}`
+    const scopeKey = `sla:${item.itemId}:${item.dueAtMs}:${resolved.step}`
     const alreadyEmitted = hasSlaEscalationRecorded(host.db, owner, scopeKey)
     const dueAtIso = new Date(item.dueAtMs).toISOString()
 
@@ -103,7 +104,7 @@ export async function runSlaDueScanFlow(
 
     let ledgerKind: 'coalesced_digest' | 'interrupt' = 'coalesced_digest'
     let channel: 'digest' | 'decide' | 'interrupt' =
-      resolved.step === 'T-2h' ? 'digest' : 'decide'
+      resolved.step === 'T-2h' && item.dueAtMs - nowMs > DEADLINE_ALERT_MS ? 'digest' : 'decide'
     const suppressedBy: string[] = []
 
     if (resolved.step === 'T+24h' && opts.isExplicitUrgentSla?.(item) === true) {
@@ -118,24 +119,6 @@ export async function runSlaDueScanFlow(
       if (used >= quotaCap) {
         suppressedBy.push('daily_quota')
         channel = 'digest'
-      } else if (opts.enforceCalibration === true) {
-        const calRow = host.db
-          .prepare(
-            `SELECT COUNT(*) AS total,
-                    SUM(CASE WHEN json_extract(payload_json, '$.positive') = 1 THEN 1 ELSE 0 END) AS positive
-             FROM attention_ledger
-             WHERE owner = ? AND kind = 'calibration_sample'`,
-          )
-          .get(owner) as { total?: number; positive?: number | null } | undefined
-        const total = Number(calRow?.total ?? 0)
-        const pos = Number(calRow?.positive ?? 0)
-        if (total < 10 || pos / total < 0.8) {
-          suppressedBy.push('calibration_gate')
-          channel = 'digest'
-        } else {
-          ledgerKind = 'interrupt'
-          channel = 'interrupt'
-        }
       } else {
         ledgerKind = 'interrupt'
         channel = 'interrupt'

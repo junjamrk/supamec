@@ -32,6 +32,8 @@ export async function assembleBriefing(
 ) {
   const { owner } = routine
   if (owner !== config?.owner) throw Error('Automation owner unavailable')
+  // 合并本次简报前积累的群变化。没有变化就不请求 Agent。
+  await refs.chats?.brief(owner)
   // The UI preview is paged. A published issue must drain every linkable contribution.
   const included: string[] = []
   const lines: BriefingLine[] = []

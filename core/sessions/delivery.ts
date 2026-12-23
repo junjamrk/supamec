@@ -7,6 +7,7 @@ import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from '.
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { Store } from '../storage/store.ts'
 import type { DeliveryDecision, SessionMessage, SessionRecord, StreamSeed } from './model.ts'
+import { replyPermit } from '../reading/task-gate.ts'
 import { pendingReply } from './reply-obligations.ts'
 import { currentReply, ownerSpoke, replyContext, replyHead } from './reply-context.ts'
 import { sessionChanges, sessionMessages } from './streams.ts'
@@ -32,7 +33,7 @@ export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
     ...(card && { channel: card.channel, messageId: card.messageId }),
     ...(row.autonomy === 'auto_undo' && gate && { undo: gate.undoStatus(row.owner, row.idempotencyKey) }),
     id: row.idempotencyKey, state: row.state, level: row.autonomy ?? 'ask' as const,
-    text: row.effectiveText ?? (row.op.kind === 'send' || row.op.kind === 'reply' ? row.op.text : ''),
+    text: gate?.pendingSessionText(row) ?? row.effectiveText ?? (row.op.kind === 'send' || row.op.kind === 'reply' ? row.op.text : ''),
     redLines: row.redLines.map(hit => hit.code), version: row.draftRevision,
     createdAt: row.createdAt, receipt: row.receipt, evidence: row.evidence?.kind,
   }
@@ -84,12 +85,21 @@ export async function matchesThread(
   if (original?.thread) {
     if (row.op.kind !== 'reply' || !row.op.inThread || row.op.target !== original.thread || source !== original.id) return false
   } else if (row.op.kind !== 'send' || source || row.sourceAuto?.inboundReplyTo) return false
+  const completion = row.sourceReply?.task?.completion
+  if (!original && (row.sourceReply?.followUp?.kind === 'reminder' || (completion && completion === card?.messageId)) && latest()?.isSelf) {
+    const head = latest()
+    if (!head || head.id !== card?.messageId) return false
+    const sent = store.archive.forAccount(messageRefSchema.parse(head.id), { connector: seed.source.id, sessionOwner: member })
+    return !!sent && sent.isSelf && sent.author === member && sent.stream === row.target &&
+      await confirmMessage(sent, automatic ? row.audience : undefined) && latest()?.id === sent.id
+  }
   if (!original) return !card?.messageId
   if (card?.messageId && card.messageId !== original.id) return false
   return await confirmMessage(original, automatic ? row.audience : undefined) && latest()?.id === original.id
 }
 
 type ReplyReview = {
+  now: number
   replyRevision: string
   obligations?: NonNullable<OutboundIntentRecord['sourceReply']>['obligations']
   knowledgeRevisions?: readonly string[]
@@ -105,7 +115,8 @@ export async function deliveryDraft(
   const last = history.at(-1)?.message
   const context = purpose === 'reply' ? replyContext(store, sources, entry) : undefined
   const obligations = review?.obligations
-  if (obligations && (context?.card || !pendingReply(store, entry, obligations))) {
+  if (review && obligations && (context?.card || !pendingReply(store, entry, obligations) ||
+      !(await replyPermit(store, record.owner, obligations, review.now))?.())) {
     throw new OutboundError(409, 'stale_approval', 'Review the current items in the conversation')
   }
   if (review && review.replyRevision !== context?.revision) {
@@ -187,6 +198,10 @@ export async function decideDelivery(
   const { route, audience } = delivery
   if (route.sendChannel !== row.sendChannel || route.grantVersion !== row.grantVersion || !isDeepStrictEqual(audience, row.audience)) {
     throw new OutboundError(409, 'stale_approval', 'Sender or audience changed')
+  }
+  const items = row.sourceReply?.obligations
+  if (items && !(await replyPermit(store, owner, items, nowMs))?.()) {
+    throw new OutboundError(409, 'stale_approval', '请先核对前件和冲突，再回复这组待办')
   }
   if (!await matchesThread(store, entry, delivery, row) || !currentReply(store, sources, entry, row)) {
     throw new OutboundError(409, 'stale_approval', 'Reply target changed or could not be verified')

@@ -1,3 +1,4 @@
+import type { WakeReason } from './wake.ts'
 import { adoption, type Adoption } from './decision-parts.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
@@ -15,19 +16,19 @@ export type ReadingLane = 'live' | 'history'
 export type ReadingStage = 'judge' | 'deep' | 'digest' | 'graph'
 export type WorkKey = { scope: string; version: string }
 export type WorkBatch = WorkKey & { stage: ReadingStage; lane: ReadingLane; due: number; priority: number; newest?: number; ids: Ref[] }
-type WaitReason = UnavailableReason | 'projection'
+type WaitReason = UnavailableReason | 'projection' | 'prerequisite'
 const waitColumn = { judge: 'judge_wait', deep: 'deep_wait', digest: 'digest_wait', graph: 'graph_wait' }
 
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
-  rules: exclusion.nullable(),
+  rules: exclusion.nullable(), wake_reason: z.string().nullable(),
   event: ref, revision: z.string(), received: z.number(), occurred: z.string(),
   direct: z.number(), lane: z.enum(['live', 'history']), session: z.string(), judge: z.string().nullable(),
   judgment: z.string().nullable().transform(value => value && judgment.parse(JSON.parse(value)) || null),
   adoption: z.string().nullable().transform(value => value ? adoption.parse(JSON.parse(value)) : undefined),
   candidates: z.string().nullable().transform(value => value ? candidates.parse(JSON.parse(value)) : []),
   judge_call: z.string().nullable(), projected_at: z.number().nullable(), judged_at: z.number().nullable(),
-  deep_at: z.number().nullable(), digest_at: z.number().nullable(), linked_at: z.number().nullable(),
+  draft: z.string().nullable(), deep_at: z.number().nullable(), digest_at: z.number().nullable(), linked_at: z.number().nullable(),
 })
 export type WorkItem = z.infer<typeof row>
 export function workOrder(a: WorkBatch, b: WorkBatch) {
@@ -80,12 +81,13 @@ export class ReadingWork {
     for (const item of stale) this.exclude({ scope: l.key, version }, ref.parse(item.event), 'withdrawn')
   }
 
-  put(l: ChatLane, version: string, event: Ref, revision: string, occurred: string, received: number, live: boolean, direct: boolean) {
+  put(l: ChatLane, version: string, event: Ref, revision: string, occurred: string, received: number, live: boolean, direct: boolean,
+      reason?: WakeReason, digestAt?: number) {
     const s = l.scope
     this.db.prepare(`INSERT OR IGNORE INTO reading_items
-      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(s.owner, l.key, version, event, s.connector, s.sessionOwner, s.stream,
-        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct))
+      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct,wake_reason,next_digest)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(s.owner, l.key, version, event, s.connector, s.sessionOwner, s.stream,
+        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct), reason ?? null, digestAt ?? null)
   }
 
   get(key: WorkKey, id: Ref) {
@@ -111,8 +113,8 @@ export class ReadingWork {
           && (stage !== 'judge' || item.part === first.part)).map(item => String(item.event) as Ref) })
     }
     const oldest = 'received,occurred,event'
-    take('judge', "lane='live' AND judged_at IS NULL AND direct=1", 0, 1, oldest)
-    take('judge', "lane='live' AND judged_at IS NULL AND direct=0", 2, batch.size, oldest, batch.idleMs)
+    take('judge', "lane='live' AND judged_at IS NULL AND (direct=1 OR wake_reason IN ('reply','deadline'))", 0, 1, oldest)
+    take('judge', "lane='live' AND judged_at IS NULL AND direct=0 AND COALESCE(wake_reason,'') NOT IN ('briefing','reply','deadline')", 2, batch.size, oldest, batch.idleMs)
     const recent = 'occurred DESC,event DESC'
     take('judge', "lane='history' AND judged_at IS NULL", 12, batch.size, recent)
     for (const past of [false, true]) {
@@ -127,12 +129,22 @@ export class ReadingWork {
         AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind IN ('task','commitment'))`
       const deep = past ? task : `(direct=1 OR json_extract(judgment,'$.needs_owner') OR ${task})`
       take('deep', prefix + 'deep_at IS NULL AND resolved_at IS NULL AND ' + deep, priority + 1, 1, order)
-      take('digest', prefix + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, 120, 'next_digest,' + order)
+      const digest = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR wake_reason='briefing') AND "
+      take('digest', digest + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, past ? 120 : -1, 'next_digest,' + order)
     }
     return jobs.sort((a,b) => Number(a.due > now) - Number(b.due > now) || workOrder(a,b))
   }
 
-  window(job: WorkBatch, at: number, interval: number) {
+  // 一次取出本次简报截点之前的全部变化。不再逐条填充判断。
+  briefing(key: WorkKey, cut: number): WorkBatch | undefined {
+    const ids = this.db.prepare(`SELECT event FROM reading_items WHERE scope=? AND version=? AND lane='live'
+        AND rules IS NULL AND digest_at IS NULL AND digest_wait IS NULL AND received<=?
+        AND (wake_reason='briefing' OR judged_at IS NOT NULL)
+        ORDER BY received,occurred,event`).all(key.scope, key.version, cut).map(r => String(r.event) as Ref)
+    if (ids.length) return { ...key, stage:'digest', lane:'live', due:cut, priority:4, ids }
+  }
+
+  window(job: WorkKey & { lane: ReadingLane }, at: number, interval: number) {
     if (job.lane === 'history') return at
     const row = this.db.prepare(`SELECT min(next_digest) due FROM reading_items WHERE scope=? AND version=?
       AND lane='live' AND rules IS NULL AND digest_at IS NULL AND next_digest>=?`).get(job.scope, job.version, at)
@@ -164,7 +176,7 @@ export class ReadingWork {
 
   resolved(job: WorkBatch, id: Ref, at: number) {
     this.db.prepare(`UPDATE reading_items SET resolved_at=?,deep_wait=NULL WHERE scope=? AND version=? AND event=?
-      AND lane='history' AND rules IS NULL AND deep_at IS NULL`).run(at, job.scope, job.version, id)
+      AND lane=? AND rules IS NULL AND deep_at IS NULL`).run(at, job.scope, job.version, id, job.lane)
   }
 
   projected(key: WorkKey, id: Ref, at: number) {
@@ -210,10 +222,15 @@ export class ReadingWork {
     for (const id of job.ids) save.run(call, job.scope, job.version, id)
   }
 
-  accept(key: WorkKey, id: Ref, result: Judgment, refs: Candidates, judge: string, call: string | undefined, at: number, next: number, partner?: Adoption) {
+  accept(key: WorkKey, id: Ref, result: Judgment, refs: Candidates, judge: string, call: string | undefined, at: number, next: number | null, partner?: Adoption) {
+    // 同一轮可能要分批判断。只要消息在截止点前已入队且本轮还没有摘读，就属于原窗口。
     this.db.prepare(`UPDATE reading_items SET judgment=?,judge=?,judged_at=?,candidates=?,judge_call=?,judge_wait=NULL,
-      next_digest=?,pending_call=NULL,judge_checkpoint=NULL,adoption=? WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
-      .run(JSON.stringify(result), judge, at, JSON.stringify(refs), call ?? null, next,
+      next_digest=COALESCE((SELECT min(w.next_digest) FROM reading_items w
+        WHERE reading_items.lane='live' AND w.scope=reading_items.scope AND w.version=reading_items.version
+          AND w.lane='live' AND w.rules IS NULL AND w.digest_wait IS NULL AND w.digest_at IS NULL
+          AND w.next_digest>=reading_items.received AND w.next_digest<?),?),
+      pending_call=NULL,judge_checkpoint=NULL,adoption=? WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
+      .run(JSON.stringify(result), judge, at, JSON.stringify(refs), call ?? null, next, next,
         partner ? JSON.stringify(partner) : null, key.scope, key.version, id)
   }
 }

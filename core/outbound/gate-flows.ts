@@ -9,6 +9,7 @@ import {
   downgradePlanToManual,
   evaluateAutoSendAntiPingPong,
   isChatDelivery,
+  labelForSend,
   isKnowledgeStale,
   isLinkedDraftStale,
   recordApproveSignals,
@@ -160,7 +161,11 @@ async function submitAuto(
   const jitterMs = isRiskChannel(ctx, channel, intent)
     ? Math.max(DEFAULT_RISK_AUTO_MIN_JITTER_MS, config?.minJitterMs ?? 0, intent.jitterMs ?? 0)
     : intent.jitterMs ?? 0
-  if (jitterMs > 0) await ctx.sleep(jitterMs)
+  // 在复查原文和权限之前等完来源的最短间隔。此时仍是草稿，尚未占用发送权。
+  const writer = ctx.channelRouter?.getWriter(channel)
+  const delay = intent.sourceAuto ? writer?.autoSendDelayMs?.(target) ?? 0 : 0
+  const wait = Math.max(delay, jitterMs)
+  if (wait > 0) await ctx.sleep(wait)
 
   if (await isKnowledgeStale(ctx.knowledgeRevisionProvider, intent)) return refuse('stale_knowledge')
   if (ctx.snapshotProvider) {
@@ -189,9 +194,9 @@ async function submitAuto(
   if (disclosure?.redacted && (op.kind === 'send' || op.kind === 'reply' || op.kind === 'edit')) {
     op = { ...op, text: disclosure.redactedText }
   }
-  if (config?.appendAiCloneSuffix !== false) op = applyAiCloneSuffixToOp(op)
+  const label = labelForSend(ctx, intent)
+  if (label) op = applyAiCloneSuffixToOp(op)
 
-  const writer = ctx.channelRouter?.getWriter(channel)
   const check = await ctx.channelRouter?.checkRedlines(intent, { opOverride: op, channelOverride: channel })
   if (check?.blocked || check?.redLines.length) return refuse(check.reason ?? 'blocked_by_channel_redline')
   const permit = await sessionPermits(ctx, intent, 'auto')
@@ -201,6 +206,8 @@ async function submitAuto(
     const latest = ctx.policyGate?.checkDisclosureRules(owner, extractOpText(hooked.op), scope)
     if (latest?.blocked || latest?.redactedText !== disclosure?.redactedText) return refuse('disclosure_rule_changed')
   }
+  if (input?.stillAllowed?.() === false) return refuse('stale_context')
+  if (labelForSend(ctx, intent) !== label) return refuse('settings_changed')
   const finalBlock = autoPolicyBlock(ctx, intent, input)
   if (finalBlock) return refuse(finalBlock)
   if (intent.autonomy === 'auto_undo' && undoStatusOf(ctx.store.rawDb, intent, ctx.nowMs()).phase !== 'elapsed') {
@@ -265,7 +272,7 @@ export async function runApproveAndSubmitFlow(
 
   if (existing.sourceAuto && existing.autonomy === 'auto_undo' &&
       undoStatusOf(ctx.store.rawDb, existing, ctx.nowMs()).phase !== 'elapsed') {
-    throw new OutboundError(409, 'conflict', 'The visible undo window has not elapsed')
+    throw new OutboundError(409, 'conflict', 'The undo window has not elapsed')
   }
   if (!await sessionPermits(ctx, existing, 'approve')) {
     throw new OutboundError(403, 'invalid_state', 'Session delivery unavailable')

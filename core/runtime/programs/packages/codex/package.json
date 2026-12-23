@@ -1,0 +1,1 @@
+{"name":"supamec-codex","version":"1.0.0","private":true,"dependencies":{"@agentclientprotocol/codex-acp":"2.17.0","@openai/codex":"0.179.0"}}

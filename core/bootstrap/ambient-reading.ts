@@ -1,3 +1,4 @@
+import { wakeReason } from '../reading/wake.ts'
 import { participantRefSchema, plainText, refSchema, streamSchema } from '../domain.ts'
 import { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import { permits } from '../reading/depth.ts'
@@ -86,7 +87,16 @@ export function wireAmbientReading(input: {
         const session = resolve()
         if (!session) return null
         const muted = () => preferences.list(first.owner).get(session)?.muted
-        const active = batch.filter(m => !store.funnel.isMuted(first.owner, { stream:first.stream, sender:m.senderId }))
+        const room = await client.conversation?.(stream.data)
+        const active = batch.filter((m, index) => {
+          if (store.funnel.isMuted(first.owner, { stream:first.stream, sender:m.senderId })) return false
+          const event = store.archive.forProjection(ids.data[index]!, account)
+          if (!event) return false
+          const parent = event.replyTo && store.archive.forProjection(event.replyTo, account)
+          return wakeReason(store, { owner:first.owner, stream:stream.data, session, account:member.data,
+            own:false, direct:room?.kind==='dm', replyToOwner:!!parent?.isSelf && parent.stream===stream.data,
+            text:m.text, mentions:m.mentions, at:event.occurredAt, now:clock.now().getTime() }) !== 'briefing'
+        })
         if (muted() || !active.length) return { engage:false, reason:'muted', triggerEventId:null }
         const permitsStage = () => canJudge(first.owner, session)
         if (!permitsStage()) return { wait:'depth' }

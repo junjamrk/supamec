@@ -1,3 +1,5 @@
+import { twinRevisions } from '../reading/twin.ts'
+import { replyPermit, taskPermit } from '../reading/task-gate.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { Clock } from '../clock.ts'
 import type { SourceService } from '../connectors/source-service.ts'
@@ -53,12 +55,23 @@ export async function sessionAllowed(
   // A member can become external without changing their ID. Recheck membership and affiliation.
   if (mode === 'auto' && delivery.outsideMembers.length) return false
   if (!await matchesThread(deps.store, entry, delivery, intent, mode === 'auto')) return false
-  const permit = () => {
+  const task = intent.sourceReply?.task
+  const ready = task && await taskPermit(deps.store, owner, task, deps.clock.now().getTime())
+  if (task && (!ready || task.proof !== ready.ticket.proof)) return false
+  const items = intent.sourceReply?.obligations
+  const pending = items && await replyPermit(deps.store, owner, items, deps.clock.now().getTime())
+  const allowed = () => {
+    if (ready && !ready.current() || items && !pending?.()) return false
     const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
-    return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !prefs?.muted) &&
+    return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !!prefs && !prefs.muted && prefs.autonomyAt <= intent.createdAt) &&
       currentReply(deps.store, sources, entry, intent)
   }
-  if (!permit()) return false
+  if (!allowed()) return false
+  // 事实过期由闸门报告为原稿失效。来源检查期间也可能过期，提交事务再核对一次。
+  const facts = intent.claimRevisions
+  const permit = intent.sourceReply && facts && !Array.isArray(facts) && Object.keys(facts).length
+    ? () => allowed() && isDeepStrictEqual(facts, twinRevisions(deps.store, owner, Object.keys(facts), deps.clock.now()))
+    : allowed
   if (mode === 'approve') return permit
   const card = cardOf(intent)
   if (entry.seed.kind === 'group' && audience.length < 2) return false

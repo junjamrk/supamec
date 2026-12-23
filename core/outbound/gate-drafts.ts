@@ -111,6 +111,9 @@ export function prepareDraft(
     ownerTenant,
     ...(input.hasMentionAll !== undefined ? { hasMentionAll: input.hasMentionAll } : {}),
   })
+  if (source && input.inboundRisk && !redLines.some(hit => hit.code === input.inboundRisk)) {
+    redLines.push({ code: input.inboundRisk, refs: [input.inboundMessageId ?? target], reason: '拟稿时发现需要本人核对的内容' })
+  }
   if (input.sendChannel?.startsWith('source.') && targetKind === 'group' && audience.length < 2 &&
       !redLines.some(hit => hit.code === 'large_audience')) {
     redLines.push({ code: 'large_audience', reason: 'Group membership could not be verified', refs: [target] })

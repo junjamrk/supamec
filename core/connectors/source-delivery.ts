@@ -36,6 +36,7 @@ export class SourceDelivery {
     if (router?.hasWriter(channel)) throw new Error('Source channel in use')
     this.writer = {
       channelId: channel,
+      autoSendDelayMs: target => link.connector.autoSendDelayMs?.(target) ?? 0,
       write: async (intent, grant, automaticAudience) => {
         const { op, idempotencyKey: key } = intent
         if (!this.active || !op || !key || (op.kind !== 'send' && op.kind !== 'reply')) return { state: 'denied' }

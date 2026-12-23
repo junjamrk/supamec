@@ -1,3 +1,4 @@
+import { installable } from '../../runtime/programs/install.ts'
 import { programStatusSchema } from '../../runtime/programs.ts'
 import { z } from 'zod'
 import { defineRoute, sseEvents } from '../contract.ts'
@@ -125,6 +126,11 @@ export const listPrograms = defineRoute({
 })
 export const refreshPrograms = defineRoute({
   method: 'POST', path: '/api/runtimes/programs', summary: 'Rescan installed programs and update the assistant roster.',
+  response: programList,
+})
+export const provisionProgram = defineRoute({
+  method: 'POST', path: '/api/runtimes/programs/install', summary: '在产品目录里安装指定程序和转接，重新探测。',
+  body: z.object({ id: installable }).strict(),
   response: programList,
 })
 export const setProgramVisibility = defineRoute({

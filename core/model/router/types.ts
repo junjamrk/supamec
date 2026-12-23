@@ -1,4 +1,5 @@
-import { decisionApi, sourceSelection } from '../connection-types.ts'
+import type { ProgramDirectory } from '../../runtime/programs.ts'
+import { decisionApi, keyAgent, sourceSelection } from '../connection-types.ts'
 import { z } from 'zod'
 import type { UsageLedger } from '../usage.ts'
 
@@ -121,6 +122,8 @@ export const customProviderConfigSchema = z.object({
   authCommand: providerCommandAuthSchema.optional(),
   httpHeaders: z.record(metadataHeader, z.string().regex(/^[\x20-\x7e]{1,512}$/u)).optional(),
   revision: z.string().optional(),
+  grantVersion: z.string().optional(),
+  agent: keyAgent.optional(),
   decision: decisionApi.optional(),
   defaultModel: z.string().optional(),
   models: z.array(z.union([z.string().min(1), z.object({ id: z.string().min(1) }).strict()])).optional(),
@@ -192,6 +195,7 @@ export type BudgetLimits = z.infer<typeof budgetLimits>
 export interface ModelRouterOptions extends BudgetLimits {
   /** Required for execution. Route inspection and discovery never open a ledger. */
   getUsage?: () => UsageLedger | undefined
+  getPrograms?: () => ProgramDirectory | undefined
   stateDir?: string
   providerId?: string
   model?: string
@@ -218,7 +222,9 @@ export interface ModelRouterOptions extends BudgetLimits {
 }
 
 export interface NormalizedProvider {
+  grantVersion?: string
   cacheReportedModels?: Set<string>
+  agent?: CustomProviderConfig['agent']
   id: string
   name?: string
   kind: ProviderDriverKind
