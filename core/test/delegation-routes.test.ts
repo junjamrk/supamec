@@ -276,6 +276,31 @@ for (const as of ['foreground', 'helper'] as const) {
   })
 }
 
+describe('Waiting for a private helper', () => {
+  it('matches when it finishes and withholds its words', async (t) => {
+    const fx = await programFixture(t, 'foreground')
+    const now = Date.now()
+    fx.store.harness.updateSession(fx.privChild.sessionId, { state: 'running' }, now)
+    setTimeout(() => {
+      fx.store.harness.updateSession(fx.privChild.sessionId, { state: 'waiting' }, Date.now())
+      fx.harness.postBoard({
+        runId: fx.run.runId, fromSessionId: fx.privChild.sessionId, toSessionId: null,
+        topic: 'result', body: SECRET_TEXT, wakeRecipient: false,
+      })
+    }, 200)
+    const started = Date.now()
+    const reply = await fx.mcp('wait', {
+      runId: fx.run.runId, waitFor: 'session_state', targetSessionId: fx.privChild.sessionId,
+      targetState: 'waiting', timeoutMs: 4_000,
+    }) as { matched?: boolean; timedOut?: boolean; session?: { withheld?: string; summary?: string | null } }
+    assert.equal(reply.matched, true, 'the wait must match when the private helper finishes')
+    assert.ok(Date.now() - started < 2_000, 'it must not run to its timeout')
+    assert.equal(reply.session?.summary, null)
+    assert.match(reply.session?.withheld ?? '', /private/u)
+    assertNoPrivateText('wait for a private helper to finish', reply, true)
+  })
+})
+
 describe('What a helper keeps', () => {
   it('has no tool that starts or resumes another assistant', async (t) => {
     const fx = await programFixture(t, 'helper')
