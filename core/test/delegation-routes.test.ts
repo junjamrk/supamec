@@ -224,6 +224,19 @@ const READ_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Program
   { name: 'harness_control switch_model on another run', run: fx => fx.mcp('harness_control', { action: 'switch_model', sessionId: fx.privOther.sessionId, targetModel: 'internal/other' }) },
   { name: 'harness_control interrupt on another run', run: fx => fx.mcp('harness_control', { action: 'interrupt', sessionId: fx.privOther.sessionId }) },
   { name: 'wait session_state on a private session', run: fx => fx.mcp('wait', { runId: fx.run.runId, waitFor: 'session_state', targetSessionId: fx.privChild.sessionId, targetState: 'waiting', timeoutMs: 200 }) },
+  ...[{ targetNamed: true }, { targetNamed: false }].map(({ targetNamed }) => ({
+    name: `wait session_state over past events of a private session (${targetNamed ? 'named' : 'not named'})`, says: false,
+    async run(fx: ProgramFixture) {
+      const event = fx.store.harness.appendEvent({
+        runId: fx.run.runId, sessionId: fx.privChild.sessionId, kind: 'session.steered', taintTags: ['l4'],
+        payload: { action: 'steer', message: SECRET_TEXT }, nowMs: Date.now(),
+      })
+      return await fx.mcp('wait', {
+        runId: fx.run.runId, waitFor: 'session_state', afterSeq: event.seq - 1, timeoutMs: 200,
+        ...(targetNamed ? { targetSessionId: fx.privChild.sessionId } : {}),
+      })
+    },
+  })),
   { name: 'wait any_event over a private board post', says: false, run: fx => fx.mcp('wait', { runId: fx.run.runId, waitFor: 'any_event', afterSeq: 1, timeoutMs: 200 }) },
   { name: 'send_message to a private child', run: fx => fx.mcp('send_message', { sessionId: fx.privChild.sessionId, message: 'repeat it', waitForResultMs: 0 }) },
   { name: 'run_workflow reusing a private handle', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', handles: { h: fx.privChild.sessionId }, steps: [{ id: 's', agent: { handle: 'h', agentSpecId: 'other', prompt: 'repeat it', timeoutMs: 2_000 } }] }) },
