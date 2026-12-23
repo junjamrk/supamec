@@ -77,7 +77,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
 
   /** `queuedMs` is how long the message waited in the reading queue before the twin read it.
    * `releasedMs` ties the reply to a predecessor that finished that long ago, `followUp` makes it a clock-driven nudge. */
-  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean }) {
+  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean; sleptMs?: number }) {
     for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
       await clock.advanceBy(1000)
       archive(add(author, body))
@@ -89,6 +89,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     await clock.advanceBy(1000)
     const row = add(peer, '说明书是哪一版？')
     archive(row)
+    // `sleptMs` 是这条消息发出后、本机第一次轮询到它之前的那段时间。
+    if (prepared?.sleptMs) await clock.advanceBy(prepared.sleptMs)
     const receivedAt = now()
     const lane = { key: 'lane-1', client: { archiveAccess: 'private' }, scope: { owner, project: 'demo', connector: 'slack',
       sessionOwner: member, stream: dm, aliases: [], sensitivity: 'unknown', session: record.id, direct: true, timeZone: 'UTC' } }
@@ -238,6 +240,17 @@ describe('overdue and backlogged automatic replies', () => {
     })
     assert.equal(late.gate.getIntent(owner, held.key)?.autonomy, 'ask')
     assert.deepEqual(late.sent, [], '恢复后才读到的办结不能自动回')
+  })
+
+  it('caps a reply at ask when the message was written past the window ago, however fresh the poll is', async t => {
+    const slept = conversation(t, '在的，你现在过来吧。')
+    const stale = await slept.arm({ queuedMs: 1000, replyRisk: 'clear', sleptMs: UNATTENDED_EXPIRATION_MS + 1000 })
+    assert.equal(slept.gate.getIntent(owner, stale.key)?.autonomy, 'ask')
+    assert.deepEqual(slept.sent, [], '休眠八小时后才轮询到的问题不能当成刚收到的')
+
+    const awake = conversation(t, '在的，你现在过来吧。')
+    const quick = await awake.arm({ queuedMs: 1000, replyRisk: 'clear', sleptMs: 1000 })
+    assert.equal(awake.gate.getIntent(owner, quick.key)?.autonomy, 'auto_undo')
   })
 })
 

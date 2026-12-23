@@ -142,8 +142,11 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const atReceipt = prepared && new SessionPreferences(store.rawDb).list(owner).get(record.id)?.autonomyAt
   // 在队列里等了很久才读到的来信，答案已经不一定还对得上，交给本人过目。积压从这条回复何时
   // 答得上算起：催办由时钟触发，不按积压算；等前件的回复从放行它的那次办结算起。
+  // 本机休眠后的第一次轮询会把几小时前的来信当成刚收到，按发出与收到里更早的一刻算。
+  const wrote = Date.parse(row.occurredAt)
+  const arrived = Math.min(prepared?.receivedAt ?? at, Number.isSafeInteger(wrote) ? wrote : at)
   const released = Number(prepared?.task?.releasedAt)
-  const answerableAt = Math.max(Number(prepared?.receivedAt), Number.isSafeInteger(released) ? released : 0)
+  const answerableAt = Math.max(arrived, Number.isSafeInteger(released) ? released : 0)
   const needsReview = !!prepared && (risk === undefined || risk === 'unsure' ||
     atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
     (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
