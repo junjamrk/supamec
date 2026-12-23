@@ -96,10 +96,9 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     const lane = { key: 'lane-1', client: { archiveAccess: 'private' }, scope: { owner, project: 'demo', connector: 'slack',
       sessionOwner: member, stream: dm, aliases: [], sensitivity: 'unknown', session: record.id, direct: true, timeZone: 'UTC' } }
     if (prepared?.followUp) store.context.services.readingLane = () => lane as never
-    // 催办和前件办结的那一条在阅读队列里都有行。`historyLane` 表示它是停机后补读到的。
-    if (prepared?.followUp || prepared?.releasedMs !== undefined) {
-      new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt,
-        !prepared.historyLane, true, 'direct')
+    // 催办的那一条在阅读队列里有行。前件办结是不是补读来的，由 taskPermit 判在票据上。
+    if (prepared?.followUp) {
+      new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt, true, true, 'direct')
     }
     if (prepared) await clock.advanceBy(prepared.queuedMs)
     route.confirmHead = confirmHead
@@ -114,7 +113,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
       replyText: reply, model: 'fixture-a', needsOwner: true, current: () => true, stillAllowed: () => true,
       replyRisk: prepared.replyRisk,
       ...(prepared.releasedMs !== undefined && { task: { scope: lane.key, version: 'fixture', item: 'item-1',
-        anchor: request.id, proof: 'proof-1', completion: row.id, releasedAt: now() - prepared.releasedMs } }),
+        anchor: request.id, proof: 'proof-1', completion: row.id, releasedAt: now() - prepared.releasedMs,
+        ...(prepared.historyLane && { recovered: true }) } }),
       ...(prepared.followUp && { followUp: { kind: 'time', scope: lane.key, version: 'fixture', event: row.id } }),
     } as never)
     assert.ok(key, '应已拟好草稿')
@@ -250,7 +250,7 @@ describe('overdue and backlogged automatic replies', () => {
     assert.deepEqual(late.sent, [], '恢复后才读到的办结不能自动回')
   })
 
-  it('caps a released reply at ask when the completion that released it was read from the history lane', async t => {
+  it('caps a released reply at ask when the completion that released it was recovered after downtime', async t => {
     const offline = conversation(t, '在的，你现在过来吧。')
     const recovered = await offline.arm({ queuedMs: 1000, replyRisk: 'clear', releasedMs: 1000, historyLane: true })
     assert.equal(offline.gate.getIntent(owner, recovered.key)?.autonomy, 'ask')

@@ -8,7 +8,6 @@ import { ambientRequest, type PerceptionJudge } from '../perception/judge.ts'
 import { outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import type { ModelPort } from '../ports.ts'
-import { ReadingWork } from '../reading/work.ts'
 import { collapseNoResponse } from '../proactivity/ambient-engagement.ts'
 import { hasAiAvatarMarker } from '../proactivity/anti-pingpong.ts'
 import { conversation, type Authority } from './authority.ts'
@@ -148,10 +147,8 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const arrived = Math.min(prepared?.receivedAt ?? at, Number.isSafeInteger(wrote) ? wrote : at)
   const released = Number(prepared?.task?.releasedAt)
   const answerableAt = Math.max(arrived, Number.isSafeInteger(released) ? released : 0)
-  // 拟稿只在实时通道里做。停机后补读到的办结，再新也只是补读，放行的后件照样交本人过目。
-  const release = completed && prepared?.task
-    ? new ReadingWork(store.rawDb).get({ scope: prepared.task.scope, version: prepared.task.version }, row.id) : undefined
-  const needsReview = !!prepared && (risk === undefined || risk === 'unsure' || (completed && release?.lane !== 'live') ||
+  // 拟稿只在实时通道里做。放行这条回复的办结若是补读到的（可能在别处会话里），照样交本人过目。
+  const needsReview = !!prepared && (risk === undefined || risk === 'unsure' || prepared.task?.recovered === true ||
     atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
     (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
   const resultSend = await gate.executeAutoSend({
