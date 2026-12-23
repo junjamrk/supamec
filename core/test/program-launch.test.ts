@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
@@ -8,16 +8,24 @@ import { programLaunch, spawnWithProtectedSettings } from '../runtime/programs/l
 
 const darwin = process.platform === 'darwin'
 
-function home(t: TestContext) {
+function home(t: TestContext, links = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'program-launch-')))
   t.after(() => { rmSync(root, { recursive: true, force: true }) })
   const owner = join(root, 'home')
   mkdirSync(owner)
-  for (const name of ['.claude', '.codex']) mkdirSync(join(owner, name))
-  writeFileSync(join(owner, '.claude.json'), '{"real":1}')
+  for (const name of ['.claude', '.codex']) {
+    if (links) {
+      mkdirSync(join(root, 'dotfiles', name), { recursive: true })
+      symlinkSync(join(root, 'dotfiles', name), join(owner, name))
+    } else mkdirSync(join(owner, name))
+  }
+  if (links) {
+    writeFileSync(join(root, 'dotfiles', 'claude.json'), '{"real":1}')
+    symlinkSync(join(root, 'dotfiles', 'claude.json'), join(owner, '.claude.json'))
+  } else writeFileSync(join(owner, '.claude.json'), '{"real":1}')
   writeFileSync(join(owner, '.claude', 'settings.json'), '{"real":1}')
   writeFileSync(join(owner, '.codex', 'auth.json'), '{"token":"owner-login"}')
-  return { owner }
+  return { root, owner }
 }
 
 async function sh(script: string, env: NodeJS.ProcessEnv) {
@@ -58,16 +66,30 @@ describe('程序启动保护', () => {
     assert.match(readFileSync(join(owner, '.codex', 'auth.json'), 'utf8'), /refreshed/u)
   })
 
-  it('其他程序不能改本人的 Claude Code 与 Codex 设置', { skip: !darwin }, async t => {
-    const { owner } = home(t)
-    for (const name of ['.claude/settings.json', '.codex/auth.json', '.claude.json']) {
-      const attempt = await sh('echo altered > "$HOME/' + name + '"', { HOME: owner, PATH: '/usr/bin:/bin' })
-      assert.equal(attempt.wrapped, true)
-      assert.notEqual(attempt.code, 0, name + ' 仍然可写')
-    }
-    assert.equal(readFileSync(join(owner, '.claude', 'settings.json'), 'utf8'), '{"real":1}')
-    assert.equal(readFileSync(join(owner, '.codex', 'auth.json'), 'utf8'), '{"token":"owner-login"}')
-    assert.equal(readFileSync(join(owner, '.claude.json'), 'utf8'), '{"real":1}')
+  for (const links of [false, true]) {
+    it(`其他程序不能改本人的 Claude Code 与 Codex 设置${links ? '（软链接）' : ''}`, { skip: !darwin }, async t => {
+      const { owner } = home(t, links)
+      const targets = ['.claude/settings.json', '.codex/auth.json', '.claude.json']
+      for (const name of targets) {
+        const attempt = await sh('echo altered > "$HOME/' + name + '"', { HOME: owner, PATH: '/usr/bin:/bin' })
+        assert.equal(attempt.wrapped, true)
+        assert.notEqual(attempt.code, 0, name + ' 仍然可写')
+      }
+      assert.equal(readFileSync(join(owner, '.claude', 'settings.json'), 'utf8'), '{"real":1}')
+      assert.equal(readFileSync(join(owner, '.codex', 'auth.json'), 'utf8'), '{"token":"owner-login"}')
+      assert.equal(readFileSync(join(owner, '.claude.json'), 'utf8'), '{"real":1}')
+    })
+  }
+
+  it('目录里被链接出去的设置文件同样不可写', { skip: !darwin }, async t => {
+    const { root, owner } = home(t)
+    mkdirSync(join(root, 'dotfiles'))
+    writeFileSync(join(root, 'dotfiles', 'settings.json'), '{"real":1}')
+    rmSync(join(owner, '.claude', 'settings.json'))
+    symlinkSync(join(root, 'dotfiles', 'settings.json'), join(owner, '.claude', 'settings.json'))
+    const attempt = await sh('echo altered > "$HOME/.claude/settings.json"', { HOME: owner, PATH: '/usr/bin:/bin' })
+    assert.notEqual(attempt.code, 0)
+    assert.equal(readFileSync(join(root, 'dotfiles', 'settings.json'), 'utf8'), '{"real":1}')
   })
 
   it('探测仍然在沙盒里启动', { skip: !darwin }, t => {
