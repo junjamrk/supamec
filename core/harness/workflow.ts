@@ -160,6 +160,7 @@ export class WorkflowExecutor {
       stepIndex: number,
       branchSessions?: Set<string>,
     ): Promise<unknown> => {
+      this.assertRequestAlive(input.signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow branch aborted due to sibling failure')
       }
@@ -220,6 +221,7 @@ export class WorkflowExecutor {
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
+      this.assertRequestAlive(input.signal)
       const handle = agentSpec.handle.trim()
       const resolvedPrompt = String(this.resolveTemplateValue(agentSpec.prompt, prevOutput, stepOutputsById))
       const latestSession = input.sessionId ? this.core.store.getSession(input.sessionId) : session
@@ -273,9 +275,14 @@ export class WorkflowExecutor {
         branchSessions?.add(targetSessionId)
       }
 
-      if (engine.waitForSessionIdle) {
-        await engine.waitForSessionIdle(targetSessionId, agentSpec.timeoutMs ?? 30_000)
+      const stepTimeoutMs = agentSpec.timeoutMs ?? 30_000
+      // The step result comes back inline, so hold back the child's wakeup instead of steering the caller.
+      if (input.sessionId && engine.waitForInlineResult) {
+        await this.raceRequestAbort(engine.waitForInlineResult(targetSessionId, stepTimeoutMs), input.signal)
+      } else if (engine.waitForSessionIdle) {
+        await this.raceRequestAbort(engine.waitForSessionIdle(targetSessionId, stepTimeoutMs), input.signal)
       }
+      this.assertRequestAlive(input.signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
@@ -297,6 +304,9 @@ export class WorkflowExecutor {
           `Workflow agent '${handle}' (${targetSessionId}) failed: ${afterSess.blockedReason ?? 'session_blocked'}`,
         )
       }
+
+      // Still this tick, so no coalescing timer can deliver the wakeup between the wait and the collect.
+      if (input.sessionId && afterSess) engine.collectInlineResult?.(input.sessionId, afterSess)
 
       const finishedOutput = getSessionFinishedOutput(this.core, targetSessionId)
       if (finishedOutput !== undefined) {
@@ -415,6 +425,24 @@ export class WorkflowExecutor {
       results,
       ...(agentHandles.size > 0 ? { handles: handlesOut } : {}),
     }
+  }
+
+  /** Nobody is listening any more, so the workflow stops instead of running the rest of the steps. */
+  private assertRequestAlive(signal: AbortSignal | undefined): void {
+    if (signal?.aborted) {
+      throw new HarnessPolicyError('invalid_state', 'I7', 'Workflow stopped because the caller aborted the request')
+    }
+  }
+
+  private async raceRequestAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<void> {
+    if (!signal) {
+      await work
+      return
+    }
+    await Promise.race([
+      work,
+      new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+    ])
   }
 
   private async evaluateStepGates(

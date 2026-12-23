@@ -13,8 +13,6 @@ export async function waitInline(ctx: ChiefToolContext, harness: HarnessFacade, 
 
 /** Marks the wakeup as delivered because this reply already carries the same result. */
 export function collectInline(ctx: ChiefToolContext, child: HarnessSession, waitMs: number) {
-  if (!waitMs || ctx.signal?.aborted || !ctx.sessionId || child.parentSessionId !== ctx.sessionId || child.state !== 'waiting' || !child.summary) return
-  const completed = ctx.harness?.listPendingWakeups(ctx.sessionId).findLast(item =>
-    item.kind === 'child_completed' && item.sourceSessionId === child.sessionId && item.payload.summary === child.summary?.slice(0, 300))
-  if (completed) ctx.harness?.store.markWakeupsDelivered([completed.id], ctx.clock.now().getTime())
+  if (!waitMs || ctx.signal?.aborted || !ctx.sessionId) return
+  ctx.harness?.mailbox.collectInlineResult(ctx.sessionId, child)
 }

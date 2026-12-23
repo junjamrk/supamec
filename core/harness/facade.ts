@@ -309,6 +309,14 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.runner.waitForSessionIdle(sessionId, timeoutMs)
   }
 
+  waitForInlineResult(sessionId: string, timeoutMs: number): Promise<void> {
+    return this.mailbox.waitForInlineResult(sessionId, timeoutMs)
+  }
+
+  collectInlineResult(parentSessionId: string, child: HarnessSession): boolean {
+    return this.mailbox.collectInlineResult(parentSessionId, child)
+  }
+
   isSessionActivelyExecuting(sessionId: string): boolean {
     return this.runner.isSessionActivelyExecuting(sessionId)
   }

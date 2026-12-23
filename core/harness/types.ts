@@ -212,6 +212,10 @@ export interface HarnessEngineLike {
   killSession(sessionId: string, opts?: { reason?: string; cascadeChildren?: boolean }): Promise<HarnessSession[]>
   canLaunchRuntime?(runtimeId?: string): boolean
   waitForSessionIdle?(sessionId: string, timeoutMs?: number): Promise<boolean>
+  /** Waits for a child while holding back its completion wakeup, so the caller can take it inline. */
+  waitForInlineResult?(sessionId: string, timeoutMs: number): Promise<void>
+  /** Consumes that wakeup once the caller's own reply carries the result. */
+  collectInlineResult?(parentSessionId: string, child: HarnessSession): boolean
   wait(input: WaitConditionInput): Promise<WaitResult>
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult>
   handoffToAgent(input: HandoffInput): Promise<HandoffResult>
@@ -552,6 +556,8 @@ export interface RunWorkflowInput {
   failFast?: boolean
   handles?: Readonly<Record<string, string>>
   steps: readonly WorkflowStepInput[]
+  /** Aborts with the caller's request, so a workflow nobody is waiting for stops. */
+  signal?: AbortSignal
 }
 
 export interface WorkflowStepOutcome {

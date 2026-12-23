@@ -366,6 +366,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         failFast: input.failFast,
         handles: input.handles,
         steps: input.steps,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
       })
       return {
         ok: true,

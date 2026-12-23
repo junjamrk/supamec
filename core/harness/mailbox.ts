@@ -125,6 +125,19 @@ export class MailboxRouter {
     }
   }
 
+  /**
+   * Marks a child's completion wakeup as delivered because the caller's own reply already carries
+   * that result. Returns false when nothing matched, so an abandoned result still wakes the caller.
+   */
+  collectInlineResult(parentSessionId: string, child: HarnessSession): boolean {
+    if (child.parentSessionId !== parentSessionId || child.state !== 'waiting' || !child.summary) return false
+    const preview = child.summary.slice(0, 300)
+    const completed = this.core.store.listPendingWakeups(parentSessionId).findLast(item =>
+      item.kind === 'child_completed' && item.sourceSessionId === child.sessionId && item.payload.summary === preview)
+    if (!completed) return false
+    return this.core.store.markWakeupsDelivered([completed.id], this.core.nowMs()) > 0
+  }
+
   /** Keeps a private source's own words out of a notice its target may not read. */
   private visiblePayload(target: HarnessSession, item: WakeupQueueItem): Record<string, unknown> {
     const source = item.sourceSessionId ? this.core.store.getSession(item.sourceSessionId) : null
