@@ -24,7 +24,7 @@ function latest(store: Store, owner: string, session: string) {
 }
 
 /** 发出的提醒不能再催自己。只有手写并经来源回读的那一条，才可用作本人问句。 */
-function writtenByOwner(store: Store, owner: string, session: string, event: Ref, text: string) {
+export function writtenByOwner(store: Store, owner: string, session: string, event: Ref, text: string) {
   const record = store.rawDb.prepare(`SELECT idempotency_key FROM personal_outbound_intents
     WHERE owner=? AND project=? AND state='confirmed' AND data->>'receipt'=?`).get(owner, 'session/' + session, event)
   const intent = record && store.outbound.getIntent(owner, String(record.idempotency_key))

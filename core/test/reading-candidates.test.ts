@@ -70,7 +70,8 @@ function harness(labelsFor: (text: string) => Labels) {
 }
 
 async function conversation(labelsFor: (text: string) => Labels,
-  run: (ctx: { send: (text: string, live?: boolean, own?: boolean) => Promise<void>
+  run: (ctx: { send: (text: string, live?: boolean, own?: boolean,
+      before?: (event: Ref, at: number) => void) => Promise<void>
     store: import('../storage/store.ts').Store; judged: Judge[] }) => Promise<void>) {
   const { Store } = await import('../storage/store.ts')
   const dir = mkdtempSync(join(tmpdir(), 'reading-candidates-'))
@@ -85,12 +86,13 @@ async function conversation(labelsFor: (text: string) => Labels,
     worker.registered('feishu-cli', me, dm, version)
     worker.start()
     let seq = 0
-    const send = async (text: string, live = true, own = false) => {
+    const send = async (text: string, live = true, own = false, before?: (event: Ref, at: number) => void) => {
       seq += 1
       const at = clock.now().toISOString()
       const row: Change = { id: msg('m' + seq), kind: 'message.created', stream: dm, author: own ? me : peer,
         authorKind: 'human', isSelf: own, occurredAt: at,
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] } }
+      before?.(row.id, clock.now().getTime())
       store.ingest('feishu-cli', row, dm, live, at, me)
       worker.ingest('feishu-cli', me, row, clock.now().getTime(), version, live)
       await clock.advanceBy(130_000)
@@ -105,6 +107,7 @@ async function conversation(labelsFor: (text: string) => Labels,
 
 const promise: Labels = { commitment: true, urgency: 'normal', same_matter: 'none', progress: 'unrelated', relation: 'none' }
 const done: Labels = { urgency: 'normal', same_matter: 'A', progress: 'done', relation: 'none' }
+const request: Labels = { needs_owner: true, urgency: 'normal', same_matter: 'none', progress: 'unrelated', relation: 'none' }
 
 describe('停机后恢复的消息', () => {
   it('能关闭事项，并且提出了办完与否的问题', async () => {
@@ -145,6 +148,43 @@ describe('三件以上未了结', () => {
       assert.equal(closed.length, 1)
       const contract = store.chats.signals(key.scope, version).find(row => row.signal.summary.startsWith('合同我'))
       assert.equal(closed[0]?.signal.item, contract?.signal.item)
+    })
+  })
+})
+
+/** 本人在产品里亲手发出、并经来源回读确认的那一条。 */
+function ownerSend(store: import('../storage/store.ts').Store, event: Ref, text: string, at: number) {
+  const key = 'intent-' + event
+  const draft = store.outbound.saveDraftIntent({
+    owner, idempotencyKey: key, project: 'session/' + scope.session, draftRevision: 1,
+    sourceRef: JSON.stringify(['session', scope.session, 'request-1']),
+    target: dm, targetKind: 'dm', op: { kind: 'send', text },
+    knowledgeRevisions: [], audience: [peer], grantVersion: version, provenance: [],
+    redLines: [], audienceWarnings: [],
+    sourceReply: { head: 'head-1' },
+  }, at)
+  store.outbound.markApproved(owner, key, { draftRevision: draft.draftRevision,
+    knowledgeRevisions: draft.knowledgeRevisions, audience: draft.audience, grantVersion: draft.grantVersion }, at)
+  store.outbound.markSubmitted(owner, key, at)
+  store.outbound.markOutcome(owner, key, { state: 'confirmed', receipt: event,
+    evidence: { kind: 'read_back', version: version, reference: event } }, at)
+}
+
+describe('本人在产品里发出的回复', () => {
+  it('和在聊天软件里打的同一句话一样能关单', async () => {
+    await conversation(text => text.includes('发你了') ? done : request, async ({ send, store, judged }) => {
+      await send('请把灰鲸清单发给我')
+      const key = { scope: laneKey(scope), version }
+      assert.deepEqual(store.chats.signals(key.scope, version).map(row => row.signal.kind), ['request'])
+      judged.length = 0
+      await send('灰鲸清单发你了', true, true, (event, at) => {
+        store.echoRegistry.record({ owner, messageId: event, stream: dm, text: '灰鲸清单发你了',
+          sourceIntentId: 'intent-' + event, sendChannel: 'session', createdAt: at })
+        ownerSend(store, event, '灰鲸清单发你了', at)
+      })
+      assert.ok(judged.length, '本人自己发出的那条也要判进度')
+      assert.deepEqual(store.chats.signals(key.scope, version).map(row => row.signal.kind),
+        ['request', 'resolution'])
     })
   })
 })

@@ -41,7 +41,7 @@ const finished = /已(?:经)?(?:发(?!起)|交|传|寄|提交|审|签|确认|合
 const reported = /\b(?:done|sent|delivered|uploaded|completed|finished|fixed|resolved|approved|submitted|signed|shipped)\b/iu
 
 // 即使模型标成办完，进度、预计时间和转述也不能解除后件的等待。
-function completed(raw: string) {
+export function completed(raw: string) {
   const text = raw.normalize('NFKC')
   const action = delivery.exec(text) ?? finished.exec(text) ?? reported.exec(text)
   if (!action) return false
