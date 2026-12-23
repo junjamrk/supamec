@@ -19,15 +19,20 @@ async function main(){
     assert.deepEqual(readdirSync(bin),['git'])
     seed(core,'pi')
     const [a,b]=await Promise.all([call(),call()])
+    const main=join(folder,'bin/pi'),adapter=join(folder,'bin/pi-acp')
     for(const result of [a,b]){
       const pi=find(result)
       console.log('安装结果',pi)
       assert.equal(pi.state,'signed_out')
       assert.equal(pi.version,'1.11.0')
-      assert(!JSON.stringify(result).includes(stateDir))
+      // Q88/Q90：装进产品目录的程序不在 PATH 上，登录命令要能直接粘进终端，所以只有这一个字段
+      // 带状态目录，而且按整条命令逐字核对。其余字段照旧不得出现状态目录。
+      assert.deepEqual(pi.action,{kind:'login',command:"'"+main+"'"})
+      const other=JSON.parse(JSON.stringify(result))
+      for(const row of other.programs)delete row.action?.command
+      assert(!JSON.stringify(other).includes(stateDir))
       assert(!pi.canRead)
     }
-    const main=join(folder,'bin/pi'),adapter=join(folder,'bin/pi-acp')
     assert.equal(lstatSync(folder).mode&0o777,0o700)
     for(const path of [main,adapter]){
       const stat=lstatSync(path)
