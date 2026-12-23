@@ -1,9 +1,15 @@
 import {
+  canReadSessionText,
+  delegationActor,
+  refuseDispatch,
+  refuseTextDelivery,
+} from './delegation-guard.ts'
+import {
   configureSessionFinishContract,
   getSessionFinishedOutput,
   isSessionBlockedByUnmetFinishContract,
 } from './finish-contract.ts'
-import type { HarnessRun, HarnessSession, SpawnSource } from './schema.ts'
+import { WITHHELD_RESULT, type HarnessRun, type HarnessSession, type SpawnSource } from './schema.ts'
 import {
   FORBIDDEN_SHELL_TOOLS,
   HarnessPolicyError,
@@ -233,6 +239,26 @@ export class WorkflowExecutor {
       let reusedSession = false
 
       if (existingSess && existingSess.runId === run.runId && existingSess.state !== 'stopped') {
+        // A reused handle resumes a session the caller named, so it faces the same two checks as a steer.
+        const caller = delegationActor(latestSession)
+        const refusedDispatch = refuseDispatch(this.core.store, run.owner, caller, {
+          action: `Workflow agent step '${handle}'`, target: existingSess,
+        })
+        if (refusedDispatch) {
+          throw new HarnessPolicyError('privilege_escalation', 'I4', refusedDispatch.reason)
+        }
+        const refusedText = refuseTextDelivery(this.core.store, caller, existingSess)
+        if (refusedText) {
+          this.core.emitAndRecordEvent({
+            runId: run.runId,
+            sessionId: input.sessionId ?? null,
+            kind: 'security.loophole2_blocked',
+            taintTags: caller.taintTags,
+            payload: { stepIndex, handle, targetSessionId: existingSess.sessionId, reason: refusedText.reason },
+            nowMs: this.core.nowMs(),
+          })
+          throw new HarnessPolicyError('taint_violation', 'I3', refusedText.reason, 'L2')
+        }
         targetSessionId = existingSess.sessionId
         reusedSession = true
         branchSessions?.add(targetSessionId)
@@ -308,6 +334,14 @@ export class WorkflowExecutor {
       // Still this tick, so no coalescing timer can deliver the wakeup between the wait and the collect.
       if (input.sessionId && afterSess) engine.collectInlineResult?.(input.sessionId, afterSess)
 
+      // The step result is this session's own words, so the caller only gets them if it may read them.
+      if (afterSess && !canReadSessionText(delegationActor(latestSession), afterSess)) {
+        return {
+          output: { withheld: WITHHELD_RESULT, sessionId: targetSessionId },
+          sessionId: targetSessionId,
+          reusedSession,
+        }
+      }
       const finishedOutput = getSessionFinishedOutput(this.core, targetSessionId)
       if (finishedOutput !== undefined) {
         return { output: finishedOutput, sessionId: targetSessionId, reusedSession }

@@ -17,6 +17,7 @@ import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMod
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
 import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
+import { delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
 import { canDelegate } from '../../sessions/dispatch.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
 import {
@@ -442,6 +443,18 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
           !deps.harness.resolveSessionAllowedTools(caller, ['spawn']).has('spawn')) {
         throw new ApiError(403, 'Foreground session with spawn permission required')
       }
+      // The same roster rule the MCP delegation tools apply, so the HTTP route is not a way around it.
+      const refusal = refuseDispatch(deps.harness.store, owner, delegationActor(caller), {
+        action: 'spawn',
+        specId: parsed.data.spec_id ?? parsed.data.specId,
+        bindingOverrides: {
+          runtimeId: parsed.data.runtime_id ?? parsed.data.runtimeId,
+          model: parsed.data.model,
+          cwd: parsed.data.cwd,
+          sandboxTier: parsed.data.sandbox_tier ?? parsed.data.sandboxTier,
+        },
+      })
+      if (refusal) throw new ApiError(403, refusal.reason)
     }
     const spawned = await deps.harness.spawn({
       runId: run.runId,

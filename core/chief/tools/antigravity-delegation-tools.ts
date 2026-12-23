@@ -1,12 +1,12 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import {
-  canSessionReadTaint,
-  isExternalCliRuntime,
-  isSensitivityPermitted,
-  maxSensitivityLevel,
-  sensitivityFromTaintTags,
-  sessionSensitivityTags,
+  canReadSessionText,
+  delegationActor,
+  refuseTextDelivery,
+  type DelegationActor,
+} from '../../harness/delegation-guard.ts'
+import {
   WITHHELD_RESULT,
   type HarnessSession,
 } from '../../harness/schema.ts'
@@ -15,10 +15,19 @@ import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
 
+/** The caller behind this tool call: its bound session plus this turn's taint. */
+function callerOf(ctx: ChiefToolContext): DelegationActor {
+  const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
+  const extra = [
+    ...turnTaint.taintTags,
+    ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : []),
+  ]
+  return delegationActor(ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null, extra)
+}
+
 /** Whether the calling session may read this helper's own result. */
 function canReadResult(ctx: ChiefToolContext, child: HarnessSession): boolean {
-  const reader = ctx.sessionId ? ctx.harness?.store.getSession(ctx.sessionId) : null
-  return !reader || canSessionReadTaint(reader, sessionSensitivityTags(child))
+  return canReadSessionText(callerOf(ctx), child)
 }
 
 function resolveOrStartChiefRun(
@@ -245,43 +254,17 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         return { ok: false, error: `Subagent session '${targetSessionId}' is permanently stopped; invoke a new subagent instead` }
       }
 
-      const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
-      const mergedTags = [
-        ...targetSession.taintTags,
-        ...turnTaint.taintTags,
-        ...(turnTaint.maxSensitivity === 'l4'
-          ? ['l4']
-          : turnTaint.maxSensitivity === 'unknown'
-            ? ['unknown']
-            : []),
-      ]
-      const targetSens: SensitivityLevel =
-        targetSession.maxSensitivity === 'l4'
-          ? 'l4'
-          : targetSession.maxSensitivity === 'unknown'
-            ? 'unknown'
-            : 'normal'
-      const effectiveSens = maxSensitivityLevel(
-        turnTaint.maxSensitivity,
-        maxSensitivityLevel(targetSens, sensitivityFromTaintTags(mergedTags, 'normal')),
-      )
-      if (
-        (effectiveSens === 'l4' && isExternalCliRuntime(targetSession.runtimeId)) ||
-        !isSensitivityPermitted(effectiveSens, targetSession.providerCeiling)
-      ) {
-        return {
-          ok: false,
-          blocked: true,
-          invariant: 'I3',
-          loophole: 'L2',
-          reason: `Taint ceiling violation: cannot deliver '${effectiveSens}' message to subagent '${targetSessionId}' (runtime '${targetSession.runtimeId}', ceiling '${targetSession.providerCeiling}')`,
-        }
+      const caller = callerOf(ctx)
+      // The target's own taint travels with the message, so judge the pair the way every route does.
+      const sender: DelegationActor = {
+        session: caller.session,
+        taintTags: [...caller.taintTags, ...targetSession.taintTags],
       }
-
-      const nowMs = ctx.clock.now().getTime()
-      if (mergedTags.length > targetSession.taintTags.length) {
-        harness.store.addSessionTaint(targetSessionId, mergedTags, nowMs)
+      const refused = refuseTextDelivery(harness.store, sender, targetSession)
+      if (refused) {
+        return { ok: false, blocked: true, invariant: 'I3', loophole: 'L2', reason: refused.reason }
       }
+      const mergedTags = [...targetSession.taintTags, ...caller.taintTags]
 
       const sessions = harness.store.listSessions({ runId: run.runId })
       const senderId =

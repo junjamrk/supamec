@@ -1,10 +1,10 @@
+import { canReadSessionText, delegationActor } from './delegation-guard.ts'
 import {
   canSessionReadTaint,
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
   mergeTaintTags,
   sensitivityFromTaintTags,
-  sessionSensitivityTags,
   WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
@@ -141,7 +141,7 @@ export class MailboxRouter {
   /** Keeps a private source's own words out of a notice its target may not read. */
   private visiblePayload(target: HarnessSession, item: WakeupQueueItem): Record<string, unknown> {
     const source = item.sourceSessionId ? this.core.store.getSession(item.sourceSessionId) : null
-    if (!source || canSessionReadTaint(target, sessionSensitivityTags(source))) return item.payload
+    if (!source || canReadSessionText(delegationActor(target), source)) return item.payload
     const { summary: _summary, preview: _preview, ...rest } = item.payload
     return { ...rest, withheld: WITHHELD_RESULT }
   }

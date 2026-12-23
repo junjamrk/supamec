@@ -17,14 +17,9 @@ import type {
   ToolSourceTag,
 } from '../../tools/registry.ts'
 import type { HarnessLoopTool, ToolReplayPolicy } from '../agent-loop.ts'
+import { delegationActor, refuseDispatch, refuseTextDelivery } from '../delegation-guard.ts'
 import { HarnessPolicyError, type HarnessEngine, type RegisteredEngineTool } from '../engine.ts'
-import {
-  isExternalCliRuntime,
-  isSensitivityPermitted,
-  sensitivityFromTaintTags,
-  type HarnessSession,
-  type SpawnSource,
-} from '../schema.ts'
+import type { HarnessSession, SpawnSource } from '../schema.ts'
 
 export interface HarnessToolContext {
   readonly runId: string
@@ -145,22 +140,6 @@ export function requireBoundSessionId(ctx: HarnessToolContext, toolName: string)
   return ctx.sessionId
 }
 
-export function isSameOrDescendantSession(
-  engine: HarnessEngine,
-  ancestorId: string,
-  target: HarnessSession,
-): boolean {
-  let cursor: HarnessSession | null = target
-  const visited = new Set<string>()
-  while (cursor) {
-    if (cursor.sessionId === ancestorId) return true
-    if (visited.has(cursor.sessionId) || !cursor.parentSessionId) return false
-    visited.add(cursor.sessionId)
-    cursor = engine.store.getSession(cursor.parentSessionId)
-  }
-  return false
-}
-
 export function assertControlAuthorization(
   engine: HarnessEngine,
   ctx: HarnessToolContext,
@@ -186,12 +165,9 @@ export function assertControlAuthorization(
   if (!caller || caller.runId !== ctx.runId) {
     throw new HarnessPolicyError('not_found', 'I4', `Caller session not found in run: ${callerId}`)
   }
-  if (!isSameOrDescendantSession(engine, callerId, target)) {
-    throw new HarnessPolicyError(
-      'privilege_escalation',
-      'I4',
-      `${toolName} blocked: session '${callerId}' can only control itself or its descendant sessions`,
-    )
+  const refusal = refuseDispatch(engine.store, ctx.owner, delegationActor(caller), { action: toolName, target })
+  if (refusal) {
+    throw new HarnessPolicyError('privilege_escalation', 'I4', refusal.reason)
   }
   return { target, caller }
 }
@@ -201,28 +177,8 @@ export function enforceSteerTaintPolicy(
   caller: HarnessSession | null,
   target: HarnessSession,
 ): void {
-  if (!caller) return
-  const callerSens = sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity)
-  if (callerSens === 'l4' && isExternalCliRuntime(target.runtimeId)) {
-    throw new HarnessPolicyError(
-      'taint_violation',
-      'I3',
-      `Loophole 2 blocked: L4-tainted session '${caller.sessionId}' cannot steer external CLI session '${target.sessionId}'`,
-      'L2',
-    )
-  }
-  if (!isSensitivityPermitted(callerSens, target.providerCeiling)) {
-    throw new HarnessPolicyError(
-      'taint_violation',
-      'I3',
-      `Loophole 2 blocked: caller sensitivity '${callerSens}' exceeds target ceiling '${target.providerCeiling}'`,
-      'L2',
-    )
-  }
-  if (caller.taintTags.length > 0 || callerSens !== 'normal') {
-    engine.store.addSessionTaint(
-      target.sessionId,
-      [...caller.taintTags, ...(callerSens === 'l4' ? ['l4'] : callerSens === 'unknown' ? ['unknown'] : [])],
-    )
+  const refusal = refuseTextDelivery(engine.store, delegationActor(caller), target)
+  if (refusal) {
+    throw new HarnessPolicyError('taint_violation', 'I3', refusal.reason, 'L2')
   }
 }

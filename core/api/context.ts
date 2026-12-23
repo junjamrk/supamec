@@ -1,4 +1,6 @@
 import { immutableSet } from '../sdk/collections.ts'
+import { delegationActor, type DelegationActor } from '../harness/delegation-guard.ts'
+import type { HarnessSession } from '../harness/schema.ts'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -451,6 +453,15 @@ export const OWNED_RESOURCES = immutableSet([
   'setup',
   'remote',
 ])
+
+/** Who a request acts as for the delegation checks: the session its token names, or the owner. */
+export function requestActor(
+  deps: { harness?: { store: { getSession(id: string): HarnessSession | null } } },
+  auth: RequestAuthResult,
+): DelegationActor {
+  const id = auth.isOwnerToken ? undefined : auth.sessionClaims?.sessionId
+  return delegationActor(id ? deps.harness?.store.getSession(id) : null)
+}
 
 export function hasSessionToolPermission(auth: RequestAuthResult, requiredAny: readonly string[]): boolean {
   if (auth.isOwnerToken) return true

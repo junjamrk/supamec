@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { McpShapeTool } from '../../chief/tools.ts'
-import { hasHelperBinding, isHelperSpec } from '../../harness/helper-spec.ts'
+import { delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
 import type { CoreMcpServerOptions } from './core-server.ts'
 
 export function rosterTool(tool: McpShapeTool): McpShapeTool {
@@ -19,9 +19,7 @@ export function rosterTool(tool: McpShapeTool): McpShapeTool {
   }
 }
 
-const DELEGATION_TOOLS = ['invoke_subagent', 'harness_spawn', 'send_message', 'spawn', 'run_workflow']
-/** Fields that would pick a runtime, model or workspace the roster spec did not grant. */
-const BINDING_OVERRIDES = ['runtimeId', 'model', 'cwd', 'sandboxTier', 'providerCeiling']
+export const DELEGATION_TOOLS = ['invoke_subagent', 'harness_spawn', 'send_message', 'spawn', 'run_workflow']
 
 export function checkDelegate(options: CoreMcpServerOptions, name: string, args: Record<string, unknown>): void {
   const { binding, owner, harness } = options
@@ -29,29 +27,33 @@ export function checkDelegate(options: CoreMcpServerOptions, name: string, args:
   if (!DELEGATION_TOOLS.includes(name)) return
   const parent = harness.store.getSession(binding.sessionId)
   if (!parent || parent.runId !== binding.runId) throw new Error('Foreground session required')
-  const assertRosterSpec = (specId: unknown): void => {
-    const spec = typeof specId === 'string' && harness.store.getAgentSpec(specId)
-    if (!spec || spec.owner !== owner || !spec.enabled || spec.specId === parent.agentSpecId ||
-        !isHelperSpec(spec) || !hasHelperBinding(spec)) throw new Error('Choose another enabled assistant from list_agent_specs')
-  }
-  const assertNoBindingOverride = (target: Record<string, unknown>): void => {
-    if (BINDING_OVERRIDES.some(key => target[key] !== undefined)) {
-      throw new Error('Use a roster specId in the current session without overriding its binding')
-    }
+  const caller = delegationActor(parent)
+  const assertRosterSpec = (specId: unknown, overrides?: Record<string, unknown>): void => {
+    const refusal = refuseDispatch(harness.store, owner, caller, {
+      action: name, specId, ...(overrides ? { bindingOverrides: overrides } : {}),
+    })
+    if (refusal) throw new Error(refusal.reason)
   }
   if (name === 'run_workflow') {
     for (const step of Array.isArray(args.steps) ? args.steps : []) {
-      const agent = step && typeof step === 'object' ? (step as Record<string, unknown>).agent : null
-      if (!agent || typeof agent !== 'object') continue
-      assertNoBindingOverride(agent as Record<string, unknown>)
-      assertRosterSpec((agent as Record<string, unknown>).agentSpecId)
+      if (!step || typeof step !== 'object') continue
+      const { agent, tool, args: stepArgs } = step as Record<string, unknown>
+      if (agent && typeof agent === 'object') {
+        const spec = agent as Record<string, unknown>
+        assertRosterSpec(spec.agentSpecId, spec)
+        continue
+      }
+      // A tool step is that tool called by this same caller, so it faces the same check.
+      if (typeof tool === 'string' && DELEGATION_TOOLS.includes(tool)) {
+        checkDelegate(options, tool, (stepArgs && typeof stepArgs === 'object' ? stepArgs : {}) as Record<string, unknown>)
+      }
     }
     if (args.runId && args.runId !== parent.runId) {
       throw new Error('Use a roster specId in the current session without overriding its binding')
     }
     return
   }
-  if (name === 'spawn') assertNoBindingOverride(args)
+  if (name === 'spawn') assertRosterSpec(args.agentSpecId ?? args.specId, args)
   let id = args.specId ?? args.agentSpecId
   if (name === 'send_message') {
     const to = args.recipient ?? args.sessionId
