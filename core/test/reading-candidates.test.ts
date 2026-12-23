@@ -131,3 +131,20 @@ describe('停机后恢复的消息', () => {
       })
   })
 })
+
+describe('三件以上未了结', () => {
+  it('说清楚事由时，较早的那件也能被认出并关闭', async () => {
+    await conversation(text => text.includes('已经发你了') ? done : promise, async ({ send, store, judged }) => {
+      for (const subject of ['合同', '发票', '行程单']) await send(subject + '我待会发你')
+      const key = { scope: laneKey(scope), version }
+      assert.equal(store.chats.signals(key.scope, version).length, 3)
+      judged.length = 0
+      await send('合同已经发你了')
+      assert.ok(judged.some(row => row.candidates.some(title => title?.includes('合同'))), JSON.stringify(judged))
+      const closed = store.chats.signals(key.scope, version).filter(row => row.signal.kind === 'resolution')
+      assert.equal(closed.length, 1)
+      const contract = store.chats.signals(key.scope, version).find(row => row.signal.summary.startsWith('合同我'))
+      assert.equal(closed[0]?.signal.item, contract?.signal.item)
+    })
+  })
+})

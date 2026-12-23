@@ -13,19 +13,22 @@ export const progressQuestion: Question = {
   },
 }
 
+/** 消息里是否出现了能指向这件事的词。也用来排候选事项的先后。 */
+export function namesSubject(text: string, conclusion: string) {
+  const stripped = text.toLowerCase().replace(/已经|发给?你了?|我会|今天|明天|后天|刚刚|完成|处理|给你|请你|收到|下午|上午|晚上/gu, ' ')
+  const label = conclusion.toLowerCase()
+  return [...stripped.matchAll(/[\p{Script=Han}]{2,}|[a-z0-9][-a-z0-9]{2,}/gu)].some(([word]) => {
+    if (!/\p{Script=Han}/u.test(word)) return label.includes(word)
+    for (let j=1; j<word.length; j++) if (label.includes(word.slice(j-1,j+1))) return true
+    return false
+  })
+}
+
 // 多个候选不能按最近一个猜。引用可指向具体原文，否则只认能区分事项的文字。
 function namesOnly(line: ChatLine, target: ChatItem, choices: ChatItem[]) {
   if (line.replyTo) return line.replyTo === target.anchor
   if (choices.length === 1) return true
-  const text = line.text.toLowerCase().replace(/已经|发给?你了?|我会|今天|明天|后天|刚刚|完成|处理|给你|请你|收到|下午|上午|晚上/gu, ' ')
-  const matched = choices.filter(i => {
-    const label = i.data.conclusion.toLowerCase()
-    return [...text.matchAll(/[\p{Script=Han}]{2,}|[a-z0-9][-a-z0-9]{2,}/gu)].some(([word]) => {
-      if (!/\p{Script=Han}/u.test(word)) return label.includes(word)
-      for (let j=1; j<word.length; j++) if (label.includes(word.slice(j-1,j+1))) return true
-      return false
-    })
-  })
+  const matched = choices.filter(i => namesSubject(line.text, i.data.conclusion))
   return matched.length === 1 && matched[0] === target
 }
 

@@ -1,6 +1,6 @@
 import { cancelBlocked, resumeTasks, taskPermit } from '../reading/task-gate.ts'
 import { saveRelation } from '../reading/task-relations.ts'
-import { progressAction } from '../reading/progress.ts'
+import { namesSubject, progressAction } from '../reading/progress.ts'
 import { dueFollowUps, followUpActive } from '../reading/follow-up.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { attributed, DecisionParts, type Adoption } from '../reading/decision-parts.ts'
@@ -182,8 +182,11 @@ export function createBatchReader(input: {
         titles.push(other.title)
       }
       const parent = message.replyTo && all.get(message.replyTo)
+      // 只给两个候选。说清楚事由的那件排在最近的前面，否则较早的事永远选不到。
+      const named = (item: ChatItem) => Number(namesSubject(message.text, item.data.conclusion))
       const eligible = open.filter(i => i.data.pendingSince <= message.at)
-        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo) || b.data.pendingSince.localeCompare(a.data.pendingSince))
+        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo)
+          || named(b) - named(a) || b.data.pendingSince.localeCompare(a.data.pendingSince))
       for (const item of eligible) {
         if (candidates.length === 2) break
         if (!select(local(item.anchor, item.peer))) continue
