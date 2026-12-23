@@ -782,7 +782,8 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     nowMs: () => nowMs,
   })
 
-  // Before 7-day calibration >=80% unlocks -> non-P0 interrupts stay digest-only (calibrationPending=true)
+  // Q81 去掉了打扰闸门的评分锁：全新安装、一条评价都没有，紧急的事项也照样打断。
+  // 这一条不写台账，免得占用下面要核对的当日打断名额。
   const preCal = attention.evaluate({
     owner,
     senderId: peer,
@@ -793,13 +794,15 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     ref: 'm_precal',
     title: 'VIP 请求审批',
     now: nowMs,
-  })
+  }, { recordLedger: false })
   assert.equal(preCal.vipWeight, 2.5)
   assert.equal(preCal.score, 15) // 2.5 * 3 * 2 * 1
   assert.equal(preCal.rawChannel, 'interrupt')
-  assert.equal(preCal.calibrationPending, true)
-  assert.equal(preCal.channel, 'digest')
-  assert.ok(preCal.coalescedDigestId)
+  assert.equal(attention.getCalibrationStatus(owner, nowMs).totalSamples, 0)
+  assert.equal(preCal.calibrationPending, false)
+  assert.equal(preCal.channel, 'interrupt')
+  assert.equal(preCal.coalescedDigestId, undefined)
+  assert.deepEqual(preCal.suppressedBy, [])
 
   // Seed 9 positive + 1 negative = 90% (>=80%) across 10 calibration samples -> unlocks!
   for (let i = 0; i < 9; i += 1) {
@@ -884,9 +887,11 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   })
   assert.equal(p0Breakthrough.channel, 'interrupt')
 
-  // Coalesced items are preserved in CoalescedDigestSummary (never silently dropped)
+  // Coalesced items are preserved in CoalescedDigestSummary (never silently dropped). Q81 removed the
+  // rating lock, so the fresh-install VIP item above is no longer one of them.
   const coalesced = attention.getCoalescedDigestSummary(owner)
-  assert.ok(coalesced.totalCount >= 3)
+  assert.equal(coalesced.totalCount, 2)
+  assert.deepEqual(coalesced.entries.map(entry => entry.ref).sort(), ['m_mtg', 'm_q_8'])
 
   // Deferred Agency: Level 4 dispatches read-only helper and keeps <=1 active card per conversation, autoSent=false
   const coordinator = new DeferredAgencyCoordinator(store)
@@ -1115,3 +1120,4 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   ])
   assert.ok(proactiveTurnAnswer.includes('已收到后台子任务汇报'))
 })
+
