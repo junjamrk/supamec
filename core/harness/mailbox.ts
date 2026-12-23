@@ -30,10 +30,12 @@ export class MailboxRouter {
   private readonly core: HarnessCoreState
   private readonly coalesceTimers = new Map<string, NodeJS.Timeout>()
   private readonly deliveries = new Map<string, Promise<number>>()
-  /** Sessions whose wakeups a synchronous caller is collecting; refcounted per hold. */
-  private readonly heldSources = new Map<string, number>()
-  /** Sessions whose current turn the caller has already been told about, so its late news is stale. */
-  private readonly answeredSources = new Set<string>()
+  /** Children a synchronous caller is waiting for right now; refcounted. */
+  private readonly inlineWaiters = new Map<string, number>()
+  /** Workflow steps. Their news never steers a caller mid-turn; it goes out once that turn is over. */
+  private readonly workflowSteps = new Set<string>()
+  /** Callers with a workflow still open; refcounted, because workflows nest. */
+  private readonly openWorkflows = new Map<string, number>()
   private runner?: MailboxRunnerBridge
   private spawner?: MailboxSpawnerBridge
 
@@ -118,50 +120,27 @@ export class MailboxRouter {
   }
 
   async waitForInlineResult(childId: string, timeoutMs: number): Promise<void> {
-    this.holdSourceWakeups(childId)
+    this.inlineWaiters.set(childId, (this.inlineWaiters.get(childId) ?? 0) + 1)
     try {
       await this.runner?.waitForSessionIdle?.(childId, timeoutMs)
     } finally {
-      this.releaseSourceWakeups(childId, null, false)
+      const remaining = (this.inlineWaiters.get(childId) ?? 1) - 1
+      if (remaining) this.inlineWaiters.set(childId, remaining)
+      else this.inlineWaiters.delete(childId)
     }
   }
 
-  /**
-   * Holds back every wakeup this session raises, so a step of a running workflow cannot steer the
-   * caller that is waiting for the workflow's own answer.
-   */
-  holdSourceWakeups(sessionId: string): void {
-    this.heldSources.set(sessionId, (this.heldSources.get(sessionId) ?? 0) + 1)
+  markWorkflowStep(sessionId: string): void {
+    this.workflowSteps.add(sessionId)
   }
 
-  /**
-   * Ends one hold. With `collected`, whatever is still queued for `targetSessionId` from this
-   * session was already in the caller's own reply, so it counts as delivered; otherwise it goes out
-   * once, now that nobody is waiting for it.
-   */
-  releaseSourceWakeups(sessionId: string, targetSessionId: string | null, collected: boolean): void {
-    const remaining = (this.heldSources.get(sessionId) ?? 1) - 1
-    if (remaining > 0) {
-      this.heldSources.set(sessionId, remaining)
-      return
+  openWorkflow(callerId: string): () => void {
+    this.openWorkflows.set(callerId, (this.openWorkflows.get(callerId) ?? 0) + 1)
+    return () => {
+      const remaining = (this.openWorkflows.get(callerId) ?? 1) - 1
+      if (remaining) this.openWorkflows.set(callerId, remaining)
+      else this.openWorkflows.delete(callerId)
     }
-    this.heldSources.delete(sessionId)
-    if (!targetSessionId) return
-    if (collected) {
-      const stale = this.core.store.listPendingWakeups(targetSessionId)
-        .filter(item => item.sourceSessionId === sessionId)
-        .map(item => item.id)
-      if (stale.length) this.core.store.markWakeupsDelivered(stale, this.core.nowMs())
-      // The caller was told how this turn ended, so what the session says about it later is stale too.
-      if (this.isStillWorking(sessionId)) this.answeredSources.add(sessionId)
-      return
-    }
-    this.scheduleFlush(targetSessionId)
-  }
-
-  private isStillWorking(sessionId: string): boolean {
-    if (this.core.executions.has(sessionId)) return true
-    return this.core.store.getSession(sessionId)?.state === 'running'
   }
 
   /**
@@ -186,31 +165,20 @@ export class MailboxRouter {
   }
 
   private async deliver(tid: string): Promise<number> {
+    const midTurn = this.openWorkflows.has(tid) || this.core.store.getSession(tid)?.state === 'running'
     // A child records its result before the execution unwinds. Let a synchronous caller take it first.
     const rawItems = this.core.store.claimWakeupBatch(tid, item => {
-      if (!item.sourceSessionId || !this.heldSources.has(item.sourceSessionId)) return true
+      const source = item.sourceSessionId
+      if (!source || !(this.inlineWaiters.has(source) || (midTurn && this.workflowSteps.has(source)))) return true
       this.schedule(tid)
       return false
     })
     if (!rawItems.length) return 0
     const now = this.core.nowMs()
-    const answered = rawItems.filter(item => item.sourceSessionId && this.answeredSources.has(item.sourceSessionId))
-    if (answered.length) {
-      this.core.store.markWakeupsDelivered(answered.map(i => i.id), now)
-      for (const item of answered) {
-        if (item.sourceSessionId && !this.isStillWorking(item.sourceSessionId)) {
-          this.answeredSources.delete(item.sourceSessionId)
-        }
-      }
-      if (answered.length === rawItems.length) {
-        if (this.core.store.listPendingWakeups(tid).length) this.schedule(tid)
-        return 0
-      }
-    }
     // Deduplicate items sharing the same dedupeKey while keeping full provenance count
     const seenKeys = new Set<string>()
     const coalesced: WakeupQueueItem[] = []
-    for (const it of rawItems.filter(item => !answered.includes(item))) {
+    for (const it of rawItems) {
       if (it.dedupeKey) {
         if (seenKeys.has(it.dedupeKey)) continue
         seenKeys.add(it.dedupeKey)
@@ -282,7 +250,6 @@ export class MailboxRouter {
       clearTimeout(timer)
     }
     this.coalesceTimers.clear()
-    this.answeredSources.clear()
   }
 
   // ---- Board & Peer Messaging (I3 + L4 Redaction) ----

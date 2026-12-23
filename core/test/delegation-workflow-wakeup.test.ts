@@ -184,9 +184,12 @@ function fixture(t: TestContext, steps: Readonly<Record<string, StepScript>>) {
       .then((r: unknown) => r as Record<string, unknown>, (e: Error) => ({ ok: false, error: e.message }))
   }
 
+  const endTurn = (sessionId: string) => queues.get(sessionId)!.push({
+    type: 'completed', sessionId, runId: 'r', runtimeId: 'acp:lead', ts: new Date().toISOString(), text: 'my answer', stopReason: 'end_turn',
+  })
   const steersTo = (sessionId: string) => turns.filter(x => x.sessionId === sessionId && x.via === 'steer')
   const promptsOf = (sessionId: string) => turns.filter(x => x.sessionId === sessionId)
-  return { store, harness, dir, turns, tool, makeCaller, callWorkflow, steersTo, promptsOf, chiefWakeups }
+  return { store, harness, dir, turns, tool, makeCaller, callWorkflow, steersTo, promptsOf, endTurn, chiefWakeups }
 }
 
 const agentStep = (id: string, specId: string, prompt = 'job', timeoutMs = 20_000) => ({
@@ -299,6 +302,44 @@ describe('A workflow never interrupts the caller that is waiting for it', () => 
       )
     })
   }
+
+  it('still owes the caller a result that arrives after the step was reported as waiting for approval', async (t) => {
+    const fx = fixture(t, { coder: { ask: true, delayMs: 20, text: 'CODE WRITTEN' }, checker: { delayMs: 1_200, text: 'CHECKED' } })
+    const caller = await fx.makeCaller('program')
+    const call = fx.callWorkflow(caller, {
+      mode: 'parallel', failFast: false,
+      steps: [agentStep('a', 'coder', 'write it', 300), agentStep('b', 'checker')],
+    })
+    for (let i = 0; i < 300 && fx.harness.listPendingApprovals().length === 0; i += 1) await delay(20)
+    const [pending] = fx.harness.listPendingApprovals()
+    await delay(500)
+    await fx.harness.resolvePendingApproval(pending!.sessionId, { approved: true, approvalId: pending!.approvalId, resumeAfterApprove: true })
+    const result = await call as { results?: Array<{ id: string; error?: string }> }
+    assert.match(result.results?.find(r => r.id === 'a')?.error ?? '', /waiting for the owner's approval/u)
+    assert.deepEqual(fx.steersTo(caller.sessionId), [], 'the caller is still writing its answer')
+    assert.deepEqual(
+      fx.harness.listPendingWakeups(caller.sessionId).map(w => [w.kind, w.payload.summary]), [['child_completed', 'CODE WRITTEN']],
+      'the promised result must stay owed, and nothing else',
+    )
+  })
+
+  it('delivers a late step once the caller has ended its turn, also after a second turn of that step', async (t) => {
+    const fx = fixture(t, { coder: { delayMs: 700, text: 'LATE' } })
+    const caller = await fx.makeCaller('program')
+    const first = await fx.callWorkflow(caller, { mode: 'pipeline', steps: [agentStep('a', 'coder', 'write it', 200)] })
+    assert.match(String(first.error), /did not finish within its time limit/u)
+    await delay(1_200)
+    assert.deepEqual(fx.steersTo(caller.sessionId), [], 'not while the caller is still in its turn')
+    fx.endTurn(caller.sessionId)
+    const told = () => fx.promptsOf(caller.sessionId).filter(p => p.text.includes('LATE')).length
+    for (let i = 0; i < 200 && told() < 1; i += 1) await delay(20)
+    assert.equal(told(), 1)
+    fx.endTurn(caller.sessionId)
+    const step = fx.store.harness.listSessions({ runId: caller.runId }).find(s => s.agentSpecId === 'coder')!
+    await fx.harness.resumeSession(step.sessionId, { prompt: 'again' })
+    for (let i = 0; i < 200 && told() < 2; i += 1) await delay(20)
+    assert.equal(told(), 2, 'the step was reported before, but this is a separate turn')
+  })
 
   it('holds the wakeups of a nested workflow too', async (t) => {
     const fx = fixture(t, { coder: { delayMs: 30, text: 'CODE' }, checker: { delayMs: 30, text: 'CHECKED' } })

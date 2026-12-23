@@ -313,16 +313,12 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.mailbox.waitForInlineResult(sessionId, timeoutMs)
   }
 
-  collectInlineResult(parentSessionId: string, child: HarnessSession): boolean {
-    return this.mailbox.collectInlineResult(parentSessionId, child)
+  markWorkflowStep(sessionId: string): void {
+    this.mailbox.markWorkflowStep(sessionId)
   }
 
-  holdSourceWakeups(sessionId: string): void {
-    this.mailbox.holdSourceWakeups(sessionId)
-  }
-
-  releaseSourceWakeups(sessionId: string, targetSessionId: string | null, collected: boolean): void {
-    this.mailbox.releaseSourceWakeups(sessionId, targetSessionId, collected)
+  openWorkflow(callerId: string): () => void {
+    return this.mailbox.openWorkflow(callerId)
   }
 
   isSessionActivelyExecuting(sessionId: string): boolean {
