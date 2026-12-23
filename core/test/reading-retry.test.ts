@@ -3,7 +3,9 @@ import { describe, it } from 'node:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { VirtualClock } from '../clock.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
+import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
 import type { ChatScope } from '../derive/chat-intake.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
@@ -73,5 +75,42 @@ describe('读取重试', () => {
       assert.equal(work.briefing(key, at + 7_200_000), undefined)
       assert.equal(ids.length, 3)
     })
+  })
+})
+
+describe('重启后的判断重试', () => {
+  it('一次调用失败的直聊消息，重启后重新送判', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'reading-restart-'))
+    const store = new Store(join(dir, 'state.sqlite'))
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+    const clock = new VirtualClock(at)
+    const dm = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'conversation', nativeId: 'dm_1' })
+    const direct: ChatScope = { ...scope, stream: dm, session: dm, direct: true }
+    const laneAt = { scope: laneKey(direct), version }
+    store.directory(dm, { ref: dm, kind: 'dm', title: 'DM' }, new Date(at).toISOString())
+    const id = msg('d1')
+    const row: Change = { id, kind: 'message.created', stream: dm, author: peer, authorKind: 'human', isSelf: false,
+      occurredAt: new Date(at).toISOString(),
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '今天能把报告发我吗？' }] }] } }
+    store.ingest('feishu-cli', row, dm, true, new Date(at).toISOString(), me)
+    const work = new ReadingWork(store.rawDb)
+    work.put({ key: laneAt.scope, scope: direct, client }, version, id, '', row.occurredAt, at, true, true, 'direct')
+    const boot = () => {
+      const worker = new ChatWorker(store, clock,
+        { scopeFor: (c, o, s) => c === 'feishu-cli' && o === me && s === dm ? direct : undefined },
+        { 'feishu-cli': client }, () => true)
+      t.after(() => worker.stop())
+      worker.start()
+      worker.registered('feishu-cli', me, dm, version)
+    }
+    boot()
+    const judging = () => work.next(laneAt, { idleMs: 4_000, size: 40 }, at + 60_000)
+      .filter(job => job.stage === 'judge' && job.ids.includes(id)).length
+    assert.equal(judging(), 1)
+    work.wait({ ...laneAt, stage: 'judge', lane: 'live', due: at, priority: 0, ids: [id] }, 'provider_error')
+    assert.equal(judging(), 0)
+    // 真实启动顺序：先 start，来源随后挂上会话。
+    boot()
+    assert.equal(judging(), 1)
   })
 })
