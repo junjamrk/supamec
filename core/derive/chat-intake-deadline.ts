@@ -143,8 +143,8 @@ function rescheduledDeadline(atMs: number, text: string, claimedIso: string | nu
   const minute = clock[3] === '半' ? 30 : Number(clock[2] ?? clock[3] ?? 0)
   const evening = /下午|傍晚|晚上|今晚|明晚|夜里|晚/u.test(tail)
   const period = evening ? 'pm' : /上午|早上|早晨|清晨|凌晨|明早|今早|早/u.test(tail) ? 'am' : undefined
-  // 「今晚12点」「明晚12点」「24点」说的是那一天结束时的零点，不是正午。
-  const endOfDay = hour === 24 || (hour === 12 && evening && !/中午/u.test(tail))
+  // 「今晚12点」「今晚0点」「明晚0点」「24点」说的是那一天结束时的零点，不是正午。
+  const endOfDay = hour === 24 || ((hour === 12 || hour === 0) && evening && !/中午/u.test(tail))
   if (endOfDay) hour = 0
   else if (period === 'pm' && hour < 12) hour += 12
   else if (!period && hour <= 6) hour += 12
