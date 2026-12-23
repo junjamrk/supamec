@@ -5,7 +5,7 @@ import type { SandboxTier } from '../runtime/adapter.ts'
 import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { findHelperSpec, isHelperSpec, listHelperSpecs } from './helper-spec.ts'
-import { setSessionStylePlaybookState } from './runner/shared.ts'
+import { enforcesTokenCap, setSessionStylePlaybookState } from './runner/shared.ts'
 import {
   clampChildAutonomy,
   extractCanonicalRuntimeId,
@@ -283,11 +283,15 @@ export async function resolveAndValidateSpawnPolicy(params: {
     const rawParentRemaining = Math.max(0, parentEffectiveBudget - parent.usedTokens - siblingAllocated)
     const parentRemaining = parentHoldsSlice ? rawParentRemaining : Math.min(rawParentRemaining, runRem)
     if (perChildBudget !== undefined) {
-      if (perChildBudget * spawnCount > parentRemaining) {
+      // An automatic share does not stop the program itself, so it must not stop the helpers it pays for.
+      const parentSpec = parent.agentSpecId ? core.store.getAgentSpec(parent.agentSpecId) : null
+      const shareOnly = isExternalCliRuntime(parent.runtimeId) && !enforcesTokenCap(parentSpec, parentSliceSrc, true)
+      const allowance = shareOnly ? Math.max(parentRemaining, runRem) : parentRemaining
+      if (perChildBudget * spawnCount > allowance) {
         throw new HarnessPolicyError(
           'budget_exceeded',
           'I4',
-          `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${parentRemaining})`,
+          `Requested child budget (${perChildBudget * spawnCount}) exceeds parent remaining budget (${allowance})`,
         )
       }
     } else if (!parentHoldsSlice) {
