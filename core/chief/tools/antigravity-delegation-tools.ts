@@ -346,6 +346,8 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
 
       const wfRes = await harness.runWorkflow({
         runId: resolved.runId,
+        // The calling session owns the workflow, so its agent steps inherit its taint and privileges.
+        ...(resolved.parentSessionId ? { sessionId: resolved.parentSessionId } : {}),
         mode: input.mode,
         failFast: input.failFast,
         handles: input.handles,
