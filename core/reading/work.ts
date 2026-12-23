@@ -18,6 +18,8 @@ export type WorkKey = { scope: string; version: string }
 export type WorkBatch = WorkKey & { stage: ReadingStage; lane: ReadingLane; due: number; priority: number; newest?: number; ids: Ref[] }
 type WaitReason = UnavailableReason | 'projection' | 'prerequisite'
 const waitColumn = { judge: 'judge_wait', deep: 'deep_wait', digest: 'digest_wait', graph: 'graph_wait' }
+/** 一次失败的调用不能让这段窗口从此消失。下一次简报或下一次启动重新取。 */
+export const retryableWaits = ['provider_error', 'deadline', 'invalid_response'] as const
 
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
@@ -138,9 +140,11 @@ export class ReadingWork {
   // 一次取出本次简报截点之前的全部变化。不再逐条填充判断。
   briefing(key: WorkKey, cut: number): WorkBatch | undefined {
     const ids = this.db.prepare(`SELECT event FROM reading_items WHERE scope=? AND version=? AND lane='live'
-        AND rules IS NULL AND digest_at IS NULL AND digest_wait IS NULL AND received<=?
+        AND rules IS NULL AND digest_at IS NULL AND received<=?
+        AND (digest_wait IS NULL OR digest_wait IN (SELECT value FROM json_each(?)))
         AND (wake_reason='briefing' OR judged_at IS NOT NULL)
-        ORDER BY received,occurred,event`).all(key.scope, key.version, cut).map(r => String(r.event) as Ref)
+        ORDER BY received,occurred,event`)
+      .all(key.scope, key.version, cut, JSON.stringify(retryableWaits)).map(r => String(r.event) as Ref)
     if (ids.length) return { ...key, stage:'digest', lane:'live', due:cut, priority:4, ids }
   }
 
