@@ -1,7 +1,6 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import {
-  type HarnessSession,
   isExternalCliRuntime,
   isSensitivityPermitted,
   maxSensitivityLevel,
@@ -10,22 +9,7 @@ import {
 import { workflowAgentStepSchema } from '../../harness/tools/schemas.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
-
-/** Stops waiting as soon as the caller stops listening, so an abandoned result stays undelivered. */
-async function waitInline(ctx: ChiefToolContext, harness: HarnessFacade, sessionId: string, waitMs: number) {
-  if (waitMs <= 0 || ctx.signal?.aborted) return
-  const settled = harness.mailbox.waitForInlineResult(sessionId, waitMs)
-  if (!ctx.signal) return settled
-  const signal = ctx.signal
-  await Promise.race([settled, new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))])
-}
-
-function collectInline(ctx: ChiefToolContext, child: HarnessSession, waitMs: number) {
-  if (!waitMs || ctx.signal?.aborted || !ctx.sessionId || child.parentSessionId !== ctx.sessionId || child.state !== 'waiting' || !child.summary) return
-  const completed = ctx.harness?.listPendingWakeups(ctx.sessionId).findLast(item =>
-    item.kind === 'child_completed' && item.sourceSessionId === child.sessionId && item.payload.summary === child.summary?.slice(0, 300))
-  if (completed) ctx.harness?.store.markWakeupsDelivered([completed.id], ctx.clock.now().getTime())
-}
+import { collectInline, waitInline } from './inline-result.ts'
 
 function resolveOrStartChiefRun(
   ctx: ChiefToolContext,

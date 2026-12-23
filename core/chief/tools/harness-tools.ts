@@ -15,6 +15,7 @@ import {
 } from '../../harness/schema.ts'
 import type { McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { createAntigravityDelegationTools } from './antigravity-delegation-tools.ts'
+import { collectInline, waitInline } from './inline-result.ts'
 
 export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
   'write_file',
@@ -306,11 +307,13 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         prompt: input.prompt, autoStart: shouldStart, postResultToBoard: true, requestId: input.requestId,
       })
 
-      if (shouldStart && (input.waitForResultMs ?? 0) > 0) {
-        await Promise.all(spawned.sessions.map(s => ctx.harness!.waitForSessionIdle(s.sessionId, input.waitForResultMs!)))
+      const waitMs = shouldStart ? (input.waitForResultMs ?? 0) : 0
+      if (waitMs > 0) {
+        await Promise.all(spawned.sessions.map(s => waitInline(ctx, ctx.harness!, s.sessionId, waitMs)))
       }
 
       const latestSessions = spawned.sessions.map(s => ctx.harness!.store.getSession(s.sessionId) ?? s)
+      if (!spawned.deduplicated) for (const s of latestSessions) collectInline(ctx, s, waitMs)
       const boardMessages = parentSessionId
         ? ctx.harness.readBoard({ runId, sessionId: parentSessionId, limit: 20 }).messages
         : ctx.harness.store.readBoardMessages(runId, { limit: 20 })

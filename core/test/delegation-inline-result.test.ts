@@ -79,6 +79,19 @@ describe('Inline delegation results', () => {
     )
   })
 
+  it('does not steer the caller again with a result harness_spawn already returned inline', async (t) => {
+    const fx = harnessFixture(t, 50)
+    const tool = fx.tool('harness_spawn')
+    const result = await tool.execute(
+      tool.inputSchema.parse({ specId: 'child', prompt: 'CHILD JOB', waitForResultMs: 5_000 }),
+      fx.context(),
+    ) as { sessions?: Array<{ summary?: string }> }
+    assert.equal(result.sessions?.[0]?.summary, 'CHILD RESULT')
+    await delay(200)
+    assert.equal(fx.store.harness.listEvents(fx.run.runId, { kind: 'wakeup.delivered' }).length, 0)
+    assert.equal(fx.harness.listPendingWakeups(fx.parentId).length, 0)
+  })
+
   it('consumes the wakeup only when the inline result actually reached the caller', async (t) => {
     const fx = harnessFixture(t, 50)
     const tool = fx.tool('invoke_subagent')
