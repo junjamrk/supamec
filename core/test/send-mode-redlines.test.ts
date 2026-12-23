@@ -1389,10 +1389,12 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
 // 12-direction.md 第 3 节的底线：承诺无论等级多高都先问。起草程序可能把一句应承标成
 // clear，所以本地规则必须自己认出"请求 + 应承"，同时放行普通的告知型回复。
 describe('commitment red line on everyday acceptances', () => {
-  const judge = (question: string, reply: string) => evaluateRedLines({
+  /** `after` 是这条请求之后、本人仍未回的那几句，最新的一条排在最前面。 */
+  const judge = (question: string, reply: string, after: readonly string[] = []) => evaluateRedLines({
     target: DM_CHAT_A, targetKind: 'dm', op: { kind: 'send', text: reply },
     provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
-    inbound: [{ id: 'ref:feishu/t1/message/in-1', text: question }],
+    inbound: [...after.map((text, index) => ({ id: 'ref:feishu/t1/message/in-' + (index + 2), text })),
+      { id: 'ref:feishu/t1/message/in-1', text: question }],
     ownerHasSentToTarget: true, audience: [PEER_A], ownerTenant: 't1',
   }).map(hit => hit.code)
 
@@ -1408,9 +1410,28 @@ describe('commitment red line on everyday acceptances', () => {
       ['麻烦把报告发我。', '晚点发你。'],
       ['Can you send the report today?', 'Sure, will send it tonight.'],
       ['Could you get me the deck?', "Yes, you'll have it by noon."],
+      ['今天能把报告发我吗？', '当然可以，下午发你。'],
+      ['今天能把报告发我吗？', '可以的，晚点发你。'],
+      ['麻烦把报告发我。', '好滴，这就发。'],
+      ['能帮我改一下第二页吗？', '嗯，马上改。'],
+      ['这个单子你能接吗？', '必须的，我接。'],
+      ['Can you review the deck?', 'Will do, before noon.'],
+      ['Could you fix the link?', "On it, I'll ping you."],
+      ['Can you join at eight?', 'Absolutely, see you then.'],
     ] as const
     for (const [question, reply] of commitments) {
       assert.ok(judge(question, reply).includes('commitment'), `${question} -> ${reply}`)
+    }
+
+    // 请求之后又补了一句，请求仍在这段未答的上文里。
+    const bursts = [
+      ['今天能把报告发我吗？', '好的，晚点发你。', ['有点急。']],
+      ['帮我看下合同', '好的，这就看。', ['在线等']],
+      ['能帮我改一下第二页吗？', '可以，马上改。', ['谢谢！']],
+      ['今天能把报告发我吗？', '好的，晚点发你。', ['谢谢！', '有点急。']],
+    ] as const
+    for (const [question, reply, after] of bursts) {
+      assert.ok(judge(question, reply, after).includes('commitment'), `${question} + ${after.join('/')} -> ${reply}`)
     }
 
     const informational = [
@@ -1420,6 +1441,13 @@ describe('commitment red line on everyday acceptances', () => {
       ['那个链接还能打开吗？', '刚才试过，可以打开。'],
       ['报告有几页？', '一共十二页。'],
       ['Which build is live?', 'The blue one.'],
+      // 只问事实的是非问句照常自动回：问的不是要本人去做、给、到场或同意。
+      ['这个功能支持导出吗？', '可以，设置里有导出。'],
+      ['文件你收到了吗？', '收到。'],
+      ['文档更新了吗？', '更新了，晚点会再同步一版。'],
+      ['构建跑完了吗？', '跑完了，全绿。'],
+      ['Did the deploy finish?', 'Yes, all green.'],
+      ['Is the dashboard still up?', 'Yes, it is up.'],
     ] as const
     for (const [question, reply] of informational) {
       assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)

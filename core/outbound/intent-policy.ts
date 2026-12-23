@@ -247,10 +247,19 @@ const COMMITMENT_PATTERNS: readonly RegExp[] = [
   /\b(?:(?:i|we)(?:['’]ll|\s+will)\b[^.?!]{0,40}\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next\s+week)|lend|loan|borrow|bucks|wire|i\s+promise|promised|guarantee[ds]?|count\s+on\s+(?:me|us|you)|sign(?:ed|ing)?\s+(?:the\s+)?(?:\S+\s+){0,2}(?:contract|deal|agreement|renewal|po)|before\s+(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|eod|end\s+of))\b/iu,
 ]
 
-/** 对方要本人做、给、到场或同意。问句之外，也认"麻烦/帮我/发我"这类祈使。 */
-const REQUEST_OF_OWNER = /[?？]|吗[\s。!！]*$|[行好]不[行好]?[\s。!！]*$|麻烦|帮(?:我|忙|个忙)|请(?:你|您|帮)|给我|发我|来一下|过来|\b(?:can|could|would|will)\s+you\b|\bplease\b/iu
-/** 回复以一句应承开头。要求紧跟标点或结束，"好久不见""可以吗"不算。 */
-const REPLY_ACCEPTS = /^[\s"'“”‘’(（【]*(?:好的|好呀|好啊|好吧|好嘞|好|行的|行吧|行|可以|没问题|没事|成|中|收到|来的|ok|okay|sure|yes|yeah|yep|certainly|of\s+course)(?=[\s,，。、!！?？:：…~-]|$)/iu
+/**
+ * 对方要本人做、给、到场或同意。只问事实的是非问句（"构建跑完了吗"）不算，
+ * 所以要么有"麻烦/帮我/发我"这类祈使，要么是征求同意或问本人能不能做某事。
+ */
+const REQUEST_OF_OWNER = new RegExp([
+  '麻烦|帮(?:我|忙|个忙|我们)|请(?:你|您|帮|提供|确认|回复|告知|发|给|安排|过来|到场|出席|参加)|给我|发我|发给我|交给我|来一下|过来|到场|出席',
+  '[行好]不[行好]?[\\s。!！?？]*$|(?:行|好|可以|方便|可否|能否|同意|批准)[吗嘛][\\s。!！?？]*$',
+  '(?:你|您)[^。!?？\\n]{0,8}(?:能|能否|可以|可否|方便|愿意)',
+  '(?:能否|可否|可以|能|方便|帮忙)[^。!?？\\n]{0,16}(?:帮|发|给|做|改|写|签|确认|批准|回复|提供|安排|参加|到场|出席|处理|完成|交付|过来|来|接|出席)',
+  '\\b(?:can|could|would|will)\\s+you\\b|\\bplease\\b|\\bwould you mind\\b',
+].join('|'), 'iu')
+/** 回复以一句应承开头。要求紧跟标点或结束，"好久不见""可以吗"不算。长的写法排在短的前面。 */
+const REPLY_ACCEPTS = /^[\s"'“”‘’(（【]*(?:当然可以|可以的|可以|好的|好呀|好啊|好吧|好嘞|好滴|好|行的|行吧|行|没问题|没事|必须的|成|中|收到|来的|嗯+|ok|okay|sure|yes|yeah|yep|certainly|absolutely|will\s+do|on\s+it|of\s+course)(?=[\s,，。、!！?？:：…~-]|$)/iu
 /** 回复本身就是一句交付或赴约的承诺。 */
 const REPLY_PROMISES = /发你|发给你|给你|交给你|送到|带过去|马上|立刻|这就|稍后|晚点|回头/u
 
@@ -394,10 +403,10 @@ export function evaluateRedLines(input: RedLineInput): RedLineHit[] {
     if (hasSensitiveText(message.text)) sensitiveRefs.add(message.id)
     if (detectCommitmentCues(message.text).length) commitmentCues.push(message.id)
   }
-  const request = input.inbound?.[0]
-  if (request && text && !commitmentCues.includes(request.id) && acceptsRequest(request.text, text)) {
-    commitmentCues.push(request.id)
-  }
+  // 请求之后对方往往还补一两句。整段未答的来信都要看，只看最新的那条会漏掉请求本身。
+  const request = text ? input.inbound?.find(message =>
+    !commitmentCues.includes(message.id) && acceptsRequest(message.text, text)) : undefined
+  if (request) commitmentCues.push(request.id)
   if (sensitiveRefs.size > 0) {
     hits.push({
       code: 'sensitive_disclosure',
