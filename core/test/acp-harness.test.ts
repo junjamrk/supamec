@@ -154,6 +154,40 @@ describe('ACP agents in the harness', () => {
     assert.match(summary, /时间上限/)
   })
 
+  it('delivers a wakeup that came due while the session was blocked on an approval', async (t) => {
+    const { dir, hStore } = openHarnessStore(t)
+    const script = join(dir, 'agent.mjs')
+    writeFileSync(script, PERMISSION_AGENT, 'utf8')
+    const registry = new RuntimeRegistry()
+    registry.register(new AcpRuntimeAdapter({ id: 'acp:mock', command: process.execPath, args: [script], env: { MOCK_LOG: join(dir, 'answer.json') } }))
+    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 50 })
+
+    const { run } = engine.startRun({ owner: OWNER, title: 'wakeup while blocked' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', runtimeId: 'acp:mock', sandboxTier: 'seatbelt_rw', cwd: dir,
+      role: 'coder', prompt: 'edit a.ts', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    const until = async (done: () => boolean, ms: number) => {
+      const deadline = Date.now() + ms
+      while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+      return done()
+    }
+    assert.equal(await until(() => engine.listPendingApprovals(run.runId).length > 0, 5_000), true)
+    const [pending] = engine.listPendingApprovals(run.runId)
+    assert.equal(hStore.getSession(sessionId)!.state, 'blocked')
+
+    engine.enqueueWakeup({ targetSessionId: sessionId, kind: 'child_completed', payload: { childSessionId: 'sess_helper' } })
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(engine.listPendingWakeups(sessionId).length, 1, 'a blocked session takes no wakeup yet')
+
+    await engine.resolvePendingApproval(sessionId, { approved: true, approvalId: pending!.approvalId })
+    assert.equal(await until(() => engine.listPendingWakeups(sessionId).length === 0, 5_000), true,
+      'the wakeup is delivered once the turn that was blocked ends')
+    // The delivery starts another turn that asks for permission again; stop it so the agent exits.
+    await engine.shutdownActiveExecutions()
+  })
+
   it('persists an agent permission prompt as an owner approval and answers allow_once once the owner approves', async (t) => {
     const { dir, hStore } = openHarnessStore(t)
     const script = join(dir, 'agent.mjs')

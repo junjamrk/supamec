@@ -87,12 +87,11 @@ export class SessionRunner {
           }
         }
         this.revokeEgressTokens({ sessionId, runId, reason })
+        this.mailbox.scheduleFlush(sessionId)
       })
       this.core.executions.set(sessionId, wrapped)
     } else {
-      if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) {
-        this.turnAbortControllers.delete(sessionId)
-      }
+      if (turnAbort && this.turnAbortControllers.get(sessionId) === turnAbort) this.turnAbortControllers.delete(sessionId)
       if (launched.state === 'blocked' || launched.state === 'stopped') {
         this.revokeEgressTokens({ sessionId, runId, reason: launched.blockedReason ?? `session_${launched.state}` })
       }

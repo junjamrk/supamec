@@ -86,6 +86,12 @@ export class MailboxRouter {
     for (const target of this.core.store.pendingWakeupTargets()) this.schedule(target)
   }
 
+  // deliver() turns a blocked target away, so retry once whatever blocked it is over.
+  scheduleFlush(targetSessionId: string): void {
+    if (this.core.closed) return
+    if (this.core.store.listPendingWakeups(targetSessionId).length) this.schedule(targetSessionId)
+  }
+
   async drain(): Promise<void> {
     await Promise.allSettled([...this.deliveries.values()])
   }
