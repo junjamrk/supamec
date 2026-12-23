@@ -176,6 +176,17 @@ describe('unattended session sends', () => {
     assert.deepEqual([held.executed, held.intent.autonomy, held.reason], [false, 'ask', 'session_not_allowed'])
     assert.deepEqual(lab.sent, [])
   })
+
+  it('caps a reply at ask when its message waited in the reading queue past the same window', async t => {
+    const lab = conversation(t, '在的，你现在过来吧。')
+    const stale = await lab.arm({ queuedMs: UNATTENDED_EXPIRATION_MS + 1000, replyRisk: 'clear' })
+    assert.equal(lab.gate.getIntent(owner, stale.key)?.autonomy, 'ask')
+    assert.deepEqual(lab.sent, [], '积压 14 小时的来信不能自动回')
+
+    const fresh = conversation(t, '在的，你现在过来吧。')
+    const quick = await fresh.arm({ queuedMs: 1000, replyRisk: 'clear' })
+    assert.equal(fresh.gate.getIntent(owner, quick.key)?.autonomy, 'auto_undo')
+  })
 })
 
 describe('overdue and backlogged automatic replies', () => {
@@ -194,5 +205,16 @@ describe('overdue and backlogged automatic replies', () => {
     await fresh.clock.advanceBy(UNATTENDED_EXPIRATION_MS - 1000)
     const done = await fresh.gate.tryExecuteAutoUndo(owner, armed.key)
     assert.deepEqual([done.executed, done.intent.state], [true, 'confirmed'])
+  })
+
+  it('caps a reply at ask when its message waited in the reading queue past the same window', async t => {
+    const lab = conversation(t, '在的，你现在过来吧。')
+    const stale = await lab.arm({ queuedMs: UNATTENDED_EXPIRATION_MS + 1000, replyRisk: 'clear' })
+    assert.equal(lab.gate.getIntent(owner, stale.key)?.autonomy, 'ask')
+    assert.deepEqual(lab.sent, [], '积压 14 小时的来信不能自动回')
+
+    const fresh = conversation(t, '在的，你现在过来吧。')
+    const quick = await fresh.arm({ queuedMs: 1000, replyRisk: 'clear' })
+    assert.equal(fresh.gate.getIntent(owner, quick.key)?.autonomy, 'auto_undo')
   })
 })
