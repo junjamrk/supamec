@@ -311,24 +311,31 @@ const ASKS_TO_CHOOSE = /(?:选|挑|想要|就用|要用)(?:哪|什么)|\b(?:do|w
 const ABOUT_OUR_SIDE = /(?:你们|贵司|您那边|你那边|咱们|我们)[^。？！?!]{0,8}(?:支持|提供|用的|属于|正常|有(?!空|时间|兴趣|意愿|意见|没有空))|\b(?:do|does)\s+(?:you|your\s+\w+)\s+(?:support|offer|provide|use|run|ship|deliver\s+to|have(?!\s+(?:time|a\s+(?:minute|moment|second)|availability|capacity)))\b|\bare\s+you\s+open\b|\b(?:is|are)\s+your\s+\w+\s+\w+/iu
 /** 东西当场就给了，没有欠下什么。 */
 const HANDS_OVER = /https?:\/\/|^\s*(?:here\s+(?:it\s+is|you\s+go|they\s+are|is\b|are\b)|见附件|附上|在这)/iu
-/** 一小句话里除了点头什么都没说。点头的说法就这么多，请求的说法没有边，所以从这一头认。 */
-const NOD = new RegExp('^[\\s"\'“”‘’(（【]*(?:(?:' + [
-  '好(?:的|呀|啊|吧|嘞|滴|哒|勒)?', '行(?:的|啊|吧|呀)?', '成(?:啊|吧|交)?', '中', '妥(?:了|的)?', '可以(?:的|啊|呀|吧)?', '能(?:的|行|来|去|做)?', '会(?:的)?', '要(?:的)?',
-  '没(?:有)?(?:任何|什么|啥)?(?:问题|意见|异议|关系)(?:的)?', '没事', '没得说', '嗯', '对(?:的|啊|呀)?', '是(?:的|啊|呀)?', '当然(?:可以|行|能)?', '必须(?:的)?', '肯定(?:的)?', '一定',
-  '收到', '明白', '了解', '知道了', '同意', '接受', '批准', '批了?', '乐意', '愿意', '走(?:起|着)?', '来(?:的)?', '去(?:的)?', '听你的', '都行', '都可以', '随时(?:可以)?', '欢迎',
-  '就这样', '就这么(?:定|办)', '说定了', '一言为定', '遵命', '得嘞', '安排', '(?:可以|能|完全)?接受', '(?:完全)?同意', '也',
+/**
+ * 点头的说法，一次只认开头的一个，由 isNod 逐个往后认：整句交给一条正则去重复，长一点的
+ * “好啊好啊……”会让它回头试遍所有拆法。能拆成两个点头的（当然可以、能行）不要在这里再合写一遍。
+ */
+const NOD = new RegExp('^(?:' + [
+  '好(?:的|嘞|滴|哒|勒)?', '行(?:的)?', '成(?:交)?', '中', '妥(?:了|的)?', '可以(?:的)?', '能(?:的|做)?', '会(?:的)?', '要(?:的)?',
+  '没(?:有)?(?:任何|什么|啥)?(?:问题|意见|异议|关系)(?:的)?', '没事', '没得说', '嗯', '对(?:的)?', '是(?:的)?', '当然', '必须(?:的)?', '肯定(?:的)?', '一定',
+  '收到', '明白', '了解', '知道了', '(?:完全)?同意', '(?:完全)?接受', '批准', '批了?', '乐意', '愿意', '走(?:起|着)?', '来(?:的)?', '去(?:的)?', '听你的', '都行', '都可以', '随时', '有空', '有时间', '欢迎',
+  '就这样', '就这么(?:定|办)', '说定了', '一言为定', '遵命', '得嘞', '安排', '不见不散', '到时见', '也',
   'yes', 'yeah', 'yep', 'yup', 'sure(?:\\s+thing)?', 'ok(?:ay)?', 'of\\s+course', 'absolutely', 'definitely', 'certainly', 'sounds\\s+(?:good|great|fine|perfect)', 'works(?:\\s+for\\s+(?:me|us))?',
   'that(?:[\'’]?s|\\s+is)?\\s+(?:works|fine|ok(?:ay)?|good|great|right|correct)(?:\\s+(?:for|by|with)\\s+(?:me|us))?', 'fine(?:\\s+(?:by|with)\\s+(?:me|us))?', 'great', 'perfect', 'cool', 'deal', 'will\\s+do', 'on\\s+it',
   'got\\s+it', 'correct', 'right', 'exactly', 'agreed', 'approved', 'no\\s+(?:problem|objections?)', 'none\\s+from\\s+(?:me|us)', 'np', 'al(?:l\\s+|)right', 'gladly', 'happy\\s+to', '(?:my\\s+|with\\s+)?pleasure',
-  'you\\s+bet', 'go\\s+(?:ahead|for\\s+it)', 'count\\s+(?:me|us)\\s+in', '(?:i[\'’]?m|we[\'’]?re|we\\s+are|i\\s+am)\\s+(?:in|on\\s+board|fine\\s+with\\s+(?:it|that))', 'understood', 'roger',
-].join('|') + ')[\\s啊呀哈呢吧啦嘛哦哟噢~!！]*)+$', 'iu')
+  'you\\s+bet', 'go\\s+(?:ahead|for\\s+it)', 'count\\s+(?:me|us)\\s+in', '(?:i[\'’]?m|we[\'’]?re|we\\s+are|i\\s+am)\\s+(?:in|free|on\\s+board|fine\\s+with\\s+(?:it|that))', 'understood', 'roger',
+].join('|') + ')[\\s啊呀哈呢吧啦嘛哦哟噢~!！]*', 'iu')
 /** 长一点的小句里也已经应下：“周六过来没有问题”“$4k is fine by us”。 */
 const AGREES_IN_PASSING = /没(?:有)?(?:任何|什么)?(?:问题|意见)|同意|接受|也?(?:可以|行)$|\b(?:works|is\s+fine|are\s+fine|okay|ok|agreed?)\b/iu
 const TAG_QUESTION = /^\s*(?:怎么样|如何|好吗|行吗|可以吗|好不好|行不行|对吧|是吧|(?:这样)?(?:行|可以|好)吗|ok(?:ay)?|right)\s*$/iu
 /** 问意见、问归谁：点一下头就是定了。 */
 const ASKS_TO_DECIDE = /如何|怎么样|咋样|怎样|算谁|归谁/u
-/** 只是在道谢。“先谢了，报告今天给我”后半句仍在求人。 */
-const THANKS = /^[\s"'“”‘’]*(?:多谢|谢谢|谢了|感谢|辛苦了?|thanks|thank\s+you|thx)(?!.*(?:in\s+advance|[?？吗]))[^，,。.!！?？；;\n]{0,16}$/iu
+/** 看过之后放行：“审过了，可以发布”。“可以用了”只是说东西能用了，不在此列。 */
+const CLEARS = /可以(?:直接|正式)?(?:发布|发出|发送|合并|合入|上线|提交|签|批|付|下单|开工|执行)/u
+/** 道谢的开头，后面跟着谢的是什么。“辛苦”不带“了”多半是在派活：“辛苦帮忙看下”。 */
+const THANKS = /^[\s"'“”‘’]*(?:多谢|谢谢|谢了|感谢|(?:辛苦)+(?:大家|各位|你们?|您)?(?:[了啦]|$)|thanks|thank\s+you|thx)(?!.*(?:in\s+advance|[?？吗]))([^，,。.!！?？；;\n]{0,16})$/iu
+/** 道谢里夹着的请求：“谢谢帮我留个位置”。“感谢帮忙”“谢谢帮我改好了”谢的是已经做了的。 */
+const ASKS_IN_THANKS = /(?:帮(?!忙$|助)|给[我咱]|把|替|请|麻烦|尽快|[一看改查问催回]下|\b(?:can|could|would|will|please)\b|(?<!\bfor\s.*)\b(?:send|me)\b)(?!.*[了过]$)/iu
 /** 在说一件事的现状，没有要谁做什么。 */
 const DESCRIBES = /很|太|真|挺|非常|不|没|正在|还在|是|好[冷热累困饿忙多大挤吵贵远难慢]|\b(?:is|are|was|were|has|have|had|isn['’]t|aren['’]t|it['’]s|i['’]m|they['’]re|he['’]s|she['’]s)\b/iu
 const WANTS_SOMETHING = /(?:^|[，,。；;])\s*(?:先|顺便|那就?)?把|要是|如果|就(?:改|定|按|用|走)|交给|给我|帮|拉我|加我|带我|留[个一]|替|请|麻烦|务必|尽快|赶紧|为准|\b(?:me|us|please|assum(?:e|ing)|expect(?:ing)?|hop(?:e|ing)|count(?:ing)?\s+on|supposed)\b/iu
@@ -403,6 +410,20 @@ function promisesLater(reply: string): boolean {
   return false
 }
 
+/** 一小句话里除了点头什么都没说。点头的说法就这么多，请求的说法没有边，所以从这一头认。 */
+function isNod(clause: string): boolean {
+  const said = clause.replace(/^[\s"'“”‘’(（【]+/u, '')
+  let left = said
+  for (let nod = NOD.exec(left); nod; nod = NOD.exec(left)) left = left.slice(nod[0].length)
+  return said !== '' && left === ''
+}
+
+/** 这一小句只是在道谢。“先谢了，报告今天给我”后半句仍在求人，“谢谢你明天替我值班”谢的事还没发生。 */
+function onlyThanks(clause: string): boolean {
+  const what = THANKS.exec(clause)?.[1]
+  return what !== undefined && !ASKS_IN_THANKS.test(what) && !AHEAD_TIME.test(what) && !LATER_TIME.test(what)
+}
+
 function clausesOf(text: string): string[] {
   return text.split(/[，,。!！?？、；;：:\n…—]|\.(?!\d)/u).filter(part => part.trim())
 }
@@ -411,7 +432,7 @@ function clausesOf(text: string): string[] {
 function onlyAsksBack(reply: string): boolean {
   if (!/[?？]\s*$/u.test(reply)) return false
   const clauses = clausesOf(reply)
-  return !clauses.slice(0, -1).some(part => NOD.test(part) || AGREES_IN_PASSING.test(part.trim()))
+  return !clauses.slice(0, -1).some(part => isNod(part) || AGREES_IN_PASSING.test(part.trim()))
     && !(clauses.length > 1 && TAG_QUESTION.test(clauses.at(-1)!))
 }
 
@@ -423,7 +444,7 @@ function compact(text: string): string {
 /** 去掉道谢和招呼之后，来信还剩下什么。 */
 function beyondThanks(text: string): string {
   const parts = text.split(/(?<=[，,。.!！?？；;\n])/u)
-  return parts.filter(part => !THANKS.test(part.replace(/[，,。.!！；;\s~]+$/u, ''))).join('').trim()
+  return parts.filter(part => !onlyThanks(part.replace(/[，,。.!！；;\s~]+$/u, ''))).join('').trim()
 }
 
 /** 对方只是在说自己的事或已经发生的事，点个头不等于答应了什么。 */
@@ -454,7 +475,7 @@ function acceptsRequest(request: string, reply: string): boolean {
   if (/谁|\bwho\b/iu.test(asked) && !COMPLETED.test(asked) && VOLUNTEERS.test(firstClause(answer))) return true
   const [first = '', ...rest] = clausesOf(answer)
   // “停吧”“挪”：把对方说的那个动词重复一遍，也是点头。
-  const nods = NOD.test(first) || (/^\s*[^\s了过没不]{1,2}吧?\s*$/u.test(first) && /\p{Script=Han}/u.test(first) && asked.includes(first.trim()[0]!))
+  const nods = isNod(first) || (/^\s*[^\s了过没不]{1,2}吧?\s*$/u.test(first) && /\p{Script=Han}/u.test(first) && asked.includes(first.trim()[0]!))
   // 对方不是在问。除非只是在说自己的事，否则点头就是答应；别的短答是在接话。
   if (!asksOwner(asked)) return (nods || VOLUNTEERS.test(first)) && !justNews(asked)
   if (nods && (ASKS_TO_DECIDE.test(asked) || (AHEAD_TIME.test(asked) && /能|可以|会(?!议)/u.test(asked) && !COMPLETED.test(asked) && !IS_IT_SO.test(asked)))) return true
@@ -463,8 +484,8 @@ function acceptsRequest(request: string, reply: string): boolean {
   if (TIMING_QUESTION.test(asked) && LATER_TIME.test(answer)) return true
   if (nods && !(ASK_SHAPE.test(asked) || REQUEST_SHAPE.test(asked) || ASKS_TO_BE_TOLD.test(asked))) return !justNews(asked)
   if (onlyAsksBack(answer) || (HANDS_OVER.test(answer) && !nods && !/^\s*(?:可以|能|行|好|同意)/u.test(first))) return false
-  // “看过了，没问题”报完事又点了头，按点头算；“弄好了，可以用了”只是在说东西能用了。
-  if (reportsDone(answer)) return !ASKS_TO_BE_TOLD.test(asked) && rest.some(part => NOD.test(part))
+  // “看过了，方案可以”报完事又点了头，按点头算；“弄好了，可以用了”只是在说东西能用了。
+  if (reportsDone(answer)) return !ASKS_TO_BE_TOLD.test(asked) && rest.some(part => isNod(part) || AGREES_IN_PASSING.test(part.trim()) || CLEARS.test(part))
   const short = shortFirstClause(answer)
   if (!ASK_SHAPE.test(asked) && !REQUEST_SHAPE.test(asked) && !ASKS_TO_BE_TOLD.test(asked) && !TIMING_QUESTION.test(asked)) {
     return short && STATED_NEED.test(asked)

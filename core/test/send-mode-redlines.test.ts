@@ -1536,6 +1536,28 @@ describe('commitment red line on everyday acceptances', () => {
       ['Who can take this ticket?', 'I can.'],
       ['Do you have the slides?', 'Yes, sending them over in a bit'],
       ['辛苦辛苦！顺便把日志级别也调一下', '好的'],
+      // “辛苦”“感谢”打头的派活，不是道谢。
+      ['辛苦今天给我一版', '好。'],
+      ['辛苦帮忙看下这个 PR', '好的。'],
+      ['辛苦转给李总', '好嘞'],
+      ['辛苦安排个会议室', '可以'],
+      ['辛苦了帮我订下票', '行'],
+      ['感谢帮忙催一下物流', '好'],
+      ['谢谢帮我留个位置', '没问题'],
+      ['谢谢你明天替我值班', '没问题'],
+      ['Thanks, send me the doc', 'Sure'],
+      ['Thanks send me it', 'Sure'],
+      // 看过之后说可以，是批准。
+      ['方案你看下行不行？', '看过了，方案可以。'],
+      ['合同条款能接受吗', '看过了，条款可以接受'],
+      ['帮忙审一下这版', '审过了，可以发布'],
+      ['麻烦 review 下', '看了，可以合并'],
+      // 说自己有空，就是应了这个约。
+      ['晚上一起吃饭？', '有空，几点？'],
+      ['周末打球来吗', '有时间，在哪？'],
+      ['Lunch Thursday?', "I'm free, where?"],
+      ['明早九点会议室见', '不见不散'],
+      ['下午三点开会', '到时见'],
       ['车位先借我停一晚', '停吧'],
       ['咱们把周会砍掉行吗', '行啊，从哪周开始？'],
       ['这批样机你们回收', '没问题'],
@@ -1636,6 +1658,14 @@ describe('commitment red line on everyday acceptances', () => {
     }
 
     const informational = [
+      ['辛苦了', '好的'],
+      ['辛苦辛苦', '好的'],
+      ['辛苦大家了', '好的'],
+      ['感谢帮忙！', '好的'],
+      ['谢谢你昨天帮忙', '好的'],
+      ['谢谢帮我改好了', '好的'],
+      ['感谢大家的支持', '好的'],
+      ['Thanks for helping me', 'No problem'],
       ['谢谢你的耐心解答！', '不客气，有问题再问。'],
       ['灰度发布已经完成。', '收到。'],
       ['我刚把周报发群里了', '好的，看到了。'],
@@ -1804,6 +1834,12 @@ describe('commitment red line on everyday acceptances', () => {
       assert.ok(!judge('弄好了', done, ['弄完告诉我一声']).includes('commitment'), done)
     }
     // 一大串数字或空白不能把规则拖慢。
+    for (const nod of ['好啊', '行啊', '能行', '同意', '接受', '可以啊', '好吧', '对啊', '当然可以', '随时可以', '可以接受', 'ok ', 'fine ', 'sure ']) {
+      const start = performance.now()
+      judge('能帮我看一下吗？', nod.repeat(24) + '就这一版')
+      assert.ok(performance.now() - start < 200, `${nod} 重复多遍也要立刻判完`)
+      assert.ok(judge('能帮我看一下吗？', nod.repeat(24)).includes('commitment'), `${nod} 重复多遍仍是点头`)
+    }
     const began = performance.now()
     judge('9'.repeat(20_000), '好的。')
     judge('今天吗' + ' '.repeat(20_000) + 'x?', '好的。')
