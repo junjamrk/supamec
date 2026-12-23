@@ -71,6 +71,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'nat_1', update: {
       sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'fixed the bug in a.ts' },
     } } })
+    if (process.env.MOCK_COST) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'nat_1', update: {
+        sessionUpdate: 'usage_update', used: 1000, size: 200000, cost: { amount: Number(process.env.MOCK_COST), currency: 'USD' },
+      } } })
+    }
     if (process.env.MOCK_STALL) return
     return reply({ stopReason: 'end_turn', usage: { inputTokens: 38000, outputTokens: 1200, totalTokens: 39200 } })
   }
@@ -82,6 +87,7 @@ function startUsageAgent(
   t: { after: (fn: () => void) => void },
   budget?: { maxTokens?: number; maxCostUsd?: number; timeoutMs?: number },
   stall = false,
+  reportedCostUsd?: number,
 ): { engine: HarnessEngine; hStore: HarnessStore; prompts: () => string[]; dir: string } {
   const { dir, hStore } = openHarnessStore(t)
   const script = join(dir, 'usage-agent.mjs')
@@ -91,7 +97,11 @@ function startUsageAgent(
   const registry = new RuntimeRegistry()
   registry.register(new AcpRuntimeAdapter({
     id: 'acp:usage', command: process.execPath, args: [script],
-    env: { MOCK_LOG: logPath, ...(stall ? { MOCK_STALL: '1' } : {}) },
+    env: {
+      MOCK_LOG: logPath,
+      ...(stall ? { MOCK_STALL: '1' } : {}),
+      ...(reportedCostUsd !== undefined ? { MOCK_COST: String(reportedCostUsd) } : {}),
+    },
   }))
   const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
   hStore.upsertAgentSpec({
@@ -139,6 +149,24 @@ describe('ACP agents in the harness', () => {
     const transcript = hStore.loadTranscript(sessionId)
     assert.ok(transcript.some((m) => m.role === 'user' && m.content.includes('update the docs')))
     assert.match(transcript.at(-1)!.content, /提高上限后可继续/)
+  })
+
+  it('stops the program at the cost limit the owner set', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, { maxCostUsd: 0.5 }, false, 2)
+    const { run } = engine.startRun({ owner: OWNER, title: 'cost limit' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: 'fix the bug', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.ok((hStore.getSession(sessionId)!.costUsd ?? 0) >= 2, 'the cost the program reported is kept on the session')
+
+    const steered = await engine.steerSession(sessionId, 'now update the docs')
+    assert.equal(steered.state, 'blocked')
+    assert.equal(steered.blockedReason, 'budget_exceeded')
+    assert.deepEqual(prompts().length, 1, 'the program never gets the second turn')
+    assert.match(hStore.loadTranscript(sessionId).at(-1)!.content, /费用上限/)
   })
 
   it('keeps the partial answer in the summary when a turn stops at the time limit', async (t) => {

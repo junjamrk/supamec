@@ -396,9 +396,17 @@ export function attachExternalRuntimeExecution(
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
           const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
             && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
+          // A usage_update reports the cost of every turn so far, so only its growth belongs to this turn.
+          const reportedCostUsd = (contextUsage as { costUsd?: number } | null)?.costUsd
+          const costDelta = typeof reportedCostUsd === 'number' && Number.isFinite(reportedCostUsd)
+            ? Math.max(0, reportedCostUsd - (current.costUsd ?? 0))
+            : 0
+          const maxCostUsd = spec?.budget?.maxCostUsd
+          const overCost = maxCostUsd !== undefined && maxCostUsd > 0
+            && (current.costUsd ?? 0) + costDelta >= maxCostUsd
           const stop = ev.stopReason === 'max_turn_requests' ? 'max_turns'
-            : overTokens ? 'max_tokens' : ev.stopReason
-          const notice = persistChat && stop ? limitNotice(stop, 1) : ''
+            : overTokens ? 'max_tokens' : overCost ? 'budget_exceeded' : ev.stopReason
+          const notice = persistChat && stop ? limitNotice(stop, 1, overCost) : ''
           const finalText = [ev.text?.trim() || outputText.trim(), notice].filter(Boolean).join('\n\n')
           core.store.runInTransaction(() => {
             if (persistChat && finalText) {
@@ -413,6 +421,7 @@ export function attachExternalRuntimeExecution(
                 outputTokens: extUsage?.outputTokens ?? 0,
                 totalTokens: rawTotalTokens,
                 turnsDelta: 1,
+                ...(costDelta > 0 ? { costUsd: costDelta } : {}),
               },
               evNow,
             )
