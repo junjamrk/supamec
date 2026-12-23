@@ -44,6 +44,7 @@
     "@earendil-works/pi-agent-core": "^1.8.0",
     "@larksuiteoapi/node-sdk": "^1.59.0",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@mtcute/node": "^0.32.9",
     "@slack/socket-mode": "^3.2.0",
     "@slack/web-api": "^8.8.0",
     "ai": "^7.0.186",
@@ -56,13 +57,5 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.8.2"
-  },
-  "peerDependencies": {
-    "@mtcute/node": "^0.32.9"
-  },
-  "peerDependenciesMeta": {
-    "@mtcute/node": {
-      "optional": true
-    }
   }
 }
