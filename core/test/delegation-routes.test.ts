@@ -244,6 +244,20 @@ const READ_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Program
   { name: 'engine read_board in the shared run', run: fx => fx.mcp('read_board', { limit: 50 }) },
   { name: 'REST switch model on another run', run: fx => fx.rest(`harness/sessions/${fx.privOther.sessionId}/model`, 'POST', { model: 'internal/other' }) },
   { name: 'REST resume on another run', run: fx => fx.rest(`harness/sessions/${fx.privOther.sessionId}/resume`, 'POST', {}) },
+  ...(['REST events of its own run', 'a workflow wait step that names the private session as the reader'] as const).map(name => ({
+    name, says: false,
+    async run(fx: ProgramFixture) {
+      // The owner's words to a private assistant are recorded without a tag of their own.
+      const event = fx.store.harness.appendEvent({
+        runId: fx.run.runId, sessionId: fx.privChild.sessionId, kind: 'session.steered', taintTags: [],
+        payload: { action: 'steer', message: SECRET_TEXT }, nowMs: Date.now(),
+      })
+      if (name.startsWith('REST')) return await fx.rest(`harness/runs/${fx.run.runId}/events?format=json`)
+      return await fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 'w', tool: 'wait', args: {
+        waitFor: 'any_event', forSessionId: fx.privChild.sessionId, afterSeq: event.seq - 1, timeoutMs: 200,
+      } }] })
+    },
+  })),
   { name: 'REST transcript of a private session', run: fx => fx.rest(`harness/sessions/${fx.privChild.sessionId}/transcript`) },
   { name: 'REST board of another run', run: fx => fx.rest(`harness/runs/${fx.other.runId}/board`) },
   { name: 'engine steer on its own private child', run: fx => fx.mcp('steer', { sessionId: fx.privChild.sessionId, message: 'hello' }) },

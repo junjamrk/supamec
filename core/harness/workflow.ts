@@ -23,6 +23,8 @@ import {
   type WorkflowStepOutcome,
 } from './types.ts'
 
+const STEP_OUTCOMES: readonly string[] = ['child_completed', 'child_blocked', 'approval_required']
+
 export class WorkflowExecutor {
   private readonly core: HarnessCoreState
   private engine?: HarnessEngineLike
@@ -152,10 +154,14 @@ export class WorkflowExecutor {
     const agentHandles = new Map<string, string>(Object.entries(input.handles ?? {}))
     const stepOutputsById = new Map<string, unknown>()
     const stepSessions = new Set<string>()
-    // The wakeups each step had raised when this workflow took its outcome. Anything later is still owed.
+    // The outcome each step had raised when this workflow took it. A step's messages, an earlier result
+    // that was still pending and anything later are not in this reply, so they are still owed.
     const told = new Map<string, string[]>()
-    const saidBy = (stepId: string) => input.sessionId
-      ? this.core.store.listPendingWakeups(input.sessionId).filter(item => item.sourceSessionId === stepId).map(item => item.id) : []
+    const owedBefore = new Set<string>()
+    const pendingFrom = (stepId: string) => input.sessionId
+      ? this.core.store.listPendingWakeups(input.sessionId).filter(item => item.sourceSessionId === stepId) : []
+    const saidBy = (stepId: string) => pendingFrom(stepId)
+      .filter(item => STEP_OUTCOMES.includes(item.kind) && !owedBefore.has(item.id)).map(item => item.id)
     const ctx: EngineToolInvocationContext = {
       engine,
       runId: input.runId,
@@ -266,6 +272,7 @@ export class WorkflowExecutor {
         }
         targetSessionId = existingSess.sessionId
         reusedSession = true
+        for (const item of pendingFrom(targetSessionId)) owedBefore.add(item.id)
         branchSessions?.add(targetSessionId)
         if (agentSpec.outputSchema) {
           configureSessionFinishContract(this.core, targetSessionId, {

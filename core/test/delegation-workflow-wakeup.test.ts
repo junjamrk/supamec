@@ -341,6 +341,36 @@ describe('A workflow never interrupts the caller that is waiting for it', () => 
     assert.equal(told(), 2, 'the step was reported before, but this is a separate turn')
   })
 
+  it('keeps a late step from cancelling the next workflow, also when it finished while the caller was blocked', async (t) => {
+    const fx = fixture(t, { coder: { delayMs: 500, text: 'LATE' }, checker: { delayMs: 700, text: 'CHECKED' } })
+    const caller = await fx.makeCaller('program')
+    await fx.callWorkflow(caller, { mode: 'pipeline', steps: [agentStep('a', 'coder', 'write it', 200)] })
+    fx.store.harness.updateSession(caller.sessionId, { state: 'blocked', blockedReason: 'policy_approval_required' }, Date.now())
+    await delay(900)
+    fx.store.harness.updateSession(caller.sessionId, { state: 'running', blockedReason: null }, Date.now())
+    const second = fx.callWorkflow(caller, { mode: 'pipeline', steps: [agentStep('b', 'checker')] })
+    await delay(300)
+    await fx.harness.flushWakeups(caller.sessionId)
+    assert.equal((await second).ok, true)
+    assert.deepEqual(fx.steersTo(caller.sessionId), [])
+  })
+
+  it('counts only the outcome of this step as told, not its messages or an earlier result', async (t) => {
+    const fx = fixture(t, { coder: { delayMs: 400, text: 'JOB DONE' } })
+    const caller = await fx.makeCaller('program')
+    const step = () => fx.store.harness.listSessions({ runId: caller.runId }).find(s => s.agentSpecId === 'coder')
+    const owed = () => fx.harness.listPendingWakeups(caller.sessionId).map(w => w.kind).sort()
+    const first = fx.callWorkflow(caller, { mode: 'pipeline', steps: [agentStep('a', 'coder', 'job one', 200)] })
+    for (let i = 0; i < 100 && !step(); i += 1) await delay(10)
+    fx.harness.postBoard({ runId: caller.runId, fromSessionId: step()!.sessionId, toSessionId: caller.sessionId, topic: 'warning', body: 'this drops a table', wakeRecipient: true })
+    assert.match(String((await first).error), /its result will follow/u)
+    await delay(700)
+    assert.deepEqual(owed(), ['child_completed', 'message_received'])
+    const again = await fx.callWorkflow(caller, { mode: 'pipeline', handles: { a: step()!.sessionId }, steps: [agentStep('a', 'coder', 'job two')] })
+    assert.equal(again.ok, true)
+    assert.deepEqual(owed(), ['child_completed', 'message_received'], 'the promised first result and the warning are still owed')
+  })
+
   it('holds the wakeups of a nested workflow too', async (t) => {
     const fx = fixture(t, { coder: { delayMs: 30, text: 'CODE' }, checker: { delayMs: 30, text: 'CHECKED' } })
     const caller = await fx.makeCaller('chief')
