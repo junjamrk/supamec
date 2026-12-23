@@ -9,6 +9,7 @@ import { SessionPreferences } from '../sessions/state.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { PerceptionJudge } from '../perception/judge.ts'
+import { ReadingWork } from '../reading/work.ts'
 import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
@@ -74,12 +75,14 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     assert.ok(store.transaction(() => store.ingest('slack', row, dm, true, row.occurredAt, member)))
   }
 
-  /** `queuedMs` is how long the message waited in the reading queue before the twin read it. */
-  async function arm(prepared?: { queuedMs: number; replyRisk?: string }) {
+  /** `queuedMs` is how long the message waited in the reading queue before the twin read it.
+   * `releasedMs` ties the reply to a predecessor that finished that long ago, `followUp` makes it a clock-driven nudge. */
+  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean }) {
     for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
       await clock.advanceBy(1000)
       archive(add(author, body))
     }
+    const request = history[1]!
     const directory = await sessionDirectory(deps, owner)
     const record = directory.get(directory.attribute({ stream: dm })[0]!)!.record
     new SessionPreferences(store.rawDb).apply(record, { level: 'auto_undo' }, now())
@@ -87,6 +90,12 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     const row = add(peer, '说明书是哪一版？')
     archive(row)
     const receivedAt = now()
+    const lane = { key: 'lane-1', client: { archiveAccess: 'private' }, scope: { owner, project: 'demo', connector: 'slack',
+      sessionOwner: member, stream: dm, aliases: [], sensitivity: 'unknown', session: record.id, direct: true, timeZone: 'UTC' } }
+    if (prepared?.followUp) {
+      store.context.services.readingLane = () => lane as never
+      new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt, true, true, 'direct')
+    }
     if (prepared) await clock.advanceBy(prepared.queuedMs)
     route.confirmHead = confirmHead
     const key = await handleInbound({
@@ -99,6 +108,9 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
       owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt,
       replyText: reply, model: 'fixture-a', needsOwner: true, current: () => true, stillAllowed: () => true,
       replyRisk: prepared.replyRisk,
+      ...(prepared.releasedMs !== undefined && { task: { scope: lane.key, version: 'fixture', item: 'item-1',
+        anchor: request.id, proof: 'proof-1', completion: row.id, releasedAt: now() - prepared.releasedMs } }),
+      ...(prepared.followUp && { followUp: { kind: 'time', scope: lane.key, version: 'fixture', event: row.id } }),
     } as never)
     assert.ok(key, '应已拟好草稿')
     return { key, record, row }
@@ -179,17 +191,6 @@ describe('unattended session sends', () => {
     assert.deepEqual([held.executed, held.intent.autonomy, held.reason], [false, 'ask', 'session_not_allowed'])
     assert.deepEqual(lab.sent, [])
   })
-
-  it('caps a reply at ask when its message waited in the reading queue past the same window', async t => {
-    const lab = conversation(t, '在的，你现在过来吧。')
-    const stale = await lab.arm({ queuedMs: UNATTENDED_EXPIRATION_MS + 1000, replyRisk: 'clear' })
-    assert.equal(lab.gate.getIntent(owner, stale.key)?.autonomy, 'ask')
-    assert.deepEqual(lab.sent, [], '积压 14 小时的来信不能自动回')
-
-    const fresh = conversation(t, '在的，你现在过来吧。')
-    const quick = await fresh.arm({ queuedMs: 1000, replyRisk: 'clear' })
-    assert.equal(fresh.gate.getIntent(owner, quick.key)?.autonomy, 'auto_undo')
-  })
 })
 
 describe('overdue and backlogged automatic replies', () => {
@@ -219,6 +220,24 @@ describe('overdue and backlogged automatic replies', () => {
     const fresh = conversation(t, '在的，你现在过来吧。')
     const quick = await fresh.arm({ queuedMs: 1000, replyRisk: 'clear' })
     assert.equal(fresh.gate.getIntent(owner, quick.key)?.autonomy, 'auto_undo')
+
+    // 催办由时钟触发，本来就绑在几小时前的那条消息上，不算积压。
+    const nudge = conversation(t, '想确认一下，新时间是明天下午三点吗？')
+    const timed = await nudge.arm({ queuedMs: UNATTENDED_EXPIRATION_MS + 1000, replyRisk: 'clear', followUp: true })
+    assert.equal(nudge.gate.getIntent(owner, timed.key)?.autonomy, 'auto_undo')
+
+    // 等前件的回复从放行它的那次办结算起，收信多久以前都一样。
+    const released = conversation(t, '在的，你现在过来吧。')
+    const ready = await released.arm({ queuedMs: UNATTENDED_EXPIRATION_MS + 1000, replyRisk: 'clear', releasedMs: 1000 })
+    assert.equal(released.gate.getIntent(owner, ready.key)?.autonomy, 'auto_undo')
+
+    // 停机数小时后才读到的办结，答案同样不一定还对得上。
+    const late = conversation(t, '在的，你现在过来吧。')
+    const held = await late.arm({
+      queuedMs: UNATTENDED_EXPIRATION_MS + 1000, replyRisk: 'clear', releasedMs: UNATTENDED_EXPIRATION_MS + 1000,
+    })
+    assert.equal(late.gate.getIntent(owner, held.key)?.autonomy, 'ask')
+    assert.deepEqual(late.sent, [], '恢复后才读到的办结不能自动回')
   })
 })
 

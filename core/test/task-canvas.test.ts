@@ -15,12 +15,13 @@ function board(t: TestContext, titles: Record<string, string>) {
   const store = new Store(':memory:')
   t.after(() => { store.close() })
   const now = new Date()
-  const record = (id: string, title: string) => JSON.stringify({
-    id, state: 'pending_me', category: 'work', systemOfRecord: 'github.pr', entityKey: 'e-' + id.slice(0, 6),
+  const proof = { kind: 'observation', ref: 'observation/private/1' }
+  const record = (id: string, title: string, done?: string) => JSON.stringify({
+    id, state: done ? 'done' : 'pending_me', category: 'work', systemOfRecord: 'github.pr', entityKey: 'e-' + id.slice(0, 6),
     conclusion: title, direction: 'owe_other', pendingSince: now.toISOString(), priority: 'P2', priorityReason: 'x',
-    streams: [], evidence: [{ kind: 'observation', ref: 'observation/private/1' }],
-    history: [{ state: 'pending_me', occurredAt: now.toISOString(), reason: 'r',
-      evidence: [{ kind: 'observation', ref: 'observation/private/1' }] }],
+    streams: [], evidence: [proof], ...(done && { resolution: { ...proof, terminal: true } }),
+    history: [{ state: 'pending_me', occurredAt: now.toISOString(), reason: 'r', evidence: [proof] },
+      ...(done ? [{ state: 'done', occurredAt: done, reason: 'merged', evidence: [proof] }] : [])],
   })
   const loops = new ResponsibilityLoops(store.rawDb, () => now.getTime())
   for (const [id, title] of Object.entries(titles)) {
@@ -42,7 +43,9 @@ function board(t: TestContext, titles: Record<string, string>) {
     { requestId: randomUUID(), baseVersion: (await view()).version, action, from, to, kind: 'wait' })
   const release = (id: string) =>
     loops.update(id, { phase: 'released', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!) })
-  return { store, view, act, release }
+  const finish = (id: string, at: string) =>
+    loops.update(id, { phase: 'done', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!, at) })
+  return { store, view, act, release, finish }
 }
 
 describe('任务画布的等待线', () => {
@@ -66,6 +69,19 @@ describe('任务画布的等待线', () => {
     assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [])
     assert.equal(removed.cards.find(card => card.id === second)?.readiness, 'ready')
     assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
+  })
+
+  it('前件在聊天之外办结，放行时刻取账本里这件事的最后一次状态变化', async t => {
+    const [first, second] = [idOf('A'), idOf('B')]
+    const { store, act, finish } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
+    await act('link', first, second)
+    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
+
+    const merged = '2026-12-23T01:00:00.000Z'
+    finish(first, merged)
+    const permit = await taskPermit(store, owner, { item: second }, Date.now())
+    assert.equal(permit?.ticket.releasedAt, Date.parse(merged), '合并的改动同样说得出办结时刻')
+    assert.deepEqual([...permit!.completed], [], '聊天之外的办结没有可核对的回复原话')
   })
 
   it('两端都看不见时不接受删除，连线仍要求两端都在', async t => {

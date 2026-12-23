@@ -140,10 +140,13 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const risk = prepared?.replyRisk
   // 新授权从这一次设置开始。早已入队的消息，不能因判断较慢而取得更高等级。
   const atReceipt = prepared && new SessionPreferences(store.rawDb).list(owner).get(record.id)?.autonomyAt
-  // 在队列里等了很久才读到的来信，答案已经不一定还对得上，交给本人过目。
+  // 在队列里等了很久才读到的来信，答案已经不一定还对得上，交给本人过目。积压从这条回复何时
+  // 答得上算起：催办由时钟触发，不按积压算；等前件的回复从放行它的那次办结算起。
+  const released = Number(prepared?.task?.releasedAt)
+  const answerableAt = Math.max(Number(prepared?.receivedAt), Number.isSafeInteger(released) ? released : 0)
   const needsReview = !!prepared && (risk === undefined || risk === 'unsure' ||
     atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
-    at - prepared.receivedAt > UNATTENDED_EXPIRATION_MS)
+    (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
   const resultSend = await gate.executeAutoSend({
     ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,
     inboundRisk: risk === 'commitment' || risk === 'sensitive_disclosure' ? risk : undefined,
