@@ -1,0 +1,1 @@
+{"name":"supamec-claude-code","version":"1.0.0","private":true,"dependencies":{"@agentclientprotocol/claude-agent-acp":"0.119.2","@anthropic-ai/claude-code":"2.1.356"}}

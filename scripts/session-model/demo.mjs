@@ -5,7 +5,7 @@ import childProcess from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { subscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { createServer, Socket } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
@@ -66,7 +66,13 @@ writeFileSync(join(workspace, 'sample.txt'), 'sample before\n')
 writeFileSync(join(workspace, 'dirty.txt'), 'keep my local edit\n')
 const fixtures = programLab && await import('../connect-reading/fixture-program.mjs')
 const programs = fixtures && fixtures.installPrograms(bin, { programs: ['codex', 'claude'] })
-const fixtureBinary = file => programs && Object.values(programs.paths).includes(file) && realpathSync(file) === file
+const { programLaunch } = await import('../../core/runtime/programs/launch.ts')
+const fixtureBinary = (file, args) => [...Object.values(programs?.paths ?? {}), ...(provider ? [join(bin, 'pi')] : [])].find(command => {
+  if (file === command) return realpathSync(command) === command
+  const protectedLaunch = programLaunch(command, [], home)
+  return file === protectedLaunch.command && protectedLaunch.args.length > 0 &&
+    protectedLaunch.args.every((value, i) => value === args[i]) && realpathSync(command) === command
+})
 const providerLab = readingLab && process.argv.includes('--with-provider')
 const mixed = liveReading && process.argv.includes('--mixed-reading') && await import('../connect-reading/mixed-fixture.mjs')
 const historyLab = liveReading && process.argv.includes('--archive')
@@ -79,6 +85,7 @@ const temporaryKeychain = providerLab ? { path: join(root, 'provider-fixture.key
 const provider = providerLab && await (await import('../connect-reading/fixture-server.mjs')).startFixture({
   report: !process.argv.includes('--estimate-usage'),
   respond: async (body) => {
+    if (body.messages?.at(-1)?.content === 'OK') return 'OK'
     if (readingGate && body.model === 'fixture-a') {
       const prompt = body.messages?.at(-1)?.content
       const request = prompt?.startsWith('{') && JSON.parse(prompt)
@@ -104,7 +111,25 @@ if (provider && liveReading && process.argv.includes('--metered')) {
     return localFetch(value.startsWith(prefix + '/') ? provider.url + value.slice(prefix.length) : input, init)
   }
 }
+if (provider) {
+  const { installLoopbackPi } = await import('../twin-direction/loopback-pi.mjs')
+  installLoopbackPi(bin, [provider.url], process.argv.includes('--metered') ? provider.url : undefined)
+}
+
 const fixtureEnv = { HOME: home, PATH: bin, DEMO_WORKSPACE: workspace, TMPDIR: root, MEC_NETWORK_DISABLED: '1' }
+function programOptions(file, args, options) {
+  const command = !options?.shell && fixtureBinary(file, args)
+  if (!command) return
+  if (command !== join(bin, 'pi')) return { ...options, env: fixtureEnv }
+  const env = { ...fixtureEnv }
+  for (const key of ['HOME', 'SUPAMEC_PROVIDER_KEY', 'SUPAMEC_CATALOG_URL', 'SUPAMEC_WIRE', 'PI_CODING_AGENT_DIR']) {
+    if (options?.env?.[key]) env[key] = options.env[key]
+  }
+  for (const dir of [env.HOME, env.PI_CODING_AGENT_DIR]) {
+    if (dir && !realpathSync(dir).startsWith(root + '/')) blocked()
+  }
+  return { ...options, env }
+}
 
 // Core never needs a client socket. The Web worker has its own Node builtins and fixed loopback target.
 function blocked() {
@@ -129,11 +154,11 @@ if (providerLab) {
   }
 }
 childProcess.spawn = (file, args, options) => {
-  if (fixtureBinary(file) && !options?.shell) {
-    return spawn(file, args, { ...options, env: fixtureEnv })
-  }
+  const fixture = programOptions(file, args, options)
+  if (fixture) return spawn(file, args, fixture)
   if (file !== localCommand || args.length !== 1 || args[0] !== agentScript || options?.cwd !== workspace || options.shell) blocked()
-  const env = { HOME: home, PATH: bin, DEMO_WORKSPACE: workspace, ...(assistantNotes && { DEMO_ASSISTANT_NOTES: '1' }) }
+  const env = { HOME: home, PATH: bin, DEMO_WORKSPACE: workspace, ...(assistantNotes && { DEMO_ASSISTANT_NOTES: '1' }),
+    ...(process.argv.includes('--trace-tasks') && { DEMO_TRACE_TASKS: '1' }) }
   return spawn(file, args, { cwd: workspace, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
 }
 // Checkpoints use Git plumbing in a private object store. The source Git directory is read-only.
@@ -141,11 +166,13 @@ const privateStore = join(stateDir, 'checkpoints') + '/'
 const privateOperations = Object.freeze(['init', 'hash-object', 'update-index', 'write-tree', 'update-ref', 'diff-tree', 'cat-file'])
 const gitPrefix = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never']
 childProcess.execFile = (file, args, options, callback) => {
-  if (fixtureBinary(file) && !options?.shell) return runFile(file, args, { ...options, env: fixtureEnv }, callback)
+  const fixture = programOptions(file, args, options)
+  if (fixture) return runFile(file, args, fixture, callback)
   return blocked()
 }
 childProcess.execFile[promisify.custom] = (file, args, options) => {
-  if (fixtureBinary(file) && !options?.shell) return execute(file, args, { ...options, env: fixtureEnv })
+  const fixture = programOptions(file, args, options)
+  if (fixture) return execute(file, args, fixture)
   if (file !== 'git' || options.shell || !gitPrefix.every((a, i) => args[i] === a)) blocked()
   const rest = args.slice(gitPrefix.length)
   if (options.cwd === workspace) {
@@ -474,7 +501,12 @@ async function demoSources(demo) {
 async function run(demo, sourceAdapters, stopping) {
   const { streams, fixtureVault, ledgerClock } = demo
   const triageModel = await triageForStart(() => daemon.roleRouters.triage.requireUsage(), demo.triageParty)
+  const captureAlerts = liveReading && process.argv.includes('--capture-alerts')
   const daemon = createSuperAgentDaemon({
+    ...(captureAlerts && { notifier: (title, body) => {
+      appendFileSync(join(stateDir,'test-notices.jsonl'),JSON.stringify({title,body})+'\n')
+      return true
+    } }),
     sourceAdapters,
     versionBrainPages: false,
     ...(learn && { clock: ledgerClock }),
@@ -488,7 +520,8 @@ async function run(demo, sourceAdapters, stopping) {
     config: {
       owner, tenant: 'demo', stateDir, apiPort: 0, observeOnly: !catalog && !slack, capabilities: { write: Boolean(catalog || slack) },
       packs: { enabled: [demoPack.id, workPack.id, github.id], config: { demo: {} } },
-      ...((chatTriage || liveReading) && { chatIntake: { idleFlushMs: 200, ...(liveReading && { digestMs: 1500 }) } }),
+      ...((chatTriage || liveReading) && { chatIntake: { idleFlushMs: 200, ...(liveReading && !process.argv.includes('--standard-briefing') && { digestMs: 1500 }) } }),
+      ...(captureAlerts && { proactivity: { macosNotifications:true, frontAppPoll:false } }),
       ...(process.argv.includes('--brief-disabled') && { proactivity: { briefingEnabled: false } }),
       ...(process.argv.includes('--brief-empty') && { proactivity: { briefingTimes: [] } }),
       ...(process.argv.includes('--brief-custom') && { proactivity: { briefingTimes: ['11:15', '08:34'] } }),
@@ -548,7 +581,7 @@ async function run(demo, sourceAdapters, stopping) {
           const input = JSON.parse(Buffer.from(command.slice(8), 'base64url').toString('utf8'))
           assert(Number.isSafeInteger(input.advance) && input.advance >= 0)
           if (advanceClock) advanceClock(input.advance)
-          for (const row of input.rows) slack.injectSlackMessage(row.room, row.text)
+          for (const row of input.rows) slack.injectSlackMessage(row.room, row.text, row)
           if (liveReading && process.argv.includes('--replay-edits') && typeof input.edit === 'string') {
             slack.editSlackMessage(input.edit)
           }

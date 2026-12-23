@@ -1,12 +1,20 @@
+import { cancelBlocked, resumeTasks, taskPermit } from '../reading/task-gate.ts'
+import { saveRelation } from '../reading/task-relations.ts'
+import { namesSubject, progressAction } from '../reading/progress.ts'
+import { dueFollowUps, followUpActive } from '../reading/follow-up.ts'
+import { SessionPreferences } from '../sessions/state.ts'
 import { attributed, DecisionParts, type Adoption } from '../reading/decision-parts.ts'
 import { DispatchEvidence, isReadingEcho, type ReadingReference } from '../reading/evidence.ts'
 import { references } from '../reading/references.ts'
 import { projectReading } from '../reading/projection.ts'
 import { digestRequest, grounded, validHeading } from '../reading/window.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { typedBySender } from '../sessions/reply-context.ts'
+import { twinCards, twinPages, wakePages, wakeSources } from '../reading/twin.ts'
 import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { readJudgment } from '../reading/rubric.ts'
-import { actionFrom, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
+import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
 import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
 import type { LinkedSignal } from '../storage/chat-links.ts'
@@ -14,7 +22,7 @@ import { ruleItem } from '../rules/facts.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { Clock, ModelPort } from '../ports.ts'
 import { artifactEvidence, artifactSensitivity, readingLine } from '../reading/artifacts.ts'
-import type { Candidates, ReadingWork, WorkBatch } from '../reading/work.ts'
+import type { Candidates, ReadingWork, WorkBatch, WorkItem } from '../reading/work.ts'
 import type { SavedChatSignal } from '../storage/chat-intake.ts'
 import { sameProject, type CrossRoomChats, type ChatLane as Lane, type ChatAccess as Access } from './chat-cross-room.ts'
 import { accepted, chatEntity, intakeEligibility, transition, type ChatItem, type ChatLine, type ChatScope, type ChatVerdict } from './chat-intake.ts'
@@ -32,7 +40,7 @@ interface Sources {
 
 interface Hooks {
   permitsReading(lane: Lane, job: Pick<WorkBatch, 'stage'>): boolean
-  intervalMs(lane: Lane, job: WorkBatch): number
+  intervalMs(lane: Lane, job: WorkBatch): number | undefined
   assess(lane: Lane, at: number): void
   refuse(lane: Lane, lines: ChatLine[], sensitivity: ChatScope['sensitivity']): void
   enroll(lane: Lane, version: string, signal: SavedChatSignal): void
@@ -134,7 +142,7 @@ export function createBatchReader(input: {
     return candidates
   }
 
-  async function prepareSubjects(l: Lane, access: Access, batch: Map<Ref, ChatLine>) {
+  async function prepareSubjects(l: Lane, access: Access, batch: Map<Ref, ChatLine>, live: boolean) {
     const fresh = [...batch.values()]
     const { past, all } = await history(l, access, fresh, batch)
     const open = [...(await sources.projected(l, access, fresh[0]!.at)).values()].filter(i => i.data.state !== 'done')
@@ -142,6 +150,8 @@ export function createBatchReader(input: {
     const refs = new Map<Ref, Candidates>()
     const subjects: Subject[] = []
     const dependencies = new Map<Ref, ReadingReference[]>()
+    const pages = new Map<Ref, Awaited<ReturnType<typeof wakePages>>>()
+    const materials = wakeSources(sources)
     const evidence = dispatchEvidence()
     const forwards = new Map<Ref, NonNullable<Awaited<ReturnType<CrossRoomChats['candidate']>>>>()
     let sensitivity = artifactSensitivity(store, l, [...all.keys(), ...open.map(item => item.anchor)])
@@ -172,19 +182,41 @@ export function createBatchReader(input: {
         titles.push(other.title)
       }
       const parent = message.replyTo && all.get(message.replyTo)
-      const eligible = open.filter(i => i.data.pendingSince <= message.at)
-        .sort((a, b) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo) || b.data.pendingSince.localeCompare(a.data.pendingSince))
-      for (const item of eligible) {
-        if (candidates.length === 2) break
+      // 只给两个候选。说清楚事由的那件先挑进来，否则三件以上时较早的事永远选不到。
+      const named = (item: ChatItem) => Number(namesSubject(message.text, item.data.conclusion))
+      const asked = (a: ChatItem, b: ChatItem) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo)
+        || b.data.pendingSince.localeCompare(a.data.pendingSince)
+      const eligible = open.filter(i => i.data.pendingSince <= message.at).sort(asked)
+      const picked: ChatItem[] = []
+      for (const item of [...eligible].sort((a, b) => named(b) - named(a))) {
+        if (candidates.length + picked.length === 2) break
         if (!select(local(item.anchor, item.peer))) continue
+        picked.push(item)
+      }
+      // 挑中之后仍按原来的次序报出：引用的那件在前，其次最近。挑选顺序不改变甲乙。
+      for (const item of picked.sort(asked)) {
         candidates.push({ event: item.anchor, scope: l.key, version: access.version, item: item.data.id })
         titles.push(item.data.conclusion)
       }
       refs.set(message.id, candidates)
-      subjects.push({ line: message, candidates: titles, parent: parent && select(local(parent.id)) ? parent.text : undefined })
+      // 停机期间收到的消息同样可能是「办完了」。只有起草回复仍然限于实时。
+      const roles = candidates.map(c => {
+        const item = c.scope === l.key && eligible.find(i => i.data.id === c.item)
+        return item ? item.data.direction === 'owe_other' ? 'owner' : item.peer === message.author ? 'speaker' : 'other' : null
+      })
+      const responsible = roles.some(Boolean) ? roles : undefined
+      const material = live && (!l.client.projectPerception || l.client.readsConversation)
+        ? await wakePages(store, materials, l, access.version, message,
+          candidates.filter(c => c.scope === l.key && c.version === access.version).map(c => c.event),
+          dispatchEvidence(), () => clock.now()) : undefined
+      if (material) pages.set(message.id, material)
+      const cards = material?.sensitivity
+      if (cards === 'l4' || (sensitivity === 'normal' && cards === 'unknown')) sensitivity = cards
+      subjects.push({ line: message, candidates: titles, responsible, ...material?.context,
+        parent: parent && select(local(parent.id)) ? parent.text : undefined })
       dependencies.set(message.id, quoted)
     }
-    return { subjects, refs, open, forwards, past, all, sensitivity, evidence, dependencies }
+    return { subjects, refs, open, forwards, past, all, sensitivity, evidence, dependencies, pages }
   }
 
   async function graph(l: Lane, job: WorkBatch, batch: Map<Ref, ChatLine>) {
@@ -223,6 +255,79 @@ export function createBatchReader(input: {
     if (memories.length) return { ownerAliases: [], entityAliases: [], activeRules: [], openLoops: [], memories }
   }
 
+  async function background(l: Lane, access: Access, line: ChatLine, entry: WorkItem, context: ReadingContext,
+    evidence: DispatchEvidence) {
+    const { past } = await history(l, access, [line], new Map([[line.id, line]]))
+    const recent = [...past.values()].filter(m => evidence.optional(l, access.version, m.id))
+    const { cards, local, outside, sensitivity, frameCurrent } = await twinCards(store, sources, l, access.version, line, { entry }, evidence, () => clock.now())
+    const refs = new Set([...local, ...recent.map(m => m.id)])
+    const own = artifactSensitivity(store, l, refs)
+    context.sensitivity = sensitivity === 'l4' || (own === 'normal' && sensitivity === 'unknown') ? sensitivity : own
+    const untrusted = outside || [...refs].some(id => {
+      const row = store.archive.forAccount(id, l.scope)
+      return !row || !typedBySender(row)
+    })
+    const peer = line.own ? recent.findLast(m => !m.own)?.author : line.author
+    const pages = () => twinPages(store, l.scope, peer ?? line.author, clock.now().getTime())
+    const snapshot = pages()
+    return {
+      peer, claimRevisions: snapshot.claimRevisions,
+      twin: { aboutYou: snapshot.aboutYou, person: snapshot.person, cards, recent: recent.map(({ at, own, text }) => ({ at, own, text: text.slice(0, 1200) })) },
+      untrusted, current: () => frameCurrent() && isDeepStrictEqual(snapshot, pages()),
+    }
+  }
+
+  async function followUp(owner: string) {
+    const models = store.context.services.readingModels
+    if (!models) return
+    const now = () => clock.now().getTime()
+    for (const { lane, entry, action, line, level } of dueFollowUps(store, work, owner, now())) {
+      const { session } = entry
+      const { scope, version, event } = action
+      const permitsStage = () => hooks.permitsReading(lane, { stage: 'deep' })
+      if (!permitsStage() || signal.aborted) continue
+      const access = await sources.access(lane)
+      if (!access || access.version !== version || (access.kind !== 'dm' && !line.mentions.includes(lane.scope.sessionOwner))) continue
+      const permit = action.item && await taskPermit(store, owner, { scope, version, item: action.item, anchor: event }, now())
+      if (action.item && !permit) continue
+      const evidence = dispatchEvidence()
+      if (!action.receipt) evidence.include(lane, version, [event])
+      const context: ReadingContext = { source: lane.scope.connector, session, lane: 'live', signal,
+        sensitivity: lane.scope.sensitivity, permitsStage }
+      const material = await background(lane, access, line, entry, context, evidence)
+      if (!material.peer) continue
+      if (action.item && !material.twin.cards.some(c => c.current && (action.kind === 'time' || c.state === 'waiting_other'))) continue
+      const stillAllowed = () => (!permit || permit.current()) && !signal.aborted && sources.current(lane, version) && evidence.valid() && material.current()
+        && new SessionPreferences(store.rawDb).list(owner).get(session)?.level === level
+        && followUpActive(store, owner, session, action) && !store.outbound.isStopped(owner)
+      const verified = async () => stillAllowed() && (await sources.verifiedRows(lane, [event], access)).length === 1
+        && await evidence.confirmed(undefined, { lane, subjects: new Set([event]) }) && stillAllowed()
+      if (!await verified()) continue
+      const task = detailRequest(line, material.twin)
+      task.instruction += action.kind === 'time'
+        ? ' The meeting time has changed. Only propose a question checking the new time in the message. Never accept or confirm attendance.'
+        : ' The owner is waiting for a response. Only propose a short, polite question asking the other party for progress. If already answered return null.'
+      const result = await models.extract(task, { ...context, stillAllowed })
+      if (result.status !== 'answered' || !await verified()) continue
+      const { replyText, quote } = result.answers
+      const row = store.archive.forAccount(event, lane.scope)
+      if (!row || !line.text.includes(quote)) continue
+      let published: string | undefined
+      if (replyText && /[?？]$/u.test(replyText)) {
+        published = await store.context.services.readingDraft?.({
+          owner, connector: lane.scope.connector, member: lane.scope.sessionOwner, stream: lane.scope.stream,
+          version, event, rev: row.rev, receivedAt: entry.received, replyText, replyRisk: result.answers.replyRisk, claimRevisions: material.claimRevisions,
+          untrusted: material.untrusted, stillAllowed, model: result.usage.model, needsOwner: true, followUp: action, task: permit ? permit.ticket : undefined,
+        })
+      }
+      if (published || stillAllowed()) {
+        store.rawDb.prepare('UPDATE reading_items SET notified_at=?,draft=? WHERE scope=? AND version=? AND event=? AND draft IS NULL')
+          .run(now(), published ?? null, scope, version, event)
+        hooks.changed?.()
+      }
+    }
+  }
+
   async function extract(l: Lane, job: WorkBatch, access: Access, batch: Map<Ref, ChatLine>) {
     const models = store.context.services.readingModels
     if (!models) return work.wait(job, 'no_reading_source')
@@ -238,7 +343,10 @@ export function createBatchReader(input: {
     }
     if (job.stage === 'deep') {
       evidence.include(l, access.version, batch.keys())
-      await readDetail(store, work, l.scope, job, batch.get(job.ids[0]!)!, models, context, check, now)
+      const line = batch.get(job.ids[0]!)!
+      const recheck = async () => await check() && evidence.confirmed(undefined, { lane: l, subjects: new Set(job.ids) })
+      await readDetail(store, work, l.scope, job, line, models, context, recheck, now, entry =>
+        background(l, access, line, entry, context, evidence))
       hooks.changed?.()
       return
     }
@@ -248,7 +356,8 @@ export function createBatchReader(input: {
     const memory = await knowledge(l, access, [...batch.values()].map(line => line.at).sort()[0]!, evidence)
     if (!hooks.permitsReading(l, job)) return work.wait(job, 'depth')
     const request = (n: number) => digestRequest(l.scope, access.kind, new Map([...batch].slice(0, n)), open, memory)
-    const count = models.digestCount(batch.size, job.lane, request)
+    // 群的一个简报窗口只提交一次。预算不够时按原有准入规则等待，不能逐段偷跑。
+    const count = job.lane === 'live' && access.kind !== 'dm' ? batch.size : models.digestCount(batch.size, job.lane, request)
     if (count < batch.size) {
       batch = new Map([...batch].slice(0, count))
       job = { ...job, ids: [...batch.keys()] }
@@ -274,8 +383,8 @@ export function createBatchReader(input: {
       if (item.kind !== 'task' && item.kind !== 'commitment') continue
       const line = batch.get(item.id)!
       const decision = work.get(job, item.id)?.judgment
-      if (!decision || store.chats.atAnchor(job.scope, job.version, item.id)) continue
-      const action = actionFrom(line, { ...decision, needs_owner: item.kind === 'task', commitment: item.kind === 'commitment' })
+      if (store.chats.atAnchor(job.scope, job.version, item.id)) continue
+      const action = actionFrom(line, { urgency: decision?.urgency ?? 'normal', needs_owner: item.kind === 'task', commitment: item.kind === 'commitment' })
       if (action) choices.push({ ...action, summary: item.summary, quote: item.quote })
     }
     store.transaction(() => {
@@ -285,6 +394,7 @@ export function createBatchReader(input: {
         work.finding(job, item, at, result.call)
       }
       work.finishStage(job, 'digest', at, result.call)
+      hooks.resumeChecks(l, job.version)
       if (job.lane === 'live') hooks.assess(l, at)
     })
     hooks.changed?.()
@@ -300,7 +410,7 @@ export function createBatchReader(input: {
     if (job.stage === 'graph') return graph(l, job, batch)
     if (!hooks.permitsReading(l, job)) return work.wait(job, 'depth')
     if (job.stage !== 'judge') return extract(l, job, access, batch)
-    const { subjects, refs, open, forwards, past, all, sensitivity, evidence, dependencies } = await prepareSubjects(l, access, batch)
+    const { subjects, refs, open, forwards, past, all, sensitivity, evidence, dependencies, pages } = await prepareSubjects(l, access, batch, job.lane === 'live')
     if (!sources.current(l, version)) { work.wait(job, 'permission'); return }
     const models = store.context.services.readingModels
     if (!hooks.permitsReading(l, job)) return work.wait(job, 'depth')
@@ -312,6 +422,8 @@ export function createBatchReader(input: {
     }
     for (const id of batch.keys()) {
       for (const ref of dependencies.get(id) ?? []) evidence.quote(ref)
+      const material = pages.get(id)
+      if (material) evidence.includeMaterial(material.evidence, material.current)
     }
     evidence.include(l, version, batch.keys())
     const result = await decideConversation(models, model, { ...request, items: request.items.slice(0, count) }, {
@@ -333,7 +445,10 @@ export function createBatchReader(input: {
     if (!renewed.size) return
     batch = renewed
     job = { ...job, ids: [...batch.keys()] }
-    const decisions = new Map(job.ids.map(id => [id, readJudgment(result.answers[id])]))
+    const decisions = new Map(job.ids.map(id => {
+      const { progress: _progress, relation: _relation, ...judgment } = result.answers[id]!
+      return [id, readJudgment(judgment)]
+    }))
     const linked = new Map<Ref, LinkedSignal>()
     const choices: ChatVerdict[] = []
     for (const [id, message] of batch) {
@@ -345,6 +460,9 @@ export function createBatchReader(input: {
         const row = action && await forward.apply(attributed(result, action.kind === 'commitment' ? 'commitment' : 'needs_owner').judge, [action])
         if (row) { linked.set(id, row); continue }
       }
+      const update = candidate?.scope === l.key && candidate.version === version &&
+        progressAction(message, result.answers[id]?.progress, candidate, open)
+      if (update) { choices.push(update); continue }
       const action = actionFrom(message, answer)
       if (action && model && sources.current(l, version) && hooks.permitsReading(l, { stage: 'deep' })) {
         // An embedded host extracts the title only after the versioned judgment.
@@ -361,7 +479,8 @@ export function createBatchReader(input: {
     }
     if (!evidence.valid()) { work.wait(job, 'permission'); return }
     store.transaction(() => {
-      const next = work.window(job, now, hooks.intervalMs(l, job))
+      const interval = hooks.intervalMs(l, job)
+      const next = interval === undefined ? null : work.window(job, now, interval)
       for (const [id, decision] of decisions) {
         work.accept(job, id, decision, refs.get(id) ?? [], result.judge, result.call, now, next, result.adoption)
       }
@@ -372,6 +491,18 @@ export function createBatchReader(input: {
       projectActions(l, access, selected, open, past, all, choices, result.judge, result.adoption)
       for (const id of job.ids) {
         const signal = linked.get(id)?.signal ?? store.chats.atAnchor(l.key, version, id)?.signal
+        if (signal && !linked.has(id)) {
+          const message = batch.get(id)!
+          const source = store.archive.forAccount(id, l.scope)
+          const relation = source && typedBySender(source) ? result.answers[id]?.relation : undefined
+          saveRelation(store.rawDb, l.scope.owner, job, message, refs.get(id) ?? [], relation, now)
+          if (relation?.type === 'choice' && relation.choice !== 'none') cancelBlocked(store, l.scope.owner, now)
+        }
+        if (signal?.kind === 'resolution') resumeTasks(store, l.scope.owner)
+        if (signal?.progress) {
+          if (!decisions.get(id)?.should_speak) work.resolved(job, id, now)
+          continue
+        }
         if (!signal || signal.kind === 'resolution') continue
         const kind = signal.kind === 'commitment' ? 'commitment' : 'task'
         const source = attributed(result, kind === 'commitment' ? 'commitment' : 'needs_owner')
@@ -477,9 +608,10 @@ export function createBatchReader(input: {
     return true
   }
 
-  return async (l: Lane, job: WorkBatch) => {
+  async function read(l: Lane, job: WorkBatch) {
     if (excludeMuted(l, job)) return
     try { await readBatch(l, job) }
     finally { excludeMuted(l, job) }
   }
+  return { read, followUp }
 }

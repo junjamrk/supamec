@@ -13,7 +13,7 @@ async function checkReservations() {
   const base='https://metered.invalid/v1'
   const http=globalThis.fetch
   globalThis.fetch=(url,options)=>http(String(url).startsWith(base+'/')?service.url+String(url).slice(base.length):url,options)
-  const core=await isolate({allow:[service.url]})
+  const core=await isolate({allow:[service.url], metered:true})
   const {api,rows}=core
   const original=Date.parse('2026-12-20T23:59:58.000Z')
   const clock=new VirtualClock(original)

@@ -84,6 +84,12 @@ async function serveAgent() {
     } else if (method === 'session/prompt') {
       assert.equal(params.sessionId, sessionId)
       const prompt = params.prompt.filter(p => p.type === 'text').map(p => p.text).join('\n')
+      if (process.env.DEMO_TRACE_TASKS === '1') {
+        const task = prompt.split('\n').find(line => /^(?:Task: |Execute unlocked task )/u.test(line))
+        assert(task)
+        finish(model, id, 'Fixture completed: ' + task + '\n' + prompt.split('\n').at(-1).slice(0, 180))
+        continue
+      }
       if (prompt.includes('[library-check]')) {
         const marks = [...new Set(prompt.match(/MEMORY_PROBE_[A-Z]+/gu) ?? [])].sort()
         finish(model, id, '[library-check] ' + JSON.stringify({

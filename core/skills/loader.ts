@@ -69,7 +69,8 @@ export class SkillLoader implements SkillLoaderPort {
   constructor(options: SkillLoaderOptions = {}) {
     this.options = { ...options }
     this.stateDir = resolveMecPaths({ homeDir: options.home, stateDir: options.stateDir }).stateDir
-    this.publisher = new SkillPublisher({ home: options.home, stateDir: this.stateDir })
+    // 自动发布只写共享技能。接入程序或密钥不能顺手修改任何 CLI 目录。
+    this.publisher = new SkillPublisher({ home: options.home, stateDir: this.stateDir, sharedOnly: true })
     this.roots = skillRoots(options)
     this.debounceMs = Math.max(10, Math.floor(options.debounceMs ?? 80))
     this.onChange = options.onChange

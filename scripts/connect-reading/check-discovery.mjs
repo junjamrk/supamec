@@ -35,7 +35,11 @@ async function checkDiscovery() {
   const agent = id => agents.find(item => item.id === 'acp:' + id)
   const absent = async () => {
     const entries = await directory.refresh()
-    assert.equal(entries.length, 24)
+    // 方向第 5 节新增 Pi。原有 24 项仍须齐全，Pi 单列。
+    assert.equal(entries.filter(p => p.id !== 'pi').length, 24)
+    assert.equal(entries.length, 25)
+    assert.equal(new Set(entries.map(p => p.id)).size, 25)
+    assert.equal(entries.find(p => p.id === 'pi')?.label, 'Pi')
     assert(entries.every(s => s.state === 'not_installed' && !s.canRead && !s.action))
     assert.equal(agents.length, 0)
     assert(!existsSync(marker))

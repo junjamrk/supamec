@@ -1,4 +1,4 @@
-// Drives the installed Microsoft Edge (headless) through playwright-core, which lives outside the repo:
+// 隔离的 macOS 验收使用 Playwright 配套的无界面浏览器，其他环境沿用 Edge。
 //   npm install --prefix /tmp/pw playwright-core
 //   PLAYWRIGHT_CORE=/tmp/pw/node_modules/playwright-core node scripts/session-model/edge.mjs <url> <out-dir> [--lang=en] [--theme=dark] [--size=1440x960] [--pages=chief,brain-you]
 // Writes one PNG per page, pages.json, and errors.json (console errors, page errors, failed requests).
@@ -8,12 +8,22 @@ import { join } from 'node:path'
 import { capture } from './capture.mjs'
 
 const require = createRequire(import.meta.url)
+// 早期回放器会清空环境。没有指定缓存时，从临时 Playwright 包旁取配套程序。
+if (process.platform === 'darwin' && process.env.MEC_NETWORK_DISABLED === '1') {
+  process.env.PLAYWRIGHT_BROWSERS_PATH ??= '0'
+}
 const { chromium } = require(process.env.PLAYWRIGHT_CORE ?? 'playwright-core')
 
 const THEMES = { light: 'supamec-ligne-claire', dark: 'supamec-dakar-night' }
 
+export function launchBrowser(args, env = process.env) {
+  // 即使设置了 --use-mock-keychain，Edge 在空主目录中也会查找登录钥匙串。
+  const isolated = process.platform === 'darwin' && (env.MEC_NETWORK_DISABLED === '1' || env.HOME !== process.env.HOME)
+  return chromium.launch({ channel: isolated ? undefined : 'msedge', headless: true, args, env })
+}
+
 export async function openTab({ url, lang = 'zh', theme = 'light', width = 1440, height = 960 }) {
-  const browser = await chromium.launch({ channel: 'msedge', headless: true, args: ['--hide-scrollbars', '--font-render-hinting=none', '--disable-gpu', '--force-color-profile=srgb', '--disable-partial-raster'] })
+  const browser = await launchBrowser(['--hide-scrollbars', '--font-render-hinting=none', '--disable-gpu', '--force-color-profile=srgb', '--disable-partial-raster'])
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, locale: lang === 'en' ? 'en-US' : 'zh-CN', timezoneId: 'Asia/Shanghai' })
   await context.addInitScript(([lang, colorTheme]) => {
     // Sandboxed frames (pack surfaces) have no storage; seed only the app's own origin.

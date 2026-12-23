@@ -28,7 +28,7 @@ async function checkExcess() {
     return Response.json(body)
   }
 
-  const core = await isolate({allow: [service.url]})
+  const core = await isolate({allow: [service.url], metered: true})
   const { api, rows } = core
   const clock = new VirtualClock('2026-12-20T23:59:58Z')
   const settings = 'models/reading/limits'

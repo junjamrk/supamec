@@ -70,12 +70,16 @@ export interface UserSessionConnector {
   status(): Promise<{ link: Link }>
   watch(cursor?: string, signal?: AbortSignal): AsyncIterable<Change>
   backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>>
+  /** 同一目标仍需等候的毫秒数。仅供自动回复在最终复核前安排发送，写入仍须独立校验。 */
+  autoSendDelayMs?(target: Ref): number
   /** The internal audience authorized by the gate. If present, reject any change observed before posting. */
   write(target: Ref, op: Op, idempotencyKey: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
   reconcile(idempotencyKey: string): Promise<WriteResult>
   revoke(): Promise<void>
   conversation?(ref: Ref): Promise<Conversation | null>
   historyHead?(stream:Ref,sessionOwner:Ref,grantVersion:string):Promise<number|null>
+  /** 直接回答「这条之后这个会话里没有更新的消息」。来源自己答得出时，闸门不再翻历史窗口。 */
+  confirmHead?(stream:Ref,row:Change,to:string,sessionOwner:Ref,grantVersion:string):Promise<boolean>
   verifyHistoryWindow?(stream:Ref,owner:Ref,version:string,first:number,last:number,matches:(row:Change)=>boolean):Promise<boolean>
   /** Absent when backfill already indexes revisions by their own occurrence time. */
   readonly readingEdits?:

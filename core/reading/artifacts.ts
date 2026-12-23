@@ -25,7 +25,7 @@ export function readingSensitivity(client: UserSessionConnector, configured: Sen
   return client.projectPerception && client.archiveAccess === 'private' ? 'l4' : configured
 }
 
-function projected(lane: ChatLane, row: Change) {
+export function projected(lane: ChatLane, row: Change) {
   if (row.kind !== 'source.observed' || row.stream !== lane.scope.stream) return
   const result = sourcePerceptionSchema.safeParse(lane.client.projectPerception?.(publicChangeSchema.parse(row)))
   if (result.success && result.data.kind !== 'presence') return result.data

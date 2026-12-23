@@ -35,7 +35,7 @@ export type MatterEvidence = ChatEvidence | {
   confidence?: number
 }
 
-function artifactEpisodeId(owner: string, eventId: string): string {
+export function artifactEpisodeId(owner: string, eventId: string): string {
   return 'ep_art_' + createHash('sha256').update(`${owner}|${eventId}`).digest('hex').slice(0, 16)
 }
 

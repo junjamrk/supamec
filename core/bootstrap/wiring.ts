@@ -343,6 +343,7 @@ export async function wireCoreSubsystems(params: {
     })
     const programs = new ProgramDirectory({
       ...options.runtime.programDiscovery,
+      stateDir: options.paths?.stateDir,
       reconcile: (statuses, agents) => assistants.reconcile(statuses, agents),
     })
     store.context.services.programAssistants = assistants

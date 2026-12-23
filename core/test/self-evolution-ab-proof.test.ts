@@ -45,9 +45,10 @@ describe('Stage 3 Continual Learning ("越用越聪明") 4-Group Empirical Proof
 
   it('2. Production wiring: <0.30 Causal Quarantine in MemoryAttributionLedger, scoped playbook isolation in MemoryRouter, and one-off swap rejection in ContrastiveCompiler', async (t) => {
     const tmp = mkdtempSync(join(tmpdir(), 'vnext-stage3-prod-'))
-    t.after(() => rmSync(tmp, { recursive: true, force: true }))
     const store = new Store(join(tmp, 'state.sqlite'))
     t.after(() => store.close())
+    // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
+    t.after(() => rmSync(tmp, { recursive: true, force: true }))
 
     // A) <0.30 Causal Quarantine on repeated negative outcomes (Beta(2, 5) -> mean 0.2857 < 0.30 -> multiplier 0.15)
     const ledger = new MemoryAttributionLedger(store.rawDb)

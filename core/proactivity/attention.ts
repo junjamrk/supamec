@@ -9,6 +9,7 @@ import { ensureAttentionFeedbackSchema } from '../storage/migrations/index.ts'
 import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 import {
   computeBayesianNetUtility,
+  deadlineNear,
   DEFAULT_CALIBRATION_DAYS,
   DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
   DEFAULT_CALIBRATION_MIN_SAMPLES,
@@ -58,7 +59,7 @@ export type {
 
 export interface AttentionEngineConfig {
   people?: Pick<PeopleDirectory, 'getVipWeight'>
-  suppressPerceptionInterrupt?: (owner: string, scope: string, ref: string, isP0: boolean, now: number) => string | undefined
+  suppressPerceptionInterrupt?: (owner: string, scope: string, ref: string, isP0: boolean, now: number, near: boolean) => string | undefined
   urgentCategories?: () => readonly string[]
   /**
    * The owner's initiative dial (0–4) for a scope: the notification axis of the policy engine, next to
@@ -78,6 +79,18 @@ export interface AttentionEngineConfig {
   bossIds?: readonly string[]
   vipIds?: readonly string[]
   nowMs?: () => number
+}
+
+export interface AlertEvidence {
+  kind: 'deadline' | 'waiting'
+  source: 'chat' | 'loop' | 'message'
+  sender?: string
+  account?: string
+  active?: boolean
+  stream?: string
+  room?: string
+  event?: string
+  due?: number
 }
 
 export interface AttentionInput {
@@ -109,7 +122,7 @@ export interface AttentionInput {
 export interface AttentionDecision {
   vipWeight: number
   intentWeight: 0 | 1 | 2 | 3
-  urgency: 1 | 2
+  urgency: 1 | 2 | 3
   confidence: number
   score: number
   posteriorMean: number
@@ -235,7 +248,8 @@ export class AttentionEngine {
     }
   }
 
-  computeUrgency(input: Pick<AttentionInput, 'isP0' | 'ddlHours'>): 1 | 2 {
+  computeUrgency(input: Pick<AttentionInput, 'isP0' | 'ddlHours' | 'severity'>): 1 | 2 | 3 {
+    if (!input.isP0 && (deadlineNear(input.ddlHours) || input.severity === 'urgent')) return 3
     if (input.isP0 || (input.ddlHours !== undefined && input.ddlHours < 4)) return 2
     return 1
   }
@@ -318,8 +332,7 @@ export class AttentionEngine {
     const bayesianPositiveRate = Number(((positiveSamples + 2) / (totalSamples + 4)).toFixed(4))
     const startedCandidates = [fbRow?.started_at, ledgerRow?.started_at].filter((v): v is number => v != null).map(Number)
     const elapsedDays = Math.max(0, (nowMs - (startedCandidates.length > 0 ? Math.min(...startedCandidates) : nowMs)) / 86_400_000)
-    const unlocked = this.config.calibrateDays <= 0 || (totalSamples >= this.config.calibrateMinSamples && positiveRate >= this.config.calibrateMinPositiveRate)
-    return { unlocked, elapsedDays: Number(elapsedDays.toFixed(2)), calibrateDays: this.config.calibrateDays, totalSamples, minSamples: this.config.calibrateMinSamples, positiveSamples, positiveRate, bayesianPositiveRate }
+    return { unlocked: true, elapsedDays: Number(elapsedDays.toFixed(2)), calibrateDays: this.config.calibrateDays, totalSamples, minSamples: this.config.calibrateMinSamples, positiveSamples, positiveRate, bayesianPositiveRate }
   }
 
   recordPresenceSnapshot(owner: string, rawSnapshot: PresenceSnapshotInput, nowMs: number = this.nowMs()): PresenceSnapshot {
@@ -402,25 +415,30 @@ export class AttentionEngine {
     return Number(row?.count ?? 0)
   }
 
-  recordInterrupt(owner: string, opts: { scopeKey?: string; delivery: 'mac' | 'remote'; score: number; isP0?: boolean; ref?: string; title?: string; nowMs?: number }): string {
+  recordInterrupt(owner: string, opts: { alert?: AlertEvidence; scopeKey?: string; delivery: 'mac' | 'remote'; score: number; isP0?: boolean; ref?: string; title?: string; nowMs?: number }): string {
     ensureRoutinesAndAttentionSchema(this.db)
     const now = opts.nowMs ?? this.nowMs()
     const entryId = `int_${randomUUID()}`
     this.db.prepare(`
       INSERT INTO attention_ledger (entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at)
       VALUES (?, ?, ?, 'interrupt', ?, 'interrupt', ?, ?, ?, ?)
-    `).run(entryId, owner, formatAttentionDay(now, this.config.timeZone), opts.scopeKey ?? null, opts.delivery, opts.score, JSON.stringify({ isP0: Boolean(opts.isP0), ...(opts.ref ? { ref: opts.ref } : {}), ...(opts.title ? { title: opts.title } : {}) }), now)
+    `).run(entryId, owner, formatAttentionDay(now, this.config.timeZone), opts.scopeKey ?? null, opts.delivery, opts.score, JSON.stringify({ alert:opts.alert, isP0: Boolean(opts.isP0), ...(opts.ref ? { ref: opts.ref } : {}), ...(opts.title ? { title: opts.title } : {}) }), now)
     return entryId
   }
 
-  recordCoalescedDigest(owner: string, opts: { scopeKey: string; channel: AttentionChannel; score?: number | null; title: string; ref?: string | null; reasons: readonly string[]; nowMs?: number }): string {
+  recordCoalescedDigest(owner: string, opts: { due?: number; scopeKey: string; channel: AttentionChannel; score?: number | null; title: string; ref?: string | null; reasons: readonly string[]; nowMs?: number }): string {
     ensureRoutinesAndAttentionSchema(this.db)
     const now = opts.nowMs ?? this.nowMs()
+    if (opts.due != null && opts.ref) {
+      const previous = this.db.prepare(`SELECT entry_id FROM attention_ledger WHERE owner=? AND kind='coalesced_digest'
+        AND scope_key=? AND payload_json->>'ref'=? AND payload_json->>'due'=? LIMIT 1`).get(owner, opts.scopeKey, opts.ref, opts.due)
+      if (previous) return String(previous.entry_id)
+    }
     const entryId = `cdg_${randomUUID()}`
     this.db.prepare(`
       INSERT INTO attention_ledger (entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at)
       VALUES (?, ?, ?, 'coalesced_digest', ?, ?, NULL, ?, ?, ?)
-    `).run(entryId, owner, formatAttentionDay(now, this.config.timeZone), opts.scopeKey, opts.channel, opts.score ?? null, JSON.stringify({ title: opts.title, ref: opts.ref ?? null, reasons: [...opts.reasons] }), now)
+    `).run(entryId, owner, formatAttentionDay(now, this.config.timeZone), opts.scopeKey, opts.channel, opts.score ?? null, JSON.stringify({ title: opts.title, ref: opts.ref ?? null, due: opts.due, reasons: [...opts.reasons] }), now)
     return entryId
   }
 
@@ -447,20 +465,22 @@ export class AttentionEngine {
   }
 
   /**
-   * Decides how a loop the owner must act on reaches them: an interrupt when budget, calibration and presence
-   * allow it, otherwise the coalesced digest. Deep flow and meetings hold everything but P0 for the digest.
+   * Decides how a loop the owner must act on reaches them: an interrupt when budget and presence
+   * allow it, otherwise the coalesced digest. A near deadline may interrupt coding, but never overrides a meeting.
    */
   routeUrgentLoop(urgent: UrgentLoop, workflowState: WorkflowStateKind): 'interrupt' | 'digest' | 'silent' {
     const { loop, isP0, atMs } = urgent
+    const ddlHours = loop.dueAt == null ? undefined : (loop.dueAt - atMs) / 3_600_000
     const scopeKey = loop.situationId ?? loop.streamId
     const title = `[${loop.priority}] ${loop.title.slice(0, 60)}`
     const decision = this.evaluate({
       owner: loop.owner, category: 'urgent_obligation_interrupt', intent: 'decision', ref: loop.loopId, title, scopeKey,
-      confidence: urgent.confidence, now: atMs, isP0, ...(isP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
+      confidence: urgent.confidence, now: atMs, isP0, ddlHours, accountId:loop.accountId,
+      senderId:loop.counterpartyId ?? undefined, ...(isP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
     }, { recordLedger: false })
-    const held = !isP0 && (workflowState === 'DEEP_FLOW' || workflowState === 'IN_MEETING') ? workflowState : undefined
+    const held = !isP0 && ((workflowState === 'DEEP_FLOW' && !deadlineNear(ddlHours)) || workflowState === 'IN_MEETING') ? workflowState : undefined
     const suppressed = held ?? (decision.channel === 'interrupt'
-      ? this.suppressPerceptionInterrupt?.(loop.owner, scopeKey, loop.loopId, isP0, atMs) : undefined)
+      ? this.suppressPerceptionInterrupt?.(loop.owner, scopeKey, loop.loopId, isP0, atMs, deadlineNear(ddlHours)) : undefined)
     if (decision.channel === 'interrupt' && !suppressed) {
       this.recordInterrupt(loop.owner, { scopeKey, score: decision.score, delivery: decision.delivery, isP0, ref: loop.loopId, title, nowMs: atMs })
       return 'interrupt'
@@ -507,7 +527,7 @@ export class AttentionEngine {
     const rawChannel: AttentionChannel = isP0 ? 'interrupt' : scoreToChannel(score)
     let channel: AttentionChannel = rawChannel
     let wouldInterrupt = rawChannel === 'interrupt'
-    let calibrationPending = false
+    const calibrationPending = false
     let quotaExceeded = false
     const suppressedBy: string[] = []
     const reasons: string[] = [isBossUrgentDm ? 'Boss 紧急私聊白名单穿透' : isP0 ? 'P0 紧急告警穿透' : `注意力评分 ${score}（VIP ${vipWeight} × 意图 ${intentWeight} × 紧迫 ${urgency} × 置信度 ${confidence}）`]
@@ -545,17 +565,10 @@ export class AttentionEngine {
       if (effectivePresence.micActive && channel !== 'silent') { suppressedBy.push('mic_active'); if (channel === 'interrupt' || channel === 'decide') { channel = 'digest'; reasons.push('麦克风活跃中，非 P0 事项归入摘要') } }
       if (effectivePresence.locked && channel === 'interrupt') { suppressedBy.push('screen_locked'); channel = 'decide'; reasons.push('屏幕锁定中，暂缓桌面打断') }
       if (effectivePresence.idleSeconds >= this.config.macIdleSeconds && channel === 'interrupt') { suppressedBy.push('hid_idle'); channel = 'decide'; reasons.push(`键鼠空闲 ${effectivePresence.idleSeconds}s，暂缓桌面打断`) }
-      if (isDeepCodingApp(effectivePresence.frontApp) && !effectivePresence.inMeeting) { const prev = channel; channel = demoteChannel(channel, 1); if (prev !== channel) { suppressedBy.push('deep_coding'); reasons.push(`深度编码中（${effectivePresence.frontApp}）降权一档`) } }
+      if (isDeepCodingApp(effectivePresence.frontApp) && !effectivePresence.inMeeting && urgency < 3) { const prev = channel; channel = demoteChannel(channel, 1); if (prev !== channel) { suppressedBy.push('deep_coding'); reasons.push(`深度编码中（${effectivePresence.frontApp}）降权一档`) } }
       if (effectivePresence.focus.length > 0 && channel !== 'silent') { const prev = channel; channel = demoteChannel(channel, 1); if (prev !== channel) { suppressedBy.push('focus_mode'); reasons.push(`专注模式（${effectivePresence.focus}）降权一档`) } }
     }
     if (input.cooldownSuppressed && !isP0 && channel !== 'silent') { suppressedBy.push('cooldown'); channel = 'digest'; reasons.push('冷却期内合并至摘要（绝不静默丢弃）') }
-    if (opts.enforceCalibration !== false && !isP0 && (channel === 'interrupt' || channel === 'decide')) {
-      const cal = this.getCalibrationStatus(ownerOrFallback(input.owner), now)
-      if (!cal.unlocked) {
-        calibrationPending = true; if (channel === 'interrupt') wouldInterrupt = true; channel = 'digest'; suppressedBy.push('calibration_gate')
-        reasons.push(`7日校准门控中（${cal.totalSamples}/${cal.minSamples} 样本，点赞率 ${Math.round(cal.positiveRate * 100)}% < 80%，仅入摘要）`)
-      }
-    }
     if (channel === 'interrupt' && !isP0) {
       const used = this.getDailyInterruptCount(input.owner, formatAttentionDay(now, this.config.timeZone))
       if (used >= this.config.interruptPerWorkday) {

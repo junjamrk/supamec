@@ -196,6 +196,7 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
 }
 
 export function startEngineBackgroundTimers(params: {
+  attentionEngine?: import('../proactivity/attention.ts').AttentionEngine
   options: EngineOptions
   config: PersonalWorkerOptions | undefined
   store: Store
@@ -278,7 +279,7 @@ export function startEngineBackgroundTimers(params: {
         })
         const nowMs = options.clock.now().getTime()
         try {
-          notifySessionAlerts(params, lastCardScan, nowMs, escalations)
+          await notifySessionAlerts(params, lastCardScan, nowMs, escalations)
         } catch (error) {
           config?.onError?.(error)
         }
@@ -297,6 +298,7 @@ export function startEngineBackgroundTimers(params: {
 
   memoryRouter.people.start()
   if (options.dbPath !== ':memory:') {
+    refs.stopUndoTimers = getOutboundGate()?.startUndoTimers(ownerForKnowledge, options.clock, config?.onError)
     let lastExpireAt = 0
     let lastPruneAt = 0
     let lastClueConsolidationAt = 0
@@ -312,6 +314,7 @@ export function startEngineBackgroundTimers(params: {
         for (const swept of outboundGate ? await outboundGate.sweepAutoUndo(ownerForKnowledge) : []) {
           if (swept.error !== undefined) config?.onError?.(swept.error)
         }
+        if (outboundGate) void refs.chats?.followUp(ownerForKnowledge).catch(err => config?.onError?.(err))
         if (mNow - lastPruneAt >= 3_600_000) {
           lastPruneAt = mNow
           runRetentionPrune(store.rawDb, {

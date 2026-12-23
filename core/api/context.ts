@@ -448,6 +448,7 @@ export const OWNED_RESOURCES = immutableSet([
   'models',
   'workspace',
   'clues',
+  'canvas',
   'learning',
   'preferences',
   'setup',

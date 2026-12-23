@@ -154,6 +154,7 @@ extension PrivateObligation {
     public var priorityReason: String
     public var history: [ObligationHistory]
     public var state: State
+    public var progress: Progress?
     public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
@@ -170,7 +171,7 @@ extension PrivateObligation {
     public var actionAsOf: String?
     public var undoUntil: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -187,6 +188,7 @@ extension PrivateObligation {
       self.priorityReason = priorityReason
       self.history = history
       self.state = state
+      self.progress = progress
       self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
@@ -281,6 +283,36 @@ extension PrivateObligation.Option1 {
       (.pendingMe, "pending_me"),
       (.waitingOther, "waiting_other"),
       (.ignored, "ignored"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension PrivateObligation.Option1 {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var event: String
+    public var quote: String
+
+    public init(kind: Kind, event: String, quote: String) {
+      self.kind = kind
+      self.event = event
+      self.quote = quote
+    }
+  }
+}
+
+extension PrivateObligation.Option1.Progress {
+  public enum Kind: CoreStringEnum {
+    case done
+    case progress
+    case rescheduled
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.done, "done"),
+      (.progress, "progress"),
+      (.rescheduled, "rescheduled"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
@@ -417,6 +449,7 @@ extension PrivateObligation {
     public var history: [ObligationHistory]
     public var state: String
     public var resolution: Resolution
+    public var progress: Progress?
     public var counterparty: Counterparty?
     public var sourceNames: [String: String]?
     public var waitingFor: String?
@@ -433,7 +466,7 @@ extension PrivateObligation {
     public var actionAsOf: String?
     public var undoUntil: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -451,6 +484,7 @@ extension PrivateObligation {
       self.history = history
       self.state = "done"
       self.resolution = resolution
+      self.progress = progress
       self.counterparty = counterparty
       self.sourceNames = sourceNames
       self.waitingFor = waitingFor
@@ -616,6 +650,36 @@ extension PrivateObligation.Option2.Resolution {
 }
 
 extension PrivateObligation.Option2 {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var event: String
+    public var quote: String
+
+    public init(kind: Kind, event: String, quote: String) {
+      self.kind = kind
+      self.event = event
+      self.quote = quote
+    }
+  }
+}
+
+extension PrivateObligation.Option2.Progress {
+  public enum Kind: CoreStringEnum {
+    case done
+    case progress
+    case rescheduled
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.done, "done"),
+      (.progress, "progress"),
+      (.rescheduled, "rescheduled"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension PrivateObligation.Option2 {
   public struct Counterparty: Codable, Hashable, Sendable {
     public var ref: String
     public var name: String
@@ -694,35 +758,5 @@ extension PrivateObligation.Option2 {
       (.l3, "L3"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension PrivateObligation.Option2 {
-  public enum FreshnessValue: CoreStringEnum {
-    case fRESH
-    case sWR
-    case eXPIRED
-    case uNVERIFIED
-    case undocumented(String)
-
-    public static let wireValues: [(FreshnessValue, String)] = [
-      (.fRESH, "FRESH"),
-      (.sWR, "SWR"),
-      (.eXPIRED, "EXPIRED"),
-      (.uNVERIFIED, "UNVERIFIED"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension PrivateObligation.Option2 {
-  public struct SourceTitle: Codable, Hashable, Sendable {
-    public var zh: String
-    public var en: String
-
-    public init(zh: String, en: String) {
-      self.zh = zh
-      self.en = en
-    }
   }
 }

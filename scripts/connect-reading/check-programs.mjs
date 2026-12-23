@@ -16,7 +16,11 @@ for (const [variant, lang, theme, width] of all ? variants : variants.slice(0, 1
     const { api, command, rows, stderr, workspace, stateDir } = ctx
     const list = async (method, body) => {
       const { programs } = await api('runtimes/programs', method, body)
-      assert.equal(programs.length, 24)
+      // 方向第 5 节新增 Pi。原有 24 项仍须齐全，Pi 单列。
+      assert.equal(programs.filter(p => p.id !== 'pi').length, 24)
+      assert.equal(programs.length, 25)
+      assert.equal(new Set(programs.map(p => p.id)).size, 25)
+      assert.equal(programs.find(p => p.id === 'pi')?.label, 'Pi')
       for (const p of programs) {
         assert(!Object.hasOwn(p, 'path'))
         assert(!JSON.stringify(p).includes(ctx.root))

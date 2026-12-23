@@ -1,3 +1,4 @@
+import type { PersonCard, PersonHandle } from './people-ports.ts'
 import type { DepthLevel, DepthState } from './reading/depth.ts'
 import type { ReadingModels } from './reading/models.ts'
 import type { ReadingDraft } from './reading/draft.ts'
@@ -19,6 +20,7 @@ export class RuntimeServices {
   workspaceSensor?: ActiveWorkspaceSensor
   modelRouter?: ModelRouter
   readingModels?: ReadingModels
+  briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
   readingDepth?: {
     state(owner: string, session: string): DepthState
@@ -26,6 +28,11 @@ export class RuntimeServices {
   }
   resumeReadingRoutine?: (owner: string, routineId: string) => Promise<void>
   onDepthChange?: (owner: string, session: string) => Promise<void>
+  twinDirectory?: {
+    person(owner: string, handle: PersonHandle): PersonCard | null
+    style(owner: string): string
+  }
+  taskLedger?: () => import('./personal/ledger.ts').PersonalLedger | undefined
   readingDraft?: (draft: ReadingDraft) => Promise<string | undefined>
   connections?: ProviderConnections
   programs?: ProgramDirectory
@@ -49,10 +56,12 @@ export class RuntimeServices {
     this.workspaceSensor = undefined
     this.modelRouter = undefined
     this.readingModels = undefined
+    this.briefGroup = undefined
     this.readingLane = undefined
     this.readingDepth = undefined
     this.resumeReadingRoutine = undefined
     this.onDepthChange = undefined
+    this.twinDirectory = undefined
     this.readingDraft = undefined
     this.connections = undefined
     this.programs = undefined

@@ -934,6 +934,119 @@
         }
       }
     },
+    "/api/canvas": {
+      "get": {
+        "operationId": "getTaskCanvas",
+        "summary": "返回本人的任务、线索框和任务关系。",
+        "tags": [
+          "canvas"
+        ],
+        "responses": {
+          "200": {
+            "description": "返回本人的任务、线索框和任务关系。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskCanvas"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/canvas/actions": {
+      "post": {
+        "operationId": "updateTaskCanvas",
+        "summary": "本人连线、删线或将任务移出线索框。",
+        "tags": [
+          "canvas"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTaskCanvasBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "本人连线、删线或将任务移出线索框。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskCanvas"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/canvas/dispatch": {
+      "post": {
+        "operationId": "dispatchTaskCanvas",
+        "summary": "按任务先后派给本人的助手。",
+        "tags": [
+          "canvas"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchTaskCanvasBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "按任务先后派给本人的助手。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchTaskCanvasResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/chief/ask": {
       "post": {
         "operationId": "askChief",
@@ -5620,6 +5733,47 @@
         }
       }
     },
+    "/api/models/connections/connect": {
+      "post": {
+        "operationId": "connectWithKey",
+        "summary": "由本机代理试答，成功后保存到钥匙串并用于幕僚。",
+        "tags": [
+          "models"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectWithKeyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "由本机代理试答，成功后保存到钥匙串并用于幕僚。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectWithKeyResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/models/connections/inspect": {
       "post": {
         "operationId": "inspectConnection",
@@ -9582,6 +9736,47 @@
         }
       }
     },
+    "/api/runtimes/programs/install": {
+      "post": {
+        "operationId": "provisionProgram",
+        "summary": "在产品目录里安装指定程序和转接，重新探测。",
+        "tags": [
+          "runtimes"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProvisionProgramBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "在产品目录里安装指定程序和转接，重新探测。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListProgramsResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/sessions": {
       "get": {
         "operationId": "listSessions",
@@ -10917,6 +11112,34 @@
               },
               "action": {
                 "type": "string",
+                "const": "undo_progress"
+              },
+              "event": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "requestId",
+              "baseVersion",
+              "action",
+              "event"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "requestId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "baseVersion": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 190
+              },
+              "action": {
+                "type": "string",
                 "const": "snooze"
               },
               "until": {
@@ -11457,6 +11680,14 @@
           "costPerMillionOutputTokens": {
             "type": "number",
             "minimum": 0
+          },
+          "agent": {
+            "type": "string",
+            "enum": [
+              "claude-code",
+              "codex",
+              "pi"
+            ]
           },
           "id": {
             "type": "string",
@@ -15918,6 +16149,70 @@
         ],
         "additionalProperties": false
       },
+      "ConnectWithKeyBody": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+          },
+          "baseUrl": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "wireApi": {
+            "type": "string",
+            "enum": [
+              "chat",
+              "responses",
+              "anthropic"
+            ]
+          },
+          "secret": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^[!-~]+$"
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$"
+          }
+        },
+        "required": [
+          "name",
+          "baseUrl",
+          "wireApi",
+          "secret"
+        ],
+        "additionalProperties": false
+      },
+      "ConnectWithKeyResponse": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/AddConnectionResponse"
+          },
+          "agent": {
+            "type": "string",
+            "enum": [
+              "claude-code",
+              "codex",
+              "pi"
+            ]
+          }
+        },
+        "required": [
+          "provider",
+          "agent"
+        ],
+        "additionalProperties": false
+      },
       "ConnectionCatalogResponse": {
         "type": "object",
         "properties": {
@@ -17685,6 +17980,80 @@
         ],
         "additionalProperties": false
       },
+      "DispatchTaskCanvasBody": {
+        "type": "object",
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "baseVersion": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "assistantId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "acknowledgedRedLines": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "requestId",
+          "baseVersion",
+          "cards",
+          "assistantId"
+        ],
+        "additionalProperties": false
+      },
+      "DispatchTaskCanvasResponse": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "card": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "taskId": {
+                  "type": "string"
+                },
+                "sessionId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "card",
+                "taskId",
+                "sessionId"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "runId",
+          "tasks"
+        ],
+        "additionalProperties": false
+      },
       "DocPatchDomainIntent": {
         "type": "object",
         "properties": {
@@ -18907,6 +19276,31 @@
           {
             "type": "object",
             "properties": {
+              "progress": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "done",
+                      "progress",
+                      "rescheduled"
+                    ]
+                  },
+                  "event": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "event",
+                  "quote"
+                ],
+                "additionalProperties": false
+              },
               "counterparty": {
                 "type": "object",
                 "properties": {
@@ -33133,6 +33527,31 @@
           {
             "type": "object",
             "properties": {
+              "progress": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "done",
+                      "progress",
+                      "rescheduled"
+                    ]
+                  },
+                  "event": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "event",
+                  "quote"
+                ],
+                "additionalProperties": false
+              },
               "counterparty": {
                 "type": "object",
                 "properties": {
@@ -34053,6 +34472,24 @@
           "input",
           "digest",
           "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "ProvisionProgramBody": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": [
+              "pi",
+              "codex",
+              "claude-code",
+              "antigravity"
+            ]
+          }
+        },
+        "required": [
+          "id"
         ],
         "additionalProperties": false
       },
@@ -38554,6 +38991,9 @@
       "SessionPatch": {
         "type": "object",
         "properties": {
+          "aiLabel": {
+            "type": "boolean"
+          },
           "level": {
             "anyOf": [
               {
@@ -38677,6 +39117,9 @@
                 "type": "null"
               }
             ]
+          },
+          "aiLabel": {
+            "type": "boolean"
           },
           "canDeliver": {
             "type": "boolean"
@@ -40766,6 +41209,274 @@
         ],
         "additionalProperties": false
       },
+      "TaskCanvas": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "verificationIncomplete": {
+            "type": "boolean"
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "pending_me",
+                    "waiting_other",
+                    "done",
+                    "ignored",
+                    "snoozed"
+                  ]
+                },
+                "category": {
+                  "type": "string"
+                },
+                "project": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "streams": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "pendingSince": {
+                  "type": "string"
+                },
+                "dueAt": {
+                  "type": "string"
+                },
+                "scheduledAt": {
+                  "type": "string"
+                },
+                "person": {
+                  "type": "object",
+                  "properties": {
+                    "ref": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ref",
+                    "name"
+                  ],
+                  "additionalProperties": false
+                },
+                "actionVersion": {
+                  "type": "string"
+                },
+                "progress": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "done",
+                        "progress",
+                        "rescheduled"
+                      ]
+                    },
+                    "event": {
+                      "type": "string"
+                    },
+                    "quote": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "event",
+                    "quote"
+                  ],
+                  "additionalProperties": false
+                },
+                "scheduleChanges": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "from": {
+                        "type": "string"
+                      },
+                      "previous": {
+                        "type": "string"
+                      },
+                      "current": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "previous",
+                      "current"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "readiness": {
+                  "type": "string",
+                  "enum": [
+                    "waiting",
+                    "ready",
+                    "paused",
+                    "done"
+                  ]
+                },
+                "waitingFor": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "unverifiedWait": {
+                  "type": "boolean"
+                },
+                "evidence": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "ref": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "ref"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "detached": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "state",
+                "category",
+                "project",
+                "source",
+                "streams",
+                "pendingSince",
+                "scheduleChanges",
+                "readiness",
+                "waitingFor",
+                "unverifiedWait",
+                "evidence",
+                "detached"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "needsOwner": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "frames": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "cards": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "cards"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "to": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "wait",
+                    "order",
+                    "conflict"
+                  ]
+                },
+                "origin": {
+                  "type": "string",
+                  "enum": [
+                    "agent",
+                    "owner",
+                    "reply",
+                    "overlap",
+                    "closure"
+                  ]
+                },
+                "event": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "kind",
+                "origin"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "version",
+          "verificationIncomplete",
+          "cards",
+          "needsOwner",
+          "frames",
+          "lines"
+        ],
+        "additionalProperties": false
+      },
       "TestConnectionBody": {
         "type": "object",
         "properties": {
@@ -42187,6 +42898,87 @@
           "routine"
         ],
         "additionalProperties": false
+      },
+      "UpdateTaskCanvasBody": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "to": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "wait",
+                  "order",
+                  "conflict"
+                ]
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "baseVersion": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "link",
+                  "unlink"
+                ]
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "kind",
+              "requestId",
+              "baseVersion",
+              "action"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "requestId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "baseVersion": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "detach",
+                  "restore",
+                  "prune"
+                ]
+              },
+              "card": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "requestId",
+              "baseVersion",
+              "action",
+              "card"
+            ],
+            "additionalProperties": false
+          }
+        ]
       },
       "UpsertMcpServerResponse": {
         "type": "object",

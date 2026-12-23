@@ -3,7 +3,10 @@ import { hostTimeZone } from '../clock.ts'
 export type AttentionIntentKind = 'chatter' | 'inform' | 'question' | 'decision'
 export type AttentionConfidence = number | 'high' | 'medium' | 'low'
 
-export const DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY = 8
+export const DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY = 5
+// 两小时是提前进入简报的窗口，临近截止才打断。
+export const DEADLINE_ALERT_MS = 15 * 60_000
+export const deadlineNear = (hours?: number) => hours !== undefined && hours <= DEADLINE_ALERT_MS / 3_600_000
 export const DEFAULT_CALIBRATION_DAYS = 7
 export const DEFAULT_CALIBRATION_MIN_SAMPLES = 10
 export const DEFAULT_CALIBRATION_MIN_POSITIVE_RATE = 0.8

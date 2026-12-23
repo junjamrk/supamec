@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { privateReadId } from '../capability-evidence.ts'
-import type { Obligation } from '../domain.ts'
+import { messageRefSchema, type Obligation } from '../domain.ts'
 import { CorrectionError } from '../knowledge/correction.ts'
 import type { SourceSnapshot, Watch } from '../watch/decide.ts'
 
@@ -12,6 +12,7 @@ export { snoozeMigration }
 
 const base = z.object({ requestId:z.string().uuid(), baseVersion:z.string().min(1).max(190) })
 export const actionRequest = z.discriminatedUnion('action',[
+  base.extend({action:z.literal('undo_progress'),event:messageRefSchema}).strict(),
   base.extend({action:z.literal('snooze'), until:z.union([
     z.object({time:z.string().datetime({offset:true})}).strict(),z.object({afterSeconds:z.literal(3600)}).strict(),z.object({condition:z.literal('system_complete')}).strict(),
     z.object({condition:z.literal('reply'),token:z.string().regex(/^[a-f0-9]{64}$/u)}).strict(),
@@ -54,16 +55,20 @@ export class Snoozes {
       WHERE w.obligation=? AND w.request_id=? AND c.at<=? ORDER BY seq`).all(id,ownerAction,at)
   }
   project(data:Obligation, at:number,chat?:ChatActionScope) {
-    const entries=this.rows(data.id,at,chat), last=entries.at(-1), epoch=businessEpoch(data)
+    const entries=this.rows(data.id,at,chat), last=entries.findLast(e=>e.request.action!=='undo_progress'), epoch=businessEpoch(data)
     const confirmations=new Map(entries.filter(e=>isReply(e.request)).map(e=>[e.request.requestId,this.checks(e.request.requestId,data.id,at)]))
     const woke=last && confirmations.get(last.request.requestId)?.at(-1)?.confirmed===1
     const snoozed=!woke && active(last,epoch,at) && (data.state==='pending_me' || data.state==='waiting_other')
-    const version=[refOf(data.history.at(-1)!),last?.seq ?? 0,snoozed?'paused':'open'].join('/')
+    const version=[refOf(data.history.at(-1)!),entries.at(-1)?.seq ?? 0,snoozed?'paused':'open'].join('/')
     const actionVersion=chat?createHash('sha256').update(JSON.stringify([chat.scope,chat.version,chat.root,version,...(data.streams.length>1?[data.evidence]:[])])).digest('hex'):version
     const history=[...data.history]
     for(const [index,entry] of entries.entries()) {
       const request=entry.request, paused=request.action==='snooze', due=deadline(entry)
       const evidence=[{kind:'manual' as const,ref:'owner-action/'+request.requestId}]
+      if(request.action==='undo_progress'){
+        history.push({state:entry.phase,occurredAt:new Date(entry.at).toISOString(),reason:'本人撤回了这条进展判断。',evidence})
+        continue
+      }
       const reason=isReply(request)?'本人选择等待指定回复。':paused ? (due===null?(chat?'本人选择等待会话中确认办结。':'本人选择等待系统办结。'):'本人推迟了这项提醒。') : '本人恢复了这项提醒。'
       const reasonEn=isReply(request)?'Waiting for the selected reply at your request.':paused ? (due===null?(chat?'Waiting for completion in chat at your request.':'Waiting for source completion at your request.'):'You snoozed this reminder.') : 'You resumed this reminder.'
       history.push({state:paused?'snoozed':entry.phase,occurredAt:new Date(entry.at).toISOString(),reason,reasonEn,evidence})
@@ -102,15 +107,22 @@ export class Snoozes {
     if (this.db.prepare('SELECT 1 FROM obligation_actions WHERE obligation=? AND accepted_at>? LIMIT 1').get(data.id,at))
       throw new CorrectionError(409,'Host clock precedes the latest action')
     const view=this.project(data,at,chat)
-    if(request.baseVersion!==view.actionVersion || (data.state!=='pending_me' && data.state!=='waiting_other'))
-      throw new CorrectionError(409,'Item changed')
-    if(request.action==='snooze') {
+    if(request.baseVersion!==view.actionVersion)throw new CorrectionError(409,'Item changed')
+    let phase=data.state
+    if(request.action==='undo_progress') {
+      if(!chat || refOf(data.history.at(-1)!)!==request.event ||
+        !this.db.prepare(`SELECT 1 FROM chat_signals WHERE scope=? AND version=? AND root=? AND item=? AND anchor=?
+          AND root<>anchor AND json_extract(data,'$.signal.progress') IS NOT NULL`)
+          .get(chat.scope,chat.version,chat.root,data.id,request.event))throw new CorrectionError(409,'Progress changed')
+      phase=data.direction==='owe_other'?'pending_me':'waiting_other'
+    } else if(data.state!=='pending_me' && data.state!=='waiting_other')throw new CorrectionError(409,'Item changed')
+    else if(request.action==='snooze') {
       if(view.state==='snoozed')throw new CorrectionError(409,'Item already snoozed')
       if('time' in request.until && Date.parse(request.until.time)<=at)throw new CorrectionError(400,'Snooze must end in the future')
     } else if(view.state!=='snoozed' || request.action==='undo' && !view.undoUntil)throw new CorrectionError(409,'Action no longer available')
     const seq=Number(this.db.prepare('SELECT COALESCE(MAX(seq),0)+1 AS n FROM obligation_actions WHERE obligation=?').get(data.id)!.n)
     this.db.prepare('INSERT INTO obligation_actions(owner,request_id,obligation,seq,epoch,phase,accepted_at,payload,business_ref,chat_scope,chat_version,chat_root) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(owner,request.requestId,data.id,seq,businessEpoch(data),data.state,at,JSON.stringify(request),
+      .run(owner,request.requestId,data.id,seq,businessEpoch(data),phase,at,JSON.stringify(request),
         chat?null:data.id,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null)
     return true
   }

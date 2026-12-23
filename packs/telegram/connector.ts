@@ -385,6 +385,13 @@ export class TelegramUserConnector implements UserSessionConnector {
     }
   }
 
+  /** 同一账号的连发间隔和限流等待都算在内，自动回复据此先等再复核。 */
+  autoSendDelayMs(target: Ref) {
+    if (!this.peer(target)) return 0
+    // 上一条还在发送中。此时报 0 会让第二条立刻来认领，而写入只会把它直接拒掉。
+    return Math.max(0, this.sending ? sendIntervalMs : 0, this.nextSendAt - this.now(), this.floodUntil - this.now())
+  }
+
   async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
     const peer = this.peer(target)
     if (!peer || !this.canSend(peer) || grant !== this.grant || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {

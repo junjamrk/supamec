@@ -112,7 +112,7 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
     allowP0Breakthrough: z.boolean().default(true),
     macosNotifications: z.boolean().optional(),
     frontAppPoll: z.boolean().optional(),
-    briefingTimes: z.array(z.string().regex(/^\d{2}:\d{2}$/u)).default(['09:00', '13:30', '18:30']),
+    briefingTimes: z.array(z.string().regex(/^\d{2}:\d{2}$/u)).default(['09:00']),
     briefingEnabled: z.boolean().default(true),
   }).default({}),
   runtime: z.object({

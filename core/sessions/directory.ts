@@ -31,6 +31,7 @@ export class SessionDirectory {
       const record = sessionRecordSchema.parse({
         ...seed, id, owner, avatar: sessionAvatar({ ...seed, id, avatar: seed.specAvatar }),
         ...transitionAttention({ type: 'reconcile', signals: seed.signals ?? {} }),
+        ...((seed.kind === 'person' || seed.kind === 'group') && { aiLabel: choice?.aiLabel ?? true }),
         level: choice?.level ?? null, muted: choice?.muted ?? false,
         pinned: seed.kind === 'superagent' || seed.kind === 'brain' || !!choice?.pinned,
         updatedAt: Math.max(seed.updatedAt, choice?.updatedAt ?? 0),

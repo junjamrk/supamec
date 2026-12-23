@@ -103,6 +103,9 @@ final class NativeRoomModel: ObservableObject {
   @Published var notice: NativeRoomNotice?
   @Published var review: NativeRoomReview?
   @Published var undoPaused = true
+  /// 自动发送按真实时间走，窗口不在前台也照常倒数，所以卡片自己记一个截止时刻。
+  @Published private(set) var undoRemainingMs: Int?
+  private var undoDeadline: ContinuousClock.Instant?
   @Published var handoff: NativeRoomHandoff?
   @Published var board: NativeRoomBoard?
   @Published var reply = ""
@@ -197,6 +200,7 @@ final class NativeRoomModel: ObservableObject {
     operation?.cancel()
     operation = nil
     pauseUndo()
+    trackUndo(nil)
     selected = nil
     detail = nil
     board = nil
@@ -228,6 +232,7 @@ final class NativeRoomModel: ObservableObject {
       if selected != nil { suspend(clearInput: true) }
       load()
     } else {
+      tickCountdown()
       tickUndo()
     }
   }
@@ -294,6 +299,7 @@ final class NativeRoomModel: ObservableObject {
         }
         try checkCurrent()
         detail = incoming
+        trackUndo(incoming.delivery)
         if let source = editedSource, source != draft { resetEditor() }
         if incoming.delivery?.undo?.phase == .counting { visibility.deferPulse() }
       } catch {
@@ -363,6 +369,25 @@ final class NativeRoomModel: ObservableObject {
 
   func updateCard(_ delivery: SessionDelivery) {
     detail?.delivery = delivery.state == .draft ? delivery : nil
+    trackUndo(detail?.delivery)
+  }
+
+  func trackUndo(_ card: SessionDelivery?) {
+    guard let card, card.state == .draft, let undo = card.undo, undo.phase == .counting, undo.remainingMs > 0 else {
+      undoDeadline = nil
+      undoRemainingMs = nil
+      return
+    }
+    undoDeadline = .now + .milliseconds(undo.remainingMs)
+    undoRemainingMs = undo.remainingMs
+  }
+
+  /// 只在显示的秒数变了才发布，免得每 200 毫秒重画一次卡片。
+  private func tickCountdown() {
+    guard let undoDeadline else { return }
+    let left = ContinuousClock.now.duration(to: undoDeadline).components
+    let ms = max(0, Int(left.seconds) * 1000 + Int(left.attoseconds / 1_000_000_000_000_000))
+    if undoRemainingMs.map({ ($0 + 999) / 1000 }) != (ms + 999) / 1000 { undoRemainingMs = ms }
   }
 
   var episodes: [DeskEpisode] {

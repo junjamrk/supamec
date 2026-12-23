@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { recordVisibilityPulse, undoStatusOf } from './undo.ts'
+import { pendingSessionSend, recordVisibilityPulse, undoStatusOf } from './undo.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
 import type { Op, OutboundOp } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
@@ -371,7 +371,7 @@ export class OutboundStore {
         throw new OutboundError(409, 'stale_approval', 'The reviewed draft changed')
       }
       if (current.sourceAuto && current.autonomy === 'auto_undo' && undoStatusOf(this.db, current, at).phase !== 'elapsed') {
-        throw new OutboundError(409, 'conflict', 'The visible undo window has not elapsed')
+        throw new OutboundError(409, 'conflict', 'The undo window has not elapsed')
       }
       if (permit() !== true) throw new OutboundError(409, 'stale_approval', 'Conversation changed during approval')
       this.markApproved(owner, key, expected, at, acknowledgedRedLines)
@@ -614,6 +614,17 @@ export class OutboundStore {
     })
   }
 
+  discardDraft(owner: string, key: string, at: number, reason: string): OutboundIntentRecord {
+    return this.write(() => {
+      const current = this.getIntent(owner, key)
+      if (!current) throw new OutboundError(404, 'not_found', 'Outbound intent not found')
+      if (current.state !== 'draft') return current
+      return this.persistUpdate({
+        ...current, state:'denied', rejectedExplicit:false, revertedReason:reason, resolvedAt:at, updatedAt:at,
+      })
+    })
+  }
+
   markRejectedExplicit(owner: string, key: string, at: number, reason = 'rejected_explicit'): OutboundIntentRecord {
     const normalizedOwner = requireText(owner, 'owner')
     const normalizedKey = requireText(key, 'idempotencyKey')
@@ -750,7 +761,7 @@ export class OutboundStore {
     const out: OutboundIntentRecord[] = []
     for (const row of rows) {
       const rec = decodeIntent(String(row.data))
-      if (rec.createdAt <= cutoff && !rec.expired) {
+      if (rec.createdAt <= cutoff && !rec.expired && !pendingSessionSend(rec)) {
         out.push(rec)
       }
     }

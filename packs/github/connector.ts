@@ -254,6 +254,8 @@ export class GitHubReadConnector implements UserSessionConnector {
         ...(payload.headSha ? { headSha: payload.headSha } : {}),
         ...(payload.headBranch ? { headBranch: payload.headBranch } : {}),
         ...(payload.mergeCommitSha ? { mergeCommitSha: payload.mergeCommitSha } : {}),
+        ...(!payload.isPr && payload.event === 'closed' && payload.refs.length === 1 &&
+          payload.refs[0] ? { closingCommitSha: payload.refs[0] } : {}),
       },
     }
   }

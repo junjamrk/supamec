@@ -4,6 +4,10 @@ import type { OutboundIntentRecord } from './intent-types.ts'
 
 export const MAX_PULSE_GAP_MS = 4_000
 
+export function pendingSessionSend(intent: OutboundIntentRecord) {
+  return intent.state === 'draft' && intent.autonomy === 'auto_undo' && !!intent.sourceAuto
+}
+
 export type UndoStatus =
   | { phase: 'waiting'; remainingMs: number; visibleMs: number }
   | { phase: 'counting'; remainingMs: number; visibleMs: number }
@@ -44,9 +48,12 @@ export function undoStatusOf(
     `).get(intent.owner, intent.idempotencyKey, intent.draftRevision)
     if (pulse) {
       visibleMs = Number(pulse.visible_ms)
-      const gap = now - Number(pulse.last_ms)
-      counting = gap >= 0 && gap <= MAX_PULSE_GAP_MS
     }
+    // 可见时长仅供回看。关掉窗口、重启或重复上报都不能移动发送时刻。
+    if (!open) return { phase: 'closed', remainingMs: 0, visibleMs }
+    const remainingMs = Math.max(0, intent.createdAt + duration - now)
+    return remainingMs === 0 ? { phase: 'elapsed', remainingMs: 0, visibleMs }
+      : { phase: 'counting', remainingMs, visibleMs }
   } else if (intent.visibleAt != null) {
     const end = open ? now : intent.submittedAt ?? intent.resolvedAt ?? intent.updatedAt
     visibleMs = Math.max(0, end - Math.max(intent.createdAt, intent.visibleAt))

@@ -275,7 +275,9 @@ export function accepted(
       const isAmbient = (elig === 'ambient_mention' || elig === 'unaddressed') && !linked
       const confidence: ConfidenceLevel = v.confidence ?? (isAmbient || l.isCardFallback ? 'low' : isBroadcast ? 'medium' : 'high')
       const urgency: UrgencyLevel = v.urgency ?? 'soon'
-      const parsedDue = parseGroundedDeadline(l.at, l.text, v.dueAt, timeZone)
+      const parsedDue = v.progress && v.progress !== 'rescheduled'
+        ? { dueAt: null } : parseGroundedDeadline(l.at, l.text, v.dueAt, timeZone, v.progress === 'rescheduled')
+      if (v.progress === 'rescheduled' && !parsedDue.dueAt) continue
 
       const id = existing?.data.id ?? (
         acceptedIdx === 0
@@ -303,6 +305,7 @@ export function accepted(
         item: id,
         peer,
         kind: v.kind,
+        ...(v.progress && { progress: v.progress }),
         summary,
         quote,
         dueAt: parsedDue.dueAt,
@@ -359,6 +362,7 @@ export function transition(scope: ChatScope, s: ChatSignal, l: ChatLine, previou
     ? (s.dueBasis ?? (l.text.includes(s.dueAt) ? 'explicit' : 'next_day_end'))
     : previous?.deadlineBasis
   return {
+    ...(s.progress && { progress: { kind: s.progress, event: s.anchor, quote: s.quote } }),
     peer: s.peer,
     anchor: previous?.anchor ?? s.anchor,
     deadlineBasis,

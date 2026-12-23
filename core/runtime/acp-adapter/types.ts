@@ -25,6 +25,8 @@ export interface AcpAgentConfig {
 }
 
 export interface AcpRuntimeAdapterOptions extends Partial<AcpAgentConfig> {
+  /** 代理不保存会话时，仅在当前进程中使用协议会话号。 */
+  ephemeral?: boolean
   getUsage?: () => UsageLedger | undefined
   rpcTimeoutMs?: number
   /** How long a cancelled turn may take to report `cancelled` before the process is torn down. */

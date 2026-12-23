@@ -1,3 +1,5 @@
+import { twinRevisions } from '../reading/twin.ts'
+import { replyPermit, taskPermit } from '../reading/task-gate.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { Clock } from '../clock.ts'
 import type { SourceService } from '../connectors/source-service.ts'
@@ -28,10 +30,18 @@ export async function conversation(deps: Authority, owner: string, id: string): 
   }
 }
 
+/** 对这条流或这个人的快捷静音。起草和跟进都当它是停手，发送前同样要认。 */
+function quickMuted(deps: Authority, owner: string, intent: OutboundIntentRecord) {
+  return !!deps.store.funnel.isMuted(owner, {
+    stream: intent.target, ...(intent.contactRef ? { sender: intent.contactRef } : {}),
+  })
+}
+
 /** Whether the conversation's current level, mute and matrix still allow this automatic send. Local reads only. */
 function settingsAllow(deps: Authority, owner: string, { record }: Conversation, intent: OutboundIntentRecord) {
   const auto = intent.sourceAuto
   if (!auto || !intent.autonomy || !isAutoLevel(intent.autonomy) || record.muted || record.level !== auto.sessionLevel) return false
+  if (quickMuted(deps, owner, intent)) return false
   const { level } = deps.policyGate.resolveAutonomy(owner, outboundAutonomyAction(intent.op, intent.targetKind),
     outboundAutonomyAudience(intent), { sessionLevel: record.level, actingModel: auto.inboundModel })
   return stricterLevel(level, intent.autonomy) === intent.autonomy
@@ -53,12 +63,24 @@ export async function sessionAllowed(
   // A member can become external without changing their ID. Recheck membership and affiliation.
   if (mode === 'auto' && delivery.outsideMembers.length) return false
   if (!await matchesThread(deps.store, entry, delivery, intent, mode === 'auto')) return false
-  const permit = () => {
+  const task = intent.sourceReply?.task
+  const ready = task && await taskPermit(deps.store, owner, task, deps.clock.now().getTime())
+  if (task && (!ready || task.proof !== ready.ticket.proof)) return false
+  const items = intent.sourceReply?.obligations
+  const pending = items && await replyPermit(deps.store, owner, items, deps.clock.now().getTime())
+  const allowed = () => {
+    if (ready && !ready.current() || items && !pending?.()) return false
     const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
-    return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !prefs?.muted) &&
+    if (mode === 'auto' && quickMuted(deps, owner, intent)) return false
+    return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !!prefs && !prefs.muted && prefs.autonomyAt <= intent.createdAt) &&
       currentReply(deps.store, sources, entry, intent)
   }
-  if (!permit()) return false
+  if (!allowed()) return false
+  // 事实过期由闸门报告为原稿失效。来源检查期间也可能过期，提交事务再核对一次。
+  const facts = intent.claimRevisions
+  const permit = intent.sourceReply && facts && !Array.isArray(facts) && Object.keys(facts).length
+    ? () => allowed() && isDeepStrictEqual(facts, twinRevisions(deps.store, owner, Object.keys(facts), deps.clock.now()))
+    : allowed
   if (mode === 'approve') return permit
   const card = cardOf(intent)
   if (entry.seed.kind === 'group' && audience.length < 2) return false

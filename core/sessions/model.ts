@@ -20,7 +20,7 @@ export const sessionRecordSchema = z.object({
   title: z.string(), subtitle: z.string().optional(), source: sourceSchema.optional(),
   parent: z.string().optional(), surface: z.string(), attention: attentionKind,
   attentionCount: z.number().int().nonnegative(), level: autonomyLevelSchema.nullable(),
-  canDeliver: z.boolean().optional(), remote: z.boolean().optional(),
+  aiLabel: z.boolean().optional(), canDeliver: z.boolean().optional(), remote: z.boolean().optional(),
   obligationReplies: z.array(obligationReplySchema).optional(),
   muted: z.boolean(), pinned: z.boolean(), updatedAt: z.number().int(),
   avatar: sessionAvatarSchema,
@@ -31,6 +31,7 @@ export const sessionRecordSchema = z.object({
 })
 export type SessionRecord = z.infer<typeof sessionRecordSchema>
 export const sessionPatchSchema = z.object({
+  aiLabel: z.boolean().optional(),
   level: autonomyLevelSchema.nullable().optional(),
   muted: z.boolean().optional(),
   pinned: z.boolean().optional(),

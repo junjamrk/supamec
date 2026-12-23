@@ -7,14 +7,18 @@ struct NativeRoomUndoCard: View {
   let card: SessionDelivery
   let undo: SessionDelivery.Undo
 
+  /// 可见时的上报之间也要照常倒数，所以优先用卡片自己按真实时间算出的剩余。
+  private var remainingMs: Int { room.undoRemainingMs ?? undo.remainingMs }
+
   private var remaining: String {
-    let seconds = Int(ceil(Double(max(0, undo.remainingMs)) / 1000))
+    let seconds = Int(ceil(Double(max(0, remainingMs)) / 1000))
     return String(format: "%d:%02d", seconds / 60, seconds % 60)
   }
 
   var body: some View {
     let duration = Double(undo.remainingMs) + Double(undo.visibleMs)
-    let expired = undo.phase == .closed || undo.phase == .elapsed
+    // 到了 0:00 也可能还在等来源恢复。没发出去之前都能撤回。
+    let expired = undo.phase == .closed
     NativeRoomPanel(tint: .orange) {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {
@@ -29,7 +33,7 @@ struct NativeRoomUndoCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       .background(NativeRoomUndoPreview(visibility: room.visibility, card: card).accessibilityHidden(true))
-      ProgressView(value: duration > 0 ? min(1, max(0, Double(undo.remainingMs) / duration)) : 0)
+      ProgressView(value: duration > 0 ? min(1, max(0, Double(remainingMs) / duration)) : 0)
         .tint(.orange)
         .accessibilityLabel(sessionText("conv_undo_window"))
         .accessibilityValue(remaining)
@@ -43,7 +47,8 @@ struct NativeRoomUndoCard: View {
           .buttonStyle(.bordered)
       }
       .disabled(room.busy || expired)
-      if room.undoPaused && !expired {
+      // 只有 Core 报 waiting 时倒计时才真的没走。自动撤回按真实时间，窗口在不在前台都会发出。
+      if undo.phase == .waiting && !expired {
         Label(sessionText("delivery_paused"), systemImage: "pause.circle")
           .font(.caption).foregroundStyle(.secondary)
       }

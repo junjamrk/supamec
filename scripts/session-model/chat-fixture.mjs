@@ -22,7 +22,9 @@ function answer(context) {
     const commitment = !line.ownerSpeaking && [...waiting.keys()].some(text => line.text.includes(text))
     const needs_owner = !line.ownerSpeaking && [...recorded.keys()].some(text => line.text.includes(text))
     return { id, answers: { needs_owner, worth_knowing: commitment, commitment, urgency: 'normal',
-      same_matter: 'none', answered: false, should_speak: needs_owner } }
+      same_matter: 'none', answered: false, should_speak: needs_owner,
+      ...(prompt.questions.progress && { progress: 'unrelated' }),
+      ...(prompt.questions.relation && { relation: 'none' }) } }
   }) }
   const { text } = prompt.evidence
   const task = [...recorded, ...waiting].find(([quote]) => text.includes(quote))

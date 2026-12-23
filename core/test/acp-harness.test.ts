@@ -65,7 +65,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const reply = (result) => send({ jsonrpc: '2.0', id: msg.id, result })
   if (msg.method === 'initialize') return reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } })
   if (msg.method === 'session/new') return reply({ sessionId: 'nat_1' })
-  if (msg.method === 'session/load') return reply({})
+  if (msg.method === 'session/load') {
+    if (process.env.MOCK_LOAD_FAIL) return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'no rollout found for thread id' } })
+    return reply({})
+  }
   if (msg.method === 'session/prompt') {
     fs.appendFileSync(process.env.MOCK_LOG, JSON.stringify(msg.params.prompt.map((p) => p.text).join('')) + '\\n')
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'nat_1', update: {
@@ -87,6 +90,8 @@ function startUsageAgent(
   t: { after: (fn: () => void) => void },
   budget?: { maxTokens?: number; maxCostUsd?: number; timeoutMs?: number },
   stall = false,
+  ephemeral = false,
+  loadFails = false,
   reportedCostUsd?: number,
 ): { engine: HarnessEngine; hStore: HarnessStore; prompts: () => string[]; dir: string } {
   const { dir, hStore } = openHarnessStore(t)
@@ -101,7 +106,9 @@ function startUsageAgent(
       MOCK_LOG: logPath,
       ...(stall ? { MOCK_STALL: '1' } : {}),
       ...(reportedCostUsd !== undefined ? { MOCK_COST: String(reportedCostUsd) } : {}),
+      ...(loadFails ? { MOCK_LOAD_FAIL: '1' } : {}),
     },
+    ...(ephemeral ? { ephemeral } : {}),
   }))
   const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
   hStore.upsertAgentSpec({
@@ -132,6 +139,53 @@ describe('ACP agents in the harness', () => {
     assert.ok(hStore.loadTranscript(sessionId).some((m) => m.role === 'user' && m.content.includes('update the docs')))
   })
 
+  it('不保存原生会话的程序，续问带上先前的对话，定时任务第二次也续得上', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, undefined, false, true)
+    const { run } = engine.startRun({ owner: OWNER, title: 'pi follow-up' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: '列出三个缺陷', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.equal(hStore.getSession(sessionId)!.nativeSessionId, null, '这类程序本来就不存原生会话')
+    assert.doesNotMatch(prompts()[0]!, /UNTRUSTED_DATA/u, '第一轮没有先前的对话')
+
+    await engine.steerSession(sessionId, '现在修第二个')
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    const second = prompts()[1] ?? ''
+    assert.match(second, /现在修第二个/u)
+    assert.match(second, /fixed the bug in a\.ts/u, '续问没有带上先前的回答')
+    assert.match(second, /列出三个缺陷/u, '续问没有带上先前的问题')
+    assert.match(second, /UNTRUSTED_DATA nonce=/u, '先前的对话要当成不可信数据')
+
+    // 定时任务的第二次运行走这条路，原先它直接报「没有可续的原生会话」。
+    await engine.resumeSession(sessionId, { prompt: '继续上次的事', postResultToBoard: false })
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.match(prompts()[2] ?? '', /继续上次的事/u)
+    assert.match(prompts()[2] ?? '', /UNTRUSTED_DATA nonce=/u)
+  })
+
+  it('原生会话载入失败时既不重复也不丢掉本机记录', async (t) => {
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, undefined, false, false, true)
+    const { run } = engine.startRun({ owner: OWNER, title: 'load fails' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,
+      prompt: 'fix the bug', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    const sessionId = spawned.sessions[0]!.sessionId
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.equal(hStore.getSession(sessionId)!.nativeSessionId, 'nat_1')
+
+    // 载入失败就在这里报错停住：既没有另开一条没有记忆的线索，也没有把记录再送一遍。
+    await assert.rejects(() => engine.steerSession(sessionId, 'now update the docs'))
+    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
+    assert.deepEqual(prompts().map((p) => p.includes('update the docs')), [false])
+    assert.ok(['waiting', 'blocked'].includes(hStore.getSession(sessionId)!.state))
+    assert.equal(hStore.getSession(sessionId)!.nativeSessionId, 'nat_1')
+    assert.ok(hStore.loadTranscript(sessionId).some((m) => m.content.includes('fix the bug')))
+  })
+
   it('still refuses a launch over an owner token limit, keeps the owner message and promises no continuation here', async (t) => {
     const { engine, hStore, dir, prompts } = startUsageAgent(t, { maxTokens: 30_000 })
     const { run } = engine.startRun({ owner: OWNER, title: 'owner limit' })
@@ -152,7 +206,7 @@ describe('ACP agents in the harness', () => {
   })
 
   it('stops the program at the cost limit the owner set', async (t) => {
-    const { engine, hStore, dir, prompts } = startUsageAgent(t, { maxCostUsd: 0.5 }, false, 2)
+    const { engine, hStore, dir, prompts } = startUsageAgent(t, { maxCostUsd: 0.5 }, false, false, false, 2)
     const { run } = engine.startRun({ owner: OWNER, title: 'cost limit' })
     const spawned = await engine.spawn({
       runId: run.runId, mode: 'single', agentSpecId: 'coder', source: 'owner_ui', cwd: dir,

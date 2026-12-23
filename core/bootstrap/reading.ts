@@ -1,3 +1,4 @@
+import { readingBriefLines } from '../reading/brief.ts'
 import { ReadingModels } from '../reading/models.ts'
 import { ProviderConnections } from '../model/provider-connections.ts'
 import { UsageLedger } from '../model/usage.ts'
@@ -38,10 +39,13 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
       store.context.services.connections = new ProviderConnections({
         store, owner: ownerForKnowledge, stateDir: options.paths.stateDir, access: options.providerAccess,
         now: () => options.clock.now().getTime(),
+        budget: (options.modelRouters?.chief ?? options.modelRouter)?.routedBudget,
         reload() { for (const router of routers) router?.reloadProviders() },
       })
       const { connections, programs } = store.context.services
       if (programs) store.context.services.readingModels = new ReadingModels({ connections, programs, ledger: usage })
+      // 更新之前保存的连接可能还缺本机程序。后台补一次，不挡启动，也不反复重试。
+      void connections?.ensurePrograms().catch(() => {})
     }
   }
 
@@ -69,6 +73,7 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
             const session = seed && sessionId(seed)
             const muted = session && preferences.list(owner).get(session)?.muted
             return { owner, project: connector, connector, sessionOwner, stream, aliases: [],
+              timeZone: config.chief?.timeZone ?? config.briefing?.timeZone,
               sensitivity: readingSensitivity(client, sensitivity?.(stream) ?? 'unknown'), session, muted: !!muted, direct: seed?.kind === 'person' }
           },
           onRefused: (connector, reason) =>
@@ -78,6 +83,17 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
         (l, version, from) => refs.sources.find(s => s.name === l.scope.connector)?.available(l.scope.stream, l.scope.sessionOwner, version, from) === true,
       )
       const worker = refs.chats
+      store.context.services.briefGroup = async (who, title) => {
+        const rooms = who === owner ? sessionStreams(store, owner, refs.sourceService)
+          .filter(s => s.kind === 'group' && s.title === title && !preferences.list(owner).get(sessionId(s))?.muted) : []
+        const room = rooms.length === 1 ? rooms[0] : undefined
+        if (!room) return '找不到唯一可读的群，请核对会话名。'
+        const session = sessionId(room)
+        await worker.brief(who, session)
+        const lines = readingBriefLines({ store, sourceService:refs.sourceService, streamSensitivity:sensitivity },
+          owner, options.clock.now().getTime()).filter(line => line.sessionId === session && line.id.startsWith('reading-'))
+        return lines.length ? lines.map(line => line.text).join('\n') : '这个群暂时没有可核实的新摘要。'
+      }
       store.context.services.readingDepth = {
         state: (who, session) => worker.readingDepth(who, session),
         pin: (who, session, level) => worker.pinReadingDepth(who, session, level),

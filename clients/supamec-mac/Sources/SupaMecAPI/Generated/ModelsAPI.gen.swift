@@ -20,6 +20,12 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "models", "connections", "catalog"])
   }
 
+  /// 由本机代理试答，成功后保存到钥匙串并用于幕僚。
+  /// `POST /api/models/connections/connect`
+  public static func connectWithKey(_ body: ConnectWithKeyBody) -> CoreRequest<ConnectWithKeyResponse> {
+    CoreRequest(method: .post, path: ["api", "models", "connections", "connect"], body: body)
+  }
+
   /// Reading level, cadence and recent results for each source conversation.
   /// `GET /api/models/reading/depth`
   public static func getReadingDepth() -> CoreRequest<GetReadingDepthResponse> {

@@ -121,7 +121,8 @@ interface PlacementUpdate {
 
 function replaceTargets({ targets, canonical, version, state, dir, previousHash, retry, beforeRemoval }: PlacementUpdate) {
   const changes: Change[] = []
-  const placements: Placement[] = []
+  // 仅更新共享目录时，旧版创建的链接仍由原账本识别，既不重写也不删除。
+  const placements: Placement[] = state.placements.filter(old => !targets.some(target => target.id === old.id))
   try {
     for (const target of targets) {
       const { path, previous } = target
@@ -165,7 +166,10 @@ export class SkillPublisher {
   private readonly home: string
   private readonly stateDir: string
 
-  constructor(options: { home?: string; stateDir: string }) {
+  private readonly sharedOnly: boolean
+
+  constructor(options: { home?: string; stateDir: string; sharedOnly?: boolean }) {
+    this.sharedOnly = options.sharedOnly === true
     const home = options.home ?? homedir()
     checkLocalPath(home)
     checkLocalPath(options.stateDir)
@@ -184,6 +188,11 @@ export class SkillPublisher {
     return this.publishTree({ name: skill.name, source: 'builtin', revision: treeDigest(files), markdown }, files)
   }
 
+  private targets(state: Publication, rollback: boolean) {
+    const targets = plan(this.home, this.stateDir, state, rollback)
+    return this.sharedOnly ? targets.filter(target => target.id === 'shared') : targets
+  }
+
   private publishTree(input: ManagedSkill, files: Version['files']): SkillPublication {
     const { name, source, revision, markdown } = input
     validate(name, revision)
@@ -195,7 +204,7 @@ export class SkillPublisher {
     const state: Publication = readPublication(this.stateDir, name)
       ?? { name, source, history: [], versions: {}, placements: [] }
     if (state.source !== source) throw new SkillConflictError(`Skill already belongs to ${state.source}: ${name}`)
-    const targets = plan(this.home, this.stateDir, state, false)
+    const targets = this.targets(state, false)
     const dir = publicationDir(this.stateDir, name)
     const key = digest(revision)
     const snapshot = join(dir, key)
@@ -221,7 +230,7 @@ export class SkillPublisher {
     validate(name, revision)
     const state = readPublication(this.stateDir, name)
     if (!state || state.history.at(-1) !== revision) throw new SkillConflictError('Skill revision is not active')
-    const targets = plan(this.home, this.stateDir, state, true)
+    const targets = this.targets(state, true)
     const dir = publicationDir(this.stateDir, name)
     state.history.pop()
     const prior = state.history.at(-1)

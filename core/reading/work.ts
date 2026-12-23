@@ -1,3 +1,4 @@
+import type { WakeReason } from './wake.ts'
 import { adoption, type Adoption } from './decision-parts.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
@@ -15,19 +16,23 @@ export type ReadingLane = 'live' | 'history'
 export type ReadingStage = 'judge' | 'deep' | 'digest' | 'graph'
 export type WorkKey = { scope: string; version: string }
 export type WorkBatch = WorkKey & { stage: ReadingStage; lane: ReadingLane; due: number; priority: number; newest?: number; ids: Ref[] }
-type WaitReason = UnavailableReason | 'projection'
+type WaitReason = UnavailableReason | 'projection' | 'prerequisite'
 const waitColumn = { judge: 'judge_wait', deep: 'deep_wait', digest: 'digest_wait', graph: 'graph_wait' }
+/** 一次失败的调用不能让这段窗口从此消失。下一次简报或下一次启动重新取。 */
+export const retryableWaits = ['provider_error', 'deadline', 'invalid_response'] as const
+/** 同一段窗口最多送四次：整段一次，之后每次对半拆。再失败就放弃，不能把这个群的简报一直卡住。 */
+const digestRetries = 4
 
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
-  rules: exclusion.nullable(),
+  rules: exclusion.nullable(), wake_reason: z.string().nullable(),
   event: ref, revision: z.string(), received: z.number(), occurred: z.string(),
   direct: z.number(), lane: z.enum(['live', 'history']), session: z.string(), judge: z.string().nullable(),
   judgment: z.string().nullable().transform(value => value && judgment.parse(JSON.parse(value)) || null),
   adoption: z.string().nullable().transform(value => value ? adoption.parse(JSON.parse(value)) : undefined),
   candidates: z.string().nullable().transform(value => value ? candidates.parse(JSON.parse(value)) : []),
   judge_call: z.string().nullable(), projected_at: z.number().nullable(), judged_at: z.number().nullable(),
-  deep_at: z.number().nullable(), digest_at: z.number().nullable(), linked_at: z.number().nullable(),
+  draft: z.string().nullable(), deep_at: z.number().nullable(), digest_at: z.number().nullable(), linked_at: z.number().nullable(),
 })
 export type WorkItem = z.infer<typeof row>
 export function workOrder(a: WorkBatch, b: WorkBatch) {
@@ -80,12 +85,13 @@ export class ReadingWork {
     for (const item of stale) this.exclude({ scope: l.key, version }, ref.parse(item.event), 'withdrawn')
   }
 
-  put(l: ChatLane, version: string, event: Ref, revision: string, occurred: string, received: number, live: boolean, direct: boolean) {
+  put(l: ChatLane, version: string, event: Ref, revision: string, occurred: string, received: number, live: boolean, direct: boolean,
+      reason?: WakeReason, digestAt?: number) {
     const s = l.scope
     this.db.prepare(`INSERT OR IGNORE INTO reading_items
-      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(s.owner, l.key, version, event, s.connector, s.sessionOwner, s.stream,
-        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct))
+      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct,wake_reason,next_digest)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(s.owner, l.key, version, event, s.connector, s.sessionOwner, s.stream,
+        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct), reason ?? null, digestAt ?? null)
   }
 
   get(key: WorkKey, id: Ref) {
@@ -111,8 +117,8 @@ export class ReadingWork {
           && (stage !== 'judge' || item.part === first.part)).map(item => String(item.event) as Ref) })
     }
     const oldest = 'received,occurred,event'
-    take('judge', "lane='live' AND judged_at IS NULL AND direct=1", 0, 1, oldest)
-    take('judge', "lane='live' AND judged_at IS NULL AND direct=0", 2, batch.size, oldest, batch.idleMs)
+    take('judge', "lane='live' AND judged_at IS NULL AND (direct=1 OR wake_reason IN ('reply','deadline'))", 0, 1, oldest)
+    take('judge', "lane='live' AND judged_at IS NULL AND direct=0 AND COALESCE(wake_reason,'') NOT IN ('briefing','reply','deadline')", 2, batch.size, oldest, batch.idleMs)
     const recent = 'occurred DESC,event DESC'
     take('judge', "lane='history' AND judged_at IS NULL", 12, batch.size, recent)
     for (const past of [false, true]) {
@@ -127,12 +133,51 @@ export class ReadingWork {
         AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind IN ('task','commitment'))`
       const deep = past ? task : `(direct=1 OR json_extract(judgment,'$.needs_owner') OR ${task})`
       take('deep', prefix + 'deep_at IS NULL AND resolved_at IS NULL AND ' + deep, priority + 1, 1, order)
-      take('digest', prefix + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, 120, 'next_digest,' + order)
+      const digest = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR wake_reason='briefing') AND "
+      take('digest', digest + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, past ? 120 : -1, 'next_digest,' + order)
     }
     return jobs.sort((a,b) => Number(a.due > now) - Number(b.due > now) || workOrder(a,b))
   }
 
-  window(job: WorkBatch, at: number, interval: number) {
+  // 一次取出本次简报截点之前的全部变化。不再逐条填充判断。
+  // 失败过的那段自己重试，不和新消息并成一次调用，否则窗口只会越积越大。
+  briefing(key: WorkKey, cut: number, onlyNew = false): WorkBatch | undefined {
+    const pending = (clause: string, bind?: string) => this.db.prepare(`SELECT event,COALESCE(digest_tries,0) tries
+        FROM reading_items WHERE scope=? AND version=? AND lane='live'
+        AND rules IS NULL AND digest_at IS NULL AND received<=? AND ${clause}
+        AND (wake_reason='briefing' OR judged_at IS NOT NULL)
+        ORDER BY received,occurred,event`)
+      .all(key.scope, key.version, cut, ...bind === undefined ? [] : [bind])
+    const batch = (rows: readonly Record<string, unknown>[]): WorkBatch | undefined => rows.length
+      ? { ...key, stage:'digest', lane:'live', due:cut, priority:4, ids: rows.map(r => String(r.event) as Ref) }
+      : undefined
+    if (!onlyNew) {
+      // 认重试看的是失败次数，不是等待原因：重启和来源重连都会把等待原因清空。
+      const failed = pending('digest_tries>0 AND (digest_wait IS NULL OR digest_wait IN (SELECT value FROM json_each(?)))',
+        JSON.stringify(retryableWaits))
+      const left = failed.findIndex(row => Number(row.tries) < digestRetries)
+      const spent = left === -1 ? failed : failed.slice(0, left)
+      if (spent.length) this.abandon(key, spent.map(row => String(row.event) as Ref), cut)
+      const rest = failed.slice(spent.length)
+      // 整段重试一次，之后每次把这段对半拆开，直到读完或放弃。
+      if (rest.length) return batch(rest.slice(0, Math.ceil(rest.length / 2 ** (Number(rest[0]!.tries) - 1))))
+    }
+    return batch(pending('COALESCE(digest_tries,0)=0 AND digest_wait IS NULL'))
+  }
+
+  /** 放弃这一段：不再重试，并留下一条只说数量的记录，让简报里看得见这里没读完。 */
+  private abandon(key: WorkKey, ids: readonly Ref[], at: number) {
+    const stop = this.db.prepare(`UPDATE reading_items SET digest_wait='unreadable',pending_call=NULL
+      WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
+    for (const id of ids) stop.run(key.scope, key.version, id)
+    this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
+      SELECT owner,scope,version,event,?,'unread',?,'','',NULL FROM reading_items
+      WHERE scope=? AND version=? AND event=? AND rules IS NULL
+      ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary`)
+      .run(at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下', key.scope, key.version, ids[0]!)
+  }
+
+  window(job: WorkKey & { lane: ReadingLane }, at: number, interval: number) {
     if (job.lane === 'history') return at
     const row = this.db.prepare(`SELECT min(next_digest) due FROM reading_items WHERE scope=? AND version=?
       AND lane='live' AND rules IS NULL AND digest_at IS NULL AND next_digest>=?`).get(job.scope, job.version, at)
@@ -164,7 +209,7 @@ export class ReadingWork {
 
   resolved(job: WorkBatch, id: Ref, at: number) {
     this.db.prepare(`UPDATE reading_items SET resolved_at=?,deep_wait=NULL WHERE scope=? AND version=? AND event=?
-      AND lane='history' AND rules IS NULL AND deep_at IS NULL`).run(at, job.scope, job.version, id)
+      AND lane=? AND rules IS NULL AND deep_at IS NULL`).run(at, job.scope, job.version, id, job.lane)
   }
 
   projected(key: WorkKey, id: Ref, at: number) {
@@ -173,8 +218,11 @@ export class ReadingWork {
   }
 
   wait(job: WorkBatch, reason: WaitReason) {
+    // 当天的摘读失败一次就记一次，次数用尽才由简报放弃这一段。
+    const counted = job.stage === 'digest' && job.lane === 'live'
+      && (retryableWaits as readonly string[]).includes(reason)
     const update = this.db.prepare(`UPDATE reading_items SET ${waitColumn[job.stage]}=?, pending_call=NULL
-      WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
+      ${counted ? ',digest_tries=COALESCE(digest_tries,0)+1' : ''} WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of job.ids) update.run(reason, job.scope, job.version, id)
   }
 
@@ -210,10 +258,15 @@ export class ReadingWork {
     for (const id of job.ids) save.run(call, job.scope, job.version, id)
   }
 
-  accept(key: WorkKey, id: Ref, result: Judgment, refs: Candidates, judge: string, call: string | undefined, at: number, next: number, partner?: Adoption) {
+  accept(key: WorkKey, id: Ref, result: Judgment, refs: Candidates, judge: string, call: string | undefined, at: number, next: number | null, partner?: Adoption) {
+    // 同一轮可能要分批判断。只要消息在截止点前已入队且本轮还没有摘读，就属于原窗口。
     this.db.prepare(`UPDATE reading_items SET judgment=?,judge=?,judged_at=?,candidates=?,judge_call=?,judge_wait=NULL,
-      next_digest=?,pending_call=NULL,judge_checkpoint=NULL,adoption=? WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
-      .run(JSON.stringify(result), judge, at, JSON.stringify(refs), call ?? null, next,
+      next_digest=COALESCE((SELECT min(w.next_digest) FROM reading_items w
+        WHERE reading_items.lane='live' AND w.scope=reading_items.scope AND w.version=reading_items.version
+          AND w.lane='live' AND w.rules IS NULL AND w.digest_wait IS NULL AND w.digest_at IS NULL
+          AND w.next_digest>=reading_items.received AND w.next_digest<?),?),
+      pending_call=NULL,judge_checkpoint=NULL,adoption=? WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
+      .run(JSON.stringify(result), judge, at, JSON.stringify(refs), call ?? null, next, next,
         partner ? JSON.stringify(partner) : null, key.scope, key.version, id)
   }
 }

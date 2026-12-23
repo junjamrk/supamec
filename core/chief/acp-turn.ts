@@ -43,8 +43,13 @@ export async function executeChiefAcpTurn(
   }
   try {
     input.abortSignal?.throwIfAborted()
-    const history = input.history?.length && !previous.nativeSessionId
-      ? wrapUntrustedData(JSON.stringify(input.history), { nonce: turn.contextNonce, source: 'conversation_history' }).wrapped : ''
+    // 不保存原生会话的代理只接续当前执行线程，不能拼入其他代理或旧配置的记录。
+    const prior = previous.nativeSessionId ? [] : input.history ?? (input.mainConversation
+      ? durableStore.loadTranscript(sessionId).filter(row => row.role === 'user' || row.role === 'assistant')
+        .slice(-20).map(row => ({ role: row.role, content: row.content.slice(0, 4000) }))
+      : [])
+    const history = prior.length
+      ? wrapUntrustedData(JSON.stringify(prior), { nonce: turn.contextNonce, source: 'conversation_history' }).wrapped : ''
     const systemPrompt = await acpInstructions(turn)
     input.abortSignal?.throwIfAborted()
     await harness.launchSession(sessionId, {

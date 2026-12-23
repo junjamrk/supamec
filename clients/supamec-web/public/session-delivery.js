@@ -127,26 +127,42 @@ export function bindVisibleCard(ctx, root, session) {
   const message = card?.querySelector('.mec-draft-box')
   const bar = card?.querySelector('.sx-undo-bar > span')
   const cancel = card?.querySelector('[data-conv="undo"]')
+  const heading = card?.querySelector('strong')
   if (!card || !remaining || !message?.textContent.trim() || !bar || !cancel) return
   function visible() {
     if (ctx.ui.data.meta?.frozen || ctx.ui.privacy || document.hidden || !document.hasFocus() || document.querySelector('dialog[open]')) return false
     return !cancel.disabled && inView(remaining) && inView(message) && inView(cancel)
   }
-  function show(undo) {
-    const seconds = Math.max(0, Math.ceil(undo.remainingMs / 1000))
+  // Core counts an automatic send in real time, so the card keeps its own deadline and keeps
+  // showing the truth while it is behind another window.
+  let clock
+  function paint(remainingMs, total) {
+    const seconds = Math.max(0, Math.ceil(remainingMs / 1000))
     remaining.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
-    bar.style.width = Math.min(100, undo.remainingMs * 100 / (undo.remainingMs + undo.visibleMs || 1)) + '%'
+    bar.style.width = Math.min(100, remainingMs * 100 / (total || 1)) + '%'
     bar.style.animation = 'none'
+  }
+  // 卡片只照 Core 说的写：counting 按真实时间走，不论这张卡能不能上报可见时长；
+  // 只有 waiting 的计时才真的靠本人看着；到了 0:00 也可能还在等来源恢复，没发出去之前都能撤回。
+  let phase = session.undo.phase
+  function show(undo) {
+    const total = undo.remainingMs + undo.visibleMs
+    phase = undo.phase
+    clock = undo.phase === 'counting' ? { deadline: performance.now() + undo.remainingMs, total } : undefined
+    paint(undo.remainingMs, total)
+    if (undo.phase !== 'closed') return
+    if (heading) heading.textContent = t('conv_undo_expired')
+    cancel.disabled = true
   }
   const draft = session.delivery
   const last = session.messages.at(-1)
-  if (!activeRoom(ctx, session) || !session.canDeliver || session.muted || session.sessionLevel === 0 ||
-    draft.state !== 'draft' || draft.channel !== 'needs' || draft.level !== 'auto_undo' || draft.redLines.length ||
-    !last || last.mine || last.id !== draft.messageId || !['waiting', 'counting'].includes(session.undo.phase)) {
-    remaining.textContent = t('delivery_paused')
-    bar.style.animation = 'none'
-    return
-  }
+  show(session.undo)
+  // Only a card the owner can actually read, on the message being answered, may report visible time.
+  const reports = activeRoom(ctx, session) && session.canDeliver && !session.muted && session.sessionLevel !== 0 &&
+    draft.state === 'draft' && draft.channel === 'needs' && draft.level === 'auto_undo' && !draft.redLines.length &&
+    Boolean(last) && !last.mine && last.id === draft.messageId && ['waiting', 'counting'].includes(phase)
+  if (!reports && phase === 'waiting') remaining.textContent = t('delivery_paused')
+  if (!reports && !clock) return
   const listeners = new AbortController()
   let visibleSince
   let lastCheck = 0
@@ -171,7 +187,8 @@ export function bindVisibleCard(ctx, root, session) {
     } catch {
       interrupt()
       nextPulse = performance.now() + 1800
-      if (card.isConnected) remaining.textContent = t('delivery_paused')
+      // 只有 Core 报 waiting 时计时才真的停着；自动发送按真实时间走，撤回时间已过也不是暂停。
+      if (phase === 'waiting' && card.isConnected) remaining.textContent = t('delivery_paused')
     } finally {
       pending = false
     }
@@ -180,10 +197,11 @@ export function bindVisibleCard(ctx, root, session) {
     if (listeners.signal.aborted) return
     if (!card.isConnected) return listeners.abort()
     const now = performance.now()
+    if (clock) paint(Math.max(0, clock.deadline - now), clock.total)
     const readable = visible()
     if (!readable || now - lastCheck > 1000) interrupt()
     lastCheck = now
-    if (readable) {
+    if (readable && reports) {
       visibleSince ??= now
       if (!pending && now >= nextPulse) {
         nextPulse = now + 1800
@@ -197,6 +215,5 @@ export function bindVisibleCard(ctx, root, session) {
   window.addEventListener('pagehide', interrupt, options)
   document.addEventListener('visibilitychange', interrupt, options)
   document.addEventListener('scroll', () => { if (!visible()) interrupt() }, { ...options, capture: true })
-  show(session.undo)
   observe()
 }

@@ -14,6 +14,12 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "runtimes", "probe"])
   }
 
+  /// 在产品目录里安装指定程序和转接，重新探测。
+  /// `POST /api/runtimes/programs/install`
+  public static func provisionProgram(_ body: ProvisionProgramBody) -> CoreRequest<ListProgramsResponse> {
+    CoreRequest(method: .post, path: ["api", "runtimes", "programs", "install"], body: body)
+  }
+
   /// Rescan installed programs and update the assistant roster.
   /// `POST /api/runtimes/programs`
   public static func refreshPrograms() -> CoreRequest<ListProgramsResponse> {

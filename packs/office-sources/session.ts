@@ -117,6 +117,13 @@ export function officeSession({ reader, active, deliver, events }: {
         return Boolean(valid) && active()
       },
     }),
+    ...(reader.confirmHead && {
+      async confirmHead(stream, row, to, owner, grant) {
+        if (!active()) return false
+        const confirmed = await reader.confirmHead?.(stream, row, to, owner, grant)
+        return Boolean(confirmed) && active()
+      },
+    }),
     async confirmMessages(owner, rows) {
       try {
         check()

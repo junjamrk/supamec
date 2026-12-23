@@ -4,14 +4,15 @@ import { createHash } from 'node:crypto'
 import type { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import { ConnectionError, type SourceSelection } from '../model/connection-types.ts'
-import { callProvider, compactPrompt, compactText, providerRequest } from '../model/provider-call.ts'
+import { keyProgram } from '../runtime/programs/key.ts'
+import { providerPricing } from '../model/router/pricing.ts'
 import type { ProviderConnections } from '../model/provider-connections.ts'
 import type { UsageContext, UsageLedger } from '../model/usage.ts'
 import type { ProgramDirectory } from '../runtime/programs.ts'
-import { chatDecision, decodeChat, decodeNative, nativeRequest } from './codecs.ts'
+import { chatDecision, decodeChat } from './codecs.ts'
 import { checkedRequest, type Answers, type DecisionRequest } from './decision.ts'
 import type { unavailableReason } from './policy.ts'
-import { oneShot } from './one-shot.ts'
+import { agentBound, oneShot } from './one-shot.ts'
 
 export type UnavailableReason = z.infer<typeof unavailableReason>
 export type Unavailable = { status: 'unavailable'; reason: UnavailableReason; call?: string }
@@ -51,7 +52,6 @@ type Task<T> = {
   purpose: string
   stage: 'digest' | 'deep' | 'judge'
   prompt: () => { prefixLength: number; prompt: string; instruction: string; schema: Record<string, unknown> }
-  native?: (api: 'openai' | 'systemone') => ReturnType<typeof nativeRequest> & { decode: (raw: unknown) => T }
   needsScores?: boolean
   decode: (data: unknown) => T
   tokens: number
@@ -86,7 +86,6 @@ function decisionTask(original: DecisionRequest): Task<Answers> {
   const request = { ...original, items: original.items.map(({ evidence }, i) => ({ id: String(i), evidence })) }
   return {
     purpose: request.purpose, stage: 'judge', prompt: () => chatDecision(request),
-    native: api => ({ ...nativeRequest(request, api), decode: raw => decodeNative(request, api, raw) }),
     needsScores: Object.values(request.questions).some(q => q.type === 'score'),
     decode: raw => decodeChat(request, raw),
     tokens: Math.min(16_384, 64 + request.items.length * (64 + 14 * Object.keys(request.questions).length)),
@@ -128,9 +127,11 @@ export class ReadingModels {
       }
     }
     const provider = this.options.connections.describe(choice.id)
+    const program = keyProgram(this.options.programs, provider)?.program
+    const version = this.options.programs.list().find(item => item.id === program)?.version
     return {
-      choice, local: provider.local, judge: sourceIdentity(choice, provider.revision),
-      format: provider.decision ?? 'chat', available: provider.models.includes(choice.model),
+      choice, local:provider.local, judge:sourceIdentity(choice, JSON.stringify([provider.grantVersion,program,version])),
+      format:'cli' as const, available:!!program && provider.models.includes(choice.model),
     }
   }
 
@@ -171,11 +172,7 @@ export class ReadingModels {
     if (!available) return n
     const fits = (size: number) => {
       const task = taskAt(size)
-      if (provider.decision && task.native) {
-        return providerRequest(task.native(provider.decision).body, choice.model, task.tokens).bound <= available
-      }
-      const wire = compactPrompt(provider, choice.model, task.prompt(), task.tokens)
-      return providerRequest(wire.body, choice.model, task.tokens).bound <= available
+      return agentBound(task.prompt(), task.tokens) <= available
     }
     if (fits(n)) return n
     let lo = 1, hi = n - 1
@@ -212,12 +209,12 @@ export class ReadingModels {
       if (ctx.permitsStage && !ctx.permitsStage()) return { status: 'unavailable', reason: 'depth' }
       const target = this.describe(ctx.use)
       if (!target) return { status: 'unavailable', reason: 'no_reading_source' }
-      const { choice, local, judge, available, format } = target
+      const { choice, local, judge, available } = target
       if (!local && (ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
         return { status: 'unavailable', reason: 'privacy' }
       }
       if (!available) return { status: 'unavailable', reason: 'provider_error' }
-      if (task.needsScores && (format === 'chat' || format === 'cli')) {
+      if (task.needsScores) {
         return { status: 'unavailable', reason: 'unsupported' }
       }
       const common = { ledger, context, signal, started, model: choice.model, outputBound: task.tokens }
@@ -228,14 +225,10 @@ export class ReadingModels {
         answers = await oneShot({ ...common, reader, program: choice.id, ...task.prompt(), decode: task.decode })
       } else {
         const { provider, secret } = connections.target(choice.id)
-        if (task.native && provider.decision) {
-          answers = await callProvider({ ...common, provider, secret, ...task.native(provider.decision) })
-        } else {
-          answers = await callProvider({
-            ...common, provider, secret, ...compactPrompt(provider, choice.model, task.prompt(), task.tokens),
-            decode: raw => task.decode(JSON.parse(compactText(provider.wireApi, raw))),
-          })
-        }
+        const route = keyProgram(programs, provider)
+        if (!route) return { status: 'unavailable', reason: 'provider_error' }
+        answers = await oneShot({ ...common, ...route, ...task.prompt(), decode:task.decode,
+          key:{ ...provider, secret, pricing:providerPricing(provider) } })
       }
       if (!call) throw new ConnectionError('provider_error')
       const usage = ledger.receipt(call)

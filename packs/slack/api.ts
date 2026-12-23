@@ -1,4 +1,4 @@
-import { createEventQueue } from '../../core/sdk/index.ts'
+import { createEventQueue, type EventQueue } from '../../core/sdk/index.ts'
 import { immutableSet } from '../../core/sdk/collections.ts'
 
 export type SlackRecord = Record<string, unknown>
@@ -38,6 +38,15 @@ export async function slackCall(api: SlackApi, method: string, args?: SlackRecor
     return result
   } catch (error) {
     throw error instanceof SlackApiError ? error : new SlackApiError('request_failed')
+  }
+}
+
+/** SDK 自己重连时不会报错，这段空窗期的消息会无声丢失。改为结束事件流，由运行器记缺口再补读。 */
+export function failOnReconnect(
+  socket: { on(event: string, listener: () => void): unknown }, queue: Pick<EventQueue<unknown>, 'fail'>,
+): void {
+  for (const event of ['reconnecting', 'disconnected']) {
+    socket.on(event, () => queue.fail(new SlackApiError('request_failed')))
   }
 }
 
@@ -86,6 +95,7 @@ export function createSlackApi(tokens: { userToken: string, appToken: string }):
         if (args.event) queue.push({ event: args.event, ...(typeof args.body?.team_id === 'string' ? { teamId: args.body.team_id } : {}),
           ack: () => args.ack() })
       })
+      failOnReconnect(socket, queue)
       const stop = () => { void socket.disconnect().catch(() => {}) }
       signal.addEventListener('abort', stop, { once: true })
       try {
