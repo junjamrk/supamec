@@ -18,7 +18,8 @@ export function detail(board, card) {
   return `${top(card.title)}
     <strong>${status(board,card)[1]}</strong> · ${esc(person(card))} · ${esc(card.project)}
     <p>${esc(sources[card.source] ?? card.source)}${due ? ' · '+due : ''}</p>
-    ${card.unverifiedWait ? '<p class="tc-warning">还有无法核实的前件，请先检查来源。</p>' : ''}
+    ${card.unverifiedWait ? `<p class="tc-warning">还有无法核实的前件，请先检查来源。</p>
+      ${button('prune','清掉无法核实的前件','','close')}` : ''}
     ${waitingFor.map(id=>'<p>正在等「'+name(board,id)+'」完成。</p>').join('')}
     ${scheduleChanges.map(s=>`<p class="tc-changed">「${name(board,s.from)}」从 ${date(s.previous)} 改至 ${date(s.current)}。请核对这张卡的时间。</p>`).join('')}
     ${progress ? `<blockquote data-progress><b>按原话判断 · ${kind[progress.kind]}</b>
