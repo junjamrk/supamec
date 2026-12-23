@@ -269,9 +269,11 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       )
     }
 
+    // Aborts once this call returns, so no authorization granted for it outlives it.
+    const call = new AbortController()
     try {
       const connection = options.connectionSignal?.()
-      const signal = connection ? AbortSignal.any([extra.signal, connection]) : extra.signal
+      const signal = AbortSignal.any(connection ? [extra.signal, connection, call.signal] : [extra.signal, call.signal])
       checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
       const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
       if ('error' in checked) return checked.error
@@ -307,6 +309,8 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
           }),
         }],
       }
+    } finally {
+      call.abort()
     }
   })
 
