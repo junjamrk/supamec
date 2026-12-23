@@ -24,9 +24,17 @@ function visibleSession(
   return sessionReplyView(waiter(core, input), session)
 }
 
-/** Whether a session_state match may carry the event itself, or only the session without its words. */
-function withheldMatch(view: (HarnessSession & { withheld?: string }) | null): boolean {
-  return Boolean(view?.withheld)
+/** The event a wait matched. Its payload is the source's own words, so a reader without clearance gets none of it. */
+function visibleEvent(core: HarnessCoreState, input: WaitConditionInput, event: HarnessEvent): { event?: HarnessEvent } {
+  return canReadEvent(core, input, event) ? { event } : {}
+}
+
+function canReadEvent(core: HarnessCoreState, input: WaitConditionInput, event: HarnessEvent): boolean {
+  const reader = input.forSessionId ? core.store.getSession(input.forSessionId) : null
+  if (!reader) return true
+  if (!canSessionReadTaint(reader, event.taintTags)) return false
+  const source = event.sessionId && event.sessionId !== input.forSessionId ? core.store.getSession(event.sessionId) : null
+  return !source || canReadSessionText(delegationActor(reader), source)
 }
 
 export function matchesWaitEvent(
@@ -34,20 +42,11 @@ export function matchesWaitEvent(
   event: HarnessEvent,
   input: WaitConditionInput,
 ): boolean {
-  // An event carrying content the waiting session may not read never counts as a match.
-  // A board_message wait keeps its own louder answer: readBoard raises taint_violation for it.
-  // A session_state wait still matches: it only reports that the session reached the state, and
-  // visibleSession withholds its words.
-  const reader = input.waitFor === 'board_message' || input.waitFor === 'session_state' || !input.forSessionId
-    ? null
-    : core.store.getSession(input.forSessionId)
-  if (reader) {
-    if (!canSessionReadTaint(reader, event.taintTags)) return false
-    const source = event.sessionId && event.sessionId !== input.forSessionId
-      ? core.store.getSession(event.sessionId)
-      : null
-    if (source && !canReadSessionText(delegationActor(reader), source)) return false
-  }
+  // An event carrying content the waiting session may not read never counts as a match, with two
+  // exceptions: a board_message wait keeps its own louder answer (readBoard raises taint_violation),
+  // and a named session reaching a state is worth reporting without its words.
+  const reportsStateOnly = input.waitFor === 'session_state' && Boolean(input.targetSessionId)
+  if (input.waitFor !== 'board_message' && !reportsStateOnly && !canReadEvent(core, input, event)) return false
   if (input.waitFor === 'any_event') return true
   if (input.waitFor === 'board_message') {
     if (event.kind !== 'board.posted') return false
@@ -140,7 +139,11 @@ export async function waitForMailboxCondition(
       const recent = core.store.listEvents(input.runId, { afterSeq })
       const match = recent.find((ev) => matchesWaitEvent(core, ev, input))
       if (match) {
-        return { matched: true, timedOut: false, tokensConsumed: 0, event: match }
+        return {
+          matched: true, timedOut: false, tokensConsumed: 0, ...visibleEvent(core, input, match),
+          ...(input.waitFor === 'session_state' && input.targetSessionId
+            ? { session: visibleSession(core, input, core.store.getSession(input.targetSessionId)) } : {}),
+        }
       }
     }
     return null
@@ -228,11 +231,9 @@ export async function waitForMailboxCondition(
         if (input.waitFor === 'session_state' && input.targetSessionId) {
           const session = core.store.getSession(input.targetSessionId)
           if (session && session.runId !== input.runId) return
-          const view = visibleSession(core, input, session)
           finish({
             matched: true, timedOut: false, tokensConsumed: 0,
-            ...(withheldMatch(view) ? {} : { event }),
-            session: view,
+            ...visibleEvent(core, input, event), session: visibleSession(core, input, session),
           })
           return
         }

@@ -180,7 +180,7 @@ export function buildChiefLoopTools(params: {
         return { ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5) }
       }
       try {
-        const result = await tool.execute(validated.data, turn.resolvedCtx)
+        const result = await tool.execute(validated.data, { ...turn.resolvedCtx, ...(toolCtx.signal && { signal: toolCtx.signal }) })
         collectToolGrounding(tool.name, result, turn.citedObligations, turn.citedEntityKeys, turn.citedEventRefs)
         if (turn.toolRegistry instanceof UnifiedToolPlane) {
           const extracted = turn.toolRegistry.extractGroundingReceipts(tool.name, validated.data, result)

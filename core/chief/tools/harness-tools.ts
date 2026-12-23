@@ -486,6 +486,9 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         if (!input.runId) return { ok: false, error: 'runId is required' }
         const run = ctx.harness.store.getRun(input.runId)
         if (!run || run.owner !== ctx.owner) return { ok: false, error: 'Run not found' }
+        if (caller.session && run.runId !== caller.session.runId && !coordinatesEveryAssistant(caller)) {
+          return { ok: false, blocked: true, invariant: 'I4', reason: `stop_run refused: run '${run.runId}' is not this session's run` }
+        }
         const stopped = await ctx.harness.stopRun(run.runId, input.reason ?? input.message ?? 'Stopped by Chief')
         return { ok: true, run: stopped.run, stoppedCount: stopped.stoppedSessions.length }
       }

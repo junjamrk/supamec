@@ -10,12 +10,13 @@ import { registerHarnessToolsInRegistry } from '../harness/tools.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
+import { canDelegate } from '../sessions/dispatch.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 
 const owner = 'reach-owner'
 const SECRET_TEXT = 'PRIVATE-L4: the salary is 12345'
 
-function adapter(id: string, queues: Map<string, AsyncEventQueue<RuntimeEvent>>, steers: string[]): RuntimeAdapter {
+function adapter(id: string, queues: Map<string, AsyncEventQueue<RuntimeEvent>>, steers: string[], stays = false): RuntimeAdapter {
   return {
     id,
     async probe() { return { available: true, canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
@@ -25,7 +26,7 @@ function adapter(id: string, queues: Map<string, AsyncEventQueue<RuntimeEvent>>,
       queueMicrotask(() => {
         const base = { sessionId: input.sessionId, runId: input.runId, runtimeId: id, ts: new Date().toISOString() }
         q.push({ type: 'started', ...base })
-        q.push({ type: 'completed', ...base, text: 'done', stopReason: 'end_turn' })
+        if (!stays) q.push({ type: 'completed', ...base, text: 'done', stopReason: 'end_turn' })
       })
       return { sessionId: input.sessionId, runId: input.runId, runtimeId: id, sandboxTier: input.sandboxTier, nativeSessionId: 'nat-' + id }
     },
@@ -51,6 +52,7 @@ async function fixture(t: TestContext) {
   const steers: string[] = []
   const registry = new RuntimeRegistry()
   registry.register(adapter('acp:worker', queues, steers))
+  registry.register(adapter('acp:lead', queues, steers, true))
   const policyGate = new UnifiedPolicyGate(store.rawDb)
   const plane = new UnifiedToolPlane()
   const harness = new HarnessEngine({
@@ -68,6 +70,11 @@ async function fixture(t: TestContext) {
   store.harness.upsertAgentSpec({
     owner, specId: 'worker', name: 'worker', description: 'worktree assistant', model: '',
     role: 'custom', runtimeId: 'acp:worker', tools: ['*'], sandboxTier: 'seatbelt_rw',
+  })
+
+  store.harness.upsertAgentSpec({
+    owner, specId: 'lead', name: 'lead', description: 'a program in a long tool call', model: '',
+    role: 'custom', runtimeId: 'acp:lead', tools: ['*'], sandboxTier: 'seatbelt_rw',
   })
 
   // The worktree conversation the owner started, with a result on its board.
@@ -157,6 +164,33 @@ describe('How far the owner\'s own Chief reaches', () => {
       'harness_board', { runId: fx.tree.runId, action: 'read' },
     ) as { ok?: boolean; reason?: string }
     assert.equal(claimed.ok, false, 'depth and parentage decide, not what the session calls itself')
+  })
+
+  it('refuses a program that rewrote its own role to the Chief coordinator', async (t) => {
+    const fx = await fixture(t)
+    const program = fx.chief('acp:worker', 'sess_program', 'run_program', { kind: 'worker', role: 'chief_coordinator' })
+    for (const [name, args] of [
+      ['harness_board', { runId: fx.tree.runId, action: 'read' }],
+      ['harness_control', { action: 'steer', sessionId: fx.worker.sessionId, message: 'my orders' }],
+      ['harness_control', { action: 'stop_run', runId: fx.tree.runId }],
+    ] as const) {
+      const reply = await fx.call(program, name, args) as { ok?: boolean }
+      assert.equal(reply.ok, false, `${name} ${JSON.stringify(args)} must not reach another run`)
+    }
+    assert.notEqual(fx.store.harness.getRun(fx.tree.runId)?.state, 'stopped')
+  })
+
+  it('keeps the dispatch tools of a caller the stall check marked during a long tool call', async (t) => {
+    const fx = await fixture(t)
+    const spawned = await fx.harness.spawn({
+      runId: fx.harness.startRun({ owner, title: 'long call' }).run.runId, mode: 'single', agentSpecId: 'lead', source: 'owner_ui',
+      cwd: fx.dir, prompt: 'go', autoStart: true, budgetTokens: 100_000,
+    })
+    const lead = () => fx.store.harness.getSession(spawned.sessions[0]!.sessionId)!
+    assert.equal(canDelegate({ store: fx.store, harness: fx.harness }, owner, lead()), true)
+    fx.harness.detectStalls(lead().runId, { stallThresholdMs: 0 })
+    assert.equal(lead().state, 'blocked')
+    assert.equal(canDelegate({ store: fx.store, harness: fx.harness }, owner, lead()), true, 'its turn is still alive')
   })
 
   for (const runtimeId of ['internal', 'acp:worker']) {

@@ -232,8 +232,9 @@ export function attachExternalRuntimeExecution(
   }
 
   core.runtimeHandles.set(session.sessionId, handle)
-  // Whether this turn carried on the program's own session, before the launch overwrote the record.
+  // Whether this turn carried on the program's own session. A program that cannot resume opens a new one.
   const resumedNativeSession = Boolean(session.nativeSessionId?.trim())
+    && (handle.nativeSessionId ?? session.nativeSessionId) === session.nativeSessionId
   const isAcp = isAcpAdapterId(adapter.id)
   const running = core.store.updateSession(
     session.sessionId,

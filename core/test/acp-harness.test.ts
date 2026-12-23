@@ -325,7 +325,7 @@ describe('ACP agents in the harness', () => {
     )
   })
 
-  for (const shape of ['a running total', 'a fresh count each turn'] as const) {
+  for (const shape of ['a running total', 'a fresh count each turn', 'a fresh count under a new id each turn'] as const) {
     it(`adds up what a program reports as ${shape}`, async (t) => {
       const { dir, hStore } = openHarnessStore(t)
       const keepsNativeSession = shape === 'a running total'
@@ -340,7 +340,8 @@ describe('ACP agents in the harness', () => {
           // Pi opens a new native session every turn and never hands its id back to be stored.
           return {
             sessionId: req.sessionId, runId: req.runId, runtimeId: 'acp:priced', sandboxTier: req.sandboxTier,
-            ...(keepsNativeSession ? { nativeSessionId: 'nat-priced' } : {}),
+            ...(keepsNativeSession ? { nativeSessionId: 'nat-priced' }
+              : shape.includes('new id') ? { nativeSessionId: 'nat-' + turns.length } : {}),
           }
         },
         async steer() {},

@@ -151,9 +151,11 @@ export class WorkflowExecutor {
     const isAgentTurn = input.isAgentTurn ?? (source !== 'owner_ui')
     const agentHandles = new Map<string, string>(Object.entries(input.handles ?? {}))
     const stepOutputsById = new Map<string, unknown>()
-    // Every step session this workflow touched, and whether its outcome went back in this call's own reply.
-    const heldSteps: string[] = []
-    const reportedSteps = new Set<string>()
+    const stepSessions = new Set<string>()
+    // The wakeups each step had raised when this workflow took its outcome. Anything later is still owed.
+    const told = new Map<string, string[]>()
+    const saidBy = (stepId: string) => input.sessionId
+      ? this.core.store.listPendingWakeups(input.sessionId).filter(item => item.sourceSessionId === stepId).map(item => item.id) : []
     const ctx: EngineToolInvocationContext = {
       engine,
       runId: input.runId,
@@ -304,24 +306,26 @@ export class WorkflowExecutor {
         branchSessions?.add(targetSessionId)
       }
 
-      // Results and errors come back in this call, so nothing this step raises may steer the caller
-      // until the whole workflow has returned.
-      if (input.sessionId) {
-        engine.holdSourceWakeups?.(targetSessionId)
-        heldSteps.push(targetSessionId)
+      stepSessions.add(targetSessionId)
+      engine.markWorkflowStep?.(targetSessionId)
+      if (engine.waitForSessionIdle) {
+        await this.raceRequestAbort(engine.waitForSessionIdle(targetSessionId, agentSpec.timeoutMs ?? 30_000), input.signal)
       }
-      await this.waitForStep(engine, targetSessionId, agentSpec.timeoutMs ?? 30_000, input.signal)
+      told.set(targetSessionId, [...told.get(targetSessionId) ?? [], ...saidBy(targetSessionId)])
       this.assertRequestAlive(input.signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
-      // Whatever this call says about the step from here on is the caller's answer about it.
-      reportedSteps.add(targetSessionId)
 
       const afterSess = this.core.store.getSession(targetSessionId)
+      if (this.core.store.approvals.listPending({ sessionId: targetSessionId }).length > 0) {
+        throw new Error(
+          `Workflow agent '${handle}' (${targetSessionId}) is waiting for the owner's approval${input.sessionId ? '; its result will follow once the owner answers' : ''}`,
+        )
+      }
       if (afterSess?.state === 'running' || this.core.executions.has(targetSessionId)) {
         throw new Error(
-          `Workflow agent '${handle}' (${targetSessionId}) did not finish within its time limit`,
+          `Workflow agent '${handle}' (${targetSessionId}) did not finish within its time limit${input.sessionId ? '; its result will follow when it does' : ''}`,
         )
       }
       if (
@@ -340,9 +344,6 @@ export class WorkflowExecutor {
           `Workflow agent '${handle}' (${targetSessionId}) failed: ${afterSess.blockedReason ?? 'session_blocked'}`,
         )
       }
-
-      // Still this tick, so no coalescing timer can deliver the wakeup between the wait and the collect.
-      if (input.sessionId && afterSess) engine.collectInlineResult?.(input.sessionId, afterSess)
 
       // The step result is this session's own words, so the caller only gets them if it may read them.
       if (afterSess && !canReadSessionText(delegationActor(latestSession), afterSess)) {
@@ -365,6 +366,7 @@ export class WorkflowExecutor {
       return { output: { text, sessionId: targetSessionId }, sessionId: targetSessionId, reusedSession }
     }
 
+    const closeWorkflow = input.sessionId ? engine.openWorkflow?.(input.sessionId) : undefined
     try {
       let results: WorkflowStepOutcome[]
       if (input.mode === 'parallel') {
@@ -474,38 +476,12 @@ export class WorkflowExecutor {
         ...(agentHandles.size > 0 ? { handles: handlesOut } : {}),
       }
     } finally {
-      // Nothing a step raised reached the caller by wakeup while the workflow ran. What this call
-      // reported counts as delivered; the rest goes out once, now that the workflow is over.
-      for (const sid of heldSteps.splice(0)) {
-        engine.releaseSourceWakeups?.(sid, input.sessionId ?? null, reportedSteps.has(sid))
+      // An aborted request told the caller nothing, so everything its steps said is still owed.
+      if (!input.signal?.aborted) {
+        const covered = [...stepSessions].flatMap(id => told.get(id) ?? saidBy(id))
+        if (covered.length) this.core.store.markWakeupsDelivered(covered, this.core.nowMs())
       }
-    }
-  }
-
-  /**
-   * Waits for one step. Its time limit measures the assistant's own work, so the clock stops while
-   * the owner is being asked: an approval the owner grants lets the step carry on to the next one.
-   */
-  private async waitForStep(
-    engine: HarnessEngineLike,
-    sessionId: string,
-    timeoutMs: number,
-    signal: AbortSignal | undefined,
-  ): Promise<void> {
-    const wait = (ms: number) => engine.waitForSessionIdle
-      ? this.raceRequestAbort(engine.waitForSessionIdle(sessionId, ms), signal)
-      : Promise.resolve()
-    let budget = Math.max(0, timeoutMs)
-    while (budget > 0) {
-      const slice = Math.min(budget, 250)
-      const started = this.core.nowMs()
-      await wait(slice)
-      if (signal?.aborted) return
-      const session = this.core.store.getSession(sessionId)
-      if (!session || (session.state !== 'running' && !this.core.executions.has(sessionId))) return
-      const awaitingOwner = session.state === 'blocked' && session.blockedReason === 'policy_approval_required'
-        && this.core.store.approvals.listPending({ sessionId }).length > 0
-      if (!awaitingOwner) budget -= Math.max(1, this.core.nowMs() - started)
+      closeWorkflow?.()
     }
   }
 
@@ -521,6 +497,8 @@ export class WorkflowExecutor {
       await work
       return
     }
+    // The request may have ended while the step was still starting; an abort is only announced once.
+    if (signal.aborted) return
     await Promise.race([
       work,
       new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
