@@ -30,10 +30,18 @@ export async function conversation(deps: Authority, owner: string, id: string): 
   }
 }
 
+/** 对这条流或这个人的快捷静音。起草和跟进都当它是停手，发送前同样要认。 */
+function quickMuted(deps: Authority, owner: string, intent: OutboundIntentRecord) {
+  return !!deps.store.funnel.isMuted(owner, {
+    stream: intent.target, ...(intent.contactRef ? { sender: intent.contactRef } : {}),
+  })
+}
+
 /** Whether the conversation's current level, mute and matrix still allow this automatic send. Local reads only. */
 function settingsAllow(deps: Authority, owner: string, { record }: Conversation, intent: OutboundIntentRecord) {
   const auto = intent.sourceAuto
   if (!auto || !intent.autonomy || !isAutoLevel(intent.autonomy) || record.muted || record.level !== auto.sessionLevel) return false
+  if (quickMuted(deps, owner, intent)) return false
   const { level } = deps.policyGate.resolveAutonomy(owner, outboundAutonomyAction(intent.op, intent.targetKind),
     outboundAutonomyAudience(intent), { sessionLevel: record.level, actingModel: auto.inboundModel })
   return stricterLevel(level, intent.autonomy) === intent.autonomy
@@ -63,6 +71,7 @@ export async function sessionAllowed(
   const allowed = () => {
     if (ready && !ready.current() || items && !pending?.()) return false
     const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
+    if (mode === 'auto' && quickMuted(deps, owner, intent)) return false
     return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !!prefs && !prefs.muted && prefs.autonomyAt <= intent.createdAt) &&
       currentReply(deps.store, sources, entry, intent)
   }

@@ -218,3 +218,26 @@ describe('overdue and backlogged automatic replies', () => {
     assert.equal(fresh.gate.getIntent(owner, quick.key)?.autonomy, 'auto_undo')
   })
 })
+
+describe('quick mutes stop a pending automatic reply', () => {
+  for (const [label, target] of [['sender', peer], ['stream', dm]] as const) {
+    it(`refuses the pending send after the owner quick-mutes the ${label}`, async t => {
+      const lab = conversation(t, '蓝色版本。')
+      const { key } = await lab.arm()
+      lab.store.funnel.addMute(owner, label, target, label, lab.now())
+      await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+      const held = await lab.gate.tryExecuteAutoUndo(owner, key)
+      assert.deepEqual([held.executed, held.intent.autonomy], [false, 'ask'])
+      assert.deepEqual(lab.sent, [])
+    })
+  }
+
+  it('holds the pending send as soon as the settings recheck runs', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { key } = await lab.arm()
+    lab.store.funnel.addMute(owner, 'sender', peer, 'sender', lab.now())
+    const recheck = await lab.gate.recheckAutoUndo(owner)
+    assert.deepEqual([recheck.held, recheck.failed], [[key], []])
+    assert.equal(lab.gate.getIntent(owner, key)?.autonomy, 'ask')
+  })
+})
