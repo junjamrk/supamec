@@ -30,7 +30,10 @@ function namesOnly(line: ChatLine, target: ChatItem, choices: ChatItem[]) {
 }
 
 // “发起”“审核中”只说明流程开始。泛指动作（如“完成”）还要有完成时态。
-const delivery = /(?:发|交|传|寄|给)(?:送|付|给|到)?(?:你|您|大家|邮箱|群里)?(?:了|完|好|过去了)/u
+const delivery = /(?:发|交|传|寄|给)(?:送|付|给|到)?(?:你|您|大家|邮箱|群里)?(?:了|完|好|过去了)(?!解)/u
+// 将来的时间点出现在动作前后，说的都是打算，不是已经办完。
+const future = /今天|今晚|今早|明天|明早|明晚|后天|下周|本周|这周|周[一二三四五六日天]|星期[一二三四五六日天]|月底|月末|晚点|晚些|回头|改天|到时候|过[两几]天|下班前|分钟后|小时后|[0-9一二两三四五六七八九十]+\s*天/u
+const byOther = /(?:老板|领导|同事|客户|财务|法务|人事|行政|供应商|对方|小[\p{Script=Han}]|[\p{Script=Han}]{1,2}(?:总|经理|主管))(?:们)?(?:刚刚?|已经?|早就?|之前)?$/u
 const finished = /已(?:经)?(?:发(?!起)|交|传|寄|提交|审|签|确认|合并|上线|处理|解决|更新|修复|安排|关闭|备案|办|回复|预订|完成)|(?:刚刚?|已经?)(?:处理完|签完|签好|完成)|完成了|搞定|办妥|办结|交付完毕|处理完|解决了|修好|签好了?|签完了?|签了|通过了|^完成[。!.]*$/u
 const reported = /\b(?:done|sent|delivered|uploaded|completed|finished|fixed|resolved|approved|submitted|signed|shipped)\b/iu
 
@@ -41,14 +44,22 @@ function completed(raw: string) {
   if (!action) return false
   // 「我已完成准备工作」「说明书发你了」中的名词不表示将来或转述。
   const before = text.slice(0, action.index).trim()
+  const after = text.slice(action.index + action[0].length)
   if (/正在|本来|帮我|请(?:你|您|在|帮|于|把)|麻烦|还需|需要|无法|(?:今晚|下周)$/u.test(before)) return false
+  if (/[不别勿]|无需|取消|懒得|要$|尽力|保证|肯定|包在|负责|想办法|设法|我来|我去|我们来|交给我/u.test(before)) return false
   if (/(?:快(?:要|能)?$|正要|就要|即将|马上|差点|差一步|几乎|就差|预计|估计|应该|大概|看起来|打算|争取|希望|尽量|尽快|准备|我(?:们)?会|有望|有待|稍后|一会|明天|后天|等下)/u.test(before)) return false
+  if (future.test(after) || (future.test(before) && !/[已刚]/u.test(before))) return false
   if (/(?:计划|将)(?:在|于|今天|本|下|这|会|要|能|尽|晚上|下午|上午|周|$)/u.test(before) && !/^(?:已|刚)/u.test(action[0])) return false
   if (/(?:等|先|待|一旦)[^,。!?]{0,24}$/u.test(before) || /(?:完成|办好|签完|发给你|确认)(?:后|再|才|就|会|时)|[么吧嘛呢][。!,.\s]*$/u.test(text)) return false
-  if (/说(?!明)|表示|转告|通知我|据称/u.test(before) || /^(?:他|她|对方|同事)(?:们)?(?:刚|已|早|之前|发|传|交|签|完|处理)/u.test(text)) return false
-  if (/\b(?:almost|nearly|please|needs? to|plan(?:ning)? to|think|guess|believe|probably|possibly|apparently|expected|should|could|can|once|after|when|until|about to|going to|said|says|reported)\b|^(?:is|are|do|does|did|has|have|was|were)\s+\S|^(?:he|she|they)\b/iu.test(before)) return false
+  if (/告诉|通知|叫我|喊我|发我|给我|再说|才能|我就|就[发给]|继续/u.test(after)) return false
+  if (/说(?!明)|表示|转告|通知我|据称/u.test(before) || byOther.test(before) ||
+    /^(?:他|她|对方|同事)(?:们)?(?:刚|已|早|之前|发|传|交|签|完|处理)/u.test(text)) return false
+  if (/^(?!(?:Have|Has|Had|Just|The|We|It|Sent|Done)\b)[A-Z][a-z]+(?:\s+(?:has|have|had|already|just))*\s*$/u.test(before)) return false
+  if (/\b(?:almost|nearly|please|needs? to|plan(?:ning)? to|think|guess|believe|probably|possibly|apparently|expected|should|could|can|once|after|when|until|about to|going to|said|says|reported|let me|i'?[ld]|get(?:ting)? (?:it|this)|to be|waiting|trying|want|need)\b|^(?:is|are|do|does|did|has|have|was|were)\s+\S|^(?:he|she|they)\b/iu.test(before)) return false
   if ([...text.matchAll(/(\d+(?:\.\d+)?)\s*%/gu)].some(match => Number(match[1]) !== 100)) return false
-  if (/失败|发错|撤回|等待|(?:审核|处理|进行|签署)中|不了|\b(?:failed|failure|pending|\w+n['’]t)\b/iu.test(text)) return false
+  if (/失败|发错|撤回|等待|延期|顺延|(?:审核|处理|进行|签署)中|不了|\b(?:failed|failure|pending|wrong|instead|\w+n['’]t)\b/iu.test(text)) return false
+  // 「交给你了」是转手，「发给法务」是给了别人，都不是把东西交到本人手上。
+  if (/交给[你您]了|吗|(?:发给|回复|提交|寄给|交给|抄送)(?:老板|领导|同事|客户|财务|法务|人事|行政|供应商|小[\p{Script=Han}])/u.test(text)) return false
   return !/没|并非|不[是会能打]|未|还差|还在|还剩|还有|一半|部分|差不多|发给?[他她它]|\b(?:not|never|will|later|haven't|didn't|partially)\b/iu.test(text)
 }
 
