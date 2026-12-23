@@ -127,19 +127,26 @@ export class TaskLines {
       .run(this.owner,requestId,fingerprint(request),at)
   }
 
-  /** 另一端已经离开账本时，本人看不到那个编号，也要能一次删掉这张卡片上失效的线。 */
-  private prune(item:string,cards:ReadonlySet<string>,at:number) {
+  /**
+   * 另一端已经离开账本时，本人看不到那个编号，也要能一次删掉挡着这张卡的线。
+   * 只动它的前件和它的冲突：它自己当前件的那条线挡的是后件，不归这张卡清。
+   * 另一端只是这一次读不到、被忽略或被隐藏时一律拒绝，否则来源一恢复就提前放行。
+   */
+  private prune(item:string,cards:ReadonlySet<string>,at:number,released:(other:string)=>boolean) {
     const remove=this.db.prepare(`UPDATE task_lines SET origin='removed',event=NULL,scheduled_at=NULL,changed_at=?
       WHERE owner=? AND predecessor=? AND successor=? AND kind=?`)
     for(const row of this.list()){
       if(row.origin==='removed')continue
-      const other=row.from===item ? row.to : row.to===item ? row.from : undefined
+      const other=row.to===item ? row.from : row.kind==='conflict' && row.from===item ? row.to : undefined
       if(other===undefined || cards.has(other))continue
+      // 编号本人看不到，错误里也不能出现。
+      if(!released(other))throw new CanvasConflict(409,'另一件任务还在账本里，暂时不能清掉这条线')
       remove.run(at,this.owner,row.from,row.to,row.kind)
     }
   }
 
-  edit(input:CanvasAction,version:string,cards:ReadonlySet<string>,at:number,schedule?:string) {
+  edit(input:CanvasAction,version:string,cards:ReadonlySet<string>,at:number,
+    options:{schedule?:string;verified?:boolean;released?:(item:string)=>boolean}={}) {
     if(this.replay(input.requestId,input))return
     if(version!==input.baseVersion)throw new CanvasConflict(409,'画布已更新')
     const check=(item:string)=>{if(!cards.has(item))throw new CanvasConflict(404,'未找到卡片')}
@@ -147,7 +154,10 @@ export class TaskLines {
       check(input.card)
       if(input.action==='detach'){
         this.db.prepare('INSERT OR IGNORE INTO task_detachments(owner,item,detached_at) VALUES(?,?,?)').run(this.owner,input.card,at)
-      }else if(input.action==='prune')this.prune(input.card,cards,at)
+      }else if(input.action==='prune'){
+        if(options.verified===false)throw new CanvasConflict(409,'来源暂时查不到，先等核实齐了再清理')
+        this.prune(input.card,cards,at,options.released ?? (()=>false))
+      }
       else this.db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(this.owner,input.card)
     } else {
       const line=normalized(input)
@@ -158,7 +168,7 @@ export class TaskLines {
       this.db.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,event,changed_at,scheduled_at)
         VALUES(?,?,?,?,?,NULL,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
           origin=excluded.origin,event=NULL,changed_at=excluded.changed_at,scheduled_at=excluded.scheduled_at`)
-        .run(this.owner,line.from,line.to,line.kind,input.action==='link'?'owner':'removed',at,input.action==='link' && line.kind==='order' ? schedule??null : null)
+        .run(this.owner,line.from,line.to,line.kind,input.action==='link'?'owner':'removed',at,input.action==='link' && line.kind==='order' ? options.schedule??null : null)
     }
     this.record(input.requestId,input,at)
   }
