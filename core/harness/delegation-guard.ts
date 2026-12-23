@@ -51,13 +51,14 @@ export function delegationActor(
 /**
  * The owner's own agent coordinates every assistant; a program or a helper reaches only its own
  * subtree. Only the session a Chief turn itself runs in qualifies: depth zero with no parent, which
- * nothing an agent can spawn ever is, so a helper cannot buy the reach by calling itself a Chief.
+ * nothing an agent can spawn ever is. A program can rewrite its own role, so for a program only the
+ * session kind counts, which the product sets.
  */
 export function coordinatesEveryAssistant(caller: DelegationActor): boolean {
   const self = caller.session
   if (!self) return true
   if (self.depth !== 0 || self.parentSessionId) return false
-  return self.kind === 'chief' || self.role === 'chief_coordinator'
+  return self.kind === 'chief' || (self.role === 'chief_coordinator' && !isExternalCliRuntime(self.runtimeId))
 }
 
 /** Question 1, for text that is not a whole session: may the caller be shown content tagged like this? */

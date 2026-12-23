@@ -13,7 +13,9 @@ export function canDelegate(
   if (!harness || !session.agentSpecId || session.depth || session.parentSessionId || session.abortIntent ||
       session.desiredPermission === 'read_only' || session.appliedPermission === 'read_only' ||
       session.kind === 'helper' || session.role === 'helper' ||
-      (session.state !== 'running' && !(session.state === 'blocked' && session.blockedReason === 'policy_approval_required'))) return false
+      // A long tool call can be marked blocked by the stall check while its turn is still alive.
+      (session.state !== 'running' && !(session.state === 'blocked' &&
+        (session.blockedReason === 'policy_approval_required' || harness.isSessionActivelyExecuting(session.sessionId))))) return false
   const spec = harness.store.getAgentSpec(session.agentSpecId)
   if (!spec?.enabled || spec.owner !== owner || spec.workspacePermission === 'read_only') return false
   const id = productSessionId(harness.store, session)
