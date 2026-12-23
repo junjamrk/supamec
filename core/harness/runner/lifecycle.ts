@@ -187,7 +187,7 @@ export class SessionRunner {
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
         })
         const extLaunched = attachExternalRuntimeExecution(this.core, this.mailbox, {
-          session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun,
+          session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun, revokeToken: started.revokeToken,
           prompt, effectiveModel, postToBoard, nowMs: now, checkpoint: started.checkpoint,
           onEvent: chief ? input.onEvent : undefined,
           ...(started.turnBaseSha ? { turnBaseSha: started.turnBaseSha } : {}),

@@ -2,6 +2,7 @@ import { limitNotice, tighterLimit } from '../turn-limits.ts'
 import { createAcpMcpMountConfig } from '../../mcp/server.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
 import { isAcpAdapterId } from '../../runtime/types.ts'
+import { randomUUID } from 'node:crypto'
 import { DEFAULT_SESSION_TOKEN_TTL_SECONDS, signSessionToken } from '../../security/session-token.ts'
 import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
@@ -30,7 +31,7 @@ export async function startExternalAdapterHandle(
     timeoutMs?: number
     skipCanaryProbe?: boolean
   },
-): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string; checkpoint?: TurnCheckpoint }> {
+): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string; checkpoint?: TurnCheckpoint; revokeToken: () => void }> {
   const { session, run, spec, adapter, prompt, systemPrompt, effectiveModel } = opts
   assertAgentWorkspace(core, session.cwd)
   if (session.worktreePath) assertAgentWorkspace(core, session.worktreePath)
@@ -52,6 +53,7 @@ export async function startExternalAdapterHandle(
     DEFAULT_SESSION_TOKEN_TTL_SECONDS,
     Math.ceil((specTimeoutMs ?? 12 * 3_600_000) / 1000) + 300,
   )
+  const jti = randomUUID()
   const mintedToken = resolvedExternalTools.length > 0 && core.sessionTokenSecret
     ? signSessionToken(
         {
@@ -61,6 +63,7 @@ export async function startExternalAdapterHandle(
           maxSensitivity: sessionMaxSens,
           allowedTools: resolvedExternalTools,
           ttlSeconds: tokenTtlSeconds,
+          jti,
           ...(spec?.egress?.allowedDomains && spec.egress.allowedDomains.length > 0
             ? { allowedDomains: spec.egress.allowedDomains }
             : {}),
@@ -71,6 +74,14 @@ export async function startExternalAdapterHandle(
         core.sessionTokenSecret,
       )
     : undefined
+  const revokeToken = () => {
+    if (!mintedToken || core.closed) return
+    try {
+      core.store.revokeSessionToken({ jti, sessionId: session.sessionId, runId: session.runId, ttlSeconds: tokenTtlSeconds })
+    } catch (error) {
+      if (!isClosedSqliteError(error)) throw error
+    }
+  }
   // Only a signed HTTP mount can bind tools to the active session and its memory policy.
   const mcpMount =
     mcpUrl && mintedToken
@@ -130,6 +141,7 @@ export async function startExternalAdapterHandle(
       ...(specTimeoutMs !== undefined ? { timeoutMs: specTimeoutMs } : {}),
     })
   } catch (error) {
+    revokeToken()
     if (checkpoint) await core.store.workspaceCheckpoints.complete(checkpoint)
     throw error
   } finally {
@@ -145,6 +157,7 @@ export async function startExternalAdapterHandle(
     !postStartSession ||
     postStartSession.state === 'stopped'
   ) {
+    revokeToken()
     try {
       await adapter.abort(handle, 'Session or run stopped during launch')
     } catch {
@@ -163,7 +176,7 @@ export async function startExternalAdapterHandle(
     )
   }
 
-  return { handle, postStartRun, checkpoint, ...(turnBaseSha ? { turnBaseSha } : {}) }
+  return { handle, postStartRun, checkpoint, revokeToken, ...(turnBaseSha ? { turnBaseSha } : {}) }
 }
 
 export function attachExternalRuntimeExecution(
@@ -183,6 +196,7 @@ export function attachExternalRuntimeExecution(
     nowMs: number
     turnBaseSha?: string
     checkpoint?: TurnCheckpoint
+    revokeToken: () => void
   },
 ): HarnessSession {
   const { session, run, spec, adapter, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
@@ -584,6 +598,7 @@ export function attachExternalRuntimeExecution(
         recordRunningSessionFailure(core, mailbox, session.sessionId, msg)
       }
     } finally {
+      opts.revokeToken()
       core.flushDeltaBuffer(session.sessionId)
       core.runtimeHandles.delete(session.sessionId)
       if (!core.closed) {

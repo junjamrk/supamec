@@ -160,6 +160,7 @@ describe('ACP agents in the harness', () => {
     const secret = 'acp-harness-session-token-secret-32'
     const timeoutMs = 3_600_000
     let minted: string | undefined
+    let duringTurn: { ok: boolean } | undefined
     const registry = new RuntimeRegistry()
     registry.register({
       id: 'acp:stub',
@@ -171,6 +172,8 @@ describe('ACP agents in the harness', () => {
       async steer() {},
       events(handle): AsyncIterable<RuntimeEvent> {
         return { async *[Symbol.asyncIterator]() {
+          const { db } = hStore as unknown as { db: DatabaseSync }
+          duringTurn = { ok: verifySessionToken(minted, secret, { db }).ok }
           yield { type: 'completed', sessionId: handle.sessionId, runId: handle.runId, runtimeId: 'acp:stub', ts: new Date().toISOString(), text: 'ok' }
         } }
       },
@@ -188,11 +191,44 @@ describe('ACP agents in the harness', () => {
       prompt: 'work for an hour', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
     })
     assert.equal(await engine.waitForSessionIdle(spawned.sessions[0]!.sessionId, 5_000), true)
+    const { db } = hStore as unknown as { db: DatabaseSync }
+    assert.deepEqual(duringTurn, { ok: true }, 'the token works while the turn runs')
+    const after = verifySessionToken(minted, secret, { db })
+    assert.equal(after.ok ? 'accepted' : after.reason, 'revoked', 'the token dies with the execution')
     const verified = verifySessionToken(minted, secret)
     assert.equal(verified.ok, true)
     assert.ok(verified.ok && verified.claims.iat !== undefined)
     assert.ok(verified.ok && verified.claims.exp - verified.claims.iat! > timeoutMs / 1000,
       'the token outlives the turn limit the owner set')
+  })
+
+  it('revokes the session token when the program fails to launch', async (t) => {
+    const { dir, hStore } = openHarnessStore(t)
+    const secret = 'acp-harness-session-token-secret-32'
+    let minted: string | undefined
+    const registry = new RuntimeRegistry()
+    registry.register({
+      id: 'acp:stub',
+      async probe() { return { ok: true, available: true, runtimeId: 'acp:stub', canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
+      async start(req) { minted = req.envAllowlist?.MEC_SESSION_TOKEN; throw new Error('no such program') },
+      async steer() {},
+      events(): AsyncIterable<RuntimeEvent> { return { async *[Symbol.asyncIterator]() {} } },
+      async abort() {},
+      async dispose() {},
+    } satisfies RuntimeAdapter)
+    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    hStore.upsertAgentSpec({
+      owner: OWNER, specId: 'broken', name: 'Broken', description: 'never starts', role: 'custom',
+      runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw',
+    })
+    const { run } = engine.startRun({ owner: OWNER, title: 'failed launch' })
+    await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'broken', source: 'owner_ui', cwd: dir,
+      prompt: 'start', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    }).catch(() => {})
+    assert.ok(minted)
+    const after = verifySessionToken(minted, secret, { db: (hStore as unknown as { db: DatabaseSync }).db })
+    assert.equal(after.ok ? 'accepted' : after.reason, 'revoked')
   })
 
   it('delivers a wakeup that came due while the session was blocked on an approval', async (t) => {
