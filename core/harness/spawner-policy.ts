@@ -40,6 +40,15 @@ export function assertAgentWorkspace(core: HarnessCoreState, cwd: string) {
   }
 }
 
+/**
+ * Whether this session works in a folder of its own. The Chief and the run coordinator it starts sit
+ * wherever the host put them, which is the agent's state folder by default, not a checkout.
+ */
+export function worksInCodeFolder(session: HarnessSession): boolean {
+  if (session.worktreePath) return true
+  return session.kind !== 'chief' && session.role !== 'chief_coordinator'
+}
+
 export interface ResolvedSpawnPolicy {
   spec: AgentSpec | null
   baseCwd: string
@@ -88,8 +97,10 @@ export async function resolveAndValidateSpawnPolicy(params: {
 }): Promise<ResolvedSpawnPolicy> {
   const { core, run, parent, input, source, now } = params
   const spec = resolveSpawnAgentSpec(core, run, input)
-  // A helper the caller dispatched works in the caller's folder; its own default folder is for the owner's dispatch.
-  const inheritsCaller = source === 'agent' && parent && (input.workspaceMode ?? spec?.workspaceMode ?? 'inherit') === 'inherit'
+  // A helper dispatched from a code folder or worktree works there; a coordination session has no such folder,
+  // so the assistant's own default folder stands.
+  const inheritsCaller = source === 'agent' && parent && worksInCodeFolder(parent)
+    && (input.workspaceMode ?? spec?.workspaceMode ?? 'inherit') === 'inherit'
   const callerCwd = inheritsCaller ? parent.worktreePath ?? parent.cwd : undefined
   const baseCwd = core.resolveCwd({
     owner: run.owner, cwd: input.cwd ?? callerCwd, defaultCwd: spec?.defaultCwd, parentCwd: parent?.cwd,
