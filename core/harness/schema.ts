@@ -210,6 +210,9 @@ export function sessionSensitivityTags(
   return mergeTaintTags(session.taintTags, session.maxSensitivity === 'normal' ? [] : [session.maxSensitivity])
 }
 
+/** Told to a caller in place of content it may not read. */
+export const WITHHELD_RESULT = 'private result, readable by the owner only'
+
 /** Whether a session may receive content carrying these taint tags. */
 export function canSessionReadTaint(
   reader: { readonly runtimeId: string; readonly providerCeiling: ProviderCeiling },

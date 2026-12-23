@@ -13,10 +13,11 @@ import {
   isSensitivityPermitted,
   sensitivityFromTaintTags,
   sessionSensitivityTags,
+  WITHHELD_RESULT,
   workspaceModeV4Schema,
 } from '../../harness/schema.ts'
 import type { McpShapeTool, SensitivityLevel } from '../tools.ts'
-import { createAntigravityDelegationTools, WITHHELD_RESULT } from './antigravity-delegation-tools.ts'
+import { createAntigravityDelegationTools } from './antigravity-delegation-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
 
 export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
@@ -362,19 +363,19 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
       const sessions = ctx.harness.store.listSessions({ runId: run.runId })
       // Read and post as the calling session, so redaction uses its own clearance.
-      const rootOrFirst = sessions.find(s => s.sessionId === ctx.sessionId) ?? sessions.find(s => s.depth === 0) ?? sessions[0]
+      const actor = sessions.find(s => s.sessionId === ctx.sessionId) ?? sessions.find(s => s.depth === 0) ?? sessions[0]
       if (input.action === 'post') {
         if (!input.body) return { ok: false, error: 'body is required for post' }
-        if (!rootOrFirst) return { ok: false, error: 'No session exists in run to post from' }
+        if (!actor) return { ok: false, error: 'No session exists in run to post from' }
         const extraTags = [...turnTaint.taintTags, ...(turnTaint.maxSensitivity === 'l4' ? ['l4'] : turnTaint.maxSensitivity === 'unknown' ? ['unknown'] : [])]
         const posted = ctx.harness.postBoard({
-          runId: run.runId, fromSessionId: rootOrFirst.sessionId, toSessionId: input.toSessionId ?? null,
+          runId: run.runId, fromSessionId: actor.sessionId, toSessionId: input.toSessionId ?? null,
           topic: input.topic ?? 'general', body: input.body, ...(extraTags.length > 0 ? { taintTags: extraTags } : {}),
         })
         return { ok: true, message: posted }
       }
-      if (!rootOrFirst) return { ok: true, runId: run.runId, messages: [] }
-      const readRes = ctx.harness.readBoard({ runId: run.runId, sessionId: rootOrFirst.sessionId, topic: input.topic, limit: input.limit ?? 30 })
+      if (!actor) return { ok: true, runId: run.runId, messages: [] }
+      const readRes = ctx.harness.readBoard({ runId: run.runId, sessionId: actor.sessionId, topic: input.topic, limit: input.limit ?? 30 })
       for (const m of readRes.messages) {
         const msgSens = sensitivityFromTaintTags(m.taintTags, 'normal')
         if (msgSens !== 'normal' || m.taintTags.length > 0) ctx.onTaintObserved?.(msgSens, m.taintTags)

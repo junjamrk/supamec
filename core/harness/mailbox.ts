@@ -5,6 +5,7 @@ import {
   mergeTaintTags,
   sensitivityFromTaintTags,
   sessionSensitivityTags,
+  WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
 import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
@@ -123,7 +124,7 @@ export class MailboxRouter {
     const source = item.sourceSessionId ? this.core.store.getSession(item.sourceSessionId) : null
     if (!source || canSessionReadTaint(target, sessionSensitivityTags(source))) return item.payload
     const { summary: _summary, preview: _preview, ...rest } = item.payload
-    return { ...rest, withheld: 'private result, readable by the owner only' }
+    return { ...rest, withheld: WITHHELD_RESULT }
   }
 
   private async deliver(tid: string): Promise<number> {

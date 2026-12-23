@@ -7,14 +7,13 @@ import {
   maxSensitivityLevel,
   sensitivityFromTaintTags,
   sessionSensitivityTags,
+  WITHHELD_RESULT,
   type HarnessSession,
 } from '../../harness/schema.ts'
 import { workflowAgentStepSchema } from '../../harness/tools/schemas.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import { READONLY_WORKER_TOOLS_DENY } from './harness-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
-
-export const WITHHELD_RESULT = 'private result, readable by the owner only'
 
 /** Whether the calling session may read this helper's own result. */
 function canReadResult(ctx: ChiefToolContext, child: HarnessSession): boolean {
