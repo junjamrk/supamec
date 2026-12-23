@@ -28,9 +28,10 @@ isolate_check() {
     CODEX_HOME="$root/home/.codex" MEC_NETWORK_DISABLED=1 \
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     PATH="$root/bin:/usr/bin:/bin:/usr/sbin:/sbin" LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
-    PLAYWRIGHT_CORE="${PLAYWRIGHT_CORE:-playwright-core}" npm_config_offline=true "$@"
+    PLAYWRIGHT_CORE="${PLAYWRIGHT_CORE:-playwright-core}" \
+    ${PLAYWRIGHT_BROWSERS_PATH:+PLAYWRIGHT_BROWSERS_PATH="$PLAYWRIGHT_BROWSERS_PATH"} npm_config_offline=true "$@"
 }
-if [ -f .audit/connect-reading/replay/isolate ] && [ -z "${PLAYWRIGHT_CORE:-}" ]; then
+if [ -f .audit/connect-reading/replay/isolate ] && [ -z "${PLAYWRIGHT_CORE:-}" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
   bash .audit/connect-reading/replay/isolate "$@" >> "$file" 2>&1 || code=$?
 else
   isolate_check "$@" >> "$file" 2>&1 || code=$?

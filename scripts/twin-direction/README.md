@@ -4,7 +4,24 @@
 
 ## 运行范围
 
-新检出先按仓库说明安装依赖。专项检查使用 Node 24。浏览器检查需要 Microsoft Edge 和 `playwright-core`，如安装在仓库外，用 `PLAYWRIGHT_CORE` 指定该包目录的绝对路径。文档中指向 `.audit/` 的记录只保存在本地，复跑会生成单独的输出。
+新检出先按仓库说明安装依赖。专项检查使用 Node 24 和 macOS 的 Swift 工具链。文档中指向 `.audit/` 的记录只保存在本地，复跑会生成单独的输出。
+
+macOS 在临时主目录中运行 Edge 可能反复询问登录钥匙串。隔离验收只启动 Playwright 配套的 Chrome Headless Shell。已有介质时，分别把 `PLAYWRIGHT_CORE` 和 `PLAYWRIGHT_BROWSERS_PATH` 设为包和浏览器缓存的绝对路径。也可以在准备阶段用临时目录获取，两项导出在后面的验收中继续使用。
+
+```bash
+tools=$(mktemp -d /tmp/twin-browser.XXXXXXXX)
+export PLAYWRIGHT_CORE="$tools/node_modules/playwright-core"
+export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers"
+(
+  cd "$tools" || exit 1
+  export HOME="$tools" TMPDIR="$tools"
+  npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund playwright-core@1.66.1 &&
+    node "$PLAYWRIGHT_CORE/cli.js" install chromium --only-shell
+)
+bash scripts/twin-direction/run.sh prepare 浏览器 node scripts/twin-direction/browser-check.mjs
+```
+
+浏览器检查会核对实际启动的进程。早期回放器会清空环境并指定临时的 `playwright-core`，须在该工具目录用 `PLAYWRIGHT_BROWSERS_PATH=0` 安装同一版本的无界面浏览器。缺少程序时补齐介质，不要重设系统钥匙串。
 
 用 `run.sh` 包住单次检查。它为每条命令新建临时主目录，并保留完整输出和退出码。已有早期重放目录的检出可沿用原启动器，其他检出直接走脚本内的隔离环境。重复运行使用新的文件名。不要把程序路径、真实密钥或账号填进测试数据。测试用的凭据在隔离进程中生成。页面用新的浏览器环境，产品写入只到回环来源。
 
@@ -14,7 +31,7 @@ bash scripts/twin-direction/1.3-locked-check.sh
 bash scripts/twin-direction/2.3-language-check.sh
 ```
 
-用本轮在临时目录准备的程序包，可将四步验收连跑一次。验收入口只接受 3.3 检查准备的临时介质，包含 Pi、pi-acp、Claude Code、Codex 和 Antigravity 包。它核对 npm 锁文件，结果表保留每个子进程的退出码和证据路径。原型还保存截图。一次失败不停止其他项。
+用本轮在临时目录准备的程序包，可将四步验收连跑一次。验收入口只接受 3.3 检查准备的临时介质，包含 Pi、pi-acp、Claude Code、Codex 和 Antigravity 包。它核对 npm 锁文件，先用项目指定的 SDK 构建原生程序并检查钥匙串助手，再验证浏览器。结果表保留每个子进程的退出码和证据路径。原型还保存截图。一次失败不停止其他项。
 
 ```bash
 bash scripts/twin-direction/accept.sh /tmp/twin-install-packages.XXXXXXXX

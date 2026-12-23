@@ -20,6 +20,13 @@ table="$dest/结果.tsv"
 printf '单元\t检查\t退出码\t证据\n' >"$table"
 echo "本轮 $dest"
 status=0
+# 独立检出没有上次编译的钥匙串助手。先构建并确认可执行，再验密钥路径。
+bash scripts/twin-direction/run.sh "$tag" 原生构建 bash -c 'cd clients/supamec-mac && source scripts/select-sdk.sh && swift build -c debug --sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"' || status=1
+if ! test -x clients/supamec-mac/.build/debug/supamec-provider-keychain; then
+  echo "未找到可执行的钥匙串助手，详见 $dest/原生构建.log" >&2
+  status=1
+fi
+bash scripts/twin-direction/run.sh "$tag" 浏览器 node scripts/twin-direction/browser-check.mjs || status=1
 one(){
   local unit=$1 title=$2 script=$3
   shift 3

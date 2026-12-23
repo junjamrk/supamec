@@ -30,12 +30,12 @@ else
   ' _ "$packages" "$agy"
 fi
 codex=$(find "$packages/codex/node_modules/@openai" -type f -name codex |head -1)
+check swift-final bash -c 'cd clients/supamec-mac && source scripts/select-sdk.sh && swift build -c debug --sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"'
 check install-final node scripts/twin-direction/3.3.mjs "$packages" "$agy"
 check programs-final node scripts/twin-direction/3.3-binaries.mjs "$packages" "$agy"
 check initialized-final node scripts/twin-direction/3.3-binaries.mjs "$packages" "$agy" codex initialized identity
 check ui-final node scripts/twin-direction/3.3-ui.mjs "$packages" "$agy" "$(mktemp -d .audit/twin-direction/3.3/原型.XXXXXXXX)"
 check typecheck-final npm run typecheck
-check swift-final bash -c 'cd clients/supamec-mac && source scripts/select-sdk.sh && swift build -c debug --sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"'
 check modules-final node --test core/test/{acp-adapter,acp-harness,model-router,program-assistants,secretless-sandbox,arch-invariants,security-broker}.test.ts
 check bundle-final bash -c '
   set -eu

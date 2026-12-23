@@ -12,6 +12,7 @@ else
   claude=$(find "$deps/node_modules/@anthropic-ai" -type f -name claude |head -1)
   codex=$(find "$deps/node_modules/@openai" -type f -name codex |head -1)
 fi
+check swift-final bash -c 'cd clients/supamec-mac && source scripts/select-sdk.sh && swift build -c debug --sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"'
 check live-final node scripts/twin-direction/3.2.mjs "$pi"
 check wires-claude node scripts/twin-direction/3.2-programs.mjs anthropic "$claude" "$pi"
 check wires-codex node scripts/twin-direction/3.2-programs.mjs responses "$codex" "$pi"
@@ -21,7 +22,6 @@ check pi-claude node scripts/twin-direction/3.2-programs.mjs anthropic "$claude"
 check pi-codex node scripts/twin-direction/3.2-programs.mjs responses "$codex" "$pi" fallback
 check eval-final node scripts/twin-direction/3.2-eval.mjs "$pi"
 check typecheck-final npm run typecheck
-check swift-final bash -c 'cd clients/supamec-mac && source scripts/select-sdk.sh && swift build -c debug --sdk "${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"'
 status=0
 check modules-final node --test core/test/{acp-adapter,acp-harness,model-router,program-assistants,secretless-sandbox,arch-invariants,security-broker}.test.ts || status=1
 for i in catalog keychain secret-stream codecs discovery; do
