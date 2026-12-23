@@ -216,6 +216,10 @@ export interface HarnessEngineLike {
   waitForInlineResult?(sessionId: string, timeoutMs: number): Promise<void>
   /** Consumes that wakeup once the caller's own reply carries the result. */
   collectInlineResult?(parentSessionId: string, child: HarnessSession): boolean
+  /** Holds back every wakeup this session raises while a caller is collecting its outcome. */
+  holdSourceWakeups?(sessionId: string): void
+  /** Ends one hold, consuming what the caller already reported or releasing the rest once. */
+  releaseSourceWakeups?(sessionId: string, targetSessionId: string | null, collected: boolean): void
   wait(input: WaitConditionInput): Promise<WaitResult>
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult>
   handoffToAgent(input: HandoffInput): Promise<HandoffResult>

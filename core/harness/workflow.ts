@@ -151,6 +151,9 @@ export class WorkflowExecutor {
     const isAgentTurn = input.isAgentTurn ?? (source !== 'owner_ui')
     const agentHandles = new Map<string, string>(Object.entries(input.handles ?? {}))
     const stepOutputsById = new Map<string, unknown>()
+    // Every step session this workflow touched, and whether its outcome went back in this call's own reply.
+    const heldSteps: string[] = []
+    const reportedSteps = new Set<string>()
     const ctx: EngineToolInvocationContext = {
       engine,
       runId: input.runId,
@@ -301,19 +304,26 @@ export class WorkflowExecutor {
         branchSessions?.add(targetSessionId)
       }
 
-      const stepTimeoutMs = agentSpec.timeoutMs ?? 30_000
-      // The step result comes back inline, so hold back the child's wakeup instead of steering the caller.
-      if (input.sessionId && engine.waitForInlineResult) {
-        await this.raceRequestAbort(engine.waitForInlineResult(targetSessionId, stepTimeoutMs), input.signal)
-      } else if (engine.waitForSessionIdle) {
-        await this.raceRequestAbort(engine.waitForSessionIdle(targetSessionId, stepTimeoutMs), input.signal)
+      // Results and errors come back in this call, so nothing this step raises may steer the caller
+      // until the whole workflow has returned.
+      if (input.sessionId) {
+        engine.holdSourceWakeups?.(targetSessionId)
+        heldSteps.push(targetSessionId)
       }
+      await this.waitForStep(engine, targetSessionId, agentSpec.timeoutMs ?? 30_000, input.signal)
       this.assertRequestAlive(input.signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
+      // Whatever this call says about the step from here on is the caller's answer about it.
+      reportedSteps.add(targetSessionId)
 
       const afterSess = this.core.store.getSession(targetSessionId)
+      if (afterSess?.state === 'running' || this.core.executions.has(targetSessionId)) {
+        throw new Error(
+          `Workflow agent '${handle}' (${targetSessionId}) did not finish within its time limit`,
+        )
+      }
       if (
         agentSpec.outputSchema &&
         agentSpec.strictOutputSchema !== false &&
@@ -348,116 +358,154 @@ export class WorkflowExecutor {
       }
       const transcript = this.core.store.loadTranscript(targetSessionId)
       const latestAssistant = [...transcript].reverse().find(m => m.role === 'assistant')?.content
-      const text = (typeof latestAssistant === 'string' && latestAssistant.trim()) || afterSess?.summary || ''
+      const text = (typeof latestAssistant === 'string' && latestAssistant.trim()) || afterSess?.summary?.trim() || ''
+      if (!text) {
+        throw new Error(`Workflow agent '${handle}' (${targetSessionId}) returned no result`)
+      }
       return { output: { text, sessionId: targetSessionId }, sessionId: targetSessionId, reusedSession }
     }
 
-    let results: WorkflowStepOutcome[]
-    if (input.mode === 'parallel') {
-      const failFast = input.failFast !== false
-      const abortController = new AbortController()
-      const branchSessionsByIdx = new Map<number, Set<string>>()
-      let firstFailureHandled = false
+    try {
+      let results: WorkflowStepOutcome[]
+      if (input.mode === 'parallel') {
+        const failFast = input.failFast !== false
+        const abortController = new AbortController()
+        const branchSessionsByIdx = new Map<number, Set<string>>()
+        let firstFailureHandled = false
 
-      const abortSiblings = async (failedIdx: number): Promise<void> => {
-        if (firstFailureHandled) return
-        firstFailureHandled = true
-        abortController.abort()
-        const siblingSessionIds = new Set<string>()
-        for (const [bIdx, set] of branchSessionsByIdx.entries()) {
-          if (bIdx === failedIdx) continue
-          for (const sid of set) siblingSessionIds.add(sid)
+        const abortSiblings = async (failedIdx: number): Promise<void> => {
+          if (firstFailureHandled) return
+          firstFailureHandled = true
+          abortController.abort()
+          const siblingSessionIds = new Set<string>()
+          for (const [bIdx, set] of branchSessionsByIdx.entries()) {
+            if (bIdx === failedIdx) continue
+            for (const sid of set) siblingSessionIds.add(sid)
+          }
+          if (siblingSessionIds.size > 0) {
+            await Promise.allSettled(
+              [...siblingSessionIds].map((sid) => {
+                const s = this.core.store.getSession(sid)
+                if (!s || s.state === 'stopped') return Promise.resolve()
+                return engine.interruptSession(sid, 'workflow_parallel_fail_fast')
+              }),
+            )
+            this.core.emitAndRecordEvent({
+              runId: input.runId,
+              sessionId: input.sessionId ?? null,
+              kind: 'workflow.parallel_sibling_aborted',
+              payload: { failedStepIndex: failedIdx, abortedSessionIds: [...siblingSessionIds] },
+              nowMs: this.core.nowMs(),
+            })
+          }
         }
-        if (siblingSessionIds.size > 0) {
-          await Promise.allSettled(
-            [...siblingSessionIds].map((sid) => {
-              const s = this.core.store.getSession(sid)
-              if (!s || s.state === 'stopped') return Promise.resolve()
-              return engine.interruptSession(sid, 'workflow_parallel_fail_fast')
-            }),
-          )
-          this.core.emitAndRecordEvent({
-            runId: input.runId,
-            sessionId: input.sessionId ?? null,
-            kind: 'workflow.parallel_sibling_aborted',
-            payload: { failedStepIndex: failedIdx, abortedSessionIds: [...siblingSessionIds] },
-            nowMs: this.core.nowMs(),
-          })
+
+        const branchCtx: EngineToolInvocationContext = { ...ctx, abortSignal: abortController.signal }
+        results = await Promise.all(
+          input.steps.map(async (step, idx): Promise<WorkflowStepOutcome> => {
+            const id = step.id ?? `step_${idx}`
+            const branchSessions = new Set<string>()
+            branchSessionsByIdx.set(idx, branchSessions)
+            const label = step.agent ? `agent:${step.agent.handle.trim()}` : (step.tool ?? '').trim()
+            try {
+              if (step.agent) {
+                const res = await executeAgentStep(step.agent, undefined, branchCtx, idx, branchSessions)
+                stepOutputsById.set(id, res.output)
+                return { id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession }
+              }
+              const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, undefined, stepOutputsById) as Record<string, unknown>
+              const output = await executeToolStep(label, resolvedArgs, branchCtx, idx, branchSessions)
+              stepOutputsById.set(id, output)
+              return { id, tool: label, output }
+            } catch (err) {
+              if (failFast) {
+                await abortSiblings(idx)
+                throw err
+              }
+              return { id, tool: label, output: null, error: err instanceof Error ? err.message : String(err) }
+            }
+          }),
+        )
+      } else {
+        results = []
+        let prevOutput: unknown = undefined
+        for (let idx = 0; idx < input.steps.length; idx++) {
+          const step = input.steps[idx]!
+          const id = step.id ?? `step_${idx}`
+          if (step.agent) {
+            const label = `agent:${step.agent.handle.trim()}`
+            const res = await executeAgentStep(step.agent, prevOutput, ctx, idx)
+            prevOutput = res.output
+            stepOutputsById.set(id, res.output)
+            results.push({ id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession })
+            continue
+          }
+          const toolName = (step.tool ?? '').trim()
+          const engineTool = this.core.tools.get(toolName)
+          const acceptsPrev = engineTool ? engineTool.acceptsPreviousResult !== false : true
+          const stepCtx: EngineToolInvocationContext = {
+            ...ctx,
+            ...(prevOutput !== undefined ? { previousResult: prevOutput } : {}),
+          }
+          const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, prevOutput, stepOutputsById) as Record<string, unknown>
+          const args: Record<string, unknown> =
+            acceptsPrev && prevOutput !== undefined && resolvedArgs.previousResult === undefined
+              ? { ...resolvedArgs, previousResult: prevOutput }
+              : resolvedArgs
+          const output = await executeToolStep(toolName, args, stepCtx, idx)
+          prevOutput = output
+          stepOutputsById.set(id, output)
+          results.push({ id, tool: toolName, output })
         }
       }
 
-      const branchCtx: EngineToolInvocationContext = { ...ctx, abortSignal: abortController.signal }
-      results = await Promise.all(
-        input.steps.map(async (step, idx): Promise<WorkflowStepOutcome> => {
-          const id = step.id ?? `step_${idx}`
-          const branchSessions = new Set<string>()
-          branchSessionsByIdx.set(idx, branchSessions)
-          const label = step.agent ? `agent:${step.agent.handle.trim()}` : (step.tool ?? '').trim()
-          try {
-            if (step.agent) {
-              const res = await executeAgentStep(step.agent, undefined, branchCtx, idx, branchSessions)
-              stepOutputsById.set(id, res.output)
-              return { id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession }
-            }
-            const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, undefined, stepOutputsById) as Record<string, unknown>
-            const output = await executeToolStep(label, resolvedArgs, branchCtx, idx, branchSessions)
-            stepOutputsById.set(id, output)
-            return { id, tool: label, output }
-          } catch (err) {
-            if (failFast) {
-              await abortSiblings(idx)
-              throw err
-            }
-            return { id, tool: label, output: null, error: err instanceof Error ? err.message : String(err) }
-          }
-        }),
-      )
-    } else {
-      results = []
-      let prevOutput: unknown = undefined
-      for (let idx = 0; idx < input.steps.length; idx++) {
-        const step = input.steps[idx]!
-        const id = step.id ?? `step_${idx}`
-        if (step.agent) {
-          const label = `agent:${step.agent.handle.trim()}`
-          const res = await executeAgentStep(step.agent, prevOutput, ctx, idx)
-          prevOutput = res.output
-          stepOutputsById.set(id, res.output)
-          results.push({ id, tool: label, output: res.output, sessionId: res.sessionId, reusedSession: res.reusedSession })
-          continue
-        }
-        const toolName = (step.tool ?? '').trim()
-        const engineTool = this.core.tools.get(toolName)
-        const acceptsPrev = engineTool ? engineTool.acceptsPreviousResult !== false : true
-        const stepCtx: EngineToolInvocationContext = {
-          ...ctx,
-          ...(prevOutput !== undefined ? { previousResult: prevOutput } : {}),
-        }
-        const resolvedArgs = this.resolveTemplateValue(step.args ?? {}, prevOutput, stepOutputsById) as Record<string, unknown>
-        const args: Record<string, unknown> =
-          acceptsPrev && prevOutput !== undefined && resolvedArgs.previousResult === undefined
-            ? { ...resolvedArgs, previousResult: prevOutput }
-            : resolvedArgs
-        const output = await executeToolStep(toolName, args, stepCtx, idx)
-        prevOutput = output
-        stepOutputsById.set(id, output)
-        results.push({ id, tool: toolName, output })
+      const handlesOut = Object.fromEntries(agentHandles.entries())
+      this.core.emitAndRecordEvent({
+        runId: input.runId,
+        sessionId: input.sessionId ?? null,
+        kind: 'workflow.completed',
+        payload: { mode: input.mode, stepCount: results.length, handles: Object.keys(handlesOut) },
+        nowMs: this.core.nowMs(),
+      })
+
+      return {
+        mode: input.mode,
+        results,
+        ...(agentHandles.size > 0 ? { handles: handlesOut } : {}),
+      }
+    } finally {
+      // Nothing a step raised reached the caller by wakeup while the workflow ran. What this call
+      // reported counts as delivered; the rest goes out once, now that the workflow is over.
+      for (const sid of heldSteps.splice(0)) {
+        engine.releaseSourceWakeups?.(sid, input.sessionId ?? null, reportedSteps.has(sid))
       }
     }
+  }
 
-    const handlesOut = Object.fromEntries(agentHandles.entries())
-    this.core.emitAndRecordEvent({
-      runId: input.runId,
-      sessionId: input.sessionId ?? null,
-      kind: 'workflow.completed',
-      payload: { mode: input.mode, stepCount: results.length, handles: Object.keys(handlesOut) },
-      nowMs: this.core.nowMs(),
-    })
-
-    return {
-      mode: input.mode,
-      results,
-      ...(agentHandles.size > 0 ? { handles: handlesOut } : {}),
+  /**
+   * Waits for one step. Its time limit measures the assistant's own work, so the clock stops while
+   * the owner is being asked: an approval the owner grants lets the step carry on to the next one.
+   */
+  private async waitForStep(
+    engine: HarnessEngineLike,
+    sessionId: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const wait = (ms: number) => engine.waitForSessionIdle
+      ? this.raceRequestAbort(engine.waitForSessionIdle(sessionId, ms), signal)
+      : Promise.resolve()
+    let budget = Math.max(0, timeoutMs)
+    while (budget > 0) {
+      const slice = Math.min(budget, 250)
+      const started = this.core.nowMs()
+      await wait(slice)
+      if (signal?.aborted) return
+      const session = this.core.store.getSession(sessionId)
+      if (!session || (session.state !== 'running' && !this.core.executions.has(sessionId))) return
+      const awaitingOwner = session.state === 'blocked' && session.blockedReason === 'policy_approval_required'
+        && this.core.store.approvals.listPending({ sessionId }).length > 0
+      if (!awaitingOwner) budget -= Math.max(1, this.core.nowMs() - started)
     }
   }
 
