@@ -474,7 +474,6 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     } else {
       const created: NewSessionResponse = await this.rpc('session/new', (options) => agent.request('session/new', {
         cwd: state.workspace.cwd, mcpServers, ...(spec ? { systemPrompt: spec } : {}),
-        ...(this.ephemeral && this.id === 'acp:codex' && { _meta: { codex: { ephemeral: true } } }),
       }, options))
       state.nativeSessionId = created.sessionId
       opened = created

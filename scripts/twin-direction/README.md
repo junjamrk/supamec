@@ -62,7 +62,7 @@ bash scripts/twin-direction/run.sh 4.3/本人入口 三处 node scripts/twin-dir
 | 2.4 | `2.4-check.sh`、`2.4-projection-check.sh` | 空库的提前提醒、办结后静默、行为学习与频率 |
 | 3.1 | `3.1-check.sh` | 可传入临时 Pi 和 pi-acp 路径。无参数时获取固定版程序 |
 | 3.2 | `3.2-check.sh`、`3.2-partial-check.sh` | 前者可传临时 Pi、Claude Code、Codex 三个入口，无参数时获取固定版程序。后者传入临时 Pi 路径 |
-| 3.3 | `3.3-check.sh` | 可传入安装介质目录和该目录下的 agy.tgz，核对产品内安装和打包运行 |
+| 3.3 | `3.3-check.sh` | 可传入安装介质目录和该目录下的 agy.tgz，核对产品内安装和打包运行。Codex 订阅沿用它自己的登录目录，不再外套沙盒 |
 | 4.1 | `4.1-check.sh` | 线索、依赖、日历、跨应用和删线重放 |
 | 4.2 | `4.2-check.sh` | 等待、就绪、改期、冲突、派工与重复请求 |
 | 4.3 | `4.3-check.sh` | 与 3.3 传同一组介质参数可同时重跑接入原型。画布用独立的回环页面 |

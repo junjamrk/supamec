@@ -6,13 +6,12 @@ import { once } from 'node:events'
 import { wireLab } from './wire-lab.mjs'
 import { isolate } from '../connect-reading/core.mjs'
 import { guardCli } from './guard-cli.mjs'
-import { codexIdentity } from '../../core/runtime/programs/codex-identity.ts'
-import { codexSubscription,programLaunch } from '../../core/runtime/programs/launch.ts'
+import { programLaunch } from '../../core/runtime/programs/launch.ts'
 import { configureKey } from '../../core/runtime/programs/key.ts'
 import { programTable } from '../../core/runtime/programs/catalog.ts'
 import { leakCheck } from '../connect-reading/scan.mjs'
 
-// 回环参数由本次命令显式传入。专查只读目录下非交互入口是否也写安装标识。
+// 回环参数由本次命令显式传入。专查密钥模式的非交互入口不碰本人的登录目录。
 async function main(){
   const service=await wireLab('responses')
   const core=await isolate()
@@ -21,14 +20,10 @@ async function main(){
   const reader=programTable.find(p=>p.id==='codex').oneShot
   const cwd=core.workspace,dir=join(core.home,'.codex')
   mkdirSync(dir)
-  const state=join(core.root,'state-db')
-  mkdirSync(state)
   writeFileSync(join(dir,'config.toml'),'# 仅为测试\n')
   const args=[...reader.args]
   const env=configureKey(cwd,{...reader,searchPath:core.bin},{baseUrl:service.baseUrl,wireApi:'responses',secret:service.token},service.model,args)
   env.HOME=core.home
-  const identity=await codexIdentity(program)
-  assert(identity?.reader())
   const existing=process.argv.includes('initialized')
   const id=crypto.randomUUID()+'\n'
   const path=join(dir,'installation_id')
@@ -36,11 +31,8 @@ async function main(){
     writeFileSync(path,id)
     chmodSync(path,0o644)
   }
-  const subscription=codexSubscription(core.home,state,identity.reader)
-  assert.equal(subscription.reuse,existing)
-  Object.assign(env,subscription.env)
   args.push('-')
-  const launch=programLaunch(program,args,core.home,subscription.reuse)
+  const launch=programLaunch(program,args,core.home)
   try{
     const child=spawn(launch.command,launch.args,{cwd,env,timeout:14000,killSignal:'SIGKILL'})
     const closed=once(child,'close')
@@ -57,7 +49,7 @@ async function main(){
     else {
       assert.deepEqual(readdirSync(dir).sort(),['config.toml','installation_id'])
       assert.equal(readFileSync(path,'utf8'),id)
-      console.log('原生程序在有效标识上完成实际回环请求，标识和目录未改')
+      console.log('密钥模式在临时目录内完成实际回环请求，本人的标识和目录未改')
     }
     assert.equal(readFileSync(join(dir,'config.toml'),'utf8'),'# 仅为测试\n')
     assert.equal(code,0)

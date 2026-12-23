@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { chmod, copyFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { z } from 'zod'
@@ -62,16 +62,6 @@ export function managedCommand(stateDir: string | undefined, name: string) {
   } catch { /* 没有安装或已移走 */ }
 }
 
-// 仅对已经核过启动文件内容、所有者和目录的入口返回包内路径。
-export function executableTarget(command: string) {
-  const path = realpathSync(command)
-  const name = basename(path)
-  const root = dirname(dirname(path))
-  if (basename(root) !== 'codex' || basename(dirname(root)) !== 'programs') return path
-  if (managedCommand(dirname(dirname(root)), name) !== path) throw Error('程序入口已更换')
-  return join(root, 'node_modules', entries('codex')[name]!)
-}
-
 async function nodePackages(id: Installable, cwd: string, cache: string, offline: boolean) {
   const source = new URL('./packages/' + id + '/', import.meta.url)
   for (const name of ['package.json', 'package-lock.json']) await copyFile(new URL(name, source), join(cwd, name))
@@ -123,7 +113,7 @@ async function antigravity(cwd: string, cache: string, offline: boolean) {
   await rm(archive)
 }
 
-function quoted(text: string) {
+export function quoted(text: string) {
   return "'" + text.replaceAll("'", "'\\''") + "'"
 }
 
@@ -132,12 +122,13 @@ function launcher(target: string) {
   return '#!/bin/sh\nexec ' + prefix + '"${0%/*}/../node_modules/' + target + '" "$@"\n'
 }
 
-async function launchers(id: Installable, cwd: string) {
+async function launchers(id: Installable, cwd: string, replace = false) {
   const bin = await privateDir(join(cwd, 'bin'))
   for (const [name, target] of Object.entries(entries(id))) {
     const path = join(cwd, 'node_modules', target)
     if (!owned(path, 'file')) throw Error('缺少程序')
     if (!target.endsWith('.js')) await chmod(path, 0o700)
+    if (replace) await rm(join(bin, name), { force:true })
     await writeFile(join(bin, name), launcher(target), { mode:0o700, flag:'wx' })
   }
 }
@@ -147,9 +138,14 @@ export async function installProgram(stateDir: string, id: Installable, offline:
   const state = realpathSync(stateDir)
   const root = await privateDir(join(state, 'programs'))
   const dest = join(root, id)
+  const complete = () => Object.keys(entries(id)).every(name => managedCommand(state, name))
   if (lstatSync(dest, { throwIfNoEntry:false })) {
-    if (Object.keys(entries(id)).every(name => managedCommand(state, name))) return
-    throw Error('已有同名目录，未覆盖')
+    if (complete()) return
+    // 搬动 App 或升级 Node 会改掉启动文件里的 Node 路径。目录仍是产品自己的就重写。
+    await privateDir(dest)
+    await launchers(id, dest, true)
+    if (!complete()) throw Error('已有同名目录，未覆盖')
+    return
   }
   const tmp = await mkdtemp(join(root, '.install-'))
   try {

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { codexIdentity } from '../../core/runtime/programs/codex-identity.ts'
 import { spawnWithProtectedSettings } from '../../core/runtime/programs/launch.ts'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
@@ -16,7 +15,7 @@ async function binary(id) {
   const core=await isolate()
   const {api,home,stateDir,stop}=core
   const folder=join(stateDir,'programs',id)
-  const {wrapped}=guardCli(folder+'/')
+  const {wrapped,direct}=guardCli(folder+'/')
   const files=[['.codex','config.toml','# 仅隔离数据\n'],['.claude','settings.json','{}\n']]
   for(const [dir,name,data] of files){
     mkdirSync(join(home,dir))
@@ -29,9 +28,7 @@ async function binary(id) {
     assert(initialized)
     chmodSync(join(home,'.codex','installation_id'),0o644)
   }
-  const layout=process.argv.includes('layout')
-  if(layout)for(const d of ['.tmp/.staging','skills/.system','log','sessions','tmp/arg0','plugins','tmp'])mkdirSync(join(home,'.codex',d),{recursive:true})
-  const existing=readdirSync(join(home,'.codex'),{recursive:true}).sort()
+  if(process.argv.includes('layout'))for(const d of ['.tmp/.staging','skills/.system','log','sessions','tmp/arg0','plugins','tmp'])mkdirSync(join(home,'.codex',d),{recursive:true})
   try{
     await core.start({profile:'full'})
     assert.equal(find(await api('runtimes/programs'),id).state,'not_installed')
@@ -51,9 +48,7 @@ async function binary(id) {
       if(process.argv.includes('sqlite'))mkdirSync(sqlite)
       const separate=join(core.root,'separate')
       if(process.argv.includes('separate'))mkdirSync(separate)
-      const identity=id==='codex'?await codexIdentity(join(folder,'bin','codex'),acp):undefined
-      if(id==='codex')assert(identity?.assistant())
-      const result=spawnWithProtectedSettings(identity?.assistant)(acp,[],{env:{
+      const result=spawnWithProtectedSettings(acp,[],{env:{
         HOME:launchHome,TMPDIR:core.root,PATH:core.bin,
         ...process.argv.includes('sqlite')?{CODEX_SQLITE_HOME:sqlite}:{},
         ...process.argv.includes('separate')?{CODEX_HOME:separate}:{},
@@ -64,10 +59,8 @@ async function binary(id) {
       const closed=once(result,'close')
       let bytes=0,diagnostics=''
       result.stderr.on('data',part=>{bytes+=part.length;diagnostics+=String(part).slice(0,1600)})
-      if(id==='codex'){
-        const fresh=launchHome!==home||!process.argv.includes('identity')
-        assert.equal(result.spawnargs.some(x=>x.includes('allow file-write-data')), !fresh)
-      }
+      // 产品只给 Codex 之外的程序外套沙盒：macOS 拒绝嵌套，Codex 自带沙盒。
+      assert.equal(direct.includes(acp),id==='codex')
       result.stdin.write(JSON.stringify(init)+'\n')
       for await(const line of createInterface({input:result.stdout})){
         const frame=JSON.parse(line)
@@ -81,14 +74,6 @@ async function binary(id) {
       if(process.argv.includes('sqlite'))console.log('独立状态文件',readdirSync(sqlite))
       if(process.argv.includes('separate'))console.log('程序启动时自行创建',readdirSync(separate,{recursive:true}).slice(0,42))
       assert(frames.some(f=>f.id===1&&f.result?.protocolVersion===1),'转接程序没有接受初始化')
-      if(identity){
-        const bundle=join(folder,'node_modules/@agentclientprotocol/codex-acp/dist/index.js')
-        const old=readFileSync(bundle)
-        writeFileSync(bundle,old)
-        assert.equal(identity.assistant(),false)
-        assert.equal(identity.reader(),true)
-        console.log('观察到转接文件重写，进程兼容例外已撤回')
-      }
     }
     const ino=lstatSync(folder).ino
     await stop()
@@ -99,14 +84,14 @@ async function binary(id) {
     assert(wrapped.length>=(id==='antigravity'?2:5),'版本与登录检查没有全部隔离')
     console.log('只读且禁网的探测进程数',wrapped.length)
     for(const [dir,name,data] of files){
-      if(initialized&&dir==='.codex'){
-        assert.deepEqual(readdirSync(join(home,dir),{recursive:true}).sort(),existing)
-        if(!layout)assert.deepEqual(readdirSync(join(home,dir)).sort(),[name,'installation_id'])
-        assert.equal(readFileSync(join(home,dir,'installation_id'),'utf8'),installationId+'\n')
+      // Q88：Codex 自己维护它的状态目录。产品只保证不改配置、不写凭据。
+      if(dir==='.codex'){
+        if(initialized)assert.equal(readFileSync(join(home,dir,'installation_id'),'utf8'),installationId+'\n')
+        assert(!readdirSync(join(home,dir)).includes('auth.json'),'产品不写登录凭据')
       }else assert.deepEqual(readdirSync(join(home,dir)),[name])
       assert.equal(readFileSync(join(home,dir,name),'utf8'),data)
     }
-    console.log(id,'未登录、未调用任何模型。重启仍可探测，两个合成目录未改。')
+    console.log(id,'未登录、未调用任何模型。重启仍可探测，配置与凭据未改。')
   }finally{
     await stop()
     assert.match(realpathSync(core.root),/^\/private\/tmp\/supamec-twin\.[^/]+\/isolation\.[^/]+\/tmp\/reading-core-/)

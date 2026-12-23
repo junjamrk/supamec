@@ -394,7 +394,7 @@ const DICT = {
     desk_snooze_complete: "等事项办结",
     desk_snooze_reply: "等对方回复：{label}",
     desk_snooze_evening: "收进晚间简报",
-    desk_undo_hint: "发出前 60 秒内可撤回",
+    desk_undo_hint: "发出前 5 秒内可撤回",
     desk_action_rerun: "有新消息 · 请先重新生成",
     desk_edge_clue_note: "由 Core 线索关联：跨来源共享的锚点、会话或待办。",
     desk_edge_project_note: "同一项目，且都在等你处理。",
