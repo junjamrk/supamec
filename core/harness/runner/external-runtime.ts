@@ -2,7 +2,7 @@ import { limitNotice, tighterLimit } from '../turn-limits.ts'
 import { createAcpMcpMountConfig } from '../../mcp/server.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
 import { isAcpAdapterId } from '../../runtime/types.ts'
-import { signSessionToken } from '../../security/session-token.ts'
+import { DEFAULT_SESSION_TOKEN_TTL_SECONDS, signSessionToken } from '../../security/session-token.ts'
 import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
@@ -46,6 +46,12 @@ export async function startExternalAdapterHandle(
   const resolvedExternalTools = chief
     ? allowed.filter(name => !['read_skill', 'read_skill_reference', 'run_skill_script'].includes(name))
     : allowed
+  const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
+  // A turn runs as long as its time limit allows, a workday when none is set; the end of the execution revokes it.
+  const tokenTtlSeconds = Math.max(
+    DEFAULT_SESSION_TOKEN_TTL_SECONDS,
+    Math.ceil((specTimeoutMs ?? 12 * 3_600_000) / 1000) + 300,
+  )
   const mintedToken = resolvedExternalTools.length > 0 && core.sessionTokenSecret
     ? signSessionToken(
         {
@@ -54,6 +60,7 @@ export async function startExternalAdapterHandle(
           owner: run.owner,
           maxSensitivity: sessionMaxSens,
           allowedTools: resolvedExternalTools,
+          ttlSeconds: tokenTtlSeconds,
           ...(spec?.egress?.allowedDomains && spec.egress.allowedDomains.length > 0
             ? { allowedDomains: spec.egress.allowedDomains }
             : {}),
@@ -81,7 +88,6 @@ export async function startExternalAdapterHandle(
     ...(mintedToken ? { MEC_SESSION_TOKEN: mintedToken, MEC_MCP_SESSION_TOKEN: mintedToken } : {}),
   }
 
-  const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
   const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
   let handle: RuntimeSessionHandle
   let turnBaseSha: string | undefined

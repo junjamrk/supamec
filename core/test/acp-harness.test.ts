@@ -10,7 +10,8 @@ import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
 import { verifierBindingError } from '../harness/verifier-binding.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
-import { RuntimeRegistry } from '../runtime/adapter.ts'
+import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
+import { verifySessionToken } from '../security/session-token.ts'
 import { Store } from '../storage/store.ts'
 import { runIsolatedGit } from '../workspace/worktree-manager.ts'
 
@@ -152,6 +153,46 @@ describe('ACP agents in the harness', () => {
     const summary = hStore.getSession(sessionId)!.summary ?? ''
     assert.match(summary, /fixed the bug in a\.ts/)
     assert.match(summary, /时间上限/)
+  })
+
+  it('signs the session token for the whole turn the owner allowed', async (t) => {
+    const { dir, hStore } = openHarnessStore(t)
+    const secret = 'acp-harness-session-token-secret-32'
+    const timeoutMs = 3_600_000
+    let minted: string | undefined
+    const registry = new RuntimeRegistry()
+    registry.register({
+      id: 'acp:stub',
+      async probe() { return { ok: true, available: true, runtimeId: 'acp:stub', canaryPassed: true, supportedTiers: ['seatbelt_rw'] } },
+      async start(req) {
+        minted = req.envAllowlist?.MEC_SESSION_TOKEN
+        return { sessionId: req.sessionId, runId: req.runId, runtimeId: 'acp:stub', sandboxTier: req.sandboxTier }
+      },
+      async steer() {},
+      events(handle): AsyncIterable<RuntimeEvent> {
+        return { async *[Symbol.asyncIterator]() {
+          yield { type: 'completed', sessionId: handle.sessionId, runId: handle.runId, runtimeId: 'acp:stub', ts: new Date().toISOString(), text: 'ok' }
+        } }
+      },
+      async abort() {},
+      async dispose() {},
+    } satisfies RuntimeAdapter)
+    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    hStore.upsertAgentSpec({
+      owner: OWNER, specId: 'long-turn', name: 'Long Turn', description: 'an hour per turn', role: 'custom',
+      runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { timeoutMs },
+    })
+    const { run } = engine.startRun({ owner: OWNER, title: 'token lifetime' })
+    const spawned = await engine.spawn({
+      runId: run.runId, mode: 'single', agentSpecId: 'long-turn', source: 'owner_ui', cwd: dir,
+      prompt: 'work for an hour', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+    })
+    assert.equal(await engine.waitForSessionIdle(spawned.sessions[0]!.sessionId, 5_000), true)
+    const verified = verifySessionToken(minted, secret)
+    assert.equal(verified.ok, true)
+    assert.ok(verified.ok && verified.claims.iat !== undefined)
+    assert.ok(verified.ok && verified.claims.exp - verified.claims.iat! > timeoutMs / 1000,
+      'the token outlives the turn limit the owner set')
   })
 
   it('delivers a wakeup that came due while the session was blocked on an approval', async (t) => {
