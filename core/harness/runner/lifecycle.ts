@@ -285,7 +285,9 @@ export class SessionRunner {
           )
         }
         // 没有原生会话时，启动那一步会把本机存着的前几轮带上，定时任务的第二次运行也接得上。
-        if (session.nativeSessionId?.trim() || this.core.store.hasResumableTranscript(session.sessionId)) {
+        // 幕僚自己管历史，它的续问只能从 Chief ASK 进来，所以仍然只认原生会话。
+        const byTranscript = session.kind !== 'chief' && this.core.store.hasResumableTranscript(session.sessionId)
+        if (session.nativeSessionId?.trim() || byTranscript) {
           return this.launchSession(session.sessionId, {
             prompt: opts.prompt?.trim() || 'Continue.',
             systemPrompt: opts.systemPrompt,

@@ -21,9 +21,11 @@ import {
 /**
  * 不保存原生会话的程序，续问时只能由产品把本机存着的前几轮带上。口径与 chief/acp-turn.ts 一致：
  * 最近 20 轮、每轮 4000 字，整段当作不可信数据，本会话读不到的敏感内容一概不带。
+ * 幕僚自己挑好历史再调用，这里不能再补一份：主对话会重复一遍，主对话之外还会把
+ * 同一条会话里别的代理或旧配置留下的记录一起带出去。
  */
-function withPriorTurns(core: HarnessCoreState, session: HarnessSession, prompt: string): string {
-  if (session.nativeSessionId?.trim()) return prompt
+function withPriorTurns(core: HarnessCoreState, session: HarnessSession, prompt: string, ownsHistory: boolean): string {
+  if (ownsHistory || session.nativeSessionId?.trim()) return prompt
   if (!canSessionReadTaint(session, sessionSensitivityTags(session))) return prompt
   const prior = core.store.loadTranscript(session.sessionId)
     .filter(row => row.role === 'user' || row.role === 'assistant')
@@ -139,7 +141,7 @@ export async function startExternalAdapterHandle(
       cwd: session.cwd,
       ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
-      prompt: withPriorTurns(core, session, prompt),
+      prompt: withPriorTurns(core, session, prompt, Boolean(chief)),
       systemPrompt,
       sandboxTier: session.sandboxTier,
       maxSensitivity: session.maxSensitivity,

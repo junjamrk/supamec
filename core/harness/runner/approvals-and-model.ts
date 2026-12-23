@@ -88,7 +88,9 @@ export async function resolvePendingApprovalOp(
     canonicalSse: { event: 'session.state', payload: { state: 'waiting', blockedReason: null } },
   })
   // 不保存原生会话的程序靠本机记录接续，批准之后同样走这条路。
-  const resumable = Boolean(session.nativeSessionId) || core.store.hasResumableTranscript(sessionId)
+  // 外部程序上的幕僚自己管历史，仍然只认原生会话，否则这一轮会重复带上记录。
+  const ownsHistory = session.kind === 'chief' && isExternalCliRuntime(session.runtimeId)
+  const resumable = Boolean(session.nativeSessionId) || (!ownsHistory && core.store.hasResumableTranscript(sessionId))
   if (opts.resumeAfterApprove !== false && resumable) {
     return relaunchSession(sessionId, {
       prompt: `[Policy Approval Granted] Owner approved one call of '${pending.toolName}' (${pending.approvalId}). Continue and execute now.`,
