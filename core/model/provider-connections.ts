@@ -220,11 +220,18 @@ export class ProviderConnections {
     let settings: FileState
     try { settings = this.read() } catch { return }
     const ids = this.inUse(settings)
+    let installed = false
     for (const p of settings.customProviders) {
       if (!p.revision || p.enabled === false || !ids.has(p.id)) continue
-      try { await ensureKeyProgram(directory, { wireApi: p.wireApi ?? 'chat', ...(p.agent ? { agent: p.agent } : {}) }) }
-      catch { /* 本人点试答时还会再试一次，这里不反复重装 */ }
+      const service = { wireApi: p.wireApi ?? 'chat', ...(p.agent ? { agent: p.agent } : {}) }
+      try {
+        const missing = !keyProgram(directory, service)
+        if (await ensureKeyProgram(directory, service) && missing) installed = true
+      } catch { /* 本人点试答时还会再试一次，这里不反复重装 */ }
     }
+    // 装的这段时间里收到的来信都判断失败挂着了，补齐之后叫阅读接着读这一次。
+    // 其中放太久的那些由 core/sessions 的时限规则改成询问，不会自动发出去。
+    if (installed) this.options.store.context.services.resumeReading()
   }
 
   describe(id: string) {
