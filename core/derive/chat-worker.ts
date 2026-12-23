@@ -471,6 +471,8 @@ export class ChatWorker {
   knownItems(owner:string,project:string) {
     return this.store.chats.items(this.lanes.filter(l=>l.scope.owner===owner && l.scope.project===project).map(l=>l.key))
   }
+  /** 这几个会话里有没有已经接上的。没接上时看不见一件事，不等于它没有了。 */
+  connectedTo(scopes:readonly string[]) {return scopes.some(scope=>this.versions.has(scope))}
   async calendarReservation(owner:string,id:string) {
     for (const lane of this.lanes.filter(l => l.scope.owner===owner && this.store.chats.hasItem(l.key,id))) {
       const access = await this.access(lane)

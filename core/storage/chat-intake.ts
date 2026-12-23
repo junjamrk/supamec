@@ -81,6 +81,12 @@ export class ChatQueue {
   hasItem(scope:string,item:string) {
     return !!this.db.prepare('SELECT 1 FROM chat_signals WHERE scope=? AND item=? LIMIT 1').get(scope,item)
   }
+  /** 本人名下记着这件事的会话。来源被移除时阅读记录一并删掉，这里就查不到了。 */
+  scopesOf(owner:string,item:string) {
+    return this.db.prepare(`SELECT DISTINCT c.scope FROM chat_signals c JOIN reading_items i
+      ON i.scope=c.scope AND i.version=c.version AND i.event=c.root WHERE i.owner=? AND c.item=?`)
+      .all(owner,item).map(row=>String(row.scope))
+  }
   roots(scope:string,version:string) {
     return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND root=anchor')
       .all(scope,version).map(row=>JSON.parse(String(row.data)) as SavedChatSignal)
