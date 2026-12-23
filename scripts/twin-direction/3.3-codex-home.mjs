@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { isolate } from '../connect-reading/core.mjs'
@@ -9,37 +9,45 @@ import { oneShot } from '../../core/reading/one-shot.ts'
 import { UsageLedger } from '../../core/model/usage.ts'
 import { Store } from '../../core/storage/store.ts'
 
+// Q88：订阅复用程序自己的登录目录。Q91 只要求不改配置，安装标识由程序自己维护。
 async function main(){
   const {bin,home}=await isolate()
   const folder=join(home,'.codex')
   mkdirSync(folder)
-  const file=join(folder,'installation_id')
-  const id=crypto.randomUUID()+'\n'
-  writeFileSync(file,id)
-  chmodSync(file,0o644)
+  const login='{"tokens":{"access_token":"lab"}}\n'
+  const config='# 仅为测试\n'
+  writeFileSync(join(folder,'auth.json'),login)
+  writeFileSync(join(folder,'config.toml'),config)
+  const seen=join(process.env.TMPDIR,'home.txt')
   const check=step=>{
-    assert.deepEqual(readdirSync(folder),['installation_id'])
-    const unchanged=readFileSync(file,'utf8')===id
-    console.log(step,'未核实版本不许改写安装标识',unchanged)
-    assert(unchanged)
+    assert.equal(readFileSync(join(folder,'auth.json'),'utf8'),login,step)
+    assert.equal(readFileSync(join(folder,'config.toml'),'utf8'),config,step)
+    const where=readFileSync(seen,'utf8').trim().split('\n')
+    assert(where.every(line=>line===folder),step+' 没有用本人的登录目录：'+where.join('、'))
+    console.log(step,'复用本人的登录目录，配置与凭据未被产品改写')
   }
-  const attempts='(echo altered > "$HOME/.codex/installation_id") 2>/dev/null || true'
-  launcher(bin,'codex',attempts+`
+  // 程序自己在启动时重建安装标识。拒绝这次写入会连带拒绝刷新后的登录。
+  const records=`printf '%s\\n' "\${CODEX_HOME:-$HOME/.codex}" >> ${JSON.stringify(seen)}
+(echo "$$" > "\${CODEX_HOME:-$HOME/.codex}/installation_id") 2>/dev/null || true`
+  launcher(bin,'codex',records+`
 case "$1" in
---version) echo 'codex 0.179.0' ;;
+--version) echo 'codex 0.180.0' ;;
 login) exit 0 ;;
 exec) /bin/cat >/dev/null; echo '{"type":"item.completed","item":{"type":"agent_message","text":"{}"}}'; echo '{"type":"turn.completed"}' ;;
 *) exit 1 ;;
 esac`)
-  launcher(bin,'codex-acp',attempts)
+  launcher(bin,'codex-acp',records)
   let adapter
   const dir=new ProgramDirectory({isolated:true,bundled:false,reconcile(_,agents){adapter=agents.find(a=>a.id==='acp:codex')}})
   await dir.refresh()
   assert.equal(dir.list().find(p=>p.id==='codex')?.state,'ready')
   check('探测')
+  assert.deepEqual(readdirSync(folder).sort(),['auth.json','config.toml'],'版本与登录检查仍然只读')
   const child=adapter.spawnFn(adapter.command,[],{env:{...adapter.env,HOME:home,TMPDIR:process.env.TMPDIR},stdio:'ignore'})
   const [code]=await once(child,'exit')
   assert.equal(code,0)
+  // macOS 拒绝嵌套沙盒，Codex 自己的沙盒才是助手的工具边界。
+  assert.notEqual(child.spawnfile,'/usr/bin/sandbox-exec','Codex 助手不应再被外层沙盒包住')
   check('助手转接')
   const store=new Store(':memory:')
   try{
@@ -49,5 +57,7 @@ esac`)
     assert.deepEqual(result,{})
     check('单次阅读')
   }finally{store.close()}
+  assert.deepEqual(readdirSync(folder).sort(),['auth.json','config.toml','installation_id'])
+  console.log('程序自己写回了安装标识，没有退回空目录')
 }
 await main()

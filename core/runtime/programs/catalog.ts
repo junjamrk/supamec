@@ -19,7 +19,7 @@ type ReaderFlags = { args: readonly string[]; modelFlag: string } & (
   | { kind: 'pi' }
   | { kind: 'claude' | 'codex'; schemaFlag: string }
 )
-export type ProgramReader = ReaderFlags & { command: string; searchPath: string; verifiedCodex?: () => boolean }
+export type ProgramReader = ReaderFlags & { command: string; searchPath: string }
 
 interface Program {
   id: string

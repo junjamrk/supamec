@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { UsageContext, UsageLedger, UsageReading, UsageTicket } from '../model/usage.ts'
 import { programTable, type ProgramReader } from '../runtime/programs/catalog.ts'
-import { codexSubscription, programLaunch } from '../runtime/programs/launch.ts'
+import { programLaunch } from '../runtime/programs/launch.ts'
 import { configureKey, type AgentKey } from '../runtime/programs/key.ts'
 import { meterTicket } from '../model/router/accounting.ts'
 import { beginRoutedAttempt } from '../model/router/budget.ts'
@@ -114,10 +114,10 @@ export async function oneShot<T>(request: SingleCall<T>): Promise<T> {
     const schema = JSON.stringify(request.schema ?? {})
     // 订阅只继承登录目录。密钥模式使用单独的空目录，程序退出即清理。
     const { HOME, LANG, LC_ALL, TMPDIR } = process.env
-    const codex = !key && reader.kind === 'codex' ? codexSubscription(HOME, cwd, reader.verifiedCodex) : undefined
+    const subscribedCodex = !key && reader.kind === 'codex'
     const env = key ? configureKey(cwd, reader, key, model, args) : {
       ...(reader.kind === 'pi' && { PI_OFFLINE:'1', PI_SKIP_VERSION_CHECK:'1' }),
-      ...codex?.env, HOME, PATH: reader.searchPath, LANG, LC_ALL, TMPDIR, NO_COLOR:'1', NO_BROWSER:'1', DISABLE_AUTOUPDATER:'1',
+      HOME, PATH: reader.searchPath, LANG, LC_ALL, TMPDIR, NO_COLOR:'1', NO_BROWSER:'1', DISABLE_AUTOUPDATER:'1',
     }
     if (key) {
       const instruction = request.instruction + (request.schema ? '\n仅返回符合以下结构的 JSON。\n' + schema : '')
@@ -152,7 +152,8 @@ export async function oneShot<T>(request: SingleCall<T>): Promise<T> {
       ticket = request.ledger.begin({ provider: 'cli', program, model: billedAs, sourceKind: 'subscription', context })
     }
     request.started?.(ticket.id)
-    const launch = programLaunch(reader.command, args, HOME, codex?.reuse)
+    // Codex 自带沙盒，外套会被 macOS 拒绝；订阅直接用它自己的登录目录。
+    const launch = subscribedCodex ? { command: reader.command, args } : programLaunch(reader.command, args, HOME)
     const child = spawn(launch.command, launch.args, {
       cwd, env, shell: false, signal, killSignal: 'SIGKILL', stdio: ['pipe', 'pipe', 'ignore'],
     })

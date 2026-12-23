@@ -2,7 +2,6 @@ import { z } from 'zod'
 import type { AcpAgentConfig, AcpRuntimeAdapterOptions } from './acp-adapter.ts'
 import { programTable, type ProgramEntry, type ProgramReader } from './programs/catalog.ts'
 import { installProgram, type Installable } from './programs/install.ts'
-import { codexIdentity } from './programs/codex-identity.ts'
 import { spawnWithProtectedSettings } from './programs/launch.ts'
 import { spawnReadOnlyPi } from './programs/pi.ts'
 import { searchPath, type SearchPath } from './programs/probe.ts'
@@ -58,9 +57,9 @@ async function discover(entry: ProgramEntry, path: SearchPath, installed?: strin
   const found = { ...base, ...(version && { version }) }
   const env = { ...path.agentEnv, ...acp.env }
   // An adapter and the CLI it points at must both still be safe at launch time.
-  const agent = (binary: string, extra?: Record<string, string>, verified?: () => boolean): Discovered['agent'] => ({
+  const agent = (binary: string, extra?: Record<string, string>): Discovered['agent'] => ({
     id: 'acp:' + id, command: binary, args: acp.args, env: { ...env, ...extra },
-    spawnFn: id === 'pi' ? spawnReadOnlyPi : spawnWithProtectedSettings(verified),
+    spawnFn: id === 'pi' ? spawnReadOnlyPi : spawnWithProtectedSettings,
     ephemeral: id === 'pi' || id === 'codex',
     binaryResolver: name => name === binary && path.available(binary)
       && (binary === command || path.available(command)) ? binary : null,
@@ -80,8 +79,7 @@ async function discover(entry: ProgramEntry, path: SearchPath, installed?: strin
   }
   // Reading uses the CLI directly. A missing ACP adapter affects assistants only.
   const adapter = path.find([entry.acp.command], entry.acp.command)
-  const identity = id === 'codex' && version === '0.179.0' ? await codexIdentity(command, adapter) : undefined
-  const reader = state === 'ready' && keyReader ? { ...keyReader, verifiedCodex: identity?.reader } : undefined
+  const reader = state === 'ready' ? keyReader : undefined
   const canRead = Boolean(reader)
   if (!adapter) return {
     status: { ...found, canRead, state: 'adapter_missing', action: { kind: 'install', command: entry.acp.install } },
@@ -89,7 +87,7 @@ async function discover(entry: ProgramEntry, path: SearchPath, installed?: strin
   }
   return {
     status: { ...found, state, canRead },
-    agent: agent(adapter, { [entry.acp.executableEnv]: command }, identity?.assistant),
+    agent: agent(adapter, { [entry.acp.executableEnv]: command }),
     reader, keyReader,
   }
 }

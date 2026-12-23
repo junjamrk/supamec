@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { chmod, copyFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { z } from 'zod'
@@ -60,16 +60,6 @@ export function managedCommand(stateDir: string | undefined, name: string) {
     if ([parent, root, bin].every(path => owned(path, 'dir')) && owned(command, 'file') && owned(target, 'file') &&
         lstatSync(command).size === Buffer.byteLength(script) && readFileSync(command, 'utf8') === script) return command
   } catch { /* 没有安装或已移走 */ }
-}
-
-// 仅对已经核过启动文件内容、所有者和目录的入口返回包内路径。
-export function executableTarget(command: string) {
-  const path = realpathSync(command)
-  const name = basename(path)
-  const root = dirname(dirname(path))
-  if (basename(root) !== 'codex' || basename(dirname(root)) !== 'programs') return path
-  if (managedCommand(dirname(dirname(root)), name) !== path) throw Error('程序入口已更换')
-  return join(root, 'node_modules', entries('codex')[name]!)
 }
 
 async function nodePackages(id: Installable, cwd: string, cache: string, offline: boolean) {

@@ -14,24 +14,33 @@ export function guardCli(prefix,port){
     '(deny file-read* file-write* (subpath "/Users"))',
     '(deny mach-lookup (global-name "com.apple.securityd.xpc") (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd"))',
   ].join('\n')
+  const limits=target=>{
+    if(!target.endsWith('-acp'))return extra
+    const node=dirname(dirname(realpathSync(process.execPath)))
+    let profile=extra+'(allow file-read* (subpath '+JSON.stringify(node)+'))'
+    for(let p=dirname(node);p!=='/';p=dirname(p))profile+='(allow file-read-metadata (literal '+JSON.stringify(p)+'))'
+    return profile
+  }
   const spawn=ChildProcess.prototype.spawn
-  const wrapped=[]
+  const wrapped=[],direct=[]
   ChildProcess.prototype.spawn=function(options){
     const args=options.args.slice()
-    assert(!options.file.startsWith(prefix),'实际程序不允许直接在沙箱外启动')
+    // Codex 自带沙盒，产品不再外套一层，测试限制在这里单独加上。
+    if(options.file.startsWith(prefix)){
+      assert.match(options.file,/\/codex(-acp)?$/u,'实际程序不允许直接在沙箱外启动')
+      wrapped.push(options.file)
+      direct.push(options.file)
+      return spawn.call(this,{...options,file:'/usr/bin/sandbox-exec',
+        args:['/usr/bin/sandbox-exec','-p','(version 1)(allow default)\n'+limits(options.file),options.file,...args.slice(1)]})
+    }
     const i=args.indexOf('-p')
     if(options.file==='/usr/bin/sandbox-exec'&&i>0&&args[i+2]?.startsWith(prefix)){
       assert.match(args[i+1],/deny file-write\*/u)
-      args[i+1]+='\n'+extra
-      if(args[i+2].endsWith('-acp')){
-        const node=dirname(dirname(realpathSync(process.execPath)))
-        args[i+1]+='(allow file-read* (subpath '+JSON.stringify(node)+'))'
-        for(let p=dirname(node);p!=='/';p=dirname(p))args[i+1]+='(allow file-read-metadata (literal '+JSON.stringify(p)+'))'
-      }
+      args[i+1]+='\n'+limits(args[i+2])
       wrapped.push(args[i+2])
       return spawn.call(this,{...options,args})
     }
     return spawn.call(this,options)
   }
-  return {wrapped}
+  return {wrapped,direct}
 }
