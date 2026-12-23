@@ -43,7 +43,8 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
       .get(row.owner,row.stream)) return 'watch'
   if (db.prepare('SELECT 1 FROM reading_watches WHERE owner=? AND instr(?,term)>0 LIMIT 1')
       .get(row.owner, clean(row.text))) return 'watch'
-  if (/(?:截止|到期|到点|之前|以内|分钟|小时|午前|点前|[0-9]\s*前|due\b|deadline|within|\bby\b)/iu.test(row.text)) {
+  // 「十分钟后到」只是行程。群里要先说出期限，才值得立刻送判。
+  if (/(?:截止|到期|到点|之前|以内|(?:分钟|小时)(?:以?内|前)|午前|点前|[0-9]\s*前|due\b|deadline|within|\bby\b)/iu.test(row.text)) {
     const { dueAt } = parseGroundedDeadline(row.at, row.text, null, row.timeZone)
     // 沿用会话判断里两小时内为紧急的定义。
     if (dueAt && Date.parse(dueAt) >= row.now && Date.parse(dueAt) - row.now <= 2 * 3_600_000) return 'deadline'
