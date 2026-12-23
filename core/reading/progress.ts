@@ -55,6 +55,11 @@ export function completed(raw: string) {
   if (/(?:快(?:要|能)?$|正要|就要|即将|马上|差点|差一步|几乎|就差|预计|估计|应该|大概|看起来|打算|争取|希望|尽量|尽快|准备|我(?:们)?会|有望|有待|稍后|一会|明天|后天|等下)/u.test(before)) return false
   if (future.test(after) || (future.test(before) && !/[已刚]/u.test(before))) return false
   if (timeOfDay.test(before) && !/了/u.test(action[0]) && !/[已刚]/u.test(before)) return false
+  // 「我以为发你了」「好像发你了」是没把握或记错，不能凭它关单。
+  if (/以为|好像|似乎|感觉|记得|可能|也许|大约|说不定|没准|不确定/u.test(before) ||
+    /\b(?:maybe|seem(?:s|ed)?|thought|not sure|unsure|looks? like|looked like)\b/iu.test(before)) return false
+  // 「Sent from my iPhone」是签名，不是办完的回话。
+  if (/\bfrom my (?:iphone|ipad|phone|android|mobile|device)\b/iu.test(text)) return false
   if (/(?:计划|将)(?:在|于|今天|本|下|这|会|要|能|尽|晚上|下午|上午|周|$)/u.test(before) && !/^(?:已|刚)/u.test(action[0])) return false
   if (/(?:等|先|待|一旦)[^,。!?]{0,24}$/u.test(before) || /(?:完成|办好|签完|发给你|确认)(?:后|再|才|就|会|时)|[么吧嘛呢][。!,.\s]*$/u.test(text)) return false
   // 「合同签了再发你」：办完的是前一步，东西要等那一步才交到本人手上。
@@ -71,7 +76,7 @@ export function completed(raw: string) {
   if (/[，,、。;；\s](?:还)?有(?:些|个|点|几个)?(?:问题|疑问|异议)/u.test(text)) return false
   // 「交给你了」是转手，「发给法务」是给了别人，都不是把东西交到本人手上。
   if (/交给[你您]了|吗|(?:发给|回复|提交|寄给|交给|抄送)(?:老板|领导|同事|客户|财务|法务|人事|行政|供应商|小[\p{Script=Han}])/u.test(text)) return false
-  return !/没|并非|不[是会能打]|未|还差|还在|还剩|还有|一半|部分|差不多|发给?[他她它]|\b(?:not|never|will|later|haven't|didn't|partially)\b/iu.test(text)
+  return !/没|并非|不[是会能打]|未|还差|还在|还剩|还有|一半|大半|多半|大部分|部分|差不多|发给?[他她它]|\b(?:not|never|will|later|haven't|didn't|partially)\b/iu.test(text)
 }
 
 export function progressAction(line: ChatLine, answer: Answer | undefined, ref: Candidates[number] | undefined,

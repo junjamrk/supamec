@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { ChatItem, ChatLine } from '../derive/chat-intake.ts'
 import { formatRef, type Ref } from '../domain.ts'
-import { progressAction } from '../reading/progress.ts'
+import { completed, progressAction } from '../reading/progress.ts'
 
 const peer = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'participant', nativeId: 'peer' })
 const anchor = formatRef({ platform: 'feishu', tenant: 'demo', kind: 'message', nativeId: 'm1' })
@@ -39,6 +39,10 @@ const refused: Record<string, readonly string[]> = {
     'To be delivered Friday', 'to be signed tomorrow', 'Tom sent it', 'Alice has already sent it', "I'd have sent it",
     'I sent you the wrong file', 'Sent to the wrong person', 'I sent the invoice to Alice instead'],
   其他: ['已确认延期', '已更新进度，继续做'],
+  没把握: ['我以为发你了', '好像发你了', '似乎已经发你了', '感觉签完了', '我记得发你了', '可能已经发你了',
+    '也许已经处理完了', '大约上午发你了', '说不定已经签了', '不确定是不是发你了', '已处理大半',
+    'I thought I sent it', 'It seems to be sent', 'I believe it is done', 'Not sure, maybe sent it',
+    'Looks like it is done', 'Sent from my iPhone'],
 }
 
 // 2.3 验收里必须关单的原话，防止护栏收得过紧。
@@ -58,6 +62,11 @@ describe('办完护栏', () => {
       assert.deepEqual(texts.filter(text => closes(text)), [])
     })
   }
+
+  // 没把握和记错的说法里，有的已被别的护栏挡住，这里要求办完护栏自己也拦得住。
+  it('办完护栏自己就拦下没把握的说法', () => {
+    assert.deepEqual(refused['没把握']!.filter(text => completed(text)), [])
+  })
 
   it('明确办完仍然关单', () => {
     assert.deepEqual(accepted.filter(text => !closes(text)), [])
