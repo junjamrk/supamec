@@ -1,7 +1,7 @@
 /**
  * Stage-0 Shared TypeScript Contracts for `13-plan-to-nine.md` (Stages 0–4 + Architectural Upgrades).
  *
- * Pure types module: zero runtime side effects, zero runtime imports, erasable-syntax clean.
+ * Pure types module: zero runtime side effects, zero runtime imports, erasable-syntax clean (<600 lines).
  * All parallel tracks build against these seven contracts and ports:
  *   1. Unified Inbox & Trust-Domain-Isolated Worker Pool (`InboxEntry`, `InboxPort`)
  *   2. Declarative & MCP Sources (`SourceDeclaration`, `McpSourceMapping`)
@@ -14,41 +14,22 @@
 
 import type { Ref } from '../domain.ts'
 import type { AgentSessionLevel, AutonomyLevel } from '../policy/autonomy.ts'
-import type {
-  RuntimeSensitivity,
-  SandboxTier,
-  WorkspaceMode,
-  WorkspacePermission,
-} from '../runtime/types.ts'
+import type { RuntimeSensitivity, SandboxTier, WorkspaceMode, WorkspacePermission } from '../runtime/types.ts'
 
-export type {
-  AgentSessionLevel,
-  AutonomyLevel,
-  Ref,
-  RuntimeSensitivity,
-  SandboxTier,
-  WorkspaceMode,
-  WorkspacePermission,
-}
+export type { AgentSessionLevel, AutonomyLevel, Ref, RuntimeSensitivity, SandboxTier, WorkspaceMode, WorkspacePermission }
 
 // ============================================================================
 // 1. Unified Deduplicated Inbox & Trust-Domain-Isolated Worker Pool (B1–B4, B7)
 // ============================================================================
 
-export type InboxEntryKind =
-  | 'chat_change'
-  | 'observation_v1'
-  | 'poll_item'
-  | 'webhook'
-  | 'timer_due'
-  | 'app_event'
-
-export type SourceItemLifecycleStatus = 'new' | 'progressed' | 'resolved'
+export type InboxEntryKind = 'chat_change' | 'observation_v1' | 'poll_item' | 'webhook' | 'timer_due' | 'app_event'
+export type SourceItemLifecycleStatus = 'new' | 'progress' | 'progressed' | 'resolved'
+export type InboxTimerKind = 'follow_up' | 'periodic' | 'reminder' | 'proactive_opening' | 'subscription_renewal'
+export type InboxEntryStatus = 'queued' | 'leased' | 'merged_next_window' | 'processed' | 'skipped_silent' | 'failed'
 
 /**
- * Isolation key for concurrent background inference.
- * Events from different untrusted sources/apps never share a prompt batch, while
- * all SQLite state mutations commit serially through the single writer queue.
+ * Isolation boundary for concurrent background inference: untrusted sources/apps never share
+ * an LLM prompt batch across domains, while all SQLite commits serialize through a single writer.
  */
 export interface TrustDomain {
   readonly domainId: string
@@ -59,13 +40,6 @@ export interface TrustDomain {
   readonly appId?: string
 }
 
-export type InboxTimerKind =
-  | 'follow_up'
-  | 'periodic'
-  | 'reminder'
-  | 'proactive_opening'
-  | 'subscription_renewal'
-
 export type InboxPayload =
   | {
       readonly kind: 'chat_change'
@@ -73,12 +47,7 @@ export type InboxPayload =
       readonly messageRef?: Ref | string
       readonly authorRef: Ref | string
       readonly conversationKind: 'dm' | 'group' | 'topic' | 'agent'
-      readonly changeKind:
-        | 'message.created'
-        | 'message.edited'
-        | 'message.recalled'
-        | 'reaction.added'
-        | 'read.updated'
+      readonly changeKind: 'message.created' | 'message.edited' | 'message.recalled' | 'reaction.added' | 'read.updated'
       readonly isSelf: boolean
       readonly mentionsOrRepliesToOwner: boolean
       readonly plainExcerpt?: string
@@ -99,7 +68,7 @@ export type InboxPayload =
       readonly status: SourceItemLifecycleStatus
       readonly ref: Ref | string
       readonly title: string
-      readonly summary?: string
+      readonly body?: string
       readonly cursor?: string
       readonly attributes?: Readonly<Record<string, unknown>>
     }
@@ -120,8 +89,8 @@ export type InboxPayload =
       readonly matterId?: string
       readonly scheduledForMs: number
       readonly firedAtMs: number
-      /** Non-zero after Mac sleep catch-up (B7): periodic runs once; follow-up notes lateness. */
-      readonly lateByMs: number
+      /** Non-zero after Mac sleep catch-up (B7): periodic runs once; follow-up carries `delayedByMs`. */
+      readonly delayedByMs: number
       readonly coalescedMissCount: number
       readonly instructions?: string
     }
@@ -135,20 +104,13 @@ export type InboxPayload =
       readonly stateDelta?: Readonly<Record<string, unknown>>
     }
 
-export type InboxEntryStatus =
-  | 'queued'
-  | 'leased'
-  | 'merged_next_window'
-  | 'processed'
-  | 'skipped_silent'
-  | 'failed'
-
 export interface InboxEntry {
   readonly inboxId: string
   readonly owner: string
   readonly sourceId: string
-  /** Source-native event/item revision ID; deduplicated on `(owner, sourceId, nativeDedupeId)`. */
-  readonly nativeDedupeId: string
+  /** Source-native item/event ID; deduplicated on `(owner, sourceId, externalId, revision)`. */
+  readonly externalId: string
+  readonly revision: string
   readonly kind: InboxEntryKind
   readonly sessionId?: string
   readonly streamRef?: Ref | string
@@ -166,7 +128,8 @@ export interface InboxEntry {
 export interface InboxEnqueueInput {
   readonly owner: string
   readonly sourceId: string
-  readonly nativeDedupeId: string
+  readonly externalId: string
+  readonly revision?: string
   readonly sessionId?: string
   readonly streamRef?: Ref | string
   readonly matterId?: string
@@ -193,11 +156,8 @@ export interface InboxBatchLease {
 }
 
 export interface InboxWorkerPoolPolicy {
-  /** Invariant: all SQLite writes funnel through a single serialized writer transaction queue. */
   readonly singleSqliteWriter: true
-  /** Maximum concurrent inference batches across distinct isolated `TrustDomain.domainId`s. */
   readonly maxConcurrentTrustDomains: number
-  /** Coalescing window for active group/stream bursts and in-flight arrivals (B2). */
   readonly coalesceWindowMs: number
   readonly leaseTtlMs: number
 }
@@ -206,7 +166,6 @@ export interface InboxBatchCommitInput {
   readonly leaseId: string
   readonly processedEntryIds: readonly string[]
   readonly silentEntryIds?: readonly string[]
-  /** Arrivals superseded by newer in-flight events are rolled cleanly into the next window (B2). */
   readonly mergeToNextWindowIds?: readonly string[]
   readonly failedEntries?: readonly { readonly inboxId: string; readonly error: string }[]
   readonly completedAtMs: number
@@ -235,7 +194,6 @@ export interface OutboxSchedulePolicy {
   readonly throttleWindowMs: number
   readonly maxInterruptsPerDay: number
   readonly quietHours?: { readonly startMinuteOfDay: number; readonly endMinuteOfDay: number; readonly timeZone: string }
-  /** Defer non-urgent alerts while screen is locked and replay on unlock without dropping 60s auto_undo timers (B4, §8). */
   readonly replayDeferredAlertsOnUnlock: boolean
 }
 
@@ -254,15 +212,7 @@ export interface SourceOAuth2PkceMetadata {
   readonly extraAuthParams?: Readonly<Record<string, string>>
 }
 
-export type SourceConfigFieldKind =
-  | 'text'
-  | 'secret'
-  | 'url'
-  | 'number'
-  | 'boolean'
-  | 'select'
-  | 'file_path'
-  | 'oauth2_pkce'
+export type SourceConfigFieldKind = 'text' | 'secret' | 'url' | 'number' | 'boolean' | 'select' | 'file_path' | 'oauth2_pkce'
 
 export interface SourceConfigField {
   readonly key: string
@@ -270,7 +220,7 @@ export interface SourceConfigField {
   readonly description?: string
   readonly kind: SourceConfigFieldKind
   readonly required: boolean
-  /** Secret values live exclusively in `SecretVault` and never enter Agent prompts/context (F1, §6). */
+  /** Stored strictly in `SecretVault`; never exposed to Agent context (F1, F2). */
   readonly secret: boolean
   readonly placeholder?: string
   readonly pattern?: string
@@ -286,14 +236,11 @@ export interface SourceItemAttributeSchema {
 }
 
 export interface SourceItemSchema {
-  /** Mandatory unique item identifier field (default `'id'`). */
   readonly idField: string
-  /** Mandatory item lifecycle state field mapping to `SourceItemLifecycleStatus` (default `'status'`). */
   readonly statusField: string
-  /** Mandatory canonical `Ref` or external URI field (default `'ref'`). */
   readonly refField: string
   readonly titleField?: string
-  readonly summaryField?: string
+  readonly bodyField?: string
   readonly occurredAtField?: string
   readonly sessionKeyField?: string
   readonly counterpartField?: string
@@ -304,22 +251,16 @@ export interface SourceItemSchema {
 export interface SourceRiskManifest {
   readonly level: 'low' | 'medium' | 'high'
   readonly readOnly: boolean
-  readonly egressDomains: readonly string[]
+  readonly allowedDomains: readonly string[]
   readonly identityMode: 'owner' | 'bot' | 'api_key' | 'oauth_user' | 'anonymous'
   readonly note: string
 }
 
-export type SourceTransportKind =
-  | 'builtin_connector'
-  | 'mcp_readonly_tool'
-  | 'http_poll'
-  | 'webhook'
-  | 'local_file'
-  | 'cron_synthetic'
+export type SourceTransportKind = 'builtin_connector' | 'mcp_readonly_tool' | 'http_poll' | 'webhook' | 'local_file' | 'cron_synthetic'
 
 export interface SourceSessionProjectionSpec {
   readonly unit: 'per-counterpart-per-source' | 'per-stream' | 'per-connection' | 'singleton'
-  readonly surface: 'builtin:conversation' | 'builtin:feed' | 'builtin:review'
+  readonly surface: 'builtin:conversation' | 'builtin:feed' | 'builtin:review' | 'builtin:table' | 'builtin:board'
   readonly supportsOutboundReply: boolean
   readonly supportedActions: readonly string[]
 }
@@ -341,13 +282,9 @@ export interface SourceDeclaration {
   readonly configFields: readonly SourceConfigField[]
   readonly itemSchema: SourceItemSchema
   readonly risk: SourceRiskManifest
-  /**
-   * Third-party & MCP sources default to `trusted: false` (F6).
-   * Reading an untrusted source caps downstream automatic actions in that turn/matter to `'ask'`
-   * unless the owner explicitly marks the source trusted.
-   */
+  /** Defaults to `false` for 3rd-party/MCP sources, capping downstream automatic actions at `'ask'` (F6). */
   readonly trusted: boolean
-  /** Per-source "local-only" privacy switch replacing blanket platform hardcoding (F7). */
+  /** Per-source local-only privacy switch replacing blanket platform hardcoding (F7). */
   readonly localOnly: boolean
   readonly pollIntervalMs?: number
   readonly sessionProjection?: SourceSessionProjectionSpec
@@ -355,7 +292,6 @@ export interface SourceDeclaration {
 }
 
 export interface McpFieldSelector {
-  /** Deterministic dot/index path inside each raw tool result item (no dynamic code evaluation). */
   readonly path: string
   readonly fallback?: string | number | boolean
 }
@@ -371,7 +307,6 @@ export type McpServerEndpointSpec =
       readonly kind: 'stdio'
       readonly command: string
       readonly args: readonly string[]
-      /** Maps env var name -> `SecretVault` key so secrets never pass through the Agent. */
       readonly secretEnvVaultKeys?: Readonly<Record<string, string>>
       readonly sandbox?: 'seatbelt' | 'srt'
     }
@@ -395,26 +330,22 @@ export interface McpSourceMapping {
   readonly serverId: string
   readonly endpoint: McpServerEndpointSpec
   readonly toolName: string
-  /** Invariant (F2, §14): only read-only MCP tools may be polled as sources. */
+  /** Invariant (F2): only read-only MCP tools may be polled as sources. */
   readonly readOnlyToolVerified: boolean
   readonly staticArguments: Readonly<Record<string, unknown>>
-  readonly cursorBinding?: {
-    readonly cursorArgumentName: string
-    readonly nextCursorResponsePath: string
-  }
+  readonly cursorBinding?: { readonly cursorArgumentName: string; readonly nextCursorResponsePath: string }
   readonly itemsArrayPath: string
   readonly itemMapping: {
     readonly id: McpFieldSelector
     readonly status: McpStatusSelector
     readonly ref: McpFieldSelector
     readonly title?: McpFieldSelector
-    readonly summary?: McpFieldSelector
+    readonly body?: McpFieldSelector
     readonly occurredAt?: McpFieldSelector
     readonly sessionKey?: McpFieldSelector
     readonly counterpart?: McpFieldSelector
     readonly crossRefs?: McpFieldSelector
   }
-  /** Host must dry-run and verify at least one sample response before enabling polling (F2). */
   readonly sampleVerification?: McpSourceSampleVerification
 }
 
@@ -424,7 +355,7 @@ export interface NormalizedSourceItem {
   readonly status: SourceItemLifecycleStatus
   readonly ref: Ref | string
   readonly title: string
-  readonly summary?: string
+  readonly body?: string
   readonly occurredAtMs: number
   readonly sessionKey?: string
   readonly counterpartRef?: Ref | string
@@ -436,27 +367,8 @@ export interface NormalizedSourceItem {
 // 3. Unified Matter Ledger & Clue Relations (C1–C8, E7, F5, G1)
 // ============================================================================
 
-/**
- * Single unified ledger state retiring `open_loops`, `chat_signals`, and `responsibility_loops` (C1).
- */
-export type MatterStatus =
-  | 'pending_owner'
-  | 'waiting_other'
-  | 'in_progress'
-  | 'snoozed'
-  | 'resolved'
-  | 'cancelled'
-  | 'ignored'
-
-export type MatterResolutionReason =
-  | 'completed'
-  | 'answered'
-  | 'source_resolved'
-  | 'owner_dismissed'
-  | 'merged'
-  | 'superseded'
-  | 'rule_ignored'
-
+export type MatterStatus = 'pending_owner' | 'waiting_other' | 'in_progress' | 'snoozed' | 'resolved' | 'cancelled' | 'ignored'
+export type MatterResolutionReason = 'completed' | 'answered' | 'source_resolved' | 'owner_dismissed' | 'merged' | 'superseded' | 'rule_ignored'
 export type MatterRelationKind = 'wait' | 'order' | 'conflict'
 
 export interface MatterBoundTimer {
@@ -494,7 +406,6 @@ export interface MatterRelationEdge {
   readonly kind: MatterRelationKind
   readonly origin: 'agent' | 'owner' | 'reply'
   readonly reasonQuote?: string
-  /** Inferred edges only hold back outbound replies once visible & actionable on the formal canvas (C5). */
   readonly enforcedOnOutbound: boolean
   readonly updatedAtMs: number
 }
@@ -512,12 +423,8 @@ export interface MatterRecord {
   readonly sourceIds: readonly string[]
   readonly counterpartRefs: readonly (Ref | string)[]
   readonly entityRefs: readonly (Ref | string)[]
-  /** Clue box (`situation`) grouping cross-app tasks about the same real-world matter (C2, C6). */
   readonly clueFrameId: string | null
-  /**
-   * Dragging a card out of a frame records "does not belong to `clueFrameId`", not "never group",
-   * and is preserved when frames merge (C4, C7).
-   */
+  /** Drag-out records "not in this clue frame" (preserved across frame merges), never "never group" (C4, C7). */
   readonly excludedClueFrameIds: readonly string[]
   /** Delegating a card turns it into a Dynamic Harness task inheriting `wait`/`order` lines (G1). */
   readonly linkedHarnessTaskId?: string
@@ -526,7 +433,6 @@ export interface MatterRecord {
   readonly reschedule?: MatterRescheduleMarker
   readonly activeTimerIds: readonly string[]
   readonly evidence: readonly MatterEvidence[]
-  /** True if any contributing source had `trusted === false`, capping auto-actions at `'ask'` (F6). */
   readonly touchedByUntrustedSource: boolean
   readonly createdAtMs: number
   readonly updatedAtMs: number
@@ -540,7 +446,7 @@ export interface MatterReadinessView {
   readonly waitingOnMatterIds: readonly string[]
   readonly predecessorOrderMatterIds: readonly string[]
   readonly conflictMatterIds: readonly string[]
-  readonly holdReasonSummary?: string
+  readonly pausedBecause?: string
 }
 
 export interface MatterSourceTransitionInput {
@@ -562,17 +468,8 @@ export interface MatterLedgerPort {
   getMatter(owner: string, matterId: string): MatterRecord | null
   listMatters(
     owner: string,
-    filter?: {
-      readonly statuses?: readonly MatterStatus[]
-      readonly sessionId?: string
-      readonly clueFrameId?: string
-      readonly includeResolvedSinceMs?: number
-    },
+    filter?: { readonly statuses?: readonly MatterStatus[]; readonly sessionId?: string; readonly clueFrameId?: string; readonly includeResolvedSinceMs?: number },
   ): readonly MatterRecord[]
-  /**
-   * Drives matter lifecycle from any declared source item (`new` -> open, `progressed` -> update,
-   * `resolved` -> close + cancel all bound timers/reminders/follow-ups).
-   */
   applySourceItem(input: MatterSourceTransitionInput): {
     readonly matter: MatterRecord
     readonly effect: 'opened' | 'updated' | 'resolved' | 'noop'
@@ -580,10 +477,7 @@ export interface MatterLedgerPort {
   }
   bindTimer(input: Omit<MatterBoundTimer, 'status'>): MatterBoundTimer
   listBoundTimers(owner: string, matterId: string): readonly MatterBoundTimer[]
-  /**
-   * Atomically resolves/cancels a matter and cancels every bound wake, follow-up, proactive-opening,
-   * and reminder timer so resolved matters never keep chasing (C1, E7).
-   */
+  /** Atomically closes a matter and cancels every bound timer, reminder, follow-up, and pending draft (C1, E7). */
   resolveMatter(input: {
     readonly owner: string
     readonly matterId: string
@@ -591,51 +485,19 @@ export interface MatterLedgerPort {
     readonly reason: MatterResolutionReason
     readonly evidence?: MatterEvidence
     readonly nowMs: number
-  }): {
-    readonly matter: MatterRecord
-    readonly cancelledTimerIds: readonly string[]
-  }
+  }): { readonly matter: MatterRecord; readonly cancelledTimerIds: readonly string[] }
   evaluateReadiness(owner: string, matterId: string): MatterReadinessView
   upsertRelation(owner: string, edge: MatterRelationEdge): void
-  removeRelation(input: {
-    readonly owner: string
-    readonly fromMatterId: string
-    readonly toMatterId: string
-    readonly kind: MatterRelationKind
-    readonly actor: 'owner' | 'agent'
-    readonly nowMs: number
-  }): void
+  removeRelation(input: { readonly owner: string; readonly fromMatterId: string; readonly toMatterId: string; readonly kind: MatterRelationKind; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): void
   listRelations(owner: string, filter?: { readonly clueFrameId?: string; readonly matterId?: string }): readonly MatterRelationEdge[]
-  assignClueFrame(input: {
-    readonly owner: string
-    readonly matterId: string
-    readonly clueFrameId: string
-    readonly actor: 'owner' | 'agent'
-    readonly nowMs: number
-  }): MatterRecord
-  detachFromClueFrame(input: {
-    readonly owner: string
-    readonly matterId: string
-    readonly clueFrameId: string
-    readonly nowMs: number
-  }): MatterRecord
-  mergeClueFrames(input: {
-    readonly owner: string
-    readonly fromFrameId: string
-    readonly intoFrameId: string
-    readonly actor: 'owner' | 'agent'
-    readonly nowMs: number
-  }): {
+  assignClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): MatterRecord
+  detachFromClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly nowMs: number }): MatterRecord
+  mergeClueFrames(input: { readonly owner: string; readonly fromFrameId: string; readonly intoFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): {
     readonly movedMatterIds: readonly string[]
     readonly preservedExclusions: number
   }
   confirmReschedule(owner: string, matterId: string, nowMs: number): MatterRecord | null
-  linkHarnessTask(input: {
-    readonly owner: string
-    readonly matterId: string
-    readonly harnessTaskId: string
-    readonly nowMs: number
-  }): MatterRecord
+  linkHarnessTask(input: { readonly owner: string; readonly matterId: string; readonly harnessTaskId: string; readonly nowMs: number }): MatterRecord
 }
 
 // ============================================================================
@@ -645,7 +507,6 @@ export interface MatterLedgerPort {
 export interface DecisionEvidenceItem {
   readonly itemId: string
   readonly sourceRef: Ref | string
-  /** Exact text block; every `EvidenceQuoteCitation.quote` must be a verifiable substring of `text`. */
   readonly text: string
   readonly trusted: boolean
 }
@@ -663,26 +524,9 @@ export interface OwnerPlaintextRule {
 }
 
 export type TypedRubricQuestion =
-  | {
-      readonly kind: 'boolean'
-      readonly instructions?: string
-      readonly criteria: { readonly yes: string; readonly no: string }
-      readonly requireEvidenceQuote: 'when_yes' | 'when_no' | 'always'
-    }
-  | {
-      readonly kind: 'choice'
-      readonly instructions?: string
-      readonly options: Readonly<Record<string, string>>
-      /** Non-neutral choices require verbatim evidence quotes from `DecisionEvidenceItem.text`. */
-      readonly quoteRequiredForChoices: readonly string[]
-    }
-  | {
-      /** Model proposes ISO-8601 date/time; deterministic host code parses & validates bounds (D2). */
-      readonly kind: 'proposed_datetime'
-      readonly instructions?: string
-      readonly referenceNowIso: string
-      readonly timeZone: string
-    }
+  | { readonly kind: 'boolean'; readonly instructions?: string; readonly criteria: { readonly yes: string; readonly no: string }; readonly requireEvidenceQuote: 'when_yes' | 'when_no' | 'always' }
+  | { readonly kind: 'choice'; readonly instructions?: string; readonly options: Readonly<Record<string, string>>; readonly quoteRequiredForChoices: readonly string[] }
+  | { readonly kind: 'proposed_datetime'; readonly instructions?: string; readonly referenceNowIso: string; readonly timeZone: string }
 
 export type TypedDecisionPurpose =
   | 'wake_filter'
@@ -705,24 +549,9 @@ export interface TypedDecisionSpec<QKey extends string = string> {
 }
 
 export type TypedDecisionAnswer =
-  | {
-      readonly kind: 'boolean'
-      readonly value: boolean
-      readonly probabilityYes: number | null
-      readonly citations: readonly EvidenceQuoteCitation[]
-    }
-  | {
-      readonly kind: 'choice'
-      readonly choice: string
-      readonly probabilities: Readonly<Record<string, number>> | null
-      readonly citations: readonly EvidenceQuoteCitation[]
-    }
-  | {
-      readonly kind: 'proposed_datetime'
-      readonly proposedIso: string | null
-      readonly hostValidatedMs: number | null
-      readonly citations: readonly EvidenceQuoteCitation[]
-    }
+  | { readonly kind: 'boolean'; readonly value: boolean; readonly probabilityYes: number | null; readonly citations: readonly EvidenceQuoteCitation[] }
+  | { readonly kind: 'choice'; readonly choice: string; readonly probabilities: Readonly<Record<string, number>> | null; readonly citations: readonly EvidenceQuoteCitation[] }
+  | { readonly kind: 'proposed_datetime'; readonly proposedIso: string | null; readonly hostValidatedMs: number | null; readonly citations: readonly EvidenceQuoteCitation[] }
 
 export interface TypedDecisionResult<QKey extends string = string> {
   readonly specId: string
@@ -732,18 +561,13 @@ export interface TypedDecisionResult<QKey extends string = string> {
   readonly latencyMs: number
 }
 
-/**
- * Strictly scoped materials allowed for `auto_undo` and `silent_auto` drafting & review (E2):
- * current session, matter/clue frame, About-You page, and facts already shared with this counterpart.
- */
 export interface ScopedAutoAuthorityFact {
   readonly factId: string
-  readonly scope: 'current_session' | 'matter_clue_frame' | 'about_owner' | 'shared_with_counterpart' | 'host_hard_fact'
+  readonly scope: 'current_session' | 'matter_clue_frame' | 'about_owner' | 'shared_with_counterpart' | 'agent_consolidated' | 'host_hard_fact'
   readonly content: string
   readonly revision: string
 }
 
-/** Pure code facts (zero semantic phrase tables — §8). */
 export interface OutboundHardFacts {
   readonly priorSentCountToCounterpart: number
   readonly audienceSize: number
@@ -769,7 +593,6 @@ export interface IndependentReviewRequest {
   readonly matterId?: string
   readonly actionKind: string
   readonly candidateDraftText: string
-  /** Out-of-band invariant (D4): reviewer execution MUST NOT share context/thread with `drafterContextId`. */
   readonly drafterContextId: string
   readonly hardFacts: OutboundHardFacts
   readonly scopedFacts: readonly ScopedAutoAuthorityFact[]
@@ -780,10 +603,8 @@ export interface IndependentReviewRequest {
 export interface IndependentReviewVerdict {
   readonly reviewId: string
   readonly approved: boolean
-  /** Any redline or missing rule/fact citation forces `effectiveLevel: 'ask'` (D4). */
   readonly effectiveLevel: 'auto_undo' | 'silent_auto' | 'ask'
   readonly redlines: readonly AutoReviewRedline[]
-  /** Must contain >= 1 valid ID from `ownerRules` or `scopedFacts` when `approved === true`. */
   readonly citedRuleIds: readonly string[]
   readonly citedFactIds: readonly string[]
   readonly citations: readonly EvidenceQuoteCitation[]
@@ -800,7 +621,6 @@ export interface IndependentReviewerPort {
 export interface RubricEvalBenchmarkSummary {
   readonly suiteId: string
   readonly rubricVersion: string
-  /** Strict 5x consistency gate (D3): a case passes only if all 5 runs pass (`5/5`). */
   readonly runsPerCase: 5
   readonly totalCases: number
   readonly fiveOfFivePassedCases: number
@@ -825,11 +645,6 @@ export type ChiefToolCategory =
   | 'author_source'
   | 'app_action'
 
-/**
- * Decouples delegation power from direct filesystem mutation (A1, G4):
- * Chief runs with `workspacePermission: 'read_only'` while `canDelegate: true` lets it spawn
- * writable assistants confined to isolated git worktrees (`'worktree_rw'`).
- */
 export interface DecoupledAgentAuthority {
   readonly workspacePermission: WorkspacePermission
   readonly canDelegate: boolean
@@ -847,11 +662,6 @@ export interface ChiefSurfaceFocus {
   readonly stateSummary?: string
 }
 
-/**
- * Fixed 4+1 per-turn context envelope (A3):
- * (1) About You, (2) Counterpart page, (3) Matters & Clue frames, (4) Recent messages,
- * plus (5) Currently selected session/app focus for Chief.
- */
 export interface FixedTurnContextEnvelope {
   readonly aboutOwnerMarkdown: string
   readonly counterpartMarkdown: string | null
@@ -897,53 +707,18 @@ export interface ChiefToolsetContract {
     readonly toolName: string
     readonly arguments: Readonly<Record<string, unknown>>
     readonly signal?: AbortSignal
-  }): Promise<{
-    readonly ok: boolean
-    readonly result?: unknown
-    /** Host-verified evidence refs required before Chief may claim a task is complete (§5, A4). */
-    readonly verifiedEvidenceRefs: readonly string[]
-    readonly error?: string
-  }>
+  }): Promise<{ readonly ok: boolean; readonly result?: unknown; readonly verifiedEvidenceRefs: readonly string[]; readonly error?: string }>
 }
 
-/**
- * Dual-native execution lanes:
- * - `warm_acp_cli`: persistent warm ACP process for Claude Code, Codex, Antigravity, Pi (full native tools + Core MCP).
- * - `fast_cached_wire_rpc`: low-latency prefix-cached wire/RPC transport for lightweight structured rubric calls.
- */
 export type DualNativeExecutionLane = 'warm_acp_cli' | 'fast_cached_wire_rpc'
-
-export type WarmSessionRole =
-  | 'chief'
-  | 'inbox_worker'
-  | 'independent_reviewer'
-  | 'delegated_assistant'
-  | 'app_sdk_agent'
+export type WarmSessionRole = 'chief' | 'inbox_worker' | 'independent_reviewer' | 'delegated_assistant' | 'app_sdk_agent'
 
 export type WarmAgentStreamEvent =
   | { readonly type: 'heartbeat'; readonly warmSessionId: string; readonly elapsedMs: number }
   | { readonly type: 'text_delta' | 'reasoning_delta'; readonly warmSessionId: string; readonly delta: string }
-  | {
-      readonly type: 'tool_start'
-      readonly warmSessionId: string
-      readonly callId: string
-      readonly toolName: string
-      readonly inputPreview: string
-    }
-  | {
-      readonly type: 'tool_end'
-      readonly warmSessionId: string
-      readonly callId: string
-      readonly toolName: string
-      readonly ok: boolean
-      readonly durationMs: number
-    }
-  | {
-      readonly type: 'self_check_retry'
-      readonly warmSessionId: string
-      readonly attempt: number
-      readonly missingEvidenceReason: string
-    }
+  | { readonly type: 'tool_start'; readonly warmSessionId: string; readonly callId: string; readonly toolName: string; readonly inputPreview: string }
+  | { readonly type: 'tool_end'; readonly warmSessionId: string; readonly callId: string; readonly toolName: string; readonly ok: boolean; readonly durationMs: number }
+  | { readonly type: 'self_check_retry'; readonly warmSessionId: string; readonly attempt: number; readonly missingEvidenceReason: string }
 
 export interface WarmAgentSessionDescriptor {
   readonly warmSessionId: string
@@ -964,16 +739,9 @@ export interface WarmAgentTurnResult {
   readonly warmSessionId: string
   readonly text: string
   readonly stopReason: 'completed' | 'aborted' | 'timeout' | 'budget_exceeded' | 'error'
-  /** Failed turns never discard or rotate the conversation thread (A2). */
   readonly threadPreserved: true
   readonly verifiedEvidenceRefs: readonly string[]
-  readonly usage: {
-    readonly inputTokens: number
-    readonly cachedInputTokens: number
-    readonly outputTokens: number
-    readonly totalTokens: number
-    readonly estimatedCostUsd?: number
-  }
+  readonly usage: { readonly inputTokens: number; readonly cachedInputTokens: number; readonly outputTokens: number; readonly totalTokens: number; readonly estimatedCostUsd?: number }
   readonly latencyToFirstTokenMs?: number
   readonly errorMessage?: string
 }
@@ -1002,7 +770,6 @@ export interface WarmAgentSessionPort {
     readonly owner: string
     readonly spec: TypedDecisionSpec<QKey>
     readonly trustDomain?: TrustDomain
-    /** True for `IndependentReviewerPort`: guarantees a clean stateless/unshared context. */
     readonly isolatedCleanContext?: boolean
     readonly timeoutMs?: number
   }): Promise<TypedDecisionResult<QKey>>
@@ -1014,41 +781,30 @@ export interface WarmAgentSessionPort {
 // 6. Directory Apps (`supamec.app.v2`) & Per-App Process Host RPC (H1–H10, H12)
 // ============================================================================
 
-export type AppChiefToolName<
-  AppId extends string = string,
-  ActionId extends string = string,
-> = `app.${AppId}.${ActionId}`
+export type AppChiefToolName<AppId extends string = string, ActionId extends string = string> =
+  | `app.${AppId}.${ActionId}`
+  | `app_${AppId}_${ActionId}`
 
 export interface AppTabManifest {
   readonly id: string
   readonly title: string
-  /** Relative HTML/module entry inside the app directory; renders full-bleed on the right pane without a chat box (Q107). */
   readonly entryPath: string
   readonly icon?: string
   readonly default?: boolean
 }
 
-/**
- * Default-deny capability manifest (H7): any access outside the app's own sandbox must be declared
- * and approved by digest snapshot (or hot-reloaded without re-prompting for owner-authored apps
- * only when permissions do not grow — Q111).
- */
 export interface AppPermissionManifest {
   readonly egressDomains: readonly string[]
   readonly sourceIdsReadOnly: readonly string[]
   readonly accountBindings: readonly string[]
   readonly scopedFilesystemPaths: readonly string[]
-  readonly agent: {
-    readonly enabled: boolean
-    readonly maxTokensPerHour?: number
-    readonly maxCostUsdPerDay?: number
-  }
+  readonly agent: { readonly enabled: boolean; readonly maxTokensPerHour?: number; readonly maxCostUsdPerDay?: number }
   readonly notifications: boolean
 }
 
 export interface AppMonetaryGuard {
+  readonly risk: 'normal' | 'money' | 'paper_trade'
   readonly involvesMoney: boolean
-  /** Trading defaults to `'paper_simulation'`; real money/orders ALWAYS ask every time with per-app caps (Q110, H8). */
   readonly tradingMode: 'none' | 'paper_simulation' | 'live_ask_every_time'
   readonly currency?: string
   readonly maxAmountPerAction?: number
@@ -1063,7 +819,6 @@ export interface AppActionManifest {
   readonly defaultAutonomy: AutonomyLevel
   readonly monetary: AppMonetaryGuard
   readonly inputJsonSchema: Readonly<Record<string, unknown>>
-  /** Exposes action to Chief as `app.<appId>.<actionId>` (H6). */
   readonly exposeToChief: boolean
 }
 
@@ -1081,27 +836,16 @@ export interface DirectoryAppManifest {
   readonly author: string
   readonly description: string
   readonly provenance: 'owner_authored' | 'signed_package' | 'builtin_sample'
-  /** Directory project executes directly via platform Web/Node APIs + SupaMec SDK without `npm install`. */
   readonly zeroNpmInstall: true
   readonly tabs: readonly AppTabManifest[]
-  /** Optional backend worker run inside an isolated per-app child process (H2, Q114). */
   readonly workerEntryPath?: string
   readonly sources: readonly AppSourceManifest[]
   readonly actions: readonly AppActionManifest[]
   readonly permissions: AppPermissionManifest
-  readonly packageSignature?: {
-    readonly snapshotSha256: string
-    readonly signatureBase64?: string
-    readonly publicKeyId?: string
-  }
+  readonly packageSignature?: { readonly snapshotSha256: string; readonly signatureBase64?: string; readonly publicKeyId?: string }
 }
 
-export type AppProcessState =
-  | 'idle_stopped'
-  | 'spawning'
-  | 'running'
-  | 'crash_backoff'
-  | 'disabled_repeated_crash'
+export type AppProcessState = 'idle_stopped' | 'spawning' | 'running' | 'crash_backoff' | 'disabled_repeated_crash'
 
 export interface AppPublishAuditReport {
   readonly passed: boolean
@@ -1112,49 +856,19 @@ export interface AppPublishAuditReport {
 
 export interface AppDataSseFrame {
   readonly appId: string
-  readonly channel: string
+  readonly topic: string
   readonly seq: number
   readonly payload: unknown
   readonly pushedAtMs: number
 }
 
 export type AppChildIpcMessage =
-  | { readonly type: 'data.subscribe'; readonly requestId: string; readonly channel: string; readonly params?: unknown }
-  | {
-      readonly type: 'data.push'
-      readonly channel: string
-      readonly payload: unknown
-      readonly emitToCoreInbox?: { readonly eventName: string; readonly summary: string; readonly status?: SourceItemLifecycleStatus }
-    }
-  | {
-      readonly type: 'storage.op'
-      readonly requestId: string
-      readonly op: 'get' | 'set' | 'delete' | 'list'
-      readonly key?: string
-      readonly prefix?: string
-      readonly value?: unknown
-    }
-  | {
-      readonly type: 'actions.invoke'
-      readonly requestId: string
-      readonly actionId: string
-      readonly caller: 'ui' | 'worker' | 'chief'
-      readonly args: Readonly<Record<string, unknown>>
-      readonly structuredAmount?: { readonly currency: string; readonly amount: number }
-    }
-  | {
-      readonly type: 'agent.invoke'
-      readonly requestId: string
-      readonly mode: 'prompt' | 'rubric'
-      readonly prompt?: string
-      readonly rubric?: TypedDecisionSpec
-    }
-  | {
-      readonly type: 'permissions.request'
-      readonly requestId: string
-      readonly requested: Partial<AppPermissionManifest>
-      readonly reason: string
-    }
+  | { readonly type: 'data.subscribe'; readonly requestId: string; readonly topic: string; readonly params?: unknown }
+  | { readonly type: 'data.push'; readonly topic: string; readonly payload: unknown; readonly emitToCoreInbox?: { readonly eventName: string; readonly summary: string; readonly status?: SourceItemLifecycleStatus } }
+  | { readonly type: 'storage.op'; readonly requestId: string; readonly op: 'get' | 'set' | 'delete' | 'list'; readonly key?: string; readonly prefix?: string; readonly value?: unknown }
+  | { readonly type: 'actions.invoke'; readonly requestId: string; readonly actionId: string; readonly caller: 'ui' | 'worker' | 'chief'; readonly args: Readonly<Record<string, unknown>>; readonly structuredAmount?: { readonly currency: string; readonly amount: number } }
+  | { readonly type: 'agent.invoke'; readonly requestId: string; readonly mode: 'ask' | 'decide'; readonly prompt?: string; readonly rubric?: TypedDecisionSpec }
+  | { readonly type: 'permissions.request'; readonly requestId: string; readonly requested: Partial<AppPermissionManifest>; readonly reason: string }
 
 export interface AppHostRpcContract {
   registerOrReloadDirectoryApp(input: {
@@ -1163,36 +877,11 @@ export interface AppHostRpcContract {
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
     readonly nowMs: number
-  }): Promise<{
-    readonly appId: string
-    readonly activeSnapshotSha256: string
-    readonly permissionApprovalRequired: boolean
-    readonly hotReloadApplied: boolean
-    readonly audit: AppPublishAuditReport
-  }>
-  wakeAppProcess(
-    appId: string,
-    trigger: 'open_ui' | 'source_poll_due' | 'inbox_event' | 'chief_tool_call',
-  ): Promise<{ readonly state: AppProcessState; readonly pid: number | null }>
+  }): Promise<{ readonly appId: string; readonly activeSnapshotSha256: string; readonly permissionApprovalRequired: boolean; readonly hotReloadApplied: boolean; readonly audit: AppPublishAuditReport }>
+  wakeAppProcess(appId: string, trigger: 'open_ui' | 'source_poll_due' | 'inbox_event' | 'chief_tool_call'): Promise<{ readonly state: AppProcessState; readonly pid: number | null }>
   stopIdleAppProcess(appId: string): Promise<void>
-  /** `data.subscribe`: server-sent events push stream from per-app worker/sources to right-pane surface (H3). */
-  subscribeDataStream(input: {
-    readonly owner: string
-    readonly appId: string
-    readonly channel: string
-    readonly params?: Readonly<Record<string, unknown>>
-    readonly onFrame: (frame: AppDataSseFrame) => void
-    readonly signal?: AbortSignal
-  }): Promise<void>
-  storage(input: {
-    readonly owner: string
-    readonly appId: string
-    readonly op: 'get' | 'set' | 'delete' | 'list'
-    readonly key?: string
-    readonly prefix?: string
-    readonly value?: unknown
-  }): Promise<unknown>
-  /** Routes every app action through Core's unified policy & outbound gate; enforces money caps & paper-trading default (H8). */
+  subscribeDataStream(input: { readonly owner: string; readonly appId: string; readonly topic: string; readonly params?: Readonly<Record<string, unknown>>; readonly onFrame: (frame: AppDataSseFrame) => void; readonly signal?: AbortSignal }): Promise<void>
+  storage(input: { readonly owner: string; readonly appId: string; readonly op: 'get' | 'set' | 'delete' | 'list'; readonly key?: string; readonly prefix?: string; readonly value?: unknown }): Promise<unknown>
   invokeGatedAction(input: {
     readonly owner: string
     readonly appId: string
@@ -1200,33 +889,9 @@ export interface AppHostRpcContract {
     readonly caller: 'app_ui' | 'chief' | 'app_worker'
     readonly args: Readonly<Record<string, unknown>>
     readonly structuredAmount?: { readonly currency: string; readonly amount: number }
-  }): Promise<{
-    readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied'
-    readonly simulatedPaperExecution: boolean
-    readonly outboundIntentId?: string
-    readonly data?: unknown
-    readonly reason?: string
-  }>
-  invokeScopedAgent(input: {
-    readonly owner: string
-    readonly appId: string
-    readonly prompt?: string
-    readonly rubricSpec?: TypedDecisionSpec
-  }): Promise<{
-    readonly text?: string
-    readonly decision?: TypedDecisionResult
-    readonly consumedTokens: number
-  }>
-  requestPermissions(input: {
-    readonly owner: string
-    readonly appId: string
-    readonly requested: Partial<AppPermissionManifest>
-    readonly reason: string
-  }): Promise<{
-    readonly granted: boolean
-    readonly effectivePermissions: AppPermissionManifest
-  }>
-  /** Exposes installed apps' `exposeToChief: true` actions as `app.<id>.<action>` tools for Chief (H6). */
+  }): Promise<{ readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied'; readonly simulatedPaperExecution: boolean; readonly outboundIntentId?: string; readonly data?: unknown; readonly reason?: string }>
+  invokeScopedAgent(input: { readonly owner: string; readonly appId: string; readonly prompt?: string; readonly rubricSpec?: TypedDecisionSpec }): Promise<{ readonly text?: string; readonly decision?: TypedDecisionResult; readonly consumedTokens: number }>
+  requestPermissions(input: { readonly owner: string; readonly appId: string; readonly requested: Partial<AppPermissionManifest>; readonly reason: string }): Promise<{ readonly granted: boolean; readonly effectivePermissions: AppPermissionManifest }>
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[]
 }
 
@@ -1258,20 +923,13 @@ export interface DecisionAuditEntry {
   readonly matterId?: string
   readonly inboxId?: string
   readonly outboundIntentId?: string
-  /** Links automatic sends/downgrades to `IndependentReviewVerdict.reviewId` (D4). */
   readonly reviewId?: string
   readonly sessionAutonomyLevel?: AutonomyLevel
   readonly rubricSpecId?: string
   readonly rubricVersion?: string
   readonly citedRuleOrFactIds?: readonly string[]
-  readonly editDetail?: {
-    readonly editDistanceRatio: number
-    readonly autoDowngraded: boolean
-  }
-  readonly shadowDraftDetail?: {
-    readonly similarityScore: number
-    readonly matchedOwnerSend: boolean
-  }
+  readonly editDetail?: { readonly editDistanceRatio: number; readonly autoDowngraded: boolean }
+  readonly shadowDraftDetail?: { readonly similarityScore: number; readonly matchedOwnerSend: boolean }
   readonly handledByOwnerBeforeAgent?: boolean
   readonly tokensUsed?: number
   readonly costUsd?: number
@@ -1311,21 +969,7 @@ export interface DecisionWeeklyReport {
 
 export interface DecisionLogPort {
   append(entry: Omit<DecisionAuditEntry, 'auditId'> & { readonly auditId?: string }): DecisionAuditEntry
-  list(
-    owner: string,
-    filter?: {
-      readonly sinceMs?: number
-      readonly untilMs?: number
-      readonly kinds?: readonly DecisionAuditKind[]
-      readonly sessionId?: string
-      readonly matterId?: string
-      readonly limit?: number
-    },
-  ): readonly DecisionAuditEntry[]
+  list(owner: string, filter?: { readonly sinceMs?: number; readonly untilMs?: number; readonly kinds?: readonly DecisionAuditKind[]; readonly sessionId?: string; readonly matterId?: string; readonly limit?: number }): readonly DecisionAuditEntry[]
   buildWeeklyReport(owner: string, periodStartMs: number, periodEndMs: number): DecisionWeeklyReport
-  /**
-   * Evaluates shadow-draft agreement for one-click level-up suggestions, and applies immediate
-   * one-level step-down on `undo` or heavy `edit` (E4).
-   */
   evaluateSessionCalibration(owner: string, sessionId: string, nowMs: number): SessionAutonomyCalibration | null
 }
