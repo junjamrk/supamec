@@ -12,6 +12,7 @@ import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { CardRouter } from '../derive/card-router.ts'
 import { participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
 import type { DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
+import { conversationDocuments } from '../knowledge/conversation-documents.ts'
 import { conversationStyle } from '../knowledge/conversation-style.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { ownerIdentity } from '../knowledge/owner-profile.ts'
@@ -174,6 +175,8 @@ export function wireProactivitySubsystems(params: {
     pageSlug: (owner, handle) => memoryRouter.people.scanQuery(owner, handle.participantRef, handle.accountId)[0]?.pageSlug,
     refresh: () => memoryRouter.people.project(),
     findByName: (owner, name) => memoryRouter.people.scanQuery(owner, name).map(person => person.pageSlug),
+    documents: (owner, sessionId, message) => owner === ownerForKnowledge
+      ? conversationDocuments(dualBrain.workAdapter.getDatabase(), owner, sessionId, message) : [],
     identity: owner => owner === ownerForKnowledge ? ownerIdentity(dualBrain.memfs, owner) : '',
     style: (owner, conversation) => owner === ownerForKnowledge ? conversationStyle(store, dualBrain, owner, conversation) : '',
   }

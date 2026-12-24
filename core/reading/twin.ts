@@ -11,6 +11,7 @@ import { ReadingWork, type WorkItem } from './work.ts'
 import type { ChatItem, ChatLine, ChatScope } from '../derive/chat-intake-types.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { Ref } from '../domain.ts'
+import type { ConversationDocument } from '../knowledge/conversation-documents.ts'
 import { PERSON_NOTE } from '../knowledge/about-you.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
 import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
@@ -170,6 +171,8 @@ export function twinPages(store: Store, scope: ChatScope, author: Ref, at: numbe
 export type TwinContext = Omit<ReturnType<typeof twinPages>, 'claimRevisions'> & {
   recent: Pick<ChatLine, 'at' | 'text' | 'own'>[]
   cards: { title: string; state: string; dueAt?: string; current: boolean }[]
+  /** Passages from files attached to this conversation. */
+  documents?: ConversationDocument[]
 }
 
 type Sources = {

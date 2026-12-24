@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildChiefFixedTurnContextEnvelope } from '../knowledge/fixed-context-data.ts'
+import { indexDocument } from '../knowledge/scoped-documents.ts'
 import { bootBrain, type ReaderCall } from './brain-daemon-fixture.ts'
 import { repository, ScriptedAgent } from './scripted-agent.ts'
 
@@ -254,5 +255,28 @@ describe('an agent Chief', () => {
     assert.match((await call('tools/call', { name: 'read_skill', arguments: { name: 'multi-source-research' } }, session)).text, /multi-source-research/u)
     agent.finish(turn.sessionId, 'Here are three options.')
     await asked
+  })
+})
+
+describe('documents attached to a conversation', () => {
+  it('reach drafts in that conversation, as the passage that answers the message', async (t) => {
+    const brain = await bootBrain(t, learner(() => undefined))
+    brain.connectReader()
+    await brain.connectConversation()
+    const draft = async (text: string) => {
+      brain.conversation.say('peer', text)
+      const found = () => brain.calls.findLast(c => c.purpose === 'reply_draft' && c.evidence.includes(text))
+      await brain.eventually(() => Boolean(found()), 'the draft')
+      return JSON.parse(found()!.evidence).twin.documents as Array<{ title: string, text: string }> | undefined
+    }
+    assert.equal(await draft('Hello?'), undefined)
+    const session = brain.store.rawDb.prepare('SELECT session FROM reading_items LIMIT 1').get()!.session as string
+    const attach = (target: string, title: string, chunks: string[]) => indexDocument(brain.daemon.dualBrain()!.workAdapter, brain.owner, { kind: 'session', sessionId: target }, {
+      path: `${title}.md`, title, chunks: chunks.map((text, i) => ({ text, startLine: i * 10 + 1, endLine: i * 10 + 9 })),
+    })
+    attach(session, 'Offer', ['Introduction and contact details.', 'The warranty lasts thirty months from delivery.'])
+    attach('work:person:someone-else', 'Other offer', ['The warranty lasts two months.'])
+    const documents = await draft('How long is the warranty?')
+    assert.deepEqual(documents!.map(d => d.text), ['The warranty lasts thirty months from delivery.'])
   })
 })
