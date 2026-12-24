@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { McpShapeTool } from '../chief/tools.ts'
 import type {
+  AppActionManifest,
   ChiefMcpToolSpec,
   InboxEnqueueInput,
   InboxPort,
@@ -11,6 +12,8 @@ import type { UnifiedToolPlane } from '../tools/registry.ts'
 import type { AppActionGate } from './app-action-gate.ts'
 import type { AppInboxEmission } from './app-process-host.ts'
 import type { AppHostStorage } from './app-storage.ts'
+import { jsonSchemaToZod } from '../mcp/client-hub/security-and-schema.ts'
+import { classifyAction } from './app-action-policy.ts'
 import { canonicalAppToolName } from './directory-app-manifest.ts'
 
 interface OwnerToolDispatchEntry {
@@ -35,6 +38,11 @@ function ownerTagSegment(owner: string): string {
   return createHash('sha256').update(owner).digest('hex').slice(0, 12)
 }
 
+/** The arguments the app declared, so the chief knows what to pass. A schema nobody can read leaves them open. */
+function argumentSchema(action: AppActionManifest): z.ZodType {
+  try { return jsonSchemaToZod(action.inputJsonSchema) } catch { return z.record(z.unknown()) }
+}
+
 export interface AppChiefInboxRecord {
   readonly eventId: string
   readonly owner: string
@@ -55,6 +63,8 @@ export interface AppChiefBridgeDeps {
   readonly toolPlane?: UnifiedToolPlane
   readonly inboxPort?: InboxPort
   readonly perceptionBridge?: PerceptionBridge
+  /** An event the app declared as an alert, once per occurrence. */
+  readonly onAlert?: (emission: AppInboxEmission) => void
   readonly onError?: (context: string, error: unknown) => void
   readonly nowMs?: () => number
 }
@@ -147,6 +157,7 @@ export class AppChiefBridge {
   /** Receives an app worker state-change emission and writes it into the Unified Inbox (B1 / H6). */
   handleWorkerEmission(emission: AppInboxEmission): AppChiefInboxRecord {
     const eventId = randomUUID()
+    const alert = this.deps.storage.getInstall(emission.owner, emission.appId)?.manifest.alerts?.some((a) => a.eventName === emission.eventName)
     const nowMs = emission.timestampMs || this.now()
     const inboxInput: InboxEnqueueInput = {
       owner: emission.owner,
@@ -170,6 +181,7 @@ export class AppChiefBridge {
         ...(emission.status ? { status: emission.status } : {}),
         ...(emission.ref ? { ref: emission.ref } : {}),
         ...(emission.stateDelta ? { stateDelta: emission.stateDelta } : {}),
+        ...(alert ? { alert: true as const } : {}),
       },
     }
 
@@ -180,6 +192,8 @@ export class AppChiefBridge {
       inboxId = enqueued.entry.inboxId
       deduplicated = enqueued.deduplicated
     }
+
+    if (alert && !deduplicated) this.deps.onAlert?.(emission)
 
     // M8: Suppress duplicate PerceptionBridge fan-out when Unified Inbox already deduplicated this emission!
     if (this.deps.perceptionBridge && !deduplicated) {
@@ -254,10 +268,11 @@ export class AppChiefBridge {
       }
       seenToolNames.add(toolName)
 
-      const isMoney = action.monetary.risk === 'money' || action.monetary.involvesMoney || action.monetary.tradingMode === 'live_ask_every_time'
+      const tier = classifyAction(install, action)
       const readOnly = action.kind === 'read'
       const category: 'read' | 'local_write' | 'external_write' = readOnly ? 'read' : action.kind === 'local_state' ? 'local_write' : 'external_write'
-      const defaultPolicy: 'always_allow' | 'require_approval' = isMoney || action.defaultAutonomy === 'ask' ? 'require_approval' : 'always_allow'
+      // The action gate behind the tool asks the owner. Asking for the tool as well would be two questions about one thing.
+      const defaultPolicy = 'always_allow' as const
 
       let ownersMap = dispatchMap.get(toolName)
       if (!ownersMap) {
@@ -302,9 +317,9 @@ export class AppChiefBridge {
         {
           name: toolName,
           description: `[App: ${install.manifest.name}] ${action.title} — ${action.description}${
-            isMoney ? ' (REQUIRES HUMAN CONFIRMATION; money limits enforced)' : ''
+            tier.money ? ' (moves money: the owner confirms each one, within its limit)' : tier.paper ? ' (paper trading, no real money)' : ''
           }`,
-          inputSchema: z.record(z.unknown()),
+          inputSchema: argumentSchema(action),
           readOnly: effectiveReadOnly,
           replay: effectiveReadOnly ? 'safe' : 'unsafe',
           source: ownerTag,

@@ -169,6 +169,12 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       owner: opts.owner, storage: this.storage, actionGate: this.actionGate,
       toolPlane: opts.toolPlane, inboxPort: opts.inboxPort,
       perceptionBridge: opts.perceptionBridge, onError: reportError, nowMs: this.nowMs,
+      onAlert: ({ appId, summary, timestampMs }) => {
+        const install = this.storage.getInstall(this.owner, appId)
+        if (install?.approvedPermissions.notifications) {
+          this.notify({ owner: this.owner, appId, kind: 'app_notify', title: install.manifest.name, body: summary.slice(0, 512), timestampMs })
+        }
+      },
     })
 
     this.hotReloader = new AppHotReloader({

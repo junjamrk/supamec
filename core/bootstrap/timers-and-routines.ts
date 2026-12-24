@@ -276,7 +276,11 @@ export function startEngineBackgroundTimers(params: {
         return { processedEntryIds: [], mergeToNextWindowIds: lease.entries.map(e => e.inboxId) }
       }
       refs.api.inboxEvents.changed(ownerForKnowledge)
-      return { processedEntryIds: lease.entries.map(e => e.inboxId) }
+      const waiting = lease.entries.filter(e => refs.readAppEvent?.(e).state === 'later').map(e => e.inboxId)
+      return {
+        processedEntryIds: lease.entries.map(e => e.inboxId).filter(id => !waiting.includes(id)),
+        ...(waiting.length > 0 && { mergeToNextWindowIds: waiting, nextWindowDelayMs: 5_000 }),
+      }
     },
     onTimerDue: async (entry: import('../contracts/plan-to-nine.ts').InboxBatchLease['entries'][number]) => {
       if (entry.payload.kind !== 'timer_due') return

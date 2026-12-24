@@ -216,6 +216,8 @@ export interface MutableBootRefs {
   } | undefined
   verifyBriefing: ((id: number) => ReturnType<PersonalAgent['checkDigest']>) | undefined
   chats: ChatWorker | undefined
+  /** Offers an `app_event` of the inbox to the chief. Ask again later while it answers `later`. */
+  readAppEvent?: (entry: import('../contracts/plan-to-nine.ts').InboxEntry) => import('./app-alerts.ts').AppEventOutcome
   documents: ProjectDocuments | undefined
   discovery: ReturnType<CardSource['scheduleDiscovery']> | undefined
   dualBrain: DualBrainKB | undefined

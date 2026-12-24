@@ -56,6 +56,8 @@ export type InboxPayload =
   | {
       readonly kind: 'app_event'; readonly appId: string; readonly eventName: string; readonly summary: string
       readonly status?: SourceItemLifecycleStatus; readonly ref?: string; readonly stateDelta?: Readonly<Record<string, unknown>>
+      /** The app declared this event as an alert, so the chief reads it now. Other events are only stored. */
+      readonly alert?: true
     }
 
 export interface InboxEntry {
@@ -490,6 +492,8 @@ export interface DirectoryAppManifest {
   readonly author: string; readonly description: string; readonly provenance: 'owner_authored' | 'signed_package' | 'builtin_sample'
   readonly zeroNpmInstall: true; readonly tabs: readonly AppTabManifest[]; readonly workerEntryPath?: string
   readonly sources: readonly AppSourceManifest[]; readonly actions: readonly AppActionManifest[]; readonly permissions: AppPermissionManifest
+  /** Events the chief is woken for, by the name the app reports them under. */
+  readonly alerts?: readonly { readonly eventName: string; readonly title: string; readonly description: string }[]
   readonly packageSignature?: { readonly snapshotSha256: string; readonly signatureBase64?: string; readonly publicKeyId?: string }
 }
 

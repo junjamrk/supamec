@@ -57,7 +57,9 @@ async function play(step, sessionId) {
 
 async function prompt({ sessionId, prompt: parts }) {
   const text = parts.map(part => part.text ?? '').join('')
-  const { rounds } = JSON.parse(/@@(\{.*?\})@@/su.exec(text)?.[1] ?? '{"rounds":[]}')
+  // Text an app wrote arrives as a JSON string, with its quotes escaped.
+  const script = /@@(\{.*?\})@@/su.exec(text)?.[1] ?? '{"rounds":[]}'
+  const { rounds } = JSON.parse(script.startsWith('{\\') ? JSON.parse(`"${script}"`) : script)
   const marks = join(process.env.TMPDIR, 'rounds')
   const round = existsSync(marks) ? readFileSync(marks, 'utf8').length : 0
   appendFileSync(marks, '.')

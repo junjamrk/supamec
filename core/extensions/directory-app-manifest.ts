@@ -309,6 +309,7 @@ export const directoryAppManifestSchema: z.ZodType<DirectoryAppManifest, z.ZodTy
   sources: z.array(appSourceManifestSchema).max(16).default([]),
   actions: z.array(appActionManifestSchema).max(32).default([]),
   permissions: appPermissionManifestSchema,
+  alerts: z.array(z.object({ eventName: identifierSchema, title: labelSchema, description: descriptionSchema }).strict()).max(16).optional(),
   packageSignature: packageSignatureSchema.optional(),
 }).strict().superRefine((m, ctx) => {
   const unique = (values: readonly string[]) => new Set(values).size === values.length
