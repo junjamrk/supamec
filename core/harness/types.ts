@@ -580,13 +580,16 @@ export interface RunWorkflowResult {
 export interface StallDetectionReport {
   checked: number
   blockedSessions: HarnessSession[]
+  /** Live sessions newly reported as silent. They keep running. */
+  quietSessions: HarnessSession[]
 }
 
 export interface SessionProgressTracker {
   lastProgressAt: number
   lastSignature: string
   noProgressPolls: number
-  exemptSince?: number
+  /** When the current silence began, once the owner has been told about it. */
+  quietSince?: number
 }
 
 export function isolatedGitEnv(): NodeJS.ProcessEnv {

@@ -1,13 +1,13 @@
 import { cancelMcpApprovals } from './acp-permissions.ts'
 import {
   cancelQueuedSessionLaunch,
-  detectSmartSessionStalls,
   enqueueSessionForConcurrency,
   isHarnessRunPaused,
   isSessionQueued,
   saveRunControlPatch,
   tryAcquireConcurrencySlot,
 } from '../run-cockpit.ts'
+import { detectSessionStalls } from '../stall-detection.ts'
 import { shouldAutoRetryAssistantTurn } from '../task-completion.ts'
 import { tighterLimit } from '../turn-limits.ts'
 import { grantedSkills } from '../skill-access.ts'
@@ -760,23 +760,10 @@ export class SessionRunner {
     runId: string,
     opts: { stallThresholdMs?: number; maxNoProgressPolls?: number } = {},
   ): StallDetectionReport {
-    return detectSmartSessionStalls({
+    return detectSessionStalls({
       core: this.core,
       mailbox: this.mailbox,
       revokeEgressTokens: (f) => this.revokeEgressTokens(f),
-      abortStalledSession: (s, reason) => {
-        this.interruptedExternalSessions.add(s.sessionId)
-        this.abortSessionTurnSignal(s.sessionId, reason)
-        const loop = this.core.loops.get(s.sessionId)
-        loop?.clearPendingSteer()
-        loop?.abort()
-        const adapter = this.core.resolveRuntimeAdapter(s.runtimeId)
-        const handle = this.core.runtimeHandles.get(s.sessionId)
-        if (adapter && handle) void adapter.abort(handle, reason).catch(() => {})
-        const safePid = s.pid && s.pid !== process.pid ? s.pid : undefined
-        const safePgid = s.pgid && s.pgid !== process.pid ? s.pgid : undefined
-        if (safePid || safePgid) void this.core.terminateProcess(safePid, safePgid).catch(() => {})
-      },
       runId,
       opts,
     })

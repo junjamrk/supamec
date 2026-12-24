@@ -135,7 +135,7 @@ export class ChiefAgent {
       nonce: ctx.store.harness.contextNonce(sessionId), source: 'wakeup',
     }).wrapped].join('\n')
     const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
-    const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked')
+    const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked' || w.kind === 'child_quiet')
     const result = await this.ask({ question: prompt, sessionId, requestId: `wakeup_${batch}`, runId: durableSession.runId, limits: { maxTurns: 6 } }, { ...ctx, summarizingWakeup })
     const notify = ctx.onProactiveTurn ?? this.options.onProactiveTurn
     if (!result.deduplicated) notify?.({ sessionId, runId: result.runId ?? durableSession.runId, owner: ctx.owner, answer: result.answer, wakeups: wakeups.length })

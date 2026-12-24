@@ -180,7 +180,7 @@ describe('How far the owner\'s own Chief reaches', () => {
     assert.notEqual(fx.store.harness.getRun(fx.tree.runId)?.state, 'stopped')
   })
 
-  it('keeps the dispatch tools of a caller the stall check marked during a long tool call', async (t) => {
+  it('keeps the dispatch tools of a caller that stays silent during a long tool call', async (t) => {
     const fx = await fixture(t)
     const spawned = await fx.harness.spawn({
       runId: fx.harness.startRun({ owner, title: 'long call' }).run.runId, mode: 'single', agentSpecId: 'lead', source: 'owner_ui',
@@ -189,7 +189,7 @@ describe('How far the owner\'s own Chief reaches', () => {
     const lead = () => fx.store.harness.getSession(spawned.sessions[0]!.sessionId)!
     assert.equal(canDelegate({ store: fx.store, harness: fx.harness }, owner, lead()), true)
     fx.harness.detectStalls(lead().runId, { stallThresholdMs: 0 })
-    assert.equal(lead().state, 'blocked')
+    assert.equal(lead().state, 'running')
     assert.equal(canDelegate({ store: fx.store, harness: fx.harness }, owner, lead()), true, 'its turn is still alive')
   })
 

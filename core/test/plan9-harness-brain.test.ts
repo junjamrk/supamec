@@ -345,7 +345,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(attempts, 1)
       assert.equal(store.harness.getSession(w2.sessionId)!.state, 'blocked')
 
-      // 3. `#7`: Synthetic `heartbeat:*` does NOT reset `lastProgressAt` AND stalled session terminates live child & frees `hasLiveExec`!
+      // 3. `#7`: Synthetic `heartbeat:*` does NOT reset `lastProgressAt` and a session with no process frees `hasLiveExec`; a live silent process keeps running.
       const dummyChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' })
       dummyChild.unref()
       const liveBuild = store.harness.createSession({
@@ -367,9 +367,12 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(store.harness.getSession(deadOrphan.sessionId)!.state, 'blocked', 'heartbeat:* must not mask stalled session')
       assert.equal(store.harness.getSession(deadOrphan.sessionId)!.hasLiveExec, false, 'Stalled session must clear hasLiveExec slot')
       await clock.advanceBy(200_000)
-      engine.detectStalls(started.run.runId)
-      assert.equal(store.harness.getSession(liveBuild.sessionId)!.state, 'blocked')
-      try { dummyChild.kill('SIGKILL') } catch { /* already terminated by detectStalls */ }
+      assert.deepEqual(engine.detectStalls(started.run.runId).quietSessions.map(s => s.sessionId), [liveBuild.sessionId])
+      assert.equal(engine.detectStalls(started.run.runId).quietSessions.length, 0, 'one silence is reported once')
+      assert.equal(store.harness.getSession(liveBuild.sessionId)!.state, 'running')
+      assert.equal(dummyChild.exitCode ?? dummyChild.signalCode, null, 'a live silent build must not be killed')
+      dummyChild.kill('SIGKILL')
+      store.harness.updateSession(liveBuild.sessionId, { state: 'stopped', hasLiveExec: false, pid: null }, clock.now().getTime())
 
       writeFileSync(join(repoDir, 'inherit-verified.txt'), 'ok\n', 'utf8')
       const inheritReview = await reviewChildWork((engine as unknown as { core: import('../harness/types.ts').HarnessCoreState }).core, started.run.runId, [deadOrphan.sessionId])
