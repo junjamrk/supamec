@@ -21,10 +21,10 @@ export function readingSource(text: string, kind: 'dm' | 'group') {
     content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] },
   }
   const rows = [change]
-  /** The peer sends another message. The next poll picks it up. */
-  const deliver = (id: string, text: string, at: Date) => {
+  /** Another message, from the peer unless said otherwise. The next poll picks it up. */
+  const deliver = (id: string, text: string, at: Date, author: Ref = peer) => {
     const ref = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
-    rows.push({ ...change, id: ref, occurredAt: at.toISOString(), cursor: JSON.stringify([room, rows.length + 1, ref]),
+    rows.push({ ...change, id: ref, author, isSelf: author === me, occurredAt: at.toISOString(), cursor: JSON.stringify([room, rows.length + 1, ref]),
       content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] } })
     return ref
   }

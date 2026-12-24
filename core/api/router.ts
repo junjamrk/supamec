@@ -344,6 +344,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       return `http://127.0.0.1:${address.port}`
     },
     sessionAlert: sessionEvents.alert.bind(sessionEvents),
+    alertsListening: () => sessionEvents.listening,
     publish(event: ApiEvent) {
       if (event.type === 'session.alert') return
       sessionEvents.invalidate()

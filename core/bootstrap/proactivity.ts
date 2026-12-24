@@ -1,7 +1,7 @@
 import { wireAmbientReading } from './ambient-reading.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { isScopedPage } from '../knowledge/scope.ts'
-import { notifyReadOnlyRequest } from './session-alerts.ts'
+import { notifyReadOnlyRequest } from './alert-outbox.ts'
 import { stageReadingDraft } from '../reading/draft.ts'
 import { handleInbound } from '../sessions/inbound.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'

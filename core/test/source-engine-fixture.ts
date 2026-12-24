@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { Readable } from 'node:stream'
 import type { TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import type { SourceAdapter } from '../connectors/source-adapter.ts'
@@ -15,7 +16,15 @@ export const SOURCE_NOW = Date.parse('2026-12-05T04:00:00.000Z')
 type Item = { id: string; evidence?: unknown }
 
 /** The real engine with a source installed through the public API. Only the platform and the model are stand-ins. */
-export async function sourceEngine(t: TestContext, adapter: SourceAdapter, answers: Record<string, unknown> = {}) {
+export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts: {
+  /** What the reader concludes about a message, where it differs from "nothing to do". */
+  answers?: (id: string) => Record<string, unknown>
+  /** The reply a judged inbound message gets. Its sender is then waiting for the owner. */
+  reply?: string
+  alerts?: boolean
+} = {}) {
+  // The engine's own housekeeping runs on real intervals. Tests step them instead of sleeping.
+  t.mock.timers.enable({ apis: ['setInterval'] })
   const dir = mkdtempSync(join(tmpdir(), 'mec-source-engine-'))
   const clock = new VirtualClock(new Date(SOURCE_NOW).toISOString())
   const owner = 'owner_test', token = 'source-engine-token-1'
@@ -25,10 +34,14 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, answe
     async generate<T>(req: ModelRequest<T>): Promise<T> {
       const items = (JSON.parse(req.context) as { items?: Item[] }).items ?? []
       asked.push({ sensitivity: req.sensitivity, stage: req.usageContext?.stage, ids: items.map(i => i.id) })
+      if (req.schemaName === 'inbound_draft') {
+        const [message] = (JSON.parse(req.context) as { messages: Array<{ eventId: string }> }).messages
+        return req.output.parse({ items: [], ambient: { engage: !!opts.reply, reason: 'direct', triggerEventId: message!.eventId, replyText: opts.reply ?? null, attention: 'needs' } })
+      }
       if (req.usageContext?.stage === 'deep') return req.output.parse({ summary: 's', quote: 'q', dueAt: null, replyText: null })
       return req.output.parse({ items: items.map(({ id }) => ({ id, answers: {
         needs_owner: false, worth_knowing: false, commitment: false, urgency: 'normal',
-        same_matter: 'none', answered: false, should_speak: false, ...answers,
+        same_matter: 'none', answered: false, should_speak: false, ...opts.answers?.(id),
       } })) })
     },
   }
@@ -41,7 +54,9 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, answe
     personalWorker: {
       owner,
       policy: { knowledgeEnabled: true, settings: () => ({ version: 'v2', privateEnabled: true }), canRead: () => true, readSource: async () => null },
-      proactivity: { initialSyncMode: 'backfill' },
+      proactivity: { initialSyncMode: 'backfill', ...(opts.alerts && { alertDelivery: 'native' as const }) },
+      ...(opts.alerts && { onProactiveDecision: () => {} }),
+      outbound: { connector: { async write() { return { state: 'unsupported' as const } }, async reconcile() { return { state: 'unknown' as const } } } as never, observeOnly: true },
       chatIntake: { model },
       chief: {
         defaultProject: 'P',
@@ -57,20 +72,55 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, answe
   })
   const url = await engine.start()
   const request = await loopbackClient(t)
-  const db = new DatabaseSync(dbPath, { readOnly: true })
-  t.after(async () => { db.close(); await engine.stop(); rmSync(dir, { recursive: true, force: true }) })
+  const db = new DatabaseSync(dbPath)
+  t.after(async () => { db.close(); await engine.stop(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await request(url + path, {
+      method, headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }),
+    })
+    return { status: response.status, body: await response.json().catch(() => null) as Record<string, unknown> | null }
+  }
+  let heartbeat: { locked: boolean } | undefined
+  const beat = async () => { if (heartbeat) await call('POST', '/api/presence', { ...heartbeat, idleSeconds: 0, canNotify: true, frontApp: 'Finder' }) }
   return {
     clock, db, owner, asked,
-    async call(method: string, path: string, body?: unknown) {
-      const response = await request(url + path, {
-        method, headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }),
-      })
-      return { status: response.status, body: await response.json().catch(() => null) as Record<string, unknown> | null }
+    call,
+    /** The owner allows asking in the installed source's only conversation. */
+    async askIn(kind: 'person' | 'group') {
+      const { sessions } = (await call('GET', '/api/sessions')).body as { sessions: Array<{ id: string; kind: string }> }
+      const { id } = sessions.find(row => row.kind === kind)!
+      await call('PATCH', '/api/sessions/' + encodeURIComponent(id), { level: 'ask' })
+      return id
     },
+    /** What an open Mac client receives, until the test ends. */
+    async listen() {
+      const alerts: Array<{ kind: string; sessionId?: string }> = []
+      const abort = new AbortController()
+      const stream = await request(url + '/api/events', { headers: { 'X-Mec-Token': token }, signal: abort.signal })
+      t.after(() => abort.abort())
+      void (async () => {
+        let text = ''
+        for await (const chunk of Readable.fromWeb(stream.body as never)) {
+          text += Buffer.from(chunk as Uint8Array).toString()
+          for (const frame of text.split('\n\n').slice(0, -1)) {
+            if (frame.includes('event: session.alert')) alerts.push(JSON.parse(frame.split('data: ')[1]!) as { kind: string })
+          }
+          text = text.slice(text.lastIndexOf('\n\n') + 2)
+        }
+      })().catch(() => {})
+      return alerts
+    },
+    /** The Mac client's heartbeat. It repeats as time passes, as the real one does. */
+    async presence(state: { locked: boolean }) { heartbeat = state; await beat() },
     /** Real timers and the reader's own promises both need a turn after the clock moves. */
     async settle(ms: number) {
-      await clock.advanceBy(ms)
-      for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve))
+      for (let left = ms; left > 0; left -= 20_000) {
+        const step = Math.min(left, 20_000)
+        await clock.advanceBy(step)
+        await beat()
+        t.mock.timers.tick(step)
+        for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve))
+      }
     },
   }
 }

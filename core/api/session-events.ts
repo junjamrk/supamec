@@ -113,15 +113,22 @@ export class SessionEvents {
     this.messages = messages
   }
 
-  alert(owner: string, data: Extract<ApiEvent, { type: 'session.alert' }>['data']): void {
-    if (owner && owner === this.owner) this.publish({ type: 'session.alert', data })
+  /** Whether an open client would receive an alert now. */
+  get listening(): boolean { return [...this.subscribers].some(res => !res.destroyed && !res.writableEnded) }
+
+  /** How many open clients were handed the alert. Zero means the owner has not been told. */
+  alert(owner: string, data: Extract<ApiEvent, { type: 'session.alert' }>['data']): number {
+    return owner && owner === this.owner ? this.publish({ type: 'session.alert', data }) : 0
   }
 
-  private publish(event: ApiEvent): void {
+  private publish(event: ApiEvent): number {
     const frame = sseFrame(event)
+    let delivered = 0
     for (const res of this.subscribers) {
       if (res.destroyed || res.writableEnded || !res.write(frame)) res.destroy()
+      else delivered++
     }
+    return delivered
   }
 
   async close(): Promise<void> {

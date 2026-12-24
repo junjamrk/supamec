@@ -43,10 +43,22 @@ export interface EnqueueOutboxInput {
   readonly kind: OutboxEntryKind
   readonly urgent?: boolean
   readonly coalesceKey?: string
+  /** What a second arrival with the same coalesceKey does to one still queued. Default: merge both payloads. */
+  readonly onQueued?: 'merge' | 'replace' | 'keep'
   readonly payload: Readonly<Record<string, unknown>>
   readonly scheduledForMs?: number
   readonly maxAttempts?: number
   readonly nowMs?: number
+}
+
+export interface DrainResult {
+  readonly ok: boolean
+  readonly retryable?: boolean
+  readonly error?: string
+  /** Nothing needed showing any more. It closes the entry without using up the owner's daily interruptions. */
+  readonly dropped?: boolean
+  /** The owner cannot be reached right now. Waiting is not a failed attempt, so it can last as long as it has to. */
+  readonly hold?: string
 }
 
 export interface OutboxSchedulerOptions {
@@ -146,6 +158,8 @@ export class OutboxScheduler {
   private readonly baseRetryBackoffMs: number
   private readonly maxRetryBackoffMs: number
   private readonly claimLeaseTtlMs: number
+  /** How long to wait before asking again whether the owner can be reached. */
+  private readonly reachableRecheckMs = 30_000
   private readonly lockedOverrides = new Map<string, boolean>()
   private readonly inFlightEntries = new Set<string>()
   private readonly isScreenLockedFn?: (owner: string) => boolean
@@ -224,10 +238,11 @@ export class OutboxScheduler {
         `).get(input.owner, input.recipientKey, input.coalesceKey) as Record<string, unknown> | undefined
         if (existing) {
           const prev = rowToItem(existing)
+          if (input.onQueued === 'keep') return { item: prev, coalesced: true }
           const mergedItems = Array.isArray(prev.payload.coalescedPayloads)
             ? [...(prev.payload.coalescedPayloads as unknown[]), input.payload]
             : [prev.payload, input.payload]
-          const mergedPayload: Record<string, unknown> = {
+          const mergedPayload: Readonly<Record<string, unknown>> = input.onQueued === 'replace' ? input.payload : {
             ...prev.payload,
             ...input.payload,
             coalescedCount: mergedItems.length,
@@ -312,7 +327,7 @@ export class OutboxScheduler {
 
   async drainReady(
     owner: string,
-    deliver: (item: OutboxScheduledItem) => Promise<{ ok: boolean; retryable?: boolean; error?: string }>,
+    deliver: (item: OutboxScheduledItem) => Promise<DrainResult>,
     nowMs?: number,
   ): Promise<OutboxDrainReport> {
     const startNow = nowMs ?? this.nowMs()
@@ -437,7 +452,7 @@ export class OutboxScheduler {
 
       const { item } = claimResult
       const nextAttempt = item.attempts + 1
-      let result: { ok: boolean; retryable?: boolean; error?: string }
+      let result: DrainResult
       // Renew active claim heartbeat while async delivery runs and guard in-process reclaim (#16).
       this.inFlightEntries.add(item.entryId)
       const heartbeatMs = Math.max(500, Math.floor(this.claimLeaseTtlMs / 3))
@@ -463,7 +478,21 @@ export class OutboxScheduler {
 
       const finishAt = this.nowMs()
       withStoreSavepoint(this.db, () => {
-        if (result?.ok === true) {
+        if (result.hold) {
+          const res = this.db.prepare(`
+            UPDATE outbox_schedule_queue
+            SET status = 'held_dnd', claim_token = NULL, claimed_at_ms = NULL,
+                scheduled_for_ms = ?, hold_reason = ?, updated_at_ms = ?
+            WHERE entry_id = ? AND claim_token = ? AND status = 'claiming'
+          `).run(finishAt + this.reachableRecheckMs, result.hold, finishAt, item.entryId, claimResult.claimToken)
+          if (Number(res.changes ?? 0) === 1) heldDnd.push(item.entryId)
+        } else if (result.ok && result.dropped) {
+          this.db.prepare(`
+            UPDATE outbox_schedule_queue
+            SET status = 'cancelled', claim_token = NULL, claimed_at_ms = NULL, hold_reason = NULL, updated_at_ms = ?
+            WHERE entry_id = ? AND claim_token = ? AND status = 'claiming'
+          `).run(finishAt, item.entryId, claimResult.claimToken)
+        } else if (result.ok) {
           const res = this.db.prepare(`
             UPDATE outbox_schedule_queue
             SET status = 'dispatched', claim_token = NULL, claimed_at_ms = NULL,

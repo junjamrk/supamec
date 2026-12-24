@@ -15,7 +15,8 @@ import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
-import { notifySessionAlerts } from './session-alerts.ts'
+import { drainAlerts, queueAlert } from './alert-outbox.ts'
+import { scanSessionAlerts } from './session-alerts.ts'
 import type {
   DelegationCoordinator,
   RoutineDelegationTriggerOptions,
@@ -369,119 +370,12 @@ export function startEngineBackgroundTimers(params: {
         })
         const nowMs = options.clock.now().getTime()
         try {
-          // B4 (#15): Route session alerts through OutboxScheduler so screen-lock, DND, throttle, and daily budget apply.
-          const proxiedRefs: MutableBootRefs = refs.api
-            ? {
-                ...refs,
-                api: new Proxy(refs.api, {
-                  get(target, prop, receiver) {
-                    if (prop === 'sessionAlert') {
-                      return (targetOwner: string, alert: { kind: 'waiting' | 'deadline'; id: string; at: number; sessionId?: string }) => {
-                        outboxScheduler.enqueue({
-                          owner: targetOwner,
-                          recipientKey: alert.sessionId ?? targetOwner,
-                          kind: 'alert',
-                          urgent: false,
-                          coalesceKey: `session_alert:${alert.id}`,
-                          payload: { __sessionAlert: true, alert },
-                          nowMs: options.clock.now().getTime(),
-                        })
-                      }
-                    }
-                    const value = Reflect.get(target, prop, receiver)
-                    return typeof value === 'function' ? value.bind(target) : value
-                  },
-                }),
-              }
-            : refs
-          await notifySessionAlerts({ ...params, refs: proxiedRefs }, lastCardScan, nowMs, escalations)
+          for (const candidate of scanSessionAlerts(params, lastCardScan, nowMs, escalations)) queueAlert(params, candidate, nowMs)
+          lastCardScan = nowMs
         } catch (error) {
           config?.onError?.(error)
         }
-        // B4: Drain pre-gate outbox queue with real OutboundGate & local delivery sink acknowledgement (#15).
-        await outboxScheduler.drainReady(ownerForKnowledge, async item => {
-          if (item.kind === 'outbound_intent') {
-            const outboundGate = getOutboundGate()
-            if (!outboundGate) {
-              return { ok: false, retryable: true, error: 'outbound_gate_unavailable' }
-            }
-            if (typeof item.payload.idempotencyKey === 'string' && item.payload.idempotencyKey.trim()) {
-              const execRes = await outboundGate.tryExecuteAutoUndo(ownerForKnowledge, item.payload.idempotencyKey.trim())
-              if (execRes.executed || execRes.intent.state === 'confirmed') {
-                return { ok: true }
-              }
-              return {
-                ok: false,
-                retryable: execRes.intent.state === 'draft' || execRes.remainingMs !== undefined,
-                error: execRes.reason ?? execRes.intent.state ?? 'outbound_not_dispatched',
-              }
-            }
-            if (item.payload.draftInput && typeof item.payload.draftInput === 'object') {
-              await outboundGate.createDraftAsync(item.payload.draftInput as Parameters<OutboundGate['createDraftAsync']>[0])
-              return { ok: true }
-            }
-            return { ok: false, retryable: false, error: 'invalid_outbound_intent_payload' }
-          }
-          if (item.payload.__sessionAlert === true && item.payload.alert && typeof item.payload.alert === 'object') {
-            if (!refs.api || typeof refs.api.sessionAlert !== 'function') {
-              return { ok: false, retryable: true, error: 'local_delivery_sink_unavailable' }
-            }
-            const alert = item.payload.alert as { kind: 'waiting' | 'deadline'; id: string; at: number; sessionId?: string }
-            const alertRes = refs.api.sessionAlert(ownerForKnowledge, alert) as unknown
-            // B4 (#14/#7): Require explicit confirmation (truthy boolean / { ok: true } / delivered > 0), never void/undefined!
-            let confirmed = alertRes === true
-              || (alertRes !== null && typeof alertRes === 'object'
-                && ((alertRes as { ok?: unknown }).ok === true || Number((alertRes as { delivered?: unknown }).delivered ?? 0) > 0))
-            if (!confirmed && config?.onProactiveDecision) {
-              const decRes = config.onProactiveDecision({
-                action: 'notify_now',
-                level: 2,
-                burstCount: 1,
-                mergedRefs: [item.deliveryIdempotencyKey],
-                reason: `outbox:session_alert:${alert.kind}`,
-              }, { kind: 'candidate', ref: item.deliveryIdempotencyKey, title: `Session ${alert.kind} alert`, tier: 'L1', alert: alert.kind }) as unknown
-              if (decRes !== false) confirmed = true
-            }
-            if (!confirmed) return { ok: false, retryable: true, error: 'session_alert_unconfirmed' }
-            refs.api.inboxEvents.changed(ownerForKnowledge)
-          } else {
-            // B4 (#14/#7): Check actual return values before marking dispatched!
-            let confirmed = false
-            if (config?.onProactiveDecision) {
-              const title = typeof item.payload.instructions === 'string' && item.payload.instructions.trim()
-                ? item.payload.instructions.trim().slice(0, 140)
-                : `Scheduled ${item.kind}`
-              const decRes = config.onProactiveDecision({
-                action: 'notify_now',
-                level: 2,
-                burstCount: 1,
-                mergedRefs: [item.deliveryIdempotencyKey],
-                reason: `outbox:${item.kind}`,
-              }, { kind: 'candidate', ref: item.deliveryIdempotencyKey, title, tier: 'L1' }) as unknown
-              if (decRes !== false) confirmed = true
-            }
-            if (refs.api) {
-              const pubRes = refs.api.publishCustom('outbox.scheduled_delivered', item) as unknown
-              if (pubRes === true || (pubRes !== null && typeof pubRes === 'object'
-                && ((pubRes as { ok?: unknown }).ok === true || Number((pubRes as { delivered?: unknown }).delivered ?? 0) > 0))) {
-                confirmed = true
-              }
-              refs.api.inboxEvents.changed(ownerForKnowledge)
-            }
-            if (!confirmed) {
-              return { ok: false, retryable: true, error: 'local_delivery_sink_unconfirmed' }
-            }
-          }
-          decisionLog.append({
-            owner: ownerForKnowledge,
-            kind: 'interrupt',
-            occurredAtMs: options.clock.now().getTime(),
-            sessionId: item.recipientKey,
-            note: `outbox:${item.kind}:${item.entryId}`,
-          })
-          return { ok: true }
-        }, nowMs).catch(err => config?.onError?.(err))
-        lastCardScan = nowMs
+        await drainAlerts(params, nowMs).catch(err => config?.onError?.(err))
         await checkins(tickNow, onTrigger)
         const ambientResults = await ambientEngagement.flushReadyRooms(ownerForKnowledge, { nowMs: tickNow })
         for (const ambientResult of ambientResults) {
