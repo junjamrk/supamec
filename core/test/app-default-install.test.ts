@@ -141,8 +141,15 @@ export async function onAction(id, args, sdk) {
 }
 `
 
+// The default quiet hours (22:30-08:30) hold notices at night, so a test on the real clock moves them twelve hours away.
+function awakeNow(): string {
+  const away = new Date(Date.now() + 12 * 3_600_000)
+  const at = (d: Date) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+  return at(away) + '-' + at(new Date(away.getTime() + 60_000))
+}
+
 test('an app that floods Core is stopped, keeps few topics, and its notice reaches the owner', async t => {
-  const core = await defaultInstall(t)
+  const core = await defaultInstall(t, state => writeFileSync(join(state, 'config.json'), JSON.stringify({ proactivity: { quietHours: awakeNow() } })))
   const events: string[] = []
   const stream = await fetch(core.url + '/api/events', { headers: { authorization: 'Bearer ' + readFileSync(join(core.state, 'api-token'), 'utf8').trim() }, signal: t.signal })
   void (async () => { for await (const chunk of stream.body as unknown as AsyncIterable<Uint8Array>) events.push(Buffer.from(chunk).toString()) })().catch(() => {})
