@@ -124,7 +124,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     throw new HarnessPolicyError(
       'budget_exceeded',
       'I4',
-      `Run '${run.runId}' reached hard budget ceiling ($${costs.actualCostUsd.toFixed(4)} / $${costs.budgetCeilingUsd.toFixed(4)})`,
+      `Run '${run.runId}' reached its budget of $${costs.budgetCeilingUsd} (reported cost: ${costs.actualCostUsd === null ? 'unknown' : `$${costs.actualCostUsd}`}, tokens without a price: ${costs.unpricedTokens})`,
     )
   }
 

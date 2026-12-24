@@ -1,5 +1,5 @@
 import { drainConcurrencyQueue, enqueueSessionForConcurrency } from './launch-queue.ts'
-import { computeRunCosts, getRunControlRecord, saveRunControlPatch, sessionEffectiveCostUsd } from './run-controls.ts'
+import { computeRunCosts, getRunControlRecord, reportedCostUsd, saveRunControlPatch, type RunCosts } from './run-controls.ts'
 import type { HarnessSession } from './schema.ts'
 import { HarnessPolicyError, type HarnessCoreState, type LaunchSessionInput } from './types.ts'
 
@@ -22,7 +22,8 @@ export interface RunCockpitHelperEntry {
   workspaceMode: string
   worktreePath: string | null
   usedTokens: number
-  costUsd: number
+  /** Null when the agent reported no price. */
+  costUsd: number | null
   summary: string | null
   queuedReason?: string
   blockedReason?: string | null
@@ -51,14 +52,7 @@ export interface RunCockpitView {
     review: number
     done: number
   }
-  cost: {
-    estimatedCostUsd: number
-    actualCostUsd: number
-    budgetCeilingUsd: number | null
-    budgetExceeded: boolean
-    budgetTokens: number
-    usedTokens: number
-  }
+  cost: RunCosts & { budgetTokens: number, usedTokens: number }
 }
 
 export async function pauseHarnessRun(params: {
@@ -167,12 +161,7 @@ export async function updateHarnessRunBudgetCeiling(params: {
   const cleanCeiling = budgetCeilingUsd !== null && Number.isFinite(budgetCeilingUsd) && budgetCeilingUsd > 0
     ? Number(budgetCeilingUsd)
     : null
-  const preCosts = computeRunCosts(core, run)
-  saveRunControlPatch(core, run, {
-    budgetCeilingUsd: cleanCeiling,
-    actualCostUsd: preCosts.actualCostUsd,
-    estimatedCostUsd: preCosts.estimatedCostUsd,
-  })
+  saveRunControlPatch(core, run, { budgetCeilingUsd: cleanCeiling })
   const postCosts = computeRunCosts(core, run)
   const now = core.nowMs()
   if (postCosts.budgetExceeded && cleanCeiling !== null) {
@@ -220,7 +209,7 @@ export async function enforceRunBudgetCeiling(params: {
   core.emitAndRecordEvent({
     runId,
     kind: 'run.budget_exceeded',
-    payload: { actualCostUsd: costs.actualCostUsd, budgetCeilingUsd: costs.budgetCeilingUsd },
+    payload: costs,
     nowMs: now,
     canonicalSse: { event: 'run.state', payload: { state: 'blocked', blockedReason: 'budget_exceeded' } },
   })
@@ -252,7 +241,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
     workspaceMode: s.workspaceMode,
     worktreePath: s.worktreePath ?? null,
     usedTokens: s.usedTokens,
-    costUsd: Number(sessionEffectiveCostUsd(s).toFixed(6)),
+    costUsd: reportedCostUsd(s),
     summary: s.summary ?? null,
     ...(queuedReason ? { queuedReason } : {}),
     ...(s.state === 'blocked' ? { blockedReason: s.blockedReason ?? null } : {}),
@@ -309,10 +298,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
     completedHelpers,
     tasks: taskCounts,
     cost: {
-      estimatedCostUsd: costs.estimatedCostUsd,
-      actualCostUsd: costs.actualCostUsd,
-      budgetCeilingUsd: costs.budgetCeilingUsd,
-      budgetExceeded: costs.budgetExceeded,
+      ...costs,
       budgetTokens: run.budgetTokens,
       usedTokens: run.usedTokens,
     },

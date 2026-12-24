@@ -287,7 +287,7 @@ export class LoopExecutionStage {
       const cockpit = turn.harness.getRunCockpit(turn.runId)
       if (cockpit.cost.budgetCeilingUsd !== null && cockpit.cost.budgetCeilingUsd > 0) {
         const selfCost = Number(persistedSess?.costUsd ?? 0)
-        const othersCost = Math.max(0, cockpit.cost.actualCostUsd - selfCost)
+        const othersCost = Math.max(0, (cockpit.cost.actualCostUsd ?? 0) - selfCost)
         chiefBudgetCostUsd = Math.max(0, cockpit.cost.budgetCeilingUsd - othersCost)
       }
     } catch { /* run may be ephemeral in unit mock */ }

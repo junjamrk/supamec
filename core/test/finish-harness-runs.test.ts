@@ -196,3 +196,39 @@ describe('a writable task completes on what the host can see', () => {
     assert.equal(idle.dependentStarted, false)
   })
 })
+
+describe('costs nobody reported stay unknown', () => {
+  it('shows unknown instead of a guess, and stops a dollar-limited run on tokens', async (t) => {
+    const { boot } = setup(t)
+    const { engine, agent, spawn, store } = boot(4)
+    const { run } = engine.startRun({ owner, title: 'no prices' })
+    const first = await spawn(run.runId, 'first job')
+    agent.finish(first.sessionId, 'done', undefined, 100_000)
+    await engine.waitForSessionIdle(first.sessionId)
+    const { cost, completedHelpers } = engine.getRunCockpit(run.runId)
+    assert.deepEqual([cost.actualCostUsd, cost.projectedCostUsd, cost.unpricedTokens], [null, null, 100_000])
+    assert.equal(completedHelpers[0]!.costUsd, null)
+
+    await engine.setRunBudgetCeiling(run.runId, 1)
+    assert.equal(engine.getRunCockpit(run.runId).cost.budgetExceeded, false)
+    const second = await spawn(run.runId, 'second job')
+    agent.finish(second.sessionId, 'done', undefined, 300_000)
+    await engine.waitForSessionIdle(second.sessionId)
+    assert.equal(engine.getRunCockpit(run.runId).cost.budgetExceeded, true)
+    assert.equal(store.harness.getRun(run.runId)!.state, 'blocked')
+    await assert.rejects(spawn(run.runId, 'third job'), /budget/u)
+  })
+
+  it('projects from what finished helpers reported', async (t) => {
+    const { boot } = setup(t)
+    const { engine, agent, spawn } = boot(4)
+    const { run } = engine.startRun({ owner, title: 'priced', rootSession: { runtimeId: 'internal', role: 'chief_coordinator', cwd: '/tmp', sandboxTier: 'seatbelt_ro' } })
+    const parentSessionId = engine.store.listSessions({ runId: run.runId })[0]!.sessionId
+    const first = await spawn(run.runId, 'first job', { parentSessionId })
+    await spawn(run.runId, 'second job', { parentSessionId })
+    agent.finish(first.sessionId, 'done', 0.5, 1_000)
+    await engine.waitForSessionIdle(first.sessionId)
+    const { cost } = engine.getRunCockpit(run.runId)
+    assert.deepEqual([cost.actualCostUsd, cost.projectedCostUsd, cost.unpricedTokens], [0.5, 1, 0])
+  })
+})

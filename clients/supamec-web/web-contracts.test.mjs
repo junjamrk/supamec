@@ -401,13 +401,14 @@ test('Declarative sources, MCP wizard validation, Cockpit receipts, Shadow Calib
         stage: 'verifying',
         activeHelpers: [{ sessionId: 's1' }],
         queuedHelpers: [{ sessionId: 's2' }, { sessionId: 's3' }],
-        cost: { actualCostUsd: 0.125, estimatedCostUsd: 0.45, budgetCeilingUsd: 2.5, usedTokens: 4200, budgetTokens: 50000 },
+        cost: { actualCostUsd: 0.125, projectedCostUsd: null, unpricedTokens: 4200, unpricedTokenLimit: 790875, budgetCeilingUsd: 2.5, usedTokens: 4200, budgetTokens: 50000 },
       }]]),
     },
   )
   assert(cockpitHtml.includes('data-cockpit-op="resume"'))
   assert(cockpitHtml.includes('$0.1250'))
   assert(cockpitHtml.includes('$2.50'))
+  assert(cockpitHtml.includes('790875'), 'a run without prices shows the token limit it stops at')
 
   let weeklyPath = ''
   await readWeeklyDecisionReport(async p => { weeklyPath = p; return { wakeCount: 3 } })

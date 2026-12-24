@@ -35,6 +35,11 @@ export class LaunchQueue {
     return this.waiting.get(sessionId)
   }
 
+  /** Queued for a slot, or waiting for an earlier task. */
+  isPending(sessionId: string): boolean {
+    return this.waiting.has(sessionId) || this.deferred.has(sessionId)
+  }
+
   put(item: QueuedSessionLaunch): void {
     this.waiting.set(item.sessionId, item)
     this.write('queued', item)
