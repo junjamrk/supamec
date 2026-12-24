@@ -540,8 +540,9 @@ public struct SessionMessage: Codable, Hashable, Sendable {
   public var reference: String?
   public var verificationBadge: String?
   public var slowSourceLabel: String?
+  public var appPreview: AppPreview?
 
-  public init(id: String, stream: String, author: String, name: String, text: String, isSelf: Bool, at: Int, parts: [Part]? = nil, reference: String? = nil, verificationBadge: String? = nil, slowSourceLabel: String? = nil) {
+  public init(id: String, stream: String, author: String, name: String, text: String, isSelf: Bool, at: Int, parts: [Part]? = nil, reference: String? = nil, verificationBadge: String? = nil, slowSourceLabel: String? = nil, appPreview: AppPreview? = nil) {
     self.id = id
     self.stream = stream
     self.author = author
@@ -553,6 +554,7 @@ public struct SessionMessage: Codable, Hashable, Sendable {
     self.reference = reference
     self.verificationBadge = verificationBadge
     self.slowSourceLabel = slowSourceLabel
+    self.appPreview = appPreview
   }
 }
 
@@ -571,6 +573,42 @@ extension SessionMessage {
       (.quote, "quote"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension SessionMessage {
+  public struct AppPreview: Codable, Hashable, Sendable {
+    public var appId: String
+    public var buildId: String?
+    public var name: String
+    public var description: String
+    public var tabs: [Tab]
+    public var snapshotSha256: String
+    public var previewUrl: String
+    public var grantId: String?
+
+    public init(appId: String, buildId: String? = nil, name: String, description: String, tabs: [Tab], snapshotSha256: String, previewUrl: String, grantId: String? = nil) {
+      self.appId = appId
+      self.buildId = buildId
+      self.name = name
+      self.description = description
+      self.tabs = tabs
+      self.snapshotSha256 = snapshotSha256
+      self.previewUrl = previewUrl
+      self.grantId = grantId
+    }
+  }
+}
+
+extension SessionMessage.AppPreview {
+  public struct Tab: Codable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+
+    public init(id: String, title: String) {
+      self.id = id
+      self.title = title
+    }
   }
 }
 
@@ -736,43 +774,5 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     try container.encodeIfPresent(self.streams, forKey: .streams)
     try container.encodeIfPresent(self.authors, forKey: .authors)
     try container.encodeIfPresent(self.episodeIds, forKey: .episodeIds)
-  }
-}
-
-extension SessionRecord {
-  public enum Kind: CoreStringEnum {
-    case superagent
-    case brain
-    case assistant
-    case person
-    case group
-    case connection
-    case worktree
-    case app
-    case undocumented(String)
-
-    public static let wireValues: [(Kind, String)] = [
-      (.superagent, "superagent"),
-      (.brain, "brain"),
-      (.assistant, "assistant"),
-      (.person, "person"),
-      (.group, "group"),
-      (.connection, "connection"),
-      (.worktree, "worktree"),
-      (.app, "app"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension SessionRecord {
-  public struct Source: Codable, Hashable, Sendable {
-    public var id: String
-    public var label: String
-
-    public init(id: String, label: String) {
-      self.id = id
-      self.label = label
-    }
   }
 }

@@ -44,12 +44,19 @@ export const sessionPatchSchema = z.object({
 export type SessionPatch = z.infer<typeof sessionPatchSchema>
 /** A part of a message that is not text. Core sends the kind; clients say it in the owner's language. */
 export const messagePartKind = z.enum(['image', 'file', 'card', 'quote'])
+/** An app the message is about. `previewUrl` answers with its pages and what the owner still has to approve. */
+export const appPreviewSchema = z.object({
+  appId: z.string(), buildId: z.string().optional(), name: z.string(), description: z.string(),
+  tabs: z.array(z.object({ id: z.string(), title: z.string() })),
+  snapshotSha256: z.string(), previewUrl: z.string(), grantId: z.string().optional(),
+})
 export const messageSchema = z.object({
   id: z.string(), stream: z.string(), author: z.string(), name: z.string(),
   text: z.string(), isSelf: z.boolean(), at: z.number().int(),
   /** The kinds of the message's parts that are not text, in order. Absent when there are none. */
   parts: z.array(messagePartKind).optional(),
   reference: z.string().optional(), verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+  appPreview: appPreviewSchema.optional(),
 })
 export type SessionMessage = z.infer<typeof messageSchema>
 export const deliveryDecisionSchema = z.object({

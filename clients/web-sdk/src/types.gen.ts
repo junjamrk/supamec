@@ -5716,6 +5716,19 @@ export type SessionMessage = {
   reference?: string
   verificationBadge?: string
   slowSourceLabel?: string
+  appPreview?: {
+    appId: string
+    buildId?: string
+    name: string
+    description: string
+    tabs: {
+      id: string
+      title: string
+    }[]
+    snapshotSha256: string
+    previewUrl: string
+    grantId?: string
+  }
 }
 
 export type SessionPatch = {
