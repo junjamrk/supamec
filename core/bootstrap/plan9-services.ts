@@ -26,11 +26,11 @@ import { createHostCodingAgentRunner } from './app-coding-runner.ts'
 import { triageModelPort } from './reading.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
-const CHIEF_READONLY_MCP_TOOLS = [
+const CHIEF_FREE_TOOLS = [
   'list_matters',
   'list_clue_frames',
-  // Only saves a proposal. The owner approves the source itself.
-  'propose_source_declaration',
+  // Both only save a proposal. The owner approves the source itself, whenever they get to it.
+  'propose_source_declaration', 'source_register_mcp',
 ] as const
 
 // A build changes nothing outside its own folder, and the owner approves what the finished app may do.
@@ -63,7 +63,7 @@ export function wirePlan9RuntimeServices(params: {
   }
   const seedNow = options.clock.now().getTime()
   const existingRules = new Set(policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => r.targetPattern))
-  for (const toolName of [...CHIEF_READONLY_MCP_TOOLS, ...APP_BUILD_TOOLS, APP_ACTION_TOOLS]) {
+  for (const toolName of [...CHIEF_FREE_TOOLS, ...APP_BUILD_TOOLS, APP_ACTION_TOOLS]) {
     if (existingRules.has(toolName)) continue
     policyGate.upsertToolRule({
       ruleId: `tr_seed_tool_${toolName}`,

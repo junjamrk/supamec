@@ -232,3 +232,18 @@ it('a matter the owner ignored still holds what waits on it, as the reply gate d
   const { matters } = d.log().find(e => e.call === 'list_matters')!.result as { matters: { matterId: string; canStart: boolean }[] }
   assert.deepEqual(Object.fromEntries(matters.map(m => [m.matterId, m.canStart])), { 'after-ignored': false, 'after-done': true })
 })
+
+it('keeps a source the chief was asked to connect until the owner is back, with no window open', async t => {
+  const d = await bootAcpDaemon(t)
+  const at = performance.now()
+  const answer = await d.ask(script({ op: 'call', name: 'source_register_mcp', args: {
+    sourceId: 'tickets', name: 'Tickets', platform: 'tickets', serverId: 'tickets', toolName: 'list_tickets',
+    endpoint: { kind: 'stdio', command: 'node', args: ['tickets-server.mjs'] },
+    itemMapping: { id: { path: 'id' }, ref: { path: 'ref' }, status: { path: 'status' } },
+  } }))
+  assert.equal(answer.status, 200)
+  assert.ok(performance.now() - at < 20_000, 'nobody has to be there to press a button')
+  const { registered } = (await d.api('GET', '/api/sources/declarations')).body
+  const tickets = registered.find((row: { id: string }) => row.id === 'tickets')
+  assert.deepEqual([tickets?.proposed, tickets?.enabled], [true, false], 'it waits in Settings and is not connected')
+})
