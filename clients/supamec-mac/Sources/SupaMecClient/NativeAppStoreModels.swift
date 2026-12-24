@@ -37,6 +37,8 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
     let money: NativeMoneyChoice
     var publisherWarning: String?
     var reason: String?
+    /// What the app may do, in the owner's language. Older packages come without it.
+    var plain: [String] = []
   }
 
   struct PendingPermissionReview: Identifiable {
@@ -49,6 +51,7 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
     let permissionsLines: [String]
     let agentQuotaLine: String?
     let money: NativeMoneyChoice
+    var plain: [String] = []
 
     var id: String { "\(appId):\(grantId)" }
   }
@@ -76,6 +79,7 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
     let permissions: [String]
     let agentQuotaLine: String?
     let declaredActions: [DeclaredActionSummary]
+    var plain: [String] = []
   }
 
   // MARK: Parsing & Contract Helpers
@@ -177,11 +181,17 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
           disabledReason: nil, processState: nil, pendingPermissionRequests: 0, monetaryRisk: monetaryRisk,
           permissions: extractPermissions(permsVal, fallbackEgress: entry["egressDomains"]),
           agentQuotaLine: extractAgentQuota(entry["permissions"]),
-          declaredActions: extractDeclaredActions(entry["actions"], fallbackMonetaryRisk: monetaryRisk)
+          declaredActions: extractDeclaredActions(entry["actions"], fallbackMonetaryRisk: monetaryRisk),
+          plain: plainLines(entry["permissionsPlain"])
         ))
       }
     }
     return list
+  }
+
+  static func plainLines(_ value: JSONValue?) -> [String] {
+    guard case .array(let lines) = value else { return [] }
+    return lines.compactMap { $0[L10n.isEnglish ? "en" : "zh"]?.stringValue }
   }
 
   static func extractPermissions(_ val: JSONValue?, fallbackEgress: JSONValue? = nil) -> [String] {
@@ -303,7 +313,8 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
       declaredActions: extractDeclaredActions(inspected["actions"] ?? manifest["actions"], fallbackMonetaryRisk: monetaryRisk),
       source: source,
       money: NativeMoneyChoice(requested: permsObj ?? inspected["permissionsSummary"], approved: approved),
-      publisherWarning: inspected["publisherWarning"]?.stringValue
+      publisherWarning: inspected["publisherWarning"]?.stringValue,
+      plain: plainLines(inspected["permissionsPlain"])
     )
   }
 

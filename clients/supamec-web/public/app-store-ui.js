@@ -1,4 +1,4 @@
-import { catalogCopy, t } from './i18n.js'
+import { catalogCopy, isEn, t } from './i18n.js'
 import {
   installedPermissions, moneyChoice, moneyDomainsHtml, packageInstaller, publisherWarningHtml, readMoneyDomains, requestedDomains,
   saveMoneyDomains, tickedDomains,
@@ -148,6 +148,7 @@ export function renderInspectDetailsHtml(esc, pkg, money) {
     ? pkg.permissionsSummary.map(String)
     : (Array.isArray(pkg.permissions) ? pkg.permissions.map(String) : [])
   const perms = flatRaw.length ? flatRaw : summaryFallback
+  const plain = (Array.isArray(pkg.permissionsPlain) ? pkg.permissionsPlain : []).map(line => isEn() ? line.en : line.zh)
   const agent = pkg.rawPermissions?.agent ?? pkg.manifest?.permissions?.agent
   const maxCost = agent?.maxCostUsdPerDay ?? agent?.maxDailyCostUsd
   const actions = Array.isArray(pkg.actions) ? pkg.actions : (Array.isArray(pkg.manifest?.actions) ? pkg.manifest.actions : [])
@@ -171,6 +172,14 @@ export function renderInspectDetailsHtml(esc, pkg, money) {
 
   const agentQuotaHtml = agent?.enabled ? `
     <div class="text-xs muted">${esc(t('store_agent_quotas'))} · <code>maxTokensPerHour=${esc(agent.maxTokensPerHour ?? 'default')}</code> · <code>maxCostUsdPerDay=$${esc(maxCost ?? 'default')}</code></div>` : ''
+
+  if (plain.length) return `
+    <div class="sx-group-title">${esc(t('package_permissions'))}</div>
+    <ul class="sx-grant-list">${plain.map(line => `<li>${esc(line)}</li>`).join('')}</ul>
+    <div class="text-xs muted">${esc(t('store_nothing_else'))}</div>
+    ${money ? moneyDomainsHtml(esc, money) : ''}
+    ${publisher ? `<div class="text-xs muted">${esc(t('package_publisher'))} · <code>${esc(publisher)}</code></div>` : ''}
+    <div class="text-xs muted">${esc(t('package_digest'))} · <code data-approved-digest>${esc(digest)}</code></div>`
 
   return `
     <div class="sx-group-title">${esc(t('package_permissions'))}</div>
@@ -388,6 +397,7 @@ async function prepareAndOpenStoreReview(ctx, openModal, app, command) {
         enriched = {
           ...app,
           rawPermissions: requestedPerm,
+          permissionsPlain: pendingReq ? permRes?.requests?.find(r => r.grantId === pendingReq.grantId)?.plain : detail?.permissionsPlain,
           actions: detail?.manifest?.actions ?? app.actions,
           pendingGrantId: pendingReq?.grantId,
           pendingReason: pendingReq?.reason,

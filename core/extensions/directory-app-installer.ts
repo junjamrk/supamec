@@ -11,6 +11,7 @@ import {
   type ExportAppBundleResult,
   type VerifiedAppBundle,
 } from './app-distribution.ts'
+import { describePermissions, type PlainPermission } from './app-plain-permissions.ts'
 import { lintAppForPublish, lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
 import { BUNDLED_PUBLISHER, claimAppId, type AcceptedPublisherChange } from './app-publishers.ts'
 import type { AppRegistryService } from './app-registry.ts'
@@ -50,6 +51,7 @@ export interface InspectedAppBundleSummary {
   readonly trustedByPinnedKey: boolean
   readonly permissions: AppPermissionManifest
   readonly permissionsSummary: readonly string[]
+  readonly permissionsPlain: readonly PlainPermission[]
   readonly actions: DirectoryAppManifest['actions']
   readonly tabs: DirectoryAppManifest['tabs']
   readonly totalBytes: number
@@ -93,6 +95,7 @@ export async function inspectSignedAppPackage(
     trustedByPinnedKey: verified.trustedByPinnedKey,
     permissions: verified.manifest.permissions,
     permissionsSummary: verified.permissionsSummary,
+    permissionsPlain: describePermissions(verified.manifest.permissions, verified.manifest),
     actions: verified.manifest.actions,
     tabs: verified.manifest.tabs,
     totalBytes: verified.totalBytes,

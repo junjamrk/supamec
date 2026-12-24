@@ -106,6 +106,15 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
     }
   }
 
+  private func plainList(_ lines: [String]) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ForEach(lines, id: \.self) { line in
+        Text(verbatim: "• " + line).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+      }
+      Text(sessionText("store_nothing_else")).font(.callout).foregroundStyle(.secondary)
+    }
+  }
+
   private func installReviewSheet(_ candidate: InstallCandidate) -> some View {
     NativeMarketSheet(
       title: "\(sessionText("store_review_pkg_title")) · \(candidate.name)",
@@ -128,7 +137,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
             .textSelection(.enabled)
         }
       }
-      if let risk = candidate.monetaryRisk, !risk.isEmpty {
+      if candidate.plain.isEmpty, let risk = candidate.monetaryRisk, !risk.isEmpty {
         HStack(spacing: 8) {
           Text("Monetary Risk:").font(.subheadline.bold())
           NativeMarketPill(text: risk, color: risk == "none" ? .green : .orange)
@@ -136,7 +145,9 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       }
       Divider()
       Text(sessionText("package_permissions")).font(.subheadline.bold())
-      if candidate.permissionsLines.isEmpty {
+      if !candidate.plain.isEmpty {
+        plainList(candidate.plain)
+      } else if candidate.permissionsLines.isEmpty {
         Text(sessionText("package_no_permissions")).font(.callout).foregroundStyle(.secondary)
       } else {
         ForEach(candidate.permissionsLines, id: \.self) { perm in
@@ -146,13 +157,13 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         }
       }
       NativeMoneyDomainToggles(choice: candidate.money)
-      if let quota = candidate.agentQuotaLine {
+      if candidate.plain.isEmpty, let quota = candidate.agentQuotaLine {
         VStack(alignment: .leading, spacing: 3) {
           Text(sessionText("store_agent_quotas")).font(.subheadline.bold())
           Text(verbatim: quota).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
         }
       }
-      if !candidate.declaredActions.isEmpty {
+      if candidate.plain.isEmpty, !candidate.declaredActions.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
           Text(sessionText("store_declared_actions")).font(.subheadline.bold())
           ForEach(candidate.declaredActions) { act in
@@ -210,7 +221,9 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       Text(verbatim: "grantId: \(review.grantId)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
       Divider()
       Text(sessionText("package_permissions")).font(.subheadline.bold())
-      if review.permissionsLines.isEmpty {
+      if !review.plain.isEmpty {
+        plainList(review.plain)
+      } else if review.permissionsLines.isEmpty {
         Text(verbatim: NativeSurfacePayload.prettyJSON(review.requested))
           .font(.system(.caption, design: .monospaced))
           .textSelection(.enabled)
@@ -222,7 +235,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         }
       }
       NativeMoneyDomainToggles(choice: review.money)
-      if let quota = review.agentQuotaLine {
+      if review.plain.isEmpty, let quota = review.agentQuotaLine {
         Text(verbatim: quota).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
       }
       if let staged = review.stagedDigest, !staged.isEmpty {
@@ -502,7 +515,8 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       agentQuotaLine: item.agentQuotaLine,
       declaredActions: item.declaredActions,
       source: .registry(registryId: item.registryId, entryId: item.id),
-      money: NativeMoneyChoice(requested: .array(item.permissions.map(JSONValue.string)), approved: approved)
+      money: NativeMoneyChoice(requested: .array(item.permissions.map(JSONValue.string)), approved: approved),
+      plain: item.plain
     )
   }
 
@@ -659,7 +673,8 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
           declaredActions: Self.extractDeclaredActions(manifest["actions"]),
           source: .enableAwaitingApproval(appId: item.id),
           money: NativeMoneyChoice(requested: manifest["permissions"]),
-          reason: reason
+          reason: reason,
+          plain: Self.plainLines(detail["permissionsPlain"])
         )
         return
       }
@@ -701,7 +716,8 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         requested: requested,
         permissionsLines: Self.extractPermissions(requested),
         agentQuotaLine: Self.extractAgentQuota(requested),
-        money: NativeMoneyChoice(requested: requested, approved: perms["approved"])
+        money: NativeMoneyChoice(requested: requested, approved: perms["approved"]),
+        plain: Self.plainLines(pending["plain"])
       )
     } catch {
       errorMessage = error.localizedDescription

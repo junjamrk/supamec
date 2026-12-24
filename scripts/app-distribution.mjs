@@ -12,6 +12,7 @@ import {
   verifyAppRelease,
 } from '../core/extensions/app-distribution.ts'
 import { validateAppDirectory } from '../core/extensions/directory-app-manifest.ts'
+import { describePermissions } from '../core/extensions/app-plain-permissions.ts'
 import { lintAppForPublish, summarizeManifestPermissions } from '../core/extensions/app-publish-linter.ts'
 import { verifySignedRegistryIndex, writeSignedRegistryFile } from '../core/extensions/app-registry.ts'
 import { checkAdapter, checkAppSandbox } from '../core/extensions/app-sandbox.ts'
@@ -78,6 +79,7 @@ const commands = {
       return {
         ...entry, name, version, author, description, snapshotSha256,
         tabsCount: manifest.tabs.length, permissionsSummary: [...summarizeManifestPermissions(manifest)],
+        permissionsPlain: describePermissions(manifest.permissions, manifest),
       }
     })
     const signed = writeSignedRegistryFile(

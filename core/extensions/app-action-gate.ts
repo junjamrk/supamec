@@ -10,6 +10,7 @@ import { readSentWrite } from './app-action-ledger.ts'
 import { checkAmount, classifyAction, leavesThisMac, resolveActionLevel } from './app-action-policy.ts'
 import { AppActionExecutor, type SendWrite } from './app-action-executor.ts'
 import { unresolvedReason, type ExecutionResult, type PendingDispatchMeta } from './app-action-settlement.ts'
+import { describeRequest } from './app-plain-permissions.ts'
 import type { AppWriteRequest } from './app-outbound-writes.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
 import type { AppProcessHost } from './app-process-host.ts'
@@ -45,6 +46,8 @@ export interface InvokeDirectoryAppActionResult {
   readonly data?: unknown
   readonly reason?: string
   readonly redLines?: readonly string[]
+  /** What the owner is asked to approve, line by line. */
+  readonly asks?: readonly string[]
 }
 
 export interface AppActionGateDeps {
@@ -441,7 +444,7 @@ export class AppActionGate {
       })
       return {
         actionLogId: log.actionLogId, outcome: 'pending_owner_approval', simulatedPaperExecution,
-        ...(outboundIntentId ? { outboundIntentId } : {}), redLines,
+        ...(outboundIntentId ? { outboundIntentId } : {}), redLines, asks: describeRequest(action, input.args, amountInfo),
         reason: isLiveMoney ? 'Monetary actions always require explicit human confirmation' : 'Action awaiting owner confirmation',
       }
     }
