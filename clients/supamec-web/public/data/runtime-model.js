@@ -159,7 +159,7 @@ export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId
         id, specId: id, program: spec.runtimeId, name: spec.name, hidden: local.dock.hidden.includes(id), listed: !unlisted.has(id),
         binaryPath: spec.command ?? '', sandboxBackend: sandboxName(spec.sandboxTier),
         order: order.includes(id) ? order.indexOf(id) : order.length + i,
-        recentCwds: [...new Set([spec.defaultCwd, ...sessions.filter(s => s.specId === id).map(s => s.cwd)].filter(Boolean))],
+        recentCwds: [...new Set([spec.defaultCwd, ...sessions.filter(s => s.specId === id && !s.cwd?.includes('/.mec-worktrees/')).map(s => s.cwd)].filter(Boolean))],
       }
     })
     .sort((a, b) => a.order - b.order)

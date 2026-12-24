@@ -166,7 +166,8 @@ struct NativeAssistantSnapshot {
       return $0.session.updatedAt > $1.session.updatedAt
     }
     var paths = Set<String>()
-    directories = ([spec.defaultCwd].compactMap { $0 } + executions.map(\.session.cwd))
+    // A writer's session runs in its own copy. The next one starts from the owner's folder, not from a copy.
+    directories = ([spec.defaultCwd].compactMap { $0 } + executions.map(\.session.cwd).filter { !$0.contains("/.mec-worktrees/") })
       .filter { !$0.isEmpty && paths.insert($0).inserted }
   }
 

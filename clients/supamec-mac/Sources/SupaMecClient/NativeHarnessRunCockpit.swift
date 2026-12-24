@@ -109,7 +109,8 @@ struct NativeHarnessRunCockpitCard: View {
       HStack(spacing: 8) {
         Text(verbatim: run.title).font(.headline).lineLimit(1)
         HarnessStateBadge(state: run.state)
-        if let stageName, !stageName.isEmpty {
+        // A stage that only repeats the run's state, in Core's own words, says nothing more than the badge before it.
+        if let stageName, !stageName.isEmpty, !["running", "waiting", "completed", "blocked", "stopped", "idle"].contains(stageName) {
           NativeMarketPill(
             text: sessionText("cockpit_stage_label", ["stage": stageName]),
             color: isPaused ? .orange : Theme.agent

@@ -180,6 +180,7 @@ struct NativeAssistantLauncher: View {
   @State private var attempt = UUID()
   @State private var errorMessage: String?
   @State private var pickingDirectory = false
+  @State private var writer = false
   @State private var retry: NativeAssistantLaunch?
   @State private var sending: Task<Void, Never>?
   @FocusState private var focus: Field?
@@ -187,6 +188,14 @@ struct NativeAssistantLauncher: View {
   private var task: NativeAssistantTask {
     NativeAssistantTask(prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
       cwd: directory.trimmingCharacters(in: .whitespacesAndNewlines), origin: origin)
+  }
+
+  /// Where Core puts the copy a writing assistant works in: beside the chosen folder (core/workspace/worktree-migration.ts).
+  private var writerPlace: String {
+    guard !task.cwd.isEmpty else { return sessionText("launch_writer_choose") }
+    let folder = URL(fileURLWithPath: (task.cwd as NSString).expandingTildeInPath).standardizedFileURL
+    let place = folder.deletingLastPathComponent().appendingPathComponent(".mec-worktrees").path
+    return sessionText("launch_writer_place", ["dir": (place as NSString).abbreviatingWithTildeInPath])
   }
 
   /// web runtime-ui.js draft bar: it is drafting once the owner starts on the folder or the message.
@@ -244,6 +253,10 @@ struct NativeAssistantLauncher: View {
       .frame(maxWidth: 320)
       .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
       .overlay(RoundedRectangle(cornerRadius: 7).stroke(focus == .cwd ? Theme.agent : Theme.line))
+      if writer {
+        Text(writerPlace).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("assistant.writer.place")
+      }
       HStack(spacing: 8) {
         TextField(sessionText("rtui_first_message"), text: $prompt)
           .textFieldStyle(.plain)
@@ -275,6 +288,10 @@ struct NativeAssistantLauncher: View {
       case .success(let url): directory = url.path
       case .failure(let error): errorMessage = sessionText("mac_assistant_failed", ["message": error.localizedDescription])
       }
+    }
+    .task(id: target.specID) {
+      let spec = try? await context.client.send(CoreAPI.getHarnessSpec(specId: target.specID)).spec
+      if !Task.isCancelled { writer = spec?.workspacePermission.map { $0 != "read_only" } ?? false }
     }
     .task(id: attempt) {
       guard let dispatch else { return }

@@ -8,7 +8,7 @@ public struct HarnessStateBadge: View {
   public init(state: HarnessRunState) {
     switch state {
     case .running: label = sessionText("rtui_running")
-    case .waiting: label = sessionText("rtui_idle")
+    case .waiting: label = sessionText("run_idle")
     case .blocked: label = sessionText("rtui_blocked")
     case .stopped: label = sessionText("executionStopped")
     }
