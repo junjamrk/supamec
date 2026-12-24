@@ -20,6 +20,18 @@ import { PageIndex } from './page-index.ts'
 import { emptyPeopleDirectory, type PeopleDirectory } from '../../pack-ports.ts'
 import { allowedBrainsForCaller, type BrainKind, type SensitivityLevel } from '../trust.ts'
 import type { WeKnoraSidecarPlugin } from '../weknora-plugin.ts'
+import { computeMemoryAbstentionTelemetry } from './abstention.ts'
+import {
+  executeCascadingForget,
+  importExternalMemories,
+  inspectMemoryState,
+  isMemorySystemPaused,
+  listSpeakingStyles,
+  resolveEffectiveSpeakingStyle,
+  upsertSpeakingStyle,
+  type CascadingForgetInput,
+  type ExternalMemoryImportInput,
+} from '../memory-controls.ts'
 import { MemoryAttributionLedger } from './attribution.ts'
 import { collectAnchorHits, listCompatMemoryImpl, migrateOwnerMemoryOnStartupImpl, retrieveClaimsAndConflicts, undoCompatMemoryImpl, writeCompatMemoryImpl, type CompatDeps } from './conflicts.ts'
 import { BrainCsrGraphSlot } from './csr-brain-slot.ts'
@@ -67,6 +79,7 @@ export class MemoryRouter {
   private readonly queryCache = new Map<string, { value: CachedRetrieveOutcome; expiresAt: number }>()
   private readonly queryInFlight = new Map<string, Promise<CachedRetrieveOutcome>>()
   private readonly verifiedFtsDbs = new WeakSet<DatabaseSync>()
+  private readonly ownerEpochs = new Map<string, number>()
   private cacheRevision = 0
   private cacheHits = 0
   private cacheMisses = 0
@@ -97,8 +110,9 @@ export class MemoryRouter {
     rawClaims.onChange(brain => this.markGraphDirty(brain))
     rawClaims.setOnLearningSignal((sig) => {
       if (sig.kind !== 'draft_edited' && sig.kind !== 'verbal_correction') return
+      if (isMemorySystemPaused(this.store, sig.owner).paused) return
       const payload = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
-      learnStyleFromCorrection({
+      const learned = learnStyleFromCorrection({
         owner: sig.owner,
         kind: sig.kind,
         scopeKey: sig.scopeKey,
@@ -109,6 +123,17 @@ export class MemoryRouter {
         attributionLedger: this.attribution,
         nowMs: Date.parse(sig.createdAt) || this.nowMs(),
       })
+      if (learned.rulesAdded.length > 0) {
+        const sk = (sig.scopeKey ?? '').trim()
+        const scopeKind: 'session' | 'channel' | 'global' = sk.includes(':') ? 'session' : (sk ? 'channel' : 'global')
+        try {
+          upsertSpeakingStyle(this.db, {
+            owner: sig.owner, scopeKind, scopeId: sk || 'global', brain: sig.brain === 'private' ? 'private' : 'work',
+            styleText: learned.rulesAdded.join('\n'), rules: learned.rulesAdded, append: true,
+            nowMs: Date.parse(sig.createdAt) || this.nowMs(),
+          })
+        } catch { /* non-fatal speaking style persistence */ }
+      }
     })
     this.claims = rawClaims
     this.dualBrain.useClaims(rawClaims)
@@ -135,10 +160,25 @@ export class MemoryRouter {
     this.memfs.writeAndCommit = (inp) => { const res = origWriteAndCommit(inp); this.invalidateCache(); return res }
   }
 
-  invalidateCache(): void {
+  invalidateCache(owner?: string): void {
     this.cacheRevision += 1
+    if (owner) {
+      this.ownerEpochs.set(owner, (this.ownerEpochs.get(owner) ?? 0) + 1)
+    }
     this.queryCache.clear()
     this.queryInFlight.clear()
+  }
+
+  private epochFor(owner: string): number {
+    return this.cacheRevision + (this.ownerEpochs.get(owner) ?? 0)
+  }
+
+  private pausedOutcome(query: string, caller: BrainCallerKind, maxSensitivity: SensitivityLevel): CachedRetrieveOutcome {
+    return {
+      query, caller, maxSensitivity, brainsQueried: [], matchedPeople: [],
+      sections: [], claims: [], anchors: [], conflicts: [], pprTimingMs: 0,
+      abstention: { abstain: true, reason: 'no_verified_evidence', hint: 'Memory is paused by owner.' },
+    }
   }
 
   getCacheStats(): { hits: number; misses: number; size: number; maxEntries: number; ttlMs: number; revision: number } {
@@ -176,93 +216,8 @@ export class MemoryRouter {
     return true
   }
 
-  private computeAbstentionTelemetry(params: {
-    owner: string
-    query: string
-    queryTokens: readonly string[]
-    candidateSubjects: ReadonlySet<string>
-    brainsQueried: readonly BrainKind[]
-    maxSensitivity: SensitivityLevel
-    isExternal: boolean
-    validAtIso?: string
-    sections: readonly RetrievedSectionHit[]
-    claims: readonly RetrievedClaimHit[]
-    anchors: readonly RetrievedAnchorHit[]
-    conflicts: readonly MemoryConflictGroup[]
-  }): MemoryAbstentionTelemetry {
-    const conflictedIds = new Set<string>()
-    for (const group of params.conflicts) {
-      for (const hit of group.claims) conflictedIds.add(hit.claim.claimId)
-    }
-    const verifiedClaims = params.claims.filter(
-      h => h.claim.status === 'active' && !conflictedIds.has(h.claim.claimId),
-    )
-    const verifiedAnchors = params.anchors.filter((a) => {
-      const st = a.verification?.status ?? a.anchor.verifyStatus
-      return st === 'verified' || st === 'healed'
-    })
-    const hasVerifiedEvidence =
-      params.sections.length > 0 || verifiedClaims.length > 0 || verifiedAnchors.length > 0
-
-    if (params.conflicts.length > 0 && verifiedClaims.length === 0) {
-      return {
-        abstain: true,
-        reason: 'unresolved_conflict',
-        hint: 'Unresolved conflicting claims exist for this query; surface competing claims rather than asserting a single value.',
-      }
-    }
-    if (hasVerifiedEvidence) {
-      return { abstain: false, reason: 'none' }
-    }
-
-    const inactiveInHits = params.claims.some(
-      h => h.claim.status === 'retracted' || h.claim.status === 'superseded' || h.claim.status === 'expired',
-    )
-    if (inactiveInHits) {
-      return {
-        abstain: true,
-        reason: 'revoked_or_superseded',
-        hint: 'Matching claims were retracted, superseded, or expired; abstain from asserting outdated facts.',
-      }
-    }
-
-    const qClean = params.query.trim().toLowerCase()
-    if (qClean.length > 0) {
-      const historical = this.claims.queryClaims({
-        owner: params.owner,
-        brains: [...params.brainsQueried],
-        subjectIds: [...params.candidateSubjects],
-        keywords: [...params.queryTokens],
-        status: 'all',
-        maxSensitivity: params.maxSensitivity,
-        isExternalCaller: params.isExternal,
-        limit: 24,
-      })
-      const matchedRevokedOrExpired = historical.some((c) => {
-        const isRevoked =
-          c.status === 'retracted'
-          || c.status === 'superseded'
-          || c.status === 'expired'
-          || Boolean(params.validAtIso && c.tValidTo !== null && c.tValidTo <= params.validAtIso)
-        if (!isRevoked) return false
-        if (params.candidateSubjects.has(c.subjectId)) return true
-        const hay = `${c.subjectId} ${c.predicate} ${c.qualifier} ${typeof c.value === 'string' ? c.value : c.valueJson}`.toLowerCase()
-        return hay.includes(qClean) || params.queryTokens.some(t => hay.includes(t.toLowerCase()))
-      })
-      if (matchedRevokedOrExpired) {
-        return {
-          abstain: true,
-          reason: 'revoked_or_superseded',
-          hint: 'Matching claims were retracted, superseded, or expired; abstain from asserting outdated facts.',
-        }
-      }
-    }
-
-    return {
-      abstain: true,
-      reason: 'no_verified_evidence',
-      hint: 'No verified knowledge pages, active claims, or code anchors matched this query.',
-    }
+  private computeAbstentionTelemetry(params: Omit<Parameters<typeof computeMemoryAbstentionTelemetry>[0], 'claimsStore'>): MemoryAbstentionTelemetry {
+    return computeMemoryAbstentionTelemetry({ ...params, claimsStore: this.claims })
   }
 
   markGraphDirty(brain?: BrainKind): void {
@@ -315,7 +270,39 @@ export class MemoryRouter {
     return migrateOwnerMemoryOnStartupImpl(this.compatDeps(), owner)
   }
 
-  async searchResearchSources(query: string, limit: number) {
+  isPaused(owner: string): boolean {
+    return isMemorySystemPaused(this.store, owner).paused
+  }
+
+  cascadingForget(input: CascadingForgetInput) {
+    this.invalidateCache(input.owner)
+    return executeCascadingForget({ store: this.store, db: this.db, claims: this.claims, dualBrain: this.dualBrain, onGraphDirty: b => this.markGraphDirty(b), input })
+  }
+
+  importMemories(input: ExternalMemoryImportInput) {
+    if (this.isPaused(input.owner)) throw new Error('Memory is paused by owner')
+    return importExternalMemories({ store: this.store, db: this.db, claims: this.claims, dualBrain: this.dualBrain, onGraphDirty: b => this.markGraphDirty(b), input })
+  }
+
+  inspectMemory(owner: string, opts: { includePrivate?: boolean; limit?: number } = {}) {
+    return inspectMemoryState({ owner, store: this.store, db: this.db, claims: this.claims, dualBrain: this.dualBrain, includePrivate: opts.includePrivate ?? true, limit: opts.limit })
+  }
+
+  upsertSpeakingStyle(input: Parameters<typeof upsertSpeakingStyle>[1]) {
+    if (this.isPaused(input.owner)) throw new Error('Memory is paused by owner')
+    return upsertSpeakingStyle(this.db, input)
+  }
+  listSpeakingStyles(owner: string, filter?: Parameters<typeof listSpeakingStyles>[2]) {
+    if (this.isPaused(owner)) return []
+    return listSpeakingStyles(this.db, owner, filter)
+  }
+  resolveSpeakingStyle(owner: string, opts?: Parameters<typeof resolveEffectiveSpeakingStyle>[2]) {
+    if (this.isPaused(owner)) return ''
+    return resolveEffectiveSpeakingStyle(this.db, owner, opts)
+  }
+
+  async searchResearchSources(query: string, limit: number, owner = 'owner') {
+    if (this.isPaused(owner)) return []
     const scope = { caller: 'external', maxSensitivity: 'normal' } as const
     const { hits } = await this.directory.search({ query, limit, ...scope, brains: ['work'], includeGraphExpansion: true })
     const sections = new Map(this.directory.navigate('work', query, scope, { limit }).map(({ hit }) => [hit.slug, hit]))
@@ -344,10 +331,12 @@ export class MemoryRouter {
     owner: string,
     opts: { section?: MemorySection; project?: string; includeReverted?: boolean; maxSensitivity?: SensitivityLevel; caller?: BrainCallerKind } = {},
   ): Array<OwnerMemoryRecord & { brain?: BrainKind; sensitivity?: SensitivityLevel }> {
+    if (this.isPaused(owner)) return []
     return listCompatMemoryImpl(this.compatDeps(), owner, opts)
   }
 
   writeCompatMemory(input: OwnerMemoryWrite): { applied: true; record: OwnerMemoryRecord & { brain?: BrainKind; sensitivity?: SensitivityLevel } } {
+    if (this.isPaused(input.owner)) throw new Error('Memory is paused by owner')
     const res = writeCompatMemoryImpl(this.compatDeps(), input)
     this.markGraphDirty()
     return res
@@ -355,6 +344,7 @@ export class MemoryRouter {
 
   /** Only that assistant's runs read the note: retrieval adds its scope from the session's spec. */
   writeNote(input: AssistantNoteInput): DocumentRef {
+    if (this.isPaused(input.owner)) throw new Error('Memory is paused by owner')
     const scope = { kind: 'assistant', specId: input.specId } as const
     const ref = indexDocument(this.dualBrain.workAdapter, input.owner, scope, assistantNoteDocument(input), input.at)
     this.invalidateCache()
@@ -376,6 +366,7 @@ export class MemoryRouter {
   }
 
   undoCompatMemory(owner: string, id: string, at: number): OwnerMemoryRecord | null {
+    if (this.isPaused(owner)) throw new Error('Memory is paused by owner')
     const res = undoCompatMemoryImpl(this.compatDeps(), owner, id, at)
     if (res) this.markGraphDirty()
     return res
@@ -400,25 +391,35 @@ export class MemoryRouter {
   }
 
   searchDocuments(owner: string, focus: BrainFocus, query: string, limit = 5) {
+    if (this.isPaused(owner)) return []
     const db = this.dualBrain.workAdapter.getDatabase()
     return scopedMatches(db, owner, focus, query, limit, this.scopedVectors).map(({ excerpt, stages }) =>
       stages.has('sparse_sketch') ? { ...excerpt, vectorMatch: true } : excerpt)
   }
 
   questionPassages(owner: string, scope: DocumentScope, query: string, limit: number) {
+    if (this.isPaused(owner)) return []
     const db = this.dualBrain.workAdapter.getDatabase()
-    return questionPassages(db, owner, scope, query, () => this.searchDocuments(owner, scope, query, limit), limit)
+    const focus: BrainFocus = scope.kind === 'brain' ? { includeBrain: true } : scope
+    return questionPassages(db, owner, scope, query, () => this.searchDocuments(owner, focus, query, limit), limit)
   }
 
   async retrieve(input: RetrieveMemoryInput): Promise<CachedRetrieveOutcome> {
-    if (!this.initialized) await this.init(input.owner)
-    if (this.dualBrain.hasPendingBrainWrites()) await this.dualBrain.flushBrainWrites()
-    const isFastPath = input.disableQueryExpansion === true || input.fastPath === true || input.mode === 'fast'
     const caller: BrainCallerKind = input.caller ?? 'external'
     const isExternal = caller === 'external'
     const maxSensitivity: SensitivityLevel = isExternal
       ? (input.maxSensitivity === 'unknown' ? 'unknown' : 'normal')
       : (input.maxSensitivity ?? 'l4')
+    if (this.isPaused(input.owner)) {
+      return this.pausedOutcome(input.query.trim(), caller, maxSensitivity)
+    }
+    const startEpoch = this.epochFor(input.owner)
+    if (!this.initialized) await this.init(input.owner)
+    if (this.dualBrain.hasPendingBrainWrites()) await this.dualBrain.flushBrainWrites()
+    if (this.isPaused(input.owner)) {
+      return this.pausedOutcome(input.query.trim(), caller, maxSensitivity)
+    }
+    const isFastPath = input.disableQueryExpansion === true || input.fastPath === true || input.mode === 'fast'
 
     const permittedBrains = allowedBrainsForCaller(maxSensitivity, isExternal)
     const requestedBrains = input.brains && input.brains.length > 0
@@ -442,7 +443,7 @@ export class MemoryRouter {
     const isPointInTime = Boolean(input.asOfIso) || (Number.isFinite(validAtMs) && Math.abs(validAtMs - nowMs) > ROUTER_CACHE_TTL_MS)
     const scopePart = [
       caller, maxSensitivity, brainsQueried.join(','), JSON.stringify(input.accountId ?? null),
-      JSON.stringify([input.focus?.sessionId, input.focus?.specId]),
+      JSON.stringify([input.focus?.sessionId, input.focus?.specId, Boolean(input.focus?.includeBrain)]),
       JSON.stringify([...(input.appliesTo ?? [])].sort()),
       allowedTags ? [...allowedTags].sort().join(',') : '*', input.claimStatus ?? 'open', String(limit),
       input.asOfIso ?? '', isPointInTime ? (input.validAtIso ?? '') : '@live',
@@ -463,7 +464,19 @@ export class MemoryRouter {
       }
       if (cached) this.queryCache.delete(cacheKey)
       const inflight = this.queryInFlight.get(cacheKey)
-      if (inflight) { this.cacheHits += 1; return this.cloneRetrieveOutcome(await inflight) }
+      if (inflight) {
+        this.cacheHits += 1
+        const execWaiterParams = {
+          input, query, caller, isExternal, maxSensitivity, brainsQueried, limit, allowedTags, isFastPath, confThreshold, nowMs,
+        }
+        const res = await inflight
+        if (this.isPaused(input.owner)) return this.pausedOutcome(query, caller, maxSensitivity)
+        if (this.epochFor(input.owner) !== startEpoch) {
+          const fresh = await this.executeUncachedRetrieve(execWaiterParams)
+          return this.isPaused(input.owner) ? this.pausedOutcome(query, caller, maxSensitivity) : fresh
+        }
+        return this.cloneRetrieveOutcome(res)
+      }
       this.cacheMisses += 1
     }
 
@@ -473,18 +486,32 @@ export class MemoryRouter {
     if (isFastPath && !this.weknora) {
       const syncComputed = this.tryExecuteFastRetrieveSync(execParams)
       if (syncComputed !== null) {
-        if (useCache) this.putQueryCache(cacheKey, syncComputed)
+        if (this.isPaused(input.owner)) return this.pausedOutcome(query, caller, maxSensitivity)
+        if (useCache && this.epochFor(input.owner) === startEpoch) this.putQueryCache(cacheKey, syncComputed)
         return syncComputed
       }
     }
 
     const computePromise = this.executeUncachedRetrieve(execParams)
 
-    if (!useCache) return computePromise
+    if (!useCache) {
+      const computed = await computePromise
+      if (this.isPaused(input.owner)) return this.pausedOutcome(query, caller, maxSensitivity)
+      if (this.epochFor(input.owner) !== startEpoch) {
+        const fresh = await this.executeUncachedRetrieve(execParams)
+        return this.isPaused(input.owner) ? this.pausedOutcome(query, caller, maxSensitivity) : fresh
+      }
+      return computed
+    }
 
     this.queryInFlight.set(cacheKey, computePromise)
     try {
       const computed = await computePromise
+      if (this.isPaused(input.owner)) return this.pausedOutcome(query, caller, maxSensitivity)
+      if (this.epochFor(input.owner) !== startEpoch) {
+        const fresh = await this.executeUncachedRetrieve(execParams)
+        return this.isPaused(input.owner) ? this.pausedOutcome(query, caller, maxSensitivity) : fresh
+      }
       this.putQueryCache(cacheKey, computed)
       return computed
     } finally {
@@ -528,6 +555,7 @@ export class MemoryRouter {
     params: {
       input: RetrieveMemoryInput; query: string; caller: BrainCallerKind; isExternal: boolean
       maxSensitivity: SensitivityLevel; brainsQueried: BrainKind[]; limit: number; nowMs: number
+      allowedTags?: ReadonlySet<import('../trust.ts').TrustTag> | null
     },
     prep: ReturnType<MemoryRouter['prepareUncachedRetrieve']>,
     allPageAccumulators: readonly PageCandidateAcc[],
@@ -537,8 +565,7 @@ export class MemoryRouter {
   ): CachedRetrieveOutcome {
     const { input, query, caller, isExternal, maxSensitivity, brainsQueried, limit, nowMs } = params
     const scoped = input.focus && brainsQueried.includes('work')
-      && (!input.includeTrustTags || input.includeTrustTags.includes('third_party_untrusted'))
-      ? scopedMatches(this.dualBrain.workAdapter.getDatabase(), input.owner, input.focus, query, limit, this.scopedVectors).map(pageOfMatch)
+      ? scopedMatches(this.dualBrain.workAdapter.getDatabase(), input.owner, input.focus, query, limit, this.scopedVectors, params.allowedTags).map(pageOfMatch)
       : []
     const sections = scoreAndFinalizeRetrievedSections({
       allPageAccumulators: [...allPageAccumulators, ...scoped], owner: input.owner, nowMs, limit, isExternal, workspaceRoot: input.workspaceRoot,
@@ -573,7 +600,7 @@ export class MemoryRouter {
         brain, owner: input.owner, query, queryTokens: prep.queryTokens,
         querySketch: prep.querySketch, queryProjection256: prep.queryProjection256,
         isFastPath: true, isExternal, maxSensitivity, allowedTags, includeTrustTags: input.includeTrustTags,
-        appliesTo: input.appliesTo, appliesToScopeSet: prep.appliesToScopeSet, limit,
+        appliesTo: input.appliesTo, appliesToScopeSet: prep.appliesToScopeSet, focus: input.focus, limit,
         store: this.store, coreDb: this.db, dualBrain: this.dualBrain, pageCache: this.pageCache,
         pageIndexFor: b => this.pageIndexFor(b), csrSlot: this.csrGraphs[brain],
         matchedPeople: prep.matchedPeople, claimHits: prep.claimHits, anchorHits: prep.anchorHits,
@@ -610,7 +637,7 @@ export class MemoryRouter {
     const brainStates = await Promise.all(brainsQueried.map(brain => runBrainFastRetrievalLanes({
       brain, owner: input.owner, query, queryTokens, querySketch, queryProjection256,
       isFastPath, isExternal, maxSensitivity, allowedTags, includeTrustTags: input.includeTrustTags,
-      appliesTo: input.appliesTo, appliesToScopeSet, limit, store: this.store, coreDb: this.db,
+      appliesTo: input.appliesTo, appliesToScopeSet, focus: input.focus, limit, store: this.store, coreDb: this.db,
       dualBrain: this.dualBrain, pageCache: this.pageCache, pageIndexFor: b => this.pageIndexFor(b),
       csrSlot: this.csrGraphs[brain], matchedPeople, claimHits, anchorHits, verifiedFtsDbs: this.verifiedFtsDbs,
     })))
@@ -642,9 +669,14 @@ export class MemoryRouter {
           db: this.db, cache: this.queryExpansionCache, query, modelPort: triageModel, maxSensitivity, nowMs: this.nowMs,
           ownerQuerySession,
         })
-        if (expandedTerms.length === 0 && this.nlEmbeddingReranker.isAvailable() && this.nlEmbeddingReranker.expandSynonyms) {
+        if (
+          expandedTerms.length === 0
+          && (globalTop1Rrf < confThreshold || matchedQueryCoverage < 0.4)
+          && this.nlEmbeddingReranker.isAvailable()
+          && this.nlEmbeddingReranker.expandSynonyms
+        ) {
           try {
-            expandedTerms = await this.nlEmbeddingReranker.expandSynonyms(query, { maxTerms: 4, timeoutMs: 800 })
+            expandedTerms = await this.nlEmbeddingReranker.expandSynonyms(query, { maxTerms: 4, timeoutMs: 1_500 })
           } catch { /* fallback to local bilingual expansion */ }
         }
         if (expandedTerms.length === 0) expandedTerms = expandQueryLocally(query)
@@ -657,7 +689,8 @@ export class MemoryRouter {
         state, needsSlowPath, expandedTerms, owner: input.owner, query, isExternal, maxSensitivity,
         allowedTags, includeTrustTags: input.includeTrustTags, appliesTo: input.appliesTo, limit, nowMs,
         coreDb: this.db, dualBrain: this.dualBrain, pageCache: this.pageCache, pageIndexFor: b => this.pageIndexFor(b),
-        csrSlot: this.csrGraphs[state.brain], weknora: this.weknora, matchedPeople, claimHits,
+        csrSlot: this.csrGraphs[state.brain], weknora: this.weknora, nlEmbeddingReranker: this.nlEmbeddingReranker,
+        matchedPeople, claimHits,
       })
       totalPprMs += extraMs
       for (const acc of state.pageAccMap.values()) allPageAccumulators.push(acc)

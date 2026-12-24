@@ -204,14 +204,14 @@ export function extractDeterministicCorrectionRule(question: string): {
   if (isSensitive) {
     return {
       sourceKind: 'disclosure_rule',
-      ruleText: cleaned.slice(0, 240),
+      ruleText: cleaned,
       isSensitiveRedaction: true,
     }
   }
   const isStyle = /语气|风格|简洁|字数|格式|标题|列表|bullet|tone|concise|format|style/iu.test(cleaned)
   return {
     sourceKind: isStyle ? 'style_rule' : 'preference',
-    ruleText: cleaned.slice(0, 240),
+    ruleText: cleaned,
     isSensitiveRedaction: false,
   }
 }
@@ -273,7 +273,7 @@ export class EvolutionTriageBudget {
       if (!match) return null
       const parsed = JSON.parse(match[0]) as { skip?: boolean; ruleText?: unknown; sourceKind?: unknown }
       if (parsed.skip || typeof parsed.ruleText !== 'string' || !parsed.ruleText.trim()) return null
-      const ruleText = parsed.ruleText.trim().slice(0, 240)
+      const ruleText = parsed.ruleText.trim()
       if (detectL4OrSecretLeak(ruleText).leaked) return null
       const sourceKind = parsed.sourceKind === 'style_rule' ? 'style_rule' : 'preference'
       return { ruleText, sourceKind }

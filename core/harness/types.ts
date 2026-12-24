@@ -586,6 +586,7 @@ export interface SessionProgressTracker {
   lastProgressAt: number
   lastSignature: string
   noProgressPolls: number
+  exemptSince?: number
 }
 
 export function isolatedGitEnv(): NodeJS.ProcessEnv {
@@ -601,7 +602,6 @@ export function defaultWorktreePreparer(input: WorktreePreparationInput): Worktr
   const baseCwd = resolve(input.repoCwd)
   const worktreesRoot = join(migrateWorktreesRoot(baseCwd), input.runId)
   const worktreePath = join(worktreesRoot, input.sessionId)
-  mkdirSync(worktreesRoot, { recursive: true })
   const gitEnv = isolatedGitEnv()
 
   let isGitRepo = false
@@ -616,24 +616,47 @@ export function defaultWorktreePreparer(input: WorktreePreparationInput): Worktr
     isGitRepo = false
   }
 
-  if (isGitRepo) {
-    const branchName = input.branchName ?? `harness/${input.runId}/${input.sessionId}`.replace(/[^a-zA-Z0-9/_-]/g, '-')
-    if (!existsSync(worktreePath)) {
-      try {
-        execFileSync(
-          'git',
-          ['-C', baseCwd, 'worktree', 'add', '-b', branchName, worktreePath, input.baseRef ?? 'HEAD'],
-          { stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv },
-        )
-        return { worktreePath, usedGitWorktree: true, branchName }
-      } catch {
-        // Fall back to clean directory if HEAD is unborn or worktree creation fails
-      }
-    }
+  if (!isGitRepo) {
+    return { worktreePath, usedGitWorktree: false }
   }
 
-  mkdirSync(worktreePath, { recursive: true })
-  return { worktreePath, usedGitWorktree: false }
+  mkdirSync(worktreesRoot, { recursive: true })
+  const branchName = input.branchName ?? `harness/${input.runId}/${input.sessionId}`.replace(/[^a-zA-Z0-9/_-]/g, '-')
+  if (existsSync(worktreePath)) {
+    try {
+      const existingOut = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--is-inside-work-tree'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        env: gitEnv,
+      }).trim()
+      if (existingOut === 'true') {
+        return { worktreePath, usedGitWorktree: true, branchName }
+      }
+    } catch {
+      return { worktreePath, usedGitWorktree: false }
+    }
+    return { worktreePath, usedGitWorktree: false }
+  }
+
+  try {
+    execFileSync(
+      'git',
+      ['-C', baseCwd, 'worktree', 'add', '-b', branchName, worktreePath, input.baseRef ?? 'HEAD'],
+      { stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv },
+    )
+    return { worktreePath, usedGitWorktree: true, branchName }
+  } catch {
+    return { worktreePath, usedGitWorktree: false }
+  }
+}
+
+export interface QueuedSessionLaunch {
+  runId: string
+  sessionId: string
+  op?: 'launch' | 'resume'
+  launch: LaunchSessionInput
+  enqueuedAt: number
+  reason: string
 }
 
 export interface SpecEnforcementOverrides {
@@ -721,6 +744,12 @@ export interface HarnessCoreState {
   readonly sessionToolsDeny: Map<string, Set<string>>
   readonly inflightSpawns: Map<string, Promise<SpawnResult>>
   readonly inflightHandoffs: Map<string, Promise<HandoffResult>>
+  readonly queuedLaunches: QueuedSessionLaunch[]
+  readonly deferredTaskLaunches: Map<string, LaunchSessionInput>
+  readonly sessionRetryCounts: Map<string, number>
+  readonly activeToolCalls: Map<string, number>
+  onSessionTurnSettled?: (sessionId: string, summaryText: string, stoppedReason?: string) => Promise<void> | void
+  onSessionSlotFreed?: () => void
 
   closed: boolean
 

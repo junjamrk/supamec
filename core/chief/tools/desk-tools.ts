@@ -3,6 +3,7 @@ import { freshnessOf } from '../../capabilities.ts'
 import { buildFunnelView } from '../../derive/funnel.ts'
 import type { Ref } from '../../domain.ts'
 import { NoteRefusedError } from '../../knowledge/assistant-notes.ts'
+import { inspectClueFramesAndReadiness } from '../../knowledge/fixed-context-data.ts'
 import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
 import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import { inferMemorySensitivity } from '../../knowledge/memory/signals.ts'
@@ -168,6 +169,17 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
       const filterProject = <T extends { project?: string }>(items: readonly T[]) =>
         (input.project ? items.filter(i => i.project === input.project) : items).slice(0, cap)
 
+      const clueAccess = {
+        caller: resolveChiefReadCaller(ctx),
+        maxSensitivity: ctx.maxSensitivity ?? (resolveChiefReadCaller(ctx) === 'external' ? 'normal' : 'l4'),
+        streamSensitivity: ctx.streamSensitivity,
+        entitySensitivity: ctx.entitySensitivity,
+        excludedStreams: ctx.excludedStreams,
+        onTaintObserved: ctx.onTaintObserved,
+      } as const
+      const clueInspection = inspectClueFramesAndReadiness(ctx.store, ctx.owner, now, clueAccess)
+      const clueByCardId = new Map(clueInspection.cards.map(c => [c.matterId, c]))
+
       const summarizeFunnel = (
         items: typeof funnel.L1,
         semanticDisposition: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief',
@@ -182,6 +194,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
               if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`stream:${s}`])
             }
           }
+          const clueMeta = clueByCardId.get(entry.id)
           return {
             disposition: semanticDisposition,
             kind: entry.kind,
@@ -194,6 +207,9 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
             freshness: entry.freshness ?? 'UNVERIFIED',
             dueAt: entry.dueAt ?? null,
             reason: scrubLegacyTierTokens(entry.reason ?? ''),
+            clueFrameId: clueMeta?.clueFrameId ?? (entry.item?.entityKey ? `clue:${entry.item.entityKey}` : null),
+            canStart: clueMeta ? clueMeta.readiness.canStart : true,
+            ...(clueMeta?.readiness.pausedBecause ? { pausedBecause: clueMeta.readiness.pausedBecause } : {}),
             ...(entry.candidate?.entityKey ? { entityKey: entry.candidate.entityKey } : {}),
             ...(entry.candidate?.anchor ? { anchor: entry.candidate.anchor, stream: entry.candidate.stream } : {}),
             ...(entry.item?.entityKey ? { entityKey: entry.item.entityKey, direction: entry.item.direction } : {}),
@@ -215,6 +231,8 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
       return {
         asOf: now.toISOString(),
         counts,
+        clueFrames: clueInspection.clueFrames,
+        lines: clueInspection.lines,
         ...(mode === 'all' || mode === 'interrupt' ? { interrupt: summarizeFunnel(interruptAll, 'interrupt') } : {}),
         ...(mode === 'all' || mode === 'pending_me' ? { pending_me: summarizeFunnel(pendingMeAll, 'pending_me') } : {}),
         ...(mode === 'all' || mode === 'waiting_other' ? { waiting_other: summarizeFunnel(waitingOtherAll, 'waiting_other') } : {}),
@@ -300,6 +318,9 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
     inputSchema: manageMemorySchema,
     readOnly: false,
     execute(input, ctx) {
+      if (ctx.store.knowledgeJournal.isMemoryPaused(ctx.owner).paused) {
+        return { ok: false, blocked: true, reason: 'memory_paused', items: [] }
+      }
       const access = toolMemory(ctx)
       if (!access) return { ok: false, blocked: true }
       const at = ctx.clock.now().getTime()
@@ -511,4 +532,46 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
     manageMemory as McpShapeTool,
     createDraft as McpShapeTool,
   ]
+}
+
+export function createClueChiefTools(): readonly McpShapeTool[] {
+  const inspectClueFrames: McpShapeTool<{ clueFrameId?: string }> = {
+    name: 'inspect_clue_frames',
+    description: '读取当前线索框（Clue Frames）、等待/先后/冲突连线（wait/order/conflict）、每张卡片是否可开始（canStart）及暂停原因，以及按线索分组的简报视图。只读。',
+    inputSchema: z.object({ clueFrameId: z.string().trim().min(1).optional() }).strict(),
+    readOnly: true,
+    execute(input, ctx) {
+      const clueAccess = {
+        caller: resolveChiefReadCaller(ctx),
+        maxSensitivity: ctx.maxSensitivity ?? (resolveChiefReadCaller(ctx) === 'external' ? 'normal' : 'l4'),
+        streamSensitivity: ctx.streamSensitivity,
+        entitySensitivity: ctx.entitySensitivity,
+        excludedStreams: ctx.excludedStreams,
+        onTaintObserved: ctx.onTaintObserved,
+      } as const
+      const view = inspectClueFramesAndReadiness(ctx.store, ctx.owner, ctx.clock.now(), clueAccess)
+      const cards = input.clueFrameId
+        ? view.cards.filter(c => (c.clueFrameId ?? 'unframed') === input.clueFrameId)
+        : view.cards
+      const cardSet = new Set(cards.map(c => c.matterId))
+      const lines = input.clueFrameId
+        ? view.lines.filter(l => cardSet.has(l.fromId) || cardSet.has(l.toId))
+        : view.lines
+      const clueFrames = input.clueFrameId
+        ? view.clueFrames.filter(f => f.clueFrameId === input.clueFrameId)
+        : view.clueFrames
+      return {
+        clueFrames,
+        cards,
+        lines,
+        briefingGroups: clueFrames.map(frame => ({
+          clueFrameId: frame.clueFrameId,
+          readyCount: frame.readyCards,
+          blockedCount: frame.blockedOrWaitingCards,
+          items: cards.filter(c => (c.clueFrameId ?? 'unframed') === frame.clueFrameId),
+        })),
+      }
+    },
+  }
+  return [inspectClueFrames as McpShapeTool]
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { HarnessFacade } from '../harness/facade.ts'
 import { maxSensitivityLevel } from '../harness/schema.ts'
 import type { HarnessStore } from '../harness/store.ts'
@@ -12,7 +13,6 @@ import type { TrustTag } from '../knowledge/trust.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { RecommendedHarnessPlan } from './intent-router.ts'
-import { containsAnyAsciiWord, containsAnyPhrase, findFirstMatchedPhrase } from './lexicon-match.ts'
 import type { PostTurnEvolutionPayload } from './stage-types.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from './tools.ts'
 
@@ -72,24 +72,64 @@ export async function evaluateChiefBeforeToolCall(params: {
     })
     if (verdict.decision !== 'always_allow') {
       if (verdict.decision === 'require_approval') {
-        params.onApprovalBlocked('policy_approval_required')
-        params.durableStore.updateSession(
-          params.sessionId,
-          { state: 'blocked', blockedReason: 'policy_approval_required', hasLiveExec: false },
-          params.now(),
-        )
-        params.durableStore.appendEvent({
-          runId: params.runId,
-          sessionId: params.sessionId,
-          kind: 'approval.required',
-          taintTags: [...params.turnTaintTags],
-          payload: { toolName: params.toolName, reason: verdict.reason, blockedReason: 'policy_approval_required' },
-          nowMs: params.now(),
-        })
-        queueMicrotask(() => params.onAbortLoop())
-        return { block: true, reason: `policy_approval_required: ${verdict.reason}` }
+        const atMs = params.now()
+        // G5: Check if owner already approved a pending decision gate for this session & tool
+        const consumed =
+          params.durableStore.approvals.consumeGrant(params.sessionId, evalToolName, atMs)
+          || (evalToolName !== params.toolName && params.durableStore.approvals.consumeGrant(params.sessionId, params.toolName, atMs))
+        if (!consumed) {
+          let approvalId: string
+          const existingPending = params.durableStore.approvals
+            .listPending({ runId: params.runId, sessionId: params.sessionId })
+            .find(a => a.toolName === evalToolName || a.toolName === params.toolName)
+          if (existingPending) {
+            approvalId = existingPending.approvalId
+          } else {
+            try {
+              const created = params.durableStore.approvals.create({
+                approvalId: `appr_${randomUUID().replace(/-/g, '')}`,
+                runId: params.runId,
+                sessionId: params.sessionId,
+                owner: params.owner,
+                toolName: evalToolName,
+                title: `${params.toolName}: ${verdict.reason}`,
+                args: safeArgs,
+                reason: verdict.reason,
+                source: 'loop',
+                createdAt: atMs,
+              })
+              approvalId = created.approvalId
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err)
+              return { block: true, reason: `approval_gate_unavailable: ${detail}` }
+            }
+          }
+          params.onApprovalBlocked('policy_approval_required')
+          params.durableStore.updateSession(
+            params.sessionId,
+            { state: 'blocked', blockedReason: 'policy_approval_required', hasLiveExec: false },
+            atMs,
+          )
+          params.durableStore.appendEvent({
+            runId: params.runId,
+            sessionId: params.sessionId,
+            kind: 'approval.required',
+            taintTags: [...params.turnTaintTags],
+            payload: {
+              approvalId,
+              toolName: params.toolName,
+              evalToolName,
+              reason: verdict.reason,
+              blockedReason: 'policy_approval_required',
+            },
+            nowMs: atMs,
+          })
+          queueMicrotask(() => params.onAbortLoop())
+          return { block: true, reason: `policy_approval_required: ${verdict.reason}` }
+        }
+      } else {
+        return { block: true, reason: verdict.reason }
       }
-      return { block: true, reason: verdict.reason }
     }
   }
   if (params.hookBus) {
@@ -165,21 +205,10 @@ export function emitChiefPostTurnSignals(params: {
   const { question, rawAnswer, validatedAnswer, validationOutcome, violations, turnSensitivity, baseCtx, runId, sessionId, nowMs, emitSignal } = params
   const signalBrain = turnSensitivity === 'l4' ? 'private' : 'work'
   const signalSensitivity = turnSensitivity === 'l4' ? 'l4' : turnSensitivity === 'unknown' ? 'unknown' : 'normal'
-  const VERBAL_CUES = [
-    '以后', '下次', '记住', '不要再', '别再', '别用', '不要用', '应该用', '改用', '必须先', '请记住',
-    'never again', "don't ever", 'always use', 'from now on', 'stop doing',
-  ] as const
-  const CODING_WORDS = ['test', 'ts', 'git', 'bash', 'lint', 'build', 'typecheck'] as const
-  const STYLE_PHRASES = ['语气', '回复', '格式', '风格', '中文', '英文'] as const
-  const matchedCue = findFirstMatchedPhrase(question, VERBAL_CUES)
-  if (matchedCue && baseCtx.origin !== 'system_observation') {
-    const qLower = question.toLowerCase()
-    const target =
-      qLower.includes('代码') || containsAnyAsciiWord(qLower, CODING_WORDS)
-        ? 'coding'
-        : containsAnyPhrase(qLower, STYLE_PHRASES) || containsAnyAsciiWord(qLower, ['style'])
-          ? 'style'
-          : 'general'
+  const DIRECTIVE_CORRECTION_RE =
+    /^(?:[\s，,。.]*(?:请?记住|以后|下次|从现在起|\bremember\b|\bfrom now on\b))|(?:不要再|别再|\bnever again\b|\bdon't ever\b|\balways use\b)/iu
+  const directiveMatch = baseCtx.origin === 'owner_local' ? DIRECTIVE_CORRECTION_RE.exec(question) : null
+  if (directiveMatch) {
     emitSignal({
       kind: 'verbal_correction',
       owner: baseCtx.owner,
@@ -187,7 +216,12 @@ export function emitChiefPostTurnSignals(params: {
       brain: signalBrain,
       sensitivity: signalSensitivity,
       createdAt: new Date(nowMs).toISOString(),
-      payload: { message: question.slice(0, 600), target, sessionId, patternMatched: matchedCue },
+      payload: {
+        message: question.slice(0, 600),
+        target: 'general',
+        sessionId,
+        patternMatched: directiveMatch[0].trim(),
+      },
     } satisfies Partial<LearningSignal>)
   }
   if (validationOutcome === 'degraded' && violations.length > 0) {

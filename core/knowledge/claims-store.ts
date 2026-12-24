@@ -1,11 +1,18 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain-memory-controls.ts'
 import { ensureClaimsStoreSchema } from '../storage/migrations/knowledge-v3.ts'
+import {
+  cascadingForgetClaimsInDb,
+  inspectForgetTargetClaimsInDb,
+  updateClaimInDb,
+} from './claims-store/mutations.ts'
 import { ClaimQueries } from './claims-store/queries.ts'
 import { ProjectClaims } from './claims-store/project.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
-import type { DatabaseSync } from 'node:sqlite'
 import {
   claimAt,
   getClaimDb,
+  isMemoryPausedInDb,
   listSlotClaimsDb,
   queryClaimsInDb,
   reconcileClaimInDb,
@@ -108,7 +115,10 @@ export class ClaimsStore extends ClaimQueries {
     this.nowMs = nowMs
     this.onLearningSignal = options.onLearningSignal
     if (options.onClaimsChanged) this.changeListeners.add(options.onClaimsChanged)
-    if (options.initialize !== false) ensureClaimsStoreSchema(db)
+    if (options.initialize !== false) {
+      ensureClaimsStoreSchema(db)
+      ensureBrainMemoryControlsSchema(db)
+    }
   }
 
   /** Standalone instance for tools, tests and engines that own their database. Production code uses `Store.claims`. */
@@ -169,6 +179,7 @@ export class ClaimsStore extends ClaimQueries {
   }
 
   listEvidenceRows(owner: string, subjectId?: string, predicate?: string) {
+    if (isMemoryPausedInDb(this.db, owner)) return []
     return this.db.prepare(`
       SELECT * FROM kb_claims WHERE owner = ? AND (? IS NULL OR subject_id = ?) AND (? IS NULL OR predicate = ?)
       ORDER BY t_valid_from DESC, t_recorded_at DESC
@@ -176,15 +187,18 @@ export class ClaimsStore extends ClaimQueries {
   }
 
   getEvidenceRow(owner: string, claimId: string) {
+    if (isMemoryPausedInDb(this.db, owner)) return undefined
     return this.db.prepare('SELECT * FROM kb_claims WHERE owner = ? AND claim_id = ?').get(owner, claimId)
   }
 
   getClaim(owner: string, claimId: string): KbClaimRecord | null {
+    if (isMemoryPausedInDb(this.db, owner)) return null
     return getClaimDb(this.db, owner, claimId)
   }
 
   /** 到期清理可能还没跑。按给定时点判断这条证据是否仍有效。 */
   getClaimAt(owner: string, claimId: string, at: string): KbClaimRecord | null {
+    if (isMemoryPausedInDb(this.db, owner)) return null
     const row = this.getEvidenceRow(owner, claimId)
     return row ? claimAt(row, at, at) : null
   }
@@ -197,6 +211,7 @@ export class ClaimsStore extends ClaimQueries {
     qualifier = '',
     includeInactive = false,
   ): KbClaimRecord[] {
+    if (isMemoryPausedInDb(this.db, owner)) return []
     return listSlotClaimsDb(this.db, owner, brain, subjectId, predicate, qualifier, includeInactive)
   }
 
@@ -210,6 +225,7 @@ export class ClaimsStore extends ClaimQueries {
     opts: Parameters<ClaimQueries['verifiedFactCandidates']>[0] & { dreamId: string },
     reviewed: readonly string[],
   ): string[] {
+    if (isMemoryPausedInDb(this.db, opts.owner)) return []
     const promoted = this.withSavepoint(() => {
       const ids = this.verifiedFactCandidates(opts).filter(id => reviewed.includes(id))
       const record = this.db.prepare(`
@@ -229,6 +245,7 @@ export class ClaimsStore extends ClaimQueries {
   }
 
   revertDreamPromotions(owner: string, brain: BrainKind, dreamId: string): void {
+    if (isMemoryPausedInDb(this.db, owner)) return
     const reverted = this.db.prepare(`
       UPDATE kb_claims AS c SET decay_tier = CASE s.source_ref WHEN :week THEN 'event_1w' ELSE 'commitment_3m' END
       FROM kb_claim_sources s
@@ -244,6 +261,7 @@ export class ClaimsStore extends ClaimQueries {
     nodeB: string,
     opts: { reason?: string; nowMs?: number } = {},
   ): boolean {
+    if (isMemoryPausedInDb(this.db, owner)) return false
     try {
       const hasTable = Boolean(
         this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
@@ -290,6 +308,7 @@ export class ClaimsStore extends ClaimQueries {
     nowMsArg?: number,
     ttlDays = 14,
   ): Array<{ owner: string; nodeA: string; nodeB: string; reason: string; createdAtMs: number; readdBlockedUntilIso: string }> {
+    if (isMemoryPausedInDb(this.db, owner)) return []
     try {
       const hasTable = Boolean(
         this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
@@ -319,6 +338,7 @@ export class ClaimsStore extends ClaimQueries {
   }
 
   upvoteClaim(owner: string, claimId: string, atIso?: string): KbClaimRecord | null {
+    if (isMemoryPausedInDb(this.db, owner)) throw new Error('Memory is paused by owner')
     const existing = this.getClaim(owner, claimId)
     if (!existing) return null
     const ts = atIso ?? new Date(this.nowMs()).toISOString()
@@ -335,6 +355,7 @@ export class ClaimsStore extends ClaimQueries {
     claimId: string,
     opts: { readdBlockedDays?: number, atIso?: string } = {},
   ): KbClaimRecord | null {
+    if (isMemoryPausedInDb(this.db, owner)) throw new Error('Memory is paused by owner')
     const existing = this.getClaim(owner, claimId)
     if (!existing || existing.status === 'retracted') return existing
     const atMs = opts.atIso ? Date.parse(opts.atIso) : this.nowMs()
@@ -353,11 +374,60 @@ export class ClaimsStore extends ClaimQueries {
     return this.getClaim(owner, claimId)
   }
 
+  updateClaim(
+    owner: string,
+    claimId: string,
+    patch: {
+      value?: unknown
+      qualifier?: string
+      status?: ClaimStatus
+      confidence?: number
+      trustTag?: import('./trust.ts').TrustTag
+    },
+  ): KbClaimRecord | null {
+    return updateClaimInDb({
+      db: this.db,
+      nowMs: this.nowMs,
+      withSavepoint: work => this.withSavepoint(work),
+      retractClaim: (o, cid) => this.retractClaim(o, cid),
+      notifyChanged: b => this.notifyChanged(b),
+      owner,
+      claimId,
+      patch,
+    })
+  }
+
+  inspectForgetTargetClaims(
+    owner: string,
+    targetQueryOrId: string,
+    opts: { brains?: readonly BrainKind[]; claimId?: string } = {},
+  ): Array<{ claimId: string; brain: BrainKind; subjectId: string; valueText?: string; factToken: string }> {
+    return inspectForgetTargetClaimsInDb(this.db, owner, targetQueryOrId, opts)
+  }
+
+  cascadingForgetClaims(
+    owner: string,
+    targetQueryOrId: string,
+    opts: { brains?: readonly BrainKind[]; claimId?: string; nowMs?: number } = {},
+  ): { purgedClaimIds: string[]; touchedBrains: BrainKind[]; touchedSubjects: string[]; forgottenFactTokens: string[] } {
+    return cascadingForgetClaimsInDb({
+      db: this.db,
+      nowMs: this.nowMs,
+      withSavepoint: work => this.withSavepoint(work),
+      recordBlockedEdgeTombstone: (o, a, b, ropts) => this.recordBlockedEdgeTombstone(o, a, b, ropts),
+      notifyChanged: b => this.notifyChanged(b),
+      owner,
+      targetQueryOrId,
+      opts,
+    })
+  }
+
   resolveContested(
     owner: string,
     winnerClaimId: string,
     opts: { atIso?: string } = {},
   ): KbClaimRecord | null {
+    if (isMemoryPausedInDb(this.db, owner)) throw new Error('Memory is paused by owner')
     const winner = this.getClaim(owner, winnerClaimId)
     if (!winner || (winner.status !== 'contested' && winner.status !== 'active')) return null
     const atIso = new Date(opts.atIso ?? this.nowMs()).toISOString()
@@ -391,6 +461,7 @@ export class ClaimsStore extends ClaimQueries {
     maxSensitivity?: SensitivityLevel
     isExternalCaller?: boolean
     limit?: number
+    ignorePause?: boolean
   }): Array<KbClaimRecord & { effectiveRankWeight: number }> {
     return queryClaimsInDb(this.db, this.nowMs, opts, this.projectClaims)
   }
@@ -458,6 +529,20 @@ export class ClaimsStore extends ClaimQueries {
     const createdAt = input.createdAt ?? new Date(this.nowMs()).toISOString()
     const signalId = input.signalId ?? stableId('sig', [input.owner, input.kind, input.scopeKey ?? '', input.payload, createdAt])
     const payloadJson = JSON.stringify(input.payload ?? {})
+    if (isMemoryPausedInDb(this.db, input.owner)) {
+      return {
+        signalId,
+        owner: input.owner,
+        kind: input.kind,
+        scopeKey: input.scopeKey ?? null,
+        brain,
+        sensitivity,
+        payload: input.payload ?? {},
+        payloadJson,
+        processedByDreamId: 'paused_skipped',
+        createdAt,
+      }
+    }
 
     this.db.prepare(`
       INSERT INTO learning_signals(
@@ -488,6 +573,7 @@ export class ClaimsStore extends ClaimQueries {
     unprocessedOnly?: boolean
     limit?: number
   }): LearningSignalRecord[] {
+    if (isMemoryPausedInDb(this.db, opts.owner)) return []
     const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)))
     const rows = this.db.prepare(`
       SELECT * FROM learning_signals
@@ -518,6 +604,7 @@ export class ClaimsStore extends ClaimQueries {
   }
 
   markSignalsProcessed(owner: string, signalIds: readonly string[], dreamId: string): number {
+    if (isMemoryPausedInDb(this.db, owner)) return 0
     if (signalIds.length === 0) return 0
     const placeholders = signalIds.map(() => '?').join(', ')
     const res = this.db.prepare(`
@@ -538,6 +625,7 @@ export class ClaimsStore extends ClaimQueries {
     action: 'hard_block' | 'redact'
     createdAt?: string
   }): DisclosureRuleRecord {
+    if (isMemoryPausedInDb(this.db, input.owner)) throw new Error('Memory is paused by owner')
     const ruleId = input.ruleId ?? stableId('disc', [input.owner, input.scopeKey, input.pattern])
     const createdAt = input.createdAt ?? new Date(this.nowMs()).toISOString()
     this.db.prepare(`

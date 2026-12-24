@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import { defineAgentToolSchema, type DefineAgentToolInput } from '../../harness/agent-spec.ts'
-import { hasHelperBinding, listHelperSpecs } from '../../harness/helper-spec.ts'
+import { defaultAssistantDescription, hasHelperBinding, listHelperSpecs } from '../../harness/helper-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../../harness/chief-spec.ts'
 import {
   checkedAgentSpecElevation,
@@ -87,7 +87,12 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         const self = store.getSession(ctx.sessionId)?.agentSpecId
         const specs = listHelperSpecs(store, ctx.owner)
           .filter(spec => spec.specId !== self && hasHelperBinding(spec))
-          .map(({ specId, name, description }) => ({ specId, name, description }))
+          .map(spec => ({
+            specId: spec.specId,
+            name: spec.name,
+            description: defaultAssistantDescription(spec),
+            workspacePermission: spec.workspacePermission,
+          }))
         return { ok: true, count: specs.length, specs }
       }
       if (ctx.agentSpecSync?.listSpecs && !input.includeDeleted) {

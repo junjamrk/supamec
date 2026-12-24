@@ -1,10 +1,5 @@
-import {
-  harnessAddAgentRequest,
-  harnessApprovalResolveRequest,
-  harnessBoardPostRequest,
-  harnessCreateRunRequest,
-  harnessStopRunRequest,
-} from '../schemas.ts'
+import { z } from 'zod'
+import { harnessAddAgentRequest, harnessApprovalResolveRequest, harnessBoardPostRequest, harnessCreateRunRequest, harnessStopRunRequest } from '../schemas.ts'
 import { openEventStream, reply, type RouteResponse } from '../contract.ts'
 import {
   createHarnessRun, createHarnessTask, getHarnessRun, listHarnessApprovals, listHarnessBoardMessages, listHarnessRuns, listHarnessTasks,
@@ -720,6 +715,62 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       ...(enriched?.slowSourceLabel ? { slowSourceLabel: enriched.slowSourceLabel } : {}),
     })
     return true
+  }
+
+  if (path.length === 6 && path[3] === 'runs' && path[4] && ['cockpit', 'pause', 'resume', 'budget'].includes(path[5] ?? '')) {
+    const runId = path[4]
+    const action = path[5]!
+    const run = deps.harness.store.getRun(runId)
+    if (!run || run.owner !== owner) { respond(res, 404, { error: `Run not found: ${runId}` }); return true }
+    const facade = deps.harness as unknown as {
+      getRunCockpit?: (id: string) => unknown
+      pauseRun?: (id: string, reason?: string) => Promise<unknown>
+      resumeRun?: (id: string) => Promise<unknown>
+      setRunBudgetCeiling?: (id: string, ceiling: number | null) => Promise<unknown>
+    }
+    if (action === 'cockpit') {
+      if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
+      if (!auth.isOwnerToken || auth.owner !== owner) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true
+      }
+      respond(res, 200, { cockpit: facade.getRunCockpit ? facade.getRunCockpit(runId) : { runId, state: run.state } })
+      return true
+    }
+    if (!auth.isOwnerToken || auth.owner !== owner || resolveRequestProvenance(req, auth).untrusted) {
+      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true
+    }
+    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
+    const body = (await readJsonOptional(req)) as Record<string, unknown> | undefined
+    if (action === 'pause') {
+      const reason = typeof body?.reason === 'string' ? body.reason : undefined
+      const cockpit = await facade.pauseRun?.(runId, reason)
+      respond(res, 200, { cockpit })
+      return true
+    }
+    if (action === 'resume') {
+      const cockpit = await facade.resumeRun?.(runId)
+      respond(res, 200, { cockpit })
+      return true
+    }
+    if (action === 'budget') {
+      const budgetSchema = z.object({
+        budgetCeilingUsd: z.number().positive().nullable().optional(),
+        budget_ceiling_usd: z.number().positive().nullable().optional(),
+      }).strict().refine(
+        b => b.budgetCeilingUsd !== undefined || b.budget_ceiling_usd !== undefined,
+        { message: 'budgetCeilingUsd must be a positive number or null' },
+      )
+      const parsedBudget = budgetSchema.safeParse(body ?? {})
+      if (!parsedBudget.success) {
+        throw new ApiError(400, 'budgetCeilingUsd must be a positive number or null')
+      }
+      const ceiling = parsedBudget.data.budgetCeilingUsd !== undefined
+        ? parsedBudget.data.budgetCeilingUsd
+        : (parsedBudget.data.budget_ceiling_usd ?? null)
+      const cockpit = await facade.setRunBudgetCeiling?.(runId, ceiling)
+      respond(res, 200, { cockpit })
+      return true
+    }
   }
 
   if (await handleHarnessSpecAndSessionRoutes(ctx)) {

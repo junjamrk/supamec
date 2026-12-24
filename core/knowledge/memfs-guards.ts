@@ -214,8 +214,8 @@ const SECRET_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: 'OpenAI/Anthropic API key', re: /\b(?:sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,})\b/u },
   { label: 'GitHub/GitLab token', re: /\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,}|glpat-[A-Za-z0-9_-]{20,})\b/u },
   { label: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/u },
-  { label: 'Bearer/Core token', re: /\b(?:(?:MEC|AIU)_CORE_TOKEN\s*[:=]\s*\S+|Bearer\s+[A-Za-z0-9._-]{24,})\b/iu },
-  { label: 'Explicit password/secret assignment', re: /\b(?:password|passwd|secret_key|api_secret|private_token)\s*[:=]\s*["']?[^\s"']{6,}/iu },
+  { label: 'Bearer/Core token', re: /\b(?:(?:MEC|AIU)_CORE_TOKEN\s*[:=]\s*["']?(?!(?:(?:\.{2,}|\*{3,}|x{4,}|<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|(?:your|example|sample|dummy|placeholder|redacted)(?:[_-](?:api[_-]?key|token|key|secret|here))?)(?:["'\s,;)\]]|$)))\S{6,}|Bearer\s+(?!(?:(?:\.{2,}|\*{3,}|x{4,}|<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|(?:your|example|sample|dummy|placeholder|redacted|token)(?:[_-](?:api[_-]?key|token|key|secret|here))?)(?:["'\s,;)\]]|$)))[\w.+/=-]{20,})/iu },
+  { label: 'Explicit password/secret assignment', re: /\b(?:password|passwd|secret|secret[_-]?(?:access[_-]?)?key|api[_-]?(?:key|secret)|private[_-]?key|(?:access|auth|private|refresh|core)[_-]?token)\s*[:=]\s*["']?(?!(?:(?:\.{2,}|\*{3,}|x{4,}|<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|(?:process|import\.meta)\.env\.[A-Za-z_]\w*|(?:your|example|sample|dummy|placeholder|redacted|changeme|replace[_-]?me|insert[_-]?here|todo)(?:[_-](?:api[_-]?key|token|secret|password|key|value|here))?|none|null|undefined|empty|default|string|123456)(?:["'\s,;)\]]|$)))[^\s"']{6,}/iu },
   { label: 'L4 sensitivity marker in work-brain', re: /(?:^|\n)sensitivity:\s*l4\b/imu },
   { label: 'private-brain cross-reference', re: /\bprivate[-_]brain\b/iu },
 ]

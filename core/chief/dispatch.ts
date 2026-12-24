@@ -1,5 +1,5 @@
 import { resolveEffectiveMemoryScope, type AgentSpec } from '../harness/agent-spec.ts'
-import { chiefSpecId } from '../harness/chief-spec.ts'
+import { chiefSpecId, isChiefSpec } from '../harness/chief-spec.ts'
 import { maxSensitivityLevel, type HarnessSession } from '../harness/schema.ts'
 import type { HarnessStore } from '../harness/store.ts'
 import type { ModelRouter } from '../model/router.ts'
@@ -93,7 +93,10 @@ export function scopeChiefContext(
   const scope = resolveEffectiveMemoryScope(spec.memoryScope, { isExternal: !firstPartyModel })
   const noBrain = scope.scope === 'none' || scope.scope === 'run'
   const loader = ctx.skillLoader
-  const skills = new Set(spec.skills)
+  const hasExplicitSkillAllowlist = isChiefSpec(spec)
+    ? (ctx.store?.harness?.hasConfiguredAgentSkills?.(spec.specId) ?? false)
+    : true
+  const skills = hasExplicitSkillAllowlist ? new Set(spec.skills) : null
   const baseCtx: typeof ctx = {
     ...ctx,
     firstPartyModel,
@@ -101,11 +104,13 @@ export function scopeChiefContext(
       ? ctx.maxSensitivity : 'normal',
     ...(noBrain ? { memoryRouter: undefined, dualBrain: undefined, dreamEngine: undefined } : {}),
     ...(scope.projectSlug ? { appliesTo: [scope.projectSlug] } : {}),
-    skillLoader: loader && {
-      formatSkillIndexPrompt: loader.formatSkillIndexPrompt ? () => loader.formatSkillIndexPrompt!([...skills]) : undefined,
-      listSkills: async () => (await loader.listSkills?.() ?? []).filter(s => skills.has(s.name)),
-      readSkill: name => skills.has(name) ? loader.readSkill?.(name) ?? loader.getSkill?.(name) ?? null : null,
-    },
+    skillLoader: loader && (skills === null
+      ? loader
+      : {
+          formatSkillIndexPrompt: loader.formatSkillIndexPrompt ? () => loader.formatSkillIndexPrompt!([...skills]) : undefined,
+          listSkills: async () => (await loader.listSkills?.() ?? []).filter(s => skills.has(s.name)),
+          readSkill: name => skills.has(name) ? loader.readSkill?.(name) ?? loader.getSkill?.(name) ?? null : null,
+        }),
   }
   return { baseCtx, noBrain }
 }

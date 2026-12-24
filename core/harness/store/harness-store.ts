@@ -781,19 +781,11 @@ export class HarnessStore {
   }
 
   // ---- Durable Wakeup Queue ----
-
+  hasConfiguredAgentSkills(specId: string): boolean { return this.runsAndSpecs.hasConfiguredAgentSkills(specId) }
+  deleteUnclaimedTasks(taskIds: readonly string[], activeClaimers: ReadonlySet<string>): number { return this.sessionsAndTasks.deleteUnclaimedTasks(taskIds, activeClaimers) }
   pendingWakeupTargets() { return this.boardAndWakeups.pendingWakeupTargets() }
   claimWakeupBatch(...args: Parameters<BoardAndWakeupsStore['claimWakeupBatch']>) { return this.boardAndWakeups.claimWakeupBatch(...args) }
-
-  enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem {
-    return this.boardAndWakeups.enqueueWakeup(input)
-  }
-
-  listPendingWakeups(targetSessionId?: string, opts: { limit?: number } = {}): WakeupQueueItem[] {
-    return this.boardAndWakeups.listPendingWakeups(targetSessionId, opts)
-  }
-
-  markWakeupsDelivered(ids: readonly string[], nowMs = Date.now()): number {
-    return this.boardAndWakeups.markWakeupsDelivered(ids, nowMs)
-  }
+  enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem { return this.boardAndWakeups.enqueueWakeup(input) }
+  listPendingWakeups(targetSessionId?: string, opts: { limit?: number } = {}): WakeupQueueItem[] { return this.boardAndWakeups.listPendingWakeups(targetSessionId, opts) }
+  markWakeupsDelivered(ids: readonly string[], nowMs = Date.now()): number { return this.boardAndWakeups.markWakeupsDelivered(ids, nowMs) }
 }

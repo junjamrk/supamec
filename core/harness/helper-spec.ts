@@ -4,13 +4,6 @@ import { isChiefSpec } from './chief-spec.ts'
 import { extractCanonicalRuntimeId, type AgentSpec } from './schema.ts'
 import type { HarnessStore } from './store.ts'
 
-const helperTerms = [
-  { names: ['researcher', '研究员', '调研员'], description: /\bresearch(?:er)?\b|研究|调研/u },
-  { names: ['analyst', '分析师', '分析员'], description: /\b(?:analyst|analysis)\b|分析/u },
-  { names: ['kb reader', 'knowledge base reader', '知识库检索员', '知识库助手', '知识库读者'], description: /\b(?:kb reader|knowledge base)\b|知识库|知识检索/u },
-  { names: ['verifier', '验证者', '验证员', '核验员', '核查员'], description: /\b(?:verifier|verification)\b|验证|核验|核查/u },
-]
-
 function normalize(value: string): string {
   return value.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/gu, ' ')
 }
@@ -24,26 +17,52 @@ export function listHelperSpecs(store: Pick<HarnessStore, 'listAgentSpecs'>, own
 }
 
 export function hasHelperBinding(spec: AgentSpec): boolean {
-  return Boolean(spec.model.trim() || extractCanonicalRuntimeId(spec.runtimeId) === 'acp')
+  const canonical = extractCanonicalRuntimeId(spec.runtimeId)
+  return Boolean(spec.model.trim() || canonical === 'acp' || canonical === 'internal')
 }
 
-// Existing session readers use the canonical label even when a roster entry has a different internal tag.
+export function isWritableWorkspacePermission(perm: string | null | undefined): boolean {
+  return perm === 'accept_edits' || perm === 'write' || perm === 'auto_edit'
+}
+
+export function defaultAssistantDescription(spec: {
+  name: string
+  role: string
+  runtimeId: string
+  sandboxTier?: string
+  workspacePermission?: string | null
+  description?: string | null
+}): string {
+  const explicit = spec.description?.trim()
+  if (explicit) return explicit
+  const canonical = extractCanonicalRuntimeId(spec.runtimeId)
+  const writable = spec.workspacePermission !== 'read_only'
+    && (isWritableWorkspacePermission(spec.workspacePermission) || spec.sandboxTier === 'seatbelt_rw')
+  const modeLabel = writable ? 'isolated Git worktree read/write' : 'read-only analysis'
+  if (canonical === 'codex') return `Codex CLI coding & verification assistant (${modeLabel}).`
+  if (canonical === 'claude') return `Claude Code CLI engineering assistant (${modeLabel}).`
+  if (canonical === 'opencode') return `OpenCode CLI repository assistant (${modeLabel}).`
+  if (canonical === 'acp') {
+    const prog = spec.runtimeId.includes(':') ? spec.runtimeId.split(':').slice(1).join(':') : spec.name
+    return `Probed ACP CLI assistant '${prog}' (${modeLabel}).`
+  }
+  const cleanRole = spec.role.trim() || 'assistant'
+  return `${spec.name.trim() || cleanRole} — ${cleanRole} specialist (${modeLabel}).`
+}
+
 export function helperSessionLabel(spec: AgentSpec): string {
-  const name = normalize(spec.name)
-  return helperTerms.find(term => term.names.includes(name))?.names[0] ?? spec.role
+  return spec.role.trim() || normalize(spec.name) || 'worker'
 }
 
 export function findHelperSpec(specs: readonly AgentSpec[], role: string): AgentSpec | null {
   const key = normalize(role)
-  if (!key) return null
-  const terms = helperTerms.find(t => t.names.includes(key))
-  const names = terms?.names ?? [key]
+  if (!key || key === 'worker' || key === 'helper' || key === 'assistant') return null
   const match = (spec: AgentSpec): number => {
-    if (names.includes(normalize(spec.name))) return 3
-    if (key === 'worker' || key === 'helper' || key === 'assistant') return 0
-    if (names.includes(normalize(spec.role))) return 2
+    if (normalize(spec.specId) === key) return 4
+    if (normalize(spec.name) === key) return 3
+    if (normalize(spec.role) === key) return 2
     const description = normalize(spec.description ?? '')
-    return description === key || terms?.description.test(description) ? 1 : 0
+    return description && description.split(' ').includes(key) ? 1 : 0
   }
   const globalAgentsDir = resolve(resolveMecPaths().agentsDir)
   const scope = ({ sourcePath }: AgentSpec): number => {

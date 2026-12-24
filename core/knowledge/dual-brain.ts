@@ -9,12 +9,14 @@ import type { KbSessionCommitRecord } from '../storage/knowledge-journal.ts'
 import type { ClaimsStore } from './claims-store.ts'
 import {
   buildCappedMemoryIndex,
+  computeBrainBootFingerprint,
   extractStructuredClaimsFromPage,
   extractTypedWikilinks,
   extractWikilinks,
   normalizePageSlug,
   normalizeWikilinkRelation,
   parseDualZonePage,
+  persistBrainBootFingerprint,
   renderDualZonePage,
   resolveDefaultDualBrainPaths,
   runGit,
@@ -59,12 +61,14 @@ import {
 
 export {
   buildCappedMemoryIndex,
+  computeBrainBootFingerprint,
   extractStructuredClaimsFromPage,
   extractTypedWikilinks,
   extractWikilinks,
   normalizePageSlug,
   normalizeWikilinkRelation,
   parseDualZonePage,
+  persistBrainBootFingerprint,
   renderDualZonePage,
   resolveDefaultDualBrainPaths,
   runGit,
@@ -183,8 +187,39 @@ export class DualBrainKB {
     }
     await this.privateAdapter.init()
     await this.workAdapter.init()
-    await this.reindexBrain('private')
-    await this.reindexBrain('work')
+    await this.reindexBrainIfChanged('private')
+    await this.reindexBrainIfChanged('work')
+  }
+
+  private computeBrainBootFingerprint(brain: BrainKind): string {
+    return computeBrainBootFingerprint(this.repoDirFor(brain), brain)
+  }
+
+  private async reindexBrainIfChanged(brain: BrainKind): Promise<void> {
+    const repoDir = this.repoDirFor(brain)
+    if (brain === 'work') recoverDocuments(repoDir)
+    const fp = this.computeBrainBootFingerprint(brain)
+    const adapterDb = this.adapterFor(brain).getDatabase()
+    try {
+      const row = adapterDb.prepare("SELECT value FROM kb_meta WHERE key = 'boot_index_fingerprint'")
+        .get() as { value?: string } | undefined
+      if (row?.value === fp) {
+        const docs = adapterDb.prepare("SELECT slug, body, updated_at FROM kb_docs WHERE slug NOT GLOB 'scoped/*'")
+          .all() as Array<{ slug: string; body: string; updated_at: number }>
+        this.pageIndexFor(brain).syncRepoTrees(
+          docs.map(d => ({
+            slug: String(d.slug),
+            relPath: `${String(d.slug)}.md`,
+            markdown: String(d.body),
+            updatedAtIso: new Date(Number(d.updated_at || this.nowMs())).toISOString(),
+          })),
+        )
+        return
+      }
+    } catch {
+      // Fall back to full reindex
+    }
+    await this.reindexBrain(brain)
   }
 
   private ensureGitRepo(brain: BrainKind): void {
@@ -227,7 +262,7 @@ export class DualBrainKB {
             rel === 'MEMORY.md'
             || rel === 'SOUL.md'
             || rel === 'ARCHIVE.md'
-            || rel.startsWith('system/')
+            || (rel.startsWith('system/') && rel !== 'system/about-you.md')
             || /^topics\/[^/]+\/INDEX\.md$/iu.test(rel)
           ) {
             continue
@@ -314,7 +349,9 @@ export class DualBrainKB {
       })
     }
     this.pageIndexFor(brain).syncRepoTrees(treeInputs)
-    return this.adapterFor(brain).reindexAll(docs)
+    const result = await this.adapterFor(brain).reindexAll(docs)
+    persistBrainBootFingerprint(this.repoDirFor(brain), brain, this.adapterFor(brain).getDatabase())
+    return result
   }
 
   readPage(brain: BrainKind, rawSlug: string, caller: BrainCallerKind = 'owner'): ParsedDualZonePage | null {
@@ -407,19 +444,29 @@ export class DualBrainKB {
     const sourceRef = (input.sourceRef ?? existing?.sourceRef ?? `${input.brain}:${slug}`).trim()
     const compiledTruth = input.compiledTruth !== undefined ? input.compiledTruth.trim() : (existing?.compiledTruth ?? '')
 
-    let timeline = existing?.timeline ?? ''
-    if (input.timelineEntry && input.timelineEntry.trim()) {
-      const entryLine = `- ${nowIso} | ${input.timelineEntry.trim()}`
-      timeline = input.appendTimeline !== false && timeline.trim() ? `${timeline.trim()}\n${entryLine}` : entryLine
+    let timeline = input.clearTimeline ? '' : (existing?.timeline ?? '')
+    if (input.timelineEntry !== undefined) {
+      const cleanEntry = input.timelineEntry.trim()
+      if (!cleanEntry && input.appendTimeline === false) {
+        timeline = ''
+      } else if (cleanEntry) {
+        const entryLine = /^-\s+\d{4}-\d{2}-\d{2}T/u.test(cleanEntry) ? cleanEntry : `- ${nowIso} | ${cleanEntry}`
+        timeline = input.appendTimeline !== false && timeline.trim() ? `${timeline.trim()}\n${entryLine}` : entryLine
+      }
     }
-    const mergedWikilinks = [...new Set([...(existing?.wikilinks ?? []), ...(input.wikilinks ?? [])].map(w => w.trim()).filter(Boolean))]
+    const mergedWikilinks = input.replaceMetadata
+      ? [...new Set((input.wikilinks ?? []).map(w => w.trim()).filter(Boolean))]
+      : [...new Set([...(existing?.wikilinks ?? []), ...(input.wikilinks ?? [])].map(w => w.trim()).filter(Boolean))]
+    const mergedExtraFm = input.replaceMetadata
+      ? { ...(input.extraFrontmatter ?? {}) }
+      : { ...(existing?.frontmatter ?? {}), ...(input.extraFrontmatter ?? {}) }
     const rendered = renderDualZonePage({
       slug, title, brain: input.brain, trustTag, sensitivity, sourceRef, updatedAtIso: nowIso, compiledTruth, timeline,
       wikilinks: mergedWikilinks, aliases: input.aliases, bilingualTerms: input.bilingualTerms, queries: input.queries,
-      extraFrontmatter: { ...(existing?.frontmatter ?? {}), ...(input.extraFrontmatter ?? {}) },
+      extraFrontmatter: mergedExtraFm,
     })
 
-    const writerKind = caller === 'external' ? 'external' : (trustTag === 'agent_dreamed' ? 'dream' : 'owner')
+    const writerKind = caller === 'external' ? 'external' : (trustTag === 'agent_dreamed' || trustTag === 'agent_consolidated' ? 'dream' : 'owner')
     const violations = validateMemfsWrite({ brain: input.brain, repoDir, relPath: relativePath, nextContent: rendered, previousContent: existingRaw, writer: writerKind })
     if (violations.length > 0) throw new MemfsPreCommitError(violations)
 
@@ -473,12 +520,13 @@ export class DualBrainKB {
         const commitMsg = input.commitMessage?.trim() || `kb(${input.brain}): update ${slug}`
         await runGitAsync(repoDir, ['commit', '--no-verify', '-m', commitMsg])
       }
+      persistBrainBootFingerprint(repoDir, input.brain, this.adapterFor(input.brain).getDatabase())
     })
 
     return {
       brain: input.brain, slug, filePath, relativePath, commitSha: `queued:${input.brain}:${seq}`,
       compiledTruth: parsed.compiledTruth, timeline: parsed.timeline, wikilinks: parsed.wikilinks,
-      trustTag: parsed.trustTag, sensitivity: parsed.sensitivity,
+      trustTag: parsed.trustTag === 'agent_consolidated' ? 'agent_dreamed' : parsed.trustTag, sensitivity: parsed.sensitivity,
     }
   }
 
@@ -524,6 +572,7 @@ export class DualBrainKB {
         await runGitAsync(repoDir, ['commit', '--no-verify', '-m', commitMessage?.trim() || `kb(${brain}): remove ${slug}`])
       }
       await this.adapterFor(brain).deleteDocument(slug)
+      persistBrainBootFingerprint(repoDir, brain, this.adapterFor(brain).getDatabase())
       return true
     }, repoDir, this.closing.signal)
   }

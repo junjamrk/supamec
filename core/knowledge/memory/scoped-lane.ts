@@ -7,9 +7,12 @@ import type { ScopedVectors } from './scoped-vectors.ts'
 import { WRRF_WEIGHTS } from './signals.ts'
 import type { PageCandidateAcc, RetrievalStage } from './types.ts'
 
+import { normalizeTrustTag, type TrustTag } from '../trust.ts'
+
 interface Match {
   slug: string
   excerpt: DocumentExcerpt
+  trustTag: TrustTag
   score: number
   stages: Set<RetrievalStage>
 }
@@ -20,7 +23,13 @@ function terms(text: string) {
 
 /** Visibility is applied inside each index query, before its top-k cutoff. */
 export function scopedMatches(
-  db: DatabaseSync, owner: string, focus: BrainFocus, query: string, limit: number, vectors?: ScopedVectors,
+  db: DatabaseSync,
+  owner: string,
+  focus: BrainFocus,
+  query: string,
+  limit: number,
+  vectors?: ScopedVectors,
+  allowedTags?: ReadonlySet<TrustTag> | null,
 ): Match[] {
   const scopedPrefixes = focusPrefixes(owner, focus)
   if (!scopedPrefixes.length || !query.trim()) return []
@@ -39,12 +48,15 @@ export function scopedMatches(
     projected.set(docId, { hash, score: reciprocalVote(rank, WRRF_WEIGHTS.sparse_sketch) })
   })
   const read = db.prepare(`SELECT * FROM kb_docs WHERE doc_id = ?
-    AND sensitivity = 'normal' AND trust_tag = 'third_party_untrusted'`)
+    AND sensitivity = 'normal'
+    AND (slug GLOB 'documents/*' OR trust_tag = 'third_party_untrusted')`)
   const tokens = [...terms(query)]
   const matches: Match[] = []
   for (const docId of new Set([...votes.keys(), ...projected.keys()])) {
     const row = read.get(docId)
     if (!row || !scopedPrefixes.some(prefix => String(row.slug).startsWith(prefix))) continue
+    const resolvedTrust = normalizeTrustTag(row.trust_tag, 'third_party_untrusted')
+    if (allowedTags && !allowedTags.has(resolvedTrust)) continue
     const excerpt = documentRow(row)
     const found = terms([excerpt.path, excerpt.title, excerpt.text].join(' '))
     const common = tokens.filter(term => found.has(term))
@@ -56,16 +68,22 @@ export function scopedMatches(
     if (lexical) stages.add('cjk_fts')
     if (vector) stages.add('sparse_sketch')
     const coverage = common.length / Math.max(tokens.length, 1)
-    matches.push({ slug: String(row.slug), excerpt, stages, score: (lexical + vector) * (1 + 2 * coverage) })
+    matches.push({
+      slug: String(row.slug),
+      excerpt,
+      trustTag: resolvedTrust,
+      stages,
+      score: (lexical + vector) * (1 + 2 * coverage),
+    })
   }
   return matches.sort((a, b) => b.score - a.score || a.slug.localeCompare(b.slug)).slice(0, limit)
 }
 
-export function pageOfMatch({ slug, excerpt, score, stages }: Match): PageCandidateAcc {
+export function pageOfMatch({ slug, excerpt, trustTag, score, stages }: Match): PageCandidateAcc {
   const { title, path, startLine, endLine, text, updatedAt } = excerpt
   return {
     brain: 'work', slug, title, sectionTitle: title, sectionContent: text,
-    sourceRef: `${path}#L${startLine}-L${endLine}`, trustTag: 'third_party_untrusted',
+    sourceRef: `${path}#L${startLine}-L${endLine}`, trustTag,
     sensitivity: 'normal', updatedAt, wikilinks: [], rrfScore: score, bestSectionScore: score,
     stages,
   }

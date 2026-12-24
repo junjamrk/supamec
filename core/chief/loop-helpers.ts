@@ -40,7 +40,7 @@ export async function runConcurrentSubtasksWithSlowTailAbort(
     background?: boolean
   },
 ): Promise<SlowTailConvergenceResult> {
-  if (subtasks.length === 0) {
+  if (subtasks.length === 0 || opts.abortSignal?.aborted) {
     return {
       converged: true,
       timedOut: false,
@@ -48,7 +48,7 @@ export async function runConcurrentSubtasksWithSlowTailAbort(
       evidenceSummaries: [],
       citations: [],
       completedCount: 0,
-      totalCount: 0,
+      totalCount: subtasks.length,
     }
   }
 
@@ -160,10 +160,11 @@ export function buildChiefLoopTools(params: {
   onToolObserved: (toolName: string, isNonEmptySuccess: boolean) => void
 }): HarnessLoopTool[] {
   const { turn, now, hasCanonicalQueryKb, getActiveTurn, recentToolFailures, failedCallsAndFixes, onToolObserved } = params
+  const specByName = new Map(turn.turnToolSpecs.map(s => [s.name, s]))
   return turn.turnTools.map((tool, idx) => ({
     name: tool.name,
     description: tool.description,
-    parameters: turn.turnToolSpecs[idx]!.parameters,
+    parameters: specByName.get(tool.name)?.parameters ?? turn.turnToolSpecs[idx]?.parameters ?? { type: 'object', properties: {} },
     replay: resolveToolReplayPolicy(tool),
     ...(tool.name === 'query_knowledge_base' && hasCanonicalQueryKb ? { hiddenFromModel: true } : {}),
     execute: async (toolArgs, toolCtx) => {

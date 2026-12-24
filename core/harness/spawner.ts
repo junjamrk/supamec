@@ -5,6 +5,13 @@ import { isTaskDependencySatisfied } from './store/sessions-and-tasks.ts'
 import { configureSessionFinishContract } from './finish-contract.ts'
 import { recordZeroCopyLcmForkAnchor } from './lcm-fork.ts'
 import {
+  cancelQueuedSessionLaunch,
+  enqueueSessionForConcurrency,
+  isHarnessRunPaused,
+  setDeferredTaskLaunch,
+  tryAcquireConcurrencySlot,
+} from './run-cockpit.ts'
+import {
   extractStylePlaybookBody,
   readEffectiveStylePlaybook,
   sanitizeStylePlaybookBody,
@@ -18,6 +25,7 @@ import {
   type SpawnSource,
 } from './schema.ts'
 import {
+  buildChildLaunchRequest,
   launchSpawnedChildSession,
   resolveAndValidateSpawnPolicy,
   resolveForkExecutionPlan,
@@ -32,6 +40,7 @@ import {
 
 export interface SpawnerRunnerBridge {
   launchSession(sessionId: string, input: LaunchSessionInput): Promise<HarnessSession>
+  killSession?(sessionId: string, opts?: { reason?: string; cascadeChildren?: boolean }): Promise<HarnessSession[]>
 }
 
 export class SessionSpawner {
@@ -87,17 +96,26 @@ export class SessionSpawner {
         if (prior.responseJson) {
           try {
             const saved = JSON.parse(prior.responseJson) as { sessionIds?: string[]; taskIds?: string[] }
-            const existingSessions = (saved.sessionIds ?? [])
+            const savedSids = Array.isArray(saved.sessionIds) ? saved.sessionIds : []
+            const savedTids = Array.isArray(saved.taskIds) ? saved.taskIds : []
+            const existingSessions = savedSids
               .map((id) => this.core.store.getSession(id))
               .filter((s): s is HarnessSession => Boolean(s))
-            if (existingSessions.length > 0) {
-              const existingTasks = (saved.taskIds ?? [])
-                .map((id) => this.core.store.getTask(id))
-                .filter((t): t is NonNullable<typeof t> => Boolean(t))
+            const existingTasks = savedTids
+              .map((id) => this.core.store.getTask(id))
+              .filter((t): t is NonNullable<typeof t> => Boolean(t))
+            const expectedTaskCount = input.mode === 'tasks' ? (input.tasks?.length ?? 0) : savedTids.length
+            if (
+              prior.status === 'completed'
+              && savedSids.length > 0
+              && existingSessions.length === savedSids.length
+              && existingTasks.length === savedTids.length
+              && existingTasks.length === expectedTaskCount
+            ) {
               return { sessions: existingSessions, tasks: existingTasks, deduplicated: true }
             }
-            if (prior.status === 'in_flight' && Array.isArray(saved.sessionIds) && saved.sessionIds.length > 0) {
-              priorPlannedSessionIds = saved.sessionIds
+            if (prior.status === 'in_flight' && savedSids.length > 0) {
+              priorPlannedSessionIds = savedSids
             }
           } catch {
             // Fall through on corrupt stored payload
@@ -244,12 +262,25 @@ export class SessionSpawner {
         let effectiveCwd = baseCwd
         if (workspaceMode === 'worktree') {
           const wt = this.core.worktreePreparer({ repoCwd: baseCwd, sessionId, runId: run.runId })
+          if ((targetSandboxTier === 'seatbelt_rw' || targetSandboxTier === 'srt') && wt.usedGitWorktree !== true) {
+            throw new HarnessPolicyError(
+              'sandbox_violation',
+              'I7',
+              `Writable worktree confinement failed for '${baseCwd}': target workspace is not a valid Git worktree`,
+            )
+          }
           worktreePath = wt.worktreePath
           effectiveCwd = wt.worktreePath
         } else if (workspaceMode === 'remote' && this.core.remoteWorkspacePreparer) {
           const rw = this.core.remoteWorkspacePreparer({ repoCwd: baseCwd, sessionId, runId: run.runId })
           worktreePath = rw.worktreePath
           effectiveCwd = rw.worktreePath
+        } else if (workspaceMode !== 'inherit' && (targetSandboxTier === 'seatbelt_rw' || targetSandboxTier === 'srt')) {
+          throw new HarnessPolicyError(
+            'sandbox_violation',
+            'I7',
+            `Writable workspaceMode '${workspaceMode}' requires isolated Git worktree or configured remote workspace`,
+          )
         }
 
         const taskForShard = input.mode === 'tasks' ? createdTasks[idx] : undefined
@@ -260,7 +291,14 @@ export class SessionSpawner {
             return dep?.runId !== run.runId || !isTaskDependencySatisfied(dep)
           }),
         )
-        const shardInitialState: 'running' | 'waiting' = taskHasUnmetDeps ? 'waiting' : initialState
+        const runPaused = isHarnessRunPaused(this.core, run.runId)
+        let reservedSlot = false
+        if (shouldLaunch && !taskHasUnmetDeps && !runPaused) {
+          reservedSlot = tryAcquireConcurrencySlot(this.core, sessionId)
+        }
+        const queueForSlotOrPause = !taskHasUnmetDeps && shouldLaunch && (runPaused || !reservedSlot)
+        const shardInitialState: 'running' | 'waiting' =
+          taskHasUnmetDeps || queueForSlotOrPause || shouldLaunch ? 'waiting' : initialState
         const initialSummary = input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null)
         let clonedTranscriptCount = 0
         const {
@@ -331,6 +369,9 @@ export class SessionSpawner {
             } else {
               const claim = this.core.store.claimTask({ ...assignment, expectedVersion: taskForShard.version })
               if (!claim.claimed) throw new HarnessPolicyError('invalid_state', 'I1', claim.reason ?? 'Task claim failed')
+              if (!queueForSlotOrPause) {
+                this.core.store.orchestration.markDispatched(run.runId, taskForShard.taskId, sessionId, now)
+              }
             }
           }
           return { created, focus }
@@ -442,10 +483,8 @@ export class SessionSpawner {
           })
         }
         let finalSess = sess
-        if (shouldLaunch && !taskHasUnmetDeps) {
-          finalSess = await launchSpawnedChildSession({
-            core: this.core,
-            launchSession: (sid, launchReq) => this.runner.launchSession(sid, launchReq),
+        if (taskHasUnmetDeps && shouldLaunch) {
+          const { launchInput } = buildChildLaunchRequest({
             run,
             sess,
             spec,
@@ -454,6 +493,41 @@ export class SessionSpawner {
             explicitPrompt,
             resolvedPlaybook,
           })
+          setDeferredTaskLaunch(this.core, sess.sessionId, launchInput)
+        } else if (shouldLaunch && !taskHasUnmetDeps) {
+          if (queueForSlotOrPause) {
+            const { launchInput } = buildChildLaunchRequest({
+              run,
+              sess,
+              spec,
+              input,
+              taskForShard,
+              explicitPrompt,
+              resolvedPlaybook,
+            })
+            enqueueSessionForConcurrency(this.core, {
+              runId: run.runId,
+              sessionId: sess.sessionId,
+              op: 'launch',
+              launch: launchInput,
+              reason: runPaused ? 'run_paused' : 'queued_for_concurrency',
+            })
+            finalSess = this.core.store.getSession(sess.sessionId) ?? sess
+          } else {
+            // Release pre-reservation immediately before launchSession reacquires synchronously in the same tick
+            if (reservedSlot) this.core.launchingSessions.delete(sess.sessionId)
+            finalSess = await launchSpawnedChildSession({
+              core: this.core,
+              launchSession: (sid, launchReq) => this.runner.launchSession(sid, launchReq),
+              run,
+              sess,
+              spec,
+              input,
+              taskForShard,
+              explicitPrompt,
+              resolvedPlaybook,
+            })
+          }
         }
 
         createdSessions.push(finalSess)
@@ -478,14 +552,38 @@ export class SessionSpawner {
       }
       return { sessions: createdSessions, tasks: refreshedTasks }
     } catch (error) {
-      if (allocatedSliceTokens > 0) {
-        const persistedInCall = this.core.store
-          .listSessions({ runId: run.runId })
-          .filter((s) => plannedSessionIds.includes(s.sessionId))
-          .reduce((acc, s) => acc + s.budgetTokens, 0)
-        const uncreatedSliceTokens = Math.max(0, allocatedSliceTokens - persistedInCall)
-        if (uncreatedSliceTokens > 0) {
-          this.core.store.returnUnusedBudget(run.runId, uncreatedSliceTokens, this.core.nowMs())
+      for (const pid of plannedSessionIds) {
+        this.core.launchingSessions.delete(pid)
+      }
+      if (createdSessions.length < plannedCount) {
+        const failNow = this.core.nowMs()
+        let assignedToCreatedRunSlice = 0
+        for (const s of createdSessions) {
+          cancelQueuedSessionLaunch(this.core, s.sessionId)
+          if (this.core.store.getSessionBudgetSliceSource(s.sessionId) === 'run') {
+            assignedToCreatedRunSlice += s.budgetTokens
+          }
+          try {
+            if (this.runner.killSession) {
+              await this.runner.killSession(s.sessionId, { reason: 'spawn_batch_rollback', cascadeChildren: true })
+            } else {
+              this.core.store.updateSession(
+                s.sessionId,
+                { state: 'stopped', hasLiveExec: false, abortIntent: null, stopRequestedAt: failNow, blockedReason: 'spawn_batch_rollback' },
+                failNow,
+              )
+            }
+            this.core.store.returnSessionUnusedBudget(s.sessionId, failNow)
+          } catch { /* best-effort rollback */ }
+        }
+        if (createdTasks.length > 0) {
+          try {
+            this.core.store.deleteUnclaimedTasks(createdTasks.map(t => t.taskId), new Set())
+          } catch { /* best-effort rollback */ }
+        }
+        const unassignedRunSlice = Math.max(0, allocatedSliceTokens - assignedToCreatedRunSlice)
+        if (unassignedRunSlice > 0) {
+          this.core.store.returnUnusedBudget(run.runId, unassignedRunSlice, failNow)
         }
       }
       if (requestId) {

@@ -1,10 +1,12 @@
+import { z } from 'zod'
 import { NoteRefusedError } from '../../knowledge/assistant-notes.ts'
+import { editClaimControl, isMemorySystemPaused } from '../../knowledge/memory-controls.ts'
 import { isSafeProfileField } from '../../knowledge/owner-profile.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
 import { reply } from '../contract.ts'
-import type { ClaimPredicate } from '../../knowledge/claims-store.ts'
+import type { ClaimPredicate, ClaimStatus, KbClaimRecord } from '../../knowledge/claims-store.ts'
 import { formatDreamBriefSummary, type DreamPageConsolidation } from '../../knowledge/dream.ts'
-import type { BrainKind } from '../../knowledge/trust.ts'
+import type { BrainKind, TrustTag } from '../../knowledge/trust.ts'
 import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
 import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
@@ -24,6 +26,57 @@ import {
   undoMemory, writeMemory,
 } from './memory.contract.ts'
 import { handleProposalsAndLearningsRoutes } from './proposals.ts'
+
+type WireTrustTag = 'owner_verified' | 'agent_dreamed' | 'third_party_untrusted' | 'repo_declared'
+function toWireTrustTag(tag: TrustTag): WireTrustTag {
+  return tag === 'agent_consolidated' ? 'agent_dreamed' : tag
+}
+function toWireClaim<T extends KbClaimRecord>(c: T): Omit<T, 'trustTag'> & { trustTag: WireTrustTag } {
+  return { ...c, trustTag: toWireTrustTag(c.trustTag) }
+}
+
+const forgetBodySchema = z.object({
+  query: z.string().trim().min(1).max(500).optional(),
+  claimId: z.string().trim().min(1).max(120).optional(),
+  pageSlug: z.string().trim().min(1).max(240).optional(),
+  documentId: z.string().trim().min(1).max(120).optional(),
+  brains: z.array(z.enum(['work', 'private'])).optional(),
+  readdBlockedDays: z.number().int().min(1).max(3650).optional(),
+  reason: z.string().trim().max(240).optional(),
+}).strict().superRefine((val, ctx) => {
+  const selectors = [val.query, val.claimId, val.pageSlug, val.documentId].filter(s => Boolean(s && s.length > 0))
+  if (selectors.length === 0) {
+    ctx.addIssue({ code: 'custom', message: 'Exactly one selector (query, claimId, pageSlug, or documentId) is required' })
+  } else if (selectors.length > 1) {
+    ctx.addIssue({ code: 'custom', message: 'Selectors (query, claimId, pageSlug, documentId) are mutually exclusive' })
+  }
+})
+
+const importBodySchema = z.object({
+  format: z.enum(['markdown', 'claude', 'chatgpt']),
+  payload: z.unknown(),
+  targetBrain: z.enum(['work', 'private', 'auto']).optional(),
+  allowPrivate: z.boolean().optional(),
+}).strict()
+
+const claimPatchSchema = z.object({
+  value: z.unknown().optional(),
+  qualifier: z.string().max(240).optional(),
+  status: z.enum(['active', 'contested', 'superseded', 'retracted', 'expired']).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+}).strict().refine(
+  d => d.value !== undefined || d.qualifier !== undefined || d.status !== undefined || d.confidence !== undefined,
+  { message: 'Claim patch must specify at least one field' },
+)
+
+const speakingStylePutSchema = z.object({
+  scopeKind: z.enum(['global', 'channel', 'session']),
+  scopeId: z.string().trim().min(1).max(240),
+  brain: z.enum(['work', 'private']).optional(),
+  styleText: z.string().trim().min(1).max(32_000),
+  rules: z.array(z.string().trim().min(1).max(4_000)).max(64).optional(),
+  append: z.boolean().optional(),
+}).strict()
 
 interface DreamRoutes {
   readonly diff: typeof getDreamDiff | typeof getKbDreamDiff
@@ -165,6 +218,10 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
     if (path.length === 3 && req.method === 'POST') {
       const parsed = writeMemory.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid memory payload')
+      if (deps.store.knowledgeJournal.isMemoryPaused(owner).paused) {
+        respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+        return true
+      }
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
       const { section, project, key, value } = parsed.data
       if (prov.untrusted) {
@@ -245,7 +302,15 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
           ...(brains ? { brains } : {}),
           limit,
         })
-        reply(res, searchMemory, retrieved)
+        reply(res, searchMemory, {
+          ...retrieved,
+          sections: retrieved.sections.map(s => ({ ...s, trustTag: toWireTrustTag(s.trustTag) })),
+          claims: retrieved.claims.map(ch => ({ ...ch, claim: toWireClaim(ch.claim) })),
+          conflicts: retrieved.conflicts.map(cg => ({
+            ...cg,
+            claims: cg.claims.map(ch => ({ ...ch, claim: toWireClaim(ch.claim) })),
+          })),
+        })
         return true
       }
       respond(res, 503, { error: 'MemoryRouter is not configured on this host' })
@@ -274,13 +339,17 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
               limit: 100,
             })
           : []
-        reply(res, listMemoryClaims, { items })
+        reply(res, listMemoryClaims, { items: items.map(toWireClaim) })
         return true
       }
       if (req.method === 'POST') {
         const prov = resolveRequestProvenance(req, auth)
         if (prov.untrusted) {
           respond(res, 403, { error: 'Untrusted caller cannot mutate KB claims directly', invariant: 'I6' })
+          return true
+        }
+        if (isMemorySystemPaused(deps.store, owner).paused) {
+          respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
           return true
         }
         const parsed = reconcileMemoryClaim.spec.body.safeParse(await readJson(req))
@@ -293,7 +362,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             atIso: now.toISOString(),
           })
           if (!retracted) { respond(res, 404, { error: 'Claim not found' }); return true }
-          reply(res, reconcileMemoryClaim, { claim: retracted })
+          reply(res, reconcileMemoryClaim, { claim: toWireClaim(retracted) })
           return true
         }
         const subjectId = d.subject_id ?? d.subjectId
@@ -330,7 +399,10 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             nowMs,
           }).catch(() => {})
         }
-        reply(res, reconcileMemoryClaim, recRes)
+        reply(res, reconcileMemoryClaim, {
+          ...recRes,
+          claim: recRes.claim ? toWireClaim(recRes.claim) : null,
+        })
         return true
       }
       respond(res, 405, { error: 'Method not allowed' })
@@ -363,7 +435,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
         const page = deps.memoryRouter.directory.readPage(brain, slug, { caller, maxSensitivity: prov.maxSensitivity })
         if (!page) { respond(res, 404, { error: 'KB page not found' }); return true }
-        reply(res, getMemoryPage, { page })
+        reply(res, getMemoryPage, { page: { ...page, trustTag: toWireTrustTag(page.trustTag) } })
         return true
       }
       if (prov.untrusted) {
@@ -371,6 +443,10 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         return true
       }
       if (req.method === 'PUT') {
+        if (isMemorySystemPaused(deps.store, owner).paused) {
+          respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+          return true
+        }
         const parsed = putMemoryPage.spec.body.safeParse(await readJson(req))
         if (!parsed.success) throw new ApiError(400, 'Invalid KB page payload')
         const d = parsed.data
@@ -403,10 +479,14 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             nowMs,
           }).catch(() => {})
         }
-        reply(res, putMemoryPage, { page: written })
+        reply(res, putMemoryPage, { page: { ...written, trustTag: toWireTrustTag(written.trustTag) } })
         return true
       }
       if (req.method === 'DELETE') {
+        if (isMemorySystemPaused(deps.store, owner).paused) {
+          respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+          return true
+        }
         const deleted = await activeDualBrain.deletePage(brain, slug, `kb(${brain}): delete ${slug} via API`)
         if (!deleted) { respond(res, 404, { error: 'KB page not found' }); return true }
         reply(res, deleteMemoryPage, { deleted: true, brain, slug })
@@ -452,6 +532,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         nowMs,
         parsed.data.reason ?? '',
       )
+      deps.memoryRouter?.invalidateCache(owner)
       reply(res, setMemoryPaused, {
         paused: updated.paused,
         reason: updated.reason,
@@ -518,6 +599,150 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
     if (path.length === 6 && path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4), memoryDreamRoutes)) {
       return true
     }
+    if (path.length === 5 && path[3] === 'claims' && path[4] && req.method === 'PATCH') {
+      if (!auth.isOwnerToken || resolveRequestProvenance(req, auth).untrusted) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      if (isMemorySystemPaused(deps.store, owner).paused) {
+        respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+        return true
+      }
+      if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
+      const parsed = claimPatchSchema.safeParse(await readJson(req))
+      if (!parsed.success) throw new ApiError(400, 'Invalid claim patch')
+      let updated: KbClaimRecord | null
+      try {
+        updated = editClaimControl({
+          owner,
+          claimId: path[4],
+          claims: deps.memoryRouter.claims,
+          patch: {
+            ...(parsed.data.value !== undefined ? { value: parsed.data.value } : {}),
+            ...(parsed.data.qualifier !== undefined ? { qualifier: parsed.data.qualifier } : {}),
+            ...(parsed.data.status !== undefined ? { status: parsed.data.status as ClaimStatus } : {}),
+            ...(parsed.data.confidence !== undefined ? { confidence: parsed.data.confidence } : {}),
+          },
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('Loophole 6') || msg.includes('secret')) throw new ApiError(422, msg)
+        throw err
+      }
+      if (!updated) { respond(res, 404, { error: 'Claim not found' }); return true }
+      deps.memoryRouter.markGraphDirty(updated.brain)
+      respond(res, 200, { claim: updated })
+      return true
+    }
+    if (path.length === 4 && path[3] === 'inspect' && req.method === 'GET') {
+      if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
+      if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
+      const prov = resolveRequestProvenance(req, auth)
+      const limitRaw = Number(url.searchParams.get('limit') ?? 100)
+      const inspected = await deps.memoryRouter.inspectMemory(owner, {
+        includePrivate: !prov.untrusted,
+        limit: Number.isFinite(limitRaw) ? limitRaw : 100,
+      })
+      respond(res, 200, inspected)
+      return true
+    }
+    if (path.length === 4 && path[3] === 'forget' && req.method === 'POST') {
+      if (!auth.isOwnerToken || resolveRequestProvenance(req, auth).untrusted) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      if (isMemorySystemPaused(deps.store, owner).paused) {
+        respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+        return true
+      }
+      if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
+      const parsed = forgetBodySchema.safeParse(await readJson(req))
+      if (!parsed.success) throw new ApiError(400, 'Invalid forget payload')
+      try {
+        const forgot = await deps.memoryRouter.cascadingForget({
+          owner,
+          ...parsed.data,
+          nowMs,
+        })
+        respond(res, 200, forgot)
+      } catch (err) {
+        if (err instanceof Error && /Cross-owner/iu.test(err.message)) {
+          respond(res, 403, { error: err.message })
+          return true
+        }
+        throw err
+      }
+      return true
+    }
+    if (path.length === 4 && path[3] === 'import' && req.method === 'POST') {
+      if (!auth.isOwnerToken || resolveRequestProvenance(req, auth).untrusted) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      if (isMemorySystemPaused(deps.store, owner).paused) {
+        respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+        return true
+      }
+      if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
+      const parsed = importBodySchema.safeParse(await readJson(req, 12 * 1024 * 1024))
+      if (!parsed.success) throw new ApiError(400, 'Invalid import payload')
+      const imported = await deps.memoryRouter.importMemories({
+        owner,
+        format: parsed.data.format,
+        payload: parsed.data.payload,
+        targetBrain: parsed.data.targetBrain,
+        allowPrivate: parsed.data.allowPrivate,
+        nowMs,
+      })
+      respond(res, 200, imported)
+      return true
+    }
+    if (path.length === 4 && path[3] === 'styles') {
+      if (!auth.isOwnerToken || resolveRequestProvenance(req, auth).untrusted) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      if (!deps.memoryRouter) { respond(res, 503, { error: 'MemoryRouter is unavailable' }); return true }
+      if (req.method === 'GET') {
+        const rawKind = url.searchParams.get('scopeKind')
+        const scopeKind = rawKind === 'global' || rawKind === 'channel' || rawKind === 'session' ? rawKind : undefined
+        const scopeId = url.searchParams.get('scopeId') ?? undefined
+        respond(res, 200, {
+          items: deps.memoryRouter.listSpeakingStyles(owner, { scopeKind, scopeId, includePrivate: true }),
+        })
+        return true
+      }
+      if (req.method === 'PUT' || req.method === 'POST') {
+        if (isMemorySystemPaused(deps.store, owner).paused) {
+          respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+          return true
+        }
+        const parsed = speakingStylePutSchema.safeParse(await readJson(req))
+        if (!parsed.success) throw new ApiError(400, 'Invalid speaking style payload')
+        const style = deps.memoryRouter.upsertSpeakingStyle({
+          owner,
+          ...parsed.data,
+          nowMs,
+        })
+        respond(res, 200, { style })
+        return true
+      }
+      respond(res, 405, { error: 'Method not allowed' })
+      return true
+    }
+    if (path.length === 5 && path[3] === 'dream' && path[4] === 'catchup' && req.method === 'POST') {
+      if (!auth.isOwnerToken || resolveRequestProvenance(req, auth).untrusted) {
+        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
+        return true
+      }
+      if (!deps.dreamEngine) {
+        respond(res, 503, { error: 'DreamEngine is not configured on this host' })
+        return true
+      }
+      const catchup = await deps.dreamEngine.runWakeOrOverdueCatchUp({ owner, nowMs })
+      respond(res, 200, catchup)
+      return true
+    }
     if (path.length === 5 && path[4] === 'undo' && path[3]) {
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
@@ -527,6 +752,10 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       )
       if (!provenance.success || resolveRequestProvenance(req, auth, provenance.data).untrusted) {
         throw new ApiError(403, 'Only the local owner can undo memory changes')
+      }
+      if (isMemorySystemPaused(deps.store, owner).paused) {
+        respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
+        return true
       }
       const record = deps.memoryRouter
         ? deps.memoryRouter.undoCompatMemory(owner, path[3], nowMs)

@@ -32,7 +32,7 @@ import type {
   ToolRegistry,
   ToolSandboxRequirement,
 } from '../tools/registry.ts'
-import { createDeskChiefTools } from './tools/desk-tools.ts'
+import { createClueChiefTools, createDeskChiefTools } from './tools/desk-tools.ts'
 import { wrapDeskToolsWithExplicitRuleProvenance } from './tools/desk-helpers.ts'
 import { createHarnessChiefTools } from './tools/harness-tools.ts'
 import { createKbChiefTools } from './tools/kb-tools.ts'
@@ -255,7 +255,10 @@ export function createChiefTools(): readonly McpShapeTool[] {
 
 export function createExtendedChiefTools(): readonly McpShapeTool[] {
   return [
-    ...wrapDeskToolsWithExplicitRuleProvenance(createDeskChiefTools()),
+    ...wrapDeskToolsWithExplicitRuleProvenance([
+      ...createDeskChiefTools(),
+      ...createClueChiefTools(),
+    ]),
     ...createKbChiefTools(),
     ...createHarnessChiefTools(),
   ]

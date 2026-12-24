@@ -10,7 +10,7 @@ import type {
   SkillToolRegistryLike,
 } from './ace-curator.ts'
 import type { DualBrainKB } from './dual-brain.ts'
-import type { BrainKind, SensitivityLevel } from './trust.ts'
+import type { BrainKind, SensitivityLevel, TrustTag } from './trust.ts'
 
 export type DreamLayer = 'L0_realtime' | 'L1_session_end' | 'L2_nightly' | 'L3_weekly'
 
@@ -32,8 +32,10 @@ export interface DreamPageConsolidation {
   timelineEntry?: string
   appendTimeline?: boolean
   wikilinks?: readonly string[]
+  trustTag?: TrustTag
   sensitivity?: SensitivityLevel
   sourceRef?: string
+  extraFrontmatter?: Record<string, string>
 }
 
 export interface DreamEvalContext {

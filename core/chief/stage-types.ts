@@ -239,7 +239,6 @@ export interface AdaptivePlanResult {
     slowTailAbortFraction: number
   }
   ensureMutatingDag: () => PrecreatedDagPair | null
-  deriveReadonlySubqueries: (opts?: { timeoutMs?: number }) => Promise<SwarmReadonlySubquery[]>
   fanoutReadonlyHelpers: (opts: {
     subtasks?: readonly ChiefSwarmSubtask[]
     helperRunner?: ChiefReadonlyHelperRunner

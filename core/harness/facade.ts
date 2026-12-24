@@ -27,8 +27,19 @@ import {
 import { LcmContextManager } from './lcm.ts'
 import { executeForkSessionOnSpawner } from './lcm-fork.ts'
 import { MailboxRouter } from './mailbox.ts'
+import {
+  buildRunCockpitView,
+  drainConcurrencyQueue,
+  enforceRunBudgetCeiling,
+  isSessionQueued,
+  pauseHarnessRun,
+  resumeHarnessRun,
+  updateHarnessRunBudgetCeiling,
+  type RunCockpitView,
+} from './run-cockpit.ts'
 import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
+import { settleClaimedSessionTasksOnSuccess } from './task-completion.ts'
 import {
   extractCanonicalRuntimeId,
   INTERNAL_RUNTIMES,
@@ -105,7 +116,7 @@ export class HarnessFacade implements HarnessEngineLike {
   constructor(options: HarnessEngineOptions) {
     this.store = options.store
     this.bootEpoch = options.bootEpoch ?? `boot_${randomUUID()}`
-    this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? 12)
+    this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? 16)
     this.stallThresholdMs = Math.max(1, options.stallThresholdMs ?? 60_000)
     this.maxNoProgressPolls = Math.max(1, options.maxNoProgressPolls ?? 3)
     this.memoryRouter = options.memoryRouter
@@ -135,6 +146,32 @@ export class HarnessFacade implements HarnessEngineLike {
     this.workflowExecutor = new WorkflowExecutor(this.core)
     this.workflowExecutor.bind(this)
 
+    this.core.onSessionTurnSettled = async (sessionId, summaryText, stoppedReason) => {
+      if (stoppedReason !== 'budget_exceeded' && (summaryText || stoppedReason === 'completed' || stoppedReason === undefined)) {
+        await settleClaimedSessionTasksOnSuccess({
+          core: this.core,
+          dagScheduler: this.dagScheduler,
+          sessionId,
+          summaryText,
+          stoppedReason,
+        })
+      }
+      const sess = this.store.getSession(sessionId)
+      if (sess) {
+        await enforceRunBudgetCeiling({
+          core: this.core,
+          interruptSession: (sid, reason) => this.interruptSession(sid, reason),
+          runId: sess.runId,
+        })
+      }
+    }
+    this.core.onSessionSlotFreed = () => {
+      drainConcurrencyQueue(this.core, (item) =>
+        item.op === 'resume'
+          ? this.runner.resumeSession(item.sessionId, item.launch.prompt ? { prompt: item.launch.prompt } : {})
+          : this.runner.launchSession(item.sessionId, item.launch))
+    }
+
     registerBuiltinLcmToolsOnFacade(
       this.store,
       (tool) => this.registerTool(tool),
@@ -146,6 +183,41 @@ export class HarnessFacade implements HarnessEngineLike {
 
   resolveRuntimeAdapter(runtimeId: string): RuntimeAdapter | undefined {
     return this.core.resolveRuntimeAdapter(runtimeId)
+  }
+
+  getRunCockpit(runId: string): RunCockpitView {
+    return buildRunCockpitView(this.core, runId)
+  }
+
+  isSessionQueued(sessionId: string): boolean {
+    return isSessionQueued(this.core, sessionId)
+  }
+
+  pauseRun(runId: string, reason?: string): Promise<RunCockpitView> {
+    return pauseHarnessRun({
+      core: this.core,
+      interruptSession: (sid, r) => this.interruptSession(sid, r),
+      runId,
+      reason,
+    })
+  }
+
+  resumeRun(runId: string): Promise<RunCockpitView> {
+    return resumeHarnessRun({
+      core: this.core,
+      launchSession: (sid, inp) => this.launchSession(sid, inp),
+      resumeSession: (sid, inp) => this.resumeSession(sid, inp),
+      runId,
+    })
+  }
+
+  setRunBudgetCeiling(runId: string, budgetCeilingUsd: number | null): Promise<RunCockpitView> {
+    return updateHarnessRunBudgetCeiling({
+      core: this.core,
+      interruptSession: (sid, r) => this.interruptSession(sid, r),
+      runId,
+      budgetCeilingUsd,
+    })
   }
 
   resolveSessionAllowedTools(

@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { handleReading } from './reading.ts'
 import { handleConnections } from './connections.ts'
 import { UsageLedger, usageQuery } from '../../model/usage.ts'
@@ -427,7 +428,36 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         respond(res, 503, { error: 'Chief model is not configured on this host' })
         return true
       }
-      const parsed = askChief.spec.body.safeParse(await readJson(req))
+      const rawReqJson = await readJson(req)
+      const rawObj = rawReqJson && typeof rawReqJson === 'object' && !Array.isArray(rawReqJson)
+        ? { ...(rawReqJson as Record<string, unknown>) }
+        : rawReqJson
+      const extraFocusSchema = z.object({
+        kind: z.enum(['session', 'app', 'matter', 'brain_page']),
+        targetId: z.string().trim().min(1).max(240),
+        title: z.string().trim().max(240).optional(),
+        activeTabId: z.string().trim().max(160).optional(),
+        stateSummary: z.string().trim().max(1_000).optional(),
+        editAppRequested: z.boolean().optional(),
+      }).strict()
+      let extractedChiefFocus: z.infer<typeof extraFocusSchema> | undefined
+      let extractedCounterpartRef: string | undefined
+      if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
+        if ('chiefFocus' in rawObj && rawObj.chiefFocus !== undefined) {
+          const cf = extraFocusSchema.safeParse(rawObj.chiefFocus)
+          if (!cf.success) throw new ApiError(400, 'Invalid chiefFocus payload')
+          extractedChiefFocus = cf.data
+        }
+        delete (rawObj as Record<string, unknown>).chiefFocus
+        if ('counterpartRef' in rawObj && rawObj.counterpartRef !== undefined) {
+          if (typeof rawObj.counterpartRef !== 'string' || !rawObj.counterpartRef.trim() || rawObj.counterpartRef.length > 240) {
+            throw new ApiError(400, 'Invalid counterpartRef')
+          }
+          extractedCounterpartRef = rawObj.counterpartRef.trim()
+        }
+        delete (rawObj as Record<string, unknown>).counterpartRef
+      }
+      const parsed = askChief.spec.body.safeParse(rawObj)
       if (!parsed.success) throw new ApiError(400, 'Invalid Chief ask payload')
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
       const requestId = parsed.data.requestId ?? parsed.data.request_id ?? headerValue(req.headers['idempotency-key'])
@@ -438,7 +468,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         if (prov.untrusted) throw new ApiError(403, 'Owner required for the main conversation')
         if (!requestId?.trim() || requestId.length > 160 || sessionId || parsed.data.history ||
             typeof parsed.data.stream === 'string' || parsed.data.scopeKey || parsed.data.scope_key ||
-            parsed.data.appliesTo || parsed.data.applies_to || parsed.data.project) {
+            parsed.data.appliesTo || parsed.data.applies_to || parsed.data.project || extractedCounterpartRef) {
           throw new ApiError(400, 'Main conversation requires a request ID and no client history or scope')
         }
       }
@@ -449,6 +479,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       const effectiveSens = prov.untrusted
         ? 'normal'
         : (parsed.data.sensitivity ?? (prov.maxSensitivity === 'l4' ? undefined : prov.maxSensitivity))
+      const streamScope = typeof parsed.data.stream === 'string' ? parsed.data.stream : undefined
       const askInput = {
         question: parsed.data.question,
         mainConversation,
@@ -456,6 +487,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         sensitivity: effectiveSens,
         ...(requestId ? { requestId } : {}),
         ...(sessionId ? { sessionId } : {}),
+        ...(extractedChiefFocus ? { chiefFocus: extractedChiefFocus } : {}),
+        ...(extractedCounterpartRef ? { counterpartRef: extractedCounterpartRef } : {}),
         limits: {
           ...(parsed.data.maxTurns !== undefined ? { maxTurns: parsed.data.maxTurns } : {}),
           ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
@@ -463,7 +496,6 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         },
       }
       const scopeKey = parsed.data.scopeKey ?? parsed.data.scope_key
-      const streamScope = typeof parsed.data.stream === 'string' ? parsed.data.stream : undefined
       const resolvedProject = parsed.data.project ?? deps.defaultProject
       const appliesTo = [...new Set([
         ...(parsed.data.appliesTo ?? parsed.data.applies_to ?? []),
@@ -477,6 +509,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         clock: deps.clock,
         origin: prov.origin,
         ...(prov.untrusted ? { maxSensitivity: 'normal' as const } : {}),
+        ...(streamScope && streamScope.startsWith('ref:') ? { originStream: streamScope as import('../../domain.ts').Ref } : {}),
+        ...(extractedCounterpartRef ? { counterpartRef: extractedCounterpartRef } : {}),
         ledger: deps.ledger,
         caps: deps.caps,
         outboundGate: deps.outboundGate,

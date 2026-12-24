@@ -13,6 +13,7 @@ export interface SkillReplayEpisode {
   scopeKey?: string | null
   patternSlug?: string
   decision?: RecordedDecision
+  trajectoryReceipt?: OutcomeEvidence
 }
 
 /**

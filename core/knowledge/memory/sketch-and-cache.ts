@@ -1,20 +1,15 @@
-import { ClaimsStore } from '../claims-store.ts'
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { promisify } from 'node:util'
 import type { RelationKind } from '../../perception/types.ts'
 import { segmentForCjkFts, splitCodeIdentifier } from '../cjk-fts.ts'
+import { ClaimsStore } from '../claims-store.ts'
 import { normalizePageSlug, parseDualZonePage, type ParsedDualZonePage } from '../dual-brain-pages.ts'
 import { publicBrainPath, readBrainFile } from '../memfs-guards.ts'
 import { isScopedPage } from '../scope.ts'
 import { canAccessBrainSensitivity, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
 import { LOCAL_BILINGUAL_SYNONYMS } from './signals.ts'
-import type { NLEmbeddingRerankCandidate, NLEmbeddingReranker } from './types.ts'
-
-const execFileAsync = promisify(execFile)
 
 export type SparseFeatureVector = ReadonlyMap<string, number>
 export const BILINGUAL_PROJECTION_DIM = 256
@@ -339,17 +334,22 @@ export class ParsedPageCache {
           }
           const filePath = join(params.repoDir, `${slug}.md`)
           if (existsSync(filePath)) {
+            const fm = parseJsonRecord(row.frontmatter_json)
+            const rawTrust = String(row.trust_tag ?? 'owner_verified') as TrustTag
+            const effectiveTrust: TrustTag = rawTrust === 'agent_dreamed' && fm.consolidation_scope === 'agent_consolidated'
+              ? 'agent_consolidated'
+              : rawTrust
             const parsed: ParsedDualZonePage = {
               slug,
               brain: params.brain,
               title: String(row.title ?? slug),
               compiledTruth: String(row.compiled_truth ?? ''),
               timeline: String(row.timeline ?? ''),
-              trustTag: String(row.trust_tag ?? 'owner_verified') as TrustTag,
+              trustTag: effectiveTrust,
               sensitivity: String(row.sensitivity ?? (params.brain === 'private' ? 'l4' : 'normal')) as SensitivityLevel,
               sourceRef: String(row.source_ref ?? `${params.brain}:${slug}`),
               wikilinks: parseJsonStringArray(row.wikilinks_json),
-              frontmatter: parseJsonRecord(row.frontmatter_json),
+              frontmatter: fm,
               updatedAt: Number(row.updated_at ?? 0),
             }
             const extraTerms = [
@@ -575,95 +575,7 @@ export class ParsedPageCache {
   }
 }
 
-export function createNoopNlEmbeddingReranker(): NLEmbeddingReranker {
-  return {
-    name: 'noop_256d_fallback',
-    isAvailable: () => false,
-    expandSynonyms: () => [],
-    rerank: () => ({}),
-  }
-}
-
-/**
- * Optional zero-residence macOS `NaturalLanguage` (`NLEmbedding`) synonym reranker.
- * Gracefully no-ops on Linux/headless or when disabled (or skipped in `fast_path`).
- */
-export function createMacOsNlEmbeddingReranker(opts: {
-  enabled?: boolean
-  runner?: (script: string, args: readonly string[], timeoutMs: number) => Promise<string>
-} = {}): NLEmbeddingReranker {
-  const available = opts.enabled === true && (process.platform === 'darwin' || typeof opts.runner === 'function')
-  if (!available) return createNoopNlEmbeddingReranker()
-
-  const runHelper = opts.runner ?? (async (script: string, args: readonly string[], timeoutMs: number) => {
-    const { stdout } = await execFileAsync('swift', ['-e', script, ...args], {
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      env: { ...process.env, NO_PROXY: '*' },
-    })
-    return stdout
-  })
-
-  return {
-    name: 'macos_nl_embedding',
-    isAvailable: () => true,
-    async expandSynonyms(query: string, expandOpts?: { maxTerms?: number; timeoutMs?: number }): Promise<string[]> {
-      const clean = query.trim()
-      if (!clean) return []
-      const maxTerms = Math.max(1, Math.min(8, expandOpts?.maxTerms ?? 4))
-      const timeoutMs = Math.max(150, Math.min(2_000, expandOpts?.timeoutMs ?? 800))
-      const swiftScript = [
-        'import Foundation',
-        'import NaturalLanguage',
-        'let args = CommandLine.arguments.dropFirst()',
-        'guard let q = args.first, let emb = NLEmbedding.wordEmbedding(for: .english) ?? NLEmbedding.wordEmbedding(for: .simplifiedChinese) else { print("[]"); exit(0) }',
-        'var out: [String] = []',
-        'for tok in q.split(separator: " ").prefix(4) {',
-        '  for (w, _) in emb.neighbors(for: String(tok).lowercased(), maximumCount: 2) { if !out.contains(w) { out.append(w) } }',
-        '}',
-        'let data = try JSONSerialization.data(withJSONObject: Array(out.prefix(' + String(maxTerms) + ')))',
-        'print(String(data: data, encoding: .utf8) ?? "[]")',
-      ].join('\n')
-      try {
-        const raw = await runHelper(swiftScript, [clean], timeoutMs)
-        const parsed = JSON.parse(raw.trim()) as unknown
-        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, maxTerms) : []
-      } catch {
-        return []
-      }
-    },
-    async rerank(query: string, candidates: readonly NLEmbeddingRerankCandidate[], rerankOpts?: { timeoutMs?: number }): Promise<Record<string, number>> {
-      const clean = query.trim()
-      if (!clean || candidates.length === 0) return {}
-      const timeoutMs = Math.max(150, Math.min(2_000, rerankOpts?.timeoutMs ?? 800))
-      const payload = JSON.stringify({
-        query: clean,
-        docs: candidates.slice(0, 12).map(c => ({ key: `${c.brain}:${c.slug}`, text: `${c.title}\n${c.sectionContent.slice(0, 240)}` })),
-      })
-      const swiftScript = [
-        'import Foundation',
-        'import NaturalLanguage',
-        'guard CommandLine.arguments.count > 1, let data = CommandLine.arguments[1].data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let q = obj["query"] as? String, let docs = obj["docs"] as? [[String: String]], let emb = NLEmbedding.sentenceEmbedding(for: .english) ?? NLEmbedding.sentenceEmbedding(for: .simplifiedChinese) else { print("{}"); exit(0) }',
-        'var res: [String: Double] = [:]',
-        'for d in docs { if let k = d["key"], let t = d["text"] { let dist = emb.distance(between: q, and: t); if dist.isFinite { res[k] = max(0.0, 1.0 - dist / 2.0) } } }',
-        'let out = try JSONSerialization.data(withJSONObject: res)',
-        'print(String(data: out, encoding: .utf8) ?? "{}")',
-      ].join('\n')
-      try {
-        const raw = await runHelper(swiftScript, [payload], timeoutMs)
-        const parsed = JSON.parse(raw.trim()) as unknown
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-        const out: Record<string, number> = {}
-        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-          if (typeof v === 'number' && Number.isFinite(v)) out[k] = v
-        }
-        return out
-      } catch {
-        return {}
-      }
-    },
-  }
-}
+export { createMacOsNlEmbeddingReranker, createNoopNlEmbeddingReranker } from './nl-embedding-helper.ts'
 
 export function readTotalChanges(db: DatabaseSync | undefined): number {
   if (!db) return -1

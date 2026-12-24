@@ -47,7 +47,9 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
   // The product uses the designated reader. An embedded caller may supply its own isolated port.
   const models = store.context.services.readingModels
   const target = nightlyReading && models?.describe()
-  const attempt = maintenanceKey([key, target?.judge, target?.available])
+  const fallbackAgentPort = input.modelPort
+    ?? ((store.context.services as { modelRouter?: NightlyPort }).modelRouter)
+  const attempt = maintenanceKey([key, target?.judge, target?.available, fallbackAgentPort?.model ?? null])
   if (report.blocked(attempt)) return skip()
   let blocked = false
   const defer = (reason: UnavailableReason) => {
@@ -69,7 +71,15 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
     report.save(fingerprint({ ...evidence, existingPages: after.existingPages }, new Set(processed)), null, now)
   }
   if (!nightlyReading) return { evidence, scope, model: input.modelPort, allowed, finish }
-  if (!models || !target) return defer('no_reading_source')
+  if (!models || !target || !target.available) {
+    if (fallbackAgentPort && allowed()) {
+      if (brain === 'private' && (!fallbackAgentPort.firstParty || !isFirstPartyDreamModel(fallbackAgentPort, store.context.packRegistry.allFirstPartyModelPrefixes()))) {
+        return defer('privacy')
+      }
+      return { evidence, scope, model: fallbackAgentPort, allowed, finish }
+    }
+    return defer(!models || !target ? 'no_reading_source' : 'provider_error')
+  }
   if (!allowed()) return defer('permission')
   const model: NightlyPort = {
     model: target.choice.model, firstParty: target.local,

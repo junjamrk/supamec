@@ -77,7 +77,7 @@ export class PageSearch {
   }
 
   replaceScopedGroup(group: string, docs: readonly KBIndexDocument[]) {
-    if (!/^scoped\/[a-z0-9-]+$/.test(group) || docs.some(doc => !doc.slug.startsWith(group + '/'))) {
+    if (!/^(?:scoped|documents)\/[a-z0-9-]+$/.test(group) || docs.some(doc => !doc.slug.startsWith(group + '/'))) {
       throw new Error('Invalid knowledge group')
     }
     return this.store.replaceAll(docs, group)

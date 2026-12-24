@@ -47,7 +47,7 @@ export function startRunWithRootSession(
     originStream: input.originStream ?? null,
     originRef: input.originRef ?? null,
     maxDepth: input.maxDepth ?? 2,
-    maxChildren: input.maxChildren ?? 6,
+    maxChildren: input.maxChildren ?? 16,
     budgetTokens: input.budgetTokens ?? DEFAULT_SESSION_BUDGET_TOKENS,
     nowMs: now,
   })
@@ -65,15 +65,6 @@ export function startRunWithRootSession(
 
   if (!input.rootSession) {
     return { run, rootSession: null }
-  }
-
-  const activeGlobal = core.store.countActiveGlobalSessions()
-  if (activeGlobal >= core.maxConcurrentSessions) {
-    throw new HarnessPolicyError(
-      'concurrency_exceeded',
-      'I5',
-      `Global active session cap (${core.maxConcurrentSessions}) reached`,
-    )
   }
 
   const rs = input.rootSession
@@ -119,8 +110,9 @@ export function startRunWithRootSession(
         : role === 'helper'
           ? 'helper'
           : 'worker')
+  const atCapacity = core.store.countActiveGlobalSessions() + core.launchingSessions.size >= core.maxConcurrentSessions
   const initialRootState: HarnessState =
-    role === 'chief_coordinator' || kind === 'chief' ? 'waiting' : 'running'
+    role === 'chief_coordinator' || kind === 'chief' || atCapacity ? 'waiting' : 'running'
 
   const spec = rs.agentSpecId ? core.store.getAgentSpec(rs.agentSpecId) : null
   const cwd = core.resolveCwd({

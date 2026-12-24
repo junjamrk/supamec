@@ -228,14 +228,20 @@ export class EvolutionStore {
   // This synchronous step runs under the batch savepoint, after asynchronous regression checks.
   registerEvaluatedDecision(input: EvolutionRegressionCheckInput, support: number, check: EvolutionRegressionCheckResult): ObserveImplicitResult {
     const { owner, scopeKey, sourceKind, ruleText } = input
-    if (sourceKind !== 'preference' || !input.payload.decisionPolicy || support < 2) throw Error('Invalid decision policy')
+    const isTrajectory = sourceKind === 'skill_candidate' && Boolean(input.payload.trajectorySkill)
+    const isDecision = sourceKind === 'preference' && Boolean(input.payload.decisionPolicy)
+    if ((!isDecision && !isTrajectory) || support < 2) throw Error('Invalid decision policy')
     const signatureKey = computeRuleSignatureKey(sourceKind,ruleText)
     if (!check.passed) return { outcome:'rejected_by_eval', reason:check.reason, signatureKey }
-    const blocked = this.findActiveTombstone(owner,scopeKey,sourceKind,signatureKey,this.nowMs())
+    const skillSlug = typeof input.payload.skillSlug === 'string' ? input.payload.skillSlug : undefined
+    const blocked = this.findActiveTombstone(owner,scopeKey,sourceKind,signatureKey,this.nowMs(),skillSlug)
     if (blocked) return { outcome:'blocked_tombstoned', ruleId:blocked.ruleId, tombstonedUntil:blocked.tombstonedUntil! }
-    const existing = this.findExistingBySignature(owner,scopeKey,sourceKind,signatureKey)
+    const existing = this.findExistingBySignature(owner,scopeKey,sourceKind,signatureKey,skillSlug)
     if (existing) return { outcome:'updated', rule:existing }
-    return this.enterProbation({ ...input, payload:{ decisionPolicy:true, signatureKey, verifiedScopes:[] } },support,check)
+    const extraPayload = isTrajectory
+      ? { trajectorySkill: true, ...(skillSlug ? { skillSlug } : {}), signatureKey, verifiedScopes: [] }
+      : { decisionPolicy: true, signatureKey, verifiedScopes: [] }
+    return this.enterProbation({ ...input, payload: extraPayload }, support, check)
   }
 
   activateReplayedDecision(input: EvolutionRegressionCheckInput, support: number, generation: GenerationRecord,
@@ -245,7 +251,7 @@ export class EvolutionStore {
     const result = this.registerEvaluatedDecision(input, support, { passed: replay.gate.passed, checkedAt: createdAt, reason })
     if (!('rule' in result)) throw new Error(result.outcome)
     const rule = result.rule
-    if (!rule.payload.decisionPolicy || rule.ruleText !== input.ruleText || rule.scopeKey !== input.scopeKey ||
+    if ((!rule.payload.decisionPolicy && !rule.payload.trajectorySkill) || rule.ruleText !== input.ruleText || rule.scopeKey !== input.scopeKey ||
         rule.status === 'owner_locked' || rule.payload.replayGeneration || rule.payload.explicit) {
       throw new Error('An existing rule cannot be replaced by this replay')
     }

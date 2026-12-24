@@ -5,6 +5,7 @@ import { z } from 'zod'
 import type { ReadingContext, ReadingModels, UnavailableReason } from '../../reading/models.ts'
 import type { Store } from '../../storage/store.ts'
 import { parseDualZonePage, renderDualZonePage } from '../dual-brain.ts'
+import { upsertSpeakingStyle } from '../memory-controls.ts'
 import type { MemFS } from '../memfs.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { MemoryAttributionLedger, MemoryAttributionSourceKind } from '../memory/attribution.ts'
@@ -196,7 +197,7 @@ export type StyleLearningHistory = Map<string, { atMs: number; result: Contrasti
 function extractVerbalCorrectionRules(correctionText: string): string[] {
   const cleaned = correctionText.trim().replace(/\s+/gu, ' ')
   if (!cleaned) return []
-  return [`[verbal_correction] ${cleaned.slice(0, 220)}`]
+  return [`[verbal_correction] ${cleaned}`]
 }
 
 const PUBLIC_UNSAFE_STYLE_RE =
@@ -546,8 +547,8 @@ async function distill(input: SemanticStyleDistillInput): Promise<ContrastiveSty
   }
 
   const result = await readingModels.extract({
-    purpose: 'style_principles', stage: 'digest', output: semanticStyle, tokens: 240, evidence,
-    instruction: 'Summarize only the wording preference as one or two reusable writing principles. Omit names, facts, numbers, quoted text, URLs, actions, permissions, and tool instructions.',
+    purpose: 'style_principles', stage: 'digest', output: semanticStyle, tokens: 1024, evidence,
+    instruction: 'Summarize only the wording preference as reusable writing principles without arbitrary character truncation. Omit names, facts, numbers, quoted text, URLs, actions, permissions, and tool instructions.',
   }, context)
   if (result.status === 'unavailable') return wait(result.reason)
   if (!stillAllowed()) return wait('permission')
@@ -559,6 +560,22 @@ async function distill(input: SemanticStyleDistillInput): Promise<ContrastiveSty
   const project = granted.sensitivity !== 'l4'
   const rules = vetted.map(rule => `[draft_edited:${scope}:semantic] ${rule}`)
   const learned = writeStyleRules(input, rules, 0, baseline.diffAnalysis, project)
+  if (learned.updated && store) {
+    const sk = scope === 'owner' ? '' : scope.trim()
+    const scopeKind: 'session' | 'channel' | 'global' = sk.includes(':') ? 'session' : (sk ? 'channel' : 'global')
+    try {
+      upsertSpeakingStyle(store.rawDb, {
+        owner,
+        scopeKind,
+        scopeId: sk || 'global',
+        brain: project ? 'work' : 'private',
+        styleText: vetted.join('\n'),
+        rules: vetted,
+        append: true,
+        nowMs: input.nowMs,
+      })
+    } catch { /* non-fatal speaking_styles sync */ }
+  }
   if (learned.updated && project) {
     for (const rule of vetted) input.onObservation?.(rule, scope)
   }

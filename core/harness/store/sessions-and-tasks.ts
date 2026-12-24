@@ -720,6 +720,18 @@ export class SessionsAndTasksStore {
     })
   }
 
+  deleteUnclaimedTasks(taskIds: readonly string[], activeClaimers: ReadonlySet<string>): number {
+    let deleted = 0
+    for (const taskId of taskIds) {
+      const latest = this.getTask(taskId)
+      if (!latest?.claimedBySessionId || !activeClaimers.has(latest.claimedBySessionId)) {
+        this.db.prepare('DELETE FROM harness_dispatches WHERE task_id = ?').run(taskId)
+        deleted += Number(this.db.prepare('DELETE FROM shared_tasks WHERE task_id = ?').run(taskId).changes)
+      }
+    }
+    return deleted
+  }
+
   private mapTask(row: Record<string, unknown>): SharedTaskWithVerification {
     return {
       taskId: String(row.task_id),

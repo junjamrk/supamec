@@ -371,6 +371,10 @@ export function createHarnessCoreState(
     sessionToolsDeny,
     inflightSpawns,
     inflightHandoffs,
+    queuedLaunches: [],
+    deferredTaskLaunches: new Map(),
+    sessionRetryCounts: new Map(),
+    activeToolCalls: new Map(),
     finishContracts: new Map(),
     sessionStyles: new Map(),
     closed: false,
@@ -400,6 +404,9 @@ export function createHarnessCoreState(
       })
     },
     recordProgress: (sessionId, signature) => {
+      if (typeof signature === 'string' && signature.startsWith('heartbeat:')) {
+        return
+      }
       const now = nowMs()
       const existing = progress.get(sessionId)
       const nextSig = signature ?? `tick:${now}`

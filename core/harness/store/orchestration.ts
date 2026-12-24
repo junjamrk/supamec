@@ -43,6 +43,40 @@ export class OrchestrationStore {
     if (!result.changes) throw new Error('Cannot reserve this task for the session')
   }
 
+  markDispatched(runId: string, taskId: string, sessionId: string, nowMs: number): void {
+    try {
+      this.db.prepare(`
+        UPDATE harness_dispatches
+        SET dispatched_at = COALESCE(dispatched_at, ?)
+        WHERE task_id = ? AND session_id = ? AND settled_at IS NULL
+          AND EXISTS (SELECT 1 FROM shared_tasks t WHERE t.task_id = ? AND t.run_id = ?)
+      `).run(nowMs, taskId, sessionId, taskId, runId)
+    } catch {
+      // harness_dispatches optional in minimal unit mocks
+    }
+  }
+
+  markSettled(
+    runId: string,
+    taskId: string,
+    sessionId: string,
+    outcome: 'completed' | 'failed' | 'cancelled',
+    nowMs: number,
+  ): void {
+    try {
+      this.db.prepare(`
+        UPDATE harness_dispatches
+        SET dispatched_at = COALESCE(dispatched_at, ?),
+            settled_at = COALESCE(settled_at, ?),
+            outcome = COALESCE(outcome, ?)
+        WHERE task_id = ? AND session_id = ? AND settled_at IS NULL
+          AND EXISTS (SELECT 1 FROM shared_tasks t WHERE t.task_id = ? AND t.run_id = ?)
+      `).run(nowMs, nowMs, outcome, taskId, sessionId, taskId, runId)
+    } catch {
+      // harness_dispatches optional in minimal unit mocks
+    }
+  }
+
   listDispatches(input: TaskScope & { activeOnly?: boolean }): TaskDispatch[] {
     const rows = this.db.prepare(`
       SELECT d.dispatch_id AS dispatchId, t.run_id AS runId, d.task_id AS taskId, d.session_id AS sessionId,

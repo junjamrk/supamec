@@ -155,10 +155,12 @@ export interface OrcaTidyUpReport {
 
 export interface SkillCandidateResult {
   slug: string
-  state: 'proposed'
+  state: 'proposed' | 'verified' | 'published'
   runCount: number
   brain: BrainKind
   title: string
+  skillMarkdown?: string
+  publishedPath?: string
 }
 
 export interface ReflectorInputBundle {

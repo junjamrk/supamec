@@ -7,6 +7,10 @@ import { HarnessFacade } from '../../harness/facade.ts'
 import { LcmContextManager } from '../../harness/lcm.ts'
 import { isSensitivityPermitted, maxSensitivityLevel, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { HookBus } from '../../hooks/bus.ts'
+import {
+  buildChiefFixedTurnContextEnvelope,
+  formatChiefFixedTurnContextPrompt,
+} from '../../knowledge/fixed-context-data.ts'
 import { isFirstPartyDreamModel } from '../../knowledge/dream.ts'
 import { extractMemoryTrustTags, isPrivateMemoryScope, type TrustTag } from '../../knowledge/trust.ts'
 import type { ChatModelPort } from '../../ports.ts'
@@ -237,8 +241,9 @@ export class TurnContextStage {
         ? `project:${baseCtx.defaultProject}`
         : baseCtx.workspaceRoot ? `repo:${baseCtx.workspaceRoot}` : 'owner')
     const evolutionService = baseCtx.evolutionService ?? baseCtx.store.context.services.evolutionService
+    const isMemoryPaused = baseCtx.store.knowledgeJournal.isMemoryPaused(baseCtx.owner).paused
     const candidateScopes = [...new Set([evolutionScopeKey, 'owner', 'global', ...(baseCtx.appliesTo ?? [])].filter(Boolean))]
-    const rawCandidateRules = noBrain ? [] : candidateScopes.flatMap((scope) => [
+    const rawCandidateRules = (noBrain || isMemoryPaused) ? [] : candidateScopes.flatMap((scope) => [
       ...(evolutionService?.listApplicableRules(baseCtx.owner, scope) ?? []),
       ...(evolutionService?.listApplicableContextRules(baseCtx.owner, scope) ?? []),
     ])
@@ -312,7 +317,7 @@ export class TurnContextStage {
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
           runId, owner: baseCtx.owner, title: `Chief: ${question.slice(0, 80) || 'ask'}`,
-          goal: question.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 6, budgetTokens: maxTotalTokens, nowMs: startedAt,
+          goal: question.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
         })
       }
       durableStore.createSession({
@@ -326,13 +331,47 @@ export class TurnContextStage {
       }, spec)
     }
 
+    const fixedFocus = (input as { chiefFocus?: import('../../contracts/plan-to-nine.ts').ChiefSurfaceFocus }).chiefFocus
+    const resolvedOriginStream = (baseCtx as { originStream?: import('../../domain.ts').Ref }).originStream
+    const resolvedCounterpartRef =
+      (input as { counterpartRef?: import('../../domain.ts').Ref | string }).counterpartRef
+      ?? (baseCtx as { counterpartRef?: import('../../domain.ts').Ref | string }).counterpartRef
+      ?? resolvedOriginStream
+    const fixedEnvelope = noBrain
+      ? { fixedText: '' }
+      : (() => {
+          const built = buildChiefFixedTurnContextEnvelope({
+            owner: baseCtx.owner,
+            store: baseCtx.store,
+            dualBrain: baseCtx.dualBrain,
+            memoryRouter: baseCtx.memoryRouter,
+            activeSessionId: chiefFocus(spec)?.sessionId ?? sessionId,
+            activeStream: resolvedOriginStream,
+            counterpartRef: resolvedCounterpartRef,
+            chiefFocus: fixedFocus,
+            access: {
+              caller,
+              maxSensitivity: kbMaxSens,
+              streamSensitivity: baseCtx.streamSensitivity,
+              entitySensitivity: baseCtx.entitySensitivity,
+              excludedStreams: baseCtx.excludedStreams,
+              onTaintObserved: recordTurnTaint,
+            },
+            now: new Date(startedAt),
+          })
+          return { fixedText: formatChiefFixedTurnContextPrompt(built.envelope, built.attachedDocsPrompt) }
+        })()
+    enforceCeiling()
+
     const session = durableStore.getSession(sessionId)
     const allowed = harness.resolveSessionAllowedTools(session, candidateTools.map(t => t.name))
     const turnTools = candidateTools.filter(t => allowed.has(t.name))
     const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
     const assembled = this.contextAssembler.assemble({
       question, nonce: durableStore.contextNonce(sessionId),
-      toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock, rawMemoryContext, memoryLines,
+      toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock,
+      fixedContextText: fixedEnvelope.fixedText,
+      rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,
       workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: new Date(startedAt).toISOString(),
     })

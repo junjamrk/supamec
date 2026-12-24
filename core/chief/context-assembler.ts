@@ -317,6 +317,7 @@ export interface ContextAssemblerInput {
   toolNames?: readonly string[]
   skillIndexBlock?: string
   subagentsIndexBlock?: string
+  fixedContextText?: string
   rawMemoryContext?: string
   memoryLines?: readonly string[]
   maxMemoryTokens?: number
@@ -449,7 +450,11 @@ export class ContextAssembler {
     subagentsIndexBlock?: string
   }): string {
     const dedupedToolNames = input.toolNames
-      ? [...new Set(input.toolNames.filter(n => !(n === 'query_knowledge_base' && input.toolNames!.includes('query_kb'))))]
+      ? [...new Set(input.toolNames.filter((n) => {
+          if (n === 'query_knowledge_base' && input.toolNames!.includes('query_kb')) return false
+          if (n === 'harness_spawn' && input.toolNames!.includes('invoke_subagent')) return false
+          return true
+        }))]
       : []
     const listedTools = input.toolNames ? dedupedToolNames.join('、') : DEFAULT_TOOL_LIST
     const lines: string[] = [
@@ -472,6 +477,9 @@ export class ContextAssembler {
     const sections: string[] = []
     if (input.nowIso) sections.push(`Current Turn Timestamp: ${input.nowIso}`)
     if (input.intentClassification) sections.push(this.intentRouter.formatRoutingHint(input.intentClassification))
+    if (input.fixedContextText && input.fixedContextText.trim().length > 0) {
+      sections.push(wrapUntrustedData(input.fixedContextText.trim(), { nonce, source: 'fixed_turn_context' }).wrapped)
+    }
     if (input.workspaceContextText && input.workspaceContextText.trim().length > 0) {
       sections.push(wrapUntrustedData(input.workspaceContextText.trim(), { nonce, source: 'workspace_sensor' }).wrapped)
     }
@@ -542,6 +550,9 @@ export async function retrieveChiefTurnMemory(params: {
   let rawMemoryContext = ''
   let memoryConflicts: readonly MemoryConflictGroup[] = []
   const attributionTargets: Array<{ brain: 'work' | 'private'; sourceKind: 'claim' | 'page'; sourceId: string; evidenceSnippet?: string }> = []
+  if (baseCtx.store?.knowledgeJournal.isMemoryPaused(baseCtx.owner).paused) {
+    return { memoryLines, rawMemoryContext, memoryConflicts, attributionTargets }
+  }
 
   const recordHit = (hit: { sourceRef?: string; brain?: 'work' | 'private'; slug?: string; title?: string; excerpt?: string; sectionContent?: string; content?: string; trustTag?: TrustTag | string; sensitivity?: SensitivityLevel; commitSha?: string; pageSha?: string; bodyHash?: string }) => {
     if (caller === 'external' && hit.brain === 'private') return
@@ -653,7 +664,7 @@ export async function resolveChiefTurnToolsAndIndexes(params: {
       ledger: toolCtx.ledger, ...(toolCtx.workspaceSensor ? { workspaceSensor: toolCtx.workspaceSensor } : {}), taintTags: [...turnTaintTags],
     }),
   })
-  for (const skillToolName of ['read_skill_reference', 'run_skill_script'] as const) {
+  for (const skillToolName of ['read_skill_reference', 'run_skill_script', 'inspect_clue_frames'] as const) {
     if (baseToolNames.has(skillToolName) || mcpToolNames.has(skillToolName)) continue
     const regTool = toolRegistry.get(skillToolName)
     if (regTool) { dynamicSeen.add(regTool.name); extraDynamicTools.push(wrapRegTool(regTool)) }
@@ -663,14 +674,25 @@ export async function resolveChiefTurnToolsAndIndexes(params: {
     for (const desc of toolRegistry.listDescriptors()) {
       if (baseToolNames.has(desc.name) || mcpToolNames.has(desc.name) || dynamicSeen.has(desc.name)) continue
       if (desc.name === 'query_knowledge_base' && hasCanonical) continue
-      if (desc.source.startsWith('plugin:') || desc.source.startsWith('pack:') || desc.name === 'capture_active_window') {
+      if (
+        desc.source.startsWith('plugin:')
+        || desc.source.startsWith('pack:')
+        || desc.name === 'capture_active_window'
+        || (desc.name === 'computer_use' && baseCtx.origin === 'owner_local')
+      ) {
         dynamicSeen.add(desc.name)
         extraDynamicTools.push(wrapRegTool(desc))
       }
     }
   }
-  const turnTools = (extraMcpTools.length > 0 || extraDynamicTools.length > 0) ? [...baseTools, ...extraDynamicTools, ...extraMcpTools] : baseTools
-  const turnToolSpecs = (extraMcpTools.length > 0 || extraDynamicTools.length > 0) ? toModelToolSpecs(turnTools) : baseToolSpecs
+  const rawTurnTools = (extraMcpTools.length > 0 || extraDynamicTools.length > 0) ? [...baseTools, ...extraDynamicTools, ...extraMcpTools] : baseTools
+  const hasCanonicalDelegation = rawTurnTools.some(t => t.name === 'invoke_subagent')
+  const turnTools = hasCanonicalDelegation
+    ? rawTurnTools.filter(t => t.name !== 'harness_spawn')
+    : rawTurnTools
+  const turnToolSpecs = (extraMcpTools.length > 0 || extraDynamicTools.length > 0 || hasCanonicalDelegation)
+    ? toModelToolSpecs(turnTools)
+    : baseToolSpecs
   let skillIndexBlock = ''
   if (baseCtx.skillLoader) {
     if (baseCtx.skillLoader.formatSkillIndexPrompt) skillIndexBlock = baseCtx.skillLoader.formatSkillIndexPrompt().trim()

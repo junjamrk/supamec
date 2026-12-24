@@ -206,6 +206,9 @@ export function migrateOwnerMemoryOnStartupImpl(
   deps: CompatDeps,
   owner?: string,
 ): { migratedCore: number, migratedClaims: number, alreadyMigrated: boolean } {
+  if (owner && deps.store.knowledgeJournal.isMemoryPaused(owner).paused) {
+    return { migratedCore: 0, migratedClaims: 0, alreadyMigrated: false }
+  }
   const workDb = (deps.dualBrain.workAdapter as unknown as { getDatabase?: () => DatabaseSync }).getDatabase?.()
   const markerRow = workDb?.prepare("SELECT value FROM kb_meta WHERE key = 'owner_memory_migrated_v3'").get() as { value?: string } | undefined
   if (markerRow?.value === '1') return { migratedCore: 0, migratedClaims: 0, alreadyMigrated: true }
@@ -219,11 +222,16 @@ export function migrateOwnerMemoryOnStartupImpl(
 
   let migratedCore = 0
   let migratedClaims = 0
+  let skippedPausedOwner = false
   const humanAdditions: string[] = []
   const soulAdditions: string[] = []
 
   for (const r of rows) {
     const rowOwner = String(r.owner)
+    if (deps.store.knowledgeJournal.isMemoryPaused(rowOwner).paused) {
+      skippedPausedOwner = true
+      continue
+    }
     const section = String(r.section) as MemorySection
     const project = String(r.project ?? 'global')
     const key = String(r.key)
@@ -268,7 +276,9 @@ export function migrateOwnerMemoryOnStartupImpl(
       })
     }
   }
-  workDb?.prepare("INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('owner_memory_migrated_v3', '1')").run()
+  if (!skippedPausedOwner) {
+    workDb?.prepare("INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('owner_memory_migrated_v3', '1')").run()
+  }
   return { migratedCore, migratedClaims, alreadyMigrated: false }
 }
 
@@ -277,6 +287,7 @@ export function listCompatMemoryImpl(
   owner: string,
   opts: { section?: MemorySection; project?: string; includeReverted?: boolean; maxSensitivity?: SensitivityLevel; caller?: BrainCallerKind } = {},
 ): Array<OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel }> {
+  if (deps.store.knowledgeJournal.isMemoryPaused(owner).paused) return []
   const out: Array<OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel }> = []
   const isExternal = opts.caller === 'external'
   const maxSensitivity: SensitivityLevel = isExternal ? (opts.maxSensitivity === 'unknown' ? 'unknown' : 'normal') : (opts.maxSensitivity ?? 'l4')

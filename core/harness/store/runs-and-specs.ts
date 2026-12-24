@@ -4,6 +4,8 @@ import { legacySendModeToken, parseAgentSessionLevel } from '../../policy/autono
 import type { SandboxTier } from '../../runtime/adapter.ts'
 import { ensureSummaryNodesAndWakeupQueueSchema } from '../../storage/migrations/index.ts'
 import { normalizeAgentMemoryScope } from '../agent-spec.ts'
+import { isChiefSpec } from '../chief-spec.ts'
+import { defaultAssistantDescription, isWritableWorkspacePermission } from '../helper-spec.ts'
 import {
   ensureAgentSpecsSchema,
   ensureHarnessV3Schema,
@@ -94,7 +96,7 @@ export class RunsAndSpecsStore {
     const runId = input.runId?.trim() || `run_${randomUUID()}`
     const state: HarnessState = input.state ?? 'running'
     const maxDepth = input.maxDepth ?? 2
-    const maxChildren = input.maxChildren ?? 6
+    const maxChildren = input.maxChildren ?? 16
     const budgetTokens = input.budgetTokens ?? 100_000
     const usedTokens = input.usedTokens ?? 0
     const budgetTokensRemaining = Math.max(0, Math.floor(input.budgetTokensRemaining ?? (budgetTokens - usedTokens)))
@@ -288,18 +290,33 @@ export class RunsAndSpecsStore {
 
     const existing = this.getAgentSpec(specId, { includeDeleted: true })
     if (existing && existing.owner !== input.owner) throw new Error('AgentSpec belongs to another owner')
+    const rawMetaRow = existing
+      ? (this.db.prepare('SELECT description, skills_json FROM agent_specs WHERE spec_id = ?').get(specId) as { description?: string | null; skills_json?: string | null } | undefined)
+      : undefined
+    const storedRawDescription = rawMetaRow?.description == null ? null : String(rawMetaRow.description)
+    const hadConfiguredSkills = existing ? rawMetaRow?.skills_json != null : false
     const createdAt = existing?.createdAt ?? now
 
     const avatar = input.avatar !== undefined ? input.avatar : (existing?.avatar ?? null)
-    const description = input.description !== undefined ? input.description : (existing?.description ?? null)
+    const description = input.description !== undefined
+      ? (input.description?.trim() ? input.description.trim() : null)
+      : storedRawDescription
     // Overrides belong to one program. An unrelated patch preserves them within that program only.
     const sameRuntime = existing?.runtimeId === input.runtimeId
     const command = input.command !== undefined ? input.command : sameRuntime ? existing.command ?? null : null
     const sameLaunch = sameRuntime && (existing.command ?? null) === command
     const argsJson = JSON.stringify(input.args ?? (sameLaunch ? existing.args : undefined) ?? [])
-    const workspaceMode = input.workspaceMode ?? existing?.workspaceMode ?? 'inherit'
-    const defaultCwd = input.defaultCwd !== undefined ? input.defaultCwd : (existing?.defaultCwd ?? null)
     const workspacePermission = input.workspacePermission ?? existing?.workspacePermission ?? 'ask'
+    const isWritablePermission = isWritableWorkspacePermission(workspacePermission)
+    const wasWritablePermission = existing ? isWritableWorkspacePermission(existing.workspacePermission) : false
+    const effectiveSandboxTier: SandboxTier =
+      isWritablePermission && !wasWritablePermission && input.sandboxTier === 'seatbelt_ro'
+        ? 'seatbelt_rw'
+        : input.sandboxTier
+    const workspaceMode = input.workspaceMode
+      ?? existing?.workspaceMode
+      ?? (isWritablePermission ? 'worktree' : 'inherit')
+    const defaultCwd = input.defaultCwd !== undefined ? input.defaultCwd : (existing?.defaultCwd ?? null)
     const memoryScope = normalizeAgentMemoryScope(input.memoryScope ?? existing?.memoryScope, {
       runtimeId: input.runtimeId,
     })
@@ -316,10 +333,14 @@ export class RunsAndSpecsStore {
       input.mcpServers !== undefined
         ? JSON.stringify(input.mcpServers)
         : (existing?.mcpServers ? JSON.stringify(existing.mcpServers) : null)
-    const skillsJson =
-      input.skills !== undefined
+    const preserveImplicitChiefSkills = Boolean(
+      existing && isChiefSpec(existing) && !hadConfiguredSkills && (!input.skills || input.skills.length === 0),
+    )
+    const skillsJson = preserveImplicitChiefSkills
+      ? null
+      : input.skills !== undefined
         ? JSON.stringify(input.skills)
-        : (existing?.skills ? JSON.stringify(existing.skills) : null)
+        : (hadConfiguredSkills && existing?.skills ? JSON.stringify(existing.skills) : null)
     const triggersJson =
       input.triggers !== undefined
         ? JSON.stringify(input.triggers)
@@ -389,7 +410,7 @@ export class RunsAndSpecsStore {
       input.role,
       input.runtimeId,
       model,
-      input.sandboxTier,
+      effectiveSandboxTier,
       maxSensitivity,
       systemPrompt,
       toolsJson,
@@ -482,7 +503,14 @@ export class RunsAndSpecsStore {
       systemPrompt: String(row.system_prompt),
       tools: parseStringArray(row.tools_json),
       avatar: row.avatar == null ? null : String(row.avatar),
-      description: row.description == null ? null : String(row.description),
+      description: defaultAssistantDescription({
+        name: String(row.name),
+        role: String(row.role),
+        runtimeId: String(row.runtime_id),
+        sandboxTier: String(row.sandbox_tier),
+        workspacePermission: row.workspace_permission == null ? 'ask' : String(row.workspace_permission),
+        description: row.description == null ? null : String(row.description),
+      }),
       command: row.command == null ? null : String(row.command),
       args: row.args_json == null ? [] : parseStringArray(row.args_json),
       workspaceMode: (row.workspace_mode == null ? 'inherit' : String(row.workspace_mode)) as WorkspaceMode,
@@ -505,6 +533,11 @@ export class RunsAndSpecsStore {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     }
+  }
+
+  hasConfiguredAgentSkills(specId: string): boolean {
+    const row = this.db.prepare('SELECT skills_json FROM agent_specs WHERE spec_id = ?').get(specId) as { skills_json?: unknown } | undefined
+    return row?.skills_json != null
   }
 
   // ---- Scoped Outbound Freeze (stopRun) ----

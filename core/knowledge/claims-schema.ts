@@ -193,6 +193,7 @@ export interface KbClaimRecord {
   holderId: string | null
   lastUpvotedAt: string | null
   readdBlockedUntil: string | null
+  consolidationScope?: 'agent_consolidated' | null
   provenance?: KbClaimProvenance
 }
 
@@ -213,7 +214,8 @@ export interface ReconcileClaimInput {
   effect?: ClaimReconcileEffect
   cardinality?: ClaimCardinality
   decayTier?: ClaimDecayTier
-  trustTag?: TrustTag
+  trustTag?: TrustTag | 'agent_consolidated'
+  consolidationScope?: 'agent_consolidated' | null
   sensitivity?: SensitivityLevel
   occurredAt?: string
   recordedAt?: string
@@ -270,6 +272,7 @@ export interface ClaimsStoreOptions {
 export const TRUST_RANK: Record<TrustTag, number> = {
   third_party_untrusted: 1,
   agent_dreamed: 2,
+  agent_consolidated: 2.5,
   repo_declared: 3,
   owner_verified: 4,
 }
@@ -396,7 +399,12 @@ export function mapClaimRow(r: Record<string, unknown>): KbClaimRecord {
     valueJson,
     cardinality: String(r.cardinality) as ClaimCardinality,
     decayTier: String(r.decay_tier) as ClaimDecayTier,
-    trustTag: normalizeTrustTag(r.trust_tag),
+    trustTag: (() => {
+      const raw = normalizeTrustTag(r.trust_tag)
+      return raw === 'agent_dreamed' && r.consolidation_scope === 'agent_consolidated'
+        ? 'agent_consolidated'
+        : raw
+    })(),
     sensitivity: normalizeSensitivity(r.sensitivity),
     status: String(r.status) as ClaimStatus,
     supersedesId,
@@ -412,6 +420,7 @@ export function mapClaimRow(r: Record<string, unknown>): KbClaimRecord {
     holderId: r.holder_id == null ? null : String(r.holder_id),
     lastUpvotedAt: r.last_upvoted_at == null ? null : String(r.last_upvoted_at),
     readdBlockedUntil: r.readd_blocked_until == null ? null : String(r.readd_blocked_until),
+    ...(r.consolidation_scope === 'agent_consolidated' ? { consolidationScope: 'agent_consolidated' as const } : {}),
     ...(provenance ? { provenance } : {}),
   }
 }

@@ -10,6 +10,7 @@ export type { SensitivityLevel }
 
 export const TRUST_TAGS = [
   'owner_verified',
+  'agent_consolidated',
   'agent_dreamed',
   'third_party_untrusted',
   'repo_declared',
@@ -67,6 +68,8 @@ export function trustWeight(tag: TrustTag): number {
       return 1.25
     case 'repo_declared':
       return 1.1
+    case 'agent_consolidated':
+      return 1.05
     case 'agent_dreamed':
       return 0.9
     case 'third_party_untrusted':

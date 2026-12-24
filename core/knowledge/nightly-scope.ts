@@ -19,29 +19,11 @@ export function nightlyScope(
   store: Store, owner: string, brain: BrainKind, sensitivity?: (stream: Ref) => SensitivityLevel,
 ) {
   const db = store.rawDb
-  const queued = new Set<string>()
-  // The source stores the original stream on each event. The queue uses its canonical room.
-  const rooms = db.prepare('SELECT 1 FROM stream_alias WHERE alias=?')
   const origin = db.prepare("SELECT stream,json_extract(data,'$.author') author FROM events WHERE id=?")
   const run = db.prepare('SELECT origin_stream,origin_ref FROM runs WHERE owner=? AND run_id=?')
-  const head = db.prepare('SELECT max(rowid) AS id FROM reading_items')
-  const added = db.prepare(`SELECT DISTINCT stream,session FROM reading_items NOT INDEXED
-    WHERE owner=? AND rowid>? AND rowid<=?`)
   const included = new Set<string>()
-  let last = 0
-  function refresh() {
-    const end = Number(head.get()?.id ?? 0)
-    if (end === last) return
-    for (const row of added.iterate(owner, end < last ? 0 : last, end)) {
-      queued.add(String(row.stream))
-      queued.add(String(row.session))
-      queued.add('session/' + String(row.session))
-    }
-    last = end
-  }
-  refresh()
   function permitted(ref: string) {
-    if (queued.has(ref) || rooms.get(ref) || store.funnel.isMuted(owner, { stream: ref, sender: ref })) return false
+    if (store.funnel.isMuted(owner, { stream: ref, sender: ref })) return false
     const parsed = streamSchema.safeParse(ref)
     return brain === 'private' || !parsed.success || sensitivity?.(parsed.data) !== 'l4'
   }
@@ -69,7 +51,6 @@ export function nightlyScope(
       (brain === 'private' || !intent.provenance.some(entry => entry.sensitivity === 'l4'))
   }
   function current() {
-    refresh()
     for (const ref of included) if (!permitted(ref)) return false
     return true
   }

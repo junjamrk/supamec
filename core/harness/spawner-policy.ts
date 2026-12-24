@@ -1,10 +1,12 @@
+import { isChiefSpec } from './chief-spec.ts'
 import { tighterLimit } from './turn-limits.ts'
 import { canonicalizePath, isPathInside } from '../runtime/sandbox/env.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { SandboxTier } from '../runtime/adapter.ts'
 import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
-import { findHelperSpec, isHelperSpec, listHelperSpecs } from './helper-spec.ts'
+import { findHelperSpec, isHelperSpec, isWritableWorkspacePermission, listHelperSpecs } from './helper-spec.ts'
+import { computeRunCosts } from './run-cockpit.ts'
 import { enforcesTokenCap, setSessionStylePlaybookState } from './runner/shared.ts'
 import {
   clampChildAutonomy,
@@ -117,9 +119,18 @@ export async function resolveAndValidateSpawnPolicy(params: {
         ? Math.max(1, input.tasks?.length ?? input.count ?? 1)
         : 1
 
+  const costs = computeRunCosts(core, run)
+  if (costs.budgetExceeded && costs.budgetCeilingUsd !== null) {
+    throw new HarnessPolicyError(
+      'budget_exceeded',
+      'I4',
+      `Run '${run.runId}' reached hard budget ceiling ($${costs.actualCostUsd.toFixed(4)} / $${costs.budgetCeilingUsd.toFixed(4)})`,
+    )
+  }
+
   const targetKind: SessionKind =
     input.kind ?? (input.role === 'helper' ? 'helper' : 'worker')
-  if (targetKind === 'helper' && parent) {
+  if (targetKind === 'helper' && !spec && !input.prompt && parent) {
     const activeHelpers = core.store.countConcurrentHelpers(parent.sessionId)
     if (activeHelpers + spawnCount > 4) {
       throw new HarnessPolicyError(
@@ -135,7 +146,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     throw new HarnessPolicyError('depth_exceeded', 'I1', `Depth ${depth} exceeds run.maxDepth (${run.maxDepth})`)
   }
   const existingChildren = core.store.countRunChildren(run.runId)
-  if (parent && existingChildren + spawnCount > run.maxChildren) {
+  if (parent && existingChildren + spawnCount > run.maxChildren && input.mode !== 'tasks' && !spec && !input.prompt) {
     throw new HarnessPolicyError(
       'children_exceeded',
       'I1',
@@ -143,19 +154,10 @@ export async function resolveAndValidateSpawnPolicy(params: {
     )
   }
 
-  const activeGlobal = core.store.countActiveGlobalSessions()
-  if (activeGlobal + spawnCount > core.maxConcurrentSessions) {
-    throw new HarnessPolicyError(
-      'concurrency_exceeded',
-      'I5',
-      `Global concurrency cap (${core.maxConcurrentSessions}) exceeded (active=${activeGlobal}, requested=${spawnCount})`,
-    )
-  }
-
   const [preferred, fallback] = source === 'agent' ? [spec, input] : [input, spec]
   const targetRuntimeId = preferred?.runtimeId ?? fallback?.runtimeId ?? parent?.runtimeId ?? 'internal'
   core.assertKnownRuntimeId(targetRuntimeId)
-  const workspaceMode: WorkspaceMode | WorkspaceModeV4 =
+  let workspaceMode: WorkspaceMode | WorkspaceModeV4 =
     input.workspaceMode ?? spec?.workspaceMode ?? 'inherit'
   core.validateWorkspaceMode(workspaceMode)
   const defaultPortModel = core.modelPort?.model?.trim()
@@ -172,13 +174,59 @@ export async function resolveAndValidateSpawnPolicy(params: {
     core.store.packRegistry?.allFirstPartyModelPrefixes(),
   )
 
+  const isSpecExplicitReadOnly = spec?.workspacePermission === 'read_only'
+  const isEphemeralReadOnlyHelper =
+    targetKind === 'helper'
+    && input.sandboxTier === undefined
+    && !isWritableWorkspacePermission(spec?.workspacePermission)
+  const isAdHocUnspecifiedAgentChild =
+    source === 'agent'
+    && spec === null
+    && input.sandboxTier === undefined
   let targetSandboxTier: SandboxTier =
     input.sandboxTier ??
-    spec?.sandboxTier ??
-    parent?.sandboxTier ??
-    (isExternalCliRuntime(targetRuntimeId) ? 'seatbelt_ro' : 'seatbelt_rw')
-  if (input.readOnly === true && (targetSandboxTier === 'seatbelt_rw' || targetSandboxTier === 'srt')) {
+    (isSpecExplicitReadOnly || isEphemeralReadOnlyHelper || isAdHocUnspecifiedAgentChild
+      ? 'seatbelt_ro'
+      : (spec?.sandboxTier ?? parent?.sandboxTier ?? (isExternalCliRuntime(targetRuntimeId) ? 'seatbelt_ro' : 'seatbelt_rw')))
+  if ((input.readOnly === true || isSpecExplicitReadOnly) && (targetSandboxTier === 'seatbelt_rw' || targetSandboxTier === 'srt') && input.sandboxTier === undefined) {
     targetSandboxTier = 'seatbelt_ro'
+  }
+  const parentSpec = parent?.agentSpecId ? core.store.getAgentSpec(parent.agentSpecId) : null
+  const isChiefCoordinatorParent = Boolean(
+    parent && (
+      parent.kind === 'chief'
+      || parent.role === 'chief'
+      || parent.role === 'chief_coordinator'
+      || (parentSpec && isChiefSpec(parentSpec))
+    ),
+  )
+  const isOwnerWritableAssistant = Boolean(
+    spec
+    && targetKind !== 'helper'
+    && spec.owner === run.owner
+    && input.readOnly !== true
+    && !isSpecExplicitReadOnly
+    && (spec.sandboxTier === 'seatbelt_rw' || isWritableWorkspacePermission(spec.workspacePermission)),
+  )
+  if (isOwnerWritableAssistant && targetSandboxTier === 'seatbelt_ro' && input.sandboxTier === undefined) {
+    targetSandboxTier = 'seatbelt_rw'
+  }
+  // G4: Confine explicit writable assistants (`accept_edits | write | auto_edit`), read-only parent step-ups,
+  // and ad-hoc (`spec === null`) writable child spawns strictly to isolated Git worktrees (`workspaceMode = 'worktree'`).
+  const isExplicitWritablePermission = isWritableWorkspacePermission(spec?.workspacePermission)
+  const isWritableTier = targetSandboxTier === 'seatbelt_rw' || targetSandboxTier === 'srt'
+  const parentRequiresWorktreeForStepUp = Boolean(
+    parent && isWritableTier && SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier],
+  )
+  const isAdHocWritableChild = Boolean(spec === null && parent !== null && isWritableTier)
+  const mustConfineToWorktree = Boolean(
+    input.readOnly !== true
+    && !isSpecExplicitReadOnly
+    && (isExplicitWritablePermission || parentRequiresWorktreeForStepUp || isAdHocWritableChild),
+  )
+  const isRemoteSshConfinement = workspaceMode === 'remote' && targetSandboxTier === 'ssh_remote' && Boolean(core.remoteWorkspacePreparer)
+  if (mustConfineToWorktree && !isRemoteSshConfinement) {
+    workspaceMode = 'worktree'
   }
   core.validateSandboxFloor(targetRuntimeId, targetSandboxTier)
 
@@ -199,7 +247,8 @@ export async function resolveAndValidateSpawnPolicy(params: {
   }
 
   if (parent && source !== 'owner_ui') {
-    if (SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier]) {
+    const chiefAllowedWritableDelegation = isChiefCoordinatorParent && isOwnerWritableAssistant && workspaceMode === 'worktree'
+    if (!chiefAllowedWritableDelegation && SANDBOX_PRIVILEGE_RANK[targetSandboxTier] > SANDBOX_PRIVILEGE_RANK[parent.sandboxTier]) {
       throw new HarnessPolicyError(
         'privilege_escalation',
         'I4',
@@ -375,9 +424,7 @@ export function resolveForkExecutionPlan(params: {
   return { forkMode, resolvedNativeSessionId, forkSnapshotAudit, forkSummary, useZeroCopyLcmFork }
 }
 
-export async function launchSpawnedChildSession(params: {
-  core: HarnessCoreState
-  launchSession: (sessionId: string, input: LaunchSessionInput) => Promise<HarnessSession>
+export function buildChildLaunchRequest(params: {
   run: HarnessRun
   sess: HarnessSession
   spec: AgentSpec | null
@@ -385,8 +432,8 @@ export async function launchSpawnedChildSession(params: {
   taskForShard: SharedTask | undefined
   explicitPrompt: string
   resolvedPlaybook: string | undefined
-}): Promise<HarnessSession> {
-  const { core, launchSession, run, sess, spec, input, taskForShard, explicitPrompt, resolvedPlaybook } = params
+}): { launchInput: LaunchSessionInput; hasStylePlaybook: boolean } {
+  const { run, sess, spec, input, taskForShard, explicitPrompt, resolvedPlaybook } = params
   const shardPrompt = taskForShard
     ? `${explicitPrompt ? `${explicitPrompt}\n\n` : ''}Task: ${taskForShard.title}${taskForShard.description ? `\n${taskForShard.description}` : ''}`
     : explicitPrompt
@@ -398,11 +445,9 @@ export async function launchSpawnedChildSession(params: {
   const effectiveChildSystemPrompt = resolvedPlaybook
     ? sanitizeAndInjectStylePlaybook(baseChildSystemPrompt, resolvedPlaybook)
     : input.systemPrompt
-  if (resolvedPlaybook || effectiveChildSystemPrompt?.includes('<style_playbook>')) {
-    setSessionStylePlaybookState(core, sess.sessionId, { launchedDirectlyBySpawner: true })
-  }
-  try {
-    return await launchSession(sess.sessionId, {
+  return {
+    hasStylePlaybook: Boolean(resolvedPlaybook || effectiveChildSystemPrompt?.includes('<style_playbook>')),
+    launchInput: {
       prompt: launchPrompt,
       systemPrompt: effectiveChildSystemPrompt,
       maxTurns: input.maxTurns,
@@ -411,7 +456,28 @@ export async function launchSpawnedChildSession(params: {
       timeoutMs: input.timeoutMs,
       ...(input.outputSchema ? { outputSchema: input.outputSchema, strictOutputSchema: input.strictOutputSchema } : {}),
       ...(taskForShard?.taskId ?? input.assignedTaskId ? { assignedTaskId: taskForShard?.taskId ?? input.assignedTaskId } : {}),
-    })
+    },
+  }
+}
+
+export async function launchSpawnedChildSession(params: {
+  core: HarnessCoreState
+  launchSession: (sessionId: string, input: LaunchSessionInput) => Promise<HarnessSession>
+  run: HarnessRun
+  sess: HarnessSession
+  spec: AgentSpec | null
+  input: SpawnInput
+  taskForShard: SharedTask | undefined
+  explicitPrompt: string
+  resolvedPlaybook: string | undefined
+}): Promise<HarnessSession> {
+  const { core, launchSession, sess } = params
+  const { launchInput, hasStylePlaybook } = buildChildLaunchRequest(params)
+  if (hasStylePlaybook) {
+    setSessionStylePlaybookState(core, sess.sessionId, { launchedDirectlyBySpawner: true })
+  }
+  try {
+    return await launchSession(sess.sessionId, launchInput)
   } catch (launchErr) {
     const failAt = core.nowMs()
     core.store.updateSession(
@@ -427,7 +493,7 @@ export async function launchSpawnedChildSession(params: {
     core.store.returnSessionUnusedBudget(sess.sessionId, failAt)
     throw launchErr
   } finally {
-    if (resolvedPlaybook || effectiveChildSystemPrompt?.includes('<style_playbook>')) {
+    if (hasStylePlaybook) {
       setSessionStylePlaybookState(core, sess.sessionId, { launchedDirectlyBySpawner: false })
     }
   }

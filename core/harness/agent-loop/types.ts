@@ -166,6 +166,8 @@ export interface HarnessAgentLoopOptions {
   maxTurns?: number
   budgetTokens?: number
   budgetCostUsd?: number
+  /** Live per-turn run/external cost ceiling probe (re-evaluated dynamically so live updates/null clears take effect immediately). */
+  isExternalCostBudgetExceeded?: (sessionCostUsd: number) => boolean
   priorCostUsd?: number
   modelPricing?: Record<string, ModelCostPricing>
   timeoutMs?: number

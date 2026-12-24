@@ -72,6 +72,9 @@ export async function refineDistilledCandidatesWithHarness2(
     description: string
     steps: string[]
     toolsUsed: string[]
+    citations: string[]
+    failedCallsAndFixes: Array<{ tool?: string; error?: string; fix?: string }>
+    latencyMs: number
     guardrails: string[]
     isStruggling: boolean
     createdAt: string
@@ -79,6 +82,7 @@ export async function refineDistilledCandidatesWithHarness2(
 
   const grouped = new Map<string, StrugglingRun[]>()
   for (const sig of signals) {
+    if (opts.brain && sig.brain !== opts.brain) continue
     const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
     const rawSteps = Array.isArray(p.steps)
       ? p.steps.map((s) => (typeof s === 'string' ? s.trim() : JSON.stringify(s))).filter(Boolean)
@@ -121,6 +125,8 @@ export async function refineDistilledCandidatesWithHarness2(
       }
     }
     const toolsUsed = Array.isArray(p.toolsUsed) ? p.toolsUsed.map((t) => String(t).trim()).filter(Boolean) : []
+    const citations = Array.isArray(p.citations) ? p.citations.map((c) => String(c).trim()).filter(Boolean).slice(0, 12) : []
+    const failedCallsAndFixes = rawFixes.filter((x) => x && typeof x === 'object') as Array<{ tool?: string; error?: string; fix?: string }>
     const list = grouped.get(slug) ?? []
     list.push({
       signalId: sig.signalId,
@@ -129,6 +135,9 @@ export async function refineDistilledCandidatesWithHarness2(
       description: String(p.description ?? p.goal ?? `Recovery workflow for ${slug}`).trim(),
       steps: rawSteps.length >= 2 ? rawSteps : [`Execute ${stepCount} verified steps for ${slug}`],
       toolsUsed,
+      citations,
+      failedCallsAndFixes,
+      latencyMs: Math.max(0, latencyMs || 0),
       guardrails: fixGuardrails,
       isStruggling: !verified || rawFixes.length > 0 || latencyMs >= 2_500,
       createdAt: sig.createdAt,
@@ -136,15 +145,26 @@ export async function refineDistilledCandidatesWithHarness2(
     grouped.set(slug, list)
   }
 
-  for (const [slug, runs] of grouped.entries()) {
-    if (runs.length < minRuns || !runs.some((r) => r.isStruggling)) continue
+  for (const [slug, rawRuns] of grouped.entries()) {
+    if (rawRuns.length < minRuns || !rawRuns.some((r) => r.isStruggling)) continue
     if (opts.evolutionService?.isSkillTombstoned(opts.owner, slug, now).tombstoned) continue
 
-    const primary = runs[0]!
+    const runs = [...rawRuns].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.signalId.localeCompare(b.signalId))
     const brain: BrainKind = runs.some((r) => r.brain === 'private') ? 'private' : 'work'
-    const mergedSteps = [...new Set(runs.flatMap((r) => r.steps))]
-    const mergedTools = [...new Set(runs.flatMap((r) => r.toolsUsed))]
-    const guardrails = [...new Set(runs.flatMap((r) => r.guardrails))]
+    if (opts.brain && brain !== opts.brain) continue
+    const sameBrainRuns = runs.filter(r => r.brain === brain)
+    const trainCount = sameBrainRuns.length >= 8
+      ? sameBrainRuns.length - 6
+      : sameBrainRuns.length === 7
+        ? 1
+        : Math.max(1, Math.floor(sameBrainRuns.length / 2))
+    const trainRuns = sameBrainRuns.slice(0, trainCount)
+    if (trainRuns.length === 0) continue
+
+    const primary = trainRuns[0]!
+    const mergedSteps = [...new Set(trainRuns.flatMap((r) => r.steps))]
+    const mergedTools = [...new Set(trainRuns.flatMap((r) => r.toolsUsed))]
+    const guardrails = [...new Set(trainRuns.flatMap((r) => r.guardrails))]
     const draftMd = [
       '---',
       `name: ${slug}`,
@@ -152,14 +172,14 @@ export async function refineDistilledCandidatesWithHarness2(
       ...(mergedTools.length > 0 ? [`allowed-tools: ${JSON.stringify(mergedTools.join(' '))}`] : []),
       'status: candidate',
       `brain: ${brain}`,
-      `source_runs: ${runs.length}`,
+      `source_runs: ${trainRuns.length}`,
       `generated_at: ${nowIso}`,
       '---',
       '',
       `# ${primary.title}`,
       '',
       '## Trigger Pattern',
-      `- Distilled from ${runs.length} daytime trajectory runs (including struggling/high-latency episodes) for \`${slug}\`.`,
+      `- Distilled from ${trainRuns.length} daytime training trajectory run(s) (including struggling/high-latency episodes) for \`${slug}\`.`,
       '',
       '## Verified Steps',
       ...mergedSteps.map((s, idx) => `${idx + 1}. ${s}`),
@@ -170,18 +190,30 @@ export async function refineDistilledCandidatesWithHarness2(
         : ['- Verify preconditions and citations before concluding.']),
       '',
       '## Provenance',
-      ...runs.slice(0, 10).map((r) => `- \`${r.signalId}\` (${r.createdAt})`),
+      ...trainRuns.slice(0, 10).map((r) => `- \`${r.signalId}\` (${r.createdAt})`),
       '',
     ].join('\n')
 
     if (!validateDistilledSkillTools(draftMd, SKILL_DISTILL_TOOL_ALLOWLIST, opts.toolRegistry).allowed) {
       continue
     }
+    const trainEpisodes: SkillCandidateReplayEpisode[] = trainRuns.map(r => ({
+      episodeId: r.signalId,
+      goal: r.description,
+      steps: r.steps,
+      toolsUsed: r.toolsUsed,
+      citations: r.citations,
+      failedCallsAndFixes: r.failedCallsAndFixes,
+      passed: !r.isStruggling,
+      latencyMs: r.latencyMs,
+      patternSlug: slug,
+    }))
     candidateBySlug.set(slug, {
       slug,
       state: 'proposed',
       skillMarkdown: draftMd,
-      runCount: runs.length,
+      trainEpisodes,
+      runCount: sameBrainRuns.length,
       brain,
       title: primary.title,
     })
@@ -191,15 +223,21 @@ export async function refineDistilledCandidatesWithHarness2(
   const allCandidates = [...candidateBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))
 
   for (const cand of allCandidates) {
+    const rawEpisodes = opts.episodesOverride ?? cand.trainEpisodes ?? []
+    const safeEpisodes = cand.brain === 'private'
+      ? rawEpisodes
+      : rawEpisodes.filter(ep => !detectL4OrSecretLeak(JSON.stringify(ep)).leaked)
+    if (safeEpisodes.length === 0) continue
+
     const composeRes = await runHarness2ProposeProbeCompose({
-      db: opts.db,
+      db: undefined,
       owner: opts.owner,
       slug: cand.slug,
       baseSkillMarkdown: cand.skillMarkdown,
       ...(opts.agentSpecTarget ? { agentSpecTarget: opts.agentSpecTarget } : {}),
       brain: cand.brain,
       modelPort: opts.modelPort,
-      ...(opts.episodesOverride ? { episodes: opts.episodesOverride } : {}),
+      episodes: safeEpisodes,
       probeCount: opts.probeCount ?? 3,
       validateSkillMarkdown: (md) => {
         const check = validateDistilledSkillTools(md, SKILL_DISTILL_TOOL_ALLOWLIST, opts.toolRegistry)

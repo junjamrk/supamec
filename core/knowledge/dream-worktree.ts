@@ -18,6 +18,8 @@ import {
   type AceDeltaOperation,
   type SkillToolRegistryLike,
 } from './ace-curator.ts'
+import { isContentOrSlugTombstoned } from './claims-store/mutations.ts'
+import { consolidateAboutYouAndPeople } from './about-you.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
 import {
   appendProposalSection,
@@ -152,8 +154,16 @@ export async function runDreamInWorktree(
       let weeklySummary: WeeklyDreamSummary | undefined
       const pendingSignalsToMark: Array<{ signalId: string, createdAt: string }> = []
 
+      let pendingAboutYouWatermarkCommit: (() => void) | undefined
       const writeWorktreePage = (page: DreamPageConsolidation): string => {
         const slug = normalizePageSlug(page.slug)
+        if (db && isContentOrSlugTombstoned(db, input.owner, brain, {
+          slug,
+          text: `${page.title ?? ''}\n${page.compiledTruth ?? ''}\n${page.timelineEntry ?? ''}`,
+          nowIso,
+        })) {
+          return join(worktreePath, `${slug}.md`)
+        }
         const sanitizedPage: DreamPageConsolidation = brain === 'work' && slug === 'system/style-playbook'
           ? {
               ...page,
@@ -217,14 +227,14 @@ export async function runDreamInWorktree(
           slug,
           title,
           brain,
-          trustTag: 'agent_dreamed',
+          trustTag: page.trustTag ?? 'agent_dreamed',
           sensitivity,
           sourceRef: page.sourceRef ?? existing?.sourceRef ?? `dream:${dreamId}`,
           updatedAtIso: nowIso,
           compiledTruth,
           timeline,
           wikilinks,
-          extraFrontmatter: existing?.frontmatter,
+          extraFrontmatter: { ...(existing?.frontmatter ?? {}), ...(page.extraFrontmatter ?? {}) },
         })
         const violations = validateMemfsWrite({
           brain,
@@ -366,7 +376,7 @@ export async function runDreamInWorktree(
             kind: 'harness_trajectory',
             limit: 4,
           })
-          if (trajPreview.length >= 3) {
+          if (trajPreview.length >= 2) {
             await distillSkillCandidatesAsync({
               claims, trajectories,
               owner: input.owner,
@@ -378,7 +388,9 @@ export async function runDreamInWorktree(
               toolRegistry: input.toolRegistry ?? host.toolRegistry,
               evolutionService: host.store.context.services.evolutionService,
               enableHarness2Compose: true,
+              includeMarkdown: true,
             })
+            await host.store.context.services.evolutionService?.replay?.run()
           }
         } catch {
           // Non-fatal nightly skill distillation & shadow replay
@@ -428,6 +440,52 @@ export async function runDreamInWorktree(
           archivedEntriesCount,
           distilledSkills,
           summaryLine,
+        }
+      }
+
+      if ((layer === 'L2_nightly' || layer === 'L1_session_end') && claims && (!nightly || nightly.allowed())) {
+        for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
+          const sigRow = db?.prepare('SELECT kind, scope_key, payload_json FROM learning_signals WHERE signal_id = ?')
+            .get(sigId) as { kind?: string, scope_key?: string | null, payload_json?: string } | undefined
+          if (sigRow?.kind === 'claim_corrected') {
+            try {
+              const payload = JSON.parse(String(sigRow.payload_json ?? '{}')) as Record<string, unknown>
+              const nextVal = payload.nextValue ?? payload.correctValue
+              if (typeof payload.subjectId === 'string' && typeof payload.predicate === 'string' && nextVal !== undefined) {
+                claims.reconcileClaim({
+                  owner: input.owner,
+                  brain,
+                  subjectId: payload.subjectId,
+                  predicate: payload.predicate,
+                  value: nextVal,
+                  trustTag: 'agent_consolidated',
+                  consolidationScope: 'agent_consolidated',
+                  sensitivity: brain === 'private' ? 'l4' : 'normal',
+                  occurredAt: nowIso,
+                  recordedAt: nowIso,
+                  sourceRef: `dream:${dreamId}:signal:${sigId}`,
+                })
+              }
+            } catch {
+              // ignore malformed signal payload
+            }
+          }
+        }
+        if (brain === 'work') {
+          try {
+            const aboutRes = consolidateAboutYouAndPeople({
+              owner: input.owner,
+              store: host.store,
+              claims,
+              dualBrain: host.dualBrain,
+              writePage: trackedWriteWorktreePage,
+              deferWatermarkCommit: true,
+              nowMs: now,
+            })
+            pendingAboutYouWatermarkCommit = aboutRes.commitWatermark
+          } catch {
+            // Non-fatal About You & Person Page synthesis
+          }
         }
       }
 
@@ -614,60 +672,7 @@ export async function runDreamInWorktree(
       }
 
       await host.dualBrain.reindexBrain(brain)
-
-      if (claims && (layer === 'L2_nightly' || layer === 'L1_session_end')) {
-        for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
-          const sigRow = db?.prepare('SELECT kind, scope_key, payload_json FROM learning_signals WHERE signal_id = ?')
-            .get(sigId) as { kind?: string, scope_key?: string | null, payload_json?: string } | undefined
-          if (sigRow?.kind === 'claim_corrected') {
-            try {
-              const payload = JSON.parse(String(sigRow.payload_json ?? '{}')) as Record<string, unknown>
-              const nextVal = payload.nextValue ?? payload.correctValue
-              if (typeof payload.subjectId === 'string' && typeof payload.predicate === 'string' && nextVal !== undefined) {
-                claims.reconcileClaim({
-                  owner: input.owner,
-                  brain,
-                  subjectId: payload.subjectId,
-                  predicate: payload.predicate,
-                  value: nextVal,
-                  trustTag: 'agent_dreamed',
-                  sensitivity: brain === 'private' ? 'l4' : 'normal',
-                  occurredAt: nowIso,
-                  recordedAt: nowIso,
-                  sourceRef: `dream:${dreamId}:signal:${sigId}`,
-                })
-              }
-            } catch {
-              // ignore malformed signal payload
-            }
-          }
-        }
-        for (const page of input.consolidations ?? []) {
-          if (!page.compiledTruth?.trim()) continue
-          const existingOnSubject = claims.queryClaims({
-            owner: input.owner,
-            brain,
-            subjectId: page.slug,
-            status: 'open',
-            limit: 5,
-          })
-          if (existingOnSubject.length > 0) {
-            claims.reconcileClaim({
-              owner: input.owner,
-              brain,
-              subjectId: page.slug,
-              predicate: existingOnSubject[0]!.predicate,
-              qualifier: existingOnSubject[0]!.qualifier,
-              value: page.compiledTruth.trim(),
-              trustTag: 'agent_dreamed',
-              sensitivity: page.sensitivity ?? (brain === 'private' ? 'l4' : 'normal'),
-              occurredAt: nowIso,
-              recordedAt: nowIso,
-              sourceRef: `dream:${dreamId}`,
-            })
-          }
-        }
-      }
+      pendingAboutYouWatermarkCommit?.()
 
       if (claims && pendingSignalsToMark.length > 0) {
         claims.markSignalsProcessed(

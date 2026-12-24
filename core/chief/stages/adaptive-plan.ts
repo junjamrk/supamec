@@ -1,6 +1,5 @@
 import { precreateGenerateVerifyPair } from '../../harness/dag-scheduler.ts'
 import { assignReadonlyHelpers, readonlyTask } from '../readonly-helpers.ts'
-import { ownerChoice } from '../owner-decision.ts'
 import { runConcurrentSubtasksWithSlowTailAbort } from '../loop-helpers.ts'
 import type {
   AdaptivePlanResult,
@@ -16,74 +15,22 @@ import { READONLY_WORKER_TOOLS_DENY } from '../tools/harness-tools.ts'
 
 export { runConcurrentSubtasksWithSlowTailAbort }
 
-// Source labels and helper instructions are supplied by the host. A choice
-// cannot create a tool, a permission, a prompt, or a destination.
-const readonlySources = [
-  {
-    id: 'kb', description: 'Knowledge pages, claims and prior decisions',
-    accepts: (name: string) => ['query_kb', 'query_knowledge_base', 'memory_search', 'memory_read', 'memory_grep'].includes(name),
-  },
-  {
-    id: 'events', description: 'Open obligations, recent events and thread history',
-    accepts: (name: string) => ['list_obligations', 'search_events', 'get_entity_status', 'get_thread'].includes(name),
-  },
-  {
-    id: 'repository', description: 'Repository history, files and source definitions',
-    accepts: (name: string) => name === 'file_read' || ['repo_', 'code_', 'git_'].some(prefix => name.startsWith(prefix)),
-  },
-  {
-    id: 'external', description: 'Connected read-only sources, documents and metrics',
-    accepts: (name: string) => ['search_web', 'research', 'digest'].includes(name) || name.startsWith('github_'),
-  },
-]
-
-function sourceCombinations(turn: TurnContextState, cap: number) {
-  const tools = turn.turnTools.filter(tool => tool.readOnly === true)
-  const sources = readonlySources.filter(source => tools.some(tool => source.accepts(tool.name)))
-  const choices = new Map<string, typeof sources>()
-  function add(group: typeof sources, available: typeof sources) {
-    if (group.length >= 2) choices.set(group.map(source => source.id).join('+'), group)
-    if (group.length < cap) {
-      for (const [index, next] of available.entries()) add([...group, next], available.slice(index + 1))
-    }
-  }
-  add([], sources)
-  return choices
-}
-
-// With no planning model, an explicit owner directive can still be executed
-// if there is exactly one permitted combination. Never infer a source or
-// fall back to this branch after an unavailable decision.
-function directedResearch(turn: TurnContextState): boolean {
-  if (turn.caller !== 'owner' || turn.resolvedCtx.origin !== 'owner_local' ||
-      turn.getTurnSensitivity() !== 'normal' || turn.intentClassification.status !== 'planned') return false
-  const request = turn.question.trim().toLowerCase()
-  let body = request
-  if (request.startsWith('请')) body = request.slice(1).trimStart()
-  if (request.startsWith('please') && !request.charAt(6).trim()) body = request.slice(6).trimStart()
-  let directive = ''
-  for (const character of body) {
-    if ('，,:：。.!！、\n'.includes(character)) break
-    directive += character
-  }
-  return [
-    '跨系统调研', '跨来源调研', '多来源调研', '跨平台调研', '跨系统调查',
-    'research across systems', 'research across sources', 'cross-source research', 'cross-system research',
-  ].includes(directive.trimEnd())
-}
-
+/**
+ * Retired `autoPrecreateOnMutatingMode` and hardcoded source-combination templates (`G2`).
+ * The Lead Agent decides decomposition directly in its unified loop using orchestration `SKILL.md` playbooks.
+ */
 export interface AdaptivePlanInput {
   turn: TurnContextState
   precreateDag?: boolean
-  autoPrecreateOnMutatingMode?: boolean
   slowTailAbortFraction?: number
 }
 
 export class AdaptivePlanStage {
   execute(input: AdaptivePlanInput): AdaptivePlanResult {
     const { turn } = input
-    const mode = turn.intentClassification.mode
-    const requiresVerification = mode === 'generator_verifier_dag' && turn.intentClassification.requiresVerification
+    const mode = input.precreateDag === true ? 'generator_verifier_dag' : turn.intentClassification.mode
+    const requiresVerification = input.precreateDag === true
+      || (mode === 'generator_verifier_dag' && turn.intentClassification.requiresVerification)
     const slowTailAbortFraction = input.slowTailAbortFraction ?? 0.75
     let precreatedDag: PrecreatedDagPair | null = null
 
@@ -108,7 +55,7 @@ export class AdaptivePlanStage {
       return precreatedDag
     }
 
-    if (mode === 'generator_verifier_dag' && (input.precreateDag === true || input.autoPrecreateOnMutatingMode === true)) {
+    if (input.precreateDag === true) {
       ensureMutatingDag()
     }
 
@@ -117,35 +64,8 @@ export class AdaptivePlanStage {
       sandboxTier: 'seatbelt_ro',
       readOnly: true,
       toolsDeny: READONLY_WORKER_TOOLS_DENY,
-      maxHelpers: Math.max(2, Math.min(4, turn.intentClassification.suggestedSubagentCount || 3)),
+      maxHelpers: Math.max(2, Math.min(16, turn.intentClassification.suggestedSubagentCount || 3)),
       noVerifierDagNode: true,
-    }
-
-    const deriveReadonlySubqueries = async (opts: { timeoutMs?: number } = {}): Promise<SwarmReadonlySubquery[]> => {
-      const cap = Math.max(2, Math.min(3, readonlyHelperSpec.maxHelpers))
-      if (!readonlyHelperSpec.enabled) return []
-      const choices = sourceCombinations(turn, cap)
-      if (!choices.size) return []
-      const queries = (key: string) => (choices.get(key) ?? []).map(source => ({
-        source: source.id,
-        prompt: '[Read-Only Slice: ' + source.description + '] Find evidence for: ' + turn.question.slice(0, 500),
-      }))
-      if (!turn.triageModel) {
-        const [only] = choices.keys()
-        return choices.size === 1 && only && directedResearch(turn) ? queries(only) : []
-      }
-      const criteria = Object.fromEntries([...choices].map(([label, sources]) => [
-        label, sources.map(source => source.description).join(' + '),
-      ]))
-      const decision = await ownerChoice({
-        key: 'sources', rubricVersion: 'chief-sources-v1',
-        instructions: 'Choose the smallest relevant combination of independent read-only sources for this question.',
-        criteria: { none: 'No combination is appropriate. Keep the request in the main loop.', ...criteria },
-        evidence: turn.question.slice(0, 1_000), model: turn.triageModel,
-        sensitivity: turn.getTurnSensitivity(), firstParty: turn.isTriageFirstParty,
-        timeoutMs: Math.max(300, Math.min(2_500, opts.timeoutMs ?? 2_000)), session: turn.sessionId,
-      })
-      return decision.status === 'answered' ? queries(decision.choice) : []
     }
 
     const fanoutReadonlyHelpers = async (opts: {
@@ -164,8 +84,7 @@ export class AdaptivePlanStage {
           slowTailFraction: slowTailAbortFraction,
         })
       }
-      // An empty selection must not fall through to invented default sources.
-      if (opts.queries?.length === 0 || opts.abortSignal?.aborted) {
+      if (opts.abortSignal?.aborted) {
         return runConcurrentSubtasksWithSlowTailAbort([], { timeoutMs: opts.timeoutMs })
       }
       if (opts.helperRunner) {
@@ -227,15 +146,17 @@ export class AdaptivePlanStage {
 
       const plannedQueries: SwarmReadonlySubquery[] = opts.queries && opts.queries.length > 0
         ? opts.queries.slice(0, readonlyHelperSpec.maxHelpers)
-        : ((opts.sources ?? [])
-            .slice(0, Math.min(readonlyHelperSpec.maxHelpers, Math.max(1, opts.sources?.length ?? 2)))
-            .map(src => ({
-              source: src,
-              prompt: `Read-only research for source '${src}': ${turn.question.slice(0, 600)}`,
-            })))
+        : []
+      if (plannedQueries.length === 0) {
+        return runConcurrentSubtasksWithSlowTailAbort([], { timeoutMs: 0 })
+      }
       const deadline = performance.now() + opts.timeoutMs * slowTailAbortFraction
-      const assignments = await assignReadonlyHelpers(turn, plannedQueries,
-        Math.max(1, Math.min(2_500, Math.floor(opts.timeoutMs * 0.20))), opts.abortSignal)
+      const assignments = await assignReadonlyHelpers(
+        turn,
+        plannedQueries,
+        Math.max(1, Math.min(2_500, Math.floor(opts.timeoutMs * 0.20))),
+        opts.abortSignal,
+      )
       const remaining = Math.floor(deadline - performance.now())
       if (remaining < 1 || opts.abortSignal?.aborted || !assignments.length) {
         return runConcurrentSubtasksWithSlowTailAbort([], { timeoutMs: 0 })
@@ -258,7 +179,6 @@ export class AdaptivePlanStage {
         slowTailAbortFraction,
       },
       ensureMutatingDag,
-      deriveReadonlySubqueries,
       fanoutReadonlyHelpers,
     }
   }

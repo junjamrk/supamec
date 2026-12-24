@@ -48,7 +48,17 @@ function tableExists(db: DatabaseSync, name: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))
 }
 
-/** Intervals during which the owner was at the Mac, unlocked and not idle, from presence transitions. */
+function isOwnerMemoryPaused(db: DatabaseSync, owner: string): boolean {
+  try {
+    if (!tableExists(db, 'kb_settings')) return false
+    const row = db.prepare('SELECT paused FROM kb_settings WHERE owner = ?').get(owner) as { paused?: number } | undefined
+    return Number(row?.paused ?? 0) === 1
+  } catch {
+    return true
+  }
+}
+
+  /** Intervals during which the owner was at the Mac, unlocked and not idle, from presence transitions. */
 export function presenceActivity(db: DatabaseSync, owner: string, sinceMs: number): ActiveDuring {
   if (!tableExists(db, 'attention_ledger')) return () => false
   const rows = db.prepare(`
@@ -84,6 +94,9 @@ export class PreferenceView {
   }
 
   rebuild(owner: string, nowMs = this.nowMs()): PreferenceRebuild {
+    if (isOwnerMemoryPaused(this.db, owner)) {
+      return this.lastRebuild(owner) ?? { derivation: PREFERENCE_DERIVATION, rebuiltAt: 0, signalsSeen: 0 }
+    }
     const since = nowMs - LOOKBACK_MS
     const signals = this.loadSignals(owner, since)
     const derived = derivePreferences(signals, presenceActivity(this.db, owner, since))
@@ -109,6 +122,9 @@ export class PreferenceView {
   }
 
   rebuildIfStale(owner: string, maxAgeMs: number, nowMs = this.nowMs()): PreferenceRebuild {
+    if (isOwnerMemoryPaused(this.db, owner)) {
+      return this.lastRebuild(owner) ?? { derivation: PREFERENCE_DERIVATION, rebuiltAt: 0, signalsSeen: 0 }
+    }
     const last = this.lastRebuild(owner)
     if (last && last.derivation === PREFERENCE_DERIVATION && nowMs - last.rebuiltAt < maxAgeMs) return last
     return this.rebuild(owner, nowMs)
@@ -121,6 +137,7 @@ export class PreferenceView {
   }
 
   list(owner: string, opts: { kind?: PreferenceKind, includeRetracted?: boolean, limit?: number } = {}): PreferenceRecord[] {
+    if (isOwnerMemoryPaused(this.db, owner)) return []
     const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 200)))
     const rows = this.db.prepare(`
       SELECT v.*, r.retracted_at FROM preference_view v
@@ -133,6 +150,7 @@ export class PreferenceView {
   }
 
   get(owner: string, preferenceId: string): PreferenceRecord | null {
+    if (isOwnerMemoryPaused(this.db, owner)) return null
     const row = this.db.prepare(`
       SELECT v.*, r.retracted_at FROM preference_view v
       LEFT JOIN preference_retractions r ON r.owner = v.owner AND r.preference_id = v.preference_id
@@ -143,6 +161,7 @@ export class PreferenceView {
 
   /** "That's not me": hides the preference for good and removes it from the drafting playbook. */
   retract(owner: string, preferenceId: string, nowMs = this.nowMs()): PreferenceRecord | null {
+    if (isOwnerMemoryPaused(this.db, owner)) throw new Error('Memory is paused by owner')
     const current = this.get(owner, preferenceId)
     if (!current) return null
     this.db.prepare(`
@@ -155,12 +174,14 @@ export class PreferenceView {
 
   /** Undoes a retraction. A removed playbook rule comes back the next time the behaviour recurs. */
   restore(owner: string, preferenceId: string): PreferenceRecord | null {
+    if (isOwnerMemoryPaused(this.db, owner)) throw new Error('Memory is paused by owner')
     this.db.prepare('DELETE FROM preference_retractions WHERE owner = ? AND preference_id = ?').run(owner, preferenceId)
     return this.get(owner, preferenceId)
   }
 
   /** Ranking adjustment in −1 … 1 for triage candidates, from attention and drafting preferences. */
   candidateRank(owner: string): CandidateRank {
+    if (isOwnerMemoryPaused(this.db, owner)) return () => 0
     const rows = this.db.prepare(`
       SELECT v.kind, v.subject_kind, v.subject_ref, v.weight FROM preference_view v
       LEFT JOIN preference_retractions r ON r.owner = v.owner AND r.preference_id = v.preference_id

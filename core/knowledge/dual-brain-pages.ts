@@ -1,10 +1,12 @@
 import { readBrainFile } from './memfs-guards.ts'
 import { isScopedPage } from './scope.ts'
 import { isProductEnvKey } from '../bootstrap/legacy-compat.ts'
+import { createHash } from 'node:crypto'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import type { ChatModelPort } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
@@ -78,6 +80,8 @@ export interface WritePageInput {
   compiledTruth?: string
   timelineEntry?: string
   appendTimeline?: boolean
+  clearTimeline?: boolean
+  replaceMetadata?: boolean
   wikilinks?: readonly string[]
   aliases?: readonly string[]
   bilingualTerms?: readonly string[]
@@ -102,7 +106,7 @@ export interface WrittenPageResult {
   compiledTruth: string
   timeline: string
   wikilinks: string[]
-  trustTag: TrustTag
+  trustTag: Exclude<TrustTag, 'agent_consolidated'>
   sensitivity: SensitivityLevel
 }
 
@@ -433,7 +437,10 @@ export function parseDualZonePage(
   if (!title) title = slug.split('/').at(-1) ?? slug
 
   const brain: BrainKind = fm.brain === 'private' || fm.brain === 'work' ? fm.brain : defaults.brain
-  const trustTag = normalizeTrustTag(fm.trust_tag ?? fm.trustTag, 'third_party_untrusted')
+  const rawTrust = normalizeTrustTag(fm.trust_tag ?? fm.trustTag, 'third_party_untrusted')
+  const trustTag: TrustTag = rawTrust === 'agent_dreamed' && fm.consolidation_scope === 'agent_consolidated'
+    ? 'agent_consolidated'
+    : rawTrust
   const sensitivity = normalizeSensitivity(
     fm.sensitivity,
     brain === 'private' ? 'l4' : 'normal',
@@ -475,6 +482,10 @@ export function renderDualZonePage(input: {
   extraFrontmatter?: Record<string, string>
 }): string {
   const extraFm: Record<string, string> = { ...(input.extraFrontmatter ?? {}) }
+  const wireTrustTag = input.trustTag === 'agent_consolidated' ? 'agent_dreamed' : input.trustTag
+  if (input.trustTag === 'agent_consolidated') {
+    extraFm.consolidation_scope = 'agent_consolidated'
+  }
   if (input.aliases && input.aliases.length > 0) {
     extraFm.aliases = `[${[...new Set(input.aliases.map(a => a.trim()).filter(Boolean))].join(', ')}]`
   }
@@ -495,7 +506,7 @@ export function renderDualZonePage(input: {
     `title: ${input.title.replace(/\r?\n/g, ' ')}`,
     `slug: ${input.slug}`,
     `brain: ${input.brain}`,
-    `trust_tag: ${input.trustTag}`,
+    `trust_tag: ${wireTrustTag}`,
     `sensitivity: ${input.sensitivity}`,
     `source_ref: ${input.sourceRef.replace(/\r?\n/g, ' ')}`,
     `updated_at: ${input.updatedAtIso}`,
@@ -547,7 +558,8 @@ export function buildCappedMemoryIndex(repoDir: string, brain: BrainKind): {
       if (entry.name.startsWith('.') || entry.name === 'index') continue
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
-        if (!isScopedPage(relative(repoDir, full))) walk(full)
+        const relDir = relative(repoDir, full).replace(/\\/g, '/')
+        if (!isScopedPage(relDir) && relDir !== 'documents' && !relDir.startsWith('documents/')) walk(full)
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
         const rel = relative(repoDir, full).replace(/\\/g, '/')
         if (
@@ -678,5 +690,46 @@ export function resolveDefaultDualBrainPaths(baseDir?: string, privateKbPath?: s
     workBrainDir: join(root, 'work-brain'),
     privateKbPath: resolve(privateKbPath ?? join(root, 'private-kb.sqlite')),
     workKbPath: resolve(workKbPath ?? join(root, 'work-kb.sqlite')),
+  }
+}
+
+const BOOT_FP_SCHEMA_VERSION = 'v2'
+
+export function computeBrainBootFingerprint(repoDir: string, brain: BrainKind): string {
+  let head = ''
+  let status = ''
+  try {
+    head = runGit(repoDir, ['rev-parse', 'HEAD'])
+    status = runGit(repoDir, ['status', '--porcelain'])
+  } catch { /* uninitialized repo */ }
+  const fileStats: string[] = []
+  const walkStats = (dir: string, hashContents: boolean) => {
+    if (!existsSync(dir)) return
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name.startsWith('.')) continue
+      const full = join(dir, entry.name)
+      const rel = relative(repoDir, full).replace(/\\/g, '/')
+      if (entry.isDirectory()) {
+        walkStats(full, hashContents)
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        const st = statSync(full)
+        const contentDigest = hashContents || !head || status.includes(rel)
+          ? createHash('sha256').update(readFileSync(full)).digest('hex').slice(0, 16)
+          : ''
+        fileStats.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}:${contentDigest}`)
+      }
+    }
+  }
+  walkStats(repoDir, !head)
+  return createHash('sha256').update(JSON.stringify([BOOT_FP_SCHEMA_VERSION, brain, head, status, fileStats])).digest('hex')
+}
+
+export function persistBrainBootFingerprint(repoDir: string, brain: BrainKind, db: DatabaseSync | undefined): void {
+  if (!db) return
+  try {
+    const fp = computeBrainBootFingerprint(repoDir, brain)
+    db.prepare("INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('boot_index_fingerprint', ?)").run(fp)
+  } catch {
+    // kb_meta optional in custom test adapters
   }
 }

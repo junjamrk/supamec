@@ -1,5 +1,6 @@
 import type { BeforeToolCallPayload } from '../hooks/types.ts'
 import type { SkillLoader } from '../skills/loader.ts'
+import { isChiefSpec } from './chief-spec.ts'
 import type { HarnessEngine } from './engine.ts'
 import type { HarnessStore } from './store.ts'
 
@@ -14,6 +15,10 @@ export function grantedSkills(
   const run = store.getRun(session.runId)
   const current = store.getAgentSpec(session.agentSpecId)
   if (run?.owner !== owner || !current?.enabled || current.owner !== owner || spec.specId !== current.specId) return []
+  if (isChiefSpec(spec) && !store.hasConfiguredAgentSkills(spec.specId)) {
+    const allNames = loader.listSkills().map(s => s.name)
+    return loader.namesForWorkspace(allNames, session.cwd)
+  }
   return loader.namesForWorkspace(spec.skills ?? [], session.cwd)
 }
 
