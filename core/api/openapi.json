@@ -38696,6 +38696,26 @@
               "type": "string"
             }
           },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "money",
+                "commitment",
+                "sensitive",
+                "first_contact",
+                "audience",
+                "untrusted",
+                "late",
+                "changed",
+                "unsure",
+                "unsupported",
+                "unconfirmed"
+              ]
+            },
+            "description": "Why this waits for the owner, when there is more to say than the level."
+          },
           "version": {
             "type": "integer"
           },

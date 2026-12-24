@@ -379,6 +379,11 @@ struct NativeRoomConversation: View {
                 foreground: Theme.green, background: Theme.green.opacity(0.12))
         }
       }
+      if case .card = draft.origin, let why = detail.delivery.flatMap(askExplanation) {
+        Text(verbatim: why).font(.callout).foregroundStyle(DeskColors.warning)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("delivery.why." + draft.id)
+      }
       VStack(alignment: .leading, spacing: 6) {
         HStack(alignment: .firstTextBaseline) {
           Text(verbatim: sessionText("conv_to") + " · " + detail.session.title).font(.caption.weight(.semibold))
@@ -449,6 +454,7 @@ struct NativeRoomConversation: View {
         Badge(text: sessionText("conv_suggest"), foreground: Theme.green, background: Theme.green.opacity(0.12))
         Text(sessionText("conv_draft")).font(.headline)
       }
+      if let why = askExplanation(card) { Text(verbatim: why).font(.callout).foregroundStyle(DeskColors.warning) }
       Text(verbatim: card.text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
       NativeRoomActions {
         Button(sessionText("delivery_submit")) { room.prepare(card.text, suggestion: card) }

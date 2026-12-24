@@ -69,7 +69,9 @@ export async function agentConversation(t: TestContext, script: Script = {}) {
   const delivered: string[] = []
   adapter.capabilities = { ...adapter.capabilities, send: true, realtime: true }
   // A delivery comes back on the source as the owner's own message, as it does on Slack.
-  Object.assign(adapter.connect(undefined as never) as object, {
+  const source = adapter.connect(undefined as never) as unknown as { backfill(): Promise<{ items: { id: string }[] }> }
+  Object.assign(source, {
+    confirmHead: async (_target: unknown, row: { id: string }) => (await source.backfill()).items.at(-1)?.id === row.id,
     ownerDeliveryEnabled: true,
     probe: async () => ({ live: 'push', history: 'range', actions: { send: 'user' } }),
     write: async (_target: unknown, op: { text: string }) => {

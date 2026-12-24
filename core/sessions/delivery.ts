@@ -4,7 +4,8 @@ import type { SourceService } from '../connectors/source-service.ts'
 import { messageRefSchema, parseRef, participantRefSchema, refSchema, type Ref } from '../domain.ts'
 import type { OutboundGate, CreateDraftInput } from '../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from '../outbound/intents.ts'
-import type { AutonomyLevel } from '../policy/autonomy.ts'
+import { askReasons } from './ask-reasons.ts'
+import { isAutoLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { Store } from '../storage/store.ts'
 import type { DeliveryDecision, SessionMessage, SessionRecord, StreamSeed } from './model.ts'
 import { replyPermit } from '../reading/task-gate.ts'
@@ -30,7 +31,9 @@ export function belongs({ record, seed }: Conversation, intent: OutboundIntentRe
 
 export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
   const card = cardOf(row)
+  const reasons = row.state === 'draft' && !(row.autonomy && isAutoLevel(row.autonomy)) ? askReasons(row) : []
   return {
+    ...(reasons.length && { reasons }),
     ...(card && { channel: card.channel, messageId: card.messageId }),
     ...(row.autonomy === 'auto_undo' && gate && { undo: gate.undoStatus(row.owner, row.idempotencyKey) }),
     id: row.idempotencyKey, state: row.state, level: row.autonomy ?? 'ask' as const,

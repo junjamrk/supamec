@@ -5,7 +5,8 @@ import { plainText, type Change, type Ref } from '../domain.ts'
 import type { SourceService } from '../connectors/source-service.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import { ambientRequest, type PerceptionJudge } from '../perception/judge.ts'
-import { outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
+import type { AskReason } from './ask-reasons.ts'
+import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import type { ModelPort } from '../ports.ts'
 import { collapseNoResponse } from '../proactivity/ambient-engagement.ts'
@@ -206,11 +207,10 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     if (!inboundContext.some(c => c.id === request.id)) inboundContext.push({ id: request.id, text: plainText(request.content) })
   }
   const trustedSource = isSourceTrusted(store, owner, source)
-  const untrustedInput = (!!request && !typedBySender(request, { trustedSource }))
-    || backlog || missingParent || !!edit || !trigger || !isDeepStrictEqual(row.content, trigger.content)
-    || !typedBySender(row, { trustedSource })
-    || span.some(item => !typedBySender(item.change, { trustedSource }))
-    || parents.some(parent => !typedBySender(parent, { trustedSource }))
+  const notTyped = [...(request ? [request] : []), row, ...span.map(item => item.change), ...parents]
+    .some(change => !typedBySender(change, { trustedSource }))
+  const changed = missingParent || !!edit || !trigger || !isDeepStrictEqual(row.content, trigger.content)
+  const untrustedInput = notTyped || backlog || changed
   if (prepared && (!await deps.verify() || !latest() || !prepared.current())) return
   const risk = prepared?.replyRisk
   // 新授权从这一次设置开始。早已入队的消息，不能因判断较慢而取得更高等级。
@@ -226,6 +226,14 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const needsReview = !!prepared && (risk === undefined || risk === 'unsure' || prepared.task?.recovered === true ||
     atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
     (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
+  const late = backlog || !!prepared && (prepared.task?.recovered === true || (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
+  const askedBecause: AskReason[] = !isAutoLevel(level) ? [] : [
+    ...(notTyped || prepared?.untrusted || deps.sensitivity === 'l4' ? ['untrusted' as const] : []),
+    ...(late ? ['late' as const] : []),
+    ...(changed ? ['changed' as const] : []),
+    ...(prepared && (risk === undefined || risk === 'unsure') ? ['unsure' as const] : []),
+  ]
+  if (askedBecause.length && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, askedBecause }
   const boundMatterId = followUp?.matterId ?? prepared?.task?.item
   const scopedFacts = prepared?.scopedFacts ?? buildAutoScopedFacts(
     store,

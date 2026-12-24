@@ -5636,6 +5636,8 @@ export type SessionDelivery = {
   level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
   text: string
   redLines: string[]
+  /** Why this waits for the owner, when there is more to say than the level. */
+  reasons?: ("money" | "commitment" | "sensitive" | "first_contact" | "audience" | "untrusted" | "late" | "changed" | "unsure" | "unsupported" | "unconfirmed")[]
   version: number
   createdAt: number
   receipt?: string

@@ -25,6 +25,13 @@ enum NativeRoomRedLine: String {
   }
 }
 
+/// "Asking first, because …" for a reply that waits for the owner, or nothing when the level alone explains it.
+func askExplanation(_ card: SessionDelivery) -> String? {
+  let reasons = (card.reasons ?? []).filter { $0.undocumentedValue == nil }.map { sessionText("ask_" + $0.rawValue) }
+  guard !reasons.isEmpty else { return nil }
+  return sessionText("ask_because", ["reasons": reasons.joined(separator: L10n.isEnglish ? ", " : "、")])
+}
+
 extension NativeRoomModel {
   private func decide(_ card: SessionDelivery, _ decision: DecideDeliveryBody.Decision,
                       acknowledged: Bool = false) async throws -> SessionDelivery {

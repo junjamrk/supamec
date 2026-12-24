@@ -252,6 +252,12 @@ function suggestionCard(ctx, suggestion, actions) {
   </article>`
 }
 
+/** Why this reply waits for the owner. A reason this client does not know yet is left out. */
+function askLine(s) {
+  const reasons = (s.askReasons ?? []).map(code => ['ask_' + code, t('ask_' + code)]).filter(([key, label]) => label !== key).map(([, label]) => label)
+  return reasons.length ? `<div class="text-xs" style="color:var(--pc-warn)">${t('ask_because', { reasons: reasons.join(isEn() ? ', ' : '、') })}</div>` : ''
+}
+
 function draftCard(ctx, s, assistant) {
   const { text, badge } = ctx
   const { title, sources, text: content } = s.draft
@@ -259,6 +265,7 @@ function draftCard(ctx, s, assistant) {
   const unavailable = !s.delivery && s.episodeId && !outboundRequest(ctx.ui.data.episodes?.find(ep => ep.id === s.episodeId), ctx.ui.data, s)
   return `<article class="mec-focus-card">
     <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources && content ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
+    ${s.delivery ? askLine(s) : ''}
     <div class="mec-draft-box">
       <div class="between"><span class="text-xs bold">${t('conv_to')} · ${text(s.name)}</span><span class="text-xs muted">${t('conv_edit_hint')}</span></div>
       ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}" placeholder="${t('desk_no_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}

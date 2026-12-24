@@ -122,6 +122,7 @@ export function detailView({ session, messages, related, cwd, delivery, person, 
     // Core's own sentence names the message; the other reasons are worded here.
     readingNotices: (reading ?? []).map(({ code, count, until, text }) => text
       ?? t('conv_reading_' + code, { n: count, time: until ? (sameDay(until) ? today : clock).format(until) : '' })),
+    askReasons: delivery?.reasons ?? [],
     cwd, replyRevision, canDeliver: session?.canDeliver === true, related: related.map(id => ({ id })),
     messages: messages.map(m => ({
       ...m, mine: m.isSelf, sender: m.isSelf ? t('conv_you') : m.name || m.author, time: (sameDay(m.at) ? today : clock).format(m.at),

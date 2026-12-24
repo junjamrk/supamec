@@ -368,6 +368,8 @@ public struct SessionDelivery: Codable, Hashable, Sendable {
   public var level: Level
   public var text: String
   public var redLines: [String]
+  /// Why this waits for the owner, when there is more to say than the level.
+  public var reasons: [Reason]?
   public var version: Int
   public var createdAt: Int
   public var receipt: String?
@@ -376,12 +378,13 @@ public struct SessionDelivery: Codable, Hashable, Sendable {
   public var messageId: String?
   public var undo: Undo?
 
-  public init(id: String, state: State, level: Level, text: String, redLines: [String], version: Int, createdAt: Int, receipt: String? = nil, evidence: String? = nil, channel: Channel? = nil, messageId: String? = nil, undo: Undo? = nil) {
+  public init(id: String, state: State, level: Level, text: String, redLines: [String], reasons: [Reason]? = nil, version: Int, createdAt: Int, receipt: String? = nil, evidence: String? = nil, channel: Channel? = nil, messageId: String? = nil, undo: Undo? = nil) {
     self.id = id
     self.state = state
     self.level = level
     self.text = text
     self.redLines = redLines
+    self.reasons = reasons
     self.version = version
     self.createdAt = createdAt
     self.receipt = receipt
@@ -431,6 +434,38 @@ extension SessionDelivery {
       (.ask, "ask"),
       (.autoUndo, "auto_undo"),
       (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension SessionDelivery {
+  public enum Reason: CoreStringEnum {
+    case money
+    case commitment
+    case sensitive
+    case firstContact
+    case audience
+    case untrusted
+    case late
+    case changed
+    case unsure
+    case unsupported
+    case unconfirmed
+    case undocumented(String)
+
+    public static let wireValues: [(Reason, String)] = [
+      (.money, "money"),
+      (.commitment, "commitment"),
+      (.sensitive, "sensitive"),
+      (.firstContact, "first_contact"),
+      (.audience, "audience"),
+      (.untrusted, "untrusted"),
+      (.late, "late"),
+      (.changed, "changed"),
+      (.unsure, "unsure"),
+      (.unsupported, "unsupported"),
+      (.unconfirmed, "unconfirmed"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
@@ -731,23 +766,5 @@ extension SessionDetail.ResultValue.ReadingLine.Note.Depth {
       (.pinned, "pinned"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension SessionDetail.ResultValue.ReadingLine.Note {
-  public struct Usage: Codable, Hashable, Sendable {
-    public var kind: String
-    public var id: String
-    public var day: String
-    public var reading: Reading
-    public var owner: Owner
-
-    public init(id: String, day: String, reading: Reading, owner: Owner) {
-      self.kind = "usage"
-      self.id = id
-      self.day = day
-      self.reading = reading
-      self.owner = owner
-    }
   }
 }
