@@ -34,19 +34,23 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
     let agentQuotaLine: String?
     let declaredActions: [DeclaredActionSummary]
     let source: Source
+    let money: NativeMoneyChoice
+    var publisherWarning: String?
+    var reason: String?
   }
 
   struct PendingPermissionReview: Identifiable {
     let appId: String
     let appName: String
-    let grantId: String?
+    let grantId: String
     let reason: String
     let stagedDigest: String?
     let requested: JSONValue
     let permissionsLines: [String]
     let agentQuotaLine: String?
+    let money: NativeMoneyChoice
 
-    var id: String { "\(appId):\(grantId ?? "pending")" }
+    var id: String { "\(appId):\(grantId)" }
   }
 
   struct RegistryItem: Identifiable, Equatable {
@@ -267,7 +271,8 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
     _ inspected: JSONValue,
     source: InstallCandidate.Source,
     fallbackPublisherKeyId: String? = nil,
-    fallbackMonetaryRisk: String? = nil
+    fallbackMonetaryRisk: String? = nil,
+    approved: JSONValue? = nil
   ) throws -> InstallCandidate {
     let manifest = inspected["manifest"] ?? inspected
     guard let digest = inspected["snapshotSha256"]?.stringValue ?? inspected["digest"]?.stringValue,
@@ -296,7 +301,9 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
       permissionsLines: perms,
       agentQuotaLine: extractAgentQuota(permsObj),
       declaredActions: extractDeclaredActions(inspected["actions"] ?? manifest["actions"], fallbackMonetaryRisk: monetaryRisk),
-      source: source
+      source: source,
+      money: NativeMoneyChoice(requested: permsObj ?? inspected["permissionsSummary"], approved: approved),
+      publisherWarning: inspected["publisherWarning"]?.stringValue
     )
   }
 

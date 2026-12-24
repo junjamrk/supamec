@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { flattenPermissions, readStoreRegistry } from './public/app-store-ui.js'
+import { moneyChoice, packageInstaller, requestedDomains, saveMoneyDomains } from './public/app-approval.js'
 import { AppBridge, projectSurface } from './public/app-bridge.js'
 import { actionCardHtml, normalizeActionHistoryRow } from './public/session-surface.js'
 import { buildPersonPageUrl, deleteSingleOwnerMemory, executeCascadingForget, normalizePersonSlugTail } from './public/brain-ui.js'
@@ -717,15 +718,20 @@ test('a finished app build shows its page and what it asks for under the chief m
   }
   const approval = {
     kind: 'install', snapshotSha256: digest, grantId: 'g1', actions: [{ id: 'buy', title: 'Buy', monetary: { risk: 'money', currency: 'USD', maxAmountPerAction: 100 } }],
-    permissions: { egressDomains: ['quotes.example.com'], sourceIdsReadOnly: [], agent: { enabled: false }, notifications: false },
+    permissions: { egressDomains: ['quotes.example.com', 'broker.example.com'], sourceIdsReadOnly: [], agent: { enabled: false }, notifications: false },
   }
   let current = { appId: 'stock-watch', previewHtml: '<h1>Watchlist</h1>', approval }
+  const approved = { egressDomains: ['quotes.example.com', 'broker.example.com', 'bank.example.com'], moneyDomains: ['bank.example.com'] }
   const posted = []
   let changes = 0
   const cards = createChiefAppCards({
     esc, changed: () => { changes++ },
-    apiGet: async path => { assert.equal(path, '/core/apps/v2/stock-watch/preview?tab=watch'); return current },
-    apiPost: async (path, body) => { posted.push([path, body]) },
+    apiGet: async path => {
+      if (path === '/core/apps/v2/stock-watch/permissions') return { approved, requests: [{ grantId: 'g1', reason: 'buy: limit per action 100 -> 9000' }] }
+      assert.equal(path, '/core/apps/v2/stock-watch/preview?tab=watch')
+      return current
+    },
+    apiPost: async (path, body) => { posted.push([path, body]); return { approvedPermissions: approved } },
   })
   const message = { id: 'm2', appPreview }
   const shows = cards.newestOnly([{ id: 'm1', appPreview }, message, { id: 'm3' }])
@@ -735,12 +741,83 @@ test('a finished app build shows its page and what it asks for under the chief m
   const pending = await settled()
   assert.equal(changes, 1)
   for (const part of ['/app-sandbox.html', 'quotes.example.com', 'max=100/act', digest, 'data-app-decision="approve"', 'data-app-decision="decline"']) assert(pending.includes(part), part)
+  cards.markMoney(appPreview.previewUrl, 'broker.example.com', true)
+  assert.match(cards.html(message), /data-money-domain="broker.example.com" checked/, 'a tick survives a redraw')
   await cards.decide(appPreview.previewUrl, true)
-  assert.deepEqual(posted, [['/core/apps/v2/stock-watch/lifecycle', { action: 'enable', approvedDigest: digest }]])
+  assert.deepEqual(posted, [['/core/apps/v2/stock-watch/lifecycle', { action: 'enable', approvedDigest: digest, moneyDomains: ['broker.example.com'] }]])
   current = { ...current, approval: { ...approval, kind: 'update' } }
-  await settled()
+  assert((await settled()).includes('limit per action 100 -&gt; 9000'), 'an update says what its actions may do beyond the approved version')
   await cards.decide(appPreview.previewUrl, false)
-  assert.deepEqual(posted[1], ['/core/apps/v2/stock-watch/permissions/decide', { grantId: 'g1', approve: false }])
+  assert.deepEqual(posted.slice(1), [['/core/apps/v2/stock-watch/permissions/decide', { grantId: 'g1', approve: false }]])
+  await settled()
+  cards.markMoney(appPreview.previewUrl, 'broker.example.com', true)
+  await cards.decide(appPreview.previewUrl, true)
+  assert.deepEqual(posted.slice(2), [
+    ['/core/apps/v2/stock-watch/permissions/decide', { grantId: 'g1', approve: true }],
+    ['/core/apps/v2/stock-watch/permissions/money-domains', { domains: ['broker.example.com', 'bank.example.com'] }],
+  ], 'a mark on a domain the update does not mention stays')
   current = { ...current, approval: null }
   assert(!(await settled()).includes('data-app-decision'))
+})
+
+test('money marks: what the app lists is locked, earlier marks start ticked, and Core is asked only when something changed', async () => {
+  const requested = { egressDomains: ['*.broker.com', 'bank.com', 'news.com'], moneyDomains: ['api.broker.com'] }
+  const choice = moneyChoice(requested, { egressDomains: ['bank.com', 'old.com'], moneyDomains: ['bank.com', 'old.com'] })
+  assert.deepEqual(choice, {
+    domains: [
+      { name: '*.broker.com', locked: true, ticked: true }, { name: 'bank.com', locked: false, ticked: true }, { name: 'news.com', locked: false, ticked: false },
+    ],
+    kept: ['old.com'],
+  })
+  assert.deepEqual(requestedDomains(['network:api.example.com', 'agent:scoped', 'action:buy:money:ask']), ['api.example.com'])
+
+  const posted = []
+  const apiPost = async (path, body) => { posted.push([path, body]) }
+  const approved = { egressDomains: ['bank.com', '*.broker.com', 'news.com'], moneyDomains: ['api.broker.com', 'bank.com'] }
+  await saveMoneyDomains(apiPost, 'desk', choice, approved)
+  assert.deepEqual(posted, [])
+  choice.domains[1].ticked = false
+  await saveMoneyDomains(apiPost, 'desk', choice, approved)
+  assert.deepEqual(posted, [['/core/apps/v2/desk/permissions/money-domains', { domains: ['*.broker.com'] }]], 'only domains the app may reach are sent')
+})
+
+test('a package by another publisher installs only on a second submit that names its key, and never over the owner\'s own app', async () => {
+  const choice = moneyChoice({ egressDomains: [] })
+  const attempt = knownKeyId => {
+    const posted = [], slot = {}, button = {}, alert = {}, keep = { checked: false }
+    const form = {
+      querySelectorAll: () => [],
+      querySelector: q => ({ 'button[type="submit"]': button, '[role="alert"]': alert, '[data-publisher-change]': slot, '[data-keep-publisher-data]': keep })[q],
+    }
+    const install = packageInstaller({
+      esc, apiPost: async (path, body) => {
+        posted.push([path, body])
+        if (body.acceptedPublisher) return { install: { appId: 'ledger', approvedPermissions: { egressDomains: [] } } }
+        throw Object.assign(new Error('came from a different publisher'), { status: 409, body: { code: 'publisher_changed', knownKeyId, publisherKeyId: 'new-key' } })
+      },
+    }, form, choice)
+    return { posted, slot, button, keep, install: () => install({ entryId: 'ledger' }) }
+  }
+  const other = attempt('old-key')
+  assert.equal(await other.install(), false)
+  assert.match(other.slot.innerHTML, /different publisher.*data-keep-publisher-data/su)
+  assert.doesNotMatch(other.slot.innerHTML, /checked/, 'data is not handed over by default')
+  assert.equal(await other.install(), true)
+  assert.deepEqual(other.posted[1], ['/core/apps/registry/install', { entryId: 'ledger', moneyDomains: [], acceptedPublisher: { publisherKeyId: 'new-key', keepData: false } }])
+
+  const mine = attempt(null)
+  assert.equal(await mine.install(), false)
+  assert.equal(mine.button.disabled, true)
+  assert.doesNotMatch(mine.slot.innerHTML, /data-keep-publisher-data/)
+})
+
+test('an action with an unknown outcome names the request and asks what happened, even when the app no longer declares it', () => {
+  const row = normalizeActionHistoryRow({
+    actionLogId: 'alog_u', actionId: 'pay', outcome: 'unknown', args: {},
+    result: { error: 'The request was sent and no answer came back.', _sentWrite: { method: 'POST', host: 'api.bank.com', path: '/transfers' } },
+  })
+  assert.equal(row.status, 'unknown')
+  const html = actionCardHtml(esc, row)
+  for (const part of ['POST api.bank.com/transfers', 'no answer came back', 'data-settle="happened"', 'data-settle="did_not_happen"']) assert(html.includes(part), part)
+  assert(!html.includes('data-approve') && !html.includes('data-reject'))
 })

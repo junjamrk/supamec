@@ -1,4 +1,8 @@
 import { catalogCopy, t } from './i18n.js'
+import {
+  installedPermissions, moneyChoice, moneyDomainsHtml, packageInstaller, publisherWarningHtml, readMoneyDomains, requestedDomains,
+  saveMoneyDomains, tickedDomains,
+} from './app-approval.js'
 import { openMcpSourceWizard } from './mcp-source-wizard.js'
 
 /**
@@ -137,7 +141,8 @@ export function flattenPermissions(perm) {
   return list
 }
 
-export function renderInspectDetailsHtml(esc, pkg) {
+/** `money` is the owner's choice about each requested domain (`moneyChoice`). */
+export function renderInspectDetailsHtml(esc, pkg, money) {
   const flatRaw = flattenPermissions(pkg.rawPermissions ?? pkg.manifest?.permissions)
   const summaryFallback = Array.isArray(pkg.permissionsSummary) && pkg.permissionsSummary.length
     ? pkg.permissionsSummary.map(String)
@@ -170,6 +175,7 @@ export function renderInspectDetailsHtml(esc, pkg) {
   return `
     <div class="sx-group-title">${esc(t('package_permissions'))}</div>
     ${perms.length ? `<ul class="sx-grant-list">${perms.map(p => `<li><code>${esc(p)}</code></li>`).join('')}</ul>` : `<div class="text-xs muted">${esc(t('package_no_permissions'))}</div>`}
+    ${money ? moneyDomainsHtml(esc, money) : ''}
     ${agentQuotaHtml}
     ${monetaryRiskHtml}
     ${actionsHtml}
@@ -237,19 +243,22 @@ export function renderUnifiedStoreHtml(ctx, { apps = [], builtInPacks = [], sour
         actions.push(`<button type="button" class="btn-pill" ${action(() => openMcpSourceWizard(ctx, openModal, () => { ctx.reloadSources(); ctx.refresh() }))}>${esc(t('mcpsrc_add_btn'))}</button>`)
       }
     } else if (!app.installed) {
-      actions.push(`<button type="button" class="btn-pill" ${action(() => void prepareAndOpenStoreReview(ctx, openModal, app, 'install'))}>${esc(t('settings_install'))}</button>`)
+      actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'install'))}>${esc(t('settings_install'))}</button>`)
     } else {
       if (app.pendingPermissionRequests > 0 && app.isV2) {
-        actions.push(`<button type="button" class="btn-pill" ${action(() => void prepareAndOpenStoreReview(ctx, openModal, app, 'approve_permissions'))}>${esc(t('package_perm_review_btn'))}</button>`)
+        actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'approve_permissions'))}>${esc(t('package_perm_review_btn'))}</button>`)
       }
       if (app.updateAvailable) {
-        actions.push(`<button type="button" class="btn-pill" ${action(() => void prepareAndOpenStoreReview(ctx, openModal, app, 'update'))}>${esc(t(app.isV2 ? 'store_update_v2' : 'package_update'))}</button>`)
+        actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'update'))}>${esc(t(app.isV2 ? 'store_update_v2' : 'package_update'))}</button>`)
+      }
+      if (app.isV2 && app.disabledReason !== 'awaiting_owner_approval' && requestedDomains(app.rawPermissions).length) {
+        actions.push(`<button type="button" class="btn-link" ${action(() => openMoneyDomainsDialog(ctx, openModal, app))}>${esc(t('app_money_btn'))}</button>`)
       }
       if (app.isV2) {
         actions.push(`<button type="button" class="btn-pill" ${action(() => openExportSignedPackageModal(ctx, openModal, app))}>${esc(t('store_export_btn'))}</button>`)
       }
-      actions.push(`<button type="button" class="btn-link" ${action(() => void prepareAndOpenStoreReview(ctx, openModal, app, app.enabled ? 'disable' : 'enable'))}>${esc(t(app.enabled ? 'package_disable' : 'package_enable'))}</button>`)
-      actions.push(`<button type="button" class="btn-link" ${action(() => void prepareAndOpenStoreReview(ctx, openModal, app, 'uninstall'))}>${esc(t('package_uninstall'))}</button>`)
+      actions.push(`<button type="button" class="btn-link" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, app.enabled ? 'disable' : 'enable'))}>${esc(t(app.enabled ? 'package_disable' : 'package_enable'))}</button>`)
+      actions.push(`<button type="button" class="btn-link" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'uninstall'))}>${esc(t('package_uninstall'))}</button>`)
     }
     return item({
       title: text(catalogCopy(app.name)),
@@ -297,7 +306,7 @@ export function bindUnifiedStoreControls(root, ctx) {
   })
 }
 
-export function openInspectedPackageReviewModal(ctx, openModal, inspected, installPayload) {
+export async function openInspectedPackageReviewModal(ctx, openModal, inspected, installPayload) {
   const { esc, text } = ctx
   const manifest = inspected?.manifest ?? inspected?.entry ?? inspected ?? {}
   const approvedDigest = normalizeDigest(inspected?.snapshotSha256, inspected?.digest, manifest?.snapshotSha256)
@@ -311,31 +320,24 @@ export function openInspectedPackageReviewModal(ctx, openModal, inspected, insta
     actions: manifest?.actions ?? inspected?.actions ?? [],
     snapshotSha256: approvedDigest,
   }
+  const money = moneyChoice(pkg.rawPermissions, await installedPermissions(ctx.apiGet, pkg.id))
   const modal = openModal(`${t('store_review_pkg_title')} · ${text(catalogCopy(pkg.name))}`, `
     <div><strong>${esc(pkg.id)} · v${esc(pkg.version)}${pkg.author ? ' · ' + text(pkg.author) : ''}</strong></div>
     ${pkg.description ? `<div class="text-xs muted">${esc(pkg.description)}</div>` : ''}
-    ${renderInspectDetailsHtml(esc, pkg)}
+    ${renderInspectDetailsHtml(esc, pkg, money)}
+    <div class="text-xs stack-sm" data-publisher-change>${publisherWarningHtml(esc, inspected?.publisherWarning)}</div>
     <div role="alert" class="text-xs" style="color:#E04F33"></div>
     <div class="modal-foot">
       <button type="submit" class="btn-ink">${esc(t('store_approve_install_btn'))}</button>
     </div>`)
   const form = modal.querySelector('form')
+  const install = packageInstaller(ctx, form, money)
   form.onsubmit = async ev => {
     ev.preventDefault()
-    const btn = form.querySelector('button[type="submit"]')
-    btn.disabled = true
-    try {
-      await ctx.apiPost('/core/apps/registry/install', {
-        ...installPayload,
-        approvedDigest,
-      })
-      modal.close()
-      ctx.reloadCatalog()
-      await ctx.refresh()
-    } catch (err) {
-      form.querySelector('[role="alert"]').textContent = err?.message || t('package_grant_failed')
-      btn.disabled = false
-    }
+    if (!await install({ ...installPayload, approvedDigest })) return
+    modal.close()
+    ctx.reloadCatalog()
+    await ctx.refresh()
   }
   return modal
 }
@@ -378,6 +380,7 @@ async function prepareAndOpenStoreReview(ctx, openModal, app, command) {
           ctx.apiGet(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions`),
         ])
         const pendingReq = (permRes?.requests ?? detail?.pendingPermissions ?? []).find(r => r?.status === 'pending')
+        if (command === 'approve_permissions' && !pendingReq?.grantId) throw new Error(t('package_catalog_changed'))
         const requestedPerm = pendingReq?.requested ?? detail?.manifest?.permissions ?? permRes?.approved ?? app.rawPermissions
         if (!requestedPerm && (command === 'approve_permissions' || app.disabledReason === 'awaiting_owner_approval')) {
           throw new Error(t('package_catalog_failed'))
@@ -388,6 +391,7 @@ async function prepareAndOpenStoreReview(ctx, openModal, app, command) {
           actions: detail?.manifest?.actions ?? app.actions,
           pendingGrantId: pendingReq?.grantId,
           pendingReason: pendingReq?.reason,
+          approvedPermissions: permRes?.approved,
         }
       } catch (err) {
         enriched = {
@@ -413,16 +417,21 @@ function openStorePermissionReview(ctx, openModal, app, command) {
   const label = t(labelMap[command] ?? 'settings_install')
   const granting = command !== 'uninstall' && command !== 'disable'
   const blockedByFetchError = Boolean(granting && app.permissionFetchError)
-  const noteKey = command === 'approve_permissions' ? 'package_perm_growth_banner' : ('package_' + command + '_note')
+  const noteKey = command === 'approve_permissions' ? 'package_perm_growth_banner'
+    : command === 'uninstall' && app.isV2 ? 'app_uninstall_note' : ('package_' + command + '_note')
+  const money = granting && app.isV2 ? moneyChoice(app.rawPermissions ?? app.permissionsSummary, app.approvedPermissions) : null
   const modal = openModal(`${label} · ${text(catalogCopy(app.name))}`, `
     <div><strong>${esc(app.id)} · v${esc(app.version)}${app.author ? ' · ' + text(app.author) : ''}</strong></div>
     <div class="text-xs muted">${esc(app.pendingReason || t(noteKey))}</div>
-    ${granting && !blockedByFetchError ? renderInspectDetailsHtml(esc, app) : ''}
+    ${granting && !blockedByFetchError ? renderInspectDetailsHtml(esc, app, money) : ''}
+    <div class="text-xs stack-sm" data-publisher-change></div>
+    ${command === 'uninstall' && app.isV2 ? `<label class="row text-xs" style="gap:6px"><input type="checkbox" name="keepData"> <span>${esc(t('app_keep_data'))}</span></label>` : ''}
     <div role="alert" class="text-xs" style="color:#E04F33">${blockedByFetchError ? esc(app.permissionFetchError) : ''}</div>
     <div class="modal-foot">
       <button type="submit" class="${command === 'uninstall' ? 'btn-danger' : 'btn-ink'}" ${blockedByFetchError ? 'disabled' : ''}>${esc(label)}</button>
     </div>`)
   const form = modal.querySelector('form')
+  const install = packageInstaller(ctx, form, money)
   form.onsubmit = async ev => {
     ev.preventDefault()
     if (blockedByFetchError) return
@@ -431,18 +440,21 @@ function openStorePermissionReview(ctx, openModal, app, command) {
     try {
       if ((command === 'install' || command === 'update') && app.isV2) {
         const approvedDigest = normalizeDigest(app.snapshotSha256, app.digest)
-        await ctx.apiPost('/core/apps/registry/install', {
+        const installed = await install({
           entryId: app.entryId ?? app.id,
           ...(app.registryId ? { registryId: app.registryId } : {}),
           ...(typeof app.packageUrl === 'string' && app.packageUrl.startsWith('https://') ? { sourceUrl: app.packageUrl } : {}),
           approvedDigest,
         })
+        if (!installed) return
       } else if (command === 'approve_permissions' && app.isV2) {
-        await ctx.apiPost(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions/decide`, {
-          ...(app.pendingGrantId ? { grantId: app.pendingGrantId } : {}),
+        readMoneyDomains(form, money)
+        const { approvedPermissions } = await ctx.apiPost(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions/decide`, {
+          grantId: app.pendingGrantId,
           approve: true,
           ...(app.rawPermissions ? { permissions: app.rawPermissions } : {}),
         })
+        await saveMoneyDomains(ctx.apiPost, app.id, money, approvedPermissions)
       } else if (app.isV2 && ['enable', 'disable', 'uninstall'].includes(command)) {
         if (command === 'enable' && app.pendingGrantId) {
           await ctx.apiPost(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions/decide`, {
@@ -454,7 +466,8 @@ function openStorePermissionReview(ctx, openModal, app, command) {
         const approvedDigest = normalizeDigest(app.snapshotSha256, app.digest)
         await ctx.apiPost(`/core/apps/v2/${encodeURIComponent(app.id)}/lifecycle`, {
           action: command,
-          ...(command === 'enable' ? { approvedDigest } : {}),
+          ...(command === 'enable' ? { approvedDigest, moneyDomains: [...money.kept, ...tickedDomains(readMoneyDomains(form, money))] } : {}),
+          ...(command === 'uninstall' && form.elements.keepData.checked ? { keepData: true } : {}),
         })
       } else {
         await ctx.apiPost(`/core/apps/${encodeURIComponent(app.id)}/${command}`, { digest: app.digest })
@@ -465,6 +478,29 @@ function openStorePermissionReview(ctx, openModal, app, command) {
     } catch (err) {
       form.querySelector('[role="alert"]').textContent = err?.message || t('package_grant_failed')
       btn.disabled = false
+    }
+  }
+}
+
+/** Changes the marks of an app that is already installed. */
+async function openMoneyDomainsDialog(ctx, openModal, app) {
+  const { esc, text } = ctx
+  const path = `/core/apps/v2/${encodeURIComponent(app.id)}`
+  const { approvedPermissions, manifest } = await ctx.apiGet(path)
+  const money = moneyChoice(approvedPermissions, approvedPermissions, manifest.permissions)
+  const modal = openModal(`${t('app_money_btn')} · ${text(catalogCopy(app.name))}`, `
+    ${moneyDomainsHtml(esc, money)}
+    <div role="alert" class="text-xs" style="color:#E04F33"></div>
+    <div class="modal-foot"><button type="submit" class="btn-ink">${esc(t('settings_save'))}</button></div>`)
+  const form = modal.querySelector('form')
+  form.onsubmit = async ev => {
+    ev.preventDefault()
+    try {
+      await saveMoneyDomains(ctx.apiPost, app.id, readMoneyDomains(form, money), approvedPermissions)
+      modal.close()
+      await ctx.refresh()
+    } catch (err) {
+      form.querySelector('[role="alert"]').textContent = err?.message || t('package_grant_failed')
     }
   }
 }
@@ -492,8 +528,8 @@ function openInstallUrlDialog(ctx, openModal) {
       const inspected = await ctx.apiPost('/core/apps/registry/inspect', { sourceUrl: url })
       const approvedDigest = inspected?.snapshotSha256 ?? inspected?.digest
       if (typeof approvedDigest !== 'string' || !approvedDigest.trim()) throw new Error(t('package_catalog_failed'))
+      await openInspectedPackageReviewModal(ctx, openModal, inspected, { sourceUrl: url })
       modal.close()
-      openInspectedPackageReviewModal(ctx, openModal, inspected, { sourceUrl: url })
     } catch (err) {
       alertEl.textContent = err?.message || t('package_grant_failed')
       btn.disabled = false
@@ -526,8 +562,8 @@ function openInstallPackageFileDialog(ctx, openModal) {
       const inspected = await ctx.apiPost('/core/apps/registry/inspect', { bundleBase64: base64 })
       const approvedDigest = inspected?.snapshotSha256 ?? inspected?.digest
       if (typeof approvedDigest !== 'string' || !approvedDigest.trim()) throw new Error(t('package_catalog_failed'))
+      await openInspectedPackageReviewModal(ctx, openModal, inspected, { bundleBase64: base64 })
       modal.close()
-      openInspectedPackageReviewModal(ctx, openModal, inspected, { bundleBase64: base64 })
     } catch (err) {
       form.querySelector('[role="alert"]').textContent = err?.message || t('package_grant_failed')
       btn.disabled = false

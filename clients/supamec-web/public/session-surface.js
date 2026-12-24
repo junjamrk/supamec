@@ -1,6 +1,7 @@
 import { isEn, t } from './i18n.js'
 import { AppBridge, boundedJson, projectSurface } from './app-bridge.js'
 import { localized } from './session-view.js'
+import { moneyChoice, moneyDomainsHtml, readMoneyDomains, saveMoneyDomains } from './app-approval.js'
 
 /**
  * Full-Bleed Multi-Tab Hot-Reload Custom App Surface (`H3`, `H4`, `H5`, `H7`, `H8`, `Q107`, `Q113`):
@@ -23,6 +24,7 @@ const statusTone = {
   approved: 'badge-green mint',
   rejected: 'badge-neutral gray',
   blocked: 'badge-warn warn',
+  unknown: 'badge-warn warn',
   executed: 'badge-green mint',
 }
 
@@ -47,6 +49,7 @@ export function normalizeActionHistoryRow(raw) {
     rejected: 'rejected',
     cancelled_by_undo: 'rejected',
     blocked: 'blocked',
+    unknown: 'unknown',
   }
   const baseStatus = statusMap[rawOutcome] ?? 'pending'
   const redLines = Array.isArray(resObj?.redLines) ? resObj.redLines
@@ -59,7 +62,8 @@ export function normalizeActionHistoryRow(raw) {
     status: handoffPending && (baseStatus === 'executed' || baseStatus === 'approved') ? 'handoff' : baseStatus,
     input: raw?.args ?? raw?.input ?? {},
     redLines,
-    reason: resObj?.reason ?? raw?.reason ?? raw?.denialReason ?? dataObj?.message ?? dataObj?.note ?? resObj?.message ?? resObj?.note ?? '',
+    reason: resObj?.reason ?? raw?.reason ?? raw?.denialReason ?? dataObj?.message ?? dataObj?.note ?? resObj?.message ?? resObj?.note ?? resObj?.error ?? '',
+    sentWrite: resObj?._sentWrite ?? null,
     receipt: resObj?.outboundIntentId ?? raw?.outboundIntentId ?? raw?.receipt ?? '',
     createdAt: raw?.createdAtMs ?? raw?.createdAt ?? Date.now(),
     undoDeadlineMs: resObj?.undoDeadlineMs ?? raw?.undoDeadlineMs ?? null,
@@ -69,8 +73,11 @@ export function normalizeActionHistoryRow(raw) {
   }
 }
 
+/** Rows only the owner can settle. They come first and open the drawer. */
+const waitsForOwner = row => row.status === 'pending' || row.status === 'unknown'
+
 export function actionCardHtml(esc, row, declaration) {
-  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper, handoffPending } = row
+  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper, handoffPending, sentWrite } = row
   const review = status === 'pending'
   const undeclared = !declaration
   const canCancelUndo = rawOutcome === 'scheduled_auto_undo'
@@ -94,6 +101,9 @@ export function actionCardHtml(esc, row, declaration) {
     ${structuredAmount ? `<div class="text-xs bold">${esc(structuredAmount.currency ?? 'USD')} ${esc(structuredAmount.amount)}</div>` : ''}
     <pre class="mec-draft-box text-xs mono" style="margin:6px 0;overflow-x:auto">${esc(payload)}</pre>
     ${noteText ? `<div class="text-xs ${handoffPending ? 'bold' : 'muted'}">${esc(noteText)}</div>` : ''}
+    ${status === 'unknown' ? `<div class="text-xs bold">${esc(t('package_unknown_note'))}</div>
+      ${sentWrite ? `<div class="text-xs">${esc(t('package_sent_write'))} · <code>${esc(sentWrite.method)} ${esc(sentWrite.host)}${esc(sentWrite.path)}</code></div>
+        <div class="text-xs">${esc(t('package_unknown_blocks'))}</div>` : ''}` : ''}
     ${redLines.length ? `<div class="sx-action-warnings">
       <strong>${esc(t('package_red_lines'))}</strong>
       <ul>${redLines.map(code => `<li><code>${esc(code)}</code></li>`).join('')}</ul>
@@ -103,6 +113,10 @@ export function actionCardHtml(esc, row, declaration) {
     ${review ? `<div class="between sx-decisions" style="margin-top:8px">
       <button type="button" class="btn-pill" data-reject>${esc(t('conv_reject'))}</button>
       <button type="button" class="btn-ink" data-approve ${(undeclared || redLines.length || isMoney) ? 'disabled' : ''}>${esc(t(redLines.length ? 'package_approve_red_lines' : 'package_approve'))}</button>
+    </div>` : ''}
+    ${status === 'unknown' ? `<div class="between sx-decisions" style="margin-top:8px">
+      <button type="button" class="btn-pill" data-settle="did_not_happen">${esc(t('package_did_not_happen'))}</button>
+      <button type="button" class="btn-pill" data-settle="happened">${esc(t('package_happened'))}</button>
     </div>` : ''}
     ${review && !undeclared && isMoney && !redLines.length ? `<label class="row text-xs" style="gap:6px;margin-top:6px"><input type="checkbox" data-ack> ${esc(t('package_acknowledge'))}</label>` : ''}
     ${canCancelUndo ? `<div class="row" style="margin-top:8px"><button type="button" class="btn-pill" data-cancel-undo>${esc(t('conv_undo'))}</button></div>` : ''}
@@ -255,7 +269,8 @@ export function mountSessionSurface(root, session, ctx) {
     })
   }
 
-  function confirmHostModal(title, bodyHtml, confirmLabel, requiresAck = false, expectedGen = surfaceGeneration) {
+  /** `onAccept` reads the dialog before it closes. */
+  function confirmHostModal(title, bodyHtml, confirmLabel, requiresAck = false, expectedGen = surfaceGeneration, onAccept = () => {}) {
     const task = confirmQueue.then(() => new Promise(resolve => {
       if (closed || expectedGen !== surfaceGeneration || !current() || !confirmDialog?.isConnected) {
         resolve(false)
@@ -305,7 +320,7 @@ export function mountSessionSurface(root, session, ctx) {
       if (ackBox) ackBox.onchange = () => { okBtn.disabled = !ackBox.checked }
       confirmDialog.querySelector('[data-dlg-cancel]').onclick = () => finish(false)
       confirmDialog.querySelector('[data-dlg-deny]').onclick = () => finish(false)
-      okBtn.onclick = () => finish(true)
+      okBtn.onclick = () => { onAccept(confirmDialog); finish(true) }
       confirmDialog.oncancel = ev => {
         if (activePromptToken !== promptToken) return
         ev.preventDefault()
@@ -337,18 +352,21 @@ export function mountSessionSurface(root, session, ctx) {
         permBannerBtn.onclick = async () => {
           const req = pendingList[0]
           const startGen = surfaceGeneration
+          const money = moneyChoice(req.requested, res.approved)
           const ok = await confirmHostModal(
             t('appsurf_perm_req_title'),
-            `<p>${esc(req.reason || t('package_perm_growth_banner'))}</p><pre class="mec-draft-box text-xs mono">${esc(JSON.stringify(req.requested ?? {}, null, 2))}</pre>`,
+            `<p>${esc(req.reason || t('package_perm_growth_banner'))}</p><pre class="mec-draft-box text-xs mono">${esc(JSON.stringify(req.requested ?? {}, null, 2))}</pre>${moneyDomainsHtml(esc, money)}`,
             t('appsurf_perm_approve'),
             false,
             startGen,
+            dialog => readMoneyDomains(dialog, money),
           )
           const dec = await apiPost(`/core/apps/v2/${encApp}/permissions/decide`, {
-            ...(req.grantId ? { grantId: req.grantId } : {}),
+            grantId: req.grantId,
             approve: ok,
             ...(req.requested ? { permissions: req.requested } : {}),
           })
+          if (ok) await saveMoneyDomains(apiPost, resolvedAppId(), money, dec.approvedPermissions)
           await refreshPendingPermissionBanner()
           if (dec?.reloaded || ok) await reloadActiveSurface()
         }
@@ -367,9 +385,9 @@ export function mountSessionSurface(root, session, ctx) {
       if (!current()) return
       errorEl.hidden = true
       const normalized = items.map(normalizeActionHistoryRow)
-      const sorted = [...normalized].sort((a, b) => Number(b.status === 'pending') - Number(a.status === 'pending') || (b.createdAt ?? 0) - (a.createdAt ?? 0))
+      const sorted = [...normalized].sort((a, b) => Number(waitsForOwner(b)) - Number(waitsForOwner(a)) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
       toggleDrawerBtn.hidden = !surface?.actions?.length && !sorted.length
-      const pendingCount = sorted.filter(r => r.status === 'pending').length
+      const pendingCount = sorted.filter(waitsForOwner).length
       toggleDrawerBtn.textContent = t('appsurf_actions_drawer', { n: pendingCount || sorted.length })
       if (pendingCount > 0 && !drawerOpen) {
         drawerOpen = true
@@ -401,6 +419,20 @@ export function mountSessionSurface(root, session, ctx) {
               errorEl.hidden = false
               errorEl.textContent = err?.message || t('package_history_failed')
               cancelUndo.disabled = false
+            }
+          }
+        }
+        const settle = [...card.querySelectorAll('[data-settle]')]
+        for (const button of settle) {
+          button.onclick = async () => {
+            for (const b of settle) b.disabled = true
+            try {
+              await apiPost(`/core/apps/v2/${encApp}/actions/${encodeURIComponent(row.id)}/decision`, { decision: button.dataset.settle })
+              await loadHistory()
+            } catch (err) {
+              errorEl.hidden = false
+              errorEl.textContent = err?.message || t('package_history_failed')
+              for (const b of settle) b.disabled = false
             }
           }
         }
@@ -586,12 +618,14 @@ export function mountSessionSurface(root, session, ctx) {
           reloaded: false,
         }
       }
+      const money = moneyChoice(args.requested, pendingReq?.effectivePermissions)
       const approved = await confirmHostModal(
         t('appsurf_perm_req_title'),
-        `<p>${esc(args.reason || '')}</p><pre class="mec-draft-box text-xs mono">${esc(reqJson)}</pre>`,
+        `<p>${esc(args.reason || '')}</p><pre class="mec-draft-box text-xs mono">${esc(reqJson)}</pre>${moneyDomainsHtml(esc, money)}`,
         t('appsurf_perm_approve'),
         false,
         startGen,
+        dialog => readMoneyDomains(dialog, money),
       )
       let grantId = pendingReq?.grantId
       if (!grantId) {
@@ -611,10 +645,11 @@ export function mountSessionSurface(root, session, ctx) {
         return { granted: false, effectivePermissions: eff, approvedPermissions: eff, reloaded: Boolean(dec?.reloaded) }
       }
       const dec = await apiPost(`${v2Base}/permissions/decide`, {
-        ...(grantId ? { grantId } : {}),
+        grantId,
         approve: true,
         permissions: args.requested,
       })
+      await saveMoneyDomains(apiPost, appId, money, dec?.approvedPermissions)
       const eff = dec?.approvedPermissions ?? pendingReq?.effectivePermissions
       await refreshPendingPermissionBanner()
       if (dec?.reloaded) void reloadActiveSurface()

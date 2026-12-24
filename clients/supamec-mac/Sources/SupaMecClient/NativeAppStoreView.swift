@@ -28,7 +28,11 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
   @State private var showFileImporter = false
   @State private var showMcpWizard = false
   @State private var reviewingInstall: InstallCandidate?
+  @State private var publisherChange: CorePublisherChange?
+  @State private var keepPublisherData = false
   @State private var reviewingPermissionGrowth: PendingPermissionReview?
+  @State private var uninstallingItem: RegistryItem?
+  @State private var moneyItem: RegistryItem?
   @State private var exportingItem: RegistryItem?
   @State private var exportLintFindings: [String] = []
   @State private var exportOutputPath: String?
@@ -92,6 +96,14 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
     .sheet(item: $exportingItem) { item in
       exportSheet(item)
     }
+    .sheet(item: $uninstallingItem) { item in
+      NativeAppUninstallSheet(name: item.name, busy: busy, failure: errorMessage, close: { uninstallingItem = nil }) { keepData in
+        Task { await performV2Lifecycle(item, action: "uninstall", keepData: keepData) }
+      }
+    }
+    .sheet(item: $moneyItem) { item in
+      NativeMoneyDomainsSheet(client: scope.client, appId: item.id, name: item.name) { moneyItem = nil }
+    }
   }
 
   private func installReviewSheet(_ candidate: InstallCandidate) -> some View {
@@ -106,6 +118,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       if !candidate.description.isEmpty {
         Text(verbatim: candidate.description).foregroundStyle(.secondary)
       }
+      if let reason = candidate.reason, !reason.isEmpty { Text(verbatim: reason).font(.callout) }
       if let pubKey = candidate.publisherKeyId, !pubKey.isEmpty {
         VStack(alignment: .leading, spacing: 3) {
           Text(sessionText("package_publisher")).font(.subheadline.bold())
@@ -132,6 +145,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
             .textSelection(.enabled)
         }
       }
+      NativeMoneyDomainToggles(choice: candidate.money)
       if let quota = candidate.agentQuotaLine {
         VStack(alignment: .leading, spacing: 3) {
           Text(sessionText("store_agent_quotas")).font(.subheadline.bold())
@@ -165,12 +179,22 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
           .foregroundStyle(.secondary)
           .textSelection(.enabled)
       }
+      if let warning = publisherChange?.error ?? candidate.publisherWarning { NativeMarketFailure(message: warning) }
+      if publisherChange?.knownKeyId != nil {
+        Text(sessionText("app_publisher_note")).font(.callout)
+        Toggle(sessionText("app_publisher_keep_data"), isOn: $keepPublisherData).toggleStyle(.checkbox)
+      }
+      if let errorMessage { NativeMarketFailure(message: errorMessage) }
     } footer: {
-      Button(sessionText("store_approve_install_btn")) {
+      Button(sessionText(publisherChange?.knownKeyId == nil ? "store_approve_install_btn" : "app_publisher_accept")) {
         Task { await confirmInstall(candidate) }
       }
       .buttonStyle(.borderedProminent)
-      .disabled(busy || candidate.approvedDigest.count != 64)
+      .disabled(busy || candidate.approvedDigest.count != 64 || (publisherChange != nil && publisherChange?.knownKeyId == nil))
+    }
+    .onAppear {
+      publisherChange = nil
+      keepPublisherData = false
     }
   }
 
@@ -183,9 +207,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       if !review.reason.isEmpty {
         Text(verbatim: review.reason).font(.callout).foregroundStyle(.secondary)
       }
-      if let gid = review.grantId, !gid.isEmpty {
-        Text(verbatim: "grantId: \(gid)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-      }
+      Text(verbatim: "grantId: \(review.grantId)").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
       Divider()
       Text(sessionText("package_permissions")).font(.subheadline.bold())
       if review.permissionsLines.isEmpty {
@@ -199,6 +221,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
             .textSelection(.enabled)
         }
       }
+      NativeMoneyDomainToggles(choice: review.money)
       if let quota = review.agentQuotaLine {
         Text(verbatim: quota).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
       }
@@ -207,6 +230,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         Text(sessionText("package_digest")).font(.subheadline.bold())
         Text(verbatim: staged).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
       }
+      if let errorMessage { NativeMarketFailure(message: errorMessage) }
     } footer: {
       Button(sessionText("appsurf_perm_deny")) {
         Task { await decidePermissionGrowth(review, approve: false) }
@@ -371,12 +395,16 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
           Task { await performV2Lifecycle(item, action: item.enabled ? "disable" : "enable") }
         }
         .disabled(busy)
+        if item.disabledReason != "awaiting_owner_approval", item.permissions.contains(where: { $0.hasPrefix("egress:") }) {
+          Button(sessionText("app_money_btn")) { moneyItem = item }
+        }
         Button(sessionText("store_export_btn")) {
           Task { await runPrePublishExport(item) }
         }
         .disabled(busy)
         Button(sessionText("package_uninstall"), role: .destructive) {
-          Task { await performV2Lifecycle(item, action: "uninstall") }
+          errorMessage = nil
+          uninstallingItem = item
         }
         .disabled(busy)
       } else if item.kind == "app" {
@@ -443,7 +471,8 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
           inspected,
           source: .registry(registryId: item.registryId, entryId: item.id),
           fallbackPublisherKeyId: item.publisherKeyId,
-          fallbackMonetaryRisk: item.monetaryRisk
+          fallbackMonetaryRisk: item.monetaryRisk,
+          approved: await installedPermissions(item.id)
         )
         return
       } catch {
@@ -453,6 +482,11 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
     }
     guard item.digest.count == 64 else {
       errorMessage = CoreError.badResponse.localizedDescription
+      return
+    }
+    let approved: JSONValue?
+    do { approved = try await installedPermissions(item.id) } catch {
+      errorMessage = error.localizedDescription
       return
     }
     reviewingInstall = InstallCandidate(
@@ -467,8 +501,19 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       permissionsLines: item.permissions,
       agentQuotaLine: item.agentQuotaLine,
       declaredActions: item.declaredActions,
-      source: .registry(registryId: item.registryId, entryId: item.id)
+      source: .registry(registryId: item.registryId, entryId: item.id),
+      money: NativeMoneyChoice(requested: .array(item.permissions.map(JSONValue.string)), approved: approved)
     )
+  }
+
+  /// The approved permissions of an app that is already here.
+  private func installedPermissions(_ appId: String?) async throws -> JSONValue? {
+    guard let appId else { return nil }
+    do {
+      return try await scope.client.send(CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", appId]))["approvedPermissions"]
+    } catch CoreError.missing {
+      return nil
+    }
   }
 
   private func inspectFromUrl() async {
@@ -489,7 +534,9 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         path: ["api", "apps", "registry", "inspect"],
         body: JSONValue.object(["sourceUrl": .string(url)])
       ), timeout: 45, serverMessages: true)
-      let candidate = try Self.parseInspectCandidate(inspected, source: .url(url))
+      let candidate = try Self.parseInspectCandidate(
+        inspected, source: .url(url), approved: await installedPermissions(inspected["id"]?.stringValue)
+      )
       installUrl = ""
       showUrlSheet = false
       reviewingInstall = candidate
@@ -515,7 +562,9 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         path: ["api", "apps", "registry", "inspect"],
         body: JSONValue.object(["bundleBase64": .string(b64)])
       ), timeout: 45, serverMessages: true)
-      reviewingInstall = try Self.parseInspectCandidate(inspected, source: .bundleBase64(b64))
+      reviewingInstall = try Self.parseInspectCandidate(
+        inspected, source: .bundleBase64(b64), approved: await installedPermissions(inspected["id"]?.stringValue)
+      )
     } catch {
       errorMessage = error.localizedDescription
     }
@@ -530,10 +579,19 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       if case .enableAwaitingApproval(let appId) = candidate.source {
         _ = try await scope.client.send(CoreRequest<JSONValue>(
           method: .post, path: ["api", "apps", "v2", appId, "lifecycle"],
-          body: JSONValue.object(["action": .string("enable"), "approvedDigest": .string(candidate.approvedDigest)])
+          body: JSONValue.object([
+            "action": .string("enable"), "approvedDigest": .string(candidate.approvedDigest),
+            "moneyDomains": .array(candidate.money.tickedDomains.map(JSONValue.string)),
+          ])
         ), serverMessages: true)
       } else {
-        var body: [String: JSONValue] = ["approvedDigest": .string(candidate.approvedDigest)]
+        var body: [String: JSONValue] = [
+          "approvedDigest": .string(candidate.approvedDigest),
+          "moneyDomains": .array(candidate.money.tickedDomains.map(JSONValue.string)),
+        ]
+        if let change = publisherChange {
+          body["acceptedPublisher"] = .object(["publisherKeyId": .string(change.publisherKeyId), "keepData": .bool(keepPublisherData)])
+        }
         switch candidate.source {
         case .registry(let registryId, let entryId):
           body["entryId"] = .string(entryId)
@@ -542,19 +600,22 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         case .bundleBase64(let b64): body["bundleBase64"] = .string(b64)
         case .enableAwaitingApproval: break
         }
-        _ = try await scope.client.send(CoreRequest<JSONValue>(
+        let installed = try await scope.client.send(CoreRequest<JSONValue>(
           method: .post, path: ["api", "apps", "registry", "install"], body: JSONValue.object(body)
-        ), timeout: 60, serverMessages: true)
+        ), timeout: 60, serverMessages: true)["install"]
+        try await candidate.money.save(scope.client, appId: candidate.id, approved: installed?["approvedPermissions"])
       }
       reviewingInstall = nil
       await loadRegistry()
       await onChanged()
+    } catch CoreError.publisherChanged(let change) {
+      publisherChange = change
     } catch {
       errorMessage = error.localizedDescription
     }
   }
 
-  private func performV2Lifecycle(_ item: RegistryItem, action: String) async {
+  private func performV2Lifecycle(_ item: RegistryItem, action: String, keepData: Bool = false) async {
     guard !busy else { return }
     busy = true
     errorMessage = nil
@@ -570,10 +631,12 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         let manifest = detail["manifest"] ?? .object([:])
         var pendingRequested: JSONValue?
         var stagedDigest: String?
+        var reason: String?
         if case .array(let reqs) = permsRes?["requests"] ?? detail["pendingPermissions"] {
           if let pending = reqs.first(where: { ($0["status"]?.stringValue ?? "pending") == "pending" }) {
             pendingRequested = pending["requested"] ?? pending["permissions"]
             stagedDigest = pending["stagedSnapshotSha256"]?.stringValue
+            reason = pending["reason"]?.stringValue
           }
         }
         let digest = stagedDigest ?? detail["app"]?["snapshotSha256"]?.stringValue ?? item.digest
@@ -594,14 +657,18 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
           permissionsLines: combinedPerms,
           agentQuotaLine: quota,
           declaredActions: Self.extractDeclaredActions(manifest["actions"]),
-          source: .enableAwaitingApproval(appId: item.id)
+          source: .enableAwaitingApproval(appId: item.id),
+          money: NativeMoneyChoice(requested: manifest["permissions"]),
+          reason: reason
         )
         return
       }
+      var body: [String: JSONValue] = ["action": .string(action)]
+      if keepData { body["keepData"] = .bool(true) }
       _ = try await scope.client.send(CoreRequest<JSONValue>(
-        method: .post, path: ["api", "apps", "v2", item.id, "lifecycle"],
-        body: JSONValue.object(["action": .string(action)])
+        method: .post, path: ["api", "apps", "v2", item.id, "lifecycle"], body: JSONValue.object(body)
       ), serverMessages: true)
+      uninstallingItem = nil
       await loadRegistry()
       await onChanged()
     } catch {
@@ -619,7 +686,8 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", item.id, "permissions"])
       )
       guard case .array(let reqs) = perms["requests"],
-            let pending = reqs.first(where: { ($0["status"]?.stringValue ?? "pending") == "pending" }) else {
+            let pending = reqs.first(where: { ($0["status"]?.stringValue ?? "pending") == "pending" }),
+            let grantId = pending["grantId"]?.stringValue else {
         await loadRegistry()
         return
       }
@@ -627,12 +695,13 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       reviewingPermissionGrowth = PendingPermissionReview(
         appId: item.id,
         appName: item.name,
-        grantId: pending["grantId"]?.stringValue,
+        grantId: grantId,
         reason: pending["reason"]?.stringValue ?? "",
         stagedDigest: pending["stagedSnapshotSha256"]?.stringValue,
         requested: requested,
         permissionsLines: Self.extractPermissions(requested),
-        agentQuotaLine: Self.extractAgentQuota(requested)
+        agentQuotaLine: Self.extractAgentQuota(requested),
+        money: NativeMoneyChoice(requested: requested, approved: perms["approved"])
       )
     } catch {
       errorMessage = error.localizedDescription
@@ -645,11 +714,11 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
     errorMessage = nil
     defer { busy = false }
     do {
-      var body: [String: JSONValue] = ["approve": .bool(approve), "permissions": review.requested]
-      if let gid = review.grantId, !gid.isEmpty { body["grantId"] = .string(gid) }
-      _ = try await scope.client.send(CoreRequest<JSONValue>(
-        method: .post, path: ["api", "apps", "v2", review.appId, "permissions", "decide"], body: JSONValue.object(body)
+      let decided = try await scope.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", review.appId, "permissions", "decide"],
+        body: JSONValue.object(["grantId": .string(review.grantId), "approve": .bool(approve), "permissions": review.requested])
       ), serverMessages: true)
+      if approve { try await review.money.save(scope.client, appId: review.appId, approved: decided["approvedPermissions"]) }
       reviewingPermissionGrowth = nil
       await loadRegistry()
       await onChanged()

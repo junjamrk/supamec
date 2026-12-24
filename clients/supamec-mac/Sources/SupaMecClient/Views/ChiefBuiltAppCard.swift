@@ -13,6 +13,8 @@ struct ChiefBuiltAppCard: View {
   @Environment(\.colorScheme) private var appearance
   @State private var loaded: JSONValue?
   @State private var page: NativeSurfacePayload?
+  @State private var money: NativeMoneyChoice?
+  @State private var reason: String?
   @State private var busy = false
   @State private var failure: String?
 
@@ -43,11 +45,13 @@ struct ChiefBuiltAppCard: View {
 
   @ViewBuilder private func request(_ approval: JSONValue) -> some View {
     let permissions = Store.extractPermissions(approval["permissions"])
+    if let reason, !reason.isEmpty { Text(verbatim: reason).font(Theme.font(12)) }
     Text(sessionText("package_permissions")).font(Theme.font(12.5, .semibold))
     if permissions.isEmpty {
       Text(sessionText("package_no_permissions")).font(Theme.font(12)).foregroundStyle(.secondary)
     }
     ForEach(permissions, id: \.self) { Text(verbatim: "• " + $0).font(.system(.caption, design: .monospaced)) }
+    if let money { NativeMoneyDomainToggles(choice: money) }
     if let quota = Store.extractAgentQuota(approval["permissions"]) {
       Text(verbatim: quota).font(.system(.caption, design: .monospaced))
     }
@@ -81,6 +85,19 @@ struct ChiefBuiltAppCard: View {
       let raw = try await context.client.send(CoreRequest<JSONValue>(
         method: .get, path: ["api", "apps", "v2", preview.appId, "preview"], query: query
       ))
+      let approval = raw["approval"]
+      if approval?["kind"]?.stringValue == "update" {
+        let state = try await context.client.send(CoreRequest<JSONValue>(
+          method: .get, path: ["api", "apps", "v2", preview.appId, "permissions"]
+        ))
+        money = NativeMoneyChoice(requested: approval?["permissions"], approved: state["approved"])
+        if case .array(let requests) = state["requests"] {
+          reason = requests.first { $0["grantId"] == approval?["grantId"] }?["reason"]?.stringValue
+        }
+      } else {
+        money = NativeMoneyChoice(requested: approval?["permissions"])
+        reason = nil
+      }
       loaded = raw
       let surface: [String: JSONValue] = [
         "appId": .string(preview.appId), "tabId": raw["activeTabId"] ?? .null, "resource": raw["previewResource"] ?? .null,
@@ -99,22 +116,26 @@ struct ChiefBuiltAppCard: View {
   }
 
   private func decide(_ approval: JSONValue, approve: Bool) async {
-    guard !busy, let digest = approval["snapshotSha256"]?.stringValue else { return }
+    guard !busy, let money, let digest = approval["snapshotSha256"]?.stringValue else { return }
     busy = true
     failure = nil
     defer { busy = false }
     let path: [String], body: [String: JSONValue]
-    if approval["kind"]?.stringValue == "update" {
+    let updating = approval["kind"]?.stringValue == "update"
+    if updating {
       path = ["permissions", "decide"]
       body = ["grantId": approval["grantId"] ?? .null, "approve": .bool(approve)]
     } else {
       path = ["lifecycle"]
-      body = approve ? ["action": .string("enable"), "approvedDigest": .string(digest)] : ["action": .string("uninstall")]
+      body = approve
+        ? ["action": .string("enable"), "approvedDigest": .string(digest), "moneyDomains": .array(money.tickedDomains.map(JSONValue.string))]
+        : ["action": .string("uninstall")]
     }
     do {
-      _ = try await context.client.send(CoreRequest<JSONValue>(
+      let decided = try await context.client.send(CoreRequest<JSONValue>(
         method: .post, path: ["api", "apps", "v2", preview.appId] + path, body: JSONValue.object(body)
       ), serverMessages: true)
+      if updating, approve { try await money.save(context.client, appId: preview.appId, approved: decided["approvedPermissions"]) }
       await context.refresh()
     } catch {
       failure = error.localizedDescription

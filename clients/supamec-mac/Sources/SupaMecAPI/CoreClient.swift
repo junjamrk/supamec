@@ -211,6 +211,9 @@ public final class CoreClient: @unchecked Sendable {
       throw CoreError.missing
     default:
       if serverMessages, let body, let detail = try? CoreJSON.decode(ApiError.self, from: body), !detail.error.isEmpty {
+        if detail.code == "publisher_changed", let change = try? CoreJSON.decode(CorePublisherChange.self, from: body) {
+          throw CoreError.publisherChanged(change)
+        }
         throw CoreError.server(status: http.statusCode, message: detail.error, code: detail.code)
       }
       throw CoreError.badStatus(http.statusCode)

@@ -512,6 +512,11 @@ export function createWorkspace(host) {
     buttons[Math.max(0, Math.min(last, next[event.key]))]?.click()
   })
 
+  document.addEventListener('change', event => {
+    const card = event.target.dataset?.moneyDomain && event.target.closest('[data-app-approval]')
+    if (card) appCards.markMoney(card.dataset.appApproval, event.target.dataset.moneyDomain, event.target.checked)
+  })
+
   document.addEventListener('click', event => {
     const b = event.target.closest('button')
     if (!b || b.disabled) return

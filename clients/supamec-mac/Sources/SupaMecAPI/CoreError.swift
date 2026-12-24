@@ -1,5 +1,13 @@
 import Foundation
 
+/// Core's refusal to install a package from another publisher than the app the owner has.
+public struct CorePublisherChange: Decodable, Equatable, Sendable {
+  public let error: String
+  /// Nil when the owner made the app. A package can never replace it.
+  public let knownKeyId: String?
+  public let publisherKeyId: String
+}
+
 public enum CoreError: LocalizedError, Equatable, Sendable {
   case invalidOrigin, missingToken, forbidden, missing, identityChanged, unavailable, badResponse
   case badStatus(Int)
@@ -7,6 +15,7 @@ public enum CoreError: LocalizedError, Equatable, Sendable {
   case chatPageExpired
   /// A refusal with Core's own explanation. Thrown only to callers that pass `serverMessages: true`.
   case server(status: Int, message: String, code: String?)
+  case publisherChanged(CorePublisherChange)
 
   public var temporary: Bool {
     switch self {
@@ -30,6 +39,7 @@ public enum CoreError: LocalizedError, Equatable, Sendable {
     case .badStatus(409): return "知识版本已经变化，请查看当前版本再编辑。"
     case .badStatus(let status): return "Core 返回 HTTP " + String(status) + "。"
     case .server(_, let message, _): return message
+    case .publisherChanged(let change): return change.error
     }
   }
 }

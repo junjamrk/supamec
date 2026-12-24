@@ -16,6 +16,7 @@ public struct NativePackageSurface: View {
   @State var activeTabId: String?
   @State var rows: [NativeSurfaceActionRow] = []
   @State var pendingPermissionRequests: [JSONValue] = []
+  @State var approvedPermissions: JSONValue?
   @State var showActionsDrawer = false
   @State var hotReloadedBanner = false
   @State var failure = false
@@ -154,6 +155,7 @@ public struct NativePackageSurface: View {
         if prompt.requiresAck {
           Toggle(sessionText("package_acknowledge"), isOn: $promptAckChecked).toggleStyle(.checkbox)
         }
+        if let money = prompt.money { NativeMoneyDomainToggles(choice: money) }
         HStack {
           Spacer()
           Button(sessionText("appsurf_perm_deny")) {
@@ -253,7 +255,7 @@ public struct NativePackageSurface: View {
 
       if content != nil && hasActionHistoryOrDeclarations {
         let actionableCount = rows.filter {
-          $0.state == .pendingApproval || $0.state == .scheduledAutoUndo || $0.state == .executing
+          $0.waitsForOwner || $0.state == .scheduledAutoUndo || $0.state == .executing
         }.count
         Button(sessionText("appsurf_actions_drawer", ["n": String(actionableCount > 0 ? actionableCount : rows.count)])) {
           showActionsDrawer.toggle()
@@ -322,7 +324,7 @@ public struct NativePackageSurface: View {
       switch row.state {
       case .approved: return .green
       case .executing: return Theme.agent
-      case .pendingApproval, .scheduledAutoUndo: return .orange
+      case .pendingApproval, .unknown, .scheduledAutoUndo: return .orange
       case .rejected: return .secondary
       }
     }()
@@ -336,6 +338,13 @@ public struct NativePackageSurface: View {
       Text(verbatim: row.argsJSON).font(.caption2.monospaced()).textSelection(.enabled)
       if let reason = row.reason, !reason.isEmpty {
         Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
+      }
+      if row.state == .unknown {
+        Text(sessionText("package_unknown_note")).font(.caption.bold())
+        if let sent = row.sentWrite {
+          Text(verbatim: "\(sessionText("package_sent_write")) · \(sent)").font(.caption2.monospaced()).textSelection(.enabled)
+          Text(sessionText("package_unknown_blocks")).font(.caption)
+        }
       }
       if !row.redLines.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
@@ -363,6 +372,14 @@ public struct NativePackageSurface: View {
             .buttonStyle(.borderedProminent)
             .disabled(!row.redLines.isEmpty && !checked)
           }
+        }
+        .controlSize(.small)
+        .disabled(deciding != nil)
+      } else if row.state == .unknown {
+        HStack {
+          Button(sessionText("package_did_not_happen")) { Task { await settle(row, happened: false) } }
+          Spacer()
+          Button(sessionText("package_happened")) { Task { await settle(row, happened: true) } }
         }
         .controlSize(.small)
         .disabled(deciding != nil)
@@ -522,7 +539,7 @@ public struct NativePackageSurface: View {
         guard active else { return }
         rows = result.items.map(NativeSurfaceActionRow.fromV1).sorted(by: NativeSurfaceActionRow.sort)
       }
-      if rows.contains(where: { $0.state == .pendingApproval }) { showActionsDrawer = true }
+      if rows.contains(where: \.waitsForOwner) { showActionsDrawer = true }
       notice = message
     } catch {
       notice = message ?? sessionText("package_history_failed")
@@ -549,6 +566,21 @@ public struct NativePackageSurface: View {
         let body = DecideSessionActionBody(decision: approve ? .approve : .reject, acknowledgedRedLines: approve && checked)
         _ = try await context.client.send(CoreAPI.decideSessionAction(sessionId: session.id, actionId: row.id, body))
       }
+      await history()
+    } catch {
+      await history(message: error.localizedDescription)
+    }
+  }
+
+  private func settle(_ row: NativeSurfaceActionRow, happened: Bool) async {
+    guard active, row.state == .unknown, deciding == nil else { return }
+    deciding = row.id
+    defer { deciding = nil }
+    do {
+      _ = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", row.id, "decision"],
+        body: JSONValue.object(["decision": .string(happened ? "happened" : "did_not_happen")])
+      ), serverMessages: true)
       await history()
     } catch {
       await history(message: error.localizedDescription)

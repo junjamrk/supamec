@@ -54,7 +54,8 @@ extension NativePackageSurface {
     summary: String,
     jsonPreview: String,
     confirmLabel: String,
-    requiresAck: Bool
+    requiresAck: Bool,
+    money: NativeMoneyChoice? = nil
   ) async -> Bool {
     guard active, revision == expectedRevision else { return false }
     return await withCheckedContinuation { continuation in
@@ -66,6 +67,7 @@ extension NativePackageSurface {
         jsonPreview: jsonPreview,
         confirmLabel: confirmLabel,
         requiresAck: requiresAck,
+        money: money,
         continuation: continuation
       )
       guard active, revision == expectedRevision else {
@@ -218,6 +220,7 @@ extension NativePackageSurface {
         CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", appId, "permissions"])
       )
       guard active, revision == expectedRevision else { return }
+      approvedPermissions = perms["approved"]
       if case .array(let reqArr) = perms["requests"] {
         pendingPermissionRequests = reqArr.filter { item in
           let st = item["status"]?.stringValue ?? "pending"
@@ -234,13 +237,13 @@ extension NativePackageSurface {
   func reviewPendingPermissionGrowth() async {
     let callerRevision = revision
     let appId = resolvedAppId
-    guard active, let pending = pendingPermissionRequests.first else { return }
-    let grantId = pending["grantId"]?.stringValue
+    guard active, let pending = pendingPermissionRequests.first, let grantId = pending["grantId"]?.stringValue else { return }
     let reason = pending["reason"]?.stringValue ?? ""
     let requested = pending["requested"] ?? pending["permissions"] ?? .object([:])
     let stagedDigest = pending["stagedSnapshotSha256"]?.stringValue
+    let money = NativeMoneyChoice(requested: requested, approved: approvedPermissions)
     let summary = [
-      grantId.map { "grantId: \($0)" },
+      "grantId: \(grantId)",
       stagedDigest.map { "digest: \($0.prefix(16))…" },
       reason.isEmpty ? nil : reason,
     ].compactMap { $0 }.joined(separator: " · ")
@@ -252,16 +255,17 @@ extension NativePackageSurface {
       summary: summary,
       jsonPreview: NativeSurfacePayload.prettyJSON(requested),
       confirmLabel: sessionText("appsurf_perm_approve"),
-      requiresAck: false
+      requiresAck: false,
+      money: money
     )
     guard active, revision == callerRevision else { return }
     do {
-      var body: [String: JSONValue] = ["approve": .bool(approved), "permissions": requested]
-      if let grantId, !grantId.isEmpty { body["grantId"] = .string(grantId) }
+      let body: [String: JSONValue] = ["grantId": .string(grantId), "approve": .bool(approved), "permissions": requested]
       let decided = try await context.client.send(
         CoreRequest<JSONValue>(method: .post, path: ["api", "apps", "v2", appId, "permissions", "decide"], body: JSONValue.object(body)),
         serverMessages: true
       )
+      if approved { try await money.save(context.client, appId: appId, approved: decided["approvedPermissions"]) }
       await refreshPendingPermissionGrowth(appId: appId, expectedRevision: callerRevision)
       if approved || decided["reloaded"] == .bool(true) {
         await load(tab: activeTabId)
@@ -361,7 +365,9 @@ extension NativePackageSurface {
           "effectivePermissions": pending["effectivePermissions"] ?? .object([:]),
         ])
       }
-      let summary = [resolvedGrantId.map { "grantId: \($0)" }, reason.isEmpty ? nil : reason].compactMap { $0 }.joined(separator: " · ")
+      guard let grantId = resolvedGrantId else { throw CoreError.badResponse }
+      let money = NativeMoneyChoice(requested: requested, approved: pending["effectivePermissions"])
+      let summary = ["grantId: \(grantId)", reason.isEmpty ? nil : reason].compactMap { $0 }.joined(separator: " · ")
       let approved = await requestHostConfirmation(
         expectedRevision: callerRevision,
         title: sessionText("appsurf_perm_req_title"),
@@ -369,7 +375,8 @@ extension NativePackageSurface {
         summary: summary,
         jsonPreview: NativeSurfacePayload.prettyJSON(requested),
         confirmLabel: sessionText("appsurf_perm_approve"),
-        requiresAck: false
+        requiresAck: false,
+        money: money
       )
       guard active, revision == callerRevision else {
         return .object([
@@ -377,11 +384,11 @@ extension NativePackageSurface {
           "effectivePermissions": pending["effectivePermissions"] ?? .object([:]),
         ])
       }
-      var decideBody: [String: JSONValue] = ["approve": .bool(approved), "permissions": requested]
-      if let gid = resolvedGrantId, !gid.isEmpty { decideBody["grantId"] = .string(gid) }
+      let decideBody: [String: JSONValue] = ["grantId": .string(grantId), "approve": .bool(approved), "permissions": requested]
       let decided = try await client.send(CoreRequest<JSONValue>(
         method: .post, path: ["api", "apps", "v2", appId, "permissions", "decide"], body: JSONValue.object(decideBody)
       ), serverMessages: true)
+      if approved { try await money.save(client, appId: appId, approved: decided["approvedPermissions"]) }
       await refreshPendingPermissionGrowth(appId: appId, expectedRevision: callerRevision)
       let effective = decided["approvedPermissions"] ?? decided["effectivePermissions"] ?? pending["effectivePermissions"] ?? .object([:])
       return .object([
