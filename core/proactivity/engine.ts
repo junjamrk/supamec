@@ -24,6 +24,7 @@ import {
   type AttentionIntentKind,
   type PresenceSnapshot,
 } from './attention.ts'
+import { hoursUntilNextBriefing } from './attention-math.ts'
 import {
   DeferredAgency,
   DeferredAgencyCoordinator,
@@ -318,6 +319,8 @@ export function evaluateProactiveTrigger(
     severity: input.severity,
   }, store.context?.packRegistry.allUrgentCategories())
 
+  const timeToNextBriefingHours = hoursUntilNextBriefing(input.nowMs, policy.timeZone)
+  const blocksDownstreamCount = attention?.countBlockedDownstreamMatters(input.owner, input.ref) ?? 0
   const attentionDecision = attention?.evaluate(
     {
       owner: input.owner,
@@ -335,6 +338,8 @@ export function evaluateProactiveTrigger(
       intent: effectiveIntent,
       isP0: whitelistedP0,
       ddlHours: input.ddlHours,
+      timeToNextBriefingHours,
+      blocksDownstreamCount,
       confidence: input.confidence,
       scopeKey: input.groupKey,
       ref: input.ref,
@@ -498,6 +503,12 @@ function scrubLegacyTierTokens(text: string): string {
     .trim()
 }
 
+export interface ClueBriefGroup {
+  readonly clueId: string | null
+  readonly clueTitle: string
+  readonly items: readonly { readonly id: string; readonly title: string; readonly section: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief' }[]
+}
+
 export interface GradedDigest {
   owner: string
   slot: DigestSlot
@@ -547,6 +558,8 @@ export interface GradedDigest {
     }
     brief: Array<{ id: string; title: string; category: string; disposition: 'brief'; reason: string }>
   }
+  /** C6: Briefing items grouped by Clue frame when matters belong to active clues. */
+  clueGroups?: ClueBriefGroup[]
   text: string
 }
 
@@ -632,6 +645,56 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
     lines.push(`告警：有 ${deadLetters} 个分类失败批次已进入死信队列`)
   }
 
+  // C6: Group briefing entries by Clue frame from unified `matters` / `situations`.
+  const clueGroups: ClueBriefGroup[] = []
+  const db = store?.rawDb
+  if (db) {
+    const hasMatters = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get())
+    const hasSituations = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='situations'").get())
+    if (hasMatters) {
+      const clueLookup = db.prepare(`
+        SELECT clue_frame_id FROM matters
+        WHERE owner = ? AND (matter_id = ? OR legacy_id = ?) AND clue_frame_id IS NOT NULL
+        LIMIT 1
+      `)
+      const titleLookup = hasSituations
+        ? db.prepare('SELECT title FROM situations WHERE owner = ? AND situation_id = ? LIMIT 1')
+        : null
+      const grouped = new Map<string, { clueId: string | null; clueTitle: string; items: Array<{ id: string; title: string; section: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief' }> }>()
+      const addToClue = (id: string, title: string, section: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief') => {
+        const row = clueLookup.get(owner, id, id) as { clue_frame_id?: string } | undefined
+        const clueId = row?.clue_frame_id ?? null
+        const key = clueId ?? '__unclustered__'
+        let bucket = grouped.get(key)
+        if (!bucket) {
+          const sitTitle = clueId && titleLookup
+            ? (titleLookup.get(owner, clueId) as { title?: string } | undefined)?.title
+            : undefined
+          bucket = { clueId, clueTitle: sitTitle ?? (clueId ? `线索 ${clueId.slice(0, 12)}` : '独立事项'), items: [] }
+          grouped.set(key, bucket)
+        }
+        bucket.items.push({ id, title, section })
+      }
+      for (const i of interrupt) addToClue(i.id, i.title, 'interrupt')
+      for (const i of pendingMe) addToClue(i.id, i.title, 'pending_me')
+      for (const i of waitingOther) addToClue(i.id, i.title, 'waiting_other')
+      for (const i of brief) addToClue(i.id, i.title, 'brief')
+      const sorted = [...grouped.values()].sort((a, b) =>
+        Number(a.clueId === null) - Number(b.clueId === null) || b.items.length - a.items.length,
+      )
+      for (const g of sorted) {
+        if (g.items.length > 0) clueGroups.push(g)
+      }
+      const namedClues = clueGroups.filter(g => g.clueId !== null)
+      if (namedClues.length > 0) {
+        lines.push('按线索分组：')
+        for (const g of namedClues.slice(0, 8)) {
+          lines.push(`- 线索「${g.clueTitle}」(${g.items.length} 项)：${g.items.slice(0, 3).map(x => x.title).join('；')}`)
+        }
+      }
+    }
+  }
+
   return {
     owner,
     slot,
@@ -659,6 +722,7 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
       },
       brief,
     },
+    ...(clueGroups.length > 0 ? { clueGroups } : {}),
     text: lines.join('\n'),
   }
 }

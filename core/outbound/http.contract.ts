@@ -83,6 +83,36 @@ export const outboundSettingsSchema = z.object({
   warning: z.string().optional().describe('Present while risk channels may auto-send.'),
 })
 
+export const outboundModeSchema = z.object({
+  owner: z.string(),
+  mode: z.enum(['observe', 'live']),
+  liveWrites: z.boolean(),
+  allowRiskAutoSend: z.boolean(),
+  maxConsecutiveAutoSends: z.number().int().min(1),
+  maxConsecutiveFailures: z.number().int().min(1),
+  breakerCooldownMs: z.number().int().min(1_000),
+  updatedAt: timestamp,
+  warning: z.string().optional(),
+})
+
+export const getOutboundMode = defineRoute({
+  method: 'GET', path: '/api/outbound/mode', summary: 'Runtime Observe vs Live writes mode, risk auto-send, and breaker thresholds.',
+  response: outboundModeSchema,
+})
+
+export const updateOutboundMode = defineRoute({
+  method: 'POST', path: '/api/outbound/mode', summary: 'Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds.',
+  body: z.object({
+    mode: z.enum(['observe', 'live']).optional(),
+    liveWrites: z.boolean().optional(),
+    allowRiskAutoSend: z.boolean().optional(),
+    maxConsecutiveAutoSends: z.number().int().min(1).max(100).optional(),
+    maxConsecutiveFailures: z.number().int().min(1).max(100).optional(),
+    breakerCooldownMs: z.number().int().min(1_000).max(86_400_000).optional(),
+  }).strict(),
+  response: outboundModeSchema,
+})
+
 export const stopStateSchema = z.object({
   owner: z.string(), stopped: z.boolean(), stoppedAt: timestamp.nullable(), reason: z.string().nullable(), updatedAt: timestamp,
   on: z.boolean().describe('Same as stopped.'),

@@ -19,6 +19,7 @@ import type { CandidateSourceKind, FunnelCandidate, FunnelTier } from '../storag
 import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { NOT_RESPONSIBILITY_SQL } from '../storage/migrations/064-responsibility-loops.ts'
 import type { ActiveLoopCard, CommitmentExtractorFn, ExtractionResult,
   SourceFreshnessReport, SourceFreshnessStatus, ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
@@ -41,37 +42,200 @@ export class UnifiedLoopLedger extends LoopRecords {
     this.responsibilities = new ResponsibilityLoops(db, this.nowMs)
   }
 
-  markCandidateDoneByStream(owner: string, stream: string, sourceKindOrTemplate: { sourceKind?: CandidateSourceKind, templatePrefix?: string }, at: number): number {
-    const res = this.db.prepare(`
-      UPDATE open_loops
-      SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', 'done')
-      WHERE owner = ? AND stream = ? AND kind IN ('candidate', 'ambient_triage') AND state IN ('pending_me', 'waiting_other', 'snoozed')
-        AND (? IS NULL OR json_extract(metadata_json, '$.sourceKind') = ?)
-        AND (? IS NULL OR json_extract(metadata_json, '$.template') LIKE ?)
-    `).run(at, at, owner, stream, sourceKindOrTemplate.sourceKind ?? null, sourceKindOrTemplate.sourceKind ?? null,
-      sourceKindOrTemplate.templatePrefix ?? null, sourceKindOrTemplate.templatePrefix ? `${sourceKindOrTemplate.templatePrefix}%` : null)
-    return Number(res.changes ?? 0)
+  private findActiveUnifiedMatterIds(owner: string, matchIds: readonly string[]): string[] {
+    if (!matchIds.length || !this.hasTable('matters')) return []
+    const clean = [...new Set(matchIds.filter(Boolean))]
+    if (!clean.length) return []
+    const ph = clean.map(() => '?').join(',')
+    const rows = this.db.prepare(`
+      SELECT DISTINCT matter_id FROM matters
+      WHERE owner = ? AND status NOT IN ('resolved', 'cancelled', 'ignored')
+        AND (
+          matter_id IN (${ph})
+          OR legacy_id IN (${ph})
+          OR EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value IN (${ph}))
+        )
+    `).all(owner, ...clean, ...clean, ...clean) as Array<{ matter_id: string }>
+    return rows.map(r => String(r.matter_id))
   }
 
-  /** Source erasure: loops opened from erased events disappear with them (no tombstone, nothing to reopen). */
+  private cascadeResolveUnifiedMatters(
+    owner: string,
+    matchIds: readonly string[],
+    at: number,
+    opts: { readonly status?: 'resolved' | 'ignored'; readonly reason?: 'completed' | 'owner_dismissed' } = {},
+  ): number {
+    const activeIds = this.findActiveUnifiedMatterIds(owner, matchIds)
+    if (activeIds.length !== 1) return 0
+    const ledger = new UnifiedMatterLedger(this.db, { nowMs: () => at })
+    ledger.resolveMatter({
+      owner,
+      matterId: activeIds[0]!,
+      status: opts.status ?? 'resolved',
+      reason: opts.reason ?? 'completed',
+      nowMs: at,
+    })
+    return 1
+  }
+
+  markCandidateDoneByStream(
+    owner: string,
+    stream: string,
+    sourceKindOrTemplate: {
+      sourceKind?: CandidateSourceKind
+      templatePrefix?: string
+      templatePrefixes?: readonly string[]
+      entityKey?: string
+      matterId?: string
+    },
+    at: number,
+  ): number {
+    // Blocker #4 & #8 fix: Resolve at most ONE canonical target inside ONE transaction across ALL prefixes!
+    if (sourceKindOrTemplate.matterId) {
+      return this.withTx(() => this.cascadeResolveUnifiedMatters(owner, [sourceKindOrTemplate.matterId!], at))
+    }
+    if (sourceKindOrTemplate.entityKey) {
+      return this.markCandidateDoneByEntity(owner, sourceKindOrTemplate.entityKey, at)
+    }
+    const prefixes = [
+      ...(sourceKindOrTemplate.templatePrefix ? [sourceKindOrTemplate.templatePrefix] : []),
+      ...(sourceKindOrTemplate.templatePrefixes ?? []),
+    ].filter(Boolean)
+    if (!sourceKindOrTemplate.sourceKind && prefixes.length === 0) return 0
+
+    return this.withTx(() => {
+      const prefixClause = prefixes.length > 0
+        ? `AND (${prefixes.map(() => "json_extract(metadata_json, '$.template') LIKE ?").join(' OR ')})`
+        : ''
+      const affected = this.db.prepare(`
+        SELECT loop_id, origin_id, entity_key FROM open_loops
+        WHERE owner = ? AND stream = ? AND kind IN ('candidate', 'ambient_triage') AND state IN ('pending_me', 'waiting_other', 'snoozed')
+          AND (? IS NULL OR json_extract(metadata_json, '$.sourceKind') = ?)
+          ${prefixClause}
+      `).all(
+        owner,
+        stream,
+        sourceKindOrTemplate.sourceKind ?? null,
+        sourceKindOrTemplate.sourceKind ?? null,
+        ...prefixes.map(p => `${p}%`),
+      ) as Array<{ loop_id: string; origin_id?: string | null; entity_key?: string | null }>
+
+      if (affected.length !== 1) return 0
+      const only = affected[0]!
+      const selectors = [String(only.loop_id), ...(only.origin_id ? [String(only.origin_id)] : []), ...(only.entity_key ? [String(only.entity_key)] : [])]
+      const matchingMatters = this.findActiveUnifiedMatterIds(owner, selectors)
+      if (matchingMatters.length > 1) return 0
+
+      const res = this.db.prepare(`
+        UPDATE open_loops
+        SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', 'done')
+        WHERE owner = ? AND loop_id = ? AND state IN ('pending_me', 'waiting_other', 'snoozed')
+      `).run(at, at, owner, String(only.loop_id))
+      if (matchingMatters.length === 1) {
+        new UnifiedMatterLedger(this.db, { nowMs: () => at }).resolveMatter({
+          owner, matterId: matchingMatters[0]!, reason: 'completed', nowMs: at,
+        })
+      }
+      return Number(res.changes ?? 0)
+    })
+  }
+
+  /**
+   * Source erasure (Blocker #8 / M5): Erase ONLY loops & matters directly tied to the erased `sourceRefs`
+   * (NEVER expanding via shared `entity_key` of surviving unrelated loops!).
+   */
   eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number {
-    let erased = 0
-    const remove = this.db.prepare('DELETE FROM open_loops WHERE owner=? AND source_ref=?')
-    for (const ref of sourceRefs) erased += Number(remove.run(owner, ref).changes ?? 0)
-    return erased
+    if (!sourceRefs.length) return 0
+    return this.withTx(() => {
+      const ph = sourceRefs.map(() => '?').join(',')
+      const victimLoops = this.db.prepare(
+        `SELECT loop_id, origin_id, source_ref FROM open_loops WHERE owner = ? AND source_ref IN (${ph})`,
+      ).all(owner, ...sourceRefs) as Array<{ loop_id: string; origin_id?: string | null; source_ref?: string | null }>
+      let erased = 0
+      const remove = this.db.prepare('DELETE FROM open_loops WHERE owner=? AND source_ref=?')
+      for (const ref of sourceRefs) erased += Number(remove.run(owner, ref).changes ?? 0)
+
+      if (this.hasTable('matters')) {
+        // Only include `origin_id` if no surviving `open_loops` row for this owner still references it!
+        const hasSurvivingOrigin = this.db.prepare(
+          'SELECT 1 FROM open_loops WHERE owner = ? AND origin_id = ? LIMIT 1',
+        )
+        const directLoopIds = [...new Set(victimLoops.flatMap(v => {
+          const ids = [String(v.loop_id)]
+          if (v.origin_id && !hasSurvivingOrigin.get(owner, String(v.origin_id))) {
+            ids.push(String(v.origin_id))
+          }
+          return ids
+        }))]
+        const srcRefSet = [...new Set(sourceRefs)]
+        const sph = srcRefSet.map(() => '?').join(',')
+        const idClause = directLoopIds.length > 0
+          ? `matter_id IN (${directLoopIds.map(() => '?').join(',')}) OR legacy_id IN (${directLoopIds.map(() => '?').join(',')}) OR `
+          : ''
+        const victimMatters = this.db.prepare(`
+          SELECT matter_id FROM matters
+          WHERE owner = ? AND (
+            ${idClause}
+            EXISTS(SELECT 1 FROM json_each(evidence_json) WHERE json_extract(value, '$.ref') IN (${sph}))
+          )
+        `).all(owner, ...directLoopIds, ...directLoopIds, ...srcRefSet) as Array<{ matter_id: string }>
+        for (const vm of victimMatters) {
+          const mId = String(vm.matter_id)
+          if (this.hasTable('matter_timers')) {
+            this.db.prepare('DELETE FROM matter_timers WHERE owner = ? AND matter_id = ?').run(owner, mId)
+          }
+          if (this.hasTable('matter_fts')) {
+            this.db.prepare('DELETE FROM matter_fts WHERE owner = ? AND matter_id = ?').run(owner, mId)
+          }
+          this.db.prepare('DELETE FROM matters WHERE owner = ? AND matter_id = ?').run(owner, mId)
+        }
+      }
+      return erased
+    })
   }
 
   markCandidateDoneByEntity(owner: string, entityKey: string, at: number): number {
-    const res = this.db.prepare(`
-      UPDATE open_loops SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', 'done')
-      WHERE owner = ? AND entity_key IN (?, ?) AND kind IN ('candidate', 'ambient_triage') AND state IN ('pending_me', 'waiting_other', 'snoozed')
-    `).run(at, at, owner, entityKey, alternateInternalRef(entityKey))
-    return Number(res.changes ?? 0)
+    const alt = alternateInternalRef(entityKey)
+    return this.withTx(() => {
+      const openRows = this.db.prepare(`
+        SELECT loop_id, origin_id FROM open_loops
+        WHERE owner = ? AND entity_key IN (?, ?) AND kind IN ('candidate', 'ambient_triage') AND state IN ('pending_me', 'waiting_other', 'snoozed')
+      `).all(owner, entityKey, alt) as Array<{ loop_id: string; origin_id?: string | null }>
+      const activeMatterIds = this.findActiveUnifiedMatterIds(owner, [
+        entityKey, alt, ...openRows.flatMap(r => [r.loop_id, r.origin_id].filter((x): x is string => Boolean(x))),
+      ])
+      // Blocker #4 fix: Require at most 1 matching open_loop AND at most 1 matching unified matter (and total >= 1)!
+      if (openRows.length > 1 || activeMatterIds.length > 1) return 0
+      if (openRows.length === 0 && activeMatterIds.length === 0) return 0
+
+      let changed = 0
+      if (openRows.length === 1) {
+        const res = this.db.prepare(`
+          UPDATE open_loops SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', 'done')
+          WHERE owner = ? AND loop_id = ? AND state IN ('pending_me', 'waiting_other', 'snoozed')
+        `).run(at, at, owner, String(openRows[0]!.loop_id))
+        changed = Number(res.changes ?? 0)
+      }
+      if (activeMatterIds.length === 1) {
+        new UnifiedMatterLedger(this.db, { nowMs: () => at }).resolveMatter({
+          owner, matterId: activeMatterIds[0]!, reason: 'completed', nowMs: at,
+        })
+        if (changed === 0) changed = 1
+      }
+      return changed
+    })
   }
 
   markDeferredCandidatesDone(owner: string, streamOrConvKey: string, nowMs = Date.now()): number {
-    const res = this.db
-      .prepare(`
+    return this.withTx(() => {
+      const victims = this.db.prepare(`
+        SELECT loop_id, origin_id FROM open_loops
+        WHERE owner = ?
+          AND (stream = ? OR entity_key = ? OR conversation_key = ?)
+          AND (kind = 'deferred_card' OR json_extract(metadata_json, '$.template') = 'deferred_agency')
+          AND state IN ('pending_me', 'waiting_other', 'snoozed')
+      `).all(owner, streamOrConvKey, `conv:${streamOrConvKey}`, streamOrConvKey) as Array<{ loop_id: string; origin_id?: string | null }>
+      const res = this.db.prepare(`
         UPDATE open_loops
         SET state = 'done',
             unified_state = 'done',
@@ -82,17 +246,39 @@ export class UnifiedLoopLedger extends LoopRecords {
           AND (stream = ? OR entity_key = ? OR conversation_key = ?)
           AND (kind = 'deferred_card' OR json_extract(metadata_json, '$.template') = 'deferred_agency')
           AND state IN ('pending_me', 'waiting_other', 'snoozed')
-      `)
-      .run(nowMs, nowMs, owner, streamOrConvKey, `conv:${streamOrConvKey}`, streamOrConvKey)
-    return Number(res.changes ?? 0)
+      `).run(nowMs, nowMs, owner, streamOrConvKey, `conv:${streamOrConvKey}`, streamOrConvKey)
+      if (victims.length && this.hasTable('matters')) {
+        const ledger = new UnifiedMatterLedger(this.db, { nowMs: () => nowMs })
+        for (const v of victims) {
+          const m = ledger.getMatter(owner, String(v.origin_id ?? v.loop_id)) ?? ledger.getMatter(owner, String(v.loop_id))
+          if (m && m.status !== 'resolved' && m.status !== 'cancelled' && m.status !== 'ignored') {
+            ledger.resolveMatter({ owner, matterId: m.matterId, reason: 'completed', nowMs })
+          }
+        }
+      }
+      return Number(res.changes ?? 0)
+    })
   }
 
   setCandidateFeedback(owner: string, id: string, nextState: 'promoted' | 'dismissed' | 'muted', nextTier: Exclude<FunnelTier, 'L0'>, at: number): void {
     const sqlState = nextState === 'promoted' ? 'pending_me' : 'ignored'
-    this.db.prepare(`
-      UPDATE open_loops SET state = ?, unified_state = ?, tier = ?, closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', ?)
-      WHERE owner = ? AND loop_id = ?
-    `).run(sqlState, nextState === 'promoted' ? 'detected' : 'ignored', nextTier, sqlState === 'ignored' ? at : null, at, nextState, owner, id)
+    this.withTx(() => {
+      const row = this.db.prepare('SELECT loop_id, origin_id, entity_key FROM open_loops WHERE owner = ? AND loop_id = ?')
+        .get(owner, id) as { loop_id: string; origin_id?: string | null; entity_key?: string | null } | undefined
+      this.db.prepare(`
+        UPDATE open_loops SET state = ?, unified_state = ?, tier = ?, closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', ?)
+        WHERE owner = ? AND loop_id = ?
+      `).run(sqlState, nextState === 'promoted' ? 'detected' : 'ignored', nextTier, sqlState === 'ignored' ? at : null, at, nextState, owner, id)
+      // Major #13 (M5): Dismissing/muting a legacy candidate also ignores its authoritative unified matter & cancels timers.
+      if (sqlState === 'ignored') {
+        this.cascadeResolveUnifiedMatters(
+          owner,
+          [id, ...(row?.origin_id ? [String(row.origin_id)] : [])],
+          at,
+          { status: 'ignored', reason: 'owner_dismissed' },
+        )
+      }
+    })
   }
 
   candidateRecord(owner: string, id: string): UnifiedLoopRecord | null {
@@ -126,20 +312,59 @@ export class UnifiedLoopLedger extends LoopRecords {
 
   updateDeferredCardStatus(owner: string, keyOrStream: string, status: DeferredAgencyCardStatus, nowMs = Date.now()): number {
     const sqlState = status === 'open' ? 'pending_me' : status === 'approved' ? 'done' : 'ignored'
-    const res = this.db.prepare(`
-      UPDATE open_loops SET state = ?, unified_state = ?, closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.deferredStatus', ?)
-      WHERE owner = ? AND kind = 'deferred_card' AND state = 'pending_me'
-        AND (conversation_key = ? OR json_extract(metadata_json, '$.conversationId') = ? OR stream = ? OR loop_id = ? OR origin_id = ?)
-    `).run(sqlState, sqlState, sqlState === 'pending_me' ? null : nowMs, nowMs, status, owner, keyOrStream, keyOrStream, keyOrStream, keyOrStream, keyOrStream)
-    return Number(res.changes ?? 0)
+    return this.withTx(() => {
+      const victims = sqlState === 'pending_me'
+        ? []
+        : (this.db.prepare(`
+            SELECT loop_id, origin_id FROM open_loops
+            WHERE owner = ? AND kind = 'deferred_card' AND state = 'pending_me'
+              AND (conversation_key = ? OR json_extract(metadata_json, '$.conversationId') = ? OR stream = ? OR loop_id = ? OR origin_id = ?)
+          `).all(owner, keyOrStream, keyOrStream, keyOrStream, keyOrStream, keyOrStream) as Array<{ loop_id: string; origin_id?: string | null }>)
+      const res = this.db.prepare(`
+        UPDATE open_loops SET state = ?, unified_state = ?, closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.deferredStatus', ?)
+        WHERE owner = ? AND kind = 'deferred_card' AND state = 'pending_me'
+          AND (conversation_key = ? OR json_extract(metadata_json, '$.conversationId') = ? OR stream = ? OR loop_id = ? OR origin_id = ?)
+      `).run(sqlState, sqlState, sqlState === 'pending_me' ? null : nowMs, nowMs, status, owner, keyOrStream, keyOrStream, keyOrStream, keyOrStream, keyOrStream)
+      if (victims.length && this.hasTable('matters')) {
+        const ledger = new UnifiedMatterLedger(this.db, { nowMs: () => nowMs })
+        for (const v of victims) {
+          const m = ledger.getMatter(owner, String(v.origin_id ?? v.loop_id)) ?? ledger.getMatter(owner, String(v.loop_id))
+          if (m && m.status !== 'resolved' && m.status !== 'cancelled' && m.status !== 'ignored') {
+            ledger.resolveMatter({
+              owner, matterId: m.matterId,
+              status: sqlState === 'done' ? 'resolved' : 'ignored',
+              reason: sqlState === 'done' ? 'completed' : 'owner_dismissed',
+              nowMs,
+            })
+          }
+        }
+      }
+      return Number(res.changes ?? 0)
+    })
   }
 
   expireStaleDeferredCards(nowMs = Date.now()): number {
-    const res = this.db.prepare(`
-      UPDATE open_loops SET state = 'ignored', unified_state = 'ignored', closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.deferredStatus', 'expired')
-      WHERE kind = 'deferred_card' AND state = 'pending_me' AND sla_due_at IS NOT NULL AND sla_due_at <= ?
-    `).run(nowMs, nowMs, nowMs)
-    return Number(res.changes ?? 0)
+    return this.withTx(() => {
+      const victims = this.db.prepare(`
+        SELECT owner, loop_id, origin_id FROM open_loops
+        WHERE kind = 'deferred_card' AND state = 'pending_me' AND sla_due_at IS NOT NULL AND sla_due_at <= ?
+      `).all(nowMs) as Array<{ owner: string; loop_id: string; origin_id?: string | null }>
+      const res = this.db.prepare(`
+        UPDATE open_loops SET state = 'ignored', unified_state = 'ignored', closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.deferredStatus', 'expired')
+        WHERE kind = 'deferred_card' AND state = 'pending_me' AND sla_due_at IS NOT NULL AND sla_due_at <= ?
+      `).run(nowMs, nowMs, nowMs)
+      if (victims.length && this.hasTable('matters')) {
+        const ledger = new UnifiedMatterLedger(this.db, { nowMs: () => nowMs })
+        for (const v of victims) {
+          const vOwner = String(v.owner)
+          const m = ledger.getMatter(vOwner, String(v.origin_id ?? v.loop_id)) ?? ledger.getMatter(vOwner, String(v.loop_id))
+          if (m && m.status !== 'resolved' && m.status !== 'cancelled' && m.status !== 'ignored') {
+            ledger.resolveMatter({ owner: vOwner, matterId: m.matterId, status: 'ignored', reason: 'owner_dismissed', nowMs })
+          }
+        }
+      }
+      return Number(res.changes ?? 0)
+    })
   }
 
   activeDeferredCard(owner: string, keyOrStream: string): UnifiedLoopRecord | null {

@@ -40,7 +40,6 @@ export function undoStatusOf(
   const duration = Number.isSafeInteger(windowMs) ? Math.max(windowMs, AUTO_UNDO_WINDOW_MS) : AUTO_UNDO_WINDOW_MS
   const open = intent.state === 'draft' && intent.autonomy === 'auto_undo'
   let visibleMs = 0
-  let counting = false
   if (intent.sourceAuto) {
     const pulse = db.prepare(`
       SELECT last_ms, visible_ms FROM session_undo_visibility
@@ -49,17 +48,15 @@ export function undoStatusOf(
     if (pulse) {
       visibleMs = Number(pulse.visible_ms)
     }
-    // 可见时长仅供回看。关掉窗口、重启或重复上报都不能移动发送时刻。
-    if (!open) return { phase: 'closed', remainingMs: 0, visibleMs }
-    const remainingMs = Math.max(0, intent.createdAt + duration - now)
-    return remainingMs === 0 ? { phase: 'elapsed', remainingMs: 0, visibleMs }
-      : { phase: 'counting', remainingMs, visibleMs }
   } else if (intent.visibleAt != null) {
     const end = open ? now : intent.submittedAt ?? intent.resolvedAt ?? intent.updatedAt
     visibleMs = Math.max(0, end - Math.max(intent.createdAt, intent.visibleAt))
-    counting = true
   }
+  // Plan-to-Nine §8: Retire visibility-gated undo timing. ALL `auto_undo` drafts count down
+  // strictly from wall-clock `createdAt + duration` (fires once at 60s even when screen is locked).
   if (!open) return { phase: 'closed', remainingMs: 0, visibleMs }
-  if (visibleMs >= duration) return { phase: 'elapsed', remainingMs: 0, visibleMs }
-  return { phase: counting ? 'counting' : 'waiting', remainingMs: duration - visibleMs, visibleMs }
+  const remainingMs = Math.max(0, intent.createdAt + duration - now)
+  return remainingMs === 0
+    ? { phase: 'elapsed', remainingMs: 0, visibleMs }
+    : { phase: 'counting', remainingMs, visibleMs }
 }

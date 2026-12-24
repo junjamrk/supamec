@@ -228,6 +228,10 @@ export interface OutboundIntentRecord {
   actionIntent?: ActionIntent
   domainIntent?: DomainActionIntent
   appliedRules?: AppliedRuleSnapshot[]
+  matterId?: string
+  drafterContextId?: string
+  scopedFacts?: readonly import('../contracts/plan-to-nine.ts').ScopedAutoAuthorityFact[]
+  reviewEvidence?: readonly import('../contracts/plan-to-nine.ts').DecisionEvidenceItem[]
 }
 
 export interface SaveDraftIntentInput {
@@ -271,6 +275,10 @@ export interface SaveDraftIntentInput {
   actionIntent?: ActionIntent
   domainIntent?: DomainActionIntent
   appliedRules?: readonly AppliedRuleSnapshot[]
+  matterId?: string
+  drafterContextId?: string
+  scopedFacts?: readonly import('../contracts/plan-to-nine.ts').ScopedAutoAuthorityFact[]
+  reviewEvidence?: readonly import('../contracts/plan-to-nine.ts').DecisionEvidenceItem[]
 }
 
 export interface IntentFilter {

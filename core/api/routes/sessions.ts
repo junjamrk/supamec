@@ -15,6 +15,8 @@ import { hasHelperBinding } from '../../harness/helper-spec.ts'
 import { dispatchTree } from '../../sessions/dispatch.ts'
 import { SessionPreferences } from '../../sessions/state.ts'
 import { sessionMessages } from '../../sessions/streams.ts'
+import { ShadowAutonomyCalibrator } from '../../policy/shadow-calibration.ts'
+import { respond } from '../context.ts'
 
 export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
   const { auth, owner, path, req, res, deps, url, nowMs } = ctx
@@ -34,6 +36,30 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
   if (id && path[4] === 'knowledge') return handleBrain(ctx)
   if (id && path[4] === 'deliveries') return handleSessionDeliveries(ctx, id)
   if (id && (path[4] === 'surface' || path[4] === 'actions')) return handleSessionActions(ctx, id)
+  if (id && req.method === 'POST' && path.length === 6 && path[4] === 'calibration' && path[5] === 'accept') {
+    let rawBody: unknown
+    try {
+      rawBody = await readJson(req)
+    } catch {
+      throw new ApiError(400, 'Invalid JSON body')
+    }
+    const rawCalId =
+      rawBody && typeof rawBody === 'object' && 'calibrationId' in rawBody && typeof rawBody.calibrationId === 'string'
+        ? rawBody.calibrationId.trim()
+        : ''
+    const calibrationId = rawCalId.startsWith('shadow-promote/') ? rawCalId.slice('shadow-promote/'.length) : rawCalId
+    if (!calibrationId) throw new ApiError(400, 'calibrationId is required')
+    const entryBefore = (await sessionDirectory(deps, owner)).get(id)
+    const accepted = new ShadowAutonomyCalibrator(deps.store.rawDb).acceptUpgradeSuggestion(owner, id, nowMs, {
+      calibrationId,
+      expectedCurrentLevel: entryBefore?.record.level ?? null,
+    })
+    if (!accepted) throw new ApiError(409, 'No valid open autonomy upgrade suggestion matching current session level')
+    const recheck = await deps.outboundGate?.recheckAutoUndo(owner)
+    const session = (await sessionDirectory(deps, owner)).get(id)?.record
+    respond(res, 200, { calibration: accepted, ...(session ? { session } : {}), ...(recheck ? { recheck } : {}) })
+    return true
+  }
   if (id && req.method === 'POST' && path.length === 5 && path[4] === 'dispatch') {
     const parsed = dispatchSession.spec.body.safeParse(await readJson(req))
     if (!parsed.success) throw new ApiError(400, 'Invalid session dispatch')
@@ -101,6 +127,9 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
     throw new ApiError(400, 'This session is always pinned')
   }
   new SessionPreferences(deps.store.rawDb).apply(record, patch.data, nowMs)
+  if (patch.data.level !== undefined) {
+    new ShadowAutonomyCalibrator(deps.store.rawDb).invalidateOpenSuggestions(owner, id)
+  }
   // The change is saved. Pending automatic sends it no longer allows turn into ask now, not at the next sweep.
   const recheck = await deps.outboundGate?.recheckAutoUndo(owner)
   const session =(await sessionDirectory(deps, owner)).get(id)?.record

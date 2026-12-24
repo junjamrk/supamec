@@ -248,6 +248,28 @@ export function buildAndSaveDraftFlow(
       ...(input.claimRevisions !== undefined ? { claimRevisions: input.claimRevisions } : {}),
       ...(parsedActionIntent !== undefined ? { actionIntent: parsedActionIntent } : {}),
       ...(parsedDomainIntent !== undefined ? { domainIntent: parsedDomainIntent } : {}),
+      ...(input.matterId !== undefined ? { matterId: input.matterId } : {}),
+      ...(input.drafterContextId !== undefined ? { drafterContextId: input.drafterContextId } : {}),
+      ...(input.scopedFacts !== undefined ? { scopedFacts: input.scopedFacts } : {}),
+      ...(() => {
+        const evidence = [
+          ...(input.inboundText
+            ? [{
+                itemId: input.inboundMessageId ?? sourceAuto?.inboundMessageId ?? input.sourceRef,
+                sourceRef: target,
+                text: input.inboundText,
+                trusted: !input.untrustedInput,
+              }]
+            : []),
+          ...(input.inboundContext ?? []).map(m => ({
+            itemId: m.id,
+            sourceRef: target,
+            text: m.text,
+            trusted: !input.untrustedInput,
+          })),
+        ]
+        return evidence.length > 0 ? { reviewEvidence: evidence } : {}
+      })(),
     },
     at,
   )

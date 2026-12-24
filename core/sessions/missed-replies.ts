@@ -7,6 +7,7 @@ import { evaluateAntiPingPong } from '../proactivity/anti-pingpong.ts'
 import type { Store } from '../storage/store.ts'
 import { suggestionsPaused } from './cards.ts'
 import type { SessionRecord } from './model.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 
 type Receipt = {
   store: Store; owner: string; source: string; member: Ref; version: string; row: Change; at: number
@@ -69,7 +70,62 @@ export function missedReplySuggestion(
 ): AutomationResult[] {
   const { store, sourceService, policyGate } = deps
   const { id, kind, owner, muted } = record
-  if (!sourceService || !policyGate || (kind !== 'person' && kind !== 'group') || muted || suggestionsPaused(store, owner, id, now)) return []
+  if ((kind !== 'person' && kind !== 'group') || muted) return []
+
+  const results: AutomationResult[] = []
+
+  // E4: Surface 1-click "Promote +1 level" suggestions from sustained shadow-draft agreement
+  // and recent automatic demotion notices.
+  try {
+    const hasCalTable = Boolean(
+      store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_autonomy_calibrations'").get(),
+    )
+    if (hasCalTable) {
+      const calibrator = new ShadowAutonomyCalibrator(store.rawDb)
+      for (const sug of calibrator.listOpenSuggestions(owner, id)) {
+        const pct = Math.round((sug.shadowMatchRate ?? 1) * 100)
+        // Blocker #9 fix: Surface `sug.calibrationId` on the suggestion record (and in `id`)
+        // so 1-click upgrade round-trips cleanly into `POST /api/sessions/:id/calibration/accept`!
+        const calId = sug.calibrationId ?? `${id}:${sug.recommendedLevel}`
+        results.push({
+          kind: 'suggestion',
+          id: `shadow-promote/${calId}`,
+          ...(sug.calibrationId ? { calibrationId: sug.calibrationId } : {}),
+          sessionId: id,
+          routineId: 'shadow-calibration',
+          agentSpecId: '',
+          at: sug.evaluatedAtMs,
+          title: `建议调高主动程度至 ${sug.recommendedLevel}`,
+          text: `最近 ${sug.comparedSampleCount} 条影子草稿与你的实际回复匹配率达 ${pct}%，可一键从 ${sug.currentLevel} 提升至 ${sug.recommendedLevel}。`,
+          session: true,
+          briefing: false,
+          lines: [],
+        } as AutomationResult & { calibrationId?: string })
+      }
+      for (const recent of calibrator.listRecentCalibrations(owner, id, 3)) {
+        if (recent.kind !== 'applied_automatic_downgrade' || now - recent.evaluatedAtMs > 7 * 86_400_000) continue
+        results.push({
+          kind: 'result',
+          id: `shadow-demote/${id}/${recent.evaluatedAtMs}`,
+          sessionId: id,
+          routineId: 'shadow-calibration',
+          agentSpecId: '',
+          at: recent.evaluatedAtMs,
+          title: `已自动降级至 ${recent.recommendedLevel}`,
+          text: recent.trigger === 'owner_undo'
+            ? `由于你撤回了自动发送草稿，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`
+            : `由于你大幅改写了草稿，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`,
+          session: true,
+          briefing: false,
+          lines: [],
+        })
+      }
+    }
+  } catch {
+    // Ignore calibration read issues
+  }
+
+  if (!sourceService || !policyGate || suggestionsPaused(store, owner, id, now)) return results
   const counts = store.rawDb.prepare(`SELECT source,member,version,COUNT(*) AS n,MAX(at) AS last
     FROM session_missed_replies m WHERE owner=? AND session_id=?
     AND NOT EXISTS (SELECT 1 FROM message_withdrawals WHERE target IN (m.event,m.reply))
@@ -81,13 +137,14 @@ export function missedReplySuggestion(
     count += Number(row.n)
     at = Math.max(at, Number(row.last))
   }
-  if (count < minReplies) return []
+  if (count < minReplies) return results
   const policy = policyGate.resolveAutonomy(owner, kind === 'person' ? 'reply_1to1' : 'group_post',
     kind === 'person' ? 'known_1to1' : 'group', { sessionLevel: record.level })
-  if (policy.level === 'observe' || policy.level === 'silent_auto' || policy.cappedBy.length) return []
-  return [{
+  if (policy.level === 'observe' || policy.level === 'silent_auto' || policy.cappedBy.length) return results
+  results.push({
     kind: 'suggestion', id: 'missed-replies/' + id, sessionId: id, routineId: 'reading', agentSpecId: '',
     at, title: '主动程度建议', text: `这个会话里有 ${count} 次分身没有准备草稿，你随后自己回复了。可以考虑调高这个会话的主动程度。`,
     session: true, briefing: false, lines: [],
-  }]
+  })
+  return results
 }

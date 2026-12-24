@@ -15,14 +15,81 @@ function progress(store: Store, owner: string, id: string) {
   const root = store.rawDb.prepare(`SELECT c.scope,c.version,c.root FROM chat_signals c
     JOIN reading_items i ON i.scope=c.scope AND i.version=c.version AND i.event=c.root
     WHERE i.owner=? AND i.rules IS NULL AND c.item=? AND c.anchor=c.root`).get(owner, id)
-  if (!root) return
-  const scope = String(root.scope), version = String(root.version)
-  const lane = store.context.services.readingLane?.(owner, scope, version)
-  if (!lane) return
-  const signals = store.chats.signals(scope, version, id)
-  const resolution = signals.findLast(s => s.signal.kind === 'resolution')
-  if (!resolution || !store.archive.forAccount(resolution.signal.anchor, lane.scope)) return
-  return { scope, version, event: resolution.signal.anchor, signals }
+  if (root) {
+    const scope = String(root.scope), version = String(root.version)
+    const lane = store.context.services.readingLane?.(owner, scope, version)
+    if (lane) {
+      const signals = store.chats.signals(scope, version, id)
+      const resolution = signals.findLast(s => s.signal.kind === 'resolution')
+      if (resolution && store.archive.forAccount(resolution.signal.anchor, lane.scope)) {
+        return { scope, version, event: resolution.signal.anchor, signals }
+      }
+    }
+  }
+  // Major #13 fix: Also recognize completed authoritative unified `matters` prerequisites!
+  if (store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()) {
+    const matter = store.rawDb.prepare(`
+      SELECT matter_id, status, updated_at_ms, resolved_at_ms
+      FROM matters
+      WHERE owner = ? AND (matter_id = ? OR legacy_id = ?) AND status IN ('resolved', 'cancelled')
+      LIMIT 1
+    `).get(owner, id, id) as { matter_id: string; status: string; updated_at_ms: number; resolved_at_ms: number | null } | undefined
+    if (matter) {
+      return {
+        matterId: String(matter.matter_id),
+        phase: 'done',
+        resolvedAtMs: Number(matter.resolved_at_ms ?? matter.updated_at_ms),
+      }
+    }
+  }
+  return undefined
+}
+
+function matterBarriers(store: Store, owner: string, item: string): string[] {
+  const parents = new Set<string>(new TaskLines(store.rawDb, owner).barriers(item))
+  if (store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_relations'").get()) {
+    const rows = store.rawDb.prepare(`
+      SELECT r.from_matter_id FROM matter_relations r
+      WHERE r.owner = ? AND r.to_matter_id = ? AND r.kind = 'wait'
+        AND r.origin <> 'removed' AND r.enforced_on_outbound = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM task_lines tl
+          WHERE tl.owner = r.owner AND tl.predecessor = r.from_matter_id
+            AND tl.successor = r.to_matter_id AND tl.kind = r.kind AND tl.origin = 'removed'
+        )
+      ORDER BY r.from_matter_id
+    `).all(owner, item) as Array<{ from_matter_id: string }>
+    for (const r of rows) parents.add(String(r.from_matter_id))
+  }
+  return [...parents].sort()
+}
+
+function hasActiveMatterConflict(store: Store, owner: string, item: string): boolean {
+  if (!store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_relations'").get()) {
+    return false
+  }
+  const hasMatters = Boolean(store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get())
+  const rows = store.rawDb.prepare(`
+    SELECT r.from_matter_id, r.to_matter_id FROM matter_relations r
+    WHERE r.owner = ? AND r.kind = 'conflict' AND r.origin <> 'removed' AND r.enforced_on_outbound = 1
+      AND (r.from_matter_id = ? OR r.to_matter_id = ?)
+      AND NOT EXISTS (
+        SELECT 1 FROM task_lines tl
+        WHERE tl.owner = r.owner AND tl.predecessor = r.from_matter_id
+          AND tl.successor = r.to_matter_id AND tl.kind = r.kind AND tl.origin = 'removed'
+      )
+  `).all(owner, item, item) as Array<{ from_matter_id: string; to_matter_id: string }>
+  for (const r of rows) {
+    const other = String(r.from_matter_id) === item ? String(r.to_matter_id) : String(r.from_matter_id)
+    if (!hasMatters) return true
+    const m = store.rawDb.prepare(
+      'SELECT status FROM matters WHERE owner = ? AND (matter_id = ? OR legacy_id = ?) LIMIT 1',
+    ).get(owner, other, other) as { status?: string } | undefined
+    if (!m || (m.status !== 'resolved' && m.status !== 'cancelled' && m.status !== 'ignored')) {
+      return true
+    }
+  }
+  return false
 }
 
 function proof(store: Store, owner: string, parents: string[]) {
@@ -31,12 +98,14 @@ function proof(store: Store, owner: string, parents: string[]) {
 }
 
 export function taskCurrent(store: Store, owner: string, ticket: Pick<TaskTicket, 'item' | 'proof'>) {
-  const parents = new TaskLines(store.rawDb, owner).barriers(ticket.item)
+  if (hasActiveMatterConflict(store, owner, ticket.item)) return false
+  const parents = matterBarriers(store, owner, ticket.item)
   return proof(store, owner, parents) === ticket.proof
 }
 
 export async function taskPermit<T extends Pick<TaskTicket, 'item' | 'completion'>>(store: Store, owner: string, task: T, now: number) {
-  const parents = new TaskLines(store.rawDb, owner).barriers(task.item)
+  if (hasActiveMatterConflict(store, owner, task.item)) return
+  const parents = matterBarriers(store, owner, task.item)
   const ticket = { ...task, proof: proof(store, owner, parents) }
   const completed = new Set<string>()
   const current = () => taskCurrent(store, owner, ticket)
@@ -101,10 +170,11 @@ export function resumeTasks(store: Store, owner: string) {
   const holds = store.rawDb.prepare(`SELECT r.scope,r.version,r.event,c.item FROM reading_items r
     JOIN chat_signals c ON c.scope=r.scope AND c.version=r.version AND c.anchor=r.event
     WHERE r.owner=? AND r.deep_wait='prerequisite' AND r.rules IS NULL AND r.deep_at IS NULL AND r.resolved_at IS NULL`).all(owner)
-  const links = new TaskLines(store.rawDb, owner)
   let changed = false
   for (const row of holds) {
-    const ready = links.barriers(String(row.item)).every(id => {
+    const itemId = String(row.item)
+    if (hasActiveMatterConflict(store, owner, itemId)) continue
+    const ready = matterBarriers(store, owner, itemId).every(id => {
       const verified = progress(store, owner, id)
       return !!verified && (!('phase' in verified) || verified.phase === 'done')
     })

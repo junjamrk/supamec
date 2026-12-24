@@ -1,3 +1,6 @@
+import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
+import { verifyEvidenceQuotes } from './decision.ts'
 import { taskPermit, taskTrigger } from './task-gate.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { parseGroundedDeadline, type ChatLine, type ChatScope } from '../derive/chat-intake.ts'
@@ -11,14 +14,37 @@ import { validHeading } from './window.ts'
 export async function readDetail(
   store: Store, work: ReadingWork, scope: ChatScope, job: WorkBatch, line: ChatLine,
   models: ReadingModels, context: ReadingContext, recheck: () => Promise<boolean>, now: () => number,
-  background: (entry: WorkItem) => Promise<{ twin: TwinContext; claimRevisions: Record<string, string>; untrusted: boolean; current: () => boolean }>,
+  background: (entry: WorkItem) => Promise<{
+    twin: TwinContext
+    claimRevisions: Record<string, string>
+    scopedFacts?: readonly ScopedAutoAuthorityFact[]
+    untrusted: boolean
+    current: () => boolean
+  }>,
 ) {
   const entry = work.get(job, line.id)
   if (!entry?.judgment) return work.wait(job, 'permission')
   const author = store.archive.forAccount(line.id, scope)
   const speak = job.lane === 'live' && !line.own && author?.authorKind === 'human' &&
     entry.direct === 1 && entry.judgment.should_speak && !scope.observeOnly
-  const draft = speak && (!scope.session || new SessionPreferences(store.rawDb).list(scope.owner).get(scope.session)?.level !== 'observe')
+  const sessionLevel = scope.session
+    ? new SessionPreferences(store.rawDb).list(scope.owner).get(scope.session)?.level ?? null
+    : null
+  // Major #14 fix: Sample `observe` turns BEFORE deciding whether to draft so E4 shadow
+  // calibration can record budget-guarded shadow drafts without ever creating outbound intents!
+  const shadowObserveSample = Boolean(
+    speak
+    && sessionLevel === 'observe'
+    && scope.session
+    && new ShadowAutonomyCalibrator(store.rawDb).shouldSample({
+      owner: scope.owner,
+      sessionId: scope.session,
+      inboundEventId: line.id,
+      level: 'observe',
+      nowMs: now(),
+    }),
+  )
+  const draft = speak && (sessionLevel !== 'observe' || shadowObserveSample)
   const task = store.chats.atAnchor(job.scope, job.version, line.id)
   if (job.lane === 'history' && (!task || task.signal.kind === 'resolution' ||
     store.chats.signals(job.scope, job.version, task.signal.item).some(row => row.signal.kind === 'resolution'))) {
@@ -40,7 +66,11 @@ export async function readDetail(
   if (!await recheck() || !stillAllowed()) return work.wait(job, reason())
   const { summary, quote, dueAt, replyText } = result.answers
   const at = now()
-  if (!line.text.includes(quote) || (!draft && replyText) || !validHeading(store, line.id, summary, at)) {
+  const quoteValid = verifyEvidenceQuotes(
+    [{ itemId: line.id, sourceRef: line.id, text: line.text, trusted: !(material?.untrusted) }],
+    [{ itemId: line.id, quote }],
+  ).valid
+  if (!quoteValid || (!draft && replyText) || !validHeading(store, line.id, summary, at)) {
     return work.wait(job, 'invalid_response')
   }
   store.transaction(() => {
@@ -64,7 +94,10 @@ export async function readDetail(
       owner: scope.owner, connector: scope.connector, member: scope.sessionOwner, stream: scope.stream,
       version: job.version, event: trigger.id, rev: trigger.rev, receivedAt: entry.received, replyText, task: ticket,
       replyRisk: result.answers.replyRisk,
-      claimRevisions: material.claimRevisions, untrusted: material.untrusted, stillAllowed, model: result.usage.model, needsOwner: entry.judgment.needs_owner,
+      claimRevisions: material.claimRevisions,
+      scopedFacts: material.scopedFacts,
+      ...(shadowObserveSample ? { shadowOnly: true } : {}),
+      untrusted: material.untrusted, stillAllowed, model: result.usage.model, needsOwner: entry.judgment.needs_owner,
     })
     if (permit && !permit.current()) return work.wait(job, 'prerequisite')
     if (published) store.rawDb.prepare('UPDATE reading_items SET notified_at=?,draft=? WHERE scope=? AND version=? AND event=? AND rules IS NULL')

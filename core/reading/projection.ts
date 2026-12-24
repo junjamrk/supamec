@@ -3,6 +3,7 @@ import type { Store } from '../storage/store.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
 import type { ChatLine } from '../derive/chat-intake-types.ts'
 import type { Candidates, ReadingWork, WorkBatch } from './work.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 
 import { artifactEvidence, readingEvidence } from './artifacts.ts'
 
@@ -26,13 +27,20 @@ export async function projectReading(
   const heading = findings.find(row => row.kind !== 'link')?.summary
   const targets = new Map<Ref, GrantedEvidence>()
   const candidate = entry.candidates[same_matter === 'A' ? 0 : same_matter === 'B' ? 1 : -1]
-  if (candidate && !entry.linked_at) {
+  // Major #12 fix: Non-chat `matter:` candidates accepted by `same_matter` are projected by
+  // canonical matter/clue frame ID instead of being dropped when no chat readingLane exists!
+  const acceptedNonChatMatterId =
+    candidate && !entry.linked_at && candidate.scope.startsWith('matter:')
+      ? (candidate.item ?? candidate.scope.slice('matter:'.length))
+      : undefined
+  if (candidate && !entry.linked_at && !acceptedNonChatMatterId) {
     const target = await authorize(candidate)
     if (target) targets.set(target.eventId, target)
   }
   for (const finding of findings) {
     if (finding.kind !== 'link' || !finding.target) continue
     const ref = entry.candidates.find(ref => ref.event === finding.target)
+    if (ref?.scope.startsWith('matter:')) continue
     const target = await authorize(ref ?? { scope: job.scope, version: job.version, event: String(finding.target) as Ref })
     if (target) targets.set(target.eventId, target)
   }
@@ -48,6 +56,23 @@ export async function projectReading(
     msgTs: Date.parse(line.at), isSelf: line.own, artifact: artifactEvidence(lane, row),
   }
   store.transaction(() => {
+    if (acceptedNonChatMatterId && candidate) {
+      const ledger = new UnifiedMatterLedger(store.rawDb, { nowMs: () => at })
+      const targetMatter = ledger.getMatter(s.owner, acceptedNonChatMatterId)
+      if (targetMatter) {
+        const frameId = targetMatter.clueFrameId ?? `clue:${targetMatter.matterId}`
+        if (!targetMatter.clueFrameId) {
+          ledger.assignClueFrame({ owner: s.owner, matterId: targetMatter.matterId, clueFrameId: frameId, actor: 'agent', nowMs: at })
+        }
+        const chatItemId = store.chats.atAnchor(job.scope, job.version, line.id)?.signal.item
+        if (chatItemId && ledger.getMatter(s.owner, chatItemId)) {
+          ledger.assignClueFrame({ owner: s.owner, matterId: chatItemId, clueFrameId: frameId, actor: 'agent', nowMs: at })
+        }
+        const quote = line.text.trim().slice(0, 240)
+        work.finding(job, { id: line.id, kind: 'link', summary: quote.slice(0, 80), quote, related: candidate.event },
+          at, entry.adoption?.kinds.includes('same_matter') ? entry.adoption.call : entry.judge_call ?? undefined)
+      }
+    }
     for (const target of targets.values()) {
       if (bridge?.applyReading({ ...input, answered: false, sameMatter: target }) === 'waiting') {
         work.wait(single, 'projection')

@@ -8,9 +8,9 @@ import {
 } from '../knowledge/evolution/causal-attribution.ts'
 import type { OutboundGate } from './gate.ts'
 import {
-  approveIntent, createDraft, getIntent, getOutboundBreaker, getOutboundSettings, getOutboundStop, listPolicyDials,
+  approveIntent, createDraft, getIntent, getOutboundBreaker, getOutboundMode, getOutboundSettings, getOutboundStop, listPolicyDials,
   markIntentVisible, previewIntent, resetPolicyDial, resolveIntent, savePolicyDial, setOutboundStop, setPolicyDial,
-  updateOutboundSettings,
+  updateOutboundMode, updateOutboundSettings,
 } from './http.contract.ts'
 import { OutboundError } from './intents.ts'
 import { DEFAULT_RISK_AUTO_BAN_WARNING } from './send-plan.ts'
@@ -211,6 +211,36 @@ export async function handleOutboundRoute(
     }
 
     if (resource === 'outbound') {
+      if (path.length === 4 && path[3] === 'mode') {
+        if (req.method === 'GET') {
+          const cfg = gate.getRuntimeMode(access.owner)
+          reply(res, getOutboundMode, {
+            ...cfg,
+            ...(cfg.allowRiskAutoSend ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
+          })
+          return true
+        }
+        if (req.method === 'POST') {
+          const body = await parseBody(req, updateOutboundMode.spec.body, 'Invalid outbound mode request')
+          const saved = gate.setRuntimeMode(access.owner, body)
+          reply(res, updateOutboundMode, {
+            ...saved,
+            ...(saved.allowRiskAutoSend ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
+          })
+          return true
+        }
+        respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+      if (path.length === 4 && path[3] === 'reviews') {
+        if (req.method !== 'GET') {
+          respond(res, 405, { error: 'Method not allowed' })
+          return true
+        }
+        const intentKey = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('intentKey') ?? undefined
+        respond(res, 200, { reviews: gate.getReviewAudits(access.owner, intentKey) })
+        return true
+      }
       if (path.length === 4 && path[3] === 'settings') {
         if (req.method === 'GET') {
           const allowRiskAutoSend = gate.getAllowRiskAutoSend(access.owner)

@@ -15,6 +15,7 @@ import { messageRefSchema, streamSchema } from '../../domain.ts'
 import type { MessageContextAPI, MessageAccess } from '../message-context.ts'
 import type { InboxEvents } from '../../notifications/events.ts'
 import type { PersonalLedger } from '../../personal/ledger.ts'
+import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import { reply, type RouteResponse } from '../contract.ts'
 import { respond } from '../context.ts'
 import {
@@ -71,7 +72,7 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
   const feed = path.length===4 && path[2]==='account' && path[3]==='feed'
   const chats = path[2] === 'account' && path[3] === 'chats'
-  const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations' || path[2]==='rules')
+  const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations' || path[2]==='rules' || path[2]==='matters')
   if (path[2]!=='briefings' && !ledgerRequest && !context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
@@ -86,6 +87,55 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     if(path.length!==3)respond(res,404,{error:'Not found'})
     else if(req.method!=='GET')respond(res,405,{error:'Method not allowed'})
     else reply(res,listBriefings,listBriefings.spec.response.parse({windows:await readBriefings?.() ?? []}))
+    return true
+  }
+  if (ledgerRequest && path[2] === 'matters') {
+    const db = ledger?.rawDb
+    if (!db) { respond(res, 503, { error: 'Matter ledger unavailable' }); return true }
+    const matters = new UnifiedMatterLedger(db, { nowMs: () => clock.now().getTime() })
+    if (path.length === 3 && req.method === 'GET') {
+      const clueFrameId = url.searchParams.get('clueFrameId') ?? undefined
+      const sessionId = url.searchParams.get('sessionId') ?? undefined
+      const items = matters.listMatters(access.owner, {
+        ...(clueFrameId ? { clueFrameId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      })
+      respond(res, 200, {
+        matters: items.map(m => ({
+          ...m,
+          readiness: matters.evaluateReadiness(access.owner, m.matterId),
+        })),
+      })
+      return true
+    }
+    if (path.length === 4 && path[3] && req.method === 'GET') {
+      const m = matters.getMatter(access.owner, path[3])
+      if (!m) { respond(res, 404, { error: 'Not found' }); return true }
+      respond(res, 200, {
+        matter: m,
+        timers: matters.listBoundTimers(access.owner, m.matterId),
+        readiness: matters.evaluateReadiness(access.owner, m.matterId),
+        relations: matters.listRelations(access.owner, { matterId: m.matterId }),
+      })
+      return true
+    }
+    if (path.length === 5 && path[3] && path[4] === 'resolve' && req.method === 'POST') {
+      if (req.headers.origin !== undefined && req.headers.origin !== 'http://' + req.headers.host) {
+        respond(res, 403, { error: 'Forbidden' })
+        return true
+      }
+      const existing = matters.getMatter(access.owner, path[3])
+      if (!existing) { respond(res, 404, { error: 'Not found' }); return true }
+      const closed = matters.resolveMatter({
+        owner: access.owner,
+        matterId: path[3],
+        reason: 'completed',
+        nowMs: clock.now().getTime(),
+      })
+      respond(res, 200, closed)
+      return true
+    }
+    respond(res, 404, { error: 'Not found' })
     return true
   }
   if (ledgerRequest && path[2]==='rules') {

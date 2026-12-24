@@ -33,6 +33,7 @@ import {
   decodeIntent,
   getAllowRiskAutoSendDb,
   getChannelDb,
+  getOutboundRuntimeConfigDb,
   hasV2SchemaDb,
   hasV3SchemaDb,
   insertDraftInTxDb,
@@ -42,6 +43,9 @@ import {
   readStopRowDb,
   registerChannelDb,
   setAllowRiskAutoSendDb,
+  setOutboundRuntimeConfigDb,
+  type OutboundRuntimeConfigRecord,
+  type UpdateOutboundRuntimeConfigInput,
 } from './intent-store-channels.ts'
 import {
   CHANNELS_AND_POLICY_TABLES_SQL,
@@ -106,6 +110,7 @@ export {
   type OutboundErrorCode,
   type OutboundErrorStatus,
   type OutboundIntentRecord,
+  type OutboundRuntimeConfigRecord,
   type OutboundState,
   type ProvenanceItem,
   type RedLineCode,
@@ -115,6 +120,7 @@ export {
   type Sensitivity,
   type StopState,
   type TargetKind,
+  type UpdateOutboundRuntimeConfigInput,
 }
 
 export class OutboundStore {
@@ -231,15 +237,28 @@ export class OutboundStore {
   }
 
   getAllowRiskAutoSend(owner: string): boolean {
-    return getAllowRiskAutoSendDb(this.db, owner)
+    const cfg = getOutboundRuntimeConfigDb(this.db, owner)
+    return cfg.allowRiskAutoSend || getAllowRiskAutoSendDb(this.db, owner)
   }
 
-  setAllowRiskAutoSend(
-    owner: string,
-    allow: boolean,
-    at: number,
-  ): { owner: string; allowRiskAutoSend: boolean; updatedAt: number } {
-    return setAllowRiskAutoSendDb(this.db, work => this.write(work), owner, allow, at)
+  setAllowRiskAutoSend(owner: string, allow: boolean, at: number): { owner: string; allowRiskAutoSend: boolean; updatedAt: number } {
+    const saved = setAllowRiskAutoSendDb(this.db, work => this.write(work), owner, allow, at)
+    // Only update an existing runtime-config row (never synthesize a live default row over observe-only).
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_runtime_config'").get()) {
+      this.write(() => {
+        this.db.prepare('UPDATE outbound_runtime_config SET allow_risk_auto_send = ?, updated_at_ms = ? WHERE owner = ?')
+          .run(allow ? 1 : 0, at, saved.owner)
+      })
+    }
+    return saved
+  }
+
+  getRuntimeMode(owner: string, defaults?: Parameters<typeof getOutboundRuntimeConfigDb>[2]): OutboundRuntimeConfigRecord {
+    return getOutboundRuntimeConfigDb(this.db, owner, defaults)
+  }
+
+  setRuntimeMode(owner: string, patch: UpdateOutboundRuntimeConfigInput, at: number, defaults?: Parameters<typeof setOutboundRuntimeConfigDb>[5]): OutboundRuntimeConfigRecord {
+    return setOutboundRuntimeConfigDb(this.db, work => this.write(work), owner, patch, at, defaults)
   }
 
   saveDraftIntent(input: SaveDraftIntentInput, at: number): OutboundIntentRecord {
@@ -454,8 +473,15 @@ export class OutboundStore {
         ...(parsed.degraded !== undefined ? { degraded: parsed.degraded } : {}),
         ...(parsed.state !== 'confirmed' && cleanError !== undefined ? { lastError: cleanError } : {}),
       }
-      return this.persistUpdate(updated)
+      const saved = this.persistUpdate(updated)
+      if (parsed.state === 'confirmed') this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
+      return saved
     })
+  }
+
+  private fireFollowUpTimer(owner: string, timerId: string | undefined, at: number): void {
+    if (!timerId || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_timers'").get()) return
+    this.db.prepare("UPDATE matter_timers SET status='fired', updated_at_ms=? WHERE owner=? AND timer_id=? AND status='scheduled' AND due_at_ms<=?").run(at, owner, timerId, at)
   }
 
   revertToDraft(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
@@ -501,15 +527,12 @@ export class OutboundStore {
         throw new OutboundError(409, 'invalid_state', `Cannot resolve intent in state ${current.state}`)
       }
       const nextState: OutboundState = resolution === 'mark_sent' ? 'confirmed' : 'denied'
-      return this.persistUpdate({
-        ...current,
-        state: nextState,
-        manualResolution: true,
-        resolution,
-        resolvedAt: timestamp,
-        updatedAt: timestamp,
-        ...(note !== undefined ? { resolutionNote: note } : {}),
+      const saved = this.persistUpdate({
+        ...current, state: nextState, manualResolution: true, resolution,
+        resolvedAt: timestamp, updatedAt: timestamp, ...(note !== undefined ? { resolutionNote: note } : {}),
       })
+      if (nextState === 'confirmed') this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
+      return saved
     })
   }
 
@@ -637,15 +660,12 @@ export class OutboundStore {
       if (current.state !== 'draft' && current.state !== 'approved') {
         throw new OutboundError(409, 'invalid_state', `Cannot reject intent in state ${current.state}`)
       }
-      return this.persistUpdate({
-        ...current,
-        state: 'denied',
-        rejectedExplicit: true,
-        expired: false,
-        resolvedAt: timestamp,
-        revertedReason: reason,
-        updatedAt: timestamp,
+      const saved = this.persistUpdate({
+        ...current, state: 'denied', rejectedExplicit: true, expired: false,
+        resolvedAt: timestamp, revertedReason: reason, updatedAt: timestamp,
       })
+      this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
+      return saved
     })
   }
 

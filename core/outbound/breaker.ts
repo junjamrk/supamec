@@ -127,6 +127,55 @@ export class AutoSendBreaker {
     )
   }
 
+  /** Constructor default thresholds, preserved when updating unrelated runtime mode fields (E6). */
+  get defaultThresholds(): {
+    readonly maxConsecutiveAutoSends: number
+    readonly maxConsecutiveFailures: number
+    readonly breakerCooldownMs: number
+  } {
+    return {
+      maxConsecutiveAutoSends: this.maxConsecutiveAutoSends,
+      maxConsecutiveFailures: this.maxConsecutiveFailures,
+      breakerCooldownMs: this.cooldownMs,
+    }
+  }
+
+  /** E6: Read persisted per-owner configurable circuit-breaker thresholds (falling back to constructor defaults). */
+  getThresholds(owner: string): {
+    readonly maxConsecutiveAutoSends: number
+    readonly maxConsecutiveFailures: number
+    readonly cooldownMs: number
+  } {
+    const normalizedOwner = requireOwner(owner)
+    const hasConfig = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_runtime_config'").get(),
+    )
+    if (!hasConfig) {
+      return {
+        maxConsecutiveAutoSends: this.maxConsecutiveAutoSends,
+        maxConsecutiveFailures: this.maxConsecutiveFailures,
+        cooldownMs: this.cooldownMs,
+      }
+    }
+    const row = this.db.prepare(`
+      SELECT max_consecutive_auto_sends, max_consecutive_failures, breaker_cooldown_ms
+      FROM outbound_runtime_config
+      WHERE owner = ?
+    `).get(normalizedOwner) as Record<string, unknown> | undefined
+    if (!row) {
+      return {
+        maxConsecutiveAutoSends: this.maxConsecutiveAutoSends,
+        maxConsecutiveFailures: this.maxConsecutiveFailures,
+        cooldownMs: this.cooldownMs,
+      }
+    }
+    return {
+      maxConsecutiveAutoSends: Math.max(1, Number(row.max_consecutive_auto_sends ?? this.maxConsecutiveAutoSends)),
+      maxConsecutiveFailures: Math.max(1, Number(row.max_consecutive_failures ?? this.maxConsecutiveFailures)),
+      cooldownMs: Math.max(1_000, Number(row.breaker_cooldown_ms ?? this.cooldownMs)),
+    }
+  }
+
   private write<T>(work: () => T): T {
     const nested = this.db.isTransaction
     this.db.exec(nested ? 'SAVEPOINT outbound_breaker_write' : 'BEGIN IMMEDIATE')
@@ -264,8 +313,9 @@ export class AutoSendBreaker {
   }
 
   canAutoSend(owner: string, stream = DEFAULT_BREAKER_STREAM, at?: number): AutoSendDecision {
+    const { maxConsecutiveAutoSends } = this.getThresholds(owner)
     return evaluateAutoSend(this.getState(owner, stream, at), {
-      maxConsecutiveAutoSends: this.maxConsecutiveAutoSends,
+      maxConsecutiveAutoSends,
       autoSendEnabled: this.autoSendEnabled,
     })
   }
@@ -274,14 +324,15 @@ export class AutoSendBreaker {
     const normalizedOwner = requireOwner(owner)
     const normalizedStream = requireStream(stream)
     const timestamp = validTime(at)
+    const { maxConsecutiveAutoSends, cooldownMs } = this.getThresholds(normalizedOwner)
     return this.write(() => {
       const rawPrev = this.readDetails(normalizedOwner, normalizedStream)
       const prev = rawPrev.lockedUntil !== null && rawPrev.lockedUntil <= timestamp
         ? { ...rawPrev, consecutiveAutoSends: 0, consecutiveFailures: 0, lockedUntil: null }
         : rawPrev
       const activeLock = prev.lockedUntil !== null && prev.lockedUntil > timestamp ? prev.lockedUntil : null
-      const next = applyAutoSend(this.toState(prev), timestamp, this.maxConsecutiveAutoSends)
-      const lockedUntil = activeLock ?? (next.trippedAt !== null ? timestamp + this.cooldownMs : null)
+      const next = applyAutoSend(this.toState(prev), timestamp, maxConsecutiveAutoSends)
+      const lockedUntil = activeLock ?? (next.trippedAt !== null ? timestamp + cooldownMs : null)
       const saved = this.saveDetails({
         owner: normalizedOwner,
         stream: normalizedStream,
@@ -298,6 +349,7 @@ export class AutoSendBreaker {
     const normalizedOwner = requireOwner(owner)
     const normalizedStream = requireStream(stream)
     const timestamp = validTime(at)
+    const { maxConsecutiveFailures, cooldownMs } = this.getThresholds(normalizedOwner)
     return this.write(() => {
       const rawPrev = this.readDetails(normalizedOwner, normalizedStream)
       const prev = rawPrev.lockedUntil !== null && rawPrev.lockedUntil <= timestamp
@@ -305,7 +357,7 @@ export class AutoSendBreaker {
         : rawPrev
       const activeLock = prev.lockedUntil !== null && prev.lockedUntil > timestamp ? prev.lockedUntil : null
       const consecutiveFailures = prev.consecutiveFailures + 1
-      const lockedUntil = activeLock ?? (consecutiveFailures >= this.maxConsecutiveFailures ? timestamp + this.cooldownMs : null)
+      const lockedUntil = activeLock ?? (consecutiveFailures >= maxConsecutiveFailures ? timestamp + cooldownMs : null)
       return this.saveDetails({
         owner: normalizedOwner,
         stream: normalizedStream,

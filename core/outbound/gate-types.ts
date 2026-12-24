@@ -1,4 +1,5 @@
 import type { ActionIntent, DomainActionIntent, DomainActionIntentInput, ExtensibleSendChannel, Op, Ref } from '../domain.ts'
+import type { IndependentReviewerPort, ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
@@ -79,6 +80,12 @@ export interface OutboundGateDeps {
   evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
   autoSendConnector?: OutboundConnector
+  /** D4: Clean-context independent out-of-band reviewer invoked before any `auto_undo`/`silent_auto` dispatch. */
+  independentReviewer?: IndependentReviewerPort
+  /** When true, automatic sends fail closed if no `independentReviewer` is attached. */
+  requireIndependentReview?: boolean
+  /** E1: Initial Observe vs Live writes mode (can be toggled at runtime via `/api/outbound/mode`). */
+  observeOnly?: boolean
   sleep?: (ms: number) => Promise<void>
 }
 
@@ -163,6 +170,12 @@ export interface CreateDraftInput {
   sendChannel?: ExtensibleSendChannel
   scopeChain?: readonly ScopeKey[]
   situationId?: string
+  /** D4: Drafter context/thread ID (reviewer MUST NOT share this context). */
+  drafterContextId?: string
+  /** D4/E2: Strictly scoped facts authorized for `auto_undo`/`silent_auto` citation. */
+  scopedFacts?: readonly ScopedAutoAuthorityFact[]
+  /** C1/E7: Bound unified matter ID so matter resolution cancels this draft atomically. */
+  matterId?: string
 }
 
 export interface ExecuteAutoSendResult {

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
 import { artifactEpisodeId } from '../perception/graph/situation-graph.ts'
@@ -19,8 +20,93 @@ const strictness = { normal: 0, unknown: 1, l4: 2 }
 
 function usableFact(c: KbClaimRecord) {
   return c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
-    c.trustTag === 'owner_verified' && !c.holderId && typeof c.value === 'string' &&
+    (c.trustTag === 'owner_verified' || c.trustTag === 'agent_consolidated') &&
+    !c.holderId && typeof c.value === 'string' &&
     !referencesScopedPage(JSON.stringify(c)) && !hasSensitiveText(c.qualifier + ' ' + c.value)
+}
+
+/**
+ * E2: Strictly bounds `auto_undo` / `silent_auto` drafting & review context to ONLY:
+ * { current session, matter & clue frame, shareable About You, facts shared with this
+ *   recipient + `agent_consolidated` work facts }.
+ * Never leaks private brain facts, unshared other-recipient facts, L4 data, or untrusted sources.
+ */
+export function buildAutoScopedFacts(
+  store: Store,
+  scope: ChatScope,
+  author: Ref,
+  at: number,
+  opts: {
+    readonly cards?: TwinContext['cards']
+    readonly matterId?: string
+    readonly clueFrameId?: string | null
+  } = {},
+): readonly ScopedAutoAuthorityFact[] {
+  const out: ScopedAutoAuthorityFact[] = []
+  const seen = new Set<string>()
+  const push = (fact: ScopedAutoAuthorityFact) => {
+    if (!fact.content.trim() || seen.has(fact.factId) || hasSensitiveText(fact.content)) return
+    seen.add(fact.factId)
+    out.push(fact)
+  }
+
+  const { owner } = scope
+  const paused = store.knowledgeJournal.isMemoryPaused(owner).paused
+  if (!paused) {
+    const asOfIso = new Date(at).toISOString()
+    // 1. Shareable About You (`owner_verified` + `agent_consolidated` work facts; never other people's subjects)
+    for (const c of store.claims.queryActiveClaims({
+      owner, subjectIds: ['global', owner, scope.project], status: 'active', asOfIso, isExternalCaller: true,
+    }).filter(usableFact).slice(0, 12)) {
+      push({
+        factId: c.claimId,
+        scope: c.trustTag === 'agent_consolidated' ? 'agent_consolidated' : 'about_owner',
+        content: `${c.qualifier || c.predicate}: ${String(c.value).slice(0, 300)}`,
+        revision: `${c.status}:${c.tRecordedAt}`,
+      })
+    }
+    // 2. Facts strictly shared with this specific recipient (`author`) in explicit DM context only
+    // (Blocker #2: missing `direct` NEVER defaults to DM; group context queries ONLY the group subject).
+    const counterpartSubjects = scope.direct === true ? [author] : [scope.stream]
+    for (const c of store.claims.queryActiveClaims({
+      owner, subjectIds: counterpartSubjects, status: 'active', asOfIso, isExternalCaller: true,
+    }).filter(usableFact).slice(0, 12)) {
+      push({
+        factId: c.claimId,
+        scope: c.trustTag === 'agent_consolidated' ? 'agent_consolidated' : 'shared_with_counterpart',
+        content: `${c.qualifier || c.predicate}: ${String(c.value).slice(0, 300)}`,
+        revision: `${c.status}:${c.tRecordedAt}`,
+      })
+    }
+  }
+
+  // 3. Current session & matter/clue frame cards
+  if (scope.session) {
+    push({
+      factId: `session:${scope.session}`,
+      scope: 'current_session',
+      content: `Active session ${scope.session} on stream ${scope.stream}`,
+      revision: 'live',
+    })
+  }
+  if (opts.matterId) {
+    push({
+      factId: `matter:${opts.matterId}`,
+      scope: 'matter_clue_frame',
+      content: `Bound matter ${opts.matterId}${opts.clueFrameId ? ` in clue ${opts.clueFrameId}` : ''}`,
+      revision: 'live',
+    })
+  }
+  for (const [idx, card] of (opts.cards ?? []).entries()) {
+    push({
+      factId: `clue_card:${idx}:${card.state}`,
+      scope: 'matter_clue_frame',
+      content: `${card.title} (${card.state}${card.dueAt ? `, due ${card.dueAt}` : ''})`,
+      revision: 'live',
+    })
+  }
+
+  return out
 }
 
 /** 只重取这份拟稿引用的事实。计时中跨过有效期、停止记忆或撤权，原稿就失效。 */
@@ -58,7 +144,7 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
     }),
     person: {
       displayName: profile?.displayName ?? store.archive.accountName(scope, author), title: profile?.title, organization: profile?.organization,
-      summary: profile?.summary, facts: facts([author]),
+      summary: profile?.summary, facts: scope.direct === true ? facts([author]) : [],
     },
   }
 }

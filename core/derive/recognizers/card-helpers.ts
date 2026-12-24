@@ -277,6 +277,10 @@ export function parseIsoInstant(raw: string): string | undefined {
   return Number.isNaN(instant.getTime()) ? undefined : instant.toISOString()
 }
 
+/**
+ * D2: Extracts structured ISO due timestamps strictly from declared card fields
+ * (retires free-text prose deadline scraping).
+ */
 export function parseDueAt(views: readonly CardView[]): string | undefined {
   for (const view of views) {
     for (const field of view.card.fields) {
@@ -284,29 +288,28 @@ export function parseDueAt(views: readonly CardView[]): string | undefined {
       const parsed = parseIsoInstant(field.value)
       if (parsed) return parsed
     }
-    const inline = /(?:整改|处理|处置)?(?:截止|到期)(?:时间|日期)?[\s:=：]+([^\n,，。;；]+)/u.exec(view.bodyText)
-    if (inline?.[1]) {
-      const parsed = parseIsoInstant(inline[1])
-      if (parsed) return parsed
-    }
   }
   return undefined
 }
 
+/**
+ * D2: Maps ONLY canonical structured enum / ticket severity codes (`P0-P3`, `S0-S3`,
+ * `critical`/`high`/`medium`/`low`). Free-text prose classification belongs to the typed rubric.
+ */
 export function mapSeverityToken(raw: string, strictField: boolean): SeverityHint | undefined {
-  const value = raw.trim()
+  const value = raw.trim().toLowerCase()
   if (!value) return undefined
   if (strictField) {
-    if (/(?:极高危?|超危|严重|紧急|致命|\bcritical\b|\bp0\b|\bs0\b)/iu.test(value)) return 'critical'
-    if (/^(?:高)$/u.test(value) || /(?:高危|高风险|\bhigh\b|\bp1\b|\bs1\b)/iu.test(value)) return 'high'
-    if (/^(?:中等?)$/u.test(value) || /(?:中危|中风险|\bmedium\b|\bmoderate\b|\bp2\b|\bs2\b)/iu.test(value)) return 'medium'
-    if (/^(?:低)$/u.test(value) || /(?:低危|低风险|\blow\b|\binfo\b|\bp3\b|\bs3\b)/iu.test(value)) return 'low'
+    if (value === 'critical' || value === 'p0' || value === 's0') return 'critical'
+    if (value === 'high' || value === 'p1' || value === 's1') return 'high'
+    if (value === 'medium' || value === 'moderate' || value === 'p2' || value === 's2') return 'medium'
+    if (value === 'low' || value === 'info' || value === 'p3' || value === 's3') return 'low'
     return undefined
   }
-  if (/(?:极高危|超危|严重风险|【严重】|\[CRITICAL\]|【P0】|\[P0\])/iu.test(value)) return 'critical'
-  if (/(?:高危|高风险|【高】|\[HIGH\]|【P1】|\[P1\])/iu.test(value)) return 'high'
-  if (/(?:中危|中风险|【中】|\[MEDIUM\])/iu.test(value)) return 'medium'
-  if (/(?:低危|低风险|【低】|\[LOW\])/iu.test(value)) return 'low'
+  if (/\[(?:critical|p0|s0)\]/iu.test(value)) return 'critical'
+  if (/\[(?:high|p1|s1)\]/iu.test(value)) return 'high'
+  if (/\[(?:medium|p2|s2)\]/iu.test(value)) return 'medium'
+  if (/\[(?:low|p3|s3)\]/iu.test(value)) return 'low'
   return undefined
 }
 
@@ -315,11 +318,6 @@ export function parseSeverity(views: readonly CardView[]): SeverityHint | undefi
     for (const field of view.card.fields) {
       if (!severityFieldLabel.test(field.label.trim())) continue
       const mapped = mapSeverityToken(field.value, true)
-      if (mapped) return mapped
-    }
-    const labeled = /(?:(?:严重|风险)(?:等级|级别|程度)|\bseverity\b)[\s:=：]+([^\s,，。;；\n]+)/iu.exec(view.bodyText)
-    if (labeled?.[1]) {
-      const mapped = mapSeverityToken(labeled[1], true)
       if (mapped) return mapped
     }
     const fromTitle = mapSeverityToken(view.title, false)
@@ -355,16 +353,11 @@ export function stableFallbackId(prefix: string, parts: unknown[]): string {
 }
 
 const ENTRY_SENDER_LABELED_RE = /(?:发起人|申请人|提交人|提单人|负责人|处理人|作者|sender|requester|owner)\s*[:：]\s*([^\s|｜,，;；)）】\]]{1,40})/iu
-const ENTRY_SENDER_PREFIX_RE = /^(?:\d+[.、)]\s*|[-*•]\s*)?([^\s|｜,，:：]{1,24}?)\s*(?:提交的|发起的|申请的)/u
 
+/** D2 (Major #16): Extracts sender strictly from structured `label: value` fields (no prose prefix regexes). */
 export function extractEntrySender(text: string): string | null {
   const labeled = ENTRY_SENDER_LABELED_RE.exec(text)
-  if (labeled?.[1]) return labeled[1].trim()
-  const prefixed = ENTRY_SENDER_PREFIX_RE.exec(text.trim())
-  if (prefixed?.[1] && !/^(?:我|你|您|系统|机器人|每日|待办)$/u.test(prefixed[1])) {
-    return prefixed[1].trim()
-  }
-  return null
+  return labeled?.[1] ? labeled[1].trim() : null
 }
 
 export function makeSubAnchor(baseId: Ref, subId: string): string {

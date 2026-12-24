@@ -1,4 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import type { OutboundOp } from '../domain.ts'
+import type {
+  IndependentReviewRequest,
+  OwnerPlaintextRule,
+  ScopedAutoAuthorityFact,
+} from '../contracts/plan-to-nine.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
+import {
+  OutOfBandActionReviewer,
+  resolveAuthorizedScopedFacts,
+  saveReviewAuditReceipt,
+  verifyReviewVerdictFailClosed,
+} from './reviewer.ts'
+import { extractStructuredMoneyAmount } from './intent-policy.ts'
 import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
 import {
   autoBlockReason,
@@ -111,10 +125,55 @@ function autoRefusal(
   return { executed: false, reason, intent: current }
 }
 
+/**
+ * Blocker #5 & #6 fix: Checks canonical `matter_id`, `legacy_id`, AND `entity_refs_json` per selector:
+ * - Blocks if ANY bound matter is terminal (`matter_resolved`)
+ * - Blocks if ANY single selector matches >1 active matter (`ambiguous_matter_binding`)
+ * - Blocks if an explicitly bound `intent.matterId` no longer exists (`matter_missing`)
+ */
+function boundMatterBlockReason(ctx: GateContext, intent: OutboundIntentRecord): string | undefined {
+  const matterIds = [...new Set([
+    intent.matterId,
+    intent.sourceReply?.task?.item,
+    intent.sourceReply?.followUp?.matterId,
+    intent.sourceReply?.followUp?.item,
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0))]
+  if (!matterIds.length) return undefined
+  if (!ctx.store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()) {
+    return intent.matterId ? 'matter_missing' : undefined
+  }
+  const stmt = ctx.store.rawDb.prepare(`
+    SELECT DISTINCT matter_id, status FROM matters
+    WHERE owner = ? AND (
+      matter_id = ?
+      OR legacy_id = ?
+      OR EXISTS (SELECT 1 FROM json_each(entity_refs_json) WHERE value = ?)
+    )
+  `)
+  for (const refId of matterIds) {
+    const rows = stmt.all(intent.owner, refId, refId, refId) as Array<{ matter_id: string; status: string }>
+    if (rows.length === 0) {
+      if (refId === intent.matterId) return 'matter_missing'
+      continue
+    }
+    if (rows.some(r => r.status === 'resolved' || r.status === 'cancelled' || r.status === 'ignored')) {
+      return 'matter_resolved'
+    }
+    if (new Set(rows.map(r => String(r.matter_id))).size > 1) {
+      return 'ambiguous_matter_binding'
+    }
+  }
+  return undefined
+}
+
 function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?: CreateDraftInput): string | undefined {
   const { owner, target, sourceAuto, sendChannel, autonomy } = intent
   const now = ctx.nowMs()
   if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+  const runtimeMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+  if (!runtimeMode.liveWrites) return 'observe_mode_active'
+  const matterBlock = boundMatterBlockReason(ctx, intent)
+  if (matterBlock) return matterBlock
   const blocked = autoBlockReason(ctx, intent, now)
   if (blocked) return blocked
   if (intent.redLines.length) return 'red_line_requires_owner_confirmation'
@@ -221,8 +280,182 @@ async function submitAuto(
       : refuse('awaiting_send_interval')
   }
 
+  // D4 (Blocker #1 & Major #12): Independent Out-of-Band Action Reviewer — fail-closed BY DEFAULT
+  // for ALL automatic (`auto_undo`/`silent_auto`) sends unless explicitly opted out (`requireIndependentReview: false`).
+  let citedPlaintextRuleIds: readonly string[] = []
+  if (ctx.requireIndependentReview !== false && intent.autonomy && isAutoLevel(intent.autonomy)) {
+    const sessionId = intent.project.startsWith('session/')
+      ? intent.project.slice('session/'.length)
+      : intent.contextScopeKey ?? intent.target
+    const drafterContextId = intent.drafterContextId ?? input?.drafterContextId ?? `drafter:${intent.idempotencyKey}`
+    const reviewId = `rev_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const sourceId = channel.startsWith('source.') ? channel.slice('source.'.length) : channel
+    const ownerRules: OwnerPlaintextRule[] = [
+      ...new OwnerRulesStore(ctx.store.rawDb, { nowMs: ctx.nowMs }).listRules(owner, { sessionId, sourceId }),
+      ...(intent.sourceAuto?.sessionLevel && isAutoLevel(intent.sourceAuto.sessionLevel)
+        ? [{
+            ruleId: `session_rule:${sessionId}:${intent.sourceAuto.sessionLevel}`,
+            text: `Owner configured session ${sessionId} at ${intent.sourceAuto.sessionLevel} autonomy.`,
+            scope: 'session' as const,
+            targetId: sessionId,
+          }]
+        : []),
+    ]
+    const scopedFacts: ScopedAutoAuthorityFact[] = resolveAuthorizedScopedFacts(
+      ctx.store.rawDb,
+      ctx.nowMs,
+      intent,
+      intent.scopedFacts ?? input?.scopedFacts ?? [],
+    )
+    const freshEvidence = [
+      ...(input?.inboundText
+        ? [{
+            itemId: input.inboundMessageId ?? intent.sourceAuto?.inboundMessageId ?? intent.sourceRef,
+            sourceRef: intent.target,
+            text: input.inboundText,
+            trusted: !input.untrustedInput,
+          }]
+        : []),
+      ...(input?.inboundContext ?? []).map(m => ({
+        itemId: m.id,
+        sourceRef: intent.target,
+        text: m.text,
+        trusted: !input?.untrustedInput,
+      })),
+    ]
+    // Preserve original conversation evidence persisted at draft time when delayed `auto_undo` executes!
+    const recentEvidence = freshEvidence.length > 0 ? freshEvidence : [...(intent.reviewEvidence ?? [])]
+
+    // Blocker #1: Populate `structuredMoneyAmount` hard fact from draft text, inbound evidence, or structured payload.
+    const candidateDraftText = extractOpText(op)
+    const payloadAmount = (() => {
+      const p = intent.actionIntent?.payload
+      if (!p || typeof p !== 'object') return undefined
+      const rec = p as Record<string, unknown>
+      const sa = rec.structuredAmount
+      if (sa && typeof sa === 'object') {
+        const sRec = sa as Record<string, unknown>
+        if (typeof sRec.currency === 'string' && typeof sRec.amount === 'number' && Number.isFinite(sRec.amount)) {
+          return { currency: sRec.currency, amount: sRec.amount }
+        }
+      }
+      if (typeof rec.currency === 'string' && typeof rec.amount === 'number' && Number.isFinite(rec.amount)) {
+        return { currency: rec.currency, amount: rec.amount }
+      }
+      return undefined
+    })()
+    const structuredMoneyAmount = payloadAmount
+      ?? extractStructuredMoneyAmount(candidateDraftText)
+      ?? recentEvidence.map(ev => extractStructuredMoneyAmount(ev.text)).find(Boolean)
+
+    const reviewRequest: IndependentReviewRequest = {
+      reviewId,
+      owner,
+      sessionId,
+      ...(intent.matterId ?? intent.sourceReply?.task?.item ? { matterId: intent.matterId ?? intent.sourceReply?.task?.item } : {}),
+      actionKind: intent.actionKind ?? 'message',
+      candidateDraftText,
+      drafterContextId,
+      hardFacts: {
+        priorSentCountToCounterpart: intent.redLines.some(r => r.code === 'first_contact') ? 0 : 1,
+        audienceSize: intent.audience.length,
+        hasExternalParticipants: intent.audienceWarnings.some(w => w.code === 'external_members'),
+        ...(structuredMoneyAmount ? { structuredMoneyAmount } : {}),
+        touchedUntrustedSource: Boolean(
+          input?.untrustedInput
+          || intent.memoryTrustTags?.includes('third_party_untrusted')
+          || recentEvidence.some(ev => !ev.trusted),
+        ),
+        requestedAutoLevel: intent.autonomy,
+      },
+      scopedFacts,
+      ownerRules,
+      recentConversationEvidence: recentEvidence,
+    }
+    const reviewer = ctx.independentReviewer ?? new OutOfBandActionReviewer({ nowMs: ctx.nowMs })
+    // Major #9 (M1): Guard BOTH `reviewBeforeAutoSend()` AND `verifyReviewVerdictFailClosed()` so
+    // malformed/null/throwing external verdicts ALWAYS persist an audited `ask` rejection under `reviewId`.
+    let verifiedVerdict
+    try {
+      const rawVerdict = await reviewer.reviewBeforeAutoSend(reviewRequest)
+      verifiedVerdict = verifyReviewVerdictFailClosed(reviewRequest, rawVerdict, ctx.nowMs())
+    } catch (error) {
+      verifiedVerdict = {
+        reviewId,
+        approved: false,
+        effectiveLevel: 'ask' as const,
+        redlines: ['missing_rule_or_fact_citation' as const],
+        citedRuleIds: [],
+        citedFactIds: [],
+        citations: [],
+        explanation: `Reviewer error (fail-closed): ${error instanceof Error ? error.message : String(error)}`,
+        reviewerModelId: 'host:error-fail-closed',
+        isolatedCleanContext: true as const,
+        reviewedAtMs: ctx.nowMs(),
+      }
+    }
+    saveReviewAuditReceipt(ctx.store.rawDb, {
+      intentKey: key,
+      request: reviewRequest,
+      verdict: verifiedVerdict,
+    })
+    if (!verifiedVerdict.approved || verifiedVerdict.effectiveLevel !== intent.autonomy) {
+      const code = verifiedVerdict.redlines[0] ?? 'downgraded'
+      return refuse(`reviewer_rejected:${code}`)
+    }
+    citedPlaintextRuleIds = verifiedVerdict.citedRuleIds.filter(id => !id.startsWith('session_rule:'))
+  }
+
+  // Blocker #1 & #6 fix (TOCTOU): Finish ALL async checks first (`isKnowledgeStale`, `snapshotProvider`,
+  // `sessionPermits`), then run EVERY synchronous mode/policy/rule/writer/disclosure/label/context check
+  // atomically INSIDE `claimSubmission`'s SQLite write transaction!
+  if (await isKnowledgeStale(ctx.knowledgeRevisionProvider, intent)) return refuse('stale_knowledge')
+  if (ctx.snapshotProvider) {
+    const live = await ctx.snapshotProvider(intent)
+    if (!live || !bindingsMatch(live, bindingOf(intent))) return refuse('stale_approval')
+  }
+  const finalPermit = await sessionPermits(ctx, intent, 'auto')
+  if (!finalPermit) return refuse('session_not_allowed')
+
+  let txRefusalReason: string | undefined
+  const atomicFinalGuard = (): boolean => {
+    const liveBlock = autoPolicyBlock(ctx, intent, input)
+    if (liveBlock) { txRefusalReason = liveBlock; return false }
+    if (citedPlaintextRuleIds.length > 0 && ctx.store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_plaintext_rules'").get()) {
+      const activeStmt = ctx.store.rawDb.prepare('SELECT 1 FROM owner_plaintext_rules WHERE owner = ? AND rule_id = ? AND active = 1 LIMIT 1')
+      if (!citedPlaintextRuleIds.every(ruleId => Boolean(activeStmt.get(owner, ruleId)))) {
+        txRefusalReason = 'cited_owner_rule_revoked'
+        return false
+      }
+    }
+    if (writer !== ctx.channelRouter?.getWriter(channel)) { txRefusalReason = 'writer_changed'; return false }
+    if (input?.stillAllowed?.() === false) { txRefusalReason = 'stale_context'; return false }
+    if (labelForSend(ctx, intent) !== label) { txRefusalReason = 'settings_changed'; return false }
+    const postDisclosure = ctx.policyGate?.checkDisclosureRules(owner, extractOpText(hooked.op), scope)
+    if (postDisclosure?.blocked || postDisclosure?.redactedText !== disclosure?.redactedText) {
+      txRefusalReason = 'disclosure_rule_changed'
+      return false
+    }
+    if (intent.autonomy === 'auto_undo' && undoStatusOf(ctx.store.rawDb, intent, ctx.nowMs()).phase !== 'elapsed') {
+      txRefusalReason = 'undo_window_active'
+      return false
+    }
+    if (!finalPermit()) { txRefusalReason = 'session_not_allowed'; return false }
+    return true
+  }
+
   const at = ctx.nowMs()
-  const claim = ctx.store.claimSubmission(intent, bindingOf(intent), op, at, permit, false)
+  let claim: { claimed: boolean; intent: OutboundIntentRecord }
+  try {
+    claim = ctx.store.claimSubmission(intent, bindingOf(intent), op, at, atomicFinalGuard, false)
+  } catch (error) {
+    if (txRefusalReason) {
+      return txRefusalReason === 'undo_window_active'
+        ? { executed: false, intent, reason: txRefusalReason }
+        : refuse(txRefusalReason)
+    }
+    throw error
+  }
   if (!claim.claimed) return { executed: false, reason: 'not_auto_draft', intent: claim.intent }
   ctx.breaker.recordAutoSend(owner, at, target)
   const outcome = await dispatchSubmitted(ctx, claim.intent, {
@@ -257,6 +490,10 @@ export async function runApproveAndSubmitFlow(
 ): Promise<OutboundIntentRecord> {
   if (ctx.store.isStopped(owner)) {
     throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+  }
+  const runtimeMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+  if (!runtimeMode.liveWrites) {
+    throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
   }
   const existing = ctx.store.getIntent(owner, key)
   if (!existing) {
@@ -378,7 +615,17 @@ export async function runApproveAndSubmitFlow(
     }
   }
   const approvedAt = ctx.nowMs()
-  const claim = ctx.store.claimSubmission(existing, expected, opOverride, approvedAt, permit, approval.acknowledgedRedLines)
+  // Blocker #6 fix: Re-verify `isStopped`, `liveWrites`, writer identity & session permit INSIDE `claimSubmission`!
+  const manualGuard = (): boolean => {
+    if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+    const liveMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+    if (!liveMode.liveWrites) {
+      throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
+    }
+    if (writer !== ctx.channelRouter?.getWriter(actualChannel)) return false
+    return permit() === true
+  }
+  const claim = ctx.store.claimSubmission(existing, expected, opOverride, approvedAt, manualGuard, approval.acknowledgedRedLines)
   if (!claim.claimed) return claim.intent
   const chat = isChatDelivery(ctx, existing)
   if (chat) ctx.breaker.recordHumanIntervention(owner, approvedAt, existing.target)

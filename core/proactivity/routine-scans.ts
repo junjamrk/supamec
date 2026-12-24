@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { DEADLINE_ALERT_MS, DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY } from './attention-math.ts'
+import {
+  DEADLINE_ALERT_MS,
+  evaluateWaitUntilBriefingCost,
+  hoursUntilNextBriefing,
+} from './attention-math.ts'
+import { AttentionEngine } from './attention.ts'
 import { formatDayUtcOrZoned } from './routine-evaluators.ts'
 import { matchesRoutineEvent } from './scheduler/events.ts'
 import {
@@ -79,6 +84,17 @@ export function deadlineAtRisk(loops: UnifiedLoopLedger, owner: string, escalati
   if (['commitment', 'obligation', 'question', 'follow_up'].includes(loop.kind)) return loop
 }
 
+function isUnifiedMatterTerminal(db: DatabaseSync, owner: string, itemId: string): boolean {
+  const hasMatters = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get())
+  if (!hasMatters) return false
+  const row = db.prepare(`
+    SELECT status FROM matters
+    WHERE owner = ? AND (matter_id = ? OR legacy_id = ?)
+    LIMIT 1
+  `).get(owner, itemId, itemId) as { status?: string } | undefined
+  return row?.status === 'resolved' || row?.status === 'cancelled' || row?.status === 'ignored'
+}
+
 export async function runSlaDueScanFlow(
   host: RoutineScanHost,
   owner: string,
@@ -96,11 +112,46 @@ export async function runSlaDueScanFlow(
   const items = [...host.collectSlaCandidates(owner), ...(opts.extraItems ?? [])]
   const results: SlaEscalationResult[] = []
   const day = formatDayUtcOrZoned(nowMs, opts.timeZone)
-  const quotaCap = Math.max(0, opts.interruptPerWorkday ?? DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY)
+  const attention = new AttentionEngine(host.db, { timeZone: opts.timeZone, nowMs: () => nowMs })
+  // E3 (Major #13): Use dynamic daily attention budget rather than a rigid fixed cap of 5
+  // (honoring explicit caller override when supplied).
+  const quotaCap = opts.interruptPerWorkday !== undefined
+    ? Math.max(0, opts.interruptPerWorkday)
+    : attention.getDynamicDailyBudget(owner, { nowMs })
+  const nextBriefingHours = hoursUntilNextBriefing(nowMs, opts.timeZone)
 
-  for (const item of items) {
-    const resolved = resolveSlaStep(item.dueAtMs, nowMs)
-    if (!resolved) continue
+  // Major #17 (E3): Rank ALL eligible SLA candidates by briefing horizon + downstream impact
+  // BEFORE reserving limited dynamic daily interrupt quota!
+  const rankedItems = items
+    .filter(item => !isUnifiedMatterTerminal(host.db, owner, item.itemId))
+    .map(item => {
+      const resolved = resolveSlaStep(item.dueAtMs, nowMs)
+      const blocksDownstreamCount = attention.countBlockedDownstreamMatters(owner, item.itemId)
+      const waitCheck = evaluateWaitUntilBriefingCost({
+        ddlHours: (item.dueAtMs - nowMs) / 3_600_000,
+        timeToNextBriefingHours: nextBriefingHours,
+        blocksDownstreamCount,
+        intent: 'decision',
+        vipWeight: 1.5,
+        confidence: 0.9,
+      })
+      return { item, resolved, blocksDownstreamCount, waitCheck }
+    })
+    .filter((entry): entry is {
+      item: SlaCandidateItem
+      resolved: { step: SlaEscalationStep; tone: SlaEscalationTone }
+      blocksDownstreamCount: number
+      waitCheck: ReturnType<typeof evaluateWaitUntilBriefingCost>
+    } => entry.resolved !== null)
+    .sort((a, b) =>
+      b.blocksDownstreamCount - a.blocksDownstreamCount
+      || b.waitCheck.waitCostScore - a.waitCheck.waitCostScore
+      || a.item.dueAtMs - b.item.dueAtMs,
+    )
+
+  for (const { item, resolved, waitCheck } of rankedItems) {
+    // Major #14 (M6): Recheck terminal status right before quota check & ledger insert (earlier items await!).
+    if (isUnifiedMatterTerminal(host.db, owner, item.itemId)) continue
     const scopeKey = `sla:${item.itemId}:${item.dueAtMs}:${resolved.step}`
     const dueAtIso = new Date(item.dueAtMs).toISOString()
     const alreadyEmitted = hasSlaEscalationRecorded(
@@ -125,7 +176,10 @@ export async function runSlaDueScanFlow(
         )
         .get(owner, day) as { count?: number } | undefined
       const used = Number(usedRow?.count ?? 0)
-      if (used >= quotaCap) {
+      if (!waitCheck.waitingIsWorse) {
+        suppressedBy.push('wait_for_briefing')
+        channel = 'digest'
+      } else if (used >= quotaCap) {
         suppressedBy.push('daily_quota')
         channel = 'digest'
       } else {
@@ -229,6 +283,8 @@ export async function runDailyCheckinItemsFlow(
   const outcomes: DailyCheckinOutcome[] = []
 
   for (const item of items) {
+    // C1/E7: Once a matter resolves, attached daily check-ins stop immediately.
+    if (isUnifiedMatterTerminal(host.db, owner, item.itemId)) continue
     const routine = item.routineId ? byId.get(item.routineId) : undefined
     if (item.routineId && !routine) continue
     const pending = !routine?.plan && opts.pending?.(item)
@@ -313,6 +369,10 @@ export async function runDailyCheckinItemsFlow(
       })
       continue
     }
+
+    // Major #14 (M6): Recheck terminal status AFTER awaiting `evaluateCheckin` and BEFORE recording
+    // success, notifying, or inserting any inbox candidate!
+    if (isUnifiedMatterTerminal(host.db, owner, item.itemId)) continue
 
     const selectedTool: DailyCheckinTool =
       evalResult.tool === 'ask_user' ? 'ask_user' : 'NO_RESPONSE'

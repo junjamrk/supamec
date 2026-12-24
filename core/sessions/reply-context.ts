@@ -12,10 +12,16 @@ import type { SessionMessage, StreamSeed } from './model.ts'
 import { pendingReply } from './reply-obligations.ts'
 import { sessionChanges, sessionMessages } from './streams.ts'
 
-export function typedBySender(change: Change) {
+/**
+ * E2 fix: A plain URL string in human-typed chat history does NOT mean untrusted third-party
+ * prompt injection! Only forwarded payloads, embedded bot cards/attachments, or explicitly
+ * untrusted 3rd-party sources (`F6`) downgrade automatic sending to `ask`.
+ */
+export function typedBySender(change: Change, opts: { readonly trustedSource?: boolean } = {}): boolean {
+  if (opts.trustedSource === false) return false
   return !change.forwardedFrom && !!change.content?.blocks.length && change.content.blocks.every(block =>
-    block.type === 'text' && block.spans.every(span => span.type === 'mention' ||
-      (span.type === 'text' && !/(?:https?:\/\/|www\.)/iu.test(span.text))))
+    block.type === 'text' && block.spans.every(span =>
+      span.type === 'mention' || span.type === 'text' || span.type === 'link'))
 }
 
 const UNANSWERED_LIMIT = 20
@@ -87,7 +93,7 @@ export function currentReply(
   if (!intent.sourceReply || intent.sourceReply.head !== replyHead(store, entry.seed)) return false
   const followUp = intent.sourceReply.followUp
   if (followUp && (followUp.event !== card?.messageId || !followUpActive(store, intent.owner, entry.record.id, followUp))) return false
-  if (card) return card.messageId === last?.id
+  if (card) return followUp?.timerId ? card.messageId === followUp.event : card.messageId === last?.id
   const current = replyContext(store, sources, entry)
   if (!isDeepStrictEqual(current.sourceReply.replaces, intent.sourceReply.replaces)) return false
   const obligations = intent.sourceReply.obligations

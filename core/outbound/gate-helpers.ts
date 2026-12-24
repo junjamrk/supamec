@@ -58,6 +58,9 @@ export interface GateContext {
   styleMemfs?: MemFS
   stylePlaybookPath?: string
   approvalTtlMs: number
+  independentReviewer?: import('../contracts/plan-to-nine.ts').IndependentReviewerPort
+  requireIndependentReview?: boolean
+  observeOnly?: boolean
   sleep: (ms: number) => Promise<void>
   nowMs: () => number
 }

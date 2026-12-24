@@ -159,7 +159,10 @@ export function directed(
   return elig === 'direct' || elig === 'broadcast'
 }
 
-const invalidCopy = /[\u0000-\u001f\u007f]|\{"|"tag"\s*:|\[卡片\]|不能据此断言|这不等于|本轮仅|点击右侧|据我所知|可能需要你确认|建议你关注|如有需要|作为\s*AI|我无法确定|仅供参考|需要进一步确认|值得注意的是|总的来说/u
+// Major #16 (D2): Keep ONLY objective control-char / corrupted-JSON checks (never reject real
+// human prose containing phrases like "仅供参考" or "需要进一步确认").
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u
+const MALFORMED_SUMMARY_RE = /[\u0000-\u001f\u007f]|\{"|"tag"\s*:/u
 
 function groupFallbackPeer(stream: Ref): Ref {
   const parts = parseRef(stream)
@@ -238,8 +241,8 @@ export function accepted(
       if (v.kind === 'none') continue
       const quote = v.quote.trim()
       const summary = v.summary.trim()
-      if (!quote || !l.text.includes(quote) || invalidCopy.test(quote)) continue
-      if (!summary || invalidCopy.test(summary)) continue
+      if (!quote || !l.text.includes(quote) || CONTROL_CHAR_RE.test(quote)) continue
+      if (!summary || MALFORMED_SUMMARY_RE.test(summary)) continue
       const dedupeKey = `${v.kind}\0${summary}`
       if (seenInLine.has(dedupeKey)) continue
 
@@ -266,8 +269,6 @@ export function accepted(
 
       if (v.kind === 'resolution') {
         if (!existing || l.own !== (existing.data.direction === 'owe_other')) continue
-        if (/^(?:收到|好的?|明白|了解|可以|ok|okay|got it|will do)[\s!！。.]*$/iu.test(l.text.trim())
-          || /明天给你|稍后(?:发|给|处理)|还没(?:有)?(?:完成|处理|核对)|尚未完成/u.test(l.text)) continue
       }
       if (v.kind === 'commitment' && existing && l.own !== (existing.data.direction === 'owe_other')) continue
 

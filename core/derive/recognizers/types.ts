@@ -64,7 +64,7 @@ export interface BatchDigestEntry {
   anchor: string
   sender: string
   cardKind: 'table' | 'digest'
-  tier: 'L1' | 'L2'
+  tier: 'L1' | 'L2' | 'L3'
   urgency: 'immediate' | 'today' | 'soon' | 'fyi'
   reason: string
   template: string
@@ -92,6 +92,25 @@ export interface CardFallbackHandler {
   isTerminalStream?(row: Change, details: CardDetails): readonly string[] | null
   extractBatchEntries?(row: Change, details: CardDetails, tenant: string): BatchDigestEntry[]
   classifyFallback?(row: Change, details: CardDetails, quote: string): CardFallbackClassification | null
+}
+
+/**
+ * Plan-to-Nine D2 clean port for pack recognizers to replace hardcoded semantic
+ * phrase tables with typed rubric classification.
+ */
+export interface CardSemanticVerdict {
+  readonly classification: 'actionable' | 'terminal' | 'noise' | 'unknown'
+  readonly urgency: 'high' | 'normal' | 'low'
+  readonly quote?: string
+  readonly title?: string
+  readonly template?: string
+  /** Optional unique target for terminal cards so unrelated matters in the same stream are never closed. */
+  readonly entityKey?: string
+  readonly matterId?: string
+}
+
+export interface CardSemanticClassifierPort {
+  classify(row: Change, details: CardDetails): CardSemanticVerdict | null
 }
 
 export function cardBlocks(change: Change): CardBlock[] {

@@ -1,3 +1,4 @@
+import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { Change, Ref } from '../domain.ts'
 import { handleInbound } from '../sessions/inbound.ts'
@@ -18,6 +19,9 @@ export type ReadingDraft = {
   followUp?: import('./follow-up.ts').FollowUp
   needsOwner: boolean
   claimRevisions?: Record<string, string>
+  scopedFacts?: readonly ScopedAutoAuthorityFact[]
+  /** True when drafted purely for E4 shadow calibration on a sampled `observe` turn (never sends). */
+  shadowOnly?: boolean
   untrusted?: boolean
   stillAllowed?: () => boolean
 }

@@ -1,5 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ExtensibleSendChannel, Op } from '../domain.ts'
+import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
+import { computeEditDistanceRatio, ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
+import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
+import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
 import { analyzeDraftEditDiff, isPublicSafeStyleRule, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
 import { classifyDraftEditAttribution, recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
 import { MemoryAttributionLedger, type MemoryAttributionSourceKind } from '../knowledge/memory/attribution.ts'
@@ -47,17 +51,7 @@ import {
   type SnapshotProvider,
   type UnknownResolutionAction,
 } from './gate-types.ts'
-import {
-  computeIntentIdempotencyKey,
-  extractDomainIntentText,
-  extractOpText,
-  OutboundError,
-} from './intents.ts'
-import type {
-  IntentFilter,
-  OutboundIntentRecord,
-  StopState,
-} from './intents.ts'
+import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText, OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
 
@@ -182,6 +176,11 @@ export class OutboundGate {
       styleMemfs: deps.styleMemfs,
       stylePlaybookPath: deps.stylePlaybookPath,
       approvalTtlMs: ttl,
+      independentReviewer: deps.independentReviewer,
+      // Blocker #1 fix (D4): Fail-closed by default for ALL automatic (`auto_undo`/`silent_auto`) sends.
+      // Only explicit `requireIndependentReview: false` opt-out disables independent review.
+      requireIndependentReview: deps.requireIndependentReview ?? true,
+      observeOnly: deps.observeOnly,
       sleep: deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve())),
       nowMs,
     }
@@ -215,6 +214,29 @@ export class OutboundGate {
 
   getPolicyGate(): UnifiedPolicyGate | undefined {
     return this.ctx.policyGate
+  }
+
+  setIndependentReviewer(reviewer: IndependentReviewerPort | undefined, requireReview = true): void {
+    this.ctx.independentReviewer = reviewer
+    this.ctx.requireIndependentReview = requireReview
+  }
+
+  getReviewAudits(owner: string, intentKey?: string): readonly StoredReviewAuditReceipt[] {
+    return listReviewAuditReceipts(this.ctx.store.rawDb, owner, intentKey)
+  }
+
+  getRuntimeMode(owner: string): OutboundRuntimeConfigRecord {
+    return this.ctx.store.getRuntimeMode(owner, {
+      defaultLiveWrites: this.ctx.observeOnly !== true,
+      ...(this.ctx.breaker ? this.ctx.breaker.defaultThresholds : {}),
+    })
+  }
+
+  setRuntimeMode(owner: string, patch: UpdateOutboundRuntimeConfigInput): OutboundRuntimeConfigRecord {
+    return this.ctx.store.setRuntimeMode(owner, patch, this.ctx.nowMs(), {
+      defaultLiveWrites: this.ctx.observeOnly !== true,
+      ...(this.ctx.breaker ? this.ctx.breaker.defaultThresholds : {}),
+    })
   }
 
   evaluateDraftPlan(
@@ -508,6 +530,21 @@ export class OutboundGate {
       } catch {
         // Intake callback failures must never block draft editing
       }
+      // E4: Heavy rewrite immediately demotes the session autonomy level by 1.
+      if (updated.project.startsWith('session/')) {
+        const editRatio = computeEditDistanceRatio(previousText, editedText)
+        try {
+          new ShadowAutonomyCalibrator(this.ctx.store.rawDb).applyAutomaticDemotion({
+            owner,
+            sessionId: updated.project.slice('session/'.length),
+            trigger: 'heavy_owner_edit',
+            editDistanceRatio: editRatio,
+            nowMs: at,
+          })
+        } catch {
+          // Calibration demotion never blocks draft editing
+        }
+      }
     }
     return updated
   }
@@ -523,7 +560,22 @@ export class OutboundGate {
 
   rejectDraft(owner: string, key: string, reason = 'rejected_explicit'): OutboundIntentRecord {
     const at = this.ctx.nowMs()
+    const previous = this.ctx.store.getIntent(owner, key)
     const denied = this.ctx.store.markRejectedExplicit(owner, key, at, reason)
+    // E4: Cancelling any `auto_undo` send immediately and automatically demotes that session by 1 level
+    // based on its actual current `session_state.level` (never hardcoding `'auto_undo'`).
+    if (previous?.autonomy === 'auto_undo' && previous.project.startsWith('session/')) {
+      try {
+        new ShadowAutonomyCalibrator(this.ctx.store.rawDb).applyAutomaticDemotion({
+          owner,
+          sessionId: previous.project.slice('session/'.length),
+          trigger: 'owner_undo',
+          nowMs: at,
+        })
+      } catch {
+        // Never block explicit cancellation
+      }
+    }
     if (this.ctx.policyGate && isChatDelivery(this.ctx, denied)) {
       const scopeKey = denied.contextScopeKey ?? denied.contactRef ?? denied.target
       this.ctx.policyGate.recordExplicitRejection(owner, scopeKey, at, {
@@ -729,9 +781,12 @@ export class OutboundGate {
     owner: string,
     allow: boolean,
   ): { owner: string; allowRiskAutoSend: boolean; updatedAt: number; warning?: string } {
-    const saved = this.ctx.store.setAllowRiskAutoSend(owner, allow, this.ctx.nowMs())
+    // Blocker #2 fix: route through `setRuntimeMode` so `observeOnly` & breaker thresholds are preserved!
+    const updated = this.setRuntimeMode(owner, { allowRiskAutoSend: allow })
     return {
-      ...saved,
+      owner: updated.owner,
+      allowRiskAutoSend: updated.allowRiskAutoSend,
+      updatedAt: updated.updatedAt,
       ...(allow ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),
     }
   }

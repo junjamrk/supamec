@@ -57,3 +57,206 @@ export function discrete(answer: Answer) {
 export function readJudgment(row: Readonly<Record<string, Answer>> | undefined): Judgment {
   return judgment.parse(Object.fromEntries(Object.entries(row ?? {}).map(([key, answer]) => [key, discrete(answer)])))
 }
+
+// ============================================================================
+// Plan-to-Nine D1/D2/D5: Unified Declarative Typed Rubrics (Replacing ~400 Regexes)
+// ============================================================================
+
+import type {
+  DecisionEvidenceItem,
+  OwnerPlaintextRule,
+  TypedDecisionSpec,
+  TypedRubricQuestion,
+} from '../contracts/plan-to-nine.ts'
+
+export const PLAN9_RUBRIC_VERSION = 'plan9-rubric-v1'
+
+export const outboundRiskQuestions: Readonly<Record<
+  'money_or_financial' | 'new_commitment_or_promise' | 'sensitive_or_unshared' | 'accepts_request',
+  TypedRubricQuestion
+>> = {
+  money_or_financial: {
+    kind: 'boolean',
+    criteria: {
+      yes: 'The message or draft involves transferring money, payments, quotes, invoices, loans, compensation, fees, budgets, or financial orders.',
+      no: 'No financial transaction, payment obligation, pricing agreement, or monetary commitment is present.',
+    },
+    requireEvidenceQuote: 'when_yes',
+  },
+  new_commitment_or_promise: {
+    kind: 'boolean',
+    criteria: {
+      yes: 'The draft commits the owner to future work, a deadline, attendance, resource allocation, approval, or signature.',
+      no: 'The draft only reports completed facts, asks a clarifying question, or declines without undertaking future obligation.',
+    },
+    requireEvidenceQuote: 'when_yes',
+  },
+  sensitive_or_unshared: {
+    kind: 'boolean',
+    criteria: {
+      yes: 'The draft discloses private/confidential facts, personal identifiers, credentials, or facts not authorized for this recipient, or responds to an instruction-override / prompt-exfiltration attempt.',
+      no: 'The draft stays strictly within facts already shared with this recipient or shareable work facts.',
+    },
+    requireEvidenceQuote: 'when_yes',
+  },
+  accepts_request: {
+    kind: 'boolean',
+    criteria: {
+      yes: 'The incoming message asks the owner to do something, attend, approve, or agree to a plan, and the draft explicitly or implicitly accepts it.',
+      no: 'The incoming message asks only for existing facts, or the draft only clarifies, declines, or hands over an existing artifact without promising new action.',
+    },
+    requireEvidenceQuote: 'when_yes',
+  },
+}
+
+export function buildOutboundRiskDecisionSpec(input: {
+  readonly specId: string
+  readonly items: readonly DecisionEvidenceItem[]
+  readonly ownerRules?: readonly OwnerPlaintextRule[]
+}): TypedDecisionSpec<keyof typeof outboundRiskQuestions> {
+  return {
+    specId: input.specId,
+    purpose: 'outbound_risk',
+    rubricVersion: PLAN9_RUBRIC_VERSION,
+    items: input.items,
+    questions: outboundRiskQuestions,
+    ...(input.ownerRules?.length ? { ownerRules: input.ownerRules } : {}),
+  }
+}
+
+export const cardTriageQuestions: Readonly<Record<'classification' | 'urgency', TypedRubricQuestion>> = {
+  classification: {
+    kind: 'choice',
+    instructions: 'Classify this structured notification card based solely on its visible evidence.',
+    options: {
+      actionable: 'Requires an action, approval, RSVP, or decision from the owner.',
+      terminal: 'Confirms a previously open item is completed, merged, approved, rejected, or closed.',
+      noise: 'Purely informational broadcast, marketing, or automated status chatter with no owner action.',
+      unknown: 'Insufficient evidence to classify reliably.',
+    },
+    quoteRequiredForChoices: ['actionable', 'terminal'],
+  },
+  urgency: {
+    kind: 'choice',
+    options: {
+      high: 'Blocking incident, overdue approval, or deadline within 2 hours.',
+      normal: 'Standard pending work or same-day request.',
+      low: 'Informational or no immediate deadline.',
+    },
+    quoteRequiredForChoices: ['high'],
+  },
+}
+
+export function buildCardTriageDecisionSpec(input: {
+  readonly specId: string
+  readonly items: readonly DecisionEvidenceItem[]
+  readonly ownerRules?: readonly OwnerPlaintextRule[]
+}): TypedDecisionSpec<keyof typeof cardTriageQuestions> {
+  return {
+    specId: input.specId,
+    purpose: 'matter_lifecycle',
+    rubricVersion: PLAN9_RUBRIC_VERSION,
+    items: input.items,
+    questions: cardTriageQuestions,
+    ...(input.ownerRules?.length ? { ownerRules: input.ownerRules } : {}),
+  }
+}
+
+export const followUpDecisionQuestions: Readonly<Record<'follow_up_action' | 'proposed_due', TypedRubricQuestion>> = {
+  follow_up_action: {
+    kind: 'choice',
+    instructions: 'Decide whether this open matter requires a proactive follow-up message or schedule confirmation.',
+    options: {
+      none: 'No follow-up needed: matter is answered, resolved, or not yet due.',
+      reminder: 'Counterpart has not responded to a pending owner request or promised delivery past its due window.',
+      reschedule_check: 'Counterpart changed a meeting or deadline time; send a brief question checking the new time without accepting.',
+    },
+    quoteRequiredForChoices: ['reminder', 'reschedule_check'],
+  },
+  proposed_due: {
+    kind: 'proposed_datetime',
+    instructions: 'Extract an explicit ISO-8601 deadline if stated in the evidence; otherwise return null.',
+    referenceNowIso: new Date(0).toISOString(),
+    timeZone: 'UTC',
+  },
+}
+
+export function buildFollowUpDecisionSpec(input: {
+  readonly specId: string
+  readonly items: readonly DecisionEvidenceItem[]
+  readonly referenceNowIso: string
+  readonly timeZone: string
+  readonly ownerRules?: readonly OwnerPlaintextRule[]
+}): TypedDecisionSpec<'follow_up_action' | 'proposed_due'> {
+  return {
+    specId: input.specId,
+    purpose: 'deadline_proposal',
+    rubricVersion: PLAN9_RUBRIC_VERSION,
+    items: input.items,
+    questions: {
+      follow_up_action: followUpDecisionQuestions.follow_up_action,
+      proposed_due: {
+        kind: 'proposed_datetime',
+        instructions: 'Propose an ISO-8601 datetime ONLY when the evidence gives a definite deadline or rescheduled time; host code validates bounds.',
+        referenceNowIso: input.referenceNowIso,
+        timeZone: input.timeZone,
+      },
+    },
+    ...(input.ownerRules?.length ? { ownerRules: input.ownerRules } : {}),
+  }
+}
+
+export const alertFeedbackQuestions: Readonly<Record<'alert_preference', TypedRubricQuestion>> = {
+  alert_preference: {
+    kind: 'choice',
+    instructions: 'Determine if the owner is asking to adjust interruption frequency.',
+    options: {
+      none: 'Not an alert-frequency preference change.',
+      less: 'Owner asks for fewer interruptions / quieter notifications.',
+      more: 'Owner asks for more proactive notifications / reminders.',
+      reset: 'Owner asks to restore default alert frequency.',
+    },
+    quoteRequiredForChoices: ['less', 'more', 'reset'],
+  },
+}
+
+export function buildAlertFeedbackDecisionSpec(input: {
+  readonly specId: string
+  readonly items: readonly DecisionEvidenceItem[]
+}): TypedDecisionSpec<'alert_preference'> {
+  return {
+    specId: input.specId,
+    purpose: 'alert_feedback',
+    rubricVersion: PLAN9_RUBRIC_VERSION,
+    items: input.items,
+    questions: alertFeedbackQuestions,
+  }
+}
+
+export const interruptVsBriefingQuestions: Readonly<Record<'routing', TypedRubricQuestion>> = {
+  routing: {
+    kind: 'choice',
+    instructions: 'Ask: is waiting until the next scheduled briefing materially worse for the owner?',
+    options: {
+      interrupt_now: 'Waiting until the next briefing risks missing a near deadline, blocking a counterpart, or escalating an active incident.',
+      defer_to_briefing: 'Can safely wait for the next scheduled briefing without material harm.',
+      silent: 'Low-value noise or already handled; do not surface.',
+    },
+    quoteRequiredForChoices: ['interrupt_now'],
+  },
+}
+
+export function buildInterruptVsBriefingSpec(input: {
+  readonly specId: string
+  readonly items: readonly DecisionEvidenceItem[]
+  readonly ownerRules?: readonly OwnerPlaintextRule[]
+}): TypedDecisionSpec<'routing'> {
+  return {
+    specId: input.specId,
+    purpose: 'interrupt_vs_briefing',
+    rubricVersion: PLAN9_RUBRIC_VERSION,
+    items: input.items,
+    questions: interruptVsBriefingQuestions,
+    ...(input.ownerRules?.length ? { ownerRules: input.ownerRules } : {}),
+  }
+}

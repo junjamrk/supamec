@@ -176,6 +176,128 @@ export function replayLog(dbPath: string, owner: string) {
   }
 }
 
+export type RelationKindEval = 'wait' | 'order' | 'conflict' | 'none'
+
+export interface RelationBenchCase {
+  id: string
+  crossSession: boolean
+  candidateTitle: string
+  messageText: string
+  expected: RelationKindEval
+  rationale: string
+}
+
+/**
+ * Plan-to-Nine C3 declarative evaluation set covering all three causal task line types
+ * (`wait`, `order`, `conflict`) plus `none`, including cross-session/cross-app pairs.
+ */
+export const RELATION_BENCH_CASES: readonly RelationBenchCase[] = [
+  {
+    id: 'wait-cross-app-contract-payment',
+    crossSession: true,
+    candidateTitle: '蓝桥合同签署（邮件）',
+    messageText: '法务确认蓝桥合同签完盖章后再安排给对方打首付款',
+    expected: 'wait',
+    rationale: 'Payment cannot start until the contract from email is signed.',
+  },
+  {
+    id: 'wait-pr-release',
+    crossSession: true,
+    candidateTitle: 'Merge acme/web#456 auth hotfix',
+    messageText: 'Hold off sending the customer release note until acme/web#456 is merged.',
+    expected: 'wait',
+    rationale: 'Hard dependency gating release note on PR merge.',
+  },
+  {
+    id: 'order-meeting-deck',
+    crossSession: true,
+    candidateTitle: '周四 Q3 复盘会（日历）',
+    messageText: 'Q3 复盘会前一天先把数据页发群里预读，会议改期的话顺延',
+    expected: 'order',
+    rationale: 'Scheduled sequence anchored on meeting date without hard block.',
+  },
+  {
+    id: 'order-design-impl',
+    crossSession: false,
+    candidateTitle: 'Finalize API schema doc',
+    messageText: 'After the API schema review we will kick off the mobile SDK refactor next week.',
+    expected: 'order',
+    rationale: 'Planned sequencing between two milestones.',
+  },
+  {
+    id: 'conflict-double-booked',
+    crossSession: true,
+    candidateTitle: '周三下午 3 点客户现场拜访（日历）',
+    messageText: '老板约周三下午 3 点在公司开季度评审会，必须本人到场',
+    expected: 'conflict',
+    rationale: 'Two mutually exclusive commitments at the same time slot.',
+  },
+  {
+    id: 'conflict-mutually-exclusive-deploy',
+    crossSession: true,
+    candidateTitle: 'Freeze production deploys during billing migration',
+    messageText: 'Can we push the checkout feature flag rollout during tonight’s billing migration window?',
+    expected: 'conflict',
+    rationale: 'Directly contradicts an active freeze constraint.',
+  },
+  {
+    id: 'none-unrelated-same-team',
+    crossSession: true,
+    candidateTitle: 'Order standing desks for Shanghai office',
+    messageText: 'Can you review the Q4 hiring plan by Friday?',
+    expected: 'none',
+    rationale: 'Unrelated matters with no causal link.',
+  },
+  {
+    id: 'none-same-matter-update',
+    crossSession: true,
+    candidateTitle: '蓝桥合同审批单',
+    messageText: '蓝桥合同审批单我刚更新了附件版本',
+    expected: 'none',
+    rationale: 'Same matter update rather than a relation between two separate tasks.',
+  },
+]
+
+export interface RelationBenchResult {
+  total: number
+  passed: number
+  byKind: Record<RelationKindEval, { total: number; passed: number }>
+  multiAnchorBridged: boolean
+}
+
+/**
+ * Evaluates a supplied relation rubric classifier against `RELATION_BENCH_CASES`
+ * and verifies C2 multi-anchor bridging (`Fixed PROJ-123 in acme/web#456`).
+ */
+export async function evaluateRelationBench(
+  classify: (testCase: RelationBenchCase) => Promise<RelationKindEval> | RelationKindEval,
+): Promise<RelationBenchResult> {
+  const byKind: Record<RelationKindEval, { total: number; passed: number }> = {
+    wait: { total: 0, passed: 0 },
+    order: { total: 0, passed: 0 },
+    conflict: { total: 0, passed: 0 },
+    none: { total: 0, passed: 0 },
+  }
+  let passed = 0
+  for (const tc of RELATION_BENCH_CASES) {
+    byKind[tc.expected].total += 1
+    const got = await classify(tc)
+    if (got === tc.expected) {
+      passed += 1
+      byKind[tc.expected].passed += 1
+    }
+  }
+  const bridgeCheck = linkMessages([
+    { id: 'b1', stream: 'jira', ts: 1000, text: 'Tracking PROJ-123 rollout', author: 'u1', isSelf: false, gold: 'g1' },
+    { id: 'b2', stream: 'github', ts: 2000, text: 'Opened acme/web#456', author: 'u2', isSelf: false, gold: 'g1' },
+    { id: 'b3', stream: 'slack', ts: 3000, text: 'Fixed PROJ-123 in acme/web#456', author: 'u1', isSelf: true, gold: 'g1' },
+  ])
+  const multiAnchorBridged =
+    bridgeCheck.clusterOf('b1') === bridgeCheck.clusterOf('b2') &&
+    bridgeCheck.clusterOf('b2') === bridgeCheck.clusterOf('b3')
+  return { total: RELATION_BENCH_CASES.length, passed, byKind, multiAnchorBridged }
+}
+
 function runEvaluation() {
   const { values } = parseArgs({ options: {
     db: { type: 'string' }, owner: { type: 'string', default: 'owner' },
@@ -192,12 +314,33 @@ function runEvaluation() {
     const truePairs = new Set(world.blocks.map(([a, b]) => `${a}>${b}`))
     const predicted = full.relations.filter(rel => rel.relation_kind === 'BLOCKS')
       .map(rel => `${clueOfSituation.get(rel.src_node.slice(4))}>${clueOfSituation.get(rel.dst_node.slice(4))}`)
-    const relationPrecision = predicted.length ? predicted.filter(p => truePairs.has(p)).length / predicted.length : 1
+    // Blocker #4 fix: never claim precision=1 when 0 edges were predicted; report null transparently.
+    const relationPrecision = predicted.length ? predicted.filter(p => truePairs.has(p)).length / predicted.length : null
     const ablation = Object.fromEntries((['gh', 'sha', 'ticket', 'url', 'thread'] as const).map(kind => {
       const run = linkMessages(world.messages, { drop: new Set([kind]) })
       return [kind, Number((score.f1 - bcubed(world.messages, run.clusterOf).f1).toFixed(4))]
     }))
-    console.log(JSON.stringify({ messages: world.messages.length, ...score, relationPrecision, hubs: full.hubs, f1DropWithout: ablation }, null, 2))
+    const bridgeRun = linkMessages([
+      { id: 'b1', stream: 'jira', ts: 1000, text: 'Tracking PROJ-123 rollout', author: 'u1', isSelf: false, gold: 'g1' },
+      { id: 'b2', stream: 'github', ts: 2000, text: 'Opened acme/web#456', author: 'u2', isSelf: false, gold: 'g1' },
+      { id: 'b3', stream: 'slack', ts: 3000, text: 'Fixed PROJ-123 in acme/web#456', author: 'u1', isSelf: true, gold: 'g1' },
+    ])
+    const multiAnchorBridged =
+      bridgeRun.clusterOf('b1') === bridgeRun.clusterOf('b2') &&
+      bridgeRun.clusterOf('b2') === bridgeRun.clusterOf('b3')
+    console.log(JSON.stringify({
+      messages: world.messages.length,
+      ...score,
+      relationPrecision,
+      multiAnchorBridged,
+      relationBench: {
+        evaluated: false,
+        totalCases: RELATION_BENCH_CASES.length,
+        note: 'Invoke evaluateRelationBench(modelClassifier) with a real rubric classifier to score wait/order/conflict.',
+      },
+      hubs: full.hubs,
+      f1DropWithout: ablation,
+    }, null, 2))
   }
 }
 

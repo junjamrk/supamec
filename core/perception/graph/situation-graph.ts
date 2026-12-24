@@ -475,6 +475,35 @@ export class SituationGraph {
     const id = from.episode.episodeId
     if (this.resolver.isTombstoned(owner, `ep:${id}`, `sit:${into.situation.situationId}`) ||
         this.resolver.isTombstoned(owner, `ep:${into.episode.episodeId}`, `sit:${from.situation.situationId}`)) return
+    // Respect per-frame owner exclusions ("not in THIS clue", C4/C7) across both
+    // `clue_frame_exclusions` AND `matters.excluded_clue_frame_ids_json`.
+    const canonicalKeep = this.resolver.clues.index.find(owner, keep)
+    const hasExclusions = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clue_frame_exclusions'").get(),
+    )
+    if (hasExclusions && (
+      this.db.prepare('SELECT 1 FROM clue_frame_exclusions WHERE owner=? AND item_id IN (?,?) AND frame_id IN (?,?) LIMIT 1')
+        .get(owner, id, source.eventId, keep, canonicalKeep)
+      || this.db.prepare('SELECT 1 FROM clue_frame_exclusions WHERE owner=? AND item_id IN (?,?) AND frame_id IN (?,?) LIMIT 1')
+        .get(owner, into.episode.episodeId, match.eventId, keep, canonicalKeep)
+    )) return
+    const hasMatters = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get(),
+    )
+    if (hasMatters && this.db.prepare(`
+      SELECT 1 FROM matters
+      WHERE owner = ?
+        AND (matter_id IN (?,?,?,?) OR legacy_id IN (?,?,?,?)
+             OR EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value IN (?,?,?,?)))
+        AND EXISTS(SELECT 1 FROM json_each(excluded_clue_frame_ids_json) WHERE value IN (?,?))
+      LIMIT 1
+    `).get(
+      owner,
+      id, source.eventId, into.episode.episodeId, match.eventId,
+      id, source.eventId, into.episode.episodeId, match.eventId,
+      id, source.eventId, into.episode.episodeId, match.eventId,
+      keep, canonicalKeep,
+    )) return
     if (keep !== drop) {
       if (!this.resolver.clues.index.union(owner, keep, drop, `same_matter via ${id}`, at)) return
       this.loops.reassignSituation(drop, keep)

@@ -1,6 +1,7 @@
 import { twinRevisions } from '../reading/twin.ts'
 import { replyPermit, taskPermit } from '../reading/task-gate.ts'
 import { isDeepStrictEqual } from 'node:util'
+import { messageRefSchema, parseRef } from '../domain.ts'
 import type { Clock } from '../clock.ts'
 import type { SourceService } from '../connectors/source-service.ts'
 import type { SessionCheck, SessionPermit } from '../outbound/gate-types.ts'
@@ -10,7 +11,7 @@ import type { PersonalLedger } from '../personal/ledger.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Store } from '../storage/store.ts'
 import { cardOf } from './cards.ts'
-import { belongs, matchesThread, resolveDelivery, type Conversation } from './delivery.ts'
+import { belongs, matchesThread, resolveDelivery, resolveVerifiedDirectoryRoster, type Conversation } from './delivery.ts'
 import { sessionDirectory } from './providers.ts'
 import { currentReply } from './reply-context.ts'
 import { SessionPreferences } from './state.ts'
@@ -56,22 +57,43 @@ export async function sessionAllowed(
   const entry = await conversation(deps, owner, intent.project.slice('session/'.length))
   if (!entry || !belongs(entry, intent) || entry.record.level === 'observe') return false
   if (mode === 'settings') return settingsAllow(deps, owner, entry, intent) ? () => true : false
-  const delivery = await resolveDelivery(sources, entry)
+  const delivery = await resolveDelivery(sources, entry, deps.store)
   const { route, audience } = delivery
   if (route.grantVersion !== intent.grantVersion || route.sendChannel !== intent.sendChannel
     || !isDeepStrictEqual(intent.audience, audience)) return false
   // A member can become external without changing their ID. Recheck membership and affiliation.
-  if (mode === 'auto' && delivery.outsideMembers.length) return false
+  const ownerRef = parseRef(delivery.member)
+  const hasExternalInAudience = audience.some(ref => {
+    const parsed = parseRef(ref)
+    return parsed.tenant !== ownerRef.tenant || parsed.platform !== ownerRef.platform
+  })
+  if (mode === 'auto' && (delivery.outsideMembers.length > 0 || hasExternalInAudience)) return false
   if (!await matchesThread(deps.store, entry, delivery, intent, mode === 'auto')) return false
   const task = intent.sourceReply?.task
   const ready = task && await taskPermit(deps.store, owner, task, deps.clock.now().getTime())
   if (task && (!ready || task.proof !== ready.ticket.proof)) return false
   const items = intent.sourceReply?.obligations
   const pending = items && await replyPermit(deps.store, owner, items, deps.clock.now().getTime())
+  const card = cardOf(intent)
+  const groupRosterFresh = (): boolean => {
+    if (entry.seed.kind !== 'group') return true
+    if (!delivery.rosterVerified || audience.length < 2) return false
+    if (delivery.rosterSource === 'directory') {
+      const liveDir = resolveVerifiedDirectoryRoster(deps.store, delivery.target, delivery.member, entry.seed.authors)
+      if (!liveDir || !isDeepStrictEqual([...new Set(liveDir)].sort(), audience)) return false
+    }
+    if (card?.messageId) {
+      const parsedId = messageRefSchema.safeParse(card.messageId)
+      if (!parsedId.success) return false
+      const trig = deps.store.archive.forAccount(parsedId.data, { connector: entry.seed.source.id, sessionOwner: delivery.member })
+      if (!trig || (!trig.isSelf && !audience.includes(trig.author))) return false
+    }
+    return true
+  }
   const allowed = () => {
     if (ready && !ready.current() || items && !pending?.()) return false
     const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
-    if (mode === 'auto' && quickMuted(deps, owner, intent)) return false
+    if (mode === 'auto' && (quickMuted(deps, owner, intent) || !groupRosterFresh())) return false
     return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !!prefs && !prefs.muted && prefs.autonomyAt <= intent.createdAt) &&
       currentReply(deps.store, sources, entry, intent)
   }
@@ -82,8 +104,9 @@ export async function sessionAllowed(
     ? () => allowed() && isDeepStrictEqual(facts, twinRevisions(deps.store, owner, Object.keys(facts), deps.clock.now()))
     : allowed
   if (mode === 'approve') return permit
-  const card = cardOf(intent)
-  if (entry.seed.kind === 'group' && audience.length < 2) return false
+  // E5 (Blocker #3 & #4 fix): Automatic group sends strictly require a live verified complete group roster
+  // (re-checked synchronously inside `permit()`) that ALSO includes the triggering incoming message's author!
+  if (!groupRosterFresh()) return false
   if (!card || card.messageId !== intent.sourceAuto?.inboundMessageId || card.channel !== 'needs'
     || intent.redLines.length > 0 || !settingsAllow(deps, owner, entry, intent)) return false
   return permit

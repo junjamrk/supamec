@@ -204,6 +204,68 @@ export function ownerResults(
   return [...pending.reverse(), ...visible]
 }
 
+/**
+ * C6 (Major #12 fix): Groups briefing entries by each entry's OWN matter/clue frame
+ * (matching matter ID / legacy ID / entity refs / title first, falling back to a unique
+ * single-clue session only when unambiguous — never blindly using the latest session matter).
+ */
+export function groupBriefingEntriesByClue(
+  store: Access['store'],
+  owner: string,
+  entries: readonly (ReadingBriefEntry & { readonly matterId?: string; readonly clueFrameId?: string | null })[],
+): Array<{ readonly clueId: string | null; readonly clueTitle: string; readonly entries: readonly ReadingBriefEntry[] }> {
+  const db = store.rawDb
+  const hasMatters = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get())
+  const hasSituations = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='situations'").get())
+  const byMatterId = hasMatters
+    ? db.prepare(`
+        SELECT clue_frame_id FROM matters
+        WHERE owner = ? AND clue_frame_id IS NOT NULL
+          AND (matter_id = ? OR legacy_id = ? OR EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value = ?))
+        LIMIT 1
+      `)
+    : null
+  const bySessionDistinctClues = hasMatters
+    ? db.prepare(`
+        SELECT DISTINCT clue_frame_id FROM matters
+        WHERE owner = ? AND clue_frame_id IS NOT NULL
+          AND (primary_session_id = ? OR EXISTS(SELECT 1 FROM json_each(session_ids_json) WHERE value = ?))
+        LIMIT 2
+      `)
+    : null
+  const sitTitle = hasSituations
+    ? db.prepare('SELECT title FROM situations WHERE owner = ? AND situation_id = ? LIMIT 1')
+    : null
+
+  const groups = new Map<string, { clueId: string | null; clueTitle: string; entries: ReadingBriefEntry[] }>()
+  for (const entry of entries) {
+    let clueId: string | null = entry.clueFrameId ?? null
+    if (!clueId && byMatterId) {
+      const lookupId = entry.matterId ?? entry.id
+      const ownRow = byMatterId.get(owner, lookupId, lookupId, lookupId) as { clue_frame_id?: string } | undefined
+      if (ownRow?.clue_frame_id) clueId = String(ownRow.clue_frame_id)
+    }
+    if (!clueId && bySessionDistinctClues && entry.sessionId) {
+      const sessionClues = bySessionDistinctClues.all(owner, entry.sessionId, entry.sessionId) as Array<{ clue_frame_id?: string }>
+      // Only inherit a session clue when all framed matters in that session belong to ONE unambiguous clue.
+      if (sessionClues.length === 1 && sessionClues[0]?.clue_frame_id) {
+        clueId = String(sessionClues[0].clue_frame_id)
+      }
+    }
+    const key = clueId ?? '__other__'
+    let bucket = groups.get(key)
+    if (!bucket) {
+      const title = clueId && sitTitle
+        ? (sitTitle.get(owner, clueId) as { title?: string } | undefined)?.title
+        : undefined
+      bucket = { clueId, clueTitle: title ?? (clueId ? `线索 ${clueId.slice(0, 12)}` : '其他动态'), entries: [] }
+      groups.set(key, bucket)
+    }
+    bucket.entries.push(entry)
+  }
+  return [...groups.values()].sort((a, b) => Number(a.clueId === null) - Number(b.clueId === null) || b.entries.length - a.entries.length)
+}
+
 /** Enrich only the manual owner's response. Keep SSE, system notifications and the saved briefing untouched. */
 export function ownerDigest(graded: GradedDigest, entries: ReadingBriefEntry[], saved?: UnifiedBriefing) {
   if (!entries.length) return saved ? { ...graded, unified_briefing: saved } : graded
