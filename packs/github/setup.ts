@@ -60,8 +60,10 @@ export function createGitHubSetup(identify: Verify = verify): ConnectorSetup {
         state: 'input_required', step: 'connect',
         fields: [
           { name: 'token', label: 'GitHub token', secret: true },
-          { name: 'repositories', label: 'Repositories (optional owner/repo allowlist)', secret: false, placeholder: 'owner/repo1, owner/repo2' },
-          { name: 'localOnly', label: 'Local-only reading', secret: false },
+          { name: 'repositories', label: '只看这些仓库（可不填）', secret: false, placeholder: 'owner/repo1, owner/repo2' },
+          { name: 'localOnly', label: '内容能不能交给云端的智能体', secret: false, options: [
+            { value: 'false', label: '可以' }, { value: 'true', label: '不可以，只在本机处理' },
+          ] },
         ],
         hint: 'Leave blank to use an existing GitHub CLI or configured token.',
       }

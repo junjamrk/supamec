@@ -72,8 +72,8 @@ export function createLarkCliSource(factory?: CliFactory): SourceAdapter {
   const connectorId = 'feishu-cli'
   const cliFor = factory ?? localCli
   const login = localLogin({
-    connectorId, field: 'profile', label: 'Lark CLI profile', placeholder: 'default', selector: profileName,
-    hint: 'Install the official lark-cli and sign in with lark-cli auth login for this profile.',
+    connectorId, field: 'profile', label: 'lark-cli 的登录配置名', placeholder: 'default', selector: profileName,
+    hint: '先在终端装好飞书官方的 lark-cli，用 lark-cli auth login 登录，再填登录时用的配置名。没改过就是 default。',
     identify: profile => verifyUser(profile, cliFor(profile)),
   })
 

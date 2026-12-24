@@ -5,6 +5,8 @@ const text = z.string().trim().min(1).max(2000)
 export const connectorSetupFieldSchema = z.object({
   name: z.string().regex(/^[a-zA-Z][a-zA-Z0-9]{0,63}$/u), label: text, secret: z.boolean(),
   placeholder: z.string().max(200).optional(),
+  /** The values this field accepts. The first one is chosen until the owner picks another. */
+  options: z.array(z.object({ value: z.string().min(1), label: text }).strict()).min(2).max(12).optional(),
 }).strict()
 
 export type ConnectorSetupField = z.infer<typeof connectorSetupFieldSchema>

@@ -588,12 +588,16 @@ export function createCalendarSource(opts: {
           state: 'input_required',
           step: 'configure',
           fields: [
-            { name: 'mode', label: 'Mode (ics_url | ics_file | macos_eventkit)', secret: false, placeholder: 'ics_url' },
-            { name: 'url', label: 'ICS URL (optional)', secret: true, placeholder: 'https://…/calendar.ics' },
-            { name: 'filePath', label: 'Local .ics path (optional)', secret: false },
-            { name: 'label', label: 'Calendar name', secret: false, placeholder: 'Personal Calendar' },
+            { name: 'mode', label: '日历从哪来', secret: false, options: [
+              { value: 'ics_url', label: '订阅地址（.ics 链接）' },
+              { value: 'ics_file', label: '本机的 .ics 文件' },
+              { value: 'macos_eventkit', label: '这台 Mac 的系统日历（要先装 icalBuddy）' },
+            ] },
+            { name: 'url', label: '订阅地址', secret: true, placeholder: 'https://…/calendar.ics' },
+            { name: 'filePath', label: '.ics 文件的位置', secret: false },
+            { name: 'label', label: '给它起个名字', secret: false, placeholder: '我的日历' },
           ],
-          hint: 'Connect a read-only ICS subscription URL, local .ics file, or macOS EventKit calendar.',
+          hint: '只读。选「订阅地址」就填链接，选「本机的 .ics 文件」就填文件位置，系统日历两样都不用填。',
         }
       }
       if (parsed.data.mode === 'ics_url' && !parsed.data.url) throw new ConnectorSetupError(400, 'ICS URL is required')

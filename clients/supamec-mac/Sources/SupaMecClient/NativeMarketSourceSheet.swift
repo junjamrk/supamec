@@ -394,7 +394,12 @@ struct NativeMarketSourceSheet: View {
           VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: label).fontWeight(.medium)
             Group {
-              if field.secret {
+              if let options = field.options, let first = options.first {
+                Picker(label, selection: Binding(get: { values[field.name] ?? first.value }, set: { values[field.name] = $0 })) {
+                  ForEach(options, id: \.value) { Text(verbatim: $0.label).tag($0.value) }
+                }
+                .labelsHidden()
+              } else if field.secret {
                 SecureField(label, text: binding(field.name), prompt: Text(verbatim: field.placeholder ?? ""))
               } else {
                 TextField(label, text: binding(field.name), prompt: Text(verbatim: field.placeholder ?? ""))
@@ -557,7 +562,7 @@ struct NativeMarketSourceSheet: View {
     if let step {
       body["step"] = .string(step.step)
       for field in step.fields {
-        let value = values[field.name] ?? ""
+        let value = values[field.name] ?? field.options?.first?.value ?? ""
         if ["slack.user", "telegram.user"].contains(source.id), value.isEmpty {
           error = sessionText("source_invalid")
           return
