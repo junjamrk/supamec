@@ -86,6 +86,10 @@ final class ChiefDraft: ObservableObject {
   @Published var local: [DeskChiefMessage] = []
   @Published var thinking = false
   @Published var progress: (id: String, text: String)?
+  @Published var activeToolCalls: [ChiefStreamingToolCard] = []
+  @Published var heartbeatSeconds = 0
+  @Published var selfCheckAttempt = 0
+  @Published var liveAppPreviews: [ChiefInlineAppPreviewItem] = []
   @Published var loadFailure: CoreError?
   var accessDenied: Bool { loadFailure == .identityChanged }
   var historyRequest = UUID()
@@ -120,6 +124,7 @@ public final class SessionNavigation: ObservableObject {
   @Published public var brainTab: SessionBrainTab = .you
   @Published public var settingsTab: SessionSettingsTab = .market
   @Published public var sheet: SessionSheet?
+  @Published public var chiefFocus: ChiefSurfaceFocusTarget?
   @Published public private(set) var failed = false
   @Published public private(set) var briefingAt: Int?
   @Published public private(set) var nextBriefingAt: Int?
@@ -140,10 +145,18 @@ public final class SessionNavigation: ObservableObject {
   private var owner: String?
   private var chiefModel: String?
   fileprivate var draft: ChiefDraft?
+  var activeDraft: ChiefDraft? { draft }
   private var draftMask: AnyCancellable?
   var onClearChief: (() -> Void)?
 
   public init() {}
+
+  public func modifyWithChief(_ target: ChiefSurfaceFocusTarget) {
+    chiefFocus = target
+    if let chiefRow = chief {
+      open(chiefRow.id)
+    }
+  }
 
   func chiefDraft(_ context: SessionContext, session: SessionRecord) -> ChiefDraft {
     if let draft, draft.matches(context, session: session) { return draft }
@@ -214,7 +227,7 @@ public final class SessionNavigation: ObservableObject {
   }
   /// Back from an execution goes where the web's header icon does: the chief's conversation for the chief's own
   /// executions, else the worktree room holding the run, else the assistant's page.
-  public func backFromExecution(runID: String?, specID: String?) {
+  public func backFromExecution(runID: String? = nil, specID: String? = nil) {
     let origin = previous
     previous = nil
     if let specID, specID == chief?.specId { return showChief() }
@@ -295,6 +308,7 @@ public final class SessionNavigation: ObservableObject {
   }
 
   public func clear() {
+    chiefFocus = nil
     onClearChief?()
     draft = nil
     draftMask = nil
@@ -320,6 +334,9 @@ public final class SessionNavigation: ObservableObject {
   }
 
   public func reload(_ client: CoreClient) async {
+    if let prev = self.client, prev.baseURL != client.baseURL || prev.token != client.token {
+      clear()
+    }
     self.client = client
     let version = UUID()
     request = version
@@ -337,6 +354,8 @@ public final class SessionNavigation: ObservableObject {
       owner = next
       let nextChief = updated.first { $0.kind == .superagent }
       if let chief, chief.id != nextChief?.id || chief.specId != nextChief?.specId {
+        chiefFocus = nil
+        onClearChief?()
         draft = nil
         chiefModel = nil
       }

@@ -3,6 +3,7 @@ import { readReading, readingSection } from './reading-ui.js'
 
 const path = '/core/models/connections'
 const programPath = '/core/runtimes/programs'
+const INSTALLABLE_PROGRAMS = new Set(['claude-code', 'codex', 'antigravity', 'pi'])
 const pick = (key, value) => key === value ? ' selected' : ''
 const checked = condition => condition ? ' checked' : ''
 const note = text => `<span class="text-xs muted">${text}</span>`
@@ -20,12 +21,33 @@ export function connectionError(error) {
 }
 
 export async function readConnections(ctx, tab) {
-  const { programs } = await ctx.apiPost(programPath)
-  if (tab === 'assistants') return { programs }
-  const [state, { presets }, { services }, usage] = await Promise.all([
-    ctx.apiGet(path), ctx.apiGet(path + '/catalog'), ctx.apiPost(path + '/local'), readReading(ctx),
+  const [{ programs }, regRes, routingRes] = await Promise.all([
+    ctx.apiPost(programPath),
+    ctx.apiGet(path + '/registry').catch(() => ({ agents: [] })),
+    ctx.apiGet(path + '/routing'),
   ])
-  return { programs, ...state, presets, services, usage: { ...usage, programs } }
+  const acpAgents = Array.isArray(regRes?.agents) ? regRes.agents : (Array.isArray(regRes?.items) ? regRes.items : [])
+  const network = routingRes?.network ?? null
+  if (network && !ctx.state.onboardNetMirrorEdited && !ctx.state.onboardNetProxyEdited) {
+    ctx.state.onboardNet = {
+      npmRegistryMirror: network.npmRegistry ?? '',
+      httpsProxy: network.proxyUrl ?? '',
+    }
+  }
+  if (tab === 'assistants') {
+    const state = await ctx.apiGet(path)
+    return { programs, acpAgents, network, thinking: state?.thinking, reading: state?.reading, subscriptions: state?.subscriptions ?? [] }
+  }
+  let liveUsage = null
+  let liveUsageError = null
+  const [state, { presets }, { services }, usage] = await Promise.all([
+    ctx.apiGet(path),
+    ctx.apiGet(path + '/catalog'),
+    ctx.apiPost(path + '/local'),
+    readReading(ctx),
+    ctx.apiGet('/core/models/usage').then(r => { liveUsage = r }, err => { liveUsageError = err }),
+  ])
+  return { programs, acpAgents, network, ...state, presets, services, liveUsage, liveUsageError, usage: { ...usage, programs } }
 }
 
 export function connectionSections(ctx, resource, action, open) {
@@ -40,12 +62,132 @@ export function connectionSections(ctx, resource, action, open) {
     await ctx.refresh()
   }
 
+  function mirrorInputs() {
+    const st = (ctx.state.onboardNet ??= { npmRegistryMirror: '', httpsProxy: '' })
+    return `<details class="stack-sm text-xs" data-onboard-net>
+      <summary style="cursor:pointer;font-weight:600">${esc(t('onboard_mirror_title'))}</summary>
+      <div class="row-wrap" style="gap:8px;margin-top:6px">
+        <label class="stack-sm" style="flex:1">${esc(t('onboard_npm_mirror'))}
+          <input class="inline-input mono" data-net-mirror value="${esc(st.npmRegistryMirror)}" placeholder="${esc(t('onboard_npm_mirror_ph'))}">
+        </label>
+        <label class="stack-sm" style="flex:1">${esc(t('onboard_proxy_url'))}
+          <input class="inline-input mono" data-net-proxy value="${esc(st.httpsProxy)}" placeholder="${esc(t('onboard_proxy_ph'))}">
+        </label>
+      </div>
+    </details>`
+  }
+
+  async function saveNetworkSettingsIfEdited() {
+    if (!ctx.state.onboardNetMirrorEdited && !ctx.state.onboardNetProxyEdited) return
+    const routing = await ctx.apiGet(path + '/routing')
+    const existing = routing?.network ?? {}
+    const net = ctx.state.onboardNet ?? {}
+    const mirror = ctx.state.onboardNetMirrorEdited
+      ? (String(net.npmRegistryMirror ?? '').trim() || null)
+      : (existing.npmRegistry ?? null)
+    const proxy = ctx.state.onboardNetProxyEdited
+      ? (String(net.httpsProxy ?? '').trim() || null)
+      : (existing.proxyUrl ?? null)
+    await ctx.apiWrite('PUT', path + '/network', {
+      npmRegistry: mirror,
+      proxyUrl: proxy,
+    })
+    ctx.state.onboardNetMirrorEdited = false
+    ctx.state.onboardNetProxyEdited = false
+  }
+
+  async function installProgramWithProgress(programId, labelText, btnEl, fromRegistry = false) {
+    if (!fromRegistry && !INSTALLABLE_PROGRAMS.has(programId)) {
+      throw new Error(t('connect_program_missing'))
+    }
+    const net = ctx.state.onboardNet ?? {}
+    const mirror = net.npmRegistryMirror?.trim() || ''
+    const proxy = net.httpsProxy?.trim() || ''
+    const started = Date.now()
+    const origText = btnEl?.textContent ?? ''
+    const tick = btnEl ? setInterval(() => {
+      if (!btnEl.isConnected) return
+      const sec = Math.max(1, Math.round((Date.now() - started) / 1000))
+      btnEl.textContent = t('onboard_installing', { name: labelText, sec })
+    }, 1000) : null
+    if (btnEl) {
+      btnEl.disabled = true
+      btnEl.textContent = t('onboard_installing', { name: labelText, sec: 1 })
+    }
+    try {
+      await saveNetworkSettingsIfEdited()
+      if (fromRegistry) {
+        await ctx.apiPost(path + '/registry', {
+          id: programId,
+          ...(mirror ? { registry: mirror } : {}),
+          ...(proxy ? { proxyUrl: proxy } : {}),
+        })
+      } else {
+        await ctx.apiPost(programPath + '/install', { id: programId })
+      }
+      await refresh()
+    } finally {
+      if (tick) clearInterval(tick)
+      if (btnEl?.isConnected) {
+        btnEl.disabled = false
+        btnEl.textContent = origText
+      }
+    }
+  }
+
   function programs() {
-    const heading = group(t('connect_programs'))
+    const heading = group(t('onboard_tier1_title'), t('onboard_tier1_note'))
     if (!data) return heading + status()
-    const installed = data.programs.filter(p => p.state !== 'not_installed' || (p.edited && p.specId))
-    const rows = installed.map(p => {
+    const tier1Order = ['claude-code', 'codex', 'antigravity', 'pi']
+    const byId = new Map((data.programs ?? []).map(p => [p.id, p]))
+    const ordered = [
+      ...tier1Order.map(id => byId.get(id)).filter(Boolean),
+      ...(data.programs ?? []).filter(p => !tier1Order.includes(p.id)),
+    ]
+    const activeThinking = data.thinking
+    const activeReading = data.reading
+    const subs = new Set(data.subscriptions ?? [])
+
+    const rows = ordered.map(p => {
       const actions = []
+      const isChief = activeThinking?.kind === 'program' && activeThinking.id === p.id
+      const isActiveReadingProg = activeReading?.kind === 'program' && activeReading.id === p.id
+      const isReadingSub = isActiveReadingProg || subs.has(p.id)
+      const needsInstall = INSTALLABLE_PROGRAMS.has(p.id) && ['not_installed', 'adapter_missing', 'too_old'].includes(p.state)
+
+      if (needsInstall) {
+        const installLabel = p.state === 'adapter_missing'
+          ? t('onboard_install_adapter')
+          : t('onboard_install_btn', { name: p.label })
+        actions.push(`<button type="button" class="btn-ink-sm" data-install-prog="${esc(p.id)}" data-prog-label="${esc(p.label)}">${esc(installLabel)}</button>`)
+      } else if (p.state === 'ready') {
+        if (isChief) {
+          actions.push(badge('badge-purple', t('onboard_in_use')))
+        } else {
+          actions.push(button(t('onboard_use_chief'), async () => {
+            await useSource(ctx, 'thinking', { kind: 'program', id: p.id, model: '' }, true)
+            await refresh()
+          }, `data-program-use="${esc(p.id)}"`))
+        }
+      } else if (p.state === 'signed_out') {
+        actions.push(note(esc(t('onboard_login_in_app', { name: p.label }))))
+      }
+
+      if (p.canRead && p.state === 'ready' && p.id !== 'pi') {
+        actions.push(`<button type="button" role="switch" aria-checked="${isReadingSub}" title="${esc(t('onboard_sub_unattended'))}"
+          class="pc-switch ${isReadingSub ? 'on' : ''}" ${action(async () => {
+            const nextEnabled = !isReadingSub
+            await ctx.apiWrite('PUT', path + '/subscriptions', { programId: p.id, enabled: nextEnabled, acknowledged: true })
+            if (nextEnabled) {
+              await useSource(ctx, 'reading', { kind: 'program', id: p.id, model: '' }, true)
+            } else if (isActiveReadingProg) {
+              // Only clear `reading` when THIS subscription program was the active reading source (#17)
+              await useSource(ctx, 'reading', null, true)
+            }
+            await refresh()
+          })}><span class="pc-switch-knob"></span></button>`)
+      }
+
       if (p.action) actions.push(button(t('connect_copy'), async () => {
         await navigator.clipboard.writeText(p.action.command)
         ctx.openInfo(esc(p.label), t('connect_copied'))
@@ -57,14 +199,103 @@ export function connectionSections(ctx, resource, action, open) {
         }, `data-program-hide="${esc(p.id)}"`))
       }
       const unavailable = !['ready', 'unknown'].includes(p.state) && p.edited
+      const stateKey = 'connect_' + p.state
       return item({
         title: esc(p.label),
-        badge: badge(p.state === 'ready' ? 'badge-green' : 'badge-warn', t('connect_' + p.state)),
-        desc: [p.version, p.canRead && t('connect_can_read'), unavailable && t('connect_unavailable')].filter(Boolean).map(esc).join(' · '),
-        meta: p.action ? `<code>${esc(p.action.command)}</code>` : '', actions: actions.join(''),
+        badge: badge(p.state === 'ready' ? 'badge-green' : p.state === 'not_installed' ? 'badge-neutral' : 'badge-warn', t(stateKey)),
+        desc: [p.version, p.canRead && t('connect_can_read'), isReadingSub && p.id !== 'pi' && t('onboard_sub_unattended'), unavailable && t('connect_unavailable')].filter(Boolean).map(esc).join(' · '),
+        meta: p.action ? `<code>${esc(p.action.command)}</code>` : '',
+        actions: actions.join(''),
       })
     })
-    return heading + (rows.join('') || note(t('connect_none'))) + `<div class="row-wrap">${rescan()}</div>`
+
+    const registryRows = (data.acpAgents ?? [])
+      .filter(ag => ag?.id && !byId.has(ag.id))
+      .map(ag => item({
+        title: esc(ag.name || ag.label || ag.id),
+        badge: badge(ag.installed ? 'badge-green' : 'badge-neutral', 'ACP'),
+        desc: esc(ag.description || ag.package || ag.id),
+        actions: ag.installed ? '' : `<button type="button" class="btn-pill" data-install-prog="${esc(ag.id)}" data-install-registry="1" data-prog-label="${esc(ag.name || ag.id)}">${esc(t('onboard_install_btn', { name: ag.name || ag.id }))}</button>`,
+      }))
+
+    return heading +
+      (rows.join('') || note(t('connect_none'))) +
+      (registryRows.length ? group(t('onboard_acp_registry')) + registryRows.join('') : '') +
+      `<div class="panel-card" style="padding:10px 12px;margin-top:6px">${mirrorInputs()}<div class="text-xs muted">${esc(t('onboard_sub_priority_note'))}</div></div>` +
+      `<div class="row-wrap">${rescan()}</div>`
+  }
+
+  function usageMeterHtml() {
+    const live = data?.liveUsage
+    const liveErr = data?.liveUsageError
+    const u = data?.usage
+    if (!live && !liveErr && !u) return ''
+    const limits = u?.limits
+    const currentRows = Array.isArray(limits?.current) ? limits.current : []
+    const liveLimitRow = currentRows.find(row => row.pool === limits?.pool && row.lane === 'live') ?? currentRows[0] ?? null
+    const usedEvents = Number(liveLimitRow?.used ?? u?.used ?? u?.eventsUsed ?? 0)
+    const rawLimit = liveLimitRow ? liveLimitRow.ceiling : (u?.dailyLimit ?? u?.eventsLimit ?? u?.ceiling ?? null)
+    const limitLabel = Number.isFinite(rawLimit) && rawLimit > 0 ? String(rawLimit) : t('onboard_no_ceiling')
+
+    if (liveErr || !live) {
+      return group(t('onboard_usage_meter')) + item({
+        title: t('onboard_usage_meter'),
+        badge: badge('badge-warn', t('source_failed')),
+        desc: esc(liveErr?.message || t('onboard_usage_failed')),
+        meta: esc(`${usedEvents} / ${limitLabel}`),
+      })
+    }
+    const totals = live?.totals ?? {}
+    const tokens = (Number(totals.input) || 0) + (Number(totals.output) || 0)
+    const cost = Number(totals.costUsd ?? 0).toFixed(4)
+    return group(t('onboard_usage_meter')) + item({
+      title: t('onboard_usage_meter'),
+      badge: badge('badge-green', t('onboard_live_badge')),
+      desc: esc(t('onboard_usage_summary', { tokens, cost, used: usedEvents, limit: limitLabel })),
+      meta: esc(t('onboard_sub_priority_note')),
+    })
+  }
+
+  function quickConnectCardHtml() {
+    const presets = data?.presets ?? []
+    const defaultId = presets.find(p => p.id === 'deepseek')?.id ?? presets[0]?.id ?? 'custom'
+    return `<form class="panel-card" data-quick-connect autocomplete="off" style="padding:14px;gap:10px;background:var(--sm-surface,#FFF8F0);border:1.5px solid var(--pc-ink,#18181B)">
+      <div>
+        <strong>${esc(t('onboard_quick_title'))}</strong>
+        <div class="text-xs muted">${esc(t('onboard_quick_note'))}</div>
+      </div>
+      <div class="row-wrap" style="gap:10px">
+        <label class="stack-sm text-xs" style="flex:1;min-width:180px">${esc(t('onboard_provider'))}
+          <select name="presetId" class="inline-input">
+            ${presets.map(p => `<option value="${esc(p.id)}"${pick(p.id, defaultId)}>${esc(p.name)}</option>`).join('')}
+            <option value="custom">${esc(t('connect_custom'))}</option>
+          </select>
+        </label>
+        <label class="stack-sm text-xs" style="flex:1;min-width:200px">${esc(t('onboard_api_key'))}
+          <input name="secret" type="password" class="inline-input" required autocomplete="new-password" spellcheck="false" placeholder="${esc(t('onboard_api_key_ph'))}">
+        </label>
+      </div>
+      <div class="row-wrap" data-quick-custom hidden style="gap:10px">
+        <label class="stack-sm text-xs" style="flex:2;min-width:200px">${esc(t('connect_endpoint'))}
+          <input name="baseUrl" type="url" class="inline-input mono" placeholder="https://api.example.com/v1">
+        </label>
+        <label class="stack-sm text-xs" style="flex:1">${esc(t('connect_protocol'))}
+          <select name="wireApi" class="inline-input">
+            <option value="chat">${esc(t('connect_proto_chat'))}</option>
+            <option value="responses">${esc(t('connect_proto_responses'))}</option>
+            <option value="anthropic">${esc(t('connect_proto_anthropic'))}</option>
+          </select>
+        </label>
+      </div>
+      <label class="stack-sm text-xs">${esc(t('onboard_model_opt'))}
+        <input name="model" class="inline-input mono" placeholder="deepseek-chat / qwen-max / claude-sonnet-4-5">
+      </label>
+      ${mirrorInputs()}
+      <div class="between row-wrap" style="gap:8px">
+        <span role="status" class="text-xs" data-quick-status></span>
+        <button type="submit" class="btn-ink">${esc(t('onboard_test_connect'))}</button>
+      </div>
+    </form>`
   }
 
   function providers() {
@@ -106,12 +337,103 @@ export function connectionSections(ctx, resource, action, open) {
       title: esc(server.name), desc: esc(server.baseUrl),
       actions: button(t('settings_add_provider'), () => wizard(ctx, data, open, refresh, { server })),
     }))
-    return readingSection(ctx, data.usage, action, open) + group(t('connect_roles')) + roles.join('') +
+    return quickConnectCardHtml() + usageMeterHtml() + readingSection(ctx, data.usage, action, open) + group(t('connect_roles')) + roles.join('') +
       group(t('settings_providers')) + (rows.join('') || note(t('settings_empty_providers'))) +
       `<button class="sx-add" data-provider-add ${action(() => wizard(ctx, data, open, refresh))}>${icon('plus', 14)} ${t('settings_add_provider')}</button>` +
       group(t('connect_servers')) + (locals.join('') || note(t('connect_servers_empty'))) + `<div class="row-wrap">${rescan()}</div>`
   }
-  return { programs, providers }
+
+  function bind(root) {
+    if (!root) return
+    root.querySelectorAll('[data-net-mirror]').forEach(inp => {
+      inp.oninput = () => {
+        ;(ctx.state.onboardNet ??= {}).npmRegistryMirror = inp.value
+        ctx.state.onboardNetMirrorEdited = true
+      }
+      inp.onchange = () => void ctx.run(saveNetworkSettingsIfEdited)
+    })
+    root.querySelectorAll('[data-net-proxy]').forEach(inp => {
+      inp.oninput = () => {
+        ;(ctx.state.onboardNet ??= {}).httpsProxy = inp.value
+        ctx.state.onboardNetProxyEdited = true
+      }
+      inp.onchange = () => void ctx.run(saveNetworkSettingsIfEdited)
+    })
+    root.querySelectorAll('[data-install-prog]').forEach(btn => {
+      btn.onclick = () => ctx.run(async () => {
+        await installProgramWithProgress(btn.dataset.installProg, btn.dataset.progLabel || btn.dataset.installProg, btn, btn.dataset.installRegistry === '1')
+      })
+    })
+    const form = root.querySelector('[data-quick-connect]')
+    if (!form || !data) return
+    const presetSel = form.elements.presetId
+    const customWrap = form.querySelector('[data-quick-custom]')
+    const syncPreset = () => {
+      const preset = (data.presets ?? []).find(p => p.id === presetSel.value)
+      const isCustom = presetSel.value === 'custom' || !preset || preset.endpoints?.some(e => e.baseUrl.includes('{'))
+      customWrap.hidden = !isCustom
+      form.elements.baseUrl.required = isCustom
+    }
+    presetSel.onchange = syncPreset
+    syncPreset()
+
+    form.onsubmit = ev => {
+      ev.preventDefault()
+      const statusEl = form.querySelector('[data-quick-status]')
+      const submitBtn = form.querySelector('button[type="submit"]')
+      const secret = form.elements.secret.value.trim()
+      form.elements.secret.value = ''
+      if (!secret || submitBtn.disabled) return
+      const preset = (data.presets ?? []).find(p => p.id === presetSel.value)
+      const isCustom = !customWrap.hidden
+      const ep = isCustom
+        ? { baseUrl: form.elements.baseUrl.value.trim(), wireApi: form.elements.wireApi.value }
+        : (preset?.endpoints?.[0] ?? { baseUrl: '', wireApi: 'chat' })
+      const snapName = preset?.name ?? (new URL(ep.baseUrl).hostname || 'Custom')
+      const snapBaseUrl = ep.baseUrl
+      const snapWireApi = ep.wireApi
+      const model = form.elements.model.value.trim()
+
+      void ctx.run(async () => {
+        submitBtn.disabled = true
+        statusEl.textContent = t('onboard_connecting')
+        try {
+          await saveNetworkSettingsIfEdited()
+          const piProg = (data.programs ?? []).find(p => p.id === 'pi')
+          if (piProg && ['not_installed', 'too_old', 'adapter_missing'].includes(piProg.state)) {
+            await installProgramWithProgress('pi', 'Pi', submitBtn)
+          }
+          const connected = await ctx.apiPost(path + '/connect', {
+            name: snapName,
+            baseUrl: snapBaseUrl,
+            wireApi: snapWireApi,
+            secret,
+            ...(model ? { model } : {}),
+          })
+          const connectedProviderId = connected?.provider?.id ?? connected?.id ?? connected?.selected?.id ?? null
+          let freshState = await ctx.apiGet(path)
+          const chosenTarget = connected?.selected ?? (connectedProviderId
+            ? { kind: 'provider', id: connectedProviderId, model: model || connected?.provider?.defaultModel || '' }
+            : freshState?.thinking)
+          if (chosenTarget && !freshState?.reading) {
+            await useSource(ctx, 'reading', chosenTarget, true).catch(() => null)
+            freshState = await ctx.apiGet(path)
+          }
+          const expectedId = connectedProviderId ?? chosenTarget?.id ?? null
+          const thinkingBoundToNew = Boolean(freshState?.thinking && (!expectedId || freshState.thinking.id === expectedId))
+          const readingBoundToNew = Boolean(freshState?.reading && (!expectedId || freshState.reading.id === expectedId))
+          statusEl.textContent = t(thinkingBoundToNew && readingBoundToNew ? 'onboard_connected_both' : 'onboard_connected_thinking_only')
+          await refresh()
+        } catch (err) {
+          statusEl.textContent = connectionError(err)
+        } finally {
+          if (submitBtn.isConnected) submitBtn.disabled = false
+        }
+      })
+    }
+  }
+
+  return { programs, providers, bind }
 }
 
 function bindSubmit(modal, submit) {
@@ -207,9 +529,10 @@ function wizard(ctx, data, open, refresh, { provider, server } = {}) {
         (provider ? note(t('connect_url_changed')) : '')
     } else if (stage === 2) {
       const keep = provider?.keyStored && baseUrl === provider.baseUrl
+      const protoLabels = [t('connect_proto_chat'), t('connect_proto_responses'), t('connect_proto_anthropic')]
       html = note(esc(baseUrl)) +
         field(t('connect_named'), `<input class="inline-input" name="title" value="${esc(name)}" required maxlength="80">`) +
-        field(t('connect_protocol'), `<select class="inline-input" name="wire">${['chat', 'responses', 'anthropic'].map((id, i) => option(id, ['Chat Completions', 'Responses', 'Anthropic Messages'][i], wire)).join('')}</select>`) +
+        field(t('connect_protocol'), `<select class="inline-input" name="wire">${['chat', 'responses', 'anthropic'].map((id, i) => option(id, protoLabels[i], wire)).join('')}</select>`) +
         field(t('connect_decision'), `<select class="inline-input" name="native">${option('',t('connect_auto'),native)}${option('chat',t('connect_chat'),native)}${option('openai',t('connect_native'),native)}${option('systemone','System One',native)}</select>`) +
         field(t('connect_key'), '<input class="inline-input" type="password" name="secret" autocomplete="new-password" maxlength="4096" spellcheck="false">') +
         note(t('connect_secret_note')) + (keep ? note(t('connect_secret_keep')) + check('clear', t('settings_remove_key'), clearSecret) : '') +

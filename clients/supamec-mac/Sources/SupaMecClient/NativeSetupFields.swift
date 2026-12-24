@@ -31,6 +31,19 @@ struct NativeSetupFields<Automations: View>: View {
       row("model", "setup_model") { modelField } action: {
         Button(sessionText("setup_change")) { editingModel.toggle() }
       }
+      row("description", "setup_description") {
+        TextField(sessionText("setup_description_ph"), text: $draft.descriptionText, axis: .vertical)
+          .lineLimit(1...3)
+          .accessibilityIdentifier("setup.description")
+      }
+      row("permission", "setup_permission") {
+        Picker(sessionText("setup_permission"), selection: $draft.workspacePermission) {
+          Text(sessionText("setup_perm_readonly")).tag("read_only")
+          Text(sessionText("setup_perm_worktree")).tag("accept_edits")
+        }
+        .labelsHidden()
+        .accessibilityIdentifier("setup.permission")
+      }
       row("brief", "setup_brief") {
         TextEditor(text: $draft.instructions)
           .font(.body)
@@ -38,6 +51,28 @@ struct NativeSetupFields<Automations: View>: View {
           .frame(minHeight: 64)
           .accessibilityLabel(sessionText("setup_brief"))
           .accessibilityIdentifier("setup.instructions")
+      }
+      row("limits", "setup_turn_limits") {
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 3) {
+            Text(sessionText("setup_limit_steps")).font(.caption2).foregroundStyle(.secondary)
+            TextField("12", text: $draft.maxTurnsText).textFieldStyle(.roundedBorder)
+          }
+          VStack(alignment: .leading, spacing: 3) {
+            Text(sessionText("setup_limit_tokens")).font(.caption2).foregroundStyle(.secondary)
+            TextField("160000", text: $draft.maxTokensText).textFieldStyle(.roundedBorder)
+          }
+          VStack(alignment: .leading, spacing: 3) {
+            Text(sessionText("setup_limit_seconds")).font(.caption2).foregroundStyle(.secondary)
+            TextField("120", text: $draft.timeoutSecondsText).textFieldStyle(.roundedBorder)
+          }
+        }
+      } action: {
+        Button(sessionText("setup_limit_restore")) {
+          draft.maxTurnsText = ""
+          draft.maxTokensText = ""
+          draft.timeoutSecondsText = ""
+        }
       }
       if original != nil {
         row("skills", "setup_skills") {

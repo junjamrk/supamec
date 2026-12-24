@@ -51,6 +51,19 @@ struct ChatView: View {
     .id("\(prefs.language)|\(themeStore.active.id)")
     .foregroundStyle(Theme.ink).preferredColorScheme(themeStore.active.isDark ? .dark : .light)
     .background(Theme.surface).ignoresSafeArea()
+    .toolbar {
+      if inbox.personalInbox != nil {
+        ToolbarItem(placement: .automatic) {
+          Button {
+            openAgents()
+          } label: {
+            Label(sessionText("cockpit_open_btn"), systemImage: "gauge.with.needle")
+          }
+          .help(sessionText("cockpit_title"))
+          .accessibilityIdentifier("chat.toolbar.cockpit")
+        }
+      }
+    }
     .buttonStyle(.plain)
     .disabled(inbox.groupEditor != nil)
     .accessibilityHidden(inbox.groupEditor != nil)

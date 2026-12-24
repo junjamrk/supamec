@@ -3,6 +3,9 @@ import { catalogCopy, t } from './i18n.js'
 import { chiefSetupId, whenRevealed } from './session-view.js'
 import { computerRow, loadComputerSummary } from './computer-ui.js'
 import { sourceSections } from './source-ui.js'
+import { bindUnifiedStoreControls, renderUnifiedStoreHtml } from './app-store-ui.js'
+import { outboundSettingsRowsHtml } from './outbound-mode-ui.js'
+import { renderWeeklyDecisionLogHtml } from './decision-log-ui.js'
 
 const ACTIONS = ['local_work', 'draft', 'reply_1to1', 'group_post', 'pr_comment_push', 'calendar_change', 'computer_use']
 const AUDIENCES = ['self', 'known_1to1', 'group', 'external']
@@ -128,7 +131,7 @@ function reviewGrant(ctx, app, command) {
   })
 }
 
-export function settingsPage(ctx, catalog, sourceRequest, resource) {
+export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) {
   const { ws = {}, esc, text, icon, pill, item, group, badge, frame, assistantName } = ctx
   const { packs = [], sources = [], models = [], setups = {}, settings = {} } = ws
   const { summary = {}, matrix, hardRule, packActions = [], mcpServers } = settings
@@ -162,6 +165,21 @@ export function settingsPage(ctx, catalog, sourceRequest, resource) {
   }
 
   function market() {
+    const sourceDirectoryHtml = directory?.market() ?? (group(t('settings_sources'), t('package_sources_note')) +
+      (sources.map(source => item({
+        title: text(source.name), badge: source.risk ? badge('badge-warn', text(source.risk)) : '',
+        desc: text(source.can), meta: source.note ? text(source.note) : '',
+        actions: source.on ? badge('badge-green', t('settings_connected')) : badge('badge-neutral', t('settings_disconnected')),
+      })).join('') || empty(remote ? 'settings_owner_only' : 'settings_empty_sources')))
+    if (!remote && catalog?.value) {
+      return renderUnifiedStoreHtml(ctx, {
+        apps,
+        builtInPacks: packs.filter(pack => !apps.some(app => app.id === pack.id)),
+        sourceDirectoryHtml,
+        action,
+        openModal: settingsModal,
+      })
+    }
     const notice = !catalog ? empty('settings_owner_only') : catalog.loading ? empty('package_catalog_loading') :
       catalog.error ? `<div role="alert">${t('package_catalog_failed')} ${button(t('tree_retry'), ctx.reloadCatalog)}</div>` : ''
     const builtIn = packs.filter(pack => !apps.some(app => app.id === pack.id)).map(pack => item({
@@ -173,12 +191,7 @@ export function settingsPage(ctx, catalog, sourceRequest, resource) {
     })).join('')
     return group(t('settings_packs'), t('settings_packs_note')) +
       (builtIn + apps.map(appRow).join('') + notice || empty('settings_empty_packs')) +
-      (directory?.market() ?? group(t('settings_sources'), t('package_sources_note')) +
-      (sources.map(source => item({
-        title: text(source.name), badge: source.risk ? badge('badge-warn', text(source.risk)) : '',
-        desc: text(source.can), meta: source.note ? text(source.note) : '',
-        actions: source.on ? badge('badge-green', t('settings_connected')) : badge('badge-neutral', t('settings_disconnected')),
-      })).join('') || empty(remote ? 'settings_owner_only' : 'settings_empty_sources')))
+      sourceDirectoryHtml
   }
 
   function connected() {
@@ -233,11 +246,27 @@ export function settingsPage(ctx, catalog, sourceRequest, resource) {
           <tbody>${matrix.actions.map(row).join('')}</tbody>
         </table></div>`
       : empty('settings_empty_matrix')
+    const outboundRows = !remote
+      ? (extra.outboundState
+          ? outboundSettingsRowsHtml(ctx, extra.outboundState, action, settingsModal)
+          : extra.outboundError
+            ? `<div role="alert" class="panel-warn">${esc(extra.outboundError?.message || t('session_unavailable'))}</div>`
+            : '')
+      : ''
+    const decisionRows = !remote
+      ? (extra.weeklyReport
+          ? renderWeeklyDecisionLogHtml(ctx, extra.weeklyReport)
+          : extra.weeklyError
+            ? `<div role="alert" class="panel-warn">${esc(extra.weeklyError?.message || t('auto_results_failed'))}</div>`
+            : '')
+      : ''
     return `<div class="mec-fold-card sx-note"><span>${t('settings_eager_note')}</span>${ctx.eagerBar('global', { label: t('settings_default') })}</div>` +
       table +
       (hardRule ? item({ badge: badge('badge-warn', t('settings_rule')), title: text(hardRule.title), meta: text(hardRule.meta) }) : '') +
       packActions.map(packAction).join('') +
-      computerRow(ctx, action, settingsModal)
+      computerRow(ctx, action, settingsModal) +
+      outboundRows +
+      decisionRows
   }
 
   // "「下模拟单」 · 模拟交易": the action's label from its pack, and the pack's session where its own bar lives.
@@ -288,6 +317,8 @@ export function settingsPage(ctx, catalog, sourceRequest, resource) {
     body: frame(`<div class="row-wrap">${counts}</div>`, tabs[active](), '', null),
     bind(root) {
       if (active === 'eager') loadComputerSummary(ctx)
+      if (active === 'market') bindUnifiedStoreControls(root, ctx)
+      if (active === 'assistants' || active === 'models') connections?.bind?.(root)
       root.querySelectorAll('[data-sx-dock-show]').forEach(el => {
         el.addEventListener('click', () => ctx.run(async () => {
           await ctx.apiPost('/desk/runtimes/' + encodeURIComponent(el.dataset.sxDockShow) + '/toggle', { hidden: false })

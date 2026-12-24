@@ -97,6 +97,12 @@ final class NativeMarketResource<Value>: ObservableObject {
 
 @MainActor
 private struct NativeMarketStage: View {
+  private struct OpenedDirectoryApp: Equatable {
+    let id: String
+    let name: String
+    let description: String
+  }
+
   let scope: NativeMarketScope
   @ObservedObject private var navigation: SessionNavigation
   @StateObject private var market: AppMarketModel
@@ -108,6 +114,9 @@ private struct NativeMarketStage: View {
   @State private var enabling: String?
   @State private var packError: String?
   @State private var restartNotice: String?
+  @State private var storeSearch = ""
+  @State private var storeFilterTab: NativeUnifiedStoreHeaderAndRegistryView.FilterTab = .all
+  @State private var openedDirectoryApp: OpenedDirectoryApp?
 
   init(scope: NativeMarketScope) {
     self.scope = scope
@@ -133,42 +142,85 @@ private struct NativeMarketStage: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      header
-      Divider()
-      ScrollView {
-        VStack(alignment: .leading, spacing: 18) {
-          counts
-          if navigation.failed {
-            NativeMarketFailure(message: sessionText("mac_settings_identity")) { await scope.context.refresh() }
+    if let app = openedDirectoryApp, navigation.settingsTab == .market, let chief = navigation.chief {
+      let syntheticSession = SessionRecord(
+        id: "v2app:\(app.id)",
+        owner: chief.owner,
+        scenario: app.id,
+        kind: .app,
+        title: app.name,
+        subtitle: app.description.isEmpty ? nil : app.description,
+        surface: "ui://\(app.id)",
+        attention: .quiet,
+        attentionCount: 0,
+        muted: false,
+        pinned: false,
+        updatedAt: Int(Date().timeIntervalSince1970 * 1000),
+        avatar: chief.avatar,
+        packId: app.id
+      )
+      VStack(spacing: 0) {
+        HStack(spacing: 12) {
+          Button {
+            openedDirectoryApp = nil
+          } label: {
+            Label(sessionText("macBack"), systemImage: "chevron.left")
           }
-          content.disabled(navigation.failed)
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          Text(verbatim: app.name).font(.headline)
+          NativeMarketPill(text: "v2", color: Theme.agent)
+          Spacer()
         }
-        .frame(maxWidth: 950, alignment: .topLeading)
-        .padding(22)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.bar)
+        Divider()
+        NativePackageSurface(context: scope.context, session: syntheticSession, forceV2AppId: app.id)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
-      .id(navigation.settingsTab.rawValue)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(Color(nsColor: .windowBackgroundColor))
-    .foregroundStyle(.primary)
-    .buttonStyle(.bordered)
-    .textFieldStyle(.roundedBorder)
-    .task {
-      async let loadApps: Void = market.refresh()
-      async let loadPacks: Void = reloadPacks()
-      async let loadSources: Void = reloadSources()
-      async let loadSpecs: Void = reloadSpecs()
-      _ = await (loadApps, loadPacks, loadSources, loadSpecs)
-    }
-    .onChange(of: navigation.sheet) { sheet in
-      if sheet == nil { Task { await reloadSpecs() } }
-    }
-    .alert(Text(verbatim: restartNotice ?? ""), isPresented: Binding(get: { restartNotice != nil }, set: { if !$0 { restartNotice = nil } })) {
-      Button(sessionText("settings_close")) { restartNotice = nil }
-    } message: {
-      Text(sessionText("package_restart"))
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      VStack(spacing: 0) {
+        header
+        Divider()
+        ScrollView {
+          VStack(alignment: .leading, spacing: 18) {
+            counts
+            if navigation.failed {
+              NativeMarketFailure(message: sessionText("mac_settings_identity")) { await scope.context.refresh() }
+            }
+            content.disabled(navigation.failed)
+          }
+          .frame(maxWidth: 950, alignment: .topLeading)
+          .padding(22)
+          .frame(maxWidth: .infinity)
+        }
+        .id(navigation.settingsTab.rawValue)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background(Color(nsColor: .windowBackgroundColor))
+      .foregroundStyle(.primary)
+      .buttonStyle(.bordered)
+      .textFieldStyle(.roundedBorder)
+      .task {
+        async let loadApps: Void = market.refresh()
+        async let loadPacks: Void = reloadPacks()
+        async let loadSources: Void = reloadSources()
+        async let loadSpecs: Void = reloadSpecs()
+        _ = await (loadApps, loadPacks, loadSources, loadSpecs)
+      }
+      .onChange(of: navigation.settingsTab) { _ in
+        openedDirectoryApp = nil
+      }
+      .onChange(of: navigation.sheet) { sheet in
+        if sheet == nil { Task { await reloadSpecs() } }
+      }
+      .alert(Text(verbatim: restartNotice ?? ""), isPresented: Binding(get: { restartNotice != nil }, set: { if !$0 { restartNotice = nil } })) {
+        Button(sessionText("settings_close")) { restartNotice = nil }
+      } message: {
+        Text(sessionText("package_restart"))
+      }
     }
   }
 
@@ -237,27 +289,50 @@ private struct NativeMarketStage: View {
   @ViewBuilder private var content: some View {
     switch navigation.settingsTab {
     case .market:
-      NativeMarketHeading(title: "settings_packs", note: "settings_packs_note")
-      if let error = packs.error { NativeMarketFailure(message: error, retry: reloadPacks) }
-      if let packError { NativeMarketFailure(message: packError) }
-      ForEach(builtIns, id: \.id) { pack in
-        NativeMarketRow(symbol: "puzzlepiece.extension", title: sessionCatalogLabel(pack.displayName),
-                        badge: nativeMarketTrust(pack.trust.rawValue),
-                        detail: sessionCatalogLabel(pack.description ?? ""), meta: pack.version.isEmpty ? "" : "v" + pack.version) {
-          if pack.enabled {
-            NativeMarketPill(text: sessionText("settings_installed"), color: .green)
-          } else {
-            Button(sessionText("settings_install")) { Task { await enable(pack) } }
-              .buttonStyle(.borderedProminent)
-              .disabled(enabling != nil)
-              .accessibilityLabel(sessionText("settings_install") + " · " + sessionCatalogLabel(pack.displayName))
-              .accessibilityIdentifier("settings.pack.install." + pack.id)
+      NativeUnifiedStoreHeaderAndRegistryView(
+        scope: scope,
+        searchQuery: $storeSearch,
+        filterTab: $storeFilterTab,
+        onOpenDirectoryApp: { id, name, desc in
+          openedDirectoryApp = OpenedDirectoryApp(id: id, name: name, description: desc)
+        }
+      ) {
+        await market.refresh()
+        await reloadPacks()
+        await reloadSources()
+        await scope.context.refresh()
+      }
+      if storeFilterTab != .sources {
+        NativeMarketHeading(title: "settings_packs", note: "settings_packs_note")
+        if let error = packs.error { NativeMarketFailure(message: error, retry: reloadPacks) }
+        if let packError { NativeMarketFailure(message: packError) }
+        ForEach(builtIns.filter { pack in
+          if storeFilterTab == .installed && !pack.enabled { return false }
+          let q = storeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          return q.isEmpty || pack.displayName.lowercased().contains(q)
+            || sessionCatalogLabel(pack.displayName).lowercased().contains(q)
+            || pack.id.lowercased().contains(q)
+        }, id: \.id) { pack in
+          NativeMarketRow(symbol: "puzzlepiece.extension", title: sessionCatalogLabel(pack.displayName),
+                          badge: nativeMarketTrust(pack.trust.rawValue),
+                          detail: sessionCatalogLabel(pack.description ?? ""), meta: pack.version.isEmpty ? "" : "v" + pack.version) {
+            if pack.enabled {
+              NativeMarketPill(text: sessionText("settings_installed"), color: .green)
+            } else {
+              Button(sessionText("settings_install")) { Task { await enable(pack) } }
+                .buttonStyle(.borderedProminent)
+                .disabled(enabling != nil)
+                .accessibilityLabel(sessionText("settings_install") + " · " + sessionCatalogLabel(pack.displayName))
+                .accessibilityIdentifier("settings.pack.install." + pack.id)
+            }
           }
         }
+        MarketAppCards(market: market, scope: scope, sessions: navigation.rows, hasOtherRows: !builtIns.isEmpty,
+                       changed: reloadPacks)
       }
-      MarketAppCards(market: market, scope: scope, sessions: navigation.rows, hasOtherRows: !builtIns.isEmpty,
-                     changed: reloadPacks)
-      sourceDirectory(managing: false)
+      if storeFilterTab != .apps {
+        sourceDirectory(managing: false)
+      }
     case .sources:
       sourceDirectory(managing: true)
     case .assistants:
@@ -312,14 +387,37 @@ private struct NativeMarketStage: View {
     return sessionText(spec.runtimeId == "internal" ? "setup_main_model" : "setup_default_model")
   }
 
+  private func filterMarketSources(_ items: [SourceListing]) -> [SourceListing] {
+    let q = storeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return items.filter { item in
+      if storeFilterTab == .installed && item.phase != .connected { return false }
+      guard !q.isEmpty else { return true }
+      let platLabel = sessionText("source_platform_" + item.platform).lowercased()
+      return item.name.lowercased().contains(q)
+        || item.id.lowercased().contains(q)
+        || item.platform.lowercased().contains(q)
+        || item.connectorId.lowercased().contains(q)
+        || platLabel.contains(q)
+    }
+  }
+
   @ViewBuilder private func sourceDirectory(managing: Bool) -> some View {
     NativeMarketHeading(title: managing ? "settings_accounts" : "settings_sources",
                         note: managing ? "settings_accounts_note" : "settings_sources_note")
     if let error = sources.error {
       NativeMarketFailure(message: error, retry: reloadSources)
     } else if let items = sources.value {
-      NativeMarketSources(scope: scope, items: items, sessions: navigation.rows, managing: managing, reload: reloadSources)
-        .disabled(sources.loading)
+      let displayed = managing ? items : filterMarketSources(items)
+      NativeMarketSources(
+        scope: scope,
+        items: displayed,
+        sessions: navigation.rows,
+        managing: managing,
+        searchQuery: managing ? "" : storeSearch,
+        installedOnly: !managing && storeFilterTab == .installed,
+        reload: reloadSources
+      )
+      .disabled(sources.loading)
     } else {
       ProgressView(sessionText("source_sources_loading")).controlSize(.small)
     }

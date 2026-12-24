@@ -36,7 +36,7 @@ function documentDialog(ctx, row, notes) {
           <button class="btn-pill" data-files>${t('docs_files')}</button>
           <button class="btn-pill" data-folder>${t('docs_folder')}</button>
           <button class="btn-link" data-link>${t('docs_link')}</button>
-          <input type="file" multiple hidden><input type="file" webkitdirectory multiple hidden>
+          <input type="file" accept=".pdf,.md,.txt,.json,.ts,.tsx,.js,.py,.swift,.html,.css,*/*" multiple hidden><input type="file" webkitdirectory multiple hidden>
         </div>
         <form data-url hidden><input type="url" placeholder="https://" aria-label="${t('docs_link')}" required>
           <button class="btn-ink-sm">${t('docs_import')}</button></form>`}
@@ -92,10 +92,10 @@ function documentDialog(ctx, row, notes) {
     try {
       const { items } = await apiGet(endpoint)
       if (!active() || current !== version) return
-      // An assistant's own notes can be removed here, in its setup (07 §16.4); session documents cannot.
+      // All Brain, session, and assistant note documents can be removed cleanly by the owner (I1).
       list.innerHTML = items.map((page, i) => `<div class="doc-row"><button class="doc-item" data-page="${i}">
         <span>${esc(page.title)}<small>${esc(page.path)}</small></span>
-        <span>${t('docs_parts', { n: page.parts })}</span></button>${notes ? `<button type="button" class="btn-link" data-remove="${i}">${t('docs_remove')}</button>` : ''}</div>`).join('') || `<div class="text-sm muted">${t('docs_empty_list')}</div>`
+        <span>${t('docs_parts', { n: page.parts })}</span></button><button type="button" class="btn-link" data-remove="${i}">${t('docs_remove')}</button></div>`).join('') || `<div class="text-sm muted">${t('docs_empty_list')}</div>`
       list.querySelectorAll('[data-page]').forEach(btn => { btn.onclick = () => excerpt(items[btn.dataset.page]) })
       list.querySelectorAll('[data-remove]').forEach(btn => { btn.onclick = () => remove(items[btn.dataset.remove]) })
       if (selected) await excerpt(selected)
@@ -106,15 +106,24 @@ function documentDialog(ctx, row, notes) {
 
   const save = source => apiPost('/core/brain/documents', { scope, source })
   async function remove(page) {
-    if (busy || !active() || !notes) return
+    if (busy || !active()) return
     lock(true)
     try {
-      await apiWrite('DELETE', endpoint + '/' + encodeURIComponent(page.id))
+      const isBrain = row.kind === 'brain' || row.id === 'brain'
+      const sessionQuery = !isBrain && row.id ? `?sessionId=${encodeURIComponent(row.id)}` : ''
+      const deleteUrl = notes
+        ? endpoint + '/' + encodeURIComponent(page.id)
+        : '/core/brain/documents/' + encodeURIComponent(page.id) + sessionQuery
+      await apiWrite('DELETE', deleteUrl)
       resetAnswer()
+      report.removeAttribute('data-error')
       report.textContent = t('docs_removed', { title: page.title })
       await reload()
+      await ctx.refresh()
     } catch (error) {
-      report.textContent = error.message || t('docs_unavailable')
+      report.setAttribute('data-error', '1')
+      report.textContent = error?.message || t('docs_unavailable')
+      ctx.error?.(error?.message || t('docs_unavailable'))
     } finally {
       lock(false)
     }

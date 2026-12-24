@@ -190,7 +190,7 @@ extension CoreClient {
 
 @MainActor
 public final class CoreInbox: ObservableObject {
-  public let api: CoreClient
+  public private(set) var api: CoreClient
   @Published private(set) var notices: [CoreNotice] = []
   @Published private(set) var selected: CoreNotice?
   @Published private(set) var decision: CoreDecision?
@@ -215,6 +215,7 @@ public final class CoreInbox: ObservableObject {
   private var cursor: String?
   private var selectionGeneration = UUID()
   private var live: LiveInbox?
+  private var liveDefaults: UserDefaults?
 
   let ledger: LedgerReader
   public lazy var desk: DeskStore = DeskStore(client: api, inbox: self)
@@ -226,6 +227,9 @@ public final class CoreInbox: ObservableObject {
       bearerToken: api.token,
       urlSessionConfiguration: api.sessionConfiguration
     )
+    created.onCancelActiveChiefTurn = { [weak self] in
+      self?.desk.cancelActiveChiefTurn()
+    }
     created.voice.onCancelledOobSSE = { [weak self] dataStr in
       await self?.desk.handleCancelledOobSSE(dataString: dataStr)
     }
@@ -238,8 +242,28 @@ public final class CoreInbox: ObservableObject {
     api = client
     ledger = LedgerReader(client)
     _superAgent = superAgent
+    superAgent?.onCancelActiveChiefTurn = { [weak self] in
+      self?.desk.cancelActiveChiefTurn()
+    }
     superAgent?.voice.onCancelledOobSSE = { [weak self] event in
       await self?.desk.handleCancelledOobSSE(dataString: event)
+    }
+  }
+
+  public func reconfigure(baseURL: URL, token: String) {
+    guard let next = try? CoreClient(baseURL: baseURL, token: token, configuration: api.sessionConfiguration),
+          next.baseURL != api.baseURL || next.token != api.token else {
+      return
+    }
+    api = next
+    ledger.api = next
+    desk.updateClient(next)
+    if let sa = _superAgent {
+      sa.configureCoreAPI(baseURL: next.baseURL, bearerToken: next.token, urlSessionConfiguration: next.sessionConfiguration)
+    }
+    if let defaults = liveDefaults, live != nil {
+      stopLive()
+      startLive(defaults: defaults)
     }
   }
 
@@ -248,6 +272,7 @@ public final class CoreInbox: ObservableObject {
   }
 
   public func startLive(defaults: UserDefaults) {
+    liveDefaults = defaults
     guard live == nil else { return }
     let sync = LiveInbox(inbox: self, defaults: defaults)
     live = sync
@@ -256,6 +281,8 @@ public final class CoreInbox: ObservableObject {
 
   public func closeSessionWorkspace() {
     guard let store = loadedSuperAgent else { return }
+    desk.cancelActiveChiefTurn()
+    store.navigation.chiefFocus = nil
     store.voice.onSessionAlert = nil
     store.voice.stopCoreEvents()
     store.harness.stopHarnessEventStream()
@@ -339,6 +366,8 @@ public final class CoreInbox: ObservableObject {
   }
 
   private func clearInbox(_ message: String) {
+    desk.cancelActiveChiefTurn()
+    loadedSuperAgent?.navigation.chiefFocus = nil
     visibilityGeneration = UUID()
     clearSelection(message)
     owner = nil

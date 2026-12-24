@@ -11,7 +11,7 @@ enum OutboundPause: Equatable {
 
 @MainActor
 public final class DeskStore: ObservableObject {
-  let api: CoreClient
+  private(set) var api: CoreClient
   weak var inbox: CoreInbox?
 
   @Published public var subView: DeskSubView = .canvas
@@ -212,6 +212,14 @@ public final class DeskStore: ObservableObject {
       guard refreshGeneration == gen, !Task.isCancelled else { return }
       errorMessage = error.localizedDescription
     }
+  }
+
+  func updateClient(_ next: CoreClient) {
+    guard next.baseURL != api.baseURL || next.token != api.token else { return }
+    cancelActiveChiefTurn()
+    inbox?.loadedSuperAgent?.navigation.chiefFocus = nil
+    api = next
+    coreApiReady = false
   }
 
   public func ensureCoreApiReady() async -> Bool {

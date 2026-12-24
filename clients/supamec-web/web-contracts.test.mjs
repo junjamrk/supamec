@@ -1,0 +1,646 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import { flattenPermissions, readStoreRegistry } from './public/app-store-ui.js'
+import { AppBridge, projectSurface } from './public/app-bridge.js'
+import { normalizeActionHistoryRow } from './public/session-surface.js'
+import { buildPersonPageUrl, deleteSingleOwnerMemory, executeCascadingForget, normalizePersonSlugTail } from './public/brain-ui.js'
+import { outboundModePillHtml, readOutboundControlState, setLiveOutboundMode } from './public/outbound-mode-ui.js'
+import { resolveLiveOutboundFlag } from './public/workspace-ui.js'
+import { createChiefStreamState, formatChiefFocusContext, renderChiefLiveStreamHtml, resetChiefStreamOnScopeChange, streamChiefAsk } from './public/chief-stream.js'
+import { buildCanvasActionPayload } from './public/clue-canvas.js'
+import { buildLineAdjacency, topologicalOrder } from './public/clue-canvas-layout.js'
+import { dispatchPlanDialogHtml, gatedHoldBannerHtml } from './public/clue-canvas-panels.js'
+import { readSources } from './public/source-ui.js'
+import { normalizeMcpSourceId, parseStaticArgsJson } from './public/mcp-source-wizard.js'
+import { extractHostCommands, renderHarnessCockpitHtml, renderVerificationReceiptHtml } from './public/harness-cockpit-ui.js'
+import { readWeeklyDecisionReport, renderShadowCalibrationBannerHtml, resolveSessionCalibration } from './public/decision-log-ui.js'
+import { normalizeStructuredRows } from './public/builtin-surfaces.js'
+
+const esc = s => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+
+test('Store registry unwraps entry wrapper, keeps string snapshotSha256, and flattens full permissions (#1, #13)', async () => {
+  const shaV2 = 'a'.repeat(64)
+  const shaReg = 'b'.repeat(64)
+  const items = await readStoreRegistry(async path => {
+    if (path === '/core/apps') return { items: [] }
+    if (path === '/core/apps/v2') {
+      return {
+        items: [{
+          id: 'stock-desk',
+          version: '2.1.0',
+          revision: 7,
+          snapshotSha256: shaV2,
+          enabled: true,
+          approvedPermissions: {
+            egressDomains: ['api.alpaca.markets'],
+            sourceIdsReadOnly: ['mcp.linear'],
+            accountBindings: ['slack.user'],
+            scopedFilesystemPaths: ['exports/'],
+            notifications: true,
+            agent: { enabled: true, maxTokensPerHour: 25000, maxDailyCostUsd: 1.5 },
+          },
+        }],
+      }
+    }
+    if (path === '/core/apps/registry') {
+      return {
+        items: [{
+          registryId: 'official',
+          registryName: 'SupaMec Official',
+          publisherKeyId: 'pub_ed25519_01',
+          entry: {
+            id: 'macro-radar',
+            kind: 'app',
+            name: 'Macro Radar',
+            version: '1.2.0',
+            description: 'Live macro feed',
+            author: 'SupaMec',
+            snapshotSha256: shaReg,
+            packageUrl: 'https://registry.supamec.dev/macro-radar.supamecpkg',
+            permissions: { egressDomains: ['fred.stlouisfed.org'] },
+          },
+        }],
+      }
+    }
+    throw new Error('Unexpected ' + path)
+  })
+
+  assert.equal(items.length, 2)
+  const installed = items.find(i => i.id === 'stock-desk')
+  assert.equal(installed.digest, shaV2, 'must use string snapshotSha256, never numeric revision')
+  assert.equal(typeof installed.digest, 'string')
+  assert(installed.permissions.includes('account:slack.user'))
+  assert(installed.permissions.includes('fs:exports/'))
+  assert(installed.permissions.includes('notifications:send'))
+  assert(installed.permissions.some(p => p.includes('25000 tok/h') && p.includes('$1.5/day')))
+
+  const regItem = items.find(i => i.id === 'macro-radar')
+  assert(regItem, 'wrapped registry entry must not be dropped')
+  assert.equal(regItem.registryId, 'official')
+  assert.equal(regItem.publisher, 'pub_ed25519_01')
+  assert.equal(regItem.digest, shaReg)
+  assert.equal(regItem.installed, false)
+  assert.deepEqual(flattenPermissions({ notifications: true }), ['notifications:send'])
+})
+
+test('AppBridge accepts multi-tab ui://app/tab resources and returns direct results for app/* RPC (#14)', async () => {
+  const projected = projectSurface({
+    appId: 'stock-desk',
+    resource: 'ui://stock-desk/positions',
+    html: '<html><head></head><body>Positions</body></html>',
+    digest: 'c'.repeat(64),
+    tabs: [
+      { id: 'overview', title: 'Overview', default: true },
+      { id: 'positions', title: 'Positions' },
+    ],
+    actions: [{
+      id: 'place_order',
+      title: 'Place Order',
+      risk: 'money',
+      involvesMoney: true,
+      spendLimits: { currency: 'USD', maxPerAction: 500, maxDaily: 1000 },
+    }],
+  }, 'ui://stock-desk')
+
+  assert.equal(projected.appId, 'stock-desk')
+  assert.equal(projected.resource, 'ui://stock-desk')
+  assert.equal(projected.surfaceResource, 'ui://stock-desk/positions')
+  assert.equal(projected.actions[0].monetary.involvesMoney, true)
+  assert.equal(projected.actions[0].monetary.maxAmountPerAction, 500)
+  assert.equal(projected.actions[0].monetary.maxDailyAmount, 1000)
+
+  // Verify AppBridge returns raw object for `app/*` and wrapped `{ content, structuredContent }` for `tools/call`
+  const sent = []
+  const listeners = new Map()
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevRO = globalThis.ResizeObserver
+  const prevMO = globalThis.MutationObserver
+  try {
+    const guestWin = { postMessage: msg => sent.push(msg) }
+    globalThis.window = {
+      addEventListener: (ev, fn) => listeners.set(ev, fn),
+      removeEventListener: ev => listeners.delete(ev),
+    }
+    globalThis.document = { documentElement: { lang: 'en', dataset: { colorScheme: 'dark' } } }
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+    globalThis.MutationObserver = class { observe() {} disconnect() {} }
+
+    const frame = {
+      isConnected: true,
+      contentWindow: guestWin,
+      getBoundingClientRect: () => ({ width: 960, height: 640 }),
+      hasAttribute: name => name === 'src',
+      getAttribute: () => 'allow-scripts',
+    }
+    const bridge = new AppBridge({
+      frame,
+      active: () => true,
+      surface: projected,
+      sessionId: 'sess-1',
+      onrpc: async (tool, args) => {
+        if (tool === 'storage.get') return { key: args.key, value: { ticker: 'NVDA' } }
+        if (tool === 'data.latest') return { appId: 'stock-desk', topic: '*', data: { price: 142.5 } }
+        return null
+      },
+      onaction: async ({ requestId }) => ({ actionLogId: 'act_1', outcome: 'executed', requestId }),
+    })
+
+    await bridge.receive({ id: undefined, method: 'ui/notifications/sandbox-proxy-ready' })
+    await bridge.receive({
+      id: 1,
+      method: 'ui/initialize',
+      params: { protocolVersion: '2026-01-26', appCapabilities: {}, appInfo: { name: 'Stock', version: '2.0' } },
+    })
+    await bridge.receive({ id: undefined, method: 'ui/notifications/initialized' })
+
+    await bridge.receive({ id: 2, method: 'app/storage.get', params: { key: 'watch' } })
+    const appReply = sent.find(m => m.id === 2)
+    assert.deepEqual(appReply.result, { key: 'watch', value: { ticker: 'NVDA' } }, 'app/* must resolve msg.result directly')
+
+    await bridge.receive({ id: 3, method: 'tools/call', params: { name: 'data.latest', arguments: {} } })
+    const mcpReply = sent.find(m => m.id === 3)
+    assert.deepEqual(mcpReply.result.structuredContent, { appId: 'stock-desk', topic: '*', data: { price: 142.5 } })
+
+    await bridge.receive({ id: 10, method: 'app/actions.invoke', params: { actionId: 'place_order', args: { qty: 1 } } })
+    bridge.hotReloadSurface(projected)
+    await bridge.receive({
+      id: 1,
+      method: 'ui/initialize',
+      params: { protocolVersion: '2026-01-26', appCapabilities: {}, appInfo: { name: 'Stock', version: '2.0' } },
+    })
+    await bridge.receive({ id: undefined, method: 'ui/notifications/initialized' })
+    await bridge.receive({ id: 10, method: 'app/actions.invoke', params: { actionId: 'place_order', args: { qty: 2 } } })
+    const reloadedInvoke = sent.filter(m => m.id === 10).at(-1)
+    assert(!reloadedInvoke.error, 'request IDs must reset across guest hot-reload generations')
+    bridge.close()
+  } finally {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.ResizeObserver = prevRO
+    globalThis.MutationObserver = prevMO
+  }
+})
+
+test('V2 action history row normalization maps outcomes, args, and timestamps (#4)', () => {
+  const pending = normalizeActionHistoryRow({
+    actionLogId: 'alog_99',
+    actionId: 'wire_funds',
+    outcome: 'pending_owner_approval',
+    args: { to: 'acct_1' },
+    redLines: ['external_money'],
+    createdAtMs: 1735000000000,
+    amount: 250,
+    currency: 'USD',
+  })
+  assert.equal(pending.id, 'alog_99')
+  assert.equal(pending.action, 'wire_funds')
+  assert.equal(pending.status, 'pending')
+  assert.deepEqual(pending.structuredAmount, { amount: 250, currency: 'USD' })
+
+  const autoUndo = normalizeActionHistoryRow({
+    actionLogId: 'alog_100',
+    actionId: 'post_update',
+    outcome: 'scheduled_auto_undo',
+    undoDeadlineMs: 1735000005000,
+  })
+  assert.equal(autoUndo.status, 'auto_undo')
+  assert.equal(autoUndo.rawOutcome, 'scheduled_auto_undo')
+})
+
+test('Brain single-row delete stays ID-scoped while Cascading Forget & Person Pages follow Core routes (#3, #19)', async () => {
+  const calls = []
+  const ctx = {
+    ws: { brain: { failed: {} } },
+    ui: { data: { can: { memory: true }, me: { memorySentences: [{ id: 'mem_1', text: 'Prefers concise morning briefings', record: { key: 'k1' } }] } } },
+    apiPost: async (path, body) => { calls.push({ path, body }); return { deletedClaimIds: ['c1', 'c2'], deletedPages: ['p1'], deletedDocChunks: 4 } },
+    refresh: async () => {},
+    openInfo: () => {},
+  }
+  await deleteSingleOwnerMemory(ctx, 'mem_1')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].path, '/desk/me/memory')
+  assert.deepEqual(calls[0].body, { action: 'delete', id: 'mem_1' })
+
+  const purgeRes = await executeCascadingForget(ctx, { query: 'Project Vega', brains: ['work'] })
+  assert.equal(calls[1].path, '/core/memory/forget')
+  assert.deepEqual(calls[1].body, { query: 'Project Vega', brains: ['work'], reason: 'owner_cascading_forget' })
+  assert.equal(purgeRes.deletedClaimIds.length, 2)
+
+  assert.equal(buildPersonPageUrl({ title: 'Alice Chen' }), '/core/memory/pages/work/people/alice-chen')
+  assert.equal(buildPersonPageUrl({ slug: 'people/lin-wei' }), '/core/memory/pages/work/people/lin-wei')
+})
+
+test('Outbound mode honors liveWrites=false, preserves keepAwake when launchd uninstalled, and surfaces errors (#8)', async () => {
+  assert.equal(resolveLiveOutboundFlag({ liveWrites: false }), false)
+  assert.equal(resolveLiveOutboundFlag(null), false)
+  assert.equal(resolveLiveOutboundFlag({ liveWrites: true }), true)
+
+  const seenPaths = []
+  const state = await readOutboundControlState(async path => {
+    seenPaths.push(path)
+    if (path === '/core/outbound/mode') return { liveWrites: false, writerReady: false }
+    if (path === '/core/policy/dials?scopeKey=outbound') return { resolved: { extra: { keepAwake: { value: true } } } }
+    if (path === '/core/sources/daemon') return { installed: false, keepAwake: false }
+    return null
+  })
+  assert(!seenPaths.includes('/core/daemon/status'))
+  assert.equal(state.live, false)
+  assert.equal(state.keepAwake, true, 'uninstalled launchd must not wipe keepAwake policy dial')
+
+  await assert.rejects(
+    () => setLiveOutboundMode({
+      apiPost: async () => { throw new Error('Mode switch blocked') },
+      apiWrite: async () => { throw new Error('Must not fall back to policy dials') },
+    }, true),
+    /Mode switch blocked/,
+  )
+})
+
+test('Chief streaming omits strict-forbidden chiefFocus key, processes tool_result, and rejects truncated EOF (#10)', async () => {
+  const focusPrefix = formatChiefFocusContext({
+    kind: 'app',
+    targetId: 'stock-desk',
+    title: 'Stock Desk',
+    activeTabId: 'positions',
+    stateSummary: 'Showing NVDA position',
+    editAppRequested: true,
+  })
+  assert.match(focusPrefix, /stateSummary="Showing NVDA position"/)
+  assert.match(focusPrefix, /tab=positions/)
+
+  const sentBodies = []
+  const state = createChiefStreamState()
+  const okCore = {
+    async stream(_method, _path, { body, onEvent }) {
+      sentBodies.push(body)
+      onEvent({ type: 'tool_call', data: { call: { callId: 'tc_1', name: 'search_memory', argumentsJson: '{"q":"NVDA"}' } } })
+      onEvent({ type: 'tool_result', data: { callId: 'tc_1', name: 'search_memory', output: 'found', isError: false } })
+      onEvent({ type: 'text_delta', data: { delta: 'Updated ' } })
+      onEvent({ type: 'done', data: { result: { answer: 'Updated Stock Desk.', verificationBadge: 'verifier_independent' } } })
+      return null
+    },
+  }
+  const reply = await streamChiefAsk(okCore, state, {
+    question: 'Add stop-loss column',
+    chiefFocus: { kind: 'app', targetId: 'stock-desk', title: 'Stock Desk', activeTabId: 'positions' },
+  })
+  assert.equal('chiefFocus' in sentBodies[0], false, 'must never send chiefFocus in strict askChief body')
+  assert.match(sentBodies[0].question, /\[Focus Surface:/)
+  assert.equal(reply.reply, 'Updated Stock Desk.')
+  assert.equal(state.toolCalls[0].status, 'done')
+  assert.equal(state.toolCalls[0].inputPreview, '{"q":"NVDA"}')
+
+  // Truncated stream (text_delta followed by EOF without `done`) MUST reject
+  const truncatedCore = {
+    async stream(_m, _p, { onEvent }) {
+      onEvent({ type: 'text_delta', data: { delta: 'Partial...' } })
+      return null
+    },
+  }
+  await assert.rejects(
+    () => streamChiefAsk(truncatedCore, createChiefStreamState(), { question: 'Hello' }),
+  )
+})
+
+test('Clue Canvas action payloads, unchecked dispatch consent, hold banners, and O(V+E) DAG order (#5, #11, #23)', () => {
+  assert.deepEqual(
+    buildCanvasActionPayload({ action: 'merge_frames', keepFrameId: 'f_keep', dropFrameId: 'f_drop' }, 'v9', 'req_1'),
+    { action: 'merge_frames', keepFrameId: 'f_keep', dropFrameId: 'f_drop', baseVersion: 'v9', requestId: 'req_1' },
+  )
+  assert.deepEqual(
+    buildCanvasActionPayload({ action: 'acknowledge_schedule', from: 'c1', to: 'c2', current: '2026-12-25T10:00:00Z' }, 'v9', 'req_2'),
+    { action: 'acknowledge_schedule', from: 'c1', to: 'c2', current: '2026-12-25T10:00:00Z', baseVersion: 'v9', requestId: 'req_2' },
+  )
+  assert.deepEqual(
+    buildCanvasActionPayload({ action: 'detach', card: 'c2', frameId: 'f1' }, 'v9', 'req_3'),
+    { action: 'detach', card: 'c2', frameId: 'f1', baseVersion: 'v9', requestId: 'req_3' },
+  )
+
+  const board = {
+    version: 'v9',
+    needsOwner: [],
+    frames: [{ id: 'f1', title: 'Launch', cards: ['c1', 'c2'] }],
+    cards: [
+      { id: 'c1', title: 'Spec', readiness: 'ready', source: 'slack', project: 'p1' },
+      { id: 'c2', title: 'Ship', readiness: 'waiting', waitingFor: ['c1'], pausedBecause: 'Budget conflict', source: 'github', project: 'p1' },
+    ],
+    lines: [
+      { from: 'c1', to: 'c2', kind: 'wait' },
+      { from: 'c1', to: 'c2', kind: 'order' },
+    ],
+  }
+  const plan = dispatchPlanDialogHtml(board, ['c2', 'c1'], [{ id: 'codex', title: 'Codex' }], 'codex', esc)
+  assert.deepEqual(plan.cards, ['c1', 'c2'])
+  assert(!plan.html.includes('name="ack" checked'), 'red-line acknowledgement must default unchecked')
+  assert(plan.html.includes('data-op="send" disabled'), 'dispatch button must be disabled until ack checked')
+
+  const holdHtml = gatedHoldBannerHtml(board, ['c2'], esc)
+  assert(holdHtml.includes('data-unlink-hold'), 'must render wait-line remove button')
+  assert(holdHtml.includes('Budget conflict'), 'must also render pausedBecause conflict hold')
+
+  const adj = buildLineAdjacency(board.lines)
+  assert.equal(adj.offsets.get(0), -14)
+  assert.equal(adj.offsets.get(1), 14)
+  assert.deepEqual(topologicalOrder(['c2', 'c1'], board.lines), ['c1', 'c2'])
+})
+
+test('Declarative sources, MCP wizard validation, Cockpit receipts, Shadow Calibration & Builtin Surfaces (#12, #15, #18, #20)', async () => {
+  const rows = await readSources(async path => {
+    if (path === '/core/sources') return { items: [] }
+    if (path === '/core/sources/declarations') {
+      return {
+        builtin: [],
+        registered: [{
+          id: 'mcp.linear',
+          platform: 'mcp',
+          name: 'Linear Issues',
+          origin: 'mcp',
+          trusted: false,
+          localOnly: true,
+          enabled: true,
+          risk: { level: 'low', note: 'Read-only MCP' },
+        }],
+      }
+    }
+    return null
+  })
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].id, 'mcp.linear')
+  assert.equal(rows[0].localOnly, true)
+  assert.equal(rows[0].trusted, false)
+
+  assert.equal(normalizeMcpSourceId('Linear'), 'mcp.linear')
+  assert.throws(() => normalizeMcpSourceId('x'.repeat(70)))
+  assert.throws(() => parseStaticArgsJson('{bad json'))
+
+  const receiptTask = {
+    taskId: 'tk_1',
+    title: 'Verify tests',
+    verificationReceipt: {
+      commandOutputs: [{ command: 'npm test', o: 'fail' }],
+    },
+  }
+  const cmds = extractHostCommands(receiptTask)
+  assert.equal(cmds[0].exitCode, null, 'missing exitCode must not default to 0')
+  const receiptHtml = renderVerificationReceiptHtml(receiptTask, [], [], id => id, esc)
+  assert(receiptHtml.includes('exit=—'))
+  assert(receiptHtml.includes('badge-warn'), 'missing passed flag must not default to pass')
+
+  const cockpitHtml = renderHarnessCockpitHtml(
+    { esc, assistantName: id => id },
+    {
+      runs: [{ runId: 'run_1', title: 'Audit', state: 'waiting' }],
+      sessions: [],
+      tasks: [],
+      cockpits: new Map([['run_1', {
+        paused: true,
+        stage: 'verifying',
+        activeHelpers: [{ sessionId: 's1' }],
+        queuedHelpers: [{ sessionId: 's2' }, { sessionId: 's3' }],
+        cost: { actualCostUsd: 0.125, estimatedCostUsd: 0.45, budgetCeilingUsd: 2.5, usedTokens: 4200, budgetTokens: 50000 },
+      }]]),
+    },
+  )
+  assert(cockpitHtml.includes('data-cockpit-op="resume"'))
+  assert(cockpitHtml.includes('$0.1250'))
+  assert(cockpitHtml.includes('$2.50'))
+
+  let weeklyPath = ''
+  await readWeeklyDecisionReport(async p => { weeklyPath = p; return { wakeCount: 3 } })
+  assert.equal(weeklyPath, '/core/sources/decisions/weekly?days=7')
+
+  const session = { id: 'work:person:alice', level: 'ask' }
+  const cal = resolveSessionCalibration(session, {
+    calibrations: [{
+      calibrationId: 'cal_42',
+      sessionId: 'work:person:alice',
+      kind: 'suggest_one_click_upgrade',
+      currentLevel: 'ask',
+      recommendedLevel: 'auto_undo',
+      comparedSampleCount: 6,
+      shadowMatchRate: 0.92,
+    }],
+  })
+  const calHtml = renderShadowCalibrationBannerHtml(session, cal, esc)
+  assert(calHtml.includes('data-calibration-id="cal_42"'))
+
+  const structured = normalizeStructuredRows(
+    { ui: { data: { episodes: [] } } },
+    { id: 's_mcp', messages: [{ id: 'm1', text: 'Closed issue', status: 'resolved' }, { id: 'm2', text: '[in_progress] Working' }] },
+  )
+  assert.equal(structured[0].lane, 'resolved')
+  assert.equal(structured[1].lane, 'progress')
+})
+
+test('Round-3 P1/P2 regressions: V1 vs V2 detection, 4 MiB HTML, guest generation RPC gating, single SSE data frame, redLines/executing, registry updates, person slugs & shadow-promote (#104)', async () => {
+  // 1. Canonical V1 ui://<id>/index.html surface must NOT be misclassified as V2 (#104.8)
+  const v1Surface = projectSurface({
+    resource: 'ui://legacy-pack/index.html',
+    html: '<html><body>Legacy V1</body></html>',
+    digest: '1'.repeat(64),
+    actions: [{ id: 'ping', title: 'Ping' }],
+  }, 'ui://legacy-pack')
+  assert.equal(v1Surface.isV2, false, 'V1 ui://<id>/index.html must stay isV2=false')
+
+  // 2. 2.6 MiB bundled V2 HTML (within 4 MiB cap) must succeed (#104.8)
+  const bigHtml = '<html><head></head><body>' + 'a'.repeat(2_600_000) + '</body></html>'
+  const bigV2 = projectSurface({
+    appId: 'stock-desk',
+    resource: 'ui://stock-desk/overview',
+    html: bigHtml,
+    digest: '2'.repeat(64),
+    tabs: [{ id: 'overview', title: 'Overview', default: true }],
+    actions: [],
+  }, 'ui://stock-desk')
+  assert.equal(bigV2.isV2, true)
+
+  // 3. Single canonical SSE data notification + stale async RPC dropped across hot-reload (#104.3, #104.8)
+  const sent = []
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevRO = globalThis.ResizeObserver
+  const prevMO = globalThis.MutationObserver
+  try {
+    globalThis.window = { addEventListener() {}, removeEventListener() {} }
+    globalThis.document = { documentElement: { lang: 'en', dataset: { colorScheme: 'light' } } }
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+    globalThis.MutationObserver = class { observe() {} disconnect() {} }
+    let releaseSlowRpc
+    const slowRpcGate = new Promise(resolve => { releaseSlowRpc = resolve })
+    const bridge = new AppBridge({
+      frame: {
+        isConnected: true,
+        contentWindow: { postMessage: msg => sent.push(msg) },
+        getBoundingClientRect: () => ({ width: 800, height: 600 }),
+        hasAttribute: name => name === 'src',
+        getAttribute: () => 'allow-scripts',
+      },
+      active: () => true,
+      surface: bigV2,
+      sessionId: 'sess-v2',
+      onrpc: async () => {
+        await slowRpcGate
+        return { stale: true }
+      },
+      onaction: async () => ({ outcome: 'executed' }),
+    })
+    await bridge.receive({ id: undefined, method: 'ui/notifications/sandbox-proxy-ready' })
+    await bridge.receive({
+      id: 1,
+      method: 'ui/initialize',
+      params: { protocolVersion: '2026-01-26', appCapabilities: {}, appInfo: { name: 'Stock', version: '2.0' } },
+    })
+    await bridge.receive({ id: undefined, method: 'ui/notifications/initialized' })
+
+    const beforeDataCount = sent.length
+    bridge.pushDataFrame({ appId: 'stock-desk', topic: 'quotes', payload: { symbol: 'AAPL' } })
+    const pushedFrames = sent.slice(beforeDataCount)
+    assert.equal(pushedFrames.length, 1, 'pushDataFrame must emit exactly one notification')
+    assert.equal(pushedFrames[0].method, 'app/notifications/data')
+
+    const inflightRpc = bridge.receive({ id: 77, method: 'app/storage.get', params: { key: 'k' } })
+    bridge.hotReloadSurface(bigV2)
+    await bridge.receive({
+      id: 1,
+      method: 'ui/initialize',
+      params: { protocolVersion: '2026-01-26', appCapabilities: {}, appInfo: { name: 'Stock', version: '2.0' } },
+    })
+    await bridge.receive({ id: undefined, method: 'ui/notifications/initialized' })
+    releaseSlowRpc()
+    await inflightRpc
+    assert.equal(sent.some(m => m.id === 77), false, 'stale RPC from previous guest generation must be dropped')
+    bridge.close()
+  } finally {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.ResizeObserver = prevRO
+    globalThis.MutationObserver = prevMO
+  }
+
+  // 4. V2 action history reads raw.result.redLines and maps executing (#104.5)
+  const nestedRedLinesRow = normalizeActionHistoryRow({
+    actionLogId: 'alog_nested',
+    actionId: 'send_mail',
+    outcome: 'pending_owner_approval',
+    result: { redLines: ['external_commitment'], reason: 'Needs confirmation' },
+  })
+  assert.deepEqual(nestedRedLinesRow.redLines, ['external_commitment'])
+  assert.equal(nestedRedLinesRow.reason, 'Needs confirmation')
+  const execRow = normalizeActionHistoryRow({ actionLogId: 'alog_exec', actionId: 'sync', outcome: 'executing' })
+  assert.equal(execRow.status, 'executing')
+
+  // 5. Store maxCostUsdPerDay, V2 registry update detection, permissionsSummary & error propagation (#104.4, #104.13)
+  const flatCost = flattenPermissions({ agent: { enabled: true, maxTokensPerHour: 10000, maxCostUsdPerDay: 2.25 } })
+  assert(flatCost[0].includes('$2.25/day'))
+  const storeItems = await readStoreRegistry(async p => {
+    if (p === '/core/apps') return { items: [] }
+    if (p === '/core/apps/v2') return { items: [{ id: 'stock-desk', version: '1.0.0', snapshotSha256: 'a'.repeat(64), enabled: true, approvedPermissions: {} }] }
+    if (p === '/core/apps/registry') {
+      return {
+        items: [
+          { registryId: 'official', entry: { id: 'stock-desk', kind: 'app', version: '1.2.0', snapshotSha256: 'b'.repeat(64) } },
+          { registryId: 'official', entry: { id: 'offline-tool', kind: 'app', version: '1.0.0', snapshotSha256: 'c'.repeat(64), permissionsSummary: ['egress:api.example.com'], monetaryRisk: 'paper_simulation' } },
+        ],
+      }
+    }
+    throw new Error('unexpected')
+  })
+  const updatedStock = storeItems.find(i => i.id === 'stock-desk')
+  assert.equal(updatedStock.updateAvailable, true)
+  assert.equal(updatedStock.availableVersion, '1.2.0')
+  const offlineTool = storeItems.find(i => i.id === 'offline-tool')
+  assert.deepEqual(offlineTool.permissions, ['egress:api.example.com'])
+  await assert.rejects(() => readStoreRegistry(async () => { throw new Error('Core unreachable') }), /Core unreachable/)
+
+  // 6. Person slug punctuation normalization & Chief scope reset + inline previewHtml (#104.7, #104.9)
+  assert.equal(normalizePersonSlugTail('Jane.Doe'), 'jane-doe')
+  assert.equal(buildPersonPageUrl({ title: 'Jane.Doe' }), '/core/memory/pages/work/people/jane-doe')
+  assert.equal(buildPersonPageUrl({ subjectId: 'person:Bob.Smith_Jr' }), '/core/memory/pages/work/people/bob-smith_jr')
+
+  const chiefSt = createChiefStreamState()
+  chiefSt.focus = { kind: 'app', targetId: 'stock-desk', title: 'Stock Desk' }
+  chiefSt.appPreviews.push({ appId: 'stock-desk', title: 'Stock Desk', tabs: [], summary: 'Live', previewHtml: '<div>Preview</div>' })
+  const previewCardHtml = renderChiefLiveStreamHtml(chiefSt, esc, {
+    ownerAv: () => '', assistantAv: () => '', ownerName: 'Me', agentName: 'Chief', sessions: [],
+  })
+  assert(previewCardHtml.includes('data-chief-inline-preview-frame'), 'must render inline previewHtml iframe (H5)')
+  resetChiefStreamOnScopeChange(chiefSt)
+  assert.equal(chiefSt.focus, null)
+  assert.equal(chiefSt.appPreviews.length, 0)
+
+  // 7. Shadow-promote/<calId> extraction without fabricated 5/90%, conflict hold unlink & outbound error (#104.10, #104.11, #104.13)
+  const sessWithSuggestion = {
+    id: 'work:person:bob',
+    level: 'ask',
+    results: [{
+      kind: 'suggestion',
+      id: 'shadow-promote/cal_real_88',
+      sessionId: 'work:person:bob',
+      title: '建议调高主动程度至 auto_undo',
+      text: '最近 12 条影子草稿与你的实际回复匹配率达 95%，可一键提升。',
+    }],
+  }
+  const resolvedCal = resolveSessionCalibration(sessWithSuggestion, null)
+  assert.equal(resolvedCal.calibrationId, 'cal_real_88')
+  const shadowBanner = renderShadowCalibrationBannerHtml(sessWithSuggestion, resolvedCal, esc)
+  assert(shadowBanner.includes('data-calibration-id="cal_real_88"'))
+  assert(shadowBanner.includes('12'), 'must render Core suggestion text without fabricating 5 samples / 90%')
+
+  const conflictOnlyBoard = {
+    version: 'v12',
+    needsOwner: ['c_conf'],
+    frames: [],
+    cards: [
+      { id: 'c_conf', title: 'Task A', readiness: 'ready' },
+      { id: 'c_other', title: 'Task B', readiness: 'ready' },
+    ],
+    lines: [{ from: 'c_conf', to: 'c_other', kind: 'conflict' }],
+  }
+  const conflictBanner = gatedHoldBannerHtml(conflictOnlyBoard, ['c_conf'], esc)
+  assert(conflictBanner.includes('data-kind="conflict"'), 'conflict-only hold must expose one-click conflict unlink')
+
+  assert.equal(outboundModePillHtml(null, esc), '')
+  await assert.rejects(() => readOutboundControlState(async p => {
+    if (p === '/core/outbound/mode') throw new Error('Outbound endpoint 500')
+    return null
+  }), /Outbound endpoint 500/)
+
+  // 8. Round-4 regressions (#114): preview.previewHtml capture via /app-sandbox.html, activeTabId sync on hotReloadSurface, non-zeroed failed breaker/declarations
+  const chiefModifySt = createChiefStreamState()
+  await streamChiefAsk({
+    async stream(_m, _p, { onEvent }) {
+      onEvent({
+        type: 'tool_result',
+        data: {
+          name: 'modify_app',
+          result: { appId: 'stock-desk', preview: { name: 'Stock Desk', previewHtml: '<div>Modified V2</div>', tabs: [{ id: 'positions', title: 'Positions' }] } },
+        },
+      })
+      onEvent({ type: 'done', data: { result: { answer: 'Modified app.' } } })
+      return null
+    },
+  }, chiefModifySt, { question: 'Modify app' })
+  assert.equal(chiefModifySt.appPreviews[0]?.previewHtml, '<div>Modified V2</div>', 'must capture preview.previewHtml from modify_app/create_app (#114.9)')
+  const modPreviewHtml = renderChiefLiveStreamHtml(chiefModifySt, esc, {
+    ownerAv: () => '', assistantAv: () => '', ownerName: 'Me', agentName: 'Chief', sessions: [],
+  })
+  assert(modPreviewHtml.includes('src="/app-sandbox.html"'), 'must host inline preview via /app-sandbox.html (#114.9)')
+
+  const brokenSubState = await readOutboundControlState(async p => {
+    if (p === '/core/outbound/mode') return { liveWrites: false, writerReady: true }
+    if (p === '/core/outbound/breaker') throw new Error('Breaker DB busy')
+    if (p === '/core/sources/daemon') throw new Error('Launchctl failed')
+    return null
+  })
+  assert.equal(brokenSubState.breaker, null, 'failed breaker read must not fake 0/0 healthy breaker (#114.6)')
+  assert.equal(brokenSubState.breakerError, 'Breaker DB busy')
+  assert.equal(brokenSubState.daemonError, 'Launchctl failed')
+
+  await assert.rejects(() => readSources(async p => {
+    if (p === '/core/sources') return { items: [] }
+    if (p === '/core/sources/declarations') throw new Error('Declarations 500')
+    return null
+  }), /Declarations 500/)
+})

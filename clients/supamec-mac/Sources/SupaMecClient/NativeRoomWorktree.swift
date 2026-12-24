@@ -20,6 +20,17 @@ struct NativeRoomWorktree: View {
             let previous = board.runs.filter { !$0.active }
             let loaded = Set(board.runs.map(\.record.runId))
             let older = (detail.session.runIds ?? []).filter { !loaded.contains($0) }
+            let bgReplies = board.runs.flatMap(\.executions).filter { exec in
+              (exec.parentSessionId != nil || exec.kind == .helper) && !(exec.summary ?? "").isEmpty
+            }
+            if !bgReplies.isEmpty {
+              NativeRoomHeading(title: sessionText("cockpit_bg_replies") + " (\(bgReplies.count))", symbol: "bubble.left.and.bubble.right")
+              ForEach(bgReplies, id: \.sessionId) { reply in
+                NativeRoomPanel(tint: .green) {
+                  NativeRoomExecutionLink(execution: reply, navigation: room.context.navigation)
+                }
+              }
+            }
             HStack {
               NativeRoomHeading(title: sessionText("tree_active_runs"), symbol: "play.circle")
               Spacer()
@@ -72,21 +83,21 @@ struct NativeRoomWorktree: View {
     if tree.remote == true {
       Label(sessionText("mac_room_remote"), systemImage: "lock")
         .font(.callout).foregroundStyle(.secondary)
-    } else if let foreground = board.assistants.first(where: { $0.id == tree.foregroundSpecId }) {
-      let options = board.assistants.filter { $0.id != foreground.id }
-      let canDelegate = !options.isEmpty && board.canDelegate(tree, cwd: detail.cwd)
+    } else if !board.assistants.isEmpty {
+      let foreground = board.assistants.first(where: { $0.id == tree.foregroundSpecId })
+      let options = board.assistants.filter { $0.id != foreground?.id }
       VStack(alignment: .leading, spacing: 9) {
         Picker(sessionText("session_assistant"), selection: $room.backgroundSpec) {
-          Text(sessionText("mac_room_foregroundTarget", ["name": foreground.name])).tag("")
-          if canDelegate {
-            ForEach(options, id: \.id) { assistant in
-              Text(sessionText("mac_room_backgroundTarget", ["name": assistant.name])).tag(assistant.id)
-            }
+          if let foreground {
+            Text(sessionText("mac_room_foregroundTarget", ["name": foreground.name])).tag("")
+          }
+          ForEach(options, id: \.id) { assistant in
+            Text(sessionText("mac_room_backgroundTarget", ["name": assistant.name])).tag(assistant.id)
           }
         }
         .accessibilityIdentifier("nativeRoom.dispatchTarget")
-        if !canDelegate && !options.isEmpty {
-          Text(sessionText("mac_room_backgroundHint")).font(.caption).foregroundStyle(.secondary)
+        if !options.isEmpty {
+          Text(sessionText("cockpit_bg_anytime")).font(.caption).foregroundStyle(.secondary)
         }
         HStack(alignment: .bottom, spacing: 10) {
           TextField(sessionText("session_new_task"), text: $room.prompt, axis: .vertical)
@@ -98,12 +109,18 @@ struct NativeRoomWorktree: View {
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(room.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                      (!room.backgroundSpec.isEmpty && (!canDelegate || !options.contains { $0.id == room.backgroundSpec })))
+                      (room.backgroundSpec.isEmpty && foreground == nil) ||
+                      (!room.backgroundSpec.isEmpty && !options.contains { $0.id == room.backgroundSpec }))
             .accessibilityIdentifier("nativeRoom.dispatch")
         }
         .padding(10)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.secondary.opacity(0.25)))
+      }
+      .onAppear {
+        if foreground == nil && room.backgroundSpec.isEmpty, let firstBg = options.first {
+          room.backgroundSpec = firstBg.id
+        }
       }
     } else {
       HStack {

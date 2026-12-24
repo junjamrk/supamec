@@ -576,11 +576,15 @@ function bindStageChrome() {
   }
   const privBtn = $('btn-privacy')
   if (privBtn) privBtn.onclick = showVeil
+  document.querySelectorAll('[data-outbound-mode-toggle]').forEach(btn => {
+    btn.onclick = () => workspace.toggleOutboundMode?.()
+  })
 }
 
 function renderStage() {
   cancelChangedApproval()
   $('source-drawer').classList.add('hidden')
+  if (ui.route !== 'desk' || ui.deskSub !== 'canvas') workspace.unmountClueCanvas?.()
   if (ui.route === 'desk') renderDeskStage()
   else if (ui.route === 'chief') renderChiefStage()
   else if (ui.route.startsWith('runtime:')) {
@@ -611,6 +615,7 @@ function renderDeskStage() {
         <button data-sub="canvas" class="${ui.deskSub === 'canvas' ? 'active' : ''}">${esc(t('clues_canvas'))}</button>
       </div>
       <button id="btn-refresh" class="btn-icon-circle" title="${esc(t('computer_refresh'))}" aria-label="${esc(t('computer_refresh'))}">↻</button>
+      ${workspace.outboundModePillHtml?.() ?? ''}
       ${stopBtnHtml()}
       ${privacyBtnHtml()}
     </div>
@@ -943,6 +948,8 @@ function renderEpisodeDetail() {
       <h2 class="detail-h2">${esc(ep.title)}</h2>
     </div>
 
+    ${workspace.episodeHoldBannerHtml?.(ep.memberIds) ?? ''}
+
     ${ep.staleReason ? `
       <div class="panel-warn">
         <span><strong>感知联动保护 ·</strong> ${esc(ep.staleReason)}</span>
@@ -1102,6 +1109,17 @@ function renderEpisodeDetail() {
 
   const back = $('btn-back-q')
   if (back) back.onclick = () => { ui.mobileDetail = false; renderDeskQueue() }
+  box.querySelectorAll('[data-unlink-hold]').forEach(btn => {
+    btn.onclick = async () => {
+      btn.disabled = true
+      try {
+        await workspace.unlinkHoldLine?.(btn.dataset.from, btn.dataset.to, btn.dataset.ver, btn.dataset.kind || 'wait')
+        await refresh()
+      } catch (err) {
+        setBannerError(err.message)
+      }
+    }
+  })
   $('btn-to-canvas').onclick = () => {
     ui.deskSub = 'canvas'; renderStage()
     setTimeout(() => {
@@ -1368,234 +1386,9 @@ function triggerApprove(ep, text = ep && getDraftPlainText(ep), room) {
   )
 }
 
-/* ==================== 2D FUNCTIONAL SPATIAL CANVAS ==================== */
-function computeCanvasLayout(episodes, axis) {
-  const groups = new Map()
-  for (const ep of episodes) {
-    const k = axis === 'project'
-      ? ep.project
-      : axis === 'person'
-        ? ep.person
-        : (ep.status === 'pending'
-          ? t('desk_detail_pending_zone')
-          : ep.status === 'watching'
-            ? t('desk_detail_waiting_zone')
-            : t('rtui_done'))
-    if (!groups.has(k)) groups.set(k, [])
-    groups.get(k).push(ep)
-  }
-  const keys = [...groups.keys()]
-  const zones = []
-  const pos = {}
-  let xCursor = 24
-  for (const k of keys) {
-    const list = groups.get(k)
-    const cols = list.length >= 3 && keys.length <= 2 ? 2 : 1
-    const w = cols * 296 + 24
-    const rows = Math.ceil(list.length / cols)
-    const h = Math.max(460, rows * 186 + 78)
-    const axisLabel = t(axis === 'project' ? 'desk_detail_project' : axis === 'person' ? 'desk_detail_person' : 'desk_detail_stage')
-    zones.push({ x: xCursor, y: 24, w, h, label: `${axisLabel} · ${k}` })
-    list.forEach((ep, idx) => {
-      const col = idx % cols
-      const row = Math.floor(idx / cols)
-      pos[ep.id] = ui.pins[ep.id] || { x: xCursor + 18 + col * 292, y: 68 + row * 182 }
-    })
-    xCursor += w + 38
-  }
-  return { zones, pos, worldW: Math.max(980, xCursor + 20), worldH: Math.max(540, ...zones.map((z) => z.h + 64)) }
-}
-
+/* ==================== 2D CAUSAL CLUE CANVAS ==================== */
 function renderDeskCanvas() {
-  const layout = computeCanvasLayout(ui.data.episodes, ui.axis)
-  $('stage-body').innerHTML = `
-    <div class="canvas-col">
-      <div class="canvas-bar text-xs">
-        <div class="pill-switch">
-          <button data-axis="project" class="${ui.axis === 'project' ? 'active' : ''}">${esc(t('desk_detail_by_project'))}</button>
-          <button data-axis="person" class="${ui.axis === 'person' ? 'active' : ''}">${esc(t('macDeskByPerson'))}</button>
-          <button data-axis="stage" class="${ui.axis === 'stage' ? 'active' : ''}">${esc(t('desk_detail_by_status'))}</button>
-        </div>
-        <div class="row-wrap">
-          <span class="btn-pill">
-            <button id="z-out" style="border:0;background:transparent;cursor:pointer;">−</button>
-            <span class="mono" style="width:38px;text-align:center;">${Math.round(ui.zoom * 100)}%</span>
-            <button id="z-in" style="border:0;background:transparent;cursor:pointer;">+</button>
-          </span>
-          <button id="btn-relayout" class="btn-pill">${esc(t('desk_detail_reset_layout'))}</button>
-        </div>
-      </div>
-
-      <div id="canvas-scroller" class="canvas-scroller">
-        <div id="canvas-world" class="canvas-world" style="width:${layout.worldW}px;height:${layout.worldH}px;transform:scale(${ui.zoom});">
-          ${layout.zones.map((z) => `<div class="canvas-zone" style="left:${z.x}px;top:${z.y}px;width:${z.w}px;height:${z.h}px;">${esc(z.label)}</div>`).join('')}
-          <svg id="canvas-svg" class="canvas-svg"></svg>
-          <div id="canvas-nodes"></div>
-          <div id="canvas-edge-labels" class="edge-labels-layer"></div>
-          <div id="edge-pop" class="edge-pop hidden"></div>
-        </div>
-
-        <div class="canvas-dock">
-          <span class="muted hide-sm">${t('session_drop')}</span>
-          ${Object.values(AGENTS).slice(0, 3).map((ag) => `<div data-dock="${esc(ag.id)}" class="dock-slot purple">${agentAvatar(ag.id, 17)}<span>${esc(t('desk_detail_send_to'))} ${esc(ag.name)}</span></div>`).join('')}
-          <div data-dock="tomorrow" class="dock-slot green">${t('session_tomorrow')}</div>
-          <div data-dock="evening" class="dock-slot neutral">${t('session_evening')}</div>
-          <div data-dock="ignore" class="dock-slot danger">${t('session_ignore')}</div>
-        </div>
-      </div>
-    </div>
-  `
-
-  $('canvas-nodes').innerHTML = ui.data.episodes.map((ep) => {
-    const p = layout.pos[ep.id]
-    const pinned = Boolean(ui.pins[ep.id])
-    const running = ep.job?.status === 'running'
-    return `
-      <div data-node-id="${esc(ep.id)}" class="canvas-node ${ep.status === 'done' ? 'faded' : ''}" style="left:${p.x}px;top:${p.y}px;">
-        <div class="between text-xs">
-          <span class="badge ${ep.status === 'pending' ? 'badge-purple' : ep.status === 'done' ? 'badge-green' : 'badge-neutral'}">${esc(ep.stageLabel)}</span>
-          <div class="row" style="gap:4px">
-            ${ep.job ? agentAvatar(ep.job.agent, 18) : ''}
-            ${pinned ? `<button data-unpin="${esc(ep.id)}" class="btn-micro" title="${esc(t('desk_detail_unpin'))}">${esc(t('desk_detail_pinned'))}</button>` : ''}
-          </div>
-        </div>
-        <div class="row" style="margin-top:8px;">
-          ${avatarHtml(ep.avatar, 26)}
-          <div class="text-sm bold truncate">${esc(ep.title)}</div>
-        </div>
-        <div class="row-wrap" style="margin-top:7px;gap:4px;">
-          ${ep.subBadges.slice(0, 2).map((s) => `<span class="badge badge-neutral">${esc(s)}</span>`).join('')}
-        </div>
-        <div class="progress-track" style="margin-top:10px;">
-          <div class="progress-fill ${running ? 'purple-fill pulse-bar' : (ep.urgency > 0.7 ? 'purple-fill' : 'green-fill')}" style="${running ? '' : `width:${Math.round(ep.urgency * 100)}%`}"></div>
-        </div>
-        <div class="between text-xs muted" style="margin-top:7px;">
-          <span>${esc(ep.person)} · ${ep.ageHours}h</span>
-          <button data-open-ep="${esc(ep.id)}" class="btn-link">${esc(t('desk_detail_open_task'))}</button>
-        </div>
-      </div>
-    `
-  }).join('')
-
-  const drawEdges = (posMap) => {
-    const svg = $('canvas-svg')
-    const labels = $('canvas-edge-labels')
-    const labelHtml = []
-    svg.innerHTML = ui.data.edges.map((e) => {
-      const a = posMap[e.from], b = posMap[e.to]
-      if (!a || !b) return ''
-      const x1 = a.x + 122, y1 = a.y + 66, x2 = b.x + 122, y2 = b.y + 66
-      const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2 - (e.kind === 'dashed' ? 42 : 18)
-      const color = e.kind === 'watch' ? '#0f766e' : e.kind === 'dashed' ? '#e04f33' : 'rgba(24,24,27,0.22)'
-      const mx = 0.25 * x1 + 0.5 * cx + 0.25 * x2
-      const my = 0.25 * y1 + 0.5 * cy + 0.25 * y2
-      if (e.kind === 'dashed' || e.kind === 'watch') {
-        labelHtml.push(`<button data-elbl="${esc(e.id)}" class="edge-pill ${e.kind}" style="left:${mx}px;top:${my}px;">${esc(e.label)}</button>`)
-      }
-      return `
-        <g data-eid="${esc(e.id)}" style="cursor:${e.kind === 'dashed' ? 'pointer' : 'default'}">
-          <path d="M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}" fill="none" stroke="transparent" stroke-width="18" />
-          <path d="M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}" fill="none" stroke="${color}" stroke-width="${e.kind === 'solid' ? 1.5 : 2.4}" ${e.kind === 'dashed' ? 'stroke-dasharray="6 5"' : ''} />
-        </g>
-      `
-    }).join('')
-    if (labels) labels.innerHTML = labelHtml.join('')
-
-    const openEdgePop = (edge, ev) => {
-      if (!edge || edge.kind !== 'dashed') return
-      ev.stopPropagation()
-      const a = posMap[edge.from], b = posMap[edge.to]
-      const pop = $('edge-pop')
-      pop.style.left = `${Math.max(14, Math.min(layout.worldW - 295, (a.x + b.x) / 2 - 20))}px`
-      pop.style.top = `${Math.max(14, (a.y + b.y) / 2 + 12)}px`
-      const en = isEn()
-      pop.innerHTML = `
-        <div class="bold">${esc(edge.label)}</div>
-        <div class="muted leading">${esc(edge.id.startsWith('clue')
-          ? (en ? 'Linked by a Core clue: shared anchors, conversations or open loops across sources.' : '由 Core 线索关联：跨来源共享的锚点、会话或待办。')
-          : (en ? 'Same project, both waiting on you.' : '同一项目，且都在等你处理。'))}</div>
-      `
-      pop.classList.remove('hidden')
-    }
-    svg.querySelectorAll('[data-eid]').forEach((g) => {
-      g.onclick = (ev) => openEdgePop(ui.data.edges.find((x) => x.id === g.dataset.eid), ev)
-    })
-    labels?.querySelectorAll('[data-elbl]').forEach((btn) => {
-      btn.onclick = (ev) => openEdgePop(ui.data.edges.find((x) => x.id === btn.dataset.elbl), ev)
-    })
-  }
-  drawEdges(layout.pos)
-
-  document.querySelectorAll('[data-axis]').forEach((b) => { b.onclick = () => { ui.axis = b.dataset.axis; renderDeskCanvas() } })
-  $('z-out').onclick = () => { ui.zoom = Math.max(0.75, +(ui.zoom - 0.1).toFixed(2)); renderDeskCanvas() }
-  $('z-in').onclick = () => { ui.zoom = Math.min(1.25, +(ui.zoom + 0.1).toFixed(2)); renderDeskCanvas() }
-  $('btn-relayout').onclick = () => { ui.pins = {}; ui.zoom = 1; renderDeskCanvas() }
-  $('canvas-scroller').onclick = () => $('edge-pop').classList.add('hidden')
-  document.querySelectorAll('[data-open-ep]').forEach((b) => {
-    b.onclick = (e) => { e.stopPropagation(); ui.selectedId = b.dataset.openEp; ui.deskSub = 'queue'; ui.mobileDetail = true; renderStage() }
-  })
-  document.querySelectorAll('[data-unpin]').forEach((b) => {
-    b.onclick = (e) => { e.stopPropagation(); delete ui.pins[b.dataset.unpin]; renderDeskCanvas() }
-  })
-
-  document.querySelectorAll('.canvas-node').forEach((node) => {
-    node.onpointerdown = (e) => {
-      if (e.target.closest('button')) return
-      const id = node.dataset.nodeId
-      const start = layout.pos[id]
-      const ox = e.clientX, oy = e.clientY
-      let moved = false, hoverDock = null
-      node.setPointerCapture(e.pointerId)
-
-      const onMove = (ev) => {
-        const dx = (ev.clientX - ox) / ui.zoom
-        const dy = (ev.clientY - oy) / ui.zoom
-        if (!moved && Math.hypot(dx, dy) > 5) { moved = true; node.classList.add('dragging'); $('edge-pop').classList.add('hidden') }
-        if (!moved) return
-        const nx = Math.max(10, Math.min(layout.worldW - 256, start.x + dx))
-        const ny = Math.max(10, Math.min(layout.worldH - 140, start.y + dy))
-        node.style.left = `${nx}px`; node.style.top = `${ny}px`
-        ui.pins[id] = { x: nx, y: ny }
-        layout.pos[id] = { x: nx, y: ny }
-        drawEdges(layout.pos)
-
-        hoverDock = null
-        document.querySelectorAll('.dock-slot').forEach((s) => {
-          const r = s.getBoundingClientRect()
-          const hit = ev.clientX >= r.left - 8 && ev.clientX <= r.right + 8 && ev.clientY >= r.top - 12 && ev.clientY <= r.bottom + 12
-          s.classList.toggle('over', hit)
-          if (hit) hoverDock = s.dataset.rt || s.dataset.dock
-        })
-      }
-      const onUp = async () => {
-        node.removeEventListener('pointermove', onMove)
-        node.removeEventListener('pointerup', onUp)
-        if (!moved) return
-        node.classList.remove('dragging')
-        document.querySelectorAll('.canvas-node').forEach((o) => o.classList.remove('merge-target'))
-        document.querySelectorAll('.dock-slot').forEach((s) => s.classList.remove('over'))
-        const ep = ui.data.episodes.find((x) => x.id === id)
-        if (hoverDock && ep) {
-          delete ui.pins[id]
-          if (AGENTS[hoverDock]) {
-            renderDeskCanvas()
-            rtCtrl.dispatchTo(id, hoverDock)
-          } else if (hoverDock === 'tomorrow') {
-            await applyCoreSnooze(ep, { time: tomorrowMorningIso() }, '推迟至明早 09:30')
-          } else if (hoverDock === 'evening') {
-            await applyCoreSnooze(ep, { time: nextEveningIso() }, t('session_earlier'))
-          } else if (hoverDock === 'ignore') {
-            renderDeskCanvas()
-            void openRuleModal(ep.primaryId)
-          }
-          return
-        }
-        renderDeskCanvas()
-      }
-      node.addEventListener('pointermove', onMove)
-      node.addEventListener('pointerup', onUp)
-    }
-  })
+  workspace.mountClueCanvas()
 }
 
 /* ==================== PERSONAL AGENT (#1 CORE STAGE: HUD + TOP 1-2 FOCUS + OMNIBAR) ==================== */
@@ -1722,6 +1515,7 @@ function renderChiefStage() {
       </a>
       ${setupButton(chiefSetupId(ui.data.workspace), esc)}
       <button id="btn-open-latest" data-briefing class="btn-purple">${esc(t('past_briefings'))}</button>
+      ${workspace.outboundModePillHtml?.() ?? ''}
       ${stopBtnHtml()}
       ${privacyBtnHtml()}
     </div>
@@ -1860,11 +1654,12 @@ function renderChiefStage() {
                   <div class="${s.r.isSelf ? 'bubble-human' : 'bubble-neutral'}">
                     <div class="sx-auto-text">${esc(s.r.text)}</div>
                     ${s.r.reference ? `<div class="text-xs mono" style="color:var(--pc-agent);margin-top:4px;">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
-                    ${[s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
+                    ${workspace.hostFactsBadgesHtml?.(s.r) ?? [s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
                   </div>
                 </div>
               </div>`
           }).join('')}
+          ${workspace.chiefLiveStreamHtml?.({ ownerAv, assistantAv, ownerName: ownerDisplayName(), agentName, sessions: ui.data.workspace.sessions ?? [] }) ?? ''}
           ${messages === null ? `<div role="alert" class="text-xs muted">${esc(t('chief_history_failed'))} <button class="btn-link" id="chief-retry">${t('tree_retry')}</button></div>` : ''}
           ${workspace.chiefResults()}
         </div>
@@ -1873,6 +1668,7 @@ function renderChiefStage() {
       <!-- Tier 3: Unified Super Omnibar -->
       <div class="mec-omnibar-wrap">
         <div class="mec-omnibar">
+          ${workspace.chiefFocusBarHtml?.() ?? ''}
           <div class="row-wrap" style="gap:6px;">
             ${topEp && helper ? `<button data-mec-dispatch="${esc(topEp.id)}" data-mec-agent="${esc(helper.id)}" class="mec-omni-chip">${esc(t('session_assist', { agent: helper.name }))}</button>` : ''}
             ${kwChat ? `<button data-qpa="${esc(t('qpa_cmd_sla', { h: nextH }))}" class="mec-omni-chip">${esc(t('qpa_change_sla', { h: nextH }))}</button>` : ''}
@@ -1910,6 +1706,7 @@ function renderChiefStage() {
     b.onclick = () => triggerApprove(ep, displayed)
   })
   document.querySelectorAll('[data-dec]').forEach((b) => { b.onclick = () => void openDecisionDrawer(Number(b.dataset.dec)) })
+  document.querySelector('[data-clear-chief-focus]')?.addEventListener('click', () => workspace.clearChiefFocus?.())
   $('chief-retry')?.addEventListener('click', () => void refresh())
   const send = async text => {
     const trimmed = String(text || '').trim()
@@ -1932,7 +1729,7 @@ function renderChiefStage() {
         if (!input) return $('pa-input').focus()
         await apiPost('/desk/me/memory', { action: 'chat', input })
       } else {
-        await apiPost('/desk/chief/message', { text: trimmed })
+        await (workspace.askChiefStreaming ? workspace.askChiefStreaming(trimmed) : apiPost('/desk/chief/message', { text: trimmed }))
       }
       if (chiefRequest !== request) return
       if (ui.chiefDraft?.trim() === trimmed) ui.chiefDraft = ''
@@ -2460,7 +2257,7 @@ onLanguageChange(() => {
 
 let profileCtrl = null
 const rtCtrl = createRuntimeController({
-  $, ui, esc, fmtTime, apiGet, apiPost, refresh, renderAll, stopBtnHtml, privacyBtnHtml, openInfoModal, avatarHtml,
+  $, ui, esc, fmtTime, apiGet, apiPost, apiWrite: deskApi.apiWrite, refresh, renderAll, stopBtnHtml, privacyBtnHtml, openInfoModal, avatarHtml,
   onAssistants: () => workspace.settings('assistants'),
   onNewAssistant: () => workspace.newAssistant(),
   onDockCollapseChange: (collapsed) => profileCtrl?.syncDockCollapsedFromRail(collapsed),
@@ -2471,7 +2268,7 @@ profileCtrl = createProfileController({
 })
 profileCtrl.applyInitialDockPref()
 const workspace = createWorkspace({
-  $, ui, esc, apiGet, apiPost, apiWrite: deskApi.apiWrite, refresh, renderAll,
+  $, ui, esc, core: deskApi.core, apiGet, apiPost, apiWrite: deskApi.apiWrite, refresh, renderAll,
   avatarHtml, renderLivingAssistantAvatar, drawLivingMecCanvases, assistantDisplayName,
   openInfo: openInfoModal, openSettings: profileCtrl.openSettingsModal, openRules: openRulesManager,
   error: setBannerError, rtCtrl, reviseDraft,

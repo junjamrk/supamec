@@ -20,6 +20,9 @@ export async function createDeskApi({ getData, activeExecution, confirmRedLines 
   const invalidate = id => revisions.set(id, (revisions.get(id) ?? 0) + 1)
 
   function changed({ type, data }) {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent?.(new CustomEvent('supamec:core-event', { detail: { type, data } }))
+    }
     if (type === 'harness.event' && openedRun && data?.runId === openedRun.run.runId) invalidatedRun = true
     const id = type === 'harness.event' ? data?.sessionId :
       type === 'session.updated' || type === 'session.removed' ? data?.session?.id ?? data?.id ?? data?.sessionId : null

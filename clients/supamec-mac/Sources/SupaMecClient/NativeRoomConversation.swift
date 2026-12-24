@@ -161,6 +161,21 @@ struct NativeRoomConversation: View {
   // MARK: Streams
 
   @ViewBuilder private var conversation: some View {
+    NativeGatedHoldBannerView(
+      targetObligationIds: detail.session.episodeIds ?? [],
+      client: room.context.client
+    ) {
+      await desk.refresh()
+      room.load()
+    }
+    NativeShadowCalibrationBannerView(
+      session: detail.session,
+      sessionResults: detail.results,
+      client: room.context.client
+    ) {
+      await room.context.refresh()
+      room.load()
+    }
     ForEach(detail.messages, id: \.id) { bubble($0) }
     let card = detail.delivery
     if let card, card.state == .draft, let undo = card.undo {

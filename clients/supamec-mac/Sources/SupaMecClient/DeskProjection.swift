@@ -274,8 +274,8 @@ enum DeskProjection {
                                          "title": conclusion(item), "reason": reason])
         : sessionText("desk_wiki_record", ["title": conclusion(item), "source": source(item),
                                            "at": shortTime(parseISO(latest?.occurredAt) ?? now), "reason": reason])
-      let label = ev.number.map { "observation #\($0)" } ?? ev.message?.components(separatedBy: "/").last
-        ?? primary.systemOfRecord
+      let label = ev.number.map { sessionText("macDeskEvidenceNumber", ["n": String($0)]) }
+        ?? ev.message?.components(separatedBy: "/").last ?? primary.systemOfRecord
       return DeskWikiLine(id: item.id, text: text, refLabel: label, item: item, entry: entry,
                           observationRef: ev.observation, messageRef: ev.message)
     }
@@ -379,15 +379,6 @@ enum DeskProjection {
         guard let from = ids.first, let to = byClue[relation.clueId]?.first else { continue }
         push(DeskEdge(id: "clue-rel-\(clue.id)-\(relation.clueId)", from: from, to: to, kind: .watch,
                       label: sessionText("desk_edge_blocks", ["title": relation.title])))
-      }
-    }
-    // A clue already joins its tasks; same-project links only add what no clue says.
-    func shareClue(_ a: String, _ b: String) -> Bool { byClue.values.contains { $0.contains(a) && $0.contains(b) } }
-    for (i, a) in episodes.enumerated() {
-      for b in episodes[(i + 1)...] where a.project == b.project && a.status == .pending && b.status == .pending
-        && !shareClue(a.id, b.id) {
-        push(DeskEdge(id: "proj-\(a.id)-\(b.id)", from: a.id, to: b.id, kind: .dashed,
-                      label: sessionText("desk_edge_same_project", ["project": a.project])))
       }
     }
     return edges

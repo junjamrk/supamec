@@ -222,6 +222,7 @@ public struct PersonalDeskConversation: View {
         Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium))
           .frame(width: 30, height: 30).background(DeskColors.control(), in: Circle())
       }.disabled(desk.loading).help(sessionText("computer_refresh")).accessibilityLabel(sessionText("computer_refresh"))
+      NativeOutboundModePill(client: superAgent.transport.client)
       DeskStopButton(desk: desk)
       DeskPrivacyButton(desk: desk)
     }

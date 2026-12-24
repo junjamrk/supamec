@@ -111,6 +111,11 @@ struct NativeSessionControls: View {
       }
       if saving { ProgressView().controlSize(.small) }
       Spacer(minLength: 0)
+      if let row, [.person, .group].contains(row.kind), row.canDeliver == true {
+        NativeSessionAiLabelToggle(session: row, client: context.client) {
+          await context.refresh()
+        }
+      }
       if let row {
         ForEach(tools, id: \.self) { tool in
           switch tool {

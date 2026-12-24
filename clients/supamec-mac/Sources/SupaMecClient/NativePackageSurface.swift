@@ -2,255 +2,556 @@ import Foundation
 import SupaMecAPI
 import SwiftUI
 
-private typealias ActionRow = GetSessionActionsResponse.Item
-private typealias Declaration = GetSessionSurfaceResponse.Action
-
-/// Approval and readback are native. Never render a guest-supplied approval prompt in the host.
+/// Full-Bleed Multi-Tab Hot-Reload Custom App Surface (`H3`, `H4`, `H7`, `H8`, `Q107`, `Q113`):
+/// - Fills 100% of the right-hand stage (no cramped 372pt box, no chat box inside the app per `Q107`).
+/// - Multi-tab switcher bar, `<2s` automatic hot-reload on SSE events, and top-bar `"改这个"` (`Modify with Chief`) button.
+/// - Queued, leak-free native host confirmation sheets for real-money actions (`OutboundGate`) and runtime `permissions.request`.
 @MainActor
 public struct NativePackageSurface: View {
-  private let context: SessionContext
-  private let session: SessionRecord
+  let context: SessionContext
+  let session: SessionRecord
+  let forceV2AppId: String?
   @Environment(\.colorScheme) private var appearance
-  @State private var content: GetSessionSurfaceResponse?
-  @State private var rows: [ActionRow] = []
-  @State private var failure = false
-  @State private var ready = false
-  @State private var notice: String?
-  @State private var updating = false
-  @State private var deciding: String?
-  @State private var revision = UUID()
-  @State private var acknowledged: Set<String> = []
 
-  public init(context: SessionContext, session: SessionRecord) {
+  @State var content: NativeSurfacePayload?
+  @State var activeTabId: String?
+  @State var rows: [NativeSurfaceActionRow] = []
+  @State var pendingPermissionRequests: [JSONValue] = []
+  @State var showActionsDrawer = false
+  @State var hotReloadedBanner = false
+  @State var failure = false
+  @State var ready = false
+  @State var notice: String?
+  @State var updating = false
+  @State var deciding: String?
+  @State var revision = UUID()
+  @State var lastHotReloadRev = ""
+  @State var acknowledged: Set<String> = []
+  @State var dataPushEvent: (seq: Int, json: String)?
+  @State var pushSeq = 0
+  @State var sseTasks: [String: Task<Void, Never>] = [:]
+  @State var promptQueue: [NativeHostConfirmationPrompt] = []
+  @State var activePrompt: NativeHostConfirmationPrompt?
+  @State var presentingPrompt: NativeHostConfirmationPrompt?
+  @State var isPromptSheetDismissing = false
+  @State var promptAckChecked = false
+  @State var disappeared = false
+
+  public init(context: SessionContext, session: SessionRecord, forceV2AppId: String? = nil) {
     self.context = context
     self.session = session
+    self.forceV2AppId = forceV2AppId
   }
 
-  private var active: Bool {
+  var active: Bool {
+    guard !disappeared, !context.desk.privacyMasked else { return false }
+    if forceV2AppId != nil {
+      return context.navigation.chief?.owner == session.owner
+    }
     guard let current = context.navigation.current else { return false }
-    return current.id == session.id && current.owner == session.owner && !context.desk.privacyMasked
+    return current.id == session.id && current.owner == session.owner
       && current.kind == .app && current.surface == session.surface
   }
 
+  var resolvedAppId: String {
+    if let forceV2AppId, !forceV2AppId.isEmpty { return forceV2AppId }
+    if let id = content?.appId, !id.isEmpty { return id }
+    if let pack = session.packId, !pack.isEmpty { return pack }
+    if session.surface.hasPrefix("ui://") {
+      return String(session.surface.dropFirst(5).split(separator: "/").first ?? Substring(session.id))
+    }
+    return session.id
+  }
+
+  private var hasActionHistoryOrDeclarations: Bool {
+    guard let content else { return !rows.isEmpty }
+    return !content.actions.isEmpty || !rows.isEmpty
+  }
+
   public var body: some View {
-    ScrollViewReader { scroll in
-      ScrollView {
-        VStack(alignment: .leading, spacing: 16) {
-          HStack(spacing: 8) {
-            NativeRoomPill(text: sessionText("conv_surface"), tone: .orange)
-            NativeRoomPill(text: sessionText("conv_sandbox"), tone: Theme.green)
-          }
+    VStack(spacing: 0) {
+      topBar
+      Divider()
+      if !pendingPermissionRequests.isEmpty {
+        permissionGrowthBanner
+        Divider()
+      }
+      HStack(spacing: 0) {
+        ZStack {
           if failure {
-            HStack {
+            VStack(spacing: 12) {
               Text(sessionText("package_surface_failed"))
               Button(sessionText("tree_retry")) { Task { await load() } }.buttonStyle(.bordered)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
           } else if let content {
-            guest(content, scroll: scroll)
+            NativeSandbox(
+              surface: content,
+              session: session,
+              activeTabId: activeTabId,
+              dark: appearance == .dark,
+              dataPushEvent: dataPushEvent,
+              ready: {
+                ready = true
+                if content.isV2 { ensureLiveEventStream(appId: resolvedAppId, topic: "*") }
+              },
+              failed: { failure = true },
+              onSelectTab: { tabId in
+                activeTabId = tabId
+                Task { await reloadTabIfNeeded(tabId) }
+              },
+              onRequestEdit: { note in jumpToChief(note: note) },
+              onRpc: { toolName, args in try await handleBridgeRpc(toolName: toolName, args: args) },
+              submit: { proposal in try await handleActionProposal(proposal) }
+            )
+            .id("\(content.digest):\(content.revisionTag):\(content.resource):\(appearance == .dark ? "dark" : "light"):\(L10n.isEnglish)")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay { if !ready { progress } }
+            .accessibilityLabel(sessionText("package_surface"))
           } else {
-            progress.frame(maxWidth: .infinity, minHeight: 300)
-          }
-          if let content, !content.actions.isEmpty {
-            HStack {
-              Text(sessionText("package_history")).font(.headline)
-              Spacer()
-              Button(sessionText("package_refresh")) { Task { await history() } }
-                .buttonStyle(.link).disabled(updating || deciding != nil)
-            }
-            if let notice {
-              Text(sessionText(notice)).foregroundStyle(.red).font(.callout)
-            } else if !updating && rows.isEmpty {
-              Text(sessionText("package_empty")).foregroundStyle(.secondary)
-            }
-            ForEach(rows, id: \.id) { row in
-              card(row, declaration: content.actions.first(where: { $0.id == row.action && $0.delivery == .simulation }))
-                .id(row.id)
-            }
+            progress.frame(maxWidth: .infinity, maxHeight: .infinity)
           }
         }
-        .frame(maxWidth: 800, alignment: .leading)
-        .padding(24)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        if showActionsDrawer, let content, hasActionHistoryOrDeclarations {
+          Divider()
+          actionsDrawer(content: content).frame(width: 340)
+        }
       }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .task(id: session.id) { await load() }
-    .onDisappear { revision = UUID(); acknowledged.removeAll() }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .task(id: "\(session.id):\(forceV2AppId ?? "")") {
+      disappeared = false
+      await load()
+    }
+    .onDisappear {
+      disappeared = true
+      cancelAllStreams()
+      drainAllPrompts()
+      revision = UUID()
+      acknowledged.removeAll()
+    }
+    .sheet(item: $activePrompt, onDismiss: { handlePromptSheetDismissed() }) { prompt in
+      VStack(alignment: .leading, spacing: 12) {
+        Text(verbatim: prompt.title).font(.title3.bold())
+        if let badge = prompt.badgeText { NativeMarketPill(text: badge, color: .orange) }
+        if !prompt.summary.isEmpty {
+          Text(verbatim: prompt.summary).font(.callout).foregroundStyle(.secondary)
+        }
+        ScrollView {
+          Text(verbatim: prompt.jsonPreview)
+            .font(.system(.caption, design: .monospaced))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxHeight: 160)
+        .padding(8)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+
+        if prompt.requiresAck {
+          Toggle(sessionText("package_acknowledge"), isOn: $promptAckChecked).toggleStyle(.checkbox)
+        }
+        HStack {
+          Spacer()
+          Button(sessionText("appsurf_perm_deny")) {
+            prompt.resolve(false)
+            isPromptSheetDismissing = true
+            activePrompt = nil
+          }
+          Button(prompt.confirmLabel) {
+            prompt.resolve(true)
+            isPromptSheetDismissing = true
+            activePrompt = nil
+          }
+          .buttonStyle(.borderedProminent)
+          .disabled(prompt.requiresAck && !promptAckChecked)
+        }
+      }
+      .padding(20)
+      .frame(width: 460)
+    }
   }
 
-  private func guest(_ content: GetSessionSurfaceResponse, scroll: ScrollViewProxy) -> some View {
-    NativeSandbox(surface: content, session: session, dark: appearance == .dark,
-      ready: { ready = true }, failed: { failure = true }, submit: { input in
-        let result = try await propose(input)
-        if active, rows.contains(where: { $0.id == result.id }) {
-          scroll.scrollTo(result.id, anchor: .center)
+  private var permissionGrowthBanner: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+      Text(sessionText("package_perm_growth_banner"))
+        .font(Theme.font(12.5, .semibold))
+      Spacer()
+      Button(sessionText("package_perm_review_btn")) {
+        Task { await reviewPendingPermissionGrowth() }
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+      .accessibilityIdentifier("appSurface.reviewPermGrowth")
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 8)
+    .background(Color.orange.opacity(0.14))
+  }
+
+  private var topBar: some View {
+    let tabs = content?.tabs ?? []
+    return HStack(spacing: 8) {
+      if tabs.isEmpty {
+        NativeRoomPill(text: sessionText("conv_sandbox"), tone: Theme.green)
+      } else {
+        ForEach(tabs) { tab in
+          let isSelected = activeTabId == tab.id
+          Button {
+            activeTabId = tab.id
+            Task { await reloadTabIfNeeded(tab.id) }
+          } label: {
+            Text(verbatim: tab.title)
+              .font(Theme.font(12, isSelected ? .bold : .medium))
+              .foregroundStyle(isSelected ? Theme.surface : Theme.ink)
+              .padding(.horizontal, 11)
+              .frame(height: 26)
+              .background(isSelected ? Theme.ink : Theme.ink.opacity(0.06), in: Capsule())
+          }
+          .buttonStyle(.plain)
         }
-        return result
-      })
-      .id(content.digest + (appearance == .dark ? "dark" : "light") + String(L10n.isEnglish))
-      .frame(height: 372)
-      .clipShape(RoundedRectangle(cornerRadius: 14))
-      .padding(12)
-      .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.orange.opacity(0.55),
-        style: StrokeStyle(lineWidth: 1.3, dash: [4, 4])))
-      .overlay { if !ready { progress } }
-      .accessibilityLabel(sessionText("package_surface"))
+      }
+
+      Spacer(minLength: 8)
+
+      if hotReloadedBanner {
+        Badge(text: "⚡ " + sessionText("appsurf_hot_reloaded"), foreground: Theme.green, background: Theme.green.opacity(0.14))
+      }
+
+      if content != nil && hasActionHistoryOrDeclarations {
+        let actionableCount = rows.filter {
+          $0.state == .pendingApproval || $0.state == .scheduledAutoUndo || $0.state == .executing
+        }.count
+        Button(sessionText("appsurf_actions_drawer", ["n": String(actionableCount > 0 ? actionableCount : rows.count)])) {
+          showActionsDrawer.toggle()
+          if showActionsDrawer { Task { await history() } }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+      }
+
+      Button {
+        jumpToChief(note: nil)
+      } label: {
+        Label(sessionText("appsurf_modify_chief"), systemImage: "pencil")
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(Theme.ink)
+      .controlSize(.small)
+      .accessibilityIdentifier("appSurface.modifyWithChief")
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 8)
+    .background(Theme.surface)
+  }
+
+  private func jumpToChief(note: String?) {
+    context.navigation.modifyWithChief(
+      ChiefSurfaceFocusTarget(
+        kind: "app", targetId: resolvedAppId, title: sessionCatalogLabel(session.title),
+        activeTabId: activeTabId, note: note, editAppRequested: true
+      )
+    )
   }
 
   private var progress: some View {
     ProgressView(sessionText("package_surface_loading")).controlSize(.small)
   }
 
-  private func card(_ row: ActionRow, declaration: Declaration?) -> some View {
+  private func actionsDrawer(content: NativeSurfacePayload) -> some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 12) {
+        HStack {
+          Text(sessionText("package_history")).font(.headline)
+          Spacer()
+          Button(sessionText("package_refresh")) { Task { await history() } }
+            .buttonStyle(.link).disabled(updating || deciding != nil)
+        }
+        if let notice {
+          Text(verbatim: notice).foregroundStyle(.red).font(.callout)
+        } else if !updating && rows.isEmpty {
+          Text(sessionText("package_empty")).foregroundStyle(.secondary)
+        }
+        ForEach(rows) { row in
+          card(row, declaration: content.actions.first(where: { $0.id == row.action }))
+        }
+      }
+      .padding(14)
+    }
+    .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  private func card(_ row: NativeSurfaceActionRow, declaration: NativeSurfaceAction?) -> some View {
     let checked = acknowledged.contains(row.id)
-    let review = declaration != nil && row.status == .pending
-    let order = declaration?.kind == .order
-    return VStack(alignment: .leading, spacing: 10) {
+    let isPending = row.state == .pendingApproval
+    let canApprove = declaration != nil && isPending
+    let badgeColor: Color = {
+      switch row.state {
+      case .approved: return .green
+      case .executing: return Theme.agent
+      case .pendingApproval, .scheduledAutoUndo: return .orange
+      case .rejected: return .secondary
+      }
+    }()
+    return VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text(sessionText("package_" + row.status.rawValue)).font(.callout.bold())
-          .foregroundStyle(row.status == .approved ? Color.green : review ? .orange : .secondary)
+        Text(verbatim: row.statusBadge).font(.callout.bold()).foregroundStyle(badgeColor)
         Text(verbatim: row.action).font(.headline)
         Spacer()
-        Text(Date(timeIntervalSince1970: Double(row.createdAt) / 1000), style: .time)
-          .font(.caption).foregroundStyle(.secondary)
+        if let amt = row.amountLabel { NativeMarketPill(text: amt, color: .orange) }
       }
-      Text(sessionText(declaration == nil ? "package_history_only" : order ? "package_order" : "package_simulation"))
-        .font(.callout).foregroundStyle(.secondary)
-      if order, case let .string(symbol) = row.input["symbol"], case let .string(side) = row.input["side"],
-         case let .double(count) = row.input["quantity"], let units = Int(exactly: count), case let .double(price) = row.input["limitPrice"],
-         row.input.count == 4, ["buy", "sell"].contains(side) {
-        HStack(spacing: 18) {
-          Text(verbatim: sessionText("order_side_" + side) + " " + symbol).bold()
-          Text(verbatim: sessionText("order_units") + " " + String(units))
-          Text(verbatim: sessionText("order_price") + " " + String(price))
-        }
-        .font(.body.monospacedDigit())
-        DisclosureGroup(sessionText("order_details")) { parameters(row) }
-      } else {
-        parameters(row)
+      Text(verbatim: row.argsJSON).font(.caption2.monospaced()).textSelection(.enabled)
+      if let reason = row.reason, !reason.isEmpty {
+        Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
       }
-      if let reason = row.reason { Text(verbatim: reason).foregroundStyle(.secondary) }
       if !row.redLines.isEmpty {
-        VStack(alignment: .leading, spacing: 5) {
-          Label(sessionText("package_red_lines"), systemImage: "exclamationmark.shield").font(.callout.bold())
-          ForEach(row.redLines, id: \.self) { code in
-            let label = code == "business_write" ? sessionText("scenario_write_warning") :
-              code == "sensitive_disclosure" ? sessionText("scenario_disclosure_warning") : ""
-            Text(verbatim: label + " " + code).font(.caption)
-          }
-          if review {
+        VStack(alignment: .leading, spacing: 4) {
+          Label(sessionText("package_red_lines"), systemImage: "exclamationmark.shield").font(.caption.bold())
+          ForEach(row.redLines, id: \.self) { code in Text(verbatim: code).font(.caption2.monospaced()) }
+          if canApprove {
             Toggle(sessionText("package_acknowledge"), isOn: Binding(
-              get: { acknowledged.contains(row.id) }, set: { enabled in
-                if enabled { acknowledged.insert(row.id) } else { acknowledged.remove(row.id) }
-              }))
-              .toggleStyle(.checkbox)
-              .accessibilityIdentifier("acknowledge-" + row.id)
+              get: { acknowledged.contains(row.id) },
+              set: { on in if on { acknowledged.insert(row.id) } else { acknowledged.remove(row.id) } }
+            ))
+            .toggleStyle(.checkbox)
           }
         }
-        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .padding(8)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
       }
-      if let receipt = row.receipt {
-        Text(verbatim: sessionText("package_receipt") + " · " + receipt).font(.caption.monospaced())
-          .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-      }
-      if review {
+      if isPending {
         HStack {
-          Button(sessionText("conv_reject")) { Task { await decide(row, .reject) } }
-            .buttonStyle(.bordered).accessibilityIdentifier("reject-" + row.id)
+          Button(sessionText("conv_reject")) { Task { await decide(row, approve: false) } }
           Spacer()
-          Button(sessionText(row.redLines.isEmpty ? "package_approve" : "package_approve_red_lines")) {
-            Task { await decide(row, .approve) }
+          if canApprove {
+            Button(sessionText(row.redLines.isEmpty ? "package_approve" : "package_approve_red_lines")) {
+              Task { await decide(row, approve: true) }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!row.redLines.isEmpty && !checked)
           }
-          .buttonStyle(.borderedProminent)
-          .disabled(!row.redLines.isEmpty && !checked)
-          .accessibilityIdentifier("approve-" + row.id)
+        }
+        .controlSize(.small)
+        .disabled(deciding != nil)
+      } else if row.state == .scheduledAutoUndo, row.isV2 {
+        HStack {
+          Spacer()
+          Button(sessionText("brain_undo"), role: .destructive) {
+            Task { await cancelScheduledUndo(row) }
+          }
+          .controlSize(.small)
+          .disabled(deciding != nil)
         }
       }
     }
-    .disabled(updating || deciding != nil)
-    .padding(16)
-    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 15))
-    .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.primary.opacity(0.09)))
+    .padding(12)
+    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
   }
 
-  private func parameters(_ row: ActionRow) -> some View {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    var text = (try? String(decoding: encoder.encode(row.input), as: UTF8.self)) ?? ""
-    for mark in text.unicodeScalars where mark.properties.generalCategory == .format {
-      text = text.replacingOccurrences(of: String(mark), with: String(format: "\\u%04X", mark.value))
-    }
-    return Text(verbatim: text).font(.caption.monospaced()).textSelection(.enabled)
-      .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-  }
+  // MARK: Surface Loading, Action Proposals & Decisions
 
-  private func load() async {
+  func load(tab: String? = nil) async {
+    drainAllPrompts()
     let token = UUID()
     revision = token
     failure = false
     ready = false
-    content = nil
-    rows = []
-    acknowledged.removeAll()
+    let query = tab.map { [URLQueryItem(name: "tab", value: $0)] } ?? []
+    let candidateAppId = resolvedAppId
     do {
-      let surface = try await context.client.send(CoreAPI.getSessionSurface(sessionId: session.id))
+      let data: Data
+      var forcedV2 = forceV2AppId != nil
+      if let v2Id = forceV2AppId, !v2Id.isEmpty {
+        (data, _) = try await context.client.data(
+          CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", v2Id, "surface"], query: query)
+        )
+      } else {
+        do {
+          (data, _) = try await context.client.data(
+            CoreRequest<JSONValue>(method: .get, path: ["api", "sessions", session.id, "surface"], query: query)
+          )
+        } catch CoreError.missing where !candidateAppId.isEmpty {
+          forcedV2 = true
+          (data, _) = try await context.client.data(
+            CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", candidateAppId, "surface"], query: query)
+          )
+        }
+      }
+      let parsed = try NativeSurfacePayload.parse(
+        from: data, expectedSurface: session.surface, expectedAppId: candidateAppId, forceV2: forcedV2
+      )
       guard active, revision == token, !Task.isCancelled else { return }
-      guard surface.resource == session.surface else { throw CoreError.badResponse }
-      content = surface
-      if !surface.actions.isEmpty { await history() }
+      content = parsed
+      if let tabId = parsed.tabId, !tabId.isEmpty {
+        activeTabId = tabId
+      } else if activeTabId == nil || !parsed.tabs.contains(where: { $0.id == activeTabId }) {
+        activeTabId = parsed.tabs.first(where: \.isDefault)?.id ?? parsed.tabs.first?.id
+      }
+      await history()
+      if parsed.isV2 {
+        await refreshPendingPermissionGrowth(appId: parsed.appId ?? candidateAppId, expectedRevision: token)
+      } else {
+        pendingPermissionRequests = []
+      }
     } catch {
       if revision == token && !Task.isCancelled { failure = true }
     }
   }
 
-  private func history(message: String? = nil) async {
-    guard active else { return }
-    let token = UUID()
-    revision = token
-    updating = true
-    acknowledged.removeAll()
-    do {
-      let result = try await context.client.send(CoreAPI.getSessionActions(sessionId: session.id))
-      guard revision == token, active else { return }
-      guard Set(result.items.map(\.id)).count == result.items.count else { throw CoreError.badResponse }
-      rows = result.items.sorted { a, b in
-        if (a.status == .pending) != (b.status == .pending) { return a.status == .pending }
-        return a.createdAt > b.createdAt
+  func reloadTabIfNeeded(_ tabId: String) async {
+    guard let content, content.tabId != tabId else { return }
+    if let selected = content.tabs.first(where: { $0.id == tabId }), !selected.hasInlineHtml {
+      await load(tab: tabId)
+    }
+  }
+
+  func handleActionProposal(_ proposal: [String: JSONValue]) async throws -> [String: JSONValue] {
+    let callerRevision = revision
+    guard active, ready, let surface = content,
+          let actionId = proposal["action"]?.stringValue,
+          let digest = proposal["digest"]?.stringValue, surface.digest == digest,
+          let decl = surface.actions.first(where: { $0.id == actionId }) else {
+      throw CoreError.badResponse
+    }
+    let inputObj = proposal["input"] ?? .object([:])
+
+    if surface.isV2 {
+      var v2Invoke: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
+      if let amt = proposal["structuredAmount"] { v2Invoke["structuredAmount"] = amt }
+      let v2Res = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", "invoke"], body: JSONValue.object(v2Invoke)
+      ), serverMessages: true)
+
+      let outcome = v2Res["outcome"]?.stringValue ?? "denied"
+      if outcome == "pending_owner_approval", let logId = v2Res["actionLogId"]?.stringValue {
+        let redLines: [String] = {
+          if case .array(let arr) = v2Res["redLines"] ?? v2Res["result"]?["redLines"] { return arr.compactMap(\.stringValue) }
+          return decl.involvesMoney ? ["money_or_financial_order"] : []
+        }()
+        let isMoney = decl.involvesMoney || redLines.contains("money_or_financial_order")
+        let simulatedPaper: Bool = {
+          if case .bool(true) = v2Res["simulatedPaperExecution"] { return true }
+          return !isMoney && decl.tradingMode == "paper_simulation"
+        }()
+        let curSuffix = decl.currency.map { " \($0)" } ?? ""
+        let maxAct = decl.maxAmountPerAction.map { String(format: "%.2f", $0) + curSuffix } ?? "—"
+        let maxDay = decl.maxDailyAmount.map { String(format: "%.2f", $0) + curSuffix } ?? "—"
+        var summaryParts: [String] = []
+        if isMoney || decl.maxAmountPerAction != nil || decl.maxDailyAmount != nil {
+          summaryParts.append(sessionText("appsurf_money_limit_note", ["maxAction": maxAct, "maxDaily": maxDay]))
+        }
+        if let reason = v2Res["reason"]?.stringValue, !reason.isEmpty { summaryParts.append(reason) }
+        if !redLines.isEmpty { summaryParts.append("\(sessionText("package_red_lines")): \(redLines.joined(separator: ", "))") }
+        var previewPayload: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
+        if let amt = proposal["structuredAmount"] { previewPayload["structuredAmount"] = amt }
+
+        let ok = await requestHostConfirmation(
+          expectedRevision: callerRevision,
+          title: isMoney ? sessionText("appsurf_money_confirm_title") : decl.title,
+          badge: isMoney ? sessionText("appsurf_money_live_badge") : (simulatedPaper ? sessionText("appsurf_money_paper_badge") : nil),
+          summary: summaryParts.joined(separator: "\n"),
+          jsonPreview: NativeSurfacePayload.prettyJSON(.object(previewPayload)),
+          confirmLabel: sessionText((isMoney || !redLines.isEmpty) ? "package_approve_red_lines" : "package_approve"),
+          requiresAck: isMoney || !redLines.isEmpty
+        )
+        let shouldApprove = ok && active && revision == callerRevision
+        let decided = try await context.client.send(CoreRequest<JSONValue>(
+          method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", logId, "decision"],
+          body: JSONValue.object([
+            "decision": .string(shouldApprove ? "approve" : "reject"),
+            "acknowledgedRedLines": .bool(shouldApprove && (isMoney || !redLines.isEmpty)),
+          ])
+        ), serverMessages: true)
+        await history()
+        return NativeSurfaceActionRow.mapV2ActionResponse(decided, fallbackId: logId)
       }
+
+      await history()
+      if outcome == "scheduled_auto_undo" { showActionsDrawer = true }
+      return NativeSurfaceActionRow.mapV2ActionResponse(v2Res, fallbackId: proposal["requestId"]?.stringValue ?? UUID().uuidString)
+    }
+
+    let reqId = proposal["requestId"] ?? .string(UUID().uuidString.lowercased())
+    let result = try await context.client.send(CoreRequest<JSONValue>(
+      method: .post, path: ["api", "sessions", session.id, "actions"],
+      body: JSONValue.object(["action": .string(actionId), "input": inputObj, "digest": .string(digest), "requestId": reqId])
+    ), serverMessages: true)
+    await history()
+    if rows.contains(where: { $0.state == .pendingApproval }) { showActionsDrawer = true }
+    return ["id": result["id"] ?? reqId, "status": result["status"] ?? .string("pending")]
+  }
+
+  func history(message: String? = nil) async {
+    guard active, let surface = content else { return }
+    updating = true
+    defer { updating = false }
+    do {
+      if surface.isV2 {
+        let res = try await context.client.send(CoreRequest<JSONValue>(
+          method: .get, path: ["api", "apps", "v2", resolvedAppId, "actions"]
+        ))
+        guard active else { return }
+        if case .array(let items) = res["items"] {
+          rows = items.compactMap(NativeSurfaceActionRow.parseV2).sorted(by: NativeSurfaceActionRow.sort)
+        } else {
+          rows = []
+        }
+      } else {
+        let result = try await context.client.send(CoreAPI.getSessionActions(sessionId: session.id))
+        guard active else { return }
+        rows = result.items.map(NativeSurfaceActionRow.fromV1).sorted(by: NativeSurfaceActionRow.sort)
+      }
+      if rows.contains(where: { $0.state == .pendingApproval }) { showActionsDrawer = true }
       notice = message
     } catch {
-      guard revision == token else { return }
-      rows = []
-      notice = "package_history_failed"
-    }
-    updating = false
-  }
-
-  private func propose(_ body: ProposeSessionActionBody) async throws -> SessionActionResult {
-    guard active, ready, content?.digest == body.digest else { throw CoreError.badResponse }
-    do {
-      let result = try await context.client.send(CoreAPI.proposeSessionAction(sessionId: session.id, body))
-      await history()
-      return result
-    } catch {
-      await history(message: "package_action_failed")
-      throw error
+      notice = message ?? sessionText("package_history_failed")
     }
   }
 
-  private func decide(_ row: ActionRow, _ decision: DecideSessionActionBody.Decision) async {
+  private func decide(_ row: NativeSurfaceActionRow, approve: Bool) async {
     let checked = acknowledged.contains(row.id)
-    guard active, !updating, deciding == nil, rows.contains(row), row.status == .pending,
-          decision == .reject || row.redLines.isEmpty || checked else { return }
+    let stillDeclared = content?.actions.contains(where: { $0.id == row.action }) == true
+    guard active, !updating, deciding == nil, row.state == .pendingApproval,
+          !approve || (stillDeclared && (row.redLines.isEmpty || checked)) else { return }
     deciding = row.id
     defer { deciding = nil }
-    let body = DecideSessionActionBody(decision: decision, acknowledgedRedLines: decision == .approve && checked)
     do {
-      let result = try await context.client.send(CoreAPI.decideSessionAction(sessionId: session.id, actionId: row.id, body))
-      guard result.id == row.id else { throw CoreError.badResponse }
+      if row.isV2 {
+        _ = try await context.client.send(CoreRequest<JSONValue>(
+          method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", row.id, "decision"],
+          body: JSONValue.object([
+            "decision": .string(approve ? "approve" : "reject"),
+            "acknowledgedRedLines": .bool(approve && (!row.redLines.isEmpty || checked)),
+          ])
+        ), serverMessages: true)
+      } else {
+        let body = DecideSessionActionBody(decision: approve ? .approve : .reject, acknowledgedRedLines: approve && checked)
+        _ = try await context.client.send(CoreAPI.decideSessionAction(sessionId: session.id, actionId: row.id, body))
+      }
       await history()
     } catch {
-      await history(message: "package_action_failed")
+      await history(message: error.localizedDescription)
+    }
+  }
+
+  private func cancelScheduledUndo(_ row: NativeSurfaceActionRow) async {
+    guard active, row.isV2, row.state == .scheduledAutoUndo, deciding == nil else { return }
+    deciding = row.id
+    defer { deciding = nil }
+    do {
+      let res = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", row.id, "cancel"], body: JSONValue.object([:])
+      ), serverMessages: true)
+      let outcome = res["outcome"]?.stringValue ?? "denied"
+      let outcomeMessage: String? = outcome == "denied"
+        ? nil
+        : (res["reason"]?.stringValue ?? res["result"]?["error"]?.stringValue ?? outcome)
+      await history(message: outcomeMessage)
+    } catch {
+      await history(message: error.localizedDescription)
     }
   }
 }

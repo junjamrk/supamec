@@ -164,10 +164,13 @@ extension NativeRoomModel {
   func dispatchTree() {
     let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let tree = session, tree.kind == .worktree, tree.remote != true,
-          let cwd = detail?.cwd, !cwd.isEmpty, let foreground = tree.foregroundSpecId, let board,
-          board.assistants.contains(where: { $0.id == foreground }),
-          backgroundSpec.isEmpty || (board.assistants.contains(where: { $0.id == backgroundSpec }) &&
-            board.canDelegate(tree, cwd: cwd)) else {
+          let cwd = detail?.cwd, !cwd.isEmpty, let board else {
+      notice = NativeRoomNotice("session_unavailable")
+      return
+    }
+    let isBackground = !backgroundSpec.isEmpty
+    let target = isBackground ? backgroundSpec : (tree.foregroundSpecId ?? "")
+    guard !target.isEmpty, board.assistants.contains(where: { $0.id == target }) else {
       notice = NativeRoomNotice("session_unavailable")
       return
     }
@@ -175,13 +178,20 @@ extension NativeRoomModel {
       notice = NativeRoomNotice(text.isEmpty ? "dispatch_missing" : "mac_room_promptLimit")
       return
     }
-    let target = backgroundSpec.isEmpty ? foreground : backgroundSpec
     perform("mac_room_dispatchUnknown") { [self] in
       try await checkSession(tree)
       let ticket = attempt(assistant: target, prompt: text, cwd: cwd, reference: tree.id)
-      let body = DispatchSessionBody(prompt: text, requestId: ticket.requestId, assistantId: target)
+      var payload: [String: JSONValue] = [
+        "prompt": .string(text),
+        "requestId": .string(ticket.requestId),
+        "assistantId": .string(target),
+      ]
+      if isBackground { payload["background"] = .bool(true) }
       interruptedAction = NativeRoomNotice("mac_room_dispatchUnknown")
-      let result = try await context.client.send(CoreAPI.dispatchSession(sessionId: tree.id, body), timeout: 90)
+      let result = try await context.client.send(
+        CoreRequest<DispatchSessionResponse>(method: .post, path: ["api", "sessions", tree.id, "dispatch"], body: JSONValue.object(payload)),
+        timeout: 90
+      )
       try checkCurrent()
       guard !result.runId.isEmpty, !result.sessionId.isEmpty else { throw CoreError.badResponse }
       let loaded = try await context.client.send(CoreAPI.getHarnessRun(runId: result.runId))
@@ -192,7 +202,12 @@ extension NativeRoomModel {
             }) else { throw CoreError.identityChanged }
       prompt = ""
       dispatchAttempt = nil
-      context.navigation.showExecution(result.sessionId)
+      if isBackground {
+        await context.refresh()
+        load()
+      } else {
+        context.navigation.showExecution(result.sessionId)
+      }
     }
   }
 

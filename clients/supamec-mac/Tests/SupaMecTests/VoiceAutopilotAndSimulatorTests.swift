@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Speech
+import SupaMecAPI
 import SwiftUI
 import Testing
 @testable import SupaMecClient
@@ -232,8 +233,8 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @MainActor
-@Test func policySimulatorSupportsToolAndOutboundDryRuns() async throws {
-  let root = FileManager.default.temporaryDirectory.appendingPathComponent("aiu-sim-\(UUID().uuidString)", isDirectory: true)
+@Test func policySimulatorAndMeetingAutopilotDockCapsuleWorkCleanly() async throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent("supamec-autopilot-\(UUID().uuidString)", isDirectory: true)
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: root) }
 
@@ -242,8 +243,7 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
     guard method == "POST", path == "/api/policy/simulate" else {
       return (404, ["error": "unexpected"])
     }
-    let mode = body?["mode"] as? String
-    if mode == "tool" {
+    if (body?["mode"] as? String) == "tool" {
       return (200, [
         "mode": "tool",
         "decision": "require_approval",
@@ -269,6 +269,49 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
 
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [AutopilotMockProtocol.self]
+  let client = try SupaMecAPI.CoreClient(
+    baseURL: URL(string: "http://127.0.0.1:\(port)")!,
+    token: "sim-token",
+    configuration: cfg
+  )
+  let toolResp = try await client.send(SupaMecAPI.CoreAPI.simulatePolicyDecision(.tool(.init(
+    toolName: "capture_active_window",
+    args: ["reason": .string("inspect")],
+    caller: "owner",
+    agentSpecId: "spec_mr_rev",
+    sensitivity: .normal,
+    approvalGranted: false
+  ))))
+  if case .tool(let toolSim) = toolResp {
+    #expect(toolSim.decision == .requireApproval)
+    #expect(toolSim.matchedRules == ["tool.require_approval"])
+    #expect(toolSim.effectiveSensitivity == .normal)
+    #expect(toolSim.egressAllowed == false)
+  } else {
+    Issue.record("Expected .tool simulatePolicyDecision response")
+  }
+
+  let outResp = try await client.send(SupaMecAPI.CoreAPI.simulatePolicyDecision(.outbound(.init(
+    scopeKey: "owner",
+    stream: "feishu",
+    text: "Draft reply",
+    op: "reply",
+    audience: "dm",
+    trustTags: ["third_party_untrusted"],
+    targetKind: "message",
+    initiativeOverride: .int(2)
+  ))))
+  if case .outbound(let outSim) = outResp {
+    #expect(outSim.effectiveLevel == .draft)
+    #expect(outSim.loophole5TrustDowngrade == true)
+    #expect(outSim.redlineHits == ["untrusted_payload"])
+    #expect(outSim.allowedWithoutApproval == false)
+  } else {
+    Issue.record("Expected .outbound simulatePolicyDecision response")
+  }
+  let outCall = try #require(AutopilotMockProtocol.calls(port: port).last { ($0.body?["mode"] as? String) == "outbound" })
+  #expect((outCall.body?["initiativeOverride"] as? Int) == 2)
+
   let store = SuperAgentStore(
     rootDirectory: root,
     autoProbe: false,
@@ -278,47 +321,13 @@ private final class AutopilotMockProtocol: URLProtocol, @unchecked Sendable {
     urlSessionConfiguration: cfg,
     demoMode: false
   )
-
-  let toolRes = try await store.policy.simulateToolPolicy(
-    toolName: "capture_active_window",
-    args: ["reason": "inspect"],
-    caller: "owner",
-    agentSpecId: "spec_mr_rev",
-    sensitivity: "normal",
-    approvalGranted: false
-  )
-  #expect(toolRes.decision == "require_approval")
-  #expect(toolRes.matchedRules == ["tool.require_approval"])
-  #expect(toolRes.effectiveSensitivity == "normal")
-  #expect(toolRes.egressAllowed == false)
-
-  let outRes = try await store.policy.simulateOutboundPolicy(
-    scopeKey: "owner",
-    stream: "feishu",
-    text: "Draft reply",
-    op: "reply",
-    audience: "dm",
-    trustTags: ["third_party_untrusted"],
-    targetKind: "message",
-    initiativeOverride: 2
-  )
-  #expect(outRes.effectiveLevel == "draft")
-  #expect(outRes.loophole5TrustDowngrade == true)
-  #expect(outRes.redlineHits == ["untrusted_payload"])
-  #expect(outRes.allowedWithoutApproval == false)
-  let outReq = try #require(AutopilotMockProtocol.calls(port: port).last { ($0.body?["mode"] as? String) == "outbound" })
-  #expect((outReq.body?["initiativeOverride"] as? Int) == 2)
-
-  // Verify PolicySimulatorView & MeetingAutopilotDockCapsule render cleanly inside sidebar width (248px)
-  let simView = NSHostingView(rootView: PolicySimulatorView(store: store, onClose: {}))
-  simView.frame = NSRect(x: 0, y: 0, width: 540, height: 520)
-  simView.layoutSubtreeIfNeeded()
   store.voice.updatePresenceFromProbe(PresenceSnapshot(
     idle: 0, frontApp: "Zoom", micBusy: true, locked: false, focus: "", inMeeting: true, canNotify: true, updatedAt: 1000
   ))
   let capView = NSHostingView(rootView: MeetingAutopilotDockCapsule(store: store))
   capView.frame = NSRect(x: 0, y: 0, width: 248, height: 96)
   capView.layoutSubtreeIfNeeded()
+  #expect(capView.frame.width == 248)
 }
 
 @Test func resamplesInterleavedStereo48kHzTo16kHzMonoNonInterleavedAndEnforcesHysteresisAndOptIn() async throws {

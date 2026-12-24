@@ -22,6 +22,7 @@ enum SessionFixtures {
     "owner": "fixture", "id": "chief", "scenario": "chief", "kind": "superagent", "title": "Chief",
     "surface": "builtin:chief", "attention": "quiet", "attentionCount": 0, "specId": "chief-spec",
     "muted": false, "pinned": true, "updatedAt": 1,
+    "avatar": ["kind": "monogram", "text": "C", "color": "#264673"],
   ]
 
   static func chiefAnswer(_ answer: String, requestID: String) -> [String: Any] {

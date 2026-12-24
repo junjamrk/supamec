@@ -609,6 +609,12 @@ struct OpenLoopListResponse: Decodable {
 struct ProposalsListResponse: Decodable {
   let items: [LearningProposal]
   let evolutionRules: [EvolutionRule]
+  private enum CodingKeys: String, CodingKey { case items, proposals, evolutionRules, evolution_rules }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    items = (try? c.decodeIfPresent([LearningProposal].self, forKey: .items)) ?? (try? c.decodeIfPresent([LearningProposal].self, forKey: .proposals)) ?? []
+    evolutionRules = (try? c.decodeIfPresent([EvolutionRule].self, forKey: .evolutionRules)) ?? (try? c.decodeIfPresent([EvolutionRule].self, forKey: .evolution_rules)) ?? []
+  }
 }
 
 struct UnifiedBriefingSections: Decodable, Equatable {

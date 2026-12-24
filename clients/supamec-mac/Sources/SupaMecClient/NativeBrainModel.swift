@@ -186,7 +186,7 @@ final class NativeBrainModel: ObservableObject {
       case .forget(let row):
         try await validate(.record(row))
         try owner.check(context)
-        let undone = try await context.client.send(CoreAPI.undoMemory(memoryId: row.id)).record
+        let undone = try await context.client.send(CoreAPI.undoMemory(memoryId: row.id), serverMessages: true).record
         guard undone.owner == owner.id, undone.id == row.id else { throw CoreError.badResponse }
       case .retract(let row):
         let updated = try await context.client.send(CoreAPI.retractPreference(preferenceId: row.preferenceId)).preference

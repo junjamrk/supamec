@@ -43,6 +43,9 @@ private struct NativeBrainWorkspace: View {
         Divider()
         HStack(spacing: 0) {
           VStack(spacing: 0) {
+            NativeBrainPauseControlBar(client: model.context.client) {
+              model.start(.reload)
+            }
             notices
             ScrollView {
               LazyVStack(alignment: .leading, spacing: 12) {
@@ -74,6 +77,11 @@ private struct NativeBrainWorkspace: View {
     .background(Color(nsColor: .windowBackgroundColor))
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("native.brain")
+    .dropDestination(for: URL.self) { urls, _ in
+      guard !model.busy, !model.context.desk.privacyMasked, NativeLibraryDrop(urls) != nil else { return false }
+      model.present(.library(sessionID, urls))
+      return true
+    }
     .sheet(item: $model.panel) { panel in
       switch panel {
       case .edit(let edit): NativeBrainEditor(model: model, edit: edit)
@@ -193,7 +201,14 @@ private struct NativeBrainWorkspace: View {
       if model.data.failed.contains(.knowledge) {
         failure(.knowledge)
       } else if let pages = model.data.pages {
-        NativeBrainKnowledge(pages: pages, navigation: navigation, owner: model.owner.id, brainID: sessionID)
+        NativeBrainKnowledge(
+          pages: pages,
+          navigation: navigation,
+          owner: model.owner.id,
+          brainID: sessionID,
+          client: model.context.client,
+          onDeleted: { model.start(.reload) }
+        )
       }
     case .skills:
       if model.data.failed.contains(.skills) {

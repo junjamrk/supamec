@@ -132,15 +132,20 @@ export function createCore({ base, token }) {
     patch: (path, body = {}) => json('PATCH', path, { body }),
     del: path => json('DELETE', path),
     /** Calls `onEvent({ type, data })` per frame until the stream ends or `signal` aborts. */
-    async stream(method, path, { body, query, signal, onEvent, onOpen }) {
-      const response = await send(method, path, { body, query, signal, accept: 'text/event-stream' })
-      if (!response.body) return
+    async stream(method, path, { body, query, signal, onEvent, onOpen, accept = 'text/event-stream' }) {
+      const response = await send(method, path, { body, query, signal, accept })
+      const contentType = String(response.headers?.get?.('content-type') ?? '').toLowerCase()
+      if (contentType.includes('application/json')) {
+        return response.status === 204 ? null : response.json()
+      }
+      if (!response.body) return null
       onOpen?.()
       for await (const frame of frames(response.body)) {
         let data = null
         try { data = frame.data === '' ? null : JSON.parse(frame.data) } catch { data = frame.data }
         onEvent({ type: frame.name, data })
       }
+      return null
     },
   }
 }

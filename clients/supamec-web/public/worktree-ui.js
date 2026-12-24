@@ -41,29 +41,31 @@ export function worktreePage(ctx, tree) {
   }
   const background = tree.executions.filter(s => active(s) && s.kind !== 'chief' && (!ctx.ws.chief.specId || s.specId !== ctx.ws.chief.specId) &&
     (s.parentSessionId || (foreground && s.specId !== foreground)))
+  const bgReplies = tree.executions
+    .filter(s => (s.parentSessionId || s.kind === 'helper') && s.summary && (tree.runIds ?? []).includes(s.runId))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+  const bgRepliesHtml = bgReplies.length ? group(t('cockpit_bg_replies'), String(bgReplies.length)) +
+    bgReplies.map(s => `<article class="sx-item" data-tree-result="${esc(s.id)}">
+      <div class="between"><strong>${name(s)}</strong>${open(s, t('settings_open_session') + ' →')}</div>
+      <p class="text-sm">${text(s.summary)}</p>
+    </article>`).join('') : ''
   const inspector = side(t('tree_foreground'), choose) +
     side(t('session_background'), background.map(s => `<p>${open(s, name(s) + ' · ' + status(s))}<br><small>${text(s.title)}</small></p>`).join('') || t('setup_empty')) +
     sessionLinks(ctx, t('conv_related'), tree.related)
-  const stream = detailStatus(tree) + group(t('tree_active_runs'), String(running.length)) +
+  const stream = detailStatus(tree) + bgRepliesHtml + group(t('tree_active_runs'), String(running.length)) +
     (running.join('') || `<div class="text-xs muted">${t(history.length ? 'setup_empty' : 'tree_no_runs')}</div>`) +
     (history.length ? group(t('tree_history')) + history.join('') : '')
-  const canDispatch = editable && can.harness && !tree.failed && !tree.loading && (!foreground || current?.auth === 'ok')
-  const canDelegate = current && tree.cwd && tree.executions.some(s => {
-    const run = runs.get(s.runId)
-    return run && run.owner === tree.owner && run.state !== 'stopped' && !run.outboxFrozen &&
-      active(s) && !s.parentSessionId && s.specId === foreground && (s.worktree?.path ?? s.cwd) === tree.cwd
-  })
+  const canDispatch = editable && can.harness && Boolean(tree.cwd) && !tree.remote && !tree.failed && !tree.loading && (!foreground || current?.auth === 'ok' || selectable.length > 0)
   const draft = state.treeDrafts.get(tree.id) ?? { prompt: '', assistantId: '' }
   const bar = canDispatch ? `<form class="mec-omnibar-wrap" data-tree-dispatch>
     <div class="mec-omnibar">
-      ${options && current ? `<select class="mini-select" aria-label="${t('session_assistant')}"
-        name="assistantId"${canDelegate ? '' : ' aria-describedby="tree-background-hint"'}>
-        <option value="">${t('tree_as_foreground')} · ${text(owner)}</option>
-        <optgroup label="${t('tree_as_background')}"${canDelegate ? '' : ' disabled'}>${options}</optgroup>
+      ${options ? `<select class="mini-select" aria-label="${t('session_assistant')}" name="assistantId" aria-describedby="tree-background-hint">
+        ${current ? `<option value="">${t('tree_as_foreground')} · ${text(owner)}</option>` : ''}
+        <optgroup label="${t('tree_as_background')}">${selectable.map(r => `<option value="${esc(r.specId)}">${t('tree_as_background')} · ${text(r.name)}</option>`).join('')}</optgroup>
       </select>
-      ${canDelegate ? '' : `<small class="text-xs muted" id="tree-background-hint">${t('mac_room_backgroundHint')}</small>`}` : ''}
+      <small class="text-xs muted" id="tree-background-hint">${t('cockpit_bg_anytime')}</small>` : ''}
       <div class="composer-row">
-        <input name="prompt" type="text" required value="${esc(draft.prompt)}" placeholder="${t('session_new_task')}" />
+        <input name="prompt" type="text" required maxlength="16000" autocomplete="off" value="${esc(draft.prompt)}" placeholder="${t('session_new_task')}" />
         <button type="submit" class="send-circle" aria-label="${t('dispatch_go')}">↑</button>
       </div>
     </div>
@@ -100,24 +102,26 @@ export function worktreePage(ctx, tree) {
       }
       if (!form) return
       const { prompt, assistantId } = form.elements
-      if (!canDelegate) draft.assistantId = ''
       if (assistantId && selectable.some(r => r.specId === draft.assistantId)) assistantId.value = draft.assistantId
       form.oninput = () => {
         draft.prompt = prompt.value
         draft.assistantId = assistantId?.value ?? ''
         state.treeDrafts.set(tree.id, draft)
       }
-      const button = form.querySelector('button')
+      const button = form.querySelector('button[type="submit"]') ?? form.querySelector('button')
       button.disabled = pending
       form.onsubmit = event => {
         event.preventDefault()
         if (!prompt.value.trim() || state.savingTrees.has(tree.id)) return
-        if (assistantId?.value && !canDelegate) return
+        const targetBg = assistantId?.value ?? ''
         const body = { prompt: prompt.value.trim(), requestId: crypto.randomUUID() }
-        if (assistantId?.value) body.assistantId = assistantId.value
+        if (targetBg) {
+          body.assistantId = targetBg
+          body.background = true
+        }
         state.savingTrees.add(tree.id)
         button.disabled = true
-        select.disabled = true
+        if (select) select.disabled = true
         void ctx.run(async () => {
           try {
             const { sessionId, runId } = await ctx.apiPost('/core/sessions/' + enc(tree.id) + '/dispatch', body)
@@ -127,7 +131,7 @@ export function worktreePage(ctx, tree) {
               await ctx.apiGet('/desk/runs/' + enc(runId))
               await ctx.refresh()
             }
-            if (ui.route === 'view:' + tree.id) rtCtrl.openSessionStage(sessionId)
+            if (!targetBg && ui.route === 'view:' + tree.id) rtCtrl.openSessionStage(sessionId)
           } finally {
             state.savingTrees.delete(tree.id)
             if (ui.route === 'view:' + tree.id) ctx.renderAll()

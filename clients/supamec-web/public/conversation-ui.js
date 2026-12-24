@@ -3,6 +3,13 @@ import { bindVisibleCard } from './session-delivery.js'
 import { outboundRequest } from './data/outbound.js'
 import { isEn, t } from './i18n.js'
 import { detailStatus, sessionLinks } from './session-view.js'
+import {
+  bindSessionAiLabelControl,
+  bindShadowCalibrationBanner,
+  renderSessionAiLabelControlHtml,
+  renderShadowCalibrationBannerHtml,
+} from './decision-log-ui.js'
+import { gatedHoldBannerHtml } from './clue-canvas-panels.js'
 
 const raw = value => String((Array.isArray(value) ? value[isEn() ? 1 : 0] : value) ?? '')
 const twin = ctx => `<span class="sx-twin">${ctx.renderLivingAssistantAvatar(26)}</span>`
@@ -122,6 +129,22 @@ function page(ctx, s, { header, hud, stream, inspector, chips, placeholder, acti
       if (!s.undo && (room?.asking || room?.privateReply)) {
         root.querySelector('[data-private-reply]:last-child')?.scrollIntoView({ block: 'nearest' })
       }
+      bindSessionAiLabelControl(root, ctx, s)
+      bindShadowCalibrationBanner(root, ctx, s)
+      root.querySelectorAll('[data-unlink-hold]').forEach(btn => {
+        btn.onclick = () => ctx.run?.(async () => {
+          btn.disabled = true
+          await ctx.apiPost('/core/canvas/actions', {
+            action: 'unlink',
+            from: btn.dataset.from,
+            to: btn.dataset.to,
+            kind: btn.dataset.kind || 'wait',
+            baseVersion: btn.dataset.ver,
+            requestId: crypto.randomUUID(),
+          })
+          await ctx.refresh?.()
+        })
+      })
     },
   }
 }
@@ -187,7 +210,11 @@ function workInspector(ctx, s) {
       result += side(t('conv_relationship'), `<p>${text(s.card.relationship)}</p>${history}`)
     }
   }
-  return result + sessionLinks(ctx, t('conv_people'), s.people) + sessionLinks(ctx, t('conv_related'), s.related)
+  const canEditAiLabel = ctx.ui?.data?.connection?.mode === 'local' && Boolean(ctx.ui?.data?.can?.sessions)
+  const aiLabelHtml = (s.kind === 'person' || s.kind === 'group') && s.canDeliver
+    ? renderSessionAiLabelControlHtml(s, ctx.esc, canEditAiLabel)
+    : ''
+  return result + aiLabelHtml + sessionLinks(ctx, t('conv_people'), s.people) + sessionLinks(ctx, t('conv_related'), s.related)
 }
 
 // What the owner waits on from this person, one row each: the waiting_other to-dos whose counterparty is this person,
@@ -256,6 +283,11 @@ function workStream(ctx, s, assistant) {
     const body = text(m.text).replace(/\r?\n/g, '<br>')
     return `<div class="sx-msg${mine ? ' me' : ''}"><div class="sx-msg-meta">${meta}</div><div class="sx-bubble">${body}${kinds ? `${body ? '<br>' : ''}<span class="text-xs muted" data-parts>${kinds}</span>` : ''}</div></div>`
   })
+  const holdIds = [...new Set([s.episodeId, ...(s.episodeIds ?? [])].filter(Boolean))]
+  const holdHtml = gatedHoldBannerHtml(ctx.ui?.data?.taskCanvas, holdIds, ctx.esc)
+  const calibrationHtml = renderShadowCalibrationBannerHtml(s, s.calibration, ctx.esc)
+  if (holdHtml) parts.push(holdHtml)
+  if (calibrationHtml) parts.push(calibrationHtml)
   if (s.undo) parts.push(undoCard(ctx, s.undo))
   if (!s.delivery && s.replyStatusKey) parts.push(note(t(s.replyStatusKey)))
   if (s.draft) parts.push(draftCard(ctx, s, assistant))

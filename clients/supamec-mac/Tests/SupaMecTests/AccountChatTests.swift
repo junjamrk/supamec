@@ -27,7 +27,8 @@ final class AccountHTTP: URLProtocol, @unchecked Sendable {
       func row(_ kind: String, _ id: String, _ surface: String, scenario: String) -> [String: Any] {
         ["owner": owner, "id": id, "scenario": scenario, "kind": kind, "title": id,
          "surface": surface, "attention": "quiet", "attentionCount": 0,
-         "muted": false, "pinned": kind == "superagent" || kind == "brain", "updatedAt": turn]
+         "muted": false, "pinned": kind == "superagent" || kind == "brain", "updatedAt": turn,
+         "avatar": ["kind": "monogram", "text": String(id.prefix(1)).uppercased(), "color": "#264673"]]
       }
       var rows = [
         row("superagent", "chief", "builtin:chief", scenario: "chief"),

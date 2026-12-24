@@ -94,6 +94,12 @@ struct NativeMarketModels: View {
       }
       if let error = action.error { NativeMarketFailure(message: error) }
       if action.busy { ProgressView(sessionText("connect_loading")).controlSize(.small) }
+      if let directory {
+        NativeQuickApiConnectCard(scope: scope, directory: directory) {
+          scan()
+        }
+        NativeLiveUsageMeterSection(scope: scope)
+      }
       if directory != nil || action.error != nil {
         NativeMarketReading(scope: scope, programs: directory?.programs ?? [])
           .id(readingVersion)

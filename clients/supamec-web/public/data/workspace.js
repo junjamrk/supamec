@@ -40,7 +40,10 @@ function setup(spec, programs, catalog, providers) {
   const index = levels.indexOf(spec.autonomy)
   return {
     id: spec.specId, name: spec.name, program: programName(spec.runtimeId, programs, providers), model: modelName(spec),
-    brief: spec.systemPrompt, skills: skillSummary(spec.skills, catalog), scope: spec.memoryScope ?? 'work',
+    brief: spec.systemPrompt, description: spec.description ?? '',
+    workspacePermission: spec.workspacePermission ?? 'read_only',
+    budget: spec.budget ?? { maxTurns: 12, maxTokens: 160000, timeoutMs: 120000 },
+    skills: skillSummary(spec.skills, catalog), scope: spec.memoryScope ?? 'work',
     level: index < 0 ? null : index, spec,
   }
 }
@@ -77,9 +80,9 @@ function brainView(memory, setups, pages, people, learning, preferences, session
   const brainId = sessions.find(row => row.kind === 'brain')?.id
   const repos = new Set(sessions.filter(row => row.kind === 'worktree').map(row => row.id))
   const documents = pages.map(({ sessionId, sessionTitle, page }) => sessionId === brainId
-    ? { sessionId: null, title: page.title, scope: t('brain_all_sessions'), meta: t('brain_indexed', { n: page.parts }) }
+    ? { pageId: page.id, sessionId: null, title: page.title, scope: t('brain_all_sessions'), meta: t('brain_indexed', { n: page.parts }) }
     : {
-      sessionId, title: page.title, scope: repos.has(sessionId) ? t('brain_codebase') : sessionTitle,
+      pageId: page.id, sessionId, title: page.title, scope: repos.has(sessionId) ? t('brain_codebase') : sessionTitle,
       desc: page.path, meta: t('brain_indexed', { n: page.parts }),
     })
   const identity = memory.find(x => x.record.section === 'user' && x.record.key === 'identity')

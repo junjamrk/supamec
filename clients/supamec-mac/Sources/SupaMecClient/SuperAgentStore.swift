@@ -33,6 +33,7 @@ public final class SuperAgentStore: ObservableObject {
   @Published public var pendingDispatch: PendingEpisodeDispatch?
   @Published public var toastMessage: String?
 
+  var onCancelActiveChiefTurn: (() -> Void)?
   private var toastTask: Task<Void, Never>?
 
   public nonisolated static func isDemoLaunch() -> Bool {
@@ -125,7 +126,9 @@ public final class SuperAgentStore: ObservableObject {
     }
     transport.onAudit = auditSink
     chief.toastHandler = toastSink
-    navigation.onClearChief = { [weak chief] in
+    navigation.onClearChief = { [weak self, weak chief] in
+      self?.navigation.chiefFocus = nil
+      self?.onCancelActiveChiefTurn?()
       chief?.proactiveTurns = []
       chief?.clearConversation()
     }
@@ -171,6 +174,7 @@ public final class SuperAgentStore: ObservableObject {
     let previous = transport.configurationID
     transport.configure(baseURL: baseURL, bearerToken: bearerToken, urlSessionConfiguration: urlSessionConfiguration)
     if previous != transport.configurationID {
+      navigation.chiefFocus = nil
       navigation.onClearChief?()
       harness.stopHarnessEventStream()
       voice.connectionDidChange()

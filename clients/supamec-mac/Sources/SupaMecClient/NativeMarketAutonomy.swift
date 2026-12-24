@@ -38,6 +38,8 @@ struct NativeMarketAutonomy: View {
     .disabled(saving || policy.loading)
     .task { await load() }
     NativeMarketComputer(scope: scope)
+    NativeOutboundDaemonSettingsSection(scope: scope)
+    NativeWeeklyDecisionLogSection(scope: scope)
   }
 
   private var note: some View {

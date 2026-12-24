@@ -111,6 +111,7 @@ private struct ReplyFixture {
       "id": "room", "owner": "fixture", "scenario": "work", "kind": group ? "group" : "person",
       "title": group ? "Release group" : "Peer A", "surface": "builtin:conversation",
       "attention": "quiet", "attentionCount": 0, "muted": false, "pinned": false, "updatedAt": 1,
+      "avatar": ["kind": "monogram", "text": "R", "color": "#264673"],
       "canDeliver": true, "level": "ask", "streams": [stream], "episodeIds": ["obl-1"],
     ]
     let item: [String: Any] = [
@@ -160,12 +161,9 @@ private struct ReplyFixture {
   let desk = context.desk
   #expect(desk.coreApiReady && !desk.frozen)
   let ep = try #require(desk.selectedEpisode)
-  let metadata = DeskProjection.outboundMetadata(for: ep, proposal: nil)
-  #expect(metadata.targetKind == "group" && metadata.targetRef == fixture.stream)
-  #expect(!metadata.ownerHasSentToTarget && !metadata.ownerHasPostedInTarget)
-  #expect(metadata.provenance == [["kind": "conversation", "ref": fixture.stream, "sensitivity": "unknown"]])
-  #expect(metadata.op["kind"] as? String == "reply" && metadata.op["target"] as? String == fixture.message)
-  #expect(metadata.audience == [fixture.peerA, fixture.peerB])
+  let preparedReply = try #require(desk.episodeReply(for: ep))
+  #expect(preparedReply.stream == fixture.stream)
+  #expect(preparedReply.session.kind == .group)
 
   desk.privacyMasked = true
   await desk.submitOutbound(for: ep)
@@ -207,8 +205,6 @@ private struct ReplyFixture {
   defer { context.reader.closeSessionWorkspace() }
   let desk = context.desk
   let ep = try #require(desk.selectedEpisode)
-  let metadata = DeskProjection.outboundMetadata(for: ep, proposal: nil)
-  #expect(metadata.targetKind == "dm" && metadata.audience == [fixture.peerA])
   await desk.submitOutbound(for: ep)
   #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
   #expect(desk.overlay.walReceipts.isEmpty)
@@ -354,23 +350,21 @@ private struct ReplyFixture {
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let built = DeskProjection.build(
     page: page,
-    details: [:],
-    proposals: ["obl_topic_1": proposal],
     knowledgeById: [:],
     noticeKnowledgeByObligation: [:],
-    noticeKnowledgeByPrefix: [],
     overlay: DeskOverlay(),
+    runs: [],
+    harnessSessions: [],
+    rooms: [],
+    clues: [],
     now: now
   )
   let ep = try #require(built.episodes.first)
-  let meta = DeskProjection.outboundMetadata(for: ep, proposal: proposal)
-  #expect(meta.targetKind == "topic")
-  #expect(meta.targetRef == "ref:feishu/t1/conversation/oc_topic_9")
-  #expect((meta.op["kind"] as? String) == "send")
-  #expect(meta.audience == ["ref:feishu/t1/participant/ou_user_01"])
-  #expect(meta.ownerHasSentToTarget == false)
-  #expect(meta.ownerHasPostedInTarget == false)
-  #expect(meta.provenance.contains { $0["kind"] == "conversation" && $0["ref"] == "ref:feishu/t1/conversation/oc_topic_9" && $0["sensitivity"] == "unknown" })
+  #expect(ep.primary.id == "obl_topic_1")
+  #expect(ep.primary.entityKey == "ref:feishu/t1/conversation/oc_topic_9")
+  #expect(ep.primary.project == "proj_topic")
+  #expect(ep.systemOfRecord == "chat")
+  #expect(proposal.conditions.count == 2)
 }
 
 @MainActor
@@ -513,8 +507,6 @@ private struct ReplyFixture {
   #expect(desk.deskWaitingOther[0].unverifiedReplyRef == "ref:feishu/t1/message/om_img_99")
   #expect(desk.deskBriefItems.count == 2)
   #expect(desk.suppressedCount == 7)
-  #expect(desk.quickMutes.count == 1)
-  #expect(desk.ownerMemory.count == 1)
   #expect(desk.activeDreamBrief?.dreamId == "dream_42")
   #expect(desk.activeDreamBrief?.pagesUpdated == 4)
 

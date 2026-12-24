@@ -288,17 +288,6 @@ function edgesFrom(episodes, clues) {
       if (from && to) push({ id: `clue-rel-${clue.id}-${rel.clueId}`, from: from.id, to: to.id, kind: 'watch', label: L(`阻塞 · ${rel.title}`, `Blocks · ${rel.title}`) })
     }
   }
-  // A clue already joins its episodes; same-project links only add what no clue says.
-  const shareClue = (a, b) => [...byClue.values()].some(eps => eps.includes(a) && eps.includes(b))
-  for (let i = 0; i < episodes.length; i++) {
-    for (let j = i + 1; j < episodes.length; j++) {
-      const a = episodes[i]
-      const b = episodes[j]
-      if (a.project === b.project && a.status === 'pending' && b.status === 'pending' && !shareClue(a, b)) {
-        push({ id: `proj-${a.id}-${b.id}`, from: a.id, to: b.id, kind: 'dashed', label: L(`同项目 · ${a.project}`, `Same project · ${a.project}`) })
-      }
-    }
-  }
   return edges
 }
 

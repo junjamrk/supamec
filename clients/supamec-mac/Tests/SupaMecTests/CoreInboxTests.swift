@@ -339,7 +339,7 @@ private func synthetic(_ port: Int, token: String = "synthetic-launch-token") th
   let requests = SyntheticCore.log(21401)
   #expect(requests.compactMap { $0.url?.path } == ["/api/notifications", "/api/decisions/71", "/api/notifications", "/api/decisions/86"])
   #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.httpBody == nil && $0.value(forHTTPHeaderField: "X-MEC-Token") == "synthetic-launch-token" })
-  #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && !($0.url?.absoluteString.contains("token") ?? true) })
+  #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-launch-token" && !($0.url?.absoluteString.contains("token") ?? true) })
   #expect(requests[2].url?.absoluteString.contains("%2B") == true)
 }
 

@@ -54,7 +54,7 @@ function agentLogsOf(runtime, episodes) {
 
 export async function loadBootstrap(core, connection, openedRun) {
   const emptyLedger = { pending_me: [], waiting_other: [], done_today: [], life: [], snoozed: [] }
-  const [ledger, notifications, briefings, rules, sessions, feed, stop, harness, approvals, specs, clues, routines, results, memory, memoryStatus, runtimes, pages] =
+  const [ledger, notifications, briefings, rules, sessions, feed, stop, harness, approvals, specs, clues, routines, results, memory, memoryStatus, runtimes, pages, taskCanvas, outboundMode] =
     await Promise.all([
       settle(core.get('/api/ledger'), emptyLedger),
       settle(core.get('/api/notifications'), { items: [] }),
@@ -73,6 +73,8 @@ export async function loadBootstrap(core, connection, openedRun) {
       settle(core.get('/api/memory/status'), null),
       settle(probe(core), { runtimes: {}, providers: {} }),
       connection.mode === 'local' ? settle(core.get('/api/brain/pages'), { items: [] }) : null,
+      settle(core.get('/api/canvas'), null),
+      settle(core.get('/api/outbound/mode'), null),
     ])
   const notificationItems = notifications.value.items ?? []
   const knowledge = await knowledgeFor(core, Array.isArray(notificationItems) ? notificationItems : [])
@@ -139,6 +141,9 @@ export async function loadBootstrap(core, connection, openedRun) {
   workspace.chief.scope = owner && JSON.stringify([connection.mode, raw.coreUrl, owner, room.id])
   return {
     ...desk, runtime, me, workspace: { ...workspace, sessionsAvailable: sessions.ok },
+    taskCanvas: taskCanvas?.value ?? null,
+    outboundMode: outboundMode?.value ?? null,
+    harnessTasks: harness.value.tasks ?? [],
     agents: runtime.runtimes.map(r => ({ id: r.id, name: r.name, role: r.authHint || r.version || 'ACP', preset: r.preset, img: r.preset === 'custom' ? 'supamec' : r.preset })),
     agentLogs: agentLogsOf(runtime, desk.episodes),
     connection: { mode: connection.mode },

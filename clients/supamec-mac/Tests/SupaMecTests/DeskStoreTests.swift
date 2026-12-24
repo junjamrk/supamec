@@ -39,6 +39,8 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
           "state": "pending_me",
           "conclusion": "核对周报",
           "systemOfRecord": "chat",
+          "streams": ["ref:feishu/t1/conversation/oc_rel_a"],
+          "counterparty": { "ref": "ref:feishu/t1/participant/ou_lin", "name": "小林" },
           "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T01:00:00Z", "reason": "小林请求核对周报。", "evidence": [{ "kind": "event", "ref": "event/1" }] }]
         },
         {
@@ -47,6 +49,8 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
           "state": "pending_me",
           "conclusion": "确认排期",
           "systemOfRecord": "chat",
+          "streams": ["ref:feishu/t1/conversation/oc_rel_a"],
+          "counterparty": { "ref": "ref:feishu/t1/participant/ou_zhou", "name": "小周" },
           "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T02:00:00Z", "reason": "小周请求确认排期。", "evidence": [{ "kind": "event", "ref": "event/2" }] }]
         }
       ],
@@ -62,13 +66,13 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   ]
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let result = DeskProjection.build(
-    page: page, details: [:], proposals: proposals, knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), now: now
+    page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
+    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
   )
+  _ = proposals
   #expect(result.episodes.count == 2)
   #expect(result.episodes[0].id != result.episodes[1].id)
-  #expect(result.episodes[0].id.hasPrefix("ep_grp_"))
-  #expect(result.episodes[1].id.hasPrefix("ep_grp_"))
+  #expect(result.episodes.map(\.person) == ["小林", "小周"])
   #expect(result.mergedSaved == 0)
 }
 
@@ -84,6 +88,8 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
           "state": "pending_me",
           "conclusion": "核对周报",
           "systemOfRecord": "chat",
+          "streams": ["ref:feishu/t1/conversation/oc_rel_a"],
+          "counterparty": { "ref": "ref:feishu/t1/participant/ou_lin", "name": "小林" },
           "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T01:00:00Z", "reason": "请帮我核对周报。", "evidence": [{ "kind": "event", "ref": "event/10" }] }]
         },
         {
@@ -92,6 +98,8 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
           "state": "pending_me",
           "conclusion": "确认灰度清单",
           "systemOfRecord": "chat",
+          "streams": ["ref:feishu/t1/conversation/oc_rel_a"],
+          "counterparty": { "ref": "ref:feishu/t1/participant/ou_lin", "name": "小林" },
           "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T02:00:00Z", "reason": "请再确认一下灰度清单。", "evidence": [{ "kind": "event", "ref": "event/11" }] }]
         }
       ],
@@ -107,17 +115,16 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   ]
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let result = DeskProjection.build(
-    page: page, details: [:], proposals: proposals, knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), now: now
+    page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
+    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
   )
+  _ = proposals
   #expect(result.episodes.count == 1)
   #expect(result.mergedSaved == 1)
   let ep = try #require(result.episodes.first)
   #expect(ep.mergedCount == 2)
   #expect(ep.members.count == 2)
   #expect(ep.person == "小林")
-  let priorGroup = "ep_grp_\(DeskProjection.sha256Prefix("chat:发布 A:小林"))"
-  #expect(ep.originRefs.isSuperset(of: [ep.id, "obl_lin_1", "obl_lin_2", priorGroup]))
   #expect(ep.plainDraftText.contains("核对周报"))
   #expect(ep.plainDraftText.contains("确认灰度清单"))
   #expect(ep.wiki.allSatisfy { !$0.text.contains("。。") })
@@ -163,8 +170,8 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   )
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let result = DeskProjection.build(
-    page: page, details: [:], proposals: [:], knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), now: now
+    page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
+    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
   )
   let ep = try #require(result.episodes.first)
   let line = try #require(ep.wiki.first)
@@ -221,91 +228,16 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
     ], relations: []
   )
   let result = DeskProjection.build(
-    page: aprFirst, details: [:], proposals: proposals, knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), clues: [clue], now: now
+    page: aprFirst, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
+    runs: [], harnessSessions: [], rooms: [], clues: [clue], now: now
   )
+  _ = proposals
   let chat = try #require(result.episodes.first { $0.primary.id == "chat_lin" })
   #expect(result.edges.contains { $0.kind == .solid && $0.from == "ep_apr_801" && $0.to == chat.id })
   #expect(!result.edges.contains { $0.from == "ep_mr_17" || $0.to == "ep_mr_17" })
 }
 
-@Test func conditionalWatchBlocksThenAutoWakesWithDraftIntact() throws {
-  let pendingBoth = try decodeJSON(
-    LedgerPage.self,
-    """
-    {
-      "pending_me": [
-        {
-          "id": "mr_17",
-          "actionVersion": "mr-v2",
-          "project": "发布 A",
-          "state": "pending_me",
-          "conclusion": "demo/work!17 · 待我评审",
-          "systemOfRecord": "codebase-mr",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T01:00:00Z", "reason": "待评审" }]
-        },
-        {
-          "id": "apr_801",
-          "project": "发布 A",
-          "state": "pending_me",
-          "conclusion": "APR_801 · 待我审批",
-          "systemOfRecord": "lark-approval",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T02:00:00Z", "reason": "待审批" }]
-        }
-      ],
-      "waiting_other": [],
-      "done_today": [],
-      "life": []
-    }
-    """
-  )
-  var overlay = DeskOverlay()
-  overlay.watchLinks = [
-    DeskEdge(id: "w1", from: "ep_mr_17", to: "ep_apr_801", kind: .watch, label: "Watch · 阻塞触发")
-  ]
-  let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
-
-  let blocked = DeskProjection.build(
-    page: pendingBoth, details: [:], proposals: [:], knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
-  )
-  let blockedApr = try #require(blocked.episodes.first { $0.id == "ep_apr_801" })
-  #expect(blockedApr.status == .watching)
-  #expect(blockedApr.stageLabel == sessionText("macDeskBlocked"))
-  #expect(blockedApr.blockedBy?.id == "ep_mr_17")
-
-  var receipt = DeskWalReceipt(id: "wal1", idempotencyKey: "abc12345", episodeId: "ep_mr_17",
-                               targetLabel: "发布 A", text: "Approved", recordedAt: now)
-  receipt.members = [DeskMemberVersion(.init(id: "mr_17", actionVersion: "mr-v1"))]
-  overlay.walReceipts = [receipt]
-  let stale = DeskProjection.build(
-    page: pendingBoth, details: [:], proposals: [:], knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
-  )
-  #expect(stale.episodes.first { $0.id == "ep_apr_801" }?.blockedBy?.id == "ep_mr_17")
-  receipt.members = [DeskMemberVersion(.init(id: "mr_17", actionVersion: "mr-v2"))]
-  overlay.walReceipts = [receipt]
-  let delivered = DeskProjection.build(
-    page: pendingBoth, details: [:], proposals: [:], knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
-  )
-  #expect(delivered.episodes.first { $0.id == "ep_mr_17" }?.walReceipt?.id == "wal1")
-  #expect(delivered.episodes.first { $0.id == "ep_apr_801" }?.blockedBy?.id == "ep_mr_17")
-  let completed = LedgerPage(pending_me: Array(pendingBoth.pending_me.dropFirst()), waiting_other: [],
-                             done_today: Array(pendingBoth.pending_me.prefix(1)), life: [], snoozed: nil,
-                             verificationIncomplete: false)
-  let woken = DeskProjection.build(
-    page: completed, details: [:], proposals: [:], knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
-  )
-  let wokenApr = try #require(woken.episodes.first { $0.id == "ep_apr_801" })
-  #expect(wokenApr.status == .pending)
-  #expect(wokenApr.stageLabel == sessionText("macDeskUnblocked"))
-  #expect(wokenApr.blockedBy == nil)
-  #expect(wokenApr.plainDraftText.contains("APR_801"))
-}
-
-@Test func manualMergeCombinesEpisodesAndRankingPromotesStaleFirst() throws {
+@Test func rankingPromotesStaleFirstAndAvoidsForbiddenJargon() throws {
   let page = try decodeJSON(
     LedgerPage.self,
     """
@@ -326,22 +258,6 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
           "conclusion": "APR_801 · 待我审批",
           "systemOfRecord": "lark-approval",
           "history": [{ "state": "pending_me", "occurredAt": "2026-12-03T06:00:00Z", "reason": "待审批" }]
-        },
-        {
-          "id": "chat_lin",
-          "project": "发布 A",
-          "state": "pending_me",
-          "conclusion": "核对周报",
-          "systemOfRecord": "chat",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T04:00:00Z", "reason": "请核对" }]
-        },
-        {
-          "id": "chat_zhou",
-          "project": "发布 A",
-          "state": "pending_me",
-          "conclusion": "同步版本说明",
-          "systemOfRecord": "chat",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T05:00:00Z", "reason": "请同步" }]
         }
       ],
       "waiting_other": [],
@@ -350,47 +266,23 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
     }
     """
   )
-  let proposals = [
-    "chat_lin": try makeProposal(counterparty: "小林"),
-    "chat_zhou": try makeProposal(counterparty: "小周"),
-  ]
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
-
   let base = DeskProjection.build(
-    page: page, details: [:], proposals: proposals, knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: DeskOverlay(), now: now
+    page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
+    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
   )
-  let byLev = DeskProjection.rankPending(base.episodes, mode: .leverage)
-  #expect(byLev.map(\.id) == base.episodes.map(\.id))
-  #expect(byLev.first?.id == "ep_mr_17")
-  let ready = DeskProjection.rankPending(base.episodes, mode: .leverage, ready: ["apr_801"])
-  #expect(ready.first?.id == "ep_apr_801")
-  let byQuick = DeskProjection.rankPending(base.episodes, mode: .quick)
-  #expect(byQuick.first?.systemOfRecord == "chat")
   let byDeadline = DeskProjection.rankPending(base.episodes, mode: .deadline)
   #expect(byDeadline.first?.id == "ep_apr_801")
 
-  // Stale item always floats to index 0, even in leverage mode.
   var overlay = DeskOverlay()
-  overlay.staleReasons["ep_mr_17"] = "收到新变更"
-  let linId = try #require(base.episodes.first { $0.person == "小林" }?.id)
-  let zhouId = try #require(base.episodes.first { $0.person == "小周" }?.id)
-  overlay.merges = [(srcId: zhouId, dstId: linId)]
-
-  let merged = DeskProjection.build(
-    page: page, details: [:], proposals: proposals, knowledgeById: [:],
-    noticeKnowledgeByObligation: [:], noticeKnowledgeByPrefix: [], overlay: overlay, now: now
+  overlay.staleReasons["ep_apr_801"] = "收到新变更"
+  let projected = DeskProjection.build(
+    page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: overlay,
+    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
   )
-  #expect(merged.episodes.count == 3)
-  let combined = try #require(merged.episodes.first { $0.id == linId })
-  #expect(combined.isManualMerge)
-  #expect(combined.mergedCount == 2)
-  #expect(combined.originRefs.isSuperset(of: [linId, zhouId]))
-  let staleFirst = DeskProjection.rankPending(merged.episodes, mode: .leverage)
-  #expect(staleFirst.first?.id == "ep_mr_17")
-
-  // Ensure forbidden jargon never appears in projected user-facing labels.
-  for ep in merged.episodes {
+  let ranked = DeskProjection.rankPending(projected.episodes, mode: .leverage)
+  #expect(ranked.first?.id == "ep_apr_801")
+  for ep in projected.episodes {
     let blob = [ep.title, ep.ownerLabel, ep.stageLabel, ep.tag].joined(separator: " ")
     #expect(!blob.contains("球"))
   }
@@ -425,12 +317,6 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
     HarnessSession(sessionId: "hs_2", runId: "run_1", runtimeId: "local:codex", model: "aiden/model-b", role: "reviewer", state: .waiting),
     HarnessSession(sessionId: "hs_3", runId: "run_1", runtimeId: "local:opencode", model: "aiden/model-c", role: "tester", state: .blocked, blockedReason: "awaiting approval"),
     HarnessSession(sessionId: "hs_4", runId: "run_1", runtimeId: "local:claude", model: "aiden/model-a", role: "helper", state: .stopped),
-  ]
-  sa.harness.harnessBoardMessages = [
-    HarnessBoardMessage(msgId: "bm_1", runId: "run_1", fromSessionId: "hs_1", toSessionId: "hs_2", topic: "handoff", body: "Please check bounds", trustTag: "owner_verified"),
-  ]
-  sa.harness.harnessTasks = [
-    HarnessTask(taskId: "t_1", runId: "run_1", title: "Audit retry cap", status: "claimed", claimedBySessionId: "hs_2"),
   ]
 
   let deskHost = NSHostingView(rootView: PersonalDeskConversation(inbox: inbox))

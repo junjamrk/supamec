@@ -18,6 +18,7 @@ struct PersonalAgentChatView: View {
   @State private var intake: NativeIntakeSummary?
   @State private var reviewing: EpisodeReply?
   @State private var expanded: String?
+  @State private var showingCockpit = false
   @FocusState private var composing: Bool
 
   private struct HistoryKey: Equatable {
@@ -64,6 +65,28 @@ struct PersonalAgentChatView: View {
       }
     }
     .onAppear { desk.chiefUnread = false }
+    .onChange(of: session.owner) { _ in desk.cancelActiveChiefTurn(for: input) }
+    .onChange(of: navigation.invalidation) { _ in
+      if !input.isCurrent(context) { desk.cancelActiveChiefTurn(for: input) }
+    }
+    .sheet(isPresented: $showingCockpit) {
+      VStack(spacing: 0) {
+        HStack {
+          Text(sessionText("cockpit_title")).font(Theme.font(15, .bold))
+          Spacer()
+          Button(sessionText("settings_close")) { showingCockpit = false }
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        Divider()
+        ScrollView {
+          SuperAgentHarnessCockpitView(store: superAgent, desk: desk)
+            .padding(16)
+        }
+      }
+      .frame(minWidth: 720, minHeight: 520)
+    }
     .task(id: HistoryKey(input: ObjectIdentifier(input), invalidation: navigation.invalidation, updatedAt: session.updatedAt)) {
       await desk.reloadChiefMessages(input, in: context)
     }
@@ -140,6 +163,11 @@ struct PersonalAgentChatView: View {
         .padding(.horizontal, 11).frame(height: 30).background(Theme.purple, in: Capsule())
     }
     .buttonStyle(.plain).accessibilityIdentifier("briefing.past")
+    Button { showingCockpit = true } label: {
+      Label(sessionText("cockpit_open_btn"), systemImage: "gauge.with.needle").modifier(DeskPillStyle())
+    }
+    .buttonStyle(.plain).accessibilityIdentifier("cockpit.open")
+    NativeOutboundModePill(client: context.client)
     DeskStopButton(desk: desk)
     DeskPrivacyButton(desk: desk)
   }
@@ -151,7 +179,11 @@ struct PersonalAgentChatView: View {
     return HStack(alignment: .center, spacing: 10) {
       DeskFlowLayout(spacing: 8, lineSpacing: 6) {
         hudPill("hud_filter", n: desk.mergedSaved, dot: Theme.green)
-        hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
+        Button { showingCockpit = true } label: {
+          hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("hud.cockpit.open")
         hudPill("hud_memory", n: memory.memorySentences.count, dot: nil)
         VStack(spacing: 0) {
           NativeSessionControls(context: context, title: sessionText("level_title"))
@@ -221,6 +253,18 @@ struct PersonalAgentChatView: View {
               chatBubble(msg).id(msg.id)
               if let progress = input.progress, progress.id == msg.id {
                 Text(verbatim: progress.text).font(.caption).foregroundStyle(.secondary)
+              }
+            }
+            if input.thinking {
+              ChiefLiveToolStreamView(
+                toolCards: input.activeToolCalls,
+                heartbeatSeconds: input.heartbeatSeconds,
+                selfCheckAttempt: input.selfCheckAttempt
+              )
+            }
+            ForEach(input.liveAppPreviews) { preview in
+              ChiefInlineAppPreviewCardView(preview: preview, sessions: navigation.rows) { targetID in
+                navigation.open(targetID)
               }
             }
             if !input.accessDenied {
@@ -470,6 +514,11 @@ struct PersonalAgentChatView: View {
 
   private var composer: some View {
     VStack(alignment: .leading, spacing: 8) {
+      if let focus = navigation.chiefFocus {
+        ChiefFocusBannerView(focus: focus) {
+          navigation.chiefFocus = nil
+        }
+      }
       DeskFlowLayout(spacing: 6, lineSpacing: 6) {
         ForEach(Array(chips.enumerated()), id: \.offset) { index, chip in
           Button(chip.label, action: chip.run)

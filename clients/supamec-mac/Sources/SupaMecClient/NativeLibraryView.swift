@@ -274,12 +274,10 @@ private struct NativeLibraryBrowser: View {
           .buttonStyle(.plain).help(page.path).disabled(model.busy)
           .accessibilityAddTraits(current ? .isSelected : [])
           .accessibilityIdentifier("native.library.page." + page.id)
-          if notes {
-            Button(sessionText("docs_remove")) { model.start(.remove(page.id)) }
-              .buttonStyle(.link).disabled(model.busy)
-              .accessibilityLabel(sessionText("docs_remove") + " " + page.title)
-              .accessibilityIdentifier("native.library.remove." + page.id)
-          }
+          Button(sessionText("docs_remove")) { model.start(.remove(page.id)) }
+            .buttonStyle(.link).disabled(model.busy)
+            .accessibilityLabel(sessionText("docs_remove") + " " + page.title)
+            .accessibilityIdentifier("native.library.remove." + page.id)
         }
       }
     }

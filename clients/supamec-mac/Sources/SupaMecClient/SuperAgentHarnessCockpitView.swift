@@ -120,36 +120,24 @@ public struct SuperAgentHarnessCockpitView: View {
     }
     return VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Text(sessionText("mac_assistant_activity")).font(.headline)
+        Text(sessionText("cockpit_title")).font(.headline)
         Spacer()
         Button(sessionText("computer_refresh"), action: refresh)
+          .accessibilityIdentifier("cockpit.refresh")
         Button(sessionText("session_new_task")) { assign(client, to: nil) }
           .buttonStyle(.borderedProminent).disabled(roster == nil)
+          .accessibilityIdentifier("cockpit.newTask")
       }
       if runs.isEmpty { Text(sessionText("mac_assistant_noActivity")).foregroundStyle(.secondary) }
       ForEach(runs) { run in
-        VStack(alignment: .leading, spacing: 8) {
-          HStack {
-            Text(verbatim: run.title).font(.headline)
-            HarnessStateBadge(state: run.state)
-          }
-          let items = sessions(in: run)
-          if items.isEmpty && run.state != .stopped && !run.outboxFrozen {
-            Button(sessionText("session_add")) { assign(client, to: run) }
-              .disabled(roster?.owner != run.owner)
-          }
-          ForEach(items) { item in
-            Button { store.navigation.showExecution(item.sessionId) } label: {
-              HStack {
-                Text(verbatim: assistantName(item, roster: roster))
-                HarnessStateBadge(sessionState: item.state)
-                Text(item.worktreePath ?? item.cwd).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                Image(systemName: "chevron.right")
-              }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
-          }
-        }.nativeMarketCard()
+        NativeHarnessRunCockpitCard(
+          run: run,
+          sessions: sessions(in: run),
+          client: client,
+          assistantName: { assistantName($0, roster: roster) },
+          onOpenExecution: { store.navigation.showExecution($0) },
+          onRefresh: refresh
+        )
       }
     }
   }

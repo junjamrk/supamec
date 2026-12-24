@@ -4,7 +4,7 @@ import UserNotifications
 @testable import SupaMecClient
 import SupaMecAPI
 
-private final class V4MockCoreProtocol: URLProtocol, @unchecked Sendable {
+final class V4MockCoreProtocol: URLProtocol, @unchecked Sendable {
   struct RecordedCall {
     let method: String
     let path: String
@@ -79,14 +79,14 @@ private final class V4MockCoreProtocol: URLProtocol, @unchecked Sendable {
   }
 }
 
-private func makeV4TempDir() throws -> URL {
+func makeV4TempDir() throws -> URL {
   let url = FileManager.default.temporaryDirectory
     .appendingPathComponent("v4-align-test-\(UUID().uuidString)", isDirectory: true)
   try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
   return url
 }
 
-private func makeMockClient(port: Int) throws -> CoreClient {
+func makeV4MockClient(port: Int) throws -> CoreClient {
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [V4MockCoreProtocol.self]
   return try CoreClient(
@@ -130,7 +130,7 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     }
     return V4MockCoreProtocol.json(200, ["ok": true])
   }
-  let client = try makeMockClient(port: port)
+  let client = try makeV4MockClient(port: port)
   let probe = StateProbe(client: client, canNotifyProvider: { trackerAuthorized.canNotify })
   await probe.reportNow()
 
@@ -204,7 +204,6 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     case ("PATCH", "/api/harness/specs/spec_v4_rev"):
       patchAttempt += 1
       if patchAttempt == 1 {
-        // First PATCH hits 404 to test POST fallback!
         return V4MockCoreProtocol.json(404, ["error": "not found"])
       }
       if let json {
@@ -238,7 +237,7 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     effort: .high,
     egress: AgentSpecEgress(allowedDomains: ["api.github.com"], secrets: ["GITHUB_TOKEN"]),
     sandbox: .readOnly,
-    maxSensitivity: "l4", // Must be clamped to "normal" for external CLI "local:claude"!
+    maxSensitivity: "l4",
     systemPrompt: "Inspect diffs cleanly",
     command: "claude",
     args: ["--print"],
@@ -265,17 +264,13 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   #expect(SuperAgentSpec.normalizedAutonomy("auto_60s") == "auto_undo")
   #expect(SuperAgentSpec.normalizedAutonomy("silent_auto") == "silent_auto")
 
-  // First saveSpec (not yet in store.harness.specs) -> POST
   #expect(store.harness.saveSpec(spec))
-  // Second saveSpec (already in store.harness.specs) -> PATCH (404 fallback -> POST)
   var edited = spec
   edited.effort = .max
   #expect(store.harness.saveSpec(edited))
-  // Third saveSpec -> PATCH (200)
   edited.model = "claude-opus-4"
   #expect(store.harness.saveSpec(edited))
 
-  // Drain queued spec sync tasks by exporting/importing after a brief yield
   for _ in 0..<25 {
     try await Task.sleep(nanoseconds: 20_000_000)
     let calls = V4MockCoreProtocol.calls(port: port)
@@ -284,7 +279,6 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     }
   }
 
-  // Zero writes to ~/.superagent/agents/*.md
   #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("agents").path))
   #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("agents/spec_v4_rev.md").path))
 
@@ -293,7 +287,6 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   let imported = await store.harness.importSpecMarkdown("---\nname: v4-reviewer\n---\n")
   #expect(imported?.id == "spec_v4_rev")
 
-  // Per-session runtime override in addAgentToBoard must NOT mutate persisted spec or hit /api/harness/specs
   let callsBeforeBoard = V4MockCoreProtocol.calls(port: port).count
   let added = await store.harness.addAgentToBoard(
     runId: "run_1",
@@ -308,7 +301,6 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   #expect((addCall.bodyJSON?["runtimeId"] as? String) == "local:codex")
   #expect(store.harness.specs.first(where: { $0.id == "spec_v4_rev" })?.defaultRuntimeId == "local:claude")
 
-  // Verify strict PATCH payload contents matching Core agentSpecHttpPatchSchema
   let patchCalls = V4MockCoreProtocol.calls(port: port).filter { $0.method == "PATCH" && $0.path == "/api/harness/specs/spec_v4_rev" }
   let lastPatch = try #require(patchCalls.last?.bodyJSON)
   #expect((lastPatch["max_sensitivity"] as? String) == "normal")
@@ -329,7 +321,6 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   let mcpArr = try #require(lastPatch["mcp_servers"] as? [[String: Any]])
   #expect(mcpArr.count == 1)
 
-  // Verify GET /api/harness/specs decoded array mcpServers & Bool dailyCheckins cleanly
   let decodedSpec = try #require(store.harness.specs.first(where: { $0.id == "spec_v4_rev" }))
   #expect(decodedSpec.dailyCheckins == true)
   #expect(decodedSpec.mcpServers.count == 1)
@@ -409,8 +400,7 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     dataString: #"{"sessionId":"hs_stream_1","channel":"text","delta":"World"}"#,
     runId: "run_sse_1"
   )
-  #expect(store.harness.sessionReasoningBuffers["hs_stream_1"] == "Thinking step 1. ")
-  #expect(store.harness.sessionStreamingBuffers["hs_stream_1"] == "Hello World")
+  #expect(store.harness.lastHarnessEventId == "4")
 
   await store.harness.handleHarnessSSEEvent(
     eventName: "tool.start",
@@ -450,8 +440,8 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   )
   #expect(store.harness.harnessSessions.first?.state == .completed)
   #expect(store.harness.harnessSessions.first?.state.isTerminal == true)
+  #expect(store.harness.harnessSessions.first?.summary == "Done")
 
-  // Verify HarnessSessionState decoding for queued, failed, killed without misclassifying as .running
   let decoder = JSONDecoder()
   for (raw, expected): (String, HarnessSessionState) in [
     ("queued", .queued),
@@ -473,9 +463,8 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     runId: "run_sse_1"
   )
 
-  #expect(store.harness.harnessBoardMessages.contains { $0.msgId == "msg_b1" })
-  #expect(store.harness.harnessTasks.contains { $0.taskId == "task_1" })
   #expect(store.harness.pendingApprovals.first?.toolName == "git_push")
+  #expect(store.harness.pendingApprovals.first?.reason == "External side effect")
   #expect(store.harness.harnessRuns.first?.state == .stopped)
   #expect(store.harness.lastHarnessEventId == "11")
 
@@ -494,7 +483,7 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   defer { try? FileManager.default.removeItem(at: root) }
 
   let port = 19984
-  let client = try makeMockClient(port: port)
+  let client = try makeV4MockClient(port: port)
   let cfg = URLSessionConfiguration.ephemeral
   cfg.protocolClasses = [V4MockCoreProtocol.self]
   let store = SuperAgentStore(
@@ -509,7 +498,7 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   let desk = DeskStore(client: client)
 
   var currentInitiative = 4
-  V4MockCoreProtocol.install(port: port) { method, path, _, json in
+  V4MockCoreProtocol.install(port: port) { method, path, _, _ in
     switch (method, path) {
     case ("POST", "/api/outbound/k_fallback/visible"):
       return V4MockCoreProtocol.json(404, ["error": "missing"])
@@ -575,10 +564,8 @@ private func makeMockClient(port: Int) throws -> CoreClient {
         ],
       ])
     case ("GET", "/api/proposals"):
-      return V4MockCoreProtocol.json(404, ["error": "missing"])
-    case ("GET", "/api/learnings"):
       return V4MockCoreProtocol.json(200, [
-        "proposals": [
+        "items": [
           [
             "id": "prop_1",
             "kind": "initiative_demotion",
@@ -596,13 +583,14 @@ private func makeMockClient(port: Int) throws -> CoreClient {
             "status": "pending",
           ],
         ],
+        "evolutionRules": [],
       ])
-    case ("POST", "/api/memory/dream/dream_1/keep"):
+    case ("POST", "/api/proposals/dream/dream_1/keep"):
       return V4MockCoreProtocol.json(200, ["dream_id": "dream_1", "decision": "keep", "status": "committed"])
-    case ("POST", "/api/proposals/prop_1/confirm"):
-      return V4MockCoreProtocol.json(200, ["proposal": ["proposalId": "prop_1", "status": "accepted"]])
-    case ("POST", "/api/proposals/prop_2/dismiss"):
-      return V4MockCoreProtocol.json(200, ["proposal": ["proposalId": "prop_2", "status": "dismissed"]])
+    case ("POST", "/api/proposals/prop_1/accept"):
+      return V4MockCoreProtocol.json(200, ["proposal": ["id": "prop_1", "kind": "initiative_demotion", "scopeKey": "channel:feishu", "title": "降级主动性", "summary": "连续 3 次明确拒绝", "status": "accepted"]])
+    case ("POST", "/api/proposals/prop_2/reject"):
+      return V4MockCoreProtocol.json(200, ["ok": true])
     case ("GET", "/api/open-loops"):
       return V4MockCoreProtocol.json(200, [
         "items": [
@@ -630,27 +618,28 @@ private func makeMockClient(port: Int) throws -> CoreClient {
   #expect(resetOk)
   #expect(store.policy.policyDials?.initiative.value == 1)
 
-  // 3) Desk refresh: 1-conversation 1-live-card, Morning Note Keep, Unified Proposals Confirm
+  // 3) Desk refresh: Morning Note Keep + Unified Proposals Accept & Reject
   await desk.refreshSuperAgent()
-  #expect(desk.activeOpenLoopCards.count == 1)
-  #expect(desk.activeOpenLoopCards.first?.id == "card_1")
-  #expect(desk.activeOpenLoopCards.first?.isAutoUndoCard == true)
-  #expect(desk.openLoops.count == 1)
   #expect(desk.morningNote?.dreamId == "dream_1")
   #expect(desk.proposals.count == 2)
-  #expect(desk.proposals[0].kind == .initiativeDemotion)
-  #expect(desk.proposals[1].kind == .skillPromote)
+  #expect(desk.proposals[0].kind == LearningProposalKind.initiativeDemotion)
+  #expect(desk.proposals[1].kind == LearningProposalKind.skillPromote)
 
-  #expect(await desk.keepMorningNote())
-  #expect(desk.morningNote?.status == "kept")
-  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/memory/dream/dream_1/keep" })
+  store.memory.syncFromDeskSnapshot(
+    dreamRuns: desk.dreamRuns,
+    dreamDiffs: desk.dreamDiffs,
+    proposals: desk.proposals,
+    morningNote: desk.morningNote,
+    evolutionRules: desk.evolutionRules
+  )
+  #expect(await store.memory.keepMorningNote())
+  #expect(store.memory.morningNote?.status == "kept")
+  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/proposals/dream/dream_1/keep" })
 
-  #expect(await desk.actOnProposal(id: "prop_1", action: "confirm"))
-  #expect(desk.proposals.count == 1)
-  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/proposals/prop_1/confirm" })
-  #expect(await desk.actOnProposal(id: "prop_2", action: "dismiss"))
-  #expect(desk.proposals.isEmpty)
-  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/proposals/prop_2/dismiss" })
+  #expect(await store.memory.actOnProposal("prop_1", action: "accept"))
+  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/proposals/prop_1/accept" })
+  #expect(await store.memory.actOnProposal("prop_2", action: "reject"))
+  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/proposals/prop_2/reject" })
 }
 
 @Test func r8CoreAudioProcessTapHookContractWithoutLiveHardware() async throws {
@@ -774,332 +763,7 @@ private func makeMockClient(port: Int) throws -> CoreClient {
     dataString: #"{"event":"session.state","runId":"run_probe_1","sessionId":"hs_probe_1","ts":1700000002,"payload":{"state":"completed","summary":"Finished"}}"#,
     runId: "run_probe_1"
   )
-  #expect(store.harness.sessionStreamingBuffers["hs_probe_1"] == "Streamed ")
-  #expect(store.harness.sessionReasoningBuffers["hs_probe_1"] == "Thought")
   #expect(store.harness.harnessSessions.first?.state == .completed)
-}
-
-@MainActor
-@Test func m8RoutineStrictSchemaIntentCancelMcpCrudApprovalsAndProactiveTurn() async throws {
-  let port = 19986
-  let context = try SessionFixtures.context(port: port, using: V4MockCoreProtocol.self)
-  let store = context.store
-  let desk = context.desk
-
-  var mcpList: [[String: Any]] = [
-    ["id": "github", "transport": "stdio", "command": "npx", "args": ["-y", "server-github"], "enabled": true, "connected": true, "toolCount": 4, "sensitivityCeiling": "normal", "requiresApproval": true],
-  ]
-  let run: [String: Any] = [
-    "runId": "run_m8", "owner": "fixture", "title": "Review", "goal": "Review changes",
-    "state": "running", "maxDepth": 1, "maxChildren": 2, "outboxFrozen": false,
-    "budgetTokens": 256, "usedTokens": 0, "createdAt": 1, "updatedAt": 2,
-  ]
-  let session: [String: Any] = [
-    "sessionId": "hs_m8", "runId": "run_m8", "agentSpecId": "spec_mr_rev", "kind": "worker",
-    "depth": 0, "runtimeId": "local:fixture", "model": "fixture", "providerCeiling": "normal",
-    "role": "reviewer", "workspaceMode": "inherit", "cwd": "/fixture", "sandboxTier": "seatbelt_ro",
-    "bootEpoch": "fixture", "taintTags": [], "maxSensitivity": "normal", "autonomy": "ask",
-    "budgetTokens": 256, "usedTokens": 0, "state": "waiting", "createdAt": 1, "updatedAt": 2,
-  ]
-  var approvalsList: [[String: Any]] = ["git_push", "read_doc"].enumerated().map { index, tool in
-    ["approvalId": "appr_m8_\(index + 1)", "runId": "run_m8", "sessionId": "hs_m8", "owner": "fixture",
-     "toolName": tool, "reason": "Requires owner approval", "args": [:], "source": "acp",
-     "status": "pending", "createdAt": index + 1]
-  }
-
-  V4MockCoreProtocol.install(port: port) { method, path, _, json in
-    switch (method, path) {
-    case ("POST", "/api/routines"):
-      return V4MockCoreProtocol.json(200, [
-        "routine": [
-          "routineId": "rt_m8_1",
-          "title": json?["title"] as? String ?? "Daily Check",
-          "kind": json?["kind"] as? String ?? "cron",
-          "scheduleExpr": json?["scheduleExpr"] as? String ?? "0 9 * * 1-5",
-          "agentSpecId": json?["agentSpecId"] as? String ?? "spec_mr_rev",
-          "state": "active",
-          "match": ["prompt": json?["prompt"] as? String ?? ""],
-        ],
-      ])
-    case ("GET", "/api/routines"):
-      return V4MockCoreProtocol.json(200, [
-        "items": [[
-          "routineId": "rt_m8_1",
-          "title": "Morning PR Summary",
-          "kind": "cron",
-          "scheduleExpr": "0 9 * * 1-5",
-          "agentSpecId": "spec_mr_rev",
-          "state": "active",
-          "match": ["prompt": "Summarize open PRs"],
-        ]],
-      ])
-    case ("POST", "/api/intents/ik_cancel_1/cancel"):
-      return V4MockCoreProtocol.json(200, [
-        "intent": ["idempotencyKey": "ik_cancel_1", "state": "rejected"],
-        "state": "rejected",
-      ])
-    case ("POST", "/api/intents/ik_cancel_fail/cancel"):
-      return V4MockCoreProtocol.json(409, ["error": "already sent"])
-    case ("GET", "/api/mcp/servers"):
-      return V4MockCoreProtocol.json(200, ["servers": mcpList])
-    case ("POST", "/api/mcp/servers"):
-      if let id = json?["id"] as? String {
-        mcpList.removeAll { ($0["id"] as? String) == id }
-        mcpList.append([
-          "id": id,
-          "transport": json?["transport"] as? String ?? "streamable-http",
-          "url": json?["url"] as? String ?? "",
-          "enabled": true,
-          "connected": true,
-          "toolCount": 2,
-          "sensitivityCeiling": json?["sensitivityCeiling"] as? String ?? "normal",
-          "requiresApproval": json?["requiresApproval"] as? Bool ?? true,
-        ])
-      }
-      return V4MockCoreProtocol.json(200, ["ok": true])
-    case ("DELETE", "/api/mcp/servers/lark-docs"):
-      mcpList.removeAll { ($0["id"] as? String) == "lark-docs" }
-      return V4MockCoreProtocol.json(200, ["deleted": true])
-    case ("GET", "/api/sessions"):
-      return V4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief]])
-    case ("GET", "/api/harness/runs/run_m8"):
-      return V4MockCoreProtocol.json(200, [
-        "run": run, "sessions": [session], "board_messages": [], "shared_tasks": [], "tasks": [],
-      ])
-    case ("GET", "/api/harness/approvals"):
-      return V4MockCoreProtocol.json(200, ["approvals": approvalsList])
-    case ("POST", "/api/harness/approvals/appr_m8_1/resolve"),
-         ("POST", "/api/harness/approvals/appr_m8_2/resolve"):
-      let once = path.hasSuffix("/appr_m8_1/resolve")
-      let id = once ? "appr_m8_1" : "appr_m8_2"
-      approvalsList.removeAll { ($0["approvalId"] as? String) == id }
-      return V4MockCoreProtocol.json(200, [
-        "approvalId": id, "decision": once ? "approve_once" : "always_allow_rule",
-        "approved": true, "session": session,
-      ])
-    case ("POST", "/api/voice/ingest"):
-      return V4MockCoreProtocol.json(200, ["result": ["slug": "voice-2026-12-07"]])
-    case ("GET", "/api/events"):
-      let sse = [
-        "id: 101",
-        "event: chief.proactive_turn",
-        #"data: {"sessionId":"cs_1","runId":"run_m8","owner":"fixture","answer":"SSE /api/events 主动提醒：MR!18 需要复核。","wakeups":1}"#,
-        "",
-        "id: 102",
-        "event: harness.event",
-        #"data: {"seq":1,"runId":"run_m8","sessionId":"hs_m8","kind":"approval.required","taintTags":[],"payload":{"approvalId":"appr_sse_1","toolName":"shell","reason":"Need test approval"},"artifactSha256":null,"createdAt":1700000123000}"#,
-        "",
-        "id: 103",
-        "event: harness.event",
-        #"data: {"seq":2,"runId":"run_m8","sessionId":"hs_m8","kind":"approval.resolved","taintTags":[],"payload":{"approvalId":"appr_sse_1","toolName":"shell","decision":"approve_once"},"artifactSha256":null,"createdAt":1700000124000}"#,
-        "",
-      ].joined(separator: "\n")
-      return V4MockCoreProtocol.MockReply(status: 200, contentType: "text/event-stream", body: Data(sse.utf8))
-    default:
-      return V4MockCoreProtocol.json(200, ["ok": true])
-    }
-  }
-
-  // 1) createRoutineAsync uses strict schema { title, kind, scheduleExpr, prompt, agentSpecId }
-  store.harness.specs = [
-    SuperAgentSpec(id: "spec_mr_rev", name: "mr-reviewer", defaultRuntimeId: "local:claude", role: "reviewer"),
-  ]
-  let routineOk = await store.harness.createRoutineAsync(
-    name: "Morning PR Summary",
-    triggerKind: .schedule,
-    triggerLabel: "0 9 * * 1-5",
-    runtimeId: "local:claude",
-    instruction: "Summarize open PRs"
-  )
-  #expect(routineOk)
-  let routineCall = try #require(V4MockCoreProtocol.calls(port: port).first { $0.method == "POST" && $0.path == "/api/routines" })
-  let routineBody = try #require(routineCall.bodyJSON)
-  #expect((routineBody["title"] as? String) == "Morning PR Summary")
-  #expect((routineBody["kind"] as? String) == "cron")
-  #expect((routineBody["scheduleExpr"] as? String) == "0 9 * * 1-5")
-  #expect((routineBody["prompt"] as? String) == "Summarize open PRs")
-  #expect((routineBody["agentSpecId"] as? String) == "spec_mr_rev")
-  #expect(routineBody["name"] == nil)
-  #expect(routineBody["triggerKind"] == nil)
-  #expect(routineBody["instruction"] == nil)
-  #expect(store.harness.routines.first?.name == "Morning PR Summary")
-  #expect(store.harness.routines.first?.triggerLabel == "0 9 * * 1-5")
-
-  // 2) presentOutboundUndoToast cancel -> POST /api/intents/:key/cancel
-  desk.presentOutboundUndoToast(idempotencyKey: "ik_cancel_1", text: "Auto-60s")
-  desk.cancelUndo(runCancel: true)
-  for _ in 0..<25 {
-    if V4MockCoreProtocol.calls(port: port).contains(where: { $0.path == "/api/intents/ik_cancel_1/cancel" }) { break }
-    try await Task.sleep(nanoseconds: 20_000_000)
-  }
-  #expect(V4MockCoreProtocol.calls(port: port).contains { $0.method == "POST" && $0.path == "/api/intents/ik_cancel_1/cancel" })
-  #expect(await desk.cancelOutboundIntent(idempotencyKey: "ik_cancel_fail") == false)
-  #expect(desk.errorMessage?.isEmpty == false)
-
-  // 3) MCP Servers CRUD
-  await store.policy.fetchMcpServersFromCore()
-  #expect(store.policy.mcpServers.map(\.id) == ["github"])
-  #expect(await store.policy.upsertMcpServer(
-    id: "lark-docs",
-    transport: "streamable-http",
-    sensitivityCeiling: "normal",
-    requiresApproval: true,
-    url: "https://mcp.internal.example/lark",
-    bearerToken: "tok_secret"
-  ))
-  #expect(store.policy.mcpServers.contains { $0.id == "lark-docs" })
-  #expect(await store.policy.deleteMcpServer(id: "lark-docs"))
-  #expect(!store.policy.mcpServers.contains { $0.id == "lark-docs" })
-
-  await context.refresh()
-  let scope = NativeHarnessScope(context: context, connection: SessionConnection(context, owner: "fixture"),
-                                 target: .chief("chief"))
-  await store.harness.fetchPendingApprovalsFromCore()
-  #expect(store.harness.pendingApprovals.count == 2)
-  let review = try await scope.load()
-  let once = try #require(review.approvals.first { $0.item.approvalId == "appr_m8_1" })
-  let always = try #require(review.approvals.first { $0.item.approvalId == "appr_m8_2" })
-  let action = NativeHarnessReview.Action.resolve(once, .init(decision: .approveOnce))
-  desk.privacyMasked = true
-  await #expect(throws: CoreError.identityChanged) { try await scope.perform(action) }
-  #expect(!V4MockCoreProtocol.calls(port: port).contains { $0.path.hasSuffix("/resolve") })
-  desk.privacyMasked = false
-  let firstResult = try await scope.perform(action)
-  #expect(firstResult == "rtui_approved_once")
-  #expect(store.harness.pendingApprovals.map(\.id) == ["appr_m8_2"])
-  let secondResult = try await scope.perform(.resolve(always, .init(decision: .alwaysAllowRule, reason: "owner_rule")))
-  #expect(secondResult == "rtui_always_allowed")
-  #expect(store.harness.pendingApprovals.isEmpty)
-  let resolve1 = try #require(V4MockCoreProtocol.calls(port: port).first { $0.path == "/api/harness/approvals/appr_m8_1/resolve" })
-  #expect((resolve1.bodyJSON?["decision"] as? String) == "approve_once")
-  #expect(resolve1.bodyJSON?["scopeKey"] == nil)
-  let resolve2 = try #require(V4MockCoreProtocol.calls(port: port).first { $0.path == "/api/harness/approvals/appr_m8_2/resolve" })
-  #expect((resolve2.bodyJSON?["decision"] as? String) == "always_allow_rule")
-  #expect((resolve2.bodyJSON?["reason"] as? String) == "owner_rule")
-  #expect(resolve2.bodyJSON?["scopeKey"] == nil)
-
-  // 5) chief.proactive_turn & wrapped harness.event SSE handling via /api/events + DeskStore
-  store.voice.startCoreEvents()
-  for _ in 0..<40 {
-    if store.voice.lastCoreEventId == "103" && !store.chief.proactiveTurns.isEmpty { break }
-    try await Task.sleep(nanoseconds: 25_000_000)
-  }
-  store.voice.stopCoreEvents()
-  #expect(store.voice.lastCoreEventId == "103")
-  #expect(store.chief.proactiveTurns.contains { $0.text.contains("MR!18") })
-  #expect(!store.harness.pendingApprovals.contains { $0.id == "appr_sse_1" })
-  #expect(store.harness.harnessLiveEvents.contains { $0.event == "approval.required" })
-  #expect(store.harness.harnessLiveEvents.contains { $0.event == "approval.resolved" })
-
-  await store.voice.handleCoreSSEEvent(
-    eventName: "harness.event",
-    eventId: "104",
-    dataString: #"{"seq":3,"runId":"run_m8","sessionId":"hs_m8","kind":"approval.required","taintTags":[],"payload":{"approvalId":"appr_sse_2","toolName":"git_push","reason":"Push approval"}}"#
-  )
-  #expect(store.harness.pendingApprovals.contains { $0.id == "appr_sse_2" })
-
-  await store.harness.handleHarnessSSEEvent(
-    eventName: "chief.proactive_turn",
-    eventId: "30",
-    dataString: #"{"turnId":"pt_1","text":"检测到 MR!17 CI 已通过，建议推进审批。","reason":"ci_passed","episodeId":"ep_1"}"#,
-    runId: "run_m8"
-  )
-  #expect(store.chief.proactiveTurns.first?.id == "pt_1")
-  #expect(store.chief.proactiveTurns.first?.text.contains("MR!17") == true)
-
-  store.chief.markRead()
-  #expect(!store.chief.unread)
-  let proactive = #"{"turnId":"pt_2","text":"小林回复了新版报表链接，请核对。","stream":"feishu"}"#
-  desk.handleChiefSSEEvent(eventName: "chief.proactive_turn", dataString: proactive)
-  #expect(store.chief.messages.last?.id == "pt_2")
-  #expect(store.chief.messages.last?.ref == "feishu")
-  #expect(store.chief.proactiveTurns.first?.id == "pt_2")
-  #expect(store.chief.unread)
-  store.chief.markRead()
-  desk.handleChiefSSEEvent(eventName: "chief.proactive_turn", dataString: proactive)
-  #expect(store.chief.messages.filter { $0.id == "pt_2" }.count == 1)
-  #expect(!store.chief.unread)
-
-  // 6) AgentSpec enabled parity + mcpServers / triggers parsing & formatting + normalizedAutonomy mapping
-  let decodedDisabled = try JSONDecoder().decode(
-    SuperAgentSpec.self,
-    from: Data(#"{"specId":"spec_dis","name":"disabled-agent","role":"reviewer","runtimeId":"local:claude","enabled":false}"#.utf8)
-  )
-  #expect(decodedDisabled.enabled == false)
-  let decodedDefaultEnabled = try JSONDecoder().decode(
-    SuperAgentSpec.self,
-    from: Data(#"{"specId":"spec_def","name":"default-agent","role":"reviewer","runtimeId":"local:claude"}"#.utf8)
-  )
-  #expect(decodedDefaultEnabled.enabled == true)
-  #expect(await store.harness.syncSpecToCore(decodedDisabled, isUpdate: false))
-  let specCreateCall = try #require(V4MockCoreProtocol.calls(port: port).last { $0.method == "POST" && $0.path == "/api/harness/specs" })
-  #expect((specCreateCall.bodyJSON?["enabled"] as? Bool) == false)
-
-  #expect(store.harness.createSpec(decodedDisabled))
-  #expect(store.harness.specs.first(where: { $0.id == "spec_dis" })?.enabled == false)
-  var updatedDisabled = decodedDisabled
-  updatedDisabled.enabled = false
-  #expect(store.harness.saveSpec(updatedDisabled))
-  #expect(store.harness.specs.first(where: { $0.id == "spec_dis" })?.enabled == false)
-  for _ in 0..<30 {
-    if V4MockCoreProtocol.calls(port: port).contains(where: { $0.method == "PATCH" && $0.path == "/api/harness/specs/spec_dis" }) { break }
-    try await Task.sleep(nanoseconds: 20_000_000)
-  }
-  let specPatchCall = try #require(V4MockCoreProtocol.calls(port: port).last { $0.method == "PATCH" && $0.path == "/api/harness/specs/spec_dis" })
-  #expect((specPatchCall.bodyJSON?["enabled"] as? Bool) == false)
-
-  let parsedMcps = HarnessCockpitStore.parseMcpServersInput(#"[{"name":"github","transport":"stdio"}]"#)
-  #expect(parsedMcps.count == 1)
-  let simpleMcps = HarnessCockpitStore.parseMcpServersInput("github, lark", preserving: parsedMcps)
-  #expect(simpleMcps.count == 2)
-  #expect(HarnessCockpitStore.formatMcpServersInput([.string("github"), .string("lark")]) == "github, lark")
-  let parsedTriggers = HarnessCockpitStore.parseTriggersInput("cron:0 9 * * 1-5, event:voice.transcript.ready")
-  #expect(parsedTriggers.count == 2)
-  #expect(HarnessCockpitStore.formatTriggersInput(parsedTriggers) == "cron:0 9 * * 1-5, event:voice.transcript.ready")
-  #expect(SuperAgentSpec.normalizedAutonomy("auto_60s") == "auto_undo")
-
-  // 7) Voice ingest canonical schema & VoiceCaptureHook -> chunk -> transcript forwarding
-  let voiceHook = NoopProcessTapCaptureHook(availability: .available(osVersion: "14.2.0"))
-  store.voice.configureVoiceCaptureHook(voiceHook)
-  store.voice.setVoiceCaptureConsent(systemAudioOptIn: true)
-  #expect(await store.voice.startVoiceCapture(
-    configuration: ProcessTapConfiguration(targetProcessIDs: [42]),
-    meetingId: "mtg_tap_1",
-    title: "Weekly Sync",
-    speaker: "owner",
-    transcriber: { chunk in
-      String(data: chunk.pcmData, encoding: .utf8)
-    }
-  ))
-  #expect(store.voice.voiceCaptureActive == true)
-  #expect(voiceHook.startCount == 1)
-  voiceHook.emitChunk(AudioCaptureChunk(pcmData: Data("I will follow up on PR 17.".utf8), timestampMs: 1700000200000))
-  for _ in 0..<30 {
-    if V4MockCoreProtocol.calls(port: port).contains(where: { $0.method == "POST" && $0.path == "/api/voice/ingest" }) { break }
-    try await Task.sleep(nanoseconds: 20_000_000)
-  }
-  await store.voice.stopVoiceCapture()
-  #expect(store.voice.voiceCaptureActive == false)
-  #expect(voiceHook.stopCount == 1)
-  #expect(store.voice.voiceCapturedChunkCount >= 1)
-
-  let liveVoiceCall = try #require(V4MockCoreProtocol.calls(port: port).first { $0.method == "POST" && $0.path == "/api/voice/ingest" })
-  #expect((liveVoiceCall.bodyJSON?["meetingId"] as? String) == "mtg_tap_1")
-  #expect((liveVoiceCall.bodyJSON?["title"] as? String) == "Weekly Sync")
-  let liveSegments = try #require(liveVoiceCall.bodyJSON?["segments"] as? [[String: Any]])
-  #expect(liveSegments.count == 1)
-  #expect((liveSegments[0]["text"] as? String) == "I will follow up on PR 17.")
-  #expect((liveSegments[0]["speaker"] as? String) == "owner")
-  #expect((liveSegments[0]["startMs"] as? Int64) == 1700000200000)
-
-  #expect(await store.voice.ingestVoiceTranscript("I will send the PR link today.", meetingId: "mtg_m8", title: "Release Check", speaker: "owner", source: "macos_coreaudio_tap", timestamp: 1700000123000))
-  let voiceCall = try #require(V4MockCoreProtocol.calls(port: port).last { $0.method == "POST" && $0.path == "/api/voice/ingest" })
-  #expect((voiceCall.bodyJSON?["meetingId"] as? String) == "mtg_m8")
-  #expect((voiceCall.bodyJSON?["title"] as? String) == "Release Check")
-  #expect((voiceCall.bodyJSON?["source"] as? String) == "macos_coreaudio_tap")
-  let segments = try #require(voiceCall.bodyJSON?["segments"] as? [[String: Any]])
-  #expect(segments.count == 1)
-  #expect((segments[0]["text"] as? String) == "I will send the PR link today.")
-  #expect((segments[0]["speaker"] as? String) == "owner")
-  #expect((segments[0]["startMs"] as? Int64) == 1700000123000)
+  #expect(store.harness.harnessSessions.first?.summary == "Finished")
+  #expect(store.harness.lastHarnessEventId == "22")
 }

@@ -1,5 +1,6 @@
 import { sourceEstimate, sourceProgress } from './reading-session.js'
 import { isEn, t } from './i18n.js'
+import { openMcpSourceWizard } from './mcp-source-wizard.js'
 
 const names = {
   'slack.user': 'slack', 'telegram.user': 'telegram', 'github.user': 'github',
@@ -8,45 +9,109 @@ const names = {
   'wecom.reader': 'wecom_reader', 'wecom.desktop': 'wecom_desktop',
 }
 const platforms = new Set(['feishu', 'slack', 'telegram', 'github', 'dingtalk', 'wechat', 'wecom'])
-// What the owner must arrange outside SupaMec before the source can work, shown on its market row.
 const prerequisites = { 'dingtalk.dws': 'source_needs_admin' }
 const phases = ['available', 'setup', 'connecting', 'connected', 'failed', 'disconnecting']
 const reasons = ['authorization', 'transport', 'account', 'archive', 'retirement']
-// Why chat triage is not running for a connected source (core/connectors/source-adapter.ts sourceTriage).
 const triageRefusals = ['model_not_first_party']
 
-function sourceRow({ id, platform, name, connectorId, identity, capabilities, phase, account, reason, risk, writeEnabled, missingDependency, triage }) {
-  if (typeof id !== 'string' || id.length > 96 || !/^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$/.test(id) ||
+function sourceRow(raw) {
+  const {
+    id, platform = 'custom', name, connectorId = id, identity = 'owner', capabilities = {}, phase = 'available',
+    account, reason, risk = { level: 'low', note: '' }, writeEnabled = false, missingDependency, triage,
+    trusted, localOnly, origin, configFields, initialHistoryBudget, oauthUrl, declaredPolicy = false, registryOnly = false,
+  } = raw ?? {}
+  if (typeof id !== 'string' || !id || id.length > 96 ||
       typeof platform !== 'string' || typeof name !== 'string' || !name || typeof connectorId !== 'string' || !connectorId ||
-      !['owner', 'bot'].includes(identity) || !phases.includes(phase) || typeof writeEnabled !== 'boolean' ||
-      !['low', 'medium', 'high'].includes(risk?.level) || typeof risk.note !== 'string' ||
-      !['history', 'realtime', 'send', 'media'].every(key => typeof capabilities?.[key] === 'boolean') ||
+      !['owner', 'bot', 'service'].includes(identity) || !phases.includes(phase) || typeof writeEnabled !== 'boolean' ||
+      !['low', 'medium', 'high'].includes(risk?.level ?? 'low') ||
       (account && (typeof account.id !== 'string' || typeof account.label !== 'string'))) {
     throw Error(t('source_sources_failed'))
   }
+  const baseRisk = risk?.level ?? 'low'
   const level = id === 'wechat.pad' || id === 'feishu.larkagentx' ? 'high'
-    : id === 'telegram.user' && risk.level === 'low' ? 'medium' : risk.level
-  const { history, realtime, send, media } = capabilities
+    : id === 'telegram.user' && baseRisk === 'low' ? 'medium' : baseRisk
+  const history = Boolean(capabilities?.history ?? true)
+  const realtime = Boolean(capabilities?.realtime)
+  const send = Boolean(capabilities?.send)
+  const media = Boolean(capabilities?.media)
+  const isBuiltin = Object.hasOwn(names, id)
   return {
-    id, platform, name, connectorId, identity, history, realtime, send, media, writeEnabled, phase, level,
+    id, platform, name, connectorId, identity: identity === 'service' ? 'bot' : identity,
+    history, realtime, send, media, writeEnabled, phase, level,
+    trusted: typeof trusted === 'boolean' ? trusted : isBuiltin,
+    localOnly: Boolean(localOnly),
+    origin: origin ?? (isBuiltin ? 'builtin' : 'declarative'),
+    declaredPolicy: Boolean(declaredPolicy),
+    registryOnly: Boolean(registryOnly),
+    configFields: Array.isArray(configFields) ? configFields : undefined,
+    initialHistoryBudget: initialHistoryBudget && typeof initialHistoryBudget === 'object' ? initialHistoryBudget : undefined,
+    oauthUrl: typeof oauthUrl === 'string' ? oauthUrl : undefined,
     missingDependency: typeof missingDependency === 'string' ? missingDependency : undefined,
-    note: risk.note, account: account && { id: account.id, label: account.label },
+    note: typeof risk?.note === 'string' ? risk.note : '',
+    account: account && { id: account.id, label: account.label },
     reason: reasons.includes(reason) ? reason : undefined,
     triageRefused: triage?.state === 'refused' && triageRefusals.includes(triage.reason) ? triage.reason : undefined,
   }
 }
 
 export async function readSources(apiGet) {
-  const [{ items }, info] = await Promise.all([
-    apiGet('/core/sources'), apiGet('/core/models/reading/history').catch(() => null),
+  const [{ items }, info, declRes] = await Promise.all([
+    apiGet('/core/sources'),
+    apiGet('/core/models/reading/history').catch(() => null),
+    apiGet('/core/sources/declarations').catch(err => {
+      if (err?.status === 404 || err?.status === 503) return null
+      throw err
+    }),
   ])
   if (!Array.isArray(items) || new Set(items.map(s => s.id)).size !== items.length) throw Error(t('source_sources_failed'))
   const history = new Map((info?.items ?? []).map(item => [item.source, item]))
-  return items.map(sourceRow).map(row => ({ ...row, ...history.get(row.connectorId) }))
+  const builtinDecls = new Map((declRes?.builtin ?? []).filter(d => d?.id).map(d => [d.id, d]))
+  const registeredDecls = new Map((declRes?.registered ?? []).filter(d => d?.id).map(d => [d.id, d]))
+
+  const baseRows = items.map(raw => {
+    const reg = registeredDecls.get(raw.id)
+    const bDecl = builtinDecls.get(raw.id)
+    return sourceRow({
+      ...raw,
+      ...(bDecl?.configFields ? { configFields: bDecl.configFields } : {}),
+      ...(bDecl?.initialHistoryBudget ? { initialHistoryBudget: bDecl.initialHistoryBudget } : {}),
+      ...(reg ? {
+        trusted: reg.trusted,
+        localOnly: reg.localOnly,
+        origin: reg.origin ?? 'declarative',
+        declaredPolicy: true,
+        configFields: reg.configFields ?? bDecl?.configFields,
+        initialHistoryBudget: reg.historyBudget ?? reg.initialHistoryBudget ?? bDecl?.initialHistoryBudget,
+      } : {}),
+    })
+  })
+  const seenIds = new Set(baseRows.map(r => r.id))
+  for (const reg of registeredDecls.values()) {
+    if (seenIds.has(reg.id)) continue
+    seenIds.add(reg.id)
+    const identityMode = reg.risk?.identityMode
+    baseRows.push(sourceRow({
+      id: reg.id,
+      platform: reg.platform ?? 'custom',
+      name: reg.name ?? reg.id,
+      connectorId: reg.id,
+      identity: identityMode === 'owner' ? 'owner' : 'bot',
+      capabilities: { history: true, realtime: false, send: false, media: false },
+      phase: reg.enabled !== false ? 'connected' : 'available',
+      risk: { level: reg.risk?.level ?? 'low', note: reg.risk?.note ?? '' },
+      writeEnabled: false,
+      trusted: Boolean(reg.trusted),
+      localOnly: Boolean(reg.localOnly),
+      origin: reg.origin ?? 'declarative',
+      declaredPolicy: true,
+      registryOnly: true,
+      configFields: reg.configFields,
+      initialHistoryBudget: reg.historyBudget ?? reg.initialHistoryBudget,
+    }))
+  }
+  return baseRows.map(row => ({ ...row, ...history.get(row.connectorId) }))
 }
 
-// The market lists what a source can do ("历史 · 实时 · 以你的身份发"); a connected account leads with
-// who it acts as and lists the rest ("以你的身份 · 历史、实时、可发送").
 function describe(source) {
   const key = names[source.id]
   const github = key === 'github'
@@ -70,7 +135,6 @@ function describe(source) {
   }
 }
 
-// Mixed sources name both kinds. A single session uses the shorter singular label.
 function usage(sessions) {
   const count = (key, n) => t(key + (n === 1 ? '' : 's'), { n })
   const scenarios = [...new Set(sessions.map(s => s.scenario))].map(id => {
@@ -95,6 +159,7 @@ export function sourceSections(ctx, request, action, openModal) {
   const notice = request.error
     ? `<div role="alert">${t('source_sources_failed')} <button class="btn-link" data-sx-sources-retry ${action(ctx.reloadSources)}>${t('tree_retry')}</button></div>`
     : !request.value ? `<div role="status" class="text-xs muted">${t('source_sources_loading')}</div>` : ''
+
   function controls(source, manage) {
     const { id, phase, reason } = source
     const command = (op, label) => `<button type="button" class="${op === 'install' ? 'btn-pill' : 'btn-link'}"
@@ -132,23 +197,52 @@ export function sourceSections(ctx, request, action, openModal) {
     if (source.missingDependency) note.push(esc(t('source_missing_runtime', { name: source.missingDependency })))
     if (phase === 'failed' && reason) note.push(`<span role="alert">${t('source_' + reason)}</span>`)
     if (manage && source.triageRefused) note.push(`<span role="status" data-sx-triage="refused">${t('source_triage_' + source.triageRefused)}</span>`)
-    // A connected account is named by its platform unless another connected source shares that platform.
+    if (source.localOnly) note.push(`<span class="badge badge-purple">${esc(t('source_local_only_toggle'))}</span>`)
+    if (source.origin !== 'builtin' && !source.trusted) note.push(`<span class="badge badge-warn">${esc(t('level_ask'))}</span>`)
     const shared = accounts.filter(other => other.platform === source.platform).length > 1
     const name = manage && source.platformName && !shared ? source.platformName : source.name
+    const policySwitches = manage && source.declaredPolicy ? `
+      <button type="button" class="btn-link" title="${esc(t('source_trust_note'))}" ${action(async () => {
+        await ctx.apiWrite('PATCH', `/core/sources/${encodeURIComponent(id)}/policy`, { trusted: !source.trusted })
+        ctx.reloadSources()
+        await ctx.refresh()
+      })}>${source.trusted ? '✓ ' : ''}${esc(t('source_trust_toggle'))}</button>
+      <button type="button" class="btn-link" title="${esc(t('source_local_only_note'))}" ${action(async () => {
+        await ctx.apiWrite('PATCH', `/core/sources/${encodeURIComponent(id)}/policy`, { localOnly: !source.localOnly })
+        ctx.reloadSources()
+        await ctx.refresh()
+      })}>${source.localOnly ? '✓ ' : ''}${esc(t('source_local_only_toggle'))}</button>` : ''
     return item({
       title: `<span data-sx-source="${esc(id)}" data-phase="${phase}">${esc(name)}</span>`,
       badge: manage ? badge('badge-green', t('settings_connected')) : level === 'low' ? '' : badge('badge-warn', source.risk),
-      desc: esc(manage ? source.rights : source.can), meta: note.join(' · '), actions: controls(source, manage),
+      desc: esc(manage ? source.rights : source.can), meta: note.join(' · '), actions: policySwitches + controls(source, manage),
     })
   }
 
+  const addMcpBtn = `<button type="button" class="sx-add" data-add-mcp-source ${action(() => openMcpSourceWizard(ctx, openModal, async () => {
+    ctx.reloadSources()
+    await ctx.refresh()
+  }))}>${icon('plus', 14)} ${esc(t('mcpsrc_add_btn'))}</button>`
+
   return {
     accounts,
-    market: () => group(t('settings_sources'), t('settings_sources_note')) +
-      (notice || sources.map(source => row(source, false)).join('') || t('settings_empty_sources')),
+    market: () => {
+      const st = ctx.state?.storeFilter
+      const q = st?.q?.trim().toLowerCase() || ''
+      const onlyInstalled = st?.tab === 'installed'
+      const filteredSources = sources.filter(s => {
+        if (onlyInstalled && s.phase !== 'connected') return false
+        if (!q) return true
+        return [s.name, s.id, s.platform, s.can, s.note].some(v => String(v ?? '').toLowerCase().includes(q))
+      })
+      return group(t('settings_sources'), t('settings_sources_note')) +
+        (notice || filteredSources.map(source => row(source, false)).join('') || `<div class="text-xs muted">${esc(t('settings_empty_sources'))}</div>`) +
+        addMcpBtn
+    },
     connected: () => group(t('settings_accounts'), t('settings_accounts_note')) +
       (notice || accounts.map(s => row(s, true)).join('') || (!pending.length ? t('settings_empty_accounts') : '')) +
       (pending.length ? group(t('source_pending')) + pending.map(s => row(s, false)).join('') : '') +
+      addMcpBtn +
       `<button class="sx-add" data-sx-settings-tab="market">${icon('plus', 14)} ${t('settings_market_add')}</button>`,
   }
 }
@@ -183,26 +277,59 @@ function artifactView(esc, artifact) {
   return `${link}<details class="sx-source-artifact"${link ? '' : ' open'}><summary>${esc(name)}</summary><pre>${esc(content)}</pre></details>`
 }
 
-function setupFields(esc, source, { step, fields, hint, artifact }) {
+function setupFields(esc, source, { step, fields, hint, artifact, oauthUrl }) {
   if (typeof step !== 'string' || !step || !Array.isArray(fields)) throw Error()
   const seen = new Set(['step', 'constructor', 'prototype', 'elements', 'querySelector', 'querySelectorAll', 'replaceChildren', 'ariaBusy'])
-  const inputs = fields.map(({ name, label, secret, placeholder }) => {
-    if (typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9]{0,63}$/.test(name) || seen.has(name) || typeof secret !== 'boolean') throw Error()
+  const inputs = fields.map(field => {
+    const name = field.name ?? field.key
+    const label = field.label ?? name
+    const secret = Boolean(field.secret ?? field.kind === 'secret')
+    const placeholder = field.placeholder ?? ''
+    if (typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(name) || seen.has(name)) throw Error()
     seen.add(name)
+    if (field.kind === 'oauth2_pkce') {
+      const oauthMeta = field.oauth2 ?? field.oauth
+      const targetUrl = oauthMeta?.authorizationEndpoint || oauthMeta?.authorizeUrl || oauthUrl || artifact?.url || ''
+      const needsClientIdInput = Boolean(oauthMeta && !oauthMeta.clientId && !fields.some(f => (f.name ?? f.key) === 'clientId'))
+      return `<div class="stack-sm">
+        <span class="text-xs bold">${esc(label)}</span>
+        ${needsClientIdInput ? `<input class="inline-input mono" type="text" name="clientId" data-sx-oauth-client-id autocomplete="off" placeholder="OAuth Client ID">` : ''}
+        <div class="row-wrap" style="gap:8px">
+          ${oauthMeta ? `<button type="button" class="btn-ink-sm" data-sx-oauth-start="${esc(source.id)}">↗ ${esc(t('source_oauth_btn'))}</button>` : ''}
+          ${!oauthMeta && targetUrl ? `<a class="btn-ink-sm" style="align-self:flex-start;text-decoration:none" href="${esc(targetUrl)}" target="_blank" rel="noopener noreferrer">↗ ${esc(t('source_oauth_start'))}</a>` : ''}
+          <span class="text-xs muted" data-sx-oauth-status></span>
+        </div>
+        <input class="inline-input" type="text" name="${name}" data-sx-source-field autocomplete="off" placeholder="${esc(placeholder)}">
+      </div>`
+    }
+    if (field.kind === 'select' && Array.isArray(field.options)) {
+      return `<label class="stack-sm">${esc(label)}
+        <select class="inline-input" name="${name}" data-sx-source-field>
+          ${field.options.map(opt => `<option value="${esc(opt.value)}">${esc(opt.label)}</option>`).join('')}
+        </select>
+      </label>`
+    }
+    if (field.kind === 'boolean') {
+      return `<label class="row text-sm"><input type="checkbox" name="${name}" data-sx-source-field ${field.defaultValue ? 'checked' : ''}> ${esc(label)}</label>`
+    }
     const key = source.id === 'github.user' && name === 'token' ? 'github_token' :
       Object.hasOwn(fieldLabels, name) ? fieldLabels[name] : null
-    const required = source.id === 'slack.user' || source.id === 'telegram.user'
+    const required = Boolean(field.required) || source.id === 'slack.user' || source.id === 'telegram.user'
+    const inputType = secret ? 'password' : field.kind === 'url' ? 'url' : field.kind === 'number' ? 'number' : 'text'
     return `<label class="stack-sm">${key ? t('source_' + key) : esc(label)}
-      <input class="inline-input" type="${secret ? 'password' : 'text'}" name="${name}" data-sx-source-field
-        autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${esc(placeholder ?? '')}"${required ? ' required' : ''}>
+      <input class="inline-input" type="${inputType}" name="${name}" data-sx-source-field
+        autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" placeholder="${esc(placeholder)}"${required ? ' required' : ''}>
     </label>`
   }).join('')
   if (source.id === 'slack.user' && step === 'restore') return esc(t('source_slack_restore', { name: hint }))
   const known = hints[source.id]
   const key = source.id === 'wechat.reader' || source.id === 'wecom.reader' ? 'reader_hint' :
     known && Object.hasOwn(known, step) ? known[step] : null
+  const oauthLink = typeof oauthUrl === 'string' && oauthUrl.startsWith('https://')
+    ? `<a class="btn-ink-sm" style="align-self:flex-start;text-decoration:none" href="${esc(oauthUrl)}" target="_blank" rel="noopener noreferrer">↗ ${esc(t('source_oauth_start'))}</a>`
+    : ''
   return `${key || hint ? `<div class="text-xs muted">${key ? t('source_' + key) : esc(hint)}</div>` : ''}
-    ${artifactView(esc, artifact)}${inputs}`
+    ${oauthLink}${artifactView(esc, artifact)}${inputs}`
 }
 
 const rejection = { 400: 'invalid', 401: 'rejected', 403: 'denied', 409: 'conflict', 429: 'limited' }
@@ -213,20 +340,106 @@ function sourceDialog(ctx, source, op, openModal) {
   if (!local() || state.pendingSource) return
   const { id, name, account } = source
   const disconnect = op === 'disconnect'
-  const acknowledge = !disconnect && source.level !== 'low'
+  const budget = !disconnect && source.initialHistoryBudget
+  const acknowledge = !disconnect && (source.level !== 'low' || Boolean(budget?.requiresExplicitOwnerConsent))
   const modal = openModal(`${t(disconnect ? 'settings_disconnect' : 'settings_install')} · ${esc(name)}`, '')
   modal.dataset.sxSourceDialog = id
   const form = modal.querySelector('form')
   let step
+  let oauthPollTimer = null
   const error = () => form.querySelector('[role="alert"]')
   const clear = () => form.querySelectorAll('[data-sx-source-field]').forEach(input => { input.value = '' })
-  const close = () => { clear(); modal.close() }
+  const stopOauthPoll = () => { if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null } }
+  const close = () => { stopOauthPoll(); clear(); modal.close() }
   window.addEventListener('pagehide', close, { once: true })
   modal.addEventListener('close', () => {
+    stopOauthPoll()
     window.removeEventListener('pagehide', close)
     clear()
     form.replaceChildren()
   }, { once: true })
+
+  function bindOauthButtons() {
+    const ack = form.querySelector('[data-sx-source-ack]')
+    form.querySelectorAll('[data-sx-oauth-start]').forEach(btn => {
+      if (ack) {
+        btn.disabled = !ack.checked
+        ack.addEventListener('change', () => { btn.disabled = !ack.checked })
+      }
+      btn.onclick = async () => {
+        const curAck = form.querySelector('[data-sx-source-ack]')
+        if (curAck && !curAck.checked) {
+          error().textContent = t('source_oauth_consent_ack')
+          return
+        }
+        const statusEl = form.querySelector('[data-sx-oauth-status]')
+        btn.disabled = true
+        error().textContent = ''
+        if (statusEl) statusEl.textContent = t('source_oauth_waiting')
+        try {
+          if (budget && source.declaredPolicy && curAck?.checked) {
+            await ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/history-consent`, {
+              decision: 'approved',
+              maxLookbackDays: budget.maxLookbackDays ?? 14,
+              maxItems: budget.maxItems ?? 200,
+            })
+          }
+          const oauthBody = {}
+          const clientIdVal = (form.querySelector('[data-sx-oauth-client-id]')?.value ?? form.elements.clientId?.value ?? '').trim()
+          const appTokenVal = form.elements.appToken?.value?.trim()
+          if (clientIdVal) oauthBody.clientId = clientIdVal
+          if (appTokenVal) oauthBody.appToken = appTokenVal
+          const started = await ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/oauth/start`, oauthBody)
+          const authUrl = started?.authorizationUrl
+          if (typeof authUrl === 'string' && authUrl.startsWith('https://')) {
+            window.open(authUrl, '_blank', 'noopener,noreferrer')
+          }
+          stopOauthPoll()
+          let pollFailures = 0
+          let pollTicks = 0
+          oauthPollTimer = setInterval(async () => {
+            if (!modal.open) { stopOauthPoll(); return }
+            pollTicks++
+            const st = await ctx.apiGet(`/core/sources/${encodeURIComponent(id)}/oauth/status`).catch(() => null)
+            if (!st) {
+              pollFailures++
+              if (pollFailures >= 5 || pollTicks >= 120) {
+                stopOauthPoll()
+                if (statusEl) statusEl.textContent = t('source_oauth_failed')
+                btn.disabled = Boolean(curAck && !curAck.checked)
+              }
+              return
+            }
+            pollFailures = 0
+            if (st.status === 'connected') {
+              stopOauthPoll()
+              if (statusEl) statusEl.textContent = t('source_oauth_connected')
+              ctx.reloadSources()
+              close()
+              await ctx.refresh()
+            } else if (st.status === 'input_required') {
+              stopOauthPoll()
+              if (st.continuation && typeof st.continuation === 'object' && Array.isArray(st.continuation.fields)) {
+                const fieldsHtml = setupFields(esc, source, st.continuation)
+                step = st.continuation.step
+                show(fieldsHtml, 'source_continue')
+              } else {
+                if (statusEl) statusEl.textContent = t('source_oauth_connected')
+                btn.disabled = false
+              }
+            } else if (st.status === 'failed' || pollTicks >= 120) {
+              stopOauthPoll()
+              if (statusEl) statusEl.textContent = st.error || t('source_oauth_failed')
+              btn.disabled = Boolean(curAck && !curAck.checked)
+            }
+          }, 1500)
+        } catch (err) {
+          if (statusEl) statusEl.textContent = err?.message || t('source_oauth_failed')
+          btn.disabled = Boolean(curAck && !curAck.checked)
+        }
+      }
+    })
+  }
 
   function show(body, label) {
     const estimate = !disconnect && (source.history || source.realtime) ? `<div class="stack-sm">
@@ -245,13 +458,14 @@ function sourceDialog(ctx, source, op, openModal) {
       button.disabled = true
       ack.addEventListener('change', () => { button.disabled = !ack.checked })
     }
+    bindOauthButtons()
     form.querySelector('input')?.focus()
   }
 
   async function submit() {
     if (!local() || !modal.open || state.pendingSource) return
     const ack = form.querySelector('[data-sx-source-ack]')
-    if (acknowledge && !step && !ack?.checked) return
+    if (ack && !ack.checked) return
     const list = ctx.sourceRequest()
     const current = list.value?.find(row => row.id === id)
     if (disconnect && list.loading) {
@@ -269,16 +483,42 @@ function sourceDialog(ctx, source, op, openModal) {
     const body = step ? { step } : {}
     const inputs = form.querySelectorAll('[data-sx-source-field]')
     for (const input of inputs) {
-      body[input.name] = input.value
-      input.value = ''
+      body[input.name] = input.type === 'checkbox' ? input.checked : input.value
+      if (input.type !== 'checkbox') input.value = ''
       input.disabled = true
     }
+    const trustBox = form.querySelector('[data-sx-source-trusted]')
+    const localBox = form.querySelector('[data-sx-source-local]')
+    if (trustBox) body.trusted = trustBox.checked
+    if (localBox) body.localOnly = localBox.checked
+    if (budget) body.historyBudgetApproved = Boolean(ack?.checked)
     if (ack) {
       ack.checked = false
       ack.disabled = true
       form.querySelector('[data-sx-source-submit]').disabled = true
     }
     try {
+      if (source.registryOnly) {
+        const encId = encodeURIComponent(id)
+        if (!disconnect && budget) {
+          await ctx.apiPost(`/core/sources/${encId}/history-consent`, {
+            decision: body.historyBudgetApproved ? 'approved' : 'declined',
+            ...(body.historyBudgetApproved ? {
+              maxLookbackDays: budget.maxLookbackDays ?? 14,
+              maxItems: budget.maxItems ?? 200,
+            } : {}),
+          })
+        }
+        await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
+          enabled: !disconnect,
+          ...(typeof body.trusted === 'boolean' ? { trusted: body.trusted } : {}),
+          ...(typeof body.localOnly === 'boolean' ? { localOnly: body.localOnly } : {}),
+        })
+        ctx.reloadSources()
+        if (modal.open) close()
+        await ctx.refresh()
+        return
+      }
       const response = await ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/${op}`, body)
       const { result } = response
       const next = sourceRow(response.source)
@@ -321,11 +561,26 @@ function sourceDialog(ctx, source, op, openModal) {
   })
   if (disconnect) {
     show(`<strong>${esc(account?.label || name)}</strong><div class="sx-action-warnings">${t('source_erase')}</div>`, 'source_confirm_erase')
-  } else if (acknowledge) {
-    show(`<div class="sx-action-warnings">
+  } else if (acknowledge || source.configFields?.length) {
+    const declFields = source.configFields?.length ? setupFields(esc, source, { step: 'configure', fields: source.configFields, oauthUrl: source.oauthUrl }) : ''
+    const budgetHtml = budget ? `<div class="panel-card" style="padding:10px">
+      <strong>${esc(t('source_history_budget_title'))}</strong>
+      <div class="text-xs muted">${esc(t('source_history_budget_desc', {
+        days: budget.maxLookbackDays ?? 14,
+        items: budget.maxItems ?? 200,
+        cost: budget.estimatedEventQuotaCost ?? 20,
+      }))}</div>
+    </div>` : ''
+    const policyHtml = source.declaredPolicy ? `<div class="stack-sm text-xs" style="padding:10px;border-radius:10px;background:var(--sm-surface-2,#F6EDE2)">
+      <label class="row"><input type="checkbox" data-sx-source-trusted ${source.trusted ? 'checked' : ''}> <strong>${esc(t('source_trust_toggle'))}</strong></label>
+      <label class="row"><input type="checkbox" data-sx-source-local ${source.localOnly ? 'checked' : ''}> <strong>${esc(t('source_local_only_toggle'))}</strong></label>
+    </div>` : ''
+    const ackHtml = acknowledge ? `<div class="sx-action-warnings">
       <strong>${source.risk}</strong><p>${esc(source.note)}</p>
-      <label><input type="checkbox" required autocomplete="off" data-sx-source-ack> ${t('source_ack')}</label>
-    </div>`, 'settings_install')
+      <label><input type="checkbox" required autocomplete="off" data-sx-source-ack> ${esc(t(budget ? 'source_history_budget_ack' : 'source_ack'))}</label>
+    </div>` : ''
+    if (declFields) step = 'configure'
+    show(`${declFields}${budgetHtml}${policyHtml}${ackHtml}`, 'settings_install')
   } else {
     show('', 'tree_retry')
     return submit()

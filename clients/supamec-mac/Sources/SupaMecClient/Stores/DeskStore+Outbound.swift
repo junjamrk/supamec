@@ -361,6 +361,15 @@ extension DeskStore {
     }
   }
 
+  public func setDriftWarning(_ warning: OutboundDriftWarning?, for episodeId: String) {
+    if let warning {
+      overlay.driftWarnings[episodeId] = warning
+    } else {
+      overlay.driftWarnings.removeValue(forKey: episodeId)
+    }
+    reproject()
+  }
+
   /// Surface 4: Explicit one-click replacement when user clicks `[一键换新口径]`.
   /// Never silently mutates the user's draft text without explicit action.
   public func applyDriftReplacement(for episodeId: String) {

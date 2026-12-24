@@ -53,7 +53,16 @@ function aboutYou(ctx, { you = {}, failed = {} }, { memory, action, failure }) {
   })).join('')
   // Core's outbound red lines (core/outbound/intent-policy.ts) are fixed code, not memory, so they render as one constant row.
   const rule = item({ badge: badge('badge-warn', t('brain_rule')), title: t('settings_rule_title'), meta: t('brain_rule_meta') })
+  const importBar = ctx.ui.data.connection?.mode === 'local' && ctx.ui.data.can?.memory
+    ? `<div class="between row-wrap mec-fold-card sx-note">
+        <span class="text-xs muted">${ctx.esc(t('brain_drop_pdf_hint'))}</span>
+        <span class="row-wrap" style="gap:8px">
+          ${action('brain_import_btn', () => openMemoryImportModal(ctx))}
+          ${action('brain_cascade_forget_btn', () => openCascadingForgetModal(ctx))}
+        </span>
+      </div>` : ''
   return `
+    ${importBar}
     <article class="mec-focus-card">
       <div class="between"><div class="row">${badge('badge-purple', t('brain_identity'))}<strong>${t('brain_who')}</strong></div>${identity}</div>
       <div class="text-sm leading">${text(you.identity) || t('brain_empty')}</div>
@@ -65,17 +74,36 @@ function aboutYou(ctx, { you = {}, failed = {} }, { memory, action, failure }) {
     ${told}${rule}`
 }
 
-function knowledge({ ws, group, item, badge, text, esc }, { knowledge = {} }) {
+function knowledge(ctx, { knowledge = {} }, { action }) {
+  const { ws, group, item, badge, text, esc } = ctx
   const sessions = new Set((ws?.sessions ?? []).map(s => s.id))
+  const brainSessionId = ws?.sessions?.find(s => s.kind === 'brain')?.id ?? 'brain'
+  const canDeleteDoc = ctx.ui.data?.connection?.mode === 'local'
   return KNOWLEDGE.map(([key, label, note]) => {
-    const rows = (knowledge[key] ?? []).map(row => item({
-      title: text(row.title),
-      badge: row.scope ? badge('badge-neutral', text(row.scope)) : '',
-      desc: text(row.desc),
-      meta: text(row.meta),
-      actions: sessions.has(row.sessionId)
-        ? `<button class="btn-link" data-sx-session="${esc(row.sessionId)}">${t('brain_open_session')}</button>` : '',
-    })).join('')
+    const rows = (knowledge[key] ?? []).map(row => {
+      const acts = []
+      if (key === 'people') {
+        acts.push(action('brain_person_page_btn', () => openPersonPageModal(ctx, row)))
+      }
+      if (row.pageId && canDeleteDoc) {
+        acts.push(action('docs_remove', async () => {
+          const isScopedSession = Boolean(row.sessionId && row.sessionId !== 'brain' && row.sessionId !== brainSessionId)
+          const qs = isScopedSession ? `?sessionId=${encodeURIComponent(row.sessionId)}` : ''
+          await ctx.apiWrite('DELETE', '/core/brain/documents/' + encodeURIComponent(row.pageId) + qs)
+          await ctx.refresh()
+        }))
+      }
+      if (sessions.has(row.sessionId)) {
+        acts.push(`<button class="btn-link" data-sx-session="${esc(row.sessionId)}">${t('brain_open_session')}</button>`)
+      }
+      return item({
+        title: text(row.title),
+        badge: row.scope ? badge('badge-neutral', text(row.scope)) : '',
+        desc: text(row.desc),
+        meta: text(row.meta),
+        actions: acts.join(''),
+      })
+    }).join('')
     return group(t(label), t(note)) + (rows || empty())
   }).join('')
 }
@@ -178,6 +206,205 @@ async function writeMemory(ctx, body) {
   if (result?.queued || result?.applied === false) ctx.openInfo(t('brain_title'), `<p>${t('brain_queued')}</p>`)
 }
 
+export async function deleteSingleOwnerMemory(ctx, id) {
+  return writeMemory(ctx, { action: 'delete', id })
+}
+
+export async function executeCascadingForget(ctx, { query, brains }) {
+  if (ctx.ws.brain?.failed?.memory) throw new Error(loadFailure('mec_chip_memory'))
+  if (ctx.ui.data?.can?.memory === false) throw new Error(t('brain_no_write'))
+  const trimmed = String(query ?? '').trim()
+  const validBrains = Array.isArray(brains) ? brains.filter(b => b === 'work' || b === 'private') : []
+  if (!trimmed || !validBrains.length) throw new Error(t('brain_stale'))
+  const res = await ctx.apiPost('/core/memory/forget', {
+    query: trimmed.slice(0, 500),
+    brains: validBrains,
+    reason: 'owner_cascading_forget',
+  })
+  await ctx.refresh()
+  return res
+}
+
+function openCascadingForgetModal(ctx) {
+  const { esc, openInfo, $ } = ctx
+  openInfo(t('brain_cascade_forget_title'), `
+    <form class="stack-sm" data-brain-cascade-form>
+      <div class="text-xs muted">${esc(t('brain_cascade_confirm'))}</div>
+      <label class="stack-sm text-xs"><strong>${esc(t('brain_cascade_query_label'))}</strong>
+        <input class="inline-input" name="query" maxlength="500" required>
+      </label>
+      <div class="row-wrap text-xs" style="gap:14px">
+        <label class="row"><input type="checkbox" name="work" checked> <span>${esc(t('brain_scope_work'))}</span></label>
+        <label class="row"><input type="checkbox" name="private"> <span>${esc(t('brain_scope_private'))}</span></label>
+      </div>
+      <div data-cascade-preview class="text-xs muted"></div>
+      <div role="alert" class="text-xs" style="color:#E04F33" data-cascade-error></div>
+      <div role="status" class="text-xs" style="color:#0F766E" data-cascade-status></div>
+      <div class="modal-foot">
+        <button type="button" class="btn-pill" data-cascade-preview-btn>${esc(t('brain_search'))}</button>
+        <button type="submit" class="btn-danger">${esc(t('brain_cascade_submit'))}</button>
+      </div>
+    </form>`)
+  const form = $('info-body')?.querySelector('[data-brain-cascade-form]')
+  if (!form) return
+  const previewEl = form.querySelector('[data-cascade-preview]')
+  const errEl = form.querySelector('[data-cascade-error]')
+  const statusEl = form.querySelector('[data-cascade-status]')
+  const previewBtn = form.querySelector('[data-cascade-preview-btn]')
+
+  if (previewBtn) {
+    previewBtn.onclick = async () => {
+      const q = form.elements.query.value.trim()
+      if (!q) return
+      previewBtn.disabled = true
+      errEl.textContent = ''
+      try {
+        const hits = await ctx.apiGet(`/core/memory/search?q=${encodeURIComponent(q)}`)
+        const secCount = Array.isArray(hits?.sections) ? hits.sections.length : 0
+        const clmCount = Array.isArray(hits?.claims) ? hits.claims.length : 0
+        previewEl.innerHTML = `<div class="panel-card" style="padding:8px">${esc(`${t('brain_search')}: ${clmCount} claims · ${secCount} sections`)}</div>`
+      } catch (err) {
+        errEl.textContent = err?.message || t('session_unsaved')
+      } finally {
+        if (previewBtn.isConnected) previewBtn.disabled = false
+      }
+    }
+  }
+
+  form.onsubmit = async ev => {
+    ev.preventDefault()
+    const query = form.elements.query.value.trim()
+    const brains = [
+      ...(form.elements.work.checked ? ['work'] : []),
+      ...(form.elements.private.checked ? ['private'] : []),
+    ]
+    errEl.textContent = ''
+    statusEl.textContent = ''
+    if (!query || !brains.length) {
+      errEl.textContent = t('brain_cascade_query_label')
+      return
+    }
+    const submitBtn = form.querySelector('button[type="submit"]')
+    submitBtn.disabled = true
+    try {
+      const res = await executeCascadingForget(ctx, { query, brains })
+      const claimsCount = Number.isFinite(res?.purgedClaims)
+        ? res.purgedClaims
+        : (Array.isArray(res?.deletedClaimIds) ? res.deletedClaimIds.length : 0)
+      const pagesCount = Number.isFinite(res?.purgedPages)
+        ? res.purgedPages
+        : (Array.isArray(res?.deletedPages) ? res.deletedPages.length : 0)
+      const docsCount = Number.isFinite(res?.purgedChunks)
+        ? res.purgedChunks
+        : Number(res?.deletedDocChunks ?? 0)
+      statusEl.textContent = t('brain_cascade_done', {
+        claims: claimsCount,
+        pages: pagesCount,
+        docs: docsCount,
+      })
+    } catch (err) {
+      errEl.textContent = err?.message || t('session_unsaved')
+    } finally {
+      if (submitBtn.isConnected) submitBtn.disabled = false
+    }
+  }
+}
+
+export function detectMemoryImportPayload(raw) {
+  if (raw.startsWith('{') || raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw)
+      const isChatGpt = Array.isArray(parsed) && parsed.some(x => x && typeof x === 'object' && ('mapping' in x || 'conversation_id' in x))
+      return { format: isChatGpt ? 'chatgpt' : 'claude', payload: parsed }
+    } catch {
+      // fall through to markdown
+    }
+  }
+  return { format: 'markdown', payload: raw }
+}
+
+function openMemoryImportModal(ctx) {
+  const { esc, openInfo, $ } = ctx
+  openInfo(t('brain_import_title'), `
+    <form class="stack-sm" data-brain-import-form>
+      <textarea class="composer-textarea" name="content" rows="7" required placeholder="${esc(t('brain_import_ph'))}"></textarea>
+      <div role="alert" class="text-xs" style="color:#E04F33" data-import-error></div>
+      <div role="status" class="text-xs muted" data-import-status></div>
+      <div class="modal-foot"><button type="submit" class="btn-ink">${esc(t('brain_import_submit'))}</button></div>
+    </form>`)
+  const form = $('info-body')?.querySelector('[data-brain-import-form]')
+  if (!form) return
+  form.onsubmit = async ev => {
+    ev.preventDefault()
+    const raw = form.elements.content.value.trim()
+    if (!raw) return
+    const btn = form.querySelector('button[type="submit"]')
+    const status = form.querySelector('[data-import-status]')
+    const errEl = form.querySelector('[data-import-error]')
+    errEl.textContent = ''
+    status.textContent = ''
+    btn.disabled = true
+    try {
+      const importReq = detectMemoryImportPayload(raw)
+      const res = await ctx.apiPost('/core/memory/import', { ...importReq, targetBrain: 'auto' })
+      status.textContent = t('brain_import_summary', {
+        pages: Number(res?.importedPages ?? 0),
+        claims: Number(res?.importedClaims ?? 0),
+        skipped: Number(res?.skippedDuplicates ?? 0),
+        quarantined: Number(res?.quarantinedL4 ?? 0),
+      })
+      await ctx.refresh()
+    } catch (err) {
+      errEl.textContent = err?.message || t('session_unsaved')
+    } finally {
+      if (btn.isConnected) btn.disabled = false
+    }
+  }
+}
+
+export function normalizePersonSlugTail(rawInput) {
+  const cleaned = String(rawInput ?? '').trim().replace(/^people\//iu, '').replace(/^person:/iu, '')
+  const ascii = cleaned.toLowerCase().replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '')
+  if (ascii) return ascii
+  return cleaned.toLowerCase().replace(/[\s./:@]+/gu, '-').replace(/^-+|-+$/gu, '')
+}
+
+export function buildPersonPageUrl(row) {
+  const titleStr = Array.isArray(row?.title) ? row.title[0] : String(row?.title ?? '')
+  const canonical = row?.slug ?? row?.pageSlug ?? (typeof row?.subjectId === 'string' ? row.subjectId : '')
+  const slugTail = normalizePersonSlugTail(canonical || titleStr) || 'unknown'
+  return '/core/memory/pages/work/people/' + encodeURIComponent(slugTail)
+}
+
+async function openPersonPageModal(ctx, row) {
+  const { esc, text, openInfo } = ctx
+  const titleStr = Array.isArray(row.title) ? row.title[0] : String(row.title ?? '')
+  let res = null
+  try {
+    res = await ctx.apiGet(buildPersonPageUrl(row))
+  } catch (err) {
+    if (err?.status && err.status !== 404) {
+      openInfo(`${t('brain_person_page_title')} · ${text(row.title)}`,
+        `<div role="alert" class="text-sm" style="color:#E04F33">${esc(err?.message || loadFailure('brain_people'))}</div>`)
+      return
+    }
+  }
+  const compiled = res?.page?.compiledTruth ?? res?.compiledTruth ?? res?.markdown ?? res?.content
+  if (typeof compiled === 'string' && compiled.trim()) {
+    openInfo(`${t('brain_person_page_title')} · ${text(row.title)}`,
+      `<pre class="sx-auto-text text-sm leading" style="white-space:pre-wrap">${esc(compiled)}</pre>`)
+    return
+  }
+  try {
+    const matches = await ctx.apiGet(`/core/memory/search?q=${encodeURIComponent(titleStr)}`)
+    openInfo(`${t('brain_person_page_title')} · ${text(row.title)}`,
+      `<div class="text-xs muted" style="margin-bottom:8px">${text(row.desc)} · ${text(row.meta)}</div>` + searchResults(ctx, matches))
+  } catch (err) {
+    openInfo(`${t('brain_person_page_title')} · ${text(row.title)}`,
+      `<div role="alert" class="text-sm" style="color:#E04F33">${esc(err?.message || loadFailure('brain_people'))}</div>`)
+  }
+}
+
 function editMemory(ctx, button, sentence) {
   const card = button.closest('.sx-item, .mec-focus-card')
   const existing = card.querySelector('textarea')
@@ -229,11 +456,7 @@ function controls(ctx) {
     if (ctx.ui.data?.can?.memory === false) return action(label, null, 'brain_no_write')
     if (!sentence) return action(label, null, 'brain_readonly')
     if (operation === 'edit') return action(label, button => editMemory(ctx, button, sentence))
-    return action(label, async () => {
-      if (window.confirm(`${t('brain_confirm_forget')}\n\n${sentence.text}`)) {
-        await writeMemory(ctx, { action: 'delete', id })
-      }
-    })
+    return action(label, () => deleteSingleOwnerMemory(ctx, id))
   }
   function bind(root) {
     root.querySelectorAll('[data-sx-brain-action]').forEach(button => {
@@ -324,7 +547,20 @@ export function brainPage(ctx) {
     t('brain_remember_chip'), name ? t('brain_question_chip', { name }) : t('brain_question'), t('brain_import'),
   ], t('brain_placeholder'))
   const buttons = controls(ctx)
-  const content = brain.failed?.[selected] ? buttons.failure(label) : render(ctx, brain, buttons)
+  const paused = Boolean(ctx.ui.data?.me?.profile?.pauseMemory)
+  const canPause = ctx.ui.data?.connection?.mode === 'local' && ctx.ui.data?.can?.memory !== false
+  const pauseBtnHtml = canPause
+    ? buttons.action(paused ? 'brain_resume_btn' : 'brain_pause_btn', async () => {
+        await ctx.apiPost('/core/memory/pause', { paused: !paused, reason: 'supamec_web' })
+        await ctx.refresh()
+      })
+    : ''
+  const pauseBanner = paused
+    ? `<div class="panel-warn" data-brain-paused-banner style="margin-bottom:10px">
+        <span>⏸ <strong>${ctx.esc(t('brain_pause_banner'))}</strong></span>
+        ${pauseBtnHtml}
+      </div>` : ''
+  const content = pauseBanner + (brain.failed?.[selected] ? buttons.failure(label) : render(ctx, brain, buttons))
   return {
     header: `
       <div class="row">
@@ -334,7 +570,7 @@ export function brainPage(ctx) {
           <div class="text-xs muted">${t('brain_subtitle')}</div>
         </div>
       </div>
-      <div class="row-wrap sx-head-right"><div class="pill-switch">${tabs}</div></div>`,
+      <div class="row-wrap sx-head-right">${!paused ? pauseBtnHtml : ''}<div class="pill-switch">${tabs}</div></div>`,
     body: frame(counters(ctx, brain), content, bar, inspector(ctx, brain)),
     bind: buttons.bind,
   }

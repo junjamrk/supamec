@@ -80,7 +80,7 @@ struct LedgerPage: Decodable {
   private var listRequest = UUID()
   private var detailRequest = UUID()
   private var opening: String?
-  let api: CoreClient
+  var api: CoreClient
   init(_ api: CoreClient) { self.api = api }
 
   func close() { focusDecision=nil; ruleDetail=nil; notice=nil; detailRequest = UUID(); opening = nil; detail = nil; actionError = nil; pending = nil; saving = false }
