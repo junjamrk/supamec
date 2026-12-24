@@ -21,6 +21,7 @@ import { getBrowserGuestSdkEsm, resolveSafeAppAsset } from '../../extensions/app
 import { isLoopbackAddress } from '../../mcp/server/http-handler.ts'
 import { OutboundError } from '../../outbound/intents.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../../security/http-csrf.ts'
+import { PublisherChangedError } from '../../extensions/app-publishers.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
 import { ObservationConflict } from '../../storage/observations.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
@@ -141,7 +142,9 @@ const permissionRequestBodySchema = z.object({
   reason: z.string().trim().min(1).max(512),
 }).strict()
 
-const moneyDomainsBodySchema = z.object({ domains: z.array(z.string().trim().min(1).max(253)).max(32) }).strict()
+// Domains where the app reaches an account that moves money, as marked by the owner.
+const moneyDomainsSchema = z.array(z.string().trim().toLowerCase().min(1).max(253)).max(32)
+const moneyDomainsBodySchema = z.object({ domains: moneyDomainsSchema }).strict()
 
 const permissionDecideBodySchema = z.object({
   grantId: z.string().min(1).max(128).optional(),
@@ -151,7 +154,8 @@ const permissionDecideBodySchema = z.object({
 
 const lifecycleBodySchema = z.object({
   action: z.enum(['wake', 'stop', 'restart', 'enable', 'disable', 'uninstall', 'reset_breaker']),
-  purgeStorage: z.boolean().optional(),
+  keepData: z.boolean().optional(),
+  moneyDomains: moneyDomainsSchema.optional(),
   approvedDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict()
 
@@ -180,6 +184,9 @@ const registryInstallBodySchema = z.object({
   bundleBase64: z.string().min(1).optional(),
   approvedDigest: z.string().regex(/^[a-f0-9]{64}$/u),
   trustedPublicKeyPem: z.string().trim().startsWith('-----BEGIN PUBLIC KEY-----').max(4096).optional(),
+  // Answers a `publisher_changed` refusal, naming the key the owner was shown.
+  acceptedPublisher: z.object({ publisherKeyId: z.string().regex(/^[a-f0-9]{64}$/u), keepData: z.boolean() }).strict().optional(),
+  moneyDomains: moneyDomainsSchema.optional(),
 }).strict()
 
 function openAppEventsSse(
@@ -515,10 +522,13 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       if (act === 'wake') respond(res, 200, await runtime.wakeAppProcess(appId, 'open_ui'))
       else if (act === 'stop') { await runtime.stopIdleAppProcess(appId); respond(res, 200, { ok: true, state: 'idle_stopped' }) }
       else if (act === 'restart') respond(res, 200, await runtime.processHost.restartAppProcess(appId))
-      else if (act === 'enable') respond(res, 200, { ok: true, app: await runtime.enableApp(appId, body.data.approvedDigest ? { approvedDigest: body.data.approvedDigest } : undefined) })
+      else if (act === 'enable') {
+        const app = await runtime.enableApp(appId, body.data.approvedDigest ? { approvedDigest: body.data.approvedDigest } : undefined)
+        respond(res, 200, { ok: true, app: body.data.moneyDomains ? runtime.setMoneyDomains(appId, body.data.moneyDomains) : app })
+      }
       else if (act === 'disable') respond(res, 200, { ok: true, app: await runtime.disableApp(appId) })
       else if (act === 'reset_breaker') respond(res, 200, runtime.resetCircuitBreaker(appId))
-      else if (act === 'uninstall') respond(res, 200, { ok: await runtime.uninstallApp(appId, body.data.purgeStorage === true) })
+      else if (act === 'uninstall') respond(res, 200, { ok: await runtime.uninstallApp(appId, body.data.keepData === true) })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       throw new ApiError(msg.includes('not found') || msg.includes('not installed') ? 404 : 409, msg)
@@ -604,25 +614,29 @@ async function handleRegistryRoutes(ctx: ApiRouteContext, runtime: DirectoryAppR
   if (req.method === 'POST' && path.length === 5 && path[4] === 'install') {
     const body = registryInstallBodySchema.safeParse(await readJson(req, 2 * 1024 * 1024))
     if (!body.success) throw new ApiError(400, 'Invalid registry install payload')
-    if (body.data.entryId) {
-      const install = await runtime.installFromRegistry({
-        registryId: body.data.registryId, entryId: body.data.entryId,
-        approvedDigest: body.data.approvedDigest, trustedPublicKeyPemOrPath: body.data.trustedPublicKeyPem,
-      })
-      respond(res, 201, { ok: true, install })
-      return true
+    const { registryId, entryId, sourceUrl, bundleBase64, trustedPublicKeyPem, approvedDigest, acceptedPublisher, moneyDomains } = body.data
+    const approval = { approvedDigest, trustedPublicKeyPemOrPath: trustedPublicKeyPem, acceptedPublisher, moneyDomains }
+    if (!entryId && sourceUrl) {
+      try { assertPublicHttps(new URL(sourceUrl)) } catch (err) { throw new ApiError(400, err instanceof Error ? err.message : 'Expected public HTTPS URL') }
     }
-    if (body.data.sourceUrl || body.data.bundleBase64) {
-      if (body.data.sourceUrl) {
-        try { assertPublicHttps(new URL(body.data.sourceUrl)) } catch (err) { throw new ApiError(400, err instanceof Error ? err.message : 'Expected public HTTPS URL') }
+    const source = bundleBase64 ? Buffer.from(bundleBase64, 'base64') : sourceUrl
+    try {
+      if (entryId) {
+        respond(res, 201, { ok: true, install: await runtime.installFromRegistry({ registryId, entryId, ...approval }) })
+        return true
       }
-      const source = body.data.bundleBase64 ? Buffer.from(body.data.bundleBase64, 'base64') : body.data.sourceUrl!
-      const { install } = await runtime.installFromBundle({
-        source, approvedDigest: body.data.approvedDigest,
-        trustedPublicKeyPemOrPath: body.data.trustedPublicKeyPem, allowLocalFile: false,
-      })
-      respond(res, 201, { ok: true, install })
-      return true
+      if (source) {
+        const { install } = await runtime.installFromBundle({ source, ...approval, allowLocalFile: false })
+        respond(res, 201, { ok: true, install })
+        return true
+      }
+    } catch (err) {
+      if (err instanceof PublisherChangedError) {
+        const { message, code, knownKeyId, publisherKeyId } = err
+        respond(res, 409, { error: message, code, knownKeyId, publisherKeyId })
+        return true
+      }
+      throw new ApiError(409, err instanceof Error ? err.message : String(err))
     }
     throw new ApiError(400, 'Specify entryId, public https:// sourceUrl, or bundleBase64')
   }

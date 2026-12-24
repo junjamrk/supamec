@@ -64,6 +64,15 @@ export async function until<T>(read: () => T | Promise<T>, what: string, ms = 20
 
 /** Signs a one-page app and installs it over the same routes the market uses. */
 export async function installApp(t: TestContext, core: InstalledCore, id: string, manifest: object, files: Record<string, string> = {}) {
+  const receipt = await tryInstallApp(t, core, id, manifest, files)
+  assert.equal(receipt.status, 201, JSON.stringify(receipt.body))
+}
+
+export const newSigningKey = () => generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+
+export async function tryInstallApp(
+  t: TestContext, core: InstalledCore, id: string, manifest: object, files: Record<string, string> = {}, key = newSigningKey(), approval: object = {},
+): Promise<Reply> {
   const dir = mkdtempSync(join(tmpdir(), 'signed-app-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const content: Record<string, string> = {
@@ -79,10 +88,8 @@ export async function installApp(t: TestContext, core: InstalledCore, id: string
     writeFileSync(join(dir, 'app', path), text)
   }
   const outputPath = join(dir, id + '.supamecpkg')
-  const key = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
   exportAppBundle({ appDir: join(dir, 'app'), privateKeyPemOrPath: key, outputPath })
   const bundleBase64 = readFileSync(outputPath).toString('base64')
   const { snapshotSha256 } = (await core.post('/api/apps/registry/inspect', { bundleBase64 })).body
-  const receipt = await core.post('/api/apps/registry/install', { bundleBase64, approvedDigest: snapshotSha256 })
-  assert.equal(receipt.status, 201, JSON.stringify(receipt.body))
+  return core.post('/api/apps/registry/install', { bundleBase64, approvedDigest: snapshotSha256, ...approval })
 }

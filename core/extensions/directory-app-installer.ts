@@ -12,6 +12,7 @@ import {
   type VerifiedAppBundle,
 } from './app-distribution.ts'
 import { lintAppForPublish, lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
+import { claimAppId, type AcceptedPublisherChange } from './app-publishers.ts'
 import type { AppRegistryService } from './app-registry.ts'
 import { diffGrant, requestSnapshotApproval } from './app-grants.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
@@ -98,6 +99,13 @@ export async function inspectSignedAppPackage(
   }
 }
 
+/** Adds the domains the owner marked as moving money while approving. */
+function withMoneyMarks(permissions: AppPermissionManifest, marked: readonly string[] = []): AppPermissionManifest {
+  const unknown = marked.find((domain) => !permissions.egressDomains.includes(domain))
+  if (unknown) throw new Error(`'${unknown}' is not a domain this app asks for`)
+  return { ...permissions, moneyDomains: [...(permissions.moneyDomains ?? []), ...marked] }
+}
+
 export async function installDirectoryAppFromBundle(
   deps: DirectoryAppInstallDeps,
   input: {
@@ -105,6 +113,8 @@ export async function installDirectoryAppFromBundle(
     readonly approvedDigest: string
     readonly trustedPublicKeyPemOrPath?: string
     readonly allowLocalFile?: boolean
+    readonly acceptedPublisher?: AcceptedPublisherChange
+    readonly moneyDomains?: readonly string[]
   },
 ): Promise<{ readonly install: InstalledDirectoryAppRecord; readonly verified: VerifiedAppBundle }> {
   const allowLocalFile = input.allowLocalFile ?? false
@@ -133,11 +143,12 @@ export async function installDirectoryAppFromBundle(
         extractedTmp,
         destDir,
         async (installedDir) => {
+          claimAppId(deps.storage, deps.owner, verified.manifest.id, verified.publisherKeyId, input.acceptedPublisher)
           await deps.registerInstalledUnlocked({
             owner: deps.owner,
             directoryPath: installedDir,
             manifest: manifestWithSig,
-            approvedPermissions: manifestWithSig.permissions,
+            approvedPermissions: withMoneyMarks(manifestWithSig.permissions, input.moneyDomains),
             allowSignedPackageUpdate: true,
             ownerApprovedSnapshot: true,
             expectedSnapshotSha256: verified.snapshotSha256,
@@ -161,6 +172,8 @@ export async function installDirectoryAppFromRegistry(
     readonly entryId: string
     readonly approvedDigest: string
     readonly trustedPublicKeyPemOrPath?: string
+    readonly acceptedPublisher?: AcceptedPublisherChange
+    readonly moneyDomains?: readonly string[]
   },
 ): Promise<InstalledDirectoryAppRecord> {
   const matches = deps.registry.browse({ registryId: input.registryId, kind: 'app' })
@@ -178,6 +191,8 @@ export async function installDirectoryAppFromRegistry(
       source: entry.packageUrl,
       approvedDigest: input.approvedDigest,
       trustedPublicKeyPemOrPath: input.trustedPublicKeyPemOrPath,
+      acceptedPublisher: input.acceptedPublisher,
+      moneyDomains: input.moneyDomains,
     })
     return install
   }
@@ -201,11 +216,12 @@ export async function installDirectoryAppFromRegistry(
         srcDir,
         destDir,
         async (installedDir) => {
+          claimAppId(deps.storage, deps.owner, entry.id, found.publisherKeyId, input.acceptedPublisher)
           await deps.registerInstalledUnlocked({
             owner: deps.owner,
             directoryPath: installedDir,
             manifest,
-            approvedPermissions: manifest.permissions,
+            approvedPermissions: withMoneyMarks(manifest.permissions, input.moneyDomains),
             allowSignedPackageUpdate: true,
             ownerApprovedSnapshot: true,
             expectedSnapshotSha256: validated.snapshotSha256,

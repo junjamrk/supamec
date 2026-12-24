@@ -36,7 +36,7 @@ import {
   unregisterMultiOwnerBuilderTools,
   type AppChiefInboxRecord,
 } from './app-chief-bridge.ts'
-import type { ExportAppBundleResult, VerifiedAppBundle } from './app-distribution.ts'
+import type { ExportAppBundleResult } from './app-distribution.ts'
 import { AppHotReloader, type AppHotReloadEvent } from './app-hot-reloader.ts'
 import {
   AppProcessHost,
@@ -45,6 +45,7 @@ import {
 } from './app-process-host.ts'
 import { inspectDiskSnapshotIntegrity } from './app-process-spawn.ts'
 import { summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
+import { forgetApp, publisherChange } from './app-publishers.ts'
 import { AppRegistryService } from './app-registry.ts'
 import {
   AppHostStorage,
@@ -610,9 +611,12 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   lintApp(appId: string): AppPublishLintDetails { return lintInstalledDirectoryApp(this.installDeps(), appId) }
   exportSignedApp(appId: string, privateKeyPemOrPath: string, outputPath?: string): ExportAppBundleResult { return exportInstalledDirectoryApp(this.installDeps(), appId, privateKeyPemOrPath, outputPath) }
-  inspectPackage(source: string | Buffer, trustedPublicKeyPemOrPath?: string, opts?: { allowLocalFile?: boolean }): Promise<InspectedAppBundleSummary> { return inspectSignedAppPackage(source, trustedPublicKeyPemOrPath, opts) }
-  installFromBundle(input: { readonly source: string | Buffer; readonly approvedDigest: string; readonly trustedPublicKeyPemOrPath?: string; readonly allowLocalFile?: boolean }): Promise<{ readonly install: InstalledDirectoryAppRecord; readonly verified: VerifiedAppBundle }> { return installDirectoryAppFromBundle(this.installDeps(), input) }
-  installFromRegistry(input: { readonly registryId?: string; readonly entryId: string; readonly approvedDigest: string; readonly trustedPublicKeyPemOrPath?: string }): Promise<InstalledDirectoryAppRecord> { return installDirectoryAppFromRegistry(this.installDeps(), input) }
+  async inspectPackage(source: string | Buffer, trustedPublicKeyPemOrPath?: string, opts?: { allowLocalFile?: boolean }): Promise<InspectedAppBundleSummary & { readonly publisherWarning: string | null }> {
+    const summary = await inspectSignedAppPackage(source, trustedPublicKeyPemOrPath, opts)
+    return { ...summary, publisherWarning: publisherChange(this.storage, this.owner, summary.id, summary.publisherKeyId)?.message ?? null }
+  }
+  installFromBundle(input: Parameters<typeof installDirectoryAppFromBundle>[1]) { return installDirectoryAppFromBundle(this.installDeps(), input) }
+  installFromRegistry(input: Parameters<typeof installDirectoryAppFromRegistry>[1]) { return installDirectoryAppFromRegistry(this.installDeps(), input) }
 
   async enableApp(appId: string, opts?: { readonly approvedDigest?: string }): Promise<InstalledDirectoryAppRecord> {
     const existing = this.storage.getInstall(this.owner, appId)
@@ -689,14 +693,15 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     return updated
   }
 
-  async uninstallApp(appId: string, purgeStorage = false): Promise<boolean> {
+  /** What the app stored goes with it unless the owner chose to keep it. The history of its actions stays. */
+  async uninstallApp(appId: string, keepData = false): Promise<boolean> {
     const existing = this.storage.getInstall(this.owner, appId)
     if (!existing) return false
     this.hotReloader.unwatchApp(appId)
     this.processHost.clearSourcePollSchedules(appId)
     await this.processHost.stopIdleAppProcess(appId)
     this.chiefBridge.unregisterAppTools(appId)
-    if (purgeStorage) this.storage.clearAppKv(this.owner, appId)
+    if (!keepData) forgetApp(this.storage, this.owner, appId)
     this.storage.deleteInstall(this.owner, appId)
     rmSync(join(this.pendingRootDir, appId), { recursive: true, force: true })
     if (existing.directoryPath.startsWith(this.installedRootDir + '/')) {

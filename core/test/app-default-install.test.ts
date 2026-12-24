@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { defaultInstall, installApp, until } from './default-install.ts'
+import { defaultInstall, installApp, newSigningKey, tryInstallApp, until } from './default-install.ts'
 
 const probeWorker = `
 // The publish check refuses a literal import of the file system; hostile code would hide it like this.
@@ -92,4 +92,41 @@ test('files that raise a limit or drop the asking wait for the owner, who approv
 
   writeFileSync(manifestPath, files(order(10))['app.json'])
   await until(async () => await limit() === '10', 'a lower limit to apply by itself')
+})
+
+test('an app id stays with its publisher, and stored data goes with the app unless the owner keeps it', async t => {
+  const core = await defaultInstall(t)
+  const mine = newSigningKey(), other = newSigningKey()
+  const install = (key: string, approval: object = {}, version = '1.0.0') => tryInstallApp(t, core, 'ledger', { version }, {}, key, approval)
+  const store = (body: object) => core.post('/api/apps/v2/ledger/storage', body)
+  const saved = async () => JSON.stringify((await store({ op: 'get', key: 'balance' })).body).includes('41')
+  const uninstall = (more: object = {}) => core.post('/api/apps/v2/ledger/lifecycle', { action: 'uninstall', ...more })
+
+  assert.equal((await install(mine)).status, 201)
+  await store({ op: 'set', key: 'balance', value: 41 })
+  assert.equal((await install(mine, {}, '1.1.0')).status, 201, 'the same publisher updates freely')
+  const refused = await install(other, {}, '9.0.0')
+  assert.deepEqual([refused.status, refused.body.code], [409, 'publisher_changed'])
+  assert.equal((await core.get('/api/apps/v2/ledger')).body.manifest.version, '1.1.0')
+  assert.equal(await saved(), true)
+
+  await uninstall({ keepData: true })
+  assert.equal((await install(other)).status, 409, 'kept data still belongs to the publisher whose app wrote it')
+  const { publisherKeyId } = refused.body
+  assert.equal((await install(other, { acceptedPublisher: { publisherKeyId, keepData: false } })).status, 201)
+  assert.equal(await saved(), false, 'the new publisher does not inherit it')
+
+  await store({ op: 'set', key: 'balance', value: 41 })
+  await uninstall()
+  assert.equal((await install(mine)).status, 201, 'nothing is left to protect')
+  assert.equal(await saved(), false)
+
+  const made = await core.post('/api/apps/v2/create', {
+    id: 'own', name: 'Own', prompt: 'mine', files: {
+      'app.json': JSON.stringify({ protocol: 'supamec.app.v2', id: 'own', name: 'Own', version: '1.0.0', author: 'Owner', description: 'Mine.', tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html' }] }),
+      'ui/index.html': '<!doctype html><html><head></head><body>own</body></html>',
+    },
+  })
+  assert.ok(made.status < 300, JSON.stringify(made.body))
+  assert.equal((await tryInstallApp(t, core, 'own', {})).status, 409, 'a package never replaces an app the owner made')
 })
