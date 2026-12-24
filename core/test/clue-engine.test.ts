@@ -73,13 +73,14 @@ describe('hard anchors', () => {
       new Set(['thread:ref:github/github.com/message/acme%2Fapp%2342%2Fopened', 'sha:abcdef1']))
   })
 
-  it('unions all hard anchors in multi-anchor messages while retiring clue-level blocks/follows', () => {
+  it('separates blockers and predecessors from identity anchors', () => {
     const sentence = 'Working on OPS-1, blocked by OPS-2; follow-up to acme/app#9'
     const guessed = episodeAnchors([{ text: sentence }])
-    assert.deepEqual(new Set(guessed.identity), new Set(['ticket:OPS-1', 'ticket:OPS-2', 'gh:acme/app#9']))
-    assert.deepEqual(guessed.blocks, [])
-    assert.deepEqual(guessed.follows, [])
-    assert.deepEqual(guessed.threads, [])
+    assert.deepEqual(guessed, { identity: [], blocks: [], follows: [], threads: [] })
+    const r = { identity: anchorsFromRefs(['OPS-1']), blocks: anchorsFromRefs(['OPS-2']), follows: anchorsFromRefs(['acme/app#9']) }
+    assert.deepEqual(r.identity, ['ticket:OPS-1'])
+    assert.deepEqual(r.blocks, ['ticket:OPS-2'])
+    assert.deepEqual(r.follows, ['gh:acme/app#9'])
   })
 })
 
@@ -108,7 +109,10 @@ describe('clue linker', () => {
     situation(d, 'sitB', 2_000)
     linker.commitEpisode(episode('b', 'acme/app#7 review', 's2', 2_000), 'sitB', [])
     const body = 'acme/app#7 implements OPS-1'
-    const bridge = episode('c', body, 's3', 3_000)
+    assert.equal(linker.resolve(episode('c', body, 's3', 3_000)), null)
+    const bridge = episode('c', body, 's3', 3_000, {
+      anchors: { identity: anchorsFromRefs(['acme/app#7', 'OPS-1']), blocks: [], follows: [], threads: [] },
+    })
     const found = linker.resolve(bridge)!
     assert.equal(found.situationId, 'sitA')
     assert.deepEqual(found.merge, ['sitB'])
@@ -153,12 +157,20 @@ describe('clue linker', () => {
 })
 
 describe('clue evaluation harness', () => {
-  it('is perfectly precise on disjoint clues in a synthetic world and loses recall when anchors are ablated', () => {
+  it('is perfectly precise on a synthetic world and loses recall when anchors are ablated', () => {
     const world = syntheticWorld(3, 20)
-    const disjoint = world.messages.filter(m => !m.text.includes('; blocked by '))
-    const full = bcubed(disjoint, linkMessages(disjoint).clusterOf)
-    const ablated = bcubed(disjoint, linkMessages(disjoint, { drop: new Set(['gh', 'sha', 'ticket', 'url', 'thread']) }).clusterOf)
+    const full = bcubed(world.messages, linkMessages(world.messages).clusterOf)
+    const ablated = bcubed(world.messages, linkMessages(world.messages, { drop: new Set(['gh', 'sha', 'ticket', 'url', 'thread']) }).clusterOf)
     assert.equal(full.precision, 1)
     assert.ok(full.recall > ablated.recall)
+  })
+
+  it('keeps separate clues separate when a weekly report names all of them', () => {
+    const at = (id: string, text: string, ts: number) => ({ id, stream: id, ts, text, author: 'u', isSelf: false, gold: id })
+    const { clusterOf } = linkMessages([
+      at('a', 'OPS-1 rollout', 1), at('b', 'acme/app#7 review', 2), at('c', 'OPS-9 budget', 3),
+      at('weekly', 'This week: OPS-1 done, acme/app#7 in review, OPS-9 blocked by OPS-1', 4),
+    ])
+    assert.equal(new Set(['a', 'b', 'c', 'weekly'].map(clusterOf)).size, 4)
   })
 })

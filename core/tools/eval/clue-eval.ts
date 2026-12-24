@@ -262,13 +262,9 @@ export interface RelationBenchResult {
   total: number
   passed: number
   byKind: Record<RelationKindEval, { total: number; passed: number }>
-  multiAnchorBridged: boolean
 }
 
-/**
- * Evaluates a supplied relation rubric classifier against `RELATION_BENCH_CASES`
- * and verifies C2 multi-anchor bridging (`Fixed PROJ-123 in acme/web#456`).
- */
+/** Scores a relation classifier against `RELATION_BENCH_CASES`. */
 export async function evaluateRelationBench(
   classify: (testCase: RelationBenchCase) => Promise<RelationKindEval> | RelationKindEval,
 ): Promise<RelationBenchResult> {
@@ -287,15 +283,7 @@ export async function evaluateRelationBench(
       byKind[tc.expected].passed += 1
     }
   }
-  const bridgeCheck = linkMessages([
-    { id: 'b1', stream: 'jira', ts: 1000, text: 'Tracking PROJ-123 rollout', author: 'u1', isSelf: false, gold: 'g1' },
-    { id: 'b2', stream: 'github', ts: 2000, text: 'Opened acme/web#456', author: 'u2', isSelf: false, gold: 'g1' },
-    { id: 'b3', stream: 'slack', ts: 3000, text: 'Fixed PROJ-123 in acme/web#456', author: 'u1', isSelf: true, gold: 'g1' },
-  ])
-  const multiAnchorBridged =
-    bridgeCheck.clusterOf('b1') === bridgeCheck.clusterOf('b2') &&
-    bridgeCheck.clusterOf('b2') === bridgeCheck.clusterOf('b3')
-  return { total: RELATION_BENCH_CASES.length, passed, byKind, multiAnchorBridged }
+  return { total: RELATION_BENCH_CASES.length, passed, byKind }
 }
 
 function runEvaluation() {
@@ -320,19 +308,10 @@ function runEvaluation() {
       const run = linkMessages(world.messages, { drop: new Set([kind]) })
       return [kind, Number((score.f1 - bcubed(world.messages, run.clusterOf).f1).toFixed(4))]
     }))
-    const bridgeRun = linkMessages([
-      { id: 'b1', stream: 'jira', ts: 1000, text: 'Tracking PROJ-123 rollout', author: 'u1', isSelf: false, gold: 'g1' },
-      { id: 'b2', stream: 'github', ts: 2000, text: 'Opened acme/web#456', author: 'u2', isSelf: false, gold: 'g1' },
-      { id: 'b3', stream: 'slack', ts: 3000, text: 'Fixed PROJ-123 in acme/web#456', author: 'u1', isSelf: true, gold: 'g1' },
-    ])
-    const multiAnchorBridged =
-      bridgeRun.clusterOf('b1') === bridgeRun.clusterOf('b2') &&
-      bridgeRun.clusterOf('b2') === bridgeRun.clusterOf('b3')
     console.log(JSON.stringify({
       messages: world.messages.length,
       ...score,
       relationPrecision,
-      multiAnchorBridged,
       relationBench: {
         evaluated: false,
         totalCases: RELATION_BENCH_CASES.length,

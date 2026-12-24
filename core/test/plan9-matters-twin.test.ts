@@ -15,7 +15,6 @@ import { MatterCycleError, UnifiedMatterLedger } from '../personal/matters.ts'
 import { buildDeskView, PersonalLedger } from '../personal/ledger.ts'
 import { Capabilities } from '../capabilities.ts'
 import { CardRouter } from '../derive/card-router.ts'
-import { ClueLinker, episodeAnchors } from '../perception/clues/linker.ts'
 import { acknowledgeScheduleChange, markChanges } from '../perception/clues/task-schedule.ts'
 import { projectCanvas, taskCanvas } from '../perception/clues/task-canvas.ts'
 import { ClueIndex } from '../perception/clues/clue-index.ts'
@@ -222,31 +221,13 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     assert.equal(outcomes.length, 0, 'Matter resolved during async check-in must NOT emit candidate or notification')
   })
 
-  it('C2–C8: Multi-anchor union, cycles, unified holds/prune, fresh canvas version & schedule reversion', async t => {
+  it('C2–C8: Cross-app nomination, cycles, unified holds/prune, fresh canvas version & schedule reversion', async t => {
     const store = openStore(t)
     const db = store.rawDb
     const now = Date.parse('2026-12-24T05:00:00.000Z')
     const ledger = new UnifiedMatterLedger(db, { nowMs: () => now })
 
-    // 1. Multi-anchor union + non-chat FTS5 references (excluding responsibility_loops!)
-    const anchors = episodeAnchors([{ text: 'Fixed PROJ-123 in acme/web#456' }])
-    assert.ok(anchors.identity.includes('ticket:PROJ-123') && anchors.identity.includes('gh:acme/web#456'))
-    const linker = new ClueLinker(db)
-    db.prepare(`INSERT INTO situations(situation_id,owner,title,lifecycle,first_seen_at,last_activity_at,context_revision) VALUES (?,?,?,?,?,?,1)`).run('sit_t', OWNER, 'T', 'active', now - 2000, now - 2000)
-    db.prepare(`INSERT INTO situations(situation_id,owner,title,lifecycle,first_seen_at,last_activity_at,context_revision) VALUES (?,?,?,?,?,?,1)`).run('sit_p', OWNER, 'P', 'active', now - 1000, now - 1000)
-    linker.index.record(OWNER, 'sit:sit_t', ['ticket:PROJ-123'], 's-a', now - 2000)
-    linker.index.record(OWNER, 'sit:sit_p', ['gh:acme/web#456'], 's-b', now - 1000)
-    const ep = {
-      episodeId: 'ep1', owner: OWNER, situationId: null, sourceKind: 'im_subthread' as const,
-      streamId: 's-c', audienceScope: 'group:s-c' as const, sensitivity: 'normal' as const,
-      startTs: now, endTs: now, participantIds: ['u1'], eventRefs: ['ev1'], ackActors: [],
-      cleanDigest: 'Fixed PROJ-123 in acme/web#456', disentangleMode: 'hard_anchor' as const, anchors,
-    }
-    const res = linker.resolve(ep)
-    assert.equal(res?.situationId, 'sit_t')
-    linker.commitEpisode(ep, res!.situationId, res!.merge)
-    assert.equal(linker.index.find(OWNER, 'sit_p'), 'sit_t')
-
+    // 1. Non-chat FTS5 references (excluding responsibility_loops!)
     const emailMatter = ledger.upsertMatter({
       owner: OWNER, title: '蓝桥科技采购合同盖章', primarySessionId: 'mail:lanqiao', sourceIds: ['gmail'], nowMs: now - 500,
     })

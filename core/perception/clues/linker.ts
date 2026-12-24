@@ -27,9 +27,9 @@ function thread(ref: string, source: Pick<AnchorSource, 'accountId' | 'streamId'
 }
 
 /**
- * Plan-to-Nine C2: Extract and union ALL hard anchors in a message (fixing the legacy
- * `&& others.length === 0` drop bug) so messages like "Fixed PROJ-123 in acme/web#456"
- * bridge both ticket and PR into one Clue!
+ * Several identifiers in one message may name different things ("OPS-1 blocked by OPS-2", a weekly
+ * report), so prose links by identifier only when it names exactly one. A message naming several links
+ * through its thread, reply or source card; otherwise `references()` offers each to the agent.
  */
 export function episodeAnchors(messages: readonly AnchorSource[]): EpisodeAnchors {
   const identity = new Set<Anchor>()
@@ -37,8 +37,9 @@ export function episodeAnchors(messages: readonly AnchorSource[]): EpisodeAnchor
   for (const message of messages) {
     const card = message.cardMeta?.entityKey
     if (card) identity.add(`thread:entity:${card}`)
-    for (const anchor of extractAnchors(message.text)) {
-      identity.add(anchor)
+    else {
+      const [anchor, ...others] = extractAnchors(message.text)
+      if (anchor && others.length === 0) identity.add(anchor)
     }
     for (const ref of [message.threadRootId, message.replyToEventId, message.forwardedFromEventId]) {
       if (ref) threads.add(thread(ref, message))
