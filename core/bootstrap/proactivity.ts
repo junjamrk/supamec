@@ -1,6 +1,7 @@
 import { wireAmbientReading } from './ambient-reading.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { isScopedPage } from '../knowledge/scope.ts'
+import { announceCard } from './card-announcements.ts'
 import { notifyReadOnlyRequest } from './session-alerts.ts'
 import { stageReadingDraft } from '../reading/draft.ts'
 import { handleInbound } from '../sessions/inbound.ts'
@@ -29,7 +30,7 @@ import {
   READ_ONLY_PRE_RESEARCH_TOOLS,
   type DeferredAgencyLevel,
 } from '../proactivity/deferred-agency.ts'
-import { DeferredAgencyCoordinator, evaluateProactiveTrigger, isDeepCodingApp, isWithinQuietHours, type ProactivityPolicy } from '../proactivity/engine.ts'
+import { DeferredAgencyCoordinator, isDeepCodingApp, isWithinQuietHours, judgeProactiveTrigger, type ProactivityPolicy } from '../proactivity/engine.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { chatAudienceScope } from '../proactivity/perception-bridge-helpers.ts'
@@ -485,7 +486,8 @@ export function wireProactivitySubsystems(params: {
         // Manual-only streams preserve the suggested reply in DeferredAgencyCard instead of throwing
       }
     }
-    const decision = evaluateProactiveTrigger(store, {
+    const decision = await judgeProactiveTrigger(store, {
+      evidence: res.reason ?? '',
       owner: ownerForKnowledge,
       trigger: 'event',
       tier: 'L1',
@@ -494,7 +496,7 @@ export function wireProactivitySubsystems(params: {
       title: res.reason || 'Ambient room engagement',
       nowMs: atMs,
     }, resolveProactivityPolicy())
-    if (decision.action === 'notify_now') {
+    if (decision.action !== 'silent') {
       refs.api?.inboxEvents.changed(ownerForKnowledge)
     }
     refs.api?.publishCustom('ambient.engaged', {
@@ -518,7 +520,8 @@ export function wireProactivitySubsystems(params: {
       changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
       waiting: config?.proactivity?.alertDelivery ? id => {
         if (service.managesInbound(source, member, connector)) {
-          notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
+          void notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
+            .catch(err => config?.onError?.(err))
         }
       } : undefined,
       verify: async () => {
@@ -633,37 +636,14 @@ export function wireProactivitySubsystems(params: {
     const cardOutcome = frame.cardOutcome
     if (config && cardOutcome?.candidates.length) {
       for (const cand of cardOutcome.candidates) {
-        const triggerRef = cand.anchor ?? cand.id
-        const decision = evaluateProactiveTrigger(store, {
-          owner: config.owner,
-          trigger: 'event',
-          tier: cand.tier,
-          groupKey: cand.entityKey ?? cand.stream,
-          ref: triggerRef,
-          title: cand.title,
-          isP0: cand.urgency === 'immediate',
-          nowMs: at,
-        }, resolveProactivityPolicy())
-        if (decision.action === 'notify_now') {
-          notifyInboxOnce(config.owner)
-        }
-        if (decision.action !== 'silent' && decision.action !== 'blocked_auto_send') {
-          const deferredKey = `${cand.stream}\0${triggerRef}`
-          if (!turnDispatchedDeferredKeys.has(deferredKey)) {
+        announceCard(store, config, cand, at, resolveProactivityPolicy(), {
+          refresh: () => notifyInboxOnce(config.owner),
+          research(sourceRef) {
+            const deferredKey = `${cand.stream}\0${sourceRef}`
+            if (turnDispatchedDeferredKeys.has(deferredKey)) return
             turnDispatchedDeferredKeys.add(deferredKey)
-            maybeRunDeferredAgency({
-              stream: cand.stream,
-              title: cand.title,
-              sourceRef: triggerRef,
-              atMs: at,
-            })
-          }
-        }
-        config.onProactiveDecision?.(decision, {
-          kind: 'candidate',
-          ref: triggerRef,
-          title: cand.title,
-          tier: cand.tier,
+            maybeRunDeferredAgency({ stream: cand.stream, title: cand.title, sourceRef, atMs: at })
+          },
         })
       }
     }

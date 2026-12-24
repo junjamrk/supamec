@@ -175,7 +175,7 @@ it('offers to track a sent message that waits for an answer, with the due time i
     const intent = gate.createDraft({ owner: 'owner', initiatedBy: 'owner', project: 'demo', sourceRef: 'src/' + text, target: dm, targetKind: 'dm',
       op: { kind: 'send', text }, knowledgeRevisions: [], audience: [ref('participant', 'zhang')], grantVersion: 'g1', provenance: [] })
     await daemon.hookBus()!.emit('afterOutboundSend', { owner: 'owner', idempotencyKey: intent.idempotencyKey, target: dm, chatReply: true,
-      state: 'confirmed', nowMs: Date.now() } as never)
+      channel: 'manual', state: 'confirmed' })
   }
   const offers = () => events.filter(e => e.type === 'outbound.followup_detected').map(e => e.data)
   await sent('好的，辛苦了')

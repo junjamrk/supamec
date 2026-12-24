@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { it } from 'node:test'
 import type { Change, Ref } from '../domain.ts'
 import { notifyReadOnlyRequest } from '../bootstrap/session-alerts.ts'
+import { AgentJudge } from '../reading/agent-judge.ts'
+import { decodeChat } from '../reading/codecs.ts'
+import type { DecisionRequest } from '../reading/decision.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { nextBriefingAt, seedAutomations } from '../proactivity/automation-catalog.ts'
 import { RoutineScheduler } from '../proactivity/routines.ts'
@@ -57,6 +60,27 @@ it('interrupts once when an ordinary contact is blocked on the owner, and leaves
   const calm = chat(t, 'normal')
   await calm.alert()
   assert.deepEqual(calm.alerts, [])
+})
+
+it('asks the agent when the facts leave it open, and interrupts only on a quoted yes', async t => {
+  const ask = async (worse: boolean, quote: string) => {
+    const lab = chat(t, 'normal')
+    const seen: DecisionRequest[] = []
+    lab.store.context.services.judge = new AgentJudge({ fallback: () => undefined, models: () => ({
+      describe: () => ({ available: true }),
+      async decide(request: DecisionRequest) {
+        seen.push(request)
+        return { status: 'answered', judge: 'agent', call: 'c', usage: {}, answers: decodeChat(request, { items: [{ id: 'item',
+          answers: { worse }, quotes: { worse: [{ from: 'item', quote }] } }] }) }
+      },
+    }) as never })
+    await lab.alert()
+    assert.equal(JSON.parse(seen[0]!.items[0]!.evidence).nextBriefing, '2026-12-10T09:00:00.000Z')
+    return lab.alerts.length
+  }
+  assert.equal(await ask(true, '等你给个口令才能继续'), 1)
+  assert.equal(await ask(true, '她说很急'), 0, 'the message does not say that')
+  assert.equal(await ask(false, ''), 0)
 })
 
 it('stays quiet for a muted conversation even when someone is blocked', async t => {

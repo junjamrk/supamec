@@ -119,3 +119,19 @@ export function replyTracking(id: string, text: string, now: Date, timeZone: str
     items: [{ id, evidence: JSON.stringify({ text, now: now.toISOString(), timeZone }) }],
   }
 }
+
+export const waitQuestions = {
+  worse: binary(
+    'Waiting makes things worse for the owner: a chance or a deadline passes before then, someone cannot go on without them, or damage grows meanwhile.',
+    'Nothing is lost if the owner reads it at the next briefing, or you are not certain.',
+    { quoteFor: ['true'], unquoted: 'false' },
+  ),
+} satisfies Record<string, Question>
+
+/** Is waiting until the next briefing worse than interrupting now? Asked only when dates and blocked people do not settle it. */
+export function waitOrInterrupt(id: string, text: string, now: number, briefingAt: number, ownerRules: readonly string[] = []): DecisionRequest {
+  return {
+    purpose: 'interrupt_or_wait', rubricVersion: 'interrupt-1', questions: waitQuestions, ...(ownerRules.length && { ownerRules }),
+    items: [{ id, evidence: JSON.stringify({ text, now: new Date(now).toISOString(), nextBriefing: new Date(briefingAt).toISOString() }) }],
+  }
+}

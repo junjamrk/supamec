@@ -13,6 +13,8 @@ import type { Obligation } from '../domain.ts'
 import type { UnifiedPolicyGate, ScopeKey } from '../policy/gate.ts'
 import type { Migration } from '../storage/migrations/runner.ts'
 import type { Store } from '../storage/store.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
+import { waitOrInterrupt } from '../reading/rubric.ts'
 import type { FunnelTier } from '../storage/funnel.ts'
 import {
   AttentionEngine,
@@ -257,6 +259,28 @@ function resolveAttentionEngine(
     urgentCategories: () => store.context?.packRegistry.allUrgentCategories() ?? [],
     timeZone: policy.timeZone ?? DEFAULT_TIME_ZONE,
   })
+}
+
+type JudgedInput = ProactiveCandidateInput & { evidence: string }
+
+/** True when dates and blocked people do not settle whether waiting is worse, so the owner's agent has to weigh it. */
+export function waitIsOpen(store: Store, input: JudgedInput, policy: ProactivityPolicy = {}): boolean {
+  if ((input.disposition ?? tierToDisposition(input.tier ?? 'L2')) !== 'interrupt' || input.isBot || !input.evidence.trim()) return false
+  return resolveAttentionEngine(store.rawDb, policy, store)?.assessWait(input, input.nowMs).basis === 'undecided'
+}
+
+/** The interrupt rule in full: facts first, then the agent. Without an answer the item waits for the briefing. */
+export async function judgeProactiveTrigger(store: Store, input: JudgedInput, policy: ProactivityPolicy = {}): Promise<ProactiveDecision> {
+  const { evidence, ...candidate } = input
+  const attention = resolveAttentionEngine(store.rawDb, policy, store)
+  if (attention && waitIsOpen(store, input, policy)) {
+    const briefingAt = input.nowMs + attention.hoursToNextBriefing(input.owner, input.nowMs) * 3_600_000
+    const rules = new OwnerRulesStore(store.rawDb).listRules(input.owner).filter(rule => rule.scope === 'global').map(rule => rule.text)
+    const answer = await store.context.services.judge?.one(
+      waitOrInterrupt('item', evidence.slice(0, 2_000), input.nowMs, briefingAt, rules), 'worse', { session: input.groupKey })
+    if (answer?.type === 'boolean') candidate.judgedWorse = answer.value
+  }
+  return evaluateProactiveTrigger(store, candidate, policy)
 }
 
 /**

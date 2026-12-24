@@ -584,6 +584,8 @@ export function createEngine(options: EngineOptions) {
                   groupKey: item.watchId,
                   ref: item.id,
                   title: item.reason,
+                  // The owner asked to be told when this watch fires.
+                  judgedWorse: true,
                   nowMs: atMs,
                 }, proactivity.resolveProactivityPolicy())
                 if (decision.action === 'notify_now') notifyLive = true
