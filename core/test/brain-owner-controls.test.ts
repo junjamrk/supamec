@@ -46,3 +46,32 @@ describe('pausing memory', () => {
     assert.match(JSON.stringify((await turn(core, 'And now?', page)).results), /Doubao/u)
   })
 })
+
+describe('forgetting something', () => {
+  it('takes it out of the page, the notes and the next turn at once, and keeps the rest', async (t) => {
+    const core = await bootAcpDaemon(t)
+    const remember = async (value: string) => (await send(core, 'POST', '/api/memory', {
+      section: 'memory', project: 'global', key: `mac.${crypto.randomUUID()}`, value, reason: 'owner_mac',
+    })).record.id as string
+    const id = await remember('周四下午不排上线')
+    await remember('周报每周一早上发')
+    const page = call('memory_read', { brain: 'work', slug: 'system/about-you' })
+    const before = await turn(core, '我定过什么规矩？', page,
+      call('manage_memory', { action: 'write', section: 'memory', key: '上线', value: '主人说周四下午不排上线' }))
+    assert.match(before.given, /周四下午不排上线/u)
+    assert.match(JSON.stringify(before.results[0]), /周四下午不排上线/u)
+    // A page an upkeep run wrote may repeat the fact in its own words around it.
+    await send(core, 'PUT', '/api/memory/pages/work/projects/release', {
+      title: '发布', compiledTruth: '- 发布由周启明负责\n- 约定：周四下午不排上线', trust_tag: 'agent_dreamed',
+    })
+
+    await send(core, 'POST', `/api/memory/${id}/undo`, {})
+    const after = await turn(core, '我说过哪天不排上线吗？', page, call('memory_search', { query: '周四下午不排上线' }),
+      call('memory_read', { brain: 'work', slug: 'projects/release' }), call('memory_grep', { pattern: '周四下午不排' }))
+    assert.doesNotMatch(after.given, /周四下午不排上线/u)
+    const found = after.results.map(entry => JSON.stringify(entry.result))
+    for (const text of found) assert.doesNotMatch(text.replaceAll('"query":"周四下午不排上线"', ''), /周四下午不排上线/u)
+    assert.match(found[0]!, /周报每周一早上发/u)
+    assert.match(found[2]!, /周启明/u)
+  })
+})

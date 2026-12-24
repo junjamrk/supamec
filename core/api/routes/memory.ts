@@ -258,6 +258,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       const resWrite = deps.memoryRouter
         ? deps.memoryRouter.writeCompatMemory(writeInput)
         : deps.store.ownerMemory.writeMemory(writeInput)
+      await deps.memoryRouter?.pages.settled()
       // The router and the perception graph share ClaimsStore. Registering the same observation
       // twice would reinforce it twice and would turn a fact into a second, unrelated decision.
       if (!profile && !deps.memoryRouter) {
@@ -362,6 +363,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
             atIso: now.toISOString(),
           })
           if (!retracted) { respond(res, 404, { error: 'Claim not found' }); return true }
+          await deps.memoryRouter?.pages.publish(owner)
           reply(res, reconcileMemoryClaim, { claim: toWireClaim(retracted) })
           return true
         }
@@ -631,6 +633,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       }
       if (!updated) { respond(res, 404, { error: 'Claim not found' }); return true }
       deps.memoryRouter.markGraphDirty(updated.brain)
+      await deps.memoryRouter.pages.publish(owner)
       respond(res, 200, { claim: updated })
       return true
     }
@@ -664,6 +667,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
           ...parsed.data,
           nowMs,
         })
+        await deps.memoryRouter.pages.publish(owner)
         respond(res, 200, forgot)
       } catch (err) {
         if (err instanceof Error && /Cross-owner/iu.test(err.message)) {
@@ -761,6 +765,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         ? deps.memoryRouter.undoCompatMemory(owner, path[3], nowMs)
         : deps.store.ownerMemory.undoMemory(owner, path[3], nowMs)
       if (!record) { respond(res, 404, { error: 'Memory record not found' }); return true }
+      await deps.memoryRouter?.pages.settled()
       reply(res, undoMemory, { record })
       return true
     }

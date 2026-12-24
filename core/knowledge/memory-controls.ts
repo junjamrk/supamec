@@ -10,6 +10,7 @@ import { isContentOrSlugTombstoned } from './claims-store/mutations.ts'
 import { escapeSqlLike, isMemoryPausedInDb } from './claims-store/read.ts'
 import { normalizePageSlug, persistBrainBootFingerprint } from './dual-brain-pages.ts'
 import type { DualBrainKB } from './dual-brain.ts'
+import { redactPages } from './forget-pages.ts'
 import { containsSecret } from './ingest/document.ts'
 import { assertContainedPath, detectL4OrSecretLeak } from './memfs-guards.ts'
 import {
@@ -19,7 +20,7 @@ import {
 } from './memory-import.ts'
 import { isForeignOwnerProtectedSlug, scopeKey } from './scope.ts'
 import { listDocuments, removeDocument } from './scoped-documents.ts'
-import type { BrainKind, SensitivityLevel, TrustTag } from './trust.ts'
+import type { BrainKind } from './trust.ts'
 
 export { importExternalMemories, type ExternalMemoryImportInput, type ExternalMemoryImportResult }
 
@@ -381,70 +382,9 @@ export async function executeCascadingForget(params: {
         purgedSlugsByBrain.get(brain)?.add(normalizedSlugInput)
       }
     } else if (hasCascadeTerm && hasTable(adapterDb, 'kb_docs')) {
-      const docs = adapterDb.prepare(`
-        SELECT slug, title, compiled_truth, trust_tag, sensitivity, source_ref
-        FROM kb_docs
-        WHERE NOT (slug GLOB 'documents/*' OR slug GLOB 'scoped/*')
-      `).all() as Array<{ slug: string; title: string; compiled_truth: string; trust_tag: string; sensitivity: string; source_ref: string }>
-      for (const doc of docs) {
-        const fullPage = dualBrain.readPage(brain, doc.slug, 'owner')
-        const truthText = fullPage?.compiledTruth ?? doc.compiled_truth ?? ''
-        const timelineText = fullPage?.timeline ?? ''
-        const fmObj = fullPage?.frontmatter ?? {}
-        const slugMatch = doc.slug.toLowerCase().includes(queryLower) || doc.title.toLowerCase().includes(queryLower)
-        const truthMatch = truthText.toLowerCase().includes(queryLower)
-        const timelineMatch = timelineText.toLowerCase().includes(queryLower)
-        const fmMatch = JSON.stringify(fmObj).toLowerCase().includes(queryLower)
-        if (!slugMatch && !truthMatch && !timelineMatch && !fmMatch) continue
-        if (slugMatch) {
-          const deleted = await dualBrain.deletePage(brain, doc.slug, `kb(${brain}): cascading forget ${doc.slug}`)
-          if (deleted) {
-            purgedPages += 1
-            purgedSlugsByBrain.get(brain)?.add(doc.slug)
-          }
-        } else {
-          const nextTruth = truthText.split(/\r?\n/u).filter(line => !line.toLowerCase().includes(queryLower)).join('\n').trim()
-          const nextTimeline = timelineText.split(/\r?\n/u).filter(line => !line.toLowerCase().includes(queryLower)).join('\n').trim()
-          const cleanedFm: Record<string, string> = {}
-          for (const [k, v] of Object.entries(fmObj)) {
-            if (k === 'queries' || k === 'aliases') {
-              const keptTerms = String(v).split(',').map(t => t.trim()).filter(t => t && !t.toLowerCase().includes(queryLower))
-              if (keptTerms.length > 0) cleanedFm[k] = keptTerms.join(', ')
-              continue
-            }
-            if (!String(v).toLowerCase().includes(queryLower)) cleanedFm[k] = String(v)
-          }
-          const keptLinks = (fullPage?.wikilinks ?? []).filter(w => !w.toLowerCase().includes(queryLower))
-          if (!nextTruth && !nextTimeline) {
-            const deleted = await dualBrain.deletePage(brain, doc.slug, `kb(${brain}): cascading forget empty ${doc.slug}`)
-            if (deleted) {
-              purgedPages += 1
-              purgedSlugsByBrain.get(brain)?.add(doc.slug)
-            }
-          } else {
-            purgedSlugsByBrain.get(brain)?.add(doc.slug)
-            await dualBrain.writePage({
-              brain,
-              slug: doc.slug,
-              title: doc.title,
-              compiledTruth: nextTruth || '_Redacted by owner forget._',
-              timelineEntry: nextTimeline,
-              appendTimeline: false,
-              clearTimeline: !nextTimeline,
-              replaceMetadata: true,
-              wikilinks: keptLinks,
-              trustTag: (fullPage?.trustTag ?? doc.trust_tag) as TrustTag,
-              sensitivity: (fullPage?.sensitivity ?? doc.sensitivity) as SensitivityLevel,
-              sourceRef: fullPage?.sourceRef ?? doc.source_ref,
-              extraFrontmatter: cleanedFm,
-              caller: 'owner',
-              commitMessage: `kb(${brain}): redact forgotten fact from ${doc.slug}`,
-              nowMs: now,
-            })
-            purgedPages += 1
-          }
-        }
-      }
+      const changed = await redactPages({ dualBrain, brain, states: line => line.includes(queryLower), byName: true, nowMs: now })
+      purgedPages += changed.length
+      for (const slug of changed) purgedSlugsByBrain.get(brain)?.add(slug)
     }
     await dualBrain.flushBrainWrites(brain)
     purgedDoc2Query += deleteDoc2QueryOnDb(adapterDb, brain)
