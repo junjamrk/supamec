@@ -457,12 +457,14 @@ await check('grouped ledger tasks bind all original IDs, versions and cited know
     return { session, replyRevision: revision, messages: [] }
   }
   const [ep] = snapshot.episodes
+  assert.deepEqual(ep.draftParts, [], 'nobody drafted a reply, so none is offered')
+  ep.customDraft = '两份清单周五前给你'
   d.triggerApprove(ep)
   await d.expire()
   const prepared = d.calls.find(c => c.path.endsWith('/deliveries'))
   assert.equal(prepared.path, '/api/sessions/work%3Agroup%3Ateam/deliveries')
   assert.deepEqual(prepared.body, {
-    requestId: prepared.body.requestId, text: ep.draftParts.map(p => p.text).join(''),
+    requestId: prepared.body.requestId, text: '两份清单周五前给你',
     obligations, knowledgeRevisions: ['promise@5'], replyRevision: revision,
   })
   assert.deepEqual(decisions(d), ['approve'])

@@ -39,7 +39,7 @@ export async function check(ctx) {
     const text=(await receipts()).at(-1).text
     console.log(enabled?'开启':'关闭',text,sent.evidence)
     assert.equal(sent.text,text)
-    assert.equal(text,enabled?reply+' 〔AI分身 · h1〕':reply)
+    assert.equal(text,enabled?reply+' 〔AI分身〕':reply)
     assert(rows('SELECT message_id FROM outbound_echo_registry WHERE source_intent_id=?',sent.id).length===1)
     await until(()=>work().find(r=>r.event===sent.receipt && r.rules==='echo'),'回声登记')
     assert(!history().some(q=>q.evidence?.text===text))

@@ -310,7 +310,7 @@ function setupFields(esc, source, { step, fields, hint, artifact, oauthUrl }) {
         <input class="inline-input" type="text" name="${name}" data-sx-source-field autocomplete="off" placeholder="${esc(placeholder)}">
       </div>`
     }
-    if (field.kind === 'select' && Array.isArray(field.options)) {
+    if (Array.isArray(field.options) && field.options.length) {
       return `<label class="stack-sm">${esc(label)}
         <select class="inline-input" name="${name}" data-sx-source-field>
           ${field.options.map(opt => `<option value="${esc(opt.value)}">${esc(opt.label)}</option>`).join('')}

@@ -84,6 +84,12 @@ private struct NativeRoomStage: View {
               }
               if let notice = room.notice {
                 banner(notice)
+                  .task(id: notice.key) {
+                    // A confirmation has been read after a while. A warning stays until it is closed.
+                    guard !notice.warning, (try? await Task.sleep(for: .seconds(6))) != nil,
+                          room.notice?.key == notice.key else { return }
+                    room.notice = nil
+                  }
               }
               if let review = room.review {
                 NativeRoomReviewView(room: room, item: review, session: detail.session)

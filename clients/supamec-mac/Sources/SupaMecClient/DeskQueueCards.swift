@@ -80,7 +80,7 @@ extension PersonalDeskConversation {
                          : sessionText("desk_intel_grouped_why", ["person": ep.person, "n": n]),
                        label: next.label, action: next.action)
     }
-    return DeskIntel(signal: sessionText("desk_intel_waiting", ["hours": String(ep.ageHours)]), tone: .neutral,
+    return DeskIntel(signal: sessionText("desk_intel_waiting", ["waited": ep.waited]), tone: .neutral,
                      why: sessionText(quick ? "desk_intel_single_quick" : "desk_intel_single_why", person),
                      label: next.label, action: next.action)
   }
@@ -117,7 +117,7 @@ extension PersonalDeskConversation {
       return DeskStrategy(headline: sessionText("desk_strategy_quick", ["title": shortTitle(top)]),
                           body: sessionText("desk_strategy_quick_body"))
     case .deadline:
-      return DeskStrategy(headline: sessionText("desk_strategy_deadline", ["hours": String(top.ageHours)]),
+      return DeskStrategy(headline: sessionText("desk_strategy_deadline", ["waited": top.waited]),
                           body: sessionText("desk_strategy_deadline_body"))
     case .leverage:
       return DeskStrategy(
@@ -191,7 +191,7 @@ extension PersonalDeskConversation {
         }
         HStack {
           Spacer()
-          Text(verbatim: "\(ep.ageHours)h").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
+          Text(verbatim: ep.waited).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
         }
         .frame(height: 26)
       }
@@ -204,7 +204,16 @@ extension PersonalDeskConversation {
     .accessibilityIdentifier("queue.card." + ep.id)
     .accessibilityAddTraits(active ? .isSelected : [])
     .overlay(alignment: .bottomLeading) {
-      cardAction(info, ep: ep).padding(.leading, 12).padding(.bottom, 12)
+      HStack(spacing: 6) {
+        cardAction(info, ep: ep)
+        Button { Task { await desk.markDone(ep) } } label: {
+          Text(sessionText("desk_mark_done")).font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
+            .padding(.horizontal, 10).frame(height: 26).background(DeskColors.control(), in: Capsule())
+        }
+        .fixedSize()
+        .accessibilityIdentifier("queue.done." + ep.id)
+      }
+      .padding(.leading, 12).padding(.bottom, 12)
     }
     .shadow(color: active ? Theme.agent.opacity(0.08) : .clear, radius: 8, y: 2)
     .opacity(fading ? 0 : 1)

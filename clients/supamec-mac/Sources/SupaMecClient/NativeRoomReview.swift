@@ -96,6 +96,9 @@ struct NativeRoomReviewView: View {
           .frame(maxWidth: .infinity, alignment: .leading).padding(12)
           .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
         }
+        if lines.isEmpty, let why = askExplanation(item.draft) ?? item.original.flatMap(askExplanation) {
+          Text(verbatim: why).foregroundStyle(DeskColors.warning).fixedSize(horizontal: false, vertical: true)
+        }
         if !room.canSend { Text(sessionText("conv_blocked")).foregroundStyle(.secondary) }
         HStack {
           Button(sessionText("session_cancel")) { room.cancelReview(item) }

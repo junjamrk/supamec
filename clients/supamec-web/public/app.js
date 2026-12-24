@@ -674,7 +674,7 @@ function describeIntel(ep, allPending, mode) {
     }
   }
   return {
-    signal: en ? `Waiting ${ep.ageHours}h` : `已等待 ${ep.ageHours}h`,
+    signal: t('desk_intel_waiting', { waited: ep.waited ?? ep.ageHours + 'h' }),
     cls: 'badge-neutral',
     why: mode === 'quick' ? (en ? 'Single request · Ready to reply' : '单条请求 · 可直接核对回复') : (en ? `Open request from ${person}` : `来自 ${person} 的待回复消息`),
     ...agentSuggestion(ep, en),
@@ -745,7 +745,7 @@ function buildStrategy(pending) {
   }
   if (ui.queueMode === 'deadline') {
     return {
-      headline: en ? `Longest waiting: ${top.ageHours}h` : `最长已等待 ${top.ageHours} 小时`,
+      headline: t('desk_strategy_deadline', { waited: top.waited ?? top.ageHours + 'h' }),
       body: en ? 'Sorted by wait time; switch to Top Impact to unblock prerequisites first.' : '已按等待时长排序；也可切回「重要优先」先处理阻塞项。',
       batch,
     }
@@ -1017,11 +1017,11 @@ function renderEpisodeDetail() {
               <span class="bold" style="white-space:nowrap;">② ${esc(t('conv_draft'))}</span>
               <span class="muted truncate">${esc(ep.targetLabel)}</span>
             </div>
-            <span class="muted" style="white-space:nowrap;">${esc(t('desk_detail_cite_hint'))}</span>
+            ${ep.draftParts.some(p => p.cite) ? `<span class="muted" style="white-space:nowrap;">${esc(t('desk_detail_cite_hint'))}</span>` : ''}
           </div>
 
-          ${ep.customDraft !== null
-            ? `<textarea id="custom-draft-box" data-episode="${esc(ep.id)}" rows="3" class="composer-textarea"></textarea>`
+          ${ep.customDraft !== null || !ep.draftParts.length
+            ? `<textarea id="custom-draft-box" data-episode="${esc(ep.id)}" rows="3" placeholder="${esc(t('desk_no_draft'))}" class="composer-textarea"></textarea>`
             : `<div class="composer-box ${ep.staleReason ? 'dim' : ''}">${ep.draftParts.map((p) => p.cite
                 ? `<span data-cite="${esc(p.cite.id)}" class="cite-span ${ui.activeCite === p.cite.id ? 'active' : ''}">${esc(p.text)}</span>`
                 : `<span>${esc(p.text)}</span>`).join('')}</div>`

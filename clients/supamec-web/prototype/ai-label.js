@@ -18,7 +18,7 @@ export function labelControl(enabled) {
     </button>
     <div role="alert" hidden></div>
     <div id="twin-label-note">${lead}</div>
-    <div class="sx-label-sample">${sample}<span${enabled ? '' : ' hidden'}> 〔AI分身 · h1〕</span></div>
+    <div class="sx-label-sample">${sample}<span${enabled ? '' : ' hidden'}> 〔AI分身〕</span></div>
   </section>`
 }
 

@@ -4,7 +4,8 @@ import type { SourceService } from '../connectors/source-service.ts'
 import { messageRefSchema, parseRef, participantRefSchema, refSchema, type Ref } from '../domain.ts'
 import type { OutboundGate, CreateDraftInput } from '../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from '../outbound/intents.ts'
-import type { AutonomyLevel } from '../policy/autonomy.ts'
+import { askReasons } from './ask-reasons.ts'
+import { isAutoLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { Store } from '../storage/store.ts'
 import type { DeliveryDecision, SessionMessage, SessionRecord, StreamSeed } from './model.ts'
 import { replyPermit } from '../reading/task-gate.ts'
@@ -30,7 +31,9 @@ export function belongs({ record, seed }: Conversation, intent: OutboundIntentRe
 
 export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
   const card = cardOf(row)
+  const reasons = row.state === 'draft' && !(row.autonomy && isAutoLevel(row.autonomy)) ? askReasons(row) : []
   return {
+    ...(reasons.length && { reasons }),
     ...(card && { channel: card.channel, messageId: card.messageId }),
     ...(row.autonomy === 'auto_undo' && gate && { undo: gate.undoStatus(row.owner, row.idempotencyKey) }),
     id: row.idempotencyKey, state: row.state, level: row.autonomy ?? 'ask' as const,
@@ -198,9 +201,11 @@ export async function deliveryDraft(
     : history.at(-1)?.message
   const context = purpose === 'reply' ? replyContext(store, sources, entry) : undefined
   const obligations = review?.obligations
-  if (review && obligations && (context?.card || !pendingReply(store, entry, obligations) ||
-      !(await replyPermit(store, record.owner, obligations, review.now))?.())) {
+  if (review && obligations && (context?.card || !pendingReply(store, entry, obligations))) {
     throw new OutboundError(409, 'stale_approval', 'Review the current items in the conversation')
+  }
+  if (review && obligations && !(await replyPermit(store, record.owner, obligations, review.now))?.()) {
+    throw new OutboundError(409, 'held_by_task', '请先核对前件和冲突，再回复这组待办')
   }
   if (review && review.replyRevision !== context?.revision) {
     throw new OutboundError(409, 'stale_approval', 'The conversation changed before review')
@@ -284,7 +289,7 @@ export async function decideDelivery(
   }
   const items = row.sourceReply?.obligations
   if (items && !(await replyPermit(store, owner, items, nowMs))?.()) {
-    throw new OutboundError(409, 'stale_approval', '请先核对前件和冲突，再回复这组待办')
+    throw new OutboundError(409, 'held_by_task', '请先核对前件和冲突，再回复这组待办')
   }
   if (!await matchesThread(store, entry, delivery, row) || !currentReply(store, sources, entry, row)) {
     throw new OutboundError(409, 'stale_approval', 'Reply target changed or could not be verified')

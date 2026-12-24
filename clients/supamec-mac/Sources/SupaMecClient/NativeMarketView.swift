@@ -258,6 +258,11 @@ private struct NativeMarketStage: View {
       await reloadSources()
       await scope.context.refresh()
     }
+    .task(id: navigation.marketOnSources) {
+      guard navigation.marketOnSources else { return }
+      storeFilterTab = .sources
+      navigation.marketOnSources = false
+    }
     if storeFilterTab != .sources {
       if !shownPacks.isEmpty { NativeMarketHeading(title: "settings_packs", note: "settings_packs_note") }
       if let error = packs.error { NativeMarketFailure(message: error, retry: reloadPacks) }

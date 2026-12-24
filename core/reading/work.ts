@@ -22,6 +22,8 @@ const waitColumn = { judge: 'judge_wait', deep: 'deep_wait', digest: 'digest_wai
 export const retryableWaits = ['provider_error', 'deadline', 'invalid_response'] as const
 /** 同一段窗口最多送四次：整段一次，之后每次对半拆。再失败就放弃，不能把这个群的简报一直卡住。 */
 const digestRetries = 4
+/** How often one message may be asked about when its background keeps changing under the agent. */
+const answerTries = 3
 
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
@@ -46,6 +48,7 @@ export function workOrder(a: WorkBatch, b: WorkBatch) {
 /** Only references, decisions and receipts are retained. Evidence is re-authorized at each stage. */
 export class ReadingWork {
   readonly db: DatabaseSync
+  private readonly outdatedAnswers = new Map<string, number>()
   constructor(db: DatabaseSync) { this.db = db }
 
   containsAny(owner: string, source: string, member: Ref, stream: string, ids: readonly Ref[]): boolean {
@@ -188,11 +191,16 @@ export class ReadingWork {
     const stop = this.db.prepare(`UPDATE reading_items SET digest_wait='unreadable',pending_call=NULL
       WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of ids) stop.run(key.scope, key.version, id)
+    this.note(key, ids[0]!, at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下')
+  }
+
+  /** Tells the owner, in the conversation and the next briefing, what reading could not settle about a message. */
+  note(key: WorkKey, id: Ref, at: number, text: string) {
     this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
       SELECT owner,scope,version,event,?,'unread',?,'','',NULL FROM reading_items
       WHERE scope=? AND version=? AND event=? AND rules IS NULL
       ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary`)
-      .run(at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下', key.scope, key.version, ids[0]!)
+      .run(at, text, key.scope, key.version, id)
   }
 
   window(job: WorkKey & { lane: ReadingLane }, at: number, interval: number) {
@@ -276,6 +284,26 @@ export class ReadingWork {
     const update = this.db.prepare(`UPDATE reading_items SET ${waitColumn[job.stage]}=?, pending_call=NULL
       ${counted ? ',digest_tries=COALESCE(digest_tries,0)+1' : ''} WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of job.ids) update.run(reason, job.scope, job.version, id)
+  }
+
+  /**
+   * What this answer was based on changed while the agent was thinking. The message still needs one, so it is asked
+   * again at once from the material as it is now. A withdrawn grant or a mute is found before anything is sent.
+   */
+  outdated(job: WorkBatch) {
+    const spent: Ref[] = []
+    for (const id of job.ids) {
+      const key = JSON.stringify([job.scope, job.version, job.stage, id])
+      const tries = (this.outdatedAnswers.get(key) ?? 0) + 1
+      if (tries < answerTries) this.outdatedAnswers.set(key, tries)
+      else {
+        this.outdatedAnswers.delete(key)
+        spent.push(id)
+      }
+    }
+    this.db.prepare(`UPDATE reading_items SET pending_call=NULL WHERE scope=? AND version=? AND event IN (SELECT value FROM json_each(?))`)
+      .run(job.scope, job.version, JSON.stringify(job.ids))
+    if (spent.length) this.wait({ ...job, ids: spent }, 'permission')
   }
 
   grantRestored(owner: string, source: string, member: Ref, version: string) {

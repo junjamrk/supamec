@@ -236,6 +236,42 @@ struct OptionCFusionAndSurfacesTests {
     #expect(desk.episodes.first?.driftWarning == nil)
   }
 
+  @Test("The owner marks a task done and takes back a wrong one the way it was closed")
+  func ownerClosesAndReopens() async throws {
+    let port = 59109
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [OptionCSurfaceMockProtocol.self]
+    func row(_ id: String, _ state: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+      ["id": id, "conclusion": id, "state": state, "systemOfRecord": "chat", "direction": "owe_other", "actionVersion": "v1",
+       "history": [["state": state, "occurredAt": "2026-12-24T09:00:00Z", "reason": "发你了"]]].merging(extra) { $1 }
+    }
+    let rows = ["open": row("open", "pending_me"),
+                "said": row("said", "done", ["progress": ["kind": "done", "event": "ref:m/1", "quote": "发你了"], "resolution": ["kind": "reply", "ref": "ref:m/1"]]),
+                "hand": row("hand", "done", ["resolution": ["kind": "manual", "ref": "hand"]]),
+                "source": row("source", "done", ["resolution": ["kind": "source", "ref": "x"]])]
+    OptionCSurfaceMockProtocol.install(port: port) { _, path in
+      if path == "/api/ledger" {
+        return (200, ["pending_me": [rows["open"]!], "waiting_other": [], "life": [], "done_today": [rows["said"]!, rows["hand"]!, rows["source"]!]])
+      }
+      if path == "/api/obligations/said/actions" { return (200, rows["said"]!) }
+      return (200, ["ok": true, "items": [], "windows": []])
+    }
+    let desk = DeskStore(client: try CoreClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, token: "tok-test", configuration: config), inbox: nil)
+    await desk.refresh()
+    #expect(desk.coreChanges == 1)
+    await desk.refreshLedgerIfNeeded()
+    #expect(desk.coreChanges == 2, "an open canvas reloads even when the tasks themselves are the same")
+    let episodes = Dictionary(uniqueKeysWithValues: desk.episodes.map { ($0.primary.id, $0) })
+    #expect(episodes["source"]?.primary.reopening == nil)
+    #expect(episodes["said"]?.timeline.first?.actor == sessionText("conv_you"))
+    await desk.markDone(try #require(episodes["open"]))
+    await desk.reopen(try #require(episodes["said"]))
+    await desk.reopen(try #require(episodes["hand"]))
+    #expect(desk.errorMessage == nil)
+    let posts = OptionCSurfaceMockProtocol.calls(port: port).filter { $0.method == "POST" }.map(\.path)
+    #expect(posts == ["/api/matters/open/resolve", "/api/obligations/said/actions", "/api/matters/hand/reopen"])
+  }
+
   @Test("Surface 5: EvolutionRule lock / blacklist / undo lifecycle calls Core endpoints")
   func evolutionRuleActions() async throws {
     let port = 59103

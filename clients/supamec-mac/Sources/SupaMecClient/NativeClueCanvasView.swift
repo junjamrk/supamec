@@ -19,8 +19,14 @@ struct NativeClueCanvasView: View {
   @State private var draggingCardId: String?
   @State private var dragDelta: CGSize = .zero
   @State private var pinchStart: CGFloat?
+  @State private var confirmingReset = false
   @State private var hoveredAssistantSpec: String?
   @State private var assistantFrames: [String: CGRect] = [:]
+
+  private struct LoadKey: Equatable {
+    let owner: String?
+    let changes: Int
+  }
 
   /// Cards move and are dispatched by one gesture, measured here, outside the zoomed scene.
   private static let space = "clueCanvas"
@@ -67,7 +73,7 @@ struct NativeClueCanvasView: View {
     }
     .coordinateSpace(name: Self.space)
     .onPreferenceChange(AssistantFrames.self) { assistantFrames = $0 }
-    .task(id: navigation.chief?.owner) {
+    .task(id: LoadKey(owner: navigation.chief?.owner, changes: desk.coreChanges)) {
       if let client = store.transport.client {
         await model.load(using: client, owner: navigation.chief?.owner ?? "local")
       }
@@ -225,7 +231,13 @@ struct NativeClueCanvasView: View {
           .disabled(model.zoom >= NativeClueCanvasModel.zoomRange.upperBound)
           .help(sessionText("clue_zoom_in"))
           .accessibilityLabel(sessionText("clue_zoom_in"))
-        Button(sessionText("clue_reset_view")) { model.resetLayout() }
+        Button(sessionText("clue_reset_view")) {
+          if model.pins.isEmpty { model.resetLayout() } else { confirmingReset = true }
+        }
+        .confirmationDialog(sessionText("clue_reset_ask"), isPresented: $confirmingReset) {
+          Button(sessionText("clue_reset_zoom")) { model.zoom = 1 }
+          Button(sessionText("clue_reset_all"), role: .destructive) { model.resetLayout() }
+        }
       }
       .buttonStyle(.bordered)
       .controlSize(.mini)
@@ -270,8 +282,8 @@ struct NativeClueCanvasView: View {
 
       // 3. Matter / Task Cards
       ForEach(snapshot.visibleCards, id: \.id) { card in
-        if let origin = liveOrigin(for: card.id, base: snapshot.origins) {
-          matterCardView(board: board, card: card, origin: origin, frames: snapshot.frames)
+        if let origin = liveOrigin(for: card.id, base: snapshot.origins), let resting = snapshot.origins[card.id] {
+          matterCardView(board: board, card: card, origin: origin, resting: resting, frames: snapshot.frames)
             .zIndex(draggingCardId == card.id ? 40 : 10)
         }
       }
@@ -421,6 +433,7 @@ struct NativeClueCanvasView: View {
     board: TaskCanvas,
     card: TaskCanvas.Card,
     origin: CGPoint,
+    resting: CGPoint,
     frames: [NativeClueCanvasModel.FrameLayout]
   ) -> some View {
     let isSelected = model.selectedCardIds.contains(card.id)
@@ -457,7 +470,7 @@ struct NativeClueCanvasView: View {
       .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13))
       .overlay(RoundedRectangle(cornerRadius: 13).stroke(borderTint, lineWidth: lineW))
       .shadow(color: Color.black.opacity(0.08), radius: shadowRadius, x: 0, y: 2)
-      .gesture(cardDragGesture(card: card, origin: origin, frames: frames))
+      .gesture(cardDragGesture(card: card, resting: resting, frames: frames))
       .opacity(card.state == .done ? 0.6 : 1.0)
       .position(
         x: origin.x + NativeClueCanvasModel.cardWidth / 2.0,
@@ -470,9 +483,10 @@ struct NativeClueCanvasView: View {
     assistantFrames.first { $0.value.contains(point) }?.key
   }
 
+  /// `resting` is where the card was picked up. The drawn position already follows the pointer.
   private func cardDragGesture(
     card: TaskCanvas.Card,
-    origin: CGPoint,
+    resting: CGPoint,
     frames: [NativeClueCanvasModel.FrameLayout]
   ) -> some Gesture {
     DragGesture(minimumDistance: 5, coordinateSpace: .named(Self.space))
@@ -484,8 +498,8 @@ struct NativeClueCanvasView: View {
       .onEnded { value in
         guard draggingCardId == card.id else { return }
         let finalPos = CGPoint(
-          x: max(16, origin.x + value.translation.width / model.zoom),
-          y: max(16, origin.y + value.translation.height / model.zoom)
+          x: max(16, resting.x + value.translation.width / model.zoom),
+          y: max(16, resting.y + value.translation.height / model.zoom)
         )
         draggingCardId = nil
         dragDelta = .zero
@@ -686,6 +700,9 @@ struct NativeClueCanvasView: View {
     if card.state == .done || card.readiness == .done { return sessionText("rtui_done") }
     if hasConflict { return sessionText("clue_conflict_tag") }
     if card.readiness == .waiting { return sessionText("clue_waiting") }
+    if let work = card.work, work.undocumentedValue == nil {
+      return sessionText(work == .running ? "desk_stage_working" : "desk_stage_ready")
+    }
     if board.needsOwner.contains(card.id) { return sessionText("clue_filter_needs") }
     return sessionText("clue_ready")
   }

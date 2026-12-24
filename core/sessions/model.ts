@@ -1,3 +1,5 @@
+import { askReason } from './ask-reasons.ts'
+import { readingNotice } from './reading-notices.ts'
 import { MAX_PULSE_GAP_MS } from '../outbound/undo.ts'
 import { outboundStates } from '../domain.ts'
 import { automationResult } from '../proactivity/automation-results.ts'
@@ -72,7 +74,9 @@ export type DeliveryDecision = z.infer<typeof deliveryDecisionSchema>
 
 export const sessionDeliverySchema = z.object({
   id: z.string(), state: z.enum(outboundStates), level: autonomyLevelSchema,
-  text: z.string(), redLines: z.array(z.string()), version: z.number().int(),
+  text: z.string(), redLines: z.array(z.string()),
+  reasons: z.array(askReason).optional().describe('Why this waits for the owner, when there is more to say than the level.'),
+  version: z.number().int(),
   createdAt: z.number().int(), receipt: z.string().optional(), evidence: z.string().optional(),
   channel: z.enum(['needs', 'suggest']).optional(), messageId: z.string().optional(),
   undo: z.object({
@@ -92,6 +96,7 @@ export const sessionDetailSchema = z.object({
   delivery: sessionDeliverySchema.optional(),
   replyRevision: z.string().optional(),
   results: z.array(automationResult),
+  reading: z.array(readingNotice).optional().describe('What reading could not do for the newest messages, and why.'),
   session: sessionRecordSchema, messages: z.array(messageSchema), related: z.array(sessionIdSchema),
   cwd: z.string().optional(),
 })

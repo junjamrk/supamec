@@ -38,7 +38,7 @@ export function installed(vault: SecretVault, source: SourceId): Installation | 
   } catch { return null }
 }
 
-export const padRisk = 'High risk. WeChat may force logout within a day of first login or ban the account. Missing history may be unrecoverable.'
+export const padRisk = '风险高。微信可能在第一次登录后一天内强制下线，也可能封号；缺失的历史可能找不回来。'
 const gateway = endpoint.extend({ step: z.literal('gateway').optional() })
 const pad = gateway.extend({ riskAccepted: z.literal('ACCEPT') })
 const checkQr = z.object({ step: z.literal('qr') }).strict()
@@ -46,16 +46,16 @@ const bind = z.object({ step: z.literal('desktop').optional(), accountId: native
 
 function form(source: SourceId): ConnectorSetupResult {
   if (source === 'wechat.desktop' || source === 'wecom.desktop') return {
-    state: 'input_required', step: 'desktop', hint: 'Connect the matching reader first. Desktop delivery requires the same signed-in account.',
-    fields: [{ name: 'accountId', label: 'Native reader account ID', secret: false }],
+    state: 'input_required', step: 'desktop', hint: '先接好对应的「本地读取」。桌面发送用的必须是同一个已登录的账号。',
+    fields: [{ name: 'accountId', label: '本地读取里的账号 ID', secret: false }],
   }
   return {
     state: 'input_required', step: 'gateway',
-    hint: source === 'wechat.pad' ? padRisk : 'Use an installed local reader. Deleted or unavailable records cannot be restored.',
+    hint: source === 'wechat.pad' ? padRisk : '需要这台 Mac 上已经在运行的读取服务。已删除的记录找不回来。',
     fields: [
-      { name: 'port', label: 'Local gateway port (127.0.0.1)', secret: false },
-      { name: 'token', label: 'Local gateway token', secret: true },
-      ...(source === 'wechat.pad' ? [{ name: 'riskAccepted', label: 'Type ACCEPT to acknowledge the risk', secret: false }] : []),
+      { name: 'port', label: '读取服务的本机端口', secret: false },
+      { name: 'token', label: '读取服务的令牌', secret: true },
+      ...(source === 'wechat.pad' ? [{ name: 'riskAccepted', label: '知道有封号风险，仍要接入（填 ACCEPT）', secret: false }] : []),
     ],
   }
 }
@@ -67,7 +67,7 @@ export function setupFor(source: SourceId, exchange: Exchange): ConnectorSetup {
   const attempts = new WeakMap<SecretVault, symbol>()
   const qr: ConnectorSetupResult = {
     state: 'input_required', step: 'qr', fields: [],
-    hint: 'Scan the QR code shown by your local gateway, then check login here. ' + padRisk,
+    hint: '用手机扫读取服务显示的二维码，扫完回到这里检查登录。' + padRisk,
   }
   return {
     connectorId: connectorId(source),

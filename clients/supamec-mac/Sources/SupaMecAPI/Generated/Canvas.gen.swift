@@ -166,8 +166,10 @@ extension TaskCanvas {
     public var unverifiedWait: Bool
     public var evidence: [EvidenceItem]
     public var detached: Bool
+    /// What an assistant this was handed to is doing with it.
+    public var work: Work?
 
-    public init(id: String, title: String, state: State, category: String, project: String, source: String, streams: [String], pendingSince: String, dueAt: String? = nil, scheduledAt: String? = nil, person: Person? = nil, actionVersion: String? = nil, progress: Progress? = nil, scheduleChanges: [ScheduleChange], readiness: Readiness, waitingFor: [String], unverifiedWait: Bool, evidence: [EvidenceItem], detached: Bool) {
+    public init(id: String, title: String, state: State, category: String, project: String, source: String, streams: [String], pendingSince: String, dueAt: String? = nil, scheduledAt: String? = nil, person: Person? = nil, actionVersion: String? = nil, progress: Progress? = nil, scheduleChanges: [ScheduleChange], readiness: Readiness, waitingFor: [String], unverifiedWait: Bool, evidence: [EvidenceItem], detached: Bool, work: Work? = nil) {
       self.id = id
       self.title = title
       self.state = state
@@ -187,6 +189,7 @@ extension TaskCanvas {
       self.unverifiedWait = unverifiedWait
       self.evidence = evidence
       self.detached = detached
+      self.work = work
     }
   }
 }
@@ -294,6 +297,21 @@ extension TaskCanvas.Card {
       self.kind = kind
       self.ref = ref
     }
+  }
+}
+
+extension TaskCanvas.Card {
+  /// What an assistant this was handed to is doing with it.
+  public enum Work: CoreStringEnum {
+    case running
+    case finished
+    case undocumented(String)
+
+    public static let wireValues: [(Work, String)] = [
+      (.running, "running"),
+      (.finished, "finished"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 

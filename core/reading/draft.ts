@@ -14,6 +14,7 @@ export type ReadingDraft = {
   receivedAt: number
   replyText: string
   replyRisk?: import('./conversation.ts').Detail['replyRisk']
+  settles?: boolean
   model: string
   task?: import('./task-gate.ts').TaskTicket
   followUp?: import('./follow-up.ts').FollowUp

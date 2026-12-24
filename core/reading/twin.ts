@@ -131,6 +131,7 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
     })
   return {
     claimRevisions,
+    paused,
     aboutYou: () => ({
       identity: paused ? '' : directory?.identity(owner) ?? '',
       facts: facts(unattended ? ['global', owner] : ['global', owner, scope.project]),
@@ -154,7 +155,18 @@ export function twinPages(store: Store, scope: ChatScope, author: Ref, at: numbe
   return { ...other, aboutYou: aboutYou() }
 }
 
-export type TwinContext = Omit<ReturnType<typeof twinPages>, 'claimRevisions'> & {
+type Pages = Pick<ReturnType<typeof pages>, 'claimRevisions' | 'paused' | 'person'>
+
+/**
+ * Whether what the agent read still holds when its answer arrives, seconds later. The directory profile is left out:
+ * it counts messages, so the very message being read changes it. Everything the owner can withdraw is compared.
+ */
+export function pagesHold<T extends Pages>(before: T | undefined, now: T | undefined) {
+  const settled = (page: T | undefined) => page && { ...page, person: page.person.facts }
+  return isDeepStrictEqual(settled(before), settled(now))
+}
+
+export type TwinContext = Omit<ReturnType<typeof twinPages>, 'claimRevisions' | 'paused'> & {
   recent: Pick<ChatLine, 'at' | 'text' | 'own'>[]
   cards: { title: string; state: string; dueAt?: string; current: boolean }[]
   /** Passages from files attached to this conversation. */
@@ -307,14 +319,14 @@ export async function wakePages(store: Store, sources: Sources, lane: ChatLane, 
   const { cards, sensitivity, frameCurrent } = await twinCards(store, sources, lane, version, line, { candidates }, evidence, now)
   const read = () => {
     if (line.own || line.authorKind && line.authorKind !== 'human') return
-    const { person, claimRevisions } = pages(store, lane.scope, line.author, now().getTime())
-    return { person, claimRevisions }
+    const { person, claimRevisions, paused } = pages(store, lane.scope, line.author, now().getTime())
+    return { person, claimRevisions, paused }
   }
   const page = read()
   return {
     context: { person: page?.person, cards: cards.length ? cards : undefined },
     sensitivity,
-    current: () => frameCurrent() && isDeepStrictEqual(read(), page),
+    current: () => frameCurrent() && pagesHold(page, read()),
     evidence,
   }
 }

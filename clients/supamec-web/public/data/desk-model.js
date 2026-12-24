@@ -79,35 +79,11 @@ function jobFor(primaryId, harness) {
   }
 }
 
-function draftFor(group, person, kwRef, roomId) {
-  const primary = group.items[0]
-  const first = evidenceOf(primary.history?.[0])
-  const topics = group.items.map(x => isEn() ? `“${x.conclusionEn || x.conclusion}”` : `「${x.conclusion}」`).join(L('与', ' and '))
-  return [
-    { text: L(`${person}，`, `Hi ${person} — `) },
-    {
-      text: topics,
-      cite: {
-        id: 'msg-primary', kind: L('消息原文', 'Source message'), label: `${person} · ${group.items.length}`,
-        detail: group.items.map(x => x.history?.[0]?.reason ?? x.conclusion).join(' / '),
-        obligationId: primary.id, eventRef: first.eventRef, obsId: first.obsId, roomId: roomId ?? undefined,
-      },
-    },
-    ...(kwRef?.hours
-      ? [
-          { text: L('，按我们的 ', ', per our ') },
-          {
-            text: L(`${kwRef.hours} 小时约定`, `${kwRef.hours}h agreement`),
-            cite: {
-              id: 'kw', kind: L('签名知识', 'Signed knowledge'), label: `${kwRef.id}@v${kwRef.revision}`,
-              detail: kwRef.excerpt ?? `${kwRef.hours}h`, knowledgeId: kwRef.id, knowledgeRev: kwRef.revision,
-              knowledgeHours: kwRef.hours, canEditKnowledge: kwRef.canEdit,
-            },
-          },
-        ]
-      : []),
-    { text: L('，收到，我看一下后回复你。', ' — got it, I will look into it and get back to you.') },
-  ]
+/** An age as the owner reads it: minutes, hours or days. */
+export function waited(ms) {
+  const minutes = Math.max(1, Math.floor(ms / 60_000))
+  if (minutes < 60) return t('desk_waited_minutes', { n: minutes })
+  return minutes < 2880 ? t('desk_waited_hours', { n: Math.floor(minutes / 60) }) : t('desk_waited_days', { n: Math.floor(minutes / 1440) })
 }
 
 function replyStatus(room, items) {
@@ -169,7 +145,7 @@ function buildEpisode(group, raw, local) {
     const ev = evidenceOf([...(it.history ?? [])].reverse().find(h => h.evidence?.length) ?? latest)
     const reason = (latest?.reason ?? conclusion(it)).replace(/[。.]+$/u, '')
     const text = it.systemOfRecord === 'chat'
-      ? t('desk_wiki_chat', { person: group.person, hours: Math.max(1, Math.round((now - startedAt(it, now)) / HOUR)), title: conclusion(it), reason })
+      ? t('desk_wiki_chat', { person: group.person, waited: waited(now - startedAt(it, now)), title: conclusion(it), reason })
       : t('desk_wiki_record', { title: conclusion(it), source: source(it), at: shortTime(Date.parse(latest?.occurredAt ?? '') || now), reason })
     return {
       text,
@@ -211,8 +187,9 @@ function buildEpisode(group, raw, local) {
     knowledgeRef: kwRef?.hours ? kwRef : null,
     wiki,
     replyStatusKey,
-    draftParts: !replyStatusKey && status === 'pending' ? draftFor(group, group.person, kwRef, roomId) : null,
-    draftVersion,
+    // The text is the owner's or the twin's. The client never makes one up.
+    draftParts: !replyStatusKey && status === 'pending' ? [] : null,
+    draftVersion, waited: waited(now - startedAt(primary, now)),
     customDraft: draftVersion && saved?.version === draftVersion && typeof saved.text === 'string' ? saved.text : null,
     targetLabel: L(`发送至 · ${roomName}`, `To · ${roomName}`),
     job, staleReason: null, blockedBy: null, contextRev: 1, walReceipt: null, feedback: null, timeline, isManualMerge: false,

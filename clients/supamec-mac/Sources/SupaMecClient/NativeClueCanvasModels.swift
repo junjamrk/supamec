@@ -111,6 +111,7 @@ final class NativeClueCanvasModel: ObservableObject {
   }
 
   func load(using client: CoreClient, owner: String = "local") async {
+    let shown = ownerKey == owner ? canvas?.version : nil
     ownerKey = owner
     self.client = client
     loading = true
@@ -119,11 +120,14 @@ final class NativeClueCanvasModel: ObservableObject {
     do {
       let raw = try await client.send(CoreRequest<JSONValue>(method: .get, path: ["api", "canvas"]))
       let decoded = try Self.decodeCanvasPayload(raw)
+      // The owner changed the canvas while this was on its way, and has already been shown the result.
+      guard !Task.isCancelled, !mutating, shown == nil || canvas?.version == shown else { return }
       applyDecodedCanvas(decoded)
       adoptPins(decoded.board)
       let valid = Set(decoded.board.cards.filter { $0.readiness == .ready || $0.readiness == .waiting }.map(\.id))
       selectedCardIds = selectedCardIds.intersection(valid)
     } catch {
+      guard !Task.isCancelled else { return }
       errorMessage = error.localizedDescription
     }
   }
@@ -465,7 +469,14 @@ final class NativeClueCanvasModel: ObservableObject {
 struct NativeGatedHoldBannerView: View {
   let targetObligationIds: [String]
   let client: CoreClient
+  /// Finishing the earlier matter releases this one, so the banner reloads when Core reports a change.
+  var changes = 0
   let onChanged: () async -> Void
+
+  private struct ReloadKey: Equatable {
+    let ids: [String]
+    let changes: Int
+  }
 
   @State private var board: TaskCanvas?
   @State private var pausedByCard: [String: [String]] = [:]
@@ -507,10 +518,10 @@ struct NativeGatedHoldBannerView: View {
           NativeMarketFailure(message: errorMessage)
         }
       }
-      .task(id: targetObligationIds) { await reload() }
+      .task(id: ReloadKey(ids: targetObligationIds, changes: changes)) { await reload() }
     } else {
       Color.clear.frame(height: 0)
-        .task(id: targetObligationIds) { await reload() }
+        .task(id: ReloadKey(ids: targetObligationIds, changes: changes)) { await reload() }
     }
   }
 

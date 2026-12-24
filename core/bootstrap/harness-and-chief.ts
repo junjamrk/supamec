@@ -471,6 +471,7 @@ export function wireHarnessAndChief(params: {
     failMode: 'open',
     handler: (payload) => {
       if (!payload.chatReply) return
+      if (payload.receipt) refs.chats?.delivered(payload.owner, payload.target as Ref, payload.receipt as Ref)
       deferredAgency.cancelForConversation(payload.owner, payload.target, options.clock.now().getTime())
       const intent = outboundGate?.getIntent(payload.owner, payload.idempotencyKey)
       const op = intent?.op

@@ -10,7 +10,7 @@ import { projectReading } from '../reading/projection.ts'
 import { digestRequest, grounded, validHeading } from '../reading/window.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { typedBySender } from '../sessions/reply-context.ts'
-import { buildAutoScopedFacts, twinCards, twinPages, wakePages, wakeSources } from '../reading/twin.ts'
+import { buildAutoScopedFacts, pagesHold, twinCards, twinPages, wakePages, wakeSources } from '../reading/twin.ts'
 import { verifyEvidenceQuotes } from '../reading/decision.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isNativeMatterVisible } from '../personal/matters-projection.ts'
@@ -19,7 +19,7 @@ import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { candidateAt, readJudgment, replyTracking } from '../reading/rubric.ts'
 import { hostTimeZone } from '../clock.ts'
-import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
+import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, extractQuoted, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
 import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
 import type { LinkedSignal } from '../storage/chat-links.ts'
@@ -345,7 +345,7 @@ export function createBatchReader(input: {
       twin: { aboutYou: snapshot.aboutYou, person: snapshot.person, cards, recent: recent.map(({ at, own, text }) => ({ at, own, text: text.slice(0, 1200) })), ...(documents.length && { documents }) },
       // A file can hold more than the other person has seen, so the owner looks at a reply that drew on one.
       untrusted: untrusted || documents.length > 0,
-      current: () => frameCurrent() && isDeepStrictEqual(snapshot, pages()) && isDeepStrictEqual(documents, attached()),
+      current: () => frameCurrent() && pagesHold(snapshot, pages()) && isDeepStrictEqual(documents, attached()),
     }
   }
 
@@ -395,7 +395,7 @@ export function createBatchReader(input: {
         : ' The owner is waiting for a response. Only propose a short, polite question asking the other party for progress. If already answered return null.'
       const note = late.get(action.timerId ?? session)
       if (note) task.instruction += ` This check should have happened earlier. ${note}. Account for the time that has passed.`
-      const result = await models.extract(task, { ...context, stillAllowed })
+      const result = await extractQuoted(models, task, line.text, { ...context, stillAllowed })
       if (result.status !== 'answered' || !await verified()) continue
       const { replyText, quote } = result.answers
       const row = store.archive.forAccount(event, lane.scope)
@@ -471,11 +471,12 @@ export function createBatchReader(input: {
     evidence.include(l, access.version, batch.keys())
     const result = await models.extract(request(count), { ...context, stillAllowed: phase => evidence.valid(phase) })
     if (result.status === 'unavailable') {
-      if (result.reason === 'permission') await check()
-      return work.wait(job, result.reason)
+      if (result.reason !== 'permission') return work.wait(job, result.reason)
+      await check()
+      return work.outdated(job)
     }
     const renewed = await renewedSubjects(l, job, access, evidence)
-    if (!renewed) return work.wait(job, 'permission')
+    if (!renewed) return work.outdated(job)
     if (!renewed.size) return
     const at = now()
     // Resolve wire indexes against the original paid window, never a re-numbered subset.
@@ -549,14 +550,18 @@ export function createBatchReader(input: {
       permitsStage: () => hooks.permitsReading(l, job), onStart: call => work.start(job, call),
     })
     if (result.status === 'unavailable') {
-      if (result.reason === 'permission' && !excludeMuted(l, job)) await prepare(l, job, access)
+      if (result.reason === 'permission') {
+        if (!excludeMuted(l, job)) await prepare(l, job, access)
+        return work.outdated(job)
+      }
       work.wait(job, result.reason)
+      hooks.changed?.()
       if (result.reason === 'privacy') hooks.refuse(l, [...batch.values()], sensitivity)
       return
     }
     const now = clock.now().getTime()
     const renewed = await renewedSubjects(l, job, access, evidence)
-    if (!renewed) return work.wait(job, 'permission')
+    if (!renewed) return work.outdated(job)
     if (!renewed.size) return
     batch = renewed
     job = { ...job, ids: [...batch.keys()] }
@@ -566,6 +571,7 @@ export function createBatchReader(input: {
     }))
     const linked = new Map<Ref, LinkedSignal>()
     const choices: ChatVerdict[] = []
+    const uncertain: Ref[] = []
     const relationCitations = new Map<Ref, readonly { itemId: string; quote: string }[]>()
     const extractQuoteFor = async (msg: ChatLine) => {
       if (!sources.current(l, version) || !hooks.permitsReading(l, { stage: 'deep' })) return null
@@ -573,7 +579,7 @@ export function createBatchReader(input: {
         return embeddedDetail(model, msg, { sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, signal }).catch(() => null)
       }
       if (models) {
-        const ex = await models.extract(detailRequest(msg, false), {
+        const ex = await extractQuoted(models, detailRequest(msg, false), msg.text, {
           sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, signal,
           stillAllowed: () => evidence.valid(), permitsStage: () => hooks.permitsReading(l, { stage: 'deep' }),
         }).catch(() => null)
@@ -602,6 +608,7 @@ export function createBatchReader(input: {
         [{ itemId: id, sourceRef: id, text: message.text, trusted: true }], [{ itemId: id, quote: detailSnap.quote }],
       ).valid ? [{ itemId: id, quote: detailSnap.quote }] : undefined
       if (extractedCites) relationCitations.set(id, extractedCites)
+      if (needsProgQuote && !extractedCites && progAns?.type === 'choice' && progAns.choice === 'done') uncertain.push(id)
       const update = candidate?.scope === l.key && candidate.version === version &&
         progressAction(message, progAns, candidate, open, { proposedDueAt: detailSnap?.dueAt ?? null, citations: extractedCites })
       if (update) { choices.push(update); continue }
@@ -619,7 +626,7 @@ export function createBatchReader(input: {
       }
       if (action) choices.push(action)
     }
-    if (!evidence.valid()) { work.wait(job, 'permission'); return }
+    if (!evidence.valid()) { work.outdated(job); return }
     store.transaction(() => {
       const interval = hooks.intervalMs(l, job)
       const next = interval === undefined ? null : work.window(job, now, interval)
@@ -653,6 +660,7 @@ export function createBatchReader(input: {
         const source = attributed(result, kind === 'commitment' ? 'commitment' : 'needs_owner')
         work.finding(job, { id, kind, summary: signal.summary, quote: signal.quote, related: null }, now, source.call)
       }
+      for (const id of uncertain) work.note(job, id, now, '「' + batch.get(id)!.text.slice(0, 40) + '」像是办完了一件事，但没能在原话里核对到依据，所以没有自动了结')
       store.chats.finish(l.key, version, job.ids)
       hooks.resumeChecks(l, version)
     })

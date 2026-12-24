@@ -35,10 +35,24 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   var waitingFor: String? = nil
   var calendarReservationAccount: String? = nil
   var dueAt: String? = nil
+  var direction: String? = nil
+  struct Progress: Decodable, Equatable { let kind, event: String }
+  /// What the agent last read about this item from a message.
+  var progress: Progress? = nil
+  struct Resolution: Decodable, Equatable { let kind: String }
+  var resolution: Resolution? = nil
   var deadlineBasis: String? = nil
   let sourceTitle: EvidenceLabel?
   let id, state, conclusion, systemOfRecord: String
   let history: [Entry]
+
+  /// How a wrong "done" is taken back. A close the source itself reports has no way back from here.
+  enum Reopening: Equatable { case progress(String), owner }
+  var reopening: Reopening? {
+    guard state == "done" else { return nil }
+    if let progress, progress.kind == "done" { return .progress(progress.event) }
+    return resolution?.kind == "manual" ? .owner : nil
+  }
 
   func sameTask(as other: LedgerItem) -> Bool {
     // Only the observation time changes on every read.

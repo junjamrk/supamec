@@ -201,7 +201,9 @@ export function ownerResults(
     }
     return [{ ...item, readingLines }]
   })
-  return [...pending.reverse(), ...visible]
+  // What people said comes first. How much was spent reading it is a footnote.
+  const usageLast = (row: AutomationResult) => Number(row.note?.kind === 'usage')
+  return [...pending.reverse().sort((a, b) => usageLast(a) - usageLast(b)), ...visible]
 }
 
 /** Enrich only the manual owner's response. Keep SSE, system notifications and the saved briefing untouched. */

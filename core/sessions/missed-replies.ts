@@ -8,6 +8,11 @@ import type { Store } from '../storage/store.ts'
 import { suggestionsPaused } from './cards.ts'
 import type { SessionRecord } from './model.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
+
+const levelName: Record<AutonomyLevel, string> = {
+  observe: '只看', draft: '拟稿', ask: '询问', auto_undo: '自动 · 可撤回', silent_auto: '静默自动',
+}
 
 type Receipt = {
   store: Store; owner: string; source: string; member: Ref; version: string; row: Change; at: number
@@ -101,8 +106,8 @@ export function missedReplySuggestion(
           routineId: 'shadow-calibration',
           agentSpecId: '',
           at: sug.evaluatedAtMs,
-          title: `建议调高主动程度至 ${sug.recommendedLevel}`,
-          text: `最近 ${sug.comparedSampleCount} 条影子草稿与你的实际回复匹配率达 ${pct}%，可一键从 ${sug.currentLevel} 提升至 ${sug.recommendedLevel}。`,
+          title: `可以把主动程度调到「${levelName[sug.recommendedLevel]}」`,
+          text: `最近比对的 ${sug.comparedSampleCount} 次里，分身拟的回复有 ${pct}% 和你自己回的意思一致。可以从「${levelName[sug.currentLevel]}」调到「${levelName[sug.recommendedLevel]}」。`,
           session: true,
           briefing: false,
           lines: [],
@@ -117,10 +122,10 @@ export function missedReplySuggestion(
           routineId: 'shadow-calibration',
           agentSpecId: '',
           at: recent.evaluatedAtMs,
-          title: `已自动降级至 ${recent.recommendedLevel}`,
+          title: `主动程度已降到「${levelName[recent.recommendedLevel]}」`,
           text: recent.trigger === 'owner_undo'
-            ? `由于你撤回了自动发送草稿，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`
-            : `由于你自己回复的内容和草稿不同，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`,
+            ? `你撤回了一条自动发送，所以从「${levelName[recent.currentLevel]}」降了一级。`
+            : `你自己回的和分身拟的意思不同，所以从「${levelName[recent.currentLevel]}」降了一级。`,
           session: true,
           briefing: false,
           lines: [],

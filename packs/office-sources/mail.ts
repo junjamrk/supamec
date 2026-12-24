@@ -434,7 +434,7 @@ export const MAIL_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> 
     readOnly: true,
     allowedDomains: [],
     identityMode: 'owner',
-    note: 'Read-only access to inbox threads via JMAP or local IMAP CLI. Credentials stay strictly in SecretVault.',
+    note: '只读收件箱，不会发信。令牌只存在这台 Mac 的钥匙串或保险库里。',
   },
   trusted: false,
   localOnly: false,
@@ -734,12 +734,15 @@ export function createMailSource(opts: {
           state: 'input_required',
           step: 'configure',
           fields: [
-            { name: 'protocol', label: 'Protocol (jmap | imap_cli)', secret: false, placeholder: 'jmap' },
-            { name: 'accountEmail', label: 'Email address', secret: false, placeholder: 'you@example.com' },
-            { name: 'sessionUrl', label: 'JMAP Session URL (for jmap)', secret: false },
-            { name: 'token', label: 'API Token (for jmap)', secret: true },
+            { name: 'protocol', label: '邮箱用哪种方式连', secret: false, options: [
+              { value: 'jmap', label: 'JMAP（Fastmail 等）' },
+              { value: 'imap_cli', label: 'IMAP（要先装好并配置 himalaya）' },
+            ] },
+            { name: 'accountEmail', label: '邮箱地址', secret: false, placeholder: 'you@example.com' },
+            { name: 'sessionUrl', label: 'JMAP 会话地址（选 JMAP 时填）', secret: false },
+            { name: 'token', label: '访问令牌（选 JMAP 时填）', secret: true },
           ],
-          hint: 'Connect a read-only JMAP mailbox or local himalaya IMAP profile.',
+          hint: '只读，不会发信。令牌只存在这台 Mac 的钥匙串或保险库里。',
         }
       }
       if (parsed.data.protocol === 'jmap' && (!parsed.data.sessionUrl || !parsed.data.token)) {
@@ -763,7 +766,7 @@ export function createMailSource(opts: {
     name: 'Mail (JMAP / IMAP Read)',
     identity: 'owner',
     capabilities: { history: true, realtime: false, send: false, media: false },
-    risk: { level: 'medium', note: MAIL_SOURCE_DECLARATION.risk.note },
+    risk: { level: 'low', note: MAIL_SOURCE_DECLARATION.risk.note },
     trusted: false,
     localOnly: false,
     declaration: MAIL_SOURCE_DECLARATION,

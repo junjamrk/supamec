@@ -170,7 +170,7 @@ extension DeskStore {
     let body = PrepareDeliveryBody(requestId: UUID().uuidString, text: source.text, replyRevision: head.revision,
                                    obligations: source.members.map(\.obligation),
                                    knowledgeRevisions: source.knowledgeRevisions)
-    let draft = try await api.send(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
+    let draft = try await api.reply(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
     guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     guard draft.state == .draft else { throw NativeRoomFailure.message(draft.taskStatusKey) }
     guard !draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.version > 0,
@@ -197,7 +197,7 @@ extension DeskStore {
     guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     let body = DecideDeliveryBody(decision: approve ? .approve : .reject, version: draft.version,
                                   acknowledgedRedLines: approve && acknowledged)
-    let result = try await api.send(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
+    let result = try await api.reply(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
     guard result.id == draft.id, result.version == draft.version, result.channel == nil, result.messageId == nil,
           result.text.utf8.elementsEqual(draft.text.utf8) else { throw CoreError.badResponse }
     guard let inbox, let store = inbox.loadedSuperAgent, inbox.receiptVisibility == source.visibility,
@@ -422,6 +422,41 @@ extension DeskStore {
     }
   }
 
+  /// The owner says it is finished, whatever the source says. `reopen` takes it back.
+  func markDone(_ ep: DeskEpisode) async {
+    await change(ep) { [api] item in
+      guard item.state != "done" else { return }
+      _ = try await api.requestData(["api", "matters", item.id, "resolve"], method: "POST", body: Data("{}".utf8))
+    }
+  }
+
+  func reopen(_ ep: DeskEpisode) async {
+    await change(ep) { [api] item in
+      switch item.reopening {
+      case .progress(let event):
+        guard let version = item.actionVersion else { throw CoreError.badStatus(409) }
+        let body = try LedgerChoice.undoProgress(event: event).payload(version: version)
+        let _: LedgerItem = try await api.request(["api", "obligations", item.id, "actions"], body: body)
+      case .owner:
+        _ = try await api.requestData(["api", "matters", item.id, "reopen"], method: "POST", body: Data("{}".utf8))
+      case nil: return
+      }
+    }
+  }
+
+  private func change(_ ep: DeskEpisode, _ send: (LedgerItem) async throws -> Void) async {
+    do {
+      for item in ep.members { try await send(item) }
+      await refresh()
+    } catch CoreError.badStatus(409) {
+      await refresh()
+      errorMessage = sessionText("macLedgerActionChanged")
+    } catch {
+      await refresh()
+      errorMessage = sessionText("desk_done_failed")
+    }
+  }
+
   func applyCoreAction(_ ep: DeskEpisode, choice: LedgerChoice) async {
     do {
       for m in ep.members where m.actionVersion != nil {
@@ -494,7 +529,7 @@ extension DeskStore {
     let connection = SessionConnection(context, owner: owner)
     let visibility = inbox.receiptVisibility
     let generation = outboundGeneration
-    let prompt = sessionText("mac_room_rewrite", ["instruction": instruction, "draft": episode.plainDraftText])
+    let prompt = draftPrompt(instruction, draft: episode.plainDraftText, about: episode.title)
     guard prompt.utf16.count <= 4000 else {
       rewriteError = sessionText("mac_room_replyLimit")
       return false

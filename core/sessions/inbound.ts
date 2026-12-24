@@ -5,7 +5,8 @@ import { plainText, type Change, type Ref } from '../domain.ts'
 import type { SourceService } from '../connectors/source-service.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import { ambientRequest, type PerceptionJudge } from '../perception/judge.ts'
-import { outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
+import type { AskReason } from './ask-reasons.ts'
+import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import type { ModelPort } from '../ports.ts'
 import { collapseNoResponse } from '../proactivity/ambient-engagement.ts'
@@ -80,7 +81,8 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     const asked = selfText && !hasAiAvatarMarker(selfText) ? repliedTo(deps) : undefined
     if (asked?.content) {
       void learnFromOwnerReply({
-        store, gate, judge: store.context.services.judge, owner, session: target.record.id, level: target.record.level, at,
+        store, gate, judge: store.context.services.judge, owner, session: target.record.id, at,
+        level: target.record.level ?? deps.policyGate.resolveAutonomy(owner, 'reply_1to1', 'known_1to1').level,
         asked: { id: asked.id, text: plainText(asked.content) }, reply: { id: row.id, text: selfText }, sensitivity: deps.sensitivity,
       }).then(lowered => { if (lowered) deps.changed() }).catch(() => console.warn('Owner reply was not compared'))
     }
@@ -172,7 +174,7 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     store, sourceService, entry, reply.text, row.id, 'ask', 'inbound',
     undefined, isTimerFollowUp ? row.id : undefined,
   )
-  if (prepared?.task && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, task: prepared.task }
+  if (prepared?.task && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, task: prepared.task, ...(prepared.settles !== undefined && { settles: prepared.settles }) }
   if (followUp && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, followUp }
   const targetKind = seed.kind === 'person' ? 'dm' : 'group'
   const inboundModel = result.models[row.id] ?? model?.model
@@ -206,11 +208,10 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     if (!inboundContext.some(c => c.id === request.id)) inboundContext.push({ id: request.id, text: plainText(request.content) })
   }
   const trustedSource = isSourceTrusted(store, owner, source)
-  const untrustedInput = (!!request && !typedBySender(request, { trustedSource }))
-    || backlog || missingParent || !!edit || !trigger || !isDeepStrictEqual(row.content, trigger.content)
-    || !typedBySender(row, { trustedSource })
-    || span.some(item => !typedBySender(item.change, { trustedSource }))
-    || parents.some(parent => !typedBySender(parent, { trustedSource }))
+  const notTyped = [...(request ? [request] : []), row, ...span.map(item => item.change), ...parents]
+    .some(change => !typedBySender(change, { trustedSource }))
+  const changed = missingParent || !!edit || !trigger || !isDeepStrictEqual(row.content, trigger.content)
+  const untrustedInput = notTyped || backlog || changed
   if (prepared && (!await deps.verify() || !latest() || !prepared.current())) return
   const risk = prepared?.replyRisk
   // 新授权从这一次设置开始。早已入队的消息，不能因判断较慢而取得更高等级。
@@ -226,6 +227,14 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const needsReview = !!prepared && (risk === undefined || risk === 'unsure' || prepared.task?.recovered === true ||
     atReceipt === undefined || !Number.isSafeInteger(prepared.receivedAt) || prepared.receivedAt < atReceipt ||
     (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
+  const late = backlog || !!prepared && (prepared.task?.recovered === true || (!followUp && at - answerableAt > UNATTENDED_EXPIRATION_MS))
+  const askedBecause: AskReason[] = !isAutoLevel(level) ? [] : [
+    ...(notTyped || prepared?.untrusted || deps.sensitivity === 'l4' ? ['untrusted' as const] : []),
+    ...(late ? ['late' as const] : []),
+    ...(changed ? ['changed' as const] : []),
+    ...(prepared && (risk === undefined || risk === 'unsure') ? ['unsure' as const] : []),
+  ]
+  if (askedBecause.length && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, askedBecause }
   const boundMatterId = followUp?.matterId ?? prepared?.task?.item
   const scopedFacts = prepared?.scopedFacts ?? buildAutoScopedFacts(
     store,
@@ -262,13 +271,15 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     ...(inboundContext.length && { inboundContext }),
   })
   // E4: Also record sampled shadow draft on `draft` / `ask` sessions for match-rate calibration.
-  if ((entry.record.level === 'draft' || entry.record.level === 'ask') && reply.text.trim()) {
+  // A conversation that follows the table is sampled at the level the table gives it, or it could never be raised.
+  const practised = entry.record.level ?? level
+  if ((practised === 'draft' || practised === 'ask') && reply.text.trim()) {
     try {
       const calibrator = new ShadowAutonomyCalibrator(store.rawDb)
-      if (calibrator.shouldSample({ owner, sessionId: record.id, inboundEventId: row.id, level: entry.record.level, nowMs: at })) {
+      if (calibrator.shouldSample({ owner, sessionId: record.id, inboundEventId: row.id, level: practised, nowMs: at })) {
         calibrator.recordShadowDraft({
           owner, sessionId: record.id, inboundEventId: row.id,
-          sessionLevel: entry.record.level, draftText: reply.text, nowMs: at,
+          sessionLevel: practised, draftText: reply.text, nowMs: at,
         })
       }
     } catch {

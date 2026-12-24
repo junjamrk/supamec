@@ -252,16 +252,23 @@ function suggestionCard(ctx, suggestion, actions) {
   </article>`
 }
 
+/** Why this reply waits for the owner. A reason this client does not know yet is left out. */
+function askLine(s) {
+  const reasons = (s.askReasons ?? []).map(code => ['ask_' + code, t('ask_' + code)]).filter(([key, label]) => label !== key).map(([, label]) => label)
+  return reasons.length ? `<div class="text-xs" style="color:var(--pc-warn)">${t('ask_because', { reasons: reasons.join(isEn() ? ', ' : '、') })}</div>` : ''
+}
+
 function draftCard(ctx, s, assistant) {
   const { text, badge } = ctx
   const { title, sources, text: content } = s.draft
   const editable = (s.delivery || s.episodeId) && ctx.apiPost
   const unavailable = !s.delivery && s.episodeId && !outboundRequest(ctx.ui.data.episodes?.find(ep => ep.id === s.episodeId), ctx.ui.data, s)
   return `<article class="mec-focus-card">
-    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
+    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources && content ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
+    ${s.delivery ? askLine(s) : ''}
     <div class="mec-draft-box">
       <div class="between"><span class="text-xs bold">${t('conv_to')} · ${text(s.name)}</span><span class="text-xs muted">${t('conv_edit_hint')}</span></div>
-      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
+      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}" placeholder="${t('desk_no_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
     </div>
     <div class="between">
       <div class="row-wrap">${assistant ? button('btn-purple', 'dispatch', ctx.esc(t('conv_dispatch', assistant))) : ''}${!s.delivery && (ctx.reviseDraft || !ctx.ws.sessionsAvailable) ? button('btn-pill', 'softer', t('conv_softer')) : ''}${s.delivery ? button('btn-pill', 'ignore', t('conv_ignore')) : button('btn-pill', 'source', t('conv_context'))}</div>
@@ -288,6 +295,7 @@ function workStream(ctx, s, assistant) {
   const calibrationHtml = renderShadowCalibrationBannerHtml(s, s.calibration, ctx.esc)
   if (holdHtml) parts.push(holdHtml)
   if (calibrationHtml) parts.push(calibrationHtml)
+  for (const line of s.readingNotices ?? []) parts.push(note(text(line)))
   if (s.undo) parts.push(undoCard(ctx, s.undo))
   if (!s.delivery && s.replyStatusKey) parts.push(note(t(s.replyStatusKey)))
   if (s.draft) parts.push(draftCard(ctx, s, assistant))

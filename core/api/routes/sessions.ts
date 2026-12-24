@@ -9,6 +9,8 @@ import { applicationMessages } from '../../sessions/applications.ts'
 import { handleSessionActions } from './session-actions.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
+import { openWith } from '../../sessions/open-matters.ts'
+import { readingNotices } from '../../sessions/reading-notices.ts'
 import { dispatchSession, getSession, listSessions, patchSession } from './sessions.contract.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { hasHelperBinding } from '../../harness/helper-spec.ts'
@@ -100,12 +102,13 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
     reply(res, getSession, {
       ...(person && { person: {
         displayName: person.displayName, aliases: person.aliases, title: person.title, organization: person.organization,
-        waitingOnMe: person.waitingOnMe, waitingOnThem: person.waitingOnThem,
+        ...openWith(deps.store, owner, id, person),
         received, sent: person.evidence.length - received, evidence: person.evidence.slice(0, 128),
       } }),
       session: record, related: directory.related(id),
       results: [...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
       messages,
+      ...('streams' in seed && { reading: readingNotices(deps.store, owner, id, nowMs) }),
       ...(context && {
         replyRevision: context.revision,
         delivery: context.card && deliveryView(context.card, deps.outboundGate),

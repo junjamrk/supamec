@@ -583,7 +583,7 @@ func makeM4TempDir() throws -> URL {
     #expect(body["mainConversation"] == nil && body["history"] == nil && body["sessionId"] == nil)
     #expect(UUID(uuidString: body["requestId"] as? String ?? "") != nil)
     let prompt = try #require(body["question"] as? String)
-    #expect(prompt.contains("Make concise") && prompt.contains(episode.plainDraftText))
+    #expect(prompt.contains("Make concise") && prompt.contains(episode.plainDraftText.isEmpty ? episode.title : episode.plainDraftText))
   }
   #expect(M4MockCoreProtocol.calls(port: port).filter { $0.path == "/api/chief/ask" }.count == 2)
 

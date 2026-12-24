@@ -79,6 +79,6 @@ await demo(async ctx=>{
     assert.equal(current?.state,'confirmed')
     assert.equal(current?.level,'silent_auto')
     assert.equal(all.length,count+1)
-    assert.equal(all.at(-1).text,reply+(mode==='label'?'':' 〔AI分身 · h1〕'))
+    assert.equal(all.at(-1).text,reply+(mode==='label'?'':' 〔AI分身〕'))
   }
 },['--standard-briefing'])

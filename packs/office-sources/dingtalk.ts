@@ -110,8 +110,8 @@ export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
   const connectorId = 'dingtalk-dws'
   const cliFor = factory ?? localCli
   const login = localLogin({
-    connectorId, field: 'profile', label: 'DingTalk profile', placeholder: 'corpId:userId', selector: profile,
-    hint: 'Sign in with dws auth login and select the exact corpId:userId from dws profile list. Your administrator must enable access.',
+    connectorId, field: 'profile', label: '钉钉账号（corpId:userId）', placeholder: 'corpId:userId', selector: profile,
+    hint: '先在终端用 dws auth login 登录，再从 dws profile list 里抄下 corpId:userId。需要组织管理员开通权限。',
     async identify(selected) {
       const call = dws(cliFor(selected), selected)
       return identity((await call('contact', 'user', 'get-self')).data, selected)

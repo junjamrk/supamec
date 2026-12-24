@@ -5,7 +5,7 @@ import { taskPermit, taskTrigger } from './task-gate.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { parseGroundedDeadline, type ChatLine, type ChatScope } from '../derive/chat-intake.ts'
 import type { Store } from '../storage/store.ts'
-import { detailRequest } from './conversation.ts'
+import { detailRequest, extractQuoted } from './conversation.ts'
 import type { ReadingContext, ReadingModels } from './models.ts'
 import type { TwinContext } from './twin.ts'
 import type { ReadingWork, WorkBatch, WorkItem } from './work.ts'
@@ -56,24 +56,26 @@ export async function readDetail(
   if (bound && !permit) return work.wait(job, 'prerequisite')
   const material = draft ? await background(entry) : undefined
   const stillAllowed = () => (!permit || permit.current()) && (!material || material.current()) && context.stillAllowed?.() !== false
-  const reason = () => permit && !permit.current() ? 'prerequisite' : 'permission'
-  if (!stillAllowed()) return work.wait(job, reason())
-  const result = await models.extract(detailRequest(line, material?.twin ?? false), { ...context, stillAllowed })
+  const outdated = () => permit && !permit.current() ? work.wait(job, 'prerequisite') : work.outdated(job)
+  if (!stillAllowed()) return outdated()
+  const result = await extractQuoted(models, detailRequest(line, material?.twin ?? false), line.text, { ...context, stillAllowed })
   if (result.status === 'unavailable') {
-    if (result.reason === 'permission') await recheck()
-    return work.wait(job, result.reason === 'permission' ? reason() : result.reason)
+    if (result.reason !== 'permission') return work.wait(job, result.reason)
+    await recheck()
+    return outdated()
   }
-  if (!await recheck() || !stillAllowed()) return work.wait(job, reason())
+  if (!await recheck() || !stillAllowed()) return outdated()
   const { summary, quote, dueAt, replyText } = result.answers
   const at = now()
   const quoteValid = verifyEvidenceQuotes(
     [{ itemId: line.id, sourceRef: line.id, text: line.text, trusted: !(material?.untrusted) }],
     [{ itemId: line.id, quote }],
   ).valid
-  if (!quoteValid || (!draft && replyText) || !validHeading(store, line.id, summary, at)) {
-    return work.wait(job, 'invalid_response')
-  }
-  store.transaction(() => {
+  // Without the words that show it, a title or a deadline is not taken over. The matter keeps the message as its title,
+  // and a reply still reaches the owner, who reads both before anything is sent.
+  const heading = quoteValid && validHeading(store, line.id, summary, at)
+  if ((!draft && replyText) || !heading && !(draft && replyText)) return work.wait(job, 'invalid_response')
+  if (heading) store.transaction(() => {
     const saved = store.chats.atAnchor(job.scope, job.version, line.id)
     if (saved && !saved.signal.progress && saved.signal.kind !== 'resolution') {
       const deadline = parseGroundedDeadline(line.at, line.text, dueAt, scope.timeZone)
@@ -93,7 +95,7 @@ export async function readDetail(
     const published = await store.context.services.readingDraft?.({
       owner: scope.owner, connector: scope.connector, member: scope.sessionOwner, stream: scope.stream,
       version: job.version, event: trigger.id, rev: trigger.rev, receivedAt: entry.received, replyText, task: ticket,
-      replyRisk: result.answers.replyRisk,
+      replyRisk: heading ? result.answers.replyRisk : 'unsure', settles: heading && result.answers.settles,
       claimRevisions: material.claimRevisions,
       scopedFacts: material.scopedFacts,
       ...(shadowObserveSample ? { shadowOnly: true } : {}),

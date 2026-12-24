@@ -16803,6 +16803,30 @@
                     "placeholder": {
                       "type": "string",
                       "maxLength": 200
+                    },
+                    "options": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "value": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "label": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000
+                          }
+                        },
+                        "required": [
+                          "value",
+                          "label"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "minItems": 2,
+                      "maxItems": 12
                     }
                   },
                   "required": [
@@ -21653,7 +21677,7 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100000,
-                "default": 300
+                "default": 1200
               },
               "windowMinutes": {
                 "type": "integer",
@@ -38840,6 +38864,26 @@
               "type": "string"
             }
           },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "money",
+                "commitment",
+                "sensitive",
+                "first_contact",
+                "audience",
+                "untrusted",
+                "late",
+                "changed",
+                "unsure",
+                "unsupported",
+                "unconfirmed"
+              ]
+            },
+            "description": "Why this waits for the owner, when there is more to say than the level."
+          },
           "version": {
             "type": "integer"
           },
@@ -39711,6 +39755,44 @@
               ],
               "additionalProperties": false
             }
+          },
+          "reading": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "drafts_paused",
+                    "reading_limited",
+                    "paused",
+                    "local_only",
+                    "no_agent",
+                    "failed",
+                    "not_closed"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "exclusiveMinimum": true,
+                  "minimum": 0
+                },
+                "until": {
+                  "type": "integer",
+                  "description": "When the reading allowance renews, in epoch milliseconds."
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "count"
+              ],
+              "additionalProperties": false
+            },
+            "description": "What reading could not do for the newest messages, and why."
           },
           "session": {
             "$ref": "#/components/schemas/SessionRecord"
@@ -42268,6 +42350,14 @@
                 },
                 "detached": {
                   "type": "boolean"
+                },
+                "work": {
+                  "type": "string",
+                  "enum": [
+                    "running",
+                    "finished"
+                  ],
+                  "description": "What an assistant this was handed to is doing with it."
                 }
               },
               "required": [
@@ -43852,7 +43942,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100000,
-            "default": 300
+            "default": 1200
           },
           "windowMinutes": {
             "type": "integer",

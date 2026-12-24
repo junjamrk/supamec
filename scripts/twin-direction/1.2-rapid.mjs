@@ -38,7 +38,7 @@ await demo(async ctx=>{
     assert.equal(results.length,2)
     assert(Number(results[1].ts)*1000-prev>=1000)
     assert(results[1].text.includes(reply))
-    assert.equal(results[1].text,mode==='label'?reply:reply+' 〔AI分身 · h1〕')
+    assert.equal(results[1].text,mode==='label'?reply:reply+' 〔AI分身〕')
     const posts=(await deliveries()).filter(d=>d.text.includes(reply))
     assert.equal(posts.length,1)
     assert.equal(posts[0].state,'confirmed')

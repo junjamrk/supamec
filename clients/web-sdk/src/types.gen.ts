@@ -1144,6 +1144,10 @@ export type ConnectorSetupResult = {
     label: string
     secret: boolean
     placeholder?: string
+    options?: {
+      value: string
+      label: string
+    }[]
   }[]
   hint?: string
   artifact?: {
@@ -5659,6 +5663,8 @@ export type SessionDelivery = {
   level: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto"
   text: string
   redLines: string[]
+  /** Why this waits for the owner, when there is more to say than the level. */
+  reasons?: ("money" | "commitment" | "sensitive" | "first_contact" | "audience" | "untrusted" | "late" | "changed" | "unsure" | "unsupported" | "unconfirmed")[]
   version: number
   createdAt: number
   receipt?: string
@@ -5807,6 +5813,14 @@ export type SessionDetail = {
       pool: string | null
       lane: "live" | "history" | null
     }
+  }[]
+  /** What reading could not do for the newest messages, and why. */
+  reading?: {
+    code: "drafts_paused" | "reading_limited" | "paused" | "local_only" | "no_agent" | "failed" | "not_closed"
+    count: number
+    /** When the reading allowance renews, in epoch milliseconds. */
+    until?: number
+    text?: string
   }[]
   session: SessionRecord
   messages: SessionMessage[]
@@ -6348,6 +6362,8 @@ export type TaskCanvas = {
       ref: string
     }[]
     detached: boolean
+    /** What an assistant this was handed to is doing with it. */
+    work?: "running" | "finished"
   }[]
   needsOwner: string[]
   frames: {

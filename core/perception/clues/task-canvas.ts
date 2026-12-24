@@ -73,6 +73,13 @@ function membership(db: DatabaseSync, owner: string) {
   return { byTask, excluded }
 }
 
+/** What became of the cards that were handed to an assistant. */
+function dispatched(db: DatabaseSync, owner: string) {
+  const rows = db.prepare(`SELECT m.matter_id id, t.status FROM matters m JOIN shared_tasks t ON t.task_id=m.linked_harness_task_id
+    WHERE m.owner=? AND t.status<>'cancelled'`).all(owner)
+  return new Map(rows.map(row => [String(row.id), row.status === 'done' || row.status === 'ready_for_verification' ? 'finished' as const : 'running' as const]))
+}
+
 /** 先让账本验证来源。不得从未授权的线索摘要、未显示的相邻卡片或旧版本拼出标题。 */
 export function projectCanvas(
   store: Store,
@@ -190,7 +197,10 @@ export function projectCanvas(
   }
   const needsOwner = [...needs].sort()
   const positions = Object.fromEntries(Object.entries(links.positions()).filter(([id]) => byId.has(id)))
-  return { version: fingerprint([cards, frames, lines, needsOwner]), cards, frames, lines, needsOwner, positions, verificationIncomplete }
+  // An assistant getting on with it is no reason to refuse what the owner does next, so it is not part of the version.
+  const version = fingerprint([cards, frames, lines, needsOwner])
+  const work = dispatched(db, owner)
+  return { version, cards: cards.map(card => ({ ...card, ...(work.has(card.id) && { work: work.get(card.id)! }) })), frames, lines, needsOwner, positions, verificationIncomplete }
 }
 
 export async function taskCanvas(

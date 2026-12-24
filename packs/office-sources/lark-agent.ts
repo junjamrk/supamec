@@ -56,9 +56,9 @@ export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omi
   })
   const read = factory ?? readTransport
   const login = localLogin({
-    connectorId, field: 'account', label: 'LarkAgentX account', placeholder: 'default',
+    connectorId, field: 'account', label: 'LarkAgentX 的账号名', placeholder: 'default',
     selector: feedConfig.shape.account,
-    hint: 'Use your own LarkAgentX installation and sign in with lark auth qr. The unofficial client can put your account at risk.',
+    hint: '先在终端装好你自己的 LarkAgentX，用 lark auth qr 扫码登录，再填账号名。它不是飞书官方的客户端，账号有被限制的风险。',
     async identify(account) {
       const client = await read(settings(account))
       try {

@@ -88,7 +88,7 @@ function amount(role: string, usage: z.infer<typeof usageNote>['reading']) {
 }
 
 const modes = {
-  full: '已恢复正常阅读', no_deep: '已暂停精读', slow: '已放慢摘读', judge: '只做判断',
+  full: '已恢复正常阅读', no_deep: '额度快用完，已暂停拟稿', slow: '已放慢摘读', judge: '只做判断',
   rules: '只按规则处理', paused: '已暂停',
 } satisfies Record<Mode, string>
 
