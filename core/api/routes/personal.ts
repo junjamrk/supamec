@@ -15,6 +15,7 @@ import { messageRefSchema, streamSchema } from '../../domain.ts'
 import type { MessageContextAPI, MessageAccess } from '../message-context.ts'
 import type { InboxEvents } from '../../notifications/events.ts'
 import type { PersonalLedger } from '../../personal/ledger.ts'
+import { closeByOwner, reopenByOwner } from '../../personal/owner-closure.ts'
 import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import { reply, type RouteResponse } from '../contract.ts'
 import { respond } from '../context.ts'
@@ -119,20 +120,19 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       })
       return true
     }
-    if (path.length === 5 && path[3] && path[4] === 'resolve' && req.method === 'POST') {
+    if (ledger && path.length === 5 && path[3] && (path[4] === 'resolve' || path[4] === 'reopen') && req.method === 'POST') {
       if (req.headers.origin !== undefined && req.headers.origin !== 'http://' + req.headers.host) {
         respond(res, 403, { error: 'Forbidden' })
         return true
       }
-      const existing = matters.getMatter(access.owner, path[3])
-      if (!existing) { respond(res, 404, { error: 'Not found' }); return true }
-      const closed = matters.resolveMatter({
-        owner: access.owner,
-        matterId: path[3],
-        reason: 'completed',
-        nowMs: clock.now().getTime(),
-      })
-      respond(res, 200, closed)
+      const change = path[4] === 'resolve' ? closeByOwner : reopenByOwner
+      try { respond(res, 200, change(ledger, access.owner, path[3], clock.now().getTime())) }
+      catch (error) {
+        if (!(error instanceof CorrectionError)) throw error
+        respond(res, error.status, { error: error.message })
+        return true
+      }
+      events?.changed(access.owner)
       return true
     }
     respond(res, 404, { error: 'Not found' })

@@ -204,7 +204,16 @@ extension PersonalDeskConversation {
     .accessibilityIdentifier("queue.card." + ep.id)
     .accessibilityAddTraits(active ? .isSelected : [])
     .overlay(alignment: .bottomLeading) {
-      cardAction(info, ep: ep).padding(.leading, 12).padding(.bottom, 12)
+      HStack(spacing: 6) {
+        cardAction(info, ep: ep)
+        Button { Task { await desk.markDone(ep) } } label: {
+          Text(sessionText("desk_mark_done")).font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.muted)
+            .padding(.horizontal, 10).frame(height: 26).background(DeskColors.control(), in: Capsule())
+        }
+        .fixedSize()
+        .accessibilityIdentifier("queue.done." + ep.id)
+      }
+      .padding(.leading, 12).padding(.bottom, 12)
     }
     .shadow(color: active ? Theme.agent.opacity(0.08) : .clear, radius: 8, y: 2)
     .opacity(fading ? 0 : 1)

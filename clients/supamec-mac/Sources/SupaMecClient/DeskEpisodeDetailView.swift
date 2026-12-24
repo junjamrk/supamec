@@ -293,6 +293,13 @@ extension PersonalDeskConversation {
         .keyboardShortcut(.return, modifiers: .command)
         .accessibilityIdentifier("detail.send")
 
+        Button(ep.members.count > 1 ? sessionText("desk_mark_done_all", ["n": String(ep.members.count)])
+          : sessionText("desk_mark_done")) { Task { await desk.markDone(ep) } }
+          .font(Theme.font(12, .medium)).foregroundStyle(Theme.ink)
+          .padding(.horizontal, 12).frame(height: 32)
+          .background(DeskColors.control(), in: Capsule())
+          .accessibilityIdentifier("detail.done")
+
         Menu {
           Button(sessionText("desk_snooze_hour")) {
             Task { await desk.applyCoreSnooze(ep, choice: .hour, label: sessionText("desk_snooze_hour")) }
@@ -344,7 +351,8 @@ extension PersonalDeskConversation {
     } else if ep.coreBucket == .snoozed {
       summary = sessionText("desk_detail_snoozed", ["tag": ep.tag])
     } else if ep.status == .done {
-      summary = sessionText("desk_detail_completed")
+      summary = sessionText(ep.primary.reopening == .owner ? "desk_detail_completed_owner"
+        : ep.primary.reopening != nil ? "desk_detail_completed_said" : "desk_detail_completed")
     } else {
       summary = sessionText("desk_detail_monitoring")
     }
@@ -365,6 +373,12 @@ extension PersonalDeskConversation {
         Button(sessionText("desk_detail_undo_snooze")) { Task { await desk.applyCoreAction(ep, choice: .undo) } }
           .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
           .padding(.horizontal, 11).frame(height: 28).background(Theme.purple, in: Capsule())
+      }
+      if ep.members.contains(where: { $0.reopening != nil }) {
+        Button(sessionText("desk_reopen")) { Task { await desk.reopen(ep) } }
+          .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+          .padding(.horizontal, 11).frame(height: 28).background(Theme.purple, in: Capsule())
+          .accessibilityIdentifier("detail.reopen")
       }
       if ep.coreBucket == .snoozed {
         Button(sessionText("desk_detail_resume")) { Task { await desk.applyCoreAction(ep, choice: .resume) } }

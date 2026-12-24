@@ -422,6 +422,41 @@ extension DeskStore {
     }
   }
 
+  /// The owner says it is finished, whatever the source says. `reopen` takes it back.
+  func markDone(_ ep: DeskEpisode) async {
+    await change(ep) { [api] item in
+      guard item.state != "done" else { return }
+      _ = try await api.requestData(["api", "matters", item.id, "resolve"], method: "POST", body: Data("{}".utf8))
+    }
+  }
+
+  func reopen(_ ep: DeskEpisode) async {
+    await change(ep) { [api] item in
+      switch item.reopening {
+      case .progress(let event):
+        guard let version = item.actionVersion else { throw CoreError.badStatus(409) }
+        let body = try LedgerChoice.undoProgress(event: event).payload(version: version)
+        let _: LedgerItem = try await api.request(["api", "obligations", item.id, "actions"], body: body)
+      case .owner:
+        _ = try await api.requestData(["api", "matters", item.id, "reopen"], method: "POST", body: Data("{}".utf8))
+      case nil: return
+      }
+    }
+  }
+
+  private func change(_ ep: DeskEpisode, _ send: (LedgerItem) async throws -> Void) async {
+    do {
+      for item in ep.members { try await send(item) }
+      await refresh()
+    } catch CoreError.badStatus(409) {
+      await refresh()
+      errorMessage = sessionText("macLedgerActionChanged")
+    } catch {
+      await refresh()
+      errorMessage = sessionText("desk_done_failed")
+    }
+  }
+
   func applyCoreAction(_ ep: DeskEpisode, choice: LedgerChoice) async {
     do {
       for m in ep.members where m.actionVersion != nil {

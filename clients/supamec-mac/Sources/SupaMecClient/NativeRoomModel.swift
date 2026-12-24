@@ -417,6 +417,12 @@ final class NativeRoomModel: ObservableObject {
     }
   }
 
+  /// The task the card in front of the owner is about: the one a delivery answers, or the task itself.
+  var answering: DeskEpisode? {
+    guard let message = detail?.delivery?.messageId else { return episode }
+    return episodes.first { $0.members.allSatisfy { $0.history.contains { $0.evidence?.contains { $0.ref == message } == true } } }
+  }
+
   var draft: NativeRoomDraft? {
     if let card = detail?.delivery {
       guard card.channel == .needs, card.undo == nil else { return nil }

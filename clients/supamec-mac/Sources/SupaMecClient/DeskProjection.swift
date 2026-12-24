@@ -283,7 +283,9 @@ enum DeskProjection {
         let kind = entry.state == "done" ? "desk_timeline_done" : ev.observation != nil ? "desk_timeline_verified"
           : "desk_timeline_message"
         return DeskTimelineRow(
-          id: "\(item.id)-\(index)", at: parseISO(entry.occurredAt) ?? now, actor: person, kind: sessionText(kind),
+          id: "\(item.id)-\(index)", at: parseISO(entry.occurredAt) ?? now,
+          // What the owner owed is finished by the owner, in their own words or by hand.
+          actor: entry.state == "done" && (item.direction == "owe_other" || item.reopening == .owner) ? sessionText("conv_you") : person, kind: sessionText(kind),
           text: merged > 1 ? "\(conclusion(item))：\(entry.reason)" : entry.reason,
           item: item, entry: entry, observationRef: ev.observation, messageRef: ev.message)
       }

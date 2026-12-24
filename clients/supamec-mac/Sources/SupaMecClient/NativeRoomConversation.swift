@@ -163,7 +163,8 @@ struct NativeRoomConversation: View {
   @ViewBuilder private var conversation: some View {
     NativeGatedHoldBannerView(
       targetObligationIds: detail.session.episodeIds ?? [],
-      client: room.context.client
+      client: room.context.client,
+      changes: desk.coreChanges
     ) {
       await desk.refresh()
       room.load()
@@ -409,6 +410,10 @@ struct NativeRoomConversation: View {
             Button(sessionText("conv_softer")) { room.askChief(revise: draft, softer: true) }
               .disabled(room.draftText(draft).isEmpty)
               .accessibilityIdentifier("delivery.softer." + draft.id)
+          }
+          if let ep = room.answering {
+            Button(sessionText("desk_mark_done")) { Task { await desk.markDone(ep); room.load() } }
+              .accessibilityIdentifier("delivery.done." + draft.id)
           }
           switch draft.origin {
           case .episode(let id, _, _, _):

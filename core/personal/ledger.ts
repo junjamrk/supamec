@@ -35,7 +35,7 @@ function applyMatterClosure(closures:ReturnType<typeof loadResolvedMatterStatuse
     {state:'done',occurredAt:new Date(closed.resolvedAtMs).toISOString(),reason:'Unified matter resolved',evidence:item.evidence}]}
 }
 export class PersonalLedger {
-  private store:Store
+  readonly store:Store
   private caps:Capabilities
   private replies?:ReplySource
   readonly chats?:ChatWorker
