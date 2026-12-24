@@ -29,6 +29,7 @@ import {
   isChatDelivery,
   labelForSend,
   type GateContext,
+  runtimeDefaults,
 } from './gate-helpers.ts'
 import {
   RECOVERY_APPROVAL_TTL_MS,
@@ -181,6 +182,7 @@ export class OutboundGate {
       // Only explicit `requireIndependentReview: false` opt-out disables independent review.
       requireIndependentReview: deps.requireIndependentReview ?? true,
       observeOnly: deps.observeOnly,
+      observeByDefault: deps.observeByDefault,
       sleep: deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve())),
       nowMs,
     }
@@ -225,18 +227,16 @@ export class OutboundGate {
     return listReviewAuditReceipts(this.ctx.store.rawDb, owner, intentKey)
   }
 
+  get observeLocked(): boolean {
+    return this.ctx.observeOnly === true
+  }
+
   getRuntimeMode(owner: string): OutboundRuntimeConfigRecord {
-    return this.ctx.store.getRuntimeMode(owner, {
-      defaultLiveWrites: this.ctx.observeOnly !== true,
-      ...(this.ctx.breaker ? this.ctx.breaker.defaultThresholds : {}),
-    })
+    return this.ctx.store.getRuntimeMode(owner, runtimeDefaults(this.ctx))
   }
 
   setRuntimeMode(owner: string, patch: UpdateOutboundRuntimeConfigInput): OutboundRuntimeConfigRecord {
-    return this.ctx.store.setRuntimeMode(owner, patch, this.ctx.nowMs(), {
-      defaultLiveWrites: this.ctx.observeOnly !== true,
-      ...(this.ctx.breaker ? this.ctx.breaker.defaultThresholds : {}),
-    })
+    return this.ctx.store.setRuntimeMode(owner, patch, this.ctx.nowMs(), runtimeDefaults(this.ctx))
   }
 
   evaluateDraftPlan(

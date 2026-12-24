@@ -30,6 +30,7 @@ import {
   recordOutcome,
   reconcileSubmitted,
   type GateContext,
+  runtimeDefaults,
 } from './gate-helpers.ts'
 import type {
   ApprovalInput,
@@ -170,7 +171,7 @@ function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?:
   const { owner, target, sourceAuto, sendChannel, autonomy } = intent
   const now = ctx.nowMs()
   if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-  const runtimeMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+  const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) return 'observe_mode_active'
   const matterBlock = boundMatterBlockReason(ctx, intent)
   if (matterBlock) return matterBlock
@@ -491,7 +492,7 @@ export async function runApproveAndSubmitFlow(
   if (ctx.store.isStopped(owner)) {
     throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
   }
-  const runtimeMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+  const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) {
     throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
   }
@@ -618,7 +619,7 @@ export async function runApproveAndSubmitFlow(
   // Blocker #6 fix: Re-verify `isStopped`, `liveWrites`, writer identity & session permit INSIDE `claimSubmission`!
   const manualGuard = (): boolean => {
     if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-    const liveMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+    const liveMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
     if (!liveMode.liveWrites) {
       throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
     }

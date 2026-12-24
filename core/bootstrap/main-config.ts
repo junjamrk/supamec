@@ -57,7 +57,8 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
   dbPath: z.string().trim().min(1).optional(),
   apiPort: z.number().int().min(0).max(65535).default(8766),
   timeZone: z.string().trim().min(1).default(DEFAULT_TIME_ZONE),
-  observeOnly: z.boolean().default(false),
+  observeOnly: z.boolean().default(false).describe('Never send from this process, whatever mode was saved.'),
+  observeByDefault: z.boolean().default(false).describe('Observe until the owner turns sending on.'),
   selfIds: z.array(z.string().trim().min(1)).default([]),
   packs: z.object({
     enabled: z.array(z.string().trim().min(1)).default(() => [...enabledPackIds]),
@@ -191,6 +192,7 @@ export interface CoreCliOverrides {
   profile?: CoreProfile
   configPath?: string
   observeOnly?: boolean
+  observeByDefault?: boolean
   apiPort?: number
   dbPath?: string
   stateDir?: string
@@ -218,6 +220,8 @@ export function parseCoreCliArgs(argv: readonly string[]): CoreCliOverrides {
       out.configPath = arg.slice('--config='.length)
     } else if (arg === '--observe-only') {
       out.observeOnly = true
+    } else if (arg === '--observe-default') {
+      out.observeByDefault = true
     } else if (arg === '--no-observe-only' || arg === '--live') {
       out.observeOnly = false
     } else if (arg === '--port' && argv[i + 1]) {

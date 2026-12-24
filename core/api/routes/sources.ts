@@ -327,7 +327,9 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
           return true
         }
         if (parsed.data.action === 'install') {
-          respond(res, 200, await installLaunchAgent({ repoRoot, stateDir, keepAwake: parsed.data.keepAwake }))
+          respond(res, 200, await installLaunchAgent({
+            repoRoot, stateDir, keepAwake: parsed.data.keepAwake, observeOnly: deps.outboundGate?.observeLocked,
+          }))
         } else if (parsed.data.action === 'uninstall') {
           respond(res, 200, await uninstallLaunchAgent())
         } else {

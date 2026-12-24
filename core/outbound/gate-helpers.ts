@@ -17,6 +17,7 @@ import {
 } from '../proactivity/anti-pingpong.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { capPlanByAutonomy } from './autonomy-cap.ts'
+import type { OutboundRuntimeDefaults } from './intent-store-channels.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import type { SourceAutoContext, TargetKind } from './intent-types.ts'
 import type { AutoSendBreaker } from './breaker.ts'
@@ -61,8 +62,18 @@ export interface GateContext {
   independentReviewer?: import('../contracts/plan-to-nine.ts').IndependentReviewerPort
   requireIndependentReview?: boolean
   observeOnly?: boolean
+  observeByDefault?: boolean
   sleep: (ms: number) => Promise<void>
   nowMs: () => number
+}
+
+/** An explicit observe-only start is a lock; an observing default yields to the owner's saved choice. */
+export function runtimeDefaults(ctx: Pick<GateContext, 'observeOnly' | 'observeByDefault' | 'breaker'>): OutboundRuntimeDefaults {
+  return {
+    defaultLiveWrites: !ctx.observeOnly && !ctx.observeByDefault,
+    observeLocked: ctx.observeOnly === true,
+    ...(ctx.breaker ? ctx.breaker.defaultThresholds : {}),
+  }
 }
 
 export function validateParticipants(refs: readonly Ref[] | undefined, label: string): Ref[] | undefined {

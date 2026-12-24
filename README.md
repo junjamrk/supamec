@@ -38,7 +38,7 @@ MEC_CODESIGN_IDENTITY="Developer ID Application: …" MEC_NOTARY_PROFILE=supamec
   bash clients/supamec-mac/scripts/build-app.sh --release --notarize
 ```
 
-不带 `--core` 打开时，应用复用 `~/.mec` 上已在运行的 Core，否则自行启动内置 Core，退出时一并停止，日志在 `~/.mec/logs/core.log`。内置 Core 默认观察模式；设置 `MEC_CORE_MODE=live` 或偏好项 `supamec.core.liveWrites` 后开启外发，每次外发仍受自主等级矩阵约束。`MEC_NODE_BINARY` 指定打包用的 Node，须为 nodejs.org 官方构建。
+不带 `--core` 打开时，应用复用 `~/.mec` 上已在运行的 Core，否则自行启动内置 Core，退出时一并停止，日志在 `~/.mec/logs/core.log`。内置 Core 默认观察模式，在界面里打开发送后会记住；`MEC_CORE_MODE=live` 直接以可发送启动，`MEC_CORE_MODE=observe`（等同 `--observe-only`）则本次运行无论之前如何设置都不外发。开启外发后，每次外发仍受自主等级矩阵约束。`MEC_NODE_BINARY` 指定打包用的 Node，须为 nodejs.org 官方构建。
 
 真实派工需要另行配置执行模型和对应授权。标准安装不包含组织内部的业务包、训练数据或账号凭据。飞书个人账号通过你自行安装的 [LarkAgentX](docs/IM-PROTOCOL.md#飞书) 接入，也可改用官方飞书 CLI。公开快照不包含早期私有 Git 对象，[迁移实验](docs/VERIFIED-TRANSFER.md)区分了可直接复现的项目与需要历史仓库的项目。
 

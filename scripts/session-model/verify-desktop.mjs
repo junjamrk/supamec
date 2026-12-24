@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 // Simulate only the process boundary. No Core, network, desktop helper or user settings.
-for (const mode of ['--observe-only', '--live']) {
+for (const mode of ['--observe-default', '--observe-only', '--live']) {
   const home = mkdtempSync(join(tmpdir(), 'desktop smoke-'))
   const bin = join(home, 'bin')
   const state = join(home, 'state')
@@ -26,7 +26,7 @@ exec /bin/sleep 8`)
   stub(helper, 'touch "$HOME/invoked"; exit 1')
   stub(join(app, 'SupaMecMac'), `[[ "$1" == "--core" && "$2" == "http://127.0.0.1:8766" ]]
 [[ "$MEC_STATE_DIR" == "$HOME/state" && ! -e "$HOME/invoked" ]]`)
-  execFileSync('/bin/bash', [join(scripts, 'run-desktop.bash'), mode], {
+  execFileSync('/bin/bash', [join(scripts, 'run-desktop.bash'), ...(mode === '--observe-default' ? [] : [mode])], {
     cwd: home, timeout: 6000, env: { HOME: home, MEC_CORE_TOKEN: 'fixture', MEC_STATE_DIR: state,
       MEC_COMPUTER_HELPER: '/unused', PATH: bin + ':/usr/bin:/bin' },
   })

@@ -8,6 +8,7 @@
   <array>
     <string>{{NODE_BIN}}</string>
     <string>{{MAIN_JS}}</string>
+    <string>--observe-default</string>
   </array>
   <key>WorkingDirectory</key>
   <string>{{REPO_ROOT}}</string>

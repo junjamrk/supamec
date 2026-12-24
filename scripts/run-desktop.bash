@@ -6,8 +6,8 @@ set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PORT="${MEC_CORE_PORT:-8766}"
 STATE_DIR="${MEC_STATE_DIR:-$HOME/.mec}"
-MODE_FLAG="--observe-only"
-MODE_LABEL="Observe-Only"
+MODE_FLAG="--observe-default"
+MODE_LABEL="Observe until turned on"
 REBUILD=0
 BUILD_CONFIG="--debug"
 
@@ -49,7 +49,8 @@ Usage: dev-desktop.sh [--port <port>] [--state-dir <dir>] [--observe-only|--live
 Default port: 8766
 Default state dir: ~/.mec
 Modes:
-  --observe-only   Observe-Only mode (default, fail-closed outbound)
+  (default)        Observe until sending is turned on in the app
+  --observe-only   Never send, even if sending was turned on before
   --live           Gate-Protected Live mode (outbound policy gate active)
 EOF
       exit 0

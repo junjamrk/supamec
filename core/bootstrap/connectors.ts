@@ -23,6 +23,7 @@ import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inb
 import { SensorBus } from '../connectors/sensor-bus.ts'
 import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-runner.ts'
 import { extractConnectorMeta } from '../connectors/source-runner-helpers.ts'
+import type { OutboundRuntimeDefaults } from '../outbound/intent-store-channels.ts'
 import type { Store } from '../storage/store.ts'
 import type { CardSource } from '../watch/card-source.ts'
 import { runIsolatedGit } from '../workspace/isolated-git.ts'
@@ -32,9 +33,10 @@ export interface EngineAutoSendConnectorDeps {
   owner: string
   store: {
     getAllowRiskAutoSend?(owner: string): boolean
-    getRuntimeMode?(owner: string, opts?: { defaultLiveWrites?: boolean }): { liveWrites: boolean }
+    getRuntimeMode?(owner: string, opts?: OutboundRuntimeDefaults): { liveWrites: boolean }
   }
   observeOnly?: boolean
+  observeByDefault?: boolean
   manualConnector: OutboundConnector
   autoSendConnector?: OutboundConnector
   channelRouter?: OutboundChannelRouter
@@ -44,7 +46,9 @@ export interface EngineAutoSendConnectorDeps {
 export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps): OutboundConnector {
   const isObserveModeActive = () =>
     typeof deps.store.getRuntimeMode === 'function'
-      ? !deps.store.getRuntimeMode(deps.owner, { defaultLiveWrites: deps.observeOnly !== true }).liveWrites
+      ? !deps.store.getRuntimeMode(deps.owner, {
+          defaultLiveWrites: !deps.observeOnly && !deps.observeByDefault, observeLocked: deps.observeOnly === true,
+        }).liveWrites
       : deps.observeOnly === true
   if (typeof deps.store.getRuntimeMode !== 'function' && deps.observeOnly === true) {
     return { write: async () => ({ state: 'unsupported' }), reconcile: async () => ({ state: 'unknown' }) }
@@ -405,6 +409,7 @@ export async function wireOutboundChannelRouterAndGate(params: {
       owner: config.owner,
       store: store.outbound,
       observeOnly,
+      observeByDefault: config.outbound.observeByDefault,
       manualConnector: config.outbound.connector,
       autoSendConnector: explicitAutoConnector,
       channelRouter,
@@ -420,6 +425,7 @@ export async function wireOutboundChannelRouterAndGate(params: {
       openLoops,
       clock: options.clock,
       observeOnly,
+      observeByDefault: config.outbound.observeByDefault,
       breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true }),
       drafts: store.personal.drafts,
       approvalTtlMs: config.outbound.approvalTtlMs,
