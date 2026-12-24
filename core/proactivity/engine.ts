@@ -679,6 +679,14 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
       for (const i of pendingMe) addToClue(i.id, i.title, 'pending_me')
       for (const i of waitingOther) addToClue(i.id, i.title, 'waiting_other')
       for (const i of brief) addToClue(i.id, i.title, 'brief')
+      // A clue with one item left in this briefing says nothing the item does not say itself.
+      for (const [key, group] of grouped) {
+        if (group.clueId === null || group.items.length > 1) continue
+        grouped.delete(key)
+        const loose = grouped.get('__unclustered__') ?? { clueId: null, clueTitle: '独立事项', items: [] }
+        loose.items.push(...group.items)
+        grouped.set('__unclustered__', loose)
+      }
       const sorted = [...grouped.values()].sort((a, b) =>
         Number(a.clueId === null) - Number(b.clueId === null) || b.items.length - a.items.length,
       )
