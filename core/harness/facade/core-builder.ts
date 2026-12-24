@@ -12,6 +12,8 @@ import {
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
+import { isChiefSpec } from '../chief-spec.ts'
+import { SKILL_READING_TOOLS } from '../skill-access.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
 import { repositoryTestCommand } from '../host-checks.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
@@ -268,7 +270,8 @@ export function createHarnessCoreState(
         if (!live?.enabled || pinned.specId !== node.agentSpecId || live.owner !== store.getRun(node.runId)?.owner) return new Set()
         for (const spec of [pinned, live]) {
           if (spec.tools.length > 0 && !spec.tools.includes('*')) {
-            allowed = new Set([...allowed].filter((t) => spec.tools.some((p) => matchesToolPattern(t, p))))
+            allowed = new Set([...allowed].filter((t) => spec.tools.some((p) => matchesToolPattern(t, p))
+              || (isChiefSpec(spec) && SKILL_READING_TOOLS.includes(t))))
           }
           const toolsDeny = spec.toolsDeny
           if (toolsDeny && toolsDeny.length > 0) {
@@ -287,6 +290,7 @@ export function createHarnessCoreState(
           // A workspace change can remove a skill, but cannot lift its tool restrictions.
           const active = loader.namesForWorkspace(grants, node.cwd)
           for (const tool of allowed) {
+            if (SKILL_READING_TOOLS.includes(tool)) continue
             if (!loader.isToolAllowed(tool, grants) || !loader.isToolAllowed(tool, active)) allowed.delete(tool)
           }
         }

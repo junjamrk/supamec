@@ -22,7 +22,10 @@ type SkillGrants = (context: ToolExecutionContext) => readonly string[]
 
 export function createSkillTools(loader?: SkillLoader, grants?: SkillGrants): CanonicalToolDescriptor[] {
   function check(ctx: ToolExecutionContext, name: string, tool: string) {
-    if (grants && (!grants(ctx).includes(name) || loader?.isToolAllowed(tool, [name]) === false)) {
+    // `allowed-tools` limits the work done under a skill, not reading the skill itself. Core's own playbooks
+    // list only the tools they use, and refusing to open them for that would hide every one of them.
+    const blocked = tool === 'run_skill_script' && loader?.isToolAllowed(tool, [name]) === false
+    if (grants && (!grants(ctx).includes(name) || blocked)) {
       throw new ToolPolicyBlockedError('policy_denied', tool, 'Skill not enabled for this session')
     }
   }

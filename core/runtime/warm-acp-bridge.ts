@@ -8,6 +8,7 @@ import {
   type HarnessSession,
 } from '../harness/schema.ts'
 import { CHIEF_DEFAULT_MCP_TOOLS, isChiefSpec } from '../harness/chief-spec.ts'
+import { SKILL_READING_TOOLS, grantedSkills } from '../harness/skill-access.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../harness/types.ts'
 import {
   normalizeWorkspacePermission,
@@ -62,14 +63,12 @@ export function resolveChiefExternalTools(
   if (core.toolRegistry) {
     for (const tool of core.toolRegistry.list()) {
       if (DIRECT_FS_OR_SHELL_TOOLS.includes(tool.name)) continue
-      if (SKILL_TOOL_NAMES.includes(tool.name) && !(spec.skills?.length)) continue
       candidates.add(tool.name)
     }
   }
-  const allowed = [...core.resolveSessionAllowedTools(session, [...candidates])]
-  return spec.skills?.length
-    ? allowed
-    : allowed.filter(name => !SKILL_TOOL_NAMES.includes(name))
+  const readable = Boolean(core.skillLoader && grantedSkills(core.store, core.skillLoader, session.sessionId, spec.owner).length)
+  return [...core.resolveSessionAllowedTools(session, [...candidates])].filter(name =>
+    !SKILL_TOOL_NAMES.includes(name) || Boolean(spec.skills?.length) || (readable && SKILL_READING_TOOLS.includes(name)))
 }
 
 export function shouldKeepAcpSessionWarm(

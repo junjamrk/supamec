@@ -130,5 +130,5 @@ export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => un
     }
     throw Error(`timed out waiting for ${what}`)
   }
-  return { eventually, clock, conversation, connectConversation, runNightly, daemon, store, owner, harness, calls, api, connectReader, stateDir }
+  return { url, request, eventually, clock, conversation, connectConversation, runNightly, daemon, store, owner, harness, calls, api, connectReader, stateDir }
 }

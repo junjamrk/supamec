@@ -6,26 +6,31 @@ import { AsyncEventQueue, type RuntimeAdapter, type RuntimeEvent, type RuntimeSt
 /** A coding agent the test finishes by hand. */
 export class ScriptedAgent {
   readonly started: RuntimeStartInput[] = []
+  readonly id: string
+  readonly adapter: RuntimeAdapter
   private calls = 0
   private readonly queues = new Map<string, AsyncEventQueue<RuntimeEvent>>()
 
-  readonly adapter: RuntimeAdapter = {
-    id: 'acp:worker',
-    probe: async () => ({ available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro', 'seatbelt_rw'] }),
-    start: async input => {
-      this.started.push(input)
-      const queue = new AsyncEventQueue<RuntimeEvent>()
-      this.queues.set(input.sessionId, queue)
-      queue.push({ type: 'started', ...this.base(input.sessionId, input.runId) })
-      return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'acp:worker', sandboxTier: input.sandboxTier, nativeSessionId: `native-${input.sessionId}` }
-    },
-    steer: async () => {},
-    abort: async (handle, reason) => {
-      this.queues.get(handle.sessionId)?.push({ type: 'aborted', ...this.base(handle.sessionId, handle.runId), reason: reason ?? 'aborted' })
-      this.queues.get(handle.sessionId)?.close()
-    },
-    dispose: async handle => { this.queues.get(handle.sessionId)?.close() },
-    events: handle => this.queues.get(handle.sessionId)!,
+  constructor(id = 'acp:worker') {
+    this.id = id
+    this.adapter = {
+      id,
+      probe: async () => ({ available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro', 'seatbelt_rw'] }),
+      start: async input => {
+        this.started.push(input)
+        const queue = new AsyncEventQueue<RuntimeEvent>()
+        this.queues.set(input.sessionId, queue)
+        queue.push({ type: 'started', ...this.base(input.sessionId, input.runId) })
+        return { sessionId: input.sessionId, runId: input.runId, runtimeId: id, sandboxTier: input.sandboxTier, nativeSessionId: `native-${input.sessionId}` }
+      },
+      steer: async () => {},
+      abort: async (handle, reason) => {
+        this.queues.get(handle.sessionId)?.push({ type: 'aborted', ...this.base(handle.sessionId, handle.runId), reason: reason ?? 'aborted' })
+        this.queues.get(handle.sessionId)?.close()
+      },
+      dispose: async handle => { this.queues.get(handle.sessionId)?.close() },
+      events: handle => this.queues.get(handle.sessionId)!,
+    }
   }
 
   /** Reports one tool call, as an ACP agent does while it works. */
@@ -46,7 +51,7 @@ export class ScriptedAgent {
   }
 
   private base(sessionId: string, runId: string) {
-    return { sessionId, runId, runtimeId: 'acp:worker', ts: new Date().toISOString() }
+    return { sessionId, runId, runtimeId: this.id, ts: new Date().toISOString() }
   }
 }
 

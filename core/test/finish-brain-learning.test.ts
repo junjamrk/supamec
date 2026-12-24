@@ -224,3 +224,35 @@ describe('skills learned from real runs', () => {
     assert.doesNotMatch(text, /allowed-tools/u, "an agent's own tools must not become a limit")
   })
 })
+
+describe('an agent Chief', () => {
+  it('sees the playbooks and can open one on a default install, but cannot run skill scripts', async (t) => {
+    const brain = await bootBrain(t, learner(() => undefined))
+    const agent = new ScriptedAgent('acp:claude-code')
+    brain.daemon.runtimeRegistry()!.register(agent.adapter)
+    const asked = brain.api('/api/chief/ask', { body: { question: 'Research three options for me' } })
+    await brain.eventually(() => agent.started.length === 1, 'the Chief')
+    const turn = agent.started[0]!
+    assert.match(turn.systemPrompt ?? '', /multi-source-research/u)
+
+    let id = 0
+    const call = async (method: string, params: Record<string, unknown>, session?: string) => {
+      const response = await brain.request(`${brain.url}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${turn.envAllowlist!.MEC_SESSION_TOKEN}`, 'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream', ...(session ? { 'Mcp-Session-Id': session } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: id += 1, method, params }),
+      })
+      return { session: response.headers.get('mcp-session-id') ?? undefined, text: await response.text() }
+    }
+    const { session } = await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'chief', version: '1' } })
+    const tools = (await call('tools/list', {}, session)).text
+    assert.match(tools, /"name":"read_skill"/u)
+    assert.doesNotMatch(tools, /"name":"run_skill_script"/u)
+    assert.match((await call('tools/call', { name: 'read_skill', arguments: { name: 'multi-source-research' } }, session)).text, /multi-source-research/u)
+    agent.finish(turn.sessionId, 'Here are three options.')
+    await asked
+  })
+})
