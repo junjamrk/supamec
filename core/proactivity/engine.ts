@@ -24,7 +24,6 @@ import {
   type AttentionIntentKind,
   type PresenceSnapshot,
 } from './attention.ts'
-import { hoursUntilNextBriefing } from './attention-math.ts'
 import {
   DeferredAgency,
   DeferredAgencyCoordinator,
@@ -169,6 +168,10 @@ export interface ProactiveCandidateInput {
   vipWeight?: number
   intent?: AttentionIntentKind
   ddlHours?: number
+  /** Someone cannot continue until the owner acts. */
+  someoneBlocked?: boolean
+  /** Typed judgement: does waiting for the next briefing make things worse? */
+  judgedWorse?: boolean
   confidence?: AttentionConfidence
   preDraftText?: string
   directAutoSendWithoutGate?: boolean
@@ -319,8 +322,6 @@ export function evaluateProactiveTrigger(
     severity: input.severity,
   }, store.context?.packRegistry.allUrgentCategories())
 
-  const timeToNextBriefingHours = hoursUntilNextBriefing(input.nowMs, policy.timeZone)
-  const blocksDownstreamCount = attention?.countBlockedDownstreamMatters(input.owner, input.ref) ?? 0
   const attentionDecision = attention?.evaluate(
     {
       owner: input.owner,
@@ -338,8 +339,9 @@ export function evaluateProactiveTrigger(
       intent: effectiveIntent,
       isP0: whitelistedP0,
       ddlHours: input.ddlHours,
-      timeToNextBriefingHours,
-      blocksDownstreamCount,
+      weighWaiting: true,
+      someoneBlocked: input.someoneBlocked,
+      judgedWorse: input.judgedWorse,
       confidence: input.confidence,
       scopeKey: input.groupKey,
       ref: input.ref,

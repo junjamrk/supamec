@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   DEADLINE_ALERT_MS,
-  evaluateWaitUntilBriefingCost,
-  hoursUntilNextBriefing,
+  assessWait,
+  type WaitAssessment,
 } from './attention-math.ts'
 import { AttentionEngine } from './attention.ts'
 import { formatDayUtcOrZoned } from './routine-evaluators.ts'
@@ -37,6 +37,7 @@ export interface RoutineScanHost {
   listRoutines(owner: string, opts?: { kind?: RoutineRecord['kind']; state?: RoutineRecord['state'] }): RoutineRecord[]
   updateRoutine(routineId: string, patch: UpdateRoutineInput): RoutineRecord | null
   recordSuccess(routineId: string, at?: number): RoutineRecord | null
+  nextBriefingAt?(owner: string, nowMs: number): number | undefined
   trigger?: (routine: RoutineRecord, key: string) => Promise<AutomationDispatchResult>
 }
 
@@ -112,13 +113,12 @@ export async function runSlaDueScanFlow(
   const items = [...host.collectSlaCandidates(owner), ...(opts.extraItems ?? [])]
   const results: SlaEscalationResult[] = []
   const day = formatDayUtcOrZoned(nowMs, opts.timeZone)
-  const attention = new AttentionEngine(host.db, { timeZone: opts.timeZone, nowMs: () => nowMs })
+  const attention = new AttentionEngine(host.db, { timeZone: opts.timeZone, nowMs: () => nowMs, nextBriefingAt: host.nextBriefingAt })
   // E3 (Major #13): Use dynamic daily attention budget rather than a rigid fixed cap of 5
   // (honoring explicit caller override when supplied).
   const quotaCap = opts.interruptPerWorkday !== undefined
     ? Math.max(0, opts.interruptPerWorkday)
     : attention.getDynamicDailyBudget(owner, { nowMs })
-  const nextBriefingHours = hoursUntilNextBriefing(nowMs, opts.timeZone)
 
   // Major #17 (E3): Rank ALL eligible SLA candidates by briefing horizon + downstream impact
   // BEFORE reserving limited dynamic daily interrupt quota!
@@ -127,13 +127,10 @@ export async function runSlaDueScanFlow(
     .map(item => {
       const resolved = resolveSlaStep(item.dueAtMs, nowMs)
       const blocksDownstreamCount = attention.countBlockedDownstreamMatters(owner, item.itemId)
-      const waitCheck = evaluateWaitUntilBriefingCost({
+      const waitCheck = assessWait({
         ddlHours: (item.dueAtMs - nowMs) / 3_600_000,
-        timeToNextBriefingHours: nextBriefingHours,
+        hoursToNextBriefing: attention.hoursToNextBriefing(owner, nowMs),
         blocksDownstreamCount,
-        intent: 'decision',
-        vipWeight: 1.5,
-        confidence: 0.9,
       })
       return { item, resolved, blocksDownstreamCount, waitCheck }
     })
@@ -141,11 +138,11 @@ export async function runSlaDueScanFlow(
       item: SlaCandidateItem
       resolved: { step: SlaEscalationStep; tone: SlaEscalationTone }
       blocksDownstreamCount: number
-      waitCheck: ReturnType<typeof evaluateWaitUntilBriefingCost>
+      waitCheck: WaitAssessment
     } => entry.resolved !== null)
     .sort((a, b) =>
       b.blocksDownstreamCount - a.blocksDownstreamCount
-      || b.waitCheck.waitCostScore - a.waitCheck.waitCostScore
+      || b.waitCheck.rank - a.waitCheck.rank
       || a.item.dueAtMs - b.item.dueAtMs,
     )
 

@@ -33,6 +33,7 @@ import { DeferredAgencyCoordinator, evaluateProactiveTrigger, isDeepCodingApp, i
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { chatAudienceScope } from '../proactivity/perception-bridge-helpers.ts'
+import { nextBriefingAt } from '../proactivity/automation-catalog.ts'
 import { RoutineScheduler, type RoutineRecord } from '../proactivity/routines.ts'
 import type { Store } from '../storage/store.ts'
 import { createRoutineExecutor, startEngineBackgroundTimers, type RoutineTriggerExecOptions } from './timers-and-routines.ts'
@@ -122,6 +123,7 @@ export function wireProactivitySubsystems(params: {
     initiativeFor: (owner, scope) => policyGate.resolveDials(owner, scope ? [scope] : []).initiative.value,
     timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone ?? hostTimeZone(),
     nowMs: () => options.clock.now().getTime(),
+    nextBriefingAt: (owner, at) => nextBriefingAt(routineScheduler, owner, at),
   })
 
   const deferredAgency = new DeferredAgencyCoordinator(store, {

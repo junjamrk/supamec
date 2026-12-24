@@ -49,6 +49,9 @@ function notify(host: Host, alert: Alert, nowMs: number) {
     isBoss: false, senderId: sender, accountId: account, category: kind,
     alert: { ...alert, active:attentionEngine.ownerWasActive(owner,nowMs) },
     ...(kind === 'waiting' && (alert.urgent || frequency === 'more') && { severity:'urgent' }),
+    ...(alert.urgent && { someoneBlocked:true }),
+    // An owner who asked for more reminders has already said that waiting is worse.
+    ...(kind === 'waiting' && frequency === 'more' && { judgedWorse:true }),
     ...(due != null && { ddlHours: (due-nowMs) / 3_600_000 }),
   }, { ...policy, attentionEngine, frontApp: policy.getFrontApp?.() ?? policy.frontApp })
   if (decision.action !== 'notify_now' || decision.attention?.delivery !== 'mac') return

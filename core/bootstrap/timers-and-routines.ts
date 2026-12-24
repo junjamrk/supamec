@@ -381,7 +381,8 @@ export function startEngineBackgroundTimers(params: {
                           owner: targetOwner,
                           recipientKey: alert.sessionId ?? targetOwner,
                           kind: 'alert',
-                          urgent: false,
+                          // It already passed the interrupt rule, quiet hours and the attention budget.
+                          urgent: true,
                           coalesceKey: `session_alert:${alert.id}`,
                           payload: { __sessionAlert: true, alert },
                           nowMs: options.clock.now().getTime(),
