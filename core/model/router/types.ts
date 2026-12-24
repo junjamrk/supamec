@@ -134,7 +134,8 @@ export const customProviderConfigSchema = z.object({
 }).strict()
 
 export const providersStoreSchema = z.object({
-  reading: sourceSelection.optional(),
+  /** Absent until a reader is first chosen. `null` means the owner turned reading off, or what they chose is gone. */
+  reading: sourceSelection.nullish(),
   shadow: sourceSelection.optional(),
   subscriptions: z.array(z.string()).optional(),
   /** Optional HTTP/HTTPS proxy URL and npm registry mirror for installs & provider requests (A7). */

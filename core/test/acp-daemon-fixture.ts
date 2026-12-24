@@ -39,6 +39,8 @@ export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {
         watchAgentSpecs: false, watchWorkspace: false, workspaceDir: workspace,
         acpAgents: ([
           { name: 'stub', env: {} },
+          // Shares its id with a program in the product's table, so Core treats it as a subscription.
+          { name: 'gemini', env: {} },
           { name: 'stub-claude', env: { STUB_NAME: '@agentclientprotocol/claude-agent-acp', STUB_MODES: 'auto,default,plan' } },
         ] satisfies { name: string; env: Record<string, string> }[]).map(({ name, env }) => ({
           name, command: process.execPath, env: { STUB_LOG: log, ...env } as Record<string, string>,
@@ -71,6 +73,13 @@ export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {
     daemon, root, state, workspace, url, api, stop, patchChief,
     ask: (question: string, extra: Record<string, unknown> = {}) =>
       api('POST', '/api/chief/ask', { question, mainConversation: true, requestId: randomUUID(), ...extra }),
+    /** What the owner reads in the chief's room. */
+    conversation: async (): Promise<string[]> => {
+      const { sessions } = (await api('GET', '/api/sessions')).body
+      const room = sessions.find((s: { specId?: string }) => s.specId === chiefSpecId(OWNER))
+      const { messages } = (await api('GET', `/api/sessions/${room.id}`)).body
+      return messages.map((m: { text: string }) => m.text)
+    },
     log: (): StubLogEntry[] => existsSync(log)
       ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as StubLogEntry) : [],
   }

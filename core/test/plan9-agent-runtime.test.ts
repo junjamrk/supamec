@@ -642,11 +642,11 @@ describe('Plan-to-Nine Track A: A7/A8/A9 Mirror, ACP Registry, Probes, A9 Routin
     assert.throws(() => connections.setNetworkConfig({ proxyUrl: 'socks5://127.0.0.1:1080' }), (e: unknown) => e instanceof ConnectionError && e.message === 'connection_invalid')
     assert.throws(() => connections.setNetworkConfig({ proxyUrl: 'file:///etc/passwd' }), (e: unknown) => e instanceof ConnectionError && e.message === 'connection_invalid')
     connections.setSubscriptionOptIn('codex', true, true)
-    assert.deepEqual(resolveUnattendedRoutingPriority(JSON.parse(readFileSync(join(dir, 'providers.json'), 'utf8')), stubPrograms, access).map(r => r.tier), ['api_key', 'antigravity', 'opted_in_subscription'])
+    assert.deepEqual(resolveUnattendedRoutingPriority(JSON.parse(readFileSync(join(dir, 'providers.json'), 'utf8')), stubPrograms, access).map(r => r.tier), ['api_key', 'opted_in_subscription'])
 
-    // Dropping provider secret causes selection('reading') to fall back to Antigravity (never returning broken provider!).
+    // A chosen reader that lost its key stops; nothing else starts reading in its place.
     secrets.clear()
-    assert.deepEqual(connections.selection('reading'), { kind: 'program', id: 'antigravity', model: '' })
+    assert.equal(connections.selection('reading'), undefined)
   })
 
   it('macOS Keychain pure-Node /usr/bin/security fallback round-trips 0x hex, quotes & UTF-8 without corruption', { skip: !DARWIN }, (t) => {

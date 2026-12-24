@@ -1,3 +1,4 @@
+import { chiefSpecId } from '../harness/chief-spec.ts'
 import { resolveInboxSourceRuntime, InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { parseQuietHoursSpec } from '../proactivity/scheduler/outbox-scheduler.ts'
 import { runFullRetentionPass } from '../proactivity/scheduler/retention-bridge.ts'
@@ -102,6 +103,13 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
     routine: RoutineRecord,
     triggerOpts?: RoutineTriggerExecOptions,
   ): Promise<unknown> => {
+    // Reading automations choose their own source. "Run now" has the owner waiting for it.
+    if (!routine.match?.builtin && !routine.lastOccurrenceKey?.startsWith('manual:')) {
+      const spec = store.harness.getAgentSpec(routine.agentSpecId ?? chiefSpecId(routine.owner))
+      if (spec && store.context.services.connections?.allowsUnattended(spec.runtimeId) === false) {
+        throw Error(`${spec.name} runs on a subscription that is not enabled for unattended work. Turn it on in Connections`)
+      }
+    }
     if (!routine.plan && delegationCoordinator) {
       const delegated = await delegationCoordinator.executeRoutineDelegation(routine, triggerOpts)
       if (delegated.kind !== 'unhandled') {

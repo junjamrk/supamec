@@ -94,23 +94,13 @@ export function resolveUnattendedRoutingPriority(
   }
 
   const programList = programs?.list() ?? []
-  const agy = programList.find(p => p.id === 'antigravity' && p.state === 'ready' && p.canRead && programs?.reader('antigravity'))
-  if (agy) {
-    candidates.push({
-      priority: priority++,
-      tier: 'antigravity',
-      selection: { kind: 'program', id: 'antigravity', model: '' },
-      reason: 'Antigravity ready and readable (preferred over consumer CLI subscriptions)',
-    })
-  }
-
-  for (const subId of settings.subscriptions ?? []) {
-    if (subId === 'antigravity') continue
+  const optedIn = [...settings.subscriptions ?? []].sort((a, b) => Number(b === 'antigravity') - Number(a === 'antigravity'))
+  for (const subId of optedIn) {
     const prog = programList.find(p => p.id === subId && p.state === 'ready' && p.canRead && programs?.reader(subId))
     if (!prog) continue
     candidates.push({
       priority: priority++,
-      tier: 'opted_in_subscription',
+      tier: subId === 'antigravity' ? 'antigravity' : 'opted_in_subscription',
       selection: { kind: 'program', id: subId, model: '' },
       reason: `Owner explicitly opted in '${subId}' for unattended background work`,
     })
@@ -146,7 +136,8 @@ function detach(settings: FileState, id: string) {
     if (settings.roleOverrides && entry?.providerId === id) delete settings.roleOverrides[role]
   }
   settings.fallbacks = settings.fallbacks?.filter(f => f.providerId !== id)
-  if (matches(settings.reading, id)) delete settings.reading
+  // Another saved key was not chosen for private messages, so it does not take over. With none left, the next one may.
+  if (matches(settings.reading, id)) settings.reading = settings.customProviders.length ? null : undefined
   if (matches(settings.shadow, id)) delete settings.shadow
 }
 
@@ -347,14 +338,26 @@ export class ProviderConnections {
   selection(role: 'reading' | 'shadow' = 'reading'): SourceSelection | undefined {
     const settings = this.read()
     const explicit = settings[role]
-    if (explicit && this.isSelectionAvailable(settings, explicit)) return explicit
-    if (role !== 'reading') return explicit && this.isSelectionAvailable(settings, explicit) ? explicit : undefined
+    if (explicit) return this.isSelectionAvailable(settings, explicit) ? explicit : undefined
+    // Only an owner who never chose a reader gets one picked for them.
+    if (role !== 'reading' || explicit === null) return undefined
     const ranked = resolveUnattendedRoutingPriority(
       settings,
       this.options.store.context.services.programs,
       this.options.access,
     )
     return ranked[0]?.selection
+  }
+
+  /**
+   * Whether work the owner is not waiting for may run on this runtime. A saved key or a local model is theirs to
+   * spend; a subscription program needs its own switch.
+   */
+  allowsUnattended(runtimeId: string): boolean {
+    if (!runtimeId.startsWith('acp:') || runtimeId.startsWith('acp:provider:')) return true
+    const id = runtimeId.slice('acp:'.length)
+    if (!this.options.store.context.services.programs?.list().some(program => program.id === id)) return true
+    return this.read().subscriptions?.includes(id) === true
   }
 
   private inUse(settings: FileState): Set<string> {
@@ -531,7 +534,7 @@ export class ProviderConnections {
       selectChief(settings, chief)
       // A7/A8: Auto-bind `reading` alongside `thinking` on connect() whenever `reading` is unset,
       // so newly connected API-key users immediately get background reading without a second step.
-      if (!settings.reading) {
+      if (settings.reading === undefined) {
         settings.reading = { kind: 'provider', id, model: activate.model }
       }
     }
@@ -561,8 +564,7 @@ export class ProviderConnections {
       if (!program || (purpose === 'thinking' ? !['ready', 'unknown'].includes(program.state) : !directory?.reader(selected.id))) {
         throw new ConnectionError('program_unavailable', 409)
       }
-      // Antigravity is a first-class native agent; other consumer CLI subscriptions require explicit unattended opt-in (A9).
-      if (purpose !== 'thinking' && selected.id !== 'antigravity' && !settings.subscriptions?.includes(selected.id)) {
+      if (purpose !== 'thinking' && !settings.subscriptions?.includes(selected.id)) {
         if (!input.subscriptionAcknowledged) throw new ConnectionError('subscription_notice', 409)
         settings.subscriptions = [...(settings.subscriptions ?? []), selected.id]
       }
@@ -574,7 +576,8 @@ export class ProviderConnections {
       selectChief(settings, selected)
       this.commit(settings, [], selected)
     } else {
-      settings[purpose] = selected ?? undefined
+      if (purpose === 'reading') settings.reading = selected
+      else settings.shadow = selected ?? undefined
       if (settings.reading && settings.shadow && JSON.stringify(settings.reading) === JSON.stringify(settings.shadow)) {
         if (purpose === 'shadow') throw new ConnectionError('same_source')
         delete settings.shadow
@@ -593,7 +596,7 @@ export class ProviderConnections {
     if (enabled) current.add(clean)
     else {
       current.delete(clean)
-      if (settings.reading?.kind === 'program' && settings.reading.id === clean) delete settings.reading
+      if (settings.reading?.kind === 'program' && settings.reading.id === clean) settings.reading = null
       if (settings.shadow?.kind === 'program' && settings.shadow.id === clean) delete settings.shadow
     }
     settings.subscriptions = [...current]

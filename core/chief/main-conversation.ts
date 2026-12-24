@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { isSensitivityPermitted } from '../harness/schema.ts'
-import type { HarnessStore } from '../harness/store.ts'
+import type { HarnessSession } from '../harness/schema.ts'
+import type { HarnessStore, WakeupQueueItem } from '../harness/store.ts'
 import type { SensitivityLevel } from '../tools/registry.ts'
 import { ChiefSpecError } from './dispatch.ts'
 
@@ -71,4 +72,32 @@ export function carriedConversation(db: DatabaseSync, store: HarnessStore, owner
     messages.push({ role: 'assistant', content: row.answer.slice(0, 4000), at: Number(row.updated_at) })
   }
   return { messages, taints }
+}
+
+/**
+ * Puts finished assistants' own results in the conversation without running the chief, for a chief on a
+ * subscription the owner has not enabled for unattended work.
+ */
+export function postChildResults(
+  store: HarnessStore, owner: string, session: HarnessSession, wakeups: readonly WakeupQueueItem[], requestId: string, nowMs: number,
+): string | undefined {
+  const lines = wakeups.flatMap(({ kind, payload, sourceSessionId }) => {
+    if (kind !== 'child_completed' && kind !== 'child_blocked') return []
+    const specId = sourceSessionId ? store.getSession(sourceSessionId)?.agentSpecId : undefined
+    const name = (specId && store.getAgentSpec(specId, { includeDeleted: true })?.name) || '助手'
+    const { summary, reason } = (payload ?? {}) as { summary?: unknown; reason?: unknown }
+    const detail = [summary, reason].find(text => typeof text === 'string' && text.trim())
+    return [`${name}${kind === 'child_completed' ? '已完成' : '停下了'}${detail ? `：${String(detail).trim()}` : ''}`]
+  })
+  if (!lines.length || store.getDurableRequest(owner, 'chief_ask', requestId)) return undefined
+  const answer = lines.join('\n')
+  store.runInTransaction(() => {
+    store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: answer }, nowMs)
+    store.upsertDurableRequest({
+      owner, scope: 'chief_ask', requestId, status: 'completed', sessionId: session.sessionId, nowMs,
+      responseJson: JSON.stringify({ answer, citations: [] }),
+      ...(session.sessionId.startsWith(mainSessionPrefix) ? { mainQuestion: '' } : {}),
+    })
+  })
+  return answer
 }
