@@ -1,22 +1,7 @@
-import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain-memory-controls.ts'
-import type { HarnessRun, HarnessSession } from './schema.ts'
-import {
-  HarnessPolicyError,
-  type HarnessCoreState,
-  type LaunchSessionInput,
-  type QueuedSessionLaunch,
-} from './types.ts'
-
-export interface RunControlRecord {
-  runId: string
-  owner: string
-  paused: boolean
-  pauseReason: string
-  budgetCeilingUsd: number | null
-  estimatedCostUsd: number
-  actualCostUsd: number
-  updatedAt: number
-}
+import { drainConcurrencyQueue, enqueueSessionForConcurrency } from './launch-queue.ts'
+import { computeRunCosts, getRunControlRecord, saveRunControlPatch, sessionEffectiveCostUsd } from './run-controls.ts'
+import type { HarnessSession } from './schema.ts'
+import { HarnessPolicyError, type HarnessCoreState, type LaunchSessionInput } from './types.ts'
 
 export type RunCockpitStage =
   | 'planning'
@@ -76,288 +61,6 @@ export interface RunCockpitView {
   }
 }
 
-export function setDeferredTaskLaunch(core: HarnessCoreState, sessionId: string, launch: LaunchSessionInput): void {
-  core.deferredTaskLaunches.set(sessionId, { ...launch })
-}
-
-export function takeDeferredTaskLaunch(core: HarnessCoreState, sessionId: string): LaunchSessionInput | undefined {
-  const found = core.deferredTaskLaunches.get(sessionId)
-  core.deferredTaskLaunches.delete(sessionId)
-  return found
-}
-
-export function isSessionQueued(core: HarnessCoreState, sessionId: string): boolean {
-  return core.queuedLaunches.some(q => q.sessionId === sessionId)
-}
-
-export function cancelQueuedSessionLaunch(core: HarnessCoreState, sessionId: string): boolean {
-  let removed = false
-  for (let i = core.queuedLaunches.length - 1; i >= 0; i -= 1) {
-    if (core.queuedLaunches[i]!.sessionId === sessionId) {
-      core.queuedLaunches.splice(i, 1)
-      removed = true
-    }
-  }
-  takeDeferredTaskLaunch(core, sessionId)
-  return removed
-}
-
-/**
- * Synchronous slot-reservation admission controller (`G3`):
- * Atomically checks active + reserved launching sessions against `maxConcurrentSessions`
- * and reserves `sessionId` in `core.launchingSessions` before any async `await`.
- */
-export function tryAcquireConcurrencySlot(core: HarnessCoreState, sessionId: string): boolean {
-  if (core.executions.has(sessionId) || core.launchingSessions.has(sessionId)) {
-    return false
-  }
-  const sess = core.store.getSession(sessionId)
-  const selfCountedInDb = Boolean(sess && sess.state === 'running' && sess.hasLiveExec)
-  const activeGlobal = Math.max(
-    0,
-    core.store.countActiveGlobalSessions() - (selfCountedInDb ? 1 : 0),
-    core.executions.size - (core.executions.has(sessionId) ? 1 : 0),
-  )
-  if (activeGlobal + core.launchingSessions.size >= core.maxConcurrentSessions) {
-    return false
-  }
-  core.launchingSessions.add(sessionId)
-  return true
-}
-
-function getStoreDb(core: HarnessCoreState) {
-  const raw = (core.store as unknown as { rawDb?: import('node:sqlite').DatabaseSync; db?: import('node:sqlite').DatabaseSync })
-  return raw.rawDb ?? raw.db ?? core.appStore?.rawDb
-}
-
-export function getRunControlRecord(core: HarnessCoreState, run: Pick<HarnessRun, 'runId' | 'owner'>): RunControlRecord {
-  const db = getStoreDb(core)
-  const now = core.nowMs()
-  if (!db) {
-    return {
-      runId: run.runId, owner: run.owner, paused: false, pauseReason: '',
-      budgetCeilingUsd: null, estimatedCostUsd: 0, actualCostUsd: 0, updatedAt: now,
-    }
-  }
-  ensureBrainMemoryControlsSchema(db)
-  const row = db.prepare('SELECT * FROM harness_run_controls WHERE run_id = ?').get(run.runId) as Record<string, unknown> | undefined
-  if (!row) {
-    return {
-      runId: run.runId, owner: run.owner, paused: false, pauseReason: '',
-      budgetCeilingUsd: null, estimatedCostUsd: 0, actualCostUsd: 0, updatedAt: now,
-    }
-  }
-  return {
-    runId: String(row.run_id),
-    owner: String(row.owner),
-    paused: Number(row.paused ?? 0) === 1,
-    pauseReason: String(row.pause_reason ?? ''),
-    budgetCeilingUsd: row.budget_ceiling_usd == null ? null : Number(row.budget_ceiling_usd),
-    estimatedCostUsd: Number(row.estimated_cost_usd ?? 0),
-    actualCostUsd: Number(row.actual_cost_usd ?? 0),
-    updatedAt: Number(row.updated_at ?? now),
-  }
-}
-
-export function saveRunControlPatch(
-  core: HarnessCoreState,
-  run: Pick<HarnessRun, 'runId' | 'owner'>,
-  patch: Partial<Pick<RunControlRecord, 'paused' | 'pauseReason' | 'budgetCeilingUsd' | 'estimatedCostUsd' | 'actualCostUsd'>>,
-): RunControlRecord {
-  const db = getStoreDb(core)
-  const now = core.nowMs()
-  const cur = getRunControlRecord(core, run)
-  const next: RunControlRecord = {
-    ...cur,
-    ...(patch.paused !== undefined ? { paused: patch.paused } : {}),
-    ...(patch.pauseReason !== undefined ? { pauseReason: patch.pauseReason } : {}),
-    ...(patch.budgetCeilingUsd !== undefined ? { budgetCeilingUsd: patch.budgetCeilingUsd } : {}),
-    ...(patch.estimatedCostUsd !== undefined ? { estimatedCostUsd: patch.estimatedCostUsd } : {}),
-    ...(patch.actualCostUsd !== undefined ? { actualCostUsd: patch.actualCostUsd } : {}),
-    updatedAt: now,
-  }
-  if (db) {
-    ensureBrainMemoryControlsSchema(db)
-    db.prepare(`
-      INSERT INTO harness_run_controls(
-        run_id, owner, paused, pause_reason, budget_ceiling_usd, estimated_cost_usd, actual_cost_usd, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(run_id) DO UPDATE SET
-        paused = excluded.paused,
-        pause_reason = excluded.pause_reason,
-        budget_ceiling_usd = excluded.budget_ceiling_usd,
-        estimated_cost_usd = excluded.estimated_cost_usd,
-        actual_cost_usd = excluded.actual_cost_usd,
-        updated_at = excluded.updated_at
-    `).run(
-      next.runId, next.owner, next.paused ? 1 : 0, next.pauseReason,
-      next.budgetCeilingUsd, next.estimatedCostUsd, next.actualCostUsd, now,
-    )
-  }
-  return next
-}
-
-export function isHarnessRunPaused(core: HarnessCoreState, runId: string): boolean {
-  const run = core.store.getRun(runId)
-  if (!run || run.state === 'stopped' || run.outboxFrozen) return false
-  return getRunControlRecord(core, run).paused
-}
-
-export function sessionEffectiveCostUsd(s: Pick<HarnessSession, 'costUsd' | 'usedTokens'>): number {
-  const sCost = Number(s.costUsd ?? 0)
-  if (Number.isFinite(sCost) && sCost > 0) return sCost
-  if (s.usedTokens > 0) return (s.usedTokens / 1_000_000) * 3.0
-  return 0
-}
-
-export function computeRunCosts(core: HarnessCoreState, run: HarnessRun, sessions?: readonly HarnessSession[]) {
-  const list = sessions ?? core.store.listSessions({ runId: run.runId })
-  const ctrl = getRunControlRecord(core, run)
-  let effectiveActualUsd = 0
-  for (const s of list) {
-    effectiveActualUsd += sessionEffectiveCostUsd(s)
-  }
-  const actualCostUsd = Number(effectiveActualUsd.toFixed(6))
-  const plannedHelpers = Math.max(1, list.filter(s => s.depth > 0).length)
-  const budgetEstimate = run.budgetTokens > 0
-    ? Math.min((run.budgetTokens / 1_000_000) * 3.0, plannedHelpers * 0.05)
-    : plannedHelpers * 0.02
-  const estimatedCostUsd = Number(Math.max(actualCostUsd, ctrl.estimatedCostUsd || budgetEstimate).toFixed(6))
-  const budgetExceeded =
-    (ctrl.budgetCeilingUsd !== null && ctrl.budgetCeilingUsd > 0 && actualCostUsd >= ctrl.budgetCeilingUsd)
-    || (run.budgetTokens > 0 && run.usedTokens >= run.budgetTokens)
-  return {
-    actualCostUsd,
-    estimatedCostUsd,
-    budgetCeilingUsd: ctrl.budgetCeilingUsd,
-    budgetExceeded,
-  }
-}
-
-export function enqueueSessionForConcurrency(
-  core: HarnessCoreState,
-  item: { runId: string; sessionId: string; op?: 'launch' | 'resume'; launch: LaunchSessionInput; reason?: string },
-): void {
-  const existingIdx = core.queuedLaunches.findIndex(q => q.sessionId === item.sessionId)
-  const prior = existingIdx >= 0 ? core.queuedLaunches[existingIdx] : undefined
-  const entry: QueuedSessionLaunch = {
-    runId: item.runId,
-    sessionId: item.sessionId,
-    op: item.op ?? prior?.op ?? 'launch',
-    launch: item.op === 'resume' && prior?.op === 'launch' ? prior.launch : item.launch,
-    enqueuedAt: core.nowMs(),
-    reason: item.reason ?? 'queued_for_concurrency',
-  }
-  if (entry.op === 'resume' && prior?.op === 'launch') {
-    // Session had never launched before pause; keep it as a fresh launch
-    entry.op = 'launch'
-  }
-  if (existingIdx >= 0) core.queuedLaunches[existingIdx] = entry
-  else core.queuedLaunches.push(entry)
-  core.store.updateSession(
-    item.sessionId,
-    {
-      state: 'waiting',
-      hasLiveExec: false,
-      blockedReason: null,
-      summary: item.reason === 'run_paused' ? 'Queued (run paused)' : 'Queued (awaiting concurrency slot)',
-    },
-    entry.enqueuedAt,
-  )
-  core.emitAndRecordEvent({
-    runId: item.runId,
-    sessionId: item.sessionId,
-    kind: 'session.queued',
-    payload: { reason: entry.reason, op: entry.op, queueDepth: core.queuedLaunches.length },
-    nowMs: entry.enqueuedAt,
-  })
-}
-
-export function handleQueuedLaunchFailure(core: HarnessCoreState, item: QueuedSessionLaunch, err: unknown): void {
-  if (core.closed) return
-  const failAt = core.nowMs()
-  const msg = err instanceof Error ? err.message : String(err)
-  const sess = core.store.getSession(item.sessionId)
-  if (sess && sess.state !== 'stopped') {
-    core.store.updateSession(
-      item.sessionId,
-      {
-        state: 'blocked',
-        hasLiveExec: false,
-        blockedReason: 'launch_failed',
-        summary: msg.slice(0, 300) || 'launch_failed',
-      },
-      failAt,
-    )
-    const claimed = core.store.listTasks(item.runId).filter(t => t.status === 'claimed' && t.claimedBySessionId === item.sessionId)
-    for (const ct of claimed) {
-      core.store.orchestration.markSettled(item.runId, ct.taskId, item.sessionId, 'failed', failAt)
-    }
-    core.store.returnSessionUnusedBudget(item.sessionId, failAt)
-  }
-  core.onSessionSlotFreed?.()
-  core.maybeTransitionRunToWaiting(item.runId, failAt)
-}
-
-export function drainConcurrencyQueue(
-  core: HarnessCoreState,
-  executor: (item: QueuedSessionLaunch) => Promise<HarnessSession>,
-): void {
-  if (core.closed || core.queuedLaunches.length === 0) return
-  let idx = 0
-  while (idx < core.queuedLaunches.length) {
-    const activeCount = core.store.countActiveGlobalSessions() + core.launchingSessions.size
-    if (activeCount >= core.maxConcurrentSessions) break
-    const item = core.queuedLaunches[idx]!
-    const run = core.store.getRun(item.runId)
-    const sess = core.store.getSession(item.sessionId)
-    if (!run || run.state === 'stopped' || run.outboxFrozen || !sess || sess.state === 'stopped') {
-      core.queuedLaunches.splice(idx, 1)
-      continue
-    }
-    if (isHarnessRunPaused(core, run.runId)) {
-      idx += 1
-      continue
-    }
-    const costs = computeRunCosts(core, run)
-    if (costs.budgetExceeded) {
-      core.queuedLaunches.splice(idx, 1)
-      core.store.updateSession(
-        sess.sessionId,
-        { state: 'blocked', blockedReason: 'budget_exceeded', summary: 'Run budget ceiling reached' },
-        core.nowMs(),
-      )
-      continue
-    }
-    if (sess.state !== 'waiting' || core.executions.has(sess.sessionId) || core.launchingSessions.has(sess.sessionId)) {
-      idx += 1
-      continue
-    }
-    core.queuedLaunches.splice(idx, 1)
-    if (item.launch.assignedTaskId) {
-      core.store.orchestration.markDispatched(item.runId, item.launch.assignedTaskId, item.sessionId, core.nowMs())
-    } else {
-      for (const ct of core.store.listTasks(item.runId)) {
-        if (ct.status === 'claimed' && ct.claimedBySessionId === item.sessionId) {
-          core.store.orchestration.markDispatched(item.runId, ct.taskId, item.sessionId, core.nowMs())
-        }
-      }
-    }
-    // tryAcquireConcurrencySlot already reserved item.sessionId in core.launchingSessions;
-    // release right before executor(item) so launchSession/resumeSession cleanly re-acquires in the microtask.
-    void Promise.resolve()
-      .then(() => {
-        core.launchingSessions.delete(item.sessionId)
-        if (core.closed) return
-        return executor(item)
-      })
-      .catch((err) => {
-        core.launchingSessions.delete(item.sessionId)
-        handleQueuedLaunchFailure(core, item, err)
-      })
-  }
-}
-
 export async function pauseHarnessRun(params: {
   core: HarnessCoreState
   interruptSession: (sessionId: string, reason?: string) => Promise<HarnessSession>
@@ -374,9 +77,7 @@ export async function pauseHarnessRun(params: {
   const now = core.nowMs()
   saveRunControlPatch(core, run, { paused: true, pauseReason: reason })
 
-  for (const q of core.queuedLaunches) {
-    if (q.runId === runId) q.reason = 'run_paused'
-  }
+  for (const q of core.launchQueue.queued(runId)) core.launchQueue.put({ ...q, reason: 'run_paused' })
 
   const candidates = core.store.listSessions({ runId }).filter(
     s => (s.state === 'running' || core.executions.has(s.sessionId) || core.launchingSessions.has(s.sessionId))
@@ -429,12 +130,12 @@ export async function resumeHarnessRun(params: {
   }
   const now = core.nowMs()
   saveRunControlPatch(core, run, { paused: false, pauseReason: '' })
-  for (const q of core.queuedLaunches) {
-    if (q.runId === runId && q.reason === 'run_paused') q.reason = 'queued_for_concurrency'
+  for (const q of core.launchQueue.queued(runId)) {
+    if (q.reason === 'run_paused') core.launchQueue.put({ ...q, reason: 'queued_for_concurrency' })
   }
   const costs = computeRunCosts(core, run)
   if (!costs.budgetExceeded) {
-    const hasPendingWork = core.queuedLaunches.some(q => q.runId === runId)
+    const hasPendingWork = core.launchQueue.queued(runId).length > 0
       || core.store.listSessions({ runId, state: 'running' }).length > 0
       || core.store.listTasks(runId).some(t => t.status !== 'done')
     const nextRunState = hasPendingWork ? 'running' : 'waiting'
@@ -442,7 +143,7 @@ export async function resumeHarnessRun(params: {
     core.emitAndRecordEvent({
       runId,
       kind: 'run.resumed',
-      payload: { queuedCount: core.queuedLaunches.filter(q => q.runId === runId).length },
+      payload: { queuedCount: core.launchQueue.queued(runId).length },
       nowMs: now,
       canonicalSse: { event: 'run.state', payload: { state: nextRunState, paused: false } },
     })
@@ -501,11 +202,9 @@ export async function enforceRunBudgetCeiling(params: {
   const costs = computeRunCosts(core, run)
   if (!costs.budgetExceeded) return false
   const now = core.nowMs()
-  for (let i = core.queuedLaunches.length - 1; i >= 0; i -= 1) {
-    if (core.queuedLaunches[i]!.runId === runId) {
-      const q = core.queuedLaunches.splice(i, 1)[0]!
-      core.store.updateSession(q.sessionId, { state: 'blocked', blockedReason: 'budget_exceeded' }, now)
-    }
+  for (const q of core.launchQueue.queued(runId)) {
+    core.launchQueue.remove(q.sessionId)
+    core.store.updateSession(q.sessionId, { state: 'blocked', blockedReason: 'budget_exceeded' }, now)
   }
   for (const s of core.store.listSessions({ runId, state: 'running' })) {
     if (s.kind === 'chief' || s.role === 'chief_coordinator') continue
@@ -536,9 +235,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
   const tasks = core.store.listTasks(runId)
   const dispatches = core.store.orchestration.listDispatches({ runId, owner: run.owner, activeOnly: true })
   const queuedIds = new Map<string, string>()
-  for (const q of core.queuedLaunches) {
-    if (q.runId === runId) queuedIds.set(q.sessionId, q.reason)
-  }
+  for (const q of core.launchQueue.queued(runId)) queuedIds.set(q.sessionId, q.reason)
   for (const d of dispatches) {
     if (d.status === 'pending' && !queuedIds.has(d.sessionId)) {
       queuedIds.set(d.sessionId, 'waiting_on_upstream_task')

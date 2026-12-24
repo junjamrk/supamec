@@ -6,7 +6,7 @@ import type { SandboxTier } from '../runtime/adapter.ts'
 import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { findHelperSpec, isHelperSpec, isWritableWorkspacePermission, listHelperSpecs } from './helper-spec.ts'
-import { computeRunCosts } from './run-cockpit.ts'
+import { computeRunCosts } from './run-controls.ts'
 import { enforcesTokenCap, setSessionStylePlaybookState } from './runner/shared.ts'
 import {
   clampChildAutonomy,

@@ -15,7 +15,9 @@ import type { HarnessAgentLoop } from '../agent-loop.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
 import { packageTestCommand } from '../coding-evidence.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
+import { LaunchQueue } from '../launch-queue.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
+import { getStoreDb } from '../run-controls.ts'
 import {
   EXTERNAL_CLI_RUNTIMES,
   extractCanonicalRuntimeId,
@@ -371,8 +373,7 @@ export function createHarnessCoreState(
     sessionToolsDeny,
     inflightSpawns,
     inflightHandoffs,
-    queuedLaunches: [],
-    deferredTaskLaunches: new Map(),
+    launchQueue: new LaunchQueue({ db: getStoreDb(options), sessionToolsDeny }),
     sessionRetryCounts: new Map(),
     activeToolCalls: new Map(),
     finishContracts: new Map(),

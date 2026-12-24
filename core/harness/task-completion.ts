@@ -5,11 +5,10 @@ import type { MailboxRunnerBridge, MailboxRouter } from './mailbox.ts'
 import {
   enqueueSessionForConcurrency,
   handleQueuedLaunchFailure,
-  isHarnessRunPaused,
   isSessionQueued,
-  takeDeferredTaskLaunch,
   tryAcquireConcurrencySlot,
-} from './run-cockpit.ts'
+} from './launch-queue.ts'
+import { isHarnessRunPaused } from './run-controls.ts'
 import { emitLearningSignal } from './runner/shared.ts'
 import { extractCanonicalRuntimeId, isExternalCliRuntime, type HarnessSession, type SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
@@ -336,7 +335,7 @@ export function wakeUnlockedDagTasks(params: {
         runId, taskId: unlocked.taskId, sessionId: target.sessionId, expectedVersion: unlocked.version,
       })
       if (claimed.claimed) {
-        const deferred = takeDeferredTaskLaunch(core, target.sessionId)
+        const deferred = core.launchQueue.takeDeferred(target.sessionId)
         const basePrompt = buildTaskPrompt(unlocked)
         const launchReq = deferred
           ? { ...deferred, prompt: deferred.prompt ? `${deferred.prompt}\n\n${basePrompt}` : basePrompt, assignedTaskId: unlocked.taskId }

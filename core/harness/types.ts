@@ -23,6 +23,7 @@ import type { AgentEffort, AgentSpecEgress, WorkspaceMode as WorkspaceModeV4 } f
 import type { CodingExecutorHooks } from './coding-evidence.ts'
 import type { SessionFinishContractState } from './finish-contract.ts'
 import type { SessionStylePlaybookState } from './runner/shared.ts'
+import type { LaunchQueue } from './launch-queue.ts'
 import type { LcmContextManager } from './lcm.ts'
 import {
   type AgentSpec,
@@ -748,8 +749,7 @@ export interface HarnessCoreState {
   readonly sessionToolsDeny: Map<string, Set<string>>
   readonly inflightSpawns: Map<string, Promise<SpawnResult>>
   readonly inflightHandoffs: Map<string, Promise<HandoffResult>>
-  readonly queuedLaunches: QueuedSessionLaunch[]
-  readonly deferredTaskLaunches: Map<string, LaunchSessionInput>
+  readonly launchQueue: LaunchQueue
   readonly sessionRetryCounts: Map<string, number>
   readonly activeToolCalls: Map<string, number>
   onSessionTurnSettled?: (sessionId: string, summaryText: string, stoppedReason?: string) => Promise<void> | void

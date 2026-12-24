@@ -7,7 +7,7 @@ import {
 } from '../finish-contract.ts'
 import { LcmContextManager } from '../lcm.ts'
 import type { MailboxRouter } from '../mailbox.ts'
-import { computeRunCosts, sessionEffectiveCostUsd } from '../run-cockpit.ts'
+import { computeRunCosts, sessionEffectiveCostUsd } from '../run-controls.ts'
 import type { HarnessRun, HarnessSession } from '../schema.ts'
 import { shouldAutoRetryAssistantTurn } from '../task-completion.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'

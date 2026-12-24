@@ -24,14 +24,13 @@ import {
   type SessionFinishContractConfig,
   type SessionFinishContractState,
 } from './finish-contract.ts'
+import { drainConcurrencyQueue, isSessionQueued } from './launch-queue.ts'
 import { LcmContextManager } from './lcm.ts'
 import { executeForkSessionOnSpawner } from './lcm-fork.ts'
 import { MailboxRouter } from './mailbox.ts'
 import {
   buildRunCockpitView,
-  drainConcurrencyQueue,
   enforceRunBudgetCeiling,
-  isSessionQueued,
   pauseHarnessRun,
   resumeHarnessRun,
   updateHarnessRunBudgetCeiling,
@@ -495,6 +494,9 @@ export class HarnessFacade implements HarnessEngineLike {
   }
 
   recoverWakeups(): void { this.mailbox.recover() }
+
+  /** Starts what was queued when Core last stopped. Paused runs keep waiting for the owner. */
+  resumeQueuedLaunches(): void { this.core.onSessionSlotFreed?.() }
 
   flushWakeups(targetSessionId?: string): Promise<number> {
     return this.mailbox.flushWakeups(targetSessionId)

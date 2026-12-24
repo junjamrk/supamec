@@ -68,6 +68,17 @@ export const BRAIN_MEMORY_CONTROLS_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_harness_run_controls_owner
     ON harness_run_controls(owner, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS harness_pending_launches (
+    session_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued','deferred')),
+    op TEXT NOT NULL CHECK (op IN ('launch','resume')),
+    launch_json TEXT NOT NULL,
+    tools_deny_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL,
+    enqueued_at INTEGER NOT NULL
+  );
 `
 
 export function ensureBrainMemoryControlsSchema(db: DatabaseSync): void {

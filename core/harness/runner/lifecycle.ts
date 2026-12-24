@@ -2,11 +2,10 @@ import { cancelMcpApprovals } from './acp-permissions.ts'
 import {
   cancelQueuedSessionLaunch,
   enqueueSessionForConcurrency,
-  isHarnessRunPaused,
   isSessionQueued,
-  saveRunControlPatch,
   tryAcquireConcurrencySlot,
-} from '../run-cockpit.ts'
+} from '../launch-queue.ts'
+import { isHarnessRunPaused, saveRunControlPatch } from '../run-controls.ts'
 import { detectSessionStalls } from '../stall-detection.ts'
 import { shouldAutoRetryAssistantTurn } from '../task-completion.ts'
 import { tighterLimit } from '../turn-limits.ts'
@@ -708,9 +707,7 @@ export class SessionRunner {
     if (this.core.freezeRunOutboundIntents) await this.core.freezeRunOutboundIntents(runId, run.owner, reason)
     if (this.core.cancelRunHelpers) await this.core.cancelRunHelpers(runId, reason)
 
-    for (let i = this.core.queuedLaunches.length - 1; i >= 0; i -= 1) {
-      if (this.core.queuedLaunches[i]!.runId === runId) this.core.queuedLaunches.splice(i, 1)
-    }
+    for (const queued of this.core.launchQueue.queued(runId)) this.core.launchQueue.remove(queued.sessionId)
     saveRunControlPatch(this.core, run, { paused: false, pauseReason: '' })
     const sessions = this.core.store.listSessions({ runId })
     const stoppedSessions: HarnessSession[] = []

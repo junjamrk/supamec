@@ -590,7 +590,8 @@ export class HarnessStore {
       opts.canResumeNativeSession ??
       ((s: HarnessSession) =>
         Boolean(s.nativeSessionId && s.nativeSessionId.trim().length > 0)
-        || this.hasResumableTranscript(s.sessionId))
+        || this.hasResumableTranscript(s.sessionId)
+        || this.orchestration.hasPendingLaunch(s.sessionId))
 
     return this.runInTransaction(() => {
       this.workspaceCheckpoints.recover()
