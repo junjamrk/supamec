@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { defaultInstall, installApp, newSigningKey, tryInstallApp, until } from './default-install.ts'
@@ -129,4 +129,35 @@ test('an app id stays with its publisher, and stored data goes with the app unle
   })
   assert.ok(made.status < 300, JSON.stringify(made.body))
   assert.equal((await tryInstallApp(t, core, 'own', {})).status, 409, 'a package never replaces an app the owner made')
+})
+
+const loop = `
+export async function onAction(id, args, sdk) {
+  if (args.hang) for (;;) {}
+  if (args.flood) for (let i = 0; i < 20_000; i++) sdk.data.publish('t' + i, i)
+  if (args.topics) { for (let i = 0; i < 200; i++) sdk.data.publish('t' + i, i); return { ok: true } }
+  if (args.say) return { ok: true, sent: (await Promise.allSettled(Array.from({ length: 20 }, () => sdk.notify('Price', 'NVDA fell below 100')))).filter(r => r.status === 'fulfilled').length }
+  return { ok: true }
+}
+`
+
+test('an app that floods Core is stopped, keeps few topics, and its notice reaches the owner', async t => {
+  const core = await defaultInstall(t)
+  const events: string[] = []
+  const stream = await fetch(core.url + '/api/events', { headers: { authorization: 'Bearer ' + readFileSync(join(core.state, 'api-token'), 'utf8').trim() }, signal: t.signal })
+  void (async () => { for await (const chunk of stream.body as unknown as AsyncIterable<Uint8Array>) events.push(Buffer.from(chunk).toString()) })().catch(() => {})
+  await installApp(t, core, 'noisy', { workerEntryPath: 'worker/index.mjs', actions: [probeAction], permissions: { notifications: true } }, { 'worker/index.mjs': loop })
+  const run = (args: object) => core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args })
+  await run({ topics: true })
+  const { data } = (await core.get('/api/apps/v2/noisy/data')).body
+  assert.equal(Object.keys(data).length, 64)
+  assert.ok('t199' in data)
+
+  assert.equal((await run({ say: true })).body.data.sent, 5, 'the rest are refused')
+  const entry = await until(async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.kind === 'app' && s.subtitle.includes('NVDA')), 'the notice on the entry')
+  await until(() => events.join('').split('\n').some(line => line.includes(entry.id) && line.includes('NVDA fell below 100')), 'the alert', 90_000)
+
+  for (let i = 0; i < 3; i++) await run({ flood: true })
+  const stopped = await until(async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.stopped), 'the app to be switched off')
+  assert.match(stopped.subtitle, /3 times in a row.*flooded Core/)
 })

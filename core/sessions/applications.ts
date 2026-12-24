@@ -17,6 +17,14 @@ export function sessionApp(runtime: DirectoryAppRuntime, seed: AppSeed): Install
   return app && app.installationId === seed.key[0] ? app : null
 }
 
+const NOTICE_SHOWN_MS = 24 * 3_600_000
+
+function recentNotice(runtime: DirectoryAppRuntime, app: InstalledDirectoryAppRecord): string | undefined {
+  const notice = runtime.listNotifications(5, app.appId).find(item => item.kind !== 'crash_restart')
+  if (!notice || runtime.now() - notice.timestampMs > NOTICE_SHOWN_MS) return undefined
+  return notice.kind === 'app_notify' ? [notice.title, notice.body].filter(Boolean).join(' · ') : notice.body
+}
+
 // An app the owner switched off or has not approved yet has no entry. One a fault stopped keeps its entry, with the reason.
 function directoryAppSeeds(runtime: DirectoryAppRuntime): AppSeed[] {
   return runtime.storage.listInstalls(runtime.owner).flatMap(app => {
@@ -25,7 +33,7 @@ function directoryAppSeeds(runtime: DirectoryAppRuntime): AppSeed[] {
     const approvals = runtime.listActionHistory(app.appId).filter(action => action.outcome === 'pending_owner_approval').length
     const permissions = runtime.storage.listPermissionRequests(runtime.owner, app.appId, 'pending').length
     return [{
-      ...installationKey(app), packId: app.appId, title: app.manifest.name, subtitle: app.manifest.description,
+      ...installationKey(app), packId: app.appId, title: app.manifest.name, subtitle: recentNotice(runtime, app) ?? app.manifest.description,
       surface: 'ui://' + app.appId, updatedAt: app.updatedAt,
       signals: { needs: approvals + permissions + (stopped ? 1 : 0) },
       ...(stopped && { stopped }),

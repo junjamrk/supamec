@@ -426,7 +426,9 @@ export function startEngineBackgroundTimers(params: {
             if (!refs.api || typeof refs.api.sessionAlert !== 'function') {
               return { ok: false, retryable: true, error: 'local_delivery_sink_unavailable' }
             }
-            const alert = item.payload.alert as { kind: 'waiting' | 'deadline'; id: string; at: number; sessionId?: string }
+            const stored = item.payload.alert as { kind: 'waiting' | 'deadline' | 'app'; id: string; at: number; sessionId?: string; text?: string }
+            // An app's notice is as true after quiet hours as before, so its age counts from now.
+            const alert = stored.kind === 'app' ? { ...stored, at: options.clock.now().getTime() } : stored
             const alertRes = refs.api.sessionAlert(ownerForKnowledge, alert) as unknown
             // B4 (#14/#7): Require explicit confirmation (truthy boolean / { ok: true } / delivered > 0), never void/undefined!
             let confirmed = alertRes === true

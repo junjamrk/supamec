@@ -12402,7 +12402,8 @@
                     "type": "string",
                     "enum": [
                       "waiting",
-                      "deadline"
+                      "deadline",
+                      "app"
                     ]
                   },
                   "at": {
@@ -12410,6 +12411,10 @@
                   },
                   "sessionId": {
                     "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 240
                   }
                 },
                 "required": [

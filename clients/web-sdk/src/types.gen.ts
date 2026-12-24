@@ -277,9 +277,10 @@ export type ApiEvent = {
   type: "session.alert"
   data: {
     id: string
-    kind: "waiting" | "deadline"
+    kind: "waiting" | "deadline" | "app"
     at: number
     sessionId?: string
+    text?: string
   }
 } | {
   type: "session.removed"

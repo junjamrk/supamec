@@ -12,8 +12,8 @@ import type { AppScopedAgentRunner } from './app-agent-bridge.ts'
 import type { AppPreviewRef } from './app-builder.ts'
 import type { AppBuild, AppCodingAgentRunner } from './app-builds.ts'
 import type { AppHotReloadEvent } from './app-hot-reloader.ts'
-import type { AppProcessNotification, AppProcessSnapshot } from './app-process-host.ts'
-import type { InstalledDirectoryAppRecord } from './app-storage.ts'
+import type { AppProcessSnapshot } from './app-process-host.ts'
+import type { AppNotice, InstalledDirectoryAppRecord } from './app-storage.ts'
 
 /** The last two settle an action whose outcome nobody could see. */
 export type AppActionDecision = 'approve' | 'reject' | 'happened' | 'did_not_happen'
@@ -27,7 +27,7 @@ export interface DirectoryAppRuntimeOptions {
   /** The level the owner set for the app's entry, or nothing when they set none. */
   readonly ownerLevelFor?: (app: InstalledDirectoryAppRecord) => AutonomyLevel | null | undefined
   readonly readSource?: (input: { owner: string; appId: string; sourceId: string; limit?: number }) => Promise<unknown>
-  readonly onNotification?: (notice: AppProcessNotification) => void
+  readonly onNotification?: (notice: AppNotice) => void
   readonly onAppBuildFinished?: (build: AppBuild, preview?: AppPreviewRef) => void
   readonly onError?: (context: string, error: unknown) => void
   readonly sandboxMode?: 'seatbelt' | 'none'; readonly idleTimeoutMs?: number

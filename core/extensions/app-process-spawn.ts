@@ -29,10 +29,9 @@ export const WORKER_BOOTSTRAP_PATH = resolve(dirname(fileURLToPath(import.meta.u
 export interface AppProcessNotification {
   readonly owner: string
   readonly appId: string
-  readonly kind: 'crash_restart' | 'circuit_breaker_tripped' | 'app_notify'
+  readonly kind: 'crash_restart' | 'circuit_breaker_tripped' | 'integrity_mismatch' | 'action_unknown' | 'app_notify'
   readonly title: string
   readonly body: string
-  readonly crashCount?: number
   readonly timestampMs: number
 }
 
@@ -65,6 +64,7 @@ export interface AppProcessHostDeps {
   readonly nowMs?: () => number
   readonly idleTimeoutMs?: number
   readonly rpcTimeoutMs?: number
+  readonly heartbeatMs?: number
   readonly crashWindowMs?: number
   readonly crashBreakerThreshold?: number
   readonly restartBaseDelayMs?: number

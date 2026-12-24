@@ -183,13 +183,13 @@ export class ProactiveDecisionDispatcher {
 
   handle(
     decision: ProactiveDecision,
-    context: { kind: 'candidate' | 'receipt', ref: string, title: string, alert?: 'waiting' | 'deadline' },
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, alert?: 'waiting' | 'deadline' | 'app' },
     at = Date.now(),
   ): ProactiveNotificationRecord {
     let deliveredMacOs = false
     if (context.alert && context.kind === 'candidate' && decision.action === 'notify_now' &&
         decision.attention?.delivery === 'mac' && this.notifyMacOs) {
-      const body = context.alert === 'waiting' ? '有人在等你回复' : '有件事快到期了'
+      const body = context.alert === 'waiting' ? '有人在等你回复' : context.alert === 'app' ? '有应用需要你看一下' : '有件事快到期了'
       try { deliveredMacOs = this.notifyMacOs('SupaMec', body) === true } catch { deliveredMacOs = false }
     }
     const record: ProactiveNotificationRecord = {

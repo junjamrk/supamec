@@ -50,6 +50,7 @@ import { AppRegistryService } from './app-registry.ts'
 import {
   AppHostStorage,
   type AppActionLedgerEntry,
+  type AppNotice,
   type InstalledDirectoryAppRecord,
 } from './app-storage.ts'
 import { bundleDirectoryAppTab, type BundledDirectoryAppTab } from './app-ui-bundler.ts'
@@ -98,11 +99,10 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   private readonly nowMs: () => number
   private readonly toolPlane?: UnifiedToolPlane
   private readonly ownerLevelFor?: DirectoryAppRuntimeOptions['ownerLevelFor']
-  private readonly notifications: AppProcessNotification[] = []
   private readonly diagnostics: Array<{ context: string; error: string; atMs: number }> = []
   private readonly streamListeners = new Map<string, Set<(ev: AppStreamEvent) => void>>()
   private readonly activationQueues = new Map<string, Promise<unknown>>()
-  private readonly onNotificationHook?: (notice: AppProcessNotification) => void
+  private readonly onNotificationHook?: (notice: AppNotice) => void
   private readonly onErrorHook?: (context: string, error: unknown) => void
 
   constructor(opts: DirectoryAppRuntimeOptions) {
@@ -141,11 +141,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       idleTimeoutMs: opts.idleTimeoutMs, crashBreakerThreshold: opts.crashBreakerThreshold,
       restartBaseDelayMs: opts.restartBaseDelayMs, sandboxMode: opts.sandboxMode,
       egressBroker: opts.egressBroker, onError: reportError,
-      onNotification: (notice) => {
-        this.notifications.unshift(notice)
-        if (this.notifications.length > 100) this.notifications.pop()
-        this.onNotificationHook?.(notice)
-      },
+      onNotification: (notice) => this.notify(notice),
       onIntegrityMismatch: (appId, expectedSha, actualSha) => {
         void this.suspendIntegrityMismatch(appId, expectedSha, actualSha)
       },
@@ -160,6 +156,11 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     this.actionGate = new AppActionGate({
       owner: opts.owner, storage: this.storage, processHost: this.processHost, outboundGate: opts.outboundGate,
       sendWrite: opts.egressBroker ? (write) => opts.egressBroker!.sendApprovedAppWrite(write) : undefined,
+      onUnknownOutcome: (install, action) => this.notify({
+        owner: this.owner, appId: install.appId, kind: 'action_unknown', timestampMs: this.nowMs(),
+        title: `${install.manifest.name}: ${action.title}`,
+        body: 'The request was sent, but nobody knows whether it took effect. Check the account, then say so in the app.',
+      }),
       autoUndoWindowMs: opts.autoUndoWindowMs, onError: reportError,
       nowMs: this.nowMs, timeZone: opts.timeZone,
     })
@@ -248,6 +249,12 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     }
   }
 
+  now(): number { return this.nowMs() }
+
+  private notify(notice: AppProcessNotification): void {
+    this.onNotificationHook?.(this.storage.recordNotice(notice))
+  }
+
   private assertOwner(owner: string): void {
     if (owner !== this.owner) throw new Error(`Owner mismatch: expected '${this.owner}'`)
   }
@@ -309,17 +316,11 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     this.chiefBridge.unregisterAppTools(appId)
     this.storage.setInstallEnabled(this.owner, appId, false, 'integrity_mismatch', this.nowMs())
     await this.processHost.stopIdleAppProcess(appId)
-    const notice: AppProcessNotification = {
-      owner: this.owner,
-      appId,
-      kind: 'app_notify',
-      title: `Signed app '${appId}' suspended: integrity mismatch`,
-      body: `Expected snapshot ${expectedSha256.slice(0, 12)}, found ${actualSha256.slice(0, 12)}.`,
-      timestampMs: this.nowMs(),
-    }
-    this.notifications.unshift(notice)
-    if (this.notifications.length > 100) this.notifications.pop()
-    this.onNotificationHook?.(notice)
+    this.notify({
+      owner: this.owner, appId, kind: 'integrity_mismatch', timestampMs: this.nowMs(),
+      title: `${this.storage.getInstall(this.owner, appId)?.manifest.name ?? appId} was switched off`,
+      body: 'Its files are no longer the ones its publisher signed.',
+    })
     if (emitStream) {
       this.broadcastStreamEvent(appId, {
         type: 'integrity_mismatch',
@@ -701,6 +702,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     this.processHost.clearSourcePollSchedules(appId)
     await this.processHost.stopIdleAppProcess(appId)
     this.chiefBridge.unregisterAppTools(appId)
+    this.processHost.forgetApp(appId)
     if (!keepData) forgetApp(this.storage, this.owner, appId)
     this.storage.deleteInstall(this.owner, appId)
     rmSync(join(this.pendingRootDir, appId), { recursive: true, force: true })
@@ -713,7 +715,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   createApp(input: CreateAppInput): Promise<AppInlinePreviewPayload> { return this.builder.createApp(input) }
   modifyApp(input: ModifyAppInput) { return this.builder.modifyApp(input) }
   previewApp(appId: string, tabId?: string, grantId?: string): AppInlinePreviewPayload { return this.builder.previewApp(appId, tabId, grantId) }
-  listNotifications(limit = 50): readonly AppProcessNotification[] { return this.notifications.slice(0, limit) }
+  listNotifications(limit = 50, appId?: string): readonly AppNotice[] { return this.storage.listNotices(this.owner, { limit, appId }) }
   listDiagnostics(limit = 50): ReadonlyArray<{ context: string; error: string; atMs: number }> { return this.diagnostics.slice(0, limit) }
   listInboxEmissions(appId?: string, limit = 50): readonly AppChiefInboxRecord[] { return this.chiefBridge.listRecentEmissions(appId, limit) }
   listActionHistory(appId: string, limit = 100): AppActionLedgerEntry[] { return this.storage.listActions(this.owner, appId, limit) }

@@ -107,7 +107,7 @@ export interface PersonalWorkerOptions {
   frontAppTracker?: FrontAppTracker
   onProactiveDecision?: (
     decision: ProactiveDecision,
-    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier, alert?: 'waiting' | 'deadline' },
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier, alert?: 'waiting' | 'deadline' | 'app' },
   ) => void
   onError?: (error: unknown) => void
 }

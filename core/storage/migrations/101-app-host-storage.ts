@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS app_directory_installs (
   PRIMARY KEY(owner, app_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS app_notices (
+  notice_id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS app_publisher_pins (
   owner TEXT NOT NULL,
   app_id TEXT NOT NULL,

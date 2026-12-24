@@ -75,8 +75,10 @@ export const statusResponse = z.object({
 export const apiEventSchema = sseEvents({
   'session.updated': z.object({ id: z.string() }),
   'session.alert': z.object({
-    id: z.string().regex(/^[a-f0-9]{64}$/u), kind: z.enum(['waiting', 'deadline']),
+    id: z.string().regex(/^[a-f0-9]{64}$/u), kind: z.enum(['waiting', 'deadline', 'app']),
     at: z.number().int(), sessionId: z.string().optional(),
+    // Only an app's own notice carries words; the other kinds never quote a message.
+    text: z.string().max(240).optional(),
   }).strict(),
   'session.removed': z.object({ id: z.string() }),
   'change.ingested': publicChangeSchema,

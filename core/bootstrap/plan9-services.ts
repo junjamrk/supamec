@@ -23,6 +23,7 @@ import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { createAppBuildAnnouncer } from './app-build-announcer.ts'
+import { createAppNoticeDelivery } from './app-notices.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
@@ -224,6 +225,9 @@ export function wirePlan9RuntimeServices(params: {
       agentRunner: createHostScopedAgentRunner({ modelPort, usageLedger: store.context.services.usage }),
       codingAgentRunner,
       onAppBuildFinished: createAppBuildAnnouncer({ store, owner: ownerForKnowledge, nowMs, refs }),
+      onNotification: createAppNoticeDelivery({
+        store, owner: ownerForKnowledge, outbox: inboxRuntime.outbox, runtime: () => directoryAppRuntime, refs,
+      }),
       ownerLevelFor: app => new SessionPreferences(store.rawDb).list(ownerForKnowledge).get(appSessionId(app))?.level,
       readSource: createHostReadSourceBridge({ db: store.rawDb }),
       nowMs: () => options.clock.now().getTime(),

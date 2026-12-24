@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppProcessNotification } from './app-process-spawn.ts'
 import { AppActionLedger } from './app-action-ledger.ts'
 import { ensureAppHostStorageSchema } from '../storage/migrations/101-app-host-storage.ts'
 import { normalizePermissions, parseDirectoryAppManifest } from './directory-app-manifest.ts'
@@ -10,6 +11,8 @@ export type { AppActionLedgerEntry, AppActionLedgerOutcome } from './app-action-
 export const MAX_KV_VALUE_BYTES = 64 * 1024
 export const MAX_KV_APP_TOTAL_BYTES = 4 * 1024 * 1024
 export const MAX_KV_KEY_LENGTH = 256
+
+export type AppNotice = AppProcessNotification & { readonly noticeId: string }
 
 export interface InstalledDirectoryAppRecord {
   readonly owner: string
@@ -440,6 +443,32 @@ export class AppHostStorage extends AppActionLedger {
       .prepare('SELECT * FROM app_permission_grants WHERE grant_id = ? AND owner = ?')
       .get(grantId, owner) as Record<string, unknown> | undefined
     return row ? this.mapPermissionRow(row) : null
+  }
+
+  // ---- Notices for the owner ----
+
+  /** Keeps the newest hundred. */
+  recordNotice(notice: AppProcessNotification): AppNotice {
+    const noticeId = randomUUID()
+    const at = Math.trunc(notice.timestampMs)
+    this.db.prepare('INSERT INTO app_notices (notice_id, owner, app_id, kind, title, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(noticeId, notice.owner, notice.appId, notice.kind, notice.title, notice.body, at)
+    this.db.prepare(`
+      DELETE FROM app_notices WHERE owner = ?1 AND notice_id NOT IN (
+        SELECT notice_id FROM app_notices WHERE owner = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 100
+      )
+    `).run(notice.owner)
+    return { ...notice, noticeId }
+  }
+
+  listNotices(owner: string, opts: { readonly appId?: string; readonly limit?: number } = {}): AppNotice[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM app_notices WHERE owner = ? AND (? IS NULL OR app_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(owner, opts.appId ?? null, opts.appId ?? null, Math.max(1, Math.min(opts.limit ?? 50, 100))) as Array<Record<string, unknown>>
+    return rows.map((row) => ({
+      noticeId: String(row.notice_id), owner: String(row.owner), appId: String(row.app_id), kind: row.kind as AppNotice['kind'],
+      title: String(row.title), body: String(row.body), timestampMs: Number(row.created_at),
+    }))
   }
 
   // ---- Per-app Agent quota tracking (H9) ----
