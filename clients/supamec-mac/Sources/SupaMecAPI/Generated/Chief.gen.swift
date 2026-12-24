@@ -29,6 +29,10 @@ public struct AbortChiefSessionResponse: Codable, Hashable, Sendable {
 
 public struct AskChiefBody: Codable, Hashable, Sendable {
   public var question: String
+  /// What the owner has selected. A chat brings its counterpart and recent messages along.
+  public var chiefFocus: ChiefFocus?
+  /// The person the question is about.
+  public var counterpartRef: String?
   public var mainConversation: Bool?
   public var sensitivity: Sensitivity?
   public var requestId: String?
@@ -48,8 +52,10 @@ public struct AskChiefBody: Codable, Hashable, Sendable {
   public var provenance: Provenance?
   public var history: [HistoryItem]?
 
-  public init(question: String, mainConversation: Bool? = nil, sensitivity: Sensitivity? = nil, requestId: String? = nil, request_id: String? = nil, sessionId: String? = nil, session_id: String? = nil, scopeKey: String? = nil, scope_key: String? = nil, stream: Stream? = nil, project: String? = nil, appliesTo: [String]? = nil, applies_to: [String]? = nil, maxTurns: Int? = nil, timeoutMs: Int? = nil, maxTotalTokens: Int? = nil, provenance: Provenance? = nil, history: [HistoryItem]? = nil) {
+  public init(question: String, chiefFocus: ChiefFocus? = nil, counterpartRef: String? = nil, mainConversation: Bool? = nil, sensitivity: Sensitivity? = nil, requestId: String? = nil, request_id: String? = nil, sessionId: String? = nil, session_id: String? = nil, scopeKey: String? = nil, scope_key: String? = nil, stream: Stream? = nil, project: String? = nil, appliesTo: [String]? = nil, applies_to: [String]? = nil, maxTurns: Int? = nil, timeoutMs: Int? = nil, maxTotalTokens: Int? = nil, provenance: Provenance? = nil, history: [HistoryItem]? = nil) {
     self.question = question
+    self.chiefFocus = chiefFocus
+    self.counterpartRef = counterpartRef
     self.mainConversation = mainConversation
     self.sensitivity = sensitivity
     self.requestId = requestId
@@ -67,6 +73,45 @@ public struct AskChiefBody: Codable, Hashable, Sendable {
     self.maxTotalTokens = maxTotalTokens
     self.provenance = provenance
     self.history = history
+  }
+}
+
+extension AskChiefBody {
+  /// What the owner has selected. A chat brings its counterpart and recent messages along.
+  public struct ChiefFocus: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var targetId: String
+    public var title: String?
+    public var activeTabId: String?
+    public var stateSummary: String?
+    public var editAppRequested: Bool?
+
+    public init(kind: Kind, targetId: String, title: String? = nil, activeTabId: String? = nil, stateSummary: String? = nil, editAppRequested: Bool? = nil) {
+      self.kind = kind
+      self.targetId = targetId
+      self.title = title
+      self.activeTabId = activeTabId
+      self.stateSummary = stateSummary
+      self.editAppRequested = editAppRequested
+    }
+  }
+}
+
+extension AskChiefBody.ChiefFocus {
+  public enum Kind: CoreStringEnum {
+    case session
+    case app
+    case matter
+    case brainPage
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.session, "session"),
+      (.app, "app"),
+      (.matter, "matter"),
+      (.brainPage, "brain_page"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
@@ -726,23 +771,5 @@ public struct SteerChiefSessionResponse: Codable, Hashable, Sendable {
     case ok
     case sessionId = "session_id"
     case action
-  }
-}
-
-extension SteerChiefSessionResponse {
-  public enum Action: CoreStringEnum {
-    case steer
-    case concludeNow
-    case rethink
-    case interrupt
-    case undocumented(String)
-
-    public static let wireValues: [(Action, String)] = [
-      (.steer, "steer"),
-      (.concludeNow, "conclude_now"),
-      (.rethink, "rethink"),
-      (.interrupt, "interrupt"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

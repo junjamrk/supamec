@@ -59,7 +59,7 @@ describe('密钥接入需要的程序', () => {
       () => agentModels(blocked, 'http://127.0.0.1:1/v1', 'chat'),
     ]) {
       await assert.rejects(attempt, (error: ConnectionError) =>
-        error instanceof ConnectionError && error.message === 'program_unavailable' && error.status === 409)
+        error instanceof ConnectionError && error.message === 'install_failed' && error.status === 409)
     }
   })
 })
@@ -165,7 +165,7 @@ describe('更新前就保存好的密钥连接', () => {
     const blocked = saved(t, [], true, false)
     await assert.rejects(() => blocked.connections.test({ id: 'p-1', revision: REVISION, model: 'loop-chat' }),
       (error: ConnectionError) => error instanceof ConnectionError &&
-        error.message === 'program_unavailable' && error.status === 409)
+        error.message === 'install_failed' && error.status === 409)
     assert.deepEqual(blocked.asked, ['pi'])
   })
 })

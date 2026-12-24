@@ -10,14 +10,14 @@ import { checkProviderOutput } from '../../model/router/provider-output.ts'
 import type { ProgramDirectory } from '../programs.ts'
 import type { RuntimeStartInput } from '../types.ts'
 import { piReadOnly, type ProgramReader } from './catalog.ts'
-import { resolveInstallProxyEnv, validateProxyUrl, type InstallProgramOptions } from './install.ts'
+import { installFailure, resolveInstallProxyEnv, validateProxyUrl, type InstallProgramOptions } from './install.ts'
 
 type Wire = ConnectionView['wireApi']
 type Service = Pick<ConnectionView, 'wireApi' | 'agent'>
 
 // Q89/Q90：只给了密钥的本人不必自己装程序，产品把缺的那个装进自己的目录。
 async function provide(directory: ProgramDirectory, id: KeyAgent, installOptions?: InstallProgramOptions) {
-  try { await directory.install(id, installOptions) } catch { throw new ConnectionError('program_unavailable', 409) }
+  try { await directory.install(id, installOptions) } catch (error) { throw new ConnectionError(installFailure(error), 409) }
   return directory.keyReader(id)
 }
 

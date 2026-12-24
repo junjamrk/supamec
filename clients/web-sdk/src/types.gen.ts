@@ -431,6 +431,17 @@ export type ApproveIntentResponse = {
 
 export type AskChiefBody = {
   question: string
+  /** What the owner has selected. A chat brings its counterpart and recent messages along. */
+  chiefFocus?: {
+    kind: "session" | "app" | "matter" | "brain_page"
+    targetId: string
+    title?: string
+    activeTabId?: string
+    stateSummary?: string
+    editAppRequested?: boolean
+  }
+  /** The person the question is about. */
+  counterpartRef?: string
   mainConversation?: boolean
   sensitivity?: "normal" | "l4" | "unknown"
   requestId?: string
@@ -3471,6 +3482,8 @@ export type ListProgramsResponse = {
     label: string
     state: "ready" | "signed_out" | "adapter_missing" | "too_old" | "not_installed" | "unknown"
     canRead: boolean
+    /** Present when this program runs here without tools, so it cannot be the chief. */
+    canChief?: false
     checkedAt: number
     version?: string
     homepage: string
@@ -4646,6 +4659,8 @@ export type ProbeRuntimesResponse = {
     label: string
     state: "ready" | "signed_out" | "adapter_missing" | "too_old" | "not_installed" | "unknown"
     canRead: boolean
+    /** Present when this program runs here without tools, so it cannot be the chief. */
+    canChief?: false
     checkedAt: number
     version?: string
     homepage: string

@@ -343,7 +343,7 @@ export function renderChiefFocusBarHtml(state, esc) {
   return `<div class="between" data-chief-focus-bar style="padding:7px 12px;margin-bottom:8px;border-radius:11px;background:rgba(224,79,51,0.1);border:1.5px solid #E04F33;font-size:12px">
     <div class="row" style="gap:6px;min-width:0">
       <span class="led-dot purple"></span>
-      <strong class="truncate">${esc(t('chief_focus_editing_app', { title: f.title }))}${tabPart}</strong>
+      <strong class="truncate">${esc(t(f.kind === 'session' ? 'chief_focus_session' : 'chief_focus_editing_app', { title: f.title }))}${tabPart}</strong>
     </div>
     <button type="button" class="btn-link" data-clear-chief-focus>${esc(t('chief_focus_clear'))}</button>
   </div>`

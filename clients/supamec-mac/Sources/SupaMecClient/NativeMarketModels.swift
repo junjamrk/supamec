@@ -61,7 +61,7 @@ struct NativeModelDirectory {
     let providers = state.providers.flatMap { provider in
       provider.models.map { NativeModelSource(kind: .provider, id: provider.id, model: $0) }
     }
-    return providers + programs.filter { purpose == .thinking ? $0.canLaunch : $0.canRead }
+    return providers + programs.filter { purpose == .thinking ? $0.canBeChief : $0.canRead }
       .map { NativeModelSource(kind: .program, id: $0.id, model: "") }
   }
 }

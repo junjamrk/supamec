@@ -1,3 +1,4 @@
+import { installFailure } from '../../runtime/programs/install.ts'
 import { z } from 'zod'
 import { ConnectionError, providerId } from '../../model/connection-types.ts'
 import { providerPresets, localServices } from '../../model/provider-catalog.ts'
@@ -102,7 +103,7 @@ export async function handleConnections({ req, res, deps, auth, path, url, owner
   } catch (error) {
     if (error instanceof ApiError) throw error
     const known = error instanceof ConnectionError
-    const code = known ? error.message : 'connection_failed'
+    const code = known ? error.message : req.method === 'POST' && id === 'registry' ? installFailure(error) : 'connection_failed'
     respond(res, known ? error.status : 503, { error: code, code })
   }
   return true

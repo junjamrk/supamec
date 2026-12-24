@@ -152,6 +152,12 @@ export function createWorkspace(host) {
   function go(route) {
     controls.closeSetup()
     if (route === 'chief') ui.chiefUnread = false
+    else if (!chiefStream.focus?.editAppRequested) {
+      // The chief hears about the chat the owner comes from.
+      const room = route.startsWith('view:') && ctx.ws.sessions.find(s => s.id === route.slice(5))
+      chiefStream.focus = room && ['person', 'group'].includes(room.kind)
+        ? { kind: 'session', targetId: room.id, title: String(localized(room.name) || '').slice(0, 240) } : null
+    }
     if (route.startsWith('runtime:')) return rtCtrl.openRuntimePanel(route.slice(8))
     if (route.startsWith('session:')) return rtCtrl.openSessionStage(route.slice(8))
     ui.route = route

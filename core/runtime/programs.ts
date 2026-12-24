@@ -9,7 +9,7 @@ import {
   type AcpRegistryCatalog,
 } from './programs/acp-registry.ts'
 import { programTable, type ProgramEntry, type ProgramReader } from './programs/catalog.ts'
-import { installProgram, quoted, type Installable, type InstallProgramOptions } from './programs/install.ts'
+import { InstallError, installProgram, quoted, type Installable, type InstallProgramOptions } from './programs/install.ts'
 import { spawnCodexSubscription, spawnWithProtectedSettings } from './programs/launch.ts'
 import { piUsesClaudeSubscription, spawnReadOnlyPi } from './programs/pi.ts'
 import { searchPath, type SearchPath } from './programs/probe.ts'
@@ -35,7 +35,9 @@ export {
 export const programStatusSchema = z.object({
   id: z.string(), label: z.string(),
   state: z.enum(['ready', 'signed_out', 'adapter_missing', 'too_old', 'not_installed', 'unknown']),
-  canRead: z.boolean(), checkedAt: z.number().int().nonnegative(),
+  canRead: z.boolean(),
+  canChief: z.literal(false).optional().describe('Present when this program runs here without tools, so it cannot be the chief.'),
+  checkedAt: z.number().int().nonnegative(),
   version: z.string().regex(/^\d+\.\d+\.\d+$/u).optional(),
   homepage: z.string().url(),
   action: z.object({
@@ -85,7 +87,7 @@ function buildNativeAcpReader(
 
 async function discover(entry: ProgramEntry, path: SearchPath, isBuiltin: boolean, installed?: string): Promise<Discovered> {
   const { id, label, homepage, acp } = entry
-  const base = { id, label, homepage, checkedAt: Date.now(), canRead: false }
+  const base = { id, label, homepage, checkedAt: Date.now(), canRead: false, ...(id === 'pi' ? { canChief: false as const } : {}) }
   const command = installed ?? path.find(entry.detect, id)
   if (!command) return { status: { ...base, state: 'not_installed' } }
 
@@ -271,7 +273,7 @@ export class ProgramDirectory {
   ): Promise<readonly ProgramStatus[]> {
     const { stateDir, isolated } = this.options
     if (!stateDir) throw Error('没有安装目录')
-    if (isolated || process.env.MEC_NETWORK_DISABLED === '1') throw Error('离线模式无法从 ACP 注册表安装')
+    if (isolated || process.env.MEC_NETWORK_DISABLED === '1') throw new InstallError('install_offline', '离线模式无法从 ACP 注册表安装')
     const key = `registry:${agent.id}`
     const existing = this.installs.get(key)
     if (existing) {
@@ -303,9 +305,9 @@ export class ProgramDirectory {
     )
     await this.pending
     const installed = (await this.refresh()).find(s => s.id === id)
-    if (!installed?.version || !['ready', 'signed_out'].includes(installed.state)) throw Error('没有探测到程序')
+    if (!installed?.version || !['ready', 'signed_out'].includes(installed.state)) throw new InstallError('install_not_detected', '没有探测到程序')
     if (id !== 'antigravity' && (!this.keyReader(id) || !this.keyAgentExecutable(id, id))) {
-      throw Error('程序适配器未安装完整')
+      throw new InstallError('install_not_detected', '程序适配器未安装完整')
     }
   }
 

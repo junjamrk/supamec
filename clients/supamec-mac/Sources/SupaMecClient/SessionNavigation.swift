@@ -240,7 +240,18 @@ public final class SessionNavigation: ObservableObject {
     if case let .session(id) = origin, !rows.contains(where: { $0.id == id }) { return select(nil) }
     select(origin)
   }
+  /// The chief hears about the chat the owner comes from.
+  private func focusChief(on next: SessionDestination?) {
+    var room: SessionRecord?
+    if case let .session(id) = next { room = rows.first { $0.id == id } }
+    guard next != nil, room?.kind != .superagent, chiefFocus?.editAppRequested != true else { return }
+    chiefFocus = room.flatMap {
+      guard $0.kind == .person || $0.kind == .group else { return nil }
+      return ChiefSurfaceFocusTarget(kind: "session", targetId: $0.id, title: String($0.title.prefix(120)), editAppRequested: false)
+    }
+  }
   private func select(_ next: SessionDestination?) {
+    focusChief(on: next)
     if selection != next { sheet = nil; selection = next }
   }
 

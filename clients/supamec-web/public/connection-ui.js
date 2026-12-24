@@ -16,6 +16,10 @@ export function connectionError(error) {
     provider_changed: 'connect_changed', provider_url: 'connect_invalid_url', credential_unavailable: 'connect_keychain_error',
     key_rejected: 'connect_key_invalid', model_in_use: 'connect_model_in_use', sensitive_local_only: 'connect_sensitivity',
     subscription_notice: 'connect_subscription', same_source: 'connect_same', program_unavailable: 'connect_program_missing',
+    program_cannot_chief: 'connect_cannot_chief', install_offline: 'install_offline', install_unsupported: 'install_unsupported',
+    install_network: 'install_network', install_proxy: 'install_proxy', install_registry: 'install_registry',
+    install_disk_full: 'install_disk_full', install_corrupt: 'install_corrupt', install_folder: 'install_folder',
+    install_timeout: 'install_timeout', install_not_detected: 'install_not_detected', install_failed: 'install_failed',
   }[error?.body?.code]
   return t(key ?? 'connect_failed')
 }
@@ -163,7 +167,7 @@ export function connectionSections(ctx, resource, action, open) {
       } else if (p.state === 'ready') {
         if (isChief) {
           actions.push(badge('badge-purple', t('onboard_in_use')))
-        } else {
+        } else if (p.canChief !== false) {
           actions.push(button(t('onboard_use_chief'), async () => {
             await useSource(ctx, 'thinking', { kind: 'program', id: p.id, model: '' }, true)
             await refresh()
@@ -471,7 +475,7 @@ function assign(ctx, data, purpose, open, refresh) {
   const reading = purpose !== 'thinking'
   const choices = [
     ...data.providers.flatMap(p => p.models.map(model => ({ title: p.name + ' · ' + model, kind: 'provider', id: p.id, model }))),
-    ...data.programs.filter(p => reading ? p.canRead : ['ready', 'unknown'].includes(p.state))
+    ...data.programs.filter(p => reading ? p.canRead : p.canChief !== false && ['ready', 'unknown'].includes(p.state))
       .map(p => ({ title: p.label, id: p.id, kind: 'program', model: '' })),
   ]
   if (!choices.length && !current) return ctx.openInfo(useLabel(purpose), t('connect_no_choice'))

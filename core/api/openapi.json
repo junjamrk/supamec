@@ -13106,6 +13106,52 @@
             "minLength": 1,
             "maxLength": 4000
           },
+          "chiefFocus": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "session",
+                  "app",
+                  "matter",
+                  "brain_page"
+                ]
+              },
+              "targetId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 240
+              },
+              "activeTabId": {
+                "type": "string",
+                "maxLength": 160
+              },
+              "stateSummary": {
+                "type": "string",
+                "maxLength": 1000
+              },
+              "editAppRequested": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "targetId"
+            ],
+            "additionalProperties": false,
+            "description": "What the owner has selected. A chat brings its counterpart and recent messages along."
+          },
+          "counterpartRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "description": "The person the question is about."
+          },
           "mainConversation": {
             "type": "boolean"
           },
@@ -28385,6 +28431,11 @@
                 "canRead": {
                   "type": "boolean"
                 },
+                "canChief": {
+                  "type": "boolean",
+                  "const": false,
+                  "description": "Present when this program runs here without tools, so it cannot be the chief."
+                },
                 "checkedAt": {
                   "type": "integer",
                   "minimum": 0
@@ -33891,6 +33942,11 @@
                 },
                 "canRead": {
                   "type": "boolean"
+                },
+                "canChief": {
+                  "type": "boolean",
+                  "const": false,
+                  "description": "Present when this program runs here without tools, so it cannot be the chief."
                 },
                 "checkedAt": {
                   "type": "integer",

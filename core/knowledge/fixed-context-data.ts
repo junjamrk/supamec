@@ -452,33 +452,30 @@ export function buildChiefFixedTurnContextEnvelope(params: {
       if (streamCheck.sensitivity !== 'normal') {
         access?.onTaintObserved?.(streamCheck.sensitivity, [`stream:${params.activeStream}`])
       }
-      try {
-        const rows = store.rawDb
-          .prepare('SELECT id, data, occurred_at FROM events WHERE stream = ? ORDER BY occurred_at DESC LIMIT 8')
-          .all(params.activeStream) as Array<{ id: string; data: string; occurred_at: string }>
-        for (const r of rows) {
-          let text = ''
-          let authorLabel = 'participant'
-          let isOwner = false
-          try {
-            const parsed = JSON.parse(r.data) as Record<string, unknown>
-            text = typeof parsed.text === 'string' ? parsed.text.trim() : (typeof parsed.summary === 'string' ? parsed.summary.trim() : '')
-            authorLabel = typeof parsed.authorName === 'string' ? parsed.authorName : (typeof parsed.author === 'string' ? parsed.author : 'participant')
-            isOwner = parsed.isSelf === true || parsed.author === owner
-          } catch {
-            text = ''
-          }
-          if (!text) continue
-          recentMessages.push({
-            ref: r.id,
-            authorLabel,
-            isOwner,
-            occurredAtIso: r.occurred_at,
-            text: text.slice(0, 400),
-          })
+      const rows = store.rawDb
+        .prepare('SELECT id, data, plain_text, occurred_at FROM events WHERE stream = ? ORDER BY occurred_at DESC LIMIT 8')
+        .all(params.activeStream) as Array<{ id: string; data: string; plain_text: string; occurred_at: string }>
+      for (const r of rows) {
+        // Chat messages keep their words here. Older records may carry them in the event itself.
+        let text = r.plain_text.trim()
+        let authorLabel = 'participant'
+        let isOwner = false
+        try {
+          const parsed = JSON.parse(r.data) as Record<string, unknown>
+          text ||= typeof parsed.text === 'string' ? parsed.text.trim() : (typeof parsed.summary === 'string' ? parsed.summary.trim() : '')
+          authorLabel = typeof parsed.authorName === 'string' ? parsed.authorName : (typeof parsed.author === 'string' ? parsed.author : 'participant')
+          isOwner = parsed.isSelf === true || parsed.author === owner
+        } catch {
+          // The text above stands on its own.
         }
-      } catch {
-        // activeStream lookup optional
+        if (!text) continue
+        recentMessages.push({
+          ref: r.id,
+          authorLabel,
+          isOwner,
+          occurredAtIso: r.occurred_at,
+          text: text.slice(0, 400),
+        })
       }
     }
   }

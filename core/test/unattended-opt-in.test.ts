@@ -92,7 +92,7 @@ it('private messages are read only by a source the owner chose or a saved key, n
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
   seedChiefSpec(store.harness, OWNER, '', 1)
   store.context.services.programs = {
-    list: () => ['antigravity', 'codex'].map(id => ({ id, state: 'ready', canRead: true })),
+    list: () => ['antigravity', 'codex', 'pi'].map(id => ({ id, state: 'ready', canRead: true, ...(id === 'pi' ? { canChief: false } : {}) })),
     reader: () => ({}), keyReader: () => ({}),
   } as unknown as ProgramDirectory
   const access = { account: () => 'a'.repeat(64), has: () => true, get: () => undefined, change: () => {} } as unknown as ProviderAccess
@@ -103,6 +103,9 @@ it('private messages are read only by a source the owner chose or a saved key, n
   assert.throws(() => connections.assign({ purpose: 'reading', selected: antigravity }), /subscription_notice/u)
   connections.assign({ purpose: 'reading', selected: antigravity, subscriptionAcknowledged: true })
   assert.deepEqual(connections.selection('reading'), antigravity)
+
+  // Pi answers without tools on a subscription, so it cannot be the chief.
+  assert.throws(() => connections.assign({ purpose: 'thinking', selected: { kind: 'program', id: 'pi', model: '' } }), /program_cannot_chief/u)
 
   const save = (name: string, port: number) =>
     connections.save({ name, baseUrl: `http://127.0.0.1:${port}/v1`, wireApi: 'chat', models: ['m'], defaultModel: 'm' })

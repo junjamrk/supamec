@@ -3,7 +3,9 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { bootAcpDaemon, script } from './acp-daemon-fixture.ts'
+import { formatRef } from '../domain.ts'
+import { Store } from '../storage/store.ts'
+import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
 
 type Daemon = Awaited<ReturnType<typeof bootAcpDaemon>>
 
@@ -169,4 +171,27 @@ it('a Claude Code chief may act through Core: it is not put in plan mode, and it
   const { disallowedTools, settings } = d.log().find(e => e.session)!.meta!.claudeCode.options
   for (const tool of ['Edit', 'Write', 'NotebookEdit']) assert.ok(disallowedTools.includes(tool))
   assert.deepEqual(settings.permissions.ask, ['Bash'], 'commands ask even when the owner\'s Claude settings allow them')
+})
+
+it('the chief sees the chat the owner has selected, and only while it is selected', async t => {
+  const d = await bootAcpDaemon(t, { config: { knowledge: { defaultSensitivity: 'normal' } } as never })
+  const ref = (kind: 'conversation' | 'participant' | 'message', nativeId: string) => formatRef({ platform: 'feishu', tenant: 'demo', kind, nativeId })
+  const [chat, me, peer, at] = [ref('conversation', 'dm_1'), ref('participant', OWNER), ref('participant', 'peer'), new Date().toISOString()]
+  // The message a connected source would have stored.
+  const store = new Store(d.daemon.dbPath)
+  store.directory(chat, { ref: chat, kind: 'dm', title: 'Peer' }, at)
+  store.ingest('larkx', { id: ref('message', 'm1'), kind: 'message.created', stream: chat, author: peer, authorKind: 'human', isSelf: false,
+    occurredAt: at, content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: 'Can you send the Osprey contract today?' }] }] } }, chat, true, at, me)
+  store.close()
+  const room = (await d.api('GET', '/api/sessions')).body.sessions.find((s: { kind: string }) => s.kind === 'person')
+  const focus = { chiefFocus: { kind: 'session', targetId: room.id, title: 'Peer' } }
+  assert.equal((await d.ask('what do they want?', focus)).status, 200)
+  assert.match(lastPrompt(d), /Osprey contract/u)
+  assert.match(lastPrompt(d), /title="Peer"/u)
+  await d.ask('hello')
+  assert.doesNotMatch(lastPrompt(d), /Osprey contract/u)
+
+  assert.equal((await d.ask('make it blue', { chiefFocus: { kind: 'app', targetId: 'stock-desk', title: 'Stock desk', editAppRequested: true } })).status, 200)
+  assert.match(lastPrompt(d), /target=stock-desk .*editAppRequested=true/u)
+  assert.equal((await d.ask('x', { chiefFocus: { kind: 'session', targetId: 'gone' } })).status, 200, 'a vanished chat does not stop the question')
 })

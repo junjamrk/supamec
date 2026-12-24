@@ -571,6 +571,7 @@ export class ProviderConnections {
       if (!program || (purpose === 'thinking' ? !['ready', 'unknown'].includes(program.state) : !directory?.reader(selected.id))) {
         throw new ConnectionError('program_unavailable', 409)
       }
+      if (purpose === 'thinking' && program.canChief === false) throw new ConnectionError('program_cannot_chief', 409)
       if (purpose !== 'thinking' && !settings.subscriptions?.includes(selected.id)) {
         if (!input.subscriptionAcknowledged) throw new ConnectionError('subscription_notice', 409)
         settings.subscriptions = [...(settings.subscriptions ?? []), selected.id]
