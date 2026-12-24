@@ -17,7 +17,8 @@ export function judgmentScope({ owner, source, member, row }: Receipt) {
   return JSON.stringify(['session', owner, source, member, row.stream])
 }
 
-function repliedTo({ store, source, member, row }: Receipt) {
+/** The message an owner's own reply answers. */
+export function repliedTo({ store, source, member, row }: Receipt) {
   // An explicit reply can cross intervening messages. Otherwise only the immediate predecessor is evidence.
   const id = row.replyTo ?? store.rawDb.prepare(`SELECT e.id FROM stream_alias a
     JOIN events e ON e.stream=a.alias JOIN message_receipts r ON r.event=e.id
@@ -114,7 +115,7 @@ export function missedReplySuggestion(
           title: `已自动降级至 ${recent.recommendedLevel}`,
           text: recent.trigger === 'owner_undo'
             ? `由于你撤回了自动发送草稿，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`
-            : `由于你大幅改写了草稿，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`,
+            : `由于你自己回复的内容和草稿不同，该会话已自动从 ${recent.currentLevel} 降至 ${recent.recommendedLevel}。`,
           session: true,
           briefing: false,
           lines: [],

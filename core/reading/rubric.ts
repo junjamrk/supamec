@@ -135,3 +135,21 @@ export function waitOrInterrupt(id: string, text: string, now: number, briefingA
     items: [{ id, evidence: JSON.stringify({ text, now: new Date(now).toISOString(), nextBriefing: new Date(briefingAt).toISOString() }) }],
   }
 }
+
+export const sameReplyQuestions = {
+  reply: {
+    type: 'choice', quoteFor: ['same', 'different'],
+    instructions: 'The assistant drafted an answer and the owner sent their own. Would the owner have been content to send the draft? Quote the owner’s message.',
+    criteria: {
+      same: 'Both say the same thing: the same answer, facts and commitments. Wording, tone, length and greetings may differ.',
+      different: 'The substance differs: another answer, a fact or condition added, corrected or left out, or a commitment one of them does not make.',
+    },
+  },
+} satisfies Record<string, Question>
+
+export function sameReply(asked: string, draft: string, sent: string): DecisionRequest {
+  return {
+    purpose: 'shadow_match', rubricVersion: 'same-reply-1', requireQuotes: true, questions: sameReplyQuestions,
+    items: [{ id: 'sent', evidence: JSON.stringify({ text: sent, asked, draft }) }],
+  }
+}

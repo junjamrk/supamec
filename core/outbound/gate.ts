@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ExtensibleSendChannel, Op } from '../domain.ts'
 import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
-import { computeEditDistanceRatio, ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
 import { analyzeDraftEditDiff, isPublicSafeStyleRule, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
@@ -534,21 +534,6 @@ export class OutboundGate {
         this.onDraftEditIntake?.(intakeSignal)
       } catch {
         // Intake callback failures must never block draft editing
-      }
-      // E4: Heavy rewrite immediately demotes the session autonomy level by 1.
-      if (updated.project.startsWith('session/')) {
-        const editRatio = computeEditDistanceRatio(previousText, editedText)
-        try {
-          new ShadowAutonomyCalibrator(this.ctx.store.rawDb).applyAutomaticDemotion({
-            owner,
-            sessionId: updated.project.slice('session/'.length),
-            trigger: 'heavy_owner_edit',
-            editDistanceRatio: editRatio,
-            nowMs: at,
-          })
-        } catch {
-          // Calibration demotion never blocks draft editing
-        }
       }
     }
     return updated

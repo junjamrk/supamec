@@ -34,7 +34,7 @@ import { OutboundChannelRouter } from '../outbound/router.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutOfBandActionReviewer, listReviewAuditReceipts } from '../outbound/reviewer.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
-import { ShadowAutonomyCalibrator, computeEditDistanceRatio } from '../policy/shadow-calibration.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { runDailyCheckinItemsFlow } from '../proactivity/routine-scans.ts'
@@ -750,7 +750,7 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     store.rawDb.prepare('INSERT OR REPLACE INTO session_state(owner, session_id, level, muted, pinned, updated_at, autonomy_at) VALUES (?,?,?,0,0,?,?)').run(OWNER, delSess, 'ask', now, now)
     for (let i = 1; i <= 2; i += 1) {
       cal.recordShadowDraft({ owner: OWNER, sessionId: delSess, inboundEventId: `ds-${i}`, sessionLevel: 'ask', draftText: '收到马上处理', nowMs: now + i * 100 })
-      cal.compareOwnerReply({ owner: OWNER, sessionId: delSess, inboundEventId: `ds-${i}`, ownerReplyEventId: `dso-${i}`, ownerReplyText: '收到马上处理', currentLevel: 'ask', nowMs: now + i * 100 + 50 })
+      cal.compareOwnerReply({ owner: OWNER, sessionId: delSess, inboundEventId: `ds-${i}`, ownerReplyEventId: `dso-${i}`, ownerReplyText: '收到马上处理', matched: true, currentLevel: 'ask', nowMs: now + i * 100 + 50 })
     }
     const calRow = store.rawDb.prepare("SELECT calibration_id FROM session_autonomy_calibrations WHERE owner = ? AND session_id = ? AND status = 'open' LIMIT 1").get(OWNER, delSess) as { calibration_id: string }
     assert.ok(missedReplySuggestion({ store }, { id: delSess, kind: 'person', owner: OWNER, muted: false } as never, now + 1000).some(s => s.id === `shadow-promote/${calRow.calibration_id}`))
@@ -758,10 +758,9 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     assert.equal(cal.acceptUpgradeSuggestion(OWNER, delSess, now + 5000, { calibrationId: String(calRow.calibration_id) }), null)
     assert.equal(store.rawDb.prepare('SELECT 1 FROM session_state WHERE owner = ? AND session_id = ?').get(OWNER, delSess), undefined)
 
-    // Attention dynamic budget + edit distance
+    // Attention dynamic budget
     const attention = new AttentionEngine(store.rawDb, { nowMs: () => now })
     assert.ok(attention.getDynamicDailyBudget(OWNER, { alertFrequency: 'less', nowMs: now }) < attention.getDynamicDailyBudget(OWNER, { alertFrequency: 'more', nowMs: now }))
-    assert.ok(computeEditDistanceRatio('好的', '完全不同的长段重写回复内容') >= 0.45)
 
     // 5. Major #12 & Blocker #2: Migration 099 preserves real fields, peer commitment -> waiting_other, isolates cross-owner chat_signals!
     const migStore = openStore(t), migDb = migStore.rawDb
