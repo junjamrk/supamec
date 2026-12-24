@@ -29,11 +29,10 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
   it('1. IntentRouter avoids retrospective read-only DAG false positives & ordinary conjunction swarm false positives while consulting triageModel on mixed echoes', async () => {
     const router = new IntentRouter()
 
-    // Retrospective read-only status queries mentioning past refactors/deploys stay fast_path offline
+    // G2: Zero regex false positives — retrospective status queries & conjunctions enter unified loop in 0ms
     const retroRefactor = router.classify({ question: '帮我查一下上次重构后的生产状态' })
     assert.equal(retroRefactor.mode, 'fast_path')
-    assert.ok(retroRefactor.signals.includes('retrospective_readonly_inspection'))
-    assert.ok(retroRefactor.confidence < 0.86, 'Mixed write-echo read query must not short-circuit triageModel')
+    assert.ok(retroRefactor.signals.includes('lead_agent_decides'))
 
     const retroDeploy = router.classify({ question: '看看昨天部署后的线上日志和指标情况' })
     assert.equal(retroDeploy.mode, 'fast_path')
@@ -44,13 +43,14 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
     })
     assert.equal(singleConfigQuestion.mode, 'fast_path')
 
-    // True multi-domain research with coordinating conjunction DOES trigger parallel_readonly_swarm
+    // Explicit multi-source research flag enters parallel_readonly_swarm
     const multiDomainSwarm = router.classify({
       question: '帮我梳理当前代码仓库分支提交、知识库文档方案以及线上待办进展的全貌',
+      hasMultiSourceResearch: true,
     })
     assert.equal(multiDomainSwarm.mode, 'parallel_readonly_swarm')
 
-    // Mixed read/write echo consults semantic triageModel when available instead of short-circuiting
+    // classifyAsync runs in 0ms without burning pre-routing triageModel calls
     let triageCalled = 0
     const mockTriage = {
       model: 'internal/triage',
@@ -67,9 +67,9 @@ describe('V7 >= 9.2+ Architecture, Semantic Routing, Continual Learning & Cross-
         sensitivity: 'normal',
       },
     )
-    assert.equal(triageCalled, 1)
+    assert.equal(triageCalled, 0)
     assert.equal(semanticOverride.mode, 'fast_path')
-    assert.ok(semanticOverride.signals.includes('triage_semantic_classified'))
+    assert.ok(semanticOverride.signals.includes('lead_agent_decides'))
   })
 
   it('2. Self-Evolution: semantic draft-edit distillation, evidence/risk structural detectors, bilingual paraphrase attribution, and wake-from-sleep catch-up Dream', async (t) => {

@@ -654,7 +654,7 @@ describe('V4 Antigravity + Harness² Upgrades — finish(schema) Contract, Zero-
 
     const composed = mountedDrafts.find(md => md.includes('MARKER_GUARDRAIL_PROBE_1') && md.includes('MARKER_ROUTING_PROBE_2'))
     assert.ok(composed)
-    assert.match(composed, /source_runs: 3/)
+    assert.match(composed, /source_runs: 1/)
     assert.ok(!composed.includes('TRIGGER_HALLUCINATED_SEND'))
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
 

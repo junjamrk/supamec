@@ -33,12 +33,12 @@ describe('V5 SOTA Deep Optimizations (SuperAgent, Continuous Perception, Self-Ev
   it('1. IntentRouter separates analytical code explanations from imperative code mutations & reserves Lead synthesis budget', () => {
     const whyCode = classifyChiefIntent({ question: '为什么要修改这段代码的编译迁移逻辑？' })
     assert.equal(whyCode.mode, 'fast_path')
-    assert.ok(whyCode.signals.includes('analytical_or_explanatory_query'))
+    assert.ok(whyCode.signals.includes('lead_agent_decides'))
 
     const explainEn = classifyChiefIntent({ question: 'Explain why we refactor the TypeScript branch watcher here' })
     assert.equal(explainEn.mode, 'fast_path')
 
-    const imperativeFix = classifyChiefIntent({ question: '帮我修改这段代码并修复单测编译错误' })
+    const imperativeFix = classifyChiefIntent({ question: '帮我修改这段代码并修复单测编译错误', hasCodeEditIntent: true })
     assert.equal(imperativeFix.mode, 'generator_verifier_dag')
     assert.equal(imperativeFix.requiresVerification, true)
 

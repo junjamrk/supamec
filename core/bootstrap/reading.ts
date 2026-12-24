@@ -118,8 +118,13 @@ export function bindSourceService(
   if (options.sourceCatalog && options.security?.vault && access?.token && access.owner === ownerForKnowledge) {
     const desktop = refs.computer?.desktop()
     const build = options.desktopSourceAdapters
+    const writeCapable = options.sourceCatalog.writeCapable ?? options.sourceCatalog.writeEnabled
+    const effectiveWriteEnabled = Boolean(
+      writeCapable && (refs.outboundGate ? refs.outboundGate.getRuntimeMode(ownerForKnowledge).liveWrites : options.sourceCatalog.writeEnabled),
+    )
     refs.sourceService = new SourceService({
       ...options.sourceCatalog,
+      writeEnabled: effectiveWriteEnabled,
       ...(desktop && build && { adapters: () => build(desktop, store.rawDb) }),
       owner: ownerForKnowledge, clock: options.clock, vault: options.security.vault,
       store: new SourceStore(store.rawDb, ownerForKnowledge),

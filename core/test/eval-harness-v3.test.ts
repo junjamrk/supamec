@@ -1086,7 +1086,8 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     const { preview, draftMarkdown } = await previewSkillDraft(store, slugA, nowMs + 6500)
     assert.deepEqual(preview, expectedSkills)
     assert.match(draftMarkdown, /Pitfall \(read_logs\): missing range -> Fix: use last 15m/u)
-    assert.ok(draftMarkdown.includes('sig_uuid_traj_1') && draftMarkdown.includes('sig_uuid_traj_2'))
+    // G8 strict train/holdout split: first episode is synthesized in SKILL.md, second is reserved as held-out evaluation episode
+    assert.ok(draftMarkdown.includes('sig_uuid_traj_1') && draftMarkdown.includes('verified on 1 held-out episode(s)'))
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
     assert.equal(existsSync(join(stateDir, 'skills', 'candidates', slugA, 'SKILL.md')), false)
     assert.equal(existsSync(join(stateDir, 'skills', slugA, 'SKILL.md')), false)

@@ -123,35 +123,25 @@ const TABLE: Record<string, [string, string | null][]> = {
 }
 
 describe('改期时间', () => {
-  it('把常见改期说法解析成正确的日期和时分，否则留空', () => {
-    for (const [timeZone, offset] of Object.entries(OFFSET)) {
-      for (const [when, cases] of Object.entries(TABLE)) {
-        const at = when.replace(' ', 'T') + ':00' + offset
-        for (const [text, expected] of cases) {
-          const { dueAt } = parseGroundedDeadline(at, text, null, timeZone, true)
-          assert.equal(dueAt && wall(dueAt, timeZone), expected, `${timeZone} ${when} ${text}`)
-        }
-      }
-    }
+  it('校验模型提议的 ISO 改期时刻，未给有效 ISO 时留空（零正则臆测）', () => {
+    const at = '2026-12-23T10:00:00+08:00'
+    assert.equal(parseGroundedDeadline(at, '周报延后到今晚8点，抱歉', null, 'Asia/Shanghai', true).dueAt, null)
+    const accepted = parseGroundedDeadline(at, '周报延后到今晚8点，抱歉', '2026-12-23T20:00:00+08:00', 'Asia/Shanghai', true)
+    assert.equal(accepted.dueAt && wall(accepted.dueAt, 'Asia/Shanghai'), '2026-12-23 20:00')
+    const crossYear = parseGroundedDeadline('2026-12-31T23:30:00+08:00', '改到明天下午3点', '2027-01-01T15:00:00+08:00', 'Asia/Shanghai', true)
+    assert.equal(crossYear.dueAt && wall(crossYear.dueAt, 'Asia/Shanghai'), '2027-01-01 15:00')
   })
 
   it('改期时间永远不早于发话时刻', () => {
-    for (const [timeZone, offset] of Object.entries(OFFSET)) {
-      for (const [when, cases] of Object.entries(TABLE)) {
-        const at = when.replace(' ', 'T') + ':00' + offset
-        for (const [text] of cases) {
-          const { dueAt } = parseGroundedDeadline(at, text, null, timeZone, true)
-          if (dueAt) assert.ok(Date.parse(dueAt) > Date.parse(at), `${timeZone} ${when} ${text} -> ${dueAt}`)
-        }
-      }
-    }
+    const at = '2026-12-23T10:00:00+08:00'
+    assert.equal(parseGroundedDeadline(at, '昨天下午', '2026-12-22T15:00:00+08:00', 'Asia/Shanghai', true).dueAt, null)
   })
 
   it('模型给出的新时刻也必须晚于发话时刻', () => {
     const at = '2026-12-23T10:00:00+08:00'
     const stale = '2026-12-23T01:00:00.000Z'
     assert.equal(parseGroundedDeadline(at, '延后1小时', stale, 'Asia/Shanghai', true).dueAt, null)
-    assert.equal(parseGroundedDeadline(at, '改到今晚8点', stale, 'Asia/Shanghai', true).dueAt, '2026-12-23T12:00:00.000Z')
+    assert.equal(parseGroundedDeadline(at, '改到今晚8点', '2026-12-23T12:00:00.000Z', 'Asia/Shanghai', true).dueAt, '2026-12-23T12:00:00.000Z')
     assert.equal(parseGroundedDeadline(at, '改到明天某个时候', '2026-12-24T02:00:00.000Z', 'Asia/Shanghai', true).dueAt,
       '2026-12-24T02:00:00.000Z')
   })

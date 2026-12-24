@@ -35,6 +35,30 @@ export interface DualBrainSearchHost {
   people?: PeopleDirectory
 }
 
+const LEGACY_PID_PERSON_SLUG_RE = /^people\/pid_[a-f0-9]{32}(?:-evidence-\d+)?$/u
+
+function isAllowedPersonPage(params: {
+  host: DualBrainSearchHost
+  slug: string
+  trustTag: string
+  isExternal: boolean
+  owner?: string
+  appliesTo?: readonly string[]
+  frontmatterAppliesTo?: unknown
+  checkAppliesTo?: boolean
+}): boolean {
+  if (!params.slug.startsWith('people/')) return true
+  if (params.isExternal) return false
+  if (LEGACY_PID_PERSON_SLUG_RE.test(params.slug)) {
+    if (!params.host.people?.ownsPage(params.slug, params.owner)) return false
+    if (params.checkAppliesTo) {
+      return Boolean(params.appliesTo?.some(scope => params.host.people?.pageScope(scope) === params.frontmatterAppliesTo))
+    }
+    return true
+  }
+  return params.trustTag !== 'third_party_untrusted'
+}
+
 async function searchDualBrainFlow(
   host: DualBrainSearchHost,
   input: DualBrainSearchInput,
@@ -116,9 +140,15 @@ async function searchDualBrainFlow(
     }),
   )
 
-  const merged = perBrainHits.flat().filter(hit => !hit.slug.startsWith('people/') || (
-    !isExternal && host.people?.ownsPage(hit.slug) && input.appliesTo?.some(scope =>
-      host.people?.pageScope(scope) === hit.frontmatter?.applies_to)))
+  const merged = perBrainHits.flat().filter(hit => isAllowedPersonPage({
+    host,
+    slug: hit.slug,
+    trustTag: hit.trustTag,
+    isExternal,
+    appliesTo: input.appliesTo,
+    frontmatterAppliesTo: hit.frontmatter?.applies_to,
+    checkAppliesTo: true,
+  }))
   merged.sort((a, b) =>
     b.score - a.score
     || b.updatedAt - a.updatedAt
@@ -167,7 +197,7 @@ async function briefDualBrainFlow(
   const matchedPeople: Array<{ openId: string, canonicalName: string, vipWeight: number }> = []
 
   for (const hit of hits) {
-    if (hit.slug.startsWith('people/') && !host.people?.ownsPage(hit.slug, opts.owner)) continue
+    if (!isAllowedPersonPage({ host, slug: hit.slug, trustTag: hit.trustTag, isExternal: caller === 'external', owner: opts.owner })) continue
     const fullPage = host.readPage(hit.brain, hit.slug, caller)
     const sectionContent = fullPage?.compiledTruth || hit.compiledTruth
     const citation: TaskBriefCitation = {
@@ -281,7 +311,7 @@ export class MemoryDirectory {
     const external = scope.caller === 'external'
     if (!allowedBrainsForCaller(scope.maxSensitivity, external).includes(brain)) return null
     const page = this.host.readPage(brain, slug, scope.caller)
-    if (page?.slug.startsWith('people/') && (external || !this.host.people?.ownsPage(page.slug))) return null
+    if (page && !isAllowedPersonPage({ host: this.host, slug: page.slug, trustTag: page.trustTag, isExternal: external })) return null
     return page && canAccessBrainSensitivity(page.sensitivity, scope.maxSensitivity, external) ? page : null
   }
 

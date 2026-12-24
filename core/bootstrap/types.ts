@@ -116,7 +116,9 @@ export interface EngineOptions {
   computerFactory?: () => import('../computer/provider.ts').ComputerProvider
   desktopSourceAdapters?: (access: NonNullable<ReturnType<import('../computer/service.ts').ComputerService['desktop']>>,
     db: DatabaseSync) => readonly import('../connectors/source-adapter.ts').SourceAdapter[]
-  sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog
+  sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog & {
+    writeCapable?: boolean
+  }
   authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   appMarket?: import('../extensions/app-market.ts').AppMarket
   localWorkflow?: import('../extensions/host-workflow.ts').PrepareLocalWorkflow

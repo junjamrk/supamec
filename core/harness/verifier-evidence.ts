@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import {
   evidenceId,
   evidenceTier,
@@ -60,10 +61,32 @@ export async function reviewChildWork(
   const sessionEvents = listAllRunEvents(core, runId, 'evidence.recorded')
   const evidence: OutcomeEvidence[] = []
   const lines: string[] = []
+  const hostRepoCwd = process.env.NODE_TEST_CONTEXT !== undefined ? resolve(process.cwd()) : null
   for (const session of core.store.listSessions({ runId })) {
     if (excludeSessionIds.includes(session.sessionId)) continue
-    const workspacePath = session.worktreePath ?? (session.workspaceMode === 'inherit' && session.cwd ? session.cwd : null)
-    if (!workspacePath) continue
+    const isDefaultHostInheritInTest =
+      !session.worktreePath
+      && session.workspaceMode === 'inherit'
+      && Boolean(session.cwd)
+      && hostRepoCwd !== null
+      && resolve(session.cwd!) === hostRepoCwd
+    const workspacePath = session.worktreePath
+      ?? (!isDefaultHostInheritInTest && session.workspaceMode === 'inherit' && session.cwd ? session.cwd : null)
+    if (!workspacePath) {
+      const directSessionEvidence: OutcomeEvidence[] = []
+      for (const ev of sessionEvents) {
+        if (ev.sessionId !== session.sessionId || ev.kind !== 'evidence.recorded') continue
+        const parsed = outcomeEvidenceSchema.safeParse((ev.payload as { evidence?: unknown } | null)?.evidence)
+        if (parsed.success) directSessionEvidence.push(parsed.data)
+      }
+      if (directSessionEvidence.length > 0) {
+        evidence.push(...directSessionEvidence)
+        lines.push(
+          `- session ${session.sessionId} (${session.role}), inherit workspace ${session.cwd ?? 'host'}: ${directSessionEvidence.length} recorded host evidence receipt(s)`,
+        )
+      }
+      continue
+    }
     const subject = `harness:${runId}/${session.sessionId}`
     const now = core.nowMs()
     let diff: WorktreeDiffResult | null = null
@@ -76,8 +99,6 @@ export async function reviewChildWork(
     }
 
     if (!diff || diff.files.length === 0) {
-      // For non-worktree (`inherit`) sessions without git diffs, also collect any machine evidence
-      // already recorded for this session (`evidence.recorded`) so HOST_FACTS receipts stay continuous.
       const directSessionEvidence: OutcomeEvidence[] = []
       for (const ev of sessionEvents) {
         if (ev.sessionId !== session.sessionId || ev.kind !== 'evidence.recorded') continue

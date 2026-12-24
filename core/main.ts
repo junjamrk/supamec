@@ -337,9 +337,12 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     clock,
   })
 
-  const writeEnabled = cfg.profile === 'minimal'
+  const initialWriteEnabled = cfg.profile === 'minimal'
     ? Boolean(options.outboundConnector) && !cfg.observeOnly && cfg.capabilities.write
     : !cfg.observeOnly && cfg.capabilities.write
+  const writeCapable = cfg.profile === 'minimal'
+    ? Boolean(options.outboundConnector) && cfg.capabilities.write
+    : cfg.capabilities.write
   const grantVersion = 'local-v1'
   const packRuntimeConnectors: Record<string, UserSessionConnector> = {}
   let packOutboundConnector: OutboundConnector | undefined
@@ -351,7 +354,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         owner: cfg.owner,
         grantVersion,
         liveCliMode: Boolean(options.liveCliMode),
-        writeEnabled,
+        writeEnabled: writeCapable,
         enabledInConfig: cfg.packs.enabled.includes(pack.id),
         connectorConfig: hostConnectorConfigs?.[pack.id],
         clock,
@@ -437,7 +440,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     connectors,
     sourceCatalog: {
       adapters: options.sourceAdapters ?? createSourceAdapters,
-      live: Boolean(options.liveCliMode), writeEnabled, configs: cfg.connectors,
+      live: Boolean(options.liveCliMode), writeEnabled: initialWriteEnabled, writeCapable, configs: cfg.connectors,
     },
     capabilities: [],
     clock,
@@ -542,7 +545,11 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       return roleRouters.chief.getProviderStatuses()
     },
     hasModelCredentials: hasToken(),
-    writeEnabled,
+    get writeEnabled() {
+      if (!writeCapable) return false
+      const gate = engine.outboundGate()
+      return gate ? gate.getRuntimeMode(resolvedPersonalWorker.owner).liveWrites : initialWriteEnabled
+    },
     packsEnabled: [...cfg.packs.enabled],
     connectors: Object.keys(connectors),
     policy: sensitivityPolicy,

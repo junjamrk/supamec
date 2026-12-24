@@ -160,13 +160,14 @@ export function buildChiefLoopTools(params: {
   onToolObserved: (toolName: string, isNonEmptySuccess: boolean) => void
 }): HarnessLoopTool[] {
   const { turn, now, hasCanonicalQueryKb, getActiveTurn, recentToolFailures, failedCallsAndFixes, onToolObserved } = params
+  const hasCanonicalDelegation = turn.turnTools.some(t => t.name === 'invoke_subagent')
   const specByName = new Map(turn.turnToolSpecs.map(s => [s.name, s]))
   return turn.turnTools.map((tool, idx) => ({
     name: tool.name,
     description: tool.description,
     parameters: specByName.get(tool.name)?.parameters ?? turn.turnToolSpecs[idx]?.parameters ?? { type: 'object', properties: {} },
     replay: resolveToolReplayPolicy(tool),
-    ...(tool.name === 'query_knowledge_base' && hasCanonicalQueryKb ? { hiddenFromModel: true } : {}),
+    ...((tool.name === 'query_knowledge_base' && hasCanonicalQueryKb) || (tool.name === 'harness_spawn' && hasCanonicalDelegation) ? { hiddenFromModel: true } : {}),
     execute: async (toolArgs, toolCtx) => {
       const t0 = now()
       const activeTurn = getActiveTurn()

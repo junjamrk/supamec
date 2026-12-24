@@ -95,6 +95,9 @@ export async function handleOutboundRoute(
   path: readonly string[],
   gate: OutboundGate,
   access: OutboundAccess | undefined,
+  opts?: {
+    onModeChanged?: (mode: ReturnType<OutboundGate['setRuntimeMode']>) => Promise<void> | void
+  },
 ): Promise<boolean> {
   normalizeMecHeaders(req.headers)
   const resource = path[2]
@@ -223,6 +226,7 @@ export async function handleOutboundRoute(
         if (req.method === 'POST') {
           const body = await parseBody(req, updateOutboundMode.spec.body, 'Invalid outbound mode request')
           const saved = gate.setRuntimeMode(access.owner, body)
+          await opts?.onModeChanged?.(saved)
           reply(res, updateOutboundMode, {
             ...saved,
             ...(saved.allowRiskAutoSend ? { warning: DEFAULT_RISK_AUTO_BAN_WARNING } : {}),

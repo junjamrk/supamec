@@ -30,7 +30,10 @@ import type { EngineOptions, PersonalWorkerOptions } from './types.ts'
 
 export interface EngineAutoSendConnectorDeps {
   owner: string
-  store: { getAllowRiskAutoSend?(owner: string): boolean }
+  store: {
+    getAllowRiskAutoSend?(owner: string): boolean
+    getRuntimeMode?(owner: string, opts?: { defaultLiveWrites?: boolean }): { liveWrites: boolean }
+  }
   observeOnly?: boolean
   manualConnector: OutboundConnector
   autoSendConnector?: OutboundConnector
@@ -38,26 +41,20 @@ export interface EngineAutoSendConnectorDeps {
   connectors?: Record<string, UserSessionConnector>
 }
 
-/**
- * Channel-agnostic auto-send (`auto_undo` / `silent_auto`) outbound connector router:
- * - Fail-closed dry-run when `observeOnly: true`.
- * - Explicit `autoSendConnector` override if provided.
- * - Delegates through `OutboundChannelRouter` default auto / risk-auto writers when registered.
- * - Falls back to `manualConnector`.
- */
 export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps): OutboundConnector {
-  if (deps.observeOnly === true) {
-    return {
-      async write() {
-        return { state: 'unsupported' }
-      },
-      async reconcile() {
-        return { state: 'unknown' }
-      },
-    }
+  const isObserveModeActive = () =>
+    typeof deps.store.getRuntimeMode === 'function'
+      ? !deps.store.getRuntimeMode(deps.owner, { defaultLiveWrites: deps.observeOnly !== true }).liveWrites
+      : deps.observeOnly === true
+  if (typeof deps.store.getRuntimeMode !== 'function' && deps.observeOnly === true) {
+    return { write: async () => ({ state: 'unsupported' }), reconcile: async () => ({ state: 'unknown' }) }
   }
   if (deps.autoSendConnector) {
-    return deps.autoSendConnector
+    const explicit = deps.autoSendConnector
+    return {
+      write: async (target, op, key, grant) => isObserveModeActive() ? { state: 'unsupported' } : explicit.write(target, op, key, grant),
+      reconcile: async (key) => isObserveModeActive() ? { state: 'unknown' } : explicit.reconcile(key),
+    }
   }
   const allowRisk = (owner: string) =>
     deps.store.getAllowRiskAutoSend?.(owner)
@@ -65,6 +62,7 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
   const router = deps.channelRouter
   return {
     async write(target, op, idempotencyKey, grant) {
+      if (isObserveModeActive()) return { state: 'unsupported' }
       if (router) {
         const defaults = router.getDefaults()
         const useRisk = allowRisk(deps.owner)
@@ -87,6 +85,7 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
       return deps.manualConnector.write(target, op, idempotencyKey, grant)
     },
     async reconcile(idempotencyKey) {
+      if (isObserveModeActive()) return { state: 'unknown' }
       if (router) {
         const defaults = router.getDefaults()
         const useRisk = allowRisk(deps.owner)
@@ -333,38 +332,34 @@ export async function wireOutboundChannelRouterAndGate(params: {
       ?? false
     const defaults = channelRouter.getDefaults()
     for (const connector of Object.values(runtimeConnectors)) {
-      if (connector.manualDelivery) channelRouter.registerManualDelivery(connector.manualDelivery, !observeOnly)
+      if (connector.manualDelivery) channelRouter.registerManualDelivery(connector.manualDelivery, true)
     }
     const explicitAutoConnector = config.outbound.autoSendConnector ?? config.outbound.sendConnector
-    if (!observeOnly && !channelRouter.hasWriter(defaults.manualChannel)) {
+    if (!channelRouter.hasWriter(defaults.manualChannel)) {
       const manualConn = config.outbound.connector
       channelRouter.registerWriter({
         channelId: defaults.manualChannel,
-        write: (intent, grant) =>
-          manualConn.write(
-            (intent.targetRef ?? intent.target) as Ref,
-            (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
-            intent.idempotencyKey ?? `manual_${options.clock.now().getTime()}`,
-            grant ?? 'local-v1',
-          ),
+        write: (intent, grant) => manualConn.write(
+          (intent.targetRef ?? intent.target) as Ref,
+          (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
+          intent.idempotencyKey ?? `manual_${options.clock.now().getTime()}`, grant ?? 'local-v1',
+        ),
         reconcile: (key) => manualConn.reconcile(key),
       })
     }
-    if (!observeOnly && explicitAutoConnector && !channelRouter.hasWriter(defaults.autoChannel)) {
+    if (explicitAutoConnector && !channelRouter.hasWriter(defaults.autoChannel)) {
       const autoConn = explicitAutoConnector
       channelRouter.registerWriter({
         channelId: defaults.autoChannel,
-        write: (intent, grant) =>
-          autoConn.write(
-            (intent.targetRef ?? intent.target) as Ref,
-            (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
-            intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`,
-            grant ?? 'local-v1',
-          ),
+        write: (intent, grant) => autoConn.write(
+          (intent.targetRef ?? intent.target) as Ref,
+          (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
+          intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`, grant ?? 'local-v1',
+        ),
         reconcile: (key) => autoConn.reconcile(key),
       })
     }
-    if (!observeOnly && !explicitAutoConnector) {
+    if (!explicitAutoConnector) {
       const writableConnectors = Object.entries(runtimeConnectors)
         .filter(([, conn]) => typeof conn.write === 'function')
       if (writableConnectors.length > 0) {
@@ -424,7 +419,8 @@ export async function wireOutboundChannelRouterAndGate(params: {
       hookBus,
       openLoops,
       clock: options.clock,
-      breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: !observeOnly }),
+      observeOnly,
+      breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true }),
       drafts: store.personal.drafts,
       approvalTtlMs: config.outbound.approvalTtlMs,
       sleep: config.outbound.sleep,

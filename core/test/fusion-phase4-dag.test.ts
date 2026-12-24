@@ -289,7 +289,7 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
       sourceRef: 'msg:new',
     })
 
-    const draftText = '各位好，我保证周三下午 3 点发布，请 @所有人 关注。'
+    const draftText = '各位好，周三下午 3 点发布预算 ¥5000，请 @所有人 关注。'
     const writer = makeFeishuChannelWriter('larkx_manual', 'Feishu Manual', undefined, {
       store,
       owner: OWNER,

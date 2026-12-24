@@ -685,12 +685,8 @@ export async function resolveChiefTurnToolsAndIndexes(params: {
       }
     }
   }
-  const rawTurnTools = (extraMcpTools.length > 0 || extraDynamicTools.length > 0) ? [...baseTools, ...extraDynamicTools, ...extraMcpTools] : baseTools
-  const hasCanonicalDelegation = rawTurnTools.some(t => t.name === 'invoke_subagent')
-  const turnTools = hasCanonicalDelegation
-    ? rawTurnTools.filter(t => t.name !== 'harness_spawn')
-    : rawTurnTools
-  const turnToolSpecs = (extraMcpTools.length > 0 || extraDynamicTools.length > 0 || hasCanonicalDelegation)
+  const turnTools = (extraMcpTools.length > 0 || extraDynamicTools.length > 0) ? [...baseTools, ...extraDynamicTools, ...extraMcpTools] : baseTools
+  const turnToolSpecs = (extraMcpTools.length > 0 || extraDynamicTools.length > 0)
     ? toModelToolSpecs(turnTools)
     : baseToolSpecs
   let skillIndexBlock = ''

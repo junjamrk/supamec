@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { registerChiefToolsInRegistry } from '../chief/tools.ts'
@@ -6,6 +7,7 @@ import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inb
 import { createRegisterMcpSourceTool } from '../connectors/mcp-source.ts'
 import type { AutoReviewRedline, InboxPort, IndependentReviewRequest } from '../contracts/plan-to-nine.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
+import { DIRECTORY_APP_MANIFEST_FILE } from '../extensions/directory-app-manifest.ts'
 import { getOrCreateDirectoryAppRuntime, type DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import { OutOfBandActionReviewer, type CleanContextReviewEvaluation } from '../outbound/reviewer.ts'
@@ -18,6 +20,7 @@ import { defaultWarmAcpPool, WarmAgentSessionManager } from '../runtime/warm-acp
 import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
+import { createHostCodingAgentRunner } from './app-coding-runner.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 const REVIEW_REDLINE_ENUM = z.enum([
@@ -54,6 +57,17 @@ function resolveReviewerModelPort(options: EngineOptions, config: PersonalWorker
     get model() { return router.model },
     generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
   }
+}
+
+function resolveBuilderModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
+  const router = options.modelRouters?.chief ?? options.modelRouter ?? options.modelRouters?.triage
+  if (router) {
+    return {
+      get model() { return router.model },
+      generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
+    }
+  }
+  return config?.triageModel
 }
 
 export function createEngineCleanContextReviewer(
@@ -185,7 +199,13 @@ export function wirePlan9RuntimeServices(params: {
     outboundGate.setIndependentReviewer(createEngineCleanContextReviewer(options, config), true)
   }
 
-  // 5. Track H: Wire DirectoryAppRuntime (`supamec.app.v2`) when persistent stateDir or appMarket is present.
+  // 5. Track H: Wire DirectoryAppRuntime (`supamec.app.v2`) + codingAgentRunner without duplicate pack reloads.
+  const codingAgentRunner = createHostCodingAgentRunner({
+    store,
+    owner: ownerForKnowledge,
+    resolveModelPort: () => resolveBuilderModelPort(options, config),
+  })
+  servicesBag.appCodingAgentRunner = codingAgentRunner
   let directoryAppRuntime: DirectoryAppRuntime | undefined
   const stateDir = options.paths?.stateDir
     ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : (options.appMarket ? resolveStateDir() : undefined))
@@ -208,24 +228,21 @@ export function wirePlan9RuntimeServices(params: {
       usageLedger: store.context.services.usage,
       egressBroker: options.security?.egressBroker,
       agentRunner: createHostScopedAgentRunner({ modelPort, usageLedger: store.context.services.usage }),
+      codingAgentRunner,
       readSource: createHostReadSourceBridge({ db: store.rawDb }),
       nowMs: () => options.clock.now().getTime(),
       timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
     })
+    servicesBag.directoryAppRuntime = directoryAppRuntime
     options.appMarket?.attachDirectoryRuntime(directoryAppRuntime)
     const pluginsDir = options.pluginsDir ?? (options.dbPath !== ':memory:' ? join(dirname(options.dbPath), 'plugins') : undefined)
-    if (pluginsDir) {
-      void packRegistry.loadDynamicPacks(pluginsDir, {
-        disabledIds: [...(packRegistry.runtime?.disabledPacks() ?? [])],
-        requireIntegrity: options.requireIntegrity ?? true,
-        pluginGrants: options.pluginGrants,
-        mcpClientHub: refs.mcpClientHub,
-        toolPlane,
-        directoryAppRuntime,
-        owner: ownerForKnowledge,
-        ...(options.trustedPluginIds ? { trustedPluginIds: options.trustedPluginIds } : {}),
-        ...(options.trustedPublicKeys ? { trustedPublicKeys: options.trustedPublicKeys } : {}),
-      }).catch(err => config?.onError?.(err))
+    if (pluginsDir && existsSync(pluginsDir)) {
+      for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+        const appDir = join(pluginsDir, entry.name)
+        if (!existsSync(join(appDir, DIRECTORY_APP_MANIFEST_FILE))) continue
+        void packRegistry.loadDynamicPack(appDir).catch(err => config?.onError?.(err))
+      }
     }
   }
 
@@ -233,5 +250,10 @@ export function wirePlan9RuntimeServices(params: {
     await directoryAppRuntime?.close().catch(() => undefined)
     await inboxRuntime.stop().catch(() => undefined)
     await defaultWarmAcpPool.disposeOwner(ownerForKnowledge).catch(() => undefined)
+    delete servicesBag.directoryAppRuntime
+    delete servicesBag.appCodingAgentRunner
+    delete servicesBag.inboxSourceRuntime
+    delete servicesBag.inboxPort
+    delete servicesBag.warmAgentSessionManager
   }
 }

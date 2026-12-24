@@ -16,6 +16,8 @@ import { normalizeMcpSourceId, parseStaticArgsJson } from './public/mcp-source-w
 import { extractHostCommands, renderHarnessCockpitHtml, renderVerificationReceiptHtml } from './public/harness-cockpit-ui.js'
 import { readWeeklyDecisionReport, renderShadowCalibrationBannerHtml, resolveSessionCalibration } from './public/decision-log-ui.js'
 import { normalizeStructuredRows } from './public/builtin-surfaces.js'
+import { cliIconHtml, coalesceWorktreeRows } from './public/session-view.js'
+import { readFileSync } from 'node:fs'
 
 const esc = s => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 
@@ -643,4 +645,18 @@ test('Round-3 P1/P2 regressions: V1 vs V2 detection, 4 MiB HTML, guest generatio
     if (p === '/core/sources/declarations') throw new Error('Declarations 500')
     return null
   }), /Declarations 500/)
+
+  // 9. E2E screenshot visual regressions (#125.9): [hidden] + dialog:not([open]), compact CJK CLI glyph, and duplicate DAG worktree coalescing
+  const stylesCss = readFileSync(new URL('./public/styles.css', import.meta.url), 'utf8')
+  assert.match(stylesCss, /\[hidden\],\s*dialog:not\(\[open\]\)\s*\{\s*display:\s*none\s*!important/u)
+  const smallCjkGlyph = cliIconHtml('custom', '工程', 15, 'inline-cli-ico')
+  assert(smallCjkGlyph.includes('>工<'), 'compact inline CJK badge must render single glyph without vertical wrap')
+  const coalesced = coalesceWorktreeRows([
+    { id: 'code:worktree:wt1', repository: 'workspace', remote: false, name: '画布派工', runIds: ['run_1'], updatedAt: 10, executions: [{ id: 'sess_1' }] },
+    { id: 'code:worktree:wt2', repository: 'workspace', remote: false, name: '画布派工', runIds: ['run_1'], updatedAt: 20, executions: [{ id: 'sess_1' }, { id: 'sess_2' }] },
+    { id: 'code:worktree:wt3', repository: 'workspace', remote: false, name: '独立任务', runIds: ['run_2'], updatedAt: 15, executions: [{ id: 'sess_3' }] },
+  ], 'view:code:worktree:wt1')
+  assert.equal(coalesced.length, 2, 'worktree rows for the same dispatched DAG run must coalesce into one sidebar row')
+  assert.equal(coalesced[0].id, 'code:worktree:wt1', 'active route row wins when coalescing')
+  assert.equal(coalesced[0].executions.length, 2, 'distinct executions from coalesced worktrees are preserved')
 })

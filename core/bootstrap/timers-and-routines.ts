@@ -276,13 +276,6 @@ export function startEngineBackgroundTimers(params: {
         return { processedEntryIds: [], mergeToNextWindowIds: lease.entries.map(e => e.inboxId) }
       }
       refs.api.inboxEvents.changed(ownerForKnowledge)
-      refs.api.publishCustom('inbox.batch_processed', {
-        trustDomainId: lease.trustDomain.domainId,
-        trusted: lease.trustDomain.trusted,
-        localOnly: lease.trustDomain.localOnly,
-        count: lease.entries.length,
-        entryIds: lease.entries.map(e => e.inboxId),
-      })
       return { processedEntryIds: lease.entries.map(e => e.inboxId) }
     },
     onTimerDue: async (entry: import('../contracts/plan-to-nine.ts').InboxBatchLease['entries'][number]) => {

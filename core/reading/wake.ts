@@ -6,6 +6,103 @@ import { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 
 const clean = (text: string) => text.normalize('NFKC').trim().toLowerCase()
 
+const DEADLINE_CUE_RE = /(?:截止|到期|到点|之前|以内|(?:分钟|小时)(?:以?内|前)|午前|点半?前|\d\s*前|due\b|deadline\b|within\b|\bby\s+\d{1,2}(?::\d{2})?\b|\bbefore\s+\d{1,2}(?::\d{2})?\b)/iu
+
+const ZH_NUM: Readonly<Record<string, number>> = {
+  半: 0.5, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+}
+
+function parseSmallNumber(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) return Number(trimmed)
+  if (trimmed in ZH_NUM) return ZH_NUM[trimmed]!
+  const tens = /^([二三四五六七八九])?十([一二三四五六七八九])?$/u.exec(trimmed)
+  if (tens) {
+    const hi = tens[1] ? (ZH_NUM[tens[1]] ?? 1) : 1
+    const lo = tens[2] ? (ZH_NUM[tens[2]] ?? 0) : 0
+    return hi * 10 + lo
+  }
+  return null
+}
+
+function zonedClockTimeMs(atIso: string, refMs: number, hour: number, minute: number, timeZone?: string): number | null {
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null
+  if (!timeZone) {
+    const isoDate = /^(\d{4}-\d{2}-\d{2})T.*?(Z|[+-]\d{2}:\d{2})$/u.exec(atIso)
+    if (isoDate) {
+      const hh = String(hour).padStart(2, '0')
+      const mm = String(minute).padStart(2, '0')
+      const parsed = Date.parse(`${isoDate[1]}T${hh}:${mm}:00${isoDate[2]}`)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  const tz = timeZone || 'UTC'
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    })
+    const refParts = new Map(fmt.formatToParts(new Date(refMs)).map(p => [p.type, p.value]))
+    const year = Number(refParts.get('year'))
+    const month = Number(refParts.get('month'))
+    const day = Number(refParts.get('day'))
+    const guessUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0)
+    const offsetAt = (utcMs: number) => {
+      const p = new Map(fmt.formatToParts(new Date(utcMs)).map(x => [x.type, x.value]))
+      return Date.UTC(
+        Number(p.get('year')), Number(p.get('month')) - 1, Number(p.get('day')),
+        Number(p.get('hour')), Number(p.get('minute')), Number(p.get('second')),
+      ) - utcMs
+    }
+    const off1 = offsetAt(guessUtc)
+    const off2 = offsetAt(guessUtc - off1)
+    return guessUtc - off2
+  } catch {
+    return null
+  }
+}
+
+function extractImminentDeadlineMs(atIso: string, text: string, nowMs: number, timeZone?: string): number | null {
+  const { dueAt } = parseGroundedDeadline(atIso, text, null, timeZone)
+  if (dueAt) {
+    const ms = Date.parse(dueAt)
+    if (Number.isFinite(ms) && ms >= nowMs && ms - nowMs <= 2 * 3_600_000) return ms
+  }
+  if (!DEADLINE_CUE_RE.test(text)) return null
+  const atMs = Date.parse(atIso)
+  if (!Number.isFinite(atMs)) return null
+
+  const clockMatch = /(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/u.exec(text)
+  if (clockMatch) {
+    return zonedClockTimeMs(atIso, atMs, Number(clockMatch[1]), Number(clockMatch[2]), timeZone)
+  }
+  const zhClock = /([01]?\d|2[0-3]|[一二两三四五六七八九十]+)\s*点(?:(半)|([0-5]?\d)\s*分?)?\s*(?:之?前|截止|到期|到点)/u.exec(text)
+  if (zhClock) {
+    const h = parseSmallNumber(zhClock[1]!)
+    const m = zhClock[2] ? 30 : (zhClock[3] ? Number(zhClock[3]) : 0)
+    if (h !== null && Number.isInteger(h)) return zonedClockTimeMs(atIso, atMs, h, m, timeZone)
+  }
+  if (/(?:中午前|午前|before\s+noon|\bby\s+noon\b)/iu.test(text)) {
+    return zonedClockTimeMs(atIso, atMs, 12, 0, timeZone)
+  }
+  const relMatch = /([半一二两三四五六七八九十]+|\d+(?:\.\d+)?)\s*(分钟|分|小时|个小时|mins?|minutes?|hrs?|hours?)/iu.exec(text)
+  if (relMatch) {
+    const qty = parseSmallNumber(relMatch[1]!)
+    if (qty !== null && qty > 0) {
+      const unit = relMatch[2]!.toLowerCase()
+      const unitMs = unit.startsWith('小时') || unit.startsWith('个小时') || unit.startsWith('h') ? 3_600_000 : 60_000
+      return atMs + Math.round(qty * unitMs)
+    }
+  }
+  return null
+}
+
 export function requestedBriefing(question:string) {
   return /^(?:请)?(?:帮我)?看看「([^」\n]+)」的变化[。？?]?$/u.exec(question)?.[1]
 }
@@ -67,9 +164,9 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
   const watched = db.prepare('SELECT 1 FROM reading_watches WHERE owner=? AND instr(?,term)>0 LIMIT 1')
   const author = row.author && store.participantName(row.author)
   if (watched.get(row.owner, clean(row.text)) || (author && watched.get(row.owner, clean(author)))) return 'watch'
-  // D2: No semantic phrase regexes — ground explicit ISO deadlines via deterministic timestamp validation.
-  const { dueAt } = parseGroundedDeadline(row.at, row.text, null, row.timeZone)
-  if (dueAt && Date.parse(dueAt) >= row.now && Date.parse(dueAt) - row.now <= 2 * 3_600_000) return 'deadline'
+  // Pre-LLM imminent deadline check: ISO timestamps + explicit same-day clock / relative deadline cues within 2h.
+  const dueMs = extractImminentDeadlineMs(row.at, row.text, row.now, row.timeZone)
+  if (dueMs !== null && dueMs >= row.now && dueMs - row.now <= 2 * 3_600_000) return 'deadline'
   // Open matters in a group room must be read once per window (never per individual chatter message — B2).
   if (hasOpenMatterForRoom(db, row.owner, row.stream, row.session)) return 'open'
   return open?.() ?? 'briefing'

@@ -222,6 +222,11 @@ export async function handleSuperAgentRoute(
       path,
       deps.outboundGate,
       outboundOwner && outboundToken ? { owner: outboundOwner, token: outboundToken } : undefined,
+      {
+        onModeChanged: async (saved) => {
+          await deps.sourceService?.setWriteEnabled(saved.liveWrites)
+        },
+      },
     )
   }
 

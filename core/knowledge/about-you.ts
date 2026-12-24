@@ -83,7 +83,7 @@ function listPublicRawOwnerMemoryRows(
     const rows = db.prepare(`
       SELECT section, key, value, ${sensExpr} AS sensitivity, ${brainExpr} AS brain
       FROM owner_memory
-      WHERE owner = ? AND status = 'active' AND section != 'soul'
+      WHERE owner = ? AND status = 'active' AND section IN ('user', 'preference', 'style', 'identity')
       ORDER BY updated_at DESC
     `).all(owner) as Array<{ section?: string; key?: string; value?: string; sensitivity?: string; brain?: string }>
     return rows

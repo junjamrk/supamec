@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -42,6 +43,8 @@ import { ToolRegistry } from '../tools/registry.ts'
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'aiu-m3-'))
+  execFileSync('git', ['init', '-q'], { cwd: dir })
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@local', 'commit', '--allow-empty', '-q', '-m', 'init'], { cwd: dir })
   try {
     return await fn(dir)
   } finally {
@@ -235,7 +238,7 @@ test('R3: LCM extracts pre-truncation safety metadata, builds level 0->1 DAG sum
           model: 'fake/m3',
           async turn() {
             llmCalledOnExhausted = true
-            return textResponse('Should still accumulate if under budget', { inputTokens: 15, outputTokens: 10, totalTokens: 25 })
+            return textResponse('Should still accumulate if under budget', { inputTokens: 30, outputTokens: 15, totalTokens: 45 })
           },
         },
         durableStore: store.harness,
@@ -244,11 +247,11 @@ test('R3: LCM extracts pre-truncation safety metadata, builds level 0->1 DAG sum
       const underBudgetRes = await exhaustedLoop.resume()
       assert.equal(llmCalledOnExhausted, true)
       assert.equal(underBudgetRes.turns, 4)
-      assert.equal(underBudgetRes.totalTokens, 105)
+      assert.equal(underBudgetRes.totalTokens, 125)
       assert.equal(underBudgetRes.stoppedReason, 'budget_exceeded')
 
-      // Next resume when restored totalTokens (105 >= 100) must immediately stop without calling LLM
-      store.harness.recordSessionTurnUsage(budgetSess.sessionId, { turnsDelta: 1, inputTokens: 15, outputTokens: 10, totalTokens: 25 }, 3010)
+      // Next resume when restored budgetedTokens (106 >= 100) must immediately stop without calling LLM
+      store.harness.recordSessionTurnUsage(budgetSess.sessionId, { turnsDelta: 1, inputTokens: 30, outputTokens: 15, totalTokens: 45 }, 3010)
       let secondLlmCalled = false
       const alreadyOverLoop = new HarnessAgentLoop({
         sessionId: budgetSess.sessionId,
@@ -856,6 +859,7 @@ test('R6 AgentSpecSyncService: 3-layer discovery, fs.watch + 300ms debounce (no 
       assert.deepEqual(seenStartInput?.egress, { allowedDomains: ['api.example.com'], secrets: ['MY_API_KEY'] })
 
       sync.close()
+      await engine.shutdownActiveExecutions('test_done')
     } finally {
       store.close()
     }

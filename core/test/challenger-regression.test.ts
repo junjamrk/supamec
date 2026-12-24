@@ -229,6 +229,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       store: store.outbound,
       breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true }),
       clock,
+      requireIndependentReview: false,
       sleep: async (ms) => { sleeps.push(ms) },
       connector: {
         async write() { return { state: 'confirmed', receipt: msgRef('sent_1') } },

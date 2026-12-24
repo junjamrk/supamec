@@ -170,6 +170,10 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.equal(runFullRetentionPass(store.rawDb, OWNER, BASE_MS + 20 * 60_000).noisyRoomEventsPruned, 800)
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(directMsg))
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(ownerMsg))
+      // E2E #8: same-day numeric clock deadline ("10:30前") wakes immediately, while >2h clock stays windowed!
+      const tzAt = '2026-12-23T10:15:00+08:00'
+      assert.equal(wakePlan(store, { owner: OWNER, stream: groupStream, text: '10:30前发我', at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false }).reason, 'deadline')
+      assert.equal(wakePlan(store, { owner: OWNER, stream: groupStream, text: '18:00前发我', at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false }).immediate, false)
     } finally { store.close() }
   })
 

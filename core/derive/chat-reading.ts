@@ -123,7 +123,8 @@ export function createBatchReader(input: {
 
   async function outsideCandidates(l: Lane, fresh: ChatLine[]) {
     const candidates = new Map<Ref, { lane?: Lane; ref: Candidates[number]; title: string; sensitivity: ChatScope['sensitivity'] }>()
-    const target = !model ? store.context.services.readingModels?.describe() : { available: true, local: true }
+    if (model) return candidates
+    const target = store.context.services.readingModels?.describe()
     if (!target?.available) return candidates
     const matterLedger = store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()
       ? new UnifiedMatterLedger(store.rawDb, { nowMs: () => clock.now().getTime() })
@@ -256,7 +257,7 @@ export function createBatchReader(input: {
           const item = eligible.find(i => i.data.id === c.item)
           return item ? item.data.direction === 'owe_other' ? 'owner' : item.peer === message.author ? 'speaker' : 'other' : null
         }
-        return 'other'
+        return other && c === other.ref && c.item ? 'other' : null
       })
       const responsible = roles.some(Boolean) ? roles : undefined
       const material = live && (!l.client.projectPerception || l.client.readsConversation)

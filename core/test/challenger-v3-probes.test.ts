@@ -1279,7 +1279,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
           targetKind: 'dm',
           ownerHasSentToTarget: true,
           provenance: [{ kind: 'conversation', ref: target, sensitivity: 'normal' }],
-          text: 'We will ship by tomorrow EOD', // R5 commitment
+          text: 'Approve $1,500 vendor payment', // R5 monetary commitment
         },
       })
       assert.equal(toolVerdict.decision, 'require_approval')
@@ -1292,7 +1292,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
         { name: 'R2_first_contact', provenance: [{ kind: 'conversation' as const, ref: target, sensitivity: 'normal' as const }], text: 'Hello first time', ownerHasSent: false },
         { name: 'R3_business_write', provenance: [{ kind: 'conversation' as const, ref: target, sensitivity: 'normal' as const }], text: 'Approve ticket', ownerHasSent: true, actionKind: 'business_write' as const },
         { name: 'R4_git_push_or_mr', provenance: [{ kind: 'conversation' as const, ref: target, sensitivity: 'normal' as const }], text: 'Push branch', ownerHasSent: true, actionKind: 'git_push_or_mr' as const },
-        { name: 'R5_commitment', provenance: [{ kind: 'conversation' as const, ref: target, sensitivity: 'normal' as const }], text: 'ETA tomorrow 5pm guaranteed', ownerHasSent: true },
+        { name: 'R5_commitment', provenance: [{ kind: 'conversation' as const, ref: target, sensitivity: 'normal' as const }], text: 'Transfer ¥5000 deposit', ownerHasSent: true },
         { name: 'R6_large_audience', provenance: [{ kind: 'conversation' as const, ref: target, sensitivity: 'normal' as const }], text: 'Notice @all team', ownerHasSent: true },
       ]
 

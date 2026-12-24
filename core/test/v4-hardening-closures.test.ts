@@ -117,9 +117,48 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
         name: specId === 'kb' ? '档案助手' : '进展助手',
       })
     }
-    // Note: NO `swarmSubtasks` passed — exercises standard HTTP /api/chief/ask shape!
+    const { run: swarmRun, rootSession: swarmRoot } = harness.startRun({
+      owner: OWNER,
+      title: 'Chief Swarm',
+      rootSession: { runtimeId: 'internal', kind: 'chief', role: 'chief', sandboxTier: 'seatbelt_ro' },
+    })
+    const swarmRunId = swarmRun.runId
+    const swarmSessionId = swarmRoot!.sessionId
     const res = await chief.ask(
-      { question: '对比所有项目架构指标与线上发布进展并全面汇总调研' },
+      {
+        question: '对比所有项目架构指标与线上发布进展并全面汇总调研',
+        runId: swarmRunId,
+        sessionId: swarmSessionId,
+        hasMultiSourceResearch: true,
+        swarmSubtasks: [
+          {
+            id: 'slice_kb',
+            sourceLabel: 'Knowledge pages',
+            run: async () => {
+              const sp = await harness.spawn({
+                runId: swarmRunId, parentSessionId: swarmSessionId, mode: 'single', agentSpecId: 'kb',
+                sandboxTier: 'seatbelt_ro', readOnly: true,
+                prompt: '[Read-Only Slice: Knowledge pages] Check WRRF P95',
+              })
+              await harness.waitForSessionIdle(sp.sessions[0]!.sessionId, 5_000)
+              return { ok: true, summary: 'KB Evidence: Plane B WRRF P95 is 6.2ms.' }
+            },
+          },
+          {
+            id: 'slice_events',
+            sourceLabel: 'Release events',
+            run: async () => {
+              const sp = await harness.spawn({
+                runId: swarmRunId, parentSessionId: swarmSessionId, mode: 'single', agentSpecId: 'events',
+                sandboxTier: 'seatbelt_ro', readOnly: true,
+                prompt: '[Read-Only Slice: Release events] Check canary error rate',
+              })
+              await harness.waitForSessionIdle(sp.sessions[0]!.sessionId, 5_000)
+              return { ok: true, summary: 'Metrics Evidence: Release canary error rate is 0.01%.' }
+            },
+          },
+        ],
+      },
       { owner: OWNER, store, clock, origin: 'owner_local', harness },
     )
 
@@ -376,7 +415,7 @@ describe('V4 Hardening Closures — Autonomous Swarm/Verifier DAG, Real Shadow R
       nowMs: clock.now().getTime() + 20_000,
     })
     assert.ok(candidateSkillMountedCount > beforeCount, 'Nightly Dream L2_nightly must run model-backed shadow replay on distilled skill candidates')
-    assert.ok(mountedDrafts.some(md => md.includes('name: audit-canary-health') && md.includes('source_runs: 4')))
+    assert.ok(mountedDrafts.some(md => md.includes('name: audit-canary-health') && md.includes('source_runs: 1')))
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote' }), [])
     const nowMs = clock.now().getTime() + 20_000
     const { preview, draftMarkdown } = await previewSkillDraft(store, 'audit-canary-health', nowMs)

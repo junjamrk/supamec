@@ -81,21 +81,21 @@ describe('V4 Grill >= 9.2 Upgrades (Subagent, Memory/Evolution, Proactivity, Cle
     assert.equal(fast.mode, 'fast_path')
     assert.equal(triageCalls, 0)
 
-    // Ambiguous query (no hard regex trigger, >= 20 chars) falls back to semantic triageModel on normal sensitivity
+    // G2: Zero pre-routing LLM overhead; Lead Agent decides decomposition dynamically in unified loop unless explicit flag is supplied
     const ambiguousCompoundQuery = '老板刚问那个服务延迟抖动怎么彻底兜住，我们需要把技术方案和后续跟进动作一次整理到位'
     const semantic = await router.classifyAsync(
-      { question: ambiguousCompoundQuery },
+      { question: ambiguousCompoundQuery, hasCodeEditIntent: true },
       { triageModel: semanticTriageModel, sensitivity: 'normal', firstParty: false },
     )
     assert.equal(semantic.mode, 'generator_verifier_dag')
-    assert.equal(triageCalls, 1)
+    assert.equal(triageCalls, 0)
 
-    // L4 sensitivity blocks non-first-party triageModel strictly and returns deterministic fallback
+    // L4 sensitivity never invokes external triageModel and returns deterministic classification
     const l4Guarded = await router.classifyAsync(
       { question: ambiguousCompoundQuery },
       { triageModel: semanticTriageModel, sensitivity: 'l4', firstParty: false },
     )
-    assert.equal(triageCalls, 1, 'non-first-party triageModel must never receive L4 text')
+    assert.equal(triageCalls, 0, 'non-first-party triageModel must never receive L4 text')
     assert.equal(l4Guarded.mode, router.classify({ question: ambiguousCompoundQuery }).mode)
     assert.ok(!l4Guarded.signals.includes('triage_semantic_classified'))
 

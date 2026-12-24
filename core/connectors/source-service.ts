@@ -126,9 +126,71 @@ export class SourceService {
   private catalog?: Map<string, Entry>
   private readonly host: SourceHost
   private readonly abort = new AbortController()
+  private writeEnabled: boolean
 
   constructor(host: SourceHost) {
     this.host = host
+    this.writeEnabled = Boolean(host.writeEnabled)
+  }
+
+  isWriteEnabled(): boolean {
+    return this.writeEnabled
+  }
+
+  /**
+   * Dynamically toggle runtime live write delivery across connected owner sources (E1)
+   * so booting in `--observe-only` and toggling `/api/outbound/mode` to `live` mounts
+   * `source.<id>` writers without restarting Core (and toggling back retires them cleanly).
+   */
+  async setWriteEnabled(enabled: boolean): Promise<void> {
+    const next = Boolean(enabled)
+    if (this.writeEnabled === next) return
+    this.writeEnabled = next
+    if (!this.catalog || this.abort.signal.aborted) return
+
+    if (!next) {
+      const draining: Promise<void>[] = []
+      for (const entry of this.catalog.values()) {
+        if (entry.mounted?.link.writable) {
+          entry.mounted.link = { ...entry.mounted.link, writable: false }
+        }
+      }
+      this.syncDeliveries()
+      for (const entry of this.catalog.values()) {
+        if (entry.mounted?.draining) draining.push(entry.mounted.draining)
+      }
+      await Promise.allSettled(draining)
+      return
+    }
+
+    const reconnects: Promise<void>[] = []
+    for (const entry of this.catalog.values()) {
+      const { adapter, mounted } = entry
+      if (!mounted || currentState(entry).phase !== 'connected') continue
+      if (adapter.identity !== 'owner' || !adapter.capabilities.send) continue
+      if (mounted.link.writable) continue
+      if (mounted.link.connector.ownerDeliveryEnabled) {
+        const writable = Boolean(this.host.router)
+        mounted.link = { ...mounted.link, writable }
+        if (writable) this.host.store.register(adapter.id, adapter.name)
+      } else {
+        const saved = this.host.store.get(adapter.id)
+        const account = adapter.setup.account(this.host.vault)
+        if (!saved || saved.retiring || !account) continue
+        reconnects.push(
+          this.serial(adapter.id, async current => {
+            if (!this.writeEnabled || !current.mounted || current.mounted.link.writable) return
+            const prevConn = current.mounted.link.connector
+            const prevVersion = current.mounted.link.version
+            await this.stop(current)
+            await prevConn.close?.().catch(() => {})
+            await this.open(current, account, { installation: saved.installation, failures: 0, version: prevVersion })
+          }).catch(() => {}),
+        )
+      }
+    }
+    this.syncDeliveries()
+    if (reconnects.length > 0) await Promise.allSettled(reconnects)
   }
 
   private get entries() {
@@ -257,7 +319,8 @@ export class SourceService {
 
   private async open(entry: Entry, account: ConnectorAccount, restore?: Restore) {
     const { adapter } = entry
-    const { owner, clock, vault, live, writeEnabled, configs, store, router } = this.host
+    const { owner, clock, vault, live, configs, store, router } = this.host
+    const writeEnabled = this.writeEnabled
     apply(entry, { type: 'start' })
     const config = configs?.[adapter.id] ?? configs?.[adapter.connectorId] ?? configs?.[adapter.platform]
     let client: UserSessionConnector | undefined

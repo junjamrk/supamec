@@ -264,7 +264,7 @@ describe('Phase 4 M4.1 — ChiefAgent 4-Stage Pipeline & Adaptive DAG Orchestrat
 
     // B) Pure read-only multi-source research -> seatbelt_ro helpers with NO verifier DAG node
     const roTurnRes = await stage1.execute({
-      input: { question: '对比所有项目进展与线上指标并汇总调研报告' },
+      input: { question: '对比所有项目进展与线上指标并汇总调研报告', hasMultiSourceResearch: true },
       baseCtx: { owner: OWNER, store, clock, origin: 'owner_local', harness },
       requestId: undefined,
       bootEpoch: 'boot_m41_ro',

@@ -17,6 +17,7 @@ import { validateAgentSpecSandboxTier } from '../harness/spec-sync.ts'
 import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
+  buildDistilledSkillCandidates,
   distillSkillCandidates,
   SKILL_DISTILL_TOOL_ALLOWLIST,
   validateDistilledSkillTools,
@@ -126,7 +127,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       assert.equal(statusLookup.requiresVerification, false)
     }
 
-    const swarm = router.classify({ question: 'Compare and summarize timeline across Project Alpha, Beta, and Gamma' })
+    const swarm = router.classify({ question: 'Compare and summarize timeline across Project Alpha, Beta, and Gamma', hasMultiSourceResearch: true })
     assert.equal(swarm.mode, 'parallel_readonly_swarm')
     assert.equal(router.recommendHarnessPlan(swarm).readOnlyWorkers, true)
 
@@ -790,7 +791,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
       // 2. Distilled candidates from trajectories using shell/bash must carry/validate tools and not silently pass
       const router = new MemoryRouter({ store, dualBrainOptions: { baseDir: join(tempDir, 'brains') } })
       await router.init('owner')
-      for (const i of [1, 2]) {
+      for (const i of [1, 2, 3]) {
         router.claims.recordLearningSignal({
           owner: 'owner',
           kind: 'harness_trajectory',
@@ -798,6 +799,7 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
           brain: 'work',
           sensitivity: 'normal',
           payload: {
+            runId: `run_shell_${i}`,
             patternSlug: 'shell-ops',
             completed: true,
             verdict: 'verified',
@@ -807,12 +809,14 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
           createdAt: `2026-12-08T01:0${i}:00.000Z`,
         })
       }
-      const cands = distillSkillCandidates({ claims: router.claims, owner: 'owner', skillsDir: prodDir, db: store.rawDb })
-      assert.equal(cands.length, 1)
+      const vettedCands = distillSkillCandidates({ claims: router.claims, owner: 'owner', skillsDir: prodDir, db: store.rawDb })
+      assert.equal(vettedCands.length, 0, 'vetSkillDrafts rejects disallowed shell/bash tools during distillation')
+      const rawDrafts = buildDistilledSkillCandidates({ claims: router.claims, owner: 'owner', skillsDir: prodDir, db: store.rawDb })
+      assert.equal(rawDrafts.length, 1)
+      const rawDraft = rawDrafts[0]!
+      const summary = { slug: rawDraft.slug, state: rawDraft.state, runCount: rawDraft.runCount, brain: rawDraft.brain, title: rawDraft.title }
       const nowMs = Date.parse('2026-12-08T01:03:00.000Z')
-      const { preview, draftMarkdown } = await previewSkillDraft(store, 'shell-ops', nowMs)
-      assert.deepEqual(preview, cands)
-      insertLegacySkillDraft(store, 'owner', cands[0]!, draftMarkdown, nowMs)
+      insertLegacySkillDraft(store, 'owner', summary, rawDraft.skillMarkdown, nowMs)
       const [draft] = store.ops.listLearningProposals('owner', { kind: 'skill_promote', scopeKey: 'skill:shell-ops' })
       assert.ok(draft)
       const evaluator = new EvolutionService({ db: store.rawDb, skillEpisodeRunner: candidateHelps })

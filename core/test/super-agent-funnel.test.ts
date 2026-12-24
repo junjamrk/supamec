@@ -62,12 +62,13 @@ it('fixes all 6 recall killers: paraphrase summary, multi-verdict, @all, group s
     'answered', 'commitment', 'needs_owner', 'same_matter', 'should_speak', 'urgency', 'worth_knowing',
   ])
 
-  // 1. Timezone-independent relative dates (2026-12-04 02:00Z == 2026-12-04 10:00 Asia/Shanghai, Friday)
+  // 1. Host validation of model-proposed ISO deadlines (D2: zero relative-date regex guessing)
   const fridayMorning = '2026-12-04T02:00:00.000Z'
-  assert.equal(parseGroundedDeadline(fridayMorning, '请今天下班前发我', null, 'Asia/Shanghai').dueAt, '2026-12-04T10:00:00.000Z')
-  assert.equal(parseGroundedDeadline(fridayMorning, '明早同步一下', null, 'Asia/Shanghai').dueAt, '2026-12-05T02:00:00.000Z')
-  assert.equal(parseGroundedDeadline(fridayMorning, '下周三之前评审', null, 'Asia/Shanghai').dueAt, '2026-12-09T10:00:00.000Z')
-  assert.equal(parseGroundedDeadline(fridayMorning, '12月20日前完成', null, 'Asia/Shanghai').dueAt, '2026-12-20T10:00:00.000Z')
+  assert.equal(parseGroundedDeadline(fridayMorning, '请今天下班前发我', null, 'Asia/Shanghai').dueAt, null)
+  assert.equal(parseGroundedDeadline(fridayMorning, '请今天下班前发我', '2026-12-04T18:00:00+08:00', 'Asia/Shanghai').dueAt, '2026-12-04T10:00:00.000Z')
+  assert.equal(parseGroundedDeadline(fridayMorning, '明早同步一下', '2026-12-05T10:00:00+08:00', 'Asia/Shanghai').dueAt, '2026-12-05T02:00:00.000Z')
+  assert.equal(parseGroundedDeadline(fridayMorning, '下周三之前评审', '2026-12-09T18:00:00+08:00', 'Asia/Shanghai').dueAt, '2026-12-09T10:00:00.000Z')
+  assert.equal(parseGroundedDeadline(fridayMorning, '12月20日前完成', '2026-12-20T18:00:00+08:00', 'Asia/Shanghai').dueAt, '2026-12-20T10:00:00.000Z')
 
   // 2. Paraphrased summary passes when quote is verbatim; ungrounded quote is rejected.
   const multi: ChatLine = {

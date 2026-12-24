@@ -1,4 +1,5 @@
 import { immutableSet } from '../../sdk/collections.ts'
+import { isDocumentationPlaceholderValue } from '../memfs-guards.ts'
 import { chunkText, shortTitle, type DocumentChunk } from './chunks.ts'
 import { htmlText } from './markup.ts'
 import { officeText } from './office.ts'
@@ -29,35 +30,27 @@ const binaryFile = /\.(?:svg|bin|exe|dylib|dll|so|class|o|wasm|pyc|jar|apk|dmg|g
 const signatures = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u,
   /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_\w{24,}|glpat-[\w-]{20,}|xox[baprs]-[\w-]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[0-9A-Z]{16})/u,
-  /\b(?:Bearer\s+(?!(?:(?:\.{2,}|\*{3,}|x{4,}|<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z0-9_.:-]+\}|\$[A-Z][A-Z0-9_]{2,}|(?:your|example|sample|dummy|placeholder|redacted|token)(?:[_-](?:api[_-]?key|token|secret|key|value|here))?)(?:["'\s,;)\]]|$)))[\w.+/=-]{20,}|eyJ[\w-]{12,256}\.[\w-]{8,4096}\.[\w-]{8,})/iu,
+  /\beyJ[\w-]{12,256}\.[\w-]{8,4096}\.[\w-]{8,}/u,
   /:\/\/[^\s/:@]+:(?!(?:password|passwd|secret|token|<[^>]+>|\$\{[^}]+\}|\.+|\*+)@)[^\s/@]{4,}@/iu,
 ]
 
+const bearerTokens = /\bBearer\s+(<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|[\w.+/=-]{20,})/giu
 const assignments = /\b(?:[\w-]{1,40}[_-])?(?:password|passwd|secret|secret[_-]?(?:access[_-]?)?key|api[_-]?(?:key|secret)|private[_-]?key|(?:access|auth|private|refresh|core)[_-]?token|token)["']?[ \t]*([:=])[ \t]*(?:"([^"\n]{6,})"|'([^'\n]{6,})'|([^\s"'(),;}\[\]]{6,}))/giu
 const typeName = /^(?:string|number|boolean|unknown|undefined|null|Promise<\w+>)$/u
-const envReference = /^(?:(?:process|import\.meta)\.env\.[A-Za-z_]\w*|os\.environ(?:\.get\([^)]*\)|\[[^\]]+\])|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|(?:os\.)?getenv\([^)]*\)|env\([^)]*\))$/u
-const docPlaceholderValue = /^(?:\.{2,}|\*{3,}|x{4,}|<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\[(?:REDACTED|EXAMPLE|PLACEHOLDER|YOUR_[A-Z0-9_]+)\]|(?:your|example|sample|dummy|placeholder|redacted|changeme|replace[_-]?me|insert[_-]?here|todo)(?:[_-](?:api[_-]?key|token|secret|password|key|value|here))?|none|null|undefined|empty|default|bearer|header|secret[_-]?here|token[_-]?here|api[_-]?key[_-]?here)$/iu
-
-function isLikelyDocumentationPlaceholder(_keyMatch: string, value: string): boolean {
-  const trimmed = value.trim()
-  if (!trimmed) return true
-  if (docPlaceholderValue.test(trimmed)) return true
-  if (/^(?:0+|1+|123456(?:789)?|abcdef)$/iu.test(trimmed)) return true
-  if (envReference.test(trimmed)) return true
-  return false
-}
 
 export function containsSecret(text: string): boolean {
   if (signatures.some(pattern => pattern.test(text))) return true
+  for (const m of text.matchAll(bearerTokens)) {
+    if (!isDocumentationPlaceholderValue(m[1] ?? '')) return true
+  }
   for (const match of text.matchAll(assignments)) {
-    const full = match[0] ?? ''
     const separator = match[1] ?? ''
     const quotedDouble = match[2]
     const quotedSingle = match[3]
     const bare = match[4]
-    if (bare && (envReference.test(bare) || (separator === ':' && typeName.test(bare)))) continue
+    if (bare && separator === ':' && typeName.test(bare)) continue
     const val = quotedDouble ?? quotedSingle ?? bare ?? ''
-    if (isLikelyDocumentationPlaceholder(full, val)) continue
+    if (isDocumentationPlaceholderValue(val)) continue
     return true
   }
   return false

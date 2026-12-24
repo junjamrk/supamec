@@ -289,7 +289,14 @@ export class TurnContextStage {
       status: 'planned', mode: 'fast_path', confidence: 1, reason: 'Summarize completed child work',
       signals: [], requiresVerification: false, suggestedSubagentCount: 0,
     } : await this.intentRouter.classifyAsync(
-      { question, caller, toolNames: candidateTools.map(t => t.name) },
+      {
+        question,
+        caller,
+        hasCodeEditIntent: input.hasCodeEditIntent,
+        hasOutboundIntent: input.hasOutboundIntent,
+        hasMultiSourceResearch: input.hasMultiSourceResearch,
+        toolNames: candidateTools.map(t => t.name),
+      },
       { triageModel: rawTriage, sensitivity: decisionSensitivity, firstParty: isTriageFirstParty, session: sessionId, signal: input.abortSignal },
     )
     const harnessPlan = this.intentRouter.recommendHarnessPlan(intentClassification)

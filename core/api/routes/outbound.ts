@@ -16,7 +16,11 @@ export async function handleOutboundApiRoute(
       ? { owner: ctx.owner, token: ctx.deps.authToken }
       : undefined
   )
-  return handleOutboundRoute(ctx.req, ctx.res, ctx.path, ctx.deps.outboundGate, resolvedAccess)
+  return handleOutboundRoute(ctx.req, ctx.res, ctx.path, ctx.deps.outboundGate, resolvedAccess, {
+    onModeChanged: async (saved) => {
+      await ctx.deps.sourceService?.setWriteEnabled(saved.liveWrites)
+    },
+  })
 }
 
 export { handleOutboundRoute, type OutboundAccess }

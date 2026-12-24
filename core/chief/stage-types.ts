@@ -108,6 +108,9 @@ export interface ChiefAskInput {
   runId?: string
   enforceIndependentVerification?: boolean
   precreateDag?: boolean
+  hasCodeEditIntent?: boolean
+  hasOutboundIntent?: boolean
+  hasMultiSourceResearch?: boolean
   swarmSubtasks?: readonly ChiefSwarmSubtask[]
   readonlyHelperRunner?: ChiefReadonlyHelperRunner
   abortSignal?: AbortSignal

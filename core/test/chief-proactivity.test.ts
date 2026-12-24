@@ -203,7 +203,7 @@ it('runs Chief loop with append-only tail meter, restricted memory writes, WAL-o
   assert.equal(gate.getIntent(owner, result.draftKeys[0]!)?.state, 'draft')
   // Tail meter injected on tool output without mutating earlier messages!
   const toolMsg = seenRequests[1]!.messages.find(m => m.role === 'tool')
-  assert.ok(toolMsg && toolMsg.role === 'tool' && toolMsg.output.includes('[meter turn=1/8'))
+  assert.ok(toolMsg && toolMsg.role === 'tool' && toolMsg.output.includes('[meter turn=1/24'))
   assert.equal(result.meter.cachedInputTokens, 90)
 
   // Hard maxTurns stops an infinitely tool-calling model cleanly.
@@ -595,12 +595,17 @@ it('runs migration 036 and RoutineScheduler 5 triggers (cron overlap, watch_diff
   assert.equal(parkRes[0]?.action, 'parked')
   assert.equal(scheduler.getRoutine(checkinRoutine.routineId)?.state, 'parked')
 
-  // 6. Outbound follow-up sniffing -> 1-click white-box watch confirmation capsule
+  // 6. Outbound follow-up sniffing -> 1-click white-box watch confirmation capsule (D2 rubric verdict)
   const sniff = detectOutboundFollowupIntent({
     chiefSpecId: chiefSpecId(owner),
     text: '方案我发给你了，明早麻烦确认下是否可以上线',
     target: dm,
     nowMs: baseMs,
+    rubricVerdict: {
+      kind: 'waiting_reply',
+      quote: '明早麻烦确认下是否可以上线',
+      proposedDueIso: new Date(baseMs + 12 * 3_600_000).toISOString(),
+    },
   })
   assert.equal(sniff.detected, true)
   assert.equal(sniff.kind, 'waiting_reply')
@@ -846,8 +851,9 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   assert.ok(inMeetingDec.suppressedBy.includes('mic_active'))
   assert.equal(inMeetingDec.delivery, 'remote')
 
-  // Daily quota = 8/workday; 9th non-P0 interrupt is throttled & coalesced, while P0 breaks through!
-  for (let i = 0; i < 8; i += 1) {
+  // Dynamic daily quota (E3): resolve active daily budget; next non-P0 interrupt is throttled & coalesced, while P0 breaks through!
+  const activeBudget = attention.evaluate({ owner, senderId: peer, intent: 'decision', ddlHours: 1, now: nowMs }, { recordLedger: false }).dynamicDailyBudget
+  for (let i = 0; i < activeBudget; i += 1) {
     const okDec = attention.evaluate({
       owner,
       senderId: peer,
@@ -867,9 +873,10 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     senderId: peer,
     intent: 'decision',
     ddlHours: 1,
-    scopeKey: `${dm}:8`,
-    ref: 'm_q_8',
-    title: '第9条被配额合并',
+    scopeKey: `${dm}:${activeBudget}`,
+    ref: `m_q_${activeBudget}`,
+    title: '超出动态注意力配额合并',
+    presence: { frontApp: 'Feishu', inMeeting: false, micActive: false, locked: false, idleSeconds: 1, canNotify: true, canNotifyAt: nowMs, updatedAt: nowMs },
     now: nowMs,
   })
   assert.equal(quotaExceeded.quotaExceeded, true)
@@ -891,7 +898,7 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   // rating lock, so the fresh-install VIP item above is no longer one of them.
   const coalesced = attention.getCoalescedDigestSummary(owner)
   assert.equal(coalesced.totalCount, 2)
-  assert.deepEqual(coalesced.entries.map(entry => entry.ref).sort(), ['m_mtg', 'm_q_8'])
+  assert.deepEqual(coalesced.entries.map(entry => entry.ref).sort(), ['m_mtg', `m_q_${activeBudget}`])
 
   // Deferred Agency: Level 4 dispatches read-only helper and keeps <=1 active card per conversation, autoSent=false
   const coordinator = new DeferredAgencyCoordinator(store)

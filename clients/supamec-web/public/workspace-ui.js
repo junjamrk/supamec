@@ -223,7 +223,7 @@ export function createWorkspace(host) {
     const failed = !ctx.ws.sessionsAvailable
     const assistantIcon = specId => {
       const runtime = ui.data.runtime.runtimes.find(r => r.id === specId)
-      return cliIconHtml(runtime?.preset || 'custom', runtime?.name, 12, 'inline-cli-ico')
+      return cliIconHtml(runtime?.preset || 'custom', runtime?.name, 15, 'inline-cli-ico')
     }
     return (failed ? `<div class="text-xs muted" role="alert">${t('tree_unavailable')}</div>` : '') +
       scenarioList(ctx, trees, assistantIcon)

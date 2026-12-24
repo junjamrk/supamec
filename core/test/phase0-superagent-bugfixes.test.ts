@@ -42,10 +42,14 @@ describe('Phase 0 SuperAgent Bugfixes & Contract Convergence', () => {
     assert.equal(greetingRes.mode, 'fast_path')
     assert.equal(triageCalls, 0)
 
-    const cjkRes = await router.classifyAsync({ question: cjkPrompt }, { triageModel: mockTriage })
-    assert.equal(triageCalls, 1)
-    assert.equal(cjkRes.mode, 'generator_verifier_dag')
-    assert.equal(cjkRes.requiresVerification, true)
+    // G2: Zero pre-routing LLM overhead; Lead Agent enters unified loop in 0ms unless explicit mutating flag is set
+    const cjkDefaultRes = await router.classifyAsync({ question: cjkPrompt }, { triageModel: mockTriage })
+    assert.equal(triageCalls, 0)
+    assert.equal(cjkDefaultRes.mode, 'fast_path')
+
+    const cjkMutatingRes = await router.classifyAsync({ question: cjkPrompt, hasCodeEditIntent: true }, { triageModel: mockTriage })
+    assert.equal(cjkMutatingRes.mode, 'generator_verifier_dag')
+    assert.equal(cjkMutatingRes.requiresVerification, true)
   })
 
   it('2. AgentSpecSyncService dynamically promotes watcher when <workspace>/.mec/agents is created after boot', async (t) => {

@@ -66,9 +66,12 @@ export class InboxSourceRuntime {
   private onError?: (error: unknown) => void
   private readonly lastSourcePollAt = new Map<string, number>()
   private readonly fileWatchers = new Map<string, () => void>()
+  private readonly dbRef: DatabaseSync
   private pumpScheduled = false
+  private stopped = false
 
   constructor(options: InboxSourceRuntimeOptions) {
+    this.dbRef = options.db
     this.owner = options.owner
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.vault = options.vault
@@ -359,7 +362,12 @@ export class InboxSourceRuntime {
     return { timersFired: fired.length, polledSources, spawnedLanes }
   }
 
+  isActive(): boolean {
+    return !this.stopped && (this.dbRef as DatabaseSync & { isOpen?: boolean }).isOpen !== false
+  }
+
   async stop(): Promise<void> {
+    this.stopped = true
     for (const close of this.fileWatchers.values()) close()
     this.fileWatchers.clear()
     await this.workerPool.stop()
@@ -375,7 +383,7 @@ export function resolveInboxSourceRuntime(
   factory: () => InboxSourceRuntime,
   configurePatch?: InboxSourceRuntimeConfigurePatch,
 ): InboxSourceRuntime {
-  if (servicesBag.inboxSourceRuntime instanceof InboxSourceRuntime) {
+  if (servicesBag.inboxSourceRuntime instanceof InboxSourceRuntime && servicesBag.inboxSourceRuntime.isActive()) {
     if (configurePatch) servicesBag.inboxSourceRuntime.configure(configurePatch)
     return servicesBag.inboxSourceRuntime
   }

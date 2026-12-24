@@ -472,7 +472,8 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
         toolRegistry: toolPlane, getRunId: () => started.run.runId, turnTaintTags: new Set(),
       })
       assert.equal(localTools.turnTools.some(t => t.name === 'computer_use'), true)
-      assert.equal(localTools.turnToolSpecs.some(s => s.name === 'harness_spawn'), false)
+      assert.equal(localTools.turnTools.some(t => t.name === 'harness_spawn'), true, 'harness_spawn must stay executable in turnTools')
+      assert.equal(new ContextAssembler().buildStablePrefix({ toolNames: localTools.turnTools.map(t => t.name) }).includes('harness_spawn'), false)
       assert.equal((await resolveChiefTurnToolsAndIndexes({
         baseTools, baseToolSpecs: toModelToolSpecs(baseTools),
         baseCtx: { owner: OWNER, origin: 'im_inferred', store, clock, outboundGate: {} as never },
@@ -657,8 +658,8 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       store.rawDb.prepare(`INSERT INTO reading_items(owner, scope, version, event, source, member, stream, session, revision, rubric, occurred, received, lane) VALUES (?, 'chat', 'v1', 'ev_q1', 'slack', 'm1', 'work:room:q', 'work:group:q', 'r1', 'v1', '2026-12-24T00:00:00Z', 1000, 'live')`).run(OWNER)
       assert.equal(nightlyScope(store, OWNER, 'work').reference('work:room:q'), true)
 
-      // 2. `#17`: Strict full-token Bearer/env placeholders + PDF bomb + indirect `/Kids` + non-ToUnicode font isolation
-      assert.equal(containsSecret('Authorization: Bearer <YOUR_TOKEN> and token = "${API_TOKEN}"'), false)
+      // 2. `#17` + `#125.7`: Strict Bearer/env/compound doc placeholders + PDF bomb + indirect `/Kids` + non-ToUnicode font isolation
+      assert.equal(containsSecret('Authorization: Bearer <YOUR_TOKEN>, token = "${API_TOKEN}", token = "demo-placeholder", api_key = "test-api-key"'), false)
       assert.equal(containsSecret('Authorization: Bearer your_live_secret_token_9988776655'), true, 'Prefix-matched Bearer your_... real secret must be blocked')
       assert.equal(containsSecret('api_key = "my_prod_9x8y7z6w5v4u3t2s1r"'), true)
 
@@ -683,7 +684,12 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal((await callApi(apiDeps, 'POST', '/api/memory/forget', { pageSlug: crossForgetSlug })).status, 403)
       assert.equal(listDocuments(dualBrain.workAdapter.getDatabase(), 'other_owner', { kind: 'brain' }).length, 1)
 
-      const pdfBytes = makeSimplePdf('QuantumMesh zero-copy RDMA transport runs on UDP port 9440.')
+      // `#125.5`: Human-readable `people/<slug>` pages (`PUT` + `GET /api/memory/pages/work/people/su-qing` + `MemoryDirectory.search`)
+      assert.equal((await callApi(apiDeps, 'PUT', '/api/memory/pages/work/people/su-qing', { title: 'Su Qing', compiledTruth: 'Leads Infra Mesh Platform.', trustTag: 'agent_dreamed' })).status, 200)
+      assert.equal((await callApi(apiDeps, 'GET', '/api/memory/pages/work/people/su-qing')).status, 200)
+      assert.ok((await memRouter.directory.search({ query: 'Infra Mesh Platform', caller: 'owner', maxSensitivity: 'l4' })).hits.some(h => h.slug === 'people/su-qing'))
+
+      const pdfBytes = makeSimplePdf('QuantumMesh zero-copy RDMA transport runs on UDP port 9440 with token = "demo-placeholder".')
       const upRes = await callApi(apiDeps, 'POST', '/api/brain/documents', {
         scope: { kind: 'brain' },
         source: { kind: 'file', path: 'guides/quantum-mesh.pdf', mediaType: 'application/pdf', data: Buffer.from(pdfBytes).toString('base64') },

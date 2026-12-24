@@ -125,7 +125,7 @@ describe('M2.1 Migration 042-perception-fusion & V6 Single-Source Convergence', 
     const claimAfter = db.prepare('SELECT * FROM kb_claims WHERE claim_id = ?').get('claim_existing_1')
 
     assert.deepEqual(loopAfter, loopBefore)
-    assert.deepEqual(claimAfter, claimBefore)
+    assert.deepEqual({ ...claimAfter }, { ...(claimBefore as Record<string, unknown>), consolidation_scope: null })
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
   })
 
