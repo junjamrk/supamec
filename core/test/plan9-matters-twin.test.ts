@@ -672,11 +672,11 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     }, 'auto')
     assert.equal(incPermit, false, 'Group roster missing incoming author must fail closed for auto-send')
 
-    // Complete roster including [me, bob, alice] passes universal group auto-send!
+    // The directory may only know who has spoken, so even a full-looking list asks. The source's own list permits the send.
     store.directory(grp, { ref: grp, kind: 'group', title: '完整名单群', members: [me, bob, alice] }, clock.now().toISOString())
     const gEntry2 = (await sessionDirectory({ store, clock, sourceService: sources as never }, OWNER)).get(gSess)!
     const gDraft2 = await deliveryDraft(store, sources as never, gEntry2 as never, 'v2', 'rq2', 'ask', 'inbound')
-    const okPermit = await sessionAllowed({ store, clock, sourceService: sources as never, policyGate: gate.getPolicyGate()! }, OWNER, {
+    const permitWith = (service: unknown) => sessionAllowed({ store, clock, sourceService: service as never, policyGate: gate.getPolicyGate()! }, OWNER, {
       owner: OWNER, idempotencyKey: 'k-ok', project: `session/${gSess}`, sourceRef: JSON.stringify(['inbound', gSess, grpMsg.id, 'needs']),
       draftRevision: 1, resendIndex: 0, target: grp, targetKind: 'group', op: { kind: 'send', text: 'v2' },
       knowledgeRevisions: [], audience: [...gDraft2.audience], grantVersion: 'source:f1',
@@ -686,7 +686,9 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
       sourceAuto: { sessionLevel: 'auto_undo', inboundMessageId: grpMsg.id, inboundAuthorKind: 'human' },
       sourceReply: gDraft2.sourceReply,
     }, 'auto')
-    assert.equal(typeof okPermit, 'function')
+    assert.equal(await permitWith(sources), false)
+    const listed = { ...sources, route: async () => ({ ...await sources.route(), groupMembers: [me, bob, alice] }) }
+    assert.equal(typeof await permitWith(listed), 'function')
     // #3: Group intent mislabeled as `targetKind: 'dm'` fails `belongs()`!
     assert.equal(belongs(gEntry2 as never, {
       owner: OWNER, idempotencyKey: 'k-fake-dm', project: `session/${gSess}`, sourceRef: 's', draftRevision: 1, resendIndex: 0,
