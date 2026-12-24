@@ -32,7 +32,6 @@ public final class DeskStore: ObservableObject {
   @Published public var pulseNodeId: String?
 
   @Published private(set) var episodes: [DeskEpisode] = []
-  @Published private(set) var edges: [DeskEdge] = []
   @Published private(set) var rules: [RuleSummary] = []
   @Published var knowledge: [String: DeskKnowledgeSummary] = [:]
   @Published private(set) var rawPendingCount = 0
@@ -97,7 +96,6 @@ public final class DeskStore: ObservableObject {
   }
 
   private var lastPage: LedgerPage?
-  private var clues: [ClueSummary] = []
   private var noticeKnowledgeByObl: [String: String] = [:]
   private var projectedEnglish = L10n.isEnglish
   private var projectionInputs: AnyCancellable?
@@ -167,7 +165,6 @@ public final class DeskStore: ObservableObject {
       else { page = try await api.request(["api", "ledger"]) }
       guard refreshGeneration == gen, !Task.isCancelled else { return }
 
-      async let clueList = try? api.send(CoreAPI.listClues(limit: 100))
       let ruleList: RuleList? = try? await api.request(["api", "rules"])
       let noticePage: DeskNoticePage? = try? await api.request(["api", "notifications"])
 
@@ -187,9 +184,7 @@ public final class DeskStore: ObservableObject {
           kMap[kid] = DeskKnowledgeSummary(id: kw.version.id, version: kw.version, revision: kw.version.revision, project: kw.version.project, hours: hrs, canEdit: kw.canEdit, excerpt: kw.excerpt)
         }
       }
-      let snapshot = await clueList
       guard refreshGeneration == gen, !Task.isCancelled else { return }
-      clues = snapshot?.clues ?? []
       lastPage = page
       for id in conflicts { overlay.staleReasons[id] = nil }
       cancelledEpisodeIds.removeAll()
@@ -439,8 +434,7 @@ public final class DeskStore: ObservableObject {
       overlay: overlay,
       runs: store?.harness.harnessRuns ?? [],
       harnessSessions: store?.harness.harnessSessions ?? [],
-      rooms: store?.navigation.rows ?? [],
-      clues: clues
+      rooms: store?.navigation.rows ?? []
     )
     var next = built.episodes.filter { !cancelledEpisodeIds.contains($0.id) }
     let edited = Set(overlay.customDrafts.keys).union(overlay.feedback.keys).union(overlay.driftWarnings.keys)
@@ -459,7 +453,6 @@ public final class DeskStore: ObservableObject {
       }
     }
     episodes = next
-    edges = built.edges.filter { !cancelledEpisodeIds.contains($0.from) && !cancelledEpisodeIds.contains($0.to) }
     mergedSaved = built.mergedSaved
     if selectedId == nil || !episodes.contains(where: { $0.id == selectedId }) {
       selectedId = rankedPending.first?.id ?? episodes.first?.id
@@ -552,7 +545,6 @@ public final class DeskStore: ObservableObject {
       deskWaitingOther.removeAll { toFade.contains($0.id) }
       cancelledEpisodeIds.formUnion(matchedEpIds)
       episodes.removeAll { toFade.contains($0.id) }
-      edges.removeAll { toFade.contains($0.from) || toFade.contains($0.to) }
       fadingOutIds.subtract(toFade)
       if let sel = selectedId, toFade.contains(sel) {
         selectedId = rankedPending.first?.id ?? episodes.first?.id

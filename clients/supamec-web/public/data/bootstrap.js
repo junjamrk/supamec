@@ -54,7 +54,7 @@ function agentLogsOf(runtime, episodes) {
 
 export async function loadBootstrap(core, connection, openedRun) {
   const emptyLedger = { pending_me: [], waiting_other: [], done_today: [], life: [], snoozed: [] }
-  const [ledger, notifications, briefings, rules, sessions, feed, stop, harness, approvals, specs, clues, routines, results, memory, memoryStatus, runtimes, pages, taskCanvas, outboundMode] =
+  const [ledger, notifications, briefings, rules, sessions, feed, stop, harness, approvals, specs, routines, results, memory, memoryStatus, runtimes, pages, taskCanvas, outboundMode] =
     await Promise.all([
       settle(core.get('/api/ledger'), emptyLedger),
       settle(core.get('/api/notifications'), { items: [] }),
@@ -66,7 +66,6 @@ export async function loadBootstrap(core, connection, openedRun) {
       settle(core.get('/api/harness/runs'), { runs: [], sessions: [], specs: [] }),
       settle(core.get('/api/harness/approvals'), { approvals: [] }),
       settle(core.get('/api/harness/specs'), null),
-      settle(core.get('/api/clues', { limit: 100 }), { clues: [] }),
       settle(core.get('/api/routines'), null),
       settle(core.get('/api/routines/results'), null),
       settle(core.get('/api/memory'), { items: [] }),
@@ -120,7 +119,6 @@ export async function loadBootstrap(core, connection, openedRun) {
     stop: stop.ok && typeof stop.value?.stopped === 'boolean' && stop.value.stopped === stop.value.on
       && index.records.every(row => row.owner === stop.value.owner) ? stop.value : null,
     harness: { runs: harness.value.runs ?? [], sessions: harness.value.sessions ?? [] },
-    clues: clues.value.clues ?? [],
     defaultAgent: runtime.runtimes.find(r => !r.hidden && r.auth === 'ok')?.id ?? null,
   }
   const desk = buildDeskSnapshot(raw, local)

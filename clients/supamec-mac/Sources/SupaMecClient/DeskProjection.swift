@@ -56,7 +56,6 @@ enum DeskProjection {
 
   struct Snapshot {
     let episodes: [DeskEpisode]
-    let edges: [DeskEdge]
     let mergedSaved: Int
   }
 
@@ -68,7 +67,6 @@ enum DeskProjection {
     runs: [HarnessRun],
     harnessSessions: [HarnessSession],
     rooms: [SessionRecord],
-    clues: [ClueSummary],
     now: Date = Date()
   ) -> Snapshot {
     let index = RoomIndex(rooms)
@@ -78,8 +76,7 @@ enum DeskProjection {
               runs: runs, harnessSessions: harnessSessions)
     }
     let pendingSet = episodes.filter { $0.coreBucket == .pendingMe }.count
-    return Snapshot(episodes: episodes, edges: edges(episodes, clues: clues),
-                    mergedSaved: max(0, page.pending_me.count - pendingSet))
+    return Snapshot(episodes: episodes, mergedSaved: max(0, page.pending_me.count - pendingSet))
   }
 
   // MARK: - Grouping
@@ -346,41 +343,5 @@ enum DeskProjection {
     }
     segments.append(.init(id: "close", text: sessionText("desk_draft_close"), citation: nil))
     return segments
-  }
-
-  // MARK: - Edges
-
-  /// Clues that join two tasks become solid edges; clue blocking relations become watch edges (web edgesFrom).
-  private static func edges(_ episodes: [DeskEpisode], clues: [ClueSummary]) -> [DeskEdge] {
-    var edges: [DeskEdge] = []
-    var seen: Set<Set<String>> = []
-    func push(_ edge: DeskEdge) {
-      guard edge.from != edge.to, seen.insert([edge.from, edge.to]).inserted else { return }
-      edges.append(edge)
-    }
-    func members(of clue: ClueSummary) -> [DeskEpisode] {
-      let loops = Set(clue.openLoops.map(\.loopId))
-      let streams = Set(clue.streams)
-      let anchors = Set(clue.anchors)
-      return episodes.filter { ep in
-        ep.members.contains { m in
-          loops.contains(m.id) || (m.streams ?? []).contains(where: streams.contains)
-            || m.entityKey.map(anchors.contains) == true
-        }
-      }
-    }
-    let byClue = Dictionary(uniqueKeysWithValues: clues.map { ($0.id, members(of: $0).map(\.id)) })
-    for clue in clues {
-      let ids = byClue[clue.id] ?? []
-      for (index, to) in ids.enumerated().dropFirst() {
-        push(DeskEdge(id: "clue-\(clue.id)-\(index)", from: ids[0], to: to, kind: .solid, label: clue.title))
-      }
-      for relation in clue.relations where relation.kind == .blocks {
-        guard let from = ids.first, let to = byClue[relation.clueId]?.first else { continue }
-        push(DeskEdge(id: "clue-rel-\(clue.id)-\(relation.clueId)", from: from, to: to, kind: .watch,
-                      label: sessionText("desk_edge_blocks", ["title": relation.title])))
-      }
-    }
-    return edges
   }
 }

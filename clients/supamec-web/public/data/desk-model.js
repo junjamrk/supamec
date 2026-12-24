@@ -4,7 +4,7 @@
  * injected messages or canned commitments. Same output shape, so the UI renders it unchanged.
  *
  * Episodes: ledger obligations, with pending chat requests from the same person in the same project
- * grouped into one card. Edges: clues that join loops across sources, plus same-project links.
+ * grouped into one card. Clues and lines come from `/api/canvas`.
  * Editions: Core briefing windows. Jobs: harness runs started from an episode (originRef).
  */
 import { isEn, t } from '../i18n.js'
@@ -265,32 +265,6 @@ function clusterLedger(raw) {
   return groups
 }
 
-/** Clues that join two episodes become solid edges; clue blocking relations become watch edges. */
-function edgesFrom(episodes, clues) {
-  const edges = []
-  const seen = new Set()
-  const push = edge => {
-    const pair = [edge.from, edge.to].sort().join('|')
-    if (edge.from === edge.to || seen.has(pair)) return
-    seen.add(pair)
-    edges.push(edge)
-  }
-  const episodesOf = clue => episodes.filter(ep => ep.members.some(m =>
-    clue.openLoops.some(l => l.loopId === m.id) || m.streams.some(s => clue.streams.includes(s)) || clue.anchors.includes(m.entityKey)))
-  const byClue = new Map(clues.map(c => [c.id, episodesOf(c)]))
-  for (const clue of clues) {
-    const eps = byClue.get(clue.id)
-    for (let i = 1; i < eps.length; i++) push({ id: `clue-${clue.id}-${i}`, from: eps[0].id, to: eps[i].id, kind: 'solid', label: clue.title })
-    for (const rel of clue.relations) {
-      if (rel.kind !== 'blocks') continue
-      const from = eps[0]
-      const to = byClue.get(rel.clueId)?.[0]
-      if (from && to) push({ id: `clue-rel-${clue.id}-${rel.clueId}`, from: from.id, to: to.id, kind: 'watch', label: L(`阻塞 · ${rel.title}`, `Blocks · ${rel.title}`) })
-    }
-  }
-  return edges
-}
-
 function editionsFrom(raw, episodes) {
   const pending = episodes.filter(e => e.status === 'pending')
   const top = pending.slice(0, 3).map(e => ({ episodeId: e.id, title: e.title, meta: `${e.project} · ${e.tag}` }))
@@ -351,7 +325,6 @@ export function buildDeskSnapshot(raw, local) {
       ledgerAvailable: raw.ledgerAvailable,
     },
     episodes,
-    edges: edgesFrom(episodes, raw.clues),
     editions: editionsFrom(raw, episodes),
     notifications: raw.notifications.map(n => ({
       ...n,

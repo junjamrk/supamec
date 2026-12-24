@@ -67,7 +67,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let result = DeskProjection.build(
     page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
-    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
+    runs: [], harnessSessions: [], rooms: [], now: now
   )
   _ = proposals
   #expect(result.episodes.count == 2)
@@ -116,7 +116,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let result = DeskProjection.build(
     page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
-    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
+    runs: [], harnessSessions: [], rooms: [], now: now
   )
   _ = proposals
   #expect(result.episodes.count == 1)
@@ -171,7 +171,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let result = DeskProjection.build(
     page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
-    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
+    runs: [], harnessSessions: [], rooms: [], now: now
   )
   let ep = try #require(result.episodes.first)
   let line = try #require(ep.wiki.first)
@@ -179,62 +179,6 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   #expect(line.refLabel == sessionText("macDeskEvidenceNumber", ["n": "3"]))
   #expect(!line.text.contains("。。"))
   #expect(line.text.contains("本人恢复了这项提醒"))
-}
-
-@Test func clueJoinsItsMembersWithoutInventingCrossProjectDependencies() throws {
-  let aprFirst = try decodeJSON(
-    LedgerPage.self,
-    """
-    {
-      "pending_me": [
-        {
-          "id": "apr_801",
-          "project": "发布 A",
-          "state": "pending_me",
-          "conclusion": "APR_801 · 待我审批",
-          "systemOfRecord": "lark-approval",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T01:00:00Z", "reason": "待审批", "evidence": [{ "kind": "observation", "ref": "observation/private/8" }] }]
-        },
-        {
-          "id": "chat_lin",
-          "project": "发布 A",
-          "state": "pending_me",
-          "conclusion": "核对发布说明",
-          "systemOfRecord": "chat",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T02:00:00Z", "reason": "请确认发布说明" }]
-        },
-        {
-          "id": "mr_17",
-          "project": "Unrelated",
-          "state": "pending_me",
-          "conclusion": "demo/work!17 · 待我评审",
-          "systemOfRecord": "codebase-mr",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T00:30:00Z", "reason": "待评审" }]
-        }
-      ],
-      "waiting_other": [],
-      "done_today": [],
-      "life": []
-    }
-    """
-  )
-  let proposals = ["chat_lin": try makeProposal(counterparty: "小林")]
-  let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
-  let clue = ClueSummary(
-    id: "clue", title: "Release", lifecycle: "open", firstSeenAt: 1, lastActivityAt: 2,
-    streams: [], anchors: [], openLoops: [
-      .init(loopId: "apr_801", title: "Review", state: "pending_me", direction: "in"),
-      .init(loopId: "chat_lin", title: "Notes", state: "pending_me", direction: "in"),
-    ], relations: []
-  )
-  let result = DeskProjection.build(
-    page: aprFirst, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
-    runs: [], harnessSessions: [], rooms: [], clues: [clue], now: now
-  )
-  _ = proposals
-  let chat = try #require(result.episodes.first { $0.primary.id == "chat_lin" })
-  #expect(result.edges.contains { $0.kind == .solid && $0.from == "ep_apr_801" && $0.to == chat.id })
-  #expect(!result.edges.contains { $0.from == "ep_mr_17" || $0.to == "ep_mr_17" })
 }
 
 @Test func rankingPromotesStaleFirstAndAvoidsForbiddenJargon() throws {
@@ -269,7 +213,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
   let base = DeskProjection.build(
     page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: DeskOverlay(),
-    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
+    runs: [], harnessSessions: [], rooms: [], now: now
   )
   let byDeadline = DeskProjection.rankPending(base.episodes, mode: .deadline)
   #expect(byDeadline.first?.id == "ep_apr_801")
@@ -278,7 +222,7 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   overlay.staleReasons["ep_apr_801"] = "收到新变更"
   let projected = DeskProjection.build(
     page: page, knowledgeById: [:], noticeKnowledgeByObligation: [:], overlay: overlay,
-    runs: [], harnessSessions: [], rooms: [], clues: [], now: now
+    runs: [], harnessSessions: [], rooms: [], now: now
   )
   let ranked = DeskProjection.rankPending(projected.episodes, mode: .leverage)
   #expect(ranked.first?.id == "ep_apr_801")

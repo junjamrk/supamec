@@ -64,7 +64,7 @@ import Testing
     #expect(watchdog.circuitBroken == true)
   }
 
-  @Test func deskProjectionRetiresLegacyFakeSameProjectEdges() throws {
+  @Test func deskProjectionKeepsTasksOfOneProjectApart() throws {
     let pageJson = #"""
     {
       "pending_me": [
@@ -86,11 +86,9 @@ import Testing
       overlay: DeskOverlay(),
       runs: [],
       harnessSessions: [],
-      rooms: [],
-      clues: []
+      rooms: []
     )
     #expect(snapshot.episodes.count == 2)
-    #expect(snapshot.edges.isEmpty)
   }
 
   @MainActor

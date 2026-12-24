@@ -38,15 +38,6 @@ public enum DeskCanvasAxis: String, CaseIterable, Identifiable {
   }
 }
 
-public struct DeskEdge: Identifiable, Equatable {
-  public enum Kind: String, Equatable { case solid, dashed, watch }
-  public let id: String
-  public let from: String
-  public let to: String
-  public var kind: Kind
-  public var label: String
-}
-
 public struct DeskWalReceipt: Identifiable, Equatable {
   public let id: String
   public let idempotencyKey: String

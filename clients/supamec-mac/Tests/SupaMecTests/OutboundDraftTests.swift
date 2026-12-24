@@ -356,7 +356,6 @@ private struct ReplyFixture {
     runs: [],
     harnessSessions: [],
     rooms: [],
-    clues: [],
     now: now
   )
   let ep = try #require(built.episodes.first)
