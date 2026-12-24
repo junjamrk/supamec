@@ -16,7 +16,6 @@ import {
   getOrCreateDirectoryAppRuntime,
   type DirectoryAppRuntime,
 } from '../../extensions/directory-app-runtime.ts'
-import { ExtensionRegistry, type UnifiedExtensionKind } from '../../extensions/extension-registry.ts'
 import { getBrowserGuestSdkEsm, resolveSafeAppAsset } from '../../extensions/app-ui-bundler.ts'
 import { isLoopbackAddress } from '../../mcp/server/http-handler.ts'
 import { OutboundError } from '../../outbound/intents.ts'
@@ -655,34 +654,17 @@ export async function handleApps(ctx: ApiRouteContext) {
     return true
   }
 
-  if (path[3] === 'extensions') {
-    const runtime = resolveDirectoryAppRuntime(deps, owner)
-    const extRegistry = new ExtensionRegistry({ directoryApps: runtime, appMarket: deps.appMarket, packRegistry: deps.packRegistry })
-    if (req.method === 'GET' && path.length === 4) {
-      const kindParam = url.searchParams.get('kind') as UnifiedExtensionKind | null
-      respond(res, 200, { items: extRegistry.listAll(kindParam ? { kind: kindParam } : undefined) })
-      return true
-    }
-    if (req.method === 'POST' && path.length === 6 && path[4] && path[5]) {
-      const body = (await readJsonOptional(req)) as { enabled?: boolean; digest?: string }
-      await extRegistry.setEnabled(path[4] as UnifiedExtensionKind, path[5], body.enabled !== false, body.digest)
-      respond(res, 200, { ok: true, items: extRegistry.listAll() })
-      return true
-    }
-    respond(res, 404, { error: 'Unknown extension operation' })
-    return true
-  }
-
   if (path[3] === 'v2') return handleDirectoryAppsV2(ctx, resolveDirectoryAppRuntime(deps, owner))
   if (path[3] === 'builds') return handleAppBuilds(ctx, resolveDirectoryAppRuntime(deps, owner))
   if (path[3] === 'registry') return handleRegistryRoutes(ctx, resolveDirectoryAppRuntime(deps, owner))
 
-  // Existing v1 AppMarket endpoints (100% preserved)
+  // Version 1 apps: the ones already installed keep working. A bundled one that also exists as a directory app is no longer offered.
   const market = deps.appMarket
   if (!market || market.owner !== owner) {
     respond(res, 503, { error: 'Application catalog unavailable' })
   } else if (req.method === 'GET' && path.length === 3) {
-    reply(res, listApps, { items: market.list(), catalogDir: market.catalogDir })
+    const replaced = new Set(market.getDirectoryRuntime()?.registry.browse({ kind: 'app' }).map(found => found.entry.id))
+    reply(res, listApps, { items: market.list().filter(app => app.installed || !replaced.has(app.id)), catalogDir: market.catalogDir })
   } else if (req.method === 'GET' && path.length === 5 && path[3] && path[4] === 'activity') {
     try { reply(res, getAppActivity, market.activity(path[3])) }
     catch { respond(res, 404, { error: 'Application is inactive' }) }

@@ -29,7 +29,6 @@ import { buildStarterAppFiles } from '../extensions/app-scaffold.ts'
 import { exportAppBundle, loadAndVerifyAppBundle, verifyAppBundleBuffer } from '../extensions/app-distribution.ts'
 import { signRegistryIndex, verifySignedRegistryIndex } from '../extensions/app-registry.ts'
 import { attachDirectoryAppRuntime, DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
-import { ExtensionRegistry } from '../extensions/extension-registry.ts'
 import { AppActionGate } from '../extensions/app-action-gate.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
 import { AppMarket } from '../extensions/app-market.ts'
@@ -737,8 +736,6 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       const loaderB = new ScenarioLoader({ pluginsDir: pluginsDirB, directoryAppRuntime: runtimeB, owner: 'bob' })
       assert.equal((await loaderB.loadPack(mountedStock)).enabled, false)
       await assert.rejects(() => runtimeB.enableApp('stock-desk'), /awaits initial owner approval/i)
-      const unified = new ExtensionRegistry({ directoryApps: runtimeB, appMarket: new AppMarket({ owner: 'bob', stateDir: join(tmp, 'state-b'), onInvalid: () => {} }), scenarioLoader: loaderB })
-      await assert.rejects(() => unified.setEnabled('directory_app_v2', 'stock-desk', true), /awaits initial owner approval/i)
       const loaderB2 = new ScenarioLoader({ pluginsDir: pluginsDirB, directoryAppRuntime: runtimeB, owner: 'bob' })
       assert.equal((await loaderB2.loadPack(mountedStock)).enabled, false)
       assert.equal(runtimeB.storage.listPermissionRequests('bob', 'stock-desk', 'pending').length, 1)
@@ -750,8 +747,7 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       assert.equal((await loaderB3.loadPack(mountedStock)).enabled, true)
       assert.equal(runtimeB.getApp('stock-desk')?.snapshotSha256, updatedStockSha)
       assert.ok(toolPlane.get(canonicalAppToolName('stock-desk', 'place_paper_order')), 'Remount must preserve Chief tools')
-      assert.equal(unified.listAll().filter((e) => e.id === 'stock-desk').length, 1)
-      await unified.setEnabled('directory_app_v2', 'stock-desk', false)
+      await runtimeB.disableApp('stock-desk')
       await loaderB3.loadPack(mountedStock)
       assert.equal(runtimeB.getApp('stock-desk')?.enabled, false)
       const m = JSON.parse(readFileSync(join(mountedStock, 'app.json'), 'utf8'))

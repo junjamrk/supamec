@@ -161,3 +161,11 @@ test('an app that floods Core is stopped, keeps few topics, and its notice reach
   const stopped = await until(async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.stopped), 'the app to be switched off')
   assert.match(stopped.subtitle, /3 times in a row.*flooded Core/)
 })
+
+test('the store offers each bundled app once', async t => {
+  const core = await defaultInstall(t)
+  const offered = (await core.get('/api/apps/registry')).body.items.filter((i: any) => i.entry.kind === 'app').map((i: any) => i.entry.id)
+  const older = (await core.get('/api/apps')).body.items.map((app: any) => app.id)
+  assert.ok(offered.includes('ci-repair'))
+  assert.deepEqual(older.filter((id: string) => offered.includes(id)), [])
+})

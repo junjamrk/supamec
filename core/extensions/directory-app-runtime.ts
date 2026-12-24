@@ -566,13 +566,15 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     }))
   }
 
-  /** Replaces the owner's marks. Domains a declared money action writes to count as money whatever is marked here. */
+  /** Replaces the owner's marks. What the app itself declares as moving money stays marked. */
   setMoneyDomains(appId: string, domains: readonly string[]): InstalledDirectoryAppRecord {
     const install = this.storage.getInstall(this.owner, appId)
     if (!install) throw new Error(`App '${appId}' not installed`)
     const unknown = domains.find((domain) => !install.approvedPermissions.egressDomains.includes(domain))
     if (unknown) throw new Error(`'${unknown}' is not a domain approved for this app`)
-    return this.storage.updateInstallPermissions(this.owner, appId, { ...install.approvedPermissions, moneyDomains: domains }, this.nowMs())!
+    return this.storage.updateInstallPermissions(this.owner, appId, {
+      ...install.approvedPermissions, moneyDomains: [...domains, ...(install.manifest.permissions.moneyDomains ?? [])],
+    }, this.nowMs())!
   }
 
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[] { this.assertOwner(owner); return this.chiefBridge.exportChiefActionTools(owner) }
