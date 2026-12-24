@@ -5,8 +5,6 @@ import { dailyCheckins } from '../proactivity/reading-checkin.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { executeAutomation } from './execute-automation.ts'
 import type { BuiltinDependencies } from './automation-builtins.ts'
-import type { ArrivalOutcome } from '../connectors/inbox-worker.ts'
-import type { InboxEntry } from '../contracts/plan-to-nine.ts'
 import type { Ref } from '../domain.ts'
 import {
   isFirstPartyDreamModel,
@@ -18,7 +16,8 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import { drainAlerts, queueAlert } from './alert-outbox.ts'
-import { scanSessionAlerts } from './session-alerts.ts'
+import { scanSessionAlerts, type AlertHost } from './session-alerts.ts'
+import { timerDue } from './timer-due.ts'
 import type {
   DelegationCoordinator,
   RoutineDelegationTriggerOptions,
@@ -274,36 +273,6 @@ export function startEngineBackgroundTimers(params: {
     ...(options.security?.vault ? { vault: options.security.vault } : {}),
     ...(quietHours ? { outboxPolicy: { quietHours } } : {}),
     onSettled: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
-    onTimerDue: async (entry: InboxEntry): Promise<ArrivalOutcome> => {
-      if (entry.payload.kind !== 'timer_due') return { state: 'silent', reason: 'not_a_timer' }
-      const now = options.clock.now().getTime()
-      if (entry.payload.timerKind === 'subscription_renewal') {
-        // B3 (#7): Target renewal directly to the specific source and propagate failures instead of swallowing!
-        const targetSourceId = entry.sourceId.replace(/^timer:/u, '')
-        await inboxRuntime.renewSourceSubscription(targetSourceId, now)
-        refs.api?.publishCustom('source.subscription_renewal_due', entry.payload)
-      } else if (entry.payload.timerKind === 'periodic' || entry.payload.timerKind === 'proactive_opening') {
-        outboxScheduler.enqueue({
-          owner: entry.owner,
-          recipientKey: entry.sessionId ?? entry.owner,
-          kind: 'alert',
-          urgent: false,
-          coalesceKey: `timer:${entry.payload.timerId}`,
-          payload: {
-            timerId: entry.payload.timerId,
-            timerKind: entry.payload.timerKind,
-            matterId: entry.payload.matterId,
-            delayedByMs: entry.payload.delayedByMs,
-            instructions: entry.payload.instructions,
-          },
-          nowMs: now,
-        })
-        refs.api?.publishCustom('timer.due', entry.payload)
-      } else {
-        refs.api?.publishCustom('timer.due', entry.payload)
-      }
-      return { state: 'silent', reason: `timer_${entry.payload.timerKind}` }
-    },
     onError: (err: unknown) => config?.onError?.(err),
   }
   const inboxRuntime = resolveInboxSourceRuntime(
@@ -318,7 +287,10 @@ export function startEngineBackgroundTimers(params: {
     }),
     runtimeConfigPatch,
   )
-  const { outbox: outboxScheduler, decisionLog } = inboxRuntime
+  const alertHost: AlertHost = { store, clock: options.clock, ownerForKnowledge, config, refs, attentionEngine: params.attentionEngine }
+  // The first look after a start always covers schedules missed while Core was not running.
+  let schedulesDue = true
+  inboxRuntime.configure({ onTimerDue: timerDue(alertHost, inboxRuntime, () => { schedulesDue = true }) })
 
   const routineIntervalMs = config?.proactivity?.routineIntervalMs ?? (options.dbPath !== ':memory:' ? 60_000 : 0)
   if (routineIntervalMs > 0) {
@@ -350,8 +322,13 @@ export function startEngineBackgroundTimers(params: {
         }
         // B1/B2/B3/F2/F3: Fire due timers, poll enabled MCP/generic/file/cron sources, and drain trust-isolated inbox pool.
         await inboxRuntime.tick(tickNow).catch(err => config?.onError?.(err))
-        // B7: Cron tick catches up missed periodic routines (03:00 Dream, 09:00 Briefing) once on wake.
-        await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
+        // B7: a schedule's timer went off, or was missed while asleep. Missed runs are caught up once.
+        if (inboxRuntime.planner.planRoutines(routineScheduler.listRoutines(ownerForKnowledge, { kind: 'cron' }), tickNow)) schedulesDue = true
+        if (schedulesDue) {
+          schedulesDue = false
+          const ran = await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
+          if (ran.some(result => result.skippedReason === 'previous_round_active')) schedulesDue = true
+        }
         await maybeRunDreamWakeCatchUp(tickNow, wokeFromSleep)
         const escalations = await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
           onTrigger,
@@ -365,12 +342,12 @@ export function startEngineBackgroundTimers(params: {
         })
         const nowMs = options.clock.now().getTime()
         try {
-          for (const candidate of scanSessionAlerts(params, lastCardScan, nowMs, escalations)) queueAlert(params, candidate, nowMs)
+          for (const candidate of scanSessionAlerts(alertHost, lastCardScan, nowMs, escalations)) queueAlert(alertHost, candidate, nowMs)
           lastCardScan = nowMs
         } catch (error) {
           config?.onError?.(error)
         }
-        await drainAlerts(params, nowMs).catch(err => config?.onError?.(err))
+        await drainAlerts(alertHost, nowMs).catch(err => config?.onError?.(err))
         await checkins(tickNow, onTrigger)
         const ambientResults = await ambientEngagement.flushReadyRooms(ownerForKnowledge, { nowMs: tickNow })
         for (const ambientResult of ambientResults) {
@@ -405,7 +382,7 @@ export function startEngineBackgroundTimers(params: {
         for (const swept of outboundGate ? await outboundGate.sweepAutoUndo(ownerForKnowledge) : []) {
           if (swept.error !== undefined) config?.onError?.(swept.error)
         }
-        if (outboundGate) void refs.chats?.followUp(ownerForKnowledge).catch(err => config?.onError?.(err))
+        if (outboundGate) refs.chats?.resumeTasks(ownerForKnowledge)
         if (mNow - lastPruneAt >= 3_600_000) {
           lastPruneAt = mNow
           runFullRetentionPass(store.rawDb, ownerForKnowledge, mNow, {

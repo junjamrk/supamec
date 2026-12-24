@@ -337,9 +337,11 @@ export function createBatchReader(input: {
     }
   }
 
-  async function followUp(owner: string) {
+  /** @returns the timers whose question was asked or found unnecessary. The rest are still open. */
+  async function followUp(owner: string, late: ReadonlyMap<string, string>) {
+    const settled = new Set<string>()
     const models = store.context.services.readingModels
-    if (!models) return
+    if (!models) return settled
     const now = () => clock.now().getTime()
     for (const { lane, entry, action, line, level } of dueFollowUps(store, work, owner, now())) {
       const { session } = entry
@@ -367,6 +369,8 @@ export function createBatchReader(input: {
       task.instruction += action.kind === 'time'
         ? ' The meeting time has changed. Only propose a question checking the new time in the message. Never accept or confirm attendance.'
         : ' The owner is waiting for a response. Only propose a short, polite question asking the other party for progress. If already answered return null.'
+      const note = action.timerId && late.get(action.timerId)
+      if (note) task.instruction += ` This check should have happened earlier. ${note}. Account for the time that has passed.`
       const result = await models.extract(task, { ...context, stillAllowed })
       if (result.status !== 'answered' || !await verified()) continue
       const { replyText, quote } = result.answers
@@ -393,14 +397,17 @@ export function createBatchReader(input: {
         if (store.outbound.getIntent(owner, published)?.state === 'confirmed') {
           consumeFollowUpTimer(store.rawDb, owner, action.timerId, now())
         }
+        if (action.timerId) settled.add(action.timerId)
         hooks.changed?.()
       } else if (replyText === null && stillAllowed()) {
         store.rawDb.prepare('UPDATE reading_items SET notified_at=? WHERE scope=? AND version=? AND event=? AND draft IS NULL')
           .run(now(), scope, version, event)
         consumeFollowUpTimer(store.rawDb, owner, action.timerId, now())
+        if (action.timerId) settled.add(action.timerId)
         hooks.changed?.()
       }
     }
+    return settled
   }
 
   async function extract(l: Lane, job: WorkBatch, access: Access, batch: Map<Ref, ChatLine>) {

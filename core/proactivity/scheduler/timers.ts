@@ -6,6 +6,13 @@ import { ensureUnifiedInboxTimersSourcesSchema } from '../../storage/migrations/
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import { latestMissedOccurrence, nextScheduledMinute } from './cron.ts'
 
+/** For whoever acts on a timer that went off while the Mac was asleep. */
+export function lateNote(scheduledForMs: number, nowMs: number): string | undefined {
+  const minutes = Math.round((nowMs - scheduledForMs) / 60_000)
+  if (minutes < 2) return undefined
+  return minutes >= 60 ? `Late by ${Math.floor(minutes / 60)}h ${minutes % 60}m` : `Late by ${minutes}m`
+}
+
 export type TimerStatus = 'scheduled' | 'fired' | 'cancelled' | 'cancelled_with_matter'
 
 export interface TimerRecord {
@@ -237,11 +244,8 @@ export class TimerService {
           ? computePeriodicCatchUp(timer, nowMs)
           : { scheduledForMs: timer.dueAtMs, coalescedMissCount: 1, nextDueAtMs: null }
         const delayedByMs = Math.max(0, nowMs - scheduledForMs)
-        const baseInstructions = typeof timer.payload.instructions === 'string' ? timer.payload.instructions : undefined
-        const lateSuffix = delayedByMs >= 60_000 && (timer.kind === 'follow_up' || timer.kind === 'reminder')
-          ? ` [delayedByMs=${delayedByMs}]`
-          : ''
-        const instructions = baseInstructions ? `${baseInstructions}${lateSuffix}` : (lateSuffix ? lateSuffix.trim() : undefined)
+        const base = typeof timer.payload.instructions === 'string' ? timer.payload.instructions : undefined
+        const instructions = [base, isPeriodic ? undefined : lateNote(scheduledForMs, nowMs)].filter(Boolean).join('\n') || undefined
 
         const trustDomain: TrustDomain = {
           domainId: `timer:trusted:${timer.kind}`,

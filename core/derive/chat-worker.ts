@@ -54,10 +54,11 @@ function watchId(l:Lane,version:string,item:string){return 'chat/'+digest([l.key
 function unique<T>(values:Iterable<T>){return [...new Set(values)]}
 export class ChatWorker {
   private following = false
-  async followUp(owner: string) {
-    if (this.stopped || this.following) return
+  /** Ask about what is overdue. Started by a due timer, with a note for any that are late. */
+  async followUp(owner: string, late: ReadonlyMap<string, string> = new Map()): Promise<ReadonlySet<string>> {
+    if (this.stopped || this.following) return new Set()
     this.following = true
-    try { this.resumeTasks(owner); await this.readBatch.followUp(owner) } finally { this.following = false }
+    try { this.resumeTasks(owner); return await this.readBatch.followUp(owner, late) } finally { this.following = false }
   }
   resumeTasks(owner:string) {
     if(!this.stopped && resumeTasks(this.store,owner))this.arm()

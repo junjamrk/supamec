@@ -41,18 +41,6 @@ export * from './routine-types.ts'
 export { detectOutboundFollowupIntent } from './routine-evaluators.ts'
 export { evaluateCronCatchUp, evaluateCronMatch, hashWatchSnapshot, matchesRoutineEvent, type CronMatchOptions, type CronMatchResult }
 
-export function formatLateFollowUpNote(scheduledForMs: number, nowMs: number): { readonly delayedByMs: number; readonly note?: string } {
-  const delayedByMs = Math.max(0, Math.floor(nowMs - scheduledForMs))
-  if (delayedByMs < 60_000) return { delayedByMs: 0 }
-  const mins = Math.round(delayedByMs / 60_000)
-  return {
-    delayedByMs,
-    note: mins >= 60
-      ? `Delayed by ${Math.floor(mins / 60)}h ${mins % 60}m after sleep/offline (delayedByMs=${delayedByMs})`
-      : `Delayed by ${mins}m after sleep/offline (delayedByMs=${delayedByMs})`,
-  }
-}
-
 type TriggerContext = { routineId: string; claimId: string; failedAt?: number }
 type Trigger = (routine: RoutineRecord, occurrenceKey: string) => AutomationTriggerResult
 

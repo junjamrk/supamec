@@ -4,6 +4,7 @@ import type { InboxEntry, OutboxSchedulePolicy, SourceReceipt } from '../contrac
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'
+import { TimerPlanner } from '../proactivity/scheduler/timer-plan.ts'
 import { TimerService } from '../proactivity/scheduler/timers.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { SecretVault } from '../security/vault.ts'
@@ -58,6 +59,7 @@ export class InboxSourceRuntime {
   readonly owner: string
   readonly inbox: UnifiedInbox
   readonly timers: TimerService
+  readonly planner: TimerPlanner
   readonly outbox: OutboxScheduler
   readonly decisionLog: DecisionLogStore
   readonly registry: DeclarativeSourceRegistry
@@ -85,6 +87,7 @@ export class InboxSourceRuntime {
 
     this.inbox = new UnifiedInbox(options.db, { nowMs: this.nowMs, policy: { coalesceWindowMs: 0 }, onEnqueued: () => this.notifyEnqueued() })
     this.timers = new TimerService(options.db, { nowMs: this.nowMs })
+    this.planner = new TimerPlanner(options.db, this.timers, options.owner)
     this.outbox = new OutboxScheduler(options.db, { nowMs: this.nowMs, policy: options.outboxPolicy })
     this.decisionLog = new DecisionLogStore(options.db, { nowMs: this.nowMs })
     this.registry = new DeclarativeSourceRegistry(options.db, { nowMs: this.nowMs })
@@ -278,6 +281,7 @@ export class InboxSourceRuntime {
     readonly timersFired: number
     readonly polledSources: readonly string[]
   }> {
+    this.planner.planMatters(nowMs)
     const fired = this.timers.fireDueTimers(this.owner, this.inbox, nowMs)
     const { polledSources } = await this.tickDeclaredSources(nowMs)
     await this.worker.pump()

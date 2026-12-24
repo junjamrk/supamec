@@ -7,7 +7,7 @@ import type { UnifiedInbox } from './unified-inbox.ts'
 export type ArrivalOutcome =
   | { state: 'woke'; reason: string }
   | { state: 'silent'; reason: string }
-  | { state: 'later'; reason: string }
+  | { state: 'later'; reason: string; afterMs?: number }
 
 export interface InboxWorkerOptions {
   readonly inbox: UnifiedInbox
@@ -74,12 +74,17 @@ export class InboxWorker {
       const lease = inbox.leaseNextDomainBatch({ owner, nowMs: nowMs(), maxEntries: 200, bypassCoalesce: true })
       if (!lease) return
       const processed: string[] = [], silent: string[] = [], later: string[] = []
+      const postponed: Array<[inboxId: string, untilMs: number]> = []
       const failed: Array<{ inboxId: string; error: string }> = []
       const verdicts: Array<{ entry: InboxEntry; outcome: Exclude<ArrivalOutcome, { state: 'later' }> }> = []
       for (const entry of lease.entries) {
         try {
           const outcome = await handle(entry)
-          if (outcome.state === 'later') { later.push(entry.inboxId); continue }
+          if (outcome.state === 'later') {
+            later.push(entry.inboxId)
+            if (outcome.afterMs) postponed.push([entry.inboxId, nowMs() + outcome.afterMs])
+            continue
+          }
           ;(outcome.state === 'woke' ? processed : silent).push(entry.inboxId)
           verdicts.push({ entry, outcome })
         } catch (error) {
@@ -92,6 +97,7 @@ export class InboxWorker {
         leaseId: lease.leaseId, processedEntryIds: processed, silentEntryIds: silent, mergeToNextWindowIds: later,
         failedEntries: failed, nextWindowDelayMs: RETRY_MS, completedAtMs: nowMs(),
       })
+      for (const [inboxId, untilMs] of postponed) inbox.postpone(inboxId, untilMs)
       if (!leaseStillOwned) continue
       for (const { entry, outcome } of verdicts) {
         decisionLog.append({

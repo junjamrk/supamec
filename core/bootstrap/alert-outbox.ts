@@ -5,7 +5,8 @@ const runtimeOf = ({ store }: AlertHost) => store.context.services.inboxSourceRu
 
 const keyOf = (candidate: AlertCandidate) => candidate.type === 'waiting' ? `waiting:${candidate.room}`
   : candidate.type === 'chat' ? `deadline:${candidate.id}:${candidate.due}`
-    : `deadline:${candidate.escalation.itemId}:${candidate.escalation.dueAtIso}`
+    : candidate.type === 'matter' ? `matter:${candidate.id}`
+      : `deadline:${candidate.escalation.itemId}:${candidate.escalation.dueAtIso}`
 
 /**
  * Put something worth telling the owner in the outbox. Nothing is judged or shown yet: whether the Mac is locked,
@@ -16,7 +17,7 @@ export function queueAlert(host: AlertHost, candidate: AlertCandidate, nowMs: nu
   runtimeOf(host)?.outbox.enqueue({
     owner: host.ownerForKnowledge,
     recipientKey: 'room' in candidate && candidate.room ? candidate.room : host.ownerForKnowledge,
-    kind: 'alert',
+    kind: candidate.type === 'matter' ? 'reminder' : 'alert',
     urgent: candidate.type === 'waiting' && candidate.urgent === true,
     coalesceKey,
     // The newest message of a room replaces the one queued before it. A deadline is the same fact every time.
@@ -42,6 +43,7 @@ export async function drainAlerts(host: AlertHost, nowMs: number): Promise<void>
       ...(outcome.state === 'shown' ? {} : { handledByOwnerBeforeAgent: true }),
       occurredAtMs: nowMs,
       ...('room' in candidate && candidate.room ? { sessionId: candidate.room } : {}),
+      ...(candidate.type === 'matter' ? { matterId: candidate.id } : {}),
       note: `outbox:${candidate.type}:${item.entryId}`,
     })
     return outcome.state === 'shown' ? { ok: true } : { ok: true, dropped: true }

@@ -517,7 +517,7 @@ export function wireProactivitySubsystems(params: {
       changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
       waiting: config?.proactivity?.alertDelivery ? id => {
         if (service.managesInbound(source, member, connector)) {
-          notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
+          notifyReadOnlyRequest({ store, clock: options.clock, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
         }
       } : undefined,
       verify: async () => {

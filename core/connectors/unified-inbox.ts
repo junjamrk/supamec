@@ -201,17 +201,8 @@ export class UnifiedInbox implements InboxPort {
     `).run(nowMs, owner)
   }
 
-  /** Renew an active batch lease to prevent duplicate execution on long-running LLM turns (B2). */
-  renewLease(leaseId: string, nowMs = this.nowMs(), ttlMs = this.policy.leaseTtlMs): number {
-    return withStoreSavepoint(this.db, () => {
-      const expiresAtMs = nowMs + Math.max(1_000, Math.floor(ttlMs))
-      const res = this.db.prepare(`
-        UPDATE inbox_entries
-        SET lease_expires_at_ms = ?, updated_at_ms = ?
-        WHERE lease_id = ? AND status = 'leased'
-      `).run(expiresAtMs, nowMs, leaseId)
-      return Number(res.changes ?? 0)
-    })
+  postpone(inboxId: string, untilMs: number): void {
+    this.db.prepare("UPDATE inbox_entries SET eligible_at_ms = ? WHERE inbox_id = ? AND status = 'queued'").run(untilMs, inboxId)
   }
 
   leaseNextDomainBatch(options: {

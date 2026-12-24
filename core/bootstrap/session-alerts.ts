@@ -10,11 +10,14 @@ import { currentDelivery, pendingCards } from '../sessions/cards.ts'
 import { sessionId } from '../sessions/model.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { sessionMessages, sessionStreams } from '../sessions/streams.ts'
+import type { Clock } from '../clock.ts'
+import { isTerminalMatterStatus } from '../personal/matters-types.ts'
 import type { Store } from '../storage/store.ts'
 import type { MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 export interface AlertHost {
   store: Store
+  clock: Clock
   ownerForKnowledge: string
   config: PersonalWorkerOptions | undefined
   refs: MutableBootRefs
@@ -26,6 +29,7 @@ export type AlertCandidate =
   | { type: 'waiting'; room: string; message: string; urgent?: boolean; card?: boolean }
   | { type: 'chat'; id: string; due: number }
   | { type: 'loop'; escalation: SlaEscalationResult }
+  | { type: 'matter'; id: string }
 
 export type AlertOutcome =
   | { state: 'shown' }
@@ -146,6 +150,20 @@ async function deliverChatDeadline(host: AlertHost, { id, due }: Extract<AlertCa
     due, stream, account, room, sender:item.counterparty.ref }, nowMs)
 }
 
+function deliverMatter(host: AlertHost, id: string, nowMs: number): AlertOutcome {
+  const { store, ownerForKnowledge: owner } = host
+  const matter = store.context.services.inboxSourceRuntime?.matterLedger.getMatter(owner, id)
+  if (!matter) return notCurrent
+  if (isTerminalMatterStatus(matter.status)) return { state: 'dropped', reason: 'owner_handled' }
+  if (matter.status !== 'pending_owner' && matter.status !== 'in_progress') return notCurrent
+  if (matter.dueAtMs === null || matter.dueAtMs <= nowMs || store.personal.rules.effect(owner, id)) return notCurrent
+  const { streams, hidden } = roomChoices(host)
+  const room = matter.sessionIds.find(session => streams.has(session))
+  if (matter.sessionIds.some(session => hidden.has(session)) || (room && streams.get(room)!.streams.every(stream => hidden.has(stream)))) return notCurrent
+  // A chat to-do and its matter share an id, so whichever of the two asks first is the only one shown.
+  return notify(host, { kind:'deadline', source:'loop', ref:matter.matterId, due:matter.dueAtMs, room }, nowMs)
+}
+
 /** Everything is checked against what is true now, because the candidate may have waited for hours behind a locked screen. */
 export async function deliverAlert(host: AlertHost, candidate: AlertCandidate, nowMs: number): Promise<AlertOutcome> {
   if (!enabled(host)) return notCurrent
@@ -153,6 +171,7 @@ export async function deliverAlert(host: AlertHost, candidate: AlertCandidate, n
   if (reason) return { state: 'held', reason }
   if (candidate.type === 'waiting') return deliverWaiting(host, candidate, nowMs)
   if (candidate.type === 'loop') return deliverLoop(host, candidate.escalation, nowMs)
+  if (candidate.type === 'matter') return deliverMatter(host, candidate.id, nowMs)
   return deliverChatDeadline(host, candidate, nowMs)
 }
 
