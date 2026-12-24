@@ -81,3 +81,19 @@ it('an assistant that finishes after the chief answered still reports in the con
   }
   assert.ok(conversation.some(text => text === '数文件的已完成：仓库里有 1 个 .py 文件'), JSON.stringify(conversation))
 })
+
+it('the owner can stop an answer and ask something else', async t => {
+  const d = await bootAcpDaemon(t)
+  const stop = new AbortController()
+  const res = await fetch(`${d.url}/api/chief/ask`, {
+    method: 'POST', signal: stop.signal, headers: { authorization: 'Bearer finish-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ question: script({ op: 'say', chunks: Array(40).fill('很长的回答'), ms: 200 }), mainConversation: true, requestId: randomUUID(), stream: true }),
+  })
+  await res.body!.getReader().read()
+  await delay(700)
+  stop.abort()
+  await delay(300)
+  const next = await d.ask('在吗？')
+  assert.equal(next.status, 200, JSON.stringify(next.body))
+  assert.equal(next.body.stoppedReason, 'completed', JSON.stringify(next.body))
+})

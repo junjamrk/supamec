@@ -48,6 +48,24 @@ function ensureChiefPreviewBridgeInstalled() {
   })
 }
 
+const toolKinds = {
+  ToolSearch: 'find', list_obligations: 'tasks', get_entity_status: 'tasks', list_matters: 'tasks', list_clue_frames: 'tasks',
+  search_events: 'messages', get_thread: 'messages', query_kb: 'brain', query_knowledge_base: 'brain',
+  manage_memory: 'remember', write_knowledge_page: 'remember', create_draft: 'draft',
+  invoke_subagent: 'assistant', harness_spawn: 'assistant', send_message: 'assistant', handoff_to_agent: 'assistant',
+  run_workflow: 'assistant', wait: 'assistant', harness_board: 'assistant', harness_control: 'assistant',
+  harness_status: 'assistant', list_agent_specs: 'assistant', define_agent: 'assistant',
+  create_app: 'app', modify_app: 'app', preview_app: 'app', source_register_mcp: 'source', propose_source_declaration: 'source',
+  owner_rules: 'rules', adjust_alerts: 'rules', watch_name: 'rules', Read: 'files', Grep: 'files', Glob: 'files', LS: 'files',
+  Bash: 'command', execute: 'command', WebSearch: 'web', WebFetch: 'web',
+}
+
+/** What a tool does, in the owner's words. Tool names are the agent's own and mean nothing on screen. */
+function chiefToolLabel(t, name) {
+  const kind = String(name ?? '').split('__').pop()
+  return t('tool_' + (Object.hasOwn(toolKinds, kind) ? toolKinds[kind] : 'other'))
+}
+
 export function createChiefStreamState() {
   return {
     active: false,
@@ -374,14 +392,13 @@ export function renderChiefLiveStreamHtml(state, esc, { ownerAv, assistantAv, ow
   const sec = Math.max(1, Math.round(state.heartbeatElapsedMs / 1000))
   const toolsHtml = state.toolCalls.map(tc => {
     const label = tc.status === 'running'
-      ? t('chief_stream_tool_running', { name: tc.name })
+      ? t('chief_stream_tool_running', { name: chiefToolLabel(t, tc.name) })
       : tc.status === 'failed'
-        ? t('chief_stream_tool_failed', { name: tc.name })
-        : t('chief_stream_tool_done', { name: tc.name, ms: tc.durationMs ?? 0 })
+        ? t('chief_stream_tool_failed', { name: chiefToolLabel(t, tc.name) })
+        : t('chief_stream_tool_done', { name: chiefToolLabel(t, tc.name), sec: ((tc.durationMs ?? 0) / 1000).toFixed(1) })
     const tone = tc.status === 'running' ? 'badge-purple' : tc.status === 'failed' ? 'badge-warn' : 'badge-green'
     return `<div class="row-wrap text-xs" data-chief-tool-card="${esc(tc.name)}" style="padding:6px 10px;border-radius:10px;background:var(--sm-surface-2,#F6EDE2);border:1px solid var(--pc-line,#E9E2D8);gap:8px">
       <span class="badge ${tone}">${esc(label)}</span>
-      ${tc.inputPreview ? `<code class="mono muted truncate" style="max-width:340px">${esc(tc.inputPreview)}</code>` : ''}
     </div>`
   }).join('')
 

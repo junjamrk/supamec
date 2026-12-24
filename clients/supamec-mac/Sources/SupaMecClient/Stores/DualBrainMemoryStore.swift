@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import SupaMecAPI
 import SwiftUI
 
 /// Domain Store 4: Dual-brain memory (private/shared), Dream cycles, Morning Notes,
@@ -84,6 +85,7 @@ public final class DualBrainMemoryStore: ObservableObject {
       assistantAvatarData = nil
       final.assistantAvatarFileName = nil
     }
+    let renamed = final.assistantName != profile.assistantName
     profile = final
     avatarVersion += 1
     rebuildIdentityAndSoulMarkdown()
@@ -95,6 +97,7 @@ public final class DualBrainMemoryStore: ObservableObject {
       let summary = "\(final.name)（\(final.title) · \(final.role)）作息 \(final.rhythm) [\(final.timezone)]；助理 \(final.assistantName)（\(final.assistantRole)）"
       Task { @MainActor [weak self] in
         guard let self else { return }
+        if renamed { await self.renameChief(final.assistantName) }
         _ = try? await self.transport.performCoreRequest(
           method: "POST",
           segments: ["api", "memory"],
@@ -106,6 +109,19 @@ public final class DualBrainMemoryStore: ObservableObject {
           ]
         )
       }
+    }
+  }
+
+  /// The assistant calls itself what the owner calls it, so its name in Core follows the one on screen.
+  private func renameChief(_ name: String) async {
+    let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, let client = transport.client else { return }
+    do {
+      guard let chief = try await client.send(CoreAPI.listHarnessSpecs()).specs.first(where: { $0.role == "chief" }),
+            chief.name != name else { return }
+      _ = try await client.send(CoreAPI.updateHarnessSpec(specId: chief.specId, HarnessPatchSpecRequest(name: name)), serverMessages: true)
+    } catch {
+      onToast?(sessionText("mac_assistant_failed", ["message": error.localizedDescription]))
     }
   }
 

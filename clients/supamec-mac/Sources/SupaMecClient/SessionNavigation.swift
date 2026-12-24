@@ -97,7 +97,10 @@ final class ChiefDraft: ObservableObject {
   @Published var loadFailure: CoreError?
   var accessDenied: Bool { loadFailure == .identityChanged }
   var historyRequest = UUID()
-  var messages: [DeskChiefMessage] { history + local }
+  /// What was said here but not to the agent, such as a kept preference, stays between the answers around it.
+  var messages: [DeskChiefMessage] {
+    (history + local).enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }.map(\.element)
+  }
   private let room: NativeRoomIdentity
   private let visibility: UUID
 

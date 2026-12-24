@@ -18,6 +18,19 @@ extension DeskStore {
     }
   }
 
+  /// Whether the agent is answering, as opposed to a preference being saved.
+  var chiefAnswering: Bool { activeChiefTurns[ObjectIdentifier(self)] != nil }
+
+  /// The owner stops the answer. What had arrived stays, marked as stopped.
+  func stopChiefAnswer(_ input: ChiefDraft) {
+    guard chiefAnswering else { return }
+    cancelActiveChiefTurn(for: input)
+    guard let index = input.local.indices.last, !input.local[index].own else { return }
+    let text = input.local[index].text
+    input.local[index].text = [text, sessionText("chief_stopped")].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    input.progress = nil
+  }
+
   func reloadChiefMessages(_ input: ChiefDraft, in context: SessionContext) async {
     guard self === context.desk, input.isCurrent(context), let room = context.navigation.chief else {
       cancelActiveChiefTurn(for: input)
@@ -136,7 +149,7 @@ extension DeskStore {
         }
         var notes: [String] = []
         if !result.toolCalls.isEmpty {
-          notes.append(sessionText("macDeskTools", ["names": result.toolCalls.map(\.name).joined(separator: " → ")]))
+          notes.append(sessionText("macDeskTools", ["names": chiefToolSummary(result.toolCalls.map(\.name))]))
         }
         if let meter { notes.append(meter) }
         if !result.draftKeys.isEmpty {
@@ -278,7 +291,7 @@ extension DeskStore {
               input.local[index].text += delta.delta
             }
           case .toolCall(let tool):
-            input.progress = (answerID, sessionText("macDeskTools", ["names": tool.call.name]))
+            input.progress = (answerID, sessionText("macDeskTools", ["names": chiefToolLabel(tool.call.name)]))
           case .done(let done):
             guard let result = done.result else { throw CoreError.badResponse }
             return (result, Self.formatMeter(result.meter))

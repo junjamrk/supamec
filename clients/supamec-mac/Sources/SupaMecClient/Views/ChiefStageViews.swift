@@ -300,6 +300,7 @@ struct PersonalAgentChatView: View {
         .frame(maxWidth: .infinity)
       }
       .onChange(of: input.messages.last?.id) { _ in reader.scrollTo("composer", anchor: .bottom) }
+      .onChange(of: input.thinking ? (input.local.last?.text.count ?? 0) / 80 : 0) { _ in reader.scrollTo("composer", anchor: .bottom) }
       .onChange(of: input.thinking) { thinking in
         if !thinking { reader.scrollTo("composer", anchor: .bottom) }
       }
@@ -565,15 +566,18 @@ struct PersonalAgentChatView: View {
         if question.utf16.count > 4000 {
           Text(sessionText("mac_assistant_tooLong", ["n": "4,000"])).font(.caption).foregroundStyle(.red)
         }
-        Button { submit(input.text) } label: {
-          Image(systemName: input.thinking ? "ellipsis" : "arrow.up").font(.system(size: 13, weight: .bold))
-            .foregroundStyle(sendEnabled ? Theme.surface : .white).frame(width: 31, height: 31)
-            .background(sendEnabled ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
+        let stoppable = input.thinking && desk.chiefAnswering
+        Button { if stoppable { desk.stopChiefAnswer(input) } else { submit(input.text) } } label: {
+          Image(systemName: stoppable ? "stop.fill" : input.thinking ? "ellipsis" : "arrow.up")
+            .font(.system(size: stoppable ? 11 : 13, weight: .bold))
+            .foregroundStyle(sendEnabled || stoppable ? Theme.surface : .white).frame(width: 31, height: 31)
+            .background(sendEnabled || stoppable ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!sendEnabled)
-        .accessibilityLabel(sessionText("session_send"))
-        .accessibilityIdentifier("chief.send")
+        .disabled(!sendEnabled && !stoppable)
+        .help(stoppable ? sessionText("chief_stop") : "")
+        .accessibilityLabel(sessionText(stoppable ? "chief_stop" : "session_send"))
+        .accessibilityIdentifier(stoppable ? "chief.stop" : "chief.send")
       }
       .padding(.horizontal, 14).padding(.vertical, 10)
       .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1.2))
@@ -662,8 +666,14 @@ struct PersonalAgentChatView: View {
       let fact = String(text[range.upperBound...])
       guard !fact.isEmpty else { composing = true; return }
       run {
-        try await remember(fact)
+        let kept = try await remember(fact)
         clear()
+        let id = UUID().uuidString
+        input.local.append(DeskChiefMessage(id: id + ":fact", own: true, at: Date(), text: text, ref: nil))
+        var reply = DeskChiefMessage(id: id + ":kept", own: false, at: Date(),
+                                     text: sessionText(kept == nil ? "remember_queued" : "remembered", ["fact": fact]), ref: nil)
+        reply.remembered = kept.map { ($0, fact) }
+        input.local.append(reply)
         await memory.fetchMemoryFromCore()
       }
     } else if desk.sendChiefMessage(text, input: input, in: context) {
@@ -672,12 +682,27 @@ struct PersonalAgentChatView: View {
   }
 
   /// A preference the owner states in the composer, written to the Brain as the web writes it (data/actions.js memoryAction).
-  private func remember(_ fact: String) async throws {
+  /// Returns the memory's id, or nil when it waits for the owner's confirmation in the Brain.
+  private func remember(_ fact: String) async throws -> String? {
     let slug = fact.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "-" }.joined()
       .split(separator: "-").joined(separator: "-").prefix(48)
     let key = "mac." + (slug.isEmpty ? "note" : String(slug)) + "." + String(Int(Date().timeIntervalSince1970 * 1000), radix: 36)
-    _ = try await context.client.send(CoreAPI.writeMemory(WriteMemoryBody(
-      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac")))
+    switch try await context.client.send(CoreAPI.writeMemory(WriteMemoryBody(
+      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac"))) {
+    case .memoryWriteApplied(let response): return response.record.id
+    case .memoryWriteQueued: return nil
+    }
+  }
+
+  private func forget(_ kept: (id: String, fact: String), from messageID: String) {
+    run {
+      _ = try await context.client.send(CoreAPI.undoMemory(memoryId: kept.id), serverMessages: true)
+      if let index = input.local.firstIndex(where: { $0.id == messageID }) {
+        input.local[index].remembered = nil
+        input.local[index].text = sessionText("remember_undone", ["fact": kept.fact])
+      }
+      await memory.fetchMemoryFromCore()
+    }
   }
 
   private func run(_ action: @escaping @MainActor () async throws -> Void) {
@@ -709,11 +734,18 @@ struct PersonalAgentChatView: View {
           Text(verbatim: DeskProjection.shortTime(msg.at)).font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
         VStack(alignment: .leading, spacing: 4) {
-          Text(verbatim: msg.text.isEmpty && input.thinking ? sessionText("macThinking") : msg.text)
+          Text(msg.own ? AttributedString(msg.text)
+            : chiefMarkdown(msg.text.isEmpty && input.thinking ? sessionText("macThinking") : msg.text))
             .font(Theme.font(14))
             .foregroundStyle(msg.isOfflineError ? Color(rgb: 0x7f1d1d) : Theme.ink)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+          if let kept = msg.remembered {
+            Button(sessionText("remember_undo")) { forget(kept, from: msg.id) }
+              .buttonStyle(.link).font(Theme.font(12, .semibold))
+              .disabled(input.thinking)
+              .accessibilityIdentifier("chief.remember.undo")
+          }
           if let ref = msg.ref, !msg.isOfflineError {
             Text(sessionText("ref_short", ["ref": ref])).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.agent)
           }

@@ -113,6 +113,42 @@ struct ChiefFocusBannerView: View {
   }
 }
 
+/// What a tool does, in the owner's words. Tool names are the agent's own and mean nothing on screen.
+func chiefToolLabel(_ raw: String) -> String {
+  let name = raw.components(separatedBy: "__").last ?? raw
+  let key: String
+  switch name {
+  case "ToolSearch": key = "tool_find"
+  case "list_obligations", "get_entity_status", "list_matters", "list_clue_frames": key = "tool_tasks"
+  case "search_events", "get_thread": key = "tool_messages"
+  case "query_kb", "query_knowledge_base": key = "tool_brain"
+  case "manage_memory", "write_knowledge_page": key = "tool_remember"
+  case "create_draft": key = "tool_draft"
+  case "invoke_subagent", "harness_spawn", "send_message", "handoff_to_agent", "run_workflow", "wait", "harness_board",
+       "harness_control", "harness_status", "list_agent_specs", "define_agent": key = "tool_assistant"
+  case "create_app", "modify_app", "preview_app": key = "tool_app"
+  case "source_register_mcp", "propose_source_declaration": key = "tool_source"
+  case "owner_rules", "adjust_alerts", "watch_name": key = "tool_rules"
+  case "Read", "Grep", "Glob", "LS": key = "tool_files"
+  case "Bash", "execute": key = "tool_command"
+  case "WebSearch", "WebFetch": key = "tool_web"
+  default: key = "tool_other"
+  }
+  return sessionText(key)
+}
+
+/// The tools of one answer, each kind once, in the order they were first used.
+func chiefToolSummary(_ names: [String]) -> String {
+  names.map(chiefToolLabel).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator: " → ")
+}
+
+/// Bold, italics, code and links as the agent wrote them. Unfinished marks of an answer still arriving stay as text.
+func chiefMarkdown(_ text: String) -> AttributedString {
+  let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                                                        failurePolicy: .returnPartiallyParsedIfPossible)
+  return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+}
+
 @MainActor
 struct ChiefLiveToolStreamView: View {
   let toolCards: [ChiefStreamingToolCard]
@@ -142,12 +178,6 @@ struct ChiefLiveToolStreamView: View {
             .font(Theme.font(11.5, .semibold))
             .foregroundStyle(Theme.ink)
             .lineLimit(1)
-          if !card.preview.isEmpty {
-            Text(verbatim: card.preview)
-              .font(.system(size: 11, design: .monospaced))
-              .foregroundStyle(Theme.muted)
-              .lineLimit(1)
-          }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -170,13 +200,14 @@ struct ChiefLiveToolStreamView: View {
   }
 
   private func detailTitle(for card: ChiefStreamingToolCard) -> String {
+    let name = chiefToolLabel(card.name)
     switch card.status {
     case .running:
-      return sessionText("chief_stream_tool_running", ["name": card.name])
+      return sessionText("chief_stream_tool_running", ["name": name])
     case .failed:
-      return sessionText("chief_stream_tool_failed", ["name": card.name])
+      return sessionText("chief_stream_tool_failed", ["name": name])
     case .done:
-      return sessionText("chief_stream_tool_done", ["name": card.name, "ms": String(max(0, card.durationMs ?? 0))])
+      return sessionText("chief_stream_tool_done", ["name": name, "sec": String(format: "%.1f", Double(max(0, card.durationMs ?? 0)) / 1000)])
     }
   }
 

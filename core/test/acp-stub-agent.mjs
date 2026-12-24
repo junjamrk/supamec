@@ -13,6 +13,7 @@ let sessions = 0
 let calls = 0
 let requests = 0
 const waiting = new Map()
+let cancelled = false
 const request = (method, params) => new Promise(resolve => {
   const id = `stub-${++requests}`
   waiting.set(id, resolve)
@@ -36,6 +37,7 @@ async function runStep(step, sessionId) {
   // Writes its answer a piece at a time, as a real agent does.
   if (step.op === 'say') {
     for (const text of step.chunks) {
+      if (cancelled) break
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
       await new Promise(resolve => setTimeout(resolve, step.ms ?? 0))
     }
@@ -93,6 +95,7 @@ async function runStep(step, sessionId) {
 async function handle(msg) {
   if (!msg.method) { waiting.get(msg.id)?.(msg.result); waiting.delete(msg.id); return undefined }
   log({ method: msg.method })
+  if (msg.method === 'session/cancel') cancelled = true
   if (msg.id === undefined) return undefined
   if (msg.method === 'initialize') {
     return { protocolVersion: 1, agentInfo: { name: process.env.STUB_NAME ?? 'stub', version: '1.0.0' },
@@ -118,6 +121,7 @@ async function handle(msg) {
   const script = verdict || ([...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1) ?? /^.*?%%(\[.*?\])%%/su.exec(text))?.[1]
   let reply = ''
   let said = false
+  cancelled = false
   for (const step of script ? JSON.parse(script) : []) {
     const text = await runStep(step, sessionId)
     if (text === undefined) said = true
@@ -126,6 +130,7 @@ async function handle(msg) {
   if (!said || reply) send({ method: 'session/update', params: { sessionId, update: {
     sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply || 'stub answer' },
   } } })
+  if (cancelled) return { stopReason: 'cancelled' }
   return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }
 }
 
