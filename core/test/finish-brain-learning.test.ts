@@ -158,3 +158,21 @@ describe('what the owner wrote about themselves', () => {
     assert.doesNotMatch(await draftFor('And now?'), /bridges/u)
   })
 })
+
+describe('speaking style', () => {
+  it('drafts in the style corrected in that conversation, whole, without rules from other conversations', async (t) => {
+    const brain = await bootBrain(t, learner(() => undefined))
+    brain.connectReader()
+    await brain.connectConversation()
+    const long = 'Open with the decision, then the reason, then what happens next, and stop there without a closing line. '.repeat(3).trim()
+    await brain.api('/api/memory/styles', { method: 'PUT', body: { scopeKind: 'session', scopeId: brain.conversation.room, styleText: `Call them Pia\n${long}` } })
+    await brain.api('/api/memory/styles', { method: 'PUT', body: { scopeKind: 'session', scopeId: 'group:elsewhere', styleText: 'Use emoji' } })
+    await brain.api('/api/memory/styles', { method: 'PUT', body: { scopeKind: 'channel', scopeId: 'feishu', styleText: 'No greetings' } })
+    brain.conversation.say('peer', 'Any news?')
+    const draft = () => brain.calls.findLast(c => c.purpose === 'reply_draft')?.evidence
+    await brain.eventually(() => Boolean(draft()), 'the draft')
+    const { style } = JSON.parse(draft()!).twin.aboutYou as { style: string }
+    assert.deepEqual(style.split('\n').slice(0, 3), ['- Call them Pia', `- ${long}`, '- No greetings'])
+    assert.doesNotMatch(style, /emoji/u)
+  })
+})

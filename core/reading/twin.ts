@@ -4,7 +4,7 @@ import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
 import { artifactEpisodeId } from '../perception/graph/situation-graph.ts'
 import type { ChatLane, ChatAccess } from '../derive/chat-cross-room.ts'
-import { refSchema } from '../domain.ts'
+import { parseRef, refSchema } from '../domain.ts'
 import { artifactSensitivity } from './artifacts.ts'
 import type { DispatchEvidence } from './evidence.ts'
 import { ReadingWork, type WorkItem } from './work.ts'
@@ -149,7 +149,10 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
     aboutYou: () => ({
       identity: paused ? '' : directory?.identity(owner) ?? '',
       facts: facts(['global', owner, scope.project]),
-      style: paused ? '' : directory?.style(owner) ?? '',
+      style: paused ? '' : directory?.style(owner, {
+        scopes: [scope.session, scope.stream, `contact:${scope.stream}`, ...(scope.direct ? [author, `contact:${author}`] : [])].filter(id => id !== undefined),
+        channels: [parseRef(scope.stream).platform, scope.connector],
+      }) ?? '',
       level: scope.session ? new SessionPreferences(store.rawDb).list(owner).get(scope.session)?.level : undefined,
     }),
     person: {

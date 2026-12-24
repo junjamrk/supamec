@@ -12,6 +12,7 @@ import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { CardRouter } from '../derive/card-router.ts'
 import { participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
 import type { DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
+import { conversationStyle } from '../knowledge/conversation-style.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { ownerIdentity } from '../knowledge/owner-profile.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
@@ -174,8 +175,7 @@ export function wireProactivitySubsystems(params: {
     refresh: () => memoryRouter.people.project(),
     findByName: (owner, name) => memoryRouter.people.scanQuery(owner, name).map(person => person.pageSlug),
     identity: owner => owner === ownerForKnowledge ? ownerIdentity(dualBrain.memfs, owner) : '',
-    style: owner => owner === ownerForKnowledge
-      ? sanitizeStylePlaybookSnippet(dualBrain.memfs.readFile('work', 'system/style-playbook.md')) : '',
+    style: (owner, conversation) => owner === ownerForKnowledge ? conversationStyle(store, dualBrain, owner, conversation) : '',
   }
 
   const routineScheduler = new RoutineScheduler(store.rawDb, {

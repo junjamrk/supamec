@@ -36,7 +36,7 @@ export class RuntimeServices {
     refresh(): Promise<void>
     /** Pages of everyone the name could mean. */
     findByName(owner: string, name: string): string[]
-    style(owner: string): string
+    style(owner: string, conversation: import('./knowledge/conversation-style.ts').StyleConversation): string
     /** What the owner wrote about themselves for assistants to read. */
     identity(owner: string): string
   }
