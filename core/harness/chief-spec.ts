@@ -2,51 +2,38 @@ import { createHash } from 'node:crypto'
 import type { DecoupledAgentAuthority } from '../contracts/plan-to-nine.ts'
 import type { ProvidersStoreSnapshot } from '../model/router.ts'
 import { normalizeWorkspacePermission } from '../runtime/types.ts'
+import type { RegisteredTool } from '../tools/registry.ts'
 import type { AgentSpec } from './agent-spec.ts'
 import type { HarnessSession } from './schema.ts'
 import type { HarnessStore } from './store.ts'
 
 /**
- * Default Core MCP toolset automatically mounted for Chief across all runtimes (A1),
- * including drafts, matters, clues/canvas, archive search, memory/KB, subagent delegation,
- * and declarative builders for assistants, apps, and sources.
+ * The tool list earlier versions wrote into the chief's spec when they created it. A saved list also hides
+ * every tool added later, so a spec that still holds exactly this list means "the default", like an empty one.
  */
-export const CHIEF_DEFAULT_MCP_TOOLS: readonly string[] = Object.freeze([
-  // Drafts & outbound proposals
-  'create_draft',
-  // Matters, obligations & entities
-  'list_obligations',
-  'list_matters',
-  'get_entity_status',
-  'ledger_summary',
-  // Clues & causal canvas
-  'list_clue_frames',
-  // Archive search & conversation threads
-  'search_events',
-  'get_thread',
-  // Memory & Knowledge Base
-  'query_kb',
-  'query_knowledge_base',
-  'manage_memory',
-  'write_knowledge_page',
-  // Subagent delegation & orchestration
-  'list_agent_specs',
-  'invoke_subagent',
-  'harness_spawn',
-  'send_message',
-  'harness_board',
-  'harness_control',
-  'harness_status',
-  'handoff_to_agent',
-  'wait',
-  'run_workflow',
-  'caps_list',
-  // Declarative builders (assistants, apps, sources)
-  'define_agent',
-  'delete_agent_spec',
-  'propose_app_manifest',
-  'propose_source_declaration',
+const FORMERLY_SEEDED_TOOLS: readonly string[] = Object.freeze([
+  'create_draft', 'list_obligations', 'list_matters', 'get_entity_status', 'ledger_summary', 'list_clue_frames',
+  'search_events', 'get_thread', 'query_kb', 'query_knowledge_base', 'manage_memory', 'write_knowledge_page',
+  'list_agent_specs', 'invoke_subagent', 'harness_spawn', 'send_message', 'harness_board', 'harness_control',
+  'harness_status', 'handoff_to_agent', 'wait', 'run_workflow', 'caps_list', 'define_agent', 'delete_agent_spec',
+  'propose_app_manifest', 'propose_source_declaration',
 ])
+
+/** True when the owner has not chosen the chief's tools, so it gets whatever Core offers at the time of the turn. */
+export function usesDefaultChiefTools(spec: Pick<AgentSpec, 'owner' | 'specId' | 'tools'>): boolean {
+  if (!isChiefSpec(spec)) return false
+  const tools = new Set(spec.tools)
+  return tools.size === 0 || (tools.size === FORMERLY_SEEDED_TOOLS.length && FORMERLY_SEEDED_TOOLS.every(t => tools.has(t)))
+}
+
+/** A read-only chief dispatches assistants to change files. Tools that write the checkout or run commands are not its own. */
+export function isDefaultChiefTool(
+  tool: Pick<RegisteredTool, 'sandboxRequirement'> | null | undefined,
+  spec: Pick<AgentSpec, 'workspacePermission'>,
+): boolean {
+  if (tool?.sandboxRequirement !== 'seatbelt_rw' && tool?.sandboxRequirement !== 'microvm') return true
+  return (normalizeWorkspacePermission(spec.workspacePermission) ?? 'read_only') !== 'read_only'
+}
 
 /**
  * Read-only Desk & KB Core MCP tools granted by default to probed ACP assistants
@@ -132,7 +119,7 @@ export function seedChiefSpec(store: HarnessStore, owner: string, model: string,
     return existing ?? store.upsertAgentSpec({
       specId, owner, name: 'Mec', role: 'chief', runtimeId: 'internal', model: model.trim(),
       sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', maxSensitivity: 'normal',
-      memoryScope: 'work', autonomy: 'ask', tools: [...CHIEF_DEFAULT_MCP_TOOLS], nowMs,
+      memoryScope: 'work', autonomy: 'ask', tools: [], nowMs,
     })
   })
 }

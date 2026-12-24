@@ -7,8 +7,9 @@ import {
   type HarnessRun,
   type HarnessSession,
 } from '../harness/schema.ts'
-import { CHIEF_DEFAULT_MCP_TOOLS, isChiefSpec } from '../harness/chief-spec.ts'
+import { isChiefSpec } from '../harness/chief-spec.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../harness/types.ts'
+import { createCoreExtendedMcpTools } from '../mcp/server/extended-tools.ts'
 import {
   normalizeWorkspacePermission,
   type RuntimeAdapter,
@@ -19,7 +20,6 @@ import {
 import { defaultWarmAcpPool, isWarmCapableAdapter, type WarmCapableRuntimeAdapter } from './warm-acp-pool.ts'
 
 const SKILL_TOOL_NAMES: readonly string[] = Object.freeze(['read_skill', 'read_skill_reference', 'run_skill_script'])
-const DIRECT_FS_OR_SHELL_TOOLS: readonly string[] = Object.freeze(['write_file', 'edit_file', 'apply_patch', 'git_commit', 'git_push'])
 
 export function hashWarmStrings(values: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify([...values].sort())).digest('hex')
@@ -48,9 +48,8 @@ export function withPriorTurns(core: HarnessCoreState, session: HarnessSession, 
 }
 
 /**
- * Resolves Chief's default Core MCP toolset (A1), automatically mounting drafts, matters,
- * clues/canvas, archive search, memory/KB, delegation, and declarative builders even when
- * `spec.tools` is `[]` and `workspacePermission === 'read_only'`.
+ * The Core tools one chief turn mounts, computed from what is registered now: Core's own tools plus everything
+ * packs, the builders and installed apps add. The session's spec, denials and permission then narrow the set.
  */
 export function resolveChiefExternalTools(
   core: HarnessCoreState,
@@ -58,10 +57,11 @@ export function resolveChiefExternalTools(
   spec: AgentSpec,
 ): string[] {
   if (spec.toolsDeny?.includes('*')) return []
-  const candidates = new Set<string>(CHIEF_DEFAULT_MCP_TOOLS)
+  const candidates = new Set<string>(createCoreExtendedMcpTools().map(tool => tool.name))
   if (core.toolRegistry) {
     for (const tool of core.toolRegistry.list()) {
-      if (DIRECT_FS_OR_SHELL_TOOLS.includes(tool.name)) continue
+      // The worker-side harness protocol repeats the chief's own delegation tools.
+      if (tool.source === 'harness' && !spec.tools.includes(tool.name)) continue
       if (SKILL_TOOL_NAMES.includes(tool.name) && !(spec.skills?.length)) continue
       candidates.add(tool.name)
     }

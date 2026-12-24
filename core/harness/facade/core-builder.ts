@@ -14,6 +14,7 @@ import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
 import { packageTestCommand } from '../coding-evidence.ts'
+import { isDefaultChiefTool, usesDefaultChiefTools } from '../chief-spec.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
 import {
@@ -265,7 +266,9 @@ export function createHarnessCoreState(
         const live = store.getAgentSpec(pinned.specId)
         if (!live?.enabled || pinned.specId !== node.agentSpecId || live.owner !== store.getRun(node.runId)?.owner) return new Set()
         for (const spec of [pinned, live]) {
-          if (spec.tools.length > 0 && !spec.tools.includes('*')) {
+          if (usesDefaultChiefTools(spec)) {
+            allowed = new Set([...allowed].filter((t) => isDefaultChiefTool(options.toolRegistry?.get(t), spec)))
+          } else if (spec.tools.length > 0 && !spec.tools.includes('*')) {
             allowed = new Set([...allowed].filter((t) => spec.tools.some((p) => matchesToolPattern(t, p))))
           }
           const toolsDeny = spec.toolsDeny

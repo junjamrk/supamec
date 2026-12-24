@@ -45,8 +45,6 @@ const cleanReviewOutputSchema = z.object({
 const CHIEF_READONLY_MCP_TOOLS = [
   'list_matters',
   'list_clue_frames',
-  'propose_app_manifest',
-  'propose_source_declaration',
 ] as const
 
 function resolveReviewerModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {

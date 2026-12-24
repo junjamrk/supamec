@@ -17,7 +17,7 @@ import { isTargetStable, type Snapshot } from '../computer/protocol.ts'
 import type { ComputerProvider } from '../computer/provider.ts'
 import { ComputerService } from '../computer/service.ts'
 import {
-  CHIEF_DEFAULT_MCP_TOOLS, PROGRAM_ASSISTANT_READONLY_TOOLS, chiefSpecId, resolveChiefAuthority, seedChiefSpec,
+  PROGRAM_ASSISTANT_READONLY_TOOLS, chiefSpecId, resolveChiefAuthority, seedChiefSpec,
 } from '../harness/chief-spec.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
@@ -108,13 +108,13 @@ function tempDir(t: TestContext, prefix: string): string {
 }
 
 describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filtering & Assistant Tools', () => {
-  it('mounts Chief Core MCP toolset even with tools=[] & read_only, enforces money guards, and filters L4 matters/clues', async (t) => {
+  it('mounts Chief Core MCP toolset even with tools=[] & read_only, and filters L4 matters/clues', async (t) => {
     const dir = tempDir(t, 'plan9-a1-')
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
     ensureHarnessV3Schema(store.rawDb)
     const policyGate = new UnifiedPolicyGate(store.rawDb)
-    for (const toolName of ['list_matters', 'list_clue_frames', 'propose_app_manifest', 'propose_source_declaration']) {
+    for (const toolName of ['list_matters', 'list_clue_frames']) {
       policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'tool', targetPattern: toolName, effect: 'always_allow', priority: -10 })
     }
     const registry = new RuntimeRegistry()
@@ -139,7 +139,7 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
 
     const mcp = createCoreMcpServer({
       owner: OWNER, store, clock: new SystemClock(), harness, policyGate, extendedTools: true,
-      allowedTools: [...CHIEF_DEFAULT_MCP_TOOLS], binding: { sessionId: chiefSess.sessionId, runId: run.runId },
+      binding: { sessionId: chiefSess.sessionId, runId: run.runId },
     })
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
     const client = new Client({ name: 'a1-test', version: '1.0.0' })
@@ -148,53 +148,9 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
     t.after(async () => { await client.close(); await mcp.close() })
 
     const names = new Set((await client.listTools()).tools.map(tool => tool.name))
-    for (const req of ['create_draft', 'list_matters', 'list_clue_frames', 'search_events', 'query_kb', 'manage_memory', 'invoke_subagent', 'harness_spawn', 'send_message', 'define_agent', 'propose_app_manifest', 'propose_source_declaration']) {
+    for (const req of ['create_draft', 'list_matters', 'list_clue_frames', 'search_events', 'query_kb', 'manage_memory', 'invoke_subagent', 'harness_spawn', 'send_message', 'define_agent']) {
       assert.ok(names.has(req), `Chief MCP must expose '${req}'`)
     }
-
-    // Blocker #10: monetary.risk === 'money' forces involvesMoney=true, ask, paper_simulation even if involvesMoney=false!
-    const appProposal = await client.callTool({
-      name: 'propose_app_manifest',
-      arguments: {
-        id: 'stock-watch', name: 'Stock Watch', version: '0.1.0', description: 'Track equities',
-        tabs: [{ id: 'overview', title: 'Overview', entryPath: 'index.html', default: true }],
-        actions: [{
-          id: 'place_order', title: 'Place Order', description: 'Buy shares', kind: 'external_write',
-          defaultAutonomy: 'silent_auto', monetary: { risk: 'money', involvesMoney: false, tradingMode: 'none' },
-        }],
-      },
-    })
-    const parsedApp = JSON.parse((appProposal.content as Array<{ text: string }>)[0]!.text) as {
-      ok: boolean; manifest: { actions: Array<{ defaultAutonomy: string; monetary: { involvesMoney: boolean; risk: string; tradingMode: string } }> }
-    }
-    assert.equal(parsedApp.ok, true)
-    assert.equal(parsedApp.manifest.actions[0]?.defaultAutonomy, 'ask')
-    assert.equal(parsedApp.manifest.actions[0]?.monetary.involvesMoney, true)
-    assert.equal(parsedApp.manifest.actions[0]?.monetary.tradingMode, 'paper_simulation')
-    assert.equal(parsedApp.manifest.actions[0]?.monetary.risk, 'paper_trade')
-
-    // SourceDeclaration + McpSourceMapping strict contract alignment.
-    const srcProposal = await client.callTool({
-      name: 'propose_source_declaration',
-      arguments: {
-        id: 'linear-mcp', platform: 'linear', name: 'Linear', transport: 'mcp_readonly_tool',
-        itemSchema: { idField: 'id', statusField: 'state', refField: 'url', bodyField: 'desc' },
-        risk: { level: 'low', readOnly: true, allowedDomains: ['api.linear.app'], identityMode: 'api_key', note: 'Read issues' },
-        mcpMapping: {
-          serverId: 'linear', endpoint: { kind: 'streamable_http', url: 'https://api.linear.app/mcp' },
-          toolName: 'list_issues', readOnlyToolVerified: true, itemsArrayPath: 'issues',
-          itemMapping: { id: { path: 'id' }, ref: { path: 'url' }, status: { path: 'state', statusMap: { Done: 'resolved' }, defaultStatus: 'new' } },
-        },
-      },
-    })
-    const parsedSrc = JSON.parse((srcProposal.content as Array<{ text: string }>)[0]!.text) as {
-      ok: boolean; declaration: { trusted: boolean; risk: { allowedDomains: string[] }; itemSchema: { bodyField?: string } }; mcpMapping?: { sourceId: string }
-    }
-    assert.equal(parsedSrc.ok, true)
-    assert.equal(parsedSrc.declaration.trusted, false)
-    assert.deepEqual(parsedSrc.declaration.risk.allowedDomains, ['api.linear.app'])
-    assert.equal(parsedSrc.declaration.itemSchema.bodyField, 'desc')
-    assert.equal(parsedSrc.mcpMapping?.sourceId, 'linear-mcp')
 
     store.rawDb.exec('DROP TABLE IF EXISTS matter_timers; DROP TABLE IF EXISTS matter_fts; DROP TABLE IF EXISTS matters;') // pre-099 fallback
     const fallbackMatters = JSON.parse(((await client.callTool({ name: 'list_matters', arguments: {} })).content as Array<{ text: string }>)[0]!.text) as { ok: boolean; source: string }

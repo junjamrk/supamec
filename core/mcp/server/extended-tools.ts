@@ -9,7 +9,7 @@ import {
 import type { ChiefMcpToolSpec, ChiefToolCategory } from '../../contracts/plan-to-nine.ts'
 import { isSensitivityPermitted } from '../../harness/schema.ts'
 import type { SensitivityLevel, SkillLoaderPort } from '../../tools/registry.ts'
-import { createChiefCanvasAndBuilderTools } from './chief-builders.ts'
+import { createChiefCanvasTools } from './chief-canvas.ts'
 
 export function toMcpToolSchema(tool: McpShapeTool): {
   type: 'object'
@@ -197,7 +197,7 @@ export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
     }
   }
   for (const extra of [
-    ...createChiefCanvasAndBuilderTools(base),
+    ...createChiefCanvasTools(base),
     readSkillReference as McpShapeTool,
     runSkillScript as McpShapeTool,
     harnessStatus as McpShapeTool,
@@ -220,8 +220,8 @@ function categoryForChiefTool(name: string): ChiefToolCategory {
   if (name === 'search_events' || name === 'get_thread') return 'archive_search'
   if (name === 'query_kb' || name === 'query_knowledge_base' || name === 'manage_memory' || name === 'write_knowledge_page') return 'memory'
   if (name === 'define_agent' || name === 'delete_agent_spec') return 'author_assistant'
-  if (name === 'propose_app_manifest') return 'author_app'
-  if (name === 'propose_source_declaration') return 'author_source'
+  if (name === 'create_app' || name === 'modify_app') return 'author_app'
+  if (name === 'source_register_mcp') return 'author_source'
   return 'delegate'
 }
 

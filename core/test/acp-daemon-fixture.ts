@@ -1,0 +1,74 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { chiefSpecId } from '../harness/chief-spec.ts'
+import { createSuperAgentDaemon } from '../main.ts'
+import type { BootCoreOptions } from '../bootstrap/main-config.ts'
+
+export type StubStep =
+  | { op: 'tools' } | { op: 'exit' }
+  | { op: 'fail'; message?: string } | { op: 'reply'; text: string }
+  | { op: 'write'; path: string; text?: string }
+  | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string }
+
+export interface StubLogEntry {
+  pid: number; method?: string; tools?: string[]; prompt?: string; session?: string; mcp?: string[]
+  call?: string; result?: Record<string, unknown>; isError?: boolean; write?: string; error?: string | null; failed?: string
+}
+
+export const script = (...steps: StubStep[]) => `@@${JSON.stringify(steps)}@@`
+export const OWNER = 'finish-owner'
+
+/** Boots the shipped Core assembly with the scripted ACP agent as the owner's chief, and drives it over HTTP. */
+export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {}, stateDir?: string) {
+  const root = stateDir ? join(stateDir, '..') : realpathSync(mkdtempSync(join(tmpdir(), 'acp-daemon-')))
+  const state = stateDir ?? join(root, '.mec')
+  const log = join(root, 'stub.log')
+  const workspace = join(root, 'workspace')
+  mkdirSync(workspace, { recursive: true })
+  const daemon = createSuperAgentDaemon({
+    ...options,
+    token: 'finish-token',
+    config: {
+      stateDir: state, owner: OWNER, apiPort: 0,
+      ...options.config,
+      runtime: {
+        watchAgentSpecs: false, watchWorkspace: false, workspaceDir: workspace,
+        acpAgents: [{
+          name: 'stub', command: process.execPath,
+          args: [fileURLToPath(new URL('./acp-stub-agent.mjs', import.meta.url))], env: { STUB_LOG: log },
+        }],
+        ...options.config?.runtime,
+      },
+    },
+  })
+  const url = await daemon.start()
+  let stopped = false
+  const stop = async () => { if (!stopped) { stopped = true; await daemon.stop() } }
+  t.after(async () => { await stop(); rmSync(root, { recursive: true, force: true }) })
+
+  const api = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(url + path, {
+      method, headers: { authorization: 'Bearer finish-token', 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+    const text = await res.text()
+    return { status: res.status, body: (text ? JSON.parse(text) : {}) as Record<string, any> }
+  }
+  const specPath = `/api/harness/specs/${chiefSpecId(OWNER)}`
+  const patchChief = async (patch: Record<string, unknown>) => {
+    const res = await api('PATCH', specPath, patch)
+    if (res.status !== 200) throw new Error(`chief patch ${res.status}: ${JSON.stringify(res.body)}`)
+  }
+  await patchChief({ runtime_id: 'acp:stub', model: '' })
+  return {
+    daemon, root, state, workspace, url, api, stop, patchChief,
+    ask: (question: string, extra: Record<string, unknown> = {}) =>
+      api('POST', '/api/chief/ask', { question, mainConversation: true, requestId: randomUUID(), ...extra }),
+    log: (): StubLogEntry[] => existsSync(log)
+      ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as StubLogEntry) : [],
+  }
+}
