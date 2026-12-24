@@ -280,7 +280,10 @@ export class ProgramDirectory {
     this.failures.delete(id)
     const pending = this.installOnce(id, options)
       .catch(error => {
-        this.failures.set(id, { reason: installFailure(error), at: Date.now() })
+        const reason = installFailure(error)
+        this.failures.set(id, { reason, at: Date.now() })
+        const cause = error instanceof Error && error.cause instanceof Error ? ` (${error.cause.message})` : ''
+        process.stderr.write(`[supamec][programs] Installing ${id} failed: ${reason}: ${error instanceof Error ? error.message : String(error)}${cause}\n`)
         throw error
       })
       .finally(() => { this.installs.delete(id) })
@@ -356,9 +359,8 @@ export class ProgramDirectory {
         continue
       }
       if (this.installs.has(id) || failure && Date.now() - failure.at < BRIDGE_RETRY_MS) continue
-      void this.install(id).catch(error => {
-        process.stderr.write(`[supamec][programs] Could not prepare ${id}: ${installFailure(error)}\n`)
-      })
+      // `install` has logged why and kept the reason for the owner's screen.
+      void this.install(id).catch(() => {})
     }
   }
 

@@ -211,13 +211,14 @@ export async function fetchWithInstallProxy(
     if (!chosenProxy.startsWith('http://') && !chosenProxy.startsWith('https://')) {
       throw new InstallError('install_proxy', `Unsupported proxy scheme for install fetch: ${chosenProxy}`)
     }
-    const undici = await import('undici' as string) as { ProxyAgent?: new (uri: string) => { close(): Promise<void> } }
-    if (!undici.ProxyAgent) {
+    // The dispatcher must come from the same undici as the fetch that uses it: Node's built-in fetch rejects this one.
+    const undici = await import('undici' as string) as { ProxyAgent?: new (uri: string) => { close(): Promise<void> }; fetch?: typeof fetch }
+    if (!undici.ProxyAgent || !undici.fetch) {
       throw new InstallError('install_proxy', 'Configured HTTP/HTTPS proxy could not be applied (undici ProxyAgent unavailable)')
     }
     const dispatcher = new undici.ProxyAgent(chosenProxy)
     try {
-      return await fetchFn(url, { ...init, dispatcher } as RequestInit)
+      return await undici.fetch(url, { ...init, dispatcher } as RequestInit)
     } finally {
       void dispatcher.close().catch(err => {
         process.stderr.write(`[supamec][install] Failed to close ProxyAgent: ${err instanceof Error ? err.message : String(err)}\n`)
