@@ -27,6 +27,7 @@ import type { RoutineRecord, RoutineScheduler } from '../proactivity/routines.ts
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { WebhookDeduplicator } from '../security/webhook.ts'
 import type { SkillLoader } from '../skills/loader.ts'
+import { bindPackWebhooks } from './pack-webhooks.ts'
 import type { SensorBus } from '../connectors/sensor-bus.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
@@ -116,6 +117,8 @@ export function assembleEngineHttpApi(params: {
   } = params
 
   const webhookDeduplicator = new WebhookDeduplicator()
+  const packWebhooks = bindPackWebhooks({ store, owner: ownerForKnowledge, clock: options.clock, packRegistry, openLoops, sensorBus,
+    routineScheduler, triggerRoutineExecution, onError: config?.onError, published: event => refs.api?.publishCustom('webhook.received', event) })
   // The remote listener forwards into this API's own handler, which exists only once the API does.
   let dispatchApi: RemoteDispatch | undefined
   const remoteAccess = new RemoteAccessService({
@@ -222,59 +225,7 @@ export function assembleEngineHttpApi(params: {
     ...(options.mcpToken ? { mcpToken: options.mcpToken } : {}),
     briefingService,
     onTriggerRoutine: (routine, opts) => triggerRoutineExecution(routine, opts),
-    onWebhookEvent: async (packId, payload, headers, bodyHash) => {
-      const whNow = options.clock.now().getTime()
-      const activePack = packRegistry.get(packId)
-      const packOutcome = activePack?.handleWebhookEvent
-        ? await activePack.handleWebhookEvent(payload, {
-            owner: ownerForKnowledge,
-            headers,
-            packKv: store.packKv,
-            loopLedger: openLoops,
-            nowMs: whNow,
-          })
-        : undefined
-      const p = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {}
-      const eventKind = typeof p.kind === 'string' ? p.kind : 'webhook'
-      const rawStream = typeof p.stream === 'string' ? p.stream : `ref:webhook/${packId}/conversation/${packId}`
-      const streamRef = (rawStream.startsWith('ref:') ? rawStream : `ref:webhook/${packId}/conversation/${rawStream}`) as Ref
-      const sender = typeof p.sender === 'string' ? p.sender : packId
-      const text = typeof p.text === 'string' ? p.text : JSON.stringify(p).slice(0, 500)
-      const whChange: Change = {
-        id: `ref:webhook/${packId}/message/${bodyHash}` as Ref,
-        stream: streamRef,
-        kind: 'message.created',
-        author: `ref:webhook/${packId}/person/${sender}` as Ref,
-        isSelf: false,
-        authorKind: 'bot',
-        occurredAt: new Date(whNow).toISOString(),
-        content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] },
-      }
-      let dispatchedCount = 0
-      sensorBus.enqueueInbound(streamRef, whChange, `webhook:${packId}`, async () => {
-        refs.api?.publishCustom('webhook.received', { packId, payload, receivedAt: whNow })
-        const triggered = await routineScheduler.dispatchEvent(
-          ownerForKnowledge,
-          { kind: eventKind, source: packId, stream: rawStream, sender, text, eventId: whChange.id, payload: p },
-          whNow,
-          {
-            onTrigger: async (routine) => {
-              try {
-                const outcome = await triggerRoutineExecution(routine, { nowMs: options.clock.now().getTime() })
-                if (isAutomationOutcome(outcome)) return outcome
-                routineScheduler.recordSuccess(routine.routineId, options.clock.now().getTime())
-              } catch (err) {
-                routineScheduler.recordFailure(routine.routineId, options.clock.now().getTime())
-                config?.onError?.(err)
-              }
-            },
-          },
-        )
-        dispatchedCount = triggered.filter(result => result.executed).length
-      })
-      await sensorBus.flush(streamRef)
-      return { dispatched: dispatchedCount, ...(packOutcome !== undefined ? { pack: packOutcome } : {}) }
-    },
+    onWebhookEvent: (packId, payload, headers, bodyHash) => packWebhooks.receive(packId, payload, headers, bodyHash),
     frontAppTracker: config?.frontAppTracker,
     packRegistry,
     skillLoader,

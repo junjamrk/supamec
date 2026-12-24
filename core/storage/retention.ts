@@ -1,14 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { OutboundEchoRegistry } from '../outbound/echo.ts'
 
-export const DEFAULT_NOISY_ROOM_RING_LIMIT = 200
 export const DEFAULT_AMBIENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
 export const DEFAULT_OBSERVE_DECISIONS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
 
 export interface RetentionPruneOptions {
   nowMs?: number
-  noisyRooms?: readonly string[]
-  ringBufferLimit?: number
   ambientRetentionMs?: number
   observeDecisionsRetentionMs?: number
   vacuum?: boolean
@@ -16,7 +13,6 @@ export interface RetentionPruneOptions {
 }
 
 export interface RetentionPruneReport {
-  noisyRoomEventsPruned: number
   ambientObservationsPruned: number
   observeDecisionsPruned: number
   echoRegistryPruned: number
@@ -85,7 +81,6 @@ export function upsertPresenceCurrent(
 
 /**
  * Executes bounded SQLite retention pruning & maintenance:
- * - 200-msg ring buffer for noisy rooms
  * - 7d `ambient_observations`
  * - 30d `observe_decisions`
  * - `outbound_echo_registry.pruneExpired()`
@@ -97,11 +92,9 @@ export function runRetentionPrune(
   opts: RetentionPruneOptions = {},
 ): RetentionPruneReport {
   const nowMs = opts.nowMs ?? Date.now()
-  const ringLimit = Math.max(1, Math.floor(opts.ringBufferLimit ?? DEFAULT_NOISY_ROOM_RING_LIMIT))
   const ambientCutoff = nowMs - Math.max(1, opts.ambientRetentionMs ?? DEFAULT_AMBIENT_RETENTION_MS)
   const observeCutoff = nowMs - Math.max(1, opts.observeDecisionsRetentionMs ?? DEFAULT_OBSERVE_DECISIONS_RETENTION_MS)
 
-  let noisyRoomEventsPruned = 0
   let ambientObservationsPruned = 0
   let observeDecisionsPruned = 0
   let echoRegistryPruned = 0
@@ -110,50 +103,7 @@ export function runRetentionPrune(
   const nested = db.isTransaction
   db.exec(nested ? 'SAVEPOINT retention_prune' : 'BEGIN IMMEDIATE')
   try {
-    // 1. 200-msg ring buffer for noisy rooms
-    if (hasTable(db, 'events') && opts.noisyRooms && opts.noisyRooms.length > 0) {
-      const hasReceipts = hasTable(db, 'message_receipts')
-      const hasSignalEvents = hasTable(db, 'signal_events')
-      const hasChatWork = hasTable(db, 'chat_work')
-      const hasChatSignals = hasTable(db, 'chat_signals')
-      const hasChatLinks = hasTable(db, 'chat_linked_signals')
-
-      for (const stream of opts.noisyRooms) {
-        const excessRows = db
-          .prepare(
-            `SELECT e.id FROM events e
-             WHERE e.stream = ?
-               AND e.id NOT IN (
-                 SELECT id FROM events WHERE stream = ? ORDER BY occurred_at DESC, id DESC LIMIT ?
-               )`,
-          )
-          .all(stream, stream, ringLimit) as Array<{ id: string }>
-
-        for (const r of excessRows) {
-          const eventId = String(r.id)
-          // Preserve rows with hard FK references in chat_signals/signal_events/chat_linked_signals
-          if (hasSignalEvents && db.prepare('SELECT 1 FROM signal_events WHERE event = ? LIMIT 1').get(eventId)) {
-            continue
-          }
-          if (hasChatSignals && db.prepare('SELECT 1 FROM chat_signals WHERE anchor = ? OR root = ? LIMIT 1').get(eventId, eventId)) {
-            continue
-          }
-          if (hasChatLinks && db.prepare('SELECT 1 FROM chat_linked_signals WHERE bridge = ? OR event = ? LIMIT 1').get(eventId, eventId)) {
-            continue
-          }
-          if (hasChatWork) {
-            db.prepare('DELETE FROM chat_work WHERE event = ?').run(eventId)
-          }
-          if (hasReceipts) {
-            db.prepare('DELETE FROM message_receipts WHERE event = ?').run(eventId)
-          }
-          const del = db.prepare('DELETE FROM events WHERE id = ?').run(eventId)
-          noisyRoomEventsPruned += Number(del.changes ?? 0)
-        }
-      }
-    }
-
-    // 2. 7d ambient_observations
+    // 1. 7d ambient_observations
     if (hasTable(db, 'ambient_observations')) {
       const res = db
         .prepare('DELETE FROM ambient_observations WHERE observed_at < ?')
@@ -161,7 +111,7 @@ export function runRetentionPrune(
       ambientObservationsPruned = Number(res.changes ?? 0)
     }
 
-    // 3. 30d observe_decisions
+    // 2. 30d observe_decisions
     if (hasTable(db, 'observe_decisions')) {
       const res = db
         .prepare('DELETE FROM observe_decisions WHERE recorded_at < ?')
@@ -169,12 +119,12 @@ export function runRetentionPrune(
       observeDecisionsPruned = Number(res.changes ?? 0)
     }
 
-    // 4. outbound_echo_registry.pruneExpired()
+    // 3. outbound_echo_registry.pruneExpired()
     if (hasTable(db, 'outbound_echo_registry')) {
       echoRegistryPruned = new OutboundEchoRegistry(db).pruneExpired(nowMs)
     }
 
-    // 5. presence_current single-row check / consolidation from attention_ledger if empty
+    // 4. presence_current single-row check / consolidation from attention_ledger if empty
     if (hasTable(db, 'presence_current') && hasTable(db, 'attention_ledger')) {
       const owners = db
         .prepare(
@@ -241,7 +191,6 @@ export function runRetentionPrune(
   }
 
   return {
-    noisyRoomEventsPruned,
     ambientObservationsPruned,
     observeDecisionsPruned,
     echoRegistryPruned,

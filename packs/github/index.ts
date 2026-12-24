@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import {
   type CanonicalToolDescriptor,
@@ -17,7 +16,6 @@ import {
   runSandboxedCommand,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
-  WebhookDeduplicator,
 } from '../../core/sdk/index.ts'
 import { createGitForgeChannelWriters, enhanceForgeChannelWriters, type GitForgeTransport } from '../coding/index.ts'
 import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
@@ -381,98 +379,6 @@ export class GitHubCapability implements Capability {
 
   projectObligation(entity: Observation, selfId: string, prev?: Obligation | null): ProjectedObligation | null {
     return projectGitHubObligation(entity, selfId || this.selfId, prev)
-  }
-}
-
-export interface VerifyGitHubWebhookInput {
-  secret: string
-  rawBody: string | Buffer
-  signature256Header?: string | null
-  deliveryId?: string | null
-  eventType?: string | null
-  selfId?: string
-  nowMs?: number
-  deduplicator?: WebhookDeduplicator
-}
-
-export interface VerifiedGitHubWebhookResult {
-  ok: boolean
-  eventType?: string
-  deliveryId?: string
-  duplicate?: boolean
-  observation?: Observation
-  projectedObligation?: ProjectedObligation | null
-  reason?:
-    | 'missing_secret'
-    | 'missing_signature'
-    | 'invalid_signature'
-    | 'duplicate_replay'
-    | 'invalid_payload'
-}
-
-export function verifyGitHubWebhook(input: VerifyGitHubWebhookInput): VerifiedGitHubWebhookResult {
-  if (!input.secret) {
-    return { ok: false, reason: 'missing_secret' }
-  }
-  const sig = input.signature256Header?.trim()
-  if (!sig) {
-    return { ok: false, reason: 'missing_signature' }
-  }
-  const match = /^sha256=([a-f0-9]{64})$/iu.exec(sig)
-  if (!match) {
-    return { ok: false, reason: 'invalid_signature' }
-  }
-  const actualBuf = Buffer.from(match[1]!.toLowerCase(), 'hex')
-  const expectedHex = createHmac('sha256', input.secret).update(input.rawBody).digest('hex')
-  const expectedBuf = Buffer.from(expectedHex, 'hex')
-  if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-    return { ok: false, reason: 'invalid_signature' }
-  }
-
-  const nowMs = input.nowMs ?? Date.now()
-  const deliveryId = input.deliveryId?.trim() || undefined
-  if (input.deduplicator && deliveryId) {
-    if (!input.deduplicator.checkAndRecord(`gh:${deliveryId}`, nowMs)) {
-      return { ok: false, deliveryId, duplicate: true, reason: 'duplicate_replay' }
-    }
-  }
-
-  let payload: Record<string, unknown>
-  try {
-    const str = typeof input.rawBody === 'string' ? input.rawBody : input.rawBody.toString('utf8')
-    const parsed = JSON.parse(str) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, reason: 'invalid_payload' }
-    }
-    payload = parsed as Record<string, unknown>
-  } catch {
-    return { ok: false, reason: 'invalid_payload' }
-  }
-
-  const eventType = input.eventType?.trim() || 'unknown'
-  const repoObj = payload.repository as { full_name?: string } | undefined
-  const repo = typeof repoObj?.full_name === 'string' ? repoObj.full_name : undefined
-  const prObj = payload.pull_request as Record<string, unknown> | undefined
-  const issueObj = payload.issue as Record<string, unknown> | undefined
-  const observedAt = new Date(nowMs).toISOString()
-
-  let observation: Observation | undefined
-  if (repo && prObj && typeof prObj.number === 'number') {
-    observation = itemToObservation(normalizeRawGitHubItem('pull_request', repo, prObj, observedAt), observedAt)
-  } else if (repo && issueObj && typeof issueObj.number === 'number') {
-    observation = itemToObservation(normalizeRawGitHubItem('issue', repo, issueObj, observedAt), observedAt)
-  }
-
-  const projectedObligation = observation && input.selfId
-    ? projectGitHubObligation(observation, input.selfId)
-    : undefined
-
-  return {
-    ok: true,
-    eventType,
-    ...(deliveryId ? { deliveryId } : {}),
-    duplicate: false,
-    ...(observation ? { observation, projectedObligation } : {}),
   }
 }
 

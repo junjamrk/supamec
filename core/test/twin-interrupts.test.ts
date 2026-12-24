@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { it } from 'node:test'
 import type { Change, Ref } from '../domain.ts'
-import { notifyReadOnlyRequest } from '../bootstrap/session-alerts.ts'
+import { notifyReadOnlyRequest } from '../bootstrap/alert-outbox.ts'
+import { VirtualClock } from '../clock.ts'
+import { InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { AgentJudge } from '../reading/agent-judge.ts'
 import { decodeChat } from '../reading/codecs.ts'
 import type { DecisionRequest } from '../reading/decision.ts'
@@ -42,13 +44,15 @@ function chat(t: { after(fn: () => void): void }, urgency: 'high' | 'normal') {
     timeZone: 'UTC', nowMs: () => now, nextBriefingAt: (who, at) => nextBriefingAt(scheduler, who, at),
   })
   attentionEngine.recordPresenceSnapshot(owner, { frontApp: 'Finder', canNotify: true, canNotifyAt: now, updatedAt: now, idleSeconds: 1 }, now)
+  const clock = new VirtualClock(now)
+  const runtime = store.context.services.inboxSourceRuntime = new InboxSourceRuntime({ db: store.rawDb, owner, clock })
   const alerts: Array<{ kind: string }> = []
   const alert = () => notifyReadOnlyRequest({
-    store, ownerForKnowledge: owner, attentionEngine,
+    store, clock, ownerForKnowledge: owner, attentionEngine,
     config: { owner, onProactiveDecision() {}, proactivity: { alertDelivery: 'native', timeZone: 'UTC' } } as never,
-    refs: { sourceService: sources, api: { sessionAlert: (_: string, a: { kind: string }) => { alerts.push(a) } } } as never,
+    refs: { sourceService: sources, api: { sessionAlert: (_: string, a: { kind: string }) => { alerts.push(a); return 1 }, alertsListening: () => true } } as never,
   }, id, row.id, now)
-  return { store, id, seed, alerts, alert, attentionEngine, scheduler }
+  return { store, id, seed, alerts, alert, attentionEngine, scheduler, runtime }
 }
 
 it('interrupts once when an ordinary contact is blocked on the owner, and leaves the rest for the briefing', async t => {
@@ -60,6 +64,15 @@ it('interrupts once when an ordinary contact is blocked on the owner, and leaves
   const calm = chat(t, 'normal')
   await calm.alert()
   assert.deepEqual(calm.alerts, [])
+})
+
+it('is not stopped by the outbox’s own daily cap', async t => {
+  const lab = chat(t, 'high')
+  lab.runtime.outbox.updatePolicy({ maxInterruptsPerDay: 1 })
+  lab.runtime.outbox.enqueue({ owner, recipientKey: 'elsewhere', kind: 'alert', payload: {} })
+  await lab.runtime.outbox.drainReady(owner, async () => ({ ok: true }))
+  await lab.alert()
+  assert.deepEqual(lab.alerts.map(a => a.kind), ['waiting'])
 })
 
 it('asks the agent when the facts leave it open, and interrupts only on a quoted yes', async t => {

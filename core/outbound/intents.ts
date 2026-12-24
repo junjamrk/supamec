@@ -1,3 +1,4 @@
+import { consumeFollowUpTimer } from '../reading/follow-up.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { pendingSessionSend, recordVisibilityPulse, undoStatusOf } from './undo.ts'
@@ -480,8 +481,7 @@ export class OutboundStore {
   }
 
   private fireFollowUpTimer(owner: string, timerId: string | undefined, at: number): void {
-    if (!timerId || !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_timers'").get()) return
-    this.db.prepare("UPDATE matter_timers SET status='fired', updated_at_ms=? WHERE owner=? AND timer_id=? AND status='scheduled' AND due_at_ms<=?").run(at, owner, timerId, at)
+    if (timerId && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timers'").get()) consumeFollowUpTimer(this.db, owner, timerId, at)
   }
 
   revertToDraft(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {

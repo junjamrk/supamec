@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto'
 import type {
   AutonomyLevel,
   InitialHistoryScanBudget,
-  MatterLedgerPort,
+  MatterRecord,
   NormalizedSourceItem,
 } from '../contracts/plan-to-nine.ts'
+import type { UnifiedMatterLedger } from '../personal/matters.ts'
+import { isTerminalMatterStatus } from '../personal/matters-types.ts'
 import type { TimerService } from '../proactivity/scheduler/timers.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
-import type { DeclarativeSourceRegistry, HistoryConsentStatus } from './declarative-source.ts'
+import type { DeclarativeSourceRegistry, HistoryConsentStatus, PersistedSourceItem } from './declarative-source.ts'
+import { ownerActionFor } from './declarative-source-schema.ts'
 import type { UnifiedInbox } from './unified-inbox.ts'
 
 export interface MatterTransitionOutcome {
@@ -27,15 +30,16 @@ export interface SourceItemMatterBridgeOptions {
   readonly registry: DeclarativeSourceRegistry
   readonly inbox?: UnifiedInbox
   readonly timers?: TimerService
-  /** Preferred unified Track C matter ledger when available. */
-  readonly matterLedger?: MatterLedgerPort
-  /** Immediate fallback to existing open_loops ledger until Track C ledger is wired. */
+  readonly matterLedger: UnifiedMatterLedger
+  /** Existing obligation cards. An item that already has one does not get a second to-do. */
   readonly loopLedger?: UnifiedLoopLedger
   readonly nowMs?: () => number
 }
 
 export interface IngestItemsOptions {
   readonly nowMs?: number
+  /** The arrival is already in the inbox. Only the item and its matter are updated here. */
+  readonly inboxId?: string
   readonly cursorUpdate?: {
     readonly streamKey?: string
     readonly cursor: string | null
@@ -68,6 +72,17 @@ export function effectiveAutonomyForSource(requested: AutonomyLevel, trusted: bo
   return requested
 }
 
+/** `new` makes a matter the owner's to-do, so an item earns it only by asking for the owner or by reopening. */
+function itemStatusForMatter(item: NormalizedSourceItem, action: 'opens' | 'closes' | null, reopened: boolean): NormalizedSourceItem['status'] {
+  if (item.status === 'resolved' || action === 'closes') return 'resolved'
+  return action === 'opens' || reopened ? 'new' : 'progressed'
+}
+
+/** The same object under another name, for example the entity key GitHub's own obligation cards use. */
+function itemEntityKey(item: NormalizedSourceItem): string | undefined {
+  return typeof item.attributes.entityKey === 'string' ? item.attributes.entityKey : undefined
+}
+
 /**
  * F5 Item Status -> Matter Lifecycle Bridge + F6 Untrusted Source Downgrade Enforcement.
  * Wraps inbox enqueue + stale/dedupe guards + matter lifecycle transitions + timer cancellation +
@@ -77,7 +92,7 @@ export class SourceItemMatterBridge {
   private readonly registry: DeclarativeSourceRegistry
   private readonly inbox?: UnifiedInbox
   private readonly timers?: TimerService
-  private readonly matterLedger?: MatterLedgerPort
+  private readonly matterLedger: UnifiedMatterLedger
   private readonly loopLedger?: UnifiedLoopLedger
   private readonly nowMs: () => number
 
@@ -88,6 +103,23 @@ export class SourceItemMatterBridge {
     this.matterLedger = options.matterLedger
     this.loopLedger = options.loopLedger
     this.nowMs = options.nowMs ?? (() => Date.now())
+  }
+
+  /** The matter this item already belongs to. Only the item's own identity counts, never the things it mentions. */
+  private matterForItem(owner: string, builtin: boolean, item: NormalizedSourceItem, stored: PersistedSourceItem | null): MatterRecord | null {
+    if (stored?.matterId) return this.matterLedger.getMatter(owner, stored.matterId)
+    const entityKey = builtin ? itemEntityKey(item) : undefined
+    for (const key of [String(item.ref), `${item.sourceId}:${item.id}`, ...(entityKey ? [entityKey] : [])]) {
+      const found = this.matterLedger.findUniqueActiveByEntityRef(owner, key)
+      if (found) return found
+    }
+    return null
+  }
+
+  private hasObligationCard(owner: string, item: NormalizedSourceItem): boolean {
+    const entityKey = itemEntityKey(item)
+    return Boolean(entityKey && this.loopLedger?.obligationRecords()
+      .some(loop => loop.owner === owner && loop.entityKey === entityKey && !['done', 'ignored'].includes(loop.state)))
   }
 
   ingestItems(
@@ -150,6 +182,7 @@ export class SourceItemMatterBridge {
 
         // B1/F5 (#11): Canonical content hash + transition_seq on durable source_items suppresses
         // consecutive duplicates (even after inbox retention pruning!) while permitting new -> resolved -> new reversals!
+        const action = ownerActionFor(source.declaration, item)
         const contentHash = createHash('sha256')
           .update(JSON.stringify([
             item.status,
@@ -158,6 +191,7 @@ export class SourceItemMatterBridge {
             item.ref,
             item.counterpartRef ?? '',
             isUndated ? null : item.occurredAtMs,
+            ...(action ? [action] : []),
           ]))
           .digest('hex')
           .slice(0, 24)
@@ -178,7 +212,7 @@ export class SourceItemMatterBridge {
         const nextSeq = (existingItem?.transitionSeq ?? 0) + 1
         const transitionRevision = `t${nextSeq}:${item.status}:${contentHash.slice(0, 12)}`
 
-        const inboxResult = this.inbox?.enqueueNormalizedItem({
+        const inboxResult = opts.inboxId ? undefined : this.inbox?.enqueueNormalizedItem({
           owner,
           item,
           trusted: source.trusted,
@@ -208,59 +242,26 @@ export class SourceItemMatterBridge {
         let effect: MatterTransitionOutcome['effect'] = 'noop'
         let cancelledTimerIds: readonly string[] = []
 
-        if (this.matterLedger) {
+        const matter = this.matterForItem(owner, source.declaration.origin === 'builtin', item, existingItem)
+        const reopened = matter?.resolutionReason === 'source_resolved' && item.status === 'new'
+        const active = matter && !isTerminalMatterStatus(matter.status)
+        if (active || reopened || (action === 'opens' && item.status !== 'resolved' && !this.hasObligationCard(owner, item))) {
           const applied = this.matterLedger.applySourceItem({
             owner,
             sourceId,
             trustedSource: source.trusted,
             sessionId: item.sessionKey ?? sourceId,
-            item,
-            inboxId: inboxResult?.entry.inboxId,
+            item: { ...item, status: itemStatusForMatter(item, action, Boolean(reopened)) },
+            ...(matter ? { matchedMatterId: matter.matterId } : {}),
+            inboxId: opts.inboxId ?? inboxResult?.entry.inboxId,
             nowMs: now,
           })
           matterId = applied.matter.matterId
           effect = applied.effect
           cancelledTimerIds = applied.cancelledTimerIds
-          if (item.status === 'resolved' && this.timers) {
+          if (isTerminalMatterStatus(applied.matter.status) && this.timers) {
             const extra = this.timers.cancelByMatter(owner, matterId, now)
             cancelledTimerIds = [...new Set([...cancelledTimerIds, ...extra])]
-          }
-        } else if (this.loopLedger) {
-          const sourceRef = `${sourceId}:${item.id}`
-          const dedupeKey = `declared:${sourceId}:${item.id}`
-          const existing = this.loopLedger.getUnifiedByDedupeKey(dedupeKey)
-          if (item.status === 'resolved') {
-            if (existing && existing.owner === owner && existing.state !== 'done') {
-              this.loopLedger.resolveLoop(owner, existing.loopId, 'source_resolved')
-              matterId = existing.loopId
-              effect = 'resolved'
-              if (this.timers) {
-                cancelledTimerIds = this.timers.cancelByMatter(owner, existing.loopId, now)
-              }
-            } else {
-              matterId = existing?.loopId ?? null
-              effect = 'noop'
-            }
-          } else {
-            const upserted = this.loopLedger.upsertLoop({
-              owner,
-              kind: 'follow_up',
-              title: item.title,
-              summary: item.body ?? item.title,
-              sourceRef,
-              counterparty: item.counterpartRef,
-              metadata: {
-                sourceId,
-                itemId: item.id,
-                itemStatus: item.status,
-                trustedSource: source.trusted,
-                touchedByUntrustedSource: !source.trusted,
-                dedupeKey,
-                entityKeys: [item.ref],
-              },
-            })
-            matterId = upserted.loopId
-            effect = existing ? 'updated' : 'opened'
           }
         }
 

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { it, type TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
-import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
+import { timerDue } from '../bootstrap/timer-due.ts'
+import { InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
+import { laneKey } from '../derive/chat-lanes.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
 import type { ChatScope } from '../derive/chat-intake.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
@@ -64,7 +67,7 @@ async function unanswered(t: TestContext, last: string, agent: { waiting: boolea
   worker.start()
   worker.registered('feishu-cli', me, dm, version)
   store.context.services.readingLane = (who, s, v) => worker.readingLane(who, s, v)
-  return { clock, worker, asked, drafts }
+  return { store, clock, worker, asked, drafts }
 }
 
 it('chases the owner’s own question once it has gone unanswered, and only once', async t => {
@@ -84,4 +87,25 @@ it('does not chase a message that asked for nothing, and does not keep asking th
   await lab.worker.followUp(owner)
   await lab.worker.followUp(owner)
   assert.deepEqual([lab.drafts.length, lab.asked.length], [0, 1])
+})
+
+it('is started by the clock alone: nobody answered, so a timer goes off and the question is asked', async t => {
+  const lab = await unanswered(t, '报价麻烦发我一份', { waiting: true })
+  const runtime = lab.store.context.services.inboxSourceRuntime = new InboxSourceRuntime({ db: lab.store.rawDb, owner, clock: lab.clock })
+  t.after(() => runtime.stop())
+  runtime.configure({ onTimerDue: timerDue({ store: lab.store, clock: lab.clock, ownerForKnowledge: owner, config: undefined, refs: { chats: lab.worker } } as never, runtime, () => {}) })
+  const tick = async () => {
+    await runtime.tick(lab.clock.now().getTime())
+    for (let i = 0; i < 20; i++) await new Promise<void>(resolve => setImmediate(resolve))
+  }
+  await tick()
+  await lab.clock.advanceBy(47 * hour)
+  await tick()
+  assert.equal(lab.drafts.length, 0, 'too early')
+  await lab.clock.advanceBy(2 * hour)
+  await tick()
+  assert.deepEqual(lab.drafts.map(d => d.followUp?.kind), ['reminder'])
+  await lab.clock.advanceBy(72 * hour)
+  await tick()
+  assert.equal(lab.drafts.length, 1)
 })

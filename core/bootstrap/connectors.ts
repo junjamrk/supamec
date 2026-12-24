@@ -19,7 +19,7 @@ import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { type RoutineScheduler } from '../proactivity/routines.ts'
-import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
+import { bindInboxArrivals } from './inbox-arrivals.ts'
 import { SensorBus } from '../connectors/sensor-bus.ts'
 import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-runner.ts'
 import { extractConnectorMeta } from '../connectors/source-runner-helpers.ts'
@@ -609,21 +609,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
     options, config, ownerForKnowledge, runtimeConnectors, store, publish,
     cards, chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
   } = params
-  const inboxRuntime = resolveInboxSourceRuntime(
-    store.context.services as unknown as Record<string, unknown>,
-    () => new InboxSourceRuntime({
-      db: store.rawDb,
-      owner: ownerForKnowledge,
-      vault: options.security?.vault,
-      loopLedger: store.openLoops,
-      nowMs: () => options.clock.now().getTime(),
-      onError: err => config?.onError?.(err),
-    }),
-    {
-      ...(options.security?.vault ? { vault: options.security.vault } : {}),
-      onError: err => config?.onError?.(err),
-    },
-  )
+  const inboxRuntime = bindInboxArrivals({ options, config, owner: ownerForKnowledge, store, runtimeConnectors, chats })
   const unifiedInbox = inboxRuntime.inbox
 
   // The archive receipt and queue entry share SourceRunner's input/cursor transaction.
@@ -690,7 +676,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
       (source, member, row, at, version, live) => {
         // Persist watch receipts and chat work before advancing this account's cursor.
         if (!connector.projectPerception) cards?.ingest(source, member, row, at)
-        chats?.ingest(source, member, row, at, version, live)
+        chats?.received(source, member, row, at, version)
         store.archive.queueProjection(source, member, version, row, at, live)
         scheduleProjection(source, member, version, row, live, deferLive)
       },

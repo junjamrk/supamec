@@ -538,10 +538,10 @@ export class CalendarReadConnector implements UserSessionConnector {
       state: ev.status === 'cancelled' || ev.lifecycleStatus === 'resolved'
         ? 'closed'
         : ev.lifecycleStatus === 'progressed' ? 'updated' : 'open',
-      audienceScope: this.localOnly ? 'local_private' : 'system:calendar',
+      audienceScope: 'system:calendar',
       authorId: change.author,
       explicitRefs: [`uid:${ev.uid}`],
-      sensitivity: this.localOnly ? 'l4' : 'normal',
+      sensitivity: 'normal',
       attributes: {
         uid: ev.uid,
         startIso: ev.startIso,

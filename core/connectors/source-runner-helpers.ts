@@ -15,6 +15,7 @@ import type { ApiEvent } from '../api/schemas.ts'
 import type { EventMailboxStore } from '../storage/event-mailbox.ts'
 import type { SensorBus } from './sensor-bus.ts'
 import type { Store } from '../storage/store.ts'
+import { ownerActionFor } from './declarative-source-schema.ts'
 import { DeclarativeSourceRegistry, normalizeItemStatus, type RegisteredDeclaredSource } from './declarative-source.ts'
 import type { InboxSourceRuntime } from './inbox-runtime.ts'
 import { SourceItemMatterBridge } from './matter-bridge.ts'
@@ -581,12 +582,14 @@ export function enqueueRunnerChangeToInbox(params: {
   readonly connector: UserSessionConnector
   readonly canonicalRow: Change
   readonly ownerRef: Ref
+  readonly version: string
   readonly trusted?: boolean
   readonly localOnly?: boolean
   readonly live: boolean
   readonly receivedAtMs: number
 }): void {
-  const { db, inbox, inboxRuntime, owner, sourceId, connector, canonicalRow, ownerRef, trusted, localOnly, live, receivedAtMs } = params
+  const { db, inbox, inboxRuntime, owner, sourceId, connector, canonicalRow, ownerRef, version, trusted, localOnly, live, receivedAtMs } = params
+  const receipt = { connector: sourceId, member: ownerRef, version, stream: canonicalRow.stream, event: canonicalRow.id, live }
   const projected = canonicalRow.kind === 'source.observed' ? connector.projectPerception?.(canonicalRow) : undefined
   const projectedLocalOnly = projected?.kind === 'artifact'
     && (projected.sensitivity === 'l4' || projected.audienceScope === 'local_private')
@@ -600,23 +603,23 @@ export function enqueueRunnerChangeToInbox(params: {
   if (canonicalRow.kind === 'source.observed') {
     const canonicalSourceId = policy.sourceId
     const item = observedChangeToNormalizedItem(canonicalSourceId, connector, canonicalRow, receivedAtMs)
-    if (db && Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_items'").get())) {
-      ensureBuiltinConnectorDeclaration({
-        db, owner, runnerName: sourceId, connector, registry: inboxRuntime?.registry,
-        trusted: policy.trusted, localOnly: policy.localOnly, nowMs: receivedAtMs,
-      })
+    const declared = db && ensureBuiltinConnectorDeclaration({
+      db, owner, runnerName: sourceId, connector, registry: inboxRuntime?.registry,
+      trusted: policy.trusted, localOnly: policy.localOnly, nowMs: receivedAtMs,
+    })
+    const asksOwner = Boolean(declared && ownerActionFor(declared.declaration, item) === 'opens')
+    const { entry } = inbox.enqueueNormalizedItem({
+      owner, item, trusted: policy.trusted, localOnly: policy.localOnly, receivedAtMs, revision: String(canonicalRow.rev ?? ''),
+      receipt: { ...receipt, ...(asksOwner ? { asksOwner } : {}) },
+    })
+    if (db && declared) {
       const bridge = inboxRuntime?.bridge ?? new SourceItemMatterBridge({
         registry: new DeclarativeSourceRegistry(db, { nowMs: () => receivedAtMs }),
-        inbox,
         timers: new TimerService(db, { nowMs: () => receivedAtMs }),
         matterLedger: new UnifiedMatterLedger(db, { nowMs: () => receivedAtMs }),
         nowMs: () => receivedAtMs,
       })
-      bridge.ingestItems(owner, canonicalSourceId, [item], { nowMs: receivedAtMs })
-    } else {
-      inbox.enqueueNormalizedItem({
-        owner, item, trusted: policy.trusted, localOnly: policy.localOnly, receivedAtMs,
-      })
+      bridge.ingestItems(owner, canonicalSourceId, [item], { nowMs: receivedAtMs, inboxId: entry.inboxId })
     }
   } else {
     inbox.enqueueChatChange({
@@ -628,9 +631,9 @@ export function enqueueRunnerChangeToInbox(params: {
       localOnly: policy.localOnly,
       live,
       receivedAtMs,
+      receipt,
     })
   }
-  inboxRuntime?.notifyEnqueued()
 }
 
 export function duplicateOfficialIdsForBatch(

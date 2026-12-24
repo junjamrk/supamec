@@ -1,3 +1,7 @@
+import { ownerActionSchema } from '../../connectors/declarative-source-schema.ts'
+import { DeclarativeSourceRegistry } from '../../connectors/declarative-source.ts'
+import { proposalReply } from '../../connectors/mcp-source.ts'
+import { proposeSource } from '../../connectors/source-proposals.ts'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ChiefToolContext, McpShapeTool } from '../../chief/tools.ts'
@@ -231,6 +235,7 @@ const proposeSourceDeclarationSchema = z.object({
     sessionKeyField: z.string().trim().min(1).optional(),
     counterpartField: z.string().trim().min(1).optional(),
     crossRefsField: z.string().trim().min(1).optional(),
+    ownerAction: ownerActionSchema.optional(),
   }).strict().default({ idField: 'id', statusField: 'status', refField: 'ref' }),
   risk: z.object({
     level: z.enum(['low', 'medium', 'high']).default('medium'),
@@ -521,7 +526,7 @@ export function createChiefCanvasAndBuilderTools(baseTools: readonly McpShapeToo
 
   const proposeSourceDeclaration: McpShapeTool<z.infer<typeof proposeSourceDeclarationSchema>> = {
     name: 'propose_source_declaration',
-    description: 'Validate and propose a declarative SourceDeclaration (including read-only MCP Server as Source mapping) with default trusted=false and secret fields kept in SecretVault.',
+    description: 'Propose a source: a read-only MCP server, an HTTP or RSS feed (http_poll, config url), a local JSON file (local_file, config filePath), signed webhooks (webhook, secret webhookSecret) or a schedule (cron_synthetic, config scheduleExpr). It connects to nothing. The owner approves it once in Settings > Sources and types any secret there. Set itemSchema.ownerAction when a field says the owner must act.',
     inputSchema: proposeSourceDeclarationSchema,
     readOnly: true,
     replay: 'safe',
@@ -596,12 +601,10 @@ export function createChiefCanvasAndBuilderTools(baseTools: readonly McpShapeToo
             }
           })()
         : undefined
-      return {
-        ok: true,
-        status: 'proposed_pending_sample_verification',
-        requiresSampleVerification: input.transport === 'mcp_readonly_tool',
-        declaration,
-        ...(mcpMapping ? { mcpMapping } : {}),
+      try {
+        return proposalReply(proposeSource(new DeclarativeSourceRegistry(ctx.store.rawDb), ctx.owner, declaration, mcpMapping))
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
     },
   }

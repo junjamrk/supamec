@@ -6,8 +6,7 @@ import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './review
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
 import { analyzeDraftEditDiff, isPublicSafeStyleRule, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
 import { classifyDraftEditAttribution, recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
-import { MemoryAttributionLedger, type MemoryAttributionSourceKind } from '../knowledge/memory/attribution.ts'
-import type { BrainKind } from '../knowledge/trust.ts'
+import { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
@@ -53,6 +52,8 @@ import {
   type SnapshotProvider,
   type UnknownResolutionAction,
 } from './gate-types.ts'
+import { collectCitedSources, hasMemoryAttributionsTable } from './cited-sources.ts'
+import { logOutcome } from './outcome-log.ts'
 import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText, OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
@@ -86,57 +87,6 @@ export {
 
 export type CreateDraftWithRulesInput = CreateDraftInput & { appliedRules?: readonly AppliedRuleSnapshot[] }
 const MAX_DRAFT_EDIT_INTAKE_LOG = 200
-
-function hasMemoryAttributionsTable(db: DatabaseSync): boolean {
-  try {
-    return Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_attributions'").get(),
-    )
-  } catch {
-    return false
-  }
-}
-
-function collectCitedSources(
-  intent: OutboundIntentRecord,
-): Array<{ brain?: BrainKind; sourceKind: MemoryAttributionSourceKind; sourceId: string }> {
-  const out: Array<{ brain?: BrainKind; sourceKind: MemoryAttributionSourceKind; sourceId: string }> = []
-  const seen = new Set<string>()
-  const pushSource = (sourceKind: MemoryAttributionSourceKind, sourceId: string, brain?: BrainKind) => {
-    const clean = sourceId.trim()
-    if (!clean) return
-    const k = `${sourceKind}\0${clean}`
-    if (seen.has(k)) return
-    seen.add(k)
-    out.push({ sourceKind, sourceId: clean, ...(brain ? { brain } : {}) })
-  }
-  if (intent.claimRevisions) {
-    const ids = Array.isArray(intent.claimRevisions)
-      ? intent.claimRevisions.map(s => String(s).split('@')[0] ?? '')
-      : Object.keys(intent.claimRevisions)
-    for (const id of ids) pushSource('claim', id)
-  }
-  if (intent.kbPageShas) {
-    const entries = Array.isArray(intent.kbPageShas)
-      ? intent.kbPageShas
-      : Object.keys(intent.kbPageShas)
-    for (const entry of entries) {
-      const m = /^(work|private):([^:\s]+)/u.exec(String(entry))
-      if (m) pushSource('page', `${m[1]}:${m[2]}`, m[1] as BrainKind)
-      else pushSource('page', String(entry))
-    }
-  }
-  for (const rev of intent.knowledgeRevisions) {
-    const clean = rev.trim()
-    const pageMatch = /^(work|private):([^\s@]+?)(?:@.*)?$/u.exec(clean)
-    if (pageMatch) {
-      pushSource('page', `${pageMatch[1]}:${pageMatch[2]}`, pageMatch[1] as BrainKind)
-    } else if (clean.startsWith('clm_')) {
-      pushSource('claim', clean.split('@')[0] ?? clean)
-    }
-  }
-  return out
-}
 
 export class OutboundGate {
   private readonly ctx: GateContext
@@ -451,7 +401,12 @@ export class OutboundGate {
     if (active) return active
     const alreadyConfirmed = this.ctx.store.getIntent(owner, key)?.state === 'confirmed'
     const task = runApproveAndSubmitFlow(this.ctx, owner, key, approval)
-      .then(outcome => (!alreadyConfirmed ? this.recordApprovedFormat(outcome, approval.edited === true) : outcome))
+      .then(outcome => {
+        if (alreadyConfirmed) return outcome
+        // An edited draft was already logged as edited.
+        if (outcome.state === 'confirmed' && outcome.draftRevision === 1 && !approval.edited) logOutcome(this.ctx.store.rawDb, 'adoption', outcome, this.ctx.nowMs())
+        return this.recordApprovedFormat(outcome, approval.edited === true)
+      })
       .finally(() => { this.inFlight.delete(flightKey) })
     this.inFlight.set(flightKey, task)
     return task
@@ -535,6 +490,7 @@ export class OutboundGate {
       } catch {
         // Intake callback failures must never block draft editing
       }
+      logOutcome(this.ctx.store.rawDb, 'edit', updated, at)
     }
     return updated
   }
@@ -552,6 +508,7 @@ export class OutboundGate {
     const at = this.ctx.nowMs()
     const previous = this.ctx.store.getIntent(owner, key)
     const denied = this.ctx.store.markRejectedExplicit(owner, key, at, reason)
+    logOutcome(this.ctx.store.rawDb, previous?.autonomy === 'auto_undo' ? 'undo' : 'rejection', denied, at)
     // E4: Cancelling any `auto_undo` send immediately and automatically demotes that session by 1 level
     // based on its actual current `session_state.level` (never hardcoding `'auto_undo'`).
     if (previous?.autonomy === 'auto_undo' && previous.project.startsWith('session/')) {

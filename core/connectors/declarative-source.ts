@@ -64,6 +64,8 @@ export interface RegisteredDeclaredSource {
   readonly trusted: boolean
   readonly localOnly: boolean
   readonly enabled: boolean
+  /** Suggested by the agent and waiting for the owner. It has never connected to anything. */
+  readonly proposed: boolean
   readonly historyConsentStatus: HistoryConsentStatus
   readonly historyBudget: InitialHistoryScanBudget | null
   readonly historyRemainingItems: number | null
@@ -88,6 +90,7 @@ function rowToRegistered(row: Record<string, unknown>): RegisteredDeclaredSource
     trusted,
     localOnly,
     enabled: Number(row.enabled) === 1,
+    proposed: Number(row.proposed) === 1,
     historyConsentStatus: String(row.history_consent_status ?? 'pending') as HistoryConsentStatus,
     historyBudget: typeof row.history_budget_json === 'string' ? JSON.parse(row.history_budget_json) as InitialHistoryScanBudget : null,
     historyRemainingItems: row.history_remaining_items == null ? null : Number(row.history_remaining_items),
@@ -207,6 +210,7 @@ export class DeclarativeSourceRegistry {
             trusted = excluded.trusted,
             local_only = excluded.local_only,
             enabled = excluded.enabled,
+            proposed = CASE WHEN excluded.enabled = 1 THEN 0 ELSE declared_sources.proposed END,
             history_consent_status = CASE
               WHEN declared_sources.origin <> excluded.origin OR declared_sources.transport <> excluded.transport
                 THEN 'pending'
@@ -250,11 +254,19 @@ export class DeclarativeSourceRegistry {
   ensureBuiltinRegistered(
     owner: string,
     declaration: SourceDeclaration,
-    opts: { trusted?: boolean; localOnly?: boolean; nowMs?: number } = {},
+    opts: { trusted?: boolean; localOnly?: boolean; enabled?: boolean; nowMs?: number } = {},
   ): RegisteredDeclaredSource {
     const existing = this.get(owner, declaration.id)
-    if (existing) return existing
     const now = opts.nowMs ?? this.nowMs()
+    if (existing) {
+      // The shipped declaration can change between versions. The owner's own choices (trust, local-only, consent) stay.
+      const shipped = JSON.stringify({ ...declaration, origin: 'builtin', trusted: existing.trusted, localOnly: existing.localOnly })
+      if (shipped === JSON.stringify(existing.declaration)) return existing
+      this.db.prepare(`UPDATE declared_sources SET declaration_json = ?,
+        history_budget_json = COALESCE(history_budget_json, ?), updated_at_ms = ? WHERE owner = ? AND source_id = ?`)
+        .run(shipped, declaration.initialHistoryBudget ? JSON.stringify(declaration.initialHistoryBudget) : null, now, owner, declaration.id)
+      return this.get(owner, declaration.id)!
+    }
     const trusted = opts.trusted ?? declaration.trusted
     const localOnly = opts.localOnly ?? declaration.localOnly
     return withStoreSavepoint(this.db, () => {
@@ -263,13 +275,14 @@ export class DeclarativeSourceRegistry {
           owner, source_id, origin, transport, declaration_json, mcp_mapping_json,
           config_json, trusted, local_only, enabled, history_consent_status,
           history_budget_json, sample_verification_json, schedule_updated_at_ms, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, 'builtin', 'builtin_connector', ?, NULL, '{}', ?, ?, 1, 'pending', ?, NULL, ?, ?, ?)
+        ) VALUES (?, ?, 'builtin', 'builtin_connector', ?, NULL, '{}', ?, ?, ?, 'pending', ?, NULL, ?, ?, ?)
       `).run(
         owner,
         declaration.id,
         JSON.stringify({ ...declaration, origin: 'builtin', trusted, localOnly }),
         trusted ? 1 : 0,
         localOnly ? 1 : 0,
+        opts.enabled === false ? 0 : 1,
         declaration.initialHistoryBudget ? JSON.stringify(declaration.initialHistoryBudget) : null,
         now,
         now,
@@ -277,6 +290,37 @@ export class DeclarativeSourceRegistry {
       )
       return this.get(owner, declaration.id)!
     })
+  }
+
+  propose(owner: string, declaration: SourceDeclaration, mapping: McpSourceMapping | undefined, nowMs = this.nowMs()): RegisteredDeclaredSource {
+    const validated = validateSourceDeclaration(declaration)
+    const existing = this.get(owner, validated.id)
+    if (existing && !existing.proposed) throw new Error(`Invalid proposal: '${validated.id}' is already set up`)
+    this.db.prepare(`
+      INSERT INTO declared_sources (
+        owner, source_id, origin, transport, declaration_json, mcp_mapping_json, trusted, local_only, enabled, proposed,
+        history_budget_json, schedule_updated_at_ms, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 1, ?, ?, ?, ?)
+      ON CONFLICT(owner, source_id) DO UPDATE SET
+        origin = excluded.origin, transport = excluded.transport, declaration_json = excluded.declaration_json,
+        mcp_mapping_json = excluded.mcp_mapping_json, local_only = excluded.local_only, history_budget_json = excluded.history_budget_json,
+        sample_verification_json = NULL, updated_at_ms = excluded.updated_at_ms
+    `).run(owner, validated.id, validated.origin, validated.transport, JSON.stringify(validated), mapping ? JSON.stringify(mapping) : null,
+      validated.localOnly ? 1 : 0, validated.initialHistoryBudget ? JSON.stringify(validated.initialHistoryBudget) : null, nowMs, nowMs, nowMs)
+    return this.get(owner, validated.id)!
+  }
+
+  /** The owner approved it and a sample came back as described. */
+  accept(owner: string, sourceId: string, nowMs = this.nowMs()): void {
+    this.db.prepare('UPDATE declared_sources SET enabled = 1, proposed = 0, sample_verification_json = NULL, updated_at_ms = ? WHERE owner = ? AND source_id = ?')
+      .run(nowMs, owner, sourceId)
+  }
+
+  /** Kept so the agent can read what went wrong and propose a better mapping. */
+  recordFailure(owner: string, sourceId: string, reason: string, nowMs = this.nowMs()): void {
+    const failure: McpSourceSampleVerification = { verifiedAtMs: nowMs, sampleItemCount: 0, sampleItemIds: [], schemaValid: false, failureReason: reason.slice(0, 500) }
+    this.db.prepare('UPDATE declared_sources SET sample_verification_json = ?, updated_at_ms = ? WHERE owner = ? AND source_id = ? AND proposed = 1')
+      .run(JSON.stringify(failure), nowMs, owner, sourceId)
   }
 
   get(owner: string, sourceId: string): RegisteredDeclaredSource | null {
@@ -301,6 +345,7 @@ export class DeclarativeSourceRegistry {
     const trusted = patch.trusted ?? current.trusted
     const localOnly = patch.localOnly ?? current.localOnly
     const enabled = patch.enabled ?? current.enabled
+    if (patch.enabled && current.proposed) throw new Error('Invalid change: approve this source first')
     if (enabled && current.declaration.transport === 'mcp_readonly_tool' && !current.sampleVerification?.schemaValid) {
       throw new Error('MCP source cannot be enabled before passing sample dry-run verification')
     }
@@ -530,6 +575,11 @@ export class DeclarativeSourceRegistry {
       forceUpdate ? 1 : 0, forceUpdate ? 1 : 0,
     )
     return this.getItem(owner, item.sourceId, item.id) ?? { ...item, owner, sessionKey, matterId: matterId ?? null, contentHash, transitionSeq, updatedAtMs: nowMs }
+  }
+
+  linkItem(owner: string, sourceId: string, itemId: string, matterId: string): void {
+    this.db.prepare('UPDATE source_items SET matter_id = ? WHERE owner = ? AND source_id = ? AND item_id = ?')
+      .run(matterId, owner, sourceId, itemId)
   }
 
   listItems(owner: string, sourceId: string, opts: { sessionKey?: string; limit?: number } = {}): readonly PersistedSourceItem[] {

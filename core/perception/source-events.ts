@@ -33,9 +33,9 @@ export const sourcePerceptionSchema = z.discriminatedUnion('kind', [
 
 export type SourcePerception = z.infer<typeof sourcePerceptionSchema>
 
-export function projectSourceChange(input: SourcePerception, owner: string, row: Change, privateArchive: boolean): PerceptionEvent {
+export function projectSourceChange(input: SourcePerception, owner: string, row: Change, localOnly: boolean): PerceptionEvent {
   const event = sourcePerceptionSchema.parse(input)
-  if (privateArchive && event.kind !== 'presence') {
+  if (localOnly && event.kind !== 'presence') {
     event.audienceScope = 'local_private'
     event.sensitivity = 'l4'
   }

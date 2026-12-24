@@ -1,7 +1,7 @@
 import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHmac, generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
+import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,9 +14,9 @@ import { feishuPack, FEISHU_DOMAIN_EXCLUSIONS } from '../../packs/feishu/index.t
 import {
   createGitHubPack,
   GitHubCapability,
+  itemToObservation,
   githubPack,
   projectGitHubObligation,
-  verifyGitHubWebhook,
 } from '../../packs/github/index.ts'
 import { researchPack } from '../../packs/research/index.ts'
 import { ScenarioPackRegistry } from '../../packs/types.ts'
@@ -40,7 +40,6 @@ import {
   isSemverCompatible,
 } from '../../packs/scenario-loader-security.ts'
 import { ScenarioLoader } from '../../packs/scenario-loader.ts'
-import { WebhookDeduplicator } from '../security/webhook.ts'
 import { loopbackClient } from './loopback.ts'
 import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
@@ -124,65 +123,17 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Scenario Loa
     assert.deepEqual(digestRes, { state: 'unsupported', evidence: { kind: 'not_configured' } })
   })
 
-  it('packs/github verifies HMAC-SHA256 webhooks, projects obligations, and executes R3-gated gh ChannelWriter', async () => {
-    const secret = 'gh_whsec_test_12345'
-    const dedupe = new WebhookDeduplicator({ ttlMs: 60_000, maxEntries: 64 })
-    const prBody = JSON.stringify({
-      action: 'review_requested',
-      repository: { full_name: 'acme/rocket' },
-      pull_request: {
-        number: 77,
-        title: 'Add v4 runtime',
-        state: 'open',
-        merged: false,
-        user: { login: 'alice' },
-        assignees: [],
-        requested_reviewers: [{ login: 'bob' }],
-        updated_at: '2026-12-06T12:00:00.000Z',
-        html_url: 'https://github.com/acme/rocket/pull/77',
-      },
-    })
-    const sig = `sha256=${createHmac('sha256', secret).update(prBody).digest('hex')}`
-
-    const badSig = verifyGitHubWebhook({
-      secret,
-      rawBody: prBody,
-      signature256Header: 'sha256=' + '0'.repeat(64),
-      deliveryId: 'deliv_1',
-      eventType: 'pull_request',
-      deduplicator: dedupe,
-    })
-    assert.equal(badSig.ok, false)
-    assert.equal(badSig.reason, 'invalid_signature')
-
-    const verified = verifyGitHubWebhook({
-      secret,
-      rawBody: prBody,
-      signature256Header: sig,
-      deliveryId: 'deliv_1',
-      eventType: 'pull_request',
-      selfId: 'bob',
-      deduplicator: dedupe,
-    })
-    assert.equal(verified.ok, true)
-    assert.equal(verified.observation?.entityType, 'github.pull_request')
-    assert.equal(verified.projectedObligation?.phase, 'pending_me')
-    assert.equal(verified.projectedObligation?.direction, 'i_owe')
-
-    // Replay delivery rejected
-    const replay = verifyGitHubWebhook({
-      secret,
-      rawBody: prBody,
-      signature256Header: sig,
-      deliveryId: 'deliv_1',
-      eventType: 'pull_request',
-      deduplicator: dedupe,
-    })
-    assert.equal(replay.ok, false)
-    assert.equal(replay.reason, 'duplicate_replay')
+  it('packs/github projects obligations and executes R3-gated gh ChannelWriter', async () => {
+    const requested = itemToObservation({
+      kind: 'pull_request', repo: 'acme/rocket', number: 77, title: 'Add v4 runtime', state: 'open', author: 'alice',
+      assignees: [], requestedReviewers: ['bob'], updatedAt: '2026-12-06T12:00:00.000Z',
+    }, '2026-12-06T12:05:00.000Z')
+    const reviewer = projectGitHubObligation(requested, 'bob')
+    assert.equal(reviewer?.phase, 'pending_me')
+    assert.equal(reviewer?.direction, 'i_owe')
 
     // Author sees waiting_other when reviewers requested
-    const authorObligation = projectGitHubObligation(verified.observation!, 'alice')
+    const authorObligation = projectGitHubObligation(requested, 'alice')
     assert.equal(authorObligation?.phase, 'waiting_other')
     assert.equal(authorObligation?.direction, 'owed_to_me')
 

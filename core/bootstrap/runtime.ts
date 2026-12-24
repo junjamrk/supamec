@@ -1,3 +1,4 @@
+import { enforceLocalOnlySources } from '../connectors/local-only.ts'
 import { bindSourceService, prepareReading } from './reading.ts'
 import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-coordinator.ts'
 import { streamSessionId } from '../sessions/memory.ts'
@@ -58,43 +59,12 @@ import {
 import { wireHarnessAndChief } from './harness-and-chief.ts'
 import { assembleEngineHttpApi } from './http-assembly.ts'
 import { wireProactivitySubsystems } from './proactivity.ts'
-import type { EngineActiveRefs, EngineOptions, MutableBootRefs } from './types.ts'
+import type { EngineOptions, MutableBootRefs } from './types.ts'
+import { createEmptyActiveRefs } from './active-refs.ts'
 import { wireAgentSpecSync, wireCoreSubsystems } from './wiring.ts'
 
-function createEmptyActiveRefs(): EngineActiveRefs {
-  return {
-    activePersonal: undefined,
-    activeDocuments: undefined,
-    activeDiscovery: undefined,
-    activeOutboundGate: undefined,
-    activeCardRouter: undefined,
-    activeHarness: undefined,
-    activeDualBrain: undefined,
-    activeMemoryRouter: undefined,
-    activeDreamEngine: undefined,
-    activeRuntimeRegistry: undefined,
-    activeSpecSync: undefined,
-    activeDiffService: undefined,
-    activePolicyGate: undefined,
-    activeRoutineScheduler: undefined,
-    activeAttentionEngine: undefined,
-    activeAmbientEngagement: undefined,
-    activeBriefingService: undefined,
-    activeSkillLoader: undefined,
-    activeMcpClientHub: undefined,
-    activePackRegistry: undefined,
-    activeHookBus: undefined,
-    activeToolRegistry: undefined,
-    activeOpenLoops: undefined,
-    activeDeferredAgency: undefined,
-    activeChannelRouter: undefined,
-    activeSensorBus: undefined,
-    activeCodeIntelStore: undefined,
-    activeWorkspaceContextManager: undefined,
-  }
-}
-
-export function createEngine(options: EngineOptions) {
+export function createEngine(configured: EngineOptions) {
+  let options = configured
   let starting: Promise<string> | undefined
   let stopping: Promise<void> | undefined
   let shutdown: (() => Promise<void>) | undefined
@@ -108,6 +78,7 @@ export function createEngine(options: EngineOptions) {
 
   async function boot() {
     const store = new Store(options.dbPath, options.context, { nowMs: () => options.clock.now().getTime() })
+    options = enforceLocalOnlySources(configured, store.rawDb)
     const refs: MutableBootRefs = {
       api: undefined,
       activeConnectors: options.connectors,
@@ -705,7 +676,7 @@ export function createEngine(options: EngineOptions) {
         store,owner:ownerForKnowledge,clock:options.clock,registry:packRegistry,market:options.appMarket,
         privateAccess:!!access?.token && access.owner===ownerForKnowledge,configs:options.packConfigs,
         reserved:Object.keys(runtimeConnectors),scheduler:routineScheduler,decisions:evolutionService.decisions,
-        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,
+        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,inbox:store.context.services.inboxSourceRuntime!,
         onError:config?.onError ?? (err=>console.error('Observation failed',err)),
       })
       lifecycle.defer('observation_sources',()=>observations.close())

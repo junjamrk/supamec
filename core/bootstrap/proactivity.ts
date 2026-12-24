@@ -2,7 +2,7 @@ import { wireAmbientReading } from './ambient-reading.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { isScopedPage } from '../knowledge/scope.ts'
 import { announceCard, triageUnknownCards } from './card-announcements.ts'
-import { notifyReadOnlyRequest } from './session-alerts.ts'
+import { notifyReadOnlyRequest } from './alert-outbox.ts'
 import { stageReadingDraft } from '../reading/draft.ts'
 import { handleInbound } from '../sessions/inbound.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
@@ -272,6 +272,7 @@ export function wireProactivitySubsystems(params: {
     const initiativeLevel = Math.max(0, Math.min(4, Math.floor(resolvedDial))) as DeferredAgencyLevel
     if (initiativeLevel < 2) return
     const streamSens = config?.chief?.streamSensitivity?.(input.stream as Ref) ?? 'normal'
+    if (streamSens === 'l4') return
     const safeMaxSensitivity: 'normal' | 'unknown' = streamSens === 'unknown' ? 'unknown' : 'normal'
     void deferredAgency.process({
       owner: ownerForKnowledge,
@@ -520,7 +521,7 @@ export function wireProactivitySubsystems(params: {
       changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
       waiting: config?.proactivity?.alertDelivery ? id => {
         if (service.managesInbound(source, member, connector)) {
-          void notifyReadOnlyRequest({ store, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
+          void notifyReadOnlyRequest({ store, clock: options.clock, ownerForKnowledge, config, refs, attentionEngine }, id, row.id, options.clock.now().getTime())
             .catch(err => config?.onError?.(err))
         }
       } : undefined,
@@ -609,7 +610,7 @@ export function wireProactivitySubsystems(params: {
     }
     const selfReply = row.isSelf && row.kind === 'message.created'
     const bridgeRes = mapped
-      ? await perceptionBridge.ingestInboundChange(projectSourceChange(mapped, ownerForKnowledge, row, connector?.archiveAccess === 'private'))
+      ? await perceptionBridge.ingestInboundChange(projectSourceChange(mapped, ownerForKnowledge, row, config?.chief?.streamSensitivity?.(row.stream) === 'l4'))
       : selfReply ? null : await perceptionBridge.ingestInboundChange({ source, member, row, at, sensitivity:scope?.sensitivity }, frame)
     if (
       mapped?.kind === 'artifact'

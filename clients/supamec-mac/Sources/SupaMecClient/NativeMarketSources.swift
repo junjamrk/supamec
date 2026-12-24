@@ -86,6 +86,10 @@ struct NativeMarketSources: View {
   @State private var showMcpWizard = false
   @State private var sourceFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
   @State private var registeredSources: [RegisteredDeclarativeSource] = []
+  @State private var proposals: [ProposedSource] = []
+  @State private var approving: ProposedSource?
+  /// Sources whose recent history the owner already agreed to.
+  @State private var historyAnswered: Set<String> = []
   @State private var oauthSourceIDs: Set<String> = []
   @State private var oauthStatuses: [String: String] = [:]
   @State private var policyError: String?
@@ -138,6 +142,10 @@ struct NativeMarketSources: View {
     VStack(alignment: .leading, spacing: 12) {
       if let policyError { NativeMarketFailure(message: policyError) }
       if let declarationsError { NativeMarketFailure(message: declarationsError) }
+      if !proposals.isEmpty {
+        NativeMarketHeading(title: "source_pending")
+        ForEach(proposals) { proposal in proposalRow(proposal) }
+      }
       if managing {
         let pending = items.filter { $0.phase != .connected && $0.phase != .available }
         if accounts.isEmpty && pending.isEmpty && extraRegistered.isEmpty {
@@ -170,8 +178,12 @@ struct NativeMarketSources: View {
     .sheet(item: $intent, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { selected in
       NativeMarketSourceSheet(
         scope: scope, intent: selected, forecast: forecast(selected.source),
-        hasOAuth2: oauthSourceIDs.contains(selected.source.id)
+        hasOAuth2: oauthSourceIDs.contains(selected.source.id),
+        asksHistory: asksHistory(selected.source.id, selected.source.capabilities.history)
       ) { intent = nil }
+    }
+    .sheet(item: $approving, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { proposal in
+      NativeProposedSourceSheet(scope: scope, source: proposal) { approving = nil }
     }
     .sheet(item: $oauthConsentTarget) { target in
       NativeSourceOAuthConsentSheet(
@@ -184,13 +196,13 @@ struct NativeMarketSources: View {
           await reload()
           await loadDeclarationsAndReading()
         },
-        onInputRequired: { continuation in
+        onInputRequired: { continuation, readHistory in
           oauthStatuses[target.sourceId] = nil
           oauthConsentTarget = nil
           await reload()
           let directory = (try? await Self.directory(scope)) ?? items
           if let found = directory.first(where: { $0.id == target.sourceId }) {
-            intent = NativeMarketSourceIntent(source: found, disconnect: false, initialStep: continuation)
+            intent = NativeMarketSourceIntent(source: found, disconnect: false, initialStep: continuation, readHistory: readHistory)
           }
         },
         onClose: { oauthConsentTarget = nil }
@@ -200,6 +212,8 @@ struct NativeMarketSources: View {
       NativeMcpSourceWizardSheet(scope: scope) { showMcpWizard = false }
     }
   }
+
+  private func asksHistory(_ id: String, _ canRead: Bool) -> Bool { canRead && !historyAnswered.contains(id) }
 
   private func loadDeclarationsAndReading() async {
     guard (try? scope.check()) != nil else { return }
@@ -231,6 +245,7 @@ struct NativeMarketSources: View {
       var oauthSet = Set<String>()
       var nextFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
       var nextRegistered: [RegisteredDeclarativeSource] = []
+      var answered = Set<String>()
 
       if case .array(let builtins) = decls["builtin"] {
         for raw in builtins {
@@ -239,7 +254,8 @@ struct NativeMarketSources: View {
         }
       }
       if case .array(let regs) = decls["registered"] {
-        for raw in regs {
+        proposals = regs.compactMap(ProposedSource.init)
+        for raw in regs where raw["proposed"] != .bool(true) {
           guard let id = raw["id"]?.stringValue else { continue }
           let hasOAuth = Self.declarationHasOAuth2(raw)
           if hasOAuth { oauthSet.insert(id) }
@@ -247,6 +263,7 @@ struct NativeMarketSources: View {
           let lo = Self.boolVal(raw["localOnly"], default: false)
           let en = Self.boolVal(raw["enabled"], default: true)
           let note = raw["risk"]?["note"]?.stringValue ?? ""
+          if ["approved", "completed"].contains(raw["historyConsentStatus"]?.stringValue) { answered.insert(id) }
           nextFlags[id] = (enabled: en, trusted: tr, localOnly: lo)
           nextRegistered.append(RegisteredDeclarativeSource(
             id: id, name: raw["name"]?.stringValue ?? id, platform: raw["platform"]?.stringValue ?? "custom",
@@ -258,6 +275,7 @@ struct NativeMarketSources: View {
       oauthSourceIDs = oauthSet
       sourceFlags = nextFlags
       registeredSources = nextRegistered
+      historyAnswered = answered
     }
   }
 
@@ -270,6 +288,14 @@ struct NativeMarketSources: View {
     guard case .array(let fields) = raw["configFields"] else { return false }
     return fields.contains { field in
       field["kind"]?.stringValue == "oauth2_pkce" && field["oauth2"] != nil && field["oauth2"] != .null
+    }
+  }
+
+  private func proposalRow(_ proposal: ProposedSource) -> some View {
+    NativeMarketRow(symbol: "link.badge.plus", title: proposal.name, badge: nil, detail: proposal.note, meta: proposal.lastFailure ?? "") {
+      Button(sessionText("source_setup")) { approving = proposal }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("settings.proposedSource." + proposal.id)
     }
   }
 
@@ -287,7 +313,8 @@ struct NativeMarketSources: View {
       if decl.hasOAuth2 {
         Button(sessionText("source_oauth_btn")) {
           oauthConsentTarget = NativeOAuthConsentTarget(
-            sourceId: decl.id, displayName: decl.name, warning: decl.riskNote, readsMessages: true
+            sourceId: decl.id, displayName: decl.name, warning: decl.riskNote, readsMessages: true,
+            asksHistory: asksHistory(decl.id, true)
           )
         }
         .buttonStyle(.bordered)
@@ -410,7 +437,8 @@ struct NativeMarketSources: View {
               sourceId: item.id,
               displayName: item.displayName,
               warning: item.warning,
-              readsMessages: item.readsMessages
+              readsMessages: item.readsMessages,
+              asksHistory: asksHistory(item.id, item.capabilities.history)
             )
           }
           .buttonStyle(.bordered)

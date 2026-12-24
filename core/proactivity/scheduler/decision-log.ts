@@ -87,12 +87,13 @@ export class DecisionLogStore implements DecisionLogPort {
     ensureUnifiedInboxTimersSourcesSchema(this.db)
   }
 
+  /** Passing an `auditId` makes it one fact however many places notice it. */
   append(entry: Omit<DecisionAuditEntry, 'auditId'> & { readonly auditId?: string }): DecisionAuditEntry {
     const auditId = entry.auditId?.trim() || `dec_${randomUUID()}`
     const occurredAtMs = Number.isFinite(entry.occurredAtMs) ? Math.floor(entry.occurredAtMs) : this.nowMs()
     return withStoreSavepoint(this.db, () => {
       this.db.prepare(`
-        INSERT INTO decision_logs (
+        INSERT OR IGNORE INTO decision_logs (
           audit_id, owner, kind, occurred_at_ms, session_id, source_id, matter_id,
           inbox_id, outbound_intent_id, review_id, session_autonomy_level,
           rubric_spec_id, rubric_version, cited_ids_json, edit_detail_json,

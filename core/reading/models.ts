@@ -29,8 +29,6 @@ export interface ReadingContext {
   parts?: DecisionParts
   origin?: 'owner' | 'reading'
   sensitivity: 'normal' | 'unknown' | 'l4'
-  /** Per-source local-only privacy override (F7): refuses cloud/remote providers when true. */
-  localOnly?: boolean
   /** Trust-domain isolation key for warm worker session reuse (B2). */
   trustDomainId?: string
   source?: string
@@ -223,7 +221,7 @@ export class ReadingModels {
       const target = this.describe(ctx.use)
       if (!target) return { status: 'unavailable', reason: 'no_reading_source' }
       const { choice, local, judge, available } = target
-      if (!local && (ctx.localOnly === true || ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
+      if (!local && (ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
         return { status: 'unavailable', reason: 'privacy' }
       }
       if (!available) return { status: 'unavailable', reason: 'provider_error' }

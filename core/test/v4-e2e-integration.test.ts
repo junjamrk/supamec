@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHmac } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { codingPack, createCodingTools } from '../../packs/coding/index.ts'
-import { verifyGitHubWebhook } from '../../packs/github/index.ts'
 import { createResearchTools } from '../../packs/research/index.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Ref } from '../domain.ts'
@@ -168,33 +166,6 @@ describe('SuperAgent v4 End-to-End Acceptance Integration', () => {
     assert.equal(watchAdd.ok, true)
     assert.equal(watchAdd.source.slug, 'research/v4-spec')
 
-    const ghSecret = 'gh_v4_e2e_secret'
-    const ghPayload = JSON.stringify({
-      action: 'review_requested',
-      repository: { full_name: 'acme/aiu-v4' },
-      pull_request: {
-        number: 108,
-        title: 'Pure non-Feishu v4 workflow',
-        state: 'open',
-        merged: false,
-        user: { login: 'alice' },
-        assignees: [],
-        requested_reviewers: [{ login: OWNER }],
-        updated_at: '2026-12-07T09:00:00.000Z',
-        html_url: 'https://github.com/acme/aiu-v4/pull/108',
-      },
-    })
-    const ghSig = `sha256=${createHmac('sha256', ghSecret).update(ghPayload).digest('hex')}`
-    const ghVerified = verifyGitHubWebhook({
-      secret: ghSecret,
-      rawBody: ghPayload,
-      signature256Header: ghSig,
-      deliveryId: 'deliv_v4_108',
-      eventType: 'pull_request',
-      selfId: OWNER,
-    })
-    assert.equal(ghVerified.ok, true)
-    assert.equal(ghVerified.projectedObligation?.phase, 'pending_me')
     assert.ok(codingPack.channelWriters?.some(w => w.channelId === 'local_git'))
 
     // 2. Chief root session (kind: 'chief') mid-flight steer/interrupt/abort + Async Mailbox 500ms coalescing wakeup

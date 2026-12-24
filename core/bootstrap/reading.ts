@@ -8,7 +8,7 @@ import { sessionId } from '../sessions/model.ts'
 import { sessionStreams } from '../sessions/streams.ts'
 import { ChatWorker } from '../derive/chat-worker.ts'
 import { parseRef } from '../domain.ts'
-import { mountedArtifacts, readingSensitivity } from '../reading/artifacts.ts'
+import { mountedArtifacts } from '../reading/artifacts.ts'
 import { SourceService } from '../connectors/source-service.ts'
 import { SourceStore } from '../connectors/source-store.ts'
 import { eraseSourceEvents } from '../storage/source-erasure.ts'
@@ -91,7 +91,7 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
             const muted = session && preferences.list(owner).get(session)?.muted
             return { owner, project: connector, connector, sessionOwner, stream, aliases: [],
               timeZone: config.chief?.timeZone ?? config.briefing?.timeZone,
-              sensitivity: readingSensitivity(client, sensitivity?.(stream) ?? 'unknown'), session, muted: !!muted, direct: seed?.kind === 'person' }
+              sensitivity: sensitivity?.(stream) ?? 'unknown', session, muted: !!muted, direct: seed?.kind === 'person' }
           },
           onRefused: (connector, reason) =>
             (config.onError ?? (error => console.error(error)))(Error('Chat triage refused for ' + connector + ': ' + reason)),

@@ -47,6 +47,12 @@ export const sourceItemAttributeSchema = z.object({
   optional: z.boolean().optional(),
 }).strict()
 
+export const ownerActionSchema = z.object({
+  field: z.string().min(1).max(128),
+  opens: z.array(z.string().min(1).max(128)).min(1).max(32),
+  closes: z.array(z.string().min(1).max(128)).max(32).optional(),
+}).strict()
+
 export const sourceItemSchemaValidator = z.object({
   idField: z.string().min(1).max(128).default('id'),
   statusField: z.string().min(1).max(128).default('status'),
@@ -58,6 +64,7 @@ export const sourceItemSchemaValidator = z.object({
   counterpartField: z.string().min(1).max(128).optional(),
   crossRefsField: z.string().min(1).max(128).optional(),
   attributes: z.record(z.string(), sourceItemAttributeSchema).optional(),
+  ownerAction: ownerActionSchema.optional(),
 }).strict()
 
 export const sourceRiskManifestSchema = z.object({
@@ -251,6 +258,16 @@ export function resolveDotPath(root: unknown, path: string): unknown {
   return current
 }
 
+/** What the source's declaration says this item asks of the owner. */
+export function ownerActionFor(declaration: SourceDeclaration, item: NormalizedSourceItem): 'opens' | 'closes' | null {
+  const rule = declaration.itemSchema.ownerAction
+  if (!rule) return null
+  const raw = item.attributes[rule.field] ?? resolveDotPath(item.attributes, rule.field)
+  const values = (Array.isArray(raw) ? raw : [raw]).filter(v => v != null).map(String)
+  if (rule.closes?.some(v => values.includes(v))) return 'closes'
+  return rule.opens.some(v => values.includes(v)) ? 'opens' : null
+}
+
 const DEFAULT_STATUS_ALIASES: Readonly<Record<string, SourceItemLifecycleStatus>> = Object.freeze({
   new: 'new',
   open: 'new',
@@ -353,6 +370,11 @@ export function normalizeDeclaredItem(
         attributes[k] = v
       }
     }
+  }
+
+  if (schema.ownerAction && !(schema.ownerAction.field in attributes)) {
+    const value = resolveDotPath(rawItem, schema.ownerAction.field)
+    if (value !== undefined) attributes[schema.ownerAction.field] = value
   }
 
   if (!hasExplicitTimestamp) {

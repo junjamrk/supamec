@@ -47,7 +47,8 @@ export class ObservationRunner {
     if (this.ended || this.scanning || this.cancel) throw new Error('Observation runner already started')
     const poll = async()=>{
       if (this.ended) return
-      this.scanning=this.scan()
+      let arrived=0
+      this.scanning=this.scan().then(count=>{arrived=count})
       try {
         await this.scanning
         this.problem=undefined
@@ -60,14 +61,27 @@ export class ObservationRunner {
         this.scanning=undefined
         if (!this.ended) {
           this.cancel=this.clock.schedule(this.source.pollIntervalMs,poll)
-          this.drain()
+          // New items are announced by the inbox. A scan without any still resumes deferred and interrupted ones.
+          if (!this.inbox || !arrived) this.drain()
         }
       }
     }
     await poll()
   }
-  // Push and pull share one consumer. A push schedules work after the durable
-  // acknowledgement, without waiting for (or advancing) the file scan.
+  // Push and pull share one consumer. A push is acknowledged once it is durable,
+  // without waiting for (or advancing) the file scan.
+  publish(signal:SignalV1, now:number) {
+    if (!this.inbox) {
+      const receipt=this.log.publish(signal,now)
+      if (receipt.status==='pending') this.wake()
+      return receipt
+    }
+    return this.inbox.store.runInTransaction(()=>{
+      const receipt=this.log.publish(signal,now)
+      if (receipt.status==='pending') this.announce([signal],now)
+      return receipt
+    })
+  }
   wake() {
     if (this.ended || this.cancelWake) return
     this.cancelWake=this.clock.schedule(0,()=>{
@@ -80,7 +94,7 @@ export class ObservationRunner {
       this.processing=this.process().catch(this.onError).finally(()=>{this.processing=undefined})
     }
   }
-  private async scan() {
+  private async scan():Promise<number> {
     const previous=this.log.checkpoint()
     const now=this.clock.now().getTime()
     if (previous!==undefined && previous>now) throw new Error('Observation clock moved backwards')
@@ -93,7 +107,7 @@ export class ObservationRunner {
     let page:string|undefined, bytes=0
     do {
       const result=await this.source.read({from,to,page})
-      if (this.ended) return
+      if (this.ended) return 0
       if (result.gaps.length) throw new Error('Incomplete observation range')
       bytes+=Buffer.byteLength(JSON.stringify(result.items))
       if (bytes>32*1024*1024 || items.length+result.items.length>50_000) throw new Error('Observation scan exceeded budget')
@@ -104,59 +118,51 @@ export class ObservationRunner {
         cursors.add(page)
       }
     } while (page!==undefined)
-    // B1 (#14): Commit ObservationStore receipts, baseline dedupe, inbox entries, and cursor atomically in ONE savepoint!
-    const commitBatch = () => {
-      const currentCheckpoint = this.log.checkpoint()
-      const isBaseline = currentCheckpoint === undefined && this.source.initialSync !== 'backfill'
+    // B1 (#14): receipts, baseline, inbox entries and cursor commit together.
+    const commit = () => {
+      const isBaseline = this.log.checkpoint() === undefined && this.source.initialSync !== 'backfill'
       this.log.save(items, now, isBaseline)
-      if (this.inbox) {
-        const { store, owner, sourceId, trusted, localOnly } = this.inbox
-        if (!isBaseline && items.length > 0) {
-          // Never enqueue baseline-suppressed observations on overlapping or follow-up scans (#14).
-          const liveItems = items.filter(sig => {
-            const receipt = this.log.eventReceipt(sig.subject, sig.revision)
-            return receipt !== undefined && receipt.status !== 'baseline'
-          })
-          if (liveItems.length > 0) {
-            store.enqueueBatch(liveItems.map(sig => ({
-              owner,
-              sourceId,
-              externalId: sig.subject,
-              revision: sig.revision,
-              streamRef: `${this.source.tenant}:${sig.subject}`,
-              trustDomain: {
-                domainId: trusted ? `obs:trusted:${localOnly ? 'local:' : ''}${sourceId}` : `obs:untrusted:${localOnly ? 'local:' : ''}${sourceId}`,
-                trusted,
-                localOnly,
-                sensitivity: localOnly ? 'l4' : (trusted ? 'normal' : 'unknown'),
-                sourceId,
-              },
-              occurredAtMs: Date.parse(sig.observedAt) || now,
-              receivedAtMs: now,
-              payload: {
-                kind: 'observation_v1',
-                itemId: sig.subject,
-                status: typeof sig.fields.status === 'string' && sig.fields.status === 'resolved'
-                  ? 'resolved'
-                  : typeof sig.fields.status === 'string' && sig.fields.status === 'progressed'
-                    ? 'progressed'
-                    : 'new',
-                entityRef: `${this.source.tenant}:${sig.subject}`,
-                title: sig.title,
-                ...(sig.summary ? { summary: sig.summary } : {}),
-                fields: sig.fields,
-              },
-            })))
-          }
-        }
-        store.advanceCursor({ owner, sourceId, watermarkMs: now, nowMs: now })
-      }
+      if (!this.inbox) return 0
+      const { store, owner, sourceId } = this.inbox
+      // Overlapping scans repeat items, and a baseline never becomes work.
+      const arrived = isBaseline ? [] : items.filter(item => {
+        const status = this.log.eventReceipt(item.subject, item.revision)?.status
+        return status === 'pending' || status === 'running'
+      })
+      const added = this.announce(arrived, now)
+      store.advanceCursor({ owner, sourceId, watermarkMs: now, nowMs: now })
+      return added
     }
-    if (this.inbox) {
-      this.inbox.store.runInTransaction(commitBatch)
-    } else {
-      commitBatch()
-    }
+    return this.inbox ? this.inbox.store.runInTransaction(commit) : commit()
+  }
+  private announce(signals:readonly SignalV1[], now:number):number {
+    if (!this.inbox || !signals.length) return 0
+    const { store, owner, sourceId, trusted, localOnly } = this.inbox
+    return store.enqueueBatch(signals.map(sig => ({
+      owner,
+      sourceId,
+      externalId: sig.subject,
+      revision: sig.revision,
+      streamRef: `${this.source.tenant}:${sig.subject}`,
+      trustDomain: {
+        domainId: `obs:${trusted ? 'trusted' : 'untrusted'}:${localOnly ? 'local:' : ''}${sourceId}`,
+        trusted,
+        localOnly,
+        sensitivity: localOnly ? 'l4' : (trusted ? 'normal' : 'unknown'),
+        sourceId,
+      },
+      occurredAtMs: Date.parse(sig.observedAt) || now,
+      receivedAtMs: now,
+      payload: {
+        kind: 'observation_v1',
+        itemId: sig.subject,
+        status: sig.fields.status === 'resolved' || sig.fields.status === 'progressed' ? sig.fields.status : 'new',
+        entityRef: `${this.source.tenant}:${sig.subject}`,
+        title: sig.title,
+        ...(sig.summary ? { summary: sig.summary } : {}),
+        fields: sig.fields,
+      },
+    }))).filter(result => !result.deduplicated).length
   }
   private async process() {
     while (!this.ended) {

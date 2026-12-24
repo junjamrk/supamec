@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { TimerService } from '../proactivity/scheduler/timers.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -700,8 +701,9 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     // M2 + #11: Real fixture verifying `sess-right` due timer -> `true`, `sess-WRONG` -> `false`, future timer -> `false`!
     const ledger = new UnifiedMatterLedger(store.rawDb, { nowMs: () => now })
     const fuMat = ledger.upsertMatter({ owner: OWNER, title: '跟进', primarySessionId: 'sess-right', nowMs: now })
-    const dueTm = ledger.bindTimer({ timerId: 'tm-due-1', owner: OWNER, matterId: fuMat.matterId, kind: 'follow_up', dueAtMs: now - 1000, createdAtMs: now - 5000 })
-    const futTm = ledger.bindTimer({ timerId: 'tm-fut-1', owner: OWNER, matterId: fuMat.matterId, kind: 'follow_up', dueAtMs: now + 60_000, createdAtMs: now - 5000 })
+    const timers = new TimerService(store.rawDb, { nowMs: () => now })
+    const dueTm = timers.schedule({ timerId: 'tm-due-1', owner: OWNER, matterId: fuMat.matterId, kind: 'follow_up', dueAtMs: now - 1000 })
+    const futTm = timers.schedule({ timerId: 'tm-fut-1', owner: OWNER, matterId: fuMat.matterId, kind: 'follow_up', dueAtMs: now + 60_000 })
     store.rawDb.prepare('INSERT OR REPLACE INTO session_state(owner, session_id, level, muted, pinned, updated_at, autonomy_at) VALUES (?,?,?,0,0,?,?)').run(OWNER, 'sess-right', 'auto_undo', now - 10_000, now - 10_000)
     store.context.services.readingLane = (_o, sc, _v) => sc === 's-fu'
       ? { key: 's-fu', scope: { owner: OWNER, project: 'p', connector: 'feishu', sessionOwner: me, stream: dm, session: 'sess-right', aliases: [], sensitivity: 'normal', timeZone: 'UTC' }, client: {} } as never

@@ -805,6 +805,10 @@ describe('fallback helpers', () => {
       method: 'POST', headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' }, body: '{}',
     })
     assert.equal(installed.status, 200, await installed.text())
+    // The request predates the connection, so it is read only once the owner agrees to recent history.
+    assert.equal((await request(`${url}/api/sources/feishu.test/history-consent`, {
+      method: 'POST', headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ decision: 'approved' }),
+    })).status, 200)
     // Triage starts only after the source owns the archive.
     await clock.advanceBy(125_000)
     await new Promise<void>(resolve => setImmediate(resolve))

@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import type { ChatScope } from '../derive/chat-intake.ts'
-import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
+import { laneKey } from '../derive/chat-lanes.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { ModelPort, UserSessionConnector } from '../ports.ts'
 
@@ -94,7 +95,8 @@ async function conversation(labelsFor: (text: string) => Labels,
         content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] } }
       before?.(row.id, clock.now().getTime())
       store.ingest('feishu-cli', row, dm, live, at, me)
-      worker.ingest('feishu-cli', me, row, clock.now().getTime(), version, live)
+      worker.received('feishu-cli', me, row, clock.now().getTime(), version)
+      worker.consider({ connector: 'feishu-cli', member: me, version, stream: dm, event: row.id, live }, clock.now().getTime())
       await clock.advanceBy(130_000)
     }
     await run({ send, store, judged })

@@ -51,17 +51,15 @@ export function writtenByOwner(store: Store, owner: string, session: string, eve
   if (intent.sourceRef.startsWith('["session",') && intent.project === 'session/' + session) return intent.idempotencyKey
 }
 
-export function consumeFollowUpTimer(
-  db: Store['rawDb'],
-  owner: string,
-  timerId: string | undefined,
-  nowMs: number,
-): void {
+/** A timer that is due and whose question has been neither sent nor dropped. */
+const DUE = `t.status IN ('scheduled','fired') AND t.due_at_ms <= ? AND json_extract(t.payload_json,'$.done') IS NULL
+  AND t.kind IN ('follow_up', 'proactive_opening', 'reminder')`
+
+/** The question a due timer stands for was sent, or turned out not to be needed. */
+export function consumeFollowUpTimer(db: Store['rawDb'], owner: string, timerId: string | undefined, nowMs: number): void {
   if (!timerId) return
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_timers'").get()) return
-  db.prepare(
-    "UPDATE matter_timers SET status = 'fired', updated_at_ms = ? WHERE owner = ? AND timer_id = ? AND status = 'scheduled' AND due_at_ms <= ?",
-  ).run(nowMs, owner, timerId, nowMs)
+  db.prepare(`UPDATE timers SET payload_json = json_set(payload_json,'$.done',json('true')), updated_at_ms = ?
+    WHERE owner = ? AND timer_id = ? AND due_at_ms <= ?`).run(nowMs, owner, timerId, nowMs)
 }
 
 /**
@@ -75,36 +73,31 @@ export function followUpActive(store: Store, owner: string, session: string, act
   if (targetMatter && isMatterResolved(store, owner, targetMatter)) return false
 
   const current = latest(store, owner, session)
-  const hasTimersTable = Boolean(
-    store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_timers'").get(),
-  )
   // Major #10 (M2): When an explicit `timerId` is carried, validate the EXACT binding
   // `(owner, timerId, matterId, sessionId, kind, dueAtMs <= nowMs)` and fail closed if mismatched!
   let hasDueMatterTimer = false
   if (timerId) {
-    if (!hasTimersTable || !targetMatter) return false
+    if (!targetMatter) return false
     const matched = store.rawDb.prepare(`
-      SELECT 1 FROM matter_timers t
+      SELECT 1 FROM timers t
       JOIN matters m ON m.matter_id = t.matter_id AND m.owner = t.owner
       WHERE t.owner = ? AND t.timer_id = ?
         AND (t.matter_id = ? OR m.legacy_id = ?)
         AND (m.primary_session_id = ? OR EXISTS(SELECT 1 FROM json_each(m.session_ids_json) WHERE value = ?))
-        AND t.status = 'scheduled' AND t.due_at_ms <= ?
-        AND t.kind IN ('follow_up', 'proactive_opening', 'reminder')
+        AND ${DUE}
         AND m.status NOT IN ('resolved', 'cancelled', 'ignored')
       LIMIT 1
     `).get(owner, timerId, targetMatter, targetMatter, session, session, nowMs)
     if (!matched) return false
     hasDueMatterTimer = true
-  } else if (targetMatter && hasTimersTable) {
+  } else if (targetMatter) {
     hasDueMatterTimer = Boolean(
       store.rawDb.prepare(`
-        SELECT 1 FROM matter_timers t
+        SELECT 1 FROM timers t
         JOIN matters m ON m.matter_id = t.matter_id AND m.owner = t.owner
         WHERE t.owner = ? AND (t.matter_id = ? OR m.legacy_id = ?)
           AND (m.primary_session_id = ? OR EXISTS(SELECT 1 FROM json_each(m.session_ids_json) WHERE value = ?))
-          AND t.status = 'scheduled' AND t.due_at_ms <= ?
-          AND t.kind IN ('follow_up', 'proactive_opening', 'reminder')
+          AND ${DUE}
           AND m.status NOT IN ('resolved', 'cancelled', 'ignored')
         LIMIT 1
       `).get(owner, targetMatter, targetMatter, session, session, nowMs),
@@ -138,7 +131,7 @@ export function followUpActive(store: Store, owner: string, session: string, act
  * Relies strictly on structured matter / signal state and due timers:
  * - Rescheduled signal/matter (classified by typed rubric) within 1h -> `time` check.
  * - The owner's own last message, unanswered past the wait window -> `reminder`, once the agent confirms it asked for something.
- * - Open `commitment` signal or bound `matter_timers` past due/wait window -> `reminder`.
+ * - Open `commitment` signal or bound timer past due/wait window -> `reminder`.
  */
 function reason(store: Store, lane: ChatLane, row: Change, line: ChatLine, entry: WorkItem, version: string, now: number): FollowUp | undefined {
   const { owner, sessionOwner } = lane.scope
@@ -149,31 +142,6 @@ function reason(store: Store, lane: ChatLane, row: Change, line: ChatLine, entry
   const saved = store.chats.atAnchor(lane.key, version, line.id)
   const boundItem = saved?.signal.item
   if (boundItem && isMatterResolved(store, owner, boundItem)) return
-
-  // Check if a scheduled matter timer is due for this session/event.
-  const hasTimers = Boolean(
-    store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_timers'").get(),
-  )
-  if (hasTimers && boundItem) {
-    const dueTimer = store.rawDb.prepare(`
-      SELECT t.timer_id, t.matter_id, t.kind FROM matter_timers t
-      JOIN matters m ON m.matter_id = t.matter_id AND m.owner = t.owner
-      WHERE t.owner = ? AND (t.matter_id = ? OR m.legacy_id = ?)
-        AND t.status = 'scheduled' AND t.due_at_ms <= ?
-        AND t.kind IN ('follow_up', 'proactive_opening', 'reminder')
-        AND m.status NOT IN ('resolved', 'cancelled', 'ignored')
-      ORDER BY t.due_at_ms ASC LIMIT 1
-    `).get(owner, boundItem, boundItem, now) as { timer_id?: string; matter_id?: string; kind?: string } | undefined
-    if (dueTimer?.matter_id) {
-      return {
-        ...anchor,
-        kind: 'reminder',
-        item: boundItem,
-        matterId: String(dueTimer.matter_id),
-        ...(dueTimer.timer_id ? { timerId: String(dueTimer.timer_id) } : {}),
-      }
-    }
-  }
 
   if (line.own) {
     if (row.author !== sessionOwner || elapsed < DEFAULT_WAITING_OTHER_MS) return
@@ -207,21 +175,15 @@ export function* dueFollowUps(store: Store, work: ReadingWork, owner: string, no
   const prefs = new SessionPreferences(store.rawDb).list(owner)
   const yieldedKeys = new Set<string>()
 
-  // Major #6 (E7): First yield proactive follow-ups driven directly by due `matter_timers`
+  // Major #6 (E7): First yield proactive follow-ups driven directly by due timers
   // hanging off open matters (regardless of whether a newer message arrived in the session).
-  const hasMatters = Boolean(
-    store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()
-    && store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matter_timers'").get(),
-  )
-  if (hasMatters) {
+  {
     const dueTimers = store.rawDb.prepare(`
       SELECT t.timer_id, t.matter_id, t.kind, m.primary_session_id, m.legacy_id
-      FROM matter_timers t
+      FROM timers t
       JOIN matters m ON m.matter_id = t.matter_id AND m.owner = t.owner
       WHERE t.owner = ?
-        AND t.status = 'scheduled'
-        AND t.due_at_ms <= ?
-        AND t.kind IN ('follow_up', 'proactive_opening', 'reminder')
+        AND ${DUE}
         AND m.status NOT IN ('resolved', 'cancelled', 'ignored')
         AND m.primary_session_id IS NOT NULL
       ORDER BY t.due_at_ms ASC
@@ -253,8 +215,12 @@ export function* dueFollowUps(store: Store, work: ReadingWork, owner: string, no
       const row = store.archive.forAccount(entry.event, lane.scope)
       const line = row && readingLine(lane, row)
       if (!line || !row || (!lane.scope.direct && !line.mentions.includes(lane.scope.sessionOwner))) continue
+      // A message sent from here is read back only through its receipt.
+      const receipt = line.own ? writtenByOwner(store, owner, session, eventRef, line.text) : undefined
+      if (entry.rules && (entry.rules !== 'echo' || !receipt)) continue
       const action: FollowUp = {
-        kind: 'reminder',
+        kind: timer.kind === 'proactive_opening' ? 'time' : 'reminder',
+        ...(receipt ? { receipt } : {}),
         scope: lane.key,
         version: String(signalRow.version),
         event: eventRef,

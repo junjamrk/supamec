@@ -18,7 +18,8 @@ function sourceRow(raw) {
   const {
     id, platform = 'custom', name, connectorId = id, identity = 'owner', capabilities = {}, phase = 'available',
     account, reason, risk = { level: 'low', note: '' }, writeEnabled = false, missingDependency, triage,
-    trusted, localOnly, origin, configFields, initialHistoryBudget, oauthUrl, declaredPolicy = false, registryOnly = false,
+    trusted, localOnly, origin, configFields, initialHistoryBudget, historyConsentStatus, oauthUrl, declaredPolicy = false, registryOnly = false,
+    proposed = false, lastFailure,
   } = raw ?? {}
   if (typeof id !== 'string' || !id || id.length > 96 ||
       typeof platform !== 'string' || typeof name !== 'string' || !name || typeof connectorId !== 'string' || !connectorId ||
@@ -43,8 +44,11 @@ function sourceRow(raw) {
     origin: origin ?? (isBuiltin ? 'builtin' : 'declarative'),
     declaredPolicy: Boolean(declaredPolicy),
     registryOnly: Boolean(registryOnly),
+    proposed: Boolean(proposed),
+    lastFailure: typeof lastFailure === 'string' ? lastFailure : undefined,
     configFields: Array.isArray(configFields) ? configFields : undefined,
     initialHistoryBudget: initialHistoryBudget && typeof initialHistoryBudget === 'object' ? initialHistoryBudget : undefined,
+    historyConsentStatus: typeof historyConsentStatus === 'string' ? historyConsentStatus : undefined,
     oauthUrl: typeof oauthUrl === 'string' ? oauthUrl : undefined,
     missingDependency: typeof missingDependency === 'string' ? missingDependency : undefined,
     note: typeof risk?.note === 'string' ? risk.note : '',
@@ -82,6 +86,7 @@ export async function readSources(apiGet) {
         declaredPolicy: true,
         configFields: reg.configFields ?? bDecl?.configFields,
         initialHistoryBudget: reg.historyBudget ?? reg.initialHistoryBudget ?? bDecl?.initialHistoryBudget,
+        historyConsentStatus: reg.historyConsentStatus,
       } : {}),
     })
   })
@@ -105,8 +110,11 @@ export async function readSources(apiGet) {
       origin: reg.origin ?? 'declarative',
       declaredPolicy: true,
       registryOnly: true,
+      proposed: reg.proposed,
+      lastFailure: reg.lastFailure,
       configFields: reg.configFields,
       initialHistoryBudget: reg.historyBudget ?? reg.initialHistoryBudget,
+      historyConsentStatus: reg.historyConsentStatus,
     }))
   }
   return baseRows.map(row => ({ ...row, ...history.get(row.connectorId) }))
@@ -285,7 +293,7 @@ function setupFields(esc, source, { step, fields, hint, artifact, oauthUrl }) {
     const label = field.label ?? name
     const secret = Boolean(field.secret ?? field.kind === 'secret')
     const placeholder = field.placeholder ?? ''
-    if (typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(name) || seen.has(name)) throw Error()
+    if (typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(name) || seen.has(name)) throw Error()
     seen.add(name)
     if (field.kind === 'oauth2_pkce') {
       const oauthMeta = field.oauth2 ?? field.oauth
@@ -340,14 +348,16 @@ function sourceDialog(ctx, source, op, openModal) {
   if (!local() || state.pendingSource) return
   const { id, name, account } = source
   const disconnect = op === 'disconnect'
-  const budget = !disconnect && source.initialHistoryBudget
-  const acknowledge = !disconnect && (source.level !== 'low' || Boolean(budget?.requiresExplicitOwnerConsent))
+  // Asked once. History the owner already agreed to is not asked about again when a source reconnects.
+  const budget = !disconnect && !['approved', 'completed'].includes(source.historyConsentStatus) && source.initialHistoryBudget
+  // The agent suggested this one, so the owner sees what it will run or connect to whatever the agent called it.
+  const acknowledge = !disconnect && (source.level !== 'low' || source.proposed)
   const modal = openModal(`${t(disconnect ? 'settings_disconnect' : 'settings_install')} · ${esc(name)}`, '')
   modal.dataset.sxSourceDialog = id
   const form = modal.querySelector('form')
   let step
   let oauthPollTimer = null
-  let consentedHistory = false
+  let readHistory = false
   let savedTrusted
   let savedLocalOnly
   const error = () => form.querySelector('[role="alert"]')
@@ -361,6 +371,15 @@ function sourceDialog(ctx, source, op, openModal) {
     clear()
     form.replaceChildren()
   }, { once: true })
+
+  /** The source has to exist before Core can record the answer, so it is sent once the source is connected. */
+  function answerHistory() {
+    if (!budget) return
+    return ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/history-consent`, {
+      decision: readHistory ? 'approved' : 'declined',
+      ...(readHistory ? { maxLookbackDays: budget.maxLookbackDays ?? 14, maxItems: budget.maxItems ?? 200 } : {}),
+    })
+  }
 
   function bindOauthButtons() {
     const ack = form.querySelector('[data-sx-source-ack]')
@@ -380,14 +399,6 @@ function sourceDialog(ctx, source, op, openModal) {
         error().textContent = ''
         if (statusEl) statusEl.textContent = t('source_oauth_waiting')
         try {
-          if (budget && curAck?.checked) {
-            consentedHistory = true
-            await ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/history-consent`, {
-              decision: 'approved',
-              maxLookbackDays: budget.maxLookbackDays ?? 14,
-              maxItems: budget.maxItems ?? 200,
-            }).catch(() => null)
-          }
           const oauthBody = {}
           const clientIdVal = (form.querySelector('[data-sx-oauth-client-id]')?.value ?? form.elements.clientId?.value ?? '').trim()
           const appTokenVal = form.elements.appToken?.value?.trim()
@@ -418,6 +429,7 @@ function sourceDialog(ctx, source, op, openModal) {
             if (st.status === 'connected') {
               stopOauthPoll()
               if (statusEl) statusEl.textContent = t('source_oauth_connected')
+              await answerHistory()?.catch(() => null)
               ctx.reloadSources()
               close()
               await ctx.refresh()
@@ -462,6 +474,8 @@ function sourceDialog(ctx, source, op, openModal) {
       button.disabled = true
       ack.addEventListener('change', () => { button.disabled = !ack.checked })
     }
+    const historyBox = form.querySelector('[data-sx-source-history]')
+    if (historyBox) historyBox.onchange = () => { readHistory = historyBox.checked }
     bindOauthButtons()
     form.querySelector('input')?.focus()
   }
@@ -495,8 +509,6 @@ function sourceDialog(ctx, source, op, openModal) {
     const localBox = form.querySelector('[data-sx-source-local]')
     if (trustBox) savedTrusted = trustBox.checked
     if (localBox) savedLocalOnly = localBox.checked
-    if (budget && ack?.checked) consentedHistory = true
-    const historyBudgetApproved = budget ? consentedHistory : false
     if (ack) {
       ack.checked = false
       ack.disabled = true
@@ -505,15 +517,12 @@ function sourceDialog(ctx, source, op, openModal) {
     try {
       const encId = encodeURIComponent(id)
       if (source.registryOnly) {
-        if (!disconnect && budget) {
-          await ctx.apiPost(`/core/sources/${encId}/history-consent`, {
-            decision: historyBudgetApproved ? 'approved' : 'declined',
-            ...(historyBudgetApproved ? {
-              maxLookbackDays: budget.maxLookbackDays ?? 14,
-              maxItems: budget.maxItems ?? 200,
-            } : {}),
+        if (source.proposed && !disconnect) {
+          await ctx.apiPost(`/core/sources/${encId}/approve`, {
+            fields: Object.fromEntries(Object.entries(body).filter(([, value]) => value !== '')),
+            history: readHistory ? 'approved' : 'declined',
           })
-        }
+        } else if (!disconnect) await answerHistory()
         await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
           enabled: !disconnect,
           ...(typeof savedTrusted === 'boolean' ? { trusted: savedTrusted } : {}),
@@ -527,15 +536,7 @@ function sourceDialog(ctx, source, op, openModal) {
       const response = await ctx.apiPost(`/core/sources/${encId}/${op}`, body)
       const isConnected = response?.result?.state === 'connected' || response?.source?.phase === 'connected'
       if (!disconnect && (isConnected || source.declaredPolicy)) {
-        if (budget) {
-          await ctx.apiPost(`/core/sources/${encId}/history-consent`, {
-            decision: historyBudgetApproved ? 'approved' : 'declined',
-            ...(historyBudgetApproved ? {
-              maxLookbackDays: budget.maxLookbackDays ?? 14,
-              maxItems: budget.maxItems ?? 200,
-            } : {}),
-          }).catch(() => null)
-        }
+        if (isConnected) await answerHistory()?.catch(() => null)
         if (typeof savedTrusted === 'boolean' || typeof savedLocalOnly === 'boolean') {
           await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
             ...(typeof savedTrusted === 'boolean' ? { trusted: savedTrusted } : {}),
@@ -565,7 +566,7 @@ function sourceDialog(ctx, source, op, openModal) {
     } catch (failure) {
       if (modal.open) {
         const reason = disconnect ? 'disconnect_failed' : rejection[failure?.status] ?? 'submit_failed'
-        error().textContent = t('source_' + reason)
+        error().textContent = failure?.status === 422 && source.proposed ? failure.message : t('source_' + reason)
         if (ack) ack.disabled = false
         inputs.forEach(input => { input.disabled = false })
         form.querySelector('input')?.focus()
@@ -584,7 +585,7 @@ function sourceDialog(ctx, source, op, openModal) {
   })
   if (disconnect) {
     show(`<strong>${esc(account?.label || name)}</strong><div class="sx-action-warnings">${t('source_erase')}</div>`, 'source_confirm_erase')
-  } else if (acknowledge || source.configFields?.length) {
+  } else if (acknowledge || budget || source.configFields?.length) {
     const declFields = source.configFields?.length ? setupFields(esc, source, { step: 'configure', fields: source.configFields, oauthUrl: source.oauthUrl }) : ''
     const budgetHtml = budget ? `<div class="panel-card" style="padding:10px">
       <strong>${esc(t('source_history_budget_title'))}</strong>
@@ -593,6 +594,7 @@ function sourceDialog(ctx, source, op, openModal) {
         items: budget.maxItems ?? 200,
         cost: budget.estimatedEventQuotaCost ?? 20,
       }))}</div>
+      <label class="row text-xs"><input type="checkbox" autocomplete="off" data-sx-source-history> ${esc(t('source_history_budget_ack'))}</label>
     </div>` : ''
     const policyHtml = source.declaredPolicy ? `<div class="stack-sm text-xs" style="padding:10px;border-radius:10px;background:var(--sm-surface-2,#F6EDE2)">
       <label class="row"><input type="checkbox" data-sx-source-trusted ${source.trusted ? 'checked' : ''}> <strong>${esc(t('source_trust_toggle'))}</strong></label>
@@ -600,9 +602,10 @@ function sourceDialog(ctx, source, op, openModal) {
     </div>` : ''
     const ackHtml = acknowledge ? `<div class="sx-action-warnings">
       <strong>${source.risk}</strong><p>${esc(source.note)}</p>
-      <label><input type="checkbox" required autocomplete="off" data-sx-source-ack> ${esc(t(budget ? 'source_history_budget_ack' : 'source_ack'))}</label>
+      <label><input type="checkbox" required autocomplete="off" data-sx-source-ack> ${esc(t('source_ack'))}</label>
     </div>` : ''
-    show(`${declFields}${budgetHtml}${policyHtml}${ackHtml}`, 'settings_install')
+    const failedHtml = source.lastFailure ? `<div class="text-xs">${esc(source.lastFailure)}</div>` : ''
+    show(`${failedHtml}${declFields}${budgetHtml}${policyHtml}${ackHtml}`, 'settings_install')
   } else {
     show('', 'tree_retry')
     return submit()

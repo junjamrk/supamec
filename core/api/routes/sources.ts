@@ -12,6 +12,7 @@ import type { McpServerEndpointSpec, McpSourceMapping, SourceDeclaration } from 
 import { getLaunchAgentStatus, installLaunchAgent, uninstallLaunchAgent } from '../../../launchd/service.ts'
 import { reply } from '../contract.ts'
 import { readJsonOptional, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
+import { SourceSampleError } from '../../connectors/source-proposals.ts'
 import { disconnectSource, installSource, listSources } from './sources.contract.ts'
 
 const policyPatchSchema = z.object({
@@ -24,6 +25,11 @@ const historyConsentSchema = z.object({
   decision: z.enum(['approved', 'declined']),
   maxLookbackDays: z.number().int().min(1).max(90).optional(),
   maxItems: z.number().int().min(1).max(10_000).optional(),
+}).strict()
+
+const approvalSchema = z.object({
+  fields: z.record(z.string(), z.union([z.string().max(8192), z.number(), z.boolean()])).default({}),
+  history: z.enum(['approved', 'declined']),
 }).strict()
 
 const daemonActionSchema = z.object({
@@ -202,6 +208,8 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
         trusted: item.trusted,
         localOnly: item.localOnly,
         enabled: item.enabled,
+        proposed: item.proposed,
+        ...(item.proposed && item.sampleVerification ? { lastFailure: item.sampleVerification.failureReason } : {}),
         historyConsentStatus: item.historyConsentStatus,
         historyBudget: item.historyBudget,
         sampleVerification: item.sampleVerification,
@@ -339,6 +347,34 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
       }
     }
 
+    if (path.length === 5 && path[3] && (path[4] === 'approve' || path[4] === 'dismiss') && req.method === 'POST') {
+      const { runtime, registry } = buildSourceServices(ctx)
+      if (!registry.get(owner, path[3])?.proposed) {
+        respond(res, 404, { error: 'Unknown proposal' })
+        return true
+      }
+      if (path[4] === 'dismiss') {
+        registry.remove(owner, path[3], deps.vault)
+        respond(res, 200, { ok: true })
+        return true
+      }
+      const parsed = approvalSchema.safeParse(await readJsonOptional(req) ?? {})
+      if (!parsed.success) {
+        respond(res, 400, { error: 'Invalid approval payload' })
+        return true
+      }
+      try {
+        const source = await runtime.approvals.approve(owner, path[3], parsed.data)
+        // The first read should not wait for the next poll.
+        if (source.declaration.transport !== 'webhook') void runtime.renewSourceSubscription(path[3], nowMs).catch(() => undefined)
+        respond(res, 200, { source })
+      } catch (error) {
+        if (!(error instanceof SourceSampleError)) throw error
+        respond(res, 422, { error: error.message, code: 'source_sample_failed' })
+      }
+      return true
+    }
+
     if (path.length === 5 && path[3] && path[4] === 'policy' && req.method === 'PATCH') {
       const parsed = policyPatchSchema.safeParse(await readJsonOptional(req) ?? {})
       if (!parsed.success) {
@@ -357,7 +393,9 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
 
     if (path.length === 5 && path[3] && path[4] === 'history-budget' && req.method === 'GET') {
       const limits = deps.store.context.services.usage?.limits
-      const estimatedItemCount = Math.max(0, Number(url.searchParams.get('estimatedItems') ?? 100) || 100)
+      const declared = buildSourceServices(ctx).registry.get(owner, path[3])?.historyBudget
+        ?? service?.getDeclaration(path[3])?.initialHistoryBudget
+      const estimatedItemCount = Math.max(0, Number(url.searchParams.get('estimatedItems') ?? declared?.maxItems ?? 100) || 100)
       const requestedLookbackDays = Number(url.searchParams.get('lookbackDays') ?? 14) || 14
       const preview = limits
         ? limits.estimateHistoryBackfill({
@@ -504,19 +542,15 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
       }
       if (reg.declaration.transport === 'mcp_readonly_tool') {
         const resPoll = await mcpService.pollSource(owner, path[3])
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else if (reg.declaration.transport === 'http_poll') {
         const resPoll = await genericDrivers.pollHttpSource(owner, path[3])
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else if (reg.declaration.transport === 'local_file') {
         const resPoll = genericDrivers.readLocalFileSource(owner, path[3])
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else if (reg.declaration.transport === 'cron_synthetic') {
         const resPoll = genericDrivers.tickCronSource(owner, path[3], nowMs)
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else {
         respond(res, 400, { error: 'Source transport does not support manual polling' })

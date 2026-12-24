@@ -23,6 +23,8 @@ export class RuntimeServices {
   readingModels?: ReadingModels
   /** Typed questions to the owner's agent. Always present in a running engine. */
   judge?: AgentJudge
+  /** The owner's inbox, its worker, and what hangs off them. One per store. */
+  inboxSourceRuntime?: import('./connectors/inbox-runtime.ts').InboxSourceRuntime
   briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
   readingDepth?: {

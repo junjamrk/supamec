@@ -12,6 +12,7 @@ import type {
   InboxPort,
   InboxWorkerPoolPolicy,
   NormalizedSourceItem,
+  SourceReceipt,
   TrustDomain,
 } from '../contracts/plan-to-nine.ts'
 import type { Change, Ref } from '../domain.ts'
@@ -30,6 +31,8 @@ export interface InboxCursorRecord {
 }
 
 export interface UnifiedInboxOptions {
+  /** Something new is in the inbox. The write may still be inside a transaction. */
+  readonly onEnqueued?: () => void
   readonly nowMs?: () => number
   readonly policy?: Partial<Omit<InboxWorkerPoolPolicy, 'singleSqliteWriter'>>
 }
@@ -112,9 +115,11 @@ export class UnifiedInbox implements InboxPort {
   readonly policy: InboxWorkerPoolPolicy
   private readonly db: DatabaseSync
   private readonly nowMs: () => number
+  private readonly onEnqueued?: () => void
 
   constructor(db: DatabaseSync, options: UnifiedInboxOptions = {}) {
     this.db = db
+    this.onEnqueued = options.onEnqueued
     this.nowMs = options.nowMs ?? (() => Date.now())
     const maxDomains = Math.max(1, Math.min(4, Math.floor(options.policy?.maxConcurrentTrustDomains ?? DEFAULT_POLICY.maxConcurrentTrustDomains)))
     this.policy = {
@@ -183,32 +188,21 @@ export class UnifiedInbox implements InboxPort {
         const inserted = this.db.prepare('SELECT * FROM inbox_entries WHERE inbox_id = ?').get(inboxId) as Record<string, unknown>
         results.push({ entry: rowToEntry(inserted), deduplicated: false })
       }
+      if (results.some(result => !result.deduplicated)) this.onEnqueued?.()
       return results
     })
   }
 
-  reclaimExpiredLeases(owner: string, nowMs = this.nowMs()): number {
-    return withStoreSavepoint(this.db, () => {
-      const res = this.db.prepare(`
-        UPDATE inbox_entries
-        SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?
-        WHERE owner = ? AND status = 'leased' AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?
-      `).run(nowMs, owner, nowMs)
-      return Number(res.changes ?? 0)
-    })
+  /** Put back what a worker that no longer exists had taken. */
+  releaseLeases(owner: string, nowMs = this.nowMs()): void {
+    this.db.prepare(`
+      UPDATE inbox_entries SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?
+      WHERE owner = ? AND status = 'leased'
+    `).run(nowMs, owner)
   }
 
-  /** Renew an active batch lease to prevent duplicate execution on long-running LLM turns (B2). */
-  renewLease(leaseId: string, nowMs = this.nowMs(), ttlMs = this.policy.leaseTtlMs): number {
-    return withStoreSavepoint(this.db, () => {
-      const expiresAtMs = nowMs + Math.max(1_000, Math.floor(ttlMs))
-      const res = this.db.prepare(`
-        UPDATE inbox_entries
-        SET lease_expires_at_ms = ?, updated_at_ms = ?
-        WHERE lease_id = ? AND status = 'leased'
-      `).run(expiresAtMs, nowMs, leaseId)
-      return Number(res.changes ?? 0)
-    })
+  postpone(inboxId: string, untilMs: number): void {
+    this.db.prepare("UPDATE inbox_entries SET eligible_at_ms = ? WHERE inbox_id = ? AND status = 'queued'").run(untilMs, inboxId)
   }
 
   leaseNextDomainBatch(options: {
@@ -593,6 +587,7 @@ export class UnifiedInbox implements InboxPort {
     readonly localOnly?: boolean
     readonly live?: boolean
     readonly receivedAtMs?: number
+    readonly receipt?: SourceReceipt
   }): InboxEnqueueResult {
     const { change, owner, sourceId, ownerRef } = input
     const convKind = change.conversationKind ?? 'group'
@@ -649,6 +644,7 @@ export class UnifiedInbox implements InboxPort {
         isSelf: change.isSelf,
         mentionsOrRepliesToOwner: mentionsOwner || repliesToOwner,
         plainExcerpt: text.slice(0, 512),
+        ...(input.receipt ? { receipt: input.receipt } : {}),
       },
     })
   }
@@ -662,6 +658,7 @@ export class UnifiedInbox implements InboxPort {
     readonly sessionId?: string
     readonly matterId?: string
     readonly receivedAtMs?: number
+    readonly receipt?: SourceReceipt
   }): InboxEnqueueResult {
     const { owner, item, trusted, localOnly } = input
     // B1/F5 (#12): Derive undated item revisions strictly from canonical content (NEVER poll nowMs) so re-polls deduplicate!
@@ -677,7 +674,8 @@ export class UnifiedInbox implements InboxPort {
     return this.enqueue({
       owner,
       sourceId: item.sourceId,
-      externalId: item.id,
+      // One archived change is one arrival, however many changes the same item goes through.
+      externalId: input.receipt?.event ?? item.id,
       revision,
       sessionId: input.sessionId ?? item.sessionKey,
       streamRef: item.ref,
@@ -700,6 +698,7 @@ export class UnifiedInbox implements InboxPort {
         title: item.title,
         ...(item.body ? { body: item.body } : {}),
         attributes: item.attributes,
+        ...(input.receipt ? { receipt: input.receipt } : {}),
       },
     })
   }

@@ -28,12 +28,21 @@ export interface TrustDomain {
   readonly appId?: string
 }
 
+/** Where an archived message or item came from, so the reader can re-authorize and load it instead of trusting a copy. */
+export interface SourceReceipt {
+  readonly connector: string; readonly member: Ref; readonly version: string
+  readonly stream: Ref; readonly event: Ref; readonly live: boolean
+  /** The source's own declaration says this item asks something of the owner. */
+  readonly asksOwner?: boolean
+}
+
 export type InboxPayload =
   | {
       readonly kind: 'chat_change'; readonly streamRef: Ref | string; readonly messageRef?: Ref | string
       readonly authorRef: Ref | string; readonly conversationKind: 'dm' | 'group' | 'topic' | 'agent'
       readonly changeKind: 'message.created' | 'message.edited' | 'message.recalled' | 'reaction.added' | 'read.updated'
       readonly isSelf: boolean; readonly mentionsOrRepliesToOwner: boolean; readonly plainExcerpt?: string; readonly rawRef?: string
+      readonly receipt?: SourceReceipt
     }
   | {
       readonly kind: 'observation_v1'; readonly itemId: string; readonly status: SourceItemLifecycleStatus
@@ -42,7 +51,7 @@ export type InboxPayload =
   | {
       readonly kind: 'poll_item'; readonly itemId: string; readonly status: SourceItemLifecycleStatus
       readonly ref: Ref | string; readonly title: string; readonly body?: string; readonly cursor?: string
-      readonly attributes?: Readonly<Record<string, unknown>>
+      readonly attributes?: Readonly<Record<string, unknown>>; readonly receipt?: SourceReceipt
     }
   | {
       readonly kind: 'webhook'; readonly deliveryId: string; readonly eventType: string; readonly signatureVerified: boolean
@@ -157,6 +166,17 @@ export interface SourceItemSchema {
   readonly titleField?: string; readonly bodyField?: string; readonly occurredAtField?: string
   readonly sessionKeyField?: string; readonly counterpartField?: string; readonly crossRefsField?: string
   readonly attributes?: Readonly<Record<string, SourceItemAttributeSchema>>
+  /** Which item states mean the owner personally has to act. Without it, items are stored and shown but never become to-dos. */
+  readonly ownerAction?: SourceOwnerActionRule
+}
+
+export interface SourceOwnerActionRule {
+  /** Item field to read. An array field matches when any of its values does. */
+  readonly field: string
+  /** Values that put the item on the owner's to-do list, for example `review_requested`. */
+  readonly opens: readonly string[]
+  /** Values that mean the owner has already done it. */
+  readonly closes?: readonly string[]
 }
 
 export interface SourceRiskManifest {
