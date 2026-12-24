@@ -10,7 +10,7 @@ import { ClueLinker, episodeAnchors } from '../perception/clues/linker.ts'
 import type { EpisodeRecord } from '../perception/types.ts'
 import { migrate } from '../storage/migrate.ts'
 import { MIGRATIONS } from '../storage/migrations/index.ts'
-import { bcubed, linkMessages, syntheticWorld } from '../tools/eval/clue-eval.ts'
+import { bcubed, evaluateRelationBench, linkMessages, RELATION_BENCH_CASES, syntheticWorld } from '../tools/eval/clue-eval.ts'
 
 function db() {
   const d = new DatabaseSync(':memory:')
@@ -172,5 +172,20 @@ describe('clue evaluation harness', () => {
       at('weekly', 'This week: OPS-1 done, acme/app#7 in review, OPS-9 blocked by OPS-1', 4),
     ])
     assert.equal(new Set(['a', 'b', 'c', 'weekly'].map(clusterOf)).size, 4)
+  })
+
+  it('asks the live relation question and scores each kind, direction included', async () => {
+    const asked: string[] = []
+    const model = { model: 'stand-in', generate: async (req: { context: string }) => {
+      asked.push(req.context)
+      const { items, questions } = JSON.parse(req.context) as { items: { id: string }[]; questions: Record<string, { type: string }> }
+      return { items: items.map(({ id }) => ({ id, answers: Object.fromEntries(Object.entries(questions)
+        .map(([name, q]) => [name, name === 'relation' ? 'wait_A' : name === 'progress' ? 'unrelated' : name === 'same_matter' ? 'none' : name === 'urgency' ? 'low' : q.type === 'boolean' ? false : 'none'])) })) }
+    } } as unknown as Parameters<typeof evaluateRelationBench>[0]
+    const result = await evaluateRelationBench(model)
+    assert.ok(asked[0]!.includes('This task cannot start until A is done.'))
+    assert.equal(result.total, RELATION_BENCH_CASES.length)
+    assert.equal(result.passed, RELATION_BENCH_CASES.filter(c => c.expected === 'wait_A').length)
+    assert.ok(result.missed.some(m => m.expected === 'blocks_A'), 'the opposite direction is a miss')
   })
 })
