@@ -677,8 +677,7 @@ export async function handleAppEvents(req: IncomingMessage, res: ServerResponse,
       if (Date.parse(signal.observedAt) > now) return fail(400, 'Future observation')
       signal.fields = Object.fromEntries(Object.keys(signal.fields).sort().map((k) => [k, signal.fields[k]!]))
       if (Buffer.byteLength(JSON.stringify(signal)) > 16_384) return fail(413, 'Observation too large')
-      result = queue.log.publish(signal, now)
-      if (result.status === 'pending') queue.wake()
+      result = queue.publish(signal, now)
     } else {
       const { subject, revision } = lookupAppEventReceipt.spec.body.parse(body)
       result = queue.log.eventReceipt(subject, revision)

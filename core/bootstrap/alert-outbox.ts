@@ -1,12 +1,7 @@
-import type { DrainResult, EnqueueOutboxInput, OutboxScheduledItem, OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'
-import type { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
+import type { DrainResult, EnqueueOutboxInput, OutboxScheduledItem } from '../proactivity/scheduler/outbox-scheduler.ts'
 import { deliverAlert, type AlertCandidate, type AlertHost } from './session-alerts.ts'
 
-interface AlertRuntime { readonly outbox: OutboxScheduler; readonly decisionLog: DecisionLogStore }
-
-function runtimeOf({ store }: AlertHost): AlertRuntime | undefined {
-  return (store.context.services as unknown as { inboxSourceRuntime?: AlertRuntime }).inboxSourceRuntime
-}
+const runtimeOf = ({ store }: AlertHost) => store.context.services.inboxSourceRuntime
 
 const keyOf = (candidate: AlertCandidate) => candidate.type === 'waiting' ? `waiting:${candidate.room}`
   : candidate.type === 'chat' ? `deadline:${candidate.id}:${candidate.due}`

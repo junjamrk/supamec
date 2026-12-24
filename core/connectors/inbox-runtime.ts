@@ -14,9 +14,18 @@ import { SourceItemMatterBridge } from './matter-bridge.ts'
 import { McpSourceService } from './mcp-source.ts'
 import { UnifiedInbox } from './unified-inbox.ts'
 
+/** Source id prefix of deliveries addressed to a pack rather than to a declared source. */
+export const PACK_WEBHOOK = 'webhook:'
+
 interface InboxHandlers {
   /** Apply the wake rules to one archived message or item and hand it to the reader if they say so. */
   readonly onArrival?: (receipt: SourceReceipt, entry: InboxEntry) => ArrivalOutcome
+  /** An app's or pack's observation. */
+  readonly onObservation?: (entry: InboxEntry) => ArrivalOutcome
+  /** A verified delivery to a pack. */
+  readonly onPackWebhook?: (entry: InboxEntry) => Promise<ArrivalOutcome>
+  /** An item of a declared source. */
+  readonly onItem?: (entry: InboxEntry) => ArrivalOutcome
   readonly onTimerDue?: (entry: InboxEntry) => Promise<ArrivalOutcome> | ArrivalOutcome
   /** A batch is done and what the clients show may have changed. */
   readonly onSettled?: () => void
@@ -74,7 +83,7 @@ export class InboxSourceRuntime {
     this.vault = options.vault
     this.handlers = options
 
-    this.inbox = new UnifiedInbox(options.db, { nowMs: this.nowMs, policy: { coalesceWindowMs: 0 } })
+    this.inbox = new UnifiedInbox(options.db, { nowMs: this.nowMs, policy: { coalesceWindowMs: 0 }, onEnqueued: () => this.notifyEnqueued() })
     this.timers = new TimerService(options.db, { nowMs: this.nowMs })
     this.outbox = new OutboxScheduler(options.db, { nowMs: this.nowMs, policy: options.outboxPolicy })
     this.decisionLog = new DecisionLogStore(options.db, { nowMs: this.nowMs })
@@ -94,7 +103,6 @@ export class InboxSourceRuntime {
       bridge: this.bridge,
       vault: this.vault,
       nowMs: this.nowMs,
-      onEnqueued: () => this.notifyEnqueued(),
     })
     this._genericDrivers = new GenericSourceDrivers({
       registry: this.registry,
@@ -102,7 +110,6 @@ export class InboxSourceRuntime {
       bridge: this.bridge,
       vault: this.vault,
       nowMs: this.nowMs,
-      onEnqueued: () => this.notifyEnqueued(),
     })
     this.worker = new InboxWorker({
       inbox: this.inbox,
@@ -132,16 +139,14 @@ export class InboxSourceRuntime {
         bridge: this.bridge,
         vault: this.vault,
         nowMs: this.nowMs,
-        onEnqueued: () => this.notifyEnqueued(),
-      })
+        })
       this._genericDrivers = new GenericSourceDrivers({
         registry: this.registry,
         inbox: this.inbox,
         bridge: this.bridge,
         vault: this.vault,
         nowMs: this.nowMs,
-        onEnqueued: () => this.notifyEnqueued(),
-      })
+        })
     }
     if (patch.outboxPolicy) this.outbox.updatePolicy(patch.outboxPolicy)
     this.handlers = { ...this.handlers, ...patch }
@@ -149,7 +154,7 @@ export class InboxSourceRuntime {
   }
 
   /** Wake the worker once whatever is being written has been committed. */
-  notifyEnqueued(): void {
+  private notifyEnqueued(): void {
     if (this.pumpScheduled) return
     this.pumpScheduled = true
     queueMicrotask(() => {
@@ -179,7 +184,6 @@ export class InboxSourceRuntime {
     } else {
       throw new Error(`Source '${sourceId}' transport '${transport}' does not support direct subscription renewal`)
     }
-    this.notifyEnqueued()
   }
 
   private arrive(entry: InboxEntry): ArrivalOutcome | Promise<ArrivalOutcome> {
@@ -188,7 +192,11 @@ export class InboxSourceRuntime {
       return this.handlers.onArrival?.(payload.receipt, entry) ?? { state: 'silent', reason: 'no_reader' }
     }
     if (payload.kind === 'timer_due') return this.handlers.onTimerDue?.(entry) ?? { state: 'later', reason: 'no_handler' }
-    return { state: 'silent', reason: 'stored' }
+    if (payload.kind === 'observation_v1') return this.handlers.onObservation?.(entry) ?? { state: 'later', reason: 'no_handler' }
+    if (payload.kind === 'webhook' && entry.sourceId.startsWith(PACK_WEBHOOK)) {
+      return this.handlers.onPackWebhook?.(entry) ?? { state: 'later', reason: 'no_handler' }
+    }
+    return this.handlers.onItem?.(entry) ?? { state: 'silent', reason: 'stored' }
   }
 
   /**

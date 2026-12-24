@@ -541,6 +541,11 @@ export class DeclarativeSourceRegistry {
     return this.getItem(owner, item.sourceId, item.id) ?? { ...item, owner, sessionKey, matterId: matterId ?? null, contentHash, transitionSeq, updatedAtMs: nowMs }
   }
 
+  linkItem(owner: string, sourceId: string, itemId: string, matterId: string): void {
+    this.db.prepare('UPDATE source_items SET matter_id = ? WHERE owner = ? AND source_id = ? AND item_id = ?')
+      .run(matterId, owner, sourceId, itemId)
+  }
+
   listItems(owner: string, sourceId: string, opts: { sessionKey?: string; limit?: number } = {}): readonly PersistedSourceItem[] {
     const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 60)))
     const rows = this.db.prepare(`

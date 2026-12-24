@@ -634,7 +634,6 @@ export function enqueueRunnerChangeToInbox(params: {
       receipt,
     })
   }
-  inboxRuntime?.notifyEnqueued()
 }
 
 export function duplicateOfficialIdsForBatch(

@@ -20,6 +20,8 @@ export class RuntimeServices {
   workspaceSensor?: ActiveWorkspaceSensor
   modelRouter?: ModelRouter
   readingModels?: ReadingModels
+  /** The owner's inbox, its worker, and what hangs off them. One per store. */
+  inboxSourceRuntime?: import('./connectors/inbox-runtime.ts').InboxSourceRuntime
   briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
   readingDepth?: {

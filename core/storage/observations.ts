@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { formatRef } from '../domain.ts'
 import type { SignalV1, ObservationSourceV1 } from '../connectors/observation-source.ts'
+import { withStoreSavepoint } from './savepoint.ts'
 import type { Store } from './store.ts'
 import type { Example, Recall, VerifiedLesson } from '../knowledge/evolution/transfer.ts'
 
@@ -67,7 +68,7 @@ export class ObservationStore {
     }
   }
   save(items:SignalV1[], now:number, baseline:boolean) {
-    this.store.transaction(()=>{
+    withStoreSavepoint(this.db, ()=>{
       this.insert(items,now,baseline)
       this.db.prepare(`INSERT INTO app_source_checkpoint VALUES(?,?,?,?,?)
         ON CONFLICT(owner,source,installation) DO UPDATE SET grant_version=excluded.grant_version,scanned_at=excluded.scanned_at`)
@@ -76,7 +77,7 @@ export class ObservationStore {
   }
   // Push may arrive out of order. It never advances the independent pull checkpoint.
   publish(item:SignalV1, now:number) {
-    return this.store.transaction(()=>{
+    return withStoreSavepoint(this.db, ()=>{
       this.insert([item],now,false)
       const receipt = this.eventReceipt(item.subject,item.revision)
       if (!receipt) throw new ObservationConflict('Revision belongs to a previous grant')
@@ -94,7 +95,7 @@ export class ObservationStore {
     return {eventId,status:String(row.status),evidenceId}
   }
   revoke() {
-    this.store.transaction(()=>{
+    withStoreSavepoint(this.db, ()=>{
       this.db.prepare('DELETE FROM app_source_checkpoint WHERE '+scoped).run(...this.scope)
       this.db.prepare("UPDATE app_observations SET status='revoked' WHERE "+scoped+" AND status IN ('running','pending')").run(...this.scope)
     })

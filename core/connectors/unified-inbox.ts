@@ -31,6 +31,8 @@ export interface InboxCursorRecord {
 }
 
 export interface UnifiedInboxOptions {
+  /** Something new is in the inbox. The write may still be inside a transaction. */
+  readonly onEnqueued?: () => void
   readonly nowMs?: () => number
   readonly policy?: Partial<Omit<InboxWorkerPoolPolicy, 'singleSqliteWriter'>>
 }
@@ -113,9 +115,11 @@ export class UnifiedInbox implements InboxPort {
   readonly policy: InboxWorkerPoolPolicy
   private readonly db: DatabaseSync
   private readonly nowMs: () => number
+  private readonly onEnqueued?: () => void
 
   constructor(db: DatabaseSync, options: UnifiedInboxOptions = {}) {
     this.db = db
+    this.onEnqueued = options.onEnqueued
     this.nowMs = options.nowMs ?? (() => Date.now())
     const maxDomains = Math.max(1, Math.min(4, Math.floor(options.policy?.maxConcurrentTrustDomains ?? DEFAULT_POLICY.maxConcurrentTrustDomains)))
     this.policy = {
@@ -184,6 +188,7 @@ export class UnifiedInbox implements InboxPort {
         const inserted = this.db.prepare('SELECT * FROM inbox_entries WHERE inbox_id = ?').get(inboxId) as Record<string, unknown>
         results.push({ entry: rowToEntry(inserted), deduplicated: false })
       }
+      if (results.some(result => !result.deduplicated)) this.onEnqueued?.()
       return results
     })
   }

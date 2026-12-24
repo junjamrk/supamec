@@ -1,3 +1,4 @@
+import type { ObservationRunner } from '../connectors/observation-runner.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
@@ -11,7 +12,6 @@ import { catalogScenarioSchema, type CatalogScenario } from './scenario-manifest
 import { upgradeInstalledGrant } from './migrate-installed-scenario.ts'
 import { encodeGrant, installedGrant, offerDigest, type StoredGrant } from './installed-scenario.ts'
 import type { ScenarioPack } from '../pack-ports.ts'
-import type { ObservationStore } from '../storage/observations.ts'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 export const appAction = z.enum(['install','enable','disable','update','uninstall'])
@@ -32,7 +32,7 @@ export interface AppHost {
   retire(pack:ScenarioPack):Promise<void>
   activity(pack:ScenarioPack):unknown
   review(pack:ScenarioPack,request:AppReview):Promise<unknown>
-  observationQueue?(pack:ScenarioPack):{log:ObservationStore; wake():void}
+  observationQueue?(pack:ScenarioPack):Pick<ObservationRunner,'log'|'publish'>
 }
 
 function directory(parent: string, name: string) {

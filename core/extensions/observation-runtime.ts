@@ -16,6 +16,7 @@ import type { AppGrant } from './scenario-compiler.ts'
 import type { CatalogScenario } from './scenario-manifest.ts'
 import type { AppHost, AppMarket, AppReview } from './app-market.ts'
 import type { PrepareLocalWorkflow } from './host-workflow.ts'
+import type { InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 
 type HostOptions = {
   publishVerified?: () => Promise<void>
@@ -25,6 +26,7 @@ type HostOptions = {
   configs?:Readonly<Record<string,Record<string,unknown>>>; reserved:string[]
   onError:(error:unknown)=>void
   localWorkflow?:PrepareLocalWorkflow
+  inbox:InboxSourceRuntime
 }
 type Assistant = CatalogScenario['assistants'][number]
 
@@ -37,6 +39,15 @@ export class ObservationRuntime implements AppHost {
   get localExecutionAvailable() { return !!this.deps.localWorkflow }
   async start() {
     this.unbind=this.deps.market?.bind(this)
+    const {inbox,clock,market}=this.deps
+    inbox.configure({onObservation:entry=>{
+      const runner=this.runners.get(entry.sourceId)
+      if (!runner?.active) return clock.now().getTime()-entry.receivedAtMs<3_600_000
+        ? {state:'later',reason:'source_not_mounted'} : {state:'silent',reason:'source_gone'}
+      runner.wake()
+      // An installed app put its assistants on this source. Anything else only runs the owner's matching automations.
+      return entry.sourceId.startsWith('app.') && market ? {state:'woke',reason:'app'} : {state:'silent',reason:'automation_rules'}
+    }})
     for (const pack of this.deps.registry.list()) await this.open(pack)
   }
   async close() {
@@ -72,7 +83,8 @@ export class ObservationRuntime implements AppHost {
       if (port.archive==='private' && !privateAccess) throw new Error('Private observations require owner access')
       const log=new ObservationStore(store,owner,id,port)
       const runner:ObservationRunner=new ObservationRunner(clock,port,log,
-        item=>this.run(pack,grant,runner,id,port,item),onError)
+        item=>this.run(pack,grant,runner,id,port,item),onError,
+        {store:this.deps.inbox.inbox,owner,sourceId:id})
       this.runners.set(id,runner)
       await runner.start()
     }

@@ -674,7 +674,7 @@ export function createEngine(configured: EngineOptions) {
         store,owner:ownerForKnowledge,clock:options.clock,registry:packRegistry,market:options.appMarket,
         privateAccess:!!access?.token && access.owner===ownerForKnowledge,configs:options.packConfigs,
         reserved:Object.keys(runtimeConnectors),scheduler:routineScheduler,decisions:evolutionService.decisions,
-        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,
+        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,inbox:store.context.services.inboxSourceRuntime!,
         onError:config?.onError ?? (err=>console.error('Observation failed',err)),
       })
       lifecycle.defer('observation_sources',()=>observations.close())

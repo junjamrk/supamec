@@ -39,6 +39,7 @@ export function clockSchedule(clock: Clock | undefined): InboxWorkerOptions['sch
 export class InboxWorker {
   private readonly options: InboxWorkerOptions
   private running?: Promise<void>
+  private again = false
   private cancelRetry?: () => void
   private stopped = false
 
@@ -51,8 +52,11 @@ export class InboxWorker {
   /** Work until nothing is due. Calling it again while it runs is free. */
   pump(): Promise<void> {
     if (this.stopped) return Promise.resolve()
-    return this.running ??= this.run().catch(this.options.onError).finally(() => {
+    this.again = true
+    return this.running ??= this.run().catch(this.options.onError).then(() => {
       this.running = undefined
+      // Asked again after the last look at the inbox but before this point.
+      if (this.again) return this.pump()
       this.arm()
     })
   }
@@ -66,6 +70,7 @@ export class InboxWorker {
   private async run() {
     const { inbox, owner, nowMs, handle, decisionLog, onError, settled } = this.options
     while (!this.stopped) {
+      this.again = false
       const lease = inbox.leaseNextDomainBatch({ owner, nowMs: nowMs(), maxEntries: 200, bypassCoalesce: true })
       if (!lease) return
       const processed: string[] = [], silent: string[] = [], later: string[] = []

@@ -119,6 +119,18 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       await obsRunner.start()
       await obsClock.advanceBy(60_000)
       assert.equal(store.rawDb.prepare("SELECT COUNT(*) AS n FROM inbox_entries WHERE source_id = 'obs.test'").get()?.n, 0)
+      // The next real change is announced once and waits for the inbox worker instead of running by itself.
+      let revision = 'r1'
+      const live: string[] = []
+      const pushSource = { ...obsSource, async read() { return { items: [{ subject: 'obs:item2', revision, observedAt: new Date(BASE_MS - 1_000).toISOString(), title: 'Live', fields: { status: 'new' } }], gaps: [] } } }
+      const pushClock = new VirtualClock(BASE_MS)
+      const pushRunner = new ObservationRunner(pushClock, pushSource, new ObservationStore(store, OWNER, 'obs.push', pushSource), async item => { live.push(item.signal.revision) }, err => { throw err }, { store: inbox, owner: OWNER, sourceId: 'obs.push' })
+      await pushRunner.start()
+      revision = 'r2'
+      await pushClock.advanceBy(120_000)
+      assert.deepEqual(live, ['r2'], 'a scan with nothing new resumes what is pending')
+      assert.equal(store.rawDb.prepare("SELECT COUNT(*) AS n FROM inbox_entries WHERE source_id = 'obs.push'").get()?.n, 1)
+      await pushRunner.stop()
       await obsRunner.stop()
     } finally { store.close() }
   })

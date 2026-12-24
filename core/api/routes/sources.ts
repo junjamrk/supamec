@@ -504,19 +504,15 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
       }
       if (reg.declaration.transport === 'mcp_readonly_tool') {
         const resPoll = await mcpService.pollSource(owner, path[3])
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else if (reg.declaration.transport === 'http_poll') {
         const resPoll = await genericDrivers.pollHttpSource(owner, path[3])
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else if (reg.declaration.transport === 'local_file') {
         const resPoll = genericDrivers.readLocalFileSource(owner, path[3])
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else if (reg.declaration.transport === 'cron_synthetic') {
         const resPoll = genericDrivers.tickCronSource(owner, path[3], nowMs)
-        runtime.notifyEnqueued()
         respond(res, 200, resPoll)
       } else {
         respond(res, 400, { error: 'Source transport does not support manual polling' })

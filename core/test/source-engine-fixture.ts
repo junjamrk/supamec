@@ -6,9 +6,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import type { TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
+import { CoreContext } from '../context.ts'
 import type { SourceAdapter } from '../connectors/source-adapter.ts'
 import { createEngine } from '../main.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
+import type { DecisionRequest } from '../reading/decision.ts'
+import type { DecisionResult, ReadingModels } from '../reading/models.ts'
+import type { Judgment } from '../reading/rubric.ts'
 import { InMemoryTestVault } from '../security/vault.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -23,6 +27,8 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
   /** The reply a judged inbound message gets. Its sender is then waiting for the owner. */
   reply?: string
   alerts?: boolean
+  /** What the owner's own agent concludes about an item of a declared source. */
+  judge?: (evidence: string) => Partial<Judgment>
 } = {}) {
   // The engine's own housekeeping runs on real intervals. Tests step them instead of sleeping.
   t.mock.timers.enable({ apis: ['setInterval'] })
@@ -46,9 +52,11 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
       } })) })
     },
   }
+  const judged: string[] = []
+  const context = new CoreContext()
   const dbPath = join(dir, 'state.sqlite')
   const engine = createEngine({
-    connectors: {}, capabilities: [], clock, dbPath, apiPort: 0,
+    context, connectors: {}, capabilities: [], clock, dbPath, apiPort: 0,
     security: { vault: new InMemoryTestVault() },
     sourceCatalog: { live: false, writeEnabled: false, adapters: [adapter] },
     personalAccess: { owner, token, canView: () => true },
@@ -72,6 +80,20 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
     },
   })
   const url = await engine.start()
+  if (opts.judge) {
+    const judge = opts.judge
+    // Stands in for the owner's agent program, which is not installed here.
+    context.services.readingModels = {
+      async decide(request: DecisionRequest) {
+        const answers = Object.fromEntries(request.items.map(({ id, evidence }) => {
+          judged.push(evidence)
+          const verdict: Judgment = { needs_owner: false, worth_knowing: false, commitment: false, urgency: 'normal', same_matter: 'none', answered: false, should_speak: false, ...judge(evidence) }
+          return [id, Object.fromEntries(Object.entries(verdict).map(([key, value]) => [key, typeof value === 'boolean' ? { type: 'boolean', value } : { type: 'choice', choice: value }]))]
+        }))
+        return { status: 'answered', answers } as unknown as DecisionResult
+      },
+    } as unknown as ReadingModels
+  }
   const request = await loopbackClient(t)
   const db = new DatabaseSync(dbPath)
   t.after(async () => { db.close(); await engine.stop(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
@@ -84,7 +106,7 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
   let heartbeat: { locked: boolean } | undefined
   const beat = async () => { if (heartbeat) await call('POST', '/api/presence', { ...heartbeat, idleSeconds: 0, canNotify: true, frontApp: 'Finder' }) }
   return {
-    clock, db, owner, asked,
+    clock, db, owner, asked, judged,
     call,
     /** What both clients do: connect, then send the owner's one answer about recent history. */
     async connect(id: string, history: 'approved' | 'declined') {

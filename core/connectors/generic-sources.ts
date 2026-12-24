@@ -74,7 +74,6 @@ export interface GenericDriversOptions {
   readonly vault?: SecretVault
   readonly fetchFn?: typeof fetch
   readonly nowMs?: () => number
-  readonly onEnqueued?: () => void
 }
 
 /**
@@ -91,7 +90,6 @@ export class GenericSourceDrivers {
   private readonly vault?: SecretVault
   private readonly fetchFn: typeof fetch
   private readonly nowMs: () => number
-  private readonly onEnqueued?: () => void
 
   constructor(options: GenericDriversOptions) {
     this.registry = options.registry
@@ -100,11 +98,6 @@ export class GenericSourceDrivers {
     this.vault = options.vault
     this.fetchFn = options.fetchFn ?? fetch
     this.nowMs = options.nowMs ?? (() => Date.now())
-    this.onEnqueued = options.onEnqueued
-  }
-
-  private notifyIfEnqueued(outcomes: readonly MatterTransitionOutcome[]): void {
-    if (outcomes.some(o => !o.deduplicated && !o.staleSkipped)) this.onEnqueued?.()
   }
 
   private resolveSecret(sourceId: string, fieldKey: string): string | null {
@@ -202,7 +195,6 @@ export class GenericSourceDrivers {
         budget: registered.historyBudget,
       },
     })
-    this.notifyIfEnqueued(outcomes)
     return { items, outcomes }
   }
 
@@ -272,7 +264,6 @@ export class GenericSourceDrivers {
       }
       return this.bridge.ingestItems(input.owner, input.sourceId, items, { nowMs: now })
     })
-    this.notifyIfEnqueued(outcomes)
     return { ok: true, outcomes }
   }
 
@@ -328,7 +319,6 @@ export class GenericSourceDrivers {
         budget: registered.historyBudget,
       },
     })
-    this.notifyIfEnqueued(outcomes)
     return { polledCount: items.length, outcomes }
   }
 
@@ -391,7 +381,6 @@ export class GenericSourceDrivers {
         budget: registered.historyBudget,
       },
     })
-    this.notifyIfEnqueued(outcomes)
     return { items, outcomes }
   }
 
@@ -469,7 +458,6 @@ export class GenericSourceDrivers {
       const outcomes = this.bridge.ingestItems(owner, sourceId, [item], { nowMs })
       return { fired: true, delayedByMs: match.delayedByMs ?? 0, outcomes }
     })
-    if (res.fired) this.notifyIfEnqueued(res.outcomes)
     return res
   }
 }

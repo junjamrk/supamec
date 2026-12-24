@@ -297,7 +297,6 @@ export interface McpSourceServiceOptions {
   readonly vault?: SecretVault
   readonly clientFactory?: McpClientFactory
   readonly nowMs?: () => number
-  readonly onEnqueued?: () => void
 }
 
 /**
@@ -315,7 +314,6 @@ export class McpSourceService {
   private readonly vault?: SecretVault
   private readonly clientFactory: McpClientFactory
   private readonly nowMs: () => number
-  private readonly onEnqueued?: () => void
 
   constructor(options: McpSourceServiceOptions) {
     this.registry = options.registry
@@ -324,7 +322,6 @@ export class McpSourceService {
     this.vault = options.vault
     this.clientFactory = options.clientFactory ?? defaultMcpClientFactory
     this.nowMs = options.nowMs ?? (() => Date.now())
-    this.onEnqueued = options.onEnqueued
   }
 
   private async openClient(
@@ -618,7 +615,6 @@ export class McpSourceService {
           budget: source.historyBudget,
         },
       })
-      if (outcomes.some(o => !o.deduplicated && !o.staleSkipped)) this.onEnqueued?.()
       return { polledCount: gated.items.length, outcomes, ...(nextCursor ? { nextCursor } : {}) }
     } finally {
       await client.close().catch(() => undefined)
