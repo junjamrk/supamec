@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { bootBrain } from './brain-daemon-fixture.ts'
+import { bootBrain, type ReaderCall } from './brain-daemon-fixture.ts'
 
 const nothing = { deltas: [] }
 type Brain = Awaited<ReturnType<typeof bootBrain>>
@@ -27,5 +27,105 @@ describe('the nightly job in agent mode', () => {
     await keepNote(brain)
     await brain.runNightly()
     assert.equal(brain.calls.some(c => c.purpose === 'nightly'), true)
+  })
+})
+
+/** Plays the owner's agent: files statements as knowledge, turns them into facts, and drafts from what it is given. */
+function learner(facts: (text: string) => Record<string, unknown> | undefined) {
+  return (call: ReaderCall) => {
+    const evidence = JSON.parse(call.evidence)
+    if (call.purpose === 'digest') {
+      const lines = (evidence.messages ?? evidence.lines ?? []) as Array<{ id: string, text: string }>
+      return { findings: lines.filter(line => !line.text.endsWith('?')).map(line => ({
+        id: line.id, kind: 'knowledge', summary: 'Office location', quote: line.text, related: null,
+      })) }
+    }
+    if (call.purpose === 'learn_facts') {
+      return { facts: (evidence.messages as Array<{ id: string, text: string }>).flatMap(({ id, text }) => {
+        const fact = facts(text)
+        return fact ? [{ id, about: 'speaker', name: null, quote: text, lasting: true, tellable: true, replaces: null, ...fact }] : []
+      }) }
+    }
+    if (call.purpose === 'nightly') return nothing
+    return { summary: 'A question', quote: evidence.text, dueAt: null, replyText: null, replyRisk: 'unsure' }
+  }
+}
+
+const office = (text: string) => /office/u.test(text) ? { topic: 'office', fact: /Lisbon/u.test(text) ? 'Lisbon' : 'Berlin' } : undefined
+
+describe('facts learned from conversations', () => {
+  it('uses a fact said only in a conversation when drafting to that person later, and lets a newer one replace it', async (t) => {
+    const brain = await bootBrain(t, learner(office))
+    brain.connectReader()
+    await brain.connectConversation()
+    const { say, peer } = brain.conversation
+    const facts = () => brain.store.rawDb.prepare("SELECT count(*) AS n FROM reading_findings WHERE kind='knowledge'").get()!.n
+    /** Direct messages are summarised a quarter of an hour after they are judged. */
+    const readAndLearn = async (count: number) => {
+      const judged = () => Number(brain.store.rawDb.prepare('SELECT count(*) AS n FROM reading_items WHERE judged_at IS NOT NULL').get()!.n)
+      const waiting = Number(brain.store.rawDb.prepare('SELECT count(*) AS n FROM events').get()!.n)
+      await brain.eventually(() => judged() >= Math.max(waiting, 2 * count - 1), 'the judgment')
+      await brain.clock.advanceBy(16 * 60_000)
+      await brain.eventually(() => facts() === count, 'the finding')
+      await brain.runNightly()
+    }
+    const lastDraft = () => brain.calls.findLast(call => call.purpose === 'reply_draft')?.evidence ?? ''
+
+    say('peer', 'I work from the Berlin office now.')
+    await readAndLearn(1)
+    say('peer', 'Where should we meet next week?')
+    await brain.eventually(() => lastDraft().includes('Where should we meet'), 'the draft')
+    assert.match(lastDraft(), /"key":"office","value":"Berlin"/u)
+
+    say('peer', 'We moved, I am working from the Lisbon office.')
+    await readAndLearn(2)
+    say('peer', 'Can you visit us?')
+    await brain.eventually(() => lastDraft().includes('Can you visit'), 'the second draft')
+    assert.match(lastDraft(), /"key":"office","value":"Lisbon"/u)
+    assert.doesNotMatch(lastDraft(), /"value":"Berlin"/u)
+
+    const slug = brain.store.context.services.twinDirectory!.pageSlug(brain.owner, { accountId: brain.conversation.me, participantRef: peer })!
+    const page = brain.daemon.dualBrain()!.readPage('work', slug, 'owner')!
+    assert.match(page.compiledTruth, /3 received, 0 sent/u, 'the directory keeps its part of the page')
+    assert.match(page.compiledTruth, /office\*\*: Lisbon \[历史演进: 原值 Berlin/u)
+    const history = brain.store.claims.queryClaims({ owner: brain.owner, brain: 'work', subjectIds: [slug], status: 'all' })
+    assert.deepEqual(history.map(c => [c.value, c.status, c.trustTag, Boolean(c.tValidTo)]).sort(),
+      [['Berlin', 'superseded', 'agent_consolidated', true], ['Lisbon', 'active', 'agent_consolidated', false]])
+    assert.equal(brain.store.claims.queryClaims({ owner: brain.owner, brain: 'work', status: 'contested' }).length, 0)
+
+    await brain.api(`/api/sources/${brain.conversation.adapter.id}/disconnect`, { body: { erase: true } })
+    await brain.runNightly()
+    assert.doesNotMatch(brain.daemon.dualBrain()!.readPage('work', slug, 'owner')?.compiledTruth ?? '', /Lisbon/u, 'erasing the source erases what it taught')
+  })
+  it('learns what the owner tells the Chief, and keeps what must not be repeated away from drafts', async (t) => {
+    const told: Record<string, Record<string, unknown>> = {
+      'Peer likes short answers': { about: 'other', name: 'Peer', topic: 'style', fact: 'Likes short answers' },
+      'Peer is about to be promoted, keep it quiet': { about: 'other', name: 'Peer', topic: 'promotion', fact: 'Will be promoted', tellable: false },
+      'I lead the Apollo project': { about: 'owner', topic: 'project', fact: 'Leads Apollo' },
+      'My blood test is on Friday': { about: 'owner', topic: 'health', fact: 'Blood test on Friday', tellable: false },
+    }
+    const brain = await bootBrain(t, learner(text => told[text]))
+    brain.connectReader()
+    await brain.connectConversation()
+    brain.conversation.say('peer', 'Hello?')
+    await brain.eventually(() => brain.calls.some(c => c.purpose === 'reply_draft'), 'the first message')
+    for (const [i, question] of Object.keys(told).entries()) {
+      brain.store.harness.upsertDurableRequest({
+        owner: brain.owner, scope: 'chief_ask', requestId: `ask-${i}`, status: 'completed', bootEpoch: 'test', mainQuestion: question, nowMs: brain.clock.now().getTime(),
+      })
+    }
+    await brain.runNightly()
+    brain.conversation.say('peer', 'What are you working on?')
+    await brain.eventually(() => brain.calls.some(c => c.purpose === 'reply_draft' && c.evidence.includes('working on')), 'the draft')
+    const draft = brain.calls.findLast(c => c.purpose === 'reply_draft')!.evidence
+    assert.match(draft, /Likes short answers/u)
+    assert.match(draft, /Leads Apollo/u)
+    assert.doesNotMatch(draft, /promoted|Blood test/u)
+    const about = brain.daemon.dualBrain()!.readPage('work', 'system/about-you', 'external')!.compiledTruth
+    assert.match(about, /Leads Apollo/u)
+    assert.doesNotMatch(about, /Blood test/u)
+    assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1)
+    await brain.runNightly()
+    assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1, 'nothing is read twice')
   })
 })

@@ -30,6 +30,12 @@ export class RuntimeServices {
   onDepthChange?: (owner: string, session: string) => Promise<void>
   twinDirectory?: {
     person(owner: string, handle: PersonHandle): PersonCard | null
+    /** The page that collects what is known about this participant, once the directory has met them. */
+    pageSlug(owner: string, handle: PersonHandle): string | undefined
+    /** Adds everyone met since the last look, so their facts have a page to go to. */
+    refresh(): Promise<void>
+    /** Pages of everyone the name could mean. */
+    findByName(owner: string, name: string): string[]
     style(owner: string): string
   }
   taskLedger?: () => import('./personal/ledger.ts').PersonalLedger | undefined

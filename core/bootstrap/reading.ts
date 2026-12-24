@@ -156,7 +156,7 @@ export function bindSourceService(
         }
       },
       erase(name, member) {
-        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, loops: store.openLoops })
+        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, loops: store.openLoops, facts: store.claims })
         store.preferences.rebuild(ownerForKnowledge)
       },
     })

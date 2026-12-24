@@ -34,7 +34,7 @@ export function digestRequest(
     instruction: 'Extract new facts in the original language. Skip small talk, duplicates, suggestions and resolved tasks. ' +
       'Report outstanding requests for the owner (task), promises involving the owner (commitment), decisions, deadlines, changes, ' +
       'links to earlier items, durable knowledge about a person or project, and at most one useful briefing line (brief). ' +
-      'Use the exact message id and a verbatim supporting quote for each fact. Write a short factual summary. ' +
+      'Use the exact message id and a verbatim supporting quote for each fact. Write a factual summary of up to 40 characters. ' +
       'Use related only for a link, giving the earlier message id or an open item anchor. Return empty findings when appropriate. Never draft replies.',
   }
 }

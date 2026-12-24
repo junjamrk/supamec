@@ -2,15 +2,61 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TestContext } from 'node:test'
+import { VirtualClock } from '../clock.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
+import type { Change } from '../domain.ts'
 import { createSuperAgentDaemon } from '../main.ts'
+import type { Answer, Answers, DecisionRequest } from '../reading/decision.ts'
+import { AsyncEventQueue } from '../runtime/adapter.ts'
 import type { ReadingModels } from '../reading/models.ts'
 import type { Extraction, ReadingContext } from '../reading/models.ts'
 import type { Store } from '../storage/store.ts'
 import { upsertPresenceCurrent } from '../storage/retention.ts'
 import { loopbackClient } from './loopback.ts'
+import { readingSource } from './reading-source-fixture.ts'
 
 export interface ReaderCall { purpose: string, instruction: string, evidence: string, output: Extraction<unknown>['output'] }
+
+/** A direct conversation with "Peer" whose messages the test sends one by one. */
+function directConversation(clock: VirtualClock) {
+  const source = readingSource('', 'dm')
+  const sent: Change[] = []
+  const live = new AsyncEventQueue<Change>()
+  const connector = source.adapter.connect(undefined as never) as unknown as Record<string, unknown>
+  Object.assign(connector, {
+    deliveryMode: 'push', 
+    watch: (_cursor: unknown, signal?: AbortSignal) => { signal?.addEventListener('abort', () => live.close()); return live },
+    historyHead: async () => sent.length,
+    backfill: async () => ({ items: [...sent], gaps: [] }),
+  })
+  source.adapter.connect = () => connector as never
+  const say = (from: 'peer' | 'owner', text: string) => {
+    const n = sent.length + 1
+    const id = source.msgRef.replace(/om_1$/u, `om_${n}`) as Change['id']
+    const change: Change = {
+      id, kind: 'message.created', stream: source.room, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
+      isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([source.room, n, id]),
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] },
+    }
+    sent.push(change)
+    live.push(change)
+    return id
+  }
+  return { ...source, say }
+}
+
+/** The judge's answers for a chat message: a question needs a reply, everything else is worth knowing. */
+function judge(request: DecisionRequest): Answers {
+  const bool = (value: boolean): Answer => ({ type: 'boolean', value, probabilityTrue: null })
+  const choice = (value: string): Answer => ({ type: 'choice', choice: value, probabilities: null })
+  return Object.fromEntries(request.items.map(({ id, evidence }) => {
+    const asks = String((JSON.parse(evidence) as { text?: string }).text).endsWith('?')
+    return [id, {
+      needs_owner: bool(asks), should_speak: bool(asks), worth_knowing: bool(!asks), commitment: bool(false), answered: bool(false),
+      urgency: choice('normal'), same_matter: choice('none'),
+    }]
+  }))
+}
 
 /**
  * Core booted from `createSuperAgentDaemon` with default settings and an agent Chief (no model key).
@@ -19,7 +65,11 @@ export interface ReaderCall { purpose: string, instruction: string, evidence: st
 export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => unknown) {
   const stateDir = mkdtempSync(join(tmpdir(), 'supamec-brain-'))
   const calls: ReaderCall[] = []
-  const daemon = createSuperAgentDaemon({ config: { stateDir, apiPort: 0, observeOnly: true } })
+  const clock = new VirtualClock('2026-12-24T09:00:00.000Z')
+  const conversation = directConversation(clock)
+  const daemon = createSuperAgentDaemon({
+    config: { stateDir, apiPort: 0, observeOnly: false }, sourceAdapters: [conversation.adapter], clock,
+  })
   const url = await daemon.start()
   t.after(async () => {
     await daemon.stop()
@@ -34,7 +84,11 @@ export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => un
     describe: () => ({ choice, local: false, judge: 'scripted', format: 'cli', available: true }),
     pool: () => ({ sourceKind: 'subscription', program: 'claude-code' }),
     quality: { feedback() {} },
-    async decide() { return { status: 'unavailable', reason: 'no_reading_source' } },
+    async decide(request: DecisionRequest) {
+      return { status: 'answered', judge: 'scripted', answers: judge(request), call: 'call', usage: { model: 'scripted', input: 1, output: 1, cached: 0 } }
+    },
+    decisionCount: (request: DecisionRequest) => request.items.length,
+    digestCount: (count: number) => count,
     async extract(task: Extraction<unknown>, ctx: ReadingContext) {
       if (ctx.stillAllowed?.() === false) return { status: 'unavailable', reason: 'permission' }
       const call = { purpose: task.purpose, instruction: task.instruction, evidence: JSON.stringify(task.evidence), output: task.output }
@@ -59,12 +113,22 @@ export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => un
   const connectReader = () => { store.context.services.readingModels = reader }
   /** Runs the built-in 03:00 job the way the schedule does, with the Mac idle and charging. */
   const runNightly = async () => {
-    upsertPresenceCurrent(store.rawDb, { owner, idleSeconds: 3_600, charging: true, updatedAt: Date.now() })
+    upsertPresenceCurrent(store.rawDb, { owner, idleSeconds: 3_600, charging: true, updatedAt: clock.now().getTime() })
     const routine = daemon.routineScheduler()!.listRoutines(owner).find(row => row.match?.builtin === 'dream')!
     const run = await api(`/api/routines/${routine.routineId}/run`, { body: {} })
     const failed = daemon.routineScheduler()!.listRuns(owner, routine.routineId)[0]
     if (failed?.state !== 'completed' && failed?.state !== 'idle') throw Error(JSON.stringify(failed))
     return run
   }
-  return { runNightly, daemon, store, owner, harness, calls, api, connectReader, stateDir }
+  const connectConversation = () => api(`/api/sources/${conversation.adapter.id}/install`, { body: {} })
+  /** Lets background work run, moving the clock a second at a time. */
+  const eventually = async (check: () => boolean, what: string) => {
+    for (let i = 0; i < 400; i += 1) {
+      if (check()) return
+      await clock.advanceBy(1_000)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    throw Error(`timed out waiting for ${what}`)
+  }
+  return { eventually, clock, conversation, connectConversation, runNightly, daemon, store, owner, harness, calls, api, connectReader, stateDir }
 }

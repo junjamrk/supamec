@@ -11,6 +11,7 @@ import { ReadingWork, type WorkItem } from './work.ts'
 import type { ChatItem, ChatLine, ChatScope } from '../derive/chat-intake-types.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { Ref } from '../domain.ts'
+import { PERSON_NOTE } from '../knowledge/about-you.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
 import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
 import { chatEpisodeId } from '../perception/ingest/disentangler.ts'
@@ -19,10 +20,16 @@ import type { Store } from '../storage/store.ts'
 const strictness = { normal: 0, unknown: 1, l4: 2 }
 
 function usableFact(c: KbClaimRecord) {
-  return c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
+  return c.predicate !== PERSON_NOTE && c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
     (c.trustTag === 'owner_verified' || c.trustTag === 'agent_consolidated') &&
     !c.holderId && typeof c.value === 'string' &&
     !referencesScopedPage(JSON.stringify(c)) && !hasSensitiveText(c.qualifier + ' ' + c.value)
+}
+
+/** The subjects that hold facts about one participant: their directory page, and their address from before it existed. */
+function personSubjects(store: Store, scope: ChatScope, author: Ref): string[] {
+  const slug = store.context.services.twinDirectory?.pageSlug(scope.owner, { accountId: scope.sessionOwner, participantRef: author })
+  return slug ? [slug, author] : [author]
 }
 
 /**
@@ -67,7 +74,7 @@ export function buildAutoScopedFacts(
     }
     // 2. Facts strictly shared with this specific recipient (`author`) in explicit DM context only
     // (Blocker #2: missing `direct` NEVER defaults to DM; group context queries ONLY the group subject).
-    const counterpartSubjects = scope.direct === true ? [author] : [scope.stream]
+    const counterpartSubjects = scope.direct === true ? personSubjects(store, scope, author) : [scope.stream]
     for (const c of store.claims.queryActiveClaims({
       owner, subjectIds: counterpartSubjects, status: 'active', asOfIso, isExternalCaller: true,
     }).filter(usableFact).slice(0, 12)) {
@@ -144,7 +151,7 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
     }),
     person: {
       displayName: profile?.displayName ?? store.archive.accountName(scope, author), title: profile?.title, organization: profile?.organization,
-      summary: profile?.summary, facts: scope.direct === true ? facts([author]) : [],
+      summary: profile?.summary, facts: scope.direct === true ? facts(personSubjects(store, scope, author)) : [],
     },
   }
 }

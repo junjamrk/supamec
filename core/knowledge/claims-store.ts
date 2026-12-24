@@ -447,6 +447,26 @@ export class ClaimsStore extends ClaimQueries {
     })
   }
 
+  /**
+   * Empties facts learned only from these messages. The emptied row stays, so the next pass over the pages
+   * still knows whose page to clean.
+   */
+  eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number {
+    const refs = JSON.stringify(sourceRefs)
+    this.db.prepare(`DELETE FROM kb_claim_sources WHERE source_ref IN (SELECT value FROM json_each(?))
+      AND claim_id IN (SELECT claim_id FROM kb_claims WHERE owner=? AND consolidation_scope='agent_consolidated')`).run(refs, owner)
+    return Number(this.db.prepare(`UPDATE kb_claims SET status='retracted', value_json='""', source_quote=NULL
+      WHERE owner=? AND consolidation_scope='agent_consolidated' AND source_ref IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS (SELECT 1 FROM kb_claim_sources s WHERE s.claim_id=kb_claims.claim_id)`).run(owner, refs).changes)
+  }
+
+  /** Everyone the work brain ever held a fact about, including facts that have ended. */
+  personSubjects(owner: string): string[] {
+    return this.db.prepare(`SELECT DISTINCT subject_id AS id FROM kb_claims
+      WHERE owner=? AND brain='work' AND (subject_id GLOB 'people/*' OR subject_id GLOB 'person:*')`)
+      .all(owner).map(row => String(row.id))
+  }
+
   queryClaims(opts: {
     owner: string
     brain?: BrainKind

@@ -1,5 +1,6 @@
 import type { SourceService } from '../connectors/source-service.ts'
 import { parseRef, participantRefSchema } from '../domain.ts'
+import { splitPersonFacts } from '../knowledge/about-you.ts'
 import { readDbMutationStamp } from '../knowledge/memory/sketch-and-cache.ts'
 import { emptyPeopleDirectory, type PeopleDirectory, type PeopleHost } from '../pack-ports.ts'
 import { directory, recent } from '../sessions/archive.ts'
@@ -33,11 +34,16 @@ export function createPeopleDirectory(params: {
     dualBrain: {
       readPage(brain, slug) {
         checkPage(brain, slug)
-        return dualBrain.readPage(brain, slug, 'owner')
+        const page = dualBrain.readPage(brain, slug, 'owner')
+        return page && { ...page, compiledTruth: splitPersonFacts(page.compiledTruth).summary }
       },
       writePage(input) {
         checkPage(input.brain, input.slug)
-        return dualBrain.writePage({ ...input, owner, syncClaims: false, trustTag: 'third_party_untrusted' })
+        const { facts } = splitPersonFacts(dualBrain.readPage(input.brain, input.slug, 'owner')?.compiledTruth ?? '')
+        return dualBrain.writePage({
+          ...input, owner, syncClaims: false, trustTag: 'third_party_untrusted',
+          compiledTruth: [input.compiledTruth, facts].filter(Boolean).join('\n\n'),
+        })
       },
     },
     *sessions() {

@@ -16,6 +16,7 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import { nightlyModels } from './automation-builtins.ts'
+import { keepPagesCurrent } from './brain-upkeep.ts'
 import { notifySessionAlerts } from './session-alerts.ts'
 import type {
   DelegationCoordinator,
@@ -239,9 +240,14 @@ export function startEngineBackgroundTimers(params: {
     dreamCatchUpBusy = true
     lastDreamCatchUpCheckAt = nowAtMs
     try {
+      const models = nightlyModels({ options, config, store }, ownerForKnowledge)
+      await keepPagesCurrent({
+        store, dualBrain, owner: ownerForKnowledge, nowMs: nowAtMs,
+        stillAllowed: models.stillAllowed, streamSensitivity: config?.chief?.streamSensitivity,
+      })
       await dreamEngine.runWakeOrOverdueCatchUp({
         owner: ownerForKnowledge,
-        ...nightlyModels({ options, config, store }, ownerForKnowledge),
+        ...models,
         nowMs: nowAtMs,
       })
     } catch (err) {
@@ -358,7 +364,8 @@ export function startEngineBackgroundTimers(params: {
         await inboxRuntime.tick(tickNow).catch(err => config?.onError?.(err))
         // B7: Cron tick catches up missed periodic routines (03:00 Dream, 09:00 Briefing) once on wake.
         await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
-        await maybeRunDreamWakeCatchUp(tickNow, wokeFromSleep)
+        // Reading takes minutes and guards itself, so it must not hold up the other timers.
+        void maybeRunDreamWakeCatchUp(tickNow, wokeFromSleep)
         const escalations = await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
           onTrigger,
           timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,

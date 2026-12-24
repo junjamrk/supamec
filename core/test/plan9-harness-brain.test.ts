@@ -41,6 +41,7 @@ import { ReplayCoordinator, runRecordedSkillEpisode, type SkillPublisher } from 
 import { LearningService } from '../learning/service.ts'
 import { dispatchTasks } from '../perception/clues/task-dispatch.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { seedFacts } from './seed-facts.ts'
 import { runRetrievalRegression } from './retrieval-regression-suite.ts'
 import { SkillLoader } from '../skills/loader.ts'
 import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain-memory-controls.ts'
@@ -623,23 +624,17 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       const contestedClaim = memRouter.claims.reconcileClaim({ owner: OWNER, brain: 'work', subjectId: 'owner', predicate: 'preference', qualifier: 'contested_editor', value: 'Emacs Only', trustTag: 'agent_consolidated', sensitivity: 'normal', sourceRef: 'conv:0' }).claim!
       memRouter.claims.updateClaim(OWNER, contestedClaim.claimId, { status: 'contested' })
 
-      await syncShareableAboutYouToWorkBrain({
-        owner: OWNER, store, claims: memRouter.claims, dualBrain,
-        findings: [
+      seedFacts(memRouter.claims, OWNER, nowMs, [
           { subjectId: 'owner', predicate: 'role', value: 'Principal Systems Architect', occurredAtIso: '2026-12-01T00:00:00Z', sourceRef: 'conv:role' },
           { subjectId: 'people/alex-rivera', predicate: 'current_role', value: 'Backend Lead', occurredAtIso: '2026-11-01T00:00:00Z', sourceRef: 'conv:1' },
-        ],
-        nowMs,
-      })
+        ])
+      await syncShareableAboutYouToWorkBrain({ owner: OWNER, store, claims: memRouter.claims, dualBrain, nowMs })
       assert.equal(memRouter.claims.getClaim(OWNER, ownerVerifiedRole.claimId)?.trustTag, 'owner_verified')
 
       nowMs += 60_000
-      const secondSync = await syncShareableAboutYouToWorkBrain({
-        owner: OWNER, store, claims: memRouter.claims, dualBrain,
-        findings: [{ subjectId: 'people/alex-rivera', predicate: 'current_role', value: 'VP of Infrastructure', occurredAtIso: '2026-12-20T00:00:00Z', sourceRef: 'conv:2' }],
-        nowMs,
-      })
-      assert.equal(secondSync.supersededClaimIds.length, 1)
+      const updated = seedFacts(memRouter.claims, OWNER, nowMs, [{ subjectId: 'people/alex-rivera', predicate: 'current_role', value: 'VP of Infrastructure', occurredAtIso: '2026-12-20T00:00:00Z', sourceRef: 'conv:2' }])
+      await syncShareableAboutYouToWorkBrain({ owner: OWNER, store, claims: memRouter.claims, dualBrain, nowMs })
+      assert.equal(updated[0]!.supersededIds.length, 1)
 
       assert.equal(dualBrain.readPage('work', 'system/about-you', 'external')?.trustTag, 'agent_consolidated')
       const aboutMd = readShareableAboutYouMarkdown({ owner: OWNER, store, dualBrain })

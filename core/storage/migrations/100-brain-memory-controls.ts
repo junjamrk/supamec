@@ -48,14 +48,6 @@ export const BRAIN_MEMORY_CONTROLS_SQL = `
   CREATE INDEX IF NOT EXISTS idx_speaking_styles_lookup
     ON speaking_styles(owner, scope_kind, updated_at DESC);
 
-  CREATE TABLE IF NOT EXISTS people_projection_watermarks (
-    owner TEXT PRIMARY KEY,
-    last_event_rowid INTEGER NOT NULL DEFAULT 0,
-    last_outbound_updated_at INTEGER NOT NULL DEFAULT 0,
-    snapshot_json TEXT NOT NULL DEFAULT '{}',
-    updated_at INTEGER NOT NULL
-  );
-
   CREATE TABLE IF NOT EXISTS harness_run_controls (
     run_id TEXT PRIMARY KEY,
     owner TEXT NOT NULL,

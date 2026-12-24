@@ -154,7 +154,6 @@ export async function runDreamInWorktree(
       let weeklySummary: WeeklyDreamSummary | undefined
       const pendingSignalsToMark: Array<{ signalId: string, createdAt: string }> = []
 
-      let pendingAboutYouWatermarkCommit: (() => void) | undefined
       const writeWorktreePage = (page: DreamPageConsolidation): string => {
         const slug = normalizePageSlug(page.slug)
         if (db && isContentOrSlugTombstoned(db, input.owner, brain, {
@@ -473,16 +472,14 @@ export async function runDreamInWorktree(
         }
         if (brain === 'work') {
           try {
-            const aboutRes = consolidateAboutYouAndPeople({
+            consolidateAboutYouAndPeople({
               owner: input.owner,
               store: host.store,
               claims,
               dualBrain: host.dualBrain,
               writePage: trackedWriteWorktreePage,
-              deferWatermarkCommit: true,
               nowMs: now,
             })
-            pendingAboutYouWatermarkCommit = aboutRes.commitWatermark
           } catch {
             // Non-fatal About You & Person Page synthesis
           }
@@ -672,7 +669,6 @@ export async function runDreamInWorktree(
       }
 
       await host.dualBrain.reindexBrain(brain)
-      pendingAboutYouWatermarkCommit?.()
 
       if (claims && pendingSignalsToMark.length > 0) {
         claims.markSignalsProcessed(

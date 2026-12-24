@@ -169,6 +169,9 @@ export function wireProactivitySubsystems(params: {
   store.context.services.perceptionBridge = perceptionBridge
   store.context.services.twinDirectory = {
     person: (owner, handle) => owner === ownerForKnowledge ? memoryRouter.people.resolve(handle) : null,
+    pageSlug: (owner, handle) => memoryRouter.people.scanQuery(owner, handle.participantRef, handle.accountId)[0]?.pageSlug,
+    refresh: () => memoryRouter.people.project(),
+    findByName: (owner, name) => memoryRouter.people.scanQuery(owner, name).map(person => person.pageSlug),
     style: owner => owner === ownerForKnowledge
       ? sanitizeStylePlaybookSnippet(dualBrain.memfs.readFile('work', 'system/style-playbook.md')) : '',
   }

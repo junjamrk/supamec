@@ -8,6 +8,7 @@ import { convertDocument } from '../knowledge/ingest/document.ts'
 import { MemoryRouter } from '../knowledge/memory/router.ts'
 import { indexDocument } from '../knowledge/scoped-documents.ts'
 import { Store } from '../storage/store.ts'
+import { seedFacts } from './seed-facts.ts'
 
 export type MemoryBenchCategory =
   | 'temporal_supersede'
@@ -128,32 +129,23 @@ export async function runRetrievalRegression(): Promise<RetrievalRegressionRepor
     await router.init(owner)
 
     // 1. Multi-Epoch Temporal Superseding & Point-in-Time History (LoCoMo / LongMemEval-S temporal shift patterns)
-    await syncShareableAboutYouToWorkBrain({
-      owner, store, claims: router.claims, dualBrain,
-      findings: [
+    seedFacts(router.claims, owner, Date.parse('2026-10-01T00:00:00.000Z'), [
         { subjectId: 'project:atlas-gateway', predicate: 'primary_dri', value: 'person:lin-wei', occurredAtIso: '2026-10-01T00:00:00.000Z', sourceRef: 'consolidation:october' },
         { subjectId: 'project:atlas-gateway', predicate: 'deployed_at', value: 'region-ap-east-1', occurredAtIso: '2026-10-01T00:00:00.000Z', sourceRef: 'consolidation:october' },
         { subjectId: 'service:helios-ingest', predicate: 'rate_limit_rps', cardinality: 'single', value: '500 rps', occurredAtIso: '2026-09-01T00:00:00.000Z', sourceRef: 'consolidation:september' },
-      ],
-      nowMs: Date.parse('2026-10-01T00:00:00.000Z'),
-    })
-    await syncShareableAboutYouToWorkBrain({
-      owner, store, claims: router.claims, dualBrain,
-      findings: [
+      ])
+    await syncShareableAboutYouToWorkBrain({ owner, store, claims: router.claims, dualBrain, nowMs: Date.parse('2026-10-01T00:00:00.000Z') })
+    seedFacts(router.claims, owner, Date.parse('2026-10-20T00:00:00.000Z'), [
         { subjectId: 'service:helios-ingest', predicate: 'rate_limit_rps', cardinality: 'single', value: '1200 rps', occurredAtIso: '2026-10-20T00:00:00.000Z', sourceRef: 'consolidation:oct-scale' },
-      ],
-      nowMs: Date.parse('2026-10-20T00:00:00.000Z'),
-    })
-    await syncShareableAboutYouToWorkBrain({
-      owner, store, claims: router.claims, dualBrain,
-      findings: [
+      ])
+    await syncShareableAboutYouToWorkBrain({ owner, store, claims: router.claims, dualBrain, nowMs: Date.parse('2026-10-20T00:00:00.000Z') })
+    seedFacts(router.claims, owner, Date.parse('2026-12-05T00:00:00.000Z'), [
         { subjectId: 'project:atlas-gateway', predicate: 'primary_dri', value: 'person:mei-chen', occurredAtIso: '2026-11-15T00:00:00.000Z', sourceRef: 'consolidation:november' },
         { subjectId: 'project:atlas-gateway', predicate: 'deployed_at', value: 'region-eu-central-2', occurredAtIso: '2026-11-15T00:00:00.000Z', sourceRef: 'consolidation:november' },
         { subjectId: 'service:helios-ingest', predicate: 'rate_limit_rps', cardinality: 'single', value: '3000 rps', occurredAtIso: '2026-12-05T00:00:00.000Z', sourceRef: 'consolidation:dec-scale' },
         { subjectId: owner, predicate: 'preference', qualifier: 'review_window', value: 'Prefer architecture reviews on Tuesday mornings UTC+8', occurredAtIso: '2026-11-20T00:00:00.000Z', sourceRef: 'consolidation:owner-prefs' },
-      ],
-      nowMs: Date.parse('2026-12-05T00:00:00.000Z'),
-    })
+      ])
+    await syncShareableAboutYouToWorkBrain({ owner, store, claims: router.claims, dualBrain, nowMs: Date.parse('2026-12-05T00:00:00.000Z') })
 
     // Add retracted claim and unresolved conflict for abstention evaluation
     const legacyAdded = router.claims.reconcileClaim({

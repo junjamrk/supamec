@@ -2,6 +2,7 @@ import { resolveChiefDispatch } from '../chief/dispatch.ts'
 import { hostTimeZone } from '../clock.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
+import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { isFirstPartyDreamModel, type DreamEngine, type DreamEvalRunner } from '../knowledge/dream.ts'
 import { captureBriefing, type UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -11,6 +12,7 @@ import type { ScheduledAutomation } from '../proactivity/routines.ts'
 import { readingBriefLines } from '../reading/brief.ts'
 import type { SessionDirectory } from '../sessions/directory.ts'
 import type { Store } from '../storage/store.ts'
+import { keepPagesCurrent } from './brain-upkeep.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 export interface BuiltinDependencies {
@@ -19,6 +21,7 @@ export interface BuiltinDependencies {
   config?: PersonalWorkerOptions
   refs: MutableBootRefs
   dreamEngine: DreamEngine
+  dualBrain: DualBrainKB
   defaultDreamEvalRunner?: DreamEvalRunner
   briefingService: UnifiedBriefingService
   attentionEngine: AttentionEngine
@@ -101,18 +104,22 @@ export function nightlyModels({ options, config, store }: Pick<BuiltinDependenci
     && spec.memoryScope === 'owner' && spec.maxSensitivity === 'l4'
     && isFirstPartyDreamModel(workModelPort, store.context.packRegistry.allFirstPartyModelPrefixes())
     ? workModelPort : undefined
+  const readsMemory = spec.memoryScope === 'owner' || spec.memoryScope === 'work'
   const stillAllowed = () => {
     const current = store.harness.getAgentSpec(spec.specId)
-    return !!current && specDefinition(current) === specDefinition(spec)
+    return readsMemory && !!current && specDefinition(current) === specDefinition(spec)
   }
   return selected?.kind === 'acp' ? { stillAllowed } : { workModelPort, privateModelPort, stillAllowed }
 }
 
 export async function consolidate(
-  { options, config, store, dreamEngine, defaultDreamEvalRunner }: BuiltinDependencies,
+  { options, config, store, dreamEngine, dualBrain, defaultDreamEvalRunner }: BuiltinDependencies,
   owner: string, nowMs: number, routineRun?: string,
 ) {
   const models = nightlyModels({ options, config, store }, owner)
+  await keepPagesCurrent({
+    store, dualBrain, owner, nowMs, stillAllowed: models.stillAllowed, streamSensitivity: config?.chief?.streamSensitivity,
+  })
   const replay = await store.context.services.evolutionService?.replay?.run()
   for (const error of replay?.errors ?? []) config?.onError?.(new Error(error.reason))
   const shared = { owner, nowMs, evalRunner: defaultDreamEvalRunner }
