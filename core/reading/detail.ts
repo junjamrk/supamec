@@ -56,14 +56,15 @@ export async function readDetail(
   if (bound && !permit) return work.wait(job, 'prerequisite')
   const material = draft ? await background(entry) : undefined
   const stillAllowed = () => (!permit || permit.current()) && (!material || material.current()) && context.stillAllowed?.() !== false
-  const reason = () => permit && !permit.current() ? 'prerequisite' : 'permission'
-  if (!stillAllowed()) return work.wait(job, reason())
+  const outdated = () => permit && !permit.current() ? work.wait(job, 'prerequisite') : work.outdated(job)
+  if (!stillAllowed()) return outdated()
   const result = await models.extract(detailRequest(line, material?.twin ?? false), { ...context, stillAllowed })
   if (result.status === 'unavailable') {
-    if (result.reason === 'permission') await recheck()
-    return work.wait(job, result.reason === 'permission' ? reason() : result.reason)
+    if (result.reason !== 'permission') return work.wait(job, result.reason)
+    await recheck()
+    return outdated()
   }
-  if (!await recheck() || !stillAllowed()) return work.wait(job, reason())
+  if (!await recheck() || !stillAllowed()) return outdated()
   const { summary, quote, dueAt, replyText } = result.answers
   const at = now()
   const quoteValid = verifyEvidenceQuotes(

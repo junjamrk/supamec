@@ -10,7 +10,7 @@ import { projectReading } from '../reading/projection.ts'
 import { digestRequest, grounded, validHeading } from '../reading/window.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { typedBySender } from '../sessions/reply-context.ts'
-import { buildAutoScopedFacts, twinCards, twinPages, wakePages, wakeSources } from '../reading/twin.ts'
+import { buildAutoScopedFacts, pagesHold, twinCards, twinPages, wakePages, wakeSources } from '../reading/twin.ts'
 import { verifyEvidenceQuotes } from '../reading/decision.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isNativeMatterVisible } from '../personal/matters-projection.ts'
@@ -345,7 +345,7 @@ export function createBatchReader(input: {
       twin: { aboutYou: snapshot.aboutYou, person: snapshot.person, cards, recent: recent.map(({ at, own, text }) => ({ at, own, text: text.slice(0, 1200) })), ...(documents.length && { documents }) },
       // A file can hold more than the other person has seen, so the owner looks at a reply that drew on one.
       untrusted: untrusted || documents.length > 0,
-      current: () => frameCurrent() && isDeepStrictEqual(snapshot, pages()) && isDeepStrictEqual(documents, attached()),
+      current: () => frameCurrent() && pagesHold(snapshot, pages()) && isDeepStrictEqual(documents, attached()),
     }
   }
 
@@ -471,11 +471,12 @@ export function createBatchReader(input: {
     evidence.include(l, access.version, batch.keys())
     const result = await models.extract(request(count), { ...context, stillAllowed: phase => evidence.valid(phase) })
     if (result.status === 'unavailable') {
-      if (result.reason === 'permission') await check()
-      return work.wait(job, result.reason)
+      if (result.reason !== 'permission') return work.wait(job, result.reason)
+      await check()
+      return work.outdated(job)
     }
     const renewed = await renewedSubjects(l, job, access, evidence)
-    if (!renewed) return work.wait(job, 'permission')
+    if (!renewed) return work.outdated(job)
     if (!renewed.size) return
     const at = now()
     // Resolve wire indexes against the original paid window, never a re-numbered subset.
@@ -549,14 +550,17 @@ export function createBatchReader(input: {
       permitsStage: () => hooks.permitsReading(l, job), onStart: call => work.start(job, call),
     })
     if (result.status === 'unavailable') {
-      if (result.reason === 'permission' && !excludeMuted(l, job)) await prepare(l, job, access)
+      if (result.reason === 'permission') {
+        if (!excludeMuted(l, job)) await prepare(l, job, access)
+        return work.outdated(job)
+      }
       work.wait(job, result.reason)
       if (result.reason === 'privacy') hooks.refuse(l, [...batch.values()], sensitivity)
       return
     }
     const now = clock.now().getTime()
     const renewed = await renewedSubjects(l, job, access, evidence)
-    if (!renewed) return work.wait(job, 'permission')
+    if (!renewed) return work.outdated(job)
     if (!renewed.size) return
     batch = renewed
     job = { ...job, ids: [...batch.keys()] }
@@ -619,7 +623,7 @@ export function createBatchReader(input: {
       }
       if (action) choices.push(action)
     }
-    if (!evidence.valid()) { work.wait(job, 'permission'); return }
+    if (!evidence.valid()) { work.outdated(job); return }
     store.transaction(() => {
       const interval = hooks.intervalMs(l, job)
       const next = interval === undefined ? null : work.window(job, now, interval)
