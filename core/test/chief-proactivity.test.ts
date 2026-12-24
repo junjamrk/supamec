@@ -663,13 +663,13 @@ it('enforces AmbientEngagement policies, quiescence batching, atomic observed->r
   // Switch group to every_message and bot to treat_like_person
   judge.setGroupPolicy(owner, room, { groupPolicy: 'every_message', botPolicy: 'treat_like_person', nowMs })
 
-  // AI avatar marker (including 〔AI分身 · h1〕) is blocked by anti-ping-pong
+  // AI avatar marker (including 〔AI分身〕) is blocked by anti-ping-pong
   const markerSkip = judge.observeMessage({
     owner,
     stream: room,
     eventId: 'ev_marker',
     senderId: peer,
-    text: '已同步发布单 〔AI分身 · h1〕',
+    text: '已同步发布单 〔AI分身〕',
     nowMs,
   })
   assert.equal(markerSkip.accepted, false)
@@ -951,18 +951,18 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   assert.equal(coordinator.listActiveCardsForConversation(owner, dm).length, 1)
   assert.ok(card2?.evidence.includes('ci:green'))
 
-  // anti-ping-pong matches both 〔AI分身〕 and 〔AI分身 · h1〕 / 〔AI分身 · h2〕
+  // anti-ping-pong matches both 〔AI分身〕 and 〔AI分身〕 / 〔AI分身 · h2〕
   assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身〕'), true)
-  assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身 · h1〕'), true)
+  assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身〕'), true)
   assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身 · h12〕'), true)
-  assert.equal(stripAiAvatarMarker('收到，已确认 〔AI分身 · h1〕'), '收到，已确认')
+  assert.equal(stripAiAvatarMarker('收到，已确认 〔AI分身〕'), '收到，已确认')
   const h1Blocked = evaluateAntiPingPong({
     owner,
     stream: dm,
     messageId: msg('h1_echo'),
     authorKind: 'human',
     isSelf: false,
-    text: '自动同步结果 〔AI分身 · h1〕',
+    text: '自动同步结果 〔AI分身〕',
     nowMs,
   }, db)
   assert.equal(h1Blocked.blocked, true)

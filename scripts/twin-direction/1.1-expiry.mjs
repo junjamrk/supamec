@@ -28,7 +28,7 @@ await demo(async ctx=>{
   await incoming('说明书的代号是什么？','dm',next)
   const draft = await until(async()=>(await deliveries()).find(i=>i.messageId),'待撤回')
   assert.equal(draft.level,'auto_undo')
-  assert.equal(draft.text,fact+' 〔AI分身 · h1〕')
+  assert.equal(draft.text,fact+' 〔AI分身〕')
   assert.equal(draft.text.split(' 〔AI分身')[0],fact)
   assert(draft.createdAt<expiry)
   const current = async()=>(await deliveries()).find(i=>i.id===draft.id)

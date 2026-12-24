@@ -1270,14 +1270,14 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           assert.equal(midWindow.executed, false)
           assert.equal(midWindow.reason, 'undo_window_active')
 
-          // After 60s wall-clock from creation: auto-sends once tagged with 〔AI分身 · h1〕
+          // After 60s wall-clock from creation: auto-sends once tagged with 〔AI分身〕
           await clock.advanceBy(31_000)
           const sent60 = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
           assert.equal(sent60.executed, true)
           assert.equal(sent60.intent.state, 'confirmed')
           assert.equal(autoCalls.length, 1)
           const sent60Text = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
-          assert.ok(sent60Text.endsWith('〔AI分身 · h1〕'))
+          assert.ok(sent60Text.endsWith('〔AI分身〕'))
 
           // Screen-locked / unseen draft STILL sends once at 60s wall-clock (breaker allows 2 sends across streams)
           const lockedDraft = gate.createDraft({

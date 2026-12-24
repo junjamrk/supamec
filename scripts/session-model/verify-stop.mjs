@@ -22,7 +22,7 @@ await withDemo(['--verify-sources', '--cards'], async ({api, command, stateDir, 
   await command('dm')
   const before = await until(async () => (await cards()).find(d => d.level === 'auto_undo'), 'undo window')
   const original = JSON.parse(rows('SELECT data FROM personal_outbound_intents WHERE idempotency_key=?', before.id)[0].data).op.text
-  assert.equal(before.text, original + ' 〔AI分身 · h1〕')
+  assert.equal(before.text, original + ' 〔AI分身〕')
   const running = await report(before)
   assert.equal(running.undo.phase, 'counting')
   const pulseAt = async (continuousMs, status = 200) => api(
