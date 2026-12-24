@@ -125,6 +125,15 @@ export function ensureUnifiedMattersReviewerSchema(
     CREATE INDEX IF NOT EXISTS idx_task_frame_assignments_frame
       ON task_frame_assignments(owner, frame_id);
 
+    -- Where the owner put each card, so every client and a reinstall draw the same canvas.
+    CREATE TABLE IF NOT EXISTS canvas_positions (
+      owner TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      x REAL NOT NULL,
+      y REAL NOT NULL,
+      PRIMARY KEY(owner, item_id)
+    ) STRICT;
+
     CREATE TABLE IF NOT EXISTS task_schedule_acks (
       owner TEXT NOT NULL,
       predecessor TEXT NOT NULL,

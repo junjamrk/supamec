@@ -424,6 +424,21 @@ export type ApproveIntentResponse = {
   breaker: StreamBreaker
 }
 
+export type ArrangeTaskCanvasBody = {
+  positions: Record<string, {
+    x: number
+    y: number
+  }>
+  reset?: boolean
+}
+
+export type ArrangeTaskCanvasResponse = {
+  positions: Record<string, {
+    x: number
+    y: number
+  }>
+}
+
 export type AskChiefBody = {
   question: string
   mainConversation?: boolean
@@ -6232,6 +6247,10 @@ export type TaskCanvas = {
     origin: "agent" | "owner" | "reply" | "overlap" | "closure"
     event?: string
   }[]
+  positions: Record<string, {
+    x: number
+    y: number
+  }>
 }
 
 export type TestConnectionBody = {

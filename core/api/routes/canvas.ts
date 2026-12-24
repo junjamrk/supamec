@@ -1,9 +1,9 @@
 import { dispatchTasks } from '../../perception/clues/task-dispatch.ts'
 import { extendedCanvasAction, taskCanvas } from '../../perception/clues/task-canvas.ts'
-import { CanvasConflict } from '../../storage/task-lines.ts'
+import { CanvasConflict, TaskLines } from '../../storage/task-lines.ts'
 import { ApiError, readJson, resolveRequestProvenance, type ApiRouteContext } from '../context.ts'
 import { reply } from '../contract.ts'
-import { dispatchTaskCanvas, getTaskCanvas, updateTaskCanvas } from './canvas.contract.ts'
+import { arrangeTaskCanvas, dispatchTaskCanvas, getTaskCanvas, updateTaskCanvas } from './canvas.contract.ts'
 
 export async function handleCanvas({ req, res, path, deps, auth, owner, now }: ApiRouteContext) {
   if (!auth.isOwnerToken || resolveRequestProvenance(req, auth).untrusted) throw new ApiError(403, '仅限本人操作')
@@ -22,6 +22,12 @@ export async function handleCanvas({ req, res, path, deps, auth, owner, now }: A
       if (error instanceof CanvasConflict) throw new ApiError(error.status, error.message)
       throw error
     }
+  } else if (path.length === 4 && path[3] === 'positions' && req.method === 'PUT') {
+    const input = arrangeTaskCanvas.spec.body.safeParse(await readJson(req))
+    if (!input.success) throw new ApiError(400, '卡片位置无效')
+    const lines = new TaskLines(deps.store.rawDb, owner)
+    deps.store.transaction(() => { lines.arrange(input.data) })
+    reply(res, arrangeTaskCanvas, { positions: lines.positions() })
   } else if (path.length === 4 && path[3] === 'actions' && req.method === 'POST') {
     const input = extendedCanvasAction.safeParse(await readJson(req))
     if (!input.success) throw new ApiError(400, '画布操作无效')

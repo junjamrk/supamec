@@ -82,6 +82,9 @@ final class NativeClueCanvasModel: ObservableObject {
 
   private let pinsDefaultsPrefix = "supamec.mac.clueCanvas.pins."
   private var ownerKey = "local"
+  private var client: CoreClient?
+  private var unsavedPins = 0
+  private var savingPins: Task<Void, Never>?
   private var cachedLayout: (key: LayoutCacheKey, snapshot: LayoutSnapshot)?
 
   static func decodeCanvasPayload(_ raw: JSONValue) throws -> (
@@ -109,7 +112,7 @@ final class NativeClueCanvasModel: ObservableObject {
 
   func load(using client: CoreClient, owner: String = "local") async {
     ownerKey = owner
-    restorePins()
+    self.client = client
     loading = true
     errorMessage = nil
     defer { loading = false }
@@ -117,6 +120,7 @@ final class NativeClueCanvasModel: ObservableObject {
       let raw = try await client.send(CoreRequest<JSONValue>(method: .get, path: ["api", "canvas"]))
       let decoded = try Self.decodeCanvasPayload(raw)
       applyDecodedCanvas(decoded)
+      adoptPins(decoded.board)
       let valid = Set(decoded.board.cards.filter { $0.readiness == .ready || $0.readiness == .waiting }.map(\.id))
       selectedCardIds = selectedCardIds.intersection(valid)
     } catch {
@@ -135,29 +139,49 @@ final class NativeClueCanvasModel: ObservableObject {
   }
 
   func savePin(_ point: CGPoint, for cardId: String) {
-    pins[cardId] = CGPoint(x: max(16, point.x), y: max(16, point.y))
-    persistPins()
+    let placed = CGPoint(x: max(16, point.x), y: max(16, point.y))
+    pins[cardId] = placed
+    persistPins([cardId: placed])
   }
 
   func resetLayout() {
     pins.removeAll()
     zoom = 1.0
-    persistPins()
+    persistPins([:], reset: true)
   }
 
-  private func restorePins() {
-    guard let dict = UserDefaults.standard.dictionary(forKey: pinsDefaultsPrefix + ownerKey) as? [String: [Double]] else { return }
-    var loaded: [String: CGPoint] = [:]
-    for (k, arr) in dict where arr.count == 2 {
-      loaded[k] = CGPoint(x: arr[0], y: arr[1])
+  /// Card positions live in Core, so the web client and a reinstall draw the same canvas. A layout an earlier
+  /// version kept in this Mac's preferences moves there once.
+  private func adoptPins(_ board: TaskCanvas) {
+    guard unsavedPins == 0 else { return }
+    pins = board.positions.mapValues { CGPoint(x: $0.x, y: $0.y) }
+    let key = pinsDefaultsPrefix + ownerKey
+    guard let local = UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] else { return }
+    UserDefaults.standard.removeObject(forKey: key)
+    let earlier = local.filter { $0.value.count == 2 }.mapValues { CGPoint(x: $0[0], y: $0[1]) }
+    if pins.isEmpty, !earlier.isEmpty {
+      pins = earlier
+      persistPins(earlier)
     }
-    pins = loaded
   }
 
-  private func persistPins() {
-    let raw = pins.mapValues { [Double($0.x), Double($0.y)] }
-    UserDefaults.standard.set(raw, forKey: pinsDefaultsPrefix + ownerKey)
+  private func persistPins(_ changed: [String: CGPoint], reset: Bool = false) {
+    guard let client else { return }
+    let body = ArrangeTaskCanvasBody(
+      positions: changed.mapValues { .init(x: Double($0.x), y: Double($0.y)) }, reset: reset ? true : nil
+    )
+    unsavedPins += 1
+    let earlier = savingPins
+    savingPins = Task { [weak self] in
+      await earlier?.value
+      do { _ = try await client.send(CoreAPI.arrangeTaskCanvas(body)) }
+      catch { self?.errorMessage = error.localizedDescription }
+      self?.unsavedPins -= 1
+    }
   }
+
+  /// Waits until every move made so far has reached Core.
+  func pinsSaved() async { await savingPins?.value }
 
   func personName(for card: TaskCanvas.Card) -> String {
     if let name = card.person?.name, !name.isEmpty { return name }

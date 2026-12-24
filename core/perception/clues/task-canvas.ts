@@ -189,7 +189,8 @@ export function projectCanvas(
     if (attention === 'needs') needs.add(card.id)
   }
   const needsOwner = [...needs].sort()
-  return { version: fingerprint([cards, frames, lines, needsOwner]), cards, frames, lines, needsOwner, verificationIncomplete }
+  const positions = Object.fromEntries(Object.entries(links.positions()).filter(([id]) => byId.has(id)))
+  return { version: fingerprint([cards, frames, lines, needsOwner]), cards, frames, lines, needsOwner, positions, verificationIncomplete }
 }
 
 export async function taskCanvas(

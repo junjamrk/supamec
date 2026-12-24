@@ -1121,11 +1121,8 @@ function renderEpisodeDetail() {
     }
   })
   $('btn-to-canvas').onclick = () => {
+    workspace.focusClueCard(ep.primaryId)
     ui.deskSub = 'canvas'; renderStage()
-    setTimeout(() => {
-      const n = document.querySelector(`[data-node-id="${CSS.escape(ep.id)}"]`)
-      if (n) { n.classList.add('pulse-focus'); setTimeout(() => n.classList.remove('pulse-focus'), 2500) }
-    }, 60)
   }
   const rerun = $('btn-rerun-stale')
   if (rerun) rerun.onclick = async () => { await apiPost('/desk/jobs/dispatch', { agent: ep.suggestedAgent, episodeId: ep.id, episodeTitle: ep.title }); await refresh() }

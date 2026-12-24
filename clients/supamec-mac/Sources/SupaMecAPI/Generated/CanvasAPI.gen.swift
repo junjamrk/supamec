@@ -2,6 +2,12 @@
 import Foundation
 
 extension CoreAPI {
+  /// 保存本人摆放卡片的位置，各客户端共用。
+  /// `PUT /api/canvas/positions`
+  public static func arrangeTaskCanvas(_ body: ArrangeTaskCanvasBody) -> CoreRequest<ArrangeTaskCanvasResponse> {
+    CoreRequest(method: .put, path: ["api", "canvas", "positions"], body: body)
+  }
+
   /// 按任务先后派给本人的助手。
   /// `POST /api/canvas/dispatch`
   public static func dispatchTaskCanvas(_ body: DispatchTaskCanvasBody) -> CoreRequest<DispatchTaskCanvasResponse> {

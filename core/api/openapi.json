@@ -1047,6 +1047,47 @@
         }
       }
     },
+    "/api/canvas/positions": {
+      "put": {
+        "operationId": "arrangeTaskCanvas",
+        "summary": "保存本人摆放卡片的位置，各客户端共用。",
+        "tags": [
+          "canvas"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArrangeTaskCanvasBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "保存本人摆放卡片的位置，各客户端共用。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArrangeTaskCanvasResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/chief/ask": {
       "post": {
         "operationId": "askChief",
@@ -13082,6 +13123,81 @@
           "intent",
           "state",
           "breaker"
+        ],
+        "additionalProperties": false
+      },
+      "ArrangeTaskCanvasBody": {
+        "type": "object",
+        "properties": {
+          "positions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number",
+                  "minimum": -100000,
+                  "maximum": 100000
+                },
+                "y": {
+                  "type": "number",
+                  "minimum": -100000,
+                  "maximum": 100000
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            },
+            "propertyNames": {
+              "minLength": 1,
+              "maxLength": 160
+            }
+          },
+          "reset": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "positions"
+        ],
+        "additionalProperties": false
+      },
+      "ArrangeTaskCanvasResponse": {
+        "type": "object",
+        "properties": {
+          "positions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number",
+                  "minimum": -100000,
+                  "maximum": 100000
+                },
+                "y": {
+                  "type": "number",
+                  "minimum": -100000,
+                  "maximum": 100000
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            },
+            "propertyNames": {
+              "minLength": 1,
+              "maxLength": 160
+            }
+          }
+        },
+        "required": [
+          "positions"
         ],
         "additionalProperties": false
       },
@@ -41640,6 +41756,33 @@
               ],
               "additionalProperties": false
             }
+          },
+          "positions": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number",
+                  "minimum": -100000,
+                  "maximum": 100000
+                },
+                "y": {
+                  "type": "number",
+                  "minimum": -100000,
+                  "maximum": 100000
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false
+            },
+            "propertyNames": {
+              "minLength": 1,
+              "maxLength": 160
+            }
           }
         },
         "required": [
@@ -41648,7 +41791,8 @@
           "cards",
           "needsOwner",
           "frames",
-          "lines"
+          "lines",
+          "positions"
         ],
         "additionalProperties": false
       },

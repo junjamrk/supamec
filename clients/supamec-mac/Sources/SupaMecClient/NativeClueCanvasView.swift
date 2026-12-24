@@ -20,6 +20,10 @@ struct NativeClueCanvasView: View {
   @State private var dragDelta: CGSize = .zero
   @State private var pinchStart: CGFloat?
   @State private var hoveredAssistantSpec: String?
+  @State private var assistantFrames: [String: CGRect] = [:]
+
+  /// Cards move and are dispatched by one gesture, measured here, outside the zoomed scene.
+  private static let space = "clueCanvas"
 
   private static let waitColor = Color(rgb: 0x264673)     // Atlantic Cobalt
   private static let orderColor = Color(rgb: 0xeaa825)    // Savanna Ochre
@@ -61,6 +65,8 @@ struct NativeClueCanvasView: View {
       .background(DeskColors.isDark ? Theme.bg : Color(rgb: 0xfff8f0))
       footerBar
     }
+    .coordinateSpace(name: Self.space)
+    .onPreferenceChange(AssistantFrames.self) { assistantFrames = $0 }
     .task(id: navigation.chief?.owner) {
       if let client = store.transport.client {
         await model.load(using: client, owner: navigation.chief?.owner ?? "local")
@@ -451,7 +457,6 @@ struct NativeClueCanvasView: View {
       .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13))
       .overlay(RoundedRectangle(cornerRadius: 13).stroke(borderTint, lineWidth: lineW))
       .shadow(color: Color.black.opacity(0.08), radius: shadowRadius, x: 0, y: 2)
-      .draggable("supamec-clue-card:\(card.id)")
       .gesture(cardDragGesture(card: card, origin: origin, frames: frames))
       .opacity(card.state == .done ? 0.6 : 1.0)
       .position(
@@ -461,14 +466,19 @@ struct NativeClueCanvasView: View {
       .accessibilityIdentifier("clueCanvas.card.\(card.id)")
   }
 
+  private func assistant(at point: CGPoint) -> String? {
+    assistantFrames.first { $0.value.contains(point) }?.key
+  }
+
   private func cardDragGesture(
     card: TaskCanvas.Card,
     origin: CGPoint,
     frames: [NativeClueCanvasModel.FrameLayout]
   ) -> some Gesture {
-    DragGesture(minimumDistance: 5)
+    DragGesture(minimumDistance: 5, coordinateSpace: .named(Self.space))
       .onChanged { value in
         draggingCardId = card.id
+        hoveredAssistantSpec = assistant(at: value.location)
         dragDelta = CGSize(width: value.translation.width / model.zoom, height: value.translation.height / model.zoom)
       }
       .onEnded { value in
@@ -479,6 +489,13 @@ struct NativeClueCanvasView: View {
         )
         draggingCardId = nil
         dragDelta = .zero
+        hoveredAssistantSpec = nil
+        if let assistant = assistant(at: value.location) {
+          let batch = model.selectedCardIds.contains(card.id) && model.selectedCardIds.count > 1
+            ? Array(model.selectedCardIds) : [card.id]
+          model.sheet = .dispatchPlan(cardIds: batch, preselectedAssistantId: assistant)
+          return
+        }
         handleCardDrop(card: card, at: finalPos, frames: frames)
       }
   }
@@ -716,6 +733,9 @@ struct NativeClueCanvasView: View {
         .padding(.vertical, 6)
         .background(isHovered ? Theme.agent.opacity(0.18) : Theme.purple, in: Capsule())
         .overlay(Capsule().stroke(Theme.ink.opacity(isHovered ? 0.9 : 0.2), lineWidth: 1.2))
+        .background(GeometryReader { proxy in
+          Color.clear.preference(key: AssistantFrames.self, value: [assistant.id: proxy.frame(in: .named(Self.space))])
+        })
         .dropDestination(for: String.self) { items, _ in
           guard let raw = items.first, let board = model.canvas else { return false }
           if raw.hasPrefix("supamec-clue-frame:") {
@@ -724,12 +744,6 @@ struct NativeClueCanvasView: View {
               model.sheet = .dispatchPlan(cardIds: f.cards, preselectedAssistantId: assistant.id)
               return true
             }
-          } else if raw.hasPrefix("supamec-clue-card:") {
-            let cid = String(raw.dropFirst("supamec-clue-card:".count))
-            let batch = model.selectedCardIds.contains(cid) && model.selectedCardIds.count > 1
-              ? Array(model.selectedCardIds) : [cid]
-            model.sheet = .dispatchPlan(cardIds: batch, preselectedAssistantId: assistant.id)
-            return true
           }
           return false
         } isTargeted: { targeted in
@@ -741,5 +755,13 @@ struct NativeClueCanvasView: View {
     .padding(.vertical, 8)
     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
     .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.line, lineWidth: 1))
+  }
+}
+
+/// Where each assistant chip is, so a card dragged onto one can be recognised.
+private struct AssistantFrames: PreferenceKey {
+  static let defaultValue: [String: CGRect] = [:]
+  static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+    value.merge(nextValue()) { $1 }
   }
 }

@@ -92,6 +92,7 @@ export function createWorkspace(host) {
   const clueCanvas = createProductionClueCanvas({
     apiGet,
     apiPost,
+    apiWrite,
     esc,
     getAssistants: async () => (ui.data?.runtime?.runtimes ?? [])
       .filter(r => r.auth === 'ok' && !r.hidden)
@@ -577,6 +578,7 @@ export function createWorkspace(host) {
     chiefResults: () => sessionResults(ctx, ctx.ws.chief.sessionId),
     mountClueCanvas: () => clueCanvas.mount($('stage-body'), $('stage-header'), ui.data?.meta?.owner || 'local'),
     unmountClueCanvas: () => clueCanvas.unmount(),
+    focusClueCard: id => clueCanvas.focusCard(id),
     unlinkHoldLine: (from, to, ver, kind = 'wait') => clueCanvas.unlinkHoldLine(from, to, ver, kind),
     episodeHoldBannerHtml: (targetIds) => gatedHoldBannerHtml(ui.data?.taskCanvas, targetIds, esc),
     outboundModePillHtml: () => ui.data?.connection?.mode === 'local' && ui.data?.outboundMode

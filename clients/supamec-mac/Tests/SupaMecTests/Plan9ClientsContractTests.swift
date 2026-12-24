@@ -266,11 +266,16 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
       ["id": "frame-drop", "title": "Release B", "cards": []],
     ],
     "lines": [],
+    "positions": ["card-1": ["x": 240, "y": 96]],
   ]
 
   Plan9MockCoreProtocol.install(port: port) { method, path, _, body in
     if method == "GET" && path == "/api/canvas" {
       return (200, canvasPayload)
+    }
+    if method == "PUT" && path == "/api/canvas/positions", let positions = body?["positions"] as? [String: [String: Double]] {
+      guard positions == ["card-1": ["x": 400, "y": 16]] else { return (400, ["error": "Unexpected positions"]) }
+      return (200, ["positions": positions])
     }
     if method == "POST" && path == "/api/canvas/actions", let body {
       guard let reqId = body["requestId"] as? String, UUID(uuidString: reqId) != nil,
@@ -309,6 +314,11 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
   await model.load(using: client, owner: "plan9-test")
   #expect(model.canvas?.version == boardVersion)
   #expect(model.errorMessage == nil)
+  #expect(model.pins == ["card-1": CGPoint(x: 240, y: 96)])
+  model.savePin(CGPoint(x: 400, y: 3), for: "card-1")
+  await model.pinsSaved()
+  #expect(model.errorMessage == nil)
+  #expect(model.pins == ["card-1": CGPoint(x: 400, y: 16)])
 
   await model.mutate(
     ["action": .string("merge_frames"), "keepFrameId": .string("frame-keep"), "dropFrameId": .string("frame-drop")],

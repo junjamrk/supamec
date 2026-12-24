@@ -26,6 +26,9 @@ export function coreApi(core: CoreTransport) {
     /** Approves a draft revision and submits it. `POST /api/intents/{intentKey}/approve` */
     approveIntent: (params: { intentKey: string }, body: T.ApproveIntentBody) =>
       core.json<T.ApproveIntentResponse>("POST", `/api/intents/${encodeURIComponent(String(params.intentKey))}/approve`, { body }),
+    /** 保存本人摆放卡片的位置，各客户端共用。 `PUT /api/canvas/positions` */
+    arrangeTaskCanvas: (body: T.ArrangeTaskCanvasBody) =>
+      core.json<T.ArrangeTaskCanvasResponse>("PUT", `/api/canvas/positions`, { body }),
     /** Asks the Chief agent. Streams events when `stream=1`, `stream: true` or `Accept: text/event-stream`; otherwise returns the answer. `POST /api/chief/ask` */
     askChief: (params: { stream?: "1" }, body: T.AskChiefBody) =>
       core.json<T.ChiefAskResult>("POST", `/api/chief/ask`, { query: { stream: params.stream }, body }),

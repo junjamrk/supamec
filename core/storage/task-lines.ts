@@ -11,6 +11,9 @@ export const canvasAction = z.union([
   z.object({ ...request, action:z.enum(['detach','restore','prune']), card:id }).strict(),
 ])
 export type CanvasAction = z.infer<typeof canvasAction>
+const coordinate = z.number().finite().min(-100_000).max(100_000)
+export const cardPositions = z.record(z.string().min(1).max(160), z.object({ x:coordinate, y:coordinate }).strict())
+export const canvasLayout = z.object({ positions:cardPositions, reset:z.boolean().optional() }).strict()
 export type SavedLine = TaskLine & { origin:'agent'|'owner'|'reply'|'removed'; event:string|null; scheduledAt:string|null; quote:string|null; changedAt:number }
 
 export function normalized({from,to,kind}: TaskLine): TaskLine {
@@ -150,6 +153,19 @@ export class TaskLines {
       VALUES(?,?,?,?,?,NULL,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
         origin=excluded.origin,event=NULL,quote=NULL,changed_at=excluded.changed_at,scheduled_at=excluded.scheduled_at`)
       .run(this.owner,line.from,line.to,line.kind,origin,at,schedule??null)
+  }
+
+  /** 本人摆放卡片的位置。只影响画在哪里，不改画布版本，也就不会让别处的编辑过期。 */
+  positions(): z.infer<typeof cardPositions> {
+    return Object.fromEntries(this.db.prepare('SELECT item_id,x,y FROM canvas_positions WHERE owner=? ORDER BY item_id').all(this.owner)
+      .map(row=>[String(row.item_id),{ x:Number(row.x), y:Number(row.y) }]))
+  }
+
+  arrange({positions,reset}: z.infer<typeof canvasLayout>) {
+    if(reset)this.db.prepare('DELETE FROM canvas_positions WHERE owner=?').run(this.owner)
+    const put=this.db.prepare(`INSERT INTO canvas_positions(owner,item_id,x,y) VALUES(?,?,?,?)
+      ON CONFLICT(owner,item_id) DO UPDATE SET x=excluded.x,y=excluded.y`)
+    for(const [item,{x,y}] of Object.entries(positions))put.run(this.owner,item,x,y)
   }
 
   replay(requestId:string,request:unknown) {

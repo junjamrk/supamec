@@ -79,8 +79,9 @@ export function buildCanvasActionPayload(op, baseVersion, requestId) {
   return { ...op, baseVersion, requestId }
 }
 
-export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants, onOpenRun }) {
+export function createProductionClueCanvas({ apiGet, apiPost, apiWrite, esc, getAssistants, onOpenRun }) {
   let activeInstance = null
+  let focusId = null
   const requests = new Map()
 
   async function unlinkHoldLine(from, to, baseVersion, kind = 'wait') {
@@ -94,6 +95,12 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
     activeInstance = null
   }
 
+  /** Brings a card to the middle and marks it, now or as soon as the board has loaded. */
+  function focusCard(cardId) {
+    focusId = cardId
+    activeInstance?.showFocus()
+  }
+
   function mount(bodyEl, headerEl, ownerKey = 'local') {
     if (activeInstance && activeInstance.bodyEl === bodyEl && activeInstance.ownerKey === ownerKey && activeInstance.root.isConnected) {
       activeInstance.bindRefreshButton(headerEl)
@@ -105,7 +112,11 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
     const { signal } = controller
     const storeKey = STORAGE_PREFIX + ownerKey
     const saved = readSaved(storeKey)
-    let pins = saved.pins && typeof saved.pins === 'object' ? { ...saved.pins } : {}
+    // Card positions live in Core. A layout saved by an earlier version in this browser moves there once.
+    let pins = {}
+    let unsent = saved.pins && typeof saved.pins === 'object' ? saved.pins : null
+    let writes = 0
+    let writing = Promise.resolve()
     let view = saved.view && Number.isFinite(saved.view.x) && Number.isFinite(saved.view.y) && saved.view.scale >= 0.3
       ? saved.view : null
     let customView = Boolean(view)
@@ -172,7 +183,33 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
 
     function persist(manual = true) {
       if (manual) customView = true
-      writeSaved(storeKey, { pins, view: customView ? view : null })
+      writeSaved(storeKey, { view: customView ? view : null })
+    }
+
+    function savePins(reset = false) {
+      writes += 1
+      const body = { positions: pins, ...(reset ? { reset: true } : {}) }
+      writing = writing.then(() => apiWrite('PUT', '/core/canvas/positions', body))
+        .catch(err => { if (active()) notify(err?.message || t('session_unsaved')) })
+        .finally(() => { writes -= 1 })
+    }
+
+    function adoptPins(fresh) {
+      if (writes) return
+      pins = { ...fresh.positions }
+      if (unsent && !Object.keys(pins).length && Object.keys(unsent).length) { pins = unsent; savePins() }
+      unsent = null
+    }
+
+    function showFocus() {
+      const at = focusId && points.get(focusId)
+      if (!at) return
+      const el = world.querySelector(`[data-task="${CSS.escape(focusId)}"]`)
+      focusId = null
+      const box = area.getBoundingClientRect(), scale = Math.max(view?.scale ?? 1, 0.8)
+      applyView({ scale, x: box.width / 2 - (at.x + CARD_W / 2) * scale, y: box.height / 2 - (at.y + CARD_H / 2) * scale })
+      el?.classList.add('pulse-focus')
+      setTimeout(() => el?.classList.remove('pulse-focus'), 2500)
     }
 
     function centerAll() {
@@ -319,8 +356,10 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
       if (hint) hint.textContent = t('clue_frame_count', { frames: (board.frames ?? []).length, cards: (board.cards ?? []).length })
     }
 
+    const layoutKeyOf = () => `${board.version ?? ''}::${JSON.stringify(pins)}`
+
     function render(autoFit = false) {
-      const nextLayoutKey = `${board.version ?? ''}::${JSON.stringify(pins)}`
+      const nextLayoutKey = layoutKeyOf()
       if (nextLayoutKey !== layoutKey) {
         positions = arrangeBoard(board, pins)
         layoutKey = nextLayoutKey
@@ -377,7 +416,9 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
       if (!active()) return
       const unchanged = board && fresh && board.version === fresh.version
       board = fresh
-      if (!unchanged || autoFit) render(autoFit)
+      adoptPins(fresh)
+      if (!unchanged || autoFit || layoutKey !== layoutKeyOf()) render(autoFit)
+      showFocus()
     }
 
     async function mutateCanvas(op, toastMsg, draggedPos = null) {
@@ -400,7 +441,8 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
       if (draggedPos && op.card) {
         pins = Object.fromEntries(positions)
         pins[op.card] = draggedPos
-      }
+        savePins()
+      } else adoptPins(board)
       render(op.action === 'restore')
       if (toastMsg) notify(toastMsg)
       persist(false)
@@ -502,7 +544,7 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
         else if (op === 'needs') { filters.needs = !filters.needs; render(true) }
         else if (op === 'clear') { filters = {}; render(true) }
         else if (op === 'fit') { centerAll(); persist(false) }
-        else if (op === 'reset') { pins = {}; layoutKey = ''; render(true); persist(false) }
+        else if (op === 'reset') { pins = {}; savePins(true); layoutKey = ''; render(true); persist(false) }
         else if (op === 'actual' || op === 'in' || op === 'out') {
           const factor = op === 'actual' ? (1 / view.scale) : op === 'in' ? 1.25 : 0.8
           applyView(zoomAround(view, area.clientWidth / 2, area.clientHeight / 2, op === 'actual' ? 1 : view.scale * factor))
@@ -569,7 +611,8 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
         pins[cardId] = pos
         positions.set(cardId, pos)
         points.set(cardId, pos)
-        layoutKey = `${board.version ?? ''}::${JSON.stringify(pins)}`
+        layoutKey = layoutKeyOf()
+        savePins()
         updateIncidentEdgesAndFrame(cardId, board.frames?.find(f => f.cards.includes(cardId))?.id)
         persist(true)
       },
@@ -596,6 +639,7 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
       ownerKey,
       root,
       bindRefreshButton,
+      showFocus,
       refreshIfIdle: async () => {
         if (busy || dragging || dialog.open) return
         await runGuarded(() => reloadBoard(false))
@@ -605,7 +649,7 @@ export function createProductionClueCanvas({ apiGet, apiPost, esc, getAssistants
     void runGuarded(() => reloadBoard(true))
   }
 
-  return { mount, unmount, unlinkHoldLine }
+  return { mount, unmount, unlinkHoldLine, focusCard }
 }
 
 function bindCanvasGestures(area, host, signal) {

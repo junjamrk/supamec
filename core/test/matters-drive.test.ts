@@ -10,10 +10,11 @@ const driver = new URL('../../scripts/session-model/demo-driver.mjs', import.met
 
 interface Card { id: string; title: string; state: string; readiness: string; waitingFor: string[]; frameId?: string
   actionVersion: string; dueAt?: string; progress?: { event: string } }
-interface Canvas { version: string; cards: Card[]; frames: { id: string; cards: string[] }[]
+interface Canvas { version: string; positions: Record<string, { x: number; y: number }>; cards: Card[]; frames: { id: string; cards: string[] }[]
   lines: { from: string; to: string; kind: string; origin: string }[] }
 interface Demo {
   api(path: string, method?: string, body?: unknown, status?: number): Promise<any>
+  command(name: string): Promise<void>
   configure(config: { reply?: string; labels?: Record<string, unknown> }): void
   incoming(text: string, room?: string, advance?: number): Promise<unknown>
   work(): { event: string; deep_at: number | null; resolved_at: number | null; judged_at: number | null; deep_wait: string | null }[]
@@ -110,6 +111,21 @@ describe('matters through a running Core', { concurrency: false }, () => {
         requestId: crypto.randomUUID(), baseVersion: out.version }) as Canvas
       assert.ok(back.frames.some(f => f.cards.includes(first.id) && f.cards.includes(second.id)))
       assert.equal(matter(second.id).clue_frame_id, box.id)
+    })
+  })
+
+  it('keeps where the owner put a card, without making other edits stale', async () => {
+    await drive(async ({ api, command, say, board, card }) => {
+      await say('请看一下展厅报价。', { needs_owner: true })
+      const { id } = await card('请看一下展厅报价。'), before = await board()
+      await api('canvas/positions', 'PUT', { positions: { [id]: { x: 320, y: 48 } } })
+      await command('restart')
+      const after = await board()
+      assert.deepEqual(after.positions, { [id]: { x: 320, y: 48 } })
+      assert.equal(after.version, before.version)
+      await api('canvas/positions', 'PUT', { positions: {}, reset: true })
+      assert.deepEqual((await board()).positions, {})
+      await api('canvas/positions', 'PUT', { positions: { [id]: { x: 'left', y: 0 } } }, 400)
     })
   })
 })
