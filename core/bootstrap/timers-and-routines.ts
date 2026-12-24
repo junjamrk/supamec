@@ -226,7 +226,29 @@ export function startEngineBackgroundTimers(params: {
     getOutboundGate,
     triggerRoutineExecution,
     handleAmbientEvaluationResult,
+    dreamEngine,
   } = params
+
+  const hasDreamConsolidator = Boolean(config?.chief?.model || options.knowledge?.defaultDreamConsolidate)
+  let dreamCatchUpBusy = false
+  let lastDreamCatchUpCheckAt = 0
+  const maybeRunDreamWakeCatchUp = async (nowAtMs: number, wokeFromSleep: boolean) => {
+    if (!hasDreamConsolidator || dreamCatchUpBusy) return
+    if (!wokeFromSleep && lastDreamCatchUpCheckAt > 0 && nowAtMs - lastDreamCatchUpCheckAt < 30 * 60_000) return
+    dreamCatchUpBusy = true
+    lastDreamCatchUpCheckAt = nowAtMs
+    try {
+      await dreamEngine.runWakeOrOverdueCatchUp({
+        owner: ownerForKnowledge,
+        ...(config?.chief?.model ? { workModelPort: config.chief.model } : {}),
+        nowMs: nowAtMs,
+      })
+    } catch (err) {
+      config?.onError?.(err)
+    } finally {
+      dreamCatchUpBusy = false
+    }
+  }
 
   const stallPollMs = options.runtime?.stallPollIntervalMs ?? (options.dbPath !== ':memory:' ? 30_000 : 0)
   if (stallPollMs > 0) {
@@ -315,11 +337,14 @@ export function startEngineBackgroundTimers(params: {
       () => options.clock.now().getTime(), config?.chief?.streamSensitivity)
     let routineBusy = false
     let lastCardScan = options.clock.now().getTime()
+    let lastRoutineTickAt = lastCardScan
     refs.routineTimer = setInterval(() => {
       if (routineBusy) return
       routineBusy = true
       void (async () => {
         const tickNow = options.clock.now().getTime()
+        const wokeFromSleep = tickNow - lastRoutineTickAt > Math.max(120_000, routineIntervalMs * 2)
+        lastRoutineTickAt = tickNow
         const onTrigger = async (routine: RoutineRecord, occurrenceIso: string) => {
           try {
             const outcome = await triggerRoutineExecution(routine, {
@@ -338,6 +363,7 @@ export function startEngineBackgroundTimers(params: {
         await inboxRuntime.tick(tickNow).catch(err => config?.onError?.(err))
         // B7: Cron tick catches up missed periodic routines (03:00 Dream, 09:00 Briefing) once on wake.
         await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
+        await maybeRunDreamWakeCatchUp(tickNow, wokeFromSleep)
         const escalations = await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
           onTrigger,
           timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
@@ -481,11 +507,15 @@ export function startEngineBackgroundTimers(params: {
     let lastExpireAt = 0
     let lastPruneAt = 0
     let lastClueConsolidationAt = 0
+    let lastMaintAt = options.clock.now().getTime()
     store.preferences.usePlaybook(dualBrain.memfs)
     refs.maintenanceTimer = setInterval(() => {
       const mNow = options.clock.now().getTime()
+      const maintWoke = mNow - lastMaintAt > 120_000
+      lastMaintAt = mNow
       const outboundGate = getOutboundGate()
       void (async () => {
+        await maybeRunDreamWakeCatchUp(mNow, maintWoke)
         if (outboundGate && mNow - lastExpireAt >= 5 * 60_000) {
           lastExpireAt = mNow
           outboundGate.expireUnattended(ownerForKnowledge)

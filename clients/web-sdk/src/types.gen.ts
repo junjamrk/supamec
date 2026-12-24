@@ -1449,6 +1449,7 @@ export type DispatchTaskCanvasBody = {
   baseVersion: string
   cards?: string[]
   clueFrameId?: string
+  frameId?: string
   assistantId: string
   acknowledgedRedLines?: boolean
 }

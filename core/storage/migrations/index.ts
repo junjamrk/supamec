@@ -1,4 +1,5 @@
 import { appHostStorageMigration, ensureAppHostStorageSchema } from './101-app-host-storage.ts'
+import { brainMemoryControlsMigration, ensureBrainMemoryControlsSchema } from './100-brain-memory-controls.ts'
 import { ensureUnifiedMattersReviewerSchema, unifiedMattersReviewerMigration } from './099-unified-matters-reviewer.ts'
 import { ensureUnifiedInboxTimersSourcesSchema, unifiedInboxTimersSourcesMigration } from './098-unified-inbox-timers-sources.ts'
 import { readingDigestTriesMigration } from './097-reading-digest-tries.ts'
@@ -246,8 +247,10 @@ export {
   ensureUnifiedBriefingsSchema,
   ensureUnifiedInboxTimersSourcesSchema,
   ensureUnifiedMattersReviewerSchema,
+  ensureBrainMemoryControlsSchema,
   ensureAppHostStorageSchema,
   appHostStorageMigration,
+  brainMemoryControlsMigration,
   unifiedInboxTimersSourcesMigration,
   unifiedMattersReviewerMigration,
   ensureV6SingleSourceConvergence,
@@ -377,6 +380,7 @@ export const MIGRATIONS: readonly Migration[] = [
   readingDigestTriesMigration,
   unifiedInboxTimersSourcesMigration,
   unifiedMattersReviewerMigration,
+  brainMemoryControlsMigration,
   appHostStorageMigration,
 ] as const
 
@@ -456,6 +460,7 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       readingDigestTriesMigration.run!(db)
       unifiedInboxTimersSourcesMigration.run!(db)
       unifiedMattersReviewerMigration.run!(db)
+      brainMemoryControlsMigration.run!(db)
       appHostStorageMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {

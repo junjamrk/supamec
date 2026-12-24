@@ -18064,13 +18064,26 @@
           "cards": {
             "type": "array",
             "items": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^mat_[\\w:-]{1,120}$"
+                }
+              ]
             },
             "minItems": 1,
             "maxItems": 100
           },
           "clueFrameId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "frameId": {
             "type": "string",
             "minLength": 1,
             "maxLength": 160
@@ -18103,8 +18116,16 @@
               "type": "object",
               "properties": {
                 "card": {
-                  "type": "string",
-                  "pattern": "^[a-f0-9]{64}$"
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^mat_[\\w:-]{1,120}$"
+                    }
+                  ]
                 },
                 "taskId": {
                   "type": "string"
