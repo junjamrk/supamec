@@ -202,6 +202,8 @@ struct DeskEpisode: Identifiable, Equatable {
   let stageLabel: String
   var tag: String
   let ageHours: Int
+  /// The same age as the owner reads it: minutes, hours or days.
+  let waited: String
   let urgency: Double
   let mergedCount: Int
   let primary: LedgerItem

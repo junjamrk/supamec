@@ -79,6 +79,13 @@ function jobFor(primaryId, harness) {
   }
 }
 
+/** An age as the owner reads it: minutes, hours or days. */
+export function waited(ms) {
+  const minutes = Math.max(1, Math.floor(ms / 60_000))
+  if (minutes < 60) return t('desk_waited_minutes', { n: minutes })
+  return minutes < 2880 ? t('desk_waited_hours', { n: Math.floor(minutes / 60) }) : t('desk_waited_days', { n: Math.floor(minutes / 1440) })
+}
+
 function replyStatus(room, items) {
   const ids = new Set(items.map(item => item.id))
   const replies = room?.obligationReplies?.filter(row => ids.has(row.id))
@@ -138,7 +145,7 @@ function buildEpisode(group, raw, local) {
     const ev = evidenceOf([...(it.history ?? [])].reverse().find(h => h.evidence?.length) ?? latest)
     const reason = (latest?.reason ?? conclusion(it)).replace(/[。.]+$/u, '')
     const text = it.systemOfRecord === 'chat'
-      ? t('desk_wiki_chat', { person: group.person, hours: Math.max(1, Math.round((now - startedAt(it, now)) / HOUR)), title: conclusion(it), reason })
+      ? t('desk_wiki_chat', { person: group.person, waited: waited(now - startedAt(it, now)), title: conclusion(it), reason })
       : t('desk_wiki_record', { title: conclusion(it), source: source(it), at: shortTime(Date.parse(latest?.occurredAt ?? '') || now), reason })
     return {
       text,
@@ -182,7 +189,7 @@ function buildEpisode(group, raw, local) {
     replyStatusKey,
     // The text is the owner's or the twin's. The client never makes one up.
     draftParts: !replyStatusKey && status === 'pending' ? [] : null,
-    draftVersion,
+    draftVersion, waited: waited(now - startedAt(primary, now)),
     customDraft: draftVersion && saved?.version === draftVersion && typeof saved.text === 'string' ? saved.text : null,
     targetLabel: L(`发送至 · ${roomName}`, `To · ${roomName}`),
     job, staleReason: null, blockedBy: null, contextRev: 1, walReceipt: null, feedback: null, timeline, isManualMerge: false,

@@ -83,8 +83,7 @@ struct NativeRoomPullRequest {
     let prefix = number.map { "PR #" + $0 } ?? ""
     let title = !prefix.isEmpty && conclusion.hasPrefix(prefix)
       ? String(conclusion.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) : conclusion
-    let wait = ep.ageHours < 24 ? sessionText("conv_wait_hours", ["n": String(ep.ageHours)])
-      : sessionText("conv_wait_days", ["n": String(Int((Double(ep.ageHours) / 24).rounded()))])
+    let wait = sessionText("desk_intel_waiting", ["waited": ep.waited])
     id = ep.id
     self.number = number.map { "#" + $0 }
     self.title = title
@@ -97,6 +96,7 @@ struct NativeRoomConversation: View {
   @ObservedObject var room: NativeRoomModel
   let detail: SessionDetail
   @ObservedObject var desk: DeskStore
+  @ObservedObject private var outboundMode = NativeOutboundModeController.shared
   @FocusState private var composing: Bool
   @State private var autoInfo = false
   @State private var nudgeID: String?
@@ -378,6 +378,12 @@ struct NativeRoomConversation: View {
           Badge(text: sessionText("conv_sources", ["n": String(draft.sources)]),
                 foreground: Theme.green, background: Theme.green.opacity(0.12))
         }
+      }
+      // Without a sender Core reports the conversation as read-only, which is what watch-only mode does.
+      if !outboundMode.live {
+        Text(sessionText("conv_observing")).font(.callout).foregroundStyle(DeskColors.warning)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("delivery.observing")
       }
       if case .card = draft.origin, let why = detail.delivery.flatMap(askExplanation) {
         Text(verbatim: why).font(.callout).foregroundStyle(DeskColors.warning)

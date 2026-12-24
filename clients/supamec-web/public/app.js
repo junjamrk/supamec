@@ -674,7 +674,7 @@ function describeIntel(ep, allPending, mode) {
     }
   }
   return {
-    signal: en ? `Waiting ${ep.ageHours}h` : `已等待 ${ep.ageHours}h`,
+    signal: t('desk_intel_waiting', { waited: ep.waited ?? ep.ageHours + 'h' }),
     cls: 'badge-neutral',
     why: mode === 'quick' ? (en ? 'Single request · Ready to reply' : '单条请求 · 可直接核对回复') : (en ? `Open request from ${person}` : `来自 ${person} 的待回复消息`),
     ...agentSuggestion(ep, en),
@@ -745,7 +745,7 @@ function buildStrategy(pending) {
   }
   if (ui.queueMode === 'deadline') {
     return {
-      headline: en ? `Longest waiting: ${top.ageHours}h` : `最长已等待 ${top.ageHours} 小时`,
+      headline: t('desk_strategy_deadline', { waited: top.waited ?? top.ageHours + 'h' }),
       body: en ? 'Sorted by wait time; switch to Top Impact to unblock prerequisites first.' : '已按等待时长排序；也可切回「重要优先」先处理阻塞项。',
       batch,
     }

@@ -181,6 +181,13 @@ enum DeskProjection {
     parseISO(item.pendingSince ?? item.history.first?.occurredAt) ?? now
   }
 
+  static func waited(_ item: LedgerItem, _ now: Date) -> String {
+    let minutes = max(1, Int(now.timeIntervalSince(startedAt(item, now)) / 60))
+    if minutes < 60 { return sessionText("desk_waited_minutes", ["n": String(minutes)]) }
+    if minutes < 48 * 60 { return sessionText("desk_waited_hours", ["n": String(minutes / 60)]) }
+    return sessionText("desk_waited_days", ["n": String(minutes / 1440)])
+  }
+
   private static func ageHours(_ item: LedgerItem, _ now: Date) -> Int {
     max(1, Int((now.timeIntervalSince(startedAt(item, now)) / hour).rounded()))
   }
@@ -250,9 +257,9 @@ enum DeskProjection {
       tag = parseISO(primary.until?.time).map { sessionText("desk_tag_until", ["time": shortTime($0)]) }
         ?? sessionText("macDeskSnoozed")
     } else if merged > 1 {
-      tag = sessionText("desk_tag_grouped", ["n": String(merged), "hours": String(age)])
+      tag = sessionText("desk_tag_grouped", ["n": String(merged), "waited": waited(primary, now)])
     } else {
-      tag = "\(source(primary)) · \(age)h"
+      tag = "\(source(primary)) · " + waited(primary, now)
     }
     var badges = [primary.systemOfRecord == "chat" ? sessionText("desk_badge_chat", ["n": String(merged)]) : source(primary)]
     if let knowledge {
@@ -267,12 +274,12 @@ enum DeskProjection {
       var reason = latest?.reason ?? conclusion(item)
       while let last = reason.last, last == "。" || last == "." { reason.removeLast() }
       let text = item.systemOfRecord == "chat"
-        ? sessionText("desk_wiki_chat", ["person": person, "hours": String(ageHours(item, now)),
+        ? sessionText("desk_wiki_chat", ["person": person, "waited": waited(item, now),
                                          "title": conclusion(item), "reason": reason])
         : sessionText("desk_wiki_record", ["title": conclusion(item), "source": source(item),
                                            "at": shortTime(parseISO(latest?.occurredAt) ?? now), "reason": reason])
       let label = ev.number.map { sessionText("macDeskEvidenceNumber", ["n": String($0)]) }
-        ?? ev.message?.components(separatedBy: "/").last ?? primary.systemOfRecord
+        ?? ev.message.map { _ in sessionText("desk_ref_message") } ?? primary.systemOfRecord
       return DeskWikiLine(id: item.id, text: text, refLabel: label, item: item, entry: entry,
                           observationRef: ev.observation, messageRef: ev.message)
     }
@@ -297,7 +304,7 @@ enum DeskProjection {
       : min(0.98, max(0.35, Double(age) / (knowledge?.hours ?? 48) * 0.9))
     var episode = DeskEpisode(
       id: id, title: title, project: project, person: person, ownerLabel: ownerLabel, status: status,
-      coreBucket: group.bucket, stageLabel: stageLabel, tag: tag, ageHours: age, urgency: urgency, mergedCount: merged,
+      coreBucket: group.bucket, stageLabel: stageLabel, tag: tag, ageHours: age, waited: waited(primary, now), urgency: urgency, mergedCount: merged,
       primary: primary, members: items, systemOfRecord: primary.systemOfRecord,
       streams: Set(items.flatMap { $0.streams ?? [] }), subBadges: badges, knowledge: knowledge, wiki: wiki,
       canReply: replyKey == nil && status == .pending,
