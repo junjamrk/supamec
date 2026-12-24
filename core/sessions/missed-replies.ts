@@ -60,7 +60,11 @@ export function recordMissedReply(receipt: Receipt, record: SessionRecord) {
   const saved = store.rawDb.prepare(`INSERT INTO session_missed_replies
     (owner,session_id,source,member,version,event,reply,at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`)
     .run(owner, record.id, source, member, version, original.id, row.id, at)
-  if (saved.changes) store.context.services.readingModels?.quality.feedback(source, record.id, original.id, true)
+  if (!saved.changes) return
+  store.context.services.readingModels?.quality.feedback(source, record.id, original.id, true)
+  store.context.services.inboxSourceRuntime?.decisionLog.append({
+    owner, kind: 'missed_reply', occurredAtMs: at, sessionId: record.id, handledByOwnerBeforeAgent: true, note: `message=${original.id}`,
+  })
 }
 
 const minReplies = 3
