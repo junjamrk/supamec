@@ -1,5 +1,5 @@
 import { chiefTurnLimits } from '../../harness/turn-limits.ts'
-import { mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
+import { carriedConversation, mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
 import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChiefObligationSummary } from '../../contract/validate.ts'
@@ -321,6 +321,9 @@ export class TurnContextStage {
         durableStore.updateSession(sessionId, { maxSensitivity: 'l4' }, startedAt)
       }
     } else {
+      const carried = input.mainConversation
+        ? carriedConversation(store.rawDb, durableStore, owner, providerCeiling ?? 'normal') : undefined
+      for (const { sensitivity, tags } of carried?.taints ?? []) recordTurnTaint(sensitivity, tags)
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
           runId, owner: baseCtx.owner, title: `Chief: ${question.slice(0, 80) || 'ask'}`,
@@ -336,6 +339,7 @@ export class TurnContextStage {
         providerCeiling: spec ? providerCeiling : undefined, bootEpoch, taintTags: [...turnTaintTags],
         maxSensitivity: turnSensitivity, budgetTokens: maxTotalTokens, state: 'running', hasLiveExec: true, nowMs: startedAt,
       }, spec)
+      for (const { at, ...message } of carried?.messages ?? []) durableStore.appendTranscriptMessage(sessionId, message, at)
     }
 
     const fixedFocus = (input as { chiefFocus?: import('../../contracts/plan-to-nine.ts').ChiefSurfaceFocus }).chiefFocus

@@ -319,6 +319,9 @@ export class ChiefAgent {
         onAsyncEvolutionDispatch: this.options.onAsyncEvolutionDispatch,
       })
     } catch (error) {
+      if (!this.activeSessions.has(turn.sessionId) && turn.durableStore.getSession(turn.sessionId)?.state === 'running') {
+        turn.durableStore.updateSession(turn.sessionId, { state: 'waiting', hasLiveExec: false }, this.now())
+      }
       if (requestId) {
         turn.durableStore.upsertDurableRequest({
           owner: baseCtx.owner,

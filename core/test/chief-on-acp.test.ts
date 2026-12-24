@@ -77,3 +77,70 @@ it('a chief created by an earlier version gets the same tools, and an owner-chos
   await d.ask(script({ op: 'tools' }))
   assert.deepEqual([...lastTools(d)], ['query_kb', 'search_events'])
 })
+
+const lastPrompt = (d: Daemon) => d.log().filter(e => e.prompt).at(-1)!.prompt!
+
+it('a failed turn keeps the conversation: the next question continues the same agent session', async t => {
+  const d = await bootAcpDaemon(t)
+  const first = await d.ask('the meeting is in room Osprey')
+  const failed = await d.ask(script({ op: 'fail', message: 'quota' }))
+  assert.equal(failed.body.stoppedReason, 'model_error')
+  const next = await d.ask('which room?')
+  assert.equal(next.body.stoppedReason, 'completed')
+  assert.equal(next.body.sessionId, first.body.sessionId)
+  assert.equal(d.log().filter(e => e.session === 'session/new').length, 1, 'the agent was not given an empty session')
+
+  // The agent process dies mid-turn: the session is loaded again, not replaced.
+  await d.ask(script({ op: 'exit' }))
+  assert.equal((await d.ask('still which room?')).body.sessionId, first.body.sessionId)
+  assert.equal(d.log().filter(e => e.session === 'session/new').length, 1)
+  assert.ok(d.log().some(e => e.session === 'session/load'))
+})
+
+it('changing chief settings starts a new agent session that still knows the visible conversation', async t => {
+  const d = await bootAcpDaemon(t)
+  const first = await d.ask('the meeting is in room Osprey')
+  await d.patchChief({ system_prompt: 'Answer briefly.' })
+  const next = await d.ask('which room?')
+  assert.equal(next.body.stoppedReason, 'completed')
+  assert.notEqual(next.body.sessionId, first.body.sessionId)
+  assert.match(lastPrompt(d), /room Osprey/u)
+  assert.equal(lastPrompt(d).split('which room?').length, 2, 'the question itself is sent once')
+  // Later turns rely on the agent's own session instead of repeating the history.
+  await d.ask('thanks')
+  assert.doesNotMatch(lastPrompt(d), /room Osprey/u)
+})
+
+it('a private exchange does not follow the owner to a chief that may not see it', async t => {
+  const d = await bootAcpDaemon(t)
+  const first = await d.ask('my diagnosis is Osprey')
+  d.daemon.harness()!.store.updateSession(first.body.sessionId, { maxSensitivity: 'l4' }, Date.now())
+  await d.patchChief({ system_prompt: 'Answer briefly.' })
+  await d.ask('hello again')
+  assert.doesNotMatch(lastPrompt(d), /Osprey/u)
+})
+
+it('a chief on a directly called model also keeps its conversation after a failed turn', async t => {
+  const seen: string[] = []
+  const d = await bootAcpDaemon(t, { chiefModel: {
+    model: 'test:chief',
+    async turn(request) {
+      const text = JSON.stringify(request.messages)
+      seen.push(text)
+      if (request.messages.at(-1)?.role === 'user' && text.endsWith('FAIL"}]')) throw new Error('provider down')
+      return { text: 'noted', toolCalls: [], model: 'test:chief', latencyMs: 1,
+        usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
+    },
+  } })
+  await d.patchChief({ runtime_id: 'internal', model: 'test:chief' })
+  const first = await d.ask('the meeting is in room Osprey')
+  assert.equal(first.body.stoppedReason, 'completed', JSON.stringify(first.body))
+  assert.equal((await d.ask('please FAIL')).body.stoppedReason, 'model_error')
+  const next = await d.ask('which room?')
+  assert.equal(next.body.sessionId, first.body.sessionId, JSON.stringify(next.body))
+  assert.match(seen.at(-1)!, /room Osprey/u)
+  await d.patchChief({ system_prompt: 'Answer briefly.' })
+  const moved = await d.ask('and now?')
+  assert.notEqual(moved.body.sessionId, first.body.sessionId)
+  assert.match(seen.at(-1)!, /room Osprey/u)
+})
