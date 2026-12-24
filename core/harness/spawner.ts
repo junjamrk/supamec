@@ -265,7 +265,7 @@ export class SessionSpawner {
             throw new HarnessPolicyError(
               'sandbox_violation',
               'I7',
-              `Writable worktree confinement failed for '${baseCwd}': target workspace is not a valid Git worktree`,
+              `这个助手会改文件，只能在已有提交的 Git 文件夹里工作，「${baseCwd}」不是。请换一个 Git 文件夹，或先在这个文件夹里建好 Git 仓库并提交一次。没有改动任何文件。`,
             )
           }
           worktreePath = wt.worktreePath
