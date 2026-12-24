@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { buildChiefFixedTurnContextEnvelope } from '../knowledge/fixed-context-data.ts'
 import { bootBrain, type ReaderCall } from './brain-daemon-fixture.ts'
 
 const nothing = { deltas: [] }
@@ -127,5 +128,33 @@ describe('facts learned from conversations', () => {
     assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1)
     await brain.runNightly()
     assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1, 'nothing is read twice')
+  })
+})
+
+describe('what the owner wrote about themselves', () => {
+  it('reaches the Chief and the next draft at once, and leaves both when it is removed', async (t) => {
+    const brain = await bootBrain(t, learner(() => undefined))
+    brain.connectReader()
+    await brain.connectConversation()
+    const chiefContext = () => buildChiefFixedTurnContextEnvelope({
+      owner: brain.owner, store: brain.store, memoryRouter: brain.daemon.memoryRouter()!, access: { caller: 'external' },
+    }).envelope.aboutOwnerMarkdown
+    const draftFor = async (text: string) => {
+      brain.conversation.say('peer', text)
+      const draft = () => brain.calls.findLast(c => c.purpose === 'reply_draft' && c.evidence.includes(text))?.evidence
+      await brain.eventually(() => Boolean(draft()), 'the draft')
+      return draft()!
+    }
+    const { record } = await brain.api('/api/memory', { body: { section: 'user', project: 'global', key: 'identity', value: 'I design bridges in Porto.', reason: 'owner_web' } })
+    await brain.api('/api/memory', { body: { section: 'user', project: 'global', key: 'clinic', value: 'Sees Dr. Lima monthly.', reason: 'owner_web' } })
+    await brain.eventually(() => chiefContext().includes('I design bridges in Porto.'), 'the Chief')
+    assert.doesNotMatch(chiefContext(), /Lima/u)
+    const draft = await draftFor('What do you do?')
+    assert.match(draft, /I design bridges in Porto\./u)
+    assert.doesNotMatch(draft, /Lima/u)
+
+    await brain.api(`/api/memory/${record.id}/undo`, { body: {} })
+    await brain.eventually(() => !chiefContext().includes('bridges'), 'the removal')
+    assert.doesNotMatch(await draftFor('And now?'), /bridges/u)
   })
 })

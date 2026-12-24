@@ -33,6 +33,8 @@ import {
   type CascadingForgetInput,
   type ExternalMemoryImportInput,
 } from '../memory-controls.ts'
+import { syncShareableAboutYouToWorkBrain } from '../about-you.ts'
+import { isIdentityField } from '../owner-profile.ts'
 import { MemoryAttributionLedger } from './attribution.ts'
 import { collectAnchorHits, listCompatMemoryImpl, migrateOwnerMemoryOnStartupImpl, retrieveClaimsAndConflicts, undoCompatMemoryImpl, writeCompatMemoryImpl, type CompatDeps } from './conflicts.ts'
 import { BrainCsrGraphSlot } from './csr-brain-slot.ts'
@@ -337,6 +339,7 @@ export class MemoryRouter {
     if (this.isPaused(input.owner)) throw new Error('Memory is paused by owner')
     const res = writeCompatMemoryImpl(this.compatDeps(), input)
     this.markGraphDirty()
+    if (isIdentityField(input)) this.publishIdentity(input.owner)
     return res
   }
 
@@ -375,7 +378,14 @@ export class MemoryRouter {
     if (this.isPaused(owner)) throw new Error('Memory is paused by owner')
     const res = undoCompatMemoryImpl(this.compatDeps(), owner, id, at)
     if (res) this.markGraphDirty()
+    if (res && isIdentityField(res)) this.publishIdentity(owner)
     return res
+  }
+
+  /** The Chief reads the "about you" page, so an edit must reach it now rather than at the next upkeep. */
+  private publishIdentity(owner: string): void {
+    void syncShareableAboutYouToWorkBrain({ owner, store: this.store, claims: this.claims, dualBrain: this.dualBrain, nowMs: this.nowMs() })
+      .catch(error => process.stderr.write(`[supamec] About-you page not updated: ${error instanceof Error ? error.message : String(error)}\n`))
   }
 
   private putQueryCache(cacheKey: string, computed: CachedRetrieveOutcome): void {

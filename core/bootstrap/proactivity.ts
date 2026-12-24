@@ -13,6 +13,7 @@ import type { CardRouter } from '../derive/card-router.ts'
 import { participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
 import type { DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
+import { ownerIdentity } from '../knowledge/owner-profile.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -172,6 +173,7 @@ export function wireProactivitySubsystems(params: {
     pageSlug: (owner, handle) => memoryRouter.people.scanQuery(owner, handle.participantRef, handle.accountId)[0]?.pageSlug,
     refresh: () => memoryRouter.people.project(),
     findByName: (owner, name) => memoryRouter.people.scanQuery(owner, name).map(person => person.pageSlug),
+    identity: owner => owner === ownerForKnowledge ? ownerIdentity(dualBrain.memfs, owner) : '',
     style: owner => owner === ownerForKnowledge
       ? sanitizeStylePlaybookSnippet(dualBrain.memfs.readFile('work', 'system/style-playbook.md')) : '',
   }

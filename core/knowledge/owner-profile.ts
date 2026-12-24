@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { OwnerMemoryRecord } from '../storage/owner-memory.ts'
+import { containsSecret } from './ingest/document.ts'
+import { detectL4OrSecretLeak } from './memfs-guards.ts'
 import type { MemFS } from './memfs.ts'
 
 type Section = 'user' | 'soul'
@@ -56,6 +58,24 @@ export function ownerProfile(memfs: MemFS, owner: string): ProfileRow[] {
     }
   }
   return [...active.values()]
+}
+
+/** The fields the clients save as "who you are" and the profile card. The owner writes them for assistants to read. */
+const IDENTITY_KEYS = new Set(['identity', 'owner_profile'])
+
+export function isIdentityField(field: { section: string, key: string }): boolean {
+  return field.section === 'user' && IDENTITY_KEYS.has(field.key)
+}
+
+/**
+ * What the owner wrote about themselves. The file it sits in is private, but this text is meant for the Chief and
+ * the twin. Every other profile field stays private.
+ */
+export function ownerIdentity(memfs: MemFS, owner: string): string {
+  if (memfs.readFile('private', pathFor('user')) == null) return ''
+  return parse(memfs, owner, 'user').entries.filter(({ row }) => isIdentityField(row) && row.project === 'global')
+    .map(({ row }) => row.value.trim()).filter(value => value && !containsSecret(value) && !detectL4OrSecretLeak(value).leaked)
+    .join('\n')
 }
 
 function replaceField(memfs: MemFS, address: Address, value?: string) {

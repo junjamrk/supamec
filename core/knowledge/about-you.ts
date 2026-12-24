@@ -6,12 +6,14 @@ import type { DreamPageConsolidation } from './dream-types.ts'
 import { type DualBrainKB, normalizePageSlug } from './dual-brain.ts'
 import { containsSecret } from './ingest/document.ts'
 import { detectL4OrSecretLeak } from './memfs-guards.ts'
+import { ownerIdentity } from './owner-profile.ts'
 
 export const ABOUT_YOU_SLUG = 'system/about-you'
 /** A learned fact about a person. The claim's qualifier says what it is about, for example "job title". */
 export const PERSON_FACT = 'custom:person.fact'
 /** Something the owner said about a person that must not be mentioned to them. The twin never reads it. */
 export const PERSON_NOTE = 'custom:person.note'
+const EMPTY_PAGE = '_No compiled truth yet._'
 const FACTS_HEADING = '## Current Profile & Working Context'
 /** A night that changes more than 50 pages is reverted, so person pages are spread over several passes. */
 const MAX_PERSON_PAGES = 30
@@ -189,32 +191,28 @@ export function consolidateAboutYouAndPeople(params: {
     // optional
   }
 
-  let aboutYouWritten = false
-  if (identityLines.length > 0 || preferenceLines.length > 0 || styleLines.length > 0) {
-    const sections: string[] = []
-    if (identityLines.length > 0) {
-      sections.push(`## Identity & Role\n${[...new Set(identityLines)].slice(0, 20).join('\n')}`)
-    }
-    if (preferenceLines.length > 0) {
-      sections.push(`## Working Preferences & Decisions\n${[...new Set(preferenceLines)].slice(0, 30).join('\n')}`)
-    }
-    if (styleLines.length > 0) {
-      sections.push(`## Communication Style\n${[...new Set(styleLines)].slice(0, 20).join('\n')}`)
-    }
-    const compiledTruth = sections.join('\n\n').trim()
-    const unchanged = params.dualBrain.readPage('work', ABOUT_YOU_SLUG, 'owner')?.compiledTruth.trim() === compiledTruth
-    if (compiledTruth && !unchanged && isShareablePublicLine(compiledTruth.replace(/\n+/gu, ' '))) {
-      params.writePage({
-        slug: ABOUT_YOU_SLUG,
-        title: 'About You',
-        compiledTruth,
-        trustTag: 'agent_consolidated',
-        sensitivity: 'normal',
-        sourceRef: 'consolidation:about-you',
-        extraFrontmatter: { consolidation_scope: 'agent_consolidated' },
-      })
-      aboutYouWritten = true
-    }
+  const list = (heading: string, lines: readonly string[], limit: number) =>
+    lines.length ? [`${heading}\n${[...new Set(lines)].slice(0, limit).join('\n')}`] : []
+  const identity = ownerIdentity(params.dualBrain.memfs, params.owner)
+  const compiledTruth = [
+    ...(identity ? [`## In Your Own Words\n${identity}`] : []),
+    ...list('## Identity & Role', identityLines, 20),
+    ...list('## Working Preferences & Decisions', preferenceLines, 30),
+    ...list('## Communication Style', styleLines, 20),
+  ].join('\n\n') || EMPTY_PAGE
+  const page = params.dualBrain.readPage('work', ABOUT_YOU_SLUG, 'owner')
+  const aboutYouWritten = compiledTruth !== (page?.compiledTruth.trim() ?? EMPTY_PAGE)
+    && isShareablePublicLine(compiledTruth.replace(/\n+/gu, ' '))
+  if (aboutYouWritten) {
+    params.writePage({
+      slug: ABOUT_YOU_SLUG,
+      title: 'About You',
+      compiledTruth,
+      trustTag: 'agent_consolidated',
+      sensitivity: 'normal',
+      sourceRef: 'consolidation:about-you',
+      extraFrontmatter: { consolidation_scope: 'agent_consolidated' },
+    })
   }
 
   return { aboutYouWritten, personSlugsWritten: writePersonPages(params) }
@@ -303,7 +301,7 @@ export function readShareableAboutYouMarkdown(params: {
   if (params.store?.knowledgeJournal.isMemoryPaused(params.owner).paused) return ''
   if (params.dualBrain) {
     const page = params.dualBrain.readPage('work', ABOUT_YOU_SLUG, 'external')
-    if (page?.compiledTruth && page.compiledTruth !== '_No compiled truth yet._') {
+    if (page?.compiledTruth && page.compiledTruth !== EMPTY_PAGE) {
       return page.compiledTruth.trim()
     }
   }
@@ -353,7 +351,7 @@ export function readCounterpartyMarkdown(params: {
   const parts: string[] = []
   if (params.dualBrain && candidateSlug) {
     const page = params.dualBrain.readPage('work', candidateSlug, 'external')
-    if (page?.compiledTruth && page.compiledTruth !== '_No compiled truth yet._') {
+    if (page?.compiledTruth && page.compiledTruth !== EMPTY_PAGE) {
       parts.push(`### ${page.title}\n${page.compiledTruth.trim()}`)
     }
   }

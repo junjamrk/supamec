@@ -61,6 +61,8 @@ export function buildAutoScopedFacts(
   const paused = store.knowledgeJournal.isMemoryPaused(owner).paused
   if (!paused) {
     const asOfIso = new Date(at).toISOString()
+    const identity = store.context.services.twinDirectory?.identity(owner)
+    if (identity) push({ factId: 'owner_identity', scope: 'about_owner', content: identity.slice(0, 1_000), revision: 'live' })
     // 1. Shareable About You (`owner_verified` + `agent_consolidated` work facts; never other people's subjects)
     for (const c of store.claims.queryActiveClaims({
       owner, subjectIds: ['global', owner, scope.project], status: 'active', asOfIso, isExternalCaller: true,
@@ -145,6 +147,7 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
   return {
     claimRevisions,
     aboutYou: () => ({
+      identity: paused ? '' : directory?.identity(owner) ?? '',
       facts: facts(['global', owner, scope.project]),
       style: paused ? '' : directory?.style(owner) ?? '',
       level: scope.session ? new SessionPreferences(store.rawDb).list(owner).get(scope.session)?.level : undefined,

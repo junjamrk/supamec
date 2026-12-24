@@ -37,6 +37,8 @@ export class RuntimeServices {
     /** Pages of everyone the name could mean. */
     findByName(owner: string, name: string): string[]
     style(owner: string): string
+    /** What the owner wrote about themselves for assistants to read. */
+    identity(owner: string): string
   }
   taskLedger?: () => import('./personal/ledger.ts').PersonalLedger | undefined
   readingDraft?: (draft: ReadingDraft) => Promise<string | undefined>
