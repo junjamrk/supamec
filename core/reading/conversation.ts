@@ -10,7 +10,7 @@ import type { ModelPort } from '../ports.ts'
 import { chatDecision, decodeChat } from './codecs.ts'
 import type { DecisionRequest, Answers } from './decision.ts'
 import type { ReadingContext, ReadingModels, Unavailable } from './models.ts'
-import { conversationDecision, readJudgment, type Judgment } from './rubric.ts'
+import { candidateKeys, conversationDecision, readJudgment, withCandidates, type Judgment } from './rubric.ts'
 
 export interface Subject {
   line: ChatLine
@@ -22,16 +22,17 @@ export interface Subject {
 }
 
 export function conversationRequest(scope: ChatScope, kind: string, subjects: readonly Subject[]) {
+  const extra = candidateKeys.slice(2, Math.max(...subjects.map(s => s.candidates?.length ?? 0)))
   const request = conversationDecision(subjects.map(({line, candidates, parent, responsible, person, cards}) => ({
     id: line.id,
     evidence: JSON.stringify({
       text: line.text, at: new Date(line.at).toISOString().slice(0, 16) + 'Z', ownerSpeaking: line.own || undefined,
       direct: kind === 'dm' || undefined, mentionsOwner: line.mentions.includes(scope.sessionOwner) || undefined, parent,
-      A: candidates?.[0], B: candidates?.[1], responsible, person, cards,
+      A: candidates?.[0], B: candidates?.[1], C: candidates?.[2], D: candidates?.[3], responsible, person, cards,
     }),
-  })))
+  })), extra)
   if (!subjects.some(s => s.responsible)) return request
-  return { ...request, questions:{ ...request.questions, progress:progressQuestion, relation:relationQuestion } }
+  return { ...request, questions:{ ...request.questions, progress:progressQuestion, relation:withCandidates(relationQuestion, extra) } }
 }
 
 // Embedded hosts may supply an explicit structured port. It receives the same questions and decoder.

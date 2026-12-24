@@ -17,7 +17,7 @@ import { isNativeMatterVisible } from '../personal/matters-projection.ts'
 import { formatOwnerRulesForPrompt, OwnerRulesStore } from '../policy/owner-rules.ts'
 import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
-import { readJudgment } from '../reading/rubric.ts'
+import { candidateAt, readJudgment } from '../reading/rubric.ts'
 import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
 import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
@@ -54,6 +54,9 @@ interface Hooks {
   resumeChecks(lane: Lane, version: string): void
   changed?: () => void
 }
+
+/** 别处最多提名几件。提名只是让 Agent 看见，是不是同一件事由它判断。 */
+const maxOutside = 3
 
 /** One independent dispatch per batch. Grants, timers and watch lifetimes belong to
  * the worker. Evidence, selected candidates and partial results belong to a batch. */
@@ -124,7 +127,15 @@ export function createBatchReader(input: {
   }
 
   async function outsideCandidates(l: Lane, fresh: ChatLine[]) {
-    const candidates = new Map<Ref, { lane?: Lane; ref: Candidates[number]; title: string; sensitivity: ChatScope['sensitivity'] }>()
+    type Outside = { lane?: Lane; ref: Candidates[number]; title: string; sensitivity: ChatScope['sensitivity'] }
+    const candidates = new Map<Ref, Outside[]>()
+    const full = (id: Ref) => (candidates.get(id)?.length ?? 0) >= maxOutside
+    // 同一件事可能既有原话又有账本里的一行，只提一次。
+    const offer = (id: Ref, found: Outside) => {
+      const had = candidates.get(id) ?? []
+      if (!full(id) && !had.some(row => row.ref.event === found.ref.event || found.ref.item && row.ref.item === found.ref.item))
+        candidates.set(id, [...had, found])
+    }
     const target = store.context.services.readingModels?.describe()
     if (!model && !target?.available) return candidates
     const allowL4 = model ? false : Boolean(target?.local)
@@ -132,7 +143,7 @@ export function createBatchReader(input: {
       ? new UnifiedMatterLedger(store.rawDb, { nowMs: () => clock.now().getTime() })
       : null
     for (const record of references(store, l, fresh, { includeSameConnector: true, allowL4 })) {
-      if (record.messages.every(id => candidates.has(id))) continue
+      if (record.messages.every(full)) continue
       const { scope, version, event, matterId } = record
 
       // Blocker #6 fix: Non-chat matters nominated via FTS5+facets must pass centralized origin, mute & L4 checks!
@@ -151,13 +162,11 @@ export function createBatchReader(input: {
           continue
         }
         for (const id of record.messages) {
-          if (!candidates.has(id)) {
-            candidates.set(id, {
-              ref: { event, scope, version, item: liveMatter.matterId },
-              title: liveMatter.title,
-              sensitivity: liveMatter.touchedByUntrustedSource ? 'unknown' : 'normal',
-            })
-          }
+          offer(id, {
+            ref: { event, scope, version, item: liveMatter.matterId },
+            title: liveMatter.title,
+            sensitivity: liveMatter.touchedByUntrustedSource ? 'unknown' : 'normal',
+          })
         }
         continue
       }
@@ -175,14 +184,12 @@ export function createBatchReader(input: {
           store.funnel.isMuted(l.scope.owner, { stream: other.scope.stream, sender: row.author })) continue
         const linkedItem = matterId ?? store.chats.atAnchor(scope, version, event)?.signal.item
         for (const id of record.messages) {
-          if (!candidates.has(id)) {
-            candidates.set(id, {
-              lane: other,
-              ref: { event, scope, version, ...(linkedItem ? { item: linkedItem } : {}) },
-              title: record.summary,
-              sensitivity,
-            })
-          }
+          offer(id, {
+            lane: other,
+            ref: { event, scope, version, ...(linkedItem ? { item: linkedItem } : {}) },
+            title: record.summary,
+            sensitivity,
+          })
         }
       } catch { continue }
     }
@@ -222,19 +229,18 @@ export function createBatchReader(input: {
         candidates.push({ scope, version, event, item })
         titles.push('A verified forwarded item, direction ' + forwarded.direction + '. Only link an explicit continuation.')
       }
-      const other = outside.get(message.id)
+      const others: Candidates = []
       const localItemIds = new Set(open.map(i => i.data.id))
-      if (
-        other
-        && !(other.ref.item && localItemIds.has(other.ref.item))
-        && (!other.lane || select({ lane: other.lane, version: other.ref.version, id: other.ref.event }))
-      ) {
+      for (const other of outside.get(message.id) ?? []) {
+        if (other.ref.item && localItemIds.has(other.ref.item)
+          || other.lane && !select({ lane: other.lane, version: other.ref.version, id: other.ref.event })) continue
+        others.push(other.ref)
         if (other.sensitivity === 'l4' || (sensitivity === 'normal' && other.sensitivity === 'unknown')) sensitivity = other.sensitivity
         candidates.push(other.ref)
         titles.push(other.title)
       }
       const parent = message.replyTo && all.get(message.replyTo)
-      // 只给两个候选。说清楚事由的那件先挑进来，否则三件以上时较早的事永远选不到。
+      // 一共两个候选，别处提名得多时再加，总给本会话留一个。说清楚事由的那件先挑进来，否则三件以上时较早的事永远选不到。
       const asked = (a: ChatItem, b: ChatItem) => Number(b.anchor === message.replyTo) - Number(a.anchor === message.replyTo)
         || b.data.pendingSince.localeCompare(a.data.pendingSince)
       const eligible = open.filter(i => i.data.pendingSince <= message.at).sort(asked)
@@ -242,7 +248,7 @@ export function createBatchReader(input: {
       const named = (item: ChatItem) => subjectMatchScore(message.text, item.data.conclusion, peerTitles)
       const picked: ChatItem[] = []
       for (const item of [...eligible].sort((a, b) => named(b) - named(a))) {
-        if (candidates.length + picked.length === 2) break
+        if (candidates.length + picked.length >= Math.max(2, others.length + 1)) break
         if (!select(local(item.anchor, item.peer))) continue
         picked.push(item)
       }
@@ -259,7 +265,7 @@ export function createBatchReader(input: {
           const item = eligible.find(i => i.data.id === c.item)
           return item ? item.data.direction === 'owe_other' ? 'owner' : item.peer === message.author ? 'speaker' : 'other' : null
         }
-        return other && c === other.ref && c.item ? 'other' : null
+        return c.item && others.includes(c) ? 'other' : null
       })
       const responsible = roles.some(Boolean) ? roles : undefined
       const material = live && (!l.client.projectPerception || l.client.readsConversation)
@@ -565,7 +571,7 @@ export function createBatchReader(input: {
     }
     for (const [id, message] of batch) {
       const answer = decisions.get(id)!
-      const candidate = refs.get(id)?.[answer.same_matter === 'A' ? 0 : answer.same_matter === 'B' ? 1 : -1]
+      const candidate = candidateAt(refs.get(id), answer.same_matter)
       const forward = forwards.get(id)
       if (candidate && forward && candidate.scope === forward.scope) {
         const action = actionFrom(message, answer, forward.item, forward.peer)

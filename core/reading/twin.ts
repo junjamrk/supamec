@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
+import { candidateAt } from './rubric.ts'
 import { artifactEpisodeId, chatEpisodeId } from '../perception/episode-ids.ts'
 import type { ChatLane, ChatAccess } from '../derive/chat-cross-room.ts'
 import { refSchema } from '../domain.ts'
@@ -221,7 +222,7 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
   let pending: WorkItem | undefined = 'entry' in focus ? focus.entry : undefined
   while (pending && !pending.rules && !pending.projected_at) {
     const same = pending.judgment?.same_matter
-    const selected = pending.candidates[same === 'A' ? 0 : same === 'B' ? 1 : -1]
+    const selected = candidateAt(pending.candidates, same)
     if (!selected) break
     const other = sources.readingLane(owner, selected.scope, selected.version)
     if (!other || !include(other, selected.version, selected.event) || other !== lane ||

@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ChatLine } from '../derive/chat-intake-types.ts'
 import { TaskLines } from '../storage/task-lines.ts'
 import { verifyEvidenceQuotes, type Answer, type Question } from './decision.ts'
+import { candidateAt } from './rubric.ts'
 import type { Candidates, WorkKey } from './work.ts'
 
 // 主体始终是这一条原话产生或更新的任务，A/B 只能指已向本次判断披露的候选（含跨会话/跨应用候选）。
@@ -61,7 +62,7 @@ export function saveRelation(
   if (!check.valid) return
   const verifiedReasonQuote = answer.citations[0]!.quote
   const [verb, key] = answer.choice.split('_')
-  const candidate = candidates[key === 'A' ? 0 : key === 'B' ? 1 : -1]
+  const candidate = candidateAt(candidates, key)
   if (!candidate) return
   const other = unique(candidate, candidate.event) ?? candidate.item
   if (!other || other === item || (candidate.item && candidate.item !== other)) return

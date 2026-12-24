@@ -7,10 +7,10 @@ import type { ChatLane } from '../derive/chat-cross-room.ts'
 import type { ChatBatching } from '../storage/chat-intake.ts'
 import type { Finding } from './window.ts'
 import type { UnavailableReason } from './models.ts'
-import { judgment, rubricVersion, type Judgment } from './rubric.ts'
+import { candidateKeys, judgment, rubricVersion, type Judgment } from './rubric.ts'
 
 const ref = z.string().transform(value => value as Ref)
-const candidates = z.array(z.object({ event: ref, scope: z.string(), version: z.string(), item: z.string().optional() })).max(2)
+const candidates = z.array(z.object({ event: ref, scope: z.string(), version: z.string(), item: z.string().optional() })).max(candidateKeys.length)
 export type Candidates = z.infer<typeof candidates>
 export type ReadingLane = 'live' | 'history'
 export type ReadingStage = 'judge' | 'deep' | 'digest' | 'graph'

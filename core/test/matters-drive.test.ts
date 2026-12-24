@@ -90,7 +90,7 @@ describe('matters through a running Core', { concurrency: false }, () => {
     })
   })
 
-  it('the canvas, the ledger, the briefing and the chief agree on a clue the agent joined, and on what the owner took out', async () => {
+  it('the canvas, the ledger and the briefing agree on a clue the agent joined, and on what the owner took out', async () => {
     await drive(async ({ api, say, board, card, matter, until }) => {
       const request = '请核对蓝桥合同的付款条款。', more = '蓝桥合同今天能寄出吗？'
       await say('<@UDEMO> ' + request, { needs_owner: true }, 'group')
@@ -102,6 +102,10 @@ describe('matters through a running Core', { concurrency: false }, () => {
       }, 'the two rooms share one box')
       const box = settled.frames.find(f => f.cards.includes(first.id))!
       for (const id of [first.id, second.id]) assert.equal(matter(id).clue_frame_id, box.id)
+
+      const digest = await api('digest/latest')
+      const groups = (digest.clueGroups ?? digest.unified_briefing?.clueGroups ?? []) as { clueId: string; items: { id: string }[] }[]
+      assert.deepEqual(groups.find(g => g.clueId === box.id)?.items.map(i => i.id).sort(), [first.id, second.id].sort())
 
       const out = await api('canvas/actions', 'POST', { action: 'detach', card: second.id, frameId: box.id,
         requestId: crypto.randomUUID(), baseVersion: settled.version }) as Canvas
@@ -126,6 +130,20 @@ describe('matters through a running Core', { concurrency: false }, () => {
       await api('canvas/positions', 'PUT', { positions: {}, reset: true })
       assert.deepEqual((await board()).positions, {})
       await api('canvas/positions', 'PUT', { positions: { [id]: { x: 'left', y: 0 } } }, 400)
+    })
+  })
+
+  it('offers several matters from elsewhere, and joins the one the agent picks without splitting a box', async () => {
+    await drive(async ({ say, board, card, history, matter, until }) => {
+      await say('<@UDEMO> 请核对蓝桥合同的付款条款。', { needs_owner: true }, 'group')
+      await say('<@UDEMO> 蓝桥合同的附件也请看一下。', { needs_owner: true, same_matter: 'none' }, 'group')
+      const question = '蓝桥合同今天能寄出吗？'
+      await say(question, { needs_owner: true, same_matter: 'B' })
+      const evidence = history().flatMap(p => p.items ?? []).map(i => JSON.parse(i.evidence)).find(e => e.text === question)
+      assert.ok(evidence.A && evidence.B, 'both group requests were offered')
+      const picked = (await board()).cards.find(c => evidence.B.includes(c.title.replace('<@UDEMO> ', '')) || c.title === evidence.B)!
+      const mine = await card(question)
+      await until(async () => matter(mine.id).clue_frame_id === matter(picked.id).clue_frame_id, 'joined the picked one')
     })
   })
 })

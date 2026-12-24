@@ -2,6 +2,7 @@ import type { Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
 import type { ChatLine } from '../derive/chat-intake-types.ts'
+import { candidateAt } from './rubric.ts'
 import type { Candidates, ReadingWork, WorkBatch } from './work.ts'
 import type { MatterRecord } from '../contracts/plan-to-nine.ts'
 import { ClueIndex } from '../perception/clues/clue-index.ts'
@@ -45,7 +46,7 @@ export async function projectReading(
   const findings = work.findings(job, line.id)
   const heading = findings.find(row => row.kind !== 'link')?.summary
   const targets = new Map<Ref, GrantedEvidence>()
-  const candidate = entry.candidates[same_matter === 'A' ? 0 : same_matter === 'B' ? 1 : -1]
+  const candidate = candidateAt(entry.candidates, same_matter)
   // Major #12 fix: Non-chat `matter:` candidates accepted by `same_matter` are projected by
   // canonical matter/clue frame ID instead of being dropped when no chat readingLane exists!
   const acceptedNonChatMatterId =

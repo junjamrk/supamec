@@ -4,10 +4,15 @@ import type { Answer, DecisionRequest, Question } from './decision.ts'
 // Change the version when a meaning or a label changes. Promotions belong to one version.
 export const rubricVersion = 'conversation-1'
 export const judgmentKind = z.enum(['needs_owner', 'worth_knowing', 'commitment', 'urgency', 'same_matter', 'answered', 'should_speak'])
+/** A message is weighed against a few earlier matters. The first two letters are always offered, the rest only when used. */
+export const candidateKeys = ['A', 'B', 'C', 'D'] as const
+export function candidateAt<T>(candidates: readonly T[] | undefined, key: string | undefined): T | undefined {
+  return candidates?.[candidateKeys.findIndex(k => k === key)]
+}
 export type JudgmentKind = z.infer<typeof judgmentKind>
 export const judgment = z.object({
   needs_owner: z.boolean(), worth_knowing: z.boolean(), commitment: z.boolean(),
-  urgency: z.enum(['low', 'normal', 'high']), same_matter: z.enum(['none', 'A', 'B']),
+  urgency: z.enum(['low', 'normal', 'high']), same_matter: z.enum(['none', ...candidateKeys]),
   answered: z.boolean(), should_speak: z.boolean(),
 }).strict()
 export type Judgment = z.infer<typeof judgment>
@@ -42,8 +47,17 @@ export const questions: Readonly<Record<JudgmentKind, Question>> = {
   ),
 }
 
-export function conversationDecision(items: DecisionRequest['items']): DecisionRequest {
-  return { purpose: 'conversation', rubricVersion, items, questions }
+/** `extra` are the candidates beyond A and B. Without any, the question reads exactly as it always has. */
+export function withCandidates(question: Question, extra: readonly string[]): Question {
+  if (question.type !== 'choice' || !extra.length) return question
+  const more = extra.flatMap(key => Object.entries(question.criteria).filter(([name]) => name === 'A' || name.endsWith('_A'))
+    .map(([name, meaning]) => [name.replace(/A$/u, key), meaning.replace(/\bA\b/u, key)]))
+  return { ...question, criteria: { ...question.criteria, ...Object.fromEntries(more) } }
+}
+
+export function conversationDecision(items: DecisionRequest['items'], extra: readonly string[] = []): DecisionRequest {
+  return { purpose: 'conversation', rubricVersion, items,
+    questions: extra.length ? { ...questions, same_matter: withCandidates(questions.same_matter, extra) } : questions }
 }
 
 export function discrete(answer: Answer) {
