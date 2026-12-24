@@ -12,6 +12,7 @@ import type {
   InboxPort,
   InboxWorkerPoolPolicy,
   NormalizedSourceItem,
+  SourceReceipt,
   TrustDomain,
 } from '../contracts/plan-to-nine.ts'
 import type { Change, Ref } from '../domain.ts'
@@ -187,15 +188,12 @@ export class UnifiedInbox implements InboxPort {
     })
   }
 
-  reclaimExpiredLeases(owner: string, nowMs = this.nowMs()): number {
-    return withStoreSavepoint(this.db, () => {
-      const res = this.db.prepare(`
-        UPDATE inbox_entries
-        SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?
-        WHERE owner = ? AND status = 'leased' AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms <= ?
-      `).run(nowMs, owner, nowMs)
-      return Number(res.changes ?? 0)
-    })
+  /** Put back what a worker that no longer exists had taken. */
+  releaseLeases(owner: string, nowMs = this.nowMs()): void {
+    this.db.prepare(`
+      UPDATE inbox_entries SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?
+      WHERE owner = ? AND status = 'leased'
+    `).run(nowMs, owner)
   }
 
   /** Renew an active batch lease to prevent duplicate execution on long-running LLM turns (B2). */
@@ -593,6 +591,7 @@ export class UnifiedInbox implements InboxPort {
     readonly localOnly?: boolean
     readonly live?: boolean
     readonly receivedAtMs?: number
+    readonly receipt?: SourceReceipt
   }): InboxEnqueueResult {
     const { change, owner, sourceId, ownerRef } = input
     const convKind = change.conversationKind ?? 'group'
@@ -649,6 +648,7 @@ export class UnifiedInbox implements InboxPort {
         isSelf: change.isSelf,
         mentionsOrRepliesToOwner: mentionsOwner || repliesToOwner,
         plainExcerpt: text.slice(0, 512),
+        ...(input.receipt ? { receipt: input.receipt } : {}),
       },
     })
   }
@@ -662,6 +662,7 @@ export class UnifiedInbox implements InboxPort {
     readonly sessionId?: string
     readonly matterId?: string
     readonly receivedAtMs?: number
+    readonly receipt?: SourceReceipt
   }): InboxEnqueueResult {
     const { owner, item, trusted, localOnly } = input
     // B1/F5 (#12): Derive undated item revisions strictly from canonical content (NEVER poll nowMs) so re-polls deduplicate!
@@ -677,7 +678,8 @@ export class UnifiedInbox implements InboxPort {
     return this.enqueue({
       owner,
       sourceId: item.sourceId,
-      externalId: item.id,
+      // One archived change is one arrival, however many changes the same item goes through.
+      externalId: input.receipt?.event ?? item.id,
       revision,
       sessionId: input.sessionId ?? item.sessionKey,
       streamRef: item.ref,
@@ -700,6 +702,7 @@ export class UnifiedInbox implements InboxPort {
         title: item.title,
         ...(item.body ? { body: item.body } : {}),
         attributes: item.attributes,
+        ...(input.receipt ? { receipt: input.receipt } : {}),
       },
     })
   }

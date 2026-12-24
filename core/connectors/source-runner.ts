@@ -243,11 +243,11 @@ export class SourceRunner {
     if (shouldWake && firstReceipt && owner && this.grantVersion) {
       this.onArchived?.(this.name, owner, { ...row, stream: canonical }, Date.parse(at), this.grantVersion, live)
     }
-    if (this.unifiedInbox && shouldWake && owner) {
+    if (this.unifiedInbox && shouldWake && owner && this.grantVersion) {
       enqueueRunnerChangeToInbox({
         db: this.store.rawDb, inbox: this.unifiedInbox, inboxRuntime: this.inboxRuntime,
         owner: this.effectiveOwner(), sourceId: this.name, connector: this.connector,
-        canonicalRow: { ...row, stream: canonical }, ownerRef: owner,
+        canonicalRow: { ...row, stream: canonical }, ownerRef: owner, version: this.grantVersion,
         trusted: this.trustedSource, localOnly: this.localOnlySource, live, receivedAtMs: Date.parse(at),
       })
     }

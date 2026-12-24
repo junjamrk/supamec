@@ -38,6 +38,8 @@ export interface SourceItemMatterBridgeOptions {
 
 export interface IngestItemsOptions {
   readonly nowMs?: number
+  /** The arrival is already in the inbox. Only the item and its matter are updated here. */
+  readonly inboxId?: string
   readonly cursorUpdate?: {
     readonly streamKey?: string
     readonly cursor: string | null
@@ -210,7 +212,7 @@ export class SourceItemMatterBridge {
         const nextSeq = (existingItem?.transitionSeq ?? 0) + 1
         const transitionRevision = `t${nextSeq}:${item.status}:${contentHash.slice(0, 12)}`
 
-        const inboxResult = this.inbox?.enqueueNormalizedItem({
+        const inboxResult = opts.inboxId ? undefined : this.inbox?.enqueueNormalizedItem({
           owner,
           item,
           trusted: source.trusted,
@@ -251,7 +253,7 @@ export class SourceItemMatterBridge {
             sessionId: item.sessionKey ?? sourceId,
             item: { ...item, status: itemStatusForMatter(item, action, Boolean(reopened)) },
             ...(matter ? { matchedMatterId: matter.matterId } : {}),
-            inboxId: inboxResult?.entry.inboxId,
+            inboxId: opts.inboxId ?? inboxResult?.entry.inboxId,
             nowMs: now,
           })
           matterId = applied.matter.matterId

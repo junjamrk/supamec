@@ -5,6 +5,8 @@ import { dailyCheckins } from '../proactivity/reading-checkin.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { executeAutomation } from './execute-automation.ts'
 import type { BuiltinDependencies } from './automation-builtins.ts'
+import type { ArrivalOutcome } from '../connectors/inbox-worker.ts'
+import type { InboxEntry } from '../contracts/plan-to-nine.ts'
 import type { Ref } from '../domain.ts'
 import {
   isFirstPartyDreamModel,
@@ -271,16 +273,9 @@ export function startEngineBackgroundTimers(params: {
   const runtimeConfigPatch = {
     ...(options.security?.vault ? { vault: options.security.vault } : {}),
     ...(quietHours ? { outboxPolicy: { quietHours } } : {}),
-    onInboxProcessed: (lease: import('../contracts/plan-to-nine.ts').InboxBatchLease) => {
-      // B1–B5 (#7): NEVER falsely ack app_event / poll_item / chat_change as processed when delivery sink is absent!
-      if (!refs.api) {
-        return { processedEntryIds: [], mergeToNextWindowIds: lease.entries.map(e => e.inboxId) }
-      }
-      refs.api.inboxEvents.changed(ownerForKnowledge)
-      return { processedEntryIds: lease.entries.map(e => e.inboxId) }
-    },
-    onTimerDue: async (entry: import('../contracts/plan-to-nine.ts').InboxBatchLease['entries'][number]) => {
-      if (entry.payload.kind !== 'timer_due') return
+    onSettled: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
+    onTimerDue: async (entry: InboxEntry): Promise<ArrivalOutcome> => {
+      if (entry.payload.kind !== 'timer_due') return { state: 'silent', reason: 'not_a_timer' }
       const now = options.clock.now().getTime()
       if (entry.payload.timerKind === 'subscription_renewal') {
         // B3 (#7): Target renewal directly to the specific source and propagate failures instead of swallowing!
@@ -307,7 +302,7 @@ export function startEngineBackgroundTimers(params: {
       } else {
         refs.api?.publishCustom('timer.due', entry.payload)
       }
-      refs.api?.inboxEvents.changed(ownerForKnowledge)
+      return { state: 'silent', reason: `timer_${entry.payload.timerKind}` }
     },
     onError: (err: unknown) => config?.onError?.(err),
   }
@@ -318,7 +313,7 @@ export function startEngineBackgroundTimers(params: {
       owner: ownerForKnowledge,
       vault: options.security?.vault,
       loopLedger: store.openLoops,
-      nowMs: () => options.clock.now().getTime(),
+      clock: options.clock,
       ...runtimeConfigPatch,
     }),
     runtimeConfigPatch,

@@ -53,7 +53,8 @@ for (const order of ['chat-first','ambient-first','concurrent'] as const) {
     const worker = new ChatWorker(store,clock,{scopeFor:(c,o,s)=>c===scope.connector && o===me && s===stream ? scope : undefined,model},
       {fixture:connector},()=>true)
     const ambient = new AmbientEngagement(store.rawDb,{judge:batch=>worker.judgeAmbient(batch)})
-    worker.ingest('fixture',me,row,clock.now().getTime(),version)
+    worker.received('fixture',me,row,clock.now().getTime(),version)
+    worker.consider({connector:'fixture',member:me,version,stream,event:id,live:true},clock.now().getTime())
     worker.registered('fixture',me,stream,version)
     worker.start()
     t.after(async()=>{await worker.stop();store.close()})

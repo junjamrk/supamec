@@ -610,11 +610,20 @@ export function createSourcesAndWorkspaceWatcher(params: {
       owner: ownerForKnowledge,
       vault: options.security?.vault,
       loopLedger: store.openLoops,
-      nowMs: () => options.clock.now().getTime(),
+      clock: options.clock,
       onError: err => config?.onError?.(err),
     }),
     {
       ...(options.security?.vault ? { vault: options.security.vault } : {}),
+      onArrival: (receipt, entry) => {
+        // A source is mounted a moment after its first messages are stored, and after every restart.
+        if (!runtimeConnectors[receipt.connector] && options.clock.now().getTime() - entry.receivedAtMs < 3_600_000 && entry.attemptCount < 60) {
+          return { state: 'later', reason: 'source_not_mounted' }
+        }
+        const reason = chats?.consider(receipt, entry.receivedAtMs)
+        return !reason ? { state: 'silent', reason: 'no_reader' }
+          : { state: reason === 'briefing' || reason === 'gone' ? 'silent' : 'woke', reason }
+      },
       onError: err => config?.onError?.(err),
     },
   )
@@ -684,7 +693,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
       (source, member, row, at, version, live) => {
         // Persist watch receipts and chat work before advancing this account's cursor.
         if (!connector.projectPerception) cards?.ingest(source, member, row, at)
-        chats?.ingest(source, member, row, at, version, live)
+        chats?.received(source, member, row, at, version)
         store.archive.queueProjection(source, member, version, row, at, live)
         scheduleProjection(source, member, version, row, live, deferLive)
       },

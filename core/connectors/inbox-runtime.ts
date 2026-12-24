@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { InboxBatchLease, InboxWorkerPoolPolicy, OutboxSchedulePolicy } from '../contracts/plan-to-nine.ts'
+import type { Clock } from '../clock.ts'
+import type { InboxEntry, OutboxSchedulePolicy, SourceReceipt } from '../contracts/plan-to-nine.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'
@@ -8,40 +9,38 @@ import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { DeclarativeSourceRegistry } from './declarative-source.ts'
 import { GenericSourceDrivers } from './generic-sources.ts'
-import { TrustIsolatedInboxWorkerPool, type BatchProcessOutcome, type WarmLaneContext } from './inbox-worker-pool.ts'
+import { clockSchedule, InboxWorker, type ArrivalOutcome } from './inbox-worker.ts'
 import { SourceItemMatterBridge } from './matter-bridge.ts'
 import { McpSourceService } from './mcp-source.ts'
 import { UnifiedInbox } from './unified-inbox.ts'
 
-export type InboxProcessedHandlerResult = void | {
-  readonly processedEntryIds?: readonly string[]
-  readonly mergeToNextWindowIds?: readonly string[]
+interface InboxHandlers {
+  /** Apply the wake rules to one archived message or item and hand it to the reader if they say so. */
+  readonly onArrival?: (receipt: SourceReceipt, entry: InboxEntry) => ArrivalOutcome
+  readonly onTimerDue?: (entry: InboxEntry) => Promise<ArrivalOutcome> | ArrivalOutcome
+  /** A batch is done and what the clients show may have changed. */
+  readonly onSettled?: () => void
+  readonly onError?: (error: unknown) => void
 }
 
-export interface InboxSourceRuntimeOptions {
+export interface InboxSourceRuntimeOptions extends InboxHandlers {
   readonly db: DatabaseSync
   readonly owner: string
   readonly vault?: SecretVault
   readonly loopLedger?: UnifiedLoopLedger
-  readonly inboxPolicy?: Partial<InboxWorkerPoolPolicy>
   readonly outboxPolicy?: Partial<OutboxSchedulePolicy>
   readonly nowMs?: () => number
-  readonly onInboxProcessed?: (lease: InboxBatchLease, lane: WarmLaneContext) => Promise<InboxProcessedHandlerResult> | InboxProcessedHandlerResult
-  readonly onTimerDue?: (entry: InboxBatchLease['entries'][number]) => Promise<void> | void
-  readonly onError?: (error: unknown) => void
+  readonly clock?: Clock
 }
 
-export interface InboxSourceRuntimeConfigurePatch {
+export interface InboxSourceRuntimeConfigurePatch extends InboxHandlers {
   readonly vault?: SecretVault
   readonly outboxPolicy?: Partial<OutboxSchedulePolicy>
-  readonly onInboxProcessed?: InboxSourceRuntimeOptions['onInboxProcessed']
-  readonly onTimerDue?: InboxSourceRuntimeOptions['onTimerDue']
-  readonly onError?: InboxSourceRuntimeOptions['onError']
 }
 
 /**
  * Engine-owned runtime tying together Track B & Track F production producers and consumers:
- * - Single shared `UnifiedInbox` + `TrustIsolatedInboxWorkerPool` (reactively pumped on enqueue)
+ * - Single shared `UnifiedInbox` and the owner's one `InboxWorker`, pumped on every arrival
  * - `TimerService` + `OutboxScheduler` + `DecisionLogStore`
  * - `DeclarativeSourceRegistry` + `SourceItemMatterBridge` (with `UnifiedMatterLedger` & `TimerService`)
  * - Automatic periodic poller & local file watcher scheduler for all enabled MCP / HTTP / file / cron sources
@@ -55,15 +54,13 @@ export class InboxSourceRuntime {
   readonly registry: DeclarativeSourceRegistry
   readonly matterLedger: UnifiedMatterLedger
   readonly bridge: SourceItemMatterBridge
-  readonly workerPool: TrustIsolatedInboxWorkerPool
+  readonly worker: InboxWorker
 
   private readonly nowMs: () => number
   private vault?: SecretVault
   private _mcpService: McpSourceService
   private _genericDrivers: GenericSourceDrivers
-  private onInboxProcessed?: InboxSourceRuntimeOptions['onInboxProcessed']
-  private onTimerDue?: InboxSourceRuntimeOptions['onTimerDue']
-  private onError?: (error: unknown) => void
+  private handlers: InboxHandlers
   private readonly lastSourcePollAt = new Map<string, number>()
   private readonly fileWatchers = new Map<string, () => void>()
   private readonly dbRef: DatabaseSync
@@ -73,13 +70,11 @@ export class InboxSourceRuntime {
   constructor(options: InboxSourceRuntimeOptions) {
     this.dbRef = options.db
     this.owner = options.owner
-    this.nowMs = options.nowMs ?? (() => Date.now())
+    this.nowMs = options.nowMs ?? (() => options.clock?.now().getTime() ?? Date.now())
     this.vault = options.vault
-    this.onInboxProcessed = options.onInboxProcessed
-    this.onTimerDue = options.onTimerDue
-    this.onError = options.onError
+    this.handlers = options
 
-    this.inbox = new UnifiedInbox(options.db, { nowMs: this.nowMs, policy: options.inboxPolicy })
+    this.inbox = new UnifiedInbox(options.db, { nowMs: this.nowMs, policy: { coalesceWindowMs: 0 } })
     this.timers = new TimerService(options.db, { nowMs: this.nowMs })
     this.outbox = new OutboxScheduler(options.db, { nowMs: this.nowMs, policy: options.outboxPolicy })
     this.decisionLog = new DecisionLogStore(options.db, { nowMs: this.nowMs })
@@ -109,13 +104,15 @@ export class InboxSourceRuntime {
       nowMs: this.nowMs,
       onEnqueued: () => this.notifyEnqueued(),
     })
-    this.workerPool = new TrustIsolatedInboxWorkerPool({
+    this.worker = new InboxWorker({
       inbox: this.inbox,
       owner: options.owner,
       nowMs: this.nowMs,
+      schedule: clockSchedule(options.clock),
       decisionLog: this.decisionLog,
-      processBatch: (lease, lane) => this.handleBatch(lease, lane),
-      onError: err => this.onError?.(err),
+      handle: entry => this.arrive(entry),
+      settled: () => this.handlers.onSettled?.(),
+      onError: err => this.handlers.onError?.(err),
     })
   }
 
@@ -147,20 +144,17 @@ export class InboxSourceRuntime {
       })
     }
     if (patch.outboxPolicy) this.outbox.updatePolicy(patch.outboxPolicy)
-    if (patch.onInboxProcessed) this.onInboxProcessed = patch.onInboxProcessed
-    if (patch.onTimerDue) this.onTimerDue = patch.onTimerDue
-    if (patch.onError) this.onError = patch.onError
+    this.handlers = { ...this.handlers, ...patch }
     return this
   }
 
-  /** Reactively wake the trust-isolated worker pool and arm coalesce deadline timer (#5/#9). */
+  /** Wake the worker once whatever is being written has been committed. */
   notifyEnqueued(): void {
     if (this.pumpScheduled) return
     this.pumpScheduled = true
     queueMicrotask(() => {
       this.pumpScheduled = false
-      this.workerPool.pump({ bypassCoalesce: false })
-      this.workerPool.scheduleNextWake()
+      if (this.isActive()) void this.worker.pump()
     })
   }
 
@@ -188,92 +182,13 @@ export class InboxSourceRuntime {
     this.notifyEnqueued()
   }
 
-  private async handleBatch(lease: InboxBatchLease, lane: WarmLaneContext): Promise<BatchProcessOutcome> {
-    const processedEntryIds: string[] = []
-    const silentEntryIds: string[] = []
-    const mergeToNextWindowIds: string[] = []
-    const failedEntries: Array<{ inboxId: string; error: string }> = []
-    const timerProcessedIds: string[] = []
-    const dispatchedEntries: InboxBatchLease['entries'][number][] = []
-
-    for (const entry of lease.entries) {
-      try {
-        if (entry.payload.kind === 'timer_due') {
-          if (entry.payload.timerKind === 'reminder' || entry.payload.timerKind === 'follow_up') {
-            // B4 (#15): Decouple urgency from lateness — delayed reminders MUST still honor daily interrupt budget!
-            const explicitUrgent = Boolean(entry.payload.instructions?.includes('[urgent]'))
-            this.outbox.enqueue({
-              owner: entry.owner,
-              recipientKey: entry.sessionId ?? entry.owner,
-              kind: 'reminder',
-              urgent: explicitUrgent,
-              coalesceKey: `timer:${entry.payload.timerId}`,
-              payload: {
-                timerId: entry.payload.timerId,
-                timerKind: entry.payload.timerKind,
-                matterId: entry.payload.matterId,
-                delayedByMs: entry.payload.delayedByMs,
-                instructions: entry.payload.instructions,
-              },
-              nowMs: this.nowMs(),
-            })
-            if (this.onTimerDue) await this.onTimerDue(entry)
-            timerProcessedIds.push(entry.inboxId)
-            dispatchedEntries.push(entry)
-          } else if (this.onTimerDue) {
-            await this.onTimerDue(entry)
-            timerProcessedIds.push(entry.inboxId)
-            dispatchedEntries.push(entry)
-          } else {
-            // Do NOT silently ack unhandled periodic/renewal timers without a registered handler (#5/#7)!
-            mergeToNextWindowIds.push(entry.inboxId)
-          }
-        } else if (
-          entry.payload.kind === 'chat_change'
-          && entry.payload.conversationKind === 'group'
-          && !entry.payload.mentionsOrRepliesToOwner
-          && !entry.payload.isSelf
-        ) {
-          silentEntryIds.push(entry.inboxId)
-        } else if (this.onInboxProcessed) {
-          dispatchedEntries.push(entry)
-        } else {
-          // Do NOT silently mark unhandled payloads processed when no consumer is wired (#5/#7)!
-          mergeToNextWindowIds.push(entry.inboxId)
-        }
-      } catch (err) {
-        failedEntries.push({
-          inboxId: entry.inboxId,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
+  private arrive(entry: InboxEntry): ArrivalOutcome | Promise<ArrivalOutcome> {
+    const { payload } = entry
+    if ('receipt' in payload && payload.receipt) {
+      return this.handlers.onArrival?.(payload.receipt, entry) ?? { state: 'silent', reason: 'no_reader' }
     }
-
-    const timerProcessedSet = new Set(timerProcessedIds)
-    processedEntryIds.push(...timerProcessedIds)
-
-    if (dispatchedEntries.length > 0 && this.onInboxProcessed) {
-      const handlerRes = await this.onInboxProcessed({ ...lease, entries: dispatchedEntries }, lane)
-      if (handlerRes && (handlerRes.processedEntryIds || handlerRes.mergeToNextWindowIds)) {
-        for (const id of handlerRes.processedEntryIds ?? []) {
-          if (!timerProcessedSet.has(id)) processedEntryIds.push(id)
-        }
-        for (const id of handlerRes.mergeToNextWindowIds ?? []) {
-          if (!timerProcessedSet.has(id)) mergeToNextWindowIds.push(id)
-        }
-      } else {
-        for (const entry of dispatchedEntries) {
-          if (!timerProcessedSet.has(entry.inboxId)) processedEntryIds.push(entry.inboxId)
-        }
-      }
-    }
-
-    return {
-      processedEntryIds,
-      ...(silentEntryIds.length ? { silentEntryIds } : {}),
-      ...(mergeToNextWindowIds.length ? { mergeToNextWindowIds, nextWindowDelayMs: 5_000 } : {}),
-      ...(failedEntries.length ? { failedEntries } : {}),
-    }
+    if (payload.kind === 'timer_due') return this.handlers.onTimerDue?.(entry) ?? { state: 'later', reason: 'no_handler' }
+    return { state: 'silent', reason: 'stored' }
   }
 
   /**
@@ -294,10 +209,10 @@ export class InboxSourceRuntime {
         activeFileSourceIds.add(src.sourceId)
         if (!this.fileWatchers.has(src.sourceId)) {
           try {
-            const stopWatcher = this._genericDrivers.watchLocalFileSource(this.owner, src.sourceId, err => this.onError?.(err))
+            const stopWatcher = this._genericDrivers.watchLocalFileSource(this.owner, src.sourceId, err => this.handlers.onError?.(err))
             this.fileWatchers.set(src.sourceId, stopWatcher)
           } catch (err) {
-            this.onError?.(err)
+            this.handlers.onError?.(err)
           }
         }
         if (nowMs - lastPoll >= interval) {
@@ -306,7 +221,7 @@ export class InboxSourceRuntime {
             this._genericDrivers.readLocalFileSource(this.owner, src.sourceId)
             polledSources.push(src.sourceId)
           } catch (err) {
-            this.onError?.(err)
+            this.handlers.onError?.(err)
           }
         }
         continue
@@ -317,7 +232,7 @@ export class InboxSourceRuntime {
           const res = this._genericDrivers.tickCronSource(this.owner, src.sourceId, nowMs)
           if (res.fired) polledSources.push(src.sourceId)
         } catch (err) {
-          this.onError?.(err)
+          this.handlers.onError?.(err)
         }
         continue
       }
@@ -337,7 +252,7 @@ export class InboxSourceRuntime {
           polledSources.push(src.sourceId)
         }
       } catch (err) {
-        this.onError?.(err)
+        this.handlers.onError?.(err)
       }
     }
 
@@ -354,12 +269,11 @@ export class InboxSourceRuntime {
   async tick(nowMs = this.nowMs()): Promise<{
     readonly timersFired: number
     readonly polledSources: readonly string[]
-    readonly spawnedLanes: number
   }> {
     const fired = this.timers.fireDueTimers(this.owner, this.inbox, nowMs)
     const { polledSources } = await this.tickDeclaredSources(nowMs)
-    const spawnedLanes = this.workerPool.pump({ bypassCoalesce: false })
-    return { timersFired: fired.length, polledSources, spawnedLanes }
+    await this.worker.pump()
+    return { timersFired: fired.length, polledSources }
   }
 
   isActive(): boolean {
@@ -370,7 +284,7 @@ export class InboxSourceRuntime {
     this.stopped = true
     for (const close of this.fileWatchers.values()) close()
     this.fileWatchers.clear()
-    await this.workerPool.stop()
+    await this.worker.stop()
   }
 }
 

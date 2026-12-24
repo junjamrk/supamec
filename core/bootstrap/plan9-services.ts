@@ -179,7 +179,7 @@ export function wirePlan9RuntimeServices(params: {
       owner: ownerForKnowledge,
       ...(options.security?.vault ? { vault: options.security.vault } : {}),
       loopLedger: store.openLoops,
-      nowMs: () => options.clock.now().getTime(),
+      clock: options.clock,
       onError: err => config?.onError?.(err),
     }),
     options.security?.vault ? { vault: options.security.vault } : undefined,

@@ -448,14 +448,18 @@ describe('1-hop anti-ping-pong guard', () => {
       () => true,
     )
     worker.registered('feishu-cli', me, dm, 'v1')
+    const arrive = (r: Change) => {
+      worker.received('feishu-cli', me, r, clock.now().getTime(), 'v1')
+      worker.consider({ connector: 'feishu-cli', member: me, version: 'v1', stream: r.stream, event: r.id, live: true }, clock.now().getTime())
+    }
     for (const r of rows) {
       assert.ok(line(r, { includeBots: true }))
-      worker.ingest('feishu-cli', me, r, clock.now().getTime(), 'v1')
+      arrive(r)
     }
     worker.start()
     await clock.advanceBy(130_000)
     // A replay of the same grant cannot re-judge or duplicate the accepted request.
-    for (const r of rows) worker.ingest('feishu-cli', me, r, clock.now().getTime(), 'v1')
+    for (const r of rows) arrive(r)
     await clock.advanceBy(130_000)
     await worker.stop()
 

@@ -8,7 +8,7 @@ import { VirtualClock } from '../clock.ts'
 import { DeclarativeSourceRegistry, generateSetupForm, normalizeDeclaredItem, validateSourceConfig, validateSourceDeclaration } from '../connectors/declarative-source.ts'
 import { GenericSourceDrivers, httpPollSourceDeclaration } from '../connectors/generic-sources.ts'
 import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
-import { TrustIsolatedInboxWorkerPool } from '../connectors/inbox-worker-pool.ts'
+import { InboxWorker } from '../connectors/inbox-worker.ts'
 import { effectiveAutonomyForSource } from '../connectors/matter-bridge.ts'
 import { createRegisterMcpSourceTool, isVerifiedReadOnlyMcpTool, McpSourceService, type McpClientFactory } from '../connectors/mcp-source.ts'
 import { assertSafeRemoteUrl, isPrivateOrLoopbackHost, isSafeRegexPattern } from '../connectors/network-safety.ts'
@@ -184,52 +184,36 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
     } finally { store.close() }
   })
 
-  it('B2 + #3/#7/#9/#10: trust-isolated pool, live policy & lease isolation, async warm retry, wake timer & explicit requeue', async () => {
+  it('B2 + #3/#7/#9/#10: one worker survives failures and restarts, live policy & lease isolation, retry timer', async () => {
     const store = new Store(':memory:')
     try {
       let now = BASE_MS
-      const inbox = new UnifiedInbox(store.rawDb, { nowMs: () => now, policy: { coalesceWindowMs: 1_000, maxConcurrentTrustDomains: 2 } })
+      const inbox = new UnifiedInbox(store.rawDb, { nowMs: () => now, policy: { coalesceWindowMs: 0 } })
       const decisionLog = new DecisionLogStore(store.rawDb, { nowMs: () => now })
-      const historyDmDomain: TrustDomain = { domainId: 'history:trusted:dm', trusted: true, localOnly: false, sensitivity: 'normal', sourceId: 'feishu' }
       const liveTrustedDm: TrustDomain = { domainId: 'live:trusted:dm', trusted: true, localOnly: false, sensitivity: 'normal', sourceId: 'feishu' }
-      const untrustedGrp: TrustDomain = { domainId: 'live:untrusted:grp', trusted: false, localOnly: false, sensitivity: 'unknown', sourceId: 'feishu' }
-
-      inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'hist-dm-1', revision: '1', trustDomain: historyDmDomain, occurredAtMs: now - 3_600_000, receivedAtMs: now - 5_000, priority: 25, payload: { kind: 'chat_change', streamRef: 'ref:feishu/t/conversation/dm0', authorRef: 'ref:feishu/t/participant/a', conversationKind: 'dm', changeKind: 'message.created', isSelf: false, mentionsOrRepliesToOwner: false, plainExcerpt: 'Old DM' } })
-      inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'untrusted-1', revision: '1', trustDomain: untrustedGrp, occurredAtMs: now - 2_000, receivedAtMs: now - 4_000, priority: 10, payload: { kind: 'poll_item', itemId: 'u1', status: 'new', ref: 'ref:u1', title: 'Untrusted' } })
-
-      let releaseSlowHistory!: () => void
-      const slowGate = new Promise<void>(resolve => { releaseSlowHistory = resolve })
-      const completionOrder: string[] = []
-      const warmSessionsUsed = new Map<string, string>()
-
-      const pool = new TrustIsolatedInboxWorkerPool({
-        inbox, owner: OWNER, maxLanes: 4, reserveUrgentLane: true, nowMs: () => now, decisionLog,
-        processBatch(lease, lane) {
-          warmSessionsUsed.set(`${lease.trustDomain.domainId}:${lease.trustDomain.localOnly}`, lane.warmSessionKey)
-          if (lease.trustDomain.domainId === untrustedGrp.domainId) throw new Error('sync_throw_recovery_check')
-          return (async () => {
-            if (lease.trustDomain.domainId === historyDmDomain.domainId) await slowGate
-            completionOrder.push(lease.trustDomain.domainId)
-            return { processedEntryIds: lease.entries.map(e => e.inboxId) }
-          })()
+      const item = (id: string, priority: number) => inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: id, revision: '1', trustDomain: { ...liveTrustedDm, domainId: `d:${id}` }, occurredAtMs: now, receivedAtMs: now, priority, payload: { kind: 'poll_item', itemId: id, status: 'new', ref: `r:${id}`, title: id } }).entry.inboxId
+      const seen: string[] = [], timers: Array<() => void> = []
+      const history = item('history', 25), urgent = item('urgent', 0), broken = item('broken', 10)
+      // A process that died while holding a batch must not strand it.
+      inbox.leaseNextDomainBatch({ owner: OWNER, nowMs: now, bypassCoalesce: true })
+      let failures = 1
+      const worker = new InboxWorker({
+        inbox, owner: OWNER, nowMs: () => now, decisionLog, onError: () => {}, schedule: (_ms, run) => { timers.push(run); return () => {} },
+        handle(entry) {
+          if (entry.externalId === 'broken' && failures-- > 0) throw new Error('once')
+          seen.push(entry.externalId)
+          return entry.externalId === 'history' ? { state: 'silent', reason: 'briefing' } : { state: 'woke', reason: 'direct' }
         },
       })
-      assert.deepEqual([pool.snapshot().maxLanes, pool.pump({ bypassCoalesce: true })], [2, 1])
-      inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'dm-urgent-1', revision: '1', trustDomain: liveTrustedDm, occurredAtMs: now, receivedAtMs: now, priority: 0, payload: { kind: 'chat_change', streamRef: 'ref:feishu/t/conversation/dm1', authorRef: 'ref:feishu/t/participant/boss', conversationKind: 'dm', changeKind: 'message.created', isSelf: false, mentionsOrRepliesToOwner: true, plainExcerpt: 'Urgent' } })
-      assert.equal(pool.pump({ bypassCoalesce: true }), 1)
-      await new Promise(resolve => setTimeout(resolve, 25))
-      assert.deepEqual(completionOrder, ['live:trusted:dm']); releaseSlowHistory(); await pool.drain({ bypassCoalesce: true })
-      inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'dm-local-toggle', revision: '1', trustDomain: { ...liveTrustedDm, localOnly: true, sensitivity: 'l4' }, occurredAtMs: now + 100, receivedAtMs: now + 100, priority: 0, payload: { kind: 'poll_item', itemId: 'lt1', status: 'new', ref: 'ref:lt1', title: 'Local toggle' } })
-      const postToggle = await pool.drain({ bypassCoalesce: true }); await pool.stop()
-      assert.deepEqual([postToggle.activeLanes, postToggle.entriesProcessed], [0, 3])
-      assert.notEqual(warmSessionsUsed.get('live:trusted:dm:false'), warmSessionsUsed.get('live:trusted:dm:true'))
-      let warmAttempts = 0
-      const retryPool = new TrustIsolatedInboxWorkerPool({ inbox, owner: OWNER, maxLanes: 2, nowMs: () => now, ensureWarmSession: async (td) => { if (++warmAttempts === 1) throw new Error('transient_warm_boot'); return warmDescriptor(td, now) }, processBatch: async (lease) => ({ processedEntryIds: lease.entries.map(e => e.inboxId) }) })
-      const warmEntry = inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'warm-retry-1', revision: '1', trustDomain: { ...liveTrustedDm, domainId: 'live:trusted:warm-retry' }, occurredAtMs: now + 200, receivedAtMs: now + 200, priority: 0, payload: { kind: 'poll_item', itemId: 'wr1', status: 'new', ref: 'ref:wr1', title: 'Warm retry' } })
-      retryPool.pump({ bypassCoalesce: true }); await new Promise(r => setTimeout(r, 20))
-      assert.equal(inbox.getEntry(warmEntry.entry.inboxId)?.status, 'queued')
-      now += 2_000; await retryPool.drain({ bypassCoalesce: true }); await retryPool.stop()
-      assert.equal(inbox.getEntry(warmEntry.entry.inboxId)?.status, 'processed')
+      await worker.pump()
+      assert.deepEqual(seen, ['urgent', 'history'])
+      assert.deepEqual([urgent, history, broken].map(id => inbox.getEntry(id)?.status), ['processed', 'skipped_silent', 'queued'])
+      now += 6_000
+      timers.at(-1)!()
+      await worker.pump()
+      assert.equal(inbox.getEntry(broken)?.status, 'processed')
+      assert.deepEqual(decisionLog.list(OWNER).map(d => [d.inboxId, d.kind]).sort(), [[urgent, 'wake'], [history, 'silence'], [broken, 'wake']].sort())
+      await worker.stop()
 
       // #3 leaseNextDomainBatch separates localOnly=true vs false on identical domainId+batchWindowKey + live declared_sources policy on chat SourceRunner!
       const isoInbox = new UnifiedInbox(store.rawDb, { nowMs: () => now, policy: { coalesceWindowMs: 0 } })
@@ -241,32 +225,22 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
 
       // Shared singleton + #7 explicit requeue without wake audit & renewSourceSubscription error + #9 auto wake timer!
       const servicesBag: Record<string, unknown> = {}
-      const rt1 = resolveInboxSourceRuntime(servicesBag, () => new InboxSourceRuntime({ db: store.rawDb, owner: OWNER, nowMs: () => now, inboxPolicy: { coalesceWindowMs: 25 } }))
+      const rt1 = resolveInboxSourceRuntime(servicesBag, () => new InboxSourceRuntime({ db: store.rawDb, owner: OWNER, nowMs: () => now }))
       rt1.inbox.enqueue({ owner: OWNER, sourceId: 'timer:renewal', externalId: 'ren-1', revision: '1', trustDomain: liveTrustedDm, occurredAtMs: now, receivedAtMs: now, payload: { kind: 'timer_due', timerId: 'ren-1', timerKind: 'subscription_renewal', scheduledForMs: now - 5_000, firedAtMs: now, delayedByMs: 5_000, coalescedMissCount: 1 } })
-      await rt1.workerPool.drain({ bypassCoalesce: true, maxCycles: 2 })
+      await rt1.worker.pump()
       assert.equal(store.rawDb.prepare("SELECT status FROM inbox_entries WHERE external_id = 'ren-1'").get()?.status, 'queued')
 
       const vault = memoryVault()
-      const processedIds: string[] = [], timerKinds: string[] = []
-      let holdFirstOnce = true
+      const timerKinds: string[] = []
       const rt2 = resolveInboxSourceRuntime(servicesBag, () => { throw new Error('must reuse singleton') }, {
         vault,
-        onInboxProcessed: (lease) => {
-          if (holdFirstOnce && lease.entries.some(e => e.externalId === 'hold-me')) {
-            holdFirstOnce = false
-            return { processedEntryIds: [], mergeToNextWindowIds: lease.entries.map(e => e.inboxId) }
-          }
-          processedIds.push(...lease.entries.map(e => e.externalId))
+        onTimerDue: (entry) => {
+          if (entry.payload.kind === 'timer_due') timerKinds.push(entry.payload.timerKind)
+          return { state: 'silent', reason: 'timer' }
         },
-        onTimerDue: (entry) => { if (entry.payload.kind === 'timer_due') timerKinds.push(entry.payload.timerKind) },
       })
       assert.equal(rt2, rt1)
       await assert.rejects(rt2.renewSourceSubscription('missing.source', now), /missing or disabled/u, 'missing renewal target must throw (#7)')
-      const held = rt2.inbox.enqueue({ owner: OWNER, sourceId: 'app.hold', externalId: 'hold-me', revision: '1', trustDomain: { ...liveTrustedDm, domainId: 'live:trusted:hold' }, occurredAtMs: now, receivedAtMs: now, priority: 0, payload: { kind: 'app_event', appId: 'hold', eventName: 'ev', summary: 'Hold' } })
-      await rt2.workerPool.drain({ bypassCoalesce: true, maxCycles: 1 })
-      assert.equal(rt2.inbox.getEntry(held.entry.inboxId)?.status, 'queued', 'explicit mergeToNextWindowIds must requeue (#7)')
-      assert.equal(store.rawDb.prepare('SELECT COUNT(*) AS n FROM decision_logs WHERE inbox_id = ?').get(held.entry.inboxId)?.n, 0)
-
       // #3 Live declared_sources policy update on Slack chat connector immediately flips trusted/localOnly on next chat message!
       const slOwner = formatRef({ platform: 'slack', tenant: 'T1', kind: 'participant', nativeId: 'U1' })
       const slPeer = formatRef({ platform: 'slack', tenant: 'T1', kind: 'participant', nativeId: 'U2' })
@@ -302,30 +276,24 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
         assert.equal(slBackfillCalls, 1, 'approving consent on already-connected push source must trigger bounded backfill (#137)')
       } finally { await slRunner.stop() }
 
-      // #9/#6 Non-urgent app_event AND local_file arrival auto-wake via workerPool.scheduleNextWake() without drain/tick!
+      // #9/#6 A line appearing in a watched file reaches the worker without a tick.
       const wakeDir = mkdtempSync(join(tmpdir(), 'plan9-wake-'))
-      const wakeRt = new InboxSourceRuntime({ db: store.rawDb, owner: 'owner_wake', nowMs: () => Date.now(), inboxPolicy: { coalesceWindowMs: 25 } })
-      const wokenIds: string[] = []
+      let settled = 0
+      const wakeRt = new InboxSourceRuntime({ db: store.rawDb, owner: 'owner_wake', nowMs: () => Date.now(), vault: memoryVault(), onSettled: () => { settled++ } })
       try {
-        wakeRt.configure({ vault: memoryVault(), onInboxProcessed: (lease) => { wokenIds.push(...lease.entries.map(e => e.externalId)) } })
         const wakeTs = Date.now()
-        wakeRt.inbox.enqueue({ owner: 'owner_wake', sourceId: 'app.timer', externalId: 'auto-wake-1', revision: '1', trustDomain: { ...liveTrustedDm, domainId: 'app:wake' }, occurredAtMs: wakeTs, receivedAtMs: wakeTs, priority: 10, payload: { kind: 'app_event', appId: 'stocks', eventName: 'tick', summary: 'Auto wake' } })
-        wakeRt.notifyEnqueued()
         const jsonlPath = join(wakeDir, 'feed.jsonl')
         writeFileSync(jsonlPath, JSON.stringify({ id: 'file-1', status: 'new', ref: 'f:1', title: 'File ev', occurredAt: new Date(wakeTs + 5).toISOString() }) + '\n')
         wakeRt.registry.register({ owner: 'owner_wake', declaration: { id: 'generic.watchfile', platform: 'file', name: 'File', version: '1.0.0', origin: 'generic', transport: 'local_file', configFields: [{ key: 'filePath', label: 'Path', kind: 'file_path', required: true, secret: false }], itemSchema: { idField: 'id', statusField: 'status', refField: 'ref', titleField: 'title', occurredAtField: 'occurredAt' }, risk: { level: 'low', readOnly: true, allowedDomains: [], identityMode: 'owner', note: 'File' }, trusted: false, localOnly: false, sessionProjection: { unit: 'per-connection', surface: 'builtin:feed', supportsOutboundReply: false, supportedActions: [] } }, config: { filePath: jsonlPath } })
         wakeRt.registry.recordHistoryConsent('owner_wake', 'generic.watchfile', 'approved', { maxLookbackDays: 7, maxItems: 5, estimatedEventQuotaCost: 1, requiresExplicitOwnerConsent: true }, wakeTs)
         wakeRt.genericDrivers.readLocalFileSource('owner_wake', 'generic.watchfile')
-        await new Promise(r => setTimeout(r, 100))
-        assert.ok(wokenIds.includes('auto-wake-1') && wokenIds.includes('file-1'), 'coalesced app_event & local_file arrival must auto-wake (#9/#6)')
+        await new Promise(r => setImmediate(r))
+        assert.equal(settled, 1)
       } finally { await wakeRt.stop(); rmSync(wakeDir, { recursive: true, force: true }) }
 
       now += 6_000
-      rt2.inbox.enqueue({ owner: OWNER, sourceId: 'timer:rem', externalId: 'rem-late', revision: '1', trustDomain: liveTrustedDm, occurredAtMs: now, receivedAtMs: now, payload: { kind: 'timer_due', timerId: 'rem-late', timerKind: 'reminder', scheduledForMs: now - 10_000, firedAtMs: now, delayedByMs: 10_000, coalescedMissCount: 1 } })
-      await rt2.workerPool.drain({ bypassCoalesce: true })
-      assert.ok(timerKinds.includes('subscription_renewal'))
-      assert.ok(processedIds.includes('ren-1'))
-      assert.equal(rt2.outbox.list(OWNER).find(i => i.coalesceKey === 'timer:rem-late')?.urgent, false)
+      await rt2.worker.pump()
+      assert.deepEqual(timerKinds, ['subscription_renewal'])
       await rt2.stop()
     } finally { store.close() }
   })

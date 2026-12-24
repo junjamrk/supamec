@@ -1,5 +1,6 @@
 import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
-import { wakeReason } from '../reading/wake.ts'
+import { wakeReason, type WakeReason } from '../reading/wake.ts'
+import type { SourceReceipt } from '../contracts/plan-to-nine.ts'
 import { ChatViews } from './chat-views.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { createBatchReader } from './chat-reading.ts'
@@ -225,7 +226,7 @@ export class ChatWorker {
     if(!l)return
     this.work.exclude({scope:l.key,version},target,'withdrawn')
     const revision=replaceRevision(this.store,this.work,l,version,target,event)
-    if(revision)this.ingest(source,owner,revision,this.clock.now().getTime(),version,live)
+    if(revision)this.received(source,owner,revision,this.clock.now().getTime(),version)
     for(const root of this.store.links.origins(target))this.signalOrigin(l,root,version,'cross-withdrawal/'+event,this.clock.now().getTime())
     if(l.scope.reminders)for(const item of unique([...this.store.chats.affected(l.key,version,target),...this.store.replies.chatAffected(l.key,version,target)])) {
       const id=watchId(l,version,item)
@@ -342,41 +343,52 @@ export class ChatWorker {
     const current=await this.observation(watch,true)
     return !!current && !current.closed && current.ref===previous.ref && current.measures.content===previous.measures.content
   }
-  ingest(source:string,owner:Ref,row:Change,received:number,version:string,live=true) {
-    const at=Date.parse(row.occurredAt)
+  /**
+   * Kept with the message itself: a new message counts as unread here before anything acts on this conversation again.
+   * It asks for no reading. The inbox does, through `consider`.
+   */
+  received(source:string,owner:Ref,row:Change,received:number,version:string) {
     const l=this.rooms.open(source,owner,row.stream)
-    if(l){
-      const entry=readingLine(l,row)
-      if(!entry && l.client.projectPerception)return
-      const root=row.forwardedFrom ?? (row.replyTo && this.store.archive.forAccount(row.replyTo,l.scope)?.forwardedFrom)
-      const roots=root?[root]:row.replyTo?this.store.links.origins(row.replyTo):[]
-      for(const original of roots)this.signalOrigin(l,original,version,'cross-message/'+row.id,received)
-      this.store.funnel.bumpContextRev(l.scope.owner,l.scope.stream,row.id,received)
-      const threadRefs=unique([...(row.replyTo?[row.replyTo]:[]),...(row.thread?[row.thread]:[])])
-      for(const ref of threadRefs){
-        for(const itemId of this.store.chats.affected(l.key,version,ref)){
-          this.store.funnel.bumpContextRev(l.scope.owner,chatEntity(itemId),row.id,received)
-        }
+    const entry=l && readingLine(l,row)
+    if(!l || !entry && l.client.projectPerception)return
+    const root=row.forwardedFrom ?? (row.replyTo && this.store.archive.forAccount(row.replyTo,l.scope)?.forwardedFrom)
+    const roots=root?[root]:row.replyTo?this.store.links.origins(row.replyTo):[]
+    for(const original of roots)this.signalOrigin(l,original,version,'cross-message/'+row.id,received)
+    this.store.funnel.bumpContextRev(l.scope.owner,l.scope.stream,row.id,received)
+    const threadRefs=unique([...(row.replyTo?[row.replyTo]:[]),...(row.thread?[row.thread]:[])])
+    for(const ref of threadRefs){
+      for(const itemId of this.store.chats.affected(l.key,version,ref)){
+        this.store.funnel.bumpContextRev(l.scope.owner,chatEntity(itemId),row.id,received)
       }
-      if(!entry)return
-      this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
-      const reply=!!(entry.replyTo && readingEvidence(this.store,l,entry.replyTo)?.isSelf ||
-        entry.thread && this.store.chats.ownThread(l.key,version,entry.thread,entry.at))
-      const reason=live && !l.client.projectPerception ? wakeReason(this.store,{
-        ...l.scope,account:owner,own:entry.own,mentions:entry.mentions,text:entry.text,at:entry.at,now:received,
-        author:entry.author,direct:!!l.scope.direct,replyToOwner:reply,
-      },()=>this.views.openAt(l,version,entry)) : undefined
-      const direct=!row.isSelf && (!!l.scope.direct || entry.mentions.includes(owner))
-      if(row.isSelf || reason==='briefing')this.store.chats.finish(l.key,version,[row.id])
-      const digestAt=reason==='briefing' && this.customWindow && !this.model
-        ? this.work.window({scope:l.key,version,lane:'live'},received,this.digestMs) : undefined
-      this.work.put(l,version,row.id,String(row.rev??''),row.occurredAt,received,live,direct,reason,digestAt)
-      if(l.scope.reminders && row.replyTo && !row.isSelf)for(const id of this.store.replies.chatAffected(l.key,version,row.replyTo,row.author)){
-        const watch=watchId(l,version,id)
-        if(this.store.personal.watch(watch))this.store.personal.signal(watch,'chat-reply/'+row.id,received)
-      }
-      this.arm()
     }
+    if(!entry)return
+    this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
+    if(l.scope.reminders && row.replyTo && !row.isSelf)for(const id of this.store.replies.chatAffected(l.key,version,row.replyTo,row.author)){
+      const watch=watchId(l,version,id)
+      if(this.store.personal.watch(watch))this.store.personal.signal(watch,'chat-reply/'+row.id,received)
+    }
+  }
+  /** Apply the wake rules to one arrival. `briefing` and `gone` wake no agent; undefined means nobody reads here. */
+  consider(receipt:SourceReceipt,received:number):WakeReason|'history'|'gone'|undefined {
+    const {connector,member,version,stream,event,live}=receipt
+    const l=this.rooms.open(connector,member,stream)
+    if(!l)return
+    const row=readingEvidence(this.store,l,event)
+    const entry=row && readingLine(l,row)
+    if(!entry)return 'gone'
+    const reply=!!(entry.replyTo && readingEvidence(this.store,l,entry.replyTo)?.isSelf ||
+      entry.thread && this.store.chats.ownThread(l.key,version,entry.thread,entry.at))
+    const reason=!live ? undefined : receipt.asksOwner ? 'direct' : wakeReason(this.store,{
+      ...l.scope,account:member,own:entry.own,mentions:entry.mentions,text:entry.text,at:entry.at,now:received,
+      author:entry.author,direct:!!l.scope.direct,replyToOwner:reply,
+    },()=>this.views.openAt(l,version,entry))
+    const direct=!row.isSelf && (!!l.scope.direct || !!receipt.asksOwner || entry.mentions.includes(member))
+    if(row.isSelf || reason==='briefing')this.store.chats.finish(l.key,version,[row.id])
+    const digestAt=reason==='briefing' && this.customWindow && !this.model
+      ? this.work.window({scope:l.key,version,lane:'live'},received,this.digestMs) : undefined
+    this.work.put(l,version,row.id,String(row.rev??''),row.occurredAt,received,live,direct,reason,digestAt)
+    this.arm()
+    return reason ?? 'history'
   }
   private async access(l:Lane):Promise<Access|null> {
     if(!this.connected(l))return null
