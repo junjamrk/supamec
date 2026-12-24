@@ -15,6 +15,7 @@ import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
+import { nightlyModels } from './automation-builtins.ts'
 import { notifySessionAlerts } from './session-alerts.ts'
 import type {
   DelegationCoordinator,
@@ -240,7 +241,7 @@ export function startEngineBackgroundTimers(params: {
     try {
       await dreamEngine.runWakeOrOverdueCatchUp({
         owner: ownerForKnowledge,
-        ...(config?.chief?.model ? { workModelPort: config.chief.model } : {}),
+        ...nightlyModels({ options, config, store }, ownerForKnowledge),
         nowMs: nowAtMs,
       })
     } catch (err) {

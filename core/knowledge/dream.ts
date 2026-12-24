@@ -36,6 +36,7 @@ import {
   type RunDreamResult,
   type WeeklyDreamSummary,
 } from './dream-types.ts'
+import { maintenanceReceipt } from './maintenance.ts'
 import type { NightlyReading } from './nightly-reading.ts'
 import { runDreamInWorktree } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
@@ -226,6 +227,7 @@ export class DreamEngine {
     weeklyIntervalMs?: number
     workModelPort?: ChatModelPort & { firstParty?: boolean }
     privateModelPort?: ChatModelPort & { firstParty?: boolean }
+    stillAllowed?: () => boolean
     evalRunner?: DreamEvalRunner
     nowMs?: number
   }): Promise<{
@@ -250,12 +252,15 @@ export class DreamEngine {
     }
 
     const lastNightlyAt = this.store.ops.getLastDreamRunAt(opts.owner, 'L2_nightly', { brain: 'work' })
-    const nightlyOverdue = lastNightlyAt === null || now - lastNightlyAt >= overdueNightlyMs
+    // A night without a reader recorded a run but left its evidence unread. It is due again once one is available.
+    const readerReturned = maintenanceReceipt(this.store, opts.owner, 'nightly:work').reason === 'no_reading_source'
+      && this.store.context.services.readingModels?.describe()?.available === true
+    const nightlyOverdue = lastNightlyAt === null || now - lastNightlyAt >= overdueNightlyMs || readerReturned
     let nightly: NightlyDualBrainResult | undefined
     if (nightlyOverdue) {
       nightly = await this.runNightlyDualBrain({
         owner: opts.owner,
-        minIntervalMs: 8 * 3_600_000,
+        minIntervalMs: readerReturned ? 0 : 8 * 3_600_000,
         deviceState: {
           isIdle: true,
           idleSeconds: Math.max(900, devState?.idleSeconds ?? 900),
@@ -263,7 +268,8 @@ export class DreamEngine {
           charging: isCharging,
           ...(battery !== undefined ? { batteryPercent: battery } : {}),
         },
-        workModelPort: opts.workModelPort,
+        ...(Object.hasOwn(opts, 'workModelPort') ? { workModelPort: opts.workModelPort } : {}),
+        ...(opts.stillAllowed ? { stillAllowed: opts.stillAllowed } : {}),
         ...(opts.privateModelPort ? { privateModelPort: opts.privateModelPort } : {}),
         ...(opts.evalRunner ? { evalRunner: opts.evalRunner } : {}),
         nowMs: now,

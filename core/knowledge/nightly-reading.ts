@@ -78,7 +78,7 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
       }
       return { evidence, scope, model: fallbackAgentPort, allowed, finish }
     }
-    return defer(!models || !target ? 'no_reading_source' : 'provider_error')
+    return defer('no_reading_source')
   }
   if (!allowed()) return defer('permission')
   const model: NightlyPort = {
