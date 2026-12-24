@@ -5,8 +5,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { z } from 'zod'
+import { zodToJsonSchema } from 'zod-to-json-schema'
 import { VirtualClock } from '../clock.ts'
+import { createHostCodingAgentRunner, createLazyDirectoryAppLoaderPort } from '../bootstrap/app-coding-runner.ts'
+import { buildStarterAppFiles } from '../extensions/app-builder.ts'
+import { AppHostStorage } from '../extensions/app-storage.ts'
+import { validateAppDirectory } from '../extensions/directory-app-manifest.ts'
 import { assertSafeHttpUrl, HookBus } from '../hooks/bus.ts'
+import { isDocumentationPlaceholderValue } from '../knowledge/memfs-guards.ts'
+import type { ModelPort, ModelRequest } from '../ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { createSkillTools, registerSkillTools, SkillLoader } from '../skills/loader.ts'
@@ -207,6 +214,7 @@ describe('UnifiedToolPlane, SkillLoader descriptors, and HookBus SSRF/redirect g
     const loader = new SkillLoader({
       userSkillsDir: userSkills,
       builtinPlaybooksDir: join(dir, 'no-builtins'),
+      includeGlobalRoots: false,
       watch: false,
       binaryResolver: () => null,
     })
@@ -374,5 +382,78 @@ describe('UnifiedToolPlane, SkillLoader descriptors, and HookBus SSRF/redirect g
     } catch {
       // If Seatbelt blocks local TCP bind/listen in this sandbox, mock transport redirect test above already verified it.
     }
+  })
+
+  it('enforces #135 invariants: global skill discovery with stateDir, strict coding runner schema/error semantics, lazy unmount, and placeholder literals', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'utp-135-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+    // 1. #135.2: Production SkillLoader with stateDir + home still discovers global ~/.agents/skills roots.
+    const fakeHome = join(dir, 'home')
+    mkdirSync(join(fakeHome, '.agents', 'skills', 'global-ops'), { recursive: true })
+    writeFileSync(join(fakeHome, '.agents', 'skills', 'global-ops', 'SKILL.md'), '---\nname: global-ops\ndescription: Global\n---\nBody\n', 'utf8')
+    const prodLoader = new SkillLoader({
+      home: fakeHome,
+      stateDir: join(dir, 'state'),
+      builtinPlaybooksDir: join(dir, 'no-builtins'),
+      watch: false,
+    })
+    t.after(() => prodLoader.close())
+    assert.ok(prodLoader.listSkills().some(s => s.name === 'global-ops'))
+
+    // 2. #135.7: Complete placeholder literals pass memfs secret guard.
+    assert.equal(isDocumentationPlaceholderValue('REPLACEME'), true)
+    assert.equal(isDocumentationPlaceholderValue('inserthere'), true)
+    assert.equal(isDocumentationPlaceholderValue('your_apikey'), true)
+
+    // 3. #135.5: Lazy DirectoryAppLoaderPort.unmountFromLoader no-ops cleanly after runtime shutdown.
+    const closedPort = createLazyDirectoryAppLoaderPort('owner', () => undefined)
+    await assert.doesNotReject(() => Promise.resolve(closedPort.unmountFromLoader('demo-app', false)))
+
+    // 4. #135.3: Host coding runner emits OpenAI-strict schema (additionalProperties: false), rejects existing overwrite & fake modify.
+    const store = new Store(join(dir, 'runner.sqlite'))
+    t.after(() => store.close())
+    let capturedJsonSchema: Record<string, unknown> | null = null
+    let shouldFail = true
+    const modelPort: ModelPort = {
+      model: 'strict-mock',
+      async generate<T>(req: ModelRequest<T>): Promise<T> {
+        capturedJsonSchema = zodToJsonSchema(req.output, { $refStrategy: 'none' }) as Record<string, unknown>
+        if (shouldFail) throw new Error('model failure')
+        return req.output.parse({ files: [] })
+      },
+    }
+    const runner = createHostCodingAgentRunner({ store, owner: 'owner', resolveModelPort: () => modelPort })
+    const createWt = join(dir, 'wt-create')
+    mkdirSync(createWt, { recursive: true })
+    await assert.rejects(() => runner({ mode: 'create', appId: 'my-app', worktreeDir: createWt, prompt: 'Build tracker', sdkGuide: '' }), /model failure/)
+    const schemaJson = JSON.stringify(capturedJsonSchema)
+    assert.equal(schemaJson.includes('"additionalProperties":{"type":"string"}'), false)
+    assert.equal(schemaJson.includes('"additionalProperties":false'), true)
+
+    // Existing installed app is never overwritten by starter fallback even when no model is configured, and modify rejects on model failure.
+    const existingDir = join(dir, 'installed-app')
+    mkdirSync(existingDir, { recursive: true })
+    for (const [rel, content] of Object.entries(buildStarterAppFiles({ id: 'my-app', name: 'My App', prompt: 'v1' }))) {
+      const target = join(existingDir, rel)
+      mkdirSync(join(target, '..'), { recursive: true })
+      writeFileSync(target, content, 'utf8')
+    }
+    const validExisting = validateAppDirectory(existingDir)
+    new AppHostStorage(store.rawDb).upsertInstall({
+      owner: 'owner',
+      appId: 'my-app',
+      provenance: 'owner_authored',
+      directoryPath: existingDir,
+      manifest: validExisting.manifest,
+      approvedPermissions: validExisting.manifest.permissions,
+      snapshotSha256: validExisting.snapshotSha256,
+      nowMs: 1_000,
+    })
+    const noModelRunner = createHostCodingAgentRunner({ store, owner: 'owner', resolveModelPort: () => undefined })
+    await assert.rejects(() => noModelRunner({ mode: 'create', appId: 'my-app', worktreeDir: createWt, prompt: 'Overwrite?', sdkGuide: '' }), /Refusing to overwrite/)
+    await assert.rejects(() => runner({ mode: 'modify', appId: 'my-app', worktreeDir: existingDir, prompt: 'Add chart', sdkGuide: '' }), /model failure/)
+    shouldFail = false
+    await assert.rejects(() => runner({ mode: 'modify', appId: 'my-app', worktreeDir: existingDir, prompt: 'Add chart', sdkGuide: '' }), /no modified files/)
   })
 })

@@ -721,7 +721,14 @@ export function createMailSource(opts: {
       } catch { return null }
     },
     async submit(input, { vault }) {
-      const parsed = mailConfigSchema.safeParse(input)
+      const cleaned = input && typeof input === 'object' && !Array.isArray(input)
+        ? Object.fromEntries(
+            Object.entries(input as Record<string, unknown>)
+              .filter(([k, v]) => k !== 'step' && !(typeof v === 'string' && v.trim() === ''))
+              .map(([k, v]) => [k, k === 'localOnly' && typeof v === 'string' ? v === 'true' : v]),
+          )
+        : input
+      const parsed = mailConfigSchema.safeParse(cleaned)
       if (!parsed.success) {
         return {
           state: 'input_required',

@@ -175,9 +175,11 @@ export class GenericSourceDrivers {
     }
 
     const allItems = rawItems.map(raw => normalizeDeclaredItem(registered.declaration, raw, now))
-    // B6 (#1/#2/#4): Enforce consent/baseline/budget & commit budget atomically inside cursor CAS transaction!
+    // B6 (#1/#2/#4/#137): Enforce consent/baseline/budget across pages & commit budget atomically inside cursor CAS transaction!
     const baselineSeen = this.registry.getBaselineSeenUndated(owner, sourceId)
-    const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen)
+    const currentItemIds = this.registry.getIngestedItemIds(owner, sourceId)
+    const hasMorePages = Boolean(nextCursor && !nextCursor.startsWith('etag:') && nextCursor !== priorCursor?.cursor)
+    const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen, { currentItemIds, hasMorePages })
     const items = gated.items
     const maxOccurred = items.reduce((m, i) => Math.max(m, i.occurredAtMs), priorCursor?.watermarkMs ?? now)
     const outcomes = this.bridge.ingestItems(owner, sourceId, items, {
@@ -302,7 +304,9 @@ export class GenericSourceDrivers {
     const now = this.nowMs()
     const allItems = rawItems.map(raw => normalizeDeclaredItem(registered.declaration, raw, now))
     const baselineSeen = this.registry.getBaselineSeenUndated(owner, sourceId)
-    const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen)
+    const currentItemIds = this.registry.getIngestedItemIds(owner, sourceId)
+    const hasMorePages = Boolean(body.nextCursor && body.nextCursor !== prior?.cursor)
+    const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen, { currentItemIds, hasMorePages })
     const items = gated.items
     const outcomes = this.bridge.ingestItems(owner, sourceId, items, {
       nowMs: now,
@@ -363,7 +367,8 @@ export class GenericSourceDrivers {
 
     const allItems = rawRecords.map(raw => normalizeDeclaredItem(registered.declaration, raw, now))
     const baselineSeen = this.registry.getBaselineSeenUndated(owner, sourceId)
-    const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen)
+    const currentItemIds = this.registry.getIngestedItemIds(owner, sourceId)
+    const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen, { currentItemIds })
     const items = gated.items
     const outcomes = this.bridge.ingestItems(owner, sourceId, items, {
       nowMs: now,

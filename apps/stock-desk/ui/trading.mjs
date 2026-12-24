@@ -57,7 +57,12 @@ async function submitOrder(actionId) {
       { structuredAmount: { currency: 'USD', amount } },
     )
     if (statusEl) {
-      statusEl.textContent = `结果: ${res.outcome} · ${res.simulatedPaperExecution ? '模拟盘' : '实盘资金门控'}${res.reason ? ' · ' + res.reason : ''}`
+      if (res.data?.mode === 'broker_handoff_pending' || res.data?.executedAtBroker === false) {
+        const handoffNote = res.data?.note || '未绑定实盘券商连接器，请手动在券商端执行或接入券商连接器'
+        statusEl.textContent = `待券商手动执行 (broker_handoff_pending · 未在券商成交): ${handoffNote}`
+      } else {
+        statusEl.textContent = `结果: ${res.outcome} · ${res.simulatedPaperExecution ? '模拟盘' : '实盘资金门控'}${res.reason ? ' · ' + res.reason : ''}`
+      }
     }
     await refreshBook()
   } catch (err) {

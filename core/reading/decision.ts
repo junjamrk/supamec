@@ -176,6 +176,33 @@ export function verifyEvidenceQuotes(
   return { valid: invalidCitations.length === 0, invalidCitations }
 }
 
+export function isValidIsoCalendarComponents(rawIso: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|([+-])(\d{2}):(\d{2})))?$/u.exec(rawIso)
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false
+  const utcDay = new Date(Date.UTC(year, month - 1, day))
+  if (
+    utcDay.getUTCFullYear() !== year
+    || utcDay.getUTCMonth() !== month - 1
+    || utcDay.getUTCDate() !== day
+  ) {
+    return false
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4])
+    const minute = Number(match[5])
+    const second = match[6] !== undefined ? Number(match[6]) : 0
+    if (hour > 23 || minute > 59 || second > 59) return false
+    if (match[9] !== undefined && match[10] !== undefined) {
+      if (Number(match[9]) > 23 || Number(match[10]) > 59) return false
+    }
+  }
+  return true
+}
+
 /**
  * D2 ("LLM proposes date -> code validates ISO timestamp"):
  * Strictly validates an ISO-8601 timestamp proposed by a model against a reference clock.
@@ -189,8 +216,8 @@ export function validateProposedDeadlineIso(
     return { validIso: null, epochMs: null }
   }
   const trimmed = proposedIso.trim()
-  // Require an explicit ISO-8601 date/datetime prefix so natural-language phrases are rejected.
-  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2}))?$/u.test(trimmed)) {
+  // Require a real ISO-8601 calendar date/datetime (rejects natural-language phrases AND impossible dates like 2027-02-31).
+  if (!isValidIsoCalendarComponents(trimmed)) {
     return { validIso: null, epochMs: null }
   }
   const refMs = Date.parse(referenceNowIso)

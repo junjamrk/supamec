@@ -594,7 +594,9 @@ export class McpSourceService {
       const { items: rawItems, nextCursor } = mapMcpItems(mapping, payload, now)
       // B6 (#1/#2/#4): Enforce consent/baseline/budget & deduct atomically inside cursor CAS transaction!
       const baselineSeen = this.registry.getBaselineSeenUndated(owner, sourceId)
-      const gated = filterPolledItemsByHistoryConsent(source, rawItems, now, baselineSeen)
+      const currentItemIds = this.registry.getIngestedItemIds(owner, sourceId)
+      const hasMorePages = Boolean(nextCursor && nextCursor !== priorCursor?.cursor)
+      const gated = filterPolledItemsByHistoryConsent(source, rawItems, now, baselineSeen, { currentItemIds, hasMorePages })
       const maxOccurred = gated.items.reduce((max, i) => Math.max(max, i.occurredAtMs), priorCursor?.watermarkMs ?? now)
       const outcomes = this.bridge.ingestItems(owner, sourceId, gated.items, {
         nowMs: now,

@@ -18,6 +18,7 @@ import {
   isPidAlive,
   makeExecutionLease,
   readExecutionLease,
+  resolveDraftConfirmation,
 } from './app-action-helpers.ts'
 
 export const DEFAULT_AUTO_UNDO_WINDOW_MS = 60_000
@@ -438,14 +439,12 @@ export class AppActionGate {
     }
 
     let outboundIntentId: string | undefined
+    let draftRequiresConfirmation = false
     if (this.deps.outboundGate) {
       const channelId = this.ensureGateChannel(install)
       const destination = appActionTarget(install, action.id)
       const actionIntent: ActionIntent = {
-        channel: channelId,
-        kind: `app.${action.kind}`,
-        target: destination,
-        redLines: intentRedLines,
+        channel: channelId, kind: `app.${action.kind}`, target: destination, redLines: intentRedLines,
         payload: {
           appId: install.appId, actionId: action.id, caller: input.caller, args: input.args,
           simulatedPaperExecution, involvesMoney: isLiveMoney,
@@ -453,24 +452,29 @@ export class AppActionGate {
         },
       }
       const draft = this.deps.outboundGate.createDraft({
-        owner: input.owner,
-        initiatedBy: input.caller === 'app_ui' ? 'owner' : 'agent',
-        project: `app.${install.appId}`,
-        sourceRef: `app:${install.appId}:${randomUUID()}`,
-        target: destination,
-        grantVersion: install.snapshotSha256,
-        audience: [],
-        knowledgeRevisions: [],
-        requestedLevel: effectiveLevel,
-        actionIntent,
+        owner: input.owner, initiatedBy: input.caller === 'app_ui' ? 'owner' : 'agent',
+        project: `app.${install.appId}`, sourceRef: `app:${install.appId}:${randomUUID()}`,
+        target: destination, grantVersion: install.snapshotSha256, audience: [],
+        provenance: [{ kind: 'entity', ref: destination, sensitivity: 'normal' }],
+        knowledgeRevisions: [], requestedLevel: effectiveLevel, actionIntent,
       })
       outboundIntentId = draft.idempotencyKey
+      const isExternalOrMoney = isLiveMoney || action.kind === 'external_write' || action.kind === 'outbound_send'
+      const resolved = resolveDraftConfirmation(draft, effectiveLevel, redLines, { isExternalOrMoney, simulatedPaperExecution })
+      effectiveLevel = resolved.effectiveLevel
+      draftRequiresConfirmation = resolved.requiresHumanConfirmation
+    }
+
+    if (effectiveLevel === 'observe') {
+      this.rejectDraftIfPending(input.owner, outboundIntentId)
+      return this.recordDenied(input, day, 'OutboundGate policy restricts this action to observe-only', {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null,
+      })
     }
 
     const needsHumanConfirmation =
-      isLiveMoney
-      || effectiveLevel === 'ask'
-      || effectiveLevel === 'draft'
+      isLiveMoney || effectiveLevel === 'ask' || effectiveLevel === 'draft' || draftRequiresConfirmation
 
     if (needsHumanConfirmation) {
       const log = this.deps.storage.recordAction({

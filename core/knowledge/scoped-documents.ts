@@ -39,6 +39,10 @@ function plainLine(s: string) {
   return s.replace(/[\x00-\x1F\x7F\u2028\u2029]/gu, ' ').trim().replace(/^["']|["']$/gu, '')
 }
 
+export function computeDocumentId(rawPath: string): string {
+  return scopeKey(plainLine(rawPath.normalize('NFC')))
+}
+
 export function documentRow(row: Record<string, unknown>): DocumentExcerpt {
   const fm = JSON.parse(String(row.frontmatter_json)) as Record<string, string>
   return {
@@ -310,7 +314,7 @@ export function indexDocument(index: PageSearch, owner: string, scope: DocumentS
   if (index.brain !== 'work' || !doc.chunks.length) throw new Error('Invalid document')
   const path = plainLine(doc.path.normalize('NFC'))
   const title = plainLine(doc.title).slice(0, 256) || path
-  const id = scopeKey(path)
+  const id = computeDocumentId(doc.path)
   const revision = scopeKey(JSON.stringify([title, doc.chunks]))
   const existing = readExcerpt(index.getDatabase(), owner, scope, id, 1, revision)
   const ref: DocumentRef = { id, revision, title, path, parts: doc.chunks.length, updatedAt: existing?.updatedAt ?? now }

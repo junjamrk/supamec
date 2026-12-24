@@ -350,7 +350,7 @@ export class DeclarativeSourceRegistry {
     return changed ? this.get(owner, sourceId) : null
   }
 
-  /** Read durable baseline-seen undated item hashes for pre-consent filtering (#2). */
+  /** Read durable baseline-seen undated item hashes for pre-consent filtering (#2/#137). */
   getBaselineSeenUndated(owner: string, sourceId: string): Map<string, string> {
     const out = new Map<string, string>()
     if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_item_states'").get()) return out
@@ -364,6 +364,15 @@ export class DeclarativeSourceRegistry {
         if (typeof parsed.contentHash === 'string') out.set(String(r.item_key), parsed.contentHash)
       } catch { /* skip malformed */ }
     }
+    return out
+  }
+
+  /** Return IDs already ingested into durable `source_items` so live reversals back to baseline state are never dropped (#137). */
+  getIngestedItemIds(owner: string, sourceId: string): Set<string> {
+    const out = new Set<string>()
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_items'").get()) return out
+    const rows = this.db.prepare('SELECT item_id FROM source_items WHERE owner = ? AND source_id = ?').all(owner, sourceId) as Array<{ item_id: string }>
+    for (const r of rows) out.add(String(r.item_id))
     return out
   }
 
@@ -578,6 +587,7 @@ export function filterPolledItemsByHistoryConsent(
   items: readonly NormalizedSourceItem[],
   nowMs: number,
   baselineSeen?: ReadonlyMap<string, string>,
+  opts?: { readonly currentItemIds?: ReadonlySet<string>; readonly hasMorePages?: boolean },
 ): {
   readonly items: readonly NormalizedSourceItem[]
   readonly consumedBudget: number
@@ -587,11 +597,17 @@ export function filterPolledItemsByHistoryConsent(
   const status = source.historyConsentStatus
   const establishingBaseline = source.historyBaselineAtMs == null
   const baselineMs = source.historyBaselineAtMs ?? source.createdAtMs
+  const sealBaseline = establishingBaseline && !opts?.hasMorePages
+  const currentItemIds = opts?.currentItemIds
   if (status === 'declined' || (status === 'pending' && source.historyBudget?.requiresExplicitOwnerConsent !== false)) {
     const admitted: NormalizedSourceItem[] = []
     const baselineUndatedToRecord: Array<{ itemId: string; contentHash: string }> = []
     for (const item of items) {
       if (item.attributes.__undated === true) {
+        if (currentItemIds?.has(item.id)) {
+          admitted.push(item)
+          continue
+        }
         const hash = computeUndatedItemHash(item)
         if (establishingBaseline) {
           baselineUndatedToRecord.push({ itemId: item.id, contentHash: hash })
@@ -606,7 +622,7 @@ export function filterPolledItemsByHistoryConsent(
     return {
       items: admitted,
       consumedBudget: 0,
-      ...(establishingBaseline ? { nextBaselineAtMs: baselineMs } : {}),
+      ...(sealBaseline ? { nextBaselineAtMs: baselineMs } : {}),
       ...(baselineUndatedToRecord.length ? { baselineUndatedToRecord } : {}),
     }
   }
@@ -619,6 +635,10 @@ export function filterPolledItemsByHistoryConsent(
     const baselineUndatedToRecord: Array<{ itemId: string; contentHash: string }> = []
     for (const item of items) {
       if (item.attributes.__undated === true) {
+        if (currentItemIds?.has(item.id)) {
+          live.push(item)
+          continue
+        }
         const hash = computeUndatedItemHash(item)
         if (establishingBaseline) {
           baselineUndatedToRecord.push({ itemId: item.id, contentHash: hash })
@@ -638,7 +658,7 @@ export function filterPolledItemsByHistoryConsent(
     return {
       items: [...admittedHistorical, ...live],
       consumedBudget: admittedHistorical.length,
-      ...(establishingBaseline ? { nextBaselineAtMs: baselineMs } : {}),
+      ...(sealBaseline ? { nextBaselineAtMs: baselineMs } : {}),
       ...(baselineUndatedToRecord.length ? { baselineUndatedToRecord } : {}),
     }
   }

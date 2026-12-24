@@ -604,10 +604,9 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
 
     try {
       // Seed raw owner_memory + owner_memory_revisions FK row BEFORE memRouter.init to verify FK-safe forget & public-only raw read
-      store.rawDb.prepare(`INSERT INTO owner_memory(id, owner, section, project, key, value, revision, status, source_ref, updated_at) VALUES ('om_tz', ?, 'user', 'global', 'timezone', 'Asia/Shanghai (UTC+8)', 1, 'active', 'owner_local', ?)`).run(OWNER, nowMs)
-      store.rawDb.prepare(`INSERT INTO owner_memory(id, owner, section, project, key, value, revision, status, source_ref, updated_at) VALUES ('om_fgt', ?, 'fact', 'global', 'cobalt_note', 'Cobalt Cache legacy note', 1, 'active', 'owner_local', ?)`).run(OWNER, nowMs)
+      store.rawDb.prepare(`INSERT INTO owner_memory(id, owner, section, project, key, value, revision, status, source_ref, updated_at) VALUES ('om_tz', ?, 'user', 'global', 'timezone', 'Asia/Shanghai (UTC+8)', 1, 'active', 'owner_local', ?), ('om_fgt', ?, 'fact', 'global', 'cobalt_note', 'Cobalt Cache legacy note', 1, 'active', 'owner_local', ?), ('om_hist', ?, 'fact', 'global', 'edited_note', 'BenignCurrentNote', 2, 'active', 'owner_local', ?)`).run(OWNER, nowMs, OWNER, nowMs, OWNER, nowMs)
       if (store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner_memory_revisions'").get()) {
-        store.rawDb.prepare(`INSERT OR IGNORE INTO owner_memory_revisions(memory_id, revision, value, status, source_ref, recorded_at) VALUES ('om_fgt', 1, 'Cobalt Cache legacy note', 'active', 'owner_local', ?)`).run(nowMs)
+        store.rawDb.prepare(`INSERT OR IGNORE INTO owner_memory_revisions(memory_id, revision, value, status, source_ref, recorded_at) VALUES ('om_fgt', 1, 'Cobalt Cache legacy note', 'active', 'owner_local', ?), ('om_hist', 1, 'HistoricalSecretRev77', 'active', 'owner_local', ?), ('om_hist', 2, 'BenignCurrentNote', 'active', 'owner_local', ?)`).run(nowMs, nowMs, nowMs)
       }
       await memRouter.init(OWNER)
 
@@ -690,14 +689,16 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.ok((await memRouter.directory.search({ query: 'Infra Mesh Platform', caller: 'owner', maxSensitivity: 'l4' })).hits.some(h => h.slug === 'people/su-qing'))
 
       const pdfBytes = makeSimplePdf('QuantumMesh zero-copy RDMA transport runs on UDP port 9440 with token = "demo-placeholder".')
-      const upRes = await callApi(apiDeps, 'POST', '/api/brain/documents', {
-        scope: { kind: 'brain' },
-        source: { kind: 'file', path: 'guides/quantum-mesh.pdf', mediaType: 'application/pdf', data: Buffer.from(pdfBytes).toString('base64') },
-      })
+      const upRes = await callApi(apiDeps, 'POST', '/api/brain/documents', { scope: { kind: 'brain' }, source: { kind: 'file', path: 'guides/quantum-mesh.pdf', mediaType: 'application/pdf', data: Buffer.from(pdfBytes).toString('base64') } })
       assert.equal(upRes.status, 200)
       const docId = ((upRes.json.page as { id: string }).id)
       assert.ok(JSON.stringify((await callApi(apiDeps, 'POST', '/api/brain/ask', { scope: { kind: 'brain' }, query: 'QuantumMesh 9440' })).json).includes('9440'))
-      assert.equal((await callApi(apiDeps, 'DELETE', `/api/brain/documents/${docId}`)).status, 200)
+      assert.equal((await callApi(apiDeps, 'POST', '/api/memory/forget', { documentId: docId })).status, 200)
+      assert.equal((await callApi(apiDeps, 'POST', '/api/brain/documents', { scope: { kind: 'brain' }, source: { kind: 'file', path: 'guides/quantum-mesh.pdf', mediaType: 'application/pdf', data: Buffer.from(pdfBytes).toString('base64') } })).status, 409, 'Active doc:<id> tombstone must block re-importing forgotten document')
+      assert.equal((await callApi(apiDeps, 'POST', '/api/memory/forget', { query: 'HistoricalSecretRev77' })).status, 200)
+      if (store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner_memory_revisions'").get()) {
+        assert.equal(store.rawDb.prepare("SELECT 1 FROM owner_memory_revisions WHERE value LIKE '%HistoricalSecretRev77%'").get(), undefined, 'Forgotten historical revision must be purged independently')
+      }
 
       const sessDoc = convertDocument({ path: 'sla.md', bytes: new TextEncoder().encode('# SLA\n' + 'Sev-1 target 15m. '.repeat(60)) })
       indexDocument(dualBrain.workAdapter, OWNER, { kind: 'session', sessionId: 'work:person:p1' }, { path: 'sla.md', title: sessDoc.title, chunks: sessDoc.chunks }, nowMs)

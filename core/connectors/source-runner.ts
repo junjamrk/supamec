@@ -22,6 +22,7 @@ import {
   recordSourceHistoryBaseline,
   repairableGapWindowsBefore,
   resolveDeclaredHistoryBounds,
+  syncSourceHistoryGrantVersion,
   type InitialSyncMode,
   type OnArchivedChange,
   type ResolvedHistoryBounds,
@@ -425,17 +426,17 @@ export class SourceRunner {
           })
           return []
         }
-        // Newly discovered stream created AFTER baseline was established (#8): scan strictly from live baseline!
         const newStreamFrom = new Date(bounds.baselineAtMs).toISOString()
         const { history } = await this.connector.probe(canonical)
         if (history === 'none') { await this.verifySession(); return [] }
         await this.scan(canonical, newStreamFrom, until, { watermark: newStreamFrom, cursor: undefined }, baselineOnly)
         return []
       }
+      const liveFromMs = Math.max(bounds.baselineAtMs ?? 0, Date.parse(saved.source_updated_at))
+      if (liveFromMs >= untilMs) return []
       const { history } = await this.connector.probe(canonical)
       if (history === 'none') { await this.verifySession(); return [] }
-      const liveFrom = new Date(Math.max(bounds.baselineAtMs ?? 0, Date.parse(saved.source_updated_at))).toISOString()
-      await this.scan(canonical, liveFrom, until, { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly)
+      await this.scan(canonical, new Date(liveFromMs).toISOString(), until, { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly)
       return []
     }
     const extend = Boolean(archive && !hasArchiveInit)
@@ -652,6 +653,8 @@ export class SourceRunner {
         nowMs: Date.parse(until),
       })
     }
+    const canonicalMetaId = this.canonicalSourceId ?? extractConnectorMeta(this.connector, this.name).sourceId
+    syncSourceHistoryGrantVersion(this.store.rawDb, this.effectiveOwner(), this.name, canonicalMetaId, this.grantVersion, Date.parse(until))
     const connectBounds = this.resolveHistoryBounds()
     attachConnectorStateStore(this.connector, this.store.rawDb, this.effectiveOwner(), connectBounds.resolvedSourceId)
     configureConnectorConsentWindow(this.connector, connectBounds, Date.parse(until))
@@ -659,23 +662,7 @@ export class SourceRunner {
       recordSourceHistoryBaseline(this.store.rawDb, this.effectiveOwner(), connectBounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
     }
     await this.registerPerson(this.sessionOwner)
-    const streams = await this.collectStreams(until, (this.archiveAll || connectBounds.status === 'approved') && !connectBounds.skipBackfill)
-    const repairs: { stream: Ref, from: string, to: string, baselineOnly: boolean }[] = []
-    for (const stream of streams) {
-      if (this.stopped) return
-      const hadPriorCheckpoint = Boolean(this.store.checkpoint(this.cursorSource, stream))
-      const baselineOnly = !this.initialSyncCompleted && this.initialSyncMode === 'baseline_only' && !hadPriorCheckpoint
-      const olderGaps = await this.backfill(stream, until, baselineOnly)
-      for (const gap of olderGaps) repairs.push({ stream, ...gap, baselineOnly })
-    }
-    if (connectBounds.status === 'approved' && !this.stopped) {
-      markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), connectBounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
-    }
-    // Refresh every forward checkpoint before retrying older holes on their respective streams.
-    for (const gap of repairs) {
-      if (this.stopped) return
-      await this.scan(gap.stream, gap.from, gap.to, undefined, gap.baselineOnly)
-    }
+    await this.runBackfillPass(until, connectBounds, true)
     this.initialSyncCompleted = true
     // Drain in receive order. New pushes stay buffered across awaits until the handover.
     for (const row of session.buffer ?? []) {
@@ -699,28 +686,40 @@ export class SourceRunner {
     this.privateEvents?.ready(this.name,member.owner,member.grantVersion)
     this.repairAfter = this.clock.now().getTime() + 60_000
   }
+  private async runBackfillPass(until: string, bounds: ResolvedHistoryBounds, applyBaselineMode: boolean) {
+    const streams = await this.collectStreams(until, (this.archiveAll || bounds.status === 'approved') && !bounds.skipBackfill)
+    const repairs: { stream: Ref, from: string, to: string, baselineOnly: boolean }[] = []
+    for (const stream of streams) {
+      if (this.stopped) return
+      const hadPrior = Boolean(this.store.checkpoint(this.cursorSource, stream))
+      const baselineOnly = applyBaselineMode && !this.initialSyncCompleted && this.initialSyncMode === 'baseline_only' && !hadPrior
+      for (const gap of await this.backfill(stream, until, baselineOnly)) repairs.push({ stream, ...gap, baselineOnly })
+    }
+    if (bounds.status === 'approved' && !this.stopped) {
+      markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), bounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
+    }
+    for (const gap of repairs) {
+      if (this.stopped) return
+      await this.scan(gap.stream, gap.from, gap.to, undefined, gap.baselineOnly)
+    }
+  }
   private async pollSync() {
     if (!this.isPollMode || !this.session || this.session.catchingUp || this.stopped) return
     const until = this.clock.now().toISOString()
     const pollBounds = this.resolveHistoryBounds()
     configureConnectorConsentWindow(this.connector, pollBounds, Date.parse(until))
-    const streams = await this.collectStreams(until, (this.archiveAll || pollBounds.status === 'approved') && !pollBounds.skipBackfill)
-    const repairs: { stream: Ref, from: string, to: string }[] = []
-    for (const stream of streams) {
-      if (this.stopped) return
-      const olderGaps = await this.backfill(stream, until)
-      for (const gap of olderGaps) repairs.push({ stream, ...gap })
-    }
-    if (pollBounds.status === 'approved' && !this.stopped) {
-      markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), pollBounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
-    }
-    for (const gap of repairs) {
-      if (this.stopped) return
-      await this.scan(gap.stream, gap.from, gap.to)
-    }
+    await this.runBackfillPass(until, pollBounds, false)
     this.pollWatermark = Date.parse(until)
     if (!this.stopped) this.connector.commitPoll?.()
     this.link = (await this.connector.status()).link
+  }
+  private async syncApprovedPushBackfill() {
+    if (this.isPollMode || !this.session || this.session.catchingUp || this.stopped) return
+    const bounds = this.resolveHistoryBounds()
+    if (bounds.status !== 'approved') return
+    const until = this.clock.now().toISOString()
+    configureConnectorConsentWindow(this.connector, bounds, Date.parse(until))
+    await this.runBackfillPass(until, bounds, false)
   }
   private async repairKnownGap() {
     if (this.connector.watchResume !== 'history' || !this.session || this.session.catchingUp) return
@@ -757,7 +756,10 @@ export class SourceRunner {
       if (!this.session && !this.stopped && (link === 'online' || link === 'degraded')) await this.connect()
       else if (this.session && !retry) {
         if (this.isPollMode) await this.pollSync()
-        else await this.repairKnownGap()
+        else {
+          await this.syncApprovedPushBackfill()
+          await this.repairKnownGap()
+        }
       }
       if (this.isPollMode) {
         if (this.link === 'online' && !this.error) this.consecutiveFailures = 0

@@ -223,9 +223,10 @@ export function scenarioList(ctx, worktrees, assistantIcon) {
   const section = id => {
     const closed = state.collapsed.has(id)
     const rows = ws.sessions.filter(s => sectionOf(s) === id && !['superagent', 'assistant', 'brain'].includes(s.kind))
+    const countedRows = id === 'code' ? [...rows.filter(s => s.kind !== 'worktree'), ...dedupedWorktrees] : rows
     const forKind = kind => rows.filter(s => s.kind === kind).map(row).join('')
-    const counter = rows.reduce((n, s) => n + (!s.muted && s.attention === 'needs' ? (Number(s.count) || 1) : 0), 0)
-      + (id === 'code' ? dedupedWorktrees.filter(s => s.status === 'blocked').length : 0)
+    const counter = countedRows.reduce((n, s) => n + (!s.muted && s.attention === 'needs' ? (Number(s.count) || 1) : 0), 0)
+      + (id === 'code' ? dedupedWorktrees.filter(s => s.status === 'blocked' && !(!s.muted && s.attention === 'needs')).length : 0)
     const body = id === 'work' ? label(t('people')) + forKind('person') + label(t('groups')) + forKind('group')
       : id === 'code' ? treeList() : rows.map(row).join('')
     if (id === 'work' && !rows.length || !body) return ''

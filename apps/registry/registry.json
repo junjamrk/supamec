@@ -29,7 +29,7 @@
         "action:set_stop_loss:normal:auto_undo"
       ],
       "monetaryRisk": "live_ask_every_time",
-      "snapshotSha256": "25561118f95c35a36cb22da0c904befe0251dc8834c6ea86308a37c71f1c6fd3",
+      "snapshotSha256": "6dff42dd9203476e0fa53cb5a81edc573d33514db052dd9afa62b6f4353660a5",
       "bundledDir": "apps/stock-desk"
     },
     {
@@ -195,6 +195,6 @@
       "sha256": "da01e7d3b942796b98cb3369c93723715f1301a0cb62f8d02b87d12c4e4f03c1"
     }
   ],
-  "publisherKeyId": "00a16b9b8d8a082c135eec20a3f270cbdd46c8d58249d0b2280205e235ae045d",
-  "signature": "6VL8DfyuMEHdv7uCDFS6peZCWKd74jTpwDpUy0akdVYtvtlcjYvoz0nQacKN4LcmFFnBpnVNUFzM7F9DB5HoAw"
+  "publisherKeyId": "1930af36e79157d17480ec4977ddc8ec1a861abbde2481875f1004b5771b0989",
+  "signature": "Q2FN_CQf8DjRprx_zU59YywztbS6TiL7YRTgOKkgWrLYkcEjg3_eEf5n9G25ZDnkxbv5mLuw2VG8ZBk1oFwqAg"
 }

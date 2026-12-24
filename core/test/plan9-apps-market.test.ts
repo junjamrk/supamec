@@ -483,26 +483,11 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       const spendAppFiles = buildStarterAppFiles({
         id: 'spend-race', name: 'Spend Race', prompt: 'Tests atomic immediate cap',
         actions: [
-          {
-            id: 'paper_fast', title: 'Fast Paper', description: 'Immediate paper', kind: 'financial_order', defaultAutonomy: 'silent_auto',
-            monetary: { risk: 'paper_trade', involvesMoney: false, tradingMode: 'paper_simulation', currency: 'USD', maxAmountPerAction: 80, maxDailyAmount: 100 },
-            inputJsonSchema: { type: 'object', properties: { amount: { type: 'number' } } }, exposeToChief: true,
-          },
-          {
-            id: 'undo_write', title: 'Undo Write', description: 'Auto undo', kind: 'local_state', defaultAutonomy: 'auto_undo',
-            monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none' },
-            inputJsonSchema: { type: 'object', properties: {} }, exposeToChief: true,
-          },
-          {
-            id: 'normal_capped', title: 'Normal Capped', description: 'Non-paper bounded', kind: 'external_write', defaultAutonomy: 'silent_auto',
-            monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none', currency: 'USD', maxDailyAmount: 100 },
-            inputJsonSchema: { type: 'object', properties: { amount: { type: 'number' } } }, exposeToChief: false,
-          },
-          {
-            id: 'ask_drift', title: 'Ask Drift', description: 'Snapshot drift test', kind: 'external_write', defaultAutonomy: 'ask',
-            monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none' },
-            inputJsonSchema: { type: 'object', properties: {} }, exposeToChief: true,
-          },
+          { id: 'paper_fast', title: 'Fast Paper', description: 'Immediate paper', kind: 'financial_order', defaultAutonomy: 'silent_auto', monetary: { risk: 'paper_trade', involvesMoney: false, tradingMode: 'paper_simulation', currency: 'USD', maxAmountPerAction: 80, maxDailyAmount: 100 }, inputJsonSchema: { type: 'object', properties: { amount: { type: 'number' } } }, exposeToChief: true },
+          { id: 'undo_write', title: 'Undo Write', description: 'Auto undo', kind: 'local_state', defaultAutonomy: 'auto_undo', monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none' }, inputJsonSchema: { type: 'object', properties: {} }, exposeToChief: true },
+          { id: 'normal_capped', title: 'Normal Capped', description: 'Non-paper bounded', kind: 'local_state', defaultAutonomy: 'silent_auto', monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none', currency: 'USD', maxDailyAmount: 100 }, inputJsonSchema: { type: 'object', properties: { amount: { type: 'number' } } }, exposeToChief: false },
+          { id: 'ext_silent', title: 'External Silent', description: 'OutboundGate approval parity', kind: 'external_write', defaultAutonomy: 'silent_auto', monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none' }, inputJsonSchema: { type: 'object', properties: {} }, exposeToChief: true },
+          { id: 'ask_drift', title: 'Ask Drift', description: 'Snapshot drift test', kind: 'external_write', defaultAutonomy: 'ask', monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none' }, inputJsonSchema: { type: 'object', properties: {} }, exposeToChief: true },
         ],
       })
       await runtime.createApp({ id: 'spend-race', name: 'Spend Race', prompt: 'Init', files: spendAppFiles })
@@ -511,6 +496,9 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
         runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'paper_fast', caller: 'app_ui', args: { notional: 10, totalAmount: 60 } }),
       ])
       assert.equal([s1, s2].filter((r) => r.outcome === 'executed').length, 1)
+      // #137: Owner-authored external_write with silent_auto exposed to Chief MUST respect OutboundGate redlines/approval caps!
+      const extSilentRes = await runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'ext_silent', caller: 'chief', args: {} })
+      assert.equal(extSilentRes.outcome, 'pending_owner_approval')
       // #1: Non-paper bounded action (`involvesMoney: false`) enforces daily cap too!
       const [n1, n2] = await Promise.all([
         runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'normal_capped', caller: 'app_ui', args: { amount: 60 } }),

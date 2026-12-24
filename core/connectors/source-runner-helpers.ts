@@ -241,6 +241,40 @@ export function resolveDeclaredHistoryBounds(
   }
 }
 
+/**
+ * Reset grant-bound history consent & baseline whenever `grantVersion` changes on account switch (#137),
+ * or stamp `history_grant_version` on first connect so future account switches are detected.
+ */
+export function syncSourceHistoryGrantVersion(
+  db: DatabaseSync,
+  owner: string,
+  sourceId: string,
+  canonicalSourceId: string | undefined,
+  grantVersion: string | undefined,
+  nowMs: number,
+): void {
+  if (!grantVersion) return
+  const row = lookupDeclaredRow(db, owner, sourceId, canonicalSourceId)
+  if (!row) return
+  if (row.history_grant_version && row.history_grant_version !== grantVersion) {
+    db.prepare(`
+      UPDATE declared_sources
+      SET history_consent_status = 'pending',
+          history_remaining_items = NULL,
+          history_baseline_at_ms = NULL,
+          history_grant_version = ?,
+          updated_at_ms = ?
+      WHERE owner = ? AND source_id = ?
+    `).run(grantVersion, nowMs, owner, row.source_id)
+  } else if (!row.history_grant_version) {
+    db.prepare(`
+      UPDATE declared_sources
+      SET history_grant_version = ?, updated_at_ms = ?
+      WHERE owner = ? AND source_id = ?
+    `).run(grantVersion, nowMs, owner, row.source_id)
+  }
+}
+
 export function recordSourceHistoryBaseline(
   db: DatabaseSync,
   owner: string,

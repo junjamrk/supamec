@@ -9,7 +9,7 @@ import { estimateTokens } from '../../model/tokens.ts'
 import type { Store } from '../../storage/store.ts'
 import type { MemorySection, OwnerMemoryRecord, OwnerMemoryWrite } from '../../storage/owner-memory.ts'
 import { assistantNoteDocument, type AssistantNoteInput } from '../assistant-notes.ts'
-import { indexDocument, listDocuments, removeDocument, type DocumentRef } from '../scoped-documents.ts'
+import { computeDocumentId, indexDocument, listDocuments, removeDocument, type DocumentRef } from '../scoped-documents.ts'
 import { AnchorIndex } from '../anchors.ts'
 import { segmentForCjkFts } from '../cjk-fts.ts'
 import type { ClaimsStore } from '../claims-store.ts'
@@ -25,6 +25,7 @@ import {
   executeCascadingForget,
   importExternalMemories,
   inspectMemoryState,
+  isDocumentImportTombstoned,
   isMemorySystemPaused,
   listSpeakingStyles,
   resolveEffectiveSpeakingStyle,
@@ -345,10 +346,18 @@ export class MemoryRouter {
   /** Only that assistant's runs read the note: retrieval adds its scope from the session's spec. */
   writeNote(input: AssistantNoteInput): DocumentRef {
     if (this.isPaused(input.owner)) throw new Error('Memory is paused by owner')
+    const doc = assistantNoteDocument(input)
+    if (this.isDocumentTombstoned(input.owner, { documentId: computeDocumentId(doc.path), path: doc.path, title: doc.title, text: doc.chunks.map(c => c.text).join('\n') }, input.at)) {
+      throw new Error('Document is blocked by an active forget tombstone')
+    }
     const scope = { kind: 'assistant', specId: input.specId } as const
-    const ref = indexDocument(this.dualBrain.workAdapter, input.owner, scope, assistantNoteDocument(input), input.at)
+    const ref = indexDocument(this.dualBrain.workAdapter, input.owner, scope, doc, input.at)
     this.invalidateCache()
     return ref
+  }
+
+  isDocumentTombstoned(owner: string, doc: { documentId: string; path?: string; title?: string; text?: string }, nowMs?: number): boolean {
+    return isDocumentImportTombstoned(this.db, owner, doc, nowMs ?? this.nowMs())
   }
 
   /** An assistant's notes go with the assistant. */

@@ -35,10 +35,14 @@ cp -R "$npm_dir" "$DEST/lib/node_modules/npm"
 
 rsync -a --delete \
   --exclude 'test/' --exclude '*.test.ts' --exclude 'tools/eval/fixtures/' --exclude '.DS_Store' \
-  "$REPO_ROOT/core" "$REPO_ROOT/packs" "$DEST/app/"
-rsync -a "$REPO_ROOT/apps/catalog" "$DEST/app/apps/"
-# The mobile companion the remote listener serves (core/remote/static-site.ts resolves these repo-relative).
-for dir in clients/supamec-web/public clients/supamec-mac/Resources/assets resources/brand; do
+  "$REPO_ROOT/core" "$REPO_ROOT/packs" "$REPO_ROOT/launchd" "$DEST/app/"
+for app_dir in catalog registry stock-desk examples; do
+  if [[ -d "$REPO_ROOT/apps/$app_dir" ]]; then
+    rsync -a --exclude '.DS_Store' "$REPO_ROOT/apps/$app_dir" "$DEST/app/apps/"
+  fi
+done
+# Guest SDK + mobile companion / assets resolved repo-relative at runtime.
+for dir in clients/web-sdk/src clients/supamec-web/public clients/supamec-mac/Resources/assets resources/brand; do
   mkdir -p "$DEST/app/$dir"
   rsync -a --exclude '.DS_Store' "$REPO_ROOT/$dir/" "$DEST/app/$dir/"
 done
@@ -51,5 +55,23 @@ cp "$REPO_ROOT/package.json" "$REPO_ROOT/package-lock.json" "$DEST/app/"
 find "$DEST/app/node_modules" -type d -path '*/prebuilds/*' \
   \( -name 'linux-*' -o -name 'win32-*' -o -name 'android-*' -o -name 'freebsd-*' \) -prune -exec rm -rf {} +
 
-"$DEST/bin/node" -e 'process.exit(0)'
+# Smoke-test packaged Core entrypoint, Guest SDK bundle resolution, and signed default App Registry.
+(cd "$DEST/app" && "$DEST/bin/node" --input-type=module -e '
+  import { existsSync, readFileSync } from "node:fs";
+  import { createSuperAgentDaemon } from "./core/main.ts";
+  import { verifySignedRegistryIndex } from "./core/extensions/app-registry.ts";
+  import { bundleDirectoryAppTab } from "./core/extensions/app-ui-bundler.ts";
+  import { validateAppDirectory } from "./core/extensions/directory-app-manifest.ts";
+  if (typeof createSuperAgentDaemon !== "function") throw new Error("createSuperAgentDaemon missing");
+  if (!existsSync("./clients/web-sdk/src/app-guest-sdk.ts")) throw new Error("app-guest-sdk.ts missing");
+  if (!existsSync("./launchd/service.ts")) throw new Error("launchd/service.ts missing");
+  const index = verifySignedRegistryIndex(
+    JSON.parse(readFileSync("./apps/registry/registry.json", "utf8")),
+    "./apps/registry/publisher.pub",
+  );
+  if (!Array.isArray(index.entries) || index.entries.length === 0) throw new Error("bundled registry empty");
+  const validated = validateAppDirectory("./apps/stock-desk");
+  const bundled = bundleDirectoryAppTab("./apps/stock-desk", validated.manifest, validated.manifest.permissions);
+  if (!bundled.html.includes("createAppSdk")) throw new Error("guest sdk bundle failed");
+')
 echo "$DEST"

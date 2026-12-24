@@ -52,18 +52,19 @@ export function normalizeActionHistoryRow(raw) {
     receipt: resObj?.outboundIntentId ?? raw?.outboundIntentId ?? raw?.receipt ?? '',
     createdAt: raw?.createdAtMs ?? raw?.createdAt ?? Date.now(),
     undoDeadlineMs: resObj?.undoDeadlineMs ?? raw?.undoDeadlineMs ?? null,
+    simulatedPaper: Boolean(raw?.simulatedPaperExecution ?? resObj?.simulatedPaperExecution ?? raw?.simulatedPaper),
     structuredAmount: raw?.structuredAmount ?? resObj?.structuredAmount
       ?? (Number.isFinite(raw?.amount) ? { amount: raw.amount, currency: raw.currency ?? 'USD' } : null),
   }
 }
 
-function actionCardHtml(esc, row, declaration) {
-  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount } = row
+export function actionCardHtml(esc, row, declaration) {
+  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper } = row
   const review = status === 'pending'
   const undeclared = !declaration
   const canCancelUndo = rawOutcome === 'scheduled_auto_undo'
-  const isPaper = declaration?.monetary?.tradingMode === 'paper_simulation' || declaration?.monetary?.risk === 'paper_trade'
-  const isMoney = Boolean(declaration?.monetary?.involvesMoney || declaration?.monetary?.risk === 'money' || structuredAmount)
+  const isPaper = Boolean(simulatedPaper || declaration?.monetary?.tradingMode === 'paper_simulation' || declaration?.monetary?.risk === 'paper_trade')
+  const isMoney = !isPaper && Boolean(declaration?.monetary?.involvesMoney || declaration?.monetary?.risk === 'money' || structuredAmount)
   const time = new Date(createdAt || Date.now()).toLocaleString(isEn() ? 'en-US' : 'zh-CN')
   const payload = JSON.stringify(input ?? {}, null, 2)
   const badgeKey = status === 'auto_undo' ? 'conv_undo_window' : ('package_' + status)
@@ -364,7 +365,8 @@ export function mountSessionSurface(root, session, ctx) {
         const row = sorted[idx]
         const decl = surface?.actions?.find(a => a.id === row.action)
         const undeclared = !decl
-        const isMoney = Boolean(decl?.monetary?.involvesMoney || decl?.monetary?.risk === 'money' || row.structuredAmount)
+        const isPaper = Boolean(row.simulatedPaper || decl?.monetary?.tradingMode === 'paper_simulation' || decl?.monetary?.risk === 'paper_trade')
+        const isMoney = !isPaper && Boolean(decl?.monetary?.involvesMoney || decl?.monetary?.risk === 'money' || row.structuredAmount)
         const approve = card.querySelector('[data-approve]')
         const reject = card.querySelector('[data-reject]')
         const ack = card.querySelector('[data-ack]')
@@ -620,7 +622,8 @@ export function mountSessionSurface(root, session, ctx) {
 
     const startGen = surfaceGeneration
     const encApp = encodeURIComponent(resolvedAppId())
-    const isMoney = Boolean(declaration?.monetary?.involvesMoney || declaration?.monetary?.risk === 'money')
+    const isPaperDecl = Boolean(declaration?.monetary?.tradingMode === 'paper_simulation' || declaration?.monetary?.risk === 'paper_trade')
+    const isMoney = !isPaperDecl && Boolean(declaration?.monetary?.involvesMoney || declaration?.monetary?.risk === 'money')
     const v2Body = {
       actionId: action,
       args: input && typeof input === 'object' ? input : {},

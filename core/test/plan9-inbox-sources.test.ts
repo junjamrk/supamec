@@ -15,7 +15,10 @@ import { assertSafeRemoteUrl, isPrivateOrLoopbackHost, isSafeRegexPattern } from
 import { startLoopbackOAuthFlow } from '../connectors/oauth-pkce.ts'
 import { ObservationRunner } from '../connectors/observation-runner.ts'
 import { SourceRunner } from '../connectors/source-runner.ts'
+import { SourceService } from '../connectors/source-service.ts'
+import { SourceStore } from '../connectors/source-store.ts'
 import { UnifiedInbox } from '../connectors/unified-inbox.ts'
+import { OutboundChannelRouter } from '../outbound/router.ts'
 import type { McpSourceMapping, SourceDeclaration, TrustDomain, WarmAgentSessionDescriptor } from '../contracts/plan-to-nine.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
 import { formatRef, type Change } from '../domain.ts'
@@ -42,10 +45,10 @@ import { GitHubReadConnector } from '../../packs/github/connector.ts'
 import { createGitHubSetup } from '../../packs/github/setup.ts'
 import { createGitHubSource } from '../../packs/github/source.ts'
 import { createFeishuCliTransport } from '../../packs/feishu/connectors/feishu-cli/connector.ts'
-import { CalendarReadConnector, createIcsCalendarTransport, parseIcalBuddyText, parseIcsFeed } from '../../packs/office-sources/calendar.ts'
+import { CalendarReadConnector, createCalendarSource, createIcsCalendarTransport, parseIcalBuddyText, parseIcsFeed } from '../../packs/office-sources/calendar.ts'
 import { createDingTalkSource } from '../../packs/office-sources/dingtalk.ts'
 import { createLarkCliSource } from '../../packs/office-sources/lark-cli.ts'
-import { createHimalayaMailTransport, createJmapMailTransport, MailReadConnector, type MailMessageItem } from '../../packs/office-sources/mail.ts'
+import { createHimalayaMailTransport, createJmapMailTransport, createMailSource, MailReadConnector, type MailMessageItem } from '../../packs/office-sources/mail.ts'
 import { createSlackSetup } from '../../packs/slack/setup.ts'
 import { TelegramUserConnector } from '../../packs/telegram/connector.ts'
 import { hasTelegramRuntime, telegramRuntimeStatus } from '../../packs/telegram/index.ts'
@@ -170,10 +173,11 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.equal(runFullRetentionPass(store.rawDb, OWNER, BASE_MS + 20 * 60_000).noisyRoomEventsPruned, 800)
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(directMsg))
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(ownerMsg))
-      // E2E #8: same-day numeric clock deadline ("10:30前") wakes immediately, while >2h clock stays windowed!
+      // E2E #8 + #135.6: same-day clock ("10:30前") wakes immediately; >2h, past-tense ("10分钟前已经发了"), and future ISO stay windowed!
       const tzAt = '2026-12-23T10:15:00+08:00'
-      assert.equal(wakePlan(store, { owner: OWNER, stream: groupStream, text: '10:30前发我', at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false }).reason, 'deadline')
-      assert.equal(wakePlan(store, { owner: OWNER, stream: groupStream, text: '18:00前发我', at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false }).immediate, false)
+      const wk = (text: string) => wakePlan(store, { owner: OWNER, stream: groupStream, text, at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false })
+      assert.equal(wk('10:30前发我').reason, 'deadline')
+      assert.deepEqual(['18:00前发我', '10分钟前已经发了', '2026-12-24T10:30:00+08:00 之前提交'].map(t => wk(t).immediate), [false, false, false])
     } finally { store.close() }
   })
 
@@ -207,36 +211,21 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
           })()
         },
       })
-      assert.equal(pool.snapshot().maxLanes, 2)
-      assert.equal(pool.pump({ bypassCoalesce: true }), 1)
+      assert.deepEqual([pool.snapshot().maxLanes, pool.pump({ bypassCoalesce: true })], [2, 1])
       inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'dm-urgent-1', revision: '1', trustDomain: liveTrustedDm, occurredAtMs: now, receivedAtMs: now, priority: 0, payload: { kind: 'chat_change', streamRef: 'ref:feishu/t/conversation/dm1', authorRef: 'ref:feishu/t/participant/boss', conversationKind: 'dm', changeKind: 'message.created', isSelf: false, mentionsOrRepliesToOwner: true, plainExcerpt: 'Urgent' } })
       assert.equal(pool.pump({ bypassCoalesce: true }), 1)
       await new Promise(resolve => setTimeout(resolve, 25))
-      assert.deepEqual(completionOrder, ['live:trusted:dm'])
-      releaseSlowHistory()
-      await pool.drain({ bypassCoalesce: true })
-
+      assert.deepEqual(completionOrder, ['live:trusted:dm']); releaseSlowHistory(); await pool.drain({ bypassCoalesce: true })
       inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'dm-local-toggle', revision: '1', trustDomain: { ...liveTrustedDm, localOnly: true, sensitivity: 'l4' }, occurredAtMs: now + 100, receivedAtMs: now + 100, priority: 0, payload: { kind: 'poll_item', itemId: 'lt1', status: 'new', ref: 'ref:lt1', title: 'Local toggle' } })
-      const postToggle = await pool.drain({ bypassCoalesce: true })
-      await pool.stop()
-      assert.equal(postToggle.activeLanes, 0)
-      assert.equal(postToggle.entriesProcessed, 3)
+      const postToggle = await pool.drain({ bypassCoalesce: true }); await pool.stop()
+      assert.deepEqual([postToggle.activeLanes, postToggle.entriesProcessed], [0, 3])
       assert.notEqual(warmSessionsUsed.get('live:trusted:dm:false'), warmSessionsUsed.get('live:trusted:dm:true'))
-
-      // #10 Async ensureWarmSession transient throw requeues leased entry to 'queued', then succeeds on retry!
       let warmAttempts = 0
-      const retryPool = new TrustIsolatedInboxWorkerPool({
-        inbox, owner: OWNER, maxLanes: 2, nowMs: () => now,
-        ensureWarmSession: async (td) => { if (++warmAttempts === 1) throw new Error('transient_warm_boot'); return warmDescriptor(td, now) },
-        processBatch: async (lease) => ({ processedEntryIds: lease.entries.map(e => e.inboxId) }),
-      })
+      const retryPool = new TrustIsolatedInboxWorkerPool({ inbox, owner: OWNER, maxLanes: 2, nowMs: () => now, ensureWarmSession: async (td) => { if (++warmAttempts === 1) throw new Error('transient_warm_boot'); return warmDescriptor(td, now) }, processBatch: async (lease) => ({ processedEntryIds: lease.entries.map(e => e.inboxId) }) })
       const warmEntry = inbox.enqueue({ owner: OWNER, sourceId: 'feishu', externalId: 'warm-retry-1', revision: '1', trustDomain: { ...liveTrustedDm, domainId: 'live:trusted:warm-retry' }, occurredAtMs: now + 200, receivedAtMs: now + 200, priority: 0, payload: { kind: 'poll_item', itemId: 'wr1', status: 'new', ref: 'ref:wr1', title: 'Warm retry' } })
-      retryPool.pump({ bypassCoalesce: true })
-      await new Promise(r => setTimeout(r, 20))
-      assert.equal(inbox.getEntry(warmEntry.entry.inboxId)?.status, 'queued', 'transient ensureWarmSession must requeue (#10)')
-      now += 2_000
-      await retryPool.drain({ bypassCoalesce: true })
-      await retryPool.stop()
+      retryPool.pump({ bypassCoalesce: true }); await new Promise(r => setTimeout(r, 20))
+      assert.equal(inbox.getEntry(warmEntry.entry.inboxId)?.status, 'queued')
+      now += 2_000; await retryPool.drain({ bypassCoalesce: true }); await retryPool.stop()
       assert.equal(inbox.getEntry(warmEntry.entry.inboxId)?.status, 'processed')
 
       // #3 leaseNextDomainBatch separates localOnly=true vs false on identical domainId+batchWindowKey + live declared_sources policy on chat SourceRunner!
@@ -281,12 +270,15 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       const slDm = formatRef({ platform: 'slack', tenant: 'T1', kind: 'conversation', nativeId: 'D1' })
       const slClock = new VirtualClock(now)
       let slMsgs: Change[] = [{ id: formatRef({ platform: 'slack', tenant: 'T1', kind: 'message', nativeId: 'm1' }), stream: slDm, kind: 'message.created', author: slPeer, authorKind: 'human', isSelf: false, occurredAt: new Date(now).toISOString(), conversationKind: 'dm', content: msgText('hi') }]
+      let slGrant = 'sl-g1'
+      let slBackfillCalls = 0
       const fakeSlackConn: UserSessionConnector = {
-        archiveAccess: 'private', deliveryMode: 'poll', pollIntervalMs: 60_000,
-        me: async () => ({ owner: slOwner, grantVersion: 'sl-g1' }), status: async () => ({ link: 'online' }),
+        archiveAccess: 'private',
+        me: async () => ({ owner: slOwner, grantVersion: slGrant }), status: async () => ({ link: 'online' }),
         resolve: async r => r, streams: async () => ({ items: [slDm], gaps: [] }),
-        conversation: async r => ({ ref: r, kind: 'dm', title: 'Peer' }), probe: async () => ({ live: 'poll', history: 'range', actions: {} }),
-        async *watch() {}, backfill: async () => ({ items: slMsgs, gaps: [] }),
+        conversation: async r => ({ ref: r, kind: 'dm', title: 'Peer' }), probe: async () => ({ live: 'push', history: 'range', actions: {} }),
+        async *watch(_c, sig) { await new Promise<void>(r => { if (!sig || sig.aborted) r(); else sig.addEventListener('abort', () => r(), { once: true }) }) },
+        backfill: async () => { slBackfillCalls++; return { items: slMsgs, gaps: [] } },
         write: async () => ({ state: 'unsupported' }), reconcile: async () => ({ state: 'unknown' }), revoke: async () => {},
       }
       rt2.registry.ensureBuiltinRegistered(OWNER, { id: 'slack.user', platform: 'slack', name: 'Slack', version: '1.0.0', origin: 'builtin', transport: 'builtin_connector', configFields: [], itemSchema: { idField: 'id', statusField: 'status', refField: 'ref' }, risk: { level: 'low', readOnly: true, allowedDomains: [], identityMode: 'owner', note: 'Slack' }, trusted: true, localOnly: false, sessionProjection: { unit: 'per-stream', surface: 'builtin:conversation', supportsOutboundReply: true, supportedActions: [] } }, { trusted: true, localOnly: false, nowMs: now })
@@ -298,6 +290,13 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
         const slRow = store.rawDb.prepare("SELECT trust_domain_json FROM inbox_entries WHERE source_id = 'slack.user' AND kind = 'chat_change' LIMIT 1").get() as { trust_domain_json: string }
         const slTd = JSON.parse(slRow.trust_domain_json) as TrustDomain
         assert.deepEqual([slTd.trusted, slTd.localOnly], [false, true], 'live declared_sources policy must override stale connector flags (#3)')
+        // #137: Account switch (new grantVersion) resets consent to 'pending' AND approving on already-connected push source runs bounded backfill!
+        slGrant = 'sl-g2'; slBackfillCalls = 0
+        await slRunner.refresh()
+        assert.deepEqual([rt2.registry.get(OWNER, 'slack.user')?.historyConsentStatus, slBackfillCalls], ['pending', 0], 'grant switch must reset consent to pending (#137)')
+        rt2.registry.recordHistoryConsent(OWNER, 'slack.user', 'approved', { maxLookbackDays: 7, maxItems: 5, estimatedEventQuotaCost: 1, requiresExplicitOwnerConsent: true }, now + 5_000)
+        await slRunner.refresh()
+        assert.equal(slBackfillCalls, 1, 'approving consent on already-connected push source must trigger bounded backfill (#137)')
       } finally { await slRunner.stop() }
 
       // #9/#6 Non-urgent app_event AND local_file arrival auto-wake via workerPool.scheduleNextWake() without drain/tick!
@@ -361,6 +360,7 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.equal((await scheduler.runCronTick(OWNER, wakeMs + 180_000, { timeZone: 'UTC', onTrigger: () => ({ state: 'completed', result: 'ok' }) })).filter(t => t.executed).length, 0)
 
       timers.schedule({ timerId: 'tmr-f1', owner: OWNER, kind: 'reminder', matterId: 'm-old', dueAtMs: wakeMs - 30 * 60_000, timeZone: 'UTC', nowMs: wakeMs - 60 * 60_000 })
+      assert.throws(() => timers.schedule({ timerId: 'tmr-f1', owner: 'other-owner', kind: 'reminder', dueAtMs: wakeMs }), /different owner/u, 'cross-owner timer_id overwrite rejected (#137)')
       assert.equal(timers.schedule({ timerId: 'tmr-f1', owner: OWNER, kind: 'follow_up', matterId: 'm-1', dueAtMs: wakeMs - 30 * 60_000, timeZone: 'Asia/Singapore', instructions: 'Check', nowMs: wakeMs - 35 * 60_000 }).kind, 'follow_up')
       assert.equal(timers.fireDueTimers(OWNER, inbox, wakeMs)[0]!.delayedByMs, 30 * 60_000)
 
@@ -379,26 +379,19 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       const r2 = await outbox.drainReady(OWNER, async item => { deliveredKeys.push(item.deliveryIdempotencyKey); return { ok: true } }, outboxNow + 15_000)
       releaseSlowDeliver()
       const r1 = await d1
-      assert.equal(deliveredKeys.length, 1)
-      assert.equal(r1.dispatched.length + r2.dispatched.length, 1)
-
+      assert.equal(deliveredKeys.length, 1); assert.equal(r1.dispatched.length + r2.dispatched.length, 1)
       screenLocked = true
       const qRelock = outbox.enqueue({ owner: OWNER, recipientKey: 'other-mac', kind: 'reminder', payload: { text: 'After relock' }, scheduledForMs: outboxNow + 40_000, nowMs: outboxNow + 40_000 })
       assert.ok((await outbox.drainReady(OWNER, async () => ({ ok: true }), outboxNow + 40_000)).heldLocked.includes(qRelock.item.entryId))
-
       screenLocked = false
       const capPass = await outbox.drainReady(OWNER, async () => ({ ok: true }), outboxNow + 45_000)
       assert.deepEqual([capPass.dispatched.length, capPass.throttled.length], [1, 1])
-
-      // #14 Live mid-drain screen-lock check + quiet-hours spec parser!
       assert.deepEqual(parseQuietHoursSpec('22:00-08:30', 'UTC'), { startMinuteOfDay: 22 * 60, endMinuteOfDay: 8 * 60 + 30, timeZone: 'UTC' })
       outbox.updatePolicy({ maxInterruptsPerDay: 10 })
       const qLockA = outbox.enqueue({ owner: OWNER, recipientKey: 'lock-a', kind: 'reminder', payload: { text: 'A' }, scheduledForMs: outboxNow + 50_000, nowMs: outboxNow + 50_000 })
       const qLockB = outbox.enqueue({ owner: OWNER, recipientKey: 'lock-b', kind: 'reminder', payload: { text: 'B' }, scheduledForMs: outboxNow + 50_000, nowMs: outboxNow + 50_000 })
       const midLock = await outbox.drainReady(OWNER, async item => { if (item.entryId === qLockA.item.entryId) screenLocked = true; return { ok: true } }, outboxNow + 50_000)
-      assert.equal(midLock.dispatched.length, 1)
-      assert.ok(midLock.heldLocked.includes(qLockB.item.entryId), 'mid-drain screen lock must hold next item (#14)')
-
+      assert.equal(midLock.dispatched.length, 1); assert.ok(midLock.heldLocked.includes(qLockB.item.entryId))
       decisionLog.append({ owner: OWNER, kind: 'undo', occurredAtMs: wakeMs - 500, sessionId: 'sess-down', sessionAutonomyLevel: 'auto_undo' })
       assert.equal(decisionLog.buildWeeklyReport(OWNER, wakeMs - 86_400_000, wakeMs).calibrations[0]?.recommendedLevel, 'ask')
       const defaults = readingPolicy.parse({})
@@ -406,22 +399,14 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       const ledger = new UsageLedger({ db, owner: OWNER, now: () => wakeMs })
       ledger.limits.update({ dailyEvents: 1 })
       assert.ok('reserved' in ledger.limits.admit({ sourceKind: 'local', provider: 'ollama', model: 'qwen', bound: 1, context: { origin: 'reading', purpose: 'conversation', lane: 'live', stage: 'judge', session: 's1', source: 'feishu' } }))
-      db.prepare(`INSERT INTO model_usage(id,owner,day,at,origin,purpose,sourceKind,provider,model,lane,stage,outcome,reserved,charged)
-        VALUES('u1',?, ?, ?, 'reading','conversation','local','ollama','qwen','live','judge','ok',1,1)`).run(OWNER, ledger.day(), wakeMs)
+      db.prepare(`INSERT INTO model_usage(id,owner,day,at,origin,purpose,sourceKind,provider,model,lane,stage,outcome,reserved,charged) VALUES('u1',?, ?, ?, 'reading','conversation','local','ollama','qwen','live','judge','ok',1,1)`).run(OWNER, ledger.day(), wakeMs)
       assert.deepEqual(ledger.limits.admit({ sourceKind: 'local', provider: 'ollama', model: 'qwen', bound: 1, context: { origin: 'reading', purpose: 'conversation', lane: 'live', stage: 'judge', session: 's1', source: 'feishu' } }), { blocked: 'limit' })
 
       const plistPath = join(dir, 'com.supamec.engine.plist')
       let loaded = false
-      const fakeRunner = async (_cmd: string, args: readonly string[]) => {
-        if (args[0] === 'bootstrap') { loaded = true; return { exitCode: 0, stdout: '', stderr: '' } }
-        if (args[0] === 'bootout') { loaded = false; return { exitCode: 0, stdout: '', stderr: '' } }
-        if (args[0] === 'print') return { exitCode: loaded ? 0 : 113, stdout: '', stderr: loaded ? '' : 'not found' }
-        return { exitCode: 0, stdout: '', stderr: '' }
-      }
+      const fakeRunner = async (_cmd: string, args: readonly string[]) => args[0] === 'bootstrap' ? (loaded = true, { exitCode: 0, stdout: '', stderr: '' }) : args[0] === 'bootout' ? (loaded = false, { exitCode: 0, stdout: '', stderr: '' }) : args[0] === 'print' ? { exitCode: loaded ? 0 : 113, stdout: '', stderr: loaded ? '' : 'not found' } : { exitCode: 0, stdout: '', stderr: '' }
       assert.ok(renderLaunchdPlist({ repoRoot: dir, stateDir: dir, keepAwake: true }).includes('/usr/bin/caffeinate'))
-      assert.equal((await installLaunchAgent({ repoRoot: dir, stateDir: dir, plistPath, uid: 501, keepAwake: true, runner: fakeRunner })).loaded, true)
-      assert.equal((await getLaunchAgentStatus({ plistPath, uid: 501, runner: fakeRunner })).keepAwake, true)
-      assert.equal((await uninstallLaunchAgent({ plistPath, uid: 501, runner: fakeRunner })).loaded, false)
+      assert.deepEqual([(await installLaunchAgent({ repoRoot: dir, stateDir: dir, plistPath, uid: 501, keepAwake: true, runner: fakeRunner })).loaded, (await getLaunchAgentStatus({ plistPath, uid: 501, runner: fakeRunner })).keepAwake, (await uninstallLaunchAgent({ plistPath, uid: 501, runner: fakeRunner })).loaded], [true, true, false])
       const caff = new CaffeinateService({ binaryPath: '/fake/caffeinate', watchPid: 123, spawnFn: () => ({ pid: 99, kill: () => true, once: () => undefined as never, unref: () => undefined as never }) })
       assert.deepEqual([caff.start().active, caff.stop().active], [true, false])
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
@@ -430,25 +415,20 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
 
 describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Sessions, Calendar/Mail & Fail-Closed Rosters', () => {
   it('F1-F6 + #1/#4/#6/#11/#12/#13/#15/#17: SSRF, builtin guard, secret rollback, MCP allowlist, CAS abort, reversal, TZ edit & OAuth', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'plan9-f-'))
-    const store = new Store(':memory:')
+    const dir = mkdtempSync(join(tmpdir(), 'plan9-f-')), store = new Store(':memory:')
     try {
       const vault = memoryVault()
       vault.setSecret('source/mcp.linear/api_key', 'lin_secret_host_only_999')
       vault.setSecret('source/other.app/master', 'MUST_NEVER_LEAK')
       const runtime = new InboxSourceRuntime({ db: store.rawDb, owner: OWNER, vault, loopLedger: store.openLoops, nowMs: () => BASE_MS })
       const { registry, inbox, timers, bridge } = runtime
-
       assert.throws(() => assertSafeRemoteUrl('http://127.0.0.1:8080/x', { allowedDomains: ['127.0.0.1'] }), /https:|private/u)
       assert.throws(() => assertSafeRemoteUrl('http://[::1]:8080/x', { allowedDomains: ['127.0.0.1'], allowLoopback: true }), /allowedDomains/u)
       for (const badHost of ['ff02::1', '::127.0.0.1', '::7f00:1', '2002:7f00:1::', '2001:0::1']) assert.equal(isPrivateOrLoopbackHost(badHost), true)
       assert.equal(isSafeRegexPattern('(a|aa)+'), false)
       assert.deepEqual([isVerifiedReadOnlyMcpTool({ name: 'get_and_delete' }), isVerifiedReadOnlyMcpTool({ name: 'list_issues', annotations: { readOnlyHint: true } })], [false, true])
-
       let seenEnvApiKey = '', pollRound = 0
-      const fakeMcpFactory: McpClientFactory = async (_ep, env) => {
-        seenEnvApiKey = env.LINEAR_API_KEY ?? ''
-        return {
+      const fakeMcpFactory: McpClientFactory = async (_ep, env) => { seenEnvApiKey = env.LINEAR_API_KEY ?? ''; return {
           listTools: async () => [{ name: 'list_issues', annotations: { readOnlyHint: true } }],
           callTool: async () => {
             pollRound++
@@ -553,19 +533,21 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       registry.register({ owner: OWNER, declaration: { ...uDecl2, id: 'generic.fhist', transport: 'local_file', configFields: [{ key: 'filePath', label: 'File', kind: 'file_path', required: true, secret: false }], risk: { ...uDecl2.risk, allowedDomains: [] } }, config: { filePath: histFile }, vault, nowMs: BASE_MS })
       assert.equal(uDrivers.readLocalFileSource(OWNER, 'generic.fhist').outcomes.length, 0, 'pending file drops historical lines')
       registry.recordHistoryConsent(OWNER, 'generic.fhist', 'approved', { maxLookbackDays: 14, maxItems: 1, estimatedEventQuotaCost: 1, requiresExplicitOwnerConsent: true }, BASE_MS + 1_000)
-      assert.equal(uDrivers.readLocalFileSource(OWNER, 'generic.fhist').outcomes.length, 1, 'approval rewinds EOF offset & caps file to maxItems=1 (#2/#3)')
-      assert.equal(registry.get(OWNER, 'generic.fhist')?.historyRemainingItems, 0, 'file driver deducts history budget (#2)')
-      // R5 #2/#3: pending requiresExplicitOwnerConsent=false bounds history; pre-first-poll approved undated caps to 1 & allows live mutation; in-flight decline aborts poll!
+      assert.equal(uDrivers.readLocalFileSource(OWNER, 'generic.fhist').outcomes.length, 1)
+      assert.equal(registry.get(OWNER, 'generic.fhist')?.historyRemainingItems, 0)
+      // R5 #2/#3 + #137: multi-page undated baseline, live reversal back to initial state, and in-flight consent race abort!
       const autoDecl = { ...uDecl2, id: 'generic.auto', initialHistoryBudget: { maxLookbackDays: 7, maxItems: 1, estimatedEventQuotaCost: 1, requiresExplicitOwnerConsent: false } }
-      registry.register({ owner: OWNER, declaration: autoDecl, config: { url: 'https://example.com/a.json', format: 'json', itemsPath: 'items' }, vault, nowMs: BASE_MS })
+      registry.register({ owner: OWNER, declaration: autoDecl, config: { url: 'https://example.com/a.json', format: 'json', itemsPath: 'items', nextCursorPath: 'nextCursor' }, vault, nowMs: BASE_MS })
       let autoFeed: Array<Record<string, unknown>> = [{ id: 'au1', status: 'new', ref: 'a:1', title: 'A1' }, { id: 'au2', status: 'new', ref: 'a:2', title: 'A2' }]
       const aDrivers = new GenericSourceDrivers({ registry, inbox, bridge, vault, nowMs: () => BASE_MS, fetchFn: async () => new Response(JSON.stringify({ items: autoFeed }), { status: 200 }) })
-      assert.deepEqual((await aDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes.map(o => o.itemId), ['au1'], 'auto-consent/pre-poll undated caps to maxItems=1 (#2)')
+      assert.deepEqual((await aDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes.map(o => o.itemId), ['au1'])
       autoFeed = [{ id: 'au1', status: 'resolved', ref: 'a:1', title: 'A1' }, { id: 'au2', status: 'new', ref: 'a:2', title: 'A2' }]
-      assert.deepEqual((await aDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes.map(o => o.itemId), ['au1'], 'live mutation on au1 still flows when remaining=0 while capped au2 stays excluded (#2)')
+      assert.deepEqual((await aDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes.map(o => o.itemId), ['au1'])
+      autoFeed = [{ id: 'au1', status: 'new', ref: 'a:1', title: 'A1' }, { id: 'au2', status: 'new', ref: 'a:2', title: 'A2' }]
+      assert.equal((await aDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes[0]?.deduplicated, false, 'live reversal back to initial state not dropped (#137)')
       const raceDrivers = new GenericSourceDrivers({ registry, inbox, bridge, vault, nowMs: () => BASE_MS, fetchFn: async () => { registry.recordHistoryConsent(OWNER, 'generic.auto', 'declined', undefined, BASE_MS + 5_000); return new Response(JSON.stringify({ items: [{ id: 'race-1', status: 'new', ref: 'r:1', title: 'Race' }] }), { status: 200, headers: { etag: 'v99' } }) } })
-      assert.equal((await raceDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes.length, 0, 'in-flight poll aborts when consent changes mid-flight (#3)')
-      assert.notEqual(inbox.getCursor(OWNER, 'generic.auto')?.cursor, 'etag:v99', 'aborted poll must not write cursor (#3)')
+      assert.equal((await raceDrivers.pollHttpSource(OWNER, 'generic.auto')).outcomes.length, 0)
+      assert.notEqual(inbox.getCursor(OWNER, 'generic.auto')?.cursor, 'etag:v99')
 
       bridge.ingestItems(OWNER, 'generic.undated', [{ sourceId: 'generic.undated', id: 'd-1', status: 'progressed', ref: 'd:1', title: 'Newer', occurredAtMs: BASE_MS + 5_000, attributes: {} }], { nowMs: BASE_MS + 5_000 })
       assert.equal(bridge.ingestItems(OWNER, 'generic.undated', [{ sourceId: 'generic.undated', id: 'd-1', status: 'new', ref: 'd:1', title: 'Stale', occurredAtMs: BASE_MS + 1_000, attributes: {} }], { nowMs: BASE_MS + 6_000 })[0]?.staleSkipped, true)
@@ -702,10 +684,14 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       const p1 = await calConn.backfill(calStream, '2026-12-24T01:00:00.000Z', '2026-12-24T02:30:00.000Z')
       calNow = Date.parse('2026-12-24T03:05:00.000Z')
       const p2 = await calConn.backfill(calStream, '2026-12-24T02:29:00.000Z', '2026-12-24T03:05:00.000Z')
-      assert.equal(p2.items.length, 1)
-      assert.notEqual(p1.items[0]!.id, p2.items[0]!.id)
+      assert.equal(p2.items.length, 1); assert.notEqual(p1.items[0]!.id, p2.items[0]!.id)
       const p2Percep = calConn.projectPerception(p2.items[0]!)
       assert.equal(p2Percep?.kind === 'artifact' ? p2Percep.state : undefined, 'closed')
+      // #137 Mail/Calendar strip setup envelope `step` + EventKit retains upcoming future meetings (+14d)!
+      assert.equal((await createMailSource().setup.submit({ step: 'configure', protocol: 'imap_cli', accountEmail: 'me@x.com', sessionUrl: '', token: '' }, { vault })).state, 'connected')
+      assert.equal((await createCalendarSource().setup.submit({ step: 'configure', mode: 'macos_eventkit', url: '', filePath: '', label: 'Mac' }, { vault })).state, 'connected')
+      const futCal = createIcsCalendarTransport({ mode: 'macos_eventkit', execEventKit: async () => '• Future Sync\n  2026-12-26 at 10:00 - 11:00', timeZone: 'UTC', nowMs: () => BASE_MS })
+      assert.equal((await futCal.readEvents(BASE_MS - 3_600_000, BASE_MS)).length, 1, 'upcoming EventKit meeting retained (#137)')
 
       // #17 GitHub setup round-trip + #1/#8 decline discovers post-decline #99 & later approval backfills #1 + #2 cross-stream maxItems=2 caps #2!
       assert.equal((await createGitHubSetup(async () => ({ login: 'alice', id: 1 })).submit({ token: 'ghp_123', repositories: 'acme/app', localOnly: true }, { vault })).state, 'connected')
@@ -763,32 +749,50 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
           if (args.includes('+chat-list')) return { exitCode: 0, stdout: JSON.stringify({ ok: true, identity: 'user', data: { has_more: false, chats: [{ chat_id: 'oc_grp1', name: 'Team', chat_mode: 'group' }] } }), stderr: '' }
           if (args.includes('/open-apis/im/v1/chats/oc_grp1/members')) return { exitCode: 0, stdout: JSON.stringify({ code: 0, data: { has_more: false, items: [{ member_id: 'ou_owner' }, { member_id: 'ou_bob' }] } }), stderr: '' }
           return { exitCode: 0, stdout: JSON.stringify({ ok: true, identity: 'user', data: { message_id: 'om_1', has_more: false, items: [] } }), stderr: '' }
-        },
-        subscribe() { throw new Error('unused') },
+        }, subscribe() { throw new Error('unused') },
       }))
       await larkAdapter.setup.submit({ profile: 'default' }, { vault })
       const larkConn = await larkAdapter.connect({ owner: OWNER, clock, vault, writeEnabled: false, live: true })
       assert.equal((await larkConn.probe((await larkConn.streams()).items[0]!, { audience: true })).groupMembers?.length, 2)
-
       const dtBad = createDingTalkSource(() => ({
         async run(_cmd, args) {
           if (args.includes('get-self')) return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { result: [{ orgEmployeeModel: { userId: 'u1', corpId: 'corp1', orgUserName: 'Owner', openDingTalkId: 'od_1' } }] } }), stderr: '' }
           if (args.includes('+conversation-list')) return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { hasMore: false, conversations: [{ openConversationId: 'cid_grp', conversationType: 'group', title: 'DT Room' }] } }), stderr: '' }
-          if (args.includes('+group-members')) {
-            return { exitCode: 0, stdout: JSON.stringify(args.includes('2') ? { ok: true, data: { hasMore: false, members: [{ userId: { bad: true } }] } } : { ok: true, data: { hasMore: true, nextCursor: 2, members: [{ userId: 'u1' }] } }), stderr: '' }
-          }
+          if (args.includes('+group-members')) return { exitCode: 0, stdout: JSON.stringify(args.includes('2') ? { ok: true, data: { hasMore: false, members: [{ userId: { bad: true } }] } } : { ok: true, data: { hasMore: true, nextCursor: 2, members: [{ userId: 'u1' }] } }), stderr: '' }
           return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: { hasMore: false, messages: [] } }), stderr: '' }
-        },
-        subscribe() { throw new Error('unused') },
+        }, subscribe() { throw new Error('unused') },
       }))
       await dtBad.setup.submit({ profile: 'corp1:u1' }, { vault })
       const dtConn = await dtBad.connect({ owner: OWNER, clock, vault, writeEnabled: false, live: true })
-      assert.equal((await dtConn.probe((await dtConn.streams()).items[0]!, { audience: true })).groupMembers, undefined, 'DingTalk numeric cursor + malformed member ID must fail closed (#5)')
-
+      assert.equal((await dtConn.probe((await dtConn.streams()).items[0]!, { audience: true })).groupMembers, undefined)
       const truncTgApi: TelegramApi = { me: async () => ({ id: '100', label: '@owner' }), dialogs: async () => [{ id: '-200', kind: 'group', title: 'TG' }], members: async () => ({ members: [{ id: '100', kind: 'user', title: 'Owner' }], complete: false }), history: async () => [], messages: async () => [], send: async () => undefined, async *updates() {}, close: async () => {} }
       const tgConn = new TelegramUserConnector({ installation: { format: 'mtcute', apiId: 1, apiHash: 'a'.repeat(32), session: 'sess', userId: '100', label: '@owner' }, config: { excludePeers: [], includeBroadcastChannels: false }, api: truncTgApi, owner: OWNER, writeEnabled: true, isCurrent: () => true, now: () => BASE_MS })
       assert.equal((await tgConn.probe((await tgConn.streams()).items[0]!, { audience: true })).groupMembers, undefined)
       assert.deepEqual([hasTelegramRuntime(), telegramRuntimeStatus().installed], [true, true])
+
+      // #134 + #135.1: SourceService observe<->live toggle keeps stable grantVersion, mounts/retires router writer cleanly & enforces writeCapable=false!
+      const ownerMem = formatRef({ platform: 'slack', tenant: 'T1', kind: 'participant', nativeId: 'U123' })
+      let connects = 0
+      const router = new OutboundChannelRouter()
+      const demoAdapter = {
+        id: 'slack.user', connectorId: 'slack', platform: 'slack', name: 'Slack', identity: 'owner' as const,
+        capabilities: { history: true, realtime: true, send: true, media: false }, risk: { level: 'medium' as const, note: 'owner' },
+        setup: { connectorId: 'slack', account: () => ({ id: 'T1/U123', label: 'A' }), submit: async () => ({ state: 'connected' as const, account: { id: 'T1/U123', label: 'A' } }), disconnect: async () => {} },
+        connect: async ({ writeEnabled }: { writeEnabled: boolean }) => { connects++; return { archiveAccess: 'private' as const, ownerDeliveryEnabled: writeEnabled, me: async () => ({ owner: ownerMem, grantVersion: `gv:${writeEnabled}` }), status: async () => ({ link: 'online' as const }), resolve: async (r: typeof ownerMem) => r, streams: async () => ({ items: [], gaps: [] }), probe: async () => ({ live: 'push' as const, history: 'range' as const, actions: {} }), async *watch() {}, backfill: async () => ({ items: [], gaps: [] }), write: async () => ({ state: 'confirmed' as const, receipt: ownerMem }), reconcile: async () => ({ state: 'unknown' as const }), revoke: async () => {} } },
+      }
+      const svc = new SourceService({ owner: OWNER, store: new SourceStore(store.rawDb, OWNER), clock, vault, router, live: true, writeEnabled: false, writeCapable: true, adapters: [demoAdapter], mount: () => ({ start: async () => {}, ready: () => true, stop: async () => {} }), erase: () => {} })
+      await svc.install('slack.user', {})
+      assert.deepEqual([connects, svc.canDeliver(['slack'], ownerMem), router.hasWriter('source.slack.user'), svc.hasReadingGrant('slack', ownerMem, 'gv:true')], [1, false, false, true])
+      await svc.setWriteEnabled(true)
+      assert.deepEqual([connects, svc.canDeliver(['slack'], ownerMem), router.hasWriter('source.slack.user'), svc.hasReadingGrant('slack', ownerMem, 'gv:true')], [1, true, true, true])
+      await svc.setWriteEnabled(false)
+      assert.deepEqual([svc.canDeliver(['slack'], ownerMem), router.hasWriter('source.slack.user')], [false, false])
+      await svc.close()
+      const roSvc = new SourceService({ owner: OWNER, store: new SourceStore(store.rawDb, OWNER), clock, vault, router, live: true, writeEnabled: false, writeCapable: false, adapters: [{ ...demoAdapter, id: 'fail.src', connectorId: 'fail', connect: async () => ({ ...await demoAdapter.connect({ writeEnabled: false }), me: async () => { throw new Error('me_boom') } }) }], mount: () => ({ start: async () => {}, ready: () => true, stop: async () => {} }), erase: () => {} })
+      await assert.rejects(roSvc.install('fail.src', {}))
+      assert.equal(runtime.registry.get(OWNER, 'fail.src')?.enabled ?? false, false, 'failed initial open leaves no enabled phantom declaration (#137)')
+      await roSvc.setWriteEnabled(true); assert.equal(roSvc.isWriteEnabled(), false)
+      await roSvc.close()
       await runtime.stop()
     } finally { store.close() }
   })

@@ -217,32 +217,40 @@ const DOC_ENV_REF_RE =
 
 const PLACEHOLDER_MARKER_WORDS = immutableSet([
   'demo', 'test', 'mock', 'fake', 'example', 'sample', 'dummy', 'placeholder', 'redacted', 'changeme', 'todo',
+  'replaceme', 'inserthere',
 ])
 
 const PLACEHOLDER_CONTEXT_WORDS = immutableSet([
-  'your', 'my', 'our', 'replace', 'me', 'insert', 'here', 'api', 'auth', 'access', 'refresh', 'core',
+  'your', 'my', 'our', 'replace', 'me', 'insert', 'here', 'api', 'apikey', 'auth', 'access', 'refresh', 'core',
   'app', 'client', 'user', 'service', 'secret', 'private', 'public', 'bearer', 'key', 'token',
   'password', 'passwd', 'cred', 'credential', 'value', 'val', 'id', 'str', 'string',
+])
+
+const COMPLETE_PLACEHOLDER_LITERALS = immutableSet([
+  'replaceme', 'replace_me', 'inserthere', 'insert_here',
+  'your_apikey', 'yourapikey', 'your_api_key', 'your_key', 'yourkey',
+  'your_token', 'yourtoken', 'your_secret', 'yoursecret', 'your_password', 'yourpassword',
+  'secret_here', 'secrethere', 'token_here', 'tokenhere', 'api_key_here', 'apikeyhere',
+  'key_here', 'keyhere', 'password_here', 'passwordhere',
 ])
 
 export function isDocumentationPlaceholderValue(rawValue: string): boolean {
   const trimmed = rawValue.trim()
   if (!trimmed) return true
   if (DOC_PLACEHOLDER_LITERAL_RE.test(trimmed) || DOC_ENV_REF_RE.test(trimmed)) return true
-  const parts = trimmed.toLowerCase().split(/[_-]+/u).filter(Boolean)
+  const normalizedLiteral = trimmed.toLowerCase().replace(/-/gu, '_')
+  if (COMPLETE_PLACEHOLDER_LITERALS.has(normalizedLiteral)) return true
+  const parts = normalizedLiteral.split(/_+/u).filter(Boolean)
   if (parts.length === 0 || parts.length > 8) return false
   if (!parts.every(p => /^[a-z]+$/u.test(p) && (PLACEHOLDER_MARKER_WORDS.has(p) || PLACEHOLDER_CONTEXT_WORDS.has(p) || /^x{3,}$/u.test(p)))) {
     return false
   }
   if (parts.some(p => PLACEHOLDER_MARKER_WORDS.has(p) || /^x{3,}$/u.test(p))) return true
   const joined = parts.join('_')
-  if (
-    joined === 'replace_me' || joined === 'replaceme' || joined === 'insert_here' || joined === 'inserthere'
-    || joined === 'secret_here' || joined === 'token_here' || joined === 'api_key_here' || joined === 'key_here' || joined === 'password_here'
-  ) {
+  if (COMPLETE_PLACEHOLDER_LITERALS.has(joined)) {
     return true
   }
-  return parts.includes('your') && parts.some(p => p === 'key' || p === 'token' || p === 'secret' || p === 'password' || p === 'passwd' || p === 'value' || p === 'here')
+  return parts.includes('your') && parts.some(p => p === 'key' || p === 'apikey' || p === 'token' || p === 'secret' || p === 'password' || p === 'passwd' || p === 'value' || p === 'here')
 }
 
 const SECRET_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [

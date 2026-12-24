@@ -123,13 +123,13 @@ export function createBatchReader(input: {
 
   async function outsideCandidates(l: Lane, fresh: ChatLine[]) {
     const candidates = new Map<Ref, { lane?: Lane; ref: Candidates[number]; title: string; sensitivity: ChatScope['sensitivity'] }>()
-    if (model) return candidates
     const target = store.context.services.readingModels?.describe()
-    if (!target?.available) return candidates
+    if (!model && !target?.available) return candidates
+    const allowL4 = model ? false : Boolean(target?.local)
     const matterLedger = store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()
       ? new UnifiedMatterLedger(store.rawDb, { nowMs: () => clock.now().getTime() })
       : null
-    for (const record of references(store, l, fresh, { includeSameConnector: true, allowL4: target.local })) {
+    for (const record of references(store, l, fresh, { includeSameConnector: true, allowL4 })) {
       if (record.messages.every(id => candidates.has(id))) continue
       const { scope, version, event, matterId } = record
 
@@ -144,7 +144,7 @@ export function createBatchReader(input: {
             ...(q.stream ? { stream: q.stream } : {}),
             ...(q.sender ? { sender: q.sender } : {}),
           })),
-          allowL4: target.local,
+          allowL4,
         })) {
           continue
         }
@@ -164,7 +164,7 @@ export function createBatchReader(input: {
       if (!other || other.key === l.key) continue
       const sensitivity = artifactSensitivity(store, other, [event])
       // A remote reader may still read the current conversation without this private candidate.
-      if (sensitivity === 'l4' && !target.local) continue
+      if (sensitivity === 'l4' && !allowL4) continue
       try {
         const grant = await sources.access(other)
         if (!grant || grant.version !== version) continue

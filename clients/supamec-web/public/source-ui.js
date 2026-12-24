@@ -347,6 +347,9 @@ function sourceDialog(ctx, source, op, openModal) {
   const form = modal.querySelector('form')
   let step
   let oauthPollTimer = null
+  let consentedHistory = false
+  let savedTrusted
+  let savedLocalOnly
   const error = () => form.querySelector('[role="alert"]')
   const clear = () => form.querySelectorAll('[data-sx-source-field]').forEach(input => { input.value = '' })
   const stopOauthPoll = () => { if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null } }
@@ -377,12 +380,13 @@ function sourceDialog(ctx, source, op, openModal) {
         error().textContent = ''
         if (statusEl) statusEl.textContent = t('source_oauth_waiting')
         try {
-          if (budget && source.declaredPolicy && curAck?.checked) {
+          if (budget && curAck?.checked) {
+            consentedHistory = true
             await ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/history-consent`, {
               decision: 'approved',
               maxLookbackDays: budget.maxLookbackDays ?? 14,
               maxItems: budget.maxItems ?? 200,
-            })
+            }).catch(() => null)
           }
           const oauthBody = {}
           const clientIdVal = (form.querySelector('[data-sx-oauth-client-id]')?.value ?? form.elements.clientId?.value ?? '').trim()
@@ -489,21 +493,22 @@ function sourceDialog(ctx, source, op, openModal) {
     }
     const trustBox = form.querySelector('[data-sx-source-trusted]')
     const localBox = form.querySelector('[data-sx-source-local]')
-    if (trustBox) body.trusted = trustBox.checked
-    if (localBox) body.localOnly = localBox.checked
-    if (budget) body.historyBudgetApproved = Boolean(ack?.checked)
+    if (trustBox) savedTrusted = trustBox.checked
+    if (localBox) savedLocalOnly = localBox.checked
+    if (budget && ack?.checked) consentedHistory = true
+    const historyBudgetApproved = budget ? consentedHistory : false
     if (ack) {
       ack.checked = false
       ack.disabled = true
       form.querySelector('[data-sx-source-submit]').disabled = true
     }
     try {
+      const encId = encodeURIComponent(id)
       if (source.registryOnly) {
-        const encId = encodeURIComponent(id)
         if (!disconnect && budget) {
           await ctx.apiPost(`/core/sources/${encId}/history-consent`, {
-            decision: body.historyBudgetApproved ? 'approved' : 'declined',
-            ...(body.historyBudgetApproved ? {
+            decision: historyBudgetApproved ? 'approved' : 'declined',
+            ...(historyBudgetApproved ? {
               maxLookbackDays: budget.maxLookbackDays ?? 14,
               maxItems: budget.maxItems ?? 200,
             } : {}),
@@ -511,15 +516,33 @@ function sourceDialog(ctx, source, op, openModal) {
         }
         await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
           enabled: !disconnect,
-          ...(typeof body.trusted === 'boolean' ? { trusted: body.trusted } : {}),
-          ...(typeof body.localOnly === 'boolean' ? { localOnly: body.localOnly } : {}),
+          ...(typeof savedTrusted === 'boolean' ? { trusted: savedTrusted } : {}),
+          ...(typeof savedLocalOnly === 'boolean' ? { localOnly: savedLocalOnly } : {}),
         })
         ctx.reloadSources()
         if (modal.open) close()
         await ctx.refresh()
         return
       }
-      const response = await ctx.apiPost(`/core/sources/${encodeURIComponent(id)}/${op}`, body)
+      const response = await ctx.apiPost(`/core/sources/${encId}/${op}`, body)
+      const isConnected = response?.result?.state === 'connected' || response?.source?.phase === 'connected'
+      if (!disconnect && (isConnected || source.declaredPolicy)) {
+        if (budget) {
+          await ctx.apiPost(`/core/sources/${encId}/history-consent`, {
+            decision: historyBudgetApproved ? 'approved' : 'declined',
+            ...(historyBudgetApproved ? {
+              maxLookbackDays: budget.maxLookbackDays ?? 14,
+              maxItems: budget.maxItems ?? 200,
+            } : {}),
+          }).catch(() => null)
+        }
+        if (typeof savedTrusted === 'boolean' || typeof savedLocalOnly === 'boolean') {
+          await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
+            ...(typeof savedTrusted === 'boolean' ? { trusted: savedTrusted } : {}),
+            ...(typeof savedLocalOnly === 'boolean' ? { localOnly: savedLocalOnly } : {}),
+          }).catch(() => null)
+        }
+      }
       const { result } = response
       const next = sourceRow(response.source)
       if (next.id !== id || result && !['input_required', 'connected'].includes(result.state)) throw Error()
@@ -579,7 +602,6 @@ function sourceDialog(ctx, source, op, openModal) {
       <strong>${source.risk}</strong><p>${esc(source.note)}</p>
       <label><input type="checkbox" required autocomplete="off" data-sx-source-ack> ${esc(t(budget ? 'source_history_budget_ack' : 'source_ack'))}</label>
     </div>` : ''
-    if (declFields) step = 'configure'
     show(`${declFields}${budgetHtml}${policyHtml}${ackHtml}`, 'settings_install')
   } else {
     show('', 'tree_retry')

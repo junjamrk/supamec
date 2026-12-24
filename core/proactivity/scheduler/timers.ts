@@ -126,6 +126,11 @@ export class TimerService {
       ...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
     }
     return withStoreSavepoint(this.db, () => {
+      // Security (#137): Reject cross-owner timer_id collision instead of overwriting another owner's timer!
+      const existing = this.db.prepare('SELECT owner FROM timers WHERE timer_id = ?').get(timerId) as { owner?: string } | undefined
+      if (existing && String(existing.owner) !== input.owner) {
+        throw new Error(`Timer '${timerId}' belongs to a different owner`)
+      }
       this.db.prepare(`
         INSERT INTO timers (
           timer_id, owner, kind, matter_id, source_id, session_id, schedule_expr, time_zone,
@@ -144,6 +149,7 @@ export class TimerService {
           status = 'scheduled',
           payload_json = excluded.payload_json,
           updated_at_ms = excluded.updated_at_ms
+        WHERE timers.owner = excluded.owner
       `).run(
         timerId,
         input.owner,

@@ -60,13 +60,16 @@ function resolveReviewerModelPort(options: EngineOptions, config: PersonalWorker
 }
 
 function resolveBuilderModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
-  const router = options.modelRouters?.chief ?? options.modelRouter ?? options.modelRouters?.triage
-  if (router) {
-    return {
-      get model() { return router.model },
-      generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
+  const routers = [options.modelRouters?.chief, options.modelRouter, options.modelRouters?.triage]
+  for (const router of routers) {
+    if (router && !router.needsCredentials()) {
+      return {
+        get model() { return router.model },
+        generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
+      }
     }
   }
+  if (routers.some(Boolean)) return undefined
   return config?.triageModel
 }
 
@@ -247,6 +250,7 @@ export function wirePlan9RuntimeServices(params: {
   }
 
   return async () => {
+    await packRegistry.closeDynamicPacks().catch(() => undefined)
     await directoryAppRuntime?.close().catch(() => undefined)
     await inboxRuntime.stop().catch(() => undefined)
     await defaultWarmAcpPool.disposeOwner(ownerForKnowledge).catch(() => undefined)

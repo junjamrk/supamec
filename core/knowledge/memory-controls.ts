@@ -6,6 +6,7 @@ import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { Store } from '../storage/store.ts'
 import type { ClaimsStore, ClaimStatus, KbClaimRecord } from './claims-store.ts'
+import { isContentOrSlugTombstoned } from './claims-store/mutations.ts'
 import { escapeSqlLike, isMemoryPausedInDb } from './claims-store/read.ts'
 import { normalizePageSlug, persistBrainBootFingerprint } from './dual-brain-pages.ts'
 import type { DualBrainKB } from './dual-brain.ts'
@@ -63,6 +64,20 @@ function hasTable(db: DatabaseSync, name: string): boolean {
   } catch {
     return false
   }
+}
+
+export function isDocumentImportTombstoned(
+  db: DatabaseSync,
+  owner: string,
+  doc: { documentId: string; path?: string; title?: string; text?: string },
+  nowMs?: number,
+): boolean {
+  return isContentOrSlugTombstoned(db, owner, 'work', {
+    documentId: doc.documentId,
+    slug: doc.path,
+    text: [doc.title, doc.text].filter(Boolean).join('\n'),
+    nowIso: new Date(nowMs ?? Date.now()).toISOString(),
+  })
 }
 
 export function isMemorySystemPaused(store: Store, owner: string): {
@@ -177,19 +192,24 @@ export async function executeCascadingForget(params: {
 
     if (hasCascadeTerm && hasTable(db, 'owner_memory')) {
       if (hasTable(db, 'owner_memory_revisions')) {
-        db.prepare(`
+        const revRes = db.prepare(`
           DELETE FROM owner_memory_revisions
-          WHERE memory_id IN (
-            SELECT id FROM owner_memory
-            WHERE owner = ? AND (lower(key) LIKE ? ESCAPE '\\' OR lower(value) LIKE ? ESCAPE '\\' OR lower(project) LIKE ? ESCAPE '\\')
-          )
-        `).run(input.owner, escapedQueryPat, escapedQueryPat, escapedQueryPat)
+          WHERE memory_id IN (SELECT id FROM owner_memory WHERE owner = ?)
+            AND (
+              lower(value) LIKE ? ESCAPE '\\'
+              OR memory_id IN (
+                SELECT id FROM owner_memory
+                WHERE owner = ? AND (lower(key) LIKE ? ESCAPE '\\' OR lower(value) LIKE ? ESCAPE '\\' OR lower(project) LIKE ? ESCAPE '\\')
+              )
+            )
+        `).run(input.owner, escapedQueryPat, input.owner, escapedQueryPat, escapedQueryPat, escapedQueryPat)
+        purgedOwnerMemory += Number(revRes.changes ?? 0)
       }
       const res = db.prepare(`
         DELETE FROM owner_memory
         WHERE owner = ? AND (lower(key) LIKE ? ESCAPE '\\' OR lower(value) LIKE ? ESCAPE '\\' OR lower(project) LIKE ? ESCAPE '\\')
       `).run(input.owner, escapedQueryPat, escapedQueryPat, escapedQueryPat)
-      purgedOwnerMemory = Number(res.changes ?? 0)
+      purgedOwnerMemory += Number(res.changes ?? 0)
     }
 
     if (hasCascadeTerm && hasTable(db, 'situation_edges')) {
@@ -327,6 +347,17 @@ export async function executeCascadingForget(params: {
             if (removeDocument(adapter, input.owner, { kind: 'brain' }, mBrain[1])) {
               purgedGroups.push(group)
               purgedChunks += 1
+              const docTok = `doc:${mBrain[1].toLowerCase()}`
+              if (!tombstoneTokens.includes(docTok)) {
+                tombstoneTokens.push(docTok)
+                db.prepare(`
+                  INSERT INTO memory_forget_tombstones(
+                    tombstone_id, owner, target_query, normalized_token, brains_json,
+                    purged_claims, purged_pages, purged_chunks, purged_summaries,
+                    readd_blocked_until, reason, created_at
+                  ) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 0, ?, ?, ?)
+                `).run(`fgt_${randomUUID().replace(/-/g, '').slice(0, 16)}`, input.owner, targetQuery, docTok, JSON.stringify(allowedBrains), readdBlockedUntil, input.reason ?? 'owner_forget', now)
+              }
             }
             continue
           }

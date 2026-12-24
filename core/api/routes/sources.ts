@@ -400,6 +400,14 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
         respond(res, 404, { error: 'Unknown declared source' })
         return true
       }
+      if (parsed.data.decision === 'approved') {
+        // Trigger bounded backfill on already-connected sources (push/poll/declared) when consent transitions to approved (#137).
+        if (updated.declaration.transport === 'builtin_connector') {
+          void service?.triggerHistoryBackfill(path[3]).catch(() => undefined)
+        } else {
+          void buildSourceServices(ctx).runtime.renewSourceSubscription(path[3], nowMs).catch(() => undefined)
+        }
+      }
       respond(res, 200, { source: updated })
       return true
     }

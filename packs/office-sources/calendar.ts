@@ -324,14 +324,15 @@ export function createIcsCalendarTransport(opts: {
           ? parseIcsFeed(raw, nowMs())
           : parseIcalBuddyText(raw, nowMs(), tz)
       }
-      // F7 (#18): Match events starting, ending, modified inside [fromMs, toMs], OR previously active (for cancel/end transitions).
+      // F7 (#18/#137): Retain upcoming EventKit/ICS meetings (next 14d) alongside [fromMs, toMs] & tracked UIDs.
+      const upperMs = Math.max(toMs, nowMs() + 14 * 86_400_000)
       return events.filter(ev => {
         if (trackedUids?.has(ev.uid)) return true
         const timestamps = [ev.startIso, ev.endIso, ev.lastModifiedIso]
           .filter((v): v is string => typeof v === 'string')
           .map(v => Date.parse(v))
           .filter(Number.isFinite)
-        return timestamps.some(t => t >= fromMs && t <= toMs)
+        return timestamps.some(t => t >= fromMs && t <= upperMs)
       })
     },
   }
@@ -574,7 +575,14 @@ export function createCalendarSource(opts: {
       } catch { return null }
     },
     async submit(input, { vault }) {
-      const parsed = savedConfigSchema.safeParse(input)
+      const cleaned = input && typeof input === 'object' && !Array.isArray(input)
+        ? Object.fromEntries(
+            Object.entries(input as Record<string, unknown>)
+              .filter(([k, v]) => k !== 'step' && !(typeof v === 'string' && v.trim() === ''))
+              .map(([k, v]) => [k, k === 'localOnly' && typeof v === 'string' ? v === 'true' : v]),
+          )
+        : input
+      const parsed = savedConfigSchema.safeParse(cleaned)
       if (!parsed.success) {
         return {
           state: 'input_required',

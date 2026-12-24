@@ -9,7 +9,7 @@ import { synthesizeDocuments } from '../../knowledge/document-synthesis.ts'
 import { containsSecret, DocumentConversionError } from '../../knowledge/ingest/document.ts'
 import { detectL4OrSecretLeak, MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import type { DocumentScope } from '../../knowledge/scope.ts'
-import { indexDocument, listDocuments, readExcerpt, removeDocument } from '../../knowledge/scoped-documents.ts'
+import { computeDocumentId, indexDocument, listDocuments, readExcerpt, removeDocument } from '../../knowledge/scoped-documents.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import {
@@ -228,6 +228,10 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
     try {
       const doc = await decodeSource(source)
       const { effectiveScope: confirmedScope } = await resolve(ctx, rawScope)
+      const candidateDocId = computeDocumentId(doc.path)
+      if (router.isDocumentTombstoned(owner, { documentId: candidateDocId, path: doc.path, title: doc.title, text: doc.chunks.map(c => c.text).join('\n') }, ctx.nowMs)) {
+        throw new ApiError(409, 'Document is blocked by an active forget tombstone')
+      }
       const page = indexDocument(index, owner, confirmedScope, doc, ctx.nowMs)
       router.invalidateCache()
       if (confirmedScope.kind === 'brain') router.markGraphDirty('work')

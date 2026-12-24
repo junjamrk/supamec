@@ -73,9 +73,15 @@ export class SourceStore {
     )
     this.db.prepare(`
       UPDATE declared_sources
-      SET enabled = 1, local_only = CASE WHEN ? = 1 THEN 1 ELSE local_only END, updated_at_ms = ?
+      SET enabled = 1, updated_at_ms = ?
       WHERE owner = ? AND source_id = ? AND origin = 'builtin'
-    `).run(localOnly ? 1 : 0, opts.nowMs, this.owner, declaration.id)
+    `).run(opts.nowMs, this.owner, declaration.id)
+  }
+
+  disableBuiltinDeclaration(id: string) {
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='declared_sources'").get()) {
+      this.db.prepare("UPDATE declared_sources SET enabled = 0 WHERE owner = ? AND source_id = ? AND origin = 'builtin'").run(this.owner, id)
+    }
   }
 
   remove(id: string) {

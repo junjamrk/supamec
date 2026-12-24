@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 import { flattenPermissions, readStoreRegistry } from './public/app-store-ui.js'
 import { AppBridge, projectSurface } from './public/app-bridge.js'
-import { normalizeActionHistoryRow } from './public/session-surface.js'
+import { actionCardHtml, normalizeActionHistoryRow } from './public/session-surface.js'
 import { buildPersonPageUrl, deleteSingleOwnerMemory, executeCascadingForget, normalizePersonSlugTail } from './public/brain-ui.js'
 import { outboundModePillHtml, readOutboundControlState, setLiveOutboundMode } from './public/outbound-mode-ui.js'
 import { resolveLiveOutboundFlag } from './public/workspace-ui.js'
@@ -16,7 +16,7 @@ import { normalizeMcpSourceId, parseStaticArgsJson } from './public/mcp-source-w
 import { extractHostCommands, renderHarnessCockpitHtml, renderVerificationReceiptHtml } from './public/harness-cockpit-ui.js'
 import { readWeeklyDecisionReport, renderShadowCalibrationBannerHtml, resolveSessionCalibration } from './public/decision-log-ui.js'
 import { normalizeStructuredRows } from './public/builtin-surfaces.js'
-import { cliIconHtml, coalesceWorktreeRows } from './public/session-view.js'
+import { cliIconHtml, coalesceWorktreeRows, scenarioList } from './public/session-view.js'
 import { readFileSync } from 'node:fs'
 
 const esc = s => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
@@ -659,4 +659,36 @@ test('Round-3 P1/P2 regressions: V1 vs V2 detection, 4 MiB HTML, guest generatio
   assert.equal(coalesced.length, 2, 'worktree rows for the same dispatched DAG run must coalesce into one sidebar row')
   assert.equal(coalesced[0].id, 'code:worktree:wt1', 'active route row wins when coalescing')
   assert.equal(coalesced[0].executions.length, 2, 'distinct executions from coalesced worktrees are preserved')
+
+  // 10. Full-branch review regressions (#137.4): paper-trade simulatedPaperExecution preservation & coalesced Code badge count
+  const paperHistoryRow = normalizeActionHistoryRow({
+    actionLogId: 'alog_paper_1',
+    actionId: 'paper_buy',
+    outcome: 'executed',
+    simulatedPaperExecution: true,
+    structuredAmount: { currency: 'USD', amount: 1850 },
+  })
+  assert.equal(paperHistoryRow.simulatedPaper, true, 'must preserve simulatedPaperExecution on action history rows (#137.4)')
+  const paperCardHtml = actionCardHtml(esc, paperHistoryRow, {
+    id: 'paper_buy',
+    title: '模拟盘下单',
+    monetary: { involvesMoney: false, tradingMode: 'paper_simulation' },
+  })
+  assert(paperCardHtml.includes('badge-green'), 'paper trade card must show green paper simulation badge (#137.4)')
+  assert(!paperCardHtml.includes('badge-warn'), 'paper trade card must not show live real-money warning badge (#137.4)')
+
+  const dupTrees = [
+    { id: 'code:worktree:wt1', kind: 'worktree', scenario: 'code', repository: 'workspace', remote: false, name: '画布派工', attention: 'needs', count: 1, runIds: ['run_1'], executions: [] },
+    { id: 'code:worktree:wt2', kind: 'worktree', scenario: 'code', repository: 'workspace', remote: false, name: '画布派工', attention: 'needs', count: 1, runIds: ['run_1'], executions: [] },
+  ]
+  const sidebarHtml = scenarioList({
+    ui: { route: 'chief' },
+    ws: { sessions: dupTrees, brain: { summary: { tidied: 0 } } },
+    state: { collapsed: new Set() },
+    esc,
+    text: x => esc(x),
+    avatar: () => '',
+  }, dupTrees, () => '')
+  assert(sidebarHtml.includes('data-sx-collapse="code"'))
+  assert(sidebarHtml.includes('<span class="count-pill sx-sec-count">1</span>'), 'Code section attention badge must count coalesced worktree row once, not 2 (#135.7/#137.4)')
 })

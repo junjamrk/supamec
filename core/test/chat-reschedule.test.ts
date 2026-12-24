@@ -144,6 +144,13 @@ describe('改期时间', () => {
     assert.equal(parseGroundedDeadline(at, '改到今晚8点', '2026-12-23T12:00:00.000Z', 'Asia/Shanghai', true).dueAt, '2026-12-23T12:00:00.000Z')
     assert.equal(parseGroundedDeadline(at, '改到明天某个时候', '2026-12-24T02:00:00.000Z', 'Asia/Shanghai', true).dueAt,
       '2026-12-24T02:00:00.000Z')
+    // Reject impossible calendar dates (e.g. 2027-02-31) and mark unrelated dates in message as 'inferred' (#137.1).
+    assert.equal(parseGroundedDeadline(at, '截止 2027-02-31', null, 'Asia/Shanghai').dueAt, null)
+    assert.equal(parseGroundedDeadline(at, '截止 2027-02-31', '2027-02-31T10:00:00Z', 'Asia/Shanghai').dueAt, null)
+    const unrelatedDate = parseGroundedDeadline(at, '按 2026-12-01 会议纪要下周完成', '2026-12-30T10:00:00Z', 'Asia/Shanghai')
+    assert.equal(unrelatedDate.basis, 'inferred')
+    const matchedDate = parseGroundedDeadline(at, '请在 2026-12-30 前提交', '2026-12-30T18:00:00+08:00', 'Asia/Shanghai')
+    assert.equal(matchedDate.basis, 'explicit')
   })
 })
 

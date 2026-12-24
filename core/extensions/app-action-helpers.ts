@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
 import { formatRef, type Ref } from '../domain.ts'
+import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { InstalledDirectoryAppRecord } from './app-storage.ts'
 import { validateAppDirectory } from './directory-app-manifest.ts'
 
@@ -134,6 +135,41 @@ export function isPidAlive(pid: number): boolean {
  * Verifies that a deferred action's bound `(installationId, snapshotSha256)` is present,
  * matches the installed SQLite record, AND matches the live disk snapshot hash (B2 / #3).
  */
+/**
+ * Reconciles OutboundGate's resolved draft autonomy and red lines into AppActionGate's
+ * confirmation decision so owner-authored external writes can never bypass OutboundGate caps (#137).
+ */
+export function resolveDraftConfirmation(
+  draft: { readonly autonomy?: AutonomyLevel; readonly redLines?: readonly { readonly code: string }[] },
+  currentLevel: AutonomyLevel,
+  redLines: string[],
+  opts: { readonly isExternalOrMoney: boolean; readonly simulatedPaperExecution: boolean },
+): { readonly effectiveLevel: AutonomyLevel; readonly requiresHumanConfirmation: boolean } {
+  let effectiveLevel = currentLevel
+  if (draft.autonomy === 'observe') {
+    effectiveLevel = 'observe'
+  } else if (opts.isExternalOrMoney && draft.autonomy) {
+    effectiveLevel = stricterLevel(currentLevel, draft.autonomy)
+  }
+  const blockingRedLines: string[] = []
+  for (const hit of draft.redLines ?? []) {
+    // OutboundGate synthetically marks every `op.kind === 'action'` as `business_write` (and currency
+    // payloads in paper trades as `commitment`). External/money actions honor EVERY red line; app-internal
+    // local_state / paper_simulation still enforce sensitive_disclosure / large_audience / git_push_or_mr!
+    const syntheticForInternal =
+      !opts.isExternalOrMoney
+      && (hit.code === 'business_write' || (opts.simulatedPaperExecution && hit.code === 'commitment'))
+    if (syntheticForInternal) continue
+    blockingRedLines.push(hit.code)
+    if (!redLines.includes(hit.code)) redLines.push(hit.code)
+  }
+  const requiresHumanConfirmation =
+    effectiveLevel === 'ask'
+    || effectiveLevel === 'draft'
+    || blockingRedLines.length > 0
+  return { effectiveLevel, requiresHumanConfirmation }
+}
+
 export function hasActionSnapshotDrifted(
   entry: { readonly installationId: string | null; readonly snapshotSha256: string | null },
   install: InstalledDirectoryAppRecord,

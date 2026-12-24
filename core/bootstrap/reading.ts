@@ -145,6 +145,7 @@ export function bindSourceService(
           start: () => runner.start(),
           ready: () => runner.connectionStatus().ready,
           link: () => runner.connectionStatus().link,
+          refresh: () => runner.refresh(),
           resumeProjections,
           async stop() {
             await runner.stop()

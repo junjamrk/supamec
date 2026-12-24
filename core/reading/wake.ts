@@ -6,7 +6,8 @@ import { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 
 const clean = (text: string) => text.normalize('NFKC').trim().toLowerCase()
 
-const DEADLINE_CUE_RE = /(?:截止|到期|到点|之前|以内|(?:分钟|小时)(?:以?内|前)|午前|点半?前|\d\s*前|due\b|deadline\b|within\b|\bby\s+\d{1,2}(?::\d{2})?\b|\bbefore\s+\d{1,2}(?::\d{2})?\b)/iu
+const DEADLINE_CUE_RE = /(?:截止|到期|到点|之前|以内|(?:分钟|小时)内|午前|点半?前|(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d\s*前|due\b|deadline\b|within\b|\bby\s+\d{1,2}(?::\d{2})?\b|\bbefore\s+\d{1,2}(?::\d{2})?\b)/iu
+const NON_TODAY_DAY_RE = /(?:明天|明日|后天|大后天|下周|下个月|下月|明年|\btomorrow\b|\bnext\s+week\b)/iu
 
 const ZH_NUM: Readonly<Record<string, number>> = {
   半: 0.5, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
@@ -68,35 +69,46 @@ function zonedClockTimeMs(atIso: string, refMs: number, hour: number, minute: nu
   }
 }
 
-function extractImminentDeadlineMs(atIso: string, text: string, nowMs: number, timeZone?: string): number | null {
+function extractImminentDeadlineMs(atIso: string, text: string, timeZone?: string): number | null {
+  // If an explicit grounded ISO date/timestamp is present, trust it directly without falling back to same-day clock regex (#135.6).
   const { dueAt } = parseGroundedDeadline(atIso, text, null, timeZone)
   if (dueAt) {
     const ms = Date.parse(dueAt)
-    if (Number.isFinite(ms) && ms >= nowMs && ms - nowMs <= 2 * 3_600_000) return ms
+    return Number.isFinite(ms) ? ms : null
   }
   if (!DEADLINE_CUE_RE.test(text)) return null
   const atMs = Date.parse(atIso)
   if (!Number.isFinite(atMs)) return null
 
-  const clockMatch = /(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/u.exec(text)
-  if (clockMatch) {
-    return zonedClockTimeMs(atIso, atMs, Number(clockMatch[1]), Number(clockMatch[2]), timeZone)
+  if (!NON_TODAY_DAY_RE.test(text)) {
+    const clockMatch = /(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/u.exec(text)
+    if (clockMatch) {
+      return zonedClockTimeMs(atIso, atMs, Number(clockMatch[1]), Number(clockMatch[2]), timeZone)
+    }
+    const zhClock = /([01]?\d|2[0-3]|[一二两三四五六七八九十]+)\s*点(?:(半)|([0-5]?\d)\s*分?)?\s*(?:之?前|截止|到期|到点)/u.exec(text)
+    if (zhClock) {
+      const h = parseSmallNumber(zhClock[1]!)
+      const m = zhClock[2] ? 30 : (zhClock[3] ? Number(zhClock[3]) : 0)
+      if (h !== null && Number.isInteger(h)) return zonedClockTimeMs(atIso, atMs, h, m, timeZone)
+    }
+    if (/(?:中午前|午前|before\s+noon|\bby\s+noon\b)/iu.test(text)) {
+      return zonedClockTimeMs(atIso, atMs, 12, 0, timeZone)
+    }
   }
-  const zhClock = /([01]?\d|2[0-3]|[一二两三四五六七八九十]+)\s*点(?:(半)|([0-5]?\d)\s*分?)?\s*(?:之?前|截止|到期|到点)/u.exec(text)
-  if (zhClock) {
-    const h = parseSmallNumber(zhClock[1]!)
-    const m = zhClock[2] ? 30 : (zhClock[3] ? Number(zhClock[3]) : 0)
-    if (h !== null && Number.isInteger(h)) return zonedClockTimeMs(atIso, atMs, h, m, timeZone)
-  }
-  if (/(?:中午前|午前|before\s+noon|\bby\s+noon\b)/iu.test(text)) {
-    return zonedClockTimeMs(atIso, atMs, 12, 0, timeZone)
-  }
-  const relMatch = /([半一二两三四五六七八九十]+|\d+(?:\.\d+)?)\s*(分钟|分|小时|个小时|mins?|minutes?|hrs?|hours?)/iu.exec(text)
-  if (relMatch) {
-    const qty = parseSmallNumber(relMatch[1]!)
+  // Require future-facing relative framing (`内`/`以内`/`后` or English `within`/`in`) so past-tense `10分钟前已经发了` never wakes (#135.6).
+  const zhRel = /([半一二两三四五六七八九十]+|\d+(?:\.\d+)?)\s*(分钟|分|小时|个小时)\s*(?:以?内|后)/u.exec(text)
+  if (zhRel) {
+    const qty = parseSmallNumber(zhRel[1]!)
     if (qty !== null && qty > 0) {
-      const unit = relMatch[2]!.toLowerCase()
-      const unitMs = unit.startsWith('小时') || unit.startsWith('个小时') || unit.startsWith('h') ? 3_600_000 : 60_000
+      const unitMs = zhRel[2]!.startsWith('小时') || zhRel[2]!.startsWith('个小时') ? 3_600_000 : 60_000
+      return atMs + Math.round(qty * unitMs)
+    }
+  }
+  const enRel = /\b(?:within|in)\s+(\d+(?:\.\d+)?)\s*(mins?|minutes?|hrs?|hours?)\b/iu.exec(text)
+  if (enRel) {
+    const qty = Number(enRel[1])
+    if (Number.isFinite(qty) && qty > 0) {
+      const unitMs = enRel[2]!.toLowerCase().startsWith('h') ? 3_600_000 : 60_000
       return atMs + Math.round(qty * unitMs)
     }
   }
@@ -165,7 +177,7 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
   const author = row.author && store.participantName(row.author)
   if (watched.get(row.owner, clean(row.text)) || (author && watched.get(row.owner, clean(author)))) return 'watch'
   // Pre-LLM imminent deadline check: ISO timestamps + explicit same-day clock / relative deadline cues within 2h.
-  const dueMs = extractImminentDeadlineMs(row.at, row.text, row.now, row.timeZone)
+  const dueMs = extractImminentDeadlineMs(row.at, row.text, row.timeZone)
   if (dueMs !== null && dueMs >= row.now && dueMs - row.now <= 2 * 3_600_000) return 'deadline'
   // Open matters in a group room must be read once per window (never per individual chatter message — B2).
   if (hasOpenMatterForRoom(db, row.owner, row.stream, row.session)) return 'open'

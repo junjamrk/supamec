@@ -71,7 +71,7 @@ export function defaultSkillRoots(opts: SkillLoaderOptions = {}): SkillRoot[] {
       roots.push({ dir, layer: 'workspace', source: 'workspace' })
     }
   }
-  if (opts.home !== undefined || (opts.userSkillsDir === undefined && opts.stateDir === undefined)) {
+  if (opts.includeGlobalRoots !== false) {
     for (const { id, dir } of globalSkillRoots(home)) {
       roots.push(id === 'shared'
         ? { dir, layer: 'user', source: 'shared' }
