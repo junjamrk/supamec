@@ -471,7 +471,9 @@ export class AppBuilderService {
   private modifiable(appId: string): ChangeBase {
     const install = this.requireInstall(appId)
     if (install.provenance === 'signed_package') {
-      throw new Error(`Store-installed signed package '${appId}' is immutable; update via signed package instead`)
+      throw new Error(`"${install.manifest.name}" was made by somebody else and installed as they released it, so it cannot be changed here. `
+        + 'Its publisher can release a new version, which the owner then installs. '
+        + 'Or build the owner an app of their own that does the same with their changes; that one can be changed at any time.')
     }
     const staged = this.pendingGrants(appId).find(grant => grant.stagedDir && existsSync(grant.stagedDir))
     const dir = staged?.stagedDir ?? install.directoryPath
@@ -586,11 +588,11 @@ export class AppBuilderService {
   createChiefTools(): readonly McpShapeTool[] {
     const started = (build: AppBuild) => ({
       ok: true, buildId: build.buildId, appId: build.appId, state: build.state, agent: build.agent,
-      note: 'The coding agent works for a few minutes. The result and its preview are posted into this conversation when it ends. Do not wait or poll. Only the owner can approve the app, on that card.',
+      note: 'The coding agent works for a few minutes. The result and its preview are posted into this conversation when it ends. Do not wait or poll. Only the owner can approve the app, on that card. An app that asks for no permissions needs no approval and is ready at once, so do not promise an approval step.',
     })
     const createTool: McpShapeTool<CreateAppRequest> = {
       name: 'create_app',
-      description: 'Have the owner\'s coding agent build a SupaMec app from a description. Returns a build id at once. The finished app is posted into the conversation with a preview and the permissions it asks for, and the owner approves it there.',
+      description: 'Have the owner\'s coding agent build a SupaMec app from a description. Returns a build id at once. The finished app is posted into the conversation with a preview and the permissions it asks for, and the owner approves it there if it asks for any.',
       readOnly: false,
       inputSchema: z.object({
         id: z.string().min(1).max(40).optional().describe('Short lowercase id with hyphens, such as stock-watch'),

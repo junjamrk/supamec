@@ -51,6 +51,8 @@ export interface ReadingOptions {
   connections: ProviderConnections
   programs: ProgramDirectory
   ledger: UsageLedger
+  /** Answer with this source instead of the one the owner chose for background reading. */
+  choice?: SourceSelection
 }
 type Task<T> = {
   purpose: string
@@ -127,8 +129,11 @@ export class ReadingModels {
 
   close(): void { this.residents.close() }
 
+  /** The same reading on another source, for work the owner started and is waiting for. Close it afterwards. */
+  using(choice: SourceSelection): ReadingModels { return new ReadingModels({ ...this.options, choice }) }
+
   describe(use: 'reading' | 'shadow' = 'reading') {
-    const choice = this.options.connections.selection(use)
+    const choice = this.options.choice ?? this.options.connections.selection(use)
     if (!choice) return undefined
     if (choice.kind === 'program') {
       const status = this.options.programs.list().find(item => item.id === choice.id)
@@ -184,7 +189,7 @@ export class ReadingModels {
   private prefix(n: number, lane: 'live' | 'history', stage: 'judge' | 'digest', taskAt: (size: number) => Task<unknown>) {
     if (n <= 1) return n
     const { connections, ledger } = this.options
-    const choice = connections.selection('reading')
+    const choice = this.options.choice ?? connections.selection('reading')
     if (!choice || choice.kind !== 'provider') return n
     const provider = connections.describe(choice.id)
     if (provider.local) return n

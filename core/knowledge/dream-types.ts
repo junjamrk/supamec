@@ -1,5 +1,7 @@
 import { isFirstPartyModelPrefix } from '../harness/schema.ts'
+import type { Ref } from '../domain.ts'
 import type { ChatModelPort } from '../ports.ts'
+import type { ReadingModels } from '../reading/models.ts'
 import type { KbDreamRunRecord, KbDreamTriggerKind } from '../storage/knowledge-journal.ts'
 import type { ShadowReplayGateResult } from '../tools/eval/eval-harness-v3.ts'
 import type {
@@ -125,6 +127,8 @@ export interface RunDreamInput {
   evalRunner?: DreamEvalRunner
   /** Null selects local consolidation even when a default model is configured. */
   modelPort?: (ChatModelPort & { firstParty?: boolean }) | null
+  /** Reads for this run instead of the source chosen for background reading, because the owner is waiting for it. */
+  reader?: { models: ReadingModels, streamSensitivity?: (stream: Ref) => SensitivityLevel }
   sessionId?: string
   cliKind?: string
   requireIdleAndCharging?: boolean
@@ -206,7 +210,7 @@ export function formatDreamBriefSummary(run: Pick<KbDreamRunRecord, 'pagesUpdate
 
 export function formatMorningNoteSummary(run: Pick<KbDreamRunRecord, 'pagesUpdated'>, promoted = 0): string {
   const facts = promoted ? `，巩固 ${promoted} 条事实` : ''
-  return `昨晚更新 ${run.pagesUpdated} 页${facts} · [看 diff] [逐项保留/一键撤销]`
+  return `昨晚更新 ${run.pagesUpdated} 页${facts}。改动在「大脑 › 学习动态」，可以撤回`
 }
 
 export function inferDreamLayer(triggerKind: KbDreamTriggerKind, explicitLayer?: DreamLayer): DreamLayer {

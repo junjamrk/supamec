@@ -59,6 +59,17 @@ export function splitPersonFacts(compiledTruth: string): { summary: string, fact
   }
 }
 
+/** The page of someone the owner spoke of whom no conversation has introduced yet. */
+export function namedPersonSlug(name: string): string {
+  return `people/${name.normalize('NFKC').trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/gu, '') || 'unnamed'}`
+}
+
+/** What a person page says, as plain lines for a list. */
+export function factLines(compiledTruth: string): string {
+  return compiledTruth.split('\n').filter(line => line.trim() && !line.startsWith('#') && line.trim() !== EMPTY_PAGE)
+    .map(line => line.replace(/^\s*[-*]\s+/u, '').replaceAll('**', '').replace(/\s*\[\^[^\]]*\]/gu, '').trim()).join(' · ').slice(0, 300)
+}
+
 function personSlugOf(subjectId: string): string | null {
   const clean = subjectId.trim()
   if (!clean) return null

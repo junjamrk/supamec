@@ -53,6 +53,10 @@ export interface LearnFactsInput {
   owner: string
   streamSensitivity?: (stream: Ref) => SensitivityLevel
   stillAllowed?: () => boolean
+  /** Reads instead of the source chosen for background reading. */
+  models?: ReadingModels
+  /** Whether that source may read chats. What the owner told the Chief is read either way. */
+  chats?: boolean
   nowMs: number
 }
 
@@ -69,7 +73,7 @@ export interface LearnFactsResult {
  */
 export async function learnFacts(input: LearnFactsInput): Promise<LearnFactsResult> {
   let learned = 0
-  for (const source of [conversationStatements, chiefStatements]) {
+  for (const source of input.chats === false ? [chiefStatements] : [conversationStatements, chiefStatements]) {
     for (let batch = 0; batch < MAX_BATCHES; batch += 1) {
       const result = await learnBatch(input, source)
       learned += result.learned
@@ -93,7 +97,7 @@ async function learnBatch(input: LearnFactsInput, source: Source): Promise<Learn
     if (last > progress.after) saveProgress(store, owner, source.job, last, false, nowMs)
     return { learned: 0, done }
   }
-  const models: ReadingModels | undefined = store.context.services.readingModels
+  const models: ReadingModels | undefined = input.models ?? store.context.services.readingModels
   if (!models?.describe()?.available) return { learned: 0, waiting: 'no_reading_source', done: true }
 
   const known = knownFacts(store, owner, statements)
@@ -152,6 +156,10 @@ function subjectOf(store: Store, owner: string, statement: Statement, answer: z.
 function knownFacts(store: Store, owner: string, statements: readonly Statement[]): Array<{ claim: KbClaimRecord, name: string }> {
   const names = new Map([[owner, 'the owner']])
   for (const { speaker } of statements) if (speaker) names.set(speaker.subject, speaker.name)
+  // The chief may have filed part of what it was told while it was told.
+  for (const id of store.claims.subjectsFrom(owner, statements.map(statement => statement.sourceRef))) {
+    if (!names.has(id)) names.set(id, id.replace(/^people\//u, ''))
+  }
   return store.claims.queryClaims({ owner, brain: 'work', subjectIds: [...names.keys()], status: 'active', maxSensitivity: 'normal', limit: 200 })
     .filter(claim => claim.predicate === PERSON_FACT || claim.predicate === PERSON_NOTE)
     .map(claim => ({ claim, name: names.get(claim.subjectId)! }))

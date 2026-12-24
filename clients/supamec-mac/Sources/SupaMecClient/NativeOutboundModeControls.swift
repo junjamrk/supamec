@@ -129,6 +129,7 @@ public final class NativeOutboundModeController: ObservableObject {
         writerRestartPending = nextLive && !owned.liveMode
       }
       await refresh(using: client)
+      if live != nextLive { errorMessage = sessionText("outbound_mode_locked") }
     } catch {
       live = previous
       errorMessage = error.localizedDescription
@@ -256,6 +257,7 @@ public final class NativeOutboundModeController: ObservableObject {
 
 @MainActor
 public struct NativeOutboundModePill: View {
+  @State private var refused: String?
   let client: CoreClient?
   @ObservedObject private var controller = NativeOutboundModeController.shared
 
@@ -269,7 +271,10 @@ public struct NativeOutboundModePill: View {
     let dotColor = pendingRestart ? Color(rgb: 0xeaa825) : (isLive ? Color(rgb: 0x14b8a6) : Color(rgb: 0xeaa825))
     Button {
       guard let client else { return }
-      Task { await controller.setLiveMode(!isLive, using: client) }
+      Task {
+        await controller.setLiveMode(!isLive, using: client)
+        refused = controller.errorMessage
+      }
     } label: {
       HStack(spacing: 6) {
         Circle().fill(dotColor).frame(width: 7, height: 7)
@@ -286,6 +291,7 @@ public struct NativeOutboundModePill: View {
     .disabled(client == nil || controller.busy)
     .help(sessionText(pendingRestart ? "outbound_writer_pending" : (isLive ? "outbound_mode_live_tip" : "outbound_mode_observe_tip")))
     .accessibilityIdentifier("outbound.mode.toggle")
+    .alert(refused ?? "", isPresented: Binding(get: { refused != nil }, set: { if !$0 { refused = nil } })) {}
     .task(id: client?.baseURL) {
       if let client { await controller.refresh(using: client) }
     }

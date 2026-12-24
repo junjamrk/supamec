@@ -436,8 +436,8 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.deepEqual(seenBrains.sort(), ['private', 'work'])
     assert.equal(nightRes.work.run?.status, 'committed')
     assert.equal(nightRes.private.run?.status, 'committed')
-    assert.match(nightRes.morningNote, /^昨晚更新 \d+ 页 · \[看 diff\] \[逐项保留\/一键撤销\]$/)
-    assert.equal(formatMorningNoteSummary({ pagesUpdated: 2 }), '昨晚更新 2 页 · [看 diff] [逐项保留/一键撤销]')
+    assert.match(nightRes.morningNote, /^昨晚更新 \d+ 页。改动在「大脑 › 学习动态」，可以撤回$/)
+    assert.equal(formatMorningNoteSummary({ pagesUpdated: 2 }), '昨晚更新 2 页。改动在「大脑 › 学习动态」，可以撤回')
     assert.equal(process.env.MEC_NETWORK_DISABLED, prevEnvDisabled)
 
     // L3 Weekly: Orca Tidy-up (merge/retire/demote) + decay_tier expiration + ARCHIVE.md + SKILL.md candidate distillation

@@ -467,6 +467,19 @@ export class ClaimsStore extends ClaimQueries {
       .all(owner).map(row => String(row.id))
   }
 
+  /** Subjects of the work claims taken from any of these sources. */
+  subjectsFrom(owner: string, sourceRefs: readonly string[]): string[] {
+    return this.db.prepare(`SELECT DISTINCT subject_id AS id FROM kb_claims
+      WHERE owner=? AND brain='work' AND source_ref IN (SELECT value FROM json_each(?))`)
+      .all(owner, JSON.stringify(sourceRefs)).map(row => String(row.id))
+  }
+
+  /** Files everything known about one subject under another, when both turn out to be the same person. */
+  moveSubject(owner: string, from: string, to: string): void {
+    this.db.prepare('UPDATE kb_claims SET subject_id=? WHERE owner=? AND subject_id=?').run(to, owner, from)
+    this.notifyChanged('work')
+  }
+
   queryClaims(opts: {
     owner: string
     brain?: BrainKind

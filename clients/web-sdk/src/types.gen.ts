@@ -3308,6 +3308,18 @@ export type ListBrainPagesResponse = {
     sent: number
     lastAt: number
   }[]
+  imported: {
+    brain: "work" | "private"
+    slug: string
+    title: string
+    updatedAt: number
+  }[]
+  known: {
+    slug: string
+    title: string
+    facts: string
+    updatedAt: number
+  }[]
 }
 
 export type ListCluesResponse = {
@@ -3579,6 +3591,13 @@ export type ListSkillsResponse = {
     name: string
     revision: number
     enabled: boolean
+  }[]
+  inherited: {
+    name: string
+    description: string
+    path: string
+    program: string
+    plugin?: string
   }[]
 }
 
@@ -4949,6 +4968,10 @@ export type ReadDocumentPartResponse = {
     startLine: number
     endLine: number
   }
+}
+
+export type ReadSkillTextResponse = {
+  text: string
 }
 
 /** Opaque JSON payload handed to the pack. */

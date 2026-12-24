@@ -230,6 +230,23 @@ private struct NativeMarketStage: View {
     if selling { store } else { settings }
   }
 
+  private var shownPacks: [ScenarioPackSummary] {
+    guard storeFilterTab == .all || storeFilterTab == .installed else { return [] }
+    let q = storeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return builtIns.filter { pack in
+      if storeFilterTab == .installed && !pack.enabled { return false }
+      return q.isEmpty || pack.displayName.lowercased().contains(q)
+        || sessionCatalogLabel(pack.displayName).lowercased().contains(q)
+        || pack.id.lowercased().contains(q)
+    }
+  }
+
+  /// A search that matches no source says nothing about the catalog of sources, so its empty state would mislead.
+  private var searchFindsNoSource: Bool {
+    guard let items = sources.value, !storeSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    return filterMarketSources(items).isEmpty
+  }
+
   @ViewBuilder private var store: some View {
     NativeUnifiedStoreHeaderAndRegistryView(
       scope: scope,
@@ -242,16 +259,10 @@ private struct NativeMarketStage: View {
       await scope.context.refresh()
     }
     if storeFilterTab != .sources {
-      NativeMarketHeading(title: "settings_packs", note: "settings_packs_note")
+      if !shownPacks.isEmpty { NativeMarketHeading(title: "settings_packs", note: "settings_packs_note") }
       if let error = packs.error { NativeMarketFailure(message: error, retry: reloadPacks) }
       if let packError { NativeMarketFailure(message: packError) }
-      ForEach(builtIns.filter { pack in
-        if storeFilterTab == .installed && !pack.enabled { return false }
-        let q = storeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return q.isEmpty || pack.displayName.lowercased().contains(q)
-          || sessionCatalogLabel(pack.displayName).lowercased().contains(q)
-          || pack.id.lowercased().contains(q)
-      }, id: \.id) { pack in
+      ForEach(shownPacks, id: \.id) { pack in
         NativeMarketRow(symbol: "puzzlepiece.extension", title: sessionCatalogLabel(pack.displayName),
                         badge: nativeMarketTrust(pack.trust.rawValue),
                         detail: sessionCatalogLabel(pack.description ?? ""), meta: pack.version.isEmpty ? "" : "v" + pack.version) {
@@ -269,7 +280,7 @@ private struct NativeMarketStage: View {
       MarketAppCards(market: market, scope: scope, sessions: navigation.rows, hasOtherRows: !builtIns.isEmpty,
                      changed: reloadPacks)
     }
-    if storeFilterTab != .apps {
+    if storeFilterTab != .apps, !searchFindsNoSource {
       sourceDirectory(managing: false)
     }
   }

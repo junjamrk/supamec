@@ -219,7 +219,7 @@ export function mountSessionSurface(root, session, ctx) {
       kind: 'app',
       targetId: appId,
       title: String(localized(session.name) || session.title || appId),
-      ...(activeTabId ? { activeTabId } : {}),
+      ...(activeTabId ? { activeTabId: surface?.tabs?.find(tb => tb.id === activeTabId)?.title ?? activeTabId } : {}),
       ...(note ? { stateSummary: note } : {}),
       editAppRequested: true,
     })

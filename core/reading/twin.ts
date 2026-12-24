@@ -15,7 +15,7 @@ import type { ChatItem, ChatLine, ChatScope } from '../derive/chat-intake-types.
 import { SessionPreferences } from '../sessions/state.ts'
 import type { Ref } from '../domain.ts'
 import type { ConversationDocument } from '../knowledge/conversation-documents.ts'
-import { PERSON_NOTE } from '../knowledge/about-you.ts'
+import { namedPersonSlug, PERSON_NOTE } from '../knowledge/about-you.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
 import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
 import type { Store } from '../storage/store.ts'
@@ -29,10 +29,16 @@ function usableFact(c: KbClaimRecord) {
     !referencesScopedPage(JSON.stringify(c)) && !hasSensitiveText(c.qualifier + ' ' + c.value)
 }
 
-/** The subjects that hold facts about one participant: their directory page, and their address from before it existed. */
+/**
+ * The subjects that hold facts about one participant: their directory page, their address from before it existed, and
+ * their name, if the owner spoke of them earlier and nobody else has that name.
+ */
 function personSubjects(store: Store, scope: ChatScope, author: Ref): string[] {
   const slug = store.context.services.twinDirectory?.pageSlug(scope.owner, { accountId: scope.sessionOwner, participantRef: author })
-  return slug ? [slug, author] : [author]
+  const name = store.archive.accountName(scope, author)
+  const namesakes = store.context.services.twinDirectory?.findByName(scope.owner, name) ?? []
+  const byName = name && name !== parseRef(author).nativeId && namesakes.every(other => other === slug) ? [namedPersonSlug(name)] : []
+  return [...slug ? [slug] : [], author, ...byName]
 }
 
 /**

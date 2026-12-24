@@ -395,12 +395,13 @@ export class OutboundGate {
     return this.ctx.store.listIntents(owner, filter)
   }
 
-  approveAndSubmit(owner: string, key: string, approval: ApprovalInput): Promise<OutboundIntentRecord> {
+  /** `local` marks an action the host lets change only this Mac. Observe mode holds back what is sent, not that. */
+  approveAndSubmit(owner: string, key: string, approval: ApprovalInput, opts: { local?: boolean } = {}): Promise<OutboundIntentRecord> {
     const flightKey = `${owner}\0${key}`
     const active = this.inFlight.get(flightKey)
     if (active) return active
     const alreadyConfirmed = this.ctx.store.getIntent(owner, key)?.state === 'confirmed'
-    const task = runApproveAndSubmitFlow(this.ctx, owner, key, approval)
+    const task = runApproveAndSubmitFlow(this.ctx, owner, key, approval, opts.local)
       .then(outcome => {
         if (alreadyConfirmed) return outcome
         // An edited draft was already logged as edited.

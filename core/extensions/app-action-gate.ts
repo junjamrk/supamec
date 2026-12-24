@@ -7,9 +7,10 @@ import { registerChannelDb } from '../outbound/intent-store-channels.ts'
 import { formatAttentionDay } from '../proactivity/attention-math.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import { readSentWrite } from './app-action-ledger.ts'
-import { checkAmount, classifyAction, resolveActionLevel } from './app-action-policy.ts'
+import { checkAmount, classifyAction, leavesThisMac, resolveActionLevel } from './app-action-policy.ts'
 import { AppActionExecutor, type SendWrite } from './app-action-executor.ts'
 import { unresolvedReason, type ExecutionResult, type PendingDispatchMeta } from './app-action-settlement.ts'
+import { describeRequest } from './app-plain-permissions.ts'
 import type { AppWriteRequest } from './app-outbound-writes.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
 import type { AppProcessHost } from './app-process-host.ts'
@@ -45,6 +46,8 @@ export interface InvokeDirectoryAppActionResult {
   readonly data?: unknown
   readonly reason?: string
   readonly redLines?: readonly string[]
+  /** What the owner is asked to approve, line by line. */
+  readonly asks?: readonly string[]
 }
 
 export interface AppActionGateDeps {
@@ -299,7 +302,7 @@ export class AppActionGate {
           audience: draft.audience,
           knowledgeRevisions: draft.knowledgeRevisions,
           acknowledgedRedLines,
-        })
+        }, { local: !leavesThisMac(classifyAction(install, action)) })
         // Once the worker has run, only its settled result counts, whatever became of the gate's own record.
         return this.lastWorkerResult.get(outboundIntentId)
           ?? { outcome: 'denied', error: `OutboundGate state=${submitted.state}` }
@@ -373,6 +376,14 @@ export class AppActionGate {
       })
     }
 
+    // Said before the owner is asked: approving something that cannot be sent would be for nothing.
+    if (leavesThisMac(tier) && this.deps.outboundGate?.getRuntimeMode(input.owner).liveWrites === false) {
+      return this.recordDenied(input, day, '现在是「只看模式」，不会对外发出任何内容。切到「允许外发」后再试。', {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null, resultReason: 'observe_mode',
+      })
+    }
+
     const redLines: string[] = []
     const intentRedLines: ActionIntent['redLines'] = []
     if (isLiveMoney) {
@@ -433,7 +444,7 @@ export class AppActionGate {
       })
       return {
         actionLogId: log.actionLogId, outcome: 'pending_owner_approval', simulatedPaperExecution,
-        ...(outboundIntentId ? { outboundIntentId } : {}), redLines,
+        ...(outboundIntentId ? { outboundIntentId } : {}), redLines, asks: describeRequest(action, input.args, amountInfo),
         reason: isLiveMoney ? 'Monetary actions always require explicit human confirmation' : 'Action awaiting owner confirmation',
       }
     }

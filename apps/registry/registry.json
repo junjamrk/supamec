@@ -3,13 +3,13 @@
   "registryId": "supamec-official",
   "name": "SupaMec Official Registry",
   "description": "Curated, Ed25519-signed catalog of zero-npm Directory Apps, Read-Only MCP Sources, and Skills.",
-  "updatedAtIso": "2026-12-24T11:20:22.768Z",
+  "updatedAtIso": "2026-12-24T18:42:11.395Z",
   "entries": [
     {
       "kind": "app",
       "id": "stock-desk",
       "name": "股票观察台（演示数据）",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": "SupaMec",
       "description": "演示应用：价格由程序生成，不是真实行情，请勿据此交易。含行情、模拟盘和止损预警三个标签页；跌破你设的止损线时会提醒你和幕僚。",
       "category": "finance",
@@ -29,8 +29,42 @@
         "action:place_live_order:money:ask",
         "action:set_stop_loss:normal:auto_undo"
       ],
+      "permissionsPlain": [
+        {
+          "zh": "不能联网。",
+          "en": "Cannot connect to the internet."
+        },
+        {
+          "zh": "可以用你的智能体提问，每小时最多 20,000 token，每天最多 0.5 美元。",
+          "en": "Can ask your agent questions, up to 20,000 tokens an hour, up to $0.5 a day."
+        },
+        {
+          "zh": "可以提醒你和幕僚：跌破止损线。",
+          "en": "Can alert you and the chief: 跌破止损线."
+        },
+        {
+          "zh": "关掉之后也会每分钟运行一次：止损线检查。",
+          "en": "Runs every minute even when closed: 止损线检查."
+        },
+        {
+          "zh": "「模拟盘下单」只记在应用自己的模拟账本里，不动真钱。每次先问你，单笔最多 50,000 USD，每天最多 200,000 USD。",
+          "en": "\"模拟盘下单\" only changes the app's own simulated book, never real money. Asks you every time, up to 50,000 USD at a time, up to 200,000 USD a day."
+        },
+        {
+          "zh": "「平掉模拟盘持仓」只记在应用自己的模拟账本里，不动真钱。每次先问你，单笔最多 50,000 USD，每天最多 200,000 USD。",
+          "en": "\"平掉模拟盘持仓\" only changes the app's own simulated book, never real money. Asks you every time, up to 50,000 USD at a time, up to 200,000 USD a day."
+        },
+        {
+          "zh": "「实盘下单（每次询问）」会动用真钱。每次先问你，单笔最多 5,000 USD，每天最多 10,000 USD。",
+          "en": "\"实盘下单（每次询问）\" uses real money. Asks you every time, up to 5,000 USD at a time, up to 10,000 USD a day."
+        },
+        {
+          "zh": "「设置止损预警线」只改应用自己的数据。直接执行，之后 1 分钟内可以撤回。",
+          "en": "\"设置止损预警线\" only changes the app's own data. Goes ahead; you can undo it for a minute."
+        }
+      ],
       "monetaryRisk": "live_ask_every_time",
-      "snapshotSha256": "f5c018b2a8766c9fd3628d449c9d5cb068500c8097c8213d63f8334ddf4570c9",
+      "snapshotSha256": "1038ebc8985c346eb859e65aba8f1175daf85357fc713325825a4c24d70c5b56",
       "bundledDir": "apps/stock-desk"
     },
     {
@@ -50,6 +84,24 @@
       "permissionsSummary": [
         "notifications",
         "action:record_build:normal:auto_undo"
+      ],
+      "permissionsPlain": [
+        {
+          "zh": "不能联网。",
+          "en": "Cannot connect to the internet."
+        },
+        {
+          "zh": "可以给你发提醒。",
+          "en": "Can send you notifications."
+        },
+        {
+          "zh": "「记录构建结果」只改应用自己的数据。直接执行，之后 1 分钟内可以撤回。",
+          "en": "\"记录构建结果\" only changes the app's own data. Goes ahead; you can undo it for a minute."
+        },
+        {
+          "zh": "不会动用真钱。",
+          "en": "Never uses real money."
+        }
       ],
       "monetaryRisk": "none",
       "snapshotSha256": "7cdb006faea2687bdc109c62cfe668b30c65b27e52f3046b0199749cfc5abfba",
@@ -73,6 +125,24 @@
         "agent:scoped",
         "action:record_candidate:normal:auto_undo"
       ],
+      "permissionsPlain": [
+        {
+          "zh": "不能联网。",
+          "en": "Cannot connect to the internet."
+        },
+        {
+          "zh": "可以用你的智能体提问，每小时最多 15,000 token，每天最多 0.4 美元。",
+          "en": "Can ask your agent questions, up to 15,000 tokens an hour, up to $0.4 a day."
+        },
+        {
+          "zh": "「记录修复候选」只改应用自己的数据。直接执行，之后 1 分钟内可以撤回。",
+          "en": "\"记录修复候选\" only changes the app's own data. Goes ahead; you can undo it for a minute."
+        },
+        {
+          "zh": "不会动用真钱。",
+          "en": "Never uses real money."
+        }
+      ],
       "monetaryRisk": "none",
       "snapshotSha256": "42667d0901105cd48f2945bb3bb511f5f7e6eb74f4e67015f92bc0f54f78239d",
       "bundledDir": "apps/examples/ci-repair"
@@ -94,6 +164,20 @@
       "permissionsSummary": [
         "action:triage_failure:normal:auto_undo"
       ],
+      "permissionsPlain": [
+        {
+          "zh": "不能联网。",
+          "en": "Cannot connect to the internet."
+        },
+        {
+          "zh": "「提交分诊结论」只改应用自己的数据。直接执行，之后 1 分钟内可以撤回。",
+          "en": "\"提交分诊结论\" only changes the app's own data. Goes ahead; you can undo it for a minute."
+        },
+        {
+          "zh": "不会动用真钱。",
+          "en": "Never uses real money."
+        }
+      ],
       "monetaryRisk": "none",
       "snapshotSha256": "e101df22d9f35a72f2ffe18dcee4f8c2e9f12f4984a051e3cbd38330931f6c52",
       "bundledDir": "apps/examples/ci-triage"
@@ -114,6 +198,20 @@
       "tabsCount": 1,
       "permissionsSummary": [
         "action:upsert_commitment:normal:auto_undo"
+      ],
+      "permissionsPlain": [
+        {
+          "zh": "不能联网。",
+          "en": "Cannot connect to the internet."
+        },
+        {
+          "zh": "「登记或更新承诺」只改应用自己的数据。直接执行，之后 1 分钟内可以撤回。",
+          "en": "\"登记或更新承诺\" only changes the app's own data. Goes ahead; you can undo it for a minute."
+        },
+        {
+          "zh": "不会动用真钱。",
+          "en": "Never uses real money."
+        }
       ],
       "monetaryRisk": "none",
       "snapshotSha256": "a39b97f85bb80afa7c69e7bfebccf359296f037aee109a43fb34957a8241e11e",
@@ -196,6 +294,6 @@
       "sha256": "da01e7d3b942796b98cb3369c93723715f1301a0cb62f8d02b87d12c4e4f03c1"
     }
   ],
-  "publisherKeyId": "743dde136054e31433f6ad61284598d4314d638a5da922752fcf6fb3c478ebc4",
-  "signature": "kHrNKsxyb0ZasPiG3X-tNtWhEC-nj_xO8pepZzrOvSwXswvgy4PnKdgAZy3D8OzSGAB8HcaChfT1m5EEO9SnDg"
+  "publisherKeyId": "f6cfdf1590741ca6e903ee414a53cc7f725482dca8ed2034398965727fc2ebf7",
+  "signature": "GvNqSKSwwh_h771QB-SaGQqeI0SKcVHp2jIUagacUy4qVSZ71g394zKZMOdRABblmRCNZ-o6kQsugVY-czPbAg"
 }

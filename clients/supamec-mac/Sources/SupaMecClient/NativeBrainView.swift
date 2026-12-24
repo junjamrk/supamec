@@ -176,13 +176,14 @@ private struct NativeBrainWorkspace: View {
         if data.failed.contains(.knowledge) {
           failed("brain_knowledge")
         } else if let pages = data.pages {
-          let n = pages.items.count + pages.people.count
+          let n = pages.items.count + pages.people.count + pages.known.count + pages.imported.count
           count(n == 1 ? "brain_one_page" : "brain_page_count", n)
         }
         if data.failed.contains(.skills) {
           failed("brain_skills")
         } else if let skills = data.skills {
-          count(skills.items.count == 1 ? "brain_one_skill" : "brain_skill_count", skills.items.count)
+          let n = skills.items.count + skills.inherited.count
+          count(n == 1 ? "brain_one_skill" : "brain_skill_count", n)
         }
         if data.failed.contains(.learning) {
           failed("brain_learning")

@@ -28,7 +28,7 @@ import {
   retrieveChiefTurnMemory,
 } from '../context-assembler.ts'
 import { buildChiefTurnContext, classifyChiefIntent, IntentRouter, type ChiefIntentClassification } from '../intent-router.ts'
-import { bindChiefModel, ChiefSpecError, chatNotice, chiefChatCeiling, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
+import { bindChiefModel, ChiefSpecError, chatNotice, chiefChatCeiling, memoryNotice, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
 import type { ChiefAskInput, ChiefAskResult, ChiefToolTrace, TurnContextState } from '../stage-types.ts'
 import {
   registerChiefToolsInRegistry,
@@ -332,10 +332,12 @@ export class TurnContextStage {
       const carried = input.mainConversation
         ? carriedConversation(store.rawDb, durableStore, owner, providerCeiling ?? 'normal') : undefined
       for (const { sensitivity, tags } of carried?.taints ?? []) recordTurnTaint(sensitivity, tags)
+      // What Core asks on its own is written for the model. The owner sees this title in lists and on cards.
+      const ownWords = baseCtx.origin === 'system_observation' ? '处理一条后台提醒' : question
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
-          runId, owner: baseCtx.owner, title: `${spec?.name ?? 'Mec'}：${question.slice(0, 80) || 'ask'}`,
-          goal: question.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
+          runId, owner: baseCtx.owner, title: `${spec?.name ?? 'Mec'}：${ownWords.slice(0, 80) || 'ask'}`,
+          goal: ownWords.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
         })
       }
       durableStore.createSession({
@@ -403,7 +405,7 @@ export class TurnContextStage {
     })
     const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
     const modelContext = {
-      prefix: `[本轮上下文]\n${assembled.dynamicTail}\n\n[本轮提问]\n`,
+      prefix: [`[本轮上下文]\n${assembled.dynamicTail}`, ...(!noBrain && caller === 'owner' ? [memoryNotice(isMemoryPaused)] : []), '[本轮提问]\n'].join('\n\n'),
       scope: JSON.stringify([owner, baseCtx.origin, caller, kbMaxSens, isFirstPartyModel, !noBrain && !!baseCtx.memoryRouter,
         baseCtx.appliesTo, baseCtx.defaultProject, baseCtx.workspaceRoot]),
     }

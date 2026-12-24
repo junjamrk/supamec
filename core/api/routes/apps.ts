@@ -22,6 +22,7 @@ import { OutboundError } from '../../outbound/intents.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../../security/http-csrf.ts'
 import { PublisherChangedError } from '../../extensions/app-publishers.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
+import { describePermissions } from '../../extensions/app-plain-permissions.ts'
 import { ObservationConflict } from '../../storage/observations.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
 import { reply, sseFrame } from '../contract.ts'
@@ -292,6 +293,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       app: runtime.listApps().find((a) => a.id === appId),
       manifest: install.manifest,
       approvedPermissions: install.approvedPermissions,
+      permissionsPlain: describePermissions(install.manifest.permissions, install.manifest),
       pendingPermissions: runtime.storage.listPermissionRequests(owner, appId, 'pending'),
       recentInboxEvents: runtime.listInboxEmissions(appId, 20),
       latestData: runtime.processHost.getLatestData(appId),
@@ -479,7 +481,8 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     if (req.method === 'GET' && path.length === 6) {
       const install = runtime.getApp(appId)
       if (!install) throw new ApiError(404, `Application '${appId}' not found`)
-      respond(res, 200, { approved: install.approvedPermissions, requests: runtime.storage.listPermissionRequests(owner, appId) })
+      respond(res, 200, { approved: install.approvedPermissions, requests: runtime.storage.listPermissionRequests(owner, appId)
+        .map(request => ({ ...request, plain: describePermissions(request.requested) })) })
       return true
     }
     if (req.method === 'POST' && path.length === 7 && path[6] === 'request') {

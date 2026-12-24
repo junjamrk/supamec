@@ -41,17 +41,22 @@ function knownPublisher(storage: AppHostStorage, owner: string, appId: string): 
   return pin?.publisher_key_id
 }
 
-/** The change of publisher the owner has to agree to before installing, or null. */
-export function publisherChange(storage: AppHostStorage, owner: string, appId: string, publisherKeyId: string): PublisherChangedError | null {
+/**
+ * The change of publisher the owner has to agree to before installing, or null. `own` says the package carries the
+ * owner's own signature.
+ */
+export function publisherChange(
+  storage: AppHostStorage, owner: string, appId: string, publisherKeyId: string, own = false,
+): PublisherChangedError | null {
   const known = knownPublisher(storage, owner, appId)
-  return known === undefined || known === publisherKeyId ? null : new PublisherChangedError(appId, known, publisherKeyId)
+  return known === undefined || known === publisherKeyId || (own && known === null) ? null : new PublisherChangedError(appId, known, publisherKeyId)
 }
 
 /** Runs before a package replaces anything. Refuses another publisher unless the owner accepted exactly that key. */
 export function claimAppId(
-  storage: AppHostStorage, owner: string, appId: string, publisherKeyId: string, accepted?: AcceptedPublisherChange,
+  storage: AppHostStorage, owner: string, appId: string, publisherKeyId: string, accepted?: AcceptedPublisherChange, own = false,
 ): void {
-  const change = publisherChange(storage, owner, appId, publisherKeyId)
+  const change = publisherChange(storage, owner, appId, publisherKeyId, own)
   if (change) {
     if (change.knownKeyId === null || accepted?.publisherKeyId !== publisherKeyId) throw change
     if (!accepted.keepData) storage.clearAppKv(owner, appId)

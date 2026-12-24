@@ -137,6 +137,16 @@ export function chatNotice(ceiling: SensitivityLevel, selected: SensitivityLevel
     : ''
 }
 
+/**
+ * An agent keeps its own record of the conversation, so an earlier answer may still quote what the owner has since
+ * corrected, forgotten or paused.
+ */
+export function memoryNotice(paused: boolean): string {
+  return paused
+    ? '[Memory]\nThe owner paused memory: nothing is read from it or written to it now. Do not answer from what earlier turns of this conversation quoted from memory. If asked for something that needs it, say that memory is paused.'
+    : '[Memory]\nMemory is what this turn supplies and what the memory tools return now. Earlier answers here may quote something the owner has since corrected or forgotten; do not repeat it from there.'
+}
+
 export function bindChiefModel(
   dispatch: ChiefDispatch,
   checkAccess: () => ChatTurnRequest['sensitivity'],

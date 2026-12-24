@@ -284,7 +284,7 @@ public struct NativePackageSurface: View {
     context.navigation.modifyWithChief(
       ChiefSurfaceFocusTarget(
         kind: "app", targetId: resolvedAppId, title: sessionCatalogLabel(session.title),
-        activeTabId: activeTabId, stateSummary: note, editAppRequested: true
+        activeTabId: content?.tabs.first { $0.id == activeTabId }?.title ?? activeTabId, stateSummary: note, editAppRequested: true
       )
     )
   }
@@ -478,8 +478,12 @@ public struct NativePackageSurface: View {
         if isMoney || decl.maxAmountPerAction != nil || decl.maxDailyAmount != nil {
           summaryParts.append(sessionText("appsurf_money_limit_note", ["maxAction": maxAct, "maxDaily": maxDay]))
         }
-        if let reason = v2Res["reason"]?.stringValue, !reason.isEmpty { summaryParts.append(reason) }
-        if !redLines.isEmpty { summaryParts.append("\(sessionText("package_red_lines")): \(redLines.joined(separator: ", "))") }
+        if redLines.contains("money_or_financial_order") { summaryParts.append(sessionText("appsurf_red_money")) }
+        if redLines.contains("business_write"), !isMoney { summaryParts.append(sessionText("appsurf_red_write")) }
+        let asks: [String] = {
+          if case .array(let lines) = v2Res["asks"] { return lines.compactMap(\.stringValue) }
+          return []
+        }()
         var previewPayload: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
         if let amt = proposal["structuredAmount"] { previewPayload["structuredAmount"] = amt }
 
@@ -488,7 +492,7 @@ public struct NativePackageSurface: View {
           title: isMoney ? sessionText("appsurf_money_confirm_title") : decl.title,
           badge: isMoney ? sessionText("appsurf_money_live_badge") : (simulatedPaper ? sessionText("appsurf_money_paper_badge") : nil),
           summary: summaryParts.joined(separator: "\n"),
-          jsonPreview: NativeSurfacePayload.prettyJSON(.object(previewPayload)),
+          jsonPreview: asks.isEmpty ? NativeSurfacePayload.prettyJSON(.object(previewPayload)) : asks.joined(separator: "\n"),
           confirmLabel: sessionText((isMoney || !redLines.isEmpty) ? "package_approve_red_lines" : "package_approve"),
           requiresAck: isMoney || !redLines.isEmpty
         )

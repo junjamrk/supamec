@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from 'node:crypto'
+import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { assertPublicHttps } from '../security/public-https.ts'
 import { dirname, join, resolve } from 'node:path'
@@ -10,7 +10,9 @@ import {
   loadAndVerifyAppBundle,
   type ExportAppBundleResult,
   type VerifiedAppBundle,
+  keyId,
 } from './app-distribution.ts'
+import { describePermissions, type PlainPermission } from './app-plain-permissions.ts'
 import { lintAppForPublish, lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
 import { BUNDLED_PUBLISHER, claimAppId, type AcceptedPublisherChange } from './app-publishers.ts'
 import type { AppRegistryService } from './app-registry.ts'
@@ -24,6 +26,8 @@ export interface DirectoryAppInstallDeps {
   readonly storage: AppHostStorage
   readonly registry: AppRegistryService
   readonly nowMs: () => number
+  /** The key this install signs the owner's exports with, if it ever exported anything. */
+  readonly ownKeyId: () => string | null
   readonly withActivationLock: <T>(appId: string, fn: () => Promise<T>) => Promise<T>
   readonly onRestoreAfterDiskRollback?: (appId: string) => void
   readonly registerInstalledUnlocked: (input: {
@@ -50,6 +54,7 @@ export interface InspectedAppBundleSummary {
   readonly trustedByPinnedKey: boolean
   readonly permissions: AppPermissionManifest
   readonly permissionsSummary: readonly string[]
+  readonly permissionsPlain: readonly PlainPermission[]
   readonly actions: DirectoryAppManifest['actions']
   readonly tabs: DirectoryAppManifest['tabs']
   readonly totalBytes: number
@@ -93,6 +98,7 @@ export async function inspectSignedAppPackage(
     trustedByPinnedKey: verified.trustedByPinnedKey,
     permissions: verified.manifest.permissions,
     permissionsSummary: verified.permissionsSummary,
+    permissionsPlain: describePermissions(verified.manifest.permissions, verified.manifest),
     actions: verified.manifest.actions,
     tabs: verified.manifest.tabs,
     totalBytes: verified.totalBytes,
@@ -128,7 +134,10 @@ export async function installDirectoryAppFromBundle(
   const destDir = join(deps.installedRootDir, verified.manifest.id)
   const extractedTmp = extractVerifiedBundleToTempDir(verified, dirname(destDir))
 
-  const manifestWithSig: DirectoryAppManifest = {
+  // Signed here, by the owner: their own app coming back, which they may go on changing. Everybody else's package is
+  // a snapshot of what its publisher released.
+  const own = verified.publisherKeyId === deps.ownKeyId()
+  const manifestWithSig: DirectoryAppManifest = own ? { ...verified.manifest, provenance: 'owner_authored' } : {
     ...verified.manifest,
     provenance: 'signed_package',
     packageSignature: {
@@ -143,7 +152,7 @@ export async function installDirectoryAppFromBundle(
         extractedTmp,
         destDir,
         async (installedDir) => {
-          claimAppId(deps.storage, deps.owner, verified.manifest.id, verified.publisherKeyId, input.acceptedPublisher)
+          claimAppId(deps.storage, deps.owner, verified.manifest.id, verified.publisherKeyId, input.acceptedPublisher, own)
           await deps.registerInstalledUnlocked({
             owner: deps.owner,
             directoryPath: installedDir,
@@ -236,6 +245,12 @@ export async function installDirectoryAppFromRegistry(
   }
 
   throw new Error(`Registry app '${entry.id}' has neither packageUrl nor bundledDir`)
+}
+
+/** The id of the owner's signing key, or null when nothing was ever exported here. */
+export function ownSigningKeyId(tenantDir: string): string | null {
+  const path = join(tenantDir, 'publisher.pub')
+  return existsSync(path) ? keyId(createPublicKey(readFileSync(path))) : null
 }
 
 /** Returns or lazily generates an owner-local Ed25519 signing key under `tenantDir/publisher.{key,pub}`. */

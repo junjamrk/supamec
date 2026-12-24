@@ -9,7 +9,7 @@
 <body>
   <header class="topbar">
     <div>
-      <h1>模拟 / 门控交易台</h1>
+      <h1>模拟交易台</h1>
       <div class="muted">默认走模拟盘账本；实盘下单每次强制确认且限额 $5,000/笔 · $10,000/日</div>
     </div>
     <span class="pill ochre" id="cash-badge">模拟现金 $100,000.00</span>
@@ -45,9 +45,9 @@
       </div>
       <div class="row" style="margin-top:14px">
         <button class="btn primary" type="submit" id="btn-paper">提交模拟盘订单</button>
-        <button class="btn danger" type="button" id="btn-live">提交实盘门控订单</button>
+        <button class="btn danger" type="button" id="btn-live">提交实盘订单（每次都问你）</button>
       </div>
-      <div class="status-box" id="order-status">准备就绪。所有订单经由 SupaMec OutboundGate 审批。</div>
+      <div class="status-box" id="order-status">准备就绪。每一单都会先问你。</div>
     </form>
 
     <div class="card">

@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { AppBuilds } from '../extensions/app-builds.ts'
 import { buildStarterAppFiles } from '../extensions/app-scaffold.ts'
-import { defaultInstall, until } from './default-install.ts'
+import { defaultInstall, installApp, until } from './default-install.ts'
 
 type Step = { op: string; path?: string; text?: string; kind?: string; ms?: number; name?: string; args?: unknown }
 
@@ -117,6 +117,27 @@ describe('the chief has a coding agent build an app', () => {
       return message.text.startsWith('「自选股」') && message
     }, 'the result in the chief conversation')
     assert.match(last.text, /没有做成.*没有安装任何东西/su, 'this agent changed nothing, and the owner is told so')
+  })
+
+  it('goes on changing the owner\'s own app after it came back from its exported package, but not somebody else\'s', async t => {
+    const core = await withAgent(t)
+    await build(core, '/api/apps/v2/create', { id: 'pomodoro', name: '番茄钟', prompt: request('番茄钟', [{ op: 'edit', path: 'ui/index.html', text: page('one') }]) })
+    const exported = (await core.post('/api/apps/v2/pomodoro/export', {})).body
+    const bundleBase64 = readFileSync(exported.outputPath).toString('base64')
+    const again = { bundleBase64, approvedDigest: exported.snapshotSha256 }
+    const inspected = (await core.post('/api/apps/registry/inspect', { bundleBase64 })).body
+    assert.equal(inspected.publisherWarning, null, 'the owner is not somebody else')
+    await core.post('/api/apps/v2/pomodoro/lifecycle', { action: 'uninstall', keepData: true })
+    for (const when of ['after uninstalling', 'over the installed one']) {
+      assert.equal((await core.post('/api/apps/registry/install', again)).status, 201, when)
+      const changed = await build(core, '/api/apps/v2/pomodoro/modify', { prompt: request('Green', [{ op: 'edit', path: 'ui/index.html', text: page(when) }]) })
+      assert.equal(changed.state, 'installed', changed.error)
+    }
+
+    await installApp(t, core, 'theirs', {})
+    const refused = await core.post('/api/apps/v2/theirs/modify', { prompt: 'Make it green' })
+    assert.equal(refused.status, 400)
+    assert.match(refused.body.error, /made by somebody else.*new version.*app of their own/u)
   })
 
   it('installs an app that asks for nothing, reloads a change, and stages a change that asks for more', async t => {

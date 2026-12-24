@@ -4,6 +4,7 @@ import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
 import { resolveMecPaths } from '../storage/paths.ts'
 import type { SkillLoaderPort } from '../tools/registry.ts'
 import { digest, entryAt, readSkillFile, skillDirectory, skillFiles } from './files.ts'
+import { inheritedSkills, skillText, type InheritedSkill } from './inherited.ts'
 import {
   defaultSkillRoots,
   isInsideDirectory,
@@ -158,6 +159,18 @@ export class SkillLoader implements SkillLoaderPort {
   /** L1 Discovery output: lightweight metadata list sorted by name. */
   listSkills(): SkillSummary[] {
     return [...this.index.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /** Skills the owner's agents have of their own. They are not offered to any assistant here: each agent loads its own. */
+  inheritedSkills(): InheritedSkill[] {
+    const active = new Set([...this.index.values()].map(skill => skill.path))
+    return inheritedSkills(this.options.home).filter(skill => !active.has(skill.path))
+  }
+
+  /** The text of a skill this loader lists, by its path. */
+  textAt(path: string): string | null {
+    const listed = [...this.index.values(), ...this.inheritedSkills()].some(skill => skill.path === path)
+    return listed ? skillText(path) : null
   }
 
   namesForWorkspace(names: readonly string[], cwd: string): string[] {

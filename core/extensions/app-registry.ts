@@ -20,6 +20,7 @@ const registryAppEntrySchema = z.object({
   tags: z.array(z.string().trim().min(1).max(40)).max(16).default([]),
   tabsCount: z.number().int().min(1).max(12).default(1),
   permissionsSummary: z.array(z.string()).max(64).default([]),
+  permissionsPlain: z.array(z.object({ zh: z.string().max(1024), en: z.string().max(1024) }).strict()).max(96).optional(),
   monetaryRisk: z.enum(['none', 'paper_simulation', 'live_ask_every_time']).default('none'),
   snapshotSha256: z.string().regex(/^[a-f0-9]{64}$/u),
   packageUrl: z.string().url().optional(),

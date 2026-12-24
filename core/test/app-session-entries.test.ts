@@ -20,6 +20,11 @@ test('an installed app is one entry in the owner list until it is uninstalled, a
   assert.deepEqual(await apps(), [], 'an app awaiting approval is not an entry')
 
   const listed = (await core.get('/api/apps/registry')).body.items.find((item: any) => item.entry.id === 'stock-desk')
+  // The owner decides on sentences, not on identifiers.
+  const plain: string[] = listed.entry.permissionsPlain.map((line: { zh: string }) => line.zh)
+  assert.ok(plain.some(line => /实盘下单.*会动用真钱.*每次先问你.*单笔最多 5,000 USD/u.test(line)), plain.join())
+  assert.ok(plain.some(line => /关掉之后也会每分钟运行一次/u.test(line)))
+  assert.doesNotMatch(plain.join(), /action:|alert:|paper_trade|stop_loss|auto_undo/u)
   const install = () => core.post('/api/apps/registry/install', {
     registryId: listed.registryId, entryId: 'stock-desk', approvedDigest: listed.entry.snapshotSha256,
   })
@@ -48,6 +53,8 @@ test('an installed app is one entry in the owner list until it is uninstalled, a
   await core.patch('/api/sessions/' + entry.id, { level: null })
   const asked = (await core.post('/api/apps/v2/stock-desk/actions/invoke', order)).body
   assert.equal(asked.outcome, 'pending_owner_approval')
+  assert.deepEqual(asked.asks, ['模拟盘下单', '股票：AAPL', '方向：买入', '股数：1', '限价：10', '合计：10 USD'])
+  assert.deepEqual((await core.get('/api/apps/v2/stock-desk')).body.permissionsPlain, listed.entry.permissionsPlain)
   assert.deepEqual((({ attention, attentionCount }) => ({ attention, attentionCount }))((await apps())[0]), { attention: 'needs', attentionCount: 1 })
   await core.post(`/api/apps/v2/stock-desk/actions/${asked.actionLogId}/decision`, { decision: 'reject' })
   assert.equal((await apps())[0].attention, 'quiet')

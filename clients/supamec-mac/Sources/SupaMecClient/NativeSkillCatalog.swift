@@ -33,7 +33,7 @@ struct NativeSkillPlace {
   let who: String
   let place: String
 
-  private static let home = #"^/(?:Users|home)/[^/]+(?=/)"#
+  fileprivate static let home = #"^/(?:Users|home)/[^/]+(?=/)"#
 
   @MainActor init(_ skill: ListSkillsResponse.Item, assistants: [ListSkillsResponse.Assistant], navigation: SessionNavigation) {
     let root = skill.path.split(separator: "/", omittingEmptySubsequences: false).dropLast(2).joined(separator: "/")
@@ -74,12 +74,12 @@ struct NativeSkillCatalog: View {
     let places = Dictionary(catalog.items.map { ($0.name, NativeSkillPlace($0, assistants: catalog.assistants, navigation: navigation)) },
                             uniquingKeysWith: { first, _ in first })
     let folders = Self.folders(catalog.items, places)
+      + Set(catalog.inherited.map { Self.short($0.path.components(separatedBy: "/").dropLast(2).joined(separator: "/")) }).sorted()
     let visible = catalog.items.filter { model.skillFilter == .all || NativeSkillSource($0.source) == model.skillFilter }
     NativeBrainCard {
       HStack(alignment: .firstTextBaseline, spacing: 12) {
         Text(sessionText("brain_skills_note")).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
         HStack(spacing: 12) {
-          Button(sessionText("brain_install")) {}.disabled(true).help(sessionText("brain_skill_readonly"))
           Button(sessionText("brain_folders")) { showFolders.toggle() }
             .disabled(folders.isEmpty).help(folders.isEmpty ? sessionText("brain_empty") : "")
         }
@@ -99,20 +99,30 @@ struct NativeSkillCatalog: View {
       ForEach(NativeSkillSource.allCases, id: \.self) { source in
         let selected = source == model.skillFilter
         NativeBrainChoice(title: source.label,
-                          count: source == .all ? nil : catalog.items.filter { NativeSkillSource($0.source) == source }.count,
+                          count: source == .all ? nil : count(source),
                           selected: selected) { model.skillFilter = source }
           .background(selected ? Color.clear : Color.secondary.opacity(0.08), in: Capsule())
           .accessibilityIdentifier("brain.source." + source.rawValue)
       }
     }
     .padding(.vertical, 3)
-    if visible.isEmpty {
+    let inherited = model.skillFilter == .all || model.skillFilter == .cli ? catalog.inherited : []
+    if visible.isEmpty && inherited.isEmpty {
       Text(sessionText("brain_empty")).foregroundStyle(.secondary)
     }
     ForEach(visible, id: \.name) { skill in
       NativeSkillCard(model: model, skill: skill, place: places[skill.name])
         .id(skill.revision)
     }
+    ForEach(inherited, id: \.path) { skill in NativeInheritedSkillCard(skill: skill, client: model.context.client) }
+  }
+
+  private func count(_ source: NativeSkillSource) -> Int {
+    catalog.items.filter { NativeSkillSource($0.source) == source }.count + (source == .cli ? catalog.inherited.count : 0)
+  }
+
+  private static func short(_ path: String) -> String {
+    path.replacingOccurrences(of: NativeSkillPlace.home, with: "~", options: .regularExpression)
   }
 
   /// The places skills were found, each once; a pack's skills live in the pack, not a scanned folder.
@@ -146,9 +156,6 @@ private struct NativeSkillCard: View {
       NativeBrainItem(badge: source?.label ?? skill.source.rawValue, tint: source?.tint ?? .secondary,
                       title: skill.name, mono: true, desc: skill.description,
                       meta: [usage, proof].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")) {
-        if skill.source == .cli {
-          Button(sessionText("brain_share")) {}.disabled(true).help(sessionText("brain_skill_readonly"))
-        }
         if learned && (publication?.canUndo == true || canLookUp) {
           Button(sessionText("brain_undo")) { confirm = true }
             .disabled(model.busy)
@@ -165,10 +172,52 @@ private struct NativeSkillCard: View {
           Text(skill.path).font(.system(.callout, design: .monospaced))
           if let summary = publication?.summary, !summary.isEmpty { Text(summary) }
           Text(sessionText("brain_skill_readonly")).foregroundStyle(.secondary)
+          NativeSkillText(path: skill.path, client: model.context.client)
         }
         .font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .accessibilityIdentifier("native.skills.item." + skill.name)
+  }
+}
+
+/// A skill in one of the agents' own folders. That agent loads it by itself, so there is nothing to change here.
+@MainActor
+private struct NativeInheritedSkillCard: View {
+  let skill: ListSkillsResponse.InheritedItem
+  let client: CoreClient
+  @State private var expanded = false
+
+  var body: some View {
+    NativeBrainCard {
+      NativeBrainItem(badge: NativeSkillSource.cli.label, title: skill.name, mono: true, desc: skill.description,
+                      meta: [skill.program, skill.plugin].compactMap { $0 }.joined(separator: " · ")) {
+        Button(sessionText("brain_view")) { expanded.toggle() }
+          .accessibilityAddTraits(expanded ? .isSelected : [])
+      }
+      if expanded {
+        VStack(alignment: .leading, spacing: 6) {
+          Text(skill.path).font(.system(.callout, design: .monospaced))
+          Text(sessionText("brain_skill_readonly")).foregroundStyle(.secondary)
+          NativeSkillText(path: skill.path, client: client)
+        }
+        .font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+}
+
+@MainActor
+private struct NativeSkillText: View {
+  let path: String
+  let client: CoreClient
+  @State private var text: String?
+
+  var body: some View {
+    Text(text ?? "…").font(.system(.callout, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
+      .task {
+        do { text = try await client.send(CoreAPI.readSkillText(path: path)).text }
+        catch { text = NativeBrainProblem.message(error) }
+      }
   }
 }

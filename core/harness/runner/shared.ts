@@ -97,7 +97,8 @@ export function emitLearningSignal(core: HarnessCoreState, rawSignal: Record<str
   }
 }
 
-export function readWorkMemFsFile(core: Pick<HarnessCoreState, 'memoryRouter' | 'workBrainDir'>, relPath: string): string | null {
+export function readWorkMemFsFile(core: Pick<HarnessCoreState, 'memoryRouter' | 'workBrainDir'>, owner: string, relPath: string): string | null {
+  if (core.memoryRouter?.isPaused?.(owner)) return null
   if (core.memoryRouter) return core.memoryRouter.dualBrain?.memfs?.readFile?.('work', relPath)?.trim() || null
   return core.workBrainDir ? readBrainFile(core.workBrainDir, join(core.workBrainDir, relPath))?.trim() || null : null
 }
@@ -120,10 +121,11 @@ export function sanitizeStylePlaybookBody(raw?: string | null): string {
 
 export function readEffectiveStylePlaybook(
   core: HarnessCoreState,
+  owner: string,
   opts: { allowPrivateBrain?: boolean } = {},
 ): string {
-  const workBody = sanitizeStylePlaybookBody(readWorkMemFsFile(core, 'system/style-playbook.md'))
-  if (!opts.allowPrivateBrain) return workBody
+  const workBody = sanitizeStylePlaybookBody(readWorkMemFsFile(core, owner, 'system/style-playbook.md'))
+  if (!opts.allowPrivateBrain || core.memoryRouter?.isPaused?.(owner)) return workBody
   const privBody = sanitizeStylePlaybookBody(core.memoryRouter?.dualBrain?.memfs?.readFile?.('private', 'system/style-playbook.md'))
   if (!privBody) return workBody
   if (!workBody) return privBody
@@ -243,13 +245,13 @@ export async function buildMemoryScopePrompt(
     }
   }
 
-  const workRules = readWorkMemFsFile(core, 'system/work-rules.md')
+  const workRules = readWorkMemFsFile(core, run.owner, 'system/work-rules.md')
   if (workRules) {
     sections.push(`<work_rules>\n${workRules.slice(0, 2_000)}\n</work_rules>`)
   }
 
   if (scope === 'owner') {
-    const activeCtx = readWorkMemFsFile(core, 'system/active-context.md')
+    const activeCtx = readWorkMemFsFile(core, run.owner, 'system/active-context.md')
     if (activeCtx) {
       sections.push(`<active_context>\n${activeCtx.slice(0, 2_000)}\n</active_context>`)
     }

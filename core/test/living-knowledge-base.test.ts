@@ -496,7 +496,7 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     assert.equal(committed.run?.status, 'committed')
     assert.equal(committed.run?.pagesUpdated, 2)
     assert.equal(committed.briefLine, '昨晚自动更新了 2 页，查看 diff / 一键撤销 (git revert)')
-    assert.equal(committed.morningNote, '昨晚更新 2 页 · [看 diff] [逐项保留/一键撤销]')
+    assert.equal(committed.morningNote, '昨晚更新 2 页。改动在「大脑 › 学习动态」，可以撤回')
     assert.equal(formatDreamBriefSummary(committed.run!), committed.briefLine)
     assert.equal(formatMorningNoteSummary(committed.run!), committed.morningNote)
     assert.equal(observedIsolation.allowExternalTools, false)

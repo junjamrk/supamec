@@ -132,15 +132,20 @@ function skills(ctx, brain, { action }) {
     }
     return item({
       ...details,
-      actions: (s.share ? action('brain_share', null, 'brain_skill_readonly') : '') +
-        (s.src === 'learned' ? rollbackSkill(ctx, action, s) : '') +
-        action('brain_view', () => openInfo(t('brain_skills'), item(details))),
+      actions: (s.src === 'learned' ? rollbackSkill(ctx, action, s) : '') +
+        action('brain_view', () => openSkill(ctx, s, item(details))),
     })
   }).join('')
   return `
-    <div class="mec-fold-card sx-note"><span>${t('brain_skills_note')}</span><span class="row-wrap">${action('brain_install', null, 'brain_skill_readonly')}${action('brain_folders', folders.length ? showFolders : null, 'brain_empty')}</span></div>
+    <div class="mec-fold-card sx-note"><span>${t('brain_skills_note')}</span><span class="row-wrap">${action('brain_folders', folders.length ? showFolders : null, 'brain_empty')}</span></div>
     <div class="sx-chips">${filters}</div>
     ${rows || empty()}`
+}
+
+async function openSkill({ esc, openInfo, apiGet }, skill, details) {
+  let body
+  try { body = (await apiGet('/core/skills/text?path=' + encodeURIComponent(skill.path))).text } catch (err) { body = err?.message || loadFailure('brain_skills') }
+  openInfo(t('brain_skills'), `${details}<p class="muted">${t('brain_skill_readonly')}</p><pre class="text-sm" style="white-space:pre-wrap">${esc(body)}</pre>`)
 }
 
 function inspector({ side, esc, text, assistantName }, { readers = [] }) {
@@ -372,7 +377,9 @@ export function normalizePersonSlugTail(rawInput) {
 export function buildPersonPageUrl(row) {
   const titleStr = Array.isArray(row?.title) ? row.title[0] : String(row?.title ?? '')
   const canonical = row?.slug ?? row?.pageSlug ?? (typeof row?.subjectId === 'string' ? row.subjectId : '')
-  const slugTail = normalizePersonSlugTail(canonical || titleStr) || 'unknown'
+  // Core named a page it listed. A name in Chinese is part of the address, so it is used as it is.
+  const slugTail = row?.slug?.startsWith('people/') ? row.slug.slice('people/'.length)
+    : normalizePersonSlugTail(canonical || titleStr) || 'unknown'
   return '/core/memory/pages/work/people/' + encodeURIComponent(slugTail)
 }
 
@@ -544,7 +551,7 @@ export function brainPage(ctx) {
     `<button data-sx-brain-tab="${id}" class="${selected === id ? 'active' : ''}">${t(key)}</button>`).join('')
   const name = text(brain.knowledge?.people?.[0]?.title)
   const bar = omnibar([
-    t('brain_remember_chip'), name ? t('brain_question_chip', { name }) : t('brain_question'), t('brain_import'),
+    t('brain_remember_chip'), ...(name ? [t('brain_question_chip', { name })] : []), t('brain_import'),
   ], t('brain_placeholder'))
   const buttons = controls(ctx)
   const paused = Boolean(ctx.ui.data?.me?.profile?.pauseMemory)
