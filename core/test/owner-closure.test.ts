@@ -38,3 +38,19 @@ it('sends a close that was read from a message back through the progress it came
   const [item] = (await api('/api/ledger')).done_today
   assert.equal(item.progress.event, item.resolution.ref)
 })
+
+it('shows on the canvas that an assistant is working on a card, without making the owner’s next change fail', async t => {
+  const { conversation, eventually, reading, api, store, harness, owner } = await agentConversation(t)
+  const event = conversation.say('peer', '最新版发布清单放哪儿了？')
+  await eventually(() => !!reading(event)?.deep_at, 'a draft')
+  const before = await api('/api/canvas')
+  const [card] = before.cards
+  assert.equal(card.work, undefined)
+  const { run } = harness.startRun({ owner, title: '画布派工', goal: 'x', originRef: 'canvas/1' })
+  const task = harness.store.createTask({ runId: run.runId, title: '找清单' } as never) as { taskId: string }
+  store.rawDb.prepare('UPDATE matters SET linked_harness_task_id=? WHERE matter_id=?').run(task.taskId, card.id)
+  const working = await api('/api/canvas')
+  assert.deepEqual([working.cards[0].work, working.version], ['running', before.version])
+  store.rawDb.prepare("UPDATE shared_tasks SET status='done' WHERE task_id=?").run(task.taskId)
+  assert.equal((await api('/api/canvas')).cards[0].work, 'finished')
+})

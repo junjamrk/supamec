@@ -19,6 +19,7 @@ struct NativeClueCanvasView: View {
   @State private var draggingCardId: String?
   @State private var dragDelta: CGSize = .zero
   @State private var pinchStart: CGFloat?
+  @State private var confirmingReset = false
   @State private var hoveredAssistantSpec: String?
   @State private var assistantFrames: [String: CGRect] = [:]
 
@@ -230,7 +231,13 @@ struct NativeClueCanvasView: View {
           .disabled(model.zoom >= NativeClueCanvasModel.zoomRange.upperBound)
           .help(sessionText("clue_zoom_in"))
           .accessibilityLabel(sessionText("clue_zoom_in"))
-        Button(sessionText("clue_reset_view")) { model.resetLayout() }
+        Button(sessionText("clue_reset_view")) {
+          if model.pins.isEmpty { model.resetLayout() } else { confirmingReset = true }
+        }
+        .confirmationDialog(sessionText("clue_reset_ask"), isPresented: $confirmingReset) {
+          Button(sessionText("clue_reset_zoom")) { model.zoom = 1 }
+          Button(sessionText("clue_reset_all"), role: .destructive) { model.resetLayout() }
+        }
       }
       .buttonStyle(.bordered)
       .controlSize(.mini)
@@ -693,6 +700,9 @@ struct NativeClueCanvasView: View {
     if card.state == .done || card.readiness == .done { return sessionText("rtui_done") }
     if hasConflict { return sessionText("clue_conflict_tag") }
     if card.readiness == .waiting { return sessionText("clue_waiting") }
+    if let work = card.work, work.undocumentedValue == nil {
+      return sessionText(work == .running ? "desk_stage_working" : "desk_stage_ready")
+    }
     if board.needsOwner.contains(card.id) { return sessionText("clue_filter_needs") }
     return sessionText("clue_ready")
   }

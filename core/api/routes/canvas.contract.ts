@@ -12,6 +12,7 @@ const card=z.object({
   scheduleChanges:z.array(z.object({from:z.string(),previous:z.string(),current:z.string()})),
   readiness:z.enum(['waiting','ready','paused','done']),waitingFor:z.array(z.string()),unverifiedWait:z.boolean(),
   evidence:z.array(z.object({kind:z.string(),ref:z.string()})),detached:z.boolean(),
+  work:z.enum(['running','finished']).optional().describe('What an assistant this was handed to is doing with it.'),
 })
 export const taskCanvasSchema=z.object({
   version:z.string(),verificationIncomplete:z.boolean(),cards:z.array(card),needsOwner:z.array(z.string()),

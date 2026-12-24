@@ -1144,6 +1144,10 @@ export type ConnectorSetupResult = {
     label: string
     secret: boolean
     placeholder?: string
+    options?: {
+      value: string
+      label: string
+    }[]
   }[]
   hint?: string
   artifact?: {
@@ -6335,6 +6339,8 @@ export type TaskCanvas = {
       ref: string
     }[]
     detached: boolean
+    /** What an assistant this was handed to is doing with it. */
+    work?: "running" | "finished"
   }[]
   needsOwner: string[]
   frames: {

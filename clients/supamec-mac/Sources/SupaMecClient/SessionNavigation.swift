@@ -126,6 +126,7 @@ public final class SessionNavigation: ObservableObject {
   @Published public private(set) var rows: [SessionRecord] = []
   @Published public private(set) var selection: SessionDestination?
   @Published public var brainTab: SessionBrainTab = .you
+  @Published var marketOnSources = false
   @Published public var settingsTab: SessionSettingsTab = .models
   @Published public var sheet: SessionSheet?
   @Published public var chiefFocus: ChiefSurfaceFocusTarget?
@@ -227,7 +228,11 @@ public final class SessionNavigation: ObservableObject {
     brainTab = tab
     if let row = rows.first(where: { $0.kind == .brain }) { open(row.id) }
   }
-  public func showMarket() { select(.market) }
+  /// `sources` opens the market on what can be connected instead of on everything.
+  public func showMarket(sources: Bool = false) {
+    marketOnSources = sources
+    select(.market)
+  }
   public func showSettings(_ tab: SessionSettingsTab = .models) {
     settingsTab = tab
     select(.settings)

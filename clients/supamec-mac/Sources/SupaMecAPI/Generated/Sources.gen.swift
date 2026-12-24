@@ -47,12 +47,26 @@ extension ConnectorSetupResult.InputRequired {
     public var label: String
     public var secret: Bool
     public var placeholder: String?
+    public var options: [Option]?
 
-    public init(name: String, label: String, secret: Bool, placeholder: String? = nil) {
+    public init(name: String, label: String, secret: Bool, placeholder: String? = nil, options: [Option]? = nil) {
       self.name = name
       self.label = label
       self.secret = secret
       self.placeholder = placeholder
+      self.options = options
+    }
+  }
+}
+
+extension ConnectorSetupResult.InputRequired.Field {
+  public struct Option: Codable, Hashable, Sendable {
+    public var value: String
+    public var label: String
+
+    public init(value: String, label: String) {
+      self.value = value
+      self.label = label
     }
   }
 }
