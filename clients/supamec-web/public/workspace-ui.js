@@ -16,6 +16,7 @@ import { settingsPage, settingsModal } from './settings-ui.js'
 import { readSources } from './source-ui.js'
 import { hasAppSurface, mountSessionSurface } from './session-surface.js'
 import { readStoreRegistry } from './app-store-ui.js'
+import { createChiefAppCards } from './chief-app-cards.js'
 import { builtinStructuredPage, isBuiltinStructuredSurface } from './builtin-surfaces.js'
 import { createProductionClueCanvas } from './clue-canvas.js'
 import { gatedHoldBannerHtml } from './clue-canvas-panels.js'
@@ -53,6 +54,7 @@ export function createWorkspace(host) {
     savingTrees: new Set(),
   }
   const text = value => esc(localized(value) ?? '')
+  const appCards = createChiefAppCards({ esc, apiGet, apiPost, changed: () => { if (ui.route === 'chief') renderAll() } })
   let app
   let lastChiefScope = null
   const detail = activeDetail(async row => {
@@ -516,6 +518,12 @@ export function createWorkspace(host) {
     const d = b.dataset
     if (d.readingSession) openDepth(ctx, d.readingSession, settingsModal)
     else if (d.openV2App) void run(() => openV2App(d.openV2App))
+    else if (d.appDecision) {
+      b.disabled = true
+      void run(async () => {
+        try { await appCards.decide(d.previewUrl, d.appDecision === 'approve') } finally { await refresh() }
+      })
+    }
     else if (d.sxSession) openSession(d.sxSession)
     else if ('sxRetry' in d) { detail.clear(); renderPage() }
     else if (d.sxPatch === 'muted' || d.sxPatch === 'pinned') {
@@ -566,6 +574,7 @@ export function createWorkspace(host) {
     clearChiefFocus: () => { chiefStream.focus = null; renderAll() },
     chiefLiveStreamHtml: (opts) => renderChiefLiveStreamHtml(chiefStream, esc, opts),
     hostFactsBadgesHtml: (msg) => renderHostFactsBadgesHtml(msg, esc),
+    chiefAppCards: appCards,
     askChiefStreaming: (question) => host.core?.stream
       ? streamChiefAsk(host.core, chiefStream, {
           question,

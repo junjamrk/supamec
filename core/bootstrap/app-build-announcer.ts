@@ -32,13 +32,10 @@ export function createAppBuildAnnouncer({ store, owner, nowMs, refs }: {
   readonly refs: MutableBootRefs
 }): (build: AppBuild, preview?: AppPreviewRef) => void {
   return (build, appPreview) => {
-    const answer = announcement(build)
-    const requestId = `app_build:${build.buildId}`
     store.harness.upsertDurableRequest({
-      owner, scope: 'chief_ask', requestId, status: 'completed', mainQuestion: '', nowMs: nowMs(),
-      responseJson: JSON.stringify({ answer, ...(appPreview && { appPreview }) }),
+      owner, scope: 'chief_ask', requestId: `app_build:${build.buildId}`, status: 'completed', mainQuestion: '', nowMs: nowMs(),
+      responseJson: JSON.stringify({ answer: announcement(build), ...(appPreview && { appPreview }) }),
     })
-    refs.api?.publishCustom('chief.proactive_turn', { owner, turnId: `${requestId}:assistant`, answer, ...(appPreview && { appPreview }) })
     refs.api?.inboxEvents.changed(owner)
   }
 }

@@ -101,6 +101,7 @@ public struct DeskChiefMessage: Identifiable, Equatable {
   public let isOfflineError: Bool
   public var verificationBadge: String?
   public var slowSourceLabel: String?
+  public var appPreview: SessionMessage.AppPreview?
 
   public init(
     id: String,
@@ -110,7 +111,8 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     ref: String?,
     isOfflineError: Bool = false,
     verificationBadge: String? = nil,
-    slowSourceLabel: String? = nil
+    slowSourceLabel: String? = nil,
+    appPreview: SessionMessage.AppPreview? = nil
   ) {
     self.id = id
     self.own = own
@@ -120,6 +122,7 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     self.isOfflineError = isOfflineError
     self.verificationBadge = verificationBadge
     self.slowSourceLabel = slowSourceLabel
+    self.appPreview = appPreview
   }
 }
 

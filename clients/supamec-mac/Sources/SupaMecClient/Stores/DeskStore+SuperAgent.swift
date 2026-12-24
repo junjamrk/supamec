@@ -31,19 +31,24 @@ extension DeskStore {
       let rows = detail.messages
       let ids = Set(rows.map(\.id))
       guard input.matches(context, session: detail.session), detail.session.specId == room.specId,
-            ids.count == rows.count, rows.count.isMultiple(of: 2) else { throw CoreError.identityChanged }
-      for i in stride(from: 0, to: rows.count, by: 2) {
-        let question = rows[i], answer = rows[i + 1]
-        guard question.stream == room.id, answer.stream == room.id,
-              question.isSelf, question.author == room.owner, !answer.isSelf,
-              answer.author == (room.specId ?? room.id),
-              question.id.hasSuffix(":user"), question.id != ":user",
-              answer.id == question.id.dropLast(5) + ":assistant" else { throw CoreError.identityChanged }
+            ids.count == rows.count else { throw CoreError.identityChanged }
+      // The chief also speaks on its own, for example when an app is built, so an answer may have no question.
+      var asked: Substring?
+      for row in rows {
+        guard row.stream == room.id, row.author == (row.isSelf ? room.owner : room.specId ?? room.id) else { throw CoreError.identityChanged }
+        if row.isSelf {
+          guard asked == nil, row.id.hasSuffix(":user"), row.id != ":user" else { throw CoreError.identityChanged }
+          asked = row.id.dropLast(5)
+        } else {
+          guard row.id.hasSuffix(":assistant"), asked == nil || row.id == asked! + ":assistant" else { throw CoreError.identityChanged }
+          asked = nil
+        }
       }
+      guard asked == nil else { throw CoreError.identityChanged }
       let history = rows.map {
         DeskChiefMessage(id: $0.id, own: $0.isSelf, at: Date(timeIntervalSince1970: Double($0.at) / 1000),
                          text: $0.text, ref: $0.reference, verificationBadge: $0.verificationBadge,
-                         slowSourceLabel: $0.slowSourceLabel)
+                         slowSourceLabel: $0.slowSourceLabel, appPreview: $0.appPreview)
       }
       if input.local.contains(where: { ids.contains($0.id) }) {
         input.local.removeAll { ids.contains($0.id) }

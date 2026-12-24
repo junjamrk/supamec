@@ -1548,6 +1548,7 @@ function renderChiefStage() {
   for (const n of ui.data.notifications) stream.push({ type: 'notif', at: n.deliveredAt, n })
   const messages = ui.data.workspace.chief.messages
   for (const r of messages ?? []) stream.push({ type: 'reply', at: r.at, r })
+  const showsAppCard = workspace.chiefAppCards.newestOnly(messages ?? [])
 
   const renderExpandedDecisionCard = (ep, rankLabel) => {
     const delegateTo = delegate(ep)
@@ -1656,6 +1657,7 @@ function renderChiefStage() {
                     ${s.r.reference ? `<div class="text-xs mono" style="color:var(--pc-agent);margin-top:4px;">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
                     ${workspace.hostFactsBadgesHtml?.(s.r) ?? [s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
                   </div>
+                  ${showsAppCard(s.r) ? workspace.chiefAppCards.html(s.r, ui.data.workspace.sessions) : ''}
                 </div>
               </div>`
           }).join('')}

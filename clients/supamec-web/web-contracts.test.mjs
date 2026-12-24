@@ -7,6 +7,7 @@ import { actionCardHtml, normalizeActionHistoryRow } from './public/session-surf
 import { buildPersonPageUrl, deleteSingleOwnerMemory, executeCascadingForget, normalizePersonSlugTail } from './public/brain-ui.js'
 import { outboundModePillHtml, readOutboundControlState, setLiveOutboundMode } from './public/outbound-mode-ui.js'
 import { resolveLiveOutboundFlag } from './public/workspace-ui.js'
+import { createChiefAppCards } from './public/chief-app-cards.js'
 import { createChiefStreamState, renderChiefLiveStreamHtml, resetChiefStreamOnScopeChange, streamChiefAsk } from './public/chief-stream.js'
 import { buildCanvasActionPayload } from './public/clue-canvas.js'
 import { buildLineAdjacency, topologicalOrder } from './public/clue-canvas-layout.js'
@@ -710,4 +711,40 @@ test('Round-3 P1/P2 regressions: V1 vs V2 detection, 4 MiB HTML, guest generatio
   }, dupTrees, () => '')
   assert(sidebarHtml.includes('data-sx-collapse="code"'))
   assert(sidebarHtml.includes('<span class="count-pill sx-sec-count">1</span>'), 'Code section attention badge must count coalesced worktree row once, not 2 (#135.7/#137.4)')
+})
+
+test('a finished app build shows its page and what it asks for under the chief message, and approval names the exact snapshot', async () => {
+  const digest = 'c'.repeat(64)
+  const appPreview = {
+    appId: 'stock-watch', name: 'Stock Watch', description: 'Quotes', tabs: [{ id: 'watch', title: 'Watchlist' }],
+    snapshotSha256: digest, previewUrl: '/api/apps/v2/stock-watch/preview?tab=watch',
+  }
+  const approval = {
+    kind: 'install', snapshotSha256: digest, grantId: 'g1', actions: [{ id: 'buy', title: 'Buy', monetary: { risk: 'money', currency: 'USD', maxAmountPerAction: 100 } }],
+    permissions: { egressDomains: ['quotes.example.com'], sourceIdsReadOnly: [], agent: { enabled: false }, notifications: false },
+  }
+  let current = { appId: 'stock-watch', previewHtml: '<h1>Watchlist</h1>', approval }
+  const posted = []
+  let changes = 0
+  const cards = createChiefAppCards({
+    esc, changed: () => { changes++ },
+    apiGet: async path => { assert.equal(path, '/core/apps/v2/stock-watch/preview?tab=watch'); return current },
+    apiPost: async (path, body) => { posted.push([path, body]) },
+  })
+  const message = { id: 'm2', appPreview }
+  const shows = cards.newestOnly([{ id: 'm1', appPreview }, message, { id: 'm3' }])
+  assert.deepEqual([shows({ id: 'm1', appPreview }), shows(message), shows({ id: 'm3' })], [false, true, false])
+
+  const settled = async () => { cards.html(message); await new Promise(done => setImmediate(done)); return cards.html(message) }
+  const pending = await settled()
+  assert.equal(changes, 1)
+  for (const part of ['/app-sandbox.html', 'quotes.example.com', 'max=100/act', digest, 'data-app-decision="approve"', 'data-app-decision="decline"']) assert(pending.includes(part), part)
+  await cards.decide(appPreview.previewUrl, true)
+  assert.deepEqual(posted, [['/core/apps/v2/stock-watch/lifecycle', { action: 'enable', approvedDigest: digest }]])
+  current = { ...current, approval: { ...approval, kind: 'update' } }
+  await settled()
+  await cards.decide(appPreview.previewUrl, false)
+  assert.deepEqual(posted[1], ['/core/apps/v2/stock-watch/permissions/decide', { grantId: 'g1', approve: false }])
+  current = { ...current, approval: null }
+  assert(!(await settled()).includes('data-app-decision'))
 })

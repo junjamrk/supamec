@@ -139,7 +139,7 @@ export function flattenPermissions(perm) {
   return list
 }
 
-function renderInspectDetailsHtml(esc, pkg) {
+export function renderInspectDetailsHtml(esc, pkg) {
   const flatRaw = flattenPermissions(pkg.rawPermissions ?? pkg.manifest?.permissions)
   const summaryFallback = Array.isArray(pkg.permissionsSummary) && pkg.permissionsSummary.length
     ? pkg.permissionsSummary.map(String)
