@@ -46,7 +46,9 @@ export class SourceStore {
 
   ensureBuiltinDeclaration(
     declaration: SourceDeclaration,
-    opts: { readonly trusted?: boolean; readonly localOnly?: boolean; readonly enabled?: boolean; readonly nowMs: number },
+    opts: { readonly trusted?: boolean; readonly localOnly?: boolean; readonly enabled?: boolean; readonly nowMs: number
+      /** Ticked in the connect form just now. Leaving it blank on a reconnect keeps the switch as it was. */
+      readonly choseLocalOnly?: boolean },
   ) {
     const hasTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='declared_sources'").get(),
@@ -73,6 +75,10 @@ export class SourceStore {
       opts.nowMs,
       opts.nowMs,
     )
+    if (opts.choseLocalOnly) {
+      this.db.prepare("UPDATE declared_sources SET local_only = 1, updated_at_ms = ? WHERE owner = ? AND source_id = ? AND origin = 'builtin'")
+        .run(opts.nowMs, this.owner, declaration.id)
+    }
     if (enabled) {
       this.db.prepare(`
         UPDATE declared_sources

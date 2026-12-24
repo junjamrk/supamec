@@ -685,10 +685,10 @@ export class MailReadConnector implements UserSessionConnector {
       title: m.subject,
       summary: `${m.from}: ${m.snippet}`,
       state: m.lifecycleStatus === 'resolved' ? 'closed' : m.lifecycleStatus === 'progressed' ? 'updated' : 'open',
-      audienceScope: this.localOnly ? 'local_private' : 'system:mail',
+      audienceScope: 'system:mail',
       authorId: change.author,
       explicitRefs: [`mail:thread:${m.threadId}`, `mail:msg:${m.id}`],
-      sensitivity: this.localOnly ? 'l4' : 'normal',
+      sensitivity: 'normal',
       attributes: {
         id: m.id,
         threadId: m.threadId,

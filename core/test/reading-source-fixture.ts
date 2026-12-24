@@ -20,6 +20,14 @@ export function readingSource(text: string, kind: 'dm' | 'group') {
     cursor: JSON.stringify([room, 1, msgRef]),
     content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] },
   }
+  const rows = [change]
+  /** The peer sends another message. The next poll picks it up. */
+  const deliver = (id: string, text: string, at: Date) => {
+    const ref = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
+    rows.push({ ...change, id: ref, occurredAt: at.toISOString(), cursor: JSON.stringify([room, rows.length + 1, ref]),
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] } })
+    return ref
+  }
   const conv: Conversation = { ref: room, kind, title: 'Test conversation', members: [me, peer] }
   const participants = new Map<Ref, Participant>([
     [me, { ref: me, displayName: 'Owner', kind: 'human' }],
@@ -36,8 +44,8 @@ export function readingSource(text: string, kind: 'dm' | 'group') {
     async probe() { return { live: 'none', history: 'range', actions: {} } },
     async status() { return { link: 'online' } },
     async *watch() {},
-    async backfill() { return { items: [change], gaps: [] } },
-    async historyHead() { return 1 },
+    async backfill() { return { items: [...rows], gaps: [] } },
+    async historyHead() { return rows.length },
     async verifyHistoryWindow() { return true },
     async confirmMessages(_owner, rows) { return new Set(rows.map(r => r.id)) },
     async write() { return { state: 'unsupported' } },
@@ -57,5 +65,5 @@ export function readingSource(text: string, kind: 'dm' | 'group') {
       async disconnect() {},
     },
   }
-  return { adapter, room, msgRef, me, peer }
+  return { adapter, room, msgRef, me, peer, deliver }
 }

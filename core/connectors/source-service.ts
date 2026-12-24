@@ -350,6 +350,7 @@ export class SourceService {
       store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
         trusted: adapter.trusted,
         localOnly: effectiveLocalOnly,
+        choseLocalOnly: !restore && effectiveLocalOnly,
         enabled: false,
         nowMs: clock.now().getTime(),
       })

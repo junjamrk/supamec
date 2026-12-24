@@ -269,6 +269,7 @@ export function wireProactivitySubsystems(params: {
     const initiativeLevel = Math.max(0, Math.min(4, Math.floor(resolvedDial))) as DeferredAgencyLevel
     if (initiativeLevel < 2) return
     const streamSens = config?.chief?.streamSensitivity?.(input.stream as Ref) ?? 'normal'
+    if (streamSens === 'l4') return
     const safeMaxSensitivity: 'normal' | 'unknown' = streamSens === 'unknown' ? 'unknown' : 'normal'
     void deferredAgency.process({
       owner: ownerForKnowledge,
@@ -604,7 +605,7 @@ export function wireProactivitySubsystems(params: {
     }
     const selfReply = row.isSelf && row.kind === 'message.created'
     const bridgeRes = mapped
-      ? await perceptionBridge.ingestInboundChange(projectSourceChange(mapped, ownerForKnowledge, row, connector?.archiveAccess === 'private'))
+      ? await perceptionBridge.ingestInboundChange(projectSourceChange(mapped, ownerForKnowledge, row, config?.chief?.streamSensitivity?.(row.stream) === 'l4'))
       : selfReply ? null : await perceptionBridge.ingestInboundChange({ source, member, row, at, sensitivity:scope?.sensitivity }, frame)
     if (
       mapped?.kind === 'artifact'

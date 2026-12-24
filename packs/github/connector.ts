@@ -284,9 +284,9 @@ export class GitHubReadConnector implements UserSessionConnector {
       authorId: change.author,
       explicitRefs: [...new Set([payload.url, key, messageRef(payload, 'opened'), ...payload.refs])],
       projectHint: payload.repo,
-      sensitivity: this.localOnly ? 'l4' : 'normal',
+      sensitivity: 'normal',
       attributes: {
-        forge: 'github', repo: payload.repo, number: payload.number, event: payload.event, localOnly: this.localOnly,
+        forge: 'github', repo: payload.repo, number: payload.number, event: payload.event,
         entityKey: unifiedGitHubEntityKey(payload.repo, payload.isPr ? 'pr' : 'issue', payload.number),
         ...this.ownerAction(payload.event, change.isSelf),
         ...(payload.headSha ? { headSha: payload.headSha } : {}),

@@ -15,7 +15,8 @@ import {
   type ChatLine,
   type ChatScope,
 } from '../derive/chat-intake.ts'
-import { ChatWorker, laneKey } from '../derive/chat-worker.ts'
+import { laneKey } from '../derive/chat-lanes.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
 import { formatRef, type Change } from '../domain.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'

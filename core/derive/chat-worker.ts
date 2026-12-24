@@ -15,6 +15,7 @@ import { matchesSourceMessage } from '../connectors/verified-message.ts'
 import type { SourceTriage } from '../connectors/source-adapter.ts'
 import { type Change,type Ref } from '../domain.ts'
 import { businessEpoch,type OwnerAction } from '../storage/snoozes.ts'
+import { ChatLanes } from './chat-lanes.ts'
 import { CrossRoomChats,sameProject,type ChatLane,type ChatAccess } from './chat-cross-room.ts'
 import { ChatReplies } from './chat-replies.ts'
 import { CorrectionError } from '../knowledge/correction.ts'
@@ -49,9 +50,6 @@ type Lane=ChatLane
 type Access=ChatAccess
 export const chatAgreement='chat-request-deadline'
 function watchId(l:Lane,version:string,item:string){return 'chat/'+digest([l.key,version,item,chatAgreement])}
-export function laneKey(scope:ChatScope){
-  return digest([scope.owner,scope.project,scope.connector,scope.sessionOwner,scope.stream,scope.aliases,scope.sensitivity])
-}
 function unique<T>(values:Iterable<T>){return [...new Set(values)]}
 export class ChatWorker {
   private following = false
@@ -73,9 +71,8 @@ export class ChatWorker {
   private store:Store
   private clock:Clock
   private readonly model?:ModelPort
-  private readonly scopeFor:ChatIntakeConfig['scopeFor']
   private readonly connectors:Record<string,UserSessionConnector>
-  private rooms=new Map<string,Lane>()
+  private readonly rooms:ChatLanes
   private connected:(l:Lane)=>boolean
   private versions=new Map<string,string>()
   private readonly readyGrants=new Set<string>()
@@ -85,7 +82,7 @@ export class ChatWorker {
   private readonly batching:ChatBatching
   private onBatchError?:(event:ChatBatchErrorEvent)=>void
   private readonly onRefused?:ChatIntakeConfig['onRefused']
-  // Sensitivity belongs to the lane and the model to this worker. More messages cannot change either.
+  // More messages cannot change a refusal. Another model or another privacy level can.
   // The durable queue survives a restart with a different model. The refusal does not.
   private readonly refused=new Set<string>()
   private replies:ChatReplies
@@ -105,8 +102,11 @@ export class ChatWorker {
     this.onBatchError=config.onBatchError
     this.onRefused=config.onRefused
     this.batching={idleMs:config.idleFlushMs ?? 4_000,size:Math.max(1,Math.min(config.maxBatchSize ?? 40,56))}
-    this.scopeFor=config.scopeFor
     this.connectors=connectors
+    this.rooms=new ChatLanes(config.scopeFor,connectors,l=>{
+      this.refused.delete(l.key)
+      this.work.wake(l.scope.owner,['privacy','permission'],l.scope.session??l.scope.stream)
+    })
     this.connected=l=>readable(connectors[l.scope.connector])
     this.cross=new CrossRoomChats(store,()=>this.lanes,{
       access:l=>this.access(l),base:async(l,a,id,at)=>(await this.views.projected(l,a,id,at)).get(id),
@@ -122,8 +122,7 @@ export class ChatWorker {
       sources: {
         lanes: () => this.lanes,
         scope: (l, version) => {
-          const scoped = this.scope(l.scope.connector, l.scope.sessionOwner, l.scope.stream)
-          return !this.stopped && this.versions.get(l.key) === version && scoped && laneKey(scoped) === l.key ? scoped : undefined
+          return !this.stopped && this.versions.get(l.key) === version ? this.rooms.live(l) : undefined
         },
         current: (l, version) => this.current(l, version),
         readingLane: (owner, scope, version) => this.readingLane(owner, scope, version),
@@ -151,32 +150,10 @@ export class ChatWorker {
     })
   }
   /** The chat-triage scope of a conversation, if an installed source manages its account. */
-  scope(connector:string,sessionOwner:Ref,stream:Ref) { return this.scopeFor(connector,sessionOwner,stream) }
-  /** Lanes of conversations whose account an installed source still manages. Uninstalling drops them. */
-  private get lanes():Lane[] {
-    return [...this.rooms.values()].filter(l=>{
-      const scope=this.scopeFor(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
-      return scope!==undefined && laneKey(scope)===l.key
-    })
-  }
-  /** The conversation's lane, made when its account's installed source first registers or delivers it. */
-  private lane(source:string,owner:Ref,stream:Ref):Lane|undefined {
-    const scope=this.scopeFor(source,owner,stream)
-    if(!scope)return
-    const room=JSON.stringify([source,owner,stream]),key=laneKey(scope),known=this.rooms.get(room)
-    if(known?.key===key){known.scope=scope;return known}
-    const connectors=this.connectors
-    // A source installed from the market mounts its connector after start-up, so a lane reads the live one.
-    const lane:Lane={key,scope,get client(){
-      const client=connectors[scope.connector]
-      if(!client)throw Error('Reading requires a mounted source')
-      return client
-    }}
-    this.rooms.set(room,lane)
-    return lane
-  }
+  scope(connector:string,sessionOwner:Ref,stream:Ref) { return this.rooms.scopeFor(connector,sessionOwner,stream) }
+  private get lanes():Lane[] { return this.rooms.all() }
   registered(source:string,owner:Ref,stream:Ref,version:string) {
-    const l=this.lane(source,owner,stream)
+    const l=this.rooms.open(source,owner,stream)
     if(!l)return
     const now=this.clock.now().getTime()
     const restored=this.versions.get(l.key)!==version
@@ -225,7 +202,7 @@ export class ChatWorker {
   }
   /** Why triage is refused for this source's conversations, while any of them is. */
   refusal(connector:string):SourceTriage['reason']|undefined {
-    return [...this.rooms.values()].some(l=>l.scope.connector===connector && this.refused.has(l.key) && this.connected(l))?'model_not_first_party':undefined
+    return this.rooms.known().some(l=>l.scope.connector===connector && this.refused.has(l.key) && this.connected(l))?'model_not_first_party':undefined
   }
   private refuse(l:Lane,lines:ChatLine[],sensitivity:ChatScope['sensitivity']) {
     const nowMs=this.clock.now().getTime()
@@ -244,7 +221,7 @@ export class ChatWorker {
     if(first)this.onRefused?.(l.scope.connector,'model_not_first_party')
   }
   withdrawn(source:string,owner:Ref,stream:Ref,version:string,target:Ref,event:Ref,live=false) {
-    const l=this.lane(source,owner,stream)
+    const l=this.rooms.open(source,owner,stream)
     if(!l)return
     this.work.exclude({scope:l.key,version},target,'withdrawn')
     const revision=replaceRevision(this.store,this.work,l,version,target,event)
@@ -367,7 +344,7 @@ export class ChatWorker {
   }
   ingest(source:string,owner:Ref,row:Change,received:number,version:string,live=true) {
     const at=Date.parse(row.occurredAt)
-    const l=this.lane(source,owner,row.stream)
+    const l=this.rooms.open(source,owner,row.stream)
     if(l){
       const entry=readingLine(l,row)
       if(!entry && l.client.projectPerception)return
@@ -414,8 +391,8 @@ export class ChatWorker {
   }
   private async verifiedRows(l:Lane,ids:Ref[],access:Access) {
     const client=l.client
-    const initial=this.scope(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
-    if(!initial || laneKey(initial)!==l.key)throw Error('Conversation authorization changed')
+    const initial=this.rooms.live(l)
+    if(!initial)throw Error('Conversation authorization changed')
     const muted=!!initial.muted
     const rows=unique(ids).flatMap(id=>{
       const row=readingEvidence(this.store,l,id)
@@ -424,9 +401,9 @@ export class ChatWorker {
     const recheck=async()=>{
       if(client!==this.connectors[l.scope.connector])throw Error('Conversation authorization changed')
       const current=await this.access(l)
-      const scope=this.scope(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
+      const scope=this.rooms.live(l)
       if(current?.version!==access.version || current.kind!==access.kind ||
-        !scope || laneKey(scope)!==l.key || muted!==!!scope.muted || client!==this.connectors[l.scope.connector])throw Error('Conversation authorization changed')
+        !scope || muted!==!!scope.muted || client!==this.connectors[l.scope.connector])throw Error('Conversation authorization changed')
     }
     const visible=await confirmReading(l,rows,recheck,target=>this.store.archive.current(target,l.scope))
     await recheck()
@@ -626,14 +603,14 @@ export class ChatWorker {
     return null
   }
   readingLane(owner:string,scope:string,version:string) {
-    for(const l of this.rooms.values()) {
+    for(const l of this.rooms.known()) {
       if(l.scope.owner===owner && l.key===scope && this.current(l,version))return l
     }
   }
 
   private current(l:Lane,version:string) {
-    const s=this.scope(l.scope.connector,l.scope.sessionOwner,l.scope.stream)
-    return !!s && !this.stopped && this.connected(l) && laneKey(s)===l.key &&
+    const s=this.rooms.live(l)
+    return !!s && !this.stopped && this.connected(l) &&
       this.versions.get(l.key)===version && !s.muted
   }
 
