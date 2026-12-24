@@ -555,6 +555,7 @@ export function createBatchReader(input: {
         return work.outdated(job)
       }
       work.wait(job, result.reason)
+      hooks.changed?.()
       if (result.reason === 'privacy') hooks.refuse(l, [...batch.values()], sensitivity)
       return
     }

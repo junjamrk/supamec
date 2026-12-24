@@ -520,6 +520,47 @@ extension SessionDetail.ResultValue.Note.Limit {
   }
 }
 
+extension SessionDetail {
+  public struct ReadingItem: Codable, Hashable, Sendable {
+    public var code: Code
+    public var count: Int
+    /// When the reading allowance renews, in epoch milliseconds.
+    public var until: Int?
+    public var text: String?
+
+    public init(code: Code, count: Int, until: Int? = nil, text: String? = nil) {
+      self.code = code
+      self.count = count
+      self.until = until
+      self.text = text
+    }
+  }
+}
+
+extension SessionDetail.ReadingItem {
+  public enum Code: CoreStringEnum {
+    case draftsPaused
+    case readingLimited
+    case paused
+    case localOnly
+    case noAgent
+    case failed
+    case notClosed
+    case undocumented(String)
+
+    public static let wireValues: [(Code, String)] = [
+      (.draftsPaused, "drafts_paused"),
+      (.readingLimited, "reading_limited"),
+      (.paused, "paused"),
+      (.localOnly, "local_only"),
+      (.noAgent, "no_agent"),
+      (.failed, "failed"),
+      (.notClosed, "not_closed"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
 public struct SessionDocumentsResponse: Codable, Hashable, Sendable {
   public var items: [Document]
 

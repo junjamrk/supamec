@@ -487,16 +487,19 @@ public struct SessionDetail: Codable, Hashable, Sendable {
   public var delivery: SessionDelivery?
   public var replyRevision: String?
   public var results: [ResultValue]
+  /// What reading could not do for the newest messages, and why.
+  public var reading: [ReadingItem]?
   public var session: SessionRecord
   public var messages: [SessionMessage]
   public var related: [String]
   public var cwd: String?
 
-  public init(person: Person? = nil, delivery: SessionDelivery? = nil, replyRevision: String? = nil, results: [ResultValue], session: SessionRecord, messages: [SessionMessage], related: [String], cwd: String? = nil) {
+  public init(person: Person? = nil, delivery: SessionDelivery? = nil, replyRevision: String? = nil, results: [ResultValue], reading: [ReadingItem]? = nil, session: SessionRecord, messages: [SessionMessage], related: [String], cwd: String? = nil) {
     self.person = person
     self.delivery = delivery
     self.replyRevision = replyRevision
     self.results = results
+    self.reading = reading
     self.session = session
     self.messages = messages
     self.related = related

@@ -9,6 +9,7 @@ import { applicationMessages } from '../../sessions/applications.ts'
 import { handleSessionActions } from './session-actions.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
+import { readingNotices } from '../../sessions/reading-notices.ts'
 import { dispatchSession, getSession, listSessions, patchSession } from './sessions.contract.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { hasHelperBinding } from '../../harness/helper-spec.ts'
@@ -106,6 +107,7 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
       session: record, related: directory.related(id),
       results: [...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
       messages,
+      ...('streams' in seed && { reading: readingNotices(deps.store, owner, id, nowMs) }),
       ...(context && {
         replyRevision: context.revision,
         delivery: context.card && deliveryView(context.card, deps.outboundGate),

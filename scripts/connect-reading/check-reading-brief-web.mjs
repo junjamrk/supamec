@@ -53,9 +53,9 @@ async function drive(ctx, data, [variant, lang, theme, width]) {
     const depth = report.locator(note('depth'))
     assert.equal(await depth.getAttribute('data-sx-session'), session)
     assert((await depth.innerText()).includes(en ? 'Pinned · Digest every' : '已固定 · 每'))
-    assert((await report.locator(note('limit')).innerText()).includes(en ? 'Deep reading paused' : '已暂停精读'))
+    assert((await report.locator(note('limit')).innerText()).includes(en ? 'Drafting paused' : '已暂停拟稿'))
     assert.equal(await report.getByText(summary, { exact: true }).count(), 1)
-    if (en) assert.doesNotMatch(await report.innerText(), /阅读变化|模型用量|已固定|已暂停精读/)
+    if (en) assert.doesNotMatch(await report.innerText(), /阅读变化|模型用量|已固定|已暂停拟稿/)
   }
   try {
     page.setDefaultTimeout(8500)

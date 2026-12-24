@@ -288,6 +288,7 @@ function workStream(ctx, s, assistant) {
   const calibrationHtml = renderShadowCalibrationBannerHtml(s, s.calibration, ctx.esc)
   if (holdHtml) parts.push(holdHtml)
   if (calibrationHtml) parts.push(calibrationHtml)
+  for (const line of s.readingNotices ?? []) parts.push(note(text(line)))
   if (s.undo) parts.push(undoCard(ctx, s.undo))
   if (!s.delivery && s.replyStatusKey) parts.push(note(t(s.replyStatusKey)))
   if (s.draft) parts.push(draftCard(ctx, s, assistant))

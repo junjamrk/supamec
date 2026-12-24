@@ -102,7 +102,7 @@ export function sessionRows(index, desk, runtime) {
   })
 }
 
-export function detailView({ session, messages, related, cwd, delivery, person, replyRevision }) {
+export function detailView({ session, messages, related, cwd, delivery, person, replyRevision, reading }) {
   const locale = isEn() ? 'en-US' : 'zh-CN'
   const clock = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
   const today = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -119,6 +119,9 @@ export function detailView({ session, messages, related, cwd, delivery, person, 
       draft: delivery.undo || delivery.channel === 'suggest' ? undefined : { text: delivery.text, title: t('conv_draft') },
       suggestion: delivery.channel === 'suggest' ? { title: t('conv_draft'), desc: delivery.text } : undefined,
     }),
+    // Core's own sentence names the message; the other reasons are worded here.
+    readingNotices: (reading ?? []).map(({ code, count, until, text }) => text
+      ?? t('conv_reading_' + code, { n: count, time: until ? (sameDay(until) ? today : clock).format(until) : '' })),
     cwd, replyRevision, canDeliver: session?.canDeliver === true, related: related.map(id => ({ id })),
     messages: messages.map(m => ({
       ...m, mine: m.isSelf, sender: m.isSelf ? t('conv_you') : m.name || m.author, time: (sameDay(m.at) ? today : clock).format(m.at),

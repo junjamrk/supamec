@@ -377,7 +377,7 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       decisionLog.append({ owner: OWNER, kind: 'undo', occurredAtMs: wakeMs - 500, sessionId: 'sess-down', sessionAutonomyLevel: 'auto_undo' })
       assert.equal(decisionLog.buildWeeklyReport(OWNER, wakeMs - 86_400_000, wakeMs).calibrations[0]?.recommendedLevel, 'ask')
       const defaults = readingPolicy.parse({})
-      assert.equal(Math.floor(defaults.estimatedCalls * defaults.subscriptionPercent / 100), 90)
+      assert.equal(Math.floor(defaults.estimatedCalls * defaults.subscriptionPercent / 100), 360)
       const ledger = new UsageLedger({ db, owner: OWNER, now: () => wakeMs })
       ledger.limits.update({ dailyEvents: 1 })
       assert.ok('reserved' in ledger.limits.admit({ sourceKind: 'local', provider: 'ollama', model: 'qwen', bound: 1, context: { origin: 'reading', purpose: 'conversation', lane: 'live', stage: 'judge', session: 's1', source: 'feishu' } }))

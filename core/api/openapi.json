@@ -21612,7 +21612,7 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100000,
-                "default": 300
+                "default": 1200
               },
               "windowMinutes": {
                 "type": "integer",
@@ -39568,6 +39568,44 @@
               "additionalProperties": false
             }
           },
+          "reading": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "drafts_paused",
+                    "reading_limited",
+                    "paused",
+                    "local_only",
+                    "no_agent",
+                    "failed",
+                    "not_closed"
+                  ]
+                },
+                "count": {
+                  "type": "integer",
+                  "exclusiveMinimum": true,
+                  "minimum": 0
+                },
+                "until": {
+                  "type": "integer",
+                  "description": "When the reading allowance renews, in epoch milliseconds."
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "code",
+                "count"
+              ],
+              "additionalProperties": false
+            },
+            "description": "What reading could not do for the newest messages, and why."
+          },
           "session": {
             "$ref": "#/components/schemas/SessionRecord"
           },
@@ -43708,7 +43746,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100000,
-            "default": 300
+            "default": 1200
           },
           "windowMinutes": {
             "type": "integer",

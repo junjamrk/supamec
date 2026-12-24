@@ -1,3 +1,4 @@
+import { readingNotice } from './reading-notices.ts'
 import { MAX_PULSE_GAP_MS } from '../outbound/undo.ts'
 import { outboundStates } from '../domain.ts'
 import { automationResult } from '../proactivity/automation-results.ts'
@@ -92,6 +93,7 @@ export const sessionDetailSchema = z.object({
   delivery: sessionDeliverySchema.optional(),
   replyRevision: z.string().optional(),
   results: z.array(automationResult),
+  reading: z.array(readingNotice).optional().describe('What reading could not do for the newest messages, and why.'),
   session: sessionRecordSchema, messages: z.array(messageSchema), related: z.array(sessionIdSchema),
   cwd: z.string().optional(),
 })

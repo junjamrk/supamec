@@ -7,7 +7,8 @@ export const readingPolicy = z.object({
   paused: z.boolean().default(false),
   dailyTokens: amount.default(500_000),
   historyTokens: amount.default(100_000),
-  // B6: Event-based quota accounting & realistic subscription defaults (90 live + 30 history events / 5h).
+  // Subscriptions count calls, not tokens, because the programs do not report a share. One message with a draft takes
+  // two or three small calls, so the live share (360 in five hours) covers drafts for about 90 messages.
   dailyEvents: amount.default(500),
   historyEventBudget: amount.default(200),
   maxInitialHistoryDays: z.number().int().min(1).max(90).default(14),
@@ -15,7 +16,7 @@ export const readingPolicy = z.object({
   subscriptionPercent: percent.default(30),
   subscriptionHistoryPercent: percent.default(10),
   reservePercent: percent.default(25),
-  estimatedCalls: z.number().int().min(1).max(100_000).default(300),
+  estimatedCalls: z.number().int().min(1).max(100_000).default(1_200),
   windowMinutes: z.number().int().min(1).max(43_200).default(300),
   slowFactor: z.number().int().min(2).max(24).default(4),
 }).strict()

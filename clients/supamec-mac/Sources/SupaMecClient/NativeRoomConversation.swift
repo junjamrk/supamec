@@ -177,6 +177,7 @@ struct NativeRoomConversation: View {
       room.load()
     }
     ForEach(detail.messages, id: \.id) { bubble($0) }
+    ForEach(readingNotices, id: \.self) { note($0) }
     let card = detail.delivery
     if let card, card.state == .draft, let undo = card.undo {
       NativeRoomUndoCard(room: room, card: card, undo: undo)
@@ -190,6 +191,17 @@ struct NativeRoomConversation: View {
     ForEach(waitingItems) { waitingRow($0) }
     if let card, card.state == .draft, card.channel == .suggest, card.undo == nil, room.draft == nil {
       suggestion(card)
+    }
+  }
+
+  /// Why the newest messages have no draft, or a matter stayed open. Core's own sentence names the message.
+  private var readingNotices: [String] {
+    (detail.reading ?? []).compactMap { notice in
+      if let text = notice.text { return text }
+      guard notice.code.undocumentedValue == nil else { return nil }
+      return sessionText("conv_reading_" + notice.code.rawValue, [
+        "n": String(notice.count), "time": notice.until.map { NativeReadingText.time(Double($0)) } ?? "",
+      ])
     }
   }
 

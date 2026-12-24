@@ -5785,6 +5785,14 @@ export type SessionDetail = {
       lane: "live" | "history" | null
     }
   }[]
+  /** What reading could not do for the newest messages, and why. */
+  reading?: {
+    code: "drafts_paused" | "reading_limited" | "paused" | "local_only" | "no_agent" | "failed" | "not_closed"
+    count: number
+    /** When the reading allowance renews, in epoch milliseconds. */
+    until?: number
+    text?: string
+  }[]
   session: SessionRecord
   messages: SessionMessage[]
   related: string[]
