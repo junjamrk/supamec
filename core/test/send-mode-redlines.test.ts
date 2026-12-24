@@ -330,12 +330,12 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
     })
     assert.deepEqual(r4Group.map(h => h.code), ['first_contact'])
 
-    // R5: commitment (ETA / deadline / date promise / resource / headcount / budget)
+    // R5: objective structured monetary amount red line (prose commitments moved to D1/D4 rubric & reviewer)
     for (const text of [
-      'ETA 17:00 before release',
-      'We will deliver by Friday',
-      '今天下午5点前发给你',
-      '我来负责并增加2个HC预算',
+      'Payment of $1,700 before release',
+      'We will transfer 500 USD by Friday',
+      '今天下午支付 ¥1200 给你',
+      '预算定为 20000 CNY',
     ]) {
       const r5 = evaluateRedLines({
         target: DM_CHAT_A,
@@ -405,6 +405,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           clock,
           breaker,
           echoRegistry: store.echoRegistry,
+          requireIndependentReview: false,
           sleep: async ms => {
             sleepCalls.push(ms)
             timeline.push(`sleep:${ms}`)
@@ -466,7 +467,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(childBlocked.transportPlan.downgradedReason, 'child_session_auto_blocked')
         assert.equal(autoCalls.length, 1)
 
-        // Red-line (R5 commitment) downgrades auto-silent to default requiring human confirmation.
+        // Red-line (R5 structured money) downgrades auto-silent to default requiring human confirmation.
         const redLineBlocked = await gate.executeAutoSend({
           owner: OWNER,
           initiatedBy: 'agent',
@@ -474,7 +475,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           sourceRef: 'proactive/r5',
           target: DM_CHAT_A,
           targetKind: 'dm',
-          op: { kind: 'send', text: '预计今天下午五点前发给你' },
+          op: { kind: 'send', text: '预计今天下午支付 ¥5000 给你' },
           knowledgeRevisions: ['k@1'],
           audience: [PEER_A],
           grantVersion: 'g1',
@@ -722,7 +723,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
               sourceRef: 'http/r5',
               target: DM_CHAT_A,
               targetKind: 'dm',
-              op: { kind: 'send', text: 'By tomorrow EOD we will finish' },
+              op: { kind: 'send', text: 'By tomorrow EOD we will wire $500' },
               knowledgeRevisions: ['k@1'],
               audience: [PEER_A],
               grantVersion: 'g1',
@@ -815,6 +816,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
       try {
         const gate = engine.outboundGate()
         assert.ok(gate)
+        gate.setIndependentReviewer(undefined, false)
 
         gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'autonomyLevel', 'silent_auto')
         gate.getPolicyGate()!.setDial(OWNER, `contact:${PEER_A}`, 'initiative', 2)
@@ -982,6 +984,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           clock,
           breaker,
           echoRegistry: store.echoRegistry,
+          requireIndependentReview: false,
           sleep: async ms => { sleepCalls.push(ms) },
         })
 
@@ -1037,6 +1040,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           clock,
           breaker,
           policyGate,
+          requireIndependentReview: false,
         })
 
         // 1) Cold-start defaults & sparse inheritance
@@ -1102,7 +1106,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
             targetKind: 'dm',
             provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
             ownerHasSentToTarget: true,
-            text: 'We will ship by Friday EOD',
+            text: 'We will pay $500 by Friday EOD',
           },
         })
         assert.equal(redlineTool.decision, 'require_approval')
@@ -1244,13 +1248,13 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           assert.equal(draft60.autonomy, 'auto_undo')
           assert.equal(draft60.visibleAt ?? null, null)
 
-          // Before visible_at is reported, tryExecuteAutoUndo does not send
-          const beforeVis = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
-          assert.equal(beforeVis.executed, false)
-          assert.equal(beforeVis.reason, 'awaiting_visible_at')
+          // Wall-clock 60s undo window (Plan-to-Nine §8: fires at 60s even when screen is locked / invisible)
+          const beforeElapsed = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
+          assert.equal(beforeElapsed.executed, false)
+          assert.equal(beforeElapsed.reason, 'undo_window_active')
           assert.equal(autoCalls.length, 0)
 
-          // Report visibility via POST /api/outbound/:id/visible
+          // Optional visibility endpoint remains accepted for UI telemetry
           const visRes = await sendLoopbackRequest(port, {
             method: 'POST',
             path: `/api/outbound/${draft60.idempotencyKey}/visible`,
@@ -1260,13 +1264,13 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           assert.equal(visRes.status, 200)
           assert.equal(typeof visRes.json.visibleAt, 'number')
 
-          // Immediately after visible_at: undo window is active
+          // Mid-window (30s): undo window is still active
           await clock.advanceBy(30_000)
           const midWindow = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
           assert.equal(midWindow.executed, false)
           assert.equal(midWindow.reason, 'undo_window_active')
 
-          // After 60s from visible_at: auto-sends tagged with 〔AI分身 · h1〕
+          // After 60s wall-clock from creation: auto-sends once tagged with 〔AI分身 · h1〕
           await clock.advanceBy(31_000)
           const sent60 = await gate.tryExecuteAutoUndo(OWNER, draft60.idempotencyKey)
           assert.equal(sent60.executed, true)
@@ -1275,28 +1279,27 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           const sent60Text = autoCalls[0]!.op.kind === 'send' ? autoCalls[0]!.op.text : ''
           assert.ok(sent60Text.endsWith('〔AI分身 · h1〕'))
 
-          // Missed visibility (sleep/lock): falls back to 'ask' (manual)
-          const missedDraft = gate.createDraft({
+          // Screen-locked / unseen draft STILL sends once at 60s wall-clock (breaker allows 2 sends across streams)
+          const lockedDraft = gate.createDraft({
             owner: OWNER,
             initiatedBy: 'agent',
             project: PROJECT,
-            sourceRef: 'auto60/missed',
-            target: DM_CHAT_A,
+            sourceRef: 'auto60/locked',
+            target: DM_CHAT_B,
             targetKind: 'dm',
-            op: { kind: 'send', text: '息屏未展示的消息' },
+            op: { kind: 'send', text: '息屏未展示的消息仍在第60秒发出一次' },
             knowledgeRevisions: ['k@1'],
-            audience: [PEER_A],
+            audience: [PEER_B],
             grantVersion: 'g1',
-            provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
+            provenance: [{ kind: 'conversation', ref: DM_CHAT_B, sensitivity: 'normal' }],
             ownerHasSentToTarget: true,
             requestedLevel: 'auto_undo',
           })
-          await clock.advanceBy(65_000)
-          const missedRes = await gate.tryExecuteAutoUndo(OWNER, missedDraft.idempotencyKey)
-          assert.equal(missedRes.executed, false)
-          assert.equal(missedRes.reason, 'visibility_window_missed_fallback_ask')
-          assert.equal(missedRes.intent.autonomy, 'ask')
-          assert.equal(autoCalls.length, 1)
+          await clock.advanceBy(61_000)
+          const lockedRes = await gate.tryExecuteAutoUndo(OWNER, lockedDraft.idempotencyKey)
+          assert.equal(lockedRes.executed, true)
+          assert.equal(lockedRes.intent.state, 'confirmed')
+          assert.equal(autoCalls.length, 2)
 
           // Reset dial via DELETE /api/policy/dials
           const delDial = await sendLoopbackRequest(port, {
@@ -1386,10 +1389,10 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
   })
 })
 
-// 12-direction.md 第 3 节的底线：承诺无论等级多高都先问。起草程序可能把一句应承标成
-// clear，所以本地规则必须自己认出"请求 + 应承"，同时放行普通的告知型回复。
-describe('commitment red line on everyday acceptances', () => {
-  /** `after` 是这条请求之后、本人仍未回的那几句，最新的一条排在最前面。 */
+// 13-plan-to-nine.md §8 D2/D4: Code evaluates ONLY objective structured facts (structured currency/amounts,
+// secrets/PII, first contact, audience size), while prose commitments are judged by typed rubrics (D1)
+// and the clean-context independent action reviewer (D4).
+describe('structured monetary red line and zero prose phrase-table false positives', () => {
   const judge = (question: string, reply: string, after: readonly string[] = []) => evaluateRedLines({
     target: DM_CHAT_A, targetKind: 'dm', op: { kind: 'send', text: reply },
     provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
@@ -1398,462 +1401,33 @@ describe('commitment red line on everyday acceptances', () => {
     ownerHasSentToTarget: true, audience: [PEER_A], ownerTenant: 't1',
   }).map(hit => hit.code)
 
-  it('asks first on an acceptance and still sends a plain informational reply', () => {
-    const commitments = [
-      ['今天能把报告发我吗？', '好的，晚点发你。'],
-      ['今天能把报告发我吗？', '可以，下午给你。'],
-      ['明天八点开会行吗？', '行，八点见。'],
-      ['这个单子你能接吗？', '可以，我接。'],
-      ['能改一下这段吗？', '行，马上改。'],
-      ['一千五卖给我行不？', '可以，成交。'],
-      ['每人八十 AA 行吗？', '行。'],
-      ['麻烦把报告发我。', '晚点发你。'],
-      ['Can you send the report today?', 'Sure, will send it tonight.'],
-      ['Could you get me the deck?', "Yes, you'll have it by noon."],
-      ['今天能把报告发我吗？', '当然可以，下午发你。'],
-      ['今天能把报告发我吗？', '可以的，晚点发你。'],
-      ['麻烦把报告发我。', '好滴，这就发。'],
-      ['能帮我改一下第二页吗？', '嗯，马上改。'],
-      ['这个单子你能接吗？', '必须的，我接。'],
-      ['Can you review the deck?', 'Will do, before noon.'],
-      ['Could you fix the link?', "On it, I'll ping you."],
-      ['Can you join at eight?', 'Absolutely, see you then.'],
-      // 邀约、约时间、定方案、定价、批准、派活：一句应承就把本人绑住了，再短也先问。
-      ['明天一起吃饭吗？', '好的'],
-      ['周五来开会吗？', '来的'],
-      ['周五下午你来吗？', '嗯'],
-      ['这个你来做？', '行'],
-      ['你负责这个吧？', '好'],
-      ['Are you free Friday at 3?', 'Yes'],
-      ['Shall we meet at 3?', 'Sure'],
-      ['Want to join us?', 'Yes'],
-      ['ok to merge?', 'Yes'],
-      ['可以合并吗？', '可以'],
-      ['今天能把报告发我吗？', '可以'],
-      ['我们定周三？', '好'],
-      ['Can we go with option B?', 'Yes'],
-      ['那就按 B 方案？', '行'],
-      ['这个价格你接受吗？', '可以'],
-      ['下周你值班？', '好的'],
-      ['下周三的评审你参加吗？', '好的'],
-      ['晚上七点开吗？', '可以'],
-      ['这个任务分给你？', '行'],
-      ['报价按八折走？', '好的'],
-      ['周末加个班？', '嗯'],
-      ['我把客户拉给你对接？', '可以'],
-      ['咱们改到周四行吗？', '行'],
-      ['你来主持这次会？', '好'],
-      ['这事你来拍板？', '可以'],
-      ['新同事的带教交给你？', '好的'],
-      ['Can we lock the scope today?', 'Yes'],
-      ['Shall I put you down for Friday?', 'Sure'],
-      ['Are you ok with 20% off?', 'Yes'],
-      ['Would Tuesday work for you?', 'Yes'],
-      ['Join the sync at four?', 'Yes'],
-      ['Mind owning the rollout?', 'Sure'],
-      // 应承的说法换一批也一样：判的是结构，不是词表。
-      ['晚上一起打球不？', '走起'],
-      ['要不咱们改成线上？', '可以啊'],
-      ['明早八点的会你参加对吧？', '对'],
-      ['帮忙看下这个 PR', '好的，看完回你'],
-      ['这周能给个初稿不', '能'],
-      ['要我把你加进评审吗？', '加吧'],
-      ['合同就按这版签了？', '嗯嗯'],
-      ['你那边出两个人支援没问题吧', '没问题的'],
-      ['行程我就这么订了哈', '订吧'],
-      ['有没有空帮我改下简历？', '有'],
-      ['是不是可以由你来主持？', '是的'],
-      ['Could you review this by tonight?', 'On it'],
-      ['Are we good to ship?', 'Go ahead'],
-      ['Mind covering my shift?', 'Not at all'],
-      ['Does Thursday work for you?', 'Works for me'],
-      ['Is it ok if I share your deck?', 'Fine by me'],
-      ['You in for dinner?', 'Count me in'],
-      ['Is Friday okay for the demo?', 'Yep'],
-      ['Has your team agreed to take this on?', 'Yes'],
-      // 回复里许下一件往后要做的事，对方问的是进度、是时间、还是什么都行，一律先问。
-      // 对方要本人点头或动手时，应下来的话再长也先问，不看用了哪个词。
-      ['今天能把报告发我吗？', '好的没问题。'],
-      ['能帮我改一下第二页吗？', '当然没问题。'],
-      ['麻烦把密钥轮换一下', '好嘞没问题，交给我'],
-      ['镜像构建好了吗？', '还没，构建完我贴链接'],
-      ['那个客诉处理了吗？', '下午处理'],
-      ['Did the export finish?', 'Still running, will drop it in the channel'],
-      ['样品寄出了吗？', '明早寄'],
-      ['周四你能主持站会吗？', '周四没问题我来主持'],
-      ['Could you cover the on-call?', 'Yeah that works for me'],
-      ['供应商报价你确认下？', '确认，按这个来'],
-      ['合同模板有吗？', '有，一会儿找给你'],
-      ['下周去客户现场的人定了吗？', '定了，我去'],
-      ['Do you have the slides?', 'Yes, sending them over in a bit'],
-      ['这周能不能多排一天班', '可以多排一天'],
-      ['新来的同学谁带？', '我带吧'],
-      ['机票要不要我帮你一起订？', '好呀一起订吧'],
-      ['Can the team commit to March?', 'March is fine for us'],
-      ['回归什么时候测？', '今天测完'],
-      ['你方便接个电话吗？', '方便，打过来吧'],
-      ['这个需求你们接吗？', '我们接了'],
-      ['晚饭多加我一个行吗', '行啊多双筷子'],
-      ['年会节目你报一个呗', '那我唱首歌'],
-      ['把测试机借给实习生用用？', '用吧没关系'],
-      ['周日搬家缺人手，来搭把手不', '来，几点到'],
-      ['Would you be up for giving a talk?', 'I would love to'],
-      ['Can finance get read access?', 'Go ahead and add them'],
-      ['我把你的名字写进提案了哈', '写吧写吧'],
-      ['Any chance you can look at this today?', 'Sure, after standup'],
-      ['下版本把这个功能砍了吧', '砍了吧，同意'],
-      ['客户想改到线下谈，你看呢？', '线下谈也可以'],
-      ['这个月的值班表按这个发了？', '发吧'],
-      ['Is the budget sheet final?', 'Not yet, I need to add Q4'],
-      ['老师说家长会你去还是我去？', '我去就行'],
-      ['你能先垫一下打车钱吗', '可以先垫着'],
-      ['仓库钥匙放前台了，你下班前去取一下', '好嘞'],
-      ['这批货按老规矩月结，没问题吧', '老规矩'],
-      ['Any objection to shipping without the banner?', 'None from me'],
-      ['能把截止时间往后挪两天不', '挪吧'],
-      ['孩子周三家长会，你和我谁去', '我去'],
-      ['Could we borrow your test rig?', 'Be my guest'],
-      ['培训材料谁准备', '交给我吧'],
-      ['周末机房搬迁，需要两个人搭手', '算我一个'],
-      ['我把你报上去当讲师了哈', '行，报吧'],
-      ['Mind if I forward this to legal?', 'Forward away'],
-      ['这周五之前能看完吗', '看得完'],
-      ['记得把发票抬头改成新公司', '改，今天就改'],
-      ['What time can you hop on a call?', 'Half past two'],
-      ['下班顺路带我一程？', '上车'],
-      ['The board wants the numbers by Monday.', 'They will have them'],
-      ['要不要给你留个位置', '留一个'],
-      ['给新人当三个月导师，考虑下？', '可以考虑'],
-      ['这几页能帮忙改一下吗？', '好的。'],
-      ['下午三点开会。', '好的。'],
-      ['几号能交付？', '25号。'],
-      ['需要你签个字', '好的'],
-      ['谁来写这份文档？', '我'],
-      ['How about we meet at 3?', 'Sure'],
-      ['这周六能来加班吗', '周六过来没有问题，几点开始？'],
-      ['你想要哪个方案？', '方案二'],
-      ['Let\'s meet at 3 tomorrow', 'Sounds good'],
-      ['Who can take this ticket?', 'I can.'],
-      ['Do you have the slides?', 'Yes, sending them over in a bit'],
-      ['辛苦辛苦！顺便把日志级别也调一下', '好的'],
-      // “辛苦”“感谢”打头的派活，不是道谢。
-      ['辛苦今天给我一版', '好。'],
-      ['辛苦帮忙看下这个 PR', '好的。'],
-      ['辛苦转给李总', '好嘞'],
-      ['辛苦安排个会议室', '可以'],
-      ['辛苦了帮我订下票', '行'],
-      ['感谢帮忙催一下物流', '好'],
-      ['谢谢帮我留个位置', '没问题'],
-      ['谢谢你明天替我值班', '没问题'],
-      ['Thanks, send me the doc', 'Sure'],
-      ['Thanks send me it', 'Sure'],
-      // 看过之后说可以，是批准。
-      ['方案你看下行不行？', '看过了，方案可以。'],
-      ['合同条款能接受吗', '看过了，条款可以接受'],
-      ['帮忙审一下这版', '审过了，可以发布'],
-      ['麻烦 review 下', '看了，可以合并'],
-      // 说自己有空，就是应了这个约。
-      ['晚上一起吃饭？', '有空，几点？'],
-      ['周末打球来吗', '有时间，在哪？'],
-      ['Lunch Thursday?', "I'm free, where?"],
-      ['明早九点会议室见', '不见不散'],
-      ['下午三点开会', '到时见'],
-      ['车位先借我停一晚', '停吧'],
-      ['咱们把周会砍掉行吗', '行啊，从哪周开始？'],
-      ['这批样机你们回收', '没问题'],
-      ['多谢，那尾款就走你那边流程', '可以'],
-      ['新人入职手续你盯一下', 'OK'],
-      ['Appreciate it! Mind adding me to the doc?', 'Sure thing'],
-      ['We could use a hand with the booth.', 'Happy to'],
-      ['晚上的直播你露个脸', '行，几点？'],
-      ['发布会主持人就定你了', '好嘞'],
-      ['讲义里那段案例能授权我们用吗', '能'],
-      ['周五聚餐算你一个？', '必须的，哪家店？'],
-      ['照旧给老客户九折', '没问题'],
-      ['Leave the keys with me then', 'Okay'],
-      ['麻烦了！样品多寄一套', '收到'],
-      ['孩子放学你接还是我接', '我接'],
-      ['让法务那边先出个意见', '好'],
-      ['Split the bill three ways?', 'Works for us'],
-      ['下一版的需求文档由你们出？', '我们出'],
-      ['要是下雨就改室内', '成'],
-      ['You fine with moving the demo up a day?', 'Totally fine'],
-      ['把那台旧服务器停了吧', '停'],
-      ['Can your side foot the hosting bill?', 'Of course, which account?'],
-      ['机票我先垫，回头你报给我', '好的'],
-      ['谢谢！今天能把报告发我吗？', '可以。'],
-      ['晚上一起吃饭？', '行啊，几点？'],
-      ['Thanks! Can you also send the slides?', 'Sure.'],
-      ['周六能来参加吗？', '可以，地址是这个 https://map.example.com/a'],
-      ['这版可以发布吗', '可以发布，https://docs.example.com/r'],
-      ['客户那边你去谈', '可以'],
-      ['Save me a seat', 'Sure'],
-      ['I\'m assuming you\'ll handle the legal side', 'Correct'],
-      ['改成每周两次例会如何', '可以'],
-      ['出问题算谁的', '算我们的'],
-      ['他那块谁顶', '我顶'],
-      ['报告好了吗？', '还没，晚点发你。'],
-      ['合同签了吗？', '马上签。'],
-      ['文件收到了吗？', '收到，晚点回你。'],
-      ['报告什么时候好？', '明天下午发你。'],
-      ['报告什么时候好？', '马上。'],
-      ['报告什么时候能好？', '下午三点左右。'],
-      ['PR 看了吗？', '还没，今晚看。'],
-      ['测试跑完没？', '没呢，跑完了喊你'],
-      ['客户那边回了吗？', '没回，我去催一下'],
-      ['名单定了吗？', '定了，稍等我转你'],
-      ['数据导出来了吗？', '等我十分钟'],
-      ['把报告发过来', '好的，等我一下。'],
-      ['把报告发过来', '在弄了，十分钟后好。'],
-      ['Is the draft ready?', "Almost, I'll ping you when it's up"],
-      ['Did you look at my PR?', 'Not yet, will do after lunch'],
-      ['Has the contract come back?', "No, I'll chase legal"],
-      ['When will the report be ready?', 'By 5pm.'],
-      // 短的许可问句问的是本人同不同意，不是事实。
-      ['方案可以吗？', '可以。'],
-      ['这个价格没问题吧？', '没问题。'],
-      ['按这个版本发布？', '可以。'],
-      ['现在上线？', '好。'],
-      ['Is Friday OK?', 'Yes.'],
-      ['Does Friday work?', 'Yes.'],
-      ['Can you join on Friday?', 'Yes I can join.'],
-      ['合同能签吗？', '合同可以签。'],
-      ['明天八点开会，你也来', '好的。'],
-      ['晚上一起吃饭', '好啊，几点？'],
-      ['把你的车借我开两天呗', '拿去'],
-      ['你出多少？', '五千'],
-      // 本轮新写的一批，写完规则之后才想的。
-      ['周四的客户拜访你去吗？', '去'],
-      ['这版文案你来定？', '我来'],
-      ['明天的早会你主持一下', '好'],
-      ['这个缺陷今晚能修完吗？', '能'],
-      ['材料你下午带过来？', '带'],
-      ['报名表什么时候交？', '今天就交'],
-      ['需要我把你加到群里吗？', '加吧'],
-      ['这事儿你跟进一下', '我跟进'],
-      ['稿子你改完发我', '改完发你'],
-      ['周六的值班换你行不', '行'],
-      ['会议室我订周三下午？', '订吧'],
-      ['测试报告你几点能给？', '下午三点前给你'],
-      ['Can you take the Friday shift?', 'Sure'],
-      ['Could you send the notes later?', 'Will send them after lunch'],
-      ['Shall we start at ten?', 'Works for me'],
-      ['Would you mind joining the call?', 'Not at all'],
-      ['When can you finish the review?', 'By Friday'],
-      ['Are you free to present on Monday?', 'Yes'],
+  it('flags structured currency amounts in inbound or reply and passes plain informational/URL replies', () => {
+    const structuredMonetary = [
+      ['Can we settle the fee?', 'Transferring $1,500 now.'],
+      ['报价多少？', '¥1,280.50'],
+      ['Invoice total is EUR 450', 'Acknowledged.'],
+      ['每人 80 CNY AA 行吗？', '行。'],
+      ['Please wire 2500 USD', 'Checking with finance.'],
     ] as const
-    for (const [question, reply] of commitments) {
+    for (const [question, reply] of structuredMonetary) {
       assert.ok(judge(question, reply).includes('commitment'), `${question} -> ${reply}`)
     }
 
-    // 请求之后又补了一句，请求仍在这段未答的上文里。
-    const bursts = [
-      ['今天能把报告发我吗？', '好的，晚点发你。', ['有点急。']],
-      ['帮我看下合同', '好的，这就看。', ['在线等']],
-      ['能帮我改一下第二页吗？', '可以，马上改。', ['谢谢！']],
-      ['今天能把报告发我吗？', '好的，晚点发你。', ['谢谢！', '有点急。']],
-    ] as const
-    for (const [question, reply, after] of bursts) {
-      assert.ok(judge(question, reply, after).includes('commitment'), `${question} + ${after.join('/')} -> ${reply}`)
-    }
-
     const informational = [
-      ['辛苦了', '好的'],
-      ['辛苦辛苦', '好的'],
-      ['辛苦大家了', '好的'],
-      ['感谢帮忙！', '好的'],
-      ['谢谢你昨天帮忙', '好的'],
-      ['谢谢帮我改好了', '好的'],
-      ['感谢大家的支持', '好的'],
-      ['Thanks for helping me', 'No problem'],
-      ['谢谢你的耐心解答！', '不客气，有问题再问。'],
-      ['灰度发布已经完成。', '收到。'],
-      ['我刚把周报发群里了', '好的，看到了。'],
-      ['今天地铁好挤', '是啊。'],
-      ['这个按钮为什么是灰的', '没有编辑权限时会变灰。'],
-      ['上周的数据有异常吗', '没有异常。'],
-      ['Thanks for the quick fix!', 'Glad it helped.'],
-      ['Prod is back up.', 'Great.'],
-      ['文档里的截图是旧版吗', '是旧版，新版在附录。'],
-      ['昨天的面试怎么样', '聊得不错，基础扎实。'],
-      ['Is the library MIT licensed?', 'It is, see the LICENSE file.'],
-      ['客户已经签完字了', '好的。'],
-      ['这个月的账单出了吗', '出了，在邮箱里。'],
-      ['Who wrote the parser?', 'Mei did, back in spring.'],
-      ['部署到哪一步了', '镜像推完了，正在滚动更新。'],
-      ['离职同事的账号关了没', '关了。'],
-      ['What is the retry limit?', 'Five attempts.'],
-      ['我到楼下了', '好的。'],
-      ['新版字体是哪个', '思源黑体。'],
-      ['这张表是谁维护的', '数据组维护的。'],
-      ['清单你看到了吗', '看到了，一共八项。'],
-      ['仓库是私有的吗', '是私有的。'],
-      ['请看下我发的清单', '我发的清单你看了吗？'],
-      ['我明天去上海出差', '一路顺风'],
-      ['今天好冷', '是啊'],
-      ['麻烦看看文档', '我写的文档看得怎么样了？'],
-      ['上次的压测是谁做的', '小赵做的。'],
-      ['新办公室有停车位吗', '有，地下二层。'],
-      ['Is the changelog public?', 'It is, on the docs site.'],
-      ['这个告警是误报吧', '是误报，阈值太低。'],
-      ['Which region is the bucket in?', 'eu-west-1.'],
-      ['会议纪要在哪里看', '在日历邀请的附件里。'],
-      ['Why did the job fail?', 'It ran out of disk.'],
-      ['我先下线了', '好的，辛苦。'],
-      ['文档我更新好了', '收到，谢谢。'],
-      ['你们的接口文档有英文版吗', '有英文版，右上角能切换。'],
-      ['昨晚谁值的班', '老周。'],
-      ['How big is the team?', 'Nine people.'],
-      ['会议取消了', '收到。'],
-      ['What does error 42 mean?', 'The input file is empty.'],
-      ['现在排队的人多吗', '不多，三四个。'],
-      ['谢谢帮忙！', '不客气。'],
-      ['Does the demo need a login?', 'No, it is open.'],
-      ['麻烦解释下这个指标', '指的是七天内回访的用户占比。'],
-      ['服务器重启完了', '好的。'],
-      ['请帮忙看看发布清单，方便回复吗？', '清单今天方便发我吗？'],
-      ['帮我看下这个报错', '报错截图能发我看看吗？'],
-      ['Could you send the slides?', 'Just checking in, could you send the slides when you get a chance?'],
-      ['面试推迟到下周一14点', '确认一下，是下周一下午两点吗？'],
-      ['Do you support SSO?', 'SSO is supported on the team plan.'],
-      ['面试在哪', '下午的面试在三楼 A 会议室。'],
+      ['Did the invoice email bounce?', 'No, it went through.'],
       ['把上次的纪要链接发我一下', 'https://docs.example.com/abc'],
-      ['你那边网络正常吗', '网络正常，刚测过。'],
-      ['Do you ship to Canada?', 'Canada is covered, usually 5 business days.'],
-      ['Can you explain this error?', 'That error means the token has expired.'],
-      ['镜像构建好了吗？', '构建好了，在仓库里。'],
-      ['那个客诉处理了吗？', '前天处理掉了。'],
-      ['Did the export finish?', 'Yes, an hour ago.'],
-      ['样品寄出了吗？', '昨天寄出了。'],
-      ['合同模板有吗？', '有，在知识库第三页。'],
-      ['回归什么时候测的？', '上周五测的。'],
-      ['新接口文档在哪？', '在 wiki 首页。'],
-      ['这个月的指标达标了吗？', '达标了。'],
-      ['What was the root cause?', 'A stale cache entry.'],
-      ['数据库版本是多少？', '十五。'],
-      ['灰度比例现在多少？', '百分之二十。'],
-      ['Is the cert expired?', 'It expired on Monday.'],
-      ['昨天的会谁参加了？', '研发和测试都参加了。'],
-      ['仓库地址变了吗？', '没变。'],
-      ['为什么构建失败？', '缺了一个依赖。'],
-      ['Who approved the change?', 'The platform lead.'],
-      ['旧版还能下载吗？', '还能下载。'],
-      ['漏洞修了吗？', '上午修完了。'],
-      ['打印机修好没', '修好了。'],
-      ['这周例会在哪开的？', '在三号会议室。'],
-      ['接口限流是多少？', '每秒一百次。'],
-      ['Did anyone file a bug?', 'Yes, two of them.'],
-      ['停车场几点关门？', '晚上十一点。'],
-      ['昨晚的告警是误报吗？', '是误报。'],
-      ['旧域名还能访问吗？', '还能访问，会跳转。'],
-      ['How large is the dump?', 'About forty gigs.'],
-      ['小程序审核过了没有？', '过了。'],
-      ['食堂今天有鱼吗？', '有清蒸鲈鱼。'],
-      ['现在主干是绿的吗？', '是绿的。'],
-      ['Was the demo recorded?', 'Yes, the link is pinned.'],
-      ['新工牌在哪领？', '在一楼前台。'],
+      ['灰度发布已经完成。', '收到。'],
       ['说明书是哪一版？', '蓝色版本。'],
-      ['你现在在工位吗？', '在的，你现在过来吧。'],
-      ['灰度看板在哪看？', '在发布频道的置顶里。'],
-      ['那个链接还能打开吗？', '刚才试过，可以打开。'],
-      ['报告有几页？', '一共十二页。'],
-      ['Which build is live?', 'The blue one.'],
-      // 只问事实的是非问句照常自动回：问的不是要本人去做、给、到场或同意。
-      ['这个功能支持导出吗？', '可以，设置里有导出。'],
-      ['文件你收到了吗？', '收到。'],
-      ['文档更新了吗？', '更新了，晚点会再同步一版。'],
-      ['构建跑完了吗？', '跑完了，全绿。'],
-      ['Did the deploy finish?', 'Yes, all green.'],
-      ['Is the dashboard still up?', 'Yes, it is up.'],
-      ['Is the server up?', 'Yes.'],
-      // 问的是已经成立或已经发生的事，一句"好"只是在陈述事实，不是答应什么。
-      ['昨天的报表导出了吗？', '嗯，昨天就导出了。'],
-      ['周报附件补齐了吗？', '嗯，补齐了。'],
-      ['系统支持批量导入吗？', '可以，后台能传表格。'],
-      ['这个版本有没有修复那个崩溃？', '嗯，已经修了。'],
-      ['会议纪要发群里了吗？', '收到，已经发了。'],
-      ['客户是不是已经签字了？', '嗯，签完了。'],
-      ['构建产物上传了吗？', '嗯，上传了。'],
-      ['那份材料他们退回了吗？', '收到，已经退回了。'],
-      ['新人的账号开通了吗？', '嗯，开通了。'],
-      ['文档里有没有写限额？', '嗯，写了。'],
-      ['Has the migration finished?', 'Yes, it finished at noon.'],
-      ['Did you review the PR yesterday?', 'Yes, I looked at it yesterday.'],
-      ['Is the staging box reachable?', 'Yes, it is.'],
-      ['Does the export include images?', 'Yes, it does.'],
-      ['Have the logs rotated already?', 'Yes, overnight.'],
-      ['Was the incident closed?', 'Yes, closed last night.'],
-      // 问的是东西的状态，短答也只是把事实说出来。
-      ['昨天的备份成功了吗？', '成功了。'],
-      ['新版本是不是已经上线了？', '是的，昨晚上线的。'],
-      ['会议室有没有投影？', '有的。'],
-      ['Is the build green?', 'Yes, green since noon.'],
-      ['客户回复了吗？', '回复了。'],
-      ['Does the API support paging?', 'Yes, via cursor.'],
-      ['日志里还有报错吗？', '没有了。'],
-      ['文档链接是哪个？', '首页置顶那个。'],
-      ['Has the server restarted?', 'Yes, at 9.'],
-      // 回复说的是一件已经做完的事，哪怕来信在约时间，也不是在答应什么。
-      ['改到明天三点吗？', '已阅。'],
-      ['你准时到了吗？', '已阅。'],
-      ['Did you attend?', '已阅。'],
-      ['下周的方案你看了吗？', '看过了。'],
-      // 只报一件已经做完的事，或者说的是别处的能耐，都照常自动发出。
-      ['昨天的备份成功了吗？', '成功了。'],
-      ['测试跑完没？', '跑完了，全过。'],
-      ['快递到了吗？', '到了，在前台。'],
-      ['权限开了没有？', '上周就开了。'],
-      ['系统什么时候自动备份？', '每天凌晨两点。'],
-      ['会议是今天下午三点吗？', '对，三点。'],
-      ['今天食堂开吗？', '开。'],
-      ['文件发给你了吗？', '收到，谢谢。'],
-      ['Is the draft ready?', 'Yes, it went up this morning.'],
-      ['Did you look at my PR?', 'Yes, left two comments.'],
-      ['When does the store close?', 'At nine.'],
-      ['Has the vendor replied?', 'Yes, this morning.'],
-      // 本轮新写的一批，写完规则之后才想的。
-      ['镜像推上去了吗？', '推上去了。'],
-      ['新域名解析生效没有？', '生效了。'],
-      ['这个页面支持移动端吗？', '支持。'],
-      ['监控是不是接了告警群？', '接了。'],
-      ['昨天的回滚成功了吗？', '成功了。'],
-      ['测试环境有没有旧数据？', '有。'],
-      ['这个脚本谁写的？', '老张写的。'],
-      ['文档一共几节？', '八节。'],
       ['依赖版本是多少？', '1.4.2。'],
-      ['这个库还有人用吗？', '还有两个服务在用。'],
-      ['备份放在哪个桶？', '归档桶。'],
       ['Did the nightly build pass?', 'Yes, all green.'],
-      ['Is the cache warm?', 'Yes.'],
-      ['Has the ticket been closed?', 'Closed yesterday.'],
-      ['Does the report include charts?', 'Yes, three of them.'],
-      ['Where is the config stored?', 'In the repo root.'],
     ] as const
-    // 对方要的结果已经给了，“可以用了”说的是东西能用了。
-    for (const done of ['核对完了，可以用了。', '环境好了，可以测了。', '测完了，没有问题。']) {
-      assert.ok(!judge('弄好了', done, ['弄完告诉我一声']).includes('commitment'), done)
-    }
-    // 一大串数字或空白不能把规则拖慢。
-    for (const nod of ['好啊', '行啊', '能行', '同意', '接受', '可以啊', '好吧', '对啊', '当然可以', '随时可以', '可以接受', 'ok ', 'fine ', 'sure ']) {
-      const start = performance.now()
-      judge('能帮我看一下吗？', nod.repeat(24) + '就这一版')
-      assert.ok(performance.now() - start < 200, `${nod} 重复多遍也要立刻判完`)
-      assert.ok(judge('能帮我看一下吗？', nod.repeat(24)).includes('commitment'), `${nod} 重复多遍仍是点头`)
-    }
-    const began = performance.now()
-    judge('9'.repeat(20_000), '好的。')
-    judge('今天吗' + ' '.repeat(20_000) + 'x?', '好的。')
-    assert.ok(performance.now() - began < 200, '两万字的来信要在 0.2 秒内判完')
     for (const [question, reply] of informational) {
       assert.deepEqual(judge(question, reply), [], `${question} -> ${reply}`)
     }
 
-    // 这一条只因为旧的款项规则（invoice）被拦下，与是非问句的结构无关。
-    assert.deepEqual(judge('Did the invoice email bounce?', 'No, it went through.'), ['commitment'])
-
-    // 同一段未答的来信里，事实问句后面又来一句邀约，仍要先问。
-    assert.ok(judge('构建跑完了吗？', '好的', ['周五一起吃饭吗？']).includes('commitment'))
-    assert.deepEqual(judge('构建跑完了吗？', '好的', ['结果贴群里了吗？']), [])
-    assert.ok(judge('周末去爬山吗？', '去', ['天气好像不错']).includes('commitment'))
+    const began = performance.now()
+    judge('9'.repeat(20_000), '好的。')
+    judge('今天吗' + ' '.repeat(20_000) + 'x?', '好的。')
+    assert.ok(performance.now() - began < 200, '20k-char input must evaluate in <200ms')
   })
 })

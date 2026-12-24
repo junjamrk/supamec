@@ -4,14 +4,16 @@ import Foundation
 public struct DispatchTaskCanvasBody: Codable, Hashable, Sendable {
   public var requestId: String
   public var baseVersion: String
-  public var cards: [String]
+  public var cards: [String]?
+  public var clueFrameId: String?
   public var assistantId: String
   public var acknowledgedRedLines: Bool?
 
-  public init(requestId: String, baseVersion: String, cards: [String], assistantId: String, acknowledgedRedLines: Bool? = nil) {
+  public init(requestId: String, baseVersion: String, cards: [String]? = nil, clueFrameId: String? = nil, assistantId: String, acknowledgedRedLines: Bool? = nil) {
     self.requestId = requestId
     self.baseVersion = baseVersion
     self.cards = cards
+    self.clueFrameId = clueFrameId
     self.assistantId = assistantId
     self.acknowledgedRedLines = acknowledgedRedLines
   }

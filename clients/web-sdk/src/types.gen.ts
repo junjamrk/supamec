@@ -1447,7 +1447,8 @@ export type DispatchSessionResponse = {
 export type DispatchTaskCanvasBody = {
   requestId: string
   baseVersion: string
-  cards: string[]
+  cards?: string[]
+  clueFrameId?: string
   assistantId: string
   acknowledgedRedLines?: boolean
 }
@@ -2080,6 +2081,10 @@ export type GetReadingLimitsResponse = {
     paused?: boolean
     dailyTokens?: number
     historyTokens?: number
+    dailyEvents?: number
+    historyEventBudget?: number
+    maxInitialHistoryDays?: number
+    maxInitialHistoryItems?: number
     subscriptionPercent?: number
     subscriptionHistoryPercent?: number
     reservePercent?: number
@@ -4177,6 +4182,18 @@ export type OutboundIntentRecord = {
   }[]
 }
 
+export type OutboundMode = {
+  owner: string
+  mode: "observe" | "live"
+  liveWrites: boolean
+  allowRiskAutoSend: boolean
+  maxConsecutiveAutoSends: number
+  maxConsecutiveFailures: number
+  breakerCooldownMs: number
+  updatedAt: number
+  warning?: string
+}
+
 export type OutboundOp = Op | {
   kind: "action"
   action: string
@@ -5847,6 +5864,8 @@ export type SourceListing = {
   archiveAs?: string
   missingDependency?: string
   deliversFor?: string[]
+  trusted?: boolean
+  localOnly?: boolean
   phase: "available" | "setup" | "connecting" | "connected" | "failed" | "disconnecting"
   account?: {
     id: string
@@ -6480,6 +6499,15 @@ export type UpdateHarnessTaskResponse = {
   task: HarnessTask | null
 }
 
+export type UpdateOutboundModeBody = {
+  mode?: "observe" | "live"
+  liveWrites?: boolean
+  allowRiskAutoSend?: boolean
+  maxConsecutiveAutoSends?: number
+  maxConsecutiveFailures?: number
+  breakerCooldownMs?: number
+}
+
 export type UpdateOutboundSettingsBody = {
   allowRiskAutoSend: boolean
 }
@@ -6515,6 +6543,10 @@ export type UpdateReadingLimitsBody = {
   paused?: boolean
   dailyTokens?: number
   historyTokens?: number
+  dailyEvents?: number
+  historyEventBudget?: number
+  maxInitialHistoryDays?: number
+  maxInitialHistoryItems?: number
   subscriptionPercent?: number
   subscriptionHistoryPercent?: number
   reservePercent?: number

@@ -128,13 +128,15 @@ public struct SourceListing: Codable, Hashable, Sendable {
   public var archiveAs: String?
   public var missingDependency: String?
   public var deliversFor: [String]?
+  public var trusted: Bool?
+  public var localOnly: Bool?
   public var phase: Phase
   public var account: Account?
   public var reason: String?
   public var writeEnabled: Bool
   public var triage: Triage?
 
-  public init(id: String, platform: String, connectorId: String, name: String, identity: Identity, capabilities: Capabilities, risk: Risk, archiveAs: String? = nil, missingDependency: String? = nil, deliversFor: [String]? = nil, phase: Phase, account: Account? = nil, reason: String? = nil, writeEnabled: Bool, triage: Triage? = nil) {
+  public init(id: String, platform: String, connectorId: String, name: String, identity: Identity, capabilities: Capabilities, risk: Risk, archiveAs: String? = nil, missingDependency: String? = nil, deliversFor: [String]? = nil, trusted: Bool? = nil, localOnly: Bool? = nil, phase: Phase, account: Account? = nil, reason: String? = nil, writeEnabled: Bool, triage: Triage? = nil) {
     self.id = id
     self.platform = platform
     self.connectorId = connectorId
@@ -145,6 +147,8 @@ public struct SourceListing: Codable, Hashable, Sendable {
     self.archiveAs = archiveAs
     self.missingDependency = missingDependency
     self.deliversFor = deliversFor
+    self.trusted = trusted
+    self.localOnly = localOnly
     self.phase = phase
     self.account = account
     self.reason = reason

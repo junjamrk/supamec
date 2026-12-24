@@ -7263,6 +7263,76 @@
         }
       }
     },
+    "/api/outbound/mode": {
+      "get": {
+        "operationId": "getOutboundMode",
+        "summary": "Runtime Observe vs Live writes mode, risk auto-send, and breaker thresholds.",
+        "tags": [
+          "outbound"
+        ],
+        "responses": {
+          "200": {
+            "description": "Runtime Observe vs Live writes mode, risk auto-send, and breaker thresholds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundMode"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "updateOutboundMode",
+        "summary": "Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds.",
+        "tags": [
+          "outbound"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateOutboundModeBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboundMode"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/outbound/settings": {
       "get": {
         "operationId": "getOutboundSettings",
@@ -18000,6 +18070,11 @@
             "minItems": 1,
             "maxItems": 100
           },
+          "clueFrameId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
           "assistantId": {
             "type": "string",
             "minLength": 1,
@@ -18012,7 +18087,6 @@
         "required": [
           "requestId",
           "baseVersion",
-          "cards",
           "assistantId"
         ],
         "additionalProperties": false
@@ -21115,17 +21189,41 @@
                 "maximum": 1000000000,
                 "default": 100000
               },
+              "dailyEvents": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "default": 500
+              },
+              "historyEventBudget": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "default": 200
+              },
+              "maxInitialHistoryDays": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 90,
+                "default": 14
+              },
+              "maxInitialHistoryItems": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 10000,
+                "default": 500
+              },
               "subscriptionPercent": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 80,
-                "default": 10
+                "default": 30
               },
               "subscriptionHistoryPercent": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 80,
-                "default": 2
+                "default": 10
               },
               "reservePercent": {
                 "type": "integer",
@@ -21137,7 +21235,7 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100000,
-                "default": 100
+                "default": 300
               },
               "windowMinutes": {
                 "type": "integer",
@@ -31683,6 +31781,56 @@
         ],
         "additionalProperties": false
       },
+      "OutboundMode": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "observe",
+              "live"
+            ]
+          },
+          "liveWrites": {
+            "type": "boolean"
+          },
+          "allowRiskAutoSend": {
+            "type": "boolean"
+          },
+          "maxConsecutiveAutoSends": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxConsecutiveFailures": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "breakerCooldownMs": {
+            "type": "integer",
+            "minimum": 1000
+          },
+          "updatedAt": {
+            "type": "integer"
+          },
+          "warning": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "mode",
+          "liveWrites",
+          "allowRiskAutoSend",
+          "maxConsecutiveAutoSends",
+          "maxConsecutiveFailures",
+          "breakerCooldownMs",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
       "OutboundOp": {
         "anyOf": [
           {
@@ -39625,6 +39773,12 @@
             },
             "maxItems": 8
           },
+          "trusted": {
+            "type": "boolean"
+          },
+          "localOnly": {
+            "type": "boolean"
+          },
           "phase": {
             "type": "string",
             "enum": [
@@ -42704,6 +42858,40 @@
         ],
         "additionalProperties": false
       },
+      "UpdateOutboundModeBody": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "observe",
+              "live"
+            ]
+          },
+          "liveWrites": {
+            "type": "boolean"
+          },
+          "allowRiskAutoSend": {
+            "type": "boolean"
+          },
+          "maxConsecutiveAutoSends": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "maxConsecutiveFailures": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "breakerCooldownMs": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 86400000
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateOutboundSettingsBody": {
         "type": "object",
         "properties": {
@@ -42844,17 +43032,41 @@
             "maximum": 1000000000,
             "default": 100000
           },
+          "dailyEvents": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000,
+            "default": 500
+          },
+          "historyEventBudget": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000,
+            "default": 200
+          },
+          "maxInitialHistoryDays": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90,
+            "default": 14
+          },
+          "maxInitialHistoryItems": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 10000,
+            "default": 500
+          },
           "subscriptionPercent": {
             "type": "integer",
             "minimum": 0,
             "maximum": 80,
-            "default": 10
+            "default": 30
           },
           "subscriptionHistoryPercent": {
             "type": "integer",
             "minimum": 0,
             "maximum": 80,
-            "default": 2
+            "default": 10
           },
           "reservePercent": {
             "type": "integer",
@@ -42866,7 +43078,7 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100000,
-            "default": 100
+            "default": 300
           },
           "windowMinutes": {
             "type": "integer",

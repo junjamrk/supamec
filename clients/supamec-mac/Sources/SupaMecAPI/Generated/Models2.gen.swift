@@ -6,6 +6,10 @@ extension GetReadingLimitsResponse {
     public var paused: Bool?
     public var dailyTokens: Int?
     public var historyTokens: Int?
+    public var dailyEvents: Int?
+    public var historyEventBudget: Int?
+    public var maxInitialHistoryDays: Int?
+    public var maxInitialHistoryItems: Int?
     public var subscriptionPercent: Int?
     public var subscriptionHistoryPercent: Int?
     public var reservePercent: Int?
@@ -13,10 +17,14 @@ extension GetReadingLimitsResponse {
     public var windowMinutes: Int?
     public var slowFactor: Int?
 
-    public init(paused: Bool? = nil, dailyTokens: Int? = nil, historyTokens: Int? = nil, subscriptionPercent: Int? = nil, subscriptionHistoryPercent: Int? = nil, reservePercent: Int? = nil, estimatedCalls: Int? = nil, windowMinutes: Int? = nil, slowFactor: Int? = nil) {
+    public init(paused: Bool? = nil, dailyTokens: Int? = nil, historyTokens: Int? = nil, dailyEvents: Int? = nil, historyEventBudget: Int? = nil, maxInitialHistoryDays: Int? = nil, maxInitialHistoryItems: Int? = nil, subscriptionPercent: Int? = nil, subscriptionHistoryPercent: Int? = nil, reservePercent: Int? = nil, estimatedCalls: Int? = nil, windowMinutes: Int? = nil, slowFactor: Int? = nil) {
       self.paused = paused
       self.dailyTokens = dailyTokens
       self.historyTokens = historyTokens
+      self.dailyEvents = dailyEvents
+      self.historyEventBudget = historyEventBudget
+      self.maxInitialHistoryDays = maxInitialHistoryDays
+      self.maxInitialHistoryItems = maxInitialHistoryItems
       self.subscriptionPercent = subscriptionPercent
       self.subscriptionHistoryPercent = subscriptionHistoryPercent
       self.reservePercent = reservePercent

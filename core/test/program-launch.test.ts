@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
-import { programLaunch, spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
+import { programLaunch, spawnCodexSubscription, spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
 
 const darwin = process.platform === 'darwin'
 
@@ -28,8 +28,9 @@ function home(t: TestContext, links = false) {
   return { root, owner }
 }
 
-async function sh(script: string, env: NodeJS.ProcessEnv) {
-  const child = spawnWithProtectedSettings('/bin/sh', ['-c', script], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+async function sh(script: string, env: NodeJS.ProcessEnv, codexSubscription = false) {
+  const launchFn = codexSubscription ? spawnCodexSubscription : spawnWithProtectedSettings
+  const child = launchFn('/bin/sh', ['-c', script], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = ''
   child.stdout?.on('data', part => { out += String(part) })
   child.stderr?.on('data', () => {})
@@ -41,7 +42,7 @@ describe('程序启动保护', () => {
   it('Codex 订阅不外套沙盒，它自己的沙盒命令仍可运行', { skip: !darwin }, async t => {
     const { owner } = home(t)
     const nested = '/usr/bin/sandbox-exec -p "(version 1)(allow default)" /bin/echo nested-ok'
-    const codex = await sh(nested, { HOME: owner, CODEX_PATH: '/bin/echo', PATH: '/usr/bin:/bin' })
+    const codex = await sh(nested, { HOME: owner, CODEX_PATH: '/bin/echo', PATH: '/usr/bin:/bin' }, true)
     assert.equal(codex.wrapped, false)
     assert.equal(codex.code, 0)
     assert.match(codex.out, /nested-ok/u)
@@ -52,7 +53,7 @@ describe('程序启动保护', () => {
     for (const id of [undefined, '0b6a3b0e-1111-4222-8333-444455556666']) {
       if (id) writeFileSync(join(owner, '.codex', 'installation_id'), id, { mode: 0o644 })
       const seen = await sh('cat "${CODEX_HOME:-$HOME/.codex}/auth.json"',
-        { HOME: owner, CODEX_PATH: '/bin/echo', PATH: '/usr/bin:/bin' })
+        { HOME: owner, CODEX_PATH: '/bin/echo', PATH: '/usr/bin:/bin' }, true)
       assert.equal(seen.code, 0)
       assert.match(seen.out, /owner-login/u)
     }
@@ -61,7 +62,7 @@ describe('程序启动保护', () => {
   it('Codex 可以写自己的安装标识，刷新后的登录也能保存', { skip: !darwin }, async t => {
     const { owner } = home(t)
     const write = await sh('echo refreshed > "$HOME/.codex/auth.json" && echo id > "$HOME/.codex/installation_id"',
-      { HOME: owner, CODEX_PATH: '/bin/echo', PATH: '/usr/bin:/bin' })
+      { HOME: owner, CODEX_PATH: '/bin/echo', PATH: '/usr/bin:/bin' }, true)
     assert.equal(write.code, 0)
     assert.match(readFileSync(join(owner, '.codex', 'auth.json'), 'utf8'), /refreshed/u)
   })

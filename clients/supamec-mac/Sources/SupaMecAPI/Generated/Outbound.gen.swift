@@ -30,6 +30,44 @@ public struct MarkIntentVisibleResponse: Codable, Hashable, Sendable {
   }
 }
 
+public struct OutboundMode: Codable, Hashable, Sendable {
+  public var owner: String
+  public var mode: Mode
+  public var liveWrites: Bool
+  public var allowRiskAutoSend: Bool
+  public var maxConsecutiveAutoSends: Int
+  public var maxConsecutiveFailures: Int
+  public var breakerCooldownMs: Int
+  public var updatedAt: Int
+  public var warning: String?
+
+  public init(owner: String, mode: Mode, liveWrites: Bool, allowRiskAutoSend: Bool, maxConsecutiveAutoSends: Int, maxConsecutiveFailures: Int, breakerCooldownMs: Int, updatedAt: Int, warning: String? = nil) {
+    self.owner = owner
+    self.mode = mode
+    self.liveWrites = liveWrites
+    self.allowRiskAutoSend = allowRiskAutoSend
+    self.maxConsecutiveAutoSends = maxConsecutiveAutoSends
+    self.maxConsecutiveFailures = maxConsecutiveFailures
+    self.breakerCooldownMs = breakerCooldownMs
+    self.updatedAt = updatedAt
+    self.warning = warning
+  }
+}
+
+extension OutboundMode {
+  public enum Mode: CoreStringEnum {
+    case observe
+    case live
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.observe, "observe"),
+      (.live, "live"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
 public struct OutboundSettings: Codable, Hashable, Sendable {
   public var owner: String
   public var allowRiskAutoSend: Bool
@@ -43,6 +81,38 @@ public struct OutboundSettings: Codable, Hashable, Sendable {
     self.allowRiskAutoSend = allowRiskAutoSend
     self.updatedAt = updatedAt
     self.warning = warning
+  }
+}
+
+public struct UpdateOutboundModeBody: Codable, Hashable, Sendable {
+  public var mode: Mode?
+  public var liveWrites: Bool?
+  public var allowRiskAutoSend: Bool?
+  public var maxConsecutiveAutoSends: Int?
+  public var maxConsecutiveFailures: Int?
+  public var breakerCooldownMs: Int?
+
+  public init(mode: Mode? = nil, liveWrites: Bool? = nil, allowRiskAutoSend: Bool? = nil, maxConsecutiveAutoSends: Int? = nil, maxConsecutiveFailures: Int? = nil, breakerCooldownMs: Int? = nil) {
+    self.mode = mode
+    self.liveWrites = liveWrites
+    self.allowRiskAutoSend = allowRiskAutoSend
+    self.maxConsecutiveAutoSends = maxConsecutiveAutoSends
+    self.maxConsecutiveFailures = maxConsecutiveFailures
+    self.breakerCooldownMs = breakerCooldownMs
+  }
+}
+
+extension UpdateOutboundModeBody {
+  public enum Mode: CoreStringEnum {
+    case observe
+    case live
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.observe, "observe"),
+      (.live, "live"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 

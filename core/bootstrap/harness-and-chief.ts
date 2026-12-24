@@ -35,6 +35,7 @@ import { streamSchema } from '../domain.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
+import { wirePlan9RuntimeServices } from './plan9-services.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 export function wireHarnessAndChief(params: {
@@ -69,6 +70,7 @@ export function wireHarnessAndChief(params: {
   chief: ChiefAgent | undefined
   harnessTools: HarnessToolset
   learning: LearningService
+  disposePlan9Services: () => Promise<void>
 } {
   const {
     options,
@@ -508,5 +510,19 @@ export function wireHarnessAndChief(params: {
     })
   }
 
-  return { harness, chief, harnessTools, learning }
+  const disposePlan9Services = wirePlan9RuntimeServices({
+    options,
+    config,
+    store,
+    ownerForKnowledge,
+    packRegistry,
+    policyGate,
+    toolPlane,
+    outboundGate,
+    runtimeRegistry,
+    perceptionBridge,
+    refs,
+  })
+
+  return { harness, chief, harnessTools, learning, disposePlan9Services }
 }

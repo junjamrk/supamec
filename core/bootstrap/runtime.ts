@@ -501,7 +501,7 @@ export function createEngine(options: EngineOptions) {
         }
       })
 
-      const { harness, chief, harnessTools, learning } = wireHarnessAndChief({
+      const { harness, chief, harnessTools, learning, disposePlan9Services } = wireHarnessAndChief({
         resolveStreamSession: (owner, stream) => streamSessionId(store, owner, stream, refs.sourceService),
         options,
         config,
@@ -529,6 +529,7 @@ export function createEngine(options: EngineOptions) {
         delegationCoordinator: proactivity.delegationCoordinator,
         refs,
       })
+      lifecycle.defer('plan9_runtime_services', disposePlan9Services)
       const replay = new ReplayCoordinator({
         owner: ownerForKnowledge, db: store.rawDb, learning, evolution: evolutionService,
         skillPublisher: skillLoader.publisher, specSync, nowMs: () => options.clock.now().getTime(),

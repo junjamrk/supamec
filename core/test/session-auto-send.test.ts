@@ -7,6 +7,7 @@ import { sessionAllowed } from '../sessions/authority.ts'
 import { sessionDirectory } from '../sessions/providers.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { OutboundGate } from '../outbound/gate.ts'
+import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { PerceptionJudge } from '../perception/judge.ts'
 import { ReadingWork } from '../reading/work.ts'
@@ -57,6 +58,21 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     store: store.outbound, clock, breaker: store.breaker, channelRouter,
     connector: { write: assert.fail, reconcile: assert.fail },
     sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode),
+    independentReviewer: new OutOfBandActionReviewer({
+      nowMs: now,
+      evaluator: req => ({
+        reviewerContextId: `clean-reviewer:${req.reviewId}`,
+        reviewerModelId: 'fixture-clean-reviewer',
+        approved: true,
+        redlines: [],
+        citedRuleIds: req.ownerRules.map(r => r.ruleId),
+        citedFactIds: req.scopedFacts.map(f => f.factId),
+        citations: req.recentConversationEvidence[0]
+          ? [{ itemId: req.recentConversationEvidence[0].itemId, quote: req.recentConversationEvidence[0].text }]
+          : [],
+        explanation: 'Fixture clean-context review approved.',
+      }),
+    }),
   })
   const deps = { store, clock, sourceService, gate, policyGate: gate.getPolicyGate() } as unknown as
     Parameters<typeof sessionAllowed>[0] & Record<string, unknown>

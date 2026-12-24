@@ -8,6 +8,12 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "outbound", "breaker"], query: CoreAPI.query(["stream": stream]))
   }
 
+  /// Runtime Observe vs Live writes mode, risk auto-send, and breaker thresholds.
+  /// `GET /api/outbound/mode`
+  public static func getOutboundMode() -> CoreRequest<OutboundMode> {
+    CoreRequest(method: .get, path: ["api", "outbound", "mode"])
+  }
+
   /// Whether risk channels may auto-send.
   /// `GET /api/outbound/settings`
   public static func getOutboundSettings() -> CoreRequest<OutboundSettings> {
@@ -18,6 +24,12 @@ extension CoreAPI {
   /// `POST /api/outbound/{intentKey}/visible`
   public static func markIntentVisible(intentKey: String) -> CoreRequest<MarkIntentVisibleResponse> {
     CoreRequest(method: .post, path: ["api", "outbound", intentKey, "visible"])
+  }
+
+  /// Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds.
+  /// `POST /api/outbound/mode`
+  public static func updateOutboundMode(_ body: UpdateOutboundModeBody) -> CoreRequest<OutboundMode> {
+    CoreRequest(method: .post, path: ["api", "outbound", "mode"], body: body)
   }
 
   /// Allows or forbids auto-sending through risk channels.

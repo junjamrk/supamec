@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { PROGRAM_ASSISTANT_READONLY_TOOLS } from '../harness/chief-spec.ts'
 import { AgentSpecSyncService, serializeSpecMarkdown } from '../harness/spec-sync.ts'
 import { UsageLedger } from '../model/usage.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
@@ -54,7 +55,8 @@ it('keeps explicit visibility across restarts and hides only unavailable, untouc
   assert.equal(first.command, null)
   assert.equal(first.enabled, true)
   assert.equal(first.autonomy, 'observe')
-  assert.deepEqual(first.toolsDeny, ['*'])
+  assert.deepEqual(first.toolsDeny, [])
+  assert.deepEqual(first.tools, [...PROGRAM_ASSISTANT_READONLY_TOOLS])
   assert.equal(first.workspacePermission, 'read_only')
   assert.equal(first.sandboxTier, 'seatbelt_ro')
   assert.equal(first.model, '')

@@ -257,6 +257,9 @@ export function coreApi(core: CoreTransport) {
     /** Auto-send circuit breaker state, for one stream or the owner. `GET /api/outbound/breaker` */
     getOutboundBreaker: (params: { stream?: string }) =>
       core.json<T.GetOutboundBreakerResponse>("GET", `/api/outbound/breaker`, { query: { stream: params.stream } }),
+    /** Runtime Observe vs Live writes mode, risk auto-send, and breaker thresholds. `GET /api/outbound/mode` */
+    getOutboundMode: () =>
+      core.json<T.OutboundMode>("GET", `/api/outbound/mode`),
     /** Whether risk channels may auto-send. `GET /api/outbound/settings` */
     getOutboundSettings: () =>
       core.json<T.OutboundSettings>("GET", `/api/outbound/settings`),
@@ -725,6 +728,9 @@ export function coreApi(core: CoreTransport) {
     /** Same as the PATCH form, for clients that cannot send PATCH. `POST /api/harness/tasks/{taskId}` */
     updateHarnessTaskViaPost: (params: { taskId: string }, body: T.UpdateHarnessTaskBody) =>
       core.json<T.UpdateHarnessTaskResponse>("POST", `/api/harness/tasks/${encodeURIComponent(String(params.taskId))}`, { body }),
+    /** Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds. `POST /api/outbound/mode` */
+    updateOutboundMode: (body: T.UpdateOutboundModeBody) =>
+      core.json<T.OutboundMode>("POST", `/api/outbound/mode`, { body }),
     /** Allows or forbids auto-sending through risk channels. `POST /api/outbound/settings` */
     updateOutboundSettings: (body: T.UpdateOutboundSettingsBody) =>
       core.json<T.OutboundSettings>("POST", `/api/outbound/settings`, { body }),

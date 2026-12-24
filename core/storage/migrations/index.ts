@@ -1,3 +1,6 @@
+import { appHostStorageMigration, ensureAppHostStorageSchema } from './101-app-host-storage.ts'
+import { ensureUnifiedMattersReviewerSchema, unifiedMattersReviewerMigration } from './099-unified-matters-reviewer.ts'
+import { ensureUnifiedInboxTimersSourcesSchema, unifiedInboxTimersSourcesMigration } from './098-unified-inbox-timers-sources.ts'
 import { readingDigestTriesMigration } from './097-reading-digest-tries.ts'
 import { sessionAutonomyMigration } from './096-session-autonomy.ts'
 import { taskFrameIndexMigration } from './095-task-frame-index.ts'
@@ -241,6 +244,12 @@ export {
   ensureSummaryNodesAndWakeupQueueSchema,
   ensureSyncCursorsV2Schema,
   ensureUnifiedBriefingsSchema,
+  ensureUnifiedInboxTimersSourcesSchema,
+  ensureUnifiedMattersReviewerSchema,
+  ensureAppHostStorageSchema,
+  appHostStorageMigration,
+  unifiedInboxTimersSourcesMigration,
+  unifiedMattersReviewerMigration,
   ensureV6SingleSourceConvergence,
   ensureDreamLayerAndOpsSchema,
   ensureVectorlessAndCodeIntelSchema,
@@ -366,6 +375,9 @@ export const MIGRATIONS: readonly Migration[] = [
   taskFrameIndexMigration,
   sessionAutonomyMigration,
   readingDigestTriesMigration,
+  unifiedInboxTimersSourcesMigration,
+  unifiedMattersReviewerMigration,
+  appHostStorageMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -442,6 +454,9 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       db.exec(taskFrameIndexMigration.sql)
       sessionAutonomyMigration.run!(db)
       readingDigestTriesMigration.run!(db)
+      unifiedInboxTimersSourcesMigration.run!(db)
+      unifiedMattersReviewerMigration.run!(db)
+      appHostStorageMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)

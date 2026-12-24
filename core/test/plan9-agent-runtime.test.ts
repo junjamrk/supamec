@@ -196,7 +196,7 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
     assert.equal(parsedSrc.declaration.itemSchema.bodyField, 'desc')
     assert.equal(parsedSrc.mcpMapping?.sourceId, 'linear-mcp')
 
-    // Exercise obligations fallback (queries real open_loops.state column without throwing) BEFORE matters table exists.
+    store.rawDb.exec('DROP TABLE IF EXISTS matter_timers; DROP TABLE IF EXISTS matter_fts; DROP TABLE IF EXISTS matters;') // pre-099 fallback
     const fallbackMatters = JSON.parse(((await client.callTool({ name: 'list_matters', arguments: {} })).content as Array<{ text: string }>)[0]!.text) as { ok: boolean; source: string }
     assert.equal(fallbackMatters.ok, true)
     assert.equal(fallbackMatters.source, 'obligations_projection')
