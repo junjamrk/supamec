@@ -8,6 +8,11 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { brainStoragePath } from '../../knowledge/scope.ts'
 import type { RuntimePermissionRequest } from '../adapter.ts'
 
+const SENSITIVE_ACP_PATH_PATTERN = /(?:^|[/\\])(?:private-brain|\.ssh|vault\.enc\.json|vault\.master\.key|super-agent\.sqlite(?:-(?:wal|shm))?)(?:[/\\]|$)/iu
+
+export function isProtectedAcpPath(target: string): boolean {
+  return brainStoragePath.test(target) || SENSITIVE_ACP_PATH_PATTERN.test(target)
+}
 export interface AcpWorkspace {
   readonly cwd: string
   readonly root: string
@@ -45,7 +50,7 @@ export function resolveInsideRoot(workspace: AcpWorkspace | string, path: string
   }
   if (realpathSync.native(existing) !== existing) throw new Error('ACP workspace path changed')
   const target = join(root, ...suffix)
-  if (brainStoragePath.test(target)) throw new Error('Protected brain path')
+  if (isProtectedAcpPath(target)) throw new Error('Protected sensitive path')
   return target
 }
 

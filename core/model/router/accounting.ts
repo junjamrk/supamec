@@ -3,7 +3,7 @@ import type { ChatTurnUsage } from '../../ports.ts'
 import type { UsageContext, UsageReading, UsageTicket } from '../usage.ts'
 import { beginRoutedAttempt } from './budget.ts'
 import { isLoopbackUrl } from './discovery.ts'
-import { usageCostUsd } from './pricing.ts'
+import { resolveModelPricing, usageCostUsd } from './pricing.ts'
 import type { ModelPricing } from './types.ts'
 import type { SdkTransportContext } from './sdk-transport.ts'
 
@@ -31,6 +31,8 @@ export interface AttemptMeter {
   wire(raw: unknown): void
   sdk(usage: unknown): void
   output(text: string): void
+  /** Marks a pre-inference rejection (e.g. HTTP 429 / 4xx) so zero estimated tokens are billed. */
+  markPreInferenceRejected?(): void
   finish(outcome: Outcome): Quantified
 }
 
@@ -49,10 +51,12 @@ export function beginAttempt(ctx: SdkTransportContext, route: Route, request: At
     context: usageContextFor(ctx, request),
   })
   // Bind the tariff to the physical request even if the provider is edited during a stream.
-  const pricing = ctx.options.modelPricing?.[model]
+  const explicitPricing = ctx.options.modelPricing?.[model]
     ?? ctx.options.modelPricing?.[providerId + ':' + model]
     ?? ctx.providers.get(providerId)?.pricing
-    ?? ctx.options.defaultPricing
+  const pricing = baseUrl && isLoopbackUrl(baseUrl)
+    ? explicitPricing
+    : resolveModelPricing(model, explicitPricing, ctx.options.defaultPricing)
   const connection = ctx.sdkProviders.get(providerId) ?? ctx.providers.get(providerId)
   return meterTicket(ticket, body, pricing, () => {
     if (connection) (connection.cacheReportedModels ??= new Set<string>()).add(model)
@@ -79,6 +83,7 @@ export function meterTicket(
   let input: number | undefined
   let output: number | undefined
   let cached: number | undefined
+  let preInferenceRejected = false
   let settled: Quantified | undefined
 
   function applyWire(u: z.infer<typeof rawUsage>) {
@@ -117,8 +122,21 @@ export function meterTicket(
       cached = result.data.inputTokens?.cacheRead ?? cached
     },
     output(text) { outputBytes += Buffer.byteLength(text) },
+    markPreInferenceRejected() { preInferenceRejected = true },
     finish(outcome) {
       if (settled) return settled
+      if (preInferenceRejected && input === undefined && output === undefined && outputBytes === 0) {
+        settled = {
+          kind: 'measured',
+          input: 0,
+          output: 0,
+          cached: 0,
+          cacheReported: false,
+          costUsd: 0,
+        }
+        ticket.settle(outcome, settled)
+        return settled
+      }
       const inputTokens = input ?? Math.max(inputEstimate, cached ?? 0)
       const outputTokens = output ?? Math.ceil(outputBytes / 3)
       const cachedInputTokens = Math.min(inputTokens, cached ?? 0)

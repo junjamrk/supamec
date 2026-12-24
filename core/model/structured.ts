@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { ModelPort, ModelRequest } from '../ports.ts'
+import { isPrivateLanOrTailscaleHost } from './provider-catalog.ts'
 import { cachedText, chatMessages, responsesCache } from './prompt-cache.ts'
 import { interrupted, type AttemptMeter } from './router/accounting.ts'
 import {
@@ -30,10 +31,15 @@ export {
 
 export const approvedModel = z.object({
   endpoint: z.string().url().refine(value => {
+    const rawHost = /^https?:\/\/(\[[\da-f:.]+\]|[^\/:@%]+)(?::\d{1,5})?(?:\/|$)/iu.exec(value.trim())?.[1]?.toLowerCase()
+    if (!rawHost) return false
     const u = new URL(value)
     return !u.username && !u.password && !u.search && !u.hash &&
-      (u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
-  }, 'Use an HTTPS or local model endpoint'),
+      (u.protocol === 'https:' || (u.protocol === 'http:' && (
+        ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
+        || (isPrivateLanOrTailscaleHost(rawHost) && u.hostname === rawHost)
+      )))
+  }, 'Use an HTTPS or local/LAN model endpoint'),
   model: z.string().trim().min(1),
   firstParty: z.boolean(),
   tokenEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional(),
@@ -41,10 +47,60 @@ export const approvedModel = z.object({
   headers: z.record(z.string().min(1), z.string()).optional(),
 }).strict()
 
+export async function safeCancelBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel()
+  } catch {
+    // Never let a sync or async body.cancel() throw mask the HTTP status code.
+  }
+}
+
+export async function abortableSleep(
+  sleepFn: (ms: number) => Promise<unknown>,
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const makeAbort = () =>
+    signal?.reason instanceof Error ? signal.reason : Object.assign(new Error('Aborted'), { name: 'AbortError' })
+  if (signal?.aborted) throw makeAbort()
+  if (!signal) {
+    await sleepFn(ms)
+    return
+  }
+  if (sleepFn === delay) {
+    await delay(ms, undefined, { signal })
+    return
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(makeAbort())
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve()
+      .then(() => sleepFn(ms))
+      .then(
+        () => { signal.removeEventListener('abort', onAbort); resolve() },
+        (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+      )
+  })
+}
+
 export function extractJsonText(raw: string): string {
   const trimmed = raw.trim()
+  // Try raw JSON first (objects, arrays, and JSON scalars/strings) so valid JSON containing
+  // embedded markdown code fences is never corrupted.
+  if (trimmed.length > 0) {
+    try {
+      JSON.parse(trimmed)
+      return trimmed
+    } catch { /* inspect fenced blocks below */ }
+  }
   const fenced = /^```(?:json)?\s*([\s\S]*?)```$/i.exec(trimmed)
-  return fenced?.[1] ? fenced[1].trim() : trimmed
+  if (fenced?.[1]) return fenced[1].trim()
+  const embeddedFence = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)
+  if (embeddedFence?.[1]) {
+    const candidate = embeddedFence[1].trim()
+    if (candidate.startsWith('{') || candidate.startsWith('[')) return candidate
+  }
+  return trimmed
 }
 
 function readResponsesOutput(payload: unknown): { content: string | null, refusal?: string | null } | null {
@@ -69,9 +125,16 @@ function readResponsesOutput(payload: unknown): { content: string | null, refusa
 
 export class ModelFailure extends Error {
   readonly kind: 'route' | 'transport' | 'invalid_output' | 'missing_record' | 'refused'
-  constructor(kind: ModelFailure['kind']) {
+  readonly httpStatus?: number
+  readonly quotaExhausted?: boolean
+  constructor(
+    kind: ModelFailure['kind'],
+    detail?: { readonly httpStatus?: number; readonly quotaExhausted?: boolean },
+  ) {
     super('Structured model: ' + kind)
     this.kind = kind
+    if (detail?.httpStatus !== undefined) this.httpStatus = detail.httpStatus
+    if (detail?.quotaExhausted !== undefined) this.quotaExhausted = detail.quotaExhausted
   }
 }
 
@@ -321,6 +384,7 @@ export class HttpModel implements ModelPort {
       const extSig = req.signal ?? req.abortSignal
       let payload: unknown
       let meter: AttemptMeter | undefined
+      let lastStatus: number | undefined
       for (;;) {
         if (extSig?.aborted) {
           throw extSig.reason instanceof Error ? extSig.reason : Object.assign(new Error('Aborted'), { name: 'AbortError' })
@@ -328,6 +392,7 @@ export class HttpModel implements ModelPort {
         let response: Response | undefined
         let retry = false
         let waitMs: number | undefined
+        lastStatus = undefined
         meter = this.beginAttempt?.(body)
         try {
           response = await this.transport(this.config.endpoint, {
@@ -338,12 +403,16 @@ export class HttpModel implements ModelPort {
             body,
           })
           if (response.status === 429 || (response.status >= 500 && response.status <= 599)) {
+            lastStatus = response.status
+            if (response.status === 429) meter?.markPreInferenceRejected?.()
             waitMs = retryAfterDelayMs(response.status === 429 ? response.headers.get('retry-after') : null, transient)
-            await response.body?.cancel()
+            await safeCancelBody(response)
             retry = true
           } else if (!response.ok) {
-            await response.body?.cancel()
-            throw new ModelFailure('transport')
+            lastStatus = response.status
+            if (response.status >= 400 && response.status < 500) meter?.markPreInferenceRejected?.()
+            await safeCancelBody(response)
+            throw new ModelFailure('transport', { httpStatus: response.status })
           } else {
             payload = wireApi === 'responses' ? await aggregateSseResponsesBody(response) : await response.json()
           }
@@ -357,10 +426,15 @@ export class HttpModel implements ModelPort {
         }
         if (!retry) break
         meter?.finish('failed')
-        if (transient === 2) throw new ModelFailure('transport')
+        if (transient === 2) {
+          throw new ModelFailure('transport', {
+            ...(lastStatus !== undefined ? { httpStatus: lastStatus } : {}),
+            ...(lastStatus === 429 ? { quotaExhausted: true } : {}),
+          })
+        }
         const ms = waitMs ?? DEFAULT_BACKOFF_MS[transient]!
         transient++
-        await this.sleep(ms)
+        await abortableSleep(this.sleep, ms, extSig)
       }
       if (payload && typeof payload === 'object' && 'usage' in payload) meter?.wire(payload.usage)
       const extracted = wireApi === 'responses'

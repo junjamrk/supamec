@@ -243,6 +243,24 @@ export interface RuntimeProbeResult {
   supportedTiers: SandboxTier[]
 }
 
+export interface WarmTurnHandleMeta {
+  readonly adapter?: RuntimeAdapter
+  readonly warmReused?: boolean
+  readonly allowedToolsHash?: string
+  readonly systemPromptHash?: string
+  readonly tokenExpiresAtMs?: number
+  readonly namespace?: string
+  /** Immutable security posture & workspace the live child process was launched with. */
+  readonly launchedWorkspacePermission?: WorkspacePermission
+  readonly launchedSandboxTier?: SandboxTier
+  readonly launchedMaxSensitivity?: RuntimeSensitivity
+  readonly launchedCwd?: string
+  readonly launchedWorktreePath?: string
+  readonly credentialFingerprint?: string
+  /** Per-process cumulative costUsd baseline (resets to 0 on process eviction/respawn). */
+  processReportedCostUsd?: number
+}
+
 export interface RuntimeSessionHandle {
   sessionId: string
   runId: string
@@ -250,6 +268,8 @@ export interface RuntimeSessionHandle {
   pid?: number
   pgid?: number
   nativeSessionId?: string
+  /** True iff this handle actually loaded/resumed a prior native session (false when opened via session/new). */
+  resumedNativeSession?: boolean
   sandboxTier: SandboxTier
   desiredSandboxTier?: SandboxTier
   appliedSandboxTier?: SandboxTier
@@ -258,6 +278,7 @@ export interface RuntimeSessionHandle {
   appliedEvidence?: string
   usedTokens?: number
   worktreePath?: string
+  warmMeta?: WarmTurnHandleMeta
 }
 
 export interface RuntimeSteerInput {
@@ -372,6 +393,7 @@ export type RuntimeEvent =
         cachedInputTokens: number
         outputTokens: number
         totalTokens: number
+        costUsd?: number
       }
       usedTokens?: number
     }

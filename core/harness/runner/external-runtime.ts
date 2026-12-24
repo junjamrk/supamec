@@ -8,8 +8,19 @@ import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
 import { isChiefSpec } from '../chief-spec.ts'
-import { canSessionReadTaint, sessionSensitivityTags, type AgentSpec, type HarnessRun, type HarnessSession } from '../schema.ts'
-import { wrapUntrustedData } from '../../chief/context-assembler.ts'
+import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
+import {
+  buildBoundedTranscriptBlock,
+  computeExternalTurnCostDelta,
+  hashWarmStrings,
+  hashWarmText,
+  releaseOrParkAcpHandle,
+  resolveChiefExternalTools,
+  shouldKeepAcpSessionWarm,
+  tryAcquireWarmAcpTurn,
+  withPriorTurns,
+} from '../../runtime/warm-acp-bridge.ts'
+import { isWarmCapableAdapter } from '../../runtime/warm-acp-pool.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../coding-evidence.ts'
 import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
@@ -17,26 +28,6 @@ import { createAcpPermissionBridge } from './acp-permissions.ts'
 import {
   computeExternalAllowedTools, emitTrajectoryLearningSignal, enforcesTokenCap, isClosedSqliteError, recordRunningSessionFailure,
 } from './shared.ts'
-
-/**
- * 不保存原生会话的程序，续问时只能由产品把本机存着的前几轮带上。口径与 chief/acp-turn.ts 一致：
- * 最近 20 轮、每轮 4000 字，整段当作不可信数据，本会话读不到的敏感内容一概不带。
- * 幕僚自己挑好历史再调用，这里不能再补一份：主对话会重复一遍，主对话之外还会把
- * 同一条会话里别的代理或旧配置留下的记录一起带出去。
- */
-function withPriorTurns(core: HarnessCoreState, session: HarnessSession, prompt: string, ownsHistory: boolean): string {
-  if (ownsHistory || session.nativeSessionId?.trim()) return prompt
-  if (!canSessionReadTaint(session, sessionSensitivityTags(session))) return prompt
-  const prior = core.store.loadTranscript(session.sessionId)
-    .filter(row => row.role === 'user' || row.role === 'assistant')
-    .slice(-20)
-    .map(row => ({ role: row.role, content: row.content.slice(0, 4000) }))
-  if (prior.length === 0) return prompt
-  const history = wrapUntrustedData(JSON.stringify(prior), {
-    nonce: core.store.contextNonce(session.sessionId), source: 'conversation_history',
-  }).wrapped
-  return `${history}\n\n${prompt}`
-}
 
 export async function startExternalAdapterHandle(
   core: HarnessCoreState,
@@ -52,7 +43,14 @@ export async function startExternalAdapterHandle(
     timeoutMs?: number
     skipCanaryProbe?: boolean
   },
-): Promise<{ handle: RuntimeSessionHandle; postStartRun: HarnessRun; turnBaseSha?: string; checkpoint?: TurnCheckpoint; revokeToken: () => void }> {
+): Promise<{
+  handle: RuntimeSessionHandle
+  postStartRun: HarnessRun
+  turnBaseSha?: string
+  checkpoint?: TurnCheckpoint
+  revokeToken: () => void
+  warmReused?: boolean
+}> {
   const { session, run, spec, adapter, prompt, systemPrompt, effectiveModel } = opts
   assertAgentWorkspace(core, session.cwd)
   if (session.worktreePath) assertAgentWorkspace(core, session.worktreePath)
@@ -62,16 +60,63 @@ export async function startExternalAdapterHandle(
   const permission = normalizeWorkspacePermission(session.desiredPermission ?? spec?.workspacePermission)
     ?? (session.sandboxTier === 'seatbelt_ro' ? 'read_only' : 'ask')
   const mcpUrl = isAcp ? core.coreMcpServerUrl : undefined
-  const chief = spec && isChiefSpec(spec)
-  const exposeTools = !chief || Boolean(spec.tools.length && core.toolRegistry && mcpUrl && core.sessionTokenSecret)
-  const allowed = exposeTools ? computeExternalAllowedTools(core, session, spec, isAcp ? permission : undefined) : []
-  const resolvedExternalTools = chief
-    ? allowed.filter(name => !['read_skill', 'read_skill_reference', 'run_skill_script'].includes(name))
-    : allowed
+  const chief = Boolean(spec && isChiefSpec(spec))
+  const keepWarm = shouldKeepAcpSessionWarm(isAcp, adapter, session, spec)
   const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
+  const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
+  const permissionBridge = createAcpPermissionBridge(core, mailbox, { session, run })
+
+  // A1: Chief ALWAYS mounts the full Core MCP toolset even when `spec.tools` is `[]`
+  // and `workspacePermission === 'read_only'` (decoupling `canDelegate` from repo writes).
+  const resolvedExternalTools = chief
+    ? (mcpUrl && core.sessionTokenSecret && spec ? resolveChiefExternalTools(core, session, spec) : [])
+    : computeExternalAllowedTools(core, session, spec, isAcp ? permission : undefined)
+  const allowedToolsHash = hashWarmStrings(resolvedExternalTools)
+  const systemPromptHash = hashWarmText(systemPrompt)
+
+  // A2: Reuse warm persistent ACP process for Chief & trust-domain-isolated workers when alive
+  // and matching full authority, workspace, instructions, allowed tools, and non-expiring token.
+  if (keepWarm) {
+    const warm = await tryAcquireWarmAcpTurn({
+      core,
+      namespace: core.bootEpoch,
+      session,
+      run,
+      adapter,
+      worktreePath,
+      effectiveModel,
+      prompt,
+      allowedToolsHash,
+      systemPromptHash,
+      timeoutMs: specTimeoutMs,
+      permission,
+      permissionBridge,
+      prepareWorkspace: async () => {
+        if (!worktreePath) return undefined
+        await core.codingExecutor.prepareWorkspace?.(worktreePath, {
+          runId: session.runId, sessionId: session.sessionId, owner: run.owner, role: session.role, prompt,
+        })
+        return worktreeHead(worktreePath)
+      },
+      beginCheckpoint: () => core.store.workspaceCheckpoints.begin(session.sessionId, worktreePath ?? session.cwd, core.nowMs()),
+      completeCheckpoint: (cp) => core.store.workspaceCheckpoints.complete(cp as TurnCheckpoint),
+    })
+    if (warm) {
+      return {
+        handle: warm.handle,
+        postStartRun: warm.postStartRun,
+        checkpoint: warm.checkpoint as TurnCheckpoint | undefined,
+        revokeToken: warm.revokeToken,
+        warmReused: true,
+        ...(warm.turnBaseSha ? { turnBaseSha: warm.turnBaseSha } : {}),
+      }
+    }
+  }
+
   // Every steer restarts the turn's time limit, so no limit bounds the token. It lasts a workday and
   // the end of the execution revokes it, on every path the turn can end.
   const tokenTtlSeconds = Math.max(DEFAULT_SESSION_TOKEN_TTL_SECONDS, 12 * 3_600)
+  const tokenExpiresAtMs = core.nowMs() + tokenTtlSeconds * 1_000
   const jti = randomUUID()
   const mintedToken = resolvedExternalTools.length > 0 && core.sessionTokenSecret
     ? signSessionToken(
@@ -93,8 +138,10 @@ export async function startExternalAdapterHandle(
         core.sessionTokenSecret,
       )
     : undefined
+  let tokenRevoked = false
   const revokeToken = () => {
-    if (!mintedToken || core.closed) return
+    if (!mintedToken || tokenRevoked || core.closed) return
+    tokenRevoked = true
     try {
       core.store.revokeSessionToken({ jti, sessionId: session.sessionId, runId: session.runId, ttlSeconds: tokenTtlSeconds })
     } catch (error) {
@@ -118,7 +165,6 @@ export async function startExternalAdapterHandle(
     ...(mintedToken ? { MEC_SESSION_TOKEN: mintedToken, MEC_MCP_SESSION_TOKEN: mintedToken } : {}),
   }
 
-  const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
   let handle: RuntimeSessionHandle
   let turnBaseSha: string | undefined
   let checkpoint: TurnCheckpoint | undefined
@@ -132,6 +178,9 @@ export async function startExternalAdapterHandle(
     if (isAcp && permission !== 'read_only' && session.workspaceMode !== 'remote') {
       checkpoint = await core.store.workspaceCheckpoints.begin(session.sessionId, worktreePath ?? session.cwd, core.nowMs())
     }
+    const fallbackHistoryPrefix = session.nativeSessionId?.trim() && !prompt.includes('source="conversation_history"')
+      ? buildBoundedTranscriptBlock(core, session)
+      : undefined
     handle = await adapter.start({
       sessionId: session.sessionId,
       usagePurpose: chief ? 'chief' : 'assistant',
@@ -140,6 +189,8 @@ export async function startExternalAdapterHandle(
       ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       prompt: withPriorTurns(core, session, prompt, Boolean(chief)),
+      ...(fallbackHistoryPrefix ? { fallbackHistoryPrefix } : {}),
+      ...(keepWarm ? { fallbackToNewOnLoadFailure: true } : {}),
       systemPrompt,
       sandboxTier: session.sandboxTier,
       maxSensitivity: session.maxSensitivity,
@@ -155,7 +206,7 @@ export async function startExternalAdapterHandle(
       ...(mintedToken ? { egressSessionToken: mintedToken } : {}),
       ...(Object.keys(envAllowlist).length > 0 ? { envAllowlist } : {}),
       ...(mcpMount ? { mcpServers: mcpMount.mcpServers } : {}),
-      permissionBridge: createAcpPermissionBridge(core, mailbox, { session, run }),
+      permissionBridge,
       skipCanary: opts.skipCanaryProbe ?? !core.runCanaryProbeOnSpawn,
       ...(specTimeoutMs !== undefined ? { timeoutMs: specTimeoutMs } : {}),
     })
@@ -179,13 +230,13 @@ export async function startExternalAdapterHandle(
     revokeToken()
     try {
       await adapter.abort(handle, 'Session or run stopped during launch')
-    } catch {
-      // best-effort abort
+    } catch (err) {
+      process.stderr.write(`[supamec][external-runtime] Abort on cancelled launch failed: ${err instanceof Error ? err.message : String(err)}\n`)
     }
     try {
       await adapter.dispose(handle)
-    } catch {
-      // best-effort dispose
+    } catch (err) {
+      process.stderr.write(`[supamec][external-runtime] Dispose on cancelled launch failed: ${err instanceof Error ? err.message : String(err)}\n`)
     }
     if (checkpoint) await core.store.workspaceCheckpoints.complete(checkpoint)
     throw new HarnessPolicyError(
@@ -195,6 +246,22 @@ export async function startExternalAdapterHandle(
     )
   }
 
+  const credentialFingerprint = isWarmCapableAdapter(adapter) ? adapter.credentialFingerprint?.() : undefined
+  handle.warmMeta = {
+    adapter,
+    warmReused: false,
+    allowedToolsHash,
+    systemPromptHash,
+    ...(mintedToken ? { tokenExpiresAtMs } : {}),
+    namespace: core.bootEpoch,
+    launchedWorkspacePermission: permission,
+    launchedSandboxTier: session.sandboxTier,
+    launchedMaxSensitivity: session.maxSensitivity,
+    launchedCwd: session.cwd,
+    launchedWorktreePath: session.worktreePath ?? undefined,
+    ...(credentialFingerprint !== undefined ? { credentialFingerprint } : {}),
+    processReportedCostUsd: 0,
+  }
   return { handle, postStartRun, checkpoint, revokeToken, ...(turnBaseSha ? { turnBaseSha } : {}) }
 }
 
@@ -218,7 +285,8 @@ export function attachExternalRuntimeExecution(
     revokeToken: () => void
   },
 ): HarnessSession {
-  const { session, run, spec, adapter, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
+  const { session, run, spec, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
+  const adapter = handle.warmMeta?.adapter ?? opts.adapter
 
   if (postStartRun.state !== 'running') {
     core.store.updateRunState(postStartRun.runId, 'running', { nowMs: core.nowMs() })
@@ -232,9 +300,11 @@ export function attachExternalRuntimeExecution(
   }
 
   core.runtimeHandles.set(session.sessionId, handle)
-  // Whether this turn carried on the program's own session. A program that cannot resume opens a new one.
-  const resumedNativeSession = Boolean(session.nativeSessionId?.trim())
-    && (handle.nativeSessionId ?? session.nativeSessionId) === session.nativeSessionId
+  // Whether this turn carried on an existing native session (warm reuse, or genuine load/resume).
+  const resumedNativeSession = Boolean(handle.warmMeta?.warmReused)
+    || (handle.resumedNativeSession !== false
+      && Boolean(session.nativeSessionId?.trim())
+      && (handle.nativeSessionId ?? session.nativeSessionId) === session.nativeSessionId)
   const isAcp = isAcpAdapterId(adapter.id)
   const running = core.store.updateSession(
     session.sessionId,
@@ -244,7 +314,7 @@ export function attachExternalRuntimeExecution(
       abortIntent: null,
       model: effectiveModel || handle.appliedModel || session.model,
       appliedModel: handle.appliedModel ?? (isAcp ? null : effectiveModel || null),
-      appliedEvidence: handle.appliedModel ? 'acp_session_config' : handle.appliedEvidence ?? 'runtime_start',
+      appliedEvidence: handle.appliedEvidence ?? (handle.appliedModel ? 'acp_session_config' : 'runtime_start'),
       pid: handle.pid ?? null,
       pgid: handle.pgid ?? null,
       nativeSessionId: handle.nativeSessionId ?? session.nativeSessionId,
@@ -274,14 +344,35 @@ export function attachExternalRuntimeExecution(
   const execPromise = (async () => {
     // Chief ASK owns its transcript and strips the recalled history from the question.
     const persistChat = isAcp && !(spec && isChiefSpec(spec))
+    const keepWarm = shouldKeepAcpSessionWarm(isAcp, adapter, session, spec)
     let outputText = ''
     let terminalHandled = false
+    let fatalProcessFailure = false
     const extToolsUsed: string[] = []
     const extSteps: string[] = []
     const extFailedByTool = new Map<string, string>()
     const extFailedCallsAndFixes: Array<{ tool?: string; error?: string; fix?: string }> = []
     const toolCallIds: string[] = []
     let contextUsage: { used: number; size: number; costUsd?: number } | null = null
+    let lastContextCostUsd: number | undefined
+    const heartbeatTimer = setInterval(() => {
+      if (core.closed) return
+      const elapsedMs = Math.max(0, core.nowMs() - opts.nowMs)
+      core.recordProgress(session.sessionId, `heartbeat:${elapsedMs}`)
+      if (opts.onEvent) {
+        void Promise.resolve().then(() => opts.onEvent!({
+          type: 'heartbeat',
+          sessionId: session.sessionId,
+          runId: session.runId,
+          runtimeId: adapter.id,
+          ts: new Date(core.nowMs()).toISOString(),
+          elapsedMs,
+        })).catch(err => {
+          process.stderr.write(`[supamec][external-runtime] Heartbeat callback error: ${err instanceof Error ? err.message : String(err)}\n`)
+        })
+      }
+    }, 15_000)
+    heartbeatTimer.unref?.()
     const emitExtTrajectory = (outcome: 'success' | 'failed' | 'stopped', summaryText: string, evidence?: { verdict: string, evidenceIds?: readonly string[] } | null): void => {
       emitTrajectoryLearningSignal(core, {
         session,
@@ -297,6 +388,23 @@ export function attachExternalRuntimeExecution(
         outcome,
         ...(evidence ? { verdict: evidence.verdict } : {}),
       })
+    }
+    const applyAbortedOutcome = (sess: HarnessSession, reason: string, evNow: number): void => {
+      terminalHandled = true
+      core.flushDeltaBuffer(session.sessionId)
+      const shouldStop = sess.abortIntent === 'kill' || sess.abortIntent === 'stop_run' || sess.state === 'stopped'
+      core.store.updateSession(session.sessionId, {
+        state: shouldStop ? 'stopped' : 'waiting', hasLiveExec: false, abortIntent: null, pid: null, pgid: null,
+        ...(shouldStop ? {} : { blockedReason: null }), summary: reason.slice(0, 400) || sess.summary,
+      }, evNow)
+      core.emitAndRecordEvent({
+        runId: session.runId, sessionId: session.sessionId,
+        kind: shouldStop ? 'runtime.aborted' : 'runtime.interrupted', taintTags: sess.taintTags,
+        payload: shouldStop ? { reason, abortIntent: sess.abortIntent ?? 'kill' } : { reason, nativeSessionId: sess.nativeSessionId },
+        nowMs: evNow,
+        canonicalSse: { event: 'session.state', payload: { state: shouldStop ? 'stopped' : 'waiting', reason } },
+      })
+      emitExtTrajectory('stopped', reason)
     }
     try {
       if (persistChat) core.store.appendTranscriptMessage(session.sessionId, { role: 'user', content: prompt }, opts.nowMs)
@@ -396,14 +504,20 @@ export function attachExternalRuntimeExecution(
             nowMs: evNow,
           })
         } else if (ev.type === 'usage') {
-          contextUsage = { used: ev.used, size: ev.size, ...(ev.costUsd !== undefined ? { costUsd: ev.costUsd } : {}) }
+          if (ev.costUsd !== undefined) lastContextCostUsd = ev.costUsd
+          contextUsage = { used: ev.used, size: ev.size, ...(lastContextCostUsd !== undefined ? { costUsd: lastContextCostUsd } : {}) }
         } else if (ev.type === 'completed') {
+          const latestBeforeComplete = core.store.getSession(session.sessionId) ?? current
+          if (latestBeforeComplete.state === 'stopped' || latestBeforeComplete.abortIntent) {
+            applyAbortedOutcome(latestBeforeComplete, latestBeforeComplete.abortIntent ?? 'aborted', evNow)
+            break
+          }
           terminalHandled = true
           core.flushDeltaBuffer(session.sessionId)
           const turnEvidence = isAcp
             ? await recordAgentTurnEvidence(core, {
-                session: current,
-                nativeSessionId: ev.nativeSessionId ?? current.nativeSessionId ?? null,
+                session: latestBeforeComplete,
+                nativeSessionId: ev.nativeSessionId ?? latestBeforeComplete.nativeSessionId ?? null,
                 finalText: ev.text?.trim() || outputText.trim(),
                 stopReason: ev.stopReason ?? null,
                 ...(opts.turnBaseSha ? { baseSha: opts.turnBaseSha } : {}),
@@ -419,25 +533,29 @@ export function attachExternalRuntimeExecution(
                 ? Math.max(0, Math.floor(extUsage.totalTokens))
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
           const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
-            && current.budgetTokens > 0 && current.usedTokens + rawTotalTokens >= current.budgetTokens
-          // A usage_update reports the cost of the native session. A program that resumes one reports
-          // the total so far, so only its growth belongs to this turn; one that opens a new session
-          // every turn reports this turn alone, and a count that fell back is a fresh one too.
-          const reportedCostUsd = contextUsage?.costUsd
-          const priorCostUsd = current.costUsd ?? 0
-          const costDelta = typeof reportedCostUsd !== 'number' || !Number.isFinite(reportedCostUsd)
-            ? 0
-            : resumedNativeSession && reportedCostUsd >= priorCostUsd
-              ? reportedCostUsd - priorCostUsd
-              : Math.max(0, reportedCostUsd)
+            && latestBeforeComplete.budgetTokens > 0 && latestBeforeComplete.usedTokens + rawTotalTokens >= latestBeforeComplete.budgetTokens
+          const costInfo = computeExternalTurnCostDelta(core, {
+            runId: session.runId,
+            sessionId: session.sessionId,
+            nativeSessionId: ev.nativeSessionId ?? handle.nativeSessionId ?? latestBeforeComplete.nativeSessionId,
+            handle,
+            resumedNativeSession,
+            reportedCostUsd: contextUsage?.costUsd,
+            completedCostUsd: extUsage?.costUsd,
+          })
+          const costDelta = costInfo.costDelta
           const maxCostUsd = spec?.budget?.maxCostUsd
           const overCost = maxCostUsd !== undefined && maxCostUsd > 0
-            && (current.costUsd ?? 0) + costDelta >= maxCostUsd
+            && (latestBeforeComplete.costUsd ?? 0) + costDelta >= maxCostUsd
           const stop = ev.stopReason === 'max_turn_requests' ? 'max_turns'
             : overTokens ? 'max_tokens' : overCost ? 'budget_exceeded' : ev.stopReason
           const notice = persistChat && stop ? limitNotice(stop, 1, overCost) : ''
           const finalText = [ev.text?.trim() || outputText.trim(), notice].filter(Boolean).join('\n\n')
-          core.store.runInTransaction(() => {
+          const txOutcome = core.store.runInTransaction((): { aborted: true; sess: HarnessSession } | { aborted: false; sess: HarnessSession } => {
+            const fresh = core.store.getSession(session.sessionId)
+            if (!fresh || fresh.state === 'stopped' || fresh.abortIntent) {
+              return { aborted: true, sess: fresh ?? latestBeforeComplete }
+            }
             if (persistChat && finalText) {
               core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: finalText }, evNow)
             }
@@ -454,57 +572,59 @@ export function attachExternalRuntimeExecution(
               },
               evNow,
             )
-            if (current.state !== 'stopped') {
-              const pendingModel =
-                current.desiredModel && current.desiredModel !== current.model
-                  ? current.desiredModel
-                  : current.model
-              core.store.updateSession(
-                session.sessionId,
-                {
-                  state: 'waiting',
-                  hasLiveExec: false,
-                  abortIntent: null,
-                  model: pendingModel,
-                  ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
-                  summary: finalText.slice(0, 600) || current.summary,
-                  blockedReason: null,
-                },
-                evNow,
-              )
-            }
-            if (current.parentSessionId && current.state !== 'stopped') {
+            const pendingModel = fresh.desiredModel && fresh.desiredModel !== fresh.model ? fresh.desiredModel : fresh.model
+            core.store.updateSession(
+              session.sessionId,
+              {
+                state: 'waiting',
+                hasLiveExec: false,
+                abortIntent: null,
+                model: pendingModel,
+                ...(ev.nativeSessionId ? { nativeSessionId: ev.nativeSessionId } : {}),
+                summary: finalText.slice(0, 600) || fresh.summary,
+                blockedReason: null,
+              },
+              evNow,
+            )
+            if (fresh.parentSessionId) {
               mailbox.enqueueWakeup({
-                targetSessionId: current.parentSessionId,
+                targetSessionId: fresh.parentSessionId,
                 sourceSessionId: session.sessionId,
                 priority: 3,
                 kind: 'child_completed',
                 payload: {
                   childSessionId: session.sessionId,
-                  role: current.role,
+                  role: fresh.role,
                   summary: finalText.slice(0, 300),
                   ...(turnEvidence ? { evidence: turnEvidence } : {}),
                 },
                 dedupeKey: `child_done:${session.sessionId}:${evNow}`,
               })
             }
+            return { aborted: false, sess: fresh }
           })
+          if (txOutcome.aborted) {
+            applyAbortedOutcome(txOutcome.sess, txOutcome.sess.abortIntent ?? 'aborted', evNow)
+            break
+          }
+          const completedSess = txOutcome.sess
           core.emitAndRecordEvent({
             runId: session.runId,
             sessionId: session.sessionId,
             kind: 'runtime.completed',
-            taintTags: current.taintTags,
+            taintTags: completedSess.taintTags,
             payload: {
               chars: finalText.length,
-              nativeSessionId: ev.nativeSessionId ?? current.nativeSessionId,
+              nativeSessionId: ev.nativeSessionId ?? completedSess.nativeSessionId,
               stopReason: ev.stopReason ?? null,
               ...(contextUsage ? { contextUsage } : {}),
+              ...(costInfo.reportedNativeCostUsd !== undefined ? { reportedNativeCostUsd: costInfo.reportedNativeCostUsd } : {}),
               ...(turnEvidence ? { evidence: turnEvidence } : {}),
             },
             nowMs: evNow,
             canonicalSse: {
               event: 'session.state',
-              payload: { state: current.state === 'stopped' ? 'stopped' : 'waiting', hasLiveExec: false },
+              payload: { state: 'waiting', hasLiveExec: false },
             },
           })
           if (postToBoard && finalText) {
@@ -516,73 +636,16 @@ export function attachExternalRuntimeExecution(
               trustTag: 'agent_dreamed',
             })
           }
-          emitExtTrajectory(notice ? 'stopped' : 'success', finalText || current.summary || '', turnEvidence)
+          emitExtTrajectory(notice ? 'stopped' : 'success', finalText || completedSess.summary || '', turnEvidence)
           core.store.returnSessionUnusedBudget(session.sessionId, evNow)
           break
         } else if (ev.type === 'aborted') {
-          terminalHandled = true
-          core.flushDeltaBuffer(session.sessionId)
-          const shouldStop =
-            current.abortIntent === 'kill' ||
-            current.abortIntent === 'stop_run' ||
-            current.state === 'stopped'
-          if (shouldStop) {
-            core.store.updateSession(
-              session.sessionId,
-              {
-                state: 'stopped',
-                hasLiveExec: false,
-                abortIntent: null,
-                pid: null,
-                pgid: null,
-                summary: ev.reason.slice(0, 400),
-              },
-              evNow,
-            )
-            core.emitAndRecordEvent({
-              runId: session.runId,
-              sessionId: session.sessionId,
-              kind: 'runtime.aborted',
-              taintTags: current.taintTags,
-              payload: { reason: ev.reason, abortIntent: current.abortIntent ?? 'kill' },
-              nowMs: evNow,
-              canonicalSse: {
-                event: 'session.state',
-                payload: { state: 'stopped', reason: ev.reason },
-              },
-            })
-          } else {
-            core.store.updateSession(
-              session.sessionId,
-              {
-                state: 'waiting',
-                hasLiveExec: false,
-                abortIntent: null,
-                pid: null,
-                pgid: null,
-                blockedReason: null,
-                summary: ev.reason.slice(0, 400) || current.summary,
-              },
-              evNow,
-            )
-            core.emitAndRecordEvent({
-              runId: session.runId,
-              sessionId: session.sessionId,
-              kind: 'runtime.interrupted',
-              taintTags: current.taintTags,
-              payload: { reason: ev.reason, nativeSessionId: current.nativeSessionId },
-              nowMs: evNow,
-              canonicalSse: {
-                event: 'session.state',
-                payload: { state: 'waiting', reason: ev.reason },
-              },
-            })
-          }
-          emitExtTrajectory('stopped', ev.reason)
+          applyAbortedOutcome(current, ev.reason, evNow)
           break
         } else if (ev.type === 'error') {
           if (ev.fatal !== false) {
             terminalHandled = true
+            if (ev.code === 'agent_exited' || ev.code === 'spawn_error') fatalProcessFailure = true
             core.flushDeltaBuffer(session.sessionId)
             const notice = persistChat && ev.code === 'timeout' ? limitNotice('timeout', 1) : ''
             const stopText = notice ? [outputText.trim(), notice].filter(Boolean).join('\n\n') : ''
@@ -634,24 +697,39 @@ export function attachExternalRuntimeExecution(
         recordRunningSessionFailure(core, mailbox, session.sessionId, msg)
       }
     } finally {
-      opts.revokeToken()
+      clearInterval(heartbeatTimer)
       core.flushDeltaBuffer(session.sessionId)
       core.runtimeHandles.delete(session.sessionId)
-      if (!core.closed) {
+      const latestSess = !core.closed
+        ? (() => {
+            try { return core.store.getSession(session.sessionId) }
+            catch (err) { if (!isClosedSqliteError(err)) throw err; return null }
+          })()
+        : null
+      if (!core.closed && latestSess && (latestSess.state === 'stopped' || latestSess.state === 'blocked' || latestSess.state === 'waiting')) {
         try {
-          const latestSess = core.store.getSession(session.sessionId)
-          if (latestSess && (latestSess.state === 'stopped' || latestSess.state === 'blocked' || latestSess.state === 'waiting')) {
-            core.store.returnSessionUnusedBudget(session.sessionId, core.nowMs())
-          }
+          core.store.returnSessionUnusedBudget(session.sessionId, core.nowMs())
         } catch (err) {
           if (!isClosedSqliteError(err)) throw err
         }
       }
-      try {
-        await adapter.dispose(handle)
-      } catch {
-        // best-effort cleanup
-      }
+      await releaseOrParkAcpHandle({
+        namespace: handle.warmMeta?.namespace ?? core.bootEpoch,
+        keepWarm,
+        closed: core.closed,
+        fatalProcessFailure,
+        latestSession: latestSess,
+        spec,
+        run,
+        adapter,
+        handle,
+        effectiveModel,
+        allowedToolsHash: handle.warmMeta?.allowedToolsHash ?? '',
+        systemPromptHash: handle.warmMeta?.systemPromptHash ?? '',
+        ...(handle.warmMeta?.tokenExpiresAtMs !== undefined ? { tokenExpiresAtMs: handle.warmMeta.tokenExpiresAtMs } : {}),
+        revokeToken: opts.revokeToken,
+        nowMs: core.nowMs(),
+      })
       try {
         if (!core.closed && opts.checkpoint) {
           await core.store.workspaceCheckpoints.complete(opts.checkpoint)

@@ -7,6 +7,7 @@ import type {
   ModelRequest,
   StreamChunk,
 } from '../ports.ts'
+import { fetchWithInstallProxy } from '../runtime/programs/install.ts'
 import { ModelFailure, ModelPolicyViolationError } from './structured.ts'
 import { captureCompatCase } from './compat/cases.ts'
 import { hasProviderSecret } from './credentials.ts'
@@ -33,7 +34,6 @@ import {
   generateStructuredWithRouter,
   type RouterExecutionContext,
 } from './router/http-transport.ts'
-import { agentStructured, agentTurn, agentStream } from './router/agent-transport.ts'
 import { resolveSdkModelForRouter } from './router/sdk-transport.ts'
 import {
   budgetLimits,
@@ -137,7 +137,10 @@ export class ModelRouter implements ChatModelPort {
     this.options = options
     this.role = options.role ?? 'triage'
     this.store = options.providersStore ?? loadProvidersStore(options.stateDir)
-    this.transport = options.transport ?? fetch
+    this.transport = options.transport ?? ((input, init) => {
+      const targetUrl = input instanceof Request ? input.url : String(input)
+      return fetchWithInstallProxy(targetUrl, { proxyUrl: this.store?.proxyUrl }, init)
+    })
     this.sleep = options.sleep ?? delay
     this.now = options.now ?? (() => Date.now())
 
@@ -150,10 +153,13 @@ export class ModelRouter implements ChatModelPort {
     this.structured = {
       get model() { return routerRef.model },
       async generate<T>(req: ModelRequest<T>): Promise<T> {
-        const out = await routerRef.generateStructured(req)
+        let resolvedModel = routerRef.model
+        const out = await routerRef.generateStructured({ ...req, onResolvedModel: m => { resolvedModel = m } })
         const captureDir = routerRef.options.compatCaptureDir
         if (captureDir) {
-          try { captureCompatCase(captureDir, req, out, routerRef.model, routerRef.now()) } catch { /* capture is best effort */ }
+          try { captureCompatCase(captureDir, req, out, resolvedModel, routerRef.now()) } catch (err) {
+            process.stderr.write(`[supamec][model-router] compat capture failed: ${err instanceof Error ? err.message : String(err)}\n`)
+          }
         }
         return out
       },
@@ -441,10 +447,31 @@ export class ModelRouter implements ChatModelPort {
 
     for (const fb of globalFallbacks) targets.push(fb)
 
+    const autoFailoverTargets: RoleRouteTarget[] = []
+    // A7: Automatic failover to secondary saved authenticated connections ONLY on 429/quota exhaustion.
+    if (!this.options.disableAutoFailover && targets.length > 0) {
+      const primaryId = targets[0]!.providerId.trim().toLowerCase()
+      for (const secondary of this.providers.values()) {
+        if (!secondary.enabled || secondary.id === primaryId || !secondary.grantVersion) continue
+        const fallbackModel = secondary.defaultModel?.trim() || secondary.models[0]?.trim()
+        if (!fallbackModel) continue
+        if ((secondary.authCommand || !isLoopbackUrl(secondary.baseUrl)) && !hasProviderSecret(secondary, this.options)) continue
+        if (sensitivity !== 'normal' && !this.isRouteFirstParty(secondary.id, fallbackModel)) continue
+        autoFailoverTargets.push({ providerId: secondary.id, model: fallbackModel })
+      }
+    }
+
     const deduped: ResolvedRouteCandidate[] = []
     const seen = new Set<string>()
     for (const t of targets) {
       const c = this.toCandidate(t)
+      const key = `${c.providerId}\0${c.model}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(c)
+    }
+    for (const t of autoFailoverTargets) {
+      const c = { ...this.toCandidate(t), failoverOnlyOnQuota: true as const }
       const key = `${c.providerId}\0${c.model}`
       if (seen.has(key)) continue
       seen.add(key)
@@ -462,22 +489,24 @@ export class ModelRouter implements ChatModelPort {
     modelId: string,
     opts: { sensitivity?: 'normal' | 'l4' | 'unknown', runId?: string } = {},
   ): LanguageModelV4Like {
-    if (this.options.getPrograms) throw new ModelFailure('route')
     return resolveSdkModelForRouter(this.executionContext, providerId, modelId, opts)
   }
 
-  generateStructured<T>(req: ModelRequest<T> & { runId?: string }): Promise<T> {
-    if (this.options.getPrograms) return agentStructured(this.executionContext, req)
+  /**
+   * Direct cached HTTP/SSE wire lane (A5 Mode b): real SSE streaming, multi-tool calls,
+   * KV prompt-cache hits, `extractJsonText` fence stripping, Retry-After backoff, and failover.
+   */
+  generateStructured<T>(
+    req: ModelRequest<T> & { runId?: string; onResolvedModel?: (modelId: string) => void },
+  ): Promise<T> {
     return generateStructuredWithRouter(this.executionContext, req)
   }
 
   turn(request: ChatTurnRequest & { runId?: string }): Promise<ChatTurnResponse> {
-    if (this.options.getPrograms) return agentTurn(this.executionContext, request)
     return executeTurnWithRouter(this.executionContext, request)
   }
 
   streamTurn(request: ChatTurnRequest & { runId?: string }): AsyncIterable<StreamChunk> {
-    if (this.options.getPrograms) return agentStream(this.executionContext, request)
     return executeStreamTurnWithRouter(this.executionContext, request)
   }
 }

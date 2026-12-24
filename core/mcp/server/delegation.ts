@@ -1,6 +1,9 @@
 import { z } from 'zod'
 import type { McpShapeTool } from '../../chief/tools.ts'
+import { canChiefDelegate, isChiefSpec } from '../../harness/chief-spec.ts'
 import { delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
+import type { HarnessSession } from '../../harness/schema.ts'
+import { canDelegate } from '../../sessions/dispatch.ts'
 import type { CoreMcpServerOptions } from './core-server.ts'
 
 export function rosterTool(tool: McpShapeTool): McpShapeTool {
@@ -21,12 +24,37 @@ export function rosterTool(tool: McpShapeTool): McpShapeTool {
 
 export const DELEGATION_TOOLS = ['invoke_subagent', 'harness_spawn', 'send_message', 'spawn', 'run_workflow']
 
+/**
+ * Decouples Chief delegation from `workspacePermission === 'read_only'` (A1, G4):
+ * Chief stays read-only on repo files directly while retaining permission to spawn
+ * writable worktree helpers from the owner's roster.
+ */
+export function canSessionDelegate(
+  options: CoreMcpServerOptions,
+  owner: string,
+  session: HarnessSession,
+): boolean {
+  const { harness } = options
+  if (!harness) return false
+  const spec = session.agentSpecId ? harness.store.getAgentSpec(session.agentSpecId) : null
+  if (spec && isChiefSpec(spec)) {
+    return canChiefDelegate(spec, session, {
+      owner,
+      activelyExecuting: harness.isSessionActivelyExecuting(session.sessionId),
+    })
+  }
+  return canDelegate(options, owner, session)
+}
+
 export function checkDelegate(options: CoreMcpServerOptions, name: string, args: Record<string, unknown>): void {
   const { binding, owner, harness } = options
   if (!binding || !harness) return
   if (!DELEGATION_TOOLS.includes(name)) return
   const parent = harness.store.getSession(binding.sessionId)
   if (!parent || parent.runId !== binding.runId) throw new Error('Foreground session required')
+  if (!canSessionDelegate(options, owner, parent)) {
+    throw new Error('Delegation is not permitted for this session')
+  }
   const caller = delegationActor(parent)
   const assertRosterSpec = (specId: unknown, overrides?: Record<string, unknown>): void => {
     const refusal = refuseDispatch(harness.store, owner, caller, {

@@ -1,5 +1,4 @@
-import { canDelegate } from '../../sessions/dispatch.ts'
-import { checkDelegate, rosterTool } from './delegation.ts'
+import { canSessionDelegate, checkDelegate, rosterTool } from './delegation.ts'
 import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
 import { checkMcpPolicy } from './policy.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
@@ -89,6 +88,8 @@ export interface CoreMcpServerOptions {
     snapshotActiveTools?(): readonly McpShapeTool[]
     onCapabilitiesChanged?(listener: (ev: { tools?: boolean; resources?: boolean }) => void | Promise<void>): () => void
   }
+  /** Optional provider of dynamic `app.<id>.<action>` Chief tools from installed directory apps (H6, A1). */
+  appActionTools?: () => readonly McpShapeTool[]
   onNotification?: (notification: McpListChangedJsonRpcNotification) => void | Promise<void>
   serverName?: string
   serverVersion?: string
@@ -115,37 +116,63 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   const maxSensCeiling = options.maxSensitivity ?? 'normal'
   const getPackRuntime = (): CoreMcpServerOptions['packRuntime'] =>
     options.packRuntime ?? (options.store?.context?.packRegistry?.runtime as CoreMcpServerOptions['packRuntime'])
-  const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools)
+  const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools || options.appActionTools)
 
   const sourceTools = (): readonly McpShapeTool[] => {
     if (options.tools) {
       return filterStandaloneMcpTools(options.tools, options.allowedTools, options.toolsDeny, maxSensCeiling)
     }
+    let collected: readonly McpShapeTool[]
     if (options.toolPlane) {
-      return options.toolPlane.toMcpTools({
+      const planeTools = options.toolPlane.toMcpTools({
         ...(options.allowedTools !== undefined ? { allowedTools: options.allowedTools } : {}),
         ...(options.toolsDeny !== undefined ? { toolsDeny: options.toolsDeny } : {}),
         maxSensitivity: maxSensCeiling,
       })
-    }
-    let standalone: readonly McpShapeTool[]
-    if (useExtended) {
-      standalone = createCoreExtendedMcpTools()
-    } else if (options.skillLoader) {
-      const ext = createCoreExtendedMcpTools()
-      const skillTools = ext.filter(
-        t => t.name === 'read_skill' || t.name === 'read_skill_reference' || t.name === 'run_skill_script',
-      )
-      standalone = [...createChiefTools(), ...skillTools]
+      // Supplement with built-in Chief extended tools (matters, clues, declarative builders)
+      // when allowed and not already registered on toolPlane.
+      const seenPlane = new Set(planeTools.map(t => t.name))
+      const extra = useExtended
+        ? filterStandaloneMcpTools(
+            createCoreExtendedMcpTools().filter(t => !seenPlane.has(t.name)),
+            options.allowedTools,
+            options.toolsDeny,
+            maxSensCeiling,
+          )
+        : []
+      collected = [...planeTools, ...extra]
     } else {
-      standalone = createChiefTools()
+      let standalone: readonly McpShapeTool[]
+      if (useExtended) {
+        standalone = createCoreExtendedMcpTools()
+      } else if (options.skillLoader) {
+        const ext = createCoreExtendedMcpTools()
+        const skillTools = ext.filter(
+          t => t.name === 'read_skill' || t.name === 'read_skill_reference' || t.name === 'run_skill_script',
+        )
+        standalone = [...createChiefTools(), ...skillTools]
+      } else {
+        standalone = createChiefTools()
+      }
+      const packSnap = getPackRuntime()?.snapshotActiveTools?.()
+      if (packSnap && packSnap.length > 0) {
+        const seen = new Set(standalone.map(t => t.name))
+        standalone = [...standalone, ...packSnap.filter(t => !seen.has(t.name))]
+      }
+      collected = filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
     }
-    const packSnap = getPackRuntime()?.snapshotActiveTools?.()
-    if (packSnap && packSnap.length > 0) {
-      const seen = new Set(standalone.map(t => t.name))
-      standalone = [...standalone, ...packSnap.filter(t => !seen.has(t.name))]
+    const appTools = options.appActionTools?.()
+    if (appTools && appTools.length > 0) {
+      const seen = new Set(collected.map(t => t.name))
+      const extraApps = filterStandaloneMcpTools(
+        appTools.filter(t => !seen.has(t.name)),
+        options.allowedTools,
+        options.toolsDeny,
+        maxSensCeiling,
+      )
+      return [...collected, ...extraApps]
     }
-    return filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
+    return collected
   }
   const { binding, harness } = options
   const resolveTools = () => binding && harness ? sourceTools().map(rosterTool) : sourceTools()
@@ -229,7 +256,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     if (!session || session.runId !== binding.runId || session.state === 'stopped') return []
     if (!run || run.owner !== options.owner || run.state === 'stopped' || run.outboxFrozen) return []
     const allowed = harness.resolveSessionAllowedTools(session, tools.map(tool => tool.name))
-    if ([...HELPER_STRIPPED_TOOLS].some(name => allowed.has(name)) && !canDelegate(options, options.owner, session)) {
+    if ([...HELPER_STRIPPED_TOOLS].some(name => allowed.has(name)) && !canSessionDelegate(options, options.owner, session)) {
       for (const name of HELPER_STRIPPED_TOOLS) allowed.delete(name)
     }
     return tools.filter(tool => allowed.has(tool.name))
@@ -465,11 +492,15 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       sendViaServer: () => Promise<void>,
     ): Promise<void> => {
       if (server.transport) {
-        await sendViaServer().catch(() => undefined)
+        await sendViaServer().catch(err => {
+          process.stderr.write(`[supamec][mcp-server] Notification send via primary transport failed (${msg.method}): ${err instanceof Error ? err.message : String(err)}\n`)
+        })
       }
       for (const tr of [...connectedTransports]) {
         if (tr !== server.transport) {
-          await tr.send(msg).catch(() => undefined)
+          await tr.send(msg).catch(err => {
+            process.stderr.write(`[supamec][mcp-server] Notification send via secondary transport failed (${msg.method}): ${err instanceof Error ? err.message : String(err)}\n`)
+          })
         }
       }
       if (options.onNotification) await options.onNotification(msg)

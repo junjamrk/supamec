@@ -1,5 +1,5 @@
 import { ProviderOutput } from './provider-output.ts'
-import { ModelFailure } from '../structured.ts'
+import { ModelFailure, safeCancelBody } from '../structured.ts'
 import { environmentKeyFor } from './discovery.ts'
 import type { SdkTransportContext } from './sdk-transport.ts'
 import type { NormalizedProvider } from './types.ts'
@@ -53,7 +53,7 @@ function rejectEcho(secret: string): TransformStream<Uint8Array, Uint8Array> {
 async function safeResponse(response: Response, secret?: string): Promise<Response> {
   if (!response.ok) {
     // Neither the provider's error body nor its status text is safe for the SDK's diagnostics.
-    await response.body?.cancel()
+    await safeCancelBody(response)
     const retryAfter = response.headers.get('retry-after')
     const headers = retryAfter && !(secret && retryAfter.includes(secret)) ? { 'retry-after': retryAfter } : undefined
     return new Response(null, { status: response.status, headers })

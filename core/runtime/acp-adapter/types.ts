@@ -1,10 +1,19 @@
 import type { ClientConnection } from '@agentclientprotocol/sdk'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import type { ModelPricing } from '../../model/router/types.ts'
 import type { UsageLedger } from '../../model/usage.ts'
-import type { AsyncEventQueue, RuntimeEvent, RuntimeSessionHandle } from '../adapter.ts'
+import type { AsyncEventQueue, RuntimeEvent, RuntimePermissionBridge, RuntimeSessionHandle } from '../adapter.ts'
 import type { SandboxBinaryResolver } from '../sandbox.ts'
 import type { AcpToolScope, AcpWorkspace } from './client-policy.ts'
 import type { SelectControl } from './protocol.ts'
+
+export interface AcpUsageAttribution {
+  readonly provider: string
+  readonly sourceKind: 'metered' | 'local' | 'subscription'
+  readonly program?: string
+  readonly pricing?: ModelPricing
+  readonly resolvePricing?: (model: string) => ModelPricing | undefined
+}
 
 export type SpawnProcessFn = (
   command: string,
@@ -28,6 +37,10 @@ export interface AcpRuntimeAdapterOptions extends Partial<AcpAgentConfig> {
   /** 代理不保存会话时，仅在当前进程中使用协议会话号。 */
   ephemeral?: boolean
   getUsage?: () => UsageLedger | undefined
+  /** Optional usage attribution for API-key-injected ACP adapters (metered/local provider + pricing). */
+  usageAttribution?: AcpUsageAttribution
+  /** Internal flag set ONLY by KeyInjectedAgentAdapter after verifying a strict loopback endpoint. */
+  allowLocalOnlyL4?: boolean
   rpcTimeoutMs?: number
   /** How long a cancelled turn may take to report `cancelled` before the process is torn down. */
   cancelGraceMs?: number
@@ -44,6 +57,9 @@ export interface AcpTurn {
   readonly permissions: Set<Promise<unknown>>
   readonly toolScopes: Map<string, AcpToolScope>
   readonly writeGrants: Map<string, string>
+  /** Snapshot of model & pricing captured when the turn starts so mid-turn switchModel never mixes tariffs. */
+  readonly activeModel: string
+  readonly pricing?: ModelPricing
   done: Promise<void>
   text: string
   endedBy?: TurnEnd
@@ -63,8 +79,11 @@ export interface AcpSessionState {
   model: SelectControl | null
   turn: AcpTurn | null
   turnTimeoutMs?: number
+  permissionBridge?: RuntimePermissionBridge
+  readOnly: boolean
   timeoutTimer?: NodeJS.Timeout
   closing: boolean
   disposed: boolean
   exited: boolean
+  warmIdle?: boolean
 }

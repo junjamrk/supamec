@@ -1,4 +1,5 @@
 import type { ProgramDirectory } from '../../runtime/programs.ts'
+import { validateProxyUrl, validateRegistryUrl } from '../../runtime/programs/install.ts'
 import { decisionApi, keyAgent, sourceSelection } from '../connection-types.ts'
 import { z } from 'zod'
 import type { UsageLedger } from '../usage.ts'
@@ -136,6 +137,9 @@ export const providersStoreSchema = z.object({
   reading: sourceSelection.optional(),
   shadow: sourceSelection.optional(),
   subscriptions: z.array(z.string()).optional(),
+  /** Optional HTTP/HTTPS proxy URL and npm registry mirror for installs & provider requests (A7). */
+  proxyUrl: z.string().refine(v => Boolean(validateProxyUrl(v)), 'Expected http or https proxy URL').optional(),
+  npmRegistry: z.string().refine(v => Boolean(validateRegistryUrl(v)), 'Expected https or loopback npm registry URL').optional(),
   version: z.number().int().positive().default(1),
   activeProviderId: z.string().min(1).optional(),
   activeModel: z.string().default(''),
@@ -196,6 +200,8 @@ export interface ModelRouterOptions extends BudgetLimits {
   /** Required for execution. Route inspection and discovery never open a ledger. */
   getUsage?: () => UsageLedger | undefined
   getPrograms?: () => ProgramDirectory | undefined
+  /** Disable automatic failover to secondary authenticated connections on 429/quota exhaustion. */
+  disableAutoFailover?: boolean
   stateDir?: string
   providerId?: string
   model?: string
@@ -247,4 +253,6 @@ export interface ResolvedRouteCandidate {
   firstParty: boolean
   baseUrl?: string
   wireApi: 'responses' | 'chat' | 'anthropic'
+  /** True for auto-appended secondary connections: only trigger failover on 429/quota exhaustion. */
+  failoverOnlyOnQuota?: boolean
 }

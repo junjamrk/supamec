@@ -102,6 +102,22 @@ export const providerPresets: readonly ProviderPreset[] = z.array(providerPreset
     ],
   },
   {
+    id: 'aliyun-bailian', name: '阿里云百炼（按量付费）',
+    docsUrl: 'https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope',
+    endpoints: [
+      { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', wireApi: 'chat' },
+      { baseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic/v1', wireApi: 'anthropic' },
+    ],
+  },
+  {
+    id: 'aliyun-bailian-intl', name: 'Alibaba Cloud Model Studio (Intl)',
+    docsUrl: 'https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope',
+    endpoints: [
+      { baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', wireApi: 'chat' },
+      { baseUrl: 'https://dashscope-intl.aliyuncs.com/apps/anthropic/v1', wireApi: 'anthropic' },
+    ],
+  },
+  {
     id: 'aliyun-bailian-coding', name: '阿里云百炼 Coding Plan（包月）',
     docsUrl: 'https://help.aliyun.com/zh/model-studio/coding-plan',
     endpoints: [
@@ -362,7 +378,122 @@ export const providerPresets: readonly ProviderPreset[] = z.array(providerPreset
   },
 ])
 
-function endpoint(input: string): { url: URL, local: boolean } | undefined {
+/**
+ * Curated recommended default chat models per provider preset (A7, §5), so onboarding
+ * never blindly selects `models[0]` (which is often an embedding, legacy, or tiny model).
+ */
+export const CURATED_DEFAULT_MODELS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  openai: ['gpt-5', 'gpt-4.1', 'gpt-4o'],
+  anthropic: ['claude-sonnet-4-5', 'claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-sonnet-latest'],
+  openrouter: ['anthropic/claude-sonnet-4.5', 'anthropic/claude-sonnet-4', 'openai/gpt-4.1', 'deepseek/deepseek-chat-v3-0324'],
+  deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+  'aliyun-bailian': ['qwen-max', 'qwen3-max', 'qwen-plus', 'qwen3-coder-plus', 'qwen-max-latest'],
+  'aliyun-bailian-intl': ['qwen-max', 'qwen3-max', 'qwen-plus', 'qwen3-coder-plus'],
+  'aliyun-bailian-coding': ['qwen3-coder-plus', 'qwen3-max', 'qwen-plus'],
+  'aliyun-bailian-token-plan-cn': ['qwen-max', 'qwen-plus', 'qwen3-coder-plus'],
+  'aliyun-bailian-token-plan-team-cn': ['qwen-max', 'qwen-plus', 'qwen3-coder-plus'],
+  'moonshot-kimi-cn': ['kimi-k2.5', 'kimi-k2-0905-preview', 'kimi-k2-turbo-preview', 'moonshot-v1-auto', 'moonshot-v1-32k'],
+  'moonshot-kimi-global': ['kimi-k2.5', 'kimi-k2-0905-preview', 'kimi-k2-turbo-preview', 'moonshot-v1-auto'],
+  'moonshot-kimi-code': ['kimi-for-coding', 'kimi-k2.5', 'kimi-k2-0905-preview'],
+  'zhipu-glm-cn': ['glm-4.7', 'glm-4.6', 'glm-4.5', 'glm-4-plus'],
+  'zhipu-glm-global': ['glm-4.7', 'glm-4.6', 'glm-4.5', 'glm-4-plus'],
+  'zhipu-coding-plan-cn': ['glm-4.7', 'glm-4.6', 'glm-4.5'],
+  'zai-coding-plan-global': ['glm-4.7', 'glm-4.6', 'glm-4.5'],
+  'volcengine-api': ['doubao-seed-1-6', 'doubao-1-5-pro-32k', 'doubao-pro-32k'],
+  'volcengine-agent-plan': ['doubao-seed-1-6', 'doubao-1-5-pro-32k'],
+  'volcengine-coding-plan': ['doubao-seed-code', 'doubao-seed-1-6'],
+  'minimax-cn': ['MiniMax-M2.5', 'MiniMax-M1', 'MiniMax-Text-01'],
+  'minimax-global': ['MiniMax-M2.5', 'MiniMax-M1', 'MiniMax-Text-01'],
+  'google-gemini-api': ['gemini-2.5-pro', 'gemini-2.5-flash'],
+  'siliconflow-cn': ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen3-235B-A22B', 'Qwen/Qwen2.5-72B-Instruct'],
+  'siliconflow-global': ['deepseek-ai/DeepSeek-V3', 'Qwen/Qwen3-235B-A22B'],
+})
+
+export function isNonChatModel(model: string): boolean {
+  return /(embed|rerank|moderation|whisper|transcri|image|vision-only|tts|audio|realtime|dall-e|video)/iu.test(model)
+}
+
+export function isAvailableChatModel(model: string): boolean {
+  return !isNonChatModel(model) && !/(^|[-_/.:])(nano|mini|tiny|small|[0-7]b)([-_/.:]|$)/iu.test(model)
+}
+
+export function matchPresetIdForUrl(baseUrl: string): string | undefined {
+  const parsed = URL.parse(baseUrl.trim())
+  if (!parsed) return undefined
+  const host = parsed.hostname.toLowerCase()
+  if (host === 'api.openai.com') return 'openai'
+  if (host === 'api.anthropic.com') return 'anthropic'
+  const clean = baseUrl.trim().replace(/\/+$/u, '')
+  for (const preset of providerPresets) {
+    if (preset.endpoints.some(ep => ep.baseUrl === clean)) return preset.id
+  }
+  for (const preset of providerPresets) {
+    if (preset.endpoints.some(ep => {
+      const epUrl = URL.parse(ep.baseUrl)
+      return epUrl && epUrl.hostname.toLowerCase() === host
+    })) {
+      return preset.id
+    }
+  }
+  return undefined
+}
+
+/**
+ * Picks the curated recommended chat model from `availableModels` for a provider preset or base URL,
+ * falling back to the first chat-capable model (excluding embeddings/audio/tiny models) only when
+ * none of the curated models appear in the provider's catalog.
+ */
+export function pickRecommendedModel(
+  providerIdOrBaseUrl: string,
+  availableModels: readonly string[],
+): string | undefined {
+  if (!availableModels.length) return undefined
+  const presetId = CURATED_DEFAULT_MODELS[providerIdOrBaseUrl]
+    ? providerIdOrBaseUrl
+    : matchPresetIdForUrl(providerIdOrBaseUrl)
+  const preferred = presetId ? CURATED_DEFAULT_MODELS[presetId] : undefined
+  if (preferred) {
+    for (const wanted of preferred) {
+      const lower = wanted.toLowerCase()
+      const exact = availableModels.find(m => m.toLowerCase() === lower)
+      if (exact) return exact
+    }
+    for (const wanted of preferred) {
+      const lower = wanted.toLowerCase()
+      const prefix = availableModels.find(m => m.toLowerCase().startsWith(lower + '-') || m.toLowerCase().endsWith('/' + lower))
+      if (prefix && isAvailableChatModel(prefix)) return prefix
+    }
+  }
+  return availableModels.find(isAvailableChatModel)
+    ?? availableModels.find(m => !isNonChatModel(m))
+}
+
+/**
+ * Recognizes strict dotted-quad RFC1918 LAN (`10.*`, `172.16-31.*`, `192.168.*`) and
+ * Tailscale/CGNAT (`100.64.0.0/10`, i.e., `100.64.*`–`100.127.*`) IPv4 literals so
+ * self-hosted Ollama/vLLM servers on LAN or Tailscale can connect over `http://` (A7),
+ * while still strictly blocking cloud metadata (`169.254.*`), `0.*`, link-local, and obfuscated IPs.
+ */
+export function isPrivateLanOrTailscaleHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase()
+  const parts = host.split('.')
+  if (parts.length !== 4) return false
+  const octets: number[] = []
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/u.test(part)) return false
+    const num = Number(part)
+    if (!Number.isInteger(num) || num < 0 || num > 255) return false
+    octets.push(num)
+  }
+  const [b0, b1] = octets as [number, number, number, number]
+  if (b0 === 10) return true
+  if (b0 === 192 && b1 === 168) return true
+  if (b0 === 172 && b1 >= 16 && b1 <= 31) return true
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true
+  return false
+}
+
+function endpoint(input: string): { url: URL, local: boolean, privateLan: boolean } | undefined {
   const raw = input.trim()
   if (raw.length > 2048 || /[\s\x00-\x1f\x7f\\?#{}]/u.test(raw)) return undefined
   // Check the original authority before URL normalizes integer, octal and shortened IPv4 spellings.
@@ -371,17 +502,29 @@ function endpoint(input: string): { url: URL, local: boolean } | undefined {
   const url = URL.parse(raw)
   if (!url || url.port === '0' || url.username || url.password || url.search || url.hash) return undefined
   const local = host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+  const privateLan = !local && isPrivateLanOrTailscaleHost(host) && url.hostname === host
   if (local) {
     // Pin localhost to a literal so a later lookup cannot change the destination.
     if (host === 'localhost') url.hostname = '127.0.0.1'
+  } else if (privateLan) {
+    // Private LAN / Tailscale self-hosted endpoints (Ollama/vLLM) are allowed over http:// or https://.
   } else if (url.protocol !== 'https:' || isPrivateOrLoopbackHost(url.hostname)) {
     return undefined
   }
-  return { url, local }
+  return { url, local, privateLan }
 }
 
 export function isLocalEndpoint(input: string): boolean {
   return endpoint(input)?.local === true
+}
+
+export function isPrivateLanEndpoint(input: string): boolean {
+  return endpoint(input)?.privateLan === true
+}
+
+export function isLocalOrLanEndpoint(input: string): boolean {
+  const parsed = endpoint(input)
+  return Boolean(parsed && (parsed.local || parsed.privateLan))
 }
 
 const ollama: LocalService = { name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', wireApi: 'chat' }

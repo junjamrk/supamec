@@ -18,12 +18,19 @@ export const computerActionSchema = z.discriminatedUnion('kind', [
 
 export type ComputerAction = z.infer<typeof computerActionSchema>
 
+export interface ComputerElementFrame {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 export interface ComputerState {
   appId: string
   windowId: string
   title: string
   verification?: { state: 'verified'; property: string } | { state: 'unverified'; reason: string }
-  elements: Array<{ index: number, role: string, label: string, value?: string, identifier?: string }>
+  elements: Array<{ index: number, role: string, label: string, value?: string, identifier?: string, frame?: ComputerElementFrame }>
 }
 
 export interface ComputerProvider {

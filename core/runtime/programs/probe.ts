@@ -5,10 +5,10 @@ import { z } from 'zod'
 import { programLaunch } from './launch.ts'
 import { managedCommand } from './install.ts'
 import { isProgramCommand } from '../acp-launch.ts'
-import type { ProgramEntry } from './catalog.ts'
+import type { LoginStatusCheck } from './catalog.ts'
 
 type Login = 'ready' | 'signed_out' | 'unknown'
-type LoginCheck = Extract<ProgramEntry, { loginStatus: unknown }>['loginStatus']
+type LoginCheck = LoginStatusCheck
 type Env = Readonly<Record<string, string>>
 
 export interface SearchPath {
@@ -114,19 +114,122 @@ function executable(path: string, isolated: boolean): boolean {
 }
 
 const loginStatus = z.object({ loggedIn: z.boolean() })
+const ANSI_ESCAPE_RE = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/gu
+const USAGE_OR_CLI_ERROR_RE = /(?:^|\n)\s*(?:usage:|commands:|options:|unknown\s+(?:command|flag|option)|invalid\s+(?:flag|option)|error:\s+unknown)/iu
+const POSITIVE_AGY_AUTH_RE = /(?:\b(?:signed\s+in|logged\s+in|authenticated|active\s+(?:account|session)|status\s*:\s*(?:active|logged\s*in|signed\s*in|authenticated)|account\s*:|email\s*:|user\s*:)\b|[^\s@]+@[^\s@]+\.[^\s@]+)/iu
+const POSITIVE_OPENCODE_CRED_RE = /(?:\b(?:oauth|api(?:[-_\s]*key)?|token|bearer|keychain|authenticated|connected|active|configured)\b|^[a-z0-9._-]+\s+(?:oauth|api|key|token|env|configured|active)\b)/iu
 
 function parseLogin(result: Result | undefined, format: LoginCheck['parse']): Login {
   if (!result || (result.code !== 0 && result.code !== 1)) return 'unknown'
+  const stdout = result.stdout.replace(ANSI_ESCAPE_RE, '')
+  const stderr = result.stderr.replace(ANSI_ESCAPE_RE, '')
+  const combined = `${stdout}\n${stderr}`
   if (format === 'pi-models') {
-    if (/^No models available\b/imu.test(result.stdout + '\n' + result.stderr)) return 'signed_out'
-    return result.code === 0 && /^provider\s+model\s+context[^\n]*\n\S+\s+\S+\s+/imu.test(result.stdout) ? 'ready' : 'unknown'
+    if (/^No models available\b/imu.test(combined)) return 'signed_out'
+    return result.code === 0 && /^provider\s+model\s+context[^\n]*\n\S+\s+\S+\s+/imu.test(stdout) ? 'ready' : 'unknown'
   }
   if (format === 'exit-code') {
     if (result.code === 0) return 'ready'
-    return /\bnot logged in\b/iu.test(result.stderr + '\n' + result.stdout) ? 'signed_out' : 'unknown'
+    return /\bnot logged in\b/iu.test(combined) ? 'signed_out' : 'unknown'
+  }
+  const SIGNED_OUT_STATUS_RE = /^(?:signed[_ -]?out|logged[_ -]?out|unauthenticated|not[_ -]?(?:authenticated|logged[_ -]?in|signed[_ -]?in|configured|set)|inactive|none|missing|expired)$/iu
+  const READY_STATUS_RE = /^(?:ready|active|authenticated|logged[_ -]?in|signed[_ -]?in|connected)$/iu
+  const NO_ACCOUNT_VALUE_RE = /\b(?:active\s+account|account|user|email|session)\s*[:=]\s*(?:none|null|n\/a|empty|unset|not\s+(?:set|configured))\b/iu
+  const NO_USER_LOGGED_IN_RE = /\bno\s+(?:user|account|profile|session)(?:\s+(?:is|currently)){0,2}\s+(?:logged\s+in|signed\s+in|authenticated)\b/iu
+  if (format === 'agy-status') {
+    if (USAGE_OR_CLI_ERROR_RE.test(combined)) return 'unknown'
+    if (
+      NO_USER_LOGGED_IN_RE.test(combined)
+      || NO_ACCOUNT_VALUE_RE.test(combined)
+      || /\b(?:not(?:\s+[a-z]+){0,2}\s+(?:logged\s+in|signed\s+in|authenticated)|signed\s+out|logged\s+out|unauthenticated|no(?:\s+[a-z]+){0,2}\s+(?:active\s+)?(?:session|account|credential)s?|login\s+required|(?:authenticated|logged\s+in|signed\s+in|status)\s*[:=]\s*(?:false|no|0|none|signed[_ -]?out|logged[_ -]?out|unauthenticated))\b/iu.test(combined)
+    ) {
+      return 'signed_out'
+    }
+    if (result.code === 1) return 'unknown'
+    try {
+      const json: unknown = JSON.parse(stdout)
+      const parsed = loginStatus.safeParse(json)
+      if (parsed.success) return parsed.data.loggedIn ? 'ready' : 'signed_out'
+      const alt = z.object({ authenticated: z.boolean() }).safeParse(json)
+      if (alt.success) return alt.data.authenticated ? 'ready' : 'signed_out'
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        const statusVal = (json as Record<string, unknown>).status
+        if (typeof statusVal === 'string') {
+          if (SIGNED_OUT_STATUS_RE.test(statusVal.trim())) return 'signed_out'
+          if (READY_STATUS_RE.test(statusVal.trim())) return 'ready'
+        }
+      }
+      return 'unknown'
+    } catch { /* plain text output */ }
+    return POSITIVE_AGY_AUTH_RE.test(stdout.trim()) ? 'ready' : 'unknown'
+  }
+  if (format === 'opencode-auth') {
+    if (USAGE_OR_CLI_ERROR_RE.test(combined)) return 'unknown'
+    if (
+      NO_USER_LOGGED_IN_RE.test(combined)
+      || NO_ACCOUNT_VALUE_RE.test(combined)
+      || /\b(?:no(?:\s+[a-z]+){0,2}\s+(?:active\s+)?(?:credentials?|accounts?|sessions?|providers?)|0\s+credentials|not(?:\s+[a-z]+){0,2}\s+(?:logged\s+in|signed\s+in|authenticated)|signed\s+out|logged\s+out|unauthenticated|no\s+api\s+keys?\b|api\s*[-_\s]*keys?\s*(?:[:=]\s*)?(?:not\s+(?:set|configured)|missing|unset|empty|none|null|false)|none\s+configured|(?:authenticated|logged\s+in|signed\s+in|status)\s*[:=]\s*(?:false|no|0|none|signed[_ -]?out|logged[_ -]?out|unauthenticated))\b/iu.test(combined)
+    ) {
+      return 'signed_out'
+    }
+    if (result.code === 1) return 'unknown'
+    const trimmed = stdout.trim()
+    if (!trimmed) return 'unknown'
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const json: unknown = JSON.parse(trimmed)
+        const isSignedOutEntry = (entry: unknown): boolean => {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
+          const rec = entry as Record<string, unknown>
+          if (rec.authenticated === false || rec.loggedIn === false || rec.configured === false) return true
+          if (typeof rec.status === 'string' && SIGNED_OUT_STATUS_RE.test(rec.status.trim())) return true
+          return false
+        }
+        const isActiveEntry = (entry: unknown, allowStringLeaf: boolean): boolean => {
+          if (allowStringLeaf && typeof entry === 'string') return entry.trim().length > 0 && !SIGNED_OUT_STATUS_RE.test(entry.trim())
+          if (Array.isArray(entry)) return entry.some(item => isActiveEntry(item, true))
+          if (entry && typeof entry === 'object') {
+            if (isSignedOutEntry(entry)) return false
+            return Object.keys(entry as Record<string, unknown>).length > 0
+          }
+          return false
+        }
+        const hasCredentialEntries = (val: unknown, allowStringLeaf: boolean): boolean => {
+          if (Array.isArray(val)) return val.some(item => isActiveEntry(item, true))
+          if (val && typeof val === 'object') {
+            return Object.values(val as Record<string, unknown>).some(entry => isActiveEntry(entry, allowStringLeaf))
+          }
+          return false
+        }
+        if (Array.isArray(json)) return hasCredentialEntries(json, true) ? 'ready' : 'signed_out'
+        if (json && typeof json === 'object') {
+          const obj = json as Record<string, unknown>
+          if ('error' in obj && obj.error) return 'unknown'
+          if (obj.authenticated === false || obj.loggedIn === false) return 'signed_out'
+          if (typeof obj.status === 'string') {
+            if (SIGNED_OUT_STATUS_RE.test(obj.status.trim())) return 'signed_out'
+            if (READY_STATUS_RE.test(obj.status.trim())) return 'ready'
+          }
+          if (obj.authenticated === true || obj.loggedIn === true) return 'ready'
+          if (typeof obj.count === 'number') return obj.count > 0 ? 'ready' : 'signed_out'
+          if ('credentials' in obj) return hasCredentialEntries(obj.credentials, true) ? 'ready' : 'signed_out'
+          if ('providers' in obj) return hasCredentialEntries(obj.providers, true) ? 'ready' : 'signed_out'
+          return hasCredentialEntries(obj, false) ? 'ready' : 'signed_out'
+        }
+        return 'unknown'
+      } catch {
+        return 'unknown'
+      }
+    }
+    const meaningfulLines = trimmed
+      .split(/\r?\n/u)
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !/^(?:[│┌┐└┘─┬┴┼●◆◇\s-]+|credentials|providers|auth\.json|~\/.+|env)$/iu.test(line))
+    if (meaningfulLines.length === 0) return 'unknown'
+    return meaningfulLines.some(line => POSITIVE_OPENCODE_CRED_RE.test(line)) ? 'ready' : 'unknown'
   }
   try {
-    const status = loginStatus.parse(JSON.parse(result.stdout))
+    const status = loginStatus.parse(JSON.parse(stdout))
     if (!status.loggedIn) return 'signed_out'
     return result.code === 0 ? 'ready' : 'unknown'
   } catch {
@@ -156,9 +259,20 @@ export async function searchPath(options: SearchOptions): Promise<SearchPath> {
     const command = managedCommand(state, name)
     return command && executable(command, isolated) ? command : undefined
   }
+  const registryManaged = (id: string) => {
+    if (!state || (isolated && state !== temporary(process.env.MEC_STATE_DIR))) return undefined
+    const candidate = options.overrides?.[id]
+    if (!candidate) return undefined
+    const registryRoot = join(realpathSync(state), 'programs', 'registry') + sep
+    if (!candidate.startsWith(registryRoot)) return undefined
+    return executable(candidate, isolated) ? candidate : undefined
+  }
   return {
     agentEnv: { PATH: env.PATH }, managed,
     available(command) {
+      if (state && command.startsWith(join(realpathSync(state), 'programs', 'registry') + sep)) {
+        return executable(command, isolated)
+      }
       if (state && command.startsWith(join(realpathSync(state), 'programs') + sep)) return managed(basename(command)) === command
       return (!isolated || lookup.includes(dirname(command))) && executable(command, isolated)
     },
@@ -169,6 +283,8 @@ export async function searchPath(options: SearchOptions): Promise<SearchPath> {
           if (executable(command, isolated)) return command
         }
       }
+      const fromRegistry = registryManaged(overrideKey)
+      if (fromRegistry) return fromRegistry
       const custom = options.overrides?.[overrideKey]
       if (!isolated && custom && executable(custom, false)) return custom
       return managed(names[0] ?? '')

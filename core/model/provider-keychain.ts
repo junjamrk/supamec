@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstatSync, realpathSync } from 'node:fs'
+import { accessSync, constants, lstatSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
@@ -15,6 +15,8 @@ const accountName = z.string().regex(/^[a-f0-9]{64}$/u).brand<'ProviderAccount'>
 const secretValue = z.string().min(1).max(8192).regex(/^[^\0\r\n]+$/u)
 type Operation = { op: 'put', secret: string } | { op: 'get' | 'has' | 'remove' }
 const helperName = 'supamec-provider-keychain'
+const SECURITY_CLI = '/usr/bin/security'
+const ERR_SEC_ITEM_NOT_FOUND = 44
 
 function testProcess(): boolean {
   return process.env.MEC_NETWORK_DISABLED === '1' || process.env.NODE_TEST_CONTEXT !== undefined
@@ -25,16 +27,22 @@ function unavailable(): never {
   throw new Error('Provider keychain unavailable')
 }
 
-function helperPath(): string {
+function tryHelperPath(): string | undefined {
   const bundled = process.env.MEC_PROVIDER_HELPER
   if (process.env.MEC_BUNDLED_CORE === '1' && !bundled) unavailable()
   const location = bundled
     ? resolve(import.meta.dirname, '../../../../../MacOS', helperName)
     : resolve(import.meta.dirname, '../../clients/supamec-mac/.build/debug', helperName)
   if (bundled && bundled !== location) unavailable()
-  const binary = realpathSync(location)
-  if (!lstatSync(binary).isFile() || basename(binary) !== helperName) unavailable()
-  return binary
+  try {
+    const binary = realpathSync(location)
+    if (!lstatSync(binary).isFile() || basename(binary) !== helperName) return undefined
+    accessSync(binary, constants.X_OK)
+    return binary
+  } catch {
+    if (bundled) unavailable()
+    return undefined
+  }
 }
 
 function testTarget(target: TemporaryKeychain): TemporaryKeychain {
@@ -75,9 +83,120 @@ function testProfile(binary: string, folder: string): string {
 (deny network*)`
 }
 
-/** One fixed helper, one state-specific service and one item per operation.
- *  No generic vault fallback, PATH lookup, shell, inherited credentials or
- *  keychain enumeration. Constructor is intentionally side-effect free. */
+function quoteSecurityArg(value: string): string {
+  if (/[\0\r\n]/u.test(value)) unavailable()
+  return '"' + value.replaceAll('\\', '\\\\').replaceAll('"', '\\"') + '"'
+}
+
+function parseSecurityPasswordStderr(stderr: string): string | undefined {
+  for (const line of stderr.split(/\r?\n/u)) {
+    // macOS `security find-generic-password -g` prints:
+    // - `password: "0xdeadbeef"` for printable ASCII (even when literal `0x...`!)
+    // - `password: 0x736B...  "..."` (unquoted 0x hex) whenever bytes contain backslashes/non-ASCII/control chars.
+    const hexMatch = /^password:\s+0x([0-9a-f]+)(?:\s|$)/iu.exec(line)
+    if (hexMatch?.[1] && hexMatch[1].length % 2 === 0) {
+      return Buffer.from(hexMatch[1], 'hex').toString('utf8')
+    }
+    const quotedMatch = /^password:\s+"(.*)"$/u.exec(line)
+    if (quotedMatch?.[1] !== undefined) {
+      return quotedMatch[1]
+    }
+  }
+  return undefined
+}
+
+/**
+ * Pure-Node macOS `/usr/bin/security` fallback when the Swift `supamec-provider-keychain`
+ * helper has not yet been built (`npm start` out-of-the-box).
+ * Secrets and unlock passwords are sent exclusively via stdin to `security -i` using hex `-X`
+ * encoding so credentials never appear in `ps` / `argv`.
+ */
+function runSecurityCli(
+  stateDir: string,
+  scope: string,
+  account: string,
+  operation: Operation,
+  temporary?: TemporaryKeychain,
+): string | undefined {
+  const service = `com.supamec.model-provider.${scope}`
+  const keychainArg = temporary ? [temporary.path] : []
+  const env = temporary
+    ? { HOME: dirname(temporary.path), TMPDIR: dirname(temporary.path), PATH: '/usr/bin:/bin' }
+    : { HOME: process.env.HOME, PATH: '/usr/bin:/bin' }
+
+  const runInteractive = (lines: string[]) => {
+    const input = Buffer.from(lines.join('\n') + '\n', 'utf8')
+    try {
+      const child = spawnSync(SECURITY_CLI, ['-i'], {
+        cwd: temporary ? dirname(temporary.path) : stateDir,
+        env,
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        timeout: 8_000,
+        maxBuffer: 32_768,
+      })
+      const stderr = child.stderr ? child.stderr.toString('utf8') : ''
+      if (child.stdout) child.stdout.fill(0)
+      if (child.stderr) child.stderr.fill(0)
+      if (child.error || child.signal || child.status !== 0 || /security:\s/u.test(stderr)) {
+        unavailable()
+      }
+    } finally {
+      input.fill(0)
+    }
+  }
+
+  if (temporary) {
+    runInteractive([`unlock-keychain -p ${quoteSecurityArg(temporary.password)} ${quoteSecurityArg(temporary.path)}`])
+  }
+
+  if (operation.op === 'put') {
+    const hexSecret = Buffer.from(operation.secret, 'utf8').toString('hex')
+    const cmd = [
+      'add-generic-password',
+      '-U',
+      '-s', quoteSecurityArg(service),
+      '-a', quoteSecurityArg(account),
+      '-X', hexSecret,
+      ...(temporary ? [quoteSecurityArg(temporary.path)] : []),
+    ].join(' ')
+    runInteractive([cmd])
+    return ''
+  }
+
+  const baseArgs = operation.op === 'remove'
+    ? ['delete-generic-password', '-s', service, '-a', account, ...keychainArg]
+    : ['find-generic-password', '-s', service, '-a', account, '-g', ...keychainArg]
+
+  const child = spawnSync(SECURITY_CLI, baseArgs, {
+    cwd: temporary ? dirname(temporary.path) : stateDir,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 8_000,
+    maxBuffer: 65_536,
+  })
+  try {
+    if (child.error || child.signal) unavailable()
+    if (child.status === ERR_SEC_ITEM_NOT_FOUND) {
+      return operation.op === 'remove' ? '' : undefined
+    }
+    if (child.status !== 0) unavailable()
+    if (operation.op === 'remove') return ''
+    if (!child.stderr) unavailable()
+    const decoded = parseSecurityPasswordStderr(child.stderr.toString('utf8'))
+    if (decoded === undefined || decoded.length === 0) return undefined
+    const parsed = secretValue.safeParse(decoded)
+    if (!parsed.success) return undefined
+    return operation.op === 'has' ? '' : parsed.data
+  } finally {
+    if (child.stdout) child.stdout.fill(0)
+    if (child.stderr) child.stderr.fill(0)
+  }
+}
+
+/** One state-specific service and one item per operation.
+ *  Uses the bundled Swift helper when built and falls back cleanly on macOS to `/usr/bin/security`
+ *  (with stdin `-i` + hex `-X` so secrets never enter argv). Constructor is side-effect free. */
 export class ProviderKeychain {
   readonly #stateDir: string
   readonly #temporary: TemporaryKeychain | undefined
@@ -110,11 +229,15 @@ export class ProviderKeychain {
     const isolated = this.#testProcess || testProcess()
     if (!parsed.success || process.platform !== 'darwin' || isolated !== Boolean(this.#temporary)) unavailable()
     try {
-      const binary = helperPath()
       const scope = createHash('sha256').update(realpathSync(this.#stateDir)).digest('hex')
       const temporary = this.#temporary && testTarget(this.#temporary)
+      const binary = tryHelperPath()
+      if (!binary) {
+        return runSecurityCli(this.#stateDir, scope, parsed.data, operation, temporary)
+      }
       const folder = temporary ? dirname(temporary.path) : undefined
-      const input = Buffer.from(JSON.stringify({ ...operation, account: parsed.data, scope, temporary }))
+      const helperOp: Operation = operation.op === 'has' ? { op: 'get' } : operation
+      const input = Buffer.from(JSON.stringify({ ...helperOp, account: parsed.data, scope, temporary }))
       try {
         const child = spawnSync(folder ? '/usr/bin/sandbox-exec' : binary,
           folder ? ['-p', testProfile(binary, folder), binary, '--temporary'] : ['--owner'], {
@@ -128,9 +251,12 @@ export class ProviderKeychain {
         if (child.status === 3 && operation.op !== 'put') return undefined
         if (child.status !== 0 || !child.stdout) unavailable()
         try {
-          if (operation.op !== 'get') return child.stdout.length === 0 ? '' : unavailable()
-          const output = secretValue.safeParse(child.stdout.toString('utf8'))
-          return output.success ? output.data : unavailable()
+          if (operation.op === 'put' || operation.op === 'remove') return child.stdout.length === 0 ? '' : unavailable()
+          const decoded = child.stdout.toString('utf8')
+          if (decoded.length === 0) return undefined
+          const output = secretValue.safeParse(decoded)
+          if (!output.success) return undefined
+          return operation.op === 'has' ? '' : output.data
         } finally {
           child.stdout.fill(0)
         }
