@@ -10,7 +10,7 @@
   <header class="topbar">
     <div>
       <h1>止损预警 & AI 盘面简析</h1>
-      <div class="muted">跌破止损线自动写入 Unified Inbox 通知幕僚；AI 简析通过 sdk.agent.ask 计入配额</div>
+      <div class="muted">跌破止损线时会提醒你和幕僚，不会替你卖出；AI 简析会用到你的智能体额度</div>
     </div>
     <button class="btn primary" id="ask-brief" type="button">生成 AI 盘面简析</button>
   </header>
@@ -39,7 +39,7 @@
     </form>
 
     <div class="card">
-      <strong>AI 盘面简析（Scoped Agent）</strong>
+      <strong>AI 盘面简析</strong>
       <div class="status-box" id="ai-output" style="white-space:pre-wrap">点击右上角“生成 AI 盘面简析”调用本应用授权的 Agent 能力。</div>
     </div>
   </section>

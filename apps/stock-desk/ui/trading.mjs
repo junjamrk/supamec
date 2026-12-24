@@ -6,6 +6,12 @@ const statusEl = document.getElementById('order-status')
 const cashBadge = document.getElementById('cash-badge')
 const tbody = document.getElementById('positions-body')
 
+const OUTCOMES = { executed: '已成交', denied: '没有成交', pending_owner_approval: '等你批准', unknown: '结果不确定，请核对持仓' }
+
+function outcomeText(res) {
+  return `${OUTCOMES[res.outcome] || res.outcome}（${res.simulatedPaperExecution ? '模拟盘' : '实盘'}）${res.reason ? '：' + res.reason : ''}`
+}
+
 function renderBook(book) {
   if (!book) return
   if (cashBadge) cashBadge.textContent = `模拟现金 ${fmtPrice(book.cash ?? 100000)}`
@@ -33,7 +39,7 @@ function renderBook(book) {
         { symbol, quantity, limitPrice },
         { structuredAmount: { currency: 'USD', amount } },
       )
-      if (statusEl) statusEl.textContent = `平仓请求 ${symbol} → ${res.outcome} (${res.simulatedPaperExecution ? '模拟盘' : '实盘'})`
+      if (statusEl) statusEl.textContent = `平仓 ${symbol}：${outcomeText(res)}`
     })
   })
 }
@@ -49,7 +55,7 @@ async function submitOrder(actionId) {
   const quantity = Number(document.getElementById('quantity').value)
   const limitPrice = Number(document.getElementById('limitPrice').value)
   const amount = Math.round(quantity * limitPrice * 100) / 100
-  if (statusEl) statusEl.textContent = '提交到 OutboundGate 审核中...'
+  if (statusEl) statusEl.textContent = '已提交，等你批准…'
   try {
     const res = await sdk.actions.invoke(
       actionId,
@@ -58,10 +64,9 @@ async function submitOrder(actionId) {
     )
     if (statusEl) {
       if (res.data?.mode === 'broker_handoff_pending' || res.data?.executedAtBroker === false) {
-        const handoffNote = res.data?.note || '未绑定实盘券商连接器，请手动在券商端执行或接入券商连接器'
-        statusEl.textContent = `待券商手动执行 (broker_handoff_pending · 未在券商成交): ${handoffNote}`
+        statusEl.textContent = '已批准，但没有成交：没有接入券商，请到券商那里自己下单。'
       } else {
-        statusEl.textContent = `结果: ${res.outcome} · ${res.simulatedPaperExecution ? '模拟盘' : '实盘资金门控'}${res.reason ? ' · ' + res.reason : ''}`
+        statusEl.textContent = outcomeText(res)
       }
     }
     await refreshBook()

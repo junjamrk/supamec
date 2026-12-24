@@ -24,6 +24,8 @@ export type { AppInboxEmission, AppProcessHostDeps, AppProcessNotification, AppP
 
 const MAX_IPC_LINE_BYTES = 128 * 1024
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
+/** How long a worker woken only for a due source stays up afterwards. */
+const AFTER_POLL_IDLE_MS = 5_000
 const DEFAULT_RPC_TIMEOUT_MS = 15_000
 /** Longer than the proxy waits for a server, so a slow answer is seen before the action is given up. */
 const ACTION_TIMEOUT_MS = 45_000
@@ -234,6 +236,7 @@ export class AppProcessHost {
     try {
       const install = this.deps.storage.getInstall(this.deps.owner, appId)
       if (!install || !install.enabled || !install.manifest.workerEntryPath) return { items: [] }
+      const asleep = this.procs.get(appId)?.state !== 'running'
       const wake = await this.wakeAppProcess(appId, 'source_poll_due')
       if (wake.state !== 'running') return { items: [] }
       const proc = this.procs.get(appId)!
@@ -253,6 +256,8 @@ export class AppProcessHost {
         throw err
       }
       const items = Array.isArray(res?.items) ? res.items : []
+      // Woken for this alone, it goes back to sleep once its changes are through. Opening the app keeps it awake.
+      if (asleep && proc.child === pollChild) this.resetIdleTimer(proc, AFTER_POLL_IDLE_MS)
       if (items.length > 0) {
         const ts = this.now()
         const srcSpec = install.manifest.sources.find((s) => s.id === sourceId)
@@ -715,9 +720,8 @@ export class AppProcessHost {
     this.topics.clear()
   }
 
-  private resetIdleTimer(proc: ManagedProcess): void {
+  private resetIdleTimer(proc: ManagedProcess, idleMs = this.deps.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS): void {
     if (proc.idleTimer) { clearTimeout(proc.idleTimer); proc.idleTimer = null }
-    const idleMs = this.deps.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
     if (idleMs <= 0 || this.externalSubscriberCount(proc.appId) > 0) return
     proc.idleTimer = setTimeout(() => {
       proc.idleTimer = null

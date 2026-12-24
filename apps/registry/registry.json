@@ -3,13 +3,13 @@
   "registryId": "supamec-official",
   "name": "SupaMec Official Registry",
   "description": "Curated, Ed25519-signed catalog of zero-npm Directory Apps, Read-Only MCP Sources, and Skills.",
-  "updatedAtIso": "2026-12-24T11:20:22.768Z",
+  "updatedAtIso": "2026-12-24T18:34:48.184Z",
   "entries": [
     {
       "kind": "app",
       "id": "stock-desk",
       "name": "股票观察台（演示数据）",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "author": "SupaMec",
       "description": "演示应用：价格由程序生成，不是真实行情，请勿据此交易。含行情、模拟盘和止损预警三个标签页；跌破你设的止损线时会提醒你和幕僚。",
       "category": "finance",
@@ -30,7 +30,7 @@
         "action:set_stop_loss:normal:auto_undo"
       ],
       "monetaryRisk": "live_ask_every_time",
-      "snapshotSha256": "f5c018b2a8766c9fd3628d449c9d5cb068500c8097c8213d63f8334ddf4570c9",
+      "snapshotSha256": "59c52210797ca987d8bcdf38c689cab11835dfaedde9388aac0d372dd942bed4",
       "bundledDir": "apps/stock-desk"
     },
     {
@@ -196,6 +196,6 @@
       "sha256": "da01e7d3b942796b98cb3369c93723715f1301a0cb62f8d02b87d12c4e4f03c1"
     }
   ],
-  "publisherKeyId": "743dde136054e31433f6ad61284598d4314d638a5da922752fcf6fb3c478ebc4",
-  "signature": "kHrNKsxyb0ZasPiG3X-tNtWhEC-nj_xO8pepZzrOvSwXswvgy4PnKdgAZy3D8OzSGAB8HcaChfT1m5EEO9SnDg"
+  "publisherKeyId": "fac38b79f3c2f6ea863a02c2b661c6e7af259546a63476dbfac34b3bf276c737",
+  "signature": "LvVG0QS-TE1S451ip-9KwlmGrph_T4VCeImTGh0Lpp9w-jqW9siDiL2oVXiAa-egX2XCX89tolUswlvNK5opCQ"
 }

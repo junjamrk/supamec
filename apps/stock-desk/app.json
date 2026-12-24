@@ -2,7 +2,7 @@
   "protocol": "supamec.app.v2",
   "id": "stock-desk",
   "name": "股票观察台（演示数据）",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "SupaMec",
   "description": "演示应用：价格由程序生成，不是真实行情，请勿据此交易。含行情、模拟盘和止损预警三个标签页；跌破你设的止损线时会提醒你和幕僚。",
   "provenance": "builtin_sample",
@@ -17,7 +17,7 @@
     },
     {
       "id": "trading",
-      "title": "模拟/门控交易",
+      "title": "模拟交易",
       "entryPath": "ui/trading.html",
       "icon": "arrow.left.arrow.right"
     },
@@ -29,7 +29,22 @@
     }
   ],
   "workerEntryPath": "worker/index.mjs",
-  "sources": [],
+  "sources": [
+    {
+      "id": "stop_loss_watch",
+      "declaration": {
+        "id": "stop_loss_watch",
+        "platform": "stock-desk",
+        "name": "止损线检查",
+        "version": "1.0.0",
+        "origin": "app",
+        "transport": "cron_synthetic",
+        "itemSchema": { "idField": "id", "statusField": "status", "refField": "ref" },
+        "risk": { "level": "low", "readOnly": true, "allowedDomains": [], "identityMode": "anonymous", "note": "只在本机比较演示价格和你设的止损线，不联网。" },
+        "pollIntervalMs": 60000
+      }
+    }
+  ],
   "actions": [
     {
       "id": "place_paper_order",

@@ -39,18 +39,29 @@ async function ensureBook(sdk) {
   return book
 }
 
+/** The generated prices go on from where they were, so closing the app does not reset them. */
+async function loadPrices(sdk) {
+  if (state.size) return
+  const last = (await sdk.storage.get('last_prices')) || {}
+  for (const inst of INSTRUMENTS) {
+    const history = seedSeries(Number(last[inst.symbol]) || inst.base)
+    state.set(inst.symbol, { ...inst, history, price: history[history.length - 1] })
+  }
+}
+
+/** Tells the page when the lines were last compared with a price, so it never claims a watch that is not running. */
+async function recordCheck(sdk) {
+  await sdk.storage.set('last_prices', Object.fromEntries([...state].map(([symbol, row]) => [symbol, row.price])))
+  await sdk.storage.set('stop_loss_watch', { checkedAt: Date.now() })
+}
+
 async function publishTick(sdk, step = 1) {
   if (ticking) return
   ticking = true
   try {
     const quotes = []
     for (const inst of INSTRUMENTS) {
-      let row = state.get(inst.symbol)
-      if (!row) {
-        const history = seedSeries(inst.base)
-        row = { ...inst, history, price: history[history.length - 1] }
-        state.set(inst.symbol, row)
-      }
+      const row = state.get(inst.symbol)
       const wave = Math.sin((Date.now() / 1000 + step) * 0.6 + inst.symbol.charCodeAt(0)) * (inst.base * 0.0025)
       const nextPrice = Math.max(1, Math.round((row.price + wave) * 100) / 100)
       row.price = nextPrice
@@ -97,6 +108,7 @@ async function publishTick(sdk, step = 1) {
       }
       if (changed) {
         await sdk.storage.set('alerts', alerts)
+        sdk.data.publish('alerts', { alerts })
       }
     })
   } finally {
@@ -108,13 +120,25 @@ export async function start(sdk) {
   const book = await withBookLock(() => ensureBook(sdk))
   sdk.data.publish('portfolio', book)
   let tick = 1
+  await loadPrices(sdk)
   await publishTick(sdk, tick++)
+  await recordCheck(sdk)
   timer = setInterval(() => {
     void publishTick(sdk, tick++).catch((err) => {
       process.stderr.write(`[stock-desk] publishTick failed: ${err?.message || err}\n`)
     })
   }, 500)
   timer.unref?.()
+}
+
+/** The host calls this every minute, and wakes the app for it when the app is closed. */
+export async function onPoll(sourceId, sdk) {
+  if (sourceId === 'stop_loss_watch') {
+    await loadPrices(sdk)
+    await publishTick(sdk)
+    await recordCheck(sdk)
+  }
+  return { items: [] }
 }
 
 export async function stop() {
@@ -132,7 +156,9 @@ export async function onAction(actionId, args, sdk, meta) {
       return { ok: false, error: 'stopPrice must be a positive number' }
     }
     return withBookLock(async () => {
-      const alerts = (await sdk.storage.get('alerts')) || []
+      // The same line saved again replaces the one that is waiting.
+      const alerts = ((await sdk.storage.get('alerts')) || [])
+        .filter((a) => a.triggered || a.symbol !== symbol || Number(a.stopPrice) !== stopPrice)
       const entry = { symbol, stopPrice, note: String(args.note || ''), triggered: false, createdAt: Date.now() }
       alerts.unshift(entry)
       await sdk.storage.set('alerts', alerts.slice(0, 50))
@@ -148,6 +174,7 @@ export async function onAction(actionId, args, sdk, meta) {
           stateDelta: { symbol, price: current.price, stopPrice, isSyntheticFeed: true },
         })
       }
+      sdk.data.publish('alerts', { alerts: alerts.slice(0, 50) })
       return { ok: true, alert: entry }
     })
   }

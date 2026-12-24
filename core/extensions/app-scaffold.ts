@@ -65,7 +65,15 @@ A page has no network access. Data from the internet comes from the worker.
   notifies the owner. Declare one only for something the owner would want to be interrupted for.
 - await sdk.sources.read(sourceId), await sdk.agent.ask(prompt), sdk.notify(title, body)
 - await sdk.fetch(url): GET and HEAD only, https, and only to permissions.egressDomains
-A worker starts when the owner opens the app and may be stopped when idle. Keep state in sdk.storage.
+A worker starts when the owner opens the app and is stopped a few minutes after it is closed. Keep state in sdk.storage.
+Anything the owner sets to be watched or repeated must go on while the app is closed. A timer in start(sdk) does not.
+Declare a source in app.json and export onPoll(sourceId, sdk) from the worker: the host wakes the app for it when it is
+due. Return { items: [] } when there is nothing to list. A source looks like this, with your own ids and interval:
+"sources": [{ "id": "watch", "declaration": { "id": "watch", "platform": "my-app", "name": "Watch", "version": "1.0.0",
+  "origin": "app", "transport": "cron_synthetic", "itemSchema": { "idField": "id", "statusField": "status", "refField": "ref" },
+  "risk": { "level": "low", "readOnly": true, "allowedDomains": [], "identityMode": "anonymous", "note": "What it checks" },
+  "pollIntervalMs": 60000 } }]
+Never show something as being watched unless onPoll checks it.
 Start timers in start(sdk) and clear them in stop(sdk). Poll no more than the data needs.
 
 ## Actions
