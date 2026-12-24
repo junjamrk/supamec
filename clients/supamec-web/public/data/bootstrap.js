@@ -95,6 +95,7 @@ export async function loadBootstrap(core, connection, openedRun) {
     probe: runtimes.value, harness: harness.value, approvals: approvals.value.approvals ?? [],
     specs: roster, local,
     chiefSpecId: room?.specId,
+    unlisted: new Set(index.records.filter(s => s.listed === false).map(s => s.specId)),
     assistantIds: new Set(index.records.filter(s => s.kind === 'assistant').map(s => s.specId)),
   })
   const raw = {

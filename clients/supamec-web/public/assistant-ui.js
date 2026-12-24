@@ -1,4 +1,4 @@
-import { t } from './i18n.js'
+import { catalogCopy, t } from './i18n.js'
 import { scopeName } from './session-view.js'
 import { automationControls } from './automation-ui.js'
 
@@ -257,12 +257,19 @@ export function assistantControls(ctx) {
 
   const programField = options => field('setup_program', `<select class="inline-input" name="runtimeId" required>${options}</select>`) + launchHelp()
 
+  /** The assistants that are already here and wait to be added to the left side. */
+  function offeredAssistants() {
+    const rows = ctx.ws.sessions.filter(row => row.listed === false)
+    return rows.length ? `<div class="stack-sm text-xs"><strong>${t('assistant_offered')}</strong><div class="row-wrap">${rows.map(row =>
+      `<button type="button" class="btn-pill" data-sx-list="${esc(row.id)}">+ ${text(catalogCopy(row.title))}</button>`).join('')}</div></div>` : ''
+  }
+
   function newAssistant() {
     if (!canEdit()) return ctx.error(t('session_locked'))
     const options = programOptions()
     if (!options) return openInfo(t('setup_new_assistant'), t('setup_not_ready') + launchHelp())
     form(t('setup_new_assistant'), field('setup_name', input('name', '', 'required maxlength="120"')) +
-      programField(options) + modelField() + descriptionField() + permissionField() + briefField(), async data => {
+      programField(options) + modelField() + descriptionField() + permissionField() + briefField() + offeredAssistants(), async data => {
       const { spec } = await apiPost(specs, { ...data, role: data.name, memoryScope: 'work', autonomy: 'ask' })
       await refresh()
       openSetup(spec.specId)

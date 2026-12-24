@@ -297,11 +297,6 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
 
   const tabs = { market, sources: connected, assistants, models: providers, eager, more }
   const active = Object.hasOwn(tabs, ctx.state.settingsTab) ? ctx.state.settingsTab : 'market'
-  const count = (name, n) => pill(t(`settings_count_${name}${n === 1 ? '' : 's'}`, { n: `<strong>${esc(n)}</strong>` }))
-  const installed = new Set([...packs.filter(p => p.on), ...apps.filter(app => app.installed)].map(p => p.id))
-  const counts = count('pack', installed.size) +
-    (sourceRequest && (!sourceRequest.value || sourceRequest.error) ? '' : count('source', summary.connectedSources ?? accounts.length)) +
-    count('assistant', ws.setups ? ids.length : summary.assistants ?? 0)
   const tabsHtml = Object.keys(tabs).map(id =>
     `<button data-sx-settings-tab="${id}" class="${active === id ? 'active' : ''}">${t(`settings_${id}`)}</button>`).join('')
   return {
@@ -309,12 +304,11 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
       <div class="row">
         <span class="sx-glyph" data-sx-settings-icon>${icon('gear', 22)}</span>
         <div>
-          <div class="row"><h1 class="stage-title">${t('settings_title')}</h1></div>
-          <div class="text-xs muted">${t('settings_subtitle')}</div>
+          <div class="row"><h1 class="stage-title">${t('settings_and_market')}</h1></div>
         </div>
       </div>
       <div class="row-wrap sx-head-right"><div class="pill-switch">${tabsHtml}</div></div>`,
-    body: frame(`<div class="row-wrap">${counts}</div>`, tabs[active](), '', null),
+    body: frame('', tabs[active](), '', null),
     bind(root) {
       if (active === 'eager') loadComputerSummary(ctx)
       if (active === 'market') bindUnifiedStoreControls(root, ctx)
@@ -327,7 +321,7 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
       })
       root.querySelectorAll('[data-sx-settings-action]').forEach(el => {
         el.addEventListener('click', () => {
-          if (ctx.ui?.data?.connection?.mode === 'remote') return ctx.openInfo(t('settings_title'), t('settings_owner_only'))
+          if (ctx.ui?.data?.connection?.mode === 'remote') return ctx.openInfo(t('settings_and_market'), t('settings_owner_only'))
           ctx.run(async () => handlers[el.dataset.sxSettingsAction]())
         })
       })

@@ -582,7 +582,7 @@ export function createRuntimeController(ctx) {
     const groupsEl = $('dock-groups')
     groupsEl.innerHTML = st.hosts.map((host, hIdx) => {
       const list = st.runtimes
-        .filter((r) => r.hostId === host.id && !r.hidden)
+        .filter((r) => r.hostId === host.id && !r.hidden && r.listed !== false)
         .sort((a, b) => a.order - b.order)
       const isExpanded = !accordion || rui.expandedHostId === host.id
       const sep = hIdx > 0 ? '<div class="dock-sep"></div>' : ''
@@ -610,7 +610,7 @@ export function createRuntimeController(ctx) {
       return `
         ${sep}
         <div class="dock-group">
-          <div class="dock-group-label" title="${esc(host.label)} · ${esc(host.address)}">${esc(host.id === 'local' ? t('host_local') : host.shortLabel)}</div>
+          ${st.hosts.length > 1 ? `<div class="dock-group-label" title="${esc(host.label)} · ${esc(host.address)}">${esc(host.id === 'local' ? t('host_local') : host.shortLabel)}</div>` : ''}
           <div class="dock-slot-col">${slotsHtml}${extraHtml}${moreHtml}</div>
         </div>
       `
@@ -633,7 +633,7 @@ export function createRuntimeController(ctx) {
       b.onclick = (e) => {
         e.stopPropagation()
         const host = st.hosts.find((h) => h.id === b.dataset.moreHost)
-        const extra = st.runtimes.filter((r) => r.hostId === b.dataset.moreHost && !r.hidden).sort((a, b2) => a.order - b2.order).slice(4)
+        const extra = st.runtimes.filter((r) => r.hostId === b.dataset.moreHost && !r.hidden && r.listed !== false).sort((a, b2) => a.order - b2.order).slice(4)
         if (host) {
           showOverflowPopover(host, extra, b)
           if (host.id === 'local' && e.detail === 0) $('dock-overflow-pop')?.querySelector('[data-ov-rt]')?.focus()

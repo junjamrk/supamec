@@ -104,7 +104,16 @@ function specView(spec) {
   }
 }
 
-export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId, assistantIds, local }) {
+/** What the chief thinks with, by name, or nothing while no agent and no key is chosen. */
+function thinksWith(chief, probe) {
+  const id = chief?.runtimeId ?? ''
+  if (id.startsWith('acp:') && !id.startsWith('acp:provider:')) {
+    return probe?.programs?.find(p => p.id === id.slice(4))?.label ?? id.slice(4)
+  }
+  return chief?.model || ''
+}
+
+export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId, unlisted = new Set(), assistantIds, local }) {
   const pending = new Map(approvals.filter(a => a.status === 'pending').map(a => [a.sessionId, a]))
   const runsById = new Map((harness.runs ?? []).map(r => [r.runId, r]))
   const sessions = (harness.sessions ?? []).map(s => {
@@ -147,7 +156,7 @@ export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId
       return {
         hostId: 'local', channel: 'acp', capabilities: [], auth: spec.runtimeId.startsWith('acp:') ? 'offline' : 'ok',
         cli: spec.runtimeId, ...program, preset, hasSprite: ['codex', 'claude'].includes(preset),
-        id, specId: id, program: spec.runtimeId, name: spec.name, hidden: local.dock.hidden.includes(id),
+        id, specId: id, program: spec.runtimeId, name: spec.name, hidden: local.dock.hidden.includes(id), listed: !unlisted.has(id),
         binaryPath: spec.command ?? '', sandboxBackend: sandboxName(spec.sandboxTier),
         order: order.includes(id) ? order.indexOf(id) : order.length + i,
         recentCwds: [...new Set([spec.defaultCwd, ...sessions.filter(s => s.specId === id).map(s => s.cwd)].filter(Boolean))],
@@ -160,6 +169,7 @@ export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId
       latencyMs: 0, nodeVersion: '', daemon: t('rtui_daemon_local'),
     }],
     programs, runtimes, discovered: probe?.programs ?? [],
+    thinksWith: thinksWith(specs.find(s => s.specId === chiefSpecId), probe),
     specs: specs.map(specView),
     skills: [],
     sessions, runs: harness.runs ?? [],

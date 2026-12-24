@@ -263,8 +263,8 @@ function applyStaticLocaleDom() {
   $('dock-edge-strip').title = t('railShow') + ' (⌘⇧B)'
   $('dock-edge-strip').setAttribute('aria-label', t('railShow'))
   const stBtn = $('btn-app-settings')
-  stBtn.title = t('setup_toggle') + ' (⌘,)'
-  stBtn.setAttribute('aria-label', t('setup_toggle'))
+  stBtn.title = t('settings_and_market') + ' (⌘,)'
+  stBtn.setAttribute('aria-label', t('settings_and_market'))
   $('runtime-dock').setAttribute('aria-label', t('session_nav'))
   $('dispatch-close').textContent = t('session_cancel')
   $('info-close').textContent = t('session_close')
@@ -299,7 +299,8 @@ function buildMecPulseLines() {
   const memCnt = d.me?.memorySentences?.length ?? 0
   return [
     t('pulse_filter', { n: saved }),
-    working ? t('pulse_subagent', { title: working.title }) : t('pulse_sandbox_ready'),
+    working ? t('pulse_subagent', { title: working.title })
+      : d.runtime?.thinksWith ? t('agent_line_connected', { name: d.runtime.thinksWith }) : t('agent_line_missing'),
     t('pulse_memory', { n: memCnt }),
   ]
 }

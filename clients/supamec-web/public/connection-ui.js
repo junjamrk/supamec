@@ -225,7 +225,7 @@ export function connectionSections(ctx, resource, action, open) {
     return heading +
       (rows.join('') || note(t('connect_none'))) +
       (registryRows.length ? group(t('onboard_acp_registry')) + registryRows.join('') : '') +
-      `<div class="panel-card" style="padding:10px 12px;margin-top:6px">${mirrorInputs()}<div class="text-xs muted">${esc(t('onboard_sub_priority_note'))}</div></div>` +
+      `<div class="panel-card" style="padding:10px 12px;margin-top:6px">${mirrorInputs()}</div>` +
       `<div class="row-wrap">${rescan()}</div>`
   }
 
@@ -256,7 +256,6 @@ export function connectionSections(ctx, resource, action, open) {
       title: t('onboard_usage_meter'),
       badge: badge('badge-green', t('onboard_live_badge')),
       desc: esc(t('onboard_usage_summary', { tokens, cost, used: usedEvents, limit: limitLabel })),
-      meta: esc(t('onboard_sub_priority_note')),
     })
   }
 

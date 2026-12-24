@@ -542,6 +542,12 @@ export function createWorkspace(host) {
       const s = ctx.ws.sessions.find(row => row.id === d.id)
       if (s) void run(() => patchSession(s.id, { [d.sxPatch]: !s[d.sxPatch] }))
     }
+    else if (d.sxList) {
+      void run(async () => {
+        await patchSession(d.sxList, { listed: true })
+        $('modal-info')?.classList.add('hidden')
+      })
+    }
     else if ('sxCanvas' in d) { ui.deskSub = 'canvas'; go('desk') }
     else if (d.sxBrainTab || d.sxBrainOpen) brain(d.sxBrainTab || d.sxBrainOpen)
     else if (d.sxSkillSrc) { state.skillSrc = d.sxSkillSrc; renderPage() }
