@@ -36,6 +36,13 @@ export function isStreamAllowed(stream: Ref | string, ctx: ChiefToolContext): bo
   return isSensitivityAllowed(level, ctx.maxSensitivity)
 }
 
+/** The same words whether or not something matched: a count would let an agent probe chats it may not read. */
+export function chatsLeftOut(ctx: ChiefToolContext): { note?: string } {
+  return !ctx.maxSensitivity || ctx.maxSensitivity === 'l4' ? {} : {
+    note: 'Chats you may not read are always left out: those of a source the owner keeps on this Mac, and every private chat until the owner enables this agent to read chats. Finding nothing does not mean there are no messages; say so.',
+  }
+}
+
 export function isEntityAllowed(entityKey: string, ctx: ChiefToolContext): boolean {
   if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
   if (ctx.entitySensitivity) {

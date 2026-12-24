@@ -26,6 +26,8 @@ export function mainRevision(store: HarnessStore, owner: string): number {
 export function mainThread(
   db: DatabaseSync, store: HarnessStore, owner: string, revision: number, requestId: string,
   prior = store.getDurableRequest(owner, 'chief_ask', requestId),
+  /** The thread holds text its agent may no longer read, so the next question starts another. */
+  outgrown: (session: HarnessSession) => boolean = () => false,
 ): string {
   const prefix = `${mainSessionPrefix}${chiefSpecId(owner)}_${revision}_`
   const last = db.prepare(`SELECT status, session_id, request_id FROM durable_requests
@@ -39,8 +41,9 @@ export function mainThread(
     const session = store.getSession(id)
     const run = session && store.getRun(session.runId)
     if (session && run && run.state !== 'stopped' && !run.outboxFrozen && session.state !== 'stopped') {
-      if (session.state === 'waiting') return id
-      if (last?.status !== 'failed') throw new ChiefSpecError(409, 'Chief is still working on a previous request')
+      if (session.state === 'waiting') {
+        if (!outgrown(session)) return id
+      } else if (last?.status !== 'failed') throw new ChiefSpecError(409, 'Chief is still working on a previous request')
     }
     // Startup recovery stops a new internal thread when the Core died before its first prompt was written.
     if (prior && session?.state === 'stopped' && session.runtimeId === 'internal'

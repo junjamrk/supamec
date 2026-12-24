@@ -10,7 +10,7 @@ import {
 import type { ProviderCeiling, SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
 import type { SharedTaskWithVerification, UpdateTaskWithVerificationResult } from './store/sessions-and-tasks.ts'
-import type { HarnessCoreState } from './types.ts'
+import { HarnessPolicyError, type HarnessCoreState } from './types.ts'
 import { reviewChildWork } from './verifier-evidence.ts'
 import type { CreateGenerateVerifyPairInput, CreateGenerateVerifyPairResult } from './dag-scheduler.ts'
 
@@ -356,7 +356,12 @@ export async function executeAutonomousDagVerification(
     ...(input.maxSensitivity ? { maxSensitivity: input.maxSensitivity } : {}),
     summary: `Independent verifier for ${activeVerify.taskId}`,
     autoStart: false,
+  }).catch((error: unknown) => {
+    // The verifier's own agent may not see what this work contains. The answer then arrives unverified.
+    if (error instanceof HarnessPolicyError && error.code === 'taint_violation') return null
+    throw error
   })
+  if (!spawned) return { executed: false, approved: false, verifyTaskId: activeVerify.taskId, reason: 'verifier_not_permitted' }
   const verifierSession = spawned.sessions[0]
   if (!verifierSession || verifierSession.sessionId === (activeVerify.claimedBySessionId ?? input.generatorSessionId)) {
     return { executed: false, approved: false, verifyTaskId: activeVerify.taskId, reason: 'verifier_spawn_failed' }

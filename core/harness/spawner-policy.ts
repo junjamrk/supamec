@@ -170,7 +170,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
   const targetProviderCeiling = resolveProviderSensitivityCeiling(
     targetModel,
     targetRuntimeId,
-    input.providerCeiling,
+    input.providerCeiling ?? (isAcpAdapterId(adapterId) ? core.agentReadCeiling?.(targetRuntimeId) : undefined),
     core.store.packRegistry?.allFirstPartyModelPrefixes(),
   )
 
@@ -304,7 +304,9 @@ export async function resolveAndValidateSpawnPolicy(params: {
     throw new HarnessPolicyError(
       'taint_violation',
       'I3',
-      `Session sensitivity '${effectiveSensitivity}' exceeds target provider ceiling '${targetProviderCeiling}' (${targetModel})`,
+      effectiveSensitivity === 'unknown' && isAcpAdapterId(adapterId)
+        ? `This conversation contains chat text, and the owner has not enabled '${targetRuntimeId}' to read chats`
+        : `Session sensitivity '${effectiveSensitivity}' exceeds target provider ceiling '${targetProviderCeiling}' (${targetModel})`,
       input.mode === 'fork' ? 'L2' : undefined,
     )
   }

@@ -84,7 +84,7 @@ export function shouldKeepAcpSessionWarm(
 
 export function trustDomainKeyForSession(run: HarnessRun, session: HarnessSession): string {
   const tags = [...session.taintTags].sort().join(',')
-  return `${run.owner}:${session.kind}:${session.role}:${session.maxSensitivity}:${tags}`
+  return `${run.owner}:${session.kind}:${session.role}:${session.maxSensitivity}:${session.providerCeiling}:${tags}`
 }
 
 function extractReportedNativeCost(payload: unknown): number | undefined {

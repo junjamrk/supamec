@@ -56,12 +56,14 @@ export async function startExternalAdapterHandle(
   assertAgentWorkspace(core, session.cwd)
   if (session.worktreePath) assertAgentWorkspace(core, session.worktreePath)
   core.launchingSessions.add(session.sessionId)
-  const sessionMaxSens: 'normal' | 'unknown' = session.maxSensitivity === 'unknown' ? 'unknown' : 'normal'
   const isAcp = isAcpAdapterId(adapter.id)
   const permission = normalizeWorkspacePermission(session.desiredPermission ?? spec?.workspacePermission)
     ?? (session.sandboxTier === 'seatbelt_ro' ? 'read_only' : 'ask')
   const mcpUrl = isAcp ? core.coreMcpServerUrl : undefined
   const chief = Boolean(spec && isChiefSpec(spec))
+  // An assistant reads no more than what it was sent out with. The chief may look things up itself.
+  const readable = chief ? session.providerCeiling : session.maxSensitivity
+  const sessionMaxSens: 'normal' | 'unknown' = readable === 'unknown' ? 'unknown' : 'normal'
   const keepWarm = shouldKeepAcpSessionWarm(isAcp, adapter, session, spec)
   const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
   const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined

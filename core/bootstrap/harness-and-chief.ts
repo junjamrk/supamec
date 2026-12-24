@@ -38,6 +38,7 @@ import type { Store } from '../storage/store.ts'
 import { streamSchema, type Ref } from '../domain.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { ReadingContext } from '../reading/models.ts'
+import { agentReadCeiling, sessionReadCeiling } from '../reading/read-ceiling.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { wirePlan9RuntimeServices } from './plan9-services.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
@@ -106,12 +107,12 @@ export function wireHarnessAndChief(params: {
 
   const baseChiefTools = createExtendedChiefTools()
 
-  const resolveToolRegistryCtx = (): ChiefToolContext => ({
+  const resolveToolRegistryCtx = (sessionId?: string): ChiefToolContext => ({
     owner: ownerForKnowledge,
     store,
     clock: options.clock,
     origin: 'agent_inferred',
-    maxSensitivity: 'normal',
+    maxSensitivity: sessionReadCeiling(store, sessionId),
     policyGate,
     hookBus,
     toolRegistry: toolPlane,
@@ -216,6 +217,7 @@ export function wireHarnessAndChief(params: {
     ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
     ...(options.security?.sessionTokenSecret ? { sessionTokenSecret: options.security.sessionTokenSecret } : {}),
     get coreMcpServerUrl() { return options.security?.coreMcpServerUrl ?? refs.coreMcpServerUrl },
+    agentReadCeiling: runtimeId => agentReadCeiling(store.context.services.connections, runtimeId),
     ...(options.security?.enableStdioMcpMount !== undefined ? { enableStdioMcpMount: options.security.enableStdioMcpMount } : {}),
     mcpDbPath: options.dbPath,
     mcpBrainsDir: dualBrain.baseDir,

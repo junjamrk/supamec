@@ -361,6 +361,7 @@ export function createHarnessCoreState(
     caCertPath: options.caCertPath,
     sessionTokenSecret: options.sessionTokenSecret,
     get coreMcpServerUrl() { return options.coreMcpServerUrl },
+    agentReadCeiling: options.agentReadCeiling,
     enableStdioMcpMount: options.enableStdioMcpMount ?? existsSync(join(process.cwd(), 'core', 'mcp', 'stdio.ts')),
     mcpDbPath: options.mcpDbPath,
     mcpBrainsDir: options.mcpBrainsDir,

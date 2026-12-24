@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { ChiefToolContext, McpShapeTool } from '../../chief/tools.ts'
 import type { Ref } from '../../domain.ts'
 import { isSensitivityPermitted } from '../../harness/schema.ts'
+import { resolveSessionBackedStreams } from '../../knowledge/fixed-context-data.ts'
 import { TaskLines } from '../../storage/task-lines.ts'
 import type { SensitivityLevel } from '../../tools/registry.ts'
 
@@ -35,8 +36,14 @@ function isStreamVisible(
   if (!streamId) return true
   if (excluded.has(streamId)) return false
   if (ctx.streamSensitivity) {
-    const sens = ctx.streamSensitivity(streamId as Ref)
-    if (!isSensitivityPermitted(sens, maxSens)) return false
+    // A matter made from a chat counts as the chat it came from.
+    for (const stream of resolveSessionBackedStreams(ctx.store, ctx.owner, [streamId])) {
+      const sens = ctx.streamSensitivity(stream as Ref)
+      // An agent always sees the owner's list of matters, except those of a source kept on this Mac.
+      if (sens === 'l4' || ctx.origin !== 'agent_inferred') {
+        if (!isSensitivityPermitted(sens, maxSens)) return false
+      }
+    }
   }
   return true
 }

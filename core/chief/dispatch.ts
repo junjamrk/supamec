@@ -4,7 +4,8 @@ import { maxSensitivityLevel, type HarnessSession } from '../harness/schema.ts'
 import type { HarnessStore } from '../harness/store.ts'
 import type { ModelRouter } from '../model/router.ts'
 import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
-import type { ChiefToolContext } from './tools.ts'
+import { agentReadCeiling } from '../reading/read-ceiling.ts'
+import type { ChiefToolContext, SensitivityLevel } from './tools.ts'
 
 export class ChiefSpecError extends Error {
   readonly status: number
@@ -113,6 +114,27 @@ export function scopeChiefContext(
         }),
   }
   return { baseCtx, noBrain }
+}
+
+/**
+ * How private the chats may be that a chief on a connected agent reads: as private as a reader's on the same agent.
+ * Only the owner's own turns and Core's follow-ups to them read chats. Memory keeps its own, lower limit.
+ */
+export function chiefChatCeiling(
+  ctx: Pick<ChiefToolContext, 'store' | 'origin' | 'maxSensitivity'>, runtimeId: string,
+): SensitivityLevel {
+  if (ctx.maxSensitivity === 'normal' || (ctx.origin !== 'owner_local' && ctx.origin !== 'system_observation')) return 'normal'
+  return agentReadCeiling(ctx.store.context.services.connections, runtimeId)
+}
+
+/** Told to the chief so that it says a chat is withheld instead of answering as if it were empty. */
+export function chatNotice(ceiling: SensitivityLevel, selected: SensitivityLevel | undefined): string {
+  if (selected === 'l4') {
+    return '[Chats]\nThe owner keeps the source of the selected chat on this Mac, so its text is withheld from you. If asked about it, say exactly that.'
+  }
+  return ceiling === 'normal'
+    ? '[Chats]\nThe owner has not enabled this agent to read chats, so chat text is withheld from you. If asked about a chat, say that you cannot read it and that the owner can enable this agent under Connections. Never answer as if there were no messages.'
+    : ''
 }
 
 export function bindChiefModel(

@@ -14,6 +14,7 @@ import { OutboundError, type ProvenanceItem } from '../../outbound/intents.ts'
 import type { MemorySection } from '../../storage/owner-memory.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import {
+  chatsLeftOut,
   compactMessage,
   createDraftSchema,
   getEntityStatusSchema,
@@ -63,7 +64,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
     readOnly: true,
     execute(input, ctx) {
       if (input.stream && !isStreamAllowed(input.stream, ctx)) {
-        return { blocked: true, reason: 'sensitivity_restricted', items: [] }
+        return { blocked: true, reason: 'sensitivity_restricted', items: [], ...chatsLeftOut(ctx) }
       }
       const rows = ctx.store.searchEvents(input.query, {
         stream: input.stream,
@@ -80,7 +81,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
           if (sens !== 'normal') ctx.onTaintObserved?.(sens, [`stream:${r.stream}`])
         }
       }
-      return { count: rows.length, items: rows.map(r => compactMessage(r, ctx.store)) }
+      return { count: rows.length, items: rows.map(r => compactMessage(r, ctx.store)), ...chatsLeftOut(ctx) }
     },
   }
 
@@ -91,7 +92,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
     readOnly: true,
     execute(input, ctx) {
       if (!isStreamAllowed(input.stream, ctx)) {
-        return { blocked: true, reason: 'sensitivity_restricted', items: [] }
+        return { blocked: true, reason: 'sensitivity_restricted', items: [], ...chatsLeftOut(ctx) }
       }
       const res = ctx.store.threadContext(input.stream, input.anchor, input.radius ?? 6)
       if (!res) return { found: false, items: [] }
@@ -406,7 +407,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
         throw new OutboundError(403, 'p1_manual_only', '只有本人主动发起的会话或受控 Agent 会话允许创建外发草稿')
       }
       const targetSensitivity: SensitivityLevel = ctx.streamSensitivity ? ctx.streamSensitivity(input.target) : 'unknown'
-      if (ctx.maxSensitivity === 'normal' && targetSensitivity === 'l4') {
+      if (ctx.maxSensitivity && ctx.maxSensitivity !== 'l4' && targetSensitivity === 'l4') {
         throw new OutboundError(403, 'p1_manual_only', '高敏会话禁止从外部受限会话创建草稿')
       }
       const isAgentOrigin = ctx.origin === 'agent_inferred'

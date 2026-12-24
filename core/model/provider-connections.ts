@@ -360,7 +360,13 @@ export class ProviderConnections {
     if (!runtimeId.startsWith('acp:') || runtimeId.startsWith('acp:provider:')) return true
     const id = runtimeId.slice('acp:'.length)
     if (!this.options.store.context.services.programs?.list().some(program => program.id === id)) return true
-    return this.read().subscriptions?.includes(id) === true
+    return this.ownerEnabled(runtimeId)
+  }
+
+  /** Whether the owner enabled this connected agent: a saved key by saving it, any other agent by its switch. */
+  ownerEnabled(runtimeId: string): boolean {
+    return runtimeId.startsWith('acp:provider:')
+      || this.read().subscriptions?.includes(runtimeId.slice('acp:'.length)) === true
   }
 
   private inUse(settings: FileState): Set<string> {

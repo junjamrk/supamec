@@ -11,6 +11,7 @@ import {
   buildChiefFixedTurnContextEnvelope,
   formatChiefFixedTurnContextPrompt,
 } from '../../knowledge/fixed-context-data.ts'
+import { isAcpAdapterId } from '../../runtime/types.ts'
 import { isFirstPartyDreamModel } from '../../knowledge/dream.ts'
 import { extractMemoryTrustTags, isPrivateMemoryScope, type TrustTag } from '../../knowledge/trust.ts'
 import type { ChatModelPort } from '../../ports.ts'
@@ -26,7 +27,7 @@ import {
   retrieveChiefTurnMemory,
 } from '../context-assembler.ts'
 import { buildChiefTurnContext, classifyChiefIntent, IntentRouter, type ChiefIntentClassification } from '../intent-router.ts'
-import { bindChiefModel, ChiefSpecError, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
+import { bindChiefModel, ChiefSpecError, chatNotice, chiefChatCeiling, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
 import type { ChiefAskInput, ChiefAskResult, ChiefToolTrace, TurnContextState } from '../stage-types.ts'
 import {
   registerChiefToolsInRegistry,
@@ -93,7 +94,8 @@ export class TurnContextStage {
         } catch { /* fall through */ }
       }
       if (revision !== undefined) {
-        sessionId = mainThread(store.rawDb, durableStore, owner, revision, requestId, prior)
+        sessionId = mainThread(store.rawDb, durableStore, owner, revision, requestId, prior, session =>
+          isAcpAdapterId(session.runtimeId) && !isSensitivityPermitted(session.maxSensitivity, chiefChatCeiling(params.baseCtx, session.runtimeId)))
       }
       if (prior?.status === 'in_flight') {
         if (prior.bootEpoch === bootEpoch) {
@@ -182,7 +184,9 @@ export class TurnContextStage {
       })
     }
 
-    const providerCeiling = isFirstPartyModel && baseCtx.maxSensitivity !== 'normal' ? spec?.maxSensitivity : 'normal'
+    const chatCeiling = selected.kind === 'acp' ? chiefChatCeiling(params.baseCtx, selected.spec.runtimeId) : undefined
+    const providerCeiling = chatCeiling
+      ?? (isFirstPartyModel && baseCtx.maxSensitivity !== 'normal' ? spec?.maxSensitivity : 'normal')
     if (spec && (input.sensitivity === 'l4' || input.sensitivity === 'unknown')) {
       recordTurnTaint(input.sensitivity)
     }
@@ -316,6 +320,9 @@ export class TurnContextStage {
       throw new ChiefSpecError(409, 'Chief settings changed. Retry the question')
     }
     if (existingSession) {
+      if (chatCeiling && existingSession.providerCeiling !== chatCeiling) {
+        durableStore.updateSession(sessionId, { providerCeiling: chatCeiling }, startedAt)
+      }
       if (turnTaintTags.size > 0) durableStore.addSessionTaint(sessionId, [...turnTaintTags], startedAt)
       if (turnSensitivity === 'l4' && existingSession.maxSensitivity !== 'l4') {
         durableStore.updateSession(sessionId, { maxSensitivity: 'l4' }, startedAt)
@@ -368,10 +375,17 @@ export class TurnContextStage {
               excludedStreams: baseCtx.excludedStreams,
               onTaintObserved: recordTurnTaint,
             },
+            chatCeiling,
             now: new Date(startedAt),
           })
           return { fixedText: formatChiefFixedTurnContextPrompt(built.envelope, built.attachedDocsPrompt) }
         })()
+    // The agent's own session keeps what it was given, so the text counts from here on, not only in this turn.
+    if (chatCeiling && turnTaintTags.size > 0) durableStore.addSessionTaint(sessionId, [...turnTaintTags], startedAt)
+    if (chatCeiling && caller === 'owner') {
+      const notice = chatNotice(chatCeiling, resolvedOriginStream && baseCtx.streamSensitivity?.(resolvedOriginStream))
+      fixedEnvelope.fixedText = [fixedEnvelope.fixedText, notice].filter(Boolean).join('\n\n')
+    }
     enforceCeiling()
 
     const session = durableStore.getSession(sessionId)

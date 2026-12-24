@@ -13,6 +13,8 @@ import { chatDecision, decodeChat } from './codecs.ts'
 import { checkedRequest, type Answers, type DecisionRequest } from './decision.ts'
 import type { unavailableReason } from './policy.ts'
 import { agentBound, oneShot } from './one-shot.ts'
+import { isSensitivityPermitted } from '../harness/schema.ts'
+import { readCeiling } from './read-ceiling.ts'
 import { keyLaunchFor, programLaunchFor, ResidentReaders, type ReaderLaunch } from './resident-reader.ts'
 
 export type UnavailableReason = z.infer<typeof unavailableReason>
@@ -228,7 +230,7 @@ export class ReadingModels {
       const target = this.describe(ctx.use)
       if (!target) return { status: 'unavailable', reason: 'no_reading_source' }
       const { choice, local, judge, available } = target
-      if (!local && (ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
+      if (!isSensitivityPermitted(ctx.sensitivity, readCeiling(local)) || (!local && ctx.sensitivity === 'unknown' && ctx.use === 'shadow')) {
         return { status: 'unavailable', reason: 'privacy' }
       }
       if (!available) return { status: 'unavailable', reason: 'provider_error' }

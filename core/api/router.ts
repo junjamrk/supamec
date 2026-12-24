@@ -31,6 +31,8 @@ import { InboxEvents } from '../notifications/events.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../security/http-csrf.ts'
 import { verifySessionToken, type SessionTokenClaims } from '../security/session-token.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
+import { sessionReadCeiling } from '../reading/read-ceiling.ts'
+import { tighterSensitivity } from '../mcp/server/extended-tools.ts'
 import { handleSuperAgentRoute, type SuperAgentApiDeps } from './agent-routes.ts'
 
 export { handleSuperAgentRoute, type SuperAgentApiDeps }
@@ -121,7 +123,9 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     sessionBearerToken: string,
   ): CoreMcpHttpHandler => {
     const allowedSet = new Set(claims.allowedTools)
-    const cacheKey = createHash('sha256').update(sessionBearerToken).digest('hex')
+    // When the owner turns the agent on or off mid-turn, the next call gets a handler with the new ceiling.
+    const maxSensitivity = tighterSensitivity(claims.maxSensitivity, sessionReadCeiling(store, claims.sessionId))
+    const cacheKey = createHash('sha256').update(sessionBearerToken).digest('hex') + maxSensitivity
     const existing = sessionMcpHandlers.get(cacheKey)
     if (existing) return existing
     if (sessionMcpHandlers.size >= 64) {
@@ -156,7 +160,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       ...(activeToolPlane ? { toolPlane: activeToolPlane } : {}),
       allowedTools: claims.allowedTools,
       origin: 'agent_inferred',
-      maxSensitivity: claims.maxSensitivity,
+      maxSensitivity,
+      streamSensitivity: superDeps.streamSensitivity,
       taintTags: claims.maxSensitivity === 'l4' ? ['l4'] : [],
       ...(scopedTools ? { tools: scopedTools } : {}),
       token: sessionBearerToken,

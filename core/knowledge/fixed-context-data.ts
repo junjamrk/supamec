@@ -166,7 +166,7 @@ function mapLegacyStateToMatterStatus(rawState: string | undefined): MatterStatu
   }
 }
 
-function resolveSessionBackedStreams(store: Store, owner: string, rawValues: readonly string[]): string[] {
+export function resolveSessionBackedStreams(store: Store, owner: string, rawValues: readonly string[]): string[] {
   const out: string[] = []
   let hasReadingTable: boolean | undefined
   for (const val of rawValues) {
@@ -407,6 +407,8 @@ export function buildChiefFixedTurnContextEnvelope(params: {
   counterpartRef?: Ref | string
   chiefFocus?: ChiefSurfaceFocus
   access?: FixedContextAccessFilter
+  /** How private the selected chat may be, where that differs from the rest of the context. */
+  chatCeiling?: SensitivityLevel
   now?: Date
 }): { envelope: FixedTurnContextEnvelope; attachedDocsPrompt: string } {
   const { owner, store, access } = params
@@ -417,6 +419,7 @@ export function buildChiefFixedTurnContextEnvelope(params: {
   const paused = store.knowledgeJournal.isMemoryPaused(owner).paused
   const isExternal = access?.caller === 'external'
   const effectiveMaxSens: SensitivityLevel = isExternal ? 'normal' : (access?.maxSensitivity ?? 'l4')
+  const chatMaxSens = isExternal ? 'normal' : params.chatCeiling ?? effectiveMaxSens
   const excluded = resolveExcludedStreams(access)
 
   const customStandaloneRouter = Boolean(params.memoryRouter && !fullRouter && !params.dualBrain)
@@ -426,7 +429,7 @@ export function buildChiefFixedTurnContextEnvelope(params: {
 
   const counterpartAllowed = !params.counterpartRef
     || (typeof params.counterpartRef === 'string' && params.counterpartRef.startsWith('ref:')
-        ? checkStreamAccess(params.counterpartRef, access, effectiveMaxSens, excluded).allowed
+        ? checkStreamAccess(params.counterpartRef, access, chatMaxSens, excluded).allowed
         : checkEntityAccess(String(params.counterpartRef), access, effectiveMaxSens).allowed)
 
   const counterpartMarkdown = paused || !counterpartAllowed
@@ -446,7 +449,7 @@ export function buildChiefFixedTurnContextEnvelope(params: {
   const recentMessages: Array<FixedTurnContextEnvelope['recentMessages'][number]> = []
   let activeStreamPermitted = true
   if (params.activeStream) {
-    const streamCheck = checkStreamAccess(params.activeStream, access, effectiveMaxSens, excluded)
+    const streamCheck = checkStreamAccess(params.activeStream, access, chatMaxSens, excluded)
     activeStreamPermitted = streamCheck.allowed
     if (streamCheck.allowed) {
       if (streamCheck.sensitivity !== 'normal') {

@@ -288,7 +288,7 @@ function inferChiefCategory(tool: McpShapeTool): ToolCategory {
 export function registerChiefToolsInRegistry(
   registry: ToolRegistry,
   tools: readonly McpShapeTool[] = createExtendedChiefTools(),
-  resolveCtx?: () => ChiefToolContext,
+  resolveCtx?: (sessionId?: string) => ChiefToolContext,
 ): void {
   const hasCanonicalKb = tools.some((t) => t.name === 'query_kb')
   for (const tool of tools) {
@@ -346,7 +346,7 @@ export function registerChiefToolsInRegistry(
       toolKind: tool.readOnly ? 'read' : 'chief',
       execute: (args, ctx) => {
         const parsed = tool.inputSchema.parse(args ?? {})
-        const resolved = resolveCtx?.()
+        const resolved = resolveCtx?.(ctx.sessionId)
         if (!resolved) throw new Error(`ChiefToolContext resolver required to invoke '${tool.name}'`)
         if (ctx.owner !== resolved.owner) throw new Error('Tool owner mismatch')
         return tool.execute(parsed, {
