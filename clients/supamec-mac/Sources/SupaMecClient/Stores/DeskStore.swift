@@ -38,6 +38,8 @@ public final class DeskStore: ObservableObject {
   @Published private(set) var mergedSaved = 0
   @Published private(set) var verificationIncomplete = false
   @Published private(set) var loading = false
+  /// Counts the times Core reported a change or the owner asked for a refresh. Views with data of their own reload on it.
+  @Published private(set) var coreChanges = 0
   @Published var errorMessage: String?
   @Published var overlay = DeskOverlay()
   @Published var pendingUndo: DeskPendingUndo?
@@ -143,7 +145,11 @@ public final class DeskStore: ObservableObject {
     do {
       let next: LedgerPage = try await api.request(["api", "ledger"])
       guard generation == refreshGeneration, !Task.isCancelled, !privacyMasked else { return }
-      if let previous = lastPage, previous.sameTasks(as: next), errorMessage == nil { return }
+      if let previous = lastPage, previous.sameTasks(as: next), errorMessage == nil {
+        // The same tasks can still have new lines and frames between them.
+        coreChanges += 1
+        return
+      }
       await loadLedger(next)
     } catch {
       guard generation == refreshGeneration, !Task.isCancelled, !privacyMasked else { return }
@@ -186,6 +192,7 @@ public final class DeskStore: ObservableObject {
       }
       guard refreshGeneration == gen, !Task.isCancelled else { return }
       lastPage = page
+      coreChanges += 1
       for id in conflicts { overlay.staleReasons[id] = nil }
       cancelledEpisodeIds.removeAll()
       noticeKnowledgeByObl = oblMap

@@ -22,6 +22,11 @@ struct NativeClueCanvasView: View {
   @State private var hoveredAssistantSpec: String?
   @State private var assistantFrames: [String: CGRect] = [:]
 
+  private struct LoadKey: Equatable {
+    let owner: String?
+    let changes: Int
+  }
+
   /// Cards move and are dispatched by one gesture, measured here, outside the zoomed scene.
   private static let space = "clueCanvas"
 
@@ -67,7 +72,7 @@ struct NativeClueCanvasView: View {
     }
     .coordinateSpace(name: Self.space)
     .onPreferenceChange(AssistantFrames.self) { assistantFrames = $0 }
-    .task(id: navigation.chief?.owner) {
+    .task(id: LoadKey(owner: navigation.chief?.owner, changes: desk.coreChanges)) {
       if let client = store.transport.client {
         await model.load(using: client, owner: navigation.chief?.owner ?? "local")
       }
