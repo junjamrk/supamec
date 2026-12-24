@@ -9,6 +9,8 @@ import type { ChatModelPort } from '../ports.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
 import { lastResultAt, pendingBriefingResults, type BriefingLine } from '../proactivity/automation-results.ts'
 import type { ScheduledAutomation } from '../proactivity/routines.ts'
+import { briefingItems } from '../notifications/briefing-lines.ts'
+import { TaskLines } from '../storage/task-lines.ts'
 import { readingBriefLines } from '../reading/brief.ts'
 import type { SessionDirectory } from '../sessions/directory.ts'
 import type { Store } from '../storage/store.ts'
@@ -51,12 +53,14 @@ export async function assembleBriefing(
     const zone = routine.match?.timeZone ?? config.briefing?.timeZone ?? hostTimeZone()
     const batch = await captureBriefing(owner, options.clock, zone, store.briefings,
       api.ledger, api.checkBriefing, refs.worker?.drain)
-    for (const { item } of batch?.items ?? []) {
+    const clues = new TaskLines(store.rawDb, owner)
+    const items = briefingItems((batch?.items ?? []).map(({ item }) => item), id => clues.framesOf([id])[0], options.clock.now().getTime())
+    for (const { item, text } of items) {
       const id = directory.attribute({ entityKey: item.entityKey })[0]
         ?? item.streams.flatMap(stream => directory.attribute({ stream }))[0]
       const session = id && directory.get(id)?.record
       if (session && session.owner === owner && !session.muted && lines.length - included.length < 40) {
-        lines.push({ sessionId: session.id, title: session.title, text: oneLine(item.conclusion) })
+        lines.push({ sessionId: session.id, title: session.title, text: oneLine(text) })
       }
     }
   }
