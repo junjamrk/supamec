@@ -18,8 +18,6 @@ let activeAppId = ''
 let approvedPermissions = {
   egressDomains: [],
   sourceIdsReadOnly: [],
-  accountBindings: [],
-  scopedFilesystemPaths: [],
   agent: { enabled: false },
   notifications: false,
 }

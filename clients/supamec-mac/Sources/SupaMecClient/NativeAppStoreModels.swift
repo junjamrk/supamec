@@ -190,12 +190,6 @@ extension NativeUnifiedStoreHeaderAndRegistryView {
       if case .array(let srcs) = obj["sourceIdsReadOnly"] {
         out += srcs.compactMap { $0.stringValue.map { "source:read:" + $0 } }
       }
-      if case .array(let binds) = obj["accountBindings"] {
-        out += binds.compactMap { $0.stringValue.map { "account:" + $0 } }
-      }
-      if case .array(let paths) = obj["scopedFilesystemPaths"] {
-        out += paths.compactMap { $0.stringValue.map { "fs:" + $0 } }
-      }
       if case .bool(true) = obj["notifications"] {
         out.append("notifications:allow")
       }

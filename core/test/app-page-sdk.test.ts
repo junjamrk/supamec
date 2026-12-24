@@ -37,8 +37,7 @@ test('a page reads the items of a source the owner approved for it, and any othe
     assert.equal(reply.status, 200, JSON.stringify(reply.body))
     return reply.body.items.length > 0 && reply.body.items
   }, 'the source to be read')
-  const titles = new Set(items.map((item: any) => item.title ?? item.payload.title))
-  assert.deepEqual([...titles].sort(), ['generic.orders a', 'generic.orders b'])
+  assert.deepEqual(items.map((item: any) => item.title).sort(), ['generic.orders a', 'generic.orders b'])
   assert.equal((await read('sourceId=generic.orders&limit=1')).body.items.length, 1)
 
   const refused = await read('sourceId=generic.payroll')

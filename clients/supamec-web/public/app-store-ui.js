@@ -126,8 +126,6 @@ export function flattenPermissions(perm) {
   const list = []
   for (const d of perm.egressDomains ?? []) list.push(`egress:${d}`)
   for (const s of perm.sourceIdsReadOnly ?? []) list.push(`source:read:${s}`)
-  for (const a of perm.accountBindings ?? []) list.push(`account:${typeof a === 'string' ? a : (a?.sourceId ?? JSON.stringify(a))}`)
-  for (const f of perm.scopedFilesystemPaths ?? []) list.push(`fs:${f}`)
   if (perm.agent?.enabled) {
     const quotas = []
     const maxCost = perm.agent.maxCostUsdPerDay ?? perm.agent.maxDailyCostUsd

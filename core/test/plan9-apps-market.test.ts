@@ -189,7 +189,7 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
         description: 'Violations', zeroNpmInstall: true,
         tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html', default: true }],
         workerEntryPath: 'worker/index.mjs', sources: [], actions: [],
-        permissions: { egressDomains: [], sourceIdsReadOnly: [], accountBindings: [], scopedFilesystemPaths: [], agent: { enabled: false }, notifications: false },
+        permissions: { egressDomains: [], sourceIdsReadOnly: [], agent: { enabled: false }, notifications: false },
       }))
       writeFileSync(join(tmp, 'ui/index.html'), '<!doctype html><html><body>Hi</body></html>')
       writeFileSync(join(tmp, 'worker/index.mjs'), [

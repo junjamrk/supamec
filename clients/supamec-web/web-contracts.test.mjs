@@ -38,8 +38,6 @@ test('Store registry unwraps entry wrapper, keeps string snapshotSha256, and fla
           approvedPermissions: {
             egressDomains: ['api.alpaca.markets'],
             sourceIdsReadOnly: ['mcp.linear'],
-            accountBindings: ['slack.user'],
-            scopedFilesystemPaths: ['exports/'],
             notifications: true,
             agent: { enabled: true, maxTokensPerHour: 25000, maxDailyCostUsd: 1.5 },
           },
@@ -73,8 +71,6 @@ test('Store registry unwraps entry wrapper, keeps string snapshotSha256, and fla
   const installed = items.find(i => i.id === 'stock-desk')
   assert.equal(installed.digest, shaV2, 'must use string snapshotSha256, never numeric revision')
   assert.equal(typeof installed.digest, 'string')
-  assert(installed.permissions.includes('account:slack.user'))
-  assert(installed.permissions.includes('fs:exports/'))
   assert(installed.permissions.includes('notifications:send'))
   assert(installed.permissions.some(p => p.includes('25000 tok/h') && p.includes('$1.5/day')))
 

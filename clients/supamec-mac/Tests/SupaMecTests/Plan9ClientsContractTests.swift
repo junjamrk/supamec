@@ -421,8 +421,6 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
       "approvedPermissions": {
         "egressDomains": ["api.market.example"],
         "sourceIdsReadOnly": ["src.quotes"],
-        "accountBindings": ["broker:paper"],
-        "scopedFilesystemPaths": ["exports/"],
         "notifications": true,
         "agent": { "enabled": true, "maxTokensPerHour": 12000, "maxCostUsdPerDay": 1.5 }
       }
@@ -461,8 +459,6 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
   #expect(items.count == 2)
   let installed = try #require(items.first { $0.id == "local-portfolio" })
   #expect(installed.digest == shaInstalled)
-  #expect(installed.permissions.contains("account:broker:paper"))
-  #expect(installed.permissions.contains("fs:exports/"))
   #expect(installed.permissions.contains("notifications:allow"))
   #expect(installed.agentQuotaLine?.contains("maxTokensPerHour=12000") == true)
   #expect(installed.agentQuotaLine?.contains("maxCostUsdPerDay=$1.50") == true)

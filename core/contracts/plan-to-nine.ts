@@ -462,8 +462,7 @@ export type AppChiefToolName<AppId extends string = string, ActionId extends str
 export interface AppTabManifest { readonly id: string; readonly title: string; readonly entryPath: string; readonly icon?: string; readonly default?: boolean }
 
 export interface AppPermissionManifest {
-  readonly egressDomains: readonly string[]; readonly sourceIdsReadOnly: readonly string[]; readonly accountBindings: readonly string[]
-  readonly scopedFilesystemPaths: readonly string[]
+  readonly egressDomains: readonly string[]; readonly sourceIdsReadOnly: readonly string[]
   readonly agent: { readonly enabled: boolean; readonly maxTokensPerHour?: number; readonly maxCostUsdPerDay?: number }
   readonly notifications: boolean
   /** Approved domains where the app reaches an account that moves money. The owner can add to what the app declares. */

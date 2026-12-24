@@ -13,8 +13,6 @@ export interface AppHostDimensions {
 export interface AppGuestPermissionManifest {
   readonly egressDomains: readonly string[]
   readonly sourceIdsReadOnly: readonly string[]
-  readonly accountBindings: readonly string[]
-  readonly scopedFilesystemPaths: readonly string[]
   readonly agent: {
     readonly enabled: boolean
     readonly maxTokensPerHour?: number

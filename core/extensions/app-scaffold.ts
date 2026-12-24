@@ -60,7 +60,9 @@ A page has no network access. Data from the internet comes from the worker.
 ## Worker SDK
 - sdk.data.publish(topic, payload): sends live data to the pages
 - await sdk.storage.get(key), set(key, value), list(prefix), delete(key): shared with the pages
-- sdk.emitChange({ eventName, summary, status, ref, stateDelta }): tells the owner's assistant that something changed
+- sdk.emitChange({ eventName, summary, status, ref, stateDelta }): records a change the owner's assistant can look up.
+  An event listed in app.json under "alerts": [{ "eventName", "title", "description" }] also wakes the assistant and
+  notifies the owner. Declare one only for something the owner would want to be interrupted for.
 - await sdk.sources.read(sourceId), await sdk.agent.ask(prompt), sdk.notify(title, body)
 - await sdk.fetch(url): GET and HEAD only, https, and only to permissions.egressDomains
 A worker starts when the owner opens the app and may be stopped when idle. Keep state in sdk.storage.

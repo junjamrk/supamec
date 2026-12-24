@@ -4,7 +4,7 @@ import type { AppPermissionManifest, DirectoryAppManifest } from '../contracts/p
 import type { AppProcessNotification } from './app-process-spawn.ts'
 import { AppActionLedger } from './app-action-ledger.ts'
 import { ensureAppHostStorageSchema } from '../storage/migrations/101-app-host-storage.ts'
-import { normalizePermissions, parseDirectoryAppManifest } from './directory-app-manifest.ts'
+import { normalizePermissions, parseInstalledManifest } from './directory-app-manifest.ts'
 
 export type { AppActionLedgerEntry, AppActionLedgerOutcome } from './app-action-ledger.ts'
 
@@ -183,7 +183,7 @@ export class AppHostStorage extends AppActionLedger {
       version: String(row.version),
       snapshotSha256: String(row.snapshot_sha256),
       approvedPermissions: normalizePermissions(JSON.parse(String(row.approved_permissions_json))),
-      manifest: parseDirectoryAppManifest(JSON.parse(String(row.manifest_json))),
+      manifest: parseInstalledManifest(JSON.parse(String(row.manifest_json))),
       enabled: Number(row.enabled) === 1,
       publisherKeyId: row.publisher_key_id == null ? null : String(row.publisher_key_id),
       revision: Number(row.revision),

@@ -458,7 +458,10 @@ export function createHostReadSourceBridge(input: {
     }
     if (items.length < bounded && hasInboxEntries) {
       const inboxRows = input.db
-        .prepare('SELECT inbox_id, external_id, kind, occurred_at_ms, status, payload_json FROM inbox_entries WHERE owner = ? AND source_id = ? ORDER BY occurred_at_ms DESC LIMIT ?')
+        .prepare(`SELECT inbox_id, external_id, kind, occurred_at_ms, status, payload_json FROM inbox_entries WHERE owner = ? AND source_id = ?${
+          // An item enters through the inbox and is then stored; it is still one item.
+          hasSourceItems ? ' AND NOT EXISTS (SELECT 1 FROM source_items i WHERE i.owner = inbox_entries.owner AND i.source_id = inbox_entries.source_id AND i.item_id = inbox_entries.external_id)' : ''
+        } ORDER BY occurred_at_ms DESC LIMIT ?`)
         .all(owner, sourceId, bounded - items.length) as Array<Record<string, unknown>>
       for (const r of inboxRows) {
         items.push({
