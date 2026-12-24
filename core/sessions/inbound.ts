@@ -172,7 +172,7 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     store, sourceService, entry, reply.text, row.id, 'ask', 'inbound',
     undefined, isTimerFollowUp ? row.id : undefined,
   )
-  if (prepared?.task && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, task: prepared.task }
+  if (prepared?.task && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, task: prepared.task, ...(prepared.settles !== undefined && { settles: prepared.settles }) }
   if (followUp && draft.sourceReply) draft.sourceReply = { ...draft.sourceReply, followUp }
   const targetKind = seed.kind === 'person' ? 'dm' : 'group'
   const inboundModel = result.models[row.id] ?? model?.model

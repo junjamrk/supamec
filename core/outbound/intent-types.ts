@@ -165,6 +165,8 @@ export interface SourceAutoContext {
 export type SourceReply = {
   head: string
   task?: import('../reading/task-gate.ts').TaskTicket
+  /** The drafting agent said that sending this leaves the owner owing nothing more on `task`. */
+  settles?: boolean
   followUp?: import('../reading/follow-up.ts').FollowUp
   obligations?: ReadonlyArray<{ id: string; actionVersion: string }>
   replaces?: { id: string; version: number }

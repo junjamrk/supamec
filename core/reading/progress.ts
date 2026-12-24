@@ -18,7 +18,8 @@ export const progressQuestion: Question = {
   criteria: {
     done:
       'The responsible speaker definitively reports that they already completed or delivered this task ' +
-      'with no remaining blocker, caveat, or future conditional.',
+      'with no remaining blocker, caveat, or future conditional. When the task is a question put to the speaker, ' +
+      'the actual answer completes it; an acknowledgement or a promise to answer does not.',
     progress: 'They reported concrete partial progress, handoff, or active review while the task remains open.',
     rescheduled: 'They stated a new definite deadline or rescheduled time for this task.',
     unrelated: 'No clear update for exactly one open task, or tentative/questioning/quoted/third-party.',

@@ -79,37 +79,6 @@ function jobFor(primaryId, harness) {
   }
 }
 
-function draftFor(group, person, kwRef, roomId) {
-  const primary = group.items[0]
-  const first = evidenceOf(primary.history?.[0])
-  const topics = group.items.map(x => isEn() ? `“${x.conclusionEn || x.conclusion}”` : `「${x.conclusion}」`).join(L('与', ' and '))
-  return [
-    { text: L(`${person}，`, `Hi ${person} — `) },
-    {
-      text: topics,
-      cite: {
-        id: 'msg-primary', kind: L('消息原文', 'Source message'), label: `${person} · ${group.items.length}`,
-        detail: group.items.map(x => x.history?.[0]?.reason ?? x.conclusion).join(' / '),
-        obligationId: primary.id, eventRef: first.eventRef, obsId: first.obsId, roomId: roomId ?? undefined,
-      },
-    },
-    ...(kwRef?.hours
-      ? [
-          { text: L('，按我们的 ', ', per our ') },
-          {
-            text: L(`${kwRef.hours} 小时约定`, `${kwRef.hours}h agreement`),
-            cite: {
-              id: 'kw', kind: L('签名知识', 'Signed knowledge'), label: `${kwRef.id}@v${kwRef.revision}`,
-              detail: kwRef.excerpt ?? `${kwRef.hours}h`, knowledgeId: kwRef.id, knowledgeRev: kwRef.revision,
-              knowledgeHours: kwRef.hours, canEditKnowledge: kwRef.canEdit,
-            },
-          },
-        ]
-      : []),
-    { text: L('，收到，我看一下后回复你。', ' — got it, I will look into it and get back to you.') },
-  ]
-}
-
 function replyStatus(room, items) {
   const ids = new Set(items.map(item => item.id))
   const replies = room?.obligationReplies?.filter(row => ids.has(row.id))
@@ -211,7 +180,8 @@ function buildEpisode(group, raw, local) {
     knowledgeRef: kwRef?.hours ? kwRef : null,
     wiki,
     replyStatusKey,
-    draftParts: !replyStatusKey && status === 'pending' ? draftFor(group, group.person, kwRef, roomId) : null,
+    // The text is the owner's or the twin's. The client never makes one up.
+    draftParts: !replyStatusKey && status === 'pending' ? [] : null,
     draftVersion,
     customDraft: draftVersion && saved?.version === draftVersion && typeof saved.text === 'string' ? saved.text : null,
     targetLabel: L(`发送至 · ${roomName}`, `To · ${roomName}`),

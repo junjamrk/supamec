@@ -33,7 +33,6 @@ public struct PersonalDeskConversation: View {
   let reduceMotion: Bool
   let sourceRow: ((SourceMessage, CGFloat) -> AnyView)?
 
-  @State var activeCiteId: String?
   @State var drawer: DeskDrawerContent?
   @State var inlinePrompt = ""
 
@@ -133,7 +132,6 @@ public struct PersonalDeskConversation: View {
     .buttonStyle(.plain)
     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: drawer != nil)
     .onChange(of: desk.selectedId) { _ in
-      activeCiteId = nil
       inlinePrompt = ""
     }
     .onChange(of: desk.subView == .queue) { visible in

@@ -94,7 +94,7 @@ export async function readDetail(
     const published = await store.context.services.readingDraft?.({
       owner: scope.owner, connector: scope.connector, member: scope.sessionOwner, stream: scope.stream,
       version: job.version, event: trigger.id, rev: trigger.rev, receivedAt: entry.received, replyText, task: ticket,
-      replyRisk: result.answers.replyRisk,
+      replyRisk: result.answers.replyRisk, settles: result.answers.settles,
       claimRevisions: material.claimRevisions,
       scopedFacts: material.scopedFacts,
       ...(shadowObserveSample ? { shadowOnly: true } : {}),

@@ -223,7 +223,7 @@ private struct ReplyFixture {
   #expect(desk.overlay.walReceipts.map(\.id) == ["ref:test/local/message/confirmed-approval"])
   #expect(desk.overlay.walReceipts.first?.members == ep.memberVersions)
   #expect(desk.selectedEpisode?.status == .pending)
-  #expect(desk.selectedEpisode?.draftSegments == nil)
+  #expect(desk.selectedEpisode?.canReply == false)
   let afterReply = try #require(desk.selectedEpisode)
   #expect(desk.episodeReply(for: afterReply) == nil)
 }

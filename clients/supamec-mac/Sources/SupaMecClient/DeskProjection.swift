@@ -298,7 +298,7 @@ enum DeskProjection {
       coreBucket: group.bucket, stageLabel: stageLabel, tag: tag, ageHours: age, urgency: urgency, mergedCount: merged,
       primary: primary, members: items, systemOfRecord: primary.systemOfRecord,
       streams: Set(items.flatMap { $0.streams ?? [] }), subBadges: badges, knowledge: knowledge, wiki: wiki,
-      draftSegments: replyKey == nil && status == .pending ? draft(items, person: person, knowledge: knowledge) : nil,
+      canReply: replyKey == nil && status == .pending,
       customDraft: overlay.customDrafts[id], targetLabel: sessionText("macDeskTo", ["name": room?.title ?? person]),
       staleReason: overlay.staleReasons[id], contextRev: overlay.contextRevs[id] ?? 1,
       walReceipt: nil, feedback: overlay.feedback[id], timeline: timeline, job: job, room: room,
@@ -309,39 +309,11 @@ enum DeskProjection {
       // Only the ledger can close a task.
       if status == .pending {
         episode.tag = wal.provenanceBadge ?? sent
-        episode.draftSegments = nil
+        episode.canReply = false
       }
       episode.timeline.append(DeskTimelineRow(id: wal.id, at: wal.recordedAt, actor: wal.targetLabel, kind: sent,
         text: wal.text, item: nil, entry: nil, observationRef: nil, messageRef: nil))
     }
     return episode
-  }
-
-  /// web desk-model.js draftFor
-  private static func draft(_ items: [LedgerItem], person: String, knowledge: DeskKnowledgeSummary?) -> [DeskDraftSegment] {
-    let primary = items[0]
-    let first = evidence(primary.history.first)
-    let topics = items.map { sessionText("desk_draft_topic", ["text": conclusion($0)]) }
-      .joined(separator: sessionText("desk_draft_and"))
-    let cite = DeskCitation(
-      id: "msg-primary", kind: sessionText("desk_cite_message"), label: "\(person) · \(items.count)",
-      detail: items.map { $0.history.first?.reason ?? $0.conclusion }.joined(separator: " / "), knowledge: nil,
-      obligationItem: primary, historyEntry: primary.history.first, observationRef: first.observation,
-      messageRef: first.message)
-    var segments = [
-      DeskDraftSegment(id: "greeting", text: sessionText("desk_draft_greeting", ["person": person]), citation: nil),
-      DeskDraftSegment(id: "topics", text: topics, citation: cite),
-    ]
-    if let knowledge {
-      segments.append(.init(id: "per", text: sessionText("desk_draft_per"), citation: nil))
-      segments.append(.init(
-        id: "kw", text: sessionText("desk_draft_hours", ["hours": knowledge.hoursLabel]),
-        citation: DeskCitation(
-          id: "kw", kind: sessionText("desk_cite_knowledge"), label: "\(knowledge.id)@v\(knowledge.revision)",
-          detail: knowledge.excerpt?.text ?? "\(knowledge.hoursLabel)h", knowledge: knowledge, obligationItem: nil,
-          historyEntry: nil, observationRef: nil, messageRef: nil)))
-    }
-    segments.append(.init(id: "close", text: sessionText("desk_draft_close"), citation: nil))
-    return segments
   }
 }

@@ -15,6 +15,8 @@ export interface Script {
   corrects?: boolean
   reply?: string | null
   risk?: string
+  /** Whether the drafted reply leaves nothing owed. */
+  settles?: boolean
 }
 
 /**
@@ -46,7 +48,7 @@ if (request.items) output = { items: request.items.map(item => {
 else if (request.evidence?.text) {
   const drafting = instruction.includes('propose')
   output = { summary: request.evidence.text.slice(0, 40), quote: cite(request.evidence.text), dueAt: null,
-    replyText: drafting ? script.reply === undefined ? '在共享目录里。' : script.reply : null, ...(drafting && { replyRisk: script.risk ?? 'clear' }) }
+    replyText: drafting ? script.reply === undefined ? '在共享目录里。' : script.reply : null, ...(drafting && { replyRisk: script.risk ?? 'clear', ...(args.join().includes('settles') && { settles: script.settles ?? false }) }) }
 } else output = { findings: [] }
 setTimeout(() => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false,
   usage: { input_tokens: 10, output_tokens: 5 }, structured_output: output })), script.delayMs ?? 0)

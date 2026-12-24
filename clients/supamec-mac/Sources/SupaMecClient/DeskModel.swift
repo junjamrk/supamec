@@ -130,22 +130,10 @@ struct DeskKnowledgeSummary: Identifiable, Equatable {
   }
 }
 
-struct DeskCitation: Identifiable, Equatable {
-  let id: String
-  let kind: String
-  let label: String
-  let detail: String
-  let knowledge: DeskKnowledgeSummary?
-  let obligationItem: LedgerItem?
-  let historyEntry: LedgerItem.Entry?
-  let observationRef: String?
-  let messageRef: String?
-}
-
-struct DeskDraftSegment: Identifiable, Equatable {
-  let id: String
-  let text: String
-  let citation: DeskCitation?
+/// Revises the draft in front of the owner, or asks for a first one when there is none.
+func draftPrompt(_ instruction: String, draft: String, about: String) -> String {
+  draft.isEmpty ? sessionText("mac_room_compose", ["instruction": instruction, "about": about])
+    : sessionText("mac_room_rewrite", ["instruction": instruction, "draft": draft])
 }
 
 struct DeskWikiLine: Identifiable, Equatable {
@@ -224,7 +212,8 @@ struct DeskEpisode: Identifiable, Equatable {
   let subBadges: [String]
   let knowledge: DeskKnowledgeSummary?
   let wiki: [DeskWikiLine]
-  var draftSegments: [DeskDraftSegment]?
+  /// The owner can answer this from here. The text is theirs or the twin's; the client never makes one up.
+  var canReply: Bool
   var customDraft: String?
   let targetLabel: String
   let staleReason: String?
@@ -239,10 +228,7 @@ struct DeskEpisode: Identifiable, Equatable {
 
   var isAnsweredUnverified: Bool { primary.state == "answered_unverified" }
 
-  var plainDraftText: String {
-    if let customDraft { return customDraft }
-    return (draftSegments ?? []).map(\.text).joined()
-  }
+  var plainDraftText: String { customDraft ?? "" }
 }
 
 struct DeskPendingUndo: Equatable {

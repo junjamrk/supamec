@@ -2,6 +2,7 @@ import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
 import { wakeReason, type WakeReason } from '../reading/wake.ts'
 import type { SourceReceipt } from '../contracts/plan-to-nine.ts'
 import { ChatViews } from './chat-views.ts'
+import { recordSentReply } from './chat-sent-reply.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { createBatchReader } from './chat-reading.ts'
 import { permits, ReadingDepth, type DepthLevel } from '../reading/depth.ts'
@@ -367,11 +368,26 @@ export class ChatWorker {
       }
     }
     if(!entry)return
+    if(row.isSelf)this.sentReply(l,version,row.id)
     this.store.chats.put(l.key,version,row.id,received,row.occurredAt,entry.position ?? 0)
     if(l.scope.reminders && row.replyTo && !row.isSelf)for(const id of this.store.replies.chatAffected(l.key,version,row.replyTo,row.author)){
       const watch=watchId(l,version,id)
       if(this.store.personal.watch(watch))this.store.personal.signal(watch,'chat-reply/'+row.id,received)
     }
+  }
+  /** A delivery was confirmed. Its message may have come back already, or still be on its way. */
+  delivered(owner:string,stream:Ref,event:Ref) {
+    for(const l of this.lanes){
+      const version=l.scope.owner===owner && l.scope.stream===stream && this.versions.get(l.key)
+      if(version)this.store.transaction(()=>this.sentReply(l,version,event))
+    }
+  }
+  private sentReply(l:Lane,version:string,event:Ref) {
+    const item=recordSentReply(this.store,l,version,event,id=>this.views.cachedItems(l,version,id).get(id))
+    if(!item)return
+    this.views.recordMatter(l,version,item)
+    this.resumeTasks(l.scope.owner)
+    this.changed?.()
   }
   /** Apply the wake rules to one arrival. `briefing` and `gone` wake no agent; undefined means nobody reads here. */
   consider(receipt:SourceReceipt,received:number):WakeReason|'history'|'gone'|undefined {

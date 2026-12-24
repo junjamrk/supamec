@@ -258,10 +258,10 @@ function draftCard(ctx, s, assistant) {
   const editable = (s.delivery || s.episodeId) && ctx.apiPost
   const unavailable = !s.delivery && s.episodeId && !outboundRequest(ctx.ui.data.episodes?.find(ep => ep.id === s.episodeId), ctx.ui.data, s)
   return `<article class="mec-focus-card">
-    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
+    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources && content ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
     <div class="mec-draft-box">
       <div class="between"><span class="text-xs bold">${t('conv_to')} · ${text(s.name)}</span><span class="text-xs muted">${t('conv_edit_hint')}</span></div>
-      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
+      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}" placeholder="${t('desk_no_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
     </div>
     <div class="between">
       <div class="row-wrap">${assistant ? button('btn-purple', 'dispatch', ctx.esc(t('conv_dispatch', assistant))) : ''}${!s.delivery && (ctx.reviseDraft || !ctx.ws.sessionsAvailable) ? button('btn-pill', 'softer', t('conv_softer')) : ''}${s.delivery ? button('btn-pill', 'ignore', t('conv_ignore')) : button('btn-pill', 'source', t('conv_context'))}</div>

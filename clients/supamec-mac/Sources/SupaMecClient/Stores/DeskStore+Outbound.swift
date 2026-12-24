@@ -494,7 +494,7 @@ extension DeskStore {
     let connection = SessionConnection(context, owner: owner)
     let visibility = inbox.receiptVisibility
     let generation = outboundGeneration
-    let prompt = sessionText("mac_room_rewrite", ["instruction": instruction, "draft": episode.plainDraftText])
+    let prompt = draftPrompt(instruction, draft: episode.plainDraftText, about: episode.title)
     guard prompt.utf16.count <= 4000 else {
       rewriteError = sessionText("mac_room_replyLimit")
       return false

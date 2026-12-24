@@ -125,8 +125,8 @@ private func makeProposal(counterparty: String, project: String = "发布 A") th
   #expect(ep.mergedCount == 2)
   #expect(ep.members.count == 2)
   #expect(ep.person == "小林")
-  #expect(ep.plainDraftText.contains("核对周报"))
-  #expect(ep.plainDraftText.contains("确认灰度清单"))
+  // Nobody has drafted a reply, so there is none to send.
+  #expect(ep.canReply && ep.plainDraftText.isEmpty)
   #expect(ep.wiki.allSatisfy { !$0.text.contains("。。") })
 }
 

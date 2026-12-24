@@ -1017,11 +1017,11 @@ function renderEpisodeDetail() {
               <span class="bold" style="white-space:nowrap;">② ${esc(t('conv_draft'))}</span>
               <span class="muted truncate">${esc(ep.targetLabel)}</span>
             </div>
-            <span class="muted" style="white-space:nowrap;">${esc(t('desk_detail_cite_hint'))}</span>
+            ${ep.draftParts.some(p => p.cite) ? `<span class="muted" style="white-space:nowrap;">${esc(t('desk_detail_cite_hint'))}</span>` : ''}
           </div>
 
-          ${ep.customDraft !== null
-            ? `<textarea id="custom-draft-box" data-episode="${esc(ep.id)}" rows="3" class="composer-textarea"></textarea>`
+          ${ep.customDraft !== null || !ep.draftParts.length
+            ? `<textarea id="custom-draft-box" data-episode="${esc(ep.id)}" rows="3" placeholder="${esc(t('desk_no_draft'))}" class="composer-textarea"></textarea>`
             : `<div class="composer-box ${ep.staleReason ? 'dim' : ''}">${ep.draftParts.map((p) => p.cite
                 ? `<span data-cite="${esc(p.cite.id)}" class="cite-span ${ui.activeCite === p.cite.id ? 'active' : ''}">${esc(p.text)}</span>`
                 : `<span>${esc(p.text)}</span>`).join('')}</div>`

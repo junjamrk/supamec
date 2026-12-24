@@ -37,8 +37,8 @@ extension PersonalDeskConversation {
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
-            } else if let segments = ep.draftSegments {
-              replyDraftCard(ep, segments: segments)
+            } else if ep.canReply {
+              replyDraftCard(ep)
             }
           } else {
             settledStatusCard(ep)
@@ -179,9 +179,7 @@ extension PersonalDeskConversation {
     }
   }
 
-  private func replyDraftCard(_ ep: DeskEpisode, segments: [DeskDraftSegment]) -> some View {
-    let citations = segments.compactMap(\.citation)
-    let activeCite = citations.first(where: { $0.id == activeCiteId })
+  private func replyDraftCard(_ ep: DeskEpisode) -> some View {
     let send = approval(ep, shortcut: true)
     let canSend = !send.disabled && !desk.episodeReplyBusy && desk.currentRedLineApproval == nil && desk.pendingUndo == nil
 
@@ -190,7 +188,6 @@ extension PersonalDeskConversation {
         Text(verbatim: "② " + sessionText("conv_draft")).font(Theme.font(12, .bold)).fixedSize()
         Text(verbatim: ep.targetLabel).font(Theme.font(12)).foregroundStyle(Theme.muted).lineLimit(1)
         Spacer(minLength: 6)
-        Text(sessionText("desk_detail_cite_hint")).font(Theme.font(11.5)).foregroundStyle(Theme.muted).lineLimit(1)
       }
 
       if let drift = ep.driftWarning {
@@ -228,76 +225,22 @@ extension PersonalDeskConversation {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(rgb: 0xf59e0b).opacity(0.45), lineWidth: 1))
       }
 
-      if let draft = ep.customDraft {
-        TextEditor(text: Binding(
-          get: { desk.overlay.customDrafts[ep.id] ?? draft },
-          set: { desk.setCustomDraft($0, for: ep.id, feedback: ep.feedback) }
-        ))
-        .font(Theme.font(14))
-        .scrollContentBackground(.hidden)
-        .frame(minHeight: 72, maxHeight: 110)
-        .padding(10)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.ink, lineWidth: 1.15))
-      } else {
-        VStack(alignment: .leading, spacing: 9) {
-          styledDraftText(segments)
-            .font(Theme.font(14)).lineSpacing(4)
-            .fixedSize(horizontal: false, vertical: true)
-            .opacity(ep.staleReason == nil ? 1 : 0.5)
-          // SwiftUI text cannot host tappable spans, so each cited span is also a chip below the draft.
-          DeskFlowLayout(spacing: 6, lineSpacing: 5) {
-            ForEach(citations) { cite in
-              let isSel = activeCiteId == cite.id
-              Button {
-                activeCiteId = isSel ? nil : cite.id
-              } label: {
-                Text(verbatim: "\(cite.kind) · \(cite.label)").font(Theme.font(11.5, .medium))
-                  .foregroundStyle(Theme.agent)
-                  .padding(.horizontal, 8).padding(.vertical, 3)
-                  .background(Theme.agent.opacity(isSel ? 0.2 : 0.09), in: RoundedRectangle(cornerRadius: 6))
-                  .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.agent, style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
-              }
-            }
-            Button(sessionText("setup_edit")) {
-              activeCiteId = nil
-              desk.setCustomDraft(ep.plainDraftText, for: ep.id)
-            }.font(Theme.font(11.5)).foregroundStyle(Theme.muted).padding(.horizontal, 6)
-          }
+      TextEditor(text: Binding(
+        get: { desk.overlay.customDrafts[ep.id] ?? ep.plainDraftText },
+        set: { desk.setCustomDraft($0, for: ep.id, feedback: ep.feedback) }
+      ))
+      .font(Theme.font(14))
+      .scrollContentBackground(.hidden)
+      .frame(minHeight: 72, maxHeight: 110)
+      .overlay(alignment: .topLeading) {
+        if ep.plainDraftText.isEmpty {
+          Text(sessionText("desk_no_draft")).font(Theme.font(14)).foregroundStyle(Theme.muted)
+            .padding(.leading, 5).allowsHitTesting(false)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.ink, lineWidth: 1.15))
       }
-
-      if let cite = activeCite {
-        HStack(spacing: 10) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: "\(cite.kind) · \(cite.label)").font(Theme.font(12, .semibold))
-            Text(verbatim: cite.detail).font(Theme.font(12)).foregroundStyle(Theme.muted)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          Spacer()
-          if let kw = cite.knowledge, kw.canEdit {
-            let next = kw.hours == 48 ? 72 : 48
-            Button(sessionText("desk_detail_revise_hours", ["hours": String(next)])) {
-              activeCiteId = nil
-              Task { await desk.reviseKnowledge(kw, hours: next, episodeId: ep.id) }
-            }.modifier(DeskPillStyle())
-          }
-          if let item = cite.obligationItem, let entry = cite.historyEntry, let obs = cite.observationRef {
-            Button(sessionText("desk_detail_view_observation")) { drawer = .observation(item: item, entry: entry, ref: obs) }
-              .modifier(DeskPillStyle())
-          }
-          if let item = cite.obligationItem, let msg = cite.messageRef {
-            Button(sessionText("desk_detail_find_message")) { drawer = .message(item: item, ref: msg) }
-              .modifier(DeskPillStyle())
-          }
-        }
-        .padding(11)
-        .background(Theme.purple, in: RoundedRectangle(cornerRadius: 12))
-      }
+      .padding(10)
+      .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+      .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.ink, lineWidth: 1.15))
 
       if let fb = ep.feedback {
         Text(verbatim: fb).font(Theme.font(12, .semibold)).foregroundStyle(Theme.green)
@@ -323,6 +266,7 @@ extension PersonalDeskConversation {
             Button(sessionText(key)) {
               desk.rewriteDraftViaChief(episode: ep, instruction: sessionText(key))
             }.modifier(DeskPillStyle())
+              .disabled(ep.plainDraftText.isEmpty)
           }
           if ep.customDraft != nil {
             Button(sessionText("macDeskRestoreDraft")) {
@@ -391,15 +335,6 @@ extension PersonalDeskConversation {
     .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1))
     .shadow(color: .black.opacity(0.035), radius: 10, y: 2)
-  }
-
-  private func styledDraftText(_ segments: [DeskDraftSegment]) -> Text {
-    segments.reduce(Text("")) { acc, seg in
-      if seg.citation != nil {
-        return acc + Text(verbatim: seg.text).foregroundColor(Theme.agent).underline(true, pattern: .dash, color: Theme.agent)
-      }
-      return acc + Text(verbatim: seg.text)
-    }
   }
 
   private func settledStatusCard(_ ep: DeskEpisode) -> some View {

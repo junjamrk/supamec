@@ -311,7 +311,7 @@ extension NativeRoomModel {
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let text: String
     if let source {
-      text = sessionText("mac_room_rewrite", ["instruction": instruction, "draft": draftText(source)])
+      text = draftPrompt(instruction, draft: draftText(source), about: source.title)
     } else {
       text = record.title + "\n" + instruction
     }

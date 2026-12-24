@@ -361,7 +361,7 @@ struct NativeRoomConversation: View {
         Badge(text: sessionText("conv_needs"), foreground: Theme.agent, background: Theme.purple)
         Text(verbatim: draft.title).font(.headline).lineLimit(2)
         Spacer(minLength: 4)
-        if draft.sources > 0 {
+        if draft.sources > 0, !draft.text.isEmpty {
           Badge(text: sessionText("conv_sources", ["n": String(draft.sources)]),
                 foreground: Theme.green, background: Theme.green.opacity(0.12))
         }
@@ -376,6 +376,12 @@ struct NativeRoomConversation: View {
           .scrollContentBackground(.hidden)
           .font(.body)
           .frame(minHeight: 60, idealHeight: 76, maxHeight: 150)
+          .overlay(alignment: .topLeading) {
+            if room.draftText(draft).isEmpty {
+              Text(sessionText("desk_no_draft")).foregroundStyle(.secondary)
+                .padding(.leading, 5).allowsHitTesting(false)
+            }
+          }
           .accessibilityLabel(sessionText("conv_draft"))
           .accessibilityIdentifier("delivery.edit." + draft.id)
       }
@@ -389,6 +395,7 @@ struct NativeRoomConversation: View {
           }
           if task {
             Button(sessionText("conv_softer")) { room.askChief(revise: draft, softer: true) }
+              .disabled(room.draftText(draft).isEmpty)
               .accessibilityIdentifier("delivery.softer." + draft.id)
           }
           switch draft.origin {

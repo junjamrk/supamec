@@ -409,7 +409,7 @@ struct PersonalAgentChatView: View {
           .padding(.horizontal, 11).frame(height: 29).background(Theme.purple, in: Capsule())
           .accessibilityIdentifier("priority.assign." + item.id)
         }
-        if item.draftSegments != nil {
+        if item.canReply {
           Button(sessionText("btn_softer_tone")) {
             desk.rewriteDraftViaChief(episode: item, instruction: sessionText("session_request"))
           }
