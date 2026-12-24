@@ -13,6 +13,7 @@ import {
 } from './app-distribution.ts'
 import { lintAppForPublish, lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
 import type { AppRegistryService } from './app-registry.ts'
+import { diffGrant, requestSnapshotApproval } from './app-grants.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
 import { DEFAULT_DENY_PERMISSIONS, diffPermissions, mergePermissions, normalizePermissions, validateAppDirectory } from './directory-app-manifest.ts'
 
@@ -30,6 +31,7 @@ export interface DirectoryAppInstallDeps {
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
     readonly allowSignedPackageUpdate?: boolean
+    readonly ownerApprovedSnapshot?: boolean
     readonly expectedSnapshotSha256?: string
     readonly deferRollbackWatch?: boolean
     readonly nowMs: number
@@ -137,6 +139,7 @@ export async function installDirectoryAppFromBundle(
             manifest: manifestWithSig,
             approvedPermissions: manifestWithSig.permissions,
             allowSignedPackageUpdate: true,
+            ownerApprovedSnapshot: true,
             expectedSnapshotSha256: verified.snapshotSha256,
             deferRollbackWatch: true,
             nowMs: deps.nowMs(),
@@ -204,6 +207,7 @@ export async function installDirectoryAppFromRegistry(
             manifest,
             approvedPermissions: manifest.permissions,
             allowSignedPackageUpdate: true,
+            ownerApprovedSnapshot: true,
             expectedSnapshotSha256: validated.snapshotSha256,
             deferRollbackWatch: true,
             nowMs: deps.nowMs(),
@@ -257,6 +261,7 @@ export async function executePermissionDecision(input: {
     readonly directoryPath: string
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions: AppPermissionManifest
+    readonly ownerApprovedSnapshot?: boolean
     readonly expectedSnapshotSha256?: string
     readonly deferRollbackWatch?: boolean
     readonly nowMs: number
@@ -313,7 +318,7 @@ export async function executePermissionDecision(input: {
       async (installedDir) => {
         const res = await input.registerWithoutRestart({
           owner: input.owner, directoryPath: installedDir, manifest: preservedManifest,
-          approvedPermissions: nextApproved, expectedSnapshotSha256: stagedValidated.snapshotSha256,
+          approvedPermissions: nextApproved, ownerApprovedSnapshot: true, expectedSnapshotSha256: stagedValidated.snapshotSha256,
           deferRollbackWatch: true, nowMs: input.nowMs(),
         })
         if (res.permissionApprovalRequired) {
@@ -341,10 +346,13 @@ export async function executePermissionDecision(input: {
   if (install.provenance === 'signed_package') {
     input.assertIntegrity(install)
   }
+  if (!requestedPatch) throw new Error('Name the request being approved (grantId)')
   const validated = validateAppDirectory(install.directoryPath)
-  const nextApproved = requestedPatch
-    ? mergePermissions(install.approvedPermissions, requestedPatch)
-    : mergePermissions(install.approvedPermissions, validated.manifest.permissions)
+  const ownerApprovedSnapshot = pendingGrant?.stagedSnapshotSha256 === validated.snapshotSha256
+  if (pendingGrant?.stagedSnapshotSha256 && !ownerApprovedSnapshot) {
+    throw new Error(`The files of '${input.appId}' changed after this request was made; review the new request`)
+  }
+  const nextApproved = mergePermissions(install.approvedPermissions, requestedPatch)
   const egressChanged = JSON.stringify(nextApproved.egressDomains) !== prevDomains
   const preservedManifest: DirectoryAppManifest = {
     ...validated.manifest,
@@ -354,7 +362,7 @@ export async function executePermissionDecision(input: {
 
   const reloaded = await input.registerWithoutRestart({
     owner: input.owner, directoryPath: install.directoryPath, manifest: preservedManifest,
-    approvedPermissions: nextApproved, expectedSnapshotSha256: validated.snapshotSha256, nowMs: input.nowMs(),
+    approvedPermissions: nextApproved, ownerApprovedSnapshot, expectedSnapshotSha256: validated.snapshotSha256, nowMs: input.nowMs(),
   })
   if (reloaded.permissionApprovalRequired) {
     throw new Error(`App '${input.appId}' still requires additional unapproved permissions`)
@@ -408,6 +416,7 @@ export async function mountDirectoryAppForLoader(input: {
     readonly directoryPath: string
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
+    readonly ownerApprovedSnapshot?: boolean
     readonly initialEnabled?: boolean
     readonly initialDisabledReason?: string | null
     readonly nowMs: number
@@ -489,6 +498,7 @@ export async function mountDirectoryAppForLoader(input: {
     directoryPath: input.sourceDir,
     manifest: validated.manifest,
     approvedPermissions: approvingInitial ? validated.manifest.permissions : undefined,
+    ownerApprovedSnapshot: approvingInitial,
     nowMs: input.nowMs(),
   })
   if (res.permissionApprovalRequired) {
@@ -518,6 +528,8 @@ export async function executeRegisterOrReloadApp(input: {
   readonly manifest: DirectoryAppManifest
   readonly approvedPermissions?: AppPermissionManifest
   readonly allowSignedPackageUpdate?: boolean
+  /** The owner approved these exact files, so the limits and autonomy of their actions are approved with them. */
+  readonly ownerApprovedSnapshot?: boolean
   readonly skipWorkerRestart?: boolean
   readonly expectedSnapshotSha256?: string
   readonly deferRollbackWatch?: boolean
@@ -576,11 +588,13 @@ export async function executeRegisterOrReloadApp(input: {
     const effectiveApproved = input.approvedPermissions
       ? normalizePermissions(input.approvedPermissions)
       : existing.approvedPermissions
-    const diff = diffPermissions(effectiveApproved, effectiveManifest.permissions)
+    const diff = input.ownerApprovedSnapshot
+      ? diffPermissions(effectiveApproved, effectiveManifest.permissions)
+      : diffGrant(existing, effectiveManifest, effectiveApproved)
     if (diff.grew) {
-      input.storage.createPermissionRequest({
-        owner: input.owner, appId: effectiveManifest.id, requested: effectiveManifest.permissions,
-        reason: 'App manifest requested additional capabilities during reload', nowMs: input.nowMs,
+      requestSnapshotApproval(input.storage, {
+        owner: input.owner, appId: effectiveManifest.id, manifest: effectiveManifest,
+        snapshotSha256: validated.snapshotSha256, diff, nowMs: input.nowMs,
       })
       return {
         appId: effectiveManifest.id, activeSnapshotSha256: existing.snapshotSha256,

@@ -22,8 +22,6 @@ import { isLoopbackAddress } from '../../mcp/server/http-handler.ts'
 import { OutboundError } from '../../outbound/intents.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../../security/http-csrf.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
-import { appSessionId } from '../../sessions/applications.ts'
-import { SessionPreferences } from '../../sessions/state.ts'
 import { ObservationConflict } from '../../storage/observations.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
 import { reply, sseFrame } from '../contract.ts'
@@ -123,7 +121,7 @@ const invokeActionBodySchema = z.object({
 }).strict()
 
 const actionDecisionBodySchema = z.object({
-  decision: z.enum(['approve', 'reject']),
+  decision: z.enum(['approve', 'reject', 'happened', 'did_not_happen']),
   acknowledgedRedLines: z.boolean().optional(),
 }).strict()
 
@@ -142,6 +140,8 @@ const permissionRequestBodySchema = z.object({
   requested: z.record(z.unknown()),
   reason: z.string().trim().min(1).max(512),
 }).strict()
+
+const moneyDomainsBodySchema = z.object({ domains: z.array(z.string().trim().min(1).max(253)).max(32) }).strict()
 
 const permissionDecideBodySchema = z.object({
   grantId: z.string().min(1).max(128).optional(),
@@ -417,12 +417,10 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
   if (req.method === 'POST' && path.length === 7 && sub === 'actions' && path[6] === 'invoke') {
     const body = invokeActionBodySchema.safeParse(await readJson(req))
     if (!body.success) throw new ApiError(400, 'Invalid action invoke payload')
-    // Caller is ALWAYS server-derived ('app_ui'); sessionLevel is resolved server-side (never client-supplied).
-    const install = runtime.getApp(appId)
-    const choice = install && new SessionPreferences(ctx.deps.store.rawDb).list(owner).get(appSessionId(install))
+    // Caller is ALWAYS server-derived ('app_ui'); the runtime applies the level the owner set for the app.
     const result = await runtime.invokeGatedAction({
       owner, appId, actionId: body.data.actionId, caller: 'app_ui', args: body.data.args,
-      structuredAmount: body.data.structuredAmount, sessionLevel: choice?.level,
+      structuredAmount: body.data.structuredAmount,
     })
     respond(res, 200, result)
     return true
@@ -486,6 +484,16 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
         requested: body.data.requested as Partial<import('../../contracts/plan-to-nine.ts').AppPermissionManifest>,
         reason: body.data.reason,
       }))
+      return true
+    }
+    if (req.method === 'POST' && path.length === 7 && path[6] === 'money-domains') {
+      const body = moneyDomainsBodySchema.safeParse(await readJson(req))
+      if (!body.success) throw new ApiError(400, 'Invalid list of domains')
+      try {
+        respond(res, 200, { ok: true, install: runtime.setMoneyDomains(appId, body.data.domains) })
+      } catch (err) {
+        throw new ApiError(409, err instanceof Error ? err.message : String(err))
+      }
       return true
     }
     if (req.method === 'POST' && path.length === 7 && path[6] === 'decide') {

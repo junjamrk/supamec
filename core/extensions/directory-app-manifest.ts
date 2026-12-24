@@ -83,6 +83,7 @@ export const appPermissionManifestSchema = z.object({
   scopedFilesystemPaths: z.array(relativeEntrySchema).max(16).default([]),
   agent: agentPermissionSchema.default({ enabled: false }),
   notifications: z.boolean().default(false),
+  moneyDomains: z.array(domainPatternSchema).max(32).optional(),
 }).strict().default({
   egressDomains: [],
   sourceIdsReadOnly: [],
@@ -127,6 +128,7 @@ const rawActionSchema = z.object({
   }).strict().optional(),
   inputJsonSchema: z.record(z.unknown()).default({ type: 'object', properties: {} }),
   exposeToChief: z.boolean().default(true),
+  egressDomains: z.array(domainPatternSchema).max(32).optional(),
 }).strict()
 
 export const appActionManifestSchema: z.ZodType<AppActionManifest, z.ZodTypeDef, unknown> = rawActionSchema.superRefine((raw, ctx) => {
@@ -221,6 +223,7 @@ export const appActionManifestSchema: z.ZodType<AppActionManifest, z.ZodTypeDef,
     monetary,
     inputJsonSchema: raw.inputJsonSchema,
     exposeToChief: raw.exposeToChief,
+    ...(raw.egressDomains ? { egressDomains: raw.egressDomains } : {}),
   }
 }).superRefine((action, ctx) => {
   const isLiveMoney =
@@ -322,6 +325,16 @@ export const directoryAppManifestSchema: z.ZodType<DirectoryAppManifest, z.ZodTy
   if (!unique(m.sources.map((s) => s.id))) {
     ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Duplicate source id' })
   }
+  for (const [path, domains] of [
+    ['actions', m.actions.flatMap((a) => a.egressDomains ?? [])],
+    ['permissions', m.permissions.moneyDomains ?? []],
+  ] as const) {
+    for (const domain of domains) {
+      if (!isDomainAllowed(domain, m.permissions.egressDomains)) {
+        ctx.addIssue({ code: 'custom', path: [path], message: `Domain '${domain}' is not declared in permissions.egressDomains` })
+      }
+    }
+  }
   // Every source allowed domain must also be declared in top-level permissions.egressDomains.
   for (const src of m.sources) {
     for (const domain of src.declaration.risk.allowedDomains) {
@@ -355,6 +368,7 @@ export function normalizePermissions(input?: Partial<AppPermissionManifest>): Ap
         }
       : { enabled: false },
     notifications: Boolean(input?.notifications),
+    ...(input?.moneyDomains?.length ? { moneyDomains: dedupeSorted(input.moneyDomains.map((d) => d.toLowerCase())) } : {}),
   }
 }
 
@@ -384,11 +398,14 @@ export interface PermissionGrowthDiff {
   readonly agentEnabledChanged: boolean
   readonly agentQuotaIncreased: boolean
   readonly notificationsEnabledChanged: boolean
+  /** Limits, autonomy and reach of actions that went beyond the approved version, in words for the owner. */
+  readonly actionChanges: readonly string[]
 }
 
 export function diffPermissions(
   approved: AppPermissionManifest,
   next: AppPermissionManifest,
+  actionChanges: readonly string[] = [],
 ): PermissionGrowthDiff {
   const a = normalizePermissions(approved)
   const b = normalizePermissions(next)
@@ -414,6 +431,7 @@ export function diffPermissions(
     || agentEnabledChanged
     || agentQuotaIncreased
     || notificationsEnabledChanged
+    || actionChanges.length > 0
 
   return {
     grew,
@@ -424,6 +442,7 @@ export function diffPermissions(
     agentEnabledChanged,
     agentQuotaIncreased,
     notificationsEnabledChanged,
+    actionChanges,
   }
 }
 
@@ -449,6 +468,7 @@ export function mergePermissions(
         }
       : a.agent,
     notifications: a.notifications || Boolean(patch.notifications),
+    moneyDomains: [...(a.moneyDomains ?? []), ...(patch.moneyDomains ?? [])],
   })
 }
 

@@ -4,6 +4,7 @@ import type { Duplex, Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import tls from 'node:tls'
 import type { SessionTokenClaims } from '../session-token.ts'
+import { appReadViolation } from './app-egress.ts'
 import {
   headerAsString,
   isBinaryOrCompressedResponse,
@@ -300,6 +301,26 @@ export async function handleBrokerHttpRequest(
       credentialInjected: false,
     })
     sendBrokerJsonError(res, statusCode, reason)
+    return
+  }
+
+  const violation = appReadViolation(claims, method, req.headers)
+  if (violation) {
+    ctx.recordAudit({
+      timestamp: new Date(ctx.nowSeconds() * 1000).toISOString(),
+      method,
+      targetHost: target.host,
+      targetPort: target.port,
+      path: targetPath,
+      decision: 'deny',
+      statusCode: 403,
+      reason: violation,
+      sessionId: claims?.sessionId,
+      runId: claims?.runId,
+      owner: claims?.owner,
+      credentialInjected: false,
+    })
+    sendBrokerJsonError(res, 403, violation)
     return
   }
 
@@ -623,7 +644,8 @@ export async function handleBrokerConnectRequest(
     return
   }
 
-  if (ctx.shouldUseTlsMitm(policy.normalizedHost)) {
+  // An app's tunnel is always opened up, because a blind one would hide the method.
+  if (claims?.appEgress || ctx.shouldUseTlsMitm(policy.normalizedHost)) {
     const normalizedHost = policy.normalizedHost
     ctx.recordAudit({
       timestamp: new Date(ctx.nowSeconds() * 1000).toISOString(),

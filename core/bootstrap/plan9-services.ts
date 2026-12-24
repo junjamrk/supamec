@@ -17,6 +17,8 @@ import type { ModelPort, ModelRequest } from '../ports.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { defaultWarmAcpPool, WarmAgentSessionManager } from '../runtime/warm-acp-pool.ts'
+import { appSessionId } from '../sessions/applications.ts'
+import { SessionPreferences } from '../sessions/state.ts'
 import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
@@ -222,6 +224,7 @@ export function wirePlan9RuntimeServices(params: {
       agentRunner: createHostScopedAgentRunner({ modelPort, usageLedger: store.context.services.usage }),
       codingAgentRunner,
       onAppBuildFinished: createAppBuildAnnouncer({ store, owner: ownerForKnowledge, nowMs, refs }),
+      ownerLevelFor: app => new SessionPreferences(store.rawDb).list(ownerForKnowledge).get(appSessionId(app))?.level,
       readSource: createHostReadSourceBridge({ db: store.rawDb }),
       nowMs: () => options.clock.now().getTime(),
       timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,

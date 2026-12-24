@@ -23,6 +23,8 @@ export type { AppInboxEmission, AppProcessHostDeps, AppProcessNotification, AppP
 const MAX_IPC_LINE_BYTES = 128 * 1024
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_RPC_TIMEOUT_MS = 15_000
+/** Longer than the proxy waits for a server, so a slow answer is seen before the action is given up. */
+const ACTION_TIMEOUT_MS = 45_000
 const DEFAULT_CRASH_WINDOW_MS = 5 * 60_000
 const DEFAULT_CRASH_BREAKER_THRESHOLD = 3
 const DEFAULT_RESTART_BASE_DELAY_MS = 1_000
@@ -377,6 +379,7 @@ export class AppProcessHost {
       egressBroker: this.deps.egressBroker,
     })
     proc.cleanupDirs.push(...spec.cleanupDirs)
+    const workerToken = spec.egressSessionToken
 
     const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe'] })
     proc.child = child
@@ -435,7 +438,10 @@ export class AppProcessHost {
     })
     child.stdin?.on('error', (err) => { this.reportError(`stdinError:${proc.appId}`, err) })
     child.once('error', (err) => { proc.lastError = err.message; this.reportError(`childError:${proc.appId}`, err) })
-    child.once('exit', (code, signal) => { this.handleProcessExit(proc, child, gen, code, signal) })
+    child.once('exit', (code, signal) => {
+      if (workerToken) this.deps.egressBroker?.revokeSessionTokens({ token: workerToken, reason: 'app_process_ended' })
+      this.handleProcessExit(proc, child, gen, code, signal)
+    })
 
     try {
       const entryPath = join(realpathSync(resolve(install.directoryPath)), install.manifest.workerEntryPath!)
@@ -553,7 +559,7 @@ export class AppProcessHost {
     proc: ManagedProcess,
     method: string,
     params: Record<string, unknown>,
-    opts?: { readonly pollKey?: string },
+    opts?: { readonly pollKey?: string; readonly timeoutMs?: number },
   ): Promise<T> {
     if (!proc.child || !proc.child.stdin?.writable) {
       return Promise.reject(new Error(`Worker process for '${proc.appId}' is not running`))
@@ -565,7 +571,7 @@ export class AppProcessHost {
     }
     if (opts?.pollKey) proc.pendingPollRpcKeys.set(id, opts.pollKey)
     return new Promise<T>((resolvePromise, rejectPromise) => {
-      const timeoutMs = this.deps.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+      const timeoutMs = this.deps.rpcTimeoutMs ?? opts?.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
       const timer = setTimeout(() => {
         proc.pendingRpcs.delete(id)
         rejectPromise(new Error(`Worker '${proc.appId}' RPC '${method}' timed out after ${timeoutMs}ms`))
@@ -588,6 +594,7 @@ export class AppProcessHost {
 
   async invokeWorkerAction(
     appId: string, actionId: string, args: Readonly<Record<string, unknown>>, meta: Readonly<Record<string, unknown>> = {},
+    writeGrant?: string,
   ): Promise<{ handled: boolean; data?: unknown }> {
     const install = this.deps.storage.getInstall(this.deps.owner, appId)
     if (!install?.manifest.workerEntryPath) return { handled: false }
@@ -596,7 +603,9 @@ export class AppProcessHost {
     const proc = this.procs.get(appId)!
     proc.lastActivityMs = this.now()
     this.resetIdleTimer(proc)
-    return this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(proc, 'worker/action', { actionId, args, meta })
+    return this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(
+      proc, 'worker/action', { actionId, args, meta, ...(writeGrant ? { writeGrant } : {}) }, { timeoutMs: ACTION_TIMEOUT_MS },
+    )
   }
 
   async sendWorkerEvent(appId: string, event: Record<string, unknown>): Promise<unknown> {

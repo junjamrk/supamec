@@ -5,16 +5,19 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import { registerChannelDb } from '../outbound/intent-store-channels.ts'
 import { formatAttentionDay } from '../proactivity/attention-math.ts'
-import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
+import { readSentWrite } from './app-action-ledger.ts'
+import { checkAmount, classifyAction, resolveActionLevel } from './app-action-policy.ts'
+import { AppActionExecutor, type SendWrite } from './app-action-executor.ts'
+import { unresolvedReason, type ExecutionResult, type PendingDispatchMeta } from './app-action-settlement.ts'
+import type { AppWriteRequest } from './app-outbound-writes.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
 import type { AppProcessHost } from './app-process-host.ts'
 import {
   appActionTarget,
   appChannelId,
-  deriveStructuredAmount,
   extractReportedNotional,
   hasActionSnapshotDrifted,
-  isLiveMonetaryAction,
   isPidAlive,
   makeExecutionLease,
   readExecutionLease,
@@ -30,13 +33,12 @@ export interface InvokeDirectoryAppActionInput {
   readonly caller: 'app_ui' | 'chief' | 'app_worker'
   readonly args: Readonly<Record<string, unknown>>
   readonly sessionLevel?: AutonomyLevel | null
-  readonly ownerElevatedAppAutonomy?: boolean
   readonly structuredAmount?: { readonly currency: string; readonly amount: number }
 }
 
 export interface InvokeDirectoryAppActionResult {
   readonly actionLogId: string
-  readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied'
+  readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied' | 'unknown'
   readonly simulatedPaperExecution: boolean
   readonly outboundIntentId?: string
   readonly undoDeadlineMs?: number
@@ -50,20 +52,13 @@ export interface AppActionGateDeps {
   readonly storage: AppHostStorage
   readonly processHost: AppProcessHost
   readonly outboundGate?: OutboundGate
+  /** Performs an approved write over the network. Absent when this host has no egress proxy. */
+  readonly sendWrite?: SendWrite
+  readonly onUnknownOutcome?: (install: InstalledDirectoryAppRecord, action: AppActionManifest) => void
   readonly autoUndoWindowMs?: number
   readonly onError?: (context: string, error: unknown) => void
   readonly nowMs?: () => number
   readonly timeZone?: string
-}
-
-interface PendingDispatchMeta {
-  readonly appId: string
-  readonly actionId: string
-  readonly args: Readonly<Record<string, unknown>>
-  readonly caller: 'app_ui' | 'chief' | 'app_worker'
-  readonly approvedByOwner: boolean
-  readonly simulatedPaperExecution: boolean
-  readonly authorizedAmount?: number
 }
 
 export class AppActionGate {
@@ -73,11 +68,13 @@ export class AppActionGate {
   private readonly pendingUndoTimers = new Map<string, NodeJS.Timeout>()
   private readonly inFlightExecutions = new Map<string, Promise<InvokeDirectoryAppActionResult>>()
   private readonly pendingDispatchMeta = new Map<string, PendingDispatchMeta>()
-  private readonly lastWorkerResult = new Map<string, { ok: boolean; data?: unknown; error?: string }>()
+  private readonly lastWorkerResult = new Map<string, ExecutionResult>()
+  private readonly executor: AppActionExecutor
   private closed = false
 
   constructor(deps: AppActionGateDeps) {
     this.deps = deps
+    this.executor = new AppActionExecutor(deps)
     // #2: Only recover `'executing'` rows whose owning OS process is dead (or legacy rows lacking a lease),
     // never clobbering active in-flight reservations of another live gate instance in this process!
     this.deps.storage.failInterruptedExecutingActions(this.deps.owner, (entry) => {
@@ -130,18 +127,24 @@ export class AppActionGate {
     const work = (async (): Promise<InvokeDirectoryAppActionResult> => {
       let settled = false
       try {
-        let execRes: { ok: boolean; data?: unknown; error?: string }
+        let execRes: ExecutionResult
         try {
           execRes = await this.dispatchThroughGate(
             opts.install, opts.action, opts.outboundIntentId, opts.meta, opts.acknowledgedRedLines,
           )
         } catch (err) {
-          execRes = { ok: false, error: err instanceof Error ? err.message : String(err) }
+          execRes = { outcome: 'denied', error: err instanceof Error ? err.message : String(err) }
         }
-        if (!execRes.ok) this.rejectDraftIfPending(opts.owner, opts.outboundIntentId)
-        const desiredOutcome = execRes.ok ? ('executed' as const) : ('denied' as const)
-        const resultPayload = execRes.ok ? execRes.data : { error: execRes.error, data: execRes.data }
-        const settledNotional = execRes.ok ? extractReportedNotional(execRes.data) : null
+        const desiredOutcome = execRes.outcome
+        if (desiredOutcome === 'denied') this.rejectDraftIfPending(opts.owner, opts.outboundIntentId)
+        const sent = readSentWrite(this.deps.storage.getAction(opts.owner, opts.actionLogId)?.result)
+        const resultPayload = {
+          ...(desiredOutcome === 'executed'
+            ? (execRes.data && typeof execRes.data === 'object' ? execRes.data : { data: execRes.data })
+            : { error: execRes.error, data: execRes.data }),
+          ...(sent && { _sentWrite: sent }),
+        }
+        const settledNotional = desiredOutcome === 'executed' ? extractReportedNotional(execRes.data) : null
         const recordedAmount = opts.reservedAmount !== null
           ? Math.max(opts.reservedAmount, settledNotional ?? 0)
           : settledNotional
@@ -166,14 +169,14 @@ export class AppActionGate {
         if (!settled) {
           try {
             this.deps.storage.updateActionOutcome(
-              opts.owner, opts.actionLogId, 'denied', { error: 'dispatch_failed_unsettled' },
-              { day: opts.day, expectedOutcome: 'executing' },
+              opts.owner, opts.actionLogId, 'unknown', undefined, { day: opts.day, expectedOutcome: 'executing' },
             )
           } catch (err) {
             this.deps.onError?.(`settleFallback:${opts.actionLogId}`, err)
           }
         }
         this.inFlightExecutions.delete(opts.actionLogId)
+        if (this.deps.storage.getAction(opts.owner, opts.actionLogId)?.outcome === 'unknown') this.deps.onUnknownOutcome?.(opts.install, opts.action)
       }
     })()
     this.inFlightExecutions.set(opts.actionLogId, work)
@@ -214,43 +217,15 @@ export class AppActionGate {
     this.pendingUndoTimers.set(actionLogId, timer)
   }
 
-  private async executeRealWorkerAction(
-    install: InstalledDirectoryAppRecord,
-    action: AppActionManifest,
-    meta: PendingDispatchMeta,
-    outboundIntentId?: string,
-  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
-    if (!install.manifest.workerEntryPath) {
-      return { ok: false, error: `Action '${action.id}' cannot execute: app '${install.appId}' has no workerEntryPath` }
+  /** The owner looked at the account and says whether an action with an unknown outcome took effect. */
+  resolveUnknown(input: { readonly owner: string; readonly appId: string; readonly actionLogId: string; readonly happened: boolean }): InvokeDirectoryAppActionResult {
+    this.assertOwnerScope(input.owner)
+    const outcome = input.happened ? 'executed' : 'denied'
+    if (!this.deps.storage.claimActionOutcome(input.owner, input.appId, input.actionLogId, 'unknown', outcome)) {
+      throw new OutboundError(409, 'invalid_state', 'This action has no unknown outcome to settle')
     }
-    try {
-      const outcome = await this.deps.processHost.invokeWorkerAction(
-        install.appId,
-        action.id,
-        meta.args,
-        {
-          caller: meta.caller,
-          approvedByOwner: meta.approvedByOwner,
-          simulatedPaperExecution: meta.simulatedPaperExecution,
-          ...(meta.authorizedAmount !== undefined ? { authorizedAmount: meta.authorizedAmount } : {}),
-          outboundIntentId,
-        },
-      )
-      if (!outcome.handled) {
-        return { ok: false, error: `Worker for '${install.appId}' did not handle action '${action.id}'` }
-      }
-      if (
-        outcome.data
-        && typeof outcome.data === 'object'
-        && (outcome.data as { ok?: unknown }).ok === false
-      ) {
-        const errText = String((outcome.data as { error?: unknown }).error ?? `Action '${action.id}' rejected by worker`)
-        return { ok: false, data: outcome.data, error: errText }
-      }
-      return { ok: true, data: outcome.data }
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
-    }
+    const entry = this.deps.storage.getAction(input.owner, input.actionLogId)!
+    return { actionLogId: entry.actionLogId, outcome, simulatedPaperExecution: entry.simulatedPaper, data: entry.result }
   }
 
   private ensureGateChannel(install: InstalledDirectoryAppRecord): string {
@@ -281,12 +256,12 @@ export class AppActionGate {
             const currentInstall = this.deps.storage.getInstall(install.owner, meta.appId)
             const action = currentInstall?.manifest.actions.find((a) => a.id === meta.actionId)
             if (!currentInstall || !currentInstall.enabled || !action) {
-              this.lastWorkerResult.set(key, { ok: false, error: 'Application or action is no longer active' })
+              this.lastWorkerResult.set(key, { outcome: 'denied', error: 'Application or action is no longer active' })
               return { state: 'denied' }
             }
-            const execRes = await this.executeRealWorkerAction(currentInstall, action, meta, key)
+            const execRes = await this.executor.execute(currentInstall, action, meta, key)
             this.lastWorkerResult.set(key, execRes)
-            if (!execRes.ok) return { state: 'denied' }
+            if (execRes.outcome !== 'executed') return { state: execRes.outcome }
             return {
               state: 'confirmed',
               receipt: formatRef({ platform: 'app', tenant: currentInstall.installationId, kind: 'entity', nativeId: key }),
@@ -304,17 +279,17 @@ export class AppActionGate {
     outboundIntentId: string | undefined,
     meta: PendingDispatchMeta,
     acknowledgedRedLines: boolean,
-  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+  ): Promise<ExecutionResult> {
     if (outboundIntentId && !this.deps.outboundGate) {
       // M2 / #11: Never bypass OutboundGate by executing directly when a persisted outboundIntentId exists!
-      return { ok: false, error: `OutboundGate is unavailable to settle persisted outbound intent '${outboundIntentId}'` }
+      return { outcome: 'denied', error: `OutboundGate is unavailable to settle persisted outbound intent '${outboundIntentId}'` }
     }
     if (this.deps.outboundGate && outboundIntentId) {
       // M2: Always ensure channel writer is registered even after Core restart with a fresh OutboundChannelRouter!
       this.ensureGateChannel(install)
       const draft = this.deps.outboundGate.getIntent(install.owner, outboundIntentId)
       if (!draft || draft.state !== 'draft') {
-        return { ok: false, error: `OutboundGate draft '${outboundIntentId}' is no longer pending` }
+        return { outcome: 'denied', error: `OutboundGate draft '${outboundIntentId}' is no longer pending` }
       }
       this.pendingDispatchMeta.set(outboundIntentId, meta)
       try {
@@ -325,20 +300,18 @@ export class AppActionGate {
           knowledgeRevisions: draft.knowledgeRevisions,
           acknowledgedRedLines,
         })
-        const execRes = this.lastWorkerResult.get(outboundIntentId)
-        this.lastWorkerResult.delete(outboundIntentId)
-        if (submitted.state !== 'confirmed') {
-          return { ok: false, data: execRes?.data, error: execRes?.error ?? `OutboundGate state=${submitted.state}` }
-        }
-        return execRes ?? { ok: false, error: 'Missing worker execution receipt' }
+        // Once the worker has run, only its settled result counts, whatever became of the gate's own record.
+        return this.lastWorkerResult.get(outboundIntentId)
+          ?? { outcome: 'denied', error: `OutboundGate state=${submitted.state}` }
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        return this.lastWorkerResult.get(outboundIntentId)
+          ?? { outcome: 'denied', error: err instanceof Error ? err.message : String(err) }
       } finally {
         this.pendingDispatchMeta.delete(outboundIntentId)
         this.lastWorkerResult.delete(outboundIntentId)
       }
     }
-    return this.executeRealWorkerAction(install, action, meta, outboundIntentId)
+    return this.executor.execute(install, action, meta, outboundIntentId)
   }
 
   private recordDenied(
@@ -373,52 +346,25 @@ export class AppActionGate {
       return this.recordDenied(input, day, `Undeclared action '${input.actionId}'`, { resultReason: 'undeclared_action' })
     }
 
-    const isLiveMoney = isLiveMonetaryAction(action)
-    const simulatedPaperExecution = !isLiveMoney && (action.monetary.tradingMode === 'paper_simulation' || action.kind === 'financial_order')
-    const hasSpendLimits = action.monetary.maxAmountPerAction !== undefined || action.monetary.maxDailyAmount !== undefined
-    const amountInfo = deriveStructuredAmount(action, input.args, input.structuredAmount)
-
-    if ((isLiveMoney || hasSpendLimits) && !amountInfo) {
-      return this.recordDenied(input, day, `Bounded monetary action '${action.id}' requires a determinable amount or quantity * limitPrice`, {
-        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: action.monetary.currency ?? 'USD', amount: null,
+    const tier = classifyAction(install, action)
+    const { money: isLiveMoney, paper: simulatedPaperExecution, writesOutside } = tier
+    const checked = checkAmount(tier, action, input.args, input.structuredAmount, currency => this.deps.storage.getDailyMonetarySpend(
+      input.owner, input.appId, day, { mode: simulatedPaperExecution ? 'paper' : 'live', includePending: true, currency },
+    ))
+    if (!checked.ok) {
+      return this.recordDenied(input, day, checked.reason, {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: checked.currency, amount: checked.amount,
       })
     }
-
-    if (amountInfo && (isLiveMoney || hasSpendLimits)) {
-      if (action.monetary.maxAmountPerAction !== undefined && amountInfo.amount > action.monetary.maxAmountPerAction) {
-        return this.recordDenied(input, day, `Amount ${amountInfo.amount} ${amountInfo.currency} exceeds per-action limit (${action.monetary.maxAmountPerAction})`, {
-          simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: amountInfo.currency, amount: amountInfo.amount,
-        })
-      }
-      if (action.monetary.maxDailyAmount !== undefined) {
-        const spentToday = this.deps.storage.getDailyMonetarySpend(input.owner, input.appId, day, {
-          mode: simulatedPaperExecution ? 'paper' : 'live',
-          includePending: true,
-        })
-        if (spentToday + amountInfo.amount > action.monetary.maxDailyAmount) {
-          return this.recordDenied(input, day, `Daily spend ${spentToday + amountInfo.amount} ${amountInfo.currency} exceeds per-app daily limit (${action.monetary.maxDailyAmount})`, {
-            simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: amountInfo.currency, amount: amountInfo.amount,
-          })
-        }
-      }
+    const amountInfo = checked.amount
+    const unresolved = writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, action.id) : null
+    if (unresolved) {
+      return this.recordDenied(input, day, unresolvedReason(unresolved), {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null, resultReason: 'earlier_outcome_unknown',
+      })
     }
-
-    // Resolve autonomy server-side:
-    // 1. Live money ALWAYS caps at 'ask' (NEVER auto_undo or silent_auto).
-    // 2. Third-party signed packages ALWAYS cap outbound/external/financial writes at 'ask'
-    //    regardless of sessionLevel unless explicitly owner-elevated for this app.
-    let effectiveLevel: AutonomyLevel = input.sessionLevel
-      ? stricterLevel(input.sessionLevel, action.defaultAutonomy)
-      : action.defaultAutonomy
-    if (isLiveMoney) {
-      effectiveLevel = stricterLevel(effectiveLevel, 'ask')
-    } else if (
-      install.provenance === 'signed_package'
-      && input.ownerElevatedAppAutonomy !== true
-      && (action.kind === 'outbound_send' || action.kind === 'external_write' || action.kind === 'financial_order')
-    ) {
-      effectiveLevel = stricterLevel(effectiveLevel, 'ask')
-    }
+    let effectiveLevel = resolveActionLevel(tier, action.defaultAutonomy, input.sessionLevel)
 
     if (effectiveLevel === 'observe') {
       return this.recordDenied(input, day, 'Session or action autonomy is observe-only', {
@@ -433,7 +379,7 @@ export class AppActionGate {
       redLines.push('money_or_financial_order')
       intentRedLines.push('business_write')
     }
-    if (action.kind === 'external_write' || action.kind === 'outbound_send') {
+    if (writesOutside) {
       redLines.push('business_write')
       if (!intentRedLines.includes('business_write')) intentRedLines.push('business_write')
     }
@@ -459,7 +405,7 @@ export class AppActionGate {
         knowledgeRevisions: [], requestedLevel: effectiveLevel, actionIntent,
       })
       outboundIntentId = draft.idempotencyKey
-      const isExternalOrMoney = isLiveMoney || action.kind === 'external_write' || action.kind === 'outbound_send'
+      const isExternalOrMoney = isLiveMoney || writesOutside
       const resolved = resolveDraftConfirmation(draft, effectiveLevel, redLines, { isExternalOrMoney, simulatedPaperExecution })
       effectiveLevel = resolved.effectiveLevel
       draftRequiresConfirmation = resolved.requiresHumanConfirmation
@@ -535,7 +481,7 @@ export class AppActionGate {
       action,
       outboundIntentId,
       meta: {
-        appId: install.appId, actionId: action.id, args: input.args,
+        actionLogId: execLog.actionLogId, appId: install.appId, actionId: action.id, args: input.args,
         caller: input.caller, approvedByOwner: false, simulatedPaperExecution,
         ...(amountInfo ? { authorizedAmount: amountInfo.amount } : {}),
       },
@@ -616,10 +562,18 @@ export class AppActionGate {
       this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
       return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
     }
+    const unresolved = this.deps.storage.findUnresolvedAction(owner, appId, entry.actionId)
+    if (unresolved && classifyAction(install, action).writesOutside) {
+      const reason = unresolvedReason(unresolved)
+      this.rejectDraftIfPending(owner, entry.outboundIntentId)
+      this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
+      return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
+    }
     if (entry.amount !== null && action.monetary.maxDailyAmount !== undefined) {
       const spentWithSelf = this.deps.storage.getDailyMonetarySpend(owner, appId, executionDay, {
         mode: entry.simulatedPaper ? 'paper' : 'live',
         includePending: false,
+        ...(entry.currency ? { currency: entry.currency } : {}),
       })
       if (spentWithSelf > action.monetary.maxDailyAmount) {
         const reason = `Daily spend limit exceeded upon undo execution (${spentWithSelf} > ${action.monetary.maxDailyAmount})`
@@ -636,7 +590,7 @@ export class AppActionGate {
       action,
       outboundIntentId: entry.outboundIntentId ?? undefined,
       meta: {
-        appId: install.appId, actionId: action.id, args: entry.args,
+        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, args: entry.args,
         caller: entry.caller, approvedByOwner: false, simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
       },
@@ -668,13 +622,10 @@ export class AppActionGate {
       if (lease && isPidAlive(lease.pid)) {
         throw new OutboundError(409, 'invalid_state', 'Action is currently executing in another active host instance')
       }
-      this.deps.storage.updateActionOutcome(
-        input.owner, input.actionLogId, 'denied', { error: 'interrupted_during_execution' },
-        { expectedOutcome: 'executing' },
-      )
+      this.deps.storage.failInterruptedExecutingActions(input.owner, row => row.actionLogId === entry.actionLogId)
       return {
         actionLogId: entry.actionLogId,
-        outcome: 'denied',
+        outcome: this.deps.storage.getAction(input.owner, entry.actionLogId)?.outcome === 'unknown' ? 'unknown' : 'denied',
         simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}),
         reason: 'Action execution was interrupted',
@@ -723,6 +674,13 @@ export class AppActionGate {
       throw new OutboundError(400, 'invalid_state', 'Monetary action approval requires acknowledgedRedLines=true')
     }
 
+    const tier = classifyAction(install, action)
+    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, entry.actionId) : null
+    if (unresolved) throw new OutboundError(409, 'invalid_state', unresolvedReason(unresolved))
+    if (tier.money && !entry.involvesMoney) {
+      throw new OutboundError(409, 'invalid_state', 'This action now counts as moving money; request it again')
+    }
+
     if (hasActionSnapshotDrifted(entry, install)) {
       const reason = 'App snapshot changed or unbound since action was requested; re-request required'
       this.deps.storage.claimActionOutcome(
@@ -739,6 +697,7 @@ export class AppActionGate {
       const executedOnExecutionDay = this.deps.storage.getDailyMonetarySpend(input.owner, input.appId, executionDay, {
         mode: entry.simulatedPaper ? 'paper' : 'live',
         includePending: false,
+        ...(entry.currency ? { currency: entry.currency } : {}),
       })
       if (executedOnExecutionDay + entry.amount > action.monetary.maxDailyAmount) {
         const reason = `Daily spend limit exceeded upon approval (${executedOnExecutionDay + entry.amount} > ${action.monetary.maxDailyAmount})`
@@ -775,7 +734,7 @@ export class AppActionGate {
       action,
       outboundIntentId: entry.outboundIntentId ?? undefined,
       meta: {
-        appId: install.appId, actionId: action.id, args: entry.args,
+        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, args: entry.args,
         caller: entry.caller, approvedByOwner: true, simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
       },
@@ -785,8 +744,14 @@ export class AppActionGate {
     })
   }
 
+  /** `appId` is the process that asked, never something it said. */
+  sendWrite(appId: string, request: AppWriteRequest): Promise<unknown> {
+    return this.executor.sendWrite(this.deps.owner ?? '', appId, request)
+  }
+
   close(): void {
     this.closed = true
+    this.executor.close()
     for (const timer of this.pendingUndoTimers.values()) clearTimeout(timer)
     this.pendingUndoTimers.clear()
     this.pendingDispatchMeta.clear()

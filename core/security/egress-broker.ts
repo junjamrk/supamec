@@ -6,6 +6,7 @@ import type { Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { duplexPair, type Duplex, type Readable } from 'node:stream'
 import { signSessionToken, verifySessionToken, type SessionTokenClaims } from './session-token.ts'
+import { forwardApprovedAppWrite, type ApprovedAppWrite, type ApprovedAppWriteResult } from './egress-broker/app-egress.ts'
 import { EphemeralCaAuthority } from './egress-broker/ephemeral-ca.ts'
 import { handleBrokerConnectRequest, handleBrokerHttpRequest, sendBrokerJsonError } from './egress-broker/http-connect-handlers.ts'
 import {
@@ -224,6 +225,7 @@ export class EgressBroker {
     allowedDomains?: readonly string[]
     egressAllowedSecrets?: readonly string[]
     maxSensitivity?: 'normal' | 'unknown'
+    appEgress?: { readonly appId: string }
     ttlMs?: number
   }): string {
     if (!this.sessionTokenSecret) {
@@ -240,6 +242,7 @@ export class EgressBroker {
         sessionId, runId, owner: opts.owner ?? 'owner', maxSensitivity: opts.maxSensitivity ?? 'normal',
         allowedTools, ...(opts.allowedDomains ? { allowedDomains: opts.allowedDomains } : {}),
         ...(opts.egressAllowedSecrets ? { egressAllowedSecrets: opts.egressAllowedSecrets } : {}),
+        ...(opts.appEgress ? { appEgress: opts.appEgress } : {}),
         jti, nowSeconds, ttlSeconds,
       },
       this.sessionTokenSecret,
@@ -595,6 +598,11 @@ export class EgressBroker {
     } finally {
       this.activeBindings.delete(binding)
     }
+  }
+
+  /** Performs one state-changing request for an app. The caller has already passed the action gate. */
+  sendApprovedAppWrite(input: ApprovedAppWrite): Promise<ApprovedAppWriteResult> {
+    return forwardApprovedAppWrite(this.buildHandlerContext(), input)
   }
 
   private ensureMitmHttpServer(): Server {

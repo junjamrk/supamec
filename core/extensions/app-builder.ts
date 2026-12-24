@@ -14,6 +14,7 @@ import type { McpShapeTool } from '../chief/tools.ts'
 import { AppBuilds, type AppBuild, type AppCodingAgentRunner } from './app-builds.ts'
 import { lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
 import { APP_SDK_DEVELOPER_GUIDE, appIdFor, buildStarterAppFiles } from './app-scaffold.ts'
+import { diffGrant, growthReason } from './app-grants.ts'
 import type { AppHostStorage, AppPermissionRequestRecord, InstalledDirectoryAppRecord } from './app-storage.ts'
 import { bundleDirectoryAppTab } from './app-ui-bundler.ts'
 import {
@@ -525,7 +526,7 @@ export class AppBuilderService {
       const existing = this.requireInstall(appId)
       if (existing.snapshotSha256 !== base.installed) throw new Error(`'${appId}' was changed by something else in the meantime`)
       if (snapshotSha256 === base.snapshotSha256) throw new Error(`No changes detected when modifying app '${appId}'`)
-      const permissionDiff = diffPermissions(existing.approvedPermissions, manifest.permissions)
+      const permissionDiff = diffGrant(existing, manifest)
       const result = (permissionApprovalRequired: boolean, hotReloadApplied: boolean, grantId?: string): ModifyAppResult => ({
         appId, revision: this.requireInstall(appId).revision, hotReloadApplied, permissionApprovalRequired,
         permissionDiff, preview: this.previewApp(appId, undefined, grantId),
@@ -552,7 +553,7 @@ export class AppBuilderService {
         atomicReplaceDirectory(projectDir, stagedDir)
         this.deps.storage.createPermissionRequest({
           grantId, owner: this.deps.owner, appId, requested: manifest.permissions,
-          reason: 'Modified app requested additional capabilities; staged pending owner approval',
+          reason: growthReason(permissionDiff),
           stagedSnapshotSha256: snapshotSha256, stagedDir, nowMs: this.deps.nowMs(),
         })
         this.withdrawGrants(appId, snapshotSha256)

@@ -11,7 +11,8 @@ import type {
   TypedDecisionResult,
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
-import { diffPermissions, validateAppDirectory } from './directory-app-manifest.ts'
+import { diffGrant } from './app-grants.ts'
+import { validateAppDirectory } from './directory-app-manifest.ts'
 import {
   buildLinuxBwrapSandboxSpec,
   buildSeatbeltProfile,
@@ -19,8 +20,10 @@ import {
   type SandboxBinaryResolver,
 } from '../runtime/sandbox.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
+import type { AppWriteRequest } from './app-outbound-writes.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
 
+const WORKER_TOKEN_TTL_MS = 30 * 24 * 3_600_000
 export const WORKER_BOOTSTRAP_PATH = resolve(dirname(fileURLToPath(import.meta.url)), 'app-worker-bootstrap.mjs')
 
 export interface AppProcessNotification {
@@ -81,6 +84,8 @@ export interface AppProcessHostDeps {
     args: Readonly<Record<string, unknown>>
     structuredAmount?: { readonly currency: string; readonly amount: number }
   }) => Promise<unknown>
+  /** Sends the one state-changing request an approved action may make. */
+  readonly onOutboundWrite?: (appId: string, request: AppWriteRequest) => Promise<unknown>
   readonly onInvokeAgent?: (input: {
     owner: string
     appId: string
@@ -102,6 +107,7 @@ export interface AppWorkerSpawnSpec {
   readonly cwd: string
   readonly env: Record<string, string>
   readonly cleanupDirs: string[]
+  readonly egressSessionToken?: string
 }
 
 /**
@@ -125,20 +131,19 @@ export function buildAppWorkerSpawnSpec(
   const sessionTmpDir = mkdtempSync(join(tmpdir(), `supamec-app-${install.appId}-`))
   cleanupDirs.push(sessionTmpDir)
 
-  const allowedDomains = install.approvedPermissions.egressDomains
+  const allowedDomains = reachableHosts(install.approvedPermissions.egressDomains)
   const hasEgressDomains = Boolean(opts.egressBroker && allowedDomains.length > 0)
   let egressSessionToken: string | undefined
   if (hasEgressDomains && opts.egressBroker) {
-    try {
-      egressSessionToken = opts.egressBroker.mintSessionToken({
-        toolName: `app:${install.appId}`,
-        allowedDomains: [...allowedDomains],
-        maxSensitivity: 'normal',
-        ttlMs: 3_600_000,
-      })
-    } catch {
-      // Broker without session token secret
-    }
+    // It lives as long as the process does: the host revokes it when the worker exits.
+    egressSessionToken = opts.egressBroker.mintSessionToken({
+      toolName: `app:${install.appId}`,
+      appEgress: { appId: install.appId },
+      allowedDomains,
+      egressAllowedSecrets: [],
+      maxSensitivity: 'normal',
+      ttlMs: WORKER_TOKEN_TTL_MS,
+    })
   }
 
   const loopbackProxyPort = hasEgressDomains ? (opts.egressBroker?.loopbackPort ?? undefined) : undefined
@@ -190,6 +195,7 @@ export function buildAppWorkerSpawnSpec(
       cwd: appDir,
       env,
       cleanupDirs,
+      egressSessionToken,
     }
   }
 
@@ -214,10 +220,17 @@ export function buildAppWorkerSpawnSpec(
       cwd: appDir,
       env: bwrapSpec.env,
       cleanupDirs,
+      egressSessionToken,
     }
   }
 
-  return { command: process.execPath, args: nodeArgs, cwd: appDir, env, cleanupDirs }
+  if (mode === 'seatbelt') throw new Error(`Apps with a worker cannot run on ${process.platform}: there is no sandbox for them`)
+  return { command: process.execPath, args: nodeArgs, cwd: appDir, env, cleanupDirs, egressSessionToken }
+}
+
+/** `*.example.com` is shown to the owner as covering `example.com` too, so the proxy is told both. */
+export function reachableHosts(approved: readonly string[]): string[] {
+  return [...new Set(approved.flatMap((domain) => (domain.startsWith('*.') ? [domain, domain.slice(2)] : [domain])))]
 }
 
 function readFieldPath(obj: Record<string, unknown> | null, fieldPath?: string): unknown {
@@ -259,8 +272,7 @@ export function inspectDiskSnapshotIntegrity(install: InstalledDirectoryAppRecor
       return { ok: true, snapshotSha256: validated.snapshotSha256 }
     }
     if (validated.snapshotSha256 !== install.snapshotSha256) {
-      const diff = diffPermissions(install.approvedPermissions, validated.manifest.permissions)
-      if (diff.grew) {
+      if (diffGrant(install, validated.manifest).grew) {
         return {
           ok: false,
           kind: 'unapproved_permission_growth',

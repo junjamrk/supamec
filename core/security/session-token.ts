@@ -31,6 +31,8 @@ const sessionTokenClaimsSchema = z.object({
   scope: z.array(z.string().trim().min(1).max(256)).max(256).optional(),
   allowedDomains: z.array(z.string().trim().min(1).max(256)).max(256).optional(),
   egressAllowedSecrets: z.array(z.string().trim().min(1).max(256)).max(256).optional(),
+  /** Held by an installed app's process: `allowedDomains` is the owner's approval for that app, for reading only. */
+  appEgress: z.object({ appId: z.string().trim().min(1).max(128) }).strict().optional(),
 }).strict()
 
 export type SessionTokenClaims = z.infer<typeof sessionTokenClaimsSchema>
@@ -48,6 +50,7 @@ export interface SignSessionTokenInput {
   scope?: readonly string[]
   allowedDomains?: readonly string[]
   egressAllowedSecrets?: readonly string[]
+  appEgress?: { readonly appId: string }
 }
 
 export type SessionTokenFailureReason =
@@ -187,6 +190,7 @@ export function signSessionToken(
     ...(input.egressAllowedSecrets !== undefined
       ? { egressAllowedSecrets: [...new Set(input.egressAllowedSecrets)] }
       : {}),
+    ...(input.appEgress ? { appEgress: { appId: input.appEgress.appId } } : {}),
   }
   const claims = sessionTokenClaimsSchema.parse(rawClaims)
   const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url')

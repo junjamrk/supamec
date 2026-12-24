@@ -14,6 +14,7 @@ import type {
   TypedDecisionResult,
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { UsageLedger } from '../model/usage.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -71,44 +72,8 @@ import {
   type DirectoryAppInstallDeps,
   type InspectedAppBundleSummary,
 } from './directory-app-installer.ts'
+import type { AppActionDecision, AppStreamEvent, DirectoryAppListEntry, DirectoryAppRuntimeOptions } from './directory-app-runtime-types.ts'
 import type { DirectoryAppLoaderPort } from './scenario-loader-ports.ts'
-
-export interface DirectoryAppRuntimeOptions {
-  readonly owner: string; readonly stateDir: string; readonly db: DatabaseSync
-  readonly outboundGate?: OutboundGate; readonly toolPlane?: UnifiedToolPlane
-  readonly inboxPort?: InboxPort; readonly perceptionBridge?: PerceptionBridge
-  readonly usageLedger?: UsageLedger; readonly egressBroker?: EgressBroker
-  readonly agentRunner?: AppScopedAgentRunner; readonly codingAgentRunner?: AppCodingAgentRunner
-  readonly readSource?: (input: { owner: string; appId: string; sourceId: string; limit?: number }) => Promise<unknown>
-  readonly onNotification?: (notice: AppProcessNotification) => void
-  readonly onAppBuildFinished?: (build: AppBuild, preview?: AppPreviewRef) => void
-  readonly onError?: (context: string, error: unknown) => void
-  readonly sandboxMode?: 'seatbelt' | 'none'; readonly idleTimeoutMs?: number
-  readonly autoUndoWindowMs?: number; readonly hotReloadDebounceMs?: number
-  readonly crashBreakerThreshold?: number; readonly restartBaseDelayMs?: number
-  readonly defaultRegistryPath?: string; readonly defaultPublicKeyPath?: string
-  readonly repoRootDir?: string; readonly nowMs?: () => number; readonly timeZone?: string
-}
-
-export interface DirectoryAppListEntry {
-  readonly id: string; readonly name: string; readonly version: string
-  readonly author: string; readonly description: string
-  readonly provenance: DirectoryAppManifest['provenance']; readonly directoryPath: string
-  readonly snapshotSha256: string; readonly publisherKeyId: string | null
-  readonly enabled: boolean; readonly revision: number; readonly processState: AppProcessState
-  readonly pid: number | null; readonly crashCount: number; readonly disabledReason: string | null
-  readonly tabs: DirectoryAppManifest['tabs']; readonly actions: DirectoryAppManifest['actions']
-  readonly approvedPermissions: AppPermissionManifest; readonly pendingPermissionRequests: number
-  readonly hasWorker: boolean; readonly updatedAt: number
-}
-
-export type AppStreamEvent =
-  | { readonly type: 'data'; readonly frame: AppDataSseFrame }
-  | { readonly type: 'hot_reload'; readonly event: Extract<AppHotReloadEvent, { type: 'hot_reload' }> }
-  | { readonly type: 'permission_approval_required'; readonly event: Extract<AppHotReloadEvent, { type: 'permission_approval_required' }> }
-  | { readonly type: 'integrity_mismatch'; readonly event: Extract<AppHotReloadEvent, { type: 'integrity_mismatch' }> }
-  | { readonly type: 'reload_error'; readonly event: Extract<AppHotReloadEvent, { type: 'reload_error' }> }
-  | { readonly type: 'process_state'; readonly snapshot: AppProcessSnapshot }
 
 function tenantHash(owner: string): string {
   return createHash('sha256').update(owner).digest('hex').slice(0, 32)
@@ -131,6 +96,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   private readonly nowMs: () => number
   private readonly toolPlane?: UnifiedToolPlane
+  private readonly ownerLevelFor?: DirectoryAppRuntimeOptions['ownerLevelFor']
   private readonly notifications: AppProcessNotification[] = []
   private readonly diagnostics: Array<{ context: string; error: string; atMs: number }> = []
   private readonly streamListeners = new Map<string, Set<(ev: AppStreamEvent) => void>>()
@@ -141,6 +107,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   constructor(opts: DirectoryAppRuntimeOptions) {
     this.owner = opts.owner
     this.toolPlane = opts.toolPlane
+    this.ownerLevelFor = opts.ownerLevelFor
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.onNotificationHook = opts.onNotification
     this.onErrorHook = opts.onError
@@ -184,12 +151,14 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       onInboxEmit: (emission) => { this.chiefBridge.handleWorkerEmission(emission) },
       onReadSource: opts.readSource,
       onInvokeAction: (req) => this.invokeGatedAction(req),
+      onOutboundWrite: (appId, request) => this.actionGate.sendWrite(appId, request),
       onInvokeAgent: (req) => this.invokeScopedAgent(req),
       onRequestPermissions: (req) => this.requestPermissions(req),
     })
 
     this.actionGate = new AppActionGate({
       owner: opts.owner, storage: this.storage, processHost: this.processHost, outboundGate: opts.outboundGate,
+      sendWrite: opts.egressBroker ? (write) => opts.egressBroker!.sendApprovedAppWrite(write) : undefined,
       autoUndoWindowMs: opts.autoUndoWindowMs, onError: reportError,
       nowMs: this.nowMs, timeZone: opts.timeZone,
     })
@@ -396,6 +365,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
     readonly allowSignedPackageUpdate?: boolean
+    readonly ownerApprovedSnapshot?: boolean
     readonly skipWorkerRestart?: boolean
     readonly initialEnabled?: boolean
     readonly initialDisabledReason?: string | null
@@ -417,6 +387,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
     readonly allowSignedPackageUpdate?: boolean
+    readonly ownerApprovedSnapshot?: boolean
     readonly skipWorkerRestart?: boolean
     readonly expectedSnapshotSha256?: string
     readonly deferRollbackWatch?: boolean
@@ -505,18 +476,25 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     readonly caller: 'app_ui' | 'chief' | 'app_worker'
     readonly args: Readonly<Record<string, unknown>>
     readonly structuredAmount?: { readonly currency: string; readonly amount: number }
-    readonly sessionLevel?: 'observe' | 'draft' | 'ask' | 'auto_undo' | 'silent_auto' | null
+    readonly sessionLevel?: AutonomyLevel | null
   }): Promise<InvokeDirectoryAppActionResult> {
     this.assertOwner(input.owner)
-    return this.actionGate.invoke(input)
+    const install = this.storage.getInstall(input.owner, input.appId)
+    // The owner's level for the app holds for its page, its worker and the chief alike.
+    const sessionLevel = input.sessionLevel ?? (install && this.ownerLevelFor?.(install))
+    return this.actionGate.invoke({ ...input, sessionLevel })
   }
 
   decideAction(input: {
     readonly owner: string; readonly appId: string; readonly actionLogId: string
-    readonly decision: 'approve' | 'reject'; readonly acknowledgedRedLines?: boolean
+    readonly decision: AppActionDecision; readonly acknowledgedRedLines?: boolean
   }): Promise<InvokeDirectoryAppActionResult> {
     this.assertOwner(input.owner)
-    return this.actionGate.decidePendingAction(input)
+    const { decision } = input
+    if (decision === 'happened' || decision === 'did_not_happen') {
+      return Promise.resolve().then(() => this.actionGate.resolveUnknown({ ...input, happened: decision === 'happened' }))
+    }
+    return this.actionGate.decidePendingAction({ ...input, decision })
   }
 
   cancelScheduledUndo(owner: string, appId: string, actionLogId: string): Promise<InvokeDirectoryAppActionResult> {
@@ -578,6 +556,15 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       restoreAfterRollback: (appId) => this.restoreWatchersAndTools(appId),
       notifyPermissionsUpdated: (appId, perms, forceRestart) => this.processHost.notifyPermissionsUpdated(appId, perms, forceRestart),
     }))
+  }
+
+  /** Replaces the owner's marks. Domains a declared money action writes to count as money whatever is marked here. */
+  setMoneyDomains(appId: string, domains: readonly string[]): InstalledDirectoryAppRecord {
+    const install = this.storage.getInstall(this.owner, appId)
+    if (!install) throw new Error(`App '${appId}' not installed`)
+    const unknown = domains.find((domain) => !install.approvedPermissions.egressDomains.includes(domain))
+    if (unknown) throw new Error(`'${unknown}' is not a domain approved for this app`)
+    return this.storage.updateInstallPermissions(this.owner, appId, { ...install.approvedPermissions, moneyDomains: domains }, this.nowMs())!
   }
 
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[] { this.assertOwner(owner); return this.chiefBridge.exportChiefActionTools(owner) }

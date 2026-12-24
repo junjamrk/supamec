@@ -106,6 +106,12 @@ export async function dispatchWorkerRpcCall(
         structuredAmount: params.structuredAmount as { currency: string; amount: number } | undefined,
       }))
     }
+    if (method === 'net.write') {
+      if (!ctx.deps.onOutboundWrite) return replyErr(-32004, 'Network access is unavailable on this host')
+      return replyOk(await ctx.deps.onOutboundWrite(ctx.appId, {
+        grant: params.grant, url: params.url, method: params.method, headers: params.headers, bodyBase64: params.bodyBase64,
+      }))
+    }
     if (method === 'agent.invoke') {
       if (!install.approvedPermissions.agent.enabled) return replyErr(-32001, 'Permission denied: agent capability is not granted for this app')
       if (!ctx.deps.onInvokeAgent) return replyErr(-32004, 'Scoped agent runner unavailable')
