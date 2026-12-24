@@ -19,7 +19,7 @@ import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { candidateAt, readJudgment, replyTracking } from '../reading/rubric.ts'
 import { hostTimeZone } from '../clock.ts'
-import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
+import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, extractQuoted, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
 import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
 import type { LinkedSignal } from '../storage/chat-links.ts'
@@ -395,7 +395,7 @@ export function createBatchReader(input: {
         : ' The owner is waiting for a response. Only propose a short, polite question asking the other party for progress. If already answered return null.'
       const note = late.get(action.timerId ?? session)
       if (note) task.instruction += ` This check should have happened earlier. ${note}. Account for the time that has passed.`
-      const result = await models.extract(task, { ...context, stillAllowed })
+      const result = await extractQuoted(models, task, line.text, { ...context, stillAllowed })
       if (result.status !== 'answered' || !await verified()) continue
       const { replyText, quote } = result.answers
       const row = store.archive.forAccount(event, lane.scope)
@@ -570,6 +570,7 @@ export function createBatchReader(input: {
     }))
     const linked = new Map<Ref, LinkedSignal>()
     const choices: ChatVerdict[] = []
+    const uncertain: Ref[] = []
     const relationCitations = new Map<Ref, readonly { itemId: string; quote: string }[]>()
     const extractQuoteFor = async (msg: ChatLine) => {
       if (!sources.current(l, version) || !hooks.permitsReading(l, { stage: 'deep' })) return null
@@ -577,7 +578,7 @@ export function createBatchReader(input: {
         return embeddedDetail(model, msg, { sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, signal }).catch(() => null)
       }
       if (models) {
-        const ex = await models.extract(detailRequest(msg, false), {
+        const ex = await extractQuoted(models, detailRequest(msg, false), msg.text, {
           sensitivity, source: l.scope.connector, session: l.scope.session ?? l.scope.stream, lane: job.lane, signal,
           stillAllowed: () => evidence.valid(), permitsStage: () => hooks.permitsReading(l, { stage: 'deep' }),
         }).catch(() => null)
@@ -606,6 +607,7 @@ export function createBatchReader(input: {
         [{ itemId: id, sourceRef: id, text: message.text, trusted: true }], [{ itemId: id, quote: detailSnap.quote }],
       ).valid ? [{ itemId: id, quote: detailSnap.quote }] : undefined
       if (extractedCites) relationCitations.set(id, extractedCites)
+      if (needsProgQuote && !extractedCites && progAns?.type === 'choice' && progAns.choice === 'done') uncertain.push(id)
       const update = candidate?.scope === l.key && candidate.version === version &&
         progressAction(message, progAns, candidate, open, { proposedDueAt: detailSnap?.dueAt ?? null, citations: extractedCites })
       if (update) { choices.push(update); continue }
@@ -657,6 +659,7 @@ export function createBatchReader(input: {
         const source = attributed(result, kind === 'commitment' ? 'commitment' : 'needs_owner')
         work.finding(job, { id, kind, summary: signal.summary, quote: signal.quote, related: null }, now, source.call)
       }
+      for (const id of uncertain) work.note(job, id, now, '「' + batch.get(id)!.text.slice(0, 40) + '」像是办完了一件事，但没能在原话里核对到依据，所以没有自动了结')
       store.chats.finish(l.key, version, job.ids)
       hooks.resumeChecks(l, version)
     })

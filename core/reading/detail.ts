@@ -5,7 +5,7 @@ import { taskPermit, taskTrigger } from './task-gate.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { parseGroundedDeadline, type ChatLine, type ChatScope } from '../derive/chat-intake.ts'
 import type { Store } from '../storage/store.ts'
-import { detailRequest } from './conversation.ts'
+import { detailRequest, extractQuoted } from './conversation.ts'
 import type { ReadingContext, ReadingModels } from './models.ts'
 import type { TwinContext } from './twin.ts'
 import type { ReadingWork, WorkBatch, WorkItem } from './work.ts'
@@ -58,7 +58,7 @@ export async function readDetail(
   const stillAllowed = () => (!permit || permit.current()) && (!material || material.current()) && context.stillAllowed?.() !== false
   const outdated = () => permit && !permit.current() ? work.wait(job, 'prerequisite') : work.outdated(job)
   if (!stillAllowed()) return outdated()
-  const result = await models.extract(detailRequest(line, material?.twin ?? false), { ...context, stillAllowed })
+  const result = await extractQuoted(models, detailRequest(line, material?.twin ?? false), line.text, { ...context, stillAllowed })
   if (result.status === 'unavailable') {
     if (result.reason !== 'permission') return work.wait(job, result.reason)
     await recheck()

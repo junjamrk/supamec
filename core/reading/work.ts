@@ -191,11 +191,16 @@ export class ReadingWork {
     const stop = this.db.prepare(`UPDATE reading_items SET digest_wait='unreadable',pending_call=NULL
       WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of ids) stop.run(key.scope, key.version, id)
+    this.note(key, ids[0]!, at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下')
+  }
+
+  /** Tells the owner, in the conversation and the next briefing, what reading could not settle about a message. */
+  note(key: WorkKey, id: Ref, at: number, text: string) {
     this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
       SELECT owner,scope,version,event,?,'unread',?,'','',NULL FROM reading_items
       WHERE scope=? AND version=? AND event=? AND rules IS NULL
       ON CONFLICT(scope,version,event,kind,target) DO UPDATE SET summary=excluded.summary`)
-      .run(at, '有 ' + ids.length + ' 条消息没能读完，需要自己看一下', key.scope, key.version, ids[0]!)
+      .run(at, text, key.scope, key.version, id)
   }
 
   window(job: WorkKey & { lane: ReadingLane }, at: number, interval: number) {

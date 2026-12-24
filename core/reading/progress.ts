@@ -9,7 +9,7 @@ import type { Candidates } from './work.ts'
  * by this rubric (zero hardcoded prose phrase tables in code).
  */
 export const progressQuestion: Question = {
-  type: 'choice',
+  type: 'choice', quoteFor: ['done', 'progress', 'rescheduled'],
   instructions:
     'For the one open task selected by same_matter, classify only this speaker’s actual update. ' +
     'Treat quoted requests, negation, questions, uncertainty ("maybe"/"thought I sent"), future plans, ' +

@@ -9,7 +9,7 @@ import { ModelPolicyViolationError } from '../model/structured.ts'
 import type { ModelPort } from '../ports.ts'
 import { chatDecision, chatResponse, decodeChat } from './codecs.ts'
 import type { DecisionRequest, Answers } from './decision.ts'
-import type { ReadingContext, ReadingModels, Unavailable } from './models.ts'
+import type { Extraction, ReadingContext, ReadingModels, Unavailable } from './models.ts'
 import { candidateKeys, conversationDecision, readJudgment, withCandidates, type Judgment } from './rubric.ts'
 
 export interface Subject {
@@ -99,7 +99,7 @@ export function detailRequest(message: ChatLine, twin: TwinContext | false) {
   return {
     purpose: twin ? 'reply_draft' : 'task_evidence', stage:'deep' as const, output, tokens:512,
     evidence:{ text:message.text, at:message.at, ownerSpeaking:message.own, ...(twin && { twin }) },
-    instruction:'Summarize the given item in its own language in up to 40 characters. Quote the exact supporting substring. ' +
+    instruction:'Summarize the given item in its own language in up to 40 characters. Set quote to the supporting words of text, copied character for character in the language they were written in, never translated. ' +
       'Include an ISO deadline only when explicit. Do not imply completion. ' + (twin
         ? 'You may propose a brief factual reply to the sender in the owner’s style. Use the supplied pages, attached documents, recent conversation and linked cards as background only. Only the current message can establish a task or deadline. Never promise actions or reveal private information. If unsure, use null. ' +
           'Classify replyRisk for the exchange, including any implicit acceptance in the suggested reply. ' +
@@ -107,6 +107,18 @@ export function detailRequest(message: ChatLine, twin: TwinContext | false) {
           'unsure if unclear, and clear only for a safe factual reply or question. A question checking a time is not acceptance.'
         : 'Do not draft a reply. Return null for replyText.'),
   }
+}
+
+/**
+ * A detail counts only with the words of the message as evidence, and an agent may translate or tidy the line it
+ * quotes. Such an answer is asked for once more. The caller still checks the quote of whatever comes back.
+ */
+export async function extractQuoted(models: ReadingModels, task: Extraction<Detail>, text: string, ctx: ReadingContext) {
+  const first = await models.extract(task, ctx)
+  if (first.status !== 'answered' || text.includes(first.answers.quote)) return first
+  const again = await models.extract({ ...task, instruction: task.instruction +
+    ' An earlier answer was refused because its quote was not found in text. Copy the words from text exactly as they stand there.' }, ctx)
+  return again.status === 'answered' ? again : first
 }
 
 export async function embeddedDetail(port:ModelPort, line:ChatLine, ctx:ReadingContext) {
