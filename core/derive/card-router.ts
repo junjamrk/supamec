@@ -5,21 +5,19 @@ import { line } from './chat-intake.ts'
 import { classifyFunnelTier } from './funnel.ts'
 import { cardDetailsFromChange, stableFallbackId } from './recognizers/card-helpers.ts'
 import { extractBatchDigestEntries, TERMINAL_STATUS_ENUM } from './recognizers/batch-digest.ts'
-import { UnifiedMatterLedger } from '../personal/matters.ts'
 import {
   recognizeBotEvent,
   UnrecognizedTemplateTracker,
   type ArgusBinding,
   type BatchDigestEntry,
   type CardFallbackHandler,
-  type CardSemanticClassifierPort,
   type RecognizeResult,
   type RecognizedSignal,
   type RecognizerRegistry,
 } from './recognizers/index.ts'
 
 export { extractBatchDigestEntries }
-export type { BatchDigestEntry, CardSemanticClassifierPort }
+export type { BatchDigestEntry }
 
 export interface CardRouterOptions {
   store: Store
@@ -30,7 +28,6 @@ export interface CardRouterOptions {
   registry?: RecognizerRegistry
   cardHandlers?: readonly CardFallbackHandler[]
   /** Plan-to-Nine D2 typed rubric classifier port replacing hardcoded card phrase rules. */
-  semanticClassifier?: CardSemanticClassifierPort
   tracker?: UnrecognizedTemplateTracker
   observeOnly?: boolean
   /** When true, skips FK-bound `signals` table writes if the event was not archived in `events`. */
@@ -94,7 +91,6 @@ export class CardRouter {
   private readonly argusBindings?: readonly ArgusBinding[]
   private readonly registry?: RecognizerRegistry
   private readonly cardHandlers: readonly CardFallbackHandler[]
-  private readonly semanticClassifier?: CardSemanticClassifierPort
   readonly tracker: UnrecognizedTemplateTracker
   private readonly observeOnly: boolean
   private readonly persistSignals: boolean
@@ -109,7 +105,6 @@ export class CardRouter {
     this.argusBindings = options.argusBindings
     this.registry = options.registry
     this.cardHandlers = options.cardHandlers ?? []
-    this.semanticClassifier = options.semanticClassifier
     this.tracker = options.tracker ?? new UnrecognizedTemplateTracker()
     this.observeOnly = options.observeOnly === true
     this.persistSignals = options.persistSignals !== false
@@ -187,67 +182,6 @@ export class CardRouter {
 
     const routeCardFallback = (templateHint?: string) => {
       const info = cardDetailsFromChange(row)
-      // Major #11 fix: run `semanticClassifier` BEFORE heuristic batch/bullet extraction so
-      // non-task cards (e.g. menus, newsletters) classified as noise never spawn L2/L3 tasks.
-      if (info && this.semanticClassifier) {
-        const verdict = this.semanticClassifier.classify(row, info)
-        if (verdict) {
-          if (verdict.classification === 'noise') {
-            this.store.funnel.recordObserve({
-              owner: this.owner, project, stream: row.stream, anchor: row.id,
-              kind: 'card_noise', tier: 'L0', confidence: 'high', urgency: 'fyi',
-              wouldNotify: false, sensitivity: 'normal', sensitivityBlocked: false, passthrough: false,
-              summary: verdict.title ?? info.title ?? 'noise-card', quote: (verdict.quote ?? quote).slice(0, 120),
-              reason: '语义判断判定为通知噪声卡片', dueAt: null, entityKey: null,
-              model: 'rubric:card-triage', promptVersion: 'plan9-rubric-v1', occurredAt: row.occurredAt, recordedAt: atMs,
-            })
-            return
-          }
-          if (verdict.classification === 'terminal') {
-            suppressedTerminal += 1
-            // Blocker #4 fix: Resolve at most ONE canonical target (`matterId` takes precedence;
-            // NEVER resolve `matterId` and then ALSO run a second broad `entityKey` close!).
-            if (verdict.matterId) {
-              const ledger = new UnifiedMatterLedger(this.store.rawDb, { nowMs: () => atMs })
-              const matched = ledger.getMatter(this.owner, verdict.matterId)
-              if (matched && matched.status !== 'resolved' && matched.status !== 'cancelled' && matched.status !== 'ignored') {
-                ledger.resolveMatter({
-                  owner: this.owner,
-                  matterId: matched.matterId,
-                  reason: 'source_resolved',
-                  evidence: { sourceId: 'card-router', ref: row.id, excerpt: quote.slice(0, 200), observedAtMs: atMs },
-                  nowMs: atMs,
-                })
-              }
-            } else if (verdict.entityKey) {
-              this.store.funnel.markCandidateDoneByEntity(this.owner, verdict.entityKey, atMs)
-            }
-            return
-          }
-          if (verdict.classification === 'actionable') {
-            const template = verdict.template ?? templateHint ?? (info.title || 'rubric-card')
-            if (this.store.funnel.isMuted(this.owner, { template })) {
-              muted += 1
-              return
-            }
-            const id = stableFallbackId('cand_rubric', [this.owner, row.stream, template, row.id])
-            const tier: Exclude<FunnelTier, 'L0'> = verdict.urgency === 'high' ? 'L1' : 'L2'
-            const cand = this.store.funnel.upsertCandidate({
-              id, owner: this.owner, project, tier, sourceKind: 'recognized_card',
-              stream: row.stream, anchor: row.id, entityKey: verdict.entityKey ?? null, sender: row.author, template,
-              title: (verdict.title || info.title || template).slice(0, 80),
-              quote: (verdict.quote || quote).slice(0, 240),
-              reason: '语义判断识别为待处理卡片',
-              confidence: 'high',
-              urgency: verdict.urgency === 'high' ? 'immediate' : verdict.urgency === 'low' ? 'fyi' : 'today',
-              dueAt: null, evidence: [{ kind: 'event', ref: row.id }],
-              occurredAt: row.occurredAt, updatedAt: atMs,
-            })
-            candidates.push(cand)
-            return
-          }
-        }
-      }
       const batchItems = extractBatchDigestEntries(row, this.tenant, this.cardHandlers)
       if (batchItems.length > 0) {
         for (const item of batchItems) {
@@ -401,11 +335,14 @@ export class CardRouter {
       }
       const dedupId = stableFallbackId('cand_unk', [this.owner, row.stream, template])
       const existing = this.store.funnel.getCandidate(this.owner, dedupId)
-      const prevEv = existing?.evidence ?? []
+      // One drawer entry stands for all cards of this look. `done` means the agent has placed every one so far.
+      const placed = existing?.state === 'done'
+      const prevEv = placed ? [] : existing?.evidence ?? []
       const evidence = prevEv.some(e => e.ref === row.id) ? prevEv : [...prevEv.slice(-19), { kind: 'event', ref: row.id }]
       const title = (info.title || template).slice(0, 80)
       const cand = this.store.funnel.upsertCandidate({
         id: dedupId,
+        ...(placed ? { state: 'open' as const } : {}),
         owner: this.owner,
         project,
         tier: 'L3',

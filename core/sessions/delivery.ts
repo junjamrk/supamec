@@ -41,12 +41,10 @@ export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
 }
 
 /**
- * E5 (Blocker #3 fix): Returns a verified synced directory group roster ONLY when the conversation
- * directory explicitly stored a COMPLETE, well-formed member list (`members.length >= 2`,
- * `rosterComplete !== false`, EVERY member is a valid participant ref, includes `member`,
- * AND contains every observed author in the session). Never accepts partial/inconsistent rosters!
+ * The members the directory knows of, for showing who a message reaches. It may be the people seen speaking so far,
+ * or a list from before someone joined, so it never permits an automatic send.
  */
-export function resolveVerifiedDirectoryRoster(
+function directoryMembers(
   store: Store | undefined,
   target: Ref,
   member: Ref,
@@ -72,9 +70,8 @@ export function resolveVerifiedDirectoryRoster(
 }
 
 /**
- * E5 (Blocker #4 fix): Universal delivery & group roster resolution across ALL connectors.
- * Requires `rosterComplete !== false` and a complete, valid roster containing the owner AND
- * every observed participant; sets `rosterSource` so `authority.ts` can re-verify inside `permit()`.
+ * Who a message reaches. A group's roster counts as verified only when the source just returned the complete list
+ * and it contains the owner and everyone seen speaking. Without that, automatic sends ask the owner.
  */
 export async function resolveDelivery(sources: SourceService, { seed }: Conversation, store?: Store) {
   if (!canDeliver(sources, seed)) throw new OutboundError(403, 'invalid_state', 'Select a connected conversation')
@@ -84,7 +81,6 @@ export async function resolveDelivery(sources: SourceService, { seed }: Conversa
     Awaited<ReturnType<SourceService['route']>> & { rosterComplete?: boolean }
   const { groupMembers, outsideMembers = [], confirmMessage, confirmHead, rosterComplete, ...route } = routed
   let rosterVerified = true
-  let rosterSource: 'dm' | 'connector' | 'directory' | 'unverified' = 'dm'
   let recipients: readonly string[]
   if (seed.kind === 'person') {
     recipients = seed.authors
@@ -94,16 +90,13 @@ export async function resolveDelivery(sources: SourceService, { seed }: Conversa
       && groupMembers.every(m => typeof m === 'string' && participantRefSchema.safeParse(m).success)
     const set = allValid ? new Set(groupMembers) : new Set<string>()
     rosterVerified = allValid && set.size >= 2 && set.has(member) && seed.authors.every(a => set.has(a))
-    rosterSource = rosterVerified ? 'connector' : 'unverified'
     recipients = rosterVerified ? [...set] : []
   } else {
-    const dirRoster = resolveVerifiedDirectoryRoster(store, target, member, seed.authors)
-    rosterVerified = dirRoster !== null
-    rosterSource = rosterVerified ? 'directory' : 'unverified'
-    recipients = dirRoster ?? seed.authors
+    rosterVerified = false
+    recipients = directoryMembers(store, target, member, seed.authors) ?? seed.authors
   }
   const audience = [...new Set(recipients.map(ref => participantRefSchema.parse(ref)))].sort()
-  return { route, target, member, audience, outsideMembers, rosterVerified, rosterSource, confirmMessage, confirmHead }
+  return { route, target, member, audience, outsideMembers, rosterVerified, confirmMessage, confirmHead }
 }
 
 function replySource({ provenance }: Pick<CreateDraftInput, 'provenance'>) {

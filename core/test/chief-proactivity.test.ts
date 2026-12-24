@@ -261,9 +261,9 @@ it('caps proactivity at Level 2, coalesces bursts in 10m window, respects quiet 
   assert.equal(p0.action, 'notify_now')
 
   // 10-min burst cooldown coalesces repeated L1 triggers for same groupKey (when calibration passed/bypassed).
-  const first = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e1', title: '告警 1', nowMs: dayMs }, { enforceCalibration: false })
-  const burst = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e2', title: '告警 2', nowMs: dayMs + 60_000 }, { enforceCalibration: false })
-  const after = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e3', title: '告警 3', nowMs: dayMs + 11 * 60_000 }, { enforceCalibration: false })
+  const first = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e1', title: '告警 1', someoneBlocked: true, nowMs: dayMs })
+  const burst = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e2', title: '告警 2', someoneBlocked: true, nowMs: dayMs + 60_000 })
+  const after = evaluateProactiveTrigger(store, { owner, trigger: 'event', tier: 'L1', groupKey: 'oncall-1', ref: 'e3', title: '告警 3', someoneBlocked: true, nowMs: dayMs + 11 * 60_000 })
   assert.equal(first.action, 'notify_now')
   assert.equal(burst.action, 'coalesced')
   assert.equal(burst.burstCount, 2)
@@ -380,7 +380,8 @@ it('initializes 028-proactivity-and-desk idempotently, reuses proactive_cooldown
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'suppress', groupKey: 's1', ref: 'r1', title: 'x', nowMs: dayMs }).action, 'silent')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'brief', groupKey: 's2', ref: 'r2', title: 'x', nowMs: dayMs }).action, 'drawer_only')
   assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'ledger', groupKey: 's3', ref: 'r3', title: 'x', nowMs: dayMs }).action, 'defer_to_digest')
-  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's4', ref: 'r4', title: 'x', nowMs: dayMs }, { enforceCalibration: false }).action, 'notify_now')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's4', ref: 'r4', title: 'x', someoneBlocked: true, nowMs: dayMs }).action, 'notify_now')
+  assert.equal(evaluateProactiveTrigger(store, { owner, trigger: 'event', disposition: 'interrupt', groupKey: 's5', ref: 'r5', title: 'x', nowMs: dayMs }).action, 'defer_to_digest', 'nothing says waiting is worse')
 })
 
 it('runs migration 036 and RoutineScheduler 5 triggers (cron overlap, watch_diff zero-wake, sla_due 3-step, daily_checkin 14d park, outbound followup sniff)', async t => {
@@ -872,13 +873,26 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     owner,
     senderId: peer,
     intent: 'decision',
-    ddlHours: 1,
+    judgedWorse: true,
+    weighWaiting: true,
     scopeKey: `${dm}:${activeBudget}`,
     ref: `m_q_${activeBudget}`,
     title: '超出动态注意力配额合并',
     presence: { frontApp: 'Feishu', inMeeting: false, micActive: false, locked: false, idleSeconds: 1, canNotify: true, canNotifyAt: nowMs, updatedAt: nowMs },
     now: nowMs,
   })
+  const deadline = attention.evaluate({
+    owner,
+    senderId: peer,
+    intent: 'decision',
+    ddlHours: 1,
+    scopeKey: `${dm}:${activeBudget}`,
+    ref: 'm_deadline',
+    title: '超出动态注意力配额合并',
+    presence: { frontApp: 'Feishu', inMeeting: false, micActive: false, locked: false, idleSeconds: 1, canNotify: true, canNotifyAt: nowMs, updatedAt: nowMs },
+    now: nowMs,
+  })
+  assert.equal(deadline.channel, 'interrupt', 'a busy day never hides a deadline that falls before the briefing')
   assert.equal(quotaExceeded.quotaExceeded, true)
   assert.equal(quotaExceeded.channel, 'digest')
 

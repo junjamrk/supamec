@@ -9,25 +9,24 @@ import { ensureAttentionFeedbackSchema } from '../storage/migrations/index.ts'
 import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 import {
   computeBayesianNetUtility,
-  computeDynamicDailyBudget,
   deadlineNear,
   DEFAULT_CALIBRATION_DAYS,
   DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
   DEFAULT_CALIBRATION_MIN_SAMPLES,
   DEFAULT_HEARTBEAT_STALE_SECONDS,
-  DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
   DEFAULT_MAC_IDLE_SECONDS,
   DEFAULT_MEETING_MUTE_GRACE_MS,
   demoteChannel,
-  evaluateWaitUntilBriefingCost,
+  assessWait,
+  computeDailyBudget,
   formatAttentionDay,
-  hoursUntilNextBriefing,
   isDeepCodingApp,
   isStrictP0Whitelisted,
   normalizeConfidence,
   normalizePresenceSnapshot,
   parseWorkdayWindow,
   scoreToChannel,
+  STARTING_ATTENTION_BUDGET,
   zonedClockInfo,
   type AttentionChannel,
   type AttentionConfidence,
@@ -35,7 +34,7 @@ import {
   type AttentionIntentKind,
   type PresenceSnapshot,
   type PresenceSnapshotInput,
-  type WaitUntilBriefingAssessment,
+  type WaitAssessment,
 } from './attention-math.ts'
 import { hostTimeZone } from '../clock.ts'
 
@@ -44,7 +43,6 @@ export {
   DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
   DEFAULT_CALIBRATION_MIN_SAMPLES,
   DEFAULT_HEARTBEAT_STALE_SECONDS,
-  DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
   DEFAULT_MAC_IDLE_SECONDS,
   DEFAULT_MEETING_MUTE_GRACE_MS,
   formatAttentionDay,
@@ -73,7 +71,10 @@ export interface AttentionEngineConfig {
   timeZone?: string
   workdayWindow?: string
   p0OnlyOutsideActiveHours?: boolean
+  /** Judged interruptions a day until the owner's own reactions set the budget. */
   interruptPerWorkday?: number
+  /** When the next briefing runs. Without it the shipped default (09:00) is assumed. */
+  nextBriefingAt?: (owner: string, nowMs: number) => number | undefined
   calibrateDays?: number
   calibrateMinSamples?: number
   calibrateMinPositiveRate?: number
@@ -113,11 +114,15 @@ export interface AttentionInput {
   intent: AttentionIntentKind
   isP0?: boolean
   ddlHours?: number
-  /** E3: Hours remaining until the next scheduled briefing (used for "is waiting worse?"). */
-  timeToNextBriefingHours?: number
-  /** E3: Number of downstream matters/cards blocked on this item. */
+  /** Someone cannot continue until the owner acts. */
+  someoneBlocked?: boolean
+  /** The typed judgement on whether waiting for the next briefing makes things worse. */
+  judgedWorse?: boolean
+  /** Only interrupt when waiting for the next briefing makes things worse. Every production path sets it. */
+  weighWaiting?: boolean
+  /** Number of downstream matters/cards blocked on this item. */
   blocksDownstreamCount?: number
-  /** E3: Optional owner alert frequency dial (`less` | `default` | `more`). */
+  /** Owner alert frequency dial (`less` | `default` | `more`). */
   alertFrequency?: 'less' | 'more' | 'default'
   confidence?: AttentionConfidence
   scopeKey?: string
@@ -139,9 +144,8 @@ export interface AttentionDecision {
   expectedValue: number
   interruptionCost: number
   netUtility: number
-  /** E3: "Is waiting until the next briefing worse?" assessment & dynamic daily budget. */
-  waitCostScore: number
-  waitingUntilBriefingIsWorse: boolean
+  /** Whether waiting until the next briefing makes things worse, and why. */
+  wait: WaitAssessment
   dynamicDailyBudget: number
   rawChannel: AttentionChannel
   channel: AttentionChannel
@@ -188,6 +192,7 @@ export class AttentionEngine {
   private readonly suppressPerceptionInterrupt?: AttentionEngineConfig['suppressPerceptionInterrupt']
   private readonly urgentCategories?: () => readonly string[]
   private readonly initiativeFor?: AttentionEngineConfig['initiativeFor']
+  private readonly nextBriefingAt?: AttentionEngineConfig['nextBriefingAt']
   private readonly db: DatabaseSync
   private readonly config: Required<
     Pick<
@@ -214,6 +219,7 @@ export class AttentionEngine {
     this.people = config.people
     this.urgentCategories = config.urgentCategories
     this.initiativeFor = config.initiativeFor
+    this.nextBriefingAt = config.nextBriefingAt
     this.db = db
     this.suppressPerceptionInterrupt = config.suppressPerceptionInterrupt
     this.nowMs = config.nowMs ?? (() => Date.now())
@@ -221,7 +227,7 @@ export class AttentionEngine {
       timeZone: config.timeZone ?? hostTimeZone(),
       workdayWindow: config.workdayWindow ?? '09:00-21:00',
       p0OnlyOutsideActiveHours: config.p0OnlyOutsideActiveHours ?? false,
-      interruptPerWorkday: config.interruptPerWorkday ?? DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
+      interruptPerWorkday: config.interruptPerWorkday ?? STARTING_ATTENTION_BUDGET,
       calibrateDays: config.calibrateDays ?? DEFAULT_CALIBRATION_DAYS,
       calibrateMinSamples: config.calibrateMinSamples ?? DEFAULT_CALIBRATION_MIN_SAMPLES,
       calibrateMinPositiveRate: config.calibrateMinPositiveRate ?? DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
@@ -503,12 +509,10 @@ export class AttentionEngine {
     const ddlHours = loop.dueAt == null ? undefined : (loop.dueAt - atMs) / 3_600_000
     const scopeKey = loop.situationId ?? loop.streamId
     const title = `[${loop.priority}] ${loop.title.slice(0, 60)}`
-    const timeToNextBriefingHours = hoursUntilNextBriefing(atMs, this.config.timeZone)
-    const blocksDownstreamCount = this.countBlockedDownstreamMatters(loop.owner, loop.loopId)
     const decision = this.evaluate({
       owner: loop.owner, category: 'urgent_obligation_interrupt', intent: 'decision', ref: loop.loopId, title, scopeKey,
       confidence: urgent.confidence, now: atMs, isP0, ddlHours,
-      timeToNextBriefingHours, blocksDownstreamCount,
+      weighWaiting: true,
       accountId: loop.accountId,
       senderId: loop.counterpartyId ?? undefined, ...(isP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
     }, { recordLedger: false })
@@ -534,15 +538,14 @@ export class AttentionEngine {
   }
 
   /**
-   * E3: Computes the owner's dynamic daily attention budget from feedback posterior and
-   * `alertFrequency` dial (retiring the rigid fixed-5 cap).
+   * The owner's daily attention budget: how many interruptions a day they acted on lately,
+   * scaled by their `alertFrequency` dial.
    */
   getDynamicDailyBudget(
     owner: string,
     opts: { alertFrequency?: 'less' | 'more' | 'default'; nowMs?: number } = {},
   ): number {
     const now = opts.nowMs ?? this.nowMs()
-    const overallPosterior = this.getFeedbackPosterior(owner, { nowMs: now })
     let dial = opts.alertFrequency
     if (!dial && this.hasTable('policy_dials')) {
       const row = this.db.prepare(
@@ -557,65 +560,41 @@ export class AttentionEngine {
         }
       }
     }
-    return computeDynamicDailyBudget({
-      baseBudget: this.config.interruptPerWorkday,
-      posterior: overallPosterior,
+    return computeDailyBudget({
+      startingBudget: this.config.interruptPerWorkday,
+      usefulPerDay: this.usefulInterruptsPerDay(owner, now),
       alertFrequency: dial ?? 'default',
     })
   }
 
-  /**
-   * E3: Ranks a batch of attention candidates by "is waiting until the next briefing worse?"
-   * within the owner's remaining dynamic daily attention budget.
-   */
-  rankCandidatesForBriefingBudget(
-    owner: string,
-    candidates: readonly AttentionInput[],
-    opts: { nowMs?: number; alertFrequency?: 'less' | 'more' | 'default' } = {},
-  ): Array<{ readonly input: AttentionInput; readonly decision: AttentionDecision; readonly wait: WaitUntilBriefingAssessment }> {
-    const now = opts.nowMs ?? this.nowMs()
-    const budget = this.getDynamicDailyBudget(owner, opts)
-    const used = this.getDailyInterruptCount(owner, formatAttentionDay(now, this.config.timeZone))
-    let remaining = Math.max(0, budget - used)
+  /** Undefined until the owner has reacted to a few interruptions. */
+  private usefulInterruptsPerDay(owner: string, nowMs: number): number | undefined {
+    const { total, positive } = this.getFeedbackPosterior(owner, { nowMs })
+    if (total < 4) return undefined
+    const row = this.db.prepare(`SELECT COUNT(DISTINCT day) AS days FROM attention_ledger
+      WHERE owner = ? AND kind = 'interrupt' AND created_at BETWEEN ? AND ?`)
+      .get(owner, nowMs - this.config.calibrateDays * 86_400_000, nowMs)
+    return positive / Math.max(1, Number(row?.days ?? 0))
+  }
 
-    const evaluated = candidates.map(input => {
-      const decision = this.evaluate({ ...input, now: input.now ?? now, alertFrequency: input.alertFrequency ?? opts.alertFrequency }, { recordLedger: false })
-      const wait = evaluateWaitUntilBriefingCost({
-        isP0: input.isP0,
-        ddlHours: input.ddlHours,
-        timeToNextBriefingHours: input.timeToNextBriefingHours,
-        blocksDownstreamCount: input.blocksDownstreamCount,
-        intent: input.intent,
-        vipWeight: decision.vipWeight,
-        confidence: decision.confidence,
-      })
-      return { input, decision, wait }
+  /** The facts that settle "is waiting for the next briefing worse?" without asking the agent. */
+  assessWait(input: Pick<AttentionInput, 'owner' | 'ref' | 'isP0' | 'ddlHours' | 'someoneBlocked' | 'judgedWorse' | 'blocksDownstreamCount'>,
+    nowMs: number): WaitAssessment {
+    return assessWait({
+      isP0: input.isP0, ddlHours: input.ddlHours, someoneBlocked: input.someoneBlocked, judgedWorse: input.judgedWorse,
+      hoursToNextBriefing: this.hoursToNextBriefing(input.owner, nowMs),
+      blocksDownstreamCount: input.blocksDownstreamCount ?? this.countBlockedDownstreamMatters(input.owner, input.ref),
     })
+  }
 
-    evaluated.sort((a, b) =>
-      Number(Boolean(b.input.isP0)) - Number(Boolean(a.input.isP0))
-      || b.wait.waitCostScore - a.wait.waitCostScore
-      || b.decision.score - a.decision.score,
-    )
-
-    return evaluated.map(item => {
-      if (item.decision.channel === 'interrupt' && !item.input.isP0) {
-        if (!item.wait.waitingIsWorse || remaining <= 0) {
-          return {
-            ...item,
-            decision: {
-              ...item.decision,
-              channel: 'digest',
-              quotaExceeded: remaining <= 0,
-              suppressedBy: [...item.decision.suppressedBy, !item.wait.waitingIsWorse ? 'wait_for_briefing' : 'daily_quota'],
-              reasons: [...item.decision.reasons, !item.wait.waitingIsWorse ? item.wait.reason : `超出动态注意力预算（${budget}）`],
-            },
-          }
-        }
-        remaining -= 1
-      }
-      return item
-    })
+  /** A day, when the owner paused the briefing: there is nothing sooner to wait for. */
+  hoursToNextBriefing(owner: string, nowMs: number): number {
+    if (this.nextBriefingAt) {
+      const at = this.nextBriefingAt(owner, nowMs)
+      return at === undefined ? 24 : Math.max(0, (at - nowMs) / 3_600_000)
+    }
+    const minutes = 9 * 60 - zonedClockInfo(nowMs, this.config.timeZone).minuteOfDay
+    return (minutes > 0 ? minutes : minutes + 24 * 60) / 60
   }
 
   evaluate(input: AttentionInput, opts: { recordLedger?: boolean; enforceCalibration?: boolean } = {}): AttentionDecision {
@@ -643,7 +622,10 @@ export class AttentionEngine {
       nowMs: now,
     })
 
-    const rawChannel: AttentionChannel = isP0 ? 'interrupt' : scoreToChannel(score)
+    const wait = this.assessWait({ ...input, isP0 }, now)
+    // The score sorts items between briefing, desk and silence. Whether to interrupt is only about waiting.
+    const interrupts = wait.waitingIsWorse && intentWeight >= 2 && vipWeight > 0 && confidence >= 0.7
+    const rawChannel: AttentionChannel = isP0 || (input.weighWaiting && interrupts) ? 'interrupt' : scoreToChannel(score)
     let channel: AttentionChannel = rawChannel
     let wouldInterrupt = rawChannel === 'interrupt'
     const calibrationPending = false
@@ -657,25 +639,16 @@ export class AttentionEngine {
     const hasFreshPresence = Boolean(input.presence) || (effectivePresence !== null && effectivePresence.updatedAt > 0 && now - effectivePresence.updatedAt >= 0 && now - effectivePresence.updatedAt <= staleThresholdMs)
 
     const utility = computeBayesianNetUtility({ baseScore, rawChannel, posterior, presence: effectivePresence, hasFreshPresence, isP0 })
-    const effectiveNextBriefingHours = input.timeToNextBriefingHours ?? hoursUntilNextBriefing(now, this.config.timeZone)
-    const effectiveBlocksCount = input.blocksDownstreamCount ?? this.countBlockedDownstreamMatters(input.owner, input.ref)
-    const waitAssessment = evaluateWaitUntilBriefingCost({
-      isP0,
-      ddlHours: input.ddlHours,
-      timeToNextBriefingHours: effectiveNextBriefingHours,
-      blocksDownstreamCount: effectiveBlocksCount,
-      intent: input.intent,
-      vipWeight,
-      confidence,
-    })
     const dynamicDailyBudget = this.getDynamicDailyBudget(input.owner, {
       alertFrequency: input.alertFrequency,
       nowMs: now,
     })
-    if (!isP0 && channel === 'interrupt' && !waitAssessment.waitingIsWorse && input.timeToNextBriefingHours !== undefined) {
-      suppressedBy.push('wait_for_briefing')
-      channel = 'digest'
-      reasons.push(waitAssessment.reason)
+    if (input.weighWaiting && !isP0 && channel === 'interrupt') {
+      reasons.push(wait.reason)
+      if (!interrupts) {
+        suppressedBy.push('wait_for_briefing')
+        channel = 'digest'
+      }
     }
     if (utility.negativeUtilityDemoted && (channel === 'interrupt' || channel === 'decide')) {
       suppressedBy.push('negative_net_utility')
@@ -708,7 +681,7 @@ export class AttentionEngine {
       if (effectivePresence.focus.length > 0 && channel !== 'silent') { const prev = channel; channel = demoteChannel(channel, 1); if (prev !== channel) { suppressedBy.push('focus_mode'); reasons.push(`专注模式（${effectivePresence.focus}）降权一档`) } }
     }
     if (input.cooldownSuppressed && !isP0 && channel !== 'silent') { suppressedBy.push('cooldown'); channel = 'digest'; reasons.push('冷却期内合并至摘要（绝不静默丢弃）') }
-    if (channel === 'interrupt' && !isP0) {
+    if (channel === 'interrupt' && !isP0 && wait.basis !== 'deadline' && wait.basis !== 'blocked') {
       const used = this.getDailyInterruptCount(input.owner, formatAttentionDay(now, this.config.timeZone))
       if (used >= dynamicDailyBudget) {
         quotaExceeded = true; wouldInterrupt = true; channel = 'digest'; suppressedBy.push('daily_quota'); reasons.push(`今日动态注意力预算已满（${used}/${dynamicDailyBudget}），合并至摘要`)
@@ -728,8 +701,7 @@ export class AttentionEngine {
       vipWeight, intentWeight, urgency, confidence, score,
       posteriorMean: utility.posteriorMean, expectedValue: utility.expectedValue,
       interruptionCost: utility.interruptionCost, netUtility: utility.netUtility,
-      waitCostScore: waitAssessment.waitCostScore,
-      waitingUntilBriefingIsWorse: waitAssessment.waitingIsWorse,
+      wait,
       dynamicDailyBudget,
       rawChannel, channel, wouldInterrupt, calibrationPending, quotaExceeded, suppressedBy,
       ...(coalescedDigestId !== undefined ? { coalescedDigestId } : {}), delivery, reasons,

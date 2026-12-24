@@ -387,6 +387,7 @@ describe('M9: Streaming Feishu, Voice PCM & Event, Proactivity/Attention/Outboun
       groupKey: 'locked-room',
       ref: 'ev-lock',
       title: 'Screen locked notice',
+      someoneBlocked: true,
       nowMs: clock.now().getTime(),
     }, {
       attentionEngine: attention,

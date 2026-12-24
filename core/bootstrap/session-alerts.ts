@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { learnFromAlerts } from '../proactivity/alert-feedback.ts'
 import { AttentionEngine, type AlertEvidence } from '../proactivity/attention.ts'
 import { DEADLINE_ALERT_MS } from '../proactivity/attention-math.ts'
-import { evaluateProactiveTrigger } from '../proactivity/engine.ts'
+import { judgeProactiveTrigger } from '../proactivity/engine.ts'
 import { deadlineAtRisk } from '../proactivity/routine-scans.ts'
 import type { SlaEscalationResult } from '../proactivity/routines.ts'
 import { currentDelivery, pendingCards } from '../sessions/cards.ts'
@@ -32,7 +32,7 @@ function attentionFor({ store, config, attentionEngine }: Host) {
   })
 }
 
-function notify(host: Host, alert: Alert, nowMs: number) {
+async function notify(host: Host, alert: Alert, nowMs: number, text = '') {
   const { store, ownerForKnowledge: owner, config, refs } = host
   if (!config?.proactivity?.alertDelivery || !config.onProactiveDecision || config.owner !== owner) return
   const { kind, stream, sender, template, room, ref, account, due } = alert
@@ -44,11 +44,15 @@ function notify(host: Host, alert: Alert, nowMs: number) {
   const attentionEngine = attentionFor(host)
   if (attentionEngine.selectDeliveryTarget(owner, policy.presence, nowMs) !== 'mac') return
   const title = kind === 'waiting' ? '有人在等你回复' : '有件事快到期了'
-  const decision = evaluateProactiveTrigger(store, {
+  const decision = await judgeProactiveTrigger(store, {
+    evidence: text,
     owner, trigger: kind === 'waiting' ? 'event' : 'sla_time', ref, title, groupKey: stream ?? ref, tier: 'L1', nowMs,
     isBoss: false, senderId: sender, accountId: account, category: kind,
     alert: { ...alert, active:attentionEngine.ownerWasActive(owner,nowMs) },
     ...(kind === 'waiting' && (alert.urgent || frequency === 'more') && { severity:'urgent' }),
+    ...(alert.urgent && { someoneBlocked:true }),
+    // An owner who asked for more reminders has already said that waiting is worse.
+    ...(kind === 'waiting' && frequency === 'more' && { judgedWorse:true }),
     ...(due != null && { ddlHours: (due-nowMs) / 3_600_000 }),
   }, { ...policy, attentionEngine, frontApp: policy.getFrontApp?.() ?? policy.frontApp })
   if (decision.action !== 'notify_now' || decision.attention?.delivery !== 'mac') return
@@ -58,16 +62,17 @@ function notify(host: Host, alert: Alert, nowMs: number) {
   refs.api?.sessionAlert(owner, { kind, id, at: nowMs, ...(room && { sessionId: room }) })
 }
 
-function waitingFor(host: Host, seed: StreamSeed, last: SessionMessage, nowMs: number) {
+async function waitingFor(host: Host, seed: StreamSeed, last: SessionMessage, nowMs: number) {
   const { store, ownerForKnowledge: owner } = host
   const room = sessionId(seed)
   const entry = waitingEvidence(store,owner,room,last.id)
   if (entry?.dated) return
-  notify(host, { kind:'waiting', source:'message', room, ref:last.id, stream:last.stream, sender:last.author,
-    account:seed.key[2], urgent:entry?.urgency==='high' }, nowMs)
+  // A low-urgency message is settled already. For the rest the agent weighs the wait against the next briefing.
+  return notify(host, { kind:'waiting', source:'message', room, ref:last.id, stream:last.stream, sender:last.author,
+    account:seed.key[2], urgent:entry?.urgency==='high' }, nowMs, entry?.urgency==='low' ? '' : last.text)
 }
 
-export function notifyReadOnlyRequest(host: Host, id: string, ref: string, nowMs: number) {
+export async function notifyReadOnlyRequest(host: Host, id: string, ref: string, nowMs: number) {
   const { store, ownerForKnowledge: owner, refs } = host
   const choice = new SessionPreferences(store.rawDb).list(owner).get(id)
   if (choice?.muted || choice?.level === 'observe') return
@@ -75,7 +80,7 @@ export function notifyReadOnlyRequest(host: Host, id: string, ref: string, nowMs
   if (!seed) return
   const last = sessionMessages(store, seed, 1)[0]
   if (!last || last.id !== ref || last.isSelf) return
-  waitingFor(host, seed, last, nowMs)
+  await waitingFor(host, seed, last, nowMs)
 }
 
 export async function notifySessionAlerts(host: Host, since: number, nowMs: number, escalations: SlaEscalationResult[]) {
@@ -116,7 +121,7 @@ export async function notifySessionAlerts(host: Host, since: number, nowMs: numb
       const { template, accountId } = risk.metadata
       const stream = risk.stream ?? undefined
       if (stream && hidden.has(stream)) continue
-      notify(host, {
+      await notify(host, {
         kind:'deadline', source:'loop', ref:risk.loopId, due, stream,
         room:stream && rooms.get(stream), sender:risk.counterparty ?? undefined,
         account:typeof accountId === 'string' ? accountId : undefined,
@@ -131,7 +136,7 @@ export async function notifySessionAlerts(host: Host, since: number, nowMs: numb
       if (choice?.muted || choice?.level === 'observe' || !room || streams.get(room)?.key[2] !== account || muted || observeOnly || hidden.has(stream) ||
           item.state!=='pending_me' || !item.dueAt || Date.parse(item.dueAt)!==due || item.confidence!=='high' ||
           item.deadlineBasis==='inferred' || store.personal.rules.effect(owner,item.id)) continue
-      notify(host, { kind:'deadline', source:'chat', ref:item.id, event:checked.anchor,
+      await notify(host, { kind:'deadline', source:'chat', ref:item.id, event:checked.anchor,
         due, stream, account, room, sender:item.counterparty.ref }, nowMs)
     }
   }
@@ -140,6 +145,6 @@ export async function notifySessionAlerts(host: Host, since: number, nowMs: numb
     if (!seed || !currentDelivery(refs.sourceService, seed, intent)) continue
     const latest = sessionMessages(store, seed, 1)[0]
     if (!latest || latest.isSelf || latest.id !== card.messageId || hidden.has(latest.stream)) continue
-    waitingFor(host, seed, latest, nowMs)
+    await waitingFor(host, seed, latest, nowMs)
   }
 }

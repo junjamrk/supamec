@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ExtensibleSendChannel, Op } from '../domain.ts'
 import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
-import { computeEditDistanceRatio, ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
 import { analyzeDraftEditDiff, isPublicSafeStyleRule, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
@@ -10,6 +10,7 @@ import { MemoryAttributionLedger, type MemoryAttributionSourceKind } from '../kn
 import type { BrainKind } from '../knowledge/trust.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
 import type { BreakerState, StreamBreakerDetails } from './breaker.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
@@ -29,6 +30,7 @@ import {
   isChatDelivery,
   labelForSend,
   type GateContext,
+  runtimeDefaults,
 } from './gate-helpers.ts'
 import {
   RECOVERY_APPROVAL_TTL_MS,
@@ -181,6 +183,7 @@ export class OutboundGate {
       // Only explicit `requireIndependentReview: false` opt-out disables independent review.
       requireIndependentReview: deps.requireIndependentReview ?? true,
       observeOnly: deps.observeOnly,
+      observeByDefault: deps.observeByDefault,
       sleep: deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve())),
       nowMs,
     }
@@ -221,22 +224,24 @@ export class OutboundGate {
     this.ctx.requireIndependentReview = requireReview
   }
 
+  ownerRules(): OwnerRulesStore {
+    return new OwnerRulesStore(this.ctx.store.rawDb, { nowMs: this.ctx.nowMs })
+  }
+
   getReviewAudits(owner: string, intentKey?: string): readonly StoredReviewAuditReceipt[] {
     return listReviewAuditReceipts(this.ctx.store.rawDb, owner, intentKey)
   }
 
+  get observeLocked(): boolean {
+    return this.ctx.observeOnly === true
+  }
+
   getRuntimeMode(owner: string): OutboundRuntimeConfigRecord {
-    return this.ctx.store.getRuntimeMode(owner, {
-      defaultLiveWrites: this.ctx.observeOnly !== true,
-      ...(this.ctx.breaker ? this.ctx.breaker.defaultThresholds : {}),
-    })
+    return this.ctx.store.getRuntimeMode(owner, runtimeDefaults(this.ctx))
   }
 
   setRuntimeMode(owner: string, patch: UpdateOutboundRuntimeConfigInput): OutboundRuntimeConfigRecord {
-    return this.ctx.store.setRuntimeMode(owner, patch, this.ctx.nowMs(), {
-      defaultLiveWrites: this.ctx.observeOnly !== true,
-      ...(this.ctx.breaker ? this.ctx.breaker.defaultThresholds : {}),
-    })
+    return this.ctx.store.setRuntimeMode(owner, patch, this.ctx.nowMs(), runtimeDefaults(this.ctx))
   }
 
   evaluateDraftPlan(
@@ -529,21 +534,6 @@ export class OutboundGate {
         this.onDraftEditIntake?.(intakeSignal)
       } catch {
         // Intake callback failures must never block draft editing
-      }
-      // E4: Heavy rewrite immediately demotes the session autonomy level by 1.
-      if (updated.project.startsWith('session/')) {
-        const editRatio = computeEditDistanceRatio(previousText, editedText)
-        try {
-          new ShadowAutonomyCalibrator(this.ctx.store.rawDb).applyAutomaticDemotion({
-            owner,
-            sessionId: updated.project.slice('session/'.length),
-            trigger: 'heavy_owner_edit',
-            editDistanceRatio: editRatio,
-            nowMs: at,
-          })
-        } catch {
-          // Calibration demotion never blocks draft editing
-        }
       }
     }
     return updated

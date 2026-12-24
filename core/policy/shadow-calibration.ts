@@ -7,10 +7,8 @@ import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-un
 
 export const DEFAULT_SHADOW_SAMPLE_RATE = 0.25
 export const DEFAULT_DAILY_SHADOW_BUDGET = 40
-export const DEFAULT_SHADOW_MATCH_THRESHOLD = 0.72
 export const DEFAULT_PROMOTE_MIN_SAMPLES = 5
 export const DEFAULT_PROMOTE_MIN_MATCH_RATE = 0.8
-export const DEFAULT_HEAVY_REWRITE_RATIO = 0.45
 
 export interface ShadowDraftRecord {
   readonly shadowId: string
@@ -30,10 +28,8 @@ export interface ShadowDraftRecord {
 export interface ShadowCalibrationOptions {
   readonly sampleRate?: number
   readonly dailyBudget?: number
-  readonly matchThreshold?: number
   readonly promoteMinSamples?: number
   readonly promoteMinMatchRate?: number
-  readonly heavyRewriteRatio?: number
 }
 
 const SHADOW_ELIGIBLE_LEVELS: ReadonlySet<AutonomyLevel> = immutableSet<AutonomyLevel>(['observe', 'draft', 'ask'])
@@ -48,57 +44,6 @@ export function nextLevelDown(level: AutonomyLevel): AutonomyLevel | null {
   const idx = autonomyLevels.indexOf(level)
   if (idx <= 0) return null
   return autonomyLevels[idx - 1] ?? null
-}
-
-function tokenizeNormalized(text: string): string[] {
-  const clean = text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ' ').trim()
-  if (!clean) return []
-  const tokens: string[] = []
-  for (const part of clean.split(/\s+/u)) {
-    if (!part) continue
-    if (/[\u3400-\u9fff]/u.test(part)) {
-      const chars = [...part]
-      if (chars.length === 1) tokens.push(chars[0]!)
-      else {
-        for (let i = 0; i < chars.length - 1; i += 1) {
-          tokens.push(`${chars[i]!}${chars[i + 1]!}`)
-        }
-      }
-    } else {
-      tokens.push(part)
-    }
-  }
-  return tokens
-}
-
-/**
- * Computes normalized text similarity in `[0, 1]` for comparing shadow drafts vs owner sends
- * and detecting heavy rewrites (character-bigram + word Dice coefficient).
- */
-export function computeTextSimilarity(a: string, b: string): number {
-  const cleanA = a.normalize('NFKC').trim().toLowerCase()
-  const cleanB = b.normalize('NFKC').trim().toLowerCase()
-  if (!cleanA && !cleanB) return 1
-  if (!cleanA || !cleanB) return 0
-  if (cleanA === cleanB) return 1
-  const tokA = tokenizeNormalized(cleanA)
-  const tokB = tokenizeNormalized(cleanB)
-  if (!tokA.length || !tokB.length) return 0
-  const counts = new Map<string, number>()
-  for (const t of tokA) counts.set(t, (counts.get(t) ?? 0) + 1)
-  let overlap = 0
-  for (const t of tokB) {
-    const n = counts.get(t) ?? 0
-    if (n > 0) {
-      overlap += 1
-      counts.set(t, n - 1)
-    }
-  }
-  return Number(((2 * overlap) / (tokA.length + tokB.length)).toFixed(4))
-}
-
-export function computeEditDistanceRatio(original: string, edited: string): number {
-  return Number((1 - computeTextSimilarity(original, edited)).toFixed(4))
 }
 
 /**
@@ -118,10 +63,8 @@ export class ShadowAutonomyCalibrator {
     this.opts = {
       sampleRate: opts.sampleRate ?? DEFAULT_SHADOW_SAMPLE_RATE,
       dailyBudget: opts.dailyBudget ?? DEFAULT_DAILY_SHADOW_BUDGET,
-      matchThreshold: opts.matchThreshold ?? DEFAULT_SHADOW_MATCH_THRESHOLD,
       promoteMinSamples: opts.promoteMinSamples ?? DEFAULT_PROMOTE_MIN_SAMPLES,
       promoteMinMatchRate: opts.promoteMinMatchRate ?? DEFAULT_PROMOTE_MIN_MATCH_RATE,
-      heavyRewriteRatio: opts.heavyRewriteRatio ?? DEFAULT_HEAVY_REWRITE_RATIO,
     }
     ensureUnifiedMattersReviewerSchema(this.db)
   }
@@ -207,15 +150,24 @@ export class ShadowAutonomyCalibrator {
     return row ? this.mapShadow(row) : null
   }
 
+  /** The sampled draft for one message, if the owner's own answer has not been compared with it yet. */
+  uncompared(owner: string, sessionId: string, inboundEventId: string): ShadowDraftRecord | undefined {
+    const row = this.db.prepare(`SELECT * FROM shadow_drafts
+      WHERE owner = ? AND session_id = ? AND inbound_event_id = ? AND compared_at_ms IS NULL LIMIT 1`)
+      .get(owner, sessionId, inboundEventId) as Record<string, unknown> | undefined
+    return row && this.mapShadow(row)
+  }
+
+  /** Records the agent's verdict on whether the owner's own answer says the same as the sampled draft. */
   compareOwnerReply(input: {
     owner: string
     sessionId: string
-    inboundEventId?: string
+    inboundEventId: string
     ownerReplyEventId: string
     ownerReplyText: string
     currentLevel: AutonomyLevel | null
     nowMs: number
-    rubricMatcher?: (draft: string, reply: string) => { similarityScore: number; matched: boolean }
+    matched: boolean
   }): {
     readonly shadow: ShadowDraftRecord | null
     readonly calibration: SessionAutonomyCalibration | null
@@ -232,42 +184,23 @@ export class ShadowAutonomyCalibrator {
     `).get(input.owner, input.sessionId, input.ownerReplyEventId)
     if (alreadyConsumed) return { shadow: null, calibration: null }
 
-    const row = (input.inboundEventId
-      ? this.db.prepare(`
-          SELECT * FROM shadow_drafts
-          WHERE owner = ? AND session_id = ? AND inbound_event_id = ? AND compared_at_ms IS NULL
-          LIMIT 1
-        `).get(input.owner, input.sessionId, input.inboundEventId)
-      : this.db.prepare(`
-          SELECT * FROM shadow_drafts
-          WHERE owner = ? AND session_id = ? AND compared_at_ms IS NULL AND created_at_ms <= ?
-          ORDER BY created_at_ms DESC LIMIT 1
-        `).get(input.owner, input.sessionId, input.nowMs)) as Record<string, unknown> | undefined
-
-    if (!row) return { shadow: null, calibration: null }
-    const draftText = String(row.draft_text)
-    const comparison = input.rubricMatcher
-      ? input.rubricMatcher(draftText, cleanReply)
-      : (() => {
-          const similarityScore = computeTextSimilarity(draftText, cleanReply)
-          return { similarityScore, matched: similarityScore >= this.opts.matchThreshold }
-        })()
+    const pending = this.uncompared(input.owner, input.sessionId, input.inboundEventId)
+    if (!pending) return { shadow: null, calibration: null }
 
     this.db.prepare(`
       UPDATE shadow_drafts
-      SET owner_reply_event_id = ?, owner_reply_text = ?, similarity_score = ?, matched = ?, compared_at_ms = ?
+      SET owner_reply_event_id = ?, owner_reply_text = ?, similarity_score = NULL, matched = ?, compared_at_ms = ?
       WHERE shadow_id = ?
     `).run(
       input.ownerReplyEventId,
       cleanReply,
-      comparison.similarityScore,
-      comparison.matched ? 1 : 0,
+      input.matched ? 1 : 0,
       input.nowMs,
-      String(row.shadow_id),
+      pending.shadowId,
     )
 
     const updated = this.mapShadow(
-      this.db.prepare('SELECT * FROM shadow_drafts WHERE shadow_id = ?').get(String(row.shadow_id)) as Record<string, unknown>,
+      this.db.prepare('SELECT * FROM shadow_drafts WHERE shadow_id = ?').get(pending.shadowId) as Record<string, unknown>,
     )
     const effectiveLevel = input.currentLevel ?? updated.sessionLevel
     const calibration = this.evaluatePromotionSuggestion(input.owner, input.sessionId, effectiveLevel, input.nowMs)
@@ -335,24 +268,15 @@ export class ShadowAutonomyCalibrator {
 
   /**
    * Immediately steps down a session's autonomy level by 1 on `auto_undo` cancellation
-   * or heavy rewrite (`editDistanceRatio >= heavyRewriteRatio`).
+   * or when the owner sent something else instead of the draft.
    */
   applyAutomaticDemotion(input: {
     owner: string
     sessionId: string
     trigger: 'owner_undo' | 'heavy_owner_edit'
     currentLevel?: AutonomyLevel | null
-    editDistanceRatio?: number
     nowMs: number
   }): SessionAutonomyCalibration | null {
-    if (
-      input.trigger === 'heavy_owner_edit'
-      && input.editDistanceRatio !== undefined
-      && input.editDistanceRatio < this.opts.heavyRewriteRatio
-    ) {
-      return null
-    }
-
     const hasSessionState = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_state'").get(),
     )

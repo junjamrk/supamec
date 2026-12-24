@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { FollowupWatchCapsule, OutboundFollowupDetection } from './routine-types.ts'
-import { validateProposedDeadlineIso } from '../reading/decision.ts'
+import { validateProposedDeadlineIso, type Answer } from '../reading/decision.ts'
 
 function stableCanonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
@@ -39,6 +39,12 @@ export interface OutboundFollowupRubricVerdict {
   /** ISO-8601 datetime proposed by the LLM; validated strictly by host code (D2). */
   readonly proposedDueIso?: string | null
   readonly quote?: string
+}
+
+export function followupVerdict(answers: Readonly<Record<string, Answer>> | undefined): OutboundFollowupRubricVerdict | undefined {
+  const { tracking, due } = answers ?? {}
+  if (tracking?.type !== 'choice' || (tracking.choice !== 'waiting_reply' && tracking.choice !== 'commitment_followup')) return undefined
+  return { kind: tracking.choice, quote: tracking.citations?.[0]?.quote, proposedDueIso: due?.type === 'datetime' ? due.iso : null }
 }
 
 const EXPLICIT_ISO_RE = /\b(20\d{2}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?)?)\b/u

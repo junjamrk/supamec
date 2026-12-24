@@ -16,7 +16,7 @@ import Testing
     let entry = URL(fileURLWithPath: "/app/core/main.ts")
     let state = URL(fileURLWithPath: "/home/.mec")
     #expect(BundledCore.arguments(entry: entry, stateDir: state, port: 8766, live: false)
-      == ["/app/core/main.ts", "--port", "8766", "--state-dir", "/home/.mec", "--observe-only"])
+      == ["/app/core/main.ts", "--port", "8766", "--state-dir", "/home/.mec", "--observe-default"])
     #expect(BundledCore.arguments(entry: entry, stateDir: state, port: 0, live: true).last == "--live")
     let home = URL(fileURLWithPath: "/Users/someone")
     #expect(BundledCore.stateDirectory(environment: [:], home: home).path == "/Users/someone/.mec")

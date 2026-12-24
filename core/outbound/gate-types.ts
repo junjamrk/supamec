@@ -84,8 +84,10 @@ export interface OutboundGateDeps {
   independentReviewer?: IndependentReviewerPort
   /** When true, automatic sends fail closed if no `independentReviewer` is attached. */
   requireIndependentReview?: boolean
-  /** E1: Initial Observe vs Live writes mode (can be toggled at runtime via `/api/outbound/mode`). */
+  /** Explicit observe-only start: nothing is sent, whatever the saved mode says. */
   observeOnly?: boolean
+  /** Observe until the owner turns sending on via `/api/outbound/mode`; that choice is saved. */
+  observeByDefault?: boolean
   sleep?: (ms: number) => Promise<void>
 }
 

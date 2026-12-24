@@ -114,9 +114,14 @@ public final class BundledCore: @unchecked Sendable {
     return home.appendingPathComponent(".mec", isDirectory: true)
   }
 
-  /// Arguments for the Core process. Outbound writes stay off unless the owner turned them on.
+  /// `MEC_CORE_MODE=observe` asks for a session that cannot send, whatever the in-app switch says.
+  public static func lockedToObserve(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+    environment["MEC_CORE_MODE"] == "observe"
+  }
+
+  /// Arguments for the Core process. Outbound writes stay off until the owner turns them on in the app.
   public static func arguments(entry: URL, stateDir: URL, port: Int, live: Bool) -> [String] {
-    [entry.path, "--port", String(port), "--state-dir", stateDir.path, live ? "--live" : "--observe-only"]
+    [entry.path, "--port", String(port), "--state-dir", stateDir.path, live ? "--live" : lockedToObserve() ? "--observe-only" : "--observe-default"]
   }
 
   /// The `url` of Core's `{"status":"listening"}` startup line, if this line is it.
@@ -448,6 +453,7 @@ public final class BundledCore: @unchecked Sendable {
   }
 
   private func resolvedDesiredLiveMode() -> Bool {
+    if Self.lockedToObserve() { return false }
     if ProcessInfo.processInfo.environment["MEC_CORE_MODE"] == "live" { return true }
     if UserDefaults.standard.object(forKey: "supamec.core.liveWrites") != nil {
       return UserDefaults.standard.bool(forKey: "supamec.core.liveWrites")
@@ -455,7 +461,7 @@ public final class BundledCore: @unchecked Sendable {
     return _liveMode
   }
 
-  /// Cleanly restarts an owned bundled Core process with the updated `--live` / `--observe-only` flag.
+  /// Cleanly restarts an owned bundled Core process with the updated mode flag.
   @discardableResult
   public func restart(live: Bool, grace: TimeInterval = 8, timeout: TimeInterval = 60) throws -> Launch {
     guard let ctx = launchContext else { throw StartError.notOwned }

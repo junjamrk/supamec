@@ -1,6 +1,7 @@
 import type { PersonCard, PersonHandle } from './people-ports.ts'
 import type { DepthLevel, DepthState } from './reading/depth.ts'
 import type { ReadingModels } from './reading/models.ts'
+import type { AgentJudge } from './reading/agent-judge.ts'
 import type { ReadingDraft } from './reading/draft.ts'
 import type { ProviderConnections } from './model/provider-connections.ts'
 import type { ProgramDirectory } from './runtime/programs.ts'
@@ -20,6 +21,8 @@ export class RuntimeServices {
   workspaceSensor?: ActiveWorkspaceSensor
   modelRouter?: ModelRouter
   readingModels?: ReadingModels
+  /** Typed questions to the owner's agent. Always present in a running engine. */
+  judge?: AgentJudge
   briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
   readingDepth?: {
@@ -56,6 +59,7 @@ export class RuntimeServices {
     this.workspaceSensor = undefined
     this.modelRouter = undefined
     this.readingModels = undefined
+    this.judge = undefined
     this.briefGroup = undefined
     this.readingLane = undefined
     this.readingDepth = undefined

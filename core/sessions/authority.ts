@@ -11,7 +11,7 @@ import type { PersonalLedger } from '../personal/ledger.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Store } from '../storage/store.ts'
 import { cardOf } from './cards.ts'
-import { belongs, matchesThread, resolveDelivery, resolveVerifiedDirectoryRoster, type Conversation } from './delivery.ts'
+import { belongs, matchesThread, resolveDelivery, type Conversation } from './delivery.ts'
 import { sessionDirectory } from './providers.ts'
 import { currentReply } from './reply-context.ts'
 import { SessionPreferences } from './state.ts'
@@ -78,10 +78,6 @@ export async function sessionAllowed(
   const groupRosterFresh = (): boolean => {
     if (entry.seed.kind !== 'group') return true
     if (!delivery.rosterVerified || audience.length < 2) return false
-    if (delivery.rosterSource === 'directory') {
-      const liveDir = resolveVerifiedDirectoryRoster(deps.store, delivery.target, delivery.member, entry.seed.authors)
-      if (!liveDir || !isDeepStrictEqual([...new Set(liveDir)].sort(), audience)) return false
-    }
     if (card?.messageId) {
       const parsedId = messageRefSchema.safeParse(card.messageId)
       if (!parsedId.success) return false

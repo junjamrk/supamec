@@ -81,7 +81,10 @@ export interface PersonalWorkerOptions {
     sendConnector?: OutboundConnector
     channelWriters?: readonly ChannelWriter[]
     channelDefaults?: Partial<ChannelPolicyDefaults>
+    /** Locks this process to observing. */
     observeOnly?: boolean
+    /** Observes until the owner turns sending on. */
+    observeByDefault?: boolean
     sleep?: (ms: number) => Promise<void>
     approvalTtlMs?: number
     grantVersion?: string

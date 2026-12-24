@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto'
 import type { OutboundOp } from '../domain.ts'
 import type {
   IndependentReviewRequest,
-  OwnerPlaintextRule,
   ScopedAutoAuthorityFact,
 } from '../contracts/plan-to-nine.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
@@ -30,6 +29,7 @@ import {
   recordOutcome,
   reconcileSubmitted,
   type GateContext,
+  runtimeDefaults,
 } from './gate-helpers.ts'
 import type {
   ApprovalInput,
@@ -170,7 +170,7 @@ function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?:
   const { owner, target, sourceAuto, sendChannel, autonomy } = intent
   const now = ctx.nowMs()
   if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-  const runtimeMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+  const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) return 'observe_mode_active'
   const matterBlock = boundMatterBlockReason(ctx, intent)
   if (matterBlock) return matterBlock
@@ -255,6 +255,8 @@ async function submitAuto(
     op = { ...op, text: disclosure.redactedText }
   }
   const label = labelForSend(ctx, intent)
+  // The reviewer judges what the owner would be saying. The host adds the marker after it.
+  const reviewedText = extractOpText(op)
   if (label) op = applyAiCloneSuffixToOp(op)
 
   const check = await ctx.channelRouter?.checkRedlines(intent, { opOverride: op, channelOverride: channel })
@@ -290,17 +292,8 @@ async function submitAuto(
     const drafterContextId = intent.drafterContextId ?? input?.drafterContextId ?? `drafter:${intent.idempotencyKey}`
     const reviewId = `rev_${randomUUID().replace(/-/g, '').slice(0, 16)}`
     const sourceId = channel.startsWith('source.') ? channel.slice('source.'.length) : channel
-    const ownerRules: OwnerPlaintextRule[] = [
-      ...new OwnerRulesStore(ctx.store.rawDb, { nowMs: ctx.nowMs }).listRules(owner, { sessionId, sourceId }),
-      ...(intent.sourceAuto?.sessionLevel && isAutoLevel(intent.sourceAuto.sessionLevel)
-        ? [{
-            ruleId: `session_rule:${sessionId}:${intent.sourceAuto.sessionLevel}`,
-            text: `Owner configured session ${sessionId} at ${intent.sourceAuto.sessionLevel} autonomy.`,
-            scope: 'session' as const,
-            targetId: sessionId,
-          }]
-        : []),
-    ]
+    // Only what the owner wrote. The conversation's level says sending may be automatic, not that this message may go.
+    const ownerRules = new OwnerRulesStore(ctx.store.rawDb, { nowMs: ctx.nowMs }).listRules(owner, { sessionId, sourceId })
     const scopedFacts: ScopedAutoAuthorityFact[] = resolveAuthorizedScopedFacts(
       ctx.store.rawDb,
       ctx.nowMs,
@@ -327,7 +320,7 @@ async function submitAuto(
     const recentEvidence = freshEvidence.length > 0 ? freshEvidence : [...(intent.reviewEvidence ?? [])]
 
     // Blocker #1: Populate `structuredMoneyAmount` hard fact from draft text, inbound evidence, or structured payload.
-    const candidateDraftText = extractOpText(op)
+    const candidateDraftText = reviewedText
     const payloadAmount = (() => {
       const p = intent.actionIntent?.payload
       if (!p || typeof p !== 'object') return undefined
@@ -403,7 +396,7 @@ async function submitAuto(
       const code = verifiedVerdict.redlines[0] ?? 'downgraded'
       return refuse(`reviewer_rejected:${code}`)
     }
-    citedPlaintextRuleIds = verifiedVerdict.citedRuleIds.filter(id => !id.startsWith('session_rule:'))
+    citedPlaintextRuleIds = verifiedVerdict.citedRuleIds
   }
 
   // Blocker #1 & #6 fix (TOCTOU): Finish ALL async checks first (`isKnowledgeStale`, `snapshotProvider`,
@@ -491,7 +484,7 @@ export async function runApproveAndSubmitFlow(
   if (ctx.store.isStopped(owner)) {
     throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
   }
-  const runtimeMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+  const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) {
     throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
   }
@@ -618,7 +611,7 @@ export async function runApproveAndSubmitFlow(
   // Blocker #6 fix: Re-verify `isStopped`, `liveWrites`, writer identity & session permit INSIDE `claimSubmission`!
   const manualGuard = (): boolean => {
     if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-    const liveMode = ctx.store.getRuntimeMode(owner, { defaultLiveWrites: ctx.observeOnly !== true })
+    const liveMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
     if (!liveMode.liveWrites) {
       throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
     }

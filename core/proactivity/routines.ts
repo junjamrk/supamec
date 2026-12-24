@@ -9,6 +9,7 @@ import { ensureUnifiedInboxTimersSourcesSchema } from '../storage/migrations/098
 import { isAutomationOutcome } from './automation-plan.ts'
 import { hashWatchSnapshot } from './routine-evaluators.ts'
 import { evaluateCronCatchUp, evaluateCronMatch, type CronMatchOptions, type CronMatchResult } from './scheduler/cron.ts'
+import { nextBriefingAt } from './automation-catalog.ts'
 import { runDailyCheckinItemsFlow, runSlaDueScanFlow, type RoutineScanHost } from './routine-scans.ts'
 import {
   automationPlanSchema,
@@ -511,6 +512,7 @@ export class RoutineScheduler {
       listRoutines: (owner, opt) => this.listRoutines(owner, opt),
       updateRoutine: (id, patch) => this.updateRoutine(id, patch),
       recordSuccess: (id, at) => this.recordSuccess(id, at),
+      nextBriefingAt: (owner, at) => nextBriefingAt(this, owner, at),
       trigger: onTrigger && ((routine, key) => this.runOccurrence(routine, key, nowMs, 'event', onTrigger)),
     }
   }

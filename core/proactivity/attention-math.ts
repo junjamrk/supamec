@@ -3,7 +3,6 @@ import { hostTimeZone } from '../clock.ts'
 export type AttentionIntentKind = 'chatter' | 'inform' | 'question' | 'decision'
 export type AttentionConfidence = number | 'high' | 'medium' | 'low'
 
-export const DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY = 5
 // 两小时是提前进入简报的窗口，临近截止才打断。
 export const DEADLINE_ALERT_MS = 15 * 60_000
 export const deadlineNear = (hours?: number) => hours !== undefined && hours <= DEADLINE_ALERT_MS / 3_600_000
@@ -254,102 +253,64 @@ export function computeBayesianNetUtility(input: {
   return { posteriorMean: pHat, expectedValue, interruptionCost, netUtility, negativeUtilityDemoted }
 }
 
-export interface WaitUntilBriefingAssessment {
-  readonly waitCostScore: number
+/** What makes waiting for the next briefing worse. `undecided` means the facts do not settle it. */
+export type WaitBasis = 'p0' | 'deadline' | 'blocked' | 'judged' | 'undecided'
+
+export interface WaitAssessment {
   readonly waitingIsWorse: boolean
+  readonly basis: WaitBasis
+  /** Orders the items that got through when attention is scarce. It never decides whether they get through. */
+  readonly rank: number
   readonly reason: string
 }
 
-/**
- * E3: Evaluates "is waiting until the next briefing worse?"
- * Returns higher `waitCostScore` when a deadline falls before the next briefing,
- * downstream tasks/clues are blocked, or a high-priority counterpart awaits a decision.
- */
-export function evaluateWaitUntilBriefingCost(input: {
+export interface WaitFacts {
   readonly isP0?: boolean
   readonly ddlHours?: number
-  readonly timeToNextBriefingHours?: number
+  readonly hoursToNextBriefing: number
   readonly blocksDownstreamCount?: number
-  readonly intent: AttentionIntentKind
-  readonly vipWeight: number
-  readonly confidence: number
-}): WaitUntilBriefingAssessment {
-  if (input.isP0) {
-    return { waitCostScore: 100, waitingIsWorse: true, reason: 'P0 紧急告警，等到下次简报会造成明显损失' }
-  }
-  const nextBriefHours = Math.max(0.25, input.timeToNextBriefingHours ?? 4)
-  let score = 0
-  const factors: string[] = []
-
-  if (input.ddlHours !== undefined && Number.isFinite(input.ddlHours)) {
-    if (input.ddlHours <= DEADLINE_ALERT_MS / 3_600_000) {
-      score += 12
-      factors.push('临近截止')
-    } else if (input.ddlHours < nextBriefHours) {
-      score += 8
-      factors.push('截止早于下次简报')
-    } else if (input.ddlHours < nextBriefHours * 1.5) {
-      score += 3
-    }
-  }
-
-  const blocked = Math.max(0, Math.trunc(input.blocksDownstreamCount ?? 0))
-  if (blocked > 0) {
-    score += Math.min(8, blocked * 4)
-    factors.push(`阻塞下游 ${blocked} 项任务`)
-  }
-
-  const intentBoost = input.intent === 'decision' ? 3 : input.intent === 'question' ? 2 : input.intent === 'inform' ? 0.5 : 0
-  score += intentBoost * Math.min(3, Math.max(0.5, input.vipWeight)) * input.confidence
-
-  const waitCostScore = Number(score.toFixed(4))
-  const waitingIsWorse = waitCostScore >= 8
-  return {
-    waitCostScore,
-    waitingIsWorse,
-    reason: waitingIsWorse
-      ? `等到下次简报会更糟（${factors.length ? factors.join('、') : '高优先决策等待'}，代价=${waitCostScore}）`
-      : `可安全等待下次简报（代价=${waitCostScore}）`,
-  }
+  /** Someone cannot continue until the owner acts. */
+  readonly someoneBlocked?: boolean
+  /** The typed judgement, asked only when the facts leave it open. */
+  readonly judgedWorse?: boolean
 }
 
+/** Would waiting until the next briefing make things worse? Facts first, then the judgement; no answer means wait. */
+export function assessWait(input: WaitFacts): WaitAssessment {
+  if (input.isP0) return { waitingIsWorse: true, basis: 'p0', rank: 100, reason: 'P0 紧急告警，不能等到下次简报' }
+  const due = input.ddlHours
+  if (due !== undefined && Number.isFinite(due) && due < input.hoursToNextBriefing) {
+    return { waitingIsWorse: true, basis: 'deadline', rank: 60 - Math.min(24, Math.max(0, due)),
+      reason: '截止早于下次简报' }
+  }
+  const blocked = Math.max(0, Math.trunc(input.blocksDownstreamCount ?? 0))
+  if (input.someoneBlocked || blocked > 0) {
+    return { waitingIsWorse: true, basis: 'blocked', rank: 30 + Math.min(5, blocked),
+      reason: blocked > 0 ? `阻塞下游 ${blocked} 项任务` : '有人正等着本人，做不下去' }
+  }
+  if (input.judgedWorse !== undefined) {
+    return input.judgedWorse
+      ? { waitingIsWorse: true, basis: 'judged', rank: 20, reason: '等到下次简报会更糟' }
+      : { waitingIsWorse: false, basis: 'judged', rank: 0, reason: '可以等到下次简报' }
+  }
+  return { waitingIsWorse: false, basis: 'undecided', rank: 0, reason: '没有必须现在处理的依据，等下次简报' }
+}
+
+/** Judged interruptions a day before the owner has reacted to enough of them to learn from. */
+export const STARTING_ATTENTION_BUDGET = 5
+
 /**
- * E3: Computes a dynamic daily attention budget instead of a fixed cap of 5.
- * Scales smoothly with owner feedback posterior and the `alertFrequency` dial (`less` / `default` / `more`).
+ * The daily attention budget follows what the owner actually acts on, plus a little room to notice a change.
+ * It limits judged interruptions only: a deadline or a blocked person is not dropped because the day was busy.
  */
-export function computeDynamicDailyBudget(input: {
-  readonly baseBudget: number
-  readonly posterior: AttentionFeedbackPosterior
+export function computeDailyBudget(input: {
+  readonly startingBudget?: number
+  readonly usefulPerDay?: number
   readonly alertFrequency?: 'less' | 'more' | 'default'
 }): number {
-  const base = Math.max(1, Math.trunc(input.baseBudget))
-  const dialMultiplier = input.alertFrequency === 'less' ? 0.5 : input.alertFrequency === 'more' ? 1.5 : 1.0
-  // When enough feedback exists, shrink budget if owner ignores alerts, gently expand if highly valued.
-  const feedbackMultiplier = input.posterior.total >= 4
-    ? Math.max(0.4, Math.min(1.6, 0.4 + input.posterior.posteriorMean * 1.4))
-    : 1.0
-  return Math.max(1, Math.min(20, Math.round(base * dialMultiplier * feedbackMultiplier)))
-}
-
-/**
- * E3: Computes hours remaining until the next scheduled briefing slot (default 09:00 and 18:00 local).
- */
-export function hoursUntilNextBriefing(
-  nowMs: number,
-  timeZone = hostTimeZone(),
-  briefingHours: readonly number[] = [9, 18],
-): number {
-  const { minuteOfDay: nowMinutes } = zonedClockInfo(nowMs, timeZone)
-  const slots = [...briefingHours]
-    .filter(h => Number.isFinite(h) && h >= 0 && h < 24)
-    .sort((a, b) => a - b)
-  if (!slots.length) return 4
-  for (const h of slots) {
-    const targetMinutes = Math.round(h * 60)
-    if (targetMinutes > nowMinutes) {
-      return Number(((targetMinutes - nowMinutes) / 60).toFixed(2))
-    }
-  }
-  const tomorrowFirst = Math.round(slots[0]! * 60) + 24 * 60
-  return Number(((tomorrowFirst - nowMinutes) / 60).toFixed(2))
+  const learned = input.usefulPerDay === undefined
+    ? input.startingBudget ?? STARTING_ATTENTION_BUDGET
+    : input.usefulPerDay + 1
+  const dial = input.alertFrequency === 'less' ? 0.5 : input.alertFrequency === 'more' ? 1.5 : 1
+  return Math.max(1, Math.min(20, Math.round(learned * dial)))
 }

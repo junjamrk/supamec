@@ -11,6 +11,10 @@ import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { PerceptionJudge } from '../perception/judge.ts'
 import { ReadingWork } from '../reading/work.ts'
+import { AgentJudge } from '../reading/agent-judge.ts'
+import { decodeChat } from '../reading/codecs.ts'
+import type { DecisionRequest } from '../reading/decision.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
@@ -67,9 +71,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
         redlines: [],
         citedRuleIds: req.ownerRules.map(r => r.ruleId),
         citedFactIds: req.scopedFacts.map(f => f.factId),
-        citations: req.recentConversationEvidence[0]
-          ? [{ itemId: req.recentConversationEvidence[0].itemId, quote: req.recentConversationEvidence[0].text }]
-          : [],
+        citations: req.scopedFacts.map(f => ({ itemId: f.factId, quote: f.content })),
         explanation: 'Fixture clean-context review approved.',
       }),
     }),
@@ -137,8 +139,67 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     return { key, record, row }
   }
 
-  return { store, clock, gate, sent, add, archive, arm, route, writer, now }
+  /** The owner answers in their own words, and `verdict` is what the agent makes of it next to the draft. */
+  async function answer(body: string, verdict: 'same' | 'different' | undefined) {
+    const asked: DecisionRequest[] = []
+    store.context.services.judge = new AgentJudge({ fallback: () => undefined, models: () => ({
+      describe: () => ({ available: true }),
+      async decide(request: DecisionRequest) {
+        asked.push(request)
+        return verdict ? { status: 'answered', judge: 'agent', call: 'c', usage: {}, answers: decodeChat(request, { items: [{ id: 'sent',
+          answers: { reply: verdict }, quotes: { reply: [{ from: 'sent', quote: body }] } }] }) } : { status: 'unavailable', reason: 'provider_error' }
+      },
+    }) as never })
+    await clock.advanceBy(1000)
+    const row = add(member, body)
+    archive(row)
+    await handleInbound({ ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
+      judge: new PerceptionJudge(store.rawDb), verify: async () => true, changed() {} } as never)
+    await new Promise(resolve => setImmediate(resolve))
+    return asked
+  }
+
+  return { store, clock, gate, sent, add, archive, arm, answer, route, writer, now }
 }
+
+describe('the owner answers instead of the draft', () => {
+  const level = (lab: ReturnType<typeof conversation>, id: string) => new SessionPreferences(lab.store.rawDb).list(owner).get(id)?.level
+
+  it('steps an automatic conversation down one level when the answer is a different one', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { key, record } = await lab.arm()
+    const [request] = await lab.answer('是绿色那版，蓝色的作废了', 'different')
+    assert.deepEqual(JSON.parse(request!.items[0]!.evidence), { text: '是绿色那版，蓝色的作废了', asked: '说明书是哪一版？', draft: '蓝色版本。' })
+    assert.equal(level(lab, record.id), 'ask')
+    await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await lab.gate.tryExecuteAutoUndo(owner, key).catch(() => undefined)
+    assert.deepEqual(lab.sent, [])
+  })
+
+  it('leaves the level alone when both say the same, or when the agent has no verdict', async t => {
+    for (const verdict of ['same', undefined] as const) {
+      const lab = conversation(t, '蓝色版本。')
+      const { record } = await lab.arm()
+      await lab.answer('蓝色的那版哈', verdict)
+      assert.equal(level(lab, record.id), 'auto_undo')
+    }
+  })
+
+  it('suggests a higher level once sampled drafts keep agreeing with the owner', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { record } = await lab.arm()
+    new SessionPreferences(lab.store.rawDb).apply(record, { level: 'ask' }, lab.now())
+    const shadows = new ShadowAutonomyCalibrator(lab.store.rawDb)
+    for (let i = 0; i < 5; i++) {
+      await lab.clock.advanceBy(60_000)
+      const asked = lab.add(peer, '第' + i + '份呢？')
+      lab.archive(asked)
+      shadows.recordShadowDraft({ owner, sessionId: record.id, inboundEventId: asked.id, sessionLevel: 'ask', draftText: '也是蓝色。', nowMs: lab.now() })
+      await lab.answer('蓝色，同一版', 'same')
+    }
+    assert.deepEqual(shadows.listOpenSuggestions(owner, record.id).map(s => [s.currentLevel, s.recommendedLevel, s.shadowMatchRate]), [['ask', 'auto_undo', 1]])
+  })
+})
 
 describe('unattended session sends', () => {
   it('holds an auto_undo reply at ask when the source holds a newer message, and sends when the source confirms the head', async t => {

@@ -16,7 +16,8 @@ import { canDeliver, deliveryDraft } from './delivery.ts'
 import { sessionDirectory } from './providers.ts'
 import { currentReply, unansweredSpan, typedBySender } from './reply-context.ts'
 import { sessionMessages } from './streams.ts'
-import { judgmentScope, recordMissedReply } from './missed-replies.ts'
+import { judgmentScope, recordMissedReply, repliedTo } from './missed-replies.ts'
+import { learnFromOwnerReply } from './owner-reply.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { buildAutoScopedFacts } from '../reading/twin.ts'
 import { followUpActive } from '../reading/follow-up.ts'
@@ -75,22 +76,13 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   if (prepared && !prepared.current()) return
   if (row.isSelf && !prepared) {
     recordMissedReply(deps, target.record)
-    // E4: Compare owner's real reply against any pending shadow draft for autonomy calibration.
     const selfText = row.content ? plainText(row.content).trim() : ''
-    if (selfText && !hasAiAvatarMarker(selfText)) {
-      try {
-        new ShadowAutonomyCalibrator(store.rawDb).compareOwnerReply({
-          owner,
-          sessionId: target.record.id,
-          inboundEventId: row.replyTo ?? undefined,
-          ownerReplyEventId: row.id,
-          ownerReplyText: selfText,
-          currentLevel: target.record.level,
-          nowMs: at,
-        })
-      } catch {
-        // Shadow comparison never blocks inbound processing
-      }
+    const asked = selfText && !hasAiAvatarMarker(selfText) ? repliedTo(deps) : undefined
+    if (asked?.content) {
+      void learnFromOwnerReply({
+        store, gate, judge: store.context.services.judge, owner, session: target.record.id, level: target.record.level, at,
+        asked: { id: asked.id, text: plainText(asked.content) }, reply: { id: row.id, text: selfText }, sensitivity: deps.sensitivity,
+      }).then(lowered => { if (lowered) deps.changed() }).catch(() => console.warn('Owner reply was not compared'))
     }
   }
   const writable = canDeliver(sourceService, target.seed)
@@ -252,7 +244,7 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     },
     row.author,
     at,
-    { ...(boundMatterId ? { matterId: boundMatterId } : {}) },
+    { said: sessionMessages(store, seed, 13).filter(m => m.id !== row.id).map(({ id, isSelf, text }) => ({ id, own: isSelf, text })) },
   )
   const resultSend = await gate.executeAutoSend({
     ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,

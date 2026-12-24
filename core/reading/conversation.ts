@@ -7,7 +7,7 @@ import type { ChatLine, ChatScope, ChatVerdict } from '../derive/chat-intake-typ
 import type { Ref } from '../domain.ts'
 import { ModelPolicyViolationError } from '../model/structured.ts'
 import type { ModelPort } from '../ports.ts'
-import { chatDecision, decodeChat } from './codecs.ts'
+import { chatDecision, chatResponse, decodeChat } from './codecs.ts'
 import type { DecisionRequest, Answers } from './decision.ts'
 import type { ReadingContext, ReadingModels, Unavailable } from './models.ts'
 import { candidateKeys, conversationDecision, readJudgment, withCandidates, type Judgment } from './rubric.ts'
@@ -36,16 +36,13 @@ export function conversationRequest(scope: ChatScope, kind: string, subjects: re
 }
 
 // Embedded hosts may supply an explicit structured port. It receives the same questions and decoder.
-const labels = z.object({ items: z.array(z.object({
-  id: z.string(), answers: z.record(z.union([z.string(), z.boolean()])),
-}).strict()) }).strict()
 export async function embeddedDecision(port: ModelPort, request: DecisionRequest, ctx: ReadingContext) {
   const { prompt, instruction } = chatDecision(request)
   const response = await port.generate({
     purpose: 'decision', promptVersion: request.rubricVersion, schemaName: 'decision_labels',
     usageContext: { origin: 'reading', stage: 'judge', source: ctx.source, session: ctx.session,
       lane: ctx.lane, purpose: request.purpose },
-    instructions: instruction, sensitivity: ctx.sensitivity, context: prompt, output: labels, signal: ctx.signal,
+    instructions: instruction, sensitivity: ctx.sensitivity, context: prompt, output: chatResponse, signal: ctx.signal,
   })
   return decodeChat(request, response)
 }

@@ -1,5 +1,4 @@
-import { alertInstruction } from '../../proactivity/alert-feedback.ts'
-import { requestedBriefing, watchInstruction } from '../../reading/wake.ts'
+import { requestedBriefing } from '../../reading/wake.ts'
 import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
 import { sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { ChatTurnUsage } from '../../ports.ts'
@@ -137,9 +136,7 @@ export class LoopExecutionStage {
     if (input.mainConversation && turn.resolvedCtx.origin === 'owner_local' && !turn.resolvedCtx.summarizingWakeup) {
       const { store, owner } = turn.resolvedCtx
       const room = requestedBriefing(turn.question)
-      const text = room ? await store.context.services.briefGroup?.(owner, room)
-        : alertInstruction(store.context.services.policyGate, owner, turn.question)
-          ?? watchInstruction(store.rawDb, owner, turn.question)
+      const text = room && await store.context.services.briefGroup?.(owner, room)
       if (text) {
         turn.durableStore.runInTransaction(() => {
           turn.durableStore.appendTranscriptMessage(turn.sessionId, { role:'user', content:turn.question }, now())

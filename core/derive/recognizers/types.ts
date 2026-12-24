@@ -94,25 +94,6 @@ export interface CardFallbackHandler {
   classifyFallback?(row: Change, details: CardDetails, quote: string): CardFallbackClassification | null
 }
 
-/**
- * Plan-to-Nine D2 clean port for pack recognizers to replace hardcoded semantic
- * phrase tables with typed rubric classification.
- */
-export interface CardSemanticVerdict {
-  readonly classification: 'actionable' | 'terminal' | 'noise' | 'unknown'
-  readonly urgency: 'high' | 'normal' | 'low'
-  readonly quote?: string
-  readonly title?: string
-  readonly template?: string
-  /** Optional unique target for terminal cards so unrelated matters in the same stream are never closed. */
-  readonly entityKey?: string
-  readonly matterId?: string
-}
-
-export interface CardSemanticClassifierPort {
-  classify(row: Change, details: CardDetails): CardSemanticVerdict | null
-}
-
 export function cardBlocks(change: Change): CardBlock[] {
   const blocks = change.content?.blocks
   if (!blocks) return []

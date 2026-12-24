@@ -10,8 +10,9 @@ import { chatEpisodeId } from '../perception/episode-ids.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import { DispatchEvidence } from '../reading/evidence.ts'
 import { wakePages } from '../reading/twin.ts'
-import { wakeReason, watchInstruction } from '../reading/wake.ts'
+import { changeWatch, listWatches, wakeReason } from '../reading/wake.ts'
 import { ReadingWork } from '../reading/work.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { Store } from '../storage/store.ts'
 
 const owner = 'owner'
@@ -34,9 +35,17 @@ describe('群消息唤醒', () => {
     assert.deepEqual(reasons(chatter), chatter.map(() => 'briefing'))
   })
 
-  it('真的说了期限仍然立刻送判', () => {
-    assert.deepEqual(reasons(['十分钟后截止', '还有 2 小时内完成', '半小时内截止', '今天中午前交件', '要在 10:48 之前提交']),
-      ['deadline', 'deadline', 'deadline', 'deadline', 'deadline'])
+  it('这个会话里有两小时内到期的事项时立刻送判，到期更晚的按窗口读', () => {
+    const now = Date.parse(at)
+    for (const [hours, reason] of [[1, 'deadline'], [5, 'open']] as const) {
+      const store = new Store(':memory:')
+      try {
+        new UnifiedMatterLedger(store.rawDb, { nowMs: () => now }).upsertMatter({ owner, title: '交件', primarySessionId: stream,
+          dueAtMs: now + hours * 3_600_000, nowMs: now })
+        assert.equal(wakeReason(store, { owner, stream, text: '我这边好了', at, now, timeZone: 'Asia/Shanghai', own: false,
+          direct: false, mentions: [], account: me, replyToOwner: false }), reason)
+      } finally { store.close() }
+    }
   })
 })
 
@@ -50,29 +59,28 @@ describe('关注词', () => {
     now: Date.parse(at), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me,
     author, replyToOwner: false })
 
-  it('去掉“一下”“的事”这类填充词再保存', () => {
+  it('记下名字后，提到它的消息会送判，取消后不再送', () => {
     withStore(store => {
-      assert.equal(watchInstruction(store.rawDb, owner, '帮我盯一下报价的事'), '会留意「报价」。说“不再盯报价”就能取消。')
-      assert.equal(watchInstruction(store.rawDb, owner, '留意一下李伟的消息'), '会留意「李伟」。说“不再盯李伟”就能取消。')
-      assert.equal(watchInstruction(store.rawDb, owner, '帮我盯着点合同进展'), '会留意「合同」。说“不再盯合同”就能取消。')
-      assert.equal(watchInstruction(store.rawDb, owner, '盯住蓝桥'), '会留意「蓝桥」。说“不再盯蓝桥”就能取消。')
-      assert.deepEqual(['报价出来了，比上周高 10%', '合同对方已经退回来了', '李伟说他明天请假', '蓝桥清单有变']
-        .map(text => wake(store, text)), ['watch', 'watch', 'watch', 'watch'])
+      for (const name of ['报价', '合同', '李伟', '蓝桥']) assert.equal(changeWatch(store.rawDb, owner, 'add', name).ok, true)
+      const texts = ['报价出来了，比上周高 10%', '合同对方已经退回来了', '李伟说他明天请假', '蓝桥清单有变']
+      assert.deepEqual(texts.map(text => wake(store, text)), ['watch', 'watch', 'watch', 'watch'])
+      assert.equal(changeWatch(store.rawDb, owner, 'remove', '蓝桥').ok, true)
+      assert.notEqual(wake(store, texts[3]!), 'watch')
+      assert.equal(changeWatch(store.rawDb, owner, 'remove', '蓝桥').ok, false)
     })
   })
 
-  it('认不出要盯的名字就不保存', () => {
+  it('太短或敏感的名字不保存', () => {
     withStore(store => {
-      assert.equal(watchInstruction(store.rawDb, owner, '盯住'), '没有设置关注词。请说清楚要盯的名字。')
-      assert.equal(watchInstruction(store.rawDb, owner, '盯着点'), '没有设置关注词。请说清楚要盯的名字。')
-      assert.equal(watchInstruction(store.rawDb, owner, '列出关注的词'), '现在没有关注词。')
+      assert.equal(changeWatch(store.rawDb, owner, 'add', '点').ok, false)
+      assert.deepEqual(listWatches(store.rawDb, owner), [])
     })
   })
 
   it('盯人时，这个人自己发的消息也要送判', () => {
     withStore(store => {
       store.participant({ ref: peer, displayName: '李伟', kind: 'human' }, at)
-      watchInstruction(store.rawDb, owner, '留意一下李伟的消息')
+      changeWatch(store.rawDb, owner, 'add', '李伟')
       assert.equal(wake(store, '明天请假', peer), 'watch')
       assert.equal(wake(store, '明天请假'), 'briefing')
     })

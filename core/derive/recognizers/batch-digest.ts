@@ -22,8 +22,7 @@ const BULLETED_LINE_RE = /^[-*•]\s+(.+)$/u
 
 /**
  * Pure structural extraction for multi-row table and multi-item list cards (`D2`).
- * Semantic classification (actionable vs terminal vs noise, urgency) is delegated to
- * `CardSemanticClassifierPort` / typed rubric (`buildCardTriageDecisionSpec`), never regex tables.
+ * What an entry means is not decided here. Entries without a task code go to the owner's agent (`triageUnknownCards`).
  */
 export function extractBatchDigestEntries(
   row: Change,
@@ -125,7 +124,7 @@ export function extractBatchDigestEntries(
       const sender = extractEntrySender(item.raw) ?? row.author
       const title = stripListPrefix(item.body).slice(0, 80)
       // Major #11 fix: plain uncoded bulleted cards (e.g. a lunch menu) must NEVER spawn L2 tasks
-      // without explicit ticket/task codes or semanticClassifier confirmation; keep them in L3 drawer.
+      // without explicit ticket/task codes; keep them in the L3 drawer until the agent has read them.
       const hasStructuredCode = item.code !== null
       out.push({
         id,

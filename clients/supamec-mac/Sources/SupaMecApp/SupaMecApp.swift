@@ -49,7 +49,8 @@ enum SupaMecLauncher {
   /// `supamec.core.liveWrites` preference; the autonomy matrix still gates every send.
   @MainActor private static func startBundledCore(_ layout: BundledCore.Layout) throws -> BundledCore {
     let environment = ProcessInfo.processInfo.environment
-    let live = environment["MEC_CORE_MODE"] == "live" || UserDefaults.standard.bool(forKey: "supamec.core.liveWrites")
+    let live = !BundledCore.lockedToObserve(environment: environment)
+      && (environment["MEC_CORE_MODE"] == "live" || UserDefaults.standard.bool(forKey: "supamec.core.liveWrites"))
     let core = try BundledCore.start(layout: layout, stateDir: BundledCore.stateDirectory(), live: live)
     core.onRestarted = { launch in
       Task { @MainActor in

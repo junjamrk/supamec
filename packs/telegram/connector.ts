@@ -55,6 +55,7 @@ export class TelegramUserConnector implements UserSessionConnector {
   private readonly writable: boolean
   get ownerDeliveryEnabled() { return this.writable }
   private readonly peers = new Map<string, TelegramPeer>()
+  /** Complete lists Telegram returned. People seen speaking are not a member list. */
   private readonly groupRoster = new Map<string, Set<Ref>>()
   private readonly directoryPages = new Map<string, { refs: Ref[], start: number }>()
   private readonly origin = new Map<string, { peer: string, sender: string }>()
@@ -232,11 +233,6 @@ export class TelegramUserConnector implements UserSessionConnector {
   }
 
   private remember(m: TelegramMessage) {
-    if (!m.senderBot && m.peer !== m.sender && !this.config.excludePeers.includes(m.sender)) {
-      let roster = this.groupRoster.get(m.peer)
-      if (!roster) { roster = new Set([this.owner]); this.groupRoster.set(m.peer, roster) }
-      roster.add(telegramRef(this.ctx, 'participant', m.sender))
-    }
     if (m.senderName && m.sender !== this.ctx.selfId && !this.config.excludePeers.includes(m.sender)) {
       if (this.authors.size >= indexLimit) this.authors.delete(this.authors.keys().next().value!)
       const ref = telegramRef(this.ctx, 'participant', m.sender)

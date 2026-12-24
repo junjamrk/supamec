@@ -64,7 +64,7 @@ test('desktop launcher normalizes the entire environment before parsing options 
     assert.doesNotMatch(result.stdout + result.stderr, /(?:new|old)-test-only/)
     const daemon = JSON.parse(readFileSync(join(capture, 'daemon.json'), 'utf8'))
     const client = JSON.parse(readFileSync(join(capture, 'app.json'), 'utf8'))
-    assert.deepEqual(daemon.args, ['--port', cliPort, '--state-dir', cliState, canonical ? '--live' : '--observe-only'])
+    assert.deepEqual(daemon.args, ['--port', cliPort, '--state-dir', cliState, canonical ? '--live' : '--observe-default'])
     assert.equal(daemon.helper, canonical ? helper : '')
     assert.deepEqual(client.args, ['--core', 'http://127.0.0.1:' + cliPort])
     assert.equal(daemon.stateDir, state)

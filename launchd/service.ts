@@ -25,6 +25,8 @@ export interface LaunchdRenderOptions {
   readonly pathEnv?: string
   /** Wrap execution with `/usr/bin/caffeinate -i` so macOS idle sleep never interrupts active work. */
   readonly keepAwake?: boolean
+  /** Installed from a Core locked to observing: the service must stay locked too. */
+  readonly observeOnly?: boolean
   readonly extraEnv?: Readonly<Record<string, string>>
 }
 
@@ -78,9 +80,10 @@ export function renderLaunchdPlist(options: LaunchdRenderOptions): string {
   const entryScript = resolve(options.entryScript ?? join(repoRoot, 'core', 'main.ts'))
   const pathEnv = options.pathEnv ?? [dirname(nodeBin), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].join(':')
 
+  const modeFlag = options.observeOnly ? '--observe-only' : '--observe-default'
   const programArgs = options.keepAwake
-    ? ['/usr/bin/caffeinate', '-i', nodeBin, entryScript]
-    : [nodeBin, entryScript]
+    ? ['/usr/bin/caffeinate', '-i', nodeBin, entryScript, modeFlag]
+    : [nodeBin, entryScript, modeFlag]
 
   const envEntries: Record<string, string> = {
     MEC_STATE_DIR: stateDir,

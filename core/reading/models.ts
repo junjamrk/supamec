@@ -88,12 +88,16 @@ export function sourceIdentity(selection: SourceSelection, version: string) {
 
 function decisionTask(original: DecisionRequest): Task<Answers> {
   // Keep the same batch-local numbering in the preflight and the actual wire payload.
-  const request = { ...original, items: original.items.map(({ evidence }, i) => ({ id: String(i), evidence })) }
+  const request = {
+    ...original, items: original.items.map(({ evidence }, i) => ({ id: String(i), evidence })),
+    ...(original.background && { background: original.background.map(({ evidence }, i) => ({ id: 'b' + i, evidence })) }),
+  }
+  const quoted = Object.values(request.questions).filter(q => q.type === 'datetime' || (q.type !== 'score' && q.quoteFor)).length
   return {
     purpose: request.purpose, stage: 'judge', prompt: () => chatDecision(request),
     needsScores: Object.values(request.questions).some(q => q.type === 'score'),
     decode: raw => decodeChat(request, raw),
-    tokens: Math.min(16_384, 64 + request.items.length * (64 + 14 * Object.keys(request.questions).length)),
+    tokens: Math.min(16_384, 64 + request.items.length * (64 + 14 * Object.keys(request.questions).length + 48 * quoted)),
   }
 }
 
@@ -156,7 +160,11 @@ export class ReadingModels {
   private async decideOnce(original: DecisionRequest, ctx: ReadingContext): Promise<DecisionResult> {
     const result = await this.execute(decisionTask(original), ctx)
     if (result.status === 'unavailable') return result
-    const answers = Object.fromEntries(original.items.map(({ id }, i) => [id, result.answers[String(i)]!]))
+    const named = new Map([...original.items.map(({ id }, i) => [String(i), id] as const),
+      ...(original.background ?? []).map(({ id }, i) => ['b' + i, id] as const)])
+    const answers = Object.fromEntries(original.items.map(({ id }, i) => [id, Object.fromEntries(
+      Object.entries(result.answers[String(i)]!).map(([key, answer]) => [key, answer.citations
+        ? { ...answer, citations: answer.citations.map(c => ({ ...c, itemId: named.get(c.itemId)! })) } : answer]))]))
     return { ...result, answers }
   }
 

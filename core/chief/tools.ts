@@ -35,6 +35,7 @@ import type {
 import { createClueChiefTools, createDeskChiefTools } from './tools/desk-tools.ts'
 import { wrapDeskToolsWithExplicitRuleProvenance } from './tools/desk-helpers.ts'
 import { createHarnessChiefTools } from './tools/harness-tools.ts'
+import { createOwnerChiefTools } from './tools/owner-tools.ts'
 import { createKbChiefTools } from './tools/kb-tools.ts'
 import { collectToolGrounding, rehydrateChiefStateFromPersistedTools } from './tools/rehydrate.ts'
 import { containsAnyAsciiWord, containsAnyPhrase } from './lexicon-match.ts'
@@ -261,6 +262,7 @@ export function createExtendedChiefTools(): readonly McpShapeTool[] {
     ]),
     ...createKbChiefTools(),
     ...createHarnessChiefTools(),
+    ...createOwnerChiefTools(),
   ]
 }
 
@@ -273,6 +275,7 @@ const CHIEF_ORCHESTRATION_TOOLS = immutableSet([
 const CHIEF_KNOWLEDGE_WRITE_TOOLS = immutableSet([
   'record_memory', 'manage_memory', 'memory_write', 'write_knowledge_page',
   'create_watch', 'dream_now', 'revert_dream',
+  'owner_rules', 'adjust_alerts', 'watch_name',
 ])
 
 function inferChiefCategory(tool: McpShapeTool): ToolCategory {
@@ -388,7 +391,7 @@ export interface ChiefAnswerValidationLike {
 }
 
 const LOCAL_ACTION_ONLY_TOOLS = immutableSet([
-  'write_knowledge_page', 'manage_memory',
+  'write_knowledge_page', 'manage_memory', 'owner_rules', 'adjust_alerts', 'watch_name',
   'invoke_subagent', 'send_message', 'run_workflow',
   'harness_spawn', 'harness_board',
   'harness_control', 'define_agent', 'delete_agent_spec', 'handoff_to_agent',

@@ -255,6 +255,16 @@ export interface UpdateOutboundRuntimeConfigInput {
   readonly breakerCooldownMs?: number
 }
 
+export interface OutboundRuntimeDefaults {
+  /** Used only while the owner has not chosen a mode. */
+  readonly defaultLiveWrites?: boolean
+  /** This process was started with an explicit `--observe-only`: no saved choice can turn sending on. */
+  readonly observeLocked?: boolean
+  readonly maxConsecutiveAutoSends?: number
+  readonly maxConsecutiveFailures?: number
+  readonly breakerCooldownMs?: number
+}
+
 function hasRuntimeConfigTable(db: DatabaseSync): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_runtime_config'").get())
 }
@@ -262,12 +272,16 @@ function hasRuntimeConfigTable(db: DatabaseSync): boolean {
 export function getOutboundRuntimeConfigDb(
   db: DatabaseSync,
   owner: string,
-  defaults: {
-    readonly defaultLiveWrites?: boolean
-    readonly maxConsecutiveAutoSends?: number
-    readonly maxConsecutiveFailures?: number
-    readonly breakerCooldownMs?: number
-  } = {},
+  defaults: OutboundRuntimeDefaults = {},
+): OutboundRuntimeConfigRecord {
+  const saved = readSavedRuntimeConfig(db, owner, defaults)
+  return defaults.observeLocked ? { ...saved, mode: 'observe', liveWrites: false } : saved
+}
+
+function readSavedRuntimeConfig(
+  db: DatabaseSync,
+  owner: string,
+  defaults: OutboundRuntimeDefaults,
 ): OutboundRuntimeConfigRecord {
   const normalizedOwner = requireText(owner, 'owner')
   const legacyRisk = getAllowRiskAutoSendDb(db, normalizedOwner)
@@ -325,23 +339,21 @@ export function setOutboundRuntimeConfigDb(
   owner: string,
   patch: UpdateOutboundRuntimeConfigInput,
   at: number,
-  defaults: {
-    readonly defaultLiveWrites?: boolean
-    readonly maxConsecutiveAutoSends?: number
-    readonly maxConsecutiveFailures?: number
-    readonly breakerCooldownMs?: number
-  } = {},
+  defaults: OutboundRuntimeDefaults = {},
 ): OutboundRuntimeConfigRecord {
   const normalizedOwner = requireText(owner, 'owner')
   const timestamp = validTime(at)
   return write(() => {
     ensureUnifiedMattersReviewerSchema(db)
-    const prev = getOutboundRuntimeConfigDb(db, normalizedOwner, defaults)
+    const prev = readSavedRuntimeConfig(db, normalizedOwner, defaults)
     const liveWrites = patch.liveWrites !== undefined
       ? patch.liveWrites
       : patch.mode !== undefined
         ? patch.mode === 'live'
         : prev.liveWrites
+    if (defaults.observeLocked && (patch.liveWrites === true || patch.mode === 'live')) {
+      throw new OutboundError(409, 'invalid_state', 'Core was started with --observe-only; restart it without that flag to turn sending on')
+    }
     const allowRiskAutoSend = patch.allowRiskAutoSend ?? prev.allowRiskAutoSend
     const maxConsecutiveAutoSends = patch.maxConsecutiveAutoSends ?? prev.maxConsecutiveAutoSends
     const maxConsecutiveFailures = patch.maxConsecutiveFailures ?? prev.maxConsecutiveFailures
@@ -391,16 +403,7 @@ export function setOutboundRuntimeConfigDb(
       `).run(normalizedOwner, timestamp, allowRiskAutoSend ? 1 : 0)
     }
 
-    return {
-      owner: normalizedOwner,
-      mode: liveWrites ? 'live' : 'observe',
-      liveWrites,
-      allowRiskAutoSend,
-      maxConsecutiveAutoSends,
-      maxConsecutiveFailures,
-      breakerCooldownMs,
-      updatedAt: timestamp,
-    }
+    return getOutboundRuntimeConfigDb(db, normalizedOwner, defaults)
   })
 }
 

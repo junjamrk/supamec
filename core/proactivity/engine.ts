@@ -13,6 +13,8 @@ import type { Obligation } from '../domain.ts'
 import type { UnifiedPolicyGate, ScopeKey } from '../policy/gate.ts'
 import type { Migration } from '../storage/migrations/runner.ts'
 import type { Store } from '../storage/store.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
+import { waitOrInterrupt } from '../reading/rubric.ts'
 import type { FunnelTier } from '../storage/funnel.ts'
 import {
   AttentionEngine,
@@ -24,7 +26,6 @@ import {
   type AttentionIntentKind,
   type PresenceSnapshot,
 } from './attention.ts'
-import { hoursUntilNextBriefing } from './attention-math.ts'
 import {
   DeferredAgency,
   DeferredAgencyCoordinator,
@@ -169,6 +170,10 @@ export interface ProactiveCandidateInput {
   vipWeight?: number
   intent?: AttentionIntentKind
   ddlHours?: number
+  /** Someone cannot continue until the owner acts. */
+  someoneBlocked?: boolean
+  /** Typed judgement: does waiting for the next briefing make things worse? */
+  judgedWorse?: boolean
   confidence?: AttentionConfidence
   preDraftText?: string
   directAutoSendWithoutGate?: boolean
@@ -256,6 +261,28 @@ function resolveAttentionEngine(
   })
 }
 
+type JudgedInput = ProactiveCandidateInput & { evidence: string }
+
+/** True when dates and blocked people do not settle whether waiting is worse, so the owner's agent has to weigh it. */
+export function waitIsOpen(store: Store, input: JudgedInput, policy: ProactivityPolicy = {}): boolean {
+  if ((input.disposition ?? tierToDisposition(input.tier ?? 'L2')) !== 'interrupt' || input.isBot || !input.evidence.trim()) return false
+  return resolveAttentionEngine(store.rawDb, policy, store)?.assessWait(input, input.nowMs).basis === 'undecided'
+}
+
+/** The interrupt rule in full: facts first, then the agent. Without an answer the item waits for the briefing. */
+export async function judgeProactiveTrigger(store: Store, input: JudgedInput, policy: ProactivityPolicy = {}): Promise<ProactiveDecision> {
+  const { evidence, ...candidate } = input
+  const attention = resolveAttentionEngine(store.rawDb, policy, store)
+  if (attention && waitIsOpen(store, input, policy)) {
+    const briefingAt = input.nowMs + attention.hoursToNextBriefing(input.owner, input.nowMs) * 3_600_000
+    const rules = new OwnerRulesStore(store.rawDb).listRules(input.owner).filter(rule => rule.scope === 'global').map(rule => rule.text)
+    const answer = await store.context.services.judge?.one(
+      waitOrInterrupt('item', evidence.slice(0, 2_000), input.nowMs, briefingAt, rules), 'worse', { session: input.groupKey })
+    if (answer?.type === 'boolean') candidate.judgedWorse = answer.value
+  }
+  return evaluateProactiveTrigger(store, candidate, policy)
+}
+
 /**
  * Evaluates whether a proactive trigger should notify, coalesce, defer to digest,
  * stay in drawer, require owner approval (Level 3), or execute Deferred Agency (Level 4:
@@ -319,8 +346,6 @@ export function evaluateProactiveTrigger(
     severity: input.severity,
   }, store.context?.packRegistry.allUrgentCategories())
 
-  const timeToNextBriefingHours = hoursUntilNextBriefing(input.nowMs, policy.timeZone)
-  const blocksDownstreamCount = attention?.countBlockedDownstreamMatters(input.owner, input.ref) ?? 0
   const attentionDecision = attention?.evaluate(
     {
       owner: input.owner,
@@ -338,8 +363,9 @@ export function evaluateProactiveTrigger(
       intent: effectiveIntent,
       isP0: whitelistedP0,
       ddlHours: input.ddlHours,
-      timeToNextBriefingHours,
-      blocksDownstreamCount,
+      weighWaiting: true,
+      someoneBlocked: input.someoneBlocked,
+      judgedWorse: input.judgedWorse,
       confidence: input.confidence,
       scopeKey: input.groupKey,
       ref: input.ref,

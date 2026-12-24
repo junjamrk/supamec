@@ -8,8 +8,8 @@ import {
 } from '../knowledge/evolution/causal-attribution.ts'
 import type { OutboundGate } from './gate.ts'
 import {
-  approveIntent, createDraft, getIntent, getOutboundBreaker, getOutboundMode, getOutboundSettings, getOutboundStop, listPolicyDials,
-  markIntentVisible, previewIntent, resetPolicyDial, resolveIntent, savePolicyDial, setOutboundStop, setPolicyDial,
+  addOwnerRule, approveIntent, createDraft, getIntent, getOutboundBreaker, getOutboundMode, getOutboundSettings, getOutboundStop, listOwnerRules, listPolicyDials,
+  markIntentVisible, previewIntent, removeOwnerRule, resetPolicyDial, resolveIntent, savePolicyDial, setOutboundStop, setPolicyDial,
   updateOutboundMode, updateOutboundSettings,
 } from './http.contract.ts'
 import { OutboundError } from './intents.ts'
@@ -234,6 +234,19 @@ export async function handleOutboundRoute(
           return true
         }
         respond(res, 405, { error: 'Method not allowed' })
+        return true
+      }
+      if (path[3] === 'rules') {
+        if (req.method === 'GET' && path.length === 4) {
+          reply(res, listOwnerRules, { rules: [...gate.ownerRules().listRules(access.owner)] })
+        } else if (req.method === 'POST' && path.length === 4) {
+          const { text, sessionId } = await parseBody(req, addOwnerRule.spec.body, 'Invalid rule')
+          reply(res, addOwnerRule, gate.ownerRules().addRule({
+            owner: access.owner, text, ...(sessionId ? { scope: 'session', targetId: sessionId } : { scope: 'global' }),
+          }))
+        } else if (req.method === 'DELETE' && path.length === 5) {
+          reply(res, removeOwnerRule, { removed: gate.ownerRules().removeRule(access.owner, path[4]!) })
+        } else respond(res, 405, { error: 'Method not allowed' })
         return true
       }
       if (path.length === 4 && path[3] === 'reviews') {

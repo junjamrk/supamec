@@ -27,11 +27,15 @@ import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DeferredAgencyCoordinator } from '../proactivity/engine.ts'
+import { followupVerdict } from '../proactivity/routine-evaluators.ts'
 import { detectOutboundFollowupIntent } from '../proactivity/routines.ts'
+import { hostTimeZone } from '../clock.ts'
+import { chiefSpecId } from '../harness/chief-spec.ts'
+import { replyTracking } from '../reading/rubric.ts'
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { registerSkillTools, type SkillLoader } from '../skills/loader.ts'
 import type { Store } from '../storage/store.ts'
-import { streamSchema } from '../domain.ts'
+import { streamSchema, type Ref } from '../domain.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
@@ -470,15 +474,19 @@ export function wireHarnessAndChief(params: {
       const op = intent?.op
       const sentText = op && (op.kind === 'send' || op.kind === 'reply') ? op.text : ''
       if (!sentText) return
-      const followup = detectOutboundFollowupIntent({
-        target: payload.target,
-        stream: payload.target,
-        text: sentText,
-        nowMs: options.clock.now().getTime(),
-      })
-      if (followup.detected) {
-        refs.api?.publishCustom('outbound.followup_detected', followup)
-      }
+      const sentAt = options.clock.now()
+      // The message has already gone out. Asking what is still open must not hold up the send.
+      void (async () => {
+        const timeZone = config?.chief?.timeZone ?? hostTimeZone()
+        const result = await store.context.services.judge?.ask(replyTracking('sent', sentText, sentAt, timeZone),
+          { sensitivity: config?.chief?.streamSensitivity?.(payload.target as Ref) ?? 'normal', session: payload.target })
+        if (result?.status !== 'answered') return
+        const followup = detectOutboundFollowupIntent({
+          target: payload.target, stream: payload.target, text: sentText, nowMs: sentAt.getTime(),
+          chiefSpecId: chiefSpecId(payload.owner), rubricVerdict: followupVerdict(result.answers.sent),
+        })
+        if (followup.detected) refs.api?.publishCustom('outbound.followup_detected', followup)
+      })().catch(err => config?.onError?.(err))
     },
   })
 

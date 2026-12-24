@@ -338,8 +338,8 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   })
 
   const initialWriteEnabled = cfg.profile === 'minimal'
-    ? Boolean(options.outboundConnector) && !cfg.observeOnly && cfg.capabilities.write
-    : !cfg.observeOnly && cfg.capabilities.write
+    ? Boolean(options.outboundConnector) && !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write
+    : !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write
   const writeCapable = cfg.profile === 'minimal'
     ? Boolean(options.outboundConnector) && cfg.capabilities.write
     : cfg.capabilities.write
@@ -450,7 +450,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     remote: cfg.remote,
     packs: syncPacks,
     authorizeSharedMatter: options.authorizeSharedMatter,
-    localWorkflow: !cfg.observeOnly && cfg.capabilities.write ? prepareLocalWorkflow : undefined,
+    localWorkflow: !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write ? prepareLocalWorkflow : undefined,
     appMarket: new AppMarket({
       owner: resolvedPersonalWorker?.owner ?? assembled?.personalAccess?.owner ?? cfg.owner,
       stateDir, bundled: resolve(import.meta.dirname, '../apps/catalog'),
@@ -660,7 +660,8 @@ async function runCli() {
       '  --port <port>        HTTP API loopback port (default 8766)',
       '  --state-dir <dir>    State directory (default ~/.mec)',
       '  --db <path>          SQLite path (default <state-dir>/super-agent.sqlite)',
-      '  --observe-only       Disable all live outbound writes (fail-closed)',
+      '  --observe-only       Never send from this process, even if sending was turned on before',
+      '  --observe-default    Observe until sending is turned on in the app (the choice is kept)',
       '  --live               Enable live outbound connector gated by OutboundGate',
       '  -h, --help           Show this help message',
     ].join('\n'))
@@ -669,6 +670,7 @@ async function runCli() {
   const configOverride: Partial<CoreMainConfig> = {
     ...(cli.profile !== undefined ? { profile: cli.profile } : {}),
     ...(cli.observeOnly !== undefined ? { observeOnly: cli.observeOnly } : {}),
+    ...(cli.observeByDefault !== undefined ? { observeByDefault: cli.observeByDefault } : {}),
     ...(cli.apiPort !== undefined ? { apiPort: cli.apiPort } : {}),
     ...(cli.dbPath !== undefined ? { dbPath: cli.dbPath } : {}),
     ...(cli.stateDir !== undefined ? { stateDir: cli.stateDir } : {}),

@@ -14,10 +14,11 @@ import { buildAutoScopedFacts, twinCards, twinPages, wakePages, wakeSources } fr
 import { verifyEvidenceQuotes } from '../reading/decision.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isNativeMatterVisible } from '../personal/matters-projection.ts'
-import { formatOwnerRulesForPrompt, OwnerRulesStore } from '../policy/owner-rules.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
-import { candidateAt, readJudgment } from '../reading/rubric.ts'
+import { candidateAt, readJudgment, replyTracking } from '../reading/rubric.ts'
+import { hostTimeZone } from '../clock.ts'
 import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
 import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
@@ -333,10 +334,8 @@ export function createBatchReader(input: {
     const peer = line.own ? recent.findLast(m => !m.own)?.author : line.author
     const pages = () => twinPages(store, l.scope, peer ?? line.author, clock.now().getTime())
     const snapshot = pages()
-    const boundMatter = store.chats.atAnchor(l.key, access.version, line.id)?.signal.item
     const scopedFacts = buildAutoScopedFacts(store, l.scope, peer ?? line.author, clock.now().getTime(), {
-      cards,
-      ...(boundMatter ? { matterId: boundMatter } : {}),
+      cards, said: recent.filter(m => m.id !== line.id),
     })
     return {
       peer, claimRevisions: snapshot.claimRevisions, scopedFacts,
@@ -371,6 +370,17 @@ export function createBatchReader(input: {
       const verified = async () => stillAllowed() && (await sources.verifiedRows(lane, [event], access)).length === 1
         && await evidence.confirmed(undefined, { lane, subjects: new Set([event]) }) && stillAllowed()
       if (!await verified()) continue
+      if (action.unconfirmed) {
+        const open = await models.decide(replyTracking(event, line.text, new Date(line.at), lane.scope.timeZone ?? hostTimeZone()), { ...context, stillAllowed })
+        if (open.status !== 'answered' || !await verified()) continue
+        const answer = open.answers[event]?.tracking
+        if (answer?.type !== 'choice' || answer.choice !== 'waiting_reply') {
+          // Settled. Do not ask about the same message again on the next tick.
+          store.rawDb.prepare('UPDATE reading_items SET notified_at=? WHERE scope=? AND version=? AND event=? AND draft IS NULL')
+            .run(now(), scope, version, event)
+          continue
+        }
+      }
       const task = detailRequest(line, material.twin)
       task.instruction += action.kind === 'time'
         ? ' The meeting time has changed. Only propose a question checking the new time in the message. Never accept or confirm attendance.'
@@ -505,19 +515,8 @@ export function createBatchReader(input: {
           sourceId: l.scope.connector,
         })
       : []
-    const rulesNote = formatOwnerRulesForPrompt(scopedOwnerRules)
-    const request = rulesNote
-      ? {
-          ...baseRequest,
-          ownerRules: scopedOwnerRules.map(r => `[${r.ruleId}] ${r.text}`),
-          questions: Object.fromEntries(
-            Object.entries(baseRequest.questions).map(([k, q]) => [
-              k,
-              { ...q, instructions: `${q.instructions ? `${q.instructions} ` : ''}Owner rules:\n${rulesNote}` },
-            ]),
-          ),
-        }
-      : baseRequest
+    const request = scopedOwnerRules.length
+      ? { ...baseRequest, ownerRules: scopedOwnerRules.map(r => r.text) } : baseRequest
     const count = !model && models ? models.decisionCount(request, job.lane) : batch.size
     if (count < batch.size) {
       batch = new Map([...batch].slice(0, count))

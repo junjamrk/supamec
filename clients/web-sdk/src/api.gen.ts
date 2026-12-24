@@ -20,6 +20,9 @@ export function coreApi(core: CoreTransport) {
     /** Save a provider and store its optional write-only credential in Keychain. `POST /api/models/connections` */
     addConnection: (body: T.AddConnectionBody) =>
       core.json<T.AddConnectionResponse>("POST", `/api/models/connections`, { body }),
+    /** Saves one rule in the owner's words. Read whenever a message is judged or reviewed. `POST /api/outbound/rules` */
+    addOwnerRule: (body: T.AddOwnerRuleBody) =>
+      core.json<T.OwnerRule>("POST", `/api/outbound/rules`, { body }),
     /** Installs, enables, disables, updates or uninstalls an application. `POST /api/apps/{appId}/{action}` */
     applyAppAction: (params: { appId: string; action: "install" | "enable" | "disable" | "update" | "uninstall" }, body: T.AppApproval) =>
       core.json<T.AppCatalog>("POST", `/api/apps/${encodeURIComponent(String(params.appId))}/${encodeURIComponent(String(params.action))}`, { body }),
@@ -434,6 +437,9 @@ export function coreApi(core: CoreTransport) {
     /** The owner's open loops in legacy and unified form, and the active loop cards. Owner token only. `GET /api/open-loops` */
     listOpenLoops: (params: { stream?: string; state?: string }) =>
       core.json<T.ListOpenLoopsResponse>("GET", `/api/open-loops`, { query: { stream: params.stream, state: params.state } }),
+    /** The rules the owner has stated, as readable text. `GET /api/outbound/rules` */
+    listOwnerRules: () =>
+      core.json<T.ListOwnerRulesResponse>("GET", `/api/outbound/rules`),
     /** Active scenario packs, and every pack that could be enabled. `GET /api/packs` */
     listPacks: () =>
       core.json<T.ListPacksResponse>("GET", `/api/packs`),
@@ -560,6 +566,9 @@ export function coreApi(core: CoreTransport) {
     /** Forget a provider, its credential and its assignments. `DELETE /api/models/connections/{id}` */
     removeConnection: (params: { id: string; revision: string }) =>
       core.json<T.AssignConnectionResponse>("DELETE", `/api/models/connections/${encodeURIComponent(String(params.id))}`, { query: { revision: params.revision } }),
+    /** Removes a rule. Drafts that cited it are no longer sent automatically. `DELETE /api/outbound/rules/:ruleId` */
+    removeOwnerRule: () =>
+      core.json<T.RemoveOwnerRuleResponse>("DELETE", `/api/outbound/rules/:ruleId`),
     /** Replace a provider at a known revision. URL changes revoke credentials and trust. `PUT /api/models/connections/{id}` */
     replaceConnection: (params: { id: string }, body: T.ReplaceConnectionBody) =>
       core.json<T.AddConnectionResponse>("PUT", `/api/models/connections/${encodeURIComponent(String(params.id))}`, { body }),

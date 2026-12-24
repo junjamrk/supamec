@@ -173,11 +173,10 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.equal(runFullRetentionPass(store.rawDb, OWNER, BASE_MS + 20 * 60_000).noisyRoomEventsPruned, 800)
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(directMsg))
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(ownerMsg))
-      // E2E #8 + #135.6: same-day clock ("10:30前") wakes immediately; >2h, past-tense ("10分钟前已经发了"), and future ISO stay windowed!
+      // Time words in a group message never decide by themselves; the agent reads them with the window.
       const tzAt = '2026-12-23T10:15:00+08:00'
       const wk = (text: string) => wakePlan(store, { owner: OWNER, stream: groupStream, text, at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false })
-      assert.equal(wk('10:30前发我').reason, 'deadline')
-      assert.deepEqual(['18:00前发我', '10分钟前已经发了', '2026-12-24T10:30:00+08:00 之前提交'].map(t => wk(t).immediate), [false, false, false])
+      assert.deepEqual(['10:30前发我', '18:00前发我', '10分钟前已经发了', '2026-12-24T10:30:00+08:00 之前提交'].map(t => wk(t).immediate), [false, false, false, false])
     } finally { store.close() }
   })
 
