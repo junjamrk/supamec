@@ -3,6 +3,8 @@ import { requestedBriefing, watchInstruction } from '../../reading/wake.ts'
 import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
 import { sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { ChatTurnUsage } from '../../ports.ts'
+import { grantedSkills } from '../../harness/skill-access.ts'
+import type { SkillLoader } from '../../skills/loader.ts'
 import { executeChiefAcpTurn } from '../acp-turn.ts'
 import {
   evaluateChiefBeforeToolCall,
@@ -328,7 +330,8 @@ export class LoopExecutionStage {
           }
           if (['read_skill', 'read_skill_reference', 'run_skill_script'].includes(toolName)
             && args && typeof args === 'object' && 'name' in args && typeof args.name === 'string'
-            && !spec.skills?.includes(args.name.trim())) {
+            && !(toolName === 'run_skill_script' || !turn.resolvedCtx.skillLoader ? spec.skills ?? []
+              : grantedSkills(turn.durableStore, turn.resolvedCtx.skillLoader as SkillLoader, turn.sessionId, spec.owner)).includes(args.name.trim())) {
             return { block: true, reason: 'Skill is not enabled for the Chief' }
           }
         }
