@@ -33,6 +33,9 @@ final class NativeAgentConnection: ObservableObject {
   /// Agents on this Mac that can be Mec.
   var found: [NativeAgentProgram] { ordered.filter { $0.state != .notInstalled && $0.canChief != false } }
   var others: [NativeAgentProgram] { ordered.filter { $0.state == .notInstalled && $0.canChief != false } }
+  /// Agents that can run now. When this changes, what was known about their assistants is out of date.
+  var ready: [String] { Self.ready(programs) }
+  static func ready(_ programs: [NativeAgentProgram]) -> [String] { programs.filter(\.canLaunch).map(\.id).sorted() }
   var preparing: Bool { programs.contains { $0.preparing == true } }
 
   var thinking: NativeModelSource? { state?.source(.thinking) }
@@ -53,6 +56,9 @@ final class NativeAgentConnection: ObservableObject {
     if let program = thinkingProgram, !program.usable { return .broken(name: name, program.state) }
     return .connected(name: name)
   }
+
+  /// Unknown counts as yes, like every other readiness check before the first answer.
+  var hasKey: Bool { state.map { !$0.providers.isEmpty || thinking?.kind == .provider } ?? true }
 
   var readingOn: Bool { state?.source(.reading) != nil }
   /// The second and last question of the first run. A saved key already covers reading.

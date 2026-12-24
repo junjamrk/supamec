@@ -160,7 +160,7 @@ private struct NativeAssistantWorkbench: View {
       let number = programs?.probe.runtimes[spec.runtimeId]?.version
       if let number { tag("v" + number, tint: .secondary, mono: true) }
     }
-    let status = snapshot?.status(available: programs?.available(spec.runtimeId) ?? true) ?? .ready
+    let status = snapshot?.status(available: navigation.isReady(session) && programs?.available(spec.runtimeId) ?? true) ?? .ready
     tag(sessionText(status.rawValue), tint: status.tint)
   }
 

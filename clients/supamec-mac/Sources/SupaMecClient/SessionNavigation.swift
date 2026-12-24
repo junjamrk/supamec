@@ -139,6 +139,7 @@ public final class SessionNavigation: ObservableObject {
   let agents = NativeAgentConnection()
   @Published private(set) var probed: NativeAssistantPrograms?
   private var probedAt: Date?
+  private var probedAgents: [String] = []
   @Published private(set) var invalidation = UUID()
   private var policyRequest = UUID()
   private var programRequest = UUID()
@@ -187,9 +188,12 @@ public final class SessionNavigation: ObservableObject {
   /// (web data/bootstrap.js defaultAgent, data/desk-model.js suggestedAgent). It may be one that is not on the left.
   public var suggestedAssistant: SessionRecord? { assistants.first(where: isReady) }
   /// Whether the assistant's program can run (web runtime-model.js auth): the probe's answer for its program, else
-  /// an `acp:` program the probe does not list cannot run. Before the first probe answers, every program counts as ready.
+  /// an `acp:` program the probe does not list cannot run. The built-in loop calls a model with a saved key, so it cannot run
+  /// on a subscription alone. Before the first probe answers, every program counts as ready.
   func isReady(_ row: SessionRecord) -> Bool {
-    guard let spec = row.specId, let ready = probed, let program = programs[spec] else { return true }
+    guard let spec = row.specId, let program = programs[spec] else { return true }
+    if program == "internal" && !agents.hasKey { return false }
+    guard let ready = probed else { return true }
     return ready.available(program)
   }
   public var chief: SessionRecord? { rows.first { $0.kind == .superagent } }
@@ -309,10 +313,12 @@ public final class SessionNavigation: ObservableObject {
     if programs != available { programs = available }
     let order = reply.specs.filter { $0.owner == owner && $0.enabled == true && $0.specId != chief?.specId }.map(\.specId)
     if dockOrder != order { dockOrder = order }
-    guard probedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true,
+    let running = agents.ready
+    guard probedAgents != running || probedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true,
           let probe = try? await client.send(CoreAPI.probeRuntimes(), timeout: 45),
           programRequest == stamp, !Task.isCancelled else { return }
     probedAt = Date()
+    probedAgents = running
     let ready = NativeAssistantPrograms(probe: probe)
     if probed != ready { probed = ready }
   }

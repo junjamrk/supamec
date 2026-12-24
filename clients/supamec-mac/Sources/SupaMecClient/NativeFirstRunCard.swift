@@ -29,7 +29,7 @@ struct NativeFirstRunCard: View {
         NativeAgentTiles(scope: scope, agents: agents, changed: refresh)
         Divider()
         Button(sessionText("agent_use_key")) { usingKey.toggle() }
-          .buttonStyle(.link).font(Theme.font(12.5)).accessibilityIdentifier("agent.key.open")
+          .buttonStyle(.plain).foregroundStyle(Theme.agent).font(Theme.font(12.5)).accessibilityIdentifier("agent.key.open")
         if usingKey { NativeAgentKeyForm(scope: scope, agents: agents, changed: refresh) }
       }
     }

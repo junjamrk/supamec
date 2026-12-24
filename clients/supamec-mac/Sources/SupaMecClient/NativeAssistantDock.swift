@@ -83,7 +83,7 @@ struct NativeAssistantDock: View {
       .help(owner).accessibilityLabel(owner)
       .accessibilityIdentifier("dock.me")
     }
-    .padding(.vertical, 16).frame(width: 62)
+    .padding(.top, 34).padding(.bottom, 16).frame(width: 62)
     .background(Theme.surface)
     .overlay(alignment: .trailing) { Divider() }
     .onDisappear { sprites.stopAll() }

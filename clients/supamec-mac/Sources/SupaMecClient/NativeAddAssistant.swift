@@ -56,7 +56,8 @@ struct NativeOfferedAssistant: View {
     guard let spec = row.specId else { return "" }
     let key = "assistant_about_" + spec.replacingOccurrences(of: "-", with: "_")
     let text = sessionText(key)
-    return text == key ? sessionText("assistant_about_agent") : text
+    let what = text == key ? sessionText("assistant_about_agent") : text
+    return context.navigation.isReady(row) ? what : what + " · " + sessionText("assistant_needs_key")
   }
 
   var body: some View {

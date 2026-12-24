@@ -362,7 +362,7 @@ private struct NativeUsageLine: View {
   var body: some View {
     HStack(spacing: 10) {
       Text(verbatim: line).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("settings.usage")
-      Button(sessionText("reading_open")) { showing = true }.buttonStyle(.link)
+      Button(sessionText("reading_open")) { showing = true }.buttonStyle(.plain).foregroundStyle(Theme.agent)
         .disabled(report == nil).accessibilityIdentifier("settings.usage.receipts")
     }
     .padding(.horizontal, 4)

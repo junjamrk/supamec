@@ -297,12 +297,7 @@ extension DeskStore {
   }
 
   private static func formatMeter(_ meter: ChiefAskResult.Meter) -> String {
-    sessionText("macDeskMeter", [
-      "cached": String(meter.cachedInputTokens),
-      "total": String(meter.inputTokens),
-      "turns": String(meter.turns),
-      "time": String(format: "%.1fs", meter.elapsedMs / 1000),
-    ])
+    sessionText("macDeskMeter", ["time": String(format: "%.1fs", meter.elapsedMs / 1000)])
   }
 
   private static func compactToolPreview(_ raw: String) -> String {

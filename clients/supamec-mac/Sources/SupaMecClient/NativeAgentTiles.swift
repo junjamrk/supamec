@@ -84,7 +84,7 @@ struct NativeAgentTiles: View {
         Button(sessionText("tree_retry")) { install(program) }
           .buttonStyle(.bordered).accessibilityIdentifier("agent.retry." + program.id)
         Button(sessionText("agent_network")) { showingNetwork.toggle() }
-          .buttonStyle(.link).accessibilityIdentifier("agent.network")
+          .buttonStyle(.plain).foregroundStyle(Theme.agent).accessibilityIdentifier("agent.network")
       }
       if showingNetwork { NativeNetworkFields(scope: scope) }
     }
@@ -110,7 +110,7 @@ struct NativeAgentTiles: View {
   private var more: some View {
     VStack(alignment: .leading, spacing: 8) {
       Button(sessionText(showingMore ? "agent_less" : "agent_more")) { showingMore.toggle() }
-        .buttonStyle(.link).font(Theme.font(12)).accessibilityIdentifier("agent.more")
+        .buttonStyle(.plain).foregroundStyle(Theme.agent).font(Theme.font(12)).accessibilityIdentifier("agent.more")
       if showingMore || agents.found.isEmpty {
         ForEach(agents.others, id: \.id) { program in
           HStack(spacing: 10) {

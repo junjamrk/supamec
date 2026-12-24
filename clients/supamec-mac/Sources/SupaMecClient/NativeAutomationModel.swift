@@ -74,12 +74,12 @@ struct NativeAutomationSummary {
   }
 
   var builtin: String? { row.plan?.origin == .builtin ? row.match?["builtin"]?.stringValue : nil }
-  var title: String { nativeAutomationCopy(row.title, builtin: builtin) }
+  var title: String { sessionCatalogLabel(nativeAutomationCopy(row.title, builtin: builtin)) }
   var instructions: String { nativeAutomationCopy(row.plan?.instructions ?? "", builtin: builtin, body: true) }
 
   var by: String {
     guard let spec = row.agentSpecId else { return sessionText("setup_unbound") }
-    return sessions.first { $0.specId == spec }?.title ?? spec
+    return sessions.first { $0.specId == spec }.map { sessionCatalogLabel($0.title) } ?? spec
   }
 
   var state: String {
@@ -87,8 +87,8 @@ struct NativeAutomationSummary {
     return sessionText("auto_state_" + row.state.rawValue)
   }
 
-  /// The schedule as the owner reads it (web automation-ui.js trigger): clock times, daily or weekday clocks, an hourly
-  /// cadence, else the expression itself.
+  /// The schedule as the owner reads it (web automation-ui.js trigger): clock times, daily or weekday clocks, a cadence
+  /// in hours or minutes, else the expression itself.
   static func trigger(_ expr: String) -> String {
     if expr.contains(":") {
       return sessionText("auto_daily") + " " + expr.split(separator: ",")
@@ -101,6 +101,10 @@ struct NativeAutomationSummary {
        parts[4] == "*" || parts[4] == "1-5", let hours = Int(parts[1].dropFirst(2)), (0...99).contains(hours),
        parts[1].count <= 4 {
       return sessionText(parts[4] == "*" ? "auto_every_hours" : "auto_weekdays_every", ["n": String(hours)])
+    }
+    if parts.count == 5, parts[0].hasPrefix("*/"), parts[1...].allSatisfy({ $0 == "*" }),
+       let minutes = Int(parts[0].dropFirst(2)), (1...59).contains(minutes) {
+      return sessionText("auto_every_minutes", ["n": String(minutes)])
     }
     return expr
   }

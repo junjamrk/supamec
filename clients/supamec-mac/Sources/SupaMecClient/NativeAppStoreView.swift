@@ -363,8 +363,8 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
       if item.processState == "disabled_repeated_crash" {
         return NativeMarketPill(text: sessionText("store_proc_crashed"), color: .orange)
       }
-      let label = item.installed ? sessionText("store_proc_idle") : (item.kind == "app" ? "v2" : item.kind)
-      return NativeMarketPill(text: label, color: item.installed ? .green : Theme.agent)
+      if item.installed { return NativeMarketPill(text: sessionText("store_proc_idle"), color: .green) }
+      return NativeMarketPill(text: sessionText(item.kind == "mcp_source" ? "settings_sources" : "scenario_apps"), color: Theme.agent)
     }()
 
     let metaParts = [item.author, "v\(item.version)", item.registryName].compactMap { $0 }.filter { !$0.isEmpty }

@@ -49,6 +49,12 @@ public struct NativeSessionDesk: View {
           sheet(target, droppedLink: droppedLink).id(target.id)
         }
         .task { await observe() }
+        .onReceive(navigation.agents.$programs.map(NativeAgentConnection.ready).removeDuplicates().dropFirst()) { _ in
+          Task {
+            await context.refresh()
+            await navigation.refreshPrograms(context.client)
+          }
+        }
         .task(id: ObjectIdentifier(context.client)) { await navigation.agents.follow(context.client) }
         .task(id: navigation.invalidation) {
           do { try await Task.sleep(for: .milliseconds(160)) } catch { return }

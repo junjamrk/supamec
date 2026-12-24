@@ -13,6 +13,8 @@ struct NativeAgentKeyForm: View {
   private struct Address: Hashable { let url: String, wire: String }
 
   private static let custom = "custom"
+  /// One click for the services most owners have a key for. The menu holds the rest.
+  private static let common = ["deepseek", "moonshot-kimi-cn", "zhipu-glm-cn", "aliyun-bailian", "anthropic", "openai"]
 
   let scope: NativeMarketScope
   @ObservedObject var agents: NativeAgentConnection
@@ -45,13 +47,16 @@ struct NativeAgentKeyForm: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
+      DeskFlowLayout(spacing: 7, lineSpacing: 7) {
+        ForEach(Self.common.compactMap { id in presets.first { $0.id == id } }, id: \.id) { quick($0) }
+      }
       HStack(spacing: 10) {
         Picker(sessionText("onboard_provider"), selection: $service) {
           Text(sessionText("agent_key_service")).tag("")
           ForEach(presets, id: \.id) { Text(verbatim: $0.name).tag($0.id) }
           Text(sessionText("connect_custom")).tag(Self.custom)
         }
-        .labelsHidden().frame(width: 210).accessibilityIdentifier("agent.key.service")
+        .labelsHidden().buttonStyle(.bordered).frame(width: 210).accessibilityIdentifier("agent.key.service")
         SecureField(sessionText("agent_key_paste"), text: $key)
           .textFieldStyle(.roundedBorder).onSubmit(connect)
           .accessibilityIdentifier("agent.key.secret")
@@ -65,7 +70,7 @@ struct NativeAgentKeyForm: View {
             Text(sessionText("agent_wire_responses")).tag("responses")
             Text(sessionText("agent_wire_anthropic")).tag("anthropic")
           }
-          .labelsHidden().frame(width: 170).accessibilityIdentifier("agent.key.format")
+          .labelsHidden().buttonStyle(.bordered).frame(width: 170).accessibilityIdentifier("agent.key.format")
         }
       }
       if let carrier { carrying(carrier) }
@@ -91,6 +96,19 @@ struct NativeAgentKeyForm: View {
     .task(id: typed ? Address(url: url, wire: wire) : nil) { await inspectAddress() }
     .onChange(of: service) { _ in picked = nil }
     .onDisappear { action.cancel() }
+  }
+
+  private func quick(_ preset: ConnectionCatalogResponse.Preset) -> some View {
+    let selected = service == preset.id
+    return Button { service = preset.id } label: {
+      Text(verbatim: preset.name).font(Theme.font(12, .semibold))
+        .foregroundStyle(selected ? Theme.agent : Theme.ink)
+        .padding(.horizontal, 11).frame(height: 28)
+        .background(selected ? Theme.purple : Theme.ink.opacity(0.06), in: Capsule()).contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .accessibilityIdentifier("agent.key.service." + preset.id)
   }
 
   private func carrying(_ carrier: Carrier) -> some View {
