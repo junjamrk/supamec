@@ -12,6 +12,7 @@ import { DispatchEvidence } from '../reading/evidence.ts'
 import { wakePages } from '../reading/twin.ts'
 import { changeWatch, listWatches, wakeReason } from '../reading/wake.ts'
 import { ReadingWork } from '../reading/work.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { Store } from '../storage/store.ts'
 
 const owner = 'owner'
@@ -34,9 +35,17 @@ describe('群消息唤醒', () => {
     assert.deepEqual(reasons(chatter), chatter.map(() => 'briefing'))
   })
 
-  it('真的说了期限仍然立刻送判', () => {
-    assert.deepEqual(reasons(['十分钟后截止', '还有 2 小时内完成', '半小时内截止', '今天中午前交件', '要在 10:48 之前提交']),
-      ['deadline', 'deadline', 'deadline', 'deadline', 'deadline'])
+  it('这个会话里有两小时内到期的事项时立刻送判，到期更晚的按窗口读', () => {
+    const now = Date.parse(at)
+    for (const [hours, reason] of [[1, 'deadline'], [5, 'open']] as const) {
+      const store = new Store(':memory:')
+      try {
+        new UnifiedMatterLedger(store.rawDb, { nowMs: () => now }).upsertMatter({ owner, title: '交件', primarySessionId: stream,
+          dueAtMs: now + hours * 3_600_000, nowMs: now })
+        assert.equal(wakeReason(store, { owner, stream, text: '我这边好了', at, now, timeZone: 'Asia/Shanghai', own: false,
+          direct: false, mentions: [], account: me, replyToOwner: false }), reason)
+      } finally { store.close() }
+    }
   })
 })
 
