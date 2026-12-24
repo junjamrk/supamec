@@ -86,6 +86,8 @@ struct NativeMarketSources: View {
   @State private var showMcpWizard = false
   @State private var sourceFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
   @State private var registeredSources: [RegisteredDeclarativeSource] = []
+  @State private var proposals: [ProposedSource] = []
+  @State private var approving: ProposedSource?
   /// Sources whose recent history the owner already agreed to.
   @State private var historyAnswered: Set<String> = []
   @State private var oauthSourceIDs: Set<String> = []
@@ -140,6 +142,10 @@ struct NativeMarketSources: View {
     VStack(alignment: .leading, spacing: 12) {
       if let policyError { NativeMarketFailure(message: policyError) }
       if let declarationsError { NativeMarketFailure(message: declarationsError) }
+      if !proposals.isEmpty {
+        NativeMarketHeading(title: "source_pending")
+        ForEach(proposals) { proposal in proposalRow(proposal) }
+      }
       if managing {
         let pending = items.filter { $0.phase != .connected && $0.phase != .available }
         if accounts.isEmpty && pending.isEmpty && extraRegistered.isEmpty {
@@ -175,6 +181,9 @@ struct NativeMarketSources: View {
         hasOAuth2: oauthSourceIDs.contains(selected.source.id),
         asksHistory: asksHistory(selected.source.id, selected.source.capabilities.history)
       ) { intent = nil }
+    }
+    .sheet(item: $approving, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { proposal in
+      NativeProposedSourceSheet(scope: scope, source: proposal) { approving = nil }
     }
     .sheet(item: $oauthConsentTarget) { target in
       NativeSourceOAuthConsentSheet(
@@ -245,7 +254,8 @@ struct NativeMarketSources: View {
         }
       }
       if case .array(let regs) = decls["registered"] {
-        for raw in regs {
+        proposals = regs.compactMap(ProposedSource.init)
+        for raw in regs where raw["proposed"] != .bool(true) {
           guard let id = raw["id"]?.stringValue else { continue }
           let hasOAuth = Self.declarationHasOAuth2(raw)
           if hasOAuth { oauthSet.insert(id) }
@@ -278,6 +288,14 @@ struct NativeMarketSources: View {
     guard case .array(let fields) = raw["configFields"] else { return false }
     return fields.contains { field in
       field["kind"]?.stringValue == "oauth2_pkce" && field["oauth2"] != nil && field["oauth2"] != .null
+    }
+  }
+
+  private func proposalRow(_ proposal: ProposedSource) -> some View {
+    NativeMarketRow(symbol: "link.badge.plus", title: proposal.name, badge: nil, detail: proposal.note, meta: proposal.lastFailure ?? "") {
+      Button(sessionText("source_setup")) { approving = proposal }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("settings.proposedSource." + proposal.id)
     }
   }
 

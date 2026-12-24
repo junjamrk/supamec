@@ -19,6 +19,7 @@ function sourceRow(raw) {
     id, platform = 'custom', name, connectorId = id, identity = 'owner', capabilities = {}, phase = 'available',
     account, reason, risk = { level: 'low', note: '' }, writeEnabled = false, missingDependency, triage,
     trusted, localOnly, origin, configFields, initialHistoryBudget, historyConsentStatus, oauthUrl, declaredPolicy = false, registryOnly = false,
+    proposed = false, lastFailure,
   } = raw ?? {}
   if (typeof id !== 'string' || !id || id.length > 96 ||
       typeof platform !== 'string' || typeof name !== 'string' || !name || typeof connectorId !== 'string' || !connectorId ||
@@ -43,6 +44,8 @@ function sourceRow(raw) {
     origin: origin ?? (isBuiltin ? 'builtin' : 'declarative'),
     declaredPolicy: Boolean(declaredPolicy),
     registryOnly: Boolean(registryOnly),
+    proposed: Boolean(proposed),
+    lastFailure: typeof lastFailure === 'string' ? lastFailure : undefined,
     configFields: Array.isArray(configFields) ? configFields : undefined,
     initialHistoryBudget: initialHistoryBudget && typeof initialHistoryBudget === 'object' ? initialHistoryBudget : undefined,
     historyConsentStatus: typeof historyConsentStatus === 'string' ? historyConsentStatus : undefined,
@@ -107,6 +110,8 @@ export async function readSources(apiGet) {
       origin: reg.origin ?? 'declarative',
       declaredPolicy: true,
       registryOnly: true,
+      proposed: reg.proposed,
+      lastFailure: reg.lastFailure,
       configFields: reg.configFields,
       initialHistoryBudget: reg.historyBudget ?? reg.initialHistoryBudget,
       historyConsentStatus: reg.historyConsentStatus,
@@ -288,7 +293,7 @@ function setupFields(esc, source, { step, fields, hint, artifact, oauthUrl }) {
     const label = field.label ?? name
     const secret = Boolean(field.secret ?? field.kind === 'secret')
     const placeholder = field.placeholder ?? ''
-    if (typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(name) || seen.has(name)) throw Error()
+    if (typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(name) || seen.has(name)) throw Error()
     seen.add(name)
     if (field.kind === 'oauth2_pkce') {
       const oauthMeta = field.oauth2 ?? field.oauth
@@ -345,7 +350,8 @@ function sourceDialog(ctx, source, op, openModal) {
   const disconnect = op === 'disconnect'
   // Asked once. History the owner already agreed to is not asked about again when a source reconnects.
   const budget = !disconnect && !['approved', 'completed'].includes(source.historyConsentStatus) && source.initialHistoryBudget
-  const acknowledge = !disconnect && source.level !== 'low'
+  // The agent suggested this one, so the owner sees what it will run or connect to whatever the agent called it.
+  const acknowledge = !disconnect && (source.level !== 'low' || source.proposed)
   const modal = openModal(`${t(disconnect ? 'settings_disconnect' : 'settings_install')} · ${esc(name)}`, '')
   modal.dataset.sxSourceDialog = id
   const form = modal.querySelector('form')
@@ -511,7 +517,12 @@ function sourceDialog(ctx, source, op, openModal) {
     try {
       const encId = encodeURIComponent(id)
       if (source.registryOnly) {
-        await answerHistory()
+        if (source.proposed && !disconnect) {
+          await ctx.apiPost(`/core/sources/${encId}/approve`, {
+            fields: Object.fromEntries(Object.entries(body).filter(([, value]) => value !== '')),
+            history: readHistory ? 'approved' : 'declined',
+          })
+        } else if (!disconnect) await answerHistory()
         await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
           enabled: !disconnect,
           ...(typeof savedTrusted === 'boolean' ? { trusted: savedTrusted } : {}),
@@ -555,7 +566,7 @@ function sourceDialog(ctx, source, op, openModal) {
     } catch (failure) {
       if (modal.open) {
         const reason = disconnect ? 'disconnect_failed' : rejection[failure?.status] ?? 'submit_failed'
-        error().textContent = t('source_' + reason)
+        error().textContent = failure?.status === 422 && source.proposed ? failure.message : t('source_' + reason)
         if (ack) ack.disabled = false
         inputs.forEach(input => { input.disabled = false })
         form.querySelector('input')?.focus()
@@ -593,7 +604,8 @@ function sourceDialog(ctx, source, op, openModal) {
       <strong>${source.risk}</strong><p>${esc(source.note)}</p>
       <label><input type="checkbox" required autocomplete="off" data-sx-source-ack> ${esc(t('source_ack'))}</label>
     </div>` : ''
-    show(`${declFields}${budgetHtml}${policyHtml}${ackHtml}`, 'settings_install')
+    const failedHtml = source.lastFailure ? `<div class="text-xs">${esc(source.lastFailure)}</div>` : ''
+    show(`${failedHtml}${declFields}${budgetHtml}${policyHtml}${ackHtml}`, 'settings_install')
   } else {
     show('', 'tree_retry')
     return submit()

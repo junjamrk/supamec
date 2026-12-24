@@ -63,7 +63,8 @@ export function recordMissedReply(receipt: Receipt, record: SessionRecord) {
   if (!saved.changes) return
   store.context.services.readingModels?.quality.feedback(source, record.id, original.id, true)
   store.context.services.inboxSourceRuntime?.decisionLog.append({
-    owner, kind: 'missed_reply', occurredAtMs: at, sessionId: record.id, handledByOwnerBeforeAgent: true, note: `message=${original.id}`,
+    auditId: `missed:${record.id}:${original.id}`,
+    owner, kind: 'missed_reply', occurredAtMs: at, sessionId: record.id, handledByOwnerBeforeAgent: true,
   })
 }
 

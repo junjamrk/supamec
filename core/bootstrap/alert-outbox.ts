@@ -38,6 +38,7 @@ export async function drainAlerts(host: AlertHost, nowMs: number): Promise<void>
     if (outcome.state === 'held') return { ok: false, hold: outcome.reason }
     if (outcome.state === 'dropped' && outcome.reason !== 'owner_handled') return { ok: true, dropped: true }
     runtime.decisionLog.append({
+      ...(outcome.state === 'dropped' && candidate.type === 'waiting' ? { auditId: `missed:${candidate.room}:${candidate.message}` } : {}),
       owner: host.ownerForKnowledge,
       kind: outcome.state === 'shown' ? 'interrupt' : 'missed_reply',
       ...(outcome.state === 'shown' ? {} : { handledByOwnerBeforeAgent: true }),
