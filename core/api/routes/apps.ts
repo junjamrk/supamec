@@ -9,6 +9,7 @@ import type {
 import type { AppCodingAgentRunner } from '../../extensions/app-builder.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../../extensions/app-host-adapters.ts'
 import { appAction } from '../../extensions/app-market.ts'
+import { AppSourceDenied, readApprovedSource } from '../../extensions/app-source-read.ts'
 import { eventProtocol, eventReceipt } from '../../extensions/app-events.ts'
 import { AppAgentQuotaError } from '../../extensions/app-agent-bridge.ts'
 import {
@@ -130,6 +131,11 @@ const agentInvokeBodySchema = z.object({
   mode: z.enum(['ask', 'decide']).default('ask'),
   prompt: z.string().trim().min(1).max(16_000).optional(),
   rubricSpec: z.record(z.unknown()).optional(),
+}).strict()
+
+const sourceReadQuerySchema = z.object({
+  sourceId: z.string().trim().min(1).max(120),
+  limit: z.coerce.number().int().positive().optional(),
 }).strict()
 
 const permissionRequestBodySchema = z.object({
@@ -353,6 +359,20 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
   if (req.method === 'GET' && path.length === 6 && sub === 'data') {
     const topic = url.searchParams.get('topic') ?? url.searchParams.get('channel') ?? undefined
     respond(res, 200, { appId, topic: topic ?? '*', data: runtime.processHost.getLatestData(appId, topic) })
+    return true
+  }
+
+  if (req.method === 'GET' && path.length === 7 && sub === 'sources' && path[6] === 'read') {
+    const query = sourceReadQuerySchema.safeParse(Object.fromEntries(url.searchParams))
+    if (!query.success) throw new ApiError(400, query.error.issues[0]?.message ?? 'Invalid source read')
+    const install = runtime.getApp(appId)
+    if (!install) throw new ApiError(404, `Application '${appId}' not found`)
+    try {
+      respond(res, 200, await readApprovedSource(install, buildHostReadSourceBridge(ctx.deps), query.data))
+    } catch (err) {
+      if (err instanceof AppSourceDenied) throw new ApiError(403, err.message)
+      throw new ApiError(503, err instanceof Error ? err.message : String(err))
+    }
     return true
   }
 

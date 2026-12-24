@@ -166,7 +166,7 @@ export interface AppGuestSdk {
 interface PendingCall {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
-  timer: ReturnType<typeof setTimeout>
+  timer?: ReturnType<typeof setTimeout>
 }
 
 interface RpcMessage {
@@ -179,6 +179,9 @@ interface RpcMessage {
 }
 
 const PROTOCOL_VERSION = '2026-01-26'
+
+/** These wait for the owner's decision or a model. Timing out would tell the page an order failed that may still go through. */
+const UNTIMED = ['app/actions.invoke', 'app/permissions.request', 'app/agent.ask', 'app/agent.decide']
 
 export function createAppSdk(options: {
   readonly appName?: string
@@ -235,7 +238,7 @@ export function createAppSdk(options: {
   function request<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     const id = seq++
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = UNTIMED.includes(method) ? undefined : setTimeout(() => {
         pending.delete(id)
         reject(new Error(`AppBridge RPC timed out: ${method}`))
       }, timeoutMs)

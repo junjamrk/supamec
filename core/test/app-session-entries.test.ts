@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync, cpSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { exportAppBundle } from '../extensions/app-distribution.ts'
-import { defaultInstall, until } from './default-install.ts'
+import { defaultInstall, installApp, until } from './default-install.ts'
 
 const stockDesk = resolve(import.meta.dirname, '../../apps/stock-desk')
 
@@ -76,25 +73,8 @@ test('an installed app is one entry in the owner list until it is uninstalled, a
 })
 
 test('an app that keeps crashing stays in the owner list as stopped, and enabling it clears that', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'crashing-app-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  for (const part of ['ui', 'worker']) mkdirSync(join(dir, part))
-  writeFileSync(join(dir, 'app.json'), JSON.stringify({
-    protocol: 'supamec.app.v2', id: 'crasher', name: 'Crasher', version: '1.0.0', author: 'Test', description: 'Exits at once.',
-    provenance: 'owner_authored', zeroNpmInstall: true, tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html', default: true }],
-    workerEntryPath: 'worker/index.mjs', sources: [], actions: [],
-  }))
-  writeFileSync(join(dir, 'ui', 'index.html'), '<!doctype html><html><head></head><body>Crasher</body></html>')
-  writeFileSync(join(dir, 'worker', 'index.mjs'), 'process.exit(1)\n')
-  const { privateKey } = generateKeyPairSync('ed25519')
-  const outputPath = join(dir, '..', 'crasher-' + process.pid + '.supamecpkg')
-  t.after(() => rmSync(outputPath, { force: true }))
-  exportAppBundle({ appDir: dir, privateKeyPemOrPath: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), outputPath })
-  const bundleBase64 = readFileSync(outputPath).toString('base64')
-
   const core = await defaultInstall(t)
-  const { snapshotSha256 } = (await core.post('/api/apps/registry/inspect', { bundleBase64 })).body
-  assert.equal((await core.post('/api/apps/registry/install', { bundleBase64, approvedDigest: snapshotSha256 })).status, 201)
+  await installApp(t, core, 'crasher', { workerEntryPath: 'worker/index.mjs' }, { 'worker/index.mjs': 'process.exit(1)\n' })
   const row = async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.packId === 'crasher')
   assert.equal((await row()).stopped, undefined)
   await core.post('/api/apps/v2/crasher/lifecycle', { action: 'wake' })

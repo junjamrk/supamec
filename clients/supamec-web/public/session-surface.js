@@ -525,7 +525,7 @@ export function mountSessionSurface(root, session, ctx) {
     if (toolName === 'data.subscribe') {
       ensureDataSubscription(appId, rawTopic)
       const dataUrl = specificTopic ? `${v2Base}/data?topic=${encodeURIComponent(specificTopic)}` : `${v2Base}/data`
-      const latestRes = await apiGet(dataUrl).catch(() => null)
+      const latestRes = await apiGet(dataUrl)
       const val = latestRes && 'data' in latestRes ? latestRes.data : (latestRes?.payload ?? null)
       return { subscribed: true, appId, topic: rawTopic, channel: rawTopic, data: val, latest: val }
     }
@@ -621,19 +621,8 @@ export function mountSessionSurface(root, session, ctx) {
       return { granted: true, effectivePermissions: eff, approvedPermissions: eff, reloaded: Boolean(dec?.reloaded) }
     }
     if (toolName === 'sources.read') {
-      const sourceId = String(args.sourceId ?? '').trim()
-      if (!sourceId) throw new Error('Missing sourceId')
-      const perms = await apiGet(`${v2Base}/permissions`)
-      const allowed = perms?.approved?.sourceIdsReadOnly ?? []
-      if (!Array.isArray(allowed) || !allowed.includes(sourceId)) {
-        throw new Error(`Source '${sourceId}' is not approved in sourceIdsReadOnly`)
-      }
-      const limit = Math.max(1, Math.min(200, Number(args.limit) || 50))
-      const matching = (ui.data?.episodes ?? [])
-        .filter(ep => ep.systemOfRecord === sourceId || ep.source === sourceId)
-        .slice(0, limit)
-        .map(ep => ({ id: ep.id, title: ep.title, status: ep.status, summary: ep.summary }))
-      return { items: matching }
+      const query = new URLSearchParams({ sourceId: String(args.sourceId ?? ''), ...(args.limit === undefined ? {} : { limit: String(args.limit) }) })
+      return apiGet(`${v2Base}/sources/read?${query}`)
     }
     throw new Error('Unsupported RPC method')
   }
@@ -655,6 +644,7 @@ export function mountSessionSurface(root, session, ctx) {
       ...(structuredAmount ? { structuredAmount } : {}),
     }
     const v2Res = await apiPost(`/core/apps/v2/${encApp}/actions/invoke`, v2Body)
+    if (!v2Res?.outcome) throw new Error(t('package_action_failed'))
     const v2RedLines = Array.isArray(v2Res?.redLines) ? v2Res.redLines
       : (Array.isArray(v2Res?.result?.redLines) ? v2Res.result.redLines : [])
     if (v2Res?.outcome === 'pending_owner_approval' && v2Res.actionLogId) {
@@ -703,8 +693,8 @@ export function mountSessionSurface(root, session, ctx) {
     return {
       actionLogId: v2Res?.actionLogId,
       id: v2Res?.actionLogId ?? v2Res?.outboundIntentId ?? requestId,
-      outcome: v2Res?.outcome ?? 'approved',
-      status: v2Res?.outcome ?? 'approved',
+      outcome: v2Res.outcome,
+      status: v2Res.outcome,
       data: v2Res?.data,
       simulatedPaperExecution: Boolean(v2Res?.simulatedPaperExecution),
       ...(v2Res?.reason ? { reason: v2Res.reason } : {}),

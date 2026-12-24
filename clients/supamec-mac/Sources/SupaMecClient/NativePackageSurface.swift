@@ -443,7 +443,7 @@ public struct NativePackageSurface: View {
         method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", "invoke"], body: JSONValue.object(v2Invoke)
       ), serverMessages: true)
 
-      let outcome = v2Res["outcome"]?.stringValue ?? "denied"
+      guard let outcome = v2Res["outcome"]?.stringValue else { throw CoreError.badResponse }
       if outcome == "pending_owner_approval", let logId = v2Res["actionLogId"]?.stringValue {
         let redLines: [String] = {
           if case .array(let arr) = v2Res["redLines"] ?? v2Res["result"]?["redLines"] { return arr.compactMap(\.stringValue) }

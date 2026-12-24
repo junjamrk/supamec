@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { exportAppBundle } from '../extensions/app-distribution.ts'
 
+type InstalledCore = Awaited<ReturnType<typeof defaultInstall>>
 type Reply = { status: number; body: any }
 
 /**
@@ -42,7 +45,7 @@ export async function defaultInstall(t: TestContext, prepare: (state: string) =>
     return { status: res.status, body: await res.json() }
   }
   return {
-    state,
+    state, url,
     get: (path: string) => call('GET', path),
     post: (path: string, body: unknown) => call('POST', path, body),
     patch: (path: string, body: unknown) => call('PATCH', path, body),
@@ -57,4 +60,29 @@ export async function until<T>(read: () => T | Promise<T>, what: string, ms = 20
     if (Date.now() > end) throw new Error('Timed out waiting for ' + what)
     await sleep(100)
   }
+}
+
+/** Signs a one-page app and installs it over the same routes the market uses. */
+export async function installApp(t: TestContext, core: InstalledCore, id: string, manifest: object, files: Record<string, string> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'signed-app-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const content: Record<string, string> = {
+    'app.json': JSON.stringify({
+      protocol: 'supamec.app.v2', id, name: id, version: '1.0.0', author: 'Test', description: 'Test app.',
+      provenance: 'owner_authored', zeroNpmInstall: true, sources: [], actions: [],
+      tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html', default: true }], ...manifest,
+    }),
+    'ui/index.html': `<!doctype html><html><head></head><body>${id}</body></html>`, ...files,
+  }
+  for (const [path, text] of Object.entries(content)) {
+    mkdirSync(dirname(join(dir, 'app', path)), { recursive: true })
+    writeFileSync(join(dir, 'app', path), text)
+  }
+  const outputPath = join(dir, id + '.supamecpkg')
+  const key = generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+  exportAppBundle({ appDir: join(dir, 'app'), privateKeyPemOrPath: key, outputPath })
+  const bundleBase64 = readFileSync(outputPath).toString('base64')
+  const { snapshotSha256 } = (await core.post('/api/apps/registry/inspect', { bundleBase64 })).body
+  const receipt = await core.post('/api/apps/registry/install', { bundleBase64, approvedDigest: snapshotSha256 })
+  assert.equal(receipt.status, 201, JSON.stringify(receipt.body))
 }
