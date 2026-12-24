@@ -3308,6 +3308,12 @@ export type ListBrainPagesResponse = {
     sent: number
     lastAt: number
   }[]
+  known: {
+    slug: string
+    title: string
+    facts: string
+    updatedAt: number
+  }[]
 }
 
 export type ListCluesResponse = {

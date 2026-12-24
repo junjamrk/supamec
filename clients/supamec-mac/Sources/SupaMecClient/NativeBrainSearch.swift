@@ -10,7 +10,7 @@ struct NativeBrainComposer: View {
   @FocusState private var focused: Bool
 
   var body: some View {
-    let person = model.data.pages?.people.first?.title
+    let person = model.data.pages?.people.first?.title ?? model.data.pages?.known.first?.title
     VStack(alignment: .leading, spacing: 9) {
       DeskFlowLayout {
         chip(sessionText("brain_remember_chip"), id: "remember") { fill(sessionText("brain_remember_chip"), sample: true) }

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { bootAcpDaemon, script, type StubStep } from './acp-daemon-fixture.ts'
 
@@ -73,5 +75,33 @@ describe('forgetting something', () => {
     for (const text of found) assert.doesNotMatch(text.replaceAll('"query":"周四下午不排上线"', ''), /周四下午不排上线/u)
     assert.match(found[0]!, /周报每周一早上发/u)
     assert.match(found[2]!, /周启明/u)
+  })
+})
+
+describe('what the owner tells the chief about a person', () => {
+  it('is on that person\'s page when the answer arrives, in the owner\'s language, and lapses after its last day', async (t) => {
+    const core = await bootAcpDaemon(t)
+    const said = '王敏下周一到周三出差，去深圳'
+    const until = new Date(Date.now() + 5 * 86_400_000).toLocaleDateString('sv')
+    const told = { action: 'write', section: 'fact', key: '出差', value: `去深圳出差，到 ${until} 为止`, about: '王敏', until, tellable: true }
+    // Kept out of the question, which would otherwise contain the translated words as well.
+    const translated = join(core.root, 'translated.json')
+    writeFileSync(translated, JSON.stringify({ ...told, quote: 'Wang Min travels next week' }))
+    const { results } = await turn(core, `记一下：${said}。`,
+      { op: 'call', name: 'manage_memory', argsFile: translated }, call('manage_memory', { ...told, quote: said }))
+    assert.match(JSON.stringify(results[0]), /not_said_now/u, 'a translated quote is refused with the reason, so the agent can correct it')
+    assert.match(JSON.stringify(results[1]), /person_fact/u)
+
+    const { known } = await send(core, 'GET', '/api/brain/pages')
+    assert.equal(known.length, 1)
+    assert.equal(known[0].title, '王敏')
+    assert.match(known[0].facts, /去深圳出差/u)
+    const { page } = await send(core, 'GET', `/api/memory/pages/work/${known[0].slug.split('/').map(encodeURIComponent).join('/')}`)
+    assert.match(page.compiledTruth, /去深圳出差/u)
+    const found = await send(core, 'GET', `/api/memory/search?q=${encodeURIComponent('王敏')}`)
+    assert.match(JSON.stringify([found.claims, found.sections]), /去深圳出差/u)
+    assert.match((await turn(core, '王敏最近在哪？')).given, /去深圳出差/u)
+    const [claim] = core.daemon.memoryRouter()!.claims.queryClaims({ owner: 'finish-owner', subjectId: known[0].slug, status: 'active' })
+    assert.ok(claim?.tValidTo && Date.parse(claim.tValidTo) > Date.parse(until))
   })
 })

@@ -176,7 +176,7 @@ private struct NativeBrainWorkspace: View {
         if data.failed.contains(.knowledge) {
           failed("brain_knowledge")
         } else if let pages = data.pages {
-          let n = pages.items.count + pages.people.count
+          let n = pages.items.count + pages.people.count + pages.known.count
           count(n == 1 ? "brain_one_page" : "brain_page_count", n)
         }
         if data.failed.contains(.skills) {

@@ -152,6 +152,10 @@ function subjectOf(store: Store, owner: string, statement: Statement, answer: z.
 function knownFacts(store: Store, owner: string, statements: readonly Statement[]): Array<{ claim: KbClaimRecord, name: string }> {
   const names = new Map([[owner, 'the owner']])
   for (const { speaker } of statements) if (speaker) names.set(speaker.subject, speaker.name)
+  // The chief may have filed part of what it was told while it was told.
+  for (const id of store.claims.subjectsFrom(owner, statements.map(statement => statement.sourceRef))) {
+    if (!names.has(id)) names.set(id, id.replace(/^people\//u, ''))
+  }
   return store.claims.queryClaims({ owner, brain: 'work', subjectIds: [...names.keys()], status: 'active', maxSensitivity: 'normal', limit: 200 })
     .filter(claim => claim.predicate === PERSON_FACT || claim.predicate === PERSON_NOTE)
     .map(claim => ({ claim, name: names.get(claim.subjectId)! }))

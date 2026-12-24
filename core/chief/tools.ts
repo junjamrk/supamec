@@ -101,6 +101,7 @@ export interface MemoryRouterRetrieveLike {
 
 export interface MemoryRouterPort {
   readonly directory?: Pick<import('../knowledge/memory/directory.ts').MemoryDirectory, 'ready' | 'navigate' | 'outline' | 'signposts' | 'grep' | 'readPage' | 'listPages'>
+  readonly pages?: Pick<import('../knowledge/memory/page-publisher.ts').PagePublisher, 'publish'>
   writeNote?(input: import('../knowledge/assistant-notes.ts').AssistantNoteInput): import('../knowledge/scoped-documents.ts').DocumentRef
   retrieve?(input: {
     focus?: BrainFocus

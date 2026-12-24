@@ -352,7 +352,8 @@ struct NativePersonPageSheet: View {
       let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { continue }
       if trimmed.hasPrefix("people/") {
-        let tail = normalizeSlugSegment(String(trimmed.dropFirst("people/".count)))
+        // Core named this page. A name in Chinese is part of the address, so it is used as it is.
+        let tail = String(trimmed.dropFirst("people/".count))
         if !tail.isEmpty { return tail }
       } else if trimmed.hasPrefix("person:") {
         let tail = normalizeSlugSegment(String(trimmed.dropFirst("person:".count)))

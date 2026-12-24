@@ -27647,11 +27647,39 @@
               ],
               "additionalProperties": false
             }
+          },
+          "known": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "slug": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "facts": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "slug",
+                "title",
+                "facts",
+                "updatedAt"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
           "items",
-          "people"
+          "people",
+          "known"
         ],
         "additionalProperties": false
       },

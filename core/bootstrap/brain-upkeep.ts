@@ -1,6 +1,7 @@
 import { syncShareableAboutYouToWorkBrain } from '../knowledge/about-you.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { learnFacts, type LearnFactsResult } from '../knowledge/learned-facts.ts'
+import { adoptNamedPeople } from '../knowledge/told-facts.ts'
 import type { Store } from '../storage/store.ts'
 import type { PersonalWorkerOptions } from './types.ts'
 
@@ -18,6 +19,7 @@ export async function keepPagesCurrent(input: {
 }): Promise<LearnFactsResult> {
   const { store, dualBrain, owner, nowMs } = input
   await store.context.services.twinDirectory?.refresh()
+  if (input.stillAllowed()) for (const slug of adoptNamedPeople(store, owner)) await dualBrain.deletePage('work', slug, `kb(work): ${slug} is known to the directory`)
   const result = await learnFacts(input)
   if (input.stillAllowed()) await syncShareableAboutYouToWorkBrain({ owner, store, claims: store.claims, dualBrain, nowMs })
   return result

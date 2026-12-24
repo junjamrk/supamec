@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { freshnessOf } from '../../capabilities.ts'
 import { buildFunnelView } from '../../derive/funnel.ts'
 import type { Ref } from '../../domain.ts'
+import { rememberTold } from '../../knowledge/told-facts.ts'
 import { NoteRefusedError } from '../../knowledge/assistant-notes.ts'
 import { inspectClueFramesAndReadiness } from '../../knowledge/fixed-context-data.ts'
 import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
@@ -315,10 +316,10 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
 
   const manageMemory: McpShapeTool<z.infer<typeof manageMemorySchema>> = {
     name: 'manage_memory',
-    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。',
+    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。例外：主人在本轮告诉你某个人（或他自己）的事时，填 about、quote、key（简短话题，如「出差」）和 value（用主人的语言写事实，相对日期换成具体日期），它会记到那个人的页面，之后给那个人拟稿时用得上。',
     inputSchema: manageMemorySchema,
     readOnly: false,
-    execute(input, ctx) {
+    async execute(input, ctx) {
       if (ctx.store.knowledgeJournal.isMemoryPaused(ctx.owner).paused) {
         return { ok: false, blocked: true, reason: 'memory_paused', items: [] }
       }
@@ -368,6 +369,15 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
       }
       const project = input.project ?? 'global'
       if (ctx.origin !== 'owner_local') {
+        if (input.about && input.quote) {
+          const told = rememberTold(ctx.store, {
+            owner: ctx.owner, sessionId: ctx.sessionId, about: input.about, topic: key, fact: value, quote: input.quote,
+            tellable: input.tellable === true, until: input.until, at,
+          })
+          if (!told.ok) return told
+          await ctx.memoryRouter?.pages?.publish(ctx.owner)
+          return { mode: 'person_fact', ...told }
+        }
         // Not the owner: the write is the session's assistant's own note, read only by its later runs.
         const specId = access.focus?.specId
         if (!specId || !ctx.memoryRouter?.writeNote || section === 'user' || section === 'soul') return { ok: false, blocked: true }

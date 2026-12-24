@@ -252,10 +252,12 @@ public struct ImportDocumentResponse: Codable, Hashable, Sendable {
 public struct ListBrainPagesResponse: Codable, Hashable, Sendable {
   public var items: [Item]
   public var people: [PeopleItem]
+  public var known: [KnownItem]
 
-  public init(items: [Item], people: [PeopleItem]) {
+  public init(items: [Item], people: [PeopleItem], known: [KnownItem]) {
     self.items = items
     self.people = people
+    self.known = known
   }
 }
 
@@ -289,6 +291,22 @@ extension ListBrainPagesResponse {
       self.received = received
       self.sent = sent
       self.lastAt = lastAt
+    }
+  }
+}
+
+extension ListBrainPagesResponse {
+  public struct KnownItem: Codable, Hashable, Sendable {
+    public var slug: String
+    public var title: String
+    public var facts: String
+    public var updatedAt: Int
+
+    public init(slug: String, title: String, facts: String, updatedAt: Int) {
+      self.slug = slug
+      self.title = title
+      self.facts = facts
+      self.updatedAt = updatedAt
     }
   }
 }

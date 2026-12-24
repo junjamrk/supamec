@@ -6,6 +6,7 @@ import type { ChatLine } from '../derive/chat-intake.ts'
 import type { Ref } from '../domain.ts'
 import { buildChiefFixedTurnContextEnvelope } from '../knowledge/fixed-context-data.ts'
 import { indexDocument } from '../knowledge/scoped-documents.ts'
+import { rememberTold } from '../knowledge/told-facts.ts'
 import { createPeopleDirectory } from '../bootstrap/people.ts'
 import { emptyPeopleDirectory, type PeopleHost } from '../pack-ports.ts'
 import { grounded } from '../reading/window.ts'
@@ -138,6 +139,32 @@ describe('facts learned from conversations', () => {
     assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1)
     await brain.runNightly()
     assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1, 'nothing is read twice')
+  })
+})
+
+describe('what the owner told the Chief about someone they have not heard from yet', () => {
+  it('is in the first draft to that person, and moves to their page once the directory knows them', async (t) => {
+    const brain = await bootBrain(t, learner(() => undefined))
+    brain.connectReader()
+    const { store, owner } = brain
+    store.harness.upsertDurableRequest({
+      owner, scope: 'chief_ask', requestId: 'now', status: 'in_flight', sessionId: 'chief-1', mainQuestion: 'Note: Peer is allergic to nuts.', nowMs: brain.clock.now().getTime(),
+    })
+    const told = rememberTold(store, {
+      owner, sessionId: 'chief-1', about: 'Peer', topic: 'food', fact: 'Allergic to nuts', quote: 'Peer is allergic to nuts', tellable: true, at: brain.clock.now().getTime(),
+    })
+    assert.equal(told.ok, true)
+    await brain.connectConversation()
+    brain.conversation.say('peer', 'Where shall we have lunch?')
+    const draft = () => brain.calls.findLast(c => c.purpose === 'reply_draft')?.evidence
+    await brain.eventually(() => Boolean(draft()), 'the draft')
+    assert.match(draft()!, /Allergic to nuts/u)
+
+    await brain.runNightly()
+    const slug = store.context.services.twinDirectory!.pageSlug(owner, { accountId: brain.conversation.me, participantRef: brain.conversation.peer })!
+    assert.notEqual(slug, 'people/peer')
+    assert.match(brain.daemon.dualBrain()!.readPage('work', slug, 'owner')!.compiledTruth, /Allergic to nuts/u)
+    assert.equal(brain.daemon.dualBrain()!.readPage('work', 'people/peer', 'owner'), null)
   })
 })
 

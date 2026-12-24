@@ -38,7 +38,8 @@ struct NativeBrainKnowledge: View {
     if let deleteError {
       NativeBrainMessage(text: deleteError)
     }
-    NativeBrainSection(title: sessionText("brain_people"), note: sessionText("brain_people_note"), empty: pages.people.isEmpty)
+    NativeBrainSection(title: sessionText("brain_people"), note: sessionText("brain_people_note"),
+                       empty: pages.people.isEmpty && pages.known.isEmpty)
     ForEach(pages.people, id: \.sessionId) { person in
       let session = rows[person.sessionId]
       NativeBrainCard {
@@ -52,6 +53,14 @@ struct NativeBrainKnowledge: View {
             .buttonStyle(.link)
             open(person.sessionId, exists: session != nil)
           }
+        }
+      }
+    }
+    ForEach(pages.known, id: \.slug) { person in
+      NativeBrainCard {
+        NativeBrainItem(title: person.title, desc: person.facts, meta: nativeBrainDay(person.updatedAt)) {
+          Button(sessionText("brain_person_page_btn")) { selectedPerson = (person.title, "", person.slug) }
+            .buttonStyle(.link)
         }
       }
     }

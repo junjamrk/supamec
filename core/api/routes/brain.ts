@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { UnavailableReason } from '../../reading/models.ts'
 import { refSchema } from '../../domain.ts'
 import { sessionIdSchema, type SessionRecord } from '../../sessions/model.ts'
+import { factLines } from '../../knowledge/about-you.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { decodeSource } from '../../knowledge/document-source.ts'
 import { answerFromDocuments } from '../../knowledge/document-answer.ts'
@@ -184,7 +185,7 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
   }
   if (req.method === 'GET' && path.length === 4 && path[3] === 'pages') {
     if (router.isPaused(owner)) {
-      reply(res, listBrainPages, { people: [], items: [] })
+      reply(res, listBrainPages, { people: [], known: [], items: [] })
       return true
     }
     const directory = await sessionDirectory(deps, owner)
@@ -194,6 +195,16 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
       const counts = entry && router.people.summaryForSession?.(owner, entry.seed)
       return counts ? [{ sessionId: id, title, source: source?.label, ...counts }] : []
     }).sort((a, b) => b.lastAt - a.lastAt)
+    const covered = new Set(sessions.flatMap(({ id, kind }) => {
+      const key = kind === 'person' ? directory.get(id)?.seed.key[3] : undefined
+      return key ? router.people.scanQuery(owner, key).map(person => person.pageSlug) : []
+    }))
+    const reader = { caller: 'owner', maxSensitivity: 'normal' } as const
+    const known = router.directory.listPages('work', reader).filter(slug => slug.startsWith('people/') && !covered.has(slug)).flatMap(slug => {
+      const page = router.directory.readPage('work', slug, reader)
+      const facts = page ? factLines(page.compiledTruth) : ''
+      return page && facts && !/-evidence-\d+$/u.test(slug) ? [{ slug, title: page.title, facts, updatedAt: page.updatedAt }] : []
+    }).sort((a, b) => b.updatedAt - a.updatedAt)
     const brainSession = sessions.find(s => s.kind === 'brain')
     const brainSessionId = brainSession?.id ?? 'core:brain:global'
     const brainSessionTitle = brainSession?.title ?? 'Brain'
@@ -209,7 +220,7 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
           sessionId: s.id, sessionTitle: s.title, page,
         })))
     const items = [...globalItems, ...sessionItems]
-    reply(res, listBrainPages, { people, items: items.sort((a, b) => b.page.updatedAt - a.page.updatedAt) })
+    reply(res, listBrainPages, { people, known, items: items.sort((a, b) => b.page.updatedAt - a.page.updatedAt) })
     return true
   }
   if (req.method !== 'POST' || path.length !== 4) throw new ApiError(404, 'Unknown knowledge route')

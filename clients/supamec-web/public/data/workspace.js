@@ -70,13 +70,15 @@ function skillRow(skill, assistants, sessions, programOf) {
   }
 }
 
-function brainView(memory, setups, pages, people, learning, preferences, sessions, chiefSpecId) {
+function brainView(memory, setups, pages, people, known, learning, preferences, sessions, chiefSpecId) {
   const timeline = learning.items ?? []
-  const contacts = people.map(row => ({
-    sessionId: row.sessionId, title: row.title, scope: row.source,
-    desc: t('person_activity', row),
-    meta: new Date(row.lastAt).toLocaleDateString(isEn() ? 'en-US' : 'zh-CN'),
-  }))
+  const day = at => new Date(at).toLocaleDateString(isEn() ? 'en-US' : 'zh-CN')
+  const contacts = [
+    ...people.map(row => ({
+      sessionId: row.sessionId, title: row.title, scope: row.source, desc: t('person_activity', row), meta: day(row.lastAt),
+    })),
+    ...known.map(row => ({ slug: row.slug, title: row.title, desc: row.facts, meta: day(row.updatedAt) })),
+  ]
   const brainId = sessions.find(row => row.kind === 'brain')?.id
   const repos = new Set(sessions.filter(row => row.kind === 'worktree').map(row => row.id))
   const documents = pages.map(({ sessionId, sessionTitle, page }) => sessionId === brainId
@@ -162,7 +164,7 @@ export async function buildWorkspace({ core, connection, runtime, me, desk, spec
   const inherited = policy.sessionDefaults ?? {}
   settings.settings.defaultLevel = levels.indexOf(inherited.level ?? 'ask')
   settings.settings.inherited = { person: levels.indexOf(inherited.person ?? 'ask'), group: levels.indexOf(inherited.group ?? 'ask') }
-  const brain = brainView(me.memorySentences, setups, raw.pages, raw.people ?? [], learning, preferences, sessions, chief?.specId)
+  const brain = brainView(me.memorySentences, setups, raw.pages, raw.people ?? [], raw.known ?? [], learning, preferences, sessions, chief?.specId)
   if (Object.keys(failed).length) brain.failed = failed
   return {
     ...settings, sessions, setups,

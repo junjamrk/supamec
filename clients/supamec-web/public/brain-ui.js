@@ -372,7 +372,9 @@ export function normalizePersonSlugTail(rawInput) {
 export function buildPersonPageUrl(row) {
   const titleStr = Array.isArray(row?.title) ? row.title[0] : String(row?.title ?? '')
   const canonical = row?.slug ?? row?.pageSlug ?? (typeof row?.subjectId === 'string' ? row.subjectId : '')
-  const slugTail = normalizePersonSlugTail(canonical || titleStr) || 'unknown'
+  // Core named a page it listed. A name in Chinese is part of the address, so it is used as it is.
+  const slugTail = row?.slug?.startsWith('people/') ? row.slug.slice('people/'.length)
+    : normalizePersonSlugTail(canonical || titleStr) || 'unknown'
   return '/core/memory/pages/work/people/' + encodeURIComponent(slugTail)
 }
 

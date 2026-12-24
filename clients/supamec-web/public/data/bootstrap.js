@@ -116,6 +116,7 @@ export async function loadBootstrap(core, connection, openedRun) {
     pagesAvailable: pages?.ok,
     pages: pages?.value?.items ?? [],
     people: pages?.value?.people ?? [],
+    known: pages?.value?.known ?? [],
     feedSources: feed.value.sources ?? [],
     stop: stop.ok && typeof stop.value?.stopped === 'boolean' && stop.value.stopped === stop.value.on
       && index.records.every(row => row.owner === stop.value.owner) ? stop.value : null,
