@@ -4,6 +4,8 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildChiefFixedTurnContextEnvelope } from '../knowledge/fixed-context-data.ts'
 import { indexDocument } from '../knowledge/scoped-documents.ts'
+import { createPeopleDirectory } from '../bootstrap/people.ts'
+import { emptyPeopleDirectory, type PeopleHost } from '../pack-ports.ts'
 import { bootBrain, type ReaderCall } from './brain-daemon-fixture.ts'
 import { repository, ScriptedAgent } from './scripted-agent.ts'
 
@@ -278,5 +280,40 @@ describe('documents attached to a conversation', () => {
     attach('work:person:someone-else', 'Other offer', ['The warranty lasts two months.'])
     const documents = await draft('How long is the warranty?')
     assert.deepEqual(documents!.map(d => d.text), ['The warranty lasts thirty months from delivery.'])
+  })
+})
+
+describe('the people directory', () => {
+  it('takes in only messages it has not seen, and ignores unrelated writes', async (t) => {
+    const brain = await bootBrain(t, learner(() => undefined))
+    await brain.connectConversation()
+    const { store, owner } = brain
+    const count = () => Number(store.rawDb.prepare('SELECT count(*) AS n FROM message_receipts').get()!.n)
+    for (const text of ['One', 'Two', 'Three']) brain.conversation.say('peer', text)
+    await brain.eventually(() => count() === 3, 'three messages')
+    await store.context.services.twinDirectory!.refresh()
+    const evidence = () => Number(store.rawDb.prepare('SELECT count(*) AS n FROM work_person_evidence').get()!.n)
+    assert.equal(evidence(), 3)
+
+    let host!: PeopleHost
+    const registry = store.context.packRegistry
+    const provider = registry.peopleCapability()!
+    t.mock.method(registry, 'peopleCapability', () => ({ ...provider, createPeopleDirectory: (h: PeopleHost) => { host = h; return emptyPeopleDirectory } }))
+    t.mock.method(registry, 'onRetired', () => {})
+    createPeopleDirectory({ store, owner, dualBrain: brain.daemon.dualBrain()!, nowMs: () => brain.clock.now().getTime() })
+    const read = () => [...host.sessions()].flatMap(session => [...session.interactions()].map(i => i.id))
+    assert.deepEqual(read(), [], 'nothing new')
+    const version = host.archiveVersion!()
+    store.packKv.set(owner, 'unrelated', 'key', 1)
+    assert.equal(host.archiveVersion!(), version)
+
+    await brain.clock.advanceBy(60_000)
+    const fourth = brain.conversation.say('peer', 'Four')
+    await brain.eventually(() => count() === 4, 'the fourth message')
+    assert.notEqual(host.archiveVersion!(), version)
+    assert.deepEqual(read(), [fourth])
+    assert.deepEqual(read(), [fourth], 'an unfinished pass is repeated')
+    host.settled!()
+    assert.deepEqual(read(), [])
   })
 })

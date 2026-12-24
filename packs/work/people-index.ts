@@ -122,6 +122,7 @@ export class PeopleIndex implements PeopleDirectory {
       if (this.stopped) return
       try { await this.projectSession(session) } catch (error) { failures.push(error) }
     }
+    if (!failures.length) this.host.settled?.()
     if (failures.length === 1) throw failures[0]
     if (failures.length) throw new AggregateError(failures, 'People projection failed')
   }

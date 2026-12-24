@@ -86,6 +86,18 @@ export class MessageArchive {
     this.db.prepare('INSERT INTO account_labels VALUES(?,?,?,?) ON CONFLICT(connector,session_owner,ref) DO UPDATE SET label=excluded.label')
       .run(grant.connector,grant.sessionOwner,ref,label)
   }
+  /** The newest receipt. Receipts are only added, so this tells whether any message arrived. */
+  lastReceipt(): number {
+    return Number(this.db.prepare('SELECT coalesce(max(rowid), 0) AS id FROM message_receipts').get()?.id)
+  }
+
+  /** Streams that received messages after one receipt, up to another, with the time of the earliest of them. */
+  receivedSince(after: number, upTo: number): Array<{ stream: Ref, first: string }> {
+    return this.db.prepare(`SELECT e.stream, min(e.occurred_at) AS first FROM message_receipts r
+      JOIN events e ON e.id=r.event WHERE r.rowid>? AND r.rowid<=? GROUP BY e.stream`).all(after, upTo)
+      .map(row => ({ stream: String(row.stream) as Ref, first: String(row.first) }))
+  }
+
   accountName(grant: ContextGrant, ref: Ref) {
     const row=this.db.prepare('SELECT label FROM account_labels WHERE connector=? AND session_owner=? AND ref=?').get(grant.connector,grant.sessionOwner,ref)
     return String(row?.label || parseRef(ref).nativeId)

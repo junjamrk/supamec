@@ -137,7 +137,10 @@ export interface PeopleHost {
   readonly nowMs: () => number
   readonly onError?: (error: unknown) => void
   archiveVersion?(): string
+  /** Conversations with messages the directory has not taken in yet, and only those messages. */
   sessions(): Iterable<PeopleSession>
+  /** Every session of the last `sessions()` was taken in, so none of it needs to come again. */
+  settled?(): void
 }
 
 export const emptyPeopleDirectory: PeopleDirectory = {
