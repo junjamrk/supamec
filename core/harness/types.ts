@@ -3,7 +3,7 @@ import type { AgentSpecElevationCheck } from './facade/lifecycle.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { migrateWorktreesRoot } from '../workspace/worktree-migration.ts'
+import { resolveDefaultWorktreeTarget } from '../workspace/worktree-migration.ts'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -599,8 +599,9 @@ export function isolatedGitEnv(): NodeJS.ProcessEnv {
 }
 
 export function defaultWorktreePreparer(input: WorktreePreparationInput): WorktreePreparationResult {
-  const baseCwd = resolve(input.repoCwd)
-  const worktreesRoot = join(migrateWorktreesRoot(baseCwd), input.runId)
+  const target = resolveDefaultWorktreeTarget(input.repoCwd)
+  const baseCwd = target.baseCwd
+  const worktreesRoot = join(target.worktreesRoot, input.runId)
   const worktreePath = join(worktreesRoot, input.sessionId)
   const gitEnv = isolatedGitEnv()
 

@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { runIsolatedGit } from './isolated-git.ts'
 
@@ -132,4 +133,33 @@ export function migratedWorktreePath(path: string): string {
   if (stat(join(parent, legacyDir)) || !stat(target)?.isDirectory()) return path
   if (!hasMigrationMarker(target)) return path
   return join(target, ...parts.slice(index + 1))
+}
+
+/**
+ * In `node --test` (`NODE_TEST_CONTEXT`), tests that omit an explicit `workspaceDir`/`cwd`
+ * default `repoCwd` to `process.cwd()` (the host repository). Redirecting those implicit
+ * fallbacks to an ephemeral per-process temp git sandbox in `os.tmpdir()` (cleaned on exit)
+ * prevents `npm run core:test` from creating sibling `../.mec-worktrees/*` checkouts or
+ * `harness/*` branches on the host repo while preserving real Git worktree confinement.
+ */
+export function resolveDefaultWorktreeTarget(repoCwd: string): { baseCwd: string; worktreesRoot: string } {
+  const resolved = resolve(repoCwd)
+  if (process.env.NODE_TEST_CONTEXT !== undefined && resolved === resolve(process.cwd())) {
+    const sandboxDir = join(tmpdir(), `mec-test-worktrees-${process.pid}`)
+    const repoDir = join(sandboxDir, 'repo')
+    const worktreesRoot = join(sandboxDir, currentDir)
+    if (!existsSync(join(repoDir, '.git'))) {
+      mkdirSync(repoDir, { recursive: true, mode: 0o700 })
+      mkdirSync(worktreesRoot, { recursive: true, mode: 0o700 })
+      writeFileSync(join(repoDir, 'README.md'), '# Ephemeral Test Workspace\n', 'utf8')
+      runIsolatedGit(repoDir, ['init'])
+      runIsolatedGit(repoDir, ['add', 'README.md'])
+      runIsolatedGit(repoDir, ['-c', 'user.name=Test', '-c', 'user.email=test@supamec.local', 'commit', '-m', 'init'])
+      process.once('exit', () => {
+        try { rmSync(sandboxDir, { recursive: true, force: true }) } catch { /* ignore */ }
+      })
+    }
+    return { baseCwd: repoDir, worktreesRoot }
+  }
+  return { baseCwd: resolved, worktreesRoot: migrateWorktreesRoot(resolved) }
 }
