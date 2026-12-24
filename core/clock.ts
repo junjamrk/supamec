@@ -54,3 +54,12 @@ export class VirtualClock implements Clock {
 export function hostTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 }
+
+/** A time as the owner reads it: `2026-12-25 00:53 +08:00 (Asia/Shanghai)`. */
+export function localTimestamp(ms: number, timeZone = hostTimeZone()): string {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', timeZoneName: 'longOffset',
+  }).formatToParts(ms).map(part => [part.type, part.value]))
+  const offset = parts.timeZoneName!.replace('GMT', '') || '+00:00'
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offset} (${timeZone})`
+}

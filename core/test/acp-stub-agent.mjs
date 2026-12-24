@@ -114,7 +114,8 @@ async function handle(msg) {
   // Core's request to check someone's work. The verdict is the stub's own; the request quotes other scripts.
   const verdict = text.includes('independent read-only Verifier session') && (process.env.STUB_NO_VERDICT ? '[]'
     : '[{"op":"call","name":"finish","args":{"decision":"approve","evidence":"the file says what was asked","groundingScore":0.9}}]')
-  const script = verdict || [...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1)?.[1]
+  // A script inside a script, for an assistant the chief sends, is fenced with %%.
+  const script = verdict || ([...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1) ?? /^.*?%%(\[.*?\])%%/su.exec(text))?.[1]
   let reply = ''
   let said = false
   for (const step of script ? JSON.parse(script) : []) {
