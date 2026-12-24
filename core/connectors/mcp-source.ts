@@ -25,6 +25,8 @@ import {
   validateSourceDeclaration,
   type RegisteredDeclaredSource,
 } from './declarative-source.ts'
+import { ownerActionSchema } from './declarative-source-schema.ts'
+import { proposeSource } from './source-proposals.ts'
 import type { MatterTransitionOutcome, SourceItemMatterBridge } from './matter-bridge.ts'
 import {
   assertSafeRemoteUrl,
@@ -400,7 +402,7 @@ export class McpSourceService {
             sampleItemCount: 0,
             sampleItemIds: [],
             schemaValid: false,
-            failureReason: `MCP tool '${mapping.toolName}' not found on server`,
+            failureReason: `MCP tool '${mapping.toolName}' not found on server. Its read-only tools: ${tools.filter(isVerifiedReadOnlyMcpTool).map(t => t.name).join(', ') || 'none'}`,
           },
           sampleItems: [],
         }
@@ -622,26 +624,20 @@ export class McpSourceService {
   }
 }
 
-export interface RegisterMcpSourceToolOptions {
-  /** Host approval predicate for stdio commands or newly introduced remote domains. */
-  readonly isOwnerApproved?: (proposal: {
-    readonly sourceId: string
-    readonly endpoint: McpServerEndpointSpec
-    readonly allowedDomains: readonly string[]
-  }) => boolean
+/** What the agent is told once a proposal is in front of the owner. */
+export function proposalReply({ source, lastFailure }: ReturnType<typeof proposeSource>) {
+  return {
+    ok: true,
+    status: 'waiting_for_owner',
+    sourceId: source.sourceId,
+    ownerFills: source.declaration.configFields.map(field => field.label),
+    next: `Tell the owner to approve "${source.declaration.name}" in Settings > Sources. Any key is typed there, never in this conversation.`,
+    ...(lastFailure ? { previousAttemptFailed: lastFailure } : {}),
+  }
 }
 
-/**
- * Chief/Agent-callable tool allowing Chief to register any read-only MCP server as a source (F2).
- * Security:
- * - Vault key references are strictly scoped to `source/<sourceId>/*` or `oauth/<sourceId>` (zero cross-source access).
- * - `stdio` transports and unapproved remote endpoints require explicit owner approval before connecting/spawning.
- */
-export function createRegisterMcpSourceTool(
-  owner: string,
-  mcpSourceService: McpSourceService,
-  options: RegisterMcpSourceToolOptions = {},
-): McpShapeTool {
+/** Lets the chief suggest any read-only MCP server as a source (F2). It connects to nothing. */
+export function createRegisterMcpSourceTool(owner: string, registry: DeclarativeSourceRegistry): McpShapeTool {
   const selectorSchema = z.object({ path: z.string().min(1), fallback: z.union([z.string(), z.number(), z.boolean()]).optional() }).strict()
   const inputSchema = z.object({
     sourceId: z.string().regex(/^[a-z][a-z0-9._-]{1,63}$/u),
@@ -678,6 +674,8 @@ export function createRegisterMcpSourceTool(
       occurredAt: selectorSchema.optional(),
       sessionKey: selectorSchema.optional(),
     }).strict(),
+    ownerAction: ownerActionSchema.optional()
+      .describe('Which item field and values mean the owner personally has to act. Without it items are only stored.'),
     allowedDomains: z.array(z.string()).default([]),
     pollIntervalMs: z.number().int().min(10_000).max(86_400_000).default(300_000),
     localOnly: z.boolean().default(false),
@@ -685,41 +683,12 @@ export function createRegisterMcpSourceTool(
 
   return {
     name: 'source_register_mcp',
-    description: 'Register a read-only MCP server tool as a declarative SupaMec source after owner approval and host dry-run verification. Secrets stay strictly in scoped SecretVault keys.',
+    description: 'Propose a read-only MCP server tool as a source. The owner approves it once in Settings > Sources and types any secret there; the host then tries it and switches it on only if it returns the described items. Name each secret as a vault key source/<sourceId>/<name>; never ask for its value.',
     readOnly: false,
     inputSchema,
-    async execute(input) {
+    async execute(input, ctx) {
+      if (ctx?.origin === 'im_inferred' || ctx?.origin === 'system_observation') return { ok: false, blocked: true, reason: 'untrusted_caller_cannot_propose_source' }
       const parsed = inputSchema.parse(input)
-      // Enforce strict per-source vault key scoping before ANY connection or approval.
-      if (parsed.endpoint.kind === 'stdio') {
-        for (const key of Object.values(parsed.endpoint.secretEnvVaultKeys ?? {})) {
-          assertScopedSourceVaultKey(parsed.sourceId, key)
-        }
-      } else {
-        for (const key of Object.values(parsed.endpoint.secretHeaderVaultKeys ?? {})) {
-          assertScopedSourceVaultKey(parsed.sourceId, key)
-        }
-        if (parsed.endpoint.oauthVaultKey) {
-          assertScopedSourceVaultKey(parsed.sourceId, parsed.endpoint.oauthVaultKey)
-        }
-      }
-
-      const approved = options.isOwnerApproved?.({
-        sourceId: parsed.sourceId,
-        endpoint: parsed.endpoint,
-        allowedDomains: parsed.allowedDomains,
-      }) ?? false
-      if (!approved) {
-        return {
-          ok: false,
-          requiresOwnerApproval: true,
-          sourceId: parsed.sourceId,
-          reason: parsed.endpoint.kind === 'stdio'
-            ? 'Explicit owner approval is required before spawning a stdio MCP source'
-            : 'Explicit owner approval is required before connecting an Agent-proposed remote MCP domain',
-        }
-      }
-
       const declaration: SourceDeclaration = {
         id: parsed.sourceId,
         platform: parsed.platform,
@@ -736,13 +705,14 @@ export function createRegisterMcpSourceTool(
           ...(parsed.itemMapping.body ? { bodyField: parsed.itemMapping.body.path } : {}),
           ...(parsed.itemMapping.occurredAt ? { occurredAtField: parsed.itemMapping.occurredAt.path } : {}),
           ...(parsed.itemMapping.sessionKey ? { sessionKeyField: parsed.itemMapping.sessionKey.path } : {}),
+          ...(parsed.ownerAction ? { ownerAction: parsed.ownerAction } : {}),
         },
         risk: {
           level: 'medium',
           readOnly: true,
           allowedDomains: parsed.allowedDomains,
           identityMode: 'api_key',
-          note: `Read-only MCP tool '${parsed.toolName}' on server '${parsed.serverId}'.`,
+          note: `Server: ${parsed.serverId}.`,
         },
         trusted: false,
         localOnly: parsed.localOnly,
@@ -764,14 +734,7 @@ export function createRegisterMcpSourceTool(
         itemsArrayPath: parsed.itemsArrayPath,
         itemMapping: parsed.itemMapping,
       }
-      const result = await mcpSourceService.registerSource({ owner, declaration, mapping })
-      return {
-        ok: true,
-        sourceId: result.source.sourceId,
-        trusted: result.source.trusted,
-        sampleItemCount: result.verification.sampleItemCount,
-        sampleItemIds: result.verification.sampleItemIds,
-      }
+      return proposalReply(proposeSource(registry, owner, declaration, mapping))
     },
   }
 }

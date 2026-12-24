@@ -47,6 +47,12 @@ export const sourceItemAttributeSchema = z.object({
   optional: z.boolean().optional(),
 }).strict()
 
+export const ownerActionSchema = z.object({
+  field: z.string().min(1).max(128),
+  opens: z.array(z.string().min(1).max(128)).min(1).max(32),
+  closes: z.array(z.string().min(1).max(128)).max(32).optional(),
+}).strict()
+
 export const sourceItemSchemaValidator = z.object({
   idField: z.string().min(1).max(128).default('id'),
   statusField: z.string().min(1).max(128).default('status'),
@@ -58,11 +64,7 @@ export const sourceItemSchemaValidator = z.object({
   counterpartField: z.string().min(1).max(128).optional(),
   crossRefsField: z.string().min(1).max(128).optional(),
   attributes: z.record(z.string(), sourceItemAttributeSchema).optional(),
-  ownerAction: z.object({
-    field: z.string().min(1).max(128),
-    opens: z.array(z.string().min(1).max(128)).min(1).max(32),
-    closes: z.array(z.string().min(1).max(128)).max(32).optional(),
-  }).strict().optional(),
+  ownerAction: ownerActionSchema.optional(),
 }).strict()
 
 export const sourceRiskManifestSchema = z.object({

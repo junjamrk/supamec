@@ -186,7 +186,7 @@ export function wirePlan9RuntimeServices(params: {
   )
   servicesBag.inboxPort = inboxRuntime.inbox
   if (!toolPlane.has('source_register_mcp')) {
-    const mcpSourceTool = createRegisterMcpSourceTool(ownerForKnowledge, inboxRuntime.mcpService)
+    const mcpSourceTool = createRegisterMcpSourceTool(ownerForKnowledge, inboxRuntime.registry)
     registerChiefToolsInRegistry(toolPlane, [mcpSourceTool], () => ({
       owner: ownerForKnowledge,
       store,

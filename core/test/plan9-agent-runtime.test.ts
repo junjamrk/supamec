@@ -55,6 +55,7 @@ import { spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
 import { isAcpAdapterId } from '../runtime/types.ts'
 import { extractVerifiedToolEvidenceRefs } from '../runtime/warm-acp-decisions.ts'
 import { WarmAgentSessionManager, WarmAcpSessionPool, defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
+import { DeclarativeSourceRegistry } from '../connectors/declarative-source.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
@@ -188,13 +189,13 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
       },
     })
     const parsedSrc = JSON.parse((srcProposal.content as Array<{ text: string }>)[0]!.text) as {
-      ok: boolean; declaration: { trusted: boolean; risk: { allowedDomains: string[] }; itemSchema: { bodyField?: string } }; mcpMapping?: { sourceId: string }
+      ok: boolean; status: string
     }
-    assert.equal(parsedSrc.ok, true)
-    assert.equal(parsedSrc.declaration.trusted, false)
-    assert.deepEqual(parsedSrc.declaration.risk.allowedDomains, ['api.linear.app'])
-    assert.equal(parsedSrc.declaration.itemSchema.bodyField, 'desc')
-    assert.equal(parsedSrc.mcpMapping?.sourceId, 'linear-mcp')
+    assert.deepEqual([parsedSrc.ok, parsedSrc.status], [true, 'waiting_for_owner'])
+    const waiting = new DeclarativeSourceRegistry(store.rawDb).get(OWNER, 'linear-mcp')!
+    assert.deepEqual([waiting.proposed, waiting.enabled, waiting.trusted, waiting.mcpMapping?.sourceId], [true, false, false, 'linear-mcp'])
+    assert.equal(waiting.declaration.itemSchema.bodyField, 'desc')
+    assert.match(waiting.declaration.risk.note, /Connects to https:\/\/api\.linear\.app\/mcp, and calls only its read-only tool "list_issues"/u)
 
     store.rawDb.exec('DROP TABLE IF EXISTS matter_timers; DROP TABLE IF EXISTS matter_fts; DROP TABLE IF EXISTS matters;') // pre-099 fallback
     const fallbackMatters = JSON.parse(((await client.callTool({ name: 'list_matters', arguments: {} })).content as Array<{ text: string }>)[0]!.text) as { ok: boolean; source: string }

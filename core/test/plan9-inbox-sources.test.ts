@@ -465,7 +465,7 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       assert.equal(seenEnvApiKey, 'lin_secret_host_only_999')
       assert.equal(registered.source.trusted, false)
       assert.equal(effectiveAutonomyForSource('silent_auto', registered.source.trusted), 'ask')
-      assert.equal(((await createRegisterMcpSourceTool(OWNER, mcp).execute({ sourceId: 'mcp.linear', name: 'Linear', platform: 'linear', serverId: 's1', endpoint: { kind: 'stdio', command: 'linear-mcp', args: [] }, toolName: 'list_issues', itemsArrayPath: 'issues', itemMapping: { id: { path: 'id' }, ref: { path: 'url' }, status: { path: 'state', statusMap: {}, defaultStatus: 'new' } } }, {} as never)) as { requiresOwnerApproval?: boolean }).requiresOwnerApproval, true)
+      await assert.rejects(async () => createRegisterMcpSourceTool(OWNER, registry).execute({ sourceId: 'mcp.linear', name: 'Linear', platform: 'linear', serverId: 's1', endpoint: { kind: 'stdio', command: 'linear-mcp', args: [] }, toolName: 'list_issues', itemsArrayPath: 'issues', itemMapping: { id: { path: 'id' }, ref: { path: 'url' }, status: { path: 'state', statusMap: {}, defaultStatus: 'new' } } }, {} as never), /already set up/u)
       assert.equal((await mcp.dryRunVerify({ ...validMapping, endpoint: { kind: 'stdio', command: 'linear-mcp', args: [], secretEnvVaultKeys: { STOLEN: 'source/other.app/master' } } })).verification.schemaValid, false)
 
       const poll1 = await mcp.pollSource(OWNER, 'mcp.linear')

@@ -161,6 +161,7 @@ CREATE TABLE IF NOT EXISTS declared_sources (
   trusted INTEGER NOT NULL DEFAULT 0,
   local_only INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 0,
+  proposed INTEGER NOT NULL DEFAULT 0,
   history_consent_status TEXT NOT NULL DEFAULT 'pending' CHECK(history_consent_status IN (
     'pending','approved','declined','completed'
   )),
@@ -242,6 +243,9 @@ export function ensureUnifiedInboxTimersSourcesSchema(db: DatabaseSync): void {
   }
   if (!hasColumn(db, 'declared_sources', 'schedule_updated_at_ms')) {
     db.exec('ALTER TABLE declared_sources ADD COLUMN schedule_updated_at_ms INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!hasColumn(db, 'declared_sources', 'proposed')) {
+    db.exec('ALTER TABLE declared_sources ADD COLUMN proposed INTEGER NOT NULL DEFAULT 0')
   }
   if (!hasColumn(db, 'declared_sources', 'history_remaining_items')) {
     db.exec('ALTER TABLE declared_sources ADD COLUMN history_remaining_items INTEGER')

@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Readable } from 'node:stream'
 import type { TestContext } from 'node:test'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { VirtualClock } from '../clock.ts'
 import { CoreContext } from '../context.ts'
 import type { SourceAdapter } from '../connectors/source-adapter.ts'
@@ -97,9 +99,9 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
   const request = await loopbackClient(t)
   const db = new DatabaseSync(dbPath)
   t.after(async () => { db.close(); await engine.stop(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
-  const call = async (method: string, path: string, body?: unknown) => {
+  const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
     const response = await request(url + path, {
-      method, headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' }, ...(body !== undefined && { body: JSON.stringify(body) }),
+      method, headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json', ...headers }, ...(body !== undefined && { body: JSON.stringify(body) }),
     })
     return { status: response.status, body: await response.json().catch(() => null) as Record<string, unknown> | null }
   }
@@ -108,6 +110,17 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
   return {
     clock, db, owner, asked, judged,
     call,
+    /** A tool the chief calls, over the MCP server its agent program is connected to. */
+    async tool(name: string, args: Record<string, unknown>) {
+      const client = new Client({ name: 'chief', version: '1.0.0' })
+      await client.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'), {
+        fetch: request, requestInit: { headers: { Authorization: 'Bearer ' + token, 'X-Mec-Token': token } },
+      }))
+      try {
+        const result = await client.callTool({ name, arguments: args })
+        return JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>
+      } finally { await client.close() }
+    },
     /** What both clients do: connect, then send the owner's one answer about recent history. */
     async connect(id: string, history: 'approved' | 'declined') {
       assert.equal((await call('POST', `/api/sources/${id}/install`, {})).status, 200)

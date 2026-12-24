@@ -2,12 +2,13 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, statSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import type { NormalizedSourceItem, SourceDeclaration } from '../contracts/plan-to-nine.ts'
 import type { SecretVault } from '../security/vault.ts'
-import { evaluateCronMatch } from '../proactivity/scheduler/cron.ts'
+import { evaluateCronMatch, nextScheduledMinute } from '../proactivity/scheduler/cron.ts'
 import {
   DeclarativeSourceRegistry,
   filterPolledItemsByHistoryConsent,
   normalizeDeclaredItem,
   resolveDotPath,
+  type RegisteredDeclaredSource,
 } from './declarative-source.ts'
 import type { MatterTransitionOutcome, SourceItemMatterBridge } from './matter-bridge.ts'
 import { assertSafeLocalSourcePath, assertSafeRemoteUrl } from './network-safety.ts'
@@ -112,63 +113,11 @@ export class GenericSourceDrivers {
   }> {
     const registered = this.registry.get(owner, sourceId)
     if (!registered || !registered.enabled) throw new Error(`Enabled HTTP source not found: ${sourceId}`)
-    const urlStr = String(registered.config.url ?? '').trim()
-    if (!urlStr) throw new Error(`HTTP source ${sourceId} missing config.url`)
-    const targetUrl = assertSafeRemoteUrl(urlStr, {
-      allowedDomains: registered.declaration.risk.allowedDomains,
-      requireAllowedDomains: true,
-    })
-
     const priorCursor = this.inbox.getCursor(owner, sourceId)
-    const headers: Record<string, string> = { Accept: 'application/json, application/rss+xml, application/atom+xml, text/xml' }
-    if (priorCursor?.cursor?.startsWith('etag:')) {
-      headers['If-None-Match'] = priorCursor.cursor.slice(5)
-    } else if (priorCursor?.cursor) {
-      const cursorParam = typeof registered.config.cursorParam === 'string' && registered.config.cursorParam.trim()
-        ? registered.config.cursorParam.trim()
-        : 'cursor'
-      targetUrl.searchParams.set(cursorParam, priorCursor.cursor)
-      headers['X-SupaMec-Cursor'] = priorCursor.cursor
-    }
-    const bearer = this.resolveSecret(sourceId, 'token') ?? this.resolveSecret(sourceId, 'apiKey')
-    if (bearer) headers.Authorization = `Bearer ${bearer}`
-
-    const res = await this.fetchFn(targetUrl.toString(), { headers, redirect: 'error' })
     const now = this.nowMs()
-    if (res.status === 304) {
-      return { items: [], outcomes: [], notModified: true }
-    }
-    if (res.status >= 300 && res.status < 400) {
-      throw new Error(`HTTP source ${sourceId} rejected redirect status ${res.status}`)
-    }
-    if (!res.ok) throw new Error(`HTTP source ${sourceId} failed with status ${res.status}`)
-
-    const format = String(registered.config.format ?? 'auto').toLowerCase()
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
-    const bodyText = await res.text()
-    const isXml = format === 'rss' || format === 'atom' || contentType.includes('xml') || bodyText.trimStart().startsWith('<')
-
-    let rawItems: unknown[]
-    let nextCursor: string | null = res.headers.get('etag')
-      ? `etag:${res.headers.get('etag')}`
-      : (priorCursor?.cursor ?? null)
-    if (isXml) {
-      rawItems = parseRssOrAtomXml(bodyText)
-    } else {
-      const parsed = JSON.parse(bodyText) as unknown
-      const itemsPath = typeof registered.config.itemsPath === 'string' ? registered.config.itemsPath : ''
-      const resolved = itemsPath ? resolveDotPath(parsed, itemsPath) : parsed
-      if (!Array.isArray(resolved)) throw new Error(`HTTP JSON source ${sourceId} did not return an array`)
-      rawItems = resolved
-      const cursorPath = typeof registered.config.nextCursorPath === 'string' ? registered.config.nextCursorPath : ''
-      if (cursorPath) {
-        const nextVal = resolveDotPath(parsed, cursorPath)
-        // Reset terminal pagination cursor to null so next poll starts cleanly from page 1 (#145.3).
-        nextCursor = nextVal != null && String(nextVal).trim() ? String(nextVal).trim() : null
-      }
-    }
-
-    const allItems = rawItems.map(raw => normalizeDeclaredItem(registered.declaration, raw, now))
+    const page = await this.fetchHttpPage(registered, priorCursor?.cursor ?? null, now)
+    if (!page) return { items: [], outcomes: [], notModified: true }
+    const { items: allItems, nextCursor } = page
     // B6 (#1/#2/#4/#137): Enforce consent/baseline/budget across pages & commit budget atomically inside cursor CAS transaction!
     const baselineSeen = this.registry.getBaselineSeenUndated(owner, sourceId)
     const currentItemIds = this.registry.getIngestedItemIds(owner, sourceId)
@@ -196,6 +145,87 @@ export class GenericSourceDrivers {
       },
     })
     return { items, outcomes }
+  }
+
+  /** Read a source once with the owner's settings, without storing anything. Throws when it is not what was described. */
+  async sample(owner: string, sourceId: string): Promise<void> {
+    const registered = this.registry.get(owner, sourceId)
+    if (!registered) throw new Error(`Unknown source: ${sourceId}`)
+    switch (registered.declaration.transport) {
+      case 'http_poll':
+        if (!(await this.fetchHttpPage(registered, null, this.nowMs()))?.items.length) throw new Error('The feed is empty, so its items could not be checked')
+        return
+      case 'local_file': {
+        const filePath = assertSafeLocalSourcePath(String(registered.config.filePath ?? '').trim())
+        if (!existsSync(filePath)) throw new Error('The file does not exist')
+        this.parseFile(registered, filePath, 0, this.nowMs())
+        return
+      }
+      case 'cron_synthetic':
+        if (nextScheduledMinute(String(registered.config.scheduleExpr ?? ''), this.nowMs(), String(registered.config.timeZone ?? 'UTC')) === undefined) throw new Error('The schedule is not valid')
+        return
+      case 'webhook':
+        if (!registered.config.relayUrl && !registered.config.url && !this.resolveSecret(sourceId, 'webhookSecret')) throw new Error('A signing secret is required')
+        return
+      default: throw new Error(`Unsupported transport: ${registered.declaration.transport}`)
+    }
+  }
+
+  private async fetchHttpPage(registered: RegisteredDeclaredSource, cursor: string | null, now: number): Promise<{ items: NormalizedSourceItem[]; nextCursor: string | null } | null> {
+    const { sourceId } = registered
+    const urlStr = String(registered.config.url ?? '').trim()
+    if (!urlStr) throw new Error(`HTTP source ${sourceId} missing config.url`)
+    const targetUrl = assertSafeRemoteUrl(urlStr, {
+      allowedDomains: registered.declaration.risk.allowedDomains,
+      requireAllowedDomains: true,
+    })
+
+    const headers: Record<string, string> = { Accept: 'application/json, application/rss+xml, application/atom+xml, text/xml' }
+    if (cursor?.startsWith('etag:')) {
+      headers['If-None-Match'] = cursor.slice(5)
+    } else if (cursor) {
+      const cursorParam = typeof registered.config.cursorParam === 'string' && registered.config.cursorParam.trim()
+        ? registered.config.cursorParam.trim()
+        : 'cursor'
+      targetUrl.searchParams.set(cursorParam, cursor)
+      headers['X-SupaMec-Cursor'] = cursor
+    }
+    const bearer = this.resolveSecret(sourceId, 'token') ?? this.resolveSecret(sourceId, 'apiKey')
+    if (bearer) headers.Authorization = `Bearer ${bearer}`
+
+    const res = await this.fetchFn(targetUrl.toString(), { headers, redirect: 'error' })
+    if (res.status === 304) return null
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`HTTP source ${sourceId} rejected redirect status ${res.status}`)
+    }
+    if (!res.ok) throw new Error(`HTTP source ${sourceId} failed with status ${res.status}`)
+
+    const format = String(registered.config.format ?? 'auto').toLowerCase()
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+    const bodyText = await res.text()
+    const isXml = format === 'rss' || format === 'atom' || contentType.includes('xml') || bodyText.trimStart().startsWith('<')
+
+    let rawItems: unknown[]
+    let nextCursor: string | null = res.headers.get('etag')
+      ? `etag:${res.headers.get('etag')}`
+      : cursor
+    if (isXml) {
+      rawItems = parseRssOrAtomXml(bodyText)
+    } else {
+      const parsed = JSON.parse(bodyText) as unknown
+      const itemsPath = typeof registered.config.itemsPath === 'string' ? registered.config.itemsPath : ''
+      const resolved = itemsPath ? resolveDotPath(parsed, itemsPath) : parsed
+      if (!Array.isArray(resolved)) throw new Error(`HTTP JSON source ${sourceId} did not return an array`)
+      rawItems = resolved
+      const cursorPath = typeof registered.config.nextCursorPath === 'string' ? registered.config.nextCursorPath : ''
+      if (cursorPath) {
+        const nextVal = resolveDotPath(parsed, cursorPath)
+        // Reset terminal pagination cursor to null so next poll starts cleanly from page 1 (#145.3).
+        nextCursor = nextVal != null && String(nextVal).trim() ? String(nextVal).trim() : null
+      }
+    }
+
+    return { items: rawItems.map(raw => normalizeDeclaredItem(registered.declaration, raw, now)), nextCursor }
   }
 
   /** Driver 2a: HMAC-SHA256 verified inbound webhook into UnifiedInbox + F5 matter transitions. */
@@ -232,7 +262,8 @@ export class GenericSourceDrivers {
 
     const now = this.nowMs()
     const rawList = Array.isArray(parsed) ? parsed : [parsed]
-    const items = rawList.map(raw => normalizeDeclaredItem(registered.declaration, raw, now))
+    let items: NormalizedSourceItem[]
+    try { items = rawList.map(raw => normalizeDeclaredItem(registered.declaration, raw, now)) } catch { return { ok: false, reason: 'invalid_item' } }
     const outcomes = this.registry.transaction(() => {
       if (input.deliveryId) {
         const envelope = this.inbox.enqueue({
@@ -322,6 +353,16 @@ export class GenericSourceDrivers {
     return { polledCount: items.length, outcomes }
   }
 
+  private parseFile(registered: RegisteredDeclaredSource, filePath: string, offset: number, now: number): { items: NormalizedSourceItem[]; byteLength: number } {
+    const buf = readFileSync(filePath)
+    const start = Number.isFinite(offset) && offset >= 0 && offset <= buf.byteLength ? offset : 0
+    const parsed: unknown = isJsonLines(registered, filePath)
+      ? buf.subarray(start).toString('utf8').split('\n').filter(line => line.trim()).map(line => JSON.parse(line) as unknown)
+      : JSON.parse(buf.toString('utf8'))
+    const records = Array.isArray(parsed) ? parsed : [parsed]
+    return { items: records.map(raw => normalizeDeclaredItem(registered.declaration, raw, now)), byteLength: buf.byteLength }
+  }
+
   /** Driver 3: Local JSON / JSONL file reader with protected-path guard & byte-offset cursor. */
   readLocalFileSource(owner: string, sourceId: string): {
     readonly items: readonly NormalizedSourceItem[]
@@ -337,26 +378,9 @@ export class GenericSourceDrivers {
     const stat = statSync(filePath)
     const prior = this.inbox.getCursor(owner, sourceId, filePath)
     const priorOffset = prior?.cursor ? Number(prior.cursor) : 0
-    const isJsonl = filePath.endsWith('.jsonl') || filePath.endsWith('.ndjson') || registered.config.format === 'jsonl'
     const now = this.nowMs()
-
-    const buf = readFileSync(filePath)
-    let rawRecords: unknown[] = []
-    if (isJsonl) {
-      const start = Number.isFinite(priorOffset) && priorOffset >= 0 && priorOffset <= buf.byteLength ? priorOffset : 0
-      const slice = buf.subarray(start).toString('utf8')
-      for (const line of slice.split('\n')) {
-        const trimmed = line.trim()
-        if (!trimmed) continue
-        rawRecords.push(JSON.parse(trimmed) as unknown)
-      }
-    } else {
-      if (prior && prior.watermarkMs >= stat.mtimeMs) return { items: [], outcomes: [] }
-      const parsed = JSON.parse(buf.toString('utf8')) as unknown
-      rawRecords = Array.isArray(parsed) ? parsed : [parsed]
-    }
-
-    const allItems = rawRecords.map(raw => normalizeDeclaredItem(registered.declaration, raw, now))
+    if (!isJsonLines(registered, filePath) && prior && prior.watermarkMs >= stat.mtimeMs) return { items: [], outcomes: [] }
+    const { items: allItems, byteLength } = this.parseFile(registered, filePath, priorOffset, now)
     const baselineSeen = this.registry.getBaselineSeenUndated(owner, sourceId)
     const currentItemIds = this.registry.getIngestedItemIds(owner, sourceId)
     const gated = filterPolledItemsByHistoryConsent(registered, allItems, now, baselineSeen, { currentItemIds })
@@ -365,7 +389,7 @@ export class GenericSourceDrivers {
       nowMs: now,
       cursorUpdate: {
         streamKey: filePath,
-        cursor: String(buf.byteLength),
+        cursor: String(byteLength),
         watermarkMs: Math.max(now, Math.floor(stat.mtimeMs)),
         expectedCursor: prior?.cursor ?? null,
         expectedGeneration: prior?.generation ?? 0,
@@ -460,6 +484,10 @@ export class GenericSourceDrivers {
     })
     return res
   }
+}
+
+function isJsonLines(registered: RegisteredDeclaredSource, filePath: string): boolean {
+  return filePath.endsWith('.jsonl') || filePath.endsWith('.ndjson') || registered.config.format === 'jsonl'
 }
 
 /** Factory helpers for common declarative generic source blueprints (F3). */

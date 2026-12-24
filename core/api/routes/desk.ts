@@ -76,6 +76,17 @@ export async function handleWebhookRoute(
   }
   const packId = path[3]
   const secret = deps.webhookSecrets?.[packId]
+  const runtime = deps.store.context.services.inboxSourceRuntime
+  const declared = secret ? undefined : runtime?.registry.get(runtime.owner, packId)
+  if (runtime && declared?.enabled && declared.declaration.transport === 'webhook') {
+    const result = runtime.genericDrivers.ingestHmacWebhook({
+      owner: runtime.owner, sourceId: packId, rawBody: await readRawBody(req),
+      signatureHeader: headerValue(req.headers['x-mec-signature']) ?? headerValue(req.headers['x-webhook-signature']) ?? headerValue(req.headers['x-hub-signature-256']),
+      deliveryId: headerValue(req.headers['x-mec-event-id']) ?? headerValue(req.headers['x-webhook-id']) ?? headerValue(req.headers['x-github-delivery']),
+    })
+    respond(res, result.ok ? 200 : result.reason === 'invalid_json' || result.reason === 'invalid_item' ? 400 : 401, result.ok ? { ok: true, items: result.outcomes?.length ?? 0 } : { error: 'Webhook rejected', reason: result.reason })
+    return true
+  }
   if (!secret) {
     respond(res, 404, { error: `Unknown webhook pack '${packId}'` })
     return true

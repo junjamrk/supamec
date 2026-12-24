@@ -13,6 +13,7 @@ import { GenericSourceDrivers } from './generic-sources.ts'
 import { clockSchedule, InboxWorker, type ArrivalOutcome } from './inbox-worker.ts'
 import { SourceItemMatterBridge } from './matter-bridge.ts'
 import { McpSourceService } from './mcp-source.ts'
+import { SourceApprovals } from './source-proposals.ts'
 import { UnifiedInbox } from './unified-inbox.ts'
 
 /** Source id prefix of deliveries addressed to a pack rather than to a declared source. */
@@ -128,6 +129,9 @@ export class InboxSourceRuntime {
 
   get mcpService(): McpSourceService { return this._mcpService }
   get genericDrivers(): GenericSourceDrivers { return this._genericDrivers }
+  get approvals(): SourceApprovals {
+    return new SourceApprovals({ registry: this.registry, mcp: this._mcpService, generic: this._genericDrivers, ...(this.vault ? { vault: this.vault } : {}) })
+  }
 
   /**
    * Merge late-bound host dependencies (vault, callbacks) onto the shared singleton instance
