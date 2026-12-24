@@ -286,14 +286,23 @@ export class PersonalAgent {
     const hasRevokedDoc = claims.length === 0 && this.hasTable('project_documents') && Boolean(
       this.db.prepare('SELECT 1 FROM project_documents WHERE owner = ? AND readable = 0 LIMIT 1').get(watch.owner),
     )
-    return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), ignored:this.ignoredInput(watch,observation),
+    return { asOf: at, observation: observation && this.matterClosed(watch, observation) ? { ...observation, closed: true } : observation, snooze:this.snoozes.decisionInput(watch,observation,at), ignored:this.ignoredInput(watch,observation),
       openLoop, ...(defaultSlaMs !== undefined ? { defaultSlaMs } : {}),
       policy: { ...settings, requireAgreement: !policy.knowledgeEnabled || hasRevokedDoc }, retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
   }
+  private itemOf(watch: Watch, observation: SourceSnapshot | null) {
+    return watch.chatBinding?.item ?? (observation ? this.snoozes.binding(watch, observation.ref)?.id : undefined)
+  }
+  /** A reminder belongs to a matter and ends with it, also when something other than its own source closed it. */
+  private matterClosed(watch: Watch, observation: SourceSnapshot) {
+    const item = this.itemOf(watch, observation)
+    return item != null && !!this.db.prepare(`SELECT 1 FROM matters WHERE owner=? AND matter_id=?
+      AND status IN ('resolved','cancelled')`).get(watch.owner, String(item))
+  }
   /** Reads only recorded rule effects. Items get their effect when they are created or first shown, never from a Watch. */
   private ignoredInput(watch: Watch, observation: SourceSnapshot | null) {
-    const item = watch.chatBinding?.item ?? (observation ? this.snoozes.binding(watch, observation.ref)?.id : undefined)
+    const item = this.itemOf(watch, observation)
     const effect = item == null ? undefined : this.rules.effect(watch.owner, String(item))
     return effect && { ref: 'rule/' + effect.ruleId + '@' + effect.ruleVersion, description: effect.description }
   }

@@ -90,9 +90,10 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
   }
 
   private getActiveTimerIds(owner: string, matterId: string): string[] {
-    const rows = this.db.prepare(
-      "SELECT timer_id FROM matter_timers WHERE owner = ? AND matter_id = ? AND status = 'scheduled' ORDER BY due_at_ms ASC",
-    ).all(owner, matterId) as Array<{ timer_id: string }>
+    const rows = this.db.prepare(`
+      SELECT timer_id, due_at_ms FROM matter_timers WHERE owner = ?1 AND matter_id = ?2 AND status = 'scheduled'
+      ${hasTable(this.db, 'timers') ? "UNION SELECT timer_id, due_at_ms FROM timers WHERE owner = ?1 AND matter_id = ?2 AND status = 'scheduled'" : ''}
+      ORDER BY due_at_ms ASC`).all(owner, matterId)
     return rows.map(r => String(r.timer_id))
   }
 

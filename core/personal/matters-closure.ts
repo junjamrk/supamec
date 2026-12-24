@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { MatterReadinessView } from '../contracts/plan-to-nine.ts'
+import { closeLoops } from '../proactivity/loop-ledger/matters.ts'
 import { hasTable, uniqueStrings } from './matters-types.ts'
 
 interface ClosureHost {
@@ -21,22 +22,28 @@ export function cancelAttachedToMatter(
   readonly cancelledDraftKeys: string[]
   readonly unblockedMatterIds: string[]
 } {
-  const timerRows = ledger.db.prepare(
-    "SELECT timer_id FROM matter_timers WHERE owner = ? AND matter_id = ? AND status = 'scheduled'",
-  ).all(owner, matterId) as Array<{ timer_id: string }>
-  const cancelledTimerIds = timerRows.map(r => String(r.timer_id))
-  if (cancelledTimerIds.length > 0) {
-    ledger.db.prepare(`
-      UPDATE matter_timers
-      SET status = 'cancelled_with_matter', updated_at_ms = ?
-      WHERE owner = ? AND matter_id = ? AND status = 'scheduled'
-    `).run(now, owner, matterId)
+  const matchIds = uniqueStrings([matterId, ...aliases])
+  const ph = matchIds.map(() => '?').join(',')
+  // Timers are kept by the scheduler (`timers`) and by reading follow-ups (`matter_timers`).
+  const cancelledTimerIds: string[] = []
+  for (const table of ['matter_timers', 'timers']) {
+    if (!hasTable(ledger.db, table)) continue
+    cancelledTimerIds.push(...ledger.db.prepare(`UPDATE ${table} SET status = 'cancelled_with_matter', updated_at_ms = ?
+      WHERE owner = ? AND matter_id IN (${ph}) AND status = 'scheduled' RETURNING timer_id`)
+      .all(now, owner, ...matchIds).map(row => String(row.timer_id)))
   }
+  // One that has already gone off but was not acted on yet has nothing left to say.
+  if (hasTable(ledger.db, 'inbox_entries')) {
+    ledger.db.prepare(`UPDATE inbox_entries SET status = 'skipped_silent', updated_at_ms = ?
+      WHERE owner = ? AND matter_id IN (${ph}) AND kind = 'timer_due' AND status IN ('queued', 'merged_next_window')`)
+      .run(now, owner, ...matchIds)
+  }
+  // The snooze ends here. A reply wait checks its matter whenever it is read, see `ReplyWaits`.
+  ledger.db.prepare('UPDATE matters SET snoozed_until_ms = NULL, resume_status = NULL WHERE owner = ? AND matter_id = ?').run(owner, matterId)
+  if (hasTable(ledger.db, 'open_loops')) closeLoops(ledger.db, owner, matterId, now)
 
   const cancelledDraftKeys: string[] = []
   if (hasTable(ledger.db, 'personal_outbound_intents')) {
-    const matchIds = uniqueStrings([matterId, ...aliases])
-    const ph = matchIds.map(() => '?').join(',')
     const draftRows = ledger.db.prepare(`
       SELECT idempotency_key, data
       FROM personal_outbound_intents

@@ -434,7 +434,7 @@ it('persists answered_unverified in ReplySource.check() rather than dropping ima
     const db = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db
     const obData = JSON.stringify({
       id: obId,
-      direction: 'owed_by_me',
+      direction: 'owe_other',
       category: 'approval',
       conclusion: '请确认审批',
       systemOfRecord: 'approvals',

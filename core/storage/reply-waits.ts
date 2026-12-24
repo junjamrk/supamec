@@ -12,6 +12,10 @@ const parentSQL = `coalesce(json_extract(data,'$.replyTo'), CASE
   AND json_extract(data,'$.content.blocks[0].type')='quote' THEN json_extract(data,'$.content.blocks[0].ref') END)`
 export { replyTablesSql, replyWaitMigration }
 
+/** 等的那件事已经了结，就不再等它的回复。撤回办结后这份等待照旧有效。 */
+const matterOpen = `NOT EXISTS(SELECT 1 FROM matters m WHERE m.owner=w.owner AND m.matter_id=w.obligation
+  AND m.status IN ('resolved','cancelled','ignored'))`
+
 export interface ReplyBinding extends ContextGrant {
   binding:string,grantVersion:string,stream:Ref,root:Ref,intermediate:Ref|null,anchor:Ref,peer:Ref
 }
@@ -154,7 +158,7 @@ export class ReplyWaits {
   }
   listUnverifiedByOwner(owner:string):Map<string,ReplyWaitOutcome> {
     this.ensureOutcomesTable()
-    const rows=this.db.prepare(`SELECT * FROM reply_wait_outcomes WHERE owner=? AND status='answered_unverified' ORDER BY updated_at DESC`).all(owner)
+    const rows=this.db.prepare(`SELECT * FROM reply_wait_outcomes w WHERE owner=? AND status='answered_unverified' AND ${matterOpen} ORDER BY updated_at DESC`).all(owner)
     const map=new Map<string,ReplyWaitOutcome>()
     for(const row of rows) {
       const ob=String(row.obligation)
@@ -174,13 +178,13 @@ export class ReplyWaits {
   chatAffected(scope:string,version:string,ref:Ref,peer?:Ref) {
     const condition=peer?'w.anchor=? AND w.peer=?':'(w.root=? OR w.intermediate=? OR w.anchor=? OR w.matched=?)'
     return this.db.prepare('SELECT w.obligation FROM reply_waits w JOIN obligation_actions a USING(owner,request_id) WHERE a.chat_scope=? AND a.chat_version=? AND '+
-      condition+' AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)')
+      matterOpen+' AND '+condition+' AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)')
       .all(scope,version,...(peer?[ref,peer]:[ref,ref,ref,ref])).map(r=>String(r.obligation))
   }
   current(owner:string,obligation:string,chat?:ChatActionScope & {epoch:string}) {
     const r=this.db.prepare(`SELECT w.*,a.accepted_at,a.epoch,a.chat_scope,a.chat_version,a.chat_root,o.data FROM reply_waits w JOIN obligation_actions a USING(owner,request_id)
       LEFT JOIN responsibility_loops o ON o.id=w.obligation AND o.owner=w.owner AND o.phase=a.phase
-      WHERE w.owner=? AND w.obligation=? AND a.chat_scope IS ? AND a.chat_version IS ? AND a.chat_root IS ? AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)`).get(owner,obligation,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null)
+      WHERE w.owner=? AND w.obligation=? AND ${matterOpen} AND a.chat_scope IS ? AND a.chat_version IS ? AND a.chat_root IS ? AND a.seq=(SELECT max(n.seq) FROM obligation_actions n WHERE n.obligation=w.obligation AND n.chat_scope IS a.chat_scope AND n.chat_version IS a.chat_version AND n.chat_root IS a.chat_root)`).get(owner,obligation,chat?.scope ?? null,chat?.version ?? null,chat?.root ?? null)
     if(!r)return
     const epoch=chat?.epoch ?? (r.data && businessEpoch(JSON.parse(String(r.data))))
     if(epoch!==r.epoch)return
@@ -199,7 +203,7 @@ export class ReplyWaits {
     if(!row.replyTo || row.isSelf || row.authorKind!=='human' || row.kind!=='message.created')return []
     return this.db.prepare(`SELECT o.id,o.owner,o.project,o.entity FROM reply_waits w JOIN responsibility_loops o ON o.id=w.obligation
       WHERE w.connector=? AND w.session_owner=? AND w.stream=? AND w.anchor=? AND w.peer=?
-      AND o.phase IN ('pending_me','waiting_other') AND w.request_id=(
+      AND o.phase IN ('pending_me','waiting_other') AND ${matterOpen} AND w.request_id=(
         SELECT request_id FROM obligation_actions WHERE obligation=w.obligation ORDER BY seq DESC LIMIT 1)`)
       .all(source,member,row.stream,row.replyTo,row.author)
   }

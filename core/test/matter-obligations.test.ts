@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { it, type TestContext } from 'node:test'
+import { UnifiedInbox } from '../connectors/unified-inbox.ts'
+import { formatRef } from '../domain.ts'
+import { TimerService } from '../proactivity/scheduler/timers.ts'
 import type { Capabilities } from '../capabilities.ts'
 import { PersonalLedger } from '../personal/ledger.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
@@ -110,4 +113,36 @@ it('the upgrade copies neither an undone "done" nor an unconfirmed candidate', t
   db.exec('DELETE FROM matters')
   backfillLegacyLedgersToMatters(db, start)
   assert.deepEqual(db.prepare('SELECT matter_id,status FROM matters').all().map(r => ({ ...r })), [{ matter_id: 'item', status: 'pending_owner' }])
+})
+
+it('closing a matter ends its timers, alarms, snooze and reply wait, and leaves other matters alone', async t => {
+  const pr = pullRequest(t)
+  pr.observe('pending_me')
+  const { store } = pr, now = pr.clock().getTime(), id = pr.id()
+  const ledger = new UnifiedMatterLedger(store.rawDb, { nowMs: () => now })
+  const other = ledger.upsertMatter({ owner, title: 'Another matter' }).matterId
+  const timers = new TimerService(store.rawDb, { nowMs: () => now })
+  timers.schedule({ timerId: 'due', owner, kind: 'reminder', matterId: id, dueAtMs: now - 1 })
+  timers.schedule({ timerId: 'later', owner, kind: 'follow_up', matterId: id, dueAtMs: now + minute })
+  timers.schedule({ timerId: 'other', owner, kind: 'follow_up', matterId: other, dueAtMs: now + minute })
+  const inbox = new UnifiedInbox(store.rawDb, { nowMs: () => now })
+  assert.equal(timers.fireDueTimers(owner, inbox, now).length, 1)
+  assert.deepEqual(ledger.getMatter(owner, id)!.activeTimerIds, ['later'])
+
+  const request = randomUUID(), token = 'a'.repeat(64)
+  const base = store.responsibilities.candidates(owner, '', id)[0]!.data
+  store.personal.snoozes.apply(owner, base, { action: 'snooze', until: { condition: 'reply', token }, requestId: request,
+    baseVersion: (await pr.desk()).actionVersion! }, now)
+  const ref = (kind: 'participant' | 'conversation' | 'message', nativeId: string) => formatRef({ platform: 'slack', tenant: 'demo', kind, nativeId })
+  store.rawDb.exec('PRAGMA foreign_keys=OFF')
+  store.replies.save(owner, id, request, { binding: 'b', grantVersion: 'v', connector: 'slack', sessionOwner: ref('participant', 'me'),
+    stream: ref('conversation', 'dm'), root: ref('message', 'r'), intermediate: null, anchor: ref('message', 'a'), peer: ref('participant', 'u') } as never, 1)
+  assert.ok(store.replies.current(owner, id))
+
+  const closed = ledger.resolveMatter({ owner, matterId: id, reason: 'completed', nowMs: now })
+  assert.deepEqual(closed.cancelledTimerIds, ['later'])
+  assert.equal(store.replies.current(owner, id), undefined)
+  assert.equal((await pr.desk()).state, 'done')
+  assert.equal(store.rawDb.prepare("SELECT status FROM inbox_entries WHERE kind='timer_due'").get()?.status, 'skipped_silent')
+  assert.equal(timers.get('other')?.status, 'scheduled')
 })
