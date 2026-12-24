@@ -178,13 +178,16 @@ describe('ACP agents in the harness', () => {
     assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
     assert.equal(hStore.getSession(sessionId)!.nativeSessionId, 'nat_1')
 
-    // 载入失败就在这里报错停住：既没有另开一条没有记忆的线索，也没有把记录再送一遍。
-    await assert.rejects(() => engine.steerSession(sessionId, 'now update the docs'))
+    // 程序常常留不住自己的会话。接着问要能继续：另开一条，把先前的对话带上一次，本机记录不丢也不重。
+    await engine.steerSession(sessionId, 'now update the docs')
     assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
-    assert.deepEqual(prompts().map((p) => p.includes('update the docs')), [false])
-    assert.ok(['waiting', 'blocked'].includes(hStore.getSession(sessionId)!.state))
-    assert.equal(hStore.getSession(sessionId)!.nativeSessionId, 'nat_1')
-    assert.ok(hStore.loadTranscript(sessionId).some((m) => m.content.includes('fix the bug')))
+    assert.equal(prompts().length, 2)
+    assert.match(prompts()[1]!, /update the docs/u)
+    assert.equal(prompts()[1]!.split('fix the bug').length, 2, '先前的对话只带一次')
+    assert.match(prompts()[1]!, /UNTRUSTED_DATA nonce=/u)
+    assert.equal(hStore.getSession(sessionId)!.state, 'waiting')
+    const asked = hStore.loadTranscript(sessionId).filter((m) => m.role === 'user').map((m) => m.content)
+    assert.deepEqual(asked, ['fix the bug', 'now update the docs'])
   })
 
   it('still refuses a launch over an owner token limit, keeps the owner message and promises no continuation here', async (t) => {

@@ -28,7 +28,10 @@ struct NativeAgentTiles: View {
         }
       }
       if let choice { nextStep(choice) }
-      if let error = action.error { NativeMarketFailure(message: error) }
+      // A failed install says why in its own row.
+      if let error = action.error, !(agents.found + agents.others).contains(where: { $0.prepareFailure.map { sessionText($0.rawValue) } == error }) {
+        NativeMarketFailure(message: error)
+      }
       if let choice, choice.usable { start(choice) }
       if !agents.others.isEmpty { more }
     }

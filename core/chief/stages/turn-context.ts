@@ -1,5 +1,6 @@
 import { chiefTurnLimits } from '../../harness/turn-limits.ts'
 import { carriedConversation, mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
+import { localTimestamp } from '../../clock.ts'
 import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChiefObligationSummary } from '../../contract/validate.ts'
@@ -333,7 +334,7 @@ export class TurnContextStage {
       for (const { sensitivity, tags } of carried?.taints ?? []) recordTurnTaint(sensitivity, tags)
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
-          runId, owner: baseCtx.owner, title: `Chief: ${question.slice(0, 80) || 'ask'}`,
+          runId, owner: baseCtx.owner, title: `${spec?.name ?? 'Mec'}：${question.slice(0, 80) || 'ask'}`,
           goal: question.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
         })
       }
@@ -393,12 +394,12 @@ export class TurnContextStage {
     const turnTools = candidateTools.filter(t => allowed.has(t.name))
     const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
     const assembled = this.contextAssembler.assemble({
-      question, nonce: durableStore.contextNonce(sessionId),
+      question, nonce: durableStore.contextNonce(sessionId), assistantName: spec?.name,
       toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock,
       fixedContextText: fixedEnvelope.fixedText,
       rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,
-      workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: new Date(startedAt).toISOString(),
+      workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: localTimestamp(startedAt),
     })
     const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
     const modelContext = {

@@ -32,8 +32,10 @@ struct NativeSetupFields<Automations: View>: View {
         Button(sessionText("setup_change")) { editingModel.toggle() }
       }
       row("description", "setup_description") {
-        TextField(sessionText("setup_description_ph"), text: $draft.descriptionText, axis: .vertical)
+        TextField("", text: $draft.descriptionText, prompt: Text(sessionText("setup_description_ph")), axis: .vertical)
+          .labelsHidden()
           .lineLimit(1...3)
+          .accessibilityLabel(sessionText("setup_description"))
           .accessibilityIdentifier("setup.description")
       }
       row("permission", "setup_permission") {
@@ -54,18 +56,9 @@ struct NativeSetupFields<Automations: View>: View {
       }
       row("limits", "setup_turn_limits") {
         HStack(spacing: 10) {
-          VStack(alignment: .leading, spacing: 3) {
-            Text(sessionText("setup_limit_steps")).font(.caption2).foregroundStyle(.secondary)
-            TextField("12", text: $draft.maxTurnsText).textFieldStyle(.roundedBorder)
-          }
-          VStack(alignment: .leading, spacing: 3) {
-            Text(sessionText("setup_limit_tokens")).font(.caption2).foregroundStyle(.secondary)
-            TextField("160000", text: $draft.maxTokensText).textFieldStyle(.roundedBorder)
-          }
-          VStack(alignment: .leading, spacing: 3) {
-            Text(sessionText("setup_limit_seconds")).font(.caption2).foregroundStyle(.secondary)
-            TextField("120", text: $draft.timeoutSecondsText).textFieldStyle(.roundedBorder)
-          }
+          limitField("setup_limit_steps", standard: "12", text: $draft.maxTurnsText)
+          limitField("setup_limit_tokens", standard: "160000", text: $draft.maxTokensText)
+          limitField("setup_limit_seconds", standard: "120", text: $draft.timeoutSecondsText)
         }
       } action: {
         Button(sessionText("setup_limit_restore")) {
@@ -88,7 +81,7 @@ struct NativeSetupFields<Automations: View>: View {
           NativeLevelBar(value: draft.autonomy.rawValue, inherited: false, global: false, update: { raw in
             let level = HarnessPatchSpecRequest.Autonomy(rawValue: raw)
             if level.undocumentedValue == nil { draft.autonomy = level }
-          }, title: sessionText("setup_eager"), choices: HarnessPatchSpecRequest.Autonomy.wireValues.map(\.1))
+          }, title: sessionText("setup_eager"), inForm: true, choices: HarnessPatchSpecRequest.Autonomy.wireValues.map(\.1))
         }
         Section {
           automations()
@@ -104,6 +97,15 @@ struct NativeSetupFields<Automations: View>: View {
       }
     }
     .formStyle(.grouped)
+  }
+
+  /// The default shows inside the empty box, so there is one place to type.
+  private func limitField(_ title: String, standard: String, text: Binding<String>) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(sessionText(title)).font(.caption2).foregroundStyle(.secondary)
+      TextField("", text: text, prompt: Text(verbatim: standard)).textFieldStyle(.roundedBorder).labelsHidden()
+        .accessibilityLabel(sessionText(title))
+    }
   }
 
   private func row<Content: View, Action: View>(

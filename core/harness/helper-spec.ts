@@ -35,19 +35,14 @@ export function defaultAssistantDescription(spec: {
 }): string {
   const explicit = spec.description?.trim()
   if (explicit) return explicit
-  const canonical = extractCanonicalRuntimeId(spec.runtimeId)
   const writable = spec.workspacePermission !== 'read_only'
     && (isWritableWorkspacePermission(spec.workspacePermission) || spec.sandboxTier === 'seatbelt_rw')
-  const modeLabel = writable ? 'isolated Git worktree read/write' : 'read-only analysis'
-  if (canonical === 'codex') return `Codex CLI coding & verification assistant (${modeLabel}).`
-  if (canonical === 'claude') return `Claude Code CLI engineering assistant (${modeLabel}).`
-  if (canonical === 'opencode') return `OpenCode CLI repository assistant (${modeLabel}).`
-  if (canonical === 'acp') {
-    const prog = spec.runtimeId.includes(':') ? spec.runtimeId.split(':').slice(1).join(':') : spec.name
-    return `Probed ACP CLI assistant '${prog}' (${modeLabel}).`
-  }
-  const cleanRole = spec.role.trim() || 'assistant'
-  return `${spec.name.trim() || cleanRole} — ${cleanRole} specialist (${modeLabel}).`
+  // The owner reads this in the assistant's settings, and the chief reads it when it chooses whom to send.
+  const canonical = extractCanonicalRuntimeId(spec.runtimeId)
+  const program = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' }[canonical as string]
+  const role = ['assistant', 'chief'].includes(spec.role.trim()) ? '' : spec.role.trim()
+  const about = [role, program && `用 ${program}`].filter(Boolean).join('，')
+  return `${spec.name.trim() || '助手'}${about ? `（${about}）` : ''}：${writable ? '可以改文件，只改自己的副本' : '查资料、看文件，不改任何东西'}。`
 }
 
 export function helperSessionLabel(spec: AgentSpec): string {

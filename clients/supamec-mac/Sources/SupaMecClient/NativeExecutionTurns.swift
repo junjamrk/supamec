@@ -19,6 +19,16 @@ enum ExecutionStatus: String {
     }
   }
 
+  var label: String {
+    switch self {
+    case .working: return sessionText("rtui_running")
+    case .blocked: return sessionText("rtui_blocked")
+    case .idle: return sessionText("rtui_can_continue")
+    case .done: return sessionText("rtui_done")
+    case .failed: return sessionText("rtui_failed")
+    }
+  }
+
   var ended: Bool { self == .done || self == .failed }
   var canResume: Bool { self == .idle || self == .blocked }
 }
@@ -26,7 +36,18 @@ enum ExecutionStatus: String {
 /// One turn card, grouped from the transcript the way the web does (data/runtime-model.js applyExecutionDetail):
 /// each owner message opens a turn, tool calls and tool results are its steps.
 struct ExecutionTurn: Identifiable {
-  enum Status: String { case running, blocked, failed, completed }
+  enum Status: String {
+    case running, blocked, failed, completed
+
+    var label: String {
+      switch self {
+      case .running: return sessionText("rtui_running")
+      case .blocked: return sessionText("rtui_blocked")
+      case .failed: return sessionText("rtui_failed")
+      case .completed: return sessionText("rtui_done")
+      }
+    }
+  }
   struct Step: Hashable {
     let ok: Bool
     let text: String

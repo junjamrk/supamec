@@ -328,6 +328,10 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       })
     }
     const work = route(req, res).catch(error => {
+      // The reply says nothing about the cause, so the log must.
+      if (!(error instanceof BadRequest)) {
+        process.stderr.write(`[supamec][api] ${req.method} ${req.url?.split('?')[0]} failed: ${error instanceof Error ? error.message : String(error)}\n`)
+      }
       json(res, apiErrorSchema, { error: error instanceof BadRequest ? error.message : 'Internal server error' },
         error instanceof BadRequest ? 400 : 500)
     }).finally(() => active.delete(work))

@@ -120,15 +120,19 @@ private struct NativeAutomationRow: View {
 
   var body: some View {
     Button(action: open) {
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: 12) {
-          when.fixedSize()
-          Spacer(minLength: 0)
-          destination.fixedSize()
-        }
-        VStack(alignment: .leading, spacing: 4) {
-          when
-          destination
+      Group {
+        // In the setup form the row is always stacked: see `NativeLevelBar.inForm`.
+        if showAgent {
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+              when.fixedSize()
+              Spacer(minLength: 0)
+              destination.fixedSize()
+            }
+            stacked
+          }
+        } else {
+          stacked
         }
       }
       .padding(.horizontal, 14).padding(.vertical, 10)
@@ -142,6 +146,13 @@ private struct NativeAutomationRow: View {
     .help(sessionText("auto_detail"))
     .accessibilityHint(sessionText("auto_detail"))
     .accessibilityIdentifier("automation.row." + summary.row.routineId)
+  }
+
+  private var stacked: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      when
+      destination
+    }
   }
 
   private var when: some View {

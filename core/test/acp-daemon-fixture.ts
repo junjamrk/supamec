@@ -11,6 +11,8 @@ import type { BootCoreOptions } from '../bootstrap/main-config.ts'
 export type StubStep =
   | { op: 'tools' } | { op: 'exit' }
   | { op: 'fail'; message?: string } | { op: 'reply'; text: string }
+  | { op: 'say'; chunks: string[]; ms?: number } | { op: 'sleep'; ms: number }
+  | { op: 'native'; kind: string; title?: string; input?: Record<string, unknown>; paths?: string[] }
   | { op: 'write'; path: string; text?: string }
   | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string; ask?: boolean; as?: 'codex' }
 
@@ -39,6 +41,7 @@ export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {
         watchAgentSpecs: false, watchWorkspace: false, workspaceDir: workspace,
         acpAgents: ([
           { name: 'stub', env: {} },
+          { name: 'stub-forgets', env: { STUB_FORGETS: '1' } },
           { name: 'stub-silent', env: { STUB_NO_VERDICT: '1' } },
           // Shares its id with a program in the product's table, so Core treats it as a subscription.
           { name: 'gemini', env: {} },

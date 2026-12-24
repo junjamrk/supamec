@@ -13,6 +13,7 @@ let sessions = 0
 let calls = 0
 let requests = 0
 const waiting = new Map()
+let cancelled = false
 const request = (method, params) => new Promise(resolve => {
   const id = `stub-${++requests}`
   waiting.set(id, resolve)
@@ -33,6 +34,27 @@ async function runStep(step, sessionId) {
   if (step.op === 'fail') throw new Error(step.message ?? 'simulated turn error')
   if (step.op === 'exit') process.exit(1)
   if (step.op === 'reply') return step.text
+  // Writes its answer a piece at a time, as a real agent does.
+  if (step.op === 'say') {
+    for (const text of step.chunks) {
+      if (cancelled) break
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+      await new Promise(resolve => setTimeout(resolve, step.ms ?? 0))
+    }
+    return undefined
+  }
+  if (step.op === 'sleep') { await new Promise(resolve => setTimeout(resolve, step.ms)); return '' }
+  // A built-in tool of the agent, such as its shell, that asks before it runs.
+  if (step.op === 'native') {
+    const tool = { toolCallId: `native-${process.pid}-${++calls}`, title: step.title ?? step.kind, kind: step.kind, rawInput: step.input ?? {},
+      ...(step.paths ? { locations: step.paths.map(path => ({ path })) } : {}) }
+    update({ sessionUpdate: 'tool_call', status: 'pending', ...tool })
+    const { outcome } = await request('session/request_permission', { sessionId, toolCall: tool,
+      options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] })
+    log({ asked: step.kind, answer: outcome.optionId ?? outcome.outcome })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: tool.toolCallId, status: outcome.optionId === 'yes' ? 'completed' : 'failed' })
+    return ''
+  }
   if (step.op === 'write') {
     let error
     try { writeFileSync(step.path, step.text ?? 'x') } catch (e) { error = e.code ?? String(e) }
@@ -73,11 +95,14 @@ async function runStep(step, sessionId) {
 async function handle(msg) {
   if (!msg.method) { waiting.get(msg.id)?.(msg.result); waiting.delete(msg.id); return undefined }
   log({ method: msg.method })
+  if (msg.method === 'session/cancel') cancelled = true
   if (msg.id === undefined) return undefined
   if (msg.method === 'initialize') {
     return { protocolVersion: 1, agentInfo: { name: process.env.STUB_NAME ?? 'stub', version: '1.0.0' },
       agentCapabilities: { loadSession: true, mcpCapabilities: { http: true, sse: false } } }
   }
+  // Core keeps Claude Code from writing its settings folder, so a saved session is gone in the next process.
+  if (msg.method === 'session/load' && process.env.STUB_FORGETS) throw Object.assign(new Error('Resource not found'), { code: -32002 })
   if (msg.method === 'session/new' || msg.method === 'session/load') {
     servers = msg.params.mcpServers ?? []
     log({ session: msg.method, cwd: msg.params.cwd, mcp: servers.map(s => s.type ?? 'stdio'), meta: msg.params._meta })
@@ -92,12 +117,20 @@ async function handle(msg) {
   // Core's request to check someone's work. The verdict is the stub's own; the request quotes other scripts.
   const verdict = text.includes('independent read-only Verifier session') && (process.env.STUB_NO_VERDICT ? '[]'
     : '[{"op":"call","name":"finish","args":{"decision":"approve","evidence":"the file says what was asked","groundingScore":0.9}}]')
-  const script = verdict || [...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1)?.[1]
+  // A script inside a script, for an assistant the chief sends, is fenced with %%.
+  const script = verdict || ([...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1) ?? /^.*?%%(\[.*?\])%%/su.exec(text))?.[1]
   let reply = ''
-  for (const step of script ? JSON.parse(script) : []) reply += await runStep(step, sessionId) ?? ''
-  send({ method: 'session/update', params: { sessionId, update: {
+  let said = false
+  cancelled = false
+  for (const step of script ? JSON.parse(script) : []) {
+    const text = await runStep(step, sessionId)
+    if (text === undefined) said = true
+    else reply += text
+  }
+  if (!said || reply) send({ method: 'session/update', params: { sessionId, update: {
     sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply || 'stub answer' },
   } } })
+  if (cancelled) return { stopReason: 'cancelled' }
   return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }
 }
 

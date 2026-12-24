@@ -149,7 +149,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       const spec = store.harness.upsertAgentSpec({ specId: 'spec_builder', owner: OWNER, name: 'Builder', role: 'engineer', runtimeId: 'internal', model: '', defaultCwd: repoDir, sandboxTier: 'seatbelt_rw', workspacePermission: 'accept_edits' })
       assert.equal(hasHelperBinding(spec), true)
       assert.equal(spec.workspaceMode, 'worktree')
-      assert.ok(spec.description?.includes('isolated Git worktree'))
+      assert.ok(spec.description?.includes('只改自己的副本'))
       const renamed = store.harness.upsertAgentSpec({ specId: 'spec_builder', owner: OWNER, name: 'Builder', role: 'reviewer', runtimeId: 'internal', model: '', defaultCwd: repoDir, sandboxTier: 'seatbelt_rw', workspacePermission: 'accept_edits' })
       assert.ok(renamed.description?.includes('reviewer'))
 

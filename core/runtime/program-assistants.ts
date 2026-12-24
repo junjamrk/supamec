@@ -294,7 +294,7 @@ export class ProgramAssistants {
     while (store.harness.getAgentSpec(specId, { includeDeleted: true })) specId = `${prefix}-${suffix++}`
     const spec = store.harness.upsertAgentSpec({
       owner, specId, name: status.label, role: 'assistant', runtimeId: `acp:${status.id}`,
-      description: `Local ${status.label} assistant via ACP with read-only Desk and KB access.`,
+      description: `用这台 Mac 上的 ${status.label} 做事，只读文件，能查消息、待办和工作资料。`,
       avatar: status.id === 'claude-code' ? 'claude' : status.id,
       sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', maxSensitivity: 'normal',
       memoryScope: 'work', autonomy: 'observe',

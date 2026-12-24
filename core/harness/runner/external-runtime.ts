@@ -196,7 +196,8 @@ export async function startExternalAdapterHandle(
       ...(effectiveModel ? { model: effectiveModel } : {}),
       prompt: withPriorTurns(core, session, prompt, Boolean(chief)),
       ...(fallbackHistoryPrefix ? { fallbackHistoryPrefix } : {}),
-      ...(keepWarm ? { fallbackToNewOnLoadFailure: true } : {}),
+      // Core keeps the agent from writing its own settings folder, so its saved session is often gone by the next message.
+      fallbackToNewOnLoadFailure: true,
       systemPrompt,
       sandboxTier: session.sandboxTier,
       maxSensitivity: session.maxSensitivity,
