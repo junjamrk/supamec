@@ -18,6 +18,7 @@ const statusTone = {
   pending: 'badge-warn warn',
   executing: 'badge-neutral gray',
   auto_undo: 'badge-warn warn',
+  handoff: 'badge-warn warn',
   approved: 'badge-green mint',
   rejected: 'badge-neutral gray',
   blocked: 'badge-warn warn',
@@ -26,7 +27,14 @@ const statusTone = {
 
 export function normalizeActionHistoryRow(raw) {
   const resObj = raw?.result && typeof raw.result === 'object' ? raw.result : null
+  const dataObj = (resObj?.data && typeof resObj.data === 'object' ? resObj.data : null)
+    ?? (raw?.data && typeof raw.data === 'object' ? raw.data : null)
+    ?? resObj
   const rawOutcome = raw?.outcome ?? resObj?.outcome ?? raw?.status ?? 'pending'
+  const handoffPending = Boolean(
+    dataObj?.mode === 'broker_handoff_pending' || dataObj?.executedAtBroker === false
+    || resObj?.mode === 'broker_handoff_pending' || resObj?.executedAtBroker === false,
+  )
   const statusMap = {
     pending_owner_approval: 'pending',
     pending: 'pending',
@@ -39,16 +47,18 @@ export function normalizeActionHistoryRow(raw) {
     cancelled_by_undo: 'rejected',
     blocked: 'blocked',
   }
+  const baseStatus = statusMap[rawOutcome] ?? 'pending'
   const redLines = Array.isArray(resObj?.redLines) ? resObj.redLines
     : (Array.isArray(raw?.redLines) ? raw.redLines : [])
   return {
     id: String(raw?.actionLogId ?? raw?.id ?? ''),
     action: String(raw?.actionId ?? raw?.action ?? ''),
     rawOutcome,
-    status: statusMap[rawOutcome] ?? 'pending',
+    handoffPending,
+    status: handoffPending && (baseStatus === 'executed' || baseStatus === 'approved') ? 'handoff' : baseStatus,
     input: raw?.args ?? raw?.input ?? {},
     redLines,
-    reason: resObj?.reason ?? raw?.reason ?? raw?.denialReason ?? '',
+    reason: resObj?.reason ?? raw?.reason ?? raw?.denialReason ?? dataObj?.message ?? dataObj?.note ?? resObj?.message ?? resObj?.note ?? '',
     receipt: resObj?.outboundIntentId ?? raw?.outboundIntentId ?? raw?.receipt ?? '',
     createdAt: raw?.createdAtMs ?? raw?.createdAt ?? Date.now(),
     undoDeadlineMs: resObj?.undoDeadlineMs ?? raw?.undoDeadlineMs ?? null,
@@ -59,7 +69,7 @@ export function normalizeActionHistoryRow(raw) {
 }
 
 export function actionCardHtml(esc, row, declaration) {
-  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper } = row
+  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper, handoffPending } = row
   const review = status === 'pending'
   const undeclared = !declaration
   const canCancelUndo = rawOutcome === 'scheduled_auto_undo'
@@ -67,7 +77,10 @@ export function actionCardHtml(esc, row, declaration) {
   const isMoney = !isPaper && Boolean(declaration?.monetary?.involvesMoney || declaration?.monetary?.risk === 'money' || structuredAmount)
   const time = new Date(createdAt || Date.now()).toLocaleString(isEn() ? 'en-US' : 'zh-CN')
   const payload = JSON.stringify(input ?? {}, null, 2)
-  const badgeKey = status === 'auto_undo' ? 'conv_undo_window' : ('package_' + status)
+  const badgeKey = status === 'auto_undo' ? 'conv_undo_window'
+    : status === 'handoff' ? 'package_handoff_pending'
+    : ('package_' + status)
+  const noteText = reason || (handoffPending ? t('package_handoff_note') : '')
 
   return `<article data-host-action class="mec-focus-card m-card ${review ? 'sx-suggest focus' : ''}">
     <div class="row-wrap m-wrap" style="gap:6px">
@@ -79,7 +92,7 @@ export function actionCardHtml(esc, row, declaration) {
     </div>
     ${structuredAmount ? `<div class="text-xs bold">${esc(structuredAmount.currency ?? 'USD')} ${esc(structuredAmount.amount)}</div>` : ''}
     <pre class="mec-draft-box text-xs mono" style="margin:6px 0;overflow-x:auto">${esc(payload)}</pre>
-    ${reason ? `<div class="text-xs muted">${esc(reason)}</div>` : ''}
+    ${noteText ? `<div class="text-xs ${handoffPending ? 'bold' : 'muted'}">${esc(noteText)}</div>` : ''}
     ${redLines.length ? `<div class="sx-action-warnings">
       <strong>${esc(t('package_red_lines'))}</strong>
       <ul>${redLines.map(code => `<li><code>${esc(code)}</code></li>`).join('')}</ul>

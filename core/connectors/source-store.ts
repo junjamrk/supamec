@@ -46,7 +46,7 @@ export class SourceStore {
 
   ensureBuiltinDeclaration(
     declaration: SourceDeclaration,
-    opts: { readonly trusted?: boolean; readonly localOnly?: boolean; readonly nowMs: number },
+    opts: { readonly trusted?: boolean; readonly localOnly?: boolean; readonly enabled?: boolean; readonly nowMs: number },
   ) {
     const hasTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='declared_sources'").get(),
@@ -54,28 +54,32 @@ export class SourceStore {
     if (!hasTable) return
     const trusted = opts.trusted ?? declaration.trusted
     const localOnly = opts.localOnly ?? declaration.localOnly
+    const enabled = opts.enabled !== false
     this.db.prepare(`
       INSERT OR IGNORE INTO declared_sources (
         owner, source_id, origin, transport, declaration_json, mcp_mapping_json,
         config_json, trusted, local_only, enabled, history_consent_status,
         history_budget_json, sample_verification_json, schedule_updated_at_ms, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, 'builtin', 'builtin_connector', ?, NULL, '{}', ?, ?, 1, 'pending', ?, NULL, ?, ?, ?)
+      ) VALUES (?, ?, 'builtin', 'builtin_connector', ?, NULL, '{}', ?, ?, ?, 'pending', ?, NULL, ?, ?, ?)
     `).run(
       this.owner,
       declaration.id,
       JSON.stringify({ ...declaration, origin: 'builtin', trusted, localOnly }),
       trusted ? 1 : 0,
       localOnly ? 1 : 0,
+      enabled ? 1 : 0,
       declaration.initialHistoryBudget ? JSON.stringify(declaration.initialHistoryBudget) : null,
       opts.nowMs,
       opts.nowMs,
       opts.nowMs,
     )
-    this.db.prepare(`
-      UPDATE declared_sources
-      SET enabled = 1, updated_at_ms = ?
-      WHERE owner = ? AND source_id = ? AND origin = 'builtin'
-    `).run(opts.nowMs, this.owner, declaration.id)
+    if (enabled) {
+      this.db.prepare(`
+        UPDATE declared_sources
+        SET enabled = 1, updated_at_ms = ?
+        WHERE owner = ? AND source_id = ? AND origin = 'builtin'
+      `).run(opts.nowMs, this.owner, declaration.id)
+    }
   }
 
   disableBuiltinDeclaration(id: string) {

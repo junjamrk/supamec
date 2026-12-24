@@ -601,7 +601,8 @@ export class McpSourceService {
       const outcomes = this.bridge.ingestItems(owner, sourceId, gated.items, {
         nowMs: now,
         cursorUpdate: {
-          cursor: nextCursor ?? priorCursor?.cursor ?? null,
+          // Reset terminal pagination cursor to null when cursorBinding is active so next poll doesn't stick on last page (#145.3).
+          cursor: mapping.cursorBinding ? (nextCursor ?? null) : (priorCursor?.cursor ?? null),
           watermarkMs: maxOccurred,
           expectedCursor: priorCursor?.cursor ?? null,
           expectedGeneration: priorCursor?.generation ?? 0,

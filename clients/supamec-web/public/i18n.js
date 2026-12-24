@@ -2763,6 +2763,8 @@ const DICT = {
     source_budget_unavailable: '无法获取历史回溯额度预览，当前仅支持实时消息（不读取历史）。',
     onboard_usage_failed: '无法读取实时用量数据',
     store_update_v2: '升级应用',
+    package_handoff_pending: '待券商手动执行',
+    package_handoff_note: '已通过人工闸门，未绑定实盘券商连接器，请在券商端手动执行。',
   },
 
   en: {
@@ -5520,6 +5522,8 @@ const DICT = {
     source_budget_unavailable: 'Could not load history backfill budget preview; only live messages (no history backfill) can be chosen right now.',
     onboard_usage_failed: 'Could not load live usage metrics',
     store_update_v2: 'Update app',
+    package_handoff_pending: 'Manual Broker Handoff',
+    package_handoff_note: 'Approved via OutboundGate, no live broker connector bound — execute manually at your broker.',
   },
 }
 

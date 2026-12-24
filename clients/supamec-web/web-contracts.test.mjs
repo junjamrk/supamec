@@ -677,6 +677,36 @@ test('Round-3 P1/P2 regressions: V1 vs V2 detection, 4 MiB HTML, guest generatio
   assert(paperCardHtml.includes('badge-green'), 'paper trade card must show green paper simulation badge (#137.4)')
   assert(!paperCardHtml.includes('badge-warn'), 'paper trade card must not show live real-money warning badge (#137.4)')
 
+  // 11. Broker handoff action history rows (#145.4): never render unexecuted broker handoff as green Executed
+  const handoffNested = normalizeActionHistoryRow({
+    actionLogId: 'alog_live_1',
+    actionId: 'place_live_order',
+    outcome: 'executed',
+    simulatedPaperExecution: false,
+    structuredAmount: { currency: 'USD', amount: 1850 },
+    result: { data: { mode: 'broker_handoff_pending', executedAtBroker: false, message: 'Execute manually at broker' } },
+  })
+  assert.equal(handoffNested.status, 'handoff')
+  assert.equal(handoffNested.handoffPending, true)
+  assert.equal(handoffNested.reason, 'Execute manually at broker')
+  const handoffDirect = normalizeActionHistoryRow({
+    actionLogId: 'alog_live_2',
+    actionId: 'place_live_order',
+    outcome: 'executed',
+    simulatedPaperExecution: false,
+    result: { ok: true, mode: 'broker_handoff_pending', executedAtBroker: false, note: 'No live brokerage connector is bound' },
+  })
+  assert.equal(handoffDirect.status, 'handoff')
+  assert.equal(handoffDirect.reason, 'No live brokerage connector is bound')
+  const handoffCard = actionCardHtml(esc, handoffNested, {
+    id: 'place_live_order',
+    title: '实盘门控下单',
+    monetary: { involvesMoney: true, tradingMode: 'live_ask_every_time' },
+  })
+  assert(handoffCard.includes('badge-warn warn'), 'broker_handoff_pending must render warning badge, not green executed (#145.4)')
+  assert(!handoffCard.includes('badge-green mint'), 'broker_handoff_pending must never render green executed badge (#145.4)')
+  assert(handoffCard.includes('Execute manually at broker'))
+
   const dupTrees = [
     { id: 'code:worktree:wt1', kind: 'worktree', scenario: 'code', repository: 'workspace', remote: false, name: '画布派工', attention: 'needs', count: 1, runIds: ['run_1'], executions: [] },
     { id: 'code:worktree:wt2', kind: 'worktree', scenario: 'code', repository: 'workspace', remote: false, name: '画布派工', attention: 'needs', count: 1, runIds: ['run_1'], executions: [] },

@@ -170,7 +170,8 @@ export class GenericSourceDrivers {
       const cursorPath = typeof registered.config.nextCursorPath === 'string' ? registered.config.nextCursorPath : ''
       if (cursorPath) {
         const nextVal = resolveDotPath(parsed, cursorPath)
-        if (nextVal != null && String(nextVal).trim()) nextCursor = String(nextVal).trim()
+        // Reset terminal pagination cursor to null so next poll starts cleanly from page 1 (#145.3).
+        nextCursor = nextVal != null && String(nextVal).trim() ? String(nextVal).trim() : null
       }
     }
 
@@ -311,7 +312,7 @@ export class GenericSourceDrivers {
     const outcomes = this.bridge.ingestItems(owner, sourceId, items, {
       nowMs: now,
       cursorUpdate: {
-        cursor: body.nextCursor ?? prior?.cursor ?? null,
+        cursor: 'nextCursor' in body ? (body.nextCursor && String(body.nextCursor).trim() ? String(body.nextCursor).trim() : null) : (prior?.cursor ?? null),
         watermarkMs: now,
         expectedCursor: prior?.cursor ?? null,
         expectedGeneration: prior?.generation ?? 0,

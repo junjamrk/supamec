@@ -152,48 +152,14 @@ export class SourceService {
     this.writeEnabled = next
     if (!this.catalog || this.abort.signal.aborted) return
 
+    this.syncDeliveries()
     if (!next) {
       const draining: Promise<void>[] = []
-      for (const entry of this.catalog.values()) {
-        if (entry.mounted?.link.writable) {
-          entry.mounted.link = { ...entry.mounted.link, writable: false }
-        }
-      }
-      this.syncDeliveries()
       for (const entry of this.catalog.values()) {
         if (entry.mounted?.draining) draining.push(entry.mounted.draining)
       }
       await Promise.allSettled(draining)
-      return
     }
-
-    const reconnects: Promise<void>[] = []
-    for (const entry of this.catalog.values()) {
-      const { adapter, mounted } = entry
-      if (!mounted || currentState(entry).phase !== 'connected') continue
-      if (adapter.identity !== 'owner' || !adapter.capabilities.send) continue
-      if (mounted.link.writable) continue
-      if (mounted.link.connector.ownerDeliveryEnabled) {
-        const writable = Boolean(this.host.router)
-        mounted.link = { ...mounted.link, writable }
-        if (writable) this.host.store.register(adapter.id, adapter.name)
-      } else {
-        const saved = this.host.store.get(adapter.id)
-        const account = adapter.setup.account(this.host.vault)
-        if (!saved || saved.retiring || !account) continue
-        reconnects.push(
-          this.serial(adapter.id, async current => {
-            if (!this.writeEnabled || !current.mounted || current.mounted.link.writable) return
-            const prevConn = current.mounted.link.connector
-            await this.stop(current)
-            await prevConn.close?.().catch(() => {})
-            await this.open(current, account, { installation: saved.installation, failures: 0 })
-          }).catch(() => {}),
-        )
-      }
-    }
-    if (reconnects.length > 0) await Promise.allSettled(reconnects)
-    this.syncDeliveries()
   }
 
   /** Trigger bounded backfill immediately on an already-connected source after history consent approval (#137). */
@@ -321,6 +287,15 @@ export class SourceService {
     }
     for (const { adapter, mounted } of this.entries.values()) {
       if (!mounted) continue
+      // Recompute live writability for ALL mounted sources (including temporarily recovering ones) without tearing down read-only feeds (#145.2).
+      const wantWritable = Boolean(
+        this.host.router && this.writeEnabled && this.host.writeCapable !== false
+        && mounted.link.connector.ownerDeliveryEnabled && adapter.identity === 'owner' && adapter.capabilities.send,
+      )
+      if (mounted.link.writable !== wantWritable) {
+        mounted.link = { ...mounted.link, writable: wantWritable }
+        if (wantWritable) this.host.store.register(adapter.id, adapter.name)
+      }
       const { link } = mounted
       const readersReady = (adapter.deliversFor ?? []).every(name => ready.get(name)?.link.member === link.member)
       if (link.writable && ready.has(adapter.connectorId) && readersReady) {
@@ -337,6 +312,8 @@ export class SourceService {
     const { owner, clock, vault, live, configs, store, router } = this.host
     // Keep connector grantVersion & ownerDeliveryEnabled stable across observe <-> live toggles when host is writeCapable (#134/#135).
     const connectWritable = Boolean(this.host.writeCapable ?? this.writeEnabled)
+    const hadPriorInstall = Boolean(store.get(adapter.id))
+    let installedHere = false
     apply(entry, { type: 'start' })
     const config = configs?.[adapter.id] ?? configs?.[adapter.connectorId] ?? configs?.[adapter.platform]
     let client: UserSessionConnector | undefined
@@ -369,6 +346,13 @@ export class SourceService {
       }
       verifyAccount()
       if (restore) restore.version ??= version
+      // Seed pending declaration with enabled=false BEFORE feed.start() so B6 consent blocks unapproved initial backfill without creating phantom enabled sidebar rows (#145.1).
+      store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+        enabled: false,
+        nowMs: clock.now().getTime(),
+      })
       if (adapter.capabilities.history || adapter.capabilities.realtime) {
         feed = this.host.mount(adapter.connectorId, connector, member, version, this.syncDeliveries)
         await feed.start()
@@ -377,12 +361,7 @@ export class SourceService {
       }
       this.abort.signal.throwIfAborted()
       const installation = store.install(adapter.id, member, clock.now().getTime())
-      // Defer registering/enabling built-in declaration until open()/me()/feed.start() all succeed (#137).
-      store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
-        trusted: adapter.trusted,
-        localOnly: effectiveLocalOnly,
-        nowMs: clock.now().getTime(),
-      })
+      installedHere = !hadPriorInstall
       // Re-read LIVE this.writeEnabled after async open/feed.start so concurrent toggles are reconciled accurately (#135.1).
       const writable = Boolean(
         router && this.writeEnabled && this.host.writeCapable !== false
@@ -392,6 +371,13 @@ export class SourceService {
       entry.mounted = { link: { adapter, connector, member, version, installation, writable }, feed }
       apply(entry, { type: 'ready', account })
       this.syncDeliveries()
+      // Enable built-in declaration ONLY after open()/feed.start()/store.install()/syncDeliveries() all succeed (#145.1).
+      store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+        enabled: true,
+        nowMs: clock.now().getTime(),
+      })
       feed?.resumeProjections?.()
     } catch (error) {
       const link = feed?.link?.()
@@ -399,6 +385,10 @@ export class SourceService {
         : error instanceof ConnectorSetupError && error.status === 409 ? 'account'
         : feed ? feedFailure(link) ?? 'archive' : 'transport'
       apply(entry, { type: 'error', reason })
+      if (installedHere && !hadPriorInstall) {
+        store.retire(adapter.id)
+        store.remove(adapter.id)
+      }
       if (!restore && !store.get(adapter.id)) store.disableBuiltinDeclaration?.(adapter.id)
       if (entry.mounted) await this.stop(entry)
       else await feed?.stop()
