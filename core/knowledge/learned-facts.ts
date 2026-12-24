@@ -53,6 +53,10 @@ export interface LearnFactsInput {
   owner: string
   streamSensitivity?: (stream: Ref) => SensitivityLevel
   stillAllowed?: () => boolean
+  /** Reads instead of the source chosen for background reading. */
+  models?: ReadingModels
+  /** Whether that source may read chats. What the owner told the Chief is read either way. */
+  chats?: boolean
   nowMs: number
 }
 
@@ -69,7 +73,7 @@ export interface LearnFactsResult {
  */
 export async function learnFacts(input: LearnFactsInput): Promise<LearnFactsResult> {
   let learned = 0
-  for (const source of [conversationStatements, chiefStatements]) {
+  for (const source of input.chats === false ? [chiefStatements] : [conversationStatements, chiefStatements]) {
     for (let batch = 0; batch < MAX_BATCHES; batch += 1) {
       const result = await learnBatch(input, source)
       learned += result.learned
@@ -93,7 +97,7 @@ async function learnBatch(input: LearnFactsInput, source: Source): Promise<Learn
     if (last > progress.after) saveProgress(store, owner, source.job, last, false, nowMs)
     return { learned: 0, done }
   }
-  const models: ReadingModels | undefined = store.context.services.readingModels
+  const models: ReadingModels | undefined = input.models ?? store.context.services.readingModels
   if (!models?.describe()?.available) return { learned: 0, waiting: 'no_reading_source', done: true }
 
   const known = knownFacts(store, owner, statements)

@@ -30,7 +30,9 @@ function fingerprint({ bundle, existingPages }: Evidence, processed = new Set<st
 }
 
 export async function prepareNightly(host: Host, brain: BrainKind, input: RunDreamInput, now: number) {
-  const { store, dualBrain, nightlyReading } = host
+  const { store, dualBrain } = host
+  const nightlyReading = input.reader ?? host.nightlyReading
+  const reader = () => input.reader?.models ?? store.context.services.readingModels
   const { owner } = input
   const scope = nightlyScope(store, owner, brain, nightlyReading?.streamSensitivity)
   const details = { store, dualBrain, owner, scope, streamSensitivity: nightlyReading?.streamSensitivity }
@@ -42,7 +44,7 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
   const nothingNew = !evidence.hasSignalData || (!report.reason && report.matches(key))
 
   // The product uses the designated reader. An embedded caller may supply its own isolated port.
-  const models = store.context.services.readingModels
+  const models = reader()
   const target = nightlyReading && models?.describe()
   const fallbackAgentPort = input.modelPort
     ?? ((store.context.services as { modelRouter?: NightlyPort }).modelRouter)
@@ -55,7 +57,7 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
     return skip()
   }
   const allowed = () => !blocked && scope.current() && !store.knowledgeJournal.isMemoryPaused(owner).paused &&
-    input.stillAllowed?.() !== false && (!nightlyReading || (store.context.services.readingModels === models &&
+    input.stillAllowed?.() !== false && (!nightlyReading || (reader() === models &&
       models?.describe()?.judge === target?.judge && (brain === 'private' || evidence.bundle.recentEvents.every(row => {
         const ref = streamSchema.safeParse(row.stream)
         return !ref.success || nightlyReading.streamSensitivity?.(ref.data) !== 'l4'

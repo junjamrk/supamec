@@ -33,6 +33,31 @@ describe('the nightly job in agent mode', () => {
     assert.equal(brain.calls.filter(c => c.purpose === 'nightly').length, 1, JSON.stringify(caughtUp).slice(0, 400))
   })
 
+  it('runs on the Chief\'s agent when the owner presses Run with background reading off, without the chats, and says what it did', async (t) => {
+    const facts = (text: string) => /short answers/u.test(text) ? { about: 'owner', topic: 'style', fact: 'Likes short answers' } : undefined
+    const brain = await bootBrain(t, learner(facts))
+    const { store, owner } = brain
+    const said = () => {
+      const scheduler = brain.daemon.routineScheduler()!
+      const [run] = scheduler.listRuns(owner, scheduler.listRoutines(owner).find(row => row.match?.builtin === 'dream')!.routineId)
+      return run && 'result' in run ? run.result : ''
+    }
+    store.harness.upsertDurableRequest({ owner, scope: 'chief_ask', requestId: 'a', status: 'completed', bootEpoch: 'test', mainQuestion: 'I like short answers', nowMs: brain.clock.now().getTime() })
+    await brain.runNightly()
+    assert.match(said(), /幕僚用的程序现在不能用/u, 'no agent answers, and the result says so')
+
+    const present: string[] = []
+    const { readingModels } = store.context.services
+    readingModels!.using = choice => { present.push(choice.id); return Object.assign(Object.create(brain.reader), { available: () => true }) }
+    await brain.runNightly()
+    assert.deepEqual(present, ['claude-code'])
+    assert.match(said(), /整理完成：记下 1 条事实，更新 1 页/u)
+    assert.match(said(), /聊天没有读/u)
+    assert.match(brain.daemon.dualBrain()!.readPage('work', 'system/about-you', 'owner')!.compiledTruth, /Likes short answers/u)
+    await brain.runNightly()
+    assert.match(said(), /没有要记的新东西/u)
+  })
+
   it('gives the scheduled 03:00 job the reader', async (t) => {
     const brain = await bootBrain(t, () => nothing)
     brain.connectReader()
@@ -139,6 +164,21 @@ describe('facts learned from conversations', () => {
     assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1)
     await brain.runNightly()
     assert.equal(brain.calls.filter(c => c.purpose === 'learn_facts').length, 1, 'nothing is read twice')
+  })
+})
+
+describe('undoing an upkeep run', () => {
+  const canUndo = async (brain: Brain) =>
+    ((await brain.api('/api/learning/feed')).items as Array<{ kind: string, canUndo: boolean }>).some(item => item.kind === 'dream' && item.canUndo)
+  it('stays possible after an assistant wrote a note or another page changed, until its own page changes', async (t) => {
+    const brain = await bootBrain(t, () => nothing)
+    const dual = brain.daemon.dualBrain()!
+    await keepNote(brain)
+    await brain.api('/api/memory/dream', { body: { brain: 'work', pages: [{ slug: 'projects/zephyr', title: 'Zephyr', compiledTruth: 'Zephyr ships in May.' }] } })
+    brain.daemon.memoryRouter()!.writeNote({ owner: brain.owner, specId: 'x', writerClearance: 'normal', section: 'fact', key: 'k', value: 'A note', at: brain.clock.now().getTime() })
+    assert.ok(await canUndo(brain), 'a note beside the pages')
+    await dual.writePage({ brain: 'work', slug: 'projects/zephyr', title: 'Zephyr', compiledTruth: 'Zephyr ships in June.', trustTag: 'agent_dreamed', sensitivity: 'normal', caller: 'owner' })
+    assert.equal(await canUndo(brain), false, 'its page has changed since')
   })
 })
 
