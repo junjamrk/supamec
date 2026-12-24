@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
@@ -121,5 +122,77 @@ describe('runs survive a restart', () => {
     await after.engine.resumeRun(run.runId)
     await until(() => after.agent.started.length === 2, 'both sessions')
     assert.deepEqual(new Set(after.agent.started.map(s => s.sessionId)), new Set([working.sessionId, queued.sessionId]))
+  })
+})
+
+/** A repository on a feature branch, so a diff against `main` alone would show changes nobody made in this run. */
+function repository(dir: string, files: Record<string, string>): string {
+  const repo = join(dir, 'repo')
+  mkdirSync(repo, { recursive: true })
+  const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { stdio: 'ignore' })
+  const write = (name: string, body: string) => { writeFileSync(join(repo, name), body) }
+  git('init', '-b', 'main')
+  write('README.md', '# repo\n')
+  git('add', '.'); git('commit', '-m', 'base')
+  git('checkout', '-b', 'feature')
+  for (const [name, body] of Object.entries(files)) write(name, body)
+  git('add', '.'); git('commit', '--allow-empty', '-m', 'feature')
+  return repo
+}
+
+describe('a writable task completes on what the host can see', () => {
+  /** Runs one writer with a dependent task behind it, on the default checks. */
+  async function runWriter(t: TestContext, files: Record<string, string>, edit: (worktree: string) => void) {
+    const { boot, dir } = setup(t)
+    const core = boot(4)
+    const repo = repository(dir, files)
+    const { run } = core.engine.startRun({ owner, title: 'write then follow' })
+    const { sessions, tasks } = await core.engine.spawn({
+      runId: run.runId, mode: 'tasks', role: 'worker', runtimeId: 'acp:worker', source: 'owner_ui', cwd: repo,
+      workspaceMode: 'worktree', sandboxTier: 'seatbelt_rw', autoStart: true,
+      tasks: [{ taskId: 'write', title: 'write' }, { taskId: 'follow', title: 'follow', dependsOn: ['write'] }],
+    } as Parameters<typeof core.engine.spawn>[0])
+    const writer = sessions[tasks.findIndex(task => task.taskId === 'write')]!.sessionId
+    await until(() => core.agent.started.some(s => s.sessionId === writer), 'the writer')
+    edit(core.agent.started[0]!.worktreePath!)
+    core.agent.finish(writer, 'finished')
+    await core.engine.waitForSessionIdle(writer, 60_000)
+    await until(() => core.agent.started.length === 2 || core.store.harness.getSession(writer)!.state === 'blocked', 'the outcome')
+    return { task: core.store.harness.getTask('write')!, writer: core.store.harness.getSession(writer)!, dependentStarted: core.agent.started.length === 2 }
+  }
+
+  it('finishes a document as done and unverified, and starts the next task', async (t) => {
+    const done = await runWriter(t, {}, tree => writeFileSync(join(tree, 'plan.md'), '# Plan\n'))
+    assert.equal(done.task.status, 'done')
+    assert.match(done.task.resultSummary!, /^\[未核对/u)
+    assert.equal(done.dependentStarted, true)
+  })
+
+  it('does not count a check that cannot run here against the change', async (t) => {
+    const done = await runWriter(t, { 'package.json': '{"scripts":{"test":"missing-test-runner"}}' }, tree => writeFileSync(join(tree, 'a.js'), '1\n'))
+    assert.equal(done.task.status, 'done')
+    assert.match(done.task.resultSummary!, /^\[未核对.*npm test/u)
+    assert.equal(done.dependentStarted, true)
+  })
+
+  it('blocks when the change breaks a check that passed before it', async (t) => {
+    const files = { 'package.json': '{"scripts":{"test":"grep -q good value.txt"}}', 'value.txt': 'good\n' }
+    const broken = await runWriter(t, files, tree => writeFileSync(join(tree, 'value.txt'), 'bad\n'))
+    assert.equal(broken.writer.state, 'blocked')
+    assert.equal(broken.task.status, 'claimed')
+    assert.equal(broken.dependentStarted, false)
+  })
+
+  it('is verified only by a passing check', async (t) => {
+    const files = { Makefile: 'test:\n\tgrep -q good value.txt\n', 'value.txt': 'good\n' }
+    const done = await runWriter(t, files, tree => writeFileSync(join(tree, 'value.txt'), 'still good\n'))
+    assert.equal(done.task.status, 'done')
+    assert.equal(done.task.resultSummary, 'finished')
+  })
+
+  it('stays blocked when a writer changed nothing', async (t) => {
+    const idle = await runWriter(t, { 'feature.txt': 'already here\n' }, () => {})
+    assert.equal(idle.writer.state, 'blocked')
+    assert.equal(idle.dependentStarted, false)
   })
 })

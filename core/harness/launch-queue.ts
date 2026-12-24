@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain-memory-controls.ts'
 import { computeRunCosts, isHarnessRunPaused } from './run-controls.ts'
-import type { HarnessSession } from './schema.ts'
+import { isExternalCliRuntime, type HarnessSession } from './schema.ts'
 import type { HarnessCoreState, LaunchSessionInput, QueuedSessionLaunch } from './types.ts'
 
 interface LaunchQueueOptions {
@@ -201,6 +201,8 @@ export function drainConcurrencyQueue(
       continue
     }
     if (isHarnessRunPaused(core, run.runId)) continue
+    // Installed programs register after boot, so a missing runtime means "not yet", not "failed".
+    if (isExternalCliRuntime(sess.runtimeId) && !core.resolveRuntimeAdapter(sess.runtimeId)) continue
     const costs = computeRunCosts(core, run)
     if (costs.budgetExceeded) {
       core.launchQueue.remove(item.sessionId)

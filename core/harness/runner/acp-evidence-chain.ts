@@ -1,5 +1,6 @@
 import { evidenceId, evidenceTier, judgeEvidence, outcomeEvidenceSchema, type OutcomeEvidence, type Verdict } from '../../evidence/outcome.ts'
 import { collectWorktreeEvidence } from '../coding-evidence.ts'
+import { branchStartSha } from '../host-checks.ts'
 import type { HarnessSession } from '../schema.ts'
 import type { HarnessCoreState } from '../types.ts'
 
@@ -45,8 +46,12 @@ export async function recordAgentTurnEvidence(core: HarnessCoreState, turn: Agen
       baseSha: turn.baseSha,
       subject,
       commitMessage: `supamec: ${session.role} turn in ${session.runId}/${session.sessionId}`,
-      testCommand: () => core.codingExecutor.testCommand?.(session.worktreePath!, turn.baseSha!) ?? null,
+      testCommand: () => core.codingExecutor.testCommand?.(session.worktreePath!, branchStartSha(session.worktreePath!) ?? turn.baseSha!) ?? null,
       nowMs: core.nowMs,
+      onUnusableCheck: check => core.emitAndRecordEvent({
+        runId: session.runId, sessionId: session.sessionId, kind: 'evidence.check_unusable',
+        payload: check, nowMs: core.nowMs(),
+      }),
       onProbeError: (probe, error) => core.emitAndRecordEvent({
         runId: session.runId,
         sessionId: session.sessionId,

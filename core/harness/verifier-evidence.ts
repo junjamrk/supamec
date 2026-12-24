@@ -8,7 +8,7 @@ import {
   type Verdict,
 } from '../evidence/outcome.ts'
 import { diffWorktree, type WorktreeDiffResult } from '../workspace/worktree-manager.ts'
-import { isWorktreeDirty, runHostTests } from './coding-evidence.ts'
+import { branchStartSha, isWorktreeDirty, runHostTests, type HostTestResult } from './host-checks.ts'
 import type { HarnessCoreState } from './types.ts'
 
 const DIFF_EXCERPT_CHARS = 4_000
@@ -23,6 +23,8 @@ export interface ChildWorkReview {
   refs: string[]
   /** Verdict over the machine evidence, or null when no child changed a worktree. */
   verdict: Verdict['state'] | null
+  /** Why a repository's own check proved nothing, when it has one. */
+  unusableCheck?: string
 }
 
 function listAllRunEvents(core: HarnessCoreState, runId: string, kind?: string) {
@@ -48,6 +50,16 @@ function recordedTestRuns(core: HarnessCoreState, runId: string): Map<string, Te
   return bySha
 }
 
+/** Checks already found to prove nothing, keyed by the commit they ran against. */
+function recordedUnusableChecks(core: HarnessCoreState, runId: string): Map<string, HostTestResult> {
+  const bySha = new Map<string, HostTestResult>()
+  for (const event of listAllRunEvents(core, runId, 'evidence.check_unusable')) {
+    const check = event.payload as HostTestResult
+    if (check.sha) bySha.set(check.sha, check)
+  }
+  return bySha
+}
+
 /**
  * Gathers what the run's child sessions actually changed, straight from their worktrees, and the
  * host's own test results for each change (re-running them when none was recorded for that commit).
@@ -58,6 +70,8 @@ export async function reviewChildWork(
   excludeSessionIds: readonly string[] = [],
 ): Promise<ChildWorkReview> {
   const recorded = recordedTestRuns(core, runId)
+  const unusable = recordedUnusableChecks(core, runId)
+  let unusableCheck: string | undefined
   const sessionEvents = listAllRunEvents(core, runId, 'evidence.recorded')
   const evidence: OutcomeEvidence[] = []
   const lines: string[] = []
@@ -92,7 +106,8 @@ export async function reviewChildWork(
     let diff: WorktreeDiffResult | null = null
     let dirty = false
     try {
-      diff = diffWorktree(workspacePath)
+      const startSha = session.worktreePath ? branchStartSha(session.worktreePath) : undefined
+      diff = diffWorktree(workspacePath, startSha ? { baseSha: startSha } : {})
       dirty = isWorktreeDirty(workspacePath)
     } catch {
       diff = null
@@ -127,10 +142,20 @@ export async function reviewChildWork(
       })
     }
     let test: TestRun | undefined = dirty ? undefined : recorded.get(diff.headSha)
+    let checkNote = 'no host test command for this repository'
     if (!test) {
       const command = core.codingExecutor.testCommand?.(worktreePath, diff.baseSha)
-      if (command) {
-        const res = await runHostTests(worktreePath, command)
+      const known = dirty ? undefined : unusable.get(diff.headSha)
+      const res = command ? known ?? await runHostTests(worktreePath, command, diff.baseSha) : undefined
+      if (res?.kind === 'unusable') {
+        unusableCheck = `${res.command}: ${res.reason}`
+        checkNote = `not usable (${unusableCheck})`
+        if (!known) {
+          core.emitAndRecordEvent({
+            runId, sessionId: session.sessionId, kind: 'evidence.check_unusable', payload: res, nowMs: core.nowMs(),
+          })
+        }
+      } else if (res) {
         test = {
           kind: 'test_run', subject, observedAt: core.nowMs(), source: `test:${res.command}${res.sha ? `@${res.sha}` : ''}`,
           command: res.command, exitCode: res.exitCode, rerunByHost: true, ...(res.sha ? { sha: res.sha } : {}),
@@ -150,7 +175,7 @@ export async function reviewChildWork(
       `- session ${session.sessionId} (${session.role}), workspace ${worktreePath} (${session.worktreePath ? 'worktree' : 'inherit'})`,
       `  HEAD ${diff.headSha.slice(0, 12)}${dirty ? ' + uncommitted changes' : ''} vs base ${diff.baseSha.slice(0, 12)}, diff ${diff.diffIdentity.slice(0, 16)}`,
       `  files: ${files.join('; ')}${diff.files.length > MAX_LISTED_FILES ? `; ... ${diff.files.length - MAX_LISTED_FILES} more` : ''}`,
-      test ? `  host test re-run \`${test.command}\`${test.sha ? ` @${test.sha.slice(0, 12)}` : ''}: exit ${test.exitCode}` : '  host test re-run: no host test command for this repository',
+      test ? `  host test re-run \`${test.command}\`${test.sha ? ` @${test.sha.slice(0, 12)}` : ''}: exit ${test.exitCode}` : `  host test re-run: ${checkNote}`,
       '  diff excerpt:',
       diff.unifiedDiff.slice(0, DIFF_EXCERPT_CHARS),
     )
@@ -164,5 +189,6 @@ export async function reviewChildWork(
     evidence,
     refs: evidence.map((e) => e.source),
     verdict: judgeEvidence(evidence).state,
+    ...(unusableCheck ? { unusableCheck } : {}),
   }
 }

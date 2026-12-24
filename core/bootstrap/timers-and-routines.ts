@@ -258,6 +258,7 @@ export function startEngineBackgroundTimers(params: {
         for (const r of runningRuns) {
           refs.harness?.detectStalls(r.runId)
         }
+        refs.harness?.resumeQueuedLaunches()
       } catch {
         // Stall poll must never terminate the daemon.
       }

@@ -13,7 +13,7 @@ import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
-import { packageTestCommand } from '../coding-evidence.ts'
+import { repositoryTestCommand } from '../host-checks.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import { LaunchQueue } from '../launch-queue.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
@@ -336,7 +336,7 @@ export function createHarnessCoreState(
     },
     worktreePreparer,
     remoteWorkspacePreparer,
-    codingExecutor: { testCommand: packageTestCommand, ...options.codingExecutor },
+    codingExecutor: { testCommand: repositoryTestCommand, ...options.codingExecutor },
     terminateProcess: options.terminateProcess ?? ((pid, pgid) => terminateProcessGroup(pid, pgid)),
     runCanaryProbeOnSpawn: options.runCanaryProbeOnSpawn ?? true,
     memoryRouter: options.memoryRouter,

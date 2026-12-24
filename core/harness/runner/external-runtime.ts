@@ -22,7 +22,7 @@ import {
 } from '../../runtime/warm-acp-bridge.ts'
 import { isWarmCapableAdapter } from '../../runtime/warm-acp-pool.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
-import { worktreeHead } from '../coding-evidence.ts'
+import { worktreeHead } from '../host-checks.ts'
 import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
 import { createAcpPermissionBridge } from './acp-permissions.ts'
 import {
