@@ -12,7 +12,7 @@ import {
   type VerifiedAppBundle,
 } from './app-distribution.ts'
 import { lintAppForPublish, lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
-import { claimAppId, type AcceptedPublisherChange } from './app-publishers.ts'
+import { BUNDLED_PUBLISHER, claimAppId, type AcceptedPublisherChange } from './app-publishers.ts'
 import type { AppRegistryService } from './app-registry.ts'
 import { diffGrant, requestSnapshotApproval } from './app-grants.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
@@ -209,14 +209,14 @@ export async function installDirectoryAppFromRegistry(
     const manifest: DirectoryAppManifest = {
       ...validated.manifest,
       provenance: 'signed_package',
-      packageSignature: { snapshotSha256: validated.snapshotSha256, publicKeyId: found.publisherKeyId },
+      packageSignature: { snapshotSha256: validated.snapshotSha256, publicKeyId: BUNDLED_PUBLISHER },
     }
     await deps.withActivationLock(entry.id, () =>
       withTransactionalDirectoryReplace(
         srcDir,
         destDir,
         async (installedDir) => {
-          claimAppId(deps.storage, deps.owner, entry.id, found.publisherKeyId, input.acceptedPublisher)
+          claimAppId(deps.storage, deps.owner, entry.id, BUNDLED_PUBLISHER, input.acceptedPublisher)
           await deps.registerInstalledUnlocked({
             owner: deps.owner,
             directoryPath: installedDir,

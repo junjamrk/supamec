@@ -1,16 +1,16 @@
 {
   "protocol": "supamec.app.v2",
   "id": "stock-desk",
-  "name": "实时股票观察台",
-  "version": "1.0.0",
+  "name": "股票观察台（演示数据）",
+  "version": "1.1.0",
   "author": "SupaMec",
-  "description": "三标签实时行情、模拟盘/门控交易台与止损预警应用。交易默认模拟盘，真实下单每次询问且受单应用限额保护；止损异动自动上报幕僚收件箱。",
+  "description": "演示应用：价格由程序生成，不是真实行情，请勿据此交易。含行情、模拟盘和止损预警三个标签页；跌破你设的止损线时会提醒你和幕僚。",
   "provenance": "builtin_sample",
   "zeroNpmInstall": true,
   "tabs": [
     {
       "id": "watchlist",
-      "title": "实时行情",
+      "title": "行情（演示数据）",
       "entryPath": "ui/watchlist.html",
       "icon": "chart.line.uptrend.xyaxis",
       "default": true
@@ -127,11 +127,16 @@
       "exposeToChief": true
     }
   ],
+  "alerts": [
+    {
+      "eventName": "stop_loss_crossed",
+      "title": "跌破止损线",
+      "description": "某只股票的演示价格跌到你设的止损线以下。"
+    }
+  ],
   "permissions": {
     "egressDomains": [],
     "sourceIdsReadOnly": [],
-    "accountBindings": [],
-    "scopedFilesystemPaths": [],
     "agent": {
       "enabled": true,
       "maxTokensPerHour": 20000,

@@ -40,8 +40,6 @@
   "permissions": {
     "egressDomains": [],
     "sourceIdsReadOnly": [],
-    "accountBindings": [],
-    "scopedFilesystemPaths": [],
     "agent": { "enabled": true, "maxTokensPerHour": 15000, "maxCostUsdPerDay": 0.4 },
     "notifications": false
   }

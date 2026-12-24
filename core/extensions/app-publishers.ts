@@ -1,5 +1,11 @@
 import type { AppHostStorage } from './app-storage.ts'
 
+/**
+ * Publisher of the apps whose files ship inside SupaMec. They are as trustworthy as the program that carries them,
+ * so signing the catalog with a new key does not make them somebody else's apps.
+ */
+export const BUNDLED_PUBLISHER = 'supamec-bundled'
+
 /** What the owner agreed to when a package comes from somebody other than the app they have. */
 export interface AcceptedPublisherChange {
   /** The new key they were shown. */

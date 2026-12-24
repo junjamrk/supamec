@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs'
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   exportAppBundle,
   generateAppKeys,
@@ -9,7 +11,8 @@ import {
   syncApp,
   verifyAppRelease,
 } from '../core/extensions/app-distribution.ts'
-import { lintAppForPublish } from '../core/extensions/app-publish-linter.ts'
+import { validateAppDirectory } from '../core/extensions/directory-app-manifest.ts'
+import { lintAppForPublish, summarizeManifestPermissions } from '../core/extensions/app-publish-linter.ts'
 import { verifySignedRegistryIndex, writeSignedRegistryFile } from '../core/extensions/app-registry.ts'
 import { checkAdapter, checkAppSandbox } from '../core/extensions/app-sandbox.ts'
 
@@ -61,6 +64,28 @@ const commands = {
       entries: signed.entries.length,
       outputPath: outPath,
     }
+  }],
+  // Rewrites the catalog from the app folders it lists, then signs it. Without a key it makes one and throws it away.
+  'refresh-registry': ['<registry.json> <prefix.pub> [prefix.key]', (path, pubPath, keyPath) => {
+    const { publisherKeyId: _key, signature: _signature, ...unsigned } = JSON.parse(readFileSync(path, 'utf8'))
+    const pair = keyPath
+      ? { privateKey: createPrivateKey(readFileSync(keyPath)), publicKey: createPublicKey(readFileSync(keyPath)) }
+      : generateKeyPairSync('ed25519')
+    const entries = unsigned.entries.map(entry => {
+      if (!entry.bundledDir) return entry
+      const { manifest, snapshotSha256 } = validateAppDirectory(join(import.meta.dirname, '..', entry.bundledDir))
+      const { name, version, author, description } = manifest
+      return {
+        ...entry, name, version, author, description, snapshotSha256,
+        tabsCount: manifest.tabs.length, permissionsSummary: [...summarizeManifestPermissions(manifest)],
+      }
+    })
+    const signed = writeSignedRegistryFile(
+      { ...unsigned, updatedAtIso: new Date().toISOString(), entries },
+      pair.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(), path,
+    )
+    writeFileSync(pubPath, pair.publicKey.export({ type: 'spki', format: 'pem' }))
+    return { registryId: signed.registryId, publisherKeyId: signed.publisherKeyId, entries: signed.entries.length }
   }],
   'verify-registry': ['<registry.json> <prefix.pub>', (src, pubPath) => {
     const raw = JSON.parse(readFileSync(src, 'utf8'))
