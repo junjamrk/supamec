@@ -81,7 +81,8 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     const asked = selfText && !hasAiAvatarMarker(selfText) ? repliedTo(deps) : undefined
     if (asked?.content) {
       void learnFromOwnerReply({
-        store, gate, judge: store.context.services.judge, owner, session: target.record.id, level: target.record.level, at,
+        store, gate, judge: store.context.services.judge, owner, session: target.record.id, at,
+        level: target.record.level ?? deps.policyGate.resolveAutonomy(owner, 'reply_1to1', 'known_1to1').level,
         asked: { id: asked.id, text: plainText(asked.content) }, reply: { id: row.id, text: selfText }, sensitivity: deps.sensitivity,
       }).then(lowered => { if (lowered) deps.changed() }).catch(() => console.warn('Owner reply was not compared'))
     }
@@ -270,13 +271,15 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     ...(inboundContext.length && { inboundContext }),
   })
   // E4: Also record sampled shadow draft on `draft` / `ask` sessions for match-rate calibration.
-  if ((entry.record.level === 'draft' || entry.record.level === 'ask') && reply.text.trim()) {
+  // A conversation that follows the table is sampled at the level the table gives it, or it could never be raised.
+  const practised = entry.record.level ?? level
+  if ((practised === 'draft' || practised === 'ask') && reply.text.trim()) {
     try {
       const calibrator = new ShadowAutonomyCalibrator(store.rawDb)
-      if (calibrator.shouldSample({ owner, sessionId: record.id, inboundEventId: row.id, level: entry.record.level, nowMs: at })) {
+      if (calibrator.shouldSample({ owner, sessionId: record.id, inboundEventId: row.id, level: practised, nowMs: at })) {
         calibrator.recordShadowDraft({
           owner, sessionId: record.id, inboundEventId: row.id,
-          sessionLevel: entry.record.level, draftText: reply.text, nowMs: at,
+          sessionLevel: practised, draftText: reply.text, nowMs: at,
         })
       }
     } catch {
