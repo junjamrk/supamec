@@ -1,14 +1,13 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { deflateSync } from 'node:zlib'
-import { syncShareableAboutYouToWorkBrain } from '../../knowledge/about-you.ts'
-import { DualBrainKB } from '../../knowledge/dual-brain.ts'
-import { convertDocument } from '../../knowledge/ingest/document.ts'
-import { MemoryRouter } from '../../knowledge/memory/router.ts'
-import { indexDocument } from '../../knowledge/scoped-documents.ts'
-import { Store } from '../../storage/store.ts'
+import { syncShareableAboutYouToWorkBrain } from '../knowledge/about-you.ts'
+import { DualBrainKB } from '../knowledge/dual-brain.ts'
+import { convertDocument } from '../knowledge/ingest/document.ts'
+import { MemoryRouter } from '../knowledge/memory/router.ts'
+import { indexDocument } from '../knowledge/scoped-documents.ts'
+import { Store } from '../storage/store.ts'
 
 export type MemoryBenchCategory =
   | 'temporal_supersede'
@@ -29,9 +28,8 @@ export interface MemoryBenchCaseResult {
   readonly latencyMs: number
 }
 
-export interface MemoryBenchmarkReport {
-  readonly suiteId: 'supamec-memory-bench-v2'
-  readonly macOsNlEmbeddingEnabled: boolean
+export interface RetrievalRegressionReport {
+  readonly suiteId: 'retrieval-regression'
   readonly totalCases: number
   readonly retrievalCaseCount: number
   readonly abstentionCaseCount: number
@@ -44,22 +42,8 @@ export interface MemoryBenchmarkReport {
   readonly pdfRecallAt5: number
   readonly abstentionAccuracy: number
   readonly avgLatencyMs: number
-  readonly meetsReleaseBar: boolean
+  readonly passes: boolean
   readonly cases: readonly MemoryBenchCaseResult[]
-}
-
-export interface MemoryBenchmarkComparisonReport {
-  readonly suiteId: 'supamec-memory-bench-v2'
-  readonly embeddingFree: MemoryBenchmarkReport
-  readonly macOsNlEmbedding: MemoryBenchmarkReport
-  readonly delta: {
-    readonly recallAt1: number
-    readonly recallAt5: number
-    readonly mrr: number
-    readonly paraphraseRecallAt5: number
-    readonly multiHopRecallAt5: number
-  }
-  readonly meetsReleaseBar: boolean
 }
 
 function buildSampleCompressedCMapPdf(title: string, pages: readonly string[]): Uint8Array {
@@ -122,14 +106,12 @@ function buildSampleCompressedCMapPdf(title: string, pages: readonly string[]): 
   return new Uint8Array(Buffer.concat(parts))
 }
 
-export async function runMemoryBenchmark(opts: {
-  enableMacOsNlEmbedding?: boolean
-} = {}): Promise<MemoryBenchmarkReport> {
-  const tmpRoot = mkdtempSync(join(tmpdir(), 'supamec-memory-bench-'))
+/** Regression check of retrieval on invented pages. It is not a benchmark; see core/tools/eval/memory-benchmark.ts for those. */
+export async function runRetrievalRegression(): Promise<RetrievalRegressionReport> {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'supamec-retrieval-'))
   const store = new Store(':memory:')
   const owner = 'owner'
   const currentNowMs = Date.parse('2026-12-20T09:00:00.000Z')
-  const enableNl = opts.enableMacOsNlEmbedding ?? false
 
   const dualBrain = new DualBrainKB({
     baseDir: join(tmpRoot, 'brains'),
@@ -140,7 +122,6 @@ export async function runMemoryBenchmark(opts: {
     store,
     dualBrain,
     nowMs: () => currentNowMs,
-    enableMacOsNlEmbedding: enableNl,
   })
 
   try {
@@ -684,7 +665,7 @@ export async function runMemoryBenchmark(opts: {
     const abstentionAccuracy = avg(abstentionCases, c => (c.abstainedCleanly ? 1 : 0))
     const avgLatencyMs = avg(cases, c => c.latencyMs)
 
-    const meetsReleaseBar =
+    const passes =
       recallAt5 >= 0.88
       && temporalAccuracy === 1
       && multiHopRecallAt5 >= 0.8
@@ -693,8 +674,7 @@ export async function runMemoryBenchmark(opts: {
       && abstentionAccuracy === 1
 
     return {
-      suiteId: 'supamec-memory-bench-v2',
-      macOsNlEmbeddingEnabled: enableNl,
+      suiteId: 'retrieval-regression',
       totalCases: cases.length,
       retrievalCaseCount: retrievalCases.length,
       abstentionCaseCount: abstentionCases.length,
@@ -707,43 +687,12 @@ export async function runMemoryBenchmark(opts: {
       pdfRecallAt5,
       abstentionAccuracy,
       avgLatencyMs,
-      meetsReleaseBar,
+      passes,
       cases,
     }
   } finally {
     dualBrain.close()
     store.close()
     rmSync(tmpRoot, { recursive: true, force: true })
-  }
-}
-
-export async function runMemoryBenchmarkComparison(): Promise<MemoryBenchmarkComparisonReport> {
-  const embeddingFree = await runMemoryBenchmark({ enableMacOsNlEmbedding: false })
-  const macOsNlEmbedding = await runMemoryBenchmark({ enableMacOsNlEmbedding: true })
-  const diff = (a: number, b: number) => Number((a - b).toFixed(4))
-  return {
-    suiteId: 'supamec-memory-bench-v2',
-    embeddingFree,
-    macOsNlEmbedding,
-    delta: {
-      recallAt1: diff(macOsNlEmbedding.recallAt1, embeddingFree.recallAt1),
-      recallAt5: diff(macOsNlEmbedding.recallAt5, embeddingFree.recallAt5),
-      mrr: diff(macOsNlEmbedding.mrr, embeddingFree.mrr),
-      paraphraseRecallAt5: diff(macOsNlEmbedding.paraphraseRecallAt5, embeddingFree.paraphraseRecallAt5),
-      multiHopRecallAt5: diff(macOsNlEmbedding.multiHopRecallAt5, embeddingFree.multiHopRecallAt5),
-    },
-    meetsReleaseBar: embeddingFree.meetsReleaseBar && macOsNlEmbedding.meetsReleaseBar,
-  }
-}
-
-const isCliEntry = Boolean(
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href,
-)
-
-if (isCliEntry) {
-  const comparison = await runMemoryBenchmarkComparison()
-  console.log(JSON.stringify(comparison, null, 2))
-  if (!comparison.meetsReleaseBar) {
-    process.exitCode = 1
   }
 }

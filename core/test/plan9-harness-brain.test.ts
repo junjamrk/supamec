@@ -41,11 +41,11 @@ import { ReplayCoordinator, runRecordedSkillEpisode, type SkillPublisher } from 
 import { LearningService } from '../learning/service.ts'
 import { dispatchTasks } from '../perception/clues/task-dispatch.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { runRetrievalRegression } from './retrieval-regression-suite.ts'
 import { SkillLoader } from '../skills/loader.ts'
 import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain-memory-controls.ts'
 import { Store } from '../storage/store.ts'
 import { fingerprint, TaskLines } from '../storage/task-lines.ts'
-import { runMemoryBenchmarkComparison } from '../tools/eval/memory-bench.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 
 const OWNER = 'owner'
@@ -772,7 +772,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal((await memRouter.retrieve({ owner: OWNER, query: 'Alex Rivera', caller: 'owner', maxSensitivity: 'l4' })).sections.length, 0)
       await callApi(apiDeps, 'POST', '/api/memory/pause', { paused: false })
 
-      // 6. I6 Warm-boot skip-reindex + I7 Dual-mode Memory Benchmark comparison & positive macOS NLEmbedding semantic uplift
+      // 6. I6 Warm-boot skip-reindex + retrieval regression suite on invented pages
       let warmReindexes = 0
       const warmKb = new DualBrainKB({ baseDir: join(tmp, 'brains'), store, nowMs: () => nowMs })
       const origReindex = warmKb.reindexBrain.bind(warmKb)
@@ -781,13 +781,9 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(warmReindexes, 0)
       warmKb.close()
 
-      const comparison = await runMemoryBenchmarkComparison()
-      assert.equal(comparison.meetsReleaseBar, true)
-      assert.equal(comparison.embeddingFree.abstentionAccuracy, 1)
-      assert.equal(comparison.macOsNlEmbedding.abstentionAccuracy, 1)
-      if (process.platform === 'darwin') {
-        assert.ok(comparison.delta.recallAt5 > 0, `Expected positive macOS NLEmbedding recall@5 uplift, got ${JSON.stringify(comparison.delta)}`)
-      }
+      const retrieval = await runRetrievalRegression()
+      assert.equal(retrieval.passes, true)
+      assert.equal(retrieval.abstentionAccuracy, 1)
     } finally {
       dualBrain.close()
       store.close()

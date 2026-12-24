@@ -37,17 +37,17 @@ import { MemoryAttributionLedger } from './attribution.ts'
 import { collectAnchorHits, listCompatMemoryImpl, migrateOwnerMemoryOnStartupImpl, retrieveClaimsAndConflicts, undoCompatMemoryImpl, writeCompatMemoryImpl, type CompatDeps } from './conflicts.ts'
 import { BrainCsrGraphSlot } from './csr-brain-slot.ts'
 import { runBrainFastRetrievalLanes, runBrainSlowExpansionAndSidecar, scoreAndFinalizeRetrievedSections, tryRunBrainFastRetrievalLanesSync } from './router-lanes.ts'
-import { applyNlEmbeddingRerank, buildAssembledPromptFromRetrieval, documentEvidence, expandQueryLocally, expandQueryWithPersistentCache, sourcesInspect } from './signals.ts'
-import { buildBilingualSparseSketch, createMacOsNlEmbeddingReranker, projectSketchTo256, readDbMutationStamp, type ParsedPageCache } from './sketch-and-cache.ts'
+import { buildAssembledPromptFromRetrieval, documentEvidence, expandQueryLocally, expandQueryWithPersistentCache, sourcesInspect } from './signals.ts'
+import { buildBilingualSparseSketch, projectSketchTo256, readDbMutationStamp, type ParsedPageCache } from './sketch-and-cache.ts'
 import type {
   AssembledPromptContext, AssemblePromptContextInput, CsrPprBrainStats, MemoryConflictGroup, MemoryRouterOptions,
-  NLEmbeddingReranker, PageCandidateAcc, RetrieveMemoryInput, RetrieveMemoryResult, RetrievedAnchorHit,
+  PageCandidateAcc, RetrieveMemoryInput, RetrieveMemoryResult, RetrievedAnchorHit,
   RetrievedClaimHit, RetrievedSectionHit, SlotBudgetBreakdown, SourcesInspectResult,
 } from './types.ts'
 
 export {
   estimateTokens, type AssembledPromptContext, type AssemblePromptContextInput, type CsrPprBrainStats,
-  type MemoryConflictGroup, type MemoryRouterOptions, type NLEmbeddingReranker, type RetrievedAnchorHit,
+  type MemoryConflictGroup, type MemoryRouterOptions, type RetrievedAnchorHit,
   type RetrievedClaimHit, type RetrievedSectionHit, type RetrieveMemoryInput, type RetrieveMemoryResult,
   type SlotBudgetBreakdown,
 }
@@ -73,7 +73,6 @@ export class MemoryRouter {
   readonly pageCache: ParsedPageCache
   readonly weknora?: WeKnoraSidecarPlugin
   private readonly triageModel?: ChatModelPort
-  private readonly nlEmbeddingReranker: NLEmbeddingReranker
   private readonly scopedVectors: MemoryRouterOptions['scopedVectors']
   private readonly confidenceThreshold: number
   private readonly queryExpansionCache = new Map<string, { terms: string[]; expiresAt: number }>()
@@ -148,8 +147,6 @@ export class MemoryRouter {
     this.weknora = options.weknora
     this.scopedVectors = options.scopedVectors
     this.triageModel = options.triageModel
-    this.nlEmbeddingReranker = options.nlEmbeddingReranker
-      ?? createMacOsNlEmbeddingReranker({ enabled: options.enableMacOsNlEmbedding === true })
     this.confidenceThreshold = options.minConfidence ?? options.confidenceThreshold ?? DEFAULT_CONFIDENCE_THRESHOLD
     const origWritePage = dual.writePage.bind(dual)
     dual.writePage = async (inp) => { const res = await origWritePage(inp); this.invalidateCache(); return res }
@@ -678,16 +675,6 @@ export class MemoryRouter {
           db: this.db, cache: this.queryExpansionCache, query, modelPort: triageModel, maxSensitivity, nowMs: this.nowMs,
           ownerQuerySession,
         })
-        if (
-          expandedTerms.length === 0
-          && (globalTop1Rrf < confThreshold || matchedQueryCoverage < 0.4)
-          && this.nlEmbeddingReranker.isAvailable()
-          && this.nlEmbeddingReranker.expandSynonyms
-        ) {
-          try {
-            expandedTerms = await this.nlEmbeddingReranker.expandSynonyms(query, { maxTerms: 4, timeoutMs: 1_500 })
-          } catch { /* fallback to local bilingual expansion */ }
-        }
         if (expandedTerms.length === 0) expandedTerms = expandQueryLocally(query)
       }
     }
@@ -698,16 +685,12 @@ export class MemoryRouter {
         state, needsSlowPath, expandedTerms, owner: input.owner, query, isExternal, maxSensitivity,
         allowedTags, includeTrustTags: input.includeTrustTags, appliesTo: input.appliesTo, limit, nowMs,
         coreDb: this.db, dualBrain: this.dualBrain, pageCache: this.pageCache, pageIndexFor: b => this.pageIndexFor(b),
-        csrSlot: this.csrGraphs[state.brain], weknora: this.weknora, nlEmbeddingReranker: this.nlEmbeddingReranker,
+        csrSlot: this.csrGraphs[state.brain], weknora: this.weknora,
         matchedPeople, claimHits,
       })
       totalPprMs += extraMs
       for (const acc of state.pageAccMap.values()) allPageAccumulators.push(acc)
     }))
-
-    if (!isFastPath) {
-      await applyNlEmbeddingRerank({ reranker: this.nlEmbeddingReranker, query, accumulators: allPageAccumulators })
-    }
 
     // Live document grants can change without a database write while retrieval awaits other lanes.
     const current = claimStamp && (this.claims.projectClaims.permitsDocument || readDbMutationStamp(this.db) !== claimStamp)

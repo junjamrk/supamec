@@ -18,7 +18,6 @@ export type RetrievalStage =
   | 'wikilink_1hop'
   | 'wikilink_ppr'
   | 'query_expansion'
-  | 'nl_rerank'
   | 'weknora'
 
 export interface PageCandidateAcc {
@@ -70,28 +69,6 @@ export interface MemoryConflictGroup {
   claims: RetrievedClaimHit[]
 }
 
-export interface NLEmbeddingRerankCandidate {
-  brain: BrainKind
-  slug: string
-  title: string
-  sectionContent: string
-  baseScore: number
-}
-
-export interface NLEmbeddingReranker {
-  readonly name?: string
-  isAvailable(): boolean
-  expandSynonyms?(
-    query: string,
-    opts?: { maxTerms?: number, timeoutMs?: number },
-  ): Promise<string[]> | string[]
-  rerank?(
-    query: string,
-    candidates: readonly NLEmbeddingRerankCandidate[],
-    opts?: { timeoutMs?: number },
-  ): Promise<ReadonlyMap<string, number> | Record<string, number>> | ReadonlyMap<string, number> | Record<string, number>
-}
-
 export interface CsrPprBrainStats {
   brain: BrainKind
   rebuilds: number
@@ -108,8 +85,6 @@ export interface MemoryRouterOptions {
   scopedVectors?: ScopedVectors
   weknora?: WeKnoraSidecarPlugin
   triageModel?: ChatModelPort & { firstParty?: boolean }
-  nlEmbeddingReranker?: NLEmbeddingReranker
-  enableMacOsNlEmbedding?: boolean
   confidenceThreshold?: number
   minConfidence?: number
   nowMs?: () => number

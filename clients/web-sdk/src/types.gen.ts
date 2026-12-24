@@ -5373,7 +5373,7 @@ export type SearchMemoryResponse = {
     updatedAt: number
     updatedAtIso: string
     score: number
-    stages: ("entity_anchor" | "page_index" | "cjk_fts" | "sparse_sketch" | "wikilink_1hop" | "wikilink_ppr" | "query_expansion" | "nl_rerank" | "weknora")[]
+    stages: ("entity_anchor" | "page_index" | "cjk_fts" | "sparse_sketch" | "wikilink_1hop" | "wikilink_ppr" | "query_expansion" | "weknora")[]
     wikilinks: string[]
   }[]
   claims: {
