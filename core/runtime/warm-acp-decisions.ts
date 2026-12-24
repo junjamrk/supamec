@@ -1,124 +1,15 @@
 import { z } from 'zod'
 import type {
-  DecoupledAgentAuthority,
-  FixedTurnContextEnvelope,
   TrustDomain,
   TypedDecisionAnswer,
   TypedDecisionResult,
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
-import { SANDBOX_PRIVILEGE_RANK, SENSITIVITY_RANK } from '../harness/schema.ts'
 import { isLocalEndpoint } from '../model/provider-catalog.ts'
 import type { ModelRouter } from '../model/router.ts'
-import {
-  normalizeWorkspacePermission,
-  type RuntimeAdapter,
-  type RuntimeStartInput,
-  type SandboxTier,
-  type WorkspacePermission,
-} from './adapter.ts'
-import { isWarmCapableAdapter } from './warm-acp-pool.ts'
+import { ModelFailure } from '../model/structured.ts'
 
-const WORKSPACE_PERM_RANK: Readonly<Record<WorkspacePermission, number>> = Object.freeze({
-  read_only: 0, ask: 1, auto_review: 2, accept_edits: 3,
-})
-
-/**
- * Validates and computes effective launch authority for a warm ACP turn BEFORE pool acquisition,
- * forbidding `extra` overrides from widening workspace permissions, sandbox tier, or sensitivity,
- * and blocking non-local runtimes on `localOnly` trust domains.
- */
-export function resolveWarmLaunchAuthority(
-  authority: DecoupledAgentAuthority,
-  trustDomain: TrustDomain,
-  extra: Partial<RuntimeStartInput>,
-  adapter: RuntimeAdapter,
-):
-  | { ok: true; workspacePermission: WorkspacePermission; sandboxTier: SandboxTier; sensitivity: 'normal' | 'l4' | 'unknown' }
-  | { ok: false; errorMessage: string } {
-  const descriptorPerm = normalizeWorkspacePermission(authority.workspacePermission) ?? 'read_only'
-  const requestedPerm = extra.workspacePermission
-    ? (normalizeWorkspacePermission(extra.workspacePermission) ?? descriptorPerm)
-    : descriptorPerm
-  if (WORKSPACE_PERM_RANK[requestedPerm] > WORKSPACE_PERM_RANK[descriptorPerm]) {
-    return {
-      ok: false,
-      errorMessage: `Policy violation: extra.workspacePermission '${requestedPerm}' cannot widen descriptor authority '${descriptorPerm}'`,
-    }
-  }
-  const descriptorTier = authority.sandboxTier
-  const requestedTier = extra.sandboxTier ?? descriptorTier
-  if (SANDBOX_PRIVILEGE_RANK[requestedTier] > SANDBOX_PRIVILEGE_RANK[descriptorTier]) {
-    return {
-      ok: false,
-      errorMessage: `Policy violation: extra.sandboxTier '${requestedTier}' cannot widen descriptor authority '${descriptorTier}'`,
-    }
-  }
-  const baseSensitivity = resolveEffectiveSensitivity(trustDomain, authority.maxSensitivity)
-  const sensitivity = extra.maxSensitivity && SENSITIVITY_RANK[extra.maxSensitivity] > SENSITIVITY_RANK[baseSensitivity]
-    ? extra.maxSensitivity
-    : baseSensitivity
-  if (trustDomain.localOnly && !(isWarmCapableAdapter(adapter) && adapter.isLocalOnlyCompatible?.() === true)) {
-    return {
-      ok: false,
-      errorMessage: `Policy violation: localOnly trust domain rejected non-local runtime '${adapter.id}'`,
-    }
-  }
-  return { ok: true, workspacePermission: requestedPerm, sandboxTier: requestedTier, sensitivity }
-}
-
-const EVIDENCE_SCALAR_KEYS: readonly string[] = Object.freeze([
-  'evidenceRef', 'receipt', 'idempotencyKey', 'matterId', 'eventRef', 'pageRef',
-])
-const EVIDENCE_ARRAY_KEYS: readonly string[] = Object.freeze([
-  'verifiedRefs', 'verifiedEvidenceRefs',
-])
-const EVIDENCE_CONTAINER_KEYS: readonly string[] = Object.freeze([
-  'receipt', 'evidence', 'meta', 'metadata',
-])
-
-function collectStructuredRefsFromRecord(obj: Record<string, unknown>, refs: Set<string>): void {
-  for (const key of EVIDENCE_SCALAR_KEYS) {
-    const val = obj[key]
-    if (typeof val === 'string' && val.trim()) {
-      refs.add(val.trim())
-    } else if (key === 'receipt' && val && typeof val === 'object' && !Array.isArray(val)) {
-      const r = val as Record<string, unknown>
-      for (const rk of ['id', 'receiptId', 'evidenceRef', 'idempotencyKey']) {
-        const rv = r[rk]
-        if (typeof rv === 'string' && rv.trim()) refs.add(rv.trim())
-      }
-    }
-  }
-  for (const key of EVIDENCE_ARRAY_KEYS) {
-    const arr = obj[key]
-    if (Array.isArray(arr)) {
-      for (const entry of arr.slice(0, 50)) {
-        if (typeof entry === 'string' && entry.trim()) refs.add(entry.trim())
-      }
-    }
-  }
-}
-
-/**
- * Extracts verified evidence references ONLY from structured top-level / receipt metadata fields
- * returned by host tools — never regex-scanning arbitrary untrusted prose or nested search text.
- */
-export function extractVerifiedToolEvidenceRefs(toolOutput: unknown): string[] {
-  if (!toolOutput || typeof toolOutput !== 'object' || Array.isArray(toolOutput)) return []
-  const refs = new Set<string>()
-  const top = toolOutput as Record<string, unknown>
-  collectStructuredRefsFromRecord(top, refs)
-  for (const containerKey of EVIDENCE_CONTAINER_KEYS) {
-    const nested = top[containerKey]
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      collectStructuredRefsFromRecord(nested as Record<string, unknown>, refs)
-    }
-  }
-  return [...refs]
-}
-
-export function resolveEffectiveSensitivity(
+function resolveEffectiveSensitivity(
   trustDomain: TrustDomain | undefined,
   authoritySensitivity: 'normal' | 'l4' | 'unknown' = 'normal',
 ): 'normal' | 'l4' | 'unknown' {
@@ -131,7 +22,7 @@ export function resolveEffectiveSensitivity(
   return 'normal'
 }
 
-export function assertModelRouterLocalOnly(modelRouter: ModelRouter): void {
+function assertModelRouterLocalOnly(modelRouter: ModelRouter): void {
   if (typeof modelRouter.resolveRouteChain !== 'function') return
   const routes = modelRouter.resolveRouteChain(undefined, 'l4')
   if (routes.length === 0) {
@@ -142,16 +33,6 @@ export function assertModelRouterLocalOnly(modelRouter: ModelRouter): void {
       throw new Error(`localOnly trust domain rejected non-local provider '${route.providerId}'`)
     }
   }
-}
-
-export function formatFixedContextEnvelope(envelope: FixedTurnContextEnvelope): string {
-  const parts: string[] = []
-  if (envelope.aboutOwnerMarkdown.trim()) parts.push(`<about_owner>\n${envelope.aboutOwnerMarkdown.trim()}\n</about_owner>`)
-  if (envelope.counterpartMarkdown?.trim()) parts.push(`<counterpart>\n${envelope.counterpartMarkdown.trim()}\n</counterpart>`)
-  if (envelope.mattersAndClues.length > 0) parts.push(`<matters_and_clues>\n${JSON.stringify(envelope.mattersAndClues)}\n</matters_and_clues>`)
-  if (envelope.recentMessages.length > 0) parts.push(`<recent_messages>\n${JSON.stringify(envelope.recentMessages)}\n</recent_messages>`)
-  if (envelope.chiefFocus) parts.push(`<chief_focus>\n${JSON.stringify(envelope.chiefFocus)}\n</chief_focus>`)
-  return parts.join('\n\n')
 }
 
 function structuredDecisionResponseSchema<QKey extends string>(spec: TypedDecisionSpec<QKey>) {
@@ -224,6 +105,11 @@ export async function runStructuredRubricDecision<QKey extends string>(
     output: outputSchema,
     signal: input.timeoutMs ? AbortSignal.timeout(input.timeoutMs) : undefined,
     onResolvedModel: (m) => { resolvedModelId = m },
+  }).catch((error: unknown) => {
+    if (error instanceof ModelFailure && (error.kind === 'route' || error.kind === 'transport') && modelRouter.needsCredentials?.()) {
+      throw new Error('No agent can answer this decision. Choose one for background reading in Connections.', { cause: error })
+    }
+    throw error
   })
 
   const verifiedAnswers: Record<string, Record<string, TypedDecisionAnswer>> = {}

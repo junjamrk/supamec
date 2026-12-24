@@ -5942,7 +5942,8 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+              "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
             }
           },
           {
@@ -5991,7 +5992,8 @@
             "required": true,
             "schema": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+              "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
             }
           }
         ],
@@ -11683,6 +11685,11 @@
             "type": "number",
             "minimum": 0
           },
+          "quotaFallback": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+            "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
+          },
           "secret": {
             "type": "string",
             "minLength": 1,
@@ -11751,6 +11758,11 @@
             "type": "number",
             "minimum": 0
           },
+          "quotaFallback": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+            "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
+          },
           "agent": {
             "type": "string",
             "enum": [
@@ -11761,7 +11773,8 @@
           },
           "id": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+            "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
           },
           "revision": {
             "type": "string",
@@ -13399,7 +13412,8 @@
                   },
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                    "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
                   },
                   "model": {
                     "anyOf": [
@@ -13461,7 +13475,8 @@
                   },
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                    "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
                   },
                   "model": {
                     "anyOf": [
@@ -13504,7 +13519,8 @@
                   },
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                    "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
                   },
                   "model": {
                     "anyOf": [
@@ -13547,7 +13563,8 @@
                   },
                   "id": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+                    "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                    "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
                   },
                   "model": {
                     "anyOf": [
@@ -13580,7 +13597,8 @@
             "type": "array",
             "items": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+              "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
             }
           }
         },
@@ -16293,7 +16311,8 @@
               "properties": {
                 "id": {
                   "type": "string",
-                  "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+                  "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+                  "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
                 },
                 "name": {
                   "type": "string",
@@ -25096,7 +25115,8 @@
           },
           "id": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+            "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
           },
           "revision": {
             "type": "string",
@@ -35422,6 +35442,11 @@
             "type": "number",
             "minimum": 0
           },
+          "quotaFallback": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+            "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
+          },
           "secret": {
             "type": "string",
             "minLength": 1,
@@ -41657,7 +41682,8 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$",
+            "description": "The saved provider that takes over while this one is out of quota. Unset means none does."
           },
           "revision": {
             "type": "string",

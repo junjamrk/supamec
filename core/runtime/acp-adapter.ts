@@ -48,6 +48,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
   private readonly mode: string | undefined
   private readonly confined: boolean
   private readonly modelPrefix: string
+  private readonly refuseModel: AcpRuntimeAdapterOptions['refuseModel']
   private readonly rpcTimeoutMs: number
   private readonly cancelGraceMs: number
   private readonly spawnFn: SpawnProcessFn
@@ -66,6 +67,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     this.mode = opts.mode
     this.confined = opts.confined ?? false
     this.modelPrefix = opts.modelPrefix ?? ''
+    this.refuseModel = opts.refuseModel
     this.rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000
     this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => {
@@ -120,6 +122,11 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         runtimeId: this.id,
         tier: input.sandboxTier,
         detail: `ACP agents run in their own sandbox; tier ${input.sandboxTier} is not supported`,
+      })
+    }
+    if (this.refuseModel?.(input.model)) {
+      throw new RuntimeSandboxError('policy_violation', {
+        runtimeId: this.id, tier: input.sandboxTier, detail: 'A Claude subscription runs only in Claude Code; choose another model for this program',
       })
     }
     const command = this.executable(input.command ?? this.command, input.baseEnv ?? process.env)
@@ -319,7 +326,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const state = this.requireSession(handle.sessionId)
     const control = state.model
     const value = control ? matchModelValue(control.available, model) : undefined
-    if (!control || !value || typeof control.via !== 'object') {
+    if (!control || !value || typeof control.via !== 'object' || this.refuseModel?.(model)) {
       return { status: 'unsupported', desiredModel: model, ...(control ? { appliedModel: control.current } : {}) }
     }
     await this.applyModel(state, control.via.configId, value)
@@ -511,7 +518,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const agent = state.connection.agent
     const init: InitializeResponse = await this.rpc('initialize', (options) => agent.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: { fs: { readTextFile: true, writeTextFile: permission !== 'read_only' && Boolean(input.permissionBridge) } },
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: permission !== 'read_only' && Boolean(input.permissionBridge) }, session: { notices: {} } },
       clientInfo: { name: 'supamec', version: '0.1.0' },
     }, options))
     if (init.protocolVersion !== PROTOCOL_VERSION) {

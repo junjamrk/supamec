@@ -88,7 +88,7 @@ async function handle(msg) {
   if (msg.method !== 'session/prompt') return {}
   const { sessionId } = msg.params
   const text = msg.params.prompt.map(part => part.text ?? '').join('')
-  log({ prompt: text })
+  log({ prompt: text, on: sessionId })
   const script = [...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1)?.[1]
   let reply = ''
   for (const step of script ? JSON.parse(script) : []) reply += await runStep(step, sessionId) ?? ''

@@ -10,9 +10,11 @@ public struct AddConnectionBody: Codable, Hashable, Sendable {
   public var defaultModel: String?
   public var costPerMillionInputTokens: Double?
   public var costPerMillionOutputTokens: Double?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
+  public var quotaFallback: String?
   public var secret: String?
 
-  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, secret: String? = nil) {
+  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, quotaFallback: String? = nil, secret: String? = nil) {
     self.name = name
     self.baseUrl = baseUrl
     self.wireApi = wireApi
@@ -21,6 +23,7 @@ public struct AddConnectionBody: Codable, Hashable, Sendable {
     self.defaultModel = defaultModel
     self.costPerMillionInputTokens = costPerMillionInputTokens
     self.costPerMillionOutputTokens = costPerMillionOutputTokens
+    self.quotaFallback = quotaFallback
     self.secret = secret
   }
 }
@@ -64,13 +67,16 @@ public struct AddConnectionResponse: Codable, Hashable, Sendable {
   public var defaultModel: String?
   public var costPerMillionInputTokens: Double?
   public var costPerMillionOutputTokens: Double?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
+  public var quotaFallback: String?
   public var agent: Agent?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
   public var id: String
   public var revision: String
   public var keyStored: Bool
   public var local: Bool
 
-  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, agent: Agent? = nil, id: String, revision: String, keyStored: Bool, local: Bool) {
+  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, quotaFallback: String? = nil, agent: Agent? = nil, id: String, revision: String, keyStored: Bool, local: Bool) {
     self.name = name
     self.baseUrl = baseUrl
     self.wireApi = wireApi
@@ -79,6 +85,7 @@ public struct AddConnectionResponse: Codable, Hashable, Sendable {
     self.defaultModel = defaultModel
     self.costPerMillionInputTokens = costPerMillionInputTokens
     self.costPerMillionOutputTokens = costPerMillionOutputTokens
+    self.quotaFallback = quotaFallback
     self.agent = agent
     self.id = id
     self.revision = revision
@@ -177,6 +184,7 @@ extension AssignConnectionBody {
 extension AssignConnectionBody {
   public struct Selected: Codable, Hashable, Sendable {
     public var kind: Kind
+    /// The saved provider that takes over while this one is out of quota. Unset means none does.
     public var id: String
     public var model: Model
 
@@ -257,6 +265,7 @@ public struct AssignConnectionResponse: Codable, Hashable, Sendable {
 extension AssignConnectionResponse {
   public struct Thinking: Codable, Hashable, Sendable {
     public var kind: Kind
+    /// The saved provider that takes over while this one is out of quota. Unset means none does.
     public var id: String
     public var model: Model
 
@@ -304,6 +313,7 @@ extension AssignConnectionResponse.Thinking {
 extension AssignConnectionResponse {
   public struct Reading: Codable, Hashable, Sendable {
     public var kind: Kind
+    /// The saved provider that takes over while this one is out of quota. Unset means none does.
     public var id: String
     public var model: Model
 
@@ -351,6 +361,7 @@ extension AssignConnectionResponse.Reading {
 extension AssignConnectionResponse {
   public struct Shadow: Codable, Hashable, Sendable {
     public var kind: Kind
+    /// The saved provider that takes over while this one is out of quota. Unset means none does.
     public var id: String
     public var model: Model
 
@@ -463,6 +474,7 @@ public struct ConnectionCatalogResponse: Codable, Hashable, Sendable {
 
 extension ConnectionCatalogResponse {
   public struct Preset: Codable, Hashable, Sendable {
+    /// The saved provider that takes over while this one is out of quota. Unset means none does.
     public var id: String
     public var name: String
     public var docsUrl: String?

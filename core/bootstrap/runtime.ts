@@ -154,6 +154,7 @@ export function createEngine(options: EngineOptions) {
       if (refs.tempAgentsDir) rmSync(refs.tempAgentsDir, { recursive: true, force: true })
       store.context.services.perceptionBridge?.close()
       store.context.services.usage?.limits.close()
+      store.context.services.readingModels?.close()
       store.context.services.clear()
       store.close()
     })

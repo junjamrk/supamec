@@ -9,13 +9,15 @@ export const promptResult = z.object({
   stopReason: z.enum(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled']),
 })
 const promptReceipt = z.object({
-  usage: z.object({ inputTokens: tokenCount, outputTokens: tokenCount, cachedReadTokens: tokenCount.nullish() }),
+  usage: z.object({ inputTokens: tokenCount, outputTokens: tokenCount, cachedReadTokens: tokenCount.nullish(), totalTokens: tokenCount.nullish() }),
 })
 
 export function promptUsage(response: PromptResponse | undefined): UsageReading {
   const receipt = promptReceipt.safeParse(response)
   if (!receipt.success) return { kind: 'unreported' }
-  const { inputTokens: input, outputTokens: output, cachedReadTokens } = receipt.data.usage
+  const { inputTokens, outputTokens: output, cachedReadTokens, totalTokens } = receipt.data.usage
+  // Claude leaves cached tokens out of its input count and Codex keeps them in. The total has them either way.
+  const input = Math.max(inputTokens, (totalTokens ?? 0) - output)
   const cached = cachedReadTokens ?? 0
   if (cached > input || !Number.isSafeInteger(input + output)) return { kind: 'unreported' }
   return { kind: 'measured', input, output, cached, cacheReported: cachedReadTokens != null }

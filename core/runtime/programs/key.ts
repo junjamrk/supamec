@@ -169,6 +169,9 @@ export function configureKey(cwd: string, reader: ProgramReader, key: AgentKey, 
   return env
 }
 
+/** Pi lists a model as provider/model, under the provider name its configuration here uses. */
+export const PI_PROVIDER_PREFIX = 'supamec/'
+
 export interface NativeKeyAgentConfig {
   readonly agent: KeyAgent
   readonly env: Record<string, string>
@@ -185,6 +188,8 @@ export interface NativeKeyAgentOptions {
   /** True when Core launches the agent inside its own Seatbelt profile. */
   readonly confined?: boolean
   readonly mcpServers?: RuntimeStartInput['mcpServers']
+  /** For questions about untrusted text: the agent answers and can do nothing else. */
+  readonly tools?: 'none'
 }
 
 // Pi reads MCP servers from its own file; its ACP adapter drops the ones a client passes. Secrets stay in the environment.
@@ -220,7 +225,7 @@ export function configureNativeKeyAgent(
   key: AgentKey,
   model: string,
   searchPath: string,
-  { baseEnv = process.env, installOptions, readOnly = false, confined = false, mcpServers }: NativeKeyAgentOptions = {},
+  { baseEnv = process.env, installOptions, readOnly = false, confined = false, mcpServers, tools }: NativeKeyAgentOptions = {},
 ): NativeKeyAgentConfig {
   if (!modelId.safeParse(model).success || model.startsWith('-')) throw new ConnectionError('model_unavailable')
   const { secret, wireApi } = key
@@ -305,12 +310,12 @@ export function configureNativeKeyAgent(
       JSON.stringify({
         defaultProvider: 'supamec', defaultModel: model, quietStartup: true,
         shellCommandPrefix: 'unset ${!SUPAMEC_@} ${!MEC_@}',
-        ...(readOnly ? { defaultTools: ['-edit', '-write'] } : {}),
+        ...(tools === 'none' ? { defaultTools: [] } : readOnly ? { defaultTools: ['-edit', '-write'] } : {}),
       }),
       { mode: 0o600, flag: 'wx' },
     )
     writeFileSync(join(isolatedConfigDir, 'mcp.json'), JSON.stringify(piMcpConfig(mcpServers, env)), { mode: 0o600, flag: 'wx' })
-    return { agent, env, modelPrefix: 'supamec/' }
+    return { agent, env, modelPrefix: PI_PROVIDER_PREFIX }
   }
 
   return { agent, env }

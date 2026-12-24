@@ -116,7 +116,7 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
     const log = readLog()
 
     const init = log.find((e) => e.method === 'initialize')!.params!
-    assert.deepEqual(init.clientCapabilities, { fs: { readTextFile: true, writeTextFile: true } })
+    assert.deepEqual(init.clientCapabilities, { fs: { readTextFile: true, writeTextFile: true }, session: { notices: {} } })
     const created = log.find((e) => e.method === 'session/new')!.params!
     assert.equal('systemPrompt' in created, false, 'systemPrompt is only sent when the agent advertises it')
     assert.deepEqual(log.find((e) => e.method === 'session/set_mode')!.params, { sessionId: 'nat_1', modeId: 'default' })
@@ -144,7 +144,7 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
     t.after(() => adapter.dispose(handle))
     await collect(adapter.events(handle), (e) => e.type === 'completed')
     const log = readLog()
-    assert.deepEqual(log.find((e) => e.method === 'initialize')!.params!.clientCapabilities, { fs: { readTextFile: true, writeTextFile: false } })
+    assert.deepEqual(log.find((e) => e.method === 'initialize')!.params!.clientCapabilities, { fs: { readTextFile: true, writeTextFile: false }, session: { notices: {} } })
     assert.deepEqual(log.find((e) => e.method === 'session/new')!.params!.systemPrompt, {
       mode: 'append', content: [{ type: 'text', text: 'Follow repo rules.' }],
     })
@@ -169,7 +169,7 @@ describe('AcpRuntimeAdapter over the ACP SDK', () => {
     t.after(() => rejecting.adapter.dispose(rejectHandle))
     await collect(rejecting.adapter.events(rejectHandle), (e) => e.type === 'completed')
     assert.deepEqual(rejecting.readLog().find(e => e.method === 'initialize')!.params!.clientCapabilities,
-      { fs: { readTextFile: true, writeTextFile: false } })
+      { fs: { readTextFile: true, writeTextFile: false }, session: { notices: {} } })
     assert.deepEqual(rejecting.readLog().find((e) => e.response !== undefined)!.response, { outcome: { outcome: 'selected', optionId: 'no' } })
 
     const outside = setup(t, 'outside')

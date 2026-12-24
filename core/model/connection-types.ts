@@ -28,6 +28,7 @@ export const providerDetails = z.object({
   models: z.array(modelId).max(4096), defaultModel: modelId.optional(),
   costPerMillionInputTokens: z.number().nonnegative().finite().optional(),
   costPerMillionOutputTokens: z.number().nonnegative().finite().optional(),
+  quotaFallback: providerId.optional().describe('The saved provider that takes over while this one is out of quota. Unset means none does.'),
 }).strict()
 
 // This field only crosses the owner-only write boundary. It is never part of a saved provider.

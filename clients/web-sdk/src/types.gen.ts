@@ -131,6 +131,8 @@ export type AddConnectionBody = {
   defaultModel?: string
   costPerMillionInputTokens?: number
   costPerMillionOutputTokens?: number
+  /** The saved provider that takes over while this one is out of quota. Unset means none does. */
+  quotaFallback?: string
   secret?: string
 }
 
@@ -143,7 +145,10 @@ export type AddConnectionResponse = {
   defaultModel?: string
   costPerMillionInputTokens?: number
   costPerMillionOutputTokens?: number
+  /** The saved provider that takes over while this one is out of quota. Unset means none does. */
+  quotaFallback?: string
   agent?: "claude-code" | "codex" | "pi"
+  /** The saved provider that takes over while this one is out of quota. Unset means none does. */
   id: string
   revision: string
   keyStored: boolean
@@ -485,6 +490,7 @@ export type AssignConnectionBody = {
   purpose: "thinking" | "reading" | "shadow"
   selected: {
     kind: "provider" | "program"
+    /** The saved provider that takes over while this one is out of quota. Unset means none does. */
     id: string
     model: string | ""
   } | null
@@ -495,16 +501,19 @@ export type AssignConnectionResponse = {
   providers: AddConnectionResponse[]
   thinking: {
     kind: "provider" | "program"
+    /** The saved provider that takes over while this one is out of quota. Unset means none does. */
     id: string
     model: string | ""
   } | null
   reading: {
     kind: "provider" | "program"
+    /** The saved provider that takes over while this one is out of quota. Unset means none does. */
     id: string
     model: string | ""
   } | null
   shadow: {
     kind: "provider" | "program"
+    /** The saved provider that takes over while this one is out of quota. Unset means none does. */
     id: string
     model: string | ""
   } | null
@@ -1067,6 +1076,7 @@ export type ConnectWithKeyResponse = {
 
 export type ConnectionCatalogResponse = {
   presets: {
+    /** The saved provider that takes over while this one is out of quota. Unset means none does. */
     id: string
     name: string
     docsUrl?: string
@@ -2829,6 +2839,7 @@ export type InspectConnectionBody = {
   baseUrl: string
   wireApi?: "chat" | "responses" | "anthropic"
   secret?: string
+  /** The saved provider that takes over while this one is out of quota. Unset means none does. */
   id?: string
   revision?: string
   inferOnly?: boolean
@@ -4957,6 +4968,8 @@ export type ReplaceConnectionBody = {
   defaultModel?: string
   costPerMillionInputTokens?: number
   costPerMillionOutputTokens?: number
+  /** The saved provider that takes over while this one is out of quota. Unset means none does. */
+  quotaFallback?: string
   secret?: string
   revision: string
   clearSecret?: boolean
@@ -6235,6 +6248,7 @@ export type TaskCanvas = {
 }
 
 export type TestConnectionBody = {
+  /** The saved provider that takes over while this one is out of quota. Unset means none does. */
   id: string
   revision: string
   model: string

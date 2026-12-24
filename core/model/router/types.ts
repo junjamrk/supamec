@@ -1,3 +1,4 @@
+import type { ModelRequest } from '../../ports.ts'
 import type { ProgramDirectory } from '../../runtime/programs.ts'
 import { validateProxyUrl, validateRegistryUrl } from '../../runtime/programs/install.ts'
 import { decisionApi, keyAgent, sourceSelection } from '../connection-types.ts'
@@ -131,6 +132,7 @@ export const customProviderConfigSchema = z.object({
   firstParty: z.boolean().optional(),
   costPerMillionInputTokens: z.number().nonnegative().optional(),
   costPerMillionOutputTokens: z.number().nonnegative().optional(),
+  quotaFallback: z.string().optional(),
 }).strict()
 
 export const providersStoreSchema = z.object({
@@ -201,7 +203,9 @@ export interface ModelRouterOptions extends BudgetLimits {
   /** Required for execution. Route inspection and discovery never open a ledger. */
   getUsage?: () => UsageLedger | undefined
   getPrograms?: () => ProgramDirectory | undefined
-  /** Disable automatic failover to secondary authenticated connections on 429/quota exhaustion. */
+  /** Asks the owner's own agent. Structured requests go there first; a provider is called directly only when it cannot run. */
+  askAgent?: <T>(request: ModelRequest<T> & { onResolvedModel?: (model: string) => void }) => Promise<{ value: T } | undefined>
+  /** Never use the provider's `quotaFallback`. */
   disableAutoFailover?: boolean
   stateDir?: string
   providerId?: string
@@ -229,6 +233,7 @@ export interface ModelRouterOptions extends BudgetLimits {
 }
 
 export interface NormalizedProvider {
+  quotaFallback?: string
   grantVersion?: string
   cacheReportedModels?: Set<string>
   agent?: CustomProviderConfig['agent']
@@ -254,6 +259,6 @@ export interface ResolvedRouteCandidate {
   firstParty: boolean
   baseUrl?: string
   wireApi: 'responses' | 'chat' | 'anthropic'
-  /** True for auto-appended secondary connections: only trigger failover on 429/quota exhaustion. */
+  /** Set on the owner's `quotaFallback`: used only once the provider before it is out of quota. */
   failoverOnlyOnQuota?: boolean
 }

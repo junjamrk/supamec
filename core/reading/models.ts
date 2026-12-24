@@ -12,7 +12,8 @@ import type { ProgramDirectory } from '../runtime/programs.ts'
 import { chatDecision, decodeChat } from './codecs.ts'
 import { checkedRequest, type Answers, type DecisionRequest } from './decision.ts'
 import type { unavailableReason } from './policy.ts'
-import { agentBound, oneShot, type WarmReadingExecutor } from './one-shot.ts'
+import { agentBound, oneShot } from './one-shot.ts'
+import { keyLaunchFor, programLaunchFor, ResidentReaders, type ReaderLaunch } from './resident-reader.ts'
 
 export type UnavailableReason = z.infer<typeof unavailableReason>
 export type Unavailable = { status: 'unavailable'; reason: UnavailableReason; call?: string }
@@ -31,8 +32,6 @@ export interface ReadingContext {
   sensitivity: 'normal' | 'unknown' | 'l4'
   /** Per-source local-only privacy override (F7): refuses cloud/remote providers when true. */
   localOnly?: boolean
-  /** Trust-domain isolation key for warm worker session reuse (B2). */
-  trustDomainId?: string
   source?: string
   session?: string
   routineRun?: string
@@ -40,6 +39,7 @@ export interface ReadingContext {
   role?: UsageContext['role']
   use?: 'reading' | 'shadow'
   signal?: AbortSignal
+  timeoutMs?: number
   stillAllowed?: (phase?: 'paid') => boolean
   confirmEvidence?: (phase?: 'paid') => Promise<boolean>
   retained?: (id: string) => boolean
@@ -51,7 +51,6 @@ export interface ReadingOptions {
   connections: ProviderConnections
   programs: ProgramDirectory
   ledger: UsageLedger
-  warmExecutor?: WarmReadingExecutor
 }
 type Task<T> = {
   purpose: string
@@ -116,10 +115,13 @@ function extractionTask<T>(task: Extraction<T>): Task<T> {
 export class ReadingModels {
   private readonly options: ReadingOptions
   readonly quality: JudgeQuality
+  private readonly residents = new ResidentReaders()
   constructor(options: ReadingOptions) {
     this.options = options
     this.quality = new JudgeQuality(options.ledger, this, (request, ctx) => this.decideOnce(request, ctx))
   }
+
+  close(): void { this.residents.close() }
 
   describe(use: 'reading' | 'shadow' = 'reading') {
     const choice = this.options.connections.selection(use)
@@ -138,6 +140,11 @@ export class ReadingModels {
       choice, local:provider.local, judge:sourceIdentity(choice, JSON.stringify([provider.grantVersion,program,version])),
       format:'cli' as const, available:!!program && provider.models.includes(choice.model),
     }
+  }
+
+  /** Whether the reader the owner chose can answer now. */
+  available(): boolean {
+    try { return this.describe()?.available === true } catch { return false }
   }
 
   pool() {
@@ -200,7 +207,7 @@ export class ReadingModels {
 
   private async execute<T>(task: Task<T>, ctx: ReadingContext): Promise<ReadingResult<T>> {
     const { connections, programs, ledger } = this.options
-    const timeout = AbortSignal.timeout(30_000)
+    const timeout = AbortSignal.timeout(ctx.timeoutMs ?? 30_000)
     const signal = ctx.signal ? AbortSignal.any([timeout, ctx.signal]) : timeout
     let call: string | undefined
     const started = (id: string) => { call = id; ctx.onStart?.(id) }
@@ -224,19 +231,25 @@ export class ReadingModels {
       }
       const common = {
         ledger, context, signal, started, model: choice.model, outputBound: task.tokens,
-        ...(ctx.trustDomainId ? { trustDomainId: ctx.trustDomainId } : {}),
-        ...(this.options.warmExecutor ? { warmExecutor: this.options.warmExecutor } : {}),
+      }
+      const resident = (launch: ReaderLaunch | undefined) => launch && {
+        resident: (prompt: Parameters<ResidentReaders['ask']>[1], until: AbortSignal) => this.residents.ask(launch, prompt, until),
       }
       let answers: T
       if (choice.kind === 'program') {
         const reader = programs.reader(choice.id)
         if (!reader) return { status: 'unavailable', reason: 'provider_error' }
-        answers = await oneShot({ ...common, reader, program: choice.id, ...task.prompt(), decode: task.decode })
+        const agent = programs.agent(choice.id)
+        const version = programs.list().find(item => item.id === choice.id)?.version ?? ''
+        answers = await oneShot({ ...common, ...resident(agent && programLaunchFor(agent, choice.id, version, choice.model)),
+          reader, program: choice.id, ...task.prompt(), decode: task.decode })
       } else {
         const { provider, secret } = connections.target(choice.id)
         const route = keyProgram(programs, provider)
         if (!route) return { status: 'unavailable', reason: 'provider_error' }
-        answers = await oneShot({ ...common, ...route, ...task.prompt(), decode:task.decode,
+        const executable = programs.keyAgentExecutable(route.program, route.program)
+        answers = await oneShot({ ...common, ...resident(executable && keyLaunchFor(executable, provider, secret, choice.model)),
+          ...route, ...task.prompt(), decode:task.decode,
           key:{ ...provider, secret, pricing:providerPricing(provider) } })
       }
       if (!call) throw new ConnectionError('provider_error')

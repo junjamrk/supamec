@@ -53,8 +53,8 @@ import { resolveInstallProxyEnv, resolveNpmRegistry } from '../runtime/programs/
 import { configureNativeKeyAgent } from '../runtime/programs/key.ts'
 import { spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
 import { isAcpAdapterId } from '../runtime/types.ts'
-import { extractVerifiedToolEvidenceRefs } from '../runtime/warm-acp-decisions.ts'
-import { WarmAgentSessionManager, WarmAcpSessionPool, defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
+import { runStructuredRubricDecision } from '../runtime/warm-acp-decisions.ts'
+import { WarmAcpSessionPool, defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
@@ -260,43 +260,6 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
     assert.ok(chiefTurnLimits(null, undefined, 'acp').timeoutMs >= 30 * 60_000)
     assert.ok(chiefTurnLimits(null, undefined, 'model').timeoutMs >= 30 * 60_000)
 
-    // WarmAgentSessionManager: domain/worktree/mcp isolation, strictly host-verified tool evidence (never prose!),
-    // cross-item evidence quote rejection, and actual failover modelId attribution.
-    const manager = new WarmAgentSessionManager({ runtimeRegistry: registry, defaultCwd: dir, heartbeatIntervalMs: 500 })
-    t.after(() => manager.disposeAll())
-    const baseAuth = resolveChiefAuthority(spec)
-    const d1 = await manager.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'source:slack', trusted: false, localOnly: false, sensitivity: 'normal' }, authority: baseAuth, mountCoreMcpTools: true })
-    const d2 = await manager.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'source:github', trusted: false, localOnly: false, sensitivity: 'normal' }, authority: baseAuth, mountCoreMcpTools: true })
-    const d3 = await manager.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'source:slack', trusted: false, localOnly: false, sensitivity: 'normal' }, authority: baseAuth, mountCoreMcpTools: false })
-    assert.notEqual(d1.warmSessionId, d2.warmSessionId)
-    assert.notEqual(d1.warmSessionId, d3.warmSessionId, 'mountCoreMcpTools flag must isolate warm descriptors')
-
-    const verifiedTurn = await manager.executeTurn({ warmSessionId: d1.warmSessionId, prompt: 'Check status' })
-    assert.deepEqual(verifiedTurn.verifiedEvidenceRefs, ['ev:contract-1'], 'Must capture host tool evidenceRef only')
-    const proseOnlyTurn = await manager.executeTurn({ warmSessionId: d1.warmSessionId, prompt: 'NO_TOOLS PROSE_FAKE_REF', enforceSelfCheckAndEvidence: true })
-    assert.equal(proseOnlyTurn.stopReason, 'error', 'Assistant prose ref:invented-by-model must NOT pass enforceSelfCheckAndEvidence')
-    assert.deepEqual(proseOnlyTurn.verifiedEvidenceRefs, [])
-    // Blocker #5: Untrusted prose inside tool output must NEVER pass as verified evidence.
-    assert.deepEqual(extractVerifiedToolEvidenceRefs({ items: [{ snippet: 'customer wrote ref:unverified ev:spoof' }] }), [])
-    assert.deepEqual(extractVerifiedToolEvidenceRefs({ evidenceRef: 'ev:1', verifiedRefs: ['ev:2'] }), ['ev:1', 'ev:2'])
-
-    // Blockers #3 & #4 + Major #17: extra cannot widen authority, localOnly blocks remote providers, empty parked model is never wildcard.
-    const widenMgr = new WarmAgentSessionManager({
-      runtimeRegistry: registry, defaultCwd: dir,
-      buildStartInput: () => ({ workspacePermission: 'ask', sandboxTier: 'seatbelt_rw' }),
-    })
-    const roDesc = await widenMgr.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', authority: { ...baseAuth, sandboxTier: 'microvm' } })
-    assert.equal((await widenMgr.executeTurn({ warmSessionId: roDesc.warmSessionId, prompt: 'try widen' })).stopReason, 'error')
-    const remoteReached = { called: false }
-    const remoteRouter = createModelRouter({
-      role: 'chief', getUsage: () => new UsageLedger({ db: store.rawDb, owner: OWNER, now: () => 1 }),
-      transport: async () => { remoteReached.called = true; return new Response('{}') }, hasSecret: () => true, secretFor: () => 'sk-r',
-      providersStore: { version: 1, activeProviderId: 'rem', activeModel: 'm1', customProviders: [{ id: 'rem', baseUrl: 'https://api.example.com/v1', wireApi: 'chat', enabled: true, defaultModel: 'm1', models: ['m1'], revision: randomUUID(), authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['3'.repeat(64)] }) }] },
-    })
-    const l4Mgr = new WarmAgentSessionManager({ runtimeRegistry: registry, modelRouter: remoteRouter, defaultCwd: dir })
-    const l4Desc = await l4Mgr.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'fast_cached_wire_rpc', trustDomain: { domainId: 'local:priv', trusted: true, localOnly: true, sensitivity: 'l4' }, authority: { ...baseAuth, maxSensitivity: 'normal' } })
-    assert.equal((await l4Mgr.executeTurn({ warmSessionId: l4Desc.warmSessionId, prompt: 'secret' })).stopReason, 'error')
-    assert.equal(remoteReached.called, false, 'localOnly trust domain must never reach remote provider')
     const emptyModelPool = new WarmAcpSessionPool()
     const fakeWarmAdapter = { id: 'acp:m', isSessionWarm: () => true, continueTurn: async () => {}, probe: async () => ({ available: true, canaryPassed: true, supportedTiers: [] }), start: async () => ({ sessionId: 's', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' as const }), steer: async () => {}, events: async function* () {}, abort: async () => {}, dispose: async () => {} }
     emptyModelPool.park({ sessionId: 'sm', owner: OWNER, role: 'chief', trustDomainId: 'td', runtimeId: 'acp:m', cwd: dir, model: '', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', allowedToolsHash: 'h', systemPromptHash: 'p', adapter: fakeWarmAdapter, handle: { sessionId: 'sm', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' }, revokeToken: () => {}, lastTurnAtMs: 1 })
@@ -304,8 +267,6 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
     // Blocker #1: Warm pool rejects sensitivity mismatch & localOnly fails closed when adapter lacks isLocalOnlyCompatible.
     emptyModelPool.park({ sessionId: 'sm2', owner: OWNER, role: 'chief', trustDomainId: 'td', runtimeId: 'acp:m', cwd: dir, model: 'm1', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', allowedToolsHash: 'h', systemPromptHash: 'p', adapter: fakeWarmAdapter, handle: { sessionId: 'sm2', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' }, revokeToken: () => {}, lastTurnAtMs: 1 })
     assert.equal(await emptyModelPool.acquire('sm2', { owner: OWNER, runtimeId: 'acp:m', cwd: dir, model: 'm1', trustDomainId: 'td', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'l4', allowedToolsHash: 'h', systemPromptHash: 'p' }), null)
-    const localOnlyAcp = await l4Mgr.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'local:acp', trusted: true, localOnly: true, sensitivity: 'l4' }, authority: baseAuth })
-    assert.equal((await l4Mgr.executeTurn({ warmSessionId: localOnlyAcp.warmSessionId, prompt: 'l4' })).stopReason, 'error')
 
     // Blocker #7: Cross-item quote smuggling (quoting item i2 for item i1) must be rejected!
     const crossQuoteRouter = {
@@ -320,8 +281,7 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
         }
       },
     } as unknown as import('../model/router.ts').ModelRouter
-    const strictMgr = new WarmAgentSessionManager({ runtimeRegistry: registry, modelRouter: crossQuoteRouter, defaultCwd: dir })
-    await assert.rejects(() => strictMgr.executeStructuredDecision({
+    await assert.rejects(() => runStructuredRubricDecision(crossQuoteRouter, Date.now, {
       owner: OWNER,
       spec: {
         specId: 's1', purpose: 'wake_filter', rubricVersion: '1',
@@ -385,7 +345,7 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
         version: 1, activeProviderId: 'p1', activeModel: 'deepseek-chat',
         roleBindings: { chief: { primary: { providerId: 'p1', model: 'deepseek-chat' } } },
         customProviders: [
-          { id: 'p1', baseUrl: `http://127.0.0.1:${port}/primary/v1`, wireApi: 'chat', enabled: true, defaultModel: 'deepseek-chat', models: ['deepseek-chat'], revision: randomUUID(), grantVersion: 'g1', authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['1'.repeat(64)] }) },
+          { id: 'p1', baseUrl: `http://127.0.0.1:${port}/primary/v1`, quotaFallback: 'p2', wireApi: 'chat', enabled: true, defaultModel: 'deepseek-chat', models: ['deepseek-chat'], revision: randomUUID(), grantVersion: 'g1', authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['1'.repeat(64)] }) },
           { id: 'p2', baseUrl: `http://127.0.0.1:${port}/secondary/v1`, wireApi: 'chat', enabled: true, defaultModel: 'deepseek-chat', models: ['deepseek-chat'], revision: randomUUID(), grantVersion: 'g2', authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['2'.repeat(64)] }) },
         ],
       },

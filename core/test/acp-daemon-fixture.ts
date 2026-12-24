@@ -15,7 +15,7 @@ export type StubStep =
   | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string; ask?: boolean; as?: 'codex' }
 
 export interface StubLogEntry {
-  pid: number; method?: string; tools?: string[]; prompt?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
+  pid: number; method?: string; tools?: string[]; prompt?: string; on?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
   call?: string; result?: Record<string, unknown>; isError?: boolean; asked?: string; answer?: string; write?: string; error?: string | null; failed?: string
 }
 

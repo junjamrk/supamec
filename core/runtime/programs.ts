@@ -11,7 +11,7 @@ import {
 import { programTable, type ProgramEntry, type ProgramReader } from './programs/catalog.ts'
 import { installProgram, quoted, type Installable, type InstallProgramOptions } from './programs/install.ts'
 import { spawnCodexSubscription, spawnWithProtectedSettings } from './programs/launch.ts'
-import { spawnReadOnlyPi } from './programs/pi.ts'
+import { piUsesClaudeSubscription, spawnReadOnlyPi } from './programs/pi.ts'
 import { searchPath, type SearchPath } from './programs/probe.ts'
 
 export { programTable, type ProgramEntry, type ProgramReader } from './programs/catalog.ts'
@@ -56,7 +56,7 @@ interface DirectoryOptions {
 
 interface Discovered {
   status: ProgramStatus
-  agent?: AcpAgentConfig & Pick<AcpRuntimeAdapterOptions, 'binaryResolver' | 'spawnFn' | 'ephemeral'>
+  agent?: AcpAgentConfig & Pick<AcpRuntimeAdapterOptions, 'binaryResolver' | 'spawnFn' | 'ephemeral' | 'refuseModel'>
   keyReader?: ProgramReader
   reader?: ProgramReader
 }
@@ -111,6 +111,7 @@ async function discover(entry: ProgramEntry, path: SearchPath, isBuiltin: boolea
     id: 'acp:' + id, command: binary, args: acp.args, env: { ...env, ...extra },
     spawnFn,
     ephemeral: id === 'pi',
+    ...(id === 'pi' ? { refuseModel: piUsesClaudeSubscription } : {}),
     binaryResolver: name => name === binary && path.available(binary)
       && (binary === command || path.available(command)) ? binary : null,
   })
@@ -179,6 +180,7 @@ export class ProgramDirectory {
   private keyReaders = new Map<string, ProgramReader>()
   private keyAgents = new Map<string, KeyAgentBinarySpec>()
   private readers = new Map<string, ProgramReader>()
+  private agents = new Map<string, NonNullable<Discovered['agent']>>()
   private available?: SearchPath['available']
   private pending?: Promise<readonly ProgramStatus[]>
   private readonly installs = new Map<string, Promise<void>>()
@@ -226,6 +228,12 @@ export class ProgramDirectory {
     const reader = this.readers.get(id)
     const target = reader?.targetCommand ?? reader?.command
     return reader && target && this.available?.(target) ? reader : undefined
+  }
+
+  /** The launch its assistants use, for reading without starting the program each time. */
+  agent(id: string): Discovered['agent'] {
+    const agent = this.agents.get(id)
+    return agent && this.available?.(agent.command) ? agent : undefined
   }
 
   refresh(): Promise<readonly ProgramStatus[]> {
@@ -341,6 +349,7 @@ export class ProgramDirectory {
       if (reader) readers.set(status.id, reader)
     }
     this.readers = readers
+    this.agents = new Map(results.flatMap(({ status, agent }) => agent ? [[status.id, agent]] : []))
     this.keyReaders = keyReaders
     this.keyAgents = keyAgents
     this.available = path.available

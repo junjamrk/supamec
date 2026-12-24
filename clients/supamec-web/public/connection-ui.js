@@ -514,6 +514,8 @@ function wizard(ctx, data, open, refresh, { provider, server } = {}) {
   let clearSecret = false
   let discovered = provider?.models ?? []
   let model = provider?.defaultModel ?? ''
+  let fallback = provider?.quotaFallback ?? ''
+  const others = data.providers.filter(p => p.id !== provider?.id)
   let saved
   const details = () => provider && { id: provider.id, revision: provider.revision }
   modal.addEventListener('close', () => { secret = undefined }, { once: true })
@@ -547,7 +549,8 @@ function wizard(ctx, data, open, refresh, { provider, server } = {}) {
         (!discovered.length ? note(t('connect_no_models')) : '') +
         check('thinking', t('connect_use_thinking'), use('thinking')) +
         check('reading', t('connect_use_reading'), use('reading')) +
-        `<div data-reading-note>${note(t('connect_trust'))}</div>`
+        `<div data-reading-note>${note(t('connect_trust'))}</div>` +
+        (others.length ? field(t('connect_quota_fallback'), `<select class="inline-input" name="fallback">${option('', t('connect_quota_none'), fallback)}${others.map(p => option(p.id, esc(p.name), fallback)).join('')}</select>`) : '')
     }
     form.innerHTML = html + errorText + `<div class="modal-foot">${stage > 1 ? btn('connect_back', 'back') : ''}
       ${stage === 2 ? btn('connect_manual', 'manual') : ''}
@@ -585,7 +588,7 @@ function wizard(ctx, data, open, refresh, { provider, server } = {}) {
   bindSubmit(modal, async (command, fields) => {
     if (command === 'back') {
       secret = undefined
-      if (stage === 3) model = fields.model.value.trim()
+      if (stage === 3) { model = fields.model.value.trim(); fallback = fields.fallback?.value ?? fallback }
       if (stage === 2) { name = fields.title.value.trim(); fields.secret.value = '' }
       stage--
     } else if (stage === 1) {
@@ -615,10 +618,12 @@ function wizard(ctx, data, open, refresh, { provider, server } = {}) {
       stage = 3
     } else {
       model = fields.model.value.trim()
+      fallback = fields.fallback?.value ?? fallback
       const body = {
         name, baseUrl, wireApi: wire, secret, decision: native === 'chat' ? undefined : native || undefined,
         defaultModel: model, models: [...new Set([model, ...discovered, ...(baseUrl === provider?.baseUrl ? provider.models : [])])],
         costPerMillionInputTokens: provider?.costPerMillionInputTokens, costPerMillionOutputTokens: provider?.costPerMillionOutputTokens,
+        quotaFallback: fallback || undefined,
       }
       if (!saved) saved = provider
         ? await ctx.apiWrite('PUT', path + '/' + encodeURIComponent(provider.id), { ...body, revision: provider.revision, clearSecret })

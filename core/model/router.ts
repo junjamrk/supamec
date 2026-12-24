@@ -293,6 +293,7 @@ export class ModelRouter implements ChatModelPort {
       authCommand: cfg.authCommand,
       agent: cfg.agent,
       grantVersion: cfg.grantVersion ?? cfg.revision,
+      quotaFallback: cfg.quotaFallback,
       httpHeaders: cfg.httpHeaders,
       defaultModel: cfg.defaultModel ?? existing?.defaultModel,
       models: models.length > 0 ? models : (existing?.models ?? []),
@@ -447,17 +448,15 @@ export class ModelRouter implements ChatModelPort {
 
     for (const fb of globalFallbacks) targets.push(fb)
 
-    const autoFailoverTargets: RoleRouteTarget[] = []
-    // A7: Automatic failover to secondary saved authenticated connections ONLY on 429/quota exhaustion.
-    if (!this.options.disableAutoFailover && targets.length > 0) {
-      const primaryId = targets[0]!.providerId.trim().toLowerCase()
-      for (const secondary of this.providers.values()) {
-        if (!secondary.enabled || secondary.id === primaryId || !secondary.grantVersion) continue
-        const fallbackModel = secondary.defaultModel?.trim() || secondary.models[0]?.trim()
-        if (!fallbackModel) continue
-        if ((secondary.authCommand || !isLoopbackUrl(secondary.baseUrl)) && !hasProviderSecret(secondary, this.options)) continue
-        if (sensitivity !== 'normal' && !this.isRouteFirstParty(secondary.id, fallbackModel)) continue
-        autoFailoverTargets.push({ providerId: secondary.id, model: fallbackModel })
+    // Another provider sees the owner's content only when they paired it with this one.
+    const quotaFallbacks: RoleRouteTarget[] = []
+    const paired = this.providers.get(targets[0]?.providerId.trim().toLowerCase() ?? '')?.quotaFallback
+    const fallback = !this.options.disableAutoFailover && paired ? this.providers.get(paired) : undefined
+    if (fallback?.enabled && fallback.grantVersion) {
+      const model = fallback.defaultModel?.trim() || fallback.models[0]?.trim()
+      const authorized = (!fallback.authCommand && isLoopbackUrl(fallback.baseUrl)) || hasProviderSecret(fallback, this.options)
+      if (model && authorized && (sensitivity === 'normal' || this.isRouteFirstParty(fallback.id, model))) {
+        quotaFallbacks.push({ providerId: fallback.id, model })
       }
     }
 
@@ -470,7 +469,7 @@ export class ModelRouter implements ChatModelPort {
       seen.add(key)
       deduped.push(c)
     }
-    for (const t of autoFailoverTargets) {
+    for (const t of quotaFallbacks) {
       const c = { ...this.toCandidate(t), failoverOnlyOnQuota: true as const }
       const key = `${c.providerId}\0${c.model}`
       if (seen.has(key)) continue
@@ -493,13 +492,14 @@ export class ModelRouter implements ChatModelPort {
   }
 
   /**
-   * Direct cached HTTP/SSE wire lane (A5 Mode b): real SSE streaming, multi-tool calls,
+   * The owner's agent answers when one can run. Otherwise the direct HTTP/SSE lane does: real SSE streaming, multi-tool calls,
    * KV prompt-cache hits, `extractJsonText` fence stripping, Retry-After backoff, and failover.
    */
-  generateStructured<T>(
+  async generateStructured<T>(
     req: ModelRequest<T> & { runId?: string; onResolvedModel?: (modelId: string) => void },
   ): Promise<T> {
-    return generateStructuredWithRouter(this.executionContext, req)
+    const answered = await this.options.askAgent?.(req)
+    return answered ? answered.value : generateStructuredWithRouter(this.executionContext, req)
   }
 
   turn(request: ChatTurnRequest & { runId?: string }): Promise<ChatTurnResponse> {

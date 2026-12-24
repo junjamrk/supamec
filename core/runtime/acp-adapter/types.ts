@@ -43,6 +43,8 @@ export interface AcpRuntimeAdapterOptions extends Partial<AcpAgentConfig> {
   allowLocalOnlyL4?: boolean
   /** Set when `spawnFn` confines the process to what the session's permission allows. */
   confined?: boolean
+  /** Refuses to run or switch to a model the owner's sign-in does not cover here. */
+  refuseModel?: (model?: string) => boolean
   /** What the agent writes before a model's name. Core uses the bare name everywhere else. */
   modelPrefix?: string
   rpcTimeoutMs?: number
