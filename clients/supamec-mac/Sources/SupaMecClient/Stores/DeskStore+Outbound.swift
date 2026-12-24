@@ -170,7 +170,7 @@ extension DeskStore {
     let body = PrepareDeliveryBody(requestId: UUID().uuidString, text: source.text, replyRevision: head.revision,
                                    obligations: source.members.map(\.obligation),
                                    knowledgeRevisions: source.knowledgeRevisions)
-    let draft = try await api.send(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
+    let draft = try await api.reply(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
     guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     guard draft.state == .draft else { throw NativeRoomFailure.message(draft.taskStatusKey) }
     guard !draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.version > 0,
@@ -197,7 +197,7 @@ extension DeskStore {
     guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     let body = DecideDeliveryBody(decision: approve ? .approve : .reject, version: draft.version,
                                   acknowledgedRedLines: approve && acknowledged)
-    let result = try await api.send(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
+    let result = try await api.reply(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
     guard result.id == draft.id, result.version == draft.version, result.channel == nil, result.messageId == nil,
           result.text.utf8.elementsEqual(draft.text.utf8) else { throw CoreError.badResponse }
     guard let inbox, let store = inbox.loadedSuperAgent, inbox.receiptVisibility == source.visibility,

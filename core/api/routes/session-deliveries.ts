@@ -2,7 +2,7 @@ import { ConnectorSetupError } from '../../connectors/manifest.ts'
 import { OutboundError } from '../../outbound/intents.ts'
 import * as deliveries from '../../sessions/delivery.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
-import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
+import { ApiError, readJson, respond, type ApiRouteContext } from '../context.ts'
 import { reply } from '../contract.ts'
 import { decideDelivery, listDeliveries, prepareDelivery } from './sessions.contract.ts'
 
@@ -42,7 +42,11 @@ export async function handleSessionDeliveries(ctx: ApiRouteContext, id: string) 
       }
     } else throw new ApiError(404, 'Unknown delivery operation')
   } catch (error) {
-    if (error instanceof OutboundError || error instanceof ConnectorSetupError) throw new ApiError(error.status, error.message)
+    if (error instanceof OutboundError) {
+      respond(res, error.status, { error: error.message, code: error.code })
+      return true
+    }
+    if (error instanceof ConnectorSetupError) throw new ApiError(error.status, error.message)
     throw error
   }
   return true

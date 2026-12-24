@@ -50,6 +50,8 @@ export type OutboundErrorCode =
   | 'not_found'
   | 'conflict'
   | 'stale_approval'
+  /** The matter this answers waits for another one, or conflicts with it. */
+  | 'held_by_task'
   | 'invalid_state'
   | 'p1_manual_only'
 

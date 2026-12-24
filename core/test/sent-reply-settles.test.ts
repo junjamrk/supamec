@@ -29,14 +29,17 @@ async function answered(t: TestContext, script: Script, level?: string) {
 
 describe('a reply sent through the product', () => {
   it('settles the matter it answers, and the owner can take that back', async t => {
-    const { matter, send, session, eventually, api, calls, delivered } = await answered(t, { settles: true })
+    const { matter, send, session, eventually, api, calls, delivered, store } = await answered(t, { settles: true })
     assert.equal(matter()!.status, 'pending_owner')
     assert.equal((await session()).session.attention, 'needs')
+    await store.context.services.twinDirectory!.refresh()
+    assert.equal((await session()).person.waitingOnMe, 1, 'the person’s card counts it too')
     const before = calls().length
     await send()
     await eventually(() => matter()!.status === 'resolved', 'the matter to close')
     assert.deepEqual(delivered, ['在共享目录里。'])
     assert.equal((await session()).session.attention, 'quiet')
+    assert.equal((await session()).person.waitingOnMe, 0)
     assert.equal(calls().length, before, 'the drafting agent already said so, nothing is asked again')
 
     const obligation = await api('/api/obligations/' + matter()!.id)
@@ -53,5 +56,21 @@ describe('a reply sent through the product', () => {
     await eventually(() => signals().length === 1, 'the reply on the matter')
     assert.equal(signals()[0]!.progress, 'progress')
     assert.equal(matter()!.status, 'pending_owner')
+  })
+
+  it('says that another matter holds the reply back, not that something changed', async t => {
+    const core = await agentConversation(t, { reply: null })
+    const { conversation, eventually, reading, session, store, api, url, request, daemon } = core
+    const events = [question, '周报模板用哪个？'].map(text => conversation.say('peer', text))
+    await eventually(() => events.every(event => !!reading(event)?.deep_at), 'both questions')
+    const ids = store.rawDb.prepare('SELECT matter_id id FROM matters ORDER BY created_at_ms,title').all().map(row => String(row.id))
+    const canvas = await api('/api/canvas')
+    await api('/api/canvas/actions', { body: { requestId: crypto.randomUUID(), baseVersion: canvas.version, action: 'link', from: ids[0], to: ids[1], kind: 'wait' } })
+    const { session: record, replyRevision } = await session()
+    const held = await api('/api/obligations/' + ids[1])
+    const response = await request(`${url}/api/sessions/${encodeURIComponent(record.id)}/deliveries`, { method: 'POST',
+      headers: { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ requestId: crypto.randomUUID(), text: '用新的那份。', replyRevision, obligations: [{ id: ids[1], actionVersion: held.actionVersion }] }) })
+    assert.deepEqual([response.status, (await response.json() as { code?: string }).code], [409, 'held_by_task'])
   })
 })
