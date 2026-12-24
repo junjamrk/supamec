@@ -123,7 +123,7 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
     } finally { store.close() }
   })
 
-  it('B2 + B8: 1,000 group messages trigger 0 judge calls, survive pre-digest retention & preserve direct=1/needs_owner deep work', () => {
+  it('B2 + B8: 1,000 group messages trigger 0 judge calls, all survive retention & preserve direct=1/needs_owner deep work', () => {
     const store = new Store(':memory:')
     try {
       const work = new ReadingWork(store.rawDb)
@@ -156,7 +156,6 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
         work.put(lane, 'v1', msgId, '', tsIso, ts, true, false, plan.reason)
       }
 
-      assert.equal(runFullRetentionPass(store.rawDb, OWNER, BASE_MS + 10 * 60_000).noisyRoomEventsPruned, 0)
       const jobs = work.next({ scope: lane.key, version: 'v1' }, { size: 10, idleMs: 0 }, BASE_MS + 15 * 60_000)
       assert.equal(jobs.filter(j => j.stage === 'judge').length, 0)
       const digestJobs = jobs.filter(j => j.stage === 'digest')
@@ -170,7 +169,11 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.ok(postDigestJobs.some(j => j.stage === 'graph' && j.ids.includes(lastMsgId)))
       assert.equal(work.get({ scope: lane.key, version: 'v1' }, lastMsgId)?.judgment?.needs_owner, true)
 
-      assert.equal(runFullRetentionPass(store.rawDb, OWNER, BASE_MS + 20 * 60_000).noisyRoomEventsPruned, 800)
+      // S-1: housekeeping never deletes a message, however busy or old the group is.
+      const count = () => Number(store.rawDb.prepare('SELECT COUNT(*) AS n FROM events WHERE stream = ?').get(groupStream)?.n)
+      assert.equal(count(), 1_002)
+      runFullRetentionPass(store.rawDb, OWNER, BASE_MS + 400 * 86_400_000)
+      assert.equal(count(), 1_002)
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(directMsg))
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(ownerMsg))
       // E2E #8 + #135.6: same-day clock ("10:30前") wakes immediately; >2h, past-tense ("10分钟前已经发了"), and future ISO stay windowed!

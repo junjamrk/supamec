@@ -23,26 +23,6 @@ export const retryableWaits = ['provider_error', 'deadline', 'invalid_response']
 /** 同一段窗口最多送四次：整段一次，之后每次对半拆。再失败就放弃，不能把这个群的简报一直卡住。 */
 const digestRetries = 4
 
-/**
- * Shared SQLite predicate matching any `reading_items` row with pending `judge`, `digest`, `graph`,
- * or `deep` stage work (matching `ReadingWork.next()` eligibility so B8 retention never deletes
- * unresolved direct/owner-required deep work or pending digest/graph items — #11).
- */
-export function pendingReadingWorkSqlClause(alias: string, hasFindingsTable: boolean): string {
-  const taskExists = hasFindingsTable
-    ? `EXISTS (SELECT 1 FROM reading_findings f WHERE f.scope = ${alias}.scope AND f.version = ${alias}.version AND f.event = ${alias}.event AND f.kind IN ('task','commitment'))`
-    : '0'
-  const findingExists = hasFindingsTable
-    ? `EXISTS (SELECT 1 FROM reading_findings f WHERE f.scope = ${alias}.scope AND f.version = ${alias}.version AND f.event = ${alias}.event AND f.kind <> 'unread')`
-    : '0'
-  return `(
-    (${alias}.next_digest IS NOT NULL AND ${alias}.digest_at IS NULL)
-    OR (${alias}.judged_at IS NULL AND ${alias}.digest_at IS NULL)
-    OR (${alias}.projected_at IS NULL AND (${alias}.judged_at IS NOT NULL OR (${alias}.digest_at IS NOT NULL AND ${findingExists})))
-    OR (${alias}.deep_at IS NULL AND ${alias}.resolved_at IS NULL AND ((${alias}.lane = 'live' AND (${alias}.direct = 1 OR json_extract(${alias}.judgment, '$.needs_owner'))) OR ${taskExists}))
-  )`
-}
-
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
   rules: exclusion.nullable(), wake_reason: z.string().nullable(),
