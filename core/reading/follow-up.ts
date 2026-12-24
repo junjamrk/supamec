@@ -18,6 +18,8 @@ export type FollowUp = {
   matterId?: string
   timerId?: string
   receipt?: string
+  /** The owner spoke last. Nobody has judged yet whether that message is waiting for an answer. */
+  unconfirmed?: true
 }
 
 function latest(store: Store, owner: string, session: string) {
@@ -135,7 +137,8 @@ export function followUpActive(store: Store, owner: string, session: string, act
  * D2 + E7: Matter-driven follow-up trigger (zero hardcoded prose phrase regexes).
  * Relies strictly on structured matter / signal state and due timers:
  * - Rescheduled signal/matter (classified by typed rubric) within 1h -> `time` check.
- * - Open `waiting` / `commitment` signal or bound `matter_timers` past due/wait window -> `reminder`.
+ * - The owner's own last message, unanswered past the wait window -> `reminder`, once the agent confirms it asked for something.
+ * - Open `commitment` signal or bound `matter_timers` past due/wait window -> `reminder`.
  */
 function reason(store: Store, lane: ChatLane, row: Change, line: ChatLine, entry: WorkItem, version: string, now: number): FollowUp | undefined {
   const { owner, sessionOwner } = lane.scope
@@ -174,13 +177,13 @@ function reason(store: Store, lane: ChatLane, row: Change, line: ChatLine, entry
 
   if (line.own) {
     if (row.author !== sessionOwner || elapsed < DEFAULT_WAITING_OTHER_MS) return
-    // Strictly require a tracked open `waiting` matter/signal rather than matching Chinese/English question regexes.
-    if (saved?.signal.kind !== 'waiting') return
     const receipt = writtenByOwner(store, owner, entry.session, row.id, line.text)
     if (entry.rules ? entry.rules !== 'echo' || !receipt : !entry.judgment) return
     if (!receipt && store.rawDb.prepare(`SELECT 1 FROM personal_outbound_intents
       WHERE owner=? AND state='confirmed' AND data->>'receipt'=?`).get(owner, row.id)) return
-    return { ...anchor, kind: 'reminder', receipt, item: saved.signal.item, matterId: saved.signal.item }
+    const item = saved?.signal.kind === 'waiting' ? saved.signal.item : undefined
+    // Whether it asked for anything at all is a judgement. The caller puts it to the agent before drafting.
+    return { ...anchor, kind: 'reminder', receipt, ...(item ? { item, matterId: item } : { unconfirmed: true }) }
   }
 
   if (entry.rules || (!entry.deep_at && saved?.signal.progress !== 'rescheduled') ||

@@ -17,7 +17,8 @@ import { isNativeMatterVisible } from '../personal/matters-projection.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
-import { readJudgment } from '../reading/rubric.ts'
+import { readJudgment, replyTracking } from '../reading/rubric.ts'
+import { hostTimeZone } from '../clock.ts'
 import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
 import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
@@ -361,6 +362,17 @@ export function createBatchReader(input: {
       const verified = async () => stillAllowed() && (await sources.verifiedRows(lane, [event], access)).length === 1
         && await evidence.confirmed(undefined, { lane, subjects: new Set([event]) }) && stillAllowed()
       if (!await verified()) continue
+      if (action.unconfirmed) {
+        const open = await models.decide(replyTracking(event, line.text, new Date(line.at), lane.scope.timeZone ?? hostTimeZone()), { ...context, stillAllowed })
+        if (open.status !== 'answered' || !await verified()) continue
+        const answer = open.answers[event]?.tracking
+        if (answer?.type !== 'choice' || answer.choice !== 'waiting_reply') {
+          // Settled. Do not ask about the same message again on the next tick.
+          store.rawDb.prepare('UPDATE reading_items SET notified_at=? WHERE scope=? AND version=? AND event=? AND draft IS NULL')
+            .run(now(), scope, version, event)
+          continue
+        }
+      }
       const task = detailRequest(line, material.twin)
       task.instruction += action.kind === 'time'
         ? ' The meeting time has changed. Only propose a question checking the new time in the message. Never accept or confirm attendance.'

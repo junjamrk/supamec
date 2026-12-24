@@ -98,3 +98,24 @@ export function outboundReview(req: IndependentReviewRequest): DecisionRequest {
     ],
   }
 }
+
+export const replyTrackingQuestions = {
+  tracking: {
+    type: 'choice', quoteFor: ['waiting_reply', 'commitment_followup'],
+    instructions: 'The owner sent this message to someone else. What is still open because of it?',
+    criteria: {
+      waiting_reply: 'It asks the other person for something that needs an answer or an action from them: a reply, a confirmation, a file, a decision or work.',
+      commitment_followup: 'It asks for nothing, and the owner undertakes to do something later.',
+      none: 'Nothing is open: a statement, an answer, thanks, a rhetorical question, or a request withdrawn in the same message.',
+    },
+  },
+  due: { type: 'datetime', instructions: 'When the message says it is needed or will be done by. Work out relative wording from now, in the given time zone.' },
+} satisfies Record<string, Question>
+
+/** What the owner is still waiting for after sending this. */
+export function replyTracking(id: string, text: string, now: Date, timeZone: string): DecisionRequest {
+  return {
+    purpose: 'reply_tracking', rubricVersion: 'reply-tracking-1', requireQuotes: true, questions: replyTrackingQuestions,
+    items: [{ id, evidence: JSON.stringify({ text, now: now.toISOString(), timeZone }) }],
+  }
+}

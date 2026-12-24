@@ -25,6 +25,12 @@ const text = entry => { try { return JSON.parse(entry.evidence).text } catch { r
 const draft = request.items[0], background = request.background ?? []
 const words = { commitment: '明天给你', money: '三万' }
 const answers = {}, quotes = {}
+if (request.questions.tracking) {
+  const asks = text(draft).includes('麻烦'), now = JSON.parse(draft.evidence).now
+  const due = text(draft).includes('两小时内') ? new Date(Date.parse(now) + 7200000).toISOString() : null
+  answers.tracking = asks ? 'waiting_reply' : 'none'; answers.due = due
+  quotes.tracking = asks ? [{ from: draft.id, quote: '麻烦' }] : []; quotes.due = due ? [{ from: draft.id, quote: '两小时内' }] : []
+} else
 for (const [key, question] of Object.entries(request.questions)) {
   if (key === 'permitted') {
     const support = background.find(entry => text(entry).includes(text(draft)))
@@ -62,21 +68,33 @@ async function boot(t: TestContext, chiefModel?: ChatModelPort, sent: string[] =
   })
   const url = await daemon.start()
   t.after(() => daemon.stop())
+  const events: Record<string, any>[] = [], stop = new AbortController()
+  const feed = await fetch(url + '/api/events', { headers: { authorization: `Bearer ${token}` }, signal: stop.signal })
+  t.after(() => stop.abort())
+  void (async () => {
+    for await (const chunk of feed.body!.pipeThrough(new TextDecoderStream()) as unknown as AsyncIterable<string>) {
+      for (const [, type, data] of chunk.matchAll(/event: (.+)\ndata: (.+)\n/gu)) events.push({ type, data: JSON.parse(data!) })
+    }
+  })().catch(() => {})
   const call = async (path: string, init?: { method?: string; body?: object }) => {
     const response = await fetch(url + path, { method: init?.method ?? (init?.body ? 'POST' : 'GET'),
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(init?.body && { body: JSON.stringify(init.body) }) })
     return { status: response.status, json: await response.json() as Record<string, any> }
   }
-  return { dir, daemon, call }
+  return { dir, daemon, call, events }
+}
+
+async function useLogin(call: Awaited<ReturnType<typeof boot>>['call']) {
+  // What onboarding does once the owner agrees to use this login for background reading.
+  const consent = await call('/api/models/connections/uses', { method: 'PUT', body: {
+    purpose: 'reading', selected: { kind: 'program', id: 'claude-code', model: '' }, subscriptionAcknowledged: true } })
+  assert.equal(consent.status, 200, JSON.stringify(consent.json))
 }
 
 it('reviews an automatic send with the logged-in program, without any API key', async t => {
   const sent: string[] = []
   const { dir, daemon, call } = await boot(t, undefined, sent)
-  // What onboarding does once the owner agrees to use this login for background reading.
-  const consent = await call('/api/models/connections/uses', { method: 'PUT', body: {
-    purpose: 'reading', selected: { kind: 'program', id: 'claude-code', model: '' }, subscriptionAcknowledged: true } })
-  assert.equal(consent.status, 200, JSON.stringify(consent.json))
+  await useLogin(call)
   const gate = daemon.outboundGate()!
   const peer = ref('participant', 'zhang'), dm = ref('conversation', 'dm')
   gate.getPolicyGate()!.setDial('owner', `contact:${peer}`, 'autonomyLevel', 'silent_auto')
@@ -109,7 +127,7 @@ it('reviews an automatic send with the logged-in program, without any API key', 
   const unsupported = await reviewOf('周会在三号会议室', [])
   assert.deepEqual([unsupported.executed, unsupported.review.redlines], [false, ['missing_rule_or_fact_citation']])
   assert.equal(sent.length, 1)
-  assert.equal(readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').length, 4, 'one separate call per review')
+  assert.equal(readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').filter(line => JSON.parse(line).questions.permitted).length, 4, 'one separate call per review')
 })
 
 it('lets the owner state, list and remove a rule through the chief, and ignores words the owner did not say', async t => {
@@ -146,4 +164,27 @@ it('lets the owner state, list and remove a rule through the chief, and ignores 
   assert.equal(await frequency(), 'less')
   await ask('今天天气怎么样', 'adjust_alerts', { frequency: 'more', quote: '多提醒我' })
   assert.equal(await frequency(), 'less')
+})
+
+it('offers to track a sent message that waits for an answer, with the due time it states', async t => {
+  const { call, events, daemon } = await boot(t)
+  await useLogin(call)
+  const gate = daemon.outboundGate()!
+  const dm = ref('conversation', 'dm')
+  const sent = async (text: string) => {
+    const intent = gate.createDraft({ owner: 'owner', initiatedBy: 'owner', project: 'demo', sourceRef: 'src/' + text, target: dm, targetKind: 'dm',
+      op: { kind: 'send', text }, knowledgeRevisions: [], audience: [ref('participant', 'zhang')], grantVersion: 'g1', provenance: [] })
+    await daemon.hookBus()!.emit('afterOutboundSend', { owner: 'owner', idempotencyKey: intent.idempotencyKey, target: dm, chatReply: true,
+      state: 'confirmed', nowMs: Date.now() } as never)
+  }
+  const offers = () => events.filter(e => e.type === 'outbound.followup_detected').map(e => e.data)
+  await sent('好的，辛苦了')
+  await sent('两小时内麻烦给个答复')
+  for (let i = 0; i < 100 && !offers().length; i++) await new Promise(resolve => setTimeout(resolve, 50))
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(offers().length, 1)
+  const { capsule, dueAt } = offers()[0]!
+  assert.equal(capsule.quote, '麻烦')
+  assert.equal(capsule.confirmAction.endpoint, '/api/routines')
+  assert.ok(Math.abs(Date.parse(dueAt) - Date.now() - 7_200_000) < 60_000)
 })
