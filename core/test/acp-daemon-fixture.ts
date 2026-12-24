@@ -12,11 +12,11 @@ export type StubStep =
   | { op: 'tools' } | { op: 'exit' }
   | { op: 'fail'; message?: string } | { op: 'reply'; text: string }
   | { op: 'write'; path: string; text?: string }
-  | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string }
+  | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string; ask?: boolean; as?: 'codex' }
 
 export interface StubLogEntry {
-  pid: number; method?: string; tools?: string[]; prompt?: string; session?: string; mcp?: string[]
-  call?: string; result?: Record<string, unknown>; isError?: boolean; write?: string; error?: string | null; failed?: string
+  pid: number; method?: string; tools?: string[]; prompt?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
+  call?: string; result?: Record<string, unknown>; isError?: boolean; asked?: string; answer?: string; write?: string; error?: string | null; failed?: string
 }
 
 export const script = (...steps: StubStep[]) => `@@${JSON.stringify(steps)}@@`
@@ -37,10 +37,13 @@ export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {
       ...options.config,
       runtime: {
         watchAgentSpecs: false, watchWorkspace: false, workspaceDir: workspace,
-        acpAgents: [{
-          name: 'stub', command: process.execPath,
-          args: [fileURLToPath(new URL('./acp-stub-agent.mjs', import.meta.url))], env: { STUB_LOG: log },
-        }],
+        acpAgents: ([
+          { name: 'stub', env: {} },
+          { name: 'stub-claude', env: { STUB_NAME: '@agentclientprotocol/claude-agent-acp', STUB_MODES: 'auto,default,plan' } },
+        ] satisfies { name: string; env: Record<string, string> }[]).map(({ name, env }) => ({
+          name, command: process.execPath, env: { STUB_LOG: log, ...env } as Record<string, string>,
+          args: [fileURLToPath(new URL('./acp-stub-agent.mjs', import.meta.url))],
+        })),
         ...options.config?.runtime,
       },
     },

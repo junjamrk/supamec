@@ -11,6 +11,13 @@ const log = entry => { if (process.env.STUB_LOG) appendFileSync(process.env.STUB
 let servers = []
 let sessions = 0
 let calls = 0
+let requests = 0
+const waiting = new Map()
+const request = (method, params) => new Promise(resolve => {
+  const id = `stub-${++requests}`
+  waiting.set(id, resolve)
+  send({ id, method, params })
+})
 
 async function connect() {
   const server = servers[0]
@@ -42,7 +49,20 @@ async function runStep(step, sessionId) {
     // Claude Code reports MCP tools under this title; Codex and Pi use other spellings.
     const title = step.title ?? `mcp__${servers[0].name}__${step.name}`
     const toolCallId = `call-${process.pid}-${++calls}`
-    update({ sessionUpdate: 'tool_call', toolCallId, title, kind: 'other', status: 'pending', rawInput: args })
+    const codex = step.as === 'codex'
+    const tool = codex
+      ? { toolCallId, title: `${servers[0].name}: ${step.name}`, kind: 'execute', status: 'pending',
+          rawInput: { server: servers[0].name, tool: step.name, arguments: args }, _meta: { is_mcp_tool_call: true } }
+      : { toolCallId, title, kind: 'other', status: 'pending', rawInput: args }
+    update({ sessionUpdate: 'tool_call', ...tool })
+    if (step.ask) {
+      // Codex names the call only in the update above.
+      const { outcome } = await request('session/request_permission', { sessionId,
+        toolCall: codex ? { toolCallId, kind: 'execute', status: 'pending' } : tool,
+        options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] })
+      log({ asked: step.name, answer: outcome.optionId ?? outcome.outcome })
+      if (outcome.optionId !== 'yes') return ''
+    }
     const result = await client.callTool({ name: step.name, arguments: args })
     log({ call: step.name, result: result.structuredContent ?? result.content, isError: result.isError === true })
     update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.isError ? 'failed' : 'completed', rawOutput: result.structuredContent ?? result.content })
@@ -51,17 +71,20 @@ async function runStep(step, sessionId) {
 }
 
 async function handle(msg) {
-  if (msg.method) log({ method: msg.method })
-  if (msg.id === undefined || !msg.method) return undefined
+  if (!msg.method) { waiting.get(msg.id)?.(msg.result); waiting.delete(msg.id); return undefined }
+  log({ method: msg.method })
+  if (msg.id === undefined) return undefined
   if (msg.method === 'initialize') {
-    return { protocolVersion: 1, agentInfo: { name: 'stub', version: '1.0.0' },
+    return { protocolVersion: 1, agentInfo: { name: process.env.STUB_NAME ?? 'stub', version: '1.0.0' },
       agentCapabilities: { loadSession: true, mcpCapabilities: { http: true, sse: false } } }
   }
   if (msg.method === 'session/new' || msg.method === 'session/load') {
     servers = msg.params.mcpServers ?? []
-    log({ session: msg.method, cwd: msg.params.cwd, mcp: servers.map(s => s.type ?? 'stdio') })
-    return msg.method === 'session/new' ? { sessionId: `native-${process.pid}-${++sessions}` } : {}
+    log({ session: msg.method, cwd: msg.params.cwd, mcp: servers.map(s => s.type ?? 'stdio'), meta: msg.params._meta })
+    const modes = process.env.STUB_MODES && { currentModeId: 'auto', availableModes: process.env.STUB_MODES.split(',').map(id => ({ id, name: id })) }
+    return { ...(msg.method === 'session/new' ? { sessionId: `native-${process.pid}-${++sessions}` } : {}), ...(modes ? { modes } : {}) }
   }
+  if (msg.method === 'session/set_mode') log({ mode: msg.params.modeId })
   if (msg.method !== 'session/prompt') return {}
   const { sessionId } = msg.params
   const text = msg.params.prompt.map(part => part.text ?? '').join('')

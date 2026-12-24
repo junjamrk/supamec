@@ -463,13 +463,16 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
     assert.equal(resolveDualNativeLane({ mode: 'agent_session' }), 'warm_acp_cli')
     assert.equal(resolveDualNativeLane({ mode: 'structured_rubric' }), 'fast_cached_wire_rpc')
     const claudeDir = tempDir(t, 'plan9-claude-')
-    const claudeCfg = configureNativeKeyAgent(claudeDir, 'claude-code', { baseUrl: 'https://api.anthropic.com/v1', wireApi: 'anthropic', secret: 'sk-ant' }, 'claude-sonnet-4-5', '/usr/bin:/bin', {})
+    const claudeCfg = configureNativeKeyAgent(claudeDir, 'claude-code', { baseUrl: 'https://api.anthropic.com/v1', wireApi: 'anthropic', secret: 'sk-ant' }, 'claude-sonnet-4-5', '/usr/bin:/bin', { baseEnv: {} })
     assert.equal(claudeCfg.env.ANTHROPIC_MODEL, 'claude-sonnet-4-5')
     assert.equal(claudeCfg.env.SUPAMEC_KEY_INJECTED_AGENT, '1')
     const codexDir = tempDir(t, 'plan9-codex-')
-    const codexCfg = configureNativeKeyAgent(codexDir, 'codex', { baseUrl: 'https://api.openai.com/v1', wireApi: 'responses', secret: 'sk-oai' }, 'gpt-5', '/usr/bin:/bin', {})
+    const codexCfg = configureNativeKeyAgent(codexDir, 'codex', { baseUrl: 'https://api.openai.com/v1', wireApi: 'responses', secret: 'sk-oai' }, 'gpt-5', '/usr/bin:/bin', { baseEnv: {}, confined: true })
     assert.equal(codexCfg.env.SUPAMEC_KEY_INJECTED_AGENT, '1')
-    assert.match(readFileSync(join(codexDir, 'config.toml'), 'utf8'), /sandbox_mode = "danger-full-access"/u)
+    // Core's profile confines Codex; Codex itself must neither nest a sandbox nor stop asking.
+    assert.equal(codexCfg.mode, 'external-sandbox')
+    assert.equal(codexCfg.env.CODEX_ACP_EXTERNAL_SANDBOX, 'true')
+    assert.doesNotMatch(readFileSync(join(codexDir, 'config.toml'), 'utf8'), /danger-full-access/u)
 
     const acpScript = join(dir, 'key-acp.mjs')
     const acpLog = join(dir, 'key-acp.log')
@@ -482,7 +485,7 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
       resolveTarget: () => ({ provider: { id: 'p-key', baseUrl: 'https://api.deepseek.com', wireApi: 'chat', defaultModel: 'deepseek-chat', revision: 'rev-1' }, secret: currentKeySecret }),
       resolveExecutable: () => ({ agent: 'pi', acpCommand: process.execPath, acpArgs: [acpScript], executableEnvKey: 'PI_ACP_PI_COMMAND', cliCommand: process.execPath, searchPath: '/usr/bin:/bin' }),
     })
-    const handle = await keyAdapter.start({ sessionId: 'key-warm-1', runId: 'run-key', cwd: dir, prompt: 'hello', sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', envAllowlist: { MOCK_LOG: acpLog } })
+    const handle = await keyAdapter.start({ sessionId: 'key-warm-1', runId: 'run-key', cwd: dir, prompt: 'hello', sandboxTier: 'seatbelt_rw', workspacePermission: 'accept_edits', envAllowlist: { MOCK_LOG: acpLog } })
     t.after(() => keyAdapter.dispose(handle))
     assert.equal(handle.appliedEvidence, 'key_injected_config:pi')
     for await (const ev of keyAdapter.events(handle)) if (ev.type === 'completed') break
@@ -503,7 +506,7 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
       resolveTarget: () => ({ provider: { id: 'local-l4', baseUrl: 'http://127.0.0.1:11434/v1', wireApi: 'chat', defaultModel: 'llama3', revision: 'r1' } }),
       resolveExecutable: () => ({ agent: 'pi', acpCommand: process.execPath, acpArgs: [acpScript], executableEnvKey: 'PI_ACP_PI_COMMAND', cliCommand: process.execPath, searchPath: '/usr/bin:/bin' }),
     })
-    const l4Handle = await localKeyAdapter.start({ sessionId: 'local-l4-1', runId: 'run-l4', cwd: dir, prompt: 'local l4', sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', maxSensitivity: 'l4', envAllowlist: { MOCK_LOG: acpLog } })
+    const l4Handle = await localKeyAdapter.start({ sessionId: 'local-l4-1', runId: 'run-l4', cwd: dir, prompt: 'local l4', sandboxTier: 'seatbelt_rw', workspacePermission: 'accept_edits', maxSensitivity: 'l4', envAllowlist: { MOCK_LOG: acpLog } })
     t.after(() => localKeyAdapter.dispose(l4Handle))
     for await (const ev of localKeyAdapter.events(l4Handle)) if (ev.type === 'completed') break
   })

@@ -22,11 +22,11 @@ function appFiles(dir: string) {
 
 const lastTools = (d: Daemon) => new Set(d.log().filter(e => e.tools).at(-1)?.tools)
 
-async function approveNext(d: Daemon, toolName: string) {
+async function approve(d: Daemon, toolName: string, decision = 'approve_once') {
   for (let i = 0; i < 100; i++) {
     const { approvals } = (await d.api('GET', '/api/harness/approvals')).body
     const pending = approvals.find((a: { toolName: string }) => a.toolName === toolName)
-    if (pending) return d.api('POST', `/api/harness/approvals/${pending.approvalId}/resolve`, { decision: 'approve_once' })
+    if (pending) return d.api('POST', `/api/harness/approvals/${pending.approvalId}/resolve`, { decision })
     await new Promise(resolve => setTimeout(resolve, 50))
   }
   throw new Error(`no approval for ${toolName}`)
@@ -51,7 +51,7 @@ it('a chief on a new install can build an app and then use its actions', async t
   const argsFile = join(d.root, 'create-app.json')
   writeFileSync(argsFile, JSON.stringify({ id: 'stock-desk', name: 'Stock desk', prompt: 'a stock desk', files: stockDesk }))
   const asking = d.ask(script({ op: 'call', name: 'create_app', argsFile }))
-  assert.equal((await approveNext(d, 'create_app')).status, 200)
+  assert.equal((await approve(d, 'create_app')).status, 200)
   assert.equal((await asking).status, 200)
   const apps = (await d.api('GET', '/api/apps/v2')).body
   assert.deepEqual(apps.items.map((a: { id: string }) => a.id), ['stock-desk'])
@@ -143,4 +143,30 @@ it('a chief on a directly called model also keeps its conversation after a faile
   const moved = await d.ask('and now?')
   assert.notEqual(moved.body.sessionId, first.body.sessionId)
   assert.match(seen.at(-1)!, /room Osprey/u)
+})
+
+it('calls to Core tools raise no question of their own, whichever way the agent spells them', async t => {
+  const d = await bootAcpDaemon(t)
+  const answer = await d.ask(script(
+    { op: 'call', name: 'list_matters', ask: true },
+    { op: 'call', name: 'list_matters', ask: true, as: 'codex' },
+  ))
+  assert.deepEqual(d.log().filter(e => e.asked).map(e => e.answer).slice(0, 2), ['yes', 'yes'])
+  assert.equal(answer.body.toolCalls[0].name, 'list_matters')
+  assert.equal(answer.body.toolCalls[1].name, 'list_matters')
+  // Another server's tool still goes to the owner.
+  const other = d.ask(script({ op: 'call', name: 'list_matters', ask: true, title: 'mcp__someone-else__list_matters' }))
+  await approve(d, 'acp.other', 'deny')
+  await other
+  assert.equal(d.log().filter(e => e.asked).at(-1)?.answer, 'no')
+})
+
+it('a Claude Code chief may act through Core: it is not put in plan mode, and it cannot change files itself', async t => {
+  const d = await bootAcpDaemon(t)
+  await d.patchChief({ runtime_id: 'acp:stub-claude' })
+  assert.equal((await d.ask('hello')).body.stoppedReason, 'completed')
+  assert.deepEqual(d.log().filter(e => e.mode).map(e => e.mode), ['default'])
+  const { disallowedTools, settings } = d.log().find(e => e.session)!.meta!.claudeCode.options
+  for (const tool of ['Edit', 'Write', 'NotebookEdit']) assert.ok(disallowedTools.includes(tool))
+  assert.deepEqual(settings.permissions.ask, ['Bash'], 'commands ask even when the owner\'s Claude settings allow them')
 })

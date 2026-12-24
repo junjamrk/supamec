@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type SpawnOptions } from 'node:child_process'
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
@@ -84,6 +84,8 @@ function readIsolatedPaths(homeRoots: readonly string[], extraStateDirs: readonl
     add(join(stateDir, 'super-agent.sqlite-shm'), false)
     add(join(stateDir, 'vault.enc.json'), false)
     add(join(stateDir, 'vault.master.key'), false)
+    // With the owner's API token an agent could answer its own approvals.
+    add(join(stateDir, 'api-token'), false)
   }
 
   return [...targets].map(([path, folder]) => ({ path, folder }))
@@ -100,10 +102,13 @@ export interface AcpSeatbeltSpec {
  *   across BOTH real user `HOME`/`os.homedir()` and any isolated child `env.HOME`;
  * - Blocks reads and writes to `~/.mec/brains/private-brain`, `~/.mec/super-agent.sqlite*`,
  *   `~/.mec/vault.enc.json`, `~/.mec/vault.master.key`, and `~/.ssh`.
+ *
+ * `writableRoots` confines the launch: it writes nowhere else, and cannot ask another program to write for it.
  */
 export function buildAcpSeatbeltProfile(
   homes: string | readonly (string | undefined)[],
   extraStateDirs: readonly string[] = [],
+  writableRoots?: readonly string[],
 ): AcpSeatbeltSpec {
   const allHomes = uniqueHomes(homes)
   const writeProtected = settingsPaths(allHomes)
@@ -126,9 +131,23 @@ export function buildAcpSeatbeltProfile(
     writeRules.push(matcher)
   }
 
+  const roots = [...new Set((writableRoots ?? []).map(resolved))].map((path, index) => {
+    params.push('-D', `A${index}=${path}`)
+    return `(subpath (param "A${index}"))`
+  })
+
+  // The last matching rule wins, so the protected paths below stay closed inside a writable root.
   const profileLines = [
     '(version 1)',
     '(allow default)',
+    ...(writableRoots ? [
+      '(deny file-write*)',
+      `(allow file-write* ${roots.join(' ')} (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty")`
+        + ' (literal "/dev/dtracehelper") (literal "/dev/ptmx") (regex #"^/dev/(ttys|fd/)"))',
+      '(deny appleevent-send)',
+      '(deny lsopen)',
+      '(deny job-creation)',
+    ] : []),
     ...(writeRules.length > 0 ? [`(deny file-write* ${writeRules.join(' ')})`] : []),
     ...(readRules.length > 0 ? [`(deny file-read* ${readRules.join(' ')})`] : []),
     '(deny file-read* (regex #"(/|^)\\.ssh(/|$)"))',
@@ -146,11 +165,12 @@ export function programLaunch(
   args: readonly string[],
   home = process.env.HOME,
   extraStateDirs: readonly string[] = process.env.MEC_STATE_DIR ? [process.env.MEC_STATE_DIR] : [],
+  writableRoots?: readonly string[],
 ) {
   if (process.platform !== 'darwin') return { command, args }
   const protectedHomes = uniqueHomes([process.env.HOME, homedir(), home])
   if (protectedHomes.length === 0) return { command, args }
-  const { params, profile } = buildAcpSeatbeltProfile(protectedHomes, extraStateDirs)
+  const { params, profile } = buildAcpSeatbeltProfile(protectedHomes, extraStateDirs, writableRoots)
   return {
     command: '/usr/bin/sandbox-exec',
     args: [...params, '-p', profile, command, ...args],
@@ -159,12 +179,21 @@ export function programLaunch(
 
 // 外部 ACP 子进程统一经 macOS Seatbelt 保护真实 HOME 与隔离 HOME 下的敏感凭据与私钥。
 // 不再依据子进程环境变量（如 CODEX_PATH）决定豁免，防止第三方或注册表 env 绕过沙盒（Blocker #1）。
-export const spawnWithProtectedSettings: SpawnProcessFn = (command, args, options) => {
+export const spawnWithProtectedSettings: SpawnProcessFn = (command, args, options) => spawnProtected(command, args, options)
+
+/** For agents without a sandbox of their own that Core can rely on: they write only inside `writableRoots`. */
+export function spawnConfinedTo(writableRoots: readonly string[]): SpawnProcessFn {
+  return (command, args, options) => spawnProtected(command, args, options, writableRoots)
+}
+
+function spawnProtected(
+  command: string, args: readonly string[], options: SpawnOptions, writableRoots?: readonly string[],
+) {
   const extraStateDirs = [
     ...(options.env?.MEC_STATE_DIR ? [options.env.MEC_STATE_DIR] : []),
     ...(process.env.MEC_STATE_DIR ? [process.env.MEC_STATE_DIR] : []),
   ]
-  const launch = programLaunch(command, args, options.env?.HOME, extraStateDirs)
+  const launch = programLaunch(command, args, options.env?.HOME, extraStateDirs, writableRoots)
   return spawn(launch.command, launch.args, options)
 }
 

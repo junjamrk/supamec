@@ -1,3 +1,4 @@
+import { MCP_SERVER_NAME } from '../../mcp/server/env.ts'
 import type {
   McpServer,
   PermissionOption,
@@ -8,6 +9,7 @@ import type {
   SessionUpdate,
   ToolCallContent,
   ToolCallLocation,
+  ToolCallUpdate,
 } from '@agentclientprotocol/sdk'
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -40,8 +42,28 @@ function toolText(content: readonly ToolCallContent[] | null | undefined): strin
   return text || undefined
 }
 
+const CORE_TOOL = new RegExp(`^mcp__${MCP_SERVER_NAME.replaceAll('-', '[-_]')}__([\\w.-]+)$`, 'u')
+
+/**
+ * Core's name for a call to one of the tools Core mounted. Agents spell it their own way: Claude Code and Pi use
+ * `mcp__<server>__<tool>`, Codex sends the server and tool as input. A command line is never taken for a tool name.
+ */
+export function coreToolName(tool: ToolCallUpdate): string | undefined {
+  const input = tool.rawInput
+  if (tool._meta?.is_mcp_tool_call === true && input && typeof input === 'object' && 'server' in input && 'tool' in input) {
+    return input.server === MCP_SERVER_NAME && typeof input.tool === 'string' ? input.tool : undefined
+  }
+  if (tool.kind === 'execute') return undefined
+  return CORE_TOOL.exec(tool.name || tool.title || '')?.[1]
+}
+
+function toolInput(tool: ToolCallUpdate): unknown {
+  const input = tool.rawInput
+  return tool._meta?.is_mcp_tool_call === true && input && typeof input === 'object' && 'arguments' in input ? input.arguments : input
+}
+
 /** Maps one `session/update` to runtime events; updates with no host meaning map to none. */
-export function mapSessionUpdate(update: SessionUpdate, base: EventBase): RuntimeEvent[] {
+export function mapSessionUpdate(update: SessionUpdate, base: EventBase, toolName?: string): RuntimeEvent[] {
   switch (update.sessionUpdate) {
     case 'agent_message_chunk':
     case 'agent_thought_chunk':
@@ -52,7 +74,7 @@ export function mapSessionUpdate(update: SessionUpdate, base: EventBase): Runtim
       const locations = toolLocations(update.locations)
       const diffs = toolDiffs(update.content)
       return [{
-        ...base, type: 'tool_call', toolName: update.name || update.title, callId: update.toolCallId, input: update.rawInput,
+        ...base, type: 'tool_call', toolName: toolName || update.name || update.title, callId: update.toolCallId, input: toolInput(update),
         ...(update.kind ? { kind: update.kind } : {}), ...(locations ? { locations } : {}), ...(diffs ? { diffs } : {}),
       }]
     }
@@ -61,7 +83,7 @@ export function mapSessionUpdate(update: SessionUpdate, base: EventBase): Runtim
       const locations = toolLocations(update.locations)
       const diffs = toolDiffs(update.content)
       return [{
-        ...base, type: 'tool_result', toolName: update.name || update.title || update.toolCallId, callId: update.toolCallId,
+        ...base, type: 'tool_result', toolName: toolName || update.name || update.title || update.toolCallId, callId: update.toolCallId,
         output: update.rawOutput ?? toolText(update.content), isError: update.status === 'failed',
         ...(update.kind ? { kind: update.kind } : {}), ...(locations ? { locations } : {}), ...(diffs ? { diffs } : {}),
       }]
@@ -147,9 +169,12 @@ export function modeControl(modes: SessionModeState | null | undefined, configOp
   return option ? { via: { configId: option.id }, current: option.currentValue, available: selectValues(option) } : null
 }
 
-export function modelControl(configOptions: readonly SessionConfigOption[] | null | undefined): SelectControl | null {
+export function modelControl(
+  configOptions: readonly SessionConfigOption[] | null | undefined, prefix = '',
+): SelectControl | null {
   const option = configOptions?.find((o): o is SessionConfigOption & { type: 'select' } => o.type === 'select' && o.category === 'model')
-  return option ? { via: { configId: option.id }, current: option.currentValue, available: selectValues(option) } : null
+  const bare = (value: string) => value.startsWith(prefix) ? value.slice(prefix.length) : value
+  return option ? { via: { configId: option.id }, current: bare(option.currentValue), available: selectValues(option).map(bare) } : null
 }
 
 export function matchModelValue(available: readonly string[], model: string): string | undefined {
