@@ -1,0 +1,142 @@
+{
+  "protocol": "supamec.app.v2",
+  "id": "stock-desk",
+  "name": "实时股票观察台",
+  "version": "1.0.0",
+  "author": "SupaMec",
+  "description": "三标签实时行情、模拟盘/门控交易台与止损预警应用。交易默认模拟盘，真实下单每次询问且受单应用限额保护；止损异动自动上报幕僚收件箱。",
+  "provenance": "builtin_sample",
+  "zeroNpmInstall": true,
+  "tabs": [
+    {
+      "id": "watchlist",
+      "title": "实时行情",
+      "entryPath": "ui/watchlist.html",
+      "icon": "chart.line.uptrend.xyaxis",
+      "default": true
+    },
+    {
+      "id": "trading",
+      "title": "模拟/门控交易",
+      "entryPath": "ui/trading.html",
+      "icon": "arrow.left.arrow.right"
+    },
+    {
+      "id": "alerts",
+      "title": "止损与AI简析",
+      "entryPath": "ui/alerts.html",
+      "icon": "bell.badge"
+    }
+  ],
+  "workerEntryPath": "worker/index.mjs",
+  "sources": [],
+  "actions": [
+    {
+      "id": "place_paper_order",
+      "title": "模拟盘下单",
+      "description": "在模拟盘账本中按限价或市价买入/卖出股票（不动真钱）。",
+      "kind": "financial_order",
+      "defaultAutonomy": "ask",
+      "monetary": {
+        "involvesMoney": false,
+        "tradingMode": "paper_simulation",
+        "currency": "USD",
+        "maxAmountPerAction": 50000,
+        "maxDailyAmount": 200000
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string", "description": "Ticker symbol, e.g. AAPL, NVDA" },
+          "side": { "type": "string", "enum": ["buy", "sell"] },
+          "quantity": { "type": "integer", "minimum": 1, "maximum": 100000 },
+          "limitPrice": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "required": ["symbol", "side", "quantity", "limitPrice"]
+      },
+      "exposeToChief": true
+    },
+    {
+      "id": "close_position",
+      "title": "平掉模拟盘持仓",
+      "description": "按指定限价在模拟盘中卖出某只股票的全部或指定数量持仓（受模拟盘单笔与单日限额约束）。",
+      "kind": "financial_order",
+      "defaultAutonomy": "ask",
+      "monetary": {
+        "involvesMoney": false,
+        "tradingMode": "paper_simulation",
+        "currency": "USD",
+        "maxAmountPerAction": 50000,
+        "maxDailyAmount": 200000
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string" },
+          "quantity": { "type": "integer", "minimum": 1 },
+          "limitPrice": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "required": ["symbol", "quantity", "limitPrice"]
+      },
+      "exposeToChief": true
+    },
+    {
+      "id": "place_live_order",
+      "title": "实盘门控下单（每次询问）",
+      "description": "涉及真实资金的下单请求：强制每次人工确认并受单笔 $5,000 / 单日 $10,000 限额约束。",
+      "kind": "financial_order",
+      "defaultAutonomy": "ask",
+      "monetary": {
+        "involvesMoney": true,
+        "tradingMode": "live_ask_every_time",
+        "currency": "USD",
+        "maxAmountPerAction": 5000,
+        "maxDailyAmount": 10000
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string" },
+          "side": { "type": "string", "enum": ["buy", "sell"] },
+          "quantity": { "type": "integer", "minimum": 1 },
+          "limitPrice": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "required": ["symbol", "side", "quantity", "limitPrice"]
+      },
+      "exposeToChief": true
+    },
+    {
+      "id": "set_stop_loss",
+      "title": "设置止损预警线",
+      "description": "为指定股票设置止损价；跌破时自动触发应用状态变化写入收件箱通知幕僚。",
+      "kind": "local_state",
+      "defaultAutonomy": "auto_undo",
+      "monetary": {
+        "involvesMoney": false,
+        "tradingMode": "none"
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string" },
+          "stopPrice": { "type": "number", "exclusiveMinimum": 0 },
+          "note": { "type": "string" }
+        },
+        "required": ["symbol", "stopPrice"]
+      },
+      "exposeToChief": true
+    }
+  ],
+  "permissions": {
+    "egressDomains": [],
+    "sourceIdsReadOnly": [],
+    "accountBindings": [],
+    "scopedFilesystemPaths": [],
+    "agent": {
+      "enabled": true,
+      "maxTokensPerHour": 20000,
+      "maxCostUsdPerDay": 0.5
+    },
+    "notifications": true
+  }
+}

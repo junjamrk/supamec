@@ -5,6 +5,8 @@ import type { ScenarioLoaderOptions, HookRegistration, ScenarioManifest, Scenari
 import type { PluginHostGrant, ScenarioPermission } from '../core/sdk/plugin-host.ts'
 import { isSemverCompatible, SCENARIO_ENGINE_VERSION } from './scenario-loader-security.ts'
 
+type DirectoryAppLoaderPort = NonNullable<ScenarioLoaderOptions['directoryAppRuntime']>
+
 type WorkerScenario = Extract<ScenarioManifest, { trust: 'trusted-worker' }>
 type WorkerHook = NonNullable<WorkerScenario['worker']['hooks']>[number]
 type BusHook = NonNullable<ScenarioPack['hooks']>[number]
@@ -121,6 +123,31 @@ export async function prepareWorker(
     if (hook.kind === 'cli' && hook.readOnly === false) requirePermission(manifest, 'fs')
   }
   return { ...pack, manifest, hooks: registrations.map(hook => ({ ...hook, id: `${id}:${hook.id}` })) }
+}
+
+/**
+ * Out-of-process isolated worker mount for `supamec.app.v2` directory apps (H2).
+ * Unlike legacy in-process `prepareWorker` (`import(...)` inside Core), each app runs in its own
+ * OS-sandboxed child process managed by `AppProcessHost` with 3-crash circuit-breaking.
+ */
+export async function mountIsolatedDirectoryApp(
+  sourceDir: string,
+  runtime: DirectoryAppLoaderPort,
+  owner: string,
+  cleanup: Array<() => void | Promise<void>>,
+  opts: { readonly enabled?: boolean; readonly explicitEnable?: boolean; readonly approvedDigest?: string } = {},
+): Promise<{ id: string; name: string; version: string; enabled: boolean; permissions: readonly string[] }> {
+  const mounted = await runtime.mountFromLoader({
+    sourceDir,
+    owner,
+    enabled: opts.enabled !== false,
+    explicitEnable: opts.explicitEnable,
+    approvedDigest: opts.approvedDigest,
+  })
+  cleanup.push(async () => {
+    await runtime.unmountFromLoader(mounted.id, false)
+  })
+  return mounted
 }
 
 export function mountWorker(

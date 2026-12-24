@@ -1,0 +1,791 @@
+import { randomUUID } from 'node:crypto'
+import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
+import { formatRef, type ActionIntent } from '../domain.ts'
+import type { OutboundGate } from '../outbound/gate.ts'
+import { OutboundError } from '../outbound/intents.ts'
+import { registerChannelDb } from '../outbound/intent-store-channels.ts'
+import { formatAttentionDay } from '../proactivity/attention-math.ts'
+import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
+import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
+import type { AppProcessHost } from './app-process-host.ts'
+import {
+  appActionTarget,
+  appChannelId,
+  deriveStructuredAmount,
+  extractReportedNotional,
+  hasActionSnapshotDrifted,
+  isLiveMonetaryAction,
+  isPidAlive,
+  makeExecutionLease,
+  readExecutionLease,
+} from './app-action-helpers.ts'
+
+export const DEFAULT_AUTO_UNDO_WINDOW_MS = 60_000
+
+export interface InvokeDirectoryAppActionInput {
+  readonly owner: string
+  readonly appId: string
+  readonly actionId: string
+  readonly caller: 'app_ui' | 'chief' | 'app_worker'
+  readonly args: Readonly<Record<string, unknown>>
+  readonly sessionLevel?: AutonomyLevel | null
+  readonly ownerElevatedAppAutonomy?: boolean
+  readonly structuredAmount?: { readonly currency: string; readonly amount: number }
+}
+
+export interface InvokeDirectoryAppActionResult {
+  readonly actionLogId: string
+  readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied'
+  readonly simulatedPaperExecution: boolean
+  readonly outboundIntentId?: string
+  readonly undoDeadlineMs?: number
+  readonly data?: unknown
+  readonly reason?: string
+  readonly redLines?: readonly string[]
+}
+
+export interface AppActionGateDeps {
+  readonly owner?: string
+  readonly storage: AppHostStorage
+  readonly processHost: AppProcessHost
+  readonly outboundGate?: OutboundGate
+  readonly autoUndoWindowMs?: number
+  readonly onError?: (context: string, error: unknown) => void
+  readonly nowMs?: () => number
+  readonly timeZone?: string
+}
+
+interface PendingDispatchMeta {
+  readonly appId: string
+  readonly actionId: string
+  readonly args: Readonly<Record<string, unknown>>
+  readonly caller: 'app_ui' | 'chief' | 'app_worker'
+  readonly approvedByOwner: boolean
+  readonly simulatedPaperExecution: boolean
+  readonly authorizedAmount?: number
+}
+
+export class AppActionGate {
+  private readonly deps: AppActionGateDeps
+  private readonly gateId = randomUUID()
+  private readonly registeredChannels = new Set<string>()
+  private readonly pendingUndoTimers = new Map<string, NodeJS.Timeout>()
+  private readonly inFlightExecutions = new Map<string, Promise<InvokeDirectoryAppActionResult>>()
+  private readonly pendingDispatchMeta = new Map<string, PendingDispatchMeta>()
+  private readonly lastWorkerResult = new Map<string, { ok: boolean; data?: unknown; error?: string }>()
+  private closed = false
+
+  constructor(deps: AppActionGateDeps) {
+    this.deps = deps
+    // #2: Only recover `'executing'` rows whose owning OS process is dead (or legacy rows lacking a lease),
+    // never clobbering active in-flight reservations of another live gate instance in this process!
+    this.deps.storage.failInterruptedExecutingActions(this.deps.owner, (entry) => {
+      const lease = readExecutionLease(entry.result)
+      return !lease || !isPidAlive(lease.pid)
+    })
+    this.recoverScheduledAutoUndo()
+  }
+
+  /** Explicit boot-time recovery hook failing dead/own `'executing'` rows without clobbering other live gates (#3). */
+  recoverInterruptedExecutions(): number {
+    return this.deps.storage.failInterruptedExecutingActions(
+      this.deps.owner,
+      (entry) => {
+        if (this.inFlightExecutions.has(entry.actionLogId)) return false
+        const lease = readExecutionLease(entry.result)
+        return !lease || lease.gateId === this.gateId || !isPidAlive(lease.pid)
+      },
+    )
+  }
+
+  private rejectDraftIfPending(owner: string, outboundIntentId: string | null | undefined): void {
+    if (!this.deps.outboundGate || !outboundIntentId) return
+    try {
+      const draft = this.deps.outboundGate.getIntent(owner, outboundIntentId)
+      if (draft && draft.state === 'draft') this.deps.outboundGate.rejectDraft(owner, outboundIntentId)
+    } catch (err) {
+      this.deps.onError?.(`rejectDraft:${outboundIntentId}`, err)
+    }
+  }
+
+  private assertOwnerScope(owner: string): void {
+    if (this.deps.owner && owner !== this.deps.owner) {
+      throw new OutboundError(403, 'invalid_state', `Cross-owner action gate call rejected: expected '${this.deps.owner}'`)
+    }
+  }
+
+  private runExecutingDispatch(opts: {
+    readonly owner: string
+    readonly actionLogId: string
+    readonly install: InstalledDirectoryAppRecord
+    readonly action: AppActionManifest
+    readonly outboundIntentId?: string
+    readonly meta: PendingDispatchMeta
+    readonly acknowledgedRedLines: boolean
+    readonly day: string
+    readonly reservedAmount: number | null
+    readonly redLines?: readonly string[]
+  }): Promise<InvokeDirectoryAppActionResult> {
+    const work = (async (): Promise<InvokeDirectoryAppActionResult> => {
+      let settled = false
+      try {
+        let execRes: { ok: boolean; data?: unknown; error?: string }
+        try {
+          execRes = await this.dispatchThroughGate(
+            opts.install, opts.action, opts.outboundIntentId, opts.meta, opts.acknowledgedRedLines,
+          )
+        } catch (err) {
+          execRes = { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+        if (!execRes.ok) this.rejectDraftIfPending(opts.owner, opts.outboundIntentId)
+        const desiredOutcome = execRes.ok ? ('executed' as const) : ('denied' as const)
+        const resultPayload = execRes.ok ? execRes.data : { error: execRes.error, data: execRes.data }
+        const settledNotional = execRes.ok ? extractReportedNotional(execRes.data) : null
+        const recordedAmount = opts.reservedAmount !== null
+          ? Math.max(opts.reservedAmount, settledNotional ?? 0)
+          : settledNotional
+        const updated = this.deps.storage.updateActionOutcome(
+          opts.owner, opts.actionLogId, desiredOutcome, resultPayload,
+          { day: opts.day, amount: recordedAmount, expectedOutcome: 'executing' },
+        )
+        settled = true
+        const actualOutcome = updated && updated.outcome !== desiredOutcome
+          ? (updated.outcome === 'executing' ? 'denied' : updated.outcome)
+          : desiredOutcome
+        return {
+          actionLogId: opts.actionLogId,
+          outcome: actualOutcome,
+          simulatedPaperExecution: opts.meta.simulatedPaperExecution,
+          ...(opts.outboundIntentId ? { outboundIntentId: opts.outboundIntentId } : {}),
+          ...(execRes.data !== undefined ? { data: execRes.data } : {}),
+          ...(execRes.error ? { reason: execRes.error } : {}),
+          ...(opts.redLines ? { redLines: opts.redLines } : {}),
+        }
+      } finally {
+        if (!settled) {
+          try {
+            this.deps.storage.updateActionOutcome(
+              opts.owner, opts.actionLogId, 'denied', { error: 'dispatch_failed_unsettled' },
+              { day: opts.day, expectedOutcome: 'executing' },
+            )
+          } catch (err) {
+            this.deps.onError?.(`settleFallback:${opts.actionLogId}`, err)
+          }
+        }
+        this.inFlightExecutions.delete(opts.actionLogId)
+      }
+    })()
+    this.inFlightExecutions.set(opts.actionLogId, work)
+    return work
+  }
+
+  private now(): number {
+    return this.deps.nowMs ? this.deps.nowMs() : Date.now()
+  }
+
+  private today(): string {
+    return formatAttentionDay(this.now(), this.deps.timeZone)
+  }
+
+  /** Recovers persisted `scheduled_auto_undo` rows across Core restarts so undo windows never orphan. */
+  recoverScheduledAutoUndo(): void {
+    if (this.closed) return
+    const pending = this.deps.storage.listScheduledAutoUndoActions(this.deps.owner)
+    const nowMs = this.now()
+    for (const entry of pending) {
+      if (this.pendingUndoTimers.has(entry.actionLogId) || this.inFlightExecutions.has(entry.actionLogId)) continue
+      const remainingMs = Math.max(0, (entry.undoDeadlineMs ?? nowMs) - nowMs)
+      this.armUndoTimer(entry.owner, entry.appId, entry.actionLogId, remainingMs)
+    }
+  }
+
+  private armUndoTimer(owner: string, appId: string, actionLogId: string, delayMs: number): void {
+    const existing = this.pendingUndoTimers.get(actionLogId)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.pendingUndoTimers.delete(actionLogId)
+      if (this.closed) return
+      void this.commitScheduledUndo(owner, appId, actionLogId).catch((err) => {
+        this.deps.onError?.(`autoUndoCommit:${actionLogId}`, err)
+      })
+    }, Math.max(0, delayMs))
+    timer.unref?.()
+    this.pendingUndoTimers.set(actionLogId, timer)
+  }
+
+  private async executeRealWorkerAction(
+    install: InstalledDirectoryAppRecord,
+    action: AppActionManifest,
+    meta: PendingDispatchMeta,
+    outboundIntentId?: string,
+  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    if (!install.manifest.workerEntryPath) {
+      return { ok: false, error: `Action '${action.id}' cannot execute: app '${install.appId}' has no workerEntryPath` }
+    }
+    try {
+      const outcome = await this.deps.processHost.invokeWorkerAction(
+        install.appId,
+        action.id,
+        meta.args,
+        {
+          caller: meta.caller,
+          approvedByOwner: meta.approvedByOwner,
+          simulatedPaperExecution: meta.simulatedPaperExecution,
+          ...(meta.authorizedAmount !== undefined ? { authorizedAmount: meta.authorizedAmount } : {}),
+          outboundIntentId,
+        },
+      )
+      if (!outcome.handled) {
+        return { ok: false, error: `Worker for '${install.appId}' did not handle action '${action.id}'` }
+      }
+      if (
+        outcome.data
+        && typeof outcome.data === 'object'
+        && (outcome.data as { ok?: unknown }).ok === false
+      ) {
+        const errText = String((outcome.data as { error?: unknown }).error ?? `Action '${action.id}' rejected by worker`)
+        return { ok: false, data: outcome.data, error: errText }
+      }
+      return { ok: true, data: outcome.data }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  private ensureGateChannel(install: InstalledDirectoryAppRecord): string {
+    const channelId = appChannelId(install)
+    if (!this.registeredChannels.has(channelId)) {
+      this.registeredChannels.add(channelId)
+      const hasChannelsTable = Boolean(
+        this.deps.storage.rawDb
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'channels'")
+          .get(),
+      )
+      if (hasChannelsTable) {
+        registerChannelDb(this.deps.storage.rawDb, {
+          channelId, packId: `app.${install.appId}`, kind: 'app_worker',
+          displayName: install.manifest.name, requiresRedlineCheck: true,
+        })
+      }
+      const router = this.deps.outboundGate?.getChannelRouter()
+      if (router) {
+        router.registerWriter({
+          channelId,
+          redlineCheck: () => ({ blocked: false, redLines: [] }),
+          write: async (intent) => {
+            const key = intent.idempotencyKey
+            const meta = key ? this.pendingDispatchMeta.get(key) : undefined
+            if (!key || !meta) return { state: 'denied' }
+            this.pendingDispatchMeta.delete(key)
+            const currentInstall = this.deps.storage.getInstall(install.owner, meta.appId)
+            const action = currentInstall?.manifest.actions.find((a) => a.id === meta.actionId)
+            if (!currentInstall || !currentInstall.enabled || !action) {
+              this.lastWorkerResult.set(key, { ok: false, error: 'Application or action is no longer active' })
+              return { state: 'denied' }
+            }
+            const execRes = await this.executeRealWorkerAction(currentInstall, action, meta, key)
+            this.lastWorkerResult.set(key, execRes)
+            if (!execRes.ok) return { state: 'denied' }
+            return {
+              state: 'confirmed',
+              receipt: formatRef({ platform: 'app', tenant: currentInstall.installationId, kind: 'entity', nativeId: key }),
+            }
+          },
+        })
+      }
+    }
+    return channelId
+  }
+
+  private async dispatchThroughGate(
+    install: InstalledDirectoryAppRecord,
+    action: AppActionManifest,
+    outboundIntentId: string | undefined,
+    meta: PendingDispatchMeta,
+    acknowledgedRedLines: boolean,
+  ): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    if (outboundIntentId && !this.deps.outboundGate) {
+      // M2 / #11: Never bypass OutboundGate by executing directly when a persisted outboundIntentId exists!
+      return { ok: false, error: `OutboundGate is unavailable to settle persisted outbound intent '${outboundIntentId}'` }
+    }
+    if (this.deps.outboundGate && outboundIntentId) {
+      // M2: Always ensure channel writer is registered even after Core restart with a fresh OutboundChannelRouter!
+      this.ensureGateChannel(install)
+      const draft = this.deps.outboundGate.getIntent(install.owner, outboundIntentId)
+      if (!draft || draft.state !== 'draft') {
+        return { ok: false, error: `OutboundGate draft '${outboundIntentId}' is no longer pending` }
+      }
+      this.pendingDispatchMeta.set(outboundIntentId, meta)
+      try {
+        const submitted = await this.deps.outboundGate.approveAndSubmit(install.owner, outboundIntentId, {
+          draftRevision: draft.draftRevision,
+          grantVersion: install.snapshotSha256,
+          audience: draft.audience,
+          knowledgeRevisions: draft.knowledgeRevisions,
+          acknowledgedRedLines,
+        })
+        const execRes = this.lastWorkerResult.get(outboundIntentId)
+        this.lastWorkerResult.delete(outboundIntentId)
+        if (submitted.state !== 'confirmed') {
+          return { ok: false, data: execRes?.data, error: execRes?.error ?? `OutboundGate state=${submitted.state}` }
+        }
+        return execRes ?? { ok: false, error: 'Missing worker execution receipt' }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      } finally {
+        this.pendingDispatchMeta.delete(outboundIntentId)
+        this.lastWorkerResult.delete(outboundIntentId)
+      }
+    }
+    return this.executeRealWorkerAction(install, action, meta, outboundIntentId)
+  }
+
+  private recordDenied(
+    input: InvokeDirectoryAppActionInput,
+    day: string,
+    reason: string,
+    opts: { simulatedPaper?: boolean; involvesMoney?: boolean; currency?: string | null; amount?: number | null; resultReason?: string } = {},
+  ): InvokeDirectoryAppActionResult {
+    const simulatedPaper = opts.simulatedPaper ?? true
+    const log = this.deps.storage.recordAction({
+      owner: input.owner, appId: input.appId, actionId: input.actionId, caller: input.caller,
+      outcome: 'denied', simulatedPaper, involvesMoney: opts.involvesMoney ?? false,
+      currency: opts.currency ?? null, amount: opts.amount ?? null, day,
+      args: { ...input.args }, result: { reason: opts.resultReason ?? reason }, nowMs: this.now(),
+    })
+    return { actionLogId: log.actionLogId, outcome: 'denied', simulatedPaperExecution: simulatedPaper, reason }
+  }
+
+  async invoke(input: InvokeDirectoryAppActionInput): Promise<InvokeDirectoryAppActionResult> {
+    this.assertOwnerScope(input.owner)
+    const install = this.deps.storage.getInstall(input.owner, input.appId)
+    const day = this.today()
+    if (!install || !install.enabled) {
+      return this.recordDenied(input, day, 'Application is inactive or not installed', { resultReason: 'app_unavailable' })
+    }
+    if (hasActionSnapshotDrifted({ installationId: install.installationId, snapshotSha256: install.snapshotSha256 }, install)) {
+      return this.recordDenied(input, day, 'App directory changed on disk since last reconciled snapshot; reload required', { resultReason: 'snapshot_drifted' })
+    }
+
+    const action = install.manifest.actions.find((a) => a.id === input.actionId)
+    if (!action) {
+      return this.recordDenied(input, day, `Undeclared action '${input.actionId}'`, { resultReason: 'undeclared_action' })
+    }
+
+    const isLiveMoney = isLiveMonetaryAction(action)
+    const simulatedPaperExecution = !isLiveMoney && (action.monetary.tradingMode === 'paper_simulation' || action.kind === 'financial_order')
+    const hasSpendLimits = action.monetary.maxAmountPerAction !== undefined || action.monetary.maxDailyAmount !== undefined
+    const amountInfo = deriveStructuredAmount(action, input.args, input.structuredAmount)
+
+    if ((isLiveMoney || hasSpendLimits) && !amountInfo) {
+      return this.recordDenied(input, day, `Bounded monetary action '${action.id}' requires a determinable amount or quantity * limitPrice`, {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: action.monetary.currency ?? 'USD', amount: null,
+      })
+    }
+
+    if (amountInfo && (isLiveMoney || hasSpendLimits)) {
+      if (action.monetary.maxAmountPerAction !== undefined && amountInfo.amount > action.monetary.maxAmountPerAction) {
+        return this.recordDenied(input, day, `Amount ${amountInfo.amount} ${amountInfo.currency} exceeds per-action limit (${action.monetary.maxAmountPerAction})`, {
+          simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: amountInfo.currency, amount: amountInfo.amount,
+        })
+      }
+      if (action.monetary.maxDailyAmount !== undefined) {
+        const spentToday = this.deps.storage.getDailyMonetarySpend(input.owner, input.appId, day, {
+          mode: simulatedPaperExecution ? 'paper' : 'live',
+          includePending: true,
+        })
+        if (spentToday + amountInfo.amount > action.monetary.maxDailyAmount) {
+          return this.recordDenied(input, day, `Daily spend ${spentToday + amountInfo.amount} ${amountInfo.currency} exceeds per-app daily limit (${action.monetary.maxDailyAmount})`, {
+            simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney, currency: amountInfo.currency, amount: amountInfo.amount,
+          })
+        }
+      }
+    }
+
+    // Resolve autonomy server-side:
+    // 1. Live money ALWAYS caps at 'ask' (NEVER auto_undo or silent_auto).
+    // 2. Third-party signed packages ALWAYS cap outbound/external/financial writes at 'ask'
+    //    regardless of sessionLevel unless explicitly owner-elevated for this app.
+    let effectiveLevel: AutonomyLevel = input.sessionLevel
+      ? stricterLevel(input.sessionLevel, action.defaultAutonomy)
+      : action.defaultAutonomy
+    if (isLiveMoney) {
+      effectiveLevel = stricterLevel(effectiveLevel, 'ask')
+    } else if (
+      install.provenance === 'signed_package'
+      && input.ownerElevatedAppAutonomy !== true
+      && (action.kind === 'outbound_send' || action.kind === 'external_write' || action.kind === 'financial_order')
+    ) {
+      effectiveLevel = stricterLevel(effectiveLevel, 'ask')
+    }
+
+    if (effectiveLevel === 'observe') {
+      return this.recordDenied(input, day, 'Session or action autonomy is observe-only', {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null,
+      })
+    }
+
+    const redLines: string[] = []
+    const intentRedLines: ActionIntent['redLines'] = []
+    if (isLiveMoney) {
+      redLines.push('money_or_financial_order')
+      intentRedLines.push('business_write')
+    }
+    if (action.kind === 'external_write' || action.kind === 'outbound_send') {
+      redLines.push('business_write')
+      if (!intentRedLines.includes('business_write')) intentRedLines.push('business_write')
+    }
+
+    let outboundIntentId: string | undefined
+    if (this.deps.outboundGate) {
+      const channelId = this.ensureGateChannel(install)
+      const destination = appActionTarget(install, action.id)
+      const actionIntent: ActionIntent = {
+        channel: channelId,
+        kind: `app.${action.kind}`,
+        target: destination,
+        redLines: intentRedLines,
+        payload: {
+          appId: install.appId, actionId: action.id, caller: input.caller, args: input.args,
+          simulatedPaperExecution, involvesMoney: isLiveMoney,
+          ...(amountInfo ? { structuredAmount: { currency: amountInfo.currency, amount: amountInfo.amount } } : {}),
+        },
+      }
+      const draft = this.deps.outboundGate.createDraft({
+        owner: input.owner,
+        initiatedBy: input.caller === 'app_ui' ? 'owner' : 'agent',
+        project: `app.${install.appId}`,
+        sourceRef: `app:${install.appId}:${randomUUID()}`,
+        target: destination,
+        grantVersion: install.snapshotSha256,
+        audience: [],
+        knowledgeRevisions: [],
+        requestedLevel: effectiveLevel,
+        actionIntent,
+      })
+      outboundIntentId = draft.idempotencyKey
+    }
+
+    const needsHumanConfirmation =
+      isLiveMoney
+      || effectiveLevel === 'ask'
+      || effectiveLevel === 'draft'
+
+    if (needsHumanConfirmation) {
+      const log = this.deps.storage.recordAction({
+        owner: input.owner, appId: input.appId, actionId: input.actionId, caller: input.caller,
+        outcome: 'pending_owner_approval', simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null, day,
+        outboundIntentId: outboundIntentId ?? null, installationId: install.installationId,
+        snapshotSha256: install.snapshotSha256, args: { ...input.args },
+        result: { redLines, requiresExplicitConfirmation: true }, nowMs: this.now(),
+      })
+      return {
+        actionLogId: log.actionLogId, outcome: 'pending_owner_approval', simulatedPaperExecution,
+        ...(outboundIntentId ? { outboundIntentId } : {}), redLines,
+        reason: isLiveMoney ? 'Monetary actions always require explicit human confirmation' : 'Action awaiting owner confirmation',
+      }
+    }
+
+    // Cancellable auto_undo scheduling for ALL mutating actions (including local_state) (H8):
+    if (effectiveLevel === 'auto_undo' && action.kind !== 'read') {
+      const windowMs = Math.max(10, this.deps.autoUndoWindowMs ?? DEFAULT_AUTO_UNDO_WINDOW_MS)
+      const undoDeadlineMs = this.now() + windowMs
+      const log = this.deps.storage.recordAction({
+        owner: input.owner, appId: input.appId, actionId: input.actionId, caller: input.caller,
+        outcome: 'scheduled_auto_undo', simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null, day,
+        outboundIntentId: outboundIntentId ?? null, undoDeadlineMs, installationId: install.installationId,
+        snapshotSha256: install.snapshotSha256, args: { ...input.args },
+        result: { undoDeadlineMs, cancellable: true }, nowMs: this.now(),
+      })
+      this.armUndoTimer(input.owner, input.appId, log.actionLogId, windowMs)
+
+      return {
+        actionLogId: log.actionLogId,
+        outcome: 'scheduled_auto_undo',
+        simulatedPaperExecution,
+        ...(outboundIntentId ? { outboundIntentId } : {}),
+        undoDeadlineMs,
+        redLines,
+        reason: `Scheduled for execution after ${windowMs}ms cancellable undo window`,
+      }
+    }
+
+    // B1 / #2: Atomically insert `'executing'` row with process lease BEFORE awaiting dispatch!
+    const execLog = this.deps.storage.recordAction({
+      owner: input.owner, appId: input.appId, actionId: input.actionId, caller: input.caller,
+      outcome: 'executing', simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+      currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null, day,
+      outboundIntentId: outboundIntentId ?? null, installationId: install.installationId,
+      snapshotSha256: install.snapshotSha256, args: { ...input.args },
+      result: makeExecutionLease(this.gateId, this.now()),
+      nowMs: this.now(),
+    })
+
+    return this.runExecutingDispatch({
+      owner: input.owner,
+      actionLogId: execLog.actionLogId,
+      install,
+      action,
+      outboundIntentId,
+      meta: {
+        appId: install.appId, actionId: action.id, args: input.args,
+        caller: input.caller, approvedByOwner: false, simulatedPaperExecution,
+        ...(amountInfo ? { authorizedAmount: amountInfo.amount } : {}),
+      },
+      acknowledgedRedLines: true,
+      day,
+      reservedAmount: amountInfo?.amount ?? null,
+      redLines,
+    })
+  }
+
+  async cancelScheduledUndo(owner: string, appId: string, actionLogId: string): Promise<InvokeDirectoryAppActionResult> {
+    this.assertOwnerScope(owner)
+    const entry = this.deps.storage.getAction(owner, actionLogId)
+    if (!entry || entry.appId !== appId) {
+      throw new OutboundError(404, 'invalid_state', `Unknown app action '${actionLogId}'`)
+    }
+    const timer = this.pendingUndoTimers.get(actionLogId)
+    if (timer) {
+      clearTimeout(timer)
+      this.pendingUndoTimers.delete(actionLogId)
+    }
+    // Atomically claim scheduled_auto_undo -> denied BEFORE touching gate or reporting cancelled!
+    const claimedCancel = this.deps.storage.claimActionOutcome(
+      owner, appId, actionLogId, 'scheduled_auto_undo', 'denied',
+      { result: { cancelledDuringUndoWindow: true } },
+    )
+    if (!claimedCancel) {
+      const inFlight = this.inFlightExecutions.get(actionLogId)
+      if (inFlight) {
+        const settled = await inFlight
+        return { ...settled, reason: settled.reason ?? 'Action already entered execution before cancellation' }
+      }
+      const latest = this.deps.storage.getAction(owner, actionLogId) ?? entry
+      return {
+        actionLogId: latest.actionLogId,
+        outcome: latest.outcome === 'executing' ? 'denied' : latest.outcome,
+        simulatedPaperExecution: latest.simulatedPaper,
+        ...(latest.outboundIntentId ? { outboundIntentId: latest.outboundIntentId } : {}),
+        data: latest.result,
+        reason: latest.outcome === 'executing' ? 'Action execution was interrupted' : 'Action is no longer in the cancellable undo window',
+      }
+    }
+    this.rejectDraftIfPending(owner, entry.outboundIntentId)
+    return {
+      actionLogId,
+      outcome: 'denied',
+      simulatedPaperExecution: entry.simulatedPaper,
+      ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}),
+      reason: 'Cancelled by owner during auto_undo window',
+    }
+  }
+
+  private async commitScheduledUndo(owner: string, appId: string, actionLogId: string): Promise<InvokeDirectoryAppActionResult | null> {
+    const entry = this.deps.storage.getAction(owner, actionLogId)
+    if (!entry || entry.appId !== appId || entry.outcome !== 'scheduled_auto_undo') return null
+
+    const executionDay = this.today()
+    const install = this.deps.storage.getInstall(owner, appId)
+    const action = install?.manifest.actions.find((a) => a.id === entry.actionId)
+
+    // Atomically claim scheduled_auto_undo -> executing with process lease BEFORE awaiting dispatch!
+    if (!this.deps.storage.claimActionOutcome(
+      owner, appId, actionLogId, 'scheduled_auto_undo', 'executing',
+      { day: executionDay, result: makeExecutionLease(this.gateId, this.now()) },
+    )) {
+      return null
+    }
+
+    if (!install || !install.enabled || !action) {
+      const reason = 'App or action disabled before undo deadline'
+      this.rejectDraftIfPending(owner, entry.outboundIntentId)
+      this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
+      return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
+    }
+    if (hasActionSnapshotDrifted(entry, install)) {
+      const reason = 'App snapshot changed or unbound since action was scheduled; re-request required'
+      this.rejectDraftIfPending(owner, entry.outboundIntentId)
+      this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
+      return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
+    }
+    if (entry.amount !== null && action.monetary.maxDailyAmount !== undefined) {
+      const spentWithSelf = this.deps.storage.getDailyMonetarySpend(owner, appId, executionDay, {
+        mode: entry.simulatedPaper ? 'paper' : 'live',
+        includePending: false,
+      })
+      if (spentWithSelf > action.monetary.maxDailyAmount) {
+        const reason = `Daily spend limit exceeded upon undo execution (${spentWithSelf} > ${action.monetary.maxDailyAmount})`
+        this.rejectDraftIfPending(owner, entry.outboundIntentId)
+        this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
+        return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
+      }
+    }
+
+    return this.runExecutingDispatch({
+      owner,
+      actionLogId,
+      install,
+      action,
+      outboundIntentId: entry.outboundIntentId ?? undefined,
+      meta: {
+        appId: install.appId, actionId: action.id, args: entry.args,
+        caller: entry.caller, approvedByOwner: false, simulatedPaperExecution: entry.simulatedPaper,
+        ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
+      },
+      acknowledgedRedLines: true,
+      day: executionDay,
+      reservedAmount: entry.amount,
+    })
+  }
+
+  async decidePendingAction(input: {
+    readonly owner: string
+    readonly appId: string
+    readonly actionLogId: string
+    readonly decision: 'approve' | 'reject'
+    readonly acknowledgedRedLines?: boolean
+  }): Promise<InvokeDirectoryAppActionResult> {
+    this.assertOwnerScope(input.owner)
+    const entry = this.deps.storage.getAction(input.owner, input.actionLogId)
+    if (!entry || entry.appId !== input.appId) {
+      throw new OutboundError(404, 'invalid_state', `Unknown app action '${input.actionLogId}'`)
+    }
+    if (entry.outcome === 'scheduled_auto_undo' && input.decision === 'reject') {
+      return this.cancelScheduledUndo(input.owner, input.appId, input.actionLogId)
+    }
+    if (entry.outcome === 'executing') {
+      const inFlight = this.inFlightExecutions.get(input.actionLogId)
+      if (inFlight) return inFlight
+      const lease = readExecutionLease(entry.result)
+      if (lease && isPidAlive(lease.pid)) {
+        throw new OutboundError(409, 'invalid_state', 'Action is currently executing in another active host instance')
+      }
+      this.deps.storage.updateActionOutcome(
+        input.owner, input.actionLogId, 'denied', { error: 'interrupted_during_execution' },
+        { expectedOutcome: 'executing' },
+      )
+      return {
+        actionLogId: entry.actionLogId,
+        outcome: 'denied',
+        simulatedPaperExecution: entry.simulatedPaper,
+        ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}),
+        reason: 'Action execution was interrupted',
+      }
+    }
+    if (entry.outcome !== 'pending_owner_approval') {
+      return {
+        actionLogId: entry.actionLogId,
+        outcome: entry.outcome,
+        simulatedPaperExecution: entry.simulatedPaper,
+        ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}),
+        data: entry.result,
+      }
+    }
+
+    // #10: Allow rejecting a pending action even if the app was disabled or action removed from manifest, freeing spend reservation!
+    if (input.decision === 'reject') {
+      const claimed = this.deps.storage.claimActionOutcome(
+        input.owner, input.appId, input.actionLogId, 'pending_owner_approval', 'denied',
+        { result: { rejectedByOwner: true } },
+      )
+      if (!claimed) {
+        const inFlight = this.inFlightExecutions.get(input.actionLogId)
+        if (inFlight) return inFlight
+        const latest = this.deps.storage.getAction(input.owner, input.actionLogId) ?? entry
+        return {
+          actionLogId: latest.actionLogId,
+          outcome: latest.outcome === 'executing' ? 'denied' : latest.outcome,
+          simulatedPaperExecution: latest.simulatedPaper,
+          data: latest.result,
+        }
+      }
+      this.rejectDraftIfPending(input.owner, entry.outboundIntentId)
+      return {
+        actionLogId: entry.actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper,
+        ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}), reason: 'Rejected by owner',
+      }
+    }
+
+    const install = this.deps.storage.getInstall(input.owner, input.appId)
+    if (!install || !install.enabled) throw new OutboundError(409, 'invalid_state', 'Application is no longer active')
+    const action = install.manifest.actions.find((a) => a.id === entry.actionId)
+    if (!action) throw new OutboundError(409, 'invalid_state', 'Action no longer declared by application')
+
+    if (entry.involvesMoney && input.acknowledgedRedLines !== true) {
+      throw new OutboundError(400, 'invalid_state', 'Monetary action approval requires acknowledgedRedLines=true')
+    }
+
+    if (hasActionSnapshotDrifted(entry, install)) {
+      const reason = 'App snapshot changed or unbound since action was requested; re-request required'
+      this.deps.storage.claimActionOutcome(
+        input.owner, input.appId, input.actionLogId, 'pending_owner_approval', 'denied',
+        { result: { reason } },
+      )
+      this.rejectDraftIfPending(input.owner, entry.outboundIntentId)
+      return { actionLogId: entry.actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
+    }
+
+    const executionDay = this.today()
+    // Atomically check execution-day spend AND claim `pending_owner_approval -> executing` synchronously before awaiting!
+    if (entry.amount !== null && action.monetary.maxDailyAmount !== undefined) {
+      const executedOnExecutionDay = this.deps.storage.getDailyMonetarySpend(input.owner, input.appId, executionDay, {
+        mode: entry.simulatedPaper ? 'paper' : 'live',
+        includePending: false,
+      })
+      if (executedOnExecutionDay + entry.amount > action.monetary.maxDailyAmount) {
+        const reason = `Daily spend limit exceeded upon approval (${executedOnExecutionDay + entry.amount} > ${action.monetary.maxDailyAmount})`
+        this.deps.storage.claimActionOutcome(
+          input.owner, input.appId, input.actionLogId, 'pending_owner_approval', 'denied',
+          { day: executionDay, result: { reason } },
+        )
+        this.rejectDraftIfPending(input.owner, entry.outboundIntentId)
+        return { actionLogId: entry.actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
+      }
+    }
+
+    const claimedExec = this.deps.storage.claimActionOutcome(
+      input.owner, input.appId, input.actionLogId, 'pending_owner_approval', 'executing',
+      { day: executionDay, result: makeExecutionLease(this.gateId, this.now()) },
+    )
+    if (!claimedExec) {
+      const inFlight = this.inFlightExecutions.get(input.actionLogId)
+      if (inFlight) return inFlight
+      const latest = this.deps.storage.getAction(input.owner, input.actionLogId) ?? entry
+      return {
+        actionLogId: latest.actionLogId,
+        outcome: latest.outcome === 'executing' ? 'denied' : latest.outcome,
+        simulatedPaperExecution: latest.simulatedPaper,
+        ...(latest.outboundIntentId ? { outboundIntentId: latest.outboundIntentId } : {}),
+        data: latest.result,
+      }
+    }
+
+    return this.runExecutingDispatch({
+      owner: input.owner,
+      actionLogId: entry.actionLogId,
+      install,
+      action,
+      outboundIntentId: entry.outboundIntentId ?? undefined,
+      meta: {
+        appId: install.appId, actionId: action.id, args: entry.args,
+        caller: entry.caller, approvedByOwner: true, simulatedPaperExecution: entry.simulatedPaper,
+        ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
+      },
+      acknowledgedRedLines: Boolean(input.acknowledgedRedLines || !entry.involvesMoney),
+      day: executionDay,
+      reservedAmount: entry.amount,
+    })
+  }
+
+  close(): void {
+    this.closed = true
+    for (const timer of this.pendingUndoTimers.values()) clearTimeout(timer)
+    this.pendingUndoTimers.clear()
+    this.pendingDispatchMeta.clear()
+    this.lastWorkerResult.clear()
+  }
+}

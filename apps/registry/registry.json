@@ -1,0 +1,200 @@
+{
+  "protocol": "supamec.registry.v1",
+  "registryId": "supamec-official",
+  "name": "SupaMec Official Registry",
+  "description": "Curated, Ed25519-signed catalog of zero-npm Directory Apps, Read-Only MCP Sources, and Skills.",
+  "updatedAtIso": "2026-12-24T04:15:00.000Z",
+  "entries": [
+    {
+      "kind": "app",
+      "id": "stock-desk",
+      "name": "实时股票观察台",
+      "version": "1.0.0",
+      "author": "SupaMec",
+      "description": "三标签实时行情、模拟盘/门控交易台与止损预警应用。交易默认模拟盘，真实下单每次询问且受单应用限额保护；止损异动自动上报幕僚收件箱。",
+      "category": "finance",
+      "tags": [
+        "stocks",
+        "watchlist",
+        "paper-trading",
+        "alerts"
+      ],
+      "tabsCount": 3,
+      "permissionsSummary": [
+        "agent:scoped",
+        "notifications",
+        "action:place_paper_order:paper_trade:ask",
+        "action:close_position:paper_trade:ask",
+        "action:place_live_order:money:ask",
+        "action:set_stop_loss:normal:auto_undo"
+      ],
+      "monetaryRisk": "live_ask_every_time",
+      "snapshotSha256": "25561118f95c35a36cb22da0c904befe0251dc8834c6ea86308a37c71f1c6fd3",
+      "bundledDir": "apps/stock-desk"
+    },
+    {
+      "kind": "app",
+      "id": "build-watch",
+      "name": "构建观察",
+      "version": "2.0.0",
+      "author": "SupaMec",
+      "description": "实时跟踪本地 CI 构建结果，按提交与测试阶段归纳失败原因，并将关键构建异常上报至幕僚收件箱。",
+      "category": "developer",
+      "tags": [
+        "ci",
+        "builds",
+        "monitoring"
+      ],
+      "tabsCount": 1,
+      "permissionsSummary": [
+        "notifications",
+        "action:record_build:normal:auto_undo"
+      ],
+      "monetaryRisk": "none",
+      "snapshotSha256": "73bebad78e08b67a03fdfd0baf041be0d172b4906522a70b20c34ec96098ed4e",
+      "bundledDir": "apps/examples/build-watch"
+    },
+    {
+      "kind": "app",
+      "id": "ci-repair",
+      "name": "CI 沙箱修复",
+      "version": "2.0.0",
+      "author": "SupaMec",
+      "description": "跟踪单模块 CI 用例失败与独立复核补丁，按证据展示修复状态，不会直接修改原仓库。",
+      "category": "developer",
+      "tags": [
+        "ci",
+        "repair",
+        "sandbox"
+      ],
+      "tabsCount": 1,
+      "permissionsSummary": [
+        "agent:scoped",
+        "action:record_candidate:normal:auto_undo"
+      ],
+      "monetaryRisk": "none",
+      "snapshotSha256": "cb8a8329584f7c904511e9a8e60446004926694d2843ea9141ed18090bdad0af",
+      "bundledDir": "apps/examples/ci-repair"
+    },
+    {
+      "kind": "app",
+      "id": "ci-triage",
+      "name": "CI 失败分诊",
+      "version": "2.0.0",
+      "author": "SupaMec",
+      "description": "对失败构建进行分类分诊并记录暂缓/复查建议，支持按负责人回读校准决策。",
+      "category": "developer",
+      "tags": [
+        "ci",
+        "triage",
+        "diagnostics"
+      ],
+      "tabsCount": 1,
+      "permissionsSummary": [
+        "action:triage_failure:normal:auto_undo"
+      ],
+      "monetaryRisk": "none",
+      "snapshotSha256": "52f602bba3d92b6fd6d602d033c4d45b16f051bebfb1451123dd2185bf4b838b",
+      "bundledDir": "apps/examples/ci-triage"
+    },
+    {
+      "kind": "app",
+      "id": "commitment-audit",
+      "name": "个人承诺台账",
+      "version": "2.0.0",
+      "author": "SupaMec",
+      "description": "区分我承诺的事和我等别人的事，按修订版本去重并核对截止时间。",
+      "category": "productivity",
+      "tags": [
+        "commitments",
+        "ledger",
+        "personal"
+      ],
+      "tabsCount": 1,
+      "permissionsSummary": [
+        "action:upsert_commitment:normal:auto_undo"
+      ],
+      "monetaryRisk": "none",
+      "snapshotSha256": "43ac028ce80337537fe3ef359571aa19df41c8b8c7ae7da3afbd90e69d289795",
+      "bundledDir": "apps/examples/commitment-audit"
+    },
+    {
+      "kind": "mcp_source",
+      "id": "github-issues-readonly",
+      "name": "GitHub Issues & PRs (Read-Only MCP Source)",
+      "version": "1.0.0",
+      "author": "SupaMec",
+      "description": "Declarative read-only MCP source polling assigned GitHub issues and PR reviews into Unified Inbox.",
+      "category": "developer",
+      "tags": [
+        "github",
+        "mcp",
+        "issues",
+        "pr"
+      ],
+      "transport": "stdio",
+      "readOnly": true,
+      "egressDomains": [
+        "api.github.com"
+      ],
+      "declaration": {
+        "id": "github-issues-readonly",
+        "platform": "github",
+        "name": "GitHub Issues & PRs",
+        "version": "1.0.0",
+        "origin": "mcp",
+        "transport": "mcp_readonly_tool",
+        "trusted": false,
+        "localOnly": false,
+        "pollIntervalMs": 300000
+      }
+    },
+    {
+      "kind": "mcp_source",
+      "id": "linear-inbox-readonly",
+      "name": "Linear Assigned Tasks (Read-Only MCP Source)",
+      "version": "1.0.0",
+      "author": "SupaMec",
+      "description": "Declarative read-only MCP source watching Linear cycle assignments and state changes.",
+      "category": "productivity",
+      "tags": [
+        "linear",
+        "mcp",
+        "tasks"
+      ],
+      "transport": "streamable_http",
+      "readOnly": true,
+      "egressDomains": [
+        "api.linear.app"
+      ],
+      "declaration": {
+        "id": "linear-inbox-readonly",
+        "platform": "linear",
+        "name": "Linear Tasks",
+        "version": "1.0.0",
+        "origin": "mcp",
+        "transport": "mcp_readonly_tool",
+        "trusted": false,
+        "localOnly": false,
+        "pollIntervalMs": 300000
+      }
+    },
+    {
+      "kind": "skill",
+      "id": "app-vibe-coding-standards",
+      "name": "Zero-NPM Directory App Authoring Skill",
+      "version": "1.0.0",
+      "author": "SupaMec",
+      "description": "Best-practice skill guiding Chief & coding agents to craft lightweight zero-npm SupaMec directory apps.",
+      "category": "authoring",
+      "tags": [
+        "apps",
+        "sdk",
+        "vibe-coding"
+      ],
+      "sha256": "da01e7d3b942796b98cb3369c93723715f1301a0cb62f8d02b87d12c4e4f03c1"
+    }
+  ],
+  "publisherKeyId": "00a16b9b8d8a082c135eec20a3f270cbdd46c8d58249d0b2280205e235ae045d",
+  "signature": "6VL8DfyuMEHdv7uCDFS6peZCWKd74jTpwDpUy0akdVYtvtlcjYvoz0nQacKN4LcmFFnBpnVNUFzM7F9DB5HoAw"
+}

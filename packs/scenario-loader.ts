@@ -6,8 +6,8 @@ import {
 } from '../core/sdk/index.ts'
 import { McpClientHub, scenarioPermissionScopes } from '../core/sdk/plugin-host.ts'
 import { authorizeMcp, mountMcp } from './scenario-loader-mcp.ts'
-import { readScenario, SCENARIO_FILE, verifyScenario } from './scenario-loader-security.ts'
-import { mountWorker, prepareWorker } from './scenario-loader-worker.ts'
+import { APP_V2_FILE, isDirectoryAppV2, readDirectoryAppV2Header, readScenario, SCENARIO_FILE, verifyScenario } from './scenario-loader-security.ts'
+import { mountIsolatedDirectoryApp, mountWorker, prepareWorker } from './scenario-loader-worker.ts'
 
 type Cleanup = () => void | Promise<void>
 interface Installation {
@@ -53,7 +53,8 @@ export class ScenarioLoader implements ScenarioLoaderPort {
       const entries = readdirSync(this.pluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
       for (const entry of entries) {
         const dir = join(this.pluginsDir, entry.name)
-        if (!entry.isDirectory() || entry.name.startsWith('.') || !existsSync(join(dir, SCENARIO_FILE))) continue
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+        if (!existsSync(join(dir, SCENARIO_FILE)) && !existsSync(join(dir, APP_V2_FILE))) continue
         try {
           const status = await this.install(dir)
           if (status.loaded) loaded.push(status.id)
@@ -69,7 +70,10 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     return this.enqueue(() => this.install(resolve(dir)))
   }
 
-  private async install(sourceDir: string, enableId?: string): Promise<ScenarioLoaderStatus> {
+  private async install(sourceDir: string, enableId?: string, approvedDigest?: string): Promise<ScenarioLoaderStatus> {
+    if (isDirectoryAppV2(sourceDir)) {
+      return this.installDirectoryAppV2(sourceDir, enableId, approvedDigest)
+    }
     const scenario = readScenario(sourceDir)
     const { manifest } = scenario
     const { id, name, version } = manifest
@@ -128,16 +132,64 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     }
   }
 
-  private async remove(id: string): Promise<boolean> {
+  private async installDirectoryAppV2(sourceDir: string, enableId?: string, approvedDigest?: string): Promise<ScenarioLoaderStatus> {
+    const header = this.options.directoryAppRuntime
+      ? this.options.directoryAppRuntime.verifyDirectoryApp(sourceDir)
+      : readDirectoryAppV2Header(sourceDir)
+    const { id, name, version } = header
+    if (realpathSync(sourceDir) !== join(realpathSync(this.pluginsDir), id) || (enableId && enableId !== id)) {
+      throw new Error(`Directory app '${id}' host policy requires the matching installed directory`)
+    }
+    const explicitEnable = enableId === id
+    const enabled = explicitEnable || !this.disabled.has(id)
+    const status: ScenarioLoaderStatus = {
+      id, name, version, kind: 'app-v2', sourceDir, enabled, loaded: false,
+      trust: 'sandboxed-ui', permissions: [],
+    }
+    const previous = this.installed.get(id)
+    const cleanup: Cleanup[] = []
+    try {
+      // M7: Mount replacement BEFORE releasing/removing previous registration so failed remount leaves previous intact!
+      if (this.options.directoryAppRuntime) {
+        const mounted = await mountIsolatedDirectoryApp(
+          sourceDir,
+          this.options.directoryAppRuntime,
+          this.options.owner ?? this.options.directoryAppRuntime.owner,
+          cleanup,
+          {
+            enabled,
+            explicitEnable,
+            approvedDigest: approvedDigest ?? this.options.approvedV2Digests?.[id],
+          },
+        )
+        status.enabled = mounted.enabled
+        status.permissions = mounted.permissions
+        status.loaded = mounted.enabled
+      }
+      if (previous && (previous.status.kind !== 'app-v2' || previous.status.id !== id)) {
+        await release(previous.cleanup)
+      }
+      this.installed.set(id, { status, cleanup })
+      return structuredClone(status)
+    } catch (error) {
+      await release(cleanup)
+      throw error
+    }
+  }
+
+  private async remove(id: string, unloading = true): Promise<boolean> {
     const existing = this.installed.get(id)
     if (!existing) return false
     this.installed.delete(id)
     await release(existing.cleanup)
+    if (unloading && existing.status.kind === 'app-v2' && this.options.directoryAppRuntime) {
+      await this.options.directoryAppRuntime.unmountFromLoader(id, true)
+    }
     return true
   }
 
   unloadPack(id: string) {
-    return this.enqueue(() => this.remove(id))
+    return this.enqueue(() => this.remove(id, true))
   }
 
   disablePack(id: string) {
@@ -145,6 +197,9 @@ export class ScenarioLoader implements ScenarioLoaderPort {
       this.disabled.add(id)
       const existing = this.installed.get(id)
       if (!existing) return null
+      if (existing.status.kind === 'app-v2' && this.options.directoryAppRuntime?.getLoaderStatus(id)) {
+        await this.options.directoryAppRuntime.disableApp(id)
+      }
       const { mcpServerId, ...status } = existing.status
       existing.status = { ...status, enabled: false, loaded: false, permissions: [] }
       await release(existing.cleanup)
@@ -152,18 +207,36 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     })
   }
 
-  enablePack(id: string) {
+  enablePack(id: string, approvedDigest?: string) {
     return this.enqueue(async () => {
       const existing = this.installed.get(id)
       if (!existing) return null
-      const status = await this.install(existing.status.sourceDir, id)
+      // For app-v2, install() registers/reloads first and enables authoritatively in DirectoryAppRuntime.
+      const status = await this.install(existing.status.sourceDir, id, approvedDigest)
       if (status.loaded) this.disabled.delete(id)
       return status
     })
   }
 
   listPacks() {
-    return [...this.installed.values()].map(({ status }) => structuredClone(status)).sort((a, b) => a.id.localeCompare(b.id))
+    const runtime = this.options.directoryAppRuntime
+    return [...this.installed.values()].map(({ status }) => {
+      const copy = structuredClone(status)
+      if (copy.kind === 'app-v2' && runtime) {
+        const live = runtime.getLoaderStatus(copy.id)
+        if (!live) {
+          copy.enabled = false
+          copy.loaded = false
+          copy.permissions = []
+        } else {
+          copy.enabled = live.enabled
+          copy.loaded = live.enabled
+          copy.version = live.version
+          copy.permissions = live.permissions
+        }
+      }
+      return copy
+    }).sort((a, b) => a.id.localeCompare(b.id))
   }
 
   closeAll() {

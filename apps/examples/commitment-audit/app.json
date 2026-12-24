@@ -1,0 +1,51 @@
+{
+  "protocol": "supamec.app.v2",
+  "id": "commitment-audit",
+  "name": "个人承诺台账",
+  "version": "2.0.0",
+  "author": "SupaMec",
+  "description": "区分我承诺的事和我等别人的事，按修订版本去重并核对截止时间。",
+  "provenance": "builtin_sample",
+  "zeroNpmInstall": true,
+  "tabs": [
+    {
+      "id": "ledger",
+      "title": "承诺台账",
+      "entryPath": "ui/index.html",
+      "default": true
+    }
+  ],
+  "workerEntryPath": "worker/index.mjs",
+  "sources": [],
+  "actions": [
+    {
+      "id": "upsert_commitment",
+      "title": "登记或更新承诺",
+      "description": "按 id 与 revision 去重写入一条个人承诺或等待事项。",
+      "kind": "local_state",
+      "defaultAutonomy": "auto_undo",
+      "monetary": { "involvesMoney": false, "tradingMode": "none" },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "revision": { "type": "integer", "minimum": 1 },
+          "direction": { "type": "string", "enum": ["owed_by_me", "waiting_other"] },
+          "counterpart": { "type": "string" },
+          "summary": { "type": "string" },
+          "dueAtIso": { "type": "string" }
+        },
+        "required": ["id", "revision", "direction", "summary"]
+      },
+      "exposeToChief": true
+    }
+  ],
+  "permissions": {
+    "egressDomains": [],
+    "sourceIdsReadOnly": [],
+    "accountBindings": [],
+    "scopedFilesystemPaths": [],
+    "agent": { "enabled": false },
+    "notifications": false
+  }
+}

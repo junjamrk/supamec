@@ -77,8 +77,16 @@ export class AppMarket {
   private readonly grants = new Map<ScenarioPack,StoredGrant>()
   private readonly publishers = new Map<string,string>()
   private host?: AppHost
+  private directoryRuntime?: import('./directory-app-runtime.ts').DirectoryAppRuntime
   private pending:Promise<unknown> = Promise.resolve()
   private readonly invalid: (file:string) => void
+
+  attachDirectoryRuntime(runtime: import('./directory-app-runtime.ts').DirectoryAppRuntime) {
+    this.directoryRuntime = runtime
+  }
+  getDirectoryRuntime() {
+    return this.directoryRuntime
+  }
 
   constructor(opts: {stateDir:string; owner:string; bundled?:string; onInvalid?:(file:string)=>void}) {
     this.owner = opts.owner
